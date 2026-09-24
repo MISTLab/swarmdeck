@@ -1,0 +1,35 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { TerrainTiles } from '../src/lib/components/map3d/terrainTiles.ts';
+const I=Float64Array.from([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]);
+function setup(){const t=new TerrainTiles('balanced');t.message({op:'placement',index:0,world:I});t.message({op:'slot',slot:0,placement:0,Tcs:I});return t;}
+function add(t:TerrainTiles,sha256:string,xyz:number[],slot=0){t.message({op:'addChunk',slot,sha256,owner:'r',local:new Float32Array(xyz)});}
+test('adding a submap dirties only the tiles it covers',()=>{const t=setup();add(t,'a',[2,2,0,18,2,0]);assert.deepEqual(t.flush().tiles.map(t=>t.key).sort(),['0,0','1,0']);assert.equal(t.flush().tiles.length,0);});
+test('a move below half a voxel dirties nothing; a larger move dirties the old and new tiles only',()=>{
+ const t=setup();add(t,'a',[2,2,0]);t.flush();const m=I.slice();m[3]=0.04;t.message({op:'slot',slot:0,placement:0,Tcs:m});assert.equal(t.flush().tiles.length,0);
+ m[3]=16;t.message({op:'slot',slot:0,placement:0,Tcs:m});const out=t.flush();assert.deepEqual(out.removedTiles,['0,0']);assert.deepEqual(out.tiles.map(t=>t.key),['1,0']);
+});
+test('many sub-threshold moves accumulate against the built transform',()=>{
+ const t=setup();add(t,'a',[2,2,0]);t.flush();let rebuilt=0;
+ for(let i=1;i<=40;i++){const m=I.slice();m[3]=i*0.02;t.message({op:'slot',slot:0,placement:0,Tcs:m});if(t.flush().tiles.length)rebuilt++;assert.ok(Math.abs(t.slots.get(0)!.built![3]-m[3])<0.1+1e-10);}
+ assert.ok(rebuilt>=7);
+});
+test('chunks arriving at different times each add voxels; eviction and replacement affect only dropped chunks',()=>{
+ const t=setup();add(t,'a',[2,2,0]);assert.equal(t.flush().tiles[0].voxels.centers.length,3);
+ add(t,'b',[3,2,0]);assert.equal(t.flush().tiles[0].voxels.centers.length,6);
+ t.message({op:'removeChunk',slot:0,sha256:'a'});add(t,'c',[4,2,0]);const out=t.flush();assert.equal(out.tiles[0].voxels.centers.length,6);
+ assert.ok(!Array.from(out.tiles[0].voxels.centers).includes(Math.fround(2.1)) || out.tiles[0].voxels.centers[0]>2.5);
+});
+test('removing an owner dirties only its tiles',()=>{const t=setup();add(t,'a',[2,2,0]);t.message({op:'slot',slot:1,placement:0,Tcs:I});add(t,'b',[34,2,0],1);t.flush();t.message({op:'removeSlot',slot:0});assert.deepEqual(t.flush().removedTiles,['0,0']);});
+test('the voxel size stays fixed until the budget is exceeded and never shrinks',()=>{
+ const t=new TerrainTiles('low',2);t.message({op:'placement',index:0,world:I});t.message({op:'slot',slot:0,placement:0,Tcs:I});add(t,'a',[2,2,0]);assert.equal(t.flush().voxelSize,0.3);add(t,'b',[3,2,0,4,2,0]);assert.equal(t.flush().voxelSize,0.45-Number.EPSILON/4);t.message({op:'removeChunk',slot:0,sha256:'b'});assert.ok(t.flush().voxelSize>=0.45-1e-10);
+});
+test('tile seams match a whole-map triangulation',async()=>{
+ const {prepareTerrain}=await import('../src/lib/components/map3d/terrainData.ts');
+ const xyz:number[]=[];for(let x=104;x<110;x++)for(let y=10;y<15;y++)xyz.push((x+0.2)*0.15,(y+0.2)*0.15,0.03);
+ const points=new Float32Array(xyz),t=new TerrainTiles('high');t.message({op:'placement',index:0,world:I});t.message({op:'slot',slot:0,placement:0,Tcs:I});add(t,'a',xyz);
+ const triangles=(a:ArrayLike<number>)=>Array.from({length:a.length/9},(_,i)=>Array.from(a).slice(i*9,i*9+9).join(',')).sort();
+ const tiles=t.flush().tiles.flatMap(t=>Array.from(t.mesh.positions));
+ const whole=prepareTerrain({positions:points,owners:new Uint8Array(xyz.length/3),quality:'high'});
+ assert.deepEqual(triangles(tiles),triangles(whole.meshPositions));
+});
