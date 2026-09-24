@@ -61,6 +61,7 @@ from adapters.runtime import (
 from adapters.session import run_adapter_session
 from adapters.navigation_result import navigation_failure_reason
 from adapters.route_progress import route_progress_tick
+from adapters.tilt_guard import AttitudeSample, roll_pitch_of
 
 from sim_cslam import (
     SLAM_GRAPHS,
@@ -276,6 +277,8 @@ class RobotBridge(
         self.battery = None
 
         self._odom_to_base: dict[str, float] | None = None
+        # Roll and pitch of the same TF, for the tilt guard.
+        self._odom_roll_pitch: tuple[float, float] | None = None
         self._odom_topic_pose = {"x": 0.0, "y": 0.0, "yaw": 0.0}
         self._warned_no_tf_base = False
         self.goal: dict | None = None
@@ -404,6 +407,8 @@ class RobotBridge(
                 "z": t.translation.z,
                 "yaw": yaw_of(t.rotation),
             }
+            # Kept apart from the pose, which robot_state reports as it is.
+            self._odom_roll_pitch = roll_pitch_of(t.rotation)
 
     def map_pose(self) -> dict[str, float]:
         pose = self._odom_to_base or self._odom_topic_pose
@@ -762,6 +767,14 @@ class RobotBridge(
         if name == self.navigation_frame.lstrip("/"):
             return self.map_pose()
         return None
+
+    def _attitude_sample(self) -> AttitudeSample | None:
+        """Position and attitude from the latest odom -> base_link TF."""
+        base = getattr(self, "_odom_to_base", None)
+        roll_pitch = getattr(self, "_odom_roll_pitch", None)
+        if base is None or roll_pitch is None:
+            return None
+        return AttitudeSample(base["x"], base["y"], *roll_pitch)
 
     def _fail_route_progress(self, generation: int, reason: str) -> bool:
         """Retire the route as the controller no-progress failure it is.

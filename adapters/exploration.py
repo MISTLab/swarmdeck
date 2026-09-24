@@ -18,15 +18,19 @@ import time
 def is_physical_no_progress_failure(reason) -> bool:
     """Recognize a terminal result proving execution was physically blocked.
 
-    Either the controller's explicit progress-checker result, or the adapter's
+    Either the controller's explicit progress-checker result, the adapter's
     own route progress watchdog (``adapters.route_progress``), which catches a
-    robot rocking on an obstacle without ever leaving Nav2's movement radius.
+    robot rocking on an obstacle without ever leaving Nav2's movement radius,
+    or the tilt guard's rising form (``adapters.tilt_guard``): a robot starting
+    to climb what it pushes against. The guard's absolute-limit form is
+    deliberately not matched, so it stays terminal.
     """
 
     return bool(
         isinstance(reason, str)
         and re.search(
-            r"\bfailed to make progress\b|\bno progress along the route\b",
+            r"\bfailed to make progress\b|\bno progress along the route\b"
+            r"|\btilt rising\b[^;]*\bwithout progress\b",
             reason,
             re.IGNORECASE,
         )

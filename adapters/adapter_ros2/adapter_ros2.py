@@ -98,6 +98,7 @@ from adapters.runtime import (
 )
 from adapters.session import run_adapter_session
 from adapters.navigation_result import navigation_failure_reason
+from adapters.tilt_guard import AttitudeSample, roll_pitch_of
 from ros2_defaults import DEFAULTS
 
 # The detector needs OpenCV and the inference sidecar's client; a robot image
@@ -1655,6 +1656,23 @@ class HardwareBridge(
         except Exception:
             return None
         return pose
+
+    def _attitude_sample(self) -> AttitudeSample | None:
+        """Position and attitude of base_frame in the navigation frame, or None.
+
+        The latest transform, never a wait: this runs on the ROS thread.
+        """
+        try:
+            tf = self.tf_buffer.lookup_transform(
+                self.navigation_frame, self.base_frame, rclpy.time.Time()
+            )
+            t = tf.transform
+            roll, pitch = roll_pitch_of(t.rotation)
+            return AttitudeSample(
+                float(t.translation.x), float(t.translation.y), roll, pitch
+            )
+        except Exception:
+            return None
 
     def _fail_route_progress(self, generation: int, reason: str) -> bool:
         """Retire the route as the controller no-progress failure it is.
