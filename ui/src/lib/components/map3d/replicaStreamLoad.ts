@@ -47,7 +47,7 @@ export class ReplicaStreamLoad {
     private pointVersion = 0;
     private flushVersions: number[] = [];
     private frameRevision: string | null = null;
-    constructor(options: Options) { this.options = options; this.chunks = this.fetcher(); this.client = new ReplicaStreamClient({ fetch: options.fetch, onPage: p => this.apply(p), onSuccess: () => { this.chunks.recover(); options.onError?.(null); }, onError: e => options.onError?.(e) }); }
+    constructor(options: Options) { this.options = options; this.chunks = this.fetcher(); this.client = new ReplicaStreamClient({ fetch: options.fetch, onPage: p => this.apply(p), onSuccess: recovered => { if (recovered) this.chunks.recover(); options.onError?.(null); }, onError: e => options.onError?.(e) }); }
     private fetcher() {
         return new ChunkFetcher({ fetch: this.options.fetch, onWaiting: n => { this.waiting = n; this.progress(); }, onChunk: (request, local, rgba) => {
                 if (!this.model.slots.has(request.slot))

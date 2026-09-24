@@ -26,3 +26,8 @@ test('a protocol error drops the cursor; 409 and 404 keep it',async t=>{
  const client=new ReplicaStreamClient({fetch:(async()=>{const status=replies.shift()!;return Response.json(status===200?{bad:true}:{retry_ms:2000},{status});}) as typeof fetch,onPage(){}});
  client.cursor='held';client.start(selection);await settle();assert.equal(client.cursor,'held');t.mock.timers.tick(2000);await settle();assert.equal(client.cursor,'held');t.mock.timers.tick(2000);await settle();assert.equal(client.cursor,null);client.stop();
 });
+test('success reports recovery only when the preceding stream response failed',async t=>{
+ t.mock.timers.enable({apis:['setTimeout','Date']});let calls=0;const recovered:boolean[]=[];
+ const client=new ReplicaStreamClient({fetch:(async()=>{if(++calls===2)throw Error('offline');return new Response(null,{status:304});}) as typeof fetch,onPage(){},onSuccess(value){recovered.push(value);}});
+ try {client.start(selection);await settle();t.mock.timers.tick(2000);await settle();t.mock.timers.tick(1000);await settle();t.mock.timers.tick(2000);await settle();assert.deepEqual(recovered,[false,true,false]);}finally{client.stop();}
+});

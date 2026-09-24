@@ -45,6 +45,7 @@ export class ChunkFetcher {
     private dequeues = 0;
     private stopped = false;
     private paused = false;
+    private failedResponse = false;
     private options: Options;
     constructor(options: Options) { this.options = options; }
     add(request: ChunkRequest) {
@@ -93,6 +94,7 @@ export class ChunkFetcher {
         }
     }
     recover() {
+        this.failedResponse = false;
         for (const p of this.failed) {
             p.due = 0;
             p.attempts = 0;
@@ -147,12 +149,13 @@ export class ChunkFetcher {
             this.entries.delete(chunkKey(p.request.slot, p.request.ref.sha256));
             this.failed.delete(p);
             this.options.onChunk(p.request, decoded.points, decoded.rgba);
-            this.recover();
+            if (this.failedResponse) this.recover();
             this.options.onSuccess?.();
         }
         catch {
             p.due = Date.now() + [2000, 8000, 30000, 60000][Math.min(p.attempts++, 3)];
             if (this.entries.get(chunkKey(p.request.slot, p.request.ref.sha256)) === p) {
+                this.failedResponse = true;
                 this.failed.add(p);
                 if (!this.dirty) this.enqueue(p);
             }
@@ -166,7 +169,7 @@ export class ChunkFetcher {
     }
     pause() { this.paused = true; clearTimeout(this.timer); for (const p of this.entries.values())
         p.controller?.abort(); }
-    resume() { this.paused = false; this.recover(); }
+    resume() { this.paused = false; this.pump(); }
     stop() { this.stopped = true; clearTimeout(this.timer); for (const p of this.entries.values())
         p.controller?.abort(); this.entries.clear(); this.failed.clear(); this.queue = []; }
 }

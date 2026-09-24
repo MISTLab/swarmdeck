@@ -5,7 +5,7 @@ export const STREAM_PAGE_TIMEOUT_MS = 15000;
 interface Options {
     fetch?: typeof fetch;
     onPage: (page: ReplicaStreamPage) => void;
-    onSuccess?: () => void;
+    onSuccess?: (recovered: boolean) => void;
     onError?: (message: string) => void;
 }
 /** Cursor is intentionally memory-only: resuming requires the held model. */
@@ -16,11 +16,18 @@ export class ReplicaStreamClient {
     private controller: AbortController | undefined;
     private generation = 0;
     private failures = 0;
+    private failedResponse = false;
     private options: Options;
     constructor(options: Options) { this.options = options; }
     start(selection: ReplicaTacticalSelection) { if (this.selection)
         return; this.selection = selection; void this.request(this.generation); }
     stop() { this.selection = null; this.generation++; clearTimeout(this.timer); this.controller?.abort(); this.controller = undefined; }
+    private success() {
+        const recovered = this.failedResponse;
+        this.failedResponse = false;
+        this.failures = 0;
+        this.options.onSuccess?.(recovered);
+    }
     private async request(generation: number) {
         const selection = this.selection;
         if (!selection || generation !== this.generation)
@@ -39,14 +46,14 @@ export class ReplicaStreamClient {
             if (generation !== this.generation)
                 return;
             if (response.status === 304) {
-                this.failures = 0;
-                this.options.onSuccess?.();
+                this.success();
                 return;
             }
             if (!response.ok) {
                 if (response.status === 409) {
                     const body = await response.json();
                     delay = Number.isFinite(body.retry_ms) ? Math.max(1000, body.retry_ms) : 2000;
+                    this.failedResponse = true;
                     this.options.onError?.(body.error ?? 'Replica component syncing');
                     return;
                 }
@@ -67,12 +74,12 @@ export class ReplicaStreamClient {
                 this.cursor = null;
                 throw error;
             }
-            this.failures = 0;
-            this.options.onSuccess?.();
+            this.success();
         }
         catch (error) {
             if (generation !== this.generation)
                 return;
+            this.failedResponse = true;
             delay = Math.min(15000, 1000 * 2 ** Math.min(this.failures++, 4));
             this.options.onError?.(error instanceof Error ? error.message : String(error));
         }

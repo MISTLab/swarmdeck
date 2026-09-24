@@ -94,3 +94,13 @@ test('forgetting a cleared selection lets A to none to A redraw from a bootstrap
  assert.equal(clouds.at(-1).view.component_id,selection.componentId);assert.deepEqual(clouds.at(-1).view.solution_order,page.header.solution_order);
  load.dispose();terrain.dispose();
 });
+test('healthy conditional polls preserve the capped backoff of a persistently missing chunk',async t=>{
+ t.mock.timers.enable({apis:['setTimeout','Date']});const terrain=new VoxelTerrain(),attempts:number[]=[];let bootstrap=true;const start=Date.now();
+ const load=new ReplicaStreamLoad({terrain,worker:{postMessage(){}},fetch:(async url=>{
+  if(String(url).includes('/stream/')){if(bootstrap){bootstrap=false;return Response.json({...page,complete:true});}return new Response(null,{status:304});}
+  attempts.push(Date.now()-start);return new Response(null,{status:404});
+ }) as typeof fetch,onUpdate(){},requestRender(){}});
+ try {load.start(selection);await settle();for(let i=0;i<6;i++){t.mock.timers.tick(2000);await settle();}
+  assert.deepEqual(attempts,[0,0,2000,2000,10000,10000]);
+ } finally {load.dispose();terrain.dispose();}
+});
