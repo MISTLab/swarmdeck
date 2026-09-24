@@ -1174,3 +1174,92 @@ def test_batch_transform_validation_matches_validate_se3():
     accepted = [raw for raw, out in zip(cases, outcomes) if not isinstance(out, str)]
     assert _validated_se3(accepted) == [o for o in outcomes if not isinstance(o, str)]
     assert 500 < len(accepted) < len(cases)
+
+
+def test_journal_normalisation_with_two_writers_equals_the_reference(tmp_path):
+    """Round 2 #3: a pose update written by another store process between
+    this process's deltas must not be missed by the journal path."""
+    from autonomy.replication import ReplicaClient
+    from swarmdeck_server.api.replica_components import _normalize_envelope
+    from swarmdeck_server.api.replica_owner import OwnerState
+    from tests.test_replica_stream_fixtures import Robot, payload
+
+    session = str(uuid4())
+    robot = Robot("robot_0", session)
+    run = robot_run_id(session, "robot_0", 0)
+    robot.start_run(run)
+    component = component_id_for_anchor(KeyframeId("robot_0", run, 0))
+    robot.place(run, component, [1, 0], {component: ("robot_0", run, 0)})
+    labels, box = {}, [[0.0, 0.0, 0.0], [1.0, 1.0, 0.5]]
+
+    def add(seq):
+        label = f"two-writers-{seq}"
+        labels[label] = hashlib.sha256(payload(label)).hexdigest()
+        _PAYLOADS[labels[label]] = payload(label)
+        robot.submaps[f"robot_0/{run}/submap/{seq}"] = (
+            {
+                "submap_id": f"robot_0/{run}/submap/{seq}",
+                "geometry_revision": 1,
+                "observed_at_ns": seq,
+                "resolution_m": 0.2,
+                "bounds": box,
+                "chunks": [
+                    {
+                        "sha256": label,
+                        "encoding": "application/vnd.swarmdeck.xyzrgba-f32-u8.v1",
+                        "size_bytes": 80,
+                        "point_count": 4,
+                        "bounds": box,
+                    }
+                ],
+            },
+            [
+                [1.0, 0.0, 0.0, float(seq)],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        )
+
+    first, second = ReplicaStore(tmp_path / "s"), ReplicaStore(tmp_path / "s")
+    try:
+        add(0)
+        add(1)
+        envelopes = [robot.envelope(1, labels)]
+        for chunk in envelopes[0]["chunks"]:
+            first.put_chunk(*_payload_of(chunk))
+        assert first.publish(envelopes[0])
+        state = OwnerState()
+        state.normalize(first.current("robot_0", session)[1])
+        writers = [first, second, first]
+        for revision, writer in zip((2, 3, 4), writers):
+            if revision == 3:  # the other process moves submap 0
+                geometry, _ = robot.submaps[f"robot_0/{run}/submap/0"]
+                robot.submaps[f"robot_0/{run}/submap/0"] = (
+                    geometry,
+                    [
+                        [1.0, 0.0, 0.0, 7.0],
+                        [0.0, 1.0, 0.0, 0.0],
+                        [0.0, 0.0, 1.0, 0.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                    ],
+                )
+            else:
+                add(revision)
+            envelopes.append(robot.envelope(revision, labels))
+            for chunk in envelopes[-1]["chunks"]:
+                writer.put_chunk(*_payload_of(chunk))
+            assert writer.publish(ReplicaClient._delta(envelopes[-2], envelopes[-1]))
+        stored = first.current("robot_0", session)[1]
+        changes = first.changes("robot_0", session, state.basis[1])
+        got = state.normalize(stored, changes=changes)
+        assert got == _normalize_envelope(copy.deepcopy(stored))
+        (moved,) = [
+            value
+            for _, value in got["components"][component]["submaps"]
+            if value["submap_id"].endswith("/submap/0")
+        ]
+        assert moved["T_component_submap"][0][3] == 7.0
+    finally:
+        first.close()
+        second.close()

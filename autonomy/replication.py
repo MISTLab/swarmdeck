@@ -607,6 +607,14 @@ class ReplicaStore:
             return None
         if journal[-1].revision != current["revision"]:
             return None
+        # Every change must start where the one before it ended: another
+        # process's publication in between leaves a gap this journal cannot
+        # describe (its revision numbers need not be consecutive).
+        if any(
+            later.base_revision != earlier.revision
+            for earlier, later in zip(journal, journal[1:])
+        ):
+            return None
         return journal
 
     def snapshot_verified(self, robot, session, revision, snapshot_id) -> bool:

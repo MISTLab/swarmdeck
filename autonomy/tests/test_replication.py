@@ -694,3 +694,34 @@ def test_delta_references_equal_a_snapshot_walk(tmp_path, monkeypatch):
     finally:
         store.close()
     assert seen and all(seen)
+
+
+def test_changes_are_none_across_another_writers_publication(tmp_path):
+    """Round 2 #3: A writes 2, B writes a pose-moving 3, A writes 4: A's
+    journal [2, 4] has a gap at 3 and must not be offered as complete."""
+    session = str(uuid4())
+    data, history = _history(session, 4)
+    first, second = ReplicaStore(tmp_path), ReplicaStore(tmp_path)
+    try:
+        for raw in set(data):
+            first.put_chunk(hashlib.sha256(raw).hexdigest(), raw)
+        envelopes = [map_envelope(session, 1, history[:2], _chunks(history[:2]))]
+        assert first.publish(envelopes[0])
+        envelopes.append(map_envelope(session, 2, history[:3], _chunks(history[:3])))
+        assert first.publish(ReplicaClient._delta(envelopes[0], envelopes[1]))
+        moved = dict(history[0])
+        moved["T_component_submap"] = [[1.0, 0, 0, 9.0]] + moved["T_component_submap"][
+            1:
+        ]
+        third = [moved, history[1], history[2]]
+        envelopes.append(map_envelope(session, 3, third, _chunks(third)))
+        assert second.publish(ReplicaClient._delta(envelopes[1], envelopes[2]))
+        fourth = third + [history[3]]
+        envelopes.append(map_envelope(session, 4, fourth, _chunks(fourth)))
+        assert first.publish(ReplicaClient._delta(envelopes[2], envelopes[3]))
+        assert [c.revision for c in first._journal[("robot_0", session)]][-1] == 4
+        assert first.changes("robot_0", session, 1) is None
+        assert first.changes("robot_0", session, 3) is not None
+    finally:
+        first.close()
+        second.close()
