@@ -67,3 +67,60 @@
 | **ASLAN IS NOT PATCHED (2026-08-25)** | Botman has `scan_ring: 31` applied in both its `src/` and `install/` copies. **Aslan still has `scan_ring: 0`** and was powered down for the night before it could be done. It is the same Bunker chassis and the same lidar, so it needs BOTH fixes before it can navigate: (1) `scan_ring: 0` -> `31` in its own `mist_ws` copy (file is root-owned; `src/` is user-writable, and `install/` can be updated by copying through a container since the workspace is mounted read-only into the lidar container), then restart the lidar; (2) the `obstacle_min_range` change in the row below is already in this repo but has NOT been deployed to Aslan: it needs a nav2 rebuild. Use `docker compose ... up -d --no-deps --force-recreate <service>`; `scripts/deploy` (even `--no-reset`) runs `up -d --force-recreate` on ALL services and will reset SLAM. |
 | Lidar sees the robot's own chassis | Once `/ouster/scan` is genuinely horizontal, the beam hits the Bunker's own body (1.02 x 0.78 m, half-diagonal ~0.64 m). Measured by sweeping headings: returns at 0.58-0.65 m in EVERY direction, a near-uniform ring the obstacle layer marks as real and inflation seals into a wall around the robot: every goal past ~1 m fails in every direction. Mitigation: the hardware launch rejects points inside the real footprint plus 5 cm before projecting the cloud to `/ouster/scan`; the costmaps keep `obstacle_min_range: 0.0`, because a radial 0.85 m blind disc hid obstacles 0.49 m beyond the front bumper. This stays hidden while `scan_ring` is wrong, because a beam aimed at the ceiling never has anything within 0.45 m. A near-uniform ring across all headings means self-returns, not a room. |
 | Inflation radius below the footprint | `inflation_radius: 0.50` is smaller than the Bunker's circumscribed radius (0.766 m), so cells 0.50-0.77 m from an obstacle read cost 0 while the chassis corner can still reach them. Nav2 measures `inflation_radius` from the obstacle, not as clearance beyond the footprint. Latent collision risk, deliberately left unchanged: raising it to ~1.27 m is the intended value but changes navigable width everywhere. |
+
+### Folded C-SLAM maps in repetitive tunnels
+
+A cluster of mutually consistent false loop closures could make GNC discard
+odometry and rotate whole map segments by 90 degrees. The backend now declares
+consecutive same-robot odometry factors, its anchor prior and attitude priors as
+known inliers. Closures retain their existing noise: the measured failure was
+odometry rejection, not evidence for a calibrated replacement closure covariance.
+The native 400-keyframe/six-alias regression checks every odometry edge against
+0.1 m and 1 degree; this protects the chain without retuning hardware noise.
+
+The intra-robot admission rotation cap is 0.5 rad (hardware and simulation).
+The per-metre sigmas remain 0.10 m/m and 0.005 rad/m: tightening them needs
+real-odometry drift qualification. The captured 615→229 90-degree junction
+alias is now rejected; 437→417 remains admitted. The 1548→1359 translational
+alias (12.7 m error over 83.8 m of path) is still admitted by this gate alone;
+it would require the unapproved translation-sigma tightening to reject it.
+
+The consumer also refuses a candidate solution if any consecutive pair of its
+own captured keyframes differs from its odometry relative pose by more than 1 m
+or 10 degrees (full 3D rotation). Rejection leaves adopted poses, stored submaps,
+frame revisions and pending deferred-refinement metadata unchanged; the next
+good solver report can still be adopted normally. `status.json` exposes
+`solution_results_rejected_inconsistent` (rejected reports, not broken-edge
+count). These reports are received but not accepted/deferred/unchanged results.
+Epoch fencing still retires frames that depend on a restarted peer; this guard
+does not keep a retired epoch alive. The map-authority heartbeat is unchanged.
+
+Hardware trade-offs to qualify on Botman and Aslan:
+
+- GNC can no longer discard bad consecutive odometry, anchor or attitude priors.
+  A Fast-LIVO2 jump in a featureless tunnel, wheel slip, or a bad IMU roll/pitch
+  used to build an attitude prior is now trusted rather than rejected.
+- The consumer guard compares against that same odometry; it cannot detect an
+  odometry fault that the solution follows. A zero rejection count or zero
+  odometry violations is therefore not proof of a correct hardware map.
+- Beyond 20 m of path, the 0.5 rad cap rejects real intra-robot closures needing
+  more than 28.6 degrees of yaw correction, as well as aliases. Below 20 m the
+  default per-metre envelope is already tighter (absent covariance inflation).
+  This trades large accumulated-drift recovery for protection against aliasing.
+
+Botman/Aslan qualification must record odometry and IMU discontinuities during
+feature-poor motion, slip and recovery, and compare the resulting map against
+independent landmarks or a surveyed trajectory. Inspect front-end
+`Rejecting intra-robot loop closure` messages on genuine long-path revisits;
+measure path length and yaw residual to identify valid drift corrections lost
+to the cap. Check roll/pitch and floor geometry as well as yaw, and correlate
+these observations with `solution_results_rejected_inconsistent` and solver
+odometry residuals. Do not infer hardware qualification from the simulation's
+clean odometry alone; changes to these policies need separate approval.
+
+Live validation (controller only): repeat an exploration run, inspect each
+robot's `debug_optimization_result`, and require the consecutive-odometry
+violation count to stay at **0** (0.1 m / 1 degree residual limits). Compare the
+odometry and optimized per-robot renders, and monitor the rejection counter;
+nonzero rejection means the safety net prevented adoption, not that the solver
+is healthy. No simulation is needed or permitted on the build workstation.

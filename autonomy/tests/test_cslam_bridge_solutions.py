@@ -1586,3 +1586,200 @@ def test_status_reports_each_counter_under_one_key():
     values = [ast.unparse(value) for value in status.values]
     assert "solutions" in keys and "corrections_applied" not in keys
     assert len(set(values)) == len(values)
+
+
+@pytest.mark.parametrize("break_kind", ["yaw", "roll", "translation", "anchor"])
+def test_inconsistent_solution_keeps_adopted_poses_and_deferred_frame(
+    tmp_path, bridge_module, break_kind
+):
+    import copy
+    import math
+    import numpy as np
+
+    now = [100.0]
+    core = CslamMapper(
+        CorrectionAwareMapper(SubmapStore(tmp_path / "maps")),
+        "robot_0",
+        0,
+        str(uuid.uuid4()),
+        {0: "robot_0"},
+        clock=lambda: now[0],
+    )
+    for seq in range(3):
+        pose = np.eye(4)
+        pose[0, 3] = seq
+        core.capture(seq, seq + 1, pose, [[1.0, 0.0, 0.0]])
+    bridge = NS(
+        core=core,
+        solution_results_received=0,
+        solution_results_accepted=0,
+        solution_results_unchanged=0,
+        solution_results_deferred=0,
+        solution_count=0,
+    )
+
+    def message(clock, shift):
+        msg = result(core.mission_id, clock, shift)
+        msg.estimates = [value(0, seq, seq + shift) for seq in range(3)]
+        return msg
+
+    optimized = bridge_module.Bridge.optimized
+    optimized(bridge, message(1, 0.0))
+    now[0] += 3.0
+    optimized(bridge, message(2, 0.06))
+    assert core.deferred_solution is not None
+    poses = copy.deepcopy(core.poses)
+    frame = core.frame_history.copy()
+    submaps = core.mapper.store.active_submaps()
+    order, revision = core.solution_order, core.revision
+    deferred = core.deferred_solution
+
+    broken = message(3, 0.0)
+    if break_kind in ("yaw", "roll"):
+        q = broken.estimates[2].pose.orientation
+        setattr(q, "z" if break_kind == "yaw" else "x", math.sqrt(0.5))
+        q.w = math.sqrt(0.5)
+    elif break_kind == "anchor":
+        # The effective own-keyframe 0 comes from the separate anchor array.
+        broken.anchor_estimates[0].pose.position.x = -2.0
+    else:
+        broken.estimates[2].pose.position.x += 2.0
+    optimized(bridge, broken)
+
+    assert core.poses == poses
+    assert core.frame_history == frame
+    assert core.mapper.store.active_submaps() == submaps
+    assert core.solution_order == order and core.revision == revision
+    assert core.solver_order == (2, 0)
+    assert core.deferred_solution == deferred
+    assert core.solution_results_rejected_inconsistent == 1
+    assert counters(bridge) == (3, 2, 0, 1, 1)
+
+    # Rejection neither adopts a deferred result nor stops the next good one.
+    now[0] += 10.0
+    optimized(bridge, message(4, 0.06))
+    assert core.solution_order == (4, 0)
+    assert core.deferred_solution is None
+    assert core.solution_results_rejected_inconsistent == 1
+
+
+def test_solution_allows_a_rigid_component_frame_change(tmp_path):
+    import math
+    import numpy as np
+
+    core = CslamMapper(
+        CorrectionAwareMapper(SubmapStore(tmp_path / "maps")),
+        "robot_0",
+        0,
+        str(uuid.uuid4()),
+        {0: "robot_0"},
+    )
+    for seq in range(3):
+        pose = np.eye(4)
+        pose[0, 3] = seq
+        core.capture(seq, seq + 1, pose, [[1.0, 0.0, 0.0]])
+    msg = result(core.mission_id, 1, 20.0)
+    msg.estimates = [value(0, seq, 20.0) for seq in range(3)]
+    for seq, estimate in enumerate(msg.estimates):
+        estimate.pose.position.y = 30.0 + seq
+        estimate.pose.orientation.z = math.sqrt(0.5)
+        estimate.pose.orientation.w = math.sqrt(0.5)
+    msg.anchor_estimates = [msg.estimates[0]]
+    assert core.solution(msg)
+    assert core.solution_results_rejected_inconsistent == 0
+
+
+@pytest.mark.parametrize(
+    "translation,yaw_degrees,admitted",
+    [(0.99, 0.0, True), (1.01, 0.0, False), (0.0, 9.9, True), (0.0, 10.1, False)],
+)
+def test_first_solution_obeys_relative_odometry_bounds(
+    tmp_path, translation, yaw_degrees, admitted
+):
+    import math
+    import numpy as np
+
+    core = CslamMapper(
+        CorrectionAwareMapper(SubmapStore(tmp_path / "maps")),
+        "robot_0",
+        0,
+        str(uuid.uuid4()),
+        {0: "robot_0"},
+    )
+    for seq in range(3):
+        pose = np.eye(4)
+        pose[0, 3] = seq
+        core.capture(seq, seq + 1, pose, [[1.0, 0.0, 0.0]])
+    msg = result(core.mission_id, 1, 0.0)
+    second = value(0, 1, 1.0 + translation)
+    second.pose.orientation.z = math.sin(math.radians(yaw_degrees) / 2)
+    second.pose.orientation.w = math.cos(math.radians(yaw_degrees) / 2)
+    # Keyframe 2 is newer than the report and is extrapolated from its latest
+    # correction; it must not make an otherwise consistent result fail.
+    msg.estimates.append(second)
+    assert core.solution(msg) is admitted
+    assert core.solution_results_rejected_inconsistent == (0 if admitted else 1)
+
+
+def test_epoch_retirement_does_not_count_an_inconsistent_report_as_accepted(
+    tmp_path, bridge_module
+):
+    import numpy as np
+    from autonomy.map_epochs import claim_map_epoch, read_peer_epochs
+
+    mission = str(uuid.uuid4())
+    claim_map_epoch(tmp_path, mission, "robot_0")
+    core = CslamMapper(
+        CorrectionAwareMapper(SubmapStore(tmp_path / "maps")),
+        "robot_0",
+        0,
+        mission,
+        {0: "robot_0", 1: "robot_1"},
+    )
+    for seq in range(2):
+        pose = np.eye(4)
+        pose[0, 3] = seq
+        core.capture(seq, seq + 1, pose, [[1.0, 0.0, 0.0]])
+    bridge = NS(
+        core=core,
+        root=tmp_path / mission / "robot_0",
+        solution_results_received=0,
+        solution_results_accepted=0,
+        solution_results_unchanged=0,
+        solution_results_deferred=0,
+        solution_count=0,
+    )
+    bridge._persist_peer_epochs = lambda: bridge_module.Bridge._persist_peer_epochs(
+        bridge
+    )
+    optimized = bridge_module.Bridge.optimized
+    msg = result(mission, 1, 0.0)
+    msg.robot_map_epochs = [0, 0]
+    msg.participant_robot_ids = [0, 1]
+    msg.estimates.append(value(0, 1, 1.0))
+    optimized(bridge, msg)
+    assert core.solution_participants == {0, 1}
+    assert core.solver_order == (1, 0)
+    assert counters(bridge) == (1, 1, 0, 0, 1)
+
+    # A peer restart retires the merged frame, resetting solver_order before
+    # the new report is rejected. That reset is not acceptance of the report.
+    msg.robot_map_epochs = [0, 1]
+    msg.solution_clock = 2
+    msg.estimates[1].pose.position.x = 3.0
+    optimized(bridge, msg)
+    assert core.solver_order == (0, -1)
+    assert core.solution_participants == {0}
+    assert core.poses == core.local_poses
+    assert core.solution_results_rejected_inconsistent == 1
+    assert read_peer_epochs(bridge.root)["robot_map_epochs"] == {
+        "robot_0": 0,
+        "robot_1": 1,
+    }
+    assert counters(bridge) == (2, 1, 0, 0, 1)
+
+    msg.solution_clock = 3
+    msg.estimates[1].pose.position.x = 1.0
+    optimized(bridge, msg)
+    assert counters(bridge) == (3, 2, 0, 0, 2)
+    assert core.solution_results_rejected_inconsistent == 1

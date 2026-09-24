@@ -98,6 +98,10 @@ SOLUTION_CHANGE_ROTATION_RAD = math.radians(0.5)
 SOLUTION_LARGE_CHANGE_TRANSLATION_M = 0.25
 SOLUTION_LARGE_CHANGE_ROTATION_RAD = math.radians(2.0)
 SOLUTION_ADOPTION_MIN_INTERVAL_S = 10.0
+# An optimizer may bend the chain to correct drift, but must not break an
+# odometry edge and reattach a rigid map segment at a false loop closure.
+SOLUTION_ODOMETRY_MAX_TRANSLATION_ERROR_M = 1.0
+SOLUTION_ODOMETRY_MAX_ROTATION_ERROR_RAD = math.radians(10.0)
 
 
 def pose_displacement(pose, previous) -> tuple[float, float]:
@@ -257,6 +261,7 @@ class CslamMapper:
         # The newest accepted result held back by the interval, or None when
         # the newest accepted result was adopted or moved nothing.
         self.deferred_solution: DeferredSolution | None = None
+        self.solution_results_rejected_inconsistent = 0
         self.mission_id, self.robot_names = mission_id, robot_names
         self.capture_provider = capture_provider(capture_provider_name)
         self.map_epoch = map_epoch
@@ -454,6 +459,23 @@ class CslamMapper:
             for key, local in self.local_poses.items()
         }
         poses[anchor] = anchor_pose
+        # Validate the effective candidate, including the anchor and poses
+        # extrapolated beyond the report, before adoption/deferred bookkeeping.
+        # Relative poses make this independent of a legitimate component merge.
+        for key, local in self.local_poses.items():
+            following = self.key(key.seq + 1)
+            if following not in self.local_poses:
+                continue
+            odometry_relative = np.linalg.inv(local) @ self.local_poses[following]
+            optimized_relative = np.linalg.inv(poses[key]) @ poses[following]
+            if pose_moved(
+                optimized_relative,
+                odometry_relative,
+                SOLUTION_ODOMETRY_MAX_TRANSLATION_ERROR_M,
+                SOLUTION_ODOMETRY_MAX_ROTATION_ERROR_RAD,
+            ):
+                self.solution_results_rejected_inconsistent += 1
+                return False
         # The largest move of any pose against the currently adopted poses
         # (not the last report), so deferred refinements accumulate. A new
         # anchor or a keyframe this frame has never placed is a merge, which
