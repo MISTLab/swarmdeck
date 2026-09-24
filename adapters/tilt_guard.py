@@ -144,7 +144,7 @@ class TiltGuard:
         if not self.enabled or goal is None:
             self.reset()
             return None
-        if goal != self._goal:  # a handle object, or a ROS 1 generation
+        if not _same_goal(goal, self._goal):
             self.reset()
             self._goal = goal
         if sample is None or self._fired:
@@ -191,6 +191,21 @@ def bridge_tilt_guard(bridge) -> TiltGuard:
         )
         bridge._tilt_guard = guard
     return guard
+
+
+def _same_goal(goal, previous) -> bool:
+    """Whether ``goal`` is the goal the guard already supervises.
+
+    A goal is a controller goal handle (sim, ROS 2) or a ROS 1 goal
+    generation. Handles compare by identity: rclpy's ``ClientGoalHandle``
+    ``__eq__``/``__ne__`` read ``other.goal_id``, which raises on ``None`` and
+    on generations. Generations are ints and compare by value.
+    """
+    if goal is previous:
+        return True
+    if type(goal) is int and type(previous) is int:
+        return goal == previous
+    return False
 
 
 def tilt_guard_tick(bridge, now: float | None = None) -> bool:

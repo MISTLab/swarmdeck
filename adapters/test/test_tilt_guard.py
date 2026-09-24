@@ -81,6 +81,44 @@ def test_pitch_past_the_limit_fails_within_one_tick():
     assert guard.observe(200.1, sample(pitch_deg=-30.0), object()) is not None
 
 
+class _RclpyLikeHandle:
+    """Compares like rclpy's ClientGoalHandle: ``other.goal_id`` or raise."""
+
+    def __init__(self, goal_id):
+        self._goal_id = goal_id
+
+    @property
+    def goal_id(self):
+        return self._goal_id
+
+    def __eq__(self, other):
+        return self._goal_id == other.goal_id
+
+    def __ne__(self, other):
+        return self._goal_id != other.goal_id
+
+
+def test_rclpy_goal_handles_are_supervised_without_comparing_to_none():
+    """Live tuf: every tick raised "'NoneType' object has no attribute
+    'goal_id'" because the first goal was compared with ``!=`` to None."""
+    guard = TiltGuard()
+    first, second = _RclpyLikeHandle(1), _RclpyLikeHandle(2)
+    ramp = [sample(pitch_deg=-0.5 * i, x=1.0) for i in range(49)]
+    ramp.append(sample(pitch_deg=-26.0, x=1.0))
+    tick, reason = feed(guard, ramp, first, dt=1.0)
+    assert (tick, reason is not None) == (49, True)
+    assert guard.observe(200.0, sample(pitch_deg=-30.0), first) is None
+    assert guard.observe(200.1, sample(pitch_deg=-30.0), second) is not None
+
+
+def test_ros1_generations_compare_by_value_beyond_small_int_caching():
+    guard = TiltGuard()
+    assert guard.observe(1.0, sample(pitch_deg=-30.0), 100_000) is not None
+    # An equal generation built at run time is not the same object.
+    same = int("100000")
+    assert guard.observe(1.1, sample(pitch_deg=-30.0), same) is None, "fires once"
+
+
 def test_steady_descent_of_a_ramp_with_progress_does_not_fail():
     guard = TiltGuard()
     goal = object()
