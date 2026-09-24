@@ -6,7 +6,8 @@ built. robot_0 then publishes a delta: one new submap, and every other
 submap moved by at most 5 mm. One stream request and one raster tick follow.
 The counters below must be the same at both map sizes. The linear work that
 remains (design 0.2: E1 ingest hashing, E6 pose validation, and this lane's
-interim index diff) is printed, not asserted.
+interim index diff and normalisation walk) is printed and asserted at its
+exact linear count, so any growth is deliberate.
 """
 
 from __future__ import annotations
@@ -87,17 +88,29 @@ def measure(size, tmp_path, monkeypatch):
         replica_owner, "_submap", lambda value: calls.append(1) or original(value)
     )
     before = dict(store.stats)
+
+    def visited():
+        streams = list(index._streams.values())
+        owners = replica_views._state(store).owners.values()
+        return (
+            sum(stream.log.stats.diff_visited for stream in streams),
+            sum(stream.log.stats.records_visited for stream in streams),
+            sum(state.stats["submaps_visited"] for state in owners),
+        )
+
+    diff_before, pages_before, normalised_before = visited()
     assert store.publish(ReplicaClient._delta(previous, current))
     page = index.stream_page(
         session, component, placements=placed, cursor=cursor, if_none_match=cursor
     )
     body = json.loads(page.body)
-    log = index._streams[(session, component, None)].log
     fleet["now"][0] = 2.0
     report = refresher.refresh(
         session, placements(session), deployment_raster.component_frames(session)
     )
+    diff_after, pages_after, normalised_after = visited()
     counted = {
+        "page selection records visited": pages_after - pages_before,
         "stored bodies decoded": store.stats["stored_bodies_decoded"]
         - before["stored_bodies_decoded"],
         "chunk stats": store.stats["chunks_statted"] - before["chunks_statted"],
@@ -118,7 +131,8 @@ def measure(size, tmp_path, monkeypatch):
             state.stats["pose_updates_checked"]
             for state in replica_views._state(store).owners.values()
         ),
-        "interim index diff (records)": len(log.records),
+        "interim index diff (records visited)": diff_after - diff_before,
+        "normalisation submaps visited": normalised_after - normalised_before,
     }
     next(fleet_fixture, None)
     return counted, linear
@@ -146,6 +160,14 @@ def test_one_keyframe_costs_one_submap(sizes, tmp_path, monkeypatch):
     print(f"\nper-keyframe counters at {sizes}: {small}")
     print(f"linear work (stated exceptions), small: {small_linear}")
     print(f"linear work (stated exceptions), large: {large_linear}")
+    # The linear work, asserted exactly so any growth is deliberate. The
+    # index diff compares the composite stream (2n held, 2n + 1 desired),
+    # robot_0's owner stream (n held, n + 1 desired) and robot_1's (n, n):
+    # 8n + 2. Normalisation walks robot_0's n + 1 submaps (journal path).
+    for n, linear in ((sizes[0], small_linear), (sizes[1], large_linear)):
+        assert linear["interim index diff (records visited)"] == 8 * n + 2
+        assert linear["normalisation submaps visited"] == n + 1
+        assert linear["E6 pose updates checked"] == 2 * n // 3
     small_bytes, large_bytes = small.pop("page bytes"), large.pop("page bytes")
     assert small == large
     assert small_bytes < 2048 and large_bytes < 2048
@@ -153,6 +175,7 @@ def test_one_keyframe_costs_one_submap(sizes, tmp_path, monkeypatch):
     assert small["chunk stats"] == 2
     assert small["submaps through the schema"] == 1
     assert small["page entries"] == 1 and small["page records"] == 1
+    assert small["page selection records visited"] <= 2
     assert small["page transforms"] == 1  # the new submap's; 4 mm moves are not sent
     assert small["raster contributions"] == 2  # component and world frame
     assert small["raster rebuilt"] == 0 and small["raster status"] == "built"

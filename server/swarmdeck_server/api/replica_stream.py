@@ -192,6 +192,9 @@ class StreamStats:
 
     batches: int = 0
     records_visited: int = 0
+    # The state diff (``update``): held slots and desired records compared.
+    # Linear in the stream's records: the index's stated interim exception.
+    diff_visited: int = 0
     bytes_rendered: int = 0
     pages_rendered: int = 0
     fragments_encoded: int = 0
@@ -271,6 +274,7 @@ class StreamLog:
             ("unplace", key) for key in self.placement_of if key not in placements
         )
         unplaced = {self.placement_of[op[1]] for op in ops if op[0] == "unplace"}
+        self.stats.diff_visited += len(self.slot_of) + len(records)
         for submap_id, slot in self.slot_of.items():
             if (
                 submap_id not in records
