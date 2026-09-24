@@ -1,4 +1,3 @@
-import type { MapRobot } from '../map/mapRobot.ts';
 import type { ReplicaTacticalSelection } from './replicaTactical.ts';
 import { sameDrawnValue } from '../../stores/sameFieldValue.ts';
 
@@ -32,6 +31,12 @@ export interface LiveReplicaRobot {
   global_planned_path: LiveReplicaPoint[];
   local_planned_path: LiveReplicaPoint[];
   freshness: LiveReplicaFreshness;
+  /** The run of the robot's map epoch the telemetry was fenced with. */
+  run_id?: string;
+  /** The frame revision of the robot's own authority. */
+  solution_order?: [number, number];
+  /** A deployment composite member's own component and frame revision. */
+  member?: { component_id: string; solution_order: [number, number] };
   robot_type?: string;
   nav_status?: string;
   mode?: string;
@@ -176,6 +181,15 @@ function freshness(value: unknown): LiveReplicaFreshness {
   };
 }
 
+function member(value: unknown): { component_id: string; solution_order: [number, number] } {
+  if (!value || typeof value !== 'object') invalid('robot.member is invalid');
+  const item = value as Record<string, unknown>;
+  return Object.freeze({
+    component_id: text(item.component_id, 'robot.member.component_id'),
+    solution_order: solutionOrder(item.solution_order)
+  });
+}
+
 function robot(value: unknown, frame: { mission_id: string; component_id: string }): LiveReplicaRobot {
   if (!value || typeof value !== 'object') invalid('robot is invalid');
   const item = value as Record<string, unknown>;
@@ -197,6 +211,9 @@ function robot(value: unknown, frame: { mission_id: string; component_id: string
     global_planned_path: path(item.global_planned_path ?? [], 'robot.global_planned_path'),
     local_planned_path: path(item.local_planned_path ?? [], 'robot.local_planned_path'),
     freshness: freshness(item.freshness),
+    ...(item.run_id === undefined ? {} : { run_id: text(item.run_id, 'robot.run_id') }),
+    ...(item.solution_order === undefined ? {} : { solution_order: solutionOrder(item.solution_order) }),
+    ...(item.member === undefined ? {} : { member: member(item.member) }),
     robot_type: typeof item.robot_type === 'string' ? item.robot_type : undefined,
     nav_status: typeof item.nav_status === 'string' ? item.nav_status : undefined,
     mode: typeof item.mode === 'string' ? item.mode : undefined
@@ -241,158 +258,30 @@ export async function fetchLiveReplicaFrame(
   return frame;
 }
 
-function transformPoint(pointValue: LiveReplicaPoint, transform: number[][]): LiveReplicaPoint {
-  return {
-    x: transform[0][0] * pointValue.x + transform[0][1] * pointValue.y + transform[0][2] * pointValue.z + transform[0][3],
-    y: transform[1][0] * pointValue.x + transform[1][1] * pointValue.y + transform[1][2] * pointValue.z + transform[1][3],
-    z: transform[2][0] * pointValue.x + transform[2][1] * pointValue.y + transform[2][2] * pointValue.z + transform[2][3]
-  };
-}
-
-function transformYaw(yaw: number, transform: number[][]): number {
-  const x = transform[0][0] * Math.cos(yaw) + transform[0][1] * Math.sin(yaw);
-  const y = transform[1][0] * Math.cos(yaw) + transform[1][1] * Math.sin(yaw);
-  return Math.atan2(y, x);
-}
-
-interface ProjectedLiveRobotGeometry {
-  transform: number[][];
-  pose: LiveReplicaPoint;
-  poseYaw: number;
-  goal: LiveReplicaPoint | null;
-  plannedPath: LiveReplicaPoint[];
-  globalPlannedPath: LiveReplicaPoint[];
-  localPlannedPath: LiveReplicaPoint[];
-  poseSource: LiveReplicaPose;
-  goalSource: LiveReplicaRobot['goal'];
-  plannedPathSource: LiveReplicaPoint[];
-  globalPlannedPathSource: LiveReplicaPoint[];
-  localPlannedPathSource: LiveReplicaPoint[];
-}
-
-const projectedRobotGeometry = new WeakMap<LiveReplicaRobot, ProjectedLiveRobotGeometry>();
-const emptyPath = Object.freeze([]) as unknown as LiveReplicaPoint[];
-
-function projectedPath(values: LiveReplicaPoint[], transform: number[][]): LiveReplicaPoint[] {
-  return Object.freeze(
-    values.map((value) => Object.freeze(transformPoint(value, transform)))
-  ) as unknown as LiveReplicaPoint[];
-}
-
-function projectedGeometry(robot: LiveReplicaRobot): ProjectedLiveRobotGeometry {
-  const cached = projectedRobotGeometry.get(robot);
-  if (cached && cached.transform === robot.T_component_navigation &&
-      cached.poseSource === robot.pose && cached.goalSource === robot.goal &&
-      cached.plannedPathSource === robot.planned_path &&
-      cached.globalPlannedPathSource === robot.global_planned_path &&
-      cached.localPlannedPathSource === robot.local_planned_path) {
-    return cached;
-  }
-  const pose = transformPoint(robot.pose, robot.T_component_navigation);
-  const goal = robot.goal ? transformPoint(robot.goal, robot.T_component_navigation) : null;
-  const result: ProjectedLiveRobotGeometry = {
-    transform: robot.T_component_navigation,
-    pose,
-    poseYaw: transformYaw(robot.pose.yaw, robot.T_component_navigation),
-    goal: goal ? Object.freeze(goal) : null,
-    plannedPath: projectedPath(robot.planned_path, robot.T_component_navigation),
-    globalPlannedPath: projectedPath(robot.global_planned_path, robot.T_component_navigation),
-    localPlannedPath: projectedPath(robot.local_planned_path, robot.T_component_navigation),
-    poseSource: robot.pose,
-    goalSource: robot.goal,
-    plannedPathSource: robot.planned_path,
-    globalPlannedPathSource: robot.global_planned_path,
-    localPlannedPathSource: robot.local_planned_path
-  };
-  projectedRobotGeometry.set(robot, result);
-  return result;
-}
-
-/** Which parts of a live robot are still drawn this long after its frame was received. */
-export function liveRobotFreshness(robot: LiveReplicaRobot, elapsedS: number) {
-  return {
-    pose: robot.freshness.pose_s + elapsedS <= LIVE_REPLICA_FRESHNESS_BUDGET_S,
-    goal: robot.goal !== null && robot.freshness.goal_s !== null &&
-      robot.freshness.goal_s + elapsedS <= LIVE_REPLICA_FRESHNESS_BUDGET_S,
-    path: robot.freshness.path_s !== null &&
-      robot.freshness.path_s + elapsedS <= LIVE_REPLICA_FRESHNESS_BUDGET_S
-  };
-}
-
 /**
- * Whether replacing the live frame `previous` with `next` can change what the
- * map draws at `now` (milliseconds, the clock `receivedAt` is on).
+ * Whether replacing the live frame `previous` with `next` changes a robot's
+ * registration: the frame's identity, or a robot's mission, component, run,
+ * navigation frame, frame revision or placement.
  *
- * The frame is polled once a second and every poll carries new freshness ages,
- * so a parked fleet would otherwise redraw the map at the poll rate. The
- * coordinates are compared to a micrometre (`sameDrawnValue`), and the ages
- * matter only through whether each pose, goal and path is fresh. The previous
- * frame may have been drawn fresh when it arrived and stale by a later redraw,
- * so the next frame redraws unless it agrees with both.
+ * The frame is polled once a second and carries new poses and freshness ages
+ * every time, but the maps draw poses and routes from each robot's own
+ * robot_state; the frame only registers them. Coordinates are compared to a
+ * micrometre (`sameDrawnValue`).
  */
-export function liveReplicaDrawChanged(
+export function liveRegistrationChanged(
   previous: LiveReplicaSelection | null,
-  next: LiveReplicaSelection | null,
-  now: number
+  next: LiveReplicaSelection | null
 ): boolean {
   if (!previous || !next) return previous !== next;
-  const before = previous.frame;
-  const after = next.frame;
-  if (before.robots.length !== after.robots.length) return true;
-  const previousAge = (now - previous.receivedAt) / 1000;
-  const nextAge = (now - next.receivedAt) / 1000;
-  for (let i = 0; i < after.robots.length; i++) {
-    const { freshness: _previousFreshness, ...beforeRobot } = before.robots[i];
-    const { freshness: _nextFreshness, ...afterRobot } = after.robots[i];
-    if (!sameDrawnValue(beforeRobot, afterRobot)) return true;
-    const fresh = liveRobotFreshness(after.robots[i], nextAge);
-    for (const drawn of [
-      liveRobotFreshness(before.robots[i], 0),
-      liveRobotFreshness(before.robots[i], previousAge)
-    ]) {
-      if (drawn.pose !== fresh.pose || drawn.goal !== fresh.goal || drawn.path !== fresh.path) return true;
-    }
-  }
-  return !sameDrawnValue({ ...before, robots: [] }, { ...after, robots: [] });
-}
-
-/**
- * When the next drawn pose, goal or path of `live` goes stale, in the clock of
- * `receivedAt`, or null when nothing drawn is still fresh at `now`.
- *
- * An item is fresh while its age is at most the budget, so the returned time
- * is one millisecond past the last fresh instant.
- */
-export function liveReplicaFreshnessDeadline(live: LiveReplicaSelection | null, now: number): number | null {
-  if (!live) return null;
-  let next: number | null = null;
-  for (const robot of live.frame.robots) {
-    const ages = [robot.freshness.pose_s];
-    if (robot.goal !== null && robot.freshness.goal_s !== null) ages.push(robot.freshness.goal_s);
-    if (robot.freshness.path_s !== null) ages.push(robot.freshness.path_s);
-    for (const age of ages) {
-      const lastFresh = live.receivedAt + (LIVE_REPLICA_FRESHNESS_BUDGET_S - age) * 1000;
-      if (lastFresh >= now && (next === null || lastFresh + 1 < next)) next = lastFresh + 1;
-    }
-  }
-  return next;
-}
-
-export function liveRobotToMapRobot(robot: LiveReplicaRobot, base?: MapRobot, elapsedS = 0): MapRobot {
-  const geometry = projectedGeometry(robot);
-  const fresh = liveRobotFreshness(robot, elapsedS);
-  return {
-    ...base,
-    robot_id: robot.robot_id,
-    robot_type: robot.robot_type ?? base?.robot_type,
-    pose: { x: geometry.pose.x, y: geometry.pose.y, z: geometry.pose.z, yaw: geometry.poseYaw },
-    goal: fresh.goal ? geometry.goal : null,
-    planned_path: fresh.path ? geometry.plannedPath : emptyPath,
-    global_planned_path: fresh.path ? geometry.globalPlannedPath : emptyPath,
-    local_planned_path: fresh.path ? geometry.localPlannedPath : emptyPath,
-    nav_status: (robot.nav_status as MapRobot['nav_status']) ?? base?.nav_status,
-    mode: (robot.mode as MapRobot['mode']) ?? base?.mode
-  };
+  const registration = (frame: LiveReplicaFrame) => ({
+    ...frame,
+    robots: frame.robots.map((robot) => [
+      robot.robot_id, robot.mission_id, robot.component_id, robot.navigation_frame,
+      robot.run_id ?? null, robot.solution_order ?? null, robot.member ?? null,
+      robot.T_component_navigation
+    ])
+  });
+  return !sameDrawnValue(registration(previous.frame), registration(next.frame));
 }
 
 export async function postLiveReplicaGoal(

@@ -1,21 +1,17 @@
 import {
   fetchLiveReplicaFrame,
-  liveReplicaDrawChanged,
-  liveReplicaFreshnessDeadline,
+  liveRegistrationChanged,
   type LiveReplicaFrame,
   type LiveReplicaSelection
 } from './liveReplicaFrame.ts';
 import { replicaSelectionKey, type ReplicaTacticalSelection } from './replicaTactical.ts';
-import { DeadlineWakeup, type WakeTimers } from './renderScheduler.ts';
 
 /** How long one live telemetry request may take before it is abandoned. */
 export const LIVE_REPLICA_TIMEOUT_MS = 1500;
 
 export interface LiveReplicaPollHooks {
-  /** What the map draws from the live frame changed. */
-  onDrawChange(): void;
-  /** Something drawn from the live frame went stale on its own clock. */
-  onExpire(): void;
+  /** A robot's registration in the live frame changed (`liveRegistrationChanged`). */
+  onRegistrationChange(): void;
   /** Whether a response is still wanted: live mode on and a replica selected. */
   stillWanted(): boolean;
 }
@@ -23,7 +19,6 @@ export interface LiveReplicaPollHooks {
 export interface LiveReplicaPollDeps {
   fetchFrame: (selection: ReplicaTacticalSelection, signal: AbortSignal) => Promise<LiveReplicaFrame | null>;
   clock: () => number;
-  timers?: WakeTimers;
   setTimeout: (run: () => void, ms: number) => unknown;
   clearTimeout: (handle: unknown) => void;
 }
@@ -36,14 +31,16 @@ const browserDeps: LiveReplicaPollDeps = {
 };
 
 /**
- * The live robot telemetry drawn over a replica in the 3D map, apart from
- * the Svelte view.
+ * The live frame that registers robots over a replica, apart from the Svelte
+ * view.
  *
  * It holds the latest verified frame for the selected replica, polls for the
- * next one without overlapping requests, drops everything when the selection
- * changes, and wakes the view when a drawn pose, goal or path expires. The
- * frame is not reactive: every poll carries new freshness ages, so the view
- * is told only when what it draws changed (`liveReplicaDrawChanged`).
+ * next one without overlapping requests, and drops everything when the
+ * selection changes. A slow or failed poll keeps the last verified frame: the
+ * maps draw each robot from its own robot_state and hide it when that goes
+ * stale (`liveTelemetry.ts`), not when this frame is old. The frame is not
+ * reactive: every poll carries new poses and ages, so the view is told only
+ * when a registration changed (`liveRegistrationChanged`).
  */
 export class LiveReplicaPoll {
   private live: LiveReplicaSelection | null = null;
@@ -51,30 +48,22 @@ export class LiveReplicaPoll {
   private pending: AbortController | null = null;
   private readonly hooks: LiveReplicaPollHooks;
   private readonly deps: LiveReplicaPollDeps;
-  private readonly wakeup: DeadlineWakeup;
 
   constructor(hooks: LiveReplicaPollHooks, deps: Partial<LiveReplicaPollDeps> = {}) {
     this.hooks = hooks;
     this.deps = { ...browserDeps, ...deps };
-    this.wakeup = new DeadlineWakeup(
-      (now) => liveReplicaFreshnessDeadline(this.live, now),
-      () => hooks.onExpire(),
-      this.deps.clock,
-      this.deps.timers
-    );
   }
 
-  /** The latest verified frame and when its request started. */
+  /** The latest verified frame and when its response arrived. */
   get current(): LiveReplicaSelection | null {
     return this.live;
   }
 
-  /** Replace the frame, re-arming the expiry wake-up; null forgets it. */
+  /** Replace the frame; null forgets it. */
   set(next: LiveReplicaSelection | null) {
-    const redraw = liveReplicaDrawChanged(this.live, next, this.deps.clock());
+    const changed = liveRegistrationChanged(this.live, next);
     this.live = next;
-    this.wakeup.arm();
-    if (redraw) this.hooks.onDrawChange();
+    if (changed) this.hooks.onRegistrationChange();
   }
 
   /**
@@ -94,18 +83,16 @@ export class LiveReplicaPoll {
     if (this.pending) return;
     const key = replicaSelectionKey(selection);
     const controller = new AbortController();
-    const startedAt = this.deps.clock();
     const timeout = this.deps.setTimeout(() => controller.abort(), LIVE_REPLICA_TIMEOUT_MS);
     this.pending = controller;
     try {
       const frame = await this.deps.fetchFrame(selection, controller.signal);
       if (key !== this.key || !this.hooks.stillWanted()) return;
-      if (frame) this.set({ frame, receivedAt: startedAt });
-      // A 404/409 retains the last verified overlay until its three-second
-      // freshness budget expires; this avoids blinking during a frame swap.
+      if (frame) this.set({ frame, receivedAt: this.deps.clock() });
+      // A 404/409, a failure or an abandoned request keeps the last verified
+      // registration; each robot's own telemetry decides whether it is drawn.
     } catch {
-      // Keep the last coherent live telemetry through a transient response
-      // failure; the freshness budget hides it once it is no longer current.
+      // Keep the last verified registration through a failure or an abort.
     } finally {
       this.deps.clearTimeout(timeout);
       if (this.pending === controller) this.pending = null;
@@ -114,6 +101,5 @@ export class LiveReplicaPoll {
 
   dispose() {
     this.pending?.abort();
-    this.wakeup.cancel();
   }
 }

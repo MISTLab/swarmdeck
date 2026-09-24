@@ -33,9 +33,10 @@
  * - `review.*` — the detection crystals and the selected detection popover.
  * - `replicaTactical.selection` / `preference` — which cloud is displayed,
  *   whether live overlays are drawn on it, and whether follow mode applies.
- * - `liveReplicaRevision` — the live robot frame drawn on a replica. It is
- *   polled every second with new freshness ages, so it is counted only when
- *   what it draws changed (`liveReplicaDrawChanged`).
+ * - `liveReplicaRevision` — the live frame registering robots on a replica.
+ *   It is polled every second with new poses and ages, so it is counted only
+ *   when a registration changed (`liveRegistrationChanged`); the robots
+ *   themselves are drawn from the fleet's robot_state.
  *
  * Not listed, deliberately: `navigation.goalMode` only moves the ground
  * reticle, which follows the pointer and is redrawn by the pointer handler.

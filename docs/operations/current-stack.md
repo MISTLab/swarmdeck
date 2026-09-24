@@ -145,8 +145,18 @@ The 2D raster and all 3D rendering modes share one Global scope: the largest
 verified component (then raster area and name break ties), falling back to the
 deployment composite. Selecting a robot does not switch Global to its smaller,
 disconnected component; use that robot's Local view instead. Both dimensions
-use the same enabled, scope-qualified robot list and live-frame freshness
-budget. Expired telemetry hides the robot in both, even after switching to 2D.
+use the same enabled, scope-qualified robot list. Over a live replica the
+once-a-second live-frame poll only registers each robot: its mission,
+component, map-epoch run, frame revision and, in the deployment composite, its
+placement. The robot and its routes are drawn from its own `robot_state`, and
+it is hidden in both dimensions when that telemetry is more than 3 s old
+(authority age plus time since it arrived; the server's keep-alive repeat of a
+silent robot does not count) or no longer matches its registration. A slow or
+abandoned live-frame poll keeps the last verified registration until a newer
+frame, a selection change or a robot map reset replaces it. The server answers
+that poll from its last verified registration while it re-verifies it in the
+background, waiting at most 0.2 s for the new one
+(`server/swarmdeck_server/api/replica_live.py`).
 A raster that cannot place an otherwise qualified robot still names it under
 **Not on this raster** rather than guessing its position.
 

@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   fetchLiveReplicaFrame,
-  liveRobotToMapRobot,
   postLiveReplicaGoal,
   parseLiveReplicaFrame
 } from '../src/lib/components/map3d/liveReplicaFrame.ts';
@@ -123,8 +122,11 @@ test('bounded mocked UI contract covers Global/Local source scopes, live icons, 
 
     const frame = await fetchLiveReplicaFrame(globalSelection);
     assert.ok(frame);
-    const robot = liveRobotToMapRobot(parseLiveReplicaFrame(frame).robots[0]);
-    assert.deepEqual(robot.pose, { x: 5, y: 7, z: 0, yaw: 0 });
+    // The frame registers the robot; its icon is drawn from its robot_state
+    // (tests/liveTelemetry.test.ts).
+    const robot = parseLiveReplicaFrame(frame).robots[0];
+    assert.equal(robot.navigation_frame, 'robot_7/map');
+    assert.deepEqual(robot.T_component_navigation[0], [1, 0, 0, 4]);
     await postLiveReplicaGoal(globalSelection, 'robot_7', [1, 1], { x: 5, y: 7, z: 0, yaw: 0 });
 
     assert.ok(requests.some((request) => request.startsWith('GET /api/autonomy/replicas/components/view/')));

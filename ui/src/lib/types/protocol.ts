@@ -43,6 +43,26 @@ export interface Point {
   z?: number;
 }
 
+/**
+ * A robot's mapping authority as the server validated it
+ * (`autonomy/live_mapping.py`), without the routes, which robot_state sends
+ * only at the top level. The pose is in the robot's navigation frame.
+ */
+export interface LiveMapping {
+  robot_id: string;
+  mission_id: string;
+  component_id: string;
+  navigation_frame: string;
+  robot_map_epoch: number;
+  run_id: string;
+  solution_order: [number, number];
+  T_component_navigation: number[][];
+  /** Seconds since the robot last heard its authority, when it sent this. */
+  authority_age_s: number;
+  pose: Pose;
+  goal: (Point & { yaw?: number }) | null;
+}
+
 /** Chassis polygon in the robot's base frame, x forward / y left. */
 export type Footprint = [number, number][];
 
@@ -119,7 +139,14 @@ export interface RobotState extends Stamps {
   global_planned_path?: Point[];
   /** Local controller trajectory currently selected for execution. */
   local_planned_path?: Point[];
+  /**
+   * The placement that moved this robot's navigation-frame pose, goal and
+   * routes into the shared world frame; absent when it reports in that frame.
+   * `z` is absent from older servers and then reads as 0.
+   */
   navigation_transform?: Pose;
+  /** The robot's current mapping authority; null while it has none or is offline. */
+  live_mapping?: LiveMapping | null;
   capabilities: Capability[];
   unattended_s: number;
   online: boolean;

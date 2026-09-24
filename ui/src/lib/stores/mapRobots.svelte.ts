@@ -4,6 +4,8 @@ import { mapStore } from './mapstore.svelte';
 import { replicaCatalogue } from './replicaCatalogue.svelte';
 import { replicaTactical } from './replicaTactical.svelte';
 import { LiveReplicaPoll } from '$lib/components/map3d/liveReplicaPoll';
+import { liveTelemetryDeadline, type LiveTelemetrySample } from '$lib/components/map3d/liveTelemetry';
+import { DeadlineWakeup } from '$lib/components/map3d/renderScheduler';
 import { replicaSelectionKey } from '$lib/components/map3d/replicaTactical';
 import { localRobotOf, qualifiedMapRobotIds, type MapReplicaRegistration } from '$lib/components/map/mapMembership';
 
@@ -13,16 +15,29 @@ let cloudRequired = $state(false);
 let cloud = $state<{ key: string; registration: MapReplicaRegistration | null } | null>(null);
 const changed = () => { revision = untrack(() => revision) + 1; };
 const poll = new LiveReplicaPoll({
-  onDrawChange: changed,
-  onExpire: () => {
-    freshnessRevision = untrack(() => freshnessRevision) + 1;
-    changed();
-  },
+  onRegistrationChange: changed,
   stillWanted: () => replicaTactical.preference === 'auto' && Boolean(replicaTactical.selection)
 });
+const telemetry = (robotId: string): LiveTelemetrySample => ({
+  state: fleet.get(robotId),
+  seenAt: fleet.liveMappingSeenAt(robotId)
+});
+// Wakes the maps when a drawn robot's own telemetry goes stale, since nothing
+// else changes then: its robot_state simply stops arriving.
+const expiry = new DeadlineWakeup(
+  (now) => liveTelemetryDeadline(poll.current?.frame ?? null, telemetry, now),
+  () => {
+    freshnessRevision = untrack(() => freshnessRevision) + 1;
+    changed();
+  }
+);
+let previousIds: string[] = [];
 
 const ids = $derived.by(() => {
   void revision;
+  // Every robot_state, including a keep-alive with a new authority reading,
+  // can make a robot current or stale.
+  void fleet.revision;
   const selection = replicaTactical.selection;
   const entry = replicaCatalogue.catalogue?.components.find((entry) =>
     entry.session_id === selection?.sessionId && entry.component_id === selection?.componentId);
@@ -31,7 +46,7 @@ const ids = $derived.by(() => {
   const registration = cloudRequired
     ? (selection && cloud?.key === replicaSelectionKey(selection) ? cloud.registration : null)
     : entry ? { frameId: entry.frame_id, solutionOrder: entry.solution_order } : null;
-  return qualifiedMapRobotIds(fleet.robotIds.map((robot_id) => ({ robot_id })), {
+  const next = qualifiedMapRobotIds(fleet.robotIds.map((robot_id) => ({ robot_id })), {
     localRobot: localRobotOf(mapStore.viewMode, mapStore.viewRobot),
     members: mapStore.globalMapMembers,
     isEnabled: (id) => fleet.isEnabled(id),
@@ -39,8 +54,15 @@ const ids = $derived.by(() => {
     readOnly: replicaTactical.preference === 'component',
     live: poll.current,
     registration,
+    telemetry,
     now: performance.now()
   });
+  // Arming a timer writes no state; the deadline moves with every reading.
+  untrack(() => expiry.arm());
+  // The same list keeps its reference, so telemetry that changes nobody's
+  // membership does not redraw either map.
+  if (next.length === previousIds.length && next.every((id, i) => id === previousIds[i])) return previousIds;
+  return (previousIds = next);
 });
 
 /** MapView owns this poll's lifecycle; dimension switches never stop telemetry. */
@@ -49,6 +71,7 @@ export const mapRobots = {
   get revision() { return revision; },
   get freshnessRevision() { return freshnessRevision; },
   get live() { return poll.current; },
+  telemetry,
   select() {
     const selection = replicaTactical.selection;
     poll.select(replicaTactical.preference === 'auto' && selection ? replicaSelectionKey(selection) : '');
@@ -62,5 +85,5 @@ export const mapRobots = {
     cloud = { key, registration };
   },
   clear() { poll.set(null); },
-  dispose() { poll.select(''); poll.dispose(); }
+  dispose() { poll.select(''); poll.dispose(); expiry.cancel(); }
 };

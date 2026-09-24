@@ -77,6 +77,13 @@ function persistTargetRobot(id: string | null) {
   } catch {}
 }
 
+/**
+ * When each robot's current `live_mapping` was first received, on the
+ * `performance.now()` clock. Not reactive: readers follow `revision`, which
+ * advances with every new authority reading.
+ */
+const liveMappingSeenAt = new Map<string, number>();
+
 let targetRobot = getStoredTargetRobot();
 let targetMatched = false;
 
@@ -140,6 +147,11 @@ export const fleet = {
     return state.robots[id];
   },
 
+  /** When this robot's current mapping authority reading arrived; see `LiveTelemetrySample`. */
+  liveMappingSeenAt(id: string): number | undefined {
+    return liveMappingSeenAt.get(id);
+  },
+
   isEnabled(id: string): boolean {
     return configOf(id)?.enabled !== false;
   },
@@ -195,8 +207,14 @@ export const fleet = {
     // A message that repeats what the store already holds is dropped here:
     // the server sends a keep-alive for robots that have not changed, and a
     // write would invalidate every reader of the fleet at that cadence.
-    const update = mergeRobotState(state.robots[msg.robot_id], msg);
+    const previous = state.robots[msg.robot_id];
+    const update = mergeRobotState(previous, msg);
     if (!update.changed) return;
+    // A keep-alive repeating the same authority keeps its reference (and its
+    // authority_age_s): the robot has said nothing new since.
+    if (update.value.live_mapping !== previous?.live_mapping) {
+      liveMappingSeenAt.set(msg.robot_id, performance.now());
+    }
     state.robots[msg.robot_id] = update.value;
     state.revision++;
     if (update.drawable) state.sceneRevision++;
@@ -217,6 +235,7 @@ export const fleet = {
 
   remove(id: string) {
     delete state.robots[id];
+    liveMappingSeenAt.delete(id);
     trails.clear(id);
     state.revision++;
     state.sceneRevision++;
@@ -275,6 +294,7 @@ export const fleet = {
 
   reset() {
     state.robots = {};
+    liveMappingSeenAt.clear();
     state.order = [];
     state.selected = [];
     state.activeCamera = null;

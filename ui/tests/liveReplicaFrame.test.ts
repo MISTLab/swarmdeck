@@ -1,10 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  LIVE_REPLICA_FRESHNESS_BUDGET_S,
-  liveRobotToMapRobot,
-  liveReplicaDrawChanged,
-  liveReplicaFreshnessDeadline,
+  liveRegistrationChanged,
   liveReplicaMatchesSelection,
   parseLiveReplicaFrame,
   postLiveReplicaGoal
@@ -44,41 +41,21 @@ function payload() {
   };
 }
 
-test('live telemetry validates frame identity and transforms navigation data into component coordinates', () => {
-  const frame = parseLiveReplicaFrame(payload());
-  const robot = liveRobotToMapRobot(frame.robots[0], undefined);
-  assert.deepEqual(robot.pose, { x: 8, y: 21, z: 1, yaw: Math.PI / 2 });
-  assert.deepEqual(robot.goal, { x: 8, y: 22, z: 1 });
-  assert.deepEqual(robot.global_planned_path, [{ x: 8, y: 21, z: 1 }, { x: 8, y: 23, z: 1 }]);
-  assert.equal(robot.nav_status, 'active');
-});
-
-test('stale goal and paths are suppressed while pose freshness remains independently bounded', () => {
-  const frame = parseLiveReplicaFrame(payload());
-  frame.robots[0].freshness.goal_s = LIVE_REPLICA_FRESHNESS_BUDGET_S;
-  frame.robots[0].freshness.path_s = LIVE_REPLICA_FRESHNESS_BUDGET_S;
-  const robot = liveRobotToMapRobot(frame.robots[0], undefined, 0.01);
-  assert.equal(robot.goal, null);
-  assert.deepEqual(robot.planned_path, []);
-  assert.deepEqual(robot.pose, { x: 8, y: 21, z: 1, yaw: Math.PI / 2 });
-});
-
-test('reuses projected geometry while freshness changes independently', () => {
-  const frame = parseLiveReplicaFrame(payload());
-  const robot = frame.robots[0];
-  const first = liveRobotToMapRobot(robot, undefined, 0);
-  const second = liveRobotToMapRobot(robot, undefined, 1);
-  assert.equal(first.planned_path, second.planned_path);
-  assert.equal(first.global_planned_path, second.global_planned_path);
-  assert.equal(first.local_planned_path, second.local_planned_path);
-  robot.freshness.path_s = LIVE_REPLICA_FRESHNESS_BUDGET_S;
-  robot.freshness.goal_s = LIVE_REPLICA_FRESHNESS_BUDGET_S;
-  const expired = liveRobotToMapRobot(robot, undefined, 0.01);
-  assert.deepEqual(expired.planned_path, []);
-  assert.deepEqual(expired.goal, null);
-  const freshAgain = liveRobotToMapRobot(robot, undefined, 0);
-  assert.equal(freshAgain.planned_path, first.planned_path);
-  assert.equal(freshAgain.goal, first.goal);
+test('a live robot carries its registration: run, own frame revision and composite member', () => {
+  const plain = parseLiveReplicaFrame(payload()).robots[0];
+  assert.equal(plain.run_id, undefined);
+  assert.equal(plain.member, undefined);
+  const value = payload();
+  Object.assign(value.robots[0], {
+    run_id: 'run-a', solution_order: [2, 5],
+    member: { component_id: 'component:a', solution_order: [0, -1] }
+  });
+  const robot = parseLiveReplicaFrame(value).robots[0];
+  assert.equal(robot.run_id, 'run-a');
+  assert.deepEqual(robot.solution_order, [2, 5]);
+  assert.deepEqual(robot.member, { component_id: 'component:a', solution_order: [0, -1] });
+  Object.assign(value.robots[0], { member: { component_id: '', solution_order: [0, -1] } });
+  assert.throws(() => parseLiveReplicaFrame(value), /member.component_id/);
 });
 
 test('telemetry rejects non-rigid transforms and mismatched robot component identity', () => {
@@ -140,72 +117,36 @@ test('initial frame sentinel is explicit and missing solution order is rejected'
   assert.throws(() => parseLiveReplicaFrame(missing), /solution_order/);
 });
 
-test('a live frame that repeats a parked robot one poll later does not redraw', () => {
-  const previous = { frame: parseLiveReplicaFrame(payload()), receivedAt: 1000 };
-  const repeated = payload();
-  // Only the freshness ages advance, and the pose comes back with last-digit noise.
-  repeated.robots[0].freshness = { pose_s: 0.82, goal_s: 0.9, path_s: 0.9 };
-  repeated.robots[0].pose = { x: 1.0000000000000002, y: 2, z: 0, yaw: 0 };
-  const next = { frame: parseLiveReplicaFrame(repeated), receivedAt: 2000 };
-  assert.equal(liveReplicaDrawChanged(previous, next, 2000), false);
-});
-
-test('a live frame that moves a robot, or changes the frame, redraws', () => {
+test('a live frame that only moves robots or ages their telemetry keeps the registration', () => {
   const previous = { frame: parseLiveReplicaFrame(payload()), receivedAt: 1000 };
   const moved = payload();
-  moved.robots[0].pose = { x: 1.01, y: 2, z: 0, yaw: 0 };
-  assert.equal(liveReplicaDrawChanged(previous, { frame: parseLiveReplicaFrame(moved), receivedAt: 2000 }, 2000), true);
-  const reframed = payload();
-  reframed.frame_id = 'component_frame_2';
-  assert.equal(liveReplicaDrawChanged(previous, { frame: parseLiveReplicaFrame(reframed), receivedAt: 2000 }, 2000), true);
-  const joined = payload();
-  joined.robots.push({ ...joined.robots[0], robot_id: 'robot-b' });
-  assert.equal(liveReplicaDrawChanged(previous, { frame: parseLiveReplicaFrame(joined), receivedAt: 2000 }, 2000), true);
+  // The maps draw poses from robot_state; the frame only registers robots.
+  moved.robots[0].freshness = { pose_s: 2.9, goal_s: 2.9, path_s: 2.9 };
+  moved.robots[0].pose = { x: 7, y: 2, z: 0, yaw: 1 };
+  moved.robots[0].planned_path = [];
+  moved.robots[0].T_component_navigation[0][3] = 10.0000000001;
+  const next = { frame: parseLiveReplicaFrame(moved), receivedAt: 2000 };
+  assert.equal(liveRegistrationChanged(previous, next), false);
 });
 
-test('a live frame whose pose, goal or path went stale redraws', () => {
+test('a live frame that changes a registration is reported', () => {
   const previous = { frame: parseLiveReplicaFrame(payload()), receivedAt: 1000 };
-  for (const field of ['pose_s', 'goal_s', 'path_s'] as const) {
-    const stale = payload();
-    stale.robots[0].freshness = { pose_s: 0, goal_s: 0, path_s: 0, [field]: LIVE_REPLICA_FRESHNESS_BUDGET_S + 0.5 };
-    const next = { frame: parseLiveReplicaFrame(stale), receivedAt: 2000 };
-    assert.equal(liveReplicaDrawChanged(previous, next, 2000), true, `${field} going stale did not redraw`);
-  }
+  const changed = (edit: (value: ReturnType<typeof payload>) => void) => {
+    const value = payload();
+    edit(value);
+    return liveRegistrationChanged(previous, { frame: parseLiveReplicaFrame(value), receivedAt: 2000 });
+  };
+  assert.equal(changed((value) => { value.frame_id = 'component_frame_2'; }), true);
+  assert.equal(changed((value) => { value.solution_order = [3, 7]; }), true);
+  assert.equal(changed((value) => { value.robots.push({ ...value.robots[0], robot_id: 'robot-b' }); }), true);
+  assert.equal(changed((value) => { value.robots[0].navigation_frame = 'nav_b'; }), true);
+  assert.equal(changed((value) => { Object.assign(value.robots[0], { run_id: 'run-b' }); }), true);
+  assert.equal(changed((value) => { value.robots[0].T_component_navigation[0][3] = 11; }), true);
 });
 
-test('a live frame appearing or being dropped redraws', () => {
+test('a live frame appearing or being dropped is reported', () => {
   const live = { frame: parseLiveReplicaFrame(payload()), receivedAt: 1000 };
-  assert.equal(liveReplicaDrawChanged(null, live, 1000), true);
-  assert.equal(liveReplicaDrawChanged(live, null, 1000), true);
-  assert.equal(liveReplicaDrawChanged(null, null, 1000), false);
-});
-
-test('a live robot that went stale since its last frame redraws whether or not it is fresh again', () => {
-  // Drawn fresh when it arrived; four seconds later it would be drawn stale.
-  const previous = { frame: parseLiveReplicaFrame(payload()), receivedAt: 1000 };
-  const recovered = { frame: parseLiveReplicaFrame(payload()), receivedAt: 5000 };
-  assert.equal(liveReplicaDrawChanged(previous, recovered, 5000), true);
-  const stillStale = payload();
-  stillStale.robots[0].freshness = { pose_s: 4, goal_s: 4, path_s: 4 };
-  const next = { frame: parseLiveReplicaFrame(stillStale), receivedAt: 5000 };
-  assert.equal(liveReplicaDrawChanged(previous, next, 5000), true);
-});
-
-test('the next freshness deadline is the first drawn pose, goal or path to go stale', () => {
-  const frame = parseLiveReplicaFrame(payload());
-  frame.robots[0].freshness = { pose_s: 0.5, goal_s: 1, path_s: 2 };
-  const live = { frame, receivedAt: 1000 };
-  const budgetMs = LIVE_REPLICA_FRESHNESS_BUDGET_S * 1000;
-  // Stale strictly after the budget, so the wake-up lands just past each deadline.
-  assert.equal(liveReplicaFreshnessDeadline(live, 1000), 1000 + budgetMs - 2000 + 1);
-  assert.equal(liveReplicaFreshnessDeadline(live, 2001), 1000 + budgetMs - 1000 + 1);
-  assert.equal(liveReplicaFreshnessDeadline(live, 3001), 1000 + budgetMs - 500 + 1);
-  assert.equal(liveReplicaFreshnessDeadline(live, 3501), null);
-  assert.equal(liveReplicaFreshnessDeadline(null, 1000), null);
-});
-
-test('a missing goal or path has no freshness deadline', () => {
-  const frame = parseLiveReplicaFrame({ ...payload(), robots: [{ ...payload().robots[0], goal: null }] });
-  frame.robots[0].freshness = { pose_s: 0.5, goal_s: 0, path_s: null };
-  assert.equal(liveReplicaFreshnessDeadline({ frame, receivedAt: 0 }, 0), LIVE_REPLICA_FRESHNESS_BUDGET_S * 1000 - 500 + 1);
+  assert.equal(liveRegistrationChanged(null, live), true);
+  assert.equal(liveRegistrationChanged(live, null), true);
+  assert.equal(liveRegistrationChanged(null, null), false);
 });
