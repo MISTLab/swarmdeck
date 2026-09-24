@@ -291,7 +291,9 @@ The adapter's tilt guard (`adapters/tilt_guard.py`) fails a route whose robot
 tilts past 25 degrees, or tilts up 10 degrees within 3 s without moving
 0.1 m. In simulation the limit is set per platform by `fleet.tilt_limit_deg`
 in the session config: one number for every platform, or a mapping such as
-`{spot: 20}`; a platform left out keeps 25 degrees.
+`{spot: 20}`; a platform left out keeps 25 degrees. A mapping key that is
+not a simulated platform (`bunker`, `scout_mini`, `spot`) stops the adapter
+at startup with an error naming it.
 
 ## Developing against it
 

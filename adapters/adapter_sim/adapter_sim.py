@@ -79,6 +79,7 @@ from sim_cslam import (
 sys.path.insert(0, str(REPO / "swarmdeck_ros" / "src" / "swarmdeck_sim" / "scenario"))
 from spawn_fleet import (  # noqa: E402
     DEFAULT_ROBOT_PROFILE,
+    ROBOT_PROFILES,
     robot_spec,
     robot_types,
 )
@@ -1133,9 +1134,19 @@ def sim_tilt_limit_deg(fleet_cfg: dict | None, platform: str):
     platform, or a mapping from platform name to degrees. A platform absent
     from the mapping keeps TRANSPORT_DEFAULTS (25 degrees); an unusable value
     falls back to it in the guard.
+
+    A mapping key that names no simulated platform is a configuration error,
+    not an absent override: a typo such as ``spoot`` would otherwise leave
+    Spot at the default without a word.
     """
     value = (fleet_cfg or {}).get("tilt_limit_deg")
     if isinstance(value, dict):
+        unknown = sorted(str(key) for key in value if key not in ROBOT_PROFILES)
+        if unknown:
+            raise ValueError(
+                f"fleet.tilt_limit_deg: unknown platform {unknown[0]!r}; "
+                f"valid platforms: {', '.join(sorted(ROBOT_PROFILES))}"
+            )
         value = value.get(platform)
     return value
 

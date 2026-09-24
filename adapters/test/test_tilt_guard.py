@@ -229,6 +229,19 @@ def test_sim_tilt_limit_comes_from_the_session_fleet_config(sim_module):
     assert limit({"tilt_limit_deg": {"spot": 20}}, "bunker") is None
 
 
+def test_sim_unknown_platform_in_the_tilt_limits_fails_config_loading(sim_module):
+    from unittest.mock import MagicMock
+
+    fleet = {"tilt_limit_deg": {"spoot": 20, "bunker": 30}}
+    with pytest.raises(ValueError) as error:
+        sim_module.build_bridges(
+            MagicMock(), "http://backend", "robot_", ["bunker", "spot"], fleet, {}
+        )
+    message = str(error.value)
+    assert "fleet.tilt_limit_deg" in message and "'spoot'" in message
+    assert "valid platforms: bunker, scout_mini, spot" in message
+
+
 def test_sim_platform_override_reaches_its_bridge_only(sim_module, clock):
     """Config -> build_bridges -> RobotBridge -> guard, for two platforms."""
     from unittest.mock import MagicMock
