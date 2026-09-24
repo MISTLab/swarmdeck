@@ -81,6 +81,18 @@ export class ReplicaStreamLoad {
             this.changed();
     }
     stop() { this.active = false; this.client.stop(); this.chunks.pause(); clearTimeout(this.timer); this.timer = undefined; }
+    /** Forget a cleared display, unlike stop(), which retains it for resumption. */
+    forget() {
+        this.stop();
+        this.selection = null;
+        this.reset();
+        this.frameRevision = null;
+        this.pendingView = true;
+        this.pendingFlush = false;
+        this.loading = true;
+        this.waiting = 0;
+        this.progress();
+    }
     private reset(clearModel = true) { this.generation++; this.flushVersions = []; this.pointVersion = 0; this.hasRgb = false; if (clearModel) {
         this.model.clear();
         this.client.cursor = null;

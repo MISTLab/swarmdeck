@@ -81,3 +81,16 @@ test('revision-3 group and owner pages update goal provenance with scope-specifi
   load.dispose();terrain.dispose();
  }
 });
+test('forgetting a cleared selection lets A to none to A redraw from a bootstrap',async t=>{
+ t.mock.timers.enable({apis:['setTimeout','Date']});const terrain=new VoxelTerrain(),cursors:(string|null)[]=[],clouds:any[]=[];
+ const load=new ReplicaStreamLoad({terrain,worker:{postMessage(){}},fetch:(async url=>{
+  if(String(url).includes('/stream/')){const cursor=new URL(String(url),'http://test').searchParams.get('cursor');cursors.push(cursor);return cursor?new Response(null,{status:304}):Response.json({...page,complete:true});}
+  return new Response(payload());
+ }) as typeof fetch,onUpdate(c){clouds.push(c);},requestRender(){}});
+ load.start(selection);await settle();assert.equal(terrain.pointCount,8);
+ load.forget();assert.equal(terrain.pointCount,0);assert.equal(load.model.slots.size,0);assert.equal(load.client.cursor,null);
+ const previous=clouds.length;load.start(selection);await settle();
+ assert.deepEqual(cursors,[null,null]);assert.equal(terrain.pointCount,8);assert.ok(clouds.length>previous);
+ assert.equal(clouds.at(-1).view.component_id,selection.componentId);assert.deepEqual(clouds.at(-1).view.solution_order,page.header.solution_order);
+ load.dispose();terrain.dispose();
+});

@@ -356,14 +356,13 @@
     if (!mounted || !active) return;
     if (currentScope === lastScope) return;
     lastScope = currentScope;
-    streamLoad?.stop();
+    streamLoad?.forget();
     fitPending = true;
     ceilingCut.reset();
     replicaCloud = null;
     gaussianFetch.abort();
     gaussianFetch.forget();
     gaussianBuffer = null;
-    scene?.terrain.clear();
     scene?.gaussians.clear();
     points = 0;
     voxels = 0;
