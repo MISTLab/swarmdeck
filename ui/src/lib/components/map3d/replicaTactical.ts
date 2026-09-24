@@ -69,4 +69,3 @@ export function acceptsReplicaResult(
     && currentSelection !== null
     && requestedSource === replicaSelectionKey(currentSelection);
 }
-

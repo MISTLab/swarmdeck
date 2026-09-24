@@ -134,7 +134,7 @@ export function parseReplicaStreamPage(value: unknown): ReplicaStreamPage {
         requireValue(v && index(v.index) && (v.robot_id === null || text(v.robot_id)) && text(v.run_id) && text(v.component_id) && order(v.solution_order) && matrix(v.T_world_component) && matrix(v.T_world_navigation), 'placement');
     unique(p.placements.map((v: any) => v.index), 'placement indices');
     for (const s of p.submaps) {
-        requireValue(s && index(s.slot) && index(s.placement) && text(s.submap_id) && text(s.owner) && integer(s.geometry_revision) && Number.isFinite(s.observed_at_ns) && s.observed_at_ns >= 0 && Number.isFinite(s.resolution_m) && s.resolution_m > 0 && bounds(s.bounds) && Array.isArray(s.chunks), 'submap');
+        requireValue(s && index(s.slot) && index(s.placement) && text(s.submap_id) && text(s.owner) && integer(s.geometry_revision) && Number.isInteger(s.observed_at_ns) && s.observed_at_ns >= 0 && Number.isFinite(s.resolution_m) && s.resolution_m > 0 && bounds(s.bounds) && Array.isArray(s.chunks), 'submap');
         for (const c of s.chunks)
             requireValue(c && digest(c.sha256) && ['application/vnd.swarmdeck.xyz-f32.v1', 'application/vnd.swarmdeck.xyzrgba-f32-u8.v1'].includes(c.encoding) && integer(c.point_count) && integer(c.size_bytes) && c.size_bytes >= 16 && c.size_bytes <= MAX_CHUNK_BYTES && bounds(c.bounds), 'chunk');
         requireValue(new Set(s.chunks.map((c: StreamChunk) => c.sha256)).size === s.chunks.length, 'duplicate chunk');

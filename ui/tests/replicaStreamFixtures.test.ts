@@ -62,7 +62,8 @@ test('malformed transforms, chunks and missing same-page transforms are rejected
     (p: any) => { p.transforms = 'AAA='; },
     (p: any) => { p.submaps[0].chunks[0].sha256 = 'bad'; },
     (p: any) => { p.submaps[0].bounds = [[1,0,0],[0,1,1]]; },
-    (p: any) => { p.transforms = ''; }
+    (p: any) => { p.transforms = ''; },
+    (p: any) => { p.submaps[0].observed_at_ns = 0.5; }
   ]) {
     const page = structuredClone(fixtures[0].response.body); mutate(page);
     assert.throws(() => new ReplicaSubmapModel().apply(parseReplicaStreamPage(page)));
