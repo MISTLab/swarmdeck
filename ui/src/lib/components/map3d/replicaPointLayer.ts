@@ -7,7 +7,7 @@ interface Range {
     slot: number;
 }
 export class ReplicaPointLayer {
-    readonly geometry = new THREE.BufferGeometry();
+    geometry = new THREE.BufferGeometry();
     readonly material = new THREE.PointsMaterial({ size: 0.07, vertexColors: true });
     readonly mesh = new THREE.Points(this.geometry, this.material);
     texture: THREE.DataTexture;
@@ -59,12 +59,19 @@ export class ReplicaPointLayer {
         return t;
     }
     private allocate() {
+        const previous = this.geometry;
+        const geometry = new THREE.BufferGeometry();
         for (const [name, size, Type, normalized] of [['position', 3, Float32Array, false], ['slot', 1, Float32Array, false], ['color', 3, Uint8Array, true]] as const) {
             const old = this.geometry.getAttribute(name), data = new Type(this.capacity * size);
             if (old)
                 data.set(old.array as any);
-            this.geometry.setAttribute(name, new THREE.BufferAttribute(data, size, normalized).setUsage(THREE.DynamicDrawUsage));
+            geometry.setAttribute(name, new THREE.BufferAttribute(data, size, normalized).setUsage(THREE.DynamicDrawUsage));
         }
+        geometry.setDrawRange(previous.drawRange.start, previous.drawRange.count);
+        this.geometry = geometry;
+        this.mesh.geometry = geometry;
+        // Dispose while the previous geometry still owns all its old attributes.
+        previous.dispose();
     }
     private upload(name: string, start: number, count: number) {
         const a = this.geometry.getAttribute(name) as THREE.BufferAttribute;

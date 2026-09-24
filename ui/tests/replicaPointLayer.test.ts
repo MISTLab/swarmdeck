@@ -43,3 +43,13 @@ test('matrix texture growth requests a full upload until the renderer consumes i
  p.texture.onUpdate?.(p.texture);p.setPlacement(0,I);
  assert.deepEqual(p.texture.updateRanges,[{start:0,count:12}]);p.dispose();
 });
+test('point buffer growth replaces the geometry and disposes its original GPU attributes',()=>{
+ const p=new ReplicaPointLayer(),points=Float32Array.from({length:1024*3},(_,i)=>i+1);
+ p.append(0,'a',points,1);const old=p.geometry,oldPosition=old.getAttribute('position');let disposed=0;
+ old.addEventListener('dispose',()=>{disposed++;assert.equal(old.getAttribute('position'),oldPosition);});
+ p.append(1,'b',new Float32Array([4000,4001,4002]),1);
+ assert.notEqual(p.geometry,old);assert.equal(disposed,1);assert.equal(p.mesh.geometry,p.geometry);
+ assert.deepEqual(Array.from(p.geometry.getAttribute('position').array).slice(0,3072),Array.from(points));
+ assert.equal(p.geometry.getAttribute('slot').getX(1023),1);assert.equal(p.geometry.getAttribute('slot').getX(1024),2);
+ assert.equal(p.geometry.drawRange.count,1025);assert.equal(p.pointCount,1025);p.dispose();assert.equal(disposed,1);
+});
