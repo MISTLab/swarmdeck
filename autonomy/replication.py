@@ -148,6 +148,12 @@ class CanonicalFragments:
     def __init__(self):
         self._submaps: dict = {}  # stable key -> (refs, pieces)
         self._chunks: dict = {}  # sha256 -> (chunk dict, bytes)
+        # id -> (transform object, bytes) of the transforms held last time:
+        # a delta keeps unmoved transforms as the same objects.
+        self._values: dict = {}
+        # The robot runs referenced by the submaps encoded since the last
+        # ``forget``: the snapshot's references without walking it again.
+        self.runs: set = set()
         marker = f"\x00splice-{os.urandom(8).hex()}\x00"
         self._marker, self._marker_bytes = marker, canonical(marker)
 
@@ -156,36 +162,68 @@ class CanonicalFragments:
         encoded = canonical({**value, field: self._marker})
         return encoded.replace(self._marker_bytes, inner, 1)
 
-    def _piece(self, key: str, value, memo: dict) -> bytes:
-        cached = memo.get(id(value))
-        if cached is None or cached[0] is not value:
-            cached = memo[id(value)] = (value, canonical(value))
-        return canonical(key) + b":" + cached[1]
-
     def submap(self, key, submap: dict, memo: dict) -> bytes:
+        """``canonical(submap)``; unchanged fields reuse their bytes.
+
+        Keys sort as ``T_component_submap`` first (upper case), then the
+        other fields, with ``pose_revision`` among them; the bytes on either
+        side of ``pose_revision`` are cached together while the objects they
+        encode are the same ones.
+        """
         entry = self._submaps.get(key)
         fixed = len(submap) - sum(field in submap for field in _POSE_FIELDS)
         if (
             entry is None
-            or len(entry[0]) != fixed
-            or any(submap.get(name, entry) is not value for name, value in entry[0])
+            or entry[0] != fixed
+            or any(submap.get(name, entry) is not value for name, value in entry[1])
         ):
             refs = tuple(
                 (name, value)
                 for name, value in submap.items()
                 if name not in _POSE_FIELDS
             )
-            pieces = {
-                name: canonical(name) + b":" + canonical(value) for name, value in refs
-            }
-            entry = self._submaps[key] = (refs, pieces)
+            names = sorted(name for name, _ in refs)
+            values = dict(refs)
+            before = [n for n in names if n < "pose_revision"]
+            after = [n for n in names if n > "pose_revision"]
+
+            def join(group):
+                return b",".join(
+                    canonical(n) + b":" + canonical(values[n]) for n in group
+                )
+
+            runs = frozenset(snapshot_runs(values))
+            entry = self._submaps[key] = (
+                fixed,
+                refs,
+                join(before),
+                join(after),
+                runs,
+            )
+        self.runs |= entry[4]
         parts = []
-        for name in sorted(submap):
-            if name in entry[1]:
-                parts.append(entry[1][name])
-            else:
-                parts.append(self._piece(name, submap[name], memo))
+        if "T_component_submap" in submap:
+            parts.append(
+                self._piece("T_component_submap", submap["T_component_submap"], memo)
+            )
+        if entry[2]:
+            parts.append(entry[2])
+        if "pose_revision" in submap:
+            parts.append(self._piece("pose_revision", submap["pose_revision"], memo))
+        if entry[3]:
+            parts.append(entry[3])
         return b"{" + b",".join(parts) + b"}"
+
+    def _piece(self, key: str, value, memo: dict) -> bytes:
+        """``"key":value`` encoded, once per distinct object in one publication,
+        and once per transform object across publications."""
+        cached = memo.get(id(value))
+        if cached is None or cached[0] is not value:
+            cached = self._values.get(id(value))
+            if cached is None or cached[0] is not value:
+                cached = (value, canonical(key) + b":" + canonical(value))
+            memo[id(value)] = cached
+        return cached[1]
 
     def chunk(self, chunk: dict) -> bytes:
         name = chunk.get("sha256") if isinstance(chunk, dict) else None
@@ -220,9 +258,11 @@ class CanonicalFragments:
             + encoded[second + len(self._marker_bytes) :]
         )
 
-    def forget(self, keep) -> None:
-        """Drop the pieces of submaps and chunks the owner no longer holds."""
+    def forget(self, keep, memo: dict) -> None:
+        """Keep only the pieces of what the owner holds now."""
         self._submaps = {k: v for k, v in self._submaps.items() if k in keep}
+        self._values = memo
+        self.runs = set()
 
 
 def _copied(value):
@@ -913,7 +953,7 @@ class ReplicaStore:
             raise ValueError("manifest graph_revision is required")
         return revision["component_id"]
 
-    def _expand_delta(self, delta: dict) -> tuple[dict, ReplicaChange, bytes]:
+    def _expand_delta(self, delta: dict) -> tuple[dict, ReplicaChange, bytes, set]:
         """The full envelope a delta describes, and what it changed.
 
         Built from the cached previous publication without decoding it; every
@@ -1083,6 +1123,7 @@ class ReplicaStore:
                 (robot, session), CanonicalFragments()
             )
             memo: dict = {}
+            fragments.runs = set()
             schema = previous_snapshot["schema"]
             content = (
                 b"["
@@ -1135,10 +1176,19 @@ class ReplicaStore:
                 full["snapshot"], "manifests", b"[" + manifests_bytes + b"]"
             )
             body = fragments.splice(full, "snapshot", snapshot)
+            # snapshot_runs of the snapshot: its submaps', collected while
+            # encoding, and the manifests' other fields (never submap ids).
+            references = set(fragments.runs)
+            for manifest in ordered:
+                rest = {
+                    k: v for k, v in manifest.items() if k not in ("submaps", "chunks")
+                }
+                references.update(snapshot_runs(rest))
             fragments.forget(
-                {cls._submap_key(item) for m in ordered for item in m["submaps"]}
+                {cls._submap_key(item) for m in ordered for item in m["submaps"]},
+                memo,
             )
-        return full, change, body
+        return full, change, body, references
 
     def read_chunk(self, digest: str) -> bytes:
         chunk_hash(digest)
@@ -1147,13 +1197,13 @@ class ReplicaStore:
     def publish(self, envelope: dict) -> bool:
         if not isinstance(envelope, dict):
             raise ValueError("Manifest must be an object")
-        delta_base = change = body = None
+        delta_base = change = body = references = None
         if envelope.get("kind") == "delta":
             delta_base = envelope.get("base_revision")
-            envelope, change, body = self._expand_delta(envelope)
+            envelope, change, body, references = self._expand_delta(envelope)
         robot, session = envelope["robot_id"], envelope["session_id"]
         identity(robot, session)
-        epochs = envelope_epochs(envelope)
+        epochs = envelope_epochs(envelope, references=references)
         revision = envelope["revision"]
         chunks = envelope["chunks"]
         if (

@@ -662,3 +662,35 @@ def test_canonical_fragments_are_byte_identical(tmp_path):
             manifest["submaps"][0]["T_component_submap"] = [[1.5] * 4] * 4
     finally:
         store.close()
+
+
+def test_delta_references_equal_a_snapshot_walk(tmp_path, monkeypatch):
+    """A delta's run references, gathered while encoding, equal snapshot_runs."""
+    from autonomy import replication
+
+    session = str(uuid4())
+    data, history = _history(session, 12)
+    store = ReplicaStore(tmp_path)
+    seen = []
+    original = replication.envelope_epochs
+
+    def checked(envelope, *, references=None):
+        if references is not None:
+            walked = set(replication.snapshot_runs(envelope["snapshot"]))
+            seen.append(set(references) == walked)
+        return original(envelope, references=references)
+
+    monkeypatch.setattr(replication, "envelope_epochs", checked)
+    try:
+        for raw in set(data):
+            store.put_chunk(hashlib.sha256(raw).hexdigest(), raw)
+        previous = map_envelope(session, 1, history[:4], _chunks(history[:4]))
+        assert store.publish(previous)
+        for revision in range(2, 10):
+            live = history[: revision + 2]
+            current = map_envelope(session, revision, live, _chunks(live))
+            assert store.publish(ReplicaClient._delta(previous, current))
+            previous = current
+    finally:
+        store.close()
+    assert seen and all(seen)
