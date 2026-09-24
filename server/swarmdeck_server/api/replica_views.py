@@ -159,7 +159,12 @@ def _normalize_owner(state, replica_store, envelope):
         envelope.get("revision"),
         snapshot.get("snapshot_id"),
     )
-    return owner_state.normalize(envelope, snapshot_verified=verified)
+    changes = None
+    if owner_state.basis is not None and owner_state.basis[0] == envelope.get("run_id"):
+        changes = replica_store.changes(
+            envelope["robot_id"], envelope["session_id"], owner_state.basis[1]
+        )
+    return owner_state.normalize(envelope, snapshot_verified=verified, changes=changes)
 
 
 def current_catalogue(session_id: str | None):

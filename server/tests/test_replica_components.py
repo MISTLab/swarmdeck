@@ -816,6 +816,7 @@ def _owner_envelopes(seed, steps=40):
     def geometry(seq, revision):
         label = f"{seq}-{revision}-{rng.random()}"
         labels[label] = hashlib.sha256(payload(label)).hexdigest()
+        _PAYLOADS[labels[label]] = payload(label)
         x0 = float(seq)
         box = [[x0, 0.0, 0.0], [x0 + 1.0, 1.0, 0.5]]
         return {
@@ -876,7 +877,7 @@ def _mutated(envelope, rng, digest):
     bad = copy.deepcopy(envelope)
     manifest = bad["snapshot"]["manifests"][0]
     submaps = manifest["submaps"]
-    kind = rng.randrange(8)
+    kind = rng.randrange(11)
     if submaps and kind == 0:
         rng.choice(submaps)["T_component_submap"][0][0] = 2.0  # not rigid
     elif submaps and kind == 1:
@@ -893,6 +894,16 @@ def _mutated(envelope, rng, digest):
         return bad
     elif submaps and kind == 6:
         rng.choice(submaps)["T_component_submap"][0][3] = 1  # an int
+    elif submaps and kind == 8:
+        # Equal by value, not by type (review #3): True == 1, 1.0 == 1.
+        target = rng.choice(submaps)
+        target["geometry_revision"] = target["geometry_revision"] == 1 or 2.0
+    elif submaps and kind == 9:
+        target = rng.choice(submaps)
+        target["observed_at_ns"] = float(target["observed_at_ns"])
+    elif submaps and kind == 10:
+        bounds = rng.choice(submaps)["chunks"][0]["bounds"]
+        bounds[0] = [int(v) if v == int(v) else v for v in bounds[0]]
     elif submaps:
         rng.choice(submaps)["unexpected"] = True
     bad["snapshot"]["snapshot_id"] = hashed(
@@ -1004,3 +1015,103 @@ def test_pose_only_publication_normalizes_no_submap(monkeypatch):
     monkeypatch.setattr(replica_owner, "_submap", lambda value: calls.append(value))
     assert state.normalize(second) == _normalize_envelope(second)
     assert calls == [] and state.stats["pose_updates_checked"] == 200
+
+
+def test_cached_geometry_is_compared_by_type_as_well_as_value():
+    """Review #3: a cached ``geometry_revision: 1`` must not accept ``True``."""
+    from swarmdeck_server.api.replica_components import _normalize_envelope
+    from swarmdeck_server.api.replica_owner import OwnerState
+
+    first, _ = _grown(3)
+    state = OwnerState()
+    state.normalize(first)
+    bad = copy.deepcopy(first)
+    bad["revision"] = 2
+    bad["snapshot"]["manifests"][0]["submaps"][0]["geometry_revision"] = True
+    bad["snapshot"]["snapshot_id"] = hashed(
+        [{"schema": "swarmdeck.autonomy.v1", **m} for m in bad["snapshot"]["manifests"]]
+    )
+    expected = _outcome(_normalize_envelope, bad)
+    assert expected[0] == "ValueError"
+    assert _outcome(state.normalize, bad) == expected
+
+
+def test_journal_normalisation_equals_normalize_envelope(tmp_path):
+    """Deltas through the store: the journal path, with invalid mutations."""
+    import random
+
+    from autonomy.replication import ReplicaClient
+    from swarmdeck_server.api.replica_components import _normalize_envelope
+    from swarmdeck_server.api.replica_owner import OwnerState
+
+    journal = rejected = 0
+    for seed in range(20):
+        rng = random.Random(seed)
+        store = ReplicaStore(tmp_path / f"journal-{seed}")
+        state = OwnerState()
+        previous = None
+        for envelope, _valid in _owner_envelopes(seed, steps=30):
+            if previous is not None and rng.random() < 0.3:
+                envelope = _aliased(envelope, rng)
+            wire = envelope
+            if previous is not None:
+                wire = ReplicaClient._delta(previous, envelope) or envelope
+            for chunk in envelope["chunks"]:
+                store.put_chunk(*_payload_of(chunk))
+            try:
+                store.publish(wire)
+            except (KeyError, TypeError, ValueError):
+                continue
+            revision, stored = store.current("robot_0", envelope["session_id"])
+            changes = None
+            if state.basis is not None and state.basis[0] == stored["run_id"]:
+                changes = store.changes("robot_0", stored["session_id"], state.basis[1])
+            verified = store.snapshot_verified(
+                "robot_0",
+                stored["session_id"],
+                revision,
+                stored["snapshot"]["snapshot_id"],
+            )
+            expected = _outcome(_normalize_envelope, stored)
+            got = _outcome(
+                lambda value: state.normalize(
+                    value, snapshot_verified=verified, changes=changes
+                ),
+                stored,
+            )
+            assert got == expected
+            rejected += expected[0] != "ok"
+            previous = envelope if expected[0] == "ok" else previous
+            if expected[0] != "ok":
+                break  # the robot resyncs; the history ends here
+        journal += state.stats["journal_parses"]
+        store.close()
+    assert journal >= 60 and rejected >= 10
+
+
+def _aliased(envelope, rng):
+    """A resealed publication differing from a valid one only by value types."""
+    bad = copy.deepcopy(envelope)
+    submaps = bad["snapshot"]["manifests"][0]["submaps"]
+    if not submaps:
+        return envelope
+    target = rng.choice(submaps)
+    kind = rng.randrange(3)
+    if kind == 0:
+        target["geometry_revision"] = target["geometry_revision"] == 1 or 2.0
+    elif kind == 1:
+        target["T_component_submap"][0][3] = int(target["T_component_submap"][0][3])
+    else:
+        target["observed_at_ns"] = float(target["observed_at_ns"])
+    bad["snapshot"]["snapshot_id"] = hashed(
+        [{"schema": "swarmdeck.autonomy.v1", **m} for m in bad["snapshot"]["manifests"]]
+    )
+    return bad
+
+
+_PAYLOADS: dict[str, bytes] = {}
+
+
+def _payload_of(chunk):
+    """The stored bytes of a chunk ``_owner_envelopes`` made."""
+    return chunk["sha256"], _PAYLOADS[chunk["sha256"]]
