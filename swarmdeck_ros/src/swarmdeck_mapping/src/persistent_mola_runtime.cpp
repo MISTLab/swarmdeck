@@ -413,11 +413,15 @@ try
     if (mode == ApplyMode::Replace)
     {
       std::vector<SubmapInput> geometry;
+      // A published-product hint restores a fresh runtime only. A resident
+      // duplicate must keep the resolution of the geometry it actually holds.
+      double metric_resolution = prior ? prior->compaction_resolution_m
+                                       : request.metric_resolution_m;
       try
       {
         geometry = loadGeometry(
             parsed, request.chunks_dir, limits_.max_points_per_map,
-            incremental_prior);
+            incremental_prior, &metric_resolution);
       }
       catch (const std::length_error& error)
       {
@@ -433,7 +437,7 @@ try
       }
       for (const auto& submap : geometry)
         candidate_points += submap.points_local.size();
-      provider->setCompactionResolution(0.05);
+      provider->setCompactionResolution(metric_resolution);
       if (candidate_points > limits_.max_resident_points -
                                  std::min(limits_.max_resident_points, resident_points))
         throw RuntimeError(RuntimeErrorCode::ResourceLimit, "candidate map exceeds resident point limit");
@@ -448,6 +452,7 @@ try
   }
   catch (...)
   {
+    provider->setCompactionResolution(prior ? prior->compaction_resolution_m : 0.0);
     if (artifact.installed) removeQuietly(request.output_path);
     if (planner_installed) removeQuietly(request.planner_output_path);
     throw;

@@ -81,6 +81,8 @@ struct ApplyRequest
   // Empty preserves existing runtime cost. When set, a coherent SDMGRID1
   // product must be installed before the native geometry can commit.
   std::filesystem::path planner_output_path;
+  // Restore the last published metric resolution after a runtime restart.
+  double metric_resolution_m{kMinMetricResolution};
 };
 
 struct ApplyReport
