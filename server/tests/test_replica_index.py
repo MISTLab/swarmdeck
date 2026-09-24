@@ -6,6 +6,8 @@ import copy
 import json
 from uuid import uuid4
 
+import pytest
+
 from autonomy.replication import ReplicaStore
 from swarmdeck_server.api import replica_index, replica_views
 from swarmdeck_server.api.replica_components import ComponentCatalogue
@@ -397,4 +399,48 @@ def test_a_member_whose_component_gains_a_publisher_leaves_the_composite(
     store.reserve_map_epoch("robot_3", session, 1)
     check()
     assert [placed for placed, _ in seen] == [robots, robots[1:], robots]
+    store.close()
+
+
+def test_a_warm_owner_stream_fails_with_the_session(tmp_path, monkeypatch):
+    """Round 2 #2: after robot_0's owner stream is warm, robot_1 publishing
+    one active id in two components fails the whole session, robot_0's owner
+    stream included, as the catalogue does."""
+    session = str(uuid4())
+    store = ReplicaStore(tmp_path / "replicas")
+    monkeypatch.setattr(replica_views, "store", lambda: store)
+    owner, chunks = peer(tmp_path, "robot_0", session, order=[7, 0])
+    other, other_chunks = peer(tmp_path, "robot_1", session, order=[7, 0])
+    for name, body in (chunks | other_chunks).items():
+        store.put_chunk(name, body)
+    assert store.publish(owner) and store.publish(other)
+    component = selected(owner)["graph_revision"]["component_id"]
+    index = replica_index.ReplicaIndex(store)
+    page = index.stream_page(session, component, robot_id="robot_0")
+    cursor = json.loads(page.body)["cursor"]
+    assert (
+        index.stream_page(
+            session, component, robot_id="robot_0", cursor=cursor, if_none_match=cursor
+        ).status
+        == 304
+    )
+    # robot_1 also publishes its own active submap in a second component.
+    duplicate = copy.deepcopy(other)
+    manifest = copy.deepcopy(selected(duplicate))
+    manifest["graph_revision"] = dict(
+        manifest["graph_revision"], component_id="component:elsewhere"
+    )
+    manifest["frame_id"] = "component_elsewhere"
+    for submap in manifest["submaps"]:
+        submap["pose_revision"] = manifest["graph_revision"]
+    duplicate["snapshot"]["manifests"].append(manifest)
+    duplicate["revision"] = 2
+    reseal(duplicate)
+    assert store.publish(duplicate)
+    with pytest.raises(ValueError, match="repeated an active submap"):
+        replica_views.current_catalogue(session)
+    with pytest.raises(ValueError, match="repeated an active submap"):
+        index.stream_page(
+            session, component, robot_id="robot_0", cursor=cursor, if_none_match=cursor
+        )
     store.close()

@@ -444,6 +444,13 @@ class ReplicaIndex:
             None if placements is None else _placements_key(placements),
             generation,
         )
+        if robot_id is not None:
+            # Owner scopes skip other owners' records, not the session's
+            # validity: a failure anywhere (an owner repeating an active id
+            # across components) fails every stream of the session, as the
+            # catalogue does. It is cached per store version, so this is a
+            # lookup unless something changed.
+            self.catalogue(session_id)
         with stream.lock:
             if stream.log is not None and stream.source_key == source_key:
                 return stream
