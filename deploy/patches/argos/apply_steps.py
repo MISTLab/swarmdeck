@@ -68,6 +68,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("argos_source", type=Path)
     args = parser.parse_args()
+    spot = args.argos_source / "src/plugins/robots/spot/simulator/jolt_spot_model.cpp"
+    if not spot.is_file() or "TryStartStep(" not in spot.read_text():
+        raise ValueError(
+            f"{spot}: native Spot stepping marker TryStartStep is required; "
+            "update the ARGoS fork pin before excluding Spot from the legacy helper"
+        )
     helper = Path(__file__).with_name("swarmdeck_step.h")
     for robot, limit in STEP_LIMITS.items():
         folder = args.argos_source / "src/plugins/robots" / robot / "simulator"

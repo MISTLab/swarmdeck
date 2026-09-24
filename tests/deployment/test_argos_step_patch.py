@@ -86,3 +86,22 @@ def test_main_preserves_native_spot_and_other_platform_limits(tmp_path, monkeypa
         "bunker-mini": 0.15,
         "scout-mini": 0.15,
     }
+
+
+@pytest.mark.parametrize("spot_present", [True, False])
+def test_main_requires_native_spot_before_any_edits(
+    tmp_path, monkeypatch, spot_present
+):
+    models = []
+    for robot in ("bunker", "bunker-mini", "scout-mini", "spot"):
+        folder = tmp_path / "src/plugins/robots" / robot / "simulator"
+        folder.mkdir(parents=True)
+        model = folder / f"jolt_{robot.replace('-', '_')}_model.cpp"
+        if robot != "spot" or spot_present:
+            model.write_text(upstream_model())  # Deliberately lacks TryStartStep.
+            models.append(model)
+    monkeypatch.setattr("sys.argv", ["apply_steps.py", str(tmp_path)])
+    with pytest.raises(ValueError, match="native Spot.*TryStartStep"):
+        PATCHER["main"]()
+    assert all(model.read_text() == upstream_model() for model in models)
+    assert not list(tmp_path.rglob("swarmdeck_step.h"))
