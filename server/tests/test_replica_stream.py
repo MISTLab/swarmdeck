@@ -772,3 +772,27 @@ def test_a_cached_gzip_page_is_not_sent_to_an_identity_client(tmp_path, monkeypa
             assert "Content-Encoding" not in plain.headers, encoding
             assert plain.json() == zipped.json()
     store.close()
+
+
+def test_composite_stream_rejects_conflicting_chunk_descriptors_like_the_view(
+    setup, tmp_path
+):
+    """Review #9: members valid alone, one chunk hash with two descriptors."""
+    from tests.test_replica_components import peer, reseal, selected
+    from tests.test_replica_deployment_composite import composite_id
+
+    client, session, store = setup["client"], setup["session"], setup["store"]
+    view_path = f"/api/autonomy/replicas/components/view/{session}"
+    params = {"component_id": composite_id(session)}
+    assert stream_get(client, session, composite_id(session)).status_code == 200
+    source, chunks = peer(tmp_path, "robot_1", session, revision=2)
+    selected(source)["submaps"][0]["T_component_submap"][0][3] = -1.0
+    selected(source)["submaps"][0]["chunks"][0]["bounds"][0][0] = -2.0
+    reseal(source)
+    for name, raw in chunks.items():
+        store.put_chunk(name, raw)
+    assert store.publish(source)
+    view = client.get(view_path, params=params)
+    stream = stream_get(client, session, composite_id(session))
+    assert view.status_code == 409 and "conflicting descriptors" in view.json()["error"]
+    assert stream.status_code == 409 and stream.json()["error"] == view.json()["error"]

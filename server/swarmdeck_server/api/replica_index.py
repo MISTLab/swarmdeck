@@ -56,11 +56,16 @@ class StreamState:
 
 def composite_state(catalogue, session_id: str, placements) -> StreamState:
     """The deployment composite: each member's component on its own placement."""
-    from .replica_views import deployment_members
+    from .replica_views import check_composite, deployment_members
 
     members = deployment_members(catalogue, session_id, placements)
     if len(members) < 2:
         raise KeyError("Replica component not found")
+    # The same verification as the legacy composite view (design 1.1).
+    check_composite(
+        (group["submaps"], group["chunks"], group["tombstones"])
+        for _, _, group in members
+    )
     stream_placements, records, member_records, sources = {}, {}, [], []
     for robot_id, placement, group in members:
         component_id = placement["component_id"]

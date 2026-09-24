@@ -379,6 +379,30 @@ def deployment_members(
     return members
 
 
+def check_composite(parts) -> None:
+    """The composite's own checks over its members' ``(submaps, chunks,
+    tombstones)``, shared by the legacy view and the stream: one owner per
+    submap id, one descriptor per chunk hash, and the budgets."""
+    submap_ids: set[str] = set()
+    chunks: dict[str, Mapping] = {}
+    tombstones: set[str] = set()
+    for submaps, member_chunks, member_tombstones in parts:
+        for submap in submaps:
+            if submap["submap_id"] in submap_ids:
+                raise ValueError("Deployment members repeat an active submap")
+            submap_ids.add(submap["submap_id"])
+        if len(submap_ids) > MAX_SUBMAPS:
+            raise OverflowError("Deployment composite exceeds the submap budget")
+        for chunk in member_chunks:
+            previous = chunks.get(chunk["sha256"])
+            if previous is not None and previous != chunk:
+                raise ValueError("One chunk hash has conflicting descriptors")
+            chunks[chunk["sha256"]] = chunk
+        tombstones.update(member_tombstones)
+        if len(submap_ids) + len(tombstones) > MAX_SOURCE_SUBMAPS:
+            raise OverflowError("Deployment composite exceeds the source budget")
+
+
 def deployment_composite(
     session_id: str, members: list[tuple[str, Mapping[str, Any], dict]]
 ) -> dict[str, Any]:
@@ -390,6 +414,10 @@ def deployment_composite(
     bound the union; exceeding them is an ``OverflowError`` so the routes
     answer 413 exactly as an oversized catalogue does.
     """
+    check_composite(
+        (view["selected"]["submaps"], view["chunks"], view["selected"]["tombstones"])
+        for _, _, view in members
+    )
     submaps: dict[str, dict] = {}
     chunks: dict[str, dict] = {}
     tombstones: set[str] = set()
@@ -400,24 +428,15 @@ def deployment_composite(
         world_component = placement["T_world_component"]
         for submap in selected["submaps"]:
             submap_id = submap["submap_id"]
-            if submap_id in submaps:
-                raise ValueError("Deployment members repeat an active submap")
             submaps[submap_id] = {
                 **submap,
                 "T_component_submap": _rows(
                     _matmul(world_component, submap["T_component_submap"])
                 ),
             }
-            if len(submaps) > MAX_SUBMAPS:
-                raise OverflowError("Deployment composite exceeds the submap budget")
         for chunk in view["chunks"]:
-            previous = chunks.get(chunk["sha256"])
-            if previous is not None and previous != chunk:
-                raise ValueError("One chunk hash has conflicting descriptors")
             chunks[chunk["sha256"]] = chunk
         tombstones.update(selected["tombstones"])
-        if len(submaps) + len(tombstones) > MAX_SOURCE_SUBMAPS:
-            raise OverflowError("Deployment composite exceeds the source budget")
         publications.extend(view["sources"])
         generated_at_ns = max(generated_at_ns, view["generated_at_ns"])
     publications.sort(key=lambda source: source["robot_id"])
