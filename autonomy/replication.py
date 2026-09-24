@@ -148,6 +148,7 @@ class CanonicalFragments:
     def __init__(self):
         self._submaps: dict = {}  # stable key -> (refs, pieces)
         self._chunks: dict = {}  # sha256 -> (chunk dict, bytes)
+        self._used: set = set()  # chunks encoded since the last forget
         # id -> (transform object, bytes) of the transforms held last time:
         # a delta keeps unmoved transforms as the same objects.
         self._values: dict = {}
@@ -230,6 +231,7 @@ class CanonicalFragments:
         cached = self._chunks.get(name)
         if cached is None or cached[0] is not chunk:
             cached = self._chunks[name] = (chunk, canonical(chunk))
+        self._used.add(name)
         return cached[1]
 
     def manifest(self, manifest: dict, key_of, memo: dict, schema=None) -> bytes:
@@ -261,6 +263,10 @@ class CanonicalFragments:
     def forget(self, keep, memo: dict) -> None:
         """Keep only the pieces of what the owner holds now."""
         self._submaps = {k: v for k, v in self._submaps.items() if k in keep}
+        # Only the chunks the publication just encoded: replaced geometry's
+        # descriptors do not accumulate over a session.
+        self._chunks = {k: v for k, v in self._chunks.items() if k in self._used}
+        self._used = set()
         self._values = memo
         self.runs = set()
 

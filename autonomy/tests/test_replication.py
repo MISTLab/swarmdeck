@@ -725,3 +725,36 @@ def test_changes_are_none_across_another_writers_publication(tmp_path):
     finally:
         first.close()
         second.close()
+
+
+def test_canonical_fragments_hold_only_current_chunks_under_churn(tmp_path):
+    """Round 2 #7: replacing geometry again and again keeps the fragment
+    caches at the size of the current manifest."""
+    session = str(uuid4())
+    store = ReplicaStore(tmp_path)
+    try:
+        payloads = [f"{i:02d}".encode() * 14 for i in range(60)]  # 28 bytes each
+        for raw in payloads:
+            store.put_chunk(hashlib.sha256(raw).hexdigest(), raw)
+        digests = [hashlib.sha256(raw).hexdigest() for raw in payloads]
+
+        def envelope_at(revision):
+            live = [
+                submap(session, seq, digests[(revision * 3 + seq) % 60])
+                for seq in range(3)
+            ]
+            return map_envelope(session, revision, live, _chunks(live))
+
+        previous = envelope_at(1)
+        assert store.publish(previous)
+        sizes = []
+        for revision in range(2, 40):
+            current = envelope_at(revision)
+            assert store.publish(ReplicaClient._delta(previous, current))
+            fragments = store._fragments[("robot_0", session)]
+            sizes.append((len(fragments._chunks), len(fragments._submaps)))
+            assert store.get("robot_0", session) == current
+            previous = current
+        assert max(sizes) == (3, 3)
+    finally:
+        store.close()
