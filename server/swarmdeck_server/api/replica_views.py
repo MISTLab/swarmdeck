@@ -38,10 +38,10 @@ from .replica_components import (
     MAX_SUBMAPS,
     XYZ_ENCODING,
     XYZRGBA_ENCODING,
-    _normalize_envelope,
     digest,
 )
 from .replica_index import index_for
+from .replica_owner import OwnerState
 from .replica_live import router as live_router, view_solution_order
 from .replica_stream import (
     DEFAULT_MAX_RECORDS,
@@ -119,6 +119,8 @@ class _CatalogueState:
         # One build at a time per session, so simultaneous UI and live-overlay
         # misses do not normalize and hash the same manifests twice.
         self.builds = {}
+        # Per owner: the incremental normaliser that reuses unchanged submaps.
+        self.owners = OrderedDict()
 
 
 def _state(replica_store):
@@ -140,6 +142,26 @@ def _cached_catalogue(state, replica_store, session_id):
     return None
 
 
+def _normalize_owner(state, replica_store, envelope):
+    """``_normalize_envelope`` through the owner's incremental ``OwnerState``."""
+    owner = (envelope["session_id"], envelope["robot_id"])
+    with state.lock:
+        owner_state = state.owners.get(owner)
+        if owner_state is None:
+            owner_state = state.owners[owner] = OwnerState()
+        state.owners.move_to_end(owner)
+        while len(state.owners) > MAX_ENVELOPES:
+            state.owners.popitem(last=False)
+    snapshot = envelope.get("snapshot")
+    verified = isinstance(snapshot, dict) and replica_store.snapshot_verified(
+        envelope["robot_id"],
+        envelope["session_id"],
+        envelope.get("revision"),
+        snapshot.get("snapshot_id"),
+    )
+    return owner_state.normalize(envelope, snapshot_verified=verified)
+
+
 def current_catalogue(session_id: str | None):
     replica_store = store()
     state = _state(replica_store)
@@ -155,7 +177,11 @@ def current_catalogue(session_id: str | None):
             return catalogue
         with state.lock:
             normalized = dict(state.normalized)
-        snapshots = replica_store.snapshots(session_id)
+        snapshots = (
+            replica_store.snapshots(session_id)
+            if session_id is None
+            else replica_store.current_snapshots(session_id)
+        )
         # A publication may have advanced during the first version read. Associate
         # the cache with the actual coherent snapshot used to construct the view.
         versions = tuple(
@@ -169,7 +195,7 @@ def current_catalogue(session_id: str | None):
             revision = (envelope["revision"], envelope["map_epoch"], envelope["run_id"])
             cached = normalized.get(owner)
             if cached is None or cached[0] != revision:
-                cached = (revision, _normalize_envelope(envelope))
+                cached = (revision, _normalize_owner(state, replica_store, envelope))
             used[owner] = cached
             return cached[1]
 

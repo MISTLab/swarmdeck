@@ -532,6 +532,9 @@ def test_publish_records_the_change_journal(tmp_path):
         stable = "robot_0/{}/submap/{{}}".format(robot_run_id(session, "robot_0", 0))
         (component,) = change.components.values()
         assert (change.revision, change.base_revision) == (2, 1)
+        snapshot_id = current["snapshot"]["snapshot_id"]
+        assert store.snapshot_verified("robot_0", session, 2, snapshot_id)
+        assert not store.snapshot_verified("robot_0", session, 1, snapshot_id)
         assert component.upserted == {stable.format(4)}
         assert component.pose_updated == {stable.format(1)}
         assert component.removed == {stable.format(2)}

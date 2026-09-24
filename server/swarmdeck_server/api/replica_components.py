@@ -8,6 +8,7 @@ Local graph epochs/revisions are deliberately not treated as fleet counters.
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import dataclass
 import hashlib
 from typing import Any
 
@@ -233,12 +234,33 @@ def _publications(sources: list[dict]) -> list[dict]:
     return publications
 
 
-def _normalize_envelope(envelope: dict) -> dict:
+@dataclass
+class ParsedManifest:
+    """One schema-valid manifest, reduced to what owner normalisation reads.
+
+    ``submaps`` holds ``(owner robot, normalised value, [(sha256, size)])``;
+    the value is ``_submap_value``'s, before the declared-chunk check.
+    """
+
+    graph_revision: ComponentRevision
+    frame_id: str
+    submaps: list
+    chunk_values: list
+    tombstones: tuple
+
+
+def _submap_parts(submap: SubmapRevision) -> tuple:
+    value = _submap_value(submap, {c.sha256: c.size_bytes for c in submap.chunks})
+    sizes = [(chunk.sha256, chunk.size_bytes) for chunk in submap.chunks]
+    return submap.submap_id.robot_id, value, sizes
+
+
+def _envelope_header(envelope: dict, *, references=None) -> tuple:
+    """The top-level checks: ``(revision, order, order_known, declared)``."""
     if not isinstance(envelope, dict) or envelope.get("version") != 1:
         raise ValueError("Invalid replica envelope")
-    robot_id, session_id = envelope["robot_id"], envelope["session_id"]
-    identity(robot_id, session_id)
-    envelope_epochs(envelope)
+    identity(envelope["robot_id"], envelope["session_id"])
+    envelope_epochs(envelope, references=references)
     revision = uint(envelope["revision"], "replica revision")
     order_known = (
         "solution_order" in envelope and envelope["solution_order"] is not None
@@ -258,13 +280,21 @@ def _normalize_envelope(envelope: dict) -> dict:
         if item["sha256"] in declared:
             raise ValueError("Repeated replica chunk declaration")
         declared[item["sha256"]] = size
+    return revision, order, order_known, declared
 
+
+def _snapshot_parts(envelope: dict) -> tuple[dict, list]:
     snapshot_value = envelope.get("snapshot")
     if not isinstance(snapshot_value, dict):
         raise ValueError("Invalid replica snapshot")
     raw_manifests = snapshot_value.get("manifests")
     if not isinstance(raw_manifests, list):
         raise ValueError("Invalid replica snapshot manifests")
+    return snapshot_value, raw_manifests
+
+
+def _parse_manifests(snapshot_value: dict, raw_manifests: list) -> list:
+    """The reference parse: every manifest through the autonomy schema."""
     manifests = tuple(_manifest(value) for value in raw_manifests)
     try:
         snapshot = MapSnapshot(
@@ -276,14 +306,37 @@ def _normalize_envelope(envelope: dict) -> dict:
         raise ValueError("Invalid replica snapshot") from exc
     if snapshot.to_dict() != snapshot_value:
         raise ValueError("Replica snapshot differs from the autonomy schema")
+    return [
+        ParsedManifest(
+            manifest.graph_revision,
+            manifest.frame_id,
+            [_submap_parts(submap) for submap in manifest.submaps],
+            [_chunk_value(chunk) for chunk in manifest.chunks],
+            manifest.tombstones,
+        )
+        for manifest in manifests
+    ]
+
+
+def _normalize_envelope(envelope: dict) -> dict:
+    """The reference owner normalisation; ``OwnerState`` must agree with it."""
+    header = _envelope_header(envelope)
+    snapshot_value, raw_manifests = _snapshot_parts(envelope)
+    parsed = _parse_manifests(snapshot_value, raw_manifests)
+    return _normalized(envelope, header, snapshot_value, parsed)
+
+
+def _normalized(envelope, header, snapshot_value, parsed: list) -> dict:
+    """Group parsed manifests by component and apply the owner rules."""
+    revision, order, order_known, declared = header
+    robot_id, session_id = envelope["robot_id"], envelope["session_id"]
     manifest_descriptors = {}
-    for manifest in manifests:
-        for chunk in manifest.chunks:
-            descriptor = _chunk_value(chunk)
-            previous = manifest_descriptors.get(chunk.sha256)
+    for manifest in parsed:
+        for descriptor in manifest.chunk_values:
+            previous = manifest_descriptors.get(descriptor["sha256"])
             if previous is not None and previous != descriptor:
                 raise ValueError("One chunk hash has conflicting descriptors")
-            manifest_descriptors[chunk.sha256] = descriptor
+            manifest_descriptors[descriptor["sha256"]] = descriptor
     manifest_chunks = {
         name: descriptor["size_bytes"]
         for name, descriptor in manifest_descriptors.items()
@@ -291,8 +344,8 @@ def _normalize_envelope(envelope: dict) -> dict:
     if manifest_chunks != declared:
         raise ValueError("Replica chunk declarations do not exactly cover the snapshot")
 
-    grouped: dict[str, list[MapManifest]] = defaultdict(list)
-    for manifest in manifests:
+    grouped: dict[str, list[ParsedManifest]] = defaultdict(list)
+    for manifest in parsed:
         grouped[manifest.graph_revision.component_id].append(manifest)
     components = {}
     source_submaps = 0
@@ -309,16 +362,18 @@ def _normalize_envelope(envelope: dict) -> dict:
             for manifest in component_manifests
         ):
             raise ValueError("Historical component manifest contains active submaps")
-        submaps = tuple(
+        submaps = [
             submap for manifest in component_manifests for submap in manifest.submaps
-        )
+        ]
         source_submaps += len(submaps)
         if len(submaps) > MAX_SUBMAPS or source_submaps > MAX_SOURCE_SUBMAPS:
             raise ValueError("Source submap budget exceeded")
-        values = tuple(
-            (submap.submap_id.robot_id, _submap_value(submap, declared))
-            for submap in submaps
-        )
+        for _, _, sizes in submaps:
+            if any(declared.get(sha) != size for sha, size in sizes):
+                raise ValueError(
+                    "Submap chunk is not in the committed geometry publication"
+                )
+        values = tuple((owner, value) for owner, value, _ in submaps)
         if len({value[1]["submap_id"] for value in values}) != len(values):
             raise ValueError("Publisher repeated an active submap")
         tombstones = []
@@ -345,8 +400,8 @@ def _normalize_envelope(envelope: dict) -> dict:
         "map_epoch": envelope["map_epoch"],
         "run_id": envelope["run_id"],
         "revision": revision,
-        "snapshot_id": snapshot.snapshot_id,
-        "generated_at_ns": snapshot.generated_at_ns,
+        "snapshot_id": snapshot_value["snapshot_id"],
+        "generated_at_ns": snapshot_value["generated_at_ns"],
         "solution_order": order,
         "solution_order_known": order_known,
         "components": components,

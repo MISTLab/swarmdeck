@@ -75,8 +75,13 @@ def chunk_hash(value: str) -> None:
         raise ValueError("Invalid chunk hash")
 
 
-def envelope_epochs(envelope: dict) -> dict[str, int]:
-    """Validate robot lifetimes without confusing them with graph revisions."""
+def envelope_epochs(envelope: dict, *, references=None) -> dict[str, int]:
+    """Validate robot lifetimes without confusing them with graph revisions.
+
+    ``references`` are the snapshot's ``snapshot_runs`` when the caller
+    already knows them (an incremental normaliser); otherwise the snapshot is
+    walked.
+    """
     robot, session = envelope["robot_id"], envelope["session_id"]
     identity(robot, session)
     epoch, run = envelope["map_epoch"], envelope["run_id"]
@@ -97,7 +102,9 @@ def envelope_epochs(envelope: dict) -> dict[str, int]:
         or not set(participants).issubset(epochs)
     ):
         raise ValueError("Invalid replica participant robot IDs")
-    references = set(snapshot_runs(envelope["snapshot"]))
+    references = set(
+        snapshot_runs(envelope["snapshot"]) if references is None else references
+    )
     references.update(snapshot_runs(envelope.get("anchor", {})))
     for owner, referenced_run in references:
         if owner not in participants or referenced_run != robot_run_id(
@@ -154,6 +161,8 @@ class ReplicaChange:
     run_id: str
     components: dict | None = field(default_factory=dict)
     removed_components: frozenset = frozenset()
+    # A delta's snapshot id, which ingest checked against the manifests.
+    verified_snapshot_id: str | None = None
 
 
 def _stable_id(value) -> str:
@@ -430,6 +439,33 @@ class ReplicaStore:
         if not journal or journal[0].base_revision != since_revision:
             return None
         return journal
+
+    def snapshot_verified(self, robot, session, revision, snapshot_id) -> bool:
+        """Whether ingest hashed this publication's manifests to ``snapshot_id``."""
+        with self.lock:
+            return any(
+                change.revision == revision
+                and change.verified_snapshot_id == snapshot_id
+                for change in self._journal.get((robot, session), ())
+            )
+
+    def current_snapshots(self, session_id: str) -> list:
+        """``snapshots(session_id)``, decoding only publications not cached.
+
+        The envelopes are shared with the store and must not be mutated.
+        """
+        identity("replica", session_id)
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT robot, length(body) FROM manifests WHERE session=? "
+                "ORDER BY robot LIMIT 129",
+                (session_id,),
+            ).fetchall()
+            if len(rows) > 128 or sum(row[1] for row in rows) > 64 * 1024**2:
+                raise OverflowError(
+                    "Replica catalogue exceeds its metadata budget; select a mission"
+                )
+            return [self._stored(robot, session_id) for robot, _ in rows]
 
     def pin(self, holder: str, session: str, digests) -> None:
         """Keep chunks from collection until ``unpin``, as a manifest would."""
@@ -949,6 +985,7 @@ class ReplicaStore:
             full.get("run_id"),
             component_changes,
             frozenset(retired_components),
+            snapshot_id,
         )
         return full, change
 

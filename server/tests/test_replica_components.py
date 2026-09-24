@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import math
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
@@ -519,8 +520,9 @@ def test_filtered_catalogue_cache_tracks_only_its_coherent_source_versions(
     for name, payload in chunks.items():
         replica.put_chunk(name, payload)
     replica.publish(source)
-    snapshots = Mock(wraps=replica.snapshots)
-    monkeypatch.setattr(replica, "snapshots", snapshots)
+    # A mission-scoped catalogue reads the store's cached publications.
+    snapshots = Mock(wraps=replica.current_snapshots)
+    monkeypatch.setattr(replica, "current_snapshots", snapshots)
     monkeypatch.setattr(replica_views, "store", lambda: replica)
 
     first = replica_views.current_catalogue(session)
@@ -558,8 +560,8 @@ def test_catalogue_renormalizes_only_the_owner_whose_revision_advanced(
             replica.put_chunk(name, payload)
         replica.publish(source)
         sources.append(source)
-    normalize = Mock(wraps=replica_views._normalize_envelope)
-    monkeypatch.setattr(replica_views, "_normalize_envelope", normalize)
+    normalize = Mock(wraps=replica_views._normalize_owner)
+    monkeypatch.setattr(replica_views, "_normalize_owner", normalize)
     monkeypatch.setattr(replica_views, "store", lambda: replica)
 
     replica_views.current_catalogue(session)
@@ -618,17 +620,17 @@ def test_concurrent_catalogue_miss_builds_one_snapshot(tmp_path, monkeypatch):
     for name, payload in chunks.items():
         replica.put_chunk(name, payload)
     replica.publish(source)
-    snapshots = Mock(wraps=replica.snapshots)
+    snapshots = Mock(wraps=replica.current_snapshots)
     entered, release = Event(), Event()
-    normalize_source = replica_views._normalize_envelope
+    normalize_source = replica_views._normalize_owner
 
-    def normalize(envelope):
+    def normalize(*args):
         entered.set()
         assert release.wait(2.0)
-        return normalize_source(envelope)
+        return normalize_source(*args)
 
-    monkeypatch.setattr(replica, "snapshots", snapshots)
-    monkeypatch.setattr(replica_views, "_normalize_envelope", normalize)
+    monkeypatch.setattr(replica, "current_snapshots", snapshots)
+    monkeypatch.setattr(replica_views, "_normalize_owner", normalize)
     monkeypatch.setattr(replica_views, "store", lambda: replica)
     with ThreadPoolExecutor(max_workers=2) as executor:
         first = executor.submit(replica_views.current_catalogue, session)
@@ -648,14 +650,14 @@ def test_catalogue_is_built_without_holding_the_catalogue_lock(tmp_path, monkeyp
         replica.put_chunk(name, payload)
     replica.publish(source)
     entered, release = Event(), Event()
-    normalize_source = replica_views._normalize_envelope
+    normalize_source = replica_views._normalize_owner
 
-    def normalize(envelope):
+    def normalize(*args):
         entered.set()
         assert release.wait(5.0)
-        return normalize_source(envelope)
+        return normalize_source(*args)
 
-    monkeypatch.setattr(replica_views, "_normalize_envelope", normalize)
+    monkeypatch.setattr(replica_views, "_normalize_owner", normalize)
     monkeypatch.setattr(replica_views, "store", lambda: replica)
     lock = replica_views._state(replica).lock
     with ThreadPoolExecutor(max_workers=1) as executor:
@@ -788,3 +790,217 @@ def test_restarted_robot_revision_does_not_reuse_cached_snapshot(tmp_path, monke
     )
     assert after.index()["source_errors"] == []
     replica.close()
+
+
+def _owner_envelopes(seed, steps=40):
+    """A random publication history of one robot, with invalid mutations mixed in.
+
+    Yields ``(envelope, valid_by_construction)``; invalid ones are resealed so
+    only the intended defect differs.
+    """
+    import random
+
+    from swarmdeck_server.api.replica_components import digest
+    from tests.test_replica_stream_fixtures import Robot, payload
+
+    rng = random.Random(seed)
+    session = str(uuid4())
+    robot = Robot("robot_0", session)
+    run = robot_run_id(session, "robot_0", 0)
+    robot.start_run(run)
+    component = component_id_for_anchor(KeyframeId("robot_0", run, 0))
+    robot.place(run, component, [1, 0], {component: ("robot_0", run, 0)})
+    labels = {}
+    next_seq = 0
+
+    def geometry(seq, revision):
+        label = f"{seq}-{revision}-{rng.random()}"
+        labels[label] = hashlib.sha256(payload(label)).hexdigest()
+        x0 = float(seq)
+        box = [[x0, 0.0, 0.0], [x0 + 1.0, 1.0, 0.5]]
+        return {
+            "submap_id": f"robot_0/{run}/submap/{seq}",
+            "geometry_revision": revision,
+            "observed_at_ns": seq,
+            "resolution_m": 0.2,
+            "bounds": box,
+            "chunks": [
+                {
+                    "sha256": label,
+                    "encoding": "application/vnd.swarmdeck.xyzrgba-f32-u8.v1",
+                    "size_bytes": 80,
+                    "point_count": 4,
+                    "bounds": box,
+                }
+            ],
+        }
+
+    def T(x, yaw=0.0):
+        c, s = math.cos(yaw), math.sin(yaw)
+        return [
+            [c, -s, 0.0, x],
+            [s, c, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ]
+
+    for revision in range(1, steps + 1):
+        ids = sorted(robot.submaps)
+        choice = rng.random()
+        if choice < 0.3 or not ids:
+            robot.submaps[f"robot_0/{run}/submap/{next_seq}"] = (
+                geometry(next_seq, 1),
+                T(float(next_seq)),
+            )
+            next_seq += 1
+        elif choice < 0.7:
+            for sid in rng.sample(ids, min(len(ids), rng.randint(1, 5))):
+                g, _ = robot.submaps[sid]
+                robot.submaps[sid] = (g, T(rng.uniform(0, 9), rng.uniform(-1, 1)))
+        elif choice < 0.85:
+            sid = rng.choice(ids)
+            g, t = robot.submaps[sid]
+            robot.submaps[sid] = (
+                geometry(int(sid.rsplit("/", 1)[1]), g["geometry_revision"] + 1),
+                t,
+            )
+        else:
+            del robot.submaps[rng.choice(ids)]
+        envelope = robot.envelope(revision, labels)
+        yield envelope, True
+        if rng.random() < 0.5:
+            yield _mutated(envelope, rng, digest), False
+
+
+def _mutated(envelope, rng, digest):
+    bad = copy.deepcopy(envelope)
+    manifest = bad["snapshot"]["manifests"][0]
+    submaps = manifest["submaps"]
+    kind = rng.randrange(8)
+    if submaps and kind == 0:
+        rng.choice(submaps)["T_component_submap"][0][0] = 2.0  # not rigid
+    elif submaps and kind == 1:
+        target = rng.choice(submaps)
+        target["chunks"].append(copy.deepcopy(target["chunks"][0]))
+    elif submaps and kind == 2:
+        manifest["tombstones"].append(f"{stable_id(submaps[0]['submap_id'])}:gone")
+    elif kind == 3:
+        manifest["geometry_revision"] = "0" * 64
+    elif submaps and kind == 4:
+        rng.choice(submaps)["submap_id"]["session_id"] = str(uuid4())
+    elif kind == 5:
+        bad["snapshot"]["snapshot_id"] = "f" * 64
+        return bad
+    elif submaps and kind == 6:
+        rng.choice(submaps)["T_component_submap"][0][3] = 1  # an int
+    elif submaps:
+        rng.choice(submaps)["unexpected"] = True
+    bad["snapshot"]["snapshot_id"] = hashed(
+        [{"schema": "swarmdeck.autonomy.v1", **m} for m in bad["snapshot"]["manifests"]]
+    )
+    return bad
+
+
+def _outcome(normalize, envelope):
+    try:
+        return ("ok", normalize(copy.deepcopy(envelope)))
+    except (KeyError, TypeError, ValueError) as exc:
+        return (type(exc).__name__, str(exc))
+
+
+def test_incremental_owner_state_equals_normalize_envelope():
+    from swarmdeck_server.api.replica_components import _normalize_envelope
+    from swarmdeck_server.api.replica_owner import OwnerState
+
+    accepted = rejected = reference_parses = 0
+    for seed in range(12):
+        state = OwnerState()
+        for envelope, valid in _owner_envelopes(seed):
+            expected = _outcome(_normalize_envelope, envelope)
+            assert _outcome(state.normalize, envelope) == expected
+            accepted += expected[0] == "ok"
+            rejected += expected[0] != "ok"
+            assert valid is False or expected[0] == "ok"
+        reference_parses += state.stats["reference_parses"]
+    assert accepted > 300 and rejected > 100
+    # Valid publications take the incremental path after the first one.
+    assert reference_parses <= 12 + rejected
+
+
+def _grown(envelope_count, *, move=False):
+    """Two consecutive publications of one robot: one more submap, or all moved."""
+    from tests.test_replica_stream_fixtures import Robot
+
+    session = str(uuid4())
+    robot = Robot("robot_0", session)
+    run = robot_run_id(session, "robot_0", 0)
+    robot.start_run(run)
+    component = component_id_for_anchor(KeyframeId("robot_0", run, 0))
+    robot.place(run, component, [1, 0], {component: ("robot_0", run, 0)})
+    box = [[0.0, 0.0, 0.0], [1.0, 1.0, 0.5]]
+
+    def add(seq):
+        robot.submaps[f"robot_0/{run}/submap/{seq}"] = (
+            {
+                "submap_id": f"robot_0/{run}/submap/{seq}",
+                "geometry_revision": 1,
+                "observed_at_ns": seq,
+                "resolution_m": 0.2,
+                "bounds": box,
+                "chunks": [
+                    {
+                        "sha256": f"{seq:064x}",
+                        "encoding": "application/vnd.swarmdeck.xyzrgba-f32-u8.v1",
+                        "size_bytes": 80,
+                        "point_count": 4,
+                        "bounds": box,
+                    }
+                ],
+            },
+            [
+                [1.0, 0.0, 0.0, float(seq)],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        )
+
+    labels = {f"{seq:064x}": f"{seq:064x}" for seq in range(envelope_count + 1)}
+    for seq in range(envelope_count):
+        add(seq)
+    first = robot.envelope(1, labels)
+    if move:
+        for sid, (g, T) in list(robot.submaps.items()):
+            robot.submaps[sid] = (g, [[*T[0][:3], T[0][3] + 0.01], *T[1:]])
+    else:
+        add(envelope_count)
+    return first, robot.envelope(2, labels)
+
+
+def test_publication_adding_one_submap_normalizes_one_submap(monkeypatch):
+    from swarmdeck_server.api import replica_owner
+    from swarmdeck_server.api.replica_components import _normalize_envelope
+
+    first, second = _grown(200)
+    state = replica_owner.OwnerState()
+    state.normalize(first)
+    calls = []
+    original = replica_owner._submap
+    monkeypatch.setattr(
+        replica_owner, "_submap", lambda value: calls.append(value) or original(value)
+    )
+    assert state.normalize(second) == _normalize_envelope(second)
+    assert len(calls) == 1 and state.stats["reference_parses"] == 0
+
+
+def test_pose_only_publication_normalizes_no_submap(monkeypatch):
+    from swarmdeck_server.api import replica_owner
+    from swarmdeck_server.api.replica_components import _normalize_envelope
+
+    first, second = _grown(200, move=True)
+    state = replica_owner.OwnerState()
+    state.normalize(first)
+    calls = []
+    monkeypatch.setattr(replica_owner, "_submap", lambda value: calls.append(value))
+    assert state.normalize(second) == _normalize_envelope(second)
+    assert calls == [] and state.stats["pose_updates_checked"] == 200
