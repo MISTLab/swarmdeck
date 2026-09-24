@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import itertools
 import os
 from collections import OrderedDict
 from threading import Lock
@@ -241,10 +242,16 @@ class ReplicaIndex:
         self._lock = Lock()
         self._streams: OrderedDict[tuple, _Stream] = OrderedDict()
         self._generations: dict[str | None, int] = {}
+        # Every new StreamLog is a new incarnation: a stream evicted and built
+        # again, or a frame left and re-entered, restarts its sequence at 1, so
+        # it must never reuse an epoch a client may still hold a cursor for.
+        self._incarnations = itertools.count(1)
 
-    def _epoch(self, session_id, component_id, robot_id, frame_revision, generation):
+    def _epoch(
+        self, session_id, component_id, robot_id, frame_revision, generation, number
+    ):
         value = [self.nonce, session_id, component_id, robot_id]
-        value += [frame_revision, generation]
+        value += [frame_revision, generation, number]
         return hashlib.sha256(repr(value).encode()).hexdigest()[:16]
 
     def catalogue(self, session_id):
@@ -312,7 +319,12 @@ class ReplicaIndex:
                 or generation != stream.generation
             ):
                 epoch = self.epoch_factory(
-                    session_id, component_id, robot_id, state.frame_revision, generation
+                    session_id,
+                    component_id,
+                    robot_id,
+                    state.frame_revision,
+                    generation,
+                    next(self._incarnations),
                 )
                 stream.log = StreamLog(
                     epoch,

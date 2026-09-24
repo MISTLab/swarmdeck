@@ -104,3 +104,56 @@ def test_owner_authority_transitions_update_every_consuming_assembly(
     }
     assert steps[2][1] == "ValueError"
     store.close()
+
+
+def test_an_evicted_stream_never_reuses_its_epoch(tmp_path, monkeypatch):
+    """Review #2: rebuilt after eviction, a stream restarts at seq 1; an old
+    cursor must get a reset bootstrap, never a 304 for changed content."""
+    session = str(uuid4())
+    store = ReplicaStore(tmp_path / "replicas")
+    monkeypatch.setattr(replica_views, "store", lambda: store)
+    monkeypatch.setattr(replica_index, "MAX_STREAMS", 1)
+    components = {}
+    for robot in ("robot_0", "robot_1"):
+        source, chunks = peer(tmp_path, robot, session, order=[7, 0])
+        for name, body in chunks.items():
+            store.put_chunk(name, body)
+        assert store.publish(source)
+        components[robot] = (source, chunks)
+    first = selected(components["robot_0"][0])["graph_revision"]["component_id"]
+    other = selected(components["robot_1"][0])["graph_revision"]["component_id"]
+    index = replica_index.ReplicaIndex(store)
+    page = json.loads(index.stream_page(session, first).body)
+    cursor = page["cursor"]
+    index.stream_page(session, other)  # evicts the first stream
+    # The first component changes geometry while its log is gone.
+    source = copy.deepcopy(components["robot_0"][0])
+    source["revision"] = 2
+    selected(source)["submaps"][0]["T_component_submap"][0][3] = 5.0
+    reseal(source)
+    assert store.publish(source)
+    again = index.stream_page(session, first, cursor=cursor, if_none_match=cursor)
+    assert again.status == 200
+    body = json.loads(again.body)
+    assert body["reset"] is True and body["epoch"] != page["epoch"]
+    store.close()
+
+
+def test_returning_to_a_frame_starts_a_fresh_epoch(tmp_path, monkeypatch):
+    """Review #2: the same frame revision twice is two epochs, not one."""
+    session = str(uuid4())
+    store = ReplicaStore(tmp_path / "replicas")
+    monkeypatch.setattr(replica_views, "store", lambda: store)
+    epochs = []
+    for revision, order in ((1, [3, 0]), (2, [4, 1]), (3, [5, 0])):
+        source, chunks = peer(
+            tmp_path, "robot_0", session, order=order, revision=revision
+        )
+        for name, body in chunks.items():
+            store.put_chunk(name, body)
+        assert store.publish(source)
+        component = selected(source)["graph_revision"]["component_id"]
+        page = replica_index.index_for(store).stream_page(session, component)
+        epochs.append(json.loads(page.body)["epoch"])
+    assert len(set(epochs)) == 3  # optimizer 0, then 1, then 0 again
+    store.close()
