@@ -420,7 +420,21 @@ class MolaWorker:
             path = mola_root / relative
             if path.resolve().parent != components_root.resolve():
                 continue
-            valid[component_id] = dict(item)
+            artifact = dict(item)
+            if "metric_resolution_m" in artifact:
+                resolution = artifact["metric_resolution_m"]
+                if (
+                    isinstance(resolution, bool)
+                    or not isinstance(resolution, (int, float))
+                    or resolution not in METRIC_RESOLUTIONS_M
+                ):
+                    artifact.pop("metric_resolution_m")
+                    print(
+                        f"swarmdeck-mola-worker: {index_path}: warning: ignoring "
+                        f"invalid metric_resolution_m for {component_id}",
+                        flush=True,
+                    )
+            valid[component_id] = artifact
         return valid
 
     def _artifact_matches(self, mola_root: Path, item: dict[str, object]) -> bool:

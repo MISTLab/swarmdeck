@@ -1634,3 +1634,42 @@ def test_native_metric_resolution_must_not_regress(tmp_path):
         assert (peer / "mola/index.json").read_bytes() == before
     finally:
         worker.close()
+
+
+@pytest.mark.parametrize("bad_resolution", [0.07, "0.1", None, False, {}, []])
+def test_corrupt_index_metric_resolution_is_dropped_before_rebuild(
+    tmp_path, capsys, bad_resolution
+):
+    peer = tmp_path / MISSION / "robot_0"
+    write_snapshot(peer, "a" * 64, [manifest("component:a", 1)])
+    importer = fake_runtime(tmp_path)
+    worker = MolaWorker(tmp_path, mission_id=MISSION, importer=importer)
+    try:
+        assert worker.run_once() == {}
+    finally:
+        worker.close()
+    index_path = peer / "mola/index.json"
+    index = json.loads(index_path.read_text())
+    index["artifacts"][0]["metric_resolution_m"] = bad_resolution
+    index_path.write_text(json.dumps(index))
+    capsys.readouterr()
+
+    write_snapshot(peer, "b" * 64, [manifest("component:a", 2)])
+    worker = MolaWorker(tmp_path, mission_id=MISSION, importer=importer)
+    try:
+        assert worker.run_once() == {}
+    finally:
+        worker.close()
+
+    warning = capsys.readouterr().out
+    assert "warning: ignoring invalid metric_resolution_m" in warning
+    assert str(index_path) in warning and "component:a" in warning
+    newer = json.loads(index_path.read_text())
+    assert newer["source_snapshot_id"] == "b" * 64
+    assert newer["artifacts"][0]["metric_resolution_m"] == 0.05
+    requests = [
+        json.loads(line)
+        for line in (tmp_path / "requests.log").read_text().splitlines()
+    ]
+    applies = [request for request in requests if request["op"] == "apply"]
+    assert applies[-1]["metric_resolution_m"] == 0.05
