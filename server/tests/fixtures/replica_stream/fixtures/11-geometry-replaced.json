@@ -1,0 +1,216 @@
+{
+ "expected_client_state": {
+  "cursor": "E1.8",
+  "epoch": "E1",
+  "placements": {
+   "0": {
+    "T_world_component": [
+     [
+      1.0,
+      0.0,
+      0.0,
+      0.0
+     ],
+     [
+      0.0,
+      1.0,
+      0.0,
+      0.0
+     ],
+     [
+      0.0,
+      0.0,
+      1.0,
+      0.0
+     ],
+     [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    ],
+    "robot_id": "robot_0",
+    "run_id": "dbe8c37c-f42d-5616-8135-fc30b480f5d3"
+   },
+   "2": {
+    "T_world_component": [
+     [
+      1.0,
+      0.0,
+      0.0,
+      10.0
+     ],
+     [
+      0.0,
+      1.0,
+      0.0,
+      5.0
+     ],
+     [
+      0.0,
+      0.0,
+      1.0,
+      0.0
+     ],
+     [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    ],
+    "robot_id": "robot_1",
+    "run_id": "85f2f271-7554-53f1-b856-7ea55da683a6"
+   }
+  },
+  "slots": {
+   "4": {
+    "T_component_submap_f32": [
+     1.0,
+     0.0,
+     0.0,
+     6.204999923706055,
+     0.0,
+     1.0,
+     0.0,
+     0.0,
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    "chunks": [
+     "2222222222222222222222222222222222222222222222222222222222222222"
+    ],
+    "geometry_revision": 2,
+    "placement": 0,
+    "submap_id": "robot_0/dbe8c37c-f42d-5616-8135-fc30b480f5d3/submap/3"
+   },
+   "6": {
+    "T_component_submap_f32": [
+     1.0,
+     0.0,
+     0.0,
+     0.0,
+     0.0,
+     1.0,
+     0.0,
+     0.0,
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    "chunks": [
+     "1111111111111111111111111111111111111111111111111111111111111111"
+    ],
+    "geometry_revision": 1,
+    "placement": 2,
+    "submap_id": "robot_1/85f2f271-7554-53f1-b856-7ea55da683a6/submap/0"
+   }
+  }
+ },
+ "note": "seq 8: submap 3 (slot 4) gets geometry revision 2; a resent record carries its exact source transform (6.205).",
+ "request": {
+  "headers": {
+   "If-None-Match": "\"E1.7\""
+  },
+  "method": "GET",
+  "path": "/api/autonomy/replicas/components/stream/5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+  "query": {
+   "component_id": "deployment:5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+   "cursor": "E1.7",
+   "max_records": 8
+  }
+ },
+ "response": {
+  "body": {
+   "complete": true,
+   "component_id": "deployment:5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+   "cursor": "E1.8",
+   "epoch": "E1",
+   "head": 8,
+   "header": {
+    "composite": true,
+    "frame_id": "deployment",
+    "frame_revision": "deployment",
+    "snapshot_id": "0808080808080808080808080808080808080808080808080808080808080808",
+    "solution_order": null,
+    "solution_order_known": true,
+    "sources": [
+     {
+      "revision": 7,
+      "robot_id": "robot_0",
+      "session_id": "5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+      "snapshot_id": "1111111111111111111111111111111111111111111111111111111111111111"
+     },
+     {
+      "revision": 1,
+      "robot_id": "robot_1",
+      "session_id": "5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+      "snapshot_id": "1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f"
+     }
+    ]
+   },
+   "kind": "replica_stream_page",
+   "placements": [],
+   "removed": [],
+   "removed_placements": [],
+   "reset": false,
+   "robot_id": null,
+   "session_id": "5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+   "submaps": [
+    {
+     "bounds": [
+      [
+       6.0,
+       0.0,
+       0.0
+      ],
+      [
+       7.0,
+       1.0,
+       0.5
+      ]
+     ],
+     "chunks": [
+      {
+       "bounds": [
+        [
+         6.0,
+         0.0,
+         0.0
+        ],
+        [
+         7.0,
+         1.0,
+         0.5
+        ]
+       ],
+       "encoding": "application/vnd.swarmdeck.xyzrgba-f32-u8.v1",
+       "point_count": 4,
+       "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+       "size_bytes": 80
+      }
+     ],
+     "geometry_revision": 2,
+     "observed_at_ns": 500,
+     "owner": "robot_0",
+     "placement": 0,
+     "resolution_m": 0.2,
+     "slot": 4,
+     "submap_id": "robot_0/dbe8c37c-f42d-5616-8135-fc30b480f5d3/submap/3"
+    }
+   ],
+   "transforms": "BAAAAAAAgD8AAAAAAAAAAFyPxkAAAAAAAACAPwAAAAAAAAAAAAAAAAAAAAAAAIA/AAAAAA==",
+   "version": 1
+  },
+  "headers": {
+   "Cache-Control": "no-cache",
+   "ETag": "\"E1.8\""
+  },
+  "status": 200
+ },
+ "step": "11-geometry-replaced"
+}

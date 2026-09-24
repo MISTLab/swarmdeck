@@ -1,0 +1,65 @@
+{
+ "note": "Slot removals, in slot order.",
+ "request": {
+  "headers": {
+   "If-None-Match": "\"E1.d6.7.0.2\""
+  },
+  "method": "GET",
+  "path": "/api/autonomy/replicas/components/stream/5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+  "query": {
+   "component_id": "deployment:5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+   "cursor": "E1.d6.7.0.2",
+   "max_records": 2
+  }
+ },
+ "response": {
+  "body": {
+   "complete": false,
+   "component_id": "deployment:5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+   "cursor": "E1.d6.7.1.1",
+   "epoch": "E1",
+   "head": 7,
+   "header": {
+    "composite": true,
+    "frame_id": "deployment",
+    "frame_revision": "deployment",
+    "snapshot_id": "0707070707070707070707070707070707070707070707070707070707070707",
+    "solution_order": null,
+    "solution_order_known": true,
+    "sources": [
+     {
+      "revision": 6,
+      "robot_id": "robot_0",
+      "session_id": "5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+      "snapshot_id": "1010101010101010101010101010101010101010101010101010101010101010"
+     },
+     {
+      "revision": 1,
+      "robot_id": "robot_1",
+      "session_id": "5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+      "snapshot_id": "1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f"
+     }
+    ]
+   },
+   "kind": "replica_stream_page",
+   "placements": [],
+   "removed": [
+    0,
+    1
+   ],
+   "removed_placements": [],
+   "reset": false,
+   "robot_id": null,
+   "session_id": "5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+   "submaps": [],
+   "transforms": "",
+   "version": 1
+  },
+  "headers": {
+   "Cache-Control": "no-cache",
+   "ETag": "\"E1.d6.7.1.1\""
+  },
+  "status": 200
+ },
+ "step": "09-mass-retirement-page2"
+}

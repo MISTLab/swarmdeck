@@ -1,0 +1,262 @@
+{
+ "expected_client_state": {
+  "cursor": "E1.6",
+  "epoch": "E1",
+  "placements": {
+   "0": {
+    "T_world_component": [
+     [
+      1.0,
+      0.0,
+      0.0,
+      0.0
+     ],
+     [
+      0.0,
+      1.0,
+      0.0,
+      0.0
+     ],
+     [
+      0.0,
+      0.0,
+      1.0,
+      0.0
+     ],
+     [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    ],
+    "robot_id": "robot_0",
+    "run_id": "dbe8c37c-f42d-5616-8135-fc30b480f5d3"
+   },
+   "1": {
+    "T_world_component": [
+     [
+      1.0,
+      0.0,
+      0.0,
+      10.0
+     ],
+     [
+      0.0,
+      1.0,
+      0.0,
+      5.0
+     ],
+     [
+      0.0,
+      0.0,
+      1.0,
+      0.0
+     ],
+     [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    ],
+    "robot_id": "robot_1",
+    "run_id": "83d0701c-9d0d-5d20-9867-8d0b534bc284"
+   }
+  },
+  "slots": {
+   "0": {
+    "T_component_submap_f32": [
+     1.0,
+     0.0,
+     0.0,
+     0.05000000074505806,
+     0.0,
+     1.0,
+     0.0,
+     0.0,
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    "chunks": [
+     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ],
+    "geometry_revision": 1,
+    "placement": 0,
+    "submap_id": "robot_0/dbe8c37c-f42d-5616-8135-fc30b480f5d3/submap/0"
+   },
+   "1": {
+    "T_component_submap_f32": [
+     1.0,
+     0.0,
+     0.0,
+     2.0,
+     0.0,
+     1.0,
+     0.0,
+     0.0,
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    "chunks": [
+     "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    ],
+    "geometry_revision": 1,
+    "placement": 0,
+    "submap_id": "robot_0/dbe8c37c-f42d-5616-8135-fc30b480f5d3/submap/1"
+   },
+   "2": {
+    "T_component_submap_f32": [
+     1.0,
+     0.0,
+     0.0,
+     0.0,
+     0.0,
+     1.0,
+     0.0,
+     0.0,
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    "chunks": [
+     "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    ],
+    "geometry_revision": 1,
+    "placement": 1,
+    "submap_id": "robot_1/83d0701c-9d0d-5d20-9867-8d0b534bc284/submap/0"
+   },
+   "3": {
+    "T_component_submap_f32": [
+     1.0,
+     0.0,
+     0.0,
+     4.0,
+     0.0,
+     1.0,
+     0.0,
+     0.0,
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    "chunks": [
+     "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    ],
+    "geometry_revision": 1,
+    "placement": 0,
+    "submap_id": "robot_0/dbe8c37c-f42d-5616-8135-fc30b480f5d3/submap/2"
+   },
+   "4": {
+    "T_component_submap_f32": [
+     1.0,
+     0.0,
+     0.0,
+     6.199999809265137,
+     0.0,
+     1.0,
+     0.0,
+     0.0,
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    "chunks": [
+     "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    ],
+    "geometry_revision": 1,
+    "placement": 0,
+    "submap_id": "robot_0/dbe8c37c-f42d-5616-8135-fc30b480f5d3/submap/3"
+   },
+   "5": {
+    "T_component_submap_f32": [
+     1.0,
+     0.0,
+     0.0,
+     2.0999999046325684,
+     0.0,
+     1.0,
+     0.0,
+     0.0,
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    "chunks": [
+     "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    ],
+    "geometry_revision": 1,
+    "placement": 1,
+    "submap_id": "robot_1/83d0701c-9d0d-5d20-9867-8d0b534bc284/submap/1"
+   }
+  }
+ },
+ "note": "Base 5: both records are known, so only their transforms are sent.",
+ "request": {
+  "headers": {
+   "If-None-Match": "\"E1.5\""
+  },
+  "method": "GET",
+  "path": "/api/autonomy/replicas/components/stream/5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+  "query": {
+   "component_id": "deployment:5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+   "cursor": "E1.5",
+   "max_records": 8
+  }
+ },
+ "response": {
+  "body": {
+   "complete": true,
+   "component_id": "deployment:5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+   "cursor": "E1.6",
+   "epoch": "E1",
+   "head": 6,
+   "header": {
+    "composite": true,
+    "frame_id": "deployment",
+    "frame_revision": "deployment",
+    "snapshot_id": "0606060606060606060606060606060606060606060606060606060606060606",
+    "solution_order": null,
+    "solution_order_known": true,
+    "sources": [
+     {
+      "revision": 5,
+      "robot_id": "robot_0",
+      "session_id": "5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+      "snapshot_id": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+     },
+     {
+      "revision": 3,
+      "robot_id": "robot_1",
+      "session_id": "5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+      "snapshot_id": "1717171717171717171717171717171717171717171717171717171717171717"
+     }
+    ]
+   },
+   "kind": "replica_stream_page",
+   "placements": [],
+   "removed": [],
+   "removed_placements": [],
+   "reset": false,
+   "robot_id": null,
+   "session_id": "5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+   "submaps": [],
+   "transforms": "BAAAAAAAgD8AAAAAAAAAAGZmxkAAAAAAAACAPwAAAAAAAAAAAAAAAAAAAAAAAIA/AAAAAAUAAAAAAIA/AAAAAAAAAABmZgZAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAAAAAACAPwAAAAA=",
+   "version": 1
+  },
+  "headers": {
+   "Cache-Control": "no-cache",
+   "ETag": "\"E1.6\""
+  },
+  "status": 200
+ },
+ "step": "07-next-pass-sends-transforms-only"
+}

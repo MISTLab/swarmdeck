@@ -1,0 +1,1379 @@
+{
+ "component_id": "deployment:5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+ "events": [
+  {
+   "epoch": "E1",
+   "event": "batch",
+   "header": {
+    "composite": true,
+    "frame_id": "deployment",
+    "frame_revision": "deployment",
+    "snapshot_id": "0101010101010101010101010101010101010101010101010101010101010101",
+    "solution_order": null,
+    "solution_order_known": true,
+    "sources": [
+     {
+      "revision": 1,
+      "robot_id": "robot_0",
+      "session_id": "5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+      "snapshot_id": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"
+     },
+     {
+      "revision": 1,
+      "robot_id": "robot_1",
+      "session_id": "5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+      "snapshot_id": "1515151515151515151515151515151515151515151515151515151515151515"
+     }
+    ]
+   },
+   "ops": [
+    {
+     "T_world_component": [
+      [
+       1.0,
+       0.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       1.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       1.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ],
+     "component_id": "component:fcf951a56b82c9474bdebc1e",
+     "op": "place",
+     "robot_id": "robot_0",
+     "run_id": "dbe8c37c-f42d-5616-8135-fc30b480f5d3",
+     "solution_order": [
+      5,
+      0
+     ]
+    },
+    {
+     "T_world_component": [
+      [
+       1.0,
+       0.0,
+       0.0,
+       10.0
+      ],
+      [
+       0.0,
+       1.0,
+       0.0,
+       5.0
+      ],
+      [
+       0.0,
+       0.0,
+       1.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ],
+     "component_id": "component:bcf68086bfde766d12e76c9a",
+     "op": "place",
+     "robot_id": "robot_1",
+     "run_id": "83d0701c-9d0d-5d20-9867-8d0b534bc284",
+     "solution_order": [
+      2,
+      1
+     ]
+    },
+    {
+     "T_component_submap": [
+      [
+       1.0,
+       0.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       1.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       1.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ],
+     "op": "upsert",
+     "robot_id": "robot_0",
+     "run_id": "dbe8c37c-f42d-5616-8135-fc30b480f5d3",
+     "submap": {
+      "bounds": [
+       [
+        0.0,
+        0.0,
+        0.0
+       ],
+       [
+        1.0,
+        1.0,
+        0.5
+       ]
+      ],
+      "chunks": [
+       {
+        "bounds": [
+         [
+          0.0,
+          0.0,
+          0.0
+         ],
+         [
+          1.0,
+          1.0,
+          0.5
+         ]
+        ],
+        "encoding": "application/vnd.swarmdeck.xyzrgba-f32-u8.v1",
+        "point_count": 4,
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "size_bytes": 80
+       }
+      ],
+      "geometry_revision": 1,
+      "observed_at_ns": 100,
+      "resolution_m": 0.2,
+      "submap_id": "robot_0/dbe8c37c-f42d-5616-8135-fc30b480f5d3/submap/0"
+     }
+    },
+    {
+     "T_component_submap": [
+      [
+       1.0,
+       0.0,
+       0.0,
+       2.0
+      ],
+      [
+       0.0,
+       1.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       1.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ],
+     "op": "upsert",
+     "robot_id": "robot_0",
+     "run_id": "dbe8c37c-f42d-5616-8135-fc30b480f5d3",
+     "submap": {
+      "bounds": [
+       [
+        2.0,
+        0.0,
+        0.0
+       ],
+       [
+        3.0,
+        1.0,
+        0.5
+       ]
+      ],
+      "chunks": [
+       {
+        "bounds": [
+         [
+          2.0,
+          0.0,
+          0.0
+         ],
+         [
+          3.0,
+          1.0,
+          0.5
+         ]
+        ],
+        "encoding": "application/vnd.swarmdeck.xyzrgba-f32-u8.v1",
+        "point_count": 4,
+        "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "size_bytes": 80
+       }
+      ],
+      "geometry_revision": 1,
+      "observed_at_ns": 200,
+      "resolution_m": 0.2,
+      "submap_id": "robot_0/dbe8c37c-f42d-5616-8135-fc30b480f5d3/submap/1"
+     }
+    },
+    {
+     "T_component_submap": [
+      [
+       1.0,
+       0.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       1.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       1.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ],
+     "op": "upsert",
+     "robot_id": "robot_1",
+     "run_id": "83d0701c-9d0d-5d20-9867-8d0b534bc284",
+     "submap": {
+      "bounds": [
+       [
+        0.0,
+        0.0,
+        0.0
+       ],
+       [
+        1.0,
+        1.0,
+        0.5
+       ]
+      ],
+      "chunks": [
+       {
+        "bounds": [
+         [
+          0.0,
+          0.0,
+          0.0
+         ],
+         [
+          1.0,
+          1.0,
+          0.5
+         ]
+        ],
+        "encoding": "application/vnd.swarmdeck.xyzrgba-f32-u8.v1",
+        "point_count": 4,
+        "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "size_bytes": 80
+       }
+      ],
+      "geometry_revision": 1,
+      "observed_at_ns": 300,
+      "resolution_m": 0.2,
+      "submap_id": "robot_1/83d0701c-9d0d-5d20-9867-8d0b534bc284/submap/0"
+     }
+    }
+   ],
+   "seq": 1
+  },
+  {
+   "epoch": "E1",
+   "event": "request",
+   "step": "01-bootstrap-page1"
+  },
+  {
+   "epoch": "E1",
+   "event": "request",
+   "step": "02-bootstrap-page2"
+  },
+  {
+   "epoch": "E1",
+   "event": "batch",
+   "header": {
+    "composite": true,
+    "frame_id": "deployment",
+    "frame_revision": "deployment",
+    "snapshot_id": "0202020202020202020202020202020202020202020202020202020202020202",
+    "solution_order": null,
+    "solution_order_known": true,
+    "sources": [
+     {
+      "revision": 2,
+      "robot_id": "robot_0",
+      "session_id": "5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+      "snapshot_id": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c"
+     },
+     {
+      "revision": 1,
+      "robot_id": "robot_1",
+      "session_id": "5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+      "snapshot_id": "1515151515151515151515151515151515151515151515151515151515151515"
+     }
+    ]
+   },
+   "ops": [
+    {
+     "T_component_submap": [
+      [
+       1.0,
+       0.0,
+       0.0,
+       4.0
+      ],
+      [
+       0.0,
+       1.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       1.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ],
+     "op": "upsert",
+     "robot_id": "robot_0",
+     "run_id": "dbe8c37c-f42d-5616-8135-fc30b480f5d3",
+     "submap": {
+      "bounds": [
+       [
+        4.0,
+        0.0,
+        0.0
+       ],
+       [
+        5.0,
+        1.0,
+        0.5
+       ]
+      ],
+      "chunks": [
+       {
+        "bounds": [
+         [
+          4.0,
+          0.0,
+          0.0
+         ],
+         [
+          5.0,
+          1.0,
+          0.5
+         ]
+        ],
+        "encoding": "application/vnd.swarmdeck.xyzrgba-f32-u8.v1",
+        "point_count": 4,
+        "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "size_bytes": 80
+       }
+      ],
+      "geometry_revision": 1,
+      "observed_at_ns": 400,
+      "resolution_m": 0.2,
+      "submap_id": "robot_0/dbe8c37c-f42d-5616-8135-fc30b480f5d3/submap/2"
+     }
+    },
+    {
+     "T_component_submap": [
+      [
+       1.0,
+       0.0,
+       0.0,
+       0.05
+      ],
+      [
+       0.0,
+       1.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       1.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ],
+     "op": "pose",
+     "submap_id": "robot_0/dbe8c37c-f42d-5616-8135-fc30b480f5d3/submap/0"
+    },
+    {
+     "T_component_submap": [
+      [
+       1.0,
+       0.0,
+       0.0,
+       2.005
+      ],
+      [
+       0.0,
+       1.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       1.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ],
+     "op": "pose",
+     "submap_id": "robot_0/dbe8c37c-f42d-5616-8135-fc30b480f5d3/submap/1"
+    }
+   ],
+   "seq": 2
+  },
+  {
+   "epoch": "E1",
+   "event": "request",
+   "step": "03-delta-keyframe"
+  },
+  {
+   "epoch": "E1",
+   "event": "request",
+   "step": "04-idle-304"
+  },
+  {
+   "epoch": "E1",
+   "event": "batch",
+   "header": {
+    "composite": true,
+    "frame_id": "deployment",
+    "frame_revision": "deployment",
+    "snapshot_id": "0303030303030303030303030303030303030303030303030303030303030303",
+    "solution_order": null,
+    "solution_order_known": true,
+    "sources": [
+     {
+      "revision": 3,
+      "robot_id": "robot_0",
+      "session_id": "5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+      "snapshot_id": "0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d"
+     },
+     {
+      "revision": 1,
+      "robot_id": "robot_1",
+      "session_id": "5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+      "snapshot_id": "1515151515151515151515151515151515151515151515151515151515151515"
+     }
+    ]
+   },
+   "ops": [
+    {
+     "T_component_submap": [
+      [
+       1.0,
+       0.0,
+       0.0,
+       6.0
+      ],
+      [
+       0.0,
+       1.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       1.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ],
+     "op": "upsert",
+     "robot_id": "robot_0",
+     "run_id": "dbe8c37c-f42d-5616-8135-fc30b480f5d3",
+     "submap": {
+      "bounds": [
+       [
+        6.0,
+        0.0,
+        0.0
+       ],
+       [
+        7.0,
+        1.0,
+        0.5
+       ]
+      ],
+      "chunks": [
+       {
+        "bounds": [
+         [
+          6.0,
+          0.0,
+          0.0
+         ],
+         [
+          7.0,
+          1.0,
+          0.5
+         ]
+        ],
+        "encoding": "application/vnd.swarmdeck.xyzrgba-f32-u8.v1",
+        "point_count": 4,
+        "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "size_bytes": 80
+       }
+      ],
+      "geometry_revision": 1,
+      "observed_at_ns": 500,
+      "resolution_m": 0.2,
+      "submap_id": "robot_0/dbe8c37c-f42d-5616-8135-fc30b480f5d3/submap/3"
+     }
+    }
+   ],
+   "seq": 3
+  },
+  {
+   "epoch": "E1",
+   "event": "batch",
+   "header": {
+    "composite": true,
+    "frame_id": "deployment",
+    "frame_revision": "deployment",
+    "snapshot_id": "0404040404040404040404040404040404040404040404040404040404040404",
+    "solution_order": null,
+    "solution_order_known": true,
+    "sources": [
+     {
+      "revision": 3,
+      "robot_id": "robot_0",
+      "session_id": "5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+      "snapshot_id": "0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d"
+     },
+     {
+      "revision": 2,
+      "robot_id": "robot_1",
+      "session_id": "5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+      "snapshot_id": "1616161616161616161616161616161616161616161616161616161616161616"
+     }
+    ]
+   },
+   "ops": [
+    {
+     "T_component_submap": [
+      [
+       1.0,
+       0.0,
+       0.0,
+       2.0
+      ],
+      [
+       0.0,
+       1.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       1.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ],
+     "op": "upsert",
+     "robot_id": "robot_1",
+     "run_id": "83d0701c-9d0d-5d20-9867-8d0b534bc284",
+     "submap": {
+      "bounds": [
+       [
+        2.0,
+        0.0,
+        0.0
+       ],
+       [
+        3.0,
+        1.0,
+        0.5
+       ]
+      ],
+      "chunks": [
+       {
+        "bounds": [
+         [
+          2.0,
+          0.0,
+          0.0
+         ],
+         [
+          3.0,
+          1.0,
+          0.5
+         ]
+        ],
+        "encoding": "application/vnd.swarmdeck.xyzrgba-f32-u8.v1",
+        "point_count": 4,
+        "sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "size_bytes": 80
+       }
+      ],
+      "geometry_revision": 1,
+      "observed_at_ns": 600,
+      "resolution_m": 0.2,
+      "submap_id": "robot_1/83d0701c-9d0d-5d20-9867-8d0b534bc284/submap/1"
+     }
+    }
+   ],
+   "seq": 4
+  },
+  {
+   "epoch": "E1",
+   "event": "batch",
+   "header": {
+    "composite": true,
+    "frame_id": "deployment",
+    "frame_revision": "deployment",
+    "snapshot_id": "0505050505050505050505050505050505050505050505050505050505050505",
+    "solution_order": null,
+    "solution_order_known": true,
+    "sources": [
+     {
+      "revision": 4,
+      "robot_id": "robot_0",
+      "session_id": "5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+      "snapshot_id": "0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e"
+     },
+     {
+      "revision": 2,
+      "robot_id": "robot_1",
+      "session_id": "5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+      "snapshot_id": "1616161616161616161616161616161616161616161616161616161616161616"
+     }
+    ]
+   },
+   "ops": [
+    {
+     "T_component_submap": [
+      [
+       1.0,
+       0.0,
+       0.0,
+       6.1
+      ],
+      [
+       0.0,
+       1.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       1.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ],
+     "op": "pose",
+     "submap_id": "robot_0/dbe8c37c-f42d-5616-8135-fc30b480f5d3/submap/3"
+    }
+   ],
+   "seq": 5
+  },
+  {
+   "epoch": "E1",
+   "event": "request",
+   "step": "05-paged-delta-keeps-its-base"
+  },
+  {
+   "epoch": "E1",
+   "event": "batch",
+   "header": {
+    "composite": true,
+    "frame_id": "deployment",
+    "frame_revision": "deployment",
+    "snapshot_id": "0606060606060606060606060606060606060606060606060606060606060606",
+    "solution_order": null,
+    "solution_order_known": true,
+    "sources": [
+     {
+      "revision": 5,
+      "robot_id": "robot_0",
+      "session_id": "5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+      "snapshot_id": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+     },
+     {
+      "revision": 3,
+      "robot_id": "robot_1",
+      "session_id": "5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+      "snapshot_id": "1717171717171717171717171717171717171717171717171717171717171717"
+     }
+    ]
+   },
+   "ops": [
+    {
+     "T_component_submap": [
+      [
+       1.0,
+       0.0,
+       0.0,
+       6.2
+      ],
+      [
+       0.0,
+       1.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       1.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ],
+     "op": "pose",
+     "submap_id": "robot_0/dbe8c37c-f42d-5616-8135-fc30b480f5d3/submap/3"
+    },
+    {
+     "T_component_submap": [
+      [
+       1.0,
+       0.0,
+       0.0,
+       2.1
+      ],
+      [
+       0.0,
+       1.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       1.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ],
+     "op": "pose",
+     "submap_id": "robot_1/83d0701c-9d0d-5d20-9867-8d0b534bc284/submap/1"
+    }
+   ],
+   "seq": 6
+  },
+  {
+   "epoch": "E1",
+   "event": "request",
+   "step": "06-paged-delta-continues-after-new-changes"
+  },
+  {
+   "epoch": "E1",
+   "event": "request",
+   "step": "07-next-pass-sends-transforms-only"
+  },
+  {
+   "epoch": "E1",
+   "event": "batch",
+   "header": {
+    "composite": true,
+    "frame_id": "deployment",
+    "frame_revision": "deployment",
+    "snapshot_id": "0707070707070707070707070707070707070707070707070707070707070707",
+    "solution_order": null,
+    "solution_order_known": true,
+    "sources": [
+     {
+      "revision": 6,
+      "robot_id": "robot_0",
+      "session_id": "5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+      "snapshot_id": "1010101010101010101010101010101010101010101010101010101010101010"
+     },
+     {
+      "revision": 1,
+      "robot_id": "robot_1",
+      "session_id": "5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+      "snapshot_id": "1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f"
+     }
+    ]
+   },
+   "ops": [
+    {
+     "op": "unplace",
+     "robot_id": "robot_1",
+     "run_id": "83d0701c-9d0d-5d20-9867-8d0b534bc284"
+    },
+    {
+     "T_world_component": [
+      [
+       1.0,
+       0.0,
+       0.0,
+       10.0
+      ],
+      [
+       0.0,
+       1.0,
+       0.0,
+       5.0
+      ],
+      [
+       0.0,
+       0.0,
+       1.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ],
+     "component_id": "component:e3f72116018400edba06bef2",
+     "op": "place",
+     "robot_id": "robot_1",
+     "run_id": "85f2f271-7554-53f1-b856-7ea55da683a6",
+     "solution_order": [
+      0,
+      -1
+     ]
+    },
+    {
+     "T_component_submap": [
+      [
+       1.0,
+       0.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       1.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       1.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ],
+     "op": "upsert",
+     "robot_id": "robot_1",
+     "run_id": "85f2f271-7554-53f1-b856-7ea55da683a6",
+     "submap": {
+      "bounds": [
+       [
+        0.0,
+        0.0,
+        0.0
+       ],
+       [
+        1.0,
+        1.0,
+        0.5
+       ]
+      ],
+      "chunks": [
+       {
+        "bounds": [
+         [
+          0.0,
+          0.0,
+          0.0
+         ],
+         [
+          1.0,
+          1.0,
+          0.5
+         ]
+        ],
+        "encoding": "application/vnd.swarmdeck.xyzrgba-f32-u8.v1",
+        "point_count": 4,
+        "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+        "size_bytes": 80
+       }
+      ],
+      "geometry_revision": 1,
+      "observed_at_ns": 700,
+      "resolution_m": 0.2,
+      "submap_id": "robot_1/85f2f271-7554-53f1-b856-7ea55da683a6/submap/0"
+     }
+    },
+    {
+     "op": "remove",
+     "submap_id": "robot_0/dbe8c37c-f42d-5616-8135-fc30b480f5d3/submap/0"
+    },
+    {
+     "op": "remove",
+     "submap_id": "robot_0/dbe8c37c-f42d-5616-8135-fc30b480f5d3/submap/1"
+    },
+    {
+     "op": "remove",
+     "submap_id": "robot_0/dbe8c37c-f42d-5616-8135-fc30b480f5d3/submap/2"
+    }
+   ],
+   "seq": 7
+  },
+  {
+   "epoch": "E1",
+   "event": "request",
+   "step": "08-mass-retirement-page1"
+  },
+  {
+   "epoch": "E1",
+   "event": "request",
+   "step": "09-mass-retirement-page2"
+  },
+  {
+   "epoch": "E1",
+   "event": "request",
+   "step": "10-mass-retirement-page3"
+  },
+  {
+   "epoch": "E1",
+   "event": "batch",
+   "header": {
+    "composite": true,
+    "frame_id": "deployment",
+    "frame_revision": "deployment",
+    "snapshot_id": "0808080808080808080808080808080808080808080808080808080808080808",
+    "solution_order": null,
+    "solution_order_known": true,
+    "sources": [
+     {
+      "revision": 7,
+      "robot_id": "robot_0",
+      "session_id": "5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+      "snapshot_id": "1111111111111111111111111111111111111111111111111111111111111111"
+     },
+     {
+      "revision": 1,
+      "robot_id": "robot_1",
+      "session_id": "5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+      "snapshot_id": "1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f"
+     }
+    ]
+   },
+   "ops": [
+    {
+     "T_component_submap": [
+      [
+       1.0,
+       0.0,
+       0.0,
+       6.205
+      ],
+      [
+       0.0,
+       1.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       1.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ],
+     "op": "upsert",
+     "robot_id": "robot_0",
+     "run_id": "dbe8c37c-f42d-5616-8135-fc30b480f5d3",
+     "submap": {
+      "bounds": [
+       [
+        6.0,
+        0.0,
+        0.0
+       ],
+       [
+        7.0,
+        1.0,
+        0.5
+       ]
+      ],
+      "chunks": [
+       {
+        "bounds": [
+         [
+          6.0,
+          0.0,
+          0.0
+         ],
+         [
+          7.0,
+          1.0,
+          0.5
+         ]
+        ],
+        "encoding": "application/vnd.swarmdeck.xyzrgba-f32-u8.v1",
+        "point_count": 4,
+        "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+        "size_bytes": 80
+       }
+      ],
+      "geometry_revision": 2,
+      "observed_at_ns": 500,
+      "resolution_m": 0.2,
+      "submap_id": "robot_0/dbe8c37c-f42d-5616-8135-fc30b480f5d3/submap/3"
+     }
+    }
+   ],
+   "seq": 8
+  },
+  {
+   "epoch": "E1",
+   "event": "request",
+   "step": "11-geometry-replaced"
+  },
+  {
+   "event": "restart",
+   "note": "the server process restarts; the index is rebuilt from the store as epoch E2, one batch holding everything alive"
+  },
+  {
+   "epoch": "E2",
+   "event": "batch",
+   "header": {
+    "composite": true,
+    "frame_id": "deployment",
+    "frame_revision": "deployment",
+    "snapshot_id": "0909090909090909090909090909090909090909090909090909090909090909",
+    "solution_order": null,
+    "solution_order_known": true,
+    "sources": [
+     {
+      "revision": 7,
+      "robot_id": "robot_0",
+      "session_id": "5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+      "snapshot_id": "1111111111111111111111111111111111111111111111111111111111111111"
+     },
+     {
+      "revision": 1,
+      "robot_id": "robot_1",
+      "session_id": "5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+      "snapshot_id": "1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f"
+     }
+    ]
+   },
+   "ops": [
+    {
+     "T_world_component": [
+      [
+       1.0,
+       0.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       1.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       1.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ],
+     "component_id": "component:fcf951a56b82c9474bdebc1e",
+     "op": "place",
+     "robot_id": "robot_0",
+     "run_id": "dbe8c37c-f42d-5616-8135-fc30b480f5d3",
+     "solution_order": [
+      5,
+      0
+     ]
+    },
+    {
+     "T_world_component": [
+      [
+       1.0,
+       0.0,
+       0.0,
+       10.0
+      ],
+      [
+       0.0,
+       1.0,
+       0.0,
+       5.0
+      ],
+      [
+       0.0,
+       0.0,
+       1.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ],
+     "component_id": "component:e3f72116018400edba06bef2",
+     "op": "place",
+     "robot_id": "robot_1",
+     "run_id": "85f2f271-7554-53f1-b856-7ea55da683a6",
+     "solution_order": [
+      0,
+      -1
+     ]
+    },
+    {
+     "T_component_submap": [
+      [
+       1.0,
+       0.0,
+       0.0,
+       6.205
+      ],
+      [
+       0.0,
+       1.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       1.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ],
+     "op": "upsert",
+     "robot_id": "robot_0",
+     "run_id": "dbe8c37c-f42d-5616-8135-fc30b480f5d3",
+     "submap": {
+      "bounds": [
+       [
+        6.0,
+        0.0,
+        0.0
+       ],
+       [
+        7.0,
+        1.0,
+        0.5
+       ]
+      ],
+      "chunks": [
+       {
+        "bounds": [
+         [
+          6.0,
+          0.0,
+          0.0
+         ],
+         [
+          7.0,
+          1.0,
+          0.5
+         ]
+        ],
+        "encoding": "application/vnd.swarmdeck.xyzrgba-f32-u8.v1",
+        "point_count": 4,
+        "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+        "size_bytes": 80
+       }
+      ],
+      "geometry_revision": 2,
+      "observed_at_ns": 500,
+      "resolution_m": 0.2,
+      "submap_id": "robot_0/dbe8c37c-f42d-5616-8135-fc30b480f5d3/submap/3"
+     }
+    },
+    {
+     "T_component_submap": [
+      [
+       1.0,
+       0.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       1.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       1.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ],
+     "op": "upsert",
+     "robot_id": "robot_1",
+     "run_id": "85f2f271-7554-53f1-b856-7ea55da683a6",
+     "submap": {
+      "bounds": [
+       [
+        0.0,
+        0.0,
+        0.0
+       ],
+       [
+        1.0,
+        1.0,
+        0.5
+       ]
+      ],
+      "chunks": [
+       {
+        "bounds": [
+         [
+          0.0,
+          0.0,
+          0.0
+         ],
+         [
+          1.0,
+          1.0,
+          0.5
+         ]
+        ],
+        "encoding": "application/vnd.swarmdeck.xyzrgba-f32-u8.v1",
+        "point_count": 4,
+        "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+        "size_bytes": 80
+       }
+      ],
+      "geometry_revision": 1,
+      "observed_at_ns": 700,
+      "resolution_m": 0.2,
+      "submap_id": "robot_1/85f2f271-7554-53f1-b856-7ea55da683a6/submap/0"
+     }
+    }
+   ],
+   "seq": 1
+  },
+  {
+   "epoch": "E2",
+   "event": "request",
+   "step": "12-epoch-reset"
+  }
+ ],
+ "hash_placeholders": {
+  "a": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "b": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "c": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "d": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+  "e": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+  "f": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+  "g": "1111111111111111111111111111111111111111111111111111111111111111",
+  "h": "2222222222222222222222222222222222222222222222222222222222222222"
+ },
+ "session_id": "5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+ "tolerance_m": 0.02
+}

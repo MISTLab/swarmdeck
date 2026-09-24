@@ -1,0 +1,281 @@
+{
+ "expected_client_state": {
+  "cursor": "E1.7",
+  "epoch": "E1",
+  "placements": {
+   "0": {
+    "T_world_component": [
+     [
+      1.0,
+      0.0,
+      0.0,
+      0.0
+     ],
+     [
+      0.0,
+      1.0,
+      0.0,
+      0.0
+     ],
+     [
+      0.0,
+      0.0,
+      1.0,
+      0.0
+     ],
+     [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    ],
+    "robot_id": "robot_0",
+    "run_id": "dbe8c37c-f42d-5616-8135-fc30b480f5d3"
+   },
+   "2": {
+    "T_world_component": [
+     [
+      1.0,
+      0.0,
+      0.0,
+      10.0
+     ],
+     [
+      0.0,
+      1.0,
+      0.0,
+      5.0
+     ],
+     [
+      0.0,
+      0.0,
+      1.0,
+      0.0
+     ],
+     [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    ],
+    "robot_id": "robot_1",
+    "run_id": "85f2f271-7554-53f1-b856-7ea55da683a6"
+   }
+  },
+  "slots": {
+   "4": {
+    "T_component_submap_f32": [
+     1.0,
+     0.0,
+     0.0,
+     6.199999809265137,
+     0.0,
+     1.0,
+     0.0,
+     0.0,
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    "chunks": [
+     "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    ],
+    "geometry_revision": 1,
+    "placement": 0,
+    "submap_id": "robot_0/dbe8c37c-f42d-5616-8135-fc30b480f5d3/submap/3"
+   },
+   "6": {
+    "T_component_submap_f32": [
+     1.0,
+     0.0,
+     0.0,
+     0.0,
+     0.0,
+     1.0,
+     0.0,
+     0.0,
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    "chunks": [
+     "1111111111111111111111111111111111111111111111111111111111111111"
+    ],
+    "geometry_revision": 1,
+    "placement": 2,
+    "submap_id": "robot_1/85f2f271-7554-53f1-b856-7ea55da683a6/submap/0"
+   }
+  }
+ },
+ "note": "The last removal and robot_1's new run; the pass completes.",
+ "request": {
+  "headers": {
+   "If-None-Match": "\"E1.d6.7.1.1\""
+  },
+  "method": "GET",
+  "path": "/api/autonomy/replicas/components/stream/5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+  "query": {
+   "component_id": "deployment:5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+   "cursor": "E1.d6.7.1.1",
+   "max_records": 2
+  }
+ },
+ "response": {
+  "body": {
+   "complete": true,
+   "component_id": "deployment:5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+   "cursor": "E1.7",
+   "epoch": "E1",
+   "head": 7,
+   "header": {
+    "composite": true,
+    "frame_id": "deployment",
+    "frame_revision": "deployment",
+    "snapshot_id": "0707070707070707070707070707070707070707070707070707070707070707",
+    "solution_order": null,
+    "solution_order_known": true,
+    "sources": [
+     {
+      "revision": 6,
+      "robot_id": "robot_0",
+      "session_id": "5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+      "snapshot_id": "1010101010101010101010101010101010101010101010101010101010101010"
+     },
+     {
+      "revision": 1,
+      "robot_id": "robot_1",
+      "session_id": "5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+      "snapshot_id": "1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f"
+     }
+    ]
+   },
+   "kind": "replica_stream_page",
+   "placements": [
+    {
+     "T_world_component": [
+      [
+       1.0,
+       0.0,
+       0.0,
+       10.0
+      ],
+      [
+       0.0,
+       1.0,
+       0.0,
+       5.0
+      ],
+      [
+       0.0,
+       0.0,
+       1.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ],
+     "T_world_navigation": [
+      [
+       1.0,
+       0.0,
+       0.0,
+       10.0
+      ],
+      [
+       0.0,
+       1.0,
+       0.0,
+       5.0
+      ],
+      [
+       0.0,
+       0.0,
+       1.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ],
+     "component_id": "component:e3f72116018400edba06bef2",
+     "index": 2,
+     "robot_id": "robot_1",
+     "run_id": "85f2f271-7554-53f1-b856-7ea55da683a6",
+     "solution_order": [
+      0,
+      -1
+     ]
+    }
+   ],
+   "removed": [
+    3
+   ],
+   "removed_placements": [],
+   "reset": false,
+   "robot_id": null,
+   "session_id": "5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
+   "submaps": [
+    {
+     "bounds": [
+      [
+       0.0,
+       0.0,
+       0.0
+      ],
+      [
+       1.0,
+       1.0,
+       0.5
+      ]
+     ],
+     "chunks": [
+      {
+       "bounds": [
+        [
+         0.0,
+         0.0,
+         0.0
+        ],
+        [
+         1.0,
+         1.0,
+         0.5
+        ]
+       ],
+       "encoding": "application/vnd.swarmdeck.xyzrgba-f32-u8.v1",
+       "point_count": 4,
+       "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+       "size_bytes": 80
+      }
+     ],
+     "geometry_revision": 1,
+     "observed_at_ns": 700,
+     "owner": "robot_1",
+     "placement": 2,
+     "resolution_m": 0.2,
+     "slot": 6,
+     "submap_id": "robot_1/85f2f271-7554-53f1-b856-7ea55da683a6/submap/0"
+    }
+   ],
+   "transforms": "BgAAAAAAgD8AAAAAAAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAAAAAAIA/AAAAAA==",
+   "version": 1
+  },
+  "headers": {
+   "Cache-Control": "no-cache",
+   "ETag": "\"E1.7\""
+  },
+  "status": 200
+ },
+ "step": "10-mass-retirement-page3"
+}
