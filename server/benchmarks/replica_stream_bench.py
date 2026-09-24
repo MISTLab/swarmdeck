@@ -151,28 +151,37 @@ def placement(robot, x):
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--submaps", type=int, default=500)
+    parser.add_argument("--submaps", type=int, default=500, help="per robot")
+    parser.add_argument("--robots", type=int, default=4)
     parser.add_argument("--keyframes", type=int, default=5)
+    parser.add_argument(
+        "--mode",
+        choices=("plain", "correction"),
+        default="plain",
+        help="plain: one new submap; correction: also move every submap <5 mm",
+    )
     args = parser.parse_args()
     session = str(uuid4())
     with tempfile.TemporaryDirectory() as root:
-        store = ReplicaStore(Path(root) / "replicas", max_bytes=8 * 1024**3)
+        store = ReplicaStore(Path(root) / "replicas", max_bytes=16 * 1024**3)
         replica_views.store = lambda: store
-        robots = [Robot(store, f"robot_{i}", session, 100.0 * i) for i in range(2)]
+        robots = [
+            Robot(store, f"robot_{i}", session, 100.0 * i) for i in range(args.robots)
+        ]
         started = time.perf_counter()
         for robot in robots:
             for seq in range(args.submaps):
                 robot.add(seq)
             robot.publish()
-        print(
-            f"setup: {2 * args.submaps} submaps in {time.perf_counter() - started:.1f} s"
-        )
+        total = args.robots * args.submaps
+        print(f"setup: {total} submaps in {time.perf_counter() - started:.1f} s")
         placements = {r.robot_id: placement(r, r.x0) for r in robots}
+        frames = {r.robot_id: (r.component, IDENTITY_SE3) for r in robots}
         component = replica_views.deployment_component_id(session)
         index = replica_index.index_for(store)
         refresher = deployment_raster.DeploymentRasterRefresher()
         replica_views.current_catalogue(session)
-        refresher.refresh(session, placements)
+        refresher.refresh(session, placements, frames)
         page = index.stream_page(session, component, placements=placements)
         cursor = json.loads(page.body)["cursor"]
         while not json.loads(page.body)["complete"]:
@@ -182,21 +191,35 @@ def main() -> None:
             cursor = json.loads(page.body)["cursor"]
         stages: dict[str, list[float]] = {}
 
+        warm = len(robots)
+
         def timed(name, function):
-            begin = time.perf_counter()
+            """CPU time of this process, not wall time: the host may be busy.
+
+            The first keyframe of each robot warms the server's per-owner
+            caches (a server that has run for a while has them) and is not
+            counted.
+            """
+            begin = time.process_time()
             result = function()
-            stages.setdefault(name, []).append((time.perf_counter() - begin) * 1e3)
+            if keyframe >= warm:
+                elapsed = (time.process_time() - begin) * 1e3
+                stages.setdefault(name, []).append(elapsed)
             return result
 
         hashed = store.stats["ingest_bytes_hashed"]
-        for keyframe in range(args.keyframes):
-            robot = robots[0]
+        for keyframe in range(warm + args.keyframes):
+            robot = robots[keyframe % len(robots)]
             robot.add(args.submaps + keyframe)
-            robot.jitter()
+            if args.mode == "correction":
+                robot.jitter()
             wire = robot.wire()
             assert wire.get("kind") == "delta"
-            timed("store publish (delta)", lambda: store.publish(wire))
-            timed("catalogue", lambda: replica_views.current_catalogue(session))
+            timed("ingest (store publish)", lambda: store.publish(wire))
+            timed(
+                "index refresh",
+                lambda: index.refresh_stream(session, component, placements=placements),
+            )
             page = timed(
                 "stream page",
                 lambda: index.stream_page(
@@ -204,15 +227,22 @@ def main() -> None:
                 ),
             )
             cursor = json.loads(page.body)["cursor"]
-            report = timed(
-                "raster tick", lambda: refresher.refresh(session, placements)
+            timed(
+                "live registration",
+                lambda: index.registration(session, component, placements),
             )
-        per = (store.stats["ingest_bytes_hashed"] - hashed) / args.keyframes
-        for name, values in stages.items():
-            print(f"{name:24s} median {statistics.median(values):8.1f} ms")
+            report = timed(
+                "raster tick", lambda: refresher.refresh(session, placements, frames)
+            )
+        per = (store.stats["ingest_bytes_hashed"] - hashed) / (warm + args.keyframes)
+        medians = {name: statistics.median(v) for name, v in stages.items()}
+        for name, value in medians.items():
+            print(f"{name:24s} median {value:8.1f} ms CPU")
+        print(f"{'total':24s}        {sum(medians.values()):8.1f} ms CPU")
         print(f"last page: {page.entries} entries, {len(page.body)} bytes")
         print(
-            f"last raster tick: {report.get('status')}, {report.get('contributions')}"
+            f"last raster tick: {report.get('status')}, "
+            f"{report.get('contributions')} contributions"
         )
         print(f"E1 ingest bytes hashed per publication: {per:.0f}")
         peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
