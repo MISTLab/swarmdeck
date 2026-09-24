@@ -138,6 +138,12 @@ What a keyframe costs on the server no longer grows with the map, except:
 - the 2D raster re-encodes a changed scope's PNG, and a loop closure
   re-rasterises the robots it moved.
 
+A keyframe costs about 36 ms of server CPU at 1000 submaps per robot (4
+robots) and about 158 ms at 4000; `docs/operations/performance.md` has the
+breakdown. The 2D fleet raster follows the same composite stream as the 3D
+view, so both show the same submaps, relays included, and the optimized-map
+index lists each server raster's `stale_slots` and `oldest_stale_s`.
+
 `server/benchmarks/replica_stream_bench.py` replays a growing map and prints
 each stage's cost; `server/tests/test_replica_stream_cost.py` pins the
 per-keyframe counters. On a live system, watch the raster `seq` interval (about
