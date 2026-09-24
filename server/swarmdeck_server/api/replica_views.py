@@ -364,12 +364,13 @@ def deployment_members(
         if not sources or [source["robot_id"] for source in sources] != [robot_id]:
             continue
         try:
-            view = catalogue.view(session_id, placement["component_id"])
+            # The assembled group, without the legacy view's O(map) digests.
+            group = catalogue.resolved(session_id, placement["component_id"])
         except (LookupError, TypeError, ValueError):
             continue
-        if view.get("solution_order_known") is not True:
+        if group.get("solution_order_known") is not True:
             continue
-        members.append((robot_id, placement, view))
+        members.append((robot_id, placement, group))
     return members
 
 
@@ -475,6 +476,10 @@ def _cached_composite(
     members: list[tuple[str, Mapping[str, Any], dict]],
 ) -> dict[str, Any]:
     """The browser polls every second; reuse the union until a member moves."""
+    members = [
+        (robot_id, placement, catalogue.view(session_id, placement["component_id"]))
+        for robot_id, placement, _group in members
+    ]
     cache_key = tuple(
         (
             robot_id,

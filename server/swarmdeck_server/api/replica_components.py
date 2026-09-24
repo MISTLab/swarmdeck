@@ -422,6 +422,7 @@ class ComponentCatalogue:
         self.source_errors: list[dict] = []
         self.direct: dict[tuple[str, str], tuple[str, dict]] = {}
         self._views: dict[tuple[str, str], dict] = {}
+        self._resolved: dict[tuple[str, str], dict] = {}
         retired = {(session, f"{robot}/{run}/") for robot, session, run in tombstones}
 
         for envelope in envelopes:
@@ -477,9 +478,10 @@ class ComponentCatalogue:
                         raise ValueError("Owner repeated an active submap")
                     self.direct[direct_key] = (component_id, value)
 
-    def _assemble(self, key: tuple[str, str]) -> dict:
-        if key in self._views:
-            return self._views[key]
+    def _resolve(self, key: tuple[str, str]) -> dict:
+        """The group's rules applied, without the view's O(map) digests."""
+        if key in self._resolved:
+            return self._resolved[key]
         sources = self.groups[key]
         frames = {source["components"][key[1]]["frame_id"] for source in sources}
         if len(frames) != 1:
@@ -557,16 +559,6 @@ class ComponentCatalogue:
             tombstones[submap_id] = text
 
         submaps = [active[name] for name in sorted(active)]
-        geometry_revision = digest([geometry_identity(value) for value in submaps])
-        publications = _publications(sources)
-        component = {
-            "component_id": key[1],
-            "frame_id": next(iter(frames)),
-            "graph_revision": None,
-            "geometry_revision": geometry_revision,
-            "submaps": submaps,
-            "tombstones": [tombstones[name] for name in sorted(tombstones)],
-        }
         chunks: dict[str, dict] = {}
         for submap in submaps:
             for chunk in submap["chunks"]:
@@ -574,6 +566,38 @@ class ComponentCatalogue:
                 if previous is not None and previous != chunk:
                     raise ValueError("One chunk hash has conflicting descriptors")
                 chunks[chunk["sha256"]] = chunk
+        resolved = {
+            "frame_id": next(iter(frames)),
+            "submaps": submaps,
+            "tombstones": [tombstones[name] for name in sorted(tombstones)],
+            "chunks": [chunks[name] for name in sorted(chunks)],
+            "solution_order": order,
+            "solution_order_known": order_known,
+            "solution_orders": solution_orders,
+            "solution_agreed": len(orders) <= 1,
+            "sources": _publications(sources),
+            "generated_at_ns": max(source["generated_at_ns"] for source in sources),
+        }
+        self._resolved[key] = resolved
+        return resolved
+
+    def _assemble(self, key: tuple[str, str]) -> dict:
+        if key in self._views:
+            return self._views[key]
+        resolved = self._resolve(key)
+        submaps = resolved["submaps"]
+        publications = resolved["sources"]
+        order = resolved["solution_order"]
+        component = {
+            "component_id": key[1],
+            "frame_id": resolved["frame_id"],
+            "graph_revision": None,
+            "geometry_revision": digest(
+                [geometry_identity(value) for value in submaps]
+            ),
+            "submaps": submaps,
+            "tombstones": resolved["tombstones"],
+        }
         view = {
             "version": 1,
             "scope": "fleet",
@@ -582,14 +606,14 @@ class ComponentCatalogue:
             "component_id": key[1],
             "revision": None,
             "snapshot_id": digest([key, publications, order, component]),
-            "generated_at_ns": max(source["generated_at_ns"] for source in sources),
+            "generated_at_ns": resolved["generated_at_ns"],
             "solution_order": order,
-            "solution_order_known": order_known,
-            "solution_orders": solution_orders,
-            "solution_agreed": len(orders) <= 1,
+            "solution_order_known": resolved["solution_order_known"],
+            "solution_orders": resolved["solution_orders"],
+            "solution_agreed": resolved["solution_agreed"],
             "components": [component],
             "selected": component,
-            "chunks": [chunks[name] for name in sorted(chunks)],
+            "chunks": resolved["chunks"],
             "source_age_s": None,
             "age_clock": "unknown",
             "sources": publications,
@@ -642,6 +666,15 @@ class ComponentCatalogue:
             "components": entries,
             "source_errors": self.source_errors,
         }
+
+    def resolved(self, session_id: str, component_id: str) -> dict:
+        """The assembled group without the legacy view's identity digests:
+        ``frame_id``, ``submaps``, ``tombstones``, ``chunks``, the solution
+        orders, ``sources`` and ``generated_at_ns``. Raises as ``view``."""
+        key = (session_id, component_id)
+        if key not in self.groups:
+            raise KeyError("Replica component not found")
+        return self._resolve(key)
 
     def view(self, session_id: str, component_id: str) -> dict:
         key = (session_id, component_id)

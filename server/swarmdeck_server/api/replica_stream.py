@@ -669,8 +669,7 @@ class StreamPage:
 
 def matrix(value) -> tuple[tuple[float, ...], ...]:
     """A 4x4 transform as nested float tuples, so equal poses compare equal."""
-    if isinstance(value, tuple) and all(
-        isinstance(row, tuple) and all(type(v) is float for v in row) for row in value
-    ):
+    # Validated transforms (``validate_se3``) are already nested float tuples.
+    if type(value) is tuple and type(value[0]) is tuple:
         return value
     return tuple(tuple(float(v) for v in row) for row in value)

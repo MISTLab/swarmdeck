@@ -61,7 +61,7 @@ def composite_state(catalogue, session_id: str, placements) -> StreamState:
     if len(members) < 2:
         raise KeyError("Replica component not found")
     stream_placements, records, member_records, sources = {}, {}, [], []
-    for robot_id, placement, view in members:
+    for robot_id, placement, group in members:
         component_id = placement["component_id"]
         run_id = catalogue.groups[(session_id, component_id)][0]["run_id"]
         key = (robot_id, run_id, component_id)
@@ -73,7 +73,7 @@ def composite_state(catalogue, session_id: str, placements) -> StreamState:
             "T_world_component": _rows(placement["T_world_component"]),
             "T_world_navigation": _rows(placement["T_world_navigation"]),
         }
-        for value in view["selected"]["submaps"]:
+        for value in group["submaps"]:
             submap_id = value["submap_id"]
             if submap_id in records:
                 raise ValueError("Deployment members repeat an active submap")
@@ -87,12 +87,14 @@ def composite_state(catalogue, session_id: str, placements) -> StreamState:
                 "robot_id": robot_id,
                 "component_id": component_id,
                 "solution_order": _order(placement["solution_order"]),
-                "snapshot_id": view["snapshot_id"],
+                # Each publication's snapshot id hashes its content: an
+                # O(sources) identity instead of the view's O(map) digest.
+                "sources": group["sources"],
                 "T_world_component": _rows(placement["T_world_component"]),
                 "T_world_navigation": _rows(placement["T_world_navigation"]),
             }
         )
-        sources.extend(view["sources"])
+        sources.extend(group["sources"])
     header = {
         "frame_id": DEPLOYMENT_FRAME,
         "frame_revision": DEPLOYMENT_FRAME,
@@ -113,8 +115,8 @@ def _frame_revision(frame_id, order, known) -> str:
 
 def group_state(catalogue, session_id: str, component_id: str) -> StreamState:
     """A component group, as the catalogue assembles it, on placement 0."""
-    view = catalogue.view(session_id, component_id)
-    selected = view["selected"]
+    view = catalogue.resolved(session_id, component_id)
+    selected = view
     order = _order(view["solution_order"])
     key = (None, None, component_id)
     placement = {
@@ -142,7 +144,9 @@ def group_state(catalogue, session_id: str, component_id: str) -> StreamState:
         "solution_orders": {
             robot: _order(value) for robot, value in view["solution_orders"].items()
         },
-        "snapshot_id": view["snapshot_id"],
+        "snapshot_id": digest(
+            [session_id, component_id, view["sources"], view["solution_order"]]
+        ),
         "sources": view["sources"],
     }
     return StreamState(header, {key: placement}, records, header["frame_revision"])
