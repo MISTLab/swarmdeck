@@ -22,6 +22,7 @@ from adapters.tilt_guard import (
     RISING_REASON_PATTERN,
     AttitudeSample,
     TiltGuard,
+    bridge_tilt_guard,
     roll_pitch_of,
 )
 
@@ -240,6 +241,45 @@ def test_sim_unknown_platform_in_the_tilt_limits_fails_config_loading(sim_module
     message = str(error.value)
     assert "fleet.tilt_limit_deg" in message and "'spoot'" in message
     assert "valid platforms: bunker, scout_mini, spot" in message
+
+
+@pytest.mark.parametrize(
+    "limits, where",
+    [
+        (120, "fleet.tilt_limit_deg"),
+        (float("inf"), "fleet.tilt_limit_deg"),
+        (float("nan"), "fleet.tilt_limit_deg"),
+        ({"spot": 91}, "fleet.tilt_limit_deg.spot"),
+        ({"bunker": -5}, "fleet.tilt_limit_deg.bunker"),
+        ({"scout_mini": "steep"}, "fleet.tilt_limit_deg.scout_mini"),
+        ({"spot": True}, "fleet.tilt_limit_deg.spot"),
+    ],
+)
+def test_sim_tilt_limit_outside_0_to_90_fails_config_loading(sim_module, limits, where):
+    from unittest.mock import MagicMock
+
+    with pytest.raises(ValueError, match=r"use degrees in \[0, 90\]") as error:
+        sim_module.build_bridges(
+            MagicMock(),
+            "http://backend",
+            "robot_",
+            ["bunker"],  # a bad value for a platform not in the fleet fails too
+            {"tilt_limit_deg": limits},
+            {},
+        )
+    assert str(error.value).startswith(f"{where}: ")
+
+
+def test_sim_tilt_limit_zero_disables_and_ninety_is_accepted(sim_module):
+    from unittest.mock import MagicMock
+
+    fleet = {"tilt_limit_deg": {"bunker": 0, "spot": 90}}
+    bunker, spot = sim_module.build_bridges(
+        MagicMock(), "http://backend", "robot_", ["bunker", "spot"], fleet, {}
+    )
+    assert bunker.cfg["tilt_limit_deg"] == 0.0
+    assert not bridge_tilt_guard(bunker).enabled
+    assert spot.cfg["tilt_limit_deg"] == 90.0
 
 
 def test_sim_platform_override_reaches_its_bridge_only(sim_module, clock):

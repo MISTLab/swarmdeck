@@ -1132,23 +1132,43 @@ def sim_tilt_limit_deg(fleet_cfg: dict | None, platform: str):
 
     From the session config's ``fleet.tilt_limit_deg``: one number for every
     platform, or a mapping from platform name to degrees. A platform absent
-    from the mapping keeps TRANSPORT_DEFAULTS (25 degrees); an unusable value
-    falls back to it in the guard.
+    from the mapping keeps TRANSPORT_DEFAULTS (25 degrees).
 
-    A mapping key that names no simulated platform is a configuration error,
-    not an absent override: a typo such as ``spoot`` would otherwise leave
-    Spot at the default without a word.
+    Anything else is a configuration error, not an absent override: a
+    mapping key that names no simulated platform (a typo such as ``spoot``
+    would otherwise leave Spot at the default without a word), or a limit
+    that is not a finite number of degrees in [0, 90]. 0 disables the guard;
+    above 90 the absolute rule could never fire.
     """
     value = (fleet_cfg or {}).get("tilt_limit_deg")
-    if isinstance(value, dict):
-        unknown = sorted(str(key) for key in value if key not in ROBOT_PROFILES)
-        if unknown:
-            raise ValueError(
-                f"fleet.tilt_limit_deg: unknown platform {unknown[0]!r}; "
-                f"valid platforms: {', '.join(sorted(ROBOT_PROFILES))}"
-            )
-        value = value.get(platform)
-    return value
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        return _checked_tilt_limit(value, "fleet.tilt_limit_deg")
+    unknown = sorted(str(key) for key in value if key not in ROBOT_PROFILES)
+    if unknown:
+        raise ValueError(
+            f"fleet.tilt_limit_deg: unknown platform {unknown[0]!r}; "
+            f"valid platforms: {', '.join(sorted(ROBOT_PROFILES))}"
+        )
+    limits = {
+        name: _checked_tilt_limit(limit, f"fleet.tilt_limit_deg.{name}")
+        for name, limit in value.items()
+    }
+    return limits.get(platform)
+
+
+def _checked_tilt_limit(value, where: str) -> float:
+    try:
+        limit = float(value)
+    except (TypeError, ValueError, OverflowError):
+        limit = math.nan
+    if isinstance(value, bool) or not (math.isfinite(limit) and 0.0 <= limit <= 90.0):
+        raise ValueError(
+            f"{where}: {value!r} is not a tilt limit; use degrees in [0, 90] "
+            "(0 disables the tilt guard)"
+        )
+    return limit
 
 
 def build_bridges(
