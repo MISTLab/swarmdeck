@@ -1154,3 +1154,17 @@ def test_stale_corrections_are_listed_on_the_optimized_index(fleet):
     index = asyncio.run(map_routes.get_optimized_index())
     entry = next(m for m in index["maps"] if m["scope"] == scope_of(fleet["session"]))
     assert entry["oldest_stale_s"] == 2.0
+
+
+def test_grid_png_decodes_to_the_rgb_colours_of_each_cell():
+    """The palette PNG decodes to the same RGB pixels the RGB encoding had."""
+    meta = GridMeta(0.2, 5, 3, 0.0, 0.0)
+    cells = np.array(
+        [[-1, 0, 100, 50, 0], [0, 0, -1, -1, 100], [100, -1, 0, 0, 0]], dtype=np.int8
+    )
+    image = np.asarray(Image.open(BytesIO(output.grid_png(meta, cells))).convert("RGB"))
+    expected = np.zeros((3, 5, 3), dtype=np.uint8)
+    expected[...] = output.UNKNOWN_RGB
+    expected[cells == 0] = output.FREE_RGB
+    expected[cells >= 50] = output.OCCUPIED_RGB
+    np.testing.assert_array_equal(image, np.flipud(expected))

@@ -119,11 +119,14 @@ def grid_png(meta: GridMeta, cells: np.ndarray) -> bytes:
     """Render one occupancy grid in the frontend's top-down orientation."""
     from PIL import Image
 
-    img = np.zeros((meta.height, meta.width, 3), dtype=np.uint8)
-    img[...] = UNKNOWN_RGB
-    img[cells == 0] = FREE_RGB
-    img[cells >= 50] = OCCUPIED_RGB
-    img = np.flipud(img)
+    # A three-colour palette image: it decodes to the same RGB pixels as an
+    # RGB image, at a third of the pixel bytes, and encodes in milliseconds
+    # where optimize=True over RGB took most of a second for a large map.
+    index = np.zeros((meta.height, meta.width), dtype=np.uint8)
+    index[cells == 0] = 1
+    index[cells >= 50] = 2
+    image = Image.fromarray(np.ascontiguousarray(np.flipud(index)), mode="P")
+    image.putpalette([*UNKNOWN_RGB, *FREE_RGB, *OCCUPIED_RGB])
     buf = io.BytesIO()
-    Image.fromarray(img).save(buf, format="PNG", optimize=True)
+    image.save(buf, format="PNG", compress_level=6)
     return buf.getvalue()
