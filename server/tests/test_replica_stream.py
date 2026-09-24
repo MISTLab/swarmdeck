@@ -744,3 +744,31 @@ def test_status_stays_fast_while_stream_view_and_catalogue_render(setup, monkeyp
         for thread in threads:
             thread.join()
     assert max(elapsed) < 0.05, elapsed
+
+
+def test_a_cached_gzip_page_is_not_sent_to_an_identity_client(tmp_path, monkeypatch):
+    """Review #10: gzip, then identity (and gzip;q=0), for the same page."""
+    from tests.test_replica_components import peer, selected
+
+    session = str(uuid4())
+    store = ReplicaStore(tmp_path / "replicas")
+    monkeypatch.setattr(replica_views, "store", lambda: store)
+    source, chunks = peer(tmp_path, "robot_0", session, order=[1, 0])
+    for name, raw in chunks.items():
+        store.put_chunk(name, raw)
+    assert store.publish(source)  # one record: a page over the 1 KB gzip floor
+    component = selected(source)["graph_revision"]["component_id"]
+    app = FastAPI()
+    app.include_router(replica_views.router)
+    path = STREAM.format(session=session)
+    params = {"component_id": component}
+    with TestClient(app) as client:
+        zipped = client.get(path, params=params, headers={"Accept-Encoding": "gzip"})
+        assert zipped.headers.get("Content-Encoding") == "gzip"
+        for encoding in ("identity", "gzip;q=0", "br"):
+            plain = client.get(
+                path, params=params, headers={"Accept-Encoding": encoding}
+            )
+            assert "Content-Encoding" not in plain.headers, encoding
+            assert plain.json() == zipped.json()
+    store.close()

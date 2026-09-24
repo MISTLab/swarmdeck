@@ -646,6 +646,24 @@ async def component_view(request: Request, session_id: str, component_id: str):
     return json_bytes_response(request, etag, body)
 
 
+def accepts_gzip(request: Request) -> bool:
+    """Whether ``Accept-Encoding`` admits gzip with a non-zero quality."""
+    admitted = {}
+    for item in request.headers.get("accept-encoding", "").split(","):
+        name, _, params = item.strip().partition(";")
+        quality = 1.0
+        for param in params.split(";"):
+            key, _, value = param.strip().partition("=")
+            if key.strip().lower() == "q":
+                try:
+                    quality = float(value)
+                except ValueError:
+                    quality = 0.0
+        if name:
+            admitted[name.strip().lower()] = quality
+    return admitted.get("gzip", admitted.get("*", 0.0)) > 0.0
+
+
 def _if_none_match(request: Request) -> str | None:
     value = request.headers.get("if-none-match")
     if value is None:
@@ -687,7 +705,7 @@ async def component_stream(
             cursor=cursor,
             max_records=min(max(max_records, 1), MAX_RECORDS_LIMIT),
             if_none_match=_if_none_match(request),
-            accept_gzip="gzip" in request.headers.get("accept-encoding", ""),
+            accept_gzip=accepts_gzip(request),
         )
     except CursorError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
@@ -706,7 +724,8 @@ async def component_stream(
         return Response(status_code=304, headers=headers)
     headers["Vary"] = "Accept-Encoding"
     body = page.body
-    if page.gzipped is not None:
+    # Pages are cached and shared: choose the representation per request.
+    if page.gzipped is not None and accepts_gzip(request):
         body, headers["Content-Encoding"] = page.gzipped, "gzip"
     return Response(content=body, media_type="application/json", headers=headers)
 
