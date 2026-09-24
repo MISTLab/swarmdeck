@@ -1,0 +1,106 @@
+"""The replica index follows owner authority across components (review C2)."""
+
+from __future__ import annotations
+
+import copy
+import json
+from uuid import uuid4
+
+from autonomy.replication import ReplicaStore
+from swarmdeck_server.api import replica_index, replica_views
+from swarmdeck_server.api.replica_components import ComponentCatalogue
+from tests.test_replica_components import add_relay, peer, reseal, selected, stable_id
+
+
+def test_owner_authority_transitions_update_every_consuming_assembly(
+    tmp_path, monkeypatch
+):
+    """B relays A's submap in X; each change of A's authority reaches X's stream.
+
+    After every step the stream client holds exactly the submaps the
+    reference ``ComponentCatalogue`` assembles for X from the same store, and a
+    group the reference cannot assemble answers 409 with the cursor kept.
+    """
+    from tests.test_replica_stream import reference_model
+
+    session = str(uuid4())
+    store = ReplicaStore(tmp_path / "replicas")
+    monkeypatch.setattr(replica_views, "store", lambda: store)
+    owner, owner_chunks = peer(tmp_path, "robot_0", session, order=[7, 0])
+    relay, relay_chunks = peer(tmp_path, "robot_1", session, order=[7, 0])
+    for name, body in (owner_chunks | relay_chunks).items():
+        store.put_chunk(name, body)
+    add_relay(relay, owner)
+    relayed = stable_id(selected(owner)["submaps"][0]["submap_id"])
+    component = selected(relay)["graph_revision"]["component_id"]
+    index = replica_index.index_for(store)
+    client = reference_model().StreamClient()
+
+    def publish(envelope, revision):
+        envelope = copy.deepcopy(envelope)
+        envelope["revision"] = revision
+        assert store.publish(envelope)
+
+    def follow():
+        """Catch the client up; the ids it holds, or the reference's error."""
+        try:
+            while True:
+                page = index.stream_page(
+                    session,
+                    component,
+                    cursor=client.cursor,
+                    if_none_match=client.cursor,
+                )
+                if page.body is None:
+                    break
+                client.apply(json.loads(page.body))
+        except (LookupError, ValueError) as exc:
+            return type(exc).__name__
+        return sorted(slot["submap_id"] for slot in client.slots.values())
+
+    def reference():
+        catalogue = ComponentCatalogue(
+            store.snapshots(session), tombstones=store.tombstones(session)
+        )
+        try:
+            group = catalogue.resolved(session, component)
+        except (LookupError, ValueError) as exc:
+            return type(exc).__name__
+        return sorted(submap["submap_id"] for submap in group["submaps"])
+
+    steps = []
+    # 1. Only B publishes: its relay of A's submap is visible in X.
+    publish(relay, 1)
+    steps.append(("relay only", follow(), reference()))
+    # 2. A publishes the submap directly in its own component Y: X hides it.
+    publish(owner, 1)
+    steps.append(("direct elsewhere", follow(), reference()))
+    # 3. A's publication becomes invalid: X cannot vouch for the relay.
+    broken = copy.deepcopy(owner)
+    broken["snapshot"]["snapshot_id"] = "0" * 64
+    publish(broken, 2)
+    steps.append(("owner invalid", follow(), reference()))
+    # 4. Valid again, still direct in Y: X recovers without the relay.
+    publish(owner, 3)
+    steps.append(("owner valid", follow(), reference()))
+    # 5. A retracts the submap: the relay stays hidden (no resurrection).
+    retracted = copy.deepcopy(owner)
+    selected(retracted)["submaps"] = []
+    reseal(retracted)
+    publish(retracted, 4)
+    steps.append(("owner retracted", follow(), reference()))
+    # 6. A's run is retired: the relay of the retired run stays hidden.
+    store.reserve_map_epoch("robot_0", session, 1)
+    steps.append(("run retired", follow(), reference()))
+    for name, got, want in steps:
+        assert got == want, name
+    visible = {name: relayed in got for name, got, _ in steps if got != "ValueError"}
+    assert visible == {
+        "relay only": True,
+        "direct elsewhere": False,
+        "owner valid": False,
+        "owner retracted": False,
+        "run retired": False,
+    }
+    assert steps[2][1] == "ValueError"
+    store.close()
