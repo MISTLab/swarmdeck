@@ -640,6 +640,39 @@ def test_concurrent_catalogue_miss_builds_one_snapshot(tmp_path, monkeypatch):
     replica.close()
 
 
+def test_catalogue_is_built_without_holding_the_catalogue_lock(tmp_path, monkeypatch):
+    session = str(uuid4())
+    source, chunks = peer(tmp_path, "robot_0", session, order=[3, 0])
+    replica = ReplicaStore(tmp_path / "lock-boundary")
+    for name, payload in chunks.items():
+        replica.put_chunk(name, payload)
+    replica.publish(source)
+    entered, release = Event(), Event()
+    normalize_source = replica_views._normalize_envelope
+
+    def normalize(envelope):
+        entered.set()
+        assert release.wait(5.0)
+        return normalize_source(envelope)
+
+    monkeypatch.setattr(replica_views, "_normalize_envelope", normalize)
+    monkeypatch.setattr(replica_views, "store", lambda: replica)
+    lock = replica_views._state(replica).lock
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        building = executor.submit(replica_views.current_catalogue, session)
+        try:
+            assert entered.wait(5.0)
+            # Every other reader of this store's catalogues takes this lock;
+            # normalizing manifests must not hold it.
+            assert lock.acquire(timeout=0.5), "the catalogue lock is held by a build"
+            lock.release()
+        finally:
+            release.set()
+        catalogue = building.result()
+    assert replica_views.current_catalogue(session) is catalogue
+    replica.close()
+
+
 def test_unsealed_snapshot_mutation_is_rejected_atomically(tmp_path):
     session = str(uuid4())
     source, _ = peer(tmp_path, "robot_0", session)

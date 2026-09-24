@@ -53,9 +53,13 @@ DEPLOYMENT_PREFIX = "deployment:"
 
 class _CatalogueState:
     def __init__(self):
+        # Guards the caches below only; never held while a catalogue is built.
         self.lock = Lock()
         self.catalogues = OrderedDict()
         self.normalized = OrderedDict()
+        # One build at a time per session, so simultaneous UI and live-overlay
+        # misses do not normalize and hash the same manifests twice.
+        self.builds = {}
 
 
 def _state(replica_store):
@@ -63,19 +67,35 @@ def _state(replica_store):
         return _catalogues.setdefault(replica_store, _CatalogueState())
 
 
+def _cached_catalogue(state, replica_store, session_id):
+    """The cached catalogue if the store still holds the versions it was built from."""
+    key = (
+        replica_store.snapshot_versions(session_id),
+        replica_store.tombstones(session_id),
+    )
+    with state.lock:
+        previous = state.catalogues.get(session_id)
+        if previous is not None and previous[0] == key:
+            state.catalogues.move_to_end(session_id)
+            return previous[1]
+    return None
+
+
 def current_catalogue(session_id: str | None):
     replica_store = store()
     state = _state(replica_store)
-    # Serialize misses for one store. Without this recheck, simultaneous UI and
-    # live-overlay reads normalize and hash the same immutable manifests twice.
+    catalogue = _cached_catalogue(state, replica_store, session_id)
+    if catalogue is not None:
+        return catalogue
     with state.lock:
-        versions = replica_store.snapshot_versions(session_id)
-        tombstones = replica_store.tombstones(session_id)
-        previous = state.catalogues.get(session_id)
-        if previous is not None and previous[0] == (versions, tombstones):
-            state.catalogues.move_to_end(session_id)
-            return previous[1]
-
+        build = state.builds.setdefault(session_id, Lock())
+    with build:
+        # Another reader may have built it while this one waited.
+        catalogue = _cached_catalogue(state, replica_store, session_id)
+        if catalogue is not None:
+            return catalogue
+        with state.lock:
+            normalized = dict(state.normalized)
         snapshots = replica_store.snapshots(session_id)
         # A publication may have advanced during the first version read. Associate
         # the cache with the actual coherent snapshot used to construct the view.
@@ -83,37 +103,40 @@ def current_catalogue(session_id: str | None):
             (e["robot_id"], e["session_id"], e["revision"], e["map_epoch"], e["run_id"])
             for e in snapshots
         )
+        used = {}
 
         def normalize(envelope):
             owner = (envelope["session_id"], envelope["robot_id"])
             revision = (envelope["revision"], envelope["map_epoch"], envelope["run_id"])
-            cached = state.normalized.get(owner)
-            if cached is not None and cached[0] == revision:
-                state.normalized.move_to_end(owner)
-                return cached[1]
-            source = _normalize_envelope(envelope)
-            state.normalized[owner] = (revision, source)
-            state.normalized.move_to_end(owner)
-            while len(state.normalized) > MAX_ENVELOPES:
-                state.normalized.popitem(last=False)
-            return source
+            cached = normalized.get(owner)
+            if cached is None or cached[0] != revision:
+                cached = (revision, _normalize_envelope(envelope))
+            used[owner] = cached
+            return cached[1]
 
         tombstones = replica_store.tombstones(session_id)
         catalogue = ComponentCatalogue(
             snapshots, normalizer=normalize, tombstones=tombstones
         )
-        state.catalogues[session_id] = ((versions, tombstones), catalogue)
-        state.catalogues.move_to_end(session_id)
-        while len(state.catalogues) > 2:
-            state.catalogues.popitem(last=False)
-        retained_revisions = {
-            ((source_session, robot_id), (revision, epoch, run))
-            for (cached_versions, _), _ in state.catalogues.values()
-            for robot_id, source_session, revision, epoch, run in cached_versions
-        }
-        for owner, cached in tuple(state.normalized.items()):
-            if (owner, cached[0]) not in retained_revisions:
-                del state.normalized[owner]
+        with state.lock:
+            for owner, cached in used.items():
+                state.normalized[owner] = cached
+                state.normalized.move_to_end(owner)
+            while len(state.normalized) > MAX_ENVELOPES:
+                state.normalized.popitem(last=False)
+            state.catalogues[session_id] = ((versions, tombstones), catalogue)
+            state.catalogues.move_to_end(session_id)
+            while len(state.catalogues) > 2:
+                dropped, _ = state.catalogues.popitem(last=False)
+                state.builds.pop(dropped, None)
+            retained_revisions = {
+                ((source_session, robot_id), (revision, epoch, run))
+                for (cached_versions, _), _ in state.catalogues.values()
+                for robot_id, source_session, revision, epoch, run in cached_versions
+            }
+            for owner, cached in tuple(state.normalized.items()):
+                if (owner, cached[0]) not in retained_revisions:
+                    del state.normalized[owner]
         return catalogue
 
 
