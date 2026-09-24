@@ -22,6 +22,7 @@ from typing import Any
 import numpy as np
 
 from adapters.network_quality import read_link_quality
+from adapters.tilt_guard import roll_pitch_of
 
 _LOG = logging.getLogger(__name__)
 
@@ -219,6 +220,13 @@ def goal_lock_if_free(bridge):
         lock.release()
 
 
+def _roll_pitch(q) -> tuple[float, float] | None:
+    try:
+        return roll_pitch_of(q)
+    except (TypeError, ValueError):
+        return None
+
+
 def yaw_of(q) -> float:
     """Return planar yaw from a ROS quaternion-like object."""
     return math.atan2(
@@ -324,6 +332,8 @@ class AdapterSensorMixin:
             "z": p.position.z,
             "yaw": yaw_of(p.orientation),
         }
+        # Kept beside the reported pose, for the tilt guard's ROS 1 fallback.
+        self._odom_roll_pitch = _roll_pitch(p.orientation)
 
     @staticmethod
     def _battery_fraction(value: Any, *, whole_percent: bool = False) -> float | None:

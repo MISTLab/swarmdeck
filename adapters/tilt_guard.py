@@ -25,7 +25,10 @@ Tilt is the angle between the body's up axis and the frame's up axis, so it
 combines roll and pitch. Nothing here imports ROS. Each bridge supplies
 ``_attitude_sample()`` (the robot's x, y, roll and pitch, or ``None``) and
 ``_fail_route_progress(generation, reason)``; the shared runtime watchdog
-calls ``tilt_guard_tick`` at 20 Hz under a non-blocking ``_goal_lock``.
+calls ``tilt_guard_tick`` at 20 Hz under a non-blocking ``_goal_lock``. The
+simulation and ROS 2 bridges supervise their accepted goal handle; ROS 1,
+which has neither a handle nor a goal lock, names its active move_base or
+topic goal through ``_tilt_guard_goal()`` and never waits in the tick.
 """
 
 from __future__ import annotations
@@ -118,7 +121,7 @@ class TiltGuard:
         if not self.enabled or goal is None:
             self.reset()
             return None
-        if goal is not self._goal:
+        if goal != self._goal:  # a handle object, or a ROS 1 generation
             self.reset()
             self._goal = goal
         if sample is None or self._fired:
@@ -171,18 +174,26 @@ def tilt_guard_tick(bridge, now: float | None = None) -> bool:
     """One guard observation for ``bridge``; True when it failed the route.
 
     Supervises any accepted controller goal (``_goal_handle``) while
-    ``nav_status`` is ``active``. The caller holds ``_goal_lock``.
+    ``nav_status`` is ``active``, or whatever the bridge's
+    ``_tilt_guard_goal()`` names (ROS 1 has no goal handle). The caller holds
+    ``_goal_lock`` where the bridge has one.
     """
     guard = bridge_tilt_guard(bridge)
     if not guard.enabled:
         return False
     if now is None:
         now = time.monotonic()
-    handle = getattr(bridge, "_goal_handle", None)
-    if getattr(bridge, "nav_status", None) != "active" or handle is None:
+    supervised = getattr(bridge, "_tilt_guard_goal", None)
+    if callable(supervised):
+        goal = supervised()
+    elif getattr(bridge, "nav_status", None) == "active":
+        goal = getattr(bridge, "_goal_handle", None)
+    else:
+        goal = None
+    if goal is None:
         guard.observe(now, None, None)
         return False
-    reason = guard.observe(now, bridge._attitude_sample(), handle)
+    reason = guard.observe(now, bridge._attitude_sample(), goal)
     if reason is None:
         return False
     return bool(bridge._fail_route_progress(bridge._goal_generation, reason))

@@ -356,3 +356,118 @@ def test_hardware_tilt_limit_comes_from_the_robot_config(mod):
     _hw_attitude(bridge, -36.0)
     bridge._watchdogs()
     assert bridge._nav_failure_reason.startswith("tilt 36° exceeds the 35° limit")
+
+
+# ------------------------------------------------------- ROS 1 hardware bridge
+
+from test_adapter_ros1 import _bridge as _ros1_bridge  # noqa: E402
+from test_adapter_ros1 import mod as ros1  # noqa: E402,F401 - module fixture
+
+
+def _ros1_route(ros1, topics=None, actions=None):
+    cfg = {"topics": topics or {}, "actions": actions or {}}
+    bridge = _ros1_bridge(ros1, cfg)
+    bridge._pending_drive = None
+    bridge.navigate_to({"x": 5.0, "y": 0.0})
+    assert bridge.nav_status == "active"
+    return bridge
+
+
+def _ros1_attitude(bridge, pitch_deg=0.0, x=2.5, roll_deg=0.0):
+    bridge.tf_buffer.lookup_transform.return_value = NS(
+        transform=NS(
+            translation=NS(x=x, y=0.0, z=0.3),
+            rotation=quaternion(roll_deg, pitch_deg, 75.0),
+        )
+    )
+
+
+def _ros1_ticks(bridge, clock, attitudes, dt=0.05):
+    for attitude in attitudes:
+        clock[0] += dt
+        bridge._last_link_at = clock[0]
+        _ros1_attitude(bridge, **attitude)
+        bridge._watchdogs()
+
+
+@pytest.fixture
+def wall_clock(monkeypatch):
+    import time as time_module
+
+    clock = [1000.0]
+    monkeypatch.setattr(time_module, "monotonic", lambda: clock[0])
+    return clock
+
+
+def test_ros1_move_base_goal_past_the_limit_is_stopped(ros1, wall_clock):
+    bridge = _ros1_route(ros1, actions={"navigate_to_pose": "move_base"})
+    generation = bridge._goal_generation
+    _ros1_ticks(bridge, wall_clock, [{"pitch_deg": -20.0}])
+    assert bridge.nav_status == "active"
+
+    _ros1_ticks(bridge, wall_clock, [{"pitch_deg": -26.0}])
+
+    reason = "tilt 26° exceeds the 25° limit (roll 0°, pitch -26°)"
+    assert bridge.nav_status == "failed" and bridge.mode == "idle"
+    assert bridge._nav_failure_reason == reason
+    assert not is_physical_no_progress_failure(reason)
+    bridge.nav_client.cancel_goal.assert_called_once()
+    zero = bridge.pub_cmd.publish.call_args.args[0]
+    assert zero is ros1.Twist.return_value
+    assert bridge._goal_generation == generation
+    # Latest transform only: no timeout argument, so no wait on the timer.
+    assert bridge.tf_buffer.lookup_transform.call_args.args[:2] == (
+        bridge.navigation_frame,
+        bridge.base_frame,
+    )
+    assert len(bridge.tf_buffer.lookup_transform.call_args.args) == 3
+
+    # move_base's late PREEMPTED result keeps the failure and its reason.
+    bridge._on_goal_done(status=2, generation=generation)
+    assert bridge.nav_status == "failed"
+    assert bridge._nav_failure_reason == reason
+    bridge.t0, bridge.battery = 0.0, None
+    bridge.map_pose = lambda: {"x": 2.5, "y": 0.0, "yaw": 0.0}
+    assert bridge.state()["nav_failure_reason"] == reason
+
+    # The next goal starts clean.
+    bridge.navigate_to({"x": 6.0, "y": 0.0})
+    assert bridge._nav_failure_reason is None
+    _ros1_ticks(bridge, wall_clock, [{"pitch_deg": -5.0}])
+    assert bridge.nav_status == "active"
+
+
+def test_ros1_topic_goal_rising_tilt_is_a_no_progress_failure(ros1, wall_clock):
+    bridge = _ros1_route(
+        ros1, topics={"nav_goal": "move_base_simple/goal", "nav_stop": "stop"}
+    )
+    climb = [{"roll_deg": -0.3 * i, "x": 2.5 + 0.0005 * i} for i in range(60)]
+    _ros1_ticks(bridge, wall_clock, climb)
+    assert bridge.nav_status == "failed"
+    assert bridge._nav_failure_reason.startswith("tilt rising")
+    assert is_physical_no_progress_failure(bridge._nav_failure_reason)
+    ros1.Int8.assert_any_call(data=1)
+    assert bridge.goal is None
+
+
+def test_ros1_falls_back_to_odometry_attitude(ros1, wall_clock):
+    bridge = _ros1_route(ros1, topics={"nav_goal": "move_base_simple/goal"})
+    bridge.tf_buffer.lookup_transform.side_effect = RuntimeError("no transform")
+    orientation = quaternion(0.0, 30.0, 10.0)
+    bridge._on_odom(
+        NS(
+            header=NS(frame_id="odom"),
+            pose=NS(pose=NS(position=NS(x=1.0, y=0.0, z=0.0), orientation=orientation)),
+        )
+    )
+    assert set(bridge._odom_pose) == {"x", "y", "z", "yaw"}
+    bridge._watchdogs()
+    assert bridge._nav_failure_reason.startswith("tilt 30° exceeds the 25° limit")
+
+
+def test_ros1_idle_robot_is_not_supervised(ros1, wall_clock):
+    bridge = _ros1_bridge(ros1)
+    bridge._pending_drive = None
+    _ros1_ticks(bridge, wall_clock, [{"pitch_deg": -80.0}])
+    assert bridge.nav_status == "idle"
+    assert getattr(bridge, "_nav_failure_reason", None) is None

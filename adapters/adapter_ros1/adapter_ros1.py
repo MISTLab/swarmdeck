@@ -83,6 +83,7 @@ from adapters.runtime import (
     yaw_of,
 )
 from adapters.session import run_adapter_session
+from adapters.tilt_guard import AttitudeSample, roll_pitch_of
 from ros1_defaults import DEFAULTS
 
 # The detector needs OpenCV and the inference sidecar's client; a robot image
@@ -142,6 +143,10 @@ class HardwareBridge(
         self.planned_path: list[dict[str, float]] = []
         self.battery: float | None = None
         self.nav_status = "idle"
+        self._nav_failure_reason: str | None = None
+        # The goal generation the tilt guard failed; its late actionlib
+        # PREEMPTED result must not relabel that failure as a cancel.
+        self._route_failed_generation: int | None = None
         self.mode = "idle"
         self.goal: dict[str, float] | None = None
         self._goal_generation = 0
@@ -624,6 +629,7 @@ class HardwareBridge(
         self._last_drive_at = time.monotonic() if moving else 0.0
 
     def navigate_to(self, goal: dict[str, float]) -> None:
+        self._nav_failure_reason = None
         self._nav_waypoints = []
         self._nav_route_key = None
         self._nav_route_blocked = False
@@ -667,6 +673,10 @@ class HardwareBridge(
 
     def _on_goal_done(self, status: int, generation: int) -> None:
         if generation != self._goal_generation:
+            return
+        if generation == getattr(self, "_route_failed_generation", None):
+            # The tilt guard already failed and cancelled this goal.
+            self._route_failed_generation = None
             return
         from actionlib_msgs.msg import GoalStatus
 
@@ -812,7 +822,72 @@ class HardwareBridge(
         self._local_planned_path = []
         self._global_planned_path = []
         self.nav_status = "cancelled"
+        self._nav_failure_reason = None
         self.mode = "idle"
+
+    # ------------------------------------------------------------- tilt guard
+    #
+    # The shared runtime watchdog (adapters/tilt_guard.py) runs these from the
+    # 20 Hz rospy.Timer thread. ROS 1 has no goal lock: everything here reads
+    # the latest state without waiting, and re-checks the goal generation
+    # immediately before retiring it, as link_watchdog does.
+
+    def _tilt_guard_goal(self) -> int | None:
+        """The goal the guard supervises: the active action or topic goal."""
+        return self._goal_generation if self.nav_status == "active" else None
+
+    def _attitude_sample(self) -> AttitudeSample | None:
+        """Position and attitude of base_frame in navigation_frame.
+
+        The latest transform, never a wait; the odometry message is the
+        fallback, as in map_pose.
+        """
+        try:
+            tf = self.tf_buffer.lookup_transform(
+                self.navigation_frame, self.base_frame, rospy.Time(0)
+            )
+            t = tf.transform
+            roll, pitch = roll_pitch_of(t.rotation)
+            return AttitudeSample(
+                float(t.translation.x), float(t.translation.y), roll, pitch
+            )
+        except Exception:
+            pose = getattr(self, "_odom_pose", None)
+            roll_pitch = getattr(self, "_odom_roll_pitch", None)
+            if pose is None or roll_pitch is None:
+                return None
+            return AttitudeSample(float(pose["x"]), float(pose["y"]), *roll_pitch)
+
+    def _fail_route_progress(self, generation: int, reason: str) -> bool:
+        """Stop the active goal as failed, with ``reason`` for the operator.
+
+        The generation stays current, as in the other bridges; the late
+        PREEMPTED result of the cancelled action goal is ignored.
+        """
+        if generation != self._goal_generation or self.nav_status != "active":
+            return False
+        self._route_failed_generation = generation
+        rospy.logwarn(f"[{self.id}] {reason}; stopping the navigation goal")
+        # getattr: __init__ does not create nav_client (see the report).
+        nav_client = getattr(self, "nav_client", None)
+        if nav_client is not None:
+            try:
+                nav_client.cancel_goal()
+            except Exception:
+                pass
+        if self.pub_nav_stop is not None:
+            self.pub_nav_stop.publish(Int8(data=1))
+        if self.pub_cmd is not None:
+            self.pub_cmd.publish(Twist())
+        self.goal = None
+        self._nav_waypoints = []
+        self.planned_path = []
+        self._local_planned_path = []
+        self._global_planned_path = []
+        self._nav_failure_reason = reason
+        self.nav_status = "failed"
+        self.mode = "idle"
+        return True
 
     # ------------------------------------------------------------- uploads
 
