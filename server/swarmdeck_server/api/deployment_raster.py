@@ -517,7 +517,8 @@ class DeploymentRasterRefresher:
             state = self.streams[scope] = _StreamRaster(
                 key, delta.epoch, placements is not None
             )
-        for _ in range(8):
+        rebuilt: set = set()
+        while True:
             try:
                 self._apply(state, delta, now)
                 self._correct(state, now)
@@ -525,10 +526,20 @@ class DeploymentRasterRefresher:
             except _MissingChunk as missing:
                 # A chunk it must subtract is gone (lost, or collected by
                 # another process): rebuild that robot's part only, then apply
-                # the changes again (they are idempotent).
+                # the changes again (they are idempotent). A rebuilt part
+                # holds only chunks it could read, so each part is rebuilt at
+                # most once; a part missing chunks again defers the whole
+                # delta to the next tick, with the cursor where it was.
+                part = state.part(missing.placement)
+                if part in rebuilt:
+                    raise ValueError(
+                        f"chunks of {scope} placement {part} keep disappearing"
+                    ) from None
+                rebuilt.add(part)
                 self.counters["rebuilt_missing_chunk"] += 1
                 log.warning("Fleet raster %s: a chunk is missing; rebuilding", scope)
-                self._rebuild(state, state.part(missing.placement))
+                self._rebuild(state, part)
+        # Only now is every change of the delta applied.
         state.cursor = delta.head
         self._mark(scope, state.take_dirty())
         return state

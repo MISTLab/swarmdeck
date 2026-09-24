@@ -1168,3 +1168,94 @@ def test_grid_png_decodes_to_the_rgb_colours_of_each_cell():
     expected[cells == 0] = output.FREE_RGB
     expected[cells >= 50] = output.OCCUPIED_RGB
     np.testing.assert_array_equal(image, np.flipud(expected))
+
+
+def test_missing_chunks_in_many_placements_never_skip_a_replacement(
+    tmp_path, monkeypatch
+):
+    """Round 2 #4: ten members each replace a submap whose old chunk is gone.
+    Each placement is rebuilt once and every replacement is applied; the
+    cursor advances only once all of them are."""
+    from unittest.mock import AsyncMock
+
+    session = str(uuid4())
+    store = ReplicaStore(tmp_path / "replicas")
+    monkeypatch.setattr(replica_views, "store", lambda: store)
+    monkeypatch.setattr(autonomy_routes, "store", lambda: store)
+    monkeypatch.setenv("SWARMDECK_MISSION_ID", session)
+    registry = Registry()
+    robots = [f"robot_{i}" for i in range(10)]
+    old = {}
+
+    def publish(robot, revision, y):
+        i = int(robot.split("_")[1])
+        source, chunks = peer(
+            tmp_path / f"{robot}-{revision}",
+            robot,
+            session,
+            revision=revision,
+            points=floor_patch(0.0, 0.5, y, y + 0.5, z=0.01 * i).tolist(),
+        )
+        for name, raw in chunks.items():
+            store.put_chunk(name, raw)
+        assert store.publish(source)
+        return source, set(chunks)
+
+    for robot in robots:
+        source, old[robot] = publish(robot, 1, 0.0)
+        component = source["snapshot"]["manifests"][0]["graph_revision"]["component_id"]
+        registry.hello(dict(robot_id=robot, capabilities=["navigate"]), AsyncMock())
+        registry.update_state(
+            dict(
+                robot_id=robot,
+                pose=dict(x=1, y=1),
+                live_mapping=live_payload(robot, component, session, IDENTITY_SE3),
+            )
+        )
+    monkeypatch.setattr(replica_views, "registry", registry)
+    monkeypatch.setattr(replica_live, "registry", registry)
+    monkeypatch.setattr(
+        replica_views,
+        "map_service",
+        MapServiceStub({r: (3.0 * i, 0.0, 0.0, 0.0) for i, r in enumerate(robots)}),
+    )
+    monkeypatch.setattr(map_routes, "_optimized", {})
+    refresher = deployment_raster.DeploymentRasterRefresher()
+    assert refresher.refresh(session, placements(session))["status"] == "built"
+    for robot in robots:
+        publish(robot, 2, 1.0)
+        for digest in old[robot]:
+            (store.chunks / digest).unlink()
+    refresher.chunks.clear()
+    report = refresher.refresh(session, placements(session))
+    assert report["status"] == "built"
+    assert report["rebuilt_missing_chunk"] == len(robots)
+    state = refresher.streams[scope_of(session)]
+    new = set().union(*(set(s.digests) for s in state.slots.values()))
+    assert new.isdisjoint(set().union(*old.values())) and len(state.slots) == 10
+    fresh = deployment_raster.DeploymentRasterRefresher()
+    fresh.refresh(session, placements(session))
+    for index, aggregate in fresh.streams[scope_of(session)].aggregates.items():
+        assert_same_tiles(state.aggregates[index].tiles, aggregate.tiles)
+    store.close()
+
+
+def test_a_placement_that_keeps_losing_chunks_defers_the_delta(fleet, monkeypatch):
+    """Round 2 #4: when a rebuilt part still misses chunks, the tick skips
+    the scope and keeps the cursor, so nothing is acknowledged unapplied."""
+    refresher, robot = fleet["refresher"], fleet["robots"]["robot_0"]
+    scope = scope_of(fleet["session"])
+    cursor = refresher.streams[scope].cursor
+    robot.put(6, submap_points(66))
+    robot.move(6, 0.0)
+    robot.publish()
+
+    def always_missing(state, slot):
+        raise deployment_raster._MissingChunk(state.slots[slot].placement)
+
+    monkeypatch.setattr(refresher, "_subtract", always_missing)
+    robot.put(0, submap_points(67), revision=2)
+    robot.publish()
+    report = tick(fleet, 1.0)
+    assert report["status"] == "skipped" and "keep disappearing" in report["detail"]
+    assert refresher.streams[scope].cursor == cursor
