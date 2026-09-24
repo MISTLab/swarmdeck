@@ -20,7 +20,7 @@ test('compaction keeps every drawn point and stride doubling keeps a subset',()=
   assert.equal(p.pointCount,2); assert.deepEqual(Array.from(p.geometry.getAttribute('position').array).slice(0,6),[1,2,3,7,8,9]); p.dispose();
 });
 test('matrix changes upload only their texels',()=>{
-  const p=new ReplicaPointLayer(); p.setSlot(0,0,I); p.setPlacement(0,I); p.texture.clearUpdateRanges();
+  const p=new ReplicaPointLayer(); p.setSlot(0,0,I); p.setPlacement(0,I); p.texture.onUpdate?.(p.texture);
   p.uploadedTexels=0; p.uploadedAttributeBytes=0; const t=I.slice();t[3]=2; p.setSlot(0,0,t);
   assert.equal(p.uploadedTexels,3); assert.equal(p.uploadedAttributeBytes,0);
   assert.deepEqual(p.texture.updateRanges,[{start:12,count:12}]);
@@ -28,7 +28,18 @@ test('matrix changes upload only their texels',()=>{
   assert.equal(p.uploadedTexels,3);assert.deepEqual(p.texture.updateRanges,[{start:0,count:12}]);p.dispose();
 });
 test('partial matrix uploads split at texture row boundaries',()=>{
- const p=new ReplicaPointLayer();p.setPlacement(146,I);p.texture.clearUpdateRanges();p.uploadedTexels=0;
+ const p=new ReplicaPointLayer();p.setPlacement(146,I);assert.equal(p.texture.updateRanges.length,0);p.texture.onUpdate?.(p.texture);p.uploadedTexels=0;
  const moved=I.slice();moved[3]=3;p.setPlacement(146,moved);
  assert.deepEqual(p.texture.updateRanges,[{start:4088,count:8},{start:4096,count:4}]);assert.equal(p.uploadedTexels,3);p.dispose();
+});
+test('matrix texture growth requests a full upload until the renderer consumes it',()=>{
+ const p=new ReplicaPointLayer(),placed=I.slice();placed[3]=12;p.setPlacement(0,placed);
+ p.texture.onUpdate?.(p.texture);const old=p.texture;let disposed=false;old.addEventListener('dispose',()=>{disposed=true;});
+ p.setSlot(146,0,I);
+ assert.notEqual(p.texture,old);assert.equal(disposed,true);
+ assert.equal(p.texture.updateRanges.length,0);
+ assert.equal(p.texture.image.data[3],12);
+ p.setPlacement(1,I);assert.equal(p.texture.updateRanges.length,0);
+ p.texture.onUpdate?.(p.texture);p.setPlacement(0,I);
+ assert.deepEqual(p.texture.updateRanges,[{start:0,count:12}]);p.dispose();
 });

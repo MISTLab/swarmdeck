@@ -12,6 +12,7 @@ export class ReplicaPointLayer {
     readonly mesh = new THREE.Points(this.geometry, this.material);
     texture: THREE.DataTexture;
     private matrices = new Float32Array(1024 * 4);
+    private textureFullUpload = true;
     private textureUniform: {
         value: THREE.DataTexture;
     };
@@ -52,6 +53,8 @@ export class ReplicaPointLayer {
     }
     private makeTexture() {
         const t = new THREE.DataTexture(this.matrices, 1024, this.matrices.length / 4096, THREE.RGBAFormat, THREE.FloatType);
+        this.textureFullUpload = true;
+        t.onUpdate = () => { this.textureFullUpload = false; };
         t.needsUpdate = true;
         return t;
     }
@@ -144,7 +147,7 @@ export class ReplicaPointLayer {
         this.matrices.set(Array.from(T).slice(0, count * 4), texel * 4);
         // three.js update ranges are scalar components, not texels.
         // WebGLTextures uploads each update range as a single texture row.
-        for (let start = texel, remaining = count; remaining > 0;) {
+        for (let start = texel, remaining = this.textureFullUpload ? 0 : count; remaining > 0;) {
             const width = Math.min(remaining, 1024 - start % 1024);
             this.texture.addUpdateRange(start * 4, width * 4);
             start += width;
