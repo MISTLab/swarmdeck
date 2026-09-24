@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import os
 import time
+from collections import OrderedDict
+from weakref import WeakKeyDictionary
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, field_validator
@@ -43,6 +45,14 @@ class LiveGoal(BaseModel):
         return tuple(solution_order(value))
 
 
+def require_live_mission(session_id):
+    active = os.environ.get("SWARMDECK_MISSION_ID")
+    if not active:
+        raise HTTPException(409, "no active mission")
+    if session_id != active:
+        raise HTTPException(409, "Component is not in the live mission")
+
+
 async def component(session_id, component_id):
     from .replica_views import (
         current_catalogue,
@@ -52,11 +62,7 @@ async def component(session_id, component_id):
         is_deployment_component,
     )
 
-    active = os.environ.get("SWARMDECK_MISSION_ID")
-    if not active:
-        raise HTTPException(409, "no active mission")
-    if session_id != active:
-        raise HTTPException(409, "Component is not in the live mission")
+    require_live_mission(session_id)
     try:
         if is_deployment_component(component_id):
             if component_id != deployment_component_id(session_id):
@@ -82,6 +88,113 @@ async def component(session_id, component_id):
         return view
     except (KeyError, LookupError, TypeError, ValueError, OverflowError) as exc:
         raise HTTPException(409, "Component publication is not ready") from exc
+
+
+# How long a live frame waits for the registration being re-verified before it
+# is answered from the last verified one. Verification reads the catalogue
+# under its lock and may rebuild the deployment composite, which has stalled
+# for seconds while the fleet publishes; the browser abandons a live request
+# after 1.5 s, and a pose is fresh for 3 s.
+LIVE_REGISTRATION_WAIT_S = 0.2
+MAX_LIVE_REGISTRATIONS = 8
+
+
+def live_registration(view):
+    """The part of a verified component view the live overlay reads."""
+    registration = {
+        key: view[key]
+        for key in ("component_id", "solution_order", "solution_orders", "composite")
+        if key in view
+    }
+    registration["selected"] = {"frame_id": view["selected"]["frame_id"]}
+    if view.get("composite"):
+        registration["members"] = view["members"]
+    return registration
+
+
+class _LiveRegistrations:
+    """Verified registrations and verifications in flight, for one event loop.
+
+    Asyncio tasks belong to the loop that created them, so each loop (one in
+    the server, one per test client) keeps its own.
+    """
+
+    def __init__(self, generation):
+        self.generation = generation
+        self.verified = OrderedDict()
+        self.pending = {}
+
+
+_registration_generation = 0
+_registrations_by_loop = WeakKeyDictionary()
+
+
+def invalidate_live_registrations():
+    """Forget every verified registration, and any verification in flight.
+
+    A robot map reset retires a run; a registration verified before it must
+    not answer a live frame afterwards.
+    """
+    global _registration_generation
+    _registration_generation += 1
+
+
+def _loop_registrations():
+    loop = asyncio.get_running_loop()
+    state = _registrations_by_loop.get(loop)
+    if state is None or state.generation != _registration_generation:
+        state = _registrations_by_loop[loop] = _LiveRegistrations(
+            _registration_generation
+        )
+    return state
+
+
+def _verify_registration(state, key):
+    """Start verifying ``key`` unless it already is; one verification at a time."""
+    task = state.pending.get(key)
+    if task is not None:
+        return task
+
+    async def verify():
+        return live_registration(await component(*key))
+
+    task = state.pending[key] = asyncio.ensure_future(verify())
+
+    def settle(done):
+        if state.pending.get(key) is done:
+            del state.pending[key]
+        if done.cancelled() or done.exception() is not None:
+            # Fail closed: a publication that is no longer ready, or a check
+            # that could not run, leaves nothing to answer from.
+            state.verified.pop(key, None)
+            return
+        state.verified[key] = done.result()
+        state.verified.move_to_end(key)
+        while len(state.verified) > MAX_LIVE_REGISTRATIONS:
+            state.verified.popitem(last=False)
+
+    task.add_done_callback(settle)
+    return task
+
+
+async def verified_registration(session_id, component_id):
+    """The registration a live frame is answered with.
+
+    Every frame re-verifies the registration, but waits for that only briefly
+    once one has been verified: the telemetry comes from the registry, and a
+    stalled catalogue or composite rebuild must not hold it back. The robots
+    are still fenced one by one against the registration's mission,
+    component and frame revision.
+    """
+    require_live_mission(session_id)
+    state = _loop_registrations()
+    key = (session_id, component_id)
+    task = _verify_registration(state, key)
+    cached = state.verified.get(key)
+    if cached is None or task.done():
+        return await asyncio.shield(task)
+    done, _ = await asyncio.wait({task}, timeout=LIVE_REGISTRATION_WAIT_S)
+    return task.result() if done else cached
 
 
 def robot_frame_revision(view, robot_id):
@@ -231,7 +344,7 @@ def live_robot(robot, session_id, component_id, expected_solution_order, now):
 
 @router.get("/components/live/{session_id}")
 async def live_component(session_id: str, component_id: str):
-    view = await component(session_id, component_id)
+    view = await verified_registration(session_id, component_id)
     selected = view["selected"]
     frame_revision = view_solution_order(view)
     now = time.monotonic()

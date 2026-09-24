@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import threading
+import time
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -67,6 +68,8 @@ class MapServiceStub:
 @pytest.fixture
 def setup(tmp_path, monkeypatch):
     session = str(uuid4())
+    # Every frame below waits for its registration to be re-verified.
+    monkeypatch.setattr(replica_live, "LIVE_REGISTRATION_WAIT_S", 5.0)
     store = ReplicaStore(tmp_path / "replicas")
     components = {}
     for robot_id in ("robot_0", "robot_1", "robot_2"):
@@ -423,6 +426,50 @@ def test_live_frame_drops_a_member_with_stale_or_foreign_authority(setup):
         ).status_code
         == 409
     )
+
+
+def test_live_frame_does_not_wait_for_a_composite_rebuild(setup, monkeypatch):
+    client, session, registry = setup["client"], setup["session"], setup["registry"]
+    monkeypatch.setattr(replica_live, "LIVE_REGISTRATION_WAIT_S", 0.05)
+    params = {"component_id": composite_id(session)}
+    assert client.get(LIVE.format(session=session), params=params).status_code == 200
+    build = replica_views.deployment_composite
+    entered, release = threading.Event(), threading.Event()
+
+    def blocked(*args):
+        entered.set()
+        assert release.wait(10), "the test never released the composite builder"
+        return build(*args)
+
+    monkeypatch.setattr(replica_views, "deployment_composite", blocked)
+    # A moved member placement makes the next verification rebuild the union.
+    setup["map_service"].transforms["robot_1"] = (-3.0, 1.5, 0.0, 0.0)
+    live = live_payload("robot_0", setup["components"]["robot_0"], session, T_CN_0)
+    live["pose"] = dict(x=7, y=3, yaw=0)
+    live["global_planned_path"] = [dict(x=7, y=3), dict(x=8, y=3)]
+    registry.update_state(
+        dict(robot_id="robot_0", pose=live["pose"], live_mapping=live)
+    )
+    try:
+        started = time.monotonic()
+        response = client.get(LIVE.format(session=session), params=params)
+        assert time.monotonic() - started < 1.0
+        assert entered.is_set()
+        robots = {robot["robot_id"]: robot for robot in response.json()["robots"]}
+        assert robots["robot_0"]["pose"]["x"] == 7
+        assert robots["robot_0"]["global_planned_path"][0]["x"] == 7
+        # Still the verified placement: the moved one is not yet verified.
+        assert robots["robot_1"]["T_component_navigation"][1][3] == pytest.approx(0.5)
+    finally:
+        release.set()
+    deadline = time.monotonic() + 5
+    while True:
+        frame = client.get(LIVE.format(session=session), params=params).json()
+        robot_1 = {robot["robot_id"]: robot for robot in frame["robots"]}["robot_1"]
+        if robot_1["T_component_navigation"][1][3] == pytest.approx(1.5):
+            break
+        assert time.monotonic() < deadline, "the moved placement never applied"
+        time.sleep(0.01)
 
 
 def test_composite_goal_is_converted_to_the_member_navigation_frame(setup):

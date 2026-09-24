@@ -239,9 +239,11 @@ def robot_command_error(robot_id: str) -> str | None:
 
 async def retire_robot_epoch(robot_id: str, mission_id: str, map_epoch: int) -> None:
     from .state import CONFIG, broadcast
+    from .replica_live import invalidate_live_registrations
     from ..bus import stamps
 
     global _raster_generation
+    invalidate_live_registrations()
     robot = registry.robots.get(robot_id)
     if robot is not None:
         robot.command_generation += 1

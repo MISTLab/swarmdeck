@@ -51,8 +51,13 @@ def test_targeted_epoch_retirement_clears_only_target(monkeypatch):
 
     monkeypatch.setattr(app, "CONFIG", {"map": {"start_poses": {"r0": {}}}})
     monkeypatch.setattr(app, "broadcast", publish)
+    from swarmdeck_server.api import replica_live
+
+    generation = replica_live._registration_generation
     asyncio.run(map_routes.retire_robot_epoch("r0", mission, 2))
 
+    # No live frame is answered from a registration verified before the reset.
+    assert replica_live._registration_generation == generation + 1
     assert registry.robots["r0"].goal is None
     assert registry.robots["r0"].nav_status == "cancelled"
     assert registry.robots["r1"].goal == {"x": 3.0, "y": 4.0}
