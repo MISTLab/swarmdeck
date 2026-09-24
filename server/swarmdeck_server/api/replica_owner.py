@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import asdict, dataclass
+
+import numpy as np
 from typing import Any
 
 from autonomy.contracts import (
@@ -96,6 +98,37 @@ def _stable_id(raw: dict) -> str:
     return f"{key['robot_id']}/{key['session_id']}/submap/{key['seq']}"
 
 
+_SCREEN_MARGIN = 1e-9
+
+
+def _validated_se3(raws: list) -> list:
+    """``validate_se3`` of each 4 x 4 row list of floats, vectorised.
+
+    numpy accepts a matrix only when it is inside every tolerance of
+    ``validate_se3`` by a margin far above the rounding of either order of
+    summation; any other matrix goes through ``validate_se3`` itself, which
+    raises or accepts it exactly as the reference does.
+    """
+    A = np.asarray(raws, dtype=np.float64)
+    ok = np.isfinite(A).all(axis=(1, 2))
+    bottom = np.abs(A[:, 3, :] - np.array([0.0, 0.0, 0.0, 1.0]))
+    ok &= (bottom <= 1e-9 - 1e-12).all(axis=1)
+    R = A[:, :3, :3]
+    gram = np.einsum("nki,nkj->nij", R, R) - np.eye(3)
+    ok &= (np.abs(gram) < 1e-5 - _SCREEN_MARGIN).all(axis=(1, 2))
+    with np.errstate(invalid="ignore"):
+        det = np.linalg.det(R)
+    ok &= np.abs(det - 1.0) < 1e-5 - _SCREEN_MARGIN
+    return [
+        (
+            tuple(tuple(row) for row in raw)
+            if good
+            else validate_se3(raw, "T_component_submap")
+        )
+        for raw, good in zip(raws, ok.tolist())
+    ]
+
+
 class OwnerState:
     """One owner's normalisation cache (design 2.3); ``normalize`` is exact."""
 
@@ -110,6 +143,8 @@ class OwnerState:
         self.stats = {"reference_parses": 0, "submaps_parsed": 0}
         self.stats.update(pose_updates_checked=0, journal_parses=0)
         self.stats["submaps_visited"] = 0
+        self._pending: list = []  # moved submaps, their transforms unvalidated
+        self._pending_values: list = []  # (moved submap, the value it fills)
 
     def normalize(
         self, envelope: dict, *, snapshot_verified: bool = False, changes=None
@@ -123,6 +158,7 @@ class OwnerState:
         """
         try:
             snapshot_value, raw_manifests = _snapshot_parts(envelope)
+            self._pending, self._pending_values = [], []
             if self._journal_applies(envelope, changes):
                 parsed, runs = self._parse_journal(raw_manifests, changes)
                 self.stats["journal_parses"] += 1
@@ -130,6 +166,7 @@ class OwnerState:
                 parsed, runs = self._parse(
                     snapshot_value, raw_manifests, snapshot_verified
                 )
+            self._validate_pending()
             self.basis = (envelope["run_id"], envelope["revision"])
             header = _envelope_header(envelope, references=runs)
             return _normalized(envelope, header, snapshot_value, parsed)
@@ -237,28 +274,51 @@ class OwnerState:
         return runs
 
     def _with_T(self, cached: _Submap, raw_T) -> _Submap:
-        """``cached`` moved to ``raw_T``, validated exactly as the schema would."""
-        # By type too: 1 equals 1.0 but hashes differently in the snapshot.
-        if raw_T == cached.raw_T and all(
-            type(v) is float for row in raw_T for v in row
+        """``cached`` moved to ``raw_T``; validated later, in one batch.
+
+        Only rows of floats qualify (1 equals 1.0 but hashes differently in
+        the snapshot); anything else takes the reference parse.
+        """
+        if (
+            type(raw_T) is not list
+            or len(raw_T) != 4
+            or any(
+                type(row) is not list
+                or len(row) != 4
+                or any(type(v) is not float for v in row)
+                for row in raw_T
+            )
         ):
+            raise _Miss
+        if raw_T == cached.raw_T:
             return cached
         self.stats["pose_updates_checked"] += 1
-        T = validate_se3(raw_T, "T_component_submap")
-        if not all(type(v) is float for row in raw_T for v in row):
-            raise _Miss
-        if [list(row) for row in T] != raw_T:
-            raise _Miss
-        return _Submap(
+        moved = _Submap(
             cached.raw_bytes,
             cached.value,
             cached.owner,
             cached.sizes,
             raw_T,
-            T,
+            None,
             cached.runs,
             cached.chunks,
         )
+        self._pending.append(moved)
+        return moved
+
+    def _validate_pending(self) -> None:
+        """Validate the moved transforms at once and put them in place.
+
+        Each is accepted as ``validate_se3`` would accept it (exception E6).
+        """
+        pending, self._pending = self._pending, []
+        values, self._pending_values = self._pending_values, []
+        if pending:
+            transforms = _validated_se3([moved.raw_T for moved in pending])
+            for moved, T in zip(pending, transforms):
+                moved.T = T
+        for moved, value in values:
+            value["T_component_submap"] = moved.T
 
     def _manifest(self, raw: dict, seen: dict, touched) -> ParsedManifest:
         """One manifest: in journal mode (``touched`` given) or compare mode."""
@@ -321,6 +381,8 @@ class OwnerState:
             value = dict(cached.value)
             value["pose_revision"] = dict(pose_value)
             value["T_component_submap"] = cached.T
+            if cached.T is None:
+                self._pending_values.append((cached, value))
             submaps.append((cached.owner, value, cached.sizes))
             if geometry_changed:
                 content.append(

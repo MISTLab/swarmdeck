@@ -1115,3 +1115,62 @@ _PAYLOADS: dict[str, bytes] = {}
 def _payload_of(chunk):
     """The stored bytes of a chunk ``_owner_envelopes`` made."""
     return chunk["sha256"], _PAYLOADS[chunk["sha256"]]
+
+
+def test_batch_transform_validation_matches_validate_se3():
+    """E6: the vectorised check accepts and rejects exactly as validate_se3."""
+    import numpy as np
+
+    from autonomy.contracts import validate_se3
+    from swarmdeck_server.api.replica_owner import _validated_se3
+
+    rng = np.random.default_rng(11)
+    cases = []
+    for _ in range(3000):
+        q = rng.normal(size=4)
+        q /= np.linalg.norm(q)
+        w, x, y, z = q
+        R = np.array(
+            [
+                [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+            ]
+        )
+        T = np.eye(4)
+        T[:3, :3], T[:3, 3] = R, rng.uniform(-50, 50, 3)
+        kind = rng.integers(8)
+        scale = 10.0 ** rng.uniform(-8, -3)
+        if kind == 1:  # near the orthonormality tolerance
+            T[rng.integers(3), rng.integers(3)] += (
+                rng.choice([-1, 1]) * 5e-6 * rng.uniform(0.9, 1.1)
+            )
+        elif kind == 2:
+            T[:3, :3] += rng.normal(scale=scale, size=(3, 3))
+        elif kind == 3:  # a reflection
+            T[:3, 0] *= -1
+        elif kind == 4:  # the homogeneous row, near its tolerance
+            T[3, rng.integers(4)] += rng.choice([-1, 1]) * 1e-9 * rng.uniform(0.5, 1.5)
+        elif kind == 5:
+            T[rng.integers(4), rng.integers(4)] = rng.choice([np.nan, np.inf])
+        elif kind == 6:
+            T[:3, :3] *= 1 + rng.choice([-1, 1]) * 5e-6 * rng.uniform(0.5, 1.5)
+        cases.append([[float(v) for v in row] for row in T])
+
+    def reference(raw):
+        try:
+            return validate_se3(raw, "T_component_submap")
+        except ValueError as exc:
+            return str(exc)
+
+    def batched(raw):
+        try:
+            return _validated_se3([raw])[0]
+        except ValueError as exc:
+            return str(exc)
+
+    outcomes = [reference(raw) for raw in cases]
+    assert [batched(raw) for raw in cases] == outcomes
+    accepted = [raw for raw, out in zip(cases, outcomes) if not isinstance(out, str)]
+    assert _validated_se3(accepted) == [o for o in outcomes if not isinstance(o, str)]
+    assert 500 < len(accepted) < len(cases)
