@@ -502,3 +502,25 @@ def test_ros1_idle_robot_is_not_supervised(ros1, wall_clock):
     _ros1_ticks(bridge, wall_clock, [{"pitch_deg": -80.0}])
     assert bridge.nav_status == "idle"
     assert getattr(bridge, "_nav_failure_reason", None) is None
+
+
+def test_ros1_goal_replaced_while_sampling_is_not_failed(ros1, wall_clock):
+    """Evidence gathered for goal 1 must not fail goal 2 (no goal lock)."""
+    bridge = _ros1_route(ros1, topics={"nav_goal": "move_base_simple/goal"})
+    assert bridge._goal_generation == 1
+    _ros1_attitude(bridge, pitch_deg=-30.0)
+    sample = bridge._attitude_sample
+
+    def sample_while_the_operator_sends_a_new_goal():
+        attitude = sample()
+        bridge.navigate_to({"x": 8.0, "y": 1.0})  # generation 1 -> 2
+        return attitude
+
+    bridge._attitude_sample = sample_while_the_operator_sends_a_new_goal
+    bridge._last_link_at = wall_clock[0]
+    bridge._watchdogs()
+
+    assert bridge._goal_generation == 2
+    assert bridge.nav_status == "active", "the replacement goal keeps running"
+    assert bridge.goal == {"x": 8.0, "y": 1.0}
+    assert bridge._nav_failure_reason is None

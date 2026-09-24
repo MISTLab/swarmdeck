@@ -183,6 +183,10 @@ def tilt_guard_tick(bridge, now: float | None = None) -> bool:
         return False
     if now is None:
         now = time.monotonic()
+    # Captured with the goal, before sampling: without a goal lock (ROS 1) a
+    # replacement goal can arrive while the attitude is read, and the
+    # evidence gathered for this goal must never fail that replacement.
+    generation = getattr(bridge, "_goal_generation", None)
     supervised = getattr(bridge, "_tilt_guard_goal", None)
     if callable(supervised):
         goal = supervised()
@@ -196,4 +200,4 @@ def tilt_guard_tick(bridge, now: float | None = None) -> bool:
     reason = guard.observe(now, bridge._attitude_sample(), goal)
     if reason is None:
         return False
-    return bool(bridge._fail_route_progress(bridge._goal_generation, reason))
+    return bool(bridge._fail_route_progress(generation, reason))
