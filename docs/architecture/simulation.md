@@ -287,6 +287,12 @@ three. And MGG plans descents up to its own `max_inclination` (30 degrees),
 while the costmap treats ground falling away more steeply than 18 degrees as
 a cliff edge, so Nav2 can now block a route down a 20-30 degree slope.
 
+The adapter's tilt guard (`adapters/tilt_guard.py`) fails a route whose robot
+tilts past 25 degrees, or tilts up 10 degrees within 3 s without moving
+0.1 m. In simulation the limit is set per platform by `fleet.tilt_limit_deg`
+in the session config: one number for every platform, or a mapping such as
+`{spot: 20}`; a platform left out keeps 25 degrees.
+
 ## Developing against it
 
 `make up-argos-dev` is the configuration to work against. Measured on a 20-core

@@ -243,6 +243,7 @@ class RobotBridge(
         *,
         exploration_config: dict | None = None,
         planning_config: dict | None = None,
+        tilt_limit_deg: float | None = None,
     ) -> None:
         self.node = node
         self.id = robot_id
@@ -267,6 +268,9 @@ class RobotBridge(
                 "planning": planning_config or {},
             },
         )
+        if tilt_limit_deg is not None:
+            # This platform's tilt guard limit; see sim_tilt_limit_deg().
+            self.cfg["tilt_limit_deg"] = tilt_limit_deg
         self.robot_type = self.cfg["robot_type"]
         self.footprint_radius = self.cfg["footprint_radius"]
         # Where this platform's RGBD camera is bolted, from the same table the
@@ -1122,6 +1126,66 @@ def create_adapter_node():
 SIM_RESERVATION_SETTLE_S = 0.15
 
 
+def sim_tilt_limit_deg(fleet_cfg: dict | None, platform: str):
+    """The tilt guard limit for one simulated platform, or None for the default.
+
+    From the session config's ``fleet.tilt_limit_deg``: one number for every
+    platform, or a mapping from platform name to degrees. A platform absent
+    from the mapping keeps TRANSPORT_DEFAULTS (25 degrees); an unusable value
+    falls back to it in the guard.
+    """
+    value = (fleet_cfg or {}).get("tilt_limit_deg")
+    if isinstance(value, dict):
+        value = value.get(platform)
+    return value
+
+
+def build_bridges(
+    node,
+    http_url: str,
+    prefix: str,
+    platforms: list[str],
+    fleet_cfg: dict,
+    start_poses: dict,
+) -> list[RobotBridge]:
+    """One RobotBridge per simulated robot, configured from the session config."""
+    return [
+        RobotBridge(
+            node,
+            f"{prefix}{i}",
+            http_url,
+            platform,
+            exploration_config={
+                "enabled": os.environ.get("SWARMDECK_MGG_ENABLED", "0").lower()
+                in ("1", "true", "yes"),
+                "peer_coordination": os.environ.get(
+                    "SWARMDECK_PEER_COORDINATION", "0"
+                ).lower()
+                in ("1", "true", "yes"),
+                "planar_tolerance_m": robot_spec(platform).max_step_height,
+                "max_inclination_rad": math.radians(30.0),
+                "reservation_settle_s": SIM_RESERVATION_SETTLE_S,
+                # The simulation knows where it spawned every robot, so
+                # frontier reservations can be arbitrated in that frame while
+                # the robots' maps stay separate components.
+                "deployment_start_pose": (
+                    start_poses.get(f"{prefix}{i}")
+                    if os.environ.get("SWARMDECK_COORDINATION_FRAME", "").lower()
+                    == "deployment"
+                    else None
+                ),
+            },
+            planning_config={
+                "backend": os.environ.get("SWARMDECK_PLANNING_BACKEND", ""),
+                "planar_tolerance_m": robot_spec(platform).max_step_height,
+                "max_inclination_rad": math.radians(30.0),
+            },
+            tilt_limit_deg=sim_tilt_limit_deg(fleet_cfg, platform),
+        )
+        for i, platform in enumerate(platforms)
+    ]
+
+
 def spin_events(node) -> None:
     from rclpy.experimental import EventsExecutor
 
@@ -1174,40 +1238,9 @@ def main() -> None:
         print(f"[adapter_sim] assuming every robot is a {DEFAULT_ROBOT_PROFILE}")
         platforms = [DEFAULT_ROBOT_PROFILE] * robot_count
 
-    bridges = [
-        RobotBridge(
-            node,
-            f"{args.prefix}{i}",
-            http_url,
-            platforms[i],
-            exploration_config={
-                "enabled": os.environ.get("SWARMDECK_MGG_ENABLED", "0").lower()
-                in ("1", "true", "yes"),
-                "peer_coordination": os.environ.get(
-                    "SWARMDECK_PEER_COORDINATION", "0"
-                ).lower()
-                in ("1", "true", "yes"),
-                "planar_tolerance_m": robot_spec(platforms[i]).max_step_height,
-                "max_inclination_rad": math.radians(30.0),
-                "reservation_settle_s": SIM_RESERVATION_SETTLE_S,
-                # The simulation knows where it spawned every robot, so
-                # frontier reservations can be arbitrated in that frame while
-                # the robots' maps stay separate components.
-                "deployment_start_pose": (
-                    start_poses.get(f"{args.prefix}{i}")
-                    if os.environ.get("SWARMDECK_COORDINATION_FRAME", "").lower()
-                    == "deployment"
-                    else None
-                ),
-            },
-            planning_config={
-                "backend": os.environ.get("SWARMDECK_PLANNING_BACKEND", ""),
-                "planar_tolerance_m": robot_spec(platforms[i]).max_step_height,
-                "max_inclination_rad": math.radians(30.0),
-            },
-        )
-        for i in range(robot_count)
-    ]
+    bridges = build_bridges(
+        node, http_url, args.prefix, platforms[:robot_count], fleet_cfg, start_poses
+    )
     for bridge in bridges:
         print(
             f"[adapter_sim] {bridge.id}: {bridge.platform} "

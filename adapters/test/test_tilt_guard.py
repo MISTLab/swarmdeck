@@ -142,8 +142,8 @@ def _sim_attitude(bridge, pitch_deg=0.0, x=2.5, roll_deg=0.0, yaw_deg=40.0):
         rotation=quaternion(roll_deg, pitch_deg, yaw_deg),
     )
     stamped = NS(
-        header=NS(frame_id="r0/odom"),
-        child_frame_id="r0/base_link",
+        header=NS(frame_id=f"{bridge.id}/odom"),
+        child_frame_id=f"{bridge.id}/base_link",
         transform=transform,
     )
     bridge._on_tf(NS(transforms=[stamped]))
@@ -219,6 +219,37 @@ def test_sim_tilt_guard_never_waits_for_a_held_goal_lock(sim_module, clock):
     bridge._watchdogs()
     assert bridge.nav_status == "failed"
     handle.cancel_goal_async.assert_called_once()
+
+
+def test_sim_tilt_limit_comes_from_the_session_fleet_config(sim_module):
+    limit = sim_module.sim_tilt_limit_deg
+    assert limit({}, "spot") is None, "absent: TRANSPORT_DEFAULTS applies"
+    assert limit({"tilt_limit_deg": 30}, "bunker") == 30
+    assert limit({"tilt_limit_deg": {"spot": 20}}, "spot") == 20
+    assert limit({"tilt_limit_deg": {"spot": 20}}, "bunker") is None
+
+
+def test_sim_platform_override_reaches_its_bridge_only(sim_module, clock):
+    """Config -> build_bridges -> RobotBridge -> guard, for two platforms."""
+    from unittest.mock import MagicMock
+
+    from test_route_progress import _plan, _submit
+
+    fleet = {"tilt_limit_deg": {"spot": 20}}
+    bunker, spot = sim_module.build_bridges(
+        MagicMock(), "http://backend", "robot_", ["bunker", "spot"], fleet, {}
+    )
+    assert (bunker.platform, spot.platform) == ("bunker", "spot")
+    assert bunker.cfg["tilt_limit_deg"] == 25.0
+    assert spot.cfg["tilt_limit_deg"] == 20
+    for bridge in (bunker, spot):
+        bridge.cfg["route_progress_timeout_s"] = 0
+        bridge.path_client.server_is_ready.return_value = True
+        _submit(bridge, _plan(frame=f"{bridge.id}/odom"))
+        _sim_ticks(bridge, clock, [{"pitch_deg": -22.0}])
+    assert bunker.nav_status == "active"
+    assert spot.nav_status == "failed"
+    assert spot._nav_failure_reason.startswith("tilt 22° exceeds the 20° limit")
 
 
 # ------------------------------------------------ what exploration does next
