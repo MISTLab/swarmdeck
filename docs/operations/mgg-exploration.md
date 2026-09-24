@@ -17,9 +17,12 @@ is called merely by launching the dashboard or containers.
 
 MGG is built from the `ros2` branch of
 [MGGPlanner](https://github.com/MISTLab/MGGPlanner), currently pinned at commit
-`57d32e75b7a1f03d559bde4fddaa29ff6d77fbad` (MOLA grid cells in a flat hash table,
+`18c57773e27f019fd71bc0269b113b0155a232a5` (MOLA grid cells in a flat hash table,
 see [performance](performance.md), and roadmap sharing between planners with live
-transforms, see "Roadmap sharing" below; the SwarmDeck image builds it with
+transforms, see "Roadmap sharing" below; exploration paths join the roadmap at
+their first linkable pose, and path ends keep the robot's inscribed radius plus
+`viewpoint_clearance_margin` clear of mapped obstacles when any candidate allows it,
+see "Route-end clearance" below; the SwarmDeck image builds it with
 `-DMGG_WITH_OCTOMAP=OFF`, so OctoMap is neither built nor installed), selected by `MGG_REV` in
 `deploy/docker/Dockerfile.mgg`, `Dockerfile.sim` and `Dockerfile.robot-ros2`. Planner
 changes are made in that repository and the pin is advanced.
@@ -351,6 +354,30 @@ the robot's position in `SWARMDECK_PEER_NAMES` (the merge drops a roadmap with
 its own id) and accepts only `cslam`. Each robot's `/mgg/graphs` and the peers'
 `map_authority` stay on that robot's own DDS domain until the peer bridge
 relays them, so hardware robots do not share roadmaps yet.
+
+### Route-end clearance
+
+An exploration or global route ends where the robot's footprint has room:
+MGG checks a vertical cylinder of the inscribed radius (`0.5 × min(size.x, size.y)`)
+plus `PlanningParams.viewpoint_clearance_margin` (default 0.1 m) for occupied
+voxels at each candidate end.
+
+- **Pull back:** a path is shortened to its last clear vertex when it has one.
+- **Prefer clear:** a path with no clear vertex is dropped while some other path
+  ends clear, even one with less gain.
+- **Reservations:** another robot's reservation is checked where each candidate
+  actually ends. A branch whose only gain lies inside a reservation is never
+  pursued, not even through a clear prefix.
+- **Fallback:** when no path ends clear (for example a passage narrower than the
+  robot width plus twice the margin), MGG chooses exactly as before, so exploration
+  never stalls where it used to continue. Each such end is logged as a WARN
+  "... ends without viewpoint clearance ..." with a running count; count these lines
+  to see how often the fallback runs.
+
+Limits: the check sees only obstacles already in the planner map, and uses the
+inscribed radius, so a long robot such as the Bunker can still stop with its nose
+near a wall. In simulation the Nav2 footprint critic guards the fallback case;
+hardware does not have that critic yet.
 
 ## ROS 2 hardware
 
