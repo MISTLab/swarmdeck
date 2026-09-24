@@ -1,0 +1,36 @@
+--- a/cslam/src/back_end/decentralized_pgo.cpp
++++ b/cslam/src/back_end/decentralized_pgo.cpp
+@@ -940,6 +940,33 @@
+   }
+   try{
+     gtsam::GncParams<gtsam::LevenbergMarquardtParams> params;
++    // GNC may reject loop closures, never the odometry chain or its priors.
++    // Otherwise a mutually consistent alias cluster can discard a single
++    // odometry edge and reattach an entire segment with a different heading.
++    gtsam::FastVector<size_t> known_inliers;
++    for (size_t i = 0; i < graph->size(); ++i)
++    {
++      const auto &factor = graph->at(i);
++      const auto *between =
++          dynamic_cast<const gtsam::BetweenFactor<gtsam::Pose3> *>(factor.get());
++      if (between)
++      {
++        const gtsam::LabeledSymbol first(between->key1());
++        const gtsam::LabeledSymbol second(between->key2());
++        if (first.chr() == second.chr() && first.label() == second.label() &&
++            (first.index() + 1 == second.index() ||
++             second.index() + 1 == first.index()))
++        {
++          known_inliers.push_back(i);
++        }
++      }
++      else if (dynamic_cast<const gtsam::PriorFactor<gtsam::Pose3> *>(factor.get()) ||
++               dynamic_cast<const gtsam::Pose3AttitudeFactor *>(factor.get()))
++      {
++        known_inliers.push_back(i);
++      }
++    }
++    params.setKnownInliers(known_inliers);
+     gtsam::GncOptimizer<gtsam::GncParams<gtsam::LevenbergMarquardtParams>>
+         optimizer(*graph, *initial, params);
+     result = optimizer.optimize();

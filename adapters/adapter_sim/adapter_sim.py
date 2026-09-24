@@ -61,6 +61,7 @@ from adapters.runtime import (
 from adapters.session import run_adapter_session
 from adapters.navigation_result import navigation_failure_reason
 from adapters.route_progress import route_progress_tick
+from adapters.tilt_guard import AttitudeSample, roll_pitch_of
 
 from sim_cslam import (
     SLAM_GRAPHS,
@@ -78,6 +79,7 @@ from sim_cslam import (
 sys.path.insert(0, str(REPO / "swarmdeck_ros" / "src" / "swarmdeck_sim" / "scenario"))
 from spawn_fleet import (  # noqa: E402
     DEFAULT_ROBOT_PROFILE,
+    ROBOT_PROFILES,
     robot_spec,
     robot_types,
 )
@@ -242,6 +244,7 @@ class RobotBridge(
         *,
         exploration_config: dict | None = None,
         planning_config: dict | None = None,
+        tilt_limit_deg: float | None = None,
     ) -> None:
         self.node = node
         self.id = robot_id
@@ -266,6 +269,9 @@ class RobotBridge(
                 "planning": planning_config or {},
             },
         )
+        if tilt_limit_deg is not None:
+            # This platform's tilt guard limit; see sim_tilt_limit_deg().
+            self.cfg["tilt_limit_deg"] = tilt_limit_deg
         self.robot_type = self.cfg["robot_type"]
         self.footprint_radius = self.cfg["footprint_radius"]
         # Where this platform's RGBD camera is bolted, from the same table the
@@ -276,6 +282,8 @@ class RobotBridge(
         self.battery = None
 
         self._odom_to_base: dict[str, float] | None = None
+        # Roll and pitch of the same TF, for the tilt guard.
+        self._odom_roll_pitch: tuple[float, float] | None = None
         self._odom_topic_pose = {"x": 0.0, "y": 0.0, "yaw": 0.0}
         self._warned_no_tf_base = False
         self.goal: dict | None = None
@@ -404,6 +412,8 @@ class RobotBridge(
                 "z": t.translation.z,
                 "yaw": yaw_of(t.rotation),
             }
+            # Kept apart from the pose, which robot_state reports as it is.
+            self._odom_roll_pitch = roll_pitch_of(t.rotation)
 
     def map_pose(self) -> dict[str, float]:
         pose = self._odom_to_base or self._odom_topic_pose
@@ -763,6 +773,14 @@ class RobotBridge(
             return self.map_pose()
         return None
 
+    def _attitude_sample(self) -> AttitudeSample | None:
+        """Position and attitude from the latest odom -> base_link TF."""
+        base = getattr(self, "_odom_to_base", None)
+        roll_pitch = getattr(self, "_odom_roll_pitch", None)
+        if base is None or roll_pitch is None:
+            return None
+        return AttitudeSample(base["x"], base["y"], *roll_pitch)
+
     def _fail_route_progress(self, generation: int, reason: str) -> bool:
         """Retire the route as the controller no-progress failure it is.
 
@@ -1109,6 +1127,96 @@ def create_adapter_node():
 SIM_RESERVATION_SETTLE_S = 0.15
 
 
+def sim_tilt_limit_deg(fleet_cfg: dict | None, platform: str):
+    """The tilt guard limit for one simulated platform, or None for the default.
+
+    From the session config's ``fleet.tilt_limit_deg``: one number for every
+    platform, or a mapping from platform name to degrees. A platform absent
+    from the mapping keeps TRANSPORT_DEFAULTS (25 degrees).
+
+    Anything else is a configuration error, not an absent override: a
+    mapping key that names no simulated platform (a typo such as ``spoot``
+    would otherwise leave Spot at the default without a word), or a limit
+    that is not a finite number of degrees in [0, 90]. 0 disables the guard;
+    above 90 the absolute rule could never fire.
+    """
+    value = (fleet_cfg or {}).get("tilt_limit_deg")
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        return _checked_tilt_limit(value, "fleet.tilt_limit_deg")
+    unknown = sorted(str(key) for key in value if key not in ROBOT_PROFILES)
+    if unknown:
+        raise ValueError(
+            f"fleet.tilt_limit_deg: unknown platform {unknown[0]!r}; "
+            f"valid platforms: {', '.join(sorted(ROBOT_PROFILES))}"
+        )
+    limits = {
+        name: _checked_tilt_limit(limit, f"fleet.tilt_limit_deg.{name}")
+        for name, limit in value.items()
+    }
+    return limits.get(platform)
+
+
+def _checked_tilt_limit(value, where: str) -> float:
+    try:
+        limit = float(value)
+    except (TypeError, ValueError, OverflowError):
+        limit = math.nan
+    if isinstance(value, bool) or not (math.isfinite(limit) and 0.0 <= limit <= 90.0):
+        raise ValueError(
+            f"{where}: {value!r} is not a tilt limit; use degrees in [0, 90] "
+            "(0 disables the tilt guard)"
+        )
+    return limit
+
+
+def build_bridges(
+    node,
+    http_url: str,
+    prefix: str,
+    platforms: list[str],
+    fleet_cfg: dict,
+    start_poses: dict,
+) -> list[RobotBridge]:
+    """One RobotBridge per simulated robot, configured from the session config."""
+    return [
+        RobotBridge(
+            node,
+            f"{prefix}{i}",
+            http_url,
+            platform,
+            exploration_config={
+                "enabled": os.environ.get("SWARMDECK_MGG_ENABLED", "0").lower()
+                in ("1", "true", "yes"),
+                "peer_coordination": os.environ.get(
+                    "SWARMDECK_PEER_COORDINATION", "0"
+                ).lower()
+                in ("1", "true", "yes"),
+                "planar_tolerance_m": robot_spec(platform).max_step_height,
+                "max_inclination_rad": math.radians(30.0),
+                "reservation_settle_s": SIM_RESERVATION_SETTLE_S,
+                # The simulation knows where it spawned every robot, so
+                # frontier reservations can be arbitrated in that frame while
+                # the robots' maps stay separate components.
+                "deployment_start_pose": (
+                    start_poses.get(f"{prefix}{i}")
+                    if os.environ.get("SWARMDECK_COORDINATION_FRAME", "").lower()
+                    == "deployment"
+                    else None
+                ),
+            },
+            planning_config={
+                "backend": os.environ.get("SWARMDECK_PLANNING_BACKEND", ""),
+                "planar_tolerance_m": robot_spec(platform).max_step_height,
+                "max_inclination_rad": math.radians(30.0),
+            },
+            tilt_limit_deg=sim_tilt_limit_deg(fleet_cfg, platform),
+        )
+        for i, platform in enumerate(platforms)
+    ]
+
+
 def spin_events(node) -> None:
     from rclpy.experimental import EventsExecutor
 
@@ -1161,40 +1269,9 @@ def main() -> None:
         print(f"[adapter_sim] assuming every robot is a {DEFAULT_ROBOT_PROFILE}")
         platforms = [DEFAULT_ROBOT_PROFILE] * robot_count
 
-    bridges = [
-        RobotBridge(
-            node,
-            f"{args.prefix}{i}",
-            http_url,
-            platforms[i],
-            exploration_config={
-                "enabled": os.environ.get("SWARMDECK_MGG_ENABLED", "0").lower()
-                in ("1", "true", "yes"),
-                "peer_coordination": os.environ.get(
-                    "SWARMDECK_PEER_COORDINATION", "0"
-                ).lower()
-                in ("1", "true", "yes"),
-                "planar_tolerance_m": robot_spec(platforms[i]).max_step_height,
-                "max_inclination_rad": math.radians(30.0),
-                "reservation_settle_s": SIM_RESERVATION_SETTLE_S,
-                # The simulation knows where it spawned every robot, so
-                # frontier reservations can be arbitrated in that frame while
-                # the robots' maps stay separate components.
-                "deployment_start_pose": (
-                    start_poses.get(f"{args.prefix}{i}")
-                    if os.environ.get("SWARMDECK_COORDINATION_FRAME", "").lower()
-                    == "deployment"
-                    else None
-                ),
-            },
-            planning_config={
-                "backend": os.environ.get("SWARMDECK_PLANNING_BACKEND", ""),
-                "planar_tolerance_m": robot_spec(platforms[i]).max_step_height,
-                "max_inclination_rad": math.radians(30.0),
-            },
-        )
-        for i in range(robot_count)
-    ]
+    bridges = build_bridges(
+        node, http_url, args.prefix, platforms[:robot_count], fleet_cfg, start_poses
+    )
     for bridge in bridges:
         print(
             f"[adapter_sim] {bridge.id}: {bridge.platform} "

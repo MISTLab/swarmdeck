@@ -69,10 +69,11 @@ def decode_transforms(text):
 class StreamServer:
     """One stream epoch: records, placements, change log, cursor pagination."""
 
-    def __init__(self, epoch, *, session, component_id):
+    def __init__(self, epoch, *, session, component_id, robot_id=None):
         self.epoch = epoch
         self.session = session
         self.component_id = component_id
+        self.robot_id = robot_id
         self.head = 0
         self.header = None
         self.placements = {}  # index -> state
@@ -134,7 +135,8 @@ class StreamServer:
             self.slot_of[geometry["submap_id"]] = slot
             self.records[slot] = {
                 "placement": self.placement_index[(robot, run)],
-                "owner": robot,
+                # The submap's owner; a group's placement names no robot.
+                "owner": geometry["submap_id"].split("/")[0],
                 "geometry": geometry,
                 "src": T,
                 "pub": T,
@@ -223,7 +225,7 @@ class StreamServer:
             "kind": "replica_stream_page",
             "session_id": self.session,
             "component_id": self.component_id,
-            "robot_id": None,
+            "robot_id": self.robot_id,
             "epoch": self.epoch,
             "reset": reset,
             "cursor": cursor,
@@ -599,7 +601,9 @@ def random_check(seed, steps=400):
 
 S = "5f0e6a8c-1b2d-4c3e-9f40-0123456789ab"
 COMPONENT = f"deployment:{S}"
-HEX = {label: ch * 64 for label, ch in zip("abcdefgh", "abcdef12")}
+HEX = {label: ch * 64 for label, ch in zip("abcdefghijk", "abcdef12345")}
+# Revision 3: a component group and an owner scope, in their own mission.
+S2 = "7a1c2e3d-4b5f-4a6b-8c7d-9e0f1a2b3c4d"
 
 
 def fixture_scenario():
@@ -713,19 +717,37 @@ def fixture_scenario():
                 "seq": server.head + 1,
                 "header": header,
                 "ops": [value(op) for op in ops],
+                **stream_of(server),
             }
         )
         server.batch(header, ops)
 
+    def stream_of(server):
+        """Events of the revision-3 streams name their stream; C0's do not."""
+        if server.component_id == COMPONENT:
+            return {}
+        return {
+            "stream": {
+                "session_id": server.session,
+                "component_id": server.component_id,
+                "robot_id": server.robot_id,
+            }
+        }
+
     e1 = StreamServer("E1", session=S, component_id=COMPONENT)
     steps = []  # (name, note, server, cursor, max_records, if_none_match, expect_state)
     client = StreamClient()
+    clients = {(S, COMPONENT, None): client}
 
     def request(name, note, server, cursor, max_records, state=False):
+        key = (server.session, server.component_id, server.robot_id)
+        client = clients.setdefault(key, StreamClient())
         status, etag, page = serve(server, cursor, max_records, cursor)
         if page is not None:
             client.apply(page)
-        query = {"component_id": COMPONENT, "max_records": max_records}
+        query = {"component_id": server.component_id, "max_records": max_records}
+        if server.robot_id is not None:
+            query["robot_id"] = server.robot_id
         if cursor:
             query["cursor"] = cursor
         doc = {
@@ -733,7 +755,7 @@ def fixture_scenario():
             "note": note,
             "request": {
                 "method": "GET",
-                "path": f"/api/autonomy/replicas/components/stream/{S}",
+                "path": f"/api/autonomy/replicas/components/stream/{server.session}",
                 "query": query,
                 "headers": {"If-None-Match": f'"{cursor}"'} if cursor else {},
             },
@@ -746,7 +768,14 @@ def fixture_scenario():
         if state:
             doc["expected_client_state"] = client.state()
         steps.append(doc)
-        events.append({"event": "request", "step": name, "epoch": server.epoch})
+        events.append(
+            {
+                "event": "request",
+                "step": name,
+                "epoch": server.epoch,
+                **stream_of(server),
+            }
+        )
 
     do_batch(
         e1,
@@ -920,6 +949,137 @@ def fixture_scenario():
         e2,
         client.cursor,
         2,
+        state=True,
+    )
+    # ---- revision 3: a component group and an owner scope (mission S2)
+    run2 = {r: robot_run_id(S2, r, 0) for r in ("robot_0", "robot_1")}
+    merged = component_id_for_anchor(KeyframeId("robot_0", run2["robot_0"], 0))
+    frame = merged.replace(":", "_")
+    identity_T = translation()
+
+    def up2(key, robot, seq, obs, label, x0):
+        box = [[x0, 0.0, 0.0], [x0 + 1.0, 1.0, 0.5]]
+        geometry = {
+            "submap_id": f"{robot}/{run2[robot]}/submap/{seq}",
+            "geometry_revision": 1,
+            "observed_at_ns": obs,
+            "resolution_m": 0.2,
+            "bounds": box,
+            "chunks": [
+                {
+                    "sha256": HEX[label],
+                    "encoding": RGBA,
+                    "size_bytes": 80,
+                    "point_count": 4,
+                    "bounds": box,
+                }
+            ],
+        }
+        radius = math.sqrt((x0 + 1.0) ** 2 + 1.0 + 0.25)
+        return ("upsert", key[0], key[1], geometry, translation(x0), radius)
+
+    def scoped_header(n, robot, revision, order, frame_revision):
+        return {
+            "frame_id": frame,
+            "frame_revision": frame_revision,
+            "composite": False,
+            "solution_order": order,
+            "solution_order_known": True,
+            "solution_orders": {robot: order},
+            "snapshot_id": f"{n:02x}" * 32,
+            "sources": [
+                {
+                    "robot_id": robot,
+                    "session_id": S2,
+                    "revision": revision,
+                    "snapshot_id": f"{n + 16:02x}" * 32,
+                }
+            ],
+        }
+
+    group = (None, None)
+    g1 = StreamServer("G1", session=S2, component_id=merged)
+    do_batch(
+        g1,
+        scoped_header(0x31, "robot_0", 1, None, f"{frame}|unoptimized"),
+        [
+            ("place", None, None, merged, None, identity_T),
+            up2(group, "robot_0", 0, 100, "i", 0.0),
+            up2(group, "robot_0", 1, 200, "j", 2.0),
+        ],
+    )
+    request(
+        "13-group-bootstrap-unoptimized",
+        "A component group (robot_id null) published by robot_0 alone, before "
+        "any accepted solution: one placement, index 0, with robot_id and run_id "
+        "null, solution_order null and the identity transform.",
+        g1,
+        None,
+        8,
+        state=True,
+    )
+    events.append(
+        {
+            "event": "new_epoch",
+            "stream": {"session_id": S2, "component_id": merged, "robot_id": None},
+            "note": "robot_0 accepts solution [3, 0]: the group's frame_revision "
+            "changes, so the index starts the stream's next epoch, G2",
+        }
+    )
+    g2 = StreamServer("G2", session=S2, component_id=merged)
+    do_batch(
+        g2,
+        scoped_header(0x32, "robot_0", 2, [3, 0], f"{frame}|optimizer:0"),
+        [
+            ("place", None, None, merged, [3, 0], identity_T),
+            up2(group, "robot_0", 0, 100, "i", 0.0),
+            up2(group, "robot_0", 1, 200, "j", 2.0),
+        ],
+    )
+    group_client = clients[(S2, merged, None)]
+    request(
+        "14-group-new-frame-when-the-order-is-known",
+        "The accepted solution changes the group's frame: a G1 cursor gets "
+        "reset=true, epoch G2, and the placement's solution_order [3, 0].",
+        g2,
+        group_client.cursor,
+        8,
+        state=True,
+    )
+    owner = ("robot_1", run2["robot_1"])
+    o1 = StreamServer("O1", session=S2, component_id=merged, robot_id="robot_1")
+    owner_frame = f"{frame}|{run2['robot_1']}|0"
+    do_batch(
+        o1,
+        scoped_header(0x33, "robot_1", 1, None, owner_frame),
+        [
+            ("place", *owner, merged, None, identity_T),
+            up2(owner, "robot_1", 0, 300, "k", 0.0),
+        ],
+    )
+    request(
+        "15-owner-scope-bootstrap",
+        "robot_1's owner scope of robot_0's component: only robot_1's own "
+        "submaps, on one placement naming robot_1 and its run, before robot_1 "
+        "has accepted a solution.",
+        o1,
+        None,
+        8,
+        state=True,
+    )
+    do_batch(
+        o1,
+        scoped_header(0x34, "robot_1", 2, [3, 0], owner_frame),
+        [("place", *owner, merged, [3, 0], identity_T)],
+    )
+    owner_client = clients[(S2, merged, "robot_1")]
+    request(
+        "16-owner-scope-order-known",
+        "robot_1 accepts [3, 0]. An owner scope's frame is the robot's run and "
+        "graph epoch, so this is a delta: the header and a placement upsert.",
+        o1,
+        owner_client.cursor,
+        8,
         state=True,
     )
     return steps, events

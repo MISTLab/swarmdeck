@@ -1317,10 +1317,16 @@ class Bridge(Node):
         self.solution_results_received += 1
         previous_order = self.core.solver_order
         previous_epochs = self.core.peer_epoch_revision
+        previous_rejected = self.core.solution_results_rejected_inconsistent
         adopted = self.core.solution(msg)
         if self.core.peer_epoch_revision != previous_epochs:
             self._persist_peer_epochs()
-        if self.core.solver_order == previous_order:
+        # Epoch retirement can reset solver_order even when the report fails
+        # the consistency guard. Persist the epoch, but do not count acceptance.
+        if (
+            self.core.solution_results_rejected_inconsistent > previous_rejected
+            or self.core.solver_order == previous_order
+        ):
             return
         self.solution_results_accepted += 1
         if adopted:
@@ -1628,11 +1634,20 @@ class Bridge(Node):
         # (`_send_authority`). `authority_gap_reason`/`authority_gap_ticks`
         # above are this tick's own build-failure diagnostic; the heartbeat
         # logs an *actual* send gap on its own terms.
-        self._authority_heartbeat.update(message, fresh_at=self.authority_fresh_at)
-        # The MOLA worker's last build attempt for this peer. Its product stays
-        # at the last revision that fit once the component outgrows the point
-        # budget; the failure is only visible here and in the worker's log.
+        # Refresh diagnostics even when re-sending an older product authority.
+        # Copy rather than mutate the cached authority used by the send thread.
         worker_status = read_worker_status(self.root)
+        if "peer_slam" in message:
+            message = {
+                **message,
+                "peer_slam": {
+                    **message["peer_slam"],
+                    "product_error": (
+                        None if worker_status is None else worker_status.error
+                    ),
+                },
+            }
+        self._authority_heartbeat.update(message, fresh_at=self.authority_fresh_at)
         status = {
             "robot_id": self.robot,
             "mission_id": self.core.mission_id,
@@ -1683,6 +1698,9 @@ class Bridge(Node):
             "solution_results_accepted": self.solution_results_accepted,
             "solution_results_unchanged": self.solution_results_unchanged,
             "solution_results_deferred": self.solution_results_deferred,
+            "solution_results_rejected_inconsistent": (
+                self.core.solution_results_rejected_inconsistent
+            ),
             # The newest accepted result held back by the interval: how far
             # the adopted frame lags the solver, and by which order.
             "deferred_solution": (

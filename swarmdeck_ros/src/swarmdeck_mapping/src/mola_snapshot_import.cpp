@@ -162,7 +162,8 @@ int serve(const swarmdeck_mapping::RuntimeLimits& configured_limits)
              request.at("chunks_dir").get<std::string>(),
              output_path,
              request.value("component_id", ""),
-             request.value("planner_output_path", "")});
+             request.value("planner_output_path", ""),
+             request.value("metric_resolution_m", swarmdeck_mapping::kMinMetricResolution)});
         const auto& version = report.snapshot.graph_version;
         const auto& identity = report.snapshot.identity;
         emit(
@@ -182,6 +183,7 @@ int serve(const swarmdeck_mapping::RuntimeLimits& configured_limits)
              {"geometry_revision", identity.geometry_revision},
              {"submaps", report.submap_count},
              {"points", report.point_count},
+             {"metric_resolution_m", report.snapshot.compaction_resolution_m},
              {"output_size_bytes", report.output_size_bytes},
              {"output_sha256", report.output_sha256},
              {"planner_output_size_bytes", report.planner_output_size_bytes},

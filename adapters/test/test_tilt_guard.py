@@ -1,0 +1,660 @@
+"""The attitude guard: fail the active route when the chassis tips.
+
+diag-nav (2026-09-23): robot_1 pushed into a wall for 30 s at 0.05-0.13 m/s
+while its pitch climbed 0 -> -34.5 degrees and the body moved 1-5 mm per
+0.1 s; robot_0 went over backwards past -31 degrees. These tests cover the
+pure guard, both bridges' 20 Hz watchdog tick, and what each failure form
+does to exploration: the absolute limit is terminal, a rising tilt without
+progress gets the bounded replan recovery.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+import threading
+from types import SimpleNamespace as NS
+
+import pytest
+
+from adapters.exploration import is_physical_no_progress_failure
+from adapters.tilt_guard import (
+    RISING_REASON_PATTERN,
+    AttitudeSample,
+    TiltGuard,
+    bridge_tilt_guard,
+    roll_pitch_of,
+)
+
+
+def quaternion(roll_deg=0.0, pitch_deg=0.0, yaw_deg=0.0):
+    r, p, y = (math.radians(v) / 2.0 for v in (roll_deg, pitch_deg, yaw_deg))
+    return NS(
+        w=math.cos(r) * math.cos(p) * math.cos(y)
+        + math.sin(r) * math.sin(p) * math.sin(y),
+        x=math.sin(r) * math.cos(p) * math.cos(y)
+        - math.cos(r) * math.sin(p) * math.sin(y),
+        y=math.cos(r) * math.sin(p) * math.cos(y)
+        + math.sin(r) * math.cos(p) * math.sin(y),
+        z=math.cos(r) * math.cos(p) * math.sin(y)
+        - math.sin(r) * math.sin(p) * math.cos(y),
+    )
+
+
+def sample(pitch_deg=0.0, x=0.0, roll_deg=0.0):
+    return AttitudeSample(x, 0.0, math.radians(roll_deg), math.radians(pitch_deg))
+
+
+def feed(guard, samples, goal, dt=0.05, start=100.0):
+    """Observe ``samples`` at 20 Hz; return (tick index, reason) of the first verdict."""
+    for tick, attitude in enumerate(samples):
+        reason = guard.observe(start + tick * dt, attitude, goal)
+        if reason is not None:
+            return tick, reason
+    return None, None
+
+
+# ------------------------------------------------------------- pure guard
+
+
+def test_roll_and_pitch_survive_any_heading():
+    for yaw in (0.0, 90.0, -151.0):
+        roll, pitch = roll_pitch_of(quaternion(12.0, -31.0, yaw))
+        assert math.degrees(roll) == pytest.approx(12.0)
+        assert math.degrees(pitch) == pytest.approx(-31.0)
+    combined = sample(pitch_deg=20.0, roll_deg=20.0).tilt
+    assert math.degrees(combined) == pytest.approx(28.0, abs=0.1)
+
+
+def test_pitch_past_the_limit_fails_within_one_tick():
+    """robot_0's nose-up climb, with no horizontal progress."""
+    guard = TiltGuard()
+    goal = object()
+    ramp = [sample(pitch_deg=-0.5 * i, x=1.0) for i in range(49)]  # to -24
+    ramp.append(sample(pitch_deg=-26.0, x=1.0))
+    tick, reason = feed(guard, ramp, goal, dt=1.0)  # slow: no rise within 3 s
+    assert tick == 49, "the first sample past 25 degrees"
+    assert reason == "tilt 26° exceeds the 25° limit (roll 0°, pitch -26°)"
+    assert not is_physical_no_progress_failure(reason), "the limit is terminal"
+    # Fires once per goal, then a new goal starts clean.
+    assert guard.observe(200.0, sample(pitch_deg=-30.0), goal) is None
+    assert guard.observe(200.1, sample(pitch_deg=-30.0), object()) is not None
+
+
+def test_steady_descent_of_a_ramp_with_progress_does_not_fail():
+    guard = TiltGuard()
+    goal = object()
+    level = [sample(0.0, x=0.02 * i) for i in range(20)]
+    onto_ramp = [sample(16.0 * i / 20, x=0.4 + 0.02 * i) for i in range(20)]
+    down = [sample(16.0, x=0.8 + 0.02 * i) for i in range(400)]
+    assert feed(guard, level + onto_ramp + down, goal) == (None, None)
+
+
+def test_rising_tilt_without_progress_fails_as_a_no_progress_failure():
+    """robot_3 rolling up a wall it was turning into: 12 degrees in 2 s."""
+    guard = TiltGuard()
+    samples = [sample(roll_deg=-0.3 * i, x=0.0005 * i) for i in range(60)]
+    tick, reason = feed(guard, samples, object())
+    assert tick is not None and tick < 60
+    assert reason.startswith("tilt rising 10° in ")
+    assert "without progress" in reason
+    assert re.search(RISING_REASON_PATTERN, reason)
+    assert is_physical_no_progress_failure(reason)
+
+
+def test_rising_tilt_with_progress_is_a_ramp_not_a_wall():
+    guard = TiltGuard()
+    samples = [sample(pitch_deg=0.3 * i, x=0.01 * i) for i in range(60)]
+    assert feed(guard, samples, object()) == (None, None)
+
+
+def test_no_goal_or_a_zero_limit_leaves_the_guard_idle():
+    guard = TiltGuard()
+    assert guard.observe(0.0, sample(pitch_deg=80.0), None) is None
+    disabled = TiltGuard(limit_deg=0)
+    assert not disabled.enabled
+    assert disabled.observe(0.0, sample(pitch_deg=80.0), object()) is None
+    assert TiltGuard(limit_deg="nonsense").limit == pytest.approx(math.radians(25))
+
+
+@pytest.mark.parametrize(
+    "configured", [120, 90.5, float("inf"), float("nan"), -5, "steep", True]
+)
+def test_an_unusable_hardware_limit_warns_and_falls_back_to_25(configured, caplog):
+    """The robot YAML path: bridge_tilt_guard builds the guard from cfg."""
+    from adapters.tilt_guard import bridge_tilt_guard
+
+    with caplog.at_level("WARNING", logger="adapters.tilt_guard"):
+        guard = bridge_tilt_guard(NS(cfg={"tilt_limit_deg": configured}))
+    assert guard.enabled
+    assert guard.limit == pytest.approx(math.radians(25))
+    assert "not in [0, 90] degrees; using 25.0" in caplog.text
+    goal = object()
+    assert guard.observe(0.0, sample(pitch_deg=-24.0), goal) is None
+    assert guard.observe(0.1, sample(pitch_deg=-26.0), goal).startswith(
+        "tilt 26° exceeds the 25° limit"
+    )
+
+
+@pytest.mark.parametrize("configured, enabled", [(0, False), (90, True), (35, True)])
+def test_hardware_limits_in_range_are_kept(configured, enabled, caplog):
+    from adapters.tilt_guard import bridge_tilt_guard
+
+    with caplog.at_level("WARNING", logger="adapters.tilt_guard"):
+        guard = bridge_tilt_guard(NS(cfg={"tilt_limit_deg": configured}))
+    assert guard.enabled is enabled
+    assert guard.limit == pytest.approx(math.radians(configured))
+    assert caplog.text == ""
+
+
+# ------------------------------------------------------ simulation bridge
+
+
+@pytest.fixture
+def clock(sim_module, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(sim_module.time, "monotonic", lambda: clock[0])
+    return clock
+
+
+def _sim_route(sim_module, **cfg):
+    from test_route_progress import _plan, _sim_bridge, _submit
+
+    # The route progress watchdog is not under test here.
+    bridge = _sim_bridge(sim_module, route_progress_timeout_s=0, **cfg)
+    generation, handle = _submit(bridge, _plan(frame="r0/odom"))
+    return bridge, generation, handle
+
+
+def _sim_attitude(bridge, pitch_deg=0.0, x=2.5, roll_deg=0.0, yaw_deg=40.0):
+    """One odom -> base_link TF message, as the bridge receives it."""
+    transform = NS(
+        translation=NS(x=x, y=0.0, z=0.2),
+        rotation=quaternion(roll_deg, pitch_deg, yaw_deg),
+    )
+    stamped = NS(
+        header=NS(frame_id=f"{bridge.id}/odom"),
+        child_frame_id=f"{bridge.id}/base_link",
+        transform=transform,
+    )
+    bridge._on_tf(NS(transforms=[stamped]))
+
+
+def _sim_ticks(bridge, clock, attitudes, dt=0.05):
+    from test_route_progress import _sim_tick
+
+    for attitude in attitudes:
+        clock[0] += dt
+        _sim_attitude(bridge, **attitude)
+        _sim_tick(bridge)
+
+
+def test_sim_pitch_ramp_past_the_limit_fails_the_route(sim_module, clock):
+    bridge, generation, handle = _sim_route(sim_module)
+    _sim_ticks(bridge, clock, [{"pitch_deg": -0.5 * i} for i in range(49)], dt=1.0)
+    assert bridge.nav_status == "active"
+    handle.cancel_goal_async.assert_not_called()
+
+    _sim_ticks(bridge, clock, [{"pitch_deg": -26.0}])
+
+    assert bridge.nav_status == "failed"
+    reason = bridge._nav_failure_reason
+    assert reason == "tilt 26° exceeds the 25° limit (roll 0°, pitch -26°)"
+    bridge.t0, bridge.battery = 0.0, None
+    assert bridge.state()["nav_failure_reason"] == reason, "reaches the operator"
+    handle.cancel_goal_async.assert_called_once()
+    assert bridge._goal_generation == generation
+    assert bridge.mode == "recover", "the reverse escape runs as after any failure"
+    # The reported pose keeps its fields; attitude is kept beside it.
+    assert set(bridge._odom_to_base) == {"x", "y", "z", "yaw"}
+
+
+def test_sim_steady_ramp_descent_with_progress_keeps_the_route(sim_module, clock):
+    bridge, _generation, handle = _sim_route(sim_module)
+    descent = [{"pitch_deg": min(16.0, 0.4 * i), "x": 0.01 * i} for i in range(600)]
+    _sim_ticks(bridge, clock, descent)
+    assert bridge.nav_status == "active"
+    handle.cancel_goal_async.assert_not_called()
+
+
+def test_sim_rising_tilt_against_a_wall_fails_as_no_progress(sim_module, clock):
+    bridge, _generation, handle = _sim_route(sim_module)
+    climb = [{"roll_deg": -0.3 * i, "x": 2.5 + 0.0005 * i} for i in range(60)]
+    _sim_ticks(bridge, clock, climb)
+    assert bridge.nav_status == "failed"
+    assert is_physical_no_progress_failure(bridge._nav_failure_reason)
+    handle.cancel_goal_async.assert_called_once()
+
+
+def test_sim_tilt_guard_never_waits_for_a_held_goal_lock(sim_module, clock):
+    """The watchdog runs on the ROS thread; a busy lock skips the tick."""
+    bridge, _generation, handle = _sim_route(sim_module)
+    held, release = threading.Event(), threading.Event()
+
+    def holder():
+        with bridge._goal_lock:
+            held.set()
+            release.wait(5)
+
+    thread = threading.Thread(target=holder)
+    thread.start()
+    try:
+        assert held.wait(5)
+        _sim_attitude(bridge, pitch_deg=-30.0)
+        bridge.note_link_activity()
+        bridge._watchdogs()  # would deadlock the test if it blocked
+        assert bridge.nav_status == "active"
+    finally:
+        release.set()
+        thread.join(5)
+    bridge._watchdogs()
+    assert bridge.nav_status == "failed"
+    handle.cancel_goal_async.assert_called_once()
+
+
+def test_sim_tilt_limit_comes_from_the_session_fleet_config(sim_module):
+    limit = sim_module.sim_tilt_limit_deg
+    assert limit({}, "spot") is None, "absent: TRANSPORT_DEFAULTS applies"
+    assert limit({"tilt_limit_deg": 30}, "bunker") == 30
+    assert limit({"tilt_limit_deg": {"spot": 20}}, "spot") == 20
+    assert limit({"tilt_limit_deg": {"spot": 20}}, "bunker") is None
+
+
+def test_sim_unknown_platform_in_the_tilt_limits_fails_config_loading(sim_module):
+    from unittest.mock import MagicMock
+
+    fleet = {"tilt_limit_deg": {"spoot": 20, "bunker": 30}}
+    with pytest.raises(ValueError) as error:
+        sim_module.build_bridges(
+            MagicMock(), "http://backend", "robot_", ["bunker", "spot"], fleet, {}
+        )
+    message = str(error.value)
+    assert "fleet.tilt_limit_deg" in message and "'spoot'" in message
+    assert "valid platforms: bunker, scout_mini, spot" in message
+
+
+@pytest.mark.parametrize(
+    "limits, where",
+    [
+        (120, "fleet.tilt_limit_deg"),
+        (float("inf"), "fleet.tilt_limit_deg"),
+        (float("nan"), "fleet.tilt_limit_deg"),
+        ({"spot": 91}, "fleet.tilt_limit_deg.spot"),
+        ({"bunker": -5}, "fleet.tilt_limit_deg.bunker"),
+        ({"scout_mini": "steep"}, "fleet.tilt_limit_deg.scout_mini"),
+        ({"spot": True}, "fleet.tilt_limit_deg.spot"),
+    ],
+)
+def test_sim_tilt_limit_outside_0_to_90_fails_config_loading(sim_module, limits, where):
+    from unittest.mock import MagicMock
+
+    with pytest.raises(ValueError, match=r"use degrees in \[0, 90\]") as error:
+        sim_module.build_bridges(
+            MagicMock(),
+            "http://backend",
+            "robot_",
+            ["bunker"],  # a bad value for a platform not in the fleet fails too
+            {"tilt_limit_deg": limits},
+            {},
+        )
+    assert str(error.value).startswith(f"{where}: ")
+
+
+def test_sim_tilt_limit_zero_disables_and_ninety_is_accepted(sim_module):
+    from unittest.mock import MagicMock
+
+    fleet = {"tilt_limit_deg": {"bunker": 0, "spot": 90}}
+    bunker, spot = sim_module.build_bridges(
+        MagicMock(), "http://backend", "robot_", ["bunker", "spot"], fleet, {}
+    )
+    assert bunker.cfg["tilt_limit_deg"] == 0.0
+    assert not bridge_tilt_guard(bunker).enabled
+    assert spot.cfg["tilt_limit_deg"] == 90.0
+
+
+def test_sim_platform_override_reaches_its_bridge_only(sim_module, clock):
+    """Config -> build_bridges -> RobotBridge -> guard, for two platforms."""
+    from unittest.mock import MagicMock
+
+    from test_route_progress import _plan, _submit
+
+    fleet = {"tilt_limit_deg": {"spot": 20}}
+    bunker, spot = sim_module.build_bridges(
+        MagicMock(), "http://backend", "robot_", ["bunker", "spot"], fleet, {}
+    )
+    assert (bunker.platform, spot.platform) == ("bunker", "spot")
+    assert bunker.cfg["tilt_limit_deg"] == 25.0
+    assert spot.cfg["tilt_limit_deg"] == 20
+    for bridge in (bunker, spot):
+        bridge.cfg["route_progress_timeout_s"] = 0
+        bridge.path_client.server_is_ready.return_value = True
+        _submit(bridge, _plan(frame=f"{bridge.id}/odom"))
+        _sim_ticks(bridge, clock, [{"pitch_deg": -22.0}])
+    assert bunker.nav_status == "active"
+    assert spot.nav_status == "failed"
+    assert spot._nav_failure_reason.startswith("tilt 22° exceeds the 20° limit")
+
+
+# ------------------------------------------------ what exploration does next
+
+
+def _exploring(sim_module):
+    """A simulated robot executing its first exploration route."""
+    from concurrent.futures import Future
+    from unittest.mock import MagicMock, patch
+
+    from adapters.test.test_exploration import path as planner_msg, rig
+    from test_route_progress import _ImmediateFuture, _accepted_handle, _sim_bridge
+
+    bridge = _sim_bridge(sim_module, route_progress_timeout_s=0)
+    bridge.node.get_clock().now().nanoseconds = 1_000_000_000
+    _mock_bridge, explorer = rig()
+    explorer.bridge = bridge
+    explorer.frame = "r0/navigation_frame"
+    bridge.exploration = explorer
+    explorer.replan_client.call_async.return_value = Future()
+
+    def execute(stamp, handle):
+        bridge.path_client.send_goal_async.return_value = _ImmediateFuture(handle)
+        with patch("adapters.exploration.follow_path_goal", return_value=MagicMock()):
+            explorer.on_path(
+                planner_msg(
+                    frame="r0/navigation_frame",
+                    stamp=stamp,
+                    points=[(2.5 + 0.5 * i, 0.0, 0.0) for i in range(11)],
+                )
+            )
+        assert bridge._goal_handle is handle and bridge.nav_status == "active"
+
+    explorer.start()
+    explorer.pending.set_result(NS(success=True, message=""))
+    execute(2, _accepted_handle())
+    assert explorer.status == "exploring"
+    return bridge, explorer, execute, _accepted_handle
+
+
+def test_exploration_stops_when_the_tilt_limit_is_exceeded(sim_module, clock):
+    bridge, explorer, _execute, _handle = _exploring(sim_module)
+    _sim_ticks(bridge, clock, [{"pitch_deg": -26.0}])
+    assert bridge.nav_status == "failed"
+    explorer.last_link = clock[0]
+    explorer.tick()
+    assert not explorer.active
+    assert explorer.status == "blocked"
+    explorer.replan_client.call_async.assert_not_called()
+
+
+def test_exploration_replans_after_a_rising_tilt_then_stops_past_the_limit(
+    sim_module, clock
+):
+    bridge, explorer, execute, new_handle = _exploring(sim_module)
+    climb = [{"roll_deg": -0.3 * i, "x": 2.5 + 0.0005 * i} for i in range(60)]
+    _sim_ticks(bridge, clock, climb)
+    assert bridge._nav_failure_reason.startswith("tilt rising")
+    explorer.last_link = clock[0]
+    explorer.tick()
+    assert explorer.active and explorer.status == "waiting"
+    assert explorer.controller_replan_attempts == 1
+    explorer.replan_client.call_async.assert_called_once()
+
+    # The replacement route starts while the robot is still over the limit.
+    explorer.replan_client.call_async.return_value.set_result(
+        NS(success=True, message="")
+    )
+    execute(3, new_handle())
+    _sim_ticks(bridge, clock, [{"roll_deg": -27.0, "x": 2.53}])
+    assert bridge._nav_failure_reason.startswith("tilt 27° exceeds the 25° limit")
+    explorer.last_link = clock[0]
+    explorer.tick()
+    assert not explorer.active and explorer.status == "blocked"
+
+
+# -------------------------------------------------------- hardware bridge
+
+from test_adapter_ros2 import (  # noqa: E402
+    _route_bridge,
+    _route_plan,
+    _submit_route,
+    mod,  # noqa: F401 - the module-scoped adapter_ros2 fixture
+)
+
+
+def _hw_attitude(bridge, pitch_deg, x=2.5):
+    bridge.tf_buffer.lookup_transform.return_value = NS(
+        transform=NS(
+            translation=NS(x=x, y=0.0, z=0.3),
+            rotation=quaternion(0.0, pitch_deg, -151.0),
+        )
+    )
+
+
+def test_hardware_pitch_past_the_limit_fails_the_route(mod):
+    bridge = _route_bridge(mod)
+    generation, handle = _submit_route(bridge, _route_plan())
+    _hw_attitude(bridge, -20.0)
+    bridge._watchdogs()
+    assert bridge.nav_status == "active"
+
+    _hw_attitude(bridge, -26.0)
+    bridge._watchdogs()
+
+    assert bridge.nav_status == "failed"
+    assert bridge._nav_failure_reason == (
+        "tilt 26° exceeds the 25° limit (roll 0°, pitch -26°)"
+    )
+    assert bridge._goal_generation == generation
+    handle.cancel_goal_async.assert_called_once()
+    zero = bridge.pub_cmd.publish.call_args.args[0]
+    assert (zero.linear.x, zero.angular.z) == (0.0, 0.0)
+    frames = [c.args[:2] for c in bridge.tf_buffer.lookup_transform.call_args_list]
+    assert (bridge.navigation_frame, bridge.base_frame) in frames
+
+
+def test_hardware_without_a_transform_gathers_no_evidence(mod):
+    bridge = _route_bridge(mod)
+    _generation, handle = _submit_route(bridge, _route_plan())
+    bridge.tf_buffer.lookup_transform.side_effect = RuntimeError("no transform")
+    for _ in range(20):
+        bridge._watchdogs()
+    assert bridge.nav_status == "active"
+    handle.cancel_goal_async.assert_not_called()
+
+
+def test_hardware_tilt_limit_comes_from_the_robot_config(mod):
+    bridge = _route_bridge(mod)
+    bridge.cfg["tilt_limit_deg"] = 35.0
+    _submit_route(bridge, _route_plan())
+    _hw_attitude(bridge, -30.0)
+    bridge._watchdogs()
+    assert bridge.nav_status == "active"
+    _hw_attitude(bridge, -36.0)
+    bridge._watchdogs()
+    assert bridge._nav_failure_reason.startswith("tilt 36° exceeds the 35° limit")
+
+
+# ------------------------------------------------------- ROS 1 hardware bridge
+
+from test_adapter_ros1 import _bridge as _ros1_bridge  # noqa: E402
+from test_adapter_ros1 import mod as ros1  # noqa: E402,F401 - module fixture
+
+
+def _ros1_route(ros1, topics=None, actions=None):
+    cfg = {"topics": topics or {}, "actions": actions or {}}
+    bridge = _ros1_bridge(ros1, cfg)
+    bridge._pending_drive = None
+    bridge.navigate_to({"x": 5.0, "y": 0.0})
+    assert bridge.nav_status == "active"
+    return bridge
+
+
+def _ros1_attitude(bridge, pitch_deg=0.0, x=2.5, roll_deg=0.0):
+    bridge.tf_buffer.lookup_transform.return_value = NS(
+        transform=NS(
+            translation=NS(x=x, y=0.0, z=0.3),
+            rotation=quaternion(roll_deg, pitch_deg, 75.0),
+        )
+    )
+
+
+def _ros1_ticks(bridge, clock, attitudes, dt=0.05):
+    for attitude in attitudes:
+        clock[0] += dt
+        bridge._last_link_at = clock[0]
+        _ros1_attitude(bridge, **attitude)
+        bridge._watchdogs()
+
+
+@pytest.fixture
+def wall_clock(monkeypatch):
+    import time as time_module
+
+    clock = [1000.0]
+    monkeypatch.setattr(time_module, "monotonic", lambda: clock[0])
+    return clock
+
+
+def test_ros1_move_base_goal_past_the_limit_is_stopped(ros1, wall_clock):
+    bridge = _ros1_route(ros1, actions={"navigate_to_pose": "move_base"})
+    generation = bridge._goal_generation
+    _ros1_ticks(bridge, wall_clock, [{"pitch_deg": -20.0}])
+    assert bridge.nav_status == "active"
+
+    _ros1_ticks(bridge, wall_clock, [{"pitch_deg": -26.0}])
+
+    reason = "tilt 26° exceeds the 25° limit (roll 0°, pitch -26°)"
+    assert bridge.nav_status == "failed" and bridge.mode == "idle"
+    assert bridge._nav_failure_reason == reason
+    assert not is_physical_no_progress_failure(reason)
+    bridge.nav_client.cancel_goal.assert_called_once()
+    zero = bridge.pub_cmd.publish.call_args.args[0]
+    assert zero is ros1.Twist.return_value
+    assert bridge._goal_generation == generation
+    # Latest transform only: no timeout argument, so no wait on the timer.
+    assert bridge.tf_buffer.lookup_transform.call_args.args[:2] == (
+        bridge.navigation_frame,
+        bridge.base_frame,
+    )
+    assert len(bridge.tf_buffer.lookup_transform.call_args.args) == 3
+
+    # move_base's late PREEMPTED result keeps the failure and its reason.
+    bridge._on_goal_done(status=2, generation=generation)
+    assert bridge.nav_status == "failed"
+    assert bridge._nav_failure_reason == reason
+    bridge.t0, bridge.battery = 0.0, None
+    bridge.map_pose = lambda: {"x": 2.5, "y": 0.0, "yaw": 0.0}
+    assert bridge.state()["nav_failure_reason"] == reason
+
+    # The next goal starts clean.
+    bridge.navigate_to({"x": 6.0, "y": 0.0})
+    assert bridge._nav_failure_reason is None
+    _ros1_ticks(bridge, wall_clock, [{"pitch_deg": -5.0}])
+    assert bridge.nav_status == "active"
+
+
+def test_ros1_topic_goal_rising_tilt_is_a_no_progress_failure(ros1, wall_clock):
+    bridge = _ros1_route(
+        ros1, topics={"nav_goal": "move_base_simple/goal", "nav_stop": "stop"}
+    )
+    climb = [{"roll_deg": -0.3 * i, "x": 2.5 + 0.0005 * i} for i in range(60)]
+    _ros1_ticks(bridge, wall_clock, climb)
+    assert bridge.nav_status == "failed"
+    assert bridge._nav_failure_reason.startswith("tilt rising")
+    assert is_physical_no_progress_failure(bridge._nav_failure_reason)
+    ros1.Int8.assert_any_call(data=1)
+    assert bridge.goal is None
+
+
+def test_ros1_falls_back_to_odometry_attitude(ros1, wall_clock):
+    bridge = _ros1_route(ros1, topics={"nav_goal": "move_base_simple/goal"})
+    bridge.tf_buffer.lookup_transform.side_effect = RuntimeError("no transform")
+    orientation = quaternion(0.0, 30.0, 10.0)
+    bridge._on_odom(
+        NS(
+            header=NS(frame_id="odom"),
+            pose=NS(pose=NS(position=NS(x=1.0, y=0.0, z=0.0), orientation=orientation)),
+        )
+    )
+    assert set(bridge._odom_pose) == {"x", "y", "z", "yaw"}
+    bridge._watchdogs()
+    assert bridge._nav_failure_reason.startswith("tilt 30° exceeds the 25° limit")
+
+
+def test_ros1_idle_robot_is_not_supervised(ros1, wall_clock):
+    bridge = _ros1_bridge(ros1)
+    bridge._pending_drive = None
+    _ros1_ticks(bridge, wall_clock, [{"pitch_deg": -80.0}])
+    assert bridge.nav_status == "idle"
+    assert getattr(bridge, "_nav_failure_reason", None) is None
+
+
+def test_ros1_goal_replaced_while_sampling_is_not_failed(ros1, wall_clock):
+    """Evidence gathered for goal 1 must not fail goal 2 (no goal lock)."""
+    bridge = _ros1_route(ros1, topics={"nav_goal": "move_base_simple/goal"})
+    assert bridge._goal_generation == 1
+    _ros1_attitude(bridge, pitch_deg=-30.0)
+    sample = bridge._attitude_sample
+
+    def sample_while_the_operator_sends_a_new_goal():
+        attitude = sample()
+        bridge.navigate_to({"x": 8.0, "y": 1.0})  # generation 1 -> 2
+        return attitude
+
+    bridge._attitude_sample = sample_while_the_operator_sends_a_new_goal
+    bridge._last_link_at = wall_clock[0]
+    bridge._watchdogs()
+
+    assert bridge._goal_generation == 2
+    assert bridge.nav_status == "active", "the replacement goal keeps running"
+    assert bridge.goal == {"x": 8.0, "y": 1.0}
+    assert bridge._nav_failure_reason is None
+
+    # The rejected failure un-latched the guard: the next tick judges goal 2,
+    # which is still past the limit.
+    bridge._attitude_sample = sample
+    bridge._watchdogs()
+    assert bridge.nav_status == "failed"
+    assert bridge._nav_failure_reason.startswith("tilt 30° exceeds the 25° limit")
+
+
+def test_ros1_goal_replaced_before_it_is_named_is_judged_as_itself(ros1, wall_clock):
+    """The replacement lands between the tick start and the goal read.
+
+    The supervised token is the generation, so the goal the tilt is judged
+    for and the goal that fails are the same one (review r2: generation 1 was
+    captured, goal 2 was latched, the failure of 1 was rejected, and goal 2
+    was never checked again).
+    """
+    bridge = _ros1_route(ros1, topics={"nav_goal": "move_base_simple/goal"})
+    _ros1_attitude(bridge, pitch_deg=-30.0)
+    name_goal = bridge._tilt_guard_goal
+
+    def replaced_just_before_the_read():
+        if bridge._goal_generation == 1:
+            bridge.navigate_to({"x": 8.0, "y": 1.0})  # generation 1 -> 2
+        return name_goal()
+
+    bridge._tilt_guard_goal = replaced_just_before_the_read
+    bridge._last_link_at = wall_clock[0]
+    bridge._watchdogs()
+
+    assert bridge._goal_generation == 2
+    assert bridge.nav_status == "failed", "goal 2 is past the limit too"
+    assert bridge._nav_failure_reason.startswith("tilt 30° exceeds the 25° limit")
+
+
+def test_a_rejected_failure_unlatches_the_guard():
+    from adapters.tilt_guard import tilt_guard_tick
+
+    attempts = []
+    bridge = NS(
+        cfg={},
+        nav_status="active",
+        _goal_handle=object(),
+        _goal_generation=7,
+        _attitude_sample=lambda: sample(pitch_deg=-30.0),
+        _fail_route_progress=lambda generation, reason: attempts.append(generation)
+        or len(attempts) > 1,
+    )
+    assert tilt_guard_tick(bridge, now=0.0) is False, "first failure rejected"
+    assert tilt_guard_tick(bridge, now=0.05) is True, "re-evaluated, not latched"
+    assert attempts == [7, 7]

@@ -67,6 +67,7 @@ docker run --rm -v "$PWD/deploy/cslam/tests:/tests:ro" \
     bash /tests/run_pose_graph_test.sh
     cmake -S /tests/native -B /tmp/native-tests
     cmake --build /tmp/native-tests -j2
+    /tmp/native-tests/pose_graph_inliers
     /tmp/native-tests/pose_graph_rounds
     /tmp/native-tests/pose_graph_rounds residual
     python3 -m pytest -q -p no:cacheprovider /tests/test_*.py

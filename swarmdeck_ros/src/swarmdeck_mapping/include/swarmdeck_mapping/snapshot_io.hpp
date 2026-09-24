@@ -56,12 +56,16 @@ ParsedComponentSnapshot parseComponentSnapshot(
     std::size_t max_chunks = kMaxChunksPerMap,
     std::size_t max_points = kMaxPointsPerMap,
     const std::string& component_id = {});
-/** Load checked chunk payloads and compact overlapping history to max_points. */
+// At most six metric-only coarsening steps; planner evidence never uses these.
+inline constexpr double kMinMetricResolution = 0.05;
+inline constexpr double kMaxMetricResolution = 3.2;
+/** Compact to max_points; resolution_m is a monotonic in/out metric resolution. */
 std::vector<SubmapInput> loadGeometry(
     const ParsedComponentSnapshot& snapshot,
     const std::filesystem::path& chunks_dir,
     std::size_t max_points = kMaxPointsPerMap,
-    const NativeGeometrySnapshot* prior = nullptr);
+    const NativeGeometrySnapshot* prior = nullptr,
+    double* resolution_m = nullptr);
 SubmapInput loadRawSubmap(
     const ParsedSubmap& submap, const std::filesystem::path& chunks_dir,
     std::size_t max_points = kMaxPointsPerMap);

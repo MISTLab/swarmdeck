@@ -36,8 +36,13 @@ controller_server:
       linear_granularity: 0.05
       angular_granularity: 0.025
       transform_tolerance: 0.2
-      critics: [RotateToGoal, Oscillation, BaseObstacle, GoalAlign, PathAlign, PathDist, GoalDist, PreferForward]
-      BaseObstacle.scale: 0.02
+      # ObstacleFootprint, not BaseObstacle: BaseObstacle checks only the cost
+      # under the robot centre, so DWB kept pushing a Bunker nose or a Spot
+      # flank into a wall for 20-30 s and ARGoS let the chassis climb it. This
+      # critic rejects any trajectory whose footprint border touches lethal
+      # space, so DWB stops short and the controller aborts instead.
+      critics: [RotateToGoal, Oscillation, ObstacleFootprint, GoalAlign, PathAlign, PathDist, GoalDist, PreferForward]
+      ObstacleFootprint.scale: 0.02
       PathAlign.scale: 32.0
       PathAlign.forward_point_distance: 0.1
       GoalAlign.scale: 24.0
