@@ -183,28 +183,36 @@ def merge_tiles(a: TileCounts | None, b: TileCounts, sign: int = 1):
 
 
 class Aggregate:
-    """The sum of contributions, per tile, with the tiles changed since read."""
+    """The sum of contributions, per tile, with the tiles changed since read.
+
+    ``entries`` counts the (cell, height bin) and ray-cell entries it holds:
+    what its memory is proportional to, whatever the raw points behind it.
+    """
 
     def __init__(self):
         self.tiles: dict = {}
         self.dirty: set = set()
-
-    @property
-    def entries(self) -> int:
-        return sum(len(tile.keys) for tile in self.tiles.values())
+        self.entries = 0
 
     def add(self, item: Contribution, sign: int = 1) -> None:
         for key, counts in item.tiles.items():
-            merged = merge_tiles(self.tiles.get(key), counts, sign)
+            previous = self.tiles.get(key)
+            merged = merge_tiles(previous, counts, sign)
+            self.entries -= _size(previous)
             if merged is None:
                 self.tiles.pop(key, None)
             else:
                 self.tiles[key] = merged
+                self.entries += _size(merged)
             self.dirty.add(key)
 
     def take_dirty(self) -> set:
         dirty, self.dirty = self.dirty, set()
         return dirty
+
+
+def _size(tile: TileCounts | None) -> int:
+    return 0 if tile is None else len(tile.keys) + len(tile.rays)
 
 
 def sum_tiles(parts) -> TileCounts | None:
@@ -252,77 +260,59 @@ def classify(tile: TileCounts | None) -> np.ndarray:
 
 
 class ScopeGrid:
-    """A scope's persistent occupancy grid, written one classified tile at a time."""
+    """A scope's classified tiles, kept sparse, published within ``MAX_CELLS``.
+
+    Only tiles with known cells are held, so memory follows the mapped area,
+    not its bounding rectangle: two small maps 20 km apart hold two tiles.
+    ``snapshot`` sizes the published grid first and max-pools each tile into
+    it (occupied over free over unknown), so it never allocates more than
+    ``MAX_CELLS`` cells either.
+    """
 
     MARGIN_CELLS = int(round(DEFAULT_MARGIN_M / DEFAULT_CELL_M))
 
     def __init__(self):
-        self.blocks: set = set()  # tiles holding known cells
-        self.grid = np.zeros((0, 0), dtype=np.int8)
-        self.row0 = self.col0 = 0  # tile coordinates of grid[0, 0]
-
-    def _ensure(self, row: int, col: int) -> None:
-        rows, cols = (size // TILE for size in self.grid.shape)
-        inside_rows = self.row0 <= row < self.row0 + rows
-        if rows and inside_rows and self.col0 <= col < self.col0 + cols:
-            return
-        if not rows:
-            low_r, high_r, low_c, high_c = row, row + 1, col, col + 1
-        else:
-            low_r, high_r = min(row, self.row0), max(row + 1, self.row0 + rows)
-            low_c, high_c = min(col, self.col0), max(col + 1, self.col0 + cols)
-            # Grow a side by half again when it grows, amortising the copies.
-            low_r -= rows // 2 if low_r < self.row0 else 0
-            high_r += rows // 2 if high_r > self.row0 + rows else 0
-            low_c -= cols // 2 if low_c < self.col0 else 0
-            high_c += cols // 2 if high_c > self.col0 + cols else 0
-        grid = np.full(
-            ((high_r - low_r) * TILE, (high_c - low_c) * TILE), UNKNOWN, np.int8
-        )
-        if rows:
-            r, c = (self.row0 - low_r) * TILE, (self.col0 - low_c) * TILE
-            grid[r : r + rows * TILE, c : c + cols * TILE] = self.grid
-        self.grid, self.row0, self.col0 = grid, low_r, low_c
+        self.blocks: dict = {}  # (tile_row, tile_col) -> 64 x 64 int8
 
     def write(self, tile: tuple[int, int], block: np.ndarray) -> None:
-        row, col = tile
-        known = bool((block != UNKNOWN).any())
-        if not known and tile not in self.blocks:
-            return
-        self._ensure(row, col)
-        r, c = (row - self.row0) * TILE, (col - self.col0) * TILE
-        self.grid[r : r + TILE, c : c + TILE] = block
-        if known:
-            self.blocks.add(tile)
+        if (block != UNKNOWN).any():
+            self.blocks[tile] = block
         else:
-            self.blocks.discard(tile)
+            self.blocks.pop(tile, None)
 
     def snapshot(self):
-        """``(GridMeta, cells)``: the known tiles plus a 1 m margin, copied.
-
-        Past ``MAX_CELLS`` the grid is max-pooled 2 x 2 (occupied over free
-        over unknown), doubling the resolution, as the old raster coarsened.
-        """
+        """``(GridMeta, cells, coarsened)``: the known tiles plus a 1 m margin."""
         from ..mapsvc.grid_meta import GridMeta
 
         if not self.blocks:
             raise ValueError("no finite points to rasterize")
         rows = [row for row, _ in self.blocks]
         cols = [col for _, col in self.blocks]
-        r0, r1 = (min(rows) - self.row0) * TILE, (max(rows) + 1 - self.row0) * TILE
-        c0, c1 = (min(cols) - self.col0) * TILE, (max(cols) + 1 - self.col0) * TILE
         m = self.MARGIN_CELLS
-        cells = np.pad(self.grid[r0:r1, c0:c1], m, constant_values=UNKNOWN)
-        resolution = DEFAULT_CELL_M
-        origin_x = (min(cols) * TILE - m) * DEFAULT_CELL_M
-        origin_y = (min(rows) * TILE - m) * DEFAULT_CELL_M
-        coarsened = 0
-        while cells.size > MAX_CELLS:
-            h, w = cells.shape
-            cells = np.pad(cells, ((0, h % 2), (0, w % 2)), constant_values=UNKNOWN)
-            cells = cells.reshape(cells.shape[0] // 2, 2, cells.shape[1] // 2, 2)
-            cells = cells.max(axis=(1, 3))
-            resolution *= 2.0
-            coarsened += 1
-        meta = GridMeta(resolution, cells.shape[1], cells.shape[0], origin_x, origin_y)
-        return meta, np.ascontiguousarray(cells), coarsened
+        low_row, low_col = min(rows) * TILE - m, min(cols) * TILE - m
+        height = (max(rows) + 1) * TILE + m - low_row
+        width = (max(cols) + 1) * TILE + m - low_col
+        factor, coarsened = 1, 0
+        while -(-height // factor) * -(-width // factor) > MAX_CELLS:
+            factor, coarsened = factor * 2, coarsened + 1
+        cells = np.full(
+            (-(-height // factor), -(-width // factor)), UNKNOWN, dtype=np.int8
+        )
+        for (row, col), block in self.blocks.items():
+            top, left = row * TILE - low_row, col * TILE - low_col
+            if factor == 1:
+                cells[top : top + TILE, left : left + TILE] = block
+                continue
+            # Max-pool the tile's cells into the coarse cells they fall in.
+            r = (top + np.arange(TILE)) // factor
+            c = (left + np.arange(TILE)) // factor
+            np.maximum.at(cells, (r[:, None], c[None, :]), block)
+        resolution = DEFAULT_CELL_M * factor
+        meta = GridMeta(
+            resolution,
+            cells.shape[1],
+            cells.shape[0],
+            low_col * DEFAULT_CELL_M,
+            low_row * DEFAULT_CELL_M,
+        )
+        return meta, cells, coarsened

@@ -41,6 +41,7 @@ _OPTIMIZED_PROCESS_NONCE = secrets.token_hex(8)
 _optimized_publication_counter = 0
 _optimized_publication: dict[str, int] = {}
 _raster_generation = 0
+_raster_corrections: dict[str, dict[str, Any]] = {}
 _robot_epoch_locks: dict[str, asyncio.Lock] = {}
 _OPTIMIZED_PNG_CACHE_MAX_ENTRIES = 16
 _OPTIMIZED_PNG_CACHE_MAX_BYTES = 16 * 1024 * 1024
@@ -166,6 +167,7 @@ def retire_server_scopes(keep: str | Iterable[str] | None = None) -> list[str]:
         )
         for scope in dead:
             _optimized.pop(scope, None)
+            _raster_corrections.pop(scope, None)
             _server_scopes.discard(scope)
             _optimized_seq.pop(scope, None)
             _optimized_publication.pop(scope, None)
@@ -396,10 +398,27 @@ async def get_optimized_index() -> dict[str, Any]:
                 "height": meta.height,
                 "origin": {"x": meta.origin_x, "y": meta.origin_y},
                 "seq": _optimized_seq.get(scope, 0),
+                **_raster_corrections.get(scope, {}),
             }
             for scope, (meta, _cells, robots, _transforms) in sorted(_optimized.items())
         ]
     return {"type": "optimized_maps", "maps": items}
+
+
+def set_raster_corrections(
+    scope: str, stale_slots: int, oldest_stale_s: float | None
+) -> None:
+    """A server raster's pending corrections, listed with its index entry.
+
+    A stale submap can be drawn arbitrarily far off until its correction
+    completes (design 2.7), so the index says how many and for how long, on
+    every raster tick, whether or not a new PNG was published.
+    """
+    with _optimized_lock:
+        _raster_corrections[scope] = {
+            "stale_slots": stale_slots,
+            "oldest_stale_s": oldest_stale_s,
+        }
 
 
 def _etag_for_optimized_map(scope: str, publication: int) -> str:
@@ -502,6 +521,7 @@ def reset_optimized_maps() -> None:
     reset_all()
     with _optimized_lock:
         _optimized.clear()
+        _raster_corrections.clear()
         _server_scopes.clear()
         _optimized_seq.clear()
         _optimized_publication.clear()

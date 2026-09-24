@@ -18,6 +18,7 @@ import hashlib
 import itertools
 import os
 from collections import OrderedDict
+from dataclasses import dataclass
 from threading import Lock
 from typing import Any, Callable, Mapping
 from weakref import WeakKeyDictionary
@@ -226,6 +227,29 @@ def _placements_key(placements: Mapping[str, Mapping[str, Any]]) -> tuple:
     )
 
 
+@dataclass(frozen=True)
+class SlotChange:
+    """One slot's change, as the stream held it when it was read."""
+
+    slot: int
+    kind: str  # removed, geometry or pose
+    value: Mapping[str, Any]
+    T: Any  # the published T_component_submap
+    radius: float
+    placement: int
+
+
+@dataclass(frozen=True)
+class StreamDelta:
+    """``read_changes``: a stream's changes up to ``head``, immutable."""
+
+    epoch: str
+    head: int
+    reset: bool
+    slots: list
+    placements: dict  # index -> placement value, or None when removed
+
+
 class _Stream:
     def __init__(self):
         self.lock = Lock()
@@ -344,6 +368,61 @@ class ReplicaIndex:
             stream.log.update(state.header, state.placements, state.records)
             stream.source_key = source_key
             return stream
+
+    def read_changes(
+        self,
+        session_id: str,
+        component_id: str,
+        *,
+        robot_id: str | None = None,
+        placements: Mapping[str, Mapping[str, Any]] | None = None,
+        since: tuple[str, int] | None = None,
+    ) -> "StreamDelta":
+        """What changed in one stream after ``since = (epoch, seq)``, captured.
+
+        For readers that follow a stream without pages (the raster). The
+        result is taken under the stream's lock and holds only immutable
+        values, so a concurrent refresh cannot change what the reader
+        acknowledges: it advances to ``head`` and no further. A ``since``
+        from another epoch (or none) gets every alive slot and placement.
+        """
+        stream = self.refresh_stream(
+            session_id, component_id, robot_id=robot_id, placements=placements
+        )
+        with stream.lock:
+            log = stream.log
+            reset = since is None or since[0] != log.epoch
+            base = 0 if reset else since[1]
+            placements_out = {}
+            for index, placement in log.placements.items():
+                if reset and placement.removed is not None:
+                    continue
+                if reset or max(placement.seq, placement.removed or 0) > base:
+                    placements_out[index] = (
+                        None if placement.removed is not None else placement.value
+                    )
+            slots = []
+            if reset:
+                changes = (
+                    (slot, "geometry")
+                    for slot, record in log.records.items()
+                    if record.removed is None
+                )
+            else:
+                changes = log.slot_changes(base)
+            for slot, kind in changes:
+                record = log.records[slot]
+                slots.append(
+                    SlotChange(
+                        slot,
+                        kind,
+                        record.value,
+                        record.pub,
+                        record.radius,
+                        record.placement,
+                    )
+                )
+            return StreamDelta(log.epoch, log.head, reset, slots, placements_out)
 
     def stream_page(
         self,

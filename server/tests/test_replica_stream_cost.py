@@ -19,7 +19,12 @@ import numpy as np
 import pytest
 
 from autonomy.replication import ReplicaClient
-from swarmdeck_server.api import replica_index, replica_owner, replica_views
+from swarmdeck_server.api import (
+    deployment_raster,
+    replica_index,
+    replica_owner,
+    replica_views,
+)
 from tests.test_deployment_raster import RasterRobot, placements, submap_points
 
 
@@ -53,7 +58,9 @@ def measure(size, tmp_path, monkeypatch):
             robot.move(seq, 0.0)
         robot.publish()
     fleet["now"][0] = 1.0
-    refresher.refresh(session, placements(session))
+    refresher.refresh(
+        session, placements(session), deployment_raster.component_frames(session)
+    )
     index = replica_index.index_for(store)
     placed = replica_views.deployment_placements(session)
     component = replica_views.deployment_component_id(session)
@@ -87,7 +94,9 @@ def measure(size, tmp_path, monkeypatch):
     body = json.loads(page.body)
     log = index._streams[(session, component, None)].log
     fleet["now"][0] = 2.0
-    report = refresher.refresh(session, placements(session))
+    report = refresher.refresh(
+        session, placements(session), deployment_raster.component_frames(session)
+    )
     counted = {
         "stored bodies decoded": store.stats["stored_bodies_decoded"]
         - before["stored_bodies_decoded"],

@@ -48,7 +48,7 @@ from . import map_routes
 from . import raster_tiles
 from . import replica_views
 from .replica_index import index_for
-from .replica_stream import displacement_bound, matrix
+from .replica_stream import displacement_bound
 
 log = logging.getLogger(__name__)
 
@@ -163,36 +163,65 @@ PIN_HOLDER = "deployment-raster"
 class _MissingChunk(Exception):
     """A chunk a contribution was built from can no longer be read."""
 
+    def __init__(self, placement: int):
+        super().__init__(placement)
+        self.placement = placement
+
 
 @dataclass
 class _Slot:
     """What the raster added for one submap: enough to subtract it again."""
 
     value: Mapping[str, Any]
-    built_T: Any  # T_component_submap it was rasterised with
+    built_T: Any  # the T_component_submap it was rasterised with
+    latest_T: Any  # the stream's published T, which a correction applies
     radius: float
     digests: tuple  # the chunks it read; they stay pinned until subtracted
-    declared: int
+    placement: int
     stale_since: float | None = None
 
 
-class _RobotRaster:
-    """One robot's own submaps in its live component, as tiled aggregates.
+class _StreamRaster:
+    """One replica stream followed, with its own cursor, into additive tiles.
 
-    ``local`` is in the component frame (``robot:<id>`` and a verified
-    merge); ``world`` is placed by ``T_world_component`` (the deployment
-    composite) and exists only while the robot is a composite member.
+    A robot's owner stream (``robot:<id>``) and a verified merge's group
+    stream are drawn in their component frame; the deployment composite
+    stream is placed in the world, one aggregate per placement, so moving
+    one member's placement rebuilds that member only. The fleet scopes read
+    the same streams the 3D view does, so 2D and 3D hold the same submaps.
     """
 
-    def __init__(self, robot_id: str, component_id: str, epoch: str):
-        self.robot_id, self.component_id, self.epoch = robot_id, component_id, epoch
+    def __init__(self, key: tuple, epoch: str, world: bool):
+        self.key, self.epoch, self.world = key, epoch, world
         self.cursor = 0
         self.slots: dict[int, _Slot] = {}
-        self.local = raster_tiles.Aggregate()
-        self.world: raster_tiles.Aggregate | None = None
-        self.world_T = None
-        self.declared = 0
-        self.last_correction = -math.inf
+        self.aggregates: dict[int, raster_tiles.Aggregate] = {}
+        self.placements: dict[int, Mapping[str, Any]] = {}  # as built
+        self.last_correction: dict[int, float] = {}
+        self.dropped: set = set()  # tiles of dropped aggregates, not yet read
+
+    def part(self, placement: int) -> int:
+        return placement if self.world else 0
+
+    def transform(self, placement: int, T):
+        if not self.world:
+            return T
+        return _compose(self.placements[placement]["T_world_component"], T)
+
+    def aggregate(self, placement: int) -> raster_tiles.Aggregate:
+        return self.aggregates.setdefault(
+            self.part(placement), raster_tiles.Aggregate()
+        )
+
+    @property
+    def entries(self) -> int:
+        return sum(aggregate.entries for aggregate in self.aggregates.values())
+
+    def take_dirty(self) -> set:
+        tiles, self.dropped = self.dropped, set()
+        for aggregate in self.aggregates.values():
+            tiles |= aggregate.take_dirty()
+        return tiles
 
     def stale(self, now: float) -> tuple[int, float | None]:
         ages = [now - s.stale_since for s in self.slots.values() if s.stale_since]
@@ -200,15 +229,16 @@ class _RobotRaster:
 
 
 class DeploymentRasterRefresher:
-    """Per-robot tiled aggregates; a change costs the submaps and tiles it touches.
+    """Tiled aggregates per followed stream; a change costs what it touches.
 
-    Each robot's own submaps are read from the replica index's owner stream
-    for its live component, with the stream's cursor: a tick visits only the
-    submaps that changed since the last one. A new or replaced submap is
-    added (and its old contribution subtracted, from chunks the raster keeps
-    pinned); a transform that moved a submap by a cell or more marks it stale,
-    and a robot's stale submaps are corrected at most every
-    ``CORRECTION_PERIOD_S``. Scopes re-classify only their dirty tiles.
+    Each scope follows one replica stream from the index with its own cursor:
+    ``robot:<id>`` that robot's owner stream, a verified merge its group
+    stream, the deployment composite the composite stream (the 3D view's).
+    A tick visits only the submaps that changed. A new or replaced submap is
+    added (its old contribution subtracted, from chunks the raster keeps
+    pinned); a transform that moved a submap by a cell or more marks it
+    stale, and stale submaps are corrected at most every
+    ``CORRECTION_PERIOD_S`` per robot. Scopes re-classify only dirty tiles.
     """
 
     def __init__(
@@ -218,11 +248,13 @@ class DeploymentRasterRefresher:
         cache_bytes: int = CACHE_BYTES,
         clock=time.monotonic,
     ):
+        # Bounds a scope's aggregate entries (cell height bins and ray
+        # cells), and any one submap's declared points.
         self.max_points = max_points
         self.chunks = _ChunkCache(cache_bytes)
         self.clock = clock
         self.failed: tuple[str, str] | None = None
-        self.robots: dict[str, _RobotRaster] = {}
+        self.streams: dict[str, _StreamRaster] = {}
         self.grids: dict[str, raster_tiles.ScopeGrid] = {}
         self.pending: dict[str, set] = {}
         self.headers: dict[str, tuple] = {}
@@ -230,12 +262,8 @@ class DeploymentRasterRefresher:
         self.generation: int | None = None
         self.pins: dict[str, int] = {}
         self._pin, self._unpin = set(), set()
-        # Tiles of robots (or placements) that left, per frame, not yet
-        # re-classified in the scopes they fed.
-        self._dropped = {"local": set(), "world": set()}
-        self._placement_cache: dict[str, dict[str, Mapping[str, Any]]] = {}
-        # The world extent of the last composite raster built from the cached
-        # placements; the lever arm a yaw change is measured with.
+        # The world extent of the last composite raster; the lever arm a
+        # placement's yaw change is measured with.
         self._composite_meta: GridMeta | None = None
         self.counters = self._zero_counters()
 
@@ -261,13 +289,13 @@ class DeploymentRasterRefresher:
         self.grids.clear()
         self.pending.clear()
         self.headers.clear()
-        self._placement_cache.clear()
         self._composite_meta = None
         self.chunks.clear()
 
     def _release_all(self) -> None:
-        for robot_id in list(self.robots):
-            self._drop_robot(robot_id)
+        for scope in list(self.streams):
+            self._drop_stream(scope)
+        self.pending.clear()
         self._flush_pins()
 
     @staticmethod
@@ -312,26 +340,6 @@ class DeploymentRasterRefresher:
             if abs(yaw_delta) * lever >= POSE_REBUILD_TRANSLATION_M:
                 return True
         return False
-
-    def _placements_for_raster(
-        self, session_id: str, placements: Mapping[str, Mapping[str, Any]]
-    ) -> Mapping[str, Mapping[str, Any]]:
-        previous = self._placement_cache.get(session_id)
-        if previous is None or set(previous) != set(placements):
-            current = dict(placements)
-            self._placement_cache = {session_id: current}
-            return current
-        for robot_id, placement in placements.items():
-            old = previous[robot_id]
-            if (
-                old.get("component_id") != placement.get("component_id")
-                or old.get("solution_order") != placement.get("solution_order")
-                or self._pose_delta_exceeds(old, placement, self._composite_meta)
-            ):
-                current = dict(placements)
-                self._placement_cache = {session_id: current}
-                return current
-        return previous
 
     # ------------------------------------------------------------ event loop
 
@@ -388,52 +396,48 @@ class DeploymentRasterRefresher:
         self.counters["chunk_reads"] += gathered["chunks"]
         self.counters["points"] += len(points)
         if digests is not None and gathered["missing_chunks"]:
-            raise _MissingChunk
+            raise _MissingChunk(-1)
         item = raster_tiles.contribution(points, gathered["origins"], gathered["spans"])
         self.counters["out_of_range_points"] += item.dropped
         return item, gathered
 
-    def _add_slot(self, state: _RobotRaster, slot: int, record) -> None:
-        value, T = record.value, record.pub
-        declared = sum(int(chunk["point_count"]) for chunk in value["chunks"])
-        if state.declared + declared > self.max_points:
+    def _add(self, state: _StreamRaster, slot: int, value, T, radius, placement):
+        item, gathered = self._contribution(value, state.transform(placement, T))
+        self.counters["missing_chunks"] += gathered["missing_chunks"]
+        aggregate = state.aggregate(placement)
+        aggregate.add(item)
+        state.slots[slot] = _Slot(value, T, T, radius, gathered["read"], placement)
+        self._hold(gathered["read"])
+        if aggregate.entries > self.max_points:
+            # Bounded by what the aggregate holds, not by the raw points
+            # behind it: repeated views of one area add no entries.
             raise OverflowError(
-                f"raster declares {state.declared + declared} points, above the "
+                f"raster holds {state.entries} cell bins, above the "
                 f"{self.max_points} budget"
             )
-        item, gathered = self._contribution(value, T)
-        self.counters["missing_chunks"] += gathered["missing_chunks"]
-        available = gathered["read"]
-        state.local.add(item)
-        if state.world is not None:
-            world, _ = self._contribution(value, _compose(state.world_T, T), available)
-            state.world.add(world)
-        state.slots[slot] = _Slot(value, T, record.radius, available, declared)
-        state.declared += declared
-        for digest in available:
+
+    def _subtract(self, state: _StreamRaster, slot: int) -> None:
+        """Subtract what ``_add`` added, from the same (pinned) chunks."""
+        old = state.slots[slot]
+        try:
+            item, _ = self._contribution(
+                old.value, state.transform(old.placement, old.built_T), old.digests
+            )
+        except _MissingChunk:
+            raise _MissingChunk(old.placement) from None
+        state.aggregate(old.placement).add(item, -1)
+        del state.slots[slot]
+        self._release(old.digests)
+
+    def _hold(self, digests) -> None:
+        for digest in digests:
             self.pins[digest] = self.pins.get(digest, 0) + 1
             if self.pins[digest] == 1:
                 self._pin.add(digest)
                 self._unpin.discard(digest)
 
-    def _subtract_slot(self, state: _RobotRaster, slot: int) -> None:
-        """Subtract what ``_add_slot`` added, from the same (pinned) chunks."""
-        old = state.slots[slot]
-        item, _ = self._contribution(old.value, old.built_T, set(old.digests))
-        world = None
-        if state.world is not None:
-            world, _ = self._contribution(
-                old.value, _compose(state.world_T, old.built_T), set(old.digests)
-            )
-        state.local.add(item, -1)
-        if world is not None:
-            state.world.add(world, -1)
-        del state.slots[slot]
-        state.declared -= old.declared
-        self._release(old)
-
-    def _release(self, old: _Slot) -> None:
-        for digest in old.digests:
+    def _release(self, digests) -> None:
+        for digest in digests:
             self.pins[digest] -= 1
             if not self.pins[digest]:
                 del self.pins[digest]
@@ -451,124 +455,166 @@ class DeploymentRasterRefresher:
             store.unpin(PIN_HOLDER, self.session, sorted(self._unpin))
         self._pin, self._unpin = set(), set()
 
-    def _drop_robot(self, robot_id: str) -> None:
-        state = self.robots.pop(robot_id)
+    def _drop_stream(self, scope: str) -> None:
+        state = self.streams.pop(scope)
         for old in state.slots.values():
-            self._release(old)
-        for scope_kind, aggregate in (("local", state.local), ("world", state.world)):
-            if aggregate is not None:
-                self._dropped[scope_kind] |= set(aggregate.tiles) | aggregate.dirty
+            self._release(old.digests)
+        tiles = state.take_dirty()
+        for aggregate in state.aggregates.values():
+            tiles |= set(aggregate.tiles)
+        self._mark(scope, tiles)
 
-    def _rebuild(self, state: _RobotRaster, stream) -> None:
-        """Every aggregate of one robot from its current geometry."""
-        for old in state.slots.values():
-            self._release(old)
-        old_local = set(state.local.tiles) | state.local.dirty
-        state.local = raster_tiles.Aggregate()
-        state.local.dirty = old_local
-        if state.world is not None:
-            old_world = set(state.world.tiles) | state.world.dirty
-            state.world = raster_tiles.Aggregate()
-            state.world.dirty = old_world
-        state.slots, state.declared = {}, 0
-        for slot, record in stream.records.items():
-            if record.removed is None:
-                self._add_slot(state, slot, record)
+    def _rebuild(self, state: _StreamRaster, part: int) -> None:
+        """One part (a placement, or the whole local frame) from current geometry."""
+        old = state.aggregates.pop(part, None)
+        if old is not None:
+            state.dropped |= set(old.tiles) | old.dirty
+        rebuilt = [
+            (slot, s)
+            for slot, s in state.slots.items()
+            if state.part(s.placement) == part
+        ]
+        for slot, s in rebuilt:
+            self._release(s.digests)
+            del state.slots[slot]
+        overflow = None
+        for slot, s in rebuilt:
+            try:
+                self._add(state, slot, s.value, s.latest_T, s.radius, s.placement)
+            except OverflowError as exc:  # every slot is back; report it after
+                overflow = exc
+        if overflow is not None:
+            raise overflow
 
-    def _set_world(self, state: _RobotRaster, target) -> None:
-        """Place (or stop placing) the robot in the composite with ``target``."""
-        if target == state.world_T and (target is None) == (state.world is None):
-            return
-        old = set()
-        if state.world is not None:
-            old = set(state.world.tiles) | state.world.dirty
-        state.world_T = target
-        if target is None:
-            state.world = None
-            self._dropped["world"] |= old
-            return
-        state.world = raster_tiles.Aggregate()
-        state.world.dirty = old
-        for slot in state.slots.values():
-            item, _ = self._contribution(
-                slot.value, _compose(target, slot.built_T), set(slot.digests)
+    # --------------------------------------------------------------- streams
+
+    def _follow(
+        self,
+        scope,
+        session_id,
+        component_id,
+        *,
+        robot_id=None,
+        placements=None,
+        now=0.0,
+    ) -> _StreamRaster:
+        """Apply one stream's changes since this raster's cursor to its tiles."""
+        state = self.streams.get(scope)
+        key = (component_id, robot_id)
+        since = (
+            None if state is None or state.key != key else (state.epoch, state.cursor)
+        )
+        delta = index_for(replica_views.store()).read_changes(
+            session_id,
+            component_id,
+            robot_id=robot_id,
+            placements=placements,
+            since=since,
+        )
+        if state is None or since is None or delta.reset:
+            if state is not None:
+                self._drop_stream(scope)
+            state = self.streams[scope] = _StreamRaster(
+                key, delta.epoch, placements is not None
             )
-            state.world.add(item)
+        for _ in range(8):
+            try:
+                self._apply(state, delta, now)
+                self._correct(state, now)
+                break
+            except _MissingChunk as missing:
+                # A chunk it must subtract is gone (lost, or collected by
+                # another process): rebuild that robot's part only, then apply
+                # the changes again (they are idempotent).
+                self.counters["rebuilt_missing_chunk"] += 1
+                log.warning("Fleet raster %s: a chunk is missing; rebuilding", scope)
+                self._rebuild(state, state.part(missing.placement))
+        state.cursor = delta.head
+        self._mark(scope, state.take_dirty())
+        return state
 
-    # ------------------------------------------------------------- per robot
-
-    def _update_robot(self, session_id, robot_id, component_id, world_T, now):
-        """Bring one robot's aggregates up to its owner stream; O(its changes)."""
-        index = index_for(replica_views.store())
-        stream = index.refresh_stream(session_id, component_id, robot_id=robot_id).log
-        state = self.robots.get(robot_id)
-        if state is not None and (
-            state.epoch != stream.epoch or state.component_id != component_id
-        ):
-            self._drop_robot(robot_id)
-            state = None
-        if state is None:
-            state = self.robots[robot_id] = _RobotRaster(
-                robot_id, component_id, stream.epoch
-            )
-        try:
-            self._apply_changes(state, stream, now)
-            self._set_world(state, world_T)
-            self._correct(state, stream, now)
-        except _MissingChunk:
-            # A chunk it must subtract is gone (lost, or collected by another
-            # process): rebuild this robot only, from its current chunks.
-            self.counters["rebuilt_missing_chunk"] += 1
-            log.warning(
-                "Fleet raster: a chunk of %s is missing; rebuilding that robot",
-                robot_id,
-            )
-            self._rebuild(state, stream)
-            self._set_world(state, world_T)
-        state.cursor = stream.head
-
-    def _apply_changes(self, state: _RobotRaster, stream, now: float) -> None:
-        if stream.head <= state.cursor:
-            return
-        for slot, kind in stream.slot_changes(state.cursor):
-            record = stream.records[slot]
-            old = state.slots.get(slot)
-            if kind == "removed":
+    def _apply(self, state: _StreamRaster, delta, now: float) -> None:
+        for index, value in sorted(delta.placements.items()):
+            if not state.world:
+                continue
+            if value is None:
+                self._drop_placement(state, index)
+            elif index not in state.placements:
+                state.placements[index] = value
+            elif self._pose_delta_exceeds(
+                state.placements[index], value, self._composite_meta
+            ):
+                state.placements[index] = value
+                self._rebuild(state, index)
+        for change in delta.slots:
+            old = state.slots.get(change.slot)
+            if change.kind == "removed":
                 if old is not None:
-                    self._subtract_slot(state, slot)
-            elif kind == "geometry":
+                    self._subtract(state, change.slot)
+            elif change.kind == "geometry":
                 if old is not None:
-                    self._subtract_slot(state, slot)
-                self._add_slot(state, slot, record)
-            elif old is not None and old.stale_since is None:
-                moved = displacement_bound(old.built_T, record.pub, old.radius)
+                    self._subtract(state, change.slot)
+                self._add(
+                    state,
+                    change.slot,
+                    change.value,
+                    change.T,
+                    change.radius,
+                    change.placement,
+                )
+            elif old is not None:
+                old.latest_T = change.T
+                moved = displacement_bound(old.built_T, change.T, old.radius)
                 if moved >= RASTER_POSE_TOLERANCE_M:
-                    old.stale_since = now
+                    old.stale_since = old.stale_since or now
+                elif old.stale_since is not None and moved == 0.0:
+                    old.stale_since = None
 
-    def _correct(self, state: _RobotRaster, stream, now: float) -> None:
-        """Re-rasterise stale submaps, at most once per correction period."""
-        stale = [slot for slot, s in state.slots.items() if s.stale_since is not None]
-        if not stale or now - state.last_correction < CORRECTION_PERIOD_S:
-            return
-        state.last_correction = now
-        if len(stale) > REBUILD_STALE_SHARE * len(state.slots):
-            self.counters["rebuilt"] += 1
-            self._rebuild(state, stream)
-            return
-        for slot in stale:
-            self._subtract_slot(state, slot)
-            self._add_slot(state, slot, stream.records[slot])
-            self.counters["corrected"] += 1
+    def _drop_placement(self, state: _StreamRaster, index: int) -> None:
+        for slot in [s for s, v in state.slots.items() if v.placement == index]:
+            self._release(state.slots.pop(slot).digests)
+        old = state.aggregates.pop(index, None)
+        if old is not None:
+            state.dropped |= set(old.tiles) | old.dirty
+        state.placements.pop(index, None)
+        state.last_correction.pop(index, None)
+
+    def _correct(self, state: _StreamRaster, now: float) -> None:
+        """Re-rasterise stale submaps, at most once per period per robot."""
+        stale: dict[int, list[int]] = {}
+        for slot, s in state.slots.items():
+            if s.stale_since is not None:
+                stale.setdefault(state.part(s.placement), []).append(slot)
+        for part, slots in stale.items():
+            if now - state.last_correction.get(part, -math.inf) < CORRECTION_PERIOD_S:
+                continue
+            state.last_correction[part] = now
+            total = sum(
+                1 for s in state.slots.values() if state.part(s.placement) == part
+            )
+            if len(slots) > REBUILD_STALE_SHARE * total:
+                self.counters["rebuilt"] += 1
+                self._rebuild(state, part)
+                continue
+            for slot in slots:
+                s = state.slots[slot]
+                self._subtract(state, slot)
+                self._add(state, slot, s.value, s.latest_T, s.radius, s.placement)
+                self.counters["corrected"] += 1
 
     # ---------------------------------------------------------------- scopes
 
-    def _publish_scope(self, scope, sources, robots, transforms, generation):
+    def _mark(self, scope: str, tiles) -> None:
+        self.pending.setdefault(scope, set()).update(tiles)
+
+    def _publish_scope(self, scope, robots, transforms, generation):
         """Re-classify the scope's dirty tiles and publish it if anything moved."""
+        state = self.streams[scope]
         grid = self.grids.setdefault(scope, raster_tiles.ScopeGrid())
         pending = self.pending.pop(scope, set())
         for tile in pending:
             total = raster_tiles.sum_tiles(
-                source.tiles.get(tile) for source in sources if source is not None
+                aggregate.tiles.get(tile) for aggregate in state.aggregates.values()
             )
             grid.write(tile, raster_tiles.classify(total))
         header = (tuple(robots), transforms)
@@ -593,16 +639,12 @@ class DeploymentRasterRefresher:
         self.headers[scope] = header
         return "built", (meta, cells, coarsened)
 
-    def _mark(self, scope: str, tiles) -> None:
-        self.pending.setdefault(scope, set()).update(tiles)
-
-    def _stale_report(self, robots, now) -> dict[str, Any]:
-        counts = [self.robots[r].stale(now) for r in robots if r in self.robots]
-        ages = [age for _, age in counts if age is not None]
-        return {
-            "stale_slots": sum(count for count, _ in counts),
-            "oldest_stale_s": max(ages) if ages else None,
-        }
+    def _report_corrections(self, scope: str, now: float) -> dict[str, Any]:
+        """Pending corrections, in the report and on the optimized-map index."""
+        state = self.streams.get(scope)
+        count, oldest = (0, None) if state is None else state.stale(now)
+        map_routes.set_raster_corrections(scope, count, oldest)
+        return {"stale_slots": count, "oldest_stale_s": oldest}
 
     # ---------------------------------------------------------------- thread
 
@@ -614,8 +656,9 @@ class DeploymentRasterRefresher:
     ) -> dict[str, Any]:
         """Bring every raster scope of the active mission up to date.
 
-        ``frames`` maps each robot to ``(component_id, T_component_navigation)``
-        from its live authority, for ``robot:<id>`` and a verified component.
+        ``placements`` are ``deployment_placements``, read on the loop as the
+        3D stream route reads them; ``frames`` maps each robot to
+        ``(component_id, T_component_navigation)`` from its live authority.
         Returns a small report (``status`` plus counts) for logs and tests.
         """
         generation = map_routes.raster_generation()
@@ -628,14 +671,12 @@ class DeploymentRasterRefresher:
             self.grids.clear()
             self.pending.clear()
             self.headers.clear()
-            self._dropped = {"local": set(), "world": set()}
             self.generation, self.session = generation, session_id
         if not session_id:
             retired = map_routes.retire_server_scopes(keep=None)
             if retired:
                 log.info("Retired fleet raster(s) %s", ", ".join(retired))
                 self.chunks.clear()
-            self._placement_cache.clear()
             self._composite_meta = None
             return {"status": "no mission", "retired": retired}
         try:
@@ -650,143 +691,76 @@ class DeploymentRasterRefresher:
             scope = merged if merged.startswith("component:") else f"component:{merged}"
         else:
             scope = replica_views.deployment_component_id(session_id)
-        robot_scopes = {robot: f"robot:{robot}" for robot in frames}
-        retired = map_routes.retire_server_scopes(keep={scope, *robot_scopes.values()})
+        robot_scopes = {f"robot:{robot}": robot for robot in frames}
+        retired = map_routes.retire_server_scopes(keep={scope, *robot_scopes})
+        for name in [n for n in self.streams if n != scope and n not in robot_scopes]:
+            self._drop_stream(name)
+        for name in {*retired, *self.grids} - {scope, *robot_scopes}:
+            self.grids.pop(name, None)
+            self.pending.pop(name, None)
+            self.headers.pop(name, None)
         if retired:
             log.info("Retired fleet raster(s) %s", ", ".join(retired))
-            for name in retired:
-                self.grids.pop(name, None)
-                self.pending.pop(name, None)
-                self.headers.pop(name, None)
-        raster_placements = self._placements_for_raster(session_id, placements)
-        members = []
-        if merged is None:
-            members = replica_views.deployment_members(
-                catalogue, session_id, raster_placements
-            )
-        errors = self._update_robots(session_id, frames, members, now)
-        self._route_dirty(scope, merged, frames, robot_scopes)
         robot_reports = {}
-        for robot, name in robot_scopes.items():
-            if robot in errors:
-                robot_reports[robot] = f"skipped: {errors[robot]}"
-                continue
+        for name, robot in robot_scopes.items():
+            component, transform = frames[robot]
             try:
+                self._follow(name, session_id, component, robot_id=robot, now=now)
                 robot_reports[robot], _ = self._publish_scope(
-                    name,
-                    [self.robots[robot].local],
-                    (robot,),
-                    {robot: se2_of(frames[robot][1])},
-                    generation,
+                    name, (robot,), {robot: se2_of(transform)}, generation
                 )
-            except ValueError as exc:
-                robot_reports[robot] = f"skipped: {exc}"
-        return self._refresh_fleet(
-            session_id,
-            catalogue,
-            scope,
-            merged,
-            frames,
-            members,
-            errors,
-            generation,
-            retired,
-            robot_reports,
-            now,
-        )
-
-    def _update_robots(self, session_id, frames, members, now) -> dict[str, str]:
-        wanted = {robot: component for robot, (component, _) in frames.items()}
-        world = {}
-        for robot, placement, _view in members:
-            wanted.setdefault(robot, placement["component_id"])
-            if wanted[robot] == placement["component_id"]:
-                world[robot] = matrix(placement["T_world_component"])
-        for robot in list(self.robots):
-            if robot not in wanted:
-                self._drop_robot(robot)
-        errors = {}
-        for robot, component in sorted(wanted.items()):
-            try:
-                self._update_robot(session_id, robot, component, world.get(robot), now)
             except (OverflowError, ValueError, LookupError, TypeError) as exc:
-                errors[robot] = str(exc)
+                robot_reports[robot] = f"skipped: {exc}"
+            self._report_corrections(name, now)
         self._flush_pins()
-        return errors
-
-    def _route_dirty(self, scope, merged, frames, robot_scopes) -> None:
-        """Hand each aggregate's changed tiles to every scope it feeds."""
-        dropped, self._dropped = self._dropped, {"local": set(), "world": set()}
-        local = {r: s.local.take_dirty() for r, s in self.robots.items()}
-        world = {r: s.world.take_dirty() for r, s in self.robots.items() if s.world}
-        for robot, name in robot_scopes.items():
-            self._mark(name, local.get(robot, set()) | dropped["local"])
-        if merged is not None:
-            self._mark(scope, dropped["local"])
-            for robot, (component, _) in frames.items():
-                if component == merged:
-                    self._mark(scope, local.get(robot, set()))
-        else:
-            self._mark(scope, dropped["world"])
-            for tiles in world.values():
-                self._mark(scope, tiles)
+        report = self._refresh_fleet(
+            session_id, scope, merged, frames, placements, generation, now
+        )
+        self._flush_pins()
+        return {**report, "retired": retired, "robot_rasters": robot_reports}
 
     def _refresh_fleet(
-        self,
-        session_id,
-        catalogue,
-        scope,
-        merged,
-        frames,
-        members,
-        errors,
-        generation,
-        retired,
-        robot_reports,
-        now,
-    ) -> dict[str, Any]:
-        base = {"scope": scope, "retired": retired, "robot_rasters": robot_reports}
-        if merged is not None:
-            try:
-                # A merge in progress raises LookupError until every publisher
-                # carries the same accepted solution; the last raster stays.
-                catalogue.view(session_id, merged)
-            except (OverflowError, ValueError, LookupError, TypeError) as exc:
-                skipped = self._skip(scope, (session_id, str(exc)), str(exc), retired)
-                return {**skipped, "robot_rasters": robot_reports}
-            robots = tuple(sorted(r for r, (c, _) in frames.items() if c == merged))
-            transforms = {robot: se2_of(frames[robot][1]) for robot in robots}
-            sources = [self.robots[r].local for r in robots if r in self.robots]
-        else:
-            if len(members) < 2:
-                return {"status": "no composite", **base}
-            # ``T_world_navigation`` is the transform ``robot_state`` applies
-            # to that robot's telemetry, so the 2D overlay re-projects nothing.
-            robots = tuple(robot for robot, _, _ in members)
-            transforms = {
-                robot: se2_of(placement["T_world_navigation"])
-                for robot, placement, _ in members
-            }
-            sources = [self.robots[r].world for r in robots if r in self.robots]
-        failed = [errors[robot] for robot in robots if robot in errors]
-        if failed:
-            skipped = self._skip(scope, (session_id, failed[0]), failed[0], retired)
-            return {**skipped, "robot_rasters": robot_reports}
+        self, session_id, scope, merged, frames, placements, generation, now
+    ):
         started = time.perf_counter()
         try:
-            status, built = self._publish_scope(
-                scope, sources, robots, transforms, generation
-            )
-        except ValueError as exc:
-            skipped = self._skip(scope, (session_id, str(exc)), str(exc), retired)
-            return {**skipped, "robot_rasters": robot_reports}
+            if merged is not None:
+                # A merge in progress raises LookupError until every publisher
+                # carries the same accepted solution; the last raster stays.
+                self._follow(scope, session_id, merged, now=now)
+                robots = tuple(sorted(r for r, (c, _) in frames.items() if c == merged))
+                transforms = {robot: se2_of(frames[robot][1]) for robot in robots}
+            else:
+                component = replica_views.deployment_component_id(session_id)
+                try:
+                    state = self._follow(
+                        scope, session_id, component, placements=placements, now=now
+                    )
+                except KeyError:
+                    return {"status": "no composite", "scope": scope}
+                # ``T_world_navigation`` is the transform ``robot_state``
+                # applies to that robot's telemetry: the overlay re-projects
+                # nothing. Placements as built, so jitter publishes nothing.
+                members = sorted(
+                    state.placements.values(), key=lambda value: value["robot_id"]
+                )
+                robots = tuple(value["robot_id"] for value in members)
+                transforms = {
+                    value["robot_id"]: se2_of(value["T_world_navigation"])
+                    for value in members
+                }
+            status, built = self._publish_scope(scope, robots, transforms, generation)
+        except (OverflowError, ValueError, LookupError, TypeError) as exc:
+            skipped = self._skip(scope, (session_id, str(exc)), str(exc), [])
+            skipped.pop("retired")
+            return {**skipped, **self._report_corrections(scope, now)}
         if status == "superseded":
-            return {"status": "superseded", "scope": scope, "retired": retired}
+            return {"status": "superseded", "scope": scope}
         report = {
             "status": status,
-            **base,
+            "scope": scope,
             **self.counters,
-            **self._stale_report(robots, now),
+            **self._report_corrections(scope, now),
         }
         if status == "unchanged":
             return report

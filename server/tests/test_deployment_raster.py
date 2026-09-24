@@ -427,6 +427,8 @@ def test_routes_list_and_serve_the_deployment_scope(setup):
             "height": meta.height,
             "origin": {"x": meta.origin_x, "y": meta.origin_y},
             "seq": 1,
+            "stale_slots": 0,
+            "oldest_stale_s": None,
         }
         response = client.get(f"/api/map/optimized/{scope_of(session)}")
         assert response.status_code == 200
@@ -542,16 +544,17 @@ def test_reset_during_rasterization_cannot_publish_the_retired_source(
 ):
     session = setup["session"]
     refresher = deployment_raster.DeploymentRasterRefresher()
-    update = refresher._update_robot
+    follow = refresher._follow
 
-    def reset_while_building(*args):
-        update(*args)
+    def reset_while_building(*args, **kwargs):
+        state = follow(*args, **kwargs)
         monkeypatch.setattr(
             map_routes, "_raster_generation", map_routes.raster_generation() + 1
         )
         map_routes.retire_server_scopes()
+        return state
 
-    monkeypatch.setattr(refresher, "_update_robot", reset_while_building)
+    monkeypatch.setattr(refresher, "_follow", reset_while_building)
     report = refresher.refresh(session, placements(session))
     assert report["status"] == "superseded"
     assert scope_of(session) not in map_routes._optimized
@@ -808,7 +811,8 @@ def fleet(tmp_path, monkeypatch):
     monkeypatch.setattr(map_routes, "_optimized", {})
     now = [0.0]
     refresher = deployment_raster.DeploymentRasterRefresher(clock=lambda: now[0])
-    assert refresher.refresh(session, placements(session))["status"] == "built"
+    frames = deployment_raster.component_frames(session)
+    assert refresher.refresh(session, placements(session), frames)["status"] == "built"
     yield dict(
         session=session, store=store, robots=robots, refresher=refresher, now=now
     )
@@ -817,7 +821,21 @@ def fleet(tmp_path, monkeypatch):
 
 def tick(fleet, at):
     fleet["now"][0] = at
-    return fleet["refresher"].refresh(fleet["session"], placements(fleet["session"]))
+    session = fleet["session"]
+    frames = deployment_raster.component_frames(session)
+    return fleet["refresher"].refresh(session, placements(session), frames)
+
+
+def local_tiles(refresher, robot_id):
+    """A robot's own raster tiles (``robot:<id>``, its component frame)."""
+    return refresher.streams[f"robot:{robot_id}"].aggregates[0].tiles
+
+
+def world_tiles(refresher, session, robot_id):
+    """A member's tiles in the deployment composite (its placement's part)."""
+    state = refresher.streams[scope_of(session)]
+    (index,) = [i for i, v in state.placements.items() if v["robot_id"] == robot_id]
+    return state.aggregates[index].tiles
 
 
 def spy_contributions(monkeypatch, refresher):
@@ -836,7 +854,7 @@ def test_pose_correction_of_one_robot_recomputes_only_that_robot(fleet, monkeypa
     refresher, robots, store = fleet["refresher"], fleet["robots"], fleet["store"]
     scope = scope_of(fleet["session"])
     before = map_routes._optimized_seq[scope]
-    kept = {k: v for k, v in refresher.robots["robot_0"].local.tiles.items()}
+    kept = {k: v for k, v in local_tiles(refresher, "robot_0").items()}
     for seq in range(6):
         robots["robot_1"].move(seq, 0.5)
     robots["robot_1"].publish()
@@ -846,7 +864,8 @@ def test_pose_correction_of_one_robot_recomputes_only_that_robot(fleet, monkeypa
     monkeypatch.setattr(store, "read_chunk", lambda d: reads.append(d) or read_chunk(d))
     refresher.chunks.clear()
     report = tick(fleet, 1.0)
-    assert report["status"] == "built" and report["rebuilt"] == 1
+    # Once in its own frame (robot:robot_1), once placed in the composite.
+    assert report["status"] == "built" and report["rebuilt"] == 2
     assert set(seen) == {"robot_1"}
     robot_1_chunks = {
         c["sha256"]
@@ -854,7 +873,7 @@ def test_pose_correction_of_one_robot_recomputes_only_that_robot(fleet, monkeypa
         for c in g["chunks"]
     }
     assert reads and set(reads) <= robot_1_chunks
-    tiles = refresher.robots["robot_0"].local.tiles
+    tiles = local_tiles(refresher, "robot_0")
     assert tiles.keys() == kept.keys() and all(tiles[k] is kept[k] for k in kept)
     assert map_routes._optimized_seq[scope] == before + 1
 
@@ -889,8 +908,11 @@ def test_one_new_submap_processes_one_contribution_per_frame_and_advances_seq(
 def fresh_tiles(fleet, robot_id):
     """What a new refresher builds from the store as it is now."""
     other = deployment_raster.DeploymentRasterRefresher()
-    other.refresh(fleet["session"], placements(fleet["session"]))
-    return other.robots[robot_id].local.tiles
+    session = fleet["session"]
+    other.refresh(
+        session, placements(session), deployment_raster.component_frames(session)
+    )
+    return local_tiles(other, robot_id)
 
 
 def assert_same_tiles(got, want):
@@ -913,9 +935,7 @@ def test_replacement_after_chunk_collection_still_subtracts_exactly(fleet):
     refresher.chunks.clear()  # the subtraction must read it from the store
     report = tick(fleet, 1.0)
     assert report["status"] == "built" and report["rebuilt_missing_chunk"] == 0
-    assert_same_tiles(
-        refresher.robots["robot_0"].local.tiles, fresh_tiles(fleet, "robot_0")
-    )
+    assert_same_tiles(local_tiles(refresher, "robot_0"), fresh_tiles(fleet, "robot_0"))
     # Subtracted, so unpinned: the next collection reclaims it.
     assert store.collect_unreferenced()["chunks"] == 1
     assert not store.has_chunk(old)
@@ -924,18 +944,17 @@ def test_replacement_after_chunk_collection_still_subtracts_exactly(fleet):
 def test_missing_old_chunk_rebuilds_only_that_robot(fleet):
     store, refresher = fleet["store"], fleet["refresher"]
     robot = fleet["robots"]["robot_0"]
-    kept = dict(refresher.robots["robot_1"].local.tiles)
+    kept = dict(local_tiles(refresher, "robot_1"))
     old = robot.robot.submaps[robot.sid(1)][0]["chunks"][0]["sha256"]
     robot.put(1, submap_points(4321), revision=2)
     robot.publish()
     (store.chunks / old).unlink()  # lost by hand
     refresher.chunks.clear()
     report = tick(fleet, 1.0)
-    assert report["status"] == "built" and report["rebuilt_missing_chunk"] == 1
-    assert_same_tiles(
-        refresher.robots["robot_0"].local.tiles, fresh_tiles(fleet, "robot_0")
-    )
-    tiles = refresher.robots["robot_1"].local.tiles
+    # robot_0's own raster and its part of the composite, each rebuilt once.
+    assert report["status"] == "built" and report["rebuilt_missing_chunk"] == 2
+    assert_same_tiles(local_tiles(refresher, "robot_0"), fresh_tiles(fleet, "robot_0"))
+    tiles = local_tiles(refresher, "robot_1")
     assert all(tiles[k] is kept[k] for k in kept)
 
 
@@ -944,7 +963,8 @@ def test_stale_corrections_are_reported_with_their_age(fleet):
     robot.move(0, 0.5)
     robot.publish()
     first = tick(fleet, 1.0)  # no correction yet in this period: at once
-    assert (first["corrected"], first["stale_slots"]) == (1, 0)
+    # Counters cover both frames; stale slots are the composite's.
+    assert (first["corrected"], first["stale_slots"]) == (2, 0)
     robot.move(1, 0.5)
     robot.publish()
     second = tick(fleet, 2.0)
@@ -953,9 +973,9 @@ def test_stale_corrections_are_reported_with_their_age(fleet):
     third = tick(fleet, 6.0)
     assert (third["stale_slots"], third["oldest_stale_s"]) == (1, 4.0)
     fourth = tick(fleet, 11.0)  # the robot's correction period has passed
-    assert (fourth["corrected"], fourth["stale_slots"]) == (1, 0)
+    assert (fourth["corrected"], fourth["stale_slots"]) == (2, 0)
     assert_same_tiles(
-        fleet["refresher"].robots["robot_1"].local.tiles, fresh_tiles(fleet, "robot_1")
+        local_tiles(fleet["refresher"], "robot_1"), fresh_tiles(fleet, "robot_1")
     )
 
 
@@ -966,7 +986,7 @@ def test_loop_closure_rebuilds_the_robot_at_most_once_per_correction_period(flee
             robot.move(seq, 0.3 * step)
         robot.publish()
         report = tick(fleet, at)
-        assert report["rebuilt"] == (1 if at in (1.0, 11.5) else 0), at
+        assert report["rebuilt"] == (2 if at in (1.0, 11.5) else 0), at
         assert report["stale_slots"] == (0 if at in (1.0, 11.5) else 6), at
 
 
@@ -983,8 +1003,154 @@ def test_png_is_encoded_at_publication_not_in_the_request(fleet, monkeypatch):
     robot.move(6, 0.0)
     robot.publish()
     assert tick(fleet, 1.0)["status"] == "built"
-    assert len(encoded) == 1
+    assert len(encoded) == 2  # robot:robot_0 and the composite
     with TestClient(app) as client:
         response = client.get(f"/api/map/optimized/{scope_of(fleet['session'])}")
     assert response.status_code == 200 and response.content.startswith(b"\x89PNG")
-    assert len(encoded) == 1
+    assert len(encoded) == 2  # robot:robot_0 and the composite
+
+
+def test_fleet_raster_draws_the_relays_the_fleet_stream_draws(setup, tmp_path):
+    """Review #7: an absent owner's submap relayed by one placed member is in
+    the 3D composite stream, so it is in the 2D composite raster too."""
+    from swarmdeck_server.api import replica_index
+    from tests.test_replica_components import add_relay
+
+    session, store, refresher = setup["session"], setup["store"], setup["refresher"]
+    relay, chunks = peer(
+        tmp_path, "robot_1", session, revision=2, points=ROBOT_1_POINTS.tolist()
+    )
+    absent, absent_chunks = peer(
+        tmp_path, "robot_2", session, points=floor_patch(3.0, 4.0, 0.0, 1.0).tolist()
+    )
+    add_relay(relay, absent)
+    for name, raw in (chunks | absent_chunks).items():
+        store.put_chunk(name, raw)
+    assert store.publish(relay)
+    report = refresher.refresh(session, placements(session))
+    assert report["status"] == "built"
+    stream = replica_index.index_for(store).read_changes(
+        session, scope_of(session), placements=placements(session)
+    )
+    streamed = {change.value["submap_id"] for change in stream.slots}
+    drawn = {
+        s.value["submap_id"]
+        for s in refresher.streams[scope_of(session)].slots.values()
+    }
+    assert any(sid.startswith("robot_2/") for sid in streamed)
+    assert drawn == streamed
+    # robot_1 is placed at (10, 5) turned 90 degrees: local (3.5, 0.5) is
+    # world (9.5, 8.5).
+    meta, cells, _, _ = map_routes._optimized[scope_of(session)]
+    assert cell_at(meta, cells, 9.5, 8.5) == 0
+
+
+def test_a_refresh_during_rasterisation_is_not_skipped(fleet, monkeypatch):
+    """Review #4: the raster advances only to the head it read, so a batch
+    published while it works is applied on the next tick."""
+    from swarmdeck_server.api import replica_index
+
+    refresher, robot = fleet["refresher"], fleet["robots"]["robot_0"]
+    session, store = fleet["session"], fleet["store"]
+    robot.put(6, submap_points(61))
+    robot.move(6, 0.0)
+    robot.publish()
+    apply, raced = refresher._apply, []
+
+    def racing_apply(state, delta, now):
+        if not raced and state.world:
+            raced.append(True)
+            robot.put(7, submap_points(71))
+            robot.move(7, 0.0)
+            robot.publish()
+            # A 3D client's request refreshes the same stream meanwhile.
+            replica_index.index_for(store).stream_page(
+                session, scope_of(session), placements=placements(session)
+            )
+        return apply(state, delta, now)
+
+    monkeypatch.setattr(refresher, "_apply", racing_apply)
+    tick(fleet, 1.0)
+    monkeypatch.setattr(refresher, "_apply", apply)
+    tick(fleet, 2.0)
+    drawn = {
+        s.value["submap_id"]
+        for s in refresher.streams[scope_of(session)].slots.values()
+    }
+    assert {robot.sid(6), robot.sid(7)} <= drawn
+
+
+def test_overlapping_history_is_bounded_by_cells_not_raw_points(fleet, monkeypatch):
+    """Review #5 (the deleted overlapping-history test, ported): repeated
+    views of one area add raw points but no cells, so the raster keeps
+    publishing; an append reads only its own chunk; a correction erases the
+    old evidence exactly."""
+    session, store, robot = fleet["session"], fleet["store"], fleet["robots"]["robot_0"]
+    points = submap_points(5)
+    for seq in range(6, 40):
+        robot.put(seq, points)
+        geometry, _ = robot.robot.submaps[robot.sid(seq)]
+        robot.robot.submaps[robot.sid(seq)] = (
+            geometry,
+            robot.robot.submaps[robot.sid(0)][1],
+        )
+    robot.publish()
+    refresher = deployment_raster.DeploymentRasterRefresher(max_points=4096)
+    frames = deployment_raster.component_frames(session)
+    first = refresher.refresh(session, placements(session), frames)
+    declared = sum(len(points) for _ in range(40))
+    assert first["status"] == "built" and declared > 4096
+    reads = []
+    read_chunk = store.read_chunk
+    monkeypatch.setattr(store, "read_chunk", lambda d: reads.append(d) or read_chunk(d))
+    extra = robot.put(40, submap_points(404))
+    robot.move(40, 0.0)
+    robot.publish()
+    assert refresher.refresh(session, placements(session), frames)["status"] == "built"
+    assert set(reads) == {extra}
+    robot.move(40, 20.0)
+    robot.publish()
+    refresher.refresh(session, placements(session), frames)
+    fresh = deployment_raster.DeploymentRasterRefresher(max_points=4096)
+    fresh.refresh(session, placements(session), frames)
+    assert_same_tiles(local_tiles(refresher, "robot_0"), local_tiles(fresh, "robot_0"))
+
+
+def test_distant_geometry_publishes_a_bounded_grid(fleet):
+    """Review #6: two small maps 20 km apart allocate no dense 20 km raster."""
+    from swarmdeck_server.api import raster_tiles
+    from swarmdeck_server.mapsvc.keyframe_raster import MAX_CELLS
+
+    grid = raster_tiles.ScopeGrid()
+    block = np.full((64, 64), raster_tiles.FREE, dtype=np.int8)
+    block[10, 10] = raster_tiles.OCCUPIED
+    grid.write((0, 0), block)
+    grid.write((1563, 1563), block)  # 20 km north-east at 12.8 m tiles
+    meta, cells, coarsened = grid.snapshot()
+    assert cells.size <= MAX_CELLS and coarsened > 0
+    assert (cells == raster_tiles.OCCUPIED).sum() == 2
+    # End to end: a placement moved 20 km publishes within the budget too.
+    replica_views.map_service.transforms["robot_1"] = (20000.0, 20000.0, 0.0, 0.0)
+    report = tick(fleet, 1.0)
+    assert report["status"] == "built" and report["cells"] <= MAX_CELLS
+
+
+def test_stale_corrections_are_listed_on_the_optimized_index(fleet):
+    """Review #11: pending corrections are on the public index, also on a
+    tick that publishes no new raster."""
+    robot = fleet["robots"]["robot_1"]
+    robot.move(0, 0.5)
+    robot.publish()
+    tick(fleet, 1.0)  # corrected at once
+    robot.move(1, 0.5)
+    robot.publish()
+    seq = map_routes._optimized_seq[scope_of(fleet["session"])]
+    tick(fleet, 3.0)
+    assert map_routes._optimized_seq[scope_of(fleet["session"])] == seq
+    index = asyncio.run(map_routes.get_optimized_index())
+    entry = next(m for m in index["maps"] if m["scope"] == scope_of(fleet["session"]))
+    assert entry["stale_slots"] == 1 and entry["oldest_stale_s"] == 0.0
+    tick(fleet, 5.0)
+    index = asyncio.run(map_routes.get_optimized_index())
+    entry = next(m for m in index["maps"] if m["scope"] == scope_of(fleet["session"]))
+    assert entry["oldest_stale_s"] == 2.0
