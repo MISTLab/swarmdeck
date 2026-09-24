@@ -1317,10 +1317,16 @@ class Bridge(Node):
         self.solution_results_received += 1
         previous_order = self.core.solver_order
         previous_epochs = self.core.peer_epoch_revision
+        previous_rejected = self.core.solution_results_rejected_inconsistent
         adopted = self.core.solution(msg)
         if self.core.peer_epoch_revision != previous_epochs:
             self._persist_peer_epochs()
-        if self.core.solver_order == previous_order:
+        # Epoch retirement can reset solver_order even when the report fails
+        # the consistency guard. Persist the epoch, but do not count acceptance.
+        if (
+            self.core.solution_results_rejected_inconsistent > previous_rejected
+            or self.core.solver_order == previous_order
+        ):
             return
         self.solution_results_accepted += 1
         if adopted:

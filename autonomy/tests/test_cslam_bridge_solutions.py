@@ -1719,3 +1719,67 @@ def test_first_solution_obeys_relative_odometry_bounds(
     msg.estimates.append(second)
     assert core.solution(msg) is admitted
     assert core.solution_results_rejected_inconsistent == (0 if admitted else 1)
+
+
+def test_epoch_retirement_does_not_count_an_inconsistent_report_as_accepted(
+    tmp_path, bridge_module
+):
+    import numpy as np
+    from autonomy.map_epochs import claim_map_epoch, read_peer_epochs
+
+    mission = str(uuid.uuid4())
+    claim_map_epoch(tmp_path, mission, "robot_0")
+    core = CslamMapper(
+        CorrectionAwareMapper(SubmapStore(tmp_path / "maps")),
+        "robot_0",
+        0,
+        mission,
+        {0: "robot_0", 1: "robot_1"},
+    )
+    for seq in range(2):
+        pose = np.eye(4)
+        pose[0, 3] = seq
+        core.capture(seq, seq + 1, pose, [[1.0, 0.0, 0.0]])
+    bridge = NS(
+        core=core,
+        root=tmp_path / mission / "robot_0",
+        solution_results_received=0,
+        solution_results_accepted=0,
+        solution_results_unchanged=0,
+        solution_results_deferred=0,
+        solution_count=0,
+    )
+    bridge._persist_peer_epochs = lambda: bridge_module.Bridge._persist_peer_epochs(
+        bridge
+    )
+    optimized = bridge_module.Bridge.optimized
+    msg = result(mission, 1, 0.0)
+    msg.robot_map_epochs = [0, 0]
+    msg.participant_robot_ids = [0, 1]
+    msg.estimates.append(value(0, 1, 1.0))
+    optimized(bridge, msg)
+    assert core.solution_participants == {0, 1}
+    assert core.solver_order == (1, 0)
+    assert counters(bridge) == (1, 1, 0, 0, 1)
+
+    # A peer restart retires the merged frame, resetting solver_order before
+    # the new report is rejected. That reset is not acceptance of the report.
+    msg.robot_map_epochs = [0, 1]
+    msg.solution_clock = 2
+    msg.estimates[1].pose.position.x = 3.0
+    optimized(bridge, msg)
+    assert core.solver_order == (0, -1)
+    assert core.solution_participants == {0}
+    assert core.poses == core.local_poses
+    assert core.solution_results_rejected_inconsistent == 1
+    assert read_peer_epochs(bridge.root)["robot_map_epochs"] == {
+        "robot_0": 0,
+        "robot_1": 1,
+    }
+    assert counters(bridge) == (2, 1, 0, 0, 1)
+
+    msg.solution_clock = 3
+    msg.estimates[1].pose.position.x = 1.0
+    optimized(bridge, msg)
+    assert counters(bridge) == (3, 2, 0, 0, 2)
+    assert core.solution_results_rejected_inconsistent == 1
