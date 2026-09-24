@@ -197,8 +197,7 @@ export class ReplicaStreamLoad {
         const slots = [...this.model.slots.values()].filter(s => s.owner === owner).map(s => s.slot);
         if (!slots.length)
             return;
-        this.generation++;
-        this.flushVersions = [];
+        // Slot retirement stays in the current worker sequence, including queued tombstones.
         const delta = this.selected.update([], slots);
         for (const key of delta.removed) {
             const [slot, sha] = key.split(':');

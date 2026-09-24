@@ -104,3 +104,17 @@ test('healthy conditional polls preserve the capped backoff of a persistently mi
   assert.deepEqual(attempts,[0,0,2000,2000,10000,10000]);
  } finally {load.dispose();terrain.dispose();}
 });
+test('owner removal preserves an in-flight tile tombstone from the same stream', t=>{
+ t.mock.timers.enable({apis:['setTimeout','Date']});const terrain=new VoxelTerrain(),messages:any[]=[];
+ const load=new ReplicaStreamLoad({terrain,worker:{postMessage(m){messages.push(m);}},fetch:(async()=>new Promise(()=>{})) as typeof fetch,onUpdate(){},requestRender(){}});
+ try {
+  load.start(selection);load.apply(parseReplicaStreamPage(page));
+  const generation=load.generation;
+  const tile={key:'0,0',voxels:{centers:new Float32Array([1,1,1]),colors:new Float32Array([1,0,0]),owners:['r']},mesh:{positions:new Float32Array(),normals:new Float32Array(),colors:new Float32Array(),owners:[]},ground:[],heights:[]};
+  load.receive({generation,tiles:[tile],removedTiles:[],voxelSize:0.2});
+  const queued={generation,tiles:[],removedTiles:['0,0'],voxelSize:0.2};
+  load.removeOwner(page.submaps[0].owner);load.receive(queued);
+  assert.equal(terrain.tiles.has('0,0'),false);assert.equal(load.generation,generation);
+  assert.ok(messages.some(m=>m.op==='removeSlot'&&m.generation===generation));
+ } finally {load.dispose();terrain.dispose();}
+});
