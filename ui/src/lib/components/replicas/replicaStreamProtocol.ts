@@ -23,7 +23,7 @@ export interface StreamChunk {
 export interface StreamPlacement {
     index: number;
     robot_id: string | null;
-    run_id: string;
+    run_id: string | null;
     component_id: string;
     solution_order: [
         number,
@@ -55,7 +55,7 @@ export interface StreamHeader {
     solution_orders?: Record<string, [
         number,
         number
-    ]>;
+    ] | null>;
     snapshot_id: string;
     sources: ReplicaViewSource[];
 }
@@ -131,7 +131,7 @@ export function parseReplicaStreamPage(value: unknown): ReplicaStreamPage {
     unique(p.removed, 'removed');
     unique(p.removed_placements, 'removed placements');
     for (const v of p.placements)
-        requireValue(v && index(v.index) && (v.robot_id === null || text(v.robot_id)) && text(v.run_id) && text(v.component_id) && order(v.solution_order) && matrix(v.T_world_component) && matrix(v.T_world_navigation), 'placement');
+        requireValue(v && index(v.index) && (v.robot_id === null || text(v.robot_id)) && (v.run_id === null || text(v.run_id)) && text(v.component_id) && order(v.solution_order) && matrix(v.T_world_component) && matrix(v.T_world_navigation), 'placement');
     unique(p.placements.map((v: any) => v.index), 'placement indices');
     for (const s of p.submaps) {
         requireValue(s && index(s.slot) && index(s.placement) && text(s.submap_id) && text(s.owner) && integer(s.geometry_revision) && Number.isInteger(s.observed_at_ns) && s.observed_at_ns >= 0 && Number.isFinite(s.resolution_m) && s.resolution_m > 0 && bounds(s.bounds) && Array.isArray(s.chunks), 'submap');

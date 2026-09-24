@@ -38,7 +38,10 @@ SWARMDECK_REPLICA_BASE_URL=https://example.invalid npm run test:replica-http
 
 The opt-in HTTP checks must run against an existing service, not a simulation
 started by this UI test suite. `replicaStreamFixtures.test.ts` reads the shared
-C0 fixtures under `server/tests/fixtures/replica_stream`.
+C0 revision-3 fixtures under `server/tests/fixtures/replica_stream`, with an
+independent model for composite, component-group and owner streams. Non-composite
+group placements have null robot/run IDs; owner placements retain their run ID.
+Placement and per-publisher solution orders may be null before optimization.
 
 ## Controller-approved design follow-ups
 

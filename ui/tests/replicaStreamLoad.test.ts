@@ -64,3 +64,20 @@ test('resuming a hidden view flushes changes received just before it paused',asy
  const load=new ReplicaStreamLoad({terrain,worker:{postMessage(m){messages.push(m.op);}},fetch:(async()=>new Promise(()=>{})) as typeof fetch,onUpdate(){},requestRender(){}});
  load.start(selection);load.apply(parseReplicaStreamPage(page));load.stop();t.mock.timers.tick(1000);assert.ok(!messages.includes('flush'));load.start(selection);t.mock.timers.tick(250);assert.ok(messages.includes('flush'));load.dispose();terrain.dispose();
 });
+test('revision-3 group and owner pages update goal provenance with scope-specific frame resets', t => {
+ t.mock.timers.enable({apis:['setTimeout','Date']});
+ for (const [names, scope, expectedResets] of [
+  [['13-group-bootstrap-unoptimized','14-group-new-frame-when-the-order-is-known'],'fleet',[true,true]],
+  [['15-owner-scope-bootstrap','16-owner-scope-order-known'],'robot',[true,false]]
+ ] as const) {
+  const pages=names.map(name=>JSON.parse(readFileSync(new URL(`../../server/tests/fixtures/replica_stream/${name}.json`,import.meta.url),'utf8')).response.body);
+  const terrain=new VoxelTerrain(),resets:boolean[]=[],orders:unknown[]=[];
+  const load=new ReplicaStreamLoad({terrain,worker:{postMessage(){}},fetch:(async()=>new Promise(()=>{})) as typeof fetch,
+   onUpdate(cloud,reset){resets.push(reset);orders.push(cloud.view.solution_order);},requestRender(){}});
+  load.start({scope,sessionId:pages[0].session_id,componentId:pages[0].component_id,robotId:pages[0].robot_id??'fleet'});
+  for(const p of pages)load.apply(parseReplicaStreamPage(p));
+  assert.deepEqual(orders,[null,[3,0]]);assert.deepEqual(resets,expectedResets);
+  assert.equal(load.model.placements.get(0)!.run_id,pages[1].placements[0].run_id);
+  load.dispose();terrain.dispose();
+ }
+});

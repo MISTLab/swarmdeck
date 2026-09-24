@@ -20,17 +20,27 @@ function state(model: ReplicaSubmapModel) {
     }]))
   };
 }
-test('applying the golden pages yields the expected client state', () => {
-  const model = new ReplicaSubmapModel();
+function fixtureModel(models: Map<string, ReplicaSubmapModel>, fixture: typeof fixtures[number]) {
+  const {path, query} = fixture.request;
+  const key = JSON.stringify([path, query.component_id, query.robot_id ?? null]);
+  let model = models.get(key);
+  if (!model) models.set(key, model = new ReplicaSubmapModel());
+  return model;
+}
+test('applying the golden pages yields the expected client state for each stream', () => {
+  const models = new Map<string, ReplicaSubmapModel>();
   for (const fixture of fixtures) {
+    const model = fixtureModel(models, fixture);
     if (fixture.response.body) model.apply(parseReplicaStreamPage(fixture.response.body));
     if (fixture.expected_client_state) assert.deepEqual(state(model), fixture.expected_client_state);
   }
+  assert.equal(models.size, 3);
 });
 test('re-applying any golden page changes nothing', () => {
-  const model = new ReplicaSubmapModel();
+  const models = new Map<string, ReplicaSubmapModel>();
   for (const fixture of fixtures) {
     if (!fixture.response.body) continue;
+    const model = fixtureModel(models, fixture);
     const page = parseReplicaStreamPage(fixture.response.body);
     model.apply(page);
     const before = state(model);
@@ -67,5 +77,47 @@ test('malformed transforms, chunks and missing same-page transforms are rejected
   ]) {
     const page = structuredClone(fixtures[0].response.body); mutate(page);
     assert.throws(() => new ReplicaSubmapModel().apply(parseReplicaStreamPage(page)));
+  }
+});
+test('non-composite group placements accept null run IDs and unknown optimizer orders', () => {
+  const page = structuredClone(fixtures[0].response.body);
+  page.component_id = 'component:group';
+  page.header = {...page.header, composite: false, frame_revision: 'opaque group frame',
+    solution_order: null, solution_order_known: false,
+    solution_orders: {robot_0: null, robot_1: [3, 1]}};
+  page.placements = [{...page.placements[0], index: 0, component_id: page.component_id,
+    robot_id: null, run_id: null, solution_order: null}];
+  page.submaps = page.submaps.map((s: any) => ({...s, placement: 0}));
+  const parsed = parseReplicaStreamPage(page);
+  const model = new ReplicaSubmapModel();
+  model.apply(parsed);
+  assert.equal(model.placements.get(0)!.run_id, null);
+  assert.equal(model.header!.solution_order, null);
+  assert.deepEqual(model.header!.solution_orders, {robot_0: null, robot_1: [3, 1]});
+  assert.equal(model.header!.frame_revision, 'opaque group frame');
+  page.header.solution_order = [3, 1];
+  page.header.solution_order_known = true;
+  page.placements[0].solution_order = [3, 1];
+  assert.deepEqual(parseReplicaStreamPage(page).placements[0].solution_order, [3, 1]);
+});
+test('non-composite owner placements retain the run and permit an unknown optimizer order', () => {
+  const page = structuredClone(fixtures[0].response.body);
+  const placement = page.placements[0];
+  page.robot_id = placement.robot_id;
+  page.component_id = placement.component_id;
+  page.header = {...page.header, composite: false, solution_order: null,
+    solution_order_known: false, solution_orders: {[placement.robot_id]: null}};
+  page.placements = [{...placement, index: 0, solution_order: null}];
+  page.submaps = [];
+  page.transforms = '';
+  const parsed = parseReplicaStreamPage(page);
+  assert.equal(parsed.placements[0].run_id, placement.run_id);
+  assert.equal(parsed.placements[0].robot_id, page.robot_id);
+  assert.equal(parsed.placements[0].solution_order, null);
+  const order: [number, number] | null = parsed.header.solution_orders![page.robot_id];
+  assert.equal(order, null);
+  for (const run_id of [undefined, 7, '']) {
+    page.placements[0].run_id = run_id;
+    assert.throws(() => parseReplicaStreamPage(page), /placement/);
   }
 });
