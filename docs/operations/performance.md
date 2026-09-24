@@ -829,24 +829,38 @@ follow-up. None of this work runs on the event loop.
 `/api/map/status` answers within 100 ms (about 20 ms measured) while
 correction publications of 1000 submaps ingest.
 
-### Longest GIL hold per keyframe (`--gil`)
+### Sampled scheduling latency per keyframe (`--latency`)
 
-The benchmark's `--gil` option runs a probe thread that sleeps 1 ms at a
-time. The longest gap between its wake-ups is the longest time another
-thread kept the GIL, which is how long the event loop would wait. The
-option also records the longest cyclic garbage collection in each stage.
+The benchmark's `--latency` option runs a probe thread that sleeps 1 ms at a
+time and records its longest late wake-up. A gap is time the probe could not
+run, for any of these reasons:
 
-These are correction keyframes, 4 robots × 4000 submaps, over 3 runs:
+- another thread held the GIL;
+- the garbage collector ran;
+- the OS scheduled something else.
 
-| stage | longest hold | of which garbage collection |
+This is a **sample** of the latency an event loop would see. It is not an
+exact GIL hold and not an upper bound. Each gap is kept under every stage
+that was active during it, or as outside any stage. The benchmark publishes
+deltas as decoded objects, so the publish route's request JSON decoding is
+not covered.
+
+These are correction keyframes, 4 robots × 4000 submaps. Three runs were
+made with the earlier version of the probe, which charged a gap to the
+stage active when the probe woke:
+
+| stage at wake-up | largest gap observed | longest garbage collection in that stage |
 |---|---|---|
-| ingest | 62-93 ms | about 61 ms |
-| index refresh | 12-28 ms | 0 |
-| raster tick | 7-10 ms | 0 |
+| ingest | 62, 67 and 93 ms over the three runs; the saved run shows 61.8 ms | 60.9 ms (saved run) |
+| index refresh | 12–28 ms | 0 |
+| raster tick | 7–10 ms | 0 |
 | stream page, live registration | up to 6 ms | 0 |
 
-The longest hold is a garbage collection pass over the whole process heap
-(about 1 GB resident at this size), not a step of the map pipeline, which
-yields within about 12 ms. At 1000 submaps per robot the longest hold is
-15 ms. `test_replica_ingest_responsiveness.py` checks `/api/map/status`
-latency while correction publications of 1000 submaps ingest.
+In the saved run the largest gap coincides with a garbage-collection pass
+over the process heap (about 1 GB resident). Garbage-collection pauses are
+real latency whatever work triggers them. At 1000 submaps per robot the
+largest sampled gap was 15 ms.
+
+`test_replica_ingest_responsiveness.py` measures `/api/map/status` over HTTP
+while correction publications of 1000 submaps ingest, request decoding
+included. Latency at 4000 submaps is to be measured live on tuf.
