@@ -27,3 +27,18 @@ test('one new keyframe delta fetches its chunks and touches only its slot',async
  }
  assert.deepEqual(results[0],results[1]);
 });
+test('chunk queue composes each pending centre once per sort and only new centres per page', t=>{
+ t.mock.timers.enable({apis:['setTimeout','Date']});
+ const terrain=new VoxelTerrain();const load=new ReplicaStreamLoad({terrain,worker:{postMessage(){}},fetch:(async()=>new Promise(()=>{})) as typeof fetch,onUpdate(){},requestRender(){}});
+ load.start(selection);let compositions=0;const world=load.model.world.bind(load.model);load.model.world=slot=>{compositions++;return world(slot);};
+ const chunks=['a','b'].map(c=>({...source.submaps[0].chunks[0],sha256:c.repeat(64)}));
+ const records=(first:number,count:number)=>Array.from({length:count},(_,i)=>({...source.submaps[0],slot:first+i,placement:0,submap_id:`r/run/${first+i}`,chunks}));
+ try {
+  load.apply(parseReplicaStreamPage({...source,submaps:records(0,2000),transforms:transforms(2000)}));
+  assert.equal(compositions,2000+4000);
+  compositions=0;load.apply(parseReplicaStreamPage({...source,reset:false,cursor:'page-two',placements:[],submaps:records(2000,512),transforms:transforms(512,2000)}));
+  assert.equal(compositions,512+1024);
+  compositions=0;load.setFocus([10,0,0]);load.apply(parseReplicaStreamPage({...source,reset:false,cursor:'focus',placements:[],submaps:[],transforms:''}));
+  assert.equal(compositions,5024-4);
+ } finally {load.dispose();terrain.dispose();}
+});

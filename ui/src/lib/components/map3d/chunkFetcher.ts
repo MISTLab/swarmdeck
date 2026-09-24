@@ -22,6 +22,7 @@ interface Pending {
     due: number;
     controller?: AbortController;
     done: boolean;
+    distance: number;
 }
 interface Options {
     fetch?: typeof fetch;
@@ -50,11 +51,37 @@ export class ChunkFetcher {
         const key = chunkKey(request.slot, request.ref.sha256);
         if (this.entries.has(key))
             return;
-        this.entries.set(key, { request, attempts: 0, due: 0, done: false });
-        this.dirty = true;
+        const pending = { request, attempts: 0, due: 0, done: false, distance: 0 };
+        this.entries.set(key, pending);
+        if (!this.dirty) this.enqueue(pending);
     }
-    remove(key: string) { const p = this.entries.get(key); p?.controller?.abort(); if (p)
-        this.failed.delete(p); this.entries.delete(key); this.dirty = true; }
+    remove(key: string) {
+        const pending = this.entries.get(key);
+        if (!pending) return;
+        pending.controller?.abort();
+        this.failed.delete(pending);
+        this.entries.delete(key);
+        const index = this.queue.indexOf(pending);
+        if (index >= 0) this.queue.splice(index, 1);
+    }
+    private distance(pending: Pending) {
+        const center = pending.request.center;
+        const position = typeof center === 'function' ? center() : center;
+        return position.reduce((sum, n, i) => sum + (n - this.focus[i]) ** 2, 0);
+    }
+    private compare(a: Pending, b: Pending) {
+        return a.distance - b.distance || b.request.observedAtNs - a.request.observedAtNs;
+    }
+    private enqueue(pending: Pending) {
+        pending.distance = this.distance(pending);
+        let low = 0, high = this.queue.length;
+        while (low < high) {
+            const middle = (low + high) >>> 1;
+            if (this.compare(this.queue[middle], pending) <= 0) low = middle + 1;
+            else high = middle;
+        }
+        this.queue.splice(low, 0, pending);
+    }
     setFocus(focus: [
         number,
         number,
@@ -78,8 +105,9 @@ export class ChunkFetcher {
             return;
         clearTimeout(this.timer);
         if (this.dirty || this.dequeues >= 64) {
-            const distance = (p: Pending) => (typeof p.request.center === 'function' ? p.request.center() : p.request.center).reduce((sum, n, i) => sum + (n - this.focus[i]) ** 2, 0);
-            this.queue = [...this.entries.values()].filter(p => !p.done && !p.controller).sort((a, b) => distance(a) - distance(b) || b.request.observedAtNs - a.request.observedAtNs);
+            this.queue = [...this.entries.values()].filter(p => !p.done && !p.controller);
+            for (const pending of this.queue) pending.distance = this.distance(pending);
+            this.queue.sort((a, b) => this.compare(a, b));
             this.dirty = false;
             this.dequeues = 0;
         }
@@ -126,7 +154,7 @@ export class ChunkFetcher {
             p.due = Date.now() + [2000, 8000, 30000, 60000][Math.min(p.attempts++, 3)];
             if (this.entries.get(chunkKey(p.request.slot, p.request.ref.sha256)) === p) {
                 this.failed.add(p);
-                this.queue.push(p);
+                if (!this.dirty) this.enqueue(p);
             }
         }
         finally {
