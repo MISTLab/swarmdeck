@@ -8,17 +8,21 @@ stream-enabled server. The Inspector and 2D raster paths are unchanged.
   a complete stream is polled conditionally every 2 seconds.
 - Each page and chunk has its own 15-second timeout. A failed request never
   clears arrived geometry. Chunk retries continue indefinitely while selected;
-  successful transport responses reactivate waiting retries.
+  failure-to-success transport transitions reactivate waiting retries. Healthy
+  conditional polls do not reset a failing chunk's capped backoff.
 - Chunk requests use the existing immutable URLs with `force-cache`, four at
   a time. The nearest bounds centre to the followed/camera focus is prioritized.
 - A monotonic hash threshold bounds announced chunk bytes to 256 MiB. Point
-  strides only double. Quality changes reread immutable chunks through the
-  browser cache rather than retaining decoded full clouds on the main thread.
+  strides only double. Quality changes retain the metadata model, cursor and
+  polling cadence, and reread only immutable chunks through the browser cache
+  rather than retaining decoded full clouds on the main thread.
 - Points stay in local frames. Pose changes upload only the changed slot or
   placement matrix rows. Terrain workers retain local centroids and update
   16-metre tiles, comparing each pose with the transform used to build voxels.
 - Selection, quality and epoch changes fence worker replies by generation.
-  Hidden views pause requests and resume their held cursor.
+  Hidden views pause requests and resume their held cursor. Clearing a selection
+  forgets its display state so selecting it again bootstraps. Owner removals stay
+  in the current worker generation so queued tile tombstones remain applicable.
 - The status displays known submaps, downloaded/selected chunks, loading state,
   and the number waiting to retry. There is no announced submap total in the
   frozen stream header.

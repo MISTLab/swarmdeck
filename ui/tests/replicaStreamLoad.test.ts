@@ -118,3 +118,20 @@ test('owner removal preserves an in-flight tile tombstone from the same stream',
   assert.ok(messages.some(m=>m.op==='removeSlot'&&m.generation===generation));
  } finally {load.dispose();terrain.dispose();}
 });
+test('quality changes retain metadata and cursor and reissue only cached chunks',async t=>{
+ t.mock.timers.enable({apis:['setTimeout','Date']});const terrain=new VoxelTerrain(),requests:{cursor:string|null;etag:string|null}[]=[],caches:RequestCache[]=[],messages:any[]=[];
+ const load=new ReplicaStreamLoad({terrain,worker:{postMessage(m){messages.push(m);}},fetch:(async(url,options)=>{
+  if(String(url).includes('/stream/')){requests.push({cursor:new URL(String(url),'http://test').searchParams.get('cursor'),etag:new Headers(options?.headers).get('If-None-Match')});return requests.length===1?Response.json({...page,complete:true}):new Response(null,{status:304});}
+  caches.push(options!.cache!);return new Response(payload());
+ }) as typeof fetch,onUpdate(){},requestRender(){}});
+ try {
+  load.start(selection);await settle();const header=load.model.header,slots=[...load.model.slots.values()],cursor=load.client.cursor,generation=load.generation;
+  assert.equal(terrain.pointCount,8);load.setQuality('high');
+  assert.equal(load.model.header,header);assert.deepEqual([...load.model.slots.values()],slots);assert.equal(load.model.cursor,cursor);assert.equal(load.client.cursor,cursor);
+  await settle();assert.equal(requests.length,1);assert.equal(terrain.pointCount,8);assert.equal(load.generation,generation+1);
+  assert.deepEqual(caches,['force-cache','force-cache','force-cache','force-cache']);assert.equal(messages.filter(m=>m.op==='reset').at(-1).quality,'high');
+  t.mock.timers.tick(2000);await settle();assert.deepEqual(requests[1],{cursor,etag:`"${cursor}"`});
+  load.stop();const reads=caches.length,polls=requests.length;load.setQuality('low');await settle();assert.equal(caches.length,reads);assert.equal(requests.length,polls);assert.equal(load.client.cursor,cursor);
+  load.start(selection);await settle();assert.equal(terrain.pointCount,8);assert.equal(caches.length,reads+2);assert.deepEqual(requests.at(-1),{cursor,etag:`"${cursor}"`});
+ } finally {load.dispose();terrain.dispose();}
+});

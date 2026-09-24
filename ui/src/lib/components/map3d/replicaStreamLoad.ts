@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { ReplicaSubmapModel, matrix16 } from './replicaSubmapModel.ts';
 import { ReplicaStreamClient } from './replicaStreamClient.ts';
-import { ChunkSelection, chunkKey } from './chunkSelection.ts';
+import { ChunkSelection, chunkKey, type SelectedChunk } from './chunkSelection.ts';
 import { ChunkFetcher } from './chunkFetcher.ts';
 import { QUALITY, type Quality } from './terrainData.ts';
 import type { ReplicaStreamPage } from '../replicas/replicaStreamProtocol.ts';
@@ -97,9 +97,33 @@ export class ReplicaStreamLoad {
         this.model.clear();
         this.client.cursor = null;
     } this.selected = new ChunkSelection(undefined, QUALITY[this.quality].points); this.chunks.stop(); this.chunks = this.fetcher(); this.downloaded.clear(); this.options.terrain.clear(); this.send({ op: 'reset', quality: this.quality }); }
-    setQuality(quality: Quality) { if (quality === this.quality)
-        return; this.quality = quality; const selection = this.selection, active = this.active; this.stop(); this.reset(); if (active && selection)
-        this.start(selection); }
+    setQuality(quality: Quality) {
+        if (quality === this.quality) return;
+        this.quality = quality;
+        // Rebuild draw resources without restarting the metadata request or its cursor.
+        this.reset(false);
+        this.waiting = 0;
+        if (!this.active) this.chunks.pause();
+        for (const index of this.model.placements.keys()) this.place(index);
+        for (const slot of this.model.slots.keys()) this.position(slot, true);
+        const chunks = [...this.model.slots.values()].flatMap(s => s.chunks.map(c => ({...c, slot: s.slot})));
+        this.queueChunks(this.selected.update(chunks, []).added);
+        this.chunks.pump();
+        this.publish();
+        this.progress();
+        this.changed();
+    }
+    private place(index: number) {
+        const world = matrix16(this.model.placements.get(index)!.T_world_component);
+        this.options.terrain.points.setPlacement(index, world);
+        this.send({op: 'placement', index, world});
+    }
+    private position(slot: number, includeOwnerColor: boolean) {
+        const s = this.model.slots.get(slot)!;
+        const Tcs = matrix16(s.Tcs);
+        this.options.terrain.points.setSlot(slot, s.placement, Tcs, includeOwnerColor ? new THREE.Color(this.options.terrain.colorOf(s.owner)) : undefined);
+        this.send({op: 'slot', slot, placement: s.placement, Tcs});
+    }
     setFocus(focus: [
         number,
         number,
@@ -128,15 +152,10 @@ export class ReplicaStreamLoad {
         }
         this.frameRevision = page.header.frame_revision;
         this.loading = !page.complete;
-        for (const index of change.movedPlacements) {
-            const p = this.model.placements.get(index)!;
-            terrain.points.setPlacement(index, matrix16(p.T_world_component));
-            this.send({ op: 'placement', index, world: matrix16(p.T_world_component) });
-        }
+        for (const index of change.movedPlacements) this.place(index);
         for (const slot of new Set([...change.added, ...change.replaced, ...change.moved])) {
             const s = this.model.slots.get(slot)!;
-            terrain.points.setSlot(slot, s.placement, matrix16(s.Tcs), change.added.includes(slot) ? new THREE.Color(terrain.colorOf(s.owner)) : undefined);
-            this.send({ op: 'slot', slot, placement: s.placement, Tcs: matrix16(s.Tcs) });
+            this.position(slot, change.added.includes(slot));
             const T = this.model.world(slot);
             for (const corner of s.bounds) {
                 const [x, y, z] = [0, 4, 8].map(i => T[i] * corner[0] + T[i + 1] * corner[1] + T[i + 2] * corner[2] + T[i + 3]);
@@ -162,7 +181,15 @@ export class ReplicaStreamLoad {
         }
         if (this.selected.stride !== oldStride)
             terrain.points.setStride(this.selected.stride);
-        for (const c of delta.added) {
+        this.queueChunks(delta.added);
+        this.chunks.pump();
+        this.publish();
+        this.progress();
+        if (change.reset || change.added.length || change.replaced.length || change.removed.length || change.moved.length || change.movedPlacements.length)
+            this.changed();
+    }
+    private queueChunks(chunks: SelectedChunk[]) {
+        for (const c of chunks) {
             const s = this.model.slots.get(c.slot)!, ref = s.chunks.find(r => r.sha256 === c.sha256)!;
             const local = ref.bounds[0].map((n, i) => (n + ref.bounds[1][i]) / 2);
             const center = () => { const T = this.model.world(c.slot); return [0, 4, 8].map(i => T[i] * local[0] + T[i + 1] * local[1] + T[i + 2] * local[2] + T[i + 3]) as [
@@ -172,11 +199,6 @@ export class ReplicaStreamLoad {
             ]; };
             this.chunks.add({ slot: c.slot, ref, center, observedAtNs: s.observed_at_ns });
         }
-        this.chunks.pump();
-        this.publish();
-        this.progress();
-        if (change.reset || change.added.length || change.replaced.length || change.removed.length || change.moved.length || change.movedPlacements.length)
-            this.changed();
     }
     private publish() {
         const s = this.selection, h = this.model.header;
