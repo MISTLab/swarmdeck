@@ -117,3 +117,53 @@ it even while advertising its last good product. `mola/worker.json` and local
 `status.json.product_error` remain available for diagnosis. A failed attempt does
 not replace the last coherent product. Dashboard presentation consumes this field
 separately; it is not a new map authority or an automatic exploration stop.
+
+### Metric budget and adaptive resolution
+
+The 2,000,000 materialized-point limit is unchanged. Metric geometry starts at
+5 cm. When another distinct voxel would exceed that limit, the native loader
+merges cells at twice the resolution, transferring nodes without duplicating
+point storage. It selects the same deterministic lowest-Z/X/Y/source-id
+representative as the original compactor. Six coarsening steps are allowed, up
+to 3.2 m; a map still over budget there fails explicitly. Metadata and per-capture
+raw point limits are unchanged. Two hash bucket arrays coexist while merging,
+but at most the configured number of cell nodes exists.
+
+The native snapshot records the actual compaction resolution. The JSONL apply
+response and each `mola/index.json` artifact expose it as `metric_resolution_m`.
+The worker supplies that value on subsequent requests, including after native
+process restarts. Append builds and pose corrections never refine an existing
+component again. Failed publication restores the prior native resolution.
+Older products lacking the field are treated as the original 0.05 m resolution.
+
+**This is metric-only decimation.** Planner endpoint extrema, clearing evidence,
+qualified original rays, 0.20 m cells, and planner resource limits are unchanged.
+A native regression compares planner artifact SHA with and without metric
+coarsening. A planner that independently exhausts its own limits still fails
+rather than silently dropping safety evidence; that failure is `product_error`.
+
+Every rebuilt metric product is a complete immutable `.metricmap` with a fresh
+UUID path and SHA, atomically published with index-last ordering. Readers must
+replace the whole artifact (not patch old points). Source `geometry_revision`
+continues to identify original immutable captures; raw chunk replication and
+map streaming are unchanged. MGG consumes the independently checked `.sdpg`,
+not this metric artifact.
+
+Capacity probe (unit-data generator; **not a simulation**):
+
+```
+source /opt/ros/jazzy/setup.bash
+python3 src/swarmdeck_mapping/test/benchmark_metric_compaction.py 2000
+python3 src/swarmdeck_mapping/test/benchmark_metric_compaction.py 5000
+```
+
+It builds a real worker product from disjoint 2x2 m tiled floor patches, 1600
+returns per keyframe. Run each in a fresh process/container for independent peak
+RSS. At 1400/2000/5000 keyframes, the navigation-fix lane measured 0.10 m metric
+resolution, 6.784/5.966/19.250 s cold worker builds, and native peak RSS
+243/250/403 MiB, under a 1.5 GiB container limit. Full metric replacement sizes
+were 101935/143778/351868 bytes (compressible synthetic floor); planner products
+were 9.95/12.87/27.00 MB. These are capacity evidence, not live SubT performance
+or a guarantee of RSS for arbitrary terrain. The old 5 cm-only loader failed on
+the same 1400-keyframe fixture. The controller must verify SubT update cadence
+and four-peer aggregate memory on tuf.

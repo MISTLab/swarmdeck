@@ -216,9 +216,12 @@ def fake_runtime(tmp_path: Path, first_failure: str | None = None) -> Path:
                     "geometry_revision": manifest["geometry_revision"],
                     "submaps": len(manifest["submaps"]),
                     "points": 0,
+                    "metric_resolution_m": request.get("metric_resolution_m", 0.1),
                     "output_size_bytes": len(artifact),
                     "output_sha256": hashlib.sha256(artifact).hexdigest(),
                 }}
+                if {first_failure!r} == "finer_metric_second" and request_number == 2:
+                    response["metric_resolution_m"] = 0.05
                 if {first_failure!r} == "wrong_output_size_second" and request_number == 2:
                     response["output_size_bytes"] = len(artifact) + 1
                 if {first_failure!r} == "marker_hashes":
@@ -1584,3 +1587,50 @@ def test_epoch_advance_failure_tears_the_runtime_down_after_releasing_the_lock(
     with pytest.raises(WorkerError, match="robot map epoch advanced"):
         worker.process_peer(peer)
     assert probes and all(probes), probes
+
+
+def test_metric_resolution_is_published_and_restored_after_restart(tmp_path):
+    peer = tmp_path / MISSION / "robot_0"
+    write_snapshot(peer, "a" * 64, [manifest("component:a", 1)])
+    importer = fake_runtime(tmp_path)
+    worker = MolaWorker(tmp_path, mission_id=MISSION, importer=importer)
+    try:
+        assert worker.run_once() == {}
+    finally:
+        worker.close()
+    index = json.loads((peer / "mola/index.json").read_text())
+    assert index["artifacts"][0]["metric_resolution_m"] == 0.1
+    write_snapshot(peer, "b" * 64, [manifest("component:a", 2)])
+    worker = MolaWorker(tmp_path, mission_id=MISSION, importer=importer)
+    try:
+        assert worker.run_once() == {}
+    finally:
+        worker.close()
+    requests = [
+        json.loads(line)
+        for line in (tmp_path / "requests.log").read_text().splitlines()
+    ]
+    applies = [request for request in requests if request["op"] == "apply"]
+    assert applies[-1]["metric_resolution_m"] == 0.1
+    newer = json.loads((peer / "mola/index.json").read_text())
+    assert newer["artifacts"][0]["metric_resolution_m"] == 0.1
+    assert newer["artifacts"][0]["path"] != index["artifacts"][0]["path"]
+
+
+def test_native_metric_resolution_must_not_regress(tmp_path):
+    peer = tmp_path / MISSION / "robot_0"
+    write_snapshot(peer, "a" * 64, [manifest("component:a", 1)])
+    worker = MolaWorker(
+        tmp_path,
+        mission_id=MISSION,
+        importer=fake_runtime(tmp_path, "finer_metric_second"),
+    )
+    try:
+        worker.process_peer(peer)
+        before = (peer / "mola/index.json").read_bytes()
+        write_snapshot(peer, "b" * 64, [manifest("component:a", 2)])
+        with pytest.raises(WorkerError, match="metric resolution regressed"):
+            worker.process_peer(peer)
+        assert (peer / "mola/index.json").read_bytes() == before
+    finally:
+        worker.close()
