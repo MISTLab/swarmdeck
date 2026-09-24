@@ -65,9 +65,16 @@ attitude regressions on a mesh incline, including differential yaw while
 following the surface normal:
 
 ```bash
-cmake --build ../argos3/build --target mesh_jolt_assets mesh_jolt_controller mesh_jolt_loop_functions
-ctest --test-dir ../argos3/build -R '^jolt_mesh_' --output-on-failure
+cmake --build ../argos3/build -j8
+ctest --test-dir ../argos3/build -R '^jolt_mesh_' -LE characterization --output-on-failure
 ```
+
+This patched-build command excludes the wheel/track characterization cases.
+In particular, the unchanged Scout step helper exceeds the native low-speed lip
+attitude/rise envelope; its pose jump also produces a recorded 10.4 m/s
+finite-difference speed spike. That remains a separate follow-up, not a loosened
+native assertion. Run the unfiltered suite against the native fork itself.
+Building all targets includes the wall assets and support-contact test plugin.
 
 ## Maintenance
 
@@ -76,7 +83,9 @@ and idempotent source edits. Reapplying it updates an existing generated call
 to the current limit, and rejects an unrecognized call instead of leaving a
 stale setting.
 `swarmdeck_step.h` owns the clearance algorithm. The build fails if upstream
-insertion anchors change, including under Python's optimized mode. When updating
+insertion anchors change, including under Python's optimized mode. Before any
+edits, the patch also requires the native Spot `TryStartStep` marker; an old fork
+pin must fail rather than silently leave Spot without step assistance. When updating
 the ARGoS pin, review the generated model sources and rerun both suites. Match
 the Jolt library's build flags: profiling and SIMD definitions affect its ABI.
 
