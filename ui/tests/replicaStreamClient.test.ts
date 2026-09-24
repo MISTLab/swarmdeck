@@ -31,3 +31,13 @@ test('success reports recovery only when the preceding stream response failed',a
  const client=new ReplicaStreamClient({fetch:(async()=>{if(++calls===2)throw Error('offline');return new Response(null,{status:304});}) as typeof fetch,onPage(){},onSuccess(value){recovered.push(value);}});
  try {client.start(selection);await settle();t.mock.timers.tick(2000);await settle();t.mock.timers.tick(1000);await settle();t.mock.timers.tick(2000);await settle();assert.deepEqual(recovered,[false,true,false]);}finally{client.stop();}
 });
+test('HTTP 400 discards a malformed cursor and bootstraps without a conditional header',async t=>{
+ t.mock.timers.enable({apis:['setTimeout','Date']});const requests:{cursor:string|null;etag:string|null}[]=[],pages:string[]=[];
+ const client=new ReplicaStreamClient({fetch:(async(url,options)=>{
+  requests.push({cursor:new URL(String(url),'http://test').searchParams.get('cursor'),etag:new Headers(options?.headers).get('If-None-Match')});
+  return requests.length===1?Response.json({error:'malformed cursor'},{status:400}):Response.json({...fixture,reset:true,complete:true,cursor:'bootstrapped'});
+ }) as typeof fetch,onPage(p){pages.push(p.cursor);}});
+ try {client.cursor='bad';client.start(selection);await settle();assert.equal(client.cursor,null);
+  t.mock.timers.tick(1000);await settle();assert.deepEqual(requests,[{cursor:'bad',etag:'"bad"'},{cursor:null,etag:null}]);assert.deepEqual(pages,['bootstrapped']);assert.equal(client.cursor,'bootstrapped');
+ } finally {client.stop();}
+});

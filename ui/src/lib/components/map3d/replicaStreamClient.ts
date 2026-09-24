@@ -50,6 +50,7 @@ export class ReplicaStreamClient {
                 return;
             }
             if (!response.ok) {
+                if (response.status === 400) this.cursor = null;
                 if (response.status === 409) {
                     const body = await response.json();
                     delay = Number.isFinite(body.retry_ms) ? Math.max(1000, body.retry_ms) : 2000;
