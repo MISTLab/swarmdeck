@@ -38,12 +38,28 @@ missing. A missing or stale delta base returns `409` with `resync: true`; the
 publisher recovers with a full envelope. The server checks the base again at
 commit and exposes only a fully reconstructed, chunk-complete publication.
 
-The server raster retains aggregate height histograms and swept-free cells.
-Appends integrate only new submaps; corrections and removals rebuild the scope.
-Historical raw-point count is no longer the raster admission limit. Heights
-start in 1 mm bins and coarsen by powers of two only when a cell exceeds 512
-populated bins, preserving counts and all height bands. Represented cells and
-histogram bins remain bounded. A large cold rebuild can still be expensive.
+The store keeps each owner's last decoded publication, so a delta is expanded
+without decoding the stored manifest again, and it stats only chunks the
+previous revision did not declare. Each publication's change set (upserted,
+pose-updated and removed submap ids per component) is kept in a short
+per-owner journal. Normalisation is incremental per owner: a submap whose
+geometry is unchanged costs a comparison, a moved one a transform check; an
+invalid publication falls back to the reference parse and its errors.
+
+The server raster keeps, per robot, additive tiles (64 x 64 cells of 0.2 m)
+of point counts per cell and 1 cm height bin, plus ray-sweep counts: one set in
+the robot's component frame (`robot:<id>`, and a verified merge's
+`component:<id>`), one placed in the world for a deployment-composite member.
+Every 3 s it reads each robot's changes from the replica index's owner stream
+and touches only those submaps: new or replaced geometry is added and the old
+contribution subtracted exactly, from chunks it pins in the store until then.
+A transform that moves a submap by one cell (0.2 m) or more marks it stale; a
+robot's stale submaps are corrected at most every 10 s, and the whole robot is
+rebuilt when more than half are stale (a loop closure). A chunk that cannot be
+read for a subtraction rebuilds that robot only. Only dirty tiles are
+re-classified; the PNG is encoded when the raster is published. The refresh
+report carries `stale_slots` and `oldest_stale_s`: a stale submap can be
+arbitrarily far off until its correction completes.
 
 Local 2D maps use `robot:<selected robot>` and contain only that robot's owned
 submaps, even in a merged component. Missing local scopes remain pending; the UI
@@ -84,6 +100,48 @@ that case and does not draw a new overlay.
 Views also expose `solution_order_known`. Current publications set it to true;
 an older publication without a solution order remains available for read-only
 inspection with the flag false, but cannot qualify live overlays or goals.
+
+The view is encoded once per publication identity, in a worker thread, and
+carries an `ETag`; a request with a matching `If-None-Match` gets `304`. The
+catalogue carries the digest of its bytes as its `ETag` in the same way.
+
+Follow one component as a paged change feed:
+
+```text
+GET /api/autonomy/replicas/components/stream/<mission UUID>?component_id=<ID>
+    [&robot_id=<robot>] [&cursor=<opaque>] [&max_records=<1..4096, default 512>]
+If-None-Match: "<cursor>"
+```
+
+`component_id` is a catalogue component, or `deployment:<mission>` for the
+deployment composite; `robot_id` limits a component to that owner's submaps.
+Without a cursor the server answers a bootstrap, newest submaps first; each page
+names the `cursor` to send next and whether the stream is `complete`. A client
+at the head that sends its cursor as `If-None-Match` gets a `304` of a few
+hundred bytes. A cursor stays valid through network failures and `409`
+(syncing or conflicting publishers, with `retry_ms`); a server restart, a
+frame change of a real component or a map reset starts a new epoch, and the
+next page says `reset: true`. Transforms move on the stream only when a
+submap's farthest point moved 2 cm or more. The normative protocol, with
+golden request and response fixtures, is
+`server/tests/fixtures/replica_stream/PROTOCOL.md`.
+
+## Server cost per publication
+
+What a keyframe costs on the server no longer grows with the map, except:
+
+- ingest hashes and stores the publishing robot's whole manifest (its snapshot
+  id is a hash of it), about 100 ms at 1000 submaps;
+- normalisation checks every transform the robot re-sent;
+- the replica index finds a stream's changes by comparing the assembled
+  records with its last state, a dictionary comparison per record;
+- the 2D raster re-encodes a changed scope's PNG, and a loop closure
+  re-rasterises the robots it moved.
+
+`server/benchmarks/replica_stream_bench.py` replays a growing map and prints
+each stage's cost; `server/tests/test_replica_stream_cost.py` pins the
+per-keyframe counters. On a live system, watch the raster `seq` interval (about
+3 s), idle 3D stream requests (304s) and `/api/map/status` latency.
 
 ## Map behavior
 
