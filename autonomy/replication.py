@@ -1211,6 +1211,21 @@ class ReplicaStore:
     def publish(self, envelope: dict) -> bool:
         if not isinstance(envelope, dict):
             raise ValueError("Manifest must be an object")
+        if envelope.get("kind") != "delta":
+            return self._publish(envelope)
+        owner = (envelope.get("robot_id"), envelope.get("session_id"))
+        try:
+            return self._publish(envelope)
+        except BaseException:
+            # The fragments were built for a publication that was not
+            # stored: drop them, so a rejected delta (and what it tracked
+            # for the next cleanup) leaves nothing behind. The next delta
+            # encodes this owner's submaps again.
+            with self.lock:
+                self._fragments.pop(owner, None)
+            raise
+
+    def _publish(self, envelope: dict) -> bool:
         delta_base = change = body = references = None
         if envelope.get("kind") == "delta":
             delta_base = envelope.get("base_revision")

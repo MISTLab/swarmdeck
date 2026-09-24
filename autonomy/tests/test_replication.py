@@ -758,3 +758,39 @@ def test_canonical_fragments_hold_only_current_chunks_under_churn(tmp_path):
         assert max(sizes) == (3, 3)
     finally:
         store.close()
+
+
+def test_rejected_deltas_leave_no_fragments_behind(tmp_path):
+    """Round 3 #1: deltas whose snapshot id does not match, each naming new
+    chunk hashes, neither grow the fragment caches nor change what is stored."""
+    session = str(uuid4())
+    data, history = _history(session, 3)
+    store = ReplicaStore(tmp_path)
+    try:
+        for raw in set(data):
+            store.put_chunk(hashlib.sha256(raw).hexdigest(), raw)
+        base = map_envelope(session, 1, history[:2], _chunks(history[:2]))
+        assert store.publish(base)
+        good = map_envelope(session, 2, history, _chunks(history))
+        assert store.publish(ReplicaClient._delta(base, good))
+        committed = store.get("robot_0", session)
+        owner = ("robot_0", session)
+        for attempt in range(50):
+            fake = f"{attempt:064x}"
+            live = history + [submap(session, 10 + attempt, fake)]
+            current = map_envelope(session, 3, live, _chunks(live))
+            delta = ReplicaClient._delta(good, current)
+            delta["snapshot_delta"]["snapshot_id"] = "f" * 64
+            with pytest.raises(ValueError, match="snapshot_id"):
+                store.publish(delta)
+            fragments = store._fragments.get(owner)
+            assert fragments is None or len(fragments._chunks) <= 3
+        assert store.get("robot_0", session) == committed
+        # The next valid delta still publishes, and caches only what it holds.
+        final = map_envelope(session, 3, history[:2], _chunks(history[:2]))
+        assert store.publish(ReplicaClient._delta(good, final))
+        fragments = store._fragments[owner]
+        assert len(fragments._chunks) <= 2 and not fragments._used
+        assert store.get("robot_0", session) == final
+    finally:
+        store.close()
