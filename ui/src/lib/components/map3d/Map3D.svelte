@@ -28,13 +28,13 @@
   import { trails as trailStore } from '$lib/stores/trails.svelte';
   import { actions } from '$lib/api/connection';
   import { robotDisplayName } from '$lib/robotDisplayName';
-  import { QUALITY, type Quality, type TerrainData } from './terrainData';
+  import { QUALITY, type Quality } from './terrainData';
   import {
     replicaSelectionKey,
-    type ReplicaTacticalCloud,
     type ReplicaTacticalSelection
   } from './replicaTactical';
-  import { ReplicaCloudLoad } from './replicaCloudLoad';
+  import { ReplicaStreamLoad, type StreamCloud } from './replicaStreamLoad';
+  import { CeilingCut } from './ceilingCut';
   import { postLiveReplicaGoal } from './liveReplicaFrame';
   import { liveTelemetryMapRobot, liveTelemetryTransform } from './liveTelemetry';
   import { Map3DScene } from './Map3DScene';
@@ -89,7 +89,7 @@
   let points = $state(0);
   let voxels = $state(0);
   let robotsOnCloud = $state<string[]>([]);
-  let replicaCloud = $state<Pick<ReplicaTacticalCloud, 'view' | 'partial' | 'frameKey'> | null>(null);
+  let replicaCloud = $state<StreamCloud | null>(null);
   let error = $state<string | null>(null);
 
   // Render & Color Modes
@@ -176,6 +176,7 @@
   }
 
   export function setCeiling(height: number) {
+    ceilingCut.setManual();
     ceilingCutoff = height;
     if (scene) {
       scene.setCeiling(height);
@@ -233,37 +234,21 @@
   let worker: Worker | null = null;
   let lastScope: string | null = null;
   let mounted = $state(false);
-  // The replica point cloud, loaded by replicaCloudLoad.ts. A selection or
-  // frame change rebuilds at once through the direct fetchCloud() calls;
-  // geometry-only revisions are picked up on its slower cadence.
-  const cloudLoad = new ReplicaCloudLoad(
-    { selection: () => tacticalReplica, hasScene: () => scene !== null },
-    prepareCloud
-  );
-  let renderedOwnerIds: string[] = [];
+  let streamLoad: ReplicaStreamLoad | null = null;
+  let streamProgress = $state('');
+  let fitPending = true;
+  const ceilingCut = new CeilingCut();
   const seenMapEpochs = new Map<string, string>();
   $effect(() => {
-    const epochs = mapStore.robotMapEpochs;
-    for (const [robotId, epoch] of Object.entries(epochs)) {
+    for (const [robotId, epoch] of Object.entries(mapStore.robotMapEpochs)) {
       if (seenMapEpochs.get(robotId) === epoch) continue;
       seenMapEpochs.set(robotId, epoch);
-      const owner = renderedOwnerIds.indexOf(robotId);
-      cloudLoad.cancel();
-      if (owner >= 0) {
-        scene?.terrain.removeOwner(owner, quality);
-        scene?.gaussians.clear();
-      }
-      points = scene?.terrain.pointCount ?? 0;
-      voxels = scene?.terrain.voxelCount ?? 0;
-      robotsOnCloud = robotsOnCloud.filter(id => id !== robotId);
-      cloudLoad.forgetRevision(true);
+      streamLoad?.removeOwner(robotId);
+      scene?.gaussians.clear();
       gaussianFetch.forget();
-      scene?.layers.invalidate();
       requestRender();
-      void fetchCloud();
     }
   });
-  let firstCloud = true;
 
   function gaussianScope() {
     if (!tacticalReplica) return '';
@@ -285,12 +270,12 @@
     mapStore.viewMode === 'global'
   );
 
-  function replicaPublicationLabel(view: ReplicaTacticalCloud['view']) {
+  function replicaPublicationLabel(view: StreamCloud['view']) {
     if (isDeploymentComposite(view.component_id)) return 'deployment composite';
     return view.scope === 'fleet' ? 'fleet snapshot' : `replica r${view.revision}`;
   }
 
-  function replicaPublicationTitle(view: ReplicaTacticalCloud['view']) {
+  function replicaPublicationTitle(view: StreamCloud['view']) {
     if (isDeploymentComposite(view.component_id) && view.snapshot_id) {
       return `Composite of ${view.sources?.length ?? 0} robot components placed by surveyed start poses; not a verified merge (${view.snapshot_id.slice(0, 12)})`;
     }
@@ -299,85 +284,9 @@
       : undefined;
   }
 
-  function prepareCloud(
-    id: number,
-    signal: AbortSignal,
-    positions: Float32Array,
-    owners: Uint8Array,
-    rgb?: Uint8Array
-  ) {
-    return new Promise<TerrainData>((resolve, reject) => {
-      worker!.onmessage = (
-        e: MessageEvent<{ id: number; data: TerrainData; error?: string }>
-      ) => {
-        if (e.data.id === id)
-          e.data.error ? reject(new Error(e.data.error)) : resolve(e.data.data);
-      };
-      worker!.onerror = () => reject(new Error('Map preparation failed'));
-      signal.addEventListener(
-        'abort',
-        () => reject(new DOMException('Aborted', 'AbortError')),
-        { once: true }
-      );
-      worker!.postMessage({ id, positions, owners, rgb, quality }, [
-        positions.buffer,
-        owners.buffer,
-        ...(rgb ? [rgb.buffer] : [])
-      ]);
-    });
-  }
-
-  function displayTerrain(data: TerrainData, names: string[], rgbPresent: boolean, resetView: boolean) {
-    if (!scene) return;
-    renderedOwnerIds = names;
-    hasRgb = rgbPresent;
-    if (!hasRgb && colorMode === 'camera') setColorMode('elevation');
-    const bounds = scene.terrain.build(data, names.map((id) => fleet.colorOf(id)));
-    scene.layers.invalidate();
-    points = scene.terrain.pointCount;
-    voxels = scene.terrain.voxelCount;
-    robotsOnCloud = names;
-    ceilingMin = bounds.minZ;
-    ceilingMax = Math.max(bounds.maxZ, bounds.minZ + 0.1);
-    if (resetView && points) {
-      // The opening cut hides the ceiling of a single-storey interior. It is
-      // measured from the floor the points stand on (their 10th z-percentile),
-      // not the lowest point: a descending tunnel or a drifting robot's frame
-      // puts the minimum metres below the floor, and a cut 2.3 m above that
-      // left only the deepest fragment visible. A map spanning more than one
-      // storey has no single plane to open it with, so it starts uncut.
-      const zs = Array.from({ length: points }, (_, i) => data.xyz[i * 3 + 2]).sort((a, b) => a - b);
-      const floor = zs[Math.floor(zs.length * 0.1)];
-      ceilingCutoff = ceilingMax - floor > 4.0 ? ceilingMax + 0.2 : Math.min(ceilingMax + 0.2, floor + 2.3);
-      scene.setCeiling(ceilingCutoff);
-      scene.fitMap();
-      firstCloud = false;
-    }
-    requestRender();
-  }
-
-  async function fetchCloud() {
-    if (!scene || !worker || !active || document.hidden || cloudLoad.busy || !tacticalReplica) return;
-    if (waitingForGlobalComponent) return;
-    const result = await cloudLoad.load();
-    if (!result) return;
-    if (result.kind === 'current') {
-      error = null;
-      return;
-    }
-    if (result.kind === 'failed') {
-      error = result.message;
-      return;
-    }
-    const { data, cloud, resetView } = result;
-    try {
-      displayTerrain(data, cloud.ownerIds, Boolean(cloud.rgb), resetView);
-      cloudLoad.commit(cloud);
-      replicaCloud = { view: cloud.view, partial: cloud.partial, frameKey: cloud.frameKey };
-      error = null;
-    } catch (cause) {
-      error = cause instanceof Error ? cause.message : String(cause);
-    }
+  function startStream() {
+    if (!scene || !streamLoad || !active || document.hidden || !tacticalReplica || waitingForGlobalComponent) return;
+    streamLoad.start(tacticalReplica);
   }
 
   const gaussianFetch = new GaussianFetch({ scope: gaussianScope, hasScene: () => scene !== null });
@@ -439,9 +348,7 @@
         gaussianStatus = `${gaussianCount.toLocaleString()} Gaussian splats`;
       }
     }
-    cloudLoad.abort();
-    if (tacticalReplica) cloudLoad.requireRebuild();
-    void fetchCloud();
+    streamLoad?.setQuality(value);
   }
 
   $effect(() => {
@@ -449,18 +356,18 @@
     if (!mounted || !active) return;
     if (currentScope === lastScope) return;
     lastScope = currentScope;
-    cloudLoad.cancel();
-    cloudLoad.forgetRevision(false);
+    streamLoad?.forget();
+    fitPending = true;
+    ceilingCut.reset();
     replicaCloud = null;
     gaussianFetch.abort();
     gaussianFetch.forget();
     gaussianBuffer = null;
-    scene?.terrain.clear();
     scene?.gaussians.clear();
     points = 0;
     voxels = 0;
     gaussianCount = 0;
-    void fetchCloud();
+    startStream();
     if (renderMode === 'gaussians') void fetchGaussians();
   });
 
@@ -638,13 +545,14 @@
       detectionScreenPos = null;
     }
 
+    streamLoad?.setFocus([scene.target.x, scene.target.y, scene.target.z]);
     scene.render();
   }
 
   function pauseScene() {
     // Whatever changed while the map was away is drawn once on return.
     renderLoop.pause();
-    cloudLoad.cancel();
+    streamLoad?.stop();
     gaussianFetch.abort();
   }
 
@@ -652,7 +560,7 @@
     if (!scene || !active || document.hidden) return;
     scene.resize();
     requestRender();
-    void fetchCloud();
+    startStream();
     if (renderMode === 'gaussians') void fetchGaussians();
   }
 
@@ -726,6 +634,47 @@
     }
 
     worker = new Worker(new URL('./terrain.worker.ts', import.meta.url), { type: 'module' });
+    scene.terrain.colorOf = id => fleet.colorOf(id);
+    streamLoad = new ReplicaStreamLoad({
+      terrain: scene.terrain, worker,
+      onUpdate(cloud, resetView) {
+        if (resetView && replicaCloud && replicaCloud.frameKey !== cloud.frameKey) ceilingCut.reset();
+        replicaCloud = cloud;
+        fitPending ||= resetView;
+        robotsOnCloud = [...new Set(cloud.view.sources?.map(s => s.robot_id) ?? [])];
+      },
+      onError(message) { error = message; },
+      onProgress(known, downloaded, selected, waiting, loading) {
+        streamProgress = `${known} known submaps · ${downloaded}/${selected} chunks${loading ? ' · loading…' : ''}${waiting ? ` · ${waiting} retrying` : ''}`;
+      },
+      requestRender() {
+        if (!scene) return;
+        points = scene.terrain.pointCount;
+        voxels = scene.terrain.voxelCount;
+        const bounds = scene.terrain.bounds;
+        ceilingMin = bounds.minZ;
+        ceilingMax = Math.max(bounds.maxZ, bounds.minZ + 0.1);
+        hasRgb = streamLoad?.hasRgb ?? false;
+        if (!hasRgb && colorMode === 'camera') setColorMode('elevation');
+        const opening = ceilingCut.automatic(scene.terrain.floorZ, ceilingMax);
+        if (opening !== null) {
+          ceilingCutoff = opening;
+          scene.setCeiling(opening);
+        }
+        if (fitPending && points) {
+          scene.fitMap();
+          fitPending = false;
+        }
+        scene.layers.invalidate();
+        requestRender();
+      }
+    });
+    streamLoad.setQuality(quality);
+    worker.onmessage = event => {
+      if (event.data.generation !== streamLoad?.generation) return;
+      if (event.data.error) error = event.data.error;
+      else streamLoad?.receive(event.data);
+    };
     scene.gaussians.group.visible = renderMode === 'gaussians';
     scene.gaussians.onDirty = () => requestRender();
     mounted = true;
@@ -733,13 +682,6 @@
       () => renderMode === 'gaussians' && void fetchGaussians(),
       5000
     );
-    const poll = window.setInterval(() => {
-      if (!active) return;
-      if (cloudLoad.due()) {
-        void fetchCloud();
-      }
-    }, 1000);
-
     const ro = new ResizeObserver(() => {
       if (!active || document.hidden) return;
       scene?.resize();
@@ -752,13 +694,14 @@
 
     return () => {
       mounted = false;
-      cloudLoad.cancel();
+      streamLoad?.stop();
       mapRobots.setCloud(false, '', null);
       gaussianFetch.abort();
       worker?.terminate();
       worker = null;
       window.clearInterval(splatPoll);
-      window.clearInterval(poll);
+      streamLoad?.dispose();
+      streamLoad = null;
       renderLoop.stop();
       document.removeEventListener('visibilitychange', onVisibility);
       ro.disconnect();
@@ -826,6 +769,7 @@
             {replicaCloud.view.selected?.frame_id} · {replicaPublicationLabel(replicaCloud.view)}
           </span>
           {replicaCloud.partial ? ' · bounded chunk sample' : ''}<br />
+          {streamProgress}<br />
         {/if}
         Left-drag to orbit · Right-drag to pan · Scroll to zoom
       </div>
@@ -946,6 +890,7 @@
         step="0.05"
         aria-label="Ceiling cutoff in metres"
         bind:value={ceilingCutoff}
+        oninput={() => ceilingCut.setManual()}
         class="h-1.5 w-24 cursor-pointer appearance-none rounded-full bg-surface-2 accent-accent"
         title="Slide to remove ceiling / roof and view interior"
       />

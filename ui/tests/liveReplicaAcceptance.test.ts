@@ -10,7 +10,9 @@ import {
   fetchReplicaCatalogue,
   parseReplicaCatalogue
 } from '../src/lib/components/replicas/replicaCatalogue.ts';
-import { ReplicaTacticalLoader, type ReplicaView } from '../src/lib/components/map3d/replicaTactical.ts';
+import { ReplicaStreamLoad } from '../src/lib/components/map3d/replicaStreamLoad.ts';
+import { VoxelTerrain } from '../src/lib/components/map3d/voxelTerrain.ts';
+import { readFileSync } from 'node:fs';
 
 const session = '12345678-1234-4234-8234-567812345678';
 const component = 'component:merged';
@@ -26,40 +28,20 @@ function xyz() {
   return bytes;
 }
 
-function view(scope: 'robot' | 'fleet', robotId: string): ReplicaView {
-  const chunk = {
-    sha256: localDigest,
-    point_count: 1,
-    size_bytes: 28,
-    encoding: 'application/vnd.swarmdeck.xyz-f32.v1'
-  };
-  const selected = {
-    component_id: component,
-    frame_id: 'component_frame',
-    graph_revision: null,
-    geometry_revision: 1,
-    submaps: [{
-      submap_id: 'robot_7/session/submap/1',
-      geometry_revision: 1,
-      pose_revision: 1,
-      T_component_submap: [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]],
-      chunks: [chunk]
-    }]
-  };
-  return {
-    robot_id: robotId,
-    session_id: session,
-    revision: scope === 'fleet' ? null : 1,
-    snapshot_id: 'snapshot',
-    solution_order: [1, 1],
-    solution_order_known: true,
-    component_id: component,
-    components: [selected],
-    selected,
-    chunks: [chunk],
-    source_age_s: null,
-    scope
-  };
+function stream(robotId: string | null) {
+  const page = JSON.parse(readFileSync(new URL('../../server/tests/fixtures/replica_stream/01-bootstrap-page1.json', import.meta.url), 'utf8')).response.body;
+  return {...page, session_id: session, component_id: component, robot_id: robotId, complete: true,
+    header: {...page.header, frame_id:'component_frame', solution_order:[1,1]}, submaps:[], transforms:''};
+}
+async function load(selection: Parameters<ReplicaStreamLoad['start']>[0]) {
+  const terrain = new VoxelTerrain();
+  let loader: ReplicaStreamLoad;
+  try {
+    return await new Promise<Parameters<ConstructorParameters<typeof ReplicaStreamLoad>[0]['onUpdate']>[0]>((resolve,reject)=>{
+      loader = new ReplicaStreamLoad({terrain,worker:{postMessage(){}},onUpdate:resolve,onError:e=>e&&reject(Error(e)),requestRender(){}});
+      loader.start(selection);
+    });
+  } finally { loader!.dispose(); terrain.dispose(); }
 }
 
 function liveBody() {
@@ -102,8 +84,7 @@ test('bounded mocked UI contract covers Global/Local source scopes, live icons, 
     if (url.includes('/chunks/')) return new Response(xyz());
     if (url.includes('/components/live/') && init?.method === 'POST') return Response.json({ ok: true });
     if (url.includes('/components/live/')) return Response.json(liveBody());
-    if (url.includes('/components/view/')) return Response.json(view('fleet', 'fleet'));
-    if (url.includes('/replicas/view/robot_7/')) return Response.json(view('robot', 'robot_7'));
+    if (url.includes('/components/stream/')) return Response.json(stream(new URL(url,'http://test').searchParams.get('robot_id')));
     throw new Error(`Unexpected fixture request ${url}`);
   };
   try {
@@ -113,10 +94,8 @@ test('bounded mocked UI contract covers Global/Local source scopes, live icons, 
     const globalSelection = catalogueSelection(entry, 'fleet', 'fleet');
     const localSelection = catalogueSelection(entry, 'robot', 'robot_7');
 
-    const global = await new ReplicaTacticalLoader(1024, 10)
-      .load(globalSelection, new AbortController().signal);
-    const local = await new ReplicaTacticalLoader(1024, 10)
-      .load(localSelection, new AbortController().signal);
+    const global = await load(globalSelection);
+    const local = await load(localSelection);
     assert.equal(global?.view.scope, 'fleet');
     assert.equal(local?.view.scope, 'robot');
 
@@ -129,8 +108,8 @@ test('bounded mocked UI contract covers Global/Local source scopes, live icons, 
     assert.deepEqual(robot.T_component_navigation[0], [1, 0, 0, 4]);
     await postLiveReplicaGoal(globalSelection, 'robot_7', [1, 1], { x: 5, y: 7, z: 0, yaw: 0 });
 
-    assert.ok(requests.some((request) => request.startsWith('GET /api/autonomy/replicas/components/view/')));
-    assert.ok(requests.some((request) => request.startsWith('GET /api/autonomy/replicas/view/robot_7/')));
+    assert.ok(requests.some((request) => request.includes('/components/stream/') && !request.includes('robot_id=')));
+    assert.ok(requests.some((request) => request.includes('/components/stream/') && request.includes('robot_id=robot_7')));
     assert.ok(requests.some((request) => request.startsWith('POST /api/autonomy/replicas/components/live/')));
   } finally {
     globalThis.fetch = oldFetch;
