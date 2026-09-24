@@ -303,3 +303,98 @@ def test_incremental_composite_equals_a_fresh_composite(tmp_path, monkeypatch):
         outcomes.add(got if isinstance(got, str) else "ok")
     assert outcomes == {"ok", "KeyError"}
     store.close()
+
+
+def _placed_fleet(tmp_path, monkeypatch, robots):
+    """Robots publishing their own components, all placed, and a follower."""
+    from unittest.mock import AsyncMock
+
+    from autonomy.contracts import IDENTITY_SE3
+    from swarmdeck_server.fleet.registry import Registry
+    from tests.test_replica_deployment_composite import MapServiceStub, live_payload
+
+    session = str(uuid4())
+    store = ReplicaStore(tmp_path / "replicas")
+    monkeypatch.setattr(replica_views, "store", lambda: store)
+    monkeypatch.setenv("SWARMDECK_MISSION_ID", session)
+    registry = Registry()
+    monkeypatch.setattr(replica_views, "registry", registry)
+    monkeypatch.setattr(
+        replica_views,
+        "map_service",
+        MapServiceStub(
+            {robot: (5.0 * i, 0.0, 0.0, 0.0) for i, robot in enumerate(robots)}
+        ),
+    )
+    for robot in robots:
+        source, chunks = peer(tmp_path, robot, session, order=[1, 0])
+        for name, body in chunks.items():
+            store.put_chunk(name, body)
+        assert store.publish(source)
+        component = selected(source)["graph_revision"]["component_id"]
+        registry.hello(dict(robot_id=robot, capabilities=["navigate"]), AsyncMock())
+        registry.update_state(
+            dict(
+                robot_id=robot,
+                pose=dict(x=0, y=0),
+                live_mapping=live_payload(robot, component, session, IDENTITY_SE3),
+            )
+        )
+    return session, store
+
+
+def _follow_composite(index, session, client):
+    """What a client of the composite holds after catching up, or the error."""
+    placements = replica_views.deployment_placements(session)
+    try:
+        while True:
+            page = index.stream_page(
+                session,
+                f"deployment:{session}",
+                placements=placements,
+                cursor=client.cursor,
+                if_none_match=client.cursor,
+            )
+            if page.body is None:
+                break
+            client.apply(json.loads(page.body))
+    except (KeyError, LookupError, ValueError) as exc:
+        return type(exc).__name__
+    return sorted(p["robot_id"] for p in client.placements.values()), sorted(
+        v["submap_id"] for v in client.slots.values()
+    )
+
+
+def test_a_member_whose_component_gains_a_publisher_leaves_the_composite(
+    tmp_path, monkeypatch
+):
+    """Round 2 #1: warm members A, B, C; D publishes into A's component
+    without A changing, then D's run is retired. The warm composite follows
+    a fresh one at each step."""
+    from tests.test_replica_stream import reference_model
+
+    robots = ["robot_0", "robot_1", "robot_2"]
+    session, store = _placed_fleet(tmp_path, monkeypatch, robots)
+    index = replica_index.ReplicaIndex(store)
+    client = reference_model().StreamClient()
+    seen = []
+
+    def check():
+        got = _follow_composite(index, session, client)
+        fresh = replica_index.ReplicaIndex(store)
+        want = _follow_composite(fresh, session, reference_model().StreamClient())
+        assert got == want
+        seen.append(got)
+
+    check()
+    joiner, chunks = peer(
+        tmp_path, "robot_3", session, anchor_robot="robot_0", order=[1, 0]
+    )
+    for name, body in chunks.items():
+        store.put_chunk(name, body)
+    assert store.publish(joiner)
+    check()
+    store.reserve_map_epoch("robot_3", session, 1)
+    check()
+    assert [placed for placed, _ in seen] == [robots, robots[1:], robots]
+    store.close()

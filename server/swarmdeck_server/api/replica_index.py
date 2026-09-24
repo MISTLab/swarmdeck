@@ -159,6 +159,12 @@ def composite_state(
         wanted = None
         if member is not None:
             wanted = (component_id, own if member.self_contained else everything)
+        # Membership is re-checked on every refresh: another publisher joining
+        # the member's component makes it a merge, which is never composed,
+        # though the member's own publication did not change.
+        sources = catalogue.groups.get((session_id, component_id))
+        if not sources or [source["robot_id"] for source in sources] != [robot_id]:
+            continue
         if member is None or member.key != wanted:
             member = _member(
                 catalogue, session_id, robot_id, component_id, own, everything
