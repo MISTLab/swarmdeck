@@ -608,3 +608,57 @@ def test_cached_envelope_follows_another_process_run_reset(tmp_path):
     finally:
         first.close()
         second.close()
+
+
+def test_canonical_fragments_are_byte_identical(tmp_path):
+    """S2b: a delta's hash input and stored body are canonical() byte for byte."""
+    import json
+    import random
+
+    from autonomy.replication import CanonicalFragments
+
+    rng = random.Random(9)
+    session = str(uuid4())
+    data, history = _history(session, 40)
+    store = ReplicaStore(tmp_path)
+    try:
+        for raw in set(data):
+            store.put_chunk(hashlib.sha256(raw).hexdigest(), raw)
+        live = {seq: history[seq] for seq in range(10)}
+        previous = map_envelope(session, 1, list(live.values()), _chunks(live.values()))
+        assert store.publish(previous)
+        for revision in range(2, 40):
+            choice = rng.random()
+            if choice < 0.4:
+                seq = rng.randrange(40)
+                live[seq] = history[seq]
+            elif choice < 0.8:
+                for seq in rng.sample(sorted(live), min(len(live), 5)):
+                    T = [row[:] for row in live[seq]["T_component_submap"]]
+                    T[0][3] = rng.uniform(-3, 3)
+                    live[seq] = dict(live[seq], T_component_submap=T)
+            elif len(live) > 2:
+                live.pop(rng.choice(sorted(live)))
+            current = map_envelope(
+                session, revision, list(live.values()), _chunks(live.values())
+            )
+            delta = ReplicaClient._delta(previous, current)
+            assert delta is not None and store.publish(delta)
+            (body,) = store.db.execute(
+                "SELECT body FROM manifests WHERE robot=? AND session=?",
+                ("robot_0", session),
+            ).fetchone()
+            assert body == canonical(json.loads(body))
+            assert json.loads(body) == current
+            previous = current
+        # The encoder on its own, over shared and changed objects alike.
+        fragments = CanonicalFragments()
+        manifest = current["snapshot"]["manifests"][0]
+        for _ in range(3):
+            memo = {}
+            got = fragments.manifest(manifest, ReplicaStore._submap_key, memo, "s")
+            assert got == canonical({"schema": "s", **manifest})
+            manifest = dict(manifest, submaps=[dict(s) for s in manifest["submaps"]])
+            manifest["submaps"][0]["T_component_submap"] = [[1.5] * 4] * 4
+    finally:
+        store.close()
