@@ -15,11 +15,13 @@ Nothing here is asserted; the cost tests pin the counters.
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 import json
 import resource
 import statistics
 import tempfile
+import threading
 import time
 from pathlib import Path
 from uuid import uuid4
@@ -137,6 +139,50 @@ class Robot:
         self.store.publish(self.wire())
 
 
+class GilProbe:
+    """The longest time the probe thread waited to run, per stage.
+
+    The probe sleeps 1 ms at a time; a longer gap between its wake-ups is
+    time another thread kept the GIL (CPython hands it over every 5 ms of
+    bytecode, but not inside one long C call such as a json encode). This is
+    what an event loop's latency is bounded by while the stage runs.
+    """
+
+    def __init__(self):
+        self.stage = None
+        self.worst: dict[str, float] = {}
+        # The longest cyclic garbage collection per stage: it holds the GIL
+        # for as long as it walks the heap.
+        self.gc_worst: dict[str, float] = {}
+        self._gc_started = 0.0
+        gc.callbacks.append(self._gc)
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        last = time.perf_counter()
+        while not self._stop.is_set():
+            time.sleep(0.001)
+            now = time.perf_counter()
+            if self.stage is not None:
+                gap = (now - last) * 1e3
+                self.worst[self.stage] = max(self.worst.get(self.stage, 0.0), gap)
+            last = now
+
+    def _gc(self, phase, info):
+        if phase == "start":
+            self._gc_started = time.perf_counter()
+        elif self.stage is not None:
+            took = (time.perf_counter() - self._gc_started) * 1e3
+            self.gc_worst[self.stage] = max(self.gc_worst.get(self.stage, 0.0), took)
+
+    def close(self):
+        self._stop.set()
+        self._thread.join()
+        gc.callbacks.remove(self._gc)
+
+
 def placement(robot, x):
     world = [[1.0, 0, 0, x], [0, 1.0, 0, 0], [0, 0, 1.0, 0], [0, 0, 0, 1.0]]
     return {
@@ -160,7 +206,11 @@ def main() -> None:
         default="plain",
         help="plain: one new submap; correction: also move every submap <5 mm",
     )
+    parser.add_argument(
+        "--gil", action="store_true", help="also report the longest GIL hold"
+    )
     args = parser.parse_args()
+    probe = GilProbe() if args.gil else None
     session = str(uuid4())
     with tempfile.TemporaryDirectory() as root:
         store = ReplicaStore(Path(root) / "replicas", max_bytes=16 * 1024**3)
@@ -200,8 +250,12 @@ def main() -> None:
             caches (a server that has run for a while has them) and is not
             counted.
             """
+            if probe is not None:
+                probe.stage = name
             begin = time.process_time()
             result = function()
+            if probe is not None:
+                probe.stage = None
             if keyframe >= warm:
                 elapsed = (time.process_time() - begin) * 1e3
                 stages.setdefault(name, []).append(elapsed)
@@ -239,6 +293,14 @@ def main() -> None:
         for name, value in medians.items():
             print(f"{name:24s} median {value:8.1f} ms CPU")
         print(f"{'total':24s}        {sum(medians.values()):8.1f} ms CPU")
+        if probe is not None:
+            probe.close()
+            for name, gap in probe.worst.items():
+                collected = probe.gc_worst.get(name, 0.0)
+                print(
+                    f"longest GIL hold, {name:24s} {gap:8.1f} ms"
+                    f" (longest garbage collection {collected:.1f} ms)"
+                )
         print(f"last page: {page.entries} entries, {len(page.body)} bytes")
         print(
             f"last raster tick: {report.get('status')}, "
