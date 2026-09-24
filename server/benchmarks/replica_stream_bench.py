@@ -1,15 +1,18 @@
-"""Replay a growing two-robot map and print what each map stage costs.
+"""Replay a growing fleet map and print what each map stage costs per keyframe.
 
-    PYTHONPATH=server:. python server/benchmarks/replica_stream_bench.py --submaps 2000
+    PYTHONPATH=server:. python server/benchmarks/replica_stream_bench.py \
+        --robots 4 --submaps 4000 --mode plain|correction [--latency]
 
-Two robots publish ``--submaps`` submaps each (two XYZ chunks of 400 points
-per submap), placed in the deployment composite. Then robot_0 publishes
-``--keyframes`` deltas, each adding one submap and moving every other one by
-at most 5 mm, as SLAM does. For each keyframe the script times the store
-publication, the catalogue (normalisation and assembly), one stream page
-from the previous cursor, and one raster tick, and prints the medians with
-the store's linear-work counters and the process's peak resident memory.
-Nothing here is asserted; the cost tests pin the counters.
+``--robots`` robots publish ``--submaps`` submaps each (two XYZ chunks of 400
+points per submap), placed in the deployment composite. Then the robots take
+turns publishing deltas: one new submap each (``plain``), and with
+``correction`` every other submap of that robot moved by less than 5 mm, as a
+SLAM re-optimisation sends. The script prints the median process CPU time of
+each stage (ingest, index refresh, stream page, live registration, raster
+tick), leaving out each robot's first keyframe, which warms per-owner caches.
+It publishes deltas as decoded objects: the publish route's request JSON
+decoding is not measured. ``--latency`` also samples scheduling latency (see
+``LatencyProbe``). Nothing here is asserted; the cost tests pin the counters.
 """
 
 from __future__ import annotations
@@ -139,43 +142,63 @@ class Robot:
         self.store.publish(self.wire())
 
 
-class GilProbe:
-    """The longest time the probe thread waited to run, per stage.
+class LatencyProbe:
+    """Sampled scheduling latency: the longest gaps between a thread's wake-ups.
 
-    The probe sleeps 1 ms at a time; a longer gap between its wake-ups is
-    time another thread kept the GIL (CPython hands it over every 5 ms of
-    bytecode, but not inside one long C call such as a json encode). This is
-    what an event loop's latency is bounded by while the stage runs.
+    The probe thread sleeps 1 ms at a time and records how late each wake-up
+    is. A gap is time it could not run: another thread held the GIL, the
+    garbage collector ran, or the OS scheduled something else. It is a
+    sample of the latency an event loop would see, not an exact GIL hold and
+    not an upper bound. Each gap is kept under every stage that was active
+    at any point during it (``a + b`` when it spans a boundary), or as
+    ``(outside any stage)``.
     """
+
+    OUTSIDE = "(outside any stage)"
 
     def __init__(self):
         self.stage = None
+        self._touched: set = set()
         self.worst: dict[str, float] = {}
-        # The longest cyclic garbage collection per stage: it holds the GIL
-        # for as long as it walks the heap.
+        # The longest cyclic garbage collection, with the same attribution.
         self.gc_worst: dict[str, float] = {}
-        self._gc_started = 0.0
+        self._gc_started, self._gc_touched = 0.0, set()
         gc.callbacks.append(self._gc)
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
+
+    def enter(self, name):
+        self.stage = name
+        self._touched.add(name)
+        self._gc_touched.add(name)
+
+    def leave(self):
+        self.stage = None
+
+    def _label(self, touched):
+        return " + ".join(sorted(touched)) if touched else self.OUTSIDE
 
     def _run(self):
         last = time.perf_counter()
         while not self._stop.is_set():
             time.sleep(0.001)
             now = time.perf_counter()
-            if self.stage is not None:
-                gap = (now - last) * 1e3
-                self.worst[self.stage] = max(self.worst.get(self.stage, 0.0), gap)
+            touched = self._touched
+            self._touched = {self.stage} if self.stage is not None else set()
+            label = self._label(touched)
+            gap = (now - last) * 1e3
+            self.worst[label] = max(self.worst.get(label, 0.0), gap)
             last = now
 
     def _gc(self, phase, info):
         if phase == "start":
             self._gc_started = time.perf_counter()
-        elif self.stage is not None:
+            self._gc_touched = {self.stage} if self.stage is not None else set()
+        else:
             took = (time.perf_counter() - self._gc_started) * 1e3
-            self.gc_worst[self.stage] = max(self.gc_worst.get(self.stage, 0.0), took)
+            label = self._label(self._gc_touched)
+            self.gc_worst[label] = max(self.gc_worst.get(label, 0.0), took)
 
     def close(self):
         self._stop.set()
@@ -207,10 +230,12 @@ def main() -> None:
         help="plain: one new submap; correction: also move every submap <5 mm",
     )
     parser.add_argument(
-        "--gil", action="store_true", help="also report the longest GIL hold"
+        "--latency",
+        action="store_true",
+        help="also sample scheduling latency (a probe thread's late wake-ups)",
     )
     args = parser.parse_args()
-    probe = GilProbe() if args.gil else None
+    probe = LatencyProbe() if args.latency else None
     session = str(uuid4())
     with tempfile.TemporaryDirectory() as root:
         store = ReplicaStore(Path(root) / "replicas", max_bytes=16 * 1024**3)
@@ -251,11 +276,11 @@ def main() -> None:
             counted.
             """
             if probe is not None:
-                probe.stage = name
+                probe.enter(name)
             begin = time.process_time()
             result = function()
             if probe is not None:
-                probe.stage = None
+                probe.leave()
             if keyframe >= warm:
                 elapsed = (time.process_time() - begin) * 1e3
                 stages.setdefault(name, []).append(elapsed)
@@ -295,12 +320,20 @@ def main() -> None:
         print(f"{'total':24s}        {sum(medians.values()):8.1f} ms CPU")
         if probe is not None:
             probe.close()
-            for name, gap in probe.worst.items():
+            print(
+                "sampled scheduling latency (a probe thread's longest late wake-up;"
+                " not an exact GIL hold, not an upper bound; request JSON decoding"
+                " is not part of this benchmark, which publishes decoded deltas):"
+            )
+            for name, gap in sorted(probe.worst.items()):
                 collected = probe.gc_worst.get(name, 0.0)
                 print(
-                    f"longest GIL hold, {name:24s} {gap:8.1f} ms"
+                    f"  {name:48s} {gap:8.1f} ms"
                     f" (longest garbage collection {collected:.1f} ms)"
                 )
+            for name, collected in sorted(probe.gc_worst.items()):
+                if name not in probe.worst:
+                    print(f"  {name:48s} garbage collection {collected:.1f} ms")
         print(f"last page: {page.entries} entries, {len(page.body)} bytes")
         print(
             f"last raster tick: {report.get('status')}, "
