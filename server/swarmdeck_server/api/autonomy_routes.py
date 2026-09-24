@@ -90,7 +90,9 @@ async def manifest(robot_id: str, session_id: str):
 @router.post("/replicas")
 async def publish(request: Request):
     try:
-        envelope = json.loads(await bounded_body(request, MAX_MANIFEST_BYTES))
+        body = await bounded_body(request, MAX_MANIFEST_BYTES)
+        # A full manifest is megabytes of JSON: decode it off the event loop.
+        envelope = await asyncio.to_thread(json.loads, body)
         from .map_routes import (
             cached_map_epoch_async,
             remember_map_epoch,

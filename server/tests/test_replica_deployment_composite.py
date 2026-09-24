@@ -317,6 +317,52 @@ def test_composite_publication_identity_follows_placement(setup):
     assert moved["chunks"] == first["chunks"]
 
 
+def test_legacy_view_is_encoded_once_per_identity_and_answers_304(setup, monkeypatch):
+    client, session, map_service = (
+        setup["client"],
+        setup["session"],
+        setup["map_service"],
+    )
+    encoded = []
+    original = replica_views.encode_json
+    monkeypatch.setattr(
+        replica_views,
+        "encode_json",
+        lambda value: encoded.append(value) or original(value),
+    )
+    path = f"/api/autonomy/replicas/components/view/{session}"
+    params = {"component_id": composite_id(session)}
+    first = client.get(path, params=params)
+    etag = first.headers["ETag"]
+    assert first.headers["Cache-Control"] == "no-cache"
+    again = client.get(path, params=params)
+    assert again.content == first.content and again.headers["ETag"] == etag
+    idle = client.get(path, params=params, headers={"If-None-Match": etag})
+    assert idle.status_code == 304 and idle.content == b""
+    assert len(encoded) == 1  # one encode for three requests
+    map_service.transforms["robot_1"] = (-3.0, 4.5, 0.0, 0.0)
+    moved = client.get(path, params=params, headers={"If-None-Match": etag})
+    assert moved.status_code == 200 and moved.headers["ETag"] != etag
+    assert len(encoded) == 2
+
+
+def test_catalogue_answers_304_while_nothing_changed(setup):
+    client, map_service = setup["client"], setup["map_service"]
+    first = client.get("/api/autonomy/replicas/components")
+    etag = first.headers["ETag"]
+    idle = client.get(
+        "/api/autonomy/replicas/components", headers={"If-None-Match": etag}
+    )
+    assert idle.status_code == 304
+    map_service.transforms["robot_2"] = (0.0, 0.0, 0.0, 0.0)  # a third member
+    changed = client.get(
+        "/api/autonomy/replicas/components", headers={"If-None-Match": etag}
+    )
+    assert changed.status_code == 200 and changed.headers["ETag"] != etag
+    composite = next(e for e in changed.json()["components"] if e.get("composite"))
+    assert composite["robot_ids"] == ["robot_0", "robot_1", "robot_2"]
+
+
 def test_deployment_placement_retains_surveyed_start_z(setup):
     session, map_service = setup["session"], setup["map_service"]
     map_service.transforms["robot_1"] = (-3.0, 0.5, -1.25, 0.0)

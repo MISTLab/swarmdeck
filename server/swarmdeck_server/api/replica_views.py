@@ -14,6 +14,8 @@ see ``deployment_view``.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import math
 import os
 from collections import OrderedDict
@@ -53,6 +55,56 @@ router.include_router(live_router)
 _catalogues = WeakKeyDictionary()
 _catalogue_lock = Lock()
 _composites = WeakKeyDictionary()
+# Legacy full views, encoded once per publication identity: (session,
+# component) -> (snapshot_id, ETag, body). The nonce keeps ETags from
+# surviving a restart, when the identity digests are recomputed.
+_encoded_views: OrderedDict = OrderedDict()
+_encoded_views_lock = Lock()
+_VIEW_NONCE = os.urandom(8).hex()
+MAX_ENCODED_VIEWS = 8
+
+
+def encode_json(value: Any) -> bytes:
+    """The JSON bytes FastAPI would send, built wherever the caller runs."""
+    return json.dumps(
+        value, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+    ).encode()
+
+
+def encoded_view(session_id: str, component_id: str, view: dict) -> tuple[str, bytes]:
+    """The view's ETag and bytes, encoded once per publication identity."""
+    key = (session_id, component_id)
+    identity = view["snapshot_id"]
+    with _encoded_views_lock:
+        cached = _encoded_views.get(key)
+        if cached is not None and cached[0] == identity:
+            _encoded_views.move_to_end(key)
+            return cached[1], cached[2]
+    etag = f'"view-{_VIEW_NONCE}-{identity}"'
+    body = encode_json(view)
+    with _encoded_views_lock:
+        _encoded_views[key] = (identity, etag, body)
+        _encoded_views.move_to_end(key)
+        while len(_encoded_views) > MAX_ENCODED_VIEWS:
+            _encoded_views.popitem(last=False)
+    return etag, body
+
+
+def etag_matches(request: Request, etag: str) -> bool:
+    header = request.headers.get("if-none-match")
+    if header is None:
+        return False
+    return any(
+        tag.strip().removeprefix("W/") in (etag, "*") for tag in header.split(",")
+    )
+
+
+def json_bytes_response(request: Request, etag: str, body: bytes) -> Response:
+    headers = {"ETag": etag, "Cache-Control": "no-cache"}
+    if etag_matches(request, etag):
+        return Response(status_code=304, headers=headers)
+    return Response(content=body, media_type="application/json", headers=headers)
+
 
 DEPLOYMENT_FRAME = "deployment"
 DEPLOYMENT_PREFIX = "deployment:"
@@ -476,7 +528,7 @@ def deployment_entry(
 
 
 @router.get("/components")
-async def component_catalogue(session_id: str | None = None):
+async def component_catalogue(request: Request, session_id: str | None = None):
     active_session_id = os.environ.get("SWARMDECK_MISSION_ID") or None
     # Registry and map service state belong to the event loop; snapshot the
     # placements here rather than in the worker thread.
@@ -503,22 +555,28 @@ async def component_catalogue(session_id: str | None = None):
                 entry = deployment_entry(catalogue, active_session_id, placements)
                 if entry is not None:
                     index["components"].append(entry)
-            return {
-                **index,
-                # Deployment identity selects live data explicitly; UUID order
-                # and independent per-robot revisions do not imply recency.
-                "active_session_id": active_session_id,
-            }
+            body = encode_json(
+                {
+                    **index,
+                    # Deployment identity selects live data explicitly; UUID
+                    # order and independent per-robot revisions do not imply
+                    # recency.
+                    "active_session_id": active_session_id,
+                }
+            )
+            return f'"{hashlib.sha256(body).hexdigest()[:16]}"', body
 
-        return await asyncio.to_thread(read)
+        etag, body = await asyncio.to_thread(read)
     except OverflowError as exc:
         return JSONResponse({"error": str(exc)}, status_code=413)
     except (KeyError, TypeError, ValueError) as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
+    # The catalogue poll repeats every 10 s; answer 304 while nothing changed.
+    return json_bytes_response(request, etag, body)
 
 
 @router.get("/components/view/{session_id}")
-async def component_view(session_id: str, component_id: str):
+async def component_view(request: Request, session_id: str, component_id: str):
     try:
         if is_deployment_component(component_id):
             active_session_id = os.environ.get("SWARMDECK_MISSION_ID") or None
@@ -535,14 +593,16 @@ async def component_view(session_id: str, component_id: str):
                 )
                 if view is None:
                     raise KeyError("Replica component not found")
-                return view
+                return encoded_view(session_id, component_id, view)
 
-            return await asyncio.to_thread(read_composite)
+            etag, body = await asyncio.to_thread(read_composite)
+        else:
 
-        def read():
-            return current_catalogue(session_id).view(session_id, component_id)
+            def read():
+                view = current_catalogue(session_id).view(session_id, component_id)
+                return encoded_view(session_id, component_id, view)
 
-        return await asyncio.to_thread(read)
+            etag, body = await asyncio.to_thread(read)
     except KeyError as exc:
         return JSONResponse({"error": str(exc)}, status_code=404)
     except OverflowError as exc:
@@ -551,6 +611,8 @@ async def component_view(session_id: str, component_id: str):
         # The browser keeps its previous coherent publication while peers
         # converge on a common solution or replace their geometry.
         return JSONResponse({"error": str(exc)}, status_code=409)
+    # Encoded off the event loop, once per publication identity.
+    return json_bytes_response(request, etag, body)
 
 
 def _if_none_match(request: Request) -> str | None:
@@ -773,15 +835,22 @@ def build_view(
 
 @router.get("/view/{robot_id}/{session_id}")
 async def replica_view(robot_id: str, session_id: str, component_id: str | None = None):
-    try:
-        envelope = await asyncio.to_thread(store().get, robot_id, session_id)
+    def read():
+        envelope = store().get(robot_id, session_id)
         if envelope is None:
-            return JSONResponse({"error": "replica not found"}, status_code=404)
-        return build_view(
+            return None
+        view = build_view(
             envelope,
             component_id=component_id,
-            tombstones=await asyncio.to_thread(store().tombstones, session_id),
+            tombstones=store().tombstones(session_id),
         )
+        return encode_json(view)
+
+    try:
+        body = await asyncio.to_thread(read)
+        if body is None:
+            return JSONResponse({"error": "replica not found"}, status_code=404)
+        return Response(content=body, media_type="application/json")
     except KeyError as exc:
         return JSONResponse({"error": str(exc)}, status_code=404)
     except (TypeError, ValueError) as exc:
