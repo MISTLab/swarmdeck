@@ -146,8 +146,8 @@ checks a body command's map epoch under the lock and then runs
 advance while it runs changes nothing it depends on.
 
 The periodic ROS-thread callbacks never wait for the lock: the link and
-deadman watchdogs, the latched manual drive, the route progress watchdog and
-the Nav2 velocity relay check cheaply without it, take it only if it is free,
+deadman watchdogs, the latched manual drive, the tilt guard, the route progress
+watchdog and the Nav2 velocity relay check cheaply without it, take it only if it is free,
 and otherwise skip to the next tick or velocity sample. The one-shot action
 callbacks and the exploration, goal-exploration, mapping-authority and
 objective-planning callbacks still take the lock with a blocking acquire. The

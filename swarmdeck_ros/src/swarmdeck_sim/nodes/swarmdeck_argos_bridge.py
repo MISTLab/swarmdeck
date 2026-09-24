@@ -186,9 +186,34 @@ SCAN_TIME = 0.1
 PROX_MAX_HEIGHT = 1.80
 PROX_HEIGHT_EPSILON = 1e-6
 PROX_GROUND_FILTER_CAP = 0.15
+# Cliff input for Nav2 (diag-nav: robot_2 drove off a 5 m ledge, because the
+# navigation proximity projection discarded every return below the support
+# plane). A return deeper than max(max_step_height, r * tan(max_slope)) below
+# it marks an obstacle where its ray crosses that plane; the slope term keeps
+# a down-ramp up to max_slope drivable. Only rays steeper than max_slope can
+# ever qualify, and os1_32's steepest ring is 22.5 deg, so this must stay
+# below that: 18 deg clears the 16-18 deg SubT ramps. The session config sets
+# it fleet-wide as fleet.cliff_max_slope_deg. MGG plans descents up to its own
+# max_inclination (30 deg), so Nav2 can now block a route down 18-30 deg.
+CLIFF_MAX_SLOPE_DEG = 18.0
 
 
-def proximity_spec(platform: str) -> dict[str, float]:
+def _cliff_max_slope_deg(value) -> float:
+    """The configured cliff slope, or the default when absent or unusable.
+
+    An unusable value must not fall through to the loader's catch-all, which
+    would drop every robot's platform geometry.
+    """
+    try:
+        slope = float(value)
+    except (TypeError, ValueError):
+        return CLIFF_MAX_SLOPE_DEG
+    return slope if 0.0 < slope < 90.0 else CLIFF_MAX_SLOPE_DEG
+
+
+def proximity_spec(
+    platform: str, cliff_max_slope_deg: float = CLIFF_MAX_SLOPE_DEG
+) -> dict[str, float]:
     """Canonical mount geometry used to flatten lidar hits for Nav2.
 
     Height alone cannot prove that a low obstacle has a supported landing,
@@ -204,6 +229,8 @@ def proximity_spec(platform: str) -> dict[str, float]:
         "prox_min_height": min(spec.max_step_height, PROX_GROUND_FILTER_CAP)
         + PROX_HEIGHT_EPSILON,
         "prox_range_max": spec.prox_range_max,
+        "cliff_min_drop": spec.max_step_height,
+        "cliff_max_slope": math.radians(cliff_max_slope_deg),
     }
 
 
@@ -376,18 +403,64 @@ def project_laserscan_proximity_navigation(
     *,
     prox_min_height: float,
     prox_range_max: float = 8.0,
+    cliff_min_drop: float | None = None,
+    cliff_max_slope: float | None = None,
 ) -> np.ndarray:
-    """Flatten the safety projection while retaining its support-relative gate."""
+    """Flatten the safety projection while retaining its support-relative gate.
+
+    With ``cliff_min_drop`` and ``cliff_max_slope`` (radians) given, a drop-off
+    is an obstacle too: see CLIFF_MAX_SLOPE_DEG. A scan with no such return is
+    projected exactly as without them.
+    """
     if hit_pts.size == 0:
         return np.full(SCAN_BEAMS, np.inf, dtype=np.float32)
     pz_floor = hit_pts["z"] + lidar_z + base_height
     mask = (pz_floor >= prox_min_height) & (
         pz_floor <= PROX_MAX_HEIGHT + PROX_HEIGHT_EPSILON
     )
-    if not np.any(mask):
+    points = hit_pts[mask]
+    if cliff_min_drop is not None and cliff_max_slope is not None:
+        crossings = _cliff_crossings(
+            hit_pts,
+            pz_floor,
+            lidar_x,
+            lidar_z + base_height,
+            cliff_min_drop,
+            cliff_max_slope,
+        )
+        if crossings.size:
+            points = np.concatenate([points, crossings])
+    if points.size == 0:
         return np.full(SCAN_BEAMS, np.inf, dtype=np.float32)
-    x, y = _flatten_to_navigation(hit_pts[mask], lidar_x, lidar_z, pose)
+    x, y = _flatten_to_navigation(points, lidar_x, lidar_z, pose)
     return _ranges_from_xy(x, y, prox_range_max)
+
+
+def _cliff_crossings(
+    hit_pts: np.ndarray,
+    pz_floor: np.ndarray,
+    lidar_x: float,
+    lidar_height: float,
+    min_drop: float,
+    max_slope: float,
+) -> np.ndarray:
+    """Where rays that returned from beyond a drop-off crossed the support plane.
+
+    ``pz_floor`` is each hit's height above the support plane and
+    ``lidar_height`` the sensor's. Returned in the sensor frame, like the hits:
+    the crossing lies on the same ray, scaled so its height above the plane is
+    zero.
+    """
+    reach = np.hypot(hit_pts["x"] + lidar_x, hit_pts["y"])
+    depth_limit = np.maximum(min_drop, reach * math.tan(max_slope))
+    below = pz_floor < -depth_limit
+    if not np.any(below):
+        return hit_pts[:0]
+    crossings = hit_pts[below].copy()
+    scale = lidar_height / (lidar_height - pz_floor[below])
+    for axis in ("x", "y", "z"):
+        crossings[axis] = crossings[axis] * scale
+    return crossings
 
 
 def recv_exact(sock: socket.socket, count: int) -> bytes:
@@ -641,6 +714,8 @@ def _project_rays(
                 nav_pose,
                 prox_min_height=robot.prox_min_height,
                 prox_range_max=robot.prox_range_max,
+                cliff_min_drop=robot.cliff_min_drop,
+                cliff_max_slope=robot.cliff_max_slope,
             ).tolist()
         )
     return products
@@ -709,6 +784,8 @@ class RobotInterface:
         self.base_height = float(spec["base_height"])
         self.prox_min_height = float(spec["prox_min_height"])
         self.prox_range_max = float(spec["prox_range_max"])
+        self.cliff_min_drop = float(spec["cliff_min_drop"])
+        self.cliff_max_slope = float(spec["cliff_max_slope"])
 
         self.pub_points = node.create_publisher(
             PointCloud2, f"/{ns}/scan/points", reliable
@@ -818,10 +895,11 @@ class ArgosBridge(Node):
                 overrides = fleet.get("robot_types") or {}
                 count = int(fleet.get("robot_count", 4))
                 prefix = fleet.get("robot_prefix", "robot_")
+                slope = _cliff_max_slope_deg(fleet.get("cliff_max_slope_deg"))
                 for i in range(count):
                     rid = f"{prefix}{i}"
                     ptype = overrides.get(rid, default_type)
-                    specs[rid] = proximity_spec(ptype)
+                    specs[rid] = proximity_spec(ptype, slope)
             except Exception:
                 pass
         return specs
