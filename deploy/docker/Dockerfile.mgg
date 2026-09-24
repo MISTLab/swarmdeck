@@ -3,12 +3,13 @@ SHELL ["/bin/bash", "-c"]
 # Match ROS interface generators and dependency versions in contract-only images.
 COPY deploy/docker/use-ros-snapshot.sh deploy/docker/ros-snapshot-key.asc /tmp/
 RUN bash /tmp/use-ros-snapshot.sh
-# Pin the planner: the ros2 branch of MGGPlanner.
+# Pin the planner: the ros2 branch of MGGPlanner. SwarmDeck plans on the MOLA
+# grid only, so MGG is built without OctoMap (MGG_WITH_OCTOMAP=OFF).
 ARG MGG_REV=d3e6ef82152a28f785ce2a1c85334eab9ab2f301
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential git python3-colcon-common-extensions python3-yaml \
-    libeigen3-dev libboost-dev libyaml-cpp-dev libssl-dev nlohmann-json3-dev ros-jazzy-octomap \
-    ros-jazzy-octomap-msgs ros-jazzy-octomap-ros ros-jazzy-tf2-ros ros-jazzy-nav2-msgs \
+    libeigen3-dev libboost-dev libyaml-cpp-dev libssl-dev nlohmann-json3-dev \
+    ros-jazzy-tf2-ros ros-jazzy-nav2-msgs \
     ros-jazzy-rclpy \
     ros-jazzy-tf2-geometry-msgs ros-jazzy-rosidl-default-generators \
     && rm -rf /var/lib/apt/lists/*
@@ -17,7 +18,7 @@ RUN git clone --branch ros2 https://github.com/MISTLab/MGGPlanner.git /opt/mgg \
 WORKDIR /opt/mgg/ros2
 RUN source /opt/ros/jazzy/setup.bash && \
     CMAKE_BUILD_PARALLEL_LEVEL=2 colcon build --packages-up-to mgg_ros mgg_pci \
-    --executor sequential --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+    --executor sequential --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DMGG_WITH_OCTOMAP=OFF
 COPY deploy/mgg /app/deploy/mgg
 COPY adapters/protocol /app/adapters/protocol
 COPY swarmdeck_ros/src/swarmdeck_sim /app/swarmdeck_ros/src/swarmdeck_sim
