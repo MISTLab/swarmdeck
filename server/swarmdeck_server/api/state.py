@@ -459,7 +459,9 @@ def robot_state(robot: Any) -> dict[str, Any]:
             value["yaw"] = map_service._wrap_yaw(float(point["yaw"]) + yaw)
         return value
 
-    state["navigation_transform"] = {"x": tx, "y": ty, "yaw": yaw}
+    # ``z`` lets the 3D map bring these world-frame routes back to the
+    # navigation frame its component registration places.
+    state["navigation_transform"] = {"x": tx, "y": ty, "z": tz, "yaw": yaw}
     state["pose"] = to_world(state["pose"])
     if state["goal"]:
         state["goal"] = to_world(state["goal"])

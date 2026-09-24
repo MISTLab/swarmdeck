@@ -143,6 +143,26 @@ def test_robot_state_leaves_already_merged_pose_untouched():
     assert robot_state(MergedRobot()) == state
 
 
+def test_robot_state_navigation_transform_carries_the_placement_height():
+    map_service.set_transform("r0", 4.0, -2.0, math.pi / 2, z=1.5)
+    robot = app_registry.hello({"robot_id": "r0"}, sink=None)
+    robot.pose = {"x": 2.0, "y": 1.0, "z": -0.25, "yaw": -0.4}
+    robot.nav_status = "active"
+    robot.global_planned_path = [{"x": 2.0, "y": 1.0, "z": -0.25}]
+
+    state = robot_state(robot)
+
+    assert state["navigation_transform"] == pytest.approx(
+        {"x": 4.0, "y": -2.0, "z": 1.5, "yaw": math.pi / 2}
+    )
+    assert state["pose"] == pytest.approx(
+        {"x": 3.0, "y": 0.0, "z": 1.25, "yaw": math.pi / 2 - 0.4}
+    )
+    assert state["global_planned_path"] == [
+        pytest.approx({"x": 3.0, "y": 0.0, "z": 1.25})
+    ]
+
+
 def test_robot_state_drops_live_mapping_duplicate_paths():
     robot = app_registry.hello({"robot_id": "r0"}, sink=None)
     robot.nav_status = "active"

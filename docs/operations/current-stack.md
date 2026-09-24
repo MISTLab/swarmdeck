@@ -172,6 +172,11 @@ them. The UI uses the same rules to decide whether a merged update needs the
 maps redrawn (`ui/src/lib/stores/robotStateMerge.ts`). With no dashboard connected nothing
 is sent, but alerts are still evaluated.
 
+For a robot that reports in its own navigation frame, `robot_state` sends the
+pose, goal and routes in the shared world frame, and `navigation_transform`
+names the placement applied: `x`, `y`, `yaw` and the placement height `z`. The
+browser treats a missing `z` (an older server) as 0.
+
 ## Hardware boundary
 
 The operator stack communicates with physical adapters over the configured
