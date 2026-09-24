@@ -1,0 +1,281 @@
+{
+ "expected_client_state": {
+  "cursor": "G1.1",
+  "epoch": "G1",
+  "placements": {
+   "0": {
+    "T_world_component": [
+     [
+      1.0,
+      0.0,
+      0.0,
+      0.0
+     ],
+     [
+      0.0,
+      1.0,
+      0.0,
+      0.0
+     ],
+     [
+      0.0,
+      0.0,
+      1.0,
+      0.0
+     ],
+     [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    ],
+    "robot_id": null,
+    "run_id": null
+   }
+  },
+  "slots": {
+   "0": {
+    "T_component_submap_f32": [
+     1.0,
+     0.0,
+     0.0,
+     0.0,
+     0.0,
+     1.0,
+     0.0,
+     0.0,
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    "chunks": [
+     "3333333333333333333333333333333333333333333333333333333333333333"
+    ],
+    "geometry_revision": 1,
+    "placement": 0,
+    "submap_id": "robot_0/5670c27b-7b85-50e3-903e-11d9d7e7b786/submap/0"
+   },
+   "1": {
+    "T_component_submap_f32": [
+     1.0,
+     0.0,
+     0.0,
+     2.0,
+     0.0,
+     1.0,
+     0.0,
+     0.0,
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    "chunks": [
+     "4444444444444444444444444444444444444444444444444444444444444444"
+    ],
+    "geometry_revision": 1,
+    "placement": 0,
+    "submap_id": "robot_0/5670c27b-7b85-50e3-903e-11d9d7e7b786/submap/1"
+   }
+  }
+ },
+ "note": "A component group (robot_id null) published by robot_0 alone, before any accepted solution: one placement, index 0, with robot_id and run_id null, solution_order null and the identity transform.",
+ "request": {
+  "headers": {},
+  "method": "GET",
+  "path": "/api/autonomy/replicas/components/stream/7a1c2e3d-4b5f-4a6b-8c7d-9e0f1a2b3c4d",
+  "query": {
+   "component_id": "component:042148c143b699cb9cc57443",
+   "max_records": 8
+  }
+ },
+ "response": {
+  "body": {
+   "complete": true,
+   "component_id": "component:042148c143b699cb9cc57443",
+   "cursor": "G1.1",
+   "epoch": "G1",
+   "head": 1,
+   "header": {
+    "composite": false,
+    "frame_id": "component_042148c143b699cb9cc57443",
+    "frame_revision": "component_042148c143b699cb9cc57443|unoptimized",
+    "snapshot_id": "3131313131313131313131313131313131313131313131313131313131313131",
+    "solution_order": null,
+    "solution_order_known": true,
+    "solution_orders": {
+     "robot_0": null
+    },
+    "sources": [
+     {
+      "revision": 1,
+      "robot_id": "robot_0",
+      "session_id": "7a1c2e3d-4b5f-4a6b-8c7d-9e0f1a2b3c4d",
+      "snapshot_id": "4141414141414141414141414141414141414141414141414141414141414141"
+     }
+    ]
+   },
+   "kind": "replica_stream_page",
+   "placements": [
+    {
+     "T_world_component": [
+      [
+       1.0,
+       0.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       1.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       1.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ],
+     "T_world_navigation": [
+      [
+       1.0,
+       0.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       1.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       1.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ],
+     "component_id": "component:042148c143b699cb9cc57443",
+     "index": 0,
+     "robot_id": null,
+     "run_id": null,
+     "solution_order": null
+    }
+   ],
+   "removed": [],
+   "removed_placements": [],
+   "reset": true,
+   "robot_id": null,
+   "session_id": "7a1c2e3d-4b5f-4a6b-8c7d-9e0f1a2b3c4d",
+   "submaps": [
+    {
+     "bounds": [
+      [
+       2.0,
+       0.0,
+       0.0
+      ],
+      [
+       3.0,
+       1.0,
+       0.5
+      ]
+     ],
+     "chunks": [
+      {
+       "bounds": [
+        [
+         2.0,
+         0.0,
+         0.0
+        ],
+        [
+         3.0,
+         1.0,
+         0.5
+        ]
+       ],
+       "encoding": "application/vnd.swarmdeck.xyzrgba-f32-u8.v1",
+       "point_count": 4,
+       "sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+       "size_bytes": 80
+      }
+     ],
+     "geometry_revision": 1,
+     "observed_at_ns": 200,
+     "owner": "robot_0",
+     "placement": 0,
+     "resolution_m": 0.2,
+     "slot": 1,
+     "submap_id": "robot_0/5670c27b-7b85-50e3-903e-11d9d7e7b786/submap/1"
+    },
+    {
+     "bounds": [
+      [
+       0.0,
+       0.0,
+       0.0
+      ],
+      [
+       1.0,
+       1.0,
+       0.5
+      ]
+     ],
+     "chunks": [
+      {
+       "bounds": [
+        [
+         0.0,
+         0.0,
+         0.0
+        ],
+        [
+         1.0,
+         1.0,
+         0.5
+        ]
+       ],
+       "encoding": "application/vnd.swarmdeck.xyzrgba-f32-u8.v1",
+       "point_count": 4,
+       "sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+       "size_bytes": 80
+      }
+     ],
+     "geometry_revision": 1,
+     "observed_at_ns": 100,
+     "owner": "robot_0",
+     "placement": 0,
+     "resolution_m": 0.2,
+     "slot": 0,
+     "submap_id": "robot_0/5670c27b-7b85-50e3-903e-11d9d7e7b786/submap/0"
+    }
+   ],
+   "transforms": "AAAAAAAAgD8AAAAAAAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAAAAAAIA/AAAAAAEAAAAAAIA/AAAAAAAAAAAAAABAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAAAAAACAPwAAAAA=",
+   "version": 1
+  },
+  "headers": {
+   "Cache-Control": "no-cache",
+   "ETag": "\"G1.1\""
+  },
+  "status": 200
+ },
+ "step": "13-group-bootstrap-unoptimized"
+}

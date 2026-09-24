@@ -1362,6 +1362,674 @@
    "epoch": "E2",
    "event": "request",
    "step": "12-epoch-reset"
+  },
+  {
+   "epoch": "G1",
+   "event": "batch",
+   "header": {
+    "composite": false,
+    "frame_id": "component_042148c143b699cb9cc57443",
+    "frame_revision": "component_042148c143b699cb9cc57443|unoptimized",
+    "snapshot_id": "3131313131313131313131313131313131313131313131313131313131313131",
+    "solution_order": null,
+    "solution_order_known": true,
+    "solution_orders": {
+     "robot_0": null
+    },
+    "sources": [
+     {
+      "revision": 1,
+      "robot_id": "robot_0",
+      "session_id": "7a1c2e3d-4b5f-4a6b-8c7d-9e0f1a2b3c4d",
+      "snapshot_id": "4141414141414141414141414141414141414141414141414141414141414141"
+     }
+    ]
+   },
+   "ops": [
+    {
+     "T_world_component": [
+      [
+       1.0,
+       0.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       1.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       1.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ],
+     "component_id": "component:042148c143b699cb9cc57443",
+     "op": "place",
+     "robot_id": null,
+     "run_id": null,
+     "solution_order": null
+    },
+    {
+     "T_component_submap": [
+      [
+       1.0,
+       0.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       1.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       1.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ],
+     "op": "upsert",
+     "robot_id": null,
+     "run_id": null,
+     "submap": {
+      "bounds": [
+       [
+        0.0,
+        0.0,
+        0.0
+       ],
+       [
+        1.0,
+        1.0,
+        0.5
+       ]
+      ],
+      "chunks": [
+       {
+        "bounds": [
+         [
+          0.0,
+          0.0,
+          0.0
+         ],
+         [
+          1.0,
+          1.0,
+          0.5
+         ]
+        ],
+        "encoding": "application/vnd.swarmdeck.xyzrgba-f32-u8.v1",
+        "point_count": 4,
+        "sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+        "size_bytes": 80
+       }
+      ],
+      "geometry_revision": 1,
+      "observed_at_ns": 100,
+      "resolution_m": 0.2,
+      "submap_id": "robot_0/5670c27b-7b85-50e3-903e-11d9d7e7b786/submap/0"
+     }
+    },
+    {
+     "T_component_submap": [
+      [
+       1.0,
+       0.0,
+       0.0,
+       2.0
+      ],
+      [
+       0.0,
+       1.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       1.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ],
+     "op": "upsert",
+     "robot_id": null,
+     "run_id": null,
+     "submap": {
+      "bounds": [
+       [
+        2.0,
+        0.0,
+        0.0
+       ],
+       [
+        3.0,
+        1.0,
+        0.5
+       ]
+      ],
+      "chunks": [
+       {
+        "bounds": [
+         [
+          2.0,
+          0.0,
+          0.0
+         ],
+         [
+          3.0,
+          1.0,
+          0.5
+         ]
+        ],
+        "encoding": "application/vnd.swarmdeck.xyzrgba-f32-u8.v1",
+        "point_count": 4,
+        "sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+        "size_bytes": 80
+       }
+      ],
+      "geometry_revision": 1,
+      "observed_at_ns": 200,
+      "resolution_m": 0.2,
+      "submap_id": "robot_0/5670c27b-7b85-50e3-903e-11d9d7e7b786/submap/1"
+     }
+    }
+   ],
+   "seq": 1,
+   "stream": {
+    "component_id": "component:042148c143b699cb9cc57443",
+    "robot_id": null,
+    "session_id": "7a1c2e3d-4b5f-4a6b-8c7d-9e0f1a2b3c4d"
+   }
+  },
+  {
+   "epoch": "G1",
+   "event": "request",
+   "step": "13-group-bootstrap-unoptimized",
+   "stream": {
+    "component_id": "component:042148c143b699cb9cc57443",
+    "robot_id": null,
+    "session_id": "7a1c2e3d-4b5f-4a6b-8c7d-9e0f1a2b3c4d"
+   }
+  },
+  {
+   "event": "new_epoch",
+   "note": "robot_0 accepts solution [3, 0]: the group's frame_revision changes, so the index starts the stream's next epoch, G2",
+   "stream": {
+    "component_id": "component:042148c143b699cb9cc57443",
+    "robot_id": null,
+    "session_id": "7a1c2e3d-4b5f-4a6b-8c7d-9e0f1a2b3c4d"
+   }
+  },
+  {
+   "epoch": "G2",
+   "event": "batch",
+   "header": {
+    "composite": false,
+    "frame_id": "component_042148c143b699cb9cc57443",
+    "frame_revision": "component_042148c143b699cb9cc57443|optimizer:0",
+    "snapshot_id": "3232323232323232323232323232323232323232323232323232323232323232",
+    "solution_order": [
+     3,
+     0
+    ],
+    "solution_order_known": true,
+    "solution_orders": {
+     "robot_0": [
+      3,
+      0
+     ]
+    },
+    "sources": [
+     {
+      "revision": 2,
+      "robot_id": "robot_0",
+      "session_id": "7a1c2e3d-4b5f-4a6b-8c7d-9e0f1a2b3c4d",
+      "snapshot_id": "4242424242424242424242424242424242424242424242424242424242424242"
+     }
+    ]
+   },
+   "ops": [
+    {
+     "T_world_component": [
+      [
+       1.0,
+       0.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       1.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       1.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ],
+     "component_id": "component:042148c143b699cb9cc57443",
+     "op": "place",
+     "robot_id": null,
+     "run_id": null,
+     "solution_order": [
+      3,
+      0
+     ]
+    },
+    {
+     "T_component_submap": [
+      [
+       1.0,
+       0.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       1.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       1.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ],
+     "op": "upsert",
+     "robot_id": null,
+     "run_id": null,
+     "submap": {
+      "bounds": [
+       [
+        0.0,
+        0.0,
+        0.0
+       ],
+       [
+        1.0,
+        1.0,
+        0.5
+       ]
+      ],
+      "chunks": [
+       {
+        "bounds": [
+         [
+          0.0,
+          0.0,
+          0.0
+         ],
+         [
+          1.0,
+          1.0,
+          0.5
+         ]
+        ],
+        "encoding": "application/vnd.swarmdeck.xyzrgba-f32-u8.v1",
+        "point_count": 4,
+        "sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+        "size_bytes": 80
+       }
+      ],
+      "geometry_revision": 1,
+      "observed_at_ns": 100,
+      "resolution_m": 0.2,
+      "submap_id": "robot_0/5670c27b-7b85-50e3-903e-11d9d7e7b786/submap/0"
+     }
+    },
+    {
+     "T_component_submap": [
+      [
+       1.0,
+       0.0,
+       0.0,
+       2.0
+      ],
+      [
+       0.0,
+       1.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       1.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ],
+     "op": "upsert",
+     "robot_id": null,
+     "run_id": null,
+     "submap": {
+      "bounds": [
+       [
+        2.0,
+        0.0,
+        0.0
+       ],
+       [
+        3.0,
+        1.0,
+        0.5
+       ]
+      ],
+      "chunks": [
+       {
+        "bounds": [
+         [
+          2.0,
+          0.0,
+          0.0
+         ],
+         [
+          3.0,
+          1.0,
+          0.5
+         ]
+        ],
+        "encoding": "application/vnd.swarmdeck.xyzrgba-f32-u8.v1",
+        "point_count": 4,
+        "sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+        "size_bytes": 80
+       }
+      ],
+      "geometry_revision": 1,
+      "observed_at_ns": 200,
+      "resolution_m": 0.2,
+      "submap_id": "robot_0/5670c27b-7b85-50e3-903e-11d9d7e7b786/submap/1"
+     }
+    }
+   ],
+   "seq": 1,
+   "stream": {
+    "component_id": "component:042148c143b699cb9cc57443",
+    "robot_id": null,
+    "session_id": "7a1c2e3d-4b5f-4a6b-8c7d-9e0f1a2b3c4d"
+   }
+  },
+  {
+   "epoch": "G2",
+   "event": "request",
+   "step": "14-group-new-frame-when-the-order-is-known",
+   "stream": {
+    "component_id": "component:042148c143b699cb9cc57443",
+    "robot_id": null,
+    "session_id": "7a1c2e3d-4b5f-4a6b-8c7d-9e0f1a2b3c4d"
+   }
+  },
+  {
+   "epoch": "O1",
+   "event": "batch",
+   "header": {
+    "composite": false,
+    "frame_id": "component_042148c143b699cb9cc57443",
+    "frame_revision": "component_042148c143b699cb9cc57443|4567e185-fc17-53d7-be64-b80ef8805f27|0",
+    "snapshot_id": "3333333333333333333333333333333333333333333333333333333333333333",
+    "solution_order": null,
+    "solution_order_known": true,
+    "solution_orders": {
+     "robot_1": null
+    },
+    "sources": [
+     {
+      "revision": 1,
+      "robot_id": "robot_1",
+      "session_id": "7a1c2e3d-4b5f-4a6b-8c7d-9e0f1a2b3c4d",
+      "snapshot_id": "4343434343434343434343434343434343434343434343434343434343434343"
+     }
+    ]
+   },
+   "ops": [
+    {
+     "T_world_component": [
+      [
+       1.0,
+       0.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       1.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       1.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ],
+     "component_id": "component:042148c143b699cb9cc57443",
+     "op": "place",
+     "robot_id": "robot_1",
+     "run_id": "4567e185-fc17-53d7-be64-b80ef8805f27",
+     "solution_order": null
+    },
+    {
+     "T_component_submap": [
+      [
+       1.0,
+       0.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       1.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       1.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ],
+     "op": "upsert",
+     "robot_id": "robot_1",
+     "run_id": "4567e185-fc17-53d7-be64-b80ef8805f27",
+     "submap": {
+      "bounds": [
+       [
+        0.0,
+        0.0,
+        0.0
+       ],
+       [
+        1.0,
+        1.0,
+        0.5
+       ]
+      ],
+      "chunks": [
+       {
+        "bounds": [
+         [
+          0.0,
+          0.0,
+          0.0
+         ],
+         [
+          1.0,
+          1.0,
+          0.5
+         ]
+        ],
+        "encoding": "application/vnd.swarmdeck.xyzrgba-f32-u8.v1",
+        "point_count": 4,
+        "sha256": "5555555555555555555555555555555555555555555555555555555555555555",
+        "size_bytes": 80
+       }
+      ],
+      "geometry_revision": 1,
+      "observed_at_ns": 300,
+      "resolution_m": 0.2,
+      "submap_id": "robot_1/4567e185-fc17-53d7-be64-b80ef8805f27/submap/0"
+     }
+    }
+   ],
+   "seq": 1,
+   "stream": {
+    "component_id": "component:042148c143b699cb9cc57443",
+    "robot_id": "robot_1",
+    "session_id": "7a1c2e3d-4b5f-4a6b-8c7d-9e0f1a2b3c4d"
+   }
+  },
+  {
+   "epoch": "O1",
+   "event": "request",
+   "step": "15-owner-scope-bootstrap",
+   "stream": {
+    "component_id": "component:042148c143b699cb9cc57443",
+    "robot_id": "robot_1",
+    "session_id": "7a1c2e3d-4b5f-4a6b-8c7d-9e0f1a2b3c4d"
+   }
+  },
+  {
+   "epoch": "O1",
+   "event": "batch",
+   "header": {
+    "composite": false,
+    "frame_id": "component_042148c143b699cb9cc57443",
+    "frame_revision": "component_042148c143b699cb9cc57443|4567e185-fc17-53d7-be64-b80ef8805f27|0",
+    "snapshot_id": "3434343434343434343434343434343434343434343434343434343434343434",
+    "solution_order": [
+     3,
+     0
+    ],
+    "solution_order_known": true,
+    "solution_orders": {
+     "robot_1": [
+      3,
+      0
+     ]
+    },
+    "sources": [
+     {
+      "revision": 2,
+      "robot_id": "robot_1",
+      "session_id": "7a1c2e3d-4b5f-4a6b-8c7d-9e0f1a2b3c4d",
+      "snapshot_id": "4444444444444444444444444444444444444444444444444444444444444444"
+     }
+    ]
+   },
+   "ops": [
+    {
+     "T_world_component": [
+      [
+       1.0,
+       0.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       1.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       1.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ],
+     "component_id": "component:042148c143b699cb9cc57443",
+     "op": "place",
+     "robot_id": "robot_1",
+     "run_id": "4567e185-fc17-53d7-be64-b80ef8805f27",
+     "solution_order": [
+      3,
+      0
+     ]
+    }
+   ],
+   "seq": 2,
+   "stream": {
+    "component_id": "component:042148c143b699cb9cc57443",
+    "robot_id": "robot_1",
+    "session_id": "7a1c2e3d-4b5f-4a6b-8c7d-9e0f1a2b3c4d"
+   }
+  },
+  {
+   "epoch": "O1",
+   "event": "request",
+   "step": "16-owner-scope-order-known",
+   "stream": {
+    "component_id": "component:042148c143b699cb9cc57443",
+    "robot_id": "robot_1",
+    "session_id": "7a1c2e3d-4b5f-4a6b-8c7d-9e0f1a2b3c4d"
+   }
   }
  ],
  "hash_placeholders": {
@@ -1372,7 +2040,10 @@
   "e": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
   "f": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
   "g": "1111111111111111111111111111111111111111111111111111111111111111",
-  "h": "2222222222222222222222222222222222222222222222222222222222222222"
+  "h": "2222222222222222222222222222222222222222222222222222222222222222",
+  "i": "3333333333333333333333333333333333333333333333333333333333333333",
+  "j": "4444444444444444444444444444444444444444444444444444444444444444",
+  "k": "5555555555555555555555555555555555555555555555555555555555555555"
  },
  "session_id": "5f0e6a8c-1b2d-4c3e-9f40-0123456789ab",
  "tolerance_m": 0.02
