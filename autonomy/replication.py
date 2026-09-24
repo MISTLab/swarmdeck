@@ -371,7 +371,8 @@ class ReplicaStore:
 
     def _remember(self, robot, session, envelope):
         key = (robot, session)
-        self._current[key] = (envelope["revision"], envelope)
+        stamp = (envelope["revision"], envelope["map_epoch"], envelope["run_id"])
+        self._current[key] = (stamp, envelope)
         self._current.move_to_end(key)
         while len(self._current) > MAX_CURRENT_ENVELOPES:
             self._current.popitem(last=False)
@@ -386,27 +387,38 @@ class ReplicaStore:
                 del cache[key]
 
     def _stored(self, robot, session):
-        """The owner's stored envelope, decoded once per revision. Read-only.
+        """The owner's stored envelope, decoded once per publication. Read-only.
 
-        The cached object is checked against the revision in SQLite, so a
-        publication by another server process is decoded again.
+        The cached object is checked against the revision, map epoch and run
+        in SQLite, read in one transaction with the body, so a publication by
+        another server process (a run reset may reuse a revision number) is
+        decoded again.
         """
         with self.lock:
-            row = self.db.execute(
-                "SELECT revision FROM manifests WHERE robot=? AND session=?",
-                (robot, session),
-            ).fetchone()
-            if row is None:
-                self._current.pop((robot, session), None)
-                return None
-            cached = self._current.get((robot, session))
-            if cached is not None and cached[0] == row[0]:
-                self._current.move_to_end((robot, session))
-                return cached[1]
-            body = self.db.execute(
-                "SELECT body FROM manifests WHERE robot=? AND session=?",
-                (robot, session),
-            ).fetchone()[0]
+            opened = not self.db.in_transaction
+            if opened:
+                self.db.execute("BEGIN")
+            try:
+                row = self.db.execute(
+                    "SELECT m.revision, e.epoch, e.run FROM manifests m "
+                    "JOIN map_epochs e USING(robot, session) "
+                    "WHERE m.robot=? AND m.session=?",
+                    (robot, session),
+                ).fetchone()
+                if row is None:
+                    self._current.pop((robot, session), None)
+                    return None
+                cached = self._current.get((robot, session))
+                if cached is not None and cached[0] == tuple(row):
+                    self._current.move_to_end((robot, session))
+                    return cached[1]
+                body = self.db.execute(
+                    "SELECT body FROM manifests WHERE robot=? AND session=?",
+                    (robot, session),
+                ).fetchone()[0]
+            finally:
+                if opened:
+                    self.db.execute("COMMIT")
             envelope = self._decode_stored(body)
             self._remember(robot, session, envelope)
             return envelope
@@ -429,14 +441,21 @@ class ReplicaStore:
         """
         with self.lock:
             current = self._stored(robot, session)
-            if current is not None and current["revision"] == since_revision:
+            if current is None:
+                return None
+            if current["revision"] == since_revision:
                 return []
+            # Only this process's publications of the current run count, and
+            # only if they lead to exactly what is stored now.
             journal = [
                 change
                 for change in self._journal.get((robot, session), ())
                 if change.revision > since_revision
+                and change.run_id == current["run_id"]
             ]
         if not journal or journal[0].base_revision != since_revision:
+            return None
+        if journal[-1].revision != current["revision"]:
             return None
         return journal
 

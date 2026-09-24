@@ -585,3 +585,26 @@ def test_pinned_chunks_survive_collection_until_unpinned(tmp_path):
         assert store.collect_unreferenced()["chunks"] == 1
     finally:
         store.close()
+
+
+def test_cached_envelope_follows_another_process_run_reset(tmp_path):
+    """Review #8: epoch 1 revision 1 written by another store replaces epoch 0
+    revision 1; the first store must not keep serving the retired run."""
+    session = str(uuid4())
+    first, second = ReplicaStore(tmp_path), ReplicaStore(tmp_path)
+    try:
+        old = envelope(session, b"old", revision=1, map_epoch=0)
+        new = envelope(session, b"new", revision=1, map_epoch=1)
+        first.put_chunk(hashlib.sha256(b"old").hexdigest(), b"old")
+        second.put_chunk(hashlib.sha256(b"new").hexdigest(), b"new")
+        assert first.publish(old)
+        assert first.current("robot_0", session)[1]["run_id"] == old["run_id"]
+        assert second.publish(new)
+        revision, current = first.current("robot_0", session)
+        assert (revision, current["run_id"]) == (1, new["run_id"])
+        assert current == new
+        # Its own journal describes the retired run: not a change list for now.
+        assert first.changes("robot_0", session, 0) is None
+    finally:
+        first.close()
+        second.close()
