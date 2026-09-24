@@ -241,6 +241,7 @@ class StreamLog:
         self.placement_of: dict[Any, int] = {}
         self.records: dict[int, _Record] = {}
         self.slot_of: dict[str, int] = {}
+        self.slots_on: dict[int, set] = {}  # placement index -> alive slots
         self.log: list[tuple[int, tuple[int, int]]] = []
         self.stats = StreamStats()
         self._plans: OrderedDict[int, tuple[int, list, set]] = OrderedDict()
@@ -257,13 +258,17 @@ class StreamLog:
         header: Mapping[str, Any],
         placements: Mapping[Any, Mapping[str, Any]],
         records: Mapping[str, RecordSource],
+        *,
+        keep: frozenset = frozenset(),
     ) -> bool:
         """Apply the difference to the desired state as one batch.
 
         Returns whether a batch was recorded. ``placements`` maps a placement
         key to its value (``robot_id``, ``run_id``, ``component_id``,
         ``solution_order``, ``T_world_component``, ``T_world_navigation``);
-        ``records`` maps a submap id to its ``RecordSource``.
+        ``records`` maps a submap id to its ``RecordSource``. ``keep`` names
+        placements whose records the caller knows are unchanged: their
+        records are left out of ``records`` and not compared.
         """
         ops: list[tuple] = []
         for key, value in placements.items():
@@ -274,12 +279,17 @@ class StreamLog:
             ("unplace", key) for key in self.placement_of if key not in placements
         )
         unplaced = {self.placement_of[op[1]] for op in ops if op[0] == "unplace"}
-        self.stats.diff_visited += len(self.slot_of) + len(records)
-        for submap_id, slot in self.slot_of.items():
-            if (
-                submap_id not in records
-                and self.records[slot].placement not in unplaced
-            ):
+        kept = {self.placement_of[key] for key in keep if key in self.placement_of}
+        held = [
+            slot
+            for index, slots in self.slots_on.items()
+            if index not in kept and index not in unplaced
+            for slot in slots
+        ]
+        self.stats.diff_visited += len(held) + len(records)
+        for slot in held:
+            submap_id = self.records[slot].value["submap_id"]
+            if submap_id not in records:
                 ops.append(("remove", submap_id))
         for submap_id, source in records.items():
             slot = self.slot_of.get(submap_id)
@@ -292,7 +302,7 @@ class StreamLog:
                 ops.append(("upsert", submap_id, source))
             else:
                 record.value = source.value
-                if record.src != matrix(source.T):
+                if record.src is not source.T and record.src != matrix(source.T):
                     ops.append(("pose", submap_id, source.T))
         if not ops and header == self.header:
             return False
@@ -328,10 +338,9 @@ class StreamLog:
                 index = self.placement_of.pop(op[1])
                 self.placements[index].removed = seq
                 changed.add((PLACEMENT, index))
-                for slot, record in self.records.items():
-                    if record.placement == index and record.removed is None:
-                        self._remove(slot, record, seq, implied=True)
-                        changed.add((SLOT, slot))
+                for slot in sorted(self.slots_on.pop(index, ())):
+                    self._remove(slot, self.records[slot], seq, implied=True)
+                    changed.add((SLOT, slot))
         new = sorted(
             (
                 (self.placement_of[op[2].placement], op[1], op[2])
@@ -355,6 +364,7 @@ class StreamLog:
                 pseq=seq,
             )
             self.slot_of[submap_id] = slot
+            self.slots_on.setdefault(index, set()).add(slot)
             changed.add((SLOT, slot))
         fresh = {submap_id for _, submap_id, _ in new}
         for op in ops:
@@ -371,7 +381,9 @@ class StreamLog:
                 changed.add((SLOT, slot))
             elif op[0] == "upsert":
                 source, T = op[2], matrix(op[2].T)
+                self.slots_on[record.placement].discard(slot)
                 record.placement = self.placement_of[source.placement]
+                self.slots_on.setdefault(record.placement, set()).add(slot)
                 record.owner, record.value, record.src, record.pub = (
                     source.owner,
                     source.value,
@@ -398,6 +410,7 @@ class StreamLog:
 
     def _remove(self, slot, record, seq, *, implied) -> None:
         record.removed, record.implied = seq, implied
+        self.slots_on.get(record.placement, set()).discard(slot)
         self.slot_of.pop(record.value["submap_id"], None)
         record.value = {"submap_id": record.value["submap_id"]}
 

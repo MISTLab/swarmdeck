@@ -24,7 +24,7 @@ from typing import Any, Callable, Mapping
 from weakref import WeakKeyDictionary
 
 from autonomy.contracts import IDENTITY_SE3
-from .replica_components import MAX_SOURCE_SUBMAPS, MAX_SUBMAPS, digest
+from .replica_components import MAX_SOURCE_SUBMAPS, digest
 from .replica_stream import RecordSource, StreamLog, StreamPage
 
 MAX_STREAMS = 32
@@ -46,62 +46,158 @@ def _owner(submap_id: str) -> str:
 
 
 class StreamState:
-    """What one stream shows now: header, placements and records."""
+    """What one stream shows now: header, placements and records.
 
-    def __init__(self, header, placements, records, frame_revision):
+    ``keep`` names placements whose records are unchanged and left out of
+    ``records``; ``members`` is the composite's per-member cache to keep once
+    the state is applied.
+    """
+
+    def __init__(
+        self, header, placements, records, frame_revision, keep=(), members=None
+    ):
         self.header = header
         self.placements = placements
         self.records = records
         self.frame_revision = frame_revision
+        self.keep = frozenset(keep)
+        self.members = members
 
 
-def composite_state(catalogue, session_id: str, placements) -> StreamState:
-    """The deployment composite: each member's component on its own placement."""
-    from .replica_views import check_composite, deployment_members
+@dataclass
+class _Member:
+    """One composite member's resolved group, and what it depends on."""
 
-    members = deployment_members(catalogue, session_id, placements)
+    key: tuple
+    self_contained: bool  # only its own submaps, no tombstones
+    group: dict
+    placement_key: tuple
+    ids: frozenset
+    chunks: dict  # sha256 -> descriptor
+    records: dict  # submap_id -> RecordSource
+
+
+def _member(catalogue, session_id, robot_id, component_id, own, everything):
+    """A member's group, or ``None`` when it is not a ready single-robot one."""
+    sources = catalogue.groups.get((session_id, component_id))
+    if not sources or [source["robot_id"] for source in sources] != [robot_id]:
+        return None
+    try:
+        group = catalogue.resolved(session_id, component_id)
+    except (LookupError, TypeError, ValueError):
+        return None
+    if group.get("solution_order_known") is not True:
+        return None
+    # Judged on the publication's candidates, not on what is visible: a relay
+    # hidden by its owner's direct copy still depends on that owner.
+    candidates = sources[0]["components"][component_id]
+    self_contained = not candidates["tombstones"] and all(
+        owner == robot_id for owner, _ in candidates["submaps"]
+    )
+    key = (robot_id, sources[0]["run_id"], component_id)
+    return _Member(
+        (component_id, own) if self_contained else (component_id, everything),
+        self_contained,
+        group,
+        key,
+        frozenset(value["submap_id"] for value in group["submaps"]),
+        {chunk["sha256"]: chunk for chunk in group["chunks"]},
+        {
+            value["submap_id"]: RecordSource(
+                key, _owner(value["submap_id"]), value, value["T_component_submap"]
+            )
+            for value in group["submaps"]
+        },
+    )
+
+
+def _check_members(members: dict, changed: set) -> None:
+    """``check_composite`` for what changed: each changed member against all
+    the others (the members were each verified by their own group)."""
+    from . import replica_views
+
+    for robot in sorted(changed):
+        member = members[robot]
+        for other_robot, other in members.items():
+            if other_robot == robot:
+                continue
+            if not member.ids.isdisjoint(other.ids):
+                raise ValueError("Deployment members repeat an active submap")
+            for sha, chunk in member.chunks.items():
+                previous = other.chunks.get(sha)
+                if previous is not None and previous != chunk:
+                    raise ValueError("One chunk hash has conflicting descriptors")
+    submaps = sum(len(member.ids) for member in members.values())
+    if submaps > replica_views.MAX_SUBMAPS:
+        raise OverflowError("Deployment composite exceeds the submap budget")
+    tombstones = sum(len(member.group["tombstones"]) for member in members.values())
+    if submaps + tombstones > replica_views.MAX_SOURCE_SUBMAPS:
+        raise OverflowError("Deployment composite exceeds the source budget")
+
+
+def composite_state(
+    catalogue, session_id: str, placements, cache=None, versions=(), tombstones=()
+) -> StreamState:
+    """The deployment composite: each member's component on its own placement.
+
+    ``cache`` holds the members applied to the stream last time. A member
+    whose group depends only on its own publication (no relays, no
+    tombstones) is reused while that publication and its run tombstones are
+    unchanged: it is not resolved, verified or diffed again. Any other member
+    is recomputed whenever anything in the session changed.
+    """
+    cache = cache or {}
+    everything = (tuple(versions), tuple(tombstones))
+    members, changed = {}, set()
+    for robot_id in sorted(placements):
+        component_id = placements[robot_id]["component_id"]
+        own = (
+            tuple(row for row in versions if row[0] == robot_id),
+            tuple(row for row in tombstones if row[0] == robot_id),
+        )
+        member = cache.get(robot_id)
+        wanted = None
+        if member is not None:
+            wanted = (component_id, own if member.self_contained else everything)
+        if member is None or member.key != wanted:
+            member = _member(
+                catalogue, session_id, robot_id, component_id, own, everything
+            )
+            if member is None:
+                continue
+            changed.add(robot_id)
+        members[robot_id] = member
     if len(members) < 2:
         raise KeyError("Replica component not found")
     # The same verification as the legacy composite view (design 1.1).
-    check_composite(
-        (group["submaps"], group["chunks"], group["tombstones"])
-        for _, _, group in members
-    )
+    _check_members(members, changed)
     stream_placements, records, member_records, sources = {}, {}, [], []
-    for robot_id, placement, group in members:
-        component_id = placement["component_id"]
-        run_id = catalogue.groups[(session_id, component_id)][0]["run_id"]
-        key = (robot_id, run_id, component_id)
+    for robot_id, member in members.items():
+        placement = placements[robot_id]
+        key = member.placement_key
         stream_placements[key] = {
             "robot_id": robot_id,
-            "run_id": run_id,
-            "component_id": component_id,
+            "run_id": key[1],
+            "component_id": key[2],
             "solution_order": _order(placement["solution_order"]),
             "T_world_component": _rows(placement["T_world_component"]),
             "T_world_navigation": _rows(placement["T_world_navigation"]),
         }
-        for value in group["submaps"]:
-            submap_id = value["submap_id"]
-            if submap_id in records:
-                raise ValueError("Deployment members repeat an active submap")
-            records[submap_id] = RecordSource(
-                key, _owner(submap_id), value, value["T_component_submap"]
-            )
-        if len(records) > MAX_SUBMAPS:
-            raise OverflowError("Deployment composite exceeds the submap budget")
+        if robot_id in changed:
+            records.update(member.records)
         member_records.append(
             {
                 "robot_id": robot_id,
-                "component_id": component_id,
+                "component_id": key[2],
                 "solution_order": _order(placement["solution_order"]),
                 # Each publication's snapshot id hashes its content: an
                 # O(sources) identity instead of the view's O(map) digest.
-                "sources": group["sources"],
+                "sources": member.group["sources"],
                 "T_world_component": _rows(placement["T_world_component"]),
                 "T_world_navigation": _rows(placement["T_world_navigation"]),
             }
         )
-        sources.extend(group["sources"])
+        sources.extend(member.group["sources"])
     header = {
         "frame_id": DEPLOYMENT_FRAME,
         "frame_revision": DEPLOYMENT_FRAME,
@@ -111,7 +207,10 @@ def composite_state(catalogue, session_id: str, placements) -> StreamState:
         "snapshot_id": digest([DEPLOYMENT_FRAME, session_id, member_records]),
         "sources": sorted(sources, key=lambda source: source["robot_id"]),
     }
-    return StreamState(header, stream_placements, records, DEPLOYMENT_FRAME)
+    keep = {m.placement_key for r, m in members.items() if r not in changed}
+    return StreamState(
+        header, stream_placements, records, DEPLOYMENT_FRAME, keep, members
+    )
 
 
 def _frame_revision(frame_id, order, known) -> str:
@@ -258,6 +357,7 @@ class _Stream:
         self.frame_revision = None
         self.generation = None
         self.error: Exception | None = None
+        self.members: dict | None = None  # the composite's applied members
 
 
 class ReplicaIndex:
@@ -343,7 +443,16 @@ class ReplicaIndex:
                 return stream
             catalogue = self.catalogue(session_id)
             if placements is not None:
-                state = composite_state(catalogue, session_id, placements)
+                # Members are reused only if the log they were applied to lives on.
+                reusable = stream.log is not None and generation == stream.generation
+                state = composite_state(
+                    catalogue,
+                    session_id,
+                    placements,
+                    stream.members if reusable else None,
+                    versions,
+                    tombstones,
+                )
             elif robot_id is not None:
                 state = owner_state(catalogue, session_id, component_id, robot_id)
             else:
@@ -373,7 +482,10 @@ class ReplicaIndex:
                     state.frame_revision,
                     generation,
                 )
-            stream.log.update(state.header, state.placements, state.records)
+            stream.log.update(
+                state.header, state.placements, state.records, keep=state.keep
+            )
+            stream.members = state.members
             stream.source_key = source_key
             return stream
 

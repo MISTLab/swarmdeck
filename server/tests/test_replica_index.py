@@ -190,3 +190,116 @@ def test_an_owner_stream_ignores_other_robots_publications(tmp_path, monkeypatch
     index.refresh_stream(session, component, robot_id="robot_0")
     assert log.stats.diff_visited > diffed
     store.close()
+
+
+def test_incremental_composite_equals_a_fresh_composite(tmp_path, monkeypatch):
+    """Fix round 1 (3): a composite that reuses unchanged members holds what
+    an index built from scratch holds, through appends, moves, relays and a
+    relay's owner appearing, at every step."""
+    import random
+
+    from tests.test_replica_components import add_relay
+    from tests.test_replica_deployment_composite import (
+        MapServiceStub,
+        live_payload,
+    )
+    from tests.test_replica_stream import reference_model
+    from autonomy.contracts import IDENTITY_SE3
+    from swarmdeck_server.fleet.registry import Registry
+    from unittest.mock import AsyncMock
+
+    rng = random.Random(5)
+    session = str(uuid4())
+    store = ReplicaStore(tmp_path / "replicas")
+    monkeypatch.setattr(replica_views, "store", lambda: store)
+    monkeypatch.setenv("SWARMDECK_MISSION_ID", session)
+    registry = Registry()
+    monkeypatch.setattr(replica_views, "registry", registry)
+    monkeypatch.setattr(
+        replica_views,
+        "map_service",
+        MapServiceStub({f"robot_{i}": (5.0 * i, 0.0, 0.0, 0.0) for i in range(3)}),
+    )
+    sources, points = {}, {}
+
+    def publish(robot, revision, relay_of=None):
+        source, chunks = peer(
+            tmp_path,
+            robot,
+            session,
+            revision=revision,
+            points=[[rng.uniform(0, 3), rng.uniform(0, 3), 0.0]],
+        )
+        if relay_of is not None:
+            add_relay(source, sources[relay_of])
+        for name, body in chunks.items():
+            store.put_chunk(name, body)
+        for name, body in points.get(relay_of, {}).items():
+            store.put_chunk(name, body)
+        assert store.publish(source)
+        sources[robot], points[robot] = source, chunks
+        component = selected(source)["graph_revision"]["component_id"]
+        registry.hello(dict(robot_id=robot, capabilities=["navigate"]), AsyncMock())
+        registry.update_state(
+            dict(
+                robot_id=robot,
+                pose=dict(x=0, y=0),
+                live_mapping=live_payload(robot, component, session, IDENTITY_SE3),
+            )
+        )
+
+    publish("robot_0", 1)
+    publish("robot_1", 1)
+    component = f"deployment:{session}"
+    index = replica_index.ReplicaIndex(store)
+    client = reference_model().StreamClient()
+    revisions = {"robot_0": 1, "robot_1": 1, "robot_2": 0}
+    outcomes = set()
+    for step in range(16):
+        robot = rng.choice(["robot_0", "robot_1"] + (["robot_2"] if step > 3 else []))
+        revisions[robot] += 1
+        relay = "robot_2" if robot == "robot_1" and "robot_2" in sources else None
+        if step in (10, 14):
+            robot, relay = "robot_1", "robot_2"
+            revisions[robot] += 1
+        publish(robot, revisions[robot], relay_of=relay)
+        if step == 12:
+            # The relayed owner's publication becomes invalid: robot_1's
+            # member, whose relay was hidden, must be recomputed too.
+            broken = copy.deepcopy(sources["robot_2"])
+            broken["revision"] = revisions["robot_2"] = revisions["robot_2"] + 1
+            broken["snapshot"]["snapshot_id"] = "0" * 64
+            assert store.publish(broken)
+        placements = replica_views.deployment_placements(session)
+
+        def follow(which, reader):
+            try:
+                while True:
+                    page = which.stream_page(
+                        session,
+                        component,
+                        placements=placements,
+                        cursor=reader.cursor,
+                        if_none_match=reader.cursor,
+                    )
+                    if page.body is None:
+                        break
+                    reader.apply(json.loads(page.body))
+            except (KeyError, LookupError, ValueError) as exc:
+                return type(exc).__name__
+            return (
+                sorted(
+                    (v["submap_id"], tuple(ch["sha256"] for ch in v["chunks"]))
+                    for v in reader.slots.values()
+                ),
+                sorted(reader.placements),
+            )
+
+        got = follow(index, client)
+        want = follow(
+            replica_index.ReplicaIndex(store), reference_model().StreamClient()
+        )
+        assert got == want, step
+        outcomes.add(got if isinstance(got, str) else "ok")
+    assert outcomes == {"ok", "KeyError"}
+    store.close()
