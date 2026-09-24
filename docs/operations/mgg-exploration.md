@@ -17,9 +17,10 @@ is called merely by launching the dashboard or containers.
 
 MGG is built from the `ros2` branch of
 [MGGPlanner](https://github.com/MISTLab/MGGPlanner), currently pinned at commit
-`d3e6ef82152a28f785ce2a1c85334eab9ab2f301` (MOLA grid cells in a flat hash table,
+`57d32e75b7a1f03d559bde4fddaa29ff6d77fbad` (MOLA grid cells in a flat hash table,
 see [performance](performance.md), and roadmap sharing between planners with live
-transforms, see "Roadmap sharing" below), selected by `MGG_REV` in
+transforms, see "Roadmap sharing" below; the SwarmDeck image builds it with
+`-DMGG_WITH_OCTOMAP=OFF`, so OctoMap is neither built nor installed), selected by `MGG_REV` in
 `deploy/docker/Dockerfile.mgg`, `Dockerfile.sim` and `Dockerfile.robot-ros2`. Planner
 changes are made in that repository and the pin is advanced.
 `deploy/docker/build-mgg-msgs.sh` builds only `mgg_msgs` from the same pin, so
