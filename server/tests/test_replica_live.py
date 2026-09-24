@@ -577,3 +577,38 @@ def test_another_mission_is_refused_before_any_verified_registration(
     response = client.get(BASE, params={"component_id": "component"})
     assert response.status_code == 409
     assert response.json()["detail"] == "Component is not in the live mission"
+
+
+@pytest.mark.parametrize("verified_before", [False, True])
+def test_a_verification_resolving_after_a_reset_does_not_answer(setup, verified_before):
+    client, _, _, catalogue = setup
+    if verified_before:
+        assert client.get(BASE, params={"component_id": "component"}).status_code == 200
+    view = catalogue.view
+    entered, release = threading.Event(), threading.Event()
+
+    def verified_before_the_reset(session, component):
+        result = view(session, component)
+        entered.set()
+        assert release.wait(10), "the test never released the view builder"
+        return result
+
+    catalogue.view = verified_before_the_reset
+    answers = []
+    request = threading.Thread(
+        target=lambda: answers.append(
+            client.get(BASE, params={"component_id": "component"})
+        )
+    )
+    request.start()
+    try:
+        assert entered.wait(5)
+        catalogue.view = view
+        catalogue.solution_order = [2, 3]
+        replica_live.invalidate_live_registrations()
+    finally:
+        release.set()
+    request.join(10)
+    # The request started before the reset; it answers with a registration
+    # verified after it (a new frame revision the robot does not hold).
+    assert [answer.status_code for answer in answers] == [404]

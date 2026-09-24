@@ -185,16 +185,28 @@ async def verified_registration(session_id, component_id):
     stalled catalogue or composite rebuild must not hold it back. The robots
     are still fenced one by one against the registration's mission,
     component and frame revision.
+
+    A reset while this waits makes both the cached registration and the
+    verification it waited for obsolete; it then starts over.
     """
-    require_live_mission(session_id)
-    state = _loop_registrations()
     key = (session_id, component_id)
-    task = _verify_registration(state, key)
-    cached = state.verified.get(key)
-    if cached is None or task.done():
-        return await asyncio.shield(task)
-    done, _ = await asyncio.wait({task}, timeout=LIVE_REGISTRATION_WAIT_S)
-    return task.result() if done else cached
+    while True:
+        require_live_mission(session_id)
+        state = _loop_registrations()
+        task = _verify_registration(state, key)
+        cached = state.verified.get(key)
+        try:
+            if cached is None or task.done():
+                registration = await asyncio.shield(task)
+            else:
+                done, _ = await asyncio.wait({task}, timeout=LIVE_REGISTRATION_WAIT_S)
+                registration = task.result() if done else cached
+        except HTTPException:
+            if state.generation == _registration_generation:
+                raise
+            continue
+        if state.generation == _registration_generation:
+            return registration
 
 
 def robot_frame_revision(view, robot_id):
