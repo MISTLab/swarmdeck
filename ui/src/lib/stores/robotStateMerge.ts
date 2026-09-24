@@ -15,10 +15,10 @@ export const SELF_ADVANCING_FIELDS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * The same kind of clock inside `live_mapping`: how long ago the mapping
+ * The same kind of clocks inside `live_mapping`: how long ago the mapping
  * authority last reported, refreshed by the server in every keep-alive.
  */
-const SELF_ADVANCING_LIVE_MAPPING_FIELDS: ReadonlySet<string> = new Set(['authority_age_s']);
+const SELF_ADVANCING_LIVE_MAPPING_FIELDS: ReadonlySet<string> = new Set(['authority_age_s', 'telemetry_age_s']);
 
 /**
  * Whether a field changed in a way a map could show. Mirrors the server's

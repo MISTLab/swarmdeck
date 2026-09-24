@@ -143,6 +143,26 @@ def test_robot_state_leaves_already_merged_pose_untouched():
     assert robot_state(MergedRobot()) == state
 
 
+def test_robot_state_navigation_transform_carries_the_placement_height():
+    map_service.set_transform("r0", 4.0, -2.0, math.pi / 2, z=1.5)
+    robot = app_registry.hello({"robot_id": "r0"}, sink=None)
+    robot.pose = {"x": 2.0, "y": 1.0, "z": -0.25, "yaw": -0.4}
+    robot.nav_status = "active"
+    robot.global_planned_path = [{"x": 2.0, "y": 1.0, "z": -0.25}]
+
+    state = robot_state(robot)
+
+    assert state["navigation_transform"] == pytest.approx(
+        {"x": 4.0, "y": -2.0, "z": 1.5, "yaw": math.pi / 2}
+    )
+    assert state["pose"] == pytest.approx(
+        {"x": 3.0, "y": 0.0, "z": 1.25, "yaw": math.pi / 2 - 0.4}
+    )
+    assert state["global_planned_path"] == [
+        pytest.approx({"x": 3.0, "y": 0.0, "z": 1.25})
+    ]
+
+
 def test_robot_state_drops_live_mapping_duplicate_paths():
     robot = app_registry.hello({"robot_id": "r0"}, sink=None)
     robot.nav_status = "active"
@@ -230,6 +250,20 @@ def test_state_loop_refreshes_authority_age_only_on_keepalive(monkeypatch):
     assert [msg["live_mapping"]["authority_age_s"] for msg in sent] == [0.18, 0.99]
 
 
+def test_robot_state_sends_the_authority_age_at_send_time():
+    # A parked, healthy robot resends an identical authority; a silent one's
+    # stored authority is merely repeated by the keep-alive. Only this age,
+    # computed when the message is sent, tells the browser which is which.
+    robot = app_registry.hello({"robot_id": "r0"}, sink=None)
+    robot.live_mapping = {"authority_age_s": 0.2}
+    robot.live_mapping_received_at = time.monotonic() - 1.5
+    live = robot_state(robot)["live_mapping"]
+    assert live["authority_age_s"] == 0.2
+    assert 1.7 <= live["telemetry_age_s"] < 2.5
+    robot.live_mapping_received_at = time.monotonic()
+    assert robot_state(robot)["live_mapping"]["telemetry_age_s"] < 0.5
+
+
 @pytest.mark.parametrize("move_cm", [False, True], ids=["parked", "one_cm_move"])
 def test_state_loop_ignores_float_noise_but_sends_motion(monkeypatch, move_cm):
     from swarmdeck_server.api import state as app_module
@@ -271,7 +305,9 @@ def test_state_loop_ignores_float_noise_but_sends_motion(monkeypatch, move_cm):
         assert len(sent) == 1
         asyncio.run(state_loop_tick(now=11.0))
         assert len(sent) == 2
-        assert sent[-1]["live_mapping"] == robot.live_mapping
+        sent_live = dict(sent[-1]["live_mapping"])
+        del sent_live["telemetry_age_s"]
+        assert sent_live == robot.live_mapping
         assert sent[-1]["footprint"] == [[noisy_y, -1e-20]]
     assert sent[0]["live_mapping"]["pose"]["y"] == original_y
 

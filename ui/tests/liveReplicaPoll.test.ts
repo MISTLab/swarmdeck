@@ -27,29 +27,23 @@ function frame(x = 1, poseAge = 0): LiveReplicaFrame {
 function harness() {
   let now = 1000;
   const events: string[] = [];
-  const wakeups: { run: () => void; at: number }[] = [];
   const requests: { resolve: (value: LiveReplicaFrame | null) => void; reject: (reason: unknown) => void; signal: AbortSignal }[] = [];
   const timeouts: number[] = [];
   let wanted = true;
   const poll = new LiveReplicaPoll(
     {
-      onDrawChange: () => events.push('draw'),
-      onExpire: () => events.push('expire'),
+      onRegistrationChange: () => events.push('draw'),
       stillWanted: () => wanted
     },
     {
       clock: () => now,
       fetchFrame: (_selection, signal) => new Promise((resolve, reject) => requests.push({ resolve, reject, signal })),
-      timers: {
-        set: (run, delay) => wakeups.push({ run, at: now + delay }) - 1,
-        clear: (handle) => { wakeups[handle as number] = { run: () => {}, at: Infinity }; }
-      },
       setTimeout: (_run, ms) => timeouts.push(ms),
       clearTimeout: () => {}
     }
   );
   return {
-    poll, events, requests, wakeups, timeouts,
+    poll, events, requests, timeouts,
     advance: (ms: number) => { now += ms; },
     unwant: () => { wanted = false; }
   };
@@ -116,16 +110,53 @@ test('a response no longer wanted is dropped', async () => {
   assert.equal(poll.current, null);
 });
 
-test('the view is woken when the drawn pose expires', async () => {
-  const { poll, events, requests, wakeups } = harness();
+test('a frame is stamped when its response arrives, not when it was asked for', async () => {
+  const { poll, requests, advance } = harness();
   poll.select(replicaSelectionKey(selection));
   void poll.refresh(selection);
-  requests[0].resolve(frame(1, 2));
+  advance(1400);
+  requests[0].resolve(frame());
   await settle();
-  const pending = wakeups.filter((wakeup) => wakeup.at !== Infinity);
-  assert.equal(pending.length, 1);
-  assert.equal(pending[0].at, 1000 + 1000 + 1);
-  pending[0].run();
-  assert.deepEqual(events, ['draw', 'expire']);
+  assert.equal(poll.current?.receivedAt, 2400);
+});
+
+test('a stalled or abandoned request keeps the last registration however long it takes', async () => {
+  const { poll, events, requests, advance } = harness();
+  poll.select(replicaSelectionKey(selection));
+  void poll.refresh(selection);
+  requests[0].resolve(frame());
+  await settle();
+  const kept = poll.current;
+  // The measured sequence: abandoned at 1.5 s, three times over.
+  for (let i = 1; i <= 3; i++) {
+    void poll.refresh(selection);
+    advance(1500);
+    requests[i].reject(new DOMException('aborted', 'AbortError'));
+    await settle();
+    advance(500);
+  }
+  assert.equal(poll.current, kept);
+  assert.deepEqual(events, ['draw'], 'a stall is not a registration change');
   poll.dispose();
+});
+
+test('a reset abandons the request in flight and never adopts its late response', async () => {
+  const { poll, events, requests } = harness();
+  poll.select(replicaSelectionKey(selection));
+  void poll.refresh(selection);
+  requests[0].resolve(frame());
+  await settle();
+  void poll.refresh(selection);
+  poll.reset();
+  assert.equal(requests[1].signal.aborted, true);
+  assert.equal(poll.current, null);
+  requests[1].resolve(frame(5));
+  await settle();
+  assert.equal(poll.current, null, 'a response asked for before the reset is dropped');
+  assert.deepEqual(events, ['draw', 'draw']);
+  void poll.refresh(selection);
+  assert.equal(requests.length, 3, 'the next poll is not held back by the abandoned one');
+  requests[2].resolve(frame(6));
+  await settle();
+  assert.equal(poll.current?.frame.robots[0].pose.x, 6);
 });

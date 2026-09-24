@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import threading
+import time
 from unittest.mock import AsyncMock
 
 import pytest
@@ -38,6 +40,9 @@ def payload():
 @pytest.fixture
 def setup(monkeypatch):
     monkeypatch.setenv("SWARMDECK_MISSION_ID", MISSION)
+    # A verification this quick is always waited for, so every frame below
+    # reflects a registration change at once; the stall tests shorten it.
+    monkeypatch.setattr(replica_live, "LIVE_REGISTRATION_WAIT_S", 5.0)
     registry = Registry()
     sink = AsyncMock()
     registry.hello(
@@ -461,3 +466,149 @@ def test_rejects_oversized_paths_and_invalid_transforms(setup):
         live[field] = value
         registry.update_state(dict(robot_id="r0", live_mapping=live))
         assert registry.robots["r0"].live_mapping is None
+
+
+@pytest.fixture
+def blocked_view(setup, monkeypatch):
+    """Hold the component view builder at a barrier until released."""
+    _, _, _, catalogue = setup
+    monkeypatch.setattr(replica_live, "LIVE_REGISTRATION_WAIT_S", 0.05)
+    view = catalogue.view
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def blocked(session, component):
+        calls.append(component)
+        entered.set()
+        assert release.wait(10), "the test never released the view builder"
+        return view(session, component)
+
+    yield entered, release, calls, lambda: setattr(catalogue, "view", blocked)
+    release.set()
+
+
+def moved(x):
+    value = payload()
+    value["pose"] = dict(x=x, y=3, yaw=0)
+    value["planned_path"] = [dict(x=x, y=3), dict(x=x + 1, y=3)]
+    return dict(robot_id="r0", pose=dict(x=900, y=800), live_mapping=value)
+
+
+def test_live_frame_answers_fresh_telemetry_while_the_view_builder_is_blocked(
+    setup, blocked_view
+):
+    client, registry, _, catalogue = setup
+    entered, release, calls, block = blocked_view
+    assert client.get(BASE, params={"component_id": "component"}).status_code == 200
+    block()
+    for x in (5.0, 6.0):
+        registry.update_state(moved(x))
+        started = time.monotonic()
+        response = client.get(BASE, params={"component_id": "component"})
+        assert time.monotonic() - started < 1.0
+        assert response.status_code == 200
+        (robot,) = response.json()["robots"]
+        assert robot["pose"]["x"] == x
+        assert robot["planned_path"][0]["x"] == x
+        assert robot["freshness"]["pose_s"] < 1.0
+    assert entered.is_set()
+    assert calls == ["component"], "one verification at a time"
+    # A registration change waits for its verification: the frame keeps the
+    # last verified revision until the builder answers, then follows it.
+    catalogue.solution_order = [2, 3]
+    assert client.get(BASE, params={"component_id": "component"}).json()[
+        "solution_order"
+    ] == [0, -1]
+    release.set()
+    deadline = time.monotonic() + 5
+    while client.get(BASE, params={"component_id": "component"}).status_code != 404:
+        assert time.monotonic() < deadline, "the new frame revision never applied"
+        time.sleep(0.01)
+
+
+def test_live_frame_still_fences_stale_telemetry_while_the_builder_is_blocked(
+    setup, blocked_view
+):
+    client, registry, _, _ = setup
+    _, _, _, block = blocked_view
+    assert client.get(BASE, params={"component_id": "component"}).status_code == 200
+    block()
+    registry.robots["r0"].live_mapping_received_at -= 4
+    assert client.get(BASE, params={"component_id": "component"}).status_code == 404
+
+
+def test_unready_publication_retires_the_verified_registration(setup):
+    client, _, _, catalogue = setup
+    assert client.get(BASE, params={"component_id": "component"}).status_code == 200
+    del catalogue.solution_order
+    assert client.get(BASE, params={"component_id": "component"}).status_code == 409
+
+
+def test_robot_map_reset_invalidates_the_verified_registration(setup, blocked_view):
+    client, _, _, catalogue = setup
+    entered, release, _, block = blocked_view
+    assert client.get(BASE, params={"component_id": "component"}).status_code == 200
+    block()
+    catalogue.solution_order = [2, 3]
+    replica_live.invalidate_live_registrations()
+    # Nothing verified before the reset answers after it: the frame waits
+    # for the new verification and carries its revision.
+    answers = []
+    request = threading.Thread(
+        target=lambda: answers.append(
+            client.get(BASE, params={"component_id": "component"}).status_code
+        )
+    )
+    request.start()
+    assert entered.wait(5)
+    request.join(0.3)
+    assert answers == []
+    release.set()
+    request.join(5)
+    assert answers == [404]
+
+
+def test_another_mission_is_refused_before_any_verified_registration(
+    setup, monkeypatch
+):
+    client, _, _, _ = setup
+    assert client.get(BASE, params={"component_id": "component"}).status_code == 200
+    monkeypatch.setenv("SWARMDECK_MISSION_ID", "00000000-0000-4000-8000-000000000002")
+    response = client.get(BASE, params={"component_id": "component"})
+    assert response.status_code == 409
+    assert response.json()["detail"] == "Component is not in the live mission"
+
+
+@pytest.mark.parametrize("verified_before", [False, True])
+def test_a_verification_resolving_after_a_reset_does_not_answer(setup, verified_before):
+    client, _, _, catalogue = setup
+    if verified_before:
+        assert client.get(BASE, params={"component_id": "component"}).status_code == 200
+    view = catalogue.view
+    entered, release = threading.Event(), threading.Event()
+
+    def verified_before_the_reset(session, component):
+        result = view(session, component)
+        entered.set()
+        assert release.wait(10), "the test never released the view builder"
+        return result
+
+    catalogue.view = verified_before_the_reset
+    answers = []
+    request = threading.Thread(
+        target=lambda: answers.append(
+            client.get(BASE, params={"component_id": "component"})
+        )
+    )
+    request.start()
+    try:
+        assert entered.wait(5)
+        catalogue.view = view
+        catalogue.solution_order = [2, 3]
+        replica_live.invalidate_live_registrations()
+    finally:
+        release.set()
+    request.join(10)
+    # The request started before the reset; it answers with a registration
+    # verified after it (a new frame revision the robot does not hold).
+    assert [answer.status_code for answer in answers] == [404]

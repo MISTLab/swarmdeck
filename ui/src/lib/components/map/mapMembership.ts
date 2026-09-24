@@ -1,5 +1,6 @@
 import type { FrameTransforms } from './overlayFrame.ts';
-import { liveReplicaMatchesSelection, liveRobotFreshness, type LiveReplicaSelection } from '../map3d/liveReplicaFrame.ts';
+import { liveReplicaMatchesSelection, type LiveReplicaSelection } from '../map3d/liveReplicaFrame.ts';
+import { liveTelemetryTransform, type LiveTelemetrySample } from '../map3d/liveTelemetry.ts';
 import type { ReplicaTacticalSelection } from '../map3d/replicaTactical.ts';
 
 /**
@@ -8,7 +9,9 @@ import type { ReplicaTacticalSelection } from '../map3d/replicaTactical.ts';
  * A robot is drawn when it is enabled and belongs to what the map shows. A
  * local view belongs to one robot. A global view shows the members of the
  * displayed map (`globalMapMembers`), the same for both views. Live replicas
- * additionally require coherent, fresh telemetry. With no merge information at
+ * additionally require a registration in the live frame that matches the
+ * displayed one, and current robot_state telemetry that still matches it
+ * (`liveTelemetryTransform`). With no merge information at
  * all, a global view shows every enabled robot: hiding robots from the
  * operator is the worse failure.
  */
@@ -39,7 +42,10 @@ export interface MapReplicaRegistration {
   solutionOrder: unknown;
 }
 
-/** One qualified member list for both dimensions, before raster placement. */
+/**
+ * One qualified member list for both dimensions, before raster placement.
+ * `now` is on the clock of `telemetry`'s `seenAt`.
+ */
 export function qualifiedMapRobotIds(
   candidates: readonly { robot_id: string }[],
   source: MapMembership & {
@@ -47,6 +53,7 @@ export function qualifiedMapRobotIds(
     readOnly: boolean;
     live: LiveReplicaSelection | null;
     registration: MapReplicaRegistration | null;
+    telemetry: (robotId: string) => LiveTelemetrySample;
     now: number;
   }
 ): string[] {
@@ -57,9 +64,8 @@ export function qualifiedMapRobotIds(
     if (!live || !registration ||
         !liveReplicaMatchesSelection(live, source.selection, registration.solutionOrder) ||
         live.frame.frame_id !== registration.frameId) return [];
-    const age = (source.now - live.receivedAt) / 1000;
     const fresh = new Set(live.frame.robots
-      .filter((robot) => liveRobotFreshness(robot, age).pose)
+      .filter((robot) => liveTelemetryTransform(live.frame, robot, source.telemetry(robot.robot_id), source.now))
       .map((robot) => robot.robot_id));
     members = members.filter((robot) => fresh.has(robot.robot_id));
   }

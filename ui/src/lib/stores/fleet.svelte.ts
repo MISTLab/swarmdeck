@@ -77,6 +77,14 @@ function persistTargetRobot(id: string | null) {
   } catch {}
 }
 
+/**
+ * When each robot's latest robot_state arrived, on the `performance.now()`
+ * clock, whether or not it changed anything: its `live_mapping.telemetry_age_s`
+ * is the age at that moment. Not reactive: readers follow `revision`, which
+ * advances with every message (its clocks always move).
+ */
+const robotStateReceivedAt = new Map<string, number>();
+
 let targetRobot = getStoredTargetRobot();
 let targetMatched = false;
 
@@ -140,6 +148,11 @@ export const fleet = {
     return state.robots[id];
   },
 
+  /** When this robot's latest robot_state arrived; see `LiveTelemetrySample`. */
+  robotStateReceivedAt(id: string): number | undefined {
+    return robotStateReceivedAt.get(id);
+  },
+
   isEnabled(id: string): boolean {
     return configOf(id)?.enabled !== false;
   },
@@ -195,6 +208,8 @@ export const fleet = {
     // A message that repeats what the store already holds is dropped here:
     // the server sends a keep-alive for robots that have not changed, and a
     // write would invalidate every reader of the fleet at that cadence.
+    // Freshness follows every message, not only those that change something.
+    robotStateReceivedAt.set(msg.robot_id, performance.now());
     const update = mergeRobotState(state.robots[msg.robot_id], msg);
     if (!update.changed) return;
     state.robots[msg.robot_id] = update.value;
@@ -217,6 +232,7 @@ export const fleet = {
 
   remove(id: string) {
     delete state.robots[id];
+    robotStateReceivedAt.delete(id);
     trails.clear(id);
     state.revision++;
     state.sceneRevision++;
@@ -275,6 +291,7 @@ export const fleet = {
 
   reset() {
     state.robots = {};
+    robotStateReceivedAt.clear();
     state.order = [];
     state.selected = [];
     state.activeCamera = null;

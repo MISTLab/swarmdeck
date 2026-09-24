@@ -35,10 +35,8 @@
     type ReplicaTacticalSelection
   } from './replicaTactical';
   import { ReplicaCloudLoad } from './replicaCloudLoad';
-  import {
-    liveRobotToMapRobot,
-    postLiveReplicaGoal
-  } from './liveReplicaFrame';
+  import { postLiveReplicaGoal } from './liveReplicaFrame';
+  import { liveTelemetryMapRobot, liveTelemetryTransform } from './liveTelemetry';
   import { Map3DScene } from './Map3DScene';
   import { GaussianFetch } from './gaussianFetch';
   import { RenderLoop } from './renderLoop';
@@ -127,11 +125,15 @@
   function robotsOnMap(): MapRobot[] {
     const ids = mapRobots.ids;
     if (tacticalReplica) {
+      // Registered by the live frame, drawn from each robot's own robot_state.
       const liveReplica = mapRobots.live;
       if (!liveReplica) return [];
-      const age = (performance.now() - liveReplica.receivedAt) / 1000;
-      return liveReplica.frame.robots.filter((robot) => ids.includes(robot.robot_id))
-        .map((robot) => liveRobotToMapRobot(robot, fleet.get(robot.robot_id) ?? undefined, age));
+      const now = performance.now();
+      return liveReplica.frame.robots.filter((robot) => ids.includes(robot.robot_id)).flatMap((robot) => {
+        const sample = mapRobots.telemetry(robot.robot_id);
+        const transform = liveTelemetryTransform(liveReplica.frame, robot, sample, now);
+        return sample.state && transform ? [liveTelemetryMapRobot(sample.state, transform)] : [];
+      });
     }
     return fleet.robots.filter((robot) => ids.includes(robot.robot_id));
   }
