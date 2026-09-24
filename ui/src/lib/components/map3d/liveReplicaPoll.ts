@@ -45,6 +45,8 @@ const browserDeps: LiveReplicaPollDeps = {
 export class LiveReplicaPoll {
   private live: LiveReplicaSelection | null = null;
   private key = '';
+  /** Advanced by every reset; a response asked for before one is dropped. */
+  private generation = 0;
   private pending: AbortController | null = null;
   private readonly hooks: LiveReplicaPollHooks;
   private readonly deps: LiveReplicaPollDeps;
@@ -73,6 +75,16 @@ export class LiveReplicaPoll {
   select(key: string) {
     if (key === this.key) return;
     this.key = key;
+    this.reset();
+  }
+
+  /**
+   * Forget the frame, as a robot map epoch reset must: abandon the request in
+   * flight and drop any response asked for before now, which would otherwise
+   * restore the registration the reset retired.
+   */
+  reset() {
+    this.generation++;
     this.pending?.abort();
     this.pending = null;
     this.set(null);
@@ -82,12 +94,13 @@ export class LiveReplicaPoll {
   async refresh(selection: ReplicaTacticalSelection): Promise<void> {
     if (this.pending) return;
     const key = replicaSelectionKey(selection);
+    const generation = this.generation;
     const controller = new AbortController();
     const timeout = this.deps.setTimeout(() => controller.abort(), LIVE_REPLICA_TIMEOUT_MS);
     this.pending = controller;
     try {
       const frame = await this.deps.fetchFrame(selection, controller.signal);
-      if (key !== this.key || !this.hooks.stillWanted()) return;
+      if (generation !== this.generation || key !== this.key || !this.hooks.stillWanted()) return;
       if (frame) this.set({ frame, receivedAt: this.deps.clock() });
       // A 404/409, a failure or an abandoned request keeps the last verified
       // registration; each robot's own telemetry decides whether it is drawn.

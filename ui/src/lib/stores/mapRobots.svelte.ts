@@ -84,6 +84,7 @@ export const mapRobots = {
     cloudRequired = required;
     cloud = { key, registration };
   },
-  clear() { poll.set(null); },
+  /** A robot map epoch reset: forget the registration and any request for it. */
+  clear() { poll.reset(); },
   dispose() { poll.select(''); poll.dispose(); expiry.cancel(); }
 };

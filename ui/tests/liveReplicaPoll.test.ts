@@ -139,3 +139,24 @@ test('a stalled or abandoned request keeps the last registration however long it
   assert.deepEqual(events, ['draw'], 'a stall is not a registration change');
   poll.dispose();
 });
+
+test('a reset abandons the request in flight and never adopts its late response', async () => {
+  const { poll, events, requests } = harness();
+  poll.select(replicaSelectionKey(selection));
+  void poll.refresh(selection);
+  requests[0].resolve(frame());
+  await settle();
+  void poll.refresh(selection);
+  poll.reset();
+  assert.equal(requests[1].signal.aborted, true);
+  assert.equal(poll.current, null);
+  requests[1].resolve(frame(5));
+  await settle();
+  assert.equal(poll.current, null, 'a response asked for before the reset is dropped');
+  assert.deepEqual(events, ['draw', 'draw']);
+  void poll.refresh(selection);
+  assert.equal(requests.length, 3, 'the next poll is not held back by the abandoned one');
+  requests[2].resolve(frame(6));
+  await settle();
+  assert.equal(poll.current?.frame.robots[0].pose.x, 6);
+});

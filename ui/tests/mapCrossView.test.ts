@@ -175,7 +175,7 @@ test('actual 2D and live 3D consumers share membership through selection, expiry
   fleet.apply({ ...fleet.get('d')!, navigation_transform: { x: 0, y: 0, yaw: 0 } });
   assert.deepEqual(raster(), [], 'approved raster placement exception');
   assert.deepEqual(scene().map((r) => r.robot_id), ['d']);
-  poll.set(null); both([], 'a map epoch reset clears the registration');
+  poll.reset(); both([], 'a map epoch reset clears the registration');
   poll.dispose();
 });
 
