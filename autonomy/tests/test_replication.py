@@ -464,3 +464,121 @@ def test_delta_preserves_mapper_lexical_order_without_resending_revision_only_po
         assert store.get("robot_0", session) == current
     finally:
         store.close()
+
+
+def _history(session, count):
+    data = [str(seq % 10).encode() * 28 for seq in range(count)]
+    digests = [hashlib.sha256(raw).hexdigest() for raw in data]
+    return data, [submap(session, seq, digests[seq]) for seq in range(count)]
+
+
+def _chunks(submaps):
+    table = {c["sha256"]: c for item in submaps for c in item["chunks"]}
+    return list(table.values())
+
+
+def test_publish_decodes_no_stored_manifest(tmp_path):
+    session = str(uuid4())
+    data, history = _history(session, 30)
+    base = map_envelope(session, 1, history[:-1], _chunks(history[:-1]))
+    store = ReplicaStore(tmp_path)
+    try:
+        for raw in set(data):
+            store.put_chunk(hashlib.sha256(raw).hexdigest(), raw)
+        assert store.publish(base)
+        previous = base
+        for revision in (2, 3, 4):
+            moved = [
+                dict(item, T_component_submap=[[1.0, 0, 0, revision]] + base_T[1:])
+                for item, base_T in (
+                    (item, item["T_component_submap"]) for item in history[:revision]
+                )
+            ]
+            current = map_envelope(
+                session, revision, moved + history[revision:], _chunks(history)
+            )
+            decoded = store.stats["stored_bodies_decoded"]
+            assert store.publish(ReplicaClient._delta(previous, current))
+            assert store.stats["stored_bodies_decoded"] == decoded == 0
+            previous = current
+        # get() still decodes a private copy; mutating it changes nothing.
+        copy = store.get("robot_0", session)
+        assert copy == previous
+        copy["snapshot"]["manifests"][0]["submaps"].clear()
+        assert store.current("robot_0", session)[1] == previous
+    finally:
+        store.close()
+
+
+def test_publish_records_the_change_journal(tmp_path):
+    session = str(uuid4())
+    data, history = _history(session, 6)
+    store = ReplicaStore(tmp_path)
+    try:
+        for raw in set(data):
+            store.put_chunk(hashlib.sha256(raw).hexdigest(), raw)
+        base = map_envelope(session, 1, history[:4], _chunks(history[:4]))
+        assert store.publish(base)
+        (first,) = store.changes("robot_0", session, 0) or [None]
+        assert first is None or first.base_revision is None
+        moved = dict(history[1])
+        moved["T_component_submap"] = [[1.0, 0, 0, 3.0]] + moved["T_component_submap"][
+            1:
+        ]
+        kept = [history[0], moved, history[3], history[4]]
+        current = map_envelope(session, 2, kept, _chunks(kept))
+        assert store.publish(ReplicaClient._delta(base, current))
+        (change,) = store.changes("robot_0", session, 1)
+        stable = "robot_0/{}/submap/{{}}".format(robot_run_id(session, "robot_0", 0))
+        (component,) = change.components.values()
+        assert (change.revision, change.base_revision) == (2, 1)
+        assert component.upserted == {stable.format(4)}
+        assert component.pose_updated == {stable.format(1)}
+        assert component.removed == {stable.format(2)}
+        # A full publication is diffed against the stored one.
+        replaced = dict(history[0], geometry_revision=9)
+        kept = [replaced, moved, history[3]]
+        full = map_envelope(session, 3, kept, _chunks(kept))
+        assert store.publish(full)
+        (change,) = store.changes("robot_0", session, 2)
+        (component,) = change.components.values()
+        assert component.upserted == {stable.format(0)}
+        assert component.pose_updated == frozenset()
+        assert component.removed == {stable.format(4)}
+        assert len(store.changes("robot_0", session, 1)) == 2
+        assert store.changes("robot_0", session, 3) == []
+    finally:
+        store.close()
+
+
+def test_publish_stats_only_newly_declared_chunks(tmp_path):
+    session = str(uuid4())
+    data, history = _history(session, 10)
+    store = ReplicaStore(tmp_path)
+    try:
+        for raw in set(data):
+            store.put_chunk(hashlib.sha256(raw).hexdigest(), raw)
+        base = map_envelope(session, 1, history[:5], _chunks(history[:5]))
+        assert store.publish(base)
+        assert store.stats["chunks_statted"] == 5
+        current = map_envelope(session, 2, history[:7], _chunks(history[:7]))
+        assert store.publish(ReplicaClient._delta(base, current))
+        assert store.stats["chunks_statted"] == 7  # two new chunks
+    finally:
+        store.close()
+
+
+def test_pinned_chunks_survive_collection_until_unpinned(tmp_path):
+    session = str(uuid4())
+    data = b"pinned" * 5
+    digest = hashlib.sha256(data).hexdigest()
+    store = ReplicaStore(tmp_path, retention_s=0)
+    try:
+        store.put_chunk(digest, data)
+        store.pin("raster", session, [digest])
+        assert store.collect_unreferenced()["chunks"] == 0
+        assert store.read_chunk(digest) == data
+        store.unpin("raster", session, [digest])
+        assert store.collect_unreferenced()["chunks"] == 1
+    finally:
+        store.close()

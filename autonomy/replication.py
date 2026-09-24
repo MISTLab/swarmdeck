@@ -6,8 +6,10 @@ The transport envelope is deliberately independent of a mapper's internal types.
 
 from __future__ import annotations
 
+from collections import OrderedDict, deque
 from copy import deepcopy
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 import hashlib
 import json
 import math
@@ -121,6 +123,94 @@ def snapshot_runs(value):
             yield from snapshot_runs(child)
 
 
+MAX_CURRENT_ENVELOPES = 16
+MAX_JOURNAL = 64
+PIN_PREFIX = "__pin__:"
+
+
+@dataclass(frozen=True)
+class ComponentChange:
+    """What one publication changed in one component, by submap stable id."""
+
+    upserted: frozenset = frozenset()
+    pose_updated: frozenset = frozenset()
+    removed: frozenset = frozenset()
+    metadata_changed: bool = False
+
+
+@dataclass(frozen=True)
+class ReplicaChange:
+    """One committed publication of one owner, relative to its base revision.
+
+    ``base_revision`` is ``None`` when there was no previous publication of
+    the same run. A full publication's change is a diff against the previous
+    one; a delta's is what the delta declared. ``components`` is ``None`` when
+    the snapshot has no manifests the store can read.
+    """
+
+    revision: int
+    base_revision: int | None
+    map_epoch: int
+    run_id: str
+    components: dict | None = field(default_factory=dict)
+    removed_components: frozenset = frozenset()
+
+
+def _stable_id(value) -> str:
+    key = value["submap_id"]
+    return f"{key['robot_id']}/{key['session_id']}/submap/{key['seq']}"
+
+
+_POSE_KEYS = ("T_component_submap", "pose_revision")
+_MANIFEST_BODY_KEYS = ("submaps", "chunks", "geometry_revision", "graph_revision")
+
+
+def _same_geometry(a: dict, b: dict) -> bool:
+    return all(
+        a.get(key) == b.get(key) for key in a.keys() | b.keys() if key not in _POSE_KEYS
+    )
+
+
+def _manifest_metadata(manifest: dict) -> dict:
+    return {k: v for k, v in manifest.items() if k not in _MANIFEST_BODY_KEYS}
+
+
+def _component_id_of(manifest: dict) -> str:
+    return manifest["graph_revision"]["component_id"]
+
+
+def diff_envelopes(previous: dict | None, current: dict) -> tuple[dict, frozenset]:
+    """Per-component changes from ``previous`` to ``current``: O(robot map)."""
+    before = {
+        _component_id_of(m): m
+        for m in (previous or {}).get("snapshot", {}).get("manifests", [])
+    }
+    after = {_component_id_of(m): m for m in current["snapshot"]["manifests"]}
+    components = {}
+    for component_id, manifest in after.items():
+        prior = before.get(component_id)
+        old = {_stable_id(s): s for s in (prior or {}).get("submaps", [])}
+        new = {_stable_id(s): s for s in manifest.get("submaps", [])}
+        upserted = {
+            sid
+            for sid, value in new.items()
+            if sid not in old or not _same_geometry(old[sid], value)
+        }
+        posed = {
+            sid
+            for sid, value in new.items()
+            if sid not in upserted
+            and old[sid].get("T_component_submap") != value.get("T_component_submap")
+        }
+        components[component_id] = ComponentChange(
+            frozenset(upserted),
+            frozenset(posed),
+            frozenset(old.keys() - new.keys()),
+            prior is None or _manifest_metadata(prior) != _manifest_metadata(manifest),
+        )
+    return components, frozenset(before.keys() - after.keys())
+
+
 class ReplicaStore:
     def __init__(
         self,
@@ -141,6 +231,12 @@ class ReplicaStore:
         self.max_bytes = max_bytes
         self.retention_s, self.clock = retention_s, clock
         self.lock = threading.RLock()
+        # The decoded envelope each owner last published, for ingest and the
+        # index. Internal: never handed to a caller that may mutate it.
+        self._current: OrderedDict = OrderedDict()
+        self._journal: dict = {}
+        self.stats = {"ingest_bytes_hashed": 0, "stored_bodies_decoded": 0}
+        self.stats["chunks_statted"] = 0
         self.db = sqlite3.connect(
             self.root / "replicas.sqlite", check_same_thread=False
         )
@@ -260,7 +356,104 @@ class ReplicaStore:
             ((robot, session, digest) for digest in current - old),
         )
 
+    def _decode_stored(self, body):
+        self.stats["stored_bodies_decoded"] += 1
+        return json.loads(body)
+
+    def _remember(self, robot, session, envelope):
+        key = (robot, session)
+        self._current[key] = (envelope["revision"], envelope)
+        self._current.move_to_end(key)
+        while len(self._current) > MAX_CURRENT_ENVELOPES:
+            self._current.popitem(last=False)
+
+    def _forget(self, robot=None, session=None):
+        for cache in (self._current, self._journal):
+            for key in [
+                key
+                for key in cache
+                if robot in (None, key[0]) and session in (None, key[1])
+            ]:
+                del cache[key]
+
+    def _stored(self, robot, session):
+        """The owner's stored envelope, decoded once per revision. Read-only.
+
+        The cached object is checked against the revision in SQLite, so a
+        publication by another server process is decoded again.
+        """
+        with self.lock:
+            row = self.db.execute(
+                "SELECT revision FROM manifests WHERE robot=? AND session=?",
+                (robot, session),
+            ).fetchone()
+            if row is None:
+                self._current.pop((robot, session), None)
+                return None
+            cached = self._current.get((robot, session))
+            if cached is not None and cached[0] == row[0]:
+                self._current.move_to_end((robot, session))
+                return cached[1]
+            body = self.db.execute(
+                "SELECT body FROM manifests WHERE robot=? AND session=?",
+                (robot, session),
+            ).fetchone()[0]
+            envelope = self._decode_stored(body)
+            self._remember(robot, session, envelope)
+            return envelope
+
+    def current(self, robot: str, session: str):
+        """``(revision, envelope)`` of the owner's publication, or ``None``.
+
+        The envelope is shared with the store and must not be mutated; use
+        ``get`` for a private copy.
+        """
+        identity(robot, session)
+        envelope = self._stored(robot, session)
+        return None if envelope is None else (envelope["revision"], envelope)
+
+    def changes(self, robot: str, session: str, since_revision: int):
+        """The ``ReplicaChange``s after ``since_revision``, oldest first.
+
+        ``None`` when they are not all known (the journal is bounded and
+        per process); the caller then diffs the envelopes itself.
+        """
+        with self.lock:
+            current = self._stored(robot, session)
+            if current is not None and current["revision"] == since_revision:
+                return []
+            journal = [
+                change
+                for change in self._journal.get((robot, session), ())
+                if change.revision > since_revision
+            ]
+        if not journal or journal[0].base_revision != since_revision:
+            return None
+        return journal
+
+    def pin(self, holder: str, session: str, digests) -> None:
+        """Keep chunks from collection until ``unpin``, as a manifest would."""
+        with self._write():
+            self.db.executemany(
+                "INSERT OR IGNORE INTO chunk_refs VALUES (?, ?, ?)",
+                ((PIN_PREFIX + holder, session, digest) for digest in digests),
+            )
+
+    def unpin(self, holder: str, session: str, digests) -> None:
+        """Release pins; an unreferenced chunk then gets its full grace interval."""
+        digests = list(digests)
+        with self._write():
+            self.db.executemany(
+                "DELETE FROM chunk_refs WHERE robot=? AND session=? AND hash=?",
+                ((PIN_PREFIX + holder, session, digest) for digest in digests),
+            )
+            self.db.executemany(
+                "UPDATE chunks SET touched=? WHERE hash=?",
+                ((self.clock(), digest) for digest in digests),
+            )
+
     def _remove_source(self, robot, session):
+        self._forget(robot, session)
         self.db.execute(
             "UPDATE chunks SET touched=? WHERE hash IN "
             "(SELECT hash FROM chunk_refs WHERE robot=? AND session=?)",
@@ -422,6 +615,7 @@ class ReplicaStore:
 
     def _retire_session(self, session):
         """Delete one mission's manifests and the geometry only it referenced."""
+        self._forget(session=session)
         owned = [
             row[0]
             for row in self.db.execute(
@@ -554,7 +748,13 @@ class ReplicaStore:
             raise ValueError("manifest graph_revision is required")
         return revision["component_id"]
 
-    def _expand_delta(self, delta: dict) -> dict:
+    def _expand_delta(self, delta: dict) -> tuple[dict, ReplicaChange]:
+        """The full envelope a delta describes, and what it changed.
+
+        Built from the cached previous publication without decoding it; every
+        value taken from the delta is copied, so the result shares nothing
+        with the caller's objects.
+        """
         cls = type(self)
         if delta.get("version") != 2 or delta.get("kind") != "delta":
             raise ValueError("Invalid replica delta")
@@ -569,7 +769,7 @@ class ReplicaStore:
             or revision <= base
         ):
             raise ValueError("Invalid replica delta revision")
-        previous = self.get(robot, session)
+        previous = self._stored(robot, session)
         if previous is None:
             raise RevisionConflict(
                 "Delta base is unavailable; full replica resync required",
@@ -611,12 +811,15 @@ class ReplicaStore:
         if len(manifests) != len(previous_snapshot.get("manifests", [])):
             raise ValueError("Replica snapshot repeats a component")
         removed = set()
+        retired_components = set()
         for component in removed_components:
             if not isinstance(component, str) or component in removed:
                 raise ValueError("Invalid removed component")
             removed.add(component)
-            manifests.pop(component, None)
+            if manifests.pop(component, None) is not None:
+                retired_components.add(component)
         changed = set()
+        component_changes = {}
         for component in components:
             if not isinstance(component, dict):
                 raise ValueError("Replica component delta must be an object")
@@ -632,7 +835,7 @@ class ReplicaStore:
             if component_id != cls._manifest_key(metadata):
                 raise ValueError("Replica component delta identity mismatch")
             changed.add(component_id)
-            manifest = dict(metadata)
+            manifest = deepcopy(metadata)
             prior = manifests.get(component_id)
             prior_submaps = (
                 {cls._submap_key(item): dict(item) for item in prior.get("submaps", [])}
@@ -655,13 +858,15 @@ class ReplicaStore:
                     raise ValueError("Replica delta repeats a removed submap")
                 removed_keys.add(key)
                 prior_submaps.pop(key, None)
+            upserted_keys = set()
             for item in upserts:
                 key = cls._submap_key(item)
                 if key in removed_keys:
                     raise ValueError("Replica delta both removes and upserts a submap")
-                prior_submaps[key] = dict(item)
+                prior_submaps[key] = deepcopy(item)
+                upserted_keys.add(key)
             for target in prior_submaps.values():
-                target["pose_revision"] = metadata["graph_revision"]
+                target["pose_revision"] = manifest["graph_revision"]
             pose_keys = set()
             for item in pose_updates:
                 if not isinstance(item, dict):
@@ -675,8 +880,8 @@ class ReplicaStore:
                     raise ValueError("Replica pose update names an unknown submap")
                 if "T_component_submap" not in item or "pose_revision" not in item:
                     raise ValueError("Replica pose update is incomplete")
-                target["T_component_submap"] = item["T_component_submap"]
-                target["pose_revision"] = item["pose_revision"]
+                target["T_component_submap"] = deepcopy(item["T_component_submap"])
+                target["pose_revision"] = deepcopy(item["pose_revision"])
             manifest["submaps"] = sorted(
                 prior_submaps.values(),
                 key=lambda item: "/".join(map(str, cls._submap_key(item))),
@@ -688,6 +893,17 @@ class ReplicaStore:
             }
             manifest["chunks"] = [chunks[key] for key in sorted(chunks)]
             manifests[component_id] = manifest
+
+            def stable(keys):
+                return frozenset(f"{r}/{s}/submap/{n}" for r, s, n in keys)
+
+            component_changes[component_id] = ComponentChange(
+                stable(upserted_keys),
+                stable(pose_keys - upserted_keys),
+                stable(removed_keys),
+                prior is None
+                or _manifest_metadata(prior) != _manifest_metadata(manifest),
+            )
         ordered = sorted(
             manifests.values(),
             key=lambda item: (
@@ -699,13 +915,18 @@ class ReplicaStore:
         canonical_manifests = [
             {"schema": previous_snapshot["schema"], **manifest} for manifest in ordered
         ]
-        if hashlib.sha256(canonical(canonical_manifests)).hexdigest() != snapshot_id:
+        content = canonical(canonical_manifests)
+        self.stats["ingest_bytes_hashed"] += len(content)
+        if hashlib.sha256(content).hexdigest() != snapshot_id:
             raise ValueError("Replica delta snapshot_id does not match reconstruction")
-        full = dict(delta)
+        full = deepcopy(
+            {
+                key: value
+                for key, value in delta.items()
+                if key not in ("snapshot_delta", "kind", "base_revision")
+            }
+        )
         full["version"] = 1
-        full.pop("kind", None)
-        full.pop("base_revision", None)
-        full.pop("snapshot_delta", None)
         full["snapshot"] = {
             "schema": previous_snapshot["schema"],
             "snapshot_id": snapshot_id,
@@ -721,7 +942,15 @@ class ReplicaStore:
             for chunk in manifest.get("chunks", [])
         }
         full["chunks"] = [chunk_table[key] for key in sorted(chunk_table)]
-        return full
+        change = ReplicaChange(
+            revision,
+            base,
+            full.get("map_epoch"),
+            full.get("run_id"),
+            component_changes,
+            frozenset(retired_components),
+        )
+        return full, change
 
     def read_chunk(self, digest: str) -> bytes:
         chunk_hash(digest)
@@ -730,10 +959,10 @@ class ReplicaStore:
     def publish(self, envelope: dict) -> bool:
         if not isinstance(envelope, dict):
             raise ValueError("Manifest must be an object")
-        delta_base = None
+        delta_base = change = None
         if envelope.get("kind") == "delta":
             delta_base = envelope.get("base_revision")
-            envelope = self._expand_delta(envelope)
+            envelope, change = self._expand_delta(envelope)
         robot, session = envelope["robot_id"], envelope["session_id"]
         identity(robot, session)
         epochs = envelope_epochs(envelope)
@@ -762,8 +991,54 @@ class ReplicaStore:
         body = canonical(envelope)
         if len(body) > MAX_MANIFEST_BYTES:
             raise ValueError("Manifest too large")
+        with self.lock:
+            changed, previous = self._commit(
+                envelope, body, declared, epochs, delta_base
+            )
+            if not changed:
+                return False
+            if change is None:
+                # A full publication: the stored copy must not share the
+                # caller's objects. Its change is a diff, O(robot map), paid
+                # only on a bootstrap or a resync.
+                envelope = json.loads(body)
+                same_run = previous is not None and previous["run_id"] == (
+                    envelope["run_id"]
+                )
+                try:
+                    components, removed = diff_envelopes(
+                        previous if same_run else None, envelope
+                    )
+                except (AttributeError, KeyError, TypeError):
+                    # The store keeps any snapshot shape; the index validates.
+                    components, removed = None, frozenset()
+                change = ReplicaChange(
+                    revision,
+                    previous["revision"] if same_run else None,
+                    envelope["map_epoch"],
+                    envelope["run_id"],
+                    components,
+                    removed,
+                )
+            self._remember(robot, session, envelope)
+            journal = self._journal.setdefault(
+                (robot, session), deque(maxlen=MAX_JOURNAL)
+            )
+            if change.base_revision is None:
+                journal.clear()
+            journal.append(change)
+            return True
+
+    def _commit(self, envelope, body, declared, epochs, delta_base):
+        """Store one publication: ``(changed, previous envelope of the run)``.
+
+        ``changed`` is false when the publication repeats the stored revision.
+        """
+        robot, session = envelope["robot_id"], envelope["session_id"]
+        revision = envelope["revision"]
+        chunks = envelope["chunks"]
         with self._write():
-            previous = self.get(robot, session)
+            previous = self._stored(robot, session)
             if delta_base is not None and (
                 previous is None or previous["revision"] != delta_base
             ):
@@ -776,7 +1051,7 @@ class ReplicaStore:
                     ),
                 )
             self._advance_epoch(robot, session, envelope["map_epoch"])
-            previous = self.get(robot, session)
+            previous = self._stored(robot, session)
             for owner in envelope["participant_robot_ids"]:
                 current = self.map_epoch(owner, session)
                 if current is not None and epochs[owner] < current:
@@ -788,12 +1063,22 @@ class ReplicaStore:
                     raise RevisionConflict("Stale replica revision")
                 if revision == previous["revision"]:
                     if body == canonical(previous):
-                        return False
+                        return False, previous
                     raise RevisionConflict("Conflicting replica revision")
+            # Chunks the previous revision declared are referenced, so no
+            # collection deleted them since they were verified: stat only
+            # the newly declared ones.
+            known = {
+                item["sha256"]: item["size"]
+                for item in (previous["chunks"] if previous else [])
+            }
+            fresh = [h for h, size in declared.items() if known.get(h) != size]
+            self.stats["chunks_statted"] += len(fresh)
             missing = [
                 h
-                for h, size in declared.items()
-                if not self.has_chunk(h) or (self.chunks / h).stat().st_size != size
+                for h in fresh
+                if not self.has_chunk(h)
+                or (self.chunks / h).stat().st_size != declared[h]
             ]
             if missing:
                 raise MissingChunks(missing)
@@ -814,7 +1099,7 @@ class ReplicaStore:
             self.db.execute(
                 "INSERT OR REPLACE INTO sessions VALUES (?, ?)", (session, self.clock())
             )
-            return True
+            return True, previous
 
     def get(self, robot: str, session: str):
         identity(robot, session)
