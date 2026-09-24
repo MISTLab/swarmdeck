@@ -29,6 +29,8 @@ from autonomy.contracts import (
     SubmapId,
     SubmapRevision,
 )
+from autonomy.contracts import component_id_for_anchor
+from autonomy.map_epochs import robot_run_id
 from autonomy.replication import ReplicaStore
 from swarmdeck_server.api import autonomy_routes, replica_index, replica_views
 from swarmdeck_server.api.replica_components import _geometry_digest
@@ -50,13 +52,22 @@ class Robot:
         self.run_id = self.component_id = None
         self.map_epoch = -1
         self.order = None
+        self.anchor = None  # (robot, run, map epoch) of the component's anchor
         self.submaps = {}  # submap_id -> (geometry, T)
 
-    def place(self, op):
-        if op["run_id"] != self.run_id:
-            self.run_id, self.map_epoch = op["run_id"], self.map_epoch + 1
-            self.submaps = {}
-        self.component_id, self.order = op["component_id"], op["solution_order"]
+    def start_run(self, run_id):
+        if run_id != self.run_id:
+            self.map_epoch = next(
+                epoch
+                for epoch in range(8)
+                if robot_run_id(self.session_id, self.robot_id, epoch) == run_id
+            )
+            self.run_id, self.submaps = run_id, {}
+
+    def place(self, run_id, component_id, order, anchors):
+        self.start_run(run_id)
+        self.component_id, self.order = component_id, order
+        self.anchor = anchors[component_id]
 
     def envelope(self, revision, labels):
         graph = ComponentRevision(self.component_id, 0, revision)
@@ -109,11 +120,19 @@ class Robot:
             "session_id": self.session_id,
             "map_epoch": self.map_epoch,
             "run_id": self.run_id,
-            "robot_map_epochs": {self.robot_id: self.map_epoch},
-            "participant_robot_ids": [self.robot_id],
-            "anchor": {"robot_id": self.robot_id, "session_id": self.run_id, "seq": 0},
+            "robot_map_epochs": {
+                self.anchor[0]: self.anchor[2],
+                self.robot_id: self.map_epoch,
+            },
+            "participant_robot_ids": sorted({self.anchor[0], self.robot_id}),
+            "anchor": {
+                "robot_id": self.anchor[0],
+                "session_id": self.anchor[1],
+                "seq": 0,
+            },
             "revision": revision,
-            "solution_order": self.order,
+            # A null order is the pre-optimizer sentinel: known, not accepted.
+            "solution_order": self.order or [0, -1],
             "snapshot": snapshot.to_dict(),
             "chunks": [
                 {"sha256": name, "size": table[name].size_bytes}
@@ -140,7 +159,9 @@ class Scenario:
             self.store.put_chunk(self.real[placeholder], payload(label))
         self.robots = {}
         self.placements = {}
-        self.epochs = iter(["E1", "E2"])
+        # Each stream's epochs, in the order the fixtures name them.
+        self.epochs = {"composite": iter(["E1", "E2"]), "group": iter(["G1", "G2"])}
+        self.epochs["owner"] = iter(["O1"])
         self.restart()
         monkeypatch.setenv("SWARMDECK_MISSION_ID", self.session)
         monkeypatch.setattr(replica_views, "store", lambda: self.store)
@@ -149,42 +170,75 @@ class Scenario:
             replica_views, "deployment_placements", lambda _session: self.placements
         )
 
+    def epoch(self, session_id, component_id, robot_id, *_):
+        kind = (
+            "composite"
+            if component_id.startswith("deployment:")
+            else "group" if robot_id is None else "owner"
+        )
+        return next(self.epochs[kind])
+
     def restart(self):
-        epoch = next(self.epochs)
         self.index = replica_index.install(
-            self.store,
-            replica_index.ReplicaIndex(self.store, epoch_factory=lambda *_: epoch),
+            self.store, replica_index.ReplicaIndex(self.store, epoch_factory=self.epoch)
         )
 
-    def robot(self, robot_id):
-        return self.robots.setdefault(robot_id, Robot(robot_id, self.session))
+    def stream_key(self, event):
+        stream = event.get("stream")
+        if stream is None:
+            return (self.session, self.spec["component_id"], None)
+        return (stream["session_id"], stream["component_id"], stream["robot_id"])
+
+    def robot(self, session, robot_id):
+        key = (session, robot_id)
+        return self.robots.setdefault(key, Robot(robot_id, session))
+
+    def anchors(self, session):
+        """Component id -> (robot, run, map epoch) of every known run's anchor."""
+        return {
+            component_id_for_anchor(KeyframeId(robot, run, 0)): (robot, run, epoch)
+            for (s, robot), state in self.robots.items()
+            if s == session
+            for epoch in range(max(state.map_epoch, 0) + 1)
+            for run in [robot_run_id(session, robot, epoch)]
+        }
 
     def batch(self, event):
-        touched = set()
+        session, component_id, robot_id = self.stream_key(event)
+        composite = component_id.startswith("deployment:")
+        touched, group = set(), None
         for op in event["ops"]:
             kind = op["op"]
+            if kind == "place" and op["robot_id"] is None:
+                group = (op["component_id"], op["solution_order"])
+                continue
             if kind == "place":
-                robot = self.robot(op["robot_id"])
-                robot.place(op)
-                self.placements[op["robot_id"]] = {
-                    "robot_id": op["robot_id"],
-                    "component_id": op["component_id"],
-                    "solution_order": tuple(op["solution_order"]),
-                    "T_world_navigation": op["T_world_component"],
-                    "T_component_navigation": IDENTITY_SE3,
-                    "T_world_component": op["T_world_component"],
-                }
+                robot = self.robot(session, op["robot_id"])
+                robot.start_run(op["run_id"])
+                anchors = self.anchors(session)
+                robot.place(
+                    op["run_id"], op["component_id"], op["solution_order"], anchors
+                )
+                if composite:
+                    self.placements[op["robot_id"]] = {
+                        "robot_id": op["robot_id"],
+                        "component_id": op["component_id"],
+                        "solution_order": tuple(op["solution_order"]),
+                        "T_world_navigation": op["T_world_component"],
+                        "T_component_navigation": IDENTITY_SE3,
+                        "T_world_component": op["T_world_component"],
+                    }
             elif kind == "unplace":
                 self.placements.pop(op["robot_id"], None)
                 continue
             elif kind == "upsert":
-                robot = self.robot(op["robot_id"])
-                robot.submaps[op["submap"]["submap_id"]] = (
-                    op["submap"],
-                    op["T_component_submap"],
-                )
+                submap_id = op["submap"]["submap_id"]
+                owner, run = submap_id.split("/")[:2]
+                robot = self.robot(session, owner)
+                robot.start_run(run)
+                robot.submaps[submap_id] = (op["submap"], op["T_component_submap"])
             else:
-                robot = self.robot(op["submap_id"].split("/")[0])
+                robot = self.robot(session, op["submap_id"].split("/")[0])
                 if kind == "pose":
                     geometry, _ = robot.submaps[op["submap_id"]]
                     robot.submaps[op["submap_id"]] = (
@@ -194,10 +248,13 @@ class Scenario:
                 else:
                     del robot.submaps[op["submap_id"]]
             touched.add(robot.robot_id)
+        if group is not None:
+            for robot_id_ in touched:
+                robot = self.robot(session, robot_id_)
+                robot.place(robot.run_id, *group, self.anchors(session))
         for source in event["header"]["sources"]:
-            robot = self.robots[source["robot_id"]]
-            envelope = robot.envelope(source["revision"], self.real)
-            current = self.store.get(robot.robot_id, self.session)
+            robot = self.robot(session, source["robot_id"])
+            current = self.store.get(robot.robot_id, session)
             if (
                 robot.robot_id in touched
                 or current is None
@@ -207,16 +264,16 @@ class Scenario:
                 )
                 != (source["revision"], robot.map_epoch)
             ):
-                self.store.publish(envelope)
+                self.store.publish(robot.envelope(source["revision"], self.real))
         # One index refresh per batch, so each batch is exactly one seq.
         self.index.refresh_stream(
-            self.session, self.spec["component_id"], placements=self.placements
+            session,
+            component_id,
+            robot_id=robot_id,
+            placements=self.placements if composite else None,
         )
-        assert self.stream().head == event["seq"]
-        assert self.stream().epoch == event["epoch"]
-
-    def stream(self):
-        return self.index._streams[(self.session, self.spec["component_id"], None)].log
+        log = self.index._streams[(session, component_id, robot_id)].log
+        assert (log.epoch, log.head) == (event["epoch"], event["seq"])
 
     def normalise(self, body):
         """Chunk hashes back to their placeholders; snapshot ids checked, then fixed."""
@@ -252,6 +309,8 @@ def test_server_serves_every_golden_page(tmp_path, monkeypatch):
             if event["event"] == "batch":
                 scenario.batch(event)
                 continue
+            if event["event"] == "new_epoch":
+                continue  # the index detects the frame change itself
             if event["event"] == "restart":
                 scenario.restart()
                 served.append("restart")
@@ -268,5 +327,6 @@ def test_server_serves_every_golden_page(tmp_path, monkeypatch):
             body = response.json() if response.status_code == 200 else None
             assert scenario.normalise(body) == expected_body(fixture), event["step"]
             served.append(event["step"])
-    assert len([step for step in served if step != "restart"]) == 12
+    steps = sorted(path.stem for path in FIXTURES.glob("[0-9][0-9]-*.json"))
+    assert [step for step in served if step != "restart"] == steps
     scenario.store.close()
