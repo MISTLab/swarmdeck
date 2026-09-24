@@ -95,6 +95,29 @@ count). These reports are received but not accepted/deferred/unchanged results.
 Epoch fencing still retires frames that depend on a restarted peer; this guard
 does not keep a retired epoch alive. The map-authority heartbeat is unchanged.
 
+Hardware trade-offs to qualify on Botman and Aslan:
+
+- GNC can no longer discard bad consecutive odometry, anchor or attitude priors.
+  A Fast-LIVO2 jump in a featureless tunnel, wheel slip, or a bad IMU roll/pitch
+  used to build an attitude prior is now trusted rather than rejected.
+- The consumer guard compares against that same odometry; it cannot detect an
+  odometry fault that the solution follows. A zero rejection count or zero
+  odometry violations is therefore not proof of a correct hardware map.
+- Beyond 20 m of path, the 0.5 rad cap rejects real intra-robot closures needing
+  more than 28.6 degrees of yaw correction, as well as aliases. Below 20 m the
+  default per-metre envelope is already tighter (absent covariance inflation).
+  This trades large accumulated-drift recovery for protection against aliasing.
+
+Botman/Aslan qualification must record odometry and IMU discontinuities during
+feature-poor motion, slip and recovery, and compare the resulting map against
+independent landmarks or a surveyed trajectory. Inspect front-end
+`Rejecting intra-robot loop closure` messages on genuine long-path revisits;
+measure path length and yaw residual to identify valid drift corrections lost
+to the cap. Check roll/pitch and floor geometry as well as yaw, and correlate
+these observations with `solution_results_rejected_inconsistent` and solver
+odometry residuals. Do not infer hardware qualification from the simulation's
+clean odometry alone; changes to these policies need separate approval.
+
 Live validation (controller only): repeat an exploration run, inspect each
 robot's `debug_optimization_result`, and require the consecutive-odometry
 violation count to stay at **0** (0.1 m / 1 degree residual limits). Compare the
