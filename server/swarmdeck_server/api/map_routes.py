@@ -41,11 +41,14 @@ _OPTIMIZED_PROCESS_NONCE = secrets.token_hex(8)
 _optimized_publication_counter = 0
 _optimized_publication: dict[str, int] = {}
 _raster_generation = 0
+_raster_corrections: dict[str, dict[str, Any]] = {}
 _robot_epoch_locks: dict[str, asyncio.Lock] = {}
 _OPTIMIZED_PNG_CACHE_MAX_ENTRIES = 16
 _OPTIMIZED_PNG_CACHE_MAX_BYTES = 16 * 1024 * 1024
 _optimized_png_cache: OrderedDict[tuple[str, int], tuple[str, bytes]] = OrderedDict()
 _optimized_png_cache_bytes = 0
+# scope -> (publication, ETag, PNG) encoded by the publisher, off the loop.
+_published_png: dict[str, tuple[int, str, bytes]] = {}
 _MAP_EPOCH_CACHE_MAX_ENTRIES = 256
 _map_epoch_cache: OrderedDict[tuple[int, str, str], int | None] = OrderedDict()
 _map_epoch_cache_lock = threading.Lock()
@@ -135,7 +138,14 @@ def publish_optimized_map(
     transforms: dict[str, dict[str, float]] | None,
     *,
     expected_generation: int | None = None,
+    png: bytes | None = None,
 ) -> bool:
+    """Publish one optimized map; with ``png``, its encoding too.
+
+    A publisher that encodes the PNG itself (the raster refresher, in its
+    thread) passes it here, so the map and its bytes become visible together
+    and no request ever encodes this publication.
+    """
     global _optimized_publication_counter
     cells = np.asarray(cells, dtype=np.int8)
     if cells.shape != (meta.height, meta.width):
@@ -153,6 +163,15 @@ def publish_optimized_map(
         _optimized_seq[scope] = _optimized_seq.get(scope, 0) + 1
         _optimized_publication_counter += 1
         _optimized_publication[scope] = _optimized_publication_counter
+        if png is None:
+            _published_png.pop(scope, None)
+        else:
+            publication = _optimized_publication_counter
+            _published_png[scope] = (
+                publication,
+                _etag_for_optimized_map(scope, publication),
+                png,
+            )
     return True
 
 
@@ -166,6 +185,7 @@ def retire_server_scopes(keep: str | Iterable[str] | None = None) -> list[str]:
         )
         for scope in dead:
             _optimized.pop(scope, None)
+            _raster_corrections.pop(scope, None)
             _server_scopes.discard(scope)
             _optimized_seq.pop(scope, None)
             _optimized_publication.pop(scope, None)
@@ -396,10 +416,27 @@ async def get_optimized_index() -> dict[str, Any]:
                 "height": meta.height,
                 "origin": {"x": meta.origin_x, "y": meta.origin_y},
                 "seq": _optimized_seq.get(scope, 0),
+                **_raster_corrections.get(scope, {}),
             }
             for scope, (meta, _cells, robots, _transforms) in sorted(_optimized.items())
         ]
     return {"type": "optimized_maps", "maps": items}
+
+
+def set_raster_corrections(
+    scope: str, stale_slots: int, oldest_stale_s: float | None
+) -> None:
+    """A server raster's pending corrections, listed with its index entry.
+
+    A stale submap can be drawn arbitrarily far off until its correction
+    completes (design 2.7), so the index says how many and for how long, on
+    every raster tick, whether or not a new PNG was published.
+    """
+    with _optimized_lock:
+        _raster_corrections[scope] = {
+            "stale_slots": stale_slots,
+            "oldest_stale_s": oldest_stale_s,
+        }
 
 
 def _etag_for_optimized_map(scope: str, publication: int) -> str:
@@ -418,10 +455,13 @@ def _client_has_etag(header: str | None, etag: str) -> bool:
 def _drop_optimized_png_cache(scopes: Iterable[str] | None = None) -> None:
     global _optimized_png_cache_bytes
     if scopes is None:
+        _published_png.clear()
         _optimized_png_cache.clear()
         _optimized_png_cache_bytes = 0
         return
     dead = set(scopes)
+    for scope in dead:
+        _published_png.pop(scope, None)
     for key in list(_optimized_png_cache):
         if key[0] in dead:
             _optimized_png_cache_bytes -= len(_optimized_png_cache.pop(key)[1])
@@ -461,12 +501,20 @@ async def get_optimized_map(scope: str, if_none_match: str | None = None) -> Res
         entry = _optimized.get(scope)
         seq = _optimized_seq.get(scope, 0)
         publication = _optimized_publication.get(scope, 0)
+        published = _published_png.get(scope)
     if entry is None:
         return JSONResponse(
             {"error": f"no optimized map for {scope!r}"}, status_code=404
         )
     meta, cells, _robots, transforms = entry
-    etag, body = _png_for_optimized_map(scope, publication, meta, cells)
+    if published is not None and published[0] == publication:
+        _, etag, body = published
+    else:
+        # Encoding is never done on the event loop: a publication without
+        # its PNG (or one evicted from the cache) is encoded in a thread.
+        etag, body = await asyncio.to_thread(
+            _png_for_optimized_map, scope, publication, meta, cells
+        )
     headers = {
         **_map_headers(
             {
@@ -483,9 +531,13 @@ async def get_optimized_map(scope: str, if_none_match: str | None = None) -> Res
 
 
 def reset_optimized_maps() -> None:
+    from .replica_index import reset_all
+
     global _raster_generation
+    reset_all()
     with _optimized_lock:
         _optimized.clear()
+        _raster_corrections.clear()
         _server_scopes.clear()
         _optimized_seq.clear()
         _optimized_publication.clear()

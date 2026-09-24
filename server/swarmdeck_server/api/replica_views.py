@@ -14,6 +14,8 @@ see ``deployment_view``.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import math
 import os
 from collections import OrderedDict
@@ -22,8 +24,8 @@ from typing import Any, Mapping
 import time
 from weakref import WeakKeyDictionary
 
-from fastapi import APIRouter
-from fastapi.responses import JSONResponse
+from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse, Response
 
 from autonomy.contracts import IDENTITY_SE3, validate_se3
 from ..fleet.registry import registry
@@ -36,16 +38,73 @@ from .replica_components import (
     MAX_SUBMAPS,
     XYZ_ENCODING,
     XYZRGBA_ENCODING,
-    _normalize_envelope,
     digest,
 )
+from .replica_index import index_for
+from .replica_owner import OwnerState
 from .replica_live import router as live_router, view_solution_order
+from .replica_stream import (
+    DEFAULT_MAX_RECORDS,
+    MAX_RECORDS_LIMIT,
+    STREAM_RETRY_MS,
+    CursorError,
+)
 
 router = APIRouter(prefix="/api/autonomy/replicas", tags=["autonomy replica views"])
 router.include_router(live_router)
 _catalogues = WeakKeyDictionary()
 _catalogue_lock = Lock()
 _composites = WeakKeyDictionary()
+# Legacy full views, encoded once per publication identity: (session,
+# component) -> (snapshot_id, ETag, body). The nonce keeps ETags from
+# surviving a restart, when the identity digests are recomputed.
+_encoded_views: OrderedDict = OrderedDict()
+_encoded_views_lock = Lock()
+_VIEW_NONCE = os.urandom(8).hex()
+MAX_ENCODED_VIEWS = 8
+
+
+def encode_json(value: Any) -> bytes:
+    """The JSON bytes FastAPI would send, built wherever the caller runs."""
+    return json.dumps(
+        value, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+    ).encode()
+
+
+def encoded_view(session_id: str, component_id: str, view: dict) -> tuple[str, bytes]:
+    """The view's ETag and bytes, encoded once per publication identity."""
+    key = (session_id, component_id)
+    identity = view["snapshot_id"]
+    with _encoded_views_lock:
+        cached = _encoded_views.get(key)
+        if cached is not None and cached[0] == identity:
+            _encoded_views.move_to_end(key)
+            return cached[1], cached[2]
+    etag = f'"view-{_VIEW_NONCE}-{identity}"'
+    body = encode_json(view)
+    with _encoded_views_lock:
+        _encoded_views[key] = (identity, etag, body)
+        _encoded_views.move_to_end(key)
+        while len(_encoded_views) > MAX_ENCODED_VIEWS:
+            _encoded_views.popitem(last=False)
+    return etag, body
+
+
+def etag_matches(request: Request, etag: str) -> bool:
+    header = request.headers.get("if-none-match")
+    if header is None:
+        return False
+    return any(
+        tag.strip().removeprefix("W/") in (etag, "*") for tag in header.split(",")
+    )
+
+
+def json_bytes_response(request: Request, etag: str, body: bytes) -> Response:
+    headers = {"ETag": etag, "Cache-Control": "no-cache"}
+    if etag_matches(request, etag):
+        return Response(status_code=304, headers=headers)
+    return Response(content=body, media_type="application/json", headers=headers)
+
 
 DEPLOYMENT_FRAME = "deployment"
 DEPLOYMENT_PREFIX = "deployment:"
@@ -60,6 +119,8 @@ class _CatalogueState:
         # One build at a time per session, so simultaneous UI and live-overlay
         # misses do not normalize and hash the same manifests twice.
         self.builds = {}
+        # Per owner: the incremental normaliser that reuses unchanged submaps.
+        self.owners = OrderedDict()
 
 
 def _state(replica_store):
@@ -81,6 +142,31 @@ def _cached_catalogue(state, replica_store, session_id):
     return None
 
 
+def _normalize_owner(state, replica_store, envelope):
+    """``_normalize_envelope`` through the owner's incremental ``OwnerState``."""
+    owner = (envelope["session_id"], envelope["robot_id"])
+    with state.lock:
+        owner_state = state.owners.get(owner)
+        if owner_state is None:
+            owner_state = state.owners[owner] = OwnerState()
+        state.owners.move_to_end(owner)
+        while len(state.owners) > MAX_ENVELOPES:
+            state.owners.popitem(last=False)
+    snapshot = envelope.get("snapshot")
+    verified = isinstance(snapshot, dict) and replica_store.snapshot_verified(
+        envelope["robot_id"],
+        envelope["session_id"],
+        envelope.get("revision"),
+        snapshot.get("snapshot_id"),
+    )
+    changes = None
+    if owner_state.basis is not None and owner_state.basis[0] == envelope.get("run_id"):
+        changes = replica_store.changes(
+            envelope["robot_id"], envelope["session_id"], owner_state.basis[1]
+        )
+    return owner_state.normalize(envelope, snapshot_verified=verified, changes=changes)
+
+
 def current_catalogue(session_id: str | None):
     replica_store = store()
     state = _state(replica_store)
@@ -96,7 +182,11 @@ def current_catalogue(session_id: str | None):
             return catalogue
         with state.lock:
             normalized = dict(state.normalized)
-        snapshots = replica_store.snapshots(session_id)
+        snapshots = (
+            replica_store.snapshots(session_id)
+            if session_id is None
+            else replica_store.current_snapshots(session_id)
+        )
         # A publication may have advanced during the first version read. Associate
         # the cache with the actual coherent snapshot used to construct the view.
         versions = tuple(
@@ -110,7 +200,7 @@ def current_catalogue(session_id: str | None):
             revision = (envelope["revision"], envelope["map_epoch"], envelope["run_id"])
             cached = normalized.get(owner)
             if cached is None or cached[0] != revision:
-                cached = (revision, _normalize_envelope(envelope))
+                cached = (revision, _normalize_owner(state, replica_store, envelope))
             used[owner] = cached
             return cached[1]
 
@@ -279,13 +369,38 @@ def deployment_members(
         if not sources or [source["robot_id"] for source in sources] != [robot_id]:
             continue
         try:
-            view = catalogue.view(session_id, placement["component_id"])
+            # The assembled group, without the legacy view's O(map) digests.
+            group = catalogue.resolved(session_id, placement["component_id"])
         except (LookupError, TypeError, ValueError):
             continue
-        if view.get("solution_order_known") is not True:
+        if group.get("solution_order_known") is not True:
             continue
-        members.append((robot_id, placement, view))
+        members.append((robot_id, placement, group))
     return members
+
+
+def check_composite(parts) -> None:
+    """The composite's own checks over its members' ``(submaps, chunks,
+    tombstones)``, shared by the legacy view and the stream: one owner per
+    submap id, one descriptor per chunk hash, and the budgets."""
+    submap_ids: set[str] = set()
+    chunks: dict[str, Mapping] = {}
+    tombstones: set[str] = set()
+    for submaps, member_chunks, member_tombstones in parts:
+        for submap in submaps:
+            if submap["submap_id"] in submap_ids:
+                raise ValueError("Deployment members repeat an active submap")
+            submap_ids.add(submap["submap_id"])
+        if len(submap_ids) > MAX_SUBMAPS:
+            raise OverflowError("Deployment composite exceeds the submap budget")
+        for chunk in member_chunks:
+            previous = chunks.get(chunk["sha256"])
+            if previous is not None and previous != chunk:
+                raise ValueError("One chunk hash has conflicting descriptors")
+            chunks[chunk["sha256"]] = chunk
+        tombstones.update(member_tombstones)
+        if len(submap_ids) + len(tombstones) > MAX_SOURCE_SUBMAPS:
+            raise OverflowError("Deployment composite exceeds the source budget")
 
 
 def deployment_composite(
@@ -299,6 +414,10 @@ def deployment_composite(
     bound the union; exceeding them is an ``OverflowError`` so the routes
     answer 413 exactly as an oversized catalogue does.
     """
+    check_composite(
+        (view["selected"]["submaps"], view["chunks"], view["selected"]["tombstones"])
+        for _, _, view in members
+    )
     submaps: dict[str, dict] = {}
     chunks: dict[str, dict] = {}
     tombstones: set[str] = set()
@@ -309,24 +428,15 @@ def deployment_composite(
         world_component = placement["T_world_component"]
         for submap in selected["submaps"]:
             submap_id = submap["submap_id"]
-            if submap_id in submaps:
-                raise ValueError("Deployment members repeat an active submap")
             submaps[submap_id] = {
                 **submap,
                 "T_component_submap": _rows(
                     _matmul(world_component, submap["T_component_submap"])
                 ),
             }
-            if len(submaps) > MAX_SUBMAPS:
-                raise OverflowError("Deployment composite exceeds the submap budget")
         for chunk in view["chunks"]:
-            previous = chunks.get(chunk["sha256"])
-            if previous is not None and previous != chunk:
-                raise ValueError("One chunk hash has conflicting descriptors")
             chunks[chunk["sha256"]] = chunk
         tombstones.update(selected["tombstones"])
-        if len(submaps) + len(tombstones) > MAX_SOURCE_SUBMAPS:
-            raise OverflowError("Deployment composite exceeds the source budget")
         publications.extend(view["sources"])
         generated_at_ns = max(generated_at_ns, view["generated_at_ns"])
     publications.sort(key=lambda source: source["robot_id"])
@@ -390,6 +500,10 @@ def _cached_composite(
     members: list[tuple[str, Mapping[str, Any], dict]],
 ) -> dict[str, Any]:
     """The browser polls every second; reuse the union until a member moves."""
+    members = [
+        (robot_id, placement, catalogue.view(session_id, placement["component_id"]))
+        for robot_id, placement, _group in members
+    ]
     cache_key = tuple(
         (
             robot_id,
@@ -469,7 +583,7 @@ def deployment_entry(
 
 
 @router.get("/components")
-async def component_catalogue(session_id: str | None = None):
+async def component_catalogue(request: Request, session_id: str | None = None):
     active_session_id = os.environ.get("SWARMDECK_MISSION_ID") or None
     # Registry and map service state belong to the event loop; snapshot the
     # placements here rather than in the worker thread.
@@ -496,22 +610,28 @@ async def component_catalogue(session_id: str | None = None):
                 entry = deployment_entry(catalogue, active_session_id, placements)
                 if entry is not None:
                     index["components"].append(entry)
-            return {
-                **index,
-                # Deployment identity selects live data explicitly; UUID order
-                # and independent per-robot revisions do not imply recency.
-                "active_session_id": active_session_id,
-            }
+            body = encode_json(
+                {
+                    **index,
+                    # Deployment identity selects live data explicitly; UUID
+                    # order and independent per-robot revisions do not imply
+                    # recency.
+                    "active_session_id": active_session_id,
+                }
+            )
+            return f'"{hashlib.sha256(body).hexdigest()[:16]}"', body
 
-        return await asyncio.to_thread(read)
+        etag, body = await asyncio.to_thread(read)
     except OverflowError as exc:
         return JSONResponse({"error": str(exc)}, status_code=413)
     except (KeyError, TypeError, ValueError) as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
+    # The catalogue poll repeats every 10 s; answer 304 while nothing changed.
+    return json_bytes_response(request, etag, body)
 
 
 @router.get("/components/view/{session_id}")
-async def component_view(session_id: str, component_id: str):
+async def component_view(request: Request, session_id: str, component_id: str):
     try:
         if is_deployment_component(component_id):
             active_session_id = os.environ.get("SWARMDECK_MISSION_ID") or None
@@ -528,14 +648,16 @@ async def component_view(session_id: str, component_id: str):
                 )
                 if view is None:
                     raise KeyError("Replica component not found")
-                return view
+                return encoded_view(session_id, component_id, view)
 
-            return await asyncio.to_thread(read_composite)
+            etag, body = await asyncio.to_thread(read_composite)
+        else:
 
-        def read():
-            return current_catalogue(session_id).view(session_id, component_id)
+            def read():
+                view = current_catalogue(session_id).view(session_id, component_id)
+                return encoded_view(session_id, component_id, view)
 
-        return await asyncio.to_thread(read)
+            etag, body = await asyncio.to_thread(read)
     except KeyError as exc:
         return JSONResponse({"error": str(exc)}, status_code=404)
     except OverflowError as exc:
@@ -544,6 +666,92 @@ async def component_view(session_id: str, component_id: str):
         # The browser keeps its previous coherent publication while peers
         # converge on a common solution or replace their geometry.
         return JSONResponse({"error": str(exc)}, status_code=409)
+    # Encoded off the event loop, once per publication identity.
+    return json_bytes_response(request, etag, body)
+
+
+def accepts_gzip(request: Request) -> bool:
+    """Whether ``Accept-Encoding`` admits gzip with a non-zero quality."""
+    admitted = {}
+    for item in request.headers.get("accept-encoding", "").split(","):
+        name, _, params = item.strip().partition(";")
+        quality = 1.0
+        for param in params.split(";"):
+            key, _, value = param.strip().partition("=")
+            if key.strip().lower() == "q":
+                try:
+                    quality = float(value)
+                except ValueError:
+                    quality = 0.0
+        if name:
+            admitted[name.strip().lower()] = quality
+    return admitted.get("gzip", admitted.get("*", 0.0)) > 0.0
+
+
+def _if_none_match(request: Request) -> str | None:
+    value = request.headers.get("if-none-match")
+    if value is None:
+        return None
+    value = value.strip()
+    if value.startswith("W/"):
+        value = value[2:]
+    return value[1:-1] if len(value) >= 2 and value[0] == value[-1] == '"' else value
+
+
+@router.get("/components/stream/{session_id}")
+async def component_stream(
+    request: Request,
+    session_id: str,
+    component_id: str,
+    robot_id: str | None = None,
+    cursor: str | None = None,
+    max_records: int = DEFAULT_MAX_RECORDS,
+):
+    """The paged change feed of one component (PROTOCOL.md section 1)."""
+    placements = None
+    try:
+        if is_deployment_component(component_id):
+            active_session_id = os.environ.get("SWARMDECK_MISSION_ID") or None
+            if (
+                robot_id is not None
+                or session_id != active_session_id
+                or component_id != deployment_component_id(session_id)
+            ):
+                raise KeyError("Replica component not found")
+            # Registry and map service state belong to the event loop.
+            placements = deployment_placements(session_id)
+        page = await asyncio.to_thread(
+            index_for(store()).stream_page,
+            session_id,
+            component_id,
+            robot_id=robot_id,
+            placements=placements,
+            cursor=cursor,
+            max_records=min(max(max_records, 1), MAX_RECORDS_LIMIT),
+            if_none_match=_if_none_match(request),
+            accept_gzip=accepts_gzip(request),
+        )
+    except CursorError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    except KeyError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=404)
+    except OverflowError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=413)
+    except (LookupError, TypeError, ValueError) as exc:
+        # Syncing or conflicting publishers: the cursor stays valid and the
+        # browser keeps what it shows.
+        return JSONResponse(
+            {"error": str(exc), "retry_ms": STREAM_RETRY_MS}, status_code=409
+        )
+    headers = {"ETag": f'"{page.cursor}"', "Cache-Control": "no-cache"}
+    if page.body is None:
+        return Response(status_code=304, headers=headers)
+    headers["Vary"] = "Accept-Encoding"
+    body = page.body
+    # Pages are cached and shared: choose the representation per request.
+    if page.gzipped is not None and accepts_gzip(request):
+        body, headers["Content-Encoding"] = page.gzipped, "gzip"
+    return Response(content=body, media_type="application/json", headers=headers)
 
 
 def _component_id(manifest: Mapping[str, Any]) -> str:
@@ -701,15 +909,22 @@ def build_view(
 
 @router.get("/view/{robot_id}/{session_id}")
 async def replica_view(robot_id: str, session_id: str, component_id: str | None = None):
-    try:
-        envelope = await asyncio.to_thread(store().get, robot_id, session_id)
+    def read():
+        envelope = store().get(robot_id, session_id)
         if envelope is None:
-            return JSONResponse({"error": "replica not found"}, status_code=404)
-        return build_view(
+            return None
+        view = build_view(
             envelope,
             component_id=component_id,
-            tombstones=await asyncio.to_thread(store().tombstones, session_id),
+            tombstones=store().tombstones(session_id),
         )
+        return encode_json(view)
+
+    try:
+        body = await asyncio.to_thread(read)
+        if body is None:
+            return JSONResponse({"error": "replica not found"}, status_code=404)
+        return Response(content=body, media_type="application/json")
     except KeyError as exc:
         return JSONResponse({"error": str(exc)}, status_code=404)
     except (TypeError, ValueError) as exc:

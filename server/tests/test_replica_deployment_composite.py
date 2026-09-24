@@ -16,7 +16,12 @@ from fastapi.testclient import TestClient
 from autonomy.contracts import IDENTITY_SE3
 from autonomy.replication import ReplicaStore
 from autonomy.map_epochs import robot_run_id
-from swarmdeck_server.api import autonomy_routes, replica_live, replica_views
+from swarmdeck_server.api import (
+    autonomy_routes,
+    replica_index,
+    replica_live,
+    replica_views,
+)
 from swarmdeck_server.fleet.registry import Registry
 from tests.test_replica_components import peer, reseal, selected
 
@@ -317,6 +322,52 @@ def test_composite_publication_identity_follows_placement(setup):
     assert moved["chunks"] == first["chunks"]
 
 
+def test_legacy_view_is_encoded_once_per_identity_and_answers_304(setup, monkeypatch):
+    client, session, map_service = (
+        setup["client"],
+        setup["session"],
+        setup["map_service"],
+    )
+    encoded = []
+    original = replica_views.encode_json
+    monkeypatch.setattr(
+        replica_views,
+        "encode_json",
+        lambda value: encoded.append(value) or original(value),
+    )
+    path = f"/api/autonomy/replicas/components/view/{session}"
+    params = {"component_id": composite_id(session)}
+    first = client.get(path, params=params)
+    etag = first.headers["ETag"]
+    assert first.headers["Cache-Control"] == "no-cache"
+    again = client.get(path, params=params)
+    assert again.content == first.content and again.headers["ETag"] == etag
+    idle = client.get(path, params=params, headers={"If-None-Match": etag})
+    assert idle.status_code == 304 and idle.content == b""
+    assert len(encoded) == 1  # one encode for three requests
+    map_service.transforms["robot_1"] = (-3.0, 4.5, 0.0, 0.0)
+    moved = client.get(path, params=params, headers={"If-None-Match": etag})
+    assert moved.status_code == 200 and moved.headers["ETag"] != etag
+    assert len(encoded) == 2
+
+
+def test_catalogue_answers_304_while_nothing_changed(setup):
+    client, map_service = setup["client"], setup["map_service"]
+    first = client.get("/api/autonomy/replicas/components")
+    etag = first.headers["ETag"]
+    idle = client.get(
+        "/api/autonomy/replicas/components", headers={"If-None-Match": etag}
+    )
+    assert idle.status_code == 304
+    map_service.transforms["robot_2"] = (0.0, 0.0, 0.0, 0.0)  # a third member
+    changed = client.get(
+        "/api/autonomy/replicas/components", headers={"If-None-Match": etag}
+    )
+    assert changed.status_code == 200 and changed.headers["ETag"] != etag
+    composite = next(e for e in changed.json()["components"] if e.get("composite"))
+    assert composite["robot_ids"] == ["robot_0", "robot_1", "robot_2"]
+
+
 def test_deployment_placement_retains_surveyed_start_z(setup):
     session, map_service = setup["session"], setup["map_service"]
     map_service.transforms["robot_1"] = (-3.0, 0.5, -1.25, 0.0)
@@ -433,7 +484,7 @@ def test_live_frame_does_not_wait_for_a_composite_rebuild(setup, monkeypatch):
     monkeypatch.setattr(replica_live, "LIVE_REGISTRATION_WAIT_S", 0.05)
     params = {"component_id": composite_id(session)}
     assert client.get(LIVE.format(session=session), params=params).status_code == 200
-    build = replica_views.deployment_composite
+    build = replica_index.composite_state
     entered, release = threading.Event(), threading.Event()
 
     def blocked(*args):
@@ -441,7 +492,8 @@ def test_live_frame_does_not_wait_for_a_composite_rebuild(setup, monkeypatch):
         assert release.wait(10), "the test never released the composite builder"
         return build(*args)
 
-    monkeypatch.setattr(replica_views, "deployment_composite", blocked)
+    # The registration comes from the composite stream's refresh.
+    monkeypatch.setattr(replica_index, "composite_state", blocked)
     # A moved member placement makes the next verification rebuild the union.
     setup["map_service"].transforms["robot_1"] = (-3.0, 1.5, 0.0, 0.0)
     live = live_payload("robot_0", setup["components"]["robot_0"], session, T_CN_0)
@@ -532,3 +584,62 @@ def test_invalid_composite_goals_do_not_dispatch(setup, change, status):
         == status
     )
     sink.send_json.assert_not_called()
+
+
+def test_live_frames_and_goals_materialise_no_legacy_view(setup, monkeypatch):
+    """Review #1: the registration comes from the index, not from a legacy
+    view, for the composite and for a real component alike."""
+    from swarmdeck_server.api.replica_components import ComponentCatalogue
+
+    client, session = setup["client"], setup["session"]
+    built = []
+    monkeypatch.setattr(
+        replica_views, "deployment_composite", lambda *a: built.append(a)
+    )
+    monkeypatch.setattr(ComponentCatalogue, "_assemble", lambda *a: built.append(a))
+    for component in (composite_id(session), setup["components"]["robot_1"]):
+        response = client.get(
+            LIVE.format(session=session), params={"component_id": component}
+        )
+        assert response.status_code == 200, response.text
+    assert built == []
+
+
+def test_live_registration_from_index_equals_legacy_registration(setup):
+    """Review #1: the index's registration carries what the legacy view's did."""
+    session = setup["session"]
+    placements = replica_views.deployment_placements(session)
+    catalogue = replica_views.current_catalogue(session)
+    index = replica_index.index_for(setup["store"])
+    for component in (composite_id(session), setup["components"]["robot_1"]):
+        composite = component == composite_id(session)
+        legacy = (
+            replica_views.deployment_view(catalogue, session, placements)
+            if composite
+            else catalogue.view(session, component)
+        )
+        current = index.registration(
+            session, component, placements if composite else None
+        )
+        want, got = replica_live.live_registration(
+            legacy
+        ), replica_live.live_registration(current)
+        if composite:
+            for member in want["members"]:
+                member.pop("snapshot_id")
+            assert [m["robot_id"] for m in got["members"]] == [
+                m["robot_id"] for m in want["members"]
+            ]
+            got["members"] = [
+                {k: m[k] for k in want["members"][0]} for m in got["members"]
+            ]
+        assert replica_live.view_solution_order(
+            current
+        ) == replica_live.view_solution_order(legacy)
+        assert got["selected"] == want["selected"]
+        assert got.get("members") == want.get("members")
+        orders = want.get("solution_orders") or {}
+        assert got.get("solution_orders", {}) == {
+            robot: None if order is None else list(order)
+            for robot, order in orders.items()
+        }

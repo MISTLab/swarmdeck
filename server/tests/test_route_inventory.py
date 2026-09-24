@@ -17,6 +17,7 @@ GET /api/autonomy/chunks/{digest}
 GET /api/autonomy/replicas
 GET /api/autonomy/replicas/components
 GET /api/autonomy/replicas/components/live/{session_id}
+GET /api/autonomy/replicas/components/stream/{session_id}
 GET /api/autonomy/replicas/components/view/{session_id}
 GET /api/autonomy/replicas/view/{robot_id}/{session_id}
 GET /api/autonomy/replicas/{robot_id}/{session_id}

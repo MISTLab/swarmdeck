@@ -774,3 +774,93 @@ real-time factor 1.00 throughout.
   all lidars at 5 Hz 2.26x (+9 %), parked lidars at 2 Hz 2.39x (+15 %); the GPU
   stays under 30 % busy, so on this host lidar rendering is not the bottleneck.
   Plan item 2.1 (weak GPUs) stays open.
+
+## 2026-09-24 - workstation, replica map pipeline per keyframe (`server/benchmarks/replica_stream_bench.py`)
+
+Server CPU for one keyframe publication, measured with `process_time` in one
+process. The setup is 4 robots with n submaps each, 2 XYZ chunks of 400 points
+per submap, all placed in the deployment composite. A 3D stream client sits at
+the head, and the raster is built. The first keyframe of each robot warms
+the per-owner caches and is not counted. Each figure is the median of 4
+keyframes.
+
+- **Plain**: one new submap.
+- **Correction**: one new submap, and every other submap of that robot moved
+  by less than 5 mm, as a SLAM re-optimisation sends.
+
+Command:
+`PYTHONPATH=server:. python server/benchmarks/replica_stream_bench.py --robots 4 --submaps N --mode plain|correction`
+
+| n per robot | case | ingest | index refresh | stream page | live registration | raster tick | total | budget |
+|---|---|---|---|---|---|---|---|---|
+| 1000 | plain | 17.3 ms | 10.4 ms | 0.2 ms | 0.0 ms | 7.9 ms | **35.7 ms** | 50 ms: met |
+| 1000 | correction | 29.3 ms | 18.7 ms | 0.2 ms | 0.0 ms | 10.5 ms | **58.7 ms** | 250 ms: met |
+| 4000 | plain | 88.2 ms | 48.8 ms | 0.2 ms | 0.0 ms | 20.7 ms | **157.9 ms** | 50 ms: **not met** |
+| 4000 | correction | 158.0 ms | 96.5 ms | 0.2 ms | 0.1 ms | 38.2 ms | **292.9 ms** | 250 ms: **not met** |
+
+Before the fixes on this branch, a plain keyframe at 4000 submaps per robot
+measured 562 ms (ingest 271, index refresh 119, raster 172), and a correction
+keyframe 595 ms.
+
+### What dominates at 4000
+
+The remaining cost is linear in the publishing robot's own map, not in the
+fleet's:
+
+- **Ingest (E1).** This is 56 % of the plain case. The snapshot id is a hash of
+  the robot's whole canonical manifest (about 5.9 MB at 4000 submaps). The
+  store rebuilds that byte string, and the stored body, from per-submap
+  cached fragments, so it walks every submap twice per publication. Removing
+  this walk needs the Merkle snapshot id (design D5), which is a
+  robot-protocol change.
+- **Index refresh.** This is the changed robot's own walks:
+  - journal-driven normalisation, including the chunk-declaration checks;
+  - the record diff of that robot's submaps in the composite stream and in
+    its owner stream.
+  Unchanged robots cost nothing: their owner streams are not refreshed, and
+  their composite members are reused.
+- **Raster tick.** This is re-classifying the dirty tiles and encoding the
+  PNGs of the changed scopes as palette images (E4), plus the changed robot's
+  owner-stream diff.
+
+The per-id, dependency-indexed assembly (design S4 in full) is a recorded
+follow-up. None of this work runs on the event loop.
+`server/tests/test_replica_ingest_responsiveness.py` checks that
+`/api/map/status` answers within 100 ms (about 20 ms measured) while
+correction publications of 1000 submaps ingest.
+
+### Sampled scheduling latency per keyframe (`--latency`)
+
+The benchmark's `--latency` option runs a probe thread that sleeps 1 ms at a
+time and records its longest late wake-up. A gap is time the probe could not
+run, for any of these reasons:
+
+- another thread held the GIL;
+- the garbage collector ran;
+- the OS scheduled something else.
+
+This is a **sample** of the latency an event loop would see. It is not an
+exact GIL hold and not an upper bound. Each gap is kept under every stage
+that was active during it, or as outside any stage. The benchmark publishes
+deltas as decoded objects, so the publish route's request JSON decoding is
+not covered.
+
+These are correction keyframes, 4 robots × 4000 submaps. Three runs were
+made with the earlier version of the probe, which charged a gap to the
+stage active when the probe woke:
+
+| stage at wake-up | largest gap observed | longest garbage collection in that stage |
+|---|---|---|
+| ingest | 62, 67 and 93 ms over the three runs; the saved run shows 61.8 ms | 60.9 ms (saved run) |
+| index refresh | 12–28 ms | 0 |
+| raster tick | 7–10 ms | 0 |
+| stream page, live registration | up to 6 ms | 0 |
+
+In the saved run the largest gap coincides with a garbage-collection pass
+over the process heap (about 1 GB resident). Garbage-collection pauses are
+real latency whatever work triggers them. At 1000 submaps per robot the
+largest sampled gap was 15 ms.
+
+`test_replica_ingest_responsiveness.py` measures `/api/map/status` over HTTP
+while correction publications of 1000 submaps ingest, request decoding
+included. Latency at 4000 submaps is to be measured live on tuf.
