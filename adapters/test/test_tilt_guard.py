@@ -117,6 +117,36 @@ def test_no_goal_or_a_zero_limit_leaves_the_guard_idle():
     assert TiltGuard(limit_deg="nonsense").limit == pytest.approx(math.radians(25))
 
 
+@pytest.mark.parametrize(
+    "configured", [120, 90.5, float("inf"), float("nan"), -5, "steep", True]
+)
+def test_an_unusable_hardware_limit_warns_and_falls_back_to_25(configured, caplog):
+    """The robot YAML path: bridge_tilt_guard builds the guard from cfg."""
+    from adapters.tilt_guard import bridge_tilt_guard
+
+    with caplog.at_level("WARNING", logger="adapters.tilt_guard"):
+        guard = bridge_tilt_guard(NS(cfg={"tilt_limit_deg": configured}))
+    assert guard.enabled
+    assert guard.limit == pytest.approx(math.radians(25))
+    assert "not in [0, 90] degrees; using 25.0" in caplog.text
+    goal = object()
+    assert guard.observe(0.0, sample(pitch_deg=-24.0), goal) is None
+    assert guard.observe(0.1, sample(pitch_deg=-26.0), goal).startswith(
+        "tilt 26° exceeds the 25° limit"
+    )
+
+
+@pytest.mark.parametrize("configured, enabled", [(0, False), (90, True), (35, True)])
+def test_hardware_limits_in_range_are_kept(configured, enabled, caplog):
+    from adapters.tilt_guard import bridge_tilt_guard
+
+    with caplog.at_level("WARNING", logger="adapters.tilt_guard"):
+        guard = bridge_tilt_guard(NS(cfg={"tilt_limit_deg": configured}))
+    assert guard.enabled is enabled
+    assert guard.limit == pytest.approx(math.radians(configured))
+    assert caplog.text == ""
+
+
 # ------------------------------------------------------ simulation bridge
 
 

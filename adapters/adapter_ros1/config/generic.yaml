@@ -43,7 +43,8 @@ drive_timeout_s: 0.45
 # base_frame transform (odometry orientation if TF is missing). Past
 # tilt_limit_deg the active move_base or topic goal is stopped as failed; a
 # tilt rising by tilt_rise_deg within tilt_rise_window_s over less than
-# tilt_rise_min_progress_m fails it as a no-progress failure. 0 disables it.
+# tilt_rise_min_progress_m fails it as a no-progress failure. 0 disables it;
+# a limit outside [0, 90] degrees is logged and replaced by 25.
 tilt_limit_deg: 25.0
 tilt_rise_deg: 10.0
 tilt_rise_window_s: 3.0

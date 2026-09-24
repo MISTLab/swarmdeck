@@ -35,8 +35,11 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+import logging
 import math
 import time
+
+_LOG = logging.getLogger(__name__)
 
 DEFAULT_LIMIT_DEG = 25.0
 DEFAULT_RISE_DEG = 10.0
@@ -78,6 +81,26 @@ def _bounded(value, default):
     return parsed if math.isfinite(parsed) and parsed >= 0.0 else default
 
 
+def _limit_deg(value) -> float:
+    """A usable absolute limit: degrees in [0, 90], 0 disabling the guard.
+
+    Anything else (above 90 the rule could never fire, or non-finite,
+    negative, non-numeric) is logged and replaced by the default.
+    """
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError):
+        parsed = math.nan
+    if isinstance(value, bool) or not (math.isfinite(parsed) and 0.0 <= parsed <= 90.0):
+        _LOG.warning(
+            "tilt_limit_deg %r is not in [0, 90] degrees; using %s",
+            value,
+            DEFAULT_LIMIT_DEG,
+        )
+        return DEFAULT_LIMIT_DEG
+    return parsed
+
+
 def _attitude_text(sample: AttitudeSample) -> str:
     # Whole degrees as integers, so a level axis never reads "-0°".
     return (
@@ -101,7 +124,7 @@ class TiltGuard:
         rise_window_s: float = DEFAULT_RISE_WINDOW_S,
         rise_min_progress_m: float = DEFAULT_RISE_MIN_PROGRESS_M,
     ):
-        self.limit = math.radians(_bounded(limit_deg, DEFAULT_LIMIT_DEG))
+        self.limit = math.radians(_limit_deg(limit_deg))
         self.rise = math.radians(_bounded(rise_deg, DEFAULT_RISE_DEG))
         self.window_s = _bounded(rise_window_s, DEFAULT_RISE_WINDOW_S)
         self.min_progress_m = _bounded(rise_min_progress_m, DEFAULT_RISE_MIN_PROGRESS_M)

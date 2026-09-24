@@ -47,7 +47,8 @@ route_progress_min_m: 0.5
 # exploration or the objective stops for the operator; a tilt rising by
 # tilt_rise_deg within tilt_rise_window_s over less than
 # tilt_rise_min_progress_m fails it as a no-progress failure, which replans.
-# Set the limit per platform; 0 disables the guard.
+# Set the limit per platform; 0 disables the guard, and a limit outside
+# [0, 90] degrees is logged and replaced by 25.
 tilt_limit_deg: 25.0
 tilt_rise_deg: 10.0
 tilt_rise_window_s: 3.0
