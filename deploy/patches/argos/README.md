@@ -6,11 +6,19 @@ to that native implementation. A missing insertion anchor fails the build
 instead of silently omitting traversal after an upstream update. Reapplying the
 step patch is idempotent.
 
-The contact traction lives in fork commit `45aabc8a`; the image pin
-(`ARGOS_REF`, currently `83ca4602`) must include it, because the step patch
-anchors on its `SetDriveVelocity` call and fails the build without it.
+The contact traction lives in fork commit `45aabc8a`. The image pin must also
+include Spot's native balance and smooth-lift changes before deploying the
+Spot exclusion in this patch. Updating `ARGOS_REF` is a separate reviewed
+integration step, not performed by `apply_steps.py`.
 
-`SwarmDeckStep` runs only for a commanded translation. A cheap forward shape
+`SwarmDeckStep` applies only to Bunker, Bunker Mini and Scout Mini, and runs
+only for a commanded translation. Spot instead uses native per-substep lift
+bounded to 0.5 m/s, a 35 cm step envelope, and an angular-only 30-degree
+world-up balance cone. The fork's default tests cover steps, walls, lips,
+ramps, reset, overhead obstruction and ballistic drops. Spot's native lift
+never changes pose directly; do not reapply the legacy helper to it.
+
+For wheel/track models, `SwarmDeckStep` runs only for a commanded translation. A cheap forward shape
 cast normally returns immediately. On contact, full-body casts check current
 support, overhead clearance, a short raised advance, and static landing support.
 The helper changes position only after every check passes. Dynamic bodies are
@@ -22,7 +30,7 @@ clear forward shape casts. This option rejects ghost edge contacts while
 retaining the terrain faces and actual obstacles. The extra contact processing
 is enabled per robot, rather than across every body in the scene.
 
-Roll and pitch remain contact-driven rather than being locked upright.
+Wheel/track roll and pitch remain contact-driven rather than being locked upright.
 `CJoltGroundRobotModel` sets moving-contact surface velocities, and Jolt supplies
 traction bounded by friction and support load. It does not overwrite chassis
 linear/angular velocity, so gravity, terrain attitude, and airborne motion
@@ -63,7 +71,7 @@ ctest --test-dir ../argos3/build -R '^jolt_mesh_' --output-on-failure
 
 ## Maintenance
 
-`apply_steps.py` owns the per-platform limits (Bunker/Scout: 15 cm; Spot: 30 cm)
+`apply_steps.py` owns the wheel/track limits (Bunker/Bunker Mini/Scout Mini: 15 cm)
 and idempotent source edits. Reapplying it updates an existing generated call
 to the current limit, and rejects an unrecognized call instead of leaving a
 stale setting.

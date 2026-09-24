@@ -5,7 +5,9 @@ from pathlib import Path
 import re
 import shutil
 
-STEP_LIMITS = {"bunker": 0.15, "bunker-mini": 0.15, "scout-mini": 0.15, "spot": 0.30}
+# Spot owns its smooth, collision-checked lift in the native Jolt model.
+# Do not combine it with this legacy pose-changing wheel/track helper.
+STEP_LIMITS = {"bunker": 0.15, "bunker-mini": 0.15, "scout-mini": 0.15}
 
 _STEP_HELPER_INCLUDE = '#include "swarmdeck_step.h"'
 _STEP_CALL = re.compile(

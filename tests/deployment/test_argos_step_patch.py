@@ -12,7 +12,7 @@ def upstream_model() -> str:
     return """#include <algorithm>
 void update() {
       cSettings.mMotionQuality = JPH::EMotionQuality::LinearCast;
-      /* Maintain vertical velocity from gravity */
+      SetDriveVelocity(fLinear, fAngular);
 }
 """
 
@@ -39,9 +39,8 @@ def test_existing_step_call_updates_limit_and_remains_idempotent():
             "JPH::Vec3::sZero()",
         ),
         lambda source: source.replace(
-            "      /* Maintain vertical velocity from gravity */",
-            "      SwarmDeckStep();\n\n"
-            "      /* Maintain vertical velocity from gravity */",
+            "      SetDriveVelocity(fLinear, fAngular);",
+            "      SwarmDeckStep();\n\n" "      SetDriveVelocity(fLinear, fAngular);",
         ),
     ],
 )
@@ -52,3 +51,38 @@ def test_malformed_existing_step_call_fails_closed(malformed):
         ValueError, match="exactly one existing generated SwarmDeckStep call"
     ):
         patch_model(malformed(existing), 0.15)
+
+
+def test_main_preserves_native_spot_and_other_platform_limits(tmp_path, monkeypatch):
+    sources = {}
+    for robot in ("bunker", "bunker-mini", "scout-mini", "spot"):
+        folder = tmp_path / "src/plugins/robots" / robot / "simulator"
+        folder.mkdir(parents=True)
+        model = folder / f"jolt_{robot.replace('-', '_')}_model.cpp"
+        source = upstream_model()
+        if robot == "spot":
+            source = source.replace(
+                "      SetDriveVelocity(fLinear, fAngular);",
+                "      SetDriveVelocity(fLinear, fAngular);\n      TryStartStep();",
+            )
+        model.write_text(source)
+        sources[robot] = (model, source)
+    monkeypatch.setattr("sys.argv", ["apply_steps.py", str(tmp_path)])
+    PATCHER["main"]()
+    for robot, (model, original) in sources.items():
+        if robot == "spot":
+            assert model.read_text() == original
+            assert not (model.parent / "swarmdeck_step.h").exists()
+        else:
+            assert model.read_text() == patch_model(original, 0.15)
+            assert (model.parent / "swarmdeck_step.h").read_bytes() == (
+                REPO / "deploy/patches/argos/swarmdeck_step.h"
+            ).read_bytes()
+    first = {robot: model.read_bytes() for robot, (model, _) in sources.items()}
+    PATCHER["main"]()
+    assert first == {robot: model.read_bytes() for robot, (model, _) in sources.items()}
+    assert PATCHER["STEP_LIMITS"] == {
+        "bunker": 0.15,
+        "bunker-mini": 0.15,
+        "scout-mini": 0.15,
+    }
