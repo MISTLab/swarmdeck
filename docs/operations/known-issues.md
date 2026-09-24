@@ -84,3 +84,20 @@ real-odometry drift qualification. The captured 615→229 90-degree junction
 alias is now rejected; 437→417 remains admitted. The 1548→1359 translational
 alias (12.7 m error over 83.8 m of path) is still admitted by this gate alone;
 it would require the unapproved translation-sigma tightening to reject it.
+
+The consumer also refuses a candidate solution if any consecutive pair of its
+own captured keyframes differs from its odometry relative pose by more than 1 m
+or 10 degrees (full 3D rotation). Rejection leaves adopted poses, stored submaps,
+frame revisions and pending deferred-refinement metadata unchanged; the next
+good solver report can still be adopted normally. `status.json` exposes
+`solution_results_rejected_inconsistent` (rejected reports, not broken-edge
+count). These reports are received but not accepted/deferred/unchanged results.
+Epoch fencing still retires frames that depend on a restarted peer; this guard
+does not keep a retired epoch alive. The map-authority heartbeat is unchanged.
+
+Live validation (controller only): repeat an exploration run, inspect each
+robot's `debug_optimization_result`, and require the consecutive-odometry
+violation count to stay at **0** (0.1 m / 1 degree residual limits). Compare the
+odometry and optimized per-robot renders, and monitor the rejection counter;
+nonzero rejection means the safety net prevented adoption, not that the solver
+is healthy. No simulation is needed or permitted on the build workstation.

@@ -1683,6 +1683,9 @@ class Bridge(Node):
             "solution_results_accepted": self.solution_results_accepted,
             "solution_results_unchanged": self.solution_results_unchanged,
             "solution_results_deferred": self.solution_results_deferred,
+            "solution_results_rejected_inconsistent": (
+                self.core.solution_results_rejected_inconsistent
+            ),
             # The newest accepted result held back by the interval: how far
             # the adopted frame lags the solver, and by which order.
             "deferred_solution": (
