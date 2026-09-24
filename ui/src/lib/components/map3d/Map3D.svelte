@@ -34,6 +34,7 @@
     type ReplicaTacticalSelection
   } from './replicaTactical';
   import { ReplicaStreamLoad, type StreamCloud } from './replicaStreamLoad';
+  import { CeilingCut } from './ceilingCut';
   import { postLiveReplicaGoal } from './liveReplicaFrame';
   import { liveTelemetryMapRobot, liveTelemetryTransform } from './liveTelemetry';
   import { Map3DScene } from './Map3DScene';
@@ -175,6 +176,7 @@
   }
 
   export function setCeiling(height: number) {
+    ceilingCut.setManual();
     ceilingCutoff = height;
     if (scene) {
       scene.setCeiling(height);
@@ -235,6 +237,7 @@
   let streamLoad: ReplicaStreamLoad | null = null;
   let streamProgress = $state('');
   let fitPending = true;
+  const ceilingCut = new CeilingCut();
   const seenMapEpochs = new Map<string, string>();
   $effect(() => {
     for (const [robotId, epoch] of Object.entries(mapStore.robotMapEpochs)) {
@@ -355,6 +358,7 @@
     lastScope = currentScope;
     streamLoad?.stop();
     fitPending = true;
+    ceilingCut.reset();
     replicaCloud = null;
     gaussianFetch.abort();
     gaussianFetch.forget();
@@ -635,6 +639,7 @@
     streamLoad = new ReplicaStreamLoad({
       terrain: scene.terrain, worker,
       onUpdate(cloud, resetView) {
+        if (resetView && replicaCloud && replicaCloud.frameKey !== cloud.frameKey) ceilingCut.reset();
         replicaCloud = cloud;
         fitPending ||= resetView;
         robotsOnCloud = [...new Set(cloud.view.sources?.map(s => s.robot_id) ?? [])];
@@ -650,10 +655,14 @@
         const bounds = scene.terrain.bounds;
         ceilingMin = bounds.minZ;
         ceilingMax = Math.max(bounds.maxZ, bounds.minZ + 0.1);
-        hasRgb = true;
+        hasRgb = streamLoad?.hasRgb ?? false;
+        if (!hasRgb && colorMode === 'camera') setColorMode('elevation');
+        const opening = ceilingCut.automatic(scene.terrain.floorZ, ceilingMax);
+        if (opening !== null) {
+          ceilingCutoff = opening;
+          scene.setCeiling(opening);
+        }
         if (fitPending && points) {
-          ceilingCutoff = ceilingMax + 0.2;
-          scene.setCeiling(ceilingCutoff);
           scene.fitMap();
           fitPending = false;
         }
@@ -663,6 +672,7 @@
     });
     streamLoad.setQuality(quality);
     worker.onmessage = event => {
+      if (event.data.generation !== streamLoad?.generation) return;
       if (event.data.error) error = event.data.error;
       else streamLoad?.receive(event.data);
     };
@@ -881,6 +891,7 @@
         step="0.05"
         aria-label="Ceiling cutoff in metres"
         bind:value={ceilingCutoff}
+        oninput={() => ceilingCut.setManual()}
         class="h-1.5 w-24 cursor-pointer appearance-none rounded-full bg-surface-2 accent-accent"
         title="Slide to remove ceiling / roof and view interior"
       />

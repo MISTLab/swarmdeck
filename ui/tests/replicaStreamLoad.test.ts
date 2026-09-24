@@ -24,13 +24,43 @@ test('pose and placement deltas touch only changed rows and worker messages; fra
  const bytes=Buffer.from(delta.transforms,'base64');bytes.writeFloatLE(12,16);delta.transforms=bytes.toString('base64');load.apply(parseReplicaStreamPage(delta));
  assert.equal(terrain.points.uploadedTexels,3);assert.equal(terrain.points.uploadedAttributeBytes,0);assert.deepEqual(messages.map(m=>m.op),['slot']);
  messages.length=0;terrain.points.uploadedTexels=0;delta.transforms='';delta.placements=[structuredClone(page.placements[0])];delta.placements[0].T_world_component[0][3]=20;delta.cursor='placement';load.apply(parseReplicaStreamPage(delta));assert.equal(terrain.points.uploadedTexels,3);assert.deepEqual(messages.map(m=>m.op),['placement']);
- delta.header.frame_revision='new-frame';delta.cursor='frame';load.apply(parseReplicaStreamPage(delta));load.apply(parseReplicaStreamPage(delta));assert.equal(resets,2);load.dispose();terrain.dispose();
+ delta.header.frame_revision='new-frame';delta.cursor='frame';delta.reset=true;load.apply(parseReplicaStreamPage(delta));load.apply(parseReplicaStreamPage(delta));assert.equal(resets,2);load.dispose();terrain.dispose();
 });
 test('tile replies queued before a selection or quality reset are dropped',()=>{
  const terrain=new VoxelTerrain();const load=new ReplicaStreamLoad({terrain,worker:{postMessage(){}},fetch:(async()=>new Promise(()=>{})) as typeof fetch,onUpdate(){},requestRender(){}});
  load.start(selection);const previous=load.generation;
- const tile={key:'0,0',voxels:{centers:new Float32Array([1,1,1]),colors:new Float32Array([1,0,0]),owners:['r']},mesh:{positions:new Float32Array(),normals:new Float32Array(),colors:new Float32Array(),owners:[]},ground:[]};
+ const tile={key:'0,0',voxels:{centers:new Float32Array([1,1,1]),colors:new Float32Array([1,0,0]),owners:['r']},mesh:{positions:new Float32Array(),normals:new Float32Array(),colors:new Float32Array(),owners:[]},ground:[],heights:[]};
  load.setQuality('high');load.receive({generation:previous,tiles:[tile],removedTiles:[],voxelSize:0.2});assert.equal(terrain.voxelCount,0);
  load.receive({generation:load.generation,tiles:[tile],removedTiles:[],voxelSize:0.2});assert.equal(terrain.voxelCount,1);
  load.start({...selection,componentId:'other'});load.receive({generation:previous,tiles:[tile],removedTiles:[],voxelSize:0.2});assert.equal(terrain.voxelCount,0);load.dispose();terrain.dispose();
+});
+test('an invalid reset page preserves held model and points atomically',()=>{
+ const terrain=new VoxelTerrain();const load=new ReplicaStreamLoad({terrain,worker:{postMessage(){}},fetch:(async()=>new Promise(()=>{})) as typeof fetch,onUpdate(){},requestRender(){}});
+ load.start(selection);load.apply(parseReplicaStreamPage(page));terrain.points.append(1,'held',new Float32Array([1,2,3]),1);
+ const before=load.model.slots.size;const invalid=structuredClone(page);invalid.cursor='bad';invalid.transforms='';
+ assert.throws(()=>load.apply(parseReplicaStreamPage(invalid)),/I1/);assert.equal(load.model.slots.size,before);assert.equal(terrain.pointCount,1);load.dispose();terrain.dispose();
+});
+test('a ten-minute outage recovers waiting chunks on a 304 without a reset or duplicate downloads',async t=>{
+ t.mock.timers.enable({apis:['setTimeout','Date']});let online=false,boot=true,draws=0;const messages:string[]=[],terrain=new VoxelTerrain();
+ const load=new ReplicaStreamLoad({terrain,worker:{postMessage(m){messages.push(m.op);}},fetch:(async(url,o)=>{
+  if(String(url).includes('/stream/')){if(boot){boot=false;return Response.json({...page,complete:true});}if(!online)throw Error('offline');assert.equal(new Headers(o?.headers).get('If-None-Match'),`"${page.cursor}"`);return new Response(null,{status:304});}
+  if(!online)throw Error('offline');assert.equal(o?.cache,'force-cache');return new Response(payload());
+ }) as typeof fetch,onUpdate(){},requestRender(){draws++;}});
+ load.start(selection);await settle();for(let i=0;i<40;i++){t.mock.timers.tick(15000);await settle();}
+ const resets=messages.filter(m=>m==='reset').length;online=true;t.mock.timers.tick(15000);await settle();t.mock.timers.tick(250);await settle();
+ assert.equal(terrain.pointCount,8);assert.equal(messages.filter(m=>m==='reset').length,resets);assert.equal(messages.filter(m=>m==='addChunk').length,2);
+ const before=messages.length,rendered=draws;for(let i=0;i<30;i++){t.mock.timers.tick(2000);await settle();}assert.equal(messages.length,before);assert.equal(draws,rendered);load.dispose();terrain.dispose();
+});
+test('an epoch reset clears the model and reuses cached chunks',async t=>{
+ t.mock.timers.enable({apis:['setTimeout','Date']});let calls=0;const caches:RequestCache[]=[],terrain=new VoxelTerrain();
+ const load=new ReplicaStreamLoad({terrain,worker:{postMessage(){}},fetch:(async(url,o)=>{
+  if(String(url).includes('/stream/'))return ++calls===1?Response.json({...page,complete:true}):calls===2?Response.json({...page,epoch:'new',cursor:'opaque-new',complete:true}):new Response(null,{status:304});
+  caches.push(o!.cache!);return new Response(payload());
+ }) as typeof fetch,onUpdate(){},requestRender(){}});
+ load.start(selection);await settle();assert.equal(terrain.pointCount,8);t.mock.timers.tick(2000);await settle();assert.equal(terrain.pointCount,8);assert.equal(load.model.epoch,'new');assert.deepEqual(caches,['force-cache','force-cache','force-cache','force-cache']);load.dispose();terrain.dispose();
+});
+test('resuming a hidden view flushes changes received just before it paused',async t=>{
+ t.mock.timers.enable({apis:['setTimeout','Date']});const terrain=new VoxelTerrain(),messages:string[]=[];
+ const load=new ReplicaStreamLoad({terrain,worker:{postMessage(m){messages.push(m.op);}},fetch:(async()=>new Promise(()=>{})) as typeof fetch,onUpdate(){},requestRender(){}});
+ load.start(selection);load.apply(parseReplicaStreamPage(page));load.stop();t.mock.timers.tick(1000);assert.ok(!messages.includes('flush'));load.start(selection);t.mock.timers.tick(250);assert.ok(messages.includes('flush'));load.dispose();terrain.dispose();
 });

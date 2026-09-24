@@ -43,3 +43,7 @@ test('stride doubling keeps a subset of the previous points', () => {
   assert.deepEqual(Array.from({length: 5}, (_, i) => i*s.stride), [0,4,8,12,16]);
   s.update([], [1]); assert.equal(s.stride, 4);
 });
+test('stride uses actual per-chunk rounding and stops at one point per chunk',()=>{
+ const s=new ChunkSelection(Infinity,3);s.update(refs(0,2).map(c=>({...c,point_count:3})),[]);assert.equal(s.stride,4);
+ const tiny=new ChunkSelection(Infinity,2);tiny.update(refs(0,3).map(c=>({...c,point_count:1})),[]);assert.equal(tiny.stride,1);assert.equal(tiny.partial,true);
+});

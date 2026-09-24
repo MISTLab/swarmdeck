@@ -28,3 +28,13 @@ test('an outage longer than every retry step recovers every waiting chunk', asyn
   for(let i=0;i<20;i++){t.mock.timers.tick(60000);await settle();}
   assert.ok(attempts>10); online=true; f.recover(); await settle(); assert.equal(done,1); f.stop();
 });
+test('successful downloads do not re-sort the entire pending queue before 64 dequeues',async()=>{
+ let reads=0;const releases:(()=>void)[]=[];const f=new ChunkFetcher({fetch:(async()=>{await new Promise<void>(r=>releases.push(r));return new Response(body());}) as typeof fetch,onChunk(){}});
+ for(let i=0;i<50;i++)f.add({slot:i,ref, get center(){reads++;return [i,0,0] as [number,number,number];},observedAtNs:0});
+ f.pump();await settle();const initial=reads;releases.shift()!();await settle();assert.equal(reads,initial);f.stop();releases.forEach(r=>r());await settle();
+});
+test('oversized advertised chunks are rejected before buffering the response',async t=>{
+ t.mock.timers.enable({apis:['setTimeout','Date']});let accepted=0,reads=0;
+ const f=new ChunkFetcher({fetch:(async()=>{const r=new Response(body(),{headers:{'Content-Length':String(9*1024*1024)}});const read=r.arrayBuffer.bind(r);r.arrayBuffer=()=>{reads++;return read();};return r;}) as typeof fetch,onChunk(){accepted++;}});
+ f.add({slot:0,ref,center:[0,0,0],observedAtNs:0});f.pump();await settle();assert.equal(accepted,0);assert.equal(reads,0);f.stop();
+});

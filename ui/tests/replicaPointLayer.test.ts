@@ -27,3 +27,8 @@ test('matrix changes upload only their texels',()=>{
   p.texture.clearUpdateRanges();p.uploadedTexels=0;p.setPlacement(0,t);
   assert.equal(p.uploadedTexels,3);assert.deepEqual(p.texture.updateRanges,[{start:0,count:12}]);p.dispose();
 });
+test('partial matrix uploads split at texture row boundaries',()=>{
+ const p=new ReplicaPointLayer();p.setPlacement(146,I);p.texture.clearUpdateRanges();p.uploadedTexels=0;
+ const moved=I.slice();moved[3]=3;p.setPlacement(146,moved);
+ assert.deepEqual(p.texture.updateRanges,[{start:4088,count:8},{start:4096,count:4}]);assert.equal(p.uploadedTexels,3);p.dispose();
+});

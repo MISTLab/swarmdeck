@@ -33,3 +33,7 @@ test('tile seams match a whole-map triangulation',async()=>{
  const whole=prepareTerrain({positions:points,owners:new Uint8Array(xyz.length/3),quality:'high'});
  assert.deepEqual(triangles(tiles),triangles(whole.meshPositions));
 });
+test('a later distant chunk rechecks accumulated rotational drift at its enlarged radius',()=>{
+ const t=setup();add(t,'near',[1,0,0]);t.flush();const m=I.slice(),angle=0.02;m[0]=Math.cos(angle);m[1]=-Math.sin(angle);m[4]=Math.sin(angle);m[5]=Math.cos(angle);t.message({op:'slot',slot:0,placement:0,Tcs:m});assert.equal(t.flush().tiles.length,0);
+ add(t,'far',[100,0,0]);assert.deepEqual(t.slots.get(0)!.built,m);
+});
