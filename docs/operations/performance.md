@@ -828,3 +828,25 @@ follow-up. None of this work runs on the event loop.
 `server/tests/test_replica_ingest_responsiveness.py` checks that
 `/api/map/status` answers within 100 ms (about 20 ms measured) while
 correction publications of 1000 submaps ingest.
+
+### Longest GIL hold per keyframe (`--gil`)
+
+The benchmark's `--gil` option runs a probe thread that sleeps 1 ms at a
+time. The longest gap between its wake-ups is the longest time another
+thread kept the GIL, which is how long the event loop would wait. The
+option also records the longest cyclic garbage collection in each stage.
+
+These are correction keyframes, 4 robots × 4000 submaps, over 3 runs:
+
+| stage | longest hold | of which garbage collection |
+|---|---|---|
+| ingest | 62-93 ms | about 61 ms |
+| index refresh | 12-28 ms | 0 |
+| raster tick | 7-10 ms | 0 |
+| stream page, live registration | up to 6 ms | 0 |
+
+The longest hold is a garbage collection pass over the whole process heap
+(about 1 GB resident at this size), not a step of the map pipeline, which
+yields within about 12 ms. At 1000 submaps per robot the longest hold is
+15 ms. `test_replica_ingest_responsiveness.py` checks `/api/map/status`
+latency while correction publications of 1000 submaps ingest.
