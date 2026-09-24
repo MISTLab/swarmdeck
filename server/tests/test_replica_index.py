@@ -444,3 +444,34 @@ def test_a_warm_owner_stream_fails_with_the_session(tmp_path, monkeypatch):
             session, component, robot_id="robot_0", cursor=cursor, if_none_match=cursor
         )
     store.close()
+
+
+def test_a_tombstone_two_members_share_counts_once_in_the_budget(tmp_path, monkeypatch):
+    """Round 2 #6: the composite's source budget counts unique tombstones,
+    as the legacy composite view does."""
+    from autonomy.map_epochs import robot_run_id
+
+    from tests.test_replica_stream import reference_model
+
+    robots = ["robot_0", "robot_1"]
+    session, store = _placed_fleet(tmp_path, monkeypatch, robots)
+    gone = f"robot_9/{robot_run_id(session, 'robot_9', 0)}/submap/0:retired"
+    for robot in robots:
+        source = copy.deepcopy(store.get(robot, session))
+        selected(source)["tombstones"].append(gone)
+        source["revision"] = 2
+        reseal(source)
+        assert store.publish(source)
+    # Two submaps and one unique tombstone fit; counting it twice would not.
+    monkeypatch.setattr(replica_views, "MAX_SOURCE_SUBMAPS", 3)
+    view = replica_views.deployment_view(
+        replica_views.current_catalogue(session),
+        session,
+        replica_views.deployment_placements(session),
+    )
+    assert view is not None and view["selected"]["tombstones"] == [gone]
+    held = _follow_composite(
+        replica_index.ReplicaIndex(store), session, reference_model().StreamClient()
+    )
+    assert held[0] == robots and len(held[1]) == 2
+    store.close()

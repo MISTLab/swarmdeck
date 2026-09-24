@@ -130,7 +130,11 @@ def _check_members(members: dict, changed: set) -> None:
     submaps = sum(len(member.ids) for member in members.values())
     if submaps > replica_views.MAX_SUBMAPS:
         raise OverflowError("Deployment composite exceeds the submap budget")
-    tombstones = sum(len(member.group["tombstones"]) for member in members.values())
+    # Unique tombstones, as the legacy composite unions them: relays of one
+    # tombstone count once.
+    tombstones = len(
+        set().union(*(member.group["tombstones"] for member in members.values()))
+    )
     if submaps + tombstones > replica_views.MAX_SOURCE_SUBMAPS:
         raise OverflowError("Deployment composite exceeds the source budget")
 
