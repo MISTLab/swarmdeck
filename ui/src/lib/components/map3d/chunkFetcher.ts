@@ -14,6 +14,7 @@ export class ChunkFetcher {
   private dirty = true;
   private dequeues = 0;
   private stopped = false;
+  private paused = false;
   private options: Options;
   constructor(options: Options) { this.options = options; }
   add(request: ChunkRequest) {
@@ -30,7 +31,7 @@ export class ChunkFetcher {
     this.dirty = true; this.pump();
   }
   pump() {
-    if (this.stopped) return;
+    if (this.stopped || this.paused) return;
     clearTimeout(this.timer);
     if (this.dirty || this.dequeues >= 64) {
       const distance = (p: Pending) => p.request.center.reduce((sum,n,i)=>sum+(n-this.focus[i])**2,0);
@@ -66,5 +67,7 @@ export class ChunkFetcher {
       clearTimeout(timer); p.controller = undefined; this.active--; this.dirty = true; this.pump();
     }
   }
+  pause() { this.paused = true; clearTimeout(this.timer); for (const p of this.entries.values()) p.controller?.abort(); }
+  resume() { this.paused = false; this.recover(); }
   stop() { this.stopped = true; clearTimeout(this.timer); for (const p of this.entries.values()) p.controller?.abort(); this.entries.clear(); this.queue=[]; }
 }

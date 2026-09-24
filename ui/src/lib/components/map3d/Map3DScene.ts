@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { GaussianLayer } from './gaussians';
 import { QUALITY, type Quality } from './terrainData';
-import { VoxelTerrain } from './voxelTerrain';
+import { StreamVoxelTerrain as VoxelTerrain } from './streamVoxelTerrain';
 import { Robot3DManager } from './robot3d';
 import { Map3DLayers } from './map3dLayers';
 import type { MapRobot } from '../map/mapRobot';

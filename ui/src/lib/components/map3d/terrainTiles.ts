@@ -51,6 +51,7 @@ export class TerrainTiles {
     const T=s.built!;const seen=new Set<string>();
     for(const p of c.centroids){const [a,b,d]=p.xyz;const [x,y,z]=[0,4,8].map(i=>Math.floor((T[i]*a+T[i+1]*b+T[i+2]*d+T[i+3])/this.voxelSize));const key=`${x},${y},${z}`;if(seen.has(key))continue;seen.add(key);const tk=this.tileKey(x,y);let tile=this.tiles.get(tk);if(!tile)this.tiles.set(tk,tile=new Map());const v=tile.get(key);if(v)v.count++;else {tile.set(key,{x,y,z,count:1,rgb:p.rgb,owner:c.owner});this.count++;}c.keys.push(key);this.mark(x,y);}
   }
+  resend() { for (const key of this.tiles.keys()) this.dirty.add(key); }
   flush():TerrainUpdate {
     if(this.count>this.budget){for(const k of this.tiles.keys())this.dirty.add(k);this.tiles.clear();this.count=0;this.voxelSize*=1.5;for(const s of this.slots.values()){s.built=s.source.slice();for(const c of s.chunks.values()){c.keys=[];this.contribute(s,c,1);}}}
     const tiles:TerrainTile[]=[],removedTiles:string[]=[];
