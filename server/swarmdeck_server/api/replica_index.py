@@ -1,0 +1,380 @@
+"""The replica index: what each stream shows, refreshed on demand.
+
+One ``ReplicaIndex`` per replica store. For each stream a reader asks for
+(the deployment composite, a component group, or one owner's scope of a
+component) it keeps a ``StreamLog`` and brings it up to date from the
+store's current catalogue when the store or the placements changed since the
+last refresh. Every refresh that changes something is one batch, so one
+``seq`` (PROTOCOL.md 1.3).
+
+Pull, not push: nothing is computed for a stream no one reads, and an idle
+reader costs one ``snapshot_versions`` query before its 304.
+"""
+
+from __future__ import annotations
+
+import gzip
+import hashlib
+import os
+from collections import OrderedDict
+from threading import Lock
+from typing import Any, Callable, Mapping
+from weakref import WeakKeyDictionary
+
+from autonomy.contracts import IDENTITY_SE3
+from .replica_components import MAX_SOURCE_SUBMAPS, MAX_SUBMAPS, digest
+from .replica_stream import RecordSource, StreamLog, StreamPage
+
+MAX_STREAMS = 32
+GZIP_MIN_BYTES = 1024
+DEPLOYMENT_FRAME = "deployment"
+_IDENTITY_ROWS = [[float(v) for v in row] for row in IDENTITY_SE3]
+
+
+def _rows(matrix) -> list[list[float]]:
+    return [[float(value) for value in row] for row in matrix]
+
+
+def _order(value) -> list[int] | None:
+    return None if value is None else [int(value[0]), int(value[1])]
+
+
+def _owner(submap_id: str) -> str:
+    return submap_id.split("/", 1)[0]
+
+
+class StreamState:
+    """What one stream shows now: header, placements and records."""
+
+    def __init__(self, header, placements, records, frame_revision):
+        self.header = header
+        self.placements = placements
+        self.records = records
+        self.frame_revision = frame_revision
+
+
+def composite_state(catalogue, session_id: str, placements) -> StreamState:
+    """The deployment composite: each member's component on its own placement."""
+    from .replica_views import deployment_members
+
+    members = deployment_members(catalogue, session_id, placements)
+    if len(members) < 2:
+        raise KeyError("Replica component not found")
+    stream_placements, records, member_records, sources = {}, {}, [], []
+    for robot_id, placement, view in members:
+        component_id = placement["component_id"]
+        run_id = catalogue.groups[(session_id, component_id)][0]["run_id"]
+        key = (robot_id, run_id, component_id)
+        stream_placements[key] = {
+            "robot_id": robot_id,
+            "run_id": run_id,
+            "component_id": component_id,
+            "solution_order": _order(placement["solution_order"]),
+            "T_world_component": _rows(placement["T_world_component"]),
+            "T_world_navigation": _rows(placement["T_world_navigation"]),
+        }
+        for value in view["selected"]["submaps"]:
+            submap_id = value["submap_id"]
+            if submap_id in records:
+                raise ValueError("Deployment members repeat an active submap")
+            records[submap_id] = RecordSource(
+                key, _owner(submap_id), value, value["T_component_submap"]
+            )
+        if len(records) > MAX_SUBMAPS:
+            raise OverflowError("Deployment composite exceeds the submap budget")
+        member_records.append(
+            {
+                "robot_id": robot_id,
+                "component_id": component_id,
+                "solution_order": _order(placement["solution_order"]),
+                "snapshot_id": view["snapshot_id"],
+                "T_world_component": _rows(placement["T_world_component"]),
+                "T_world_navigation": _rows(placement["T_world_navigation"]),
+            }
+        )
+        sources.extend(view["sources"])
+    header = {
+        "frame_id": DEPLOYMENT_FRAME,
+        "frame_revision": DEPLOYMENT_FRAME,
+        "composite": True,
+        "solution_order": None,
+        "solution_order_known": True,
+        "snapshot_id": digest([DEPLOYMENT_FRAME, session_id, member_records]),
+        "sources": sorted(sources, key=lambda source: source["robot_id"]),
+    }
+    return StreamState(header, stream_placements, records, DEPLOYMENT_FRAME)
+
+
+def _frame_revision(frame_id, order, known) -> str:
+    if order is not None:
+        return f"{frame_id}|optimizer:{order[1]}"
+    return f"{frame_id}|{'unoptimized' if known else 'unknown'}"
+
+
+def group_state(catalogue, session_id: str, component_id: str) -> StreamState:
+    """A component group, as the catalogue assembles it, on placement 0."""
+    view = catalogue.view(session_id, component_id)
+    selected = view["selected"]
+    order = _order(view["solution_order"])
+    key = (None, None, component_id)
+    placement = {
+        "robot_id": None,
+        "run_id": None,
+        "component_id": component_id,
+        "solution_order": order,
+        "T_world_component": _IDENTITY_ROWS,
+        "T_world_navigation": _IDENTITY_ROWS,
+    }
+    records = {
+        value["submap_id"]: RecordSource(
+            key, _owner(value["submap_id"]), value, value["T_component_submap"]
+        )
+        for value in selected["submaps"]
+    }
+    header = {
+        "frame_id": selected["frame_id"],
+        "frame_revision": _frame_revision(
+            selected["frame_id"], order, view["solution_order_known"]
+        ),
+        "composite": False,
+        "solution_order": order,
+        "solution_order_known": view["solution_order_known"],
+        "solution_orders": {
+            robot: _order(value) for robot, value in view["solution_orders"].items()
+        },
+        "snapshot_id": view["snapshot_id"],
+        "sources": view["sources"],
+    }
+    return StreamState(header, {key: placement}, records, header["frame_revision"])
+
+
+def owner_state(catalogue, session_id, component_id, robot_id) -> StreamState:
+    """One owner's own submaps in a component, from its own publication."""
+    source = next(
+        (
+            source
+            for source in catalogue.groups.get((session_id, component_id), ())
+            if source["robot_id"] == robot_id
+        ),
+        None,
+    )
+    if source is None:
+        raise KeyError("Replica component not found")
+    component = source["components"][component_id]
+    order = _order(source["solution_order"])
+    key = (robot_id, source["run_id"], component_id)
+    records = {
+        value["submap_id"]: RecordSource(
+            key, robot_id, value, value["T_component_submap"]
+        )
+        for owner, value in component["submaps"]
+        if owner == robot_id
+    }
+    graph_epoch = max(
+        (value["pose_revision"]["epoch"] for _, value in component["submaps"]),
+        default=0,
+    )
+    frame_revision = f"{component['frame_id']}|{source['run_id']}|{graph_epoch}"
+    header = {
+        "frame_id": component["frame_id"],
+        "frame_revision": frame_revision,
+        "composite": False,
+        "solution_order": order,
+        "solution_order_known": source["solution_order_known"],
+        "solution_orders": {robot_id: order},
+        "snapshot_id": source["snapshot_id"],
+        "sources": [
+            {
+                "robot_id": robot_id,
+                "session_id": session_id,
+                "revision": source["revision"],
+                "snapshot_id": source["snapshot_id"],
+            }
+        ],
+    }
+    placement = {
+        "robot_id": robot_id,
+        "run_id": source["run_id"],
+        "component_id": component_id,
+        "solution_order": order,
+        "T_world_component": _IDENTITY_ROWS,
+        "T_world_navigation": _IDENTITY_ROWS,
+    }
+    return StreamState(header, {key: placement}, records, frame_revision)
+
+
+def _placements_key(placements: Mapping[str, Mapping[str, Any]]) -> tuple:
+    return tuple(
+        (
+            robot_id,
+            value["component_id"],
+            tuple(value["solution_order"]),
+            tuple(map(tuple, value["T_world_component"])),
+            tuple(map(tuple, value["T_world_navigation"])),
+        )
+        for robot_id, value in sorted(placements.items())
+    )
+
+
+class _Stream:
+    def __init__(self):
+        self.lock = Lock()
+        self.log: StreamLog | None = None
+        self.source_key = None
+        self.frame_revision = None
+        self.generation = None
+        self.error: Exception | None = None
+
+
+class ReplicaIndex:
+    """The streams of one replica store (design 2.4), refreshed on request."""
+
+    def __init__(self, store, *, catalogue=None, epoch_factory=None):
+        self.store = store
+        self._catalogue = catalogue
+        self.nonce = os.urandom(16).hex()
+        self.epoch_factory: Callable[..., str] = epoch_factory or self._epoch
+        self._lock = Lock()
+        self._streams: OrderedDict[tuple, _Stream] = OrderedDict()
+        self._generations: dict[str | None, int] = {}
+
+    def _epoch(self, session_id, component_id, robot_id, frame_revision, generation):
+        value = [self.nonce, session_id, component_id, robot_id]
+        value += [frame_revision, generation]
+        return hashlib.sha256(repr(value).encode()).hexdigest()[:16]
+
+    def catalogue(self, session_id):
+        if self._catalogue is not None:
+            return self._catalogue(session_id)
+        from .replica_views import current_catalogue
+
+        return current_catalogue(session_id)
+
+    def reset(self, session_id: str | None = None) -> None:
+        """A new generation: every stream of the session (or of every session,
+        for ``None``) starts a new epoch at its next refresh."""
+        with self._lock:
+            self._generations[session_id] = self._generations.get(session_id, 0) + 1
+
+    def _stream(self, key) -> _Stream:
+        with self._lock:
+            stream = self._streams.get(key)
+            if stream is None:
+                stream = self._streams[key] = _Stream()
+            self._streams.move_to_end(key)
+            while len(self._streams) > MAX_STREAMS:
+                self._streams.popitem(last=False)
+            generation = (
+                self._generations.get(None, 0),
+                self._generations.get(key[0], 0),
+            )
+            return stream, generation
+
+    def refresh_stream(
+        self,
+        session_id: str,
+        component_id: str,
+        *,
+        robot_id: str | None = None,
+        placements: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> _Stream:
+        """Bring one stream up to date; raises what the catalogue view raises.
+
+        ``placements`` is given for the deployment composite only: it is read
+        on the event loop, where the registry and map service live.
+        """
+        stream, generation = self._stream((session_id, component_id, robot_id))
+        source_key = (
+            self.store.snapshot_versions(session_id),
+            self.store.tombstones(session_id),
+            None if placements is None else _placements_key(placements),
+            generation,
+        )
+        with stream.lock:
+            if stream.log is not None and stream.source_key == source_key:
+                return stream
+            catalogue = self.catalogue(session_id)
+            if placements is not None:
+                state = composite_state(catalogue, session_id, placements)
+            elif robot_id is not None:
+                state = owner_state(catalogue, session_id, component_id, robot_id)
+            else:
+                state = group_state(catalogue, session_id, component_id)
+            if len(state.records) > MAX_SOURCE_SUBMAPS:
+                raise OverflowError("Replica stream exceeds the submap budget")
+            if (
+                stream.log is None
+                or state.frame_revision != stream.frame_revision
+                or generation != stream.generation
+            ):
+                epoch = self.epoch_factory(
+                    session_id, component_id, robot_id, state.frame_revision, generation
+                )
+                stream.log = StreamLog(
+                    epoch,
+                    session_id=session_id,
+                    component_id=component_id,
+                    robot_id=robot_id,
+                )
+                stream.frame_revision, stream.generation = (
+                    state.frame_revision,
+                    generation,
+                )
+            stream.log.update(state.header, state.placements, state.records)
+            stream.source_key = source_key
+            return stream
+
+    def stream_page(
+        self,
+        session_id: str,
+        component_id: str,
+        *,
+        robot_id: str | None = None,
+        placements: Mapping[str, Mapping[str, Any]] | None = None,
+        cursor: str | None = None,
+        max_records: int = 512,
+        if_none_match: str | None = None,
+        accept_gzip: bool = False,
+    ) -> StreamPage:
+        """One stream page, or 304; runs in a worker thread, never on the loop."""
+        stream = self.refresh_stream(
+            session_id, component_id, robot_id=robot_id, placements=placements
+        )
+        with stream.lock:
+            page = stream.log.serve(cursor, max_records, if_none_match)
+            if (
+                accept_gzip
+                and page.body is not None
+                and len(page.body) > GZIP_MIN_BYTES
+                and page.gzipped is None
+            ):
+                page.gzipped = gzip.compress(page.body, compresslevel=1, mtime=0)
+        return page
+
+
+_indexes: WeakKeyDictionary = WeakKeyDictionary()
+_indexes_lock = Lock()
+
+
+def index_for(store) -> ReplicaIndex:
+    """The store's index, created on first use."""
+    with _indexes_lock:
+        index = _indexes.get(store)
+        if index is None:
+            index = _indexes[store] = ReplicaIndex(store)
+        return index
+
+
+def reset_all() -> None:
+    """``reset_optimized_maps``: every stream of every store starts a new epoch."""
+    with _indexes_lock:
+        indexes = list(_indexes.values())
+    for index in indexes:
+        index.reset()
+
+
+def install(store, index: ReplicaIndex) -> ReplicaIndex:
+    """Replace the store's index (a restart in tests, or a reset)."""
+    with _indexes_lock:
+        _indexes[store] = index
+    return index

@@ -483,7 +483,10 @@ async def get_optimized_map(scope: str, if_none_match: str | None = None) -> Res
 
 
 def reset_optimized_maps() -> None:
+    from .replica_index import reset_all
+
     global _raster_generation
+    reset_all()
     with _optimized_lock:
         _optimized.clear()
         _server_scopes.clear()

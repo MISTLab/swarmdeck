@@ -22,8 +22,8 @@ from typing import Any, Mapping
 import time
 from weakref import WeakKeyDictionary
 
-from fastapi import APIRouter
-from fastapi.responses import JSONResponse
+from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse, Response
 
 from autonomy.contracts import IDENTITY_SE3, validate_se3
 from ..fleet.registry import registry
@@ -39,7 +39,14 @@ from .replica_components import (
     _normalize_envelope,
     digest,
 )
+from .replica_index import index_for
 from .replica_live import router as live_router, view_solution_order
+from .replica_stream import (
+    DEFAULT_MAX_RECORDS,
+    MAX_RECORDS_LIMIT,
+    STREAM_RETRY_MS,
+    CursorError,
+)
 
 router = APIRouter(prefix="/api/autonomy/replicas", tags=["autonomy replica views"])
 router.include_router(live_router)
@@ -544,6 +551,71 @@ async def component_view(session_id: str, component_id: str):
         # The browser keeps its previous coherent publication while peers
         # converge on a common solution or replace their geometry.
         return JSONResponse({"error": str(exc)}, status_code=409)
+
+
+def _if_none_match(request: Request) -> str | None:
+    value = request.headers.get("if-none-match")
+    if value is None:
+        return None
+    value = value.strip()
+    if value.startswith("W/"):
+        value = value[2:]
+    return value[1:-1] if len(value) >= 2 and value[0] == value[-1] == '"' else value
+
+
+@router.get("/components/stream/{session_id}")
+async def component_stream(
+    request: Request,
+    session_id: str,
+    component_id: str,
+    robot_id: str | None = None,
+    cursor: str | None = None,
+    max_records: int = DEFAULT_MAX_RECORDS,
+):
+    """The paged change feed of one component (PROTOCOL.md section 1)."""
+    placements = None
+    try:
+        if is_deployment_component(component_id):
+            active_session_id = os.environ.get("SWARMDECK_MISSION_ID") or None
+            if (
+                robot_id is not None
+                or session_id != active_session_id
+                or component_id != deployment_component_id(session_id)
+            ):
+                raise KeyError("Replica component not found")
+            # Registry and map service state belong to the event loop.
+            placements = deployment_placements(session_id)
+        page = await asyncio.to_thread(
+            index_for(store()).stream_page,
+            session_id,
+            component_id,
+            robot_id=robot_id,
+            placements=placements,
+            cursor=cursor,
+            max_records=min(max(max_records, 1), MAX_RECORDS_LIMIT),
+            if_none_match=_if_none_match(request),
+            accept_gzip="gzip" in request.headers.get("accept-encoding", ""),
+        )
+    except CursorError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    except KeyError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=404)
+    except OverflowError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=413)
+    except (LookupError, TypeError, ValueError) as exc:
+        # Syncing or conflicting publishers: the cursor stays valid and the
+        # browser keeps what it shows.
+        return JSONResponse(
+            {"error": str(exc), "retry_ms": STREAM_RETRY_MS}, status_code=409
+        )
+    headers = {"ETag": f'"{page.cursor}"', "Cache-Control": "no-cache"}
+    if page.body is None:
+        return Response(status_code=304, headers=headers)
+    headers["Vary"] = "Accept-Encoding"
+    body = page.body
+    if page.gzipped is not None:
+        body, headers["Content-Encoding"] = page.gzipped, "gzip"
+    return Response(content=body, media_type="application/json", headers=headers)
 
 
 def _component_id(manifest: Mapping[str, Any]) -> str:
