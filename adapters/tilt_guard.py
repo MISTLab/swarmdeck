@@ -183,15 +183,17 @@ def tilt_guard_tick(bridge, now: float | None = None) -> bool:
         return False
     if now is None:
         now = time.monotonic()
-    # Captured with the goal, before sampling: without a goal lock (ROS 1) a
-    # replacement goal can arrive while the attitude is read, and the
-    # evidence gathered for this goal must never fail that replacement.
-    generation = getattr(bridge, "_goal_generation", None)
     supervised = getattr(bridge, "_tilt_guard_goal", None)
     if callable(supervised):
-        goal = supervised()
+        # ROS 1 has no goal lock, and its supervised token IS the goal
+        # generation: one read names the goal, and the failure can only reach
+        # that goal. A replacement arriving while the attitude is read makes
+        # _fail_route_progress reject it.
+        goal = generation = supervised()
     elif getattr(bridge, "nav_status", None) == "active":
+        # Sim and ROS 2: the caller holds _goal_lock, so neither can change.
         goal = getattr(bridge, "_goal_handle", None)
+        generation = getattr(bridge, "_goal_generation", None)
     else:
         goal = None
     if goal is None:
@@ -200,4 +202,9 @@ def tilt_guard_tick(bridge, now: float | None = None) -> bool:
     reason = guard.observe(now, bridge._attitude_sample(), goal)
     if reason is None:
         return False
-    return bool(bridge._fail_route_progress(generation, reason))
+    if not bridge._fail_route_progress(generation, reason):
+        # The goal was replaced or finished meanwhile. Un-latch, so the next
+        # tick judges whatever is active then instead of staying silent.
+        guard.reset()
+        return False
+    return True

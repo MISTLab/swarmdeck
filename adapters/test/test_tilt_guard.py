@@ -577,3 +577,54 @@ def test_ros1_goal_replaced_while_sampling_is_not_failed(ros1, wall_clock):
     assert bridge.nav_status == "active", "the replacement goal keeps running"
     assert bridge.goal == {"x": 8.0, "y": 1.0}
     assert bridge._nav_failure_reason is None
+
+    # The rejected failure un-latched the guard: the next tick judges goal 2,
+    # which is still past the limit.
+    bridge._attitude_sample = sample
+    bridge._watchdogs()
+    assert bridge.nav_status == "failed"
+    assert bridge._nav_failure_reason.startswith("tilt 30° exceeds the 25° limit")
+
+
+def test_ros1_goal_replaced_before_it_is_named_is_judged_as_itself(ros1, wall_clock):
+    """The replacement lands between the tick start and the goal read.
+
+    The supervised token is the generation, so the goal the tilt is judged
+    for and the goal that fails are the same one (review r2: generation 1 was
+    captured, goal 2 was latched, the failure of 1 was rejected, and goal 2
+    was never checked again).
+    """
+    bridge = _ros1_route(ros1, topics={"nav_goal": "move_base_simple/goal"})
+    _ros1_attitude(bridge, pitch_deg=-30.0)
+    name_goal = bridge._tilt_guard_goal
+
+    def replaced_just_before_the_read():
+        if bridge._goal_generation == 1:
+            bridge.navigate_to({"x": 8.0, "y": 1.0})  # generation 1 -> 2
+        return name_goal()
+
+    bridge._tilt_guard_goal = replaced_just_before_the_read
+    bridge._last_link_at = wall_clock[0]
+    bridge._watchdogs()
+
+    assert bridge._goal_generation == 2
+    assert bridge.nav_status == "failed", "goal 2 is past the limit too"
+    assert bridge._nav_failure_reason.startswith("tilt 30° exceeds the 25° limit")
+
+
+def test_a_rejected_failure_unlatches_the_guard():
+    from adapters.tilt_guard import tilt_guard_tick
+
+    attempts = []
+    bridge = NS(
+        cfg={},
+        nav_status="active",
+        _goal_handle=object(),
+        _goal_generation=7,
+        _attitude_sample=lambda: sample(pitch_deg=-30.0),
+        _fail_route_progress=lambda generation, reason: attempts.append(generation)
+        or len(attempts) > 1,
+    )
+    assert tilt_guard_tick(bridge, now=0.0) is False, "first failure rejected"
+    assert tilt_guard_tick(bridge, now=0.05) is True, "re-evaluated, not latched"
+    assert attempts == [7, 7]

@@ -841,7 +841,8 @@ class HardwareBridge(
     # immediately before retiring it, as link_watchdog does.
 
     def _tilt_guard_goal(self) -> int | None:
-        """The goal the guard supervises: the active action or topic goal."""
+        """The active action or topic goal, by generation, which the guard
+        also passes back to _fail_route_progress."""
         return self._goal_generation if self.nav_status == "active" else None
 
     def _attitude_sample(self) -> AttitudeSample | None:
