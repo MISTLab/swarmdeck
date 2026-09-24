@@ -16,15 +16,11 @@ import {
  * which arrives every second whether or not the slower live frame does.
  */
 
-/** A robot's latest robot_state and when its mapping authority was last new. */
+/** A robot's latest robot_state and when it arrived. */
 export interface LiveTelemetrySample {
   state: RobotState | undefined;
-  /**
-   * When this browser first received the robot's current `live_mapping`, in
-   * the `now` clock. The server's keep-alive repeats a silent robot's last
-   * authority unchanged, so a repeat does not make it current again.
-   */
-  seenAt: number | undefined;
+  /** When this browser received that robot_state, in the `now` clock. */
+  receivedAt: number | undefined;
 }
 
 /** Equal, or two real solutions of one optimizer: `compatible_solution_orders` on the server. */
@@ -48,16 +44,23 @@ function liveMapping(state: RobotState | undefined): LiveMapping | null {
   if (!value || typeof value !== 'object') return null;
   const order = value.solution_order;
   if (!Array.isArray(order) || order.length !== 2 || !order.every(finite) ||
-      !finite(value.authority_age_s) || !isMatrix(value.T_component_navigation) ||
+      !finite(value.authority_age_s) ||
+      (value.telemetry_age_s !== undefined && !finite(value.telemetry_age_s)) ||
+      !isMatrix(value.T_component_navigation) ||
       !value.pose || !finite(value.pose.x) || !finite(value.pose.y) || !finite(value.pose.yaw)) {
     return null;
   }
   return value;
 }
 
-/** How old the robot's mapping authority is at `now` (ms), in seconds. */
-function authorityAge(mapping: LiveMapping, seenAt: number, now: number): number {
-  return mapping.authority_age_s + Math.max(0, now - seenAt) / 1000;
+/**
+ * How old the robot's mapping authority is at `now` (ms), in seconds: its age
+ * when the server sent the robot_state, plus the time since it arrived. An
+ * older server sends no `telemetry_age_s`; the robot's own age is the best it
+ * offers, and it stops sending the authority once the robot is offline.
+ */
+function authorityAge(mapping: LiveMapping, receivedAt: number, now: number): number {
+  return (mapping.telemetry_age_s ?? mapping.authority_age_s) + Math.max(0, now - receivedAt) / 1000;
 }
 
 /**
@@ -79,14 +82,14 @@ export function liveTelemetryTransform(
 ): number[][] | null {
   const mapping = liveMapping(sample.state);
   const order = registered.member?.solution_order ?? registered.solution_order;
-  if (!mapping || sample.seenAt === undefined || !order ||
+  if (!mapping || sample.receivedAt === undefined || !order ||
       mapping.robot_id !== registered.robot_id ||
       mapping.mission_id !== frame.mission_id ||
       mapping.component_id !== (registered.member?.component_id ?? frame.component_id) ||
       mapping.navigation_frame !== registered.navigation_frame ||
       (registered.run_id !== undefined && mapping.run_id !== registered.run_id) ||
       !compatibleSolutionOrders(mapping.solution_order, order) ||
-      authorityAge(mapping, sample.seenAt, now) > LIVE_REPLICA_FRESHNESS_BUDGET_S) {
+      authorityAge(mapping, sample.receivedAt, now) > LIVE_REPLICA_FRESHNESS_BUDGET_S) {
     return null;
   }
   return registered.member ? registered.T_component_navigation : mapping.T_component_navigation;
@@ -106,8 +109,8 @@ export function liveTelemetryDeadline(
   for (const robot of frame?.robots ?? []) {
     const sample = telemetry(robot.robot_id);
     if (!liveTelemetryTransform(frame!, robot, sample, now)) continue;
-    const mapping = sample.state!.live_mapping!;
-    const lastFresh = sample.seenAt! + (LIVE_REPLICA_FRESHNESS_BUDGET_S - mapping.authority_age_s) * 1000;
+    const lastFresh = now + (LIVE_REPLICA_FRESHNESS_BUDGET_S -
+      authorityAge(sample.state!.live_mapping!, sample.receivedAt!, now)) * 1000;
     if (next === null || lastFresh + 1 < next) next = lastFresh + 1;
   }
   return next;

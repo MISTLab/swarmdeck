@@ -59,6 +59,14 @@ export interface LiveMapping {
   T_component_navigation: number[][];
   /** Seconds since the robot last heard its authority, when it sent this. */
   authority_age_s: number;
+  /**
+   * How old the authority was when the server sent this message: the robot's
+   * `authority_age_s` plus the time since the server received it. The server's
+   * keep-alive repeats a silent robot's stored authority, and a parked robot
+   * resends an identical one; only this age tells them apart. Absent from
+   * older servers.
+   */
+  telemetry_age_s?: number;
   pose: Pose;
   goal: (Point & { yaw?: number }) | null;
 }

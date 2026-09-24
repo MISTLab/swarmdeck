@@ -44,8 +44,11 @@ function frame(member = false): LiveReplicaFrame {
   });
 }
 
-/** The robot_state the server sends for a navigation-frame pose and route. */
-function robotState(pose = { x: 2, y: 1, z: -0.25, yaw: -0.4 }, age = 0.2): RobotState {
+/**
+ * The robot_state the server sends for a navigation-frame pose and route;
+ * `sentAge` is its `telemetry_age_s`, null for an older server without it.
+ */
+function robotState(pose = { x: 2, y: 1, z: -0.25, yaw: -0.4 }, age = 0.2, sentAge: number | null = age): RobotState {
   const route = [{ x: 2, y: 1, z: -0.25 }, { x: 3, y: 1 }];
   return {
     robot_id: 'r0', online: true, navigation_transform: placement,
@@ -56,7 +59,8 @@ function robotState(pose = { x: 2, y: 1, z: -0.25, yaw: -0.4 }, age = 0.2): Robo
     live_mapping: {
       robot_id: 'r0', mission_id: mission, component_id: 'component:a', navigation_frame: 'r0/map',
       robot_map_epoch: 0, run_id: 'run-0', solution_order: [4, 1],
-      T_component_navigation: componentNavigation, authority_age_s: age, pose, goal: null
+      T_component_navigation: componentNavigation, authority_age_s: age,
+      ...(sentAge === null ? {} : { telemetry_age_s: sentAge }), pose, goal: null
     }
   } as unknown as RobotState;
 }
@@ -82,12 +86,12 @@ test('a world-frame robot_state point returns to the navigation frame the server
 
 test('a current, matching robot_state is placed; each mismatch or stale authority hides it', () => {
   const live = frame();
-  const at = (state: RobotState, seenAt = 1000, now = 1500) =>
-    liveTelemetryTransform(live, live.robots[0], { state, seenAt }, now);
+  const at = (state: RobotState, receivedAt = 1000, now = 1500) =>
+    liveTelemetryTransform(live, live.robots[0], { state, receivedAt }, now);
   assert.equal(at(robotState()), componentNavigation, 'a component robot follows its own authority');
   assert.notEqual(at(robotState(), 1000, 1000 + 2800), null);
   assert.equal(at(robotState(), 1000, 1000 + 2801), null, 'authority age plus time since receipt');
-  assert.equal(liveTelemetryTransform(live, live.robots[0], { state: robotState(), seenAt: undefined }, 1500), null);
+  assert.equal(liveTelemetryTransform(live, live.robots[0], { state: robotState(), receivedAt: undefined }, 1500), null);
   const edits: [string, (state: RobotState) => void][] = [
     ['mission', (state) => { state.live_mapping!.mission_id = 'other'; }],
     ['component', (state) => { state.live_mapping!.component_id = 'component:b'; }],
@@ -106,18 +110,18 @@ test('a current, matching robot_state is placed; each mismatch or stale authorit
 
 test('a composite member is placed with its registered transform and fenced on its own component', () => {
   const live = frame(true);
-  const transform = liveTelemetryTransform(live, live.robots[0], { state: robotState(), seenAt: 0 }, 0);
+  const transform = liveTelemetryTransform(live, live.robots[0], { state: robotState(), receivedAt: 0 }, 0);
   assert.equal(transform, live.robots[0].T_component_navigation);
   const moved = robotState();
   moved.live_mapping!.component_id = `deployment:${mission}`;
-  assert.equal(liveTelemetryTransform(live, live.robots[0], { state: moved, seenAt: 0 }, 0), null);
+  assert.equal(liveTelemetryTransform(live, live.robots[0], { state: moved, receivedAt: 0 }, 0), null);
 });
 
 test('3D draws the same pose, goal and routes as 2D for one robot_state', () => {
   // The composite's frame is the world frame the 2D map draws in.
   const live = frame(true);
   const state = robotState();
-  const robot = liveTelemetryMapRobot(state, liveTelemetryTransform(live, live.robots[0], { state, seenAt: 0 }, 0)!);
+  const robot = liveTelemetryMapRobot(state, liveTelemetryTransform(live, live.robots[0], { state, receivedAt: 0 }, 0)!);
   // A 2D point without a height is compared in the plane only.
   const near = (a: { x: number; y: number; z?: number }, b: { x: number; y: number; z?: number }) =>
     Math.hypot(a.x - b.x, a.y - b.y, b.z === undefined ? 0 : (a.z ?? 0) - b.z) < 1e-9;
@@ -144,17 +148,36 @@ test('a component robot is drawn in component coordinates, keeping route referen
 
 test('the next deadline is when the first drawn robot telemetry goes stale', () => {
   const live = frame();
-  const sample = { state: robotState(undefined, 0.5), seenAt: 1000 };
+  const sample = { state: robotState(undefined, 0.5), receivedAt: 1000 };
   assert.equal(liveTelemetryDeadline(live, () => sample, 1000), 1000 + 2500 + 1);
   assert.equal(liveTelemetryDeadline(live, () => sample, 3501), null);
   assert.equal(liveTelemetryDeadline(null, () => sample, 1000), null);
 });
 
-test('a keep-alive repeating a silent robot keeps its authority reading; a new one does not', () => {
+test('a parked robot resending identical telemetry stays current; a silent one expires', () => {
+  const live = frame();
+  const current = (state: RobotState, receivedAt: number, now: number) =>
+    liveTelemetryTransform(live, live.robots[0], { state, receivedAt }, now) !== null;
+  // Parked and healthy: the same payload every second, each 0.2 s old when sent.
+  for (let receivedAt = 0; receivedAt <= 10000; receivedAt += 1000) {
+    assert.equal(current(robotState(), receivedAt, receivedAt + 999), true, `parked at ${receivedAt} ms`);
+  }
+  // Moving: a new pose every second.
+  for (let receivedAt = 0; receivedAt <= 10000; receivedAt += 1000) {
+    const moving = robotState({ x: receivedAt / 1000, y: 1, z: 0, yaw: 0 });
+    assert.equal(current(moving, receivedAt, receivedAt + 999), true, `moving at ${receivedAt} ms`);
+  }
+  // Silent since 0 ms: the keep-alive repeats its stored authority, older each second.
+  assert.equal(current(robotState(undefined, 0.2, 2.2), 2000, 2800), true);
+  assert.equal(current(robotState(undefined, 0.2, 2.2), 2000, 2801), false);
+  // An older server sends no telemetry_age_s: the robot's own age counts from receipt.
+  assert.equal(current(robotState(undefined, 0.2, null), 2000, 4800), true);
+  assert.equal(current(robotState(undefined, 0.2, null), 2000, 4801), false);
+});
+
+test('the send-time telemetry age is a clock: a keep-alive stores it without a redraw', () => {
   const previous = robotState();
-  const repeat = mergeRobotState(previous, { ...robotState(), t_mono: 9 } as RobotState);
-  assert.equal(repeat.value.live_mapping, previous.live_mapping);
-  const reading = mergeRobotState(previous, robotState(undefined, 0.3));
-  assert.notEqual(reading.value.live_mapping, previous.live_mapping);
-  assert.equal(reading.drawable, false, 'an age alone does not redraw');
+  const keepalive = mergeRobotState(previous, robotState(undefined, 0.2, 1.7));
+  assert.equal(keepalive.drawable, false);
+  assert.equal(keepalive.value.live_mapping?.telemetry_age_s, 1.7);
 });

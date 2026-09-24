@@ -334,11 +334,11 @@ def _robot_state_signature(message: dict[str, Any]) -> str:
         if key not in {"t_mono", "t_wall", "t_sess", "unattended_s"}
     }
     if isinstance(stable.get("live_mapping"), dict):
-        # The 1 Hz keep-alive refreshes this clock without triggering fan-out.
+        # The 1 Hz keep-alive refreshes these clocks without triggering fan-out.
         stable["live_mapping"] = {
             key: value
             for key, value in stable["live_mapping"].items()
-            if key != "authority_age_s"
+            if key not in {"authority_age_s", "telemetry_age_s"}
         }
 
     def rounded(value: Any) -> Any:
@@ -442,6 +442,16 @@ def session_state() -> dict[str, Any]:
 def robot_state(robot: Any) -> dict[str, Any]:
     """Expose adapter-local state in the GUI's shared merged-map frame."""
     state = robot.to_state()
+    if state.get("live_mapping") is not None:
+        # How old the authority is as this message leaves: what the robot
+        # reported plus the time since it arrived. The keep-alive repeats a
+        # silent robot's stored authority, and a parked robot resends an
+        # identical one, so only this age tells the browser which is current.
+        state["live_mapping"] = {
+            **state["live_mapping"],
+            "telemetry_age_s": state["live_mapping"]["authority_age_s"]
+            + max(0.0, time.monotonic() - robot.live_mapping_received_at),
+        }
     if robot.coordinate_frame == "merged":
         return state
     with map_service._state_lock:

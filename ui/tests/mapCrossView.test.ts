@@ -62,37 +62,40 @@ test('global auto follows the raster scope even when fleet selection changes com
 
 const identity = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]];
 
-/** The fleet store's bookkeeping (`fleet.svelte.ts`): merged robot_state, and when each authority reading was new. */
+/** The fleet store's bookkeeping (`fleet.svelte.ts`): merged robot_state, and when each arrived. */
 class Fleet {
   readonly states = new Map<string, RobotState>();
-  readonly seen = new Map<string, number>();
+  readonly received = new Map<string, number>();
   readonly disabled = new Set<string>();
   private readonly clock: () => number;
   constructor(clock: () => number) { this.clock = clock; }
   apply(message: RobotState) {
-    const previous = this.states.get(message.robot_id);
-    const { value } = mergeRobotState(previous, message);
-    if (value.live_mapping !== previous?.live_mapping) this.seen.set(message.robot_id, this.clock());
-    this.states.set(message.robot_id, value);
+    this.received.set(message.robot_id, this.clock());
+    this.states.set(message.robot_id, mergeRobotState(this.states.get(message.robot_id), message).value);
   }
   get robots() { return [...this.states.values()].filter((robot) => this.isEnabled(robot.robot_id)); }
   get(id: string) { return this.states.get(id); }
   isEnabled = (id: string) => !this.disabled.has(id);
-  telemetry = (id: string) => ({ state: this.states.get(id), seenAt: this.seen.get(id) });
+  telemetry = (id: string) => ({ state: this.states.get(id), receivedAt: this.received.get(id) });
 }
 
-/** A robot_state whose authority is in `component`, with a route when `path` is given. */
+/**
+ * A robot_state whose authority is in `component`, with a route when `path` is
+ * given. `age` is the authority age the robot reported; the server adds the
+ * time since then as `telemetry_age_s` when it sends (`sentAge`, default the same).
+ */
 function robotState(robot_id: string, component: string, options: {
-  x?: number; age?: number; mission?: string; run?: string; path?: { x: number; y: number }[];
+  x?: number; age?: number; sentAge?: number; mission?: string; run?: string; path?: { x: number; y: number }[];
 } = {}): RobotState {
   const { x = 1, age = 0, mission = 'mission', run = `run-${robot_id}`, path = [] } = options;
+  const sentAge = options.sentAge ?? age;
   return {
     robot_id, online: true, pose: { x, y: 2, yaw: 0 }, goal: null,
     nav_status: path.length ? 'active' : 'idle', planned_path: path, global_planned_path: path, local_planned_path: [],
     live_mapping: {
       robot_id, mission_id: mission, component_id: component, navigation_frame: robot_id, robot_map_epoch: 0,
       run_id: run, solution_order: [1, 2], T_component_navigation: identity, authority_age_s: age,
-      pose: { x, y: 2, z: 0, yaw: 0 }, goal: null
+      telemetry_age_s: sentAge, pose: { x, y: 2, z: 0, yaw: 0 }, goal: null
     }
   } as unknown as RobotState;
 }
@@ -185,7 +188,7 @@ test('actual 2D and live 3D consumers share membership through selection, expiry
 // telemetry kept arriving every second meanwhile.
 const ANSWERED_AT: Record<number, number> = { 0: 1074, 4: 8122 };
 
-test('both views keep a moving robot and its route through the measured live-frame stall', async (t) => {
+test('both views keep moving and parked robots and their routes through the measured live-frame stall', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let now = 0;
   const fleet = new Fleet(() => now);
@@ -204,7 +207,7 @@ test('both views keep a moving robot and its route through the measured live-fra
   poll.select(replicaSelectionKey(view.selection));
   const offsets: Record<string, number> = { a: 0, b: 300, c: 600 };
   const x: Record<string, number> = { a: 1, b: 1, c: 1 };
-  const silent = new Set<string>();
+  const silent = new Map<string, number>();
   const route = (from: number) => Array.from({ length: 43 }, (_, i) => ({ x: from + i * 0.1, y: 2 }));
   const last: Record<string, RobotState> = {};
   async function step(ms: number) {
@@ -212,9 +215,15 @@ test('both views keep a moving robot and its route through the measured live-fra
     t.mock.timers.tick(ms);
     for (const [id, offset] of Object.entries(offsets)) {
       if (now % 1000 !== offset) continue;
-      // The server's keep-alive repeats a silent robot's last state verbatim.
-      if (silent.has(id)) { fleet.apply({ ...last[id], t_mono: now } as RobotState); continue; }
-      x[id] += 0.25;
+      if (silent.has(id)) {
+        // The server's keep-alive repeats a silent robot's stored authority,
+        // sent with its age now.
+        const sentAge = 0.2 + (now - silent.get(id)!) / 1000;
+        fleet.apply({ ...last[id], t_mono: now, live_mapping: { ...last[id].live_mapping!, telemetry_age_s: sentAge } });
+        continue;
+      }
+      // b is parked and healthy: it resends an identical payload.
+      if (id !== 'b') x[id] += 0.25;
       last[id] = robotState(id, 'component:large', { x: x[id], age: 0.2, path: route(x[id]) });
       fleet.apply(last[id]);
     }
@@ -246,11 +255,12 @@ test('both views keep a moving robot and its route through the measured live-fra
   // Genuine expiry: c's robot falls silent after its reading at 8600 ms and
   // is hidden 2.8 s later (its authority was 0.2 s old), in both views.
   while (now < 8601) await step(1);
-  silent.add('c');
+  silent.set('c', 8600);
   while (now < 11400) await step(1);
   both(['a', 'b', 'c']);
   await step(1);
   both(['a', 'b'], 'c went stale');
+  both(['a', 'b'], 'b, parked, is still current');
   // Telemetry for another mission or map epoch is rejected at once.
   fleet.apply(robotState('b', 'component:large', { x: x.b, mission: 'other' }));
   both(['a'], 'mission');

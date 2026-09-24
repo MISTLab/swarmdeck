@@ -150,8 +150,8 @@ once-a-second live-frame poll only registers each robot: its mission,
 component, map-epoch run, frame revision and, in the deployment composite, its
 placement. The robot and its routes are drawn from its own `robot_state`, and
 it is hidden in both dimensions when that telemetry is more than 3 s old
-(authority age plus time since it arrived; the server's keep-alive repeat of a
-silent robot does not count) or no longer matches its registration. A slow or
+(`live_mapping.telemetry_age_s` plus the time since that `robot_state`
+arrived) or no longer matches its registration. A slow or
 abandoned live-frame poll keeps the last verified registration until a newer
 frame, a selection change or a robot map reset replaces it. The server answers
 that poll from its last verified registration while it re-verifies it in the
@@ -174,8 +174,8 @@ session, settings, review and alert state (`gui_snapshot` in
 in `server/swarmdeck_server/api/state.py` sends a robot's `robot_state` only
 when it has changed, plus a keep-alive of the
 unchanged state once a second per robot (`STATE_KEEPALIVE_S`). Change detection
-ignores clocks (`t_mono`, `t_wall`, `t_sess`, `unattended_s` and
-`live_mapping.authority_age_s`) and float noise (floats are compared rounded
+ignores clocks (`t_mono`, `t_wall`, `t_sess`, `unattended_s`,
+`live_mapping.authority_age_s` and `live_mapping.telemetry_age_s`) and float noise (floats are compared rounded
 to six decimal places). Routes are sent only as the top-level `planned_path`,
 `global_planned_path` and `local_planned_path`; `live_mapping` does not repeat
 them. The UI uses the same rules to decide whether a merged update needs the
@@ -186,6 +186,13 @@ For a robot that reports in its own navigation frame, `robot_state` sends the
 pose, goal and routes in the shared world frame, and `navigation_transform`
 names the placement applied: `x`, `y`, `yaw` and the placement height `z`. The
 browser treats a missing `z` (an older server) as 0.
+
+`live_mapping.telemetry_age_s` is how old the robot's mapping authority is when
+the server sends the message: the robot's own `authority_age_s` plus the time
+since the server received it. A parked robot resends an identical authority and
+the keep-alive repeats a silent robot's stored one, so only this age tells the
+browser which robot is current. A browser that gets no `telemetry_age_s` (an
+older server) uses `authority_age_s` from when the message arrived.
 
 ## Hardware boundary
 

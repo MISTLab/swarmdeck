@@ -20,7 +20,7 @@ const poll = new LiveReplicaPoll({
 });
 const telemetry = (robotId: string): LiveTelemetrySample => ({
   state: fleet.get(robotId),
-  seenAt: fleet.liveMappingSeenAt(robotId)
+  receivedAt: fleet.robotStateReceivedAt(robotId)
 });
 // Wakes the maps when a drawn robot's own telemetry goes stale, since nothing
 // else changes then: its robot_state simply stops arriving.
@@ -35,8 +35,7 @@ let previousIds: string[] = [];
 
 const ids = $derived.by(() => {
   void revision;
-  // Every robot_state, including a keep-alive with a new authority reading,
-  // can make a robot current or stale.
+  // Every robot_state, including a keep-alive, can make a robot current or stale.
   void fleet.revision;
   const selection = replicaTactical.selection;
   const entry = replicaCatalogue.catalogue?.components.find((entry) =>
