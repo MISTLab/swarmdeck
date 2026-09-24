@@ -53,32 +53,36 @@ def require_live_mission(session_id):
         raise HTTPException(409, "Component is not in the live mission")
 
 
+def registration_source(session_id, component_id, placements):
+    """The registration as the replica index's stream holds it (worker thread)."""
+    from .replica_index import index_for
+    from .replica_views import store
+
+    return index_for(store()).registration(session_id, component_id, placements)
+
+
 async def component(session_id, component_id):
+    """The component's registration, from the replica index's stream.
+
+    O(members) once the stream is current: no legacy view is materialised
+    for a live frame or a goal (design 2.6).
+    """
     from .replica_views import (
-        current_catalogue,
         deployment_component_id,
         deployment_placements,
-        deployment_view,
         is_deployment_component,
     )
 
     require_live_mission(session_id)
     try:
+        placements = None
         if is_deployment_component(component_id):
             if component_id != deployment_component_id(session_id):
                 raise KeyError("Replica component not found")
             placements = deployment_placements(session_id)
-            view = await asyncio.to_thread(
-                lambda: deployment_view(
-                    current_catalogue(session_id), session_id, placements
-                )
-            )
-            if view is None:
-                raise KeyError("Replica component not found")
-        else:
-            view = await asyncio.to_thread(
-                lambda: current_catalogue(session_id).view(session_id, component_id)
-            )
+        view = await asyncio.to_thread(
+            registration_source, session_id, component_id, placements
+        )
         if not isinstance(view.get("snapshot_id"), str) or not view["snapshot_id"]:
             raise ValueError("component view has no publication identity")
         if view.get("solution_order_known") is not True or "solution_order" not in view:

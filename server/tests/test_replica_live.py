@@ -75,6 +75,13 @@ def setup(monkeypatch):
 
     catalogue = Catalogue()
     monkeypatch.setattr(replica_views, "current_catalogue", lambda session: catalogue)
+    # These tests pin the fencing and caching around a registration; where it
+    # comes from (the replica index) is pinned in test_replica_index.py.
+    monkeypatch.setattr(
+        replica_live,
+        "registration_source",
+        lambda session, component, placements: catalogue.view(session, component),
+    )
     app = FastAPI()
     app.include_router(replica_views.router)
     with TestClient(app) as client:

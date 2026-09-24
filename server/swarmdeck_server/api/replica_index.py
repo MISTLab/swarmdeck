@@ -424,6 +424,44 @@ class ReplicaIndex:
                 )
             return StreamDelta(log.epoch, log.head, reset, slots, placements_out)
 
+    def registration(
+        self,
+        session_id: str,
+        component_id: str,
+        placements: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> dict:
+        """What the live overlay and goal dispatch fence against (design 2.6).
+
+        Read from the component's stream after a refresh, so no legacy view is
+        materialised: the frame, its solution orders, the publication
+        identity and, for the composite, each member's placement. Raises what
+        the stream raises (``KeyError`` for fewer than two members).
+        """
+        stream = self.refresh_stream(session_id, component_id, placements=placements)
+        with stream.lock:
+            log = stream.log
+            header = log.header
+            view = {
+                "component_id": component_id,
+                "snapshot_id": header["snapshot_id"],
+                "solution_order": header["solution_order"],
+                "solution_order_known": header["solution_order_known"],
+                "composite": header["composite"],
+                "selected": {"frame_id": header["frame_id"]},
+            }
+            if "solution_orders" in header:
+                view["solution_orders"] = header["solution_orders"]
+            if header["composite"]:
+                view["members"] = sorted(
+                    (
+                        dict(placement.value)
+                        for placement in log.placements.values()
+                        if placement.removed is None
+                    ),
+                    key=lambda member: member["robot_id"],
+                )
+        return view
+
     def stream_page(
         self,
         session_id: str,
