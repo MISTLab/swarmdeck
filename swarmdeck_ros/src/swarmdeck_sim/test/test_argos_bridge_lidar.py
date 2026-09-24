@@ -244,6 +244,8 @@ def test_proximity_uses_canonical_mount_and_bounded_ground_filter(
         "prox_min_height": min(physical.max_step_height, bridge.PROX_GROUND_FILTER_CAP)
         + bridge.PROX_HEIGHT_EPSILON,
         "prox_range_max": physical.prox_range_max,
+        "cliff_min_drop": physical.max_step_height,
+        "cliff_max_slope": math.radians(bridge.CLIFF_MAX_SLOPE_DEG),
     }
 
     points = np.zeros(2, dtype=bridge.LIDAR_DTYPE)

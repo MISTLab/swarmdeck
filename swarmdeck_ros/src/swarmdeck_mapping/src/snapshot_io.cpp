@@ -482,10 +482,15 @@ SubmapInput loadRawSubmap(
 std::vector<SubmapInput> loadGeometry(
     const ParsedComponentSnapshot& snapshot, const std::filesystem::path& chunks_dir,
     const std::size_t max_points,
-    const NativeGeometrySnapshot* prior)
+    const NativeGeometrySnapshot* prior, double* resolution_m)
 {
   if (max_points == 0) throw std::invalid_argument("geometry point budget is zero");
-  constexpr double resolution = 0.05;
+  double resolution = resolution_m ? *resolution_m : kMinMetricResolution;
+  if (prior) resolution = std::max(resolution, prior->compaction_resolution_m);
+  bool valid_resolution = false;
+  for (double step = kMinMetricResolution; step <= kMaxMetricResolution; step *= 2)
+    if (resolution == step) valid_resolution = true;
+  if (!valid_resolution) throw std::invalid_argument("invalid metric resolution");
   std::vector<SubmapInput> result;
   result.reserve(snapshot.submaps.size());
   std::unordered_map<std::string, const NativeKeyframeSnapshot*> old;
@@ -493,6 +498,36 @@ std::vector<SubmapInput> loadGeometry(
     for (const auto& frame : prior->keyframes) old.emplace(frame.external_id, &frame);
   std::unordered_map<CompactVoxel, CompactPoint, CompactVoxelHash> cells;
   cells.reserve(std::min(max_points, snapshot.declared_point_count));
+  const auto voxelFor = [&](const PointXYZ& point) {
+    return CompactVoxel{compactCoordinate(point.x, resolution),
+                        compactCoordinate(point.y, resolution),
+                        compactCoordinate(point.z, resolution)};
+  };
+  const auto precedes = [&](const CompactPoint& a, const CompactPoint& b) {
+    return std::tie(a.component.z, a.component.x, a.component.y,
+                    result[a.submap].external_id) <
+           std::tie(b.component.z, b.component.x, b.component.y,
+                    result[b.submap].external_id);
+  };
+  const auto coarsen = [&]() {
+    if (resolution >= kMaxMetricResolution)
+      throw std::length_error("metric voxel budget exceeded at maximum resolution");
+    resolution *= 2;
+    decltype(cells) coarse;
+    coarse.reserve(cells.size());
+    // Transfer nodes, rather than duplicate their point storage. Peak nodes
+    // remain max_points; only the bucket arrays coexist during coarsening.
+    while (!cells.empty())
+    {
+      auto node = cells.extract(cells.begin());
+      node.key() = voxelFor(node.mapped().component);
+      auto inserted = coarse.insert(std::move(node));
+      if (!inserted.inserted &&
+          precedes(inserted.node.mapped(), inserted.position->second))
+        inserted.position->second = inserted.node.mapped();
+    }
+    cells.swap(coarse);
+  };
   for (const auto& source : snapshot.submaps)
   {
     const auto index = result.size();
@@ -503,20 +538,19 @@ std::vector<SubmapInput> loadGeometry(
       result.back().chunk_fingerprints.push_back(chunk.fingerprint());
     const auto admit = [&](const PointXYZ& point) {
       const auto component = transformPoint(source.T_component_submap, point);
-      const CompactVoxel voxel{compactCoordinate(component.x, resolution),
-                               compactCoordinate(component.y, resolution),
-                               compactCoordinate(component.z, resolution)};
-      const auto found = cells.find(voxel);
-      if (found == cells.end())
+      auto voxel = voxelFor(component);
+      auto found = cells.find(voxel);
+      while (found == cells.end() && cells.size() >= max_points)
       {
-        if (cells.size() >= max_points)
-          throw std::length_error("metric voxel budget exceeded");
-        cells.emplace(voxel, CompactPoint{index, point, component});
+        coarsen();
+        voxel = voxelFor(component);
+        found = cells.find(voxel);
       }
-      else if (std::tie(component.z, component.x, component.y, source.external_id) <
-               std::tie(found->second.component.z, found->second.component.x,
-                        found->second.component.y, result[found->second.submap].external_id))
-        found->second = {index, point, component};
+      const CompactPoint candidate{index, point, component};
+      if (found == cells.end())
+        cells.emplace(voxel, candidate);
+      else if (precedes(candidate, found->second))
+        found->second = candidate;
     };
     const auto previous = old.find(source.external_id);
     if (previous != old.end())
@@ -542,6 +576,7 @@ std::vector<SubmapInput> loadGeometry(
               [](const PointXYZ& a, const PointXYZ& b) {
                 return std::tie(a.x, a.y, a.z) < std::tie(b.x, b.y, b.z);
               });
+  if (resolution_m) *resolution_m = resolution;
   return result;
 }
 std::vector<PoseUpdate> poseUpdates(const ParsedComponentSnapshot& snapshot)

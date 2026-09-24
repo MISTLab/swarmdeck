@@ -90,6 +90,9 @@ DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024 * 1024
 # original qualified rays feed retained planner evidence. MGG bounds materialized
 # samples through map.mola.max_voxels and verifies raw source counts separately.
 DEFAULT_MAX_POINTS_PER_MAP = 2_000_000
+# Native metric-only coarsening: 5 cm doubled at most six times. Planner
+# evidence retains its independent 20 cm grid and original measured rays.
+METRIC_RESOLUTIONS_M = tuple(0.05 * 2**step for step in range(7))
 # A replacement holds old and new metric geometry and planner evidence at once.
 DEFAULT_MAX_RESIDENT_POINTS = 4 * DEFAULT_MAX_POINTS_PER_MAP
 DEFAULT_MAX_MAPS = 256
@@ -417,7 +420,21 @@ class MolaWorker:
             path = mola_root / relative
             if path.resolve().parent != components_root.resolve():
                 continue
-            valid[component_id] = dict(item)
+            artifact = dict(item)
+            if "metric_resolution_m" in artifact:
+                resolution = artifact["metric_resolution_m"]
+                if (
+                    isinstance(resolution, bool)
+                    or not isinstance(resolution, (int, float))
+                    or resolution not in METRIC_RESOLUTIONS_M
+                ):
+                    artifact.pop("metric_resolution_m")
+                    print(
+                        f"swarmdeck-mola-worker: {index_path}: warning: ignoring "
+                        f"invalid metric_resolution_m for {component_id}",
+                        flush=True,
+                    )
+            valid[component_id] = artifact
         return valid
 
     def _artifact_matches(self, mola_root: Path, item: dict[str, object]) -> bool:
@@ -470,6 +487,9 @@ class MolaWorker:
             _strict_nonnegative_int(response.get(name), f"native response {name}")
         if any(response.get(name) != value for name, value in expected.items()):
             raise WorkerError("native runtime response does not match the request")
+        resolution = response.get("metric_resolution_m", 0.05)
+        if isinstance(resolution, bool) or resolution not in METRIC_RESOLUTIONS_M:
+            raise WorkerError("native metric_resolution_m is invalid")
         result = response.get("result")
         allowed = {
             "replace": {"replaced", "duplicate"},
@@ -537,6 +557,7 @@ class MolaWorker:
         planner_output_path: Path | None,
         snapshot_id: str,
         manifest: dict[str, object],
+        metric_resolution_m: float | None = None,
     ) -> dict[str, object]:
         runtime = self._runtime_for(peer_root)
         request = {
@@ -549,6 +570,8 @@ class MolaWorker:
         }
         if planner_output_path is not None:
             request["planner_output_path"] = str(planner_output_path)
+        if metric_resolution_m is not None:
+            request["metric_resolution_m"] = metric_resolution_m
         try:
             response = runtime.apply(request)
         except NativeRequestError as exc:
@@ -573,6 +596,11 @@ class MolaWorker:
                 source_sha=input_sha,
                 manifest=manifest,
             )
+            if (
+                metric_resolution_m is not None
+                and response.get("metric_resolution_m", 0.05) < metric_resolution_m
+            ):
+                raise WorkerError("native metric resolution regressed")
         except WorkerError:
             self._invalidate_runtime(peer_root)
             raise
@@ -729,6 +757,9 @@ class MolaWorker:
                     planner_output_path=planner_path,
                     snapshot_id=snapshot_id,
                     manifest=manifest,
+                    metric_resolution_m=(
+                        prior.get("metric_resolution_m", 0.05) if prior else None
+                    ),
                 )
                 # `_validate_runtime_response` already checked
                 # `output_size_bytes` and `output_sha256` are well-formed;
@@ -755,6 +786,9 @@ class MolaWorker:
                         "geometry_revision": manifest["geometry_revision"],
                         "manifest_sha256": manifest_sha,
                         "geometry_fingerprint": geometry_fingerprint,
+                        "metric_resolution_m": response.get(
+                            "metric_resolution_m", 0.05
+                        ),
                         "path": f"components/{filename}",
                         "size_bytes": size,
                         "sha256": digest,

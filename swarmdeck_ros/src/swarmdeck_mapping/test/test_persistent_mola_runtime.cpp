@@ -282,6 +282,127 @@ int main()
     swarmdeck_mapping::PersistentMolaRuntime runtime;
 
     const auto source0 = writeSnapshot(root / "snapshot0.json", chunk0, 0, 0, 'a');
+    // Four distinct 5 cm metric voxels, but one 20 cm planner voxel. The
+    // metric budget must coarsen, not freeze the independent planner product.
+    auto compact_manifest = manifestFrom(root / "snapshot0.json");
+    const auto frame_template = compact_manifest["submaps"][0];
+    compact_manifest["submaps"] = json::array();
+    json members = json::array();
+    for (int i = 0; i < 4; ++i)
+    {
+      auto frame = frame_template;
+      frame["submap_id"]["seq"] = i;
+      frame["keyframes"] = json::array({"robot/session/keyframe/" + std::to_string(i)});
+      frame["T_component_submap"] = pose(0.01 + i * 0.05);
+      compact_manifest["submaps"].push_back(frame);
+      members.push_back(json::array({"robot/session/submap/" + std::to_string(i),
+                                    0, json::array({chunk0})}));
+    }
+    compact_manifest["geometry_revision"] = sha256(members.dump());
+    const auto compact_sha = writePeerSnapshot(
+        root / "compact.json", {compact_manifest}, 100);
+    swarmdeck_mapping::RuntimeLimits compact_limits;
+    compact_limits.max_points_per_map = 2;
+    swarmdeck_mapping::PersistentMolaRuntime compact_runtime(compact_limits);
+    const auto compact = compact_runtime.apply(
+        {"compact", "peer/compact", swarmdeck_mapping::ApplyMode::Replace,
+         root / "compact.json", compact_sha, root / "chunks",
+         root / "compact.metricmap", {}, root / "compact.sdpg"});
+    require(compact.point_count == 2 && compact.snapshot.compaction_resolution_m == 0.1,
+            "metric cells above the budget did not coarsen");
+    require(compact.planner_output_size_bytes > 0,
+            "coarsened metric map did not publish its planner product");
+    swarmdeck_mapping::PersistentMolaRuntime full_runtime;
+    const auto full = full_runtime.apply(
+        {"full", "peer/full", swarmdeck_mapping::ApplyMode::Replace,
+         root / "compact.json", compact_sha, root / "chunks",
+         root / "full.metricmap", {}, root / "full.sdpg"});
+    require(full.point_count == 4 &&
+                full.planner_output_sha256 == compact.planner_output_sha256,
+            "metric coarsening changed the full-resolution planner evidence");
+    compact_manifest["graph_revision"]["revision"] = 1;
+    // A pose-only correction reloads raw geometry, but must not refine again.
+    for (auto& frame : compact_manifest["submaps"])
+    {
+      frame["T_component_submap"] = pose(0.01);
+      frame["pose_revision"] = compact_manifest["graph_revision"];
+    }
+    const auto corrected_sha = writePeerSnapshot(
+        root / "compact-corrected.json", {compact_manifest}, 101);
+    const auto compact_corrected = compact_runtime.apply(
+        {"corrected", "peer/compact", swarmdeck_mapping::ApplyMode::PoseOnly,
+         root / "compact-corrected.json", corrected_sha, root / "chunks",
+         root / "corrected.metricmap", {}, root / "corrected.sdpg"});
+    require(compact_corrected.snapshot.compaction_resolution_m == 0.1,
+            "metric resolution oscillated after a correction");
+    swarmdeck_mapping::PersistentMolaRuntime restarted_runtime;
+    const auto restarted = restarted_runtime.apply(
+        {"restart", "peer/compact", swarmdeck_mapping::ApplyMode::Replace,
+         root / "compact-corrected.json", corrected_sha, root / "chunks",
+         root / "restarted.metricmap", {}, root / "restarted.sdpg", 0.1});
+    require(restarted.snapshot.compaction_resolution_m == 0.1,
+            "metric resolution was lost on runtime restart");
+    const auto duplicate_compact = restarted_runtime.apply(
+        {"duplicate", "peer/compact", swarmdeck_mapping::ApplyMode::Replace,
+         root / "compact-corrected.json", corrected_sha, root / "chunks",
+         root / "duplicate-compact.metricmap", {}, root / "duplicate-compact.sdpg", 1.6});
+    require(duplicate_compact.snapshot.compaction_resolution_m == 0.1,
+            "restart hint relabeled a resident duplicate at another resolution");
+    for (int i = 4; i < 6; ++i)
+    {
+      auto frame = frame_template;
+      frame["submap_id"]["seq"] = i;
+      frame["keyframes"] = json::array({"robot/session/keyframe/" + std::to_string(i)});
+      frame["T_component_submap"] = pose(0.11 + (i - 4) * 0.1);
+      compact_manifest["submaps"].push_back(frame);
+      members.push_back(json::array({"robot/session/submap/" + std::to_string(i),
+                                    0, json::array({chunk0})}));
+    }
+    compact_manifest["geometry_revision"] = sha256(members.dump());
+    compact_manifest["graph_revision"]["revision"] = 2;
+    for (auto& frame : compact_manifest["submaps"])
+      frame["pose_revision"] = compact_manifest["graph_revision"];
+    const auto compact_append_sha = writePeerSnapshot(root / "compact-append.json", {compact_manifest}, 102);
+    const auto compact_appended = compact_runtime.apply(
+        {"append", "peer/compact", swarmdeck_mapping::ApplyMode::Replace,
+         root / "compact-append.json", compact_append_sha, root / "chunks",
+         root / "compact-append.metricmap", {}, root / "compact-append.sdpg"});
+    require(compact_appended.snapshot.compaction_resolution_m == 0.2 && compact_appended.point_count == 2,
+            "append-only reuse did not coarsen again at the budget");
+    // A subsequent planner-cap refusal must not change even the metric
+    // resolution of the last successfully committed native snapshot.
+    compact_manifest["graph_revision"]["revision"] = 3;
+    for (auto& frame : compact_manifest["submaps"])
+      frame["pose_revision"] = compact_manifest["graph_revision"];
+    compact_manifest["submaps"][5]["T_component_submap"] = pose(1.0);
+    compact_manifest["submaps"][4]["T_component_submap"] = pose(0.3);
+    const auto refused_sha = writePeerSnapshot(root / "refused.json", {compact_manifest}, 103);
+    bool planner_refused = false;
+    try
+    {
+      compact_runtime.apply(
+          {"refused", "peer/compact", swarmdeck_mapping::ApplyMode::Replace,
+           root / "refused.json", refused_sha, root / "chunks",
+           root / "refused.metricmap", {}, root / "refused.sdpg"});
+    }
+    catch (const swarmdeck_mapping::RuntimeError& error)
+    {
+      planner_refused = std::string(error.what()).find("planner materialized") != std::string::npos;
+    }
+    require(planner_refused &&
+                compact_runtime.currentSnapshot("peer/compact")->compaction_resolution_m == 0.2 &&
+                !std::filesystem::exists(root / "refused.metricmap"),
+            "failed planner build changed the published metric product");
+    auto sparse = swarmdeck_mapping::parseComponentSnapshot(
+        root / "compact.json", compact_sha);
+    for (std::size_t i = 0; i < sparse.submaps.size(); ++i)
+      sparse.submaps[i].T_component_submap[3] = 100.0 * i;
+    bool bounded_coarsening = false;
+    try { (void)swarmdeck_mapping::loadGeometry(sparse, root / "chunks", 2); }
+    catch (const std::length_error& e)
+    { bounded_coarsening = std::string(e.what()).find("maximum resolution") != std::string::npos; }
+    require(bounded_coarsening, "metric coarsening did not stop at its resolution bound");
+
     (void)writeSnapshot(root / "partial-evidence.json", chunk1, 0, 0, '8');
     json partial_evidence;
     std::ifstream(root / "partial-evidence.json") >> partial_evidence;

@@ -1,0 +1,219 @@
+{
+ "expected_client_state": {
+  "cursor": "O1.1",
+  "epoch": "O1",
+  "placements": {
+   "0": {
+    "T_world_component": [
+     [
+      1.0,
+      0.0,
+      0.0,
+      0.0
+     ],
+     [
+      0.0,
+      1.0,
+      0.0,
+      0.0
+     ],
+     [
+      0.0,
+      0.0,
+      1.0,
+      0.0
+     ],
+     [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    ],
+    "robot_id": "robot_1",
+    "run_id": "4567e185-fc17-53d7-be64-b80ef8805f27"
+   }
+  },
+  "slots": {
+   "0": {
+    "T_component_submap_f32": [
+     1.0,
+     0.0,
+     0.0,
+     0.0,
+     0.0,
+     1.0,
+     0.0,
+     0.0,
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    "chunks": [
+     "5555555555555555555555555555555555555555555555555555555555555555"
+    ],
+    "geometry_revision": 1,
+    "placement": 0,
+    "submap_id": "robot_1/4567e185-fc17-53d7-be64-b80ef8805f27/submap/0"
+   }
+  }
+ },
+ "note": "robot_1's owner scope of robot_0's component: only robot_1's own submaps, on one placement naming robot_1 and its run, before robot_1 has accepted a solution.",
+ "request": {
+  "headers": {},
+  "method": "GET",
+  "path": "/api/autonomy/replicas/components/stream/7a1c2e3d-4b5f-4a6b-8c7d-9e0f1a2b3c4d",
+  "query": {
+   "component_id": "component:042148c143b699cb9cc57443",
+   "max_records": 8,
+   "robot_id": "robot_1"
+  }
+ },
+ "response": {
+  "body": {
+   "complete": true,
+   "component_id": "component:042148c143b699cb9cc57443",
+   "cursor": "O1.1",
+   "epoch": "O1",
+   "head": 1,
+   "header": {
+    "composite": false,
+    "frame_id": "component_042148c143b699cb9cc57443",
+    "frame_revision": "component_042148c143b699cb9cc57443|4567e185-fc17-53d7-be64-b80ef8805f27|0",
+    "snapshot_id": "3333333333333333333333333333333333333333333333333333333333333333",
+    "solution_order": null,
+    "solution_order_known": true,
+    "solution_orders": {
+     "robot_1": null
+    },
+    "sources": [
+     {
+      "revision": 1,
+      "robot_id": "robot_1",
+      "session_id": "7a1c2e3d-4b5f-4a6b-8c7d-9e0f1a2b3c4d",
+      "snapshot_id": "4343434343434343434343434343434343434343434343434343434343434343"
+     }
+    ]
+   },
+   "kind": "replica_stream_page",
+   "placements": [
+    {
+     "T_world_component": [
+      [
+       1.0,
+       0.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       1.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       1.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ],
+     "T_world_navigation": [
+      [
+       1.0,
+       0.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       1.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       1.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0,
+       1.0
+      ]
+     ],
+     "component_id": "component:042148c143b699cb9cc57443",
+     "index": 0,
+     "robot_id": "robot_1",
+     "run_id": "4567e185-fc17-53d7-be64-b80ef8805f27",
+     "solution_order": null
+    }
+   ],
+   "removed": [],
+   "removed_placements": [],
+   "reset": true,
+   "robot_id": "robot_1",
+   "session_id": "7a1c2e3d-4b5f-4a6b-8c7d-9e0f1a2b3c4d",
+   "submaps": [
+    {
+     "bounds": [
+      [
+       0.0,
+       0.0,
+       0.0
+      ],
+      [
+       1.0,
+       1.0,
+       0.5
+      ]
+     ],
+     "chunks": [
+      {
+       "bounds": [
+        [
+         0.0,
+         0.0,
+         0.0
+        ],
+        [
+         1.0,
+         1.0,
+         0.5
+        ]
+       ],
+       "encoding": "application/vnd.swarmdeck.xyzrgba-f32-u8.v1",
+       "point_count": 4,
+       "sha256": "5555555555555555555555555555555555555555555555555555555555555555",
+       "size_bytes": 80
+      }
+     ],
+     "geometry_revision": 1,
+     "observed_at_ns": 300,
+     "owner": "robot_1",
+     "placement": 0,
+     "resolution_m": 0.2,
+     "slot": 0,
+     "submap_id": "robot_1/4567e185-fc17-53d7-be64-b80ef8805f27/submap/0"
+    }
+   ],
+   "transforms": "AAAAAAAAgD8AAAAAAAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAAAAAAIA/AAAAAA==",
+   "version": 1
+  },
+  "headers": {
+   "Cache-Control": "no-cache",
+   "ETag": "\"O1.1\""
+  },
+  "status": 200
+ },
+ "step": "15-owner-scope-bootstrap"
+}

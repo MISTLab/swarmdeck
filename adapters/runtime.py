@@ -22,6 +22,7 @@ from typing import Any
 import numpy as np
 
 from adapters.network_quality import read_link_quality
+from adapters.tilt_guard import roll_pitch_of
 
 _LOG = logging.getLogger(__name__)
 
@@ -46,6 +47,15 @@ TRANSPORT_DEFAULTS: dict[str, Any] = {
     # A timeout of 0 disables it.
     "route_progress_timeout_s": 30.0,
     "route_progress_min_m": 0.5,
+    # Attitude guard (adapters/tilt_guard.py): fail the active controller goal
+    # when the chassis tilts past tilt_limit_deg (terminal for exploration),
+    # or tilts up by tilt_rise_deg within tilt_rise_window_s while moving less
+    # than tilt_rise_min_progress_m (a no-progress failure, so it replans).
+    # Per platform in the robot's config. A limit of 0 disables it.
+    "tilt_limit_deg": 25.0,
+    "tilt_rise_deg": 10.0,
+    "tilt_rise_window_s": 3.0,
+    "tilt_rise_min_progress_m": 0.1,
     "rates": {
         "state_hz": 5.0,
         "camera_period_s": 0.2,
@@ -210,6 +220,13 @@ def goal_lock_if_free(bridge):
         lock.release()
 
 
+def _roll_pitch(q) -> tuple[float, float] | None:
+    try:
+        return roll_pitch_of(q)
+    except (TypeError, ValueError):
+        return None
+
+
 def yaw_of(q) -> float:
     """Return planar yaw from a ROS quaternion-like object."""
     return math.atan2(
@@ -315,6 +332,8 @@ class AdapterSensorMixin:
             "z": p.position.z,
             "yaw": yaw_of(p.orientation),
         }
+        # Kept beside the reported pose, for the tilt guard's ROS 1 fallback.
+        self._odom_roll_pitch = _roll_pitch(p.orientation)
 
     @staticmethod
     def _battery_fraction(value: Any, *, whole_percent: bool = False) -> float | None:
@@ -481,7 +500,25 @@ class AdapterLinkMixin:
         self.apply_pending_drive()
         self.drive_watchdog()
         self.link_watchdog()
+        self.tilt_guard_watchdog()
         self.route_progress_watchdog()
+
+    def tilt_guard_watchdog(self) -> None:
+        """Fail the active controller goal when the chassis tips."""
+        if not callable(getattr(self, "_fail_route_progress", None)):
+            return  # This bridge has no controller goal to fail.
+        if not callable(getattr(self, "_attitude_sample", None)):
+            return
+        from adapters.tilt_guard import tilt_guard_tick
+
+        try:
+            # Never wait for the lock here: this is the ROS thread.
+            with goal_lock_if_free(self) as held:
+                if held:
+                    tilt_guard_tick(self)
+        except Exception as exc:
+            # Like the route watchdog, never take the deadman timer down.
+            self._log_warning(f"[{self.id}] tilt guard failed: {exc}")
 
     def route_progress_watchdog(self) -> None:
         """Cancel a FollowPath goal whose progress along the route stalled."""

@@ -54,7 +54,7 @@ diff --git a/cslam/cslam/lidar_handler_node.py b/cslam/cslam/lidar_handler_node.
 +                                 translation_sigma_per_m=0.10,
 +                                 rotation_floor_rad=0.05,
 +                                 rotation_sigma_per_m=0.005,
-+                                 max_rotation_error_rad=2.35619449019):
++                                 max_rotation_error_rad=0.5):
 +    """Reject scan matches that contradict local odometry too strongly.
 +
 +    ``transform`` is the BetweenFactor measurement, namely pose 0 to pose 1.
@@ -144,7 +144,7 @@ diff --git a/cslam/cslam/lidar_handler_node.py b/cslam/cslam/lidar_handler_node.
 +                        ('frontend.registration_odom_translation_sigma_per_m', 0.10),
 +                        ('frontend.registration_odom_rotation_floor_rad', 0.05),
 +                        ('frontend.registration_odom_rotation_sigma_per_m', 0.005),
-+                        ('frontend.registration_odom_max_rotation_error_rad', 2.35619449019),
++                        ('frontend.registration_odom_max_rotation_error_rad', 0.5),
                          ('frontend.keyframe_generation_ratio_distance', 0.5),
 @@ -246,2 +343,10 @@ class LidarHandler: 
          'frontend.registration_min_overlap').value

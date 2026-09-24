@@ -1,4 +1,4 @@
-<!-- Normative copy of section 1 of the map-streaming design (contract C0, revision 2). Do not edit without updating both server and UI. -->
+<!-- Normative copy of section 1 of the map-streaming design (contract C0, revision 3). Do not edit without updating both server and UI. -->
 
 ## 1. Protocol
 
@@ -57,13 +57,16 @@ This is the normative shape. The exact bytes are in `fixtures/*.json`.
     "composite": true,
     "solution_order": null,           // same meaning as the view's field
     "solution_order_known": true,
-    "solution_orders": {"robot_0": [5, 0]},   // non-composite components only
+    "solution_orders": {"robot_0": [5, 0]},   // non-composite streams only: {robot: [clock, id] | null}
     "snapshot_id": "<64 hex>",        // publication identity, for labels and tracing
     "sources": [{"robot_id", "session_id", "revision", "snapshot_id"}]
   },
   "placements": [{               // upserted by index; indices are never reused in an epoch
-    "index": 0, "robot_id": "robot_0", "run_id": "…", "component_id": "component:…",
-    "solution_order": [5, 0], "T_world_component": [[4x4]], "T_world_navigation": [[4x4]]
+    "index": 0, "robot_id": "robot_0",       // string | null (a component group)
+    "run_id": "…",                           // string | null (a component group)
+    "component_id": "component:…",
+    "solution_order": [5, 0],                // [clock, optimizer id] | null (no accepted solution)
+    "T_world_component": [[4x4]], "T_world_navigation": [[4x4]]
   }],
   "removed_placements": [1],     // drops the placement AND every slot on it
   "removed": [0],                // slots removed one by one (tombstone, relay withdrawn)
@@ -84,7 +87,11 @@ This is the normative shape. The exact bytes are in `fixtures/*.json`.
 
 **Placements**
 - A deployment composite has one placement per member robot run, with the same values as today's `members` records.
-- A real (verified-merge) component, or an owner scope, has a single placement, index 0, with an identity `T_world_component`. The placement's `robot_id` is the owner for an owner scope and `null` otherwise.
+- A real (verified-merge) component, or an owner scope, has a single placement, index 0, with an identity `T_world_component` and `T_world_navigation`.
+  - A component group (no `robot_id` in the request): the placement's `robot_id` and `run_id` are `null`, and its `solution_order` is the group's (`[clock, id]`, or `null` before an accepted solution).
+  - An owner scope (`robot_id=` in the request): the placement's `robot_id` is the owner, its `run_id` the owner's run, and its `solution_order` the owner's own (`[clock, id]` or `null`).
+- The header of a non-composite stream has `composite: false`, `solution_order` (`[clock, id]` or `null`), `solution_order_known`, and `solution_orders` (`{robot: [clock, id] | null}`, the publishers' own orders). `frame_revision` is an opaque string. A group's frame changes with its optimizer id (or when the pre-optimizer sentinel becomes known); an owner scope's with the owner's run or graph epoch (§1.7).
+- A submap record's `owner` is always the submap's owner robot (the first segment of its id), also on a group placement whose `robot_id` is `null`.
 - The client draws slot `s` with `T_world_component[placement(s)] · T_component_submap(s)`, composed in float64.
 
 **Size**

@@ -383,3 +383,56 @@ def test_consistency_gate_rejects_degenerate_quaternions():
     invalid = _fake_odom(0.0, 0.0, 0.0, quaternion_scale=0.0)
     valid = _fake_odom(1.0, 0.0, 0.0)
     assert not consistent(invalid, valid, _fake_transform(1.0, 0.0, 0.0))
+
+
+@pytest.fixture(params=["patch_defaults", "deployment"])
+def consistency_gate(request):
+    consistent = _consistency_function()
+    if request.param == "patch_defaults":
+        return consistent
+    import functools
+    import yaml
+
+    config = yaml.safe_load(
+        (REPO / "swarmdeck_ros/src/swarmdeck_cslam/config/cslam_lidar.yaml").read_text()
+    )
+    frontend = config["/**"]["ros__parameters"]["frontend"]
+    bounds = {
+        name.removeprefix("registration_odom_"): value
+        for name, value in frontend.items()
+        if name.startswith("registration_odom_")
+    }
+    bounds["max_sigma"] = bounds.pop("consistency_max_sigma")
+    return functools.partial(consistent, **bounds)
+
+
+def test_subt_90_degree_junction_alias_is_rejected(consistency_gate):
+    # Captured 615 -> 229, mission e7db7c4a; the old cap admits this alias.
+    raw0 = _fake_odom(40.1723, -19.1818, np.radians(179.12))
+    raw1 = _fake_odom(38.3737, -24.6380, np.radians(60.22))
+    registration = _fake_transform(0.185, -0.093, np.radians(-28.93))
+    assert not consistency_gate(raw0, raw1, registration, path_length_m=114.2)
+
+
+def test_subt_corridor_translation_alias_remains_admitted(consistency_gate):
+    # 1548 -> 1359: reproduce the captured residual (12.7 m, 0.1 degree)
+    # and path, in an arbitrary body frame. The rotation-only change cannot
+    # reject it; changing the per-metre translation sigma is NOT approved.
+    raw0 = _fake_odom(0.0, 0.0, 0.0)
+    raw1 = _fake_odom(13.36, 0.0, np.radians(174.8))
+    registration = _fake_transform(0.66, 0.0, np.radians(174.9))
+    assert consistency_gate(raw0, raw1, registration, path_length_m=83.8)
+    assert not consistency_gate(
+        raw0, raw1, registration, path_length_m=83.8, translation_sigma_per_m=0.02
+    )
+
+
+def test_subt_true_revisit_is_still_admitted(consistency_gate):
+    # 437 -> 417: captured residual 0.02 m and 1 degree. Even the minimum
+    # path envelope must admit it; absolute poses are immaterial here.
+    assert consistency_gate(
+        _fake_odom(0.0, 0.0, 0.0),
+        _fake_odom(0.0, 0.0, 0.0),
+        _fake_transform(0.02, 0.0, np.radians(1.0)),
+        path_length_m=0.0,
+    )

@@ -270,6 +270,32 @@ absolute odometry altitude: descending below the start elevation no longer
 discards valid obstacle returns. These projections do not invent ground in
 the lidar's blind region; the planner still requires measured terrain support.
 
+`<ns>/nav_proximity_scan` also carries drop-offs. A return deeper below the
+support plane than `max(max_step_height, r * tan(max_slope))`, with `r` its
+horizontal distance from `base_link`, becomes an obstacle at the range where
+its ray crosses that plane, so the costmap shows the edge rather than
+nothing (robot_2 drove off a 5 m ledge in the SubT finals world without
+it). `max_slope` is `fleet.cliff_max_slope_deg` in the session config,
+default 18 degrees, which keeps the 16-18 degree SubT down-ramps drivable.
+Scans without such a return are projected exactly as before.
+
+Two limits follow from the geometry. Only a ray steeper than `max_slope` can
+ever qualify, and the `os1_32` profile's steepest ring is 22.5 degrees, so
+with 18 degrees only drops deeper than about 1.5 m (Scout Mini), 2.4 m
+(Bunker) or 3.3 m (Spot) are detectable; a 5 m ledge is detected on all
+three. And MGG plans descents up to its own `max_inclination` (30 degrees),
+while the costmap treats ground falling away more steeply than 18 degrees as
+a cliff edge, so Nav2 can now block a route down a 20-30 degree slope.
+
+The adapter's tilt guard (`adapters/tilt_guard.py`) fails a route whose robot
+tilts past 25 degrees, or tilts up 10 degrees within 3 s without moving
+0.1 m. In simulation the limit is set per platform by `fleet.tilt_limit_deg`
+in the session config: one number for every platform, or a mapping such as
+`{spot: 20}`; a platform left out keeps 25 degrees. A mapping key that is
+not a simulated platform (`bunker`, `scout_mini`, `spot`), or a limit that
+is not a finite number of degrees in [0, 90], stops the adapter at startup
+with an error naming it; 0 disables the guard.
+
 ## Developing against it
 
 `make up-argos-dev` is the configuration to work against. Measured on a 20-core

@@ -585,3 +585,66 @@ def test_stop_and_cancel_drop_a_latched_drive(mod, command):
 
     assert bridge._pending_drive is None
     bridge.pub_cmd.publish.assert_not_called()
+
+
+# ------------------------------------------- the real __init__ (regression)
+#
+# 0c18a5e removed the actionlib client from HardwareBridge.__init__ while
+# capabilities(), navigate_to() and cancel_goal() still read `nav_client`, so
+# a real ROS 1 bridge raised AttributeError. The helpers above build bridges
+# with __new__ and set `nav_client` themselves, which hid it.
+
+
+def _constructed(mod, cfg_override):
+    cfg = mod.deep_merge(mod.DEFAULTS, cfg_override)
+    return mod.HardwareBridge("r0", cfg, "http://backend")
+
+
+def test_real_init_creates_the_move_base_client(mod):
+    mod.actionlib.SimpleActionClient.reset_mock()
+    bridge = _constructed(mod, {"actions": {"navigate_to_pose": "move_base"}})
+    assert bridge.nav_client is mod.actionlib.SimpleActionClient.return_value
+    mod.actionlib.SimpleActionClient.assert_called_once_with(
+        "move_base", mod.MoveBaseAction
+    )
+    assert "navigate" in bridge.capabilities()
+    assert "navigate" in bridge.hello()["capabilities"]
+    bridge.navigate_to({"x": 1.0, "y": 2.0})
+    bridge.nav_client.send_goal.assert_called_once()
+    assert bridge.nav_status == "active"
+    bridge.cancel_goal()
+    bridge.nav_client.cancel_goal.assert_called_once()
+    assert bridge.nav_status == "cancelled"
+
+
+def test_real_init_topic_goal_takes_priority_over_move_base(mod):
+    bridge = _constructed(
+        mod,
+        {
+            "topics": {"nav_goal": "move_base_simple/goal"},
+            "actions": {"navigate_to_pose": "move_base"},
+        },
+    )
+    assert bridge.nav_client is None
+    assert "navigate" in bridge.capabilities()
+    bridge.navigate_to({"x": 1.0, "y": 2.0})
+    bridge.pub_nav_goal.publish.assert_called_once()
+    bridge.cancel_goal()
+    assert bridge.nav_status == "cancelled"
+
+
+def test_real_init_without_a_navigation_stack_offers_no_navigate(mod, monkeypatch):
+    bridge = _constructed(mod, {})
+    assert bridge.nav_client is None
+    assert "navigate" not in bridge.capabilities()
+    bridge.navigate_to({"x": 1.0, "y": 2.0})
+    bridge.cancel_goal()
+    bridge._watchdogs()
+    bridge.session_state_tick()
+    assert bridge.state()["nav_status"] == "cancelled"
+
+    # move_base configured on a robot without actionlib installed.
+    monkeypatch.setattr(mod, "actionlib", None)
+    bridge = _constructed(mod, {"actions": {"navigate_to_pose": "move_base"}})
+    assert bridge.nav_client is None
+    assert "navigate" not in bridge.capabilities()
