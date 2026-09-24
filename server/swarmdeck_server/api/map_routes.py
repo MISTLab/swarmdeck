@@ -456,6 +456,19 @@ def _png_for_optimized_map(
     return encoded
 
 
+def prepare_optimized_png(scope: str) -> None:
+    """Encode a just-published raster's PNG now, off the event loop.
+
+    The raster refresher calls this in its thread after publishing, so the
+    2D map's request finds the bytes cached instead of encoding them.
+    """
+    with _optimized_lock:
+        entry = _optimized.get(scope)
+        publication = _optimized_publication.get(scope, 0)
+    if entry is not None:
+        _png_for_optimized_map(scope, publication, entry[0], entry[1])
+
+
 async def get_optimized_map(scope: str, if_none_match: str | None = None) -> Response:
     with _optimized_lock:
         entry = _optimized.get(scope)

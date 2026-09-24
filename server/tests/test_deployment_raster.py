@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from copy import deepcopy
 import asyncio
+import hashlib
 import json
 import logging
 import math
@@ -542,101 +542,19 @@ def test_reset_during_rasterization_cannot_publish_the_retired_source(
 ):
     session = setup["session"]
     refresher = deployment_raster.DeploymentRasterRefresher()
-    rasterize = refresher._incremental_raster
+    update = refresher._update_robot
 
-    def reset_while_building(scope, view):
-        result = rasterize(scope, view)
-        setup["store"].reserve_map_epoch("robot_0", session, 1)
+    def reset_while_building(*args):
+        update(*args)
         monkeypatch.setattr(
             map_routes, "_raster_generation", map_routes.raster_generation() + 1
         )
         map_routes.retire_server_scopes()
-        return result
 
-    monkeypatch.setattr(refresher, "_incremental_raster", reset_while_building)
+    monkeypatch.setattr(refresher, "_update_robot", reset_while_building)
     report = refresher.refresh(session, placements(session))
     assert report["status"] == "superseded"
     assert scope_of(session) not in map_routes._optimized
-
-
-def test_incremental_raster_keeps_overlapping_history_without_raw_point_cap(
-    setup, monkeypatch
-):
-    session = setup["session"]
-    view = replica_views.deployment_view(
-        replica_views.current_catalogue(session), session, placements(session)
-    )
-    assert view is not None
-    template = deepcopy(view["selected"]["submaps"][0])
-    for index in range(30):
-        item = deepcopy(template)
-        item["submap_id"] = f"overlap/{index}"
-        view["selected"]["submaps"].append(item)
-    refresher = deployment_raster.DeploymentRasterRefresher(max_points=512)
-    first, _ = refresher._incremental_raster("test", view)
-    assert first.points > 512
-    reader = refresher._chunk_points
-    reads = []
-
-    def observed_read(chunk):
-        reads.append(chunk["sha256"])
-        return reader(chunk)
-
-    monkeypatch.setattr(refresher, "_chunk_points", observed_read)
-    extra = deepcopy(template)
-    extra["submap_id"] = "new"
-    view["selected"]["submaps"].append(extra)
-    appended, _ = refresher._incremental_raster("test", view)
-    assert reads == [chunk["sha256"] for chunk in extra["chunks"]]
-    assert cell_at(appended.meta, appended.cells, 0.5, 0.5) == 100
-
-    # Corrections/removals must erase old evidence, not leave stale cached cells.
-    view["selected"]["submaps"] = [deepcopy(extra)]
-    view["selected"]["submaps"][0]["T_component_submap"][0][3] += 20.0
-    corrected, _ = refresher._incremental_raster("test", view)
-    rebuilt, _ = deployment_raster.DeploymentRasterRefresher(
-        max_points=512
-    )._incremental_raster("fresh", view)
-    assert corrected.meta == rebuilt.meta
-    np.testing.assert_array_equal(corrected.cells, rebuilt.cells)
-    assert corrected.meta.origin_x > 10.0
-
-
-def test_robot_digest_computes_the_submap_keys_once_per_robot(monkeypatch):
-    # Every `_submap_keys` call hashes all n submap ids for its cache key, so
-    # calling it per submap made the 3 s idle digest O(n^2) in keyframes.
-    refresher = deployment_raster.DeploymentRasterRefresher()
-    submaps = [{"submap_id": f"robot_0/{index}"} for index in range(50)]
-
-    class Catalogue:
-        def view(self, session_id, component):
-            return {
-                "component_id": component,
-                "snapshot_id": "snapshot",
-                "selected": {"submaps": submaps},
-            }
-
-    calls = []
-    submap_keys = refresher._submap_keys
-
-    def counting_submap_keys(view):
-        calls.append(view)
-        return submap_keys(view)
-
-    def stop(scope, view):
-        raise ValueError("stop after the digest")
-
-    monkeypatch.setattr(refresher, "_submap_keys", counting_submap_keys)
-    monkeypatch.setattr(refresher, "_incremental_raster", stop)
-    reports = refresher.refresh_robots(
-        "session",
-        Catalogue(),
-        {"robot_0": ("component", IDENTITY_SE3)},
-        {"robot_0": "robot:robot_0"},
-        0,
-    )
-    assert reports == {"robot_0": "skipped: stop after the digest"}
-    assert len(calls) == 1
 
 
 def test_optimized_map_etag_differs_after_seq_restarts_and_process_restarts(
@@ -682,3 +600,391 @@ def test_optimized_map_etag_differs_after_seq_restarts_and_process_restarts(
     )
     third_etag, _ = publish_and_fetch(0)
     assert third_etag not in {first_etag, second_etag}
+
+
+def test_negative_heights_and_range_limits_pack_without_collision():
+    from swarmdeck_server.api import raster_tiles
+
+    # Distinct 1 cm floor bins (-0.005 and -0.01 would share bin -1).
+    heights = [-0.005, -0.015, -1.0, -327.68, 327.66]
+    points = np.array([[-0.1, -0.1, z] for z in heights] + [[0.0, 0.0, 400.0]])
+    points = np.vstack([points, [[0.0, 0.0, -400.0]], [[-12.9, -0.3, 0.0]]])
+    rows, cols, keys, dropped = raster_tiles.pack_points(points)
+    assert dropped == 2  # z = +-400 m is out of range: dropped, not clamped
+    assert len(set(keys[:5].tolist())) == 5
+    assert (keys >= 0).all() and (keys < 2**31).all()
+    for tile_row, tile_col, key, (x, y, z) in zip(
+        rows, cols, keys, np.delete(points, [5, 6], axis=0)
+    ):
+        row, col, zbin = raster_tiles.unpack_key(int(tile_row), int(tile_col), key)
+        assert (row, col) == (math.floor(y / 0.2), math.floor(x / 0.2))
+        assert zbin == math.floor(z / 0.01)
+    # Negative x and y land in tile -1 with an in-tile cell in [0, 4096).
+    assert rows[0] == -1 and cols[0] == -1 and rows[-1] == -1 and cols[-1] == -2
+    assert ((keys // 65536) < 4096).all()
+
+
+def test_contribution_subtract_restores_the_aggregate_exactly():
+    from swarmdeck_server.api import raster_tiles
+
+    rng = np.random.default_rng(4)
+
+    def part(offset):
+        points = rng.uniform(-5, 5, size=(2000, 3)) + offset
+        origins = np.array([[offset, offset, 0.0]])
+        return raster_tiles.contribution(points, origins, np.array([[0, 2000]]))
+
+    first, second = part(0.0), part(3.0)
+    aggregate = raster_tiles.Aggregate()
+    aggregate.add(first)
+    snapshot = {k: (v.keys.copy(), v.counts.copy()) for k, v in aggregate.tiles.items()}
+    aggregate.add(second)
+    aggregate.add(second, -1)
+    assert snapshot.keys() == aggregate.tiles.keys()
+    for key, (keys, counts) in snapshot.items():
+        np.testing.assert_array_equal(aggregate.tiles[key].keys, keys)
+        np.testing.assert_array_equal(aggregate.tiles[key].counts, counts)
+    aggregate.add(first, -1)
+    assert aggregate.tiles == {}
+    with pytest.raises(ValueError):
+        aggregate.add(first, -1)
+
+
+def test_classification_matches_the_reference_raster():
+    from swarmdeck_server.api import raster_tiles
+    from swarmdeck_server.mapsvc.keyframe_raster import rasterize_points
+
+    rng = np.random.default_rng(7)
+    floor = np.column_stack(
+        (
+            rng.uniform(0, 20, 30000),
+            rng.uniform(-6, 8, 30000),
+            rng.normal(0, 0.02, 30000),
+        )
+    )
+    posts = np.column_stack(
+        (rng.uniform(4, 9, 3000), rng.uniform(1, 3, 3000), rng.uniform(0.35, 1.8, 3000))
+    )
+    points = np.vstack([floor, posts]).astype(np.float32).astype(np.float64)
+    reference = rasterize_points(points)
+    item = raster_tiles.contribution(
+        points, np.zeros((0, 3)), np.zeros((0, 2), dtype=np.int64)
+    )
+    grid = raster_tiles.ScopeGrid()
+    for tile, counts in item.tiles.items():
+        grid.write(tile, raster_tiles.classify(counts))
+    meta, cells, _ = grid.snapshot()
+    ys, xs = np.nonzero(reference.cells != -1)
+    agree = 0
+    for row, col in zip(ys, xs):
+        x = reference.meta.origin_x + (col + 0.5) * reference.meta.resolution
+        y = reference.meta.origin_y + (row + 0.5) * reference.meta.resolution
+        agree += cell_at(meta, cells, x, y) == reference.cells[row, col]
+    # Heights are 1 cm bins: a cell right at the band edge may flip.
+    assert agree >= 0.995 * len(ys)
+    assert (cells != -1).sum() == len(ys)
+
+
+XYZ = "application/vnd.swarmdeck.xyz-f32.v1"
+
+
+def submap_points(seed):
+    """A 1 m floor patch with a post: free and occupied cells."""
+    rng = np.random.default_rng(seed)
+    floor = np.column_stack(
+        (rng.uniform(0, 1, 300), rng.uniform(0, 1, 300), np.zeros(300))
+    )
+    post = np.column_stack(
+        (np.full(20, 0.5), np.full(20, 0.5), np.linspace(0.4, 1.4, 20))
+    )
+    return np.vstack([floor, post])
+
+
+class RasterRobot:
+    """A robot publishing N submaps of real XYZ chunks, one full envelope each time."""
+
+    def __init__(self, store, robot_id, session, count, x0=0.0):
+        from autonomy.contracts import KeyframeId, component_id_for_anchor
+        from autonomy.map_epochs import robot_run_id
+        from tests.test_replica_stream_fixtures import Robot
+
+        self.store, self.robot_id = store, robot_id
+        self.robot = Robot(robot_id, session)
+        run = robot_run_id(session, robot_id, 0)
+        self.robot.start_run(run)
+        self.component = component_id_for_anchor(KeyframeId(robot_id, run, 0))
+        self.robot.place(
+            run, self.component, [1, 0], {self.component: (robot_id, run, 0)}
+        )
+        self.revision, self.run, self.x0 = 0, run, x0
+        for seq in range(count):
+            self.put(seq, submap_points(seq * 7 + 1000 * int(robot_id[-1])))
+            self.move(seq, 0.0)
+
+    def sid(self, seq):
+        return f"{self.robot_id}/{self.run}/submap/{seq}"
+
+    def put(self, seq, points, revision=1):
+        from autonomy.mapping import _encode_points
+
+        payload = _encode_points(points)
+        digest = hashlib.sha256(payload).hexdigest()
+        self.store.put_chunk(digest, payload)
+        box = [
+            list(map(float, points.min(axis=0))),
+            list(map(float, points.max(axis=0))),
+        ]
+        geometry = {
+            "submap_id": self.sid(seq),
+            "geometry_revision": revision,
+            "observed_at_ns": seq,
+            "resolution_m": 0.2,
+            "bounds": box,
+            "chunks": [
+                {
+                    "sha256": digest,
+                    "encoding": XYZ,
+                    "size_bytes": len(payload),
+                    "point_count": len(points),
+                    "bounds": box,
+                }
+            ],
+        }
+        T = self.robot.submaps.get(self.sid(seq), (None, None))[1]
+        self.robot.submaps[self.sid(seq)] = (geometry, T)
+        return digest
+
+    def move(self, seq, dx):
+        geometry, _ = self.robot.submaps[self.sid(seq)]
+        x = self.x0 + 2.0 * seq + dx
+        T = [
+            [1.0, 0.0, 0.0, x],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ]
+        self.robot.submaps[self.sid(seq)] = (geometry, T)
+
+    def publish(self):
+        self.revision += 1
+        digests = {
+            c["sha256"]: c["sha256"]
+            for geometry, _ in self.robot.submaps.values()
+            for c in geometry["chunks"]
+        }
+        assert self.store.publish(self.robot.envelope(self.revision, digests))
+
+
+@pytest.fixture
+def fleet(tmp_path, monkeypatch):
+    session = str(uuid4())
+    store = ReplicaStore(tmp_path / "fleet", retention_s=0)
+    robots = {
+        "robot_0": RasterRobot(store, "robot_0", session, 6),
+        "robot_1": RasterRobot(store, "robot_1", session, 6),
+    }
+    for robot in robots.values():
+        robot.publish()
+    monkeypatch.setattr(replica_views, "store", lambda: store)
+    monkeypatch.setattr(autonomy_routes, "store", lambda: store)
+    monkeypatch.setenv("SWARMDECK_MISSION_ID", session)
+    registry = Registry()
+    for robot_id, robot in robots.items():
+        registry.hello(dict(robot_id=robot_id, capabilities=["navigate"]), AsyncMock())
+        payload = live_payload(robot_id, robot.component, session, IDENTITY_SE3)
+        payload["solution_order"] = [1, 0]
+        registry.update_state(
+            dict(robot_id=robot_id, pose=dict(x=1, y=1), live_mapping=payload)
+        )
+    monkeypatch.setattr(replica_views, "registry", registry)
+    monkeypatch.setattr(replica_live, "registry", registry)
+    monkeypatch.setattr(
+        replica_views,
+        "map_service",
+        MapServiceStub(
+            {"robot_0": (0.0, 0.0, 0.0, 0.0), "robot_1": (0.0, 20.0, 0.0, 0.0)}
+        ),
+    )
+    monkeypatch.setattr(map_routes, "_optimized", {})
+    now = [0.0]
+    refresher = deployment_raster.DeploymentRasterRefresher(clock=lambda: now[0])
+    assert refresher.refresh(session, placements(session))["status"] == "built"
+    yield dict(
+        session=session, store=store, robots=robots, refresher=refresher, now=now
+    )
+    store.close()
+
+
+def tick(fleet, at):
+    fleet["now"][0] = at
+    return fleet["refresher"].refresh(fleet["session"], placements(fleet["session"]))
+
+
+def spy_contributions(monkeypatch, refresher):
+    seen = []
+    original = refresher._contribution
+
+    def observed(value, T, digests=None):
+        seen.append(value["submap_id"].split("/")[0])
+        return original(value, T, digests)
+
+    monkeypatch.setattr(refresher, "_contribution", observed)
+    return seen
+
+
+def test_pose_correction_of_one_robot_recomputes_only_that_robot(fleet, monkeypatch):
+    refresher, robots, store = fleet["refresher"], fleet["robots"], fleet["store"]
+    scope = scope_of(fleet["session"])
+    before = map_routes._optimized_seq[scope]
+    kept = {k: v for k, v in refresher.robots["robot_0"].local.tiles.items()}
+    for seq in range(6):
+        robots["robot_1"].move(seq, 0.5)
+    robots["robot_1"].publish()
+    seen = spy_contributions(monkeypatch, refresher)
+    reads = []
+    read_chunk = store.read_chunk
+    monkeypatch.setattr(store, "read_chunk", lambda d: reads.append(d) or read_chunk(d))
+    refresher.chunks.clear()
+    report = tick(fleet, 1.0)
+    assert report["status"] == "built" and report["rebuilt"] == 1
+    assert set(seen) == {"robot_1"}
+    robot_1_chunks = {
+        c["sha256"]
+        for g, _ in robots["robot_1"].robot.submaps.values()
+        for c in g["chunks"]
+    }
+    assert reads and set(reads) <= robot_1_chunks
+    tiles = refresher.robots["robot_0"].local.tiles
+    assert tiles.keys() == kept.keys() and all(tiles[k] is kept[k] for k in kept)
+    assert map_routes._optimized_seq[scope] == before + 1
+
+
+def test_pose_jitter_below_one_cell_recomputes_nothing(fleet, monkeypatch):
+    for seq in range(6):
+        fleet["robots"]["robot_1"].move(seq, 0.1)
+    fleet["robots"]["robot_1"].publish()
+    seen = spy_contributions(monkeypatch, fleet["refresher"])
+    report = tick(fleet, 30.0)
+    assert report["status"] == "unchanged" and seen == []
+    assert report["stale_slots"] == 0
+
+
+def test_one_new_submap_processes_one_contribution_per_frame_and_advances_seq(
+    fleet, monkeypatch
+):
+    scope = scope_of(fleet["session"])
+    before = map_routes._optimized_seq[scope]
+    robot = fleet["robots"]["robot_0"]
+    robot.put(6, submap_points(99))
+    robot.move(6, 0.0)
+    robot.publish()
+    seen = spy_contributions(monkeypatch, fleet["refresher"])
+    report = tick(fleet, 1.0)
+    assert report["status"] == "built"
+    assert seen == ["robot_0", "robot_0"]  # the component frame and the world frame
+    assert report["contributions"] == 2
+    assert map_routes._optimized_seq[scope] == before + 1
+
+
+def fresh_tiles(fleet, robot_id):
+    """What a new refresher builds from the store as it is now."""
+    other = deployment_raster.DeploymentRasterRefresher()
+    other.refresh(fleet["session"], placements(fleet["session"]))
+    return other.robots[robot_id].local.tiles
+
+
+def assert_same_tiles(got, want):
+    assert got.keys() == want.keys()
+    for key in want:
+        np.testing.assert_array_equal(got[key].keys, want[key].keys)
+        np.testing.assert_array_equal(got[key].counts, want[key].counts)
+        np.testing.assert_array_equal(got[key].rays, want[key].rays)
+
+
+def test_replacement_after_chunk_collection_still_subtracts_exactly(fleet):
+    store, refresher = fleet["store"], fleet["refresher"]
+    robot = fleet["robots"]["robot_0"]
+    old = robot.robot.submaps[robot.sid(2)][0]["chunks"][0]["sha256"]
+    robot.put(2, submap_points(1234), revision=2)
+    robot.publish()
+    # Retention 0: the replaced chunk is unreferenced, but the raster pins it.
+    store.collect_unreferenced()
+    assert store.has_chunk(old)
+    refresher.chunks.clear()  # the subtraction must read it from the store
+    report = tick(fleet, 1.0)
+    assert report["status"] == "built" and report["rebuilt_missing_chunk"] == 0
+    assert_same_tiles(
+        refresher.robots["robot_0"].local.tiles, fresh_tiles(fleet, "robot_0")
+    )
+    # Subtracted, so unpinned: the next collection reclaims it.
+    assert store.collect_unreferenced()["chunks"] == 1
+    assert not store.has_chunk(old)
+
+
+def test_missing_old_chunk_rebuilds_only_that_robot(fleet):
+    store, refresher = fleet["store"], fleet["refresher"]
+    robot = fleet["robots"]["robot_0"]
+    kept = dict(refresher.robots["robot_1"].local.tiles)
+    old = robot.robot.submaps[robot.sid(1)][0]["chunks"][0]["sha256"]
+    robot.put(1, submap_points(4321), revision=2)
+    robot.publish()
+    (store.chunks / old).unlink()  # lost by hand
+    refresher.chunks.clear()
+    report = tick(fleet, 1.0)
+    assert report["status"] == "built" and report["rebuilt_missing_chunk"] == 1
+    assert_same_tiles(
+        refresher.robots["robot_0"].local.tiles, fresh_tiles(fleet, "robot_0")
+    )
+    tiles = refresher.robots["robot_1"].local.tiles
+    assert all(tiles[k] is kept[k] for k in kept)
+
+
+def test_stale_corrections_are_reported_with_their_age(fleet):
+    robot = fleet["robots"]["robot_1"]
+    robot.move(0, 0.5)
+    robot.publish()
+    first = tick(fleet, 1.0)  # no correction yet in this period: at once
+    assert (first["corrected"], first["stale_slots"]) == (1, 0)
+    robot.move(1, 0.5)
+    robot.publish()
+    second = tick(fleet, 2.0)
+    assert (second["corrected"], second["stale_slots"]) == (0, 1)
+    assert second["oldest_stale_s"] == 0.0
+    third = tick(fleet, 6.0)
+    assert (third["stale_slots"], third["oldest_stale_s"]) == (1, 4.0)
+    fourth = tick(fleet, 11.0)  # the robot's correction period has passed
+    assert (fourth["corrected"], fourth["stale_slots"]) == (1, 0)
+    assert_same_tiles(
+        fleet["refresher"].robots["robot_1"].local.tiles, fresh_tiles(fleet, "robot_1")
+    )
+
+
+def test_loop_closure_rebuilds_the_robot_at_most_once_per_correction_period(fleet):
+    robot = fleet["robots"]["robot_1"]
+    for step, at in enumerate((1.0, 2.0, 5.0, 11.5), start=1):
+        for seq in range(6):
+            robot.move(seq, 0.3 * step)
+        robot.publish()
+        report = tick(fleet, at)
+        assert report["rebuilt"] == (1 if at in (1.0, 11.5) else 0), at
+        assert report["stale_slots"] == (0 if at in (1.0, 11.5) else 6), at
+
+
+def test_png_is_encoded_at_publication_not_in_the_request(fleet, monkeypatch):
+    from swarmdeck_server.api.app import app
+
+    encoded = []
+    original = output.grid_png
+    monkeypatch.setattr(
+        output, "grid_png", lambda *a: encoded.append(a) or original(*a)
+    )
+    robot = fleet["robots"]["robot_0"]
+    robot.put(6, submap_points(5))
+    robot.move(6, 0.0)
+    robot.publish()
+    assert tick(fleet, 1.0)["status"] == "built"
+    assert len(encoded) == 1
+    with TestClient(app) as client:
+        response = client.get(f"/api/map/optimized/{scope_of(fleet['session'])}")
+    assert response.status_code == 200 and response.content.startswith(b"\x89PNG")
+    assert len(encoded) == 1

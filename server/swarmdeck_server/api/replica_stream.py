@@ -440,6 +440,25 @@ class StreamLog:
             cursor, parsed.base, parsed.pinned, parsed.position, max_records
         )
 
+    def slot_changes(self, base: int):
+        """``(slot, kind)`` for each slot changed after ``base``, in slot order.
+
+        ``kind`` is ``removed`` (implied removals included), ``geometry`` (new
+        or replaced) or ``pose`` (its published transform moved). For
+        readers that follow the log without rendering pages: the raster.
+        """
+        for kind, slot in list(self._plan(base)):
+            if kind != SLOT:
+                continue
+            record = self.records[slot]
+            if record.removed is not None:
+                if record.removed > base:
+                    yield slot, "removed"
+            elif record.gseq > base:
+                yield slot, "geometry"
+            elif record.pseq > base:
+                yield slot, "pose"
+
     def _entry(self, key, base):
         kind, n = key
         if kind == PLACEMENT:
