@@ -324,9 +324,17 @@ class ReplicaIndex:
         on the event loop, where the registry and map service live.
         """
         stream, generation = self._stream((session_id, component_id, robot_id))
+        versions = self.store.snapshot_versions(session_id)
+        tombstones = self.store.tombstones(session_id)
+        if robot_id is not None:
+            # An owner scope holds only the owner's own submaps from its own
+            # publication, so only that publication and the owner's retired
+            # runs can change it: other robots' publications cost it nothing.
+            versions = tuple(row for row in versions if row[0] == robot_id)
+            tombstones = tuple(row for row in tombstones if row[0] == robot_id)
         source_key = (
-            self.store.snapshot_versions(session_id),
-            self.store.tombstones(session_id),
+            versions,
+            tombstones,
             None if placements is None else _placements_key(placements),
             generation,
         )

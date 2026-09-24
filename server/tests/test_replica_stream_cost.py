@@ -161,11 +161,11 @@ def test_one_keyframe_costs_one_submap(sizes, tmp_path, monkeypatch):
     print(f"linear work (stated exceptions), small: {small_linear}")
     print(f"linear work (stated exceptions), large: {large_linear}")
     # The linear work, asserted exactly so any growth is deliberate. The
-    # index diff compares the composite stream (2n held, 2n + 1 desired),
-    # robot_0's owner stream (n held, n + 1 desired) and robot_1's (n, n):
-    # 8n + 2. Normalisation walks robot_0's n + 1 submaps (journal path).
+    # index diff compares the composite stream (2n held, 2n + 1 desired) and
+    # robot_0's owner stream (n held, n + 1 desired): 6n + 2. robot_1's owner
+    # stream is not visited. Normalisation walks robot_0's n + 1 submaps.
     for n, linear in ((sizes[0], small_linear), (sizes[1], large_linear)):
-        assert linear["interim index diff (records visited)"] == 8 * n + 2
+        assert linear["interim index diff (records visited)"] == 6 * n + 2
         assert linear["normalisation submaps visited"] == n + 1
         assert linear["E6 pose updates checked"] == 2 * n // 3
     small_bytes, large_bytes = small.pop("page bytes"), large.pop("page bytes")

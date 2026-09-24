@@ -157,3 +157,36 @@ def test_returning_to_a_frame_starts_a_fresh_epoch(tmp_path, monkeypatch):
         epochs.append(json.loads(page.body)["epoch"])
     assert len(set(epochs)) == 3  # optimizer 0, then 1, then 0 again
     store.close()
+
+
+def test_an_owner_stream_ignores_other_robots_publications(tmp_path, monkeypatch):
+    """Fix round 1 (2): robot_1 publishing costs robot_0's owner stream nothing."""
+    session = str(uuid4())
+    store = ReplicaStore(tmp_path / "replicas")
+    monkeypatch.setattr(replica_views, "store", lambda: store)
+    sources = {}
+    for robot in ("robot_0", "robot_1"):
+        source, chunks = peer(tmp_path, robot, session, order=[7, 0])
+        for name, body in chunks.items():
+            store.put_chunk(name, body)
+        assert store.publish(source)
+        sources[robot] = source
+    component = selected(sources["robot_0"])["graph_revision"]["component_id"]
+    index = replica_index.ReplicaIndex(store)
+    log = index.refresh_stream(session, component, robot_id="robot_0").log
+    diffed = log.stats.diff_visited
+    other = copy.deepcopy(sources["robot_1"])
+    other["revision"] = 2
+    selected(other)["submaps"][0]["T_component_submap"][0][3] = 3.0
+    reseal(other)
+    assert store.publish(other)
+    assert index.refresh_stream(session, component, robot_id="robot_0").log is log
+    assert log.stats.diff_visited == diffed
+    mine = copy.deepcopy(sources["robot_0"])
+    mine["revision"] = 2
+    selected(mine)["submaps"][0]["T_component_submap"][0][3] = 3.0
+    reseal(mine)
+    assert store.publish(mine)
+    index.refresh_stream(session, component, robot_id="robot_0")
+    assert log.stats.diff_visited > diffed
+    store.close()
