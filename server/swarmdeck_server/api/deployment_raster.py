@@ -43,6 +43,7 @@ import numpy as np
 
 from autonomy.mapping import decode_chunk_points
 from ..mapsvc.grid_meta import GridMeta
+from ..mapsvc import output
 from ..mapsvc.keyframe_raster import composite_world_points
 from . import map_routes
 from . import raster_tiles
@@ -636,6 +637,9 @@ class DeploymentRasterRefresher:
         ):
             return "unchanged", None
         meta, cells, coarsened = grid.snapshot()
+        # Encoded here, in the refresher thread, and published with the map:
+        # no request encodes it, even one that arrives at once.
+        png = output.grid_png(meta, cells)
         if not map_routes.publish_optimized_map(
             scope,
             meta,
@@ -643,10 +647,9 @@ class DeploymentRasterRefresher:
             tuple(robots),
             transforms,
             expected_generation=generation,
+            png=png,
         ):
             return "superseded", None
-        # Encode the PNG here, in the refresher thread, not in the request.
-        map_routes.prepare_optimized_png(scope)
         self.headers[scope] = header
         return "built", (meta, cells, coarsened)
 

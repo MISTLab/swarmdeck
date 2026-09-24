@@ -1259,3 +1259,48 @@ def test_a_placement_that_keeps_losing_chunks_defers_the_delta(fleet, monkeypatc
     report = tick(fleet, 1.0)
     assert report["status"] == "skipped" and "keep disappearing" in report["detail"]
     assert refresher.streams[scope].cursor == cursor
+
+
+def test_no_png_is_encoded_on_the_event_loop(fleet, monkeypatch):
+    """Round 2 #5: a request while the refresher encodes gets the previous
+    publication's bytes; after the PNGs are evicted, the request encodes in
+    a worker thread. The encoder never runs on the loop's thread."""
+    scope = scope_of(fleet["session"])
+    before = asyncio.run(map_routes.get_optimized_map(scope))
+    threads, entered, release = [], threading.Event(), threading.Event()
+    original = output.grid_png
+
+    def blocking(*args):
+        threads.append(threading.get_ident())
+        if not release.is_set():
+            entered.set()
+            assert release.wait(10)
+        return original(*args)
+
+    monkeypatch.setattr(output, "grid_png", blocking)
+    robot = fleet["robots"]["robot_0"]
+    robot.put(6, submap_points(3))
+    robot.move(6, 0.0)
+    robot.publish()
+    worker = threading.Thread(target=tick, args=(fleet, 1.0))
+    worker.start()
+    try:
+        assert entered.wait(10)
+
+        async def request():
+            return threading.get_ident(), await map_routes.get_optimized_map(scope)
+
+        loop_thread, during = asyncio.run(request())
+        assert during.body == before.body  # the previous publication, whole
+        assert loop_thread not in threads
+    finally:
+        release.set()
+        worker.join()
+    after = asyncio.run(map_routes.get_optimized_map(scope))
+    assert after.body != before.body and after.headers["X-Map-Seq"] != "1"
+    # Evicted: the request encodes, in a worker thread.
+    map_routes._drop_optimized_png_cache()
+    threads.clear()
+    loop_thread, evicted = asyncio.run(request())
+    assert evicted.body == after.body
+    assert threads and loop_thread not in threads
