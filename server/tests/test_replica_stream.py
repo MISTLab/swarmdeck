@@ -695,3 +695,52 @@ def test_frame_change_of_a_real_component_starts_a_new_epoch(tmp_path, monkeypat
         assert placement["robot_id"] == "robot_0" and placement["run_id"]
         assert owner["robot_id"] == "robot_0" and len(owner["submaps"]) == 1
     store.close()
+
+
+def test_status_stays_fast_while_stream_view_and_catalogue_render(setup, monkeypatch):
+    import threading
+    import time
+
+    from swarmdeck_server.api import replica_stream
+    from swarmdeck_server.api.app import app
+    from tests.test_replica_deployment_composite import composite_id
+
+    session = setup["session"]
+    started = threading.Barrier(4)
+    encode_json, render = replica_views.encode_json, replica_stream.StreamLog._render
+
+    def slow(function):
+        def wrapper(*args):
+            try:
+                started.wait(timeout=5)
+            except threading.BrokenBarrierError:
+                pass
+            time.sleep(0.5)
+            return function(*args)
+
+        return wrapper
+
+    monkeypatch.setattr(replica_views, "encode_json", slow(encode_json))
+    monkeypatch.setattr(replica_stream.StreamLog, "_render", slow(render))
+    with TestClient(app) as client:
+        assert client.get("/api/map/status").status_code == 200  # warm
+        requests = [
+            lambda: stream_get(client, session, composite_id(session)),
+            lambda: client.get(
+                f"/api/autonomy/replicas/components/view/{session}",
+                params={"component_id": composite_id(session)},
+            ),
+            lambda: client.get("/api/autonomy/replicas/components"),
+        ]
+        threads = [threading.Thread(target=request) for request in requests]
+        for thread in threads:
+            thread.start()
+        started.wait(timeout=5)  # all three encoders are now sleeping
+        elapsed = []
+        for _ in range(5):
+            begin = time.perf_counter()
+            assert client.get("/api/map/status").status_code == 200
+            elapsed.append(time.perf_counter() - begin)
+        for thread in threads:
+            thread.join()
+    assert max(elapsed) < 0.05, elapsed
