@@ -31,4 +31,9 @@ def peer_status(value, robot_id, mission_id=None):
         if peer == robot_id or type(count) is not int or not 0 <= count <= 2**53 - 1:
             raise ValueError("invalid peer closure counter")
         result["by_peer"][peer] = count
+    if "product_error" in value:
+        error = value["product_error"]
+        if error is not None and (not isinstance(error, str) or len(error) > 2000):
+            raise ValueError("invalid peer product error")
+        result["product_error"] = error
     return result

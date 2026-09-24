@@ -1586,3 +1586,109 @@ def test_status_reports_each_counter_under_one_key():
     values = [ast.unparse(value) for value in status.values]
     assert "solutions" in keys and "corrections_applied" not in keys
     assert len(set(values)) == len(values)
+
+
+def test_worker_budget_error_reaches_robot_state_on_cached_authority(
+    bridge_module, tmp_path, monkeypatch
+):
+    from autonomy.map_epochs import robot_run_id
+    from autonomy.tests.test_mapping_worker import (
+        MISSION,
+        MolaWorker,
+        fake_runtime,
+        manifest,
+        write_snapshot,
+    )
+    from adapters.navigation_display import live_state
+    from swarmdeck_server.fleet.registry import Registry
+
+    peer = tmp_path / MISSION / "robot_0"
+    write_snapshot(peer, "a" * 64, [manifest("component:a", 1)])
+    (tmp_path / "over-budget").touch()
+    worker = MolaWorker(
+        tmp_path,
+        mission_id=MISSION,
+        importer=fake_runtime(tmp_path, "budget"),
+        retry_s=0,
+    )
+    run_id = robot_run_id(MISSION, "robot_0", 0)
+    authority = _authority(MISSION, run_id, 0, 1)
+    authority["peer_slam"] = dict(
+        robot_id="robot_0",
+        mission_id=MISSION,
+        robot_map_epoch=0,
+        run_id=run_id,
+        keyframes=1400,
+        verified=0,
+        rejected=0,
+        by_peer={},
+    )
+    messages = []
+
+    class Published(Exception):
+        pass
+
+    def publish(message, **kwargs):
+        messages.append(message)
+        raise Published  # Stop before unrelated local status counters.
+
+    bridge = NS(
+        _shared_lock=threading.Lock(),
+        last_sensor_at=None,
+        normalized_count=0,
+        capture_tf_lookup_misses=0,
+        core=NS(revision=0, mission_id=MISSION, map_epoch=0, run_id=run_id),
+        robot="robot_0",
+        root=peer,
+        source_reset_stamp=lambda: None,
+        authority_cache=authority,
+        authority_fresh_at=time.monotonic(),
+        authority_gap_ticks=0,
+        _authority_heartbeat=NS(update=publish),
+    )
+    monkeypatch.setenv("SWARMDECK_MISSION_ID", MISSION)
+    registry = Registry()
+    robot = registry.hello({"robot_id": "robot_0"}, None)
+    try:
+        for failing in (True, False):
+            if not failing:
+                (tmp_path / "over-budget").unlink()
+            errors = worker.run_once()
+            with pytest.raises(Published):
+                bridge_module.Bridge._snapshot(bridge)
+            error = messages[-1]["peer_slam"]["product_error"]
+            assert error == (errors[peer] if failing else "")
+            adapter = NS(
+                id="robot_0",
+                navigation_frame="robot_0/odom",
+                state=lambda: {"robot_id": "robot_0", "pose": {}},
+                _mapping_authority=NS(
+                    current=lambda: messages[-1], clock=lambda: 1.0, received_at=1.0
+                ),
+            )
+            registry.update_state(live_state(adapter))
+            assert robot.to_state()["peer_slam"]["product_error"] == error
+        assert "product_error" not in authority["peer_slam"]
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("error", [False, 12, "x" * 2001, {}, []])
+def test_peer_slam_rejects_invalid_product_error(error):
+    from autonomy.slam_status import peer_status
+    from autonomy.map_epochs import robot_run_id
+
+    mission = str(uuid.uuid4())
+    status = dict(
+        robot_id="robot_0",
+        mission_id=mission,
+        robot_map_epoch=0,
+        run_id=robot_run_id(mission, "robot_0", 0),
+        keyframes=0,
+        verified=0,
+        rejected=0,
+        by_peer={},
+        product_error=error,
+    )
+    with pytest.raises(ValueError, match="product error"):
+        peer_status(status, "robot_0", mission)

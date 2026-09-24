@@ -1628,11 +1628,20 @@ class Bridge(Node):
         # (`_send_authority`). `authority_gap_reason`/`authority_gap_ticks`
         # above are this tick's own build-failure diagnostic; the heartbeat
         # logs an *actual* send gap on its own terms.
-        self._authority_heartbeat.update(message, fresh_at=self.authority_fresh_at)
-        # The MOLA worker's last build attempt for this peer. Its product stays
-        # at the last revision that fit once the component outgrows the point
-        # budget; the failure is only visible here and in the worker's log.
+        # Refresh diagnostics even when re-sending an older product authority.
+        # Copy rather than mutate the cached authority used by the send thread.
         worker_status = read_worker_status(self.root)
+        if "peer_slam" in message:
+            message = {
+                **message,
+                "peer_slam": {
+                    **message["peer_slam"],
+                    "product_error": (
+                        None if worker_status is None else worker_status.error
+                    ),
+                },
+            }
+        self._authority_heartbeat.update(message, fresh_at=self.authority_fresh_at)
         status = {
             "robot_id": self.robot,
             "mission_id": self.core.mission_id,

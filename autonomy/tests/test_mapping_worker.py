@@ -159,10 +159,8 @@ def fake_runtime(tmp_path: Path, first_failure: str | None = None) -> Path:
                         "ok": False,
                         "op": "apply",
                         "error": {{
-                            "code": "invalid_request",
-                            "message": (
-                                "manifest exceeds point count limit of 2000000 points"
-                            ),
+                            "code": "resource_limit",
+                            "message": "metric voxel budget exceeded",
                         }},
                     }}), flush=True)
                     continue
@@ -1120,7 +1118,7 @@ def test_worker_status_reports_the_last_attempt_and_logs_a_failure_once(
         retry_s=0,
         parallel_peers=1,
     )
-    refusal = "manifest exceeds point count limit of 2000000 points"
+    refusal = "metric voxel budget exceeded"
 
     def worker_status() -> dict[str, object]:
         return json.loads((peer / "mola/worker.json").read_text())

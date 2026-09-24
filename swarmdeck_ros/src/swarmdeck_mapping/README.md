@@ -106,3 +106,14 @@ metric representatives cannot recover previously coincident measurements.
 Planner evidence always uses original sensor origins and endpoints, independently
 of metric compaction. Requested metric-map and planner artifacts must both
 succeed before the candidate geometry and evidence become current.
+
+### Failed product builds
+
+`peer_slam.product_error` on the mapping authority and robot_state carries the
+worker's latest failure (including metric/planner resource limits), bounded to
+2000 characters. `null` means no worker outcome is available; `""` means the last
+attempt published successfully. Older peers may omit the field. The peer refreshes
+it even while advertising its last good product. `mola/worker.json` and local
+`status.json.product_error` remain available for diagnosis. A failed attempt does
+not replace the last coherent product. Dashboard presentation consumes this field
+separately; it is not a new map authority or an automatic exploration stop.
