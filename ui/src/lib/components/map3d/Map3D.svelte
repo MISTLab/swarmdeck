@@ -31,10 +31,9 @@
   import { QUALITY, type Quality } from './terrainData';
   import {
     replicaSelectionKey,
-    type ReplicaTacticalCloud,
     type ReplicaTacticalSelection
   } from './replicaTactical';
-  import { ReplicaStreamLoad } from './replicaStreamLoad';
+  import { ReplicaStreamLoad, type StreamCloud } from './replicaStreamLoad';
   import { postLiveReplicaGoal } from './liveReplicaFrame';
   import { liveTelemetryMapRobot, liveTelemetryTransform } from './liveTelemetry';
   import { Map3DScene } from './Map3DScene';
@@ -89,7 +88,7 @@
   let points = $state(0);
   let voxels = $state(0);
   let robotsOnCloud = $state<string[]>([]);
-  let replicaCloud = $state<Pick<ReplicaTacticalCloud, 'view' | 'partial' | 'frameKey'> | null>(null);
+  let replicaCloud = $state<StreamCloud | null>(null);
   let error = $state<string | null>(null);
 
   // Render & Color Modes
@@ -268,12 +267,12 @@
     mapStore.viewMode === 'global'
   );
 
-  function replicaPublicationLabel(view: ReplicaTacticalCloud['view']) {
+  function replicaPublicationLabel(view: StreamCloud['view']) {
     if (isDeploymentComposite(view.component_id)) return 'deployment composite';
     return view.scope === 'fleet' ? 'fleet snapshot' : `replica r${view.revision}`;
   }
 
-  function replicaPublicationTitle(view: ReplicaTacticalCloud['view']) {
+  function replicaPublicationTitle(view: StreamCloud['view']) {
     if (isDeploymentComposite(view.component_id) && view.snapshot_id) {
       return `Composite of ${view.sources?.length ?? 0} robot components placed by surveyed start poses; not a verified merge (${view.snapshot_id.slice(0, 12)})`;
     }

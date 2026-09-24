@@ -6,11 +6,11 @@ import { ChunkFetcher } from './chunkFetcher.ts';
 import { QUALITY, type Quality } from './terrainData.ts';
 import type { ReplicaStreamPage } from '../replicas/replicaStreamProtocol.ts';
 import { replicaSelectionKey, type ReplicaTacticalSelection, type ReplicaView } from './replicaTactical.ts';
-import type { StreamVoxelTerrain } from './streamVoxelTerrain.ts';
+import type { VoxelTerrain } from './voxelTerrain.ts';
 import type { TerrainMessage, TerrainUpdate } from './terrainTiles.ts';
 export interface StreamCloud {view:ReplicaView;partial:boolean;frameKey:string}
 interface WorkerPort { postMessage(message:TerrainMessage & {generation:number},transfer?:Transferable[]):void }
-interface Options {terrain:StreamVoxelTerrain;worker:WorkerPort;fetch?:typeof fetch;onUpdate:(cloud:StreamCloud,resetView:boolean)=>void;requestRender:()=>void;onError?:(error:string|null)=>void;onProgress?:(known:number,downloaded:number,selected:number,waiting:number,loading:boolean)=>void}
+interface Options {terrain:VoxelTerrain;worker:WorkerPort;fetch?:typeof fetch;onUpdate:(cloud:StreamCloud,resetView:boolean)=>void;requestRender:()=>void;onError?:(error:string|null)=>void;onProgress?:(known:number,downloaded:number,selected:number,waiting:number,loading:boolean)=>void}
 export class ReplicaStreamLoad {
   readonly model=new ReplicaSubmapModel();
   readonly client:ReplicaStreamClient;

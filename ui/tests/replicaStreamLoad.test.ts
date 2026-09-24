@@ -3,13 +3,13 @@ import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import { parseReplicaStreamPage } from '../src/lib/components/replicas/replicaStreamProtocol.ts';
 import { ReplicaStreamLoad } from '../src/lib/components/map3d/replicaStreamLoad.ts';
-import { StreamVoxelTerrain } from '../src/lib/components/map3d/streamVoxelTerrain.ts';
+import { VoxelTerrain } from '../src/lib/components/map3d/voxelTerrain.ts';
 const page=JSON.parse(readFileSync(new URL('../../server/tests/fixtures/replica_stream/01-bootstrap-page1.json',import.meta.url),'utf8')).response.body;
 const selection={scope:'fleet' as const,sessionId:page.session_id,componentId:page.component_id,robotId:''};
 const settle=async()=>{for(let i=0;i<40;i++)await Promise.resolve();};
 const payload=()=>{const b=new Uint8Array(80);b.set(new TextEncoder().encode('SDRGB1\0\0'));new DataView(b.buffer).setBigUint64(8,4n,true);return b;};
 test('a load receiving chunks past 20 seconds keeps showing them; epoch resets use force-cache',async t=>{
- t.mock.timers.enable({apis:['setTimeout','Date']});const terrain=new StreamVoxelTerrain();let request=0;
+ t.mock.timers.enable({apis:['setTimeout','Date']});const terrain=new VoxelTerrain();let request=0;
  const p=structuredClone(page);p.complete=true;
  p.submaps[0].chunks=Array.from({length:240},(_,i)=>({...p.submaps[0].chunks[0],sha256:i.toString(16).padStart(64,'0')}));
  const load=new ReplicaStreamLoad({terrain,worker:{postMessage(){}},fetch:(async(url,o)=>{if(String(url).includes('/stream/'))return request++===0?Response.json(p):new Response(null,{status:304});assert.equal(o?.cache,'force-cache');await new Promise(r=>setTimeout(r,1000));return new Response(payload());}) as typeof fetch,onUpdate(){},requestRender(){}});
@@ -17,7 +17,7 @@ test('a load receiving chunks past 20 seconds keeps showing them; epoch resets u
  assert.equal(terrain.pointCount,240*4);load.dispose();terrain.dispose();
 });
 test('pose and placement deltas touch only changed rows and worker messages; frame changes reset view once',async t=>{
- t.mock.timers.enable({apis:['setTimeout','Date']});const terrain=new StreamVoxelTerrain(),messages:any[]=[];let resets=0;
+ t.mock.timers.enable({apis:['setTimeout','Date']});const terrain=new VoxelTerrain(),messages:any[]=[];let resets=0;
  const load=new ReplicaStreamLoad({terrain,worker:{postMessage(m){messages.push(m);}},fetch:(async(url)=>String(url).includes('/chunks/')?new Response(payload()):new Promise(()=>{})) as typeof fetch,onUpdate(_c,reset){if(reset)resets++;},requestRender(){}});
  load.start(selection);load.apply(parseReplicaStreamPage(page));await settle();t.mock.timers.tick(250);await settle();messages.length=0;terrain.points.uploadedTexels=0;terrain.points.uploadedAttributeBytes=0;
  const delta=structuredClone(page);delta.reset=false;delta.cursor='next';delta.placements=[];delta.submaps=[];
@@ -27,7 +27,7 @@ test('pose and placement deltas touch only changed rows and worker messages; fra
  delta.header.frame_revision='new-frame';delta.cursor='frame';load.apply(parseReplicaStreamPage(delta));load.apply(parseReplicaStreamPage(delta));assert.equal(resets,2);load.dispose();terrain.dispose();
 });
 test('tile replies queued before a selection or quality reset are dropped',()=>{
- const terrain=new StreamVoxelTerrain();const load=new ReplicaStreamLoad({terrain,worker:{postMessage(){}},fetch:(async()=>new Promise(()=>{})) as typeof fetch,onUpdate(){},requestRender(){}});
+ const terrain=new VoxelTerrain();const load=new ReplicaStreamLoad({terrain,worker:{postMessage(){}},fetch:(async()=>new Promise(()=>{})) as typeof fetch,onUpdate(){},requestRender(){}});
  load.start(selection);const previous=load.generation;
  const tile={key:'0,0',voxels:{centers:new Float32Array([1,1,1]),colors:new Float32Array([1,0,0]),owners:['r']},mesh:{positions:new Float32Array(),normals:new Float32Array(),colors:new Float32Array(),owners:[]},ground:[]};
  load.setQuality('high');load.receive({generation:previous,tiles:[tile],removedTiles:[],voxelSize:0.2});assert.equal(terrain.voxelCount,0);

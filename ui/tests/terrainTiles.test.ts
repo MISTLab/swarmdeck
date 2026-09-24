@@ -25,7 +25,7 @@ test('the voxel size stays fixed until the budget is exceeded and never shrinks'
  const t=new TerrainTiles('low',2);t.message({op:'placement',index:0,world:I});t.message({op:'slot',slot:0,placement:0,Tcs:I});add(t,'a',[2,2,0]);assert.equal(t.flush().voxelSize,0.3);add(t,'b',[3,2,0,4,2,0]);assert.equal(t.flush().voxelSize,0.45-Number.EPSILON/4);t.message({op:'removeChunk',slot:0,sha256:'b'});assert.ok(t.flush().voxelSize>=0.45-1e-10);
 });
 test('tile seams match a whole-map triangulation',async()=>{
- const {prepareTerrain}=await import('../src/lib/components/map3d/terrainData.ts');
+ const {prepareTerrain}=await import('./referenceTerrain.ts');
  const xyz:number[]=[];for(let x=104;x<110;x++)for(let y=10;y<15;y++)xyz.push((x+0.2)*0.15,(y+0.2)*0.15,0.03);
  const points=new Float32Array(xyz),t=new TerrainTiles('high');t.message({op:'placement',index:0,world:I});t.message({op:'slot',slot:0,placement:0,Tcs:I});add(t,'a',xyz);
  const triangles=(a:ArrayLike<number>)=>Array.from({length:a.length/9},(_,i)=>Array.from(a).slice(i*9,i*9+9).join(',')).sort();
