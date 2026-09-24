@@ -272,6 +272,14 @@ class HardwareBridge(
         )
         self._nav_joy_throttle = float(cfg.get("nav_joy_throttle", 0.5))
 
+        # `nav_goal` (topic-based, e.g. local_planner) takes priority over
+        # `actions.navigate_to_pose` (actionlib, e.g. move_base) when both are
+        # configured — see the DEFAULTS comment on `topics.nav_goal`.
+        action_name = cfg.get("actions", {}).get("navigate_to_pose")
+        self.nav_client = None
+        if self.pub_nav_goal is None and action_name and actionlib is not None:
+            self.nav_client = actionlib.SimpleActionClient(action_name, MoveBaseAction)
+
         # Vendor goal actions and topic planners are pass-through targets.
         # The deadman runs off the ROBOT's clock, not the operator link — see
         # the identical timer in `adapter_ros2.HardwareBridge.__init__` for why
@@ -868,11 +876,9 @@ class HardwareBridge(
             return False
         self._route_failed_generation = generation
         rospy.logwarn(f"[{self.id}] {reason}; stopping the navigation goal")
-        # getattr: __init__ does not create nav_client (see the report).
-        nav_client = getattr(self, "nav_client", None)
-        if nav_client is not None:
+        if self.nav_client is not None:
             try:
-                nav_client.cancel_goal()
+                self.nav_client.cancel_goal()
             except Exception:
                 pass
         if self.pub_nav_stop is not None:
