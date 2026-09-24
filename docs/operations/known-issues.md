@@ -77,3 +77,10 @@ known inliers. Closures retain their existing noise: the measured failure was
 odometry rejection, not evidence for a calibrated replacement closure covariance.
 The native 400-keyframe/six-alias regression checks every odometry edge against
 0.1 m and 1 degree; this protects the chain without retuning hardware noise.
+
+The intra-robot admission rotation cap is 0.5 rad (hardware and simulation).
+The per-metre sigmas remain 0.10 m/m and 0.005 rad/m: tightening them needs
+real-odometry drift qualification. The captured 615→229 90-degree junction
+alias is now rejected; 437→417 remains admitted. The 1548→1359 translational
+alias (12.7 m error over 83.8 m of path) is still admitted by this gate alone;
+it would require the unapproved translation-sigma tightening to reject it.
