@@ -184,6 +184,35 @@ def test_a_robot_that_moves_resets_the_stuck_limit(monkeypatch):
     planner._fail_if_current.assert_called_once_with(UNLINKED_POSE, 9)
 
 
+def test_map_pose_movement_resets_the_stuck_limit_without_odom_pose(monkeypatch):
+    explorer, planner, exploration, _targets = rig(monkeypatch)
+    # As in adapter_sim: no _odom_pose, only map_pose().
+    del explorer.bridge._odom_pose
+    pose = {"x": 0.0, "y": 0.0}
+    explorer.bridge.map_pose = lambda: dict(pose)
+    explorer.begin({"x": 40.0, "y": 3.0}, {"x": 38.0, "y": 2.0})
+    probe_unlinked(explorer, planner, 5)
+    pose["x"] = 0.6
+    probe_unlinked(explorer, planner, 5)
+    assert explorer.active and exploration.active
+    planner._fail_if_current.assert_not_called()
+    probe_unlinked(explorer, planner, 1)
+    planner._fail_if_current.assert_called_once_with(UNLINKED_POSE, 9)
+
+
+def test_probes_without_a_robot_pose_do_not_count_toward_the_stuck_limit(
+    monkeypatch,
+):
+    explorer, planner, exploration, _targets = rig(monkeypatch)
+    del explorer.bridge._odom_pose
+    explorer.bridge.map_pose = Mock(side_effect=RuntimeError("no pose"))
+    explorer.begin({"x": 40.0, "y": 3.0}, {"x": 38.0, "y": 2.0})
+    probe_unlinked(explorer, planner, 20)
+    assert explorer.active and exploration.active
+    assert explorer.last_probe_reason == UNLINKED_POSE
+    planner._fail_if_current.assert_not_called()
+
+
 def test_goal_side_refusals_do_not_count_toward_the_stuck_limit(monkeypatch):
     explorer, planner, exploration, _targets = rig(monkeypatch)
     explorer.begin({"x": 40.0, "y": 3.0}, {"x": 38.0, "y": 2.0})

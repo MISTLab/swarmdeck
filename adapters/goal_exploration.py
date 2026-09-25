@@ -186,28 +186,36 @@ class GoalExploration:
             self._stuck = None
             return False
         x, y = self._robot_xy()
+        if x is None:
+            # Without a pose, movement cannot be ruled out: do not count it.
+            return False
         now = time.monotonic()
         if self._stuck is not None:
             x0, y0, since, probes = self._stuck
-            moved = (
-                x is not None
-                and x0 is not None
-                and math.hypot(x - x0, y - y0) >= STUCK_MOVE_M
-            )
-            if not moved:
+            if math.hypot(x - x0, y - y0) < STUCK_MOVE_M:
                 self._stuck = (x0, y0, since, probes + 1)
                 return probes + 1 >= STUCK_PROBES or now - since >= self.stuck_s
         self._stuck = (x, y, now, 1)
         return False
 
     def _robot_xy(self):
-        pose = getattr(self.bridge, "_odom_pose", None)
+        """The robot's position from the adapter's map_pose(), else odometry."""
+        read = getattr(self.bridge, "map_pose", None)
+        try:
+            pose = read() if callable(read) else None
+        except Exception:
+            pose = None
+        if not isinstance(pose, dict):
+            pose = getattr(self.bridge, "_odom_pose", None)
         if not isinstance(pose, dict):
             return None, None
         try:
-            return float(pose["x"]), float(pose["y"])
+            x, y = float(pose["x"]), float(pose["y"])
         except (KeyError, TypeError, ValueError):
             return None, None
+        if not (math.isfinite(x) and math.isfinite(y)):
+            return None, None
+        return x, y
 
     def _fail_wedged(self, run, reason):
         with getattr(self.bridge, "_goal_lock", nullcontext()):
