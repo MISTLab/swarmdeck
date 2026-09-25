@@ -196,10 +196,22 @@ their part.
 - A Stop or Stop All that reached the robot before the link dropped still
   holds. Losing the link never restarts anything.
 - When the link returns, the adapter reconnects and sends `hello` as usual,
-  and the operator has control again.
+  and the operator has control again. Reconnecting can take up to 30 s after
+  the link returns, because the adapter's reconnect backoff doubles up to
+  `RECONNECT_BACKOFF_MAX_S`. Until then the robot carries on with its
+  autonomous work and a Stop cannot reach it.
 
 Out of contact, SwarmDeck cannot stop the robot, so the physical e-stop
 remains the safety authority.
+
+A Stop sent just after the link drops can look delivered: the server's socket
+can accept it for some seconds before it notices the link is gone. The server
+therefore counts a stop to a robot that is not online as undelivered and raises
+the `stop_all_undelivered` alert. A delivered stop stays unconfirmed until the
+robot reports itself stopped (`estop`, or `idle` with no route or exploration
+running). If that does not happen within 5 s, the UI shows the alert "Stop not
+confirmed by <robot>: it may be out of contact and still moving. Use the
+physical e-stop."
 
 ### Goal lock and the ROS spin thread
 

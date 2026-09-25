@@ -11,9 +11,11 @@ resumes automatically.
 
 Losing the operator link does not end exploration. A robot out of radio
 contact keeps exploring and following its route; only teleop stops. A Stop or
-Stop All that reached the robot before the link dropped still holds. When the
-link returns the operator has control again. Out of contact, the physical
-e-stop is the safety authority. See
+Stop All that reached the robot before the link dropped still holds. A Stop
+sent just after the link drops can look delivered; the UI warns when a robot
+does not confirm a stop within 5 s. When the link returns the operator has
+control again, up to 30 s later while the adapter's reconnect backoff runs.
+Out of contact, the physical e-stop is the safety authority. See
 [operator link loss](../../adapters/protocol/README.md#operator-link-loss).
 
 The button is disabled unless the adapter advertises `explore`. Enable this only

@@ -68,9 +68,15 @@ A robot that loses its link to SwarmDeck stops teleop and keeps doing any
 autonomous work: exploration, a navigate goal, Return Home or exploring toward
 a goal. SwarmDeck cannot stop a robot it cannot reach. A Stop or Stop All
 already delivered before the link dropped still holds, but one sent while the
-robot is out of contact does not reach it. The physical e-stop remains the
+robot is out of contact does not reach it. A Stop sent just after the link
+drops can look delivered, so the UI now warns when a robot does not confirm a
+stop within 5 s: "Stop not confirmed by <robot>: it may be out of contact and
+still moving. Use the physical e-stop." A stop to a robot that is not online
+raises the "STOP did not reach" alert instead. The physical e-stop remains the
 safety authority whenever a robot is out of contact. When the link returns the
-adapter reconnects and the operator has control again. The details are in
+adapter reconnects and the operator has control again, which can take up to
+30 s after the link returns because of the adapter's reconnect backoff. Until
+then the robot carries on and a Stop cannot reach it. The details are in
 [operator link loss](../../adapters/protocol/README.md#operator-link-loss).
 
 ## Adapter running but robot offline
