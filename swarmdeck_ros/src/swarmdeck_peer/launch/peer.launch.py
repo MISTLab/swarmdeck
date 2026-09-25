@@ -93,6 +93,14 @@ def generate_launch_description():
     inter_robot_overrides = (
         {} if inter_robot_closures else {"frontend.inter_robot_loop_closure_budget": 0}
     )
+    # Simulation drift is measured; hardware keeps the YAML's 0.10 until
+    # qualified. ROS simulated time alone may mean a hardware bag replay.
+    # See docs/operations/known-issues.md#folded-c-slam-maps-in-repetitive-tunnels.
+    odometry_overrides = (
+        {"frontend.registration_odom_translation_sigma_per_m": 0.02}
+        if capture_provider == "simulation"
+        else {}
+    )
     store_root = Path(os.environ.get("SWARMDECK_MAP_STORE", "/maps"))
     # Startup is the one point guaranteed to run before any node opens this
     # peer's stores: reclaim old missions under store_root and fold back the
@@ -130,6 +138,7 @@ def generate_launch_description():
             "frontend.pointcloud_topic": f"/r{index}/normalized_cloud",
             "frontend.keyframe_min_subscribers": 2,
             **inter_robot_overrides,
+            **odometry_overrides,
             "backend.max_waiting_time_sec": 30,
             # Correction TF is owned by the downstream solution adapter. The
             # experimental upstream reference-frame TF is never a second authority.
