@@ -196,6 +196,20 @@ PROX_GROUND_FILTER_CAP = 0.15
 # it fleet-wide as fleet.cliff_max_slope_deg. MGG plans descents up to its own
 # max_inclination (30 deg), so Nav2 can now block a route down 18-30 deg.
 CLIFF_MAX_SLOPE_DEG = 18.0
+# Rise input for Nav2, the cliff rule's mirror (diag-live1 Q5: a Scout drove
+# one side up a 0.25 m bank to 26 deg of roll, a Bunker a corner up a wall's
+# base cove). The body-plane band above hid the first 0.15 m of both, and it
+# rolled with the robot as a track climbed, so the rest of the bank kept
+# looking flat. A return under the band, within RISE_REACH of the footprint,
+# whose gravity-aligned height above the nearest footprint edge's contact
+# exceeds max(RISE_MIN_HEIGHT, d * tan(max_slope)), with d its horizontal
+# distance from that edge, is an obstacle too. Measured from the edge rather
+# than from base_link, a robot standing on or across a 16 deg ramp sees the
+# ramp rise at 16 deg, under the line, however it is tilted. The rule only
+# adds obstacles: seen from level ground, the band still marks an up-ramp
+# where it rises 0.15 m, until the robot pitches onto it.
+RISE_MIN_HEIGHT = 0.05
+RISE_REACH = 1.0
 
 
 def _cliff_max_slope_deg(value) -> float:
@@ -231,6 +245,8 @@ def proximity_spec(
         "prox_range_max": spec.prox_range_max,
         "cliff_min_drop": spec.max_step_height,
         "cliff_max_slope": math.radians(cliff_max_slope_deg),
+        "footprint_half_length": spec.length / 2.0,
+        "footprint_half_width": spec.width / 2.0,
     }
 
 
@@ -320,6 +336,15 @@ def project_laserscan_proximity(
     return ranges
 
 
+def _unit_quaternion(pose: tuple[float, ...]) -> tuple[float, float, float, float]:
+    """The pose's (w, x, y, z) orientation, normalized."""
+    qw, qx, qy, qz = (float(value) for value in pose[3:7])
+    norm = math.sqrt(qw * qw + qx * qx + qy * qy + qz * qz)
+    if not math.isfinite(norm) or norm < 1e-12:
+        raise ValueError("odometry quaternion is not finite")
+    return tuple(value / norm for value in (qw, qx, qy, qz))
+
+
 def _flatten_to_navigation(
     hit_pts: np.ndarray,
     lidar_x: float,
@@ -337,11 +362,7 @@ def _flatten_to_navigation(
     px = hit_pts["x"] + lidar_x
     py = hit_pts["y"]
     pz = hit_pts["z"] + lidar_z
-    qw, qx, qy, qz = (float(value) for value in pose[3:7])
-    norm = math.sqrt(qw * qw + qx * qx + qy * qy + qz * qz)
-    if not math.isfinite(norm) or norm < 1e-12:
-        raise ValueError("odometry quaternion is not finite")
-    qw, qx, qy, qz = (value / norm for value in (qw, qx, qy, qz))
+    qw, qx, qy, qz = _unit_quaternion(pose)
     r00 = 1.0 - 2.0 * (qy * qy + qz * qz)
     r01 = 2.0 * (qx * qy - qz * qw)
     r02 = 2.0 * (qx * qz + qy * qw)
@@ -405,12 +426,15 @@ def project_laserscan_proximity_navigation(
     prox_range_max: float = 8.0,
     cliff_min_drop: float | None = None,
     cliff_max_slope: float | None = None,
+    footprint_half_extents: tuple[float, float] | None = None,
 ) -> np.ndarray:
     """Flatten the safety projection while retaining its support-relative gate.
 
     With ``cliff_min_drop`` and ``cliff_max_slope`` (radians) given, a drop-off
-    is an obstacle too: see CLIFF_MAX_SLOPE_DEG. A scan with no such return is
-    projected exactly as without them.
+    is an obstacle too: see CLIFF_MAX_SLOPE_DEG. With ``cliff_max_slope`` and
+    ``footprint_half_extents`` (half length, half width) given, so is a rise
+    steeper than the same slope next to the footprint: see RISE_MIN_HEIGHT.
+    A scan with neither is projected exactly as without them.
     """
     if hit_pts.size == 0:
         return np.full(SCAN_BEAMS, np.inf, dtype=np.float32)
@@ -418,6 +442,16 @@ def project_laserscan_proximity_navigation(
     mask = (pz_floor >= prox_min_height) & (
         pz_floor <= PROX_MAX_HEIGHT + PROX_HEIGHT_EPSILON
     )
+    if cliff_max_slope is not None and footprint_half_extents is not None:
+        mask |= _rise_mask(
+            hit_pts,
+            pz_floor,
+            prox_min_height,
+            lidar_x,
+            pose,
+            footprint_half_extents,
+            cliff_max_slope,
+        )
     points = hit_pts[mask]
     if cliff_min_drop is not None and cliff_max_slope is not None:
         crossings = _cliff_crossings(
@@ -434,6 +468,65 @@ def project_laserscan_proximity_navigation(
         return np.full(SCAN_BEAMS, np.inf, dtype=np.float32)
     x, y = _flatten_to_navigation(points, lidar_x, lidar_z, pose)
     return _ranges_from_xy(x, y, prox_range_max)
+
+
+def _rise_mask(
+    hit_pts: np.ndarray,
+    pz_floor: np.ndarray,
+    band_floor: float,
+    lidar_x: float,
+    pose: tuple[float, ...],
+    footprint_half_extents: tuple[float, float],
+    max_slope: float,
+) -> np.ndarray:
+    """Returns under the body band rising more steeply than ``max_slope``.
+
+    Only hits less than ``band_floor`` above the support plane are examined:
+    the band marks everything above it. Each is taken relative to the
+    nearest point of the footprint rectangle on the support plane, then
+    rotated by the capture attitude: its height is the vertical component
+    and ``d`` the horizontal rest.
+    """
+    half_length, half_width = footprint_half_extents
+    qw, qx, qy, qz = _unit_quaternion(pose)
+    # The world-z row of the rotation; yaw does not enter it.
+    r20 = 2.0 * (qx * qz - qy * qw)
+    r21 = 2.0 * (qy * qz + qx * qw)
+    r22 = 1.0 - 2.0 * (qx * qx + qy * qy)
+    # Skip hits too low to qualify, on their support-plane height z alone.
+    # With the body tilted t from level, a hit within RISE_REACH of the edge
+    # is at most (RISE_REACH + |z| sin t) / cos t from it in the body plane,
+    # so its height is at most z cos t + that * sin t. Solved for z: `lowest`.
+    rise = np.zeros(hit_pts.shape, dtype=bool)
+    lift = (
+        RISE_REACH * math.sqrt(max(1.0 - r22 * r22, 0.0)) / r22
+        if r22 > 0.0
+        else math.inf
+    )
+    if lift <= RISE_MIN_HEIGHT:
+        lowest = (RISE_MIN_HEIGHT - lift) * r22
+    elif r22 > math.sqrt(0.5):
+        lowest = (RISE_MIN_HEIGHT - lift) * r22 / (2.0 * r22 * r22 - 1.0)
+    else:
+        lowest = -math.inf
+    lowest -= PROX_HEIGHT_EPSILON
+    candidates = (pz_floor > lowest) & (pz_floor < band_floor)
+    if not candidates.any():
+        return rise
+    pz = pz_floor[candidates]
+    px = hit_pts["x"][candidates] + lidar_x
+    py = hit_pts["y"][candidates]
+    dx = px - np.clip(px, -half_length, half_length)
+    dy = py - np.clip(py, -half_width, half_width)
+    height = r20 * dx + r21 * dy + r22 * pz
+    # d squared; height > d tan(max_slope) is compared squared, as height > 0.
+    run_sq = dx * dx + dy * dy + pz * pz - height * height
+    rise[candidates] = (
+        (run_sq <= RISE_REACH * RISE_REACH)
+        & (height > RISE_MIN_HEIGHT)
+        & (height * height > run_sq * math.tan(max_slope) ** 2)
+    )
+    return rise
 
 
 def _cliff_crossings(
@@ -716,6 +809,7 @@ def _project_rays(
                 prox_range_max=robot.prox_range_max,
                 cliff_min_drop=robot.cliff_min_drop,
                 cliff_max_slope=robot.cliff_max_slope,
+                footprint_half_extents=robot.footprint_half_extents,
             ).tolist()
         )
     return products
@@ -786,6 +880,10 @@ class RobotInterface:
         self.prox_range_max = float(spec["prox_range_max"])
         self.cliff_min_drop = float(spec["cliff_min_drop"])
         self.cliff_max_slope = float(spec["cliff_max_slope"])
+        self.footprint_half_extents = (
+            float(spec["footprint_half_length"]),
+            float(spec["footprint_half_width"]),
+        )
 
         self.pub_points = node.create_publisher(
             PointCloud2, f"/{ns}/scan/points", reliable
