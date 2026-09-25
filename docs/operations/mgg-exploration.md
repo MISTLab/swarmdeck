@@ -480,7 +480,9 @@ ramp. Spot may cross rock faces. Every simulated platform reverses through the
 sim Nav2 DWB (`min_vel_x` -0.15).
 
 The planner and PCI both use `reach_distance` 0.3 m, MGG's default; SwarmDeck
-sets it on neither, so they agree.
+sets it on neither, so they agree. That agreement also relies on MGG's
+`bistro.yaml`, the planner's base parameters in the MGG image, not setting it;
+`test_planner_and_pci_share_mgg_default_reach` checks only SwarmDeck's overrides.
 
 Hardware keeps MGG's defaults unless the robot config sets
 `exploration.planner.max_footprint_tilt_deg`, `max_footprint_step_m` or
