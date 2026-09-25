@@ -154,6 +154,7 @@ COPY deploy/patches/cslam-gnc-known-inliers.patch /tmp/cslam-gnc-known-inliers.p
 # robot not linked to robot 0 by an inter-robot closure was never optimized
 # and its intra-robot loop closures never corrected its drift. It now defers
 # only to a robot it is linked to; unlinked robots optimize their own graph.
+# It adds a request id to RobotIds and PoseGraph, so every peer needs this image.
 COPY deploy/patches/cslam-optimizer-election.patch /tmp/cslam-optimizer-election.patch
 RUN cd src && git apply --check /tmp/cslam-solution-version.patch \
     && git apply /tmp/cslam-solution-version.patch \

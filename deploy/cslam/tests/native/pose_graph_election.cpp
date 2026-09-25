@@ -556,6 +556,83 @@ bool equal_clock_prefers_priority(bool new_owner_first) {
                    std::to_string(m.applied_optimizer_id_));
 }
 
+// Review r1: robot 0's collection must not be satisfied by an older graph
+// from robot 1 on the shared topic, here a delayed reply to robot 0's
+// previous request, carrying a clock from before robot 1's revocation.
+// Robot 1 is solving {1,2}; the 0-2 closure reaches robots 0 and 2 only;
+// robot 0 requests, the stale reply and robot 2's reply arrive, and robot 1
+// shares {1,2} before it handles robot 0's request. Robot 0 waits for robot
+// 1's reply to this request, so its result orders strictly after the escaped
+// one; robots 1 and 2 end on it whether the escaped result arrives before
+// robot 0's (as delivered) or after it (delivered again at the end).
+bool stale_reply_does_not_satisfy_collection() {
+  std::cout << "a stale reply from robot 1 arrives before robot 0's request is handled" << std::endl;
+  Fleet fleet;
+  for (auto &robot : fleet.robots) robot->drive_straight();
+  fleet.link_robots(1, 2);
+  bool ok = fleet.wait_for_discovery();
+  // Robot 1's reply to robot 0's previous request, still in flight.
+  cslam_common_interfaces::msg::RobotIds previous;
+  fleet.manager(0).epochs_->stamp(previous);
+  previous.ids = {1, 2, 0};
+  previous.request_id = fleet.manager(0).request_id_;
+  const auto stale = fleet.manager(1).fill_pose_graph_msg(previous);
+  fleet.start_round(*fleet.robots[1]);
+  ok &= fleet.step_until(1, solving);
+  fleet.manager(1).optimization_result_.wait();
+  fleet.link_robots(0, 2, {0, 2});
+  fleet.start_round(*fleet.robots[0]);
+  fleet.manager(0).optimization_loop_callback();  // requests robots 1 and 2
+  fleet.manager(1).pose_graph_publisher_->publish(stale);
+  for (int i = 0; i < 100 && !fleet.manager(0).received_pose_graphs_[2]; ++i) {
+    rclcpp::spin_some(fleet.robots[0]->node);
+    rclcpp::spin_some(fleet.robots[2]->node);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  for (int i = 0; i < 20; ++i) {
+    rclcpp::spin_some(fleet.robots[0]->node);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  ok &= check(fleet.manager(0).received_pose_graphs_[2] && !fleet.manager(0).received_pose_graphs_[1] &&
+                  fleet.manager(0).optimizer_state_ == OptimizerState::WAITING_FOR_NEIGHBORS_POSEGRAPHS,
+              "robot 0 ignores the stale graph and waits for robot 1's reply");
+  fleet.manager(1).optimization_loop_callback();  // robot 1 shares {1,2} first
+  // Robot 0 runs before robot 1 handles its request: had it accepted the
+  // stale graph, it would share now, at the escaped result's clock.
+  for (int i = 0; i < 200 && !idle(fleet.manager(0)); ++i) {
+    fleet.manager(0).optimization_loop_callback();
+    if (solving(fleet.manager(0))) fleet.manager(0).optimization_result_.wait();
+    rclcpp::spin_some(fleet.robots[0]->node);
+    rclcpp::spin_some(fleet.robots[2]->node);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  ok &= fleet.step_until(0, idle);
+  fleet.settle();
+  const Result *escaped = nullptr;
+  uint64_t owner = 0;
+  for (const auto &report : fleet.robots[2]->reports) {
+    if (report.optimizer_robot_id == 1) escaped = &report;
+    if (report.optimizer_robot_id == 0) owner = report.solution_clock;
+  }
+  ok &= check(escaped && owner > escaped->solution_clock,
+              "robot 0's result orders strictly after the escaped one, " + std::to_string(owner) +
+                  " > " + (escaped ? std::to_string(escaped->solution_clock) : "none"));
+  auto on_owner = [&fleet, owner](const std::string &when) {
+    return check(fleet.manager(1).applied_optimizer_id_ == 0 &&
+                     fleet.manager(2).applied_optimizer_id_ == 0 &&
+                     fleet.manager(2).applied_solution_clock_ == owner &&
+                     fleet.manager(2).origin_robot_id_ == 0,
+                 "robots 1 and 2 on robot 0's solution, escaped result " + when);
+  };
+  ok &= on_owner("delivered first");
+  if (escaped) {
+    const auto late = std::make_shared<const Result>(*escaped);
+    fleet.manager(2).optimized_estimates_callback(late);
+    ok &= on_owner("delivered again after robot 0's");
+  }
+  return ok;
+}
+
 int main(int argc, char **argv) {
   rclcpp::init(argc, argv);
   bool ok = unlinked_robots_optimize_alone();
@@ -567,6 +644,7 @@ int main(int argc, char **argv) {
   ok &= unacknowledged_link_is_not_solved();
   ok &= delayed_link_during_solve_is_revoked();
   ok &= escaped_result_orders_before_the_owner();
+  ok &= stale_reply_does_not_satisfy_collection();
   ok &= equal_clock_prefers_priority(false);
   ok &= equal_clock_prefers_priority(true);
   rclcpp::shutdown();

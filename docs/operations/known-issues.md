@@ -186,8 +186,11 @@ Consequences and hardware impact:
   received yet can leave the two sets apart for one round. A robot that
   learns of a link to a robot with priority in the middle of a round skips
   the round or drops its result. A request for its graph from a robot with
-  priority also counts as learning of the link. At most one overlapping
-  result can escape per handover, and it orders before the owner's. At an
+  priority also counts as learning of the link. The owner collects only
+  replies to its current request (`request_id` in `RobotIds` and
+  `PoseGraph`, a message change that every peer image must share). So at
+  most one overlapping result can escape per handover, and it orders
+  strictly before the owner's. At an
   equal solution clock, peers and the bridge prefer the optimizer with the
   election's priority (lowest origin id, then lowest optimizer id), so the
   new owner wins in either delivery order.

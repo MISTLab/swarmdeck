@@ -68,10 +68,19 @@
     view of the closures catches up. An applied solution from a robot with
     priority claims it the same way. A reply naming no link cannot join the
     requester's set, so it does not claim the robot.
+  - Replies are correlated with the request. `RobotIds.request_id` names
+    the requester's collection round (random start, incremented each round).
+    `PoseGraph.requester_robot_id` and `PoseGraph.request_id` echo it, and
+    only a reply to this round's request is collected. Without that, an
+    older graph on the shared `/cslam/pose_graph` topic (a delayed reply to
+    an earlier round or to another robot) could complete a collection with
+    a clock from before the robot's revocation. Both owners would then
+    publish at the same clock (review r1). This changes the two messages
+    (new fields, defaults 0), so every peer must run the same image.
   - One interleaving remains: the robot shares its result after the request
     was sent but before it handles it. That result precedes the reply, and
-    the reply carries its solution clock, so the owner's result has a higher
-    clock. The peers (`applied_solution_clock_`) and the bridge
+    the reply to this request carries its solution clock, so the owner's
+    result has a strictly higher clock. The peers (`applied_solution_clock_`) and the bridge
     (`autonomy/cslam.py`, `solver_rank`) then adopt the owner's result. At most
     one result escapes per handover, because a robot shares at most one result
     per round.
@@ -93,8 +102,13 @@
     during a solve, a robot that has not yet received the closure, and a link
     reported by only one side. It also checks the review r0 race: a closure
     that reaches robots 0 and 2 but not robot 1 while robot 1 solves {1,2},
-    where robot 1 must publish nothing. Finally, it checks that an escaped
-    result orders before the owner's.
+    where robot 1 must publish nothing. It checks that an escaped result
+    orders before the owner's. It covers review r1: a stale reply from robot
+    1 arrives before robot 0's request is handled, and robot 0 must still
+    wait and order strictly after the escaped result, with robots 1 and 2
+    ending on robot 0's solution in either delivery order. Finally, it
+    checks the equal-clock tie-break in both orders. The native build needs
+    the patched `cslam_common_interfaces`, which the image provides.
 
 The bridge normalizes directly in the cloud callback and flushes captures on
 keyframe and raw-provenance events. Each DDS-delivered cloud is now considered:
