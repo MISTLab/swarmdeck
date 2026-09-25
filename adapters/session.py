@@ -88,14 +88,21 @@ _projections: set[asyncio.Task] = set()
 async def answer_pixel_projection(
     bridge: Any, msg: dict[str, Any], loop: asyncio.AbstractEventLoop, send: Callable
 ) -> None:
-    """Answer one `project_pixel` with a `pixel_projection` carrying the point."""
+    """Answer one `project_pixel` with a `pixel_projection`.
+
+    The bridge's `project_pixel(u, v)` returns `(point, reason)`: the point,
+    or None and why.
+    """
     fn = getattr(bridge, "project_pixel", None)
-    point = None
+    point, reason = None, "no_depth"
     if callable(fn):
         try:
-            point = await loop.run_in_executor(None, fn, msg.get("u"), msg.get("v"))
+            point, reason = await loop.run_in_executor(
+                None, fn, msg.get("u"), msg.get("v")
+            )
         except Exception as exc:
             _emit(bridge, "warning", f"Camera click projection failed: {exc}")
+            point, reason = None, "no_depth"
     try:
         await send(
             {
@@ -103,6 +110,7 @@ async def answer_pixel_projection(
                 "robot_id": bridge.id,
                 "request_id": msg.get("request_id"),
                 "point": point,
+                "reason": None if point is not None else reason,
             }
         )
     except Exception:

@@ -424,8 +424,9 @@ def test_a_camera_click_becomes_the_ground_point_under_it(sim_module, bridge):
     bridge._camera_info = camera_info()
     clicked(bridge)
 
-    point = bridge.project_pixel(40 / 64, 24 / 48)
+    point, reason = bridge.project_pixel(40 / 64, 24 / 48)
 
+    assert reason is None
     assert set(point) == {"x", "y"}
     assert point["x"] == pytest.approx(CAM_X + 2.0, abs=0.02)
     # 7.5 px right of the optical centre at 2 m, through the 1.2 rad lens.
@@ -437,7 +438,7 @@ def test_a_camera_click_on_open_sky_has_no_point(sim_module, bridge):
     bridge._camera_info = camera_info()
     clicked(bridge)
 
-    assert bridge.project_pixel(0.5, 0.2) is None
+    assert bridge.project_pixel(0.5, 0.2) == (None, "no_depth")
 
 
 def test_a_camera_click_beyond_the_depth_range_has_no_point(sim_module, bridge):
@@ -445,7 +446,7 @@ def test_a_camera_click_beyond_the_depth_range_has_no_point(sim_module, bridge):
     bridge._camera_info = camera_info()
     clicked(bridge)
 
-    assert bridge.project_pixel(0.5, 0.5) is None
+    assert bridge.project_pixel(0.5, 0.5) == (None, "no_depth")
 
 
 def test_a_camera_click_on_stale_depth_waits_then_has_no_point(
@@ -459,16 +460,43 @@ def test_a_camera_click_on_stale_depth_waits_then_has_no_point(
     bridge._camera_info = camera_info()
     clicked(bridge, sec=11)
 
-    assert bridge.project_pixel(0.5, 0.5) is None
+    assert bridge.project_pixel(0.5, 0.5) == (None, "stale_depth")
 
 
-def test_a_camera_click_without_depth_waits_then_has_no_point(
+def test_a_camera_click_before_the_first_depth_frame_says_depth_is_starting(
     sim_module, bridge, monkeypatch
 ):
     monkeypatch.setattr(sim_module, "PIXEL_PROJECTION_WAIT_S", 0.1)
     clicked(bridge)
 
-    assert bridge.project_pixel(0.5, 0.5) is None
+    assert bridge.project_pixel(0.5, 0.5) == (None, "depth_starting")
+
+
+def test_a_cold_depth_stream_gets_the_first_frame_wait(sim_module):
+    """A first subscription took 2.5 s to deliver on tuf."""
+    assert sim_module.PIXEL_PROJECTION_WAIT_S >= 3.0
+
+
+def test_a_camera_click_gets_the_first_depth_frame_that_arrives(
+    sim_module, bridge, monkeypatch
+):
+    clicked(bridge)
+    bridge._camera_info = camera_info()
+    depth = scene()
+    depth[20:28, 28:36] = 2.0
+    polls = []
+
+    def arrives_on_third_poll(seconds):
+        polls.append(seconds)
+        if len(polls) == 3:
+            bridge._camera_depth = depth_image(depth)
+
+    monkeypatch.setattr(sim_module.time, "sleep", arrives_on_third_poll)
+
+    point, reason = bridge.project_pixel(0.5, 0.5)
+
+    assert reason is None and point is not None
+    assert len(polls) == 3
 
 
 def test_camera_goal_mode_opens_depth_only_while_armed(sim_module, bridge, monkeypatch):
@@ -524,7 +552,7 @@ def test_a_disarm_that_overtakes_a_click_keeps_its_depth_open(
     bridge._camera_info = camera_info()
     answer = []
     worker = threading.Thread(
-        target=lambda: answer.append(bridge.project_pixel(40 / 64, 24 / 48))
+        target=lambda: answer.append(bridge.project_pixel(40 / 64, 24 / 48)[0])
     )
     worker.start()
     for _ in range(200):

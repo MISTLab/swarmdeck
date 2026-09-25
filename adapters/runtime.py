@@ -480,11 +480,12 @@ class AdapterPixelProjectionMixin:
     """Answer `project_pixel`: where an operator's camera click lies on the map.
 
     This is the detection projection read over a small window around the
-    click, so the bridge's `_depth_map_position` applies its own depth range,
-    freshness and TF refusals. A click has no colour frame of its own, so
-    freshness is judged against the bridge clock now (`_clock_header`). The
-    point comes back in the navigation frame with its height dropped, or as
-    None when there is no valid depth at the click.
+    click, so the bridge's `_depth_hit` applies its own depth range, freshness
+    and TF refusals. A click has no colour frame of its own, so freshness is
+    judged against the bridge clock now (`_clock_header`). The answer is the
+    point in the navigation frame with its height dropped and no reason, or
+    no point and the reason: `no_depth`, `stale_depth`, `no_tf` or
+    `depth_starting` (see adapters/protocol/README.md).
     """
 
     def _clock_header(self):
@@ -493,11 +494,13 @@ class AdapterPixelProjectionMixin:
 
         return SimpleNamespace(stamp=self.node.get_clock().now().to_msg())
 
-    def project_pixel(self, u: float, v: float) -> dict[str, float] | None:
+    def project_pixel(
+        self, u: float, v: float
+    ) -> tuple[dict[str, float] | None, str | None]:
         bbox = click_bbox(u, v)
         if bbox is None:
-            return None
-        return self._depth_map_position(bbox, self._clock_header())
+            return None, "no_depth"
+        return self._depth_hit(bbox, self._clock_header())
 
 
 class AdapterLinkMixin:

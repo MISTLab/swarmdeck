@@ -226,7 +226,7 @@ def test_a_camera_click_is_answered_without_holding_up_a_stop():
     def project_pixel(u, v):
         release.wait(2.0)
         calls.append((u, v))
-        return {"x": 3.0, "y": -1.0}
+        return {"x": 3.0, "y": -1.0}, None
 
     bridge = SimpleNamespace(
         id="robot_0",
@@ -255,6 +255,7 @@ def test_a_camera_click_is_answered_without_holding_up_a_stop():
             "robot_id": "robot_0",
             "request_id": "q1",
             "point": {"x": 3.0, "y": -1.0},
+            "reason": None,
         }
     ]
 
@@ -274,6 +275,28 @@ def test_a_camera_click_on_a_bridge_that_cannot_project_answers_no_point():
 
     asyncio.run(run())
     assert sent[0]["point"] is None and sent[0]["request_id"] == "q2"
+    assert sent[0]["reason"] == "no_depth"
+
+
+def test_a_camera_click_forwards_the_reason_there_is_no_point():
+    sent = []
+
+    async def send(payload):
+        sent.append(payload)
+
+    bridge = SimpleNamespace(
+        id="robot_0", project_pixel=lambda u, v: (None, "depth_starting")
+    )
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        click = {"type": "project_pixel", "request_id": "q3", "u": 0.5, "v": 0.5}
+        await dispatch_command(bridge, click, loop, send)
+        while not sent:
+            await asyncio.sleep(0.001)
+
+    asyncio.run(run())
+    assert (sent[0]["point"], sent[0]["reason"]) == (None, "depth_starting")
 
 
 def test_camera_goal_arming_reaches_the_bridge():

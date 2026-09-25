@@ -99,18 +99,33 @@ cloud fallback, the same range, freshness and TF refusals), and answers on the
 same socket:
 
 ```jsonc
-{ "type": "pixel_projection", "robot_id": "robot_0", "request_id": "9f1c…", "point": {"x": 3.1, "y": -0.4} }
+{ "type": "pixel_projection", "robot_id": "robot_0", "request_id": "9f1c…", "point": {"x": 3.1, "y": -0.4}, "reason": null }
+{ "type": "pixel_projection", "robot_id": "robot_0", "request_id": "9f1c…", "point": null, "reason": "no_depth" }
 ```
 
-`point` is the ground point in the navigation frame, with its height dropped,
-or `null` when there is no valid depth at the click. The backend then sends an
-ordinary `navigate` objective under the rules of `POST /api/robot/{id}/goal`.
+`point` is the ground point in the navigation frame, with its height dropped.
+It is `null` when there is no valid depth at the click, and `reason` then says
+why, as far as the adapter can tell:
+
+| `reason` | Meaning |
+|---|---|
+| `no_depth` | No valid depth in the window: sky, beyond or nearer than the depth range, no depth stream or intrinsics, or a click outside the frame |
+| `stale_depth` | The newest depth frame is older than the freshness limit |
+| `no_tf` | No transform from the camera into the navigation frame |
+| `depth_starting` | An on-demand depth stream has not delivered a first frame yet |
+
+The dashboard shows "Depth camera starting, try again" for `depth_starting`
+and "No depth at that point" for every other reason. With a point, the backend
+sends an ordinary `navigate` objective under the rules of
+`POST /api/robot/{id}/goal`.
+
 `project_pixel_arm` says camera goal mode is on (or off) for this robot's
 view. An adapter that opens its depth stream only on demand uses it to get the
 stream ready; others ignore it. The simulation adapter without a detector keeps
 the depth subscriptions open while armed or while a click is being projected,
-closes them when disarmed or 60 s after the last arm, and lets a click wait up to 1 s
-for a fresh depth frame.
+and closes them when disarmed or 60 s after the last arm. A click waits up to
+3 s for a fresh depth frame: a first subscription took 2.5 s to deliver on the
+simulation host.
 
 MGG goals are navigation-frame goals. Objective planning resolves and validates
 mapping authority, then sends a trajectory to `FollowPath`; vendor adapters

@@ -102,8 +102,9 @@ DEPTH_MAX_AGE_S = 0.35
 # most this long after the last arm, so a lost disarm cannot leave them open.
 # Seconds of wall time.
 PIXEL_PROJECTION_IDLE_S = 60.0
-# How long a click waits for the first fresh depth frame, seconds.
-PIXEL_PROJECTION_WAIT_S = 1.0
+# How long a click waits for the first fresh depth frame, seconds. A first
+# subscription in the process took 2.5 s to deliver on tuf (DDS discovery).
+PIXEL_PROJECTION_WAIT_S = 3.0
 
 
 def resolve_sim_robot_count(
@@ -494,7 +495,9 @@ class RobotBridge(
         taken = stamp_seconds(getattr(depth, "header", None))
         return now is not None and taken is not None and now - taken <= DEPTH_MAX_AGE_S
 
-    def project_pixel(self, u: float, v: float) -> dict[str, float] | None:
+    def project_pixel(
+        self, u: float, v: float
+    ) -> tuple[dict[str, float] | None, str | None]:
         """Project a camera click, first waiting briefly for fresh depth.
 
         While it is in flight the depth pair stays open (see
@@ -509,6 +512,9 @@ class RobotBridge(
             deadline = time.monotonic() + PIXEL_PROJECTION_WAIT_S
             while not self._depth_is_fresh() and time.monotonic() < deadline:
                 time.sleep(0.05)
+            if self._camera_depth is None or self._camera_info is None:
+                # Nothing arrived yet: the stream is still being brought up.
+                return None, "depth_starting"
             return super().project_pixel(u, v)
         finally:
             with self._pixel_projection_lock:
@@ -524,10 +530,16 @@ class RobotBridge(
         operator has no way to tell those two apart. The hardware adapters make
         the same choice — see adapters/adapter_ros2/adapter_ros2.py.
         """
+        return self._depth_hit(bbox, image_header, polygon)[0]
+
+    def _depth_hit(
+        self, bbox, image_header=None, polygon=None
+    ) -> tuple[dict[str, float] | None, str | None]:
+        """`_depth_map_position`, with the reason when there is no position."""
         depth, info = self._camera_depth, self._camera_info
         if depth is None or info is None:
             self._warn_depth("no depth image or intrinsics yet")
-            return None
+            return None, "no_depth"
 
         # Both streams come off one sensor, so a gap here means one of them has
         # stopped rather than that the two need aligning.
@@ -541,7 +553,7 @@ class RobotBridge(
             self._warn_depth(
                 f"depth is {abs(image_time - depth_time):.2f}s from the colour frame"
             )
-            return None
+            return None, "stale_depth"
 
         camera_point = point_for_depth_image(
             depth,
@@ -552,10 +564,11 @@ class RobotBridge(
             max_range_m=DEPTH_MAX_M,
         )
         if camera_point is None:
-            return None
-        return camera_point_to_map(
+            return None, "no_depth"
+        position = camera_point_to_map(
             camera_point, self.map_pose(), self.camera_x, self.camera_z
         )
+        return position, None if position is not None else "no_depth"
 
     def _warn_depth(self, reason: str) -> None:
         """Say why detections are not reaching the map, at most every 10 s."""

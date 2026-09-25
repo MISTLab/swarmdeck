@@ -1515,8 +1515,9 @@ def test_hardware_camera_click_projects_fresh_depth_into_the_navigation_frame(mo
     bridge = _camera_goal_bridge(mod, now=20.0)
     bridge._camera_depth_image = _depth_image(mod, stamp=19.8, frame="odom")
 
-    point = bridge.project_pixel(0.5, 0.5)
+    point, reason = bridge.project_pixel(0.5, 0.5)
 
+    assert reason is None
     assert set(point) == {"x", "y"}
     assert point["x"] == pytest.approx(0.0, abs=0.3)
     bridge.tf_buffer.lookup_transform.assert_not_called()
@@ -1529,11 +1530,25 @@ def test_hardware_camera_click_refuses_stale_depth(mod):
         mod, stamp=20.0 - max_age - 0.5, frame="odom"
     )
 
-    assert bridge.project_pixel(0.5, 0.5) is None
+    assert bridge.project_pixel(0.5, 0.5) == (None, "stale_depth")
 
 
 def test_hardware_camera_click_outside_the_frame_reads_no_depth(mod):
     bridge = _camera_goal_bridge(mod, now=20.0)
     bridge._camera_depth_image = _depth_image(mod, stamp=20.0, frame="odom")
 
-    assert bridge.project_pixel(1.5, 0.5) is None
+    assert bridge.project_pixel(1.5, 0.5) == (None, "no_depth")
+
+
+def test_hardware_camera_click_reports_a_missing_transform(mod):
+    bridge = _camera_goal_bridge(mod, now=20.0)
+    bridge._camera_depth_image = _depth_image(mod, stamp=20.0, frame="camera")
+    bridge.tf_buffer.lookup_transform.side_effect = RuntimeError("no transform")
+
+    assert bridge.project_pixel(0.5, 0.5) == (None, "no_tf")
+
+
+def test_hardware_camera_click_without_depth_reports_no_depth(mod):
+    bridge = _camera_goal_bridge(mod, now=20.0)
+
+    assert bridge.project_pixel(0.5, 0.5) == (None, "no_depth")

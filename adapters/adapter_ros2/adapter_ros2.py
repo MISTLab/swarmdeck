@@ -673,6 +673,12 @@ class HardwareBridge(
     def _depth_map_position(
         self, bbox, image_header=None, polygon=None
     ) -> dict[str, float] | None:
+        return self._depth_hit(bbox, image_header, polygon)[0]
+
+    def _depth_hit(
+        self, bbox, image_header=None, polygon=None
+    ) -> tuple[dict[str, float] | None, str | None]:
+        """`_depth_map_position`, with the reason when there is no position."""
         perception = self.cfg.get("perception", {})
         image_time = self._stamp_seconds(image_header)
         max_age = float(perception.get("depth_max_age_s", 1.0))
@@ -680,6 +686,8 @@ class HardwareBridge(
         max_range = float(perception.get("depth_max_m", 8.0))
         camera_point = None
         source_header = None
+        # Why there is no point, by the last source that was tried.
+        reason = "no_depth"
 
         depth_image = self._camera_depth_image
         camera_info = self._camera_info
@@ -692,7 +700,9 @@ class HardwareBridge(
                 or abs(image_time - depth_time) <= max_age
             ):
                 extra = self._depth_image_kwargs(depth_header)
-                if extra is not None:
+                if extra is None:
+                    reason = "no_tf"
+                else:
                     configured_scale = perception.get("depth_scale")
                     camera_point = point_for_depth_image(
                         depth_image,
@@ -709,6 +719,8 @@ class HardwareBridge(
                         **extra,
                     )
                     source_header = depth_header
+            else:
+                reason = "stale_depth"
 
         cloud = self._camera_depth_cloud
         if camera_point is None and cloud is not None:
@@ -727,11 +739,14 @@ class HardwareBridge(
                     max_range_m=max_range,
                 )
                 source_header = cloud_header
+                reason = "no_depth"
+            else:
+                reason = "stale_depth"
         if camera_point is None or source_header is None:
-            return None
+            return None, reason
         frame_id = getattr(source_header, "frame_id", "")
         if not frame_id:
-            return None
+            return None, "no_tf"
         try:
             if frame_id == self.navigation_frame:
                 map_point = camera_point
@@ -755,11 +770,11 @@ class HardwareBridge(
                     )
                 map_point = transform_point(camera_point, tf.transform)
             if map_point is None:
-                return None
+                return None, "no_depth"
             return {
                 "x": round(float(map_point[0]), 3),
                 "y": round(float(map_point[1]), 3),
-            }
+            }, None
         except Exception as exc:
             now = time.monotonic()
             if now - self._last_depth_warning_at >= 10.0:
@@ -767,7 +782,7 @@ class HardwareBridge(
                 self.node.get_logger().warn(
                     f"[{self.id}] cannot place camera detection in {self.navigation_frame}: {exc}"
                 )
-            return None
+            return None, "no_tf"
 
     # ------------------------------------------------------------- pose
 

@@ -158,6 +158,7 @@ async def send_navigation_goal(
 
 
 NO_DEPTH_AT_CLICK = "No depth at that point"
+DEPTH_STARTING_AT_CLICK = "Depth camera starting, try again"
 
 
 async def post_robot_camera_goal(robot_id: str, request: Request) -> Any:
@@ -189,10 +190,10 @@ async def post_robot_camera_goal(robot_id: str, request: Request) -> Any:
             {"error": f"Robot '{robot_id}' cannot place goals from its camera"},
             status_code=409,
         )
-    from .pixel_projection import ProjectionUndelivered, project_pixel
+    from .pixel_projection import DEPTH_STARTING, ProjectionUndelivered, project_pixel
 
     try:
-        point = await project_pixel(state.registry, robot_id, u, v)
+        point, reason = await project_pixel(state.registry, robot_id, u, v)
     except ProjectionUndelivered:
         return JSONResponse(
             {"error": f"Failed to send camera goal request to {robot_id}"},
@@ -204,7 +205,17 @@ async def post_robot_camera_goal(robot_id: str, request: Request) -> Any:
             status_code=504,
         )
     if point is None:
-        return JSONResponse({"error": NO_DEPTH_AT_CLICK}, status_code=422)
+        return JSONResponse(
+            {
+                "error": (
+                    DEPTH_STARTING_AT_CLICK
+                    if reason == DEPTH_STARTING
+                    else NO_DEPTH_AT_CLICK
+                ),
+                "reason": reason,
+            },
+            status_code=422,
+        )
     robot = state.registry.robots.get(robot_id)
     if robot is None:
         # Discarded while its answer was awaited.

@@ -22,9 +22,10 @@ CAMERA_GOAL_CAPS = ["navigate", "plan_objective", "camera", "project_pixel"]
 class AdapterSocket:
     """An adapter connection that answers `project_pixel` with `point`."""
 
-    def __init__(self, robot_id, point=None, answer=True, answer_as=None):
+    def __init__(self, robot_id, point=None, answer=True, answer_as=None, reason=None):
         self.robot_id = robot_id
         self.point = point
+        self.reason = reason
         self.answer = answer
         # The socket the answer claims to arrive on; another robot's socket
         # models an answer from a connection that does not own this robot.
@@ -39,6 +40,7 @@ class AdapterSocket:
                 "robot_id": self.robot_id,
                 "request_id": message["request_id"],
                 "point": self.point,
+                "reason": self.reason,
             }
             asyncio.get_running_loop().create_task(
                 handle_adapter_message(reply, self.answer_as or self)
@@ -140,6 +142,28 @@ def test_no_depth_at_the_click_sends_nothing(fleet):
 
     assert response.status_code == 422
     assert response.json()["error"] == "No depth at that point"
+    assert socket.types() == ["project_pixel"]
+
+
+@pytest.mark.parametrize("reason", ["no_depth", "stale_depth", "no_tf", None])
+def test_every_other_reason_reads_as_no_depth(fleet, reason):
+    _, connect = fleet
+    connect("r0", AdapterSocket("r0", point=None, reason=reason))
+
+    response = camera_goal()
+
+    assert response.status_code == 422
+    assert response.json() == {"error": "No depth at that point", "reason": reason}
+
+
+def test_a_depth_camera_still_starting_asks_to_try_again(fleet):
+    _, connect = fleet
+    socket = connect("r0", AdapterSocket("r0", point=None, reason="depth_starting"))
+
+    response = camera_goal()
+
+    assert response.status_code == 422
+    assert response.json()["error"] == "Depth camera starting, try again"
     assert socket.types() == ["project_pixel"]
 
 

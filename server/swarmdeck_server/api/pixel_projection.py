@@ -3,8 +3,9 @@
 The backend sends `project_pixel` with a request id and the click as a
 normalized point of the video frame; the adapter answers on the same socket
 with `pixel_projection`, whose `point` is the ground point in the robot's
-navigation frame, or null when it has no valid depth there. The adapter does
-the projection because it holds the depth image, the intrinsics and the TF.
+navigation frame, or null with a `reason` when it has no valid depth there.
+The adapter does the projection because it holds the depth image, the
+intrinsics and the TF.
 """
 
 from __future__ import annotations
@@ -16,8 +17,11 @@ from uuid import uuid4
 
 from ..bus import stamps
 
-# The adapter waits up to 1 s for a fresh depth frame before it answers.
-PROJECTION_TIMEOUT_S = 3.0
+# The simulation adapter waits up to 3 s for a first depth frame.
+PROJECTION_TIMEOUT_S = 5.0
+
+# The adapter's `reason` when its depth stream is still coming up.
+DEPTH_STARTING = "depth_starting"
 
 # request_id -> (robot_id, future awaiting that robot's answer)
 _pending: dict[str, tuple[str, asyncio.Future]] = {}
@@ -42,8 +46,10 @@ def ground_point(value: Any) -> dict[str, float] | None:
 
 async def project_pixel(
     registry, robot_id: str, u: float, v: float
-) -> dict[str, float] | None:
-    """The robot's ground point under normalized video point (u, v), or None.
+) -> tuple[dict[str, float] | None, str | None]:
+    """The robot's ground point under normalized video point (u, v).
+
+    Returns `(point, None)`, or `(None, reason)` without valid depth.
 
     Raises ProjectionUndelivered when the request cannot be sent and
     TimeoutError when the robot does not answer in time.
@@ -78,4 +84,10 @@ def resolve_pixel_projection(msg: dict[str, Any]) -> None:
     robot_id, future = entry
     if msg.get("robot_id") != robot_id or future.done():
         return
-    future.set_result(ground_point(msg.get("point")))
+    point = ground_point(msg.get("point"))
+    reason = msg.get("reason")
+    future.set_result(
+        (point, None)
+        if point is not None
+        else (None, reason if isinstance(reason, str) else None)
+    )
