@@ -48,11 +48,12 @@ TRANSPORT_DEFAULTS: dict[str, Any] = {
     "route_progress_timeout_s": 30.0,
     "route_progress_min_m": 0.5,
     # Attitude guard (adapters/tilt_guard.py): fail the active controller goal
-    # when the chassis tilts past tilt_limit_deg (terminal for exploration),
+    # when the chassis tilts past tilt_limit_deg (bounded replans), or tilt_terminal_deg (terminal),
     # or tilts up by tilt_rise_deg within tilt_rise_window_s while moving less
     # than tilt_rise_min_progress_m (a no-progress failure, so it replans).
     # Per platform in the robot's config. A limit of 0 disables it.
     "tilt_limit_deg": 25.0,
+    "tilt_terminal_deg": 30.0,
     "tilt_rise_deg": 10.0,
     "tilt_rise_window_s": 3.0,
     "tilt_rise_min_progress_m": 0.1,

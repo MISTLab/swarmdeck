@@ -61,7 +61,7 @@ from adapters.runtime import (
 from adapters.session import run_adapter_session
 from adapters.navigation_result import navigation_failure_reason
 from adapters.route_progress import route_progress_tick
-from adapters.tilt_guard import AttitudeSample, roll_pitch_of
+from adapters.tilt_guard import AttitudeSample, bridge_tilt_guard, roll_pitch_of
 
 from sim_cslam import (
     SLAM_GRAPHS,
@@ -192,6 +192,7 @@ ESCAPE_TIMEOUT_S = 15.0
 # real geometry rather than on a mapping error, and reversing is not the answer.
 ESCAPE_STALL_S = 2.5
 ESCAPE_STALL_DISTANCE = 0.05
+ESCAPE_MAX_TILT_RAD = math.radians(8.0)
 
 # ------------------------------------------------------- Nav2 bringup recovery
 #
@@ -245,6 +246,7 @@ class RobotBridge(
         exploration_config: dict | None = None,
         planning_config: dict | None = None,
         tilt_limit_deg: float | None = None,
+        tilt_terminal_deg: float | None = None,
     ) -> None:
         self.node = node
         self.id = robot_id
@@ -272,6 +274,8 @@ class RobotBridge(
         if tilt_limit_deg is not None:
             # This platform's tilt guard limit; see sim_tilt_limit_deg().
             self.cfg["tilt_limit_deg"] = tilt_limit_deg
+        if tilt_terminal_deg is not None:
+            self.cfg["tilt_terminal_deg"] = tilt_terminal_deg
         self.robot_type = self.cfg["robot_type"]
         self.footprint_radius = self.cfg["footprint_radius"]
         # Where this platform's RGBD camera is bolted, from the same table the
@@ -737,7 +741,44 @@ class RobotBridge(
         self._nav_failure_reason = reason if status == "failed" else None
         self._reset_route_watchdog()
         if status == "failed" and not self._nav_quiet_unknown:
-            self._arm_escape()
+            attitude = self._attitude_sample()
+            tilted = (
+                attitude is not None
+                and max(abs(attitude.roll), abs(attitude.pitch)) > ESCAPE_MAX_TILT_RAD
+            )
+            tilt_failure = isinstance(reason, str) and reason.lower().startswith(
+                "tilt "
+            )
+            guard = bridge_tilt_guard(self)
+            if (
+                not tilt_failure
+                and attitude is not None
+                and guard.enabled
+                and guard.terminal > 0
+                and attitude.tilt >= guard.terminal
+            ):
+                self.node.get_logger().warn(
+                    f"[{self.id}] controller failed at terminal tilt: {reason}"
+                )
+                self._nav_failure_reason = (
+                    f"tilt {math.degrees(attitude.tilt):.0f}° at or beyond the "
+                    f"{math.degrees(guard.terminal):.0f}° terminal limit"
+                )
+                tilt_failure = True
+            if tilted or tilt_failure:
+                self.node.get_logger().warn(
+                    f"[{self.id}] skipping wedge escape: "
+                    + ("tilt failure" if tilt_failure else "roll or pitch exceeds 8°")
+                    + "; leaving recovery to the planner"
+                )
+                if tilted and not tilt_failure:
+                    self._nav_failure_reason = (
+                        f"{reason}; tilted recovery; replanning"
+                        if reason
+                        else "tilted recovery; replanning"
+                    )
+            else:
+                self._arm_escape()
         exploration = getattr(self, "exploration", None)
         if exploration is not None:
             exploration.controller_finished()
@@ -873,8 +914,8 @@ class RobotBridge(
     def _arm_escape(self) -> None:
         """Begin reversing out of a pose Nav2 could not plan from.
 
-        for the failures this does not apply to, and it is the only thing that
-        helps for the one it does.
+        Called only after a failure without tilt evidence; reversing on a
+        slope or a wall cove can worsen the tilt instead of freeing the robot.
         """
         pose = self.map_pose()
         self._escape_from = (pose["x"], pose["y"])
@@ -891,10 +932,9 @@ class RobotBridge(
     def escape_tick(self) -> None:
         """Drive one cycle of the escape. Called from the adapter's main loop.
 
-        Ends on any of: enough retreat, the timeout, or the robot failing to
-        make progress — the last meaning it is pinned on real geometry, where
-        reversing harder is the wrong answer and an operator needs to see a
-        stopped robot rather than one grinding against a wall.
+        Ends on enough retreat, timeout, tilt or no progress. A stall can be
+        geometry on level ground or traction loss on a slope; neither should
+        make the robot keep grinding backwards.
         """
         with self._goal_lock:
             escape_from = self._escape_from
@@ -904,6 +944,7 @@ class RobotBridge(
         pose = self.map_pose()
         moved = math.hypot(pose["x"] - escape_from[0], pose["y"] - escape_from[1])
         now = time.monotonic()
+        attitude = self._attitude_sample()
 
         if moved >= ESCAPE_DISTANCE or now - self._escape_started_at > ESCAPE_TIMEOUT_S:
             self._clear_escape()
@@ -911,9 +952,24 @@ class RobotBridge(
         if moved > ESCAPE_STALL_DISTANCE:
             self._escape_progress_at = now
         elif now - self._escape_progress_at > ESCAPE_STALL_S:
+            detail = (
+                "traction loss on a slope"
+                if attitude is not None and attitude.tilt > math.radians(10.0)
+                else "the robot is against real geometry"
+            )
             self.node.get_logger().warn(
                 f"[{self.id}] wedge escape made no progress in "
-                f"{ESCAPE_STALL_S:.1f} s; the robot is against real geometry"
+                f"{ESCAPE_STALL_S:.1f} s; {detail}"
+            )
+            self._clear_escape()
+            return
+
+        if (
+            attitude is not None
+            and max(abs(attitude.roll), abs(attitude.pitch)) > ESCAPE_MAX_TILT_RAD
+        ):
+            self.node.get_logger().warn(
+                f"[{self.id}] stopping wedge escape: roll or pitch exceeds 8°; replanning"
             )
             self._clear_escape()
             return
@@ -1128,31 +1184,25 @@ SIM_RESERVATION_SETTLE_S = 0.15
 
 
 def sim_tilt_limit_deg(fleet_cfg: dict | None, platform: str):
-    """The tilt guard limit for one simulated platform, or None for the default.
+    """Optional fleet override for the recoverable limit."""
+    return _sim_tilt_override(fleet_cfg, platform, "tilt_limit_deg")
 
-    From the session config's ``fleet.tilt_limit_deg``: one number for every
-    platform, or a mapping from platform name to degrees. A platform absent
-    from the mapping keeps TRANSPORT_DEFAULTS (25 degrees).
 
-    Anything else is a configuration error, not an absent override: a
-    mapping key that names no simulated platform (a typo such as ``spoot``
-    would otherwise leave Spot at the default without a word), or a limit
-    that is not a finite number of degrees in [0, 90]. 0 disables the guard;
-    above 90 the absolute rule could never fire.
-    """
-    value = (fleet_cfg or {}).get("tilt_limit_deg")
+def _sim_tilt_override(fleet_cfg, platform, key):
+    """Validate every entry, including platforms absent from this fleet."""
+    value = (fleet_cfg or {}).get(key)
     if value is None:
         return None
     if not isinstance(value, dict):
-        return _checked_tilt_limit(value, "fleet.tilt_limit_deg")
+        return _checked_tilt_limit(value, f"fleet.{key}")
     unknown = sorted(str(key) for key in value if key not in ROBOT_PROFILES)
     if unknown:
         raise ValueError(
-            f"fleet.tilt_limit_deg: unknown platform {unknown[0]!r}; "
+            f"fleet.{key}: unknown platform {unknown[0]!r}; "
             f"valid platforms: {', '.join(sorted(ROBOT_PROFILES))}"
         )
     limits = {
-        name: _checked_tilt_limit(limit, f"fleet.tilt_limit_deg.{name}")
+        name: _checked_tilt_limit(limit, f"fleet.{key}.{name}")
         for name, limit in value.items()
     }
     return limits.get(platform)
@@ -1166,9 +1216,28 @@ def _checked_tilt_limit(value, where: str) -> float:
     if isinstance(value, bool) or not (math.isfinite(limit) and 0.0 <= limit <= 90.0):
         raise ValueError(
             f"{where}: {value!r} is not a tilt limit; use degrees in [0, 90] "
-            "(0 disables the tilt guard)"
+            "(0 disables this threshold; tilt_limit_deg=0 disables the whole guard)"
         )
     return limit
+
+
+def sim_tilt_thresholds(fleet_cfg: dict) -> dict[str, dict[str, float]]:
+    """Platform defaults, with explicit terminal overrides checked as a pair."""
+    thresholds = {}
+    for platform in ROBOT_PROFILES:
+        limit = sim_tilt_limit_deg(fleet_cfg, platform)
+        if limit is None:
+            limit = 35.0 if platform == "spot" else 25.0
+        terminal = _sim_tilt_override(fleet_cfg, platform, "tilt_terminal_deg")
+        if terminal is None:
+            terminal = max(40.0 if platform == "spot" else 30.0, limit)
+        if 0 < terminal < limit:
+            raise ValueError(
+                f"fleet.tilt_terminal_deg.{platform}: {terminal} is below "
+                f"tilt_limit_deg {limit}"
+            )
+        thresholds[platform] = {"tilt_limit_deg": limit, "tilt_terminal_deg": terminal}
+    return thresholds
 
 
 def build_bridges(
@@ -1180,6 +1249,7 @@ def build_bridges(
     start_poses: dict,
 ) -> list[RobotBridge]:
     """One RobotBridge per simulated robot, configured from the session config."""
+    thresholds = sim_tilt_thresholds(fleet_cfg)
     return [
         RobotBridge(
             node,
@@ -1211,7 +1281,7 @@ def build_bridges(
                 "planar_tolerance_m": robot_spec(platform).max_step_height,
                 "max_inclination_rad": math.radians(30.0),
             },
-            tilt_limit_deg=sim_tilt_limit_deg(fleet_cfg, platform),
+            **thresholds[platform],
         )
         for i, platform in enumerate(platforms)
     ]
