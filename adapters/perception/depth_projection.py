@@ -13,6 +13,36 @@ from typing import Sequence
 
 import numpy as np
 
+# The image read around an operator's camera click, as a fraction of each image
+# dimension: about 10 x 7 px on the simulator's 320 x 240 camera. Wide enough
+# for the foreground band to reject a flying pixel, narrow enough that the goal
+# is the surface under the cursor rather than an average over the scene.
+CLICK_WINDOW = 0.03
+
+
+def click_bbox(
+    u: float, v: float, window: float = CLICK_WINDOW
+) -> tuple[float, float, float, float] | None:
+    """The normalized box read for a click at normalized image point (u, v).
+
+    ``u`` and ``v`` are fractions of the image width and height, the same
+    convention as a detection box, so the result feeds the detection
+    projection unchanged. A click outside the image is refused. Near an edge
+    the window slides inward instead of shrinking.
+    """
+    try:
+        u, v = float(u), float(v)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(u) and math.isfinite(v)):
+        return None
+    if not (0.0 <= u <= 1.0 and 0.0 <= v <= 1.0):
+        return None
+    half = window / 2.0
+    x0 = min(max(u - half, 0.0), 1.0 - window)
+    y0 = min(max(v - half, 0.0), 1.0 - window)
+    return (x0, y0, window, window)
+
 
 def _bbox_pixels(
     bbox: Sequence[float], width: int, height: int, inset: float

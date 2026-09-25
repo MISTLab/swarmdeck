@@ -215,3 +215,77 @@ def test_command_queued_before_reset_cannot_move_after_new_epoch_is_ready():
         assert state["goal"] is None
 
     asyncio.run(run())
+
+
+def test_a_camera_click_is_answered_without_holding_up_a_stop():
+    """`project_pixel` waits for depth off the receive loop, then answers."""
+    release = threading.Event()
+    calls = []
+    sent = []
+
+    def project_pixel(u, v):
+        release.wait(2.0)
+        calls.append((u, v))
+        return {"x": 3.0, "y": -1.0}
+
+    bridge = SimpleNamespace(
+        id="robot_0",
+        project_pixel=project_pixel,
+        stop=lambda: calls.append("stop"),
+    )
+
+    async def send(payload):
+        sent.append(payload)
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        click = {"type": "project_pixel", "request_id": "q1", "u": 0.25, "v": 0.75}
+        await dispatch_command(bridge, click, loop, send)
+        await dispatch_command(bridge, {"type": "stop"}, loop, send)
+        assert calls == ["stop"] and sent == []
+        release.set()
+        while not sent:
+            await asyncio.sleep(0.001)
+
+    asyncio.run(run())
+    assert calls == ["stop", (0.25, 0.75)]
+    assert sent == [
+        {
+            "type": "pixel_projection",
+            "robot_id": "robot_0",
+            "request_id": "q1",
+            "point": {"x": 3.0, "y": -1.0},
+        }
+    ]
+
+
+def test_a_camera_click_on_a_bridge_that_cannot_project_answers_no_point():
+    sent = []
+
+    async def send(payload):
+        sent.append(payload)
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        click = {"type": "project_pixel", "request_id": "q2", "u": 0.5, "v": 0.5}
+        await dispatch_command(SimpleNamespace(id="robot_0"), click, loop, send)
+        while not sent:
+            await asyncio.sleep(0.001)
+
+    asyncio.run(run())
+    assert sent[0]["point"] is None and sent[0]["request_id"] == "q2"
+
+
+def test_camera_goal_arming_reaches_the_bridge():
+    armed = []
+    bridge = SimpleNamespace(arm_pixel_projection=armed.append)
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        for value in (True, False, "yes"):
+            await dispatch_command(
+                bridge, {"type": "project_pixel_arm", "armed": value}, loop
+            )
+
+    asyncio.run(run())
+    assert armed == [True, False, False]

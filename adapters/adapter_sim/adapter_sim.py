@@ -50,6 +50,7 @@ from adapters.runtime import (
     AdapterGoalOwnershipMixin,
     AdapterHelloMixin,
     AdapterLinkMixin,
+    AdapterPixelProjectionMixin,
     AdapterSensorMixin,
     AdapterTelemetryMixin,
     TRANSPORT_DEFAULTS,
@@ -95,6 +96,13 @@ DEPTH_MAX_M = 8.0
 # this is not a synchronisation tolerance — it is what stops a frozen depth
 # stream projecting a live detection onto stale geometry.
 DEPTH_MAX_AGE_S = 0.35
+# Camera goals without a detector. The simulator renders depth only for a
+# subscriber, so the depth subscriptions exist only while an operator has
+# camera goal mode armed on this robot, and for this long after the last arm or
+# click, so a lost disarm cannot leave them open. Seconds of wall time.
+PIXEL_PROJECTION_IDLE_S = 60.0
+# How long a click waits for the first fresh depth frame, seconds.
+PIXEL_PROJECTION_WAIT_S = 1.0
 
 
 def resolve_sim_robot_count(
@@ -227,6 +235,7 @@ class RobotBridge(
     AdapterDetectionMixin,
     AdapterGoalOwnershipMixin,
     AdapterLinkMixin,
+    AdapterPixelProjectionMixin,
     AdapterSensorMixin,
     AdapterTelemetryMixin,
 ):
@@ -355,6 +364,10 @@ class RobotBridge(
         node.create_subscription(NavPath, f"/{robot_id}/plan", self._on_plan, 10)
         # The independent media process subscribes to RGB for dashboard video.
         # Only perception needs these three streams in the adapter itself.
+        # Camera goals need the depth pair too: permanently with a detector,
+        # otherwise only while armed (see PIXEL_PROJECTION_IDLE_S).
+        self._depth_subscriptions: list = []
+        self._pixel_projection_until = 0.0
         if self._detector is not None:
             node.create_subscription(
                 Image,
@@ -362,17 +375,10 @@ class RobotBridge(
                 self._on_camera,
                 qos_profile_sensor_data,
             )
-            node.create_subscription(
-                Image,
-                f"/{robot_id}/camera/depth_image",
-                self._on_camera_depth,
-                qos_profile_sensor_data,
-            )
-            node.create_subscription(
-                CameraInfo,
-                f"/{robot_id}/camera/camera_info",
-                self._on_camera_info,
-                qos_profile_sensor_data,
+            self._subscribe_depth()
+        else:
+            self._depth_timer = node.create_timer(
+                0.1, self._reconcile_depth_subscriptions
             )
 
         self.path_client = ActionClient(node, FollowPath, f"/{robot_id}/follow_path")
@@ -437,6 +443,60 @@ class RobotBridge(
 
     def _on_camera_info(self, msg: CameraInfo) -> None:
         self._camera_info = msg
+
+    def _subscribe_depth(self) -> None:
+        self._depth_subscriptions = [
+            self.node.create_subscription(
+                Image,
+                f"/{self.id}/camera/depth_image",
+                self._on_camera_depth,
+                qos_profile_sensor_data,
+            ),
+            self.node.create_subscription(
+                CameraInfo,
+                f"/{self.id}/camera/camera_info",
+                self._on_camera_info,
+                qos_profile_sensor_data,
+            ),
+        ]
+
+    def _reconcile_depth_subscriptions(self) -> None:
+        """Open or close the armed depth pair. Runs on the ROS thread."""
+        wanted = time.monotonic() < self._pixel_projection_until
+        if wanted and not self._depth_subscriptions:
+            self._subscribe_depth()
+        elif not wanted and self._depth_subscriptions:
+            for subscription in self._depth_subscriptions:
+                self.node.destroy_subscription(subscription)
+            self._depth_subscriptions = []
+            self._camera_depth = None
+            self._camera_info = None
+
+    def arm_pixel_projection(self, armed: bool) -> None:
+        """Keep depth ready for camera goals, or release it (`project_pixel_arm`)."""
+        self._pixel_projection_until = (
+            time.monotonic() + PIXEL_PROJECTION_IDLE_S if armed else 0.0
+        )
+
+    def _depth_is_fresh(self) -> bool:
+        depth, info = self._camera_depth, self._camera_info
+        if depth is None or info is None:
+            return False
+        now = stamp_seconds(self._clock_header())
+        taken = stamp_seconds(getattr(depth, "header", None))
+        return now is not None and taken is not None and now - taken <= DEPTH_MAX_AGE_S
+
+    def project_pixel(self, u: float, v: float) -> dict[str, float] | None:
+        """Project a camera click, first waiting briefly for fresh depth.
+
+        A click also arms, so one that arrives without a preceding arm opens
+        the depth pair itself. Runs on a worker thread and holds no lock.
+        """
+        self.arm_pixel_projection(True)
+        deadline = time.monotonic() + PIXEL_PROJECTION_WAIT_S
+        while not self._depth_is_fresh() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return super().project_pixel(u, v)
 
     def _depth_map_position(
         self, bbox, image_header=None, polygon=None
@@ -515,7 +575,8 @@ class RobotBridge(
         dashboard offers Reset only when a robot advertises it. The adapter
         itself never receives a reset command.
         """
-        caps = ["navigate", "map", "camera", "estop", "reset"]
+        # Every simulated platform carries the RGBD camera camera goals use.
+        caps = ["navigate", "map", "camera", "estop", "reset", "project_pixel"]
         if getattr(self, "exploration", None) is not None:
             caps.append("explore")
         if getattr(self, "objective_planner", None) is not None:

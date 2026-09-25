@@ -22,6 +22,7 @@ from typing import Any
 import numpy as np
 
 from adapters.network_quality import read_link_quality
+from adapters.perception.depth_projection import click_bbox
 from adapters.tilt_guard import roll_pitch_of
 
 _LOG = logging.getLogger(__name__)
@@ -473,6 +474,30 @@ class AdapterDetectionMixin:
                 ) or settings.get("detection_class_floors")
         except Exception as exc:
             self._log_warning(f"[{self.id}] settings refresh failed: {exc}")
+
+
+class AdapterPixelProjectionMixin:
+    """Answer `project_pixel`: where an operator's camera click lies on the map.
+
+    This is the detection projection read over a small window around the
+    click, so the bridge's `_depth_map_position` applies its own depth range,
+    freshness and TF refusals. A click has no colour frame of its own, so
+    freshness is judged against the bridge clock now (`_clock_header`). The
+    point comes back in the navigation frame with its height dropped, or as
+    None when there is no valid depth at the click.
+    """
+
+    def _clock_header(self):
+        """A header stamped with the bridge's ROS clock now."""
+        from types import SimpleNamespace
+
+        return SimpleNamespace(stamp=self.node.get_clock().now().to_msg())
+
+    def project_pixel(self, u: float, v: float) -> dict[str, float] | None:
+        bbox = click_bbox(u, v)
+        if bbox is None:
+            return None
+        return self._depth_map_position(bbox, self._clock_header())
 
 
 class AdapterLinkMixin:

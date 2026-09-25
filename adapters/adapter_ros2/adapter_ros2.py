@@ -90,6 +90,7 @@ from adapters.runtime import (
     AdapterGoalOwnershipMixin,
     AdapterHelloMixin,
     AdapterLinkMixin,
+    AdapterPixelProjectionMixin,
     AdapterSensorMixin,
     AdapterTelemetryMixin,
     deep_merge,
@@ -172,6 +173,7 @@ class HardwareBridge(
     AdapterDetectionMixin,
     AdapterGoalOwnershipMixin,
     AdapterLinkMixin,
+    AdapterPixelProjectionMixin,
     AdapterSensorMixin,
     AdapterTelemetryMixin,
 ):
@@ -455,6 +457,12 @@ class HardwareBridge(
             or getattr(self, "pub_body_cmd", None) is not None
         ):
             caps.append("body")
+        # A camera click is projected with the same depth the detections use.
+        if "camera" in caps and (
+            (topics.get("camera_depth") and topics.get("camera_info"))
+            or topics.get("camera_depth_points")
+        ):
+            caps.append("project_pixel")
         return caps
 
     # ------------------------------------------------------------- ROS inputs

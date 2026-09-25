@@ -84,7 +84,32 @@ an owned navigation objective, not necessarily controller acceptance or motion.
 { "type": "set_mode", "mode": "teleop" }
 { "type": "body_command", "action": "stand", "height": 0.0 }
 { "type": "explore", "enabled": true }
+{ "type": "project_pixel", "request_id": "9f1c…", "u": 0.42, "v": 0.71 }
+{ "type": "project_pixel_arm", "armed": true }
 ```
+
+### Camera goals
+
+An operator can set a navigation goal by clicking the robot's camera view.
+The backend asks the robot where the click is with `project_pixel`: `u` and `v`
+are the click as fractions of the video frame's width and height (the same
+convention as a detection box). The adapter reads its depth over a small window
+around the click, through the detection projection (depth image first, depth
+cloud fallback, the same range, freshness and TF refusals), and answers on the
+same socket:
+
+```jsonc
+{ "type": "pixel_projection", "robot_id": "robot_0", "request_id": "9f1c…", "point": {"x": 3.1, "y": -0.4} }
+```
+
+`point` is the ground point in the navigation frame, with its height dropped,
+or `null` when there is no valid depth at the click. The backend then sends an
+ordinary `navigate` objective under the rules of `POST /api/robot/{id}/goal`.
+`project_pixel_arm` says camera goal mode is on (or off) for this robot's
+view. An adapter that opens its depth stream only on demand uses it to get the
+stream ready; others ignore it. The simulation adapter without a detector keeps
+the depth subscriptions open while armed, closes them 60 s after the last arm
+or click, and lets a click wait up to 1 s for a fresh depth frame.
 
 MGG goals are navigation-frame goals. Objective planning resolves and validates
 mapping authority, then sends a trajectory to `FollowPath`; vendor adapters
@@ -194,5 +219,6 @@ advertise reset.
 | `body` | Accept `body_command` |
 | `reset` | Restartable by the simulation reset supervisor |
 | `explore` | Start/stop configured exploration |
+| `project_pixel` | Answer `project_pixel` from depth aligned with the `camera` video |
 
 Never advertise a capability the adapter cannot honour.
