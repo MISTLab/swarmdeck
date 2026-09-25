@@ -86,7 +86,7 @@ real-odometry drift qualification. Simulation uses **0.02 m/m** translation:
 `use_sim_time` alone does not select it, so hardware bag replay retains the
 hardware gate. The rotation sigma is unchanged.
 
-Run 4 on tuf (2026-09-24, `fd5e546`) showed why simulation needs the tighter
+Run 4 on tuf (`fd5e546`) showed why simulation needs the tighter
 gate: robot_3 accumulated 53 mutually consistent 20/40/60 m tunnel-tile
 aliases, folding its trajectory by 41 m over 333 m of travel even though its
 odometry error was only 0.42 m. The old 5σ × 0.10 envelope allowed 50% of
@@ -109,6 +109,21 @@ good solver report can still be adopted normally. `status.json` exposes
 count). These reports are received but not accepted/deferred/unchanged results.
 Epoch fencing still retires frames that depend on a restarted peer; this guard
 does not keep a retired epoch alive. The map-authority heartbeat is unchanged.
+
+For simulation only, the consumer additionally compares the latest reported
+pose relative to its own keyframe 0 with that same relative odometry pose.
+It rejects translation disagreement above **1.25 m + 10% of the captured
+odometry path** from keyframe 0 through that report. This catches gradual
+folds whose individual edges remain plausible: run-4 robot_3's largest edge
+error was only 0.14 m. A rigid component merge cancels in the relative pose;
+newer captures beyond the report do not inflate its budget. Rejections use
+the same counter and preserve the same adoption/deferred state as the edge
+guard. This is defence in depth, not a guarantee against all aliasing: folds
+below the envelope can still pass, and missing captures underestimate travel.
+The cumulative guard is **disabled for hardware and unknown capture providers**:
+without measured drift, it could reject a genuine large loop-closure correction
+that the hardware front-end deliberately permits. The existing per-edge guard
+still applies to every provider.
 
 Hardware trade-offs to qualify on Botman and Aslan:
 
