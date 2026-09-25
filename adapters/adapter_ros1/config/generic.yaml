@@ -39,13 +39,15 @@ rates:
 
 drive_timeout_s: 0.45
 
-# Attitude guard (adapters/tilt_guard.py), from the navigation_frame ->
-# base_frame transform (odometry orientation if TF is missing). Past
-# tilt_limit_deg the active move_base or topic goal is stopped as failed; a
-# tilt rising by tilt_rise_deg within tilt_rise_window_s over less than
-# tilt_rise_min_progress_m fails it as a no-progress failure. 0 disables it;
-# a limit outside [0, 90] degrees is logged and replaced by 25.
+# Attitude guard (adapters/tilt_guard.py), from navigation_frame -> base_frame.
+# Past tilt_limit_deg the route fails recoverably (bounded replans); past
+# tilt_terminal_deg it stops exploration/objectives for the operator. The rise
+# rule below remains a no-progress failure. Values must be finite [0, 90] deg.
+# limit=0 disables the guard; terminal=0 disables only the terminal rule.
+# A nonzero terminal must be >= a nonzero limit. Bad limits warn and use 25;
+# bad/inverted terminals warn and use max(30, validated limit).
 tilt_limit_deg: 25.0
+tilt_terminal_deg: 30.0
 tilt_rise_deg: 10.0
 tilt_rise_window_s: 3.0
 tilt_rise_min_progress_m: 0.1

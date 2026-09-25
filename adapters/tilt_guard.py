@@ -7,19 +7,14 @@ controller kept commanding 0.05-0.13 m/s forward and the body moved about
 1 mm per 0.1 s. Nothing watched attitude, so only the 20-30 s progress
 checks ever stopped it.
 
-Two rules, both evaluated only while a controller goal is active:
+Three rules, evaluated only while a controller goal is active:
 
-``tilt_limit_deg`` (default 25, between the 16-18 degree ramps and the 31
-degrees at which robot_0 went over)
-    The absolute limit. The route fails with ``LIMIT`` wording, which the
-    exploration and objective recovery treat as terminal: a robot tilted that
-    far must not be re-driven autonomously without the operator.
+``tilt_limit_deg`` (default 25) fails the route recoverably for bounded replans.
+``tilt_terminal_deg`` (default 30) fails terminally, requiring the operator.
 ``tilt_rise_deg`` within ``tilt_rise_window_s`` with less than
 ``tilt_rise_min_progress_m`` of horizontal motion (10 degrees, 3 s, 0.1 m)
-    The robot is starting to climb something it is pushing against. The route
-    fails with ``RISING`` wording, which ``is_physical_no_progress_failure``
-    accepts, so the bounded replan recovery (and the simulation's reverse
-    escape) runs as after any physical no-progress failure.
+fails recoverably when the robot starts climbing without progress.
+A zero limit disables the guard; a zero terminal disables only that rule.
 
 Tilt is the angle between the body's up axis and the frame's up axis, so it
 combines roll and pitch. Nothing here imports ROS. Each bridge supplies
@@ -42,10 +37,11 @@ import time
 _LOG = logging.getLogger(__name__)
 
 DEFAULT_LIMIT_DEG = 25.0
+DEFAULT_TERMINAL_DEG = 30.0
 DEFAULT_RISE_DEG = 10.0
 DEFAULT_RISE_WINDOW_S = 3.0
 DEFAULT_RISE_MIN_PROGRESS_M = 0.1
-# ``is_physical_no_progress_failure`` matches the rising form only.
+# Recovery classification also accepts the recoverable limit form.
 RISING_REASON_PATTERN = r"\btilt rising\b[^;]*\bwithout progress\b"
 REASON_LIMIT = 160
 
@@ -81,7 +77,7 @@ def _bounded(value, default):
     return parsed if math.isfinite(parsed) and parsed >= 0.0 else default
 
 
-def _limit_deg(value) -> float:
+def _limit_deg(value, key="tilt_limit_deg", default=DEFAULT_LIMIT_DEG) -> float:
     """A usable absolute limit: degrees in [0, 90], 0 disabling the guard.
 
     Anything else (above 90 the rule could never fire, or non-finite,
@@ -93,11 +89,12 @@ def _limit_deg(value) -> float:
         parsed = math.nan
     if isinstance(value, bool) or not (math.isfinite(parsed) and 0.0 <= parsed <= 90.0):
         _LOG.warning(
-            "tilt_limit_deg %r is not in [0, 90] degrees; using %s",
+            "%s %r is not in [0, 90] degrees; using %s",
+            key,
             value,
-            DEFAULT_LIMIT_DEG,
+            default,
         )
-        return DEFAULT_LIMIT_DEG
+        return default
     return parsed
 
 
@@ -123,8 +120,22 @@ class TiltGuard:
         rise_deg: float = DEFAULT_RISE_DEG,
         rise_window_s: float = DEFAULT_RISE_WINDOW_S,
         rise_min_progress_m: float = DEFAULT_RISE_MIN_PROGRESS_M,
+        *,
+        terminal_deg: float = DEFAULT_TERMINAL_DEG,
     ):
-        self.limit = math.radians(_limit_deg(limit_deg))
+        limit = _limit_deg(limit_deg)
+        fallback = max(DEFAULT_TERMINAL_DEG, limit)
+        terminal = _limit_deg(terminal_deg, "tilt_terminal_deg", fallback)
+        if 0 < terminal < limit:
+            _LOG.warning(
+                "tilt_terminal_deg %s is below tilt_limit_deg %s; using %s",
+                terminal,
+                limit,
+                fallback,
+            )
+            terminal = fallback
+        self.limit = math.radians(limit)
+        self.terminal = math.radians(terminal)
         self.rise = math.radians(_bounded(rise_deg, DEFAULT_RISE_DEG))
         self.window_s = _bounded(rise_window_s, DEFAULT_RISE_WINDOW_S)
         self.min_progress_m = _bounded(rise_min_progress_m, DEFAULT_RISE_MIN_PROGRESS_M)
@@ -156,11 +167,17 @@ class TiltGuard:
         while history and now - history[0][0] > self.window_s:
             history.popleft()
         history.append((now, sample))
+        if self.terminal > 0 and tilt > self.terminal:
+            self._fired = True
+            return (
+                f"tilt {math.degrees(tilt):.0f}° exceeds the "
+                f"{math.degrees(self.terminal):.0f}° terminal limit ({_attitude_text(sample)})"
+            )[:REASON_LIMIT]
         if tilt > self.limit:
             self._fired = True
             text = (
-                f"tilt {math.degrees(tilt):.0f}° exceeds the "
-                f"{math.degrees(self.limit):.0f}° limit ({_attitude_text(sample)})"
+                f"tilt {math.degrees(tilt):.0f}° past the "
+                f"{math.degrees(self.limit):.0f}° limit ({_attitude_text(sample)}); replanning"
             )
             return text[:REASON_LIMIT]
         if self.rise <= 0.0:
@@ -188,6 +205,7 @@ def bridge_tilt_guard(bridge) -> TiltGuard:
             cfg.get("tilt_rise_deg", DEFAULT_RISE_DEG),
             cfg.get("tilt_rise_window_s", DEFAULT_RISE_WINDOW_S),
             cfg.get("tilt_rise_min_progress_m", DEFAULT_RISE_MIN_PROGRESS_M),
+            terminal_deg=cfg.get("tilt_terminal_deg", DEFAULT_TERMINAL_DEG),
         )
         bridge._tilt_guard = guard
     return guard

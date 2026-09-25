@@ -287,14 +287,22 @@ three. And MGG plans descents up to its own `max_inclination` (30 degrees),
 while the costmap treats ground falling away more steeply than 18 degrees as
 a cliff edge, so Nav2 can now block a route down a 20-30 degree slope.
 
-The adapter's tilt guard (`adapters/tilt_guard.py`) fails a route whose robot
-tilts past 25 degrees, or tilts up 10 degrees within 3 s without moving
-0.1 m. In simulation the limit is set per platform by `fleet.tilt_limit_deg`
-in the session config: one number for every platform, or a mapping such as
-`{spot: 20}`; a platform left out keeps 25 degrees. A mapping key that is
-not a simulated platform (`bunker`, `scout_mini`, `spot`), or a limit that
-is not a finite number of degrees in [0, 90], stops the adapter at startup
-with an error naming it; 0 disables the guard.
+The adapter's tilt guard (`adapters/tilt_guard.py`) fails a route recoverably
+past `tilt_limit_deg`: bounded replans, then blocked if movement keeps failing.
+Past `tilt_terminal_deg` it stops exploration immediately for the operator.
+The rising-tilt rule is unchanged: 10 degrees within 3 s without moving 0.1 m
+is recoverable. The guard watches active controller goals only.
+
+Simulation fleet defaults in `adapter_sim.build_bridges` are 25/30 degrees
+(recoverable/terminal) for Bunker and Scout Mini, and 35/40 for Spot, whose
+ARGoS model has a 30-degree balance cone. Override either with
+`fleet.tilt_limit_deg` / `fleet.tilt_terminal_deg`: one number for all platforms,
+or a mapping such as `{spot: 35}`. Missing entries keep platform defaults;
+an omitted terminal is raised to at least the effective recoverable limit.
+An explicitly configured nonzero terminal must be at least the nonzero limit.
+Unknown platform keys and values outside finite [0, 90] degrees are startup
+errors, even for platforms absent from the fleet. A zero recoverable limit
+disables the whole guard; a zero terminal disables only the terminal rule.
 
 ## Developing against it
 

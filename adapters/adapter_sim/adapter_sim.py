@@ -245,6 +245,7 @@ class RobotBridge(
         exploration_config: dict | None = None,
         planning_config: dict | None = None,
         tilt_limit_deg: float | None = None,
+        tilt_terminal_deg: float | None = None,
     ) -> None:
         self.node = node
         self.id = robot_id
@@ -272,6 +273,8 @@ class RobotBridge(
         if tilt_limit_deg is not None:
             # This platform's tilt guard limit; see sim_tilt_limit_deg().
             self.cfg["tilt_limit_deg"] = tilt_limit_deg
+        if tilt_terminal_deg is not None:
+            self.cfg["tilt_terminal_deg"] = tilt_terminal_deg
         self.robot_type = self.cfg["robot_type"]
         self.footprint_radius = self.cfg["footprint_radius"]
         # Where this platform's RGBD camera is bolted, from the same table the
@@ -1128,31 +1131,25 @@ SIM_RESERVATION_SETTLE_S = 0.15
 
 
 def sim_tilt_limit_deg(fleet_cfg: dict | None, platform: str):
-    """The tilt guard limit for one simulated platform, or None for the default.
+    """Optional fleet override for the recoverable limit."""
+    return _sim_tilt_override(fleet_cfg, platform, "tilt_limit_deg")
 
-    From the session config's ``fleet.tilt_limit_deg``: one number for every
-    platform, or a mapping from platform name to degrees. A platform absent
-    from the mapping keeps TRANSPORT_DEFAULTS (25 degrees).
 
-    Anything else is a configuration error, not an absent override: a
-    mapping key that names no simulated platform (a typo such as ``spoot``
-    would otherwise leave Spot at the default without a word), or a limit
-    that is not a finite number of degrees in [0, 90]. 0 disables the guard;
-    above 90 the absolute rule could never fire.
-    """
-    value = (fleet_cfg or {}).get("tilt_limit_deg")
+def _sim_tilt_override(fleet_cfg, platform, key):
+    """Validate every entry, including platforms absent from this fleet."""
+    value = (fleet_cfg or {}).get(key)
     if value is None:
         return None
     if not isinstance(value, dict):
-        return _checked_tilt_limit(value, "fleet.tilt_limit_deg")
+        return _checked_tilt_limit(value, f"fleet.{key}")
     unknown = sorted(str(key) for key in value if key not in ROBOT_PROFILES)
     if unknown:
         raise ValueError(
-            f"fleet.tilt_limit_deg: unknown platform {unknown[0]!r}; "
+            f"fleet.{key}: unknown platform {unknown[0]!r}; "
             f"valid platforms: {', '.join(sorted(ROBOT_PROFILES))}"
         )
     limits = {
-        name: _checked_tilt_limit(limit, f"fleet.tilt_limit_deg.{name}")
+        name: _checked_tilt_limit(limit, f"fleet.{key}.{name}")
         for name, limit in value.items()
     }
     return limits.get(platform)
@@ -1171,6 +1168,25 @@ def _checked_tilt_limit(value, where: str) -> float:
     return limit
 
 
+def sim_tilt_thresholds(fleet_cfg: dict) -> dict[str, dict[str, float]]:
+    """Platform defaults, with explicit terminal overrides checked as a pair."""
+    thresholds = {}
+    for platform in ROBOT_PROFILES:
+        limit = sim_tilt_limit_deg(fleet_cfg, platform)
+        if limit is None:
+            limit = 35.0 if platform == "spot" else 25.0
+        terminal = _sim_tilt_override(fleet_cfg, platform, "tilt_terminal_deg")
+        if terminal is None:
+            terminal = max(40.0 if platform == "spot" else 30.0, limit)
+        if 0 < terminal < limit:
+            raise ValueError(
+                f"fleet.tilt_terminal_deg.{platform}: {terminal} is below "
+                f"tilt_limit_deg {limit}"
+            )
+        thresholds[platform] = {"tilt_limit_deg": limit, "tilt_terminal_deg": terminal}
+    return thresholds
+
+
 def build_bridges(
     node,
     http_url: str,
@@ -1180,6 +1196,7 @@ def build_bridges(
     start_poses: dict,
 ) -> list[RobotBridge]:
     """One RobotBridge per simulated robot, configured from the session config."""
+    thresholds = sim_tilt_thresholds(fleet_cfg)
     return [
         RobotBridge(
             node,
@@ -1211,7 +1228,7 @@ def build_bridges(
                 "planar_tolerance_m": robot_spec(platform).max_step_height,
                 "max_inclination_rad": math.radians(30.0),
             },
-            tilt_limit_deg=sim_tilt_limit_deg(fleet_cfg, platform),
+            **thresholds[platform],
         )
         for i, platform in enumerate(platforms)
     ]
