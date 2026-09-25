@@ -295,6 +295,11 @@ export const actions = {
       sendAction({ type: enabled ? 'start_explore' : 'stop_explore', robot_id: robot.robot_id });
     }
   },
+  /** Start or stop exploration on one robot; the rest of the fleet is untouched. */
+  exploreRobot(robotId: string, enabled: boolean) {
+    if (!fleet.can(robotId, 'explore')) return;
+    sendAction({ type: enabled ? 'start_explore' : 'stop_explore', robot_id: robotId });
+  },
   cancelGoal(robotId: string) {
     sendAction({ type: 'cancel_goal', robot_id: robotId });
   },

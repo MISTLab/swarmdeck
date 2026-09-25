@@ -9,7 +9,7 @@
   import { session } from '$lib/stores/session.svelte';
   import { robotDisplayName } from '$lib/robotDisplayName';
   import type { RobotState } from '$lib/types/protocol';
-  import { explorationLabel, navigationFailureTooltip } from './navigationStatus';
+  import { explorationLabel, navigationFailureTooltip, robotExplorationControl } from './navigationStatus';
 
   let { robot, unattendedThreshold = 45 }: { robot: RobotState; unattendedThreshold?: number } =
     $props();
@@ -65,6 +65,7 @@
   );
 
   const shortName = $derived(robotDisplayName(robot.robot_id));
+  const exploreControl = $derived(robotExplorationControl(robot));
   const failureTooltip = $derived(
     robot.mode === 'explore' || robot.exploration_status === 'blocked'
       ? robot.exploration_reason ?? navigationFailureTooltip(robot.nav_status, robot.nav_failure_reason)
@@ -150,6 +151,14 @@
           title={canReturnHome ? 'Navigate to the recorded starting position' : 'Waiting for a recorded starting position'}
           onclick={(e) => { e.stopPropagation(); actions.returnHome(robot.robot_id); }}
         ><House class="h-3 w-3" />Return home</button>
+      {/if}
+      {#if fleet.can(robot.robot_id, 'explore')}
+        <button
+          class="inline-flex h-7 items-center gap-1 rounded-full bg-surface-3 px-2 text-[10px] font-semibold text-fg-muted hover:bg-surface-4 disabled:opacity-40"
+          disabled={exploreControl.disabled}
+          title={exploreControl.title}
+          onclick={(e) => { e.stopPropagation(); actions.exploreRobot(robot.robot_id, exploreControl.start); }}
+        ><ScanSearch class="h-3 w-3" />{exploreControl.label}</button>
       {/if}
       {#if !robot.online}
         <Badge tone="danger">OFFLINE</Badge>
