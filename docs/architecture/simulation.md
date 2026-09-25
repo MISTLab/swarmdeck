@@ -287,6 +287,28 @@ three. And MGG plans descents up to its own `max_inclination` (30 degrees),
 while the costmap treats ground falling away more steeply than 18 degrees as
 a cliff edge, so Nav2 can now block a route down a 20-30 degree slope.
 
+It carries rises too, the cliff rule's mirror. The support-relative band
+above hid the first 0.15 m of a bank or a wall's base cove, and it tilts
+with the robot, so a track climbing a bank kept the rest of the bank looking
+flat (in SubT run 2 a Scout Mini reached 26 degrees of roll on a 0.25 m
+bank, and a Bunker 23 degrees on a cove). A return under the band, within
+1 m of the footprint, is an obstacle when its height above the nearest
+footprint edge's contact, measured along gravity with the capture roll and
+pitch, exceeds `max(0.05 m, d * tan(max_slope))`, with `d` its horizontal
+distance from that edge. It uses the same `max_slope`. Measured from the
+edge in the gravity frame, a 16-18 degree ramp stays unmarked whether the
+robot drives up it, down it, or stands across it. A scan without such a
+return is projected exactly as before, and the rule only adds obstacles.
+
+The rule is also bounded by the geometry. It sees low terrain only where
+the steepest ring reaches it within 1 m of the footprint. On the `os1_32`
+profile that holds for the Scout Mini, whose lidar is 0.45 m up. The
+Bunker's lidar is at 0.72 m and Spot's at 0.97 m, so those two see a
+0.2-0.3 m bank or cove only further out, where the band already marks it.
+The band, not the rise rule, still marks an up-ramp seen from level ground
+where it rises 0.15 m above the robot's plane. The mark clears once the
+robot pitches onto the ramp.
+
 The adapter's tilt guard (`adapters/tilt_guard.py`) fails a route whose robot
 tilts past 25 degrees, or tilts up 10 degrees within 3 s without moving
 0.1 m. In simulation the limit is set per platform by `fleet.tilt_limit_deg`

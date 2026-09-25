@@ -67,6 +67,7 @@ def rig(monkeypatch):
         prox_range_max=8.0,
         cliff_min_drop=0.15,
         cliff_max_slope=np.radians(bridge.CLIFF_MAX_SLOPE_DEG),
+        footprint_half_extents=(0.5, 0.4),
     )
     for name in ("base", "odom", "lidar", "camera", "nav_scan", "nav_prox"):
         setattr(robot, "frame_" + name, name)
@@ -525,6 +526,7 @@ def test_full_observation_publishes_every_product(rig, monkeypatch):
                 prox_range_max=robot.prox_range_max,
                 cliff_min_drop=robot.cliff_min_drop,
                 cliff_max_slope=robot.cliff_max_slope,
+                footprint_half_extents=robot.footprint_half_extents,
             ),
         ),
     }
