@@ -121,7 +121,7 @@ def ego_nodes(robot, drone_id, max_vel, max_acc):
             output="screen",
             parameters=[{"traj_server/time_forward": 1.0}],
             remappings=[
-                ("position_cmd", f"/{robot}/flight/position_cmd"),
+                ("/position_cmd", f"/{robot}/flight/position_cmd"),
                 ("planning/bspline", "planning/bspline"),
             ],
         ),

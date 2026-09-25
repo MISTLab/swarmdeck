@@ -50,7 +50,7 @@ def test_traj_server_feeds_the_setpoint_bridge(drone_launch):
     assert planner.executable == "ego_planner_node"
     assert server.executable == "traj_server"
     assert planner.namespace == server.namespace == "/robot_4/ego"
-    assert ("position_cmd", "/robot_4/flight/position_cmd") in server.remappings
+    assert ("/position_cmd", "/robot_4/flight/position_cmd") in server.remappings
     assert ("planning/bspline", "planning/bspline") in server.remappings
 
 
