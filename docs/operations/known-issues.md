@@ -100,6 +100,21 @@ Hardware trade-offs to qualify on Botman and Aslan:
 - GNC can no longer discard bad consecutive odometry, anchor or attitude priors.
   A Fast-LIVO2 jump in a featureless tunnel, wheel slip, or a bad IMU roll/pitch
   used to build an attitude prior is now trusted rather than rejected.
+- The attitude prior (`cslam-upright-prior`) holds every pose to the gravity
+  direction its odometry measured, sloped or level, with sigma
+  `upright_prior_sigma_rad` (0.01 rad). Closures move yaw and translation but
+  cannot tilt a chain; an accepted closure's roll or pitch error only bends
+  the poses it touches, by a fraction of that error. In simulation that attitude is exact. On hardware it
+  is Fast-LIVO2's estimate of IMU gravity, so the map's roll and pitch are
+  only as good as that estimate: an accelerometer bias or a gravity estimate
+  disturbed by sustained acceleration or vibration tilts the affected poses,
+  and no closure can correct it. The earlier version forced every pose within
+  0.05 rad of level to exactly level. In live run 1 at `d7859a6` (SubT) that
+  flattened a real 1-3 degree slope and tilted robot_0's frame 2.3 degrees
+  about a point 80 m away, which put old floor 0.2-0.4 m above the real floor
+  near the robot. We accept trusting the IMU gravity rather than an assumed
+  level floor. Qualify roll and pitch drift against a level reference on
+  Botman and Aslan.
 - The consumer guard compares against that same odometry; it cannot detect an
   odometry fault that the solution follows. A zero rejection count or zero
   odometry violations is therefore not proof of a correct hardware map.

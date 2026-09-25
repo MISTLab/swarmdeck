@@ -16,7 +16,6 @@ std::shared_ptr<rclcpp::Node> make_node(bool residual) {
   node->declare_parameter<int>("backend.max_waiting_time_sec", 100);
   node->declare_parameter<bool>("backend.enable_broadcast_tf_frames", false);
   node->declare_parameter<double>("backend.upright_prior_sigma_rad", residual ? 0.01 : 0.0);
-  node->declare_parameter<double>("backend.upright_prior_level_max_rad", 0.05);
   node->declare_parameter<double>("neighbor_management.heartbeat_period_sec", 100.0);
   node->declare_parameter<bool>("evaluation.enable_logs", false);
   node->declare_parameter<std::string>("evaluation.log_folder", "");

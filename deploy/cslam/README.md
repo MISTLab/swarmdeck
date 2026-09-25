@@ -17,6 +17,23 @@
 - `cslam-scancontext-distance.patch` normalizes descriptor columns once and uses
   one matrix product for every sector pairing. Cyclic diagonals produce all yaw
   shifts, retaining zero-column exclusion and the original score definition.
+- `cslam-upright-prior.patch` adds a `gtsam::Pose3AttitudeFactor` to every
+  pose of the aggregate graph (sigma `backend.upright_prior_sigma_rad`, off at
+  0). The factor is `Pose3AttitudeFactor(key, nZ = world up, sigma,
+  bRef = R_odom^T * up)`: each pose keeps the gravity direction its odometry
+  measured, so closures cannot tilt a chain and sloped poses keep their slope.
+  The earlier version forced poses within `upright_prior_level_max_rad` (0.05
+  rad) of level to exactly level. After `cslam-gnc-known-inliers` made attitude
+  priors un-rejectable, that tilted a component frame 2.3 degrees in live run
+  1. The gate existed only to spare ramps from the level prior, so it went
+  with it: the parameter is no longer declared or read. On hardware the
+  measured attitude is Fast-LIVO2's IMU gravity estimate; see
+  `docs/operations/known-issues.md` for the trade-off. The native
+  `pose_graph_inliers` test checks a chain on a 2.5-degree slope with a
+  10-degree bump, which keeps its odometry attitude within 0.1 degrees.
+  Inter-robot closures carrying 1.8 degrees of roll and pitch error and a
+  tilted alias cluster leave both chains within 0.1 degrees away from the
+  closure endpoints.
 - `cslam-downsample-buffer.patch` converts ROS float32 points to contiguous
   float64 arrays in NumPy before Open3D downsampling. Voxel centroids and
   nonfinite-point rejection are unchanged.

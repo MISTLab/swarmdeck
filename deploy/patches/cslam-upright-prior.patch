@@ -1,11 +1,10 @@
 --- a/cslam/src/back_end/pose_graph_manager_node.cpp
 +++ b/cslam/src/back_end/pose_graph_manager_node.cpp
-@@ -22,6 +22,8 @@
+@@ -22,6 +22,7 @@
    node->declare_parameter<int>("backend.pose_graph_optimization_loop_period_ms", 100);
    node->declare_parameter<int>("backend.max_waiting_time_sec", 100);
    node->declare_parameter<bool>("backend.enable_broadcast_tf_frames", true);
 +  node->declare_parameter<double>("backend.upright_prior_sigma_rad", 0.0);
-+  node->declare_parameter<double>("backend.upright_prior_level_max_rad", 0.05);
    node->declare_parameter<double>("neighbor_management.heartbeat_period_sec", 1.0);
    node->declare_parameter<bool>("evaluation.enable_logs", false);
    node->declare_parameter<std::string>("evaluation.log_folder", "");
@@ -23,24 +22,22 @@
  
          gtsam::SharedNoiseModel default_noise_model_;
          float rotation_default_noise_std_, translation_default_noise_std_;
-+        double upright_prior_sigma_rad_, upright_prior_level_max_rad_;
++        double upright_prior_sigma_rad_;
  
          gtsam::NonlinearFactorGraph::shared_ptr pose_graph_;
          gtsam::Values::shared_ptr current_pose_estimates_;
 --- a/cslam/src/back_end/decentralized_pgo.cpp
 +++ b/cslam/src/back_end/decentralized_pgo.cpp
-@@ -18,6 +18,10 @@
+@@ -18,6 +18,8 @@
                         pose_graph_optimization_loop_period_ms_);
    node_->get_parameter("backend.enable_broadcast_tf_frames",
                         enable_broadcast_tf_frames_);
 +  node_->get_parameter("backend.upright_prior_sigma_rad",
 +                       upright_prior_sigma_rad_);
-+  node_->get_parameter("backend.upright_prior_level_max_rad",
-+                       upright_prior_level_max_rad_);
    node_->get_parameter("neighbor_management.heartbeat_period_sec", heartbeat_period_sec_);
    node->get_parameter("evaluation.enable_logs",
                        enable_logs_);
-@@ -869,6 +873,42 @@
+@@ -869,6 +871,38 @@
        first_symbol, current_pose_estimates_->at<gtsam::Pose3>(first_symbol),
        default_noise_model_);
  
@@ -49,34 +46,30 @@
 +  // without a prior the optimizer rotates a whole robot's chain to absorb
 +  // it, and a 1.5 degree tilt of a robot's frame puts the shared map's floor
 +  // 0.5 m off at 20 m from the frame origin, which the planner reads as
-+  // steps, drops or occupied ground. Every pose whose odometry says it is
-+  // level (gravity-aligned roll and pitch from the odometry's IMU, exact in
-+  // simulation) keeps its body Z axis within sigma of the navigation Z axis;
-+  // yaw and translation stay free. A pose the odometry reports tilted beyond
-+  // upright_prior_level_max_rad, on a ramp or a kerb, gets no prior: its
-+  // attitude follows the odometry factors to its level neighbours, so a
-+  // slope is kept and a closure still cannot tilt the chain. The aggregate
-+  // graph's initial values are the odometry poses of every robot, and
-+  // gravity gives all their frames the same Z axis, so the level test needs
++  // steps, drops or occupied ground. Every pose keeps the gravity direction
++  // its odometry measured (gravity-aligned roll and pitch from the
++  // odometry's IMU, exact in simulation): the body direction the odometry
++  // saw as up, R_odom^T * up, stays within sigma of the navigation Z axis.
++  // Yaw and translation stay free, so a closure cannot tilt the chain, and
++  // a pose on a ramp, a kerb or a bump keeps its measured slope. Forcing
++  // gently sloped poses exactly level instead made these known-inlier
++  // priors tilt a component frame 2.3 degrees about a point 80 m away. The
++  // aggregate graph's initial values are the odometry poses of every robot,
++  // and gravity gives all their frames the same Z axis, so the prior needs
 +  // no yaw alignment between robots.
 +  if (upright_prior_sigma_rad_ > 0.0)
 +  {
 +    const auto upright_noise =
 +        gtsam::noiseModel::Isotropic::Sigma(2, upright_prior_sigma_rad_);
 +    const gtsam::Unit3 up(0.0, 0.0, 1.0);
-+    const double level_cos = std::cos(upright_prior_level_max_rad_);
 +    for (const auto &key_value : *aggregate_pose_graph_.second)
 +    {
 +      const gtsam::Pose3 odometry_pose =
 +          aggregate_pose_graph_.second->at<gtsam::Pose3>(key_value.key);
-+      const gtsam::Point3 body_up =
-+          odometry_pose.rotation().rotate(gtsam::Point3(0.0, 0.0, 1.0));
-+      if (body_up.z() < level_cos)
-+      {
-+        continue;
-+      }
++      const gtsam::Unit3 odometry_body_up(
++          odometry_pose.rotation().unrotate(gtsam::Point3(0.0, 0.0, 1.0)));
 +      aggregate_pose_graph_.first->emplace_shared<gtsam::Pose3AttitudeFactor>(
-+          key_value.key, up, upright_noise, up);
++          key_value.key, up, upright_noise, odometry_body_up);
 +    }
 +  }
 +
