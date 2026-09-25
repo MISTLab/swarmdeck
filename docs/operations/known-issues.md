@@ -190,10 +190,7 @@ Consequences and hardware impact:
   replies to its current request (`request_id` in `RobotIds` and
   `PoseGraph`, a message change that every peer image must share). So at
   most one overlapping result can escape per handover, and it orders
-  strictly before the owner's. At an
-  equal solution clock, peers and the bridge prefer the optimizer with the
-  election's priority (lowest origin id, then lowest optimizer id), so the
-  new owner wins in either delivery order.
+  strictly before the owner's.
 - Liveness trade-off, to be monitored: a claimed robot does not optimize
   until two start periods (20 s) after the owner's latest request or
   result. Every new request or result renews the claim. So 20 s is the

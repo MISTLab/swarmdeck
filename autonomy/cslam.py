@@ -58,18 +58,6 @@ class FrameState:
     T_component_home: Matrix4 | None
 
 
-def solution_rank(clock: int, optimizer: int, origin: int) -> tuple[int, int, int]:
-    """Order of optimizer results: the solution clock, then the C-SLAM
-    election's priority (lowest origin id, then lowest optimizer id).
-
-    Around an optimizer handover the old and the new owner of a robot can
-    publish at the same clock; the owner with priority must win in either
-    delivery order, or a robot can stay on the old owner's solution.
-    """
-
-    return (int(clock), -int(origin), -int(optimizer))
-
-
 def pose_matrix(pose):
     p, q = pose.position, pose.orientation
     xyz = np.asarray([p.x, p.y, p.z], dtype=float)
@@ -288,8 +276,6 @@ class CslamMapper:
         self.solution_order = (0, -1)
         # Newest solver clock accepted, whether or not it was adopted.
         self.solver_order = (0, -1)
-        # solution_rank of solver_order; None before any accepted result.
-        self.solver_rank: tuple[int, int, int] | None = None
         self.revision = 0
         self.replica_revision = 0
         self.correction_revision = 0
@@ -331,7 +317,6 @@ class CslamMapper:
             self.frame_history.clear()
             self.solution_order = (0, -1)
             self.solver_order = (0, -1)
-            self.solver_rank = None
             self.last_adoption_at = None
             self.correction_revision += 1
             if self.local_poses:
@@ -437,9 +422,7 @@ class CslamMapper:
         if not self.accepts_epoch_vector(message):
             return False
         order = (int(message.solution_clock), int(message.optimizer_robot_id))
-        rank = solution_rank(*order, message.origin_robot_id)
-        # Every adoption also sets solver_order, so solver_rank covers both.
-        if self.solver_rank is not None and rank <= self.solver_rank:
+        if order <= max(self.solution_order, self.solver_order):
             return False
         # Anchor values are supplied by the solver, not inferred from robot
         # starts, proximity, or a dashboard transform.
@@ -518,7 +501,6 @@ class CslamMapper:
             moved_m, moved_rad = pose_displacement(pose, self.poses[key])
             translation, rotation = max(translation, moved_m), max(rotation, moved_rad)
         self.solver_order = order
-        self.solver_rank = rank
         changed = large or (
             translation > self.solution_change_translation_m
             or rotation > self.solution_change_rotation_rad

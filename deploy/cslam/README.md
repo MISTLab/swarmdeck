@@ -80,16 +80,10 @@
   - One interleaving remains: the robot shares its result after the request
     was sent but before it handles it. That result precedes the reply, and
     the reply to this request carries its solution clock, so the owner's
-    result has a strictly higher clock. The peers (`applied_solution_clock_`) and the bridge
-    (`autonomy/cslam.py`, `solver_rank`) then adopt the owner's result. At most
-    one result escapes per handover, because a robot shares at most one result
-    per round.
-  - At an equal solution clock, the peers and the bridge prefer the result
-    with the election's priority: lowest origin id, then lowest optimizer id
-    (`solution_rank` in `autonomy/cslam.py`, `applied_origin_id_` in the
-    peer). Upstream preferred the higher optimizer id, which is the old owner
-    at a handover. A result that the old and the new owner publish at the same
-    clock therefore resolves to the new owner in either delivery order.
+    result has a strictly higher clock. The peers (`applied_solution_clock_`)
+    and the bridge (`autonomy/cslam.py`, `order <= max(solution_order,
+    solver_order)`) then adopt the owner's result. At most one result escapes
+    per handover, because a robot shares at most one result per round.
   - Solution clocks, map epochs, the anchor prior and the attitude prior are
     unchanged. When a link appears, the new owner's first solution orders
     after the previous owner's, and the bridge adopts it as a merge (new
@@ -106,9 +100,8 @@
     orders before the owner's. It covers review r1: a stale reply from robot
     1 arrives before robot 0's request is handled, and robot 0 must still
     wait and order strictly after the escaped result, with robots 1 and 2
-    ending on robot 0's solution in either delivery order. Finally, it
-    checks the equal-clock tie-break in both orders. The native build needs
-    the patched `cslam_common_interfaces`, which the image provides.
+    ending on robot 0's solution in either delivery order. The native build
+    needs the patched `cslam_common_interfaces`, which the image provides.
 
 The bridge normalizes directly in the cloud callback and flushes captures on
 keyframe and raw-provenance events. Each DDS-delivered cloud is now considered:
