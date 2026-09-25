@@ -999,6 +999,40 @@ def test_ros_thread_watchdog_never_waits_for_a_held_goal_lock(mod):
     assert last.linear.x == 0.0 and last.angular.z == 0.0
 
 
+def test_a_drive_latched_behind_a_held_lock_is_dropped_once_the_link_is_stale(mod):
+    """The latch waited out a busy lock while the link went stale: the next
+    tick drops it and nothing moves."""
+    import time
+
+    bridge = _bridge(mod, {"link_timeout_s": 0.05, "drive_timeout_s": 60.0})
+    bridge._pending_drive = None
+    bridge.note_drive_command(0.3, 0.0)
+
+    with _HeldGoalLock(bridge):
+        bridge._watchdogs()
+        assert bridge._pending_drive == (0.3, 0.0)
+        bridge._last_link_at = time.monotonic() - 1.0
+
+    bridge._watchdogs()
+
+    assert bridge._pending_drive is None
+    assert bridge.mode == "idle"
+    bridge.pub_cmd.publish.assert_not_called()
+
+
+def test_dropped_connection_drops_a_latched_but_unapplied_drive(mod):
+    bridge = _bridge(mod, {"drive_timeout_s": 60.0})
+    bridge._pending_drive = None
+    bridge.note_drive_command(0.3, 0.0)
+
+    bridge.stop_teleop()
+    bridge._watchdogs()
+
+    assert bridge._pending_drive is None
+    assert bridge.mode == "idle"
+    bridge.pub_cmd.publish.assert_not_called()
+
+
 def test_pending_drive_waits_for_the_next_tick_while_the_goal_lock_is_held(mod):
     import time
 

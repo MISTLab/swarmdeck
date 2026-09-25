@@ -112,6 +112,20 @@ def test_sim_timer_drops_a_drive_latched_before_the_link_went_stale(
     assert velocities == []
 
 
+def test_sim_dropped_connection_drops_a_latched_but_unapplied_drive(
+    sim_module, monkeypatch
+):
+    bridge, tick, clock, velocities = _timed_bridge(sim_module, monkeypatch)
+    bridge.note_drive_command(0.2, -0.1)
+
+    bridge.stop_teleop()  # The server connection drops before the next tick.
+    tick()
+
+    assert bridge._pending_drive is None
+    assert bridge.mode == "idle"
+    assert velocities == []
+
+
 def test_sim_stop_delivered_before_the_link_is_lost_still_holds(
     sim_module, monkeypatch
 ):

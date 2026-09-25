@@ -552,6 +552,19 @@ def test_link_watchdog_stops_teleop_when_the_operator_link_goes_stale(mod):
     assert last.linear.x == 0.0 and last.angular.z == 0.0
 
 
+def test_dropped_connection_drops_a_latched_but_unapplied_drive(mod):
+    bridge = _bridge(mod, {"drive_timeout_s": 60.0})
+    bridge._pending_drive = None
+    bridge.note_drive_command(0.3, 0.0)
+
+    bridge.stop_teleop()
+    bridge._watchdogs()
+
+    assert bridge._pending_drive is None
+    assert bridge.mode == "idle"
+    bridge.pub_cmd.publish.assert_not_called()
+
+
 def test_stop_delivered_before_the_link_is_lost_still_holds(mod):
     import time
 
