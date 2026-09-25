@@ -145,9 +145,13 @@ def test_sim_fleet_models_the_selected_lidar_fov(launch_module, monkeypatch, tmp
     physics = runpy.run_path(str(repo / "deploy/patches/argos/apply_steps.py"))[
         "STEP_LIMITS"
     ]
-    assert [params["PlanningParams.max_step_height"] for params in overrides] == [
-        physics[platform] for platform in ("bunker", "scout-mini", "spot")
+    assert [params["PlanningParams.max_step_height"] for params in overrides[:2]] == [
+        physics[platform] for platform in ("bunker", "scout-mini")
     ]
+    # Native CJoltSpotModel::MAX_STEP_HEIGHT is 0.35 m; Spot no longer uses
+    # the pose-changing deployment helper. Planning must not exceed physics.
+    native_spot_step_limit = 0.35
+    assert overrides[2]["PlanningParams.max_step_height"] <= native_spot_step_limit
 
 
 def test_mola_initial_edges_reach_the_selected_lidars_first_ground_ring(

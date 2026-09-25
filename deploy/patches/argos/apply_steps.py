@@ -5,7 +5,9 @@ from pathlib import Path
 import re
 import shutil
 
-STEP_LIMITS = {"bunker": 0.15, "bunker-mini": 0.15, "scout-mini": 0.15, "spot": 0.30}
+# Spot owns its smooth, collision-checked lift in the native Jolt model.
+# Do not combine it with this legacy pose-changing wheel/track helper.
+STEP_LIMITS = {"bunker": 0.15, "bunker-mini": 0.15, "scout-mini": 0.15}
 
 _STEP_HELPER_INCLUDE = '#include "swarmdeck_step.h"'
 _STEP_CALL = re.compile(
@@ -66,6 +68,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("argos_source", type=Path)
     args = parser.parse_args()
+    spot = args.argos_source / "src/plugins/robots/spot/simulator/jolt_spot_model.cpp"
+    if not spot.is_file() or "TryStartStep(" not in spot.read_text():
+        raise ValueError(
+            f"{spot}: native Spot stepping marker TryStartStep is required; "
+            "update the ARGoS fork pin before excluding Spot from the legacy helper"
+        )
     helper = Path(__file__).with_name("swarmdeck_step.h")
     for robot, limit in STEP_LIMITS.items():
         folder = args.argos_source / "src/plugins/robots" / robot / "simulator"
