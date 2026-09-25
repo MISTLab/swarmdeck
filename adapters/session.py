@@ -81,11 +81,62 @@ def command_matches_map_epoch(bridge, msg):
     )
 
 
+# Projections still being answered, held so the event loop keeps them alive.
+_projections: set[asyncio.Task] = set()
+
+
+async def answer_pixel_projection(
+    bridge: Any, msg: dict[str, Any], loop: asyncio.AbstractEventLoop, send: Callable
+) -> None:
+    """Answer one `project_pixel` with a `pixel_projection`.
+
+    The bridge's `project_pixel(u, v)` returns `(point, reason)`: the point,
+    or None and why.
+    """
+    fn = getattr(bridge, "project_pixel", None)
+    point, reason = None, "no_depth"
+    if callable(fn):
+        try:
+            point, reason = await loop.run_in_executor(
+                None, fn, msg.get("u"), msg.get("v")
+            )
+        except Exception as exc:
+            _emit(bridge, "warning", f"Camera click projection failed: {exc}")
+            point, reason = None, "no_depth"
+    try:
+        await send(
+            {
+                "type": "pixel_projection",
+                "robot_id": bridge.id,
+                "request_id": msg.get("request_id"),
+                "point": point,
+                "reason": None if point is not None else reason,
+            }
+        )
+    except Exception:
+        # The session is gone; the backend times the request out.
+        pass
+
+
 async def dispatch_command(
-    bridge: Any, msg: dict[str, Any], loop: asyncio.AbstractEventLoop
+    bridge: Any,
+    msg: dict[str, Any],
+    loop: asyncio.AbstractEventLoop,
+    send: Callable | None = None,
 ) -> None:
     """Map one adapter-protocol command onto the bridge. Unknown types: no-op."""
     kind = msg.get("type")
+    if kind == "project_pixel":
+        # Answered off the receive loop: waiting for depth must not delay a
+        # stop that arrives behind it.
+        if send is not None:
+            task = loop.create_task(answer_pixel_projection(bridge, msg, loop, send))
+            _projections.add(task)
+            task.add_done_callback(_projections.discard)
+        return
+    if kind == "project_pixel_arm":
+        _call(bridge, "arm_pixel_projection", msg.get("armed") is True)
+        return
     if not command_matches_map_epoch(bridge, msg):
         _emit(
             bridge,
@@ -231,7 +282,7 @@ async def dispatch_command(
             await loop.run_in_executor(None, body_if_current)
 
 
-async def _rx(bridge: Any, ws: Any) -> None:
+async def _rx(bridge: Any, ws: Any, send: Callable | None = None) -> None:
     loop = asyncio.get_running_loop()
     async for raw in ws:
         _call(bridge, "note_link_activity")
@@ -239,7 +290,7 @@ async def _rx(bridge: Any, ws: Any) -> None:
             msg = json.loads(raw)
         except ValueError:
             continue
-        await dispatch_command(bridge, msg, loop)
+        await dispatch_command(bridge, msg, loop, send)
 
 
 async def _tx_state(bridge: Any, send: Callable, cfg: dict[str, Any]) -> None:
@@ -337,7 +388,7 @@ async def run_adapter_session(
                         await ws.send(json.dumps(payload))
 
                 await run_until_first_failure(
-                    _rx(bridge, ws),
+                    _rx(bridge, ws, send),
                     _tx_state(bridge, send, cfg),
                     _tx_maps(bridge, send, cfg),
                     _tx_camera(bridge, send, cfg),

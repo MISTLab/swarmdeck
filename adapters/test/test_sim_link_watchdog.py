@@ -39,9 +39,10 @@ def _timed_bridge(sim_module, monkeypatch):
     bridge.pub_cmd = SimpleNamespace(publish=velocities.append)
     # Select the actual registered callback; simply calling _watchdogs directly
     # would miss the bug where sim never schedules it independently of telemetry.
-    assert len(timers) == 1
-    assert timers[0].period == 0.05
-    return bridge, timers[0].callback, clock, velocities
+    # The other timer opens depth for camera goals (no detector here).
+    (watchdog,) = [t for t in timers if t.callback.__name__ == "_watchdogs"]
+    assert watchdog.period == 0.05
+    return bridge, watchdog.callback, clock, velocities
 
 
 @pytest.mark.parametrize("elapsed, stale", [(0.5, False), (2.0, True)])

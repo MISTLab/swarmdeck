@@ -68,6 +68,13 @@ async def post_robot_goal(robot_id: str, request: Request) -> Any:
     return await handler(robot_id, request)
 
 
+@router.post("/api/robot/{robot_id}/camera_goal")
+async def post_robot_camera_goal(robot_id: str, request: Request) -> Any:
+    from .teleop_routes import post_robot_camera_goal as handler
+
+    return await handler(robot_id, request)
+
+
 @router.post("/api/robot/{robot_id}/cancel")
 async def post_robot_cancel(robot_id: str) -> Any:
     from .teleop_routes import post_robot_cancel as handler

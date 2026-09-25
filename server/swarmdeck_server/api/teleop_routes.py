@@ -3,6 +3,7 @@
 Provides clean REST endpoints for:
 - Direct velocity driving (/api/robot/{id}/drive)
 - Navigation goals and cancelation (/api/robot/{id}/goal, /cancel, /stop)
+- Navigation goals from a click on the camera view (/api/robot/{id}/camera_goal)
 - Quadruped body / posture commands (/api/robot/{id}/body)
 - Camera & vision inspection (/api/robot/{id}/vision)
 - Object detections and review snapshot (/api/detections)
@@ -11,6 +12,7 @@ Provides clean REST endpoints for:
 from __future__ import annotations
 
 import asyncio
+import math
 from typing import Any
 
 from fastapi import Request
@@ -87,6 +89,22 @@ async def post_robot_goal(robot_id: str, request: Request) -> Any:
         return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
     if "x" not in body or "y" not in body:
         return JSONResponse({"error": "'x' and 'y' required"}, status_code=400)
+    if refusal := navigation_goal_refusal(robot_id):
+        return refusal
+    goal = {
+        "x": float(body["x"]),
+        "y": float(body["y"]),
+        "yaw": float(body.get("yaw", 0.0)),
+    }
+    if "z" in body:
+        goal["z"] = float(body["z"])
+    return await send_navigation_goal(
+        robot_id, goal, explore_if_unknown=body.get("explore_if_unknown") is True
+    )
+
+
+def navigation_goal_refusal(robot_id: str) -> JSONResponse | None:
+    """Why this robot cannot take a navigation goal now, or None."""
     robot = state.registry.robots.get(robot_id)
     if robot is None:
         return JSONResponse({"error": f"Robot '{robot_id}' not found"}, status_code=404)
@@ -99,14 +117,24 @@ async def post_robot_goal(robot_id: str, request: Request) -> Any:
             {"error": f"Robot '{robot_id}' does not support plan_objective"},
             status_code=409,
         )
-    goal = {
-        "x": float(body["x"]),
-        "y": float(body["y"]),
-        "yaw": float(body.get("yaw", 0.0)),
-    }
-    if "z" in body:
-        goal["z"] = float(body["z"])
-    taken_by = state.goal_taken(goal, exclude=robot_id)
+    return None
+
+
+async def send_navigation_goal(
+    robot_id: str,
+    goal: dict[str, float],
+    *,
+    explore_if_unknown: bool,
+    taken_goal: dict[str, float] | None = None,
+) -> Any:
+    """Refuse a goal another robot holds, else send it as `navigate`.
+
+    `taken_goal` is `goal` in the shared world frame that `state.goal_taken`
+    compares in; it defaults to `goal` itself.
+    """
+    taken_by = state.goal_taken(
+        goal if taken_goal is None else taken_goal, exclude=robot_id
+    )
     if taken_by:
         return JSONResponse(
             {"error": f"Goal position is already occupied/assigned to {taken_by}"},
@@ -119,7 +147,7 @@ async def post_robot_goal(robot_id: str, request: Request) -> Any:
         robot_id,
         "navigate",
         goal,
-        explore_if_unknown=body.get("explore_if_unknown") is True,
+        explore_if_unknown=explore_if_unknown,
     ):
         return JSONResponse(
             {"error": f"Failed to send navigation goal to {robot_id}"},
@@ -127,6 +155,130 @@ async def post_robot_goal(robot_id: str, request: Request) -> Any:
         )
     state.events.log("agent_goal", {"robot_id": robot_id, "goal": goal})
     return {"ok": True, "robot_id": robot_id, "goal": goal}
+
+
+NO_DEPTH_AT_CLICK = "No depth at that point"
+DEPTH_STARTING_AT_CLICK = "Depth camera starting, try again"
+WALL_AT_CLICK = "Click the floor, not a wall"
+# A hit this far above the robot's floor is a wall or an object, not floor.
+WALL_HIT_HEIGHT_M = 0.3
+# A wall goal is backed off toward the robot by its footprint half-diagonal
+# plus this clearance...
+WALL_CLEARANCE_M = 0.2
+# ...and refused if that leaves it nearer the robot than this.
+WALL_GOAL_MIN_DISTANCE_M = 0.5
+
+
+async def post_robot_camera_goal(robot_id: str, request: Request) -> Any:
+    """Send the robot to the ground point under a click on its camera view.
+
+    `u` and `v` are the click as fractions of the video frame (letterbox
+    removed). The robot projects the click through its depth camera; the goal
+    is that point on the navigation ground (no `z`, so the planner uses the
+    robot's own altitude), heading from the robot toward it, and then follows
+    the same rules as /api/robot/{id}/goal.
+    """
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+    try:
+        u, v = float(body["u"]), float(body["v"])
+    except (KeyError, TypeError, ValueError):
+        return JSONResponse({"error": "'u' and 'v' required"}, status_code=400)
+    if not all(math.isfinite(value) and 0.0 <= value <= 1.0 for value in (u, v)):
+        return JSONResponse(
+            {"error": "'u' and 'v' must lie within the video frame (0..1)"},
+            status_code=400,
+        )
+    if refusal := navigation_goal_refusal(robot_id):
+        return refusal
+    if not state.registry.can(robot_id, "project_pixel"):
+        return JSONResponse(
+            {"error": f"Robot '{robot_id}' cannot place goals from its camera"},
+            status_code=409,
+        )
+    from .pixel_projection import DEPTH_STARTING, ProjectionUndelivered, project_pixel
+
+    try:
+        point, reason = await project_pixel(state.registry, robot_id, u, v)
+    except ProjectionUndelivered:
+        return JSONResponse(
+            {"error": f"Failed to send camera goal request to {robot_id}"},
+            status_code=502,
+        )
+    except asyncio.TimeoutError:
+        return JSONResponse(
+            {"error": f"{robot_id} did not answer the camera goal request"},
+            status_code=504,
+        )
+    if point is None:
+        return JSONResponse(
+            {
+                "error": (
+                    DEPTH_STARTING_AT_CLICK
+                    if reason == DEPTH_STARTING
+                    else NO_DEPTH_AT_CLICK
+                ),
+                "reason": reason,
+            },
+            status_code=422,
+        )
+    robot = state.registry.robots.get(robot_id)
+    if robot is None:
+        # Discarded while its answer was awaited.
+        return JSONResponse({"error": f"Robot '{robot_id}' not found"}, status_code=404)
+    goal = camera_goal(point, robot.pose, footprint_half_diagonal(robot))
+    if goal is None:
+        return JSONResponse({"error": WALL_AT_CLICK, "reason": "wall"}, status_code=422)
+    return await send_navigation_goal(
+        robot_id,
+        goal,
+        explore_if_unknown=body.get("explore_if_unknown") is True,
+        # The point is in the robot's own navigation frame.
+        taken_goal=(
+            goal
+            if robot.coordinate_frame == "merged"
+            else state.map_service.robot_to_world(robot_id, goal)
+        ),
+    )
+
+
+def footprint_half_diagonal(robot) -> float:
+    """How far the chassis reaches from the robot's origin, metres."""
+    corners = [math.hypot(float(x), float(y)) for x, y in (robot.footprint or ())]
+    return max(corners) if corners else float(robot.footprint_radius)
+
+
+def camera_goal(
+    point: dict[str, float], pose: dict[str, Any], half_diagonal: float
+) -> dict[str, float] | None:
+    """The goal for a projected click, heading from the robot's pose toward it.
+
+    A floor hit is the goal as it is. A hit more than WALL_HIT_HEIGHT_M above
+    the robot's floor is a wall or an object, so the goal is backed off along
+    the robot-to-point line by the footprint half-diagonal plus
+    WALL_CLEARANCE_M; None when that leaves less than WALL_GOAL_MIN_DISTANCE_M,
+    or when there is no pose to back off toward.
+    """
+    try:
+        here_x, here_y = float(pose["x"]), float(pose["y"])
+    except (KeyError, TypeError, ValueError):
+        here_x = here_y = math.nan
+    dx, dy = point["x"] - here_x, point["y"] - here_y
+    yaw = math.atan2(dy, dx)
+    if not math.isfinite(yaw):
+        yaw = 0.0
+    x, y = point["x"], point["y"]
+    if point.get("height", 0.0) > WALL_HIT_HEIGHT_M:
+        distance = math.hypot(dx, dy)
+        if not math.isfinite(distance):
+            return None
+        kept = distance - (half_diagonal + WALL_CLEARANCE_M)
+        if kept < WALL_GOAL_MIN_DISTANCE_M:
+            return None
+        x, y = here_x + dx * kept / distance, here_y + dy * kept / distance
+    return {"x": x, "y": y, "yaw": yaw}
 
 
 async def post_robot_cancel(robot_id: str) -> Any:

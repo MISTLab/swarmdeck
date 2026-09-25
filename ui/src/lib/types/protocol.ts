@@ -20,7 +20,9 @@ export type Capability =
   | 'estop'
   | 'reset'
   | 'body'
-  | 'explore';
+  | 'explore'
+  /** Projects a click on the camera view onto the ground (camera goals). */
+  | 'project_pixel';
 export type NavStatus = 'idle' | 'active' | 'succeeded' | 'failed' | 'cancelled';
 // `recover` is the adapter reversing a robot out of a pose Nav2 could not plan
 // from. It moves on its own, briefly and without an operator command, so it has
@@ -511,6 +513,7 @@ export type ClientMessage =
   | { type: 'drive'; robot_id: string; payload: { linear: number; angular: number } }
   | { type: 'select_robots'; robot_ids: string[] }
   | { type: 'switch_camera'; robot_id: string }
+  | { type: 'arm_camera_goal'; robot_id: string; armed: boolean }
   | { type: 'acknowledge_alert'; id: string }
   | { type: 'report_target'; robot_id: string; payload: Point }
   | { type: 'stop_all' }

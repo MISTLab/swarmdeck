@@ -13,6 +13,7 @@ The arithmetic under test needs none of it.
 from __future__ import annotations
 
 import math
+import threading
 import types
 from unittest.mock import MagicMock
 
@@ -24,6 +25,7 @@ import pytest
 # here instead of silently changing what these tests assert.
 CAM_X = 0.322
 CAM_Z = 0.090
+BASE_HEIGHT = 0.1225
 
 
 @pytest.fixture
@@ -34,6 +36,7 @@ def bridge(sim_module):
     instance.id = "robot_0"
     instance.camera_x = CAM_X
     instance.camera_z = CAM_Z
+    instance.base_height = BASE_HEIGHT
     instance._camera_depth = None
     instance._camera_info = None
     instance._last_depth_warning_at = 0.0
@@ -400,3 +403,237 @@ def test_unsupported_camera_encoding_warns_once(sim_module):
 
     assert bridge.frames == []
     bridge.node.get_logger().warn.assert_called_once()
+
+
+# ------------------------------------------------------------- camera goals
+
+
+def clicked(bridge, *, sec: int = 10, nanosec: int = 0):
+    """Stamp the bridge's ROS clock, which judges a click's depth freshness."""
+    now = types.SimpleNamespace(sec=sec, nanosec=nanosec)
+    bridge.node.get_clock.return_value.now.return_value.to_msg.return_value = now
+    bridge._pixel_projection_until = 0.0
+    bridge._pixel_projections_in_flight = 0
+    bridge._pixel_projection_lock = threading.Lock()
+    return bridge
+
+
+def test_a_camera_click_becomes_the_ground_point_under_it(sim_module, bridge):
+    """Normalized click -> window -> depth -> map, height dropped."""
+    depth = scene()
+    depth[20:28, 36:44] = 2.0
+    bridge._camera_depth = depth_image(depth)
+    bridge._camera_info = camera_info()
+    clicked(bridge)
+
+    point, reason = bridge.project_pixel(40 / 64, 24 / 48)
+
+    assert reason is None
+    assert set(point) == {"x", "y", "height"}
+    assert point["x"] == pytest.approx(CAM_X + 2.0, abs=0.02)
+    # 7.5 px right of the optical centre at 2 m, through the 1.2 rad lens.
+    assert point["y"] == pytest.approx(-0.35, abs=0.05)
+    # On the boresight: the lens height above the floor.
+    assert point["height"] == pytest.approx(BASE_HEIGHT + CAM_Z, abs=0.05)
+
+
+def test_a_camera_click_high_in_the_frame_reports_a_hit_above_the_floor(bridge):
+    """The server tells walls from floor by this height."""
+    depth = scene()
+    depth[2:10, 28:36] = 2.0
+    bridge._camera_depth = depth_image(depth)
+    bridge._camera_info = camera_info()
+    clicked(bridge)
+
+    point, _ = bridge.project_pixel(0.5, 6 / 48)
+
+    # 18 px above the optical centre at 2 m: 0.77 m above the lens.
+    assert point["height"] == pytest.approx(BASE_HEIGHT + CAM_Z + 0.77, abs=0.05)
+
+
+def test_detections_still_report_a_2d_position(bridge):
+    depth = scene()
+    depth[20:28, 36:44] = 2.0
+    bridge._camera_depth = depth_image(depth)
+    bridge._camera_info = camera_info()
+
+    position = bridge._depth_map_position((36 / 64, 20 / 48, 8 / 64, 8 / 48), header())
+
+    assert set(position) == {"x", "y"}
+
+
+def test_a_camera_click_on_open_sky_has_no_point(sim_module, bridge):
+    bridge._camera_depth = depth_image(scene(background=math.inf))
+    bridge._camera_info = camera_info()
+    clicked(bridge)
+
+    assert bridge.project_pixel(0.5, 0.2) == (None, "no_depth")
+
+
+def test_a_camera_click_beyond_the_depth_range_has_no_point(sim_module, bridge):
+    bridge._camera_depth = depth_image(scene(background=sim_module.DEPTH_MAX_M + 4))
+    bridge._camera_info = camera_info()
+    clicked(bridge)
+
+    assert bridge.project_pixel(0.5, 0.5) == (None, "no_depth")
+
+
+def test_a_camera_click_on_stale_depth_waits_then_has_no_point(
+    sim_module, bridge, monkeypatch
+):
+    """A frozen depth stream is refused after the short wait for a fresh frame."""
+    monkeypatch.setattr(sim_module, "PIXEL_PROJECTION_WAIT_S", 0.1)
+    depth = scene()
+    depth[16:32, 24:40] = 2.0
+    bridge._camera_depth = depth_image(depth, sec=10)
+    bridge._camera_info = camera_info()
+    clicked(bridge, sec=11)
+
+    assert bridge.project_pixel(0.5, 0.5) == (None, "stale_depth")
+
+
+def test_a_camera_click_before_the_first_depth_frame_says_depth_is_starting(
+    sim_module, bridge, monkeypatch
+):
+    monkeypatch.setattr(sim_module, "PIXEL_PROJECTION_WAIT_S", 0.1)
+    clicked(bridge)
+
+    assert bridge.project_pixel(0.5, 0.5) == (None, "depth_starting")
+
+
+def test_a_cold_depth_stream_gets_the_first_frame_wait(sim_module):
+    """A first subscription took 2.5 s to deliver on tuf."""
+    assert sim_module.PIXEL_PROJECTION_WAIT_S >= 3.0
+
+
+def test_a_camera_click_gets_the_first_depth_frame_that_arrives(
+    sim_module, bridge, monkeypatch
+):
+    clicked(bridge)
+    bridge._camera_info = camera_info()
+    depth = scene()
+    depth[20:28, 28:36] = 2.0
+    polls = []
+
+    def arrives_on_third_poll(seconds):
+        polls.append(seconds)
+        if len(polls) == 3:
+            bridge._camera_depth = depth_image(depth)
+
+    monkeypatch.setattr(sim_module.time, "sleep", arrives_on_third_poll)
+
+    point, reason = bridge.project_pixel(0.5, 0.5)
+
+    assert reason is None and point is not None
+    assert len(polls) == 3
+
+
+def test_camera_goal_mode_opens_depth_only_while_armed(sim_module, bridge, monkeypatch):
+    """Without a detector the depth pair is subscribed on demand."""
+    clock = [100.0]
+    monkeypatch.setattr(sim_module.time, "monotonic", lambda: clock[0])
+    bridge._depth_subscriptions = []
+    clicked(bridge)
+
+    bridge._reconcile_depth_subscriptions()
+    assert bridge.node.create_subscription.call_count == 0
+
+    bridge.arm_pixel_projection(True)
+    bridge._reconcile_depth_subscriptions()
+    bridge._reconcile_depth_subscriptions()
+    topics = [call.args[1] for call in bridge.node.create_subscription.call_args_list]
+    assert topics == ["/robot_0/camera/depth_image", "/robot_0/camera/camera_info"]
+
+    bridge._camera_depth = depth_image(scene())
+    bridge.arm_pixel_projection(False)
+    bridge._reconcile_depth_subscriptions()
+    assert bridge.node.destroy_subscription.call_count == 2
+    assert bridge._depth_subscriptions == []
+    assert bridge._camera_depth is None
+
+
+def test_a_lost_disarm_closes_depth_after_the_idle_timeout(
+    sim_module, bridge, monkeypatch
+):
+    clock = [100.0]
+    monkeypatch.setattr(sim_module.time, "monotonic", lambda: clock[0])
+    bridge._depth_subscriptions = []
+    clicked(bridge)
+    bridge.arm_pixel_projection(True)
+    bridge._reconcile_depth_subscriptions()
+
+    clock[0] += sim_module.PIXEL_PROJECTION_IDLE_S - 1.0
+    bridge._reconcile_depth_subscriptions()
+    assert bridge.node.destroy_subscription.call_count == 0
+
+    clock[0] += 2.0
+    bridge._reconcile_depth_subscriptions()
+    assert bridge.node.destroy_subscription.call_count == 2
+
+
+def test_a_disarm_that_overtakes_a_click_keeps_its_depth_open(
+    sim_module, bridge, monkeypatch
+):
+    """Goal mode ends with the click, so its disarm can arrive mid-projection."""
+    monkeypatch.setattr(sim_module, "PIXEL_PROJECTION_WAIT_S", 2.0)
+    clicked(bridge)
+    bridge._depth_subscriptions = []
+    bridge._camera_info = camera_info()
+    answer = []
+    worker = threading.Thread(
+        target=lambda: answer.append(bridge.project_pixel(40 / 64, 24 / 48)[0])
+    )
+    worker.start()
+    for _ in range(200):
+        if bridge._pixel_projections_in_flight:
+            break
+        threading.Event().wait(0.005)
+    assert bridge._pixel_projections_in_flight == 1
+
+    bridge.arm_pixel_projection(False)
+    bridge._reconcile_depth_subscriptions()
+    assert len(bridge._depth_subscriptions) == 2
+
+    depth = scene()
+    depth[20:28, 36:44] = 2.0
+    bridge._camera_depth = depth_image(depth)
+    worker.join(3.0)
+    assert answer and answer[0] is not None
+    bridge._reconcile_depth_subscriptions()
+    assert bridge._depth_subscriptions == []
+
+
+def test_an_unarmed_click_opens_depth_only_while_it_is_in_flight(
+    sim_module, bridge, monkeypatch
+):
+    """A click does not arm: after it, depth closes on the next tick."""
+    monkeypatch.setattr(sim_module, "PIXEL_PROJECTION_WAIT_S", 0.1)
+    clicked(bridge)
+    bridge._depth_subscriptions = []
+    opened = []
+    bridge._depth_is_fresh = lambda: (
+        bridge._reconcile_depth_subscriptions(),
+        opened.append(len(bridge._depth_subscriptions)),
+    )[0]
+
+    bridge.project_pixel(0.5, 0.5)
+
+    assert opened and opened[0] == 2
+    assert bridge._pixel_projection_until == 0.0
+    bridge._reconcile_depth_subscriptions()
+    assert bridge._depth_subscriptions == []
+
+
+def test_every_simulated_robot_offers_camera_goals(sim_module):
+    bridge = sim_module.RobotBridge.__new__(sim_module.RobotBridge)
+    assert "project_pixel" in bridge.capabilities()
+
+
+def test_simulated_camera_goals_need_the_planner_in_the_navigation_frame(sim_module):
+    bridge = sim_module.RobotBridge.__new__(sim_module.RobotBridge)
+    bridge.navigation_frame = "robot_0/odom"
+    bridge.objective_planner = types.SimpleNamespace(frame="robot_0/odom")
+    assert "project_pixel" in bridge.capabilities()
+
+    bridge.objective_planner = types.SimpleNamespace(frame="robot_0/map")
+    assert "project_pixel" not in bridge.capabilities()

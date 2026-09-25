@@ -84,7 +84,55 @@ an owned navigation objective, not necessarily controller acceptance or motion.
 { "type": "set_mode", "mode": "teleop" }
 { "type": "body_command", "action": "stand", "height": 0.0 }
 { "type": "explore", "enabled": true }
+{ "type": "project_pixel", "request_id": "9f1c…", "u": 0.42, "v": 0.71 }
+{ "type": "project_pixel_arm", "armed": true }
 ```
+
+### Camera goals
+
+An operator can set a navigation goal by clicking the robot's camera view.
+The backend asks the robot where the click is with `project_pixel`: `u` and `v`
+are the click as fractions of the video frame's width and height (the same
+convention as a detection box). The adapter reads its depth over a small window
+around the click, through the detection projection (depth image first, depth
+cloud fallback, the same range, freshness and TF refusals), and answers on the
+same socket:
+
+```jsonc
+{ "type": "pixel_projection", "robot_id": "robot_0", "request_id": "9f1c…", "point": {"x": 3.1, "y": -0.4, "height": 0.02}, "reason": null }
+{ "type": "pixel_projection", "robot_id": "robot_0", "request_id": "9f1c…", "point": null, "reason": "no_depth" }
+```
+
+`point` is the hit in the navigation frame: its (x, y), and `height`, the
+hit's height above the robot's floor, when the adapter knows it. The
+simulation computes it from the camera mount; ROS 2 hardware from the hit's z
+less base_frame's, plus `perception.base_height_m` (base_frame above the
+floor, default 0). `point` is `null` when there is no valid depth at the click, and `reason` then says
+why, as far as the adapter can tell:
+
+| `reason` | Meaning |
+|---|---|
+| `no_depth` | No valid depth in the window: sky, beyond or nearer than the depth range, no depth stream or intrinsics, or a click outside the frame |
+| `stale_depth` | The newest depth frame is older than the freshness limit |
+| `no_tf` | No transform from the camera into the navigation frame |
+| `depth_starting` | An on-demand depth stream has not delivered a first frame yet |
+
+The dashboard shows "Depth camera starting, try again" for `depth_starting`
+and "No depth at that point" for every other reason. With a point, the backend
+sends an ordinary `navigate` objective under the rules of
+`POST /api/robot/{id}/goal`, on the navigation ground (no `z`) and heading
+from the robot toward the point. A hit more than 0.3 m above the robot's floor
+is a wall or an object, never a goal: the goal is backed off toward the robot
+by the footprint half-diagonal plus 0.2 m, and refused with "Click the floor,
+not a wall" if that leaves less than 0.5 m from the robot.
+
+`project_pixel_arm` says camera goal mode is on (or off) for this robot's
+view. An adapter that opens its depth stream only on demand uses it to get the
+stream ready; others ignore it. The simulation adapter without a detector keeps
+the depth subscriptions open while armed or while a click is being projected,
+and closes them when disarmed or 60 s after the last arm. A click waits up to
+3 s for a fresh depth frame: a first subscription took 2.5 s to deliver on the
+simulation host.
 
 MGG goals are navigation-frame goals. Objective planning resolves and validates
 mapping authority, then sends a trajectory to `FollowPath`; vendor adapters
@@ -194,5 +242,6 @@ advertise reset.
 | `body` | Accept `body_command` |
 | `reset` | Restartable by the simulation reset supervisor |
 | `explore` | Start/stop configured exploration |
+| `project_pixel` | Answer `project_pixel` from depth aligned with the `camera` video, in the frame the objective planner reads goals in |
 
 Never advertise a capability the adapter cannot honour.

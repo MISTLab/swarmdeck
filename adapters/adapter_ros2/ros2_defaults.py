@@ -61,6 +61,10 @@ DEFAULTS: dict[str, Any] = deep_merge(
             "depth_min_m": 0.15,
             "depth_max_m": 8.0,
             "depth_max_age_s": 0.35,
+            # base_frame's height above the floor. Camera goals treat a hit
+            # more than 0.3 m above the floor as a wall; see
+            # adapters/protocol/README.md.
+            "base_height_m": 0.0,
         },
     },
 )

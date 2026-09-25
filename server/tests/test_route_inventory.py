@@ -48,6 +48,7 @@ POST /api/autonomy/replicas/components/live/{session_id}/goal
 POST /api/map/reset
 POST /api/map/reset/{robot_id}
 POST /api/robot/{robot_id}/body
+POST /api/robot/{robot_id}/camera_goal
 POST /api/robot/{robot_id}/cancel
 POST /api/robot/{robot_id}/drive
 POST /api/robot/{robot_id}/goal
@@ -98,9 +99,11 @@ def test_inbound_websocket_message_inventory():
         "hello",
         "robot_state",
         "detections",
+        "pixel_projection",
     }
     assert message_types(handle_gui_message) == {
         "acknowledge_alert",
+        "arm_camera_goal",
         "body_command",
         "cancel_goal",
         "detection_accept",

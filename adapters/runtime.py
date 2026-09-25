@@ -22,6 +22,7 @@ from typing import Any
 import numpy as np
 
 from adapters.network_quality import read_link_quality
+from adapters.perception.depth_projection import click_bbox
 from adapters.tilt_guard import roll_pitch_of
 
 _LOG = logging.getLogger(__name__)
@@ -473,6 +474,46 @@ class AdapterDetectionMixin:
                 ) or settings.get("detection_class_floors")
         except Exception as exc:
             self._log_warning(f"[{self.id}] settings refresh failed: {exc}")
+
+
+class AdapterPixelProjectionMixin:
+    """Answer `project_pixel`: where an operator's camera click lies on the map.
+
+    This is the detection projection read over a small window around the
+    click, so the bridge's `_depth_hit` applies its own depth range, freshness
+    and TF refusals. A click has no colour frame of its own, so freshness is
+    judged against the bridge clock now (`_clock_header`). The answer is the
+    point in the navigation frame, as (x, y) plus the hit's `height` above
+    the robot's floor when known, and no reason; or no point and the reason:
+    `no_depth`, `stale_depth`, `no_tf` or `depth_starting` (see
+    adapters/protocol/README.md).
+    """
+
+    def _clock_header(self):
+        """A header stamped with the bridge's ROS clock now."""
+        from types import SimpleNamespace
+
+        return SimpleNamespace(stamp=self.node.get_clock().now().to_msg())
+
+    def _pixel_goals_in_planning_frame(self) -> bool:
+        """Whether a navigation-frame click point is a goal the planner reads.
+
+        A raw `navigate` goal is read in the objective planner's frame
+        (SWARMDECK_PLANNING_FRAME_TEMPLATE, else `navigation_frame`); a camera
+        point is in `navigation_frame`. No deployment sets them apart, so
+        rather than convert, camera goals are not offered when they differ.
+        """
+        planner = getattr(self, "objective_planner", None)
+        frame = getattr(planner, "frame", None)
+        return frame is None or frame == str(self.navigation_frame).lstrip("/")
+
+    def project_pixel(
+        self, u: float, v: float
+    ) -> tuple[dict[str, float] | None, str | None]:
+        bbox = click_bbox(u, v)
+        if bbox is None:
+            return None, "no_depth"
+        return self._depth_hit(bbox, self._clock_header(), with_height=True)
 
 
 class AdapterLinkMixin:

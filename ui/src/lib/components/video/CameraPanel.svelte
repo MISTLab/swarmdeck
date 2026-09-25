@@ -1,13 +1,19 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import type Hls from 'hls.js';
-  import { Maximize2, Minimize2, Radio, VideoOff } from 'lucide-svelte';
+  import { Crosshair, Maximize2, Minimize2, Radio, VideoOff } from 'lucide-svelte';
   import Badge from '../ui/Badge.svelte';
   import { fleet } from '$lib/stores/fleet.svelte';
   import { session } from '$lib/stores/session.svelte';
   import { detectionCatalog } from '$lib/stores/detection.svelte';
+  import { navigation } from '$lib/stores/navigation.svelte';
   import { actions } from '$lib/api/connection';
   import { robotDisplayName } from '$lib/robotDisplayName';
+  import {
+    expandedVideoTogglesGoal,
+    isGoalShortcut,
+    isTypingTarget
+  } from '$lib/components/controls/shortcuts';
   import {
     CameraStreamGate,
     cameraRetryDelayMs,
@@ -15,6 +21,13 @@
     hlsCameraUrl,
     type CameraStreamAttempt
   } from '$lib/video/cameraStream';
+  import {
+    cameraGoalClick,
+    postCameraGoal,
+    videoFramePoint,
+    videoFrameRect,
+    type CameraGoalHost
+  } from './cameraGoal';
 
   let {
     expanded = false,
@@ -49,12 +62,14 @@
 
   function updateOverlayPosition() {
     if (!containerEl || !overlayEl) return;
-    const cw = containerEl.clientWidth;
-    const ch = containerEl.clientHeight;
-    const vw = video?.videoWidth ?? 0;
-    const vh = video?.videoHeight ?? 0;
+    const frame = videoFrameRect(
+      containerEl.clientWidth,
+      containerEl.clientHeight,
+      video?.videoWidth ?? 0,
+      video?.videoHeight ?? 0
+    );
 
-    if (cw <= 0 || ch <= 0 || vw <= 0 || vh <= 0) {
+    if (!frame) {
       overlayEl.style.left = '0px';
       overlayEl.style.top = '0px';
       overlayEl.style.width = '100%';
@@ -62,25 +77,10 @@
       return;
     }
 
-    const containerAspect = cw / ch;
-    const videoAspect = vw / vh;
-    let width = cw;
-    let height = ch;
-    let left = 0;
-    let top = 0;
-
-    if (containerAspect > videoAspect) {
-      width = ch * videoAspect;
-      left = (cw - width) / 2;
-    } else {
-      height = cw / videoAspect;
-      top = (ch - height) / 2;
-    }
-
-    overlayEl.style.left = `${left}px`;
-    overlayEl.style.top = `${top}px`;
-    overlayEl.style.width = `${width}px`;
-    overlayEl.style.height = `${height}px`;
+    overlayEl.style.left = `${frame.left}px`;
+    overlayEl.style.top = `${frame.top}px`;
+    overlayEl.style.width = `${frame.width}px`;
+    overlayEl.style.height = `${frame.height}px`;
   }
 
   const ROLLING_ALPHA = 0.2;
@@ -241,6 +241,67 @@
   const activeId = $derived(fleet.activeCamera);
   const color = $derived(activeId ? fleet.colorOf(activeId) : 'var(--color-fg-dim)');
   const boxes = $derived(activeId ? session.bboxesFor(activeId) : []);
+
+  // Goal mode also works on the camera view, for the robot shown only.
+  const canCameraGoal = (id: string) => fleet.can(id, 'project_pixel') && fleet.can(id, 'plan_objective');
+  // A boolean, so 5 Hz telemetry does not re-run the arming effect below.
+  const cameraGoalReady = $derived(Boolean(activeId && canCameraGoal(activeId)));
+  const cameraGoalArmed = $derived(navigation.goalMode && cameraGoalReady && streamState === 'live');
+  // Re-arm well inside the adapter's 60 s idle timeout while goal mode stays on.
+  const CAMERA_GOAL_REARM_MS = 20_000;
+
+  const cameraGoal: CameraGoalHost = {
+    goalMode: () => navigation.goalMode && streamState === 'live',
+    robotId: () => activeId,
+    canCameraGoal,
+    sendGoal: (id, point) => postCameraGoal(id, point, navigation.exploreIfUnknown),
+    goalRefused: (id, reason) =>
+      session.addAlert({
+        id: `camera_goal_${id}`,
+        level: 'warn',
+        kind: 'fault',
+        robot_id: id,
+        message: `Goal on the camera refused: ${reason instanceof Error ? reason.message : String(reason)}`,
+        t_wall: Date.now() / 1000,
+        acknowledged: false
+      }),
+    cancelGoalMode: () => navigation.cancelGoalMode()
+  };
+
+  function onVideoClick(event: MouseEvent) {
+    if (!video) return;
+    const bounds = video.getBoundingClientRect();
+    const frame = videoFrameRect(bounds.width, bounds.height, video.videoWidth, video.videoHeight);
+    const point = frame
+      ? videoFramePoint({ x: event.clientX - bounds.left, y: event.clientY - bounds.top }, frame)
+      : null;
+    cameraGoalClick(cameraGoal, point);
+  }
+
+  // The drive panel, and its G shortcut, are hidden while the video is expanded.
+  $effect(() => {
+    if (!expanded) return;
+    const down = (event: KeyboardEvent) => {
+      if (event.repeat || isTypingTarget(event.target) || !isGoalShortcut(event)) return;
+      const ready = Boolean(activeId && cameraGoalReady && fleet.get(activeId)?.online);
+      if (!expandedVideoTogglesGoal(navigation.goalMode, ready)) return;
+      event.preventDefault();
+      navigation.toggleGoalMode();
+    };
+    window.addEventListener('keydown', down);
+    return () => window.removeEventListener('keydown', down);
+  });
+
+  $effect(() => {
+    const id = activeId;
+    if (!id || !navigation.goalMode || !cameraGoalReady) return;
+    untrack(() => actions.armCameraGoal(id, true));
+    const rearm = window.setInterval(() => actions.armCameraGoal(id, true), CAMERA_GOAL_REARM_MS);
+    return () => {
+      clearInterval(rearm);
+      untrack(() => actions.armCameraGoal(id, false));
+    };
+  });
 
   async function waitForIceGathering(connection: RTCPeerConnection) {
     if (connection.iceGatheringState === 'complete') return;
@@ -520,9 +581,11 @@
     <video
       bind:this={video}
       class="h-full w-full object-contain {streamSource ? '' : 'hidden'}"
+      style="cursor:{cameraGoalArmed ? 'crosshair' : 'default'}"
       autoplay
       muted
       playsinline
+      onclick={onVideoClick}
       onplay={() => {
         updateOverlayPosition();
       }}
@@ -591,6 +654,16 @@
         {/if}
       {/each}
     </div>
+
+    {#if cameraGoalArmed}
+      <div
+        class="pointer-events-none absolute left-1/2 top-1.5 z-30 -translate-x-1/2 whitespace-nowrap rounded-[--radius-control]
+               border border-white/10 bg-black/65 px-2 py-0.5 text-[10px] font-medium text-white/90 backdrop-blur-md"
+      >
+        <Crosshair class="mr-1 inline h-3 w-3" />
+        Click destination for {activeId ? robotDisplayName(activeId) : ''} · Esc to cancel
+      </div>
+    {/if}
 
     <!-- Resize button on bottom-left of video -->
     <button

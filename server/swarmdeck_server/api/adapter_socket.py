@@ -247,5 +247,13 @@ async def handle_adapter_message(msg: dict[str, Any], ws: WebSocket) -> bool:
             if not det.get("hidden", False):
                 await state.broadcast({"type": "detection", "detection": det})
 
+    elif kind == "pixel_projection":
+        # Only the socket that owns the robot may answer for it.
+        if state.registry._sinks.get(msg.get("robot_id")) is not ws:
+            return False
+        from .pixel_projection import resolve_pixel_projection
+
+        resolve_pixel_projection(msg)
+
     # Unknown types are ignored, not fatal (protocol rule 3).
     return False

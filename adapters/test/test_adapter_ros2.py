@@ -1473,3 +1473,107 @@ def test_stop_and_cancel_drop_a_latched_drive(mod, command):
 
     assert bridge._pending_drive is None
     bridge.pub_cmd.publish.assert_not_called()
+
+
+# -- camera goals -------------------------------------------------------------
+
+
+def _camera_goal_bridge(mod, *, now: float):
+    bridge = _bridge(mod)
+    bridge.node.get_clock.return_value.now.return_value.to_msg.return_value = _stamp(
+        now
+    )
+    bridge._camera_info = SimpleNamespace(
+        k=[4.0, 0.0, 4.0, 0.0, 4.0, 4.0, 0.0, 0.0, 1.0]
+    )
+    return bridge
+
+
+def test_hardware_offers_camera_goals_only_with_camera_and_depth(mod):
+    camera = {"camera": "image"}
+    depth = {"camera_depth": "depth", "camera_info": "info"}
+    assert (
+        "project_pixel" in _bridge(mod, {"topics": {**camera, **depth}}).capabilities()
+    )
+    assert (
+        "project_pixel"
+        in _bridge(
+            mod, {"topics": {**camera, "camera_depth_points": "points"}}
+        ).capabilities()
+    )
+    assert "project_pixel" not in _bridge(mod, {"topics": camera}).capabilities()
+    assert "project_pixel" not in _bridge(mod, {"topics": depth}).capabilities()
+    assert (
+        "project_pixel"
+        not in _bridge(
+            mod, {"topics": {**camera, "camera_depth": "depth"}}
+        ).capabilities()
+    )
+
+
+def test_hardware_camera_click_projects_fresh_depth_into_the_navigation_frame(mod):
+    bridge = _camera_goal_bridge(mod, now=20.0)
+    bridge.cfg["perception"]["base_height_m"] = 0.25
+    bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "z": 0.5, "yaw": 0.0}
+    bridge._camera_depth_image = _depth_image(mod, stamp=19.8, frame="odom")
+
+    point, reason = bridge.project_pixel(0.5, 0.5)
+
+    assert reason is None
+    assert set(point) == {"x", "y", "height"}
+    # The depth frame is the navigation frame here, so the hit's z is the
+    # image's 2 m range: 2.0 - base z 0.5 + base_frame height 0.25.
+    assert point["height"] == pytest.approx(1.75, abs=0.01)
+    assert point["x"] == pytest.approx(0.0, abs=0.3)
+    bridge.tf_buffer.lookup_transform.assert_not_called()
+
+
+def test_hardware_camera_click_refuses_stale_depth(mod):
+    bridge = _camera_goal_bridge(mod, now=20.0)
+    max_age = bridge.cfg["perception"]["depth_max_age_s"]
+    bridge._camera_depth_image = _depth_image(
+        mod, stamp=20.0 - max_age - 0.5, frame="odom"
+    )
+
+    assert bridge.project_pixel(0.5, 0.5) == (None, "stale_depth")
+
+
+def test_hardware_camera_click_outside_the_frame_reads_no_depth(mod):
+    bridge = _camera_goal_bridge(mod, now=20.0)
+    bridge._camera_depth_image = _depth_image(mod, stamp=20.0, frame="odom")
+
+    assert bridge.project_pixel(1.5, 0.5) == (None, "no_depth")
+
+
+def test_hardware_camera_click_reports_a_missing_transform(mod):
+    bridge = _camera_goal_bridge(mod, now=20.0)
+    bridge._camera_depth_image = _depth_image(mod, stamp=20.0, frame="camera")
+    bridge.tf_buffer.lookup_transform.side_effect = RuntimeError("no transform")
+
+    assert bridge.project_pixel(0.5, 0.5) == (None, "no_tf")
+
+
+def test_hardware_camera_click_without_depth_reports_no_depth(mod):
+    bridge = _camera_goal_bridge(mod, now=20.0)
+
+    assert bridge.project_pixel(0.5, 0.5) == (None, "no_depth")
+
+
+def test_hardware_camera_click_without_a_pose_height_leaves_height_out(mod):
+    bridge = _camera_goal_bridge(mod, now=20.0)
+    bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "yaw": 0.0}
+    bridge._camera_depth_image = _depth_image(mod, stamp=20.0, frame="odom")
+
+    point, reason = bridge.project_pixel(0.5, 0.5)
+
+    assert reason is None and set(point) == {"x", "y"}
+
+
+def test_hardware_offers_camera_goals_only_when_the_planner_reads_its_frame(mod):
+    topics = {"camera": "image", "camera_depth": "depth", "camera_info": "info"}
+    bridge = _bridge(mod, {"topics": topics})
+    bridge.objective_planner = SimpleNamespace(frame="odom")
+    assert "project_pixel" in bridge.capabilities()
+
+    bridge.objective_planner = SimpleNamespace(frame="map")
+    assert "project_pixel" not in bridge.capabilities()
