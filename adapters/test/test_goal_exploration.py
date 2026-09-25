@@ -5,6 +5,13 @@ import threading
 from types import ModuleType, SimpleNamespace as NS
 from unittest.mock import Mock
 
+import pytest
+
+from adapters.test.test_objective_planning import (
+    authority,
+    response_for,
+    rig as planning_rig,
+)
 from adapters.goal_exploration import GoalExploration, is_no_known_route
 
 
@@ -49,7 +56,7 @@ def rig(monkeypatch, probe_outcome="failed"):
     bridge._goal_lock = threading.RLock()
     bridge.node.create_client.return_value = client
     planner = Mock()
-    planner._call_once.return_value = (probe_outcome, "", None)
+    planner.probe_route.return_value = (probe_outcome, "", None)
     planner.claim_objective.return_value = "claim"
     exploration = Exploration()
     explorer = GoalExploration(
@@ -85,15 +92,11 @@ def test_explores_toward_the_goal_then_navigates_once_a_route_exists(monkeypatch
     settle(explorer)
     # Probed without a goal generation, so exploration's own paths cannot
     # supersede it.
-    assert planner._call_once.call_args.args == (
-        "navigate",
-        {"x": 38.0, "y": 2.0},
-        None,
-    )
+    assert planner.probe_route.call_args.args == (requested,)
     explorer.tick()
     assert not exploration.active and exploration.stopped == 1
     assert targets[-1][0] is False
-    planner.claim_objective.assert_called_once_with("navigate", requested)
+    planner.claim_objective.assert_called_once_with("navigate", requested, probe=None)
     assert explorer.display_goal is None
 
 
@@ -126,3 +129,200 @@ def test_no_handoff_when_exploration_cannot_start(monkeypatch):
     exploration.start = lambda: None
     assert not explorer.begin({"x": 40.0, "y": 3.0}, {"x": 38.0, "y": 2.0})
     assert not explorer.active and targets[-1][0] is False
+
+
+def real_planner_rig(monkeypatch, requested=None):
+    bridge, planner, client = planning_rig(monkeypatch, response_for)
+    services = sys.modules["mgg_msgs.srv"]
+    services.PlannerSetExplorationTarget = NS(Request=TargetRequest)
+    target_client = Mock()
+    target_client.service_is_ready.return_value = True
+    bridge.node.create_client.return_value = target_client
+    exploration = Exploration()
+    explorer = GoalExploration(bridge, planner, exploration, {})
+    current = authority()
+    planner.authority_reader = NS(current=lambda: current)
+    if requested is None:
+        requested = {"x": 2.0, "y": 1.0, "z": 0.0}
+    goal = planner._goal_in_frame(requested, current)
+    explorer.begin(requested, goal)
+    done = threading.Event()
+    execute = planner.execute_claimed
+
+    def execute_and_signal(claim):
+        try:
+            return execute(claim)
+        finally:
+            done.set()
+
+    monkeypatch.setattr(planner, "execute_claimed", execute_and_signal)
+    return explorer, planner, bridge, client, current, done
+
+
+def handoff(explorer, done):
+    explorer.tick()
+    assert done.wait(2.0), "objective handoff did not finish"
+
+
+def test_same_identity_follows_probe_path_without_second_mgg_call(monkeypatch):
+    explorer, planner, bridge, client, _, done = real_planner_rig(monkeypatch)
+    original_call = client.call_async.side_effect
+
+    def exploration_moves_during_probe(request):
+        result = original_call(request)
+        bridge.cancel_goal()
+        return result
+
+    client.call_async.side_effect = exploration_moves_during_probe
+    explorer._probe_route(explorer._run, explorer.requested_goal)
+    handoff(explorer, done)
+    assert client.call_async.call_count == 1
+    plan = bridge.follow_path.call_args.args[0]
+    assert [(p.x, p.y) for p in plan.poses] == [(0.0, 0.0), (2.0, 1.0)]
+    assert planner.global_display_plan() is plan
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("mission_id", "mission-2"),
+        ("component_id", "component-b"),
+        ("map_epoch", 8),
+        ("mapping_graph_revision", 4),
+        ("geometry_revision", "b" * 64),
+        ("map_source_stamp", {"sec": 4, "nanosec": 6}),
+        ("navigation_frame", "robot_1/new_frame"),
+    ],
+)
+def test_changed_probe_identity_replans(monkeypatch, field, value):
+    explorer, planner, bridge, client, current, done = real_planner_rig(monkeypatch)
+    claim_objective = planner.claim_objective
+
+    def claim_after_identity_change(*args, **kwargs):
+        current[field] = value
+        if field == "navigation_frame":
+            planner.frame = value
+        return claim_objective(*args, **kwargs)
+
+    monkeypatch.setattr(planner, "claim_objective", claim_after_identity_change)
+    explorer._probe_route(explorer._run, explorer.requested_goal)
+    handoff(explorer, done)
+    assert client.call_async.call_count == 2
+    assert bridge.nav_status == "active"
+    assert bridge.follow_path.call_args.args[0].frame_id == planner.frame
+
+
+def test_map_change_during_probe_replans_instead_of_relabelling_probe(monkeypatch):
+    explorer, _, bridge, client, current, done = real_planner_rig(monkeypatch)
+    original_call = client.call_async.side_effect
+
+    def change_after_request(request):
+        result = original_call(request)
+        current["mapping_graph_revision"] += 1
+        return result
+
+    client.call_async.side_effect = change_after_request
+    explorer._probe_route(explorer._run, explorer.requested_goal)
+    handoff(explorer, done)
+    assert client.call_async.call_count == 2
+    assert bridge.nav_status == "active"
+
+
+@pytest.mark.parametrize("same_goal", [False, True])
+def test_late_probe_cannot_handoff_to_another_exploration_run(monkeypatch, same_goal):
+    explorer, planner, bridge, client, current, _ = real_planner_rig(monkeypatch)
+    original_call = client.call_async.side_effect
+
+    def supersede_during_probe(request):
+        result = original_call(request)
+        explorer.cancel()
+        requested = {"x": 2.0 if same_goal else 8.0, "y": 1.0}
+        explorer.begin(requested, planner._goal_in_frame(requested, current))
+        return result
+
+    client.call_async.side_effect = supersede_during_probe
+    explorer._probe_route(explorer._run, explorer.requested_goal)
+    explorer.tick()
+    assert explorer.active
+    assert client.call_async.call_count == 1
+    bridge.follow_path.assert_not_called()
+
+
+def test_operator_generation_after_handoff_cannot_execute_probe(monkeypatch):
+    explorer, planner, bridge, client, _, done = real_planner_rig(monkeypatch)
+    execute = planner.execute_claimed
+
+    def supersede_claim(claim):
+        bridge.cancel_goal()
+        return execute(claim)
+
+    monkeypatch.setattr(planner, "execute_claimed", supersede_claim)
+    explorer._probe_route(explorer._run, explorer.requested_goal)
+    handoff(explorer, done)
+    assert client.call_async.call_count == 1
+    bridge.follow_path.assert_not_called()
+
+
+def test_correction_before_probe_resolves_requested_goal_and_reuses_route(monkeypatch):
+    requested = {
+        "x": 2.0,
+        "y": 1.0,
+        "z": 0.0,
+        "component_goal": {"x": 2.0, "y": 1.0, "z": 0.0, "yaw": 0.0},
+    }
+    explorer, planner, bridge, client, current, done = real_planner_rig(
+        monkeypatch, requested
+    )
+    # Correction after begin, but no further change between probe and claim.
+    current["T_component_navigation"][0][3] = 0.5
+    current["mapping_graph_revision"] += 1
+    explorer._next_probe = 0.0
+    explorer.tick()
+    settle(explorer)
+    handoff(explorer, done)
+    assert client.call_async.call_count == 1
+    request = client.call_async.call_args.args[0]
+    assert (request.goal.position.x, request.goal.position.y) == (1.5, 1.0)
+    plan = bridge.follow_path.call_args.args[0]
+    assert (plan.poses[-1].x, plan.poses[-1].y) == (1.5, 1.0)
+    assert planner.global_display_plan() is plan
+
+
+@pytest.mark.parametrize("status", ["complete", "locally_exhausted", "blocked"])
+def test_exhaustion_tick_cannot_fail_a_probe_claimed_during_end(monkeypatch, status):
+    explorer, planner, bridge, client, _, done = real_planner_rig(monkeypatch)
+    explorer.exploration.active = False
+    explorer.exploration.status = status
+    end = explorer._end
+
+    def probe_claims_before_tick_ends_run(run):
+        # tick already read the exhausted status. Let the probe finish its
+        # handoff before tick attempts to end the same exploration run.
+        monkeypatch.setattr(explorer, "_end", end)
+        probe = threading.Thread(
+            target=explorer._probe_route, args=(run, explorer.requested_goal)
+        )
+        probe.start()
+        probe.join(2.0)
+        assert not probe.is_alive()
+        assert done.wait(2.0)
+        return end(run)
+
+    monkeypatch.setattr(explorer, "_end", probe_claims_before_tick_ends_run)
+    explorer.tick()
+    assert bridge.nav_status == "active"
+    assert planner.global_display_plan() is not None
+    assert planner._nav_failure_reason is None
+    assert client.call_async.call_count == 1
+    bridge.follow_path.assert_called_once()
+
+
+def test_ready_probe_hands_off_without_waiting_for_another_tick(monkeypatch):
+    explorer, _, bridge, client, _, done = real_planner_rig(monkeypatch)
+    explorer._next_probe = 0.0
+    explorer.tick()
+    settle(explorer)
+    assert done.wait(2.0), "ready probe waited for another timer tick"
+    assert not explorer.active
+    assert bridge.nav_status == "active"
+    assert client.call_async.call_count == 1

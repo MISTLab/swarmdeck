@@ -402,3 +402,144 @@ def test_the_waypoint_explored_toward_is_shown_as_the_goal(monkeypatch):
     bridge.goal_exploration = NS(display_goal=None)
     state = planner.decorate_state({"nav_status": "active", "goal": {"x": 1.0}})
     assert state["goal"] == {"x": 1.0}
+
+
+def ready_probe(planner, goal):
+    outcome, _, probe = planner.probe_route(goal)
+    assert outcome == "ready"
+    return probe
+
+
+def test_probe_is_the_exact_plan_followed_by_its_claim(monkeypatch):
+    bridge, planner, client = rig(monkeypatch, response_for)
+    goal = {"x": 2.0, "y": 1.0}
+    probe = ready_probe(planner, goal)
+    claim = planner.claim_objective("navigate", goal, probe=probe)
+    assert planner.execute_claimed(claim)
+    assert bridge.follow_path.call_args.args[0] is probe.plan
+    assert client.call_async.call_count == 1
+    # Following the route advances the generation: the claim cannot replay it.
+    assert not planner.execute_claimed(claim)
+    assert bridge.follow_path.call_count == 1
+
+
+@pytest.mark.parametrize("objective", ["navigate", "return_home"])
+def test_probe_cannot_be_used_for_a_different_goal_or_objective(monkeypatch, objective):
+    bridge, planner, client = rig(monkeypatch, response_for)
+    probe = ready_probe(planner, {"x": 2.0, "y": 1.0})
+    claim = planner.claim_objective(objective, {"x": 8.0, "y": 1.0}, probe=probe)
+    assert planner.execute_claimed(claim)
+    assert client.call_async.call_count == 2
+    followed = bridge.follow_path.call_args.args[0]
+    assert followed is not probe.plan
+    assert followed.poses[-1].x == 8.0
+
+
+def test_probe_map_identity_is_rechecked_after_claim_before_execution(monkeypatch):
+    bridge, planner, client = rig(monkeypatch, response_for)
+    current = authority()
+    planner.authority_reader = NS(current=lambda: current)
+    goal = {"x": 2.0, "y": 1.0}
+    probe = ready_probe(planner, goal)
+    claim = planner.claim_objective("navigate", goal, probe=probe)
+    current["mapping_graph_revision"] += 1
+    assert planner.execute_claimed(claim)
+    assert client.call_async.call_count == 2
+    assert bridge.follow_path.call_args.args[0] is not probe.plan
+
+
+def test_probe_is_not_carried_to_a_new_claim_generation(monkeypatch):
+    bridge, planner, client = rig(monkeypatch, response_for)
+    goal = {"x": 2.0, "y": 1.0}
+    probe = ready_probe(planner, goal)
+    old_claim = planner.claim_objective("navigate", goal, probe=probe)
+    new_claim = planner.claim_objective("navigate", goal)
+    assert not planner.execute_claimed(old_claim)
+    assert planner.execute_claimed(new_claim)
+    assert client.call_async.call_count == 2
+    assert bridge.follow_path.call_args.args[0] is not probe.plan
+
+
+def test_probe_without_map_authority_is_not_reused(monkeypatch):
+    bridge, planner, client = rig(monkeypatch, response_for)
+    planner.authority_reader = NS(current=lambda: None)
+    goal = {"x": 2.0, "y": 1.0}
+    probe = ready_probe(planner, goal)
+    claim = planner.claim_objective("navigate", goal, probe=probe)
+    assert planner.execute_claimed(claim)
+    assert client.call_async.call_count == 2
+    assert bridge.follow_path.call_args.args[0] is not probe.plan
+
+
+def test_probe_invalid_at_claim_is_discarded_even_if_identity_returns(monkeypatch):
+    bridge, planner, client = rig(monkeypatch, response_for)
+    current = authority()
+    planner.authority_reader = NS(current=lambda: current)
+    goal = {"x": 2.0, "y": 1.0}
+    probe = ready_probe(planner, goal)
+    current["mapping_graph_revision"] = 4
+    claim = planner.claim_objective("navigate", goal, probe=probe)
+    current["mapping_graph_revision"] = 3
+    assert planner.execute_claimed(claim)
+    assert client.call_async.call_count == 2
+    assert bridge.follow_path.call_args.args[0] is not probe.plan
+
+
+def test_probe_reuses_resolved_altitude_if_robot_moves_before_claim(monkeypatch):
+    bridge, planner, client = rig(monkeypatch, response_for)
+    requested = {"x": 2.0, "y": 1.0}
+    bridge.map_pose.return_value["z"] = 0.4
+    outcome, _, probe = planner.probe_route(requested)
+    assert outcome == "ready"
+    bridge.map_pose.return_value["z"] = 0.8
+    claim = planner.claim_objective("navigate", requested, probe=probe)
+    assert planner.execute_claimed(claim)
+    assert client.call_async.call_count == 1
+    assert client.call_async.call_args.args[0].goal.position.z == 0.4
+    assert planner._objective_goal["z"] == 0.4
+    assert bridge.follow_path.call_args.args[0] is probe.plan
+
+
+def test_probe_handles_authority_returning_during_alternate_frame_resolution(
+    monkeypatch,
+):
+    bridge, planner, client = rig(monkeypatch, response_for)
+    planner.frame = "robot_1/planning_frame"
+    # The captured planning authority is unavailable, but the navigation
+    # authority returns before the altitude conversion's second read.
+    readings = iter([None, authority()])
+    planner.authority_reader = NS(current=lambda: next(readings))
+    outcome, reason, probe = planner.probe_route({"x": 2.0, "y": 1.0})
+    assert outcome == "failed"
+    assert reason and probe is None
+    client.call_async.assert_not_called()
+    bridge.follow_path.assert_not_called()
+
+
+def test_probe_handles_type_error_in_alternate_frame_altitude_conversion(monkeypatch):
+    bridge, planner, client = rig(monkeypatch, response_for)
+    planner.frame = "robot_1/planning_frame"
+    current = authority()
+    current["planning_frame"] = planner.frame
+    current["T_component_planning"] = deepcopy(current["T_component_navigation"])
+    planner.authority_reader = NS(current=lambda: current)
+    bridge.map_pose.return_value["x"] = None
+    outcome, reason, probe = planner.probe_route({"x": 2.0, "y": 1.0})
+    assert outcome == "failed"
+    assert reason and probe is None
+    client.call_async.assert_not_called()
+    bridge.follow_path.assert_not_called()
+
+
+def test_probe_rejects_unresolvable_requested_goal_without_mgg_call(monkeypatch):
+    bridge, planner, client = rig(monkeypatch, response_for)
+    requested = {
+        "x": 2.0,
+        "y": 1.0,
+        "component_goal": {"x": math.nan, "y": 1.0, "z": 0.0, "yaw": 0.0},
+    }
+    outcome, reason, probe = planner.probe_route(requested)
+    assert outcome == "failed"
+    assert reason and probe is None
+    client.call_async.assert_not_called()
+    bridge.follow_path.assert_not_called()
