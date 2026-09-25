@@ -292,7 +292,7 @@ class MggObjectivePlanning:
         identity = self._map_identity(authority)
         try:
             goal = self._goal_in_frame(requested, authority)
-        except ValueError as exc:
+        except (KeyError, TypeError, ValueError) as exc:
             return "failed", str(exc), None
         outcome, reason, plan = self._call_once(
             "navigate", goal, None, authority=authority

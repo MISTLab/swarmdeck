@@ -500,6 +500,37 @@ def test_probe_reuses_resolved_altitude_if_robot_moves_before_claim(monkeypatch)
     assert bridge.follow_path.call_args.args[0] is probe.plan
 
 
+def test_probe_handles_authority_returning_during_alternate_frame_resolution(
+    monkeypatch,
+):
+    bridge, planner, client = rig(monkeypatch, response_for)
+    planner.frame = "robot_1/planning_frame"
+    # The captured planning authority is unavailable, but the navigation
+    # authority returns before the altitude conversion's second read.
+    readings = iter([None, authority()])
+    planner.authority_reader = NS(current=lambda: next(readings))
+    outcome, reason, probe = planner.probe_route({"x": 2.0, "y": 1.0})
+    assert outcome == "failed"
+    assert reason and probe is None
+    client.call_async.assert_not_called()
+    bridge.follow_path.assert_not_called()
+
+
+def test_probe_handles_type_error_in_alternate_frame_altitude_conversion(monkeypatch):
+    bridge, planner, client = rig(monkeypatch, response_for)
+    planner.frame = "robot_1/planning_frame"
+    current = authority()
+    current["planning_frame"] = planner.frame
+    current["T_component_planning"] = deepcopy(current["T_component_navigation"])
+    planner.authority_reader = NS(current=lambda: current)
+    bridge.map_pose.return_value["x"] = None
+    outcome, reason, probe = planner.probe_route({"x": 2.0, "y": 1.0})
+    assert outcome == "failed"
+    assert reason and probe is None
+    client.call_async.assert_not_called()
+    bridge.follow_path.assert_not_called()
+
+
 def test_probe_rejects_unresolvable_requested_goal_without_mgg_call(monkeypatch):
     bridge, planner, client = rig(monkeypatch, response_for)
     requested = {
