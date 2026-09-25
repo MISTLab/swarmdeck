@@ -140,6 +140,9 @@ Success means, on the SubT simulation with 4 ground robots + 1 drone:
 - The UI shows battery %, remaining flight time and time needed to get home, with a warning as the
   margin shrinks.
 - Tour costs: the drone does not bid on clusters it cannot reach and still return from.
+- A lost operator link never cancels an autonomous return or landing: the link watchdog and drive
+  deadman stop teleop only (hovering a teleoperated drone), scouting on a lost link stops as it does
+  for the ground robots, and the battery return always proceeds regardless of link state.
 
 ### 4.4 Recharge and the auction
 - Landed at home and disarmed: the battery refills after `battery.recharge_s`; `battery.auto_relaunch`
