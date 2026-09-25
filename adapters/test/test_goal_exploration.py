@@ -123,8 +123,10 @@ def test_exploration_running_out_fails_the_goal_with_that_reason(monkeypatch):
     exploration.reason = "no frontier left"
     explorer.tick()
     message, generation = planner._fail_if_current.call_args.args
-    assert "the planner could not route to the goal" in message
-    assert "complete: no frontier left" in message
+    assert message == (
+        "the planner could not route to the goal, and exploring toward it "
+        "ended (complete: no frontier left)"
+    )
     assert generation == 9
     assert targets[-1][0] is False and not explorer.active
 

@@ -50,6 +50,18 @@ STUCK_PROBES = 6
 STUCK_MOVE_M = 0.5
 
 
+def exploration_ended_reason(status, why=None) -> str:
+    """The goal's failure reason when exploring toward it ends first.
+
+    swarmdeck_server's navigation alerts explain it by its status.
+    """
+    detail = f": {why}" if why else ""
+    return (
+        "the planner could not route to the goal, and exploring toward it "
+        f"ended ({status}{detail})"
+    )
+
+
 def is_explorable_refusal(reason) -> bool:
     text = str(reason or "").lower()
     return any(phrase in text for phrase in EXPLORABLE_REFUSAL_PHRASES)
@@ -140,10 +152,8 @@ class GoalExploration:
             why = getattr(self.exploration, "reason", None)
             ended = self._end(run)
             if ended and status in ("complete", "locally_exhausted", "blocked"):
-                detail = f": {why}" if why else ""
                 self.planner._fail_if_current(
-                    "the planner could not route to the goal, and exploring "
-                    f"toward it ended ({status}{detail})",
+                    exploration_ended_reason(status, why),
                     self.bridge._goal_generation,
                 )
             return

@@ -1,6 +1,7 @@
 import asyncio
 from types import SimpleNamespace
 
+from adapters.goal_exploration import exploration_ended_reason
 from swarmdeck_server.api import state as app
 from swarmdeck_server.api.navigation_alerts import explain_navigation_failure
 
@@ -18,7 +19,7 @@ def test_planner_reasons_become_actionable_explanations():
         "Failed to make progress; error_code=105"
     )
     assert "nothing left to explore" in explain_navigation_failure(
-        "no known route to the goal, and exploring toward it ended (complete)"
+        exploration_ended_reason("complete")
     )
     assert explain_navigation_failure(
         "current pose cannot be linked to the global graph"
