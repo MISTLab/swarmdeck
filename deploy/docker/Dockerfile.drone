@@ -1,0 +1,38 @@
+# SwarmDeck drone image: EGO-Planner-Swarm (planner packages only) on ROS 2
+# Jazzy, plus the setpoint bridge that hands its PositionCommand to the ARGoS
+# drone. EGO-Planner-Swarm is GPL-3.0; it runs here as separate ROS nodes that
+# talk to SwarmDeck over topics, and no SwarmDeck code links against it.
+
+# ------------------------------------------------------------ build environment
+FROM ros:jazzy-perception AS deps
+SHELL ["/bin/bash", "-c"]
+COPY deploy/docker/use-ros-snapshot.sh deploy/docker/ros-snapshot-key.asc /tmp/
+RUN bash /tmp/use-ros-snapshot.sh
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential git python3-colcon-common-extensions \
+      libeigen3-dev libpcl-dev \
+      ros-jazzy-pcl-conversions ros-jazzy-cv-bridge ros-jazzy-message-filters \
+      ros-jazzy-ament-cmake-gtest \
+    && rm -rf /var/lib/apt/lists/*
+
+# ----------------------------------------------------------------- EGO build
+FROM deps AS build
+# Pinned: our fork of ros2_version (docs/operations/drone-scout.md). A branch
+# name here would let the planner change under the stack unrecorded.
+ARG EGO_REPO=https://github.com/ZJU-FAST-Lab/ego-planner-swarm.git
+ARG EGO_REV=23a8d5a191711dd65633df689bd00f55d4dea8f9
+RUN git clone "${EGO_REPO}" /opt/ego \
+    && git -C /opt/ego checkout "${EGO_REV}"
+WORKDIR /opt/ego
+# ego_planner pulls in plan_env, path_searching, bspline_opt, traj_utils and
+# quadrotor_msgs (uav_simulator/Utils); nothing of the upstream simulator.
+RUN source /opt/ros/jazzy/setup.bash \
+    && MAKEFLAGS=-j3 colcon build --parallel-workers 1 \
+         --packages-up-to ego_planner \
+         --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+
+# ----------------------------------------------------------------- runtime
+FROM deps
+COPY --from=build /opt/ego/install /opt/ego/install
+WORKDIR /app
+CMD ["bash", "-lc", "source /opt/ros/jazzy/setup.bash && source /opt/ego/install/setup.bash && exec sleep infinity"]
