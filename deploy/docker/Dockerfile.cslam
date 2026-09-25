@@ -150,6 +150,11 @@ COPY deploy/patches/cslam-scancontext-index.patch /tmp/cslam-scancontext-index.p
 COPY deploy/patches/cslam-downsample-buffer.patch /tmp/cslam-downsample-buffer.patch
 COPY deploy/patches/cslam-scancontext-distance.patch /tmp/cslam-scancontext-distance.patch
 COPY deploy/patches/cslam-gnc-known-inliers.patch /tmp/cslam-gnc-known-inliers.patch
+# Upstream made every robot defer to any neighbour with a lower id, so a
+# robot not linked to robot 0 by an inter-robot closure was never optimized
+# and its intra-robot loop closures never corrected its drift. It now defers
+# only to a robot it is linked to; unlinked robots optimize their own graph.
+COPY deploy/patches/cslam-optimizer-election.patch /tmp/cslam-optimizer-election.patch
 RUN cd src && git apply --check /tmp/cslam-solution-version.patch \
     && git apply /tmp/cslam-solution-version.patch \
     && git apply /tmp/cslam-keyframe-readiness.patch \
@@ -166,7 +171,8 @@ RUN cd src && git apply --check /tmp/cslam-solution-version.patch \
     && git apply /tmp/cslam-scancontext-index.patch \
     && git apply /tmp/cslam-downsample-buffer.patch \
     && git apply /tmp/cslam-scancontext-distance.patch \
-    && git apply /tmp/cslam-gnc-known-inliers.patch
+    && git apply /tmp/cslam-gnc-known-inliers.patch \
+    && git apply /tmp/cslam-optimizer-election.patch
 
 # Native compilation verifies the versioned peer message contract.
 RUN . /opt/ros/jazzy/setup.sh \

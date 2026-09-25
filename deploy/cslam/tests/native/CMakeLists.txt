@@ -9,7 +9,7 @@ find_package(GTSAM REQUIRED)
 if(NOT CSLAM_SOURCE)
   set(CSLAM_SOURCE /cslam_ws/src/cslam)
 endif()
-foreach(test pose_graph_rounds pose_graph_inliers)
+foreach(test pose_graph_rounds pose_graph_inliers pose_graph_election)
 add_executable(${test}
   ${test}.cpp
   ${CSLAM_SOURCE}/src/back_end/decentralized_pgo.cpp

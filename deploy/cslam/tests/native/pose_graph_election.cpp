@@ -1,0 +1,434 @@
+// Optimizer election (cslam-optimizer-election.patch): a robot defers only to
+// a robot with priority that it is linked to through accepted inter-robot
+// closures. Three real DecentralizedPGO instances exchange pose graph
+// requests, pose graphs and results over ROS; the neighbor monitor is played
+// by the test.
+#include <cslam/back_end/decentralized_pgo.h>
+#include <algorithm>
+#include <functional>
+#include <iostream>
+#include <set>
+
+using namespace cslam;
+using Result = cslam_common_interfaces::msg::OptimizationResult;
+
+constexpr int kRobots = 3;
+
+std::shared_ptr<rclcpp::Node> make_node(int robot_id) {
+  auto node = std::make_shared<rclcpp::Node>(
+      "graph_election_test", "/r" + std::to_string(robot_id));
+  node->declare_parameter<int>("max_nb_robots", kRobots);
+  node->declare_parameter<int>("robot_id", robot_id);
+  node->declare_parameter<int64_t>("swarmdeck.map_epoch", 0);
+  node->declare_parameter<std::string>("swarmdeck.epoch_state_path", "");
+  node->declare_parameter<std::string>("swarmdeck.mission_id", "native-test");
+  node->declare_parameter<int>("backend.pose_graph_optimization_start_period_ms", 100000);
+  node->declare_parameter<int>("backend.pose_graph_optimization_loop_period_ms", 100000);
+  node->declare_parameter<int>("backend.max_waiting_time_sec", 100);
+  node->declare_parameter<bool>("backend.enable_broadcast_tf_frames", false);
+  node->declare_parameter<double>("backend.upright_prior_sigma_rad", 0.01);
+  node->declare_parameter<double>("neighbor_management.heartbeat_period_sec", 100.0);
+  node->declare_parameter<bool>("evaluation.enable_logs", false);
+  node->declare_parameter<std::string>("evaluation.log_folder", "");
+  node->declare_parameter<bool>("evaluation.enable_gps_recording", false);
+  node->declare_parameter<bool>("evaluation.enable_simulated_rendezvous", false);
+  node->declare_parameter<std::string>("evaluation.rendezvous_schedule_file", "");
+  node->declare_parameter<bool>("evaluation.enable_pose_timestamps_recording", false);
+  node->declare_parameter<bool>("visualization.enable", false);
+  node->declare_parameter<int>("visualization.publishing_period_ms", 100000);
+  return node;
+}
+
+gtsam::LabeledSymbol pose_key(int robot, int i) {
+  return gtsam::LabeledSymbol(GRAPH_LABEL, ROBOT_LABEL(robot), i);
+}
+
+// Where each robot's odometry frame sits in the world.
+gtsam::Pose3 placement(int robot) {
+  return gtsam::Pose3(gtsam::Rot3::Rz(0.2 * robot), gtsam::Point3(2 * robot, 3 * robot, 0));
+}
+
+struct Robot {
+  int id;
+  std::shared_ptr<rclcpp::Node> node;
+  std::unique_ptr<DecentralizedPGO> manager;
+  gtsam::Values truth;  // world poses
+  std::vector<Result> reports;  // every result published to this robot
+  rclcpp::Subscription<Result>::SharedPtr recorder;
+
+  explicit Robot(int robot_id) : id(robot_id), node(make_node(robot_id)) {
+    manager = std::make_unique<DecentralizedPGO>(node);
+    recorder = node->create_subscription<Result>(
+        "/r" + std::to_string(id) + "/cslam/optimized_estimates", 100,
+        [this](Result::ConstSharedPtr msg) { reports.push_back(*msg); });
+  }
+
+  // Odometry with first pose at the identity, as odometry_callback stores it.
+  void drive(const gtsam::Values &odometry) {
+    auto &m = *manager;
+    m.odometry_pose_estimates_->insert(odometry);
+    for (size_t i = 1; i < odometry.size(); ++i)
+      m.pose_graph_->emplace_shared<gtsam::BetweenFactor<gtsam::Pose3>>(
+          pose_key(id, i - 1), pose_key(id, i),
+          odometry.at<gtsam::Pose3>(pose_key(id, i - 1))
+              .between(odometry.at<gtsam::Pose3>(pose_key(id, i))),
+          m.default_noise_model_);
+    m.current_pose_estimates_->insert(pose_key(id, 0), odometry.at<gtsam::Pose3>(pose_key(id, 0)));
+    m.latest_local_pose_ = odometry.at<gtsam::Pose3>(pose_key(id, odometry.size() - 1));
+  }
+
+  // A straight 100-keyframe drive, measured exactly.
+  void drive_straight() {
+    gtsam::Values odometry;
+    for (int i = 0; i < 100; ++i) {
+      const gtsam::Pose3 pose(gtsam::Rot3(), gtsam::Point3(0.5 * i, 0, 0));
+      odometry.insert(pose_key(id, i), pose);
+      truth.insert(pose_key(id, i), placement(id).compose(pose));
+    }
+    drive(odometry);
+  }
+
+  std::set<unsigned int> optimizers_since(size_t first) const {
+    std::set<unsigned int> ids;
+    for (size_t i = first; i < reports.size(); ++i) ids.insert(reports[i].optimizer_robot_id);
+    return ids;
+  }
+};
+
+struct Fleet {
+  std::vector<std::unique_ptr<Robot>> robots;
+
+  Fleet() {
+    for (int id = 0; id < kRobots; ++id) robots.push_back(std::make_unique<Robot>(id));
+  }
+
+  DecentralizedPGO &manager(int id) { return *robots[id]->manager; }
+
+  void spin() {
+    for (auto &robot : robots) rclcpp::spin_some(robot->node);
+  }
+
+  bool discovered() {
+    for (auto &robot : robots) {
+      auto &m = *robot->manager;
+      if (m.pose_graph_subscriber_->get_publisher_count() < kRobots ||
+          m.get_pose_graph_subscriber_->get_publisher_count() < kRobots ||
+          m.optimized_estimates_subscriber_->get_publisher_count() < kRobots ||
+          robot->recorder->get_publisher_count() < kRobots)
+        return false;
+    }
+    return true;
+  }
+
+  bool wait_for_discovery() {
+    for (int i = 0; i < 500 && !discovered(); ++i) {
+      spin();
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return discovered();
+  }
+
+  // One accepted inter-robot closure from the world poses, delivered to the
+  // listed robots only (all of them unless given).
+  void link(int a, int ka, int b, int kb, std::vector<int> receivers = {}) {
+    if (receivers.empty()) receivers = {0, 1, 2};
+    cslam_common_interfaces::msg::InterRobotLoopClosure msg;
+    manager(a).epochs_->stamp(msg);
+    msg.robot0_id = a;
+    msg.robot0_keyframe_id = ka;
+    msg.robot1_id = b;
+    msg.robot1_keyframe_id = kb;
+    msg.success = true;
+    msg.transform = gtsam_pose_to_transform_msg(
+        robots[a]->truth.at<gtsam::Pose3>(pose_key(a, ka))
+            .between(robots[b]->truth.at<gtsam::Pose3>(pose_key(b, kb))));
+    auto shared = std::make_shared<const decltype(msg)>(msg);
+    for (int receiver : receivers) manager(receiver).inter_robot_loop_closure_callback(shared);
+  }
+
+  // Three mutually consistent closures between two robots.
+  void link_robots(int a, int b, std::vector<int> receivers = {}) {
+    for (int i : {20, 50, 80}) link(a, i, b, i + 5, receivers);
+  }
+
+  // Let queued requests, graphs and results arrive.
+  void settle() {
+    for (int i = 0; i < 40; ++i) {
+      spin();
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  }
+
+  // One optimization round of every robot, all in range of each other, with
+  // the origins their heartbeats advertise. `during_solve` runs once, as soon
+  // as `solver`'s optimization has been dispatched.
+  bool round(int solver = -1, std::function<void()> during_solve = {}) {
+    for (auto &robot : robots) robot->manager->optimization_callback();
+    for (auto &robot : robots) {
+      cslam_common_interfaces::msg::RobotIdsAndOrigin msg;
+      for (auto &other : robots) {
+        if (other->id == robot->id) continue;
+        msg.robots.ids.push_back(other->id);
+        msg.origins.ids.push_back(other->manager->origin_robot_id_);
+      }
+      robot->manager->epochs_->stamp(msg);
+      robot->manager->current_neighbors_callback(
+          std::make_shared<const cslam_common_interfaces::msg::RobotIdsAndOrigin>(msg));
+    }
+    for (int step = 0; step < 2000; ++step) {
+      bool idle = true;
+      for (auto &robot : robots) {
+        auto &m = *robot->manager;
+        m.optimization_loop_callback();
+        if (m.optimizer_state_ == OptimizerState::OPTIMIZATION) {
+          if (robot->id == solver && during_solve) {
+            during_solve();
+            during_solve = {};
+          }
+          m.optimization_result_.wait();
+        }
+        idle &= m.optimizer_state_ == OptimizerState::IDLE;
+      }
+      spin();
+      if (idle) {
+        settle();
+        return true;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    std::cout << "round did not finish" << std::endl;
+    return false;
+  }
+
+  std::vector<size_t> report_counts() const {
+    std::vector<size_t> counts;
+    for (const auto &robot : robots) counts.push_back(robot->reports.size());
+    return counts;
+  }
+
+  // Robots whose poses the latest report to `id` was solved with.
+  std::set<unsigned int> participants(int id) const {
+    const auto &reports = robots[id]->reports;
+    if (reports.empty()) return {};
+    return {reports.back().participant_robot_ids.begin(),
+            reports.back().participant_robot_ids.end()};
+  }
+};
+
+bool check(bool condition, const std::string &what) {
+  std::cout << (condition ? "  ok: " : "  FAILED: ") << what << std::endl;
+  return condition;
+}
+
+std::string ids(const std::set<unsigned int> &set) {
+  std::string text = "{";
+  for (auto id : set) text += (text.size() > 1 ? "," : "") + std::to_string(id);
+  return text + "}";
+}
+
+// Robot 1 drives a 15 m square and 6 m past its start, with odometry that
+// over-reads distance by 1% and yaw by 2 mrad per keyframe. Ten intra-robot
+// loop closures relate the second pass to the first.
+void drive_drifting_loop(Fleet &fleet, int id) {
+  auto &robot = *fleet.robots[id];
+  gtsam::Values odometry;
+  gtsam::Pose3 truth, measured;
+  for (int i = 0; i < 132; ++i) {
+    if (i > 0) {
+      const double turn = i % 30 == 0 ? M_PI / 2 : 0.0;
+      truth = truth.compose(gtsam::Pose3(gtsam::Rot3::Rz(turn), gtsam::Point3(0.5, 0, 0)));
+      measured = measured.compose(
+          gtsam::Pose3(gtsam::Rot3::Rz(turn + 0.002), gtsam::Point3(0.505, 0, 0)));
+    }
+    odometry.insert(pose_key(id, i), measured);
+    robot.truth.insert(pose_key(id, i), placement(id).compose(truth));
+  }
+  robot.drive(odometry);
+  for (int k = 0; k < 10; ++k) {
+    cslam_common_interfaces::msg::IntraRobotLoopClosure msg;
+    robot.manager->epochs_->stamp(msg);
+    msg.keyframe0_id = 120 + k;
+    msg.keyframe1_id = k;
+    msg.success = true;
+    msg.transform = gtsam_pose_to_transform_msg(
+        robot.truth.at<gtsam::Pose3>(pose_key(id, 120 + k))
+            .between(robot.truth.at<gtsam::Pose3>(pose_key(id, k))));
+    robot.manager->intra_robot_loop_closure_callback(
+        std::make_shared<const cslam_common_interfaces::msg::IntraRobotLoopClosure>(msg));
+  }
+}
+
+// Largest distance of a robot's poses from their true place in its own frame.
+double max_error_m(const Robot &robot, const gtsam::Values &estimate) {
+  double worst = 0;
+  for (const auto &key_value : robot.truth) {
+    const auto truth = placement(robot.id).inverse().compose(
+        robot.truth.at<gtsam::Pose3>(key_value.key));
+    worst = std::max(worst, (estimate.at<gtsam::Pose3>(key_value.key).translation() -
+                             truth.translation()).norm());
+  }
+  return worst;
+}
+
+// No inter-robot links: every robot optimizes alone, nobody collects a graph,
+// and robot 1's intra-robot closures correct its drift. Before the patch robots
+// 1 and 2 deferred to robot 0 and were never optimized.
+bool unlinked_robots_optimize_alone() {
+  std::cout << "unlinked robots optimize alone" << std::endl;
+  Fleet fleet;
+  fleet.robots[0]->drive_straight();
+  drive_drifting_loop(fleet, 1);
+  fleet.robots[2]->drive_straight();
+  bool ok = fleet.wait_for_discovery() && fleet.round();
+  for (int id = 0; id < kRobots; ++id) {
+    const auto &robot = *fleet.robots[id];
+    ok &= check(robot.reports.size() == 1 && robot.optimizers_since(0) == std::set<unsigned int>{unsigned(id)} &&
+                    fleet.participants(id) == std::set<unsigned int>{unsigned(id)},
+                "robot " + std::to_string(id) + " solved alone by itself, optimizers " +
+                    ids(robot.optimizers_since(0)));
+    ok &= check(fleet.manager(id).pose_graph_sources_.empty(),
+                "robot " + std::to_string(id) + " collected no pose graph");
+  }
+  if (fleet.robots[1]->reports.empty()) return false;
+  const double odometry = max_error_m(*fleet.robots[1], *fleet.manager(1).odometry_pose_estimates_);
+  const double solved = max_error_m(
+      *fleet.robots[1], *values_msg_to_gtsam(fleet.robots[1]->reports.back().estimates));
+  std::cout << "  robot 1 drift: odometry " << odometry << " m, solved " << solved << " m"
+            << std::endl;
+  ok &= check(odometry > 1.0 && solved < 0.2 * odometry, "intra-robot closures reduce the drift");
+  return ok;
+}
+
+// Robots 1 and 2 are linked, robot 0 is present but not linked to either:
+// robot 1 optimizes {1,2} and robot 0 optimizes {0}.
+bool linked_pair_beside_unlinked_lower_id() {
+  std::cout << "1-2 linked, 0 unlinked" << std::endl;
+  Fleet fleet;
+  for (auto &robot : fleet.robots) robot->drive_straight();
+  fleet.link_robots(1, 2);
+  bool ok = fleet.wait_for_discovery() && fleet.round();
+  ok &= check(fleet.robots[0]->optimizers_since(0) == std::set<unsigned int>{0} &&
+                  fleet.participants(0) == std::set<unsigned int>{0},
+              "robot 0 solves {0}, participants " + ids(fleet.participants(0)));
+  ok &= check(fleet.manager(0).pose_graph_sources_.empty(), "robot 0 collects no graph");
+  ok &= check(fleet.manager(1).pose_graph_sources_ == std::set<unsigned int>{2},
+              "robot 1 collects robot 2's graph only");
+  for (int id : {1, 2})
+    ok &= check(fleet.robots[id]->optimizers_since(0) == std::set<unsigned int>{1} &&
+                    fleet.participants(id) == std::set<unsigned int>{1, 2},
+                "robot " + std::to_string(id) + " solved by robot 1 with {1,2}, optimizers " +
+                    ids(fleet.robots[id]->optimizers_since(0)));
+  return ok;
+}
+
+// Robots only reported to by `optimizer` since the given report counts, with
+// the latest report solved over `participants`.
+bool owned_by(Fleet &fleet, const std::vector<size_t> &since, unsigned int optimizer,
+              const std::set<unsigned int> &participants) {
+  bool ok = true;
+  for (auto id : participants) {
+    const auto optimizers = fleet.robots[id]->optimizers_since(since[id]);
+    ok &= check(optimizers == std::set<unsigned int>{optimizer} &&
+                    fleet.participants(id) == participants,
+                "robot " + std::to_string(id) + " reported to by " + ids(optimizers) +
+                    " with " + ids(fleet.participants(id)));
+  }
+  return ok;
+}
+
+// A transitive chain 0-2-1: robot 0 is the only optimizer.
+bool transitive_chain_has_one_optimizer() {
+  std::cout << "chain 0-2-1" << std::endl;
+  Fleet fleet;
+  for (auto &robot : fleet.robots) robot->drive_straight();
+  fleet.link_robots(0, 2);
+  fleet.link_robots(2, 1);
+  bool ok = fleet.wait_for_discovery() && fleet.round();
+  ok &= check(!fleet.manager(1).is_optimizer() && !fleet.manager(2).is_optimizer(),
+              "robots 1 and 2 defer");
+  ok &= check(fleet.manager(0).pose_graph_sources_ == std::set<unsigned int>{1, 2},
+              "robot 0 collects robots 1 and 2");
+  ok &= owned_by(fleet, {0, 0, 0}, 0, {0, 1, 2});
+  return ok;
+}
+
+// Robot 1 owns {1,2}; a closure then links robot 2 to robot 0, either between
+// rounds or while robot 1 is solving. Ownership moves to robot 0, robot 1
+// publishes nothing more, and robot 0's solution orders after robot 1's.
+bool link_moves_ownership(bool during_solve) {
+  std::cout << "0-2 link appears " << (during_solve ? "during robot 1's solve" : "between rounds")
+            << std::endl;
+  Fleet fleet;
+  for (auto &robot : fleet.robots) robot->drive_straight();
+  fleet.link_robots(1, 2);
+  bool ok = fleet.wait_for_discovery();
+  uint64_t owner_clock = 0;
+  if (during_solve) {
+    auto link = [&fleet]() { fleet.link_robots(0, 2); };
+    ok &= fleet.round(1, link);
+    ok &= check(fleet.robots[1]->optimizers_since(0).count(1) == 0 &&
+                    fleet.robots[2]->optimizers_since(0).empty(),
+                "robot 1 drops the solution it computed for {1,2}");
+  } else {
+    ok &= fleet.round() && owned_by(fleet, {0, 0, 0}, 1, {1, 2});
+    if (fleet.robots[2]->reports.empty()) return false;
+    owner_clock = fleet.robots[2]->reports.back().solution_clock;
+    fleet.link_robots(0, 2);
+  }
+  const auto since = fleet.report_counts();
+  ok &= fleet.round() && owned_by(fleet, since, 0, {0, 1, 2});
+  ok &= check(!fleet.robots[2]->reports.empty() &&
+                  fleet.robots[2]->reports.back().solution_clock > owner_clock &&
+                  fleet.manager(2).applied_optimizer_id_ == 0 &&
+                  fleet.manager(1).applied_optimizer_id_ == 0,
+              "robots 1 and 2 adopt robot 0's solution");
+  return ok;
+}
+
+// Robot 1 owns {1,2}, then robots 0 and 2 receive a 0-2 closure that robot 1
+// has not received yet; robot 2's graph reports it. Robot 1 skips its round
+// instead of solving {1,2} beside robot 0, or of republishing its cached
+// solution for the unchanged {1,2} graph.
+bool stale_view_defers() {
+  std::cout << "robot 1 has not seen the 0-2 link" << std::endl;
+  Fleet fleet;
+  for (auto &robot : fleet.robots) robot->drive_straight();
+  fleet.link_robots(1, 2);
+  bool ok = fleet.wait_for_discovery() && fleet.round() &&
+            owned_by(fleet, {0, 0, 0}, 1, {1, 2});
+  fleet.link_robots(0, 2, {0, 2});
+  const auto since = fleet.report_counts();
+  ok &= fleet.round();
+  ok &= check(fleet.manager(1).pose_graph_sources_ == std::set<unsigned int>{2},
+              "robot 1 elects itself and collects robot 2");
+  ok &= owned_by(fleet, since, 0, {0, 1, 2});
+  return ok;
+}
+
+// Robot 2 has not received the 1-2 closure yet, so its graph does not report
+// the link: robot 1 leaves it out, and each optimizes alone.
+bool unacknowledged_link_is_not_solved() {
+  std::cout << "robot 2 has not seen the 1-2 link" << std::endl;
+  Fleet fleet;
+  for (auto &robot : fleet.robots) robot->drive_straight();
+  fleet.link_robots(1, 2, {1});
+  bool ok = fleet.wait_for_discovery() && fleet.round();
+  ok &= check(fleet.manager(1).pose_graph_sources_ == std::set<unsigned int>{2},
+              "robot 1 collects robot 2");
+  for (unsigned int id = 0; id < kRobots; ++id) ok &= owned_by(fleet, {0, 0, 0}, id, {id});
+  return ok;
+}
+
+int main(int argc, char **argv) {
+  rclcpp::init(argc, argv);
+  bool ok = unlinked_robots_optimize_alone();
+  ok &= linked_pair_beside_unlinked_lower_id();
+  ok &= transitive_chain_has_one_optimizer();
+  ok &= link_moves_ownership(false);
+  ok &= link_moves_ownership(true);
+  ok &= stale_view_defers();
+  ok &= unacknowledged_link_is_not_solved();
+  rclcpp::shutdown();
+  std::cout << (ok ? "election: all passed" : "election: FAILED") << std::endl;
+  return ok ? 0 : 1;
+}

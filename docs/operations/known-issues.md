@@ -139,3 +139,56 @@ violation count to stay at **0** (0.1 m / 1 degree residual limits). Compare the
 odometry and optimized per-robot renders, and monitor the rejection counter;
 nonzero rejection means the safety net prevented adoption, not that the solver
 is healthy. No simulation is needed or permitted on the build workstation.
+
+### C-SLAM optimizer election: robots not linked to robot 0
+
+Upstream Swarm-SLAM made a robot defer to any neighbour in range with a lower
+id. The optimizer then solved only the robots joined to it by inter-robot
+closures. With inter-robot closures off, or before the first one, only robot 0
+was ever optimized. Robots 1-3 received their accepted intra-robot loop
+closures but never solved them, and their mapping authority stayed at
+identity. On tuf (2026-09-24, diag-home Q2) robot_1 drifted 3.8 m and robot_2
+drifted 2.3 m. Their return routes then replayed the outbound roadmap into
+real walls.
+
+`cslam-optimizer-election.patch` makes a robot defer only to a robot with
+priority that it is linked to through accepted inter-robot closures, directly
+or transitively. A robot with no link optimizes its own graph, so its
+intra-robot closures correct its drift. In each linked set, the robot with the
+lowest origin id, then the lowest id, is the only optimizer. See
+`deploy/cslam/README.md` for the rules that keep two optimizers from solving
+the same robot.
+
+Consequences and hardware impact:
+
+- Every robot now receives corrections, not only robot 0. Each adoption is a
+  frame change for its consumers: routes are re-validated, reservations are
+  lost on moves over 0.1 m, and MOLA is rebuilt. Robots 1-3 will see the same
+  correction churn robot_0 showed (14 reservation losses in 4 minutes,
+  diag-home Q3). Each correction also moves the authority home away from
+  MGG's raw-odometry vertex 0. Until the RETURN_HOME fix of diag-home Q1
+  lands, return home then fails with `MGG whole route endpoint differs from
+  objective` on those robots too, not only on robot 0.
+- On hardware this is the same upstream code, so the fix is required there.
+  Without it, every robot but the lowest-id one in radio range runs on raw
+  Fast-LIVO2 odometry until an inter-robot closure links it to that robot.
+- Each unlinked robot now runs its own solve every
+  `pose_graph_optimization_start_period_ms` (10 s) on its own computer. The
+  unchanged-graph cache skips the solve while nothing new has arrived, so a
+  parked robot does not solve.
+- Pose-graph traffic drops. An optimizer requests graphs only from its linked
+  neighbours, where upstream requested every neighbour's full graph each
+  round. With no links, no graphs are sent.
+- Handover is decided by the solution clock. When a link appears, the robot
+  with priority takes over the set, and its first solution orders after the
+  previous owner's. The bridge adopts it as a merge. Election uses each
+  robot's own view of the closures, so a closure that one robot has not
+  received yet can leave the two sets apart for one round. A robot that
+  learns of a link to a robot with priority in the middle of a round skips
+  the round or drops its result.
+
+Live check (controller): in each peer's mapping `status.json`, `solutions`
+and `solution_results_received` should grow on robots 1-3 after they accept
+intra-robot closures (`New intra-robot loop closure` in the peer log). Their
+`last_solver_order` should name the robot itself while it is unlinked. Their
+ground-truth drift should drop after a loop.

@@ -37,6 +37,39 @@
 - `cslam-downsample-buffer.patch` converts ROS float32 points to contiguous
   float64 arrays in NumPy before Open3D downsampling. Voxel centroids and
   nonfinite-point rejection are unchanged.
+- `cslam-optimizer-election.patch` (applied last) changes who optimizes.
+  Upstream `is_optimizer()` deferred to any current neighbour with a lower
+  origin id, and the optimizer only solved robots joined to it by inter-robot
+  closures. A robot in range of robot 0 but not linked to it was never
+  optimized, so its intra-robot loop closures never corrected its drift
+  (diag-home Q2: 3.8 m on robot_1, 2.3 m on robot_2).
+  - A robot now defers only to a neighbour with priority (lower origin, then
+    lower id) in its *linked set*: the current neighbours joined to it through
+    accepted inter-robot closures, directly or transitively
+    (`linked_robots()`). An unlinked robot optimizes its own graph.
+  - The optimizer requests pose graphs only from its linked neighbours. The
+    request still names every current neighbour, so each reply reports all of
+    that robot's links. A robot with no linked neighbour requests nothing.
+  - A link joins the solved set only if both robots' graphs report it. So a
+    robot that has not received the closure yet, and still optimizes alone,
+    is not also solved by another robot.
+  - `still_optimizer()` repeats the election when the graphs are in (before a
+    solve or a cached unchanged-graph result) and before a result is shared.
+    A closure that arrived since the election, in this robot's view or in a
+    collected neighbour's report, can link it to a robot with priority. The
+    round is then skipped or its result dropped, with an INFO log (`Skipping
+    pose graph optimization` or `Dropping pose graph solution`).
+  - Solution clocks, map epochs, the anchor prior and the attitude prior are
+    unchanged. When a link appears, the new owner's first solution orders
+    after the previous owner's, and the bridge adopts it as a merge (new
+    anchor).
+  - The native `pose_graph_election` test runs three real `DecentralizedPGO`
+    instances that exchange requests, graphs and results over ROS. It checks
+    that unlinked robots optimize alone, with robot 1's intra-robot closures
+    cutting a 2.5 m drift to 0.25 m. It checks the 1-2 pair beside an
+    unlinked robot 0, the 0-2-1 chain, a link appearing between rounds and
+    during a solve, a robot that has not yet received the closure, and a link
+    reported by only one side.
 
 The bridge normalizes directly in the cloud callback and flushes captures on
 keyframe and raw-provenance events. Each DDS-delivered cloud is now considered:
@@ -85,6 +118,7 @@ docker run --rm -v "$PWD/deploy/cslam/tests:/tests:ro" \
     cmake -S /tests/native -B /tmp/native-tests
     cmake --build /tmp/native-tests -j2
     /tmp/native-tests/pose_graph_inliers
+    /tmp/native-tests/pose_graph_election
     /tmp/native-tests/pose_graph_rounds
     /tmp/native-tests/pose_graph_rounds residual
     python3 -m pytest -q -p no:cacheprovider /tests/test_*.py
