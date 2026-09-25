@@ -42,6 +42,7 @@ _EXPLANATIONS: tuple[tuple[tuple[str, ...], str], ...] = (
         (
             "current pose cannot be linked",
             "the local lattice holds no admissible cell",
+            "without getting onto the route map",
         ),
         "The planner can't connect the robot's position to its route map: it "
         "may be wedged, tilted, or right against an obstacle. Drive it a short "

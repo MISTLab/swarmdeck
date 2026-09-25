@@ -235,6 +235,19 @@ def test_transient_planner_errors_neither_advance_nor_reset_the_stuck_count(
     planner._fail_if_current.assert_called_once_with(UNLINKED_POSE, 9)
 
 
+def test_a_wedged_robot_on_an_empty_graph_says_it_explored_first(monkeypatch):
+    explorer, planner, _exploration, _targets = rig(monkeypatch)
+    explorer.begin({"x": 40.0, "y": 3.0}, {"x": 38.0, "y": 2.0})
+    planner.probe_route.return_value = ("failed", "the global graph is empty", None)
+    for _ in range(6):
+        explorer._probe_route(explorer._run, explorer.requested_goal)
+    planner._fail_if_current.assert_called_once_with(
+        "explored toward the goal without getting onto the route map: "
+        "the global graph is empty",
+        9,
+    )
+
+
 def test_goal_side_refusals_do_not_count_toward_the_stuck_limit(monkeypatch):
     explorer, planner, exploration, _targets = rig(monkeypatch)
     explorer.begin({"x": 40.0, "y": 3.0}, {"x": 38.0, "y": 2.0})

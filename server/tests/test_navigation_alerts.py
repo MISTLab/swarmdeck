@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from adapters.goal_exploration import exploration_ended_reason
+from adapters.goal_exploration import exploration_ended_reason, wedged_reason
 from swarmdeck_server.api import state as app
 from swarmdeck_server.api.navigation_alerts import explain_navigation_failure
 
@@ -55,6 +55,15 @@ def test_exploring_toward_the_goal_blocked_says_the_robot_may_be_wedged():
         "Exploring toward the goal got stuck: the robot may be wedged or "
         "blocked. Drive it a short way into open space, then retry."
     )
+
+
+def test_a_wedged_robot_on_an_empty_graph_is_told_to_drive_out():
+    assert "Drive it a short way into open space" in explain_navigation_failure(
+        wedged_reason("the global graph is empty")
+    )
+    assert explain_navigation_failure(
+        wedged_reason("current pose cannot be linked to the global graph")
+    ) == explain_navigation_failure("current pose cannot be linked")
 
 
 def test_one_alert_per_failure_retired_when_the_robot_moves_on(monkeypatch):

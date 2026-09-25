@@ -62,6 +62,19 @@ def exploration_ended_reason(status, why=None) -> str:
     )
 
 
+def wedged_reason(reason) -> str:
+    """The goal's failure reason when the robot stays wedged on a pose refusal.
+
+    An empty global graph after exploring for a while is a wedged robot, not
+    one that just needs to explore: say so, for the navigation alert.
+    """
+    if "the global graph is empty" in str(reason or "").lower():
+        return (
+            "explored toward the goal without getting onto the route map: " f"{reason}"
+        )
+    return str(reason)
+
+
 def is_explorable_refusal(reason) -> bool:
     text = str(reason or "").lower()
     return any(phrase in text for phrase in EXPLORABLE_REFUSAL_PHRASES)
@@ -230,7 +243,9 @@ class GoalExploration:
                 self._end(run)
                 self.exploration.stop()
                 self._log("the robot has not moved off its planner refusal; giving up")
-                self.planner._fail_if_current(reason, self.bridge._goal_generation)
+                self.planner._fail_if_current(
+                    wedged_reason(reason), self.bridge._goal_generation
+                )
 
     def _navigate(self, run, requested, probe):
         with getattr(self.bridge, "_goal_lock", nullcontext()):
