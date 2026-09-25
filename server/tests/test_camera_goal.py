@@ -56,12 +56,13 @@ def fleet(monkeypatch):
     monkeypatch.setattr(map_routes, "registry", registry)
     monkeypatch.setattr(state, "_gui_clients", set())
     monkeypatch.setattr(state.events, "log", lambda *args, **kw: None)
+    monkeypatch.setattr(state.map_service, "transforms", {})
 
-    def connect(robot_id, socket, capabilities=CAMERA_GOAL_CAPS):
+    def connect(robot_id, socket, capabilities=CAMERA_GOAL_CAPS, frame="merged"):
         registry.hello(
             {
                 "robot_id": robot_id,
-                "coordinate_frame": "merged",
+                "coordinate_frame": frame,
                 "capabilities": capabilities,
             },
             socket,
@@ -102,6 +103,33 @@ def test_a_click_with_depth_sends_the_robot_to_the_projected_ground_point(fleet)
     assert response.json()["goal"] == command["goal"]
     assert registry.robots["r0"].goal == command["goal"]
     assert pixel_projection._pending == {}
+
+
+def test_a_local_frame_click_is_checked_against_other_goals_in_the_world_frame(fleet):
+    """The camera point is in the robot's navigation frame, which is not the
+    shared frame `goal_taken` compares in. robot_0's frame sits 10 m east of
+    the world origin, so its local (4, 5) is world (14, 5)."""
+    registry, connect = fleet
+    socket = connect(
+        "r0", AdapterSocket("r0", point={"x": 4.0, "y": 5.0}), frame="local"
+    )
+    state.map_service.set_transform("r0", 10.0, 0.0, 0.0)
+    connect("r1", AdapterSocket("r1"))
+
+    # A goal at world (4.1, 5) is 10 m away from this click: not a duplicate.
+    registry.robots["r1"].goal = {"x": 4.1, "y": 5.0}
+    accepted = camera_goal()
+    assert accepted.status_code == 200
+    # The robot is still sent its own-frame point.
+    assert socket.messages[-1]["goal"]["x"] == 4.0
+
+    # A goal at world (14.2, 5.1) is the same place.
+    registry.robots["r0"].goal = None
+    registry.robots["r1"].goal = {"x": 14.2, "y": 5.1}
+    refused = camera_goal()
+    assert refused.status_code == 409
+    assert "already occupied/assigned to r1" in refused.json()["error"]
+    assert socket.types() == ["project_pixel", "plan_objective", "project_pixel"]
 
 
 def test_no_depth_at_the_click_sends_nothing(fleet):
@@ -230,3 +258,50 @@ def test_camera_goal_mode_arms_only_robots_that_can_project(fleet):
         ("project_pixel_arm", False),
     ]
     assert plain.messages == []
+
+
+# ------------------------------------------- /api/robot/{id}/goal, unchanged
+
+
+def robot_goal(robot_id="r0", **body):
+    return TestClient(app).post(f"/api/robot/{robot_id}/goal", json=body)
+
+
+def test_robot_goal_sends_the_goal_as_given(fleet):
+    registry, connect = fleet
+    socket = connect("r0", AdapterSocket("r0"))
+
+    response = robot_goal(x=2.0, y=-3.0, yaw=0.5, z=1.25, explore_if_unknown=True)
+
+    assert response.status_code == 200
+    (command,) = socket.messages
+    assert command["objective"] == "navigate"
+    assert command["goal"] == {"x": 2.0, "y": -3.0, "yaw": 0.5, "z": 1.25}
+    assert command["explore_if_unknown"] is True
+    assert response.json() == {"ok": True, "robot_id": "r0", "goal": command["goal"]}
+    assert registry.robots["r0"].goal == command["goal"]
+
+
+def test_robot_goal_defaults_yaw_and_leaves_z_out(fleet):
+    _, connect = fleet
+    socket = connect("r0", AdapterSocket("r0"))
+
+    assert robot_goal(x=2.0, y=-3.0).status_code == 200
+    (command,) = socket.messages
+    assert command["goal"] == {"x": 2.0, "y": -3.0, "yaw": 0.0}
+    assert "explore_if_unknown" not in command
+
+
+def test_robot_goal_compares_its_goal_as_given_with_other_goals(fleet):
+    """Unchanged: the posted goal is compared without conversion."""
+    registry, connect = fleet
+    socket = connect("r0", AdapterSocket("r0"), frame="local")
+    state.map_service.set_transform("r0", 10.0, 0.0, 0.0)
+    connect("r1", AdapterSocket("r1"))
+    registry.robots["r1"].goal = {"x": 2.2, "y": -3.1}
+
+    response = robot_goal(x=2.0, y=-3.0)
+
+    assert response.status_code == 409
+    assert "already occupied/assigned to r1" in response.json()["error"]
+    assert socket.messages == []

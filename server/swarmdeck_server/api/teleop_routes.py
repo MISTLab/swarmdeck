@@ -121,10 +121,20 @@ def navigation_goal_refusal(robot_id: str) -> JSONResponse | None:
 
 
 async def send_navigation_goal(
-    robot_id: str, goal: dict[str, float], *, explore_if_unknown: bool
+    robot_id: str,
+    goal: dict[str, float],
+    *,
+    explore_if_unknown: bool,
+    taken_goal: dict[str, float] | None = None,
 ) -> Any:
-    """Refuse a goal another robot holds, else send it as `navigate`."""
-    taken_by = state.goal_taken(goal, exclude=robot_id)
+    """Refuse a goal another robot holds, else send it as `navigate`.
+
+    `taken_goal` is `goal` in the shared world frame that `state.goal_taken`
+    compares in; it defaults to `goal` itself.
+    """
+    taken_by = state.goal_taken(
+        goal if taken_goal is None else taken_goal, exclude=robot_id
+    )
     if taken_by:
         return JSONResponse(
             {"error": f"Goal position is already occupied/assigned to {taken_by}"},
@@ -195,10 +205,18 @@ async def post_robot_camera_goal(robot_id: str, request: Request) -> Any:
         )
     if point is None:
         return JSONResponse({"error": NO_DEPTH_AT_CLICK}, status_code=422)
+    robot = state.registry.robots[robot_id]
+    goal = camera_goal(point, robot.pose)
     return await send_navigation_goal(
         robot_id,
-        camera_goal(point, state.registry.robots[robot_id].pose),
+        goal,
         explore_if_unknown=body.get("explore_if_unknown") is True,
+        # The point is in the robot's own navigation frame.
+        taken_goal=(
+            goal
+            if robot.coordinate_frame == "merged"
+            else state.map_service.robot_to_world(robot_id, goal)
+        ),
     )
 
 
