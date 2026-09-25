@@ -39,13 +39,16 @@ export class ReplicaStreamLoad {
     generation = 0;
     hasRgb = false;
     private downloaded = new Set<string>();
+    private workerMissing = new Set<string>();
     private waiting = 0;
     private loading = true;
     private active = false;
     private pendingFlush = false;
     private pendingView = true;
     private pointVersion = 0;
-    private flushVersions: number[] = [];
+    private qualityRevision = 0;
+    private refillMissing = false;
+    private flushes: {pointVersion: number; qualityRevision: number; refillMissing: boolean}[] = [];
     private frameRevision: string | null = null;
     constructor(options: Options) { this.options = options; this.chunks = this.fetcher(); this.client = new ReplicaStreamClient({ fetch: options.fetch, onPage: p => this.apply(p), onSuccess: recovered => { if (recovered) this.chunks.recover(); options.onError?.(null); }, onError: e => options.onError?.(e) }); }
     private fetcher() {
@@ -56,7 +59,9 @@ export class ReplicaStreamLoad {
                 this.pointVersion++;
                 this.options.terrain.setProgressive(true);
                 this.options.terrain.points.append(request.slot, request.ref.sha256, local, this.selected.stride, rgba);
-                this.downloaded.add(chunkKey(request.slot, request.ref.sha256));
+                const key = chunkKey(request.slot, request.ref.sha256);
+                this.downloaded.add(key);
+                this.workerMissing.delete(key);
                 this.send({ op: 'addChunk', slot: request.slot, sha256: request.ref.sha256, owner: this.model.slots.get(request.slot)!.owner, local, rgba }, [local.buffer as ArrayBuffer, ...(rgba ? [rgba.buffer as ArrayBuffer] : [])]);
                 this.changed();
                 this.progress();
@@ -93,22 +98,32 @@ export class ReplicaStreamLoad {
         this.waiting = 0;
         this.progress();
     }
-    private reset(clearModel = true) { this.generation++; this.flushVersions = []; this.pointVersion = 0; this.hasRgb = false; if (clearModel) {
+    private reset(clearModel = true) { this.generation++; this.flushes = []; this.refillMissing = false; this.workerMissing.clear(); this.pointVersion = 0; this.hasRgb = false; if (clearModel) {
         this.model.clear();
         this.client.cursor = null;
     } this.selected = new ChunkSelection(undefined, QUALITY[this.quality].points); this.chunks.stop(); this.chunks = this.fetcher(); this.downloaded.clear(); this.options.terrain.clear(); this.send({ op: 'reset', quality: this.quality }); }
     setQuality(quality: Quality) {
         if (quality === this.quality) return;
+        const upgrading = QUALITY[quality].points > QUALITY[this.quality].points;
         this.quality = quality;
-        // Rebuild draw resources without restarting the metadata request or its cursor.
-        this.reset(false);
-        this.waiting = 0;
-        if (!this.active) this.chunks.pause();
-        for (const index of this.model.placements.keys()) this.place(index);
-        for (const slot of this.model.slots.keys()) this.position(slot, true);
-        const chunks = [...this.model.slots.values()].flatMap(s => s.chunks.map(c => ({...c, slot: s.slot})));
-        this.queueChunks(this.selected.update(chunks, []).added);
-        this.chunks.pump();
+        this.qualityRevision++;
+        this.refillMissing = upgrading;
+        const oldStride = this.selected.stride;
+        this.selected.setPointBudget(QUALITY[quality].points);
+        if (this.selected.stride > oldStride) this.options.terrain.points.setStride(this.selected.stride);
+        // Quality is an ordered worker edit, not a stream/geometry reset.
+        this.send({op: 'quality', quality});
+        if (upgrading) {
+            this.queueChunks([...this.selected.selected.values()].filter(c => {
+                const key = chunkKey(c.slot, c.sha256), range = this.options.terrain.points.ranges.get(key);
+                return this.workerMissing.has(key) || (range !== undefined && range.stride > this.selected.stride);
+            }));
+            this.chunks.pump();
+        } else {
+            // A pending refinement is unnecessary once its held range meets the lower tier.
+            for (const [key, range] of this.options.terrain.points.ranges)
+                if (range.stride <= this.selected.stride) this.chunks.remove(key);
+        }
         this.publish();
         this.progress();
         this.changed();
@@ -176,6 +191,7 @@ export class ReplicaStreamLoad {
             const [slot, sha] = key.split(':');
             this.chunks.remove(key);
             this.downloaded.delete(key);
+            this.workerMissing.delete(key);
             terrain.points.remove(Number(slot), sha);
             this.send({ op: 'removeChunk', slot: Number(slot), sha256: sha });
         }
@@ -210,11 +226,25 @@ export class ReplicaStreamLoad {
     }
     private progress() { this.options.onProgress?.(this.model.slots.size, this.downloaded.size, this.selected.selected.size, this.waiting, this.loading); }
     private changed() { this.pendingFlush = true; if (this.timer !== undefined || !this.active)
-        return; this.timer = setTimeout(() => { this.timer = undefined; this.pendingFlush = false; this.flushVersions.push(this.pointVersion); this.send({ op: 'flush' }); this.options.requestRender(); this.publish(); }, 250); }
+        return; this.timer = setTimeout(() => { this.timer = undefined; this.pendingFlush = false; this.flushes.push({pointVersion: this.pointVersion, qualityRevision: this.qualityRevision, refillMissing: this.refillMissing}); this.refillMissing = false; this.send({ op: 'flush' }); this.options.requestRender(); this.publish(); }, 250); }
     receive(update: TerrainUpdate & {
         generation: number;
-    }) { if (update.generation !== this.generation)
-        return; this.options.terrain.apply(update); const version = this.flushVersions.shift(); this.options.terrain.setProgressive(version !== undefined && version < this.pointVersion); this.options.requestRender(); }
+    }) {
+        if (update.generation !== this.generation) return;
+        for (const c of update.evictedChunks ?? []) {
+            const key = chunkKey(c.slot, c.sha256);
+            if (this.selected.selected.has(key)) this.workerMissing.add(key);
+        }
+        this.options.terrain.apply(update);
+        const flush = this.flushes.shift();
+        this.options.terrain.setProgressive(flush !== undefined && flush.pointVersion < this.pointVersion);
+        // An eviction notification can still be in flight when an upgrade starts.
+        if (flush?.refillMissing && flush.qualityRevision === this.qualityRevision) {
+            this.queueChunks([...this.selected.selected.values()].filter(c => this.workerMissing.has(chunkKey(c.slot, c.sha256))));
+            this.chunks.pump();
+        }
+        this.options.requestRender();
+    }
     removeOwner(owner: string) {
         const slots = [...this.model.slots.values()].filter(s => s.owner === owner).map(s => s.slot);
         if (!slots.length)
@@ -225,6 +255,7 @@ export class ReplicaStreamLoad {
             const [slot, sha] = key.split(':');
             this.chunks.remove(key);
             this.downloaded.delete(key);
+            this.workerMissing.delete(key);
             this.options.terrain.points.remove(Number(slot), sha);
         }
         for (const slot of slots) {

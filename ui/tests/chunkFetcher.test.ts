@@ -38,3 +38,10 @@ test('oversized advertised chunks are rejected before buffering the response',as
  const f=new ChunkFetcher({fetch:(async()=>{const r=new Response(body(),{headers:{'Content-Length':String(9*1024*1024)}});const read=r.arrayBuffer.bind(r);r.arrayBuffer=()=>{reads++;return read();};return r;}) as typeof fetch,onChunk(){accepted++;}});
  f.add({slot:0,ref,center:[0,0,0],observedAtNs:0});f.pump();await settle();assert.equal(accepted,0);assert.equal(reads,0);f.stop();
 });
+test('cancelling an unnecessary refinement clears its retry indicator without another request',async t=>{
+ t.mock.timers.enable({apis:['setTimeout','Date']});let requests=0,waiting=0;
+ const f=new ChunkFetcher({fetch:(async()=>{requests++;return new Response(null,{status:404});}) as typeof fetch,onChunk(){},onWaiting(n){waiting=n;}});
+ try {f.add({slot:0,ref,center:[0,0,0],observedAtNs:0});f.pump();await settle();assert.equal(waiting,1);
+  f.remove(`0:${ref.sha256}`);assert.equal(waiting,0);t.mock.timers.tick(60000);await settle();assert.equal(requests,1);
+ } finally {f.stop();}
+});

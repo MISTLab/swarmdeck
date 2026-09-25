@@ -38,16 +38,16 @@ test('a later distant chunk rechecks accumulated rotational drift at its enlarge
  add(t,'far',[100,0,0]);assert.deepEqual(t.slots.get(0)!.built,m);
 });
 test('quality rebuilds retained raw chunks without losing detail to earlier centroid reduction',()=>{
- const t=new TerrainTiles('low'),pose=I.slice();pose[3]=0.1;
+ const t=new TerrainTiles('low'),pose=I.slice();pose[3]=0.1;pose[7]=0.02;
  t.message({op:'placement',index:0,world:I});t.message({op:'slot',slot:0,placement:0,Tcs:pose});
- const local=new Float32Array([0.01,2,0,0.09,2,0]),rgba=new Uint8Array([255,0,0,255,0,255,0,255]);
+ const local=new Float32Array([0.01,2.01,0,0.09,2.01,0,0.01,2.09,0,0.09,2.09,0]),rgba=new Uint8Array([255,0,0,255,0,255,0,255,0,0,255,255,255,255,255,255]);
  t.message({op:'addChunk',slot:0,sha256:'a',owner:'r',local,rgba});
  assert.equal(t.flush().tiles[0].voxels.centers.length,3);const held=t.slots.get(0);
  t.message({op:'quality',quality:'high'});const high=t.flush();
- assert.equal(high.voxelSize,0.15);assert.equal(high.tiles[0].voxels.centers.length,6);assert.equal(t.slots.get(0),held);
- assert.equal(t.retainedChunkBytes,32);
+ assert.equal(high.voxelSize,0.15);assert.equal(high.tiles[0].voxels.centers.length,12);assert.equal(high.tiles[0].mesh.positions.length,18);assert.equal(t.slots.get(0),held);
+ assert.equal(t.retainedChunkBytes,64);
  t.message({op:'quality',quality:'low'});assert.equal(t.flush().tiles[0].voxels.centers.length,3);
- t.message({op:'quality',quality:'high'});assert.deepEqual(t.flush().tiles[0].voxels,high.tiles[0].voxels);
+ t.message({op:'quality',quality:'high'});const rebuilt=t.flush();assert.deepEqual(rebuilt.tiles[0].voxels,high.tiles[0].voxels);assert.deepEqual(rebuilt.tiles[0].mesh,high.tiles[0].mesh);
  t.message({op:'removeChunk',slot:0,sha256:'a'});assert.equal(t.retainedChunkBytes,0);const removed=t.flush();assert.ok(removed.removedTiles.includes('0,0'));assert.equal(removed.tiles.length,0);
 });
 test('the raw chunk guard bounds retained bytes and reports every evicted chunk',()=>{

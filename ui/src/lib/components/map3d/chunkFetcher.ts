@@ -60,10 +60,11 @@ export class ChunkFetcher {
         const pending = this.entries.get(key);
         if (!pending) return;
         pending.controller?.abort();
-        this.failed.delete(pending);
+        const wasWaiting = this.failed.delete(pending);
         this.entries.delete(key);
         const index = this.queue.indexOf(pending);
         if (index >= 0) this.queue.splice(index, 1);
+        if (wasWaiting) this.options.onWaiting?.(this.failed.size);
     }
     private distance(pending: Pending) {
         const center = pending.request.center;
