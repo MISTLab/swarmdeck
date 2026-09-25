@@ -1,6 +1,8 @@
 import asyncio
 from types import SimpleNamespace
 
+import pytest
+
 from adapters.goal_exploration import exploration_ended_reason
 from swarmdeck_server.api import state as app
 from swarmdeck_server.api.navigation_alerts import explain_navigation_failure
@@ -18,9 +20,6 @@ def test_planner_reasons_become_actionable_explanations():
     assert "blocked or stuck" in explain_navigation_failure(
         "Failed to make progress; error_code=105"
     )
-    assert "nothing left to explore" in explain_navigation_failure(
-        exploration_ended_reason("complete")
-    )
     assert explain_navigation_failure(
         "current pose cannot be linked to the global graph"
     ) == (
@@ -37,6 +36,25 @@ def test_planner_reasons_become_actionable_explanations():
     )
     assert "see the planner's reason" in explain_navigation_failure("odd new reason")
     assert "without a reported reason" in explain_navigation_failure(None)
+
+
+@pytest.mark.parametrize("status", ["complete", "locally_exhausted"])
+def test_exploring_toward_the_goal_running_out_says_it_may_be_unreachable(status):
+    assert explain_navigation_failure(
+        exploration_ended_reason(status, "no frontier left")
+    ) == (
+        "Explored toward the goal until there was nothing left to explore, "
+        "without finding a route to it. It may be unreachable for this robot."
+    )
+
+
+def test_exploring_toward_the_goal_blocked_says_the_robot_may_be_wedged():
+    assert explain_navigation_failure(
+        exploration_ended_reason("blocked", "controller recovery exhausted")
+    ) == (
+        "Exploring toward the goal got stuck: the robot may be wedged or "
+        "blocked. Drive it a short way into open space, then retry."
+    )
 
 
 def test_one_alert_per_failure_retired_when_the_robot_moves_on(monkeypatch):

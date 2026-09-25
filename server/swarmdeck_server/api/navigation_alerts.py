@@ -11,7 +11,15 @@ from __future__ import annotations
 # Checked in order: the first group with a phrase in the reason explains it.
 _EXPLANATIONS: tuple[tuple[tuple[str, ...], str], ...] = (
     (
-        ("exploring toward it ended",),
+        ("exploring toward it ended (blocked",),
+        "Exploring toward the goal got stuck: the robot may be wedged or "
+        "blocked. Drive it a short way into open space, then retry.",
+    ),
+    (
+        (
+            "exploring toward it ended (complete",
+            "exploring toward it ended (locally_exhausted",
+        ),
         "Explored toward the goal until there was nothing left to explore, "
         "without finding a route to it. It may be unreachable for this robot.",
     ),
