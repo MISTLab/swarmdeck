@@ -487,6 +487,21 @@ def test_sim_terrain_limits_are_per_platform(launch_module, monkeypatch, tmp_pat
         True,
         True,
     ]
+    assert [p["PlanningParams.viewpoint_clearance_margin"] for p in planners] == (
+        pytest.approx([0.30, 0.40])
+    )
+
+
+def test_viewpoint_clearance_reaches_the_turning_radius(
+    launch_module, monkeypatch, tmp_path
+):
+    # A path end must leave room to turn: inscribed half-width + margin must
+    # reach the circumscribed radius, or the robot parks where it cannot turn.
+    fleet_module = load_fleet_launch(monkeypatch, tmp_path, "mgg_viewpoint_clearance")
+    sizes = {"scout_mini": (0.612, 0.580), "bunker": (1.023, 0.778), "spot": (1.1, 0.5)}
+    for platform, (length, width) in sizes.items():
+        margin = fleet_module.VIEWPOINT_CLEARANCE_MARGIN_M[platform]
+        assert 0.5 * min(length, width) + margin >= 0.5 * math.hypot(length, width)
 
 
 def test_sim_scout_terrain_limits(launch_module, monkeypatch, tmp_path):

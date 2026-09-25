@@ -35,6 +35,12 @@ TERRAIN_LIMITS = {
     "bunker": {"max_inclination_deg": 27.0, "tilt_deg": 22.0, "step_m": 0.12},
     "spot": {"max_inclination_deg": 30.0, "tilt_deg": 25.0, "step_m": 0.25},
 }
+# How far past the inscribed half-width a path end must be from any wall.
+# MGG accepts a path end at 0.5*min(L, W) + margin but needs the circumscribed
+# radius 0.5*hypot(L, W) to turn there, so a margin below the gap parks robots
+# where they cannot turn (run 5's false boxed-in). Each value is that gap plus
+# about 0.05 m of arrival slack.
+VIEWPOINT_CLEARANCE_MARGIN_M = {"scout_mini": 0.18, "bunker": 0.30, "spot": 0.40}
 # A boxed-in robot may back straight out: every simulated platform reverses
 # through the sim Nav2 DWB (min_vel_x -0.15 in swarmdeck_nav nav2_params.yaml).
 DEPARTURE_REVERSE_ALLOWED = {"scout_mini": True, "bunker": True, "spot": True}
@@ -179,6 +185,9 @@ def generate_launch_description():
                 ),
                 "PlanningParams.max_footprint_tilt": math.radians(terrain["tilt_deg"]),
                 "PlanningParams.max_footprint_step": terrain["step_m"],
+                "PlanningParams.viewpoint_clearance_margin": (
+                    VIEWPOINT_CLEARANCE_MARGIN_M[platform]
+                ),
                 "PlanningParams.departure_reverse_allowed": DEPARTURE_REVERSE_ALLOWED[
                     platform
                 ],
