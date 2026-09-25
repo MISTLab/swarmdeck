@@ -118,7 +118,10 @@ folds whose individual edges remain plausible: run-4 robot_3's largest edge
 error was only 0.14 m. A rigid component merge cancels in the relative pose;
 newer captures beyond the report do not inflate its budget. Rejections use
 the same counter and preserve the same adoption/deferred state as the edge
-guard. This is defence in depth, not a guarantee against all aliasing: folds
+guard. A fold that remains outside the envelope blocks later results, including
+genuine corrections and merges, until the optimizer drops it or it fits the
+envelope; the robot stays on its last adopted correction plus odometry.
+This is defence in depth, not a guarantee against all aliasing: folds
 below the envelope can still pass, and missing captures underestimate travel.
 Replaying prefixes of run-4 robot_3's final solution, the bridge alone still
 admits 6.404 m of disagreement at key 576 and first rejects key 577
