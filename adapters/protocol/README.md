@@ -144,13 +144,13 @@ drive, and a replacement objective cancel active route execution.
 The simulation session remaps Nav2's smoothed output to
 `/<robot_id>/cmd_vel_adapter`. The simulation adapter uses the same velocity
 gate as ROS 2 hardware and is the sole publisher to `/<robot_id>/cmd_vel`:
-only an accepted, current route with an active status and fresh operator link
-can relay Nav2 output. Both adapters run the shared 20 Hz ROS watchdog separately
-from websocket telemetry (20 Hz of simulation time in the sim, whose node runs on
-`use_sim_time`, so the rate follows the real-time factor): a stale link cancels
-active navigation, publishes a stop and reports `cancelled` rather than merely holding the velocity relay
-closed. The same watchdog
-consumes pending manual-drive commands and enforces their deadman timeout.
+only an accepted, current route with an active status can relay Nav2 output.
+The relay does not depend on the operator link. Both adapters run the shared
+20 Hz ROS watchdog separately from websocket telemetry (20 Hz of simulation time
+in the sim, whose node runs on `use_sim_time`, so the rate follows the
+real-time factor). The same watchdog consumes pending manual-drive commands and
+enforces their deadman timeout, and its link watchdog stops teleop when the
+operator link goes stale. See "Operator link loss" below.
 Pending routes, cancellation, stop, and manual drive
 close the relay; manual drive and recovery still publish directly through the
 adapter. On sim and hardware, a terminal result that closes an open relay also
@@ -176,6 +176,30 @@ Once `navigation_startup` has used up its automatic retries (see
 example because its velocity smoother is missing, is never recovered
 automatically: the robot rejects every goal. The operator must restart the
 simulation.
+
+### Operator link loss
+
+When a robot loses its link to SwarmDeck, only teleop stops. Robots exploring
+caves are often out of radio contact for long periods and must keep doing
+their part.
+
+- Teleop stops. The drive deadman stops a manual drive whose commands stop
+  arriving (`drive_timeout_s`). The link watchdog stops teleop when the link
+  has shown no activity for `link_timeout_s`, and the adapter stops it as soon
+  as it notices the server connection dropped. A latched manual drive is
+  dropped.
+- Autonomous work carries on: exploration, navigate goals, Return Home and
+  exploring toward a goal. Nav2's velocity keeps reaching the robot, and no
+  goal or exploration session is cancelled because the link dropped. The
+  adapter's per-tick autonomy work (ROS 1 topic navigation, the simulation's
+  wedge escape) keeps running while the server is unreachable.
+- A Stop or Stop All that reached the robot before the link dropped still
+  holds. Losing the link never restarts anything.
+- When the link returns, the adapter reconnects and sends `hello` as usual,
+  and the operator has control again.
+
+Out of contact, SwarmDeck cannot stop the robot, so the physical e-stop
+remains the safety authority.
 
 ### Goal lock and the ROS spin thread
 

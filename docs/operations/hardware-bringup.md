@@ -59,6 +59,19 @@ authenticating proxy protects hardware controls.
 7. If navigation is advertised, issue a short clear-space goal and cancel it.
 8. Confirm stop-all halts motion, then inspect container/ROS logs for restarts or
    missing sensor data.
+9. Confirm someone can reach the physical e-stop wherever the robot will go out
+   of radio contact.
+
+## Losing the operator link
+
+A robot that loses its link to SwarmDeck stops teleop and keeps doing any
+autonomous work: exploration, a navigate goal, Return Home or exploring toward
+a goal. SwarmDeck cannot stop a robot it cannot reach. A Stop or Stop All
+already delivered before the link dropped still holds, but one sent while the
+robot is out of contact does not reach it. The physical e-stop remains the
+safety authority whenever a robot is out of contact. When the link returns the
+adapter reconnects and the operator has control again. The details are in
+[operator link loss](../../adapters/protocol/README.md#operator-link-loss).
 
 ## Adapter running but robot offline
 

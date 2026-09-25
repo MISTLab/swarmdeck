@@ -6,8 +6,15 @@ exploration, regardless of selection. The button reads **Stop exploration**
 while any fleet robot is exploring; clicking it stops exploration across the
 fleet. Each exploring robot's state badge reads **EXPLORING**, including while
 its navigation stack executes a goal. Stop All also stops exploration. Manual
-navigation, teleoperation, reset, and operator-link loss end the affected robot's
-session; it never resumes automatically.
+navigation, teleoperation and reset end the affected robot's session; it never
+resumes automatically.
+
+Losing the operator link does not end exploration. A robot out of radio
+contact keeps exploring and following its route; only teleop stops. A Stop or
+Stop All that reached the robot before the link dropped still holds. When the
+link returns the operator has control again. Out of contact, the physical
+e-stop is the safety authority. See
+[operator link loss](../../adapters/protocol/README.md#operator-link-loss).
 
 The button is disabled unless the adapter advertises `explore`. Enable this only
 with a configured MGG planner and a working navigation stack. No planner service

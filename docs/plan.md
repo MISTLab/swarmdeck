@@ -153,8 +153,10 @@ These rules are non-negotiable. A failing trial is not a reason to weaken one.
    expiry alone cannot prove an area clear.
 6. Gaussian opacity is not occupancy probability, and absence of splats is not
    observed free space. Gaussian output never reaches collision planning.
-7. Stop, a replacement goal and link loss win over every late path or service
-   response. Physical or local stop always overrides planning.
+7. Stop and a replacement goal win over every late path or service response.
+   Physical or local stop always overrides planning. Losing the operator link
+   stops teleop only: exploration, navigate goals and Return Home carry on out
+   of contact, and the physical e-stop is the safety authority there.
 8. Never claim Stop All was delivered to an unreachable robot. Show pending or
    unconfirmed status and use mission generations to reject stale commands.
 9. Hardware adapters never advertise or implement the simulation-only `reset`
