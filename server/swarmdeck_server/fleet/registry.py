@@ -164,6 +164,20 @@ class Robot:
         }
 
 
+def supersedes_stop(msg: dict[str, Any]) -> bool:
+    """Whether a command sets the robot moving again, retiring a pending stop.
+
+    Body commands (sit, damping, claim, release...) do not: a robot that
+    accepted one may still be out of contact and moving.
+    """
+    kind = msg.get("type")
+    return (
+        kind == "plan_objective"
+        or (kind == "drive" and bool(msg.get("linear") or msg.get("angular")))
+        or (kind == "explore" and msg.get("enabled") is True)
+    )
+
+
 class Registry:
     def __init__(self, *, epoch_store=None, command_guard=None) -> None:
         self.robots: dict[str, Robot] = {}
@@ -328,9 +342,13 @@ class Registry:
         return r
 
     def expect_stop(self, robot_id: str) -> None:
-        """Hold a sent stop as unconfirmed until the robot reports it stopped."""
+        """Hold a sent stop as unconfirmed until the robot reports it stopped.
+
+        The earliest unconfirmed stop keeps its time, so repeated Stops cannot
+        keep postponing the warning.
+        """
         r = self.robots.get(robot_id)
-        if r is not None:
+        if r is not None and r.stop_sent_at is None:
             r.stop_sent_at = time.monotonic()
 
     def attend(self, robot_id: str) -> None:
@@ -403,7 +421,7 @@ class Registry:
             await sink.send_json(msg)
             if moving and robot and robot.command_generation != generation:
                 return False
-            if moving and robot:
+            if robot and supersedes_stop(msg):
                 # A newer operator motion command supersedes an earlier stop.
                 robot.stop_sent_at = None
             return True

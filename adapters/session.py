@@ -352,7 +352,7 @@ async def _tick_session_state(bridge: Any, cfg: dict[str, Any]) -> None:
     retried; it does not end the session. Failures are rate-limited by
     exception type, whose message may vary from tick to tick: the first of
     each type is logged with its traceback, repeats at most once per
-    TICK_ERROR_LOG_PERIOD_S without it.
+    TICK_ERROR_LOG_PERIOD_S without it. A successful tick resets this.
     """
     tick = getattr(bridge, "session_state_tick", None)
     if not callable(tick):
@@ -362,6 +362,8 @@ async def _tick_session_state(bridge: Any, cfg: dict[str, Any]) -> None:
     while True:
         try:
             tick()
+            # A recovered tick that fails again is a new failure: log it fully.
+            logged_at.clear()
         except Exception as exc:
             now = time.monotonic()
             last = logged_at.get(type(exc))

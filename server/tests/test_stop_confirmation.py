@@ -235,3 +235,46 @@ def test_an_undelivered_stop_is_not_also_held_for_confirmation():
 
     assert robot.stop_sent_at is None
     assert "stop_all_undelivered" in app_module._alerts
+
+
+def test_repeated_stops_keep_the_first_unconfirmed_stop_time(monkeypatch):
+    """A second Stop cannot postpone the warning about the first."""
+    robot, _ = _robot("r0", mode="nav", nav_status="active")
+    asyncio.run(handle_gui_message({"type": "stop_all"}))
+    first = robot.stop_sent_at
+
+    later = first + 2.0
+    monkeypatch.setattr("swarmdeck_server.fleet.registry.time.monotonic", lambda: later)
+    robot.last_seen = later  # Still online: the second Stop is delivered.
+    asyncio.run(handle_gui_message({"type": "stop_all"}))
+
+    assert "stop_all_undelivered" not in app_module._alerts
+    assert robot.stop_sent_at == first
+    asyncio.run(state_loop_tick(now=first + STOP_CONFIRM_TIMEOUT_S))
+    assert _unconfirmed("r0") is not None
+
+
+@pytest.mark.parametrize(
+    "command, clears",
+    [
+        ({"type": "body_command", "action": "sit"}, False),
+        ({"type": "body_command", "action": "damping"}, False),
+        ({"type": "body_command", "action": "release"}, False),
+        ({"type": "body_command", "action": "claim"}, False),
+        ({"type": "drive", "linear": 0.0, "angular": 0.0}, False),
+        ({"type": "explore", "enabled": False}, False),
+        ({"type": "drive", "linear": 0.3, "angular": 0.0}, True),
+        ({"type": "drive", "linear": 0.0, "angular": -0.5}, True),
+        ({"type": "plan_objective", "objective": "return_home"}, True),
+        ({"type": "explore", "enabled": True}, True),
+    ],
+)
+def test_only_a_motion_command_supersedes_an_unconfirmed_stop(command, clears):
+    """A robot that accepted `sit` may still be out of contact and moving."""
+    robot, _ = _robot("r0", mode="nav", nav_status="active")
+    asyncio.run(handle_gui_message({"type": "stop_all"}))
+    sent_at = robot.stop_sent_at
+
+    assert asyncio.run(app_registry.send("r0", command))
+
+    assert robot.stop_sent_at == (None if clears else sent_at)

@@ -396,3 +396,22 @@ def test_state_tick_errors_are_rate_limited_by_exception_type():
     assert "ValueError" in tick_warnings[0]
     assert tick_warnings[1].startswith("[r0] state tick failed: 'goal'")
     assert "KeyError" in tick_warnings[1]
+
+
+def test_a_tick_error_after_a_recovery_is_logged_again_with_its_traceback():
+    ticks = []
+    warnings = []
+
+    def session_state_tick():
+        ticks.append(len(ticks))
+        if len(ticks) in (1, 3):
+            raise RuntimeError(f"pose unavailable {len(ticks)}")
+
+    _run_session_briefly(_ticking_bridge(session_state_tick, warnings))
+
+    tick_warnings = [w for w in warnings if "state tick" in w]
+    assert [w.split("\n")[0] for w in tick_warnings] == [
+        "[r0] state tick failed: pose unavailable 1",
+        "[r0] state tick failed: pose unavailable 3",
+    ]
+    assert all("Traceback" in w for w in tick_warnings)
