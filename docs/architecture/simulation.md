@@ -304,6 +304,14 @@ Unknown platform keys and values outside finite [0, 90] degrees are startup
 errors, even for platforms absent from the fleet. A zero recoverable limit
 disables the whole guard; a zero terminal disables only the terminal rule.
 
+The simulation never arms its blind reverse wedge escape after a tilt failure,
+or while either roll or pitch exceeds 8 degrees. An escape armed level also
+stops if either axis crosses 8 degrees. Tilted controller failures (including
+Nav2 error 104) use bounded replans instead, preserving the original reason;
+terminal tilt and unknown controller ownership are never downgraded. Level
+controller failures retain their existing recovery policy. Hardware adapters
+have no equivalent blind reverse escape.
+
 ## Developing against it
 
 `make up-argos-dev` is the configuration to work against. Measured on a 20-core

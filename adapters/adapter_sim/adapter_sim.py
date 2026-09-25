@@ -192,6 +192,7 @@ ESCAPE_TIMEOUT_S = 15.0
 # real geometry rather than on a mapping error, and reversing is not the answer.
 ESCAPE_STALL_S = 2.5
 ESCAPE_STALL_DISTANCE = 0.05
+ESCAPE_MAX_TILT_RAD = math.radians(8.0)
 
 # ------------------------------------------------------- Nav2 bringup recovery
 #
@@ -740,7 +741,28 @@ class RobotBridge(
         self._nav_failure_reason = reason if status == "failed" else None
         self._reset_route_watchdog()
         if status == "failed" and not self._nav_quiet_unknown:
-            self._arm_escape()
+            attitude = self._attitude_sample()
+            tilted = (
+                attitude is not None
+                and max(abs(attitude.roll), abs(attitude.pitch)) > ESCAPE_MAX_TILT_RAD
+            )
+            tilt_failure = isinstance(reason, str) and reason.lower().startswith(
+                "tilt "
+            )
+            if tilted or tilt_failure:
+                self.node.get_logger().warn(
+                    f"[{self.id}] skipping wedge escape: "
+                    + ("tilt failure" if tilt_failure else "roll or pitch exceeds 8°")
+                    + "; leaving recovery to the planner"
+                )
+                if tilted and not tilt_failure:
+                    self._nav_failure_reason = (
+                        f"{reason}; tilted recovery; replanning"
+                        if reason
+                        else "tilted recovery; replanning"
+                    )
+            else:
+                self._arm_escape()
         exploration = getattr(self, "exploration", None)
         if exploration is not None:
             exploration.controller_finished()
@@ -876,8 +898,8 @@ class RobotBridge(
     def _arm_escape(self) -> None:
         """Begin reversing out of a pose Nav2 could not plan from.
 
-        for the failures this does not apply to, and it is the only thing that
-        helps for the one it does.
+        Called only after a failure without tilt evidence; reversing on a
+        slope or a wall cove can worsen the tilt instead of freeing the robot.
         """
         pose = self.map_pose()
         self._escape_from = (pose["x"], pose["y"])
@@ -917,6 +939,17 @@ class RobotBridge(
             self.node.get_logger().warn(
                 f"[{self.id}] wedge escape made no progress in "
                 f"{ESCAPE_STALL_S:.1f} s; the robot is against real geometry"
+            )
+            self._clear_escape()
+            return
+
+        attitude = self._attitude_sample()
+        if (
+            attitude is not None
+            and max(abs(attitude.roll), abs(attitude.pitch)) > ESCAPE_MAX_TILT_RAD
+        ):
+            self.node.get_logger().warn(
+                f"[{self.id}] stopping wedge escape: roll or pitch exceeds 8°; replanning"
             )
             self._clear_escape()
             return
