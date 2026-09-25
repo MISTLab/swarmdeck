@@ -303,6 +303,15 @@ An explicitly configured nonzero terminal must be at least the nonzero limit.
 Unknown platform keys and values outside finite [0, 90] degrees are startup
 errors, even for platforms absent from the fleet. A zero recoverable limit
 disables the whole guard; a zero terminal disables only the terminal rule.
+Pair validation also covers every platform, not just those present in the fleet:
+a scalar `fleet.tilt_terminal_deg: 32` is rejected even for a Bunker-only fleet,
+because Spot's default recoverable limit is 35. Use a per-platform terminal
+mapping such as `{bunker: 32}` when the override should apply only to Bunker.
+
+On hardware, the shared default terminal remains 30 degrees. Setting only
+`tilt_limit_deg` above 30 therefore warns about the inverted pair and falls
+back to a terminal equal to the configured limit. Set both thresholds
+explicitly to avoid this warning and choose the intended recovery range.
 
 The simulation never arms its blind reverse wedge escape after a tilt failure,
 or while either roll or pitch exceeds 8 degrees. An escape armed level also
