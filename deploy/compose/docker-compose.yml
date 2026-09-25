@@ -197,7 +197,7 @@ services:
       args:
         # Pinned: a moving simulator is not a baseline. Bump deliberately, and
         # only together with whatever in swarmdeck_sim needs the new commit.
-        ARGOS_REF: "${ARGOS_REF:-83ca4602}"
+        ARGOS_REF: "${ARGOS_REF:-9e2826f0}"
     image: swarmdeck-argos:local
     depends_on:
       # `sim` only, deliberately. Both of ARGoS's sockets are bound by other

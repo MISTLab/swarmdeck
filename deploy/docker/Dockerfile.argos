@@ -54,7 +54,7 @@ ARG ARGOS_REPO=https://github.com/beltrame/argos3.git
 # anything in this repository recording that it did. Keep this and the default
 # in deploy/compose/docker-compose.yml the same: they used to disagree, and the
 # compose value silently won every build made through Compose.
-ARG ARGOS_REF=83ca4602
+ARG ARGOS_REF=9e2826f0
 RUN git clone "${ARGOS_REPO}" /src/argos3 \
     && git -C /src/argos3 checkout "${ARGOS_REF}"
 

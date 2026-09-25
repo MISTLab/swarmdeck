@@ -8,8 +8,9 @@ step patch is idempotent.
 
 The contact traction lives in fork commit `45aabc8a`. The image pin must also
 include Spot's native balance and smooth-lift changes before deploying the
-Spot exclusion in this patch. Updating `ARGOS_REF` is a separate reviewed
-integration step, not performed by `apply_steps.py`.
+Spot exclusion in this patch; `ARGOS_REF` (currently `9e2826f0`) does. Updating
+`ARGOS_REF` is a separate reviewed integration step, not performed by
+`apply_steps.py`.
 
 `SwarmDeckStep` applies only to Bunker, Bunker Mini and Scout Mini, and runs
 only for a commanded translation. Spot instead uses native per-substep lift
