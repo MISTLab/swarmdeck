@@ -32,9 +32,9 @@ _LOG = logging.getLogger(__name__)
 PROTOCOL_VERSION = 2
 
 # Ping 2/4 s, not the library 20/20: a dead radio would otherwise look live
-# for ~40 s while autonomy keeps running. Tighter than ~6 s flaps a lossy
-# link (Botman, 60% loss). Upload 25 s, not 5: scans queue on one server lock
-# and 5 s discarded the four-robot fleet.
+# for ~40 s before the adapter notices and reconnects. Tighter than ~6 s flaps
+# a lossy link (Botman, 60% loss). Upload 25 s, not 5: scans queue on one
+# server lock and 5 s discarded the four-robot fleet.
 TRANSPORT_DEFAULTS: dict[str, Any] = {
     "ping_interval_s": 2.0,
     "ping_timeout_s": 4.0,
@@ -517,11 +517,17 @@ class AdapterPixelProjectionMixin:
 
 
 class AdapterLinkMixin:
-    """Shared sim/hardware velocity gating, deadman and link watchdog policy."""
+    """Shared sim/hardware velocity gating, deadman and link watchdog policy.
+
+    Losing the operator link stops teleop only. Autonomous work (exploration,
+    navigate goals, Return Home, exploring toward a goal) carries on out of
+    contact: robots in a cave are out of radio range for long periods and must
+    keep doing their part. A Stop delivered before the link went still holds.
+    """
 
     def _on_nav_cmd_vel(self, msg) -> None:
         if self.nav_status == "active" and self.pub_cmd is not None:
-            if self.link_ok() and not getattr(self, "_nav_route_blocked", False):
+            if not getattr(self, "_nav_route_blocked", False):
                 self.pub_cmd.publish(msg)
 
     def note_drive_command(self, linear: float, angular: float) -> None:
@@ -599,21 +605,40 @@ class AdapterLinkMixin:
     def note_link_activity(self) -> None:
         self._last_link_at = time.monotonic()
 
+    def _teleop_in_progress(self) -> bool:
+        return (
+            self.mode == "teleop" or getattr(self, "_pending_drive", None) is not None
+        )
+
+    def _stop_teleop(self) -> None:
+        """Zero operator drive and drop a latched one; leave autonomy running."""
+        self._pending_drive = None
+        if self.mode != "teleop":
+            return
+        self.drive(0.0, 0.0)
+        self.mode = "idle"
+        self._last_drive_at = 0.0
+
+    def stop_teleop(self) -> None:
+        """Stop teleop because the server connection dropped."""
+        with getattr(self, "_goal_lock", nullcontext()):
+            self._stop_teleop()
+
     def link_watchdog(self) -> None:
-        if self.nav_status != "active" or self.link_ok():
+        """Stop teleop when the operator link goes stale.
+
+        Only teleop: an active goal or exploration carries on without the link.
+        """
+        if self.link_ok() or not self._teleop_in_progress():
             return
         with goal_lock_if_free(self) as held:
-            if not held or self.nav_status != "active" or self.link_ok():
+            if not held or self.link_ok() or not self._teleop_in_progress():
                 return
             self._log_warning(
                 f"[{self.id}] operator link stale > {self.cfg['link_timeout_s']}s "
-                "with a goal active; cancelling and stopping"
+                "during teleop; stopping"
             )
-            self.cancel_goal()
-            self.drive(0.0, 0.0)
-            # A manual zero drive retains each adapter's normal semantics;
-            # this watchdog stop is the terminal cancellation of its route.
-            self.nav_status = "cancelled"
+            self._stop_teleop()
 
     def stop(self) -> None:
         exploration = getattr(self, "exploration", None)
@@ -647,7 +672,7 @@ class AdapterGoalOwnershipMixin:
     The bridge provides ``_goal_lock``, ``_goal_generation``, ``nav_status``,
     ``_nav_execution_enabled``, ``pub_cmd`` and ``cancel_goal()``. Place this
     mixin before ``AdapterLinkMixin`` to gate its velocity relay on accepted
-    execution as well as link freshness.
+    execution as well as the route hold.
     """
 
     def _on_nav_cmd_vel(self, msg) -> None:

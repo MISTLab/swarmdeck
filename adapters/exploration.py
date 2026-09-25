@@ -318,7 +318,6 @@ class MggExploration:
         self.pending_stop = None
         self.deadline = 0.0
         self.stop_deadline = 0.0
-        self.last_link = time.monotonic()
         self.timing = PlanTiming()
         self.request_type = Trigger.Request
         self.frame = planning_frame(bridge)
@@ -734,11 +733,6 @@ class MggExploration:
             future, self.pending_stop = self.pending_stop, None
             self.stop_client.remove_pending_request(future)
             future.cancel()
-        if self.active and time.monotonic() - self.last_link > float(
-            self.bridge.cfg.get("link_timeout_s", 5.0)
-        ):
-            self.warn("operator link lost")
-            self.stop()
 
     def _check_controller_result(self, now):
         if not self.active or self.executing_plan is None:

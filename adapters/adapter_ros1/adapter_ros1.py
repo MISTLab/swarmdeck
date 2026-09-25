@@ -122,7 +122,7 @@ class HardwareBridge(
     _TRACK_IDS = staticmethod(track_ids) if track_ids is not None else None
 
     # Deliberately stale — see the matching default in adapter_ros2.py. A link
-    # nobody has been heard on is not a link that may drive the robot.
+    # nobody has been heard on is not one that may teleop the robot.
     _last_link_at: float = 0.0
 
     def __init__(self, robot_id: str, cfg: dict, http_url: str) -> None:
@@ -838,7 +838,7 @@ class HardwareBridge(
     # The shared runtime watchdog (adapters/tilt_guard.py) runs these from the
     # 20 Hz rospy.Timer thread. ROS 1 has no goal lock: everything here reads
     # the latest state without waiting, and re-checks the goal generation
-    # immediately before retiring it, as link_watchdog does.
+    # immediately before retiring it.
 
     def _tilt_guard_goal(self) -> int | None:
         """The active action or topic goal, by generation, which the guard

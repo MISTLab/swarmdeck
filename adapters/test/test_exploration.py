@@ -18,7 +18,7 @@ from adapters.exploration import (
     is_physical_no_progress_failure,
     planner_path,
 )
-from adapters.session import dispatch_command, _stop_on_disconnect
+from adapters.session import dispatch_command, _stop_teleop_on_disconnect
 
 
 def test_exploration_uses_configured_stable_planning_frame(monkeypatch):
@@ -116,7 +116,6 @@ def rig():
     explorer.pending_stop = None
     explorer.stop_deadline = 0
     explorer.deadline = 0
-    explorer.last_link = time.monotonic()
     explorer.timing = PlanTiming()
     explorer.wake_lock = RLock()
     explorer.wake_due = None
@@ -332,7 +331,7 @@ def test_planner_terminal_status_cannot_complete_active_controller_goal(state):
     explorer.stop_client.call_async.assert_not_called()
 
 
-def test_latched_wrong_frame_empty_and_lost_link():
+def test_latched_wrong_frame_empty_path_and_timeout():
     bridge, explorer = rig()
     explorer.on_path(path())
     bridge.follow_path.assert_not_called()
@@ -341,14 +340,11 @@ def test_latched_wrong_frame_empty_and_lost_link():
     bridge.follow_path.assert_not_called()
     explorer.on_path(path(frame="other_map"))
     assert not explorer.active
-    for failure in ("empty", "link", "timeout"):
+    for failure in ("empty", "timeout"):
         bridge, explorer = rig()
         explorer.start()
         if failure == "empty":
             explorer.on_path(path(empty=True))
-        elif failure == "link":
-            explorer.last_link = time.monotonic() - 10
-            explorer.tick()
         else:
             explorer.deadline = 0
             explorer.tick()
@@ -368,15 +364,36 @@ def test_stop_all_dispatch_disables_exploration_first():
     bridge.stop.assert_called_once()
 
 
-def test_failed_start_and_disconnect_do_not_leave_autonomy_active():
+def test_failed_start_does_not_leave_autonomy_active():
     bridge, explorer = rig()
     explorer.start()
     explorer.pending.set_result(NS(success=False, message="no path"))
     assert not explorer.active
+
+
+def test_link_loss_during_exploration_keeps_exploring_and_its_route(monkeypatch):
+    """Out of radio contact the robot keeps exploring: a dropped connection
+    stops teleop only, and no amount of silence ends the session."""
     bridge, explorer = rig()
     explorer.start()
-    _stop_on_disconnect(bridge)
-    assert not explorer.active
+    explorer.pending.set_result(NS(success=True, message="exploration active"))
+    explorer.on_path(path())
+    bridge.follow_path.assert_called_once()
+    generation = bridge._goal_generation
+    cancels = bridge.cancel_goal.call_count
+
+    _stop_teleop_on_disconnect(bridge)
+    later = time.monotonic() + 3600.0
+    monkeypatch.setattr("adapters.exploration.time.monotonic", lambda: later)
+    explorer.tick()
+
+    bridge.stop_teleop.assert_called_once_with()
+    assert explorer.active
+    assert explorer.executing_plan is not None
+    assert bridge.nav_status == "active"
+    assert bridge._goal_generation == generation
+    assert bridge.cancel_goal.call_count == cancels
+    bridge.stop.assert_not_called()
 
 
 def test_stop_wins_during_navigation_dispatch():

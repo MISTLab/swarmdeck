@@ -45,42 +45,75 @@ def _timed_bridge(sim_module, monkeypatch):
     return bridge, watchdog.callback, clock, velocities
 
 
-@pytest.mark.parametrize("elapsed, stale", [(0.5, False), (2.0, True)])
-def test_sim_timer_cancels_stale_link_without_a_state_tick(
-    sim_module, monkeypatch, elapsed, stale
-):
-    bridge, tick, clock, velocities = _timed_bridge(sim_module, monkeypatch)
+def _active_route(bridge):
     bridge.nav_status, bridge.mode = "active", "nav"
     bridge.goal = {"x": 1.0, "y": 2.0}
     handle = MagicMock(accepted=True)
     bridge._goal_response(_ImmediateFuture(handle), 0)
     bridge.note_link_activity()
+    return handle
+
+
+def _moving():
     command = _twist()
     command.linear.x = 0.3
-    bridge._on_nav_cmd_vel(command)
-    assert velocities == [command]
-    velocities.clear()
+    return command
+
+
+@pytest.mark.parametrize("elapsed", [0.5, 2.0, 3600.0])
+def test_sim_timer_keeps_a_route_running_when_the_link_goes_stale(
+    sim_module, monkeypatch, elapsed
+):
+    """Out of radio contact, the robot keeps doing its part: the route runs on."""
+    bridge, tick, clock, velocities = _timed_bridge(sim_module, monkeypatch)
+    handle = _active_route(bridge)
+    command = _moving()
 
     clock["now"] += elapsed
     tick()  # session_state_tick and websocket processing remain stalled.
 
-    if stale:
-        assert bridge.nav_status == "cancelled"
-        assert bridge._goal_handle is None
-        assert bridge.goal is None
-        assert bridge._goal_generation > 0
-        assert velocities
-        assert all(msg.linear.x == msg.angular.z == 0.0 for msg in velocities)
-        velocities.clear()
-        bridge._on_nav_cmd_vel(command)
-        assert velocities == []
-    else:
-        assert bridge.nav_status == "active"
-        assert bridge._goal_handle is handle
-        assert bridge._goal_generation == 0
-        assert velocities == []
-        bridge._on_nav_cmd_vel(command)
-        assert velocities == [command]
+    assert bridge.nav_status == "active"
+    assert bridge._goal_handle is handle
+    assert bridge._goal_generation == 0
+    assert bridge.goal == {"x": 1.0, "y": 2.0}
+    assert velocities == []
+    bridge._on_nav_cmd_vel(command)
+    assert velocities == [command]
+
+
+def test_sim_timer_stops_teleop_when_the_link_goes_stale(sim_module, monkeypatch):
+    bridge, tick, clock, velocities = _timed_bridge(sim_module, monkeypatch)
+    # Only the link watchdog can stop this drive: the deadman is far away.
+    bridge.cfg = {**bridge.cfg, "drive_timeout_s": 60.0}
+    bridge.note_drive_command(0.2, -0.1)
+    tick()
+    assert bridge.mode == "teleop"
+    velocities.clear()
+
+    clock["now"] += 2.0
+    tick()
+
+    assert bridge.mode == "idle"
+    assert velocities and velocities[-1].linear.x == velocities[-1].angular.z == 0.0
+
+
+def test_sim_stop_delivered_before_the_link_is_lost_still_holds(
+    sim_module, monkeypatch
+):
+    bridge, tick, clock, velocities = _timed_bridge(sim_module, monkeypatch)
+    _active_route(bridge)
+    bridge.stop()
+    velocities.clear()
+
+    clock["now"] += 3600.0
+    tick()
+    bridge.stop_teleop()  # The server connection drops.
+    bridge._on_nav_cmd_vel(_moving())
+
+    assert bridge.mode == "estop"
+    assert bridge.nav_status == "idle"
+    assert bridge._goal_handle is None
+    assert velocities == []
 
 
 def test_sim_timer_consumes_pending_drive_and_applies_deadman(sim_module, monkeypatch):
@@ -103,7 +136,7 @@ def test_sim_timer_consumes_pending_drive_and_applies_deadman(sim_module, monkey
     assert velocities[-1].linear.x == velocities[-1].angular.z == 0.0
 
 
-def test_sim_timer_skips_a_held_goal_lock_and_cancels_on_the_next_tick(
+def test_sim_timer_skips_a_held_goal_lock_and_stops_teleop_on_the_next_tick(
     sim_module, monkeypatch
 ):
     """C1: the timer runs on the executor thread; it must never block on the lock."""
@@ -111,9 +144,10 @@ def test_sim_timer_skips_a_held_goal_lock_and_cancels_on_the_next_tick(
     import time as real_time
 
     bridge, tick, clock, velocities = _timed_bridge(sim_module, monkeypatch)
-    bridge.nav_status, bridge.mode = "active", "nav"
-    bridge._goal_response(_ImmediateFuture(MagicMock(accepted=True)), 0)
-    bridge.note_link_activity()
+    bridge.cfg = {**bridge.cfg, "drive_timeout_s": 60.0}
+    bridge.note_drive_command(0.2, 0.0)
+    tick()
+    assert bridge.mode == "teleop"
     velocities.clear()
     clock["now"] += 2.0
     taken, release = threading.Event(), threading.Event()
@@ -130,14 +164,14 @@ def test_sim_timer_skips_a_held_goal_lock_and_cancels_on_the_next_tick(
         started = real_time.perf_counter()
         tick()
         assert real_time.perf_counter() - started < 0.1
-        assert bridge.nav_status == "active"
+        assert bridge.mode == "teleop"
         assert velocities == []
     finally:
         release.set()
         holder.join(1.0)
 
     tick()
-    assert bridge.nav_status == "cancelled"
+    assert bridge.mode == "idle"
     assert velocities and velocities[-1].linear.x == 0.0
 
 

@@ -400,8 +400,8 @@ class RobotBridge(
 
         configure_exploration(self)
         configure_objective_planning(self)
-        # Keep deadman/link cancellation independent of the websocket state
-        # loop, using the same 20 Hz ROS watchdog as hardware.
+        # Keep the teleop deadman and link watchdog independent of the
+        # websocket state loop, using the same 20 Hz ROS watchdog as hardware.
         self._watchdog_timer = node.create_timer(0.05, self._watchdogs)
 
     def _on_odom(self, msg: Odometry) -> None:

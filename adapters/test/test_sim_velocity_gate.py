@@ -94,22 +94,30 @@ def test_sim_preemption_holds_nav_velocity_but_preserves_manual_drive(
     assert messages == []
 
 
-@pytest.mark.parametrize("blocked", ["link", "route", "inactive"])
-def test_sim_velocity_gate_honours_shared_link_route_and_status_checks(
-    sim_module, blocked
-):
+@pytest.mark.parametrize("blocked", ["route", "inactive"])
+def test_sim_velocity_gate_honours_shared_route_and_status_checks(sim_module, blocked):
     bridge = _bridge(sim_module)
     bridge.nav_status = "active"
     _accept(bridge, 0)
     messages = _capture(bridge)
-    if blocked == "link":
-        bridge._last_link_at = 0.0
-    elif blocked == "route":
+    if blocked == "route":
         bridge._nav_route_blocked = True
     else:
         bridge.nav_status = "idle"
     bridge._on_nav_cmd_vel(_twist())
     assert messages == []
+
+
+def test_sim_velocity_gate_relays_an_accepted_route_with_the_link_lost(sim_module):
+    """Autonomy carries on out of radio contact; only teleop needs the link."""
+    bridge = _bridge(sim_module)
+    bridge.nav_status = "active"
+    _accept(bridge, 0)
+    messages = _capture(bridge)
+    bridge._last_link_at = 0.0
+    command = _twist()
+    bridge._on_nav_cmd_vel(command)
+    assert messages == [command]
 
 
 def test_sim_late_acceptance_cannot_reopen_velocity_gate(sim_module):

@@ -454,11 +454,9 @@ def test_empty_plan_clears_the_route(mod):
     assert bridge._global_planned_path == [{"x": 5.0, "y": 2.0}]
 
 
-def test_link_watchdog_stops_autonomy_when_the_operator_link_goes_stale(mod):
-    """Same deadman as adapter_ros2, same reason — see the Botman accident.
-
-    pathFollower publishes continuously at ~27 Hz, so leaving `nav_status`
-    active while the operator is gone means the robot simply keeps going.
+def test_link_watchdog_keeps_a_goal_running_when_the_operator_link_goes_stale(mod):
+    """Same rule as adapter_ros2: out of radio contact the robot keeps doing
+    its part. The goal stays active and pathFollower's output keeps flowing.
     """
     import time
 
@@ -466,18 +464,58 @@ def test_link_watchdog_stops_autonomy_when_the_operator_link_goes_stale(mod):
         mod,
         {"topics": {"nav_cmd_vel": "cmd_vel_nav"}, "link_timeout_s": 0.05},
     )
-    bridge.nav_status = "active"
+    bridge._pending_drive = None
+    bridge.nav_status, bridge.mode = "active", "nav"
     bridge.note_link_activity()
-
-    bridge._on_nav_cmd_vel(MagicMock())
-    assert bridge.pub_cmd.publish.call_count == 1
 
     time.sleep(0.08)
     bridge.link_watchdog()
 
-    assert bridge.nav_status == "cancelled"
+    assert bridge.nav_status == "active" and bridge.mode == "nav"
+    bridge.pub_cmd.publish.assert_not_called()
+    twist = MagicMock()
+    bridge._on_nav_cmd_vel(twist)
+    bridge.pub_cmd.publish.assert_called_once_with(twist)
+
+
+def test_link_watchdog_stops_teleop_when_the_operator_link_goes_stale(mod):
+    import time
+
+    bridge = _bridge(mod, {"link_timeout_s": 0.05, "drive_timeout_s": 60.0})
+    bridge._pending_drive = None
+    bridge.note_link_activity()
+    bridge.drive(0.3, 0.1)
+    assert bridge.mode == "teleop"
+
+    time.sleep(0.08)
+    bridge.link_watchdog()
+
+    assert bridge.mode == "idle"
     last = bridge.pub_cmd.publish.call_args[0][0]
     assert last.linear.x == 0.0 and last.angular.z == 0.0
+
+
+def test_stop_delivered_before_the_link_is_lost_still_holds(mod):
+    import time
+
+    bridge = _bridge(
+        mod,
+        {"topics": {"nav_cmd_vel": "cmd_vel_nav"}, "link_timeout_s": 0.05},
+    )
+    bridge._pending_drive = None
+    bridge.nav_status, bridge.mode = "active", "nav"
+    bridge.note_link_activity()
+    bridge.stop()
+    bridge.pub_cmd.publish.reset_mock()
+
+    time.sleep(0.08)
+    bridge.link_watchdog()
+    bridge.stop_teleop()  # The server connection drops.
+    bridge._on_nav_cmd_vel(MagicMock())
+
+    assert bridge.mode == "estop"
+    assert bridge.nav_status == "cancelled"
+    bridge.pub_cmd.publish.assert_not_called()
 
 
 def test_link_watchdog_leaves_a_healthy_link_navigating(mod):

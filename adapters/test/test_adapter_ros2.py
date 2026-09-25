@@ -843,12 +843,10 @@ def test_teleop_zero_command_does_not_touch_an_idle_nav_state(mod):
     assert bridge.nav_status == "idle"
 
 
-def test_link_watchdog_stops_autonomy_when_the_operator_link_goes_stale(mod):
-    """The Botman accident, 2026-08-12: a goal ran on after the link dropped.
-
-    `drive_timeout_s` cannot cover this. Held teleop repeats, so its silence is
-    detectable; an active goal sends nothing, and the relay is gated on
-    `nav_status` alone — which nothing revoked when the link wedged.
+def test_link_watchdog_keeps_a_goal_running_when_the_operator_link_goes_stale(mod):
+    """Operator ruling for cave exploration: robots are often out of radio
+    contact for long periods and must keep doing their part. Losing the link
+    stops teleop only; the goal and Nav2's velocity relay carry on.
     """
     import time
 
@@ -856,30 +854,70 @@ def test_link_watchdog_stops_autonomy_when_the_operator_link_goes_stale(mod):
         mod,
         {"topics": {"nav_cmd_vel": "cmd_vel_nav"}, "link_timeout_s": 0.05},
     )
-    bridge.nav_status = "active"
+    bridge.nav_status, bridge.mode = "active", "nav"
     bridge._nav_execution_enabled = True
-    bridge._goal_handle = MagicMock(accepted=True)
+    handle = bridge._goal_handle = MagicMock(accepted=True)
     bridge.goal = {"x": 1.0, "y": 2.0}
     bridge.planned_path = [{"x": 1.0, "y": 2.0}]
     bridge.note_link_activity()
-
-    # Fresh link: autonomy is relayed as before.
-    bridge._on_nav_cmd_vel(MagicMock())
-    assert bridge.pub_cmd.publish.call_count == 1
+    twist = MagicMock()
 
     time.sleep(0.08)
     bridge.link_watchdog()
 
-    assert bridge.nav_status == "cancelled", (
-        "the goal must be cancelled, not merely overridden: the relay is gated "
-        "on nav_status, so leaving it active lets Nav2's next sample overwrite "
-        "the stop within milliseconds"
-    )
-    assert bridge._goal_handle is None
-    assert bridge.goal is None
-    assert bridge.planned_path == []
+    assert bridge.nav_status == "active"
+    assert bridge._goal_handle is handle
+    assert bridge.goal == {"x": 1.0, "y": 2.0}
+    assert bridge.planned_path == [{"x": 1.0, "y": 2.0}]
+    handle.cancel_goal_async.assert_not_called()
+    bridge.pub_cmd.publish.assert_not_called()
+    bridge._on_nav_cmd_vel(twist)
+    bridge.pub_cmd.publish.assert_called_once_with(twist)
+
+
+def test_link_watchdog_stops_teleop_when_the_operator_link_goes_stale(mod):
+    """Teleop needs the operator: a stale link stops it even before the
+    drive deadman would."""
+    import time
+
+    bridge = _bridge(mod, {"link_timeout_s": 0.05, "drive_timeout_s": 60.0})
+    bridge._pending_drive = None
+    bridge.note_link_activity()
+    bridge.drive(0.3, 0.1)
+    assert bridge.mode == "teleop"
+
+    time.sleep(0.08)
+    bridge._watchdogs()
+
+    assert bridge.mode == "idle"
     last = bridge.pub_cmd.publish.call_args[0][0]
     assert last.linear.x == 0.0 and last.angular.z == 0.0
+
+
+def test_stop_delivered_before_the_link_is_lost_still_holds(mod):
+    import time
+
+    bridge = _bridge(
+        mod,
+        {"topics": {"nav_cmd_vel": "cmd_vel_nav"}, "link_timeout_s": 0.05},
+    )
+    bridge._pending_drive = None
+    bridge.nav_status, bridge.mode = "active", "nav"
+    bridge._nav_execution_enabled = True
+    bridge._goal_handle = MagicMock(accepted=True)
+    bridge.note_link_activity()
+    bridge.stop()
+    bridge.pub_cmd.publish.reset_mock()
+
+    time.sleep(0.08)
+    bridge._watchdogs()
+    bridge.stop_teleop()  # The server connection drops.
+    bridge._on_nav_cmd_vel(MagicMock())
+
+    assert bridge.mode == "estop"
+    assert bridge.nav_status == "cancelled"
+    assert bridge._goal_handle is None
+    bridge.pub_cmd.publish.assert_not_called()
 
 
 def test_link_watchdog_leaves_a_healthy_link_navigating(mod):
@@ -899,8 +937,8 @@ def test_link_watchdog_leaves_a_healthy_link_navigating(mod):
     assert bridge.pub_cmd.publish.call_count == 1
 
 
-def test_link_watchdog_ignores_a_robot_that_is_not_navigating(mod):
-    """No goal, nothing to cancel — teleop keeps its own separate deadman."""
+def test_link_watchdog_leaves_an_idle_robot_alone(mod):
+    """No teleop, nothing to stop."""
     import time
 
     bridge = _bridge(mod, {"link_timeout_s": 0.05})
@@ -909,6 +947,7 @@ def test_link_watchdog_ignores_a_robot_that_is_not_navigating(mod):
 
     bridge.link_watchdog()
     assert bridge.nav_status == "idle"
+    assert bridge.mode == "idle"
     bridge.pub_cmd.publish.assert_not_called()
 
 
@@ -941,27 +980,21 @@ def test_ros_thread_watchdog_never_waits_for_a_held_goal_lock(mod):
     holder may be waiting on, so it must skip a busy lock, not block on it."""
     import time
 
-    bridge = _bridge(
-        mod,
-        {"topics": {"nav_cmd_vel": "cmd_vel_nav"}, "link_timeout_s": 0.05},
-    )
+    bridge = _bridge(mod, {"link_timeout_s": 0.05, "drive_timeout_s": 60.0})
     bridge._pending_drive = None
-    bridge.nav_status = "active"
-    bridge._nav_execution_enabled = True
-    bridge._goal_handle = MagicMock(accepted=True)
-    bridge.goal = {"x": 1.0, "y": 2.0}
+    bridge.drive(0.3, 0.0)
+    bridge.pub_cmd.publish.reset_mock()
     bridge._last_link_at = time.monotonic() - 1.0
 
     with _HeldGoalLock(bridge):
         started = time.monotonic()
         bridge._watchdogs()
         assert time.monotonic() - started < 0.1
-        assert bridge.nav_status == "active"
+        assert bridge.mode == "teleop"
         bridge.pub_cmd.publish.assert_not_called()
 
-    bridge._watchdogs()  # The next tick after release cancels the stale link.
-    assert bridge.nav_status == "cancelled"
-    assert bridge._goal_handle is None
+    bridge._watchdogs()  # The next tick after release stops the stale teleop.
+    assert bridge.mode == "idle"
     last = bridge.pub_cmd.publish.call_args[0][0]
     assert last.linear.x == 0.0 and last.angular.z == 0.0
 
@@ -1088,40 +1121,18 @@ def _settings_response(mod, monkeypatch, settings: dict):
     monkeypatch.setattr(mod.urllib.request, "urlopen", urlopen)
 
 
-def test_losing_the_socket_cancels_the_goal_before_zeroing_cmd_vel(mod, monkeypatch):
-    """A robot that keeps driving after losing its operator is the one that hurts
-    someone. Order matters: while nav_status is still "active" the relay in
-    `_on_nav_cmd_vel` overwrites a zero Twist with Nav2's next sample, so
-    zeroing without cancelling stops the robot for milliseconds and no more.
-    """
+def _lose_the_socket(mod, monkeypatch, bridge):
+    """Run the session against a server that is gone, then stop it."""
     import asyncio
 
     class _Conn:
         async def __aenter__(self):
-            raise ConnectionResetError("network went away mid-goal")
+            raise ConnectionResetError("network went away")
 
         async def __aexit__(self, *_exc):
             return False
 
     monkeypatch.setattr(mod.websockets, "connect", lambda *a, **k: _Conn())
-
-    bridge = _bridge(mod, {"topics": {"nav_cmd_vel": "cmd_vel_nav"}})
-    bridge.nav_status = "active"
-    order = []
-    real_cancel = bridge.cancel_goal
-
-    def traced_cancel():
-        order.append("cancel")
-        return real_cancel()
-
-    bridge.cancel_goal = traced_cancel
-    real_drive = bridge.drive
-
-    def traced_drive(lin, ang):
-        order.append(("drive", lin, ang))
-        return real_drive(lin, ang)
-
-    bridge.drive = traced_drive
 
     async def scenario():
         task = asyncio.ensure_future(mod.run_robot(bridge, "ws://test"))
@@ -1134,9 +1145,40 @@ def test_losing_the_socket_cancels_the_goal_before_zeroing_cmd_vel(mod, monkeypa
 
     asyncio.run(scenario())
 
-    assert order, "link loss produced no stop at all"
-    assert order[0] == "cancel", f"cancel must precede the zero Twist, got {order}"
-    assert ("drive", 0.0, 0.0) in order, f"cmd_vel was never zeroed, got {order}"
+
+def test_losing_the_socket_keeps_the_goal_running(mod, monkeypatch):
+    """Out of radio contact the robot keeps doing its part: the goal is not
+    cancelled and Nav2's velocity keeps flowing."""
+    bridge = _bridge(mod, {"topics": {"nav_cmd_vel": "cmd_vel_nav"}})
+    bridge._pending_drive = None
+    bridge.nav_status, bridge.mode = "active", "nav"
+    bridge._nav_execution_enabled = True
+    handle = bridge._goal_handle = MagicMock(accepted=True)
+    bridge.cancel_goal = MagicMock()
+    bridge.drive = MagicMock()
+
+    _lose_the_socket(mod, monkeypatch, bridge)
+
+    bridge.cancel_goal.assert_not_called()
+    bridge.drive.assert_not_called()
+    assert bridge.nav_status == "active" and bridge.mode == "nav"
+    assert bridge._goal_handle is handle
+    twist = MagicMock()
+    bridge._on_nav_cmd_vel(twist)
+    bridge.pub_cmd.publish.assert_called_once_with(twist)
+
+
+def test_losing_the_socket_stops_teleop(mod, monkeypatch):
+    bridge = _bridge(mod, {"drive_timeout_s": 60.0})
+    bridge._pending_drive = None
+    bridge.drive(0.4, 0.2)
+    assert bridge.mode == "teleop"
+
+    _lose_the_socket(mod, monkeypatch, bridge)
+
+    assert bridge.mode == "idle"
+    last = bridge.pub_cmd.publish.call_args[0][0]
+    assert last.linear.x == 0.0 and last.angular.z == 0.0
 
 
 def _stamp(seconds: float):
@@ -1440,7 +1482,7 @@ def test_body_command_waits_on_its_service_without_holding_the_goal_lock(mod):
         bridge._watchdogs()
         durations["watchdog"] = time.monotonic() - started
         started = time.monotonic()
-        # The watchdog's cancel made this result stale; it still takes the lock.
+        # A lost link leaves the goal current, so this result takes the lock.
         bridge._on_goal_result(result, generation)
         durations["result"] = time.monotonic() - started
         trigger.replied.set()
@@ -1458,7 +1500,7 @@ def test_body_command_waits_on_its_service_without_holding_the_goal_lock(mod):
 
     assert durations["watchdog"] < 0.1 and durations["result"] < 0.1
     assert time.monotonic() - started < 1.0
-    assert bridge.nav_status == "cancelled"  # The stale-link cancel ran.
+    assert bridge.nav_status == "failed"  # The result callback ran.
 
 
 @pytest.mark.parametrize("command", ["stop", "cancel_goal"])

@@ -184,10 +184,9 @@ class HardwareBridge(
 
     _TRACK_IDS = staticmethod(track_ids) if track_ids is not None else None
 
-    # Deliberately stale: a link that has never been heard from is not a link
-    # that may drive the robot. Subscriptions exist before `__init__` finishes,
-    # so `_on_nav_cmd_vel` can fire against a half-built bridge — and the safe
-    # answer to "is the operator there?" before anyone has connected is no.
+    # Deliberately stale: before anyone has connected, the safe answer to
+    # "is the operator there?" is no. Only teleop depends on the answer;
+    # autonomy carries on without the link.
     _last_link_at: float = 0.0
     _target_body_height: float = 0.0
 
@@ -412,8 +411,9 @@ class HardwareBridge(
         # ping_interval + ping_timeout, so the robot would keep executing its
         # last commanded velocity for up to ~40 s with nobody watching.
         #
-        # `link_watchdog` is that same deadman applied to autonomy, and it shares
-        # this timer because it depends on the same property: it runs off the
+        # `link_watchdog` stops teleop when the operator link goes stale (never
+        # an autonomous goal, which carries on out of contact). It shares this
+        # timer because it depends on the same property: it runs off the
         # robot's clock, not off the link it is watching.
         self._last_link_at = time.monotonic()
         # Newest operator drive intent, applied by the timer rather than inline.

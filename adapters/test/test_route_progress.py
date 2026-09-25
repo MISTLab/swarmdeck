@@ -523,7 +523,6 @@ def test_sim_watchdog_failure_reaches_exploration_recovery(sim_module, clock):
     assert bridge.nav_status == "failed"
     assert is_physical_no_progress_failure(bridge._nav_failure_reason)
 
-    explorer.last_link = clock[0]  # the state loop refreshes this every tick
     explorer.tick()
 
     assert explorer.active, (
@@ -556,6 +555,5 @@ def test_sim_watchdog_failure_reaches_exploration_recovery(sim_module, clock):
     bridge._goal_result(_ImmediateFuture(outcome), first_goal_generation, handle)
     assert bridge.nav_status == "active"
     assert bridge._goal_handle is replacement
-    explorer.last_link = clock[0]
     explorer.tick()
     assert explorer.active and explorer.status == "exploring"

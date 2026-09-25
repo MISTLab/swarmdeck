@@ -417,7 +417,6 @@ def test_exploration_stops_when_the_terminal_tilt_is_exceeded(sim_module, clock)
     bridge, explorer, _execute, _handle = _exploring(sim_module)
     _sim_ticks(bridge, clock, [{"pitch_deg": -31.0}])
     assert bridge.nav_status == "failed"
-    explorer.last_link = clock[0]
     explorer.tick()
     assert not explorer.active
     assert explorer.status == "blocked"
@@ -431,7 +430,6 @@ def test_exploration_replans_after_a_rising_tilt_then_stops_past_the_terminal_li
     climb = [{"roll_deg": -0.3 * i, "x": 2.5 + 0.0005 * i} for i in range(60)]
     _sim_ticks(bridge, clock, climb)
     assert bridge._nav_failure_reason.startswith("tilt rising")
-    explorer.last_link = clock[0]
     explorer.tick()
     assert explorer.active and explorer.status == "waiting"
     assert explorer.controller_replan_attempts == 1
@@ -446,7 +444,6 @@ def test_exploration_replans_after_a_rising_tilt_then_stops_past_the_terminal_li
     assert bridge._nav_failure_reason.startswith(
         "tilt 31° exceeds the 30° terminal limit"
     )
-    explorer.last_link = clock[0]
     explorer.tick()
     assert not explorer.active and explorer.status == "blocked"
 
@@ -779,7 +776,6 @@ def test_recoverable_tilt_exhausts_bounded_exploration_replans(sim_module, clock
     for attempt in range(explorer.controller_replan_max_attempts + 1):
         explorer.replan_client.call_async.return_value = Future()
         _sim_ticks(bridge, clock, [{"roll_deg": 27}])
-        explorer.last_link = clock[0]
         explorer.tick()
         if attempt < explorer.controller_replan_max_attempts:
             assert explorer.active and explorer.status == "waiting"
@@ -839,7 +835,6 @@ def test_sim_controller_error_104_replans_only_when_tilted(
     )
     assert is_physical_no_progress_failure(bridge._nav_failure_reason) is replan
     assert "error_code=104" in bridge._nav_failure_reason
-    explorer.last_link = clock[0]
     explorer.tick()
     assert explorer.active is replan
     assert explorer.status == ("waiting" if replan else "blocked")
@@ -861,7 +856,6 @@ def test_sim_tilt_does_not_downgrade_terminal_or_unknown_ownership(
     bridge._finish_goal("failed", bridge._goal_generation, reason=reason)
     assert bridge._escape_from is None
     assert bridge._nav_failure_reason == reason
-    explorer.last_link = clock[0]
     explorer.tick()
     assert not explorer.active
     explorer.replan_client.call_async.assert_not_called()
@@ -948,7 +942,6 @@ def test_sim_controller_failure_at_terminal_tilt_blocks_without_replan(
             reason in call.args[0]
             for call in bridge.node.get_logger().warn.call_args_list
         )
-    explorer.last_link = clock[0]
     explorer.tick()
     assert explorer.active is replan
     assert explorer.status == ("waiting" if replan else "blocked")

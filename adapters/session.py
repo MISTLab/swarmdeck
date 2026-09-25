@@ -297,9 +297,6 @@ async def _tx_state(bridge: Any, send: Callable, cfg: dict[str, Any]) -> None:
     period = 1.0 / float(cfg["rates"]["state_hz"])
     while True:
         await send(live_state(bridge))
-        exploration = getattr(bridge, "exploration", None)
-        if exploration is not None:
-            exploration.last_link = time.monotonic()
         _call(bridge, "session_state_tick")
         _call(bridge, "note_link_activity")
         await asyncio.sleep(period)
@@ -342,15 +339,15 @@ async def _tx_camera(bridge: Any, send: Callable, cfg: dict[str, Any]) -> None:
         await asyncio.sleep(tick)
 
 
-def _stop_on_disconnect(bridge: Any) -> None:
-    # Cancel first: while nav is active, a zero Twist is overwritten by the
-    # next autonomy sample and the robot never actually stops.
+def _stop_teleop_on_disconnect(bridge: Any) -> None:
+    """A dropped connection stops teleop only.
+
+    Autonomous work (exploration, a navigate goal, Return Home, exploring
+    toward a goal) carries on out of contact; the operator takes control again
+    after the adapter reconnects.
+    """
     try:
-        exploration = getattr(bridge, "exploration", None)
-        if exploration is not None:
-            exploration.stop()
-        (getattr(bridge, "cancel_goal", None) or getattr(bridge, "cancel"))()
-        bridge.drive(0.0, 0.0)
+        _call(bridge, "stop_teleop")
     except Exception:
         pass
 
@@ -399,6 +396,6 @@ async def run_adapter_session(
                 "warn",
                 f"[{bridge.id}] disconnected ({exc}); retrying in {backoff:.0f}s",
             )
-            _stop_on_disconnect(bridge)
+            _stop_teleop_on_disconnect(bridge)
             await asyncio.sleep(backoff)
             backoff = next_backoff(backoff)
