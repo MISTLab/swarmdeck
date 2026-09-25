@@ -545,9 +545,11 @@ class AdapterLinkMixin:
             self.drive(*pending)
 
     def _watchdogs(self) -> None:
+        # The link first: a drive latched before the link went stale is
+        # dropped, never published and then zeroed in the same tick.
+        self.link_watchdog()
         self.apply_pending_drive()
         self.drive_watchdog()
-        self.link_watchdog()
         self.tilt_guard_watchdog()
         self.route_progress_watchdog()
 

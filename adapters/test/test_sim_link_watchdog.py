@@ -97,6 +97,21 @@ def test_sim_timer_stops_teleop_when_the_link_goes_stale(sim_module, monkeypatch
     assert velocities and velocities[-1].linear.x == velocities[-1].angular.z == 0.0
 
 
+def test_sim_timer_drops_a_drive_latched_before_the_link_went_stale(
+    sim_module, monkeypatch
+):
+    """The link watchdog runs before the latch: nothing moves, not even once."""
+    bridge, tick, clock, velocities = _timed_bridge(sim_module, monkeypatch)
+    bridge.note_drive_command(0.2, -0.1)
+
+    clock["now"] += 2.0
+    tick()
+
+    assert bridge._pending_drive is None
+    assert bridge.mode == "idle"
+    assert velocities == []
+
+
 def test_sim_stop_delivered_before_the_link_is_lost_still_holds(
     sim_module, monkeypatch
 ):
