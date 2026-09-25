@@ -402,3 +402,85 @@ def test_the_waypoint_explored_toward_is_shown_as_the_goal(monkeypatch):
     bridge.goal_exploration = NS(display_goal=None)
     state = planner.decorate_state({"nav_status": "active", "goal": {"x": 1.0}})
     assert state["goal"] == {"x": 1.0}
+
+
+def ready_probe(planner, goal):
+    resolved = planner._goal_in_frame(goal, planner._authority())
+    outcome, _, probe = planner.probe_route(resolved)
+    assert outcome == "ready"
+    return probe
+
+
+def test_probe_is_the_exact_plan_followed_by_its_claim(monkeypatch):
+    bridge, planner, client = rig(monkeypatch, response_for)
+    goal = {"x": 2.0, "y": 1.0}
+    probe = ready_probe(planner, goal)
+    claim = planner.claim_objective("navigate", goal, probe=probe)
+    assert planner.execute_claimed(claim)
+    assert bridge.follow_path.call_args.args[0] is probe.plan
+    assert client.call_async.call_count == 1
+    # Following the route advances the generation: the claim cannot replay it.
+    assert not planner.execute_claimed(claim)
+    assert bridge.follow_path.call_count == 1
+
+
+@pytest.mark.parametrize("objective", ["navigate", "return_home"])
+def test_probe_cannot_be_used_for_a_different_goal_or_objective(monkeypatch, objective):
+    bridge, planner, client = rig(monkeypatch, response_for)
+    probe = ready_probe(planner, {"x": 2.0, "y": 1.0})
+    claim = planner.claim_objective(objective, {"x": 8.0, "y": 1.0}, probe=probe)
+    assert planner.execute_claimed(claim)
+    assert client.call_async.call_count == 2
+    followed = bridge.follow_path.call_args.args[0]
+    assert followed is not probe.plan
+    assert followed.poses[-1].x == 8.0
+
+
+def test_probe_map_identity_is_rechecked_after_claim_before_execution(monkeypatch):
+    bridge, planner, client = rig(monkeypatch, response_for)
+    current = authority()
+    planner.authority_reader = NS(current=lambda: current)
+    goal = {"x": 2.0, "y": 1.0}
+    probe = ready_probe(planner, goal)
+    claim = planner.claim_objective("navigate", goal, probe=probe)
+    current["mapping_graph_revision"] += 1
+    assert planner.execute_claimed(claim)
+    assert client.call_async.call_count == 2
+    assert bridge.follow_path.call_args.args[0] is not probe.plan
+
+
+def test_probe_is_not_carried_to_a_new_claim_generation(monkeypatch):
+    bridge, planner, client = rig(monkeypatch, response_for)
+    goal = {"x": 2.0, "y": 1.0}
+    probe = ready_probe(planner, goal)
+    old_claim = planner.claim_objective("navigate", goal, probe=probe)
+    new_claim = planner.claim_objective("navigate", goal)
+    assert not planner.execute_claimed(old_claim)
+    assert planner.execute_claimed(new_claim)
+    assert client.call_async.call_count == 2
+    assert bridge.follow_path.call_args.args[0] is not probe.plan
+
+
+def test_probe_without_map_authority_is_not_reused(monkeypatch):
+    bridge, planner, client = rig(monkeypatch, response_for)
+    planner.authority_reader = NS(current=lambda: None)
+    goal = {"x": 2.0, "y": 1.0}
+    probe = ready_probe(planner, goal)
+    claim = planner.claim_objective("navigate", goal, probe=probe)
+    assert planner.execute_claimed(claim)
+    assert client.call_async.call_count == 2
+    assert bridge.follow_path.call_args.args[0] is not probe.plan
+
+
+def test_probe_invalid_at_claim_is_discarded_even_if_identity_returns(monkeypatch):
+    bridge, planner, client = rig(monkeypatch, response_for)
+    current = authority()
+    planner.authority_reader = NS(current=lambda: current)
+    goal = {"x": 2.0, "y": 1.0}
+    probe = ready_probe(planner, goal)
+    current["mapping_graph_revision"] = 4
+    claim = planner.claim_objective("navigate", goal, probe=probe)
+    current["mapping_graph_revision"] = 3
+    assert planner.execute_claimed(claim)
+    assert client.call_async.call_count == 2
+    assert bridge.follow_path.call_args.args[0] is not probe.plan

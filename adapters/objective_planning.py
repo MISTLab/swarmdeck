@@ -9,11 +9,24 @@ import threading
 import time
 from types import SimpleNamespace
 
-from adapters.exploration import is_physical_no_progress_failure, planner_path
+from adapters.exploration import (
+    PlannerPath,
+    is_physical_no_progress_failure,
+    planner_path,
+)
 from autonomy.live_mapping import navigation_goal
 
 MAX_NAV_FAILURE_REASON_LENGTH = 512
 FULL_ROUTE_ENDPOINT_TOLERANCE_M = 0.001
+
+
+@dataclass(frozen=True)
+class ObjectiveRouteProbe:
+    """A validated route and the exact goal/map identity used to request it."""
+
+    goal: dict
+    identity: tuple | None
+    plan: PlannerPath
 
 
 @dataclass(frozen=True)
@@ -26,6 +39,7 @@ class ObjectivePlanClaim:
     # Explore toward a navigate goal MGG has no known route to, instead of
     # failing it (adapters.goal_exploration).
     explore_if_unknown: bool = False
+    probe: ObjectiveRouteProbe | None = None
 
 
 class MggObjectivePlanning:
@@ -259,8 +273,34 @@ class MggObjectivePlanning:
             and int(getattr(actual, "nanosec", -1)) == int(expected.nanosec)
         )
 
-    def _call_once(self, objective, goal, generation, deadline=None):
-        authority = self._authority() or {}
+    def _map_identity(self, authority):
+        if not authority:
+            return None
+        return (
+            str(authority.get("mission_id", "")),
+            str(authority.get("component_id", self.component_id)),
+            self.frame,
+            *self._snapshot(authority),
+        )
+
+    def probe_route(self, goal):
+        # Capture before the request: a correction arriving while MGG plans
+        # must not relabel an old path with the new map's identity.
+        authority = deepcopy(self._authority() or {})
+        identity = self._map_identity(authority)
+        outcome, reason, plan = self._call_once(
+            "navigate", goal, None, authority=authority
+        )
+        probe = (
+            ObjectiveRouteProbe(deepcopy(goal), identity, plan)
+            if outcome == "ready"
+            else None
+        )
+        return outcome, reason, probe
+
+    def _call_once(self, objective, goal, generation, deadline=None, *, authority=None):
+        if authority is None:
+            authority = self._authority() or {}
         request = self._request(objective, goal, authority)
         if not self._owns(generation):
             return "superseded", "", None
@@ -346,10 +386,18 @@ class MggObjectivePlanning:
     def _remaining(deadline):
         return math.inf if deadline is None else max(0.0, deadline - time.monotonic())
 
-    def claim_objective(self, objective, goal=None, explore_if_unknown=False):
+    def claim_objective(
+        self, objective, goal=None, explore_if_unknown=False, *, probe=None
+    ):
         if objective not in ("navigate", "return_home"):
             raise ValueError(f"unsupported MGG objective {objective!r}")
         copied = deepcopy(goal) if isinstance(goal, dict) else None
+        if probe is not None and (
+            objective != "navigate"
+            or probe.identity is None
+            or probe.identity != self._map_identity(self._authority())
+        ):
+            probe = None
         generation = self.bridge.cancel_goal()
         with self._lock:
             self._objective_kind = objective
@@ -366,6 +414,7 @@ class MggObjectivePlanning:
             copied,
             generation,
             explore_if_unknown=bool(explore_if_unknown) and objective == "navigate",
+            probe=probe,
         )
 
     def execute_claimed(self, claim):
@@ -386,9 +435,17 @@ class MggObjectivePlanning:
         for attempt in range(self.authority_replan_max_attempts + 1):
             if not self._owns(claim.generation):
                 return False
-            outcome, reason, plan = self._call_until_ready(
-                claim.objective, goal, claim.generation, deadline
-            )
+            probe = claim.probe if attempt == 0 else None
+            if (
+                probe is not None
+                and probe.goal == goal
+                and probe.identity == self._map_identity(authority)
+            ):
+                outcome, reason, plan = "ready", "", probe.plan
+            else:
+                outcome, reason, plan = self._call_until_ready(
+                    claim.objective, goal, claim.generation, deadline
+                )
             if outcome == "stale":
                 authority = self._authority() or {}
                 if claim.objective == "return_home":

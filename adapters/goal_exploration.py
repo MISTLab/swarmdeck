@@ -6,8 +6,10 @@ is no mapped ground under it) is handed here instead of failing. This sets
 the goal as MGG's exploration target, which biases exploration toward it
 softly, and runs ordinary exploration. Every few seconds it asks MGG, without
 driving, whether a route exists yet; once one does, exploration stops and the
-goal is navigated to like any other. Exploration running out first fails the
-goal with that reason; any operator command ends it quietly.
+goal is navigated to like any other. The probe route is reused only for that
+handoff while its goal and map identity still match; otherwise it is replanned.
+Exploration running out first fails the goal with that reason; any operator
+command ends it quietly.
 """
 
 from __future__ import annotations
@@ -55,6 +57,7 @@ class GoalExploration:
         self._next_probe = 0.0
         self._probe = None
         self._route_ready_run = None
+        self._route_probe = None
         self.timer = bridge.node.create_timer(0.5, self.tick)
 
     @property
@@ -78,6 +81,7 @@ class GoalExploration:
             self.goal = deepcopy(goal)
             self._next_probe = time.monotonic() + self.probe_period_s
             self._route_ready_run = None
+            self._route_probe = None
         self._send_target(goal)
         self.exploration.start()
         if not self.exploration.active:
@@ -129,20 +133,22 @@ class GoalExploration:
 
     def _probe_route(self, run, goal):
         # Not tied to a goal generation: exploration's own paths advance it.
-        outcome, _reason, _plan = self.planner._call_once("navigate", goal, None)
+        outcome, _reason, probe = self.planner.probe_route(goal)
         with self._lock:
             if outcome == "ready" and self.active and self._run == run:
                 self._route_ready_run = run
+                self._route_probe = probe
 
     def _navigate(self, run, requested):
-        with self._lock:
-            if not self.active or self._run != run:
-                return
-        self._end(run)
-        self.exploration.stop()
-        self._log("a route to the goal is known now; navigating to it")
         with getattr(self.bridge, "_goal_lock", nullcontext()):
-            claim = self.planner.claim_objective("navigate", requested)
+            with self._lock:
+                if not self.active or self._run != run:
+                    return
+                probe = self._route_probe
+                self._end(run)
+                self.exploration.stop()
+                self._log("a route to the goal is known now; navigating to it")
+                claim = self.planner.claim_objective("navigate", requested, probe=probe)
         threading.Thread(
             target=self.planner.execute_claimed, args=(claim,), daemon=True
         ).start()
@@ -155,6 +161,7 @@ class GoalExploration:
             self.goal = None
             self.requested_goal = None
             self._route_ready_run = None
+            self._route_probe = None
         self._send_target(None)
 
     def _send_target(self, goal):
