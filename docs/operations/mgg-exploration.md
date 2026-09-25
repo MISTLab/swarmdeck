@@ -36,7 +36,9 @@ see "Route-end clearance" below; routes cannot cross ground sloping sideways pas
 to turn in place; the ground under the whole footprint must not tilt or step too far,
 exploration gain counts only space visible past walls, a boxed-in robot drives
 straight out, paths prefer clearance from walls and a ground robot never drives or
-turns onto unobserved ground, see "Slopes and turns" below; the SwarmDeck image builds it with
+turns onto unobserved ground, see "Slopes and turns" below; the global graph is
+rebuilt from the robot's own trajectory when it cannot reach the robot, see
+"Roadmap rebuild" below; the SwarmDeck image builds it with
 `-DMGG_WITH_OCTOMAP=OFF`, so OctoMap is neither built nor installed), selected by `MGG_REV` in
 `deploy/docker/Dockerfile.mgg`, `Dockerfile.sim` and `Dockerfile.robot-ros2`. Planner
 changes are made in that repository and the pin is advanced.
@@ -368,6 +370,38 @@ the robot's position in `SWARMDECK_PEER_NAMES` (the merge drops a roadmap with
 its own id) and accepts only `cslam`. Each robot's `/mgg/graphs` and the peers'
 `map_authority` stay on that robot's own DDS domain until the peer bridge
 relays them, so hardware robots do not share roadmaps yet.
+
+### Roadmap rebuild
+
+MGG rebuilds its global graph from the robot's own trajectory. It reads the
+keyframes from `graph_solution.json` in the robot's peer root. The C-SLAM bridge
+already writes that file, so SwarmDeck needs no change.
+
+- **When:** on start, when the graph holds only its seed, or when neither the
+  robot's pose nor a new exploration path can reach the graph. A graph that still
+  reaches the robot is kept.
+- **Home:** vertex 0 is the home keyframe.
+- **Edges:** the robot drove the trajectory, so a driven edge treats unobserved
+  space as passable. Every other check is kept: ground, slope, cross slope,
+  footprint plane, observed ground ahead and known obstacles in the robot's box.
+- **Tipped keyframes:** a keyframe where the robot tipped past its
+  `max_inclination` is left out.
+- **Frontiers:** the old graph's frontiers are carried over. Merged neighbour
+  roadmaps come back with their next broadcast.
+- **Rate limit:** each trigger rebuilds at most once per 10 s
+  (`roadmap_rebuild.min_interval_s`), and not again on the same trajectory and
+  map.
+
+Each rebuild logs one line, `global graph rebuilt from N keyframes (...)`.
+Every objective answer is now logged with the objective, the robot and the goal,
+for example `objective RETURN_HOME route (robot at 4.50, 0.00; goal 0.00, 0.00,
+0.07): ...`. The old `objective route:` and `objective refused:` lines are gone.
+
+Known limitations:
+
+- A mapped peer robot on the track can split the chain. Home is then out of reach.
+- Spot's planning box does not fit under low overhangs that Spot walked under.
+  The chain breaks there.
 
 ### Route-end clearance
 
