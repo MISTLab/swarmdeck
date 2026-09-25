@@ -403,6 +403,10 @@ Known limitations:
 - Spot's planning box does not fit under low overhangs that Spot walked under.
   The chain breaks there.
 
+MGG forgets a goal-exploration target when it restarts. While SwarmDeck explores
+toward a goal, it sends the target again when MGG's `set_exploration_target`
+service comes back.
+
 ### Route-end clearance
 
 An exploration or global route ends where the robot can turn: MGG checks a

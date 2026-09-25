@@ -268,6 +268,35 @@ def test_operator_command_ends_it_quietly(monkeypatch):
     planner.claim_objective.assert_not_called()
 
 
+def test_the_target_is_sent_again_when_the_planner_service_comes_back(monkeypatch):
+    explorer, _planner, exploration, targets = rig(monkeypatch, "failed")
+    explorer.begin({"x": 40.0, "y": 3.0}, {"x": 38.0, "y": 2.0})
+    explorer._next_probe = float("inf")
+    explorer.tick()
+    assert targets == [(True, 38.0, 2.0)]
+    # MGG restarts: its service goes away, then comes back without the target.
+    explorer.client.service_is_ready.return_value = False
+    explorer.tick()
+    explorer.tick()
+    assert targets == [(True, 38.0, 2.0)]
+    explorer.client.service_is_ready.return_value = True
+    explorer.tick()
+    assert targets == [(True, 38.0, 2.0), (True, 38.0, 2.0)]
+    explorer.tick()
+    assert len(targets) == 2 and exploration.active
+
+
+def test_a_service_coming_back_after_the_goal_ended_sends_nothing(monkeypatch):
+    explorer, _planner, _exploration, targets = rig(monkeypatch, "failed")
+    explorer.begin({"x": 40.0, "y": 3.0}, {"x": 38.0, "y": 2.0})
+    explorer.cancel()
+    explorer.client.service_is_ready.return_value = False
+    explorer.tick()
+    explorer.client.service_is_ready.return_value = True
+    explorer.tick()
+    assert targets == [(True, 38.0, 2.0), (False, 0.0, 0.0)]
+
+
 def test_no_handoff_when_exploration_cannot_start(monkeypatch):
     explorer, _planner, exploration, targets = rig(monkeypatch)
     exploration.start = lambda: None
