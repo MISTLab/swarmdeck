@@ -37,7 +37,7 @@ class ObjectivePlanClaim:
     objective: str
     goal: dict | None
     generation: int
-    # Explore toward a navigate goal MGG has no known route to, instead of
+    # Explore toward a navigate goal MGG cannot route to yet, instead of
     # failing it (adapters.goal_exploration).
     explore_if_unknown: bool = False
     probe: ObjectiveRouteProbe | None = None
@@ -639,7 +639,7 @@ class MggObjectivePlanning:
             decorated["nav_status"] = "active"
             if goal is not None:
                 decorated["goal"] = goal
-        # While exploring toward a waypoint with no known route yet, keep
+        # While exploring toward a waypoint the planner cannot route to yet, keep
         # showing that waypoint as the robot's goal.
         exploring_to = getattr(
             getattr(self.bridge, "goal_exploration", None), "display_goal", None
@@ -657,14 +657,14 @@ class MggObjectivePlanning:
         return decorated
 
     def _explore_instead(self, claim, goal, reason):
-        """Hand a navigate goal with no known route to goal exploration."""
-        from adapters.goal_exploration import is_no_known_route
+        """Hand a navigate goal refused for an explorable reason to exploration."""
+        from adapters.goal_exploration import is_explorable_refusal
 
         explorer = getattr(self.bridge, "goal_exploration", None)
         if (
             not claim.explore_if_unknown
             or explorer is None
-            or not is_no_known_route(reason)
+            or not is_explorable_refusal(reason)
             or not self._owns(claim.generation)
         ):
             return False

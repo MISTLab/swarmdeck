@@ -1,4 +1,4 @@
-"""Exploring toward a goal with no known route, without ROS."""
+"""Exploring toward a goal the planner cannot route to yet, without ROS."""
 
 import sys
 import threading
@@ -12,7 +12,7 @@ from adapters.test.test_objective_planning import (
     response_for,
     rig as planning_rig,
 )
-from adapters.goal_exploration import GoalExploration, is_no_known_route
+from adapters.goal_exploration import GoalExploration, is_explorable_refusal
 
 
 class TargetRequest:
@@ -72,12 +72,25 @@ def settle(explorer):
         probe.join(2.0)
 
 
-def test_only_map_coverage_refusals_count_as_no_known_route():
-    assert is_no_known_route("goal cannot be linked to the global graph; ...")
-    assert is_no_known_route("no mapped ground under the goal")
-    assert is_no_known_route("no route over the global graph reaches the goal")
-    assert not is_no_known_route("odometry is stale")
-    assert not is_no_known_route(None)
+def test_only_refusals_exploring_can_fix_are_explorable():
+    assert is_explorable_refusal("goal cannot be linked to the global graph; ...")
+    assert is_explorable_refusal("no mapped ground under the goal")
+    assert is_explorable_refusal("no route over the global graph reaches the goal")
+    assert not is_explorable_refusal("odometry is stale")
+    assert not is_explorable_refusal("map unavailable")
+    assert not is_explorable_refusal(None)
+
+
+def test_an_unlinkable_current_pose_is_explorable():
+    assert is_explorable_refusal("current pose cannot be linked to the global graph")
+
+
+def test_an_empty_global_graph_is_explorable():
+    assert is_explorable_refusal("the global graph is empty")
+
+
+def test_a_local_lattice_without_admissible_cells_is_explorable():
+    assert is_explorable_refusal("the local lattice holds no admissible cell")
 
 
 def test_explores_toward_the_goal_then_navigates_once_a_route_exists(monkeypatch):
@@ -108,7 +121,7 @@ def test_exploration_running_out_fails_the_goal_with_that_reason(monkeypatch):
     exploration.reason = "no frontier left"
     explorer.tick()
     message, generation = planner._fail_if_current.call_args.args
-    assert "no known route to the goal" in message
+    assert "the planner could not route to the goal" in message
     assert "complete: no frontier left" in message
     assert generation == 9
     assert targets[-1][0] is False and not explorer.active

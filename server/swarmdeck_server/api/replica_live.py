@@ -36,7 +36,7 @@ class LiveGoal(BaseModel):
     component_id: str
     solution_order: tuple[int, int]
     goal: ComponentGoal
-    # Explore toward the goal while it has no known route, instead of failing.
+    # Explore toward the goal while it cannot be routed to, instead of failing.
     explore_if_unknown: bool = False
 
     @field_validator("solution_order", mode="before")

@@ -10,7 +10,7 @@ async def send_objective(
     if goal is not None:
         command["goal"] = goal
     if explore_if_unknown:
-        # Explore toward a goal with no known route instead of failing it.
+        # Explore toward a goal the planner cannot route to yet instead of failing it.
         command["explore_if_unknown"] = True
     if await registry.send(robot_id, command):
         robot = registry.robots[robot_id]

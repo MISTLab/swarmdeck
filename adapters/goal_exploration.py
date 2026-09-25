@@ -1,8 +1,9 @@
-"""Explore toward a waypoint that has no known route yet, then go there.
+"""Explore toward a waypoint the planner cannot route to yet, then go there.
 
-A navigate objective sent with ``explore_if_unknown`` that MGG refuses for
-lack of a known route (the goal is not linked to the explored map, or there
-is no mapped ground under it) is handed here instead of failing. This sets
+A navigate objective sent with ``explore_if_unknown`` that MGG refuses for a
+reason exploring can fix is handed here instead of failing: the goal is not
+linked to the explored map or has no mapped ground under it, the graph is
+still empty, or the robot's own pose cannot be linked to it yet. This sets
 the goal as MGG's exploration target, which biases exploration toward it
 softly, and runs ordinary exploration. Every few seconds it asks MGG, without
 driving, whether a route exists yet; once one does, exploration stops and the
@@ -19,18 +20,22 @@ from copy import deepcopy
 import threading
 import time
 
-# MGG refusals that mean "the explored map does not reach the goal yet", as
-# opposed to a planner, map or robot problem that exploring would not fix.
-NO_KNOWN_ROUTE_PHRASES = (
+# MGG refusals that mean "the planner cannot route the robot there yet, and
+# exploring may fix it", as opposed to a planner, map or robot fault (stale
+# odometry, an unavailable map) that exploring would not fix.
+EXPLORABLE_REFUSAL_PHRASES = (
     "goal cannot be linked",
     "no mapped ground under the goal",
     "no route over the global graph reaches the goal",
+    "current pose cannot be linked",
+    "the global graph is empty",
+    "the local lattice holds no admissible cell",
 )
 
 
-def is_no_known_route(reason) -> bool:
+def is_explorable_refusal(reason) -> bool:
     text = str(reason or "").lower()
-    return any(phrase in text for phrase in NO_KNOWN_ROUTE_PHRASES)
+    return any(phrase in text for phrase in EXPLORABLE_REFUSAL_PHRASES)
 
 
 class GoalExploration:
@@ -64,7 +69,7 @@ class GoalExploration:
             return deepcopy(self.requested_goal) if self.active else None
 
     def begin(self, requested_goal, goal) -> bool:
-        """Take over a navigate objective refused for lack of a known route.
+        """Take over a navigate objective MGG refused for an explorable reason.
 
         `goal` is in the planning frame. Returns False, leaving the objective
         to fail as usual, when exploration cannot start.
@@ -83,7 +88,7 @@ class GoalExploration:
         if not self.exploration.active:
             self._end(run)
             return False
-        self._log("no known route to the goal yet; exploring toward it")
+        self._log("the planner cannot route to the goal yet; exploring toward it")
         return True
 
     def cancel(self):
@@ -108,8 +113,8 @@ class GoalExploration:
             if ended and status in ("complete", "locally_exhausted", "blocked"):
                 detail = f": {why}" if why else ""
                 self.planner._fail_if_current(
-                    "no known route to the goal, and exploring toward it "
-                    f"ended ({status}{detail})",
+                    "the planner could not route to the goal, and exploring "
+                    f"toward it ended ({status}{detail})",
                     self.bridge._goal_generation,
                 )
             return

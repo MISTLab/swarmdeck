@@ -791,7 +791,7 @@ class AdapterTelemetryMixin:
             "exploration_reason": getattr(
                 getattr(self, "exploration", None), "reason", None
             ),
-            # The waypoint being explored toward, while it has no known route.
+            # The waypoint being explored toward, while the planner cannot route to it.
             "exploration_goal": getattr(
                 getattr(self, "goal_exploration", None), "display_goal", None
             ),

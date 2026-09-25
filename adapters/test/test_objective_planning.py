@@ -335,6 +335,34 @@ def test_goal_without_a_known_route_is_explored_toward_when_asked(monkeypatch):
     assert planner._nav_failure_reason is None
 
 
+UNLINKED_POSE = "current pose cannot be linked to the global graph"
+
+
+@pytest.mark.parametrize("explore", [True, False])
+def test_unlinked_pose_is_explored_from_only_when_asked(monkeypatch, explore):
+    bridge, planner, _client = rig(
+        monkeypatch,
+        lambda request: response_for(
+            request, status=Response.UNREACHABLE, reason=UNLINKED_POSE
+        ),
+    )
+    bridge.goal_exploration = Mock()
+    bridge.goal_exploration.begin.return_value = True
+    claim = planner.claim_objective(
+        "navigate", {"x": 40.0, "y": 3.0}, explore_if_unknown=explore
+    )
+    assert planner.execute_claimed(claim) is False
+    if explore:
+        requested, _in_frame = bridge.goal_exploration.begin.call_args.args
+        assert requested == {"x": 40.0, "y": 3.0}
+        assert bridge.nav_status != "failed"
+        assert planner._nav_failure_reason is None
+    else:
+        bridge.goal_exploration.begin.assert_not_called()
+        assert bridge.nav_status == "failed"
+        assert planner._nav_failure_reason == UNLINKED_POSE
+
+
 @pytest.mark.parametrize(
     "explore, reason",
     [(False, NO_ROUTE), (True, "odometry is stale")],

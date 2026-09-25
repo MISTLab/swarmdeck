@@ -60,7 +60,7 @@ class Robot:
     )
     exploration_status: str = "idle"
     exploration_reason: str | None = None
-    # The waypoint the robot is exploring toward, while it has no known route.
+    # The waypoint the robot is exploring toward, while it cannot be routed to.
     exploration_goal: dict | None = None
     fleet_exploration_status: str = "unknown"
     exploration_coordination: dict | None = None
