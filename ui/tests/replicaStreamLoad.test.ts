@@ -26,11 +26,11 @@ test('pose and placement deltas touch only changed rows and worker messages; fra
  messages.length=0;terrain.points.uploadedTexels=0;delta.transforms='';delta.placements=[structuredClone(page.placements[0])];delta.placements[0].T_world_component[0][3]=20;delta.cursor='placement';load.apply(parseReplicaStreamPage(delta));assert.equal(terrain.points.uploadedTexels,3);assert.deepEqual(messages.map(m=>m.op),['placement']);
  delta.header.frame_revision='new-frame';delta.cursor='frame';delta.reset=true;load.apply(parseReplicaStreamPage(delta));load.apply(parseReplicaStreamPage(delta));assert.equal(resets,2);load.dispose();terrain.dispose();
 });
-test('tile replies queued before a selection or quality reset are dropped',()=>{
+test('quality updates preserve queued tiles while selection resets drop them',()=>{
  const terrain=new VoxelTerrain();const load=new ReplicaStreamLoad({terrain,worker:{postMessage(){}},fetch:(async()=>new Promise(()=>{})) as typeof fetch,onUpdate(){},requestRender(){}});
  load.start(selection);const previous=load.generation;
  const tile={key:'0,0',voxels:{centers:new Float32Array([1,1,1]),colors:new Float32Array([1,0,0]),owners:['r']},mesh:{positions:new Float32Array(),normals:new Float32Array(),colors:new Float32Array(),owners:[]},ground:[],heights:[]};
- load.setQuality('high');load.receive({generation:previous,tiles:[tile],removedTiles:[],voxelSize:0.2});assert.equal(terrain.voxelCount,0);
+ load.setQuality('high');load.receive({generation:previous,tiles:[tile],removedTiles:[],voxelSize:0.2});assert.equal(terrain.voxelCount,1);
  load.receive({generation:load.generation,tiles:[tile],removedTiles:[],voxelSize:0.2});assert.equal(terrain.voxelCount,1);
  load.start({...selection,componentId:'other'});load.receive({generation:previous,tiles:[tile],removedTiles:[],voxelSize:0.2});assert.equal(terrain.voxelCount,0);load.dispose();terrain.dispose();
 });
@@ -118,7 +118,7 @@ test('owner removal preserves an in-flight tile tombstone from the same stream',
   assert.ok(messages.some(m=>m.op==='removeSlot'&&m.generation===generation));
  } finally {load.dispose();terrain.dispose();}
 });
-test('quality changes retain metadata and cursor and reissue only cached chunks',async t=>{
+test('quality changes retain metadata, cursor and already full-detail chunks, including while paused',async t=>{
  t.mock.timers.enable({apis:['setTimeout','Date']});const terrain=new VoxelTerrain(),requests:{cursor:string|null;etag:string|null}[]=[],caches:RequestCache[]=[],messages:any[]=[];
  const load=new ReplicaStreamLoad({terrain,worker:{postMessage(m){messages.push(m);}},fetch:(async(url,options)=>{
   if(String(url).includes('/stream/')){requests.push({cursor:new URL(String(url),'http://test').searchParams.get('cursor'),etag:new Headers(options?.headers).get('If-None-Match')});return requests.length===1?Response.json({...page,complete:true}):new Response(null,{status:304});}
@@ -128,10 +128,10 @@ test('quality changes retain metadata and cursor and reissue only cached chunks'
   load.start(selection);await settle();const header=load.model.header,slots=[...load.model.slots.values()],cursor=load.client.cursor,generation=load.generation;
   assert.equal(terrain.pointCount,8);load.setQuality('high');
   assert.equal(load.model.header,header);assert.deepEqual([...load.model.slots.values()],slots);assert.equal(load.model.cursor,cursor);assert.equal(load.client.cursor,cursor);
-  await settle();assert.equal(requests.length,1);assert.equal(terrain.pointCount,8);assert.equal(load.generation,generation+1);
-  assert.deepEqual(caches,['force-cache','force-cache','force-cache','force-cache']);assert.equal(messages.filter(m=>m.op==='reset').at(-1).quality,'high');
+  await settle();assert.equal(requests.length,1);assert.equal(terrain.pointCount,8);assert.equal(load.generation,generation);
+  assert.deepEqual(caches,['force-cache','force-cache']);assert.equal(messages.filter(m=>m.op==='quality').at(-1).quality,'high');
   t.mock.timers.tick(2000);await settle();assert.deepEqual(requests[1],{cursor,etag:`"${cursor}"`});
   load.stop();const reads=caches.length,polls=requests.length;load.setQuality('low');await settle();assert.equal(caches.length,reads);assert.equal(requests.length,polls);assert.equal(load.client.cursor,cursor);
-  load.start(selection);await settle();assert.equal(terrain.pointCount,8);assert.equal(caches.length,reads+2);assert.deepEqual(requests.at(-1),{cursor,etag:`"${cursor}"`});
+  load.start(selection);await settle();assert.equal(terrain.pointCount,8);assert.equal(caches.length,reads);assert.deepEqual(requests.at(-1),{cursor,etag:`"${cursor}"`});
  } finally {load.dispose();terrain.dispose();}
 });

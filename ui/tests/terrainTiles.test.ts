@@ -37,3 +37,27 @@ test('a later distant chunk rechecks accumulated rotational drift at its enlarge
  const t=setup();add(t,'near',[1,0,0]);t.flush();const m=I.slice(),angle=0.02;m[0]=Math.cos(angle);m[1]=-Math.sin(angle);m[4]=Math.sin(angle);m[5]=Math.cos(angle);t.message({op:'slot',slot:0,placement:0,Tcs:m});assert.equal(t.flush().tiles.length,0);
  add(t,'far',[100,0,0]);assert.deepEqual(t.slots.get(0)!.built,m);
 });
+test('quality rebuilds retained raw chunks without losing detail to earlier centroid reduction',()=>{
+ const t=new TerrainTiles('low'),pose=I.slice();pose[3]=0.1;pose[7]=0.02;
+ t.message({op:'placement',index:0,world:I});t.message({op:'slot',slot:0,placement:0,Tcs:pose});
+ const local=new Float32Array([0.01,2.01,0,0.09,2.01,0,0.01,2.09,0,0.09,2.09,0]),rgba=new Uint8Array([255,0,0,255,0,255,0,255,0,0,255,255,255,255,255,255]);
+ t.message({op:'addChunk',slot:0,sha256:'a',owner:'r',local,rgba});
+ assert.equal(t.flush().tiles[0].voxels.centers.length,3);const held=t.slots.get(0);
+ t.message({op:'quality',quality:'high'});const high=t.flush();
+ assert.equal(high.voxelSize,0.15);assert.equal(high.tiles[0].voxels.centers.length,12);assert.equal(high.tiles[0].mesh.positions.length,18);assert.equal(t.slots.get(0),held);
+ assert.equal(t.retainedChunkBytes,64);
+ t.message({op:'quality',quality:'low'});assert.equal(t.flush().tiles[0].voxels.centers.length,3);
+ t.message({op:'quality',quality:'high'});const rebuilt=t.flush();assert.deepEqual(rebuilt.tiles[0].voxels,high.tiles[0].voxels);assert.deepEqual(rebuilt.tiles[0].mesh,high.tiles[0].mesh);
+ t.message({op:'removeChunk',slot:0,sha256:'a'});assert.equal(t.retainedChunkBytes,0);const removed=t.flush();assert.ok(removed.removedTiles.includes('0,0'));assert.equal(removed.tiles.length,0);
+});
+test('the raw chunk guard bounds retained bytes and reports every evicted chunk',()=>{
+ const t=new TerrainTiles('balanced',1000,32);
+ t.message({op:'placement',index:0,world:I});t.message({op:'slot',slot:0,placement:0,Tcs:I});
+ for(const [sha,x] of [['a',1],['b',17],['c',33]] as const)t.message({op:'addChunk',slot:0,sha256:sha,owner:'r',local:new Float32Array([x,2,0]),rgba:new Uint8Array([1,2,3,255])});
+ assert.equal(t.retainedChunkBytes,32);assert.equal(t.slots.get(0)!.chunks.has('a'),false);
+ assert.deepEqual(t.flush().evictedChunks,[{slot:0,sha256:'a'}]);assert.deepEqual(t.flush().evictedChunks,[]);
+ t.message({op:'removeChunk',slot:0,sha256:'b'});assert.equal(t.retainedChunkBytes,16);
+ add(t,'too-big',[1,2,0,2,2,0,3,2,0]);assert.equal(t.retainedChunkBytes,16);assert.deepEqual(t.flush().evictedChunks,[{slot:0,sha256:'too-big'}]);
+ t.message({op:'quality',quality:'high'});assert.equal(t.flush().tiles.find(t=>t.key==='2,0')!.voxels.centers.length,3);
+ t.message({op:'reset',quality:'low'});assert.equal(t.retainedChunkBytes,0);
+});
