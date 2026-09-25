@@ -953,3 +953,16 @@ def test_sim_controller_failure_at_terminal_tilt_blocks_without_replan(
     assert explorer.active is replan
     assert explorer.status == ("waiting" if replan else "blocked")
     assert explorer.replan_client.call_async.call_count == int(replan)
+
+
+@pytest.mark.parametrize("key", ["tilt_limit_deg", "tilt_terminal_deg"])
+def test_sim_bad_threshold_error_explains_zero_scope(sim_module, key):
+    from unittest.mock import MagicMock
+
+    with pytest.raises(ValueError) as error:
+        sim_module.build_bridges(
+            MagicMock(), "http://backend", "robot_", ["bunker"], {key: -1}, {}
+        )
+    message = str(error.value)
+    assert "0 disables this threshold" in message
+    assert "tilt_limit_deg=0 disables the whole guard" in message

@@ -1216,7 +1216,7 @@ def _checked_tilt_limit(value, where: str) -> float:
     if isinstance(value, bool) or not (math.isfinite(limit) and 0.0 <= limit <= 90.0):
         raise ValueError(
             f"{where}: {value!r} is not a tilt limit; use degrees in [0, 90] "
-            "(0 disables the tilt guard)"
+            "(0 disables this threshold; tilt_limit_deg=0 disables the whole guard)"
         )
     return limit
 

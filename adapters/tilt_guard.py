@@ -41,7 +41,7 @@ DEFAULT_TERMINAL_DEG = 30.0
 DEFAULT_RISE_DEG = 10.0
 DEFAULT_RISE_WINDOW_S = 3.0
 DEFAULT_RISE_MIN_PROGRESS_M = 0.1
-# Recovery classification also accepts the recoverable limit form.
+# Rising form only; exploration.py also recognizes the recoverable limit form.
 RISING_REASON_PATTERN = r"\btilt rising\b[^;]*\bwithout progress\b"
 REASON_LIMIT = 160
 
