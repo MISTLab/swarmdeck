@@ -326,11 +326,19 @@ async def _tx_camera(bridge: Any, send: Callable, cfg: dict[str, Any]) -> None:
         bridge, "process_camera", None
     )
     last_detect = 0.0
+    failures = _FailureLog(bridge, "detection")
     while True:
         now = time.monotonic()
         if detect is not None and now - last_detect > float(rates["camera_period_s"]):
-            await loop.run_in_executor(None, detect)
-            detections = _call(bridge, "take_detections")
+            # A failing detection or depth projection skips this frame; it
+            # does not end the session.
+            try:
+                await loop.run_in_executor(None, detect)
+                detections = _call(bridge, "take_detections")
+                failures.clear()
+            except Exception as exc:
+                failures.note(exc)
+                detections = None
             if detections is not None:
                 await send(
                     detections_message(bridge.id, bridge.t0, detections, now=now)
@@ -339,8 +347,46 @@ async def _tx_camera(bridge: Any, send: Callable, cfg: dict[str, Any]) -> None:
         await asyncio.sleep(tick)
 
 
-# A state tick failing the same way again is logged at most this often.
+# A state tick or detection failing the same way again is logged at most
+# this often.
 TICK_ERROR_LOG_PERIOD_S = 60.0
+
+
+class _FailureLog:
+    """Rate-limits one session loop's failure warnings by exception type.
+
+    The message may vary from call to call, so the first failure of each type
+    is logged with its traceback and repeats at most once per
+    TICK_ERROR_LOG_PERIOD_S without it. `clear()` after a success makes the
+    next failure a new one.
+    """
+
+    def __init__(self, bridge: Any, what: str) -> None:
+        self._bridge = bridge
+        self._what = what
+        self._logged_at: dict[type, float] = {}
+
+    def clear(self) -> None:
+        self._logged_at.clear()
+
+    def note(self, exc: Exception) -> None:
+        now = time.monotonic()
+        last = self._logged_at.get(type(exc))
+        if last is None:
+            self._logged_at[type(exc)] = now
+            _emit(
+                self._bridge,
+                "warn",
+                f"[{self._bridge.id}] {self._what} failed: {exc}\n"
+                f"{traceback.format_exc().rstrip()}",
+            )
+        elif now - last >= TICK_ERROR_LOG_PERIOD_S:
+            self._logged_at[type(exc)] = now
+            _emit(
+                self._bridge,
+                "warn",
+                f"[{self._bridge.id}] {self._what} still failing: {exc}",
+            )
 
 
 async def _tick_session_state(bridge: Any, cfg: dict[str, Any]) -> None:
@@ -358,26 +404,14 @@ async def _tick_session_state(bridge: Any, cfg: dict[str, Any]) -> None:
     if not callable(tick):
         return
     period = 1.0 / float(cfg["rates"]["state_hz"])
-    logged_at: dict[type, float] = {}
+    failures = _FailureLog(bridge, "state tick")
     while True:
         try:
             tick()
             # A recovered tick that fails again is a new failure: log it fully.
-            logged_at.clear()
+            failures.clear()
         except Exception as exc:
-            now = time.monotonic()
-            last = logged_at.get(type(exc))
-            if last is None:
-                logged_at[type(exc)] = now
-                _emit(
-                    bridge,
-                    "warn",
-                    f"[{bridge.id}] state tick failed: {exc}\n"
-                    f"{traceback.format_exc().rstrip()}",
-                )
-            elif now - last >= TICK_ERROR_LOG_PERIOD_S:
-                logged_at[type(exc)] = now
-                _emit(bridge, "warn", f"[{bridge.id}] state tick still failing: {exc}")
+            failures.note(exc)
         await asyncio.sleep(period)
 
 

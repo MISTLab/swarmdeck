@@ -415,3 +415,92 @@ def test_a_tick_error_after_a_recovery_is_logged_again_with_its_traceback():
         "[r0] state tick failed: pose unavailable 3",
     ]
     assert all("Traceback" in w for w in tick_warnings)
+
+
+class _OpenSocket:
+    """A websocket that stays connected and records what is sent."""
+
+    def __init__(self):
+        self.sent = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_exc):
+        return False
+
+    async def send(self, raw):
+        self.sent.append(json.loads(raw))
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        await asyncio.Event().wait()
+
+
+def test_a_detection_failure_does_not_disconnect_the_session():
+    """A detection whose depth projection raises (as the ROS 2 bridge did
+    reading a camera_depth_cloud it never set) skips that frame; the session
+    stays connected and later frames still send detections."""
+    from adapters.session import run_adapter_session
+
+    detections = []
+    warnings = []
+    opens = []
+
+    def run_detection():
+        detections.append(len(detections))
+        if len(detections) <= 3:
+            raise AttributeError("no attribute '_camera_depth_cloud'")
+
+    bridge = SimpleNamespace(
+        id="r0",
+        t0=0.0,
+        navigation_frame="map",
+        cfg={
+            "ping_interval_s": 2.0,
+            "ping_timeout_s": 4.0,
+            "rates": {"state_hz": 100.0, "camera_period_s": 0.0},
+        },
+        hello=lambda: {"type": "hello", "robot_id": "r0"},
+        capabilities=lambda: [],
+        state=lambda: {},
+        run_detection=run_detection,
+        take_detections=lambda: [] if len(detections) > 3 else None,
+        stop_teleop=lambda: None,
+        node=SimpleNamespace(
+            get_logger=lambda: SimpleNamespace(
+                warn=warnings.append, info=lambda _msg: None
+            )
+        ),
+    )
+
+    def connect(*_a, **_k):
+        socket = _OpenSocket()
+        opens.append(socket)
+        return socket
+
+    async def scenario():
+        task = asyncio.ensure_future(
+            run_adapter_session(bridge, "ws://test", connect=connect)
+        )
+        await asyncio.sleep(0.2)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    asyncio.run(scenario())
+
+    assert len(opens) == 1
+    assert not [w for w in warnings if "disconnected" in w]
+    assert len(detections) > 4
+    failures = [w for w in warnings if "detection" in w]
+    assert len(failures) == 1
+    assert failures[0].startswith(
+        "[r0] detection failed: no attribute '_camera_depth_cloud'\n"
+    )
+    assert "AttributeError" in failures[0]
+    assert any(m.get("type") == "detections" for m in opens[0].sent)

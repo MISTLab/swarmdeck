@@ -1645,6 +1645,33 @@ def test_hardware_camera_click_without_a_pose_height_leaves_height_out(mod):
     assert reason is None and set(point) == {"x", "y"}
 
 
+def test_hardware_bridge_with_only_camera_depth_projects_no_point_without_a_cloud(
+    mod,
+):
+    """bunker.yaml configures camera_depth but not camera_depth_points, so no
+    cloud callback ever runs. A detection whose depth image yields no point
+    must fall through to "no cloud" rather than raise AttributeError, which
+    tore down the adapter session every few seconds on botman."""
+    bunker = yaml.safe_load(
+        (REPO / "adapters/adapter_ros2/config/bunker.yaml").read_text()
+    )
+    topics = {
+        name: bunker["topics"].get(name, "")
+        for name in ("camera_compressed", "camera_depth", "camera_info")
+    }
+    assert topics["camera_depth"] and not bunker["topics"].get("camera_depth_points")
+    cfg = mod.deep_merge(mod.load_config(None), {"topics": topics})
+    bridge = mod.HardwareBridge(MagicMock(), "r0", cfg, "http://backend")
+    bridge._on_camera_depth(_depth_image(mod, stamp=20.0, frame="odom"))
+    bridge._on_camera_info(
+        SimpleNamespace(k=[4.0, 0.0, 4.0, 0.0, 4.0, 4.0, 0.0, 0.0, 1.0])
+    )
+    header = SimpleNamespace(stamp=_stamp(20.0), frame_id="oak_rgb")
+
+    # Outside the frame: the depth image has no point for it.
+    assert bridge._depth_map_position([1.2, 1.2, 1.5, 1.5], header) is None
+
+
 def test_hardware_offers_camera_goals_only_when_the_planner_reads_its_frame(mod):
     topics = {"camera": "image", "camera_depth": "depth", "camera_info": "info"}
     bridge = _bridge(mod, {"topics": topics})

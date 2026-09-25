@@ -238,6 +238,7 @@ class HardwareBridge(
         self._camera_depth_image: Image | None = None
         self._camera_info: CameraInfo | None = None
         self._camera_color_info: CameraInfo | None = None
+        self._camera_depth_cloud: PointCloud2 | None = None
         perception = cfg.get("perception", {})
         self._detector = None
         self._detection_enabled = bool(perception.get("enabled", True))
