@@ -37,6 +37,91 @@
 - `cslam-downsample-buffer.patch` converts ROS float32 points to contiguous
   float64 arrays in NumPy before Open3D downsampling. Voxel centroids and
   nonfinite-point rejection are unchanged.
+- `cslam-optimizer-election.patch` (applied last) changes who optimizes.
+  Upstream `is_optimizer()` deferred to any current neighbour with a lower
+  origin id, and the optimizer only solved robots joined to it by inter-robot
+  closures. A robot in range of robot 0 but not linked to it was never
+  optimized, so its intra-robot loop closures never corrected its drift
+  (diag-home Q2: 3.8 m on robot_1, 2.3 m on robot_2).
+  - A robot now defers only to a neighbour with priority (lower origin, then
+    lower id) in its *linked set*: the current neighbours joined to it through
+    accepted inter-robot closures, directly or transitively
+    (`linked_robots()`). An unlinked robot optimizes its own graph.
+  - The optimizer requests pose graphs only from its linked neighbours. The
+    request still names every current neighbour, so each reply reports all of
+    that robot's links. A robot with no linked neighbour requests nothing.
+  - A link joins the solved set only if both robots' graphs report it. So a
+    robot that has not received the closure yet, and still optimizes alone,
+    is not also solved by another robot.
+  - `still_optimizer()` repeats the election when the graphs are in (before a
+    solve or a cached unchanged-graph result) and before a result is shared.
+    A closure that arrived since the election, in this robot's view or in a
+    collected neighbour's report, can link it to a robot with priority. The
+    round is then skipped or its result dropped, with an INFO log (`Skipping
+    pose graph optimization` or `Dropping pose graph solution`).
+  - A robot with priority includes a robot only after asking for its graph,
+    so the request is the evidence of ownership. A robot asked by a robot with
+    priority, whose reply names a link, is claimed (`yield_to()`): its current
+    round is revoked, and its solve is discarded unpublished even if the claim
+    lapses before the solve ends. It then does not optimize for two start
+    periods, renewed by each request or result from that robot, until its own
+    view of the closures catches up. An applied solution from a robot with
+    priority claims it the same way. A reply naming no link cannot join the
+    requester's set, so it does not claim the robot.
+  - Replies are correlated with the request. `RobotIds.request_id` names
+    the requester's collection round (random start, incremented each round).
+    `PoseGraph.requester_robot_id` and `PoseGraph.request_id` echo it, and
+    only a reply to this round's request is collected. Without that, an
+    older graph on the shared `/cslam/pose_graph` topic (a delayed reply to
+    an earlier round or to another robot) could complete a collection with
+    a clock from before the robot's revocation. Both owners would then
+    publish at the same clock (review r1). This changes the two messages
+    (new fields, defaults 0), so every peer must run the same image.
+  - One interleaving remains: the robot shares its result after the request
+    was sent but before it handles it. That result precedes the reply, and
+    the reply to this request carries its solution clock, so the owner's
+    result has a strictly higher clock. The peers (`applied_solution_clock_`) and the bridge
+    (`autonomy/cslam.py`, `solver_rank`) then adopt the owner's result. At most
+    one result escapes per handover, because a robot shares at most one result
+    per round.
+  - Ordering rule, shared by every consumer: a larger solution clock is
+    newer; at an equal clock the result with the election's priority is
+    newer (lowest origin id, then lowest optimizer id). It is defined once in
+    `autonomy/solution_rank.py` and used by the bridge (`autonomy/cslam.py`)
+    and the adapters' authority readers (`MappingAuthority`, peer
+    coordination, via `accepts_authority_update`). The peer applies the
+    same rule in `optimized_estimates_callback` (`applied_origin_id_`).
+    Upstream preferred the higher optimizer id, which is the old owner at a
+    handover. Equal clocks still arise under correlation when the new owner
+    never asks the old owner, because it lacks the older closure that links
+    them. The same-clock results of the old and the new owner then resolve
+    to the new owner, in either delivery order, everywhere.
+  - Authorities carry `solution_origin` (the origin robot index) next to
+    `solution_order`, which stays `[clock, optimizer]`. A producer without
+    the field ranks with origin = optimizer.
+  - Solution clocks, map epochs, the anchor prior and the attitude prior are
+    unchanged. When a link appears, the new owner's first solution orders
+    after the previous owner's, and the bridge adopts it as a merge (new
+    anchor).
+  - The native `pose_graph_election` test runs three real `DecentralizedPGO`
+    instances that exchange requests, graphs and results over ROS. It checks
+    that unlinked robots optimize alone, with robot 1's intra-robot closures
+    cutting a 2.5 m drift to 0.25 m. It checks the 1-2 pair beside an
+    unlinked robot 0, the 0-2-1 chain, a link appearing between rounds and
+    during a solve, a robot that has not yet received the closure, and a link
+    reported by only one side. It also checks the review r0 race: a closure
+    that reaches robots 0 and 2 but not robot 1 while robot 1 solves {1,2},
+    where robot 1 must publish nothing. It checks that an escaped result
+    orders before the owner's. It covers review r1: a stale reply from robot
+    1 arrives before robot 0's request is handled, and robot 0 must still
+    wait and order strictly after the escaped result, with robots 1 and 2
+    ending on robot 0's solution in either delivery order. It covers review
+    r2: robot 0 lacks the older 1-2 closure and never asks robot 1, both
+    owners publish at the same clock, and robot 2 must end on robot 0's
+    result in either delivery order, then on robot 0's {0,1,2} at a larger
+    clock once the closure arrives. Finally, it
+    checks the equal-clock tie-break in both orders. The native build needs
+    the patched `cslam_common_interfaces`, which the image provides.
 
 The bridge normalizes directly in the cloud callback and flushes captures on
 keyframe and raw-provenance events. Each DDS-delivered cloud is now considered:
@@ -85,6 +170,7 @@ docker run --rm -v "$PWD/deploy/cslam/tests:/tests:ro" \
     cmake -S /tests/native -B /tmp/native-tests
     cmake --build /tmp/native-tests -j2
     /tmp/native-tests/pose_graph_inliers
+    /tmp/native-tests/pose_graph_election
     /tmp/native-tests/pose_graph_rounds
     /tmp/native-tests/pose_graph_rounds residual
     python3 -m pytest -q -p no:cacheprovider /tests/test_*.py

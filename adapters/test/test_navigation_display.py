@@ -314,3 +314,13 @@ def test_replaced_generation_never_replays_retained_route():
     result = live_state(robot)
     assert result["planned_path"] == []
     assert result["goal"] is None
+
+
+@pytest.mark.parametrize(
+    "origin, valid", [(0, True), (3, True), (-1, False), ("0", False), (True, False)]
+)
+def test_live_mapping_validates_the_solution_origin(origin, valid):
+    robot = bridge()
+    robot._mapping_authority.current()["solution_origin"] = origin
+    live = live_state(robot)["live_mapping"]
+    assert (live is not None) == valid

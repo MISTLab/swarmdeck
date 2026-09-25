@@ -747,3 +747,46 @@ def test_configured_settle_interval_decides_when_a_claim_is_granted(
     assert coordinator.reserve(plan, 1) == "pending"
     now[0] = settle_s
     assert coordinator.reserve(plan, 1) == "granted"
+
+
+@pytest.mark.parametrize("origins", [True, False], ids=["origin", "legacy"])
+def test_equal_clock_handover_authority_follows_the_election(monkeypatch, origins):
+    """Peer coordination orders authorities with the shared C-SLAM rank:
+    robot 0's authority replaces robot 1's at the same clock, and the old
+    owner's delivered late, or a strictly older clock, cannot replace it."""
+
+    from adapters.test.test_mapping_authority import handover_authorities
+
+    monkeypatch.delenv("SWARMDECK_MISSION_ID", raising=False)
+    monkeypatch.setitem(sys.modules, "std_msgs.msg", NS(String=lambda **kw: NS(**kw)))
+    monkeypatch.setitem(
+        sys.modules,
+        "geometry_msgs.msg",
+        NS(
+            Pose=lambda: NS(position=NS(x=0, y=0, z=0), orientation=NS(w=1)),
+            PoseArray=lambda: NS(header=NS(frame_id=""), poses=[]),
+        ),
+    )
+    node = NS(
+        create_subscription=lambda *args: None,
+        create_publisher=lambda *args: NS(publish=lambda msg: None),
+    )
+    coordinator = PeerCoordinator(NS(node=node, id="r2", navigation_frame="map"), {})
+    now = [0.0]
+    coordinator.clock = lambda: now[0]
+    old_owner, new_owner, older_clock = handover_authorities(origins=origins)
+    coordinator.on_authority(NS(data=json.dumps(old_owner)))
+    assert coordinator.raw_authority == old_owner
+    now[0] = 1.0
+    coordinator.on_authority(NS(data=json.dumps(new_owner)))
+    assert coordinator.raw_authority == new_owner
+    assert coordinator.received_at == 1.0
+    now[0] = 2.0
+    for stale in (
+        old_owner,
+        {**old_owner, "map_epoch": 3, "mapping_graph_revision": 9},
+        older_clock,
+    ):
+        coordinator.on_authority(NS(data=json.dumps(stale)))
+        assert coordinator.raw_authority == new_owner
+        assert coordinator.received_at == 1.0

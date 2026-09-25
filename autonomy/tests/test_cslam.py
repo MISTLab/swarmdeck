@@ -609,3 +609,71 @@ def test_frame_history_is_bounded_and_drops_the_oldest_revisions(tmp_path):
     core.capture(6, 70, translated(6.0), [[0, 0, 0]])
     # The current revision is always remembered, whatever the bound.
     assert sorted(core.frame_history) == [7]
+
+
+def _handover_results(mission):
+    """Robot 1's old {1,2} result and robot 0's {0,1,2} at the same clock."""
+
+    old_owner = NS(
+        success=True,
+        mission_id=mission,
+        map_epoch=0,
+        robot_map_epochs=[0, 0, 0],
+        participant_robot_ids=[1, 2],
+        solution_clock=5,
+        optimizer_robot_id=1,
+        origin_robot_id=1,
+        estimates=[value(2, 0, 0.5)],
+        anchor_estimates=[value(1, 0, 0.0)],
+    )
+    new_owner = NS(
+        success=True,
+        mission_id=mission,
+        map_epoch=0,
+        robot_map_epochs=[0, 0, 0],
+        participant_robot_ids=[0, 1, 2],
+        solution_clock=5,
+        optimizer_robot_id=0,
+        origin_robot_id=0,
+        estimates=[value(2, 0, 1.5)],
+        anchor_estimates=[value(0, 0, 0.0)],
+    )
+    return old_owner, new_owner
+
+
+@pytest.mark.parametrize("new_owner_first", [False, True])
+def test_equal_clock_handover_adopts_the_optimizer_with_priority(
+    tmp_path, new_owner_first
+):
+    """Two optimizers can share one clock around a handover (C-SLAM election).
+
+    The election's priority decides the tie: lowest origin, then lowest
+    optimizer id, so robot 2 ends on robot 0's solution in either delivery
+    order and never goes back to robot 1's.
+    """
+
+    mission = str(uuid.uuid4())
+    core = CslamMapper(
+        CorrectionAwareMapper(SubmapStore(tmp_path / "maps")),
+        "r2",
+        2,
+        mission,
+        {0: "r0", 1: "r1", 2: "r2"},
+    )
+    core.capture(0, 1, IDENTITY_SE3, [[1, 0, 0]])
+    old_owner, new_owner = _handover_results(mission)
+    if new_owner_first:
+        assert core.solution(new_owner)
+        assert not core.solution(old_owner)
+    else:
+        assert core.solution(old_owner)
+        assert core.solution_order == (5, 1)
+        assert core.solution(new_owner)
+    assert core.solution_order == (5, 0)
+    assert core.solver_order == (5, 0)
+    assert core.anchor.robot_id == "r0"
+    assert core.poses[core.key(0)][0][3] == pytest.approx(1.5)
+    # The same result again, or the old owner's, is not newer.
+    assert not core.solution(new_owner)
+    assert not core.solution(old_owner)
+    assert core.solution_order == (5, 0)

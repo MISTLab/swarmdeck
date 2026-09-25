@@ -75,6 +75,16 @@ key on disk finds geometry placed with the transform the key carries. Revision
 increments alone are not frame changes (invariant 11), so routes keep executing
 across product transitions.
 
+Readers order authorities by the solution first: `solution_order` is
+`[clock, optimizer]` and names the frame. `solution_origin` (a non-negative
+robot index, absent before the first accepted solution) is the solution's
+origin robot. A larger clock is newer. At an equal clock the lower origin,
+then the lower optimizer, is newer, which is the C-SLAM election's priority
+(`autonomy/solution_rank.py`). An authority without `solution_origin` ranks
+with origin = optimizer. A strictly older clock, or an older snapshot
+`(map_epoch, mapping_graph_revision)`, is refused as a rollback
+(`adapters/mapping_authority.accepts_authority_update`).
+
 MGG is built from the `ros2` branch of
 [MGGPlanner](https://github.com/MISTLab/MGGPlanner), pinned by `MGG_REV` in
 `deploy/docker/Dockerfile.mgg` (and in `Dockerfile.sim` and

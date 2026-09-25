@@ -352,3 +352,139 @@ def test_reset_notice_cancels_only_its_robot_and_fences_delayed_authority(monkey
     assert reader.current() == fresh
     reader.receive(NS(data=json.dumps(old)))
     assert reader.current() == fresh
+
+
+def _reader(monkeypatch, robot_id):
+    published = []
+
+    def message():
+        return NS(
+            source_stamp=NS(sec=0, nanosec=0),
+            component_from_navigation=NS(
+                translation=NS(x=0, y=0, z=0), rotation=NS(x=0, y=0, z=0, w=1)
+            ),
+        )
+
+    monkeypatch.delenv("SWARMDECK_MISSION_ID", raising=False)
+    monkeypatch.setitem(sys.modules, "std_msgs.msg", NS(String=object))
+    monkeypatch.setitem(sys.modules, "mgg_msgs.msg", NS(MappingSnapshot=message))
+    monkeypatch.setitem(
+        sys.modules,
+        "rclpy.qos",
+        NS(QoSProfile=lambda **kw: kw, DurabilityPolicy=NS(TRANSIENT_LOCAL=1)),
+    )
+    node = NS(
+        create_subscription=lambda *args: None,
+        create_publisher=lambda *args: NS(publish=published.append),
+    )
+    reader = MappingAuthority(NS(node=node, id=robot_id, navigation_frame="map"))
+    reader.clock = lambda: 10.0
+    return reader, published
+
+
+def handover_authorities(robot_id="r2", origins=True):
+    """Robot 1 owned {1,2}; robot 0 took the set over at the same clock.
+
+    With ``origins`` false the producer predates ``solution_origin``.
+    """
+
+    mission = str(uuid4())
+    base = {
+        **authority(),
+        "robot_id": robot_id,
+        "mission_id": mission,
+        "run_id": robot_run_id(mission, robot_id, 0),
+        "participants": ["r0", "r1", "r2"],
+    }
+    old_owner = {
+        **base,
+        "component_id": "component:r1",
+        "solution_order": [5, 1],
+        "map_epoch": 1,
+        "mapping_graph_revision": 5,
+    }
+    new_owner = {
+        **base,
+        "component_id": "component:r0",
+        "solution_order": [5, 0],
+        "map_epoch": 2,
+        "mapping_graph_revision": 6,
+        "geometry_revision": "b" * 64,
+    }
+    older_clock = {
+        **new_owner,
+        "solution_order": [4, 0],
+        "map_epoch": 3,
+        "mapping_graph_revision": 9,
+    }
+    if origins:
+        old_owner["solution_origin"] = 1
+        new_owner["solution_origin"] = 0
+        older_clock["solution_origin"] = 0
+    return old_owner, new_owner, older_clock
+
+
+@pytest.mark.parametrize("origins", [True, False], ids=["origin", "legacy"])
+def test_equal_clock_handover_authority_follows_the_election(monkeypatch, origins):
+    """At an equal solution clock the optimizer with the C-SLAM election's
+    priority (lowest origin, then lowest optimizer) is newer
+    (autonomy.solution_rank). A strictly older clock is still a rollback,
+    whatever its snapshot counter. A legacy producer without solution_origin
+    ranks with origin = optimizer.
+    """
+
+    old_owner, new_owner, older_clock = handover_authorities(origins=origins)
+    assert accepts_authority_update(new_owner, old_owner)
+    assert not accepts_authority_update(old_owner, new_owner)
+    assert not accepts_authority_update(older_clock, new_owner)
+
+    reader, published = _reader(monkeypatch, "r2")
+    reader.receive(NS(data=json.dumps(old_owner)))
+    assert reader.current() == old_owner
+    reader.receive(NS(data=json.dumps(new_owner)))
+    assert reader.current() == new_owner
+    assert len(published) == 2
+    # The old owner's authority delivered late, verbatim or re-published with
+    # a newer snapshot counter, and a strictly older clock are refused.
+    for stale in (
+        old_owner,
+        {**old_owner, "map_epoch": 3, "mapping_graph_revision": 9},
+        older_clock,
+    ):
+        reader.receive(NS(data=json.dumps(stale)))
+        assert reader.current() == new_owner
+    assert len(published) == 2
+
+
+def test_origin_orders_before_the_optimizer_id():
+    """After a merge whose origin robot left range, robot 2 (origin 0)
+    outranks robot 1 (origin 1) at an equal clock, as in the election."""
+
+    _, base, _ = handover_authorities()
+    merged = {
+        **base,
+        "solution_order": [7, 2],
+        "solution_origin": 0,
+        "mapping_graph_revision": 8,
+    }
+    rival = {
+        **base,
+        "solution_order": [7, 1],
+        "solution_origin": 1,
+        "component_id": "component:r1",
+        "mapping_graph_revision": 7,
+    }
+    assert accepts_authority_update(merged, rival)
+    assert not accepts_authority_update(rival, merged)
+
+
+@pytest.mark.parametrize("origin", [-1, "0", 1.0, True, None])
+def test_invalid_solution_origin_is_refused(monkeypatch, origin):
+    _, new_owner, _ = handover_authorities()
+    invalid = {**new_owner, "solution_origin": origin}
+    with pytest.raises(ValueError):
+        accepts_authority_update(invalid, None)
+    reader, published = _reader(monkeypatch, "r2")
+    reader.receive(NS(data=json.dumps(invalid)))
+    assert reader.current() is None
+    assert published == []

@@ -32,6 +32,7 @@ from .contracts import (
 )
 from .mapping import CorrectionAwareMapper
 from .map_epochs import robot_run_id
+from .solution_rank import solution_rank
 
 # Revisions whose frame state is remembered for the product-gated authority.
 # About one revision per second while driving, so this covers over an hour of
@@ -56,6 +57,9 @@ class FrameState:
     correction_revision: int
     solution_order: tuple[int, int]
     T_component_home: Matrix4 | None
+    # Origin (anchor) robot index of the solution, for autonomy.solution_rank;
+    # None before any accepted solution.
+    solution_origin: int | None = None
 
 
 def pose_matrix(pose):
@@ -274,8 +278,12 @@ class CslamMapper:
         self.poses, self.local_poses, self.capture_digests = {}, {}, {}
         self.T_component_local = np.eye(4)
         self.solution_order = (0, -1)
+        # Origin robot index of the adopted solution; None before one.
+        self.solution_origin: int | None = None
         # Newest solver clock accepted, whether or not it was adopted.
         self.solver_order = (0, -1)
+        # solution_rank of solver_order; None before any accepted result.
+        self.solver_rank: tuple[int, int, int] | None = None
         self.revision = 0
         self.replica_revision = 0
         self.correction_revision = 0
@@ -316,7 +324,9 @@ class CslamMapper:
             self.epoch += 1
             self.frame_history.clear()
             self.solution_order = (0, -1)
+            self.solution_origin = None
             self.solver_order = (0, -1)
+            self.solver_rank = None
             self.last_adoption_at = None
             self.correction_revision += 1
             if self.local_poses:
@@ -422,7 +432,9 @@ class CslamMapper:
         if not self.accepts_epoch_vector(message):
             return False
         order = (int(message.solution_clock), int(message.optimizer_robot_id))
-        if order <= max(self.solution_order, self.solver_order):
+        rank = solution_rank(*order, message.origin_robot_id)
+        # Every adoption also sets solver_order, so solver_rank covers both.
+        if self.solver_rank is not None and rank <= self.solver_rank:
             return False
         # Anchor values are supplied by the solver, not inferred from robot
         # starts, proximity, or a dashboard transform.
@@ -501,6 +513,7 @@ class CslamMapper:
             moved_m, moved_rad = pose_displacement(pose, self.poses[key])
             translation, rotation = max(translation, moved_m), max(rotation, moved_rad)
         self.solver_order = order
+        self.solver_rank = rank
         changed = large or (
             translation > self.solution_change_translation_m
             or rotation > self.solution_change_rotation_rad
@@ -541,6 +554,7 @@ class CslamMapper:
             return False
         self.deferred_solution = None
         self.solution_order = order
+        self.solution_origin = origin
         if anchor != self.anchor:
             self.epoch += 1
         self.anchor, self.poses = anchor, poses
@@ -573,6 +587,7 @@ class CslamMapper:
             self.correction_revision,
             (int(self.solution_order[0]), int(self.solution_order[1])),
             None if home is None else validate_se3(home, "T_component_home"),
+            self.solution_origin,
         )
         while len(self.frame_history) > max(1, int(self.frame_history_limit)):
             self.frame_history.pop(next(iter(self.frame_history)))
