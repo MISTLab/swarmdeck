@@ -26,7 +26,7 @@ is called merely by launching the dashboard or containers.
 
 MGG is built from the `ros2` branch of
 [MGGPlanner](https://github.com/MISTLab/MGGPlanner), currently pinned at commit
-`5e1c38b2d2e97c8cebe8667e809ce96d65102b1b` (MOLA grid cells in a flat hash table,
+`57559478104e35db5ee93fd4a36ca7cf055bdf43` (MOLA grid cells in a flat hash table,
 see [performance](performance.md), and roadmap sharing between planners with live
 transforms, see "Roadmap sharing" below; exploration paths join the roadmap at
 their first linkable pose, and path ends keep room for a ground robot to turn plus
