@@ -81,6 +81,20 @@ def test_mola_launch_binds_exact_robot_and_mission(launch_module, monkeypatch):
     assert controller.parameters[-1]["world_frame"] == "robot_2/odom"
 
 
+def test_planner_and_pci_share_mgg_default_reach(launch_module, monkeypatch):
+    # The planner drops a best path ending within reach_distance, PCI's goal
+    # tolerance. Both default to 0.3 m, so neither may be set on its own.
+    monkeypatch.setenv("SWARMDECK_MISSION_ID", "6f6afc5c-9a34-4eb4-8243-731629872d25")
+    nodes = launch_module.robot_nodes(
+        "robot_0", "odom", "/odom", "/tf", "/tf_static", "params.yaml", True
+    )
+    for node in nodes:
+        if getattr(node, "package", "") in ("mgg_ros", "mgg_pci"):
+            assert "reach_distance" not in node.parameters[-1]
+    hardware = Path(__file__).parents[2] / "deploy/mgg/config/hardware.yaml"
+    assert "reach_distance" not in hardware.read_text()
+
+
 @pytest.mark.parametrize(
     "mission", ["", "../old-mission", "6F6AFC5C-9A34-4EB4-8243-731629872D25"]
 )
@@ -478,30 +492,31 @@ def test_sim_terrain_limits_are_per_platform(launch_module, monkeypatch, tmp_pat
         [math.radians(27.0), math.radians(30.0)]
     )
     assert [p["PlanningParams.max_footprint_tilt"] for p in planners] == (
-        pytest.approx([math.radians(22.0), math.radians(25.0)])
+        pytest.approx([math.radians(20.0), math.radians(25.0)])
     )
     assert [p["PlanningParams.max_footprint_step"] for p in planners] == (
-        pytest.approx([0.12, 0.25])
+        pytest.approx([0.10, 0.25])
     )
     assert [p["PlanningParams.departure_reverse_allowed"] for p in planners] == [
         True,
         True,
     ]
     assert [p["PlanningParams.viewpoint_clearance_margin"] for p in planners] == (
-        pytest.approx([0.30, 0.40])
+        pytest.approx([0.1, 0.1])
     )
 
 
-def test_viewpoint_clearance_reaches_the_turning_radius(
+def test_viewpoint_clearance_margin_is_mgg_default(
     launch_module, monkeypatch, tmp_path
 ):
-    # A path end must leave room to turn: inscribed half-width + margin must
-    # reach the circumscribed radius, or the robot parks where it cannot turn.
+    # MGG keeps a ground robot's path end its turning radius + 0.05 m from
+    # walls itself; the margin only adds its default 0.1 m on top.
     fleet_module = load_fleet_launch(monkeypatch, tmp_path, "mgg_viewpoint_clearance")
-    sizes = {"scout_mini": (0.612, 0.580), "bunker": (1.023, 0.778), "spot": (1.1, 0.5)}
-    for platform, (length, width) in sizes.items():
-        margin = fleet_module.VIEWPOINT_CLEARANCE_MARGIN_M[platform]
-        assert 0.5 * min(length, width) + margin >= 0.5 * math.hypot(length, width)
+    assert fleet_module.VIEWPOINT_CLEARANCE_MARGIN_M == {
+        "scout_mini": 0.1,
+        "bunker": 0.1,
+        "spot": 0.1,
+    }
 
 
 def test_sim_scout_terrain_limits(launch_module, monkeypatch, tmp_path):
@@ -509,7 +524,7 @@ def test_sim_scout_terrain_limits(launch_module, monkeypatch, tmp_path):
     assert fleet_module.TERRAIN_LIMITS["scout_mini"] == {
         "max_inclination_deg": 27.0,
         "tilt_deg": 25.0,
-        "step_m": 0.15,
+        "step_m": 0.08,
     }
     assert fleet_module.DEPARTURE_REVERSE_ALLOWED["scout_mini"] is True
 

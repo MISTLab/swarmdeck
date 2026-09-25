@@ -28,19 +28,18 @@ DEFAULT_MAX_CROSS_SLOPE_DEG = 18.0
 # Terrain limits per simulated platform: the steepest climb along an edge
 # (max_inclination, degrees), the steepest plane the ground under the
 # footprint may form (degrees) and the largest step off that plane (metres).
-# Scout 25/0.15 and Bunker 22/0.12 keep the SubT ramp and refuse every rock
-# face; Spot may cross rock faces.
+# Bunker 20/0.10 keeps all of the SubT ramp and refuses both run-5 rocks.
+# Scout 25/0.08 keeps 99% of the ramp; no Scout limits refuse the run-5 Scout
+# rock without closing the ramp. Spot may cross rock faces.
 TERRAIN_LIMITS = {
-    "scout_mini": {"max_inclination_deg": 27.0, "tilt_deg": 25.0, "step_m": 0.15},
-    "bunker": {"max_inclination_deg": 27.0, "tilt_deg": 22.0, "step_m": 0.12},
+    "scout_mini": {"max_inclination_deg": 27.0, "tilt_deg": 25.0, "step_m": 0.08},
+    "bunker": {"max_inclination_deg": 27.0, "tilt_deg": 20.0, "step_m": 0.10},
     "spot": {"max_inclination_deg": 30.0, "tilt_deg": 25.0, "step_m": 0.25},
 }
-# How far past the inscribed half-width a path end must be from any wall.
-# MGG accepts a path end at 0.5*min(L, W) + margin but needs the circumscribed
-# radius 0.5*hypot(L, W) to turn there, so a margin below the gap parks robots
-# where they cannot turn (run 5's false boxed-in). Each value is that gap plus
-# about 0.05 m of arrival slack.
-VIEWPOINT_CLEARANCE_MARGIN_M = {"scout_mini": 0.18, "bunker": 0.30, "spot": 0.40}
+# Extra room a path end keeps from any wall. MGG already keeps a ground
+# robot's path end its turning radius 0.5*hypot(L, W) plus 0.05 m from walls,
+# and adds this margin on top. Every platform takes MGG's default.
+VIEWPOINT_CLEARANCE_MARGIN_M = {"scout_mini": 0.1, "bunker": 0.1, "spot": 0.1}
 # A boxed-in robot may back straight out: every simulated platform reverses
 # through the sim Nav2 DWB (min_vel_x -0.15 in swarmdeck_nav nav2_params.yaml).
 DEPARTURE_REVERSE_ALLOWED = {"scout_mini": True, "bunker": True, "spot": True}

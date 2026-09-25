@@ -17,16 +17,17 @@ is called merely by launching the dashboard or containers.
 
 MGG is built from the `ros2` branch of
 [MGGPlanner](https://github.com/MISTLab/MGGPlanner), currently pinned at commit
-`b977bfc816896205bcf1a27f57f749960b1fd6e0` (MOLA grid cells in a flat hash table,
+`5e1c38b2d2e97c8cebe8667e809ce96d65102b1b` (MOLA grid cells in a flat hash table,
 see [performance](performance.md), and roadmap sharing between planners with live
 transforms, see "Roadmap sharing" below; exploration paths join the roadmap at
-their first linkable pose, and path ends keep the robot's inscribed radius plus
+their first linkable pose, and path ends keep room for a ground robot to turn plus
 `viewpoint_clearance_margin` clear of mapped obstacles when any candidate allows it,
 see "Route-end clearance" below; routes cannot cross ground sloping sideways past
 `max_cross_slope`, and exploration paths turn sharply only on level ground with room
 to turn in place; the ground under the whole footprint must not tilt or step too far,
-exploration gain counts only space visible past walls, and a boxed-in robot drives
-straight out, see "Slopes and turns" below; the SwarmDeck image builds it with
+exploration gain counts only space visible past walls, a boxed-in robot drives
+straight out, paths prefer clearance from walls and a ground robot never drives or
+turns onto unobserved ground, see "Slopes and turns" below; the SwarmDeck image builds it with
 `-DMGG_WITH_OCTOMAP=OFF`, so OctoMap is neither built nor installed), selected by `MGG_REV` in
 `deploy/docker/Dockerfile.mgg`, `Dockerfile.sim` and `Dockerfile.robot-ros2`. Planner
 changes are made in that repository and the pin is advanced.
@@ -361,10 +362,13 @@ relays them, so hardware robots do not share roadmaps yet.
 
 ### Route-end clearance
 
-An exploration or global route ends where the robot's footprint has room:
-MGG checks a vertical cylinder of the inscribed radius (`0.5 × min(size.x, size.y)`)
-plus `PlanningParams.viewpoint_clearance_margin` (default 0.1 m) for occupied
-voxels at each candidate end.
+An exploration or global route ends where the robot can turn: MGG checks a
+vertical cylinder at each candidate end for occupied voxels. For a ground robot
+its radius is the turning radius (`0.5 × hypot(size.x, size.y)`), plus 0.05 m of
+arrival slack, plus `PlanningParams.viewpoint_clearance_margin` (default 0.1 m).
+An aerial robot keeps its inscribed radius (`0.5 × min(size.x, size.y)`) plus the
+margin. Simulation leaves the margin at 0.1 m for every platform. With it, a
+Bunker needs 0.79 m, a Scout Mini 0.57 m and a Spot 0.75 m.
 
 - **Pull back:** a path is shortened to its last clear vertex when it has one.
 - **Prefer clear:** a path with no clear vertex is dropped while some other path
@@ -372,16 +376,22 @@ voxels at each candidate end.
 - **Reservations:** another robot's reservation is checked where each candidate
   actually ends. A branch whose only gain lies inside a reservation is never
   pursued, not even through a clear prefix.
-- **Fallback:** when no path ends clear (for example a passage narrower than the
-  robot width plus twice the margin), MGG chooses exactly as before, so exploration
-  never stalls where it used to continue. Each such end is logged as a WARN
-  "... ends without viewpoint clearance ..." with a running count; count these lines
-  to see how often the fallback runs.
+- **Near or gainless ends are not clear:** a clear end within `reach_distance`
+  of the robot, or on a path that leads to no gain, does not count as clear.
+- **Fallback:** when no path ends clear (for example a passage narrower than twice
+  that radius), MGG chooses exactly as before, so exploration never stalls where it
+  used to continue. A robot may then enter a corridor too narrow to end in. Each
+  such end is logged as a WARN "... ends without viewpoint clearance ..." with a
+  running count; count these lines to see how often the fallback runs.
+- **No path when a path goes nowhere:** when the best path ends within
+  `reach_distance` (0.3 m) of the robot, or leads to no gain, MGG sends no path.
+  The answer is no path, not exploration complete, so PCI retries. The round
+  counts as a low-gain round, which leads to global repositioning. A robot with no
+  room to turn departs instead, as when boxed in.
 
-Limits: the check sees only obstacles already in the planner map, and uses the
-inscribed radius, so a long robot such as the Bunker can still stop with its nose
-near a wall. In simulation the Nav2 footprint critic guards the fallback case;
-hardware does not have that critic yet.
+Limits: the check sees only obstacles already in the planner map. In simulation
+the Nav2 footprint critic guards the fallback case; hardware does not have that
+critic yet.
 
 ### Slopes and turns
 
@@ -406,18 +416,43 @@ hardware does not have that critic yet.
   vertices when the bounded search finds it; otherwise it is kept with a warning.
 - **Unknown slope counts as steep:** where the planner cannot measure the ground
   slope at a turn, the turn is refused as one on a slope.
-- **Footprint ground plane (hard):** at every point of an edge, MGG fits a plane
-  to all map cells under the robot's footprint. The edge is refused when that
-  plane tilts past `PlanningParams.max_footprint_tilt` (radians), or when a cell
-  lies further than `PlanningParams.max_footprint_step` (metres) from it. This
-  catches rock piles that the centre-line and side-line checks miss. Both limits
-  are 0 (off) in MGG.
+- **Footprint ground plane (hard):** along every edge, at most every 0.2 m and
+  on short edges too, MGG fits a plane to all map cells under the robot's
+  footprint. The edge is refused when that plane tilts past
+  `PlanningParams.max_footprint_tilt` (radians), or when a cell lies further than
+  `PlanningParams.max_footprint_step` (metres) from it. This catches rock piles
+  that the centre-line and side-line checks miss. Both limits are 0 (off) in MGG.
+- **Cell rise (hard, off):** `PlanningParams.max_footprint_cell_rise` (metres)
+  refuses an edge where two neighbouring ground cells under the footprint differ
+  in height by more. It is 0 (off) in MGG, and SwarmDeck leaves it off. Known
+  limitation: on the 0.2 m grid a 0.2 m rock cannot be told from ramp noise. The
+  SubT ramp steps up to 0.16 m between cells, and the run-5 rocks 0.13 to
+  0.15 m.
+- **Observed ground only (hard):** a ground robot never drives or turns onto
+  ground it has not observed. At every point of an edge, at least
+  `PlanningParams.min_observed_ground_fraction` (default 0.75, 0 = off) of the
+  cells under the leading half of the footprint must have observed ground.
+  Roadmap edges are checked in both directions. A turn in place needs the same
+  fraction under the turning circle, and no column of the circle wholly
+  unobserved. This keeps a robot off a ledge over an unseen drop. On sparse maps
+  the robot waits for the ground to be seen before it drives on.
 - **Boxed-in departure:** a robot with no room to turn where it stands drives
   straight out along its heading, ahead first, then in reverse when
-  `PlanningParams.departure_reverse_allowed` is true (MGG's default). It stops at
-  the first pose at least 0.5 m out with room to turn, at most 2 m. With no such
-  departure the request answers no path, which is retryable; a boxed-in robot is
-  never reported as exploration complete.
+  `PlanningParams.departure_reverse_allowed` is true (MGG's default). MGG checks
+  the robot's own rectangle, turned to its heading, and ignores the cells it
+  stands on. When no straight departure exists, the robot may first turn a
+  little, up to 30 degrees in 5 degree steps. It stops at the first pose at least
+  0.5 m out with room to turn, at most 2 m. With no such departure the request
+  answers no path, which is retryable; a boxed-in robot is never reported as
+  exploration complete.
+- **Clearance preference (scoring):** a ground robot prefers paths away from
+  walls. MGG multiplies each candidate's score by a factor from its least
+  clearance to known obstacles, at its end and at its vertices farther than
+  `PlanningParams.path_clearance_distance` (default 1.5 m) from the robot. The
+  factor is 1 at that distance or more, and falls to
+  `PlanningParams.path_clearance_min_factor` (default 0.2) at none. At similar
+  gain, a path down the middle of a passage wins. A distance of 0 turns it off.
+  It costs about 12 to 45 ms per plan.
 - **Visible-only gain:** for a ground robot, a gain ray stops at a wall, including
   at unknown gaps between the wall's returns. Space behind walls is no longer
   counted. Limitation: a framed opening up to 0.6 m tall, such as a low window, is
@@ -430,16 +465,27 @@ Simulation sets these limits per platform (`deploy/mgg/fleet.launch.py`):
 
 | Platform | `max_inclination` | `max_cross_slope` | `max_footprint_tilt` | `max_footprint_step` | `departure_reverse_allowed` |
 | --- | --- | --- | --- | --- | --- |
-| Scout Mini | 27° | 18° | 25° | 0.15 m | true |
-| Bunker | 27° | 18° | 22° | 0.12 m | true |
+| Scout Mini | 27° | 18° | 25° | 0.08 m | true |
+| Bunker | 27° | 18° | 20° | 0.10 m | true |
 | Spot | 30° | 12° | 25° | 0.25 m | true |
 
-On the SubT maps, the Scout and Bunker limits keep at least 99% of the ramp along
-the path and refuse every rock face; Spot may cross rock faces. Every simulated
-platform reverses through the sim Nav2 DWB (`min_vel_x` -0.15). Hardware keeps
-MGG's defaults unless the robot config sets `exploration.planner.max_footprint_tilt_deg`,
-`max_footprint_step_m` or `departure_reverse_allowed`; set the last to false for
-a robot whose controller cannot reverse.
+Every platform keeps MGG's defaults for `viewpoint_clearance_margin` (0.1 m),
+`path_clearance_distance` (1.5 m), `path_clearance_min_factor` (0.2),
+`min_observed_ground_fraction` (0.75) and `max_footprint_cell_rise` (0, off).
+
+On the SubT maps, the Bunker limits keep all of the ramp and refuse both run-5
+rocks. The Scout limits keep 99% of the ramp and refuse the Bunker's run-5 rock
+on long edges. No Scout limits refuse the Scout's run-5 rock without closing the
+ramp. Spot may cross rock faces. Every simulated platform reverses through the
+sim Nav2 DWB (`min_vel_x` -0.15).
+
+The planner and PCI both use `reach_distance` 0.3 m, MGG's default; SwarmDeck
+sets it on neither, so they agree.
+
+Hardware keeps MGG's defaults unless the robot config sets
+`exploration.planner.max_footprint_tilt_deg`, `max_footprint_step_m` or
+`departure_reverse_allowed`; set the last to false for a robot whose controller
+cannot reverse.
 
 ## ROS 2 hardware
 
