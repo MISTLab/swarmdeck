@@ -508,7 +508,7 @@
         </button>
         <label
           class="mt-2 flex items-center gap-2 text-[10px] font-medium text-fg-muted"
-          title="If the explored map does not reach the goal yet, explore toward it and go there once a route is known, instead of failing."
+          title="If the planner can't route there yet (the goal is unexplored, or the robot isn't on its route map yet), explore toward it instead of failing, then go there once it can."
         >
           <input
             type="checkbox"
