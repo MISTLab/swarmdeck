@@ -53,3 +53,15 @@ test('point buffer growth replaces the geometry and disposes its original GPU at
  assert.equal(p.geometry.getAttribute('slot').getX(1023),1);assert.equal(p.geometry.getAttribute('slot').getX(1024),2);
  assert.equal(p.geometry.drawRange.count,1025);assert.equal(p.pointCount,1025);p.dispose();assert.equal(disposed,1);
 });
+
+test('vertex colours are written through .rgb so the shader compiles whatever vColor width three declares',()=>{
+    // three r185 declares `varying vec4 vColor`; assigning a vec3 to it fails to compile and the
+    // whole points view disappears (live tuf, points mode).
+    const layer = new ReplicaPointLayer();
+    const shader = { uniforms: {}, vertexShader: 'void main() {\n#include <begin_vertex>\n#include <project_vertex>\n}', fragmentShader: '' };
+    (layer.material.onBeforeCompile as any)(shader);
+    const injected = shader.vertexShader;
+    assert.match(injected, /vColor\.rgb=info\.yzw/);
+    assert.match(injected, /vColor\.rgb=mix\(/);
+    assert.doesNotMatch(injected, /vColor=(?!\s*vec4)/, 'no whole-vector assignment of a vec3 to vColor');
+});

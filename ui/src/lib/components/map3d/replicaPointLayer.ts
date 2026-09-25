@@ -44,9 +44,10 @@ export class ReplicaPointLayer {
         int row=(int(slot)-1)*7+3;
         vec4 info=replicaRow(row+3);
         vec3 transformed=replicaTransform(int(info.x)*7,replicaTransform(row,position));
+        // three declares vColor as vec4 (r185) or vec3 (older): write .rgb only.
         #ifdef USE_COLOR
-        if(replicaColorMode==1.0) vColor=info.yzw;
-        if(replicaColorMode==0.0) { float h=clamp((transformed.z-replicaMinZ)/max(0.1,replicaMaxZ-replicaMinZ),0.0,1.0); vColor=mix(vec3(0.1,0.3,0.8),vec3(1.0,0.7,0.15),h); }
+        if(replicaColorMode==1.0) vColor.rgb=info.yzw;
+        if(replicaColorMode==0.0) { float h=clamp((transformed.z-replicaMinZ)/max(0.1,replicaMaxZ-replicaMinZ),0.0,1.0); vColor.rgb=mix(vec3(0.1,0.3,0.8),vec3(1.0,0.7,0.15),h); }
         #endif
       `).replace('#include <project_vertex>', '#include <project_vertex>\nif(slot==0.0) gl_Position=vec4(2.0,2.0,2.0,1.0);');
         };
