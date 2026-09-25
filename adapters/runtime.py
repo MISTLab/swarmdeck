@@ -483,9 +483,10 @@ class AdapterPixelProjectionMixin:
     click, so the bridge's `_depth_hit` applies its own depth range, freshness
     and TF refusals. A click has no colour frame of its own, so freshness is
     judged against the bridge clock now (`_clock_header`). The answer is the
-    point in the navigation frame with its height dropped and no reason, or
-    no point and the reason: `no_depth`, `stale_depth`, `no_tf` or
-    `depth_starting` (see adapters/protocol/README.md).
+    point in the navigation frame, as (x, y) plus the hit's `height` above
+    the robot's floor when known, and no reason; or no point and the reason:
+    `no_depth`, `stale_depth`, `no_tf` or `depth_starting` (see
+    adapters/protocol/README.md).
     """
 
     def _clock_header(self):
@@ -500,7 +501,7 @@ class AdapterPixelProjectionMixin:
         bbox = click_bbox(u, v)
         if bbox is None:
             return None, "no_depth"
-        return self._depth_hit(bbox, self._clock_header())
+        return self._depth_hit(bbox, self._clock_header(), with_height=True)
 
 
 class AdapterLinkMixin:

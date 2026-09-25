@@ -159,6 +159,14 @@ async def send_navigation_goal(
 
 NO_DEPTH_AT_CLICK = "No depth at that point"
 DEPTH_STARTING_AT_CLICK = "Depth camera starting, try again"
+WALL_AT_CLICK = "Click the floor, not a wall"
+# A hit this far above the robot's floor is a wall or an object, not floor.
+WALL_HIT_HEIGHT_M = 0.3
+# A wall goal is backed off toward the robot by its footprint half-diagonal
+# plus this clearance...
+WALL_CLEARANCE_M = 0.2
+# ...and refused if that leaves it nearer the robot than this.
+WALL_GOAL_MIN_DISTANCE_M = 0.5
 
 
 async def post_robot_camera_goal(robot_id: str, request: Request) -> Any:
@@ -220,7 +228,9 @@ async def post_robot_camera_goal(robot_id: str, request: Request) -> Any:
     if robot is None:
         # Discarded while its answer was awaited.
         return JSONResponse({"error": f"Robot '{robot_id}' not found"}, status_code=404)
-    goal = camera_goal(point, robot.pose)
+    goal = camera_goal(point, robot.pose, footprint_half_diagonal(robot))
+    if goal is None:
+        return JSONResponse({"error": WALL_AT_CLICK, "reason": "wall"}, status_code=422)
     return await send_navigation_goal(
         robot_id,
         goal,
@@ -234,16 +244,41 @@ async def post_robot_camera_goal(robot_id: str, request: Request) -> Any:
     )
 
 
-def camera_goal(point: dict[str, float], pose: dict[str, Any]) -> dict[str, float]:
-    """The goal at a projected ground point, facing it from the robot's pose."""
+def footprint_half_diagonal(robot) -> float:
+    """How far the chassis reaches from the robot's origin, metres."""
+    corners = [math.hypot(float(x), float(y)) for x, y in (robot.footprint or ())]
+    return max(corners) if corners else float(robot.footprint_radius)
+
+
+def camera_goal(
+    point: dict[str, float], pose: dict[str, Any], half_diagonal: float
+) -> dict[str, float] | None:
+    """The goal for a projected click, heading from the robot's pose toward it.
+
+    A floor hit is the goal as it is. A hit more than WALL_HIT_HEIGHT_M above
+    the robot's floor is a wall or an object, so the goal is backed off along
+    the robot-to-point line by the footprint half-diagonal plus
+    WALL_CLEARANCE_M; None when that leaves less than WALL_GOAL_MIN_DISTANCE_M,
+    or when there is no pose to back off toward.
+    """
     try:
         here_x, here_y = float(pose["x"]), float(pose["y"])
-        yaw = math.atan2(point["y"] - here_y, point["x"] - here_x)
     except (KeyError, TypeError, ValueError):
-        yaw = 0.0
+        here_x = here_y = math.nan
+    dx, dy = point["x"] - here_x, point["y"] - here_y
+    yaw = math.atan2(dy, dx)
     if not math.isfinite(yaw):
         yaw = 0.0
-    return {"x": point["x"], "y": point["y"], "yaw": yaw}
+    x, y = point["x"], point["y"]
+    if point.get("height", 0.0) > WALL_HIT_HEIGHT_M:
+        distance = math.hypot(dx, dy)
+        if not math.isfinite(distance):
+            return None
+        kept = distance - (half_diagonal + WALL_CLEARANCE_M)
+        if kept < WALL_GOAL_MIN_DISTANCE_M:
+            return None
+        x, y = here_x + dx * kept / distance, here_y + dy * kept / distance
+    return {"x": x, "y": y, "yaw": yaw}
 
 
 async def post_robot_cancel(robot_id: str) -> Any:

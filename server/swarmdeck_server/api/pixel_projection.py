@@ -32,7 +32,7 @@ class ProjectionUndelivered(Exception):
 
 
 def ground_point(value: Any) -> dict[str, float] | None:
-    """The finite (x, y) of an adapter's answer, or None."""
+    """The finite (x, y) of an adapter's answer, with its `height` if given."""
     if not isinstance(value, dict):
         return None
     try:
@@ -41,7 +41,14 @@ def ground_point(value: Any) -> dict[str, float] | None:
         return None
     if not (math.isfinite(x) and math.isfinite(y)):
         return None
-    return {"x": x, "y": y}
+    point = {"x": x, "y": y}
+    try:
+        height = float(value["height"])
+    except (KeyError, TypeError, ValueError):
+        return point
+    if math.isfinite(height):
+        point["height"] = height
+    return point
 
 
 async def project_pixel(

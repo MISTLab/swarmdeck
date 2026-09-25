@@ -294,6 +294,9 @@ class RobotBridge(
         # the only thing that reads it. See camera_point_to_map().
         self.camera_x = spec.camera_x
         self.camera_z = spec.camera_z
+        # base_link above the floor, so a camera click can tell a floor hit
+        # from a wall (see `_depth_hit`).
+        self.base_height = spec.base_height
         self.battery = None
 
         self._odom_to_base: dict[str, float] | None = None
@@ -533,9 +536,14 @@ class RobotBridge(
         return self._depth_hit(bbox, image_header, polygon)[0]
 
     def _depth_hit(
-        self, bbox, image_header=None, polygon=None
+        self, bbox, image_header=None, polygon=None, *, with_height=False
     ) -> tuple[dict[str, float] | None, str | None]:
-        """`_depth_map_position`, with the reason when there is no position."""
+        """`_depth_map_position`, with the reason when there is no position.
+
+        `with_height` adds the hit's `height` above the robot's floor: the
+        camera mount plus base_link's own height, less optical y (down), for a
+        robot standing level.
+        """
         depth, info = self._camera_depth, self._camera_info
         if depth is None or info is None:
             self._warn_depth("no depth image or intrinsics yet")
@@ -568,7 +576,13 @@ class RobotBridge(
         position = camera_point_to_map(
             camera_point, self.map_pose(), self.camera_x, self.camera_z
         )
-        return position, None if position is not None else "no_depth"
+        if position is None:
+            return None, "no_depth"
+        if with_height:
+            position["height"] = round(
+                self.base_height + self.camera_z - float(camera_point[1]), 3
+            )
+        return position, None
 
     def _warn_depth(self, reason: str) -> None:
         """Say why detections are not reaching the map, at most every 10 s."""

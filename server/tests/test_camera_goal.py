@@ -134,6 +134,56 @@ def test_a_local_frame_click_is_checked_against_other_goals_in_the_world_frame(f
     assert socket.types() == ["project_pixel", "plan_objective", "project_pixel"]
 
 
+def test_a_floor_hit_is_the_goal_as_projected(fleet):
+    _, connect = fleet
+    socket = connect(
+        "r0", AdapterSocket("r0", point={"x": 5.0, "y": 1.0, "height": 0.25})
+    )
+
+    assert camera_goal().status_code == 200
+    assert socket.messages[-1]["goal"] == {"x": 5.0, "y": 1.0, "yaw": 0.0}
+
+
+def test_a_wall_hit_is_backed_off_toward_the_robot(fleet):
+    """From the robot at (1, 1), 4 m to a wall: back off 0.3 m (radius) + 0.2 m."""
+    _, connect = fleet
+    socket = connect(
+        "r0", AdapterSocket("r0", point={"x": 5.0, "y": 1.0, "height": 1.2})
+    )
+
+    assert camera_goal().status_code == 200
+    goal = socket.messages[-1]["goal"]
+    assert goal == {"x": pytest.approx(4.5), "y": pytest.approx(1.0), "yaw": 0.0}
+
+
+def test_a_wall_backoff_uses_the_footprint_half_diagonal(fleet):
+    registry, connect = fleet
+    socket = connect(
+        "r0", AdapterSocket("r0", point={"x": 1.0, "y": 5.0, "height": 0.8})
+    )
+    registry.robots["r0"].footprint = [[0.5, 0.3], [0.5, -0.3], [-0.4, -0.3]]
+
+    assert camera_goal().status_code == 200
+    goal = socket.messages[-1]["goal"]
+    kept = 4.0 - (math.hypot(0.5, 0.3) + 0.2)
+    assert goal["x"] == pytest.approx(1.0)
+    assert goal["y"] == pytest.approx(1.0 + kept)
+    assert goal["yaw"] == pytest.approx(math.pi / 2)
+
+
+def test_a_wall_too_close_to_back_off_from_is_refused(fleet):
+    _, connect = fleet
+    socket = connect(
+        "r0", AdapterSocket("r0", point={"x": 1.9, "y": 1.0, "height": 0.6})
+    )
+
+    response = camera_goal()
+
+    assert response.status_code == 422
+    assert response.json() == {"error": "Click the floor, not a wall", "reason": "wall"}
+    assert socket.types() == ["project_pixel"]
+
+
 def test_no_depth_at_the_click_sends_nothing(fleet):
     _, connect = fleet
     socket = connect("r0", AdapterSocket("r0", point=None))

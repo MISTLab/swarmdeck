@@ -676,9 +676,14 @@ class HardwareBridge(
         return self._depth_hit(bbox, image_header, polygon)[0]
 
     def _depth_hit(
-        self, bbox, image_header=None, polygon=None
+        self, bbox, image_header=None, polygon=None, *, with_height=False
     ) -> tuple[dict[str, float] | None, str | None]:
-        """`_depth_map_position`, with the reason when there is no position."""
+        """`_depth_map_position`, with the reason when there is no position.
+
+        `with_height` adds the hit's `height` above the robot's floor: its
+        navigation-frame z less base_frame's, plus `perception.base_height_m`
+        (base_frame above the floor). Left out when the pose has no z.
+        """
         perception = self.cfg.get("perception", {})
         image_time = self._stamp_seconds(image_header)
         max_age = float(perception.get("depth_max_age_s", 1.0))
@@ -771,10 +776,20 @@ class HardwareBridge(
                 map_point = transform_point(camera_point, tf.transform)
             if map_point is None:
                 return None, "no_depth"
-            return {
+            position = {
                 "x": round(float(map_point[0]), 3),
                 "y": round(float(map_point[1]), 3),
-            }, None
+            }
+            if with_height:
+                base = self.map_pose()
+                if "z" in base:
+                    position["height"] = round(
+                        float(map_point[2])
+                        - float(base["z"])
+                        + float(perception.get("base_height_m", 0.0)),
+                        3,
+                    )
+            return position, None
         except Exception as exc:
             now = time.monotonic()
             if now - self._last_depth_warning_at >= 10.0:

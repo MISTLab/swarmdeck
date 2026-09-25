@@ -25,6 +25,7 @@ import pytest
 # here instead of silently changing what these tests assert.
 CAM_X = 0.322
 CAM_Z = 0.090
+BASE_HEIGHT = 0.1225
 
 
 @pytest.fixture
@@ -35,6 +36,7 @@ def bridge(sim_module):
     instance.id = "robot_0"
     instance.camera_x = CAM_X
     instance.camera_z = CAM_Z
+    instance.base_height = BASE_HEIGHT
     instance._camera_depth = None
     instance._camera_info = None
     instance._last_depth_warning_at = 0.0
@@ -427,10 +429,37 @@ def test_a_camera_click_becomes_the_ground_point_under_it(sim_module, bridge):
     point, reason = bridge.project_pixel(40 / 64, 24 / 48)
 
     assert reason is None
-    assert set(point) == {"x", "y"}
+    assert set(point) == {"x", "y", "height"}
     assert point["x"] == pytest.approx(CAM_X + 2.0, abs=0.02)
     # 7.5 px right of the optical centre at 2 m, through the 1.2 rad lens.
     assert point["y"] == pytest.approx(-0.35, abs=0.05)
+    # On the boresight: the lens height above the floor.
+    assert point["height"] == pytest.approx(BASE_HEIGHT + CAM_Z, abs=0.05)
+
+
+def test_a_camera_click_high_in_the_frame_reports_a_hit_above_the_floor(bridge):
+    """The server tells walls from floor by this height."""
+    depth = scene()
+    depth[2:10, 28:36] = 2.0
+    bridge._camera_depth = depth_image(depth)
+    bridge._camera_info = camera_info()
+    clicked(bridge)
+
+    point, _ = bridge.project_pixel(0.5, 6 / 48)
+
+    # 18 px above the optical centre at 2 m: 0.77 m above the lens.
+    assert point["height"] == pytest.approx(BASE_HEIGHT + CAM_Z + 0.77, abs=0.05)
+
+
+def test_detections_still_report_a_2d_position(bridge):
+    depth = scene()
+    depth[20:28, 36:44] = 2.0
+    bridge._camera_depth = depth_image(depth)
+    bridge._camera_info = camera_info()
+
+    position = bridge._depth_map_position((36 / 64, 20 / 48, 8 / 64, 8 / 48), header())
+
+    assert set(position) == {"x", "y"}
 
 
 def test_a_camera_click_on_open_sky_has_no_point(sim_module, bridge):

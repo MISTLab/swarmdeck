@@ -1513,12 +1513,17 @@ def test_hardware_offers_camera_goals_only_with_camera_and_depth(mod):
 
 def test_hardware_camera_click_projects_fresh_depth_into_the_navigation_frame(mod):
     bridge = _camera_goal_bridge(mod, now=20.0)
+    bridge.cfg["perception"]["base_height_m"] = 0.25
+    bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "z": 0.5, "yaw": 0.0}
     bridge._camera_depth_image = _depth_image(mod, stamp=19.8, frame="odom")
 
     point, reason = bridge.project_pixel(0.5, 0.5)
 
     assert reason is None
-    assert set(point) == {"x", "y"}
+    assert set(point) == {"x", "y", "height"}
+    # The depth frame is the navigation frame here, so the hit's z is the
+    # image's 2 m range: 2.0 - base z 0.5 + base_frame height 0.25.
+    assert point["height"] == pytest.approx(1.75, abs=0.01)
     assert point["x"] == pytest.approx(0.0, abs=0.3)
     bridge.tf_buffer.lookup_transform.assert_not_called()
 
@@ -1552,3 +1557,13 @@ def test_hardware_camera_click_without_depth_reports_no_depth(mod):
     bridge = _camera_goal_bridge(mod, now=20.0)
 
     assert bridge.project_pixel(0.5, 0.5) == (None, "no_depth")
+
+
+def test_hardware_camera_click_without_a_pose_height_leaves_height_out(mod):
+    bridge = _camera_goal_bridge(mod, now=20.0)
+    bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "yaw": 0.0}
+    bridge._camera_depth_image = _depth_image(mod, stamp=20.0, frame="odom")
+
+    point, reason = bridge.project_pixel(0.5, 0.5)
+
+    assert reason is None and set(point) == {"x", "y"}
