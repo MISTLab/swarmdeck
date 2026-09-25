@@ -82,8 +82,12 @@ export class ReplicaPointLayer {
     }
     append(slot: number, sha: string, points: Float32Array, stride: number, rgba?: Uint8Array) {
         const key = chunkKey(slot, sha);
-        if (this.ranges.has(key))
-            return;
+        const previous = this.ranges.get(key);
+        if (previous) {
+            if (previous.stride <= stride) return;
+            // Replace synchronously only after finer cached bytes have arrived.
+            this.remove(slot, sha);
+        }
         const count = Math.ceil(points.length / 3 / stride);
         if (this.tail + count > this.capacity) {
             while (this.tail + count > this.capacity)

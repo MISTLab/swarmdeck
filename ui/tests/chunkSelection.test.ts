@@ -47,3 +47,13 @@ test('stride uses actual per-chunk rounding and stops at one point per chunk',()
  const s=new ChunkSelection(Infinity,3);s.update(refs(0,2).map(c=>({...c,point_count:3})),[]);assert.equal(s.stride,4);
  const tiny=new ChunkSelection(Infinity,2);tiny.update(refs(0,3).map(c=>({...c,point_count:1})),[]);assert.equal(tiny.stride,1);assert.equal(tiny.partial,true);
 });
+test('quality point budgets change stride without reshuffling the byte-bounded selection',()=>{
+ const s=new ChunkSelection(20,4);
+ s.update(['0','f','7'].map((h,slot)=>({slot,sha256:h.repeat(64),size_bytes:10,point_count:8})),[]);
+ const keys=[...s.selected.keys()],threshold=s.threshold;
+ assert.equal(s.stride,4);assert.equal(s.drawnPoints,4);
+ s.setPointBudget(16);assert.equal(s.stride,1);assert.equal(s.drawnPoints,16);
+ s.setPointBudget(4);assert.equal(s.stride,4);assert.equal(s.drawnPoints,4);
+ s.setPointBudget(8);assert.equal(s.stride,2);assert.equal(s.drawnPoints,8);
+ assert.deepEqual([...s.selected.keys()],keys);assert.equal(s.threshold,threshold);assert.equal(s.bytes,20);
+});

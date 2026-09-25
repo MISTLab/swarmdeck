@@ -65,3 +65,13 @@ test('vertex colours are written through .rgb so the shader compiles whatever vC
     assert.match(injected, /vColor\.rgb=mix\(/);
     assert.doesNotMatch(injected, /vColor=(?!\s*vec4)/, 'no whole-vector assignment of a vec3 to vColor');
 });
+test('a finer chunk replaces only its old strided range while other chunks remain drawn',()=>{
+ const p=new ReplicaPointLayer(),xyz=Float32Array.from({length:24},(_,i)=>i);
+ p.append(0,'a',xyz,4);p.append(1,'b',new Float32Array([40,41,42]),1);
+ assert.equal(p.pointCount,3);
+ p.append(0,'a',xyz,1);assert.equal(p.pointCount,9);
+ assert.equal(p.ranges.get('0:a')!.stride,1);assert.equal(p.ranges.get('1:b')!.count,1);
+ p.setStride(4);assert.equal(p.pointCount,3);assert.equal(p.ranges.get('0:a')!.stride,4);
+ p.append(0,'a',xyz,2);assert.equal(p.pointCount,5);assert.equal(p.ranges.get('0:a')!.stride,2);
+ p.append(0,'a',xyz,4);assert.equal(p.pointCount,5);p.dispose();
+});
