@@ -10,13 +10,16 @@ driving, whether a route exists yet; once one does, exploration stops and the
 goal is navigated to like any other. The probe route is reused only for that
 handoff while its goal and map identity still match; otherwise it is replanned.
 Exploration running out first fails the goal with that reason; any operator
-command ends it quietly.
+command ends it quietly. A robot the planner still cannot place after several
+probes, while it has barely moved, is taken to be wedged: the goal fails with
+the planner's own reason rather than waiting on exploration indefinitely.
 """
 
 from __future__ import annotations
 
 from contextlib import nullcontext
 from copy import deepcopy
+import math
 import threading
 import time
 
@@ -33,9 +36,28 @@ EXPLORABLE_REFUSAL_PHRASES = (
 )
 
 
+# The explorable refusals about the robot's own position rather than the goal.
+# Repeated while the robot stays put, they mean it is wedged, not unexplored.
+POSE_REFUSAL_PHRASES = (
+    "current pose cannot be linked",
+    "the local lattice holds no admissible cell",
+    "the global graph is empty",
+)
+# A pose refusal repeated this many probes in a row, or for
+# explore_to_goal_stuck_s, while the robot moves less than STUCK_MOVE_M, fails
+# the goal.
+STUCK_PROBES = 6
+STUCK_MOVE_M = 0.5
+
+
 def is_explorable_refusal(reason) -> bool:
     text = str(reason or "").lower()
     return any(phrase in text for phrase in EXPLORABLE_REFUSAL_PHRASES)
+
+
+def is_pose_refusal(reason) -> bool:
+    text = str(reason or "").lower()
+    return any(phrase in text for phrase in POSE_REFUSAL_PHRASES)
 
 
 class GoalExploration:
@@ -53,6 +75,7 @@ class GoalExploration:
         self.probe_period_s = max(
             0.5, float(config.get("explore_to_goal_probe_period_s", 5.0))
         )
+        self.stuck_s = max(0.0, float(config.get("explore_to_goal_stuck_s", 60.0)))
         self._lock = threading.RLock()
         self.active = False
         # The goal as the operator sent it, and in the planning frame.
@@ -61,6 +84,10 @@ class GoalExploration:
         self._run = 0
         self._next_probe = 0.0
         self._probe = None
+        # The latest probe's refusal, and where and when the robot was first
+        # refused with a pose refusal without moving since: (x, y, t, probes).
+        self.last_probe_reason = None
+        self._stuck = None
         self.timer = bridge.node.create_timer(0.5, self.tick)
 
     @property
@@ -83,6 +110,8 @@ class GoalExploration:
             self.requested_goal = deepcopy(requested_goal)
             self.goal = deepcopy(goal)
             self._next_probe = time.monotonic() + self.probe_period_s
+            self.last_probe_reason = None
+            self._stuck = None
         self._send_target(goal)
         self.exploration.start()
         if not self.exploration.active:
@@ -129,9 +158,56 @@ class GoalExploration:
 
     def _probe_route(self, run, requested):
         # Not tied to a goal generation: exploration's own paths advance it.
-        outcome, _reason, probe = self.planner.probe_route(requested)
+        outcome, reason, probe = self.planner.probe_route(requested)
         if outcome == "ready":
             self._navigate(run, requested, probe)
+            return
+        with self._lock:
+            if not self.active or self._run != run:
+                return
+            self.last_probe_reason = reason
+            wedged = self._still_wedged(reason)
+        if wedged:
+            self._fail_wedged(run, reason)
+
+    def _still_wedged(self, reason) -> bool:
+        """Count a failed probe toward the stuck limit; True once it is hit."""
+        if not is_pose_refusal(reason):
+            self._stuck = None
+            return False
+        x, y = self._robot_xy()
+        now = time.monotonic()
+        if self._stuck is not None:
+            x0, y0, since, probes = self._stuck
+            moved = (
+                x is not None
+                and x0 is not None
+                and math.hypot(x - x0, y - y0) >= STUCK_MOVE_M
+            )
+            if not moved:
+                self._stuck = (x0, y0, since, probes + 1)
+                return probes + 1 >= STUCK_PROBES or now - since >= self.stuck_s
+        self._stuck = (x, y, now, 1)
+        return False
+
+    def _robot_xy(self):
+        pose = getattr(self.bridge, "_odom_pose", None)
+        if not isinstance(pose, dict):
+            return None, None
+        try:
+            return float(pose["x"]), float(pose["y"])
+        except (KeyError, TypeError, ValueError):
+            return None, None
+
+    def _fail_wedged(self, run, reason):
+        with getattr(self.bridge, "_goal_lock", nullcontext()):
+            with self._lock:
+                if not self.active or self._run != run:
+                    return
+                self._end(run)
+                self.exploration.stop()
+                self._log("the robot has not moved off its planner refusal; giving up")
+                self.planner._fail_if_current(reason, self.bridge._goal_generation)
 
     def _navigate(self, run, requested, probe):
         with getattr(self.bridge, "_goal_lock", nullcontext()):

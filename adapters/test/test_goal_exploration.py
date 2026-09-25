@@ -12,6 +12,7 @@ from adapters.test.test_objective_planning import (
     response_for,
     rig as planning_rig,
 )
+from adapters import goal_exploration
 from adapters.goal_exploration import GoalExploration, is_explorable_refusal
 
 
@@ -54,6 +55,7 @@ def rig(monkeypatch, probe_outcome="failed"):
     bridge.id = "robot_1"
     bridge._goal_generation = 9
     bridge._goal_lock = threading.RLock()
+    bridge._odom_pose = {"x": 0.0, "y": 0.0, "z": 0.0, "yaw": 0.0}
     bridge.node.create_client.return_value = client
     planner = Mock()
     planner.probe_route.return_value = (probe_outcome, "", None)
@@ -125,6 +127,69 @@ def test_exploration_running_out_fails_the_goal_with_that_reason(monkeypatch):
     assert "complete: no frontier left" in message
     assert generation == 9
     assert targets[-1][0] is False and not explorer.active
+
+
+UNLINKED_POSE = "current pose cannot be linked to the global graph"
+
+
+def probe_unlinked(explorer, planner, times):
+    planner.probe_route.return_value = ("failed", UNLINKED_POSE, None)
+    for _ in range(times):
+        explorer._probe_route(explorer._run, explorer.requested_goal)
+
+
+def test_a_wedged_robot_fails_the_goal_after_six_probes(monkeypatch):
+    explorer, planner, exploration, targets = rig(monkeypatch)
+    explorer.begin({"x": 40.0, "y": 3.0}, {"x": 38.0, "y": 2.0})
+    exploration.status = "waiting"
+    probe_unlinked(explorer, planner, 5)
+    assert explorer.active and exploration.active
+    assert explorer.last_probe_reason == UNLINKED_POSE
+    planner._fail_if_current.assert_not_called()
+    probe_unlinked(explorer, planner, 1)
+    planner._fail_if_current.assert_called_once_with(UNLINKED_POSE, 9)
+    assert not explorer.active and not exploration.active
+    assert targets[-1][0] is False
+    explorer.tick()
+    planner._fail_if_current.assert_called_once()
+
+
+def test_a_wedged_robot_fails_the_goal_after_the_stuck_time(monkeypatch):
+    explorer, planner, exploration, _targets = rig(monkeypatch)
+    explorer.stuck_s = 60.0
+    clock = [1000.0]
+    monkeypatch.setattr(goal_exploration.time, "monotonic", lambda: clock[0])
+    explorer.begin({"x": 40.0, "y": 3.0}, {"x": 38.0, "y": 2.0})
+    probe_unlinked(explorer, planner, 1)
+    clock[0] += 59.0
+    probe_unlinked(explorer, planner, 1)
+    planner._fail_if_current.assert_not_called()
+    clock[0] += 1.0
+    probe_unlinked(explorer, planner, 1)
+    planner._fail_if_current.assert_called_once_with(UNLINKED_POSE, 9)
+    assert not exploration.active
+
+
+def test_a_robot_that_moves_resets_the_stuck_limit(monkeypatch):
+    explorer, planner, exploration, _targets = rig(monkeypatch)
+    explorer.begin({"x": 40.0, "y": 3.0}, {"x": 38.0, "y": 2.0})
+    probe_unlinked(explorer, planner, 5)
+    explorer.bridge._odom_pose = {"x": 0.6, "y": 0.0}
+    probe_unlinked(explorer, planner, 5)
+    assert explorer.active and exploration.active
+    planner._fail_if_current.assert_not_called()
+    probe_unlinked(explorer, planner, 1)
+    planner._fail_if_current.assert_called_once_with(UNLINKED_POSE, 9)
+
+
+def test_goal_side_refusals_do_not_count_toward_the_stuck_limit(monkeypatch):
+    explorer, planner, exploration, _targets = rig(monkeypatch)
+    explorer.begin({"x": 40.0, "y": 3.0}, {"x": 38.0, "y": 2.0})
+    planner.probe_route.return_value = ("failed", "goal cannot be linked", None)
+    for _ in range(10):
+        explorer._probe_route(explorer._run, explorer.requested_goal)
+    assert explorer.active and exploration.active
+    planner._fail_if_current.assert_not_called()
 
 
 def test_operator_command_ends_it_quietly(monkeypatch):
