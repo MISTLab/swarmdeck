@@ -310,7 +310,9 @@ stops if either axis crosses 8 degrees. Tilted controller failures (including
 Nav2 error 104) use bounded replans instead, preserving the original reason;
 terminal tilt and unknown controller ownership are never downgraded. Level
 controller failures retain their existing recovery policy. Hardware adapters
-have no equivalent blind reverse escape.
+have no equivalent blind reverse escape. A wedge-escape stall observed above
+10 degrees of combined tilt reports "traction loss on a slope", not a claim
+that the robot is against real geometry.
 
 ## Developing against it
 

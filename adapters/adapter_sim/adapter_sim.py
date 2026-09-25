@@ -916,10 +916,9 @@ class RobotBridge(
     def escape_tick(self) -> None:
         """Drive one cycle of the escape. Called from the adapter's main loop.
 
-        Ends on any of: enough retreat, the timeout, or the robot failing to
-        make progress — the last meaning it is pinned on real geometry, where
-        reversing harder is the wrong answer and an operator needs to see a
-        stopped robot rather than one grinding against a wall.
+        Ends on enough retreat, timeout, tilt or no progress. A stall can be
+        geometry on level ground or traction loss on a slope; neither should
+        make the robot keep grinding backwards.
         """
         with self._goal_lock:
             escape_from = self._escape_from
@@ -929,6 +928,7 @@ class RobotBridge(
         pose = self.map_pose()
         moved = math.hypot(pose["x"] - escape_from[0], pose["y"] - escape_from[1])
         now = time.monotonic()
+        attitude = self._attitude_sample()
 
         if moved >= ESCAPE_DISTANCE or now - self._escape_started_at > ESCAPE_TIMEOUT_S:
             self._clear_escape()
@@ -936,14 +936,18 @@ class RobotBridge(
         if moved > ESCAPE_STALL_DISTANCE:
             self._escape_progress_at = now
         elif now - self._escape_progress_at > ESCAPE_STALL_S:
+            detail = (
+                "traction loss on a slope"
+                if attitude is not None and attitude.tilt > math.radians(10.0)
+                else "the robot is against real geometry"
+            )
             self.node.get_logger().warn(
                 f"[{self.id}] wedge escape made no progress in "
-                f"{ESCAPE_STALL_S:.1f} s; the robot is against real geometry"
+                f"{ESCAPE_STALL_S:.1f} s; {detail}"
             )
             self._clear_escape()
             return
 
-        attitude = self._attitude_sample()
         if (
             attitude is not None
             and max(abs(attitude.roll), abs(attitude.pitch)) > ESCAPE_MAX_TILT_RAD

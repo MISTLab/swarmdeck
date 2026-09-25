@@ -885,3 +885,35 @@ def test_sim_escape_stops_if_attitude_becomes_tilted(sim_module, clock, monkeypa
     assert bridge.pub_cmd.publish.call_args_list
     assert all(c.args[0].linear.x == 0 for c in bridge.pub_cmd.publish.call_args_list)
     assert bridge._nav_failure_reason == "Failed to make progress"
+
+
+@pytest.mark.parametrize(
+    "roll,pitch,detail",
+    [
+        (0, 0, "against real geometry"),
+        (-12, 0, "traction loss on a slope"),
+        (0, 12, "traction loss on a slope"),
+        (8, 8, "traction loss on a slope"),
+    ],
+)
+def test_sim_escape_stall_diagnostic_distinguishes_slope_traction(
+    sim_module, clock, monkeypatch, roll, pitch, detail
+):
+    monkeypatch.setattr(
+        sim_module, "Twist", lambda: NS(linear=NS(x=0.0), angular=NS(z=0.0))
+    )
+    bridge, generation, _ = _sim_route(sim_module)
+    bridge._clear_escape = sim_module.RobotBridge._clear_escape.__get__(bridge)
+    _sim_attitude(bridge)
+    bridge._finish_goal("failed", generation, reason="Failed to make progress")
+    assert bridge.mode == "recover"
+    clock[0] += 2.6
+    _sim_attitude(bridge, roll_deg=roll, pitch_deg=pitch)
+    bridge.escape_tick()
+    message = bridge.node.get_logger().warn.call_args.args[0]
+    assert "wedge escape made no progress" in message
+    assert detail in message
+    if detail == "traction loss on a slope":
+        assert "against real geometry" not in message
+    assert bridge._escape_from is None
+    assert bridge.pub_cmd.publish.call_args.args[0].linear.x == 0
