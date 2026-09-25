@@ -72,9 +72,15 @@
     was sent but before it handles it. That result precedes the reply, and
     the reply carries its solution clock, so the owner's result has a higher
     clock. The peers (`applied_solution_clock_`) and the bridge
-    (`autonomy/cslam.py`, `order <= max(solution_order, solver_order)`) then
-    adopt the owner's result. At most one result escapes per handover, because
-    a robot shares at most one result per round.
+    (`autonomy/cslam.py`, `solver_rank`) then adopt the owner's result. At most
+    one result escapes per handover, because a robot shares at most one result
+    per round.
+  - At an equal solution clock, the peers and the bridge prefer the result
+    with the election's priority: lowest origin id, then lowest optimizer id
+    (`solution_rank` in `autonomy/cslam.py`, `applied_origin_id_` in the
+    peer). Upstream preferred the higher optimizer id, which is the old owner
+    at a handover. A result that the old and the new owner publish at the same
+    clock therefore resolves to the new owner in either delivery order.
   - Solution clocks, map epochs, the anchor prior and the attitude prior are
     unchanged. When a link appears, the new owner's first solution orders
     after the previous owner's, and the bridge adopts it as a merge (new

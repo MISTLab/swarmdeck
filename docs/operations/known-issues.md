@@ -187,15 +187,21 @@ Consequences and hardware impact:
   learns of a link to a robot with priority in the middle of a round skips
   the round or drops its result. A request for its graph from a robot with
   priority also counts as learning of the link. At most one overlapping
-  result can escape per handover, and it orders before the owner's.
-- Liveness trade-off: a claimed robot does not optimize for two start
-  periods (20 s) after the owner's latest request or result. If the owner
-  keeps asking but keeps leaving the robot out, because their views of the
-  closures disagree, the robot gets no solution until the views agree. The
-  closure topic is reliable and transient-local, so this should last only
-  as long as a delivery delay. The symptom is a robot whose `solutions`
-  in `status.json` stop growing while its peer log shows accepted closures
-  and no result arrives from the owner.
+  result can escape per handover, and it orders before the owner's. At an
+  equal solution clock, peers and the bridge prefer the optimizer with the
+  election's priority (lowest origin id, then lowest optimizer id), so the
+  new owner wins in either delivery order.
+- Liveness trade-off, to be monitored: a claimed robot does not optimize
+  until two start periods (20 s) after the owner's latest request or
+  result. Every new request or result renews the claim. So 20 s is the
+  lifetime after the last renewal, not an overall bound, and scheduling can
+  delay the robot's next solve further. If the owner keeps asking but keeps
+  leaving the robot out, because their views of the closures disagree, the
+  robot gets no solution for as long as the requests continue. The closure
+  topic is reliable and transient-local, so this should last only as long
+  as a delivery delay, but nothing enforces that. Watch for a robot whose
+  `solutions` in `status.json` stop growing while its peer log shows
+  accepted closures and no result arrives from the owner.
 
 Live check (controller): in each peer's mapping `status.json`, `solutions`
 and `solution_results_received` should grow on robots 1-3 after they accept
