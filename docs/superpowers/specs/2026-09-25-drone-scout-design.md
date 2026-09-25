@@ -99,12 +99,17 @@ Success means, on the SubT simulation with 4 ground robots + 1 drone:
 
 ### 3.5 Operator-directed exploration (pits, shafts, drops)
 - Secondary role, on operator command; scouting remains the default.
-- Goals are 3D: a navigate goal (map click with a height, or a camera goal) may lie below the floor the
-  ground robots use (into a pit or down a shaft) or above it (a ledge). MGG aerial mode plans to it; with
-  "Explore if unknown", the drone explores toward it as the ground robots do.
-- "Explore here": the operator marks a region (the pit or shaft, as a box on the map); the drone leaves
-  the auction, explores that region only (MGG's exploration target and bounds), then returns to
-  scouting or hovers, as the operator chose. Its claims are released while it is away.
+- Goals are 3D: a navigate goal (the usual goal click, or a camera goal) may lie below the floor the
+  ground robots use (into a pit or down a shaft) or above it (a ledge). A 3D map click gives the
+  clicked surface's height and the drone flies a fixed height (1 m) above it; a 2D map click keeps the
+  drone's current height. MGG aerial mode plans to it; with "Explore if unknown", the drone explores
+  toward it as the ground robots do.
+- "Explore here": a single click, reusing the goal click. The operator arms "Explore here" for the
+  drone and clicks a point on the map; the usual goal request goes with an "explore here" flag. The
+  drone leaves the auction, flies to the point and explores a default region around it only (MGG's
+  exploration target and bounds; the region's half-width and height range below and above the point
+  come from the drone config), then returns to scouting. Its claims are released while it is away; a
+  button returns it to scouting early. No dialog, no drawn box.
 - The battery reserve still applies: the drone breaks off and returns home when it must, and the UI says
   so.
 - Flying down into a pit or shaft relies on the lidar's vertical field of view and EGO-Planner's 3D
@@ -148,10 +153,16 @@ Success means, on the SubT simulation with 4 ground robots + 1 drone:
   colour when tight); **Takeoff** and **Land** buttons, enabled only in valid states; recharge countdown
   and auto-relaunch indicator.
 - Map: the drone drawn with its height (label or shadow line in 3D); its planned path in 3D.
-- Commands: Return Home, goals and camera goals as for the ground robots, with a height for drone goals
-  (§3.5); a goal while landed asks for a takeoff first; Stop = hover in place (never cut the motors).
-- "Explore here" for the drone: draw a box on the map (with a height range) to send it into a pit,
-  shaft or other region; the card shows it is on an operator task, and a button returns it to scouting.
+- Commands: Return Home, goals and camera goals as for the ground robots, 3D for a drone (§3.5); a goal
+  while landed asks for a takeoff first; Stop = hover in place (never cut the motors).
+- Teleoperation: the drive panel shows Move up and Move down (buttons, and keys beside the drive keys:
+  R / Page Up, F / Page Down) only for robots with the flight capability. The drive command carries an
+  optional vertical velocity; ground robots ignore it. The drone adapter turns forward, turn and
+  vertical commands into a moving position setpoint within its teleop limits (climb and descent
+  speeds, horizontal speed and yaw rate), with the same drive deadman and link watchdog as the ground
+  robots. Releasing the controls, the deadman and a lost link all hover.
+- "Explore here" for the drone: one click on the map (§3.5) sends it into a pit, shaft or other
+  region; the card shows it is on an operator task, and a button returns it to scouting.
 - Alerts: low battery and return started; emergency landing; no safe ground below to land; takeoff
   refused (with the reason); trajectory setpoints lost (hovering).
 

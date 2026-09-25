@@ -23,6 +23,8 @@
 - DDS: **FastDDS by default**; CycloneDDS for EGO's nodes only if the measured lag requires it, and only on an operator decision.
 - License: EGO-Planner-Swarm is **GPL-3.0**; it runs as separate ROS nodes communicating over topics. No SwarmDeck code links against it.
 - Stop = hover in place; **never cut the motors** from an operator stop.
+- Teleop (operator feedback 2026-09-25): the `drive` command gains an optional `vertical` (m/s, up positive) sent to drones only; ground robots ignore it. The drone flies forward/turn/up/down within its teleop limits, with the ground robots' drive deadman; releasing the controls hovers.
+- "Explore here" (operator feedback 2026-09-25) is one goal click with a flag: the drone flies to the point and explores a configured default region around it, then scouts again. No dialog, no drawn box.
 - Pins: ARGoS by `ARGOS_REF` (Dockerfile.argos and docker-compose.yml together), MGG by `MGG_REV` (Dockerfile.mgg, Dockerfile.sim, Dockerfile.robot-ros2 together), EGO by `EGO_REV` (Dockerfile.drone). A branch name is never a pin.
 - Gates for SwarmDeck tasks: `black --check --diff .` (line length 88), `server/.venv/bin/pytest -q` (root `pytest.ini`: server, adapters, swarmdeck_sim, swarmdeck_bringup), `server/.venv/bin/python -m pytest tests/deployment autonomy/tests -q`, and for UI tasks `cd ui && npm run check && npm test && npm run build`. ARGoS fork tasks: CTest `-R '^jolt_'` green. EGO and MGG C++: colcon on `tuf` in `docker run --rm` with `MAKEFLAGS=-j3` and one colcon worker.
 - Run `black` on every Python file a task touches before `black --check --diff .`; the plan's snippets are not pre-formatted to 88 columns.
@@ -47,7 +49,7 @@ These five inputs are implied by the spec but no requirement names them; each ha
 |---|---|---|---|
 | SwarmDeck | `~/Projects/swarmdeck` | `planning-refactor` | — |
 | ARGoS fork | worktree `~/Projects/swarmdeck-lanes/argos-drone` of `~/Projects/argos3` (`git@github.com:beltrame/argos3.git`) | `drone-scout`, created from `wall-traction` at `9e2826f0` (the current `ARGOS_REF`) | `ARGOS_REF` in `deploy/docker/Dockerfile.argos` and `deploy/compose/docker-compose.yml` |
-| EGO-Planner-Swarm fork | `~/Projects/ego-planner-swarm`, GitHub **`MISTLab/ego-planner-swarm`** (a fork of `https://github.com/ZJU-FAST-Lab/ego-planner-swarm` created by the operator) | `swarmdeck`, created from upstream `ros2_version` at `23a8d5a191711dd65633df689bd00f55d4dea8f9` | `EGO_REPO` / `EGO_REV` (full SHA) in `deploy/docker/Dockerfile.drone` |
+| EGO-Planner-Swarm fork | `~/Projects/ego-planner-swarm`, GitHub **`MISTLab/ego-planner-swarm`** (`git@github.com:MISTLab/ego-planner-swarm.git`; an existing fork of `https://github.com/ZJU-FAST-Lab/ego-planner-swarm`) | `swarmdeck`, created from upstream `ros2_version` at `23a8d5a191711dd65633df689bd00f55d4dea8f9` | `EGO_REPO` / `EGO_REV` (full SHA) in `deploy/docker/Dockerfile.drone` |
 | MGGPlanner | lane worktree `~/Projects/swarmdeck-lanes/mgg-drone` of `~/Projects/MGGPlanner` | `drone-hooks`, created from `ros2` **after** the tour/auction plan (`ros2/docs/plans/2026-09-25-tour-exploration.md`) has landed on `ros2` | `MGG_REV` |
 
 - **tuf** (`ssh tuf`, 20 cores, RTX 4070) is the build and measurement host. Its SwarmDeck checkout `~/swarmdeck-ws/swarmdeck` follows `planning-refactor` and accepts `git push tuf planning-refactor` (it refuses if tuf has local edits to tracked files). The SubT assets live in `~/swarmdeck-ws/argos3`. Every live number in this plan is measured on tuf with the simulation at real-time factor ≥ 0.95 (EGO runs on the wall clock; below real time its trajectory runs ahead of the simulated drone).
@@ -72,6 +74,7 @@ SwarmDeck, created:
 | `adapters/ego_route.py` | MGG path → EGO waypoints; EGO progress and failure |
 | `adapters/landing_ground.py` | Ground patch map from the lidar; landing and take-off checks |
 | `adapters/flight_supervisor.py` | Flight orchestration: take-off, landing, return, recharge, alerts |
+| `adapters/drone_teleop.py` | Teleop velocity → moving position setpoint, within limits |
 | `adapters/adapter_sim/drone_bridge.py` | `DroneBridge(RobotBridge)`: the ROS glue |
 | `configs/1drone_subt.yaml`, `configs/5robot_subt_drone.yaml` | Drone-only check scenario; the 4 ground + 1 drone scenario |
 | `scripts/drone_run_report.py` | Live-run success criteria from recorded telemetry |
@@ -89,7 +92,7 @@ MGG, created: `mgg_msgs/srv/PlannerSetExplorationRegion.srv`. Modified: `mgg_cor
 | # | Repo | Delivery step | Task |
 |---|---|---|---|
 | 1 | ARGoS fork | de-risk (a) | Jolt drone against mesh walls and floors (corridor + SubT). **Stop gate** |
-| 2 | SwarmDeck + EGO | de-risk (b) | EGO `ros2_version` builds on Jazzy in `Dockerfile.drone`; fork created and pinned. **Stop gate** |
+| 2 | SwarmDeck + EGO | de-risk (b) | EGO `ros2_version` builds on Jazzy in `Dockerfile.drone`; branch `swarmdeck` created in the MISTLab fork and pinned. **Stop gate** |
 | 3 | SwarmDeck | de-risk (c) | EGO launch and FastDDS probe; measure on tuf. **Operator decision gate** |
 | 4 | ARGoS fork | 1 | Configurable flight limits and arming in the Jolt drone |
 | 5 | SwarmDeck | 1 | `drone` profile, drone lidar, ARGoS session, launch and MGG aerial wiring |
@@ -101,15 +104,15 @@ MGG, created: `mgg_msgs/srv/PlannerSetExplorationRegion.srv`. Modified: `mgg_cor
 | 11 | SwarmDeck | 2 | EGO flies the drone in SubT; final FastDDS measurement |
 | 12 | SwarmDeck | 3 | Drone config, flight states, battery and return budget (ROS-free) |
 | 13 | SwarmDeck | 3 | MGG path → EGO waypoints, EGO progress, landing ground (ROS-free) |
-| 14 | SwarmDeck | 3 | Flight supervisor (ROS-free) |
-| 15 | SwarmDeck | 3 | `DroneBridge`, `flight_command` protocol, server relay and alerts |
+| 14 | SwarmDeck | 3 | Flight supervisor and teleop setpoint (ROS-free) |
+| 15 | SwarmDeck | 3 | `DroneBridge`, `flight_command` protocol, drone teleop (vertical drive), server relay and alerts |
 | 16 | MGG | 4 (after tour/auction) | Exploration region: gain region and `set_exploration_region` |
 | 17 | MGG | 4 (after tour/auction) | Battery reach caps tour costs and bids; bids carry speed |
 | 18 | MGG | 4 (after tour/auction) | Leaving and rejoining the auction |
 | 19 | SwarmDeck | 4 (after 16–18) | Adapter hook-up: reach, leave/rejoin, explore region; `MGG_REV` bump |
 | 20 | SwarmDeck | 5 | Server: drone goals in 3D, explore-region goals |
-| 21 | SwarmDeck | 5 | UI: drone card, flight actions, types |
-| 22 | SwarmDeck | 5 | UI: height-aware drone marker, drone goals and "Explore here" |
+| 21 | SwarmDeck | 5 | UI: drone card, flight actions, Move up / Move down, types |
+| 22 | SwarmDeck | 5 | UI: height-aware drone marker, drone goals and "Explore here" (one click) |
 | 23 | SwarmDeck | 6 | 5-robot SubT scenario, fifth peer, live run and report |
 
 ---
@@ -605,7 +608,7 @@ git commit -m "Test the Jolt drone against mesh walls and floors, in a corridor 
 
 **Interfaces:**
 - Consumes: `ros:jazzy-perception` (PCL, cv_bridge, pcl_conversions, message_filters), `deploy/docker/use-ros-snapshot.sh` (the apt snapshot every SwarmDeck ROS image uses).
-- Produces: Docker targets `deps` (build environment, tagged `swarmdeck-drone-deps:jazzy`, reused by the colcon runs of Tasks 9 and 10) and the final image `swarmdeck-drone:local` with EGO installed in `/opt/ego/install`; build args `EGO_REPO`, `EGO_REV`; the tuf script `/tmp/ego-fork/tuf-run.sh` used in Tasks 9 and 10; the EGO fork at `~/Projects/ego-planner-swarm`, branch `swarmdeck`.
+- Produces: Docker targets `deps` (build environment, tagged `swarmdeck-drone-deps:jazzy`, reused by the colcon runs of Tasks 9 and 10) and the final image `swarmdeck-drone:local` with EGO installed in `/opt/ego/install`; build args `EGO_REPO`, `EGO_REV`; the tuf script `/tmp/ego-fork/tuf-run.sh` used in Tasks 9 and 10; a local clone of the existing fork `MISTLab/ego-planner-swarm` at `~/Projects/ego-planner-swarm` and its new branch `swarmdeck`.
 
 - [ ] **Step 1: Write the failing image test**
 
@@ -714,18 +717,20 @@ Expected: `ego_planner ego_planner_node` and `ego_planner traj_server`, then the
 - [ ] **Step 6: STOP gate (b), or minimal Jazzy fixes**
 
 If the build fails, classify the errors from the build log:
-- **Mechanical Jazzy API changes** (a header renamed with the same content, e.g. `cv_bridge/cv_bridge.h` → `cv_bridge/cv_bridge.hpp`; a deprecated-now-removed typedef such as `ConstPtr` → `ConstSharedPtr`; `std::unary_function` in `plan_env/include/plan_env/grid_map.h` → drop the base class): fix them in the fork (Step 7 creates it first), one commit per kind of change, rebuild with `EGO_REPO`/`EGO_REV` pointing at the fork.
+- **Mechanical Jazzy API changes** (a header renamed with the same content, e.g. `cv_bridge/cv_bridge.h` → `cv_bridge/cv_bridge.hpp`; a deprecated-now-removed typedef such as `ConstPtr` → `ConstSharedPtr`; `std::unary_function` in `plan_env/include/plan_env/grid_map.h` → drop the base class): fix them on the fork's `swarmdeck` branch (do Step 7 first to clone it and create the branch), one commit per kind of change, rebuild with `EGO_REPO`/`EGO_REV` pointing at the fork.
 - **Anything else** (a missing dependency with no Jazzy package, link errors in PCL/VTK, code that needs redesign): **stop and report** to the supervisor with the first 40 error lines (`contact_supervisor`, reason `need_decision`). The flight chain depends on EGO building on Jazzy.
 
-- [ ] **Step 7: Create and pin the fork**
+- [ ] **Step 7: Branch and pin the fork**
 
-The operator creates `https://github.com/MISTLab/ego-planner-swarm` as a GitHub fork of `ZJU-FAST-Lab/ego-planner-swarm` (ask through `contact_supervisor`, reason `need_decision`, if it does not exist yet, and wait). Then:
+The fork exists: `https://github.com/MISTLab/ego-planner-swarm` (`git@github.com:MISTLab/ego-planner-swarm.git`), a GitHub fork of `ZJU-FAST-Lab/ego-planner-swarm`. It carries only `master` (checked 2026-09-25), so `ros2_version` is fetched from upstream. Clone it and create the `swarmdeck` branch from upstream `ros2_version` at `23a8d5a`. If `git ls-remote --heads origin swarmdeck` already prints a branch, stop and report it to the supervisor instead of overwriting it.
 
 ```bash
 git clone git@github.com:MISTLab/ego-planner-swarm.git ~/Projects/ego-planner-swarm
 cd ~/Projects/ego-planner-swarm
+git ls-remote --heads origin swarmdeck   # expected: no output
 git remote add upstream https://github.com/ZJU-FAST-Lab/ego-planner-swarm.git
 git fetch upstream
+git merge-base --is-ancestor 23a8d5a191711dd65633df689bd00f55d4dea8f9 upstream/ros2_version
 git checkout -b swarmdeck 23a8d5a191711dd65633df689bd00f55d4dea8f9
 git push -u origin swarmdeck
 git rev-parse HEAD
@@ -5944,7 +5949,7 @@ Tasks 12–14 are ROS-free modules in `adapters/`, tested with plain pytest; Tas
 **Interfaces:**
 - Consumes: `spawn_fleet.FlightSpec` (Task 5) — passed in as an object with `cruise_mps`, `max_mps`, `height_band_m`, `takeoff_height_m`.
 - Produces:
-  - `drone_config`: `@dataclass(frozen=True) BatteryConfig(flight_time_s=1200.0, speed_coeff=0.15, climb_coeff=0.5, climb_ref_mps=1.0, recharge_s=300.0, takeoff_min=0.40, auto_relaunch=False, reserve_s=120.0, critical_s=60.0, route_factor=1.3, straight_factor=1.5, warn_margin_s=180.0)`; `@dataclass(frozen=True) DroneConfig(cruise_mps=3.0, max_mps=5.0, height_band_m=(0.8, 2.5), takeoff_height_m=1.2, climb_mps=0.8, descent_mps=0.4, takeoff_hold_s=2.0, touchdown_speed_mps=0.05, home_tolerance_m=1.0, footprint_radius_m=0.354, base_height_m=0.125, battery=BatteryConfig())` with `landing_s(height_m: float) -> float` and `DroneConfig.from_session(fleet_cfg, flight_spec, footprint_radius_m, base_height_m) -> DroneConfig` (reads `fleet.drone`, keys `height_band_m`, `takeoff_height_m`, `climb_mps`, `descent_mps`, `battery` with the `BatteryConfig` field names).
+  - `drone_config`: `@dataclass(frozen=True) BatteryConfig(flight_time_s=1200.0, speed_coeff=0.15, climb_coeff=0.5, climb_ref_mps=1.0, recharge_s=300.0, takeoff_min=0.40, auto_relaunch=False, reserve_s=120.0, critical_s=60.0, route_factor=1.3, straight_factor=1.5, warn_margin_s=180.0)`; `@dataclass(frozen=True) DroneConfig(cruise_mps=3.0, max_mps=5.0, height_band_m=(0.8, 2.5), takeoff_height_m=1.2, climb_mps=0.8, descent_mps=0.4, takeoff_hold_s=2.0, touchdown_speed_mps=0.05, home_tolerance_m=1.0, footprint_radius_m=0.354, base_height_m=0.125, explore_half_extent_m=5.0, explore_below_m=10.0, explore_above_m=2.0, teleop_mps=1.0, teleop_yaw_rate_rps=1.0, battery=BatteryConfig())` with `landing_s(height_m: float) -> float` and `DroneConfig.from_session(fleet_cfg, flight_spec, footprint_radius_m, base_height_m) -> DroneConfig` (reads `fleet.drone`, keys `height_band_m`, `takeoff_height_m`, `climb_mps`, `descent_mps`, `explore_half_extent_m`, `explore_below_m`, `explore_above_m`, `teleop_mps`, `battery` with the `BatteryConfig` field names). The `explore_*` fields are the default "Explore here" region around the clicked point (§3.5); `teleop_*` bound the drone's teleoperation (§5).
   - `flight_state`: `LANDED`, `TAKING_OFF`, `FLYING`, `RETURNING`, `LANDING`, `EMERGENCY_LANDING` (the spec's names), `FLIGHT_STATES`, `AIRBORNE: frozenset`, `class FlightStateError(ValueError)`, `class FlightStateMachine(now=0.0)` with `state`, `since`, `can(new) -> bool`, `go(new, now)`; `@dataclass(frozen=True) TakeoffCheck(allowed: bool, reason: str | None = None)`; `takeoff_check(state, battery_fraction, takeoff_min, space_above_clear, recharge_remaining_s) -> TakeoffCheck`.
   - `drone_battery`: `drain_multiplier(config, speed_mps, climb_mps, cruise_mps) -> float`; `class DroneBattery(config, cruise_mps, charge=1.0)` with `charge`, `step(dt_s, armed, speed_mps, climb_mps)`, `remaining_flight_s() -> float`, `start_recharge(now)`, `recharge_remaining_s(now) -> float | None`, `update_recharge(now) -> bool`; `time_needed_home(config, route_length_m: float | None, straight_m: float, cruise_mps: float, landing_s: float) -> float`; `NO_ACTION = "none"`, `RETURN = "return"`, `LAND_NOW = "land_now"`; `@dataclass(frozen=True) BatteryVerdict(remaining_s, needed_s, margin_s, action, warning)`; `battery_verdict(config, remaining_s, needed_s) -> BatteryVerdict`.
 
@@ -6000,6 +6005,34 @@ def test_session_config_overrides_battery_and_flight():
     ],
 )
 def test_mistakes_in_the_session_config_are_refused(fleet):
+    with pytest.raises(ValueError):
+        DroneConfig.from_session(fleet, FLIGHT, 0.354, 0.125)
+
+
+def test_explore_here_region_and_teleop_limits_have_defaults_and_can_be_set():
+    config = DroneConfig.from_session({}, FLIGHT, 0.354, 0.125)
+    assert (
+        config.explore_half_extent_m,
+        config.explore_below_m,
+        config.explore_above_m,
+    ) == (5.0, 10.0, 2.0)
+    assert (config.teleop_mps, config.teleop_yaw_rate_rps) == (1.0, 1.0)
+    fleet = {"drone": {"explore_half_extent_m": 8, "explore_below_m": 0, "teleop_mps": 0.5}}
+    config = DroneConfig.from_session(fleet, FLIGHT, 0.354, 0.125)
+    assert (config.explore_half_extent_m, config.explore_below_m) == (8.0, 0.0)
+    assert config.teleop_mps == 0.5
+
+
+@pytest.mark.parametrize(
+    "fleet",
+    [
+        {"drone": {"explore_half_extent_m": 0}},
+        {"drone": {"explore_below_m": -1}},
+        {"drone": {"explore_below_m": 0, "explore_above_m": 0}},
+        {"drone": {"teleop_mps": 0}},
+    ],
+)
+def test_an_empty_explore_region_or_no_teleop_speed_is_refused(fleet):
     with pytest.raises(ValueError):
         DroneConfig.from_session(fleet, FLIGHT, 0.354, 0.125)
 
@@ -6182,6 +6215,11 @@ config may adjust the mission under `fleet.drone`:
       drone:
         takeoff_height_m: 1.2
         height_band_m: [0.8, 2.5]
+        # "Explore here": the box around the clicked point.
+        explore_half_extent_m: 5.0
+        explore_below_m: 10.0
+        explore_above_m: 2.0
+        teleop_mps: 1.0          # teleoperation speed along the heading
         battery:
           recharge_s: 300        # 0 = instant swap
           auto_relaunch: true
@@ -6262,6 +6300,15 @@ class DroneConfig:
     home_tolerance_m: float = 1.0
     footprint_radius_m: float = 0.354
     base_height_m: float = 0.125
+    # "Explore here" (§3.5): the region explored around the clicked point,
+    # +/- half extent horizontally, below and above it vertically.
+    explore_half_extent_m: float = 5.0
+    explore_below_m: float = 10.0
+    explore_above_m: float = 2.0
+    # Teleoperation (§5): speed along the heading and yaw rate. Climb and
+    # descent use climb_mps and descent_mps.
+    teleop_mps: float = 1.0
+    teleop_yaw_rate_rps: float = 1.0
     battery: BatteryConfig = field(default_factory=BatteryConfig)
 
     def __post_init__(self) -> None:
@@ -6272,6 +6319,14 @@ class DroneConfig:
             raise ValueError("drone takeoff_height_m must lie in the height band")
         if self.climb_mps <= 0.0 or self.descent_mps <= 0.0:
             raise ValueError("drone climb and descent speeds must be > 0")
+        if self.explore_half_extent_m <= 0.0:
+            raise ValueError("drone explore_half_extent_m must be > 0")
+        if self.explore_below_m < 0.0 or self.explore_above_m < 0.0:
+            raise ValueError("drone explore_below_m and explore_above_m must be >= 0")
+        if self.explore_below_m + self.explore_above_m <= 0.0:
+            raise ValueError("the drone's explore region needs a height range")
+        if self.teleop_mps <= 0.0 or self.teleop_yaw_rate_rps <= 0.0:
+            raise ValueError("drone teleop speeds must be > 0")
 
     def landing_s(self, height_m: float) -> float:
         """Time to descend `height_m` and settle."""
@@ -6287,7 +6342,15 @@ class DroneConfig:
     ) -> "DroneConfig":
         block = dict((fleet_cfg or {}).get("drone") or {})
         battery_block = dict(block.pop("battery", None) or {})
-        allowed = {"height_band_m", "takeoff_height_m", "climb_mps", "descent_mps"}
+        numbers = (
+            "climb_mps",
+            "descent_mps",
+            "explore_half_extent_m",
+            "explore_below_m",
+            "explore_above_m",
+            "teleop_mps",
+        )
+        allowed = {"height_band_m", "takeoff_height_m", *numbers}
         unknown = set(block) - allowed
         if unknown:
             raise ValueError(f"unknown fleet.drone keys {sorted(unknown)}")
@@ -6312,7 +6375,7 @@ class DroneConfig:
             raise ValueError("fleet.drone.height_band_m must be [low, high]")
         extra = {
             name: _number(block[name], f"fleet.drone.{name}")
-            for name in ("climb_mps", "descent_mps")
+            for name in numbers
             if name in block
         }
         return cls(
@@ -7140,13 +7203,14 @@ Expected: all pass before the commit.
 
 ---
 
-### Task 14: The flight supervisor
+### Task 14: The flight supervisor and the teleop setpoint
 
 **Repo:** SwarmDeck `planning-refactor`.
 
 **Files:**
 - Create: `adapters/flight_supervisor.py`
 - Create: `adapters/test/test_flight_supervisor.py`
+- Create: `adapters/drone_teleop.py`, `adapters/test/test_drone_teleop.py`
 
 **Interfaces:**
 - Consumes: Task 12 (`DroneConfig`, `BatteryConfig`, `DroneBattery`, `battery_verdict`, `time_needed_home`, `LAND_NOW`, `RETURN`, flight states, `FlightStateMachine`, `takeoff_check`); Task 13 (`LandingCheck`).
@@ -7155,6 +7219,7 @@ Expected: all pass before the commit.
   - `@dataclass(frozen=True) FlightAlert(code, level, message)`; alert codes `takeoff_refused`, `no_safe_ground`, `low_battery_return`, `battery_margin`, `emergency_landing`, `collision`, `setpoints_lost`, `return_retry`, `return_failed`, `recharging`.
   - `@dataclass(frozen=True) FlightInputs(now, pose: tuple[float, float, float, float], speed_mps=0.0, climb_mps=0.0, armed=False, colliding=False, exploring=False, home: tuple[float, float, float] | None = None, home_route_m: float | None = None, setpoints_lost=False)`.
   - `LANDED_REASON = "the drone is landed; take off first"`.
+  - `drone_teleop` (Step 4): `@dataclass(frozen=True) TeleopCommand(forward_mps, yaw_rate_rps, climb_mps)` with `moving`; `teleop_command(linear, angular, vertical, config: DroneConfig) -> TeleopCommand`; `MAX_STEP_S = 0.2`; `class TeleopSetpoint(leash_m=1.0, clearance_m=0.5)` with `active`, `start(pose, now)`, `stop()`, `step(now, pose, command, ground_z: float | None) -> Hold`.
   - `class FlightSupervisor(config: DroneConfig, battery: DroneBattery, now: float = 0.0)`: `state`, `operator_task`, `alerts() -> list[FlightAlert]`, `route_refusal(objective: str) -> str | None`, `takeoff(inputs, space_above_clear) -> tuple[str | None, list]`, `land(inputs, site: LandingCheck) -> tuple[str | None, list]`, `operator_return(inputs) -> tuple[str | None, list]`, `stop(inputs) -> list`, `route_finished(inputs, objective, succeeded, home_site: LandingCheck | None) -> list`, `tick(inputs, space_above_clear: bool = False) -> list`, `telemetry(now, z: float | None = None) -> dict` (keys `state`, `battery_pct`, `remaining_s`, `needed_home_s`, `margin_s`, `margin_warning`, `recharge_remaining_s`, `auto_relaunch`, `operator_task`, `height_m`, `alerts`).
 
 - [ ] **Step 1: Write the failing tests**
@@ -7858,20 +7923,211 @@ class FlightSupervisor:
         return [Arm(False)]
 ```
 
-- [ ] **Step 4: Run the tests and commit**
+- [ ] **Step 4: The teleop setpoint (Move up / Move down, §5)**
 
-```bash
-server/.venv/bin/pytest adapters/test/test_flight_supervisor.py -q
-black adapters/flight_supervisor.py adapters/test/test_flight_supervisor.py
-git add adapters/flight_supervisor.py adapters/test/test_flight_supervisor.py
-git commit -m "Orchestrate the drone's take-off, landing, return, recharge and relaunch"
+The flight system takes positions, so the drone's teleoperation moves a position setpoint at the commanded velocity. Create `adapters/test/test_drone_teleop.py`:
+
+```python
+"""Drone teleoperation as a moving position setpoint."""
+
+import math
+
+import pytest
+
+from adapters.drone_config import DroneConfig
+from adapters.drone_teleop import TeleopCommand, TeleopSetpoint, teleop_command
+
+CONFIG = DroneConfig()
+
+
+def test_commands_are_held_within_the_teleop_limits():
+    assert teleop_command(9.0, -9.0, 9.0, CONFIG) == TeleopCommand(
+        CONFIG.teleop_mps, -CONFIG.teleop_yaw_rate_rps, CONFIG.climb_mps
+    )
+    assert teleop_command(0, 0, -9.0, CONFIG).climb_mps == -CONFIG.descent_mps
+    assert teleop_command(float("nan"), "x", None, CONFIG) == TeleopCommand(
+        0.0, 0.0, 0.0
+    )
+    assert not teleop_command(0, 0, 0, CONFIG).moving
+    assert teleop_command(0, 0, 0.2, CONFIG).moving
+
+
+def test_move_up_raises_the_setpoint_at_the_climb_rate():
+    teleop = TeleopSetpoint()
+    teleop.start((1.0, 2.0, 1.3, 0.0), now=0.0)
+    hold = teleop.step(0.1, (1.0, 2.0, 1.3, 0.0), TeleopCommand(0.0, 0.0, 0.8), 0.0)
+    assert (hold.x, hold.y, hold.yaw) == (1.0, 2.0, 0.0)
+    assert hold.z == pytest.approx(1.38)
+
+
+def test_forward_follows_the_heading_and_turns_at_the_yaw_rate():
+    teleop = TeleopSetpoint()
+    here = (0.0, 0.0, 1.3, math.pi / 2)
+    teleop.start(here, now=0.0)
+    hold = teleop.step(0.2, here, TeleopCommand(1.0, 0.5, 0.0), None)
+    heading = math.pi / 2 + 0.1
+    assert hold.yaw == pytest.approx(heading)
+    assert hold.x == pytest.approx(0.2 * math.cos(heading))
+    assert hold.y == pytest.approx(0.2 * math.sin(heading))
+    assert hold.z == pytest.approx(1.3)
+
+
+def test_the_setpoint_stays_on_a_leash_to_a_drone_held_back():
+    teleop = TeleopSetpoint(leash_m=1.0)
+    here = (0.0, 0.0, 1.3, 0.0)  # against a wall: the drone does not move
+    teleop.start(here, now=0.0)
+    for i in range(1, 51):
+        hold = teleop.step(i * 0.1, here, TeleopCommand(1.0, 0.0, 0.8), None)
+    assert hold.x == pytest.approx(1.0) and hold.z == pytest.approx(2.3)
+
+
+def test_move_down_stops_short_of_observed_ground_but_not_over_a_shaft():
+    here = (0.0, 0.0, 0.7, 0.0)
+    down = TeleopCommand(0.0, 0.0, -0.4)
+    teleop = TeleopSetpoint(clearance_m=0.5)
+    teleop.start(here, now=0.0)
+    assert teleop.step(0.2, here, down, 0.15).z == pytest.approx(0.65)
+    shaft = TeleopSetpoint(clearance_m=0.5)
+    shaft.start(here, now=0.0)
+    assert shaft.step(0.2, here, down, None).z == pytest.approx(0.62)
+
+
+def test_a_late_step_moves_at_most_max_step():
+    teleop = TeleopSetpoint()
+    teleop.start((0.0, 0.0, 1.3, 0.0), now=0.0)
+    hold = teleop.step(5.0, (0.0, 0.0, 1.3, 0.0), TeleopCommand(0.0, 0.0, 0.8), None)
+    assert hold.z == pytest.approx(1.3 + 0.8 * 0.2)
+    teleop.stop()
+    assert not teleop.active
 ```
 
-Expected: 18 passed before the commit.
+Run: `server/.venv/bin/pytest adapters/test/test_drone_teleop.py -q`
+Expected: FAIL (`ModuleNotFoundError: No module named 'adapters.drone_teleop'`).
+
+Create `adapters/drone_teleop.py`:
+
+```python
+"""Drone teleoperation (drone scout design §5): velocity commands become a
+moving position setpoint.
+
+The flight system takes positions (the PX4 offboard shape), so a held drive
+key moves the adapter setpoint at the commanded velocity: forward along the
+heading, a yaw rate, and a climb or descent (Move up / Move down). The
+setpoint is kept on a leash to the drone, so a drone held back by a wall or
+its controller's lag never has a setpoint running away from it, and above
+observed ground by a clearance, so Move down stops short of the floor; over
+unobserved ground (a shaft) it keeps descending. Landing is the Land
+button's job. Releasing the keys, the drive deadman and the link watchdog
+all end in a hover (the bridge's `drive(0, 0)`).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+
+from adapters.drone_config import DroneConfig
+from adapters.flight_supervisor import Hold
+
+# A late timer tick never moves the setpoint more than this much time's worth.
+MAX_STEP_S = 0.2
+
+
+@dataclass(frozen=True)
+class TeleopCommand:
+    forward_mps: float
+    yaw_rate_rps: float
+    climb_mps: float
+
+    @property
+    def moving(self) -> bool:
+        return any(
+            abs(v) > 1e-3 for v in (self.forward_mps, self.yaw_rate_rps, self.climb_mps)
+        )
+
+
+def _bounded(value, low: float, high: float) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(number):
+        return 0.0
+    return min(high, max(low, number))
+
+
+def teleop_command(linear, angular, vertical, config: DroneConfig) -> TeleopCommand:
+    """The operator's drive command within the drone's teleop limits:
+    teleop_mps along the heading, teleop_yaw_rate_rps, a climb of at most
+    climb_mps and a descent of at most descent_mps. Non-numbers are zero."""
+    return TeleopCommand(
+        _bounded(linear, -config.teleop_mps, config.teleop_mps),
+        _bounded(angular, -config.teleop_yaw_rate_rps, config.teleop_yaw_rate_rps),
+        _bounded(vertical, -config.descent_mps, config.climb_mps),
+    )
+
+
+class TeleopSetpoint:
+    def __init__(self, leash_m: float = 1.0, clearance_m: float = 0.5) -> None:
+        self.leash_m = leash_m
+        self.clearance_m = clearance_m
+        self._target: tuple[float, float, float, float] | None = None
+        self._last: float = 0.0
+
+    @property
+    def active(self) -> bool:
+        return self._target is not None
+
+    def start(self, pose, now: float) -> None:
+        x, y, z, yaw = (float(v) for v in pose)
+        self._target = (x, y, z, yaw)
+        self._last = now
+
+    def stop(self) -> None:
+        self._target = None
+
+    def step(self, now: float, pose, command: TeleopCommand, ground_z) -> Hold:
+        """Advance the setpoint by `command` since the last step."""
+        if self._target is None:
+            self.start(pose, now)
+        dt = min(MAX_STEP_S, max(0.0, now - self._last))
+        self._last = now
+        x, y, z, yaw = self._target
+        yaw = math.remainder(yaw + command.yaw_rate_rps * dt, math.tau)
+        x += command.forward_mps * math.cos(yaw) * dt
+        y += command.forward_mps * math.sin(yaw) * dt
+        z += command.climb_mps * dt
+        px, py, pz, _yaw = pose
+        dx, dy = x - px, y - py
+        reach = math.hypot(dx, dy)
+        if reach > self.leash_m:
+            x, y = px + dx * self.leash_m / reach, py + dy * self.leash_m / reach
+        z = min(pz + self.leash_m, max(pz - self.leash_m, z))
+        if ground_z is not None:
+            z = max(z, ground_z + self.clearance_m)
+        self._target = (x, y, z, yaw)
+        return Hold(x, y, z, yaw)
+```
+
+Run: `server/.venv/bin/pytest adapters/test/test_drone_teleop.py -q`
+Expected: 6 passed.
+
+- [ ] **Step 5: Run the tests and commit**
+
+```bash
+server/.venv/bin/pytest adapters/test/test_flight_supervisor.py adapters/test/test_drone_teleop.py -q
+black adapters/flight_supervisor.py adapters/test/test_flight_supervisor.py \
+  adapters/drone_teleop.py adapters/test/test_drone_teleop.py
+git add adapters/flight_supervisor.py adapters/test/test_flight_supervisor.py \
+  adapters/drone_teleop.py adapters/test/test_drone_teleop.py
+git commit -m "Orchestrate the drone's take-off, landing, return, recharge and relaunch; add its teleop setpoint"
+```
+
+Expected: 24 passed before the commit (18 supervisor, 6 teleop).
 
 ---
 
-### Task 15: `DroneBridge`, the `flight_command` protocol, and the server relay
+### Task 15: `DroneBridge`, the `flight_command` protocol, drone teleop, and the server relay
 
 **Repo:** SwarmDeck `planning-refactor`.
 
@@ -7885,12 +8141,12 @@ Expected: 18 passed before the commit.
 - Create: `server/tests/test_flight_relay.py`
 
 **Interfaces:**
-- Consumes: Tasks 12–14 (all of `drone_config`, `drone_battery`, `flight_state`, `ego_route`, `landing_ground`, `flight_supervisor`); Task 13's `MggObjectivePlanning.probe_home_route`; `RobotBridge` and its mixins (`_goal_lock`, `_goal_generation`, `_goal_handle`, `_follow_path_display`, `_reset_route_watchdog`, `set_nav_status_if_current`, `link_watchdog`); topics from Tasks 6, 7 and 9: `/<robot>/ego/goal`, `/<robot>/ego/cancel`, `/<robot>/ego/planning/fsm_state`, `/<robot>/flight/{setpoint_source,adapter_setpoint,arm,armed,collision,setpoint_status}`, `/<robot>/scan/points_odom`.
+- Consumes: Tasks 12–14 (all of `drone_config`, `drone_battery`, `flight_state`, `ego_route`, `landing_ground`, `flight_supervisor`, `drone_teleop`); Task 13's `MggObjectivePlanning.probe_home_route`; `RobotBridge` and its mixins (`_goal_lock`, `_goal_generation`, `_goal_handle`, `_follow_path_display`, `_reset_route_watchdog`, `set_nav_status_if_current`, `link_watchdog`); topics from Tasks 6, 7 and 9: `/<robot>/ego/goal`, `/<robot>/ego/cancel`, `/<robot>/ego/planning/fsm_state`, `/<robot>/flight/{setpoint_source,adapter_setpoint,arm,armed,collision,setpoint_status}`, `/<robot>/scan/points_odom`.
 - Produces:
-  - `class DroneBridge(RobotBridge)` in `adapters/adapter_sim/drone_bridge.py`, constructed as `DroneBridge(node, robot_id, http_url, platform, *, fleet_cfg=None, **RobotBridge kwargs)`; overrides `follow_path`, `_cancel_nav`, `stop`, `drive`, `navigation_ready`, `recover_nav_if_down`, `_fail_route_progress`, `_on_odom`, `capabilities`, `state`; adds `flight_command(action, region=None, then=None, goal=None) -> str | None`, `objective_claimed(objective, generation)`, `leave_fleet()`, `rejoin_fleet()`, attributes `supervisor`, `battery_model`, `flight_config`, `ground`. Capabilities add `flight` and `battery`.
-  - Adapter protocol: capability `flight`; command `{"type": "flight_command", "action": "takeoff" | "land"}` (Task 19 adds `explore_region` and `resume_scouting`); `robot_state.flight` (the supervisor's telemetry dict) and `robot_state.battery` (fraction); `robot_state.pose.z`.
-  - `adapters.session`: `flight_command` dispatch; optional bridge hook `objective_claimed(objective, generation)` called right after a planner claim.
-  - Server: `Robot.flight: dict | None`; GUI message `{"type": "flight_command", "robot_id", "action"}` relayed to robots with the `flight` capability; `gui_socket.FLIGHT_ACTIONS`, `gui_socket.flight_command_message(msg) -> dict | None`; `state.sync_flight_alerts(robot)` raising `flight_<robot>_<code>` alerts from `robot_state.flight.alerts`.
+  - `class DroneBridge(RobotBridge)` in `adapters/adapter_sim/drone_bridge.py`, constructed as `DroneBridge(node, robot_id, http_url, platform, *, fleet_cfg=None, **RobotBridge kwargs)`; overrides `follow_path`, `_cancel_nav`, `stop`, `drive(linear, angular, vertical=0.0)`, `note_drive_command(linear, angular, vertical=0.0)`, `drive_watchdog`, `_watchdogs`, `navigation_ready`, `recover_nav_if_down`, `_fail_route_progress`, `_on_odom`, `capabilities`, `state`; adds `flight_command(action, goal=None) -> str | None`, `objective_claimed(objective, generation)`, `leave_fleet()`, `rejoin_fleet()`, `_teleop_tick()`, attributes `supervisor`, `battery_model`, `flight_config`, `ground`, `teleop` (a `TeleopSetpoint`), class attribute `drives_vertically = True`. Capabilities add `flight` and `battery`.
+  - Adapter protocol: capability `flight`; command `{"type": "flight_command", "action": "takeoff" | "land"}` (Task 19 adds `explore_region` and `resume_scouting`); `robot_state.flight` (the supervisor's telemetry dict) and `robot_state.battery` (fraction); `robot_state.pose.z`; the `drive` command's optional `vertical` (m/s, up positive), sent only to robots with `flight`.
+  - `adapters.session`: `flight_command` dispatch (`fn(action, goal=msg.get("goal"))`); optional bridge hook `objective_claimed(objective, generation)` called right after a planner claim; `drive` passes `vertical` as a third argument only to bridges with `drives_vertically`; a drive with only `vertical` set counts as moving for the map-epoch fence.
+  - Server: `Robot.flight: dict | None`; GUI message `{"type": "flight_command", "robot_id", "action"}` relayed to robots with the `flight` capability; `gui_socket.FLIGHT_ACTIONS`, `gui_socket.flight_command_message(msg) -> dict | None`; `gui_socket.VERTICAL_LIMIT_MPS = 1.0`, `gui_socket.drive_message(msg, flight: bool) -> dict | None` (the GUI drive payload's optional `vertical` kept only for a drone); `Registry.send` counts a `vertical`-only drive as moving; `state.sync_flight_alerts(robot)` raising `flight_<robot>_<code>` alerts from `robot_state.flight.alerts`.
 
 - [ ] **Step 1: Write the failing bridge tests**
 
@@ -7909,6 +8165,7 @@ import pytest
 
 from adapters.drone_battery import DroneBattery
 from adapters.drone_config import DroneConfig
+from adapters.drone_teleop import TeleopSetpoint
 from adapters.ego_route import EgoRoute
 from adapters.exploration import PlannerPath, PlannerPose
 from adapters.flight_state import FLYING, LANDED, RETURNING
@@ -7967,6 +8224,9 @@ def make_bridge(drone_module, sim_module, state=FLYING):
     bridge._objectives = {}
     bridge._route_objective = None
     bridge._return_generation = None
+    bridge.teleop = TeleopSetpoint()
+    bridge._teleop_command = None
+    bridge._last_drive_at = 0.0
     bridge.map_pose = lambda: {"x": 1.0, "y": 2.0, "z": 1.3, "yaw": 0.5}
     for name in (
         "_publish_source",
@@ -8065,6 +8325,46 @@ def test_link_loss_hovers_and_stays_armed(drone_module, sim_module):
     assert bridge.supervisor.state == FLYING
 
 
+def test_move_up_climbs_within_limits_and_release_hovers(drone_module, sim_module):
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.drive(0.0, 0.0, 5.0)
+    assert bridge.mode == "teleop" and bridge.teleop.active
+    assert bridge._teleop_command.climb_mps == bridge.flight_config.climb_mps
+    bridge._teleop_tick()
+    hold = bridge._publish_setpoint.call_args.args[0]
+    assert (hold.x, hold.y) == (1.0, 2.0) and hold.z >= 1.3
+    bridge._publish_source.assert_called_with("adapter")
+    bridge.drive(0.0, 0.0)
+    assert bridge.mode == "idle" and not bridge.teleop.active
+    bridge._publish_setpoint.assert_called_with(Hold(1.0, 2.0, 1.3, 0.5))
+
+
+def test_the_deadman_hovers_a_drone_whose_teleop_input_stopped(
+    drone_module, sim_module
+):
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.drive(0.5, 0.0, -0.3)
+    bridge._last_drive_at = time.monotonic() - 10.0
+    bridge.drive_watchdog()
+    assert bridge.mode == "idle" and not bridge.teleop.active
+    bridge._publish_setpoint.assert_called_with(Hold(1.0, 2.0, 1.3, 0.5))
+
+
+def test_a_latched_drive_keeps_its_vertical_speed(drone_module, sim_module):
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.note_drive_command(0.0, 0.0, 0.4)
+    bridge.apply_pending_drive()
+    assert bridge._teleop_command.climb_mps == pytest.approx(0.4)
+
+
+def test_teleop_is_ignored_unless_flying(drone_module, sim_module):
+    for state in (LANDED, RETURNING):
+        bridge = make_bridge(drone_module, sim_module, state=state)
+        bridge.drive(0.5, 0.0, 0.5)
+        assert bridge.mode != "teleop" and not bridge.teleop.active
+        bridge._publish_setpoint.assert_not_called()
+
+
 def test_stop_hovers_in_place(drone_module, sim_module):
     bridge = make_bridge(drone_module, sim_module, state=RETURNING)
     bridge.stop()
@@ -8129,8 +8429,41 @@ def test_flight_commands_reach_the_bridge():
         )
 
     asyncio.run(run())
-    bridge.flight_command.assert_called_once_with(
-        "takeoff", region=None, then=None, goal=None
+    bridge.flight_command.assert_called_once_with("takeoff", goal=None)
+
+
+def test_only_a_drone_hears_the_vertical_speed_of_a_drive():
+    from unittest.mock import Mock
+    from types import SimpleNamespace
+
+    drone = SimpleNamespace(
+        drives_vertically=True, drive=Mock(), note_drive_command=Mock()
+    )
+    ground = SimpleNamespace(drive=Mock(), note_drive_command=Mock())
+    msg = {"type": "drive", "linear": 0.0, "angular": 0.0, "vertical": 0.3}
+
+    async def run():
+        await dispatch_command(drone, dict(msg), asyncio.get_running_loop())
+        await dispatch_command(ground, dict(msg), asyncio.get_running_loop())
+
+    asyncio.run(run())
+    drone.drive.assert_called_once_with(0.0, 0.0, 0.3)
+    drone.note_drive_command.assert_called_once_with(0.0, 0.0, 0.3)
+    ground.drive.assert_called_once_with(0.0, 0.0)
+
+
+def test_a_vertical_only_drive_is_fenced_by_the_map_epoch():
+    from types import SimpleNamespace
+
+    from adapters.session import command_matches_map_epoch
+
+    reader = SimpleNamespace(current=lambda: None)
+    bridge = SimpleNamespace(_mapping_authority=reader)
+    assert not command_matches_map_epoch(
+        bridge, {"type": "drive", "linear": 0, "angular": 0, "vertical": 0.3}
+    )
+    assert command_matches_map_epoch(
+        bridge, {"type": "drive", "linear": 0, "angular": 0, "vertical": 0}
     )
 
 
@@ -8194,6 +8527,31 @@ def test_only_known_flight_actions_are_relayed():
     assert gui_socket.flight_command_message({"action": "disarm"}) is None
 
 
+def test_a_drive_keeps_its_vertical_speed_only_for_a_drone():
+    msg = {"payload": {"linear": 0.3, "angular": 0.0, "vertical": 5.0}}
+    assert gui_socket.drive_message(msg, flight=True) == {
+        "type": "drive",
+        "linear": 0.3,
+        "angular": 0.0,
+        "vertical": gui_socket.VERTICAL_LIMIT_MPS,
+    }
+    assert "vertical" not in gui_socket.drive_message(msg, flight=False)
+    down = {"payload": {"linear": 0, "angular": 0, "vertical": -0.4}}
+    assert gui_socket.drive_message(down, flight=True)["vertical"] == -0.4
+    junk = {"payload": {"linear": 0, "angular": 0, "vertical": float("nan")}}
+    assert gui_socket.drive_message(junk, flight=True)["vertical"] == 0.0
+    assert gui_socket.drive_message({"payload": {"linear": "x"}}, flight=True) is None
+
+
+def test_a_vertical_only_drive_is_a_moving_command():
+    registry = Registry(command_guard=lambda robot_id: True)
+    registry.hello({"robot_id": "robot_4", "capabilities": ["flight"]}, Sink())
+    climb = {"type": "drive", "linear": 0.0, "angular": 0.0, "vertical": 0.5}
+    hover = {"type": "drive", "linear": 0.0, "angular": 0.0, "vertical": 0.0}
+    assert asyncio.run(registry.send("robot_4", climb)) is False
+    assert asyncio.run(registry.send("robot_4", hover)) is True
+
+
 def test_flight_alerts_follow_the_robot(monkeypatch):
     raised, cleared = [], []
 
@@ -8244,9 +8602,12 @@ is decided by adapters.flight_supervisor and carried out here: adapter
 setpoints and arming go to the setpoint bridge and the ARGoS bridge; EGO's
 goals and cancels go to EGO.
 
-A drone is never driven: a drive command, the link watchdog's zero included,
-hovers it in place, and an operator stop hovers too. Only a touchdown
-disarms it.
+Teleoperation flies the drone (§5): a drive command moves the adapter
+setpoint forward along the heading, turns it, and climbs or descends it
+(Move up / Move down), through adapters.drone_teleop, only while `flying`.
+A zero drive -- the operator letting go, the drive deadman, the link
+watchdog -- hovers it in place, and an operator stop hovers too. Only a
+touchdown disarms it.
 """
 
 from __future__ import annotations
@@ -8263,6 +8624,7 @@ from std_msgs.msg import Bool, Empty, String
 from adapter_sim import RobotBridge
 from adapters.drone_battery import DroneBattery
 from adapters.drone_config import DroneConfig
+from adapters.drone_teleop import TeleopSetpoint, teleop_command
 from adapters.ego_route import ARRIVED, FAILED, NEXT, EgoRoute, ego_waypoints
 from adapters.ego_route import plan_length_m, within_height_band
 from adapters.flight_state import AIRBORNE, FLYING, LANDED, RETURNING
@@ -8290,6 +8652,9 @@ OBJECTIVES_REMEMBERED = 8
 
 
 class DroneBridge(RobotBridge):
+    # adapters.session passes a drive's `vertical` speed to this bridge only.
+    drives_vertically = True
+
     def __init__(self, node, robot_id, http_url, platform=None, *, fleet_cfg=None, **kwargs):
         super().__init__(node, robot_id, http_url, platform, **kwargs)
         spec = robot_spec(self.platform)
@@ -8317,6 +8682,8 @@ class DroneBridge(RobotBridge):
         self._objectives: dict[int, str] = {}
         self._route_objective: str | None = None
         self._return_generation: int | None = None
+        self.teleop = TeleopSetpoint()
+        self._teleop_command = None
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         ns = f"/{robot_id}"
         self.pub_ego_goal = node.create_publisher(PoseStamped, f"{ns}/ego/goal", 10)
@@ -8512,10 +8879,10 @@ class DroneBridge(RobotBridge):
             self._return_generation = claim.generation
         planner.execute_claimed(claim)
 
-    def flight_command(self, action, region=None, then=None, goal=None):
+    def flight_command(self, action, goal=None):
         """Operator flight actions; returns the refusal reason, or None.
 
-        `region`, `then` and `goal` describe an `explore_region` task."""
+        `goal` is the clicked point of an `explore_region` task (Task 19)."""
         with self._goal_lock:
             inputs = self._flight_inputs(time.monotonic())
             if action == "takeoff":
@@ -8730,22 +9097,92 @@ class DroneBridge(RobotBridge):
             exploration.stop(cancel_navigation=False)
         with self._goal_lock:
             self._pending_drive = None
+            self._end_teleop()
             self._apply(self.supervisor.stop(self._flight_inputs(time.monotonic())))
             self._cancel_nav()
             self.goal = None
             self.planned_path = []
             self.nav_status, self.mode = "idle", "estop"
 
-    def drive(self, linear: float, angular: float) -> None:
-        """A drone is not driven. Any drive command, the link watchdog's zero
-        included, cancels the route and hovers."""
+    # ------------------------------------------------------------ teleop
+
+    def note_drive_command(
+        self, linear: float, angular: float, vertical: float = 0.0
+    ) -> None:
+        self._pending_drive = (float(linear), float(angular), float(vertical))
+        self._last_link_at = time.monotonic()
+
+    def drive(self, linear: float, angular: float, vertical: float = 0.0) -> None:
+        """Teleop while flying: along the heading, turning, climbing or
+        descending, within the drone's teleop limits. A zero command hovers.
+        Take-off, landing and the way home belong to the supervisor, so a
+        drive then does nothing; Stop (hover) interrupts them."""
         with self._goal_lock:
+            if self.supervisor.state != FLYING:
+                self._end_teleop()
+                return
             self._cancel_nav()
             self.goal = None
             self.planned_path = []
-            self.nav_status, self.mode = "idle", "idle"
-            if self.supervisor.state in (FLYING, RETURNING):
+            self.nav_status = "idle"
+            command = teleop_command(linear, angular, vertical, self.flight_config)
+            if not command.moving:
+                self._end_teleop()
+                self.mode = "idle"
                 self._hold_here()
+                return
+            now = time.monotonic()
+            if not self.teleop.active:
+                self.teleop.start(self._pose_tuple(), now)
+            self._teleop_command = command
+            self._last_drive_at = now
+            self.mode = "teleop"
+
+    def _end_teleop(self) -> None:
+        self._teleop_command = None
+        self._last_drive_at = 0.0
+        self.teleop.stop()
+        if self.mode == "teleop":
+            self.mode = "idle"
+
+    def _pose_tuple(self) -> tuple[float, float, float, float]:
+        pose = self.map_pose()
+        return (pose["x"], pose["y"], pose.get("z", 0.0), pose["yaw"])
+
+    def _teleop_tick(self) -> None:
+        """Move the teleop setpoint; on the 20 Hz watchdog timer."""
+        with goal_lock_if_free(self) as held:
+            if not held or self._teleop_command is None:
+                return
+            if self.supervisor.state != FLYING:
+                self._end_teleop()
+                return
+            pose = self._pose_tuple()
+            hold = self.teleop.step(
+                time.monotonic(),
+                pose,
+                self._teleop_command,
+                self.ground.top(pose[0], pose[1]),
+            )
+            self._publish_setpoint(hold)
+            self._publish_source(SOURCE_ADAPTER)
+
+    def _watchdogs(self) -> None:
+        super()._watchdogs()
+        self._teleop_tick()
+
+    def drive_watchdog(self) -> None:
+        """The deadman, as for the ground robots: teleop input older than
+        drive_timeout_s hovers the drone."""
+        if self.mode != "teleop" or self._last_drive_at == 0.0:
+            return
+        if time.monotonic() - self._last_drive_at <= self._cfg_timeout(
+            "drive_timeout_s"
+        ):
+            return
+        with goal_lock_if_free(self) as held:
+            if held and self.mode == "teleop":
+                self.drive(0.0, 0.0)
 
     # ------------------------------------------------------------ status
 
@@ -8819,7 +9256,27 @@ In `adapters/adapter_sim/adapter_sim.py`, replace the body of `build_bridges` af
 - [ ] **Step 6: The protocol in the session**
 
 In `adapters/session.py`:
-- `command_matches_map_epoch`: change `kind in {"plan_objective", "body_command"}` to `kind in {"plan_objective", "body_command", "flight_command"}`;
+- `command_matches_map_epoch`: change `kind in {"plan_objective", "body_command"}` to `kind in {"plan_objective", "body_command", "flight_command"}`, and in its `drive` clause change `(msg.get("linear", 0) != 0 or msg.get("angular", 0) != 0)` to `(msg.get("linear", 0) != 0 or msg.get("angular", 0) != 0 or msg.get("vertical", 0) != 0)`;
+- replace the `elif kind == "drive":` branch with
+
+```python
+    elif kind == "drive":
+        lin, ang = msg.get("linear", 0.0), msg.get("angular", 0.0)
+        # Only a drone climbs or descends; ground robots never see `vertical`.
+        extra = (
+            (msg.get("vertical", 0.0),)
+            if getattr(bridge, "drives_vertically", False)
+            else ()
+        )
+        with getattr(bridge, "_goal_lock", nullcontext()):
+            if not command_matches_map_epoch(bridge, msg):
+                return
+            latch = getattr(bridge, "note_drive_command", None)
+            if callable(latch):
+                latch(lin, ang, *extra)
+            bridge.drive(lin, ang, *extra)
+```
+
 - in the `goal_exploration.cancel()` kind tuple add `"flight_command",`;
 - in the `plan_objective` claim block, right after `owned = claim(...)` (still inside the `with ... _goal_lock` block) add:
 
@@ -8837,13 +9294,13 @@ In `adapters/session.py`:
         fn = getattr(bridge, "flight_command", None)
         if callable(fn):
             action = str(msg.get("action", ""))
-            region, then, goal = msg.get("region"), msg.get("then"), msg.get("goal")
+            goal = msg.get("goal")
 
             def flight_if_current():
                 with getattr(bridge, "_goal_lock", nullcontext()):
                     if not command_matches_map_epoch(bridge, msg):
                         return None
-                return fn(action, region=region, then=then, goal=goal)
+                return fn(action, goal=goal)
 
             await loop.run_in_executor(None, flight_if_current)
 ```
@@ -8860,8 +9317,13 @@ A drone advertises `flight`. Its `robot_state.pose` carries `z`, and
 `margin_warning`, `recharge_remaining_s`, `auto_relaunch`, `operator_task`,
 `height_m` and `alerts` (`code`, `level`, `message`). `flight_command` takes
 `takeoff` and `land`; a refusal is reported through `alerts`. A navigation
-goal while landed fails with "the drone is landed; take off first". `stop`
-and `drive` hover the drone in place; only a touchdown disarms it.
+goal while landed fails with "the drone is landed; take off first". `drive`
+takes an optional `vertical` (m/s, up positive; the server sends it to
+drones only, ground robots ignore it): while flying, the drone flies along
+its heading at `linear`, turns at `angular` and climbs or descends at
+`vertical`, within its teleop limits, with the same drive deadman as the
+ground robots. A zero `drive` and `stop` hover the drone in place; only a
+touchdown disarms it.
 ```
 
 and add a row to the Capabilities table: `| flight | Accept flight_command; report robot_state.flight |`.
@@ -8878,7 +9340,7 @@ and add a row to the Capabilities table: `| flight | Accept flight_command; repo
             r.flight = msg["flight"] if isinstance(msg["flight"], dict) else None
 ```
 
-- in `send`, change `msg.get("type") in {"plan_objective", "body_command"}` to `msg.get("type") in {"plan_objective", "body_command", "flight_command"}`.
+- in `send`, change `msg.get("type") in {"plan_objective", "body_command"}` to `msg.get("type") in {"plan_objective", "body_command", "flight_command"}`, and `(msg.get("linear") or msg.get("angular"))` to `(msg.get("linear") or msg.get("angular") or msg.get("vertical"))`.
 
 `server/swarmdeck_server/api/gui_socket.py`:
 - in both sets `{"return_home", "body_command", "start_explore"}` and `{"return_home", "drive", "body_command"}` add `"flight_command"`;
@@ -8894,6 +9356,42 @@ def flight_command_message(msg: dict[str, Any]) -> dict[str, Any] | None:
     if action not in FLIGHT_ACTIONS:
         return None
     return {"type": "flight_command", "action": action, **state.stamps()}
+
+
+# A drone's teleop climb or descent, m/s; its adapter narrows it further.
+VERTICAL_LIMIT_MPS = 1.0
+
+
+def drive_message(msg: dict[str, Any], flight: bool) -> dict[str, Any] | None:
+    """The adapter drive command for a GUI drive, or None when malformed.
+
+    `vertical` (Move up / Move down) is kept for a drone only; a non-finite
+    one is zero."""
+    payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else msg
+    try:
+        linear = max(-0.8, min(0.8, float(payload.get("linear", 0.0))))
+        angular = max(-1.5, min(1.5, float(payload.get("angular", 0.0))))
+        vertical = float(payload.get("vertical", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return None
+    command = {"type": "drive", "linear": linear, "angular": angular}
+    if flight:
+        if not math.isfinite(vertical):
+            vertical = 0.0
+        limit = VERTICAL_LIMIT_MPS
+        command["vertical"] = max(-limit, min(limit, vertical))
+    return command
+```
+
+(add `import math` to the module imports if it is not there), and replace the body of the `elif kind == "drive":` branch after its capability check with
+
+```python
+        command = drive_message(msg, state.registry.can(rid, "flight"))
+        if command is None:
+            return
+        sent = await state.registry.send(rid, {**command, **state.stamps()})
+        if sent:
+            state.registry.robots[rid].goal = None
 ```
 
 - in `handle_gui_message`, after the `body_command` branch add
@@ -9958,9 +10456,9 @@ Then open a pull request of `drone-hooks` into `ros2` on `MISTLab/MGGPlanner` (`
 - Consumes: MGG (Tasks 16–18) `/<robot>/mgg/set_exploration_region` (`mgg_msgs/srv/PlannerSetExplorationRegion`), `/<robot>/mgg/set_exploration_target` (`mgg_msgs/srv/PlannerSetExplorationTarget`, existing), `/<robot>/mgg/leave_fleet` (`std_srvs/srv/SetBool`), `/<robot>/mgg/flight_reach_m` (`std_msgs/Float64`); Task 14's supervisor; Task 15's `DroneBridge`; `MggObjectivePlanning._authority`, `_goal_in_frame`.
 - Produces:
   - `drone_battery.flight_reach_m(config, remaining_s, cruise_mps, landing_s) -> float`.
-  - `FlightSupervisor.start_operator_task(inputs, task: str) -> tuple[str | None, list]`, `FlightSupervisor.end_operator_task(inputs, then: str) -> list` (`then` is `"scout"` or `"hover"`); a low-battery return during an operator task says so and ends it.
-  - `DroneBridge.flight_command` actions `explore_region` (`region={"half_extent_m", "below_m", "above_m"}`, `then`, `goal` = the region's centre as a navigate goal, component or navigation frame) and `resume_scouting`; helpers `_call_leave_fleet(leave: bool)`, `_call_region(active: bool, low, high)`, `_call_target(center | None)`, `_publish_reach(reach_m)`, `region_box(center, region) -> tuple[tuple, tuple]` (module function).
-  - Server GUI action `resume_scouting` (Task 20 routes `explore_region` through the live goal endpoint, which converts the centre into the robot's frame).
+  - `FlightSupervisor.start_operator_task(inputs, task: str) -> tuple[str | None, list]`, `FlightSupervisor.end_operator_task(inputs) -> list` (back to scouting); a low-battery return during an operator task says so and ends it.
+  - `DroneBridge.flight_command` actions `explore_region` (`goal` = the clicked point as a navigate goal, component or navigation frame; the region around it is the drone config's `explore_half_extent_m`, `explore_below_m`, `explore_above_m`) and `resume_scouting`; helpers `_call_leave_fleet(leave: bool)`, `_call_region(active: bool, low, high)`, `_call_target(center | None)`, `_publish_reach(reach_m)`, `region_box(center, half_extent_m, below_m, above_m) -> tuple[tuple, tuple] | None` (module function).
+  - Server GUI action `resume_scouting` (Task 20 routes `explore_region` through the live goal endpoint, which converts the clicked point into the robot's frame).
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -9982,19 +10480,16 @@ Append to `adapters/test/test_flight_supervisor.py`:
 from adapters.flight_supervisor import RejoinFleet as _Rejoin
 
 
-def test_an_operator_task_leaves_the_fleet_and_ends_as_chosen():
+def test_an_operator_task_leaves_the_fleet_and_ends_in_scouting():
     sup = supervisor()
     assert sup.start_operator_task(inputs(0.0), "explore_region")[0] == LANDED_REASON
     t = fly(sup)
     reason, actions = sup.start_operator_task(inputs(t), "explore_region")
     assert reason is None and LeaveFleet() in actions
     assert sup.operator_task == "explore_region"
-    scout = sup.end_operator_task(inputs(t + 1), "scout")
+    scout = sup.end_operator_task(inputs(t + 1))
     assert _Rejoin() in scout and StartExploration() in scout
     assert sup.operator_task is None
-    sup.start_operator_task(inputs(t + 2), "explore_region")
-    hover = sup.end_operator_task(inputs(t + 3, pose=(3, 4, 1.3, 0.0)), "hover")
-    assert holds(hover) == [Hold(3, 4, 1.3, 0.0)] and StartExploration() not in hover
 
 
 def test_low_battery_breaks_off_an_operator_task_and_says_so():
@@ -10042,17 +10537,17 @@ def with_mgg(bridge):
     return bridge
 
 
-REGION = {"half_extent_m": 5.0, "below_m": 12.0, "above_m": 2.0}
+HERE = {"x": 10.0, "y": 0.0, "z": 1.3}
 
 
-def test_explore_here_bounds_mgg_and_leaves_the_fleet(drone_module, sim_module):
+def test_explore_here_bounds_mgg_to_the_default_region_and_leaves_the_fleet(
+    drone_module, sim_module
+):
     bridge = with_mgg(make_bridge(drone_module, sim_module))
-    reason = bridge.flight_command(
-        "explore_region", region=REGION, then="scout", goal={"x": 10.0, "y": 0.0, "z": 1.3}
-    )
-    assert reason is None
+    assert bridge.flight_command("explore_region", goal=HERE) is None
+    # DroneConfig defaults: +/- 5 m, 10 m below, 2 m above the clicked point.
     bridge._call_region.assert_called_once_with(
-        True, (5.0, -5.0, -10.7), (15.0, 5.0, 3.3)
+        True, (5.0, -5.0, -8.7), (15.0, 5.0, 3.3)
     )
     bridge._call_target.assert_called_once_with((10.0, 0.0, 1.3))
     bridge._call_leave_fleet.assert_called_once_with(True)
@@ -10064,9 +10559,7 @@ def test_when_the_region_is_explored_the_drone_goes_back_to_scouting(
     drone_module, sim_module
 ):
     bridge = with_mgg(make_bridge(drone_module, sim_module))
-    bridge.flight_command(
-        "explore_region", region=REGION, then="scout", goal={"x": 10.0, "y": 0.0, "z": 1.3}
-    )
+    bridge.flight_command("explore_region", goal=HERE)
     bridge.exploration.active = False
     bridge.exploration.status = "locally_exhausted"
     bridge._flight_tick()
@@ -10078,24 +10571,19 @@ def test_when_the_region_is_explored_the_drone_goes_back_to_scouting(
 
 def test_resume_scouting_ends_the_task_early(drone_module, sim_module):
     bridge = with_mgg(make_bridge(drone_module, sim_module))
-    bridge.flight_command(
-        "explore_region", region=REGION, then="hover", goal={"x": 10.0, "y": 0.0, "z": 1.3}
-    )
+    bridge.flight_command("explore_region", goal=HERE)
     assert bridge.flight_command("resume_scouting") is None
     assert bridge.supervisor.operator_task is None
     bridge._call_region.assert_called_with(False, None, None)
 
 
-def test_explore_here_needs_a_flying_drone_and_a_valid_region(drone_module, sim_module):
+def test_explore_here_needs_a_flying_drone_and_a_point(drone_module, sim_module):
     landed = with_mgg(make_bridge(drone_module, sim_module, state=LANDED))
-    assert landed.flight_command(
-        "explore_region", region=REGION, then="scout", goal={"x": 1.0, "y": 0.0}
-    ) == LANDED_REASON
+    assert landed.flight_command("explore_region", goal=HERE) == LANDED_REASON
     flying = with_mgg(make_bridge(drone_module, sim_module))
-    bad = {"half_extent_m": -1.0, "below_m": 2.0, "above_m": 2.0}
-    assert "region" in flying.flight_command(
-        "explore_region", region=bad, then="scout", goal={"x": 1.0, "y": 0.0}
-    )
+    assert "centre" in flying.flight_command("explore_region", goal={"x": 1.0})
+    assert "centre" in flying.flight_command("explore_region", goal=None)
+    flying._call_region.assert_not_called()
 
 
 def test_reach_is_published_while_flying(drone_module, sim_module):
@@ -10144,12 +10632,13 @@ In `adapters/flight_supervisor.py`, add after `stop`:
         self.operator_task = task
         return None, [LeaveFleet()]
 
-    def end_operator_task(self, inputs: FlightInputs, then: str):
-        """Back to scouting, or hover where it is, as the operator chose."""
+    def end_operator_task(self, inputs: FlightInputs):
+        """The task is done (or the operator ended it): back to scouting.
+        Outside `flying` (a return or a landing took over) there is nothing
+        to resume."""
         self.operator_task = None
-        if then == "hover" or self.state != FLYING:
-            x, y, z, yaw = inputs.pose
-            return [StopExploration(), self._hold(x, y, z, yaw)]
+        if self.state != FLYING:
+            return []
         return [RejoinFleet(), StartExploration()]
 ```
 
@@ -10189,25 +10678,17 @@ In `adapters/adapter_sim/drone_bridge.py`:
 2. After the module constants add:
 
 ```python
-REGION_ACTIONS = ("explore_region", "resume_scouting")
 FINISHED_EXPLORATION = ("complete", "locally_exhausted", "blocked", "stopped")
 
 
-def region_box(center, region):
-    """The operator's box around `center`: +/- half_extent_m horizontally,
-    below_m down and above_m up. None when the region is not valid."""
-    try:
-        half = float(region["half_extent_m"])
-        below = float(region["below_m"])
-        above = float(region["above_m"])
-    except (KeyError, TypeError, ValueError):
-        return None
-    values = (half, below, above, *center)
-    if not all(math.isfinite(v) for v in values) or half <= 0.0:
-        return None
-    if below < 0.0 or above < 0.0 or below + above <= 0.0:
+def region_box(center, half_extent_m, below_m, above_m):
+    """The "Explore here" box around the clicked point: +/- half_extent_m
+    horizontally, below_m down and above_m up (the drone config's defaults,
+    validated there). None for a non-finite point."""
+    if not all(math.isfinite(v) for v in center):
         return None
     x, y, z = center
+    half, below, above = half_extent_m, below_m, above_m
     return (
         (x - half, y - half, round(z - below, 6)),
         (x + half, y + half, round(z + above, 6)),
@@ -10231,7 +10712,6 @@ def region_box(center, region):
         self._target_client = node.create_client(
             PlannerSetExplorationTarget, f"{ns}/mgg/set_exploration_target"
         )
-        self._region_then: str | None = None
 ```
 
 4. Add the MGG calls (asynchronous: never waited on, like `GoalExploration._send_target`):
@@ -10261,7 +10741,6 @@ def region_box(center, region):
         self.pub_reach.publish(Float64(data=float(reach_m)))
 
     def _clear_region(self) -> None:
-        self._region_then = None
         self._call_region(False, None, None)
         self._call_target(None)
 ```
@@ -10288,15 +10767,17 @@ def region_box(center, region):
 
 ```python
             elif action == "explore_region":
-                reason, actions = self._start_region(inputs, region, then, goal)
+                reason, actions = self._start_region(inputs, goal)
             elif action == "resume_scouting":
-                reason, actions = None, self._end_region(inputs, "scout")
+                reason, actions = None, self._end_region(inputs)
 ```
 
 and add the methods:
 
 ```python
-    def _start_region(self, inputs, region, then, goal):
+    def _start_region(self, inputs, goal):
+        """Fly to the clicked point and explore the default box around it
+        (§3.5): MGG's exploration target is the point, its bounds the box."""
         refusal = self.supervisor.route_refusal("navigate")
         if refusal is not None:
             return refusal, []
@@ -10309,13 +10790,18 @@ and add the methods:
             center = (float(resolved["x"]), float(resolved["y"]), float(resolved["z"]))
         except (KeyError, TypeError, ValueError) as exc:
             return f"explore region centre: {exc}", []
-        box = region_box(center, region or {})
+        config = self.flight_config
+        box = region_box(
+            center,
+            config.explore_half_extent_m,
+            config.explore_below_m,
+            config.explore_above_m,
+        )
         if box is None:
-            return "the explore region needs a positive size and height range", []
+            return "explore region centre: not a finite point", []
         reason, actions = self.supervisor.start_operator_task(inputs, "explore_region")
         if reason is not None:
             return reason, []
-        self._region_then = "hover" if then == "hover" else "scout"
         self._call_region(True, *box)
         self._call_target(center)
         if exploration.active:
@@ -10323,11 +10809,11 @@ and add the methods:
         exploration.start()
         return None, actions
 
-    def _end_region(self, inputs, then):
+    def _end_region(self, inputs):
         if self.supervisor.operator_task != "explore_region":
             return []
         self._clear_region()
-        return self.supervisor.end_operator_task(inputs, then)
+        return self.supervisor.end_operator_task(inputs)
 ```
 
 8. In `_flight_tick`, after `actions = self.supervisor.tick(inputs, clear)` add:
@@ -10340,7 +10826,7 @@ and add the methods:
                 and not exploration.active
                 and getattr(exploration, "status", None) in FINISHED_EXPLORATION
             ):
-                actions += self._end_region(inputs, self._region_then or "scout")
+                actions += self._end_region(inputs)
             if self.supervisor.state in AIRBORNE:
                 telemetry = self.supervisor.telemetry(now, inputs.pose[2])
                 self._publish_reach(
@@ -10353,11 +10839,9 @@ and add the methods:
                 )
 ```
 
-In `adapters/test/test_drone_bridge.py`, `make_bridge`, add `bridge._region_then = None` with the other attributes.
-
 - [ ] **Step 4: The GUI action and the protocol**
 
-In `server/swarmdeck_server/api/gui_socket.py` change `FLIGHT_ACTIONS = ("takeoff", "land")` to `FLIGHT_ACTIONS = ("takeoff", "land", "resume_scouting")`. In `adapters/protocol/README.md`, "### Drones", add: "`resume_scouting` ends an "Explore here" task. `explore_region` carries `goal` (the region's centre, as a navigate goal), `region` (`half_extent_m`, `below_m`, `above_m`) and `then` (`scout` or `hover`); the drone leaves the fleet auction (its claims are released), MGG explores inside the box only, and when it is done the drone rejoins and scouts, or hovers. A low-battery return ends the task and says so."
+In `server/swarmdeck_server/api/gui_socket.py` change `FLIGHT_ACTIONS = ("takeoff", "land")` to `FLIGHT_ACTIONS = ("takeoff", "land", "resume_scouting")`. In `adapters/protocol/README.md`, "### Drones", add: "`explore_region` carries `goal` (the clicked point, as a navigate goal): the drone leaves the fleet auction (its claims are released), flies to the point and MGG explores the box around it only (the drone config's `explore_half_extent_m`, `explore_below_m`, `explore_above_m`); when it is done the drone rejoins and scouts. `resume_scouting` ends the task early. A low-battery return ends the task and says so."
 
 - [ ] **Step 5: Pin MGG**
 
@@ -10389,7 +10873,7 @@ Expected: every suite passes before the commit.
 **Repo:** SwarmDeck `planning-refactor`.
 
 **Files:**
-- Modify: `server/swarmdeck_server/api/replica_live.py` (`FlightTask`, `LiveGoal.flight_task`)
+- Modify: `server/swarmdeck_server/api/replica_live.py` (`LiveGoal.explore_here`)
 - Modify: `server/swarmdeck_server/api/teleop_routes.py` (`drone_camera_goal`)
 - Modify: `adapters/adapter_sim/drone_bridge.py` (`_depth_hit` reports `z`)
 - Test: `server/tests/test_replica_live.py`, `server/tests/test_flight_relay.py`, `adapters/test/test_drone_bridge.py`
@@ -10397,7 +10881,7 @@ Expected: every suite passes before the commit.
 **Interfaces:**
 - Consumes: the live goal endpoint `POST /api/autonomy/replicas/components/live/{session}/goal` (component → navigation conversion, `navigation_goal`), `post_robot_camera_goal`, `camera_goal`, `footprint_half_diagonal`, `WALL_HIT_HEIGHT_M`, `WALL_CLEARANCE_M`, `WALL_GOAL_MIN_DISTANCE_M`; Task 19's adapter `flight_command` `explore_region`.
 - Produces:
-  - `replica_live.FlightTask` (`kind: "explore_region"`, `half_extent_m` in (0, 50], `below_m` and `above_m` in [0, 100], `then: "scout" | "hover"`), `LiveGoal.flight_task: FlightTask | None`: with a task the endpoint sends the drone `{"type": "flight_command", "action": "explore_region", "goal": <converted goal>, "region": {...}, "then": ...}` instead of a navigate objective; 409 for a robot without `flight`.
+  - `LiveGoal.explore_here: bool = False`: the usual goal request with this flag set sends the drone `{"type": "flight_command", "action": "explore_region", "goal": <converted goal>}` instead of a navigate objective (the adapter explores its configured default region around the point, then scouts again); 409 for a robot without `flight`.
   - `teleop_routes.DRONE_GOAL_ABOVE_SURFACE_M = 1.0`, `teleop_routes.drone_camera_goal(point, pose, half_diagonal) -> dict | None`: for robots with `flight`, a camera click is a 3D goal — 1 m above a surface below the drone (a floor, a pit's bottom), or at a wall's height stopped short of it.
   - `DroneBridge._depth_hit(..., with_height=True)` adds the hit's navigation-frame `z`.
 
@@ -10413,9 +10897,7 @@ def test_explore_here_goes_to_a_drone_as_a_flight_command(setup):
         component_id="component",
         solution_order=[0, -1],
         goal=dict(x=7, y=24, z=-5, yaw=0),
-        flight_task=dict(
-            kind="explore_region", half_extent_m=4, below_m=10, above_m=2, then="hover"
-        ),
+        explore_here=True,
     )
     assert client.post(BASE + "/goal", json=body).status_code == 409
     registry.robots["r0"].capabilities.append("flight")
@@ -10423,22 +10905,8 @@ def test_explore_here_goes_to_a_drone_as_a_flight_command(setup):
     assert response.status_code == 200
     sent = sink.send_json.call_args.args[0]
     assert sent["type"] == "flight_command" and sent["action"] == "explore_region"
-    assert sent["region"] == {"half_extent_m": 4.0, "below_m": 10.0, "above_m": 2.0}
-    assert sent["then"] == "hover"
     assert sent["goal"]["component_goal"]["z"] == -5
-
-
-def test_an_empty_explore_region_is_refused(setup):
-    client, registry, _sink, _ = setup
-    registry.robots["r0"].capabilities.append("flight")
-    body = dict(
-        robot_id="r0",
-        component_id="component",
-        solution_order=[0, -1],
-        goal=dict(x=7, y=24, z=0, yaw=0),
-        flight_task=dict(kind="explore_region", half_extent_m=0, below_m=1, above_m=1),
-    )
-    assert client.post(BASE + "/goal", json=body).status_code == 422
+    assert "region" not in sent
 ```
 
 Append to `server/tests/test_flight_relay.py`:
@@ -10488,37 +10956,23 @@ def test_a_camera_hit_reports_its_navigation_frame_height(
 ```
 
 Run: `server/.venv/bin/pytest server/tests/test_replica_live.py server/tests/test_flight_relay.py adapters/test/test_drone_bridge.py -q`
-Expected: FAIL (422 for the unknown `flight_task` field is not raised as 409/200; `ImportError: cannot import name 'drone_camera_goal'`; `KeyError: 'z'`).
+Expected: FAIL (the unknown `explore_here` field is ignored, so a navigate objective is sent instead of 409 / a flight command; `ImportError: cannot import name 'drone_camera_goal'`; `KeyError: 'z'`).
 
 - [ ] **Step 2: The live goal endpoint**
 
-In `server/swarmdeck_server/api/replica_live.py`: change the pydantic import to `from pydantic import BaseModel, ConfigDict, Field, field_validator`, add `from typing import Literal` and `from ..bus import stamps`, and after `class ComponentGoal` add:
+In `server/swarmdeck_server/api/replica_live.py`: add `from ..bus import stamps`, and in `class LiveGoal`, after `explore_if_unknown: bool = False` add:
 
 ```python
-class FlightTask(BaseModel):
-    """An operator task for a drone at the clicked point (drone scout §3.5):
-    explore the box around it, then scout again or hover."""
-
-    model_config = ConfigDict(allow_inf_nan=False)
-    kind: Literal["explore_region"]
-    half_extent_m: float = Field(gt=0.0, le=50.0)
-    below_m: float = Field(ge=0.0, le=100.0)
-    above_m: float = Field(ge=0.0, le=100.0)
-    then: Literal["scout", "hover"] = "scout"
-```
-
-In `class LiveGoal`, after `explore_if_unknown: bool = False` add:
-
-```python
-    # A drone's "Explore here": the goal is the region's centre.
-    flight_task: FlightTask | None = None
+    # A drone's "Explore here" (drone scout §3.5): explore the drone's default
+    # region around the goal, then scout again.
+    explore_here: bool = False
 ```
 
 In `set_live_goal`, right after the `robot = registry.robots.get(...)` / `if robot is None: raise ...` lines add:
 
 ```python
-    if command.flight_task is not None and not registry.can(robot.robot_id, "flight"):
-        raise HTTPException(409, "Only a drone can explore a region")
+    if command.explore_here and not registry.can(robot.robot_id, "flight"):
+        raise HTTPException(409, "Only a drone can explore here")
 ```
 
 and replace the final
@@ -10538,20 +10992,13 @@ and replace the final
 with
 
 ```python
-    if command.flight_task is not None:
-        task = command.flight_task
+    if command.explore_here:
         sent = await registry.send(
             robot.robot_id,
             {
                 "type": "flight_command",
                 "action": "explore_region",
                 "goal": goal,
-                "region": {
-                    "half_extent_m": task.half_extent_m,
-                    "below_m": task.below_m,
-                    "above_m": task.above_m,
-                },
-                "then": task.then,
                 **stamps(),
             },
         )
@@ -10659,14 +11106,14 @@ black --check --diff .
 git add server/swarmdeck_server/api/replica_live.py server/swarmdeck_server/api/teleop_routes.py \
   adapters/adapter_sim/drone_bridge.py server/tests/test_replica_live.py server/tests/test_flight_relay.py \
   adapters/test/test_drone_bridge.py
-git commit -m "Send drones 3D camera goals and explore-here regions"
+git commit -m "Send drones 3D camera goals and explore-here goals"
 ```
 
 Expected: every suite passes before the commit.
 
 ---
 
-### Task 21: UI: the drone's card, flight actions and types
+### Task 21: UI: the drone's card, flight actions, Move up / Move down, and types
 
 **Repo:** SwarmDeck `planning-refactor`.
 
@@ -10675,15 +11122,20 @@ Expected: every suite passes before the commit.
 - Create: `ui/src/lib/components/fleet/flightStatus.ts`, `ui/tests/flightStatus.test.ts`
 - Create: `ui/src/lib/components/fleet/DroneFlightPanel.svelte`
 - Modify: `ui/src/lib/components/fleet/RobotCard.svelte`
-- Modify: `ui/src/lib/api/connection.ts` (`actions.takeoff`, `actions.land`, `actions.resumeScouting`)
+- Modify: `ui/src/lib/api/connection.ts` (`actions.takeoff`, `actions.land`, `actions.resumeScouting`; `actions.drive` takes an optional `vertical`)
+- Modify: `ui/src/lib/components/controls/shortcuts.ts`, `ui/tests/shortcuts.test.ts` (`verticalKey`)
+- Modify: `ui/src/lib/components/controls/DrivePanel.svelte` (Move up / Move down for robots with `flight`)
 - Modify: `ui/package.json` (`test:fleet` runs the new test)
 
 **Interfaces:**
-- Consumes: Task 15/19 `robot_state.flight` (`state`, `battery_pct`, `remaining_s`, `needed_home_s`, `margin_s`, `margin_warning`, `recharge_remaining_s`, `auto_relaunch`, `operator_task`, `height_m`, `alerts`), capability `flight`, GUI message `flight_command` with `takeoff`, `land`, `resume_scouting`.
+- Consumes: Task 15/19 `robot_state.flight` (`state`, `battery_pct`, `remaining_s`, `needed_home_s`, `margin_s`, `margin_warning`, `recharge_remaining_s`, `auto_relaunch`, `operator_task`, `height_m`, `alerts`), capability `flight`, GUI message `flight_command` with `takeoff`, `land`, `resume_scouting`; Task 15's GUI `drive` payload field `vertical` (kept by the server for drones only).
 - Produces:
-  - Types: `Capability` gains `'flight'`; `FlightState`; `FlightAlert`; `FlightTelemetry`; `RobotState.flight?: FlightTelemetry | null`; `ClientMessage` gains `{ type: 'flight_command'; robot_id: string; action: 'takeoff' | 'land' | 'resume_scouting' }`.
-  - `flightStatus.ts`: `flightStateLabel(flight) -> string`, `formatDuration(seconds) -> string`, `heightLabel(height_m) -> string | null`, `type MarginTone`, `marginTone(flight) -> MarginTone`, `interface FlightControl { enabled; title }`, `takeoffControl(robot) -> FlightControl`, `landControl(robot) -> FlightControl`, `rechargeLabel(flight) -> string | null`.
-  - `DroneFlightPanel.svelte` (props `robot: RobotState`), shown in `RobotCard` when `robot.flight` is present; Task 22 adds "Explore here" and the goal height to it.
+  - Types: `Capability` gains `'flight'`; `FlightState`; `FlightAlert`; `FlightTelemetry`; `RobotState.flight?: FlightTelemetry | null`; `ClientMessage` gains `{ type: 'flight_command'; robot_id: string; action: 'takeoff' | 'land' | 'resume_scouting' }`, and the `drive` payload gains `vertical?: number`.
+  - `flightStatus.ts`: `flightStateLabel(flight) -> string`, `formatDuration(seconds) -> string`, `heightLabel(height_m) -> string | null`, `type MarginTone`, `marginTone(flight) -> MarginTone`, `interface FlightControl { enabled; title }`, `takeoffControl(robot) -> FlightControl`, `landControl(robot) -> FlightControl`, `rechargeLabel(flight) -> string | null`, `DRONE_VERTICAL_MPS = 0.5`, `verticalVelocity(rise: boolean, descend: boolean) -> number`.
+  - `shortcuts.ts`: `verticalKey(event) -> 'rise' | 'descend' | null` (R and Page Up rise, F and Page Down descend; the drive keys stay WASD / arrows).
+  - `actions.drive(robotId, linear, angular, vertical?: number)`: `vertical` goes into the payload only when given.
+  - `DroneFlightPanel.svelte` (props `robot: RobotState`), shown in `RobotCard` when `robot.flight` is present; Task 22 adds "Explore here" to it.
+  - `DrivePanel.svelte`: Move up / Move down buttons and keys, shown and active only for a robot with `flight`.
 
 - [ ] **Step 1: Write the failing helper tests**
 
@@ -10694,13 +11146,15 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  DRONE_VERTICAL_MPS,
   flightStateLabel,
   formatDuration,
   heightLabel,
   landControl,
   marginTone,
   rechargeLabel,
-  takeoffControl
+  takeoffControl,
+  verticalVelocity
 } from '../src/lib/components/fleet/flightStatus.ts';
 import type { FlightTelemetry } from '../src/lib/types/protocol.ts';
 
@@ -10770,12 +11224,40 @@ test('the recharge countdown shows only while recharging', () => {
   assert.equal(rechargeLabel(flight({ recharge_remaining_s: 61 })), 'Recharging 1:01');
   assert.equal(rechargeLabel(flight()), null);
 });
+
+test('Move up and Move down give a vertical speed; both at once cancel', () => {
+  assert.equal(verticalVelocity(true, false), DRONE_VERTICAL_MPS);
+  assert.equal(verticalVelocity(false, true), -DRONE_VERTICAL_MPS);
+  assert.equal(verticalVelocity(true, true), 0);
+  assert.equal(verticalVelocity(false, false), 0);
+});
 ```
 
-In `ui/package.json`, append ` tests/flightStatus.test.ts` to the `test:fleet` file list.
+(the import list at the top of the file already names `DRONE_VERTICAL_MPS` and `verticalVelocity`).
+
+In `ui/tests/shortcuts.test.ts`, add `verticalKey` to the `shortcuts.ts` import list and append:
+
+```ts
+test('R and Page Up move a drone up, F and Page Down move it down', () => {
+  assert.equal(verticalKey({ key: 'r', code: 'KeyR' }), 'rise');
+  assert.equal(verticalKey({ key: 'R', code: 'KeyR' }), 'rise');
+  assert.equal(verticalKey({ key: 'PageUp', code: 'PageUp' }), 'rise');
+  assert.equal(verticalKey({ key: 'f', code: 'KeyF' }), 'descend');
+  assert.equal(verticalKey({ key: 'PageDown', code: 'PageDown' }), 'descend');
+});
+
+test('drive keys and browser combinations are not vertical keys', () => {
+  assert.equal(verticalKey({ key: 'w', code: 'KeyW' }), null);
+  assert.equal(verticalKey({ key: 'ArrowUp', code: 'ArrowUp' }), null);
+  assert.equal(verticalKey({ key: 'r', code: 'KeyR', ctrlKey: true }), null);
+  assert.equal(verticalKey({ key: 'f', code: 'KeyF', metaKey: true }), null);
+});
+```
+
+In `ui/package.json`, append ` tests/flightStatus.test.ts` to the `test:fleet` file list (`tests/shortcuts.test.ts` is already in it).
 
 Run: `cd ui && npm run test:fleet`
-Expected: FAIL (`Cannot find module .../flightStatus.ts`).
+Expected: FAIL (`Cannot find module .../flightStatus.ts`; `verticalKey` is not exported).
 
 - [ ] **Step 2: The protocol types**
 
@@ -10828,6 +11310,12 @@ export interface FlightTelemetry {
 
 ```ts
   | { type: 'flight_command'; robot_id: string; action: 'takeoff' | 'land' | 'resume_scouting' }
+```
+
+  and change the `drive` member to
+
+```ts
+  | { type: 'drive'; robot_id: string; payload: { linear: number; angular: number; vertical?: number } }
 ```
 
 - [ ] **Step 3: The helpers**
@@ -10904,6 +11392,36 @@ export function rechargeLabel(flight: Pick<FlightTelemetry, 'recharge_remaining_
   const left = flight.recharge_remaining_s;
   return left !== null && left > 0 ? `Recharging ${formatDuration(left)}` : null;
 }
+
+/** Move up / Move down speed, m/s; the drone's adapter narrows it to its limits. */
+export const DRONE_VERTICAL_MPS = 0.5;
+
+export function verticalVelocity(rise: boolean, descend: boolean): number {
+  if (rise === descend) return 0;
+  return rise ? DRONE_VERTICAL_MPS : -DRONE_VERTICAL_MPS;
+}
+```
+
+Append to `ui/src/lib/components/controls/shortcuts.ts`:
+
+```ts
+/**
+ * Move up / Move down for a drone: R and F beside WASD, Page Up and Page Down
+ * beside the arrows. Browser and OS combinations (Ctrl+R) are left alone.
+ */
+export function verticalKey(event: {
+  key: string;
+  code?: string;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  altKey?: boolean;
+}): 'rise' | 'descend' | null {
+  if (event.ctrlKey || event.metaKey || event.altKey) return null;
+  const key = event.key.toLowerCase();
+  if (key === 'r' || event.code === 'KeyR' || event.key === 'PageUp') return 'rise';
+  if (key === 'f' || event.code === 'KeyF' || event.key === 'PageDown') return 'descend';
+  return null;
+}
 ```
 
 Run: `cd ui && npm run test:fleet`
@@ -10911,7 +11429,18 @@ Expected: PASS.
 
 - [ ] **Step 4: Actions**
 
-In `ui/src/lib/api/connection.ts`, `actions`, after `bodyCommand` add:
+In `ui/src/lib/api/connection.ts`, `actions`, replace `drive` with:
+
+```ts
+  /** `vertical` (m/s, up positive) is a drone's Move up / Move down; ground robots leave it out. */
+  drive(robotId: string, linear: number, angular: number, vertical?: number) {
+    if (!fleet.isEnabled(robotId)) return;
+    const payload = vertical === undefined ? { linear, angular } : { linear, angular, vertical };
+    sendAction({ type: 'drive', robot_id: robotId, payload });
+  },
+```
+
+and after `bodyCommand` add:
 
 ```ts
   takeoff(robotId: string) {
@@ -11020,17 +11549,189 @@ In `ui/src/lib/components/fleet/RobotCard.svelte`: add `Plane` to the `lucide-sv
   {/if}
 ```
 
-- [ ] **Step 6: Run the UI gates and commit**
+- [ ] **Step 6: Move up / Move down in the drive panel**
+
+In `ui/src/lib/components/controls/DrivePanel.svelte`:
+
+1. Imports: change the shortcuts import to `import { isGoalShortcut, isTypingTarget, verticalKey } from './shortcuts';`, add `ChevronsDown` and `ChevronsUp` to the `lucide-svelte` import, and add `import { verticalVelocity } from '../fleet/flightStatus';`.
+2. After `const canDrive = $derived(...)` add:
+
+```ts
+  // Move up / Move down: only a drone flies (drone scout §5).
+  const canFly = $derived(Boolean(activeId && fleet.can(activeId, 'flight')));
+
+  type Vertical = 'rise' | 'descend';
+  const VERTICALS: Vertical[] = ['rise', 'descend'];
+  let verticalPointers = $state<Record<Vertical, number | null>>({ rise: null, descend: null });
+  let verticalKeys = $state<Record<Vertical, boolean>>({ rise: false, descend: false });
+
+  function verticalHeld(vertical: Vertical): boolean {
+    return verticalPointers[vertical] !== null || verticalKeys[vertical];
+  }
+
+  function currentVertical(): number {
+    return canFly ? verticalVelocity(verticalHeld('rise'), verticalHeld('descend')) : 0;
+  }
+```
+
+3. Replace `labelFor` with:
+
+```ts
+  function labelFor(linear: number, angular: number, vertical = 0): string {
+    const parts: string[] = [];
+    if (linear > 0) parts.push('Forward');
+    else if (linear < 0) parts.push('Reverse');
+    if (angular > 0) parts.push('left');
+    else if (angular < 0) parts.push('right');
+    if (vertical > 0) parts.push('up');
+    else if (vertical < 0) parts.push('down');
+    const text = parts.join(' ');
+    return text ? text[0].toUpperCase() + text.slice(1) : 'Ready';
+  }
+```
+
+4. Replace `updateDrive` with:
+
+```ts
+  function updateDrive() {
+    if (!activeId || !canDrive) return;
+    const [linear, angular] = currentVector();
+    const vertical = currentVertical();
+    if (linear === 0 && angular === 0 && vertical === 0) {
+      stopDrive();
+      return;
+    }
+    navigation.cancelGoalMode();
+    // A drone always carries its vertical speed, zero included; a ground robot never does.
+    const flying = canFly;
+    const send = () => {
+      if (activeId) actions.drive(activeId, linear, angular, flying ? vertical : undefined);
+    };
+    send();
+    driving = true;
+    driveLabel = labelFor(linear, angular, vertical);
+    stopTimer();
+    driveTimer = window.setInterval(send, 120);
+  }
+```
+
+5. Replace `resetKeys`, `releasePointer` and `resetPad` with:
+
+```ts
+  function resetKeys() {
+    for (const direction of DIRECTIONS) keyDirs[direction] = false;
+    for (const vertical of VERTICALS) verticalKeys[vertical] = false;
+  }
+```
+
+```ts
+  /** Release only what this pointer was holding; other fingers keep driving. */
+  function releasePointer(pointerId: number): boolean {
+    let released = false;
+    for (const direction of DIRECTIONS) {
+      if (padPointers[direction] === pointerId) {
+        padPointers[direction] = null;
+        released = true;
+      }
+    }
+    for (const vertical of VERTICALS) {
+      if (verticalPointers[vertical] === pointerId) {
+        verticalPointers[vertical] = null;
+        released = true;
+      }
+    }
+    return released;
+  }
+
+  function resetPad() {
+    for (const direction of DIRECTIONS) padPointers[direction] = null;
+    for (const vertical of VERTICALS) verticalPointers[vertical] = null;
+  }
+```
+
+6. After `pressArrow` add:
+
+```ts
+  function pressVertical(event: PointerEvent, vertical: Vertical) {
+    if (!activeId || !canDrive || !canFly) return;
+    event.preventDefault();
+    verticalPointers[vertical] = event.pointerId;
+    (event.currentTarget as HTMLButtonElement).setPointerCapture(event.pointerId);
+    updateDrive();
+  }
+```
+
+7. In the first `$effect` (the one reading `driveMode; canDrive;`), add `canFly;` after `canDrive;`.
+8. In the keyboard `$effect`, in `down`, right after the `isGoalShortcut` block add:
+
+```ts
+      const vertical = canFly ? verticalKey(event) : null;
+      if (vertical) {
+        event.preventDefault();
+        verticalKeys[vertical] = true;
+        updateDrive();
+        return;
+      }
+```
+
+   and in `up`, right after `if (isTypingTarget(event.target)) return;` add:
+
+```ts
+      const vertical = verticalKey(event);
+      if (vertical) {
+        verticalKeys[vertical] = false;
+        updateDrive();
+        return;
+      }
+```
+
+9. Replace `<span class="text-[9px] text-fg-dim">WASD / arrows</span>` with `<span class="text-[9px] text-fg-dim">{canFly ? 'WASD · R/F up, down' : 'WASD / arrows'}</span>`, and just before the Stop button (`aria-label="Stop robot"`) add:
+
+```svelte
+        {#if canFly}
+          <!-- A drone's height: hold to climb or descend, release to hover. -->
+          <div class="mt-1.5 grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              aria-label="Move up"
+              title="Move up (R / Page Up)"
+              aria-pressed={verticalHeld('rise')}
+              disabled={!canDrive}
+              class="arrow-key"
+              class:arrow-held={verticalHeld('rise')}
+              onpointerdown={(event) => pressVertical(event, 'rise')}
+            >
+              <ChevronsUp class="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              aria-label="Move down"
+              title="Move down (F / Page Down)"
+              aria-pressed={verticalHeld('descend')}
+              disabled={!canDrive}
+              class="arrow-key"
+              class:arrow-held={verticalHeld('descend')}
+              onpointerdown={(event) => pressVertical(event, 'descend')}
+            >
+              <ChevronsDown class="h-4 w-4" />
+            </button>
+          </div>
+        {/if}
+```
+
+- [ ] **Step 7: Run the UI gates and commit**
 
 ```bash
 cd ui && npm run check && npm test && npm run build && cd ..
 git add ui/src/lib/types/protocol.ts ui/src/lib/components/fleet/flightStatus.ts \
   ui/src/lib/components/fleet/DroneFlightPanel.svelte ui/src/lib/components/fleet/RobotCard.svelte \
-  ui/src/lib/api/connection.ts ui/tests/flightStatus.test.ts ui/package.json
-git commit -m "Show a drone's flight, battery and home margin on its card with take-off and land"
+  ui/src/lib/api/connection.ts ui/tests/flightStatus.test.ts ui/package.json \
+  ui/src/lib/components/controls/shortcuts.ts ui/tests/shortcuts.test.ts \
+  ui/src/lib/components/controls/DrivePanel.svelte
+git commit -m "Show a drone's flight, battery and home margin on its card, with take-off, land and Move up/down"
 ```
 
-Expected: `svelte-check` reports 0 errors, every test passes, the build succeeds. Check the card in a browser against the SubT drone stack (the plan's Task 15 smoke setup): the panel reads well on light and dark themes, Take off is disabled while flying and Land while landed.
+Expected: `svelte-check` reports 0 errors, every test passes, the build succeeds. Check in a browser against the SubT drone stack (the plan's Task 15 smoke setup): the panel reads well on light and dark themes, Take off is disabled while flying and Land while landed; with the drone selected and flying, the drive panel shows Move up / Move down, holding R (or the button) climbs it and releasing hovers it, and the badge reads "Up"; with a ground robot selected the buttons are absent and R/F do nothing; the WebSocket frames (devtools) carry `vertical` for the drone only.
 
 ---
 
@@ -11050,15 +11751,15 @@ Expected: `svelte-check` reports 0 errors, every test passes, the build succeeds
 - Modify: `ui/package.json` (`test:map3d` runs the new test)
 
 **Interfaces:**
-- Consumes: Task 20's `flight_task` on the live goal endpoint; Task 21's types, `flightStatus.ts`, `DroneFlightPanel.svelte`, `actions.takeoff`; `MapRobot`, `Robot3DManager.update`; `navigation` store; `fleet.get(id)`.
+- Consumes: Task 20's `explore_here` flag on the live goal endpoint; Task 21's types, `flightStatus.ts`, `DroneFlightPanel.svelte`, `actions.takeoff`; `MapRobot`, `Robot3DManager.update`; the `navigation` store and its goal mode; `fleet.get(id)`, `fleet.focus(id)`.
 - Produces:
   - `droneMarker.ts`: `interface MarkerHeights { bodyZ: number; shadowBottom: number | null }`, `markerHeights(poseZ: number | undefined, groundZ: number, flying: boolean) -> MarkerHeights`.
   - `MapRobot.flight?: RobotState['flight']`; `Robot3DEntry.shadowLine: THREE.Line | null` (a line from the drone down to the ground under it).
-  - `flightStatus.ts`: `droneGoalRefusal(robot) -> string | null`, `droneGoal(goal, robot, heightM)`, `interface ExploreRegionTask { robotId; halfExtentM; belowM; aboveM; then }`, `interface FlightTaskBody`, `flightTaskBody(task) -> FlightTaskBody | null`.
-  - `navigation`: `droneGoalHeight` (default 1.2 m) with `setDroneGoalHeight(m)`, `exploreRegion` with `armExploreRegion(task)`, `clearExploreRegion()` (goal mode clears it too).
-  - `postLiveReplicaGoal(selection, robotId, order, goal, signal?, exploreIfUnknown = false, flightTask?: FlightTaskBody)`, `postGlobalRasterGoal(robotId, scope, goal, fetchImpl?, exploreIfUnknown = false, flightTask?: FlightTaskBody)`; `actions.offerTakeoff(robotId, reason)`.
+  - `flightStatus.ts`: `droneGoalRefusal(robot) -> string | null`, `DRONE_GOAL_ABOVE_SURFACE_M = 1.0` (the server's camera-goal constant), `droneGoal(goal, robot)`.
+  - `navigation`: `exploreHereRobot: string | null`, `armExploreHere(robotId)` (turns goal mode on), `clearExploreHere()`; leaving goal mode clears it.
+  - `postLiveReplicaGoal(selection, robotId, order, goal, signal?, exploreIfUnknown = false, exploreHere = false)`, `postGlobalRasterGoal(robotId, scope, goal, fetchImpl?, exploreIfUnknown = false, exploreHere = false)`: `explore_here: true` is added to the request body only when set; `actions.offerTakeoff(robotId, reason)`.
 
-"Explore here" is drawn as a square box: the operator sets its half-width and its height range (below and above the clicked point) in the drone's panel, arms it, and clicks the box's centre on the 2D or 3D map, the same click that sends a goal. The centre goes through the goal path, so the server converts it into the drone's frame exactly as a goal.
+"Explore here" reuses the goal click: the drone card's "Explore here" button arms goal mode for the drone, and the next goal click on the 2D or 3D map sends the usual goal request with `explore_here: true`. The drone flies to the point and explores its configured default region around it (Task 19), then scouts again. The point's height is the goal click's own: in 3D the clicked surface plus `DRONE_GOAL_ABOVE_SURFACE_M`, as for every drone goal; in 2D the drone's current height (`componentGoal`). There is no dialog and no drawn box.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -11090,9 +11791,9 @@ Append to `ui/tests/flightStatus.test.ts`:
 
 ```ts
 import {
+  DRONE_GOAL_ABOVE_SURFACE_M,
   droneGoal,
-  droneGoalRefusal,
-  flightTaskBody
+  droneGoalRefusal
 } from '../src/lib/components/fleet/flightStatus.ts';
 
 test('a goal for a landed drone asks for a take-off first', () => {
@@ -11102,36 +11803,22 @@ test('a goal for a landed drone asks for a take-off first', () => {
   assert.equal(droneGoalRefusal(undefined), null);
 });
 
-test('a drone goal flies the chosen height above the clicked surface', () => {
+test('a drone goal flies above the clicked surface; other robots go to it', () => {
   const clicked = { x: 1, y: 2, z: -6, yaw: 0 };
-  assert.deepEqual(droneGoal(clicked, { online: true, flight: flight({ state: 'flying' }) }, 1.2), {
+  assert.deepEqual(droneGoal(clicked, { online: true, flight: flight({ state: 'flying' }) }), {
     x: 1,
     y: 2,
-    z: -4.8,
+    z: -6 + DRONE_GOAL_ABOVE_SURFACE_M,
     yaw: 0
   });
-  assert.deepEqual(droneGoal(clicked, { online: true }, 1.2), clicked);
-});
-
-test('an explore region is a box with a positive size', () => {
-  const task = { robotId: 'robot_4', halfExtentM: 5, belowM: 10, aboveM: 2, then: 'scout' as const };
-  assert.deepEqual(flightTaskBody(task), {
-    kind: 'explore_region',
-    half_extent_m: 5,
-    below_m: 10,
-    above_m: 2,
-    then: 'scout'
-  });
-  assert.equal(flightTaskBody({ ...task, halfExtentM: 0 }), null);
-  assert.equal(flightTaskBody({ ...task, belowM: 0, aboveM: 0 }), null);
-  assert.equal(flightTaskBody({ ...task, aboveM: Number.NaN }), null);
+  assert.deepEqual(droneGoal(clicked, { online: true }), clicked);
 });
 ```
 
 Append to `ui/tests/globalGoal.test.ts`:
 
 ```ts
-test('an explore-here task rides on the raster goal', async () => {
+test('an explore-here goal is the usual goal request with a flag', async () => {
   const calls: { url: string; body?: unknown }[] = [];
   const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
@@ -11155,21 +11842,23 @@ test('an explore-here task rides on the raster goal', async () => {
   }) as typeof fetch;
   const original = globalThis.fetch;
   globalThis.fetch = fetchImpl;
-  const task = { kind: 'explore_region' as const, half_extent_m: 5, below_m: 10, above_m: 2, then: 'hover' as const };
   try {
-    await postGlobalRasterGoal('robot_4', 'component:abc', { x: 3, y: 4 }, fetchImpl, false, task);
+    await postGlobalRasterGoal('robot_4', 'component:abc', { x: 3, y: 4 }, fetchImpl, false, true);
+    await postGlobalRasterGoal('robot_4', 'component:abc', { x: 3, y: 4 }, fetchImpl, false);
   } finally {
     globalThis.fetch = original;
   }
-  const posted = calls.find((call) => call.url.endsWith('/goal'));
-  assert.deepEqual((posted?.body as { flight_task: unknown }).flight_task, task);
+  const posted = calls.filter((call) => call.url.endsWith('/goal')).map((call) => call.body as Record<string, unknown>);
+  assert.equal(posted[0].explore_here, true);
+  assert.equal((posted[0].goal as { z: number }).z, 1.3);
+  assert.equal('explore_here' in posted[1], false);
 });
 ```
 
 Run: `cd ui && npm run test:fleet && npm run test:map3d`
-Expected: FAIL (`droneMarker.ts` missing; `droneGoalRefusal` not exported; `flight_task` absent).
+Expected: FAIL (`droneMarker.ts` missing; `droneGoalRefusal` not exported; `explore_here` absent).
 
-- [ ] **Step 2: The helpers**
+- [ ] **Step 2: The helpers and the goal requests**
 
 Create `ui/src/lib/components/map3d/droneMarker.ts`:
 
@@ -11210,45 +11899,20 @@ export function droneGoalRefusal(robot: FlightRobot | undefined): string | null 
   return null;
 }
 
-/** A drone flies `heightM` above the surface clicked; other robots go to it. */
-export function droneGoal<T extends { z: number }>(goal: T, robot: FlightRobot | undefined, heightM: number): T {
-  return robot?.flight ? { ...goal, z: goal.z + heightM } : goal;
-}
+/**
+ * A drone flies this far above the surface a 3D goal click lands on (a floor,
+ * a pit's bottom, a ledge): the same height as the server gives a drone's
+ * camera goals (teleop_routes.DRONE_GOAL_ABOVE_SURFACE_M).
+ */
+export const DRONE_GOAL_ABOVE_SURFACE_M = 1.0;
 
-export interface ExploreRegionTask {
-  robotId: string;
-  halfExtentM: number;
-  belowM: number;
-  aboveM: number;
-  then: 'scout' | 'hover';
-}
-
-export interface FlightTaskBody {
-  kind: 'explore_region';
-  half_extent_m: number;
-  below_m: number;
-  above_m: number;
-  then: 'scout' | 'hover';
-}
-
-/** The live goal endpoint's `flight_task`, or null for an empty box. */
-export function flightTaskBody(task: ExploreRegionTask): FlightTaskBody | null {
-  const values = [task.halfExtentM, task.belowM, task.aboveM];
-  if (!values.every(Number.isFinite)) return null;
-  if (task.halfExtentM <= 0 || task.halfExtentM > 50) return null;
-  if (task.belowM < 0 || task.aboveM < 0 || task.belowM > 100 || task.aboveM > 100) return null;
-  if (task.belowM + task.aboveM <= 0) return null;
-  return {
-    kind: 'explore_region',
-    half_extent_m: task.halfExtentM,
-    below_m: task.belowM,
-    above_m: task.aboveM,
-    then: task.then
-  };
+/** The goal click for this robot: a drone flies above the clicked surface. */
+export function droneGoal<T extends { z: number }>(goal: T, robot: FlightRobot | undefined): T {
+  return robot?.flight ? { ...goal, z: goal.z + DRONE_GOAL_ABOVE_SURFACE_M } : goal;
 }
 ```
 
-In `ui/src/lib/components/map3d/liveReplicaFrame.ts`, `postLiveReplicaGoal`: add a last parameter `flightTask?: FlightTaskBody` (import the type from `'../fleet/flightStatus.ts'`) and in the JSON body after `explore_if_unknown: exploreIfUnknown` add `flight_task: flightTask` (undefined is left out of the JSON, so ordinary goals are unchanged). In `ui/src/lib/components/map2d/globalGoal.ts`, `postGlobalRasterGoal`: add the same last parameter and pass it as the seventh argument of its `postLiveReplicaGoal(...)` call.
+In `ui/src/lib/components/map3d/liveReplicaFrame.ts`, `postLiveReplicaGoal`: add a last parameter `exploreHere = false` and in the JSON body after `explore_if_unknown: exploreIfUnknown` add `...(exploreHere ? { explore_here: true } : {})` (ordinary goals keep their exact body). In `ui/src/lib/components/map2d/globalGoal.ts`, `postGlobalRasterGoal`: add the same last parameter `exploreHere = false` and pass it as the seventh argument of its `postLiveReplicaGoal(...)` call.
 
 Run: `cd ui && npm run test:fleet && npm run test:map3d`
 Expected: PASS.
@@ -11307,30 +11971,23 @@ and add the method (after `createRobot3D`):
 
 - [ ] **Step 4: The navigation store and the goal paths**
 
-In `ui/src/lib/stores/navigation.svelte.ts`: `import type { ExploreRegionTask } from '$lib/components/fleet/flightStatus';`; add to `state` `droneGoalHeight: 1.2,` and `exploreRegion: null as ExploreRegionTask | null`; add to `navigation`:
+In `ui/src/lib/stores/navigation.svelte.ts`: add to `state` `exploreHereRobot: null as string | null`; add to `navigation`:
 
 ```ts
-  /** How high above the clicked surface a drone's goal is, metres. */
-  get droneGoalHeight() {
-    return state.droneGoalHeight;
+  /** The drone whose next goal click is an "Explore here", or null. */
+  get exploreHereRobot() {
+    return state.exploreHereRobot;
   },
-  setDroneGoalHeight(value: number) {
-    if (Number.isFinite(value)) state.droneGoalHeight = Math.min(10, Math.max(0, value));
-  },
-  /** An armed "Explore here": the next goal click is its centre. */
-  get exploreRegion() {
-    return state.exploreRegion;
-  },
-  armExploreRegion(task: ExploreRegionTask) {
-    state.exploreRegion = task;
+  armExploreHere(robotId: string) {
+    state.exploreHereRobot = robotId;
     state.goalMode = true;
   },
-  clearExploreRegion() {
-    state.exploreRegion = null;
+  clearExploreHere() {
+    state.exploreHereRobot = null;
   },
 ```
 
-and in `cancelGoalMode()` add `state.exploreRegion = null;`.
+in `toggleGoalMode()` add `if (!state.goalMode) state.exploreHereRobot = null;` after the toggle, and in `cancelGoalMode()` add `state.exploreHereRobot = null;`.
 
 In `ui/src/lib/api/connection.ts`, `actions`, after `resumeScouting` add:
 
@@ -11346,7 +12003,7 @@ In `ui/src/lib/api/connection.ts`, `actions`, after `resumeScouting` add:
 
 (import `robotDisplayName` from `'$lib/robotDisplayName'` if `connection.ts` does not already).
 
-In `ui/src/lib/components/map3d/Map3D.svelte`, import `{ droneGoal, droneGoalRefusal, flightTaskBody } from '../fleet/flightStatus'` and `{ actions } from '$lib/api/connection'` (if not imported), and replace the `sendGoal:` entry with:
+In `ui/src/lib/components/map3d/Map3D.svelte`, import `{ droneGoal, droneGoalRefusal } from '../fleet/flightStatus'` and `{ actions } from '$lib/api/connection'` (if not imported), and replace the `sendGoal:` entry with:
 
 ```ts
     sendGoal: (live, id, goal) => {
@@ -11356,22 +12013,21 @@ In `ui/src/lib/components/map3d/Map3D.svelte`, import `{ droneGoal, droneGoalRef
         actions.offerTakeoff(id, refusal);
         return Promise.reject(new Error(refusal));
       }
-      const region = navigation.exploreRegion?.robotId === id ? navigation.exploreRegion : null;
-      const task = region ? flightTaskBody(region) : null;
-      if (region) navigation.clearExploreRegion();
+      const exploreHere = navigation.exploreHereRobot === id;
+      if (exploreHere) navigation.clearExploreHere();
       return postLiveReplicaGoal(
         live.selection,
         id,
         live.solutionOrder ?? null,
-        task ? goal : droneGoal(goal, robot, navigation.droneGoalHeight),
+        droneGoal(goal, robot),
         undefined,
         navigation.exploreIfUnknown,
-        task ?? undefined
+        exploreHere
       );
     },
 ```
 
-In `ui/src/lib/components/map2d/MapView.svelte`, import the same three helpers and replace the `sendGoal:` entry with:
+In `ui/src/lib/components/map2d/MapView.svelte`, import `{ droneGoalRefusal } from '../fleet/flightStatus'` and `{ actions } from '$lib/api/connection'` (if not imported), and replace the `sendGoal:` entry with:
 
 ```ts
     sendGoal: (id, scope, world) => {
@@ -11380,83 +12036,40 @@ In `ui/src/lib/components/map2d/MapView.svelte`, import the same three helpers a
         actions.offerTakeoff(id, refusal);
         return Promise.reject(new Error(refusal));
       }
-      const region = navigation.exploreRegion?.robotId === id ? navigation.exploreRegion : null;
-      const task = region ? flightTaskBody(region) : null;
-      if (region) navigation.clearExploreRegion();
+      const exploreHere = navigation.exploreHereRobot === id;
+      if (exploreHere) navigation.clearExploreHere();
       // A 2D click has no surface height: a drone flies level to it.
-      return postGlobalRasterGoal(id, scope, world, fetch, navigation.exploreIfUnknown, task ?? undefined);
+      return postGlobalRasterGoal(id, scope, world, fetch, navigation.exploreIfUnknown, exploreHere);
     },
 ```
 
-- [ ] **Step 5: "Explore here" and the goal height in the drone panel**
+- [ ] **Step 5: "Explore here" in the drone panel**
 
-In `ui/src/lib/components/fleet/DroneFlightPanel.svelte`: add `import { navigation } from '$lib/stores/navigation.svelte';`, `import { fleet } from '$lib/stores/fleet.svelte';`, `flightTaskBody` to the `./flightStatus` import and `Box` to the `lucide-svelte` import; in the script add:
+In `ui/src/lib/components/fleet/DroneFlightPanel.svelte`: add `import { navigation } from '$lib/stores/navigation.svelte';`, `import { fleet } from '$lib/stores/fleet.svelte';` and `Crosshair` to the `lucide-svelte` import; in the script add:
 
 ```ts
-  let regionOpen = $state(false);
-  let halfExtentM = $state(5);
-  let belowM = $state(10);
-  let aboveM = $state(2);
-  let then = $state<'scout' | 'hover'>('scout');
-  const regionTask = $derived({ robotId: robot.robot_id, halfExtentM, belowM, aboveM, then });
-  const regionValid = $derived(flightTaskBody(regionTask) !== null);
   const canExploreHere = $derived(robot.online && flight.state === 'flying' && !flight.operator_task);
-  const armed = $derived(navigation.exploreRegion?.robotId === robot.robot_id);
+  const armed = $derived(navigation.goalMode && navigation.exploreHereRobot === robot.robot_id);
 ```
 
-and at the end of the second row (after the auto-relaunch span) add:
+and at the end of the second row (after the auto-relaunch span, before the row's closing `</div>`) add:
 
 ```svelte
     <button
       class={button}
-      disabled={!canExploreHere}
-      title="Send the drone to explore a box on the map (a pit, a shaft, a ledge)"
+      disabled={!canExploreHere && !armed}
+      title="Click a point on the map: the drone flies there and explores around it, then scouts again"
       onclick={(e) => {
         e.stopPropagation();
-        regionOpen = !regionOpen;
+        if (armed) {
+          navigation.cancelGoalMode();
+          return;
+        }
+        fleet.focus(robot.robot_id);
+        navigation.armExploreHere(robot.robot_id);
       }}
-    ><Box class="h-3 w-3" />{armed ? 'Click the centre on the map' : 'Explore here'}</button>
-    <label class="inline-flex items-center gap-1" title="Drone goals fly this high above the clicked surface">
-      goal height
-      <input
-        class="w-10 rounded bg-surface-3 px-1"
-        type="number"
-        min="0"
-        max="10"
-        step="0.1"
-        value={navigation.droneGoalHeight}
-        onclick={(e) => e.stopPropagation()}
-        onchange={(e) => navigation.setDroneGoalHeight(Number((e.currentTarget as HTMLInputElement).value))}
-      /> m
-    </label>
-  </div>
-  {#if regionOpen}
-    <div class="flex flex-wrap items-center gap-1.5" role="group" aria-label="Explore here">
-      <label>half-width <input class="w-10 rounded bg-surface-3 px-1" type="number" min="0.5" max="50" step="0.5" bind:value={halfExtentM} onclick={(e) => e.stopPropagation()} /> m</label>
-      <label>down <input class="w-10 rounded bg-surface-3 px-1" type="number" min="0" max="100" step="0.5" bind:value={belowM} onclick={(e) => e.stopPropagation()} /> m</label>
-      <label>up <input class="w-10 rounded bg-surface-3 px-1" type="number" min="0" max="100" step="0.5" bind:value={aboveM} onclick={(e) => e.stopPropagation()} /> m</label>
-      <label>then
-        <select class="rounded bg-surface-3 px-1" bind:value={then} onclick={(e) => e.stopPropagation()}>
-          <option value="scout">scout</option>
-          <option value="hover">hover</option>
-        </select>
-      </label>
-      <button
-        class={button}
-        disabled={!regionValid}
-        title="Then click the box's centre on the 2D or 3D map"
-        onclick={(e) => {
-          e.stopPropagation();
-          fleet.focus(robot.robot_id);
-          navigation.armExploreRegion(regionTask);
-          regionOpen = false;
-        }}
-      >Pick the centre</button>
-    </div>
-  {/if}
+    ><Crosshair class="h-3 w-3" />{armed ? 'Click a point on the map' : 'Explore here'}</button>
 ```
-
-(the existing closing `</div>` of the second row moves after the goal-height label, as written above).
 
 - [ ] **Step 6: Run the UI gates and commit**
 
@@ -11469,10 +12082,10 @@ git add ui/src/lib/components/map3d/droneMarker.ts ui/tests/droneMarker.test.ts 
   ui/src/lib/components/map2d/globalGoal.ts ui/tests/globalGoal.test.ts \
   ui/src/lib/components/map3d/Map3D.svelte ui/src/lib/components/map2d/MapView.svelte \
   ui/src/lib/api/connection.ts ui/src/lib/components/fleet/DroneFlightPanel.svelte ui/package.json
-git commit -m "Draw the drone at its height, fly 3D drone goals, and send it to explore a box"
+git commit -m "Draw the drone at its height, fly 3D drone goals, and send it to explore where the operator clicks"
 ```
 
-Expected: 0 `svelte-check` errors, every test passes, the build succeeds. Browser check against the SubT drone stack: the drone floats at its height with a dashed line to the ground in 3D (and its 3D planned path follows the EGO waypoints' heights), 2D/3D switching still works, a goal clicked for a landed drone offers a take-off, and "Explore here" arms, takes one map click, and the card then reads EXPLORING REGION with "Resume scouting".
+Expected: 0 `svelte-check` errors, every test passes, the build succeeds. Browser check against the SubT drone stack: the drone floats at its height with a dashed line to the ground in 3D (and its 3D planned path follows the EGO waypoints' heights), 2D/3D switching still works, a goal clicked for a landed drone offers a take-off, and "Explore here" followed by one map click sends the drone there; its card then reads EXPLORING REGION with "Resume scouting".
 
 ---
 
@@ -11916,9 +12529,10 @@ Repeat once with `SWARMDECK_DRONE_SPEED_MPS=5` (output `sessions/drone-run-5mps.
 
 With the 3 m/s stack still up (or brought up again the same way), the drone flying and scouting, in the dashboard:
 
-1. On the 3D map, set the drone goal height to 1.2 m and click the floor of the SubT lower level reached by the ramp descent (about z = −3.9 m, see `deploy/patches/argos/README.md`), with "Explore if unknown" on. Expected: the goal is planned below the hangar floor, EGO flies it, and the drone reaches it (`nav_status` `succeeded`) with no collision alert.
-2. Open "Explore here" on the drone's card: half-width 6 m, down 4 m, up 2 m, then `scout`; pick the centre on the lower level. Expected: the card reads EXPLORING REGION; MGG logs "left the fleet; claims released" for the drone and the ground robots' next award no longer lists the drone (`docker logs swarmdeck-mgg-1 | grep -E "left the fleet|fleet award"`); the drone explores inside the box only; when the box is exhausted it rejoins (`rejoined the fleet`), bids again at the next auction and scouts.
-3. Land it with Land on the lower level, then Take off, and check the landing refused or relocated if the ground under it was never observed.
+1. On the 3D map, with the drone selected and Set goal armed, click the floor of the SubT lower level reached by the ramp descent (about z = −3.9 m, see `deploy/patches/argos/README.md`), with "Explore if unknown" on. Expected: the goal is 1 m above the clicked floor (`DRONE_GOAL_ABOVE_SURFACE_M`), below the hangar floor; EGO flies it, and the drone reaches it (`nav_status` `succeeded`) with no collision alert.
+2. Press "Explore here" on the drone's card and click a point on the lower level. Expected: the drone flies there and the card reads EXPLORING REGION; MGG logs "left the fleet; claims released" for the drone and the ground robots' next award no longer lists the drone (`docker logs swarmdeck-mgg-1 | grep -E "left the fleet|fleet award"`); the drone explores inside its default box around the point only (`explore_half_extent_m` 5, `explore_below_m` 10, `explore_above_m` 2); when the box is exhausted it rejoins (`rejoined the fleet`), bids again at the next auction and scouts.
+3. Select the drone, hold Move down (F) for two seconds, then Move up (R): it descends, then climbs (the UI asks 0.5 m/s; the adapter caps descent at 0.4 m/s), and hovers on release; hold Move down over the lower level's floor and check it stops about 0.5 m above it.
+4. Land it with Land on the lower level, then Take off, and check the landing refused or relocated if the ground under it was never observed.
 
 Record each outcome (pass/fail with the observed messages) as rows in `docs/operations/drone-scout.md`.
 
