@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { isGoalShortcut } from './shortcuts';
+  import { isGoalShortcut, isTypingTarget } from './shortcuts';
   import {
     ArrowDown,
     ArrowLeft,
@@ -213,16 +213,6 @@
 
   function resetPad() {
     for (const direction of DIRECTIONS) padPointers[direction] = null;
-  }
-
-  function isTypingTarget(target: EventTarget | null): boolean {
-    if (!target || !(target instanceof HTMLElement)) return false;
-    return (
-      target instanceof HTMLInputElement ||
-      target instanceof HTMLTextAreaElement ||
-      target instanceof HTMLSelectElement ||
-      target.isContentEditable
-    );
   }
 
   function keyDirection(event: KeyboardEvent): Direction | null {

@@ -10,6 +10,11 @@
   import { actions } from '$lib/api/connection';
   import { robotDisplayName } from '$lib/robotDisplayName';
   import {
+    expandedVideoTogglesGoal,
+    isGoalShortcut,
+    isTypingTarget
+  } from '$lib/components/controls/shortcuts';
+  import {
     CameraStreamGate,
     cameraRetryDelayMs,
     decodedFrameIsStalled,
@@ -272,6 +277,20 @@
       : null;
     cameraGoalClick(cameraGoal, point);
   }
+
+  // The drive panel, and its G shortcut, are hidden while the video is expanded.
+  $effect(() => {
+    if (!expanded) return;
+    const down = (event: KeyboardEvent) => {
+      if (event.repeat || isTypingTarget(event.target) || !isGoalShortcut(event)) return;
+      const ready = Boolean(activeId && cameraGoalReady && fleet.get(activeId)?.online);
+      if (!expandedVideoTogglesGoal(navigation.goalMode, ready)) return;
+      event.preventDefault();
+      navigation.toggleGoalMode();
+    };
+    window.addEventListener('keydown', down);
+    return () => window.removeEventListener('keydown', down);
+  });
 
   $effect(() => {
     const id = activeId;

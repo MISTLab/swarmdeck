@@ -12,6 +12,8 @@
   import { startConnection, teardown } from '$lib/api/connection';
   import { fleet } from '$lib/stores/fleet.svelte';
   import { cortexStore } from '$lib/stores/agent.svelte';
+  import { navigation } from '$lib/stores/navigation.svelte';
+  import { expandedVideoEscape } from '$lib/components/controls/shortcuts';
   import { Brain, PanelLeftOpen } from 'lucide-svelte';
 
   let videoExpanded = $state(false);
@@ -76,16 +78,20 @@
         cortexStore.close();
         return;
       }
-      if (videoExpanded) videoExpanded = false;
-      else dismissOverlayPanels();
+      if (videoExpanded) {
+        if (expandedVideoEscape(navigation.goalMode) === 'cancel_goal') navigation.cancelGoalMode();
+        else videoExpanded = false;
+      } else dismissOverlayPanels();
     };
 
     syncLayout();
     media.addEventListener('change', syncLayout);
-    window.addEventListener('keydown', onKeyDown);
+    // Capture, so Esc is judged against goal mode before the map's own Esc
+    // listener has ended it.
+    window.addEventListener('keydown', onKeyDown, { capture: true });
     return () => {
       media.removeEventListener('change', syncLayout);
-      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keydown', onKeyDown, { capture: true });
     };
   });
 </script>
