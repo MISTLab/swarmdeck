@@ -514,6 +514,48 @@ bool escaped_result_orders_before_the_owner() {
   return ok;
 }
 
+// Robot 2 receives the old owner's {1,2} result and the new owner's {0,1,2}
+// at the same clock, in either order: it ends on robot 0's, the election's
+// priority (lowest origin, then lowest optimizer id).
+bool equal_clock_prefers_priority(bool new_owner_first) {
+  std::cout << "equal clocks, " << (new_owner_first ? "robot 0's" : "robot 1's")
+            << " result first" << std::endl;
+  Fleet fleet;
+  for (auto &robot : fleet.robots) robot->drive_straight();
+  auto result = [&fleet](unsigned int optimizer, std::vector<uint32_t> participants, double x) {
+    Result msg;
+    fleet.manager(optimizer).epochs_->stamp(msg);
+    msg.success = true;
+    msg.solution_clock = 5;
+    msg.optimizer_robot_id = optimizer;
+    msg.origin_robot_id = optimizer;
+    msg.participant_robot_ids = participants;
+    gtsam::Values estimates;
+    for (const auto &key_value : *fleet.manager(2).odometry_pose_estimates_)
+      estimates.insert(key_value.key, gtsam::Pose3(gtsam::Rot3(), gtsam::Point3(x, 0, 0))
+                                          .compose(key_value.value.cast<gtsam::Pose3>()));
+    msg.estimates = gtsam_values_to_msg(estimates);
+    gtsam::Values anchor;
+    anchor.insert(pose_key(optimizer, 0), gtsam::Pose3());
+    msg.anchor_estimates = gtsam_values_to_msg(anchor);
+    return std::make_shared<const Result>(msg);
+  };
+  const auto old_owner = result(1, {1, 2}, 1.0), new_owner = result(0, {0, 1, 2}, 2.0);
+  auto &m = fleet.manager(2);
+  if (new_owner_first) {
+    m.optimized_estimates_callback(new_owner);
+    m.optimized_estimates_callback(old_owner);
+  } else {
+    m.optimized_estimates_callback(old_owner);
+    m.optimized_estimates_callback(new_owner);
+  }
+  const auto first = m.current_pose_estimates_->at<gtsam::Pose3>(pose_key(2, 0));
+  return check(m.applied_solution_clock_ == 5 && m.applied_optimizer_id_ == 0 &&
+                   m.origin_robot_id_ == 0 && std::abs(first.x() - 2.0) < 1e-9,
+               "robot 2 applies robot 0's solution, optimizer " +
+                   std::to_string(m.applied_optimizer_id_));
+}
+
 // Review r1: robot 0's collection must not be satisfied by an older graph
 // from robot 1 on the shared topic, here a delayed reply to robot 0's
 // previous request, carrying a clock from before robot 1's revocation.
@@ -603,6 +645,8 @@ int main(int argc, char **argv) {
   ok &= delayed_link_during_solve_is_revoked();
   ok &= escaped_result_orders_before_the_owner();
   ok &= stale_reply_does_not_satisfy_collection();
+  ok &= equal_clock_prefers_priority(false);
+  ok &= equal_clock_prefers_priority(true);
   rclcpp::shutdown();
   std::cout << (ok ? "election: all passed" : "election: FAILED") << std::endl;
   return ok ? 0 : 1;

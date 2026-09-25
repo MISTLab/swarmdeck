@@ -22,16 +22,18 @@
  uint32 publisher_robot_id
 --- a/cslam/include/cslam/back_end/decentralized_pgo.h
 +++ b/cslam/include/cslam/back_end/decentralized_pgo.h
-@@ -32,6 +32,8 @@
+@@ -31,7 +31,10 @@
+ #include <chrono>
  #include <future>
  #include <gtsam/slam/dataset.h>
++#include <limits>
  #include <list>
 +#include <random>
 +#include <optional>
  #include <thread>
  
  #include "cslam/back_end/gtsam_utils.h"
-@@ -270,6 +272,43 @@
+@@ -270,6 +273,43 @@
          bool is_optimizer();
  
          /**
@@ -75,7 +77,7 @@
           * @brief Pose graph optimization function
           *
           * @param graph pose graph
-@@ -358,6 +397,20 @@
+@@ -358,6 +398,20 @@
  
          std::map<unsigned int, bool> received_pose_graphs_;
  
@@ -96,6 +98,15 @@
          std::set<unsigned int> connected_robots_;
  
          std::map<unsigned int, std::vector<unsigned int>>
+@@ -410,6 +464,8 @@
+         uint64_t solution_clock_ = 0;
+         uint64_t applied_solution_clock_ = 0;
+         uint32_t applied_optimizer_id_ = 0;
++        // Origin of the applied result; the maximum until one is applied.
++        uint32_t applied_origin_id_ = std::numeric_limits<uint32_t>::max();
+         double heartbeat_period_sec_;
+         rclcpp::Publisher<cslam_common_interfaces::msg::RobotHeartbeat>::SharedPtr heartbeat_publisher_;
+ 
 --- a/cslam/src/back_end/decentralized_pgo.cpp
 +++ b/cslam/src/back_end/decentralized_pgo.cpp
 @@ -201,6 +201,7 @@
@@ -330,17 +341,29 @@
      for (const auto &factor_ : *other_robots_graph_and_estimates_[id].first)
      {
        auto factor =
-@@ -749,6 +863,9 @@
+@@ -746,12 +860,20 @@
+       epochs_->accept(*msg, participants) == false) return;
+   if (!msg->success || msg->estimates.empty() || odometry_pose_estimates_->size() == 0 ||
+       msg->mission_id != mission_id_) return;
++  // At one clock, the election's priority decides (lowest origin, then
++  // lowest optimizer id): an old and a new owner can share a clock around a
++  // handover, and the new owner must win in either delivery order.
    if (msg->solution_clock < applied_solution_clock_ ||
        (msg->solution_clock == applied_solution_clock_ &&
-        msg->optimizer_robot_id <= applied_optimizer_id_)) return;
+-       msg->optimizer_robot_id <= applied_optimizer_id_)) return;
++       std::make_pair(msg->origin_robot_id, msg->optimizer_robot_id) >=
++           std::make_pair(applied_origin_id_, applied_optimizer_id_))) return;
 +  if (msg->optimizer_robot_id != robot_id_ &&
 +      has_priority(msg->optimizer_robot_id, msg->origin_robot_id))
 +    yield_to(msg->optimizer_robot_id);
    solution_clock_ = std::max(solution_clock_, msg->solution_clock);
    applied_solution_clock_ = msg->solution_clock;
    applied_optimizer_id_ = msg->optimizer_robot_id;
-@@ -993,6 +1110,13 @@
++  applied_origin_id_ = msg->origin_robot_id;
+   if (odometry_pose_estimates_->size() > 0 && msg->estimates.size() > 0)
+   {
+     solution_participants_ = std::set<unsigned int>(participants.begin(), participants.end());
+@@ -993,6 +1115,13 @@
  
  void DecentralizedPGO::start_optimization()
  {
@@ -354,7 +377,7 @@
    // Bind the asynchronous result to the precise input map epochs.
    optimization_generation_ = epoch_generation_;
    optimization_epochs_ = epochs_->epochs();
-@@ -1082,6 +1206,12 @@
+@@ -1082,6 +1211,12 @@
        optimizer_state_ = OptimizerState::IDLE;
        return;
      }
@@ -367,7 +390,7 @@
      optimization_count_++;
      if (optimization_succeeded_) {
        unchanged_graph_.remember(optimization_inputs_.first,
-@@ -1120,12 +1250,18 @@
+@@ -1120,12 +1255,18 @@
      if (optimizer_state_ ==
          OptimizerState::POSEGRAPH_COLLECTION)
      {
