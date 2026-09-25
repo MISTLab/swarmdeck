@@ -20,6 +20,20 @@ def test_planner_reasons_become_actionable_explanations():
     assert "nothing left to explore" in explain_navigation_failure(
         "no known route to the goal, and exploring toward it ended (complete)"
     )
+    assert explain_navigation_failure(
+        "current pose cannot be linked to the global graph"
+    ) == (
+        "The planner can't connect the robot's position to its route map: it "
+        "may be wedged, tilted, or right against an obstacle. Drive it a short "
+        "way into open space, then retry."
+    )
+    assert "can't connect the robot's position" in explain_navigation_failure(
+        "the local lattice holds no admissible cell"
+    )
+    assert explain_navigation_failure("the global graph is empty") == (
+        "The planner has no route map yet. Let the robot explore a little, "
+        "then retry."
+    )
     assert "see the planner's reason" in explain_navigation_failure("odd new reason")
     assert "without a reported reason" in explain_navigation_failure(None)
 

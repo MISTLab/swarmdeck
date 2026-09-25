@@ -33,11 +33,16 @@ _EXPLANATIONS: tuple[tuple[tuple[str, ...], str], ...] = (
     (
         (
             "current pose cannot be linked",
-            "the global graph is empty",
             "the local lattice holds no admissible cell",
         ),
-        "The planner cannot place the robot on its own map yet. Let it map "
-        "its surroundings, then retry.",
+        "The planner can't connect the robot's position to its route map: it "
+        "may be wedged, tilted, or right against an obstacle. Drive it a short "
+        "way into open space, then retry.",
+    ),
+    (
+        ("the global graph is empty",),
+        "The planner has no route map yet. Let the robot explore a little, "
+        "then retry.",
     ),
     (("already at the goal",), "The robot is already at the goal."),
     (
