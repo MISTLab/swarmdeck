@@ -3,10 +3,11 @@
 import importlib.util
 import json
 import sys
-import pytest
-import yaml
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+
+import pytest
+import yaml
 
 
 def _action(*args, **kwargs):
