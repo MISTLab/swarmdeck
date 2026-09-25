@@ -34,5 +34,7 @@ RUN source /opt/ros/jazzy/setup.bash \
 # ----------------------------------------------------------------- runtime
 FROM deps
 COPY --from=build /opt/ego/install /opt/ego/install
+COPY deploy/drone /app/deploy/drone
+COPY deploy/dds /app/deploy/dds
 WORKDIR /app
 CMD ["bash", "-lc", "source /opt/ros/jazzy/setup.bash && source /opt/ego/install/setup.bash && exec sleep infinity"]

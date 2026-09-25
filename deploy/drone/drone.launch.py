@@ -1,0 +1,137 @@
+"""EGO-Planner-Swarm for each simulated drone, in the `drone` container.
+
+EGO plans in the drone's odometry frame (`<robot>/odom`, the frame MGG plans
+in) from the drone's own odometry and an odom-frame copy of its lidar cloud.
+`traj_server` turns each trajectory into PositionCommand setpoints for the
+setpoint bridge. Drones share their trajectories on /ego/broadcast_bspline.
+"""
+
+import json
+import os
+
+from launch import LaunchDescription
+from launch_ros.actions import Node
+
+EGO_NAMESPACE_TEMPLATE = "/{robot}/ego"
+BROADCAST_TOPIC = "/ego/broadcast_bspline"
+
+
+def ego_parameters(robot, drone_id, max_vel, max_acc):
+    """Upstream advanced_param.launch.py values, with SwarmDeck's frame,
+    speed and goal source."""
+    return {
+        "fsm/flight_type": 1,
+        "fsm/thresh_replan_time": 1.0,
+        "fsm/thresh_no_replan_meter": 1.0,
+        "fsm/planning_horizon": 7.5,
+        "fsm/planning_horizen_time": 3.0,
+        "fsm/emergency_time": 1.0,
+        "fsm/realworld_experiment": False,
+        "fsm/fail_safe": True,
+        "fsm/waypoint_num": 1,
+        "fsm/waypoint0_x": 0.0,
+        "fsm/waypoint0_y": 0.0,
+        "fsm/waypoint0_z": 1.0,
+        "grid_map/resolution": 0.1,
+        "grid_map/map_size_x": 50.0,
+        "grid_map/map_size_y": 50.0,
+        "grid_map/map_size_z": 6.0,
+        "grid_map/local_update_range_x": 5.5,
+        "grid_map/local_update_range_y": 5.5,
+        "grid_map/local_update_range_z": 4.5,
+        "grid_map/obstacles_inflation": 0.25,
+        "grid_map/local_map_margin": 10,
+        "grid_map/ground_height": -1.0,
+        "grid_map/cx": 321.04638671875,
+        "grid_map/cy": 243.44969177246094,
+        "grid_map/fx": 387.229248046875,
+        "grid_map/fy": 387.229248046875,
+        "grid_map/use_depth_filter": True,
+        "grid_map/depth_filter_tolerance": 0.15,
+        "grid_map/depth_filter_maxdist": 5.0,
+        "grid_map/depth_filter_mindist": 0.2,
+        "grid_map/depth_filter_margin": 2,
+        "grid_map/k_depth_scaling_factor": 1000.0,
+        "grid_map/skip_pixel": 2,
+        "grid_map/p_hit": 0.65,
+        "grid_map/p_miss": 0.35,
+        "grid_map/p_min": 0.12,
+        "grid_map/p_max": 0.90,
+        "grid_map/p_occ": 0.80,
+        "grid_map/min_ray_length": 0.1,
+        "grid_map/max_ray_length": 8.0,
+        "grid_map/virtual_ceil_height": -1.0,
+        "grid_map/visualization_truncate_height": 100.0,
+        "grid_map/show_occ_time": False,
+        "grid_map/pose_type": 2,
+        "grid_map/frame_id": f"{robot}/odom",
+        "grid_map/odom_depth_timeout": 3.0,
+        "manager/max_vel": float(max_vel),
+        "manager/max_acc": float(max_acc),
+        "manager/max_jerk": 4.0,
+        "manager/control_points_distance": 0.4,
+        "manager/feasibility_tolerance": 0.05,
+        "manager/planning_horizon": 7.5,
+        "manager/use_distinctive_trajs": True,
+        "manager/drone_id": int(drone_id),
+        "optimization/lambda_smooth": 1.0,
+        "optimization/lambda_collision": 0.5,
+        "optimization/lambda_feasibility": 0.1,
+        "optimization/lambda_fitness": 1.0,
+        "optimization/dist0": 0.5,
+        "optimization/swarm_clearance": 0.5,
+        "optimization/max_vel": float(max_vel),
+        "optimization/max_acc": float(max_acc),
+        "bspline/limit_vel": float(max_vel),
+        "bspline/limit_acc": float(max_acc),
+        "bspline/limit_ratio": 1.1,
+        "prediction/obj_num": 0,
+        "prediction/lambda": 1.0,
+        "prediction/predict_rate": 1.0,
+    }
+
+
+def ego_remappings(robot):
+    return [
+        ("odom_world", f"/{robot}/odom"),
+        ("grid_map/odom", f"/{robot}/odom"),
+        ("grid_map/cloud", f"/{robot}/scan/points_odom"),
+        ("planning/broadcast_bspline_from_planner", BROADCAST_TOPIC),
+        ("planning/broadcast_bspline_to_planner", BROADCAST_TOPIC),
+    ]
+
+
+def ego_nodes(robot, drone_id, max_vel, max_acc):
+    namespace = EGO_NAMESPACE_TEMPLATE.format(robot=robot)
+    return [
+        Node(
+            package="ego_planner",
+            executable="ego_planner_node",
+            name="ego_planner",
+            namespace=namespace,
+            output="screen",
+            parameters=[ego_parameters(robot, drone_id, max_vel, max_acc)],
+            remappings=ego_remappings(robot),
+        ),
+        Node(
+            package="ego_planner",
+            executable="traj_server",
+            name="traj_server",
+            namespace=namespace,
+            output="screen",
+            parameters=[{"traj_server/time_forward": 1.0}],
+            remappings=[
+                ("position_cmd", f"/{robot}/flight/position_cmd"),
+                ("planning/bspline", "planning/bspline"),
+            ],
+        ),
+    ]
+
+
+def generate_launch_description():
+    robots = json.loads(os.environ.get("SWARMDECK_DRONE_ROBOTS", "[]"))
+    max_vel = float(os.environ.get("SWARMDECK_DRONE_MAX_VEL", "3.0"))
+    nodes = []
+    for index, robot in enumerate(robots):
+        nodes += ego_nodes(robot, index, max_vel, 3.0)
+    return LaunchDescription(nodes)
