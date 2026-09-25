@@ -34,6 +34,22 @@ def hardware_settings(config):
         settings["PlanningParams.max_cross_slope"] = math.radians(
             float(planner["max_cross_slope_deg"])
         )
+    # Optional: the steepest plane the ground under the footprint may form and
+    # the largest step off it. Absent, MGG keeps both checks off (0).
+    if planner.get("max_footprint_tilt_deg") is not None:
+        settings["PlanningParams.max_footprint_tilt"] = math.radians(
+            float(planner["max_footprint_tilt_deg"])
+        )
+    if planner.get("max_footprint_step_m") is not None:
+        settings["PlanningParams.max_footprint_step"] = float(
+            planner["max_footprint_step_m"]
+        )
+    # Optional: whether a boxed-in robot may back straight out. Absent, MGG
+    # allows it.
+    if planner.get("departure_reverse_allowed") is not None:
+        settings["PlanningParams.departure_reverse_allowed"] = bool(
+            planner["departure_reverse_allowed"]
+        )
     return settings
 
 

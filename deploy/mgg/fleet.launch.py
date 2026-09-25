@@ -25,6 +25,19 @@ DEFAULT_GLOBAL_BOUNDS = ([-60.0, -60.0, -3.0], [60.0, 60.0, 3.0])
 # degree default. A ramp driven along its axis reads 0 and stays open.
 MAX_CROSS_SLOPE_DEG = {"spot": 12.0}
 DEFAULT_MAX_CROSS_SLOPE_DEG = 18.0
+# Terrain limits per simulated platform: the steepest climb along an edge
+# (max_inclination, degrees), the steepest plane the ground under the
+# footprint may form (degrees) and the largest step off that plane (metres).
+# Scout 25/0.15 and Bunker 22/0.12 keep the SubT ramp and refuse every rock
+# face; Spot may cross rock faces.
+TERRAIN_LIMITS = {
+    "scout_mini": {"max_inclination_deg": 27.0, "tilt_deg": 25.0, "step_m": 0.15},
+    "bunker": {"max_inclination_deg": 27.0, "tilt_deg": 22.0, "step_m": 0.12},
+    "spot": {"max_inclination_deg": 30.0, "tilt_deg": 25.0, "step_m": 0.25},
+}
+# A boxed-in robot may back straight out: every simulated platform reverses
+# through the sim Nav2 DWB (min_vel_x -0.15 in swarmdeck_nav nav2_params.yaml).
+DEPARTURE_REVERSE_ALLOWED = {"scout_mini": True, "bunker": True, "spot": True}
 
 
 def simulation_sensor_overrides(lidar):
@@ -134,6 +147,7 @@ def generate_launch_description():
         spec = robot_spec(platform)
         initial_ground_reach = mola_initial_ground_reach(spec, lidar)
         bounds_min, bounds_max = global_bounds(config, robot)
+        terrain = TERRAIN_LIMITS[platform]
         nodes += module.robot_nodes(
             robot,
             f"{robot}/odom",
@@ -157,10 +171,17 @@ def generate_launch_description():
                 "hanging_root_edge_length_max": initial_ground_reach,
                 "BoundedSpaceParams.Global.min_val": bounds_min,
                 "BoundedSpaceParams.Global.max_val": bounds_max,
-                "PlanningParams.max_inclination": math.radians(30),
+                "PlanningParams.max_inclination": math.radians(
+                    terrain["max_inclination_deg"]
+                ),
                 "PlanningParams.max_cross_slope": math.radians(
                     MAX_CROSS_SLOPE_DEG.get(platform, DEFAULT_MAX_CROSS_SLOPE_DEG)
                 ),
+                "PlanningParams.max_footprint_tilt": math.radians(terrain["tilt_deg"]),
+                "PlanningParams.max_footprint_step": terrain["step_m"],
+                "PlanningParams.departure_reverse_allowed": DEPARTURE_REVERSE_ALLOWED[
+                    platform
+                ],
             },
             peers=[name for name in names if name != robot],
             robot_poses=robot_poses,

@@ -464,3 +464,70 @@ def test_hardware_cross_slope_limit_is_optional(launch_module):
     assert hardware.hardware_settings(config)[
         "PlanningParams.max_cross_slope"
     ] == pytest.approx(math.radians(15))
+
+
+def test_sim_terrain_limits_are_per_platform(launch_module, monkeypatch, tmp_path):
+    fleet_module = load_fleet_launch(monkeypatch, tmp_path, "mgg_terrain_launch")
+    planners = [
+        node.parameters[-1]
+        for node in fleet_module.generate_launch_description()
+        if getattr(node, "package", "") == "mgg_ros"
+    ]
+    # robot_0 is a Bunker, robot_1 a Spot.
+    assert [p["PlanningParams.max_inclination"] for p in planners] == pytest.approx(
+        [math.radians(27.0), math.radians(30.0)]
+    )
+    assert [p["PlanningParams.max_footprint_tilt"] for p in planners] == (
+        pytest.approx([math.radians(22.0), math.radians(25.0)])
+    )
+    assert [p["PlanningParams.max_footprint_step"] for p in planners] == (
+        pytest.approx([0.12, 0.25])
+    )
+    assert [p["PlanningParams.departure_reverse_allowed"] for p in planners] == [
+        True,
+        True,
+    ]
+
+
+def test_sim_scout_terrain_limits(launch_module, monkeypatch, tmp_path):
+    fleet_module = load_fleet_launch(monkeypatch, tmp_path, "mgg_scout_terrain")
+    assert fleet_module.TERRAIN_LIMITS["scout_mini"] == {
+        "max_inclination_deg": 27.0,
+        "tilt_deg": 25.0,
+        "step_m": 0.15,
+    }
+    assert fleet_module.DEPARTURE_REVERSE_ALLOWED["scout_mini"] is True
+
+
+def test_hardware_footprint_limits_and_reverse_are_optional(launch_module):
+    repo = Path(__file__).parents[2]
+    spec = importlib.util.spec_from_file_location(
+        "mgg_hardware_footprint", repo / "deploy/mgg/hardware.launch.py"
+    )
+    hardware = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hardware)
+    planner = {
+        "body_height_m": 0.5,
+        "bounds_min": [-10.0, -10.0, -2.0],
+        "bounds_max": [10.0, 10.0, 2.0],
+    }
+    config = {
+        "footprint": [[-0.4, -0.3], [0.4, 0.3]],
+        "exploration": {"planner": planner},
+    }
+    settings = hardware.hardware_settings(config)
+    for name in (
+        "PlanningParams.max_footprint_tilt",
+        "PlanningParams.max_footprint_step",
+        "PlanningParams.departure_reverse_allowed",
+    ):
+        assert name not in settings
+    planner["max_footprint_tilt_deg"] = 22
+    planner["max_footprint_step_m"] = 0.12
+    planner["departure_reverse_allowed"] = False
+    settings = hardware.hardware_settings(config)
+    assert settings["PlanningParams.max_footprint_tilt"] == pytest.approx(
+        math.radians(22)
+    )
+    assert settings["PlanningParams.max_footprint_step"] == pytest.approx(0.12)
+    assert settings["PlanningParams.departure_reverse_allowed"] is False

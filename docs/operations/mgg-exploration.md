@@ -17,14 +17,16 @@ is called merely by launching the dashboard or containers.
 
 MGG is built from the `ros2` branch of
 [MGGPlanner](https://github.com/MISTLab/MGGPlanner), currently pinned at commit
-`8ddf6e43f34c1c805f9d27f71812daff00878acd` (MOLA grid cells in a flat hash table,
+`b977bfc816896205bcf1a27f57f749960b1fd6e0` (MOLA grid cells in a flat hash table,
 see [performance](performance.md), and roadmap sharing between planners with live
 transforms, see "Roadmap sharing" below; exploration paths join the roadmap at
 their first linkable pose, and path ends keep the robot's inscribed radius plus
 `viewpoint_clearance_margin` clear of mapped obstacles when any candidate allows it,
 see "Route-end clearance" below; routes cannot cross ground sloping sideways past
 `max_cross_slope`, and exploration paths turn sharply only on level ground with room
-to turn in place, see "Slopes and turns" below; the SwarmDeck image builds it with
+to turn in place; the ground under the whole footprint must not tilt or step too far,
+exploration gain counts only space visible past walls, and a boxed-in robot drives
+straight out, see "Slopes and turns" below; the SwarmDeck image builds it with
 `-DMGG_WITH_OCTOMAP=OFF`, so OctoMap is neither built nor installed), selected by `MGG_REV` in
 `deploy/docker/Dockerfile.mgg`, `Dockerfile.sim` and `Dockerfile.robot-ros2`. Planner
 changes are made in that repository and the pin is advanced.
@@ -397,7 +399,47 @@ hardware does not have that critic yet.
   bounded search (at most 100,000 states) looks for a compliant route to each
   frontier with gain before falling back to the old choice. Each fallback is
   logged as a warning that says whether the search was capped, completed or not
-  run. Global and objective routes are not turn-checked.
+  run.
+- **Every route is turn-checked:** return home, navigate and global
+  repositioning routes follow the same two rules as exploration paths. A
+  non-compliant route is replaced by the cheapest compliant one between the same
+  vertices when the bounded search finds it; otherwise it is kept with a warning.
+- **Unknown slope counts as steep:** where the planner cannot measure the ground
+  slope at a turn, the turn is refused as one on a slope.
+- **Footprint ground plane (hard):** at every point of an edge, MGG fits a plane
+  to all map cells under the robot's footprint. The edge is refused when that
+  plane tilts past `PlanningParams.max_footprint_tilt` (radians), or when a cell
+  lies further than `PlanningParams.max_footprint_step` (metres) from it. This
+  catches rock piles that the centre-line and side-line checks miss. Both limits
+  are 0 (off) in MGG.
+- **Boxed-in departure:** a robot with no room to turn where it stands drives
+  straight out along its heading, ahead first, then in reverse when
+  `PlanningParams.departure_reverse_allowed` is true (MGG's default). It stops at
+  the first pose at least 0.5 m out with room to turn, at most 2 m. With no such
+  departure the request answers no path, which is retryable; a boxed-in robot is
+  never reported as exploration complete.
+- **Visible-only gain:** for a ground robot, a gain ray stops at a wall, including
+  at unknown gaps between the wall's returns. Space behind walls is no longer
+  counted. Limitation: a framed opening up to 0.6 m tall, such as a low window, is
+  taken for a wall gap, so what lies behind it is not counted. Taller openings
+  and doorways stay visible.
+- **Expected plan cost:** about +20 to 60 ms per plan from the visible gain and
+  +10 to 25 ms from the footprint check. Run 5 measures it.
+
+Simulation sets these limits per platform (`deploy/mgg/fleet.launch.py`):
+
+| Platform | `max_inclination` | `max_cross_slope` | `max_footprint_tilt` | `max_footprint_step` | `departure_reverse_allowed` |
+| --- | --- | --- | --- | --- | --- |
+| Scout Mini | 27° | 18° | 25° | 0.15 m | true |
+| Bunker | 27° | 18° | 22° | 0.12 m | true |
+| Spot | 30° | 12° | 25° | 0.25 m | true |
+
+On the SubT maps, the Scout and Bunker limits keep at least 99% of the ramp along
+the path and refuse every rock face; Spot may cross rock faces. Every simulated
+platform reverses through the sim Nav2 DWB (`min_vel_x` -0.15). Hardware keeps
+MGG's defaults unless the robot config sets `exploration.planner.max_footprint_tilt_deg`,
+`max_footprint_step_m` or `departure_reverse_allowed`; set the last to false for
+a robot whose controller cannot reverse.
 
 ## ROS 2 hardware
 
