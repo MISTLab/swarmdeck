@@ -309,6 +309,71 @@ async def sync_navigation_alert(robot) -> None:
     )
 
 
+# How long a sent stop may go without the robot reporting itself stopped
+# before the operator is told to use the physical e-stop.
+STOP_CONFIRM_TIMEOUT_S = 5.0
+
+
+async def send_stop(robot_id: str, messages: list[dict[str, Any]]) -> bool:
+    """Send a stop's messages to one robot; return whether it was delivered.
+
+    A robot that is not online counts as undelivered even when its socket
+    accepts the messages: the link may have dropped without the socket
+    noticing yet, and that robot keeps its autonomous work going. A delivered
+    stop stays unconfirmed until the robot reports itself stopped.
+    """
+    robot = registry.robots.get(robot_id)
+    online = robot is not None and robot.online
+    sent = True
+    for message in messages:
+        sent = await registry.send(robot_id, message) and sent
+    delivered = sent and online
+    if delivered:
+        registry.expect_stop(robot_id)
+        # A new stop must be able to warn again after an acknowledged one.
+        _alert_suppress_until.pop(stop_unconfirmed_alert_id(robot_id), None)
+    return delivered
+
+
+async def report_undelivered_stops(robot_ids: list[str]) -> None:
+    """Name the robots a stop did not reach; they may still be moving."""
+    if not robot_ids:
+        return
+    names = sorted(robot_ids)
+    events.log("stop_all_undelivered", {"robots": names})
+    # Always show the latest stop's robots, even after an earlier alert.
+    _alert_suppress_until.pop("stop_all_undelivered", None)
+    await clear_alert("stop_all_undelivered")
+    await raise_alert(
+        "stop_all_undelivered",
+        "critical",
+        "fault",
+        f"STOP did not reach {', '.join(names)} — they may still be moving",
+    )
+
+
+def stop_unconfirmed_alert_id(robot_id: str) -> str:
+    return f"stop_unconfirmed_{robot_id}"
+
+
+async def sync_stop_confirmation_alert(robot, now: float) -> None:
+    """Warn when a sent stop is not confirmed in time; retire the warning once
+    the robot reports itself stopped or a newer motion command supersedes it."""
+    alert_id = stop_unconfirmed_alert_id(robot.robot_id)
+    sent_at = robot.stop_sent_at
+    if sent_at is None:
+        await clear_alert(alert_id)
+    elif now - sent_at >= STOP_CONFIRM_TIMEOUT_S:
+        await raise_alert(
+            alert_id,
+            "critical",
+            "fault",
+            f"Stop not confirmed by {robot.robot_id}: it may be out of contact "
+            "and still moving. Use the physical e-stop.",
+            robot.robot_id,
+        )
+
+
 def suppress_alert(alert_id: str) -> None:
     """Prevent the same alert id from reappearing for alert_suppress_s seconds."""
     seconds = float(settings_store.value.get("alert_suppress_s", 30))
@@ -389,6 +454,8 @@ async def state_loop_tick(now: float | None = None) -> None:
             )
         elif r.unattended_s <= threshold:
             await clear_alert(aid)
+
+        await sync_stop_confirmation_alert(r, now)
 
         did = f"disconnect_{r.robot_id}"
         if not r.online:

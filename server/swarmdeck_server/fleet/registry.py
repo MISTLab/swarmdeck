@@ -18,6 +18,8 @@ from autonomy.slam_status import peer_status
 from ..bus import stamps
 
 OFFLINE_AFTER_S = 4.0
+# Explorer states in which a robot is still exploring, so not yet stopped.
+EXPLORING_STATUSES = frozenset({"starting", "exploring", "waiting"})
 MAX_NAV_FAILURE_REASON_LENGTH = 512
 
 
@@ -79,6 +81,11 @@ class Robot:
     peer_slam: dict[str, Any] | None = None
     live_mapping_received_at: float = 0.0
     command_generation: int = 0
+    # When a stop was last sent that the robot has not yet confirmed by
+    # reporting itself stopped; None once confirmed or superseded by a motion
+    # command. A robot out of contact keeps its autonomous work going, so an
+    # unconfirmed stop may not have reached it.
+    stop_sent_at: float | None = None
 
     last_seen: float = field(default_factory=time.monotonic)
     last_attended: float = field(default_factory=time.monotonic)
@@ -86,6 +93,15 @@ class Robot:
     @property
     def online(self) -> bool:
         return (time.monotonic() - self.last_seen) < OFFLINE_AFTER_S
+
+    @property
+    def reports_stopped(self) -> bool:
+        """Whether the last reported state is what a robot reports after a stop."""
+        return (
+            self.mode in ("estop", "idle")
+            and self.nav_status not in ("active", "nav")
+            and self.exploration_status not in EXPLORING_STATUSES
+        )
 
     @property
     def unattended_s(self) -> float:
@@ -307,7 +323,15 @@ class Registry:
             r.planned_path = []
         if "network" in msg:
             r.network = msg["network"] if isinstance(msg["network"], dict) else None
+        if r.stop_sent_at is not None and r.reports_stopped:
+            r.stop_sent_at = None
         return r
+
+    def expect_stop(self, robot_id: str) -> None:
+        """Hold a sent stop as unconfirmed until the robot reports it stopped."""
+        r = self.robots.get(robot_id)
+        if r is not None:
+            r.stop_sent_at = time.monotonic()
 
     def attend(self, robot_id: str) -> None:
         """Any operator interaction resets the neglect timer."""
@@ -379,6 +403,9 @@ class Registry:
             await sink.send_json(msg)
             if moving and robot and robot.command_generation != generation:
                 return False
+            if moving and robot:
+                # A newer operator motion command supersedes an earlier stop.
+                robot.stop_sent_at = None
             return True
         except Exception:
             # The adapter may have reconnected while this send was waiting.

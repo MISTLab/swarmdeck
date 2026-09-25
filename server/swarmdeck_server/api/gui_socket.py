@@ -192,25 +192,16 @@ async def handle_gui_message(msg: dict[str, Any], source: Any = None) -> None:
         # Whether each robot was actually REACHED, not merely addressed. A stop
         # that went nowhere is the one command an operator must never be allowed
         # to believe succeeded, so the robots it failed to reach are named.
+        # A robot that is not online counts as not reached (see send_stop).
         undelivered = [
             robot_id
             for robot_id in list(state.registry.robots)
-            if not await state.registry.send(
-                robot_id, {"type": "stop", **state.stamps()}
-            )
+            if not await state.send_stop(robot_id, [{"type": "stop", **state.stamps()}])
         ]
         await state.raise_alert(
             "stop_all", "critical", "fault", "STOP ALL issued by operator"
         )
-        if undelivered:
-            state.events.log("stop_all_undelivered", {"robots": sorted(undelivered)})
-            await state.raise_alert(
-                "stop_all_undelivered",
-                "critical",
-                "fault",
-                f"STOP did not reach {', '.join(sorted(undelivered))} — "
-                f"they may still be moving",
-            )
+        await state.report_undelivered_stops(undelivered)
 
     elif kind in ("start_explore", "stop_explore"):
         # A robot card addresses one configured explorer. Legacy fleet-wide

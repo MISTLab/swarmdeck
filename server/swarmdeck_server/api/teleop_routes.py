@@ -311,11 +311,17 @@ async def post_robot_stop(robot_id: str) -> Any:
             )
         targets = [robot_id]
 
+    undelivered = []
     for rid in targets:
-        await state.registry.send(rid, {"type": "cancel_goal", **state.stamps()})
-        await state.registry.send(
-            rid, {"type": "drive", "linear": 0.0, "angular": 0.0, **state.stamps()}
+        delivered = await state.send_stop(
+            rid,
+            [
+                {"type": "cancel_goal", **state.stamps()},
+                {"type": "drive", "linear": 0.0, "angular": 0.0, **state.stamps()},
+            ],
         )
+        if not delivered:
+            undelivered.append(rid)
         r = state.registry.robots.get(rid)
         if r:
             r.goal = None
@@ -324,7 +330,8 @@ async def post_robot_stop(robot_id: str) -> Any:
                 r.nav_status = "cancelled"
 
     state.events.log("agent_stop", {"targets": targets})
-    return {"ok": True, "stopped": targets}
+    await state.report_undelivered_stops(undelivered)
+    return {"ok": True, "stopped": targets, "undelivered": sorted(undelivered)}
 
 
 async def post_robot_body(robot_id: str, request: Request) -> Any:
