@@ -618,8 +618,10 @@ class RobotBridge(
         dashboard offers Reset only when a robot advertises it. The adapter
         itself never receives a reset command.
         """
+        caps = ["navigate", "map", "camera", "estop", "reset"]
         # Every simulated platform carries the RGBD camera camera goals use.
-        caps = ["navigate", "map", "camera", "estop", "reset", "project_pixel"]
+        if self._pixel_goals_in_planning_frame():
+            caps.append("project_pixel")
         if getattr(self, "exploration", None) is not None:
             caps.append("explore")
         if getattr(self, "objective_planner", None) is not None:

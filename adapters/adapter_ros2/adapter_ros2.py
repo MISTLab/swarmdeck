@@ -458,9 +458,13 @@ class HardwareBridge(
         ):
             caps.append("body")
         # A camera click is projected with the same depth the detections use.
-        if "camera" in caps and (
-            (topics.get("camera_depth") and topics.get("camera_info"))
-            or topics.get("camera_depth_points")
+        if (
+            "camera" in caps
+            and (
+                (topics.get("camera_depth") and topics.get("camera_info"))
+                or topics.get("camera_depth_points")
+            )
+            and self._pixel_goals_in_planning_frame()
         ):
             caps.append("project_pixel")
         return caps

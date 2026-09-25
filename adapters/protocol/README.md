@@ -242,6 +242,6 @@ advertise reset.
 | `body` | Accept `body_command` |
 | `reset` | Restartable by the simulation reset supervisor |
 | `explore` | Start/stop configured exploration |
-| `project_pixel` | Answer `project_pixel` from depth aligned with the `camera` video |
+| `project_pixel` | Answer `project_pixel` from depth aligned with the `camera` video, in the frame the objective planner reads goals in |
 
 Never advertise a capability the adapter cannot honour.

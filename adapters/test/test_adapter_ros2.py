@@ -1567,3 +1567,13 @@ def test_hardware_camera_click_without_a_pose_height_leaves_height_out(mod):
     point, reason = bridge.project_pixel(0.5, 0.5)
 
     assert reason is None and set(point) == {"x", "y"}
+
+
+def test_hardware_offers_camera_goals_only_when_the_planner_reads_its_frame(mod):
+    topics = {"camera": "image", "camera_depth": "depth", "camera_info": "info"}
+    bridge = _bridge(mod, {"topics": topics})
+    bridge.objective_planner = SimpleNamespace(frame="odom")
+    assert "project_pixel" in bridge.capabilities()
+
+    bridge.objective_planner = SimpleNamespace(frame="map")
+    assert "project_pixel" not in bridge.capabilities()

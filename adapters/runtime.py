@@ -495,6 +495,18 @@ class AdapterPixelProjectionMixin:
 
         return SimpleNamespace(stamp=self.node.get_clock().now().to_msg())
 
+    def _pixel_goals_in_planning_frame(self) -> bool:
+        """Whether a navigation-frame click point is a goal the planner reads.
+
+        A raw `navigate` goal is read in the objective planner's frame
+        (SWARMDECK_PLANNING_FRAME_TEMPLATE, else `navigation_frame`); a camera
+        point is in `navigation_frame`. No deployment sets them apart, so
+        rather than convert, camera goals are not offered when they differ.
+        """
+        planner = getattr(self, "objective_planner", None)
+        frame = getattr(planner, "frame", None)
+        return frame is None or frame == str(self.navigation_frame).lstrip("/")
+
     def project_pixel(
         self, u: float, v: float
     ) -> tuple[dict[str, float] | None, str | None]:

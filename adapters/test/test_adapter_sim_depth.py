@@ -627,3 +627,13 @@ def test_an_unarmed_click_opens_depth_only_while_it_is_in_flight(
 def test_every_simulated_robot_offers_camera_goals(sim_module):
     bridge = sim_module.RobotBridge.__new__(sim_module.RobotBridge)
     assert "project_pixel" in bridge.capabilities()
+
+
+def test_simulated_camera_goals_need_the_planner_in_the_navigation_frame(sim_module):
+    bridge = sim_module.RobotBridge.__new__(sim_module.RobotBridge)
+    bridge.navigation_frame = "robot_0/odom"
+    bridge.objective_planner = types.SimpleNamespace(frame="robot_0/odom")
+    assert "project_pixel" in bridge.capabilities()
+
+    bridge.objective_planner = types.SimpleNamespace(frame="robot_0/map")
+    assert "project_pixel" not in bridge.capabilities()
