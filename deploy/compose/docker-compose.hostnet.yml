@@ -19,6 +19,9 @@ services:
     ports: !reset []
     volumes:
       - ../docker/nginx.hostnet.conf:/etc/nginx/conf.d/default.conf:ro
+    # nginx listens on 5173 here, not the image's port 80.
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5173/ >/dev/null || exit 1"]
 
   mediamtx:
     network_mode: host
