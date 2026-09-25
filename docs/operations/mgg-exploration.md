@@ -17,7 +17,7 @@ is called merely by launching the dashboard or containers.
 
 MGG is built from the `ros2` branch of
 [MGGPlanner](https://github.com/MISTLab/MGGPlanner), currently pinned at commit
-`95e3c7306798b02ddefbcef63e05e9fc38ebf2b7` (MOLA grid cells in a flat hash table,
+`8ddf6e43f34c1c805f9d27f71812daff00878acd` (MOLA grid cells in a flat hash table,
 see [performance](performance.md), and roadmap sharing between planners with live
 transforms, see "Roadmap sharing" below; exploration paths join the roadmap at
 their first linkable pose, and path ends keep the robot's inscribed radius plus
@@ -583,6 +583,15 @@ not a teleport or automatic emergency behavior. The button waits for valid home
 telemetry and navigation capability; physical adapters that do not report
 `home_pose` leave it disabled. Restarting the simulation adapter records a new
 home; keep the server and simulation in the same run when resetting map frames.
+
+With MGG, **Return home** routes to the home the adapter sends: the home keyframe
+expressed through the current map correction (`T_navigation_home`), so the route
+ends within 1 mm of it and still matches after C-SLAM corrections. MGG falls back
+to its first roadmap vertex only for a non-finite goal. A goal on a floor above
+the robot's altitude is found by searching up to `max_goal_ground_rise` (6 m) above
+the goal as well as below it. A robot whose body touches a wall may leave along a
+centre-line-checked link to the nearest roadmap vertex; that link serves only the
+current route and is never stored, shared or reused.
 
 Regression checks include adapter/backend tests, `deploy/patches/argos/test_steps.cpp`
 against Jolt, and `adapters/test/ros/mgg_contract_smoke.py` against native PCI
