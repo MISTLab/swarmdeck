@@ -20,6 +20,11 @@ MAX_INITIAL_GROUND_REACH_M = 5.0
 # wandering off into open space; it does not cost planning time. The
 # procedural building is 26 m across; a mesh world is bounded by its arena.
 DEFAULT_GLOBAL_BOUNDS = ([-60.0, -60.0, -3.0], [60.0, 60.0, 3.0])
+# Steepest sideways ground slope a route edge may cross, per simulated
+# platform. Spot is tall and narrow; wheeled and tracked robots take MGG's 18
+# degree default. A ramp driven along its axis reads 0 and stays open.
+MAX_CROSS_SLOPE_DEG = {"spot": 12.0}
+DEFAULT_MAX_CROSS_SLOPE_DEG = 18.0
 
 
 def simulation_sensor_overrides(lidar):
@@ -153,6 +158,9 @@ def generate_launch_description():
                 "BoundedSpaceParams.Global.min_val": bounds_min,
                 "BoundedSpaceParams.Global.max_val": bounds_max,
                 "PlanningParams.max_inclination": math.radians(30),
+                "PlanningParams.max_cross_slope": math.radians(
+                    MAX_CROSS_SLOPE_DEG.get(platform, DEFAULT_MAX_CROSS_SLOPE_DEG)
+                ),
             },
             peers=[name for name in names if name != robot],
             robot_poses=robot_poses,

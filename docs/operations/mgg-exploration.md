@@ -17,12 +17,14 @@ is called merely by launching the dashboard or containers.
 
 MGG is built from the `ros2` branch of
 [MGGPlanner](https://github.com/MISTLab/MGGPlanner), currently pinned at commit
-`18c57773e27f019fd71bc0269b113b0155a232a5` (MOLA grid cells in a flat hash table,
+`95e3c7306798b02ddefbcef63e05e9fc38ebf2b7` (MOLA grid cells in a flat hash table,
 see [performance](performance.md), and roadmap sharing between planners with live
 transforms, see "Roadmap sharing" below; exploration paths join the roadmap at
 their first linkable pose, and path ends keep the robot's inscribed radius plus
 `viewpoint_clearance_margin` clear of mapped obstacles when any candidate allows it,
-see "Route-end clearance" below; the SwarmDeck image builds it with
+see "Route-end clearance" below; routes cannot cross ground sloping sideways past
+`max_cross_slope`, and exploration paths turn sharply only on level ground with room
+to turn in place, see "Slopes and turns" below; the SwarmDeck image builds it with
 `-DMGG_WITH_OCTOMAP=OFF`, so OctoMap is neither built nor installed), selected by `MGG_REV` in
 `deploy/docker/Dockerfile.mgg`, `Dockerfile.sim` and `Dockerfile.robot-ros2`. Planner
 changes are made in that repository and the pin is advanced.
@@ -378,6 +380,24 @@ Limits: the check sees only obstacles already in the planner map, and uses the
 inscribed radius, so a long robot such as the Bunker can still stop with its nose
 near a wall. In simulation the Nav2 footprint critic guards the fallback case;
 hardware does not have that critic yet.
+
+### Slopes and turns
+
+- **Cross-slope limit (hard):** a ground edge whose sideways slope, relative to
+  its own direction, exceeds `PlanningParams.max_cross_slope` is refused,
+  including on the global roadmap. A ramp driven along its axis reads 0 and stays
+  open. Simulation sets 18 degrees for Bunker and Scout Mini and 12 degrees for
+  Spot (`deploy/mgg/fleet.launch.py`); hardware keeps MGG's 18 degree default
+  unless `exploration.planner.max_cross_slope_deg` is set in the robot config.
+- **No sharp turns on slopes (preference):** exploration paths may turn more than
+  45 degrees only where the ground slopes less than 8 degrees.
+- **Room to turn (preference):** a turn over 45 degrees needs the robot's
+  circumscribed circle clear of mapped obstacles.
+- Both preferences are enforced through path selection and the shortcut: a
+  bounded search (at most 100,000 states) looks for a compliant route to each
+  frontier with gain before falling back to the old choice. Each fallback is
+  logged as a warning that says whether the search was capped, completed or not
+  run. Global and objective routes are not turn-checked.
 
 ## ROS 2 hardware
 

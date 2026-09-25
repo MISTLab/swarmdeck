@@ -1,5 +1,6 @@
 """Exercise deployment map selection without requiring a ROS installation."""
 
+import math
 import importlib.util
 import runpy
 import sys
@@ -427,3 +428,39 @@ def test_sim_global_bounds_cover_the_whole_mesh_world_in_odom(
     assert low == pytest.approx([-34.85 + 14.5, -96.75 - 1.0, -19.95 - 0.15])
     assert high == pytest.approx([418.65 + 14.5, 116.75 - 1.0, 16.55 - 0.15])
     assert high[0] > 411.0 + 14.5 and low[2] < -15.0 - 0.15
+
+
+def test_sim_cross_slope_limit_is_per_platform(launch_module, monkeypatch, tmp_path):
+    fleet_module = load_fleet_launch(monkeypatch, tmp_path, "mgg_cross_slope_launch")
+    planners = [
+        node
+        for node in fleet_module.generate_launch_description()
+        if getattr(node, "package", "") == "mgg_ros"
+    ]
+    limits = [
+        node.parameters[-1]["PlanningParams.max_cross_slope"] for node in planners
+    ]
+    assert limits == pytest.approx([math.radians(18.0), math.radians(12.0)])
+
+
+def test_hardware_cross_slope_limit_is_optional(launch_module):
+    repo = Path(__file__).parents[2]
+    spec = importlib.util.spec_from_file_location(
+        "mgg_hardware_cross_slope", repo / "deploy/mgg/hardware.launch.py"
+    )
+    hardware = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hardware)
+    planner = {
+        "body_height_m": 0.5,
+        "bounds_min": [-10.0, -10.0, -2.0],
+        "bounds_max": [10.0, 10.0, 2.0],
+    }
+    config = {
+        "footprint": [[-0.4, -0.3], [0.4, 0.3]],
+        "exploration": {"planner": planner},
+    }
+    assert "PlanningParams.max_cross_slope" not in hardware.hardware_settings(config)
+    planner["max_cross_slope_deg"] = 15
+    assert hardware.hardware_settings(config)[
+        "PlanningParams.max_cross_slope"
+    ] == pytest.approx(math.radians(15))

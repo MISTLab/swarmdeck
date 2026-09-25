@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 
@@ -15,7 +16,7 @@ def hardware_settings(config):
     footprint = config["footprint"]
     xs, ys = zip(*footprint)
     height = float(planner["body_height_m"])
-    return {
+    settings = {
         "RobotParams.size": [max(xs) - min(xs), max(ys) - min(ys), height],
         "RobotParams.center_offset": [
             (max(xs) + min(xs)) / 2,
@@ -27,6 +28,13 @@ def hardware_settings(config):
         "BoundedSpaceParams.Global.min_val": planner["bounds_min"],
         "BoundedSpaceParams.Global.max_val": planner["bounds_max"],
     }
+    # Optional: the steepest sideways ground slope a route may cross. Absent,
+    # MGG keeps its 18 degree default.
+    if planner.get("max_cross_slope_deg") is not None:
+        settings["PlanningParams.max_cross_slope"] = math.radians(
+            float(planner["max_cross_slope_deg"])
+        )
+    return settings
 
 
 def hardware_fleet(robot):
