@@ -162,19 +162,35 @@ struct Fleet {
   // One optimization round of every robot, all in range of each other, with
   // the origins their heartbeats advertise. `during_solve` runs once, as soon
   // as `solver`'s optimization has been dispatched.
+  // Starts a robot's round and elects it, with every other robot in range.
+  void start_round(Robot &robot) {
+    robot.manager->optimization_callback();
+    cslam_common_interfaces::msg::RobotIdsAndOrigin msg;
+    for (auto &other : robots) {
+      if (other->id == robot.id) continue;
+      msg.robots.ids.push_back(other->id);
+      msg.origins.ids.push_back(other->manager->origin_robot_id_);
+    }
+    robot.manager->epochs_->stamp(msg);
+    robot.manager->current_neighbors_callback(
+        std::make_shared<const cslam_common_interfaces::msg::RobotIdsAndOrigin>(msg));
+  }
+
+  // Steps one robot's state machine, spinning every node, until `done`.
+  bool step_until(int id, std::function<bool(const DecentralizedPGO &)> done) {
+    for (int step = 0; step < 2000; ++step) {
+      if (done(manager(id))) return true;
+      manager(id).optimization_loop_callback();
+      spin();
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    std::cout << "robot " << id << " did not reach the expected state" << std::endl;
+    return false;
+  }
+
   bool round(int solver = -1, std::function<void()> during_solve = {}) {
     for (auto &robot : robots) robot->manager->optimization_callback();
-    for (auto &robot : robots) {
-      cslam_common_interfaces::msg::RobotIdsAndOrigin msg;
-      for (auto &other : robots) {
-        if (other->id == robot->id) continue;
-        msg.robots.ids.push_back(other->id);
-        msg.origins.ids.push_back(other->manager->origin_robot_id_);
-      }
-      robot->manager->epochs_->stamp(msg);
-      robot->manager->current_neighbors_callback(
-          std::make_shared<const cslam_common_interfaces::msg::RobotIdsAndOrigin>(msg));
-    }
+    for (auto &robot : robots) start_round(*robot);
     for (int step = 0; step < 2000; ++step) {
       bool idle = true;
       for (auto &robot : robots) {
@@ -419,6 +435,85 @@ bool unacknowledged_link_is_not_solved() {
   return ok;
 }
 
+// Solving state helpers for the handover races below.
+bool solving(const DecentralizedPGO &m) { return m.optimizer_state_ == OptimizerState::OPTIMIZATION; }
+bool idle(const DecentralizedPGO &m) { return m.optimizer_state_ == OptimizerState::IDLE; }
+
+bool reported_by(const Robot &robot, unsigned int optimizer) {
+  return robot.optimizers_since(0).count(optimizer) > 0;
+}
+
+// Review r0: robot 1 is solving {1,2} when a 0-2 closure reaches robots 0 and
+// 2 only. Robot 0 collects and solves {0,1,2}, then robot 1 finishes before
+// robot 0 publishes. Robot 0's request for robot 1's graph revokes robot 1's
+// round, so robot 1 publishes nothing for {1,2}.
+bool delayed_link_during_solve_is_revoked() {
+  std::cout << "0-2 link reaches robots 0 and 2 only while robot 1 solves" << std::endl;
+  Fleet fleet;
+  for (auto &robot : fleet.robots) robot->drive_straight();
+  fleet.link_robots(1, 2);
+  bool ok = fleet.wait_for_discovery();
+  fleet.start_round(*fleet.robots[1]);
+  ok &= fleet.step_until(1, solving);
+  fleet.manager(1).optimization_result_.wait();
+  fleet.link_robots(0, 2, {0, 2});
+  fleet.start_round(*fleet.robots[0]);
+  ok &= fleet.step_until(0, solving);
+  fleet.manager(0).optimization_result_.wait();
+  ok &= check(fleet.manager(0).pose_graph_sources_ == std::set<unsigned int>{1, 2} &&
+                  fleet.manager(0).aggregate_pose_graph_.second->size() == 300,
+              "robot 0 collected robots 1 and 2 and solves {0,1,2}");
+  // Robot 1's solve outlasts the claim: the revoked round stays revoked.
+  fleet.manager(1).claim_deadline_ = std::chrono::steady_clock::now();
+  ok &= fleet.step_until(1, idle);
+  fleet.settle();
+  ok &= check(!reported_by(*fleet.robots[1], 1) && !reported_by(*fleet.robots[2], 1),
+              "robot 1 publishes nothing for {1,2}");
+  ok &= fleet.step_until(0, idle);
+  fleet.settle();
+  ok &= owned_by(fleet, {0, 0, 0}, 0, {0, 1, 2});
+  return ok;
+}
+
+// The only interleaving left: robot 1 shares its {1,2} result after robot 0
+// asked for its graph but before robot 1 handled the request. Robot 1's reply
+// then carries that result's clock, so robot 0's result orders after it, and
+// every robot ends on robot 0's solution after at most one transient one.
+bool escaped_result_orders_before_the_owner() {
+  std::cout << "robot 1 shares {1,2} before it handles robot 0's request" << std::endl;
+  Fleet fleet;
+  for (auto &robot : fleet.robots) robot->drive_straight();
+  fleet.link_robots(1, 2);
+  bool ok = fleet.wait_for_discovery();
+  fleet.start_round(*fleet.robots[1]);
+  ok &= fleet.step_until(1, solving);
+  fleet.manager(1).optimization_result_.wait();
+  fleet.link_robots(0, 2, {0, 2});
+  fleet.start_round(*fleet.robots[0]);
+  fleet.manager(0).optimization_loop_callback();  // publishes the requests, unspun
+  fleet.manager(1).optimization_loop_callback();  // robot 1 shares {1,2} first
+  ok &= fleet.step_until(0, idle);
+  fleet.settle();
+  const auto &to2 = fleet.robots[2]->reports;
+  uint64_t escaped = 0, owner = 0;
+  size_t escaped_count = 0;
+  for (const auto &report : to2) {
+    if (report.optimizer_robot_id == 1) { escaped = report.solution_clock; ++escaped_count; }
+    if (report.optimizer_robot_id == 0) owner = report.solution_clock;
+  }
+  ok &= check(escaped_count == 1 && owner > escaped,
+              "one escaped result at clock " + std::to_string(escaped) +
+                  ", robot 0's result orders after it at " + std::to_string(owner));
+  ok &= check(fleet.manager(1).applied_optimizer_id_ == 0 &&
+                  fleet.manager(2).applied_optimizer_id_ == 0 &&
+                  fleet.manager(2).applied_solution_clock_ == owner,
+              "robots 1 and 2 end on robot 0's solution");
+  ok &= check(fleet.participants(1) == std::set<unsigned int>{0, 1, 2} &&
+                  fleet.participants(2) == std::set<unsigned int>{0, 1, 2},
+              "latest reports are robot 0's {0,1,2}");
+  return ok;
+}
+
 int main(int argc, char **argv) {
   rclcpp::init(argc, argv);
   bool ok = unlinked_robots_optimize_alone();
@@ -428,6 +523,8 @@ int main(int argc, char **argv) {
   ok &= link_moves_ownership(true);
   ok &= stale_view_defers();
   ok &= unacknowledged_link_is_not_solved();
+  ok &= delayed_link_during_solve_is_revoked();
+  ok &= escaped_result_orders_before_the_owner();
   rclcpp::shutdown();
   std::cout << (ok ? "election: all passed" : "election: FAILED") << std::endl;
   return ok ? 0 : 1;

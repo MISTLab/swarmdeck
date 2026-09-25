@@ -59,6 +59,22 @@
     collected neighbour's report, can link it to a robot with priority. The
     round is then skipped or its result dropped, with an INFO log (`Skipping
     pose graph optimization` or `Dropping pose graph solution`).
+  - A robot with priority includes a robot only after asking for its graph,
+    so the request is the evidence of ownership. A robot asked by a robot with
+    priority, whose reply names a link, is claimed (`yield_to()`): its current
+    round is revoked, and its solve is discarded unpublished even if the claim
+    lapses before the solve ends. It then does not optimize for two start
+    periods, renewed by each request or result from that robot, until its own
+    view of the closures catches up. An applied solution from a robot with
+    priority claims it the same way. A reply naming no link cannot join the
+    requester's set, so it does not claim the robot.
+  - One interleaving remains: the robot shares its result after the request
+    was sent but before it handles it. That result precedes the reply, and
+    the reply carries its solution clock, so the owner's result has a higher
+    clock. The peers (`applied_solution_clock_`) and the bridge
+    (`autonomy/cslam.py`, `order <= max(solution_order, solver_order)`) then
+    adopt the owner's result. At most one result escapes per handover, because
+    a robot shares at most one result per round.
   - Solution clocks, map epochs, the anchor prior and the attitude prior are
     unchanged. When a link appears, the new owner's first solution orders
     after the previous owner's, and the bridge adopts it as a merge (new
@@ -69,7 +85,10 @@
     cutting a 2.5 m drift to 0.25 m. It checks the 1-2 pair beside an
     unlinked robot 0, the 0-2-1 chain, a link appearing between rounds and
     during a solve, a robot that has not yet received the closure, and a link
-    reported by only one side.
+    reported by only one side. It also checks the review r0 race: a closure
+    that reaches robots 0 and 2 but not robot 1 while robot 1 solves {1,2},
+    where robot 1 must publish nothing. Finally, it checks that an escaped
+    result orders before the owner's.
 
 The bridge normalizes directly in the cloud callback and flushes captures on
 keyframe and raw-provenance events. Each DDS-delivered cloud is now considered:

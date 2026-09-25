@@ -185,7 +185,17 @@ Consequences and hardware impact:
   robot's own view of the closures, so a closure that one robot has not
   received yet can leave the two sets apart for one round. A robot that
   learns of a link to a robot with priority in the middle of a round skips
-  the round or drops its result.
+  the round or drops its result. A request for its graph from a robot with
+  priority also counts as learning of the link. At most one overlapping
+  result can escape per handover, and it orders before the owner's.
+- Liveness trade-off: a claimed robot does not optimize for two start
+  periods (20 s) after the owner's latest request or result. If the owner
+  keeps asking but keeps leaving the robot out, because their views of the
+  closures disagree, the robot gets no solution until the views agree. The
+  closure topic is reliable and transient-local, so this should last only
+  as long as a delivery delay. The symptom is a robot whose `solutions`
+  in `status.json` stop growing while its peer log shows accepted closures
+  and no result arrives from the owner.
 
 Live check (controller): in each peer's mapping `status.json`, `solutions`
 and `solution_results_received` should grow on robots 1-3 after they accept

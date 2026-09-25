@@ -1,6 +1,14 @@
 --- a/cslam/include/cslam/back_end/decentralized_pgo.h
 +++ b/cslam/include/cslam/back_end/decentralized_pgo.h
-@@ -270,6 +270,26 @@
+@@ -32,6 +32,7 @@
+ #include <future>
+ #include <gtsam/slam/dataset.h>
+ #include <list>
++#include <optional>
+ #include <thread>
+ 
+ #include "cslam/back_end/gtsam_utils.h"
+@@ -270,6 +271,43 @@
          bool is_optimizer();
  
          /**
@@ -24,15 +32,40 @@
 +        bool still_optimizer();
 +
 +        /**
++         * @brief A robot with priority asked for this robot's graph, or sent
++         * it a solution, for its own round: this robot's own round is revoked
++         * and it defers to that robot until its view of the links catches up
++         */
++        void yield_to(unsigned int owner);
++
++        /**
++         * @brief Whether a robot with this origin has priority over this robot
++         */
++        bool has_priority(unsigned int robot, unsigned int origin) const;
++
++        /**
++         * @brief Whether a robot with priority currently claims this robot
++         */
++        bool claimed();
++
++        /**
           * @brief Pose graph optimization function
           *
           * @param graph pose graph
-@@ -358,6 +378,9 @@
+@@ -358,6 +396,17 @@
  
          std::map<unsigned int, bool> received_pose_graphs_;
  
 +        // Linked neighbors asked for their pose graph in this round.
 +        std::set<unsigned int> pose_graph_sources_;
++        // The robot with priority that claimed this robot for its round, and
++        // until when this robot defers to it: two start periods from its latest
++        // request or solution, so a claim renewed every round does not lapse.
++        std::optional<unsigned int> claim_owner_;
++        std::chrono::steady_clock::time_point claim_deadline_;
++        // This robot's current round was revoked by a claim; its result is
++        // dropped even if the claim has expired by then.
++        bool round_revoked_ = false;
 +
          std::set<unsigned int> connected_robots_;
  
@@ -54,16 +87,46 @@
    {
      received_all &= received_pose_graphs_[id];
    }
-@@ -421,18 +422,52 @@
+@@ -421,29 +422,111 @@
    }
  }
  
++bool DecentralizedPGO::has_priority(unsigned int robot, unsigned int origin) const
++{
++  return origin < origin_robot_id_ || (origin == origin_robot_id_ && robot < robot_id_);
++}
++
 +bool DecentralizedPGO::outranks_me(size_t neighbor_index) const
 +{
-+  const auto origin = current_neighbors_ids_.origins.ids[neighbor_index];
-+  return origin < origin_robot_id_ ||
-+         (origin == origin_robot_id_ &&
-+          current_neighbors_ids_.robots.ids[neighbor_index] < robot_id_);
++  return has_priority(current_neighbors_ids_.robots.ids[neighbor_index],
++                      current_neighbors_ids_.origins.ids[neighbor_index]);
++}
++
++bool DecentralizedPGO::claimed()
++{
++  if (claim_owner_ && std::chrono::steady_clock::now() >= claim_deadline_)
++    claim_owner_.reset();
++  return claim_owner_.has_value();
++}
++
++void DecentralizedPGO::yield_to(unsigned int owner)
++{
++  // A robot with priority includes this robot in its round only after asking
++  // for its graph, so the request is the evidence of ownership, even when
++  // this robot has not received the closure that links them yet. Revoking
++  // here, before the reply is published, means any result this robot shares
++  // for the same robots precedes the reply, and so carries a lower solution
++  // clock than the owner's result, which consumers adopt over it.
++  claim_owner_ = owner;
++  claim_deadline_ = std::chrono::steady_clock::now() +
++      std::chrono::milliseconds(2 * uint64_t(pose_graph_optimization_start_period_ms_));
++  if (optimizer_state_ != OptimizerState::IDLE &&
++      optimizer_state_ != OptimizerState::WAITING_FOR_NEIGHBORS_INFO && !round_revoked_)
++  {
++    RCLCPP_INFO(node_->get_logger(),
++                "Revoking this pose graph optimization round: robot %u claimed this robot.", owner);
++  }
++  if (optimizer_state_ != OptimizerState::IDLE) round_revoked_ = true;
 +}
 +
 +std::set<unsigned int> DecentralizedPGO::linked_robots()
@@ -114,13 +177,18 @@
      {
        is_optimizer = false;
      }
-@@ -444,6 +479,24 @@
+   }
+-  if (odometry_pose_estimates_->size() == 0)
++  if (odometry_pose_estimates_->size() == 0 || claimed())
+   {
+     is_optimizer = false;
+   }
    return is_optimizer;
  }
  
 +bool DecentralizedPGO::still_optimizer()
 +{
-+  if (!is_optimizer()) return false;
++  if (round_revoked_ || !is_optimizer()) return false;
 +  // A collected robot that reports a link to a neighbor with priority is
 +  // owned by that neighbor, even if this robot has not seen that closure yet.
 +  for (const auto &reported : received_pose_graphs_connectivity_)
@@ -139,7 +207,25 @@
  cslam_common_interfaces::msg::PoseGraph DecentralizedPGO::fill_pose_graph_msg(){
    auto current_robots_ids = current_neighbors_ids_;
    current_robots_ids.robots.ids.push_back(robot_id_);
-@@ -531,7 +584,8 @@
+@@ -512,6 +595,17 @@
+ {
+   if (!epochs_->accept(*msg, msg->ids)) return;
+   auto out_msg = fill_pose_graph_msg(*msg);
++  // A reply naming no link cannot join the requester's solved set.
++  const unsigned int requester = msg->publisher_robot_id;
++  if (requester != robot_id_ && !out_msg.connected_robots.ids.empty())
++  {
++    unsigned int origin = requester;
++    const auto &neighbors = current_neighbors_ids_.robots.ids;
++    const auto it = std::find(neighbors.begin(), neighbors.end(), requester);
++    if (it != neighbors.end() && current_neighbors_ids_.origins.ids.size() == neighbors.size())
++      origin = current_neighbors_ids_.origins.ids[it - neighbors.begin()];
++    if (has_priority(requester, origin)) yield_to(requester);
++  }
+   pose_graph_publisher_->publish(out_msg);
+   tentative_local_pose_at_latest_optimization_ = latest_local_pose_;
+ }
+@@ -531,7 +625,8 @@
    if (std::find(current_neighbors_ids_.robots.ids.begin(), current_neighbors_ids_.robots.ids.end(),
                  msg->robot_id) == current_neighbors_ids_.robots.ids.end()) return;
    solution_clock_ = std::max(solution_clock_, msg->solution_clock);
@@ -149,7 +235,7 @@
    {
      other_robots_graph_and_estimates_.insert(
          {msg->robot_id,
-@@ -586,6 +640,17 @@
+@@ -586,6 +681,17 @@
  
      for (auto id : received_pose_graphs_connectivity_[current_id])
      {
@@ -167,7 +253,15 @@
        is_robot_connected[id] = true;
  
        if (!visited[id])
-@@ -658,10 +723,10 @@
+@@ -639,6 +745,7 @@
+   if (optimizer_state_ == OptimizerState::IDLE &&
+       odometry_pose_estimates_->size() > 0)
+   {
++    round_revoked_ = false;
+     reinitialize_received_pose_graphs();
+     resquest_current_neighbors();
+     start_waiting();
+@@ -658,10 +765,10 @@
    estimates->insert(*odometry_pose_estimates_);
    tentative_local_pose_at_latest_optimization_ = latest_local_pose_;
  
@@ -180,7 +274,7 @@
      {
        estimates->insert(*other_robots_graph_and_estimates_[id].second);
      }
-@@ -700,7 +765,7 @@
+@@ -700,7 +807,7 @@
    // Add other robots factors
    for (auto id : current_neighbors_ids_.robots.ids)
    {
@@ -189,34 +283,44 @@
      for (const auto &factor_ : *other_robots_graph_and_estimates_[id].first)
      {
        auto factor =
-@@ -993,6 +1058,13 @@
+@@ -749,6 +856,9 @@
+   if (msg->solution_clock < applied_solution_clock_ ||
+       (msg->solution_clock == applied_solution_clock_ &&
+        msg->optimizer_robot_id <= applied_optimizer_id_)) return;
++  if (msg->optimizer_robot_id != robot_id_ &&
++      has_priority(msg->optimizer_robot_id, msg->origin_robot_id))
++    yield_to(msg->optimizer_robot_id);
+   solution_clock_ = std::max(solution_clock_, msg->solution_clock);
+   applied_solution_clock_ = msg->solution_clock;
+   applied_optimizer_id_ = msg->optimizer_robot_id;
+@@ -993,6 +1103,13 @@
  
  void DecentralizedPGO::start_optimization()
  {
 +  if (!still_optimizer())
 +  {
 +    RCLCPP_INFO(node_->get_logger(),
-+                "Skipping pose graph optimization: linked to a robot with priority since the election.");
++                "Skipping pose graph optimization: linked to or claimed by a robot with priority since the election.");
 +    optimizer_state_ = OptimizerState::IDLE;
 +    return;
 +  }
    // Bind the asynchronous result to the precise input map epochs.
    optimization_generation_ = epoch_generation_;
    optimization_epochs_ = epochs_->epochs();
-@@ -1082,6 +1154,12 @@
+@@ -1082,6 +1199,12 @@
        optimizer_state_ = OptimizerState::IDLE;
        return;
      }
 +    if (!still_optimizer()) {
 +      RCLCPP_INFO(node_->get_logger(),
-+                  "Dropping pose graph solution: linked to a robot with priority during the solve.");
++                  "Dropping pose graph solution: linked to or claimed by a robot with priority during the solve.");
 +      optimizer_state_ = OptimizerState::IDLE;
 +      return;
 +    }
      optimization_count_++;
      if (optimization_succeeded_) {
        unchanged_graph_.remember(optimization_inputs_.first,
-@@ -1120,9 +1198,13 @@
+@@ -1120,9 +1243,13 @@
      if (optimizer_state_ ==
          OptimizerState::POSEGRAPH_COLLECTION)
      {
