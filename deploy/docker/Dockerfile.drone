@@ -19,8 +19,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 FROM deps AS build
 # Pinned: our fork of ros2_version (docs/operations/drone-scout.md). A branch
 # name here would let the planner change under the stack unrecorded.
-ARG EGO_REPO=https://github.com/ZJU-FAST-Lab/ego-planner-swarm.git
-ARG EGO_REV=23a8d5a191711dd65633df689bd00f55d4dea8f9
+ARG EGO_REPO=https://github.com/MISTLab/ego-planner-swarm.git
+ARG EGO_REV=7d2e98a304f7ac7592c288a7909c85c8847f1b05
 RUN git clone "${EGO_REPO}" /opt/ego \
     && git -C /opt/ego checkout "${EGO_REV}"
 WORKDIR /opt/ego

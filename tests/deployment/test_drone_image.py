@@ -25,4 +25,6 @@ def test_only_the_planner_packages_are_built():
 
 
 def test_the_build_environment_is_a_named_stage():
-    assert re.search(r"^FROM ros:jazzy-perception AS deps$", DOCKERFILE.read_text(), re.M)
+    assert re.search(
+        r"^FROM ros:jazzy-perception AS deps$", DOCKERFILE.read_text(), re.M
+    )
