@@ -115,7 +115,11 @@
     orders before the owner's. It covers review r1: a stale reply from robot
     1 arrives before robot 0's request is handled, and robot 0 must still
     wait and order strictly after the escaped result, with robots 1 and 2
-    ending on robot 0's solution in either delivery order. Finally, it
+    ending on robot 0's solution in either delivery order. It covers review
+    r2: robot 0 lacks the older 1-2 closure and never asks robot 1, both
+    owners publish at the same clock, and robot 2 must end on robot 0's
+    result in either delivery order, then on robot 0's {0,1,2} at a larger
+    clock once the closure arrives. Finally, it
     checks the equal-clock tie-break in both orders. The native build needs
     the patched `cslam_common_interfaces`, which the image provides.
 

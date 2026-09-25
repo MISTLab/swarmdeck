@@ -6,6 +6,7 @@
 #include <cslam/back_end/decentralized_pgo.h>
 #include <algorithm>
 #include <functional>
+#include <optional>
 #include <iostream>
 #include <set>
 
@@ -633,6 +634,60 @@ bool stale_reply_does_not_satisfy_collection() {
   return ok;
 }
 
+// Equal clocks under correlation (review r2): robot 0 has the new 0-2
+// closure but not yet the older 1-2 one, so it never asks robot 1 and
+// nothing revokes robot 1's round. Robot 0 solves {0,2} and robot 1 shares
+// {1,2} at the same clock. Robot 2 ends on robot 0's result in either
+// delivery order (the election's priority, autonomy/solution_rank.py), and
+// once the 1-2 closure reaches robot 0 its next round owns all three at a
+// strictly larger clock.
+bool uncollected_old_owner_resolves_to_priority() {
+  std::cout << "robot 0 lacks the 1-2 link and never asks robot 1" << std::endl;
+  Fleet fleet;
+  for (auto &robot : fleet.robots) robot->drive_straight();
+  fleet.link_robots(1, 2, {1, 2});
+  bool ok = fleet.wait_for_discovery();
+  fleet.start_round(*fleet.robots[1]);
+  ok &= fleet.step_until(1, solving);
+  fleet.manager(1).optimization_result_.wait();
+  fleet.link_robots(0, 2, {0, 2});
+  fleet.start_round(*fleet.robots[0]);
+  ok &= fleet.step_until(0, solving);
+  fleet.manager(0).optimization_result_.wait();
+  ok &= check(fleet.manager(0).pose_graph_sources_ == std::set<unsigned int>{2},
+              "robot 0 asks only robot 2");
+  ok &= fleet.step_until(1, idle) && fleet.step_until(0, idle);
+  fleet.settle();
+  std::optional<Result> old_owner, new_owner;
+  for (const auto &report : fleet.robots[2]->reports) {
+    if (report.optimizer_robot_id == 1) old_owner = report;
+    if (report.optimizer_robot_id == 0) new_owner = report;
+  }
+  if (!old_owner || !new_owner) return check(false, "both owners published to robot 2");
+  const uint64_t clock = new_owner->solution_clock;
+  ok &= check(old_owner->solution_clock == clock,
+              "both owners at clock " + std::to_string(clock));
+  auto on_new_owner = [&fleet, clock](const std::string &when) {
+    auto &m = fleet.manager(2);
+    return check(m.applied_optimizer_id_ == 0 && m.origin_robot_id_ == 0 &&
+                     m.applied_solution_clock_ == clock,
+                 "robot 2 on robot 0's result, " + when);
+  };
+  ok &= on_new_owner("robot 1's delivered first");
+  fleet.manager(2).optimized_estimates_callback(std::make_shared<const Result>(*old_owner));
+  ok &= on_new_owner("robot 1's delivered again after robot 0's");
+  // The delayed 1-2 closure reaches robot 0; its next round asks robot 1.
+  fleet.link_robots(1, 2, {0});
+  auto since = fleet.report_counts();
+  ok &= fleet.round() && owned_by(fleet, since, 0, {0, 1, 2});
+  ok &= check(fleet.manager(1).applied_optimizer_id_ == 0 &&
+                  fleet.manager(2).applied_optimizer_id_ == 0 &&
+                  fleet.manager(2).applied_solution_clock_ > clock,
+              "next round: robots 1 and 2 on robot 0's {0,1,2} at clock " +
+                  std::to_string(fleet.manager(2).applied_solution_clock_));
+  return ok;
+}
+
 int main(int argc, char **argv) {
   rclcpp::init(argc, argv);
   bool ok = unlinked_robots_optimize_alone();
@@ -645,6 +700,7 @@ int main(int argc, char **argv) {
   ok &= delayed_link_during_solve_is_revoked();
   ok &= escaped_result_orders_before_the_owner();
   ok &= stale_reply_does_not_satisfy_collection();
+  ok &= uncollected_old_owner_resolves_to_priority();
   ok &= equal_clock_prefers_priority(false);
   ok &= equal_clock_prefers_priority(true);
   rclcpp::shutdown();
