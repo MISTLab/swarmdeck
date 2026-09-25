@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+import traceback
 from collections.abc import Callable
 from typing import Any
 from contextlib import nullcontext
@@ -338,27 +339,43 @@ async def _tx_camera(bridge: Any, send: Callable, cfg: dict[str, Any]) -> None:
         await asyncio.sleep(tick)
 
 
+# A state tick failing the same way again is logged at most this often.
+TICK_ERROR_LOG_PERIOD_S = 60.0
+
+
 async def _tick_session_state(bridge: Any, cfg: dict[str, Any]) -> None:
     """Run the bridge's `session_state_tick` whether or not the server is reachable.
 
     ROS 1 topic navigation checks arrival and steers local_planner there, and
     the simulation's wedge escape advances there. Autonomy carries on out of
-    contact, so neither may stall with the connection. A failing tick is logged
-    once per distinct error and retried; it does not end the session.
+    contact, so neither may stall with the connection. A failing tick is
+    retried; it does not end the session. Failures are rate-limited by
+    exception type, whose message may vary from tick to tick: the first of
+    each type is logged with its traceback, repeats at most once per
+    TICK_ERROR_LOG_PERIOD_S without it.
     """
     tick = getattr(bridge, "session_state_tick", None)
     if not callable(tick):
         return
     period = 1.0 / float(cfg["rates"]["state_hz"])
-    last_error = None
+    logged_at: dict[type, float] = {}
     while True:
         try:
             tick()
-            last_error = None
         except Exception as exc:
-            if str(exc) != last_error:
-                _emit(bridge, "warn", f"[{bridge.id}] state tick failed: {exc}")
-            last_error = str(exc)
+            now = time.monotonic()
+            last = logged_at.get(type(exc))
+            if last is None:
+                logged_at[type(exc)] = now
+                _emit(
+                    bridge,
+                    "warn",
+                    f"[{bridge.id}] state tick failed: {exc}\n"
+                    f"{traceback.format_exc().rstrip()}",
+                )
+            elif now - last >= TICK_ERROR_LOG_PERIOD_S:
+                logged_at[type(exc)] = now
+                _emit(bridge, "warn", f"[{bridge.id}] state tick still failing: {exc}")
         await asyncio.sleep(period)
 
 
