@@ -79,11 +79,26 @@ The native 400-keyframe/six-alias regression checks every odometry edge against
 0.1 m and 1 degree; this protects the chain without retuning hardware noise.
 
 The intra-robot admission rotation cap is 0.5 rad (hardware and simulation).
-The per-metre sigmas remain 0.10 m/m and 0.005 rad/m: tightening them needs
-real-odometry drift qualification. The captured 615→229 90-degree junction
-alias is now rejected; 437→417 remains admitted. The 1548→1359 translational
-alias (12.7 m error over 83.8 m of path) is still admitted by this gate alone;
-it would require the unapproved translation-sigma tightening to reject it.
+Hardware keeps the per-metre sigmas at 0.10 m/m and 0.005 rad/m pending
+real-odometry drift qualification. Simulation uses **0.02 m/m** translation:
+`peer.launch.py` overrides the shared `cslam_lidar.yaml` only when
+`SWARMDECK_CAPTURE_PROVIDER=simulation` (set by `deploy/simulation_launch.py`).
+`use_sim_time` alone does not select it, so hardware bag replay retains the
+hardware gate. The rotation sigma is unchanged.
+
+Run 4 on tuf (`fd5e546`) showed why simulation needs the tighter
+gate: robot_3 accumulated 53 mutually consistent 20/40/60 m tunnel-tile
+aliases, folding its trajectory by 41 m over 333 m of travel even though its
+odometry error was only 0.42 m. The old 5σ × 0.10 envelope allowed 50% of
+travelled path. At 0.02 it allows 10%, with the existing 1.25 m floor; all
+55 observed tile aliases across the fleet require at least 0.032 m/m to
+pass the path-based envelope. Reported covariance can still widen the
+front-end envelope. Re-measure genuine intra-robot closure recall in the
+next simulation run, especially long-path revisits; this is not hardware
+drift qualification. The captured 615→229 90-degree junction alias remains
+rejected by the rotation cap; the older 1548→1359 translational alias
+(12.7 m over 83.8 m) is now outside the simulation path envelope but remains
+inside the hardware envelope.
 
 The consumer also refuses a candidate solution if any consecutive pair of its
 own captured keyframes differs from its odometry relative pose by more than 1 m
@@ -94,6 +109,30 @@ good solver report can still be adopted normally. `status.json` exposes
 count). These reports are received but not accepted/deferred/unchanged results.
 Epoch fencing still retires frames that depend on a restarted peer; this guard
 does not keep a retired epoch alive. The map-authority heartbeat is unchanged.
+
+For simulation only, the consumer additionally compares the latest reported
+pose relative to its own keyframe 0 with that same relative odometry pose.
+It rejects translation disagreement above **1.25 m + 3% of the captured
+odometry path** from keyframe 0 through that report. This catches gradual
+folds whose individual edges remain plausible: run-4 robot_3's largest edge
+error was only 0.14 m. A rigid component merge cancels in the relative pose;
+newer captures beyond the report do not inflate its budget. Rejections use
+the same counter and preserve the same adoption/deferred state as the edge
+guard. A fold that remains outside the envelope blocks later results, including
+genuine corrections and merges, until the optimizer drops it or it fits the
+envelope; the robot stays on its last adopted correction plus odometry.
+This is defence in depth, not a guarantee against all aliasing: folds
+below the envelope can still pass, and missing captures underestimate travel.
+Replaying prefixes of run-4 robot_3's final solution, the bridge alone still
+admits 6.404 m of disagreement at key 576 and first rejects key 577
+(6.544 m over 173.124 m of travel, against a 6.444 m envelope). These are
+spatial prefixes of the final solution, not historical solver reports. The
+simulation front-end's 0.02 translation sigma is the primary prevention;
+the bridge's 3% bound is only defence in depth against a growing fold.
+The cumulative guard is **disabled for hardware and unknown capture providers**:
+without measured drift, it could reject a genuine large loop-closure correction
+that the hardware front-end deliberately permits. The existing per-edge guard
+still applies to every provider.
 
 Hardware trade-offs to qualify on Botman and Aslan:
 

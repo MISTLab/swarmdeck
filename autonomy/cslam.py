@@ -106,6 +106,13 @@ SOLUTION_ADOPTION_MIN_INTERVAL_S = 10.0
 # odometry edge and reattach a rigid map segment at a false loop closure.
 SOLUTION_ODOMETRY_MAX_TRANSLATION_ERROR_M = 1.0
 SOLUTION_ODOMETRY_MAX_ROTATION_ERROR_RAD = math.radians(10.0)
+# Simulation-only cumulative translation envelope: run-4's 41 m tunnel fold
+# over 333 m passed every edge check. 3% of travelled path plus 1.25 m
+# rejects the fold earlier while allowing far more than measured 0.1–0.3% drift.
+# Hardware remains ungated cumulatively until its drift is qualified; see
+# docs/operations/known-issues.md#folded-c-slam-maps-in-repetitive-tunnels.
+SOLUTION_SIM_ODOMETRY_MAX_PATH_FRACTION = 0.03
+SOLUTION_SIM_ODOMETRY_TRANSLATION_FLOOR_M = 1.25
 
 
 def pose_displacement(pose, previous) -> tuple[float, float]:
@@ -486,6 +493,32 @@ class CslamMapper:
                 SOLUTION_ODOMETRY_MAX_TRANSLATION_ERROR_M,
                 SOLUTION_ODOMETRY_MAX_ROTATION_ERROR_RAD,
             ):
+                self.solution_results_rejected_inconsistent += 1
+                return False
+        if self.capture_provider.spec.name == "simulation":
+            # Compare in our own key-0 frame, not the component's anchor frame:
+            # a rigid merge may move our whole trajectory arbitrarily far.
+            # Only budget travel up to the latest reported pose; captures newer
+            # than the report must not make an old fold admissible.
+            home = self.key(0)
+            positions = np.asarray(
+                [
+                    self.local_poses[key]
+                    for key in sorted(self.local_poses)
+                    if key <= latest
+                ]
+            )[:, :3, 3]
+            path_m = float(np.linalg.norm(np.diff(positions, axis=0), axis=1).sum())
+            odometry_relative = (
+                np.linalg.inv(self.local_poses[home]) @ self.local_poses[latest]
+            )
+            optimized_relative = np.linalg.inv(poses[home]) @ poses[latest]
+            error_m, _ = pose_displacement(optimized_relative, odometry_relative)
+            envelope_m = (
+                SOLUTION_SIM_ODOMETRY_TRANSLATION_FLOOR_M
+                + SOLUTION_SIM_ODOMETRY_MAX_PATH_FRACTION * path_m
+            )
+            if error_m > envelope_m:
                 self.solution_results_rejected_inconsistent += 1
                 return False
         # The largest move of any pose against the currently adopted poses

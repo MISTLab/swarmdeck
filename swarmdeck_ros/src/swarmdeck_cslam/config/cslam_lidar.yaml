@@ -123,6 +123,9 @@
       # aliases while retaining full SE3 slope corrections below that bound.
       registration_odom_consistency_max_sigma: 5.0
       registration_odom_translation_floor_m: 0.25
+      # Hardware default pending drift qualification. peer.launch.py overrides
+      # this to 0.02 only for SWARMDECK_CAPTURE_PROVIDER=simulation; see
+      # docs/operations/known-issues.md#folded-c-slam-maps-in-repetitive-tunnels.
       registration_odom_translation_sigma_per_m: 0.10
       registration_odom_rotation_floor_rad: 0.05
       registration_odom_rotation_sigma_per_m: 0.005

@@ -6,6 +6,9 @@ import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
+import pytest
+import yaml
+
 
 def _action(*args, **kwargs):
     return SimpleNamespace(args=args, **kwargs)
@@ -73,6 +76,49 @@ def test_blank_compose_camera_values_use_namespace_defaults(monkeypatch, tmp_pat
     assert params["depth_topic"] == "/alpha/camera/depth_image"
     assert params["color_info_topic"] == "/alpha/camera/camera_info"
     assert params["color_frame_convention"] == "optical"
+
+
+@pytest.mark.parametrize(
+    "provider,sim_time,expected_sigma",
+    [
+        ("simulation", "true", 0.02),
+        ("superodometry", "false", 0.10),
+        ("fast_livo2", "false", 0.10),
+        ("unknown", "false", 0.10),
+        # Simulated ROS time alone can also mean a hardware bag replay.
+        ("fast_livo2", "true", 0.10),
+    ],
+)
+def test_cslam_translation_gate_is_tighter_only_for_simulation(
+    monkeypatch, tmp_path, provider, sim_time, expected_sigma
+):
+    monkeypatch.setenv("SWARMDECK_MISSION_ID", "6f6afc5c-9a34-4eb4-8243-731629872d25")
+    monkeypatch.setenv("SWARMDECK_PEER_NAMES", '["alpha"]')
+    monkeypatch.setenv("SWARMDECK_PEER_INDEX", "0")
+    monkeypatch.setenv("ROS_DOMAIN_ID", "173")
+    monkeypatch.setenv("SWARMDECK_MAP_STORE", str(tmp_path))
+    monkeypatch.delenv("SWARMDECK_SIM_RESET_DIR", raising=False)
+    monkeypatch.setenv("SWARMDECK_CAPTURE_PROVIDER", provider)
+    monkeypatch.setenv("SWARMDECK_USE_SIM_TIME", sim_time)
+    nodes = _load(monkeypatch).generate_launch_description()
+    config_dir = Path(__file__).parents[2] / "swarmdeck_ros/src/swarmdeck_cslam/config"
+    frontends = [
+        node
+        for action in nodes
+        for node in getattr(action, "actions", [])
+        if getattr(node, "package", "") == "cslam"
+    ]
+    assert len(frontends) == 3
+    for node in frontends:
+        config, overrides = node.parameters
+        frontend = yaml.safe_load((config_dir / Path(config).name).read_text())["/**"][
+            "ros__parameters"
+        ]["frontend"]
+        sigma = overrides.get(
+            "frontend.registration_odom_translation_sigma_per_m",
+            frontend["registration_odom_translation_sigma_per_m"],
+        )
+        assert sigma == expected_sigma
 
 
 def test_each_peer_start_claims_fresh_persisted_run(monkeypatch, tmp_path):
