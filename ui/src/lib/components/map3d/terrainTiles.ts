@@ -1,7 +1,8 @@
 import { QUALITY, type Quality } from './terrainData.ts';
 import { compose } from './replicaSubmapModel.ts';
+import { chunkKey, MAX_TACTICAL_CACHE_BYTES } from './chunkSelection.ts';
 export type TerrainMessage = {
-    op: 'reset';
+    op: 'reset' | 'quality';
     quality: Quality;
 } | {
     op: 'addChunk';
@@ -35,6 +36,8 @@ interface Centroid {
     count: number;
 }
 interface Chunk {
+    local: Float32Array;
+    rgba?: Uint8Array;
     centroids: Centroid[];
     keys: string[];
     owner: string;
@@ -83,6 +86,7 @@ export interface TerrainTile {
     ][];
 }
 export interface TerrainUpdate {
+    evictedChunks?: {slot: number; sha256: string}[];
     tiles: TerrainTile[];
     removedTiles: string[];
     voxelSize: number;
@@ -98,7 +102,15 @@ export class TerrainTiles {
     voxelSize: number;
     private budget: number;
     private count = 0;
-    constructor(quality: Quality = 'balanced', budget = QUALITY[quality].voxels) { this.voxelSize = { low: 0.3, balanced: 0.2, high: 0.15 }[quality]; this.budget = budget; }
+    retainedChunkBytes = 0;
+    private maxChunkBytes: number;
+    private rawOrder = new Map<string, {slot: number; sha256: string}>();
+    private evictedChunks: {slot: number; sha256: string}[] = [];
+    constructor(quality: Quality = 'balanced', budget = QUALITY[quality].voxels, maxChunkBytes = MAX_TACTICAL_CACHE_BYTES) {
+        this.voxelSize = { low: 0.3, balanced: 0.2, high: 0.15 }[quality];
+        this.budget = budget;
+        this.maxChunkBytes = maxChunkBytes;
+    }
     message(m: TerrainMessage): TerrainUpdate | undefined {
         if (m.op === 'flush')
             return this.flush();
@@ -108,11 +120,32 @@ export class TerrainTiles {
             this.tiles.clear();
             this.heights.clear();
             this.slots.clear();
+            this.rawOrder.clear();
+            this.evictedChunks = [];
+            this.retainedChunkBytes = 0;
             this.placements.clear();
             this.members.clear();
             this.count = 0;
             this.voxelSize = { low: 0.3, balanced: 0.2, high: 0.15 }[m.quality];
             this.budget = QUALITY[m.quality].voxels;
+        }
+        if (m.op === 'quality') {
+            for (const key of this.tiles.keys()) this.dirty.add(key);
+            this.tiles.clear();
+            this.heights.clear();
+            this.count = 0;
+            this.voxelSize = { low: 0.3, balanced: 0.2, high: 0.15 }[m.quality];
+            this.budget = QUALITY[m.quality].voxels;
+            for (const slot of this.slots.values()) {
+                slot.built = slot.source.slice();
+                slot.radius = 0;
+                for (const chunk of slot.chunks.values()) {
+                    chunk.centroids = this.downsample(slot, chunk.local, chunk.rgba);
+                    chunk.keys = [];
+                    chunk.heights = [];
+                    this.contribute(slot, chunk, 1);
+                }
+            }
         }
         if (m.op === 'placement') {
             this.placements.set(m.index, m.world);
@@ -138,47 +171,63 @@ export class TerrainTiles {
             const s = this.slots.get(m.slot);
             if (!s || s.chunks.has(m.sha256))
                 return;
-            const bins = new Map<string, {
-                sum: number[];
-                rgb: number[];
-                count: number;
-            }>(), step = this.voxelSize / 2;
-            for (let i = 0; i < m.local.length; i += 3) {
-                const xyz = Array.from(m.local.subarray(i, i + 3));
-                s.radius = Math.max(s.radius, Math.hypot(...xyz));
-                const key = xyz.map(n => Math.floor(n / step)).join(',');
-                let b = bins.get(key);
-                if (!b)
-                    bins.set(key, b = { sum: [0, 0, 0], rgb: [0, 0, 0], count: 0 });
-                b.count++;
-                for (let j = 0; j < 3; j++) {
-                    b.sum[j] += xyz[j];
-                    b.rgb[j] += m.rgba && m.rgba[i / 3 * 4 + 3] ? m.rgba[i / 3 * 4 + j] / 255 : 0.58;
-                }
-            }
-            const c: Chunk = { owner: m.owner, keys: [], heights: [], centroids: [...bins.values()].map(b => ({ xyz: b.sum.map(n => n / b.count), rgb: b.rgb.map(n => n / b.count), count: b.count })) };
+            const bytes = m.local.byteLength + (m.rgba?.byteLength ?? 0);
+            if (!this.reserve(m.slot, m.sha256, bytes)) return;
+            const c: Chunk = { owner: m.owner, local: m.local, rgba: m.rgba, keys: [], heights: [], centroids: this.downsample(s, m.local, m.rgba) };
+            this.retainedChunkBytes += bytes;
+            this.rawOrder.set(chunkKey(m.slot, m.sha256), {slot: m.slot, sha256: m.sha256});
             this.move(s);
             s.chunks.set(m.sha256, c);
             if (!s.built)
                 s.built = s.source.slice();
             this.contribute(s, c, 1);
         }
-        if (m.op === 'removeChunk') {
-            const s = this.slots.get(m.slot), c = s?.chunks.get(m.sha256);
-            if (s && c) {
-                this.contribute(s, c, -1);
-                s.chunks.delete(m.sha256);
-            }
-        }
+        if (m.op === 'removeChunk') this.dropChunk(m.slot, m.sha256);
         if (m.op === 'removeSlot') {
             const s = this.slots.get(m.slot);
             if (s) {
-                for (const c of s.chunks.values())
-                    this.contribute(s, c, -1);
+                for (const sha256 of s.chunks.keys()) this.dropChunk(m.slot, sha256);
                 this.slots.delete(m.slot);
                 this.members.get(s.placement)?.delete(m.slot);
             }
         }
+    }
+    private downsample(slot: Slot, local: Float32Array, rgba?: Uint8Array): Centroid[] {
+        const bins = new Map<string, {sum: number[]; rgb: number[]; count: number}>();
+        const step = this.voxelSize / 2;
+        for (let i = 0; i < local.length; i += 3) {
+            const xyz = Array.from(local.subarray(i, i + 3));
+            slot.radius = Math.max(slot.radius, Math.hypot(...xyz));
+            const key = xyz.map(n => Math.floor(n / step)).join(',');
+            let bin = bins.get(key);
+            if (!bin) bins.set(key, bin = {sum: [0, 0, 0], rgb: [0, 0, 0], count: 0});
+            bin.count++;
+            for (let j = 0; j < 3; j++) {
+                bin.sum[j] += xyz[j];
+                bin.rgb[j] += rgba && rgba[i / 3 * 4 + 3] ? rgba[i / 3 * 4 + j] / 255 : 0.58;
+            }
+        }
+        return [...bins.values()].map(b => ({xyz: b.sum.map(n => n / b.count), rgb: b.rgb.map(n => n / b.count), count: b.count}));
+    }
+    private dropChunk(slot: number, sha256: string) {
+        const held = this.slots.get(slot), chunk = held?.chunks.get(sha256);
+        if (!held || !chunk) return;
+        this.contribute(held, chunk, -1);
+        held.chunks.delete(sha256);
+        this.rawOrder.delete(chunkKey(slot, sha256));
+        this.retainedChunkBytes -= chunk.local.byteLength + (chunk.rgba?.byteLength ?? 0);
+    }
+    private reserve(slot: number, sha256: string, bytes: number): boolean {
+        if (bytes > this.maxChunkBytes) {
+            this.evictedChunks.push({slot, sha256});
+            return false;
+        }
+        while (this.retainedChunkBytes + bytes > this.maxChunkBytes) {
+            const oldest = this.rawOrder.values().next().value!;
+            this.dropChunk(oldest.slot, oldest.sha256);
+            this.evictedChunks.push(oldest);
+        }
+        return true;
     }
     private tileKey(x: number, y: number) { return `${Math.floor((x + 0.5) * this.voxelSize / 16)},${Math.floor((y + 0.5) * this.voxelSize / 16)}`; }
     private mark(x: number, y: number) { for (const dx of [-1, 0, 1])
@@ -294,7 +343,9 @@ export class TerrainTiles {
             tiles.push({ ...buildTile(key, [...cells.values()], halo, this.voxelSize), heights: [...(this.heights.get(key) ?? [])] });
         }
         this.dirty.clear();
-        return { tiles, removedTiles, voxelSize: this.voxelSize };
+        const evictedChunks = this.evictedChunks;
+        this.evictedChunks = [];
+        return { tiles, removedTiles, voxelSize: this.voxelSize, evictedChunks };
     }
 }
 export function buildTile(key: string, cells: TerrainCell[], halo: TerrainCell[], size: number): TerrainTile {
