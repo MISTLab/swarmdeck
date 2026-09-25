@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isGoalShortcut } from './shortcuts';
   import {
     ArrowDown,
     ArrowLeft,
@@ -287,6 +288,13 @@
     const id = activeId;
     const down = (event: KeyboardEvent) => {
       if (event.repeat || isTypingTarget(event.target)) return;
+      if (isGoalShortcut(event)) {
+        if (canDrive) {
+          event.preventDefault();
+          navigation.toggleGoalMode();
+        }
+        return;
+      }
       const direction = keyDirection(event);
       if (!direction) return;
       event.preventDefault();
@@ -502,6 +510,7 @@
                  {navigation.goalMode
             ? 'border-transparent bg-accent text-white shadow-[0_2px_6px_-4px_rgb(47_99_199/0.8)]'
             : 'border-transparent bg-accent-container text-accent-container-fg hover:brightness-95'}"
+          title="Set goal (G); Esc cancels"
           onclick={() => navigation.toggleGoalMode()}
         >
           <Crosshair class="h-3.5 w-3.5" />

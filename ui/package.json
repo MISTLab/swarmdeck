@@ -9,7 +9,7 @@
     "preview": "vite preview --host",
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "test": "npm run test:fleet && npm run test:video && npm run test:replicas && npm run test:replica-acceptance && npm run test:map3d",
-    "test:fleet": "node --experimental-strip-types --test tests/alertToast.test.ts tests/navigationStatus.test.ts tests/peerStatus.test.ts tests/resetHttp.test.ts tests/robotStateMerge.test.ts tests/sameFieldValue.test.ts tests/trailRecorder.test.ts tests/detectionWindow.test.ts",
+    "test:fleet": "node --experimental-strip-types --test tests/alertToast.test.ts tests/navigationStatus.test.ts tests/peerStatus.test.ts tests/resetHttp.test.ts tests/robotStateMerge.test.ts tests/sameFieldValue.test.ts tests/trailRecorder.test.ts tests/detectionWindow.test.ts tests/shortcuts.test.ts",
     "test:video": "node --experimental-strip-types --test tests/cameraStream.test.ts",
     "test:replicas": "node --experimental-strip-types --test tests/replicaPreview.test.ts tests/replicaTactical.test.ts tests/replicaCatalogue.test.ts tests/liveReplicaFrame.test.ts tests/liveTelemetry.test.ts tests/replicaCataloguePoll.test.ts tests/liveReplicaPoll.test.ts tests/replicaStreamFixtures.test.ts tests/replicaStreamClient.test.ts tests/replicaStreamLoad.test.ts tests/replicaQualitySwitch.test.ts tests/replicaStreamCost.test.ts",
     "test:replica-acceptance": "node --experimental-strip-types --test tests/liveReplicaAcceptance.test.ts",
