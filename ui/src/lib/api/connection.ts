@@ -317,6 +317,10 @@ export const actions = {
   switchCamera(robotId: string) {
     sendAction({ type: 'switch_camera', robot_id: robotId });
   },
+  /** Camera goal mode is on (or off) for this robot's camera view. */
+  armCameraGoal(robotId: string, armed: boolean) {
+    sendAction({ type: 'arm_camera_goal', robot_id: robotId, armed });
+  },
   /** Focus a detection's source robot in the fleet, map, and camera. */
   focusRobot(robotId: string) {
     if (!fleet.isEnabled(robotId)) return;
