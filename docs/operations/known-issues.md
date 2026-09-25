@@ -112,7 +112,7 @@ does not keep a retired epoch alive. The map-authority heartbeat is unchanged.
 
 For simulation only, the consumer additionally compares the latest reported
 pose relative to its own keyframe 0 with that same relative odometry pose.
-It rejects translation disagreement above **1.25 m + 10% of the captured
+It rejects translation disagreement above **1.25 m + 3% of the captured
 odometry path** from keyframe 0 through that report. This catches gradual
 folds whose individual edges remain plausible: run-4 robot_3's largest edge
 error was only 0.14 m. A rigid component merge cancels in the relative pose;
@@ -120,6 +120,12 @@ newer captures beyond the report do not inflate its budget. Rejections use
 the same counter and preserve the same adoption/deferred state as the edge
 guard. This is defence in depth, not a guarantee against all aliasing: folds
 below the envelope can still pass, and missing captures underestimate travel.
+Replaying prefixes of run-4 robot_3's final solution, the bridge alone still
+admits 6.404 m of disagreement at key 576 and first rejects key 577
+(6.544 m over 173.124 m of travel, against a 6.444 m envelope). These are
+spatial prefixes of the final solution, not historical solver reports. The
+simulation front-end's 0.02 translation sigma is the primary prevention;
+the bridge's 3% bound is only defence in depth against a growing fold.
 The cumulative guard is **disabled for hardware and unknown capture providers**:
 without measured drift, it could reject a genuine large loop-closure correction
 that the hardware front-end deliberately permits. The existing per-edge guard

@@ -77,13 +77,13 @@ def test_hardware_cumulative_drift_is_not_gated_without_qualification(
     assert core.solution_results_rejected_inconsistent == 0
 
 
-@pytest.mark.parametrize("correction,accepted", [(34.54, True), (34.56, False)])
+@pytest.mark.parametrize("correction,accepted", [(11.23, True), (11.25, False)])
 def test_cumulative_envelope_uses_travelled_path_plus_floor(
     tmp_path, correction, accepted
 ):
     positions = run4_like_path()
     core = trajectory(tmp_path, positions)
-    # 333 * 0.10 + 1.25 = 34.55 m; larger than the endpoint-displacement budget.
+    # 333 * 0.03 + 1.25 = 11.24 m; larger than the endpoint-displacement budget.
     assert core.solution(solution(core, positions, correction)) is accepted
 
 

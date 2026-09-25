@@ -107,11 +107,11 @@ SOLUTION_ADOPTION_MIN_INTERVAL_S = 10.0
 SOLUTION_ODOMETRY_MAX_TRANSLATION_ERROR_M = 1.0
 SOLUTION_ODOMETRY_MAX_ROTATION_ERROR_RAD = math.radians(10.0)
 # Simulation-only cumulative translation envelope: run-4's 41 m tunnel fold
-# over 333 m passed every edge check. 10% of travelled path plus 1.25 m
-# rejects it while allowing far more than the measured 0.1–0.3% drift.
+# over 333 m passed every edge check. 3% of travelled path plus 1.25 m
+# rejects the fold earlier while allowing far more than measured 0.1–0.3% drift.
 # Hardware remains ungated cumulatively until its drift is qualified; see
 # docs/operations/known-issues.md#folded-c-slam-maps-in-repetitive-tunnels.
-SOLUTION_SIM_ODOMETRY_MAX_PATH_FRACTION = 0.10
+SOLUTION_SIM_ODOMETRY_MAX_PATH_FRACTION = 0.03
 SOLUTION_SIM_ODOMETRY_TRANSLATION_FLOOR_M = 1.25
 
 
