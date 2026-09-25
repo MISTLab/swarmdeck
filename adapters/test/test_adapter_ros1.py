@@ -284,6 +284,63 @@ def test_topic_nav_progress_stays_active_when_far(mod):
     assert bridge.goal == {"x": 5.0, "y": 5.0}
 
 
+def _run_without_the_server(mod, monkeypatch, bridge, seconds=0.15):
+    """Run the adapter session against a server that cannot be reached."""
+    import asyncio
+
+    class _Unreachable:
+        async def __aenter__(self):
+            raise ConnectionRefusedError("server unreachable")
+
+        async def __aexit__(self, *_exc):
+            return False
+
+    monkeypatch.setattr(mod.websockets, "connect", lambda *a, **k: _Unreachable())
+
+    async def scenario():
+        task = asyncio.ensure_future(mod.run_robot(bridge, "ws://test"))
+        await asyncio.sleep(seconds)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    asyncio.run(scenario())
+
+
+def test_topic_navigation_keeps_steering_and_arrives_without_the_server(
+    mod, monkeypatch
+):
+    """Out of radio contact the robot keeps doing its part: the joystick pump
+    keeps steering local_planner and arrival is still declared."""
+    bridge = _bridge(
+        mod,
+        {
+            "topics": {"nav_goal": "move_base_simple/goal", "nav_joy": "joy"},
+            "nav_goal_tolerance_m": 0.5,
+            "rates": {"state_hz": 50.0},
+        },
+    )
+    bridge._pending_drive = None
+    bridge.goal = {"x": 5.0, "y": 0.0}
+    bridge.nav_status, bridge.mode = "active", "nav"
+    bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "yaw": 0.0}
+
+    _run_without_the_server(mod, monkeypatch, bridge)
+
+    assert bridge.nav_status == "active" and bridge.mode == "nav"
+    assert bridge.pub_nav_joy.publish.call_count >= 2
+    steering = bridge.pub_nav_joy.publish.call_args[0][0]
+    assert steering.axes[1] > 0.0
+
+    bridge.map_pose = lambda: {"x": 4.8, "y": 0.1, "yaw": 0.0}
+    _run_without_the_server(mod, monkeypatch, bridge)
+
+    assert bridge.nav_status == "succeeded"
+    assert bridge.mode == "idle"
+
+
 def test_cancel_goal_halts_a_topic_based_nav_stack(mod):
     bridge = _bridge(
         mod, {"topics": {"nav_goal": "move_base_simple/goal", "nav_stop": "stop"}}

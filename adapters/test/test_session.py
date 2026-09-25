@@ -312,3 +312,56 @@ def test_camera_goal_arming_reaches_the_bridge():
 
     asyncio.run(run())
     assert armed == [True, False, False]
+
+
+def test_state_tick_runs_while_the_server_is_unreachable_and_survives_errors():
+    """Autonomy that steps in `session_state_tick` must not stall with the link,
+    and one failing tick must not stop the next."""
+    from adapters.session import run_adapter_session
+
+    ticks = []
+    warnings = []
+
+    def session_state_tick():
+        ticks.append(len(ticks))
+        if len(ticks) <= 3:
+            raise RuntimeError("pose unavailable")
+
+    class _Unreachable:
+        async def __aenter__(self):
+            raise ConnectionRefusedError("server unreachable")
+
+        async def __aexit__(self, *_exc):
+            return False
+
+    bridge = SimpleNamespace(
+        id="r0",
+        cfg={"rates": {"state_hz": 100.0}},
+        session_state_tick=session_state_tick,
+        stop_teleop=lambda: None,
+        node=SimpleNamespace(
+            get_logger=lambda: SimpleNamespace(
+                warn=warnings.append, info=lambda _msg: None
+            )
+        ),
+    )
+
+    async def scenario():
+        task = asyncio.ensure_future(
+            run_adapter_session(
+                bridge, "ws://test", connect=lambda *a, **k: _Unreachable()
+            )
+        )
+        await asyncio.sleep(0.15)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    asyncio.run(scenario())
+
+    assert len(ticks) > 5
+    assert [w for w in warnings if "state tick failed" in w] == [
+        "[r0] state tick failed: pose unavailable"
+    ]

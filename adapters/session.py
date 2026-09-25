@@ -297,7 +297,6 @@ async def _tx_state(bridge: Any, send: Callable, cfg: dict[str, Any]) -> None:
     period = 1.0 / float(cfg["rates"]["state_hz"])
     while True:
         await send(live_state(bridge))
-        _call(bridge, "session_state_tick")
         _call(bridge, "note_link_activity")
         await asyncio.sleep(period)
 
@@ -339,6 +338,30 @@ async def _tx_camera(bridge: Any, send: Callable, cfg: dict[str, Any]) -> None:
         await asyncio.sleep(tick)
 
 
+async def _tick_session_state(bridge: Any, cfg: dict[str, Any]) -> None:
+    """Run the bridge's `session_state_tick` whether or not the server is reachable.
+
+    ROS 1 topic navigation checks arrival and steers local_planner there, and
+    the simulation's wedge escape advances there. Autonomy carries on out of
+    contact, so neither may stall with the connection. A failing tick is logged
+    once per distinct error and retried; it does not end the session.
+    """
+    tick = getattr(bridge, "session_state_tick", None)
+    if not callable(tick):
+        return
+    period = 1.0 / float(cfg["rates"]["state_hz"])
+    last_error = None
+    while True:
+        try:
+            tick()
+            last_error = None
+        except Exception as exc:
+            if str(exc) != last_error:
+                _emit(bridge, "warn", f"[{bridge.id}] state tick failed: {exc}")
+            last_error = str(exc)
+        await asyncio.sleep(period)
+
+
 def _stop_teleop_on_disconnect(bridge: Any) -> None:
     """A dropped connection stops teleop only.
 
@@ -366,6 +389,15 @@ async def run_adapter_session(
         open_ws = websockets.connect
     else:
         open_ws = connect
+    await run_until_first_failure(
+        _tick_session_state(bridge, cfg),
+        _connect_forever(bridge, ws_url, open_ws, cfg),
+    )
+
+
+async def _connect_forever(
+    bridge: Any, ws_url: str, open_ws: Callable[..., Any], cfg: dict[str, Any]
+) -> None:
     backoff = RECONNECT_BACKOFF_S
     while True:
         try:
