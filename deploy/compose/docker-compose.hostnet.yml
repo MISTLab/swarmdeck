@@ -1,0 +1,33 @@
+# Optional override: serve the dashboard and camera video from the host's own
+# network stack instead of Docker-published ports.
+#
+# Use it on a host whose firewall drops forwarded traffic arriving from a VPN
+# interface (NordVPN meshnet does): Docker delivers a published port by
+# forwarding it into the container, so the dashboard and WebRTC video are
+# unreachable over the VPN even though they listen on 0.0.0.0, while a process
+# on the host network is reachable. `deploy/simulation_launch.py` adds this file
+# when SWARMDECK_HOST_NETWORK=1 is set in the environment or in
+# sessions/simulation-reset/deployment.env. Set MEDIAMTX_WEBRTC_HOST there to
+# the address browsers use to reach this host (its VPN address).
+#
+# Only `ui` and `mediamtx` move to the host network. The server keeps its
+# published 8080, which the host-network nginx reaches on 127.0.0.1. Containers
+# that publish or read video keep the name `mediamtx`, mapped to the host.
+services:
+  ui:
+    network_mode: host
+    ports: !reset []
+    volumes:
+      - ../docker/nginx.hostnet.conf:/etc/nginx/conf.d/default.conf:ro
+
+  mediamtx:
+    network_mode: host
+    ports: !reset []
+
+  sim:
+    extra_hosts:
+      - "mediamtx:host-gateway"
+
+  agent:
+    extra_hosts:
+      - "mediamtx:host-gateway"

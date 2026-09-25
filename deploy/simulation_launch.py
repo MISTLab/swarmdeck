@@ -292,7 +292,21 @@ def compose_files(render: str) -> list[Path]:
         files.append(COMPOSE / "docker-compose.gpu.yml")
     elif render in {"dri", "intel", "amd"}:
         files.append(COMPOSE / "docker-compose.dri.yml")
+    if host_network_requested():
+        files.append(COMPOSE / "docker-compose.hostnet.yml")
     return files
+
+
+def host_network_requested() -> bool:
+    """Serve the dashboard and video from the host network (VPN hosts).
+
+    Set SWARMDECK_HOST_NETWORK=1 in the environment or in deployment.env; see
+    deploy/compose/docker-compose.hostnet.yml for why.
+    """
+    value = os.environ.get("SWARMDECK_HOST_NETWORK")
+    if value is None:
+        value = read_deployment_env(ENV_FILE).get("SWARMDECK_HOST_NETWORK", "")
+    return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
 def new_epoch() -> dict[str, str]:

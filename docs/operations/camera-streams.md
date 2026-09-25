@@ -40,3 +40,23 @@ decoded 320×240 video, advancing from 24 to 37 frames over four seconds.
 These are playback and recovery checks, not a measured
 end-to-end latency guarantee. The camera unit tests, Svelte checks, production
 build, and deployment configuration tests also pass.
+
+## Reaching the dashboard over a VPN
+
+Docker delivers a published port by forwarding the traffic into the container.
+Some VPNs (NordVPN meshnet, for one) run a firewall that drops forwarded traffic
+arriving on the VPN interface, so the dashboard and the ICE socket are
+unreachable over the VPN even though they listen on `0.0.0.0`, while a program
+on the host itself is reachable. On such a host, set in
+`sessions/simulation-reset/deployment.env`:
+
+```
+SWARMDECK_HOST_NETWORK=1
+MEDIAMTX_WEBRTC_HOST=<this host's VPN address>
+```
+
+`deploy/simulation_launch.py` then adds `deploy/compose/docker-compose.hostnet.yml`:
+`ui` (nginx on port 5173, `deploy/docker/nginx.hostnet.conf`) and `mediamtx`
+run on the host network, the server keeps its published port 8080, and the
+containers that publish video reach `mediamtx` through the host gateway. Video
+then uses UDP ICE directly instead of TCP inside a tunnel.

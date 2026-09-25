@@ -129,3 +129,43 @@ def test_compose_carries_robot_poses_to_mgg():
     compose = (REPO / "deploy/compose/docker-compose.yml").read_text()
     mgg = compose.split("\n  mgg:\n", 1)[1].split("\n  peer0:", 1)[0]
     assert 'SWARMDECK_ROBOT_POSES: "${SWARMDECK_ROBOT_POSES:-cslam}"' in mgg
+
+
+def test_host_network_override_is_opt_in(monkeypatch, tmp_path):
+    monkeypatch.setattr(launch, "ENV_FILE", tmp_path / "deployment.env")
+    monkeypatch.delenv("SWARMDECK_HOST_NETWORK", raising=False)
+    hostnet = str(launch.COMPOSE / "docker-compose.hostnet.yml")
+    spec = launch.build_spec(arguments("--drift", "--no-build"), "test")
+    assert hostnet not in spec["compose_files"]
+
+    (tmp_path / "deployment.env").write_text("SWARMDECK_HOST_NETWORK=1\n")
+    spec = launch.build_spec(arguments("--drift", "--no-build"), "test")
+    assert spec["compose_files"][-1] == hostnet
+
+    monkeypatch.setenv("SWARMDECK_HOST_NETWORK", "0")
+    spec = launch.build_spec(arguments("--drift", "--no-build"), "test")
+    assert hostnet not in spec["compose_files"], "the environment wins"
+
+
+def test_host_network_nginx_matches_the_bridge_config_except_addresses():
+    """nginx.hostnet.conf must not drift from nginx.conf: only the listen port,
+    the resolver block and the backend addresses may differ."""
+    docker = launch.REPO / "deploy" / "docker"
+    bridge = (docker / "nginx.conf").read_text()
+    hostnet = (docker / "nginx.hostnet.conf").read_text()
+
+    def routes(text):
+        lines = [line for line in text.splitlines() if not line.strip().startswith("#")]
+        body = "\n".join(line for line in lines if "listen " not in line)
+        body = body.replace("    resolver 127.0.0.11 valid=10s ipv6=off;\n", "")
+        for name, port in (
+            ("agent", 8085),
+            ("server", 8080),
+            ("mediamtx", 8889),
+            ("mediamtx", 8888),
+        ):
+            body = body.replace(f"http://{name}:{port}", f"http://127.0.0.1:{port}")
+        return [line for line in body.splitlines() if line.strip()]
+
+    assert routes(hostnet) == routes(bridge)
+    assert "listen 5173;" in hostnet
