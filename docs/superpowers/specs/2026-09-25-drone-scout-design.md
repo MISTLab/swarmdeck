@@ -14,7 +14,8 @@ stay usable on real hardware without simulating PX4.
 
 Decisions taken with the operator:
 
-- Role: fast autonomous scout (not an on-demand special-access tool, not an operator-flown camera).
+- Role: mainly a fast autonomous scout. Secondarily, the operator can send it to explore places the
+  ground robots cannot reach — pits, shafts, drops, high ledges (§3.5).
 - Sensing: the same stack as the ground robots (lidar, drift odometry + IMU, RGB-D camera), running the
   same MOLA mapping and C-SLAM peer.
 - Low battery: automatic return home and landing, keeping a reserve for the flight home.
@@ -96,6 +97,19 @@ Success means, on the SubT simulation with 4 ground robots + 1 drone:
 - Hardware (interface only; built when drone hardware exists): the same `PositionCommand` to PX4
   offboard through MAVROS.
 
+### 3.5 Operator-directed exploration (pits, shafts, drops)
+- Secondary role, on operator command; scouting remains the default.
+- Goals are 3D: a navigate goal (map click with a height, or a camera goal) may lie below the floor the
+  ground robots use (into a pit or down a shaft) or above it (a ledge). MGG aerial mode plans to it; with
+  "Explore if unknown", the drone explores toward it as the ground robots do.
+- "Explore here": the operator marks a region (the pit or shaft, as a box on the map); the drone leaves
+  the auction, explores that region only (MGG's exploration target and bounds), then returns to
+  scouting or hovers, as the operator chose. Its claims are released while it is away.
+- The battery reserve still applies: the drone breaks off and returns home when it must, and the UI says
+  so.
+- Flying down into a pit or shaft relies on the lidar's vertical field of view and EGO-Planner's 3D
+  avoidance; the landing check (§4.2) refuses landing on unobserved ground at the bottom.
+
 ## 4. Takeoff, landing and battery
 
 ### 4.1 Flight states (adapter)
@@ -134,8 +148,10 @@ Success means, on the SubT simulation with 4 ground robots + 1 drone:
   colour when tight); **Takeoff** and **Land** buttons, enabled only in valid states; recharge countdown
   and auto-relaunch indicator.
 - Map: the drone drawn with its height (label or shadow line in 3D); its planned path in 3D.
-- Commands: Return Home, goals and camera goals as for the ground robots; a goal while landed asks for a
-  takeoff first; Stop = hover in place (never cut the motors).
+- Commands: Return Home, goals and camera goals as for the ground robots, with a height for drone goals
+  (§3.5); a goal while landed asks for a takeoff first; Stop = hover in place (never cut the motors).
+- "Explore here" for the drone: draw a box on the map (with a height range) to send it into a pit,
+  shaft or other region; the card shows it is on an operator task, and a button returns it to scouting.
 - Alerts: low battery and return started; emergency landing; no safe ground below to land; takeoff
   refused (with the reason); trajectory setpoints lost (hovering).
 
@@ -150,6 +166,8 @@ Success means, on the SubT simulation with 4 ground robots + 1 drone:
   return, emergency landing, recharge and relaunch; leaving and rejoining the auction; takeoff before a
   goal.
 - MGG: aerial planning with the drone's size and speed; tour costs capped by battery reach.
+- Operator-directed exploration: a 3D goal into a pit below floor level is planned and reached; "Explore
+  here" on a pit region explores it and returns to scouting; claims are released and re-bid.
 - Live SubT run (4 ground + drone): the §1 success criteria.
 
 ## 7. Delivery
