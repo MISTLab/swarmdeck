@@ -181,9 +181,14 @@ class GoalExploration:
             self._fail_wedged(run, reason)
 
     def _still_wedged(self, reason) -> bool:
-        """Count a failed probe toward the stuck limit; True once it is hit."""
+        """Count a failed probe toward the stuck limit; True once it is hit.
+
+        A goal-side refusal or real movement starts the count over; any other
+        failure (stale map identity, timeout, planner not ready) leaves it.
+        """
         if not is_pose_refusal(reason):
-            self._stuck = None
+            if is_explorable_refusal(reason):
+                self._stuck = None
             return False
         x, y = self._robot_xy()
         if x is None:

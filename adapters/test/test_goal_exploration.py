@@ -213,6 +213,28 @@ def test_probes_without_a_robot_pose_do_not_count_toward_the_stuck_limit(
     planner._fail_if_current.assert_not_called()
 
 
+def test_transient_planner_errors_neither_advance_nor_reset_the_stuck_count(
+    monkeypatch,
+):
+    explorer, planner, exploration, _targets = rig(monkeypatch)
+    explorer.begin({"x": 40.0, "y": 3.0}, {"x": 38.0, "y": 2.0})
+    transient = (
+        "MGG returned a stale map identity",
+        "MGG objective request timed out",
+        "MGG is not ready",
+    )
+    for error in transient:
+        probe_unlinked(explorer, planner, 1)
+        planner.probe_route.return_value = ("failed", error, None)
+        explorer._probe_route(explorer._run, explorer.requested_goal)
+        assert explorer.last_probe_reason == error
+    probe_unlinked(explorer, planner, 2)
+    assert explorer.active and exploration.active
+    planner._fail_if_current.assert_not_called()
+    probe_unlinked(explorer, planner, 1)
+    planner._fail_if_current.assert_called_once_with(UNLINKED_POSE, 9)
+
+
 def test_goal_side_refusals_do_not_count_toward_the_stuck_limit(monkeypatch):
     explorer, planner, exploration, _targets = rig(monkeypatch)
     explorer.begin({"x": 40.0, "y": 3.0}, {"x": 38.0, "y": 2.0})
