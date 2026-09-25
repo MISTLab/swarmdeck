@@ -13,6 +13,7 @@ The arithmetic under test needs none of it.
 from __future__ import annotations
 
 import math
+import threading
 import types
 from unittest.mock import MagicMock
 
@@ -410,6 +411,8 @@ def clicked(bridge, *, sec: int = 10, nanosec: int = 0):
     now = types.SimpleNamespace(sec=sec, nanosec=nanosec)
     bridge.node.get_clock.return_value.now.return_value.to_msg.return_value = now
     bridge._pixel_projection_until = 0.0
+    bridge._pixel_projections_in_flight = 0
+    bridge._pixel_projection_lock = threading.Lock()
     return bridge
 
 
@@ -473,7 +476,7 @@ def test_camera_goal_mode_opens_depth_only_while_armed(sim_module, bridge, monke
     clock = [100.0]
     monkeypatch.setattr(sim_module.time, "monotonic", lambda: clock[0])
     bridge._depth_subscriptions = []
-    bridge._pixel_projection_until = 0.0
+    clicked(bridge)
 
     bridge._reconcile_depth_subscriptions()
     assert bridge.node.create_subscription.call_count == 0
@@ -498,6 +501,7 @@ def test_a_lost_disarm_closes_depth_after_the_idle_timeout(
     clock = [100.0]
     monkeypatch.setattr(sim_module.time, "monotonic", lambda: clock[0])
     bridge._depth_subscriptions = []
+    clicked(bridge)
     bridge.arm_pixel_projection(True)
     bridge._reconcile_depth_subscriptions()
 
@@ -508,6 +512,38 @@ def test_a_lost_disarm_closes_depth_after_the_idle_timeout(
     clock[0] += 2.0
     bridge._reconcile_depth_subscriptions()
     assert bridge.node.destroy_subscription.call_count == 2
+
+
+def test_a_disarm_that_overtakes_a_click_keeps_its_depth_open(
+    sim_module, bridge, monkeypatch
+):
+    """Goal mode ends with the click, so its disarm can arrive mid-projection."""
+    monkeypatch.setattr(sim_module, "PIXEL_PROJECTION_WAIT_S", 2.0)
+    clicked(bridge)
+    bridge._depth_subscriptions = []
+    bridge._camera_info = camera_info()
+    answer = []
+    worker = threading.Thread(
+        target=lambda: answer.append(bridge.project_pixel(40 / 64, 24 / 48))
+    )
+    worker.start()
+    for _ in range(200):
+        if bridge._pixel_projections_in_flight:
+            break
+        threading.Event().wait(0.005)
+    assert bridge._pixel_projections_in_flight == 1
+
+    bridge.arm_pixel_projection(False)
+    bridge._reconcile_depth_subscriptions()
+    assert len(bridge._depth_subscriptions) == 2
+
+    depth = scene()
+    depth[20:28, 36:44] = 2.0
+    bridge._camera_depth = depth_image(depth)
+    worker.join(3.0)
+    assert answer and answer[0] is not None
+    bridge._reconcile_depth_subscriptions()
+    assert bridge._depth_subscriptions == []
 
 
 def test_every_simulated_robot_offers_camera_goals(sim_module):

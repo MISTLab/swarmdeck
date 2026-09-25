@@ -368,6 +368,10 @@ class RobotBridge(
         # otherwise only while armed (see PIXEL_PROJECTION_IDLE_S).
         self._depth_subscriptions: list = []
         self._pixel_projection_until = 0.0
+        # Clicks being projected. The UI disarms as the click ends goal mode,
+        # so the disarm can overtake the click it followed.
+        self._pixel_projections_in_flight = 0
+        self._pixel_projection_lock = threading.Lock()
         if self._detector is not None:
             node.create_subscription(
                 Image,
@@ -462,7 +466,10 @@ class RobotBridge(
 
     def _reconcile_depth_subscriptions(self) -> None:
         """Open or close the armed depth pair. Runs on the ROS thread."""
-        wanted = time.monotonic() < self._pixel_projection_until
+        wanted = (
+            self._pixel_projections_in_flight > 0
+            or time.monotonic() < self._pixel_projection_until
+        )
         if wanted and not self._depth_subscriptions:
             self._subscribe_depth()
         elif not wanted and self._depth_subscriptions:
@@ -493,10 +500,16 @@ class RobotBridge(
         the depth pair itself. Runs on a worker thread and holds no lock.
         """
         self.arm_pixel_projection(True)
-        deadline = time.monotonic() + PIXEL_PROJECTION_WAIT_S
-        while not self._depth_is_fresh() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        return super().project_pixel(u, v)
+        with self._pixel_projection_lock:
+            self._pixel_projections_in_flight += 1
+        try:
+            deadline = time.monotonic() + PIXEL_PROJECTION_WAIT_S
+            while not self._depth_is_fresh() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            return super().project_pixel(u, v)
+        finally:
+            with self._pixel_projection_lock:
+                self._pixel_projections_in_flight -= 1
 
     def _depth_map_position(
         self, bbox, image_header=None, polygon=None

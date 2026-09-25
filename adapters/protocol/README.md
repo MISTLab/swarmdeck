@@ -108,8 +108,9 @@ ordinary `navigate` objective under the rules of `POST /api/robot/{id}/goal`.
 `project_pixel_arm` says camera goal mode is on (or off) for this robot's
 view. An adapter that opens its depth stream only on demand uses it to get the
 stream ready; others ignore it. The simulation adapter without a detector keeps
-the depth subscriptions open while armed, closes them 60 s after the last arm
-or click, and lets a click wait up to 1 s for a fresh depth frame.
+the depth subscriptions open while armed or while a click is being projected,
+closes them 60 s after the last arm or click, and lets a click wait up to 1 s
+for a fresh depth frame.
 
 MGG goals are navigation-frame goals. Objective planning resolves and validates
 mapping authority, then sends a trajectory to `FollowPath`; vendor adapters
