@@ -405,8 +405,7 @@ def test_the_waypoint_explored_toward_is_shown_as_the_goal(monkeypatch):
 
 
 def ready_probe(planner, goal):
-    resolved = planner._goal_in_frame(goal, planner._authority())
-    outcome, _, probe = planner.probe_route(resolved)
+    outcome, _, probe = planner.probe_route(goal)
     assert outcome == "ready"
     return probe
 
@@ -484,3 +483,32 @@ def test_probe_invalid_at_claim_is_discarded_even_if_identity_returns(monkeypatc
     assert planner.execute_claimed(claim)
     assert client.call_async.call_count == 2
     assert bridge.follow_path.call_args.args[0] is not probe.plan
+
+
+def test_probe_reuses_resolved_altitude_if_robot_moves_before_claim(monkeypatch):
+    bridge, planner, client = rig(monkeypatch, response_for)
+    requested = {"x": 2.0, "y": 1.0}
+    bridge.map_pose.return_value["z"] = 0.4
+    outcome, _, probe = planner.probe_route(requested)
+    assert outcome == "ready"
+    bridge.map_pose.return_value["z"] = 0.8
+    claim = planner.claim_objective("navigate", requested, probe=probe)
+    assert planner.execute_claimed(claim)
+    assert client.call_async.call_count == 1
+    assert client.call_async.call_args.args[0].goal.position.z == 0.4
+    assert planner._objective_goal["z"] == 0.4
+    assert bridge.follow_path.call_args.args[0] is probe.plan
+
+
+def test_probe_rejects_unresolvable_requested_goal_without_mgg_call(monkeypatch):
+    bridge, planner, client = rig(monkeypatch, response_for)
+    requested = {
+        "x": 2.0,
+        "y": 1.0,
+        "component_goal": {"x": math.nan, "y": 1.0, "z": 0.0, "yaw": 0.0},
+    }
+    outcome, reason, probe = planner.probe_route(requested)
+    assert outcome == "failed"
+    assert reason and probe is None
+    client.call_async.assert_not_called()
+    bridge.follow_path.assert_not_called()

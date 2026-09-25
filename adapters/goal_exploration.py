@@ -56,8 +56,6 @@ class GoalExploration:
         self._run = 0
         self._next_probe = 0.0
         self._probe = None
-        self._route_ready_run = None
-        self._route_probe = None
         self.timer = bridge.node.create_timer(0.5, self.tick)
 
     @property
@@ -80,8 +78,6 @@ class GoalExploration:
             self.requested_goal = deepcopy(requested_goal)
             self.goal = deepcopy(goal)
             self._next_probe = time.monotonic() + self.probe_period_s
-            self._route_ready_run = None
-            self._route_probe = None
         self._send_target(goal)
         self.exploration.start()
         if not self.exploration.active:
@@ -102,14 +98,9 @@ class GoalExploration:
             if not self.active:
                 return
             run = self._run
-            ready = self._route_ready_run == run
             probing = self._probe is not None and self._probe.is_alive()
             due = time.monotonic() >= self._next_probe
-            goal = deepcopy(self.goal)
             requested = deepcopy(self.requested_goal)
-        if ready:
-            self._navigate(run, requested)
-            return
         if not self.exploration.active:
             status = getattr(self.exploration, "status", "stopped")
             why = getattr(self.exploration, "reason", None)
@@ -127,24 +118,21 @@ class GoalExploration:
         with self._lock:
             self._next_probe = time.monotonic() + self.probe_period_s
             self._probe = threading.Thread(
-                target=self._probe_route, args=(run, goal), daemon=True
+                target=self._probe_route, args=(run, requested), daemon=True
             )
             self._probe.start()
 
-    def _probe_route(self, run, goal):
+    def _probe_route(self, run, requested):
         # Not tied to a goal generation: exploration's own paths advance it.
-        outcome, _reason, probe = self.planner.probe_route(goal)
-        with self._lock:
-            if outcome == "ready" and self.active and self._run == run:
-                self._route_ready_run = run
-                self._route_probe = probe
+        outcome, _reason, probe = self.planner.probe_route(requested)
+        if outcome == "ready":
+            self._navigate(run, requested, probe)
 
-    def _navigate(self, run, requested):
+    def _navigate(self, run, requested, probe):
         with getattr(self.bridge, "_goal_lock", nullcontext()):
             with self._lock:
                 if not self.active or self._run != run:
                     return
-                probe = self._route_probe
                 self._end(run)
                 self.exploration.stop()
                 self._log("a route to the goal is known now; navigating to it")
@@ -160,8 +148,6 @@ class GoalExploration:
             self.active = False
             self.goal = None
             self.requested_goal = None
-            self._route_ready_run = None
-            self._route_probe = None
         self._send_target(None)
 
     def _send_target(self, goal):

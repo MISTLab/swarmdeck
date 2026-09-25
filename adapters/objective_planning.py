@@ -22,8 +22,9 @@ FULL_ROUTE_ENDPOINT_TOLERANCE_M = 0.001
 
 @dataclass(frozen=True)
 class ObjectiveRouteProbe:
-    """A validated route and the exact goal/map identity used to request it."""
+    """A route tied to its operator goal and resolved goal/map identity."""
 
+    requested: dict
     goal: dict
     identity: tuple | None
     plan: PlannerPath
@@ -283,16 +284,21 @@ class MggObjectivePlanning:
             *self._snapshot(authority),
         )
 
-    def probe_route(self, goal):
-        # Capture before the request: a correction arriving while MGG plans
-        # must not relabel an old path with the new map's identity.
+    def probe_route(self, requested):
+        # Capture before resolving the goal and requesting its route: a
+        # correction during planning must not relabel the goal or path.
+        requested = deepcopy(requested)
         authority = deepcopy(self._authority() or {})
         identity = self._map_identity(authority)
+        try:
+            goal = self._goal_in_frame(requested, authority)
+        except ValueError as exc:
+            return "failed", str(exc), None
         outcome, reason, plan = self._call_once(
             "navigate", goal, None, authority=authority
         )
         probe = (
-            ObjectiveRouteProbe(deepcopy(goal), identity, plan)
+            ObjectiveRouteProbe(requested, goal, identity, plan)
             if outcome == "ready"
             else None
         )
@@ -424,23 +430,27 @@ class MggObjectivePlanning:
             return False
         goal = claim.goal
         authority = self._authority() or {}
-        if claim.objective == "return_home":
-            goal = self._authority_home(authority) or goal or self.home
-        try:
-            goal = self._goal_in_frame(goal, authority)
-        except ValueError as exc:
-            self._fail_if_current(str(exc), claim.generation)
-            return False
+        probe = claim.probe
+        if (
+            probe is not None
+            and claim.goal == probe.requested
+            and probe.identity == self._map_identity(authority)
+        ):
+            goal = deepcopy(probe.goal)
+        else:
+            probe = None
+            if claim.objective == "return_home":
+                goal = self._authority_home(authority) or goal or self.home
+            try:
+                goal = self._goal_in_frame(goal, authority)
+            except ValueError as exc:
+                self._fail_if_current(str(exc), claim.generation)
+                return False
         deadline = time.monotonic() + self.timeout_s
         for attempt in range(self.authority_replan_max_attempts + 1):
             if not self._owns(claim.generation):
                 return False
-            probe = claim.probe if attempt == 0 else None
-            if (
-                probe is not None
-                and probe.goal == goal
-                and probe.identity == self._map_identity(authority)
-            ):
+            if probe is not None and attempt == 0:
                 outcome, reason, plan = "ready", "", probe.plan
             else:
                 outcome, reason, plan = self._call_until_ready(
