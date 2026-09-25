@@ -98,8 +98,9 @@ DEPTH_MAX_M = 8.0
 DEPTH_MAX_AGE_S = 0.35
 # Camera goals without a detector. The simulator renders depth only for a
 # subscriber, so the depth subscriptions exist only while an operator has
-# camera goal mode armed on this robot, and for this long after the last arm or
-# click, so a lost disarm cannot leave them open. Seconds of wall time.
+# camera goal mode armed on this robot (or a click is being projected), and at
+# most this long after the last arm, so a lost disarm cannot leave them open.
+# Seconds of wall time.
 PIXEL_PROJECTION_IDLE_S = 60.0
 # How long a click waits for the first fresh depth frame, seconds.
 PIXEL_PROJECTION_WAIT_S = 1.0
@@ -496,10 +497,12 @@ class RobotBridge(
     def project_pixel(self, u: float, v: float) -> dict[str, float] | None:
         """Project a camera click, first waiting briefly for fresh depth.
 
-        A click also arms, so one that arrives without a preceding arm opens
-        the depth pair itself. Runs on a worker thread and holds no lock.
+        While it is in flight the depth pair stays open (see
+        `_reconcile_depth_subscriptions`), so a click that arrives unarmed
+        still gets depth, and one that overtakes the UI's disarm does not
+        leave depth open for the idle timeout. Runs on a worker thread and
+        holds no lock.
         """
-        self.arm_pixel_projection(True)
         with self._pixel_projection_lock:
             self._pixel_projections_in_flight += 1
         try:

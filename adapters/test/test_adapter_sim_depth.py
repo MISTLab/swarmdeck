@@ -546,6 +546,27 @@ def test_a_disarm_that_overtakes_a_click_keeps_its_depth_open(
     assert bridge._depth_subscriptions == []
 
 
+def test_an_unarmed_click_opens_depth_only_while_it_is_in_flight(
+    sim_module, bridge, monkeypatch
+):
+    """A click does not arm: after it, depth closes on the next tick."""
+    monkeypatch.setattr(sim_module, "PIXEL_PROJECTION_WAIT_S", 0.1)
+    clicked(bridge)
+    bridge._depth_subscriptions = []
+    opened = []
+    bridge._depth_is_fresh = lambda: (
+        bridge._reconcile_depth_subscriptions(),
+        opened.append(len(bridge._depth_subscriptions)),
+    )[0]
+
+    bridge.project_pixel(0.5, 0.5)
+
+    assert opened and opened[0] == 2
+    assert bridge._pixel_projection_until == 0.0
+    bridge._reconcile_depth_subscriptions()
+    assert bridge._depth_subscriptions == []
+
+
 def test_every_simulated_robot_offers_camera_goals(sim_module):
     bridge = sim_module.RobotBridge.__new__(sim_module.RobotBridge)
     assert "project_pixel" in bridge.capabilities()
