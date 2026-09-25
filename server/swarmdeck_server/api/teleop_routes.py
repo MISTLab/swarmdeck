@@ -198,14 +198,17 @@ async def post_robot_camera_goal(robot_id: str, request: Request) -> Any:
             {"error": f"Failed to send camera goal request to {robot_id}"},
             status_code=502,
         )
-    except TimeoutError:
+    except asyncio.TimeoutError:
         return JSONResponse(
             {"error": f"{robot_id} did not answer the camera goal request"},
             status_code=504,
         )
     if point is None:
         return JSONResponse({"error": NO_DEPTH_AT_CLICK}, status_code=422)
-    robot = state.registry.robots[robot_id]
+    robot = state.registry.robots.get(robot_id)
+    if robot is None:
+        # Discarded while its answer was awaited.
+        return JSONResponse({"error": f"Robot '{robot_id}' not found"}, status_code=404)
     goal = camera_goal(point, robot.pose)
     return await send_navigation_goal(
         robot_id,

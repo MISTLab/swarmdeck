@@ -305,3 +305,50 @@ def test_robot_goal_compares_its_goal_as_given_with_other_goals(fleet):
     assert response.status_code == 409
     assert "already occupied/assigned to r1" in response.json()["error"]
     assert socket.messages == []
+
+
+def test_a_robot_discarded_while_its_answer_is_awaited_is_not_found(fleet):
+    registry, connect = fleet
+
+    class Discarding(AdapterSocket):
+        async def send_json(self, message):
+            await super().send_json(message)
+            # Gone from the fleet; its answer is already on the way.
+            registry.robots.pop("r0")
+
+    connect("r0", Discarding("r0", point={"x": 4.0, "y": 5.0}))
+
+    response = camera_goal()
+
+    assert response.status_code == 404
+
+
+def test_a_late_answer_after_the_timeout_is_ignored(fleet, monkeypatch):
+    registry, connect = fleet
+    socket = connect("r0", AdapterSocket("r0", answer=False))
+    monkeypatch.setattr(pixel_projection, "PROJECTION_TIMEOUT_S", 0.05)
+
+    async def run():
+        from swarmdeck_server.api.teleop_routes import post_robot_camera_goal
+
+        class Request:
+            async def json(self):
+                return {"u": 0.5, "v": 0.5}
+
+        response = await post_robot_camera_goal("r0", Request())
+        assert response.status_code == 504
+        (request,) = socket.messages
+        await handle_adapter_message(
+            {
+                "type": "pixel_projection",
+                "robot_id": "r0",
+                "request_id": request["request_id"],
+                "point": {"x": 4.0, "y": 5.0},
+            },
+            socket,
+        )
+
+    asyncio.run(run())
+    assert socket.types() == ["project_pixel"]
+    assert registry.robots["r0"].goal is None
+    assert pixel_projection._pending == {}
