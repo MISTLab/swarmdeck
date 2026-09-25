@@ -61,7 +61,7 @@ from adapters.runtime import (
 from adapters.session import run_adapter_session
 from adapters.navigation_result import navigation_failure_reason
 from adapters.route_progress import route_progress_tick
-from adapters.tilt_guard import AttitudeSample, roll_pitch_of
+from adapters.tilt_guard import AttitudeSample, bridge_tilt_guard, roll_pitch_of
 
 from sim_cslam import (
     SLAM_GRAPHS,
@@ -749,6 +749,22 @@ class RobotBridge(
             tilt_failure = isinstance(reason, str) and reason.lower().startswith(
                 "tilt "
             )
+            guard = bridge_tilt_guard(self)
+            if (
+                not tilt_failure
+                and attitude is not None
+                and guard.enabled
+                and guard.terminal > 0
+                and attitude.tilt >= guard.terminal
+            ):
+                self.node.get_logger().warn(
+                    f"[{self.id}] controller failed at terminal tilt: {reason}"
+                )
+                self._nav_failure_reason = (
+                    f"tilt {math.degrees(attitude.tilt):.0f}° at or beyond the "
+                    f"{math.degrees(guard.terminal):.0f}° terminal limit"
+                )
+                tilt_failure = True
             if tilted or tilt_failure:
                 self.node.get_logger().warn(
                     f"[{self.id}] skipping wedge escape: "

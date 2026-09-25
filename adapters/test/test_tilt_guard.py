@@ -917,3 +917,39 @@ def test_sim_escape_stall_diagnostic_distinguishes_slope_traction(
         assert "against real geometry" not in message
     assert bridge._escape_from is None
     assert bridge.pub_cmd.publish.call_args.args[0].linear.x == 0
+
+
+@pytest.mark.parametrize("reason", ["error_code=104", "Failed to make progress"])
+@pytest.mark.parametrize(
+    "roll,limit,terminal,replan",
+    [
+        (29, 25, 30, True),
+        (30, 25, 30, False),
+        (31, 25, 30, False),
+        (39, 35, 40, True),
+        (41, 35, 40, False),
+        (45, 25, 0, True),
+        (45, 0, 30, True),
+    ],
+)
+def test_sim_controller_failure_at_terminal_tilt_blocks_without_replan(
+    sim_module, clock, reason, roll, limit, terminal, replan
+):
+    bridge, explorer, _, _ = _exploring(sim_module)
+    bridge.cfg.update(tilt_limit_deg=limit, tilt_terminal_deg=terminal)
+    _sim_attitude(bridge, roll_deg=roll)
+    bridge._finish_goal("failed", bridge._goal_generation, reason=reason)
+    assert bridge._escape_from is None
+    assert is_physical_no_progress_failure(bridge._nav_failure_reason) is replan
+    if not replan:
+        assert "terminal limit" in bridge._nav_failure_reason
+        assert "tilted recovery; replanning" not in bridge._nav_failure_reason
+        assert any(
+            reason in call.args[0]
+            for call in bridge.node.get_logger().warn.call_args_list
+        )
+    explorer.last_link = clock[0]
+    explorer.tick()
+    assert explorer.active is replan
+    assert explorer.status == ("waiting" if replan else "blocked")
+    assert explorer.replan_client.call_async.call_count == int(replan)

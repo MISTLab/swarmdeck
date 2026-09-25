@@ -307,8 +307,11 @@ disables the whole guard; a zero terminal disables only the terminal rule.
 The simulation never arms its blind reverse wedge escape after a tilt failure,
 or while either roll or pitch exceeds 8 degrees. An escape armed level also
 stops if either axis crosses 8 degrees. Tilted controller failures (including
-Nav2 error 104) use bounded replans instead, preserving the original reason;
-terminal tilt and unknown controller ownership are never downgraded. Level
+Nav2 error 104) use bounded replans instead, preserving the original reason.
+If a controller failure arrives at or beyond the enabled terminal threshold,
+the adapter reports a terminal-tilt failure and logs the original controller
+reason, even when that reason normally permits replanning. Terminal tilt and
+unknown controller ownership are never downgraded. Level
 controller failures retain their existing recovery policy. Hardware adapters
 have no equivalent blind reverse escape. A wedge-escape stall observed above
 10 degrees of combined tilt reports "traction loss on a slope", not a claim
