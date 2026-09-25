@@ -24,7 +24,7 @@
 - License: EGO-Planner-Swarm is **GPL-3.0**; it runs as separate ROS nodes communicating over topics. No SwarmDeck code links against it.
 - Stop = hover in place; **never cut the motors** from an operator stop.
 - Teleop (operator feedback 2026-09-25): the `drive` command gains an optional `vertical` (m/s, up positive) sent to drones only; ground robots ignore it. The drone flies forward/turn/up/down within its teleop limits, with the ground robots' drive deadman; releasing the controls hovers.
-- Lost link (controller ruling 2026-09-25): the link watchdog, the drive deadman and a dropped connection stop teleop only (hovering a teleoperated drone); scouting on a lost link stops as for the ground robots; `taking_off`, `returning`, `landing`, `emergency_landing` and every battery-triggered action carry on without the link.
+- Lost link (operator ruling 2026-09-25, implemented for the ground robots in SwarmDeck `6e3de8c`, `b956a7e`, `4b7970d`): a lost link stops teleop only. The link watchdog (`AdapterLinkMixin.link_watchdog`), the drive deadman and a dropped server connection (`adapters.session._stop_teleop_on_disconnect` → `bridge.stop_teleop()`) hover a teleoperated drone. Everything autonomous carries on out of contact, exactly as for the ground robots: scouting, flying to a goal, "Explore here", `taking_off`, `returning`, `landing`, `emergency_landing` and every battery-triggered action. A Stop delivered before the link went still holds. `session_state_tick` runs whether or not the server is reachable.
 - "Explore here" (operator feedback 2026-09-25) is one goal click with a flag: the drone flies to the point and explores a configured default region around it, then scouts again. No dialog, no drawn box.
 - Pins: ARGoS by `ARGOS_REF` (Dockerfile.argos and docker-compose.yml together), MGG by `MGG_REV` (Dockerfile.mgg, Dockerfile.sim, Dockerfile.robot-ros2 together), EGO by `EGO_REV` (Dockerfile.drone). A branch name is never a pin.
 - Gates for SwarmDeck tasks: `black --check --diff .` (line length 88), `server/.venv/bin/pytest -q` (root `pytest.ini`: server, adapters, swarmdeck_sim, swarmdeck_bringup), `server/.venv/bin/python -m pytest tests/deployment autonomy/tests -q`, and for UI tasks `cd ui && npm run check && npm test && npm run build`. ARGoS fork tasks: CTest `-R '^jolt_'` green. EGO and MGG C++: colcon on `tuf` in `docker run --rm` with `MAKEFLAGS=-j3` and one colcon worker.
@@ -36,7 +36,7 @@
 
 These five inputs are implied by the spec but no requirement names them; each has a test in the task that owns the code.
 
-1. **The operator link drops while the drone is in the air.** The adapter's link watchdog cancels navigation and calls `drive(0, 0)`, which on a ground robot stops the wheels. A drone must hover where it is, stay armed and keep its flight state; and (controller ruling) a lost link must never cancel a take-off, a return or a landing, nor stop a low-battery return from starting. Tests: `test_link_loss_hovers_and_stays_armed`, `test_link_loss_during_teleop_hovers`, `test_link_loss_while_returning_keeps_flying_home_and_lands`, `test_a_low_battery_goes_home_even_with_the_link_lost` (Task 15).
+1. **The operator link drops while the drone is in the air.** The adapter's link watchdog and a dropped server connection stop teleop only (`AdapterLinkMixin._stop_teleop`, which calls `drive(0, 0)`; on a ground robot that stops the wheels). A teleoperated drone must hover where it is, stay armed and keep its flight state; and (operator ruling) a lost link must never stop scouting, cancel a route to a goal, a take-off, a return or a landing, nor stop a low-battery return from starting. Tests: `test_link_loss_keeps_scouting_and_flying_its_route`, `test_link_loss_during_teleop_hovers`, `test_link_loss_while_returning_keeps_flying_home_and_lands`, `test_a_low_battery_goes_home_even_with_the_link_lost` (Task 15).
 2. **A goal deep in a pit or high on a ledge, beyond EGO's rolling window.** Outside the 8 m-high window EGO treats space as occupied, so a single 10 m-deep goal would never plan. The waypoint split keeps every EGO goal within reach of the window vertically and horizontally. Test: `test_deep_descent_is_split_within_the_rolling_window` (Task 13).
 3. **A non-finite or wildly jumping `PositionCommand` from EGO.** The setpoint bridge drops non-finite commands and keeps holding the last good setpoint rather than forwarding NaN to the simulator. Test: `test_non_finite_ego_commands_are_dropped_and_hold_continues` (Task 7).
 4. **No MGG route home (planner unavailable or the graph not linked yet) while far away.** The return budget falls back to straight-line × 1.5 instead of treating the unknown route as zero. Test: `test_unknown_route_uses_the_straight_line_fallback` (Task 12).
@@ -7220,7 +7220,7 @@ Expected: all pass before the commit.
   - `@dataclass(frozen=True) FlightAlert(code, level, message)`; alert codes `takeoff_refused`, `no_safe_ground`, `low_battery_return`, `battery_margin`, `emergency_landing`, `collision`, `setpoints_lost`, `return_retry`, `return_failed`, `recharging`.
   - `@dataclass(frozen=True) FlightInputs(now, pose: tuple[float, float, float, float], speed_mps=0.0, climb_mps=0.0, armed=False, colliding=False, exploring=False, home: tuple[float, float, float] | None = None, home_route_m: float | None = None, setpoints_lost=False)`.
   - `LANDED_REASON = "the drone is landed; take off first"`.
-  - The supervisor has no operator-link input: its battery return, landings and relaunch never wait for the link. What a lost link may stop is the bridge's policy (Task 15: teleop and operator routes while `flying` only).
+  - The supervisor has no operator-link input: its battery return, landings and relaunch never wait for the link. What a lost link may stop is the bridge's policy (Task 15: teleop only).
   - `drone_teleop` (Step 4): `@dataclass(frozen=True) TeleopCommand(forward_mps, yaw_rate_rps, climb_mps)` with `moving`; `teleop_command(linear, angular, vertical, config: DroneConfig) -> TeleopCommand`; `MAX_STEP_S = 0.2`; `class TeleopSetpoint(leash_m=1.0, clearance_m=0.5)` with `active`, `start(pose, now)`, `stop()`, `step(now, pose, command, ground_z: float | None) -> Hold`.
   - `class FlightSupervisor(config: DroneConfig, battery: DroneBattery, now: float = 0.0)`: `state`, `operator_task`, `alerts() -> list[FlightAlert]`, `route_refusal(objective: str) -> str | None`, `takeoff(inputs, space_above_clear) -> tuple[str | None, list]`, `land(inputs, site: LandingCheck) -> tuple[str | None, list]`, `operator_return(inputs) -> tuple[str | None, list]`, `stop(inputs) -> list`, `route_finished(inputs, objective, succeeded, home_site: LandingCheck | None) -> list`, `tick(inputs, space_above_clear: bool = False) -> list`, `telemetry(now, z: float | None = None) -> dict` (keys `state`, `battery_pct`, `remaining_s`, `needed_home_s`, `margin_s`, `margin_warning`, `recharge_remaining_s`, `auto_relaunch`, `operator_task`, `height_m`, `alerts`).
 
@@ -8143,12 +8143,12 @@ Expected: 24 passed before the commit (18 supervisor, 6 teleop).
 - Create: `server/tests/test_flight_relay.py`
 
 **Interfaces:**
-- Consumes: Tasks 12–14 (all of `drone_config`, `drone_battery`, `flight_state`, `ego_route`, `landing_ground`, `flight_supervisor`, `drone_teleop`); Task 13's `MggObjectivePlanning.probe_home_route`; `RobotBridge` and its mixins (`_goal_lock`, `_goal_generation`, `_goal_handle`, `_follow_path_display`, `_reset_route_watchdog`, `set_nav_status_if_current`, `link_watchdog`); topics from Tasks 6, 7 and 9: `/<robot>/ego/goal`, `/<robot>/ego/cancel`, `/<robot>/ego/planning/fsm_state`, `/<robot>/flight/{setpoint_source,adapter_setpoint,arm,armed,collision,setpoint_status}`, `/<robot>/scan/points_odom`.
+- Consumes: Tasks 12–14 (all of `drone_config`, `drone_battery`, `flight_state`, `ego_route`, `landing_ground`, `flight_supervisor`, `drone_teleop`); Task 13's `MggObjectivePlanning.probe_home_route`; `RobotBridge` and its mixins (`_goal_lock`, `_goal_generation`, `_goal_handle`, `_follow_path_display`, `_reset_route_watchdog`, `set_nav_status_if_current`, and `AdapterLinkMixin`'s `link_watchdog`, `stop_teleop`, `_stop_teleop`, `_teleop_in_progress`); `adapters.session._stop_teleop_on_disconnect` and `_tick_session_state`; topics from Tasks 6, 7 and 9: `/<robot>/ego/goal`, `/<robot>/ego/cancel`, `/<robot>/ego/planning/fsm_state`, `/<robot>/flight/{setpoint_source,adapter_setpoint,arm,armed,collision,setpoint_status}`, `/<robot>/scan/points_odom`.
 - Produces:
-  - `class DroneBridge(RobotBridge)` in `adapters/adapter_sim/drone_bridge.py`, constructed as `DroneBridge(node, robot_id, http_url, platform, *, fleet_cfg=None, **RobotBridge kwargs)`; overrides `follow_path`, `_cancel_nav`, `stop`, `drive(linear, angular, vertical=0.0)`, `note_drive_command(linear, angular, vertical=0.0)`, `drive_watchdog`, `link_watchdog`, `_watchdogs`, `navigation_ready`, `recover_nav_if_down`, `_fail_route_progress`, `_on_odom`, `capabilities`, `state`; adds `flight_command(action, goal=None) -> str | None`, `link_lost()` (the server connection dropped), `objective_claimed(objective, generation)`, `leave_fleet()`, `rejoin_fleet()`, `_teleop_tick()`, attributes `supervisor`, `battery_model`, `flight_config`, `ground`, `teleop` (a `TeleopSetpoint`), class attribute `drives_vertically = True`. Capabilities add `flight` and `battery`.
+  - `class DroneBridge(RobotBridge)` in `adapters/adapter_sim/drone_bridge.py`, constructed as `DroneBridge(node, robot_id, http_url, platform, *, fleet_cfg=None, **RobotBridge kwargs)`; overrides `follow_path`, `_cancel_nav`, `stop`, `drive(linear, angular, vertical=0.0)`, `note_drive_command(linear, angular, vertical=0.0)`, `drive_watchdog`, `_watchdogs`, `navigation_ready`, `recover_nav_if_down`, `_fail_route_progress`, `_on_odom`, `capabilities`, `state`; inherits `link_watchdog` and `stop_teleop` unchanged from `AdapterLinkMixin`; adds `flight_command(action, goal=None) -> str | None`, `objective_claimed(objective, generation)`, `leave_fleet()`, `rejoin_fleet()`, `_teleop_tick()`, attributes `supervisor`, `battery_model`, `flight_config`, `ground`, `teleop` (a `TeleopSetpoint`), class attribute `drives_vertically = True`. Capabilities add `flight` and `battery`.
   - Adapter protocol: capability `flight`; command `{"type": "flight_command", "action": "takeoff" | "land"}` (Task 19 adds `explore_region` and `resume_scouting`); `robot_state.flight` (the supervisor's telemetry dict) and `robot_state.battery` (fraction); `robot_state.pose.z`; the `drive` command's optional `vertical` (m/s, up positive), sent only to robots with `flight`.
-  - `adapters.session`: `flight_command` dispatch (`fn(action, goal=msg.get("goal"))`); optional bridge hook `objective_claimed(objective, generation)` called right after a planner claim; `drive` passes `vertical` as a third argument only to bridges with `drives_vertically`; a drive with only `vertical` set counts as moving for the map-epoch fence; `_stop_on_disconnect` calls the bridge's `link_lost()` when it has one, instead of stopping exploration, cancelling the goal and driving zero.
-  - Link policy (controller ruling 2026-09-25): a lost link (the link watchdog, the drive deadman, a dropped server connection) stops teleop and hovers a teleoperated drone; while `flying` otherwise it behaves as a ground robot (cancel the route, stop scouting, hover); while `taking_off`, `returning`, `landing` or `emergency_landing` it changes nothing, so a return, a landing and every battery-triggered action carry on without the operator.
+  - `adapters.session`: `flight_command` dispatch (`fn(action, goal=msg.get("goal"))`); optional bridge hook `objective_claimed(objective, generation)` called right after a planner claim; `drive` passes `vertical` as a third argument only to bridges with `drives_vertically`; a drive with only `vertical` set counts as moving for the map-epoch fence. Disconnect handling is the ground robots' and unchanged: `_stop_teleop_on_disconnect` calls `bridge.stop_teleop()`, and `_tick_session_state` runs `session_state_tick` whether or not the server is reachable.
+  - Link policy (operator ruling 2026-09-25, as for the ground robots): a lost link (the link watchdog, the drive deadman, a dropped server connection) stops teleop only, through `AdapterLinkMixin._stop_teleop`, whose `drive(0.0, 0.0)` hovers a teleoperated drone. In every flight state, `flying` included, scouting, a route to a goal, "Explore here", a take-off, a return, a landing and every battery-triggered action carry on without the operator. The drone's `_flight_tick` and `_ego_tick` are ROS timers and never depend on the connection.
   - Server: `Robot.flight: dict | None`; GUI message `{"type": "flight_command", "robot_id", "action"}` relayed to robots with the `flight` capability; `gui_socket.FLIGHT_ACTIONS`, `gui_socket.flight_command_message(msg) -> dict | None`; `gui_socket.VERTICAL_LIMIT_MPS = 1.0`, `gui_socket.drive_message(msg, flight: bool) -> dict | None` (the GUI drive payload's optional `vertical` kept only for a drone); `Registry.send` counts a `vertical`-only drive as moving; `state.sync_flight_alerts(robot)` raising `flight_<robot>_<code>` alerts from `robot_state.flight.alerts`.
 
 - [ ] **Step 1: Write the failing bridge tests**
@@ -8316,16 +8316,29 @@ def test_an_ego_failure_fails_the_route_for_replanning(drone_module, sim_module)
     assert bridge._nav_failure_reason.startswith("trajectory failed")
 
 
-def test_link_loss_hovers_and_stays_armed(drone_module, sim_module):
+def test_link_loss_keeps_scouting_and_flying_its_route(drone_module, sim_module):
+    from adapters.session import _stop_teleop_on_disconnect
+
     bridge = make_bridge(drone_module, sim_module)
+    bridge.exploration = MagicMock()
     bridge.follow_path(plan())
-    bridge.nav_status = "active"
+    assert bridge.nav_status == "active"
+    # The link goes stale, then the server connection drops: as for a ground
+    # robot, only teleop stops, and there is none.
     bridge._last_link_at = time.monotonic() - 3600.0
     bridge.link_watchdog()
-    assert bridge.nav_status == "cancelled"
-    bridge._publish_setpoint.assert_called_with(Hold(1.0, 2.0, 1.3, 0.5))
+    _stop_teleop_on_disconnect(bridge)
+    assert bridge.nav_status == "active" and bridge.supervisor.state == FLYING
+    assert isinstance(bridge._goal_handle, EgoRoute)
+    bridge.exploration.stop.assert_not_called()
+    bridge._publish_ego_cancel.assert_not_called()
+    bridge._publish_setpoint.assert_not_called()
+    # EGO keeps flying the route to its next goal out of contact.
+    bridge._ego_state = "EXEC_TRAJ"
+    bridge.map_pose = lambda: {"x": 4.0, "y": 2.0, "z": 1.3, "yaw": 0.0}
+    bridge._ego_tick()
+    bridge._send_ego_goal.assert_called_with((9.0, 2.0, 1.3))
     assert all(call.args != (False,) for call in bridge._publish_arm.call_args_list)
-    assert bridge.supervisor.state == FLYING
 
 
 def test_link_loss_while_returning_keeps_flying_home_and_lands(
@@ -8357,7 +8370,7 @@ def test_link_loss_while_returning_keeps_flying_home_and_lands(
     bridge._last_link_at = time.monotonic() - 3600.0
     bridge.link_watchdog()
     bridge.drive_watchdog()
-    bridge.link_lost()
+    bridge.stop_teleop()  # The server connection drops.
     assert bridge.nav_status == "active" and bridge.supervisor.state == RETURNING
     bridge._publish_ego_cancel.assert_not_called()
     # It reaches the pad and lands on its own.
@@ -8366,7 +8379,7 @@ def test_link_loss_while_returning_keeps_flying_home_and_lands(
     bridge._ego_tick()
     assert bridge.supervisor.state == LANDING
     bridge.link_watchdog()
-    bridge.link_lost()
+    bridge.stop_teleop()
     bridge.map_pose = lambda: {"x": 0.1, "y": 0.0, "z": 0.125, "yaw": 0.0}
     for _ in range(40):
         clock[0] += 0.5
@@ -8377,12 +8390,22 @@ def test_link_loss_while_returning_keeps_flying_home_and_lands(
 
 def test_link_loss_during_teleop_hovers(drone_module, sim_module):
     bridge = make_bridge(drone_module, sim_module)
+    # The server connection drops during teleop, with a drive still latched.
     bridge.drive(0.5, 0.0, 0.3)
+    bridge.note_drive_command(0.5, 0.0, 0.3)
     assert bridge.mode == "teleop"
-    bridge.link_lost()
+    bridge.stop_teleop()
     assert bridge.mode == "idle" and not bridge.teleop.active
+    assert bridge._pending_drive is None
     bridge._publish_setpoint.assert_called_with(Hold(1.0, 2.0, 1.3, 0.5))
     bridge._teleop_tick()
+    bridge._publish_setpoint.assert_called_with(Hold(1.0, 2.0, 1.3, 0.5))
+    # The link watchdog does the same when the link goes stale.
+    bridge.drive(0.5, 0.0, 0.3)
+    assert bridge.mode == "teleop"
+    bridge._last_link_at = time.monotonic() - 3600.0
+    bridge.link_watchdog()
+    assert bridge.mode == "idle" and not bridge.teleop.active
     bridge._publish_setpoint.assert_called_with(Hold(1.0, 2.0, 1.3, 0.5))
     assert bridge.supervisor.state == FLYING
     assert all(call.args != (False,) for call in bridge._publish_arm.call_args_list)
@@ -8392,7 +8415,7 @@ def test_a_low_battery_goes_home_even_with_the_link_lost(drone_module, sim_modul
     bridge = make_bridge(drone_module, sim_module)
     bridge._fly_home = MagicMock()
     bridge._last_link_at = time.monotonic() - 3600.0
-    bridge.link_lost()
+    bridge.stop_teleop()  # The server connection drops.
     bridge.link_watchdog()
     bridge.supervisor.battery.charge = 0.2
     bridge.map_pose = lambda: {"x": 300.0, "y": 0.0, "z": 1.3, "yaw": 0.0}
@@ -8529,25 +8552,6 @@ def test_only_a_drone_hears_the_vertical_speed_of_a_drive():
     asyncio.run(run())
     drone.drive.assert_called_once_with(0.0, 0.0, 0.3)
     drone.note_drive_command.assert_called_once_with(0.0, 0.0, 0.3)
-    ground.drive.assert_called_once_with(0.0, 0.0)
-
-
-def test_a_drone_decides_what_a_dropped_connection_stops():
-    from unittest.mock import Mock
-    from types import SimpleNamespace
-
-    from adapters.session import _stop_on_disconnect
-
-    drone = SimpleNamespace(
-        link_lost=Mock(), cancel_goal=Mock(), drive=Mock(), exploration=None
-    )
-    _stop_on_disconnect(drone)
-    drone.link_lost.assert_called_once_with()
-    drone.cancel_goal.assert_not_called()
-    drone.drive.assert_not_called()
-    ground = SimpleNamespace(cancel_goal=Mock(), drive=Mock(), exploration=None)
-    _stop_on_disconnect(ground)
-    ground.cancel_goal.assert_called_once_with()
     ground.drive.assert_called_once_with(0.0, 0.0)
 
 
@@ -8708,11 +8712,11 @@ A zero drive -- the operator letting go, the drive deadman, the link
 watchdog -- hovers it in place, and an operator stop hovers too. Only a
 touchdown disarms it.
 
-A lost operator link never cancels what the supervisor is flying: while
-taking off, returning or landing (every battery-triggered action included)
-the flight carries on by itself. While `flying` a lost link stops teleop and
-hovers, and cancels scouting or a goal as it would stop a ground robot; the
-battery return then starts regardless of the link.
+A lost operator link stops teleop only, as for the ground robots: the
+inherited link watchdog and `stop_teleop` (a dropped server connection) end
+teleop through `drive(0, 0)`, which hovers. Scouting, a route to a goal, a
+take-off, a return and a landing (every battery-triggered action included)
+carry on out of contact.
 """
 
 from __future__ import annotations
@@ -9289,34 +9293,9 @@ class DroneBridge(RobotBridge):
             if held and self.mode == "teleop":
                 self.drive(0.0, 0.0)
 
-    def link_watchdog(self) -> None:
-        """A stale operator link cancels only an operator's flight: a route
-        while `flying` (then the drone hovers, as a ground robot stops). A
-        take-off, a return or a landing is the supervisor's and carries on."""
-        if (
-            self.supervisor.state != FLYING
-            or self.nav_status != "active"
-            or self.link_ok()
-        ):
-            return
-        with goal_lock_if_free(self) as held:
-            if held and self.supervisor.state == FLYING:
-                super().link_watchdog()
-
-    def link_lost(self) -> None:
-        """The server connection dropped (adapters.session). Teleop stops
-        and hovers; while `flying` scouting and any route stop as for a ground
-        robot; otherwise the supervisor's flight carries on."""
-        with self._goal_lock:
-            self._pending_drive = None
-            if self.supervisor.state != FLYING:
-                self._end_teleop()
-                return
-        exploration = getattr(self, "exploration", None)
-        if exploration is not None:
-            exploration.stop()
-        self.cancel_goal()
-        self.drive(0.0, 0.0)
+    # `link_watchdog` and `stop_teleop` are AdapterLinkMixin's, unchanged: a
+    # lost link stops teleop only, through `_stop_teleop` -> `drive(0, 0)`,
+    # which hovers. Scouting, routes and the supervisor's flight carry on.
 
     # ------------------------------------------------------------ status
 
@@ -9391,17 +9370,7 @@ In `adapters/adapter_sim/adapter_sim.py`, replace the body of `build_bridges` af
 
 In `adapters/session.py`:
 - `command_matches_map_epoch`: change `kind in {"plan_objective", "body_command"}` to `kind in {"plan_objective", "body_command", "flight_command"}`, and in its `drive` clause change `(msg.get("linear", 0) != 0 or msg.get("angular", 0) != 0)` to `(msg.get("linear", 0) != 0 or msg.get("angular", 0) != 0 or msg.get("vertical", 0) != 0)`;
-- in `_stop_on_disconnect`, as the first statement inside its `try:` add
-
-```python
-        lost = getattr(bridge, "link_lost", None)
-        if callable(lost):
-            # A drone may be flying home or landing on its own (drone scout
-            # §4.3): it decides what a dropped connection stops.
-            lost()
-            return
-```
-
+- leave the disconnect handling as it is: `_stop_teleop_on_disconnect` calls `bridge.stop_teleop()` for a drone as for a ground robot, and `_tick_session_state` keeps running `session_state_tick` while the server is unreachable (`test_link_loss_keeps_scouting_and_flying_its_route` covers the drone);
 - replace the `elif kind == "drive":` branch with
 
 ```python
@@ -9468,10 +9437,10 @@ drones only, ground robots ignore it): while flying, the drone flies along
 its heading at `linear`, turns at `angular` and climbs or descends at
 `vertical`, within its teleop limits, with the same drive deadman as the
 ground robots. A zero `drive` and `stop` hover the drone in place; only a
-touchdown disarms it. A lost operator link (the link watchdog, the drive
-deadman, a dropped connection) stops teleop and hovers; while the drone is
-taking off, returning or landing it carries on by itself, and a low-battery
-return starts whatever the link.
+touchdown disarms it. As for the ground robots (see "Operator link loss"),
+a lost operator link stops teleop only, and teleop hovers the drone.
+Scouting, a route to a goal, a take-off, a return and a landing carry on
+out of contact, and a low-battery return starts whatever the link.
 ```
 
 and add a row to the Capabilities table: `| flight | Accept flight_command; report robot_state.flight |`.
