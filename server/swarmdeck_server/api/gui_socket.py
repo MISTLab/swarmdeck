@@ -325,5 +325,18 @@ async def handle_gui_message(msg: dict[str, Any], source: Any = None) -> None:
                 {"type": "fleet_change", "robots": state.fleet_snapshot()}
             )
 
+    elif kind == "arm_camera_goal":
+        # Camera goal mode is on (or off) for this robot's camera view; a
+        # robot that opens its depth stream on demand gets it ready.
+        if state.registry.can(rid, "project_pixel"):
+            await state.registry.send(
+                rid,
+                {
+                    "type": "project_pixel_arm",
+                    "armed": msg.get("armed") is True,
+                    **state.stamps(),
+                },
+            )
+
     elif kind in ("select_robots", "report_target", "switch_camera"):
         pass  # logged above; no robot-side effect

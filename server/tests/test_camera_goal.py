@@ -1,0 +1,232 @@
+"""A click on a robot's camera view becomes that robot's navigation goal.
+
+The robot projects the click (`project_pixel` -> `pixel_projection`); the
+backend then applies the same rules as /api/robot/{id}/goal.
+"""
+
+import asyncio
+import math
+
+import pytest
+from fastapi.testclient import TestClient
+
+from swarmdeck_server.api import map_routes, pixel_projection, state
+from swarmdeck_server.api.adapter_socket import handle_adapter_message
+from swarmdeck_server.api.app import app
+from swarmdeck_server.api.gui_socket import handle_gui_message
+from swarmdeck_server.fleet.registry import Registry
+
+CAMERA_GOAL_CAPS = ["navigate", "plan_objective", "camera", "project_pixel"]
+
+
+class AdapterSocket:
+    """An adapter connection that answers `project_pixel` with `point`."""
+
+    def __init__(self, robot_id, point=None, answer=True, answer_as=None):
+        self.robot_id = robot_id
+        self.point = point
+        self.answer = answer
+        # The socket the answer claims to arrive on; another robot's socket
+        # models an answer from a connection that does not own this robot.
+        self.answer_as = answer_as
+        self.messages = []
+
+    async def send_json(self, message):
+        self.messages.append(message)
+        if message["type"] == "project_pixel" and self.answer:
+            reply = {
+                "type": "pixel_projection",
+                "robot_id": self.robot_id,
+                "request_id": message["request_id"],
+                "point": self.point,
+            }
+            asyncio.get_running_loop().create_task(
+                handle_adapter_message(reply, self.answer_as or self)
+            )
+
+    def types(self):
+        return [message["type"] for message in self.messages]
+
+
+@pytest.fixture
+def fleet(monkeypatch):
+    monkeypatch.delenv("SWARMDECK_MISSION_ID", raising=False)
+    registry = Registry(command_guard=map_routes.command_guard)
+    monkeypatch.setattr(state, "registry", registry)
+    monkeypatch.setattr(map_routes, "registry", registry)
+    monkeypatch.setattr(state, "_gui_clients", set())
+    monkeypatch.setattr(state.events, "log", lambda *args, **kw: None)
+
+    def connect(robot_id, socket, capabilities=CAMERA_GOAL_CAPS):
+        registry.hello(
+            {
+                "robot_id": robot_id,
+                "coordinate_frame": "merged",
+                "capabilities": capabilities,
+            },
+            socket,
+        )
+        registry.update_state(
+            {"robot_id": robot_id, "pose": {"x": 1.0, "y": 1.0, "yaw": 0.0}}
+        )
+        return socket
+
+    return registry, connect
+
+
+def camera_goal(robot_id="r0", **body):
+    return TestClient(app).post(
+        f"/api/robot/{robot_id}/camera_goal", json={"u": 0.25, "v": 0.75, **body}
+    )
+
+
+def test_a_click_with_depth_sends_the_robot_to_the_projected_ground_point(fleet):
+    registry, connect = fleet
+    socket = connect("r0", AdapterSocket("r0", point={"x": 4.0, "y": 5.0}))
+
+    response = camera_goal(explore_if_unknown=True)
+
+    assert response.status_code == 200
+    request, command = socket.messages
+    assert request["type"] == "project_pixel"
+    assert (request["u"], request["v"]) == (0.25, 0.75)
+    assert command["type"] == "plan_objective"
+    assert command["objective"] == "navigate"
+    assert command["explore_if_unknown"] is True
+    # On the navigation ground (no z), heading from the robot at (1, 1).
+    assert command["goal"] == {
+        "x": 4.0,
+        "y": 5.0,
+        "yaw": pytest.approx(math.atan2(4.0, 3.0)),
+    }
+    assert response.json()["goal"] == command["goal"]
+    assert registry.robots["r0"].goal == command["goal"]
+    assert pixel_projection._pending == {}
+
+
+def test_no_depth_at_the_click_sends_nothing(fleet):
+    _, connect = fleet
+    socket = connect("r0", AdapterSocket("r0", point=None))
+
+    response = camera_goal()
+
+    assert response.status_code == 422
+    assert response.json()["error"] == "No depth at that point"
+    assert socket.types() == ["project_pixel"]
+
+
+def test_a_goal_another_robot_holds_is_refused_as_on_the_map(fleet):
+    registry, connect = fleet
+    socket = connect("r0", AdapterSocket("r0", point={"x": 4.0, "y": 5.0}))
+    connect("r1", AdapterSocket("r1"))
+    registry.robots["r1"].goal = {"x": 4.2, "y": 5.1}
+
+    response = camera_goal()
+
+    assert response.status_code == 409
+    assert "already occupied/assigned to r1" in response.json()["error"]
+    assert socket.types() == ["project_pixel"]
+
+
+def test_a_robot_that_cannot_project_is_not_asked(fleet):
+    _, connect = fleet
+    socket = connect(
+        "r0",
+        AdapterSocket("r0", point={"x": 4.0, "y": 5.0}),
+        capabilities=["navigate", "plan_objective", "camera"],
+    )
+
+    response = camera_goal()
+
+    assert response.status_code == 409
+    assert "cannot place goals from its camera" in response.json()["error"]
+    assert socket.messages == []
+
+
+def test_the_goal_rules_apply_before_the_robot_is_asked(fleet, monkeypatch):
+    _, connect = fleet
+    socket = connect(
+        "r0",
+        AdapterSocket("r0", point={"x": 4.0, "y": 5.0}),
+        capabilities=["navigate", "camera", "project_pixel"],
+    )
+
+    no_planner = camera_goal()
+    monkeypatch.setattr(
+        map_routes, "robot_command_error", lambda robot_id: "map reset in progress"
+    )
+    blocked = camera_goal()
+
+    assert no_planner.status_code == 409
+    assert "does not support plan_objective" in no_planner.json()["error"]
+    assert blocked.status_code == 409
+    assert blocked.json()["error"] == "map reset in progress"
+    assert camera_goal("ghost").status_code == 404
+    assert socket.messages == []
+
+
+@pytest.mark.parametrize(
+    "body", [{"u": 1.2, "v": 0.5}, {"u": 0.5}, {"u": "left", "v": 0.5}]
+)
+def test_a_click_outside_the_video_frame_is_rejected(fleet, body):
+    _, connect = fleet
+    socket = connect("r0", AdapterSocket("r0", point={"x": 4.0, "y": 5.0}))
+
+    response = TestClient(app).post("/api/robot/r0/camera_goal", json=body)
+
+    assert response.status_code == 400
+    assert socket.messages == []
+
+
+def test_an_answer_from_a_socket_that_does_not_own_the_robot_is_ignored(
+    fleet, monkeypatch
+):
+    _, connect = fleet
+    impostor = connect("r1", AdapterSocket("r1"))
+    socket = connect(
+        "r0", AdapterSocket("r0", point={"x": 4.0, "y": 5.0}, answer_as=impostor)
+    )
+    monkeypatch.setattr(pixel_projection, "PROJECTION_TIMEOUT_S", 0.05)
+
+    response = camera_goal()
+
+    assert response.status_code == 504
+    assert socket.types() == ["project_pixel"]
+    assert pixel_projection._pending == {}
+
+
+def test_a_robot_that_never_answers_times_out(fleet, monkeypatch):
+    _, connect = fleet
+    socket = connect("r0", AdapterSocket("r0", answer=False))
+    monkeypatch.setattr(pixel_projection, "PROJECTION_TIMEOUT_S", 0.05)
+
+    response = camera_goal()
+
+    assert response.status_code == 504
+    assert socket.types() == ["project_pixel"]
+
+
+def test_camera_goal_mode_arms_only_robots_that_can_project(fleet):
+    _, connect = fleet
+    camera = connect("r0", AdapterSocket("r0"))
+    plain = connect(
+        "r1", AdapterSocket("r1"), capabilities=["navigate", "plan_objective"]
+    )
+
+    for robot_id in ("r0", "r1"):
+        asyncio.run(
+            handle_gui_message(
+                {"type": "arm_camera_goal", "robot_id": robot_id, "armed": True}
+            )
+        )
+    asyncio.run(
+        handle_gui_message(
+            {"type": "arm_camera_goal", "robot_id": "r0", "armed": False}
+        )
+    )
+
+    assert [(m["type"], m["armed"]) for m in camera.messages] == [
+        ("project_pixel_arm", True),
+        ("project_pixel_arm", False),
+    ]
+    assert plain.messages == []

@@ -3,6 +3,7 @@
 Provides clean REST endpoints for:
 - Direct velocity driving (/api/robot/{id}/drive)
 - Navigation goals and cancelation (/api/robot/{id}/goal, /cancel, /stop)
+- Navigation goals from a click on the camera view (/api/robot/{id}/camera_goal)
 - Quadruped body / posture commands (/api/robot/{id}/body)
 - Camera & vision inspection (/api/robot/{id}/vision)
 - Object detections and review snapshot (/api/detections)
@@ -11,6 +12,7 @@ Provides clean REST endpoints for:
 from __future__ import annotations
 
 import asyncio
+import math
 from typing import Any
 
 from fastapi import Request
@@ -87,6 +89,22 @@ async def post_robot_goal(robot_id: str, request: Request) -> Any:
         return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
     if "x" not in body or "y" not in body:
         return JSONResponse({"error": "'x' and 'y' required"}, status_code=400)
+    if refusal := navigation_goal_refusal(robot_id):
+        return refusal
+    goal = {
+        "x": float(body["x"]),
+        "y": float(body["y"]),
+        "yaw": float(body.get("yaw", 0.0)),
+    }
+    if "z" in body:
+        goal["z"] = float(body["z"])
+    return await send_navigation_goal(
+        robot_id, goal, explore_if_unknown=body.get("explore_if_unknown") is True
+    )
+
+
+def navigation_goal_refusal(robot_id: str) -> JSONResponse | None:
+    """Why this robot cannot take a navigation goal now, or None."""
     robot = state.registry.robots.get(robot_id)
     if robot is None:
         return JSONResponse({"error": f"Robot '{robot_id}' not found"}, status_code=404)
@@ -99,13 +117,13 @@ async def post_robot_goal(robot_id: str, request: Request) -> Any:
             {"error": f"Robot '{robot_id}' does not support plan_objective"},
             status_code=409,
         )
-    goal = {
-        "x": float(body["x"]),
-        "y": float(body["y"]),
-        "yaw": float(body.get("yaw", 0.0)),
-    }
-    if "z" in body:
-        goal["z"] = float(body["z"])
+    return None
+
+
+async def send_navigation_goal(
+    robot_id: str, goal: dict[str, float], *, explore_if_unknown: bool
+) -> Any:
+    """Refuse a goal another robot holds, else send it as `navigate`."""
     taken_by = state.goal_taken(goal, exclude=robot_id)
     if taken_by:
         return JSONResponse(
@@ -119,7 +137,7 @@ async def post_robot_goal(robot_id: str, request: Request) -> Any:
         robot_id,
         "navigate",
         goal,
-        explore_if_unknown=body.get("explore_if_unknown") is True,
+        explore_if_unknown=explore_if_unknown,
     ):
         return JSONResponse(
             {"error": f"Failed to send navigation goal to {robot_id}"},
@@ -127,6 +145,73 @@ async def post_robot_goal(robot_id: str, request: Request) -> Any:
         )
     state.events.log("agent_goal", {"robot_id": robot_id, "goal": goal})
     return {"ok": True, "robot_id": robot_id, "goal": goal}
+
+
+NO_DEPTH_AT_CLICK = "No depth at that point"
+
+
+async def post_robot_camera_goal(robot_id: str, request: Request) -> Any:
+    """Send the robot to the ground point under a click on its camera view.
+
+    `u` and `v` are the click as fractions of the video frame (letterbox
+    removed). The robot projects the click through its depth camera; the goal
+    is that point on the navigation ground (no `z`, so the planner uses the
+    robot's own altitude), heading from the robot toward it, and then follows
+    the same rules as /api/robot/{id}/goal.
+    """
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+    try:
+        u, v = float(body["u"]), float(body["v"])
+    except (KeyError, TypeError, ValueError):
+        return JSONResponse({"error": "'u' and 'v' required"}, status_code=400)
+    if not all(math.isfinite(value) and 0.0 <= value <= 1.0 for value in (u, v)):
+        return JSONResponse(
+            {"error": "'u' and 'v' must lie within the video frame (0..1)"},
+            status_code=400,
+        )
+    if refusal := navigation_goal_refusal(robot_id):
+        return refusal
+    if not state.registry.can(robot_id, "project_pixel"):
+        return JSONResponse(
+            {"error": f"Robot '{robot_id}' cannot place goals from its camera"},
+            status_code=409,
+        )
+    from .pixel_projection import ProjectionUndelivered, project_pixel
+
+    try:
+        point = await project_pixel(state.registry, robot_id, u, v)
+    except ProjectionUndelivered:
+        return JSONResponse(
+            {"error": f"Failed to send camera goal request to {robot_id}"},
+            status_code=502,
+        )
+    except TimeoutError:
+        return JSONResponse(
+            {"error": f"{robot_id} did not answer the camera goal request"},
+            status_code=504,
+        )
+    if point is None:
+        return JSONResponse({"error": NO_DEPTH_AT_CLICK}, status_code=422)
+    return await send_navigation_goal(
+        robot_id,
+        camera_goal(point, state.registry.robots[robot_id].pose),
+        explore_if_unknown=body.get("explore_if_unknown") is True,
+    )
+
+
+def camera_goal(point: dict[str, float], pose: dict[str, Any]) -> dict[str, float]:
+    """The goal at a projected ground point, facing it from the robot's pose."""
+    try:
+        here_x, here_y = float(pose["x"]), float(pose["y"])
+        yaw = math.atan2(point["y"] - here_y, point["x"] - here_x)
+    except (KeyError, TypeError, ValueError):
+        yaw = 0.0
+    if not math.isfinite(yaw):
+        yaw = 0.0
+    return {"x": point["x"], "y": point["y"], "yaw": yaw}
 
 
 async def post_robot_cancel(robot_id: str) -> Any:
