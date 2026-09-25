@@ -341,13 +341,14 @@
      for (const auto &factor_ : *other_robots_graph_and_estimates_[id].first)
      {
        auto factor =
-@@ -746,12 +860,20 @@
+@@ -746,12 +860,21 @@
        epochs_->accept(*msg, participants) == false) return;
    if (!msg->success || msg->estimates.empty() || odometry_pose_estimates_->size() == 0 ||
        msg->mission_id != mission_id_) return;
 +  // At one clock, the election's priority decides (lowest origin, then
 +  // lowest optimizer id): an old and a new owner can share a clock around a
-+  // handover, and the new owner must win in either delivery order.
++  // handover, and the new owner must win in either delivery order. SwarmDeck
++  // applies the same rule to every consumer (autonomy/solution_rank.py).
    if (msg->solution_clock < applied_solution_clock_ ||
        (msg->solution_clock == applied_solution_clock_ &&
 -       msg->optimizer_robot_id <= applied_optimizer_id_)) return;
@@ -363,7 +364,7 @@
    if (odometry_pose_estimates_->size() > 0 && msg->estimates.size() > 0)
    {
      solution_participants_ = std::set<unsigned int>(participants.begin(), participants.end());
-@@ -993,6 +1115,13 @@
+@@ -993,6 +1116,13 @@
  
  void DecentralizedPGO::start_optimization()
  {
@@ -377,7 +378,7 @@
    // Bind the asynchronous result to the precise input map epochs.
    optimization_generation_ = epoch_generation_;
    optimization_epochs_ = epochs_->epochs();
-@@ -1082,6 +1211,12 @@
+@@ -1082,6 +1212,12 @@
        optimizer_state_ = OptimizerState::IDLE;
        return;
      }
@@ -390,7 +391,7 @@
      optimization_count_++;
      if (optimization_succeeded_) {
        unchanged_graph_.remember(optimization_inputs_.first,
-@@ -1120,12 +1255,18 @@
+@@ -1120,12 +1256,18 @@
      if (optimizer_state_ ==
          OptimizerState::POSEGRAPH_COLLECTION)
      {

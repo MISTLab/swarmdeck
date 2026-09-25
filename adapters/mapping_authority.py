@@ -14,6 +14,7 @@ import numpy as np
 
 from autonomy.contracts import KeyframeId, validate_se3
 from autonomy.map_epochs import robot_run_id
+from autonomy.solution_rank import authority_solution_rank
 
 _INDEXED_FIELDS = frozenset(
     {
@@ -139,19 +140,14 @@ def _snapshot_order(authority):
 
 
 def authority_order(authority):
-    """Return comparable causal fields without ordering mission UUIDs."""
+    """Return comparable causal fields without ordering mission UUIDs.
+
+    The solution is ranked with the shared C-SLAM rule
+    (``autonomy.solution_rank``): the clock, then at an equal clock the
+    election's priority from ``solution_origin`` and the optimizer id.
+    """
     mission = KeyframeId(authority["robot_id"], authority["mission_id"], 0).session_id
-    raw = authority.get("solution_order")
-    if raw is None:
-        solution = None
-    else:
-        if (
-            not isinstance(raw, (list, tuple))
-            or len(raw) != 2
-            or any(type(value) is not int for value in raw)
-        ):
-            raise ValueError("Invalid solution order")
-        solution = tuple(raw)
+    solution = authority_solution_rank(authority)
     return mission, solution, _snapshot_order(authority)
 
 

@@ -191,9 +191,16 @@ Consequences and hardware impact:
   `PoseGraph`, a message change that every peer image must share). So at
   most one overlapping result can escape per handover, and it orders
   strictly before the owner's. At an
-  equal solution clock, peers and the bridge prefer the optimizer with the
-  election's priority (lowest origin id, then lowest optimizer id), so the
-  new owner wins in either delivery order.
+  equal solution clock, every consumer prefers the optimizer with the
+  election's priority. This covers the Swarm-SLAM peers, the bridge
+  (`autonomy/cslam.py`), and the adapters' `MappingAuthority` and peer
+  coordination (`accepts_authority_update`). The rule is lowest origin id,
+  then lowest optimizer id, from `autonomy/solution_rank.py`. So the new
+  owner wins in either delivery order. Equal clocks still happen when the
+  new owner never asks the old owner, because it lacks the older closure
+  that links them. A strictly older clock is always refused. The authority
+  carries `solution_origin` for this rule; an authority without it (an
+  older producer) ranks with origin = optimizer.
 - Liveness trade-off, to be monitored: a claimed robot does not optimize
   until two start periods (20 s) after the owner's latest request or
   result. Every new request or result renews the claim. So 20 s is the

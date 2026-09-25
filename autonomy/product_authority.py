@@ -427,6 +427,10 @@ def build_authority(
         "planning_frame": planning_frame,
         "T_component_planning": T_component_local.tolist(),
     }
+    # Origin robot of the solution: with solution_order it ranks authorities
+    # (autonomy.solution_rank); absent before the first accepted solution.
+    if frame.solution_origin is not None:
+        authority["solution_origin"] = int(frame.solution_origin)
     if peer_slam is not None:
         authority["peer_slam"] = dict(peer_slam)
     if frame.T_component_home is not None:

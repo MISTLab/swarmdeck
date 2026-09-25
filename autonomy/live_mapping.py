@@ -88,6 +88,12 @@ def validate_live_mapping(value, robot_id):
                 raise ValueError(f"invalid {field}")
             result[field] = number
     result["solution_order"] = solution_order(value["solution_order"])
+    # Ranks the solution with solution_order (autonomy.solution_rank); only
+    # the authority readers order by it, so it is validated, not copied.
+    if "solution_origin" in value:
+        origin = value["solution_origin"]
+        if type(origin) is not int or not 0 <= origin < 2**53:
+            raise ValueError("invalid solution_origin")
     result["T_component_navigation"] = validate_se3(value["T_component_navigation"])
     home = value.get("home")
     if home is not None:

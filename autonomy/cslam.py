@@ -32,6 +32,7 @@ from .contracts import (
 )
 from .mapping import CorrectionAwareMapper
 from .map_epochs import robot_run_id
+from .solution_rank import solution_rank
 
 # Revisions whose frame state is remembered for the product-gated authority.
 # About one revision per second while driving, so this covers over an hour of
@@ -56,18 +57,9 @@ class FrameState:
     correction_revision: int
     solution_order: tuple[int, int]
     T_component_home: Matrix4 | None
-
-
-def solution_rank(clock: int, optimizer: int, origin: int) -> tuple[int, int, int]:
-    """Order of optimizer results: the solution clock, then the C-SLAM
-    election's priority (lowest origin id, then lowest optimizer id).
-
-    Around an optimizer handover the old and the new owner of a robot can
-    publish at the same clock; the owner with priority must win in either
-    delivery order, or a robot can stay on the old owner's solution.
-    """
-
-    return (int(clock), -int(origin), -int(optimizer))
+    # Origin (anchor) robot index of the solution, for autonomy.solution_rank;
+    # None before any accepted solution.
+    solution_origin: int | None = None
 
 
 def pose_matrix(pose):
@@ -286,6 +278,8 @@ class CslamMapper:
         self.poses, self.local_poses, self.capture_digests = {}, {}, {}
         self.T_component_local = np.eye(4)
         self.solution_order = (0, -1)
+        # Origin robot index of the adopted solution; None before one.
+        self.solution_origin: int | None = None
         # Newest solver clock accepted, whether or not it was adopted.
         self.solver_order = (0, -1)
         # solution_rank of solver_order; None before any accepted result.
@@ -330,6 +324,7 @@ class CslamMapper:
             self.epoch += 1
             self.frame_history.clear()
             self.solution_order = (0, -1)
+            self.solution_origin = None
             self.solver_order = (0, -1)
             self.solver_rank = None
             self.last_adoption_at = None
@@ -559,6 +554,7 @@ class CslamMapper:
             return False
         self.deferred_solution = None
         self.solution_order = order
+        self.solution_origin = origin
         if anchor != self.anchor:
             self.epoch += 1
         self.anchor, self.poses = anchor, poses
@@ -591,6 +587,7 @@ class CslamMapper:
             self.correction_revision,
             (int(self.solution_order[0]), int(self.solution_order[1])),
             None if home is None else validate_se3(home, "T_component_home"),
+            self.solution_origin,
         )
         while len(self.frame_history) > max(1, int(self.frame_history_limit)):
             self.frame_history.pop(next(iter(self.frame_history)))

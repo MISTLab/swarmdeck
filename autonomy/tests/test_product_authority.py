@@ -565,6 +565,7 @@ def test_authority_carries_the_frame_the_product_was_built_under(tmp_path):
     # correction, the initial solution order and home at the origin.
     assert before["mapping_graph_revision"] == 2
     assert before["solution_order"] == [0, -1]
+    assert "solution_origin" not in before
     assert before["correction_revision"] == 0
     np.testing.assert_allclose(before["T_component_planning"], np.eye(4))
     np.testing.assert_allclose(before["T_component_navigation"], local_navigation)
@@ -580,6 +581,8 @@ def test_authority_carries_the_frame_the_product_was_built_under(tmp_path):
     # advanced to revision 5.
     assert after["mapping_graph_revision"] == 4
     assert after["solution_order"] == [9, 0]
+    # The origin ranks equal-clock solutions (autonomy.solution_rank).
+    assert after["solution_origin"] == 0
     assert after["correction_revision"] == 1
     np.testing.assert_allclose(after["T_component_planning"], translated(5.0))
     np.testing.assert_allclose(

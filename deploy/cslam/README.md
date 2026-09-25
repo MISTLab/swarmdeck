@@ -84,12 +84,21 @@
     (`autonomy/cslam.py`, `solver_rank`) then adopt the owner's result. At most
     one result escapes per handover, because a robot shares at most one result
     per round.
-  - At an equal solution clock, the peers and the bridge prefer the result
-    with the election's priority: lowest origin id, then lowest optimizer id
-    (`solution_rank` in `autonomy/cslam.py`, `applied_origin_id_` in the
-    peer). Upstream preferred the higher optimizer id, which is the old owner
-    at a handover. A result that the old and the new owner publish at the same
-    clock therefore resolves to the new owner in either delivery order.
+  - Ordering rule, shared by every consumer: a larger solution clock is
+    newer; at an equal clock the result with the election's priority is
+    newer (lowest origin id, then lowest optimizer id). It is defined once in
+    `autonomy/solution_rank.py` and used by the bridge (`autonomy/cslam.py`)
+    and the adapters' authority readers (`MappingAuthority`, peer
+    coordination, via `accepts_authority_update`). The peer applies the
+    same rule in `optimized_estimates_callback` (`applied_origin_id_`).
+    Upstream preferred the higher optimizer id, which is the old owner at a
+    handover. Equal clocks still arise under correlation when the new owner
+    never asks the old owner, because it lacks the older closure that links
+    them. The same-clock results of the old and the new owner then resolve
+    to the new owner, in either delivery order, everywhere.
+  - Authorities carry `solution_origin` (the origin robot index) next to
+    `solution_order`, which stays `[clock, optimizer]`. A producer without
+    the field ranks with origin = optimizer.
   - Solution clocks, map epochs, the anchor prior and the attitude prior are
     unchanged. When a link appears, the new owner's first solution orders
     after the previous owner's, and the bridge adopts it as a merge (new
