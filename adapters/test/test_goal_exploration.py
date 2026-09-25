@@ -288,6 +288,35 @@ def test_correction_before_probe_resolves_requested_goal_and_reuses_route(monkey
     assert planner.global_display_plan() is plan
 
 
+@pytest.mark.parametrize("status", ["complete", "locally_exhausted", "blocked"])
+def test_exhaustion_tick_cannot_fail_a_probe_claimed_during_end(monkeypatch, status):
+    explorer, planner, bridge, client, _, done = real_planner_rig(monkeypatch)
+    explorer.exploration.active = False
+    explorer.exploration.status = status
+    end = explorer._end
+
+    def probe_claims_before_tick_ends_run(run):
+        # tick already read the exhausted status. Let the probe finish its
+        # handoff before tick attempts to end the same exploration run.
+        monkeypatch.setattr(explorer, "_end", end)
+        probe = threading.Thread(
+            target=explorer._probe_route, args=(run, explorer.requested_goal)
+        )
+        probe.start()
+        probe.join(2.0)
+        assert not probe.is_alive()
+        assert done.wait(2.0)
+        return end(run)
+
+    monkeypatch.setattr(explorer, "_end", probe_claims_before_tick_ends_run)
+    explorer.tick()
+    assert bridge.nav_status == "active"
+    assert planner.global_display_plan() is not None
+    assert planner._nav_failure_reason is None
+    assert client.call_async.call_count == 1
+    bridge.follow_path.assert_called_once()
+
+
 def test_ready_probe_hands_off_without_waiting_for_another_tick(monkeypatch):
     explorer, _, bridge, client, _, done = real_planner_rig(monkeypatch)
     explorer._next_probe = 0.0

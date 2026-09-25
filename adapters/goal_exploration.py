@@ -104,8 +104,8 @@ class GoalExploration:
         if not self.exploration.active:
             status = getattr(self.exploration, "status", "stopped")
             why = getattr(self.exploration, "reason", None)
-            self._end(run)
-            if status in ("complete", "locally_exhausted", "blocked"):
+            ended = self._end(run)
+            if ended and status in ("complete", "locally_exhausted", "blocked"):
                 detail = f": {why}" if why else ""
                 self.planner._fail_if_current(
                     "no known route to the goal, and exploring toward it "
@@ -141,14 +141,15 @@ class GoalExploration:
             target=self.planner.execute_claimed, args=(claim,), daemon=True
         ).start()
 
-    def _end(self, run):
+    def _end(self, run) -> bool:
         with self._lock:
             if self._run != run or not self.active:
-                return
+                return False
             self.active = False
             self.goal = None
             self.requested_goal = None
         self._send_target(None)
+        return True
 
     def _send_target(self, goal):
         request = self.service_type.Request()
