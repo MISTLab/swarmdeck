@@ -1,0 +1,389 @@
+#!/usr/bin/env python3
+"""Fly the simulated drone through a scripted check and report as JSON.
+
+Runs in the `drone` container of a `sim-up --scenario drone_subt` stack (the
+drone alone in the SubT hangar, facing the tunnel):
+
+    docker exec swarmdeck-drone-1 bash -lc 'source /opt/ros/jazzy/setup.bash \
+      && source /opt/ego/install/setup.bash \
+      && python3 /app/swarmdeck_ros/src/swarmdeck_sim/nodes/drone_flight_check.py \
+         --robot robot_0 --speeds 3 5'
+
+Phases: record the EGO planner's subscriptions (it must read the drone's
+odometry and its odom-frame cloud); arm and take off to 1.2 m; hover 5 s; for
+each speed, a straight PositionCommand line through the gate into the tunnel
+(the setpoint bridge in `ego` mode, with its configured lead) and back; into
+the hangar wall at 1 m/s (a crash must be reported); land and disarm. Sensor
+rates are counted per simulated second. Coordinates are the drone's odometry
+frame, which starts at its spawn pose (world x = -14.5, y = 0, facing +x); the
+hangar wall is at world y = +5.5.
+
+The wall counts as hit when ARGoS reports a contact or when ground truth shows
+the drone stalled at the wall with its setpoint beyond it: ARGoS's contact
+flag reports penetration only, and Jolt holds a drone resting against a wall
+at zero separation, so the flag alone misses most resting contacts.
+
+Exit status 0 when every check passes, 2 otherwise. Tracking error is
+reported, not gated.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+import time
+
+import numpy as np
+
+TAKEOFF_HEIGHT_M = 1.2
+HOVER_DRIFT_MAX_M = 0.2
+HOVER_Z_STD_MAX_M = 0.05
+WALL_WORLD_Y = 5.5
+WALL_PENETRATION_MAX_M = 0.05
+# The drone's centre stops about 0.25 m short of the wall face (ARGoS's
+# jolt_drone_mesh_subt: max y 5.24); its reach bound is 4.5, as there.
+WALL_REACH_WORLD_Y = 4.5
+WALL_SPEED_MPS = 1.0
+WALL_TARGET_OFFSET_M = 7.0  # odom +y: world y = 7, beyond the wall
+# A stall: ground-truth |dy/dt| below this for this long, at or past the reach.
+STALL_SPEED_MAX_MPS = 0.05
+STALL_HOLD_S = 1.0
+LANDED_HEIGHT_MAX_M = 0.05
+# Nominal rates: every exchange (10 Hz) for odometry, IMU and lidar, 5 Hz for
+# the camera; 90 % of it is healthy.
+SENSOR_RATE_MIN_HZ = {"odom": 9.0, "imu": 9.0, "lidar": 9.0, "camera": 4.5}
+LINE_START = (2.0, 0.0)  # odom: world x = -12.5, in front of the gate
+LINE_LENGTH_M = 24.0  # to world x = 11.5, inside the first tunnel tile
+EGO_NODE = "ego_planner"
+EGO_NAMESPACE_TEMPLATE = "/{robot}/ego"  # deploy/drone/drone.launch.py
+EGO_INPUT_TEMPLATES = ("/{robot}/scan/points_odom", "/{robot}/odom")
+
+
+def line_command(start, speed, length, t):
+    """(x, y, vx, vy, done): a constant-speed line along +x, then a stop."""
+    travelled = speed * t
+    if travelled >= length:
+        return start[0] + length, start[1], 0.0, 0.0, True
+    return start[0] + travelled, start[1], speed, 0.0, False
+
+
+def tracking_summary(errors):
+    if not errors:
+        nan = float("nan")
+        return {"mean_m": nan, "p95_m": nan, "max_m": nan, "samples": 0}
+    values = np.asarray(errors, dtype=float)
+    return {
+        "mean_m": float(values.mean()),
+        "p95_m": float(np.percentile(values, 95)),
+        "max_m": float(values.max()),
+        "samples": int(values.size),
+    }
+
+
+def rate_hz(count, span_s):
+    return count / span_s if span_s > 0.0 else 0.0
+
+
+def stalled_at_wall(track):
+    """Whether ground truth `track`, (simulated stamp, world y) pairs taken
+    while the setpoint moves toward and then beyond the wall, holds at or past
+    the reach with |dy/dt| below STALL_SPEED_MAX_MPS for STALL_HOLD_S."""
+    held_since = None
+    for (t0, y0), (t1, y1) in zip(track, track[1:]):
+        if t1 <= t0:
+            continue
+        if y1 >= WALL_REACH_WORLD_Y and abs(y1 - y0) / (t1 - t0) < STALL_SPEED_MAX_MPS:
+            if held_since is None:
+                held_since = t0
+            if t1 - held_since >= STALL_HOLD_S - 1e-9:
+                return True
+        else:
+            held_since = None
+    return False
+
+
+def missing_ego_inputs(robot, subscriptions):
+    """The EGO inputs absent from `subscriptions` (None: the node was not
+    found, so all of them)."""
+    wanted = [template.format(robot=robot) for template in EGO_INPUT_TEMPLATES]
+    return [topic for topic in wanted if topic not in (subscriptions or [])]
+
+
+def check_failures(report):
+    failures = []
+    missing = report["ego_inputs"]["missing"]
+    if missing:
+        failures.append(f"EGO planner does not subscribe {', '.join(missing)}")
+    if not report["takeoff_reached"]:
+        failures.append("take-off height not reached")
+    hover = report["hover"]
+    if not hover["drift_m"] <= HOVER_DRIFT_MAX_M:
+        failures.append(f"hover drifted {hover['drift_m']:.2f} m")
+    if not hover["z_std_m"] <= HOVER_Z_STD_MAX_M:
+        failures.append(f"hover height varied by {hover['z_std_m']:.3f} m")
+    for speed, line in report["speeds"].items():
+        if not line["ego_engaged"]:
+            failures.append(f"the bridge never flew the {speed} m/s line in ego mode")
+    wall = report["wall"]
+    if not wall["collided"]:
+        failures.append("no collision (contact or stall) at the hangar wall")
+    if not wall["max_world_y"] <= WALL_WORLD_Y + WALL_PENETRATION_MAX_M:
+        failures.append(f"passed the wall to y = {wall['max_world_y']:.2f}")
+    if not wall["max_world_y"] >= WALL_REACH_WORLD_Y:
+        failures.append(f"stopped short of the wall at y = {wall['max_world_y']:.2f}")
+    landed = report["landed"]
+    if not (landed["disarmed"] and landed["height_m"] <= LANDED_HEIGHT_MAX_M):
+        failures.append("did not land and disarm")
+    for sensor, minimum in SENSOR_RATE_MIN_HZ.items():
+        rate = report["rates_hz"][sensor]
+        if not rate >= minimum:
+            failures.append(f"{sensor} at {rate:.1f} Hz < {minimum}")
+    return failures
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--robot", default="robot_0")
+    ap.add_argument("--speeds", type=float, nargs="+", default=[3.0, 5.0])
+    args = ap.parse_args(argv)
+
+    import rclpy
+    from geometry_msgs.msg import PoseStamped
+    from nav_msgs.msg import Odometry
+    from quadrotor_msgs.msg import PositionCommand
+    from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
+    from rosgraph_msgs.msg import Clock
+    from sensor_msgs.msg import Image, Imu, PointCloud2
+    from std_msgs.msg import Bool, String
+
+    rclpy.init()
+    node = rclpy.create_node("drone_flight_check")
+    r = args.robot
+    latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+    pub_source = node.create_publisher(String, f"/{r}/flight/setpoint_source", latched)
+    pub_setpoint = node.create_publisher(
+        PoseStamped, f"/{r}/flight/adapter_setpoint", 10
+    )
+    pub_arm = node.create_publisher(Bool, f"/{r}/flight/arm", 10)
+    pub_command = node.create_publisher(
+        PositionCommand, f"/{r}/flight/position_cmd", 10
+    )
+    state = {
+        "odom": None,
+        "truth": None,
+        "truth_stamp": None,
+        "collided": False,
+        "armed": False,
+        "status": None,
+        "sim": 0.0,
+        "counts": {"odom": 0, "imu": 0, "lidar": 0, "camera": 0},
+    }
+
+    def on_odom(msg):
+        p = msg.pose.pose.position
+        state["odom"] = (p.x, p.y, p.z, msg.twist.twist.linear.z)
+        state["counts"]["odom"] += 1
+
+    def on_truth(msg):
+        p = msg.pose.pose.position
+        state["truth"] = (p.x, p.y, p.z)
+        state["truth_stamp"] = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+
+    def counter(name):
+        def count(_msg):
+            state["counts"][name] += 1
+
+        return count
+
+    node.create_subscription(Odometry, f"/{r}/odom", on_odom, 10)
+    node.create_subscription(Odometry, f"/{r}/ground_truth", on_truth, 10)
+    node.create_subscription(
+        Bool,
+        f"/{r}/flight/collision",
+        lambda m: state.__setitem__("collided", state["collided"] or m.data),
+        10,
+    )
+    node.create_subscription(
+        Bool, f"/{r}/flight/armed", lambda m: state.__setitem__("armed", m.data), 10
+    )
+    node.create_subscription(
+        String,
+        f"/{r}/flight/setpoint_status",
+        lambda m: state.__setitem__("status", m.data),
+        latched,
+    )
+    node.create_subscription(Imu, f"/{r}/imu", counter("imu"), 10)
+    node.create_subscription(PointCloud2, f"/{r}/scan/points", counter("lidar"), 10)
+    node.create_subscription(
+        Image, f"/{r}/camera/image", counter("camera"), qos_profile_sensor_data
+    )
+    node.create_subscription(
+        Clock,
+        "/clock",
+        lambda m: state.__setitem__("sim", m.clock.sec + m.clock.nanosec * 1e-9),
+        10,
+    )
+
+    def spin_for(seconds, until=None):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            rclpy.spin_once(node, timeout_sec=0.01)
+            if until is not None and until():
+                return True
+        return False
+
+    def setpoint(x, y, z):
+        msg = PoseStamped()
+        msg.header.frame_id = f"{r}/odom"
+        msg.pose.position.x, msg.pose.position.y, msg.pose.position.z = x, y, z
+        msg.pose.orientation.w = 1.0
+        pub_setpoint.publish(msg)
+
+    def hold(x, y, z, seconds):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            setpoint(x, y, z)
+            spin_for(0.05)
+
+    def ego_subscriptions():
+        """The EGO planner's subscribed topics (`ros2 node info`), or None."""
+        namespace = EGO_NAMESPACE_TEMPLATE.format(robot=r)
+        if not spin_for(
+            10.0,
+            until=lambda: (EGO_NODE, namespace) in node.get_node_names_and_namespaces(),
+        ):
+            return None
+        return sorted(
+            topic
+            for topic, _types in node.get_subscriber_names_and_types_by_node(
+                EGO_NODE, namespace
+            )
+        )
+
+    spin_for(20.0, until=lambda: state["odom"] is not None and state["truth"])
+    if state["odom"] is None or state["truth"] is None:
+        print(json.dumps({"error": f"no odometry or ground truth for {r}"}))
+        return 2
+    subscriptions = ego_subscriptions()
+    report = {
+        "robot": r,
+        "ego_inputs": {
+            "subscriptions": subscriptions,
+            "missing": missing_ego_inputs(r, subscriptions),
+        },
+        "speeds": {},
+    }
+    x0, y0, z0, _ = state["odom"]
+    cruise_z = z0 + TAKEOFF_HEIGHT_M
+    sim_start = state["sim"]
+    for name in state["counts"]:
+        state["counts"][name] = 0
+    pub_source.publish(String(data="adapter"))
+    setpoint(x0, y0, cruise_z)
+    pub_arm.publish(Bool(data=True))
+    reached = False
+    end = time.monotonic() + 15.0
+    while time.monotonic() < end and not reached:
+        setpoint(x0, y0, cruise_z)
+        spin_for(0.05)
+        reached = abs(state["odom"][2] - cruise_z) < 0.1
+    report["takeoff_reached"] = reached
+
+    samples = []
+    end = time.monotonic() + 5.0
+    while time.monotonic() < end:
+        setpoint(x0, y0, cruise_z)
+        spin_for(0.05)
+        samples.append(state["odom"][:3])
+    xy = np.asarray([s[:2] for s in samples])
+    report["hover"] = {
+        "drift_m": float(np.max(np.hypot(xy[:, 0] - x0, xy[:, 1] - y0))),
+        "z_std_m": float(np.std([s[2] for s in samples])),
+    }
+
+    trajectory = 0
+    for speed in args.speeds:
+        hold(*LINE_START, cruise_z, 6.0)
+        trajectory += 1
+        pub_source.publish(String(data="ego"))
+        # The bridge gates ego on trajectories newer than any seen before the
+        # switch, so a command that overtook the switch would void the line.
+        spin_for(5.0, until=lambda: state["status"] == "waiting")
+        engaged = False
+        start = time.monotonic()
+        errors = []
+        done = False
+        while not done:
+            t = time.monotonic() - start
+            x, y, vx, vy, done = line_command(LINE_START, speed, LINE_LENGTH_M, t)
+            command = PositionCommand()
+            command.header.stamp = node.get_clock().now().to_msg()
+            command.position.x, command.position.y, command.position.z = x, y, cruise_z
+            command.velocity.x, command.velocity.y = vx, vy
+            command.trajectory_id = trajectory
+            pub_command.publish(command)
+            spin_for(0.01)
+            engaged = engaged or state["status"] == "ego"
+            if t > 1.0 and not done:
+                ox, oy = state["odom"][:2]
+                errors.append(math.hypot(ox - x, oy - y))
+        report["speeds"][str(speed)] = dict(
+            tracking_summary(errors), ego_engaged=engaged
+        )
+        end_x = LINE_START[0] + LINE_LENGTH_M
+        setpoint(end_x, LINE_START[1], cruise_z)
+        pub_source.publish(String(data="adapter"))
+        hold(end_x, LINE_START[1], cruise_z, 3.0)
+        hold(*LINE_START, cruise_z, 12.0)
+
+    hold(x0, y0, cruise_z, 8.0)
+    state["collided"] = False
+    max_y = -math.inf
+    track = []
+    start = time.monotonic()
+    while time.monotonic() - start < 15.0:
+        offset = min(WALL_TARGET_OFFSET_M, WALL_SPEED_MPS * (time.monotonic() - start))
+        setpoint(x0, y0 + offset, cruise_z)
+        spin_for(0.05)
+        max_y = max(max_y, state["truth"][1])
+        if not track or state["truth_stamp"] > track[-1][0]:
+            track.append((state["truth_stamp"], state["truth"][1]))
+    contact = state["collided"]
+    stalled = stalled_at_wall(track)
+    report["wall"] = {
+        "collided": contact or stalled,
+        "contact": contact,
+        "stalled": stalled,
+        "max_world_y": max_y,
+    }
+    hold(x0, y0, cruise_z, 10.0)
+
+    z = cruise_z
+    while z > z0 - 0.3:
+        z -= 0.3 * 0.05
+        setpoint(x0, y0, z)
+        spin_for(0.05)
+    hold(x0, y0, z0 - 0.3, 2.0)
+    pub_arm.publish(Bool(data=False))
+    spin_for(3.0)
+    report["landed"] = {
+        "disarmed": not state["armed"],
+        "height_m": float(state["odom"][2] - z0),
+    }
+    span = state["sim"] - sim_start
+    report["rates_hz"] = {
+        name: rate_hz(count, span) for name, count in state["counts"].items()
+    }
+    report["sim_span_s"] = span
+    failures = check_failures(report)
+    report["failures"] = failures
+    print(json.dumps(report, indent=2))
+    node.destroy_node()
+    rclpy.try_shutdown()
+    return 2 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

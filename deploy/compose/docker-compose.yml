@@ -432,7 +432,9 @@ services:
       FASTRTPS_DEFAULT_PROFILES_FILE: /app/deploy/dds/fastdds_large_data.xml
       SWARMDECK_CONFIG: "${SWARMDECK_CONFIG:-/app/configs/4robot.yaml}"
       SWARMDECK_ROBOT_COUNT: "${SWARMDECK_ROBOT_COUNT:-}"
-      # Lead of the setpoint along EGO's commanded velocity (Task 8 measures it).
+      # Lead of the setpoint along EGO's commanded velocity. 0.0 is a
+      # placeholder, to be set from the Step-6 measurement (drone-scout plan,
+      # Task 8) of the scripted flight check in docs/operations/drone-scout.md.
       SWARMDECK_DRONE_LEAD_S: "${SWARMDECK_DRONE_LEAD_S:-0.0}"
       # Empty: the drone profile's cruise speed.
       SWARMDECK_DRONE_SPEED_MPS: "${SWARMDECK_DRONE_SPEED_MPS:-}"

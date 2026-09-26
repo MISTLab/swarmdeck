@@ -1,0 +1,35 @@
+# SwarmDeck session config: the drone alone in the DARPA SubT Finals hangar,
+# for the scripted flight check (swarmdeck_sim/nodes/drone_flight_check.py).
+# It starts where robot_0 of 4robot_subt_finals.yaml stands, centred on the
+# gate at y = 0 and facing the tunnel (+x).
+name: 1drone_subt
+seed: 20260801
+world: subt_finals
+
+fleet:
+  robot_count: 1
+  robot_prefix: robot_
+  robot_type: drone
+  # The drone has no wheels for Fast-LIVO2's wheel channel.
+  odometry: drift
+  floodlight: true
+  lidar:
+    profile: os1_32
+
+map:
+  start_poses:
+    robot_0: {x: -14.5, y: 0.0, z: 0.05, yaw: 0.0}
+
+alerts:
+  unattended_threshold_s: 45
+  nav_failure: true
+  adapter_disconnect: true
+
+video:
+  width: 640
+  height: 480
+  fps: 15
+
+recording:
+  enabled: false
+  output_dir: sessions
