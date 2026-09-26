@@ -1301,7 +1301,10 @@ def _sim_tilt_override(fleet_cfg, platform, key):
     if value is None:
         return None
     if not isinstance(value, dict):
-        return _checked_tilt_limit(value, f"fleet.{key}")
+        limit = _checked_tilt_limit(value, f"fleet.{key}")
+        # A fleet-wide number is meant for the ground robots. A drone tilts
+        # to accelerate; only an entry naming it turns its guard on.
+        return None if is_aerial(platform) else limit
     unknown = sorted(str(key) for key in value if key not in ROBOT_PROFILES)
     if unknown:
         raise ValueError(

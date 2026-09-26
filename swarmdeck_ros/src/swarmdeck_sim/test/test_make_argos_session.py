@@ -983,6 +983,9 @@ def test_drone_entity_starts_disarmed_with_the_profile_limits(tmp_path):
     assert float(flight.get("max_tilt")) == spec.sim_max_tilt_rad
 
 
-def test_a_drone_on_the_wheel_fusing_estimator_is_refused(tmp_path):
+@pytest.mark.parametrize(
+    "odometry", ["fast_livo2", "ekf", "native", "superodometry", "icp"]
+)
+def test_a_drone_on_any_estimator_but_drift_is_refused(tmp_path, odometry):
     with pytest.raises(ValueError, match="drift"):
-        mas.generate_argos_xml(drone_config(tmp_path, odometry="fast_livo2"))
+        mas.generate_argos_xml(drone_config(tmp_path, odometry=odometry))

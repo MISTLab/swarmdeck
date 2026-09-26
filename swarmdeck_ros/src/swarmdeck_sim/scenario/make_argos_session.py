@@ -468,11 +468,13 @@ def generate_argos_xml(
 
     for rid, profile, odom_s in zip(robot_ids, types, odom_specs):
         spec = robot_spec(profile)
-        if spec.flight is not None and odom_s.medium == "uf":
+        if spec.flight is not None and odom_s.name != "drift":
+            # The drone has no wheels for fast_livo2, ekf or native, and the
+            # drone scout design runs it on the simulator's drift odometry only.
             raise ValueError(
-                f"{rid} is a {profile}: it has no wheel encoders for "
-                f"{odom_s.name}'s wheel channel. Set fleet.odometry_types.{rid}: "
-                "drift in the session config."
+                f"{rid} is a {profile}, which flies on drift odometry only, not "
+                f"{odom_s.name}. Set fleet.odometry_types.{rid}: drift in the "
+                "session config."
             )
         robot_lidar = robot_lidar_spec(fleet_cfg, spec)
         if robot_lidar.rings < MIN_LIDAR_RINGS or not math.isclose(

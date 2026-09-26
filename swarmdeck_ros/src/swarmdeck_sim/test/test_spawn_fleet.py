@@ -125,6 +125,12 @@ def test_unknown_profile_and_keys_are_refused():
         lidar_spec({"lidar": {"hsamples": 1800}})
 
 
+def test_a_platform_owned_lidar_is_refused_as_the_fleet_lidar():
+    """drone_45 cannot clear a ground robot's deck at +/-45 degrees."""
+    with pytest.raises(ValueError, match="drone_45"):
+        lidar_spec({"lidar": {"profile": "drone_45"}})
+
+
 @pytest.mark.parametrize("name", sorted(LIDAR_PROFILES))
 def test_every_profile_renders(name):
     sdf = render("robot_0", "0.2 0.7 0.9", LIDAR_PROFILES[name])

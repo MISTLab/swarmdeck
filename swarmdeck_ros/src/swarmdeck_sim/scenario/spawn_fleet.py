@@ -472,6 +472,13 @@ GROUND_PROFILES: dict[str, RobotSpec] = {
     name: spec for name, spec in ROBOT_PROFILES.items() if spec.flight is None
 }
 
+# Lidar profiles a platform carries as its own (RobotSpec.lidar_profile). They
+# are not fleet lidars: drone_45's +/-45 degree sweep would land on a ground
+# robot's own deck.
+PLATFORM_LIDAR_PROFILES = frozenset(
+    spec.lidar_profile for spec in ROBOT_PROFILES.values() if spec.lidar_profile
+)
+
 DEFAULT_ROBOT_PROFILE = "scout_mini"
 
 # The three sections a chassis fragment is split into, in file order.
@@ -590,6 +597,11 @@ def lidar_spec(
     if name not in LIDAR_PROFILES:
         raise ValueError(
             f"unknown lidar profile {name!r}; available: {sorted(LIDAR_PROFILES)}"
+        )
+    if name in PLATFORM_LIDAR_PROFILES:
+        raise ValueError(
+            f"lidar profile {name!r} belongs to a platform and cannot be the "
+            "fleet lidar"
         )
     spec = LIDAR_PROFILES[name]
 
