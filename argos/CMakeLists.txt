@@ -60,3 +60,10 @@ target_link_libraries(swarmdeck_argos
   argos3plugin_${ARGOS_BUILD_FOR}_genericrobot
   argos3plugin_${ARGOS_BUILD_FOR}_drone
   argos3plugin_${ARGOS_BUILD_FOR}_photorealism)
+
+include(CTest)
+if(BUILD_TESTING)
+  add_executable(test_ground_truth_twist tests/test_ground_truth_twist.cpp)
+  target_link_libraries(test_ground_truth_twist argos3core_${ARGOS_BUILD_FOR})
+  add_test(NAME ground_truth_twist COMMAND test_ground_truth_twist)
+endif()

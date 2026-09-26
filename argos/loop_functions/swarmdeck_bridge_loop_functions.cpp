@@ -36,6 +36,7 @@
 #include "swarmdeck_bridge_loop_functions.h"
 #include "swarmdeck_robot_controller.h"
 #include "flight_trace.h"
+#include "ground_truth_twist.h"
 
 #include <argos3/core/simulator/simulator.h>
 #include <argos3/core/simulator/space/space.h>
@@ -356,16 +357,8 @@ void CSwarmdeckBridgeLoopFunctions::PostStep() {
          fLinVel[1] = cDelta.GetY();
          fLinVel[2] = cDelta.GetZ();
 
-         CQuaternion cDeltaQ = m_vecPrevOrientations[i].Inverse() * cQuat;
-         CVector3 cAxis;
-         CRadians cAngle;
-         cDeltaQ.ToAngleAxis(cAngle, cAxis);
-         /* ToAngleAxis returns [0, 2pi); fold the far half onto a signed
-          * rotation so a small clockwise turn does not read as a large
-          * counter-clockwise one. */
-         Real fAngle = cAngle.GetValue();
-         if(fAngle > ARGOS_PI) fAngle -= 2.0 * ARGOS_PI;
-         cAxis *= fAngle / fDt;
+         CVector3 cAxis = swarmdeck::AngularVelocityBetween(
+            m_vecPrevOrientations[i], cQuat, fDt);
          fAngVel[0] = cAxis.GetX();
          fAngVel[1] = cAxis.GetY();
          fAngVel[2] = cAxis.GetZ();
