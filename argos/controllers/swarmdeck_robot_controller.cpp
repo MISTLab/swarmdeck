@@ -3,6 +3,9 @@
  */
 
 #include "swarmdeck_robot_controller.h"
+#include "flight_trace.h"
+#include <argos3/core/simulator/simulator.h>
+#include <argos3/core/simulator/space/space.h>
 
 #include <argos3/core/utility/logging/argos_log.h>
 #include <argos3/plugins/robots/drone/control_interface/ci_drone_flight_system_actuator.h>
@@ -99,6 +102,9 @@ void CSwarmdeckRobotController::Init(TConfigurationNode& t_tree) {
 void CSwarmdeckRobotController::ControlStep() {
    if(m_pcFlight != nullptr) {
       if(m_bHaveFlightCommand) {
+         FlightTrace("controller", m_strRobotId,
+                     CSimulator::GetInstance().GetSpace().GetSimulationClock(),
+                     m_cFlightTarget.GetX());
          m_pcFlight->SetTargetPosition(m_cFlightTarget);
          m_pcFlight->SetTargetYawAngle(m_fFlightYaw);
       }

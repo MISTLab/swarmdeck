@@ -35,6 +35,7 @@
 
 #include "swarmdeck_bridge_loop_functions.h"
 #include "swarmdeck_robot_controller.h"
+#include "flight_trace.h"
 
 #include <argos3/core/simulator/simulator.h>
 #include <argos3/core/simulator/space/space.h>
@@ -614,6 +615,7 @@ void CSwarmdeckBridgeLoopFunctions::HandleCommands(UInt32) {
                WorldTargetToHome(CVector3(fFlightTarget[0], fFlightTarget[1], fFlightTarget[2]),
                                  fFlightTarget[3], sOrigin.Position, sOrigin.Orientation,
                                  *m_vecFlightSystems[r], cHomeTarget, fHomeYaw);
+               FlightTrace("exchange", strId, unCmdTick, cHomeTarget.GetX());
                m_vecControllers[r]->SetFlightCommand(cHomeTarget, fHomeYaw, unArmed != 0);
             }
             break;

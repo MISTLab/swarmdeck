@@ -216,6 +216,7 @@ services:
       # container a real device; measured at 0.93x real time on lavapipe with
       # four robots, a 17-ring lidar and 320x240 RGB-D cameras.
       SWARMDECK_SOFTWARE_RENDER: "${SWARMDECK_SOFTWARE_RENDER:-true}"
+      SWARMDECK_FLIGHT_TRACE: "${SWARMDECK_FLIGHT_TRACE:-0}"
     volumes:
       # Bistro assets (2.6 GB) live in the sibling argos3-examples checkout,
       # which is a layout scenario/worlds.py already looks for. They
@@ -251,6 +252,7 @@ services:
         condition: service_healthy
         required: false
     environment:
+      SWARMDECK_FLIGHT_TRACE: "${SWARMDECK_FLIGHT_TRACE:-0}"
       FASTRTPS_DEFAULT_PROFILES_FILE: /app/deploy/dds/fastdds_large_data.xml
       # Which sensor channels ARGoS streams to the external estimator.
       # Ultra-Fusion (lwio) never read the camera; FAST-LIVO2 needs it, and

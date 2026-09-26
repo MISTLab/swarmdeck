@@ -971,6 +971,7 @@ class RobotInterface:
         self.lidar_min_range = float(spec.get("lidar_min_range", 0.0))
         # The drone's latest target, in `<ns>/odom`, as (x, y, z, yaw) of
         # base_link, and whether its motors should run.
+        self.flight_trace = os.environ.get("SWARMDECK_FLIGHT_TRACE") == "1"
         self.flight_target: Optional[tuple] = None
         self.flight_armed = False
         self.last_truth_pose: Optional[tuple] = None
@@ -1077,6 +1078,10 @@ class RobotInterface:
     def _on_flight_target(self, msg) -> None:
         p, q = msg.pose.position, msg.pose.orientation
         self.flight_target = (p.x, p.y, p.z, yaw_of_wxyz(q.w, q.x, q.y, q.z))
+        if self.flight_trace:
+            print("FLIGHT_TRACE callback", self.id, time.monotonic_ns(),
+                  time.time_ns() - (msg.header.stamp.sec * 1_000_000_000
+                                    + msg.header.stamp.nanosec), p.x, flush=True)
 
     def _on_flight_arm(self, msg) -> None:
         self.flight_armed = bool(msg.data)
@@ -1618,6 +1623,9 @@ class ArgosBridge(Node):
                 out += struct.pack("<B", 0)
             else:
                 out += struct.pack("<B", 1)
+                if getattr(robot, "flight_trace", False):
+                    print("FLIGHT_TRACE packet", robot.id, time.monotonic_ns(),
+                          tick, flight[0], robot.flight_target[0], flush=True)
                 out += struct.pack("<4d", *flight[:4])
                 out += struct.pack("<B", 1 if flight[4] else 0)
         out += struct.pack("<B", 1 if self.world_reset_pending else 0)
