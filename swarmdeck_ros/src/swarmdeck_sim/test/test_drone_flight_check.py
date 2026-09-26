@@ -46,6 +46,21 @@ def test_arm_timeout_disarms_once_before_aborting():
         assert commands == [False]
 
 
+def test_timeout_waits_for_disarm_delivery_before_raising():
+    events = []
+    guard = check.FlightArmGuard(
+        disarm_on_timeout=lambda: events.append("disarm"),
+        wait_for_disarm=lambda: events.append("wait"),
+    )
+    guard.begin(0.0)
+    with pytest.raises(check.FlightCheckAborted):
+        guard.command(10.0)
+    assert events == ["disarm", "wait"]
+    with pytest.raises(check.FlightCheckAborted):
+        guard.command(11.0)
+    assert events == ["disarm", "wait"]
+
+
 def test_planned_disarm_remains_disarmed():
     guard = check.FlightArmGuard()
     guard.begin(0.0)

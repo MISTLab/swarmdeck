@@ -75,8 +75,9 @@ class FlightCheckAborted(RuntimeError):
 class FlightArmGuard:
     """Retry only initial acquisition; a later disarm is authoritative."""
 
-    def __init__(self, disarm_on_timeout=None):
+    def __init__(self, disarm_on_timeout=None, wait_for_disarm=None):
         self.disarm_on_timeout = disarm_on_timeout
+        self.wait_for_disarm = wait_for_disarm
         self.deadline = None
         self.acknowledged = False
         self.landing = False
@@ -109,6 +110,8 @@ class FlightArmGuard:
             # once, before aborting, rather than leaving the drone climbing.
             if self.disarm_on_timeout is not None:
                 self.disarm_on_timeout()
+                if self.wait_for_disarm is not None:
+                    self.wait_for_disarm()
             raise FlightCheckAborted(self.error)
         return True
 
@@ -202,6 +205,7 @@ def run_check(argv=None) -> int:
     args = ap.parse_args(argv)
 
     import rclpy
+    from rclpy.duration import Duration
     from geometry_msgs.msg import PoseStamped
     from nav_msgs.msg import Odometry
     from quadrotor_msgs.msg import PositionCommand
@@ -234,7 +238,8 @@ def run_check(argv=None) -> int:
     }
 
     arm_guard = FlightArmGuard(
-        disarm_on_timeout=lambda: pub_arm.publish(Bool(data=False))
+        disarm_on_timeout=lambda: pub_arm.publish(Bool(data=False)),
+        wait_for_disarm=lambda: pub_arm.wait_for_all_acked(Duration(seconds=0.2)),
     )
 
     def on_armed(msg):
