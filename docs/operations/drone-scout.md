@@ -28,6 +28,8 @@ with `docker run --rm`, `MAKEFLAGS=-j3` and one colcon worker.
 | 2026-09-25 | SwarmDeck `e6208bb`, `EGO_REV` `7d2e98a` | FastDDS probe, 60 s, perfect tracker (run 2) | rate_hz 99.98, gap_p99_s 0.0103, age_p99_s 0.00047, bspline_rate_hz 1.02, legs 6; healthy |
 | 2026-09-25 | SwarmDeck `e6208bb`, `EGO_REV` `7d2e98a` | FastDDS probe, 60 s, perfect tracker (run 3) | rate_hz 99.98, gap_p99_s 0.0103, age_p99_s 0.00042, bspline_rate_hz 1.00, legs 6; healthy |
 | 2026-09-26 | SwarmDeck `8e6eaf2`, `EGO_REV` `be1048a` | probe on the SwarmDeck interface: goals on `/robot_0/ego/goal`, 60 s, perfect tracker, FastDDS | rate_hz 100.00, gap_p99_s 0.0102, age_p99_s 0.00058, bspline_rate_hz 1.00, legs 6; `planning/fsm_state` gave `EXEC_TRAJ`, `REPLAN_TRAJ`, `GEN_NEW_TRAJ`, `WAIT_TARGET`; `cancel` took it from `EXEC_TRAJ` to `WAIT_TARGET`; a goal at z 2.5 was flown at z 2.50 |
+| 2026-09-26 | `EGO_REV` `3e5a5e3` | `swarmdeck_fsm_check.py` (7 scenarios, real planners, perfect trackers) | all pass. An early goal is flown from the first odometry; before the fix the planner aborted with `std::length_error`. Cancel publishes a stop at the pose, and a peer conflict afterwards makes no replan. Two drones staggered: drone 1 (goal before its odometry) reaches EXEC_TRAJ 0.04 s after its odometry, and drone 0 (goal in WAIT_TARGET) reaches it immediately. With drone 1 up before drone 0, drone 1 flies 0.02 s after drone 0's odometry. A lone drone 1 flies 10.02 s after its odometry (timeout). fsm_state max gap 1.00 s, idle and while planning fails |
+| 2026-09-26 | SwarmDeck `44c6564`, `EGO_REV` `3e5a5e3` | probe on the SwarmDeck interface, 60 s, perfect tracker, FastDDS | rate_hz 99.98, gap_p99_s 0.0104, age_p99_s 0.00073, bspline_rate_hz 1.02, legs 6; cancel took EXEC_TRAJ to WAIT_TARGET |
 
 ## Setpoint interface
 
@@ -46,6 +48,36 @@ On hardware (interface only; built when drone hardware exists) the same
 `PositionCommand` and the same source, arming and status topics are served by
 a MAVROS bridge to PX4 offboard instead of this node; nothing upstream of it
 changes.
+
+## EGO-Planner interface
+
+Each drone's planner runs in `/<robot>/ego` (`deploy/drone/drone.launch.py`).
+
+- `goal` (`geometry_msgs/PoseStamped`, odom frame): any finite x, y and z,
+  taken in any state. A goal that arrives before the drone's first odometry is
+  kept, and a newer one replaces it; it is planned from the first odometry.
+- `cancel` (`std_msgs/Empty`): a real stop. EGO sends traj_server its
+  emergency-stop trajectory at the current pose, which is a hover there, and
+  shares it with the other drones. It then waits for a goal. Without a goal it
+  never replans, not even for another drone's conflicting trajectory.
+- `planning/fsm_state` (`std_msgs/String`, transient-local, depth 1): the FSM
+  state on every change and once a second from its own timer.
+- **Startup handshake.**
+  - Drone k announces itself on `/ego/drone_<k>_planning/swarm_trajs`
+    (transient-local) with a hover at its pose, goal or no goal. It does this
+    once it has odometry and the announcement of drone k−1 (drone 0: odometry
+    only).
+  - A drone's first goal waits in `SEQUENTIAL_START` until the drone has
+    announced itself.
+  - If drone k−1 is not running, drone k waits `fsm/sequential_start_timeout_s`
+    (default 10 s) after its first odometry. It then logs "No startup
+    trajectory from drone k−1 … starting without it" and announces itself
+    anyway, so the chain never deadlocks.
+
+The fork's `src/planner/plan_manage/test/swarmdeck_fsm_check.py` checks all of
+this against real planner processes with perfect-tracker drones. Run it in an
+isolated container (`--network none`, a private `ROS_DOMAIN_ID`) after sourcing
+the fork's install.
 
 ## Scripted flight check
 
