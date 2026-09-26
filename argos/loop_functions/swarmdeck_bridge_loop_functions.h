@@ -33,6 +33,7 @@ class CSwarmdeckRobotController;
 
 namespace argos {
    class CComposableEntity;
+   class CDroneFlightSystemEntity;
    class CEmbodiedEntity;
 }
 
@@ -84,6 +85,7 @@ private:
    std::vector<std::string> m_vecRobotIds;
    std::vector<CSwarmdeckRobotController*> m_vecControllers;
    std::vector<CEmbodiedEntity*> m_vecEmbodiedEntities;
+   std::vector<CDroneFlightSystemEntity*> m_vecFlightSystems;
    std::vector<CVector3> m_vecInitialPositions;
    std::vector<CQuaternion> m_vecInitialOrientations;
 

@@ -114,6 +114,7 @@ def packet(sensor_tick=90, valid=True, hits=0, max_range=30.0, odom_pose=None):
         + struct.pack("<BIIIf", 1, sensor_tick, 1, 1, 60.0)
         + b"\xff\x00\x00\x01"
         + struct.pack("<f", 2.0)
+        + b"\x00"  # No flight system.
     )
 
 
@@ -429,6 +430,7 @@ def full_packet(sensor_tick=90):
             + bytes(range(6))
             + b"\x01"
             + struct.pack("<2f", 1.5, 2.5)
+            + b"\x00"  # No flight system.
         ),
         points,
         odom,

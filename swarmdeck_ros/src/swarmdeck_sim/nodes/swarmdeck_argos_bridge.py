@@ -5,7 +5,8 @@ Binds the Unix socket that `argos/loop_functions/swarmdeck_bridge_loop_functions
 dials, turns each observation into ROS messages, and sends back the commands
 collected from `cmd_vel` and the reset services. The wire format is documented
 at the top of that file; this module and it must be changed together, which is
-what the "SDB2" magic is for.
+what the magic is for (`SDB3`/`SDCM2` — the flight block was added after
+`SDB2`; see the loop function).
 
     ros2 run swarmdeck_sim swarmdeck_argos_bridge.py --socket /run/swarmdeck/argos.sock
 
@@ -61,7 +62,15 @@ import numpy as np
 
 try:
     import rclpy
-    from geometry_msgs.msg import Point, Quaternion, TransformStamped, Twist, Vector3
+    from geometry_msgs.msg import (
+        Point,
+        PointStamped,
+        PoseStamped,
+        Quaternion,
+        TransformStamped,
+        Twist,
+        Vector3,
+    )
     from nav_msgs.msg import Odometry
     from rclpy.node import Node
     from rclpy.qos import (
@@ -79,7 +88,7 @@ try:
         PointCloud2,
         PointField,
     )
-    from std_msgs.msg import String
+    from std_msgs.msg import Bool, String
     from std_srvs.srv import Trigger
     from tf2_msgs.msg import TFMessage
 except ImportError:
@@ -115,8 +124,8 @@ except ImportError:  # Direct source-tree execution and ament's installed layout
 # ~0.05 s, and this leaves it ten missed control cycles before intervening.
 CMD_VEL_TIMEOUT_SIM_S = 0.5
 
-OBSERVATION_MAGIC = b"SDB2"
-COMMAND_MAGIC = b"SDCMD"
+OBSERVATION_MAGIC = b"SDB3"
+COMMAND_MAGIC = b"SDCM2"
 
 # range f32, x f32, y f32, z f32, ring u16, hit u8. Written field by field on
 # the C++ side, so there is no padding and '<' formats line up exactly.
@@ -173,6 +182,75 @@ def _base_pose_from_origin(
     pose[7] += pose[11] * base_height
     pose[8] -= pose[10] * base_height
     return tuple(pose)
+
+
+def yaw_of_wxyz(qw: float, qx: float, qy: float, qz: float) -> float:
+    return math.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
+
+
+def odom_target_to_world(
+    target: tuple[float, float, float, float],
+    est_pose: tuple[float, ...],
+    gt_pose: tuple[float, ...],
+    base_height: float,
+) -> tuple[float, float, float, float]:
+    """A base_link target in the drone's drifting odometry frame, in the world.
+
+    EGO-Planner and the adapter plan in `<robot>/odom`, which drifts from the
+    world. The target is kept where the drone sees it: its offset from the
+    odometry pose is applied to the true pose, rotated by the yaw drift. The
+    result is the origin anchor (base_height under base_link) the ARGoS flight
+    system steers.
+    """
+    est_yaw = yaw_of_wxyz(*est_pose[3:7])
+    gt_yaw = yaw_of_wxyz(*gt_pose[3:7])
+    drift = gt_yaw - est_yaw
+    dx, dy = target[0] - est_pose[0], target[1] - est_pose[1]
+    cos_d, sin_d = math.cos(drift), math.sin(drift)
+    x = gt_pose[0] + cos_d * dx - sin_d * dy
+    y = gt_pose[1] + sin_d * dx + cos_d * dy
+    z = gt_pose[2] + (target[2] - est_pose[2]) - base_height
+    return x, y, z, target[3] + drift
+
+
+def odom_frame_hits(
+    raw: bytes, nav_pose, lidar_x: float, lidar_z: float, min_range: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """The scan's returns and the lidar origin in the odometry frame.
+
+    EGO-Planner's rolling map takes an odom-frame cloud with its sensor origin
+    (for ray casting free space). Returns nearer than `min_range` are the
+    drone's own body and are dropped.
+    """
+    arr = np.frombuffer(raw, dtype=LIDAR_DTYPE)
+    keep = (arr["hit"] != 0) & (arr["range"] >= min_range)
+    local = np.column_stack(
+        [arr["x"][keep] + lidar_x, arr["y"][keep], arr["z"][keep] + lidar_z]
+    ).astype(np.float64)
+    qw, qx, qy, qz = (float(v) for v in nav_pose[3:7])
+    rotation = np.array(
+        [
+            [
+                1 - 2 * (qy * qy + qz * qz),
+                2 * (qx * qy - qz * qw),
+                2 * (qx * qz + qy * qw),
+            ],
+            [
+                2 * (qx * qy + qz * qw),
+                1 - 2 * (qx * qx + qz * qz),
+                2 * (qy * qz - qx * qw),
+            ],
+            [
+                2 * (qx * qz - qy * qw),
+                2 * (qy * qz + qx * qw),
+                1 - 2 * (qx * qx + qy * qy),
+            ],
+        ]
+    )
+    translation = np.array(nav_pose[:3], dtype=np.float64)
+    points = (local @ rotation.T + translation).astype(np.float32)
+    origin = rotation @ np.array([lidar_x, 0.0, lidar_z]) + translation
+    return points, origin
 
 
 SCAN_BEAMS = 360
@@ -247,6 +325,8 @@ def proximity_spec(
         "cliff_max_slope": math.radians(cliff_max_slope_deg),
         "footprint_half_length": spec.length / 2.0,
         "footprint_half_width": spec.width / 2.0,
+        "aerial": spec.flight is not None,
+        "lidar_min_range": spec.lidar_min_range,
     }
 
 
@@ -747,7 +827,10 @@ def _project_rays(
 ) -> ScanProducts:
     """Build the demanded products still missing from ``products``."""
     arr = np.frombuffer(raw, dtype=LIDAR_DTYPE)
-    hit_mask = arr["hit"] != 0
+    # Returns nearer than the platform's minimum range are its own body.
+    hit_mask = (arr["hit"] != 0) & (
+        arr["range"] >= getattr(robot, "lidar_min_range", 0.0)
+    )
     hits = int(np.count_nonzero(hit_mask))
     hit_pts = arr[hit_mask] if hits else np.empty(0, dtype=LIDAR_DTYPE)
     cloud_data, points_sha256 = products.cloud_data, products.points_sha256
@@ -884,6 +967,13 @@ class RobotInterface:
             float(spec["footprint_half_length"]),
             float(spec["footprint_half_width"]),
         )
+        self.aerial = bool(spec.get("aerial", False))
+        self.lidar_min_range = float(spec.get("lidar_min_range", 0.0))
+        # The drone's latest target, in `<ns>/odom`, as (x, y, z, yaw) of
+        # base_link, and whether its motors should run.
+        self.flight_target: Optional[tuple] = None
+        self.flight_armed = False
+        self.last_truth_pose: Optional[tuple] = None
 
         self.pub_points = node.create_publisher(
             PointCloud2, f"/{ns}/scan/points", reliable
@@ -920,6 +1010,28 @@ class RobotInterface:
         # Namespaced, and remapped to `tf` by every consumer in this stack, so
         # the four robots' trees stay separate.
         self.pub_tf = node.create_publisher(TFMessage, f"/{ns}/tf", tf_qos)
+        if self.aerial:
+            self.pub_collision = node.create_publisher(
+                Bool, f"/{ns}/flight/collision", reliable
+            )
+            self.pub_armed = node.create_publisher(
+                Bool, f"/{ns}/flight/armed", reliable
+            )
+            self.pub_points_odom = node.create_publisher(
+                PointCloud2, f"/{ns}/scan/points_odom", reliable
+            )
+            self.pub_origin_odom = node.create_publisher(
+                PointStamped, f"/{ns}/scan/origin_odom", reliable
+            )
+            node.create_subscription(
+                PoseStamped,
+                f"/{ns}/flight/target_pose",
+                self._on_flight_target,
+                reliable,
+            )
+            node.create_subscription(
+                Bool, f"/{ns}/flight/arm", self._on_flight_arm, reliable
+            )
 
         node.create_subscription(Twist, f"/{ns}/cmd_vel", self._on_cmd_vel, reliable)
 
@@ -961,6 +1073,35 @@ class RobotInterface:
                 f"simulation time; commanding zero"
             )
         return (0.0, 0.0)
+
+    def _on_flight_target(self, msg) -> None:
+        p, q = msg.pose.position, msg.pose.orientation
+        self.flight_target = (p.x, p.y, p.z, yaw_of_wxyz(q.w, q.x, q.y, q.z))
+
+    def _on_flight_arm(self, msg) -> None:
+        self.flight_armed = bool(msg.data)
+        if self.flight_armed and self.flight_target is None and self.last_odom_pose:
+            # Armed with nowhere to go: hold where it is.
+            pose = self.last_odom_pose
+            self.flight_target = (*pose[:3], yaw_of_wxyz(*pose[3:7]))
+
+    def flight_command_world(self):
+        """(x, y, z, yaw, armed) for the loop function, or None to keep the last."""
+        if (
+            self.flight_target is None
+            or self.last_odom_pose is None
+            or self.last_truth_pose is None
+        ):
+            return None
+        return (
+            *odom_target_to_world(
+                self.flight_target,
+                self.last_odom_pose,
+                self.last_truth_pose,
+                self.base_height,
+            ),
+            self.flight_armed,
+        )
 
     def _on_set_pose(self, request, response):
         """Teleport the robot. Simulation-only, and the reset path's only mover.
@@ -1141,11 +1282,14 @@ class ArgosBridge(Node):
             self._read_lidar(sock, robot, stamp, ticks_per_second, tick)
         if _read_flag(sock):
             self._read_camera(sock, robot, ticks_per_second, tick)
+        if _read_flag(sock):
+            self._read_flight(sock, robot)
         return robot_id
 
     def _read_ground_truth(self, sock, robot: RobotInterface, stamp) -> None:
         gt = struct.unpack("<13d", recv_exact(sock, 13 * 8))
         gt_pose = _base_pose_from_origin(tuple(gt), robot.base_height)
+        robot.last_truth_pose = gt_pose
         truth = Odometry()
         truth.header.stamp = stamp
         truth.header.frame_id = "world"
@@ -1197,6 +1341,11 @@ class ArgosBridge(Node):
         imu.orientation_covariance[0] = -1.0
         robot.pub_imu.publish(imu)
 
+    def _read_flight(self, sock, robot: RobotInterface) -> None:
+        colliding, armed = struct.unpack("<BB", recv_exact(sock, 2))
+        robot.pub_collision.publish(Bool(data=bool(colliding)))
+        robot.pub_armed.publish(Bool(data=bool(armed)))
+
     def _read_lidar(
         self, sock, robot: RobotInterface, stamp, ticks_per_second: int, tick: int
     ) -> None:
@@ -1241,6 +1390,34 @@ class ArgosBridge(Node):
         robot.last_scan_raw = raw
         robot.last_scan_products = products
         self._publish_scan(robot, products, demand, scan_stamp, scan_tick_valid)
+        if getattr(robot, "aerial", False) and scan_tick_valid:
+            self._publish_odom_cloud(robot, raw, scan_tick, scan_stamp)
+
+    def _publish_odom_cloud(self, robot: RobotInterface, raw, scan_tick, stamp) -> None:
+        """The scan in the odometry frame, with its origin, for EGO-Planner."""
+        if robot.pub_points_odom.get_subscription_count() == 0:
+            return
+        nav_pose = _capture_pose(robot, scan_tick)
+        if nav_pose is None:
+            return
+        points, origin = odom_frame_hits(
+            raw, nav_pose, robot.lidar_x, robot.lidar_z, robot.lidar_min_range
+        )
+        cloud = PointCloud2()
+        cloud.header.stamp = stamp
+        cloud.header.frame_id = robot.frame_odom
+        cloud.height, cloud.width = 1, len(points)
+        cloud.fields = LIDAR_POINT_FIELDS[:3]
+        cloud.is_bigendian = False
+        cloud.point_step, cloud.row_step = 12, 12 * len(points)
+        cloud.is_dense = True
+        cloud.data = points.tobytes()
+        robot.pub_points_odom.publish(cloud)
+        marker = PointStamped()
+        marker.header.stamp = stamp
+        marker.header.frame_id = robot.frame_odom
+        marker.point = Point(x=float(origin[0]), y=float(origin[1]), z=float(origin[2]))
+        robot.pub_origin_odom.publish(marker)
 
     def _publish_scan(
         self,
@@ -1432,6 +1609,17 @@ class ArgosBridge(Node):
                 out += struct.pack("<3d", *teleport[:3])
                 out += struct.pack("<4d", *teleport[3:])
                 robot.pending_teleport = None
+            flight = (
+                robot.flight_command_world()
+                if getattr(robot, "aerial", False)
+                else None
+            )
+            if flight is None:
+                out += struct.pack("<B", 0)
+            else:
+                out += struct.pack("<B", 1)
+                out += struct.pack("<4d", *flight[:4])
+                out += struct.pack("<B", 1 if flight[4] else 0)
         out += struct.pack("<B", 1 if self.world_reset_pending else 0)
         self.world_reset_pending = False
         sock.sendall(out)

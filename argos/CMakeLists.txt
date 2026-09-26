@@ -58,4 +58,5 @@ target_include_directories(swarmdeck_argos PRIVATE
 target_link_libraries(swarmdeck_argos
   argos3core_${ARGOS_BUILD_FOR}
   argos3plugin_${ARGOS_BUILD_FOR}_genericrobot
+  argos3plugin_${ARGOS_BUILD_FOR}_drone
   argos3plugin_${ARGOS_BUILD_FOR}_photorealism)
