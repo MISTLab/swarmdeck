@@ -126,8 +126,12 @@ The mapper consumes only lidar: `grid_map/cloud` maps to
 `/<robot>/scan/points_odom`, and `grid_map/cloud_origin` maps to
 `/<robot>/scan/origin_odom` (`geometry_msgs/PointStamped`). Both must be in the
 robot's odometry frame and carry **exactly the same timestamp**. Rays start
-at that sensor origin, not at the drone pose; only returns inside the window
-are fused. Upstream depth-image inputs are removed. The DDS probe publishes
+at that sensor origin, not at the drone pose. Only hits inside the window are
+fused; returns outside it carve free-space misses up to the nearer of the
+window edge and `max_ray_length`. This is the Task 10 review's deliberate
+change from the original spec's "only lidar points inside the window" rule,
+which discarded useful clearing rays. The sensor timeout starts on the first
+odometry even if no cloud/origin pair ever arrives. Upstream depth-image inputs are removed. The DDS probe publishes
 both members of the pair.
 
 At EGO `1a7bec4`, tuf's default-window benchmark (0.25 m inflation, boundary
@@ -136,6 +140,20 @@ a later full-suite run measured 4.37 ms mean / 7.21 ms max.
 Recentring runs on odometry callbacks, but no storage work is done until the
 voxel index changes (30–50 crossings/s along one axis at 3–5 m/s). This is
 not a worst-case multi-axis or real-flight latency guarantee.
+
+At `c5dd468`, stronger benchmarks populate an entire boundary plane (40 m
+rays, rather than an 8 m lidar disc), with 100 alternating one-cell shifts:
+
+| Shift | Mean (ms) | Maximum (ms) |
+|---|---:|---:|
+| x, dense wall | 4.21 | 6.11 |
+| z, dense ceiling | 12.54 | 16.86 |
+| x/y/z diagonal, dense ceiling | 16.35 | 27.51 |
+
+Inflation now iterates only the clear-box intersection and fills contiguous
+z spans (splitting at the modulo seam). These tests gate mean < 20 ms, not a
+10 ms deadline. Vertical/diagonal recentering can still delay planner timers
+in the single-threaded executor; real-flight latency remains to be measured.
 
 ## Scripted flight check
 
@@ -150,7 +168,7 @@ What it does, in order:
 
 1. Records the subscriptions of `/<robot>/ego/ego_planner` (the same list as
    `ros2 node info`) in `ego_inputs`. EGO must read `/<robot>/scan/points_odom`
-   and `/<robot>/odom`, or the check fails.
+   `/<robot>/scan/origin_odom`, and `/<robot>/odom`, or the check fails.
 2. Arms, takes off to 1.2 m on adapter setpoints, and hovers for 5 s. Gated:
    the take-off height is reached; hover drift is at most 0.2 m; the height's
    standard deviation is at most 0.05 m.

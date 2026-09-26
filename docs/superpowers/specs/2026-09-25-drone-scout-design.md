@@ -85,7 +85,9 @@ Success means, on the SubT simulation with 4 ground robots + 1 drone:
   roughly 9 GB for SubT at 0.1 m. The fork replaces it with a ring buffer centred on the drone (e.g.
   24 × 24 × 8 m at 0.1 m ≈ 4.6 M cells ≈ 70 MB, independent of the mission area): indices modulo the
   window, re-centring as the drone moves, cells leaving the window cleared, bounds checks against the
-  window. Log-odds stored as `float`; only lidar points inside the window are fed in.
+  window. Log-odds stored as `float`; only lidar **hits** inside the window are fused.
+  Task 10 review amendment: returns outside the window still carve free-space misses up to the
+  nearer of the window edge and the maximum ray length, instead of dropping the entire ray.
 - Packaging: its own drone container; FastDDS by default; CycloneDDS for its nodes only if the
   measured lag requires it.
 - License: EGO-Planner-Swarm is GPL-3.0. It runs as separate ROS nodes communicating over topics; the
