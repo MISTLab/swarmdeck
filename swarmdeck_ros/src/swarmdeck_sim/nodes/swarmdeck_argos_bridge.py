@@ -1079,9 +1079,14 @@ class RobotInterface:
         p, q = msg.pose.position, msg.pose.orientation
         self.flight_target = (p.x, p.y, p.z, yaw_of_wxyz(q.w, q.x, q.y, q.z))
         if self.flight_trace:
-            print("FLIGHT_TRACE callback", self.id, time.monotonic_ns(),
-                  time.time_ns() - (msg.header.stamp.sec * 1_000_000_000
-                                    + msg.header.stamp.nanosec), p.x, flush=True)
+            age_ns = time.time_ns() - (
+                msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
+            )
+            # One write: callback and socket threads can trace concurrently.
+            sys.stdout.write(
+                f"FLIGHT_TRACE callback {self.id} {time.monotonic_ns()} "
+                f"{age_ns} {p.x}\n"
+            )
 
     def _on_flight_arm(self, msg) -> None:
         self.flight_armed = bool(msg.data)
@@ -1624,8 +1629,10 @@ class ArgosBridge(Node):
             else:
                 out += struct.pack("<B", 1)
                 if getattr(robot, "flight_trace", False):
-                    print("FLIGHT_TRACE packet", robot.id, time.monotonic_ns(),
-                          tick, flight[0], robot.flight_target[0], flush=True)
+                    sys.stdout.write(
+                        f"FLIGHT_TRACE packet {robot.id} {time.monotonic_ns()} "
+                        f"{tick} {flight[0]} {robot.flight_target[0]}\n"
+                    )
                 out += struct.pack("<4d", *flight[:4])
                 out += struct.pack("<B", 1 if flight[4] else 0)
         out += struct.pack("<B", 1 if self.world_reset_pending else 0)

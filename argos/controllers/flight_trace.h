@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
+#include <string>
 
 /* Opt-in, same-host monotonic timestamps; no command protocol changes. */
 inline bool FlightTraceEnabled() {
