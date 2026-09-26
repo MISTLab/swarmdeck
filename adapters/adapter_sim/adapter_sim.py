@@ -81,6 +81,7 @@ sys.path.insert(0, str(REPO / "swarmdeck_ros" / "src" / "swarmdeck_sim" / "scena
 from spawn_fleet import (  # noqa: E402
     DEFAULT_ROBOT_PROFILE,
     ROBOT_PROFILES,
+    is_aerial,
     robot_spec,
     robot_types,
 )
@@ -1327,16 +1328,35 @@ def _checked_tilt_limit(value, where: str) -> float:
     return limit
 
 
+def planning_limits(platform: str) -> dict[str, float]:
+    """How steep a planner path segment may be for this platform.
+
+    Ground robots accept their own step height or a 30 degree grade. A drone
+    flies MGG's 3D paths, which may rise or drop vertically.
+    """
+    if is_aerial(platform):
+        return {"planar_tolerance_m": 0.0, "max_inclination_rad": math.pi / 2.0}
+    return {
+        "planar_tolerance_m": robot_spec(platform).max_step_height,
+        "max_inclination_rad": math.radians(30.0),
+    }
+
+
 def sim_tilt_thresholds(fleet_cfg: dict) -> dict[str, dict[str, float]]:
     """Platform defaults, with explicit terminal overrides checked as a pair."""
     thresholds = {}
     for platform in ROBOT_PROFILES:
         limit = sim_tilt_limit_deg(fleet_cfg, platform)
         if limit is None:
-            limit = 35.0 if platform == "spot" else 25.0
+            # A drone tilts to accelerate: 0 turns its tilt guard off.
+            limit = 0.0 if is_aerial(platform) else 35.0 if platform == "spot" else 25.0
         terminal = _sim_tilt_override(fleet_cfg, platform, "tilt_terminal_deg")
         if terminal is None:
-            terminal = max(40.0 if platform == "spot" else 30.0, limit)
+            terminal = (
+                0.0
+                if is_aerial(platform)
+                else max(40.0 if platform == "spot" else 30.0, limit)
+            )
         if 0 < terminal < limit:
             raise ValueError(
                 f"fleet.tilt_terminal_deg.{platform}: {terminal} is below "
@@ -1369,8 +1389,7 @@ def build_bridges(
                     "SWARMDECK_PEER_COORDINATION", "0"
                 ).lower()
                 in ("1", "true", "yes"),
-                "planar_tolerance_m": robot_spec(platform).max_step_height,
-                "max_inclination_rad": math.radians(30.0),
+                **planning_limits(platform),
                 "reservation_settle_s": SIM_RESERVATION_SETTLE_S,
                 # The simulation knows where it spawned every robot, so
                 # frontier reservations can be arbitrated in that frame while
@@ -1384,8 +1403,7 @@ def build_bridges(
             },
             planning_config={
                 "backend": os.environ.get("SWARMDECK_PLANNING_BACKEND", ""),
-                "planar_tolerance_m": robot_spec(platform).max_step_height,
-                "max_inclination_rad": math.radians(30.0),
+                **planning_limits(platform),
             },
             **thresholds[platform],
         )

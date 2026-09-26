@@ -93,6 +93,7 @@ PEER_BODY_PROFILES: dict[str, PeerBody] = {
         length=0.612, width=0.580, base_height=0.1225, top_height=0.330
     ),
     "spot": PeerBody(length=1.100, width=0.500, base_height=0.500, top_height=0.470),
+    "drone": PeerBody(length=0.500, width=0.500, base_height=0.125, top_height=0.125),
 }
 
 

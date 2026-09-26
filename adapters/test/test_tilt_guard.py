@@ -310,7 +310,7 @@ def test_sim_unknown_platform_in_the_tilt_limits_fails_config_loading(sim_module
         )
     message = str(error.value)
     assert "fleet.tilt_limit_deg" in message and "'spoot'" in message
-    assert "valid platforms: bunker, scout_mini, spot" in message
+    assert "valid platforms: bunker, drone, scout_mini, spot" in message
 
 
 @pytest.mark.parametrize(

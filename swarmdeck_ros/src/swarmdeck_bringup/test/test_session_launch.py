@@ -51,3 +51,10 @@ def test_session_passes_each_simulated_robot_geometry_to_nav2():
         '"inflation_radius": f"{robot.footprint_radius + INFLATION_MARGIN:.3f}"'
         in source
     )
+
+
+def test_drones_get_no_nav2():
+    source = LAUNCH.read_text()
+    skip = "        if robot.flight is not None:\n            continue\n"
+    assert skip in source
+    assert source.index(skip) < source.index('"/launch/nav.launch.py"')

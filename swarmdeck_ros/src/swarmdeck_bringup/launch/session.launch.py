@@ -260,6 +260,10 @@ def setup(context, *args, **kwargs):
     for i in range(count):
         ns = f"{prefix}{i}"
         robot = robot_spec(types[i])
+        # A drone flies EGO-Planner's trajectories (the `drone` service), not
+        # Nav2's.
+        if robot.flight is not None:
+            continue
         actions.append(
             TimerAction(
                 period=BRINGUP_DELAY + i * ROBOT_STAGGER,

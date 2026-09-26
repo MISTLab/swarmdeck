@@ -54,6 +54,21 @@ def simulation_sensor_overrides(lidar):
     }
 
 
+def aerial_overrides(spec, sensor_overrides, bounds_min, bounds_max):
+    """MGG's aerial mode for a drone: 3D exploration paths, none of the
+    ground-only checks (terrain, turn room, departures, unobserved ground)."""
+    return {
+        "RobotParams.type": "kAerialRobot",
+        "PlanningParams.v_max": spec.flight.cruise_mps,
+        "PlanningParams.v_homing_max": spec.flight.cruise_mps,
+        "PlanningParams.yaw_rate_max": spec.flight.max_yaw_rate_rps,
+        "SensorParams.VLP16.center_offset": [spec.lidar_x, 0.0, spec.lidar_z],
+        **sensor_overrides,
+        "BoundedSpaceParams.Global.min_val": bounds_min,
+        "BoundedSpaceParams.Global.max_val": bounds_max,
+    }
+
+
 def mola_initial_ground_reach(robot, lidar):
     sensor_height = robot.base_height + robot.lidar_z
     if not all(math.isfinite(v) for v in (sensor_height, lidar.vfov)):
@@ -130,7 +145,11 @@ def generate_launch_description():
     spec.loader.exec_module(module)
     sys.path.insert(0, "/app/swarmdeck_ros/src")
     sys.path.insert(0, "/app/adapters/protocol")
-    from swarmdeck_sim.scenario.spawn_fleet import lidar_spec, robot_types, robot_spec
+    from swarmdeck_sim.scenario.spawn_fleet import (
+        robot_lidar_spec,
+        robot_types,
+        robot_spec,
+    )
 
     with open(os.environ.get("SWARMDECK_CONFIG", "/app/configs/4robot.yaml")) as stream:
         config = yaml.safe_load(stream)
@@ -138,8 +157,6 @@ def generate_launch_description():
     count = int(os.environ.get("SWARMDECK_ROBOT_COUNT") or fleet.get("robot_count", 4))
     prefix = simulation_robot_prefix(fleet)
     platforms = robot_types(fleet, count, prefix)
-    lidar = lidar_spec(fleet)
-    sensor_overrides = simulation_sensor_overrides(lidar)
     nodes = []
     params = "/opt/mgg/ros2/src/mgg_argos/config/bistro.yaml"
     names = [f"{prefix}{i}" for i in range(len(platforms))]
@@ -150,20 +167,15 @@ def generate_launch_description():
         if selected and robot != selected:
             continue
         spec = robot_spec(platform)
-        initial_ground_reach = mola_initial_ground_reach(spec, lidar)
+        lidar = robot_lidar_spec(fleet, spec)
+        sensor_overrides = simulation_sensor_overrides(lidar)
         bounds_min, bounds_max = global_bounds(config, robot)
-        terrain = TERRAIN_LIMITS[platform]
-        nodes += module.robot_nodes(
-            robot,
-            f"{robot}/odom",
-            f"/{robot}/odom",
-            f"/{robot}/tf",
-            f"/{robot}/tf_static",
-            params,
-            True,
-            i + 1,
-            [spec.length, spec.width, 2 * spec.base_height],
-            {
+        if spec.flight is not None:
+            overrides = aerial_overrides(spec, sensor_overrides, bounds_min, bounds_max)
+        else:
+            initial_ground_reach = mola_initial_ground_reach(spec, lidar)
+            terrain = TERRAIN_LIMITS[platform]
+            overrides = {
                 "SensorParams.VLP16.center_offset": [spec.lidar_x, 0.0, spec.lidar_z],
                 **sensor_overrides,
                 "PlanningParams.max_ground_height": spec.base_height
@@ -190,7 +202,18 @@ def generate_launch_description():
                 "PlanningParams.departure_reverse_allowed": DEPARTURE_REVERSE_ALLOWED[
                     platform
                 ],
-            },
+            }
+        nodes += module.robot_nodes(
+            robot,
+            f"{robot}/odom",
+            f"/{robot}/odom",
+            f"/{robot}/tf",
+            f"/{robot}/tf_static",
+            params,
+            True,
+            i + 1,
+            [spec.length, spec.width, 2 * spec.base_height],
+            overrides,
             peers=[name for name in names if name != robot],
             robot_poses=robot_poses,
         )

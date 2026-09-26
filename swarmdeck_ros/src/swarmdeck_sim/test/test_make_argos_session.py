@@ -926,3 +926,63 @@ def test_simulation_block_rejects_non_mappings_and_unknown_keys(
     path.write_text(yaml.safe_dump(config))
     with pytest.raises(ValueError, match="simulation"):
         mas.generate_argos_xml(path)
+
+
+# ----------------------------------------------------------------- the drone
+
+
+def drone_config(tmp_path, odometry="drift"):
+    path = tmp_path / "drone.yaml"
+    path.write_text(
+        "fleet:\n"
+        "  robot_count: 2\n"
+        "  robot_prefix: robot_\n"
+        "  robot_type: bunker\n"
+        "  robot_types: {robot_1: drone}\n"
+        "  odometry: drift\n"
+        f"  odometry_types: {{robot_1: {odometry}}}\n"
+        "  lidar: {profile: vlp16}\n"
+        "map:\n"
+        "  start_poses:\n"
+        "    robot_0: {x: 0.0, y: 0.0, yaw: 0.0}\n"
+        "    robot_1: {x: 2.0, y: 0.0, yaw: 0.0}\n"
+    )
+    return path
+
+
+def test_drone_flies_through_its_flight_system_not_wheels(tmp_path):
+    tree = ElementTree.fromstring(mas.generate_argos_xml(drone_config(tmp_path)))
+    drone = controllers(tree)["robot_1_ctrl"]
+    assert drone.find("actuators/drone_flight_system") is not None
+    assert drone.find("actuators/differential_steering") is None
+    assert drone.find("sensors/drone_flight_system") is not None
+    assert drone.find("sensors/differential_steering") is None
+    ground = controllers(tree)["robot_0_ctrl"]
+    assert ground.find("actuators/differential_steering") is not None
+
+
+def test_drone_uses_its_own_lidar_under_the_body(tmp_path):
+    tree = ElementTree.fromstring(mas.generate_argos_xml(drone_config(tmp_path)))
+    lidar = controllers(tree)["robot_1_ctrl"].find("sensors/photorealistic_lidar")
+    assert lidar.get("rings") == "17"
+    assert lidar.get("vertical_fov") == "-45,45"
+    spec = spawn_fleet.robot_spec("drone")
+    x, y, z = (float(v) for v in lidar.get("position").split(","))
+    assert z == pytest.approx(spec.base_height + spec.lidar_z)
+    ground = controllers(tree)["robot_0_ctrl"].find("sensors/photorealistic_lidar")
+    assert ground.get("rings") == str(spawn_fleet.LIDAR_PROFILES["vlp16"].rings)
+
+
+def test_drone_entity_starts_disarmed_with_the_profile_limits(tmp_path):
+    tree = ElementTree.fromstring(mas.generate_argos_xml(drone_config(tmp_path)))
+    entity = tree.find("arena/drone[@id='robot_1']")
+    flight = entity.find("flight_system")
+    spec = spawn_fleet.robot_spec("drone").flight
+    assert flight.get("armed") == "false"
+    assert float(flight.get("max_xy_velocity")) == spec.sim_velocity_limit_mps
+    assert float(flight.get("max_tilt")) == spec.sim_max_tilt_rad
+
+
+def test_a_drone_on_the_wheel_fusing_estimator_is_refused(tmp_path):
+    with pytest.raises(ValueError, match="drift"):
+        mas.generate_argos_xml(drone_config(tmp_path, odometry="fast_livo2"))

@@ -561,3 +561,40 @@ def test_hardware_footprint_limits_and_reverse_are_optional(launch_module):
     )
     assert settings["PlanningParams.max_footprint_step"] == pytest.approx(0.12)
     assert settings["PlanningParams.departure_reverse_allowed"] is False
+
+
+def test_sim_drone_plans_in_aerial_mode_with_its_own_lidar(
+    launch_module, monkeypatch, tmp_path
+):
+    repo = Path(__file__).parents[2]
+    monkeypatch.syspath_prepend(str(repo / "adapters/protocol"))
+    monkeypatch.syspath_prepend(str(repo / "swarmdeck_ros/src"))
+    config = tmp_path / "fleet.yaml"
+    config.write_text("""fleet:
+  robot_count: 2
+  robot_type: bunker
+  robot_types:
+    robot_1: drone
+  odometry_types:
+    robot_1: drift
+  lidar:
+    profile: vlp16
+""")
+    monkeypatch.setenv("SWARMDECK_CONFIG", str(config))
+    spec = importlib.util.spec_from_file_location(
+        "mgg_drone_launch", repo / "deploy/mgg/fleet.launch.py"
+    )
+    fleet_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fleet_module)
+    planners = [
+        node
+        for node in fleet_module.generate_launch_description()
+        if getattr(node, "package", "") == "mgg_ros"
+    ]
+    ground, drone = (planner.parameters[-1] for planner in planners)
+    assert drone["RobotParams.type"] == "kAerialRobot"
+    assert drone["PlanningParams.v_max"] == 3.0
+    assert drone["SensorParams.VLP16.fov"][1] == pytest.approx(math.radians(90.0))
+    assert "PlanningParams.max_step_height" not in drone
+    assert "RobotParams.type" not in ground
+    assert ground["SensorParams.VLP16.fov"][1] == pytest.approx(2 * 0.2618)

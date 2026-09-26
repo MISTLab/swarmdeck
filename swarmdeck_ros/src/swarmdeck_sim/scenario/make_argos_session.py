@@ -62,6 +62,7 @@ from spawn_fleet import (  # noqa: E402
     lidar_spec,
     odometry_spec,
     odometry_types,
+    robot_lidar_spec,
     robot_spec,
     robot_types,
 )
@@ -232,11 +233,32 @@ def controller_block(
     face_height = max(
         192, math.ceil(face_width * math.sqrt(2.0) * math.tan(lidar.vfov)) + 1
     )
+    if spec.flight is not None:
+        # The drone flies through its flight system (a PX4-offboard-shaped
+        # actuator) and has no wheels to encode.
+        drive_actuators = [
+            f'{indent}    <drone_flight_system implementation="default" />',
+        ]
+        drive_sensors = [
+            f'{indent}    <drone_flight_system implementation="default" />',
+        ]
+    else:
+        drive_actuators = [
+            f'{indent}    <differential_steering implementation="default" />',
+        ]
+        drive_sensors = [
+            # The encoder noise is what makes wheel odometry worth fusing
+            # rather than trusting. The medium dead-reckons Ultra-Fusion's
+            # wheel channel from the covered distances this reports.
+            f'{indent}    <differential_steering implementation="default"',
+            f'{indent}                           vel_noise_range="-0.2:0.2"',
+            f'{indent}                           dist_noise_range="-0.02:0.02" />',
+        ]
     lines = [
         f'{indent}<swarmdeck_robot_controller id={_attr(rid + "_ctrl")}',
         f"{indent}    library={_attr(LIBRARY)}>",
         f"{indent}  <actuators>",
-        f'{indent}    <differential_steering implementation="default" />',
+        *drive_actuators,
         f"{indent}  </actuators>",
         f"{indent}  <sensors>",
         f'{indent}    <positioning implementation="default" />',
@@ -274,12 +296,7 @@ def controller_block(
         f'{indent}    <imu implementation="default"',
         f'{indent}         gyro_noise_std_dev="0.002" accel_noise_std_dev="0.02"',
         f'{indent}         gyro_bias_walk_std_dev="0.0002" accel_bias_walk_std_dev="0.002" />',
-        # The encoder noise is what makes wheel odometry worth fusing rather
-        # than trusting. The medium dead-reckons Ultra-Fusion's wheel channel
-        # from the covered distances this reports.
-        f'{indent}    <differential_steering implementation="default"',
-        f'{indent}                           vel_noise_range="-0.2:0.2"',
-        f'{indent}                           dist_noise_range="-0.02:0.02" />',
+        *drive_sensors,
         # The pose the whole ROS stack navigates on. See the module docstring.
         f"{indent}    <odometry {odometry_attrs} />",
         f"{indent}  </sensors>",
@@ -450,12 +467,27 @@ def generate_argos_xml(
     ]
 
     for rid, profile, odom_s in zip(robot_ids, types, odom_specs):
+        spec = robot_spec(profile)
+        if spec.flight is not None and odom_s.medium == "uf":
+            raise ValueError(
+                f"{rid} is a {profile}: it has no wheel encoders for "
+                f"{odom_s.name}'s wheel channel. Set fleet.odometry_types.{rid}: "
+                "drift in the session config."
+            )
+        robot_lidar = robot_lidar_spec(fleet_cfg, spec)
+        if robot_lidar.rings < MIN_LIDAR_RINGS or not math.isclose(
+            _divider(robot_lidar.rate) * robot_lidar.rate, TICKS_PER_SECOND
+        ):
+            raise ValueError(
+                f"{rid}'s lidar must have at least {MIN_LIDAR_RINGS} rings and "
+                "a rate that divides the 100 Hz tick"
+            )
         lines.extend(
             controller_block(
                 rid,
                 profile,
-                robot_spec(profile),
-                lidar,
+                spec,
+                robot_lidar,
                 odom_s,
                 parked_lidar_divider=parked_divider,
             )
@@ -592,12 +624,25 @@ def generate_argos_xml(
             yaw_deg = math.degrees(float(pose.get("yaw", 0.0)))
         # Mesh worlds have uneven ground. Honour explicit spawn clearance.
         z = float((pose or {}).get("z", 0.15 if world is not None else 0.02))
+        flight = robot_spec(profile).flight
         lines.extend(
             [
                 f"    <{entity} id={_attr(rid)}>",
                 f"      <body position={_attr(_vec(x, y, z))} "
                 f"orientation={_attr(_vec(yaw_deg, 0.0, 0.0))} />",
                 f'      <controller config={_attr(rid + "_ctrl")} />',
+                *(
+                    # Motors off until the adapter arms it: a landed drone
+                    # rests on the ground and draws no battery.
+                    [
+                        f"      <flight_system max_xy_velocity="
+                        f"{_attr(_fmt(flight.sim_velocity_limit_mps))} "
+                        f"max_tilt={_attr(_fmt(flight.sim_max_tilt_rad))} "
+                        'armed="false" />'
+                    ]
+                    if flight is not None
+                    else []
+                ),
                 f"    </{entity}>",
             ]
         )

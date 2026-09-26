@@ -194,9 +194,53 @@ LIDAR_PROFILES: dict[str, LidarSpec] = {
     "os1_32": LidarSpec(
         h_samples=1024, rings=33, vfov=LIDAR_VFOV_DEFAULT, range_max=100.0
     ),
+    # The drone's unit: under the body, a wide vertical field of view so it
+    # sees floors and ceilings in shafts and pits, and fewer channels than the
+    # ground robots' 33 rings to keep the rendering cost down.
+    "drone_45": LidarSpec(
+        h_samples=1024, rings=17, vfov=math.radians(45.0), range_max=30.0
+    ),
 }
 
 DEFAULT_LIDAR_PROFILE = "generic_2d"
+
+
+@dataclass(frozen=True)
+class FlightSpec:
+    """An aerial platform's flight envelope (drone scout design, §2 Limits).
+
+    `cruise_mps` is what battery estimates assume and EGO-Planner flies by
+    default; `max_mps` is the most it may be allowed. The Jolt drone's own
+    position controller clamps its velocity target to `sim_velocity_limit_mps`,
+    which therefore has to exceed `max_mps` or the simulator would set the
+    speed instead of the planner.
+    """
+
+    cruise_mps: float = 3.0
+    max_mps: float = 5.0
+    max_accel_mps2: float = 3.0
+    max_yaw_rate_rps: float = 1.5
+    height_band_m: tuple[float, float] = (0.8, 2.5)
+    takeoff_height_m: float = 1.2
+    sim_velocity_limit_mps: float = 5.5
+    sim_max_tilt_rad: float = 0.5
+
+    def __post_init__(self) -> None:
+        if not 0.0 < self.cruise_mps <= self.max_mps:
+            raise ValueError(
+                f"flight cruise {self.cruise_mps} m/s must be in (0, max {self.max_mps}]"
+            )
+        if self.sim_velocity_limit_mps < self.max_mps:
+            raise ValueError("the simulator's velocity limit must reach max_mps")
+        if self.max_accel_mps2 <= 0.0 or self.max_yaw_rate_rps <= 0.0:
+            raise ValueError("flight acceleration and yaw-rate limits must be > 0")
+        low, high = self.height_band_m
+        if not 0.0 < low < high:
+            raise ValueError(f"height band {self.height_band_m} must be 0 < low < high")
+        if not low <= self.takeoff_height_m <= high:
+            raise ValueError("takeoff height must lie inside the height band")
+        if not 0.0 < self.sim_max_tilt_rad < 1.5:
+            raise ValueError("sim_max_tilt_rad must be in (0, 1.5)")
 
 
 @dataclass(frozen=True)
@@ -245,6 +289,13 @@ class RobotSpec:
     prox_range_max: float = 6.0
     prox_samples: int = 181
     prox_fov: float = math.pi  # total horizontal sweep, radians
+    # Set for aerial platforms only: they fly instead of driving, get no Nav2
+    # and plan in MGG's aerial mode.
+    flight: FlightSpec | None = None
+    # A platform that carries its own lidar instead of the fleet's.
+    lidar_profile: str | None = None
+    # Returns nearer than this are the robot's own body and are dropped.
+    lidar_min_range: float = 0.0
 
     @property
     def footprint_radius(self) -> float:
@@ -389,6 +440,36 @@ ROBOT_PROFILES: dict[str, RobotSpec] = {
         deck_top=0.120,
         deck_half_length=0.450,
     ),
+    # The IRIDIA drone of the ARGoS fork under Jolt. base_link is the body
+    # centre (the Jolt body is a 0.25 m cylinder standing on the origin
+    # anchor), so base_height is half its height; the lidar hangs under the
+    # body. Its wide vertical sweep sees the rotors, hence lidar_min_range.
+    # A drone has no wheels, no Nav2 and no step to climb.
+    "drone": RobotSpec(
+        chassis="drone",
+        robot_type="iridia_drone",
+        length=0.500,
+        width=0.500,
+        base_height=0.125,
+        track_gauge=0.0,
+        lidar_x=0.0,
+        lidar_z=-0.080,
+        camera_x=0.150,
+        camera_z=0.000,
+        prox_x=0.250,
+        max_step_height=0.0,
+        deck_top=0.125,
+        deck_half_length=0.250,
+        flight=FlightSpec(),
+        lidar_profile="drone_45",
+        lidar_min_range=0.45,
+    ),
+}
+
+# Platforms that drive: Gazebo chassis fragments, Nav2 and ground MGG exist
+# for these only.
+GROUND_PROFILES: dict[str, RobotSpec] = {
+    name: spec for name, spec in ROBOT_PROFILES.items() if spec.flight is None
 }
 
 DEFAULT_ROBOT_PROFILE = "scout_mini"
@@ -403,6 +484,22 @@ def robot_spec(name: str) -> RobotSpec:
             f"unknown robot profile {name!r}; available: {sorted(ROBOT_PROFILES)}"
         )
     return ROBOT_PROFILES[name]
+
+
+def is_aerial(platform: str) -> bool:
+    return robot_spec(platform).flight is not None
+
+
+def robot_lidar_spec(
+    fleet_cfg: Mapping[str, Any] | None, robot: RobotSpec
+) -> LidarSpec:
+    """The lidar `robot` carries: its platform's own profile when it names one,
+    otherwise the fleet's `fleet.lidar`."""
+    if robot.lidar_profile is None:
+        return lidar_spec(fleet_cfg)
+    if robot.lidar_profile not in LIDAR_PROFILES:
+        raise ValueError(f"unknown platform lidar profile {robot.lidar_profile!r}")
+    return LIDAR_PROFILES[robot.lidar_profile]
 
 
 def robot_types(

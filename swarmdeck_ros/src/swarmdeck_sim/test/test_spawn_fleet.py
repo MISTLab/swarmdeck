@@ -13,18 +13,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scenario"))
 
 from spawn_fleet import (  # noqa: E402
     CHASSIS_SECTIONS,
+    GROUND_PROFILES,
     IDENTITY_COLORS,
     LIDAR_PROFILES,
     ODOMETRY_PROFILES,
     PROXIMITY_SCAN_HEIGHT,
     ROBOT_PROFILES,
+    FlightSpec,
     LidarSpec,
     chassis_sections,
     color_for,
+    is_aerial,
     lidar_spec,
     odometry_spec,
     odometry_types,
     render,
+    robot_lidar_spec,
     robot_spec,
     robot_types,
 )
@@ -162,7 +166,7 @@ def _model(sdf: str):
     return ET.fromstring(sdf).find("model")
 
 
-@pytest.mark.parametrize("platform", sorted(ROBOT_PROFILES))
+@pytest.mark.parametrize("platform", sorted(GROUND_PROFILES))
 def test_every_platform_renders_valid_sdf_with_the_full_sensor_suite(platform):
     """The shell owns the sensors, so no platform may be missing one."""
     sdf = render("robot_0", "0.2 0.7 0.9", LidarSpec(), robot_spec(platform))
@@ -176,14 +180,14 @@ def test_every_platform_renders_valid_sdf_with_the_full_sensor_suite(platform):
     assert len(model.findall("plugin")) == 2
 
 
-@pytest.mark.parametrize("platform", sorted(ROBOT_PROFILES))
+@pytest.mark.parametrize("platform", sorted(GROUND_PROFILES))
 def test_no_placeholder_survives_rendering(platform):
     """An unreplaced {{LIDAR_Z}} parses as 0 and mounts the lidar in the chassis."""
     sdf = render("robot_0", "0.2 0.7 0.9", LidarSpec(), robot_spec(platform))
     assert "{{" not in sdf and "}}" not in sdf
 
 
-@pytest.mark.parametrize("platform", sorted(ROBOT_PROFILES))
+@pytest.mark.parametrize("platform", sorted(GROUND_PROFILES))
 def test_drive_joints_exist_for_the_joints_the_plugin_names(platform):
     """A DiffDrive naming a joint that does not exist fails silently: the model
     spawns, publishes odometry of zeros, and simply never moves."""
@@ -212,7 +216,7 @@ def test_every_robot_scans_for_neighbours_at_the_same_absolute_height(platform):
     assert spec.base_height + spec.prox_z == pytest.approx(PROXIMITY_SCAN_HEIGHT)
 
 
-@pytest.mark.parametrize("platform", sorted(ROBOT_PROFILES))
+@pytest.mark.parametrize("platform", sorted(GROUND_PROFILES))
 def test_every_mapping_lidar_height_is_measured_from_the_ground(platform):
     """The map/keyframe filter needs the sensor height, not only its mount offset."""
     spec = robot_spec(platform)
@@ -312,7 +316,7 @@ def test_spawn_height_clears_the_floor_for_every_platform():
 
 
 def test_chassis_fragments_declare_every_required_section():
-    for name in ROBOT_PROFILES:
+    for name in GROUND_PROFILES:
         sections = chassis_sections(robot_spec(name).chassis)
         assert set(sections) == set(CHASSIS_SECTIONS)
         assert all(body.strip() for body in sections.values()), name
@@ -359,7 +363,7 @@ def test_every_platform_fits_a_door_once_modelled_as_a_rectangle():
 # ------------------------------------------------- the lidar must not see itself
 
 
-@pytest.mark.parametrize("platform", sorted(ROBOT_PROFILES))
+@pytest.mark.parametrize("platform", sorted(GROUND_PROFILES))
 def test_the_mapping_lidar_clears_the_robots_own_deck(platform):
     """A multi-ring lidar sweeps DOWN as well as out.
 
@@ -371,14 +375,17 @@ def test_the_mapping_lidar_clears_the_robots_own_deck(platform):
     below what the 33-ring profile needs.
     """
     spec = robot_spec(platform)
-    widest = max(p.vfov for p in LIDAR_PROFILES.values())
+    # Any fleet profile, not the ones a platform carries as its own (the
+    # drone's), which a ground robot never mounts.
+    own = {robot.lidar_profile for robot in ROBOT_PROFILES.values()}
+    widest = max(p.vfov for name, p in LIDAR_PROFILES.items() if name not in own)
     assert spec.lidar_z > spec.min_lidar_z(widest), (
         f"{platform}: lidar at {spec.lidar_z:.3f} m is below the "
         f"{spec.min_lidar_z(widest):.3f} m needed to clear its own deck"
     )
 
 
-@pytest.mark.parametrize("platform", sorted(ROBOT_PROFILES))
+@pytest.mark.parametrize("platform", sorted(GROUND_PROFILES))
 def test_deck_geometry_is_declared_so_the_clearance_can_be_checked(platform):
     """min_lidar_z returns 0 for an undeclared deck, which would pass the test
     above vacuously."""
@@ -389,7 +396,7 @@ def test_deck_geometry_is_declared_so_the_clearance_can_be_checked(platform):
 # --------------------------------------------------- the camera must see depth
 
 
-@pytest.mark.parametrize("platform", sorted(ROBOT_PROFILES))
+@pytest.mark.parametrize("platform", sorted(GROUND_PROFILES))
 def test_the_camera_is_an_rgbd_sensor_on_the_topic_the_bridge_expects(platform):
     """Colour and depth must come from one sensor, on Gazebo's own topic names.
 
@@ -410,7 +417,7 @@ def test_the_camera_is_an_rgbd_sensor_on_the_topic_the_bridge_expects(platform):
     assert camera.find("topic").text == "robot_0/camera"
 
 
-@pytest.mark.parametrize("platform", sorted(ROBOT_PROFILES))
+@pytest.mark.parametrize("platform", sorted(GROUND_PROFILES))
 def test_the_camera_sits_where_the_adapter_believes_it_does(platform):
     """adapter_sim composes optical -> base_link with this mount, from the same
     profile table. The SDF and RobotBridge.camera_x/z must stay one number."""
@@ -422,3 +429,54 @@ def test_the_camera_sits_where_the_adapter_believes_it_does(platform):
     # Straight ahead and level: the adapter's optical -> base_link step is a
     # fixed axis relabel with no rotation of its own to apply.
     assert (y, roll, pitch, yaw) == (0.0, 0.0, 0.0, 0.0)
+
+
+# ----------------------------------------------------------------- the drone
+
+
+def test_the_drone_is_the_only_aerial_platform():
+    assert [name for name in ROBOT_PROFILES if is_aerial(name)] == ["drone"]
+    assert "drone" not in GROUND_PROFILES
+    assert set(GROUND_PROFILES) == {"bunker", "scout_mini", "spot"}
+
+
+def test_drone_limits_are_the_design_values():
+    flight = robot_spec("drone").flight
+    assert (flight.cruise_mps, flight.max_mps) == (3.0, 5.0)
+    assert flight.height_band_m == (0.8, 2.5)
+    assert flight.takeoff_height_m == 1.2
+    # The simulator's own velocity clamp must not be what limits the drone.
+    assert flight.sim_velocity_limit_mps > flight.max_mps
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"cruise_mps": 6.0},
+        {"max_accel_mps2": 0.0},
+        {"height_band_m": (2.5, 0.8)},
+        {"takeoff_height_m": 3.0},
+        {"sim_velocity_limit_mps": 4.0},
+    ],
+)
+def test_inconsistent_flight_limits_are_refused(fields):
+    with pytest.raises(ValueError):
+        FlightSpec(**fields)
+
+
+def test_drone_carries_its_own_wide_lidar_whatever_the_fleet_uses():
+    fleet = {"lidar": {"profile": "os1_32"}}
+    drone = robot_lidar_spec(fleet, robot_spec("drone"))
+    assert drone == LIDAR_PROFILES["drone_45"]
+    assert drone.vfov == pytest.approx(math.radians(45.0))
+    assert drone.rings < LIDAR_PROFILES["os1_32"].rings
+    assert drone.rate == 10.0
+    assert robot_lidar_spec(fleet, robot_spec("spot")) == LIDAR_PROFILES["os1_32"]
+
+
+def test_drone_lidar_is_under_the_body_and_ignores_its_own_frame():
+    spec = robot_spec("drone")
+    assert spec.lidar_z < 0.0
+    # Every visual part of the drone lies within this range of the lidar.
+    farthest_body_point = math.hypot(spec.length / 2.0, spec.deck_top - spec.lidar_z)
+    assert spec.lidar_min_range > farthest_body_point
