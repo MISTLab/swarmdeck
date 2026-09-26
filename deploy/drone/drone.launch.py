@@ -4,8 +4,9 @@ EGO plans in the drone's odometry frame (`<robot>/odom`, the frame MGG plans
 in) from the drone's own odometry and an odom-frame copy of its lidar cloud.
 `traj_server` turns each trajectory into PositionCommand setpoints for the
 setpoint bridge. Drones share their trajectories on /ego/broadcast_bspline,
-and each drone starts after the previous one has published on
-/ego/drone_<id>_planning/swarm_trajs.
+and each drone flies its first goal once the previous one has announced itself
+on /ego/drone_<id>_planning/swarm_trajs, or after
+fsm/sequential_start_timeout_s (docs/operations/drone-scout.md).
 """
 
 import json
@@ -102,7 +103,7 @@ def ego_parameters(robot, drone_id, max_vel, max_acc):
 
 
 def swarm_trajs_remap(drone_id):
-    """EGO's sequential start: drone k publishes its first trajectory on
+    """EGO's startup handshake: drone k announces itself on
     drone_k_planning/swarm_trajs and drone k+1 waits for it, so both names
     leave the drone's namespace for one shared under /ego."""
     topic = SWARM_TRAJS_TEMPLATE.format(drone_id=drone_id)
