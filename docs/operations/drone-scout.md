@@ -34,6 +34,8 @@ with `docker run --rm`, `MAKEFLAGS=-j3` and one colcon worker.
 | 2026-09-26 | SwarmDeck `549dec3`, `EGO_REV` `4018fbd` | probe on the SwarmDeck interface, 60 s, perfect tracker, FastDDS | rate_hz 99.98, gap_p99_s 0.0104, age_p99_s 0.00080, bspline_rate_hz 1.00, legs 6; cancel took EXEC_TRAJ to WAIT_TARGET |
 | 2026-09-26 | `EGO_REV` `3c69edd` | `swarmdeck_fsm_check.py` (11 scenarios) plus memory checks | all 11 pass. With `-fsanitize=undefined`, all 11 pass with 0 runtime errors. Under valgrind memcheck (`--track-origins=yes`), early_goal, blocked_start, two_drones_staggered and handshake_keeps_live_peers pass with 0 errors in every planner. Before the peer-odometry guard, memcheck flagged one uninitialised read in BroadcastBsplineCallback (odom_pos_ before the first odometry) |
 | 2026-09-26 | SwarmDeck `f32ec41`, `EGO_REV` `3c69edd` | probe on the SwarmDeck interface, 60 s, perfect tracker, FastDDS | rate_hz 100.00, gap_p99_s 0.0103, age_p99_s 0.00047, bspline_rate_hz 1.00, legs 6; cancel took EXEC_TRAJ to WAIT_TARGET |
+| 2026-09-26 | `EGO_REV` `13cb46a` | `swarmdeck_fsm_check.py` (12 scenarios) and memcheck | all 12 pass. New `idle_peer_learned_after_odometry`: drone 1 announces itself once, after its timeout, while drone 0 has no odometry, and stays idle; drone 0 merges that broadcast on its first odometry, 2 s after it arrived. At `3c69edd` drone 0 never learned drone 1. valgrind memcheck: early_goal, two_drones_staggered and idle_peer_learned_after_odometry pass with 0 errors in every planner |
+| 2026-09-26 | SwarmDeck `441f2f8`, `EGO_REV` `13cb46a` | probe on the SwarmDeck interface, 60 s, perfect tracker, FastDDS | rate_hz 100.00, gap_p99_s 0.0103, age_p99_s 0.00044, bspline_rate_hz 1.02, legs 6; cancel took EXEC_TRAJ to WAIT_TARGET |
 
 ## Setpoint interface
 
@@ -84,7 +86,9 @@ Each drone's planner runs in `/<robot>/ego` (`deploy/drone/drone.launch.py`).
     not the drone's flown trajectory. Until its first successful plan nothing
     is flown, so the safety check and emergency stop stay off; a drone whose
     first plan keeps failing stays in `GEN_NEW_TRAJ` and sends traj_server
-    nothing. Peer trajectories are ignored until the drone has odometry.
+    nothing. Peer broadcasts received before the drone's first odometry are
+    kept (the newest per peer) and merged on it, so an idle peer that announced
+    itself early is not lost.
   - After a drone has announced itself it ignores the chain: a predecessor
     that restarts later does not hold it back.
 
