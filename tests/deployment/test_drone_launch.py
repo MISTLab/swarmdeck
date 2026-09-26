@@ -36,7 +36,7 @@ def drone_launch(monkeypatch):
 
 
 def test_ego_reads_the_drones_own_odometry_and_odom_frame_cloud(drone_launch):
-    remaps = dict(drone_launch.ego_remappings("robot_4"))
+    remaps = dict(drone_launch.ego_remappings("robot_4", 0))
     assert remaps["odom_world"] == "/robot_4/odom"
     assert remaps["grid_map/odom"] == "/robot_4/odom"
     assert remaps["grid_map/cloud"] == "/robot_4/scan/points_odom"
@@ -45,12 +45,28 @@ def test_ego_reads_the_drones_own_odometry_and_odom_frame_cloud(drone_launch):
     assert remaps["planning/broadcast_bspline_to_planner"] == "/ego/broadcast_bspline"
 
 
+def test_each_drone_starts_after_the_previous_one_on_shared_topics(drone_launch):
+    first = dict(drone_launch.ego_remappings("robot_2", 0))
+    second = dict(drone_launch.ego_remappings("robot_5", 1))
+    # Drone 0 publishes its first trajectory where drone 1 listens for it.
+    assert first["drone_0_planning/swarm_trajs"] == "/ego/drone_0_planning/swarm_trajs"
+    assert second["drone_0_planning/swarm_trajs"] == "/ego/drone_0_planning/swarm_trajs"
+    assert second["drone_1_planning/swarm_trajs"] == "/ego/drone_1_planning/swarm_trajs"
+    assert "drone_1_planning/swarm_trajs" not in first
+
+
+def test_launch_remaps_only_relative_names(drone_launch):
+    planner, server = drone_launch.ego_nodes("robot_4", 1, 3.0, 3.0)
+    keys = [key for key, _ in planner.remappings + server.remappings]
+    assert not [key for key in keys if key.startswith("/")]
+
+
 def test_traj_server_feeds_the_setpoint_bridge(drone_launch):
     planner, server = drone_launch.ego_nodes("robot_4", 0, 3.0, 3.0)
     assert planner.executable == "ego_planner_node"
     assert server.executable == "traj_server"
     assert planner.namespace == server.namespace == "/robot_4/ego"
-    assert ("/position_cmd", "/robot_4/flight/position_cmd") in server.remappings
+    assert ("position_cmd", "/robot_4/flight/position_cmd") in server.remappings
     assert ("planning/bspline", "planning/bspline") in server.remappings
 
 

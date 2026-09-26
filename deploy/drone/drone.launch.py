@@ -3,7 +3,9 @@
 EGO plans in the drone's odometry frame (`<robot>/odom`, the frame MGG plans
 in) from the drone's own odometry and an odom-frame copy of its lidar cloud.
 `traj_server` turns each trajectory into PositionCommand setpoints for the
-setpoint bridge. Drones share their trajectories on /ego/broadcast_bspline.
+setpoint bridge. Drones share their trajectories on /ego/broadcast_bspline,
+and each drone starts after the previous one has published on
+/ego/drone_<id>_planning/swarm_trajs.
 """
 
 import json
@@ -18,6 +20,7 @@ from launch_ros.actions import Node
 
 EGO_NAMESPACE_TEMPLATE = "/{robot}/ego"
 BROADCAST_TOPIC = "/ego/broadcast_bspline"
+SWARM_TRAJS_TEMPLATE = "drone_{drone_id}_planning/swarm_trajs"
 ROS_SRC = Path(os.environ.get("SWARMDECK_ROS_SRC", "/app/swarmdeck_ros/src"))
 sys.path.insert(0, str(ROS_SRC))
 sys.path.insert(0, os.environ.get("SWARMDECK_PROTOCOL_SRC", "/app/adapters/protocol"))
@@ -98,14 +101,26 @@ def ego_parameters(robot, drone_id, max_vel, max_acc):
     }
 
 
-def ego_remappings(robot):
-    return [
+def swarm_trajs_remap(drone_id):
+    """EGO's sequential start: drone k publishes its first trajectory on
+    drone_k_planning/swarm_trajs and drone k+1 waits for it, so both names
+    leave the drone's namespace for one shared under /ego."""
+    topic = SWARM_TRAJS_TEMPLATE.format(drone_id=drone_id)
+    return (topic, f"/ego/{topic}")
+
+
+def ego_remappings(robot, drone_id):
+    remaps = [
         ("odom_world", f"/{robot}/odom"),
         ("grid_map/odom", f"/{robot}/odom"),
         ("grid_map/cloud", f"/{robot}/scan/points_odom"),
         ("planning/broadcast_bspline_from_planner", BROADCAST_TOPIC),
         ("planning/broadcast_bspline_to_planner", BROADCAST_TOPIC),
+        swarm_trajs_remap(drone_id),
     ]
+    if drone_id >= 1:
+        remaps.append(swarm_trajs_remap(drone_id - 1))
+    return remaps
 
 
 def ego_nodes(robot, drone_id, max_vel, max_acc):
@@ -118,7 +133,7 @@ def ego_nodes(robot, drone_id, max_vel, max_acc):
             namespace=namespace,
             output="screen",
             parameters=[ego_parameters(robot, drone_id, max_vel, max_acc)],
-            remappings=ego_remappings(robot),
+            remappings=ego_remappings(robot, drone_id),
         ),
         Node(
             package="ego_planner",
@@ -128,7 +143,7 @@ def ego_nodes(robot, drone_id, max_vel, max_acc):
             output="screen",
             parameters=[{"traj_server/time_forward": 1.0}],
             remappings=[
-                ("/position_cmd", f"/{robot}/flight/position_cmd"),
+                ("position_cmd", f"/{robot}/flight/position_cmd"),
                 ("planning/bspline", "planning/bspline"),
             ],
         ),
