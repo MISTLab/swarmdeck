@@ -185,7 +185,7 @@
       # exp(-penalty * route length): 0.25 keeps 8 percent of a leaf's gain
       # through a 10 m route and 47 percent through 3 m (see the Bistro config).
       path_length_penalty: 0.25
-      path_direction_penalty: 0.3
+      path_direction_penalty: 1.0
       hanging_vertex_penalty: 5.0
       exp_gain_voxel_size: 0.5
       occupied_voxel_gain: 0.0
