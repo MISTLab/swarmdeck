@@ -14,6 +14,9 @@ test('tactical grid material initializes with correct default uniforms and state
   assert.equal(material.depthWrite, false);
   assert.equal(material.depthTest, true);
   assert.equal(material.side, THREE.DoubleSide);
+  assert.equal(material.polygonOffset, true);
+  assert.equal(material.polygonOffsetFactor, -1);
+  assert.equal(material.polygonOffsetUnits, -1);
 
   // Check uniform values match tactical defaults
   assert.equal(material.uniforms.uMajorStep.value, TACTICAL_GRID_DEFAULTS.majorStep);
@@ -65,9 +68,36 @@ test('tactical grid shader contains required derivatives, screen-space AA and su
   assert.match(material.fragmentShader, /fwidth\(majorCoord\)/);
   assert.match(material.fragmentShader, /fwidth\(vWorldCoord\)/);
   assert.match(material.fragmentShader, /minorFade/);
-  assert.match(material.fragmentShader, /smoothstep\(0\.1,\s*0\.5,\s*minorDensity\)/);
+  assert.match(material.fragmentShader, /smoothstep\(0\.3,\s*1\.0,\s*minorDensity\)/);
+  assert.match(material.fragmentShader, /smoothstep\(0\.1,\s*0\.5,\s*majorDensity\)/);
 
   material.dispose();
+});
+
+test('tactical grid density fade maths prevent grey sheets at high zoom and preserve close detail', () => {
+  function smoothstep(min: number, max: number, x: number) {
+    const t = Math.max(0, Math.min(1, (x - min) / (max - min)));
+    return t * t * (3 - 2 * t);
+  }
+
+  // Minor lines fade between density 0.3 and 1.0 (sub-pixel)
+  const minorFadeClose = 1.0 - smoothstep(0.3, 1.0, 0.2);
+  assert.equal(minorFadeClose, 1.0); // Full visibility up close
+
+  const minorFadeSubpixel = 1.0 - smoothstep(0.3, 1.0, 1.0);
+  assert.equal(minorFadeSubpixel, 0.0); // Completely faded when subpixel
+
+  // Major lines fade between density 0.1 and 0.5 so zoomed-out ground doesn't turn grey
+  const majorFadeClose = 1.0 - smoothstep(0.1, 0.5, 0.05);
+  assert.equal(majorFadeClose, 1.0); // Full visibility at tactical distance
+
+  const majorFadeCrowded = 1.0 - smoothstep(0.1, 0.5, 0.5);
+  assert.equal(majorFadeCrowded, 0.0); // Completely faded out when cells crowd
+
+  // At distance 5000m top-down (approx 3.8m/px -> majorDensity ~ 0.77), major lines are 0 alpha
+  const majorDensityAt5000m = 3.8 / 5.0; // 0.76
+  const majorFadeAt5000m = 1.0 - smoothstep(0.1, 0.5, majorDensityAt5000m);
+  assert.equal(majorFadeAt5000m, 0.0); // No grey sheet!
 });
 
 test('tactical grid mesh covers far plane with frustum culling disabled', () => {

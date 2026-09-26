@@ -13,7 +13,7 @@ export interface TacticalGridOptions {
 }
 
 export const TACTICAL_GRID_DEFAULTS = {
-  size: 60000,
+  size: 100000,
   majorStep: 5,
   minorStep: 1,
   minorColor: 0x475569,
@@ -39,6 +39,9 @@ export function createTacticalGridMaterial(options: TacticalGridOptions = {}): T
     transparent: true,
     depthWrite: false,
     depthTest: true,
+    polygonOffset: true,
+    polygonOffsetFactor: -1,
+    polygonOffsetUnits: -1,
     uniforms: {
       uMinorColor: { value: new THREE.Color(minorColor) },
       uMinorOpacity: { value: minorOpacity },
@@ -85,7 +88,7 @@ export function createTacticalGridMaterial(options: TacticalGridOptions = {}): T
         vec2 majorLine = majorDist / majorDeriv;
         float majorAlpha = 1.0 - smoothstep(0.0, 1.0, min(majorLine.x, majorLine.y));
         float majorDensity = max(majorDeriv.x, majorDeriv.y);
-        majorAlpha *= clamp(1.0 / majorDensity, 0.0, 1.0);
+        majorAlpha *= 1.0 - smoothstep(0.1, 0.5, majorDensity);
 
         // Minor grid lines
         vec2 minorCoord = vWorldCoord / uMinorStep;
@@ -95,7 +98,7 @@ export function createTacticalGridMaterial(options: TacticalGridOptions = {}): T
         float minorAlpha = 1.0 - smoothstep(0.0, 1.0, min(minorLine.x, minorLine.y));
         // Fade minor lines only when they become sub-pixel to prevent noise
         float minorDensity = max(minorDeriv.x, minorDeriv.y);
-        float minorFade = 1.0 - smoothstep(0.1, 0.5, minorDensity);
+        float minorFade = 1.0 - smoothstep(0.3, 1.0, minorDensity);
 
         float aAxis = axisAlpha * uAxisOpacity;
         float aMajor = majorAlpha * uMajorOpacity;

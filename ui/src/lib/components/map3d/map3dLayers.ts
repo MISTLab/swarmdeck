@@ -4,7 +4,7 @@ import { overlayFrameOnGlobalGrid } from '../map/overlayFrame';
 import { Line2 } from 'three/addons/lines/Line2.js';
 import { LineGeometry } from 'three/addons/lines/LineGeometry.js';
 import { LineMaterial } from 'three/addons/lines/LineMaterial.js';
-import { buildTacticalGridMesh, createTacticalGridMaterial, TACTICAL_GRID_DEFAULTS, type TacticalGridOptions } from './tacticalGrid';
+import { buildTacticalGridMesh } from './tacticalGrid';
 import { fleet } from '$lib/stores/fleet.svelte';
 import { mapStore } from '$lib/stores/mapstore.svelte';
 import { review } from '$lib/stores/review.svelte';
@@ -68,7 +68,7 @@ export class Map3DLayers {
   /**
    * Tactical infinite terrain grid at z = 0.
    */
-  public buildTacticalGrid(size = 60000, majorStep = 5, minorStep = 1) {
+  public buildTacticalGrid(size = 100000, majorStep = 5, minorStep = 1) {
     while (this.gridGroup.children.length) {
       const child = this.gridGroup.children[0];
       this.gridGroup.remove(child);

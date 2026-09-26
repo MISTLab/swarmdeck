@@ -53,7 +53,7 @@ export class Map3DScene {
     this.scene.background = new THREE.Color(0x1e242d);
 
     const aspect = canvas.clientWidth / Math.max(1, canvas.clientHeight);
-    this.camera = new THREE.PerspectiveCamera(42, aspect, 0.2, 500);
+    this.camera = new THREE.PerspectiveCamera(42, aspect, 0.2, 5000);
     // Crucial: Set camera UP to Z axis so Z is UP everywhere without axis rotation bugs!
     this.camera.up.set(0, 0, 1);
 
@@ -82,8 +82,8 @@ export class Map3DScene {
     this.sunLight.shadow.bias = -0.0005;
     this.scene.add(this.sunLight);
 
-    // 4. Camera fill light for front-facing facets
-    this.cameraFillLight = new THREE.PointLight(0xf1f5f9, 1.2, 150);
+    // 4. Camera fill light for front-facing facets (non-decaying fill)
+    this.cameraFillLight = new THREE.PointLight(0xf1f5f9, 1.2, 0, 0);
     this.scene.add(this.cameraFillLight);
 
     // Submodules
@@ -117,7 +117,21 @@ export class Map3DScene {
     );
 
     this.camera.lookAt(this.target);
-    const far = Math.max(500, this.distance * 4);
+    const b =
+      this.gaussians?.group?.visible && this.gaussians.count
+        ? {
+            minX: this.gaussians.bounds.min.x,
+            maxX: this.gaussians.bounds.max.x,
+            minY: this.gaussians.bounds.min.y,
+            maxY: this.gaussians.bounds.max.y,
+            minZ: this.gaussians.bounds.min.z,
+            maxZ: this.gaussians.bounds.max.z
+          }
+        : this.terrain?.bounds;
+    const mapExtent = b
+      ? Math.hypot(b.maxX - b.minX, b.maxY - b.minY, b.maxZ - b.minZ)
+      : 0;
+    const far = Math.max(5000, this.distance * 8, this.distance + mapExtent * 2);
     if (this.camera.far !== far) {
       this.camera.far = far;
       this.camera.updateProjectionMatrix();
