@@ -416,6 +416,37 @@ services:
     depends_on:
       sim:
         condition: service_started
+  # EGO-Planner-Swarm and the setpoint bridge for each drone of the fleet
+  # (docs/operations/drone-scout.md). Started by sim-up only when the
+  # scenario has a drone.
+  drone:
+    profiles: ["argos"]
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.drone
+    image: swarmdeck-drone:local
+    network_mode: service:sim
+    ipc: service:sim
+    environment:
+      ROS_DOMAIN_ID: "${SWARMDECK_TEST_DOMAIN:-173}"
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/deploy/dds/fastdds_large_data.xml
+      SWARMDECK_CONFIG: "${SWARMDECK_CONFIG:-/app/configs/4robot.yaml}"
+      SWARMDECK_ROBOT_COUNT: "${SWARMDECK_ROBOT_COUNT:-}"
+      # Lead of the setpoint along EGO's commanded velocity (Task 8 measures it).
+      SWARMDECK_DRONE_LEAD_S: "${SWARMDECK_DRONE_LEAD_S:-0.0}"
+      # Empty: the drone profile's cruise speed.
+      SWARMDECK_DRONE_SPEED_MPS: "${SWARMDECK_DRONE_SPEED_MPS:-}"
+    volumes:
+      - ../../configs:/app/configs:ro
+      - ../drone:/app/deploy/drone:ro
+      - ../dds:/app/deploy/dds:ro
+      - ../../swarmdeck_ros/src:/app/swarmdeck_ros/src:ro
+      - ../../adapters/protocol:/app/adapters/protocol:ro
+    command: ["bash", "-lc", "source /opt/ros/jazzy/setup.bash && source /opt/ego/install/setup.bash && exec ros2 launch /app/deploy/drone/drone.launch.py"]
+    depends_on:
+      sim:
+        condition: service_started
+    restart: unless-stopped
 
   peer0: &peer0
     build:

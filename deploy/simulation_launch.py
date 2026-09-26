@@ -46,8 +46,13 @@ ENV_FILE = RESET_ROOT / "deployment.env"
 STATE_ROOT = REPO / "sessions" / "simulation-launch"
 PROJECT_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 MAX_SIMULATION_PEERS = 4
+# Platforms that fly (spawn_fleet's profiles with a FlightSpec). The host has
+# no simulation package to import; server/tests/test_sim_up.py keeps the two
+# in step.
+AERIAL_PLATFORMS = frozenset({"drone"})
 OPTIONAL_SIMULATION_SERVICES = frozenset(
     {
+        "drone",
         "duck_detector",
         "fast_livo2",
         "mapping",
@@ -270,7 +275,7 @@ def custom_config_overlay(project: str, source: Path) -> Path:
     path = STATE_ROOT / f"{project}.custom-config.yml"
     quoted_source = json.dumps(str(source))
     lines = ["services:"]
-    for service in ("server", "sim", "mgg"):
+    for service in ("server", "sim", "mgg", "drone"):
         lines.extend(
             (
                 f"  {service}:",
@@ -622,6 +627,8 @@ def build_spec(args: argparse.Namespace, project: str) -> dict:
     if custom_overlay:
         files.append(custom_overlay)
     peers = [f"peer{index}" for index in range(count)]
+    platforms = platforms_from_config(source, names)
+    flying = any(platform in AERIAL_PLATFORMS for platform in platforms.values())
     services = [
         "server",
         "ui",
@@ -630,6 +637,7 @@ def build_spec(args: argparse.Namespace, project: str) -> dict:
         "sim",
         "argos",
         "mgg",
+        *(["drone"] if flying else []),
         *peers,
         "mapping",
     ]
@@ -647,7 +655,7 @@ def build_spec(args: argparse.Namespace, project: str) -> dict:
         "container_config": container_config,
         "robot_count": count,
         "robot_names": names,
-        "robot_platforms": platforms_from_config(source, names),
+        "robot_platforms": platforms,
         "render": args.render,
         "odometry": args.odometry,
         "robot_poses": args.robot_poses,

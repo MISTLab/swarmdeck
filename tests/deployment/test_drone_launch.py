@@ -69,3 +69,44 @@ def test_robots_come_from_the_environment(drone_launch, monkeypatch):
     monkeypatch.setenv("SWARMDECK_DRONE_MAX_VEL", "3.0")
     nodes = drone_launch.generate_launch_description()
     assert [n.namespace for n in nodes] == ["/robot_4/ego", "/robot_4/ego"]
+
+
+def write_config(tmp_path, types):
+    config = tmp_path / "fleet.yaml"
+    lines = ["fleet:", "  robot_count: 3", "  robot_type: bunker", "  robot_types:"]
+    lines += [f"    {robot}: {platform}" for robot, platform in types.items()]
+    config.write_text("\n".join(lines) + "\n")
+    return config
+
+
+def test_only_drones_get_ego_in_fleet_order(drone_launch, tmp_path):
+    import yaml
+
+    config = yaml.safe_load(write_config(tmp_path, {"robot_2": "drone"}).read_text())
+    robots = drone_launch.drone_robots(config)
+    assert [(robot, drone_id) for robot, drone_id, _spec in robots] == [("robot_2", 0)]
+
+
+def test_ego_speed_defaults_to_cruise_and_never_exceeds_max(drone_launch):
+    from swarmdeck_sim.scenario.spawn_fleet import robot_spec
+
+    flight = robot_spec("drone").flight
+    assert drone_launch.ego_speed(flight, None) == 3.0
+    assert drone_launch.ego_speed(flight, "5") == 5.0
+    assert drone_launch.ego_speed(flight, "9") == 5.0
+
+
+def test_each_drone_gets_ego_and_a_setpoint_bridge(drone_launch, tmp_path, monkeypatch):
+    monkeypatch.delenv("SWARMDECK_DRONE_ROBOTS", raising=False)
+    monkeypatch.setenv(
+        "SWARMDECK_CONFIG", str(write_config(tmp_path, {"robot_1": "drone"}))
+    )
+    nodes = drone_launch.generate_launch_description()
+    assert [getattr(n, "executable", None) for n in nodes] == [
+        "ego_planner_node",
+        "traj_server",
+        None,
+    ]
+    bridge = nodes[2]
+    assert bridge.cmd[1].endswith("drone_setpoint_bridge.py")
+    assert bridge.cmd[2:] == ["--robot", "robot_1"]

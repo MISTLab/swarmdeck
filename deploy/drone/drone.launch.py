@@ -8,12 +8,19 @@ setpoint bridge. Drones share their trajectories on /ego/broadcast_bspline.
 
 import json
 import os
+import sys
+from pathlib import Path
 
+import yaml
 from launch import LaunchDescription
+from launch.actions import ExecuteProcess
 from launch_ros.actions import Node
 
 EGO_NAMESPACE_TEMPLATE = "/{robot}/ego"
 BROADCAST_TOPIC = "/ego/broadcast_bspline"
+ROS_SRC = Path(os.environ.get("SWARMDECK_ROS_SRC", "/app/swarmdeck_ros/src"))
+sys.path.insert(0, str(ROS_SRC))
+sys.path.insert(0, os.environ.get("SWARMDECK_PROTOCOL_SRC", "/app/adapters/protocol"))
 
 
 def ego_parameters(robot, drone_id, max_vel, max_acc):
@@ -128,10 +135,59 @@ def ego_nodes(robot, drone_id, max_vel, max_acc):
     ]
 
 
+def drone_robots(config, count=None):
+    """(robot, EGO drone id, spec) for each drone of the session, in fleet
+    order. EGO numbers its drones 0..n-1 and each waits for the previous
+    one's trajectory at start, so ids follow the drones, not the fleet."""
+    from swarmdeck_sim.scenario.spawn_fleet import robot_spec, robot_types
+
+    fleet = config["fleet"]
+    count = int(count or fleet.get("robot_count", 4))
+    prefix = fleet.get("robot_prefix", "robot_")
+    drones = []
+    for i, platform in enumerate(robot_types(fleet, count, prefix)):
+        spec = robot_spec(platform)
+        if spec.flight is not None:
+            drones.append((f"{prefix}{i}", len(drones), spec))
+    return drones
+
+
+def ego_speed(flight, override):
+    """EGO's speed limit: the platform's cruise speed unless the session asks
+    for more, never above its maximum."""
+    speed = float(override) if override else flight.cruise_mps
+    return min(max(speed, 0.5), flight.max_mps)
+
+
+def setpoint_bridge_process(robot):
+    return ExecuteProcess(
+        cmd=[
+            "python3",
+            str(ROS_SRC / "swarmdeck_sim/nodes/drone_setpoint_bridge.py"),
+            "--robot",
+            robot,
+        ],
+        name=f"{robot}_setpoint_bridge",
+        output="screen",
+    )
+
+
 def generate_launch_description():
-    robots = json.loads(os.environ.get("SWARMDECK_DRONE_ROBOTS", "[]"))
-    max_vel = float(os.environ.get("SWARMDECK_DRONE_MAX_VEL", "3.0"))
+    probe_robots = os.environ.get("SWARMDECK_DRONE_ROBOTS")
+    if probe_robots:
+        # ego_dds_probe.py: EGO alone, no simulator, no setpoint bridge.
+        max_vel = float(os.environ.get("SWARMDECK_DRONE_MAX_VEL", "3.0"))
+        nodes = []
+        for index, robot in enumerate(json.loads(probe_robots)):
+            nodes += ego_nodes(robot, index, max_vel, 3.0)
+        return LaunchDescription(nodes)
+    with open(os.environ.get("SWARMDECK_CONFIG", "/app/configs/4robot.yaml")) as stream:
+        config = yaml.safe_load(stream)
+    count = os.environ.get("SWARMDECK_ROBOT_COUNT") or None
+    override = os.environ.get("SWARMDECK_DRONE_SPEED_MPS") or None
     nodes = []
-    for index, robot in enumerate(robots):
-        nodes += ego_nodes(robot, index, max_vel, 3.0)
+    for robot, drone_id, spec in drone_robots(config, count):
+        speed = ego_speed(spec.flight, override)
+        nodes += ego_nodes(robot, drone_id, speed, spec.flight.max_accel_mps2)
+        nodes.append(setpoint_bridge_process(robot))
     return LaunchDescription(nodes)

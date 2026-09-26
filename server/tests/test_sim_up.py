@@ -169,3 +169,30 @@ def test_host_network_nginx_matches_the_bridge_config_except_addresses():
 
     assert routes(hostnet) == routes(bridge)
     assert "listen 5173;" in hostnet
+
+
+def test_the_drone_service_starts_only_with_a_drone(tmp_path):
+    ground = tmp_path / "ground.yaml"
+    ground.write_text("fleet:\n  robot_count: 2\n  robot_prefix: robot_\n")
+    spec = launch.build_spec(arguments("--scenario", str(ground), "--drift"), "test")
+    assert "drone" not in spec["services"]
+    aerial = tmp_path / "aerial.yaml"
+    aerial.write_text(
+        "fleet:\n  robot_count: 2\n  robot_prefix: robot_\n"
+        "  robot_types:\n    robot_1: drone\n"
+    )
+    spec = launch.build_spec(arguments("--scenario", str(aerial), "--drift"), "test")
+    assert "drone" in spec["services"]
+    assert "drone" in spec["reset_services"]
+    assert "drone:" in Path(spec["compose_files"][-1]).read_text()
+
+
+def test_the_launcher_knows_every_aerial_platform():
+    import sys
+
+    sys.path.insert(0, str(REPO / "swarmdeck_ros/src/swarmdeck_sim/scenario"))
+    sys.path.insert(0, str(REPO / "adapters/protocol"))
+    from spawn_fleet import ROBOT_PROFILES
+
+    aerial = {name for name, spec in ROBOT_PROFILES.items() if spec.flight is not None}
+    assert launch.AERIAL_PLATFORMS == aerial
