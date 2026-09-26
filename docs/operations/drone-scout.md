@@ -105,13 +105,60 @@ To choose the lead, compare the p95 tracking error at 5 m/s. Above 0.5 m is
 too large: that is the drone's width and EGO's clearance
 (`optimization/dist0`). The lead with the lower 5 m/s p95 becomes the
 default of `SWARMDECK_DRONE_LEAD_S` in the `drone` service of
-`deploy/compose/docker-compose.yml`. Until then the default is a 0.0
-placeholder.
+`deploy/compose/docker-compose.yml`. It is 1.0 s (Results below).
+
+Run the check once per freshly started stack. The setpoint bridge ignores
+trajectory ids it has already seen, and the check numbers its lines from 1, so a
+second run on the same stack never engages `ego`. That run fails on
+`ego_engaged`.
 
 ### Results
 
-Pending: not yet run. The live runs on tuf are deferred until the tuf window
-before the run-8 deploy. Record one row per run:
+Chosen lead: **1.0 s**. At 5 m/s its p95 is 5.96 m, against 7.02 m with no
+lead. Both are far above the 0.5 m "too large" bound; see the notes below.
+
+All runs were on tuf (RTX 4070, `--render gpu`, `--odometry drift`) from the
+`~/swarmdeck-ws/drone-scout` worktree, with images built at `ARGOS_REF`
+`335a2ce2` and `EGO_REV` `7d2e98a`. `/clock` ran at 10 Hz, which is real time.
+Each check covered 107 s of simulated time in about 108 s of wall time.
 
 | Date | SwarmDeck | `ARGOS_REF` | Lead (s) | What | EGO inputs | Take-off | Hover drift (m) | Wall max y (contact / stall) | Landed | 3 m/s mean / p95 / max (m) | 5 m/s mean / p95 / max (m) | odom / imu / lidar / camera (Hz) |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 2026-09-26 | `dbc88df` | `335a2ce2` | 0.0 | scripted check, SubT hangar/tunnel | both | yes | 0.001 | 5.23 (yes / yes) | yes, -0.002 m | 4.74 / 5.14 / 5.17 | 6.57 / 6.97 / 7.08 | 10.0 / 10.0 / 10.0 / 5.0 |
+| 2026-09-26 | `dbc88df` | `335a2ce2` | 1.0 | scripted check, SubT hangar/tunnel | both | **no**: the single arm message was lost; the drone never armed | — | — | — | invalid | invalid | 10.1 / 10.1 / 10.1 / 5.0 |
+| 2026-09-26 | `743acd5` | `335a2ce2` | 1.0 | scripted check, SubT hangar/tunnel | both | yes | 0.001 | 5.23 (yes / yes) | yes, -0.001 m | 2.06 / 2.64 / 2.86 | 5.15 / 5.78 / 5.93 | 10.0 / 10.0 / 10.0 / 5.0 |
+| 2026-09-26 | `743acd5` | `335a2ce2` | 0.0 | scripted check, SubT hangar/tunnel | **none listed** (discovery race) | yes | 0.001 | 5.24 (yes / yes) | yes, -0.002 m | 4.73 / 5.12 / 5.16 | 6.57 / 6.97 / 7.11 | 10.1 / 10.1 / 10.0 / 5.0 |
+| 2026-09-26 | `04e6fc1` | `335a2ce2` | 0.0 | scripted check, SubT hangar/tunnel | both | yes | 0.001 | 5.21 (yes / yes) | yes, -0.001 m | 4.76 / 5.18 / 5.23 | 6.63 / 7.02 / 7.11 | 10.0 / 10.0 / 10.0 / 5.0 |
+| 2026-09-26 | `04e6fc1` | `335a2ce2` | 1.0 | scripted check, SubT hangar/tunnel | both | yes | 0.001 | 5.24 (yes / yes) | yes, -0.001 m | 2.11 / 2.80 / 3.02 | 5.32 / 5.96 / 6.14 | 10.0 / 10.0 / 10.0 / 5.0 |
+
+The `04e6fc1` rows are the reference runs; both exit 0. Hover height
+varied by 0.024 m (standard deviation) in every run. "Landed" gives the
+height relative to the start.
+
+- **EGO inputs.** `/robot_0/ego/ego_planner` subscribes `/robot_0/odom` and
+  `/robot_0/scan/points_odom`. The `743acd5` lead-0 run listed no
+  subscriptions: a node's name is discovered before its endpoints, and a
+  `ros2 node info --no-daemon` taken at the same time also showed none.
+  `04e6fc1` waits for the inputs, not only for the name.
+- **The wall.** Every valid run reports both a contact on
+  `/robot_0/flight/collision` and a ground-truth stall. The drone stops at
+  world y 5.21 to 5.24, never past the wall at 5.5.
+- **Tracking is far worse than the 0.5 m bound, with either lead.** At a
+  steady 3 m/s with the 1.0 s lead (a separate time-series probe, not the
+  check), the drone flies at the commanded speed but 1.9 m behind the command.
+  Its setpoint, `/robot_0/flight/target_pose`, correctly runs 3 m ahead of
+  the command.
+  - A proportional position loop with a 1 s lead should close that gap to
+    about zero. A constant 1.9 m (about 0.63 s) therefore means the Jolt
+    controller acts on a setpoint that is older than the one published.
+  - A step in the adapter setpoint first tilts the drone about 0.3 s later in
+    simulated time.
+  - At 5 m/s the line starts at full speed from rest and lasts only 4.8 s. The
+    acceleration transient dominates the p95 there, and the lead cannot
+    shorten it: the flight system caps horizontal speed at 5.5 m/s.
+  - EGO's own trajectories are limited to 3 m/s², so this line is harsher than
+    what EGO flies.
+- `/robot_0/ground_truth` twist is NaN while the drone hovers still. It was NaN
+  in 98 of 100 messages. The ARGoS bridge's finite-differenced angular velocity
+  comes from `ToAngleAxis` of an identity rotation. The check reads positions
+  only, so it is unaffected.
