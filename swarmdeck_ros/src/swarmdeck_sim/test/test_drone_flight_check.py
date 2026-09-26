@@ -153,3 +153,44 @@ def test_each_failure_is_named(path, value, words):
         target = target[key]
     target[path[-1]] = value
     assert any(words in failure for failure in check.check_failures(report))
+
+
+def test_command_stats_for_a_steady_100_hz_stream():
+    arrivals = [i * 0.01 + 0.003 for i in range(500)]
+    stamps = [i * 0.01 for i in range(500)]
+    stats = check.command_stats(arrivals, stamps)
+    assert stats["rate_hz"] == pytest.approx(100.0, rel=0.01)
+    assert stats["gap_p99_s"] == pytest.approx(0.01)
+    assert stats["age_p99_s"] == pytest.approx(0.003)
+
+
+def good_ego():
+    return {
+        "legs_reached": 2,
+        "legs": 2,
+        "collided": False,
+        "commands": {"rate_hz": 100.0, "gap_p99_s": 0.011, "age_p99_s": 0.004},
+        "replan_rate_hz": 1.0,
+    }
+
+
+def test_a_healthy_ego_flight_has_no_failures():
+    assert check.ego_failures(good_ego()) == []
+
+
+def test_ego_failures_are_named():
+    ego = good_ego()
+    ego["legs_reached"] = 1
+    ego["collided"] = True
+    ego["commands"]["rate_hz"] = 40.0
+    ego["replan_rate_hz"] = 0.0
+    failures = " ".join(check.ego_failures(ego))
+    for words in ("reached 1 of 2", "collision", "command rate", "replan"):
+        assert words in failures
+
+
+def test_an_ego_flight_report_without_lines_or_wall_has_no_failures():
+    report = good_report()
+    report["speeds"] = {}
+    del report["wall"]
+    assert check.check_failures(report) == []

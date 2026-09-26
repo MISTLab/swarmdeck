@@ -18,6 +18,12 @@ rates are counted per simulated second. Coordinates are the drone's odometry
 frame, which starts at its spawn pose (world x = -14.5, y = 0, facing +x); the
 hangar wall is at world y = +5.5.
 
+With --ego, EGO-Planner flies instead of the scripted lines and wall: after
+the hover, the bridge switches to `ego` and the check sends EGO_LEGS as goals
+on /<robot>/ego/goal (through the gate into the tunnel and back), recording
+traj_server's command rate, gaps and ages, EGO's replan rate and FSM states,
+and collisions; then the adapter takes over again for the landing.
+
 The wall counts as hit when ARGoS reports a contact or when ground truth shows
 the drone stalled at the wall with its setpoint beyond it: ARGoS's contact
 flag reports penetration only, and Jolt holds a drone resting against a wall
@@ -181,13 +187,16 @@ def check_failures(report):
     for speed, line in report["speeds"].items():
         if not line["ego_engaged"]:
             failures.append(f"the bridge never flew the {speed} m/s line in ego mode")
-    wall = report["wall"]
-    if not wall["collided"]:
-        failures.append("no collision (contact or stall) at the hangar wall")
-    if not wall["max_world_y"] <= WALL_WORLD_Y + WALL_PENETRATION_MAX_M:
-        failures.append(f"passed the wall to y = {wall['max_world_y']:.2f}")
-    if not wall["max_world_y"] >= WALL_REACH_WORLD_Y:
-        failures.append(f"stopped short of the wall at y = {wall['max_world_y']:.2f}")
+    wall = report.get("wall")
+    if wall is not None:
+        if not wall["collided"]:
+            failures.append("no collision (contact or stall) at the hangar wall")
+        if not wall["max_world_y"] <= WALL_WORLD_Y + WALL_PENETRATION_MAX_M:
+            failures.append(f"passed the wall to y = {wall['max_world_y']:.2f}")
+        if not wall["max_world_y"] >= WALL_REACH_WORLD_Y:
+            failures.append(
+                f"stopped short of the wall at y = {wall['max_world_y']:.2f}"
+            )
     landed = report["landed"]
     if not (landed["disarmed"] and landed["height_m"] <= LANDED_HEIGHT_MAX_M):
         failures.append("did not land and disarm")
@@ -198,10 +207,61 @@ def check_failures(report):
     return failures
 
 
+# The healthy flight chain (as in deploy/drone/ego_dds_probe.py), measured in
+# the full stack: traj_server at about 100 Hz with no long gaps and fresh
+# commands, and EGO replanning at least every two seconds while flying.
+EGO_THRESHOLDS = {
+    "rate_hz_min": 90.0,
+    "gap_p99_s_max": 0.03,
+    "age_p99_s_max": 0.02,
+    "replan_rate_hz_min": 0.5,
+}
+# Odometry-frame goals: through the gate into the tunnel and back.
+EGO_LEGS = [(26.0, 0.0), (2.0, 0.0)]
+EGO_ARRIVAL_M = 0.5
+
+
+def command_stats(arrivals, stamps):
+    arrivals = np.asarray(arrivals, dtype=float)
+    ages = arrivals - np.asarray(stamps, dtype=float)
+    gaps = np.diff(arrivals)
+    span = arrivals[-1] - arrivals[0] if arrivals.size > 1 else 0.0
+    nan = float("nan")
+    return {
+        "count": int(arrivals.size),
+        "rate_hz": (arrivals.size - 1) / span if span > 0 else 0.0,
+        "gap_p99_s": float(np.percentile(gaps, 99)) if gaps.size else nan,
+        "age_p99_s": float(np.percentile(ages, 99)) if ages.size else nan,
+    }
+
+
+def ego_failures(ego):
+    failures = []
+    if ego["legs_reached"] < ego["legs"]:
+        failures.append(f"EGO reached {ego['legs_reached']} of {ego['legs']} goals")
+    if ego["collided"]:
+        failures.append("collision during the EGO flight")
+    commands = ego["commands"]
+    if not commands["rate_hz"] >= EGO_THRESHOLDS["rate_hz_min"]:
+        failures.append(f"command rate {commands['rate_hz']:.1f} Hz")
+    if not commands["gap_p99_s"] <= EGO_THRESHOLDS["gap_p99_s_max"]:
+        failures.append(f"command gap p99 {commands['gap_p99_s']:.3f} s")
+    if not commands["age_p99_s"] <= EGO_THRESHOLDS["age_p99_s_max"]:
+        failures.append(f"command age p99 {commands['age_p99_s']:.3f} s")
+    if not ego["replan_rate_hz"] >= EGO_THRESHOLDS["replan_rate_hz_min"]:
+        failures.append(f"replan rate {ego['replan_rate_hz']:.2f} Hz")
+    return failures
+
+
 def run_check(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--robot", default="robot_0")
     ap.add_argument("--speeds", type=float, nargs="+", default=[3.0, 5.0])
+    ap.add_argument(
+        "--ego",
+        action="store_true",
+        help="fly EGO_LEGS with EGO-Planner instead of the scripted lines and wall",
+    )
     args = ap.parse_args(argv)
 
     import rclpy
@@ -213,6 +273,7 @@ def run_check(argv=None) -> int:
     from rosgraph_msgs.msg import Clock
     from sensor_msgs.msg import Image, Imu, PointCloud2
     from std_msgs.msg import Bool, String
+    from traj_utils.msg import Bspline
 
     rclpy.init()
     node = rclpy.create_node("drone_flight_check")
@@ -287,6 +348,28 @@ def run_check(argv=None) -> int:
         "/clock",
         lambda m: state.__setitem__("sim", m.clock.sec + m.clock.nanosec * 1e-9),
         10,
+    )
+    pub_goal = node.create_publisher(PoseStamped, f"/{r}/ego/goal", 10)
+    ego_log = {"arrivals": [], "stamps": [], "bsplines": [], "states": []}
+
+    def on_ego_command(msg):
+        ego_log["arrivals"].append(time.time())
+        ego_log["stamps"].append(msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9)
+
+    node.create_subscription(
+        PositionCommand, f"/{r}/flight/position_cmd", on_ego_command, 100
+    )
+    node.create_subscription(
+        Bspline,
+        f"/{r}/ego/planning/bspline",
+        lambda _m: ego_log["bsplines"].append(time.time()),
+        10,
+    )
+    node.create_subscription(
+        String,
+        f"/{r}/ego/planning/fsm_state",
+        lambda m: ego_log["states"].append(m.data),
+        latched,
     )
 
     def spin_for(seconds, until=None):
@@ -377,62 +460,101 @@ def run_check(argv=None) -> int:
         "z_std_m": float(np.std([s[2] for s in samples])),
     }
 
-    trajectory = 0
-    for speed in args.speeds:
-        hold(*LINE_START, cruise_z, 6.0)
-        trajectory += 1
+    if args.ego:
         pub_source.publish(String(data="ego"))
-        # The bridge gates ego on trajectories newer than any seen before the
-        # switch, so a command that overtook the switch would void the line.
-        spin_for(5.0, until=lambda: state["status"] == "waiting")
-        engaged = False
-        start = time.monotonic()
-        errors = []
-        done = False
-        while not done:
-            t = time.monotonic() - start
-            x, y, vx, vy, done = line_command(LINE_START, speed, LINE_LENGTH_M, t)
-            command = PositionCommand()
-            command.header.stamp = node.get_clock().now().to_msg()
-            command.position.x, command.position.y, command.position.z = x, y, cruise_z
-            command.velocity.x, command.velocity.y = vx, vy
-            command.trajectory_id = trajectory
-            pub_command.publish(command)
-            spin_for(0.01)
-            engaged = engaged or state["status"] == "ego"
-            if t > 1.0 and not done:
-                ox, oy = state["odom"][:2]
-                errors.append(math.hypot(ox - x, oy - y))
-        report["speeds"][str(speed)] = dict(
-            tracking_summary(errors), ego_engaged=engaged
-        )
-        end_x = LINE_START[0] + LINE_LENGTH_M
-        setpoint(end_x, LINE_START[1], cruise_z)
+        state["collided"] = False
+        start = time.time()
+        ego_log["arrivals"].clear()
+        ego_log["stamps"].clear()
+        reached = 0
+        for gx, gy in EGO_LEGS:
+            goal = PoseStamped()
+            goal.header.frame_id = f"{r}/odom"
+            goal.pose.position.x, goal.pose.position.y = gx, gy
+            goal.pose.position.z = cruise_z
+            goal.pose.orientation.w = 1.0
+            pub_goal.publish(goal)
+            arrived = spin_for(
+                60.0,
+                until=lambda: math.hypot(state["odom"][0] - gx, state["odom"][1] - gy)
+                < EGO_ARRIVAL_M,
+            )
+            reached += int(arrived)
+        span = time.time() - start
+        ego = {
+            "legs": len(EGO_LEGS),
+            "legs_reached": reached,
+            "collided": state["collided"],
+            "commands": command_stats(ego_log["arrivals"], ego_log["stamps"]),
+            "replan_rate_hz": sum(1 for t in ego_log["bsplines"] if t >= start) / span,
+            "states_seen": sorted(set(ego_log["states"])),
+        }
+        report["ego"] = ego
+        setpoint(*state["odom"][:2], cruise_z)
         pub_source.publish(String(data="adapter"))
-        hold(end_x, LINE_START[1], cruise_z, 3.0)
-        hold(*LINE_START, cruise_z, 12.0)
+        hold(x0, y0, cruise_z, 15.0)
 
-    hold(x0, y0, cruise_z, 8.0)
-    state["collided"] = False
-    max_y = -math.inf
-    track = []
-    start = time.monotonic()
-    while time.monotonic() - start < 15.0:
-        offset = min(WALL_TARGET_OFFSET_M, WALL_SPEED_MPS * (time.monotonic() - start))
-        setpoint(x0, y0 + offset, cruise_z)
-        spin_for(0.05)
-        max_y = max(max_y, state["truth"][1])
-        if not track or state["truth_stamp"] > track[-1][0]:
-            track.append((state["truth_stamp"], state["truth"][1]))
-    contact = state["collided"]
-    stalled = stalled_at_wall(track)
-    report["wall"] = {
-        "collided": contact or stalled,
-        "contact": contact,
-        "stalled": stalled,
-        "max_world_y": max_y,
-    }
-    hold(x0, y0, cruise_z, 10.0)
+    if not args.ego:
+        trajectory = 0
+        for speed in args.speeds:
+            hold(*LINE_START, cruise_z, 6.0)
+            trajectory += 1
+            pub_source.publish(String(data="ego"))
+            # The bridge gates ego on trajectories newer than any seen before
+            # the switch, so a command that overtook the switch would void the
+            # line.
+            spin_for(5.0, until=lambda: state["status"] == "waiting")
+            engaged = False
+            start = time.monotonic()
+            errors = []
+            done = False
+            while not done:
+                t = time.monotonic() - start
+                x, y, vx, vy, done = line_command(LINE_START, speed, LINE_LENGTH_M, t)
+                command = PositionCommand()
+                command.header.stamp = node.get_clock().now().to_msg()
+                command.position.x, command.position.y = x, y
+                command.position.z = cruise_z
+                command.velocity.x, command.velocity.y = vx, vy
+                command.trajectory_id = trajectory
+                pub_command.publish(command)
+                spin_for(0.01)
+                engaged = engaged or state["status"] == "ego"
+                if t > 1.0 and not done:
+                    ox, oy = state["odom"][:2]
+                    errors.append(math.hypot(ox - x, oy - y))
+            report["speeds"][str(speed)] = dict(
+                tracking_summary(errors), ego_engaged=engaged
+            )
+            end_x = LINE_START[0] + LINE_LENGTH_M
+            setpoint(end_x, LINE_START[1], cruise_z)
+            pub_source.publish(String(data="adapter"))
+            hold(end_x, LINE_START[1], cruise_z, 3.0)
+            hold(*LINE_START, cruise_z, 12.0)
+
+        hold(x0, y0, cruise_z, 8.0)
+        state["collided"] = False
+        max_y = -math.inf
+        track = []
+        start = time.monotonic()
+        while time.monotonic() - start < 15.0:
+            offset = min(
+                WALL_TARGET_OFFSET_M, WALL_SPEED_MPS * (time.monotonic() - start)
+            )
+            setpoint(x0, y0 + offset, cruise_z)
+            spin_for(0.05)
+            max_y = max(max_y, state["truth"][1])
+            if not track or state["truth_stamp"] > track[-1][0]:
+                track.append((state["truth_stamp"], state["truth"][1]))
+        contact = state["collided"]
+        stalled = stalled_at_wall(track)
+        report["wall"] = {
+            "collided": contact or stalled,
+            "contact": contact,
+            "stalled": stalled,
+            "max_world_y": max_y,
+        }
+        hold(x0, y0, cruise_z, 10.0)
 
     z = cruise_z
     while z > z0 - 0.3:
@@ -452,6 +574,8 @@ def run_check(argv=None) -> int:
     }
     report["sim_span_s"] = span
     failures = check_failures(report)
+    if args.ego:
+        failures += ego_failures(report["ego"])
     report["failures"] = failures
     print(json.dumps(report, indent=2))
     node.destroy_node()
