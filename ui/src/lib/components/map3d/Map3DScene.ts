@@ -28,7 +28,6 @@ export class Map3DScene {
   private sunLight: THREE.DirectionalLight;
   private hemiLight: THREE.HemisphereLight;
   private ambientLight: THREE.AmbientLight;
-  private cameraFillLight: THREE.PointLight;
   private groundPlane: THREE.Plane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
 
   private isDisposed = false;
@@ -82,10 +81,6 @@ export class Map3DScene {
     this.sunLight.shadow.bias = -0.0005;
     this.scene.add(this.sunLight);
 
-    // 4. Camera fill light for front-facing facets (non-decaying fill)
-    this.cameraFillLight = new THREE.PointLight(0xf1f5f9, 1.2, 0, 0);
-    this.scene.add(this.cameraFillLight);
-
     // Submodules
     this.gaussians = new GaussianLayer();
     this.terrain = new VoxelTerrain();
@@ -136,7 +131,6 @@ export class Map3DScene {
       this.camera.far = far;
       this.camera.updateProjectionMatrix();
     }
-    this.cameraFillLight.position.copy(this.camera.position);
 
     // Update sunlight focal point to target
     this.sunLight.target.position.copy(this.target);
