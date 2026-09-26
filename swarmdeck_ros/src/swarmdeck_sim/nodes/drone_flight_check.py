@@ -384,21 +384,33 @@ def recover_from_ego(
     """The EGO failure path, in order: cancel EGO; switch the bridge to the
     adapter and hold at the current pose; land vertically in place; disarm.
 
-    Every stage runs even when an earlier one raised; errors are logged and
-    returned. `land_until(deadline)` returns True on a confirmed touchdown
-    and False at the deadline, LANDING_TIMEOUT_S after the landing starts. A
-    landing that raises is retried until that deadline, so disarm never comes
-    before a confirmed touchdown or the deadline. Returns {"touchdown",
-    "landing_timed_out", "errors"}.
+    Every stage runs even when an earlier one raised. `land_until(deadline)`
+    returns True on a confirmed touchdown and False at the deadline,
+    LANDING_TIMEOUT_S after the landing starts. A landing that raises is
+    retried, after `pause`, until that one deadline, so disarm is attempted
+    only after a confirmed touchdown or the deadline.
+
+    Errors from any stage or from `pause` are recorded and continue the
+    recovery; each distinct error is logged once, best-effort (a failing
+    `log` is ignored), and counted rather than repeated. Returns
+    {"touchdown", "landing_timed_out", "errors"}.
     """
-    errors = []
+    counts = {}  # error -> occurrences, in first-seen order
+
+    def record(name, exc):
+        error = f"{name}: {describe_exception(exc)}"
+        counts[error] = counts.get(error, 0) + 1
+        if counts[error] == 1:
+            try:
+                log(f"EGO recovery: {error}")
+            except (Exception, KeyboardInterrupt):
+                pass
 
     def stage(name, action):
         try:
             return action()
         except (Exception, KeyboardInterrupt) as exc:
-            errors.append(f"{name}: {describe_exception(exc)}")
-            log(f"EGO recovery: {errors[-1]}")
+            record(name, exc)
             return None
 
     stage("cancel", cancel)
@@ -410,12 +422,15 @@ def recover_from_ego(
         if landed is not None or clock() >= deadline:
             touchdown = landed is True
             break
-        pause(LANDING_STEP_S)
+        stage("retry pause", lambda: pause(LANDING_STEP_S))
     stage("disarm", disarm)
     return {
         "touchdown": touchdown,
         "landing_timed_out": not touchdown,
-        "errors": errors,
+        "errors": [
+            error if count == 1 else f"{error} (x{count})"
+            for error, count in counts.items()
+        ],
     }
 
 
@@ -425,31 +440,33 @@ def touchdown_confirmed(samples, now, setpoint_z, z0):
 
     Only distinct samples count: a sample's time is its stamp, or its receipt
     time without one, and a sample no newer than the one before is dropped.
-    The newest must be at most TOUCHDOWN_FRESH_S old; the history must reach
-    back TOUCHDOWN_HOLD_S from it with at least TOUCHDOWN_MIN_SAMPLES samples,
-    no gap over TOUCHDOWN_MAX_GAP_S and only finite heights. Over that
-    window the height stays within TOUCHDOWN_Z_BAND_M, at most
+    The newest retained sample must have arrived at most TOUCHDOWN_FRESH_S
+    ago; the history must reach back TOUCHDOWN_HOLD_S from it with at least
+    TOUCHDOWN_MIN_SAMPLES samples, no gap over TOUCHDOWN_MAX_GAP_S and only
+    finite heights. Over that window the height stays within TOUCHDOWN_Z_BAND_M, at most
     TOUCHDOWN_HEIGHT_MAX_M above `z0`, with the setpoint at least
     TOUCHDOWN_SETPOINT_BELOW_M below the drone. Stale, sparse or non-finite
     odometry is never a touchdown.
     """
-    if not samples or now - samples[-1][0] > TOUCHDOWN_FRESH_S:
-        return False
-    distinct = []
+    distinct = []  # (sample time, receipt time, z)
     for receipt, stamp, z in samples:
         t = stamp if stamp is not None else receipt
         if not distinct or t > distinct[-1][0]:
-            distinct.append((t, z))
-    newest_t, z = distinct[-1]
+            distinct.append((t, receipt, z))
+    # Freshness is that of the newest retained sample: a duplicate or
+    # out-of-order arrival must not refresh a stale history.
+    if not distinct or now - distinct[-1][1] > TOUCHDOWN_FRESH_S:
+        return False
+    newest_t, _receipt, z = distinct[-1]
     start = None
-    for i, (t, _z) in enumerate(distinct):
+    for i, (t, _receipt, _z) in enumerate(distinct):
         if t <= newest_t - TOUCHDOWN_HOLD_S + 1e-9:
             start = i
     if start is None:
         return False
     window = distinct[start:]
-    times = [t for t, _z in window]
-    heights = [height for _t, height in window]
+    times = [t for t, _receipt, _z in window]
+    heights = [height for _t, _receipt, height in window]
     return (
         len(window) >= TOUCHDOWN_MIN_SAMPLES
         and all(math.isfinite(height) for height in heights)

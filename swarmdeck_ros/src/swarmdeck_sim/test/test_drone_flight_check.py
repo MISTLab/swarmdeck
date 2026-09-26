@@ -267,6 +267,8 @@ class EgoRecorder:
         self.logged = []
         self.deadline = None
         self.disarmed_at = None
+        self.pause = self.clock.advance
+        self.log = self.logged.append
 
     def act(self, name):
         self.calls.append(name)
@@ -310,8 +312,8 @@ class EgoRecorder:
             land_until=self.land_until,
             disarm=self.disarm,
             clock=self.clock,
-            pause=self.clock.advance,
-            log=self.logged.append,
+            pause=lambda seconds: self.pause(seconds),
+            log=lambda message: self.log(message),
         )
 
     def run(self, legs=None):
@@ -442,6 +444,61 @@ def test_a_landing_timeout_still_disarms_last_and_is_a_failure():
         assert words in failures
 
 
+def raising(exc):
+    def action(*_args):
+        raise exc
+
+    return action
+
+
+@pytest.mark.parametrize("raised", [RuntimeError("executor"), KeyboardInterrupt()])
+def test_a_throwing_retry_pause_still_lands_until_the_deadline_then_disarms(raised):
+    ego = EgoRecorder(["timeout"], faults={"land": [RuntimeError("down")] * 10_000})
+    ego.pause = raising(raised)
+    _, _, recovery = ego.run()
+    assert ego.stages() == list(EgoRecorder.STAGES)
+    assert recovery["touchdown"] is False and ego.disarmed_at >= ego.deadline
+    pause_error = f"retry pause: {check.describe_exception(raised)}"
+    assert any(error.startswith(pause_error) for error in recovery["errors"])
+    # Repeats are counted, not listed: one entry per distinct error.
+    assert len(recovery["errors"]) == 2
+
+
+def test_a_throwing_retry_pause_still_retries_the_landing_to_touchdown():
+    ego = EgoRecorder(["timeout"], faults={"land": [RuntimeError("down")] * 3})
+    ego.pause = raising(RuntimeError("executor"))
+    _, _, recovery = ego.run()
+    assert recovery["touchdown"] is True
+    assert ego.calls.count("land") == 4
+    last_landing = max(i for i, call in enumerate(ego.calls) if call == "land")
+    assert ego.calls.index("disarm") > last_landing
+    assert ego.disarmed_at < ego.deadline
+
+
+@pytest.mark.parametrize("touchdown", [True, False])
+def test_a_throwing_logger_never_stops_the_recovery(touchdown):
+    ego = EgoRecorder(
+        ["timeout"],
+        faults={
+            "cancel": [RuntimeError("no publisher")],
+            "land": [KeyboardInterrupt()],
+        },
+        touchdown=touchdown,
+    )
+    ego.log = raising(RuntimeError("stderr closed"))
+    _, _, recovery = ego.run()
+    assert ego.stages() == list(EgoRecorder.STAGES)
+    assert recovery["touchdown"] is touchdown
+    assert recovery["errors"] == [
+        "cancel: RuntimeError: no publisher",
+        "landing: KeyboardInterrupt",
+    ]
+    if touchdown:
+        assert ego.disarmed_at < ego.deadline
+    else:
+        assert ego.disarmed_at >= ego.deadline
+
+
 def test_ctrl_c_during_the_recovery_is_deferred_until_it_ends():
     previous = signal.getsignal(signal.SIGINT)
     ego = EgoRecorder(["timeout"])
@@ -511,6 +568,21 @@ def test_a_late_out_of_order_message_neither_confirms_nor_hides_touchdown():
     # A stale message stamped 0.0 arrives last; it is not the newest sample.
     late = RESTING + [(1.02, 0.0, 0.9)]
     assert check.touchdown_confirmed(late, 1.05, setpoint_z=-0.48, z0=0.0)
+
+
+def test_a_duplicate_arrival_does_not_refresh_a_stale_history():
+    # The reviewer's case: a 10 Hz resting history, its last sample received
+    # at 1.0 s, then at 2.0 s a duplicate of an old stamp.
+    history = [(i / 10, 10 + i / 10, 0.2) for i in range(11)]
+    assert check.touchdown_confirmed(history, 1.0, setpoint_z=-0.2, z0=0.0)
+    duplicate = history + [(2.0, 11.0, 0.2)]
+    assert not check.touchdown_confirmed(duplicate, 2.0, setpoint_z=-0.2, z0=0.0)
+
+
+def test_an_out_of_order_arrival_does_not_refresh_a_stale_history():
+    history = [(i / 10, 10 + i / 10, 0.2) for i in range(11)]
+    late = history + [(2.0, 10.5, 0.2)]
+    assert not check.touchdown_confirmed(late, 2.0, setpoint_z=-0.2, z0=0.0)
 
 
 class FakeDescent:
