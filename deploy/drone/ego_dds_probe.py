@@ -118,7 +118,7 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     import rclpy
-    from geometry_msgs.msg import PoseStamped
+    from geometry_msgs.msg import PointStamped, PoseStamped
     from nav_msgs.msg import Odometry
     from quadrotor_msgs.msg import PositionCommand
     from sensor_msgs.msg import PointCloud2, PointField
@@ -130,6 +130,7 @@ def main(argv=None) -> int:
     frame = f"{robot}/odom"
     goal_topic = args.goal_topic or f"/{robot}/ego/goal"
     pub_odom = node.create_publisher(Odometry, f"/{robot}/odom", 10)
+    pub_origin = node.create_publisher(PointStamped, f"/{robot}/scan/origin_odom", 10)
     pub_cloud = node.create_publisher(PointCloud2, f"/{robot}/scan/points_odom", 10)
     pub_goal = node.create_publisher(PoseStamped, goal_topic, 10)
     state = {"pos": [0.0, 0.0, args.start_z], "vel": [0.0, 0.0, 0.0], "leg": 0}
@@ -180,8 +181,9 @@ def main(argv=None) -> int:
 
     def publish_cloud() -> None:
         points = corridor_points(state["pos"][0])
+        stamp = node.get_clock().now().to_msg()
         cloud = PointCloud2()
-        cloud.header.stamp = node.get_clock().now().to_msg()
+        cloud.header.stamp = stamp
         cloud.header.frame_id = frame
         cloud.height, cloud.width = 1, len(points)
         cloud.fields = fields
@@ -190,6 +192,11 @@ def main(argv=None) -> int:
         cloud.is_dense = True
         cloud.data = pack_xyz(points)
         pub_cloud.publish(cloud)
+        origin = PointStamped()
+        origin.header.stamp = stamp
+        origin.header.frame_id = frame
+        origin.point.x, origin.point.y, origin.point.z = state["pos"]
+        pub_origin.publish(origin)
 
     def send_goal() -> None:
         x, y, z = goals[state["leg"] % 2]

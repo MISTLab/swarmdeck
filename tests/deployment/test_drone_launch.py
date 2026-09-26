@@ -40,6 +40,7 @@ def test_ego_reads_the_drones_own_odometry_and_odom_frame_cloud(drone_launch):
     assert remaps["odom_world"] == "/robot_4/odom"
     assert remaps["grid_map/odom"] == "/robot_4/odom"
     assert remaps["grid_map/cloud"] == "/robot_4/scan/points_odom"
+    assert remaps["grid_map/cloud_origin"] == "/robot_4/scan/origin_odom"
     # Drones share trajectories with each other on one topic.
     assert remaps["planning/broadcast_bspline_from_planner"] == "/ego/broadcast_bspline"
     assert remaps["planning/broadcast_bspline_to_planner"] == "/ego/broadcast_bspline"
@@ -77,6 +78,13 @@ def test_planner_speed_and_frame_come_from_the_caller(drone_launch):
     assert params["manager/max_acc"] == 3.5
     assert params["manager/drone_id"] == 1
     assert params["grid_map/frame_id"] == "robot_4/odom"
+    assert (
+        params["grid_map/window_size_x"],
+        params["grid_map/window_size_y"],
+        params["grid_map/window_size_z"],
+    ) == (24.0, 24.0, 8.0)
+    assert params["grid_map/resolution"] == 0.1
+    assert not any(key.startswith("grid_map/map_size") for key in params)
     assert params["fsm/flight_type"] == 1  # goals from a topic
 
 
