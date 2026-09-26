@@ -151,10 +151,12 @@ second run on the same stack never engages `ego`. That run fails on
 
 ### Results
 
-Chosen lead: **1.0 s**. At 5 m/s its p95 is 5.96 m, against 7.02 m with no
-lead. Both are far above the 0.5 m "too large" bound; see the notes below.
+Chosen lead: **1.0 s**, reselected after the lag fix: 5 m/s p95 **4.01 m**
+versus **5.80 m** with no lead. The original discontinuous-start check still
+exceeds the 0.5 m bound. The steady-state bias is fixed; start-up dynamics and
+10 Hz observation age remain. See "Lag investigation" below.
 
-All runs were on tuf (RTX 4070, `--render gpu`, `--odometry drift`) from the
+The historical runs below were on tuf (RTX 4070, `--render gpu`, `--odometry drift`) from the
 `~/swarmdeck-ws/drone-scout` worktree, with images built at `ARGOS_REF`
 `335a2ce2` and `EGO_REV` `7d2e98a`. `/clock` ran at 10 Hz, which is real time.
 Each check covered 107 s of simulated time in about 108 s of wall time.
@@ -180,22 +182,104 @@ height relative to the start.
 - **The wall.** Every valid run reports both a contact on
   `/robot_0/flight/collision` and a ground-truth stall. The drone stops at
   world y 5.21 to 5.24, never past the wall at 5.5.
-- **Tracking is far worse than the 0.5 m bound, with either lead.** At a
-  steady 3 m/s with the 1.0 s lead (a separate time-series probe, not the
-  check), the drone flies at the commanded speed but 1.9 m behind the command.
-  Its setpoint, `/robot_0/flight/target_pose`, correctly runs 3 m ahead of
-  the command.
-  - A proportional position loop with a 1 s lead should close that gap to
-    about zero. A constant 1.9 m (about 0.63 s) therefore means the Jolt
-    controller acts on a setpoint that is older than the one published.
-  - A step in the adapter setpoint first tilts the drone about 0.3 s later in
-    simulated time.
-  - At 5 m/s the line starts at full speed from rest and lasts only 4.8 s. The
-    acceleration transient dominates the p95 there, and the lead cannot
-    shorten it: the flight system caps horizontal speed at 5.5 m/s.
-  - EGO's own trajectories are limited to 3 m/s², so this line is harsher than
-    what EGO flies.
-- `/robot_0/ground_truth` twist is NaN while the drone hovers still. It was NaN
-  in 98 of 100 messages. The ARGoS bridge's finite-differenced angular velocity
-  comes from `ToAngleAxis` of an identity rotation. The check reads positions
-  only, so it is unaffected.
+- The historical steady 3 m/s error was about 1.9 m despite fresh setpoints.
+  **The inference that all of this was transport delay was incorrect.** The
+  dominant error was biased attitude derivative feedback in Jolt, below.
+- Historical stationary ground-truth twist contained NaNs. This is now fixed
+  in SwarmDeck's finite-differenced angular velocity, below.
+
+### Lag investigation (2026-09-26)
+
+Flight-check revision `59cb6a9`, ARGoS **`90a4c804`**. Only the ARGoS image
+was rebuilt; the existing drone image was retained. These are scripted
+PositionCommands, not EGO-generated flights. Every check used a fresh stack
+in `~/swarmdeck-ws/drone-scout`, GPU rendering and drifting odometry, followed
+by `sim-up --down`.
+
+| Lead | 3 m/s mean / p95 / max (m) | 5 m/s mean / p95 / max (m) | Hover z std (m) | Wall max y (contact / stall) | Landed height (m) |
+|---|---|---|---|---|---|
+| 0 | 3.313 / 3.503 / 3.511 | 5.434 / 5.802 / 5.844 | 0.02471 | 5.225 (yes / yes) | -0.00218 |
+| 1.0 | 0.522 / 1.589 / 2.103 | 3.114 / 4.012 / 4.201 | 0.02494 | 5.226 (yes / yes) | -0.00199 |
+
+Both exit 0: EGO inputs present, take-off, hover, wall and landing gates pass.
+Hover drift is below 0.001 m; odom/IMU/lidar/camera rates are approximately
+10/10/10/5 Hz. Exact hover z std is slightly above the historical
+0.023/0.024 m, still below the 0.05 m gate; the altitude controller is unchanged.
+Steady real-time factor from exchange timestamps is 1.000 before and after
+(the independent `/clock` probes including startup give 1.001 and 1.004).
+All 2,600 monitored ground-truth twists are finite, including at rest.
+
+**Where the lag was.** Same-host monotonic traces correlated ROS callbacks,
+command packets, ARGoS receipt and the controller's `SetTargetPosition`:
+
+| Stage | Before median / p95 (ms) | After, lead 1 median / p95 (ms) |
+|---|---|---|
+| ROS publish → callback | 0.273 / 0.453 | 0.286 / 0.489 |
+| Latest callback → packet | 16.56 / 17.19 | 4.48 / 5.36 |
+| Packet → ARGoS receipt | 99.77 / 100.68 | 11.98 / 16.65 |
+| Receipt → SetTargetPosition | 12.28 / 15.85 | 0.156 / 0.274 |
+| Selected setpoint publish → SetTargetPosition | 128.79 / 132.66 | 16.85 / 22.56 |
+
+The latest sample is selected at each 10 Hz exchange; these ages do not count
+samples superseded before selection or the subsequent 100 ms hold interval.
+QoS/executor backlog was **not** the dominant cause; neither was changed.
+A rare 334 ms callback-age outlier occurred in the lead-0 run, not a sustained
+queue. Commands now drain every 100 Hz simulator tick in streaming mode;
+sensor exchange bandwidth and lockstep behavior are unchanged.
+
+The larger error was in Jolt's roll/pitch target-rate feedforward. At 3 m/s,
+10 Hz position commands jump by 0.3 m. The 1 ms physics step differentiates
+the corresponding pitch jump to about +92 rad/s, clipping it to +3, but
+retains the approximately -0.917 rad/s derivative between commands. This
+asymmetry produces a DC bias equivalent to roughly **0.5 s / 1.5 m**, not
+an old setpoint. A native no-ROS staircase regression measured **1.614 m**
+steady error. Derivative on measured angular velocity, with roll/pitch gains
+50/10 to separate the attitude and velocity bandwidths, reduces that to
+**0.178 m** (max 0.179 m), the remaining sample-and-hold error. Yaw is unchanged.
+The fast corridor test now returns to commanded y=0 rather than remaining
+friction-wedged near y=0.4; its 0.3 m tolerance and safety gates are unchanged.
+All 85 Jolt/drone tests pass. Instrumented native flights stay below torque
+and thrust limits: peak 0.273/0.5721 Nm and 13.266/15 N; at 5 m/s,
+0.0543 Nm and 8.353 N.
+
+**Remaining dynamics, not a claim of universal physical impossibility.**
+The corrected native model, even with zero ROS transport, has 3 m/s p95
+0.925 m over the check's t>1 s window: at t=1 s it has moved only 1.514 m
+against a 3 m command. Live steady tracking is around 0.48 m in the 10 Hz
+reported odometry (some of that is observation age), rather than about 2 m.
+At 5 m/s, the live drone reaches about 5.5 m/s at 1.5 s, already about 4 m
+behind; only 0.5 m/s spare speed remains to recover before the 4.8 s line ends.
+The 0.5 m whole-line target is not achieved with the prescribed lead choices
+and this start-from-rest script. This does not prove it impossible with other
+trajectories or controllers.
+
+An additional fresh-stack diagnostic used an acceleration-limited start at
+EGO's configured **3 m/s²**, lead 1.0, without changing the reference check:
+
+| Speed | Whole-line mean / p95 / max (m), including start | Settled mean / p95 / max (m) |
+|---|---|---|
+| 3 m/s | 0.474 / 1.081 / 1.307 | 0.384 / 0.509 / 0.515 |
+| 5 m/s | 0.869 / 1.556 / 1.756 | 0.643 / 0.853 / 0.875 |
+
+"Settled" starts 3 s after the acceleration ramp ends; errors use the latest
+10 Hz odometry as the original check does. All other flight gates pass. The
+3 m/s mean steady error is below 0.5 m, but whole-line p95 is still above
+0.6 m. No further gain or lead tuning was done. Real EGO flights and clearance
+validation remain necessary before claiming 0.5 m tracking in tunnels.
+
+**Stationary twist.** The actual failure is `acos(w)` in `ToAngleAxis` when
+roundoff puts a near-identity delta quaternion's w slightly above 1 with a
+nonzero vector part (exact identity is already guarded upstream). The bridge
+now uses `2*atan2(norm(vector), w)`, with a zero-vector guard and shortest-angle
+folding. Unit tests cover near identity, identity, quaternion sign and signed
+turns. This prevents angular NaNs spreading into base-link linear velocity.
+
+**Tracing again.** Set `SWARMDECK_FLIGHT_TRACE=1` on `sim-up`. Both `sim` and
+`argos` emit `FLIGHT_TRACE stage robot monotonic_ns ...`. Callback records
+carry wall-clock publication age and odom x; packet records carry observation
+tick, world x and odom x; exchange/controller records carry packet/current
+tick and home x. `position`/`velocity` records give contemporaneous home-frame
+x / world-frame vx. Tracing is off by default and does not change the protocol.
+
+The arming safety fix was also checked live: an external disarm after armed
+acknowledgement makes the check exit 2, and no later True arm command appears.
