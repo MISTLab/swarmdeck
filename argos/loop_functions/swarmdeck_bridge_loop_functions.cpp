@@ -616,6 +616,10 @@ void CSwarmdeckBridgeLoopFunctions::HandleCommands(UInt32) {
                                  fFlightTarget[3], sOrigin.Position, sOrigin.Orientation,
                                  *m_vecFlightSystems[r], cHomeTarget, fHomeYaw);
                FlightTrace("exchange", strId, unCmdTick, cHomeTarget.GetX());
+               FlightTrace("position", strId, GetSpace().GetSimulationClock(),
+                           m_vecFlightSystems[r]->GetPositionReading().GetX());
+               FlightTrace("velocity", strId, GetSpace().GetSimulationClock(),
+                           m_vecFlightSystems[r]->GetVelocityReading().GetX());
                m_vecControllers[r]->SetFlightCommand(cHomeTarget, fHomeYaw, unArmed != 0);
             }
             break;
