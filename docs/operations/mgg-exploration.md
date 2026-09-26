@@ -26,7 +26,7 @@ is called merely by launching the dashboard or containers.
 
 MGG is built from the `ros2` branch of
 [MGGPlanner](https://github.com/MISTLab/MGGPlanner), currently pinned at commit
-`4777a174a6028ee5a11017e84be551d49a222223` (MOLA grid cells in a flat hash table,
+`33b22719dd1ce363e40f7180f0d616871c1dd302` (MOLA grid cells in a flat hash table,
 see [performance](performance.md), and roadmap sharing between planners with live
 transforms, see "Roadmap sharing" below; exploration paths join the roadmap at
 their first linkable pose, and path ends keep room for a ground robot to turn plus
@@ -35,8 +35,9 @@ see "Route-end clearance" below; routes cannot cross ground sloping sideways pas
 `max_cross_slope`, and exploration paths turn sharply only on level ground with room
 to turn in place; the ground under the whole footprint must not tilt or step too far,
 a boxed-in robot drives straight out, a ground robot never drives or turns onto
-unobserved ground except in the blind disk at its start, its gain counts only up
-to 0.8 m above its floor and paths prefer its current heading, see "Slopes and
+unobserved ground except in the blind disk at its start (a short gap between
+observed ground on a ramp counts as ground), its gain is cast from its lidar's
+mount height and paths prefer its current heading, see "Slopes and
 turns" below; merged peers' frontiers are re-checked only near the robot, see
 "Roadmap sharing" below; the global graph is
 rebuilt from the robot's own trajectory when it cannot reach the robot, see
@@ -508,11 +509,18 @@ critic yet.
   drop. Without a keyframe trajectory this does not apply.
 - **Measured tilt at the robot:** where the slope at the robot's own position is
   unknown, MGG uses the tilt from its odometry, if that is below 8 degrees.
-- **Gain height cap:** a ground robot's gain counts only up to
-  `PlanningParams.gain_max_height_above_ground` (default 0.8 m, 0 = off) above
-  its floor. The planner grid leaves the air above that unknown even in explored
-  rooms, so counting it made explored rooms look unexplored. Aerial robots are
-  unchanged.
+- **Gain from the lidar:** a ground robot's gain rays start at its lidar,
+  `SensorParams.<sensor>.mount_height` over the ground under the viewpoint
+  (simulation: base height + lidar height, Bunker 0.72 m, Scout 0.4525 m, Spot
+  0.97 m; 0 keeps rays at the viewpoint). There is no height cap: the old 0.8 m
+  `gain_max_height_above_ground` existed only because the planner grid carved
+  few rays and left explored air unknown, which the full per-keyframe carve now
+  fixes. Aerial robots are unchanged.
+- **Ramp crests:** a short gap in observed ground (at most 3 cells) between
+  two observed cells at a drivable grade counts as ground, unless observed free
+  space lies 0.3 to 5 m below it. A path end on a measured slope above 8 degrees
+  needs no turning room itself, but must have a vertex with room to turn
+  within 2 m back along its path; the robot descends in steps of at most 2 m.
 - **Heading preference (scoring):** path scoring prefers the robot's current
   heading, with `PlanningParams.path_direction_penalty` 1.0 (MGG's default;
   hardware sets it too). An exploration target overrides the heading with the

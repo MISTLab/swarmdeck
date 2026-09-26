@@ -165,6 +165,9 @@ def generate_launch_description():
             [spec.length, spec.width, 2 * spec.base_height],
             {
                 "SensorParams.VLP16.center_offset": [spec.lidar_x, 0.0, spec.lidar_z],
+                # Gain rays start at the lidar, this high over the ground
+                # under each viewpoint.
+                "SensorParams.VLP16.mount_height": spec.base_height + spec.lidar_z,
                 **sensor_overrides,
                 "PlanningParams.max_ground_height": spec.base_height
                 + spec.max_step_height

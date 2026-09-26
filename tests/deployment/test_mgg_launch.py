@@ -504,6 +504,10 @@ def test_sim_terrain_limits_are_per_platform(launch_module, monkeypatch, tmp_pat
     assert [p["PlanningParams.viewpoint_clearance_margin"] for p in planners] == (
         pytest.approx([0.1, 0.1])
     )
+    # Gain rays start at each platform's lidar height over the ground.
+    assert [p["SensorParams.VLP16.mount_height"] for p in planners] == (
+        pytest.approx([0.72, 0.97])
+    )
 
 
 def test_viewpoint_clearance_margin_is_mgg_default(
