@@ -1,4 +1,5 @@
 """A streaming command arriving between observations must reach the next tick."""
+
 import os
 from pathlib import Path
 import socket
@@ -14,7 +15,7 @@ def check(argos, library):
         root = Path(directory)
         path = str(root / "bridge.sock")
         config = root / "test.argos"
-        config.write_text(f'''<argos-configuration>
+        config.write_text(f"""<argos-configuration>
   <framework><system threads="0"/><experiment length="1" ticks_per_second="100" random_seed="7"/></framework>
   <controllers><swarmdeck_robot_controller id="c" library="{library}">
     <actuators><drone_flight_system implementation="default"/></actuators><sensors/>
@@ -28,13 +29,17 @@ def check(argos, library):
   </drone></arena>
   <physics_engines><jolt id="jolt" iterations="10"><floor/><gravity g="9.81"/></jolt></physics_engines>
   <media/>
-</argos-configuration>''')
+</argos-configuration>""")
         with socket.socket(socket.AF_UNIX) as server, (root / "log").open("w+") as log:
             server.bind(path)
             server.listen(1)
             server.settimeout(10)
-            process = subprocess.Popen([argos, "-zc", str(config)], stdout=log,
-                                       stderr=log, env=dict(os.environ, SWARMDECK_FLIGHT_TRACE="1"))
+            process = subprocess.Popen(
+                [argos, "-zc", str(config)],
+                stdout=log,
+                stderr=log,
+                env=dict(os.environ, SWARMDECK_FLIGHT_TRACE="1"),
+            )
             try:
                 connection, _ = server.accept()
                 with connection:
@@ -45,7 +50,9 @@ def check(argos, library):
                     # Wait past the observation tick. No next observation for 100 ms.
                     time.sleep(0.025)
                     command = b"SDCM2" + struct.pack("<II", tick, 1)
-                    command += b"\x07robot_0" + struct.pack("<ffBB4dBB", 0, 0, 0, 1, 2, 0, 1, 0, 0, 0)
+                    command += b"\x07robot_0" + struct.pack(
+                        "<ffBB4dBB", 0, 0, 0, 1, 2, 0, 1, 0, 0, 0
+                    )
                     connection.sendall(command)
                     # Drain observations so the simulator can finish normally.
                     while connection.recv(4096):
@@ -57,12 +64,19 @@ def check(argos, library):
                 process.wait()
             log.seek(0)
             text = log.read()
-            controllers = [line.split("FLIGHT_TRACE ")[1].split() for line in text.splitlines()
-                           if "FLIGHT_TRACE controller " in line]
+            controllers = [
+                line.split("FLIGHT_TRACE ")[1].split()
+                for line in text.splitlines()
+                if "FLIGHT_TRACE controller " in line
+            ]
             assert controllers, text
             first_tick = int(controllers[0][3])
-            assert first_tick <= tick + 5, f"command waited for exchange: observation {tick}, controller {first_tick}"
-            print(f"observation tick {tick}, command +25 ms, controller tick {first_tick}")
+            assert (
+                first_tick <= tick + 5
+            ), f"command waited for exchange: observation {tick}, controller {first_tick}"
+            print(
+                f"observation tick {tick}, command +25 ms, controller tick {first_tick}"
+            )
 
 
 if __name__ == "__main__":
