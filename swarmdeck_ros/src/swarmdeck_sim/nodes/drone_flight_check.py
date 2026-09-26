@@ -258,17 +258,23 @@ def main(argv=None) -> int:
     def ego_subscriptions():
         """The EGO planner's subscribed topics (`ros2 node info`), or None."""
         namespace = EGO_NAMESPACE_TEMPLATE.format(robot=r)
-        if not spin_for(
-            10.0,
-            until=lambda: (EGO_NODE, namespace) in node.get_node_names_and_namespaces(),
-        ):
-            return None
-        return sorted(
-            topic
-            for topic, _types in node.get_subscriber_names_and_types_by_node(
-                EGO_NODE, namespace
+        seen = [None]
+
+        def complete():
+            # A node's name is discovered before its endpoints (measured: an
+            # empty list 2 s into a young stack), so wait for the inputs.
+            if (EGO_NODE, namespace) not in node.get_node_names_and_namespaces():
+                return False
+            seen[0] = sorted(
+                topic
+                for topic, _types in node.get_subscriber_names_and_types_by_node(
+                    EGO_NODE, namespace
+                )
             )
-        )
+            return not missing_ego_inputs(r, seen[0])
+
+        spin_for(15.0, until=complete)
+        return seen[0]
 
     spin_for(20.0, until=lambda: state["odom"] is not None and state["truth"])
     if state["odom"] is None or state["truth"] is None:
