@@ -22,7 +22,12 @@ With --ego, EGO-Planner flies instead of the scripted lines and wall: after
 the hover, the bridge switches to `ego` and the check sends EGO_LEGS as goals
 on /<robot>/ego/goal (through the gate into the tunnel and back), recording
 traj_server's command rate, gaps and ages, EGO's replan rate and FSM states,
-and collisions; then the adapter takes over again for the landing.
+and collisions; then the adapter takes over again for the landing. A leg
+timeout, a collision, an exception or Ctrl-C during the EGO phase stops the
+goals and runs the failure path instead: cancel EGO, switch the bridge to
+the adapter and hold at the current pose, land vertically in place, and
+disarm once touchdown is confirmed or the landing times out. The report
+names the failure and the check exits 2.
 
 The wall counts as hit when ARGoS reports a contact or when ground truth shows
 the drone stalled at the wall with its setpoint beyond it: ARGoS's contact
@@ -219,6 +224,23 @@ EGO_THRESHOLDS = {
 # Odometry-frame goals: through the gate into the tunnel and back.
 EGO_LEGS = [(26.0, 0.0), (2.0, 0.0)]
 EGO_ARRIVAL_M = 0.5
+EGO_LEG_TIMEOUT_S = 60.0
+# The EGO failure path: an adapter hold at the current pose, then a vertical
+# landing in place, the setpoint descending at the landing speed but never
+# more than LANDING_SETPOINT_BELOW_MAX_M below the drone.
+EGO_RECOVERY_HOLD_S = 2.0
+LANDING_SPEED_MPS = 0.3
+LANDING_SETPOINT_BELOW_MAX_M = 0.5
+LANDING_TIMEOUT_S = 30.0
+DISARM_REPEAT_S = 3.0
+# Touchdown: for TOUCHDOWN_HOLD_S the height stays within TOUCHDOWN_Z_BAND_M,
+# at most TOUCHDOWN_HEIGHT_MAX_M above the start height, while the setpoint
+# sits at least TOUCHDOWN_SETPOINT_BELOW_M below the drone: it rests on
+# something rather than hovering.
+TOUCHDOWN_HOLD_S = 1.0
+TOUCHDOWN_Z_BAND_M = 0.02
+TOUCHDOWN_HEIGHT_MAX_M = 0.3
+TOUCHDOWN_SETPOINT_BELOW_M = 0.3
 
 
 def command_stats(arrivals, stamps):
@@ -250,7 +272,68 @@ def ego_failures(ego):
         failures.append(f"command age p99 {commands['age_p99_s']:.3f} s")
     if not ego["replan_rate_hz"] >= EGO_THRESHOLDS["replan_rate_hz_min"]:
         failures.append(f"replan rate {ego['replan_rate_hz']:.2f} Hz")
+    if ego.get("failure"):
+        failures.append(f"EGO flight stopped: {ego['failure']}")
+    recovery = ego.get("recovery")
+    if recovery is not None and not recovery["touchdown"]:
+        failures.append("landing timed out; disarmed without a confirmed touchdown")
     return failures
+
+
+def fly_ego_legs(legs, fly_leg, recover):
+    """Fly `legs` in order with `fly_leg(goal)`, which returns "reached",
+    "timeout" or "collision".
+
+    The first failure stops the legs, with no further goals. After a failure,
+    an exception or an interruption (KeyboardInterrupt), `recover()` runs
+    before this returns. Returns (legs reached, the failure or None, what
+    `recover()` returned or None); anything other than Exception and
+    KeyboardInterrupt propagates after `recover()`.
+    """
+    reached, failure, recovery = 0, None, None
+    completed = False
+    try:
+        for number, goal in enumerate(legs, start=1):
+            outcome = fly_leg(goal)
+            if outcome != "reached":
+                failure = f"{outcome} on leg {number}"
+                break
+            reached += 1
+        completed = failure is None
+    except (Exception, KeyboardInterrupt) as exc:
+        cause = ": ".join(filter(None, (type(exc).__name__, str(exc))))
+        failure = f"interrupted on leg {reached + 1}: {cause}"
+    finally:
+        if not completed:
+            recovery = recover()
+    return reached, failure, recovery
+
+
+def recover_from_ego(cancel, adapter_hold, land_in_place, disarm):
+    """The EGO failure path, in order: cancel EGO; switch the bridge to the
+    adapter and hold at the current pose; land vertically in place; disarm,
+    which the landing allows only after touchdown or its timeout. Returns
+    whether touchdown was confirmed."""
+    cancel()
+    adapter_hold()
+    touchdown = land_in_place()
+    disarm()
+    return touchdown
+
+
+def resting_on_ground(track, setpoint_z, z0):
+    """Whether odometry heights `track`, (time, z) pairs over at least
+    TOUCHDOWN_HOLD_S, show a touchdown with the landing setpoint at
+    `setpoint_z` and the start height `z0` (see TOUCHDOWN_HOLD_S)."""
+    if not track or track[-1][0] - track[0][0] < TOUCHDOWN_HOLD_S - 1e-9:
+        return False
+    end, z = track[-1]
+    recent = [height for t, height in track if t >= end - TOUCHDOWN_HOLD_S - 1e-9]
+    return (
+        max(recent) - min(recent) <= TOUCHDOWN_Z_BAND_M
+        and z - z0 <= TOUCHDOWN_HEIGHT_MAX_M
+        and z - setpoint_z >= TOUCHDOWN_SETPOINT_BELOW_M
+    )
 
 
 def run_check(argv=None) -> int:
@@ -272,10 +355,13 @@ def run_check(argv=None) -> int:
     from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
     from rosgraph_msgs.msg import Clock
     from sensor_msgs.msg import Image, Imu, PointCloud2
-    from std_msgs.msg import Bool, String
+    from rclpy.signals import SignalHandlerOptions
+    from std_msgs.msg import Bool, Empty, String
     from traj_utils.msg import Bspline
 
-    rclpy.init()
+    # rclpy's SIGINT handler shuts the context down, and the EGO failure path
+    # could then not publish: keep Python's KeyboardInterrupt instead.
+    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
     node = rclpy.create_node("drone_flight_check")
     r = args.robot
     latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
@@ -350,6 +436,7 @@ def run_check(argv=None) -> int:
         10,
     )
     pub_goal = node.create_publisher(PoseStamped, f"/{r}/ego/goal", 10)
+    pub_cancel = node.create_publisher(Empty, f"/{r}/ego/cancel", 10)
     ego_log = {"arrivals": [], "stamps": [], "bsplines": [], "states": []}
 
     def on_ego_command(msg):
@@ -372,22 +459,26 @@ def run_check(argv=None) -> int:
         latched,
     )
 
-    def spin_for(seconds, until=None):
+    def spin_for(seconds, until=None, guarded=True):
         end = time.monotonic() + seconds
         while time.monotonic() < end:
             rclpy.spin_once(node, timeout_sec=0.01)
-            arm_guard.command(time.monotonic())  # abort even during an ego line
+            if guarded:
+                arm_guard.command(time.monotonic())  # abort even during an ego line
             if until is not None and until():
                 return True
         return False
 
-    def setpoint(x, y, z):
-        arm = arm_guard.command(time.monotonic())
+    def publish_setpoint(x, y, z):
         msg = PoseStamped()
         msg.header.frame_id = f"{r}/odom"
         msg.pose.position.x, msg.pose.position.y, msg.pose.position.z = x, y, z
         msg.pose.orientation.w = 1.0
         pub_setpoint.publish(msg)
+
+    def setpoint(x, y, z):
+        arm = arm_guard.command(time.monotonic())
+        publish_setpoint(x, y, z)
         # Discovery can lose the initial arm, but never undo a later disarm.
         if arm is not None:
             pub_arm.publish(Bool(data=arm))
@@ -460,26 +551,81 @@ def run_check(argv=None) -> int:
         "z_std_m": float(np.std([s[2] for s in samples])),
     }
 
+    def fly_ego_leg(goal_xy):
+        gx, gy = goal_xy
+        goal = PoseStamped()
+        goal.header.frame_id = f"{r}/odom"
+        goal.pose.position.x, goal.pose.position.y = gx, gy
+        goal.pose.position.z = cruise_z
+        goal.pose.orientation.w = 1.0
+        pub_goal.publish(goal)
+        arrived = spin_for(
+            EGO_LEG_TIMEOUT_S,
+            until=lambda: state["collided"]
+            or math.hypot(state["odom"][0] - gx, state["odom"][1] - gy) < EGO_ARRIVAL_M,
+        )
+        if state["collided"]:
+            return "collision"
+        return "reached" if arrived else "timeout"
+
+    # The failure path publishes without the arm guard, which raises once it
+    # has aborted: after an unexpected disarm, holding and landing setpoints
+    # and a disarm are harmless.
+    def adapter_hold_here():
+        x, y, z = state["odom"][:3]
+        publish_setpoint(x, y, z)
+        pub_source.publish(String(data="adapter"))
+        end = time.monotonic() + EGO_RECOVERY_HOLD_S
+        while time.monotonic() < end:
+            publish_setpoint(x, y, z)
+            spin_for(0.05, guarded=False)
+
+    landing = {"xyz": None}
+
+    def land_in_place():
+        x, y, target = state["odom"][:3]
+        track = []
+        end = time.monotonic() + LANDING_TIMEOUT_S
+        while time.monotonic() < end:
+            target = max(
+                target - LANDING_SPEED_MPS * 0.05,
+                state["odom"][2] - LANDING_SETPOINT_BELOW_MAX_M,
+            )
+            landing["xyz"] = (x, y, target)
+            publish_setpoint(x, y, target)
+            spin_for(0.05, guarded=False)
+            now = time.monotonic()
+            track = [s for s in track if s[0] >= now - 2 * TOUCHDOWN_HOLD_S]
+            track.append((now, state["odom"][2]))
+            if resting_on_ground(track, target, z0):
+                return True
+        return False
+
+    def disarm_in_place():
+        arm_guard.disarm()
+        end = time.monotonic() + DISARM_REPEAT_S
+        while time.monotonic() < end:
+            publish_setpoint(*(landing["xyz"] or state["odom"][:3]))
+            pub_arm.publish(Bool(data=False))
+            spin_for(0.05, guarded=False)
+
+    def recover():
+        touchdown = recover_from_ego(
+            cancel=lambda: pub_cancel.publish(Empty()),
+            adapter_hold=adapter_hold_here,
+            land_in_place=land_in_place,
+            disarm=disarm_in_place,
+        )
+        return {"touchdown": touchdown, "landing_timed_out": not touchdown}
+
+    ego_failed = False
     if args.ego:
         pub_source.publish(String(data="ego"))
         state["collided"] = False
         start = time.time()
         ego_log["arrivals"].clear()
         ego_log["stamps"].clear()
-        reached = 0
-        for gx, gy in EGO_LEGS:
-            goal = PoseStamped()
-            goal.header.frame_id = f"{r}/odom"
-            goal.pose.position.x, goal.pose.position.y = gx, gy
-            goal.pose.position.z = cruise_z
-            goal.pose.orientation.w = 1.0
-            pub_goal.publish(goal)
-            arrived = spin_for(
-                60.0,
-                until=lambda: math.hypot(state["odom"][0] - gx, state["odom"][1] - gy)
-                < EGO_ARRIVAL_M,
-            )
-            reached += int(arrived)
+        reached, failure, recovery = fly_ego_legs(EGO_LEGS, fly_ego_leg, recover)
         span = time.time() - start
         ego = {
             "legs": len(EGO_LEGS),
@@ -488,11 +634,15 @@ def run_check(argv=None) -> int:
             "commands": command_stats(ego_log["arrivals"], ego_log["stamps"]),
             "replan_rate_hz": sum(1 for t in ego_log["bsplines"] if t >= start) / span,
             "states_seen": sorted(set(ego_log["states"])),
+            "failure": failure,
+            "recovery": recovery,
         }
         report["ego"] = ego
-        setpoint(*state["odom"][:2], cruise_z)
-        pub_source.publish(String(data="adapter"))
-        hold(x0, y0, cruise_z, 15.0)
+        ego_failed = failure is not None
+        if not ego_failed:
+            setpoint(*state["odom"][:2], cruise_z)
+            pub_source.publish(String(data="adapter"))
+            hold(x0, y0, cruise_z, 15.0)
 
     if not args.ego:
         trajectory = 0
@@ -556,14 +706,15 @@ def run_check(argv=None) -> int:
         }
         hold(x0, y0, cruise_z, 10.0)
 
-    z = cruise_z
-    while z > z0 - 0.3:
-        z -= 0.3 * 0.05
-        setpoint(x0, y0, z)
-        spin_for(0.05)
-    hold(x0, y0, z0 - 0.3, 2.0)
-    arm_guard.disarm()
-    hold(x0, y0, z0 - 0.3, 3.0)
+    if not ego_failed:  # the EGO failure path has landed in place
+        z = cruise_z
+        while z > z0 - 0.3:
+            z -= 0.3 * 0.05
+            setpoint(x0, y0, z)
+            spin_for(0.05)
+        hold(x0, y0, z0 - 0.3, 2.0)
+        arm_guard.disarm()
+        hold(x0, y0, z0 - 0.3, 3.0)
     report["landed"] = {
         "disarmed": not state["armed"],
         "height_m": float(state["odom"][2] - z0),

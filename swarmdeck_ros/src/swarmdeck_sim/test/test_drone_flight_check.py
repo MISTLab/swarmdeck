@@ -194,3 +194,155 @@ def test_an_ego_flight_report_without_lines_or_wall_has_no_failures():
     report["speeds"] = {}
     del report["wall"]
     assert check.check_failures(report) == []
+
+
+@pytest.mark.parametrize(
+    "metric, boundary, beyond, words",
+    [
+        (("commands", "rate_hz"), 90.0, 89.99, "command rate"),
+        (("commands", "gap_p99_s"), 0.03, 0.0301, "command gap p99"),
+        (("commands", "age_p99_s"), 0.02, 0.0201, "command age p99"),
+        (("replan_rate_hz",), 0.5, 0.49, "replan rate"),
+    ],
+)
+def test_each_ego_threshold_fails_alone_beyond_its_exact_boundary(
+    metric, boundary, beyond, words
+):
+    def with_value(value):
+        ego = good_ego()
+        target = ego
+        for key in metric[:-1]:
+            target = target[key]
+        target[metric[-1]] = value
+        return check.ego_failures(ego)
+
+    assert with_value(boundary) == []
+    for value in (beyond, math.nan):
+        failures = with_value(value)
+        assert len(failures) == 1 and words in failures[0], (value, failures)
+
+
+def test_command_stats_without_commands_fail_every_command_gate():
+    stats = check.command_stats([], [])
+    assert stats["count"] == 0 and stats["rate_hz"] == 0.0
+    assert math.isnan(stats["gap_p99_s"]) and math.isnan(stats["age_p99_s"])
+    ego = dict(good_ego(), commands=stats)
+    failures = " ".join(check.ego_failures(ego))
+    for words in ("command rate", "command gap p99", "command age p99"):
+        assert words in failures
+
+
+def test_command_stats_for_a_single_command():
+    stats = check.command_stats([10.004], [10.0])
+    assert stats["count"] == 1 and stats["rate_hz"] == 0.0
+    assert math.isnan(stats["gap_p99_s"])
+    assert stats["age_p99_s"] == pytest.approx(0.004)
+
+
+class EgoRecorder:
+    """Fake EGO-phase actions that record their order."""
+
+    def __init__(self, outcomes, touchdown=True):
+        self.outcomes = list(outcomes)
+        self.touchdown = touchdown
+        self.calls = []
+
+    def fly_leg(self, goal):
+        self.calls.append(("goal", goal))
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    def recover(self):
+        return check.recover_from_ego(
+            cancel=lambda: self.calls.append("cancel"),
+            adapter_hold=lambda: self.calls.append("adapter hold"),
+            land_in_place=self.land,
+            disarm=lambda: self.calls.append("disarm"),
+        )
+
+    def land(self):
+        self.calls.append("land")
+        return self.touchdown
+
+
+LEGS = [(26.0, 0.0), (2.0, 0.0)]
+
+
+@pytest.mark.parametrize(
+    "outcomes, reached, failure",
+    [
+        (["timeout"], 0, "timeout on leg 1"),
+        (["reached", "collision"], 1, "collision on leg 2"),
+        (
+            ["reached", KeyboardInterrupt()],
+            1,
+            "interrupted on leg 2: KeyboardInterrupt",
+        ),
+        (
+            [RuntimeError("bridge gone")],
+            0,
+            "interrupted on leg 1: RuntimeError: bridge gone",
+        ),
+    ],
+)
+def test_an_ego_failure_stops_the_goals_then_cancels_holds_lands_and_disarms(
+    outcomes, reached, failure
+):
+    ego = EgoRecorder(outcomes)
+    got_reached, got_failure, touchdown = check.fly_ego_legs(
+        LEGS, ego.fly_leg, ego.recover
+    )
+    assert (got_reached, touchdown) == (reached, True)
+    assert got_failure == failure
+    goals = [("goal", leg) for leg in LEGS[: len(outcomes)]]
+    assert ego.calls == goals + ["cancel", "adapter hold", "land", "disarm"]
+
+
+def test_a_successful_ego_flight_runs_no_failure_path():
+    ego = EgoRecorder(["reached", "reached"])
+    assert check.fly_ego_legs(LEGS, ego.fly_leg, ego.recover) == (2, None, None)
+    assert ego.calls == [("goal", leg) for leg in LEGS]
+
+
+def test_other_base_exceptions_run_the_failure_path_then_propagate():
+    ego = EgoRecorder([SystemExit(3)])
+    with pytest.raises(SystemExit):
+        check.fly_ego_legs(LEGS, ego.fly_leg, ego.recover)
+    assert ego.calls[1:] == ["cancel", "adapter hold", "land", "disarm"]
+
+
+def test_a_landing_timeout_still_disarms_last_and_is_a_failure():
+    ego = EgoRecorder(["timeout"], touchdown=False)
+    _, failure, touchdown = check.fly_ego_legs(LEGS, ego.fly_leg, ego.recover)
+    assert touchdown is False
+    assert ego.calls[-2:] == ["land", "disarm"]
+    report = dict(
+        good_ego(),
+        legs_reached=0,
+        failure=failure,
+        recovery={"touchdown": False, "landing_timed_out": True},
+    )
+    failures = " ".join(check.ego_failures(report))
+    for words in ("reached 0 of 2", "EGO flight stopped: timeout on leg 1", "landing"):
+        assert words in failures
+
+
+def track(heights, dt=0.05):
+    return [(i * dt, z) for i, z in enumerate(heights)]
+
+
+def test_touchdown_needs_a_resting_drone_near_the_ground_below_its_setpoint():
+    resting = track([0.02] * 21)  # 1 s steady, 0.02 m above the start height
+    assert check.resting_on_ground(resting, setpoint_z=-0.48, z0=0.0)
+    # Still descending at 0.3 m/s.
+    assert not check.resting_on_ground(
+        track([0.3 - 0.015 * i for i in range(21)]), setpoint_z=-0.5, z0=0.0
+    )
+    # Steady but above TOUCHDOWN_HEIGHT_MAX_M: hovering or on an obstacle.
+    assert not check.resting_on_ground(track([0.8] * 21), setpoint_z=0.3, z0=0.0)
+    # Steady at its setpoint: hovering, not resting.
+    assert not check.resting_on_ground(resting, setpoint_z=0.0, z0=0.0)
+    # Not steady for long enough.
+    assert not check.resting_on_ground(track([0.02] * 10), setpoint_z=-0.48, z0=0.0)
