@@ -6608,6 +6608,14 @@ Expected: all pass before the commit.
 
 ### Task 13: MGG paths to EGO waypoints, EGO progress, the landing ground and the route home
 
+**Implementer note (Task 10 review):** Keep the rolling map's vertical window at 8 m.
+Consecutive EGO goals must lie within **3.5 m of the drone's current height**,
+leaving 0.5 m margin to the vertical window edge. Subdivide climbs and descents
+(including the initial leg from current odometry) before handing them to EGO;
+add route-spacing tests. The 7.5 m local planning horizon fits horizontally,
+not vertically. Do not rely on EGO to stop at an out-of-window goal: planning
+can fail instead.
+
 **Repo:** SwarmDeck `planning-refactor`.
 
 **Files:**

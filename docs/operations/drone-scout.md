@@ -116,8 +116,11 @@ Odometry recentres the window on voxel crossings. Global voxel indices wrap
 into fixed storage; entering cells start unknown and departed occupancy is
 forgotten. Inflation is refreshed only in entering slabs and affected edge
 bands. Outside the window is blocked; unknown cells inside remain free for
-planning. The window must contain the local planning horizon. A goal beyond
-it is not permission to plan across its blocked edge.
+planning. The window contains the planning horizon horizontally; vertically,
+consecutive EGO goals must lie within 3.5 m of the drone's height. The route
+adapter must subdivide climbs and descents accordingly, leaving 0.5 m of
+vertical margin. A goal beyond the window can make planning fail; it is not
+permission to plan across its blocked edge.
 
 The mapper consumes only lidar: `grid_map/cloud` maps to
 `/<robot>/scan/points_odom`, and `grid_map/cloud_origin` maps to

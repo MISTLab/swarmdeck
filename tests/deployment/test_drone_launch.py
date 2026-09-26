@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import re
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -134,3 +135,11 @@ def test_each_drone_gets_ego_and_a_setpoint_bridge(drone_launch, tmp_path, monke
     bridge = nodes[2]
     assert bridge.cmd[1].endswith("drone_setpoint_bridge.py")
     assert bridge.cmd[2:] == ["--robot", "robot_1"]
+
+
+def test_vertical_goal_spacing_fits_the_documented_window_margin(drone_launch):
+    text = (REPO / "docs/operations/drone-scout.md").read_text()
+    spacing = re.search(r"consecutive EGO goals must lie within ([0-9.]+) m", text)
+    assert spacing, "Document the vertical EGO goal spacing"
+    params = drone_launch.ego_parameters("robot_4", 0, 3.0, 3.0)
+    assert params["grid_map/window_size_z"] / 2 - 0.5 >= float(spacing[1])

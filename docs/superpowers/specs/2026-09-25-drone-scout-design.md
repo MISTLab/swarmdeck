@@ -67,7 +67,9 @@ Success means, on the SubT simulation with 4 ground robots + 1 drone:
 ### 3.2 Drone adapter (the hand-off)
 - Receives MGG's paths through the same external-execution loop as the ground robots (PCI), but hands
   them to EGO-Planner instead of Nav2: the path's waypoints as a sequence of EGO goals, spaced so EGO
-  can smooth between them, ending at the path's final pose.
+  can smooth between them, ending at the path's final pose. With the 8 m vertical rolling window,
+  consecutive EGO goals must lie within 3.5 m of the drone's current height; subdivide climbs and
+  descents before hand-off, preserving 0.5 m of vertical margin.
 - Same progress and failure conventions as the ground robots (goal reached, no progress, stuck,
   trajectory failed). When the drone reaches the end, the adapter requests the next plan.
 - EGO failing to find a trajectory is reported as a controller failure; MGG replans.
