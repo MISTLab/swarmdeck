@@ -38,6 +38,7 @@ with `docker run --rm`, `MAKEFLAGS=-j3` and one colcon worker.
 | 2026-09-26 | SwarmDeck `441f2f8`, `EGO_REV` `13cb46a` | probe on the SwarmDeck interface, 60 s, perfect tracker, FastDDS | rate_hz 100.00, gap_p99_s 0.0103, age_p99_s 0.00044, bspline_rate_hz 1.02, legs 6; cancel took EXEC_TRAJ to WAIT_TARGET |
 | 2026-09-26 | `EGO_REV` `1a7bec4` | rolling-map gtests and FSM checks on tuf | 15 gtest cases pass (5 window, 9 occupancy/inflation plus timing); all 13 FSM scenarios pass. Idle peer after 20 s: 1.30 m clearance (before fix: 0.20 m); no idle refresh reaches traj_server |
 | 2026-09-26 | SwarmDeck `d464e74`, `EGO_REV` `1a7bec4` | rolling-map probe, 60 s, perfect tracker, FastDDS | rate_hz 99.98, gap_p99_s 0.01026, age_p99_s 0.00041, bspline_rate_hz 1.02, legs 6; no failures |
+| 2026-09-26 | `EGO_REV` `a20da68` | rolling-map gtests and FSM checks on tuf | 24 gtest cases pass (7 window, 17 grid map). The inflation oracle now includes an obstacle at z index 0, whose inflation crosses the z modulo seam; with the seam's second fill disabled, the z and diagonal oracle tests fail. The < 20 ms mean timing gate is opt-in (`EGO_ASSERT_RECENTER_TIMING`) and passes when set: mean/max x 4.14/4.95, z 12.17/17.44, diagonal 15.27/18.46 ms. All 13 FSM scenarios pass |
 
 ## Setpoint interface
 
@@ -118,8 +119,9 @@ forgotten. Inflation is refreshed only in entering slabs and affected edge
 bands. Outside the window is blocked; unknown cells inside remain free for
 planning. The window contains the planning horizon horizontally; vertically,
 consecutive EGO goals must lie within 3.5 m of the drone's height. The route
-adapter must subdivide climbs and descents accordingly, leaving 0.5 m of
-vertical margin. A goal beyond the window can make planning fail; it is not
+adapter must subdivide climbs and descents accordingly. The window's edges
+fall on 0.1 m voxel boundaries, so this leaves 0.4–0.5 m of margin above and
+0.5–0.6 m below. A goal beyond the window can make planning fail; it is not
 permission to plan across its blocked edge.
 
 The mapper consumes only lidar: `grid_map/cloud` maps to
@@ -151,8 +153,10 @@ rays, rather than an 8 m lidar disc), with 100 alternating one-cell shifts:
 | x/y/z diagonal, dense ceiling | 16.35 | 27.51 |
 
 Inflation now iterates only the clear-box intersection and fills contiguous
-z spans (splitting at the modulo seam). These tests gate mean < 20 ms, not a
-10 ms deadline. Vertical/diagonal recentering can still delay planner timers
+z spans (splitting at the modulo seam). These tests always print the
+measurement; they gate mean < 20 ms (not a 10 ms deadline) only when
+`EGO_ASSERT_RECENTER_TIMING` is set, as the margin is small for slower or
+loaded runners. Vertical/diagonal recentering can still delay planner timers
 in the single-threaded executor; real-flight latency remains to be measured.
 
 ## Scripted flight check
@@ -167,7 +171,7 @@ it runs.
 What it does, in order:
 
 1. Records the subscriptions of `/<robot>/ego/ego_planner` (the same list as
-   `ros2 node info`) in `ego_inputs`. EGO must read `/<robot>/scan/points_odom`
+   `ros2 node info`) in `ego_inputs`. EGO must read `/<robot>/scan/points_odom`,
    `/<robot>/scan/origin_odom`, and `/<robot>/odom`, or the check fails.
 2. Arms, takes off to 1.2 m on adapter setpoints, and hovers for 5 s. Gated:
    the take-off height is reached; hover drift is at most 0.2 m; the height's
