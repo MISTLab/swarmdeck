@@ -71,7 +71,8 @@ class FlightCheckAborted(RuntimeError):
 class FlightArmGuard:
     """Retry only initial acquisition; a later disarm is authoritative."""
 
-    def __init__(self):
+    def __init__(self, disarm_on_timeout=None):
+        self.disarm_on_timeout = disarm_on_timeout
         self.deadline = None
         self.acknowledged = False
         self.landing = False
@@ -100,6 +101,10 @@ class FlightArmGuard:
             return None
         if now >= self.deadline:
             self.error = "arming timed out; aborting flight commands"
+            # Feedback may have been lost after a successful arm. Revoke it
+            # once, before aborting, rather than leaving the drone climbing.
+            if self.disarm_on_timeout is not None:
+                self.disarm_on_timeout()
             raise FlightCheckAborted(self.error)
         return True
 
@@ -224,7 +229,9 @@ def run_check(argv=None) -> int:
         "counts": {"odom": 0, "imu": 0, "lidar": 0, "camera": 0},
     }
 
-    arm_guard = FlightArmGuard()
+    arm_guard = FlightArmGuard(
+        disarm_on_timeout=lambda: pub_arm.publish(Bool(data=False))
+    )
 
     def on_armed(msg):
         state["armed"] = bool(msg.data)

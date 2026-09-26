@@ -9,7 +9,8 @@ step patch is idempotent.
 The contact traction lives in fork commit `45aabc8a`. The image pin must also
 include Spot's native balance and smooth-lift changes before deploying the
 Spot exclusion in this patch; `ARGOS_REF` (currently `90a4c804`, which also
-carries the drone's flight limits and arming) does. Updating
+carries the drone's flight limits and arming, and changes roll/pitch dynamics to
+derivative on measured rate with 50/10 proportional/derivative gains) does. Updating
 `ARGOS_REF` is a separate reviewed integration step, not performed by
 `apply_steps.py`.
 

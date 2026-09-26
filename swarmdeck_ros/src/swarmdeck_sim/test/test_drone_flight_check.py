@@ -34,6 +34,18 @@ def test_arm_acquisition_has_a_deadline():
         guard.command(20.0)
 
 
+def test_arm_timeout_disarms_once_before_aborting():
+    commands = []
+    guard = check.FlightArmGuard(disarm_on_timeout=lambda: commands.append(False))
+    guard.begin(10.0)
+    assert guard.command(19.0) is True
+    assert commands == []
+    for now in (20.0, 21.0):
+        with pytest.raises(check.FlightCheckAborted, match="arming timed out"):
+            guard.command(now)
+        assert commands == [False]
+
+
 def test_planned_disarm_remains_disarmed():
     guard = check.FlightArmGuard()
     guard.begin(0.0)

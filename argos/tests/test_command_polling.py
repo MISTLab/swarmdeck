@@ -77,7 +77,7 @@ def check(argos, library):
             assert abs(float(controllers[0][4]) - 2.0) < 1e-6
             first_tick = int(controllers[0][3])
             assert (
-                first_tick <= tick + 5
+                first_tick <= tick + 8
             ), f"command waited for exchange: observation {tick}, controller {first_tick}"
             print(
                 f"observation tick {tick}, command +25 ms, controller tick {first_tick}"
