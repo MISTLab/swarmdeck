@@ -23,6 +23,9 @@ the drone stalled at the wall with its setpoint beyond it: ARGoS's contact
 flag reports penetration only, and Jolt holds a drone resting against a wall
 at zero separation, so the flag alone misses most resting contacts.
 
+Run it once per freshly started stack: the setpoint bridge ignores trajectory
+ids it has already seen, and the check numbers its lines from 1.
+
 Exit status 0 when every check passes, 2 otherwise. Tracking error is
 reported, not gated.
 """
@@ -176,6 +179,7 @@ def main(argv=None) -> int:
         "truth_stamp": None,
         "collided": False,
         "armed": False,
+        "arm": False,  # commanded; repeated with every adapter setpoint
         "status": None,
         "sim": 0.0,
         "counts": {"odom": 0, "imu": 0, "lidar": 0, "camera": 0},
@@ -240,6 +244,10 @@ def main(argv=None) -> int:
         msg.pose.position.x, msg.pose.position.y, msg.pose.position.z = x, y, z
         msg.pose.orientation.w = 1.0
         pub_setpoint.publish(msg)
+        # Repeated, not sent once: a single arm published while the ARGoS
+        # bridge is still discovering this node is lost (measured on a stack
+        # 40 s old: the drone never armed).
+        pub_arm.publish(Bool(data=state["arm"]))
 
     def hold(x, y, z, seconds):
         end = time.monotonic() + seconds
@@ -281,8 +289,8 @@ def main(argv=None) -> int:
     for name in state["counts"]:
         state["counts"][name] = 0
     pub_source.publish(String(data="adapter"))
+    state["arm"] = True
     setpoint(x0, y0, cruise_z)
-    pub_arm.publish(Bool(data=True))
     reached = False
     end = time.monotonic() + 15.0
     while time.monotonic() < end and not reached:
@@ -366,8 +374,8 @@ def main(argv=None) -> int:
         setpoint(x0, y0, z)
         spin_for(0.05)
     hold(x0, y0, z0 - 0.3, 2.0)
-    pub_arm.publish(Bool(data=False))
-    spin_for(3.0)
+    state["arm"] = False
+    hold(x0, y0, z0 - 0.3, 3.0)
     report["landed"] = {
         "disarmed": not state["armed"],
         "height_m": float(state["odom"][2] - z0),
