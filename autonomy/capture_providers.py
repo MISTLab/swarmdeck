@@ -287,10 +287,46 @@ class RawCaptureMetadata:
         )
 
 
+# Returns whose azimuths about the sensor round to the same multiple of this
+# form one scan column. It is far finer than a spinning lidar's column
+# spacing (0.35 degrees, 6.1e-3 rad, for the simulated os1_32's 1024
+# columns) and far coarser than float32 direction noise (about 1e-7 rad).
+SCAN_COLUMN_AZIMUTH_RAD = 1e-4
+
+
+def _uniform_sample(indices: np.ndarray, max_points: int) -> np.ndarray:
+    if max_points == 1:
+        return indices[:1]
+    picks = np.arange(max_points, dtype=np.int64) * (len(indices) - 1)
+    picks //= max_points - 1
+    return indices[picks]
+
+
 def endpoint_preserving_sample(
-    points: Sequence[Sequence[float]] | np.ndarray, max_points: int
+    points: Sequence[Sequence[float]] | np.ndarray,
+    max_points: int,
+    sensor_pose: Sequence[Sequence[float]] | np.ndarray | None = None,
 ) -> np.ndarray:
-    """Return a deterministic uniform subset without creating ray centroids."""
+    """Return whole scan columns of a capture, never averaging or moving a return.
+
+    A spinning lidar measures its rings column by column. The returns that
+    share an azimuth about the sensor (``sensor_pose``: the sensor's 4x4 pose
+    in the points' frame, identity when omitted) form a column, and every
+    ``k``-th column, in azimuth order, is kept with all its rings; ``k``
+    starts at the capture's size over ``max_points`` and grows until the kept
+    columns fit. A column larger than ``max_points`` on its own is thinned by
+    a uniform index stride. The result is a deterministic subset of the
+    measured endpoints in their input order, and a capture within
+    ``max_points`` is returned whole.
+
+    Until 2026-09-26 this took a uniform index stride through the whole
+    capture. Through the simulated os1_32's column-major scan (33 rings by
+    1024 columns, 4096 of 33,792 kept) that kept 4 of the 33 rings in each
+    column, and straight ahead only the -22.5 and -11.25 degree floor rings:
+    the planner grid observed floor about 5 m ahead of a Spot and 2 to 4 m
+    ahead of a Scout. Whole columns (every 9th: 114 columns, 3762 points)
+    carry every downward ring in their directions.
+    """
 
     cloud = np.asarray(points)
     if cloud.ndim != 2 or cloud.shape[1] != 3:
@@ -303,11 +339,23 @@ def endpoint_preserving_sample(
         raise ValueError("max_points must be a positive integer")
     if len(cloud) <= max_points:
         return cloud.copy()
-    if max_points == 1:
-        return cloud[[0]].copy()
-    indices = np.arange(max_points, dtype=np.int64) * (len(cloud) - 1)
-    indices //= max_points - 1
-    return cloud[indices].copy()
+    local = np.asarray(cloud, dtype=np.float64)
+    if sensor_pose is not None:
+        pose = np.asarray(sensor_pose, dtype=np.float64)
+        if pose.shape != (4, 4):
+            raise ValueError("sensor_pose must be a 4x4 matrix")
+        local = (local - pose[:3, 3]) @ pose[:3, :3]
+    azimuth = np.round(np.arctan2(local[:, 1], local[:, 0]) / SCAN_COLUMN_AZIMUTH_RAD)
+    _, column = np.unique(azimuth.astype(np.int64), return_inverse=True)
+    column = column.reshape(-1)
+    sizes = np.bincount(column)
+    stride = -(-len(cloud) // max_points)
+    while stride < len(sizes) and sizes[::stride].sum() > max_points:
+        stride += 1
+    kept = np.flatnonzero(column % stride == 0)
+    if len(kept) > max_points:
+        kept = _uniform_sample(kept, max_points)
+    return cloud[kept].copy()
 
 
 class CaptureProvider:

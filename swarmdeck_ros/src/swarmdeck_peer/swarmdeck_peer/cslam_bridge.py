@@ -1019,6 +1019,7 @@ class Bridge(Node):
         points = endpoint_preserving_sample(
             np.asarray(points_base, dtype=np.float64),
             self.max_stored_raw_capture_points,
+            mount,
         )
         points.setflags(write=False)
         record = (
