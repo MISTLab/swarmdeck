@@ -312,6 +312,13 @@ void CSwarmdeckBridgeLoopFunctions::PostStep() {
    PaceRealTime();
 
    if(unTick % m_unExchangePeriod != 0) {
+      /* Commands answer observations asynchronously in streaming mode.
+       * Waiting for the next sensor exchange adds a full 100 ms even when
+       * the reply arrived immediately. Drain ready commands every tick;
+       * sensor bandwidth and lockstep semantics stay unchanged. */
+      if(m_bRealtimeStreaming) {
+         while(HasDataToRead()) HandleCommands(unTick);
+      }
       return;
    }
 

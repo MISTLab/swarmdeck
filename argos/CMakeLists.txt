@@ -66,4 +66,11 @@ if(BUILD_TESTING)
   add_executable(test_ground_truth_twist tests/test_ground_truth_twist.cpp)
   target_link_libraries(test_ground_truth_twist argos3core_${ARGOS_BUILD_FOR})
   add_test(NAME ground_truth_twist COMMAND test_ground_truth_twist)
+  find_package(Python3 COMPONENTS Interpreter)
+  find_program(ARGOS_EXECUTABLE argos3)
+  if(Python3_FOUND AND ARGOS_EXECUTABLE)
+    add_test(NAME command_polling
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_command_polling.py
+              ${ARGOS_EXECUTABLE} $<TARGET_FILE:swarmdeck_argos>)
+  endif()
 endif()
