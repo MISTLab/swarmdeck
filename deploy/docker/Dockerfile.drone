@@ -21,7 +21,7 @@ FROM deps AS build
 # Pinned: our fork of ros2_version (docs/operations/drone-scout.md). A branch
 # name here would let the planner change under the stack unrecorded.
 ARG EGO_REPO=https://github.com/MISTLab/ego-planner-swarm.git
-ARG EGO_REV=3c69edd722955d4ed41531b037b4619fc824730a
+ARG EGO_REV=13cb46a17824653e05d79b6f7f40a140f9733650
 RUN git clone "${EGO_REPO}" /opt/ego \
     && git -C /opt/ego checkout "${EGO_REV}"
 WORKDIR /opt/ego
