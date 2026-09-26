@@ -1,6 +1,7 @@
 #pragma once
 
 #include <argos3/core/utility/math/quaternion.h>
+#include <cmath>
 
 namespace swarmdeck {
 

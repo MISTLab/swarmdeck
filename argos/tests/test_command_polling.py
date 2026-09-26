@@ -44,7 +44,11 @@ def check(argos, library):
                 connection, _ = server.accept()
                 with connection:
                     connection.settimeout(10)
-                    data = connection.recv(4096)
+                    data = bytearray()
+                    while len(data) < 8:
+                        chunk = connection.recv(8 - len(data))
+                        assert chunk, "ARGoS disconnected before its first observation"
+                        data.extend(chunk)
                     magic, tick = struct.unpack_from("<4sI", data)
                     assert magic == b"SDB3", data
                     # Wait past the observation tick. No next observation for 100 ms.
@@ -70,6 +74,7 @@ def check(argos, library):
                 if "FLIGHT_TRACE controller " in line
             ]
             assert controllers, text
+            assert abs(float(controllers[0][4]) - 2.0) < 1e-6
             first_tick = int(controllers[0][3])
             assert (
                 first_tick <= tick + 5
