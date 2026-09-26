@@ -36,6 +36,8 @@ with `docker run --rm`, `MAKEFLAGS=-j3` and one colcon worker.
 | 2026-09-26 | SwarmDeck `f32ec41`, `EGO_REV` `3c69edd` | probe on the SwarmDeck interface, 60 s, perfect tracker, FastDDS | rate_hz 100.00, gap_p99_s 0.0103, age_p99_s 0.00047, bspline_rate_hz 1.00, legs 6; cancel took EXEC_TRAJ to WAIT_TARGET |
 | 2026-09-26 | `EGO_REV` `13cb46a` | `swarmdeck_fsm_check.py` (12 scenarios) and memcheck | all 12 pass. New `idle_peer_learned_after_odometry`: drone 1 announces itself once, after its timeout, while drone 0 has no odometry, and stays idle; drone 0 merges that broadcast on its first odometry, 2 s after it arrived. At `3c69edd` drone 0 never learned drone 1. valgrind memcheck: early_goal, two_drones_staggered and idle_peer_learned_after_odometry pass with 0 errors in every planner |
 | 2026-09-26 | SwarmDeck `441f2f8`, `EGO_REV` `13cb46a` | probe on the SwarmDeck interface, 60 s, perfect tracker, FastDDS | rate_hz 100.00, gap_p99_s 0.0103, age_p99_s 0.00044, bspline_rate_hz 1.02, legs 6; cancel took EXEC_TRAJ to WAIT_TARGET |
+| 2026-09-26 | `EGO_REV` `1a7bec4` | rolling-map gtests and FSM checks on tuf | 15 gtest cases pass (5 window, 9 occupancy/inflation plus timing); all 13 FSM scenarios pass. Idle peer after 20 s: 1.30 m clearance (before fix: 0.20 m); no idle refresh reaches traj_server |
+| 2026-09-26 | SwarmDeck `d464e74`, `EGO_REV` `1a7bec4` | rolling-map probe, 60 s, perfect tracker, FastDDS | rate_hz 99.98, gap_p99_s 0.01026, age_p99_s 0.00041, bspline_rate_hz 1.02, legs 6; no failures |
 
 ## Setpoint interface
 
@@ -68,6 +70,11 @@ Each drone's planner runs in `/<robot>/ego` (`deploy/drone/drone.launch.py`).
   never replans, not even for another drone's conflicting trajectory.
 - `planning/fsm_state` (`std_msgs/String`, transient-local, depth 1): the FSM
   state on every change and once a second from its own timer.
+- **Idle visibility.** With odometry and no active trajectory, the planner
+  broadcasts a fresh stationary hover at its current pose every second on
+  `/ego/broadcast_bspline`, including after cancel. It uses the startup
+  announcement builder and never sends these refreshes to traj_server or
+  repeats the startup chain.
 - **Startup handshake.**
   - Drone k announces itself on `/ego/drone_<k>_planning/swarm_trajs`
     (transient-local) with a hover at its pose, goal or no goal. It does this
@@ -96,6 +103,36 @@ The fork's `src/planner/plan_manage/test/swarmdeck_fsm_check.py` checks all of
 this against real planner processes with perfect-tracker drones. Run it in an
 isolated container (`--network none`, a private `ROS_DOMAIN_ID`) after sourcing
 the fork's install.
+
+## Rolling lidar map
+
+EGO's `plan_env` stores a drone-centred rolling window, not a whole-mission
+box. Launch sets `grid_map/window_size_{x,y,z}` to 24 × 24 × 8 m and
+`grid_map/resolution` to 0.1 m: 4,608,000 cells, about 51 MB of voxel arrays
+(float log-odds and inflation/raycast bookkeeping), independent of mission
+size. The legacy `map_size_*` parameters are declared but ignored.
+
+Odometry recentres the window on voxel crossings. Global voxel indices wrap
+into fixed storage; entering cells start unknown and departed occupancy is
+forgotten. Inflation is refreshed only in entering slabs and affected edge
+bands. Outside the window is blocked; unknown cells inside remain free for
+planning. The window must contain the local planning horizon. A goal beyond
+it is not permission to plan across its blocked edge.
+
+The mapper consumes only lidar: `grid_map/cloud` maps to
+`/<robot>/scan/points_odom`, and `grid_map/cloud_origin` maps to
+`/<robot>/scan/origin_odom` (`geometry_msgs/PointStamped`). Both must be in the
+robot's odometry frame and carry **exactly the same timestamp**. Rays start
+at that sensor origin, not at the drone pose; only returns inside the window
+are fused. Upstream depth-image inputs are removed. The DDS probe publishes
+both members of the pair.
+
+At EGO `1a7bec4`, tuf's default-window benchmark (0.25 m inflation, boundary
+wall, 100 alternating one-cell x shifts) measured 4.18 ms mean / 4.96 ms max;
+a later full-suite run measured 4.37 ms mean / 7.21 ms max.
+Recentring runs on odometry callbacks, but no storage work is done until the
+voxel index changes (30–50 crossings/s along one axis at 3–5 m/s). This is
+not a worst-case multi-axis or real-flight latency guarantee.
 
 ## Scripted flight check
 
