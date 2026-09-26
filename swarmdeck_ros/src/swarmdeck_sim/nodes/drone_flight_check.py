@@ -64,6 +64,46 @@ EGO_NAMESPACE_TEMPLATE = "/{robot}/ego"  # deploy/drone/drone.launch.py
 EGO_INPUT_TEMPLATES = ("/{robot}/scan/points_odom", "/{robot}/odom")
 
 
+class FlightCheckAborted(RuntimeError):
+    """Stop publishing flight commands after a safety or acquisition failure."""
+
+
+class FlightArmGuard:
+    """Retry only initial acquisition; a later disarm is authoritative."""
+
+    def __init__(self):
+        self.deadline = None
+        self.acknowledged = False
+        self.landing = False
+        self.error = None
+
+    def begin(self, now):
+        self.deadline = now + 10.0
+
+    def feedback(self, armed):
+        if self.deadline is None:
+            return
+        if armed:
+            self.acknowledged = True
+        elif self.acknowledged and not self.landing:
+            self.error = "drone unexpectedly disarmed; aborting flight commands"
+
+    def disarm(self):
+        self.landing = True
+
+    def command(self, now):
+        if self.error:
+            raise FlightCheckAborted(self.error)
+        if self.landing:
+            return False
+        if self.deadline is None or self.acknowledged:
+            return None
+        if now >= self.deadline:
+            self.error = "arming timed out; aborting flight commands"
+            raise FlightCheckAborted(self.error)
+        return True
+
+
 def line_command(start, speed, length, t):
     """(x, y, vx, vy, done): a constant-speed line along +x, then a stop."""
     travelled = speed * t
@@ -146,7 +186,7 @@ def check_failures(report):
     return failures
 
 
-def main(argv=None) -> int:
+def run_check(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--robot", default="robot_0")
     ap.add_argument("--speeds", type=float, nargs="+", default=[3.0, 5.0])
@@ -179,11 +219,16 @@ def main(argv=None) -> int:
         "truth_stamp": None,
         "collided": False,
         "armed": False,
-        "arm": False,  # commanded; repeated with every adapter setpoint
         "status": None,
         "sim": 0.0,
         "counts": {"odom": 0, "imu": 0, "lidar": 0, "camera": 0},
     }
+
+    arm_guard = FlightArmGuard()
+
+    def on_armed(msg):
+        state["armed"] = bool(msg.data)
+        arm_guard.feedback(state["armed"])
 
     def on_odom(msg):
         p = msg.pose.pose.position
@@ -209,9 +254,7 @@ def main(argv=None) -> int:
         lambda m: state.__setitem__("collided", state["collided"] or m.data),
         10,
     )
-    node.create_subscription(
-        Bool, f"/{r}/flight/armed", lambda m: state.__setitem__("armed", m.data), 10
-    )
+    node.create_subscription(Bool, f"/{r}/flight/armed", on_armed, 10)
     node.create_subscription(
         String,
         f"/{r}/flight/setpoint_status",
@@ -234,20 +277,21 @@ def main(argv=None) -> int:
         end = time.monotonic() + seconds
         while time.monotonic() < end:
             rclpy.spin_once(node, timeout_sec=0.01)
+            arm_guard.command(time.monotonic())  # abort even during an ego line
             if until is not None and until():
                 return True
         return False
 
     def setpoint(x, y, z):
+        arm = arm_guard.command(time.monotonic())
         msg = PoseStamped()
         msg.header.frame_id = f"{r}/odom"
         msg.pose.position.x, msg.pose.position.y, msg.pose.position.z = x, y, z
         msg.pose.orientation.w = 1.0
         pub_setpoint.publish(msg)
-        # Repeated, not sent once: a single arm published while the ARGoS
-        # bridge is still discovering this node is lost (measured on a stack
-        # 40 s old: the drone never armed).
-        pub_arm.publish(Bool(data=state["arm"]))
+        # Discovery can lose the initial arm, but never undo a later disarm.
+        if arm is not None:
+            pub_arm.publish(Bool(data=arm))
 
     def hold(x, y, z, seconds):
         end = time.monotonic() + seconds
@@ -295,7 +339,7 @@ def main(argv=None) -> int:
     for name in state["counts"]:
         state["counts"][name] = 0
     pub_source.publish(String(data="adapter"))
-    state["arm"] = True
+    arm_guard.begin(time.monotonic())
     setpoint(x0, y0, cruise_z)
     reached = False
     end = time.monotonic() + 15.0
@@ -380,7 +424,7 @@ def main(argv=None) -> int:
         setpoint(x0, y0, z)
         spin_for(0.05)
     hold(x0, y0, z0 - 0.3, 2.0)
-    state["arm"] = False
+    arm_guard.disarm()
     hold(x0, y0, z0 - 0.3, 3.0)
     report["landed"] = {
         "disarmed": not state["armed"],
@@ -397,6 +441,14 @@ def main(argv=None) -> int:
     node.destroy_node()
     rclpy.try_shutdown()
     return 2 if failures else 0
+
+
+def main(argv=None) -> int:
+    try:
+        return run_check(argv)
+    except FlightCheckAborted as exc:
+        print(json.dumps({"error": str(exc), "failures": [str(exc)]}))
+        return 2
 
 
 if __name__ == "__main__":

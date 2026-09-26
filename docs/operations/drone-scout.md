@@ -90,7 +90,7 @@ What it does, in order:
 
 On the sim host (tuf), once per lead, first with no lead and then with 1.0 s:
 
-    cd ~/swarmdeck-ws/swarmdeck
+    cd ~/swarmdeck-ws/drone-scout
     SWARMDECK_DRONE_LEAD_S=0 ./scripts/sim-up --scenario drone_subt --render gpu --odometry drift
     docker logs swarmdeck-sim-1 2>&1 | grep "ARGoS connected"
     # Real time: 10 Hz of /clock (ros2 topic hz /clock in the sim container).
@@ -107,6 +107,10 @@ too large: that is the drone's width and EGO's clearance
 (`optimization/dist0`). The lead with the lower 5 m/s p95 becomes the
 default of `SWARMDECK_DRONE_LEAD_S` in the `drone` service of
 `deploy/compose/docker-compose.yml`. It is 1.0 s (Results below).
+
+Initial arming is retried for at most 10 s, stopping as soon as armed feedback
+arrives. An unexpected disarm after that aborts flight commands and exits 2;
+the check never re-arms in response to a later disarm.
 
 Run the check once per freshly started stack. The setpoint bridge ignores
 trajectory ids it has already seen, and the check numbers its lines from 1, so a
@@ -133,7 +137,7 @@ Each check covered 107 s of simulated time in about 108 s of wall time.
 | 2026-09-26 | `04e6fc1` | `335a2ce2` | 1.0 | scripted check, SubT hangar/tunnel | both | yes | 0.001 | 5.24 (yes / yes) | yes, -0.001 m | 2.11 / 2.80 / 3.02 | 5.32 / 5.96 / 6.14 | 10.0 / 10.0 / 10.0 / 5.0 |
 
 The `04e6fc1` rows are the reference runs; both exit 0. Hover height
-varied by 0.024 m (standard deviation) in every run. "Landed" gives the
+standard deviation was 0.023–0.024 m in those reference runs. "Landed" gives the
 height relative to the start.
 
 - **EGO inputs.** `/robot_0/ego/ego_planner` subscribes `/robot_0/odom` and

@@ -10,6 +10,39 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "nodes"))
 import drone_flight_check as check  # noqa: E402
 
 
+def test_arm_retries_stop_at_ack_and_never_undo_a_later_disarm():
+    guard = check.FlightArmGuard()
+    guard.begin(10.0)
+    guard.feedback(False)  # not armed yet; discovery may have lost the first arm
+    assert guard.command(10.1) is True
+    guard.feedback(True)
+    assert guard.command(10.2) is None
+    guard.feedback(False)
+    with pytest.raises(check.FlightCheckAborted, match="unexpectedly disarmed"):
+        guard.command(10.3)
+    # A subsequent state update cannot erase the abort.
+    guard.feedback(True)
+    with pytest.raises(check.FlightCheckAborted):
+        guard.command(10.4)
+
+
+def test_arm_acquisition_has_a_deadline():
+    guard = check.FlightArmGuard()
+    assert guard.command(0.0) is None
+    guard.begin(10.0)
+    with pytest.raises(check.FlightCheckAborted, match="arming timed out"):
+        guard.command(20.0)
+
+
+def test_planned_disarm_remains_disarmed():
+    guard = check.FlightArmGuard()
+    guard.begin(0.0)
+    guard.feedback(True)
+    guard.disarm()
+    guard.feedback(False)
+    assert guard.command(30.0) is False
+
+
 def test_line_command_moves_at_speed_then_stops_at_the_end():
     x, y, vx, vy, done = check.line_command((2.0, 0.0), 5.0, 20.0, 1.0)
     assert (x, y, vx, vy, done) == (7.0, 0.0, 5.0, 0.0, False)
