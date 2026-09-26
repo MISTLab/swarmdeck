@@ -26,7 +26,7 @@ is called merely by launching the dashboard or containers.
 
 MGG is built from the `ros2` branch of
 [MGGPlanner](https://github.com/MISTLab/MGGPlanner), currently pinned at commit
-`57559478104e35db5ee93fd4a36ca7cf055bdf43` (MOLA grid cells in a flat hash table,
+`4777a174a6028ee5a11017e84be551d49a222223` (MOLA grid cells in a flat hash table,
 see [performance](performance.md), and roadmap sharing between planners with live
 transforms, see "Roadmap sharing" below; exploration paths join the roadmap at
 their first linkable pose, and path ends keep room for a ground robot to turn plus
@@ -34,9 +34,11 @@ their first linkable pose, and path ends keep room for a ground robot to turn pl
 see "Route-end clearance" below; routes cannot cross ground sloping sideways past
 `max_cross_slope`, and exploration paths turn sharply only on level ground with room
 to turn in place; the ground under the whole footprint must not tilt or step too far,
-exploration gain counts only space visible past walls, a boxed-in robot drives
-straight out, paths prefer clearance from walls and a ground robot never drives or
-turns onto unobserved ground, see "Slopes and turns" below; the global graph is
+a boxed-in robot drives straight out, a ground robot never drives or turns onto
+unobserved ground except in the blind disk at its start, its gain counts only up
+to 0.8 m above its floor and paths prefer its current heading, see "Slopes and
+turns" below; merged peers' frontiers are re-checked only near the robot, see
+"Roadmap sharing" below; the global graph is
 rebuilt from the robot's own trajectory when it cannot reach the robot, see
 "Roadmap rebuild" below; the SwarmDeck image builds it with
 `-DMGG_WITH_OCTOMAP=OFF`, so OctoMap is neither built nor installed), selected by `MGG_REV` in
@@ -362,6 +364,10 @@ own frame, restarted (a map reset restarts its planner): what was merged from
 its old run is cut out and its new roadmap merged afresh. All planners must run
 the same MGG revision: an MGG from before roadmap sharing sends driving height,
 not ground height.
+A merged peer's frontier is re-checked only when the robot's new local graph
+comes within `update_radius` of it; the others are left to their owner. When
+the owner stops marking a vertex as a frontier, its next broadcast demotes it
+here too.
 MGG's communication range (15 m between the robots' latest positions) still
 applies.
 
@@ -386,8 +392,11 @@ already writes that file, so SwarmDeck needs no change.
   footprint plane, observed ground ahead and known obstacles in the robot's box.
 - **Tipped keyframes:** a keyframe where the robot tipped past its
   `max_inclination` is left out.
-- **Frontiers:** the old graph's frontiers are carried over. Merged neighbour
-  roadmaps come back with their next broadcast.
+- **Frontiers:** the robot's own frontiers are lost with the old graph. Merged
+  neighbour roadmaps come back with their next broadcast. The first failed global
+  search after a rebuild that dropped frontiers answers no path, not exploration
+  complete, so PCI retries. A later failed search is exploration complete, as
+  before.
 - **Rate limit:** each trigger rebuilds at most once per 10 s
   (`roadmap_rebuild.min_interval_s`), and not again on the same trajectory and
   map.
@@ -492,21 +501,23 @@ critic yet.
   0.5 m out with room to turn, at most 2 m. With no such departure the request
   answers no path, which is retryable; a boxed-in robot is never reported as
   exploration complete.
-- **Clearance preference (scoring):** a ground robot prefers paths away from
-  walls. MGG multiplies each candidate's score by a factor from its least
-  clearance to known obstacles, at its end and at its vertices farther than
-  `PlanningParams.path_clearance_distance` (default 1.5 m) from the robot. The
-  factor is 1 at that distance or more, and falls to
-  `PlanningParams.path_clearance_min_factor` (default 0.2) at none. At similar
-  gain, a path down the middle of a passage wins. A distance of 0 turns it off.
-  It costs about 12 to 45 ms per plan.
-- **Visible-only gain:** for a ground robot, a gain ray stops at a wall, including
-  at unknown gaps between the wall's returns. Space behind walls is no longer
-  counted. Limitation: a framed opening up to 0.6 m tall, such as a low window, is
-  taken for a wall gap, so what lies behind it is not counted. Taller openings
-  and doorways stay visible.
-- **Expected plan cost:** about +20 to 60 ms per plan from the visible gain and
-  +10 to 25 ms from the footprint check. Run 5 measures it.
+- **Standing start:** a lidar does not see the ground just under the robot.
+  While the keyframe trajectory shows a ground robot still at its start, cells
+  with no ground found in a disk of `hanging_root_edge_length_max` around its
+  first pose count as observed ground. Ground found far below still counts as a
+  drop. Without a keyframe trajectory this does not apply.
+- **Measured tilt at the robot:** where the slope at the robot's own position is
+  unknown, MGG uses the tilt from its odometry, if that is below 8 degrees.
+- **Gain height cap:** a ground robot's gain counts only up to
+  `PlanningParams.gain_max_height_above_ground` (default 0.8 m, 0 = off) above
+  its floor. The planner grid leaves the air above that unknown even in explored
+  rooms, so counting it made explored rooms look unexplored. Aerial robots are
+  unchanged.
+- **Heading preference (scoring):** path scoring prefers the robot's current
+  heading, with `PlanningParams.path_direction_penalty` 1.0 (MGG's default;
+  hardware sets it too). An exploration target overrides the heading with the
+  bearing to the target.
+- **Expected plan cost:** about +10 to 25 ms per plan from the footprint check.
 
 Simulation sets these limits per platform (`deploy/mgg/fleet.launch.py`):
 
@@ -517,7 +528,6 @@ Simulation sets these limits per platform (`deploy/mgg/fleet.launch.py`):
 | Spot | 30° | 12° | 25° | 0.25 m | true |
 
 Every platform keeps MGG's defaults for `viewpoint_clearance_margin` (0.1 m),
-`path_clearance_distance` (1.5 m), `path_clearance_min_factor` (0.2),
 `min_observed_ground_fraction` (0.75) and `max_footprint_cell_rise` (0, off).
 
 On the SubT maps, the Bunker limits keep all of the ramp and refuse both run-5
