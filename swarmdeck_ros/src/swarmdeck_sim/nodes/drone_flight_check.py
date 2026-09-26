@@ -380,6 +380,7 @@ def recover_from_ego(
     clock=time.monotonic,
     pause=time.sleep,
     log=lambda message: print(message, file=sys.stderr),
+    sleep=time.sleep,
 ):
     """The EGO failure path, in order: cancel EGO; switch the bridge to the
     adapter and hold at the current pose; land vertically in place; disarm.
@@ -388,7 +389,10 @@ def recover_from_ego(
     returns True on a confirmed touchdown and False at the deadline,
     LANDING_TIMEOUT_S after the landing starts. A landing that raises is
     retried, after `pause`, until that one deadline, so disarm is attempted
-    only after a confirmed touchdown or the deadline.
+    only after a confirmed touchdown or the deadline. When `pause` raises,
+    a plain `sleep` of at most LANDING_STEP_S, bounded by the deadline, paces
+    the retries instead; if that raises too, the retries stop and the
+    recovery goes on to disarm rather than retry unthrottled.
 
     Errors from any stage or from `pause` are recorded and continue the
     recovery; each distinct error is logged once, best-effort (a failing
@@ -406,12 +410,14 @@ def recover_from_ego(
             except (Exception, KeyboardInterrupt):
                 pass
 
+    failed = object()
+
     def stage(name, action):
         try:
             return action()
         except (Exception, KeyboardInterrupt) as exc:
             record(name, exc)
-            return None
+            return failed
 
     stage("cancel", cancel)
     stage("adapter hold", adapter_hold)
@@ -419,10 +425,13 @@ def recover_from_ego(
     touchdown = False
     while True:
         landed = stage("landing", lambda: land_until(deadline))
-        if landed is not None or clock() >= deadline:
+        if landed is not failed or clock() >= deadline:
             touchdown = landed is True
             break
-        stage("retry pause", lambda: pause(LANDING_STEP_S))
+        if stage("retry pause", lambda: pause(LANDING_STEP_S)) is failed:
+            wait = max(0.0, min(LANDING_STEP_S, deadline - clock()))
+            if stage("retry wait", lambda: sleep(wait)) is failed:
+                break
     stage("disarm", disarm)
     return {
         "touchdown": touchdown,

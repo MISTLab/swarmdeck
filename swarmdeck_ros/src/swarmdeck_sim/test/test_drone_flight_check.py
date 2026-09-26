@@ -268,7 +268,10 @@ class EgoRecorder:
         self.deadline = None
         self.disarmed_at = None
         self.pause = self.clock.advance
+        self.sleep = self.clock.advance
         self.log = self.logged.append
+        self.landing_takes_s = 0.5
+        self.deadlines = []
 
     def act(self, name):
         self.calls.append(name)
@@ -294,7 +297,8 @@ class EgoRecorder:
 
     def land_until(self, deadline):
         self.deadline = deadline
-        self.clock.advance(0.5)
+        self.deadlines.append(deadline)
+        self.clock.advance(self.landing_takes_s)
         self.act("land")
         if self.touchdown:
             return True
@@ -314,6 +318,7 @@ class EgoRecorder:
             clock=self.clock,
             pause=lambda seconds: self.pause(seconds),
             log=lambda message: self.log(message),
+            sleep=lambda seconds: self.sleep(seconds),
         )
 
     def run(self, legs=None):
@@ -473,6 +478,33 @@ def test_a_throwing_retry_pause_still_retries_the_landing_to_touchdown():
     last_landing = max(i for i, call in enumerate(ego.calls) if call == "land")
     assert ego.calls.index("disarm") > last_landing
     assert ego.disarmed_at < ego.deadline
+
+
+def test_immediate_landing_and_pause_failures_are_paced_by_a_plain_sleep():
+    # Neither the landing nor the pause advances time: only the fallback
+    # sleep does, so the retries are paced at LANDING_STEP_S.
+    ego = EgoRecorder(["timeout"], faults={"land": [RuntimeError("down")] * 100_000})
+    ego.landing_takes_s = 0.0
+    ego.pause = raising(RuntimeError("executor"))
+    _, _, recovery = ego.run()
+    attempts = ego.calls.count("land")
+    expected = check.LANDING_TIMEOUT_S / check.LANDING_STEP_S
+    assert expected <= attempts <= expected + 2
+    assert set(ego.deadlines) == {ego.deadline}
+    assert recovery["touchdown"] is False and ego.disarmed_at >= ego.deadline
+    assert ego.stages() == list(EgoRecorder.STAGES)
+
+
+def test_when_even_the_fallback_sleep_raises_the_retries_stop_for_the_disarm():
+    ego = EgoRecorder(["timeout"], faults={"land": [RuntimeError("down")] * 100_000})
+    ego.landing_takes_s = 0.0
+    ego.pause = raising(RuntimeError("executor"))
+    ego.sleep = raising(RuntimeError("no sleep"))
+    _, _, recovery = ego.run()
+    assert ego.calls.count("land") == 1
+    assert ego.stages() == list(EgoRecorder.STAGES)
+    assert recovery["touchdown"] is False and recovery["landing_timed_out"]
+    assert "retry wait: RuntimeError: no sleep" in recovery["errors"]
 
 
 @pytest.mark.parametrize("touchdown", [True, False])
