@@ -97,6 +97,19 @@ METRIC_RESOLUTIONS_M = tuple(0.05 * 2**step for step in range(7))
 DEFAULT_MAX_RESIDENT_POINTS = 4 * DEFAULT_MAX_POINTS_PER_MAP
 DEFAULT_MAX_MAPS = 256
 DEFAULT_PARALLEL_PEERS = 4
+# A pose correction rebuilds a component: the MOLA replace and a planner grid
+# that re-carves every keyframe's rays. Measured on the workstation
+# (2026-09-26, run 7's robot_1 and robot_2 captures): the replace takes about
+# 3 ms per keyframe and the planner rebuild about 4 ms, 11 s at 1,737
+# keyframes; replaying those keyframes twice and four times, the planner took
+# 15 to 17 s at 3,470 and 24 to 27 s at 6,950 (with the replace, about 26
+# and 47 s). A fixed `--timeout` of 30 s would kill such rebuilds from about
+# 4,000 keyframes on, and a killed runtime restarts into the same full
+# rebuild, so the product would stay frozen. Each apply therefore gets `--timeout`
+# plus this allowance per keyframe of its component, about twice the measured
+# cost: 60 s at 3,000 keyframes, 90 s at 6,000. The previous product stays
+# published until the rebuild completes.
+NATIVE_TIMEOUT_PER_KEYFRAME_S = 0.01
 # ``<peer>/mola/worker.json``: the outcome of this worker's last build attempt
 # for the peer, written after every attempt. ``error`` is empty after a
 # published build and the failure message otherwise; ``source_sha256`` names
@@ -572,21 +585,32 @@ class MolaWorker:
             request["planner_output_path"] = str(planner_output_path)
         if metric_resolution_m is not None:
             request["metric_resolution_m"] = metric_resolution_m
+        keyframes = len(manifest["submaps"])
+        timeout_s = self.timeout_s + NATIVE_TIMEOUT_PER_KEYFRAME_S * keyframes
+        started = time.monotonic()
         try:
-            response = runtime.apply(request)
+            response = runtime.apply(request, timeout_s=timeout_s)
         except NativeRequestError as exc:
             if mode != "pose_only" or exc.code != "cache_miss":
                 raise WorkerError(str(exc)) from exc
             mode = "replace"
             request["mode"] = mode
             try:
-                response = runtime.apply(request)
+                response = runtime.apply(request, timeout_s=timeout_s)
             except MolaProcessError as retry_exc:
                 self._invalidate_runtime(peer_root)
                 raise WorkerError(str(retry_exc)) from retry_exc
         except MolaProcessError as exc:
             self._invalidate_runtime(peer_root)
             raise WorkerError(str(exc)) from exc
+        elapsed_s = time.monotonic() - started
+        if elapsed_s > self.timeout_s:
+            print(
+                f"swarmdeck-mola-worker: {peer_root}: {map_id} {mode} of {keyframes} "
+                f"keyframes took {elapsed_s:.1f} s, over the {self.timeout_s:g} s "
+                f"base timeout (allowed {timeout_s:.1f} s)",
+                flush=True,
+            )
         try:
             self._validate_runtime_response(
                 response,

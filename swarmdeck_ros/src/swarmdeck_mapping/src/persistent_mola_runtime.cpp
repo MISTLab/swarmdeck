@@ -365,8 +365,10 @@ try
           for (const auto* frame : pending)
             planner_state->endpoints(loadRawSubmap(
                 *frame, request.chunks_dir, limits_.max_points_per_map));
-          const auto ray_budget = pending.empty() ? 0 :
-              plannerGridLimits().max_ray_steps / pending.size();
+          // A pose correction rebuilds every keyframe here; each keeps a
+          // full keyframe's ray budget so explored space stays carved.
+          const auto ray_budget =
+              plannerKeyframeRayBudget(plannerGridLimits(), pending.size());
           for (const auto* frame : pending)
             planner_state->rays(loadRawSubmap(
                 *frame, request.chunks_dir, limits_.max_points_per_map), ray_budget);

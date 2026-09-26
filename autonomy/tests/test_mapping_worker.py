@@ -974,6 +974,33 @@ def test_persistent_runtime_failure_is_reaped_and_next_attempt_restarts(
         worker.close()
 
 
+def test_native_timeout_grows_with_the_component_keyframes(tmp_path, capsys) -> None:
+    # The fake runtime answers each apply after 0.3 s, over the 0.2 s base.
+    small = tmp_path / MISSION / "robot_0"
+    large = tmp_path / MISSION / "robot_1"
+    write_snapshot(small, "a" * 64, [manifest("component:a", 1)])
+    keyframes = manifest("component:b", 1)
+    keyframes["submaps"] = [{"chunks": [], "keyframes": []} for _ in range(50)]
+    write_snapshot(large, "b" * 64, [keyframes])
+    worker = MolaWorker(
+        tmp_path,
+        mission_id=MISSION,
+        importer=fake_runtime(tmp_path, "slow"),
+        timeout_s=0.2,
+        retry_s=0,
+        parallel_peers=1,
+    )
+    try:
+        with pytest.raises(WorkerError, match="exceeded 0.2s"):
+            worker.process_peer(small)
+        # 50 keyframes allow 0.2 + 50 x 0.01 s: the rebuild completes, and is
+        # logged as over the base timeout.
+        assert worker.process_peer(large).published
+        assert "component:b replace of 50 keyframes took" in capsys.readouterr().out
+    finally:
+        worker.close()
+
+
 def test_lost_native_cache_retries_pose_revision_as_coherent_replace(tmp_path) -> None:
     peer = tmp_path / MISSION / "robot_0"
     first = manifest("component:a", 1)

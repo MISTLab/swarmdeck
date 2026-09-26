@@ -386,12 +386,14 @@ void NativePlannerAccumulator::rays(const SubmapInput& frame, std::size_t work_b
   });
   for (const auto& ray : rays)
   {
-    if (ray.additions > work_budget ||
-        ray.additions > state.limits.max_ray_steps - state.steps) break;
+    if (ray.additions > work_budget) break;
     work_budget -= ray.additions;
     state.steps += ray.additions;
     PlannerVoxel previous{};
     bool have_previous = false, counted = false;
+    // Rays add no endpoints, so a voxel is looked up once on entry and its
+    // iterator stays valid while the ray's steps remain in it.
+    auto found = state.occupied.end();
     for (std::size_t step = 1; step <= ray.additions; ++step)
     {
       const double t = static_cast<double>(step) / (ray.additions + 1);
@@ -402,15 +404,15 @@ void NativePlannerAccumulator::rays(const SubmapInput& frame, std::size_t work_b
       if (!have_previous || !(previous == voxel))
       {
         previous = voxel; have_previous = true; counted = false;
+        found = state.occupied.find(voxel);
+        if (found == state.occupied.end())
+        {
+          state.free.insert(voxel);
+          if (state.occupied.size() + state.free.size() > state.limits.max_voxels)
+            throw std::runtime_error("planner materialized voxel budget exceeded");
+        }
       }
-      const auto found = state.occupied.find(voxel);
-      if (found == state.occupied.end())
-      {
-        state.free.insert(voxel);
-        if (state.occupied.size() + state.free.size() > state.limits.max_voxels)
-          throw std::runtime_error("planner materialized voxel budget exceeded");
-      }
-      else
+      if (found != state.occupied.end())
       {
         auto& evidence = found->second.visibility;
         if (!counted && frame.observed_at_ns > evidence.newest_endpoint_ns &&
@@ -425,6 +427,13 @@ void NativePlannerAccumulator::rays(const SubmapInput& frame, std::size_t work_b
     }
     checkTime(started, state.limits);
   }
+}
+
+std::size_t plannerKeyframeRayBudget(
+    const PlannerGridLimits& limits, const std::size_t keyframes)
+{
+  if (keyframes == 0) return 0;
+  return std::max(limits.max_ray_steps / keyframes, kPlannerRayStepsPerKeyframe);
 }
 
 std::shared_ptr<const NativePlannerGrid> NativePlannerAccumulator::snapshot(
@@ -808,7 +817,11 @@ PlannerGridArtifact writeNativePlannerGrid(
       grid.free.size() >
           kMaxPlannerProductVoxels -
               std::min(kMaxPlannerProductVoxels, grid.occupied.size()) ||
-      grid.ray_steps > kMaxPlannerProductRaySteps)
+      grid.ray_steps >
+          std::max(
+              kMaxPlannerProductRaySteps,
+              checkedMultiply(
+                  grid.qualified_ray_keyframes, kPlannerRayStepsPerKeyframe)))
     throw std::invalid_argument("planner grid record count exceeds limit");
   if (!std::is_sorted(grid.occupied.begin(), grid.occupied.end()) ||
       !std::is_sorted(grid.free.begin(), grid.free.end()) ||

@@ -72,7 +72,14 @@ The subprocess protocol has a versioned ready event, correlated requests,
 explicit `replace` and `pose_only` modes, and checked revision/artifact responses.
 Timeout, process death, and malformed output invalidate resident state. A later
 request can rebuild from immutable chunks. Removing a component releases its
-resident context.
+resident context. Each apply may take the worker's `--timeout`
+(`SWARMDECK_MOLA_TIMEOUT_S`, 30 s in the compose files) plus 10 ms per keyframe
+of its component (`NATIVE_TIMEOUT_PER_KEYFRAME_S`), because a pose correction
+rebuilds the MOLA map and re-carves every keyframe's planner rays: about 7 ms
+per keyframe on the workstation (2026-09-26), 11 s at 1,737 keyframes and an
+estimated 26 s at 3,470 and 47 s at 6,950. The previous product stays
+published while a rebuild runs; an apply that takes longer than the base
+timeout is logged with its keyframe count and duration.
 
 | Limit | Default |
 | --- | --- |
@@ -103,8 +110,13 @@ and clearing evidence, and observed-free voxels. It does not cast rays from the
 compacted metric representatives.
 
 Append-only updates retain this evidence and process new keyframes. Corrections,
-removals and older observations rebuild it: all endpoints first, then a bounded
-subset of original rays. Omitted rays establish no free space. The resident
+removals and older observations rebuild it: all endpoints first, then every
+keyframe's rays, each keyframe within `max(max_ray_steps / keyframes,
+kPlannerRayStepsPerKeyframe)` steps (65,536; a 5-degree carve of a stored
+capture needed at most 30,785 on run 7). Until 2026-09-26 a rebuild shared
+`max_ray_steps` among its keyframes, 2.3k each at 1,700 keyframes, and dropped
+their longest rays first, so explored space turned unknown again as the map
+grew (see known issues). Omitted rays establish no free space. The resident
 budget includes metric points, occupied/free evidence records and surface
 extrema; it is a record budget, not a byte-exact process memory limit.
 
@@ -187,7 +199,7 @@ Turning on MOLA does not make unqualified Bistro unknown cells traversable.
 | --- | --- |
 | Voxel resolution | 0.2 m |
 | Points (the runtime's `max_points_per_map`) / combined occupied and free voxels | 2,000,000 / 2,000,000 |
-| Selected ray steps / initial angular bins | 4,000,000 / 5° |
+| Selected ray steps (one-shot build) / per keyframe (runtime rebuild, at least) / initial angular bins | 4,000,000 / 65,536 / 5° |
 | Ray sample spacing | 0.75 × voxel resolution |
 | Build deadline | 8 s |
 | Artifact / metadata bytes | 256 MiB / 64 KiB |

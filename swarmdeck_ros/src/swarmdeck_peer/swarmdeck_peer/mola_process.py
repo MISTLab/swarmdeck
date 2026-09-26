@@ -86,7 +86,7 @@ class PersistentImporter:
     def close(self) -> None:
         self._abort()
 
-    def _read_message(self, deadline: float) -> dict[str, object]:
+    def _read_message(self, deadline: float, limit_s: float) -> dict[str, object]:
         process = self._process
         if process is None or process.stdout is None:
             raise MolaProcessError("native runtime is not running")
@@ -113,10 +113,10 @@ class PersistentImporter:
                 raise MolaProcessError("native runtime response exceeds 64 KiB")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise MolaProcessError(f"MOLA import exceeded {self.timeout_s:g}s")
+                raise MolaProcessError(f"MOLA import exceeded {limit_s:g}s")
             readable, _, _ = select.select((fd,), (), (), remaining)
             if not readable:
-                raise MolaProcessError(f"MOLA import exceeded {self.timeout_s:g}s")
+                raise MolaProcessError(f"MOLA import exceeded {limit_s:g}s")
             block = os.read(fd, min(8192, MAX_PROTOCOL_LINE_BYTES + 1))
             if not block:
                 code = process.poll()
@@ -126,7 +126,9 @@ class PersistentImporter:
                 )
             self._read_buffer.extend(block)
 
-    def _write_message(self, value: dict[str, object], deadline: float) -> None:
+    def _write_message(
+        self, value: dict[str, object], deadline: float, limit_s: float
+    ) -> None:
         process = self._process
         if process is None or process.stdin is None:
             raise MolaProcessError("native runtime is not running")
@@ -140,10 +142,10 @@ class PersistentImporter:
         while view:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise MolaProcessError(f"MOLA import exceeded {self.timeout_s:g}s")
+                raise MolaProcessError(f"MOLA import exceeded {limit_s:g}s")
             _, writable, _ = select.select((), (fd,), (), remaining)
             if not writable:
-                raise MolaProcessError(f"MOLA import exceeded {self.timeout_s:g}s")
+                raise MolaProcessError(f"MOLA import exceeded {limit_s:g}s")
             try:
                 written = os.write(fd, view)
             except BlockingIOError:
@@ -156,7 +158,7 @@ class PersistentImporter:
                 raise MolaProcessError("native runtime stopped receiving its request")
             view = view[written:]
 
-    def _start(self, deadline: float) -> None:
+    def _start(self, deadline: float, limit_s: float) -> None:
         if self._process is not None and self._process.poll() is None:
             return
         self._abort()
@@ -185,7 +187,7 @@ class PersistentImporter:
         assert self._process.stdin is not None
         os.set_blocking(self._process.stdin.fileno(), False)
         try:
-            ready = self._read_message(deadline)
+            ready = self._read_message(deadline, limit_s)
             limits = ready.get("limits")
             if (
                 ready.get("protocol") != 1
@@ -204,9 +206,14 @@ class PersistentImporter:
             self._abort()
             raise
 
-    def apply(self, request: dict[str, object]) -> dict[str, object]:
-        deadline = time.monotonic() + self.timeout_s
-        self._start(deadline)
+    def apply(
+        self, request: dict[str, object], *, timeout_s: float | None = None
+    ) -> dict[str, object]:
+        """Run one apply request within ``timeout_s`` (default: the client's)."""
+
+        limit_s = self.timeout_s if timeout_s is None else timeout_s
+        deadline = time.monotonic() + limit_s
+        self._start(deadline, limit_s)
         request_id = uuid.uuid4().hex
         message = {
             "protocol": 1,
@@ -216,8 +223,8 @@ class PersistentImporter:
             **request,
         }
         try:
-            self._write_message(message, deadline)
-            response = self._read_message(deadline)
+            self._write_message(message, deadline, limit_s)
+            response = self._read_message(deadline, limit_s)
             if (
                 response.get("protocol") != 1
                 or response.get("type") != "response"
@@ -246,8 +253,9 @@ class PersistentImporter:
             raise
 
     def release(self, map_id: str) -> None:
-        deadline = time.monotonic() + self.timeout_s
-        self._start(deadline)
+        limit_s = self.timeout_s
+        deadline = time.monotonic() + limit_s
+        self._start(deadline, limit_s)
         request_id = uuid.uuid4().hex
         request = {
             "protocol": 1,
@@ -257,8 +265,8 @@ class PersistentImporter:
             "map_id": map_id,
         }
         try:
-            self._write_message(request, deadline)
-            response = self._read_message(deadline)
+            self._write_message(request, deadline, limit_s)
+            response = self._read_message(deadline, limit_s)
             if (
                 response.get("protocol") != 1
                 or response.get("type") != "response"

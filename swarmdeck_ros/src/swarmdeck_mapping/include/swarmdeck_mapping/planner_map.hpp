@@ -16,6 +16,14 @@ inline constexpr std::size_t kMaxPlannerMetadataBytes = 64 * 1024;
 inline constexpr std::size_t kMaxPlannerArtifactBytes = 256 * 1024 * 1024;
 inline constexpr std::size_t kMaxPlannerProductVoxels = 2'000'000;
 inline constexpr std::size_t kMaxPlannerProductRaySteps = 4'000'000;
+// Ray steps every keyframe may spend in one build, however many keyframes the
+// build carves. A 5-degree carve of a stored 4,096-point capture needed at
+// most 30,785 steps per keyframe (13,177 to 15,872 on average) on run 7's
+// robot_1 and robot_2 (1,728 and 1,737 keyframes, tuf, 2026-09-25). Until
+// 2026-09-26 a full rebuild shared `max_ray_steps` among its keyframes, 2.3k
+// each at 1,700 keyframes, dropped the longest rays first, and turned
+// robot_2's explored hangar 53 to 99 % unknown (free cells 337k -> 60k).
+inline constexpr std::size_t kPlannerRayStepsPerKeyframe = 65'536;
 
 struct PlannerVoxel
 {
@@ -61,7 +69,10 @@ struct PlannerGridLimits
   // last within `max_build_s` here but not on a slower host.
   std::size_t max_points{kMaxPointsPerMap};
   std::size_t max_voxels{2'000'000};
-  // Maximum work admitted from a deterministic, conservative subset of rays.
+  // Maximum ray work of `buildNativePlannerGrid`, admitted from a
+  // deterministic, conservative subset of rays. The accumulator's builds
+  // share it among their keyframes but give each at least
+  // `kPlannerRayStepsPerKeyframe` (see `plannerKeyframeRayBudget`).
   std::size_t max_ray_steps{4'000'000};
   double max_build_s{8.0};
   double ray_angular_resolution_rad{0.08726646259971647};  // 5 degrees
@@ -118,6 +129,14 @@ class NativePlannerAccumulator
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
+
+/**
+ * Ray steps each keyframe of an accumulator build may spend: an equal share
+ * of `max_ray_steps`, never less than `kPlannerRayStepsPerKeyframe`, so a
+ * full rebuild carves every keyframe's rays however long the map is.
+ */
+std::size_t plannerKeyframeRayBudget(
+    const PlannerGridLimits& limits, std::size_t keyframes);
 
 struct PlannerGridArtifact
 {
