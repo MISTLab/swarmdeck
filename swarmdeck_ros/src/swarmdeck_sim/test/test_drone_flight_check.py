@@ -92,10 +92,11 @@ def test_a_drone_held_at_the_wall_is_stalled():
 
 
 def test_missing_ego_inputs():
-    wanted = ["/robot_0/scan/points_odom", "/robot_0/odom"]
+    wanted = ["/robot_0/scan/points_odom", "/robot_0/scan/origin_odom", "/robot_0/odom"]
     assert check.missing_ego_inputs("robot_0", wanted + ["/robot_0/ego/x"]) == []
     assert check.missing_ego_inputs("robot_0", ["/robot_0/odom"]) == [
-        "/robot_0/scan/points_odom"
+        "/robot_0/scan/points_odom",
+        "/robot_0/scan/origin_odom",
     ]
     assert check.missing_ego_inputs("robot_0", None) == wanted
 

@@ -61,7 +61,11 @@ LINE_START = (2.0, 0.0)  # odom: world x = -12.5, in front of the gate
 LINE_LENGTH_M = 24.0  # to world x = 11.5, inside the first tunnel tile
 EGO_NODE = "ego_planner"
 EGO_NAMESPACE_TEMPLATE = "/{robot}/ego"  # deploy/drone/drone.launch.py
-EGO_INPUT_TEMPLATES = ("/{robot}/scan/points_odom", "/{robot}/odom")
+EGO_INPUT_TEMPLATES = (
+    "/{robot}/scan/points_odom",
+    "/{robot}/scan/origin_odom",
+    "/{robot}/odom",
+)
 
 
 class FlightCheckAborted(RuntimeError):
