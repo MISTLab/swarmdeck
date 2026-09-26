@@ -439,7 +439,7 @@ of those raise, none appear in a log, and all three are obvious in a picture.
 
 The `argos` image builds it, from a pinned commit
 (`ARGOS_REF` in `Dockerfile.argos` and `docker-compose.yml`, currently
-`335a2ce2`: contact-driven ground-robot traction, Spot balance and native smooth stepping, robot-mounted headlights, the
+`90a4c804`: contact-driven ground-robot traction, Spot balance and native smooth stepping, robot-mounted headlights, the
 viewer flashlight, a 64 MiB Filament handle arena, the drone's flight limits and arming). Bump it deliberately and together with whatever in
 `swarmdeck_sim` needs the newer simulator: a floating ref would mean the
 simulator changes under the stack with nothing in this repository recording
