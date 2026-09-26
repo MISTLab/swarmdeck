@@ -27,6 +27,7 @@ with `docker run --rm`, `MAKEFLAGS=-j3` and one colcon worker.
 | 2026-09-25 | SwarmDeck `e6208bb`, `EGO_REV` `7d2e98a` | FastDDS probe, 60 s, perfect tracker (run 1) | rate_hz 99.99, gap_p99_s 0.0103, age_p99_s 0.00049, bspline_rate_hz 1.02, legs 6; healthy |
 | 2026-09-25 | SwarmDeck `e6208bb`, `EGO_REV` `7d2e98a` | FastDDS probe, 60 s, perfect tracker (run 2) | rate_hz 99.98, gap_p99_s 0.0103, age_p99_s 0.00047, bspline_rate_hz 1.02, legs 6; healthy |
 | 2026-09-25 | SwarmDeck `e6208bb`, `EGO_REV` `7d2e98a` | FastDDS probe, 60 s, perfect tracker (run 3) | rate_hz 99.98, gap_p99_s 0.0103, age_p99_s 0.00042, bspline_rate_hz 1.00, legs 6; healthy |
+| 2026-09-26 | SwarmDeck `8e6eaf2`, `EGO_REV` `be1048a` | probe on the SwarmDeck interface: goals on `/robot_0/ego/goal`, 60 s, perfect tracker, FastDDS | rate_hz 100.00, gap_p99_s 0.0102, age_p99_s 0.00058, bspline_rate_hz 1.00, legs 6; `planning/fsm_state` gave `EXEC_TRAJ`, `REPLAN_TRAJ`, `GEN_NEW_TRAJ`, `WAIT_TARGET`; `cancel` took it from `EXEC_TRAJ` to `WAIT_TARGET`; a goal at z 2.5 was flown at z 2.50 |
 
 ## Setpoint interface
 
