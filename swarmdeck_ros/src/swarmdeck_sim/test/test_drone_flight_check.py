@@ -1,6 +1,8 @@
 """Pure parts of the scripted drone flight check."""
 
 import math
+import os
+import signal
 import sys
 from pathlib import Path
 
@@ -239,13 +241,40 @@ def test_command_stats_for_a_single_command():
     assert stats["age_p99_s"] == pytest.approx(0.004)
 
 
-class EgoRecorder:
-    """Fake EGO-phase actions that record their order."""
+class FakeClock:
+    def __init__(self):
+        self.t = 0.0
 
-    def __init__(self, outcomes, touchdown=True):
+    def __call__(self):
+        return self.t
+
+    def advance(self, seconds):
+        self.t += seconds
+
+
+class EgoRecorder:
+    """Fake EGO-phase actions that record their order. `faults` maps an
+    action name to the exceptions its successive calls raise."""
+
+    STAGES = ("cancel", "adapter hold", "land", "disarm")
+
+    def __init__(self, outcomes=("reached", "reached"), faults=None, touchdown=True):
         self.outcomes = list(outcomes)
+        self.faults = {name: list(raised) for name, raised in (faults or {}).items()}
         self.touchdown = touchdown
+        self.clock = FakeClock()
         self.calls = []
+        self.logged = []
+        self.deadline = None
+        self.disarmed_at = None
+
+    def act(self, name):
+        self.calls.append(name)
+        if self.faults.get(name):
+            raise self.faults[name].pop(0)
+
+    def activate(self):
+        self.act("activate")
 
     def fly_leg(self, goal):
         self.calls.append(("goal", goal))
@@ -254,17 +283,54 @@ class EgoRecorder:
             raise outcome
         return outcome
 
+    def summarize(self, reached):
+        self.act("summarize")
+        return {"legs_reached": reached}
+
+    def hand_over(self):
+        self.act("hand over")
+
+    def land_until(self, deadline):
+        self.deadline = deadline
+        self.clock.advance(0.5)
+        self.act("land")
+        if self.touchdown:
+            return True
+        self.clock.t = max(self.clock.t, deadline)
+        return False
+
+    def disarm(self):
+        self.disarmed_at = self.clock()
+        self.act("disarm")
+
     def recover(self):
         return check.recover_from_ego(
-            cancel=lambda: self.calls.append("cancel"),
-            adapter_hold=lambda: self.calls.append("adapter hold"),
-            land_in_place=self.land,
-            disarm=lambda: self.calls.append("disarm"),
+            cancel=lambda: self.act("cancel"),
+            adapter_hold=lambda: self.act("adapter hold"),
+            land_until=self.land_until,
+            disarm=self.disarm,
+            clock=self.clock,
+            pause=self.clock.advance,
+            log=self.logged.append,
         )
 
-    def land(self):
-        self.calls.append("land")
-        return self.touchdown
+    def run(self, legs=None):
+        try:
+            return check.fly_ego_phase(
+                legs or LEGS,
+                activate=self.activate,
+                fly_leg=self.fly_leg,
+                summarize=self.summarize,
+                hand_over=self.hand_over,
+                recover=self.recover,
+            )
+        except KeyboardInterrupt:
+            pytest.fail(f"KeyboardInterrupt escaped the EGO phase after {self.calls}")
+
+    def stages(self):
+        """The recovery stages, in order, each once."""
+        seen = [call for call in self.calls if call in self.STAGES]
+        return [stage for i, stage in enumerate(seen) if stage not in seen[:i]]
 
 
 LEGS = [(26.0, 0.0), (2.0, 0.0)]
@@ -291,58 +357,206 @@ def test_an_ego_failure_stops_the_goals_then_cancels_holds_lands_and_disarms(
     outcomes, reached, failure
 ):
     ego = EgoRecorder(outcomes)
-    got_reached, got_failure, touchdown = check.fly_ego_legs(
-        LEGS, ego.fly_leg, ego.recover
-    )
-    assert (got_reached, touchdown) == (reached, True)
+    summary, got_failure, recovery = ego.run()
+    assert summary == {"legs_reached": reached}
     assert got_failure == failure
-    goals = [("goal", leg) for leg in LEGS[: len(outcomes)]]
-    assert ego.calls == goals + ["cancel", "adapter hold", "land", "disarm"]
+    assert recovery["touchdown"] is True and recovery["errors"] == []
+    goals = [call for call in ego.calls if isinstance(call, tuple)]
+    assert goals == [("goal", leg) for leg in LEGS[: len(outcomes)]]
+    assert "hand over" not in ego.calls
+    assert ego.stages() == list(EgoRecorder.STAGES)
+    assert ego.calls.index("cancel") > ego.calls.index(goals[-1])
 
 
-def test_a_successful_ego_flight_runs_no_failure_path():
-    ego = EgoRecorder(["reached", "reached"])
-    assert check.fly_ego_legs(LEGS, ego.fly_leg, ego.recover) == (2, None, None)
-    assert ego.calls == [("goal", leg) for leg in LEGS]
+def test_a_successful_ego_flight_hands_over_and_runs_no_failure_path():
+    ego = EgoRecorder()
+    assert ego.run() == ({"legs_reached": 2}, None, None)
+    assert ego.calls == (
+        ["activate"] + [("goal", leg) for leg in LEGS] + ["summarize", "hand over"]
+    )
 
 
-def test_other_base_exceptions_run_the_failure_path_then_propagate():
-    ego = EgoRecorder([SystemExit(3)])
-    with pytest.raises(SystemExit):
-        check.fly_ego_legs(LEGS, ego.fly_leg, ego.recover)
-    assert ego.calls[1:] == ["cancel", "adapter hold", "land", "disarm"]
+@pytest.mark.parametrize(
+    "faults, failure",
+    [
+        ({"activate": [KeyboardInterrupt()]}, "interrupted during activation"),
+        ({"summarize": [KeyboardInterrupt()]}, "interrupted while summarizing"),
+        (
+            {"hand over": [RuntimeError("relay")]},
+            "interrupted during the hand-over: RuntimeError: relay",
+        ),
+    ],
+)
+def test_the_guard_covers_activation_and_the_hand_over_gap(faults, failure):
+    ego = EgoRecorder(faults=faults)
+    summary, got_failure, recovery = ego.run()
+    assert got_failure.startswith(failure)
+    assert ego.stages() == list(EgoRecorder.STAGES)
+    assert recovery["touchdown"] is True
+    # The summary is rebuilt once the drone is down.
+    assert ego.calls[-1] == "summarize" and summary is not None
+
+
+@pytest.mark.parametrize(
+    "stage, raised",
+    [
+        ("cancel", KeyboardInterrupt()),
+        ("cancel", RuntimeError("no publisher")),
+        ("adapter hold", KeyboardInterrupt()),
+        ("adapter hold", RuntimeError("stale odometry")),
+        ("land", KeyboardInterrupt()),
+        ("land", RuntimeError("setpoint")),
+    ],
+)
+def test_every_recovery_stage_runs_after_an_earlier_one_raises(stage, raised):
+    ego = EgoRecorder(["timeout"], faults={stage: [raised]})
+    _, failure, recovery = ego.run()
+    assert failure == "timeout on leg 1"
+    assert ego.stages() == list(EgoRecorder.STAGES)
+    assert recovery["errors"] == [
+        f"{stage if stage != 'land' else 'landing'}: "
+        f"{check.describe_exception(raised)}"
+    ]
+    assert ego.logged and recovery["touchdown"] is True  # a raised landing is retried
+    failures = " ".join(check.ego_failures(dict(good_ego(), recovery=recovery)))
+    assert "EGO recovery error" in failures
+
+
+def test_a_landing_that_keeps_raising_disarms_only_at_its_deadline():
+    ego = EgoRecorder(["timeout"], faults={"land": [RuntimeError("down")] * 10_000})
+    _, _, recovery = ego.run()
+    assert recovery["touchdown"] is False and recovery["landing_timed_out"]
+    assert ego.disarmed_at >= ego.deadline
+    assert ego.calls[-2:] == ["disarm", "summarize"]
 
 
 def test_a_landing_timeout_still_disarms_last_and_is_a_failure():
     ego = EgoRecorder(["timeout"], touchdown=False)
-    _, failure, touchdown = check.fly_ego_legs(LEGS, ego.fly_leg, ego.recover)
-    assert touchdown is False
-    assert ego.calls[-2:] == ["land", "disarm"]
-    report = dict(
-        good_ego(),
-        legs_reached=0,
-        failure=failure,
-        recovery={"touchdown": False, "landing_timed_out": True},
-    )
+    _, failure, recovery = ego.run()
+    assert recovery["touchdown"] is False
+    assert ego.disarmed_at >= ego.deadline
+    assert ego.stages() == list(EgoRecorder.STAGES)
+    report = dict(good_ego(), legs_reached=0, failure=failure, recovery=recovery)
     failures = " ".join(check.ego_failures(report))
     for words in ("reached 0 of 2", "EGO flight stopped: timeout on leg 1", "landing"):
         assert words in failures
 
 
-def track(heights, dt=0.05):
-    return [(i * dt, z) for i, z in enumerate(heights)]
+def test_ctrl_c_during_the_recovery_is_deferred_until_it_ends():
+    previous = signal.getsignal(signal.SIGINT)
+    ego = EgoRecorder(["timeout"])
+    hold = ego.act
+
+    def act(name):
+        if name == "adapter hold":
+            os.kill(os.getpid(), signal.SIGINT)
+        hold(name)
+
+    ego.act = act
+    _, _, recovery = ego.run()
+    assert ego.stages() == list(EgoRecorder.STAGES)
+    assert recovery["deferred_interrupts"] == 1 and recovery["errors"] == []
+    assert signal.getsignal(signal.SIGINT) is previous
+    failures = " ".join(check.ego_failures(dict(good_ego(), recovery=recovery)))
+    assert "interrupted during the EGO recovery" in failures
 
 
-def test_touchdown_needs_a_resting_drone_near_the_ground_below_its_setpoint():
-    resting = track([0.02] * 21)  # 1 s steady, 0.02 m above the start height
-    assert check.resting_on_ground(resting, setpoint_z=-0.48, z0=0.0)
-    # Still descending at 0.3 m/s.
-    assert not check.resting_on_ground(
-        track([0.3 - 0.015 * i for i in range(21)]), setpoint_z=-0.5, z0=0.0
-    )
-    # Steady but above TOUCHDOWN_HEIGHT_MAX_M: hovering or on an obstacle.
-    assert not check.resting_on_ground(track([0.8] * 21), setpoint_z=0.3, z0=0.0)
-    # Steady at its setpoint: hovering, not resting.
-    assert not check.resting_on_ground(resting, setpoint_z=0.0, z0=0.0)
-    # Not steady for long enough.
-    assert not check.resting_on_ground(track([0.02] * 10), setpoint_z=-0.48, z0=0.0)
+def test_other_base_exceptions_run_the_failure_path_then_propagate():
+    ego = EgoRecorder([SystemExit(3)])
+    with pytest.raises(SystemExit):
+        ego.run()
+    assert ego.stages() == list(EgoRecorder.STAGES)
+
+
+def samples(heights, dt=0.1, start=0.0, stamped=True):
+    """Odometry samples, (receipt, stamp or None, z), one per `dt`."""
+    return [
+        (start + i * dt, (start + i * dt) if stamped else None, z)
+        for i, z in enumerate(heights)
+    ]
+
+
+RESTING = samples([0.02] * 11)  # 10 Hz for 1 s, 0.02 m above the start height
+
+
+@pytest.mark.parametrize("stamped", [True, False])
+def test_touchdown_is_a_fresh_resting_history_below_the_setpoint(stamped):
+    history = samples([0.02] * 11, stamped=stamped)
+    assert check.touchdown_confirmed(history, 1.05, setpoint_z=-0.48, z0=0.0)
+
+
+@pytest.mark.parametrize(
+    "history, now, setpoint_z",
+    [
+        (RESTING, 1.0 + check.TOUCHDOWN_FRESH_S + 0.01, -0.48),  # stale
+        (samples([0.3 - 0.03 * i for i in range(11)]), 1.0, -0.5),  # descending
+        (samples([0.8] * 11), 1.0, 0.3),  # too high: hovering or on an obstacle
+        (RESTING, 1.0, 0.0),  # at its setpoint: hovering
+        (samples([0.02] * 10), 0.9, -0.48),  # not steady for long enough
+        (samples([0.02] * 3, dt=0.5), 1.0, -0.48),  # too sparse
+        # Enough samples, but a 0.45 s dropout inside the window.
+        ([(t, t, 0.02) for t in (0.0, 0.05, 0.1, 0.15, 0.6, 0.8, 1.0)], 1.0, -0.48),
+        (samples([0.02] * 5 + [math.nan] + [0.02] * 5), 1.0, -0.48),  # non-finite
+        # One stale message repeated: a single distinct sample.
+        ([(i * 0.1, 5.0, 0.02) for i in range(11)], 1.0, -0.48),
+    ],
+)
+def test_no_touchdown_from_stale_moving_high_hovering_sparse_or_bad_odometry(
+    history, now, setpoint_z
+):
+    assert not check.touchdown_confirmed(history, now, setpoint_z, z0=0.0)
+
+
+def test_a_late_out_of_order_message_neither_confirms_nor_hides_touchdown():
+    # A stale message stamped 0.0 arrives last; it is not the newest sample.
+    late = RESTING + [(1.02, 0.0, 0.9)]
+    assert check.touchdown_confirmed(late, 1.05, setpoint_z=-0.48, z0=0.0)
+
+
+class FakeDescent:
+    """A drone that follows the landing setpoint at up to 1 m/s onto a floor
+    at z = 0 and publishes odometry every step while `z > dropout_z`."""
+
+    def __init__(self, z=1.2, dropout_z=-1.0):
+        self.clock = FakeClock()
+        self.z = z
+        self.dropout_z = dropout_z
+        self.target = z
+        self.odometry = []
+
+    def publish_height(self, target):
+        self.target = target
+
+    def spin(self, seconds):
+        self.clock.advance(seconds)
+        step = max(-seconds, min(seconds, self.target - self.z))
+        self.z = max(0.0, self.z + step)
+        if self.z > self.dropout_z:
+            self.odometry.append((self.clock(), self.clock(), self.z))
+
+    def land(self):
+        deadline = self.clock() + check.LANDING_TIMEOUT_S
+        landed = check.land_in_place(
+            self.z,
+            0.0,
+            deadline,
+            self.clock,
+            lambda: list(self.odometry),
+            self.publish_height,
+            self.spin,
+        )
+        return landed, self.clock(), deadline
+
+
+def test_landing_confirms_touchdown_from_fresh_odometry():
+    landed, at, deadline = FakeDescent().land()
+    assert landed and at < 10.0
+
+
+def test_odometry_dropping_out_during_the_descent_is_never_a_touchdown():
+    # Odometry stops at z = 0.2: the cached height is steady and the setpoint
+    # well below it, yet only the timeout ends the landing.
+    descent = FakeDescent(dropout_z=0.2)
+    landed, at, deadline = descent.land()
+    assert not landed and at >= deadline
+    assert descent.odometry[-1][2] == pytest.approx(0.2, abs=0.06)
