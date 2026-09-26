@@ -30,6 +30,8 @@ with `docker run --rm`, `MAKEFLAGS=-j3` and one colcon worker.
 | 2026-09-26 | SwarmDeck `8e6eaf2`, `EGO_REV` `be1048a` | probe on the SwarmDeck interface: goals on `/robot_0/ego/goal`, 60 s, perfect tracker, FastDDS | rate_hz 100.00, gap_p99_s 0.0102, age_p99_s 0.00058, bspline_rate_hz 1.00, legs 6; `planning/fsm_state` gave `EXEC_TRAJ`, `REPLAN_TRAJ`, `GEN_NEW_TRAJ`, `WAIT_TARGET`; `cancel` took it from `EXEC_TRAJ` to `WAIT_TARGET`; a goal at z 2.5 was flown at z 2.50 |
 | 2026-09-26 | `EGO_REV` `3e5a5e3` | `swarmdeck_fsm_check.py` (7 scenarios, real planners, perfect trackers) | all pass. An early goal is flown from the first odometry; before the fix the planner aborted with `std::length_error`. Cancel publishes a stop at the pose, and a peer conflict afterwards makes no replan. Two drones staggered: drone 1 (goal before its odometry) reaches EXEC_TRAJ 0.04 s after its odometry, and drone 0 (goal in WAIT_TARGET) reaches it immediately. With drone 1 up before drone 0, drone 1 flies 0.02 s after drone 0's odometry. A lone drone 1 flies 10.02 s after its odometry (timeout). fsm_state max gap 1.00 s, idle and while planning fails |
 | 2026-09-26 | SwarmDeck `44c6564`, `EGO_REV` `3e5a5e3` | probe on the SwarmDeck interface, 60 s, perfect tracker, FastDDS | rate_hz 99.98, gap_p99_s 0.0104, age_p99_s 0.00073, bspline_rate_hz 1.02, legs 6; cancel took EXEC_TRAJ to WAIT_TARGET |
+| 2026-09-26 | `EGO_REV` `4018fbd` | `swarmdeck_fsm_check.py` (11 scenarios, real planners, perfect trackers) | all pass. A 30 s old retained handshake is refused against live peer trajectories, and the drone passes both live hovers at 1.05 m and 0.93 m; before the fix it flew through both at 0.20 m. A start outside the map with a failing first plan stays in GEN_NEW_TRAJ with 0 trajectories and 0 commands; before the fix it went to EMERGENCY_STOP and traj_server flew it. A replacement goal in SEQUENTIAL_START does not restart the 10 s timeout (EXEC_TRAJ 10.02 s after odometry). After a cancel in SEQUENTIAL_START the handshake still completes and the next goal flies at once. When drone 0 restarts after the handshake, drone 1 keeps flying and both fly new goals |
+| 2026-09-26 | SwarmDeck `549dec3`, `EGO_REV` `4018fbd` | probe on the SwarmDeck interface, 60 s, perfect tracker, FastDDS | rate_hz 99.98, gap_p99_s 0.0104, age_p99_s 0.00080, bspline_rate_hz 1.00, legs 6; cancel took EXEC_TRAJ to WAIT_TARGET |
 
 ## Setpoint interface
 
@@ -73,6 +75,15 @@ Each drone's planner runs in `/<robot>/ego` (`deploy/drone/drone.launch.py`).
     (default 10 s) after its first odometry. It then logs "No startup
     trajectory from drone k−1 … starting without it" and announces itself
     anyway, so the chain never deadlocks.
+  - A handshake received later than a peer's own broadcast trajectories never
+    replaces them: its entries only fill a missing peer or one with an older
+    trajectory (by start time).
+  - The announcement hover is not the drone's flown trajectory. Until its first
+    successful plan nothing is flown, so the safety check and emergency stop
+    stay off; a drone whose first plan keeps failing stays in `GEN_NEW_TRAJ`
+    and sends traj_server nothing.
+  - After a drone has announced itself it ignores the chain: a predecessor
+    that restarts later does not hold it back.
 
 The fork's `src/planner/plan_manage/test/swarmdeck_fsm_check.py` checks all of
 this against real planner processes with perfect-tracker drones. Run it in an
