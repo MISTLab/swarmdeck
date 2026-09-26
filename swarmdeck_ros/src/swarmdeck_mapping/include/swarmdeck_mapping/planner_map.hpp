@@ -88,6 +88,15 @@ struct PlannerGridLimits
   // own ground voxels above that sheet; those rays prove nothing about the
   // road. 0.05 m covers the simulated 0.03 m range noise.
   double clearing_height_tolerance_m{0.05};
+  // A pose revision keeps the previous carve when no keyframe's endpoints
+  // and sensor origin moved farther than these distances, horizontally and
+  // vertically, from the pose the keyframe was carved at (see
+  // `NativePlannerAccumulator::carvedNear`); the product then lags the
+  // corrected poses by at most this. Vertically much less than a voxel:
+  // surface heights decide steps and slopes. Otherwise a full rebuild
+  // re-carves every keyframe's rays, about 4 ms per keyframe.
+  double carve_reuse_horizontal_m{0.2};
+  double carve_reuse_vertical_m{0.05};
 };
 
 /** Immutable sparse map product. Unknown is represented by voxel absence. */
@@ -121,6 +130,14 @@ class NativePlannerAccumulator
   ~NativePlannerAccumulator();
   void endpoints(const SubmapInput& frame);
   void rays(const SubmapInput& frame, std::size_t work_budget);
+  /**
+   * True when `poses` names every keyframe this accumulator holds and none of
+   * them moves a point of its endpoint and sensor-origin bounds farther than
+   * the carve reuse tolerances from the pose it was ingested at. Poses of
+   * keyframes it does not hold are ignored. A reused accumulator keeps the
+   * original poses, so repeated small corrections cannot add up unnoticed.
+   */
+  [[nodiscard]] bool carvedNear(const std::vector<PoseUpdate>& poses) const;
   [[nodiscard]] std::uint64_t newestStamp() const;
   [[nodiscard]] std::size_t residentUnits() const;
   [[nodiscard]] std::shared_ptr<const NativePlannerGrid> snapshot(

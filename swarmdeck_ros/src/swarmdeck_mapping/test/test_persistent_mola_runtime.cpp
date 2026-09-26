@@ -236,6 +236,20 @@ std::string writeEmptySnapshot(
   return swarmdeck_mapping::boundedFileSha256(path);
 }
 
+// The JSON metadata of an SDMGRID1 planner product.
+json plannerMetadata(const std::filesystem::path& path)
+{
+  std::ifstream product(path, std::ios::binary);
+  product.seekg(8);
+  std::array<unsigned char, 4> length{};
+  product.read(reinterpret_cast<char*>(length.data()), length.size());
+  const std::uint32_t size = length[0] | (length[1] << 8) |
+                             (length[2] << 16) | (length[3] << 24);
+  std::string metadata(size, '\0');
+  product.read(metadata.data(), metadata.size());
+  return json::parse(metadata);
+}
+
 json manifestFrom(const std::filesystem::path& path)
 {
   std::ifstream input(path);
@@ -649,6 +663,29 @@ int main()
                 std::filesystem::exists(root / "append-new.sdmgrid"),
             "append reread historical chunks or lost newly measured geometry");
 
+    // A pose revision keeps the previous carve while no keyframe moved more
+    // than the carve reuse tolerance from the pose it was carved at; the
+    // product's ray_steps count this build's rays only. Two 0.15 m
+    // corrections add up to 0.3 m and rebuild.
+    swarmdeck_mapping::PersistentMolaRuntime carve_runtime;
+    const auto carve_steps = [&](const std::uint64_t revision, const double x,
+                                 const char digit) {
+      const auto name = "carve" + std::to_string(revision);
+      const auto sha = writeSnapshot(root / (name + ".json"), chunk1, revision, x, digit);
+      carve_runtime.apply(
+          {name, "peer/carve", swarmdeck_mapping::ApplyMode::Auto,
+           root / (name + ".json"), sha, root / "chunks", {}, {},
+           root / (name + ".sdmgrid")});
+      return plannerMetadata(root / (name + ".sdmgrid")).at("ray_steps").get<std::size_t>();
+    };
+    require(carve_steps(0, 0.0, 'd') > 0, "the first planner build carved no rays");
+    require(
+        carve_steps(1, 0.15, 'e') == 0,
+        "a correction within the carve reuse tolerance rebuilt the planner grid");
+    require(
+        carve_steps(2, 0.3, '9') > 0,
+        "corrections adding up beyond the carve reuse tolerance kept the carve");
+
     bool selection_rejected = false;
     try
     {
@@ -711,15 +748,7 @@ int main()
             std::filesystem::exists(root / "big.sdmgrid"),
         "overlapping source history did not produce a bounded native product");
     {
-      std::ifstream product(root / "big.sdmgrid", std::ios::binary);
-      product.seekg(8);
-      std::array<unsigned char, 4> length{};
-      product.read(reinterpret_cast<char*>(length.data()), length.size());
-      const std::uint32_t size = length[0] | (length[1] << 8) |
-                                 (length[2] << 16) | (length[3] << 24);
-      std::string metadata(size, '\0');
-      product.read(metadata.data(), metadata.size());
-      const auto header = json::parse(metadata);
+      const auto header = plannerMetadata(root / "big.sdmgrid");
       require(header.at("source_point_count") == 1'100'000 &&
                   header.at("point_count").get<std::size_t>() < 5000,
               "compacted planner product lost exact source provenance");

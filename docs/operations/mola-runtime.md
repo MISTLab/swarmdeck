@@ -109,8 +109,14 @@ rays, retaining exact minimum/maximum heights per occupied 20 cm voxel, timestam
 and clearing evidence, and observed-free voxels. It does not cast rays from the
 compacted metric representatives.
 
-Append-only updates retain this evidence and process new keyframes. Corrections,
-removals and older observations rebuild it: all endpoints first, then every
+Append-only updates retain this evidence and process new keyframes. So do pose
+corrections that move no earlier keyframe's endpoints or sensor origin more
+than 0.2 m horizontally or 0.05 m vertically from the pose it was carved at
+(`carve_reuse_horizontal_m`, `carve_reuse_vertical_m`): the planner product
+then lags the corrected poses by at most that, while the metric map is
+rebuilt at the corrected poses. The accumulator keeps each keyframe's carve
+pose, so small corrections that add up past the tolerance rebuild. Larger
+corrections, removals and older observations rebuild it: all endpoints first, then every
 keyframe's rays, each keyframe within `max(max_ray_steps / keyframes,
 kPlannerRayStepsPerKeyframe)` steps (65,536; a 5-degree carve of a stored
 capture needed at most 30,785 on run 7). Until 2026-09-26 a rebuild shared

@@ -43,8 +43,11 @@ bool commonPosesAgree(
   }
   return true;
 }
-bool appendOnly(
-    const ParsedComponentSnapshot& next, const NativeGeometrySnapshot& prior)
+// Every prior keyframe is still present with the same geometry, and, with
+// `same_poses`, the same pose; any other submap of `next` is new.
+bool appendedTo(
+    const ParsedComponentSnapshot& next, const NativeGeometrySnapshot& prior,
+    const bool same_poses)
 {
   if (next.submaps.size() < prior.keyframes.size()) return false;
   std::unordered_map<std::string, const ParsedSubmap*> by_id;
@@ -58,7 +61,7 @@ bool appendOnly(
     if (found == by_id.end() || old_pose == poses.end()) return false;
     const auto& submap = *found->second;
     if (submap.geometry_revision != keyframe.geometry_revision ||
-        submap.T_component_submap != old_pose->second ||
+        (same_poses && submap.T_component_submap != old_pose->second) ||
         submap.chunks.size() != keyframe.chunk_fingerprints.size())
       return false;
     if (submap.observed_at_ns != keyframe.observed_at_ns ||
@@ -75,6 +78,11 @@ bool appendOnly(
       if (submap.chunks[i].fingerprint() != keyframe.chunk_fingerprints[i]) return false;
   }
   return true;
+}
+bool appendOnly(
+    const ParsedComponentSnapshot& next, const NativeGeometrySnapshot& prior)
+{
+  return appendedTo(next, prior, true);
 }
 
 void validateToken(
@@ -345,11 +353,16 @@ try
         std::shared_ptr<const NativePlannerGrid> planner;
         try
         {
+          // Keep the previous carve when only keyframes were appended and
+          // no earlier keyframe moved beyond the carve reuse tolerances;
+          // otherwise rebuild every keyframe.
+          bool reuse = prior && previous_planner &&
+                       appendedTo(parsed, *prior, false) &&
+                       previous_planner->carvedNear(poseUpdates(parsed));
           std::unordered_set<std::string> previous_ids;
-          if (incremental_prior && previous_planner)
-            for (const auto& frame : incremental_prior->keyframes)
+          if (reuse)
+            for (const auto& frame : prior->keyframes)
               previous_ids.insert(frame.external_id);
-          bool reuse = incremental_prior && previous_planner;
           for (const auto& frame : parsed.submaps)
             if (!previous_ids.count(frame.external_id) && reuse &&
                 frame.observed_at_ns < previous_planner->newestStamp())
@@ -365,8 +378,8 @@ try
           for (const auto* frame : pending)
             planner_state->endpoints(loadRawSubmap(
                 *frame, request.chunks_dir, limits_.max_points_per_map));
-          // A pose correction rebuilds every keyframe here; each keeps a
-          // full keyframe's ray budget so explored space stays carved.
+          // A rebuild carves every keyframe here; each keeps a full
+          // keyframe's ray budget so explored space stays carved.
           const auto ray_budget =
               plannerKeyframeRayBudget(plannerGridLimits(), pending.size());
           for (const auto* frame : pending)

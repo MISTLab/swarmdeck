@@ -739,6 +739,41 @@ int main()
           [&] { (void)writeNativePlannerGrid(overspent, root / "overspent.sdmgrid"); },
           "record count exceeds limit", true),
       "the product admitted more ray work than its keyframes' budget");
+
+  // A pose revision may keep the previous carve only while no keyframe moved
+  // any point of its bounds more than 0.2 m horizontally or 0.05 m
+  // vertically from the pose it was carved at. The keyframe spans 20 m.
+  NativePlannerAccumulator carve(rebuild_limits);
+  carve.endpoints(
+      {"carved", {{-10.0F, -10.0F, -1.0F}, {10.0F, 10.0F, 2.0F}}, pose(),
+       {{0.0F, 0.0F, 0.5F}}, 1, true});
+  const auto turned = [](const double yaw_deg, const double pitch_deg) {
+    const double a = yaw_deg * M_PI / 180.0, b = pitch_deg * M_PI / 180.0;
+    // Yaw about z after pitch about y, no translation.
+    return Matrix4{std::cos(a) * std::cos(b), -std::sin(a), std::cos(a) * std::sin(b), 0,
+                   std::sin(a) * std::cos(b), std::cos(a), std::sin(a) * std::sin(b), 0,
+                   -std::sin(b), 0, std::cos(b), 0,
+                   0, 0, 0, 1};
+  };
+  const auto near = [&carve](const Matrix4& moved) {
+    return carve.carvedNear({{"carved", moved}, {"new", pose(50)}});
+  };
+  require(
+      near(pose()) && near(pose(0.15)) && near(pose(0.1, 0.1)) &&
+          near(pose(0, 0, 0.04)) && near(turned(0.5, 0)) && near(turned(0, 0.2)),
+      "a correction within the carve reuse tolerance was refused");
+  require(
+      !near(pose(0.25)) && !near(pose(0.15, 0.15)) && !near(pose(0, 0, 0.06)) &&
+          !near(turned(1.0, 0)) && !near(turned(0, 0.4)),
+      "a correction beyond the carve reuse tolerance kept the carve");
+  require(
+      !carve.carvedNear({{"new", pose()}}),
+      "a correction that dropped a carved keyframe kept the carve");
+  const NativePlannerAccumulator carve_copy(carve);
+  require(
+      carve_copy.carvedNear({{"carved", pose(0.15)}}) &&
+          !carve_copy.carvedNear({{"carved", pose(0.3)}}),
+      "a copied accumulator lost the poses its keyframes were carved at");
   std::filesystem::remove_all(root);
   return 0;
 }
