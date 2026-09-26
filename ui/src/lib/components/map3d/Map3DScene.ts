@@ -51,7 +51,6 @@ export class Map3DScene {
     this.scene = new THREE.Scene();
     // Clean, high-contrast tactical slate background (not pitch black)
     this.scene.background = new THREE.Color(0x1e242d);
-    this.scene.fog = new THREE.FogExp2(0x1e242d, 0.003);
 
     const aspect = canvas.clientWidth / Math.max(1, canvas.clientHeight);
     this.camera = new THREE.PerspectiveCamera(42, aspect, 0.2, 500);
