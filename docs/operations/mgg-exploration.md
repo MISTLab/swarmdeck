@@ -482,8 +482,11 @@ Known limitations:
   The chain breaks there.
 
 MGG forgets a goal-exploration target when it restarts. While SwarmDeck explores
-toward a goal, it sends the target again when MGG's `set_exploration_target`
-service comes back.
+toward a goal, it sets the target again once the restarted MGG's
+`planner_config_state` (a greater `incarnation`) shows it without one: the
+target is reconciled against MGG's published configuration, not against the
+service's availability (`adapters/exploration_target.py`; see
+[drone scout](drone-scout.md) for the reconciler).
 
 ### Route-end clearance
 
