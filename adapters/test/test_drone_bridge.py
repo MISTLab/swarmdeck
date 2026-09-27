@@ -1283,8 +1283,7 @@ def test_ego_goals_keep_a_metre_from_walls_the_lidar_saw(
     monkeypatch.setattr(drone_module, "cloud_xyz", lambda msg: hangar_wall)
     bridge._on_points(SimpleNamespace())
     route = scouting_route((1.0, 2.0, 1.3), (-0.8, -3.6, 1.37), (-0.8, -4.8, 1.57))
-    bridge._objectives[0] = "navigate"
-    bridge.follow_path(route, expected_generation=0)
+    bridge.follow_path(route)  # scouting: MGG's viewpoint may move
     final = bridge._goal_handle.waypoints[-1]
     assert final[1] >= -5.5 + 1.0 - 0.1 - 1e-6  # cell centres: +/-0.1 m
     assert final[2] == pytest.approx(1.57)
@@ -1346,3 +1345,43 @@ def test_before_any_ground_is_seen_the_take_off_ground_stands(drone_module, sim_
     bridge = make_bridge(drone_module, sim_module)
     bridge.supervisor._ground_z = 0.0
     assert bridge._ground_under(40.0, 40.0) == 0.0
+
+
+@pytest.mark.parametrize("objective", ["navigate", "return_home"])
+def test_an_operator_endpoint_is_never_moved_off_the_requested_goal(
+    drone_module, sim_module, monkeypatch, objective
+):
+    """Review r3 F4: a navigate goal (or the pad at take-off height) near a
+    wall stays where it was asked for, with a warning; arrival is judged
+    against it. Intermediate goals still keep clear of the wall."""
+    from types import SimpleNamespace
+
+    from adapters.ego_route import ARRIVED
+
+    bridge = make_bridge(drone_module, sim_module, state=FLYING)
+    xs, zs = np.meshgrid(np.arange(-3.0, 3.0, 0.1), np.arange(0.0, 3.0, 0.1))
+    hangar_wall = np.column_stack([xs.ravel(), np.full(xs.size, -5.5), zs.ravel()])
+    monkeypatch.setattr(drone_module, "cloud_xyz", lambda msg: hangar_wall)
+    bridge._on_points(SimpleNamespace())
+    if objective == "return_home":
+        bridge.supervisor._machine.state = RETURNING
+    bridge._objectives[0] = objective
+    route = scouting_route((1.0, 2.0, 1.3), (-0.8, -4.6, 1.37), (-0.2, -4.8, 1.57))
+    assert bridge.follow_path(route, expected_generation=0) == 0
+    waypoints = bridge._goal_handle.waypoints
+    assert waypoints[-1] == (-0.2, -4.8, 1.57)
+    assert all(p[1] >= -4.5 - 0.1 - 1e-6 for p in waypoints[:-1])
+    message = bridge.node.get_logger().warn.call_args.args[0]
+    assert "requested endpoint" in message and "0.71 m" in message  # cell centres
+    # Arrival is judged against the requested goal: 0.6 m short of it (where
+    # a goal moved for clearance would have been) is not arrival.
+    route_handle = bridge._goal_handle
+    route_handle.index = len(waypoints) - 1
+    assert (
+        route_handle.observe(time.monotonic(), (-0.2, -4.2, 1.57), "EXEC_TRAJ")
+        != ARRIVED
+    )
+    assert (
+        route_handle.observe(time.monotonic(), (-0.2, -4.7, 1.57), "EXEC_TRAJ")
+        == ARRIVED
+    )

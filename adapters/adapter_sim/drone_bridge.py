@@ -643,24 +643,37 @@ class DroneBridge(RobotBridge):
     def _clear_of_walls(self, waypoints, objective: str):
         """`waypoints` placed WALL_CLEARANCE_M from the walls seen, where the
         bounded search finds room; scouting goals may also move within the
-        height band. Goals left short are logged and counted."""
+        height band. An operator's endpoint (a navigate goal, the pad at
+        take-off height) is never moved: arrival is judged against what was
+        asked for. Goals left short are logged, and searches that found no
+        room counted."""
         band = self._base_height_band()
 
         def z_limits(x, y):
             ground = self._ground_under(x, y)
             return None if ground is None else (ground + band[0], ground + band[1])
 
+        endpoint = objective in ("navigate", "return_home") and waypoints
         placements = with_clearance(
             waypoints,
             self.obstacles,
             WALL_CLEARANCE_M,
+            fixed={len(waypoints) - 1} if endpoint else frozenset(),
             z_limits=z_limits if objective == "explore" else None,
         )
-        short = [p for p in placements if not p.resolved]
+        log = self.node.get_logger()
+        if endpoint and not placements[-1].resolved:
+            log.warn(
+                f"[{self.id}] keeping the requested endpoint of this {objective} "
+                f"route {placements[-1].clearance_m:.2f} m from a seen wall "
+                f"(less than {WALL_CLEARANCE_M:.1f} m): it was asked for there"
+            )
+        searched = placements[:-1] if endpoint else placements
+        short = [p for p in searched if not p.resolved]
         if short:
             self.clearance_unresolved += len(short)
             worst = min(p.clearance_m for p in short)
-            self.node.get_logger().warn(
+            log.warn(
                 f"[{self.id}] {len(short)} EGO goal(s) of this {objective} route "
                 f"left within {WALL_CLEARANCE_M:.1f} m of a seen wall "
                 f"(closest {worst:.2f} m): no clearer place within reach"
