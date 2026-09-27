@@ -183,3 +183,31 @@ docker run --rm -v "$PWD/deploy/cslam/tests:/tests:ro" \
 The Python repository suite does not collect these upstream-dependent tests;
 run them in the image. Bridge tests remain ROS-free under
 `autonomy/tests/test_cslam_bridge_solutions.py`.
+
+## Run-8 closure quota and drift diagnostics
+
+`cslam-closure-quota.patch` supersedes the lifetime pair cap after the epoch
+patches. Defaults in `cslam_lidar.yaml`: 2 accepted/in-flight registrations per
+unordered pair per rolling 300 s; 30 m spatial novelty in each **known** robot's
+own odometry frame, against every earlier accepted closure and in-flight request.
+Keyframe odometry is already on the local pipeline; no wire messages change.
+Unlike trajectory distance, spatial novelty prevents spending the quota by
+circling back to the same hangar. A broker normally knows only its own side;
+for unrelated pairs it can enforce rate but not spatial novelty. The quota is
+per broker, not consensus: partitioned brokers may race. Failures release slots,
+lost requests expire after 300 s, duplicate successes count once, and robot map
+epoch changes clear that robot's history. Temporarily blocked candidates remain
+eligible for selection later. The 18-inlier/0.40-overlap gates are unchanged.
+
+Run 8's measured late R3 displacement was about 2.5 m lateral and 0.9 m vertical
+across 150 m: `hypot(2.5, 0.9)/150 = 0.0177 m/m`. This does **not** justify
+raising the simulation's 0.02 m/m term: the actual translation gate multiplies
+sigma by 5, already allowing 15 m over 150 m. The old 105 rejection logs omitted
+candidate IDs and all residuals, so they cannot distinguish rotation aliases,
+short-baseline translation errors, missing odometry, or accumulated drift.
+The simulation allowance stays 0.02 pending evidence. Rejections now log IDs,
+failed gates, translation/vertical residuals, rotation residual, both bounds,
+path length and path/covariance sigma terms at INFO (at most once per 5 s).
+Vertical residual is in the first keyframe's body frame and is part of the 3-D
+translation gate, not an independent vertical limit. Re-tune only from those
+terms plus verified registration ground truth, not the aggregate rejection count.

@@ -1,0 +1,106 @@
+--- a/cslam/cslam/global_descriptor_loop_closure_detection.py
++++ b/cslam/cslam/global_descriptor_loop_closure_detection.py
+@@ -7,6 +7,8 @@
+ 
+ from cslam.loop_closure_sparse_matching import LoopClosureSparseMatching
+ from cslam.broker import Broker
++from cslam.closure_quota import ClosureQuota
++from cslam_common_interfaces.msg import KeyframeOdom
+ 
+ from cslam_common_interfaces.msg import KeyframeRGB, KeyframePointCloud
+ from cslam_common_interfaces.msg import (
+@@ -133,7 +135,13 @@
+         # frontend.inter_robot_closure_pair_cap. Every robot hears every
+         # accepted closure on /cslam/inter_robot_loop_closure, so the count
+         # is the same on the broker as on the pair itself.
+-        self.inter_robot_closures_per_pair = {}
++        self.inter_robot_closures_per_pair = {}  # legacy telemetry only
++        self.closure_quota = ClosureQuota(
++            self.node.declare_parameter('frontend.inter_robot_closure_quota', 2).value,
++            self.node.declare_parameter('frontend.inter_robot_closure_window_s', 300.0).value,
++            self.node.declare_parameter('frontend.inter_robot_closure_separation_m', 30.0).value)
++        self.quota_odom_subscription = self.node.create_subscription(
++            KeyframeOdom, 'cslam/keyframe_odom', self.quota_odometry, 100)
+ 
+         if self.params["evaluation.enable_logs"]:
+             self.log_publisher = self.node.create_publisher(
+@@ -155,7 +163,13 @@
+ 
+         self.gpu_start_time = time.time() 
+ 
++    def quota_odometry(self, msg):
++        if self.epochs.accept(msg):
++            p = msg.odom.pose.pose.position
++            self.closure_quota.observe(self.params['robot_id'], msg.id, (p.x, p.y, p.z))
++
+     def invalidate_robot(self, rid):
++        self.closure_quota.invalidate(rid)
+         # Keep the local and all other peer descriptor/search stores intact.
+         self.lcm.invalidate_robot(rid)
+         self.inter_robot_matches_buffer = SortedDict(
+@@ -405,7 +419,7 @@
+         # selector does not treat zero as "select nothing", so say so here.
+         if self.params["frontend.inter_robot_loop_closure_budget"] <= 0:
+             return
+-        self.drop_capped_pair_candidates()
++
+         neighbors_is_in_range, neighbors_in_range_list = self.neighbor_manager.check_neighbors_in_range(
+         )
+         #self.node.get_logger().info('Neighbors in range: ' +  str(neighbors_in_range_list))
+@@ -414,10 +428,30 @@
+                ) > 0 and self.neighbor_manager.local_robot_is_broker():
+             if self.params["evaluation.enable_logs"]: start_time = time.time()
+             # Find matches that maximize the algebraic connectivity
+-            selection = self.lcm.select_candidates(
+-                self.params["frontend.inter_robot_loop_closure_budget"],
+-                neighbors_is_in_range)
+-            
++            # Do not permanently discard temporarily quota-blocked matches.
++            candidates = self.lcm.candidate_selector.candidate_edges
++            deferred = {k: e for k, e in candidates.items()
++                        if not self.closure_quota.reserve(e, hold=False)}
++            for key in deferred:
++                del candidates[key]
++            try:
++                selection = self.lcm.select_candidates(
++                    self.params["frontend.inter_robot_loop_closure_budget"],
++                    neighbors_is_in_range)
++            finally:
++                candidates.update(deferred)
++            admitted = []
++            for edge in selection:
++                if self.closure_quota.reserve(edge):
++                    admitted.append(edge)
++                else:
++                    # The selector consumed this batch; preserve matches whose
++                    # slot another edge in the same batch just reserved.
++                    key = self.lcm.candidate_selector.edge_key(edge)
++                    self.lcm.candidate_selector.already_considered_matches.discard(key)
++                    candidates[key] = edge
++            selection = admitted
++
+             # Extract and publish local descriptors
+             vertices_info = self.edge_list_to_vertices(selection)
+             broker = Broker(selection, neighbors_in_range_list)
+@@ -571,6 +603,7 @@
+         """
+         if not self.epochs.accept(msg, (msg.robot0_id, msg.robot1_id)):
+             return
++        self.closure_quota.complete(msg, msg.success)
+         if msg.success:
+             self.node.get_logger().info(
+                 'New inter-robot loop closure measurement: (' +
+@@ -584,13 +617,6 @@
+             pair = self.robot_pair(msg.robot0_id, msg.robot1_id)
+             self.inter_robot_closures_per_pair[
+                 pair] = self.inter_robot_closures_per_pair.get(pair, 0) + 1
+-            cap = self.params["frontend.inter_robot_closure_pair_cap"]
+-            if cap > 0 and self.inter_robot_closures_per_pair[pair] == cap:
+-                self.node.get_logger().info(
+-                    'Inter-robot loop closure cap reached for robots ' +
+-                    str(pair) + ': ' + str(cap) +
+-                    ' accepted, no further candidates will be selected')
+-
+             if self.params["evaluation.enable_logs"]:
+                 self.log_total_successful_matches += 1
+                 self.log_publisher.publish(
