@@ -1354,7 +1354,7 @@ def test_scouting_on_a_lower_level_keeps_to_that_level(
 def test_before_any_ground_is_seen_the_take_off_ground_stands(drone_module, sim_module):
     bridge = make_bridge(drone_module, sim_module)
     bridge.supervisor._ground_z = 0.0
-    assert bridge._ground_under(40.0, 40.0) == 0.0
+    assert bridge._ground_under(40.0, 40.0, 1.3) == 0.0
 
 
 @pytest.mark.parametrize("objective", ["navigate", "return_home"])
@@ -1500,13 +1500,13 @@ def test_a_few_stray_returns_are_not_a_floor(drone_module, sim_module, monkeypat
 def test_a_ledge_ahead_is_still_ground_to_fly_over(
     drone_module, sim_module, monkeypatch
 ):
-    """Only a top a storey up (more than the band's top above the drone) is
-    set aside; a ledge 1 m above the drone keeps its band."""
+    """A goal just above a ledge (0.2 m over it, under its underside's
+    band floor) is raised onto the ledge's band."""
     bridge = make_bridge(drone_module, sim_module)
     cloud = np.vstack([plane(0.0, -2, 2, -1, 1), plane(2.0, 4, 6, -1, 1)])
     scan(bridge, drone_module, monkeypatch, cloud, (0.0, 0.0, 2.5))
     bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "z": 1.3, "yaw": 0.0}
-    assert bridge._ground_under(5.0, 0.0) == pytest.approx(2.0)
+    assert bridge._ground_under(5.0, 0.0, 2.2) == pytest.approx(2.0)
     bridge.follow_path(scouting_route((0.0, 0.0, 1.3), (5.0, 0.0, 2.2)))
     config = bridge.flight_config
     low = config.base_height_m + config.height_band_m[0]
@@ -1558,3 +1558,39 @@ def test_a_pulled_back_goal_gets_the_band_clamp(drone_module, sim_module, monkey
     assert (x, y) == pytest.approx((-0.8, -4.5), abs=0.02)
     assert z == pytest.approx(config.base_height_m + config.height_band_m[0])
     assert bridge.clearance_unresolved == 0
+
+
+def test_a_climb_onto_a_high_platform_keeps_its_height(
+    drone_module, sim_module, monkeypatch
+):
+    """Review r5 I2: the drone at z 1.3 over the floor; a platform top at
+    z 4 remembered from earlier; MGG's scouting goal over it at z 5.3, in
+    the platform's band. Round 5 took the platform for a storey flown under
+    and pulled the goal down to 2.625, below the platform's top."""
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.supervisor._ground_z = 0.0
+    bridge._level_ground = 0.0
+    bridge.ground.add_points(plane(4.0, 8.0, 12.0, -2.0, 2.0), (10.0, 0.0, 6.0))
+    bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "z": 1.3, "yaw": 0.0}
+    bridge.follow_path(scouting_route((0.0, 0.0, 1.3), (10.0, 0.0, 5.3)))
+    assert bridge._goal_handle.waypoints[-1][2] == pytest.approx(5.3)
+
+
+def test_a_remembered_upper_floor_above_the_goal_is_not_its_ground(
+    drone_module, sim_module
+):
+    """The upper floor (z 0) is remembered at this XY, the goal is on the
+    level below (z -3.3, floor -4): the top above the goal's underside is
+    not its ground; the level is."""
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.supervisor._ground_z = 0.0
+    bridge.ground.add_points(plane(0.0, -1.0, 1.2, -1.0, 1.2), (0.1, 0.1, 1.3))
+    bridge._level_ground = -4.0
+    bridge.map_pose = lambda: {"x": 0.1, "y": 0.1, "z": -3.0, "yaw": 0.0}
+    assert bridge._ground_under(0.1, 0.1, -3.3) == pytest.approx(-4.0)
+    assert bridge._ground_under(0.1, 0.1, 1.3) == pytest.approx(0.0)
+    bridge.follow_path(scouting_route((0.1, 0.1, -3.0), (0.1, 0.1, -3.3)))
+    config = bridge.flight_config
+    assert bridge._goal_handle.waypoints[-1][2] == pytest.approx(
+        -4.0 + config.base_height_m + config.height_band_m[0]
+    )

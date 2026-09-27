@@ -61,7 +61,6 @@ from adapters.drone_config import DroneConfig
 from adapters.drone_teleop import TeleopSetpoint, teleop_command
 from adapters.ego_route import ARRIVED, EGO_STARTING, FAILED, NEXT, EgoRoute
 from adapters.ego_route import ego_waypoints, plan_cruise_equivalent_m
-from adapters.ego_route import within_height_band
 from adapters.flight_state import AIRBORNE, FLYING, LANDED, RETURNING
 from adapters.flight_supervisor import (
     Arm,
@@ -590,11 +589,7 @@ class DroneBridge(RobotBridge):
             # band. MGG's route itself is not reshaped (EGO keeps its own
             # band on the way); operator goals and the way home fly where
             # they were asked to.
-            band = self._base_height_band()
-
-            def clamp(point):
-                return within_height_band((point,), self._ground_under, band)[0]
-
+            clamp = self._band_clamp
             waypoints = (*waypoints[:-1], clamp(waypoints[-1]))
         # Every goal a metre from the walls seen (Step 9: 0.7 m hit the wall).
         waypoints = self._clear_of_walls(waypoints, path, objective, clamp)
@@ -724,18 +719,24 @@ class DroneBridge(RobotBridge):
         surfaces = heights[counts >= LEVEL_MIN_RETURNS]
         return float(surfaces[-1]) if len(surfaces) else None
 
-    def _ground_under(self, x: float, y: float) -> float | None:
-        """The observed ground at (x, y); over ground not yet seen, the
-        level the drone is on (after flying down a shaft, not the take-off
-        floor), and before any level is known, the ground it took off from.
-        No scouting goal keeps MGG's height. A remembered top more than the
-        band's top above the drone's underside is a floor it has flown under
-        (a storey up), not the ground there now: the level stands in for
-        it. A ledge within the band is still ground to fly over."""
+    def _band_clamp(self, point):
+        """`point` (a scouting goal) moved vertically into the height band
+        over the ground under it."""
+        x, y, z = point
+        ground = self._ground_under(x, y, z)
+        if ground is None:
+            return (x, y, z)
+        low, high = self._base_height_band()
+        return (x, y, min(max(z, ground + low), ground + high))
+
+    def _ground_under(self, x: float, y: float, z: float) -> float | None:
+        """The ground under a scouting goal at (x, y, z): the remembered
+        top there if it lies below the goal's underside (a top above it is
+        a floor the goal is under, not its ground); otherwise the level the
+        drone is on (after flying down a shaft, not the take-off floor), and
+        before any level is known, the ground it took off from."""
         top = self.ground.top(x, y)
-        config = self.flight_config
-        underside = self.map_pose().get("z", 0.0) - config.base_height_m
-        if top is not None and top <= underside + config.height_band_m[1]:
+        if top is not None and top <= z - self.flight_config.base_height_m:
             return top
         if self._level_ground is not None:
             return self._level_ground
