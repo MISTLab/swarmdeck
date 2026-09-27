@@ -483,7 +483,11 @@ bool NativePlannerAccumulator::carvedNear(
       if (std::hypot(next[3] - carved.pose[3], next[7] - carved.pose[7]) >
               state.limits.carve_reuse_horizontal_m ||
           std::abs(next[11] - carved.pose[11]) > state.limits.carve_reuse_vertical_m ||
-          angle > M_PI / 180.0)
+          angle > std::atan(state.limits.carve_reuse_horizontal_m / std::max(
+              std::hypot(carved.pose[3] - (*robot_pose)[3], carved.pose[7] - (*robot_pose)[7],
+                         carved.pose[11] - (*robot_pose)[11]),
+              std::hypot(next[3] - (*robot_pose)[3], next[7] - (*robot_pose)[7],
+                         next[11] - (*robot_pose)[11]))))
         return false;
       continue;
     }
