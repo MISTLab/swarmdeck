@@ -18,6 +18,11 @@ ROADMAP_REMAPS = [
     ("neighbour_graph_out", ROADMAP_TOPIC),
     ("neighbour_graph_in", ROADMAP_TOPIC),
 ]
+# Radius of each terrain no-go zone SwarmDeck publishes on no_go_zones
+# (MGG's own default, pinned here). The adapter's
+# terrain_exclusions.DEFAULT_NO_GO_REACH_M must cover it plus the largest
+# planning footprint's half-diagonal (tests/deployment/test_mgg_launch.py).
+NO_GO_RADIUS_M = 1.5
 
 
 def map_backend_parameters(robot):
@@ -102,6 +107,7 @@ def robot_nodes(
         # tour-off baseline; SWARMDECK_MGG_FLEET=1 turns the auction on.
         "tour.enabled": _env_flag("SWARMDECK_MGG_TOUR", True),
         "fleet.enabled": _env_flag("SWARMDECK_MGG_FLEET", False),
+        "PlanningParams.no_go_radius_m": NO_GO_RADIUS_M,
     }
     overrides.update(planner_overrides or {})
     overrides.update(map_backend_parameters(robot))

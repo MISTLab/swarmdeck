@@ -99,7 +99,9 @@ controller failure changes the robot to **EXPLORE BLOCKED**. The operator can
 press Explore again to begin a new session after correcting the cause.
 
 One exception to the recovery deadline: the robot stands inside a no-go zone
-(within `no_go_reach_m`, default 2.1 m, of a centre published to its MGG), and
+(within `no_go_reach_m`, default 2.2 m, of a centre published to its MGG: the
+1.5 m radius plus the largest simulated planning footprint's half-diagonal,
+checked by `tests/deployment/test_mgg_launch.py`), and
 PCI reports `waiting` with "no path … retrying". The recovery then gets
 another 15-second window each time the deadline passes, and waits for PCI's own
 retry, instead of stopping the session. Run 9's robot_0 stood inside a tilt-trip
@@ -820,7 +822,8 @@ MGG integration contract (requires the matching MGG no-go consumer):
 - A message **replaces** the entire current set. Empty arrays remove expired
   zones. SwarmDeck republishes on a set/transform change or expiry, even when
   exploration is stopped; MGG must not give these latched zones a short peer TTL.
-- `no_go_radius_m` is an MGG parameter, default **1.5 m**. The consumer must block
+- `no_go_radius_m` is an MGG parameter, default **1.5 m**, which
+  `deploy/mgg/robot.launch.py` pins (`NO_GO_RADIUS_M`). The consumer must block
   traversal through these discs, as it does peer bodies, not merely discount
   frontier gain or reject endpoints. The older `coordination_exclusions` input
   only affects selection and is deliberately not used for terrain hazards.

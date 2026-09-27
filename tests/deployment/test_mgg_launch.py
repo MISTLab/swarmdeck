@@ -9,6 +9,8 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
+from adapters import terrain_exclusions
+
 
 @pytest.fixture
 def launch_module(monkeypatch):
@@ -625,3 +627,44 @@ def test_mgg_rejects_a_malformed_tour_flag(launch_module, monkeypatch):
     monkeypatch.setenv("SWARMDECK_MGG_TOUR", "maybe")
     with pytest.raises(ValueError, match="SWARMDECK_MGG_TOUR"):
         _planner_overrides(launch_module)
+
+
+# The adapter's no-go reach covers every simulated robot MGG keeps out. MGG
+# blocks a no-go zone out to PlanningParams.no_go_radius_m plus half the
+# robot's planning box (NoGoZones reach). The adapter decides whether a robot
+# stands inside a zone (TerrainExclusions.robot_inside_zone, which keeps a
+# "no path" recovery waiting for the planner) from its own copy,
+# no_go_reach_m. That copy must cover the radius plus the largest planning
+# footprint's half-diagonal.
+#
+# MGG's simulation parameters (mgg_argos/config/bistro.yaml at the pinned MGG
+# revision): RobotParams.size_extension, added to RobotParams.size (length,
+# width) for the planning box (RobotParams::getPlanningSize, kExtendedBound).
+MGG_SIM_SIZE_EXTENSION_M = 0.05
+SPAWN_FLEET = (
+    Path(__file__).parents[2]
+    / "swarmdeck_ros/src/swarmdeck_sim/scenario/spawn_fleet.py"
+)
+
+
+def robot_profiles():
+    """The simulated platforms, as the spawner and fleet.launch.py see them."""
+    spec = importlib.util.spec_from_file_location("spawn_fleet_under_test", SPAWN_FLEET)
+    module = importlib.util.module_from_spec(spec)
+    # Its dataclasses look their module up while being defined.
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module.ROBOT_PROFILES
+
+
+def test_adapter_reach_covers_mgg_radius_and_the_largest_footprint(launch_module):
+    radius = _planner_overrides(launch_module)["PlanningParams.no_go_radius_m"]
+    half_diagonal = max(
+        0.5
+        * math.hypot(
+            spec.length + MGG_SIM_SIZE_EXTENSION_M,
+            spec.width + MGG_SIM_SIZE_EXTENSION_M,
+        )
+        for spec in robot_profiles().values()
+    )
+    assert terrain_exclusions.DEFAULT_NO_GO_REACH_M >= radius + half_diagonal

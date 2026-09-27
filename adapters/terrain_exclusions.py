@@ -25,9 +25,13 @@ DUPLICATE_ZONE_M = 1.0
 # platform (``trip_zone_ahead_m``, half the robot's length in simulation).
 DEFAULT_TRIP_ZONE_AHEAD_M = 0.5
 # How near a published centre the robot counts as inside a zone: MGG's
-# default no_go_radius_m (1.5 m) plus half the longest simulated body (Spot,
-# 1.1 m), the reach MGG blocks. ``no_go_reach_m`` overrides it.
-DEFAULT_NO_GO_REACH_M = 2.1
+# no_go_radius_m (1.5 m, pinned in deploy/mgg/robot.launch.py) plus the
+# largest simulated planning footprint's half-diagonal (Bunker, 1.073 m x
+# 0.828 m with MGG's 0.05 m size extension: 0.68 m), rounded up. MGG itself
+# blocks the radius plus half the box's longer side, so this also covers a
+# robot turned in the zone. ``no_go_reach_m`` overrides it;
+# tests/deployment/test_mgg_launch.py checks the pair.
+DEFAULT_NO_GO_REACH_M = 2.2
 
 
 class TerrainExclusions:
