@@ -1017,6 +1017,12 @@ class MolaWorker:
         except (WorkerError, OSError, KeyError, TypeError, ValueError) as exc:
             return f"{type(exc).__name__}: {exc}"
 
+    def _timed_attempt(self, peer: Path) -> tuple[float, ProcessResult | str]:
+        """``_attempt`` with the monotonic time it actually started: with
+        queued or serial builds, later peers start well after the poll."""
+        started = time.monotonic()
+        return started, self._attempt(peer)
+
     @staticmethod
     def _write_worker_status(peer: Path, source_sha: str, error: str) -> None:
         """Record the last attempt's outcome in ``<peer>/mola/worker.json``.
@@ -1134,8 +1140,9 @@ class MolaWorker:
             peer: Path,
             source_sha: str,
             identity: tuple[int, int, int, int] | None,
-            outcome: ProcessResult | str,
+            timed: tuple[float, ProcessResult | str],
         ) -> None:
+            started, outcome = timed
             if isinstance(outcome, ProcessResult):
                 # Record the bytes the product was built from, which process_peer
                 # read itself. If snapshot.json moved on meanwhile, the next poll
@@ -1146,7 +1153,9 @@ class MolaWorker:
                     self._completed[peer] = outcome.source_sha256
                 self._retry_after.pop(peer, None)
                 if self.min_build_interval_s > 0:
-                    self._published_build_started[peer] = now
+                    # This peer's own build start, so the interval is never
+                    # shortened by time it spent queued behind other peers.
+                    self._published_build_started[peer] = started
                     self._honoured_request[peer] = requests.get(peer)
                 self._write_worker_status(
                     self._product_peer(peer), outcome.source_sha256, ""
@@ -1174,14 +1183,14 @@ class MolaWorker:
 
         if self.parallel_peers == 1 or len(due) < 2:
             for peer, source_sha, identity in due:
-                record(peer, source_sha, identity, self._attempt(peer))
+                record(peer, source_sha, identity, self._timed_attempt(peer))
             return errors
         with concurrent.futures.ThreadPoolExecutor(
             max_workers=min(self.parallel_peers, len(due)),
             thread_name_prefix="swarmdeck-mola-build",
         ) as pool:
             futures = [
-                (peer, source_sha, identity, pool.submit(self._attempt, peer))
+                (peer, source_sha, identity, pool.submit(self._timed_attempt, peer))
                 for peer, source_sha, identity in due
             ]
             for peer, source_sha, identity, future in futures:

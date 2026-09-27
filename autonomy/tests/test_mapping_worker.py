@@ -2127,3 +2127,45 @@ def test_cli_archive_interval_flag_and_environment_default(monkeypatch):
         with pytest.raises(SystemExit):
             worker_module.main()
     assert len(calls) == 3
+
+
+def test_archival_interval_counts_from_each_peers_own_build_start(
+    tmp_path, monkeypatch
+):
+    # One build at a time: robot_0 builds from 1000 to 1040, robot_1 from
+    # 1040 to 1041. robot_1's next build is due at 1085, not 1045.
+    clock = [1000.0]
+    monkeypatch.setattr(
+        worker_module,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: clock[0], time_ns=time.time_ns, sleep=time.sleep
+        ),
+    )
+    peers = [tmp_path / MISSION / f"robot_{i}" for i in range(2)]
+    builds = []
+
+    def importer(command, timeout):
+        robot = next(
+            part for part in Path(command[1]).parts if part.startswith("robot_")
+        )
+        builds.append((robot, clock[0]))
+        clock[0] += 40.0 if robot == "robot_0" else 1.0
+        Path(command[3]).write_bytes(b"real-metric-map")
+
+    worker = in_process_worker(
+        tmp_path, importer, min_build_interval_s=45, parallel_peers=1
+    )
+    for peer in peers:
+        write_snapshot(peer, "a" * 64, [manifest("component:a", 0)])
+    assert worker.run_once() == {}
+    assert builds == [("robot_0", 1000.0), ("robot_1", 1040.0)]
+    for peer in peers:
+        write_snapshot(peer, "b" * 64, [manifest("component:a", 1)])
+    clock[0] = 1046.0
+    assert worker.run_once() == {}
+    assert [robot for robot, _ in builds[2:]] == ["robot_0"]
+    clock[0] = 1090.0
+    assert worker.run_once() == {}
+    assert [robot for robot, _ in builds[3:]] == ["robot_1"]
+    worker.close()
