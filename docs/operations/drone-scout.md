@@ -23,10 +23,11 @@ MGG participant must be rebuilt together (the `TourBid` message changed), and
 the drone adapter needs the new `mgg_msgs` services at start: an older pin
 stops it.
 
-**Also requires the `drone-hooks` commit that adds `PlannerConfigState`**
+**Also requires the `drone-hooks` commits that add `PlannerConfigState`**
 (the published planner configuration of the Task 19 fix round 2 contract,
-`.superpowers/sdd/2026-09-25-drone-scout/planner-config-state-contract.md`;
-being written on `drone-hooks` after `4c0d487`). The drone adapter imports
+`.superpowers/sdd/2026-09-25-drone-scout/planner-config-state-contract.md`,
+with its Amendment 1: the wall-clock `incarnation` and
+`last_plan_generation`; being written on `drone-hooks` after `4c0d487`). The drone adapter imports
 `mgg_msgs/msg/PlannerConfigState` at start and reconciles against it; with a
 pin without it the adapter does not start, and with an MGG that never
 publishes it "Explore here" and leaving the fleet never count as applied.
@@ -712,8 +713,11 @@ The drone adapter (`adapters/adapter_sim/drone_bridge.py`) and the MGG launch
 
 **MGG → adapter:** `planner_config_state` (`mgg_msgs/PlannerConfigState`,
 reliable, transient local, depth 1): the configuration MGG is using, its
-`incarnation` (random per planner process) and `generation` (+1 per applied
-change); published at startup and after every applied change. The adapter
+`incarnation` (the planner process's start, wall-clock nanoseconds: a later
+planner's is greater), `generation` (+1 per applied change) and
+`last_plan_generation` (the `generation` its latest exploration plan was
+computed under; published when that changes, without a new generation);
+published at startup and after every applied change. The adapter
 subscribes to it once per robot (`adapters/planner_config.py`,
 `planner_config_for`).
 
@@ -728,12 +732,15 @@ The three settings are reconciled level-triggered against
   call; repeated mismatches back off, doubling from 0.5 s to 8 s, each
   distinct problem logged once. A call that runs late shows in the state and
   is simply corrected, so a call left behind at a timeout does no harm.
-- **Restarts.** A new `incarnation` is a fresh planner at its initial
+- **Restarts.** A greater `incarnation` is a fresh planner at its initial
   configuration (in the fleet, no region, no target); it is brought to the
-  wanted values like any mismatch. Nothing else counts as a restart. Within
-  an incarnation an older `generation` is ignored; a replaced incarnation's
-  late messages are ignored. Stamps are not compared (a simulation reset
-  restarts the clock with the planner).
+  wanted values like any mismatch. Nothing else counts as a restart. A
+  smaller one is stale (a late message from an earlier planner, seen before
+  or not) and is ignored and logged; it never displaces the current one.
+  Within an incarnation an older `generation` is ignored. Stamps are not
+  compared (a simulation reset restarts the clock with the planner). A
+  planner restarted with its wall clock set back is ignored, with a log,
+  until its clock passes the old one (the contract's accepted risk).
 - **No fleet.** With `fleet_enabled` false, leaving the fleet does not apply
   and counts as held; nothing is sent.
 
@@ -755,17 +762,24 @@ or returns). The drone leaves the fleet at once; MGG gets the box
 (`explore_half_extent_m` 5 horizontally, `explore_below_m` 10 below,
 `explore_above_m` 2 above) and the point as its target. The task then
 advances only as MGG's published configuration shows it applied:
-- **Start.** Once `planner_config_state` shows the region and the target, a
-  fresh exploration session starts: scouting still running is stopped first
-  (its start is retried, 0.5 s doubling to 4 s, while that stop is
-  unanswered), so nothing planned under the old bounds can end the task.
-  Not shown within 5 s, or the session not running 5 s after that: the task
-  is refused with an `explore_region` alert saying why, and rolled back.
-- **Explored.** Only the end of the region's own session counts (by
-  session, not by time), after both MGG's empty path and its status. When it
-  reports the region explored (`complete` / `locally_exhausted`), the drone
-  stops exploring and hovers, and the region and target are cleared.
-  `resume_scouting` ends the task early the same way.
+- **Start.** Once `planner_config_state` shows the region and the target,
+  its `generation` then is the task's. Scouting already running goes on (MGG
+  plans under the region from that generation); otherwise exploration
+  starts, retried (0.5 s doubling to 4 s) while an earlier request is
+  unanswered. Not shown within 5 s, or exploration not running 5 s after
+  that: the task is refused with an `explore_region` alert saying why, and
+  rolled back.
+- **Explored.** How exploration ended is read from its record of ends, so an
+  end between two flight ticks is not missed; nothing is decided between
+  MGG's empty path and its status. `complete` / `locally_exhausted` counts
+  only if MGG's state shows `last_plan_generation` at or past the task's
+  generation, waiting up to 2 s for that state (it comes on another topic);
+  otherwise it was planned under the old bounds: it is ignored and
+  exploration starts again. PCI's answer to an earlier stop (`blocked`,
+  reason `stopped`) is ignored the same way. When the region is explored,
+  the drone stops exploring and hovers, and the region and target are
+  cleared. `resume_scouting` ends the task early the same way. Other ends
+  (MGG blocked, an unusable path) end the task without scouting.
 - **Back to the fleet only when cleared.** The fleet and scouting come back
   only once MGG's state shows the region and target cleared: after an
   explored region or `resume_scouting`, the drone rejoins and scouts; after
