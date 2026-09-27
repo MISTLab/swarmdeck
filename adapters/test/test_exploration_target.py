@@ -1,7 +1,8 @@
 """MGG's one exploration target, shared by explore-to-goal and "Explore here".
 
-Against a simulated target service: requests change its state as delivered,
-and a restart forgets it.
+Against a simulated MGG (test_planner_config.SimulatedMgg): requests change
+its target as delivered, it publishes its configuration after each change,
+and a restart is a fresh planner without a target.
 """
 
 import sys
@@ -14,7 +15,8 @@ from adapters.exploration_target import (
     exploration_target_for,
 )
 from adapters.goal_exploration import GoalExploration
-from adapters.test.test_latest_request import Server
+from adapters.planner_config import PlannerConfigObserver
+from adapters.test.test_planner_config import SimulatedMgg, run
 
 GOAL = "explore_to_goal"
 REGION = "explore_region"
@@ -22,81 +24,80 @@ A = (38.0, 2.0, 0.0)
 B = (10.0, 0.0, 1.3)
 
 
-def writer(server):
+def writer(mgg):
+    observer = PlannerConfigObserver()
+    mgg.subscribe(observer.on_state)
     return ExplorationTarget(
-        server, lambda point: point, lambda _text: None, restart_key=server.key
+        mgg.target_client, lambda point: point, observer.target, lambda _t: None
     )
 
 
-def deliver_all(server, target, now):
-    while server.pending:
-        server.deliver()
-        target.tick(now)
+def settle(mgg, target, start, end):
+    return run(target, start, end, mgg)
 
 
 def test_the_latest_set_wins_and_only_the_owner_clears():
-    server = Server(initial=None)
-    target = writer(server)
+    mgg = SimulatedMgg()
+    target = writer(mgg)
     target.set(REGION, B, 0.0)
     target.set(GOAL, A, 0.1)  # explore-to-goal takes over
     assert target.clear(REGION, 0.2) is False  # the region task ends later
-    target.tick(0.3)
-    assert server.state == A and target.owner == GOAL
-    assert target.clear(GOAL, 0.4) is True
-    target.tick(0.5)
-    assert server.state is None and target.owner is None
+    settle(mgg, target, 0.3, 3.0)
+    assert mgg.state["target"] == A and target.owner == GOAL
+    assert target.is_confirmed(GOAL, A)
+    assert target.clear(GOAL, 3.1) is True
+    settle(mgg, target, 3.2, 6.0)
+    assert mgg.state["target"] is None and target.owner is None
+    assert target.is_confirmed(None, None)
 
 
 def test_goal_to_region_handoff_ends_on_the_region_target():
     """Cancelling explore-to-goal and starting "Explore here" at once: the
     goal's clear cannot land after the region's target."""
-    server = Server(initial=None, auto=False)
-    target = writer(server)
+    mgg = SimulatedMgg(auto=False)
+    target = writer(mgg)
     target.set(GOAL, A, 0.0)
-    server.deliver()
-    target.tick(0.1)
-    target.clear(GOAL, 0.2)  # the session cancels explore-to-goal
-    target.set(REGION, B, 0.2)  # then "Explore here" starts
-    for now in (0.3, 0.4, 0.5):
-        target.tick(now)
-        if server.pending:
-            server.deliver()
-    assert server.state == B and target.is_confirmed(REGION, B)
-    assert server.sent[-1] == B and server.most_outstanding == 1
+    mgg.deliver()
+    settle(mgg, target, 0.1, 2.0)
+    target.clear(GOAL, 2.1)  # the session cancels explore-to-goal
+    target.set(REGION, B, 2.1)  # then "Explore here" starts
+    settle(mgg, target, 2.2, 6.0)
+    assert mgg.state["target"] == B and target.is_confirmed(REGION, B)
+    assert mgg.most_outstanding == 1
 
 
 def test_region_to_goal_handoff_keeps_the_goal_target():
-    server = Server(initial=None, auto=False)
-    target = writer(server)
+    mgg = SimulatedMgg(auto=False)
+    target = writer(mgg)
     target.set(REGION, B, 0.0)
     target.set(GOAL, A, 0.1)  # an operator goal while the region's is in flight
     target.clear(REGION, 0.2)  # the region task ends
-    for now in (0.3, 0.4, 0.5):
-        target.tick(now)
-        if server.pending:
-            server.deliver()
-    assert server.state == A and target.is_confirmed(GOAL, A)
+    settle(mgg, target, 0.3, 6.0)
+    assert mgg.state["target"] == A and target.is_confirmed(GOAL, A)
     assert not target.is_confirmed(REGION, B)
 
 
 def test_a_restart_during_goal_exploration_after_a_region_task_replays_the_goal():
-    server = Server(initial=None)
-    target = writer(server)
+    mgg = SimulatedMgg()
+    target = writer(mgg)
     target.set(REGION, B, 0.0)
-    target.clear(REGION, 0.1)
-    target.set(GOAL, A, 0.2)
-    target.tick(0.3)
-    sent = len(server.sent)
-    server.restart()
-    target.tick(0.5)
-    target.tick(0.7)
-    assert server.sent[sent:] == [A]  # only the current owner's value
-    assert server.state == A
+    settle(mgg, target, 0.1, 2.0)
+    target.clear(REGION, 2.1)
+    settle(mgg, target, 2.2, 4.0)
+    target.set(GOAL, A, 4.1)
+    settle(mgg, target, 4.2, 6.0)
+    sent = len(mgg.sent["target"])
+    mgg.restart()
+    settle(mgg, target, 6.1, 9.0)
+    assert mgg.sent["target"][sent:] == [A]  # only the current owner's value
+    assert mgg.state["target"] == A
 
 
 def test_explore_to_goal_and_the_region_share_one_writer_per_robot(monkeypatch):
+    mgg = SimulatedMgg()
     package = ModuleType("mgg_msgs")
     services = ModuleType("mgg_msgs.srv")
+    messages = ModuleType("mgg_msgs.msg")
 
     class Request:
         def __init__(self):
@@ -104,10 +105,19 @@ def test_explore_to_goal_and_the_region_share_one_writer_per_robot(monkeypatch):
             self.target = NS(x=0.0, y=0.0, z=0.0)
 
     services.PlannerSetExplorationTarget = NS(Request=Request)
+    messages.PlannerConfigState = object
     monkeypatch.setitem(sys.modules, "mgg_msgs", package)
     monkeypatch.setitem(sys.modules, "mgg_msgs.srv", services)
-    server = Server(initial=None)
-    states = []
+    monkeypatch.setitem(sys.modules, "mgg_msgs.msg", messages)
+    monkeypatch.setitem(
+        sys.modules,
+        "rclpy.qos",
+        NS(
+            QoSProfile=lambda **kwargs: NS(**kwargs),
+            DurabilityPolicy=NS(TRANSIENT_LOCAL="transient_local"),
+            ReliabilityPolicy=NS(RELIABLE="reliable"),
+        ),
+    )
 
     def call_async(request):
         point = (
@@ -115,18 +125,19 @@ def test_explore_to_goal_and_the_region_share_one_writer_per_robot(monkeypatch):
             if request.active
             else None
         )
-        states.append(point)
-        return server.call_async(point)
+        return mgg.request("target", point)
 
-    client = NS(service_is_ready=server.service_is_ready, call_async=call_async)
+    client = NS(service_is_ready=lambda: mgg.ready, call_async=call_async)
     bridge = Mock()
     bridge.id = "robot_4"
     bridge._goal_lock = threading.RLock()
     bridge.node.create_client.return_value = client
-    bridge.node.get_publishers_info_by_topic = lambda _topic: [
-        NS(endpoint_gid=[server.incarnation])
-    ]
+    subscriptions = []
+    bridge.node.create_subscription.side_effect = (
+        lambda _type, topic, callback, qos: subscriptions.append((topic, callback))
+    )
     del bridge.exploration_target
+    del bridge.planner_config
     exploration = NS(active=False, status="idle", reason=None)
 
     def start():
@@ -136,17 +147,33 @@ def test_explore_to_goal_and_the_region_share_one_writer_per_robot(monkeypatch):
     explorer = GoalExploration(bridge, Mock(), exploration, {})
     assert exploration_target_for(bridge, "/robot_4/mgg") is explorer.target
     bridge.node.create_client.assert_called_once()
+    [(topic, on_state)] = subscriptions
+    assert topic == "/robot_4/mgg/planner_config_state"
+    mgg.subscribe(on_state)
     # A region task came and went, then explore-to-goal; then MGG restarts.
+    now = [0.0]
+
+    def clock():
+        return now[0]
+
+    monkeypatch.setattr("adapters.goal_exploration.time.monotonic", clock)
     explorer.target.set(REGION, B, 0.0)
     explorer.target.clear(REGION, 0.1)
+    now[0] = 2.0
     assert explorer.begin({"x": 40.0, "y": 3.0}, {"x": 38.0, "y": 2.0})
     explorer._next_probe = float("inf")
-    explorer.tick()
-    server.restart()
-    explorer.tick()
-    explorer.tick()
-    assert server.state == A and states[-1] == A
+    for _ in range(20):
+        now[0] += 0.5
+        explorer.tick()
+    assert mgg.state["target"] == A
+    mgg.restart()
+    for _ in range(6):
+        now[0] += 0.5
+        explorer.tick()
+    assert mgg.state["target"] == A
     # An operator command ends explore-to-goal: its target goes.
     explorer.cancel()
-    explorer.tick()
-    assert server.state is None
+    for _ in range(6):
+        now[0] += 0.5
+        explorer.tick()
+    assert mgg.state["target"] is None

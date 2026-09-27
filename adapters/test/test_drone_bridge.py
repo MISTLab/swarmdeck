@@ -1831,13 +1831,15 @@ class FakeExploration:
 
 
 def with_mgg(bridge, auto=True):
-    """The bridge's real MGG requests, against simulated MGG services
-    (`bridge.mgg`: leave, region, target) that apply and answer each
-    request as it is sent, or, without `auto`, when the test delivers it.
-    The `_call_*` helpers are spied on, not replaced."""
+    """The bridge's real MGG reconcilers, against a simulated MGG
+    (test_planner_config.SimulatedMgg) that applies each request as it is
+    sent, or, without `auto`, when the test delivers it, and publishes its
+    configuration after each change. `bridge.mgg` has a view per setting
+    (leave, region, target); `bridge.mgg.sim` is the planner. The `_call_*`
+    helpers are spied on, not replaced."""
     from adapters.exploration_target import ExplorationTarget
-    from adapters.latest_request import LatestRequest
-    from adapters.test.test_latest_request import Server
+    from adapters.planner_config import PlannerConfigObserver, Reconciler
+    from adapters.test.test_planner_config import SimulatedMgg
 
     def log(_text):
         pass
@@ -1845,25 +1847,24 @@ def with_mgg(bridge, auto=True):
     def same(value):
         return value
 
-    mgg = SimpleNamespace(
-        leave=Server(False, auto),
-        region=Server((False, None, None), auto),
-        target=Server(None, auto),
+    sim = SimulatedMgg(auto=auto)
+    observer = PlannerConfigObserver()
+    sim.subscribe(observer.on_state)
+    bridge.planner_config = observer
+    bridge.mgg = SimpleNamespace(
+        sim=sim,
+        leave=sim.view("leaving"),
+        region=sim.view("region"),
+        target=sim.view("target"),
     )
-    bridge.mgg = mgg
-    bridge._leave_request = LatestRequest(
-        "leave_fleet", mgg.leave, same, log, initial=False, restart_key=mgg.leave.key
+    bridge._leave_request = Reconciler(
+        "leave_fleet", sim.leave_client, same, observer.leaving, log
     )
-    bridge._region_request = LatestRequest(
-        "set_exploration_region",
-        mgg.region,
-        same,
-        log,
-        initial=(False, None, None),
-        restart_key=mgg.region.key,
+    bridge._region_request = Reconciler(
+        "set_exploration_region", sim.region_client, same, observer.region, log
     )
     bridge.exploration_target = ExplorationTarget(
-        mgg.target, same, log, restart_key=mgg.target.key
+        sim.target_client, same, observer.target, log
     )
     bridge._mgg_requests = (
         bridge._leave_request,
@@ -2203,8 +2204,11 @@ def test_the_landed_state_is_latched_for_mgg_before_anything_else_starts(
     srv = ModuleType("mgg_msgs.srv")
     srv.PlannerSetExplorationRegion = MagicMock()
     srv.PlannerSetExplorationTarget = MagicMock()
+    msg = ModuleType("mgg_msgs.msg")
+    msg.PlannerConfigState = MagicMock()
     monkeypatch.setitem(sys.modules, "mgg_msgs", ModuleType("mgg_msgs"))
     monkeypatch.setitem(sys.modules, "mgg_msgs.srv", srv)
+    monkeypatch.setitem(sys.modules, "mgg_msgs.msg", msg)
     monkeypatch.setattr(drone_module.RobotBridge, "__init__", robot_bridge_init)
     monkeypatch.setattr(drone_module, "String", lambda data: SimpleNamespace(data=data))
     qos = []
@@ -2223,6 +2227,7 @@ def test_the_landed_state_is_latched_for_mgg_before_anything_else_starts(
         "reliability": drone_module.ReliabilityPolicy.RELIABLE,
     }
     assert bridge.supervisor.state == LANDED
+    assert ("subscription", "/robot_4/mgg/planner_config_state") in events
     assert ("client", "/robot_4/mgg/leave_fleet") in events
     assert ("client", "/robot_4/mgg/set_exploration_region") in events
     assert ("client", "/robot_4/mgg/set_exploration_target") in events
@@ -2517,6 +2522,7 @@ def test_safety_actions_do_not_wait_for_mgg(
     drone_module, sim_module, monkeypatch, safety
 ):
     monkeypatch.setattr(drone_module.threading, "Thread", MagicMock())
+    clock = fake_clock(monkeypatch, drone_module)
     bridge = with_mgg(make_bridge(drone_module, sim_module), auto=False)
     bridge.ground.add_points(
         np.array([[x / 10, y / 10, 0.0] for x in range(-5, 30) for y in range(-5, 45)]),
@@ -2534,11 +2540,11 @@ def test_safety_actions_do_not_wait_for_mgg(
         bridge._flight_tick()
         assert bridge.supervisor.state == RETURNING
     assert region_task(bridge) is None
-    for server in (bridge.mgg.leave, bridge.mgg.region, bridge.mgg.target):
-        while server.pending:
-            server.deliver()
-            bridge._flight_tick()
-    for _ in range(5):
+    # MGG catches up: every request it gets is applied from here on.
+    for _ in range(30):
+        clock[0] += 0.2
+        while bridge.mgg.sim.pending:
+            bridge.mgg.sim.deliver()
         bridge._flight_tick()
     assert not bridge.exploration.active
     assert bridge.mgg.region.state == (False, None, None)

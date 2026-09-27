@@ -6,8 +6,9 @@ set it: exploring toward a goal the planner cannot route to yet
 adapters/adapter_sim/drone_bridge.py). They hand it over to each other: an
 operator command ends one as the other starts, in either order.
 
-So the target has a single writer (a LatestRequest: one call at a time, the
-latest value wins, replayed to a restarted planner), and an owner:
+So the target has a single writer (a planner_config Reconciler: MGG's
+published target is driven to the wanted one, one call at a time, and a
+restarted planner is brought back to it), and an owner:
 - `set(owner, point)` takes the target, whoever held it;
 - `clear(owner)` clears it only if `owner` still holds it, so an ending
   feature never erases the target of the one that took over;
@@ -19,7 +20,7 @@ from __future__ import annotations
 import threading
 from typing import Any, Callable
 
-from adapters.latest_request import LatestRequest, publisher_identity
+from adapters.planner_config import Reconciler, planner_config_for
 
 
 class ExplorationTarget:
@@ -27,20 +28,14 @@ class ExplorationTarget:
         self,
         client,
         build: Callable[[Any], Any],
+        observed: Callable[[], Any],
         log: Callable[[str], None],
-        *,
-        restart_key: Callable[[], Any] | None = None,
     ) -> None:
         self.client = client
         self._lock = threading.RLock()
         self.owner: str | None = None
-        self._request = LatestRequest(
-            "set_exploration_target",
-            client,
-            build,
-            log,
-            initial=None,
-            restart_key=restart_key,
+        self._request = Reconciler(
+            "set_exploration_target", client, build, observed, log
         )
 
     def set(self, owner: str, point, now: float) -> None:
@@ -92,8 +87,7 @@ def exploration_target_for(bridge, namespace: str) -> ExplorationTarget:
     client = node.create_client(
         PlannerSetExplorationTarget, f"{namespace}/set_exploration_target"
     )
-    target = ExplorationTarget(
-        client, build, log, restart_key=publisher_identity(node, f"{namespace}/tour")
-    )
+    observer = planner_config_for(bridge, namespace)
+    target = ExplorationTarget(client, build, observer.target, log)
     bridge.exploration_target = target
     return target

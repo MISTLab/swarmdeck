@@ -38,9 +38,9 @@ only when it explores again while flying: an operator Explore, or the
 supervisor's automatic resume. An operator stop, a refused landing or a
 stalled one leaves it hovering out of the auction until then.
 
-MGG is told three states, each reconciled to the latest wanted value one
-call at a time (adapters.latest_request): whether the drone is in the
-fleet, the "Explore here" region and its target. The target is the robot's
+MGG is told three settings, each reconciled level-triggered against the
+configuration MGG publishes (adapters.planner_config): whether the drone is
+in the fleet, the "Explore here" region and its target. The target is the robot's
 one (adapters.exploration_target), shared with explore-to-goal. MGG is also
 told the flight state (`mgg/flight_state`, latched first thing, so that a
 planner starting while the drone is on its pad lifts its home to take-off
@@ -89,7 +89,7 @@ from adapters.drone_retreat import BreadcrumbRetreat
 from adapters.ego_route import ARRIVED, EGO_STARTING, FAILED, NEXT, EgoRoute
 from adapters.ego_route import ego_waypoints, plan_cruise_equivalent_m
 from adapters.flight_state import AIRBORNE, FLYING, LANDED, RETURNING
-from adapters.latest_request import LatestRequest, publisher_identity
+from adapters.planner_config import Reconciler, planner_config_for
 from adapters.flight_supervisor import (
     Arm,
     CancelRoute,
@@ -427,24 +427,23 @@ class DroneBridge(RobotBridge):
         def warn(text):
             node.get_logger().warn(f"[{self.id}] MGG {text}")
 
-        # The running planner: the endpoint of the tour it publishes.
-        restart_key = publisher_identity(node, f"{ns}/mgg/tour")
+        # What MGG says it uses: the truth each setting is reconciled to.
+        observed = planner_config_for(self, f"{ns}/mgg")
 
-        def requested(name, srv_type, build, initial):
+        def reconciled(name, srv_type, build, observe):
             client = node.create_client(srv_type, f"{ns}/mgg/{name}")
-            return LatestRequest(
-                name, client, build, warn, initial=initial, restart_key=restart_key
-            )
+            return Reconciler(name, client, build, observe, warn)
 
-        # What a planner starts with: in the fleet, no region. The target is
-        # the robot's one, shared with explore-to-goal.
-        self._leave_request = requested("leave_fleet", SetBool, leave, False)
-        self._region_request = requested(
+        self._leave_request = reconciled(
+            "leave_fleet", SetBool, leave, observed.leaving
+        )
+        self._region_request = reconciled(
             "set_exploration_region",
             PlannerSetExplorationRegion,
             region,
-            (False, None, None),
+            observed.region,
         )
+        # The target is the robot's one, shared with explore-to-goal.
         self.exploration_target = exploration_target_for(self, f"{ns}/mgg")
         return (self._leave_request, self._region_request, self.exploration_target)
 

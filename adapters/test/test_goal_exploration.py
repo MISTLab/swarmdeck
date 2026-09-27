@@ -2,6 +2,7 @@
 
 import sys
 import threading
+import time
 from types import ModuleType, SimpleNamespace as NS
 from unittest.mock import Mock
 
@@ -39,23 +40,48 @@ class Exploration:
         self.stopped += 1
 
 
+def stub_planner_config(monkeypatch):
+    """mgg_msgs' PlannerConfigState and rclpy's QoS, without ROS."""
+    messages = ModuleType("mgg_msgs.msg")
+    messages.PlannerConfigState = object
+    monkeypatch.setitem(sys.modules, "mgg_msgs.msg", messages)
+    if "rclpy" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "rclpy", ModuleType("rclpy"))
+    monkeypatch.setitem(
+        sys.modules,
+        "rclpy.qos",
+        NS(
+            QoSProfile=lambda **kwargs: NS(**kwargs),
+            DurabilityPolicy=NS(TRANSIENT_LOCAL="transient_local"),
+            ReliabilityPolicy=NS(RELIABLE="reliable"),
+        ),
+    )
+
+
 def rig(monkeypatch, probe_outcome="failed"):
+    """GoalExploration against a simulated MGG (test_planner_config), which
+    applies each target request and publishes its configuration."""
+    from adapters.test.test_planner_config import SimulatedMgg
+
     package = ModuleType("mgg_msgs")
     services = ModuleType("mgg_msgs.srv")
     services.PlannerSetExplorationTarget = NS(Request=TargetRequest)
     monkeypatch.setitem(sys.modules, "mgg_msgs", package)
     monkeypatch.setitem(sys.modules, "mgg_msgs.srv", services)
+    stub_planner_config(monkeypatch)
+    mgg = SimulatedMgg()
     targets = []
     client = Mock()
-    client.service_is_ready.return_value = True
+    client.service_is_ready.side_effect = lambda: mgg.ready
 
     def call_async(request):
-        # Answered at once, as MGG does.
         targets.append((request.active, request.target.x, request.target.y))
-        future = Mock()
-        future.done.return_value = True
-        future.result.return_value = NS(success=True, message="")
-        return future
+        point = (
+            (request.target.x, request.target.y, request.target.z)
+            if request.active
+            else None
+        )
+        return mgg.request("target", point)
 
     client.call_async.side_effect = call_async
     bridge = Mock()
@@ -71,8 +97,19 @@ def rig(monkeypatch, probe_outcome="failed"):
     explorer = GoalExploration(
         bridge, planner, exploration, {"explore_to_goal_probe_period_s": 0.5}
     )
+    mgg.subscribe(bridge.planner_config.on_state)
+    explorer.mgg = mgg
     explorer._next_probe = 0.0
     return explorer, planner, exploration, targets
+
+
+def target_cleared(explorer):
+    """Let the target reconcile (its settle windows pass), then whether MGG
+    holds no exploration target."""
+    later = time.monotonic() + 1000.0
+    for step in range(40):
+        explorer.target.tick(later + 0.5 * step)
+    return explorer.mgg.state["target"] is None
 
 
 def settle(explorer):
@@ -117,7 +154,7 @@ def test_explores_toward_the_goal_then_navigates_once_a_route_exists(monkeypatch
     assert planner.probe_route.call_args.args == (requested,)
     explorer.tick()
     assert not exploration.active and exploration.stopped == 1
-    assert targets[-1][0] is False
+    assert target_cleared(explorer)
     planner.claim_objective.assert_called_once_with("navigate", requested, probe=None)
     assert explorer.display_goal is None
 
@@ -135,7 +172,7 @@ def test_exploration_running_out_fails_the_goal_with_that_reason(monkeypatch):
         "ended (complete: no frontier left)"
     )
     assert generation == 9
-    assert targets[-1][0] is False and not explorer.active
+    assert target_cleared(explorer) and not explorer.active
 
 
 UNLINKED_POSE = "current pose cannot be linked to the global graph"
@@ -158,7 +195,7 @@ def test_a_wedged_robot_fails_the_goal_after_six_probes(monkeypatch):
     probe_unlinked(explorer, planner, 1)
     planner._fail_if_current.assert_called_once_with(UNLINKED_POSE, 9)
     assert not explorer.active and not exploration.active
-    assert targets[-1][0] is False
+    assert target_cleared(explorer)
     explorer.tick()
     planner._fail_if_current.assert_called_once()
 
@@ -269,52 +306,56 @@ def test_operator_command_ends_it_quietly(monkeypatch):
     explorer, planner, exploration, targets = rig(monkeypatch, "failed")
     explorer.begin({"x": 40.0, "y": 3.0}, {"x": 38.0, "y": 2.0})
     explorer.cancel()
-    assert not explorer.active and targets[-1][0] is False
+    assert not explorer.active and target_cleared(explorer)
     explorer.tick()
     planner._fail_if_current.assert_not_called()
     planner.claim_objective.assert_not_called()
 
 
-def test_the_target_is_sent_again_when_the_planner_service_comes_back(monkeypatch):
+def test_the_target_is_sent_again_to_a_restarted_planner(monkeypatch):
     explorer, _planner, exploration, targets = rig(monkeypatch, "failed")
     explorer.begin({"x": 40.0, "y": 3.0}, {"x": 38.0, "y": 2.0})
     explorer._next_probe = float("inf")
     explorer.tick()
     assert targets == [(True, 38.0, 2.0)]
-    # MGG restarts: its service goes away, then comes back without the target.
-    explorer.client.service_is_ready.return_value = False
+    # The service going away and coming back says nothing of the target.
+    explorer.mgg.ready = False
     explorer.tick()
+    explorer.mgg.ready = True
     explorer.tick()
     assert targets == [(True, 38.0, 2.0)]
-    explorer.client.service_is_ready.return_value = True
+    # MGG restarts: a fresh planner publishes its state, without the target.
+    explorer.mgg.restart()
     explorer.tick()
     assert targets == [(True, 38.0, 2.0), (True, 38.0, 2.0)]
     explorer.tick()
     assert len(targets) == 2 and exploration.active
+    assert explorer.mgg.state["target"] == (38.0, 2.0, 0.0)
 
 
-def test_a_service_coming_back_after_the_goal_ended_sends_nothing(monkeypatch):
+def test_a_planner_restarting_after_the_goal_ended_is_sent_nothing(monkeypatch):
     explorer, _planner, _exploration, targets = rig(monkeypatch, "failed")
     explorer.begin({"x": 40.0, "y": 3.0}, {"x": 38.0, "y": 2.0})
     explorer.cancel()
-    explorer.client.service_is_ready.return_value = False
+    assert target_cleared(explorer)
+    sent = len(targets)
+    explorer.mgg.restart()
     explorer.tick()
-    explorer.client.service_is_ready.return_value = True
-    explorer.tick()
-    assert targets == [(True, 38.0, 2.0), (False, 0.0, 0.0)]
+    assert len(targets) == sent and targets[-1][0] is False
 
 
 def test_no_handoff_when_exploration_cannot_start(monkeypatch):
     explorer, _planner, exploration, targets = rig(monkeypatch)
     exploration.start = lambda: None
     assert not explorer.begin({"x": 40.0, "y": 3.0}, {"x": 38.0, "y": 2.0})
-    assert not explorer.active and targets[-1][0] is False
+    assert not explorer.active and target_cleared(explorer)
 
 
 def real_planner_rig(monkeypatch, requested=None):
     bridge, planner, client = planning_rig(monkeypatch, response_for)
     services = sys.modules["mgg_msgs.srv"]
     services.PlannerSetExplorationTarget = NS(Request=TargetRequest)
+    stub_planner_config(monkeypatch)
     target_client = Mock()
     target_client.service_is_ready.return_value = True
     bridge.node.create_client.return_value = target_client
