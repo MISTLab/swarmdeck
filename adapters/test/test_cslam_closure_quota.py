@@ -108,3 +108,25 @@ def test_patch_preserves_deferred_candidates_and_reserves_selected_batch():
     now[0] = 300
     exec(code, namespace)
     assert namespace["selection"] == edges[2:]
+
+
+def test_quota_odometry_is_fenced_as_local():
+    from pathlib import Path
+    import textwrap
+
+    patch = (
+        Path(__file__).resolve().parents[2] / "deploy/patches/cslam-closure-quota.patch"
+    ).read_text()
+    lines = [line[1:] for line in patch.splitlines() if line.startswith("+")]
+    start = next(i for i, line in enumerate(lines) if "def quota_odometry" in line)
+    namespace = {}
+    exec(textwrap.dedent("\n".join(lines[start : start + 4])), namespace)
+    observed = []
+    obj = NS(
+        epochs=NS(accept=lambda msg, *, local: local),
+        params={"robot_id": 2},
+        closure_quota=NS(observe=lambda *args: observed.append(args)),
+    )
+    msg = NS(id=7, odom=NS(pose=NS(pose=NS(position=NS(x=1, y=2, z=3)))))
+    namespace["quota_odometry"](obj, msg)
+    assert observed == [(2, 7, (1, 2, 3))]

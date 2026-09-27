@@ -29,7 +29,7 @@
          self.gpu_start_time = time.time() 
  
 +    def quota_odometry(self, msg):
-+        if self.epochs.accept(msg):
++        if self.epochs.accept(msg, local=True):
 +            p = msg.odom.pose.pose.position
 +            self.closure_quota.observe(self.params['robot_id'], msg.id, (p.x, p.y, p.z))
 +
