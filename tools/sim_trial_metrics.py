@@ -9,8 +9,8 @@ functions take plain rows and log lines, so they are tested without a stack:
   observed free. Coverage is the number of distinct world XY columns.
 - ``redriven``: metres driven within 2 m (3-D) of where any robot, itself
   included, drove more than 60 s earlier.
-- ``stuck_robot_minutes``: simulated minutes a robot stayed within 0.5 m of
-  where it was at the start of that minute.
+- ``stuck_robot_minutes``: whole, fully sampled simulated minutes a robot
+  stayed within 0.5 m of where it was at the start of that minute.
 - ``tilt_trips``, ``handoffs``, ``plan_times_ms``: from the adapter and MGG
   logs, restricted to the trial's wall-time window.
 
@@ -180,26 +180,44 @@ def redriven(rows, *, window_s: float = 60.0, radius_m: float = 2.0):
 
 
 def stuck_robot_minutes(
-    rows, start_s: float, end_s: float, *, radius_m: float = 0.5, minute_s=60.0
+    rows,
+    start_s: float,
+    end_s: float,
+    *,
+    radius_m: float = 0.5,
+    minute_s: float = 60.0,
+    min_samples: int = 48,
+    max_gap_s: float = 5.0,
 ):
-    """Per robot, the simulated minutes ``[start_s + k*60, +60)`` inside the
-    trial in which every sample stayed within ``radius_m`` (horizontal) of the
-    minute's first sample. A minute needs two samples to count."""
+    """Per robot, the stuck simulated minutes of the trial.
+
+    Minute ``k`` is ``[start_s + k*60, start_s + (k+1)*60)``. It counts only
+    when it lies wholly inside the trial, holds at least ``min_samples``
+    samples (80 % of the recorder's 1 Hz) with no gap over ``max_gap_s``,
+    window edges included, and every sample stays within ``radius_m``
+    (horizontal) of the minute's first. A partial tail or a recording gap
+    therefore never counts as a stuck minute.
+    """
     minutes = defaultdict(lambda: defaultdict(list))
+    robots = set()
     for t, robot, x, y, _z in rows:
+        robots.add(robot)
         if start_s <= t < end_s:
             minutes[robot][int((t - start_s) // minute_s)].append((t, x, y))
-    stuck = {}
+    stuck = {robot: 0 for robot in robots}
     for robot, buckets in minutes.items():
-        count = 0
-        for samples in buckets.values():
+        for k, samples in buckets.items():
+            window_start = start_s + k * minute_s
+            window_end = window_start + minute_s
+            if window_end > end_s or len(samples) < min_samples:
+                continue
             samples.sort()
-            if len(samples) < 2:
+            times = [window_start, *(t for t, _, _ in samples), window_end]
+            if max(b - a for a, b in zip(times, times[1:])) > max_gap_s:
                 continue
             _, x0, y0 = samples[0]
             if all(math.hypot(x - x0, y - y0) <= radius_m for _, x, y in samples):
-                count += 1
-        stuck[robot] = count
+                stuck[robot] += 1
     return stuck
 
 

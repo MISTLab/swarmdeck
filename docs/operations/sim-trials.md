@@ -110,7 +110,7 @@ overrides it):
 |---|---|
 | `coverage` | Per snapshot: the distinct 0.2 m world XY columns of the floor proxy, in cells and m². A planner-grid surface cell is floor when the two voxels above it are observed free. |
 | `redriven_m` | Metres driven where the segment's end lies within 2 m (3-D) of where any robot, the same one included, drove more than 60 s earlier |
-| `stuck_robot_minutes` | Simulated minutes, summed over robots, during which a robot stayed within 0.5 m of where it was at the start of that minute. It includes a robot that finished or was stopped. |
+| `stuck_robot_minutes` | Simulated minutes, summed over robots, during which a robot stayed within 0.5 m of where it was at the start of that minute. Only whole minutes of the trial count, with at least 48 samples and no gap over 5 s, so a partial tail or a recording gap adds nothing. It includes a robot that finished or was stopped. |
 | `tilt_trips` | Each adapter tilt-guard trip: robot, simulated time, `limit`/`rising`/`terminal`, and the ground-truth position at that time |
 | `handoff_count` | MGG "low-gain local path handed over" lines; `handoffs` also counts "repositioning over the global graph" per robot |
 | `plan_time_median_ms` | Median of every MGG plan request's total time |

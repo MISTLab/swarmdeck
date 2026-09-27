@@ -755,3 +755,24 @@ def test_a_failed_final_snapshot_marks_the_coverage_stale(tmp_path):
     assert saved["final_coverage_snapshot"] == "0000"
     assert saved["final_area_m2"] == 0.04
     assert "STALE" in sim_trial.summary_line(result)
+
+
+def parked(start, stop, robot="a"):
+    return [(float(t), robot, 0.0, 0.0, 0.0) for t in range(start, stop)]
+
+
+def test_a_partial_minute_is_not_a_stuck_minute():
+    # Two stationary seconds are not a stuck minute.
+    assert metrics.stuck_robot_minutes(parked(0, 2), 0.0, 2.0) == {"a": 0}
+    # A tail after the last whole minute (the stop overran by 30 s) counts
+    # nothing, however still the robot is.
+    assert metrics.stuck_robot_minutes(parked(0, 90), 0.0, 90.0) == {"a": 1}
+
+
+def test_a_minute_with_a_recording_gap_is_not_a_stuck_minute():
+    rows = [row for row in parked(0, 120) if not 10 <= row[0] < 25]
+    # Minute 0 lost 15 s of samples; minute 1 is whole.
+    assert metrics.stuck_robot_minutes(rows, 0.0, 120.0) == {"a": 1}
+    # Too few samples, even evenly spread (one every 5 s), are not enough.
+    sparse = [row for row in parked(0, 60) if row[0] % 5 == 0]
+    assert metrics.stuck_robot_minutes(sparse, 0.0, 60.0) == {"a": 0}
