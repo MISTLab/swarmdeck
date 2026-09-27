@@ -120,6 +120,7 @@ async def handle_adapter_message(msg: dict[str, Any], ws: WebSocket) -> bool:
         robot = state.registry.update_state(msg)
         if robot is not None:
             await state.sync_navigation_alert(robot)
+            await state.sync_flight_alerts(robot)
         network = msg.get("network")
         pose = msg.get("pose")
         if robot is not None and isinstance(network, dict) and isinstance(pose, dict):

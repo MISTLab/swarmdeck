@@ -1379,39 +1379,45 @@ def build_bridges(
 ) -> list[RobotBridge]:
     """One RobotBridge per simulated robot, configured from the session config."""
     thresholds = sim_tilt_thresholds(fleet_cfg)
-    return [
-        RobotBridge(
-            node,
-            f"{prefix}{i}",
-            http_url,
-            platform,
-            exploration_config={
-                "enabled": os.environ.get("SWARMDECK_MGG_ENABLED", "0").lower()
-                in ("1", "true", "yes"),
-                "peer_coordination": os.environ.get(
-                    "SWARMDECK_PEER_COORDINATION", "0"
-                ).lower()
-                in ("1", "true", "yes"),
-                **planning_limits(platform),
-                "reservation_settle_s": SIM_RESERVATION_SETTLE_S,
-                # The simulation knows where it spawned every robot, so
-                # frontier reservations can be arbitrated in that frame while
-                # the robots' maps stay separate components.
-                "deployment_start_pose": (
-                    start_poses.get(f"{prefix}{i}")
-                    if os.environ.get("SWARMDECK_COORDINATION_FRAME", "").lower()
-                    == "deployment"
-                    else None
-                ),
-            },
-            planning_config={
-                "backend": os.environ.get("SWARMDECK_PLANNING_BACKEND", ""),
-                **planning_limits(platform),
-            },
-            **thresholds[platform],
+    from drone_bridge import DroneBridge
+
+    bridges = []
+    for i, platform in enumerate(platforms):
+        drone = is_aerial(platform)
+        bridges.append(
+            (DroneBridge if drone else RobotBridge)(
+                node,
+                f"{prefix}{i}",
+                http_url,
+                platform,
+                **({"fleet_cfg": fleet_cfg} if drone else {}),
+                exploration_config={
+                    "enabled": os.environ.get("SWARMDECK_MGG_ENABLED", "0").lower()
+                    in ("1", "true", "yes"),
+                    "peer_coordination": os.environ.get(
+                        "SWARMDECK_PEER_COORDINATION", "0"
+                    ).lower()
+                    in ("1", "true", "yes"),
+                    **planning_limits(platform),
+                    "reservation_settle_s": SIM_RESERVATION_SETTLE_S,
+                    # The simulation knows where it spawned every robot, so
+                    # frontier reservations can be arbitrated in that frame
+                    # while the robots' maps stay separate components.
+                    "deployment_start_pose": (
+                        start_poses.get(f"{prefix}{i}")
+                        if os.environ.get("SWARMDECK_COORDINATION_FRAME", "").lower()
+                        == "deployment"
+                        else None
+                    ),
+                },
+                planning_config={
+                    "backend": os.environ.get("SWARMDECK_PLANNING_BACKEND", ""),
+                    **planning_limits(platform),
+                },
+                **thresholds[platform],
+            )
         )
-        for i, platform in enumerate(platforms)
-    ]
+    return bridges
 
 
 def spin_events(node) -> None:

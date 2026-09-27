@@ -64,11 +64,15 @@ async def _offload(loop: asyncio.AbstractEventLoop, bridge: Any, name: str) -> A
 def command_matches_map_epoch(bridge, msg):
     kind = msg.get("type")
     moving = (
-        kind in {"plan_objective", "body_command"}
+        kind in {"plan_objective", "body_command", "flight_command"}
         or (kind == "explore" and msg.get("enabled") is True)
         or (
             kind == "drive"
-            and (msg.get("linear", 0) != 0 or msg.get("angular", 0) != 0)
+            and (
+                msg.get("linear", 0) != 0
+                or msg.get("angular", 0) != 0
+                or msg.get("vertical", 0) != 0
+            )
         )
     )
     reader = getattr(bridge, "_mapping_authority", None)
@@ -153,6 +157,7 @@ async def dispatch_command(
         "drive",
         "stop",
         "body_command",
+        "flight_command",
     ):
         # Any operator command supersedes exploring toward a goal.
         goal_exploration.cancel()
@@ -214,6 +219,10 @@ async def dispatch_command(
                         msg.get("goal", {}) if objective == "navigate" else None,
                         **options,
                     )
+                    noted = getattr(bridge, "objective_claimed", None)
+                    if callable(noted):
+                        # A drone's adapter flies home differently (§4.2).
+                        noted(objective, owned.generation)
             except (TypeError, ValueError) as exc:
                 _emit(bridge, "warning", f"Invalid planning objective: {exc}")
                 return
@@ -252,13 +261,19 @@ async def dispatch_command(
         (getattr(bridge, "cancel_goal", None) or bridge.cancel)()
     elif kind == "drive":
         lin, ang = msg.get("linear", 0.0), msg.get("angular", 0.0)
+        # Only a drone climbs or descends; ground robots never see `vertical`.
+        extra = (
+            (msg.get("vertical", 0.0),)
+            if getattr(bridge, "drives_vertically", False)
+            else ()
+        )
         with getattr(bridge, "_goal_lock", nullcontext()):
             if not command_matches_map_epoch(bridge, msg):
                 return
             latch = getattr(bridge, "note_drive_command", None)
             if callable(latch):
-                latch(lin, ang)
-            bridge.drive(lin, ang)
+                latch(lin, ang, *extra)
+            bridge.drive(lin, ang, *extra)
     elif kind == "stop":
         bridge.stop()
     elif kind == "set_mode":
@@ -281,6 +296,19 @@ async def dispatch_command(
                 return fn(action, height=height) if height is not None else fn(action)
 
             await loop.run_in_executor(None, body_if_current)
+    elif kind == "flight_command":
+        fn = getattr(bridge, "flight_command", None)
+        if callable(fn):
+            action = str(msg.get("action", ""))
+            goal = msg.get("goal")
+
+            def flight_if_current():
+                with getattr(bridge, "_goal_lock", nullcontext()):
+                    if not command_matches_map_epoch(bridge, msg):
+                        return None
+                return fn(action, goal=goal)
+
+            await loop.run_in_executor(None, flight_if_current)
 
 
 async def _rx(bridge: Any, ws: Any, send: Callable | None = None) -> None:

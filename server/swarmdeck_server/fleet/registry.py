@@ -68,6 +68,7 @@ class Robot:
     exploration_coordination: dict | None = None
     home_pose: dict[str, float] | None = None
     battery: float | None = None
+    flight: dict[str, Any] | None = None
     mode: str = "idle"
     nav_status: str = "idle"
     nav_failure_reason: str | None = None
@@ -142,6 +143,7 @@ class Robot:
                 self.exploration_coordination if self.online else None
             ),
             "battery": self.battery,
+            "flight": self.flight if self.online else None,
             "mode": self.mode,
             "nav_status": self.nav_status,
             "nav_failure_reason": self.nav_failure_reason,
@@ -267,6 +269,8 @@ class Registry:
                 }
         if "battery" in msg:
             r.battery = msg["battery"]
+        if "flight" in msg:
+            r.flight = msg["flight"] if isinstance(msg["flight"], dict) else None
         if "mode" in msg:
             r.mode = msg["mode"]
         if msg.get("exploration_status") in {
@@ -396,9 +400,10 @@ class Registry:
 
     async def send(self, robot_id: str, msg: dict[str, Any]) -> bool:
         moving = (
-            msg.get("type") in {"plan_objective", "body_command"}
+            msg.get("type") in {"plan_objective", "body_command", "flight_command"}
             or (
-                msg.get("type") == "drive" and (msg.get("linear") or msg.get("angular"))
+                msg.get("type") == "drive"
+                and (msg.get("linear") or msg.get("angular") or msg.get("vertical"))
             )
             or (msg.get("type") == "explore" and msg.get("enabled"))
         )

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 from typing import Any
 from uuid import uuid4
 
@@ -12,6 +13,42 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from . import state
 
 router = APIRouter()
+
+FLIGHT_ACTIONS = ("takeoff", "land")
+
+
+def flight_command_message(msg: dict[str, Any]) -> dict[str, Any] | None:
+    """The adapter command for a GUI flight action, or None when unknown."""
+    action = str(msg.get("action") or "")
+    if action not in FLIGHT_ACTIONS:
+        return None
+    return {"type": "flight_command", "action": action, **state.stamps()}
+
+
+# A drone's teleop climb or descent, m/s; its adapter narrows it further.
+VERTICAL_LIMIT_MPS = 1.0
+
+
+def drive_message(msg: dict[str, Any], flight: bool) -> dict[str, Any] | None:
+    """The adapter drive command for a GUI drive, or None when malformed.
+
+    `vertical` (Move up / Move down) is kept for a drone only; a non-finite
+    one is zero."""
+    payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else msg
+    try:
+        linear = max(-0.8, min(0.8, float(payload.get("linear", 0.0))))
+        angular = max(-1.5, min(1.5, float(payload.get("angular", 0.0))))
+        vertical = float(payload.get("vertical", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return None
+    command = {"type": "drive", "linear": linear, "angular": angular}
+    if flight:
+        if not math.isfinite(vertical):
+            vertical = 0.0
+        limit = VERTICAL_LIMIT_MPS
+        command["vertical"] = max(-limit, min(limit, vertical))
+    return command
+
 
 # ----------------------------------------------------------------- GUI socket
 
@@ -59,7 +96,12 @@ async def handle_gui_message(msg: dict[str, Any], source: Any = None) -> None:
     state.events.log(kind, {k: v for k, v in msg.items() if k != "type"})
     if rid:
         state.registry.attend(rid)
-    if rid and kind in {"return_home", "body_command", "start_explore"}:
+    if rid and kind in {
+        "return_home",
+        "body_command",
+        "start_explore",
+        "flight_command",
+    }:
         from .map_routes import robot_command_error
 
         error = robot_command_error(rid)
@@ -69,7 +111,7 @@ async def handle_gui_message(msg: dict[str, Any], source: Any = None) -> None:
 
     if (
         rid
-        and kind in {"return_home", "drive", "body_command"}
+        and kind in {"return_home", "drive", "body_command", "flight_command"}
         and not state.is_robot_enabled(state.settings_store.value, rid)
     ):
         return
@@ -148,16 +190,10 @@ async def handle_gui_message(msg: dict[str, Any], source: Any = None) -> None:
             state.registry.can(rid, "navigate") or state.registry.can(rid, "estop")
         ):
             return
-        payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else msg
-        try:
-            linear = max(-0.8, min(0.8, float(payload.get("linear", 0.0))))
-            angular = max(-1.5, min(1.5, float(payload.get("angular", 0.0))))
-        except (TypeError, ValueError):
+        command = drive_message(msg, state.registry.can(rid, "flight"))
+        if command is None:
             return
-        sent = await state.registry.send(
-            rid,
-            {"type": "drive", "linear": linear, "angular": angular, **state.stamps()},
-        )
+        sent = await state.registry.send(rid, {**command, **state.stamps()})
         if sent:
             state.registry.robots[rid].goal = None
 
@@ -186,6 +222,12 @@ async def handle_gui_message(msg: dict[str, Any], source: Any = None) -> None:
             except (ValueError, TypeError):
                 pass
         await state.registry.send(rid, body_msg)
+
+    elif kind == "flight_command":
+        command = flight_command_message(msg)
+        if command is None or not state.registry.can(rid, "flight"):
+            return
+        await state.registry.send(rid, command)
 
     elif kind == "stop_all":
         state.cancel_departures()

@@ -83,6 +83,8 @@ an owned navigation objective, not necessarily controller acceptance or motion.
 { "type": "stop" }
 { "type": "set_mode", "mode": "teleop" }
 { "type": "body_command", "action": "stand", "height": 0.0 }
+{ "type": "flight_command", "action": "takeoff" }
+{ "type": "flight_command", "action": "land" }
 { "type": "explore", "enabled": true }
 { "type": "project_pixel", "request_id": "9f1c…", "u": 0.42, "v": 0.71 }
 { "type": "project_pixel_arm", "armed": true }
@@ -176,6 +178,26 @@ Once `navigation_startup` has used up its automatic retries (see
 example because its velocity smoother is missing, is never recovered
 automatically: the robot rejects every goal. The operator must restart the
 simulation.
+
+### Drones
+
+A drone advertises `flight`. Its `robot_state.pose` carries `z`, and
+`robot_state.flight` reports the flight: `state` (`landed`, `taking_off`,
+`flying`, `returning`, `landing`, `emergency_landing`), `battery_pct`,
+`remaining_s` (flight time left at cruise), `needed_home_s`, `margin_s`,
+`margin_warning`, `recharge_remaining_s`, `auto_relaunch`, `operator_task`,
+`height_m` and `alerts` (`code`, `level`, `message`). `flight_command` takes
+`takeoff` and `land`; a refusal is reported through `alerts`. A navigation
+goal while landed fails with "the drone is landed; take off first". `drive`
+takes an optional `vertical` (m/s, up positive; the server sends it to
+drones only, ground robots ignore it): while flying, the drone flies along
+its heading at `linear`, turns at `angular` and climbs or descends at
+`vertical`, within its teleop limits, with the same drive deadman as the
+ground robots. A zero `drive` and `stop` hover the drone in place; only a
+touchdown disarms it. As for the ground robots (see "Operator link loss"),
+a lost operator link stops teleop only, and teleop hovers the drone.
+Scouting, a route to a goal, a take-off, a return and a landing carry on
+out of contact, and a low-battery return starts whatever the link.
 
 ### Operator link loss
 
@@ -276,6 +298,7 @@ advertise reset.
 | `network` | Include synchronized link quality |
 | `estop` | Accept `stop` |
 | `body` | Accept `body_command` |
+| `flight` | Accept flight_command; report robot_state.flight |
 | `reset` | Restartable by the simulation reset supervisor |
 | `explore` | Start/stop configured exploration |
 | `project_pixel` | Answer `project_pixel` from depth aligned with the `camera` video, in the frame the objective planner reads goals in |

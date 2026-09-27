@@ -504,3 +504,76 @@ def test_a_detection_failure_does_not_disconnect_the_session():
     )
     assert "AttributeError" in failures[0]
     assert any(m.get("type") == "detections" for m in opens[0].sent)
+
+
+def test_flight_commands_reach_the_bridge():
+    from unittest.mock import Mock
+    from types import SimpleNamespace
+
+    bridge = SimpleNamespace(flight_command=Mock(return_value=None))
+
+    async def run():
+        await dispatch_command(
+            bridge,
+            {"type": "flight_command", "action": "takeoff"},
+            asyncio.get_running_loop(),
+        )
+
+    asyncio.run(run())
+    bridge.flight_command.assert_called_once_with("takeoff", goal=None)
+
+
+def test_only_a_drone_hears_the_vertical_speed_of_a_drive():
+    from unittest.mock import Mock
+    from types import SimpleNamespace
+
+    drone = SimpleNamespace(
+        drives_vertically=True, drive=Mock(), note_drive_command=Mock()
+    )
+    ground = SimpleNamespace(drive=Mock(), note_drive_command=Mock())
+    msg = {"type": "drive", "linear": 0.0, "angular": 0.0, "vertical": 0.3}
+
+    async def run():
+        await dispatch_command(drone, dict(msg), asyncio.get_running_loop())
+        await dispatch_command(ground, dict(msg), asyncio.get_running_loop())
+
+    asyncio.run(run())
+    drone.drive.assert_called_once_with(0.0, 0.0, 0.3)
+    drone.note_drive_command.assert_called_once_with(0.0, 0.0, 0.3)
+    ground.drive.assert_called_once_with(0.0, 0.0)
+
+
+def test_a_vertical_only_drive_is_fenced_by_the_map_epoch():
+    from types import SimpleNamespace
+
+    from adapters.session import command_matches_map_epoch
+
+    reader = SimpleNamespace(current=lambda: None)
+    bridge = SimpleNamespace(_mapping_authority=reader)
+    assert not command_matches_map_epoch(
+        bridge, {"type": "drive", "linear": 0, "angular": 0, "vertical": 0.3}
+    )
+    assert command_matches_map_epoch(
+        bridge, {"type": "drive", "linear": 0, "angular": 0, "vertical": 0}
+    )
+
+
+def test_the_bridge_hears_which_objective_owns_a_claim():
+    from unittest.mock import Mock
+    from types import SimpleNamespace
+
+    claim = SimpleNamespace(generation=7)
+    planner = SimpleNamespace(
+        claim_objective=Mock(return_value=claim), execute_claimed=Mock()
+    )
+    bridge = SimpleNamespace(objective_planner=planner, objective_claimed=Mock())
+
+    async def run():
+        await dispatch_command(
+            bridge,
+            {"type": "plan_objective", "objective": "return_home"},
+            asyncio.get_running_loop(),
+        )
+
+    asyncio.run(run())
+    bridge.objective_claimed.assert_called_once_with("return_home", 7)

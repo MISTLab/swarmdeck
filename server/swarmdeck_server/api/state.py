@@ -309,6 +309,35 @@ async def sync_navigation_alert(robot) -> None:
     )
 
 
+_flight_alerts: dict[str, set[str]] = {}
+
+
+async def sync_flight_alerts(robot) -> None:
+    """Mirror a drone's own flight alerts (robot_state.flight.alerts):
+    raised while it reports them, cleared when it stops."""
+    rid = robot.robot_id
+    flight = robot.flight if isinstance(getattr(robot, "flight", None), dict) else {}
+    current: dict[str, dict] = {}
+    for alert in flight.get("alerts") or []:
+        if (
+            isinstance(alert, dict)
+            and isinstance(alert.get("code"), str)
+            and alert.get("level") in ("info", "warn", "critical")
+        ):
+            current[f"flight_{rid}_{alert['code']}"] = alert
+    for alert_id in _flight_alerts.get(rid, set()) - set(current):
+        await clear_alert(alert_id)
+    for alert_id, alert in current.items():
+        await raise_alert(
+            alert_id,
+            alert["level"],
+            "flight",
+            str(alert.get("message", ""))[:512],
+            rid,
+        )
+    _flight_alerts[rid] = set(current)
+
+
 # How long a sent stop may go without the robot reporting itself stopped
 # before the operator is told to use the physical e-stop.
 STOP_CONFIRM_TIMEOUT_S = 5.0

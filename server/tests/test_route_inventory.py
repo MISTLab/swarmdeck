@@ -116,6 +116,7 @@ def test_inbound_websocket_message_inventory():
         "detection_unignore",
         "discard_robot",
         "drive",
+        "flight_command",
         "remove_robot",
         "report_target",
         "reset_sim",
