@@ -305,6 +305,41 @@ def coverage_series(run: Path, start: dict):
     return series
 
 
+def validate_snapshot(directory: Path, robots) -> str | None:
+    """Why a snapshot is unusable, or None: its helper failed, it has no
+    summary, or an expected robot has no placed product in it."""
+    try:
+        status = json.loads((directory / "status.json").read_text())
+    except (OSError, ValueError):
+        status = {}
+    if status.get("error"):
+        return f"snapshot {directory.name}: {status['error']}"
+    if status.get("returncode", 0) != 0:
+        return f"snapshot {directory.name}: helper exited {status['returncode']}"
+    try:
+        summary = json.loads((directory / "summary.json").read_text())
+    except (OSError, ValueError):
+        return f"snapshot {directory.name}: no summary"
+    entries = summary.get("robots", {})
+    for robot in robots:
+        entry = entries.get(robot)
+        if entry is None:
+            return f"snapshot {directory.name}: {robot} missing"
+        if entry.get("error") or not entry.get("components"):
+            reason = entry.get("error") or "no component"
+            return f"snapshot {directory.name}: {robot} {reason}"
+    return None
+
+
+def final_snapshot_name(run: Path, end: dict) -> str | None:
+    """The final snapshot's name: as recorded in ``end.json``, else the
+    highest-numbered snapshot directory."""
+    if end.get("final_snapshot"):
+        return end["final_snapshot"]
+    names = sorted(p.name for p in (run / "snapshots").glob("[0-9]*"))
+    return names[-1] if names else None
+
+
 def analyze(run: Path) -> dict:
     """Every metric of one saved run; writes ``metrics.json`` and returns it
     with the final floor columns (``_final_columns``) for paired analysis."""
@@ -343,9 +378,25 @@ def analyze(run: Path) -> dict:
     handoff_counts = metrics.handoffs(mgg_lines)
     coverage = coverage_series(run, start)
     final_columns = coverage[-1]["columns"] if coverage else set()
+    final_name = final_snapshot_name(run, end)
+    expected = start.get("robots") or []
+    final_error = (
+        "no final snapshot"
+        if final_name is None
+        else validate_snapshot(run / "snapshots" / final_name, expected)
+    )
+    if final_error is None and (not coverage or coverage[-1]["snapshot"] != final_name):
+        final_error = f"snapshot {final_name}: no coverage"
+    outcome_path = run / "outcome.json"
+    outcome = json.loads(outcome_path.read_text()) if outcome_path.exists() else {}
     result = {
         "run": run.name,
         "mission": start.get("mission"),
+        "complete": final_error is None and outcome.get("completed", True),
+        "coverage_stale": final_error is not None,
+        "final_snapshot": final_name,
+        "final_snapshot_error": final_error,
+        "final_coverage_snapshot": coverage[-1]["snapshot"] if coverage else None,
         "parameters": start.get("parameters", {}),
         "sim_duration_s": end["sim_s"] - start["sim_s"],
         "wall_duration_s": end["wall_s"] - start["wall_s"],
@@ -392,8 +443,13 @@ def paired_fractions(results: list[dict]) -> dict:
 
 
 def summary_line(result: dict) -> str:
+    stale = (
+        f" (STALE: {result['final_snapshot_error']})"
+        if result.get("coverage_stale")
+        else ""
+    )
     return (
-        f"{result['run']}: area {result['final_area_m2']} m², re-driven "
+        f"{result['run']}: area {result['final_area_m2']} m²{stale}, re-driven "
         f"{result['redriven_m']} m of {result['distance_m']} m, stuck "
         f"{result['stuck_robot_minutes']} robot-min, tilt trips "
         f"{result['tilt_trip_count']}, handoffs {result['handoff_count']}, "
@@ -890,7 +946,15 @@ class Trial:
         self.wait_for_snapshot()
         self.settle_products()
         duration = self.args.minutes * 60.0
-        self.snapshot(f"{int(duration):04d}", keep_grids=True)
+        final = f"{int(duration):04d}"
+        self.snapshot(final, keep_grids=True)
+        # Required: without it the trial is incomplete and its coverage stale.
+        error = validate_snapshot(self.run / "snapshots" / final, self.robots)
+        end = json.loads((self.run / "end.json").read_text())
+        end.update(final_snapshot=final, final_snapshot_error=error)
+        (self.run / "end.json").write_text(json.dumps(end, indent=2))
+        if error:
+            print(f"{self.label}: trial incomplete: {error}", file=sys.stderr)
         # A stale archival product is reported in maps.json, not fatal.
         self.phase("request_archive", self.request_archive)
 
@@ -1006,8 +1070,8 @@ def main(argv=None) -> int:
     args = parser().parse_args(argv)
     if args.command == "run":
         validate_timings(args)
-        Trial(args).execute()
-        return 0
+        result = Trial(args).execute()
+        return 0 if result.get("complete") else 1
     results = [analyze(run) for run in args.runs]
     for result in results:
         print(summary_line(result))

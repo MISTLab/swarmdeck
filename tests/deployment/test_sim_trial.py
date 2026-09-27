@@ -319,6 +319,7 @@ def _write_run(run, *, floor_x):
         "wall_s": 1000.0,
         "mission": "m",
         "world_from_navigation": {"robot_0": [0.0, 0.0, 0.0, 0.0]},
+        "robots": ["robot_0"],
     }
     (run / "start.json").write_text(json.dumps(start))
     (run / "end.json").write_text(json.dumps({"sim_s": 160.0, "wall_s": 1060.0}))
@@ -711,3 +712,46 @@ def test_a_failed_tar_is_reported_without_raising_past_the_phase(tmp_path, monke
     report = json.loads((trial.run / "maps.json").read_text())
     assert report["ok"] is False
     assert [a["returncode"] for a in report["attempts"]] == [2, 2]
+
+
+def test_a_final_snapshot_must_hold_every_expected_robot(tmp_path):
+    directory = tmp_path / "0180"
+    directory.mkdir()
+    assert "no summary" in sim_trial.validate_snapshot(directory, ["robot_0"])
+    summary = {
+        "robots": {
+            "robot_0": {"components": {"component:a": {"file": "c.npy"}}},
+            "robot_1": {"error": "no coherent product"},
+        }
+    }
+    (directory / "summary.json").write_text(json.dumps(summary))
+    assert sim_trial.validate_snapshot(directory, ["robot_0"]) is None
+    assert "robot_1" in sim_trial.validate_snapshot(directory, ["robot_0", "robot_1"])
+    assert "robot_2" in sim_trial.validate_snapshot(directory, ["robot_0", "robot_2"])
+    (directory / "status.json").write_text(json.dumps({"returncode": 125}))
+    assert "125" in sim_trial.validate_snapshot(directory, ["robot_0"])
+    (directory / "status.json").write_text(json.dumps({"error": "timed out"}))
+    assert "timed out" in sim_trial.validate_snapshot(directory, ["robot_0"])
+
+
+def test_a_failed_final_snapshot_marks_the_coverage_stale(tmp_path):
+    run = tmp_path / "a"
+    run.mkdir()
+    _write_run(run, floor_x=0.0)
+    complete = sim_trial.analyze(run)
+    assert complete["complete"] is True and complete["coverage_stale"] is False
+    # The final capture failed: its helper wrote no summary.
+    (run / "snapshots" / "0060" / "summary.json").unlink()
+    (run / "snapshots" / "0060" / "status.json").write_text(
+        json.dumps({"returncode": 1})
+    )
+    result = sim_trial.analyze(run)
+    saved = json.loads((run / "metrics.json").read_text())
+    assert saved["complete"] is False
+    assert saved["coverage_stale"] is True
+    assert saved["final_snapshot"] == "0060"
+    assert "0060" in saved["final_snapshot_error"]
+    # The last coverage there is, from minute 0, is named as such.
+    assert saved["final_coverage_snapshot"] == "0000"
+    assert saved["final_area_m2"] == 0.04
+    assert "STALE" in sim_trial.summary_line(result)

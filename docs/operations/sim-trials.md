@@ -132,6 +132,13 @@ Only the robot's current component is placed. Robots whose component cannot be
 placed are listed in `unplaced_robots`. Odometry drift after the start is not
 corrected, so with `--odometry drift` the columns spread over time.
 
+The final snapshot is required. When its helper failed, or it lacks an
+expected robot's product, `end.json` names the error, `metrics.json` has
+`complete: false`, `coverage_stale: true`, `final_snapshot_error` and the
+snapshot the last coverage really comes from (`final_coverage_snapshot`), the
+summary line says `STALE`, and `run` exits with status 1. `analyze`
+re-checks the same on saved runs.
+
 `analyze` with several run directories also writes `paired-coverage.json` next
 to them. It holds each run's coverage as a fraction of the union of all their
 final coverage, the denominator the run-8 tour comparison used.
