@@ -55,6 +55,10 @@ struct PersistentMolaRuntimeTestAccess
     return runtime.planner_rebuilds_.empty() && !context.rebuild &&
            runtime.resident_points_ == context.planner->residentUnits() + context.point_count;
   }
+  static auto retryAfter(const PersistentMolaRuntime& runtime, const std::string& map_id)
+  { return runtime.contexts_.at(map_id).planner_rebuild_retry_after; }
+  static void expireBackoff(PersistentMolaRuntime& runtime, const std::string& map_id)
+  { runtime.contexts_.at(map_id).planner_rebuild_retry_after -= std::chrono::seconds(61); }
   static std::size_t reserved(const PersistentMolaRuntime& runtime)
   { return runtime.resident_points_; }
   static std::size_t cancelAndReap(PersistentMolaRuntime& runtime)
@@ -800,6 +804,33 @@ int main()
     require(!failure_apply(3).planner_rebuild_pending &&
                 plannerMetadata(root / "failure3.sdpg").at("ray_steps") > 0,
             "next apply failed to rebuild synchronously after background failure");
+
+    const auto retry_after = swarmdeck_mapping::PersistentMolaRuntimeTestAccess::retryAfter(
+        failure_runtime, "peer/failure");
+    require(retry_after > std::chrono::steady_clock::now() &&
+                retry_after <= std::chrono::steady_clock::now() + std::chrono::seconds(60),
+            "budget failure did not set a bounded persistent backoff");
+    for (int revision : {4, 5, 6})
+    {
+      if (revision == 6)
+        swarmdeck_mapping::PersistentMolaRuntimeTestAccess::expireBackoff(failure_runtime, "peer/failure");
+      const auto name = "backoff" + std::to_string(revision);
+      const auto hash = writeSnapshot(root / (name + ".json"), chunk1, revision,
+                                      0.3 * revision, 'b');
+      swarmdeck_mapping::ApplyRequest request{
+          name, "peer/failure", swarmdeck_mapping::ApplyMode::Auto,
+          root / (name + ".json"), hash, root / "chunks", {}, {}, root / (name + ".sdpg")};
+      request.planner_only = true;
+      const auto report = failure_runtime.apply(request);
+      if (revision == 6)
+        require(report.planner_rebuild_pending, "expired backoff never resumed asynchronous carving");
+      else
+        require(!report.planner_rebuild_pending &&
+                    plannerMetadata(root / (name + ".sdpg")).at("ray_steps") > 0 &&
+                    swarmdeck_mapping::PersistentMolaRuntimeTestAccess::retryAfter(
+                        failure_runtime, "peer/failure") == retry_after,
+                "budget failures repeatedly relaunched a doomed asynchronous carve");
+    }
 
     // New captures keep appearing both in the launch product and after a
     // ready/running rebuild. They must be appended exactly once to either base.

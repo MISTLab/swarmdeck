@@ -5,6 +5,7 @@
 #include <swarmdeck_mapping/snapshot_io.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <filesystem>
 #include <future>
@@ -150,6 +151,7 @@ class PersistentMolaRuntime
     std::shared_ptr<PlannerRebuild> rebuild;
     bool planner_only{};
     bool force_planner_rebuild{};
+    std::chrono::steady_clock::time_point planner_rebuild_retry_after{};
   };
   RuntimeLimits limits_;
   // Applies hold this through publication to preserve update order. Release

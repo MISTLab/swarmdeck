@@ -348,6 +348,7 @@ try
   std::shared_ptr<PlannerRebuild> previous_rebuild, planner_rebuild;
   std::optional<NativeGeometrySnapshot> prior;
   bool force_planner_rebuild = false;
+  std::chrono::steady_clock::time_point planner_rebuild_retry_after{};
   std::size_t old_points = 0;
   std::size_t old_units = 0;
   std::size_t resident_points = 0;
@@ -367,6 +368,7 @@ try
       previous_planner = found->second.planner;
       previous_rebuild = found->second.rebuild;
       force_planner_rebuild = found->second.force_planner_rebuild;
+      planner_rebuild_retry_after = found->second.planner_rebuild_retry_after;
       old_units = found->second.resident_units;
       old_points = found->second.point_count;
       prior = provider->currentSnapshot();
@@ -475,6 +477,9 @@ try
               std::cerr << "planner background rebuild failed; next apply rebuilds synchronously: "
                         << error.what() << std::endl;
               force_planner_rebuild = true;
+              if (dynamic_cast<const std::length_error*>(&error))
+                planner_rebuild_retry_after = std::chrono::steady_clock::now() +
+                                              std::chrono::seconds(60);
             }
             // A completed task owns no private accumulator beyond base. Drop
             // its reservation and failed future even if this publication fails.
@@ -484,6 +489,7 @@ try
               const auto reservation = planner_rebuild->reserved_units;
               context.rebuild.reset();
               context.force_planner_rebuild = force_planner_rebuild;
+              context.planner_rebuild_retry_after = planner_rebuild_retry_after;
               resident_points_ -= reservation;
               resident_points -= reservation;
               planner_rebuild->reserved_units = 0;
@@ -507,8 +513,15 @@ try
               if (frame.external_id.rfind(request.local_robot_id + "/", 0) == 0 &&
                   (!latest_local || frame.observed_at_ns > latest_local->observed_at_ns))
                 latest_local = &frame;
-          const bool needs_rebuild = reuse && !base->carvedNear(
+          bool needs_rebuild = reuse && !base->carvedNear(
               poseUpdates(parsed), latest_local ? &latest_local->T_component_submap : nullptr);
+          if (needs_rebuild && std::chrono::steady_clock::now() < planner_rebuild_retry_after)
+          {
+            // Budget failures back off for this context, across successful
+            // synchronous publications. Unchanged carves still reuse normally.
+            reuse = false;
+            needs_rebuild = false;
+          }
           planner_state = reuse
               ? std::make_shared<NativePlannerAccumulator>(*base)
               : std::make_shared<NativePlannerAccumulator>(plannerGridLimits());
@@ -672,6 +685,7 @@ try
       context.planner = planner_state;
       context.rebuild = planner_rebuild;
       context.force_planner_rebuild = force_planner_rebuild;
+      context.planner_rebuild_retry_after = planner_rebuild_retry_after;
       context.resident_units = units;
     }
     resident_points_ = resident_points_ - old_units + units;

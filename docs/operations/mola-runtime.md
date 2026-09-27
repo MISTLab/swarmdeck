@@ -494,3 +494,10 @@ Start log capture before the sampler; existing lines are skipped, rotation is
 handled. Missing robot samples are listed explicitly in the final summary.
 Run-9 live four-robot validation remains the controller/MGG lane's gate; replay
 benchmarks alone do not establish the ≤2 s / ≤5 s fleet target.
+
+Background rebuild reservations estimate 125% of the current planner accumulator,
+clipped to available capacity after the publishing candidate; they do not reserve
+all spare memory. A budget underestimate keeps synchronous recovery pending even
+for a parked source. After a background budget failure, that context stays on
+synchronous correction rebuilding for 60 monotonic seconds (unchanged carves may
+still reuse). Successful publication does not clear or extend that back-off.
