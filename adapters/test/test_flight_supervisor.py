@@ -648,3 +648,43 @@ def test_stop_during_takeoff_hovers_without_disarming():
     assert CancelRoute() in actions and StopExploration() in actions
     assert holds(actions) == [Hold(*pose)]
     assert Arm(False) not in actions
+
+
+def test_the_collision_alert_clears_after_a_quiet_spell():
+    """Task 15 Step 9: the alert stayed up for the rest of the flight."""
+    from adapters.flight_supervisor import COLLISION_CLEAR_S
+
+    sup = supervisor()
+    t = fly(sup)
+    sup.tick(inputs(t, pose=(0, 0, 1.3, 0), armed=True, colliding=True))
+    assert "collision" in [a.code for a in sup.alerts()]
+    t += COLLISION_CLEAR_S - 0.5
+    sup.tick(inputs(t, pose=(0, 0, 1.3, 0), armed=True))
+    assert "collision" in [a.code for a in sup.alerts()]
+    # A new contact restarts the quiet spell.
+    sup.tick(inputs(t, pose=(0, 0, 1.3, 0), armed=True, colliding=True))
+    t += COLLISION_CLEAR_S - 0.5
+    sup.tick(inputs(t, pose=(0, 0, 1.3, 0), armed=True))
+    assert "collision" in [a.code for a in sup.alerts()]
+    t += 1.0
+    sup.tick(inputs(t, pose=(0, 0, 1.3, 0), armed=True))
+    assert "collision" not in [a.code for a in sup.alerts()]
+
+
+def test_touchdown_clears_the_collision_alert():
+    sup = supervisor()
+    t = fly(sup)
+    sup.tick(inputs(t, pose=(0, 0, GROUND + 1.2, 0), armed=True, colliding=True))
+    sup.land(inputs(t, pose=(0, 0, GROUND + 1.2, 0)), SAFE)
+    z = GROUND + 1.2
+    for _ in range(200):
+        t += 0.2
+        actions = sup.tick(inputs(t, pose=(0, 0, z, 0), armed=True, colliding=True))
+        z = max(GROUND, holds(actions)[0].z)
+        if sup.state == LANDED:
+            break
+    assert sup.state == LANDED
+    assert "collision" not in [a.code for a in sup.alerts()]
+    # Resting on the pad is contact, not a collision.
+    sup.tick(inputs(t + 1.0, colliding=True))
+    assert "collision" not in [a.code for a in sup.alerts()]

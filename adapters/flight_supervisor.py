@@ -46,6 +46,8 @@ LANDING_STALL_S = 20.0
 LANDING_PROGRESS_M = 0.1
 LANDING_SITE_TOLERANCE_M = 0.2
 RETURN_ATTEMPTS = 3
+# The collision alert clears after this long with no contact, and at touchdown.
+COLLISION_CLEAR_S = 10.0
 
 
 @dataclass(frozen=True)
@@ -137,6 +139,7 @@ class FlightSupervisor:
         self._relaunch_due = False
         self._return_attempts = 0
         self._verdict = None
+        self._collision_at: float | None = None
 
     # ------------------------------------------------------------- queries
 
@@ -322,7 +325,14 @@ class FlightSupervisor:
             _reason, actions = self.takeoff(inputs, space_above_clear)
             return actions
         if inputs.colliding and state in (FLYING, RETURNING):
+            self._collision_at = now
             self._alert("collision", "critical", "Collision while flying")
+        elif (
+            self._collision_at is not None
+            and now - self._collision_at >= COLLISION_CLEAR_S
+        ):
+            self._collision_at = None
+            self._clear("collision")
         if inputs.setpoints_lost:
             self._alert("setpoints_lost", "warn", "Trajectory setpoints lost; hovering")
         else:
@@ -503,7 +513,9 @@ class FlightSupervisor:
         self._machine.go(LANDED, inputs.now)
         self._landing_site = None
         self.operator_task = None
+        self._collision_at = None
         for code in (
+            "collision",
             "emergency_landing",
             "low_battery_return",
             "battery_margin",
