@@ -767,3 +767,35 @@ docker run --rm --network none -e ROS_DOMAIN_ID=173 \
 Completion and repeated-stall outcomes are tested with native PCI and controlled
 planner responses; a full Bistro coverage run is not part of that short
 regression. Live Bistro results are in the [acceptance log](acceptance-log.md).
+
+### Recoverable terrain trips: fleet no-go zones
+
+A recoverable tilt-limit, rising-tilt/no-progress or tilted-controller-recovery
+failure records the trip position before MGG is asked to replan. Terminal tilts
+still stop exploration; generic no-progress failures do not label terrain.
+The adapter retains each centre for **10 minutes**, publishes it to every
+participating adapter on `/swarmdeck/terrain_exclusions`, and projects it into
+each robot's own planning frame. Surveyed deployment transforms bridge unmerged
+components; without a survey, only robots in the same verified map component can
+share a centre. Missing transforms are skipped with a warning, never guessed.
+Altitude is retained so a trip on one floor does not exclude another floor.
+
+MGG integration contract (requires the matching MGG no-go consumer):
+
+- `/<robot>/mgg/no_go_zones`: `geometry_msgs/PoseArray`, reliable transient-local
+  depth 1. Header frame is the robot's configured planning frame. Position is the
+  disc centre; orientation is ignored.
+- A message **replaces** the entire current set. Empty arrays remove expired
+  zones. SwarmDeck republishes on a set/transform change or expiry, even when
+  exploration is stopped; MGG must not give these latched zones a short peer TTL.
+- `no_go_radius_m` is an MGG parameter, default **1.5 m**. The consumer must block
+  traversal through these discs, as it does peer bodies, not merely discount
+  frontier gain or reject endpoints. The older `coordination_exclusions` input
+  only affects selection and is deliberately not used for terrain hazards.
+
+TTL transport uses host wall time (bounded to 600 s on receipt); keep adapter
+host clocks synchronized. The receiver uses monotonic time after receipt. A
+missing authority at receipt skips that report and logs it; a retained report
+is available to a new subscriber, but a disconnected or unsurveyed robot cannot
+be promised terrain protection. This is planning memory, not a replacement for
+the live tilt guard or controller collision checking.

@@ -959,3 +959,19 @@ def test_sim_bad_threshold_error_explains_zero_scope(sim_module, key):
     message = str(error.value)
     assert "0 disables this threshold" in message
     assert "tilt_limit_deg=0 disables the whole guard" in message
+
+
+@pytest.mark.parametrize("tilt, expected", [(27, 1), (31, 0)])
+def test_mgg_records_only_recoverable_tilt_as_terrain_no_go(
+    sim_module, clock, tilt, expected
+):
+    from unittest.mock import Mock
+
+    bridge, explorer, _, _ = _exploring(sim_module)
+    zones = Mock()
+    explorer.terrain_exclusions = zones
+    _sim_ticks(bridge, clock, [{"roll_deg": tilt}])
+    explorer.tick()
+    assert zones.record_trip.call_count == expected
+    explorer.tick()
+    assert zones.record_trip.call_count == expected  # once per failed controller goal

@@ -29,6 +29,9 @@ def test_exploration_uses_configured_stable_planning_frame(monkeypatch):
     monkeypatch.setitem(sys.modules, "nav_msgs.msg", NS(Path=object))
     monkeypatch.setitem(sys.modules, "std_msgs.msg", NS(String=object))
     monkeypatch.setitem(
+        sys.modules, "geometry_msgs.msg", NS(Pose=object, PoseArray=object)
+    )
+    monkeypatch.setitem(
         sys.modules,
         "rclpy.qos",
         NS(
@@ -37,6 +40,7 @@ def test_exploration_uses_configured_stable_planning_frame(monkeypatch):
         ),
     )
     node = Mock()
+    node._swarmdeck_shared_subscriptions = {}
     node.create_client.return_value = Mock()
     bridge = NS(id="r0", navigation_frame="r0/navigation_frame", node=node)
 
@@ -124,6 +128,7 @@ def rig():
     explorer.planar_tolerance_m = 0.05
     explorer.max_inclination_rad = math.radians(30.0)
     explorer.coordinator = None
+    explorer.terrain_exclusions = Mock()
     explorer.request_type = lambda: None
     explorer.start_client = Mock()
     explorer.replan_client = Mock()

@@ -345,6 +345,9 @@ class MggExploration:
         self.controller_replan_backoff_s = self._bounded_float(
             config.get("controller_replan_backoff_s", 0.25), 0.0, 10.0, 0.25
         )
+        from adapters.terrain_exclusions import TerrainExclusions
+
+        self.terrain_exclusions = TerrainExclusions(bridge, config)
         self.coordinator = None
         if config.get("peer_coordination", False):
             from adapters.peer_coordination import PeerCoordinator
@@ -612,6 +615,7 @@ class MggExploration:
         # A planner restart can orphan a DDS request forever. Retire expired
         # futures even after Stop, so a later operator start can recover.
         now = time.monotonic()
+        self.terrain_exclusions.tick()
         self._completed_goal_superseded()
         self._check_controller_result(now)
         self._drive_controller_replan(now)
@@ -777,6 +781,8 @@ class MggExploration:
             # reason in robot telemetry while stopping the planner session.
             self._stop_without_motion(status="blocked")
             return
+        if isinstance(failure_reason, str) and "tilt" in failure_reason.lower():
+            self.terrain_exclusions.record_trip()
         self.executing_plan = None
         self.executing_goal_generation = None
         if self.coordinator is not None:
