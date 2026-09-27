@@ -23,6 +23,14 @@ MGG participant must be rebuilt together (the `TourBid` message changed), and
 the drone adapter needs the new `mgg_msgs` services at start: an older pin
 stops it.
 
+**Also requires the `drone-hooks` commit that adds `PlannerConfigState`**
+(the published planner configuration of the Task 19 fix round 2 contract,
+`.superpowers/sdd/2026-09-25-drone-scout/planner-config-state-contract.md`;
+being written on `drone-hooks` after `4c0d487`). The drone adapter imports
+`mgg_msgs/msg/PlannerConfigState` at start and reconciles against it; with a
+pin without it the adapter does not start, and with an MGG that never
+publishes it "Explore here" and leaving the fleet never count as applied.
+
 ## Building
 
     docker build -f deploy/docker/Dockerfile.drone -t swarmdeck-drone:local .
@@ -702,23 +710,32 @@ The drone adapter (`adapters/adapter_sim/drone_bridge.py`) and the MGG launch
 | `set_exploration_region` | `mgg_msgs/PlannerSetExplorationRegion` | "Explore here": the box around the point; cleared when the task ends |
 | `set_exploration_target` | `mgg_msgs/PlannerSetExplorationTarget` | "Explore here": the point; cleared with the region. The robot's one target, shared with explore-to-goal (`adapters/exploration_target.py`): the latest feature to set it owns it, and an ending feature clears it only while it still owns it |
 
-The three services are states, each reconciled by `adapters/latest_request.py`:
-- **One call at a time**, carrying the latest wanted value. A call unanswered
-  after 5 s is logged and still waited for (it may yet be applied); it is
-  given up after 30 s, or after 20 s once the planner it went to is gone.
-- **Confirmation** is a `success` reply from the planner the call went to.
-  An unanswered or failed call leaves the planner's value unknown, so the
-  wanted value is sent again even if it was confirmed before. A refusal or
-  an error is retried with a backoff doubling from 0.5 s to 8 s, each
-  distinct reason logged once.
-- **Restarts.** The planner is identified by the endpoint of its
-  `/<robot>/mgg/tour` publisher. A new one holds MGG's start values (in the
-  fleet, no region, no target) and is sent anything else wanted; a reply
-  from the old one confirms nothing. The first planner seen is told the
-  wanted value regardless, since an earlier adapter may have left anything.
-- **No periodic resend.** MGG's handlers are not all idempotent: a repeated
-  target resets the path scoring's turn-back hysteresis, and a repeated leave
-  announces the exit again. Only the region handler is (a tour re-solve).
+**MGG → adapter:** `planner_config_state` (`mgg_msgs/PlannerConfigState`,
+reliable, transient local, depth 1): the configuration MGG is using, its
+`incarnation` (random per planner process) and `generation` (+1 per applied
+change); published at startup and after every applied change. The adapter
+subscribes to it once per robot (`adapters/planner_config.py`,
+`planner_config_for`).
+
+The three settings are reconciled level-triggered against
+`planner_config_state` (`adapters/planner_config.py`, `Reconciler`):
+- **The published state is the truth.** A setting is confirmed when the
+  latest state of the running planner holds the wanted value; a service
+  reply is only advisory. Before MGG has published anything nothing is
+  confirmed, and nothing is sent.
+- **Calls only while the state differs**, one at a time. After the reply, or
+  5 s without one, the state gets 1 s to show the change before the next
+  call; repeated mismatches back off, doubling from 0.5 s to 8 s, each
+  distinct problem logged once. A call that runs late shows in the state and
+  is simply corrected, so a call left behind at a timeout does no harm.
+- **Restarts.** A new `incarnation` is a fresh planner at its initial
+  configuration (in the fleet, no region, no target); it is brought to the
+  wanted values like any mismatch. Nothing else counts as a restart. Within
+  an incarnation an older `generation` is ignored; a replaced incarnation's
+  late messages are ignored. Stamps are not compared (a simulation reset
+  restarts the clock with the planner).
+- **No fleet.** With `fleet_enabled` false, leaving the fleet does not apply
+  and counts as held; nothing is sent.
 
 **The home anchor's startup race.** MGG lifts a drone's home to take-off
 height only if the latest `flight_state` it holds when its first odometry
@@ -732,26 +749,33 @@ side (wait for the first `flight_state`, or a bounded time after the first
 odometry, before seeding).
 
 **"Explore here".** `explore_region` with the clicked point (converted into
-the drone's frame by the objective planner): refused unless the drone is
-flying (not while it takes off, lands or returns). The drone leaves the fleet
-at once; MGG gets the box (`explore_half_extent_m` 5 horizontally,
-`explore_below_m` 10 below, `explore_above_m` 2 above) and the point as its
-target. The task then advances only as MGG confirms it:
-- **Start.** Exploration runs (scouting already running is kept) once MGG
-  holds both the region and the target. Not confirmed within 5 s, or
-  exploration not running 5 s after that (a refused start is retried with a
-  backoff of 0.5 s doubling to 4 s), the task is refused with an
-  `explore_region` alert saying why, and rolled back: region and target
-  cleared, and the fleet rejoined if the task left it.
-- **Explored.** When MGG reports the region explored (`complete` /
-  `locally_exhausted`, after both its empty path and its status), the region
-  is cleared, and the drone rejoins and scouts only once MGG confirms the
-  clear (10 s at most; then it hovers out of the fleet, with an alert). An
-  end MGG reported before it held the region is about the old bounds: it is
-  ignored and exploration runs again. `resume_scouting` ends the task early
-  the same way.
+the drone's frame by the objective planner; its x and y must be given and
+finite): refused unless the drone is flying (not while it takes off, lands
+or returns). The drone leaves the fleet at once; MGG gets the box
+(`explore_half_extent_m` 5 horizontally, `explore_below_m` 10 below,
+`explore_above_m` 2 above) and the point as its target. The task then
+advances only as MGG's published configuration shows it applied:
+- **Start.** Once `planner_config_state` shows the region and the target, a
+  fresh exploration session starts: scouting still running is stopped first
+  (its start is retried, 0.5 s doubling to 4 s, while that stop is
+  unanswered), so nothing planned under the old bounds can end the task.
+  Not shown within 5 s, or the session not running 5 s after that: the task
+  is refused with an `explore_region` alert saying why, and rolled back.
+- **Explored.** Only the end of the region's own session counts (by
+  session, not by time), after both MGG's empty path and its status. When it
+  reports the region explored (`complete` / `locally_exhausted`), the drone
+  stops exploring and hovers, and the region and target are cleared.
+  `resume_scouting` ends the task early the same way.
+- **Back to the fleet only when cleared.** The fleet and scouting come back
+  only once MGG's state shows the region and target cleared: after an
+  explored region or `resume_scouting`, the drone rejoins and scouts; after
+  a rollback, it rejoins only if the task took it out of the fleet, and
+  scouts only if it scouted before. Not shown within 10 s: the drone holds
+  where it is, out of the fleet and not exploring, with an alert.
 - **Other ends, at once.** A stop, a landing or a return ends it and clears
   the region without waiting for MGG; a low-battery return says so in its
   alert. An operator command that takes the drone off (a goal, a cancel, a
-  drive, Explore off) ends it without scouting, and so does MGG refusing:
-  the drone hovers out of the fleet until it explores again.
+  drive, Explore off) ends it without scouting; the session retires the
+  task and stops exploration in one hold of the goal lock, so no flight tick
+  in between can rejoin the fleet. MGG refusing ends it without scouting
+  too: the drone hovers out of the fleet until it explores again.
