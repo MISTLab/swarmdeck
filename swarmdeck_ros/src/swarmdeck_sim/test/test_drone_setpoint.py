@@ -89,3 +89,41 @@ def test_back_to_the_adapter_hands_over_at_once():
 def test_unknown_source_is_refused():
     with pytest.raises(ValueError):
         SetpointRelay().set_source("px4", 0.0)
+
+
+def test_a_restarted_ego_is_followed_although_its_trajectory_ids_start_again():
+    """Task 15 F5: EGO numbers its trajectories from the start again after a
+    restart. The relay, which outlived it, must not keep waiting for an id
+    above the old process's last one."""
+    relay = SetpointRelay()
+    relay.adapter_setpoint(Setpoint(0.0, 0.0, 1.2, 0.0), 0.0)
+    relay.ego_command(command(30.0, trajectory_id=40), 0.0)
+    relay.set_source(SOURCE_EGO, 0.1)
+    relay.ego_command(command(30.0, trajectory_id=40), 0.2)
+    assert relay.output(0.2)[1] == STATUS_WAITING
+    # EGO restarts and plans the goal again.
+    relay.ego_command(command(0.5, trajectory_id=1), 3.0)
+    assert relay.output(3.0) == (Setpoint(0.5, 0.0, 1.2, 0.1), STATUS_EGO)
+    relay.ego_command(command(0.6, trajectory_id=2), 3.1)
+    assert relay.output(3.1) == (Setpoint(0.6, 0.0, 1.2, 0.1), STATUS_EGO)
+
+
+def test_a_restart_while_flying_is_followed():
+    relay = SetpointRelay()
+    relay.set_source(SOURCE_EGO, 0.0)
+    relay.ego_command(command(2.0, trajectory_id=40), 0.0)
+    relay.ego_command(command(0.7, trajectory_id=1), 2.0)
+    assert relay.output(2.0) == (Setpoint(0.7, 0.0, 1.2, 0.1), STATUS_EGO)
+
+
+def test_a_restart_before_the_switch_keeps_the_gate_on_the_new_numbering():
+    """The restarted EGO's repeated trajectory end still counts as old."""
+    relay = SetpointRelay()
+    relay.adapter_setpoint(Setpoint(0.0, 0.0, 1.2, 0.0), 0.0)
+    relay.ego_command(command(30.0, trajectory_id=40), 0.0)
+    relay.ego_command(command(9.0, trajectory_id=2), 1.0)  # restarted, then idle
+    relay.set_source(SOURCE_EGO, 1.1)
+    relay.ego_command(command(9.0, trajectory_id=2), 1.2)
+    assert relay.output(1.2) == (Setpoint(0.0, 0.0, 1.2, 0.0), STATUS_WAITING)
+    relay.ego_command(command(0.5, trajectory_id=3), 1.3)
+    assert relay.output(1.3) == (Setpoint(0.5, 0.0, 1.2, 0.1), STATUS_EGO)

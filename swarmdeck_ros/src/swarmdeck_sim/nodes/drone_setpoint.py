@@ -9,9 +9,12 @@ PositionCommand at about 100 Hz. The relay forwards one of them:
   simulated position controller (proportional on position) does not trail at
   speed. Switching to ego waits for a trajectory newer than any seen before
   the switch, because traj_server keeps repeating its last trajectory's end,
-  which can be anywhere the drone flew before. If commands stop for
-  `timeout_s`, the drone holds the last commanded position (hover) and the
-  status says `lost`.
+  which can be anywhere the drone flew before. A restarted EGO numbers its
+  trajectories from the start again: an id below the newest seen marks the
+  restart, and the gate follows the new numbering, so the restarted EGO's
+  trajectories are flown while a repeated end from before the switch still
+  is not. If commands stop for `timeout_s`, the drone holds the last
+  commanded position (hover) and the status says `lost`.
 
 Non-finite values are never forwarded. No ROS in this module.
 """
@@ -87,6 +90,11 @@ class SetpointRelay:
     def ego_command(self, command: EgoCommand, now: float) -> None:
         if not command.finite():
             return
+        if command.trajectory_id < self._newest_trajectory:
+            # EGO restarted (its ids only grow within one process): this
+            # trajectory was planned after the restart, so it is new.
+            self._newest_trajectory = command.trajectory_id
+            self._gate = min(self._gate, command.trajectory_id - 1)
         self._newest_trajectory = max(self._newest_trajectory, command.trajectory_id)
         if self._source != SOURCE_EGO or command.trajectory_id <= self._gate:
             return
