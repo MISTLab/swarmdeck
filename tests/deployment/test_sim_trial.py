@@ -934,3 +934,100 @@ def test_a_minute_with_a_recording_gap_is_not_a_stuck_minute():
     # Too few samples, even evenly spread (one every 5 s), are not enough.
     sparse = [row for row in parked(0, 60) if row[0] % 5 == 0]
     assert metrics.stuck_robot_minutes(sparse, 0.0, 60.0) == {"a": 0}
+
+
+def helper_trial(tmp_path, run_error):
+    """A trial whose ``docker run`` raises ``run_error``; records calls."""
+    trial = sim_trial.Trial(run_args(tmp_path))
+    trial.run.mkdir(parents=True)
+    trial.mission = "m"
+    calls = []
+
+    def docker(*arguments, **kwargs):
+        calls.append((arguments, kwargs))
+        if arguments[0] == "run":
+            raise run_error
+        return SimpleNamespace(returncode=0)
+
+    trial.docker = docker
+    return trial, calls
+
+
+def run_name(arguments):
+    return arguments[arguments.index("--name") + 1]
+
+
+@pytest.mark.parametrize(
+    "role, action",
+    [
+        ("products", lambda trial: trial.product_state()),
+        ("tar", lambda trial: trial.save_maps()),
+    ],
+)
+@pytest.mark.parametrize(
+    "run_error",
+    [
+        sim_trial.subprocess.TimeoutExpired(["docker", "run"], 60),
+        OSError("docker CLI crashed"),
+    ],
+)
+def test_a_failed_helper_container_is_force_removed(tmp_path, role, action, run_error):
+    trial, calls = helper_trial(tmp_path, run_error)
+    with pytest.raises(type(run_error)):
+        action(trial)
+    (run, run_kwargs), (remove, remove_kwargs) = calls
+    name = run_name(run)
+    assert f"-{role}-" in name
+    assert "--rm" in run and run_kwargs["timeout"] > 0
+    assert remove == ("rm", "-f", name)
+    assert 0 < remove_kwargs["timeout"] <= 30
+    assert remove_kwargs.get("check") is False
+
+
+def test_a_failing_cleanup_never_hides_the_helper_error(tmp_path):
+    trial = sim_trial.Trial(run_args(tmp_path))
+    trial.run.mkdir(parents=True)
+    trial.mission = "m"
+    removals = []
+
+    def docker(*arguments, **kwargs):
+        if arguments[0] == "rm":
+            removals.append(arguments)
+            raise sim_trial.subprocess.TimeoutExpired(["docker", "rm"], 30)
+        raise sim_trial.subprocess.TimeoutExpired(["docker", "run"], 60)
+
+    trial.docker = docker
+    with pytest.raises(sim_trial.subprocess.TimeoutExpired) as error:
+        trial.product_state()
+    assert error.value.cmd == ["docker", "run"]
+    assert len(removals) == 1
+
+
+def test_helper_names_are_unique_per_call(tmp_path):
+    trial = sim_trial.Trial(run_args(tmp_path))
+    trial.run.mkdir(parents=True)
+    trial.mission = "m"
+    names = []
+
+    def docker(*arguments, **kwargs):
+        names.append(run_name(arguments))
+        return "{}"
+
+    trial.docker = docker
+    trial.product_state()
+    trial.product_state()
+    assert len(set(names)) == 2
+
+
+def test_a_timed_out_snapshot_helper_is_removed_and_recorded(tmp_path):
+    trial, calls = helper_trial(
+        tmp_path, sim_trial.subprocess.TimeoutExpired(["docker", "run"], 120)
+    )
+    trial.clock = lambda: {"sim_s": 5.0}
+    trial.fleet = lambda: []
+    trial.snapshot("0060")
+    (run, _), (remove, remove_kwargs) = calls
+    assert "-snapshot-" in run_name(run)
+    assert remove == ("rm", "-f", run_name(run))
+    status = json.loads((trial.run / "snapshots/0060/status.json").read_text())
+    assert status["error"] == "timed out after 120 s"

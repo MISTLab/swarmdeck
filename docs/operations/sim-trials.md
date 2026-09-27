@@ -84,6 +84,12 @@ built (`--build` lets `sim-up` build them).
 8. **Tear down and score.** It tears the stack down with `sim-up --down`,
    `--attach` included; `--keep-stack` keeps it. Then it writes `metrics.json`.
 
+Every helper container (snapshot, product state, tar) is named
+`sim-trial-<role>-<pid>-<n>`. When its call times out or fails, the runner
+force-removes it (`docker rm -f`, at most 30 s), because a timeout kills the
+Docker CLI, not necessarily the container, and the stack teardown does not
+touch containers outside the compose project.
+
 Steps 7 and 8 run even when the trial fails, whatever failed. Each saving
 phase (recorder stop, trajectory copy, publisher stop, maps, logs) is
 isolated: a failure is recorded in `outcome.json` and the next phase still

@@ -60,6 +60,8 @@ CLOCK_WEDGE_S = 300.0
 # changed for SETTLE_S; the wait gives up after SETTLE_TIMEOUT_S.
 SETTLE_S = 5.0
 SETTLE_TIMEOUT_S = 60.0
+# How long removing a helper container after a failed call may take.
+HELPER_CLEANUP_S = 30.0
 # The operator's bound for a full run, simulated minutes.
 MAX_MINUTES = 20.0
 
@@ -537,6 +539,7 @@ class Trial:
         self.phases: dict[str, str] = {}
         self.exploring = False
         self.maps_report: dict = {}
+        self.helper_count = 0
 
     # ---- docker
     def container(self, service: str) -> str:
@@ -714,23 +717,7 @@ class Trial:
         directory = self.run / "snapshots" / name
         directory.mkdir(parents=True, exist_ok=True)
         clock = self.clock()
-        helper = f"sim-trial-snapshot-{os.getpid()}-{name}"
-        arguments = [
-            "run",
-            "--rm",
-            "--name",
-            helper,
-            "--network",
-            "none",
-            "-u",
-            f"{os.getuid()}:{os.getgid()}",
-            "-v",
-            f"{self.project}_peer_maps:/maps:ro",
-            "-v",
-            f"{TOOLS}:/trial:ro",
-            "-v",
-            f"{directory.resolve()}:/out",
-            self.args.mapping_image,
+        command = [
             "python3",
             "/trial/sim_trial_metrics.py",
             "snapshot",
@@ -738,19 +725,19 @@ class Trial:
             "/out",
         ]
         if keep_grids:
-            arguments.append("--keep-grids")
+            command.append("--keep-grids")
         status = {"name": name}
         try:
-            result = self.docker(
-                *arguments,
+            result = self.helper(
+                "snapshot",
+                *command,
+                out=directory,
                 log="snapshots.log",
                 check=False,
                 timeout=self.args.snapshot_timeout,
             )
             status["returncode"] = result.returncode
         except subprocess.TimeoutExpired:
-            # The CLI is gone, not its container: remove that too.
-            self.docker("rm", "-f", helper, log="snapshots.log", check=False)
             status["error"] = f"timed out after {self.args.snapshot_timeout:.0f} s"
         (directory / "status.json").write_text(json.dumps(status))
         (directory / "clock.json").write_text(json.dumps(clock))
@@ -808,29 +795,53 @@ class Trial:
             except Exception as exc:  # recorded; the final snapshot follows
                 print(f"{self.label}: periodic snapshot failed: {exc}")
 
-    def helper(self, *command, timeout=60.0, **kw):
-        """``docker run --rm`` in the mapping image, peer maps read-only."""
-        return self.docker(
-            "run",
-            "--rm",
-            "--network",
-            "none",
-            "-u",
-            f"{os.getuid()}:{os.getgid()}",
-            "-v",
-            f"{self.project}_peer_maps:/maps:ro",
-            "-v",
-            f"{TOOLS}:/trial:ro",
-            "-v",
-            f"{self.run.resolve()}:/out",
-            self.args.mapping_image,
-            *command,
-            timeout=timeout,
-            **kw,
-        )
+    def helper(self, role: str, *command, out: Path | None = None, timeout=60.0, **kw):
+        """``docker run --rm`` in the mapping image, peer maps read-only,
+        ``out`` (default: the run directory) at ``/out``.
+
+        The container is named, so when the call times out or fails (the
+        Docker CLI dies, not necessarily its container) it is force-removed
+        with a bounded ``docker rm -f``; the original error is re-raised.
+        """
+        self.helper_count += 1
+        name = f"sim-trial-{role}-{os.getpid()}-{self.helper_count}"
+        try:
+            return self.docker(
+                "run",
+                "--rm",
+                "--name",
+                name,
+                "--network",
+                "none",
+                "-u",
+                f"{os.getuid()}:{os.getgid()}",
+                "-v",
+                f"{self.project}_peer_maps:/maps:ro",
+                "-v",
+                f"{TOOLS}:/trial:ro",
+                "-v",
+                f"{(out or self.run).resolve()}:/out",
+                self.args.mapping_image,
+                *command,
+                timeout=timeout,
+                **kw,
+            )
+        except BaseException:
+            self.remove_helper(name)
+            raise
+
+    def remove_helper(self, name: str):
+        """Best effort, bounded: never raises."""
+        try:
+            self.docker(
+                "rm", "-f", name, check=False, capture=True, timeout=HELPER_CLEANUP_S
+            )
+        except Exception as exc:
+            print(f"{self.label}: could not remove helper {name}: {exc}")
 
     def product_state(self) -> dict:
         raw = self.helper(
+            "products",
             "python3",
             "/trial/sim_trial_metrics.py",
             "products",
@@ -894,18 +905,8 @@ class Trial:
         ``maps.json`` records the result."""
         target = self.run / f"peer_maps-{self.mission}.tgz"
         try:
-            result = self.docker(
-                "run",
-                "--rm",
-                "--network",
-                "none",
-                "-u",
-                f"{os.getuid()}:{os.getgid()}",
-                "-v",
-                f"{self.project}_peer_maps:/maps:ro",
-                "-v",
-                f"{self.run.resolve()}:/out",
-                self.args.mapping_image,
+            result = self.helper(
+                "tar",
                 "tar",
                 "czf",
                 f"/out/{target.name}",
