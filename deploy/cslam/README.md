@@ -226,3 +226,11 @@ including quota overflow, restoration of consumed candidates, and renewal. Its
 edge keys are flattened 4-tuples; `ClosureQuota.key` is intentionally a different,
 private pair-of-pairs key. The test also checks odometry/capture ID correspondence
 and the `cslam/keyframe_odom` subscription against the installed lidar producer.
+
+`tests/smoke_lidar_rejection_counters.py` imports the real patched lidar handler,
+initializes it on a ROS node, and waits for its real 5-second rejection-counter
+timer to publish to a local DDS subscriber. Run only in an isolated
+`docker run --rm --network none` container with private IPC, after sourcing the
+installed workspace (e.g. `ROS_DOMAIN_ID=221 RMW_IMPLEMENTATION=rmw_fastrtps_cpp`).
+It needs no sensors, simulator or external peer and checks payload fencing and
+transient-local QoS. This is startup/telemetry validation, not registration quality.
