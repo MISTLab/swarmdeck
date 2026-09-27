@@ -1434,31 +1434,53 @@ def test_an_ego_trajectory_failure_is_replanned_like_no_progress():
     assert is_physical_no_progress_failure(TRAJECTORY_FAILED_REASON.format(seconds=3))
 
 
-def test_each_session_is_numbered_and_its_end_recorded():
-    """The drone's "Explore here" counts only its own session's end (Task 19
-    review r1 R4): each start is a new session, and the session a stop
-    (the operator's or MGG's) ends is recorded once."""
+def test_every_end_of_a_session_is_recorded_with_who_reported_it():
+    """The drone's "Explore here" classifies an end from these records, not
+    from sampling `active` (Task 19 review r2 F3): `ended` counts ends, and
+    `end` is the latest (status, the planner's reason, reported by the
+    planner). MGG's report replaces the empty path's provisional end."""
     import json
 
     for status_first in (True, False):
         _, explorer = rig()
         explorer.start()
-        first = explorer.session
-        message = NS(data=json.dumps({"state": "complete", "stamp_ns": 3000000000}))
+        assert explorer.ended == 0 and explorer.end is None
+        message = NS(
+            data=json.dumps(
+                {"state": "complete", "stamp_ns": 3000000000, "reason": "done"}
+            )
+        )
         calls = [
             lambda: explorer.on_status(message),
             lambda: explorer.on_path(path(stamp=2, empty=True)),
         ]
         for call in calls if status_first else reversed(calls):
             call()
-        assert explorer.ended_session == first and explorer.status == "complete"
+        assert explorer.ended == 1
+        assert explorer.end == ("complete", "done", True)
         explorer.start_client.call_async.return_value = Future()
         explorer.pending = None
         explorer.start()
-        assert explorer.active and explorer.session == first + 1
-        assert explorer.ended_session == first
-        explorer.stop()
-        assert explorer.ended_session == first + 1
+        explorer.stop()  # the adapter's own stop
+        assert explorer.ended == 2 and explorer.end == ("stopped", None, False)
     _, explorer = rig()
-    explorer.stop()  # nothing running: no session ended
-    assert getattr(explorer, "ended_session", None) is None
+    explorer.stop()  # nothing running: nothing ended
+    assert explorer.ended == 0
+
+
+def test_pci_answering_a_stop_is_recorded_as_its_reason():
+    """PCI answers pci_stop with `blocked` and reason `stopped`; delivered
+    into a session started at the same instant it ends that session, and is
+    recorded so the drone can tell it from a real blocked end."""
+    import json
+
+    _, explorer = rig()
+    explorer.start()
+    explorer.on_status(
+        NS(
+            data=json.dumps(
+                {"state": "blocked", "stamp_ns": 1000000000, "reason": "stopped"}
+            )
+        )
+    )
+    assert explorer.end == ("blocked", "stopped", True)

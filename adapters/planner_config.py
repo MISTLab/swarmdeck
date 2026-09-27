@@ -98,6 +98,7 @@ class PlannerConfigObserver:
                     if message.fleet_enabled
                     else NOT_APPLICABLE
                 ),
+                "last_plan_generation": int(message.last_plan_generation),
             }
         except (AttributeError, TypeError, ValueError):
             return
@@ -124,6 +125,20 @@ class PlannerConfigObserver:
         self.incarnation = incarnation
         self.generation = generation
         self._state = state
+
+    def snapshot(self) -> tuple[int, int, int] | None:
+        """(incarnation, generation, last_plan_generation) of the running
+        planner, or None before it has published: the configuration
+        generation, and the one its latest exploration plan was computed
+        under (contract amendment A2)."""
+        with self._lock:
+            if self._state is None:
+                return None
+            return (
+                self.incarnation,
+                self.generation,
+                self._state["last_plan_generation"],
+            )
 
     def _field(self, name: str):
         with self._lock:

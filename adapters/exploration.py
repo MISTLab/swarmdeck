@@ -287,6 +287,10 @@ def _planar_xy(pose):
 
 
 class MggExploration:
+    # How sessions end (see __init__), also for instances built without it.
+    ended = 0
+    end = None
+
     def __init__(self, bridge, config):
         from std_srvs.srv import Trigger
         from nav_msgs.msg import Path
@@ -296,9 +300,11 @@ class MggExploration:
 
         self.bridge = bridge
         self.awaiting_terminal = False
-        # Each start is a new session; the last session a stop ended.
-        self.session = 0
-        self.ended_session = None
+        # How sessions end, recorded as they do: `ended` counts the ends,
+        # `end` is the latest (status, the planner's reason, reported by the
+        # planner rather than stopped by the adapter).
+        self.ended = 0
+        self.end = None
         self.status = "idle"
         self.reason = None
         self.active = False
@@ -514,7 +520,6 @@ class MggExploration:
         self.replan_requested_recovery = False
         self._clear_controller_replan()
         self.awaiting_terminal = False
-        self.session = getattr(self, "session", 0) + 1
         self.status = "starting"
         self.active = True
         self.deadline = time.monotonic() + 30.0
@@ -586,7 +591,8 @@ class MggExploration:
         # cannot re-arm exploration after Stop All or manual control.
         was_active = self.active
         if was_active:
-            self.ended_session = getattr(self, "session", 0)
+            self.ended += 1
+            self.end = (status, None, False)
         self.active = False
         self.generation += 1
         self._log_timing(self.timing.finish(status))
@@ -883,6 +889,9 @@ class MggExploration:
                 )
                 self.stop(notify_planner=False, status=terminal)
                 self.awaiting_terminal = False
+                # MGG's report: it replaces an empty path's provisional end.
+                detail = report.get("reason")
+                self.end = (terminal, detail if isinstance(detail, str) else None, True)
         elif (
             state in ("starting", "exploring", "waiting")
             and self.active

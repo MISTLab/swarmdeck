@@ -1816,35 +1816,46 @@ from unittest.mock import Mock
 
 
 class FakeExploration:
-    """MggExploration's session bookkeeping: each start is a new session,
-    and a stop (the operator's, or MGG ending it: finish) ends it."""
+    """MggExploration's record of how sessions end: `ended` counts them,
+    `end` is the latest (status, the planner's reason, reported by the
+    planner)."""
 
     def __init__(self):
         self.active = False
         self.status = "idle"
         self.coordinator = None
         self.generation = 0
-        self.session = 0
-        self.ended_session = None
+        self.ended = 0
+        self.end = None
         self.starts = 0
         self.stops = 0
 
     def start(self):
         self.starts += 1
-        self.session += 1
         self.active = True
         self.status = "exploring"
 
     def stop(self, status="stopped", **_kwargs):
         self.stops += 1
         if self.active:
-            self.ended_session = self.session
+            self.ended += 1
+            self.end = (status, None, False)
         self.active = False
         self.status = status
 
-    def finish(self, status):
+    def finish(self, status, reason=None):
         """MGG ends the session (its empty path and terminal status)."""
-        self.stop(status=status)
+        if self.active:
+            self.ended += 1
+        self.active = False
+        self.status = status
+        self.end = (status, reason, True)
+
+
+def explored(bridge, status="complete"):
+    """MGG plans under the region, then reports it explored."""
+    bridge.mgg.sim.plan()
+    bridge.exploration.finish(status)
 
 
 def with_mgg(bridge, auto=True):
@@ -1924,7 +1935,7 @@ def test_when_the_region_is_explored_the_drone_goes_back_to_scouting(
 ):
     bridge = with_mgg(make_bridge(drone_module, sim_module))
     bridge.flight_command("explore_region", goal=HERE)
-    bridge.exploration.finish("locally_exhausted")
+    explored(bridge, "locally_exhausted")
     bridge._flight_tick()
     bridge._call_region.assert_called_with(False, None, None)
     bridge._call_target.assert_called_with(None)
@@ -1960,21 +1971,23 @@ def test_reach_is_published_while_flying(drone_module, sim_module):
 # ------------------------------------------- Task 19 carries (controller)
 
 
-def test_explore_here_explores_the_region_in_a_fresh_session(drone_module, sim_module):
-    """Review r1 R4: scouting that runs into "Explore here" is stopped and a
-    new exploration session started once MGG shows the region applied, so no
-    planning under the old bounds can end the region's session."""
+def test_explore_here_keeps_scouting_running_under_the_region(drone_module, sim_module):
+    """Contract A2: scouting that runs into "Explore here" is neither
+    stopped nor restarted; MGG plans under the region from the generation it
+    applies it, and only completions planned under it count."""
     bridge = with_mgg(make_bridge(drone_module, sim_module), auto=False)
     bridge.exploration.start()  # scouting
-    scouting = bridge.exploration.session
     bridge.flight_command("explore_region", goal=HERE)
-    assert bridge.exploration.stops == 0  # MGG does not hold the region yet
     for view in (bridge.mgg.leave, bridge.mgg.region, bridge.mgg.target):
         view.deliver()
-    bridge._flight_tick()
-    assert bridge.exploration.stops == 1 and bridge.exploration.starts == 2
+    for _ in range(3):
+        bridge._flight_tick()
+    assert bridge.exploration.stops == 0 and bridge.exploration.starts == 1
     assert bridge.exploration.active
-    assert bridge.exploration.session == scouting + 1
+    assert bridge._region.applied == (
+        bridge.mgg.sim.incarnation,
+        bridge.mgg.sim.generation,
+    )
 
 
 def test_explore_here_is_rolled_back_when_exploration_cannot_start(
@@ -2279,8 +2292,10 @@ def real_exploration(bridge=None):
     explorer.start_client.call_async.side_effect = lambda _request: answered()
     explorer.stop_client.call_async.side_effect = lambda _request: answered()
 
-    def status(state, stamp_s=2):
+    def status(state, stamp_s=2, reason=None):
         payload = {"state": state, "stamp_ns": int(stamp_s * 1e9)}
+        if reason is not None:
+            payload["reason"] = reason
         explorer.on_status(SimpleNamespace(data=json.dumps(payload)))
 
     def empty_path(stamp_s=2):
@@ -2304,6 +2319,7 @@ def test_a_region_explored_resumes_scouting_whichever_message_comes_first(
     bridge.exploration = explorer
     assert bridge.flight_command("explore_region", goal=HERE) is None
     assert explorer.active
+    bridge.mgg.sim.plan()  # MGG plans under the region
     first, second = (
         (empty_path, lambda: status("complete"))
         if path_first
@@ -2428,7 +2444,7 @@ def test_scouting_resumes_only_once_mgg_has_cleared_the_region(
     bridge.flight_command("explore_region", goal=HERE)
     assert bridge.exploration.active
     bridge.mgg.region.auto = bridge.mgg.target.auto = False
-    bridge.exploration.finish("locally_exhausted")
+    explored(bridge, "locally_exhausted")
     bridge._flight_tick()
     bridge._flight_tick()
     assert region_task(bridge) == "explore_region"
@@ -2450,7 +2466,7 @@ def test_a_region_clear_mgg_never_confirms_ends_the_task_without_scouting(
     bridge = with_mgg(make_bridge(drone_module, sim_module))
     bridge.flight_command("explore_region", goal=HERE)
     bridge.mgg.region.ready = False
-    bridge.exploration.finish("complete")
+    explored(bridge)
     while region_task(bridge) is not None and clock[0] < 1100.0:
         clock[0] += 0.2
         bridge._flight_tick()
@@ -2508,54 +2524,136 @@ def test_a_start_retry_is_dropped_when_the_drone_stops_flying_or_is_stopped(
     assert bridge.exploration.start.call_count == 1
 
 
-def test_an_end_of_the_session_before_the_region_is_ignored(
-    drone_module, sim_module, monkeypatch
-):
-    """Review r1 R4, with the real exploration: MGG computes `complete` for
-    the old bounds, then applies the region, then the completion arrives.
-    It ends the scouting session, not the region's, which starts afterwards
-    (its start retried while the stop of scouting is unanswered). Only the
-    region's own session's end counts."""
-    from concurrent.futures import Future
-
-    clock = fake_clock(monkeypatch, drone_module)
-    bridge = with_mgg(make_bridge(drone_module, sim_module), auto=False)
-    explorer, status, _path = real_exploration(bridge)
-    bridge.exploration = explorer
-    explorer.start()  # scouting, started at 1 s
-    stopping = Future()
-    explorer.stop_client.call_async.side_effect = lambda _request: stopping
-    bridge.flight_command("explore_region", goal=HERE)
-    for view in (bridge.mgg.leave, bridge.mgg.region, bridge.mgg.target):
-        view.deliver()
-    bridge._flight_tick()  # applied: scouting stopped, pci_stop unanswered
-    assert not explorer.active
-    bridge.node.get_clock().now().nanoseconds = 2_000_000_000
-    status("complete", stamp_s=2)  # the old bounds' completion, late
+def region_explored_and_cleared(bridge, clock):
     for _ in range(5):
         clock[0] += 0.2
         bridge._flight_tick()
-    assert region_task(bridge) == "explore_region" and not explorer.active
-    stopping.set_result(SimpleNamespace(success=True, message=""))
+    return region_task(bridge) is None and bridge.mgg.leave.state is False
+
+
+def test_a_completion_planned_under_the_old_bounds_is_ignored_and_exploring_goes_on(
+    drone_module, sim_module, monkeypatch
+):
+    """Review r2 F2, contract A2: MGG computed `complete` under the old
+    bounds (its last plan's generation is older than the region's); it
+    arrives after MGG applied the region. It is waited on for 2 s, then
+    taken for stale: exploration starts again under the region. A
+    completion planned under the region then ends the task."""
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = with_mgg(make_bridge(drone_module, sim_module))
+    explorer, status, _path = real_exploration(bridge)
+    bridge.exploration = explorer
+    explorer.start()  # scouting, at 1 s
+    bridge.mgg.sim.plan()  # planned under the old configuration
+    bridge.flight_command("explore_region", goal=HERE)
+    assert bridge._region.applied[1] > bridge.mgg.sim.last_plan_generation
+    bridge.node.get_clock().now().nanoseconds = 2_000_000_000
+    status("complete", stamp_s=2)
+    for _ in range(9):  # 1.8 s: still waiting for MGG's state to catch up
+        clock[0] += 0.2
+        bridge._flight_tick()
+    assert not explorer.active and region_task(bridge) == "explore_region"
     bridge.node.get_clock().now().nanoseconds = 3_000_000_000
-    for _ in range(10):
+    for _ in range(3):  # 2 s passed: stale; exploration starts again
         clock[0] += 0.2
         bridge._flight_tick()
     assert explorer.active and region_task(bridge) == "explore_region"
     bridge._call_leave_fleet.assert_called_once_with(True)
-    bridge.node.get_clock().now().nanoseconds = 5_000_000_000
-    status("complete", stamp_s=4)  # the region's session
-    clock[0] += 0.2
-    bridge._flight_tick()
-    for view in (bridge.mgg.region, bridge.mgg.target):
-        view.deliver()
-    for _ in range(3):
+    bridge.mgg.sim.plan()  # planned under the region
+    status("complete", stamp_s=3)
+    assert region_explored_and_cleared(bridge, clock)
+
+
+def test_a_completion_whose_plan_generation_is_published_late_counts(
+    drone_module, sim_module, monkeypatch
+):
+    """PCI publishes `complete` after the planner's answer, but on another
+    publisher: MGG's state may show the plan's generation up to 2 s
+    later."""
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = with_mgg(make_bridge(drone_module, sim_module))
+    explorer, status, _path = real_exploration(bridge)
+    bridge.exploration = explorer
+    bridge.flight_command("explore_region", goal=HERE)
+    assert explorer.active
+    bridge.mgg.sim.hold_publications = True
+    bridge.mgg.sim.plan()
+    status("complete", stamp_s=2)
+    for _ in range(8):  # 1.6 s
         clock[0] += 0.2
         bridge._flight_tick()
-        while bridge.mgg.sim.pending:
-            bridge.mgg.sim.deliver()
-    assert region_task(bridge) is None
-    bridge._call_leave_fleet.assert_called_with(False)
+    assert region_task(bridge) == "explore_region" and not explorer.active
+    bridge.mgg.sim.hold_publications = False
+    bridge.mgg.sim.publish()
+    assert region_explored_and_cleared(bridge, clock)
+    assert bridge.exploration.active  # scouting again
+
+
+def test_a_retried_start_that_completes_between_flight_ticks_counts(
+    drone_module, sim_module, monkeypatch
+):
+    """Review r2 F3: exploration starts on a retry at the end of a flight
+    tick and MGG completes it at once, before the next tick. The end is
+    recorded, not sampled from `active`: it counts."""
+    from concurrent.futures import Future
+
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = with_mgg(make_bridge(drone_module, sim_module))
+    explorer, status, _path = real_exploration(bridge)
+    bridge.exploration = explorer
+    explorer.start()
+    stopping = Future()
+    explorer.stop_client.call_async.side_effect = lambda _request: stopping
+    explorer.stop()  # an earlier stop, pci_stop unanswered
+    bridge.flight_command("explore_region", goal=HERE)
+    assert not explorer.active  # its start waits for the stop's answer
+    stopping.set_result(SimpleNamespace(success=True, message=""))
+    bridge.node.get_clock().now().nanoseconds = 2_000_000_000
+    while not explorer.active:
+        clock[0] += 0.2
+        bridge._flight_tick()  # the retry starts it at the end of a tick
+        assert clock[0] < 1010.0
+    bridge.mgg.sim.plan()
+    status("complete", stamp_s=2)  # at once, before the next tick
+    assert not explorer.active
+    assert region_explored_and_cleared(bridge, clock)
+
+
+def test_pci_answering_an_earlier_stop_cannot_end_the_task(
+    drone_module, sim_module, monkeypatch
+):
+    """Review r2 F2: PCI answers a stop with an empty path and `blocked` /
+    `stopped`, stamped at the instant the region's exploration then starts
+    (equal simulation timestamps pass the stamp filters). That is the
+    adapter's own stop, not the region's end: ignored, exploration starts
+    again."""
+    from concurrent.futures import Future
+
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = with_mgg(make_bridge(drone_module, sim_module))
+    explorer, status, empty_path = real_exploration(bridge)
+    bridge.exploration = explorer
+    explorer.start()
+    stopping = Future()
+    explorer.stop_client.call_async.side_effect = lambda _request: stopping
+    bridge.node.get_clock().now().nanoseconds = 2_000_000_000
+    explorer.stop()  # the adapter's stop, at 2 s
+    bridge.flight_command("explore_region", goal=HERE)
+    stopping.set_result(SimpleNamespace(success=True, message=""))
+    while not explorer.active:  # started at 2 s too
+        clock[0] += 0.2
+        bridge._flight_tick()
+        assert clock[0] < 1010.0
+    empty_path(stamp_s=2)  # PCI's answer to the stop, delivered late
+    status("blocked", stamp_s=2, reason="stopped")
+    assert not explorer.active and explorer.end == ("blocked", "stopped", True)
+    for _ in range(10):
+        clock[0] += 0.2
+        bridge._flight_tick()
+    assert region_task(bridge) == "explore_region"
+    assert explorer.active
+    bridge._call_leave_fleet.assert_called_once_with(True)
+    assert "explore_region" not in [a.code for a in bridge.supervisor.alerts()]
 
 
 @pytest.mark.parametrize("safety", ["land", "stop", "low_battery"])

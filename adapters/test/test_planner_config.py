@@ -91,6 +91,7 @@ class SimulatedMgg:
 
     def _fresh(self):
         self.generation = 1
+        self.last_plan_generation = 0
         self.state = {"region": REGION_OFF, "target": None, "leaving": False}
 
     # The topic.
@@ -112,6 +113,7 @@ class SimulatedMgg:
             target=point(target or (0.0, 0.0, 0.0)),
             leaving_fleet=self.state["leaving"] and self.fleet_enabled,
             fleet_enabled=self.fleet_enabled,
+            last_plan_generation=self.last_plan_generation,
             stamp=NS(sec=int(stamp), nanosec=int((stamp % 1) * 1e9)),
         )
 
@@ -157,6 +159,14 @@ class SimulatedMgg:
         self._announce()  # published before the reply, under the mutex
         if reply:
             future.reply(True)
+
+    def plan(self):
+        """Answer an exploration plan request under the current
+        configuration (contract A2): published only when that changes
+        last_plan_generation, without a new generation."""
+        if self.last_plan_generation != self.generation:
+            self.last_plan_generation = self.generation
+            self._announce()
 
     def restart(self):
         self.incarnation += 5_000_000_000  # started 5 s later
@@ -529,3 +539,20 @@ def test_the_observed_region_and_target_are_the_published_values():
 def test_the_backoff_must_be_positive_and_bounded_above_its_start(backoff):
     with pytest.raises(ValueError):
         rig(backoff_s=backoff)
+
+
+def test_the_generation_a_plan_used_is_observed_without_a_new_generation():
+    """Contract A2: last_plan_generation, published when a plan answered
+    under a newer configuration than the last one."""
+    mgg, observer, region, _logs = rig(field="region")
+    assert observer.snapshot() == (mgg.incarnation, 1, 0)
+    region.set(BOX, 0.0)
+    assert observer.snapshot() == (mgg.incarnation, 2, 0)
+    published = len(mgg.futures)
+    mgg.plan()
+    assert observer.snapshot() == (mgg.incarnation, 2, 2)
+    mgg.plan()  # the same configuration again: nothing new
+    assert observer.snapshot() == (mgg.incarnation, 2, 2)
+    assert len(mgg.futures) == published
+    fresh = PlannerConfigObserver()
+    assert fresh.snapshot() is None

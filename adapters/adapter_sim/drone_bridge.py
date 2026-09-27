@@ -148,6 +148,9 @@ REGION_EXPLORED = ("complete", "locally_exhausted")
 # long for MGG to clear the region before scouting resumes.
 REGION_CONFIRM_WAIT_S = 5.0
 EXPLORATION_START_WAIT_S = 5.0
+# A completion waits this long for MGG's state to show the plan behind it
+# used the region (the two come on different topics); then it is stale.
+COMPLETION_CATCH_UP_S = 2.0
 REGION_CLEAR_WAIT_S = 10.0
 # A refused exploration start is tried again after a backoff doubling from
 # the first value up to the second.
@@ -172,9 +175,15 @@ class RegionTask:
     phase: str = STARTING
     # When the phase gives up waiting (monotonic seconds), if it does.
     deadline: float | None = None
-    # The exploration session started once MGG showed the region applied:
-    # only its end ends the task.
-    session: int | None = None
+    # (incarnation, generation) of MGG's configuration when it was first
+    # seen holding the region and target: a completion counts only if MGG
+    # planned under it (last_plan_generation >= generation).
+    applied: tuple[int, int] | None = None
+    # Exploration's `ended` count already dealt with.
+    ends_seen: int = 0
+    # A completion waiting (until then, monotonic seconds) for MGG's state
+    # to show it was planned under the region.
+    completion_wait: float | None = None
     # Ending: once MGG shows the region cleared, "scouting" (back to the
     # fleet and scouting), or "restore" (a rollback: the fleet and scouting
     # only as they were before the task).
@@ -763,9 +772,9 @@ class DroneBridge(RobotBridge):
     def _start_region(self, inputs: FlightInputs, goal):
         """Explore the default box around the clicked point (§3.5): MGG's
         exploration target is the point, its bounds the box, and the drone
-        explores out of the fleet, which it leaves at once. A fresh
-        exploration session runs only once MGG shows the region and target
-        applied (_region_step)."""
+        explores out of the fleet, which it leaves at once. Scouting already
+        running goes on; otherwise exploration starts once MGG shows the
+        region and target applied (_region_step)."""
         refusal = self.supervisor.route_refusal("navigate")
         if refusal is not None:
             return refusal, []
@@ -871,15 +880,15 @@ class DroneBridge(RobotBridge):
     def _region_step(self, inputs: FlightInputs, now: float):
         """Advance "Explore here" as MGG's published configuration shows it:
         - starting: once MGG shows the region and target applied (else,
-          after REGION_CONFIRM_WAIT_S, it is rolled back), a fresh
-          exploration session starts: scouting still running is stopped
-          first, so nothing planned under the old bounds can end the task;
-        - running: a session that cannot start within
-          EXPLORATION_START_WAIT_S rolls it back. Only the end of the
-          region's own session counts (by session, not by time). Explored:
-          the region is cleared; anything else (MGG refusing, an unusable
-          path) ends the task without scouting. An empty path that awaits
-          MGG's terminal status decides nothing;
+          after REGION_CONFIRM_WAIT_S, it is rolled back), the generation it
+          showed them at is the task's; exploration runs (started if it was
+          not running);
+        - running: _region_running. A completion counts only if MGG planned
+          it under the task's generation (contract amendment A2); stale
+          ends restart exploration. Explored: the region is cleared; other
+          ends (MGG refusing, an unusable path) end the task without
+          scouting. An empty path that awaits MGG's terminal status decides
+          nothing;
         - ending: back to scouting once MGG has cleared the region (after
           REGION_CLEAR_WAIT_S without that, hovering out of the fleet).
         Safety actions do not come here: they end the task at once."""
@@ -910,46 +919,17 @@ class DroneBridge(RobotBridge):
                     f"MGG did not confirm the region and target in "
                     f"{REGION_CONFIRM_WAIT_S:.0f} s",
                 )
-            # A fresh exploration session, planning under the region only:
-            # scouting still running is stopped first (its start is retried
-            # while that stop is unanswered).
+            # MGG plans under the region from this generation on. Scouting
+            # already running goes on; otherwise exploration starts.
             task.phase = RUNNING
-            task.deadline = now + EXPLORATION_START_WAIT_S
-            if exploration.active:
-                exploration.stop(cancel_navigation=False)
-            self._request_start(now)
+            task.applied = self._observed_generation()
+            task.ends_seen = getattr(exploration, "ended", 0)
+            task.deadline = None
+            if exploration.active is not True:
+                self._restart_region_exploration(task, now)
             return []
         if task.phase == RUNNING:
-            if task.session is None:
-                if exploration.active is True:
-                    task.session = getattr(exploration, "session", None)
-                    task.deadline = None
-                    return []
-                if now < task.deadline:
-                    if self._start_retry is None:
-                        self._request_start(now)
-                    return []
-                status = getattr(exploration, "status", None)
-                reason = getattr(exploration, "reason", None)
-                detail = f": {reason}" if reason else ""
-                return self._roll_back_region(
-                    task, inputs, f"exploration could not start ({status}{detail})"
-                )
-            if exploration.active:
-                return []
-            if getattr(exploration, "awaiting_terminal", False) is True:
-                return []
-            if getattr(exploration, "ended_session", None) != task.session:
-                return []  # not the region's session that ended
-            status = getattr(exploration, "status", None)
-            if status in REGION_EXPLORED:
-                log.info(f"[{self.id}] the region is explored; back to scouting")
-                return self._begin_ending(task, inputs, "scouting")
-            log.warn(
-                f"[{self.id}] exploring the region ended ({status}); "
-                "hovering out of the fleet"
-            )
-            return self._end_region(inputs, resume_scouting=False)
+            return self._region_running(task, inputs, now)
         # ENDING: the drone hovers, out of exploration and the fleet.
         if self._region_cleared(now):
             self._region = None
@@ -972,6 +952,107 @@ class DroneBridge(RobotBridge):
         log.warn(f"[{self.id}] {message}")
         return self.supervisor.end_operator_task(inputs, resume_scouting=False)
 
+    def _region_running(self, task: "RegionTask", inputs: FlightInputs, now: float):
+        """Classify how the region's exploration ended, from exploration's
+        record of its ends (one between two ticks is not missed):
+        - `complete` / `locally_exhausted` reported by MGG counts only if
+          MGG's state shows the plan behind it used the region
+          (last_plan_generation >= the task's generation), waiting
+          COMPLETION_CATCH_UP_S for that state; otherwise it is stale (the
+          old bounds), and exploration starts again;
+        - PCI answering the adapter's own stop (`blocked`, reason
+          `stopped`, possibly stamped the instant exploration restarted) is
+          no end of the region's: exploration starts again;
+        - any other end (MGG blocked, an unusable path, a refused start)
+          ends the task without scouting.
+        A start that does not run within EXPLORATION_START_WAIT_S rolls
+        the task back."""
+        exploration = self.exploration
+        log = self.node.get_logger()
+        self._follow_restart(task)
+        if getattr(exploration, "awaiting_terminal", False) is True:
+            return []
+        if task.completion_wait is not None:
+            if self._planned_under_region(task):
+                task.completion_wait = None
+                log.info(f"[{self.id}] the region is explored; back to scouting")
+                return self._begin_ending(task, inputs, "scouting")
+            if now < task.completion_wait:
+                return []
+            task.completion_wait = None
+            log.info(
+                f"[{self.id}] exploration reported complete for a plan made "
+                "before MGG held the region; exploring the region again"
+            )
+            self._restart_region_exploration(task, now)
+            return []
+        ended = getattr(exploration, "ended", 0)
+        if ended != task.ends_seen:
+            task.ends_seen = ended
+            status, reason, by_planner = exploration.end
+            if by_planner and status in REGION_EXPLORED:
+                if self._planned_under_region(task):
+                    log.info(f"[{self.id}] the region is explored; back to scouting")
+                    return self._begin_ending(task, inputs, "scouting")
+                task.completion_wait = now + COMPLETION_CATCH_UP_S
+                return []
+            if by_planner and status == "blocked" and reason == "stopped":
+                log.info(
+                    f"[{self.id}] the planner answered an earlier stop; "
+                    "exploring the region again"
+                )
+                self._restart_region_exploration(task, now)
+                return []
+            log.warn(
+                f"[{self.id}] exploring the region ended ({status}); "
+                "hovering out of the fleet"
+            )
+            return self._end_region(inputs, resume_scouting=False)
+        if exploration.active is True:
+            task.deadline = None
+            return []
+        if task.deadline is None:
+            self._restart_region_exploration(task, now)
+            return []
+        if now < task.deadline:
+            return []
+        status = getattr(exploration, "status", None)
+        reason = getattr(exploration, "reason", None)
+        detail = f": {reason}" if reason else ""
+        return self._roll_back_region(
+            task, inputs, f"exploration could not start ({status}{detail})"
+        )
+
+    def _restart_region_exploration(self, task: "RegionTask", now: float) -> None:
+        task.deadline = now + EXPLORATION_START_WAIT_S
+        self._request_start(now)
+
+    def _observed_generation(self) -> tuple[int, int] | None:
+        snapshot = self._planner_snapshot()
+        return None if snapshot is None else snapshot[:2]
+
+    def _planner_snapshot(self):
+        observer = getattr(self, "planner_config", None)
+        return None if observer is None else observer.snapshot()
+
+    def _follow_restart(self, task: "RegionTask") -> None:
+        """A restarted MGG applies the region again at a generation of its
+        own: once it holds it, completions are judged against that."""
+        snapshot = self._planner_snapshot()
+        if snapshot is None or task.applied is None:
+            return
+        if snapshot[0] != task.applied[0] and self._region_held(task, None):
+            task.applied = snapshot[:2]
+
+    def _planned_under_region(self, task: "RegionTask") -> bool:
+        snapshot = self._planner_snapshot()
+        return (
+            snapshot is not None
+            and task.applied is not None
+            and snapshot[0] == task.applied[0]
+            and snapshot[2] >= task.applied[1]
+        )
+
     def _roll_back_region(self, task: "RegionTask", inputs: FlightInputs, why: str):
         """Undo a region task that could not start; say why. Exploration
         stops and the drone hovers at once; the fleet (if the task took the
@@ -982,8 +1063,9 @@ class DroneBridge(RobotBridge):
         self.node.get_logger().warn(f"[{self.id}] {message}")
         return self._begin_ending(task, inputs, "restore")
 
-    def _region_held(self, task: "RegionTask", now: float) -> bool:
-        self._tick_mgg(now)
+    def _region_held(self, task: "RegionTask", now: float | None) -> bool:
+        if now is not None:
+            self._tick_mgg(now)
         return self._region_request.is_confirmed(
             _region_value(True, *task.box)
         ) and self.exploration_target.is_confirmed(EXPLORE_REGION, task.center)
