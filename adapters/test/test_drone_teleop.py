@@ -86,3 +86,18 @@ def test_a_late_step_moves_at_most_max_step():
     assert hold.z == pytest.approx(1.3 + 0.8 * 0.2)
     teleop.stop()
     assert not teleop.active
+
+
+def test_reanchor_brings_only_the_released_axes_back_to_the_drone():
+    """Task 15 carry 4 (Task 14 M-4)."""
+    setpoint = TeleopSetpoint(leash_m=1.0)
+    setpoint.start((0.0, 0.0, 1.0, 0.3), 0.0)
+    setpoint.step(0.2, (0.0, 0.0, 1.0, 0.3), TeleopCommand(1.0, 0.0, 0.5), None)
+    setpoint.reanchor((0.05, 0.0, 1.02, 0.0), horizontal=True)
+    x, y, z, yaw = setpoint._target
+    assert (x, y) == (0.05, 0.0) and z == pytest.approx(1.1) and yaw == 0.3
+    setpoint.reanchor((0.05, 0.0, 1.02, 0.0), vertical=True)
+    assert setpoint._target == (0.05, 0.0, 1.02, 0.3)
+    setpoint.stop()
+    setpoint.reanchor((1.0, 1.0, 1.0, 0.0), horizontal=True, vertical=True)
+    assert not setpoint.active

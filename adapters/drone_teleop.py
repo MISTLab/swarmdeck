@@ -9,7 +9,9 @@ its controller's lag never has a setpoint running away from it, and above
 observed ground by a clearance, so Move down stops short of the floor; over
 unobserved ground (a shaft) it keeps descending. Landing is the Land
 button's job. Releasing the keys, the drive deadman and the link watchdog
-all end in a hover (the bridge's `drive(0, 0)`).
+all end in a hover where the drone is (the bridge's `drive(0, 0)`);
+releasing one key while holding another brings that axis back to the drone
+(`reanchor`).
 """
 
 from __future__ import annotations
@@ -76,6 +78,19 @@ class TeleopSetpoint:
 
     def stop(self) -> None:
         self._target = None
+
+    def reanchor(self, pose, *, horizontal: bool = False, vertical: bool = False):
+        """Bring the setpoint back to the drone's `pose` horizontally and/or
+        vertically: the axes whose key the operator released."""
+        if self._target is None:
+            return
+        x, y, z, yaw = self._target
+        px, py, pz, _yaw = (float(v) for v in pose)
+        if horizontal:
+            x, y = px, py
+        if vertical:
+            z = pz
+        self._target = (x, y, z, yaw)
 
     def step(self, now: float, pose, command: TeleopCommand, ground_z) -> Hold:
         """Advance the setpoint by `command` since the last step."""
