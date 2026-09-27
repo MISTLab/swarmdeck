@@ -278,3 +278,18 @@ def test_only_a_motion_command_supersedes_an_unconfirmed_stop(command, clears):
     assert asyncio.run(app_registry.send("r0", command))
 
     assert robot.stop_sent_at == (None if clears else sent_at)
+
+
+def test_single_robot_stop_hovers_a_drone_and_ends_its_return():
+    """Task 15 Step 9: cancel_goal plus a zero drive left a returning drone
+    returning. A drone gets the stop Stop All sends: supervisor stop, hover."""
+    drone, drone_sink = _robot("drone", capabilities=["flight", "estop"])
+    _, ground_sink = _robot("ground", capabilities=["navigate", "estop"])
+
+    response = asyncio.run(post_robot_stop("drone"))
+    asyncio.run(post_robot_stop("ground"))
+
+    assert response["undelivered"] == []
+    assert [m["type"] for m in drone_sink.sent] == ["stop"]
+    assert drone.stop_sent_at is not None
+    assert [m["type"] for m in ground_sink.sent] == ["cancel_goal", "drive"]

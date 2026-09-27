@@ -313,13 +313,16 @@ async def post_robot_stop(robot_id: str) -> Any:
 
     undelivered = []
     for rid in targets:
-        delivered = await state.send_stop(
-            rid,
-            [
+        if state.registry.can(rid, "flight"):
+            # A drone's cancel does not end a return home or a landing; its
+            # stop hovers it in place, as Stop All does (drone scout §4).
+            messages = [{"type": "stop", **state.stamps()}]
+        else:
+            messages = [
                 {"type": "cancel_goal", **state.stamps()},
                 {"type": "drive", "linear": 0.0, "angular": 0.0, **state.stamps()},
-            ],
-        )
+            ]
+        delivered = await state.send_stop(rid, messages)
         if not delivered:
             undelivered.append(rid)
         r = state.registry.robots.get(rid)
