@@ -21,9 +21,11 @@ export function formatDuration(seconds: number | null | undefined): string {
 }
 
 export function heightLabel(height: number | null | undefined): string | null {
-  return height === null || height === undefined || !Number.isFinite(height)
-    ? null
-    : `${height.toFixed(1)} m`;
+  if (height === null || height === undefined || !Number.isFinite(height)) {
+    return null;
+  }
+  const formatted = height.toFixed(1);
+  return `${formatted === '-0.0' ? '0.0' : formatted} m`;
 }
 
 export type MarginTone = 'ok' | 'warn' | 'danger';
@@ -44,12 +46,21 @@ type FlightRobot = { online: boolean; flight?: FlightTelemetry | null };
 export function takeoffControl(robot: FlightRobot): FlightControl {
   const flight = robot.flight;
   if (!robot.online || !flight) return { enabled: false, title: 'Drone offline' };
-  if (flight.state !== 'landed') return { enabled: false, title: 'Already flying' };
+  if (flight.state !== 'landed') {
+    if (flight.state === 'taking_off') return { enabled: false, title: 'Taking off' };
+    if (flight.state === 'landing' || flight.state === 'emergency_landing') {
+      return { enabled: false, title: 'Landing' };
+    }
+    return { enabled: false, title: 'Already flying' };
+  }
   if (flight.recharge_remaining_s !== null && flight.recharge_remaining_s > 0) {
     return {
       enabled: false,
       title: `Recharging: ${formatDuration(flight.recharge_remaining_s)} left`
     };
+  }
+  if (flight.takeoff_ready === false) {
+    return { enabled: false, title: flight.takeoff_reason ?? '' };
   }
   return { enabled: true, title: 'Arm and climb to the take-off height' };
 }

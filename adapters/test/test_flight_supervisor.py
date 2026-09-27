@@ -280,6 +280,23 @@ def test_telemetry():
     assert telemetry["auto_relaunch"] is True
     assert telemetry["recharge_remaining_s"] is None
     assert telemetry["alerts"] == []
+    assert telemetry["takeoff_ready"] is False
+    assert telemetry["takeoff_reason"] == "already flying"
+
+
+def test_telemetry_takeoff_readiness_low_battery():
+    sup = supervisor(takeoff_min=0.30)
+    sup.battery.charge = 0.20
+    telemetry = sup.telemetry(0.0)
+    assert telemetry["takeoff_ready"] is False
+    assert (
+        telemetry["takeoff_reason"] == "battery 20% is below the 30% take-off minimum"
+    )
+
+    sup.battery.charge = 1.0
+    telemetry_ready = sup.telemetry(0.0)
+    assert telemetry_ready["takeoff_ready"] is True
+    assert telemetry_ready["takeoff_reason"] is None
 
 
 def test_critical_battery_during_takeoff_emergency_lands():

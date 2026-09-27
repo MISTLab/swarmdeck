@@ -62,6 +62,8 @@ export interface FlightTelemetry {
   operator_task: string | null;
   height_m: number | null;
   alerts: FlightAlert[];
+  takeoff_ready?: boolean;
+  takeoff_reason?: string | null;
 }
 
 export interface Pose {

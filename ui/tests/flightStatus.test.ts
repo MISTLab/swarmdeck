@@ -47,33 +47,74 @@ test('durations are minutes and seconds', () => {
   assert.equal(formatDuration(Number.NaN), '—');
   assert.equal(heightLabel(1.23), '1.2 m');
   assert.equal(heightLabel(null), null);
+  assert.equal(heightLabel(-0.01), '0.0 m');
+  assert.equal(heightLabel(-0.04), '0.0 m');
+  assert.equal(heightLabel(0.0), '0.0 m');
+  assert.equal(heightLabel(-3.2), '-3.2 m');
 });
 
 test('the margin colour warns before the drone must turn back', () => {
   assert.equal(marginTone(flight()), 'ok');
   assert.equal(marginTone(flight({ margin_warning: true, margin_s: 90 })), 'warn');
   assert.equal(marginTone(flight({ margin_warning: true, margin_s: -5 })), 'danger');
+  assert.equal(marginTone(flight({ margin_s: null, margin_warning: false })), 'ok');
+  assert.equal(marginTone(flight({ margin_s: null, margin_warning: true })), 'warn');
 });
 
 test('take-off only from the ground, online and charged', () => {
   assert.equal(takeoffControl({ online: true, flight: flight() }).enabled, true);
   assert.equal(takeoffControl({ online: false, flight: flight() }).enabled, false);
+  assert.equal(takeoffControl({ online: false, flight: flight() }).title, 'Drone offline');
+  const takingOff = takeoffControl({ online: true, flight: flight({ state: 'taking_off' }) });
+  assert.deepEqual([takingOff.enabled, takingOff.title], [false, 'Taking off']);
   const flying = takeoffControl({ online: true, flight: flight({ state: 'flying' }) });
   assert.deepEqual([flying.enabled, flying.title], [false, 'Already flying']);
+  const returning = takeoffControl({ online: true, flight: flight({ state: 'returning' }) });
+  assert.deepEqual([returning.enabled, returning.title], [false, 'Already flying']);
+  const landing = takeoffControl({ online: true, flight: flight({ state: 'landing' }) });
+  assert.deepEqual([landing.enabled, landing.title], [false, 'Landing']);
+  const emergencyLanding = takeoffControl({
+    online: true,
+    flight: flight({ state: 'emergency_landing' })
+  });
+  assert.deepEqual([emergencyLanding.enabled, emergencyLanding.title], [false, 'Landing']);
   const charging = takeoffControl({
     online: true,
     flight: flight({ recharge_remaining_s: 125 })
   });
   assert.equal(charging.enabled, false);
   assert.match(charging.title, /2:05/);
+  const notReady = takeoffControl({
+    online: true,
+    flight: flight({
+      state: 'landed',
+      takeoff_ready: false,
+      takeoff_reason: 'battery 20% is below the 30% take-off minimum'
+    })
+  });
+  assert.deepEqual([notReady.enabled, notReady.title], [
+    false,
+    'battery 20% is below the 30% take-off minimum'
+  ]);
 });
 
 test('land only while in the air and not already landing', () => {
   assert.equal(landControl({ online: true, flight: flight() }).enabled, false);
+  assert.equal(landControl({ online: false, flight: flight() }).enabled, false);
+  assert.equal(landControl({ online: false, flight: flight() }).title, 'Drone offline');
   for (const state of ['taking_off', 'flying', 'returning'] as const) {
     assert.equal(landControl({ online: true, flight: flight({ state }) }).enabled, true);
   }
   assert.equal(landControl({ online: true, flight: flight({ state: 'landing' }) }).enabled, false);
+  assert.equal(landControl({ online: true, flight: flight({ state: 'landing' }) }).title, 'Already landing');
+  assert.equal(
+    landControl({ online: true, flight: flight({ state: 'emergency_landing' }) }).enabled,
+    false
+  );
+  assert.equal(
+    landControl({ online: true, flight: flight({ state: 'emergency_landing' }) }).title,
+    'Already landing'
+  );
 });
 
 test('the recharge countdown shows only while recharging', () => {

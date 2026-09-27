@@ -166,6 +166,14 @@ class FlightSupervisor:
             verdict.remaining_s if verdict else self.battery.remaining_flight_s()
         )
         recharge = self.battery.recharge_remaining_s(now)
+        # The supervisor does not retain a space-above flag; assume True.
+        check = takeoff_check(
+            self.state,
+            self.battery.charge,
+            self.config.battery.takeoff_min,
+            True,
+            recharge,
+        )
         return {
             "state": self.state,
             "battery_pct": round(self.battery.charge * 100.0, 1),
@@ -187,6 +195,8 @@ class FlightSupervisor:
                 {"code": a.code, "level": a.level, "message": a.message}
                 for a in self._alerts.values()
             ],
+            "takeoff_ready": check.allowed,
+            "takeoff_reason": check.reason,
         }
 
     # ------------------------------------------------------------ commands

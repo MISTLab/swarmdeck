@@ -93,7 +93,7 @@
       <div class="flex items-center gap-1.5">
         <StatusDot tone={statusTone as never} pulse={robot.nav_status === 'active' || robot.mode === 'explore'} />
         <span class="truncate text-[12.5px] font-semibold tracking-tight" style="color:{color}">
-          {#if robot.flight}<Plane class="mr-0.5 inline h-3 w-3" />{/if}
+          {#if robot.capabilities.includes('flight')}<Plane class="mr-0.5 inline h-3 w-3" />{/if}
           {shortName}
         </span>
         <span
