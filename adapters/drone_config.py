@@ -71,6 +71,9 @@ class BatteryConfig:
         ):
             if getattr(self, name) < 0.0:
                 raise ValueError(f"battery.{name} must be >= 0")
+        if self.critical_s >= self.reserve_s:
+            # Otherwise the drone could land in place with the charge to fly home.
+            raise ValueError("battery.critical_s must be below battery.reserve_s")
         if not 0.0 <= self.takeoff_min <= 1.0:
             raise ValueError("battery.takeoff_min is a fraction in [0, 1]")
         if self.route_factor < 1.0 or self.straight_factor < 1.0:

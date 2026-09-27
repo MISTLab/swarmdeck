@@ -9,6 +9,7 @@ to flying. The state is published in the fleet status.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 
 LANDED = "landed"
 TAKING_OFF = "taking_off"
@@ -69,9 +70,12 @@ def takeoff_check(
     if recharge_remaining_s is not None and recharge_remaining_s > 0.0:
         return TakeoffCheck(False, f"recharging ({recharge_remaining_s:.0f} s left)")
     if battery_fraction < takeoff_min:
+        # Rounded down, so the level shown is below the minimum too; the
+        # epsilon keeps 0.29 from showing as 28%.
+        shown = math.floor(battery_fraction * 100 + 1e-9)
         return TakeoffCheck(
             False,
-            f"battery {battery_fraction * 100:.0f}% is below the "
+            f"battery {shown}% is below the "
             f"{takeoff_min * 100:.0f}% take-off minimum",
         )
     if not space_above_clear:

@@ -5,6 +5,7 @@ import pytest
 from adapters.flight_state import (
     AIRBORNE,
     EMERGENCY_LANDING,
+    FLIGHT_STATES,
     FLYING,
     LANDED,
     LANDING,
@@ -70,3 +71,48 @@ def test_takeoff_reasons():
 def test_takeoff_while_recharging_is_refused():
     check = takeoff_check(LANDED, 0.9, 0.4, True, 120.0)
     assert not check.allowed and "recharging" in check.reason and "120" in check.reason
+
+
+ALLOWED = {
+    (LANDED, TAKING_OFF),
+    (TAKING_OFF, FLYING),
+    (TAKING_OFF, LANDING),  # an aborted take-off
+    (TAKING_OFF, EMERGENCY_LANDING),
+    (FLYING, RETURNING),
+    (FLYING, LANDING),  # land in place
+    (FLYING, EMERGENCY_LANDING),
+    (RETURNING, FLYING),  # a cancelled return
+    (RETURNING, LANDING),
+    (RETURNING, EMERGENCY_LANDING),
+    (LANDING, LANDED),
+    (LANDING, FLYING),  # a landing called off: the ground is unsafe
+    (LANDING, EMERGENCY_LANDING),
+    (EMERGENCY_LANDING, LANDED),
+}
+
+
+@pytest.mark.parametrize("start", FLIGHT_STATES)
+@pytest.mark.parametrize("target", FLIGHT_STATES)
+def test_every_transition_is_allowed_or_refused_as_designed(start, target):
+    machine = FlightStateMachine(0.0)
+    machine.state = start
+    if (start, target) in ALLOWED:
+        assert machine.can(target)
+        machine.go(target, 2.0)
+        assert (machine.state, machine.since) == (target, 2.0)
+    else:
+        assert not machine.can(target)
+        with pytest.raises(FlightStateError):
+            machine.go(target, 2.0)
+        assert (machine.state, machine.since) == (start, 0.0)
+
+
+def test_takeoff_at_exactly_the_minimum_is_allowed():
+    assert takeoff_check(LANDED, 0.4, 0.4, True, None).allowed
+    assert not takeoff_check(LANDED, 0.3999, 0.4, True, None).allowed
+
+
+def test_the_refused_battery_level_is_shown_below_the_minimum():
+    reason = takeoff_check(LANDED, 0.399, 0.4, True, None).reason
+    assert reason.startswith("battery 39% is below the 40%")
+    assert takeoff_check(LANDED, 0.29, 0.4, True, None).reason.startswith("battery 29%")

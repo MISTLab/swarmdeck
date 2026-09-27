@@ -82,3 +82,56 @@ def test_an_empty_explore_region_or_no_teleop_speed_is_refused(fleet):
 def test_landing_time_is_the_descent_plus_settling():
     config = DroneConfig(descent_mps=0.4)
     assert config.landing_s(1.2) == pytest.approx(1.2 / 0.4 + 2.0)
+
+
+@pytest.mark.parametrize(
+    "battery",
+    [
+        {"critical_s": 120.0},
+        {"critical_s": 300.0},
+        {"reserve_s": 60.0},
+        {"reserve_s": 0.0, "critical_s": 0.0},
+    ],
+)
+def test_the_critical_level_must_lie_below_the_reserve(battery):
+    """Otherwise the drone would land in place with charge enough to get home."""
+    with pytest.raises(ValueError, match="critical_s"):
+        BatteryConfig(**battery)
+    with pytest.raises(ValueError, match="critical_s"):
+        DroneConfig.from_session({"drone": {"battery": battery}}, FLIGHT, 0.354, 0.125)
+
+
+@pytest.mark.parametrize(
+    "fleet",
+    [
+        {"drone": {"takeoff_height_m": "high"}},
+        {"drone": {"climb_mps": "fast"}},
+        {"drone": {"battery": {"recharge_s": "5 min"}}},
+        {"drone": {"takeoff_height_m": True}},
+        {"drone": {"teleop_mps": False}},
+        {"drone": {"battery": {"reserve_s": True}}},
+        {"drone": {"takeoff_height_m": float("nan")}},
+        {"drone": {"explore_below_m": float("inf")}},
+        {"drone": {"battery": {"flight_time_s": float("inf")}}},
+        {"drone": {"battery": {"critical_s": float("nan")}}},
+        {"drone": {"battery": {"auto_relaunch": "yes"}}},
+        {"drone": {"battery": {"auto_relaunch": 1}}},
+        {"drone": {"height_band_m": [0.8, 1.5, 2.5]}},
+        {"drone": {"height_band_m": [0.8]}},
+        {"drone": {"height_band_m": 2.5}},
+        {"drone": {"height_band_m": [2.5, 0.8]}},
+        {"drone": {"height_band_m": [1.2, 1.2]}},
+        {"drone": {"height_band_m": [0.0, 2.5]}},
+        {"drone": {"height_band_m": ["low", 2.5]}},
+        {"drone": {"climb_mps": 0}},
+        {"drone": {"climb_mps": -0.5}},
+        {"drone": {"descent_mps": 0}},
+        {"drone": {"descent_mps": -0.4}},
+        {"drone": {"battery": {"recharge_s": -1}}},
+        {"drone": {"battery": {"route_factor": 0.9}}},
+        {"drone": {"battery": {"straight_factor": 0.5}}},
+    ],
+)
+def test_invalid_session_values_are_refused(fleet):
+    with pytest.raises(ValueError):
+        DroneConfig.from_session(fleet, FLIGHT, 0.354, 0.125)
