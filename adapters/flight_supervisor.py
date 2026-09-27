@@ -249,11 +249,8 @@ class FlightSupervisor:
         state = self.state
         if state not in (TAKING_OFF, FLYING, RETURNING, LANDING):
             return []
-        if state != FLYING:
-            self._machine.go(FLYING, inputs.now)
         self._resume_exploration = False
-        x, y, z, yaw = inputs.pose
-        return [CancelRoute(), StopExploration(), self._hold(x, y, z, yaw)]
+        return self._hover(inputs)
 
     def route_finished(
         self,
@@ -351,6 +348,12 @@ class FlightSupervisor:
     def _clear(self, code: str) -> None:
         self._alerts.pop(code, None)
 
+    def _hover(self, inputs: FlightInputs):
+        """An automatic hover preserves the intent to resume after recharge."""
+        if self.state != FLYING:
+            self._machine.go(FLYING, inputs.now)
+        return [CancelRoute(), StopExploration(), self._hold(*inputs.pose)]
+
     def _hold(self, x, y, z, yaw) -> Hold:
         self._setpoint = (x, y, z, yaw)
         return Hold(x, y, z, yaw)
@@ -435,7 +438,7 @@ class FlightSupervisor:
                     return self._emergency(
                         inputs, "battery critical during stalled landing"
                     )
-                return self.stop(inputs)
+                return self._hover(inputs)
             if not self._landing_stalled:
                 self._alert(
                     "no_safe_ground",

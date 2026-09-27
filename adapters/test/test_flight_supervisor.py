@@ -367,6 +367,44 @@ def test_emergency_after_stalled_landing_preserves_nearby_ground(distance):
     assert "no_safe_ground" not in [a.code for a in sup.alerts()]
 
 
+def test_stalled_home_landing_preserves_exploration_after_recharge_and_relaunch():
+    sup = supervisor(auto_relaunch=True)
+    t = fly(sup)
+    sup.battery.charge = 0.2
+    t += 0.2
+    sup.tick(inputs(t, pose=(300, 0, 1.3, 0), armed=True, exploring=True))
+    assert sup.state == RETURNING
+    pose = (0, 0, 1.3, 0)
+    sup.route_finished(inputs(t, pose=pose), "return_home", True, SAFE)
+    for _ in range(150):
+        t += 0.2
+        actions = sup.tick(inputs(t, pose=pose, armed=True))
+        assert Arm(False) not in actions
+        if sup.state == FLYING:
+            break
+    assert sup.state == FLYING
+    # Retry after the obstruction clears; exploration has already stopped.
+    sup.land(inputs(t, pose=pose), SAFE)
+    z = pose[2]
+    for _ in range(150):
+        t += 0.2
+        actions = sup.tick(inputs(t, pose=(0, 0, z, 0), armed=True))
+        z = max(GROUND, holds(actions)[0].z)
+        if Arm(False) in actions:
+            break
+    assert sup.state == LANDED
+    t += 300.0
+    actions = sup.tick(inputs(t), space_above_clear=True)
+    assert Arm(True) in actions
+    for _ in range(30):
+        t += 0.2
+        actions = sup.tick(inputs(t, pose=(0, 0, GROUND + 1.2, 0), armed=True))
+        if sup.state == FLYING:
+            break
+    assert sup.state == FLYING
+    assert StartExploration() in actions
+
+
 def test_critical_battery_during_sideways_landing_approach_lands_in_place():
     sup = supervisor()
     t = fly(sup)
