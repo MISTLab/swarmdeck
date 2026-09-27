@@ -198,8 +198,11 @@ void writeU32(std::ostream& output, const std::uint32_t value)
 
 void writeU64(std::ostream& output, const std::uint64_t value)
 {
-  for (unsigned int shift = 0; shift < 64; shift += 8)
-    output.put(static_cast<char>((value >> shift) & 0xff));
+  std::array<char, 8> bytes{};
+  for (unsigned int index = 0; index < bytes.size(); ++index)
+    bytes[index] = static_cast<char>((value >> (8 * index)) & 0xff);
+  // One stream operation per coordinate, rather than per byte of every voxel.
+  output.write(bytes.data(), bytes.size());
 }
 
 void writeI64(std::ostream& output, const std::int64_t value)

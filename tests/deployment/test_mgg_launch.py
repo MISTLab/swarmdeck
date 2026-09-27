@@ -68,7 +68,7 @@ def test_mola_launch_binds_exact_robot_and_mission(launch_module, monkeypatch):
     planner = next(node for node in nodes if getattr(node, "package", "") == "mgg_ros")
     overrides = planner.parameters[-1]
     assert overrides["map.backend"] == "mola_snapshot"
-    assert overrides["map.mola.peer_root"] == f"/custom/maps/{mission}/robot_2"
+    assert overrides["map.mola.peer_root"] == f"/custom/maps/{mission}/robot_2/planning"
     assert overrides["map.resolution"] == 0.20
     assert overrides["PlanningParams.global_frame_id"] == "robot_2/odom"
     assert "indexed_map_query_service" not in overrides
@@ -565,3 +565,22 @@ def test_hardware_footprint_limits_and_reverse_are_optional(launch_module):
     )
     assert settings["PlanningParams.max_footprint_step"] == pytest.approx(0.12)
     assert settings["PlanningParams.departure_reverse_allowed"] is False
+
+
+def test_hardware_launch_uses_the_same_fast_planning_root(launch_module, monkeypatch):
+    repo = Path(__file__).parents[2]
+    spec = importlib.util.spec_from_file_location(
+        "mgg_hardware_fast_root", repo / "deploy/mgg/hardware.launch.py"
+    )
+    hardware = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hardware)
+    monkeypatch.setenv(
+        "SWARMDECK_ROBOT_CONFIG", str(repo / "adapters/adapter_ros2/config/bunker.yaml")
+    )
+    monkeypatch.setenv("SWARMDECK_ROBOT_ID", "botman_0")
+    monkeypatch.setenv("SWARMDECK_PEER_NAMES", '["botman_0"]')
+    description = hardware.generate_launch_description()
+    planner = next(
+        node for node in description if getattr(node, "package", "") == "mgg_ros"
+    )
+    assert planner.parameters[-1]["map.mola.peer_root"].endswith("/botman_0/planning")

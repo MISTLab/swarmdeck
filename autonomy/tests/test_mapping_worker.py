@@ -195,7 +195,8 @@ def fake_runtime(tmp_path: Path, first_failure: str | None = None) -> Path:
                     request["map_id"] + "|" + request["mode"] + "|" +
                     str(revision["revision"])
                 ).encode()
-                Path(request["output_path"]).write_bytes(artifact)
+                if request["output_path"]:
+                    Path(request["output_path"]).write_bytes(artifact)
                 resident.add(request["map_id"])
                 response = {{
                     "protocol": 1,
@@ -237,6 +238,9 @@ def fake_runtime(tmp_path: Path, first_failure: str | None = None) -> Path:
                         response["planner_output_size_bytes"] = len(planner) + 1
                     if {first_failure!r} == "marker_hashes":
                         response["planner_output_sha256"] = "d" * 64
+                if {first_failure!r} in ("planner_only", "dual") and request.get("planner_only"):
+                    response["output_size_bytes"] = response["planner_output_size_bytes"]
+                    response["output_sha256"] = response["planner_output_sha256"]
                 if {first_failure!r} == "pending_rebuild":
                     response["planner_rebuild_pending"] = request_number == 1
                 with (root / "applies.log").open("a") as stream:
@@ -1742,3 +1746,130 @@ def test_atomic_snapshot_replacement_during_read_keeps_open_generation(tmp_path)
             return stream
 
     assert bounded_file_bytes(ReplacingPath(), 100, "snapshot") == b"old generation"
+
+
+def test_planner_only_pipeline_has_independent_atomic_product_and_retention(tmp_path):
+    peer = tmp_path / MISSION / "robot_0"
+    write_snapshot(peer, "a" * 64, [manifest("component:a", 0)])
+    worker = MolaWorker(
+        tmp_path,
+        mission_id=MISSION,
+        importer=fake_runtime(tmp_path, "planner_only"),
+        planner_maps=True,
+        planner_only=True,
+        keep_generations=2,
+    )
+    try:
+        for revision in range(4):
+            write_snapshot(
+                peer, f"{revision:064x}", [manifest("component:a", revision)]
+            )
+            worker.run_once()
+        root = peer / "planning/mola"
+        assert not (peer / "mola/index.json").exists()
+        index = json.loads((root / "index.json").read_text())
+        assert index["source_sha256"] == sha256((root / "source.json").read_bytes())
+        assert len(list((root / "components").glob("*.sdpg"))) == 2
+        assert not list((root / "components").glob("*.metricmap"))
+        assert runtime_requests(tmp_path)[0]["planner_only"] is True
+        # Native process restart reuses the committed fast product unchanged.
+        worker.close()
+        worker.run_once()
+        assert len(runtime_requests(tmp_path)) == 4
+    finally:
+        worker.close()
+
+
+def test_fast_and_archival_workers_have_separate_lifetimes_and_fail_together(
+    monkeypatch,
+):
+    calls = []
+
+    class Process:
+        exitcode = None
+
+        def start(self):
+            calls.append("archive-start")
+
+        def terminate(self):
+            calls.append("archive-stop")
+
+        def join(self, timeout):
+            calls.append("archive-join")
+
+        def is_alive(self):
+            return False
+
+    def factory(**options):
+        calls.append(options)
+
+        def run_forever(health_check=None):
+            health_check()
+            raise KeyboardInterrupt
+
+        return SimpleNamespace(run_forever=run_forever)
+
+    monkeypatch.setattr(worker_module, "MolaWorker", factory)
+    monkeypatch.setattr(
+        worker_module.multiprocessing,
+        "get_context",
+        lambda method: SimpleNamespace(Process=lambda **kw: Process()),
+    )
+    with pytest.raises(KeyboardInterrupt):
+        worker_module.run_product_workers({"planner_maps": True, "mission_id": MISSION})
+    assert calls == [
+        "archive-start",
+        {"planner_maps": True, "mission_id": MISSION, "planner_only": True},
+        "archive-stop",
+        "archive-join",
+    ]
+
+
+def test_cli_runs_and_closes_both_product_processes(tmp_path):
+    import os
+    import subprocess
+
+    peer = tmp_path / MISSION / "robot_0"
+    write_snapshot(peer, "a" * 64, [manifest("component:a", 0)])
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            str(MODULE_PATH),
+            "--maps-root",
+            str(tmp_path),
+            "--mission-id",
+            MISSION,
+            "--importer",
+            str(fake_runtime(tmp_path, "dual")),
+            "--planner-maps",
+            "--poll",
+            "0.05",
+        ],
+        env={**os.environ, "PYTHONPATH": str(MODULE_PATH.parents[4])},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if all(
+                (peer / root / "index.json").exists()
+                for root in ("mola", "planning/mola")
+            ):
+                break
+            if process.poll() is not None:
+                raise AssertionError(process.communicate())
+            time.sleep(0.05)
+        else:
+            raise AssertionError("both products were not published")
+        requests = runtime_requests(tmp_path)
+        assert {r["planner_only"] for r in requests if r.get("op") == "apply"} == {
+            False,
+            True,
+        }
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
+    for pid in runtime_starts(tmp_path):
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)

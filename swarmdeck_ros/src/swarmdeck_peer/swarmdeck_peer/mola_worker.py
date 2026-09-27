@@ -59,6 +59,8 @@ import argparse
 import concurrent.futures
 import hashlib
 import json
+import multiprocessing
+import signal
 import os
 import shutil
 import sys
@@ -334,6 +336,7 @@ class MolaWorker:
         max_maps: int = DEFAULT_MAX_MAPS,
         keep_generations: int = 2,
         planner_maps: bool = False,
+        planner_only: bool = False,
         parallel_peers: int = DEFAULT_PARALLEL_PEERS,
     ):
         if timeout_s <= 0 or poll_s <= 0 or retry_s < 0:
@@ -362,7 +365,8 @@ class MolaWorker:
         self.max_resident_points = max_resident_points
         self.max_maps = max_maps
         self.keep_generations = keep_generations
-        self.planner_maps = planner_maps
+        self.planner_maps = planner_maps or planner_only
+        self.planner_only = planner_only
         self.mission_id = _canonical_mission_id(mission_id)
         self.parallel_peers = parallel_peers
         # Per-peer native state: one ``swarmdeck-mola-import --serve`` client
@@ -403,6 +407,9 @@ class MolaWorker:
     def _map_id(peer_root: Path, component_id: str) -> str:
         peer_digest = hashlib.sha256(str(peer_root.resolve()).encode()).hexdigest()
         return f"{peer_digest}:{component_id}"
+
+    def _product_peer(self, peer: Path) -> Path:
+        return peer / "planning" if self.planner_only else peer
 
     def _published_artifacts(
         self, mola_root: Path, components_root: Path
@@ -580,7 +587,8 @@ class MolaWorker:
             "snapshot_path": str(input_path),
             "snapshot_sha256": input_sha,
             "chunks_dir": str(chunks),
-            "output_path": str(output_path),
+            "output_path": "" if self.planner_only else str(output_path),
+            "planner_only": self.planner_only,
         }
         if planner_output_path is not None:
             request["planner_output_path"] = str(planner_output_path)
@@ -713,9 +721,9 @@ class MolaWorker:
             manifests, list
         )  # narrowed by _read_snapshot; never a test predicate
 
-        mola_root = peer_root / "mola"
+        mola_root = self._product_peer(peer_root) / "mola"
         components_root = mola_root / "components"
-        mola_root.mkdir(exist_ok=True)
+        mola_root.mkdir(parents=True, exist_ok=True)
         components_root.mkdir(exist_ok=True)
         staging = mola_root / f".staging-{uuid.uuid4().hex}"
         staging.mkdir()
@@ -760,6 +768,8 @@ class MolaWorker:
                 ).encode()
                 input_path.write_bytes(input_bytes)
                 input_sha = hashlib.sha256(input_bytes).hexdigest()
+                if self.planner_only:
+                    filename = str(Path(filename).with_suffix(".sdpg"))
                 output_path = staging / filename
                 planner_path = (
                     output_path.with_suffix(".sdpg") if self.planner_maps else None
@@ -843,7 +853,8 @@ class MolaWorker:
                             "native planner artifact does not match its response"
                         )
                     planner_final = components_root / planner_path.name
-                    staged.append((planner_path, planner_final))
+                    if not self.planner_only:
+                        staged.append((planner_path, planner_final))
                     artifacts[-1]["planner"] = {
                         "path": f"components/{planner_path.name}",
                         "size_bytes": planner_size,
@@ -916,8 +927,9 @@ class MolaWorker:
             shutil.rmtree(staging, ignore_errors=True)
 
     def _prune(self, directory: Path, current: set[Path]) -> None:
+        suffix = "*.sdpg" if self.planner_only else "*.metricmap"
         previous = sorted(
-            (path for path in directory.glob("*.metricmap") if path not in current),
+            (path for path in directory.glob(suffix) if path not in current),
             key=lambda path: path.stat().st_mtime_ns,
             reverse=True,
         )
@@ -925,6 +937,8 @@ class MolaWorker:
         for path in previous[keep_previous:]:
             path.unlink(missing_ok=True)
             path.with_suffix(".sdpg").unlink(missing_ok=True)
+        if self.planner_only:
+            return
         for path in directory.glob("*.sdpg"):
             if not path.with_suffix(".metricmap").exists():
                 path.unlink(missing_ok=True)
@@ -1025,7 +1039,7 @@ class MolaWorker:
                 source_sha = hashlib.sha256(raw).hexdigest()
             except (OSError, WorkerError) as exc:
                 errors[peer] = str(exc)
-                self._write_worker_status(peer, "", errors[peer])
+                self._write_worker_status(self._product_peer(peer), "", errors[peer])
                 self._log_outcome(peer, errors[peer])
                 continue
             if self._completed.get(peer) == source_sha:
@@ -1054,7 +1068,9 @@ class MolaWorker:
                 else:
                     self._completed[peer] = outcome.source_sha256
                 self._retry_after.pop(peer, None)
-                self._write_worker_status(peer, outcome.source_sha256, "")
+                self._write_worker_status(
+                    self._product_peer(peer), outcome.source_sha256, ""
+                )
                 self._log_outcome(peer, None)
                 if (
                     identity is not None
@@ -1072,7 +1088,7 @@ class MolaWorker:
             else:
                 errors[peer] = outcome
                 self._retry_after[peer] = now + self.retry_s
-                self._write_worker_status(peer, source_sha, outcome)
+                self._write_worker_status(self._product_peer(peer), source_sha, outcome)
                 self._log_outcome(peer, outcome)
                 self._snapshot_identity.pop(peer, None)
 
@@ -1092,9 +1108,11 @@ class MolaWorker:
                 record(peer, source_sha, identity, future.result())
         return errors
 
-    def run_forever(self) -> None:
+    def run_forever(self, health_check=None) -> None:
         try:
             while True:
+                if health_check is not None:
+                    health_check()
                 self.run_once()
                 time.sleep(self.poll_s)
         finally:
@@ -1106,6 +1124,41 @@ class MolaWorker:
         for peer_root in tuple(self._runtimes):
             self._invalidate_runtime(peer_root)
         self._resident_by_peer.clear()
+
+
+def _terminate_worker(_signal, _frame):
+    # Let run_forever's finally close its native child processes.
+    raise SystemExit(0)
+
+
+def _run_archival_worker(options):
+    signal.signal(signal.SIGTERM, _terminate_worker)
+    os.nice(10)  # Fast planner subprocesses stay at the normal CPU priority.
+    MolaWorker(**options).run_forever()
+
+
+def run_product_workers(options):
+    """Independent fast/archival processes, supervised as one service lifetime."""
+    if not options["planner_maps"]:
+        MolaWorker(**options).run_forever()
+        return
+    archive = multiprocessing.get_context("spawn").Process(
+        target=_run_archival_worker, args=(options,), name="mola-archival"
+    )
+    archive.start()
+
+    def check_archive():
+        if archive.exitcode is not None:
+            raise WorkerError(f"archival worker exited ({archive.exitcode})")
+
+    try:
+        MolaWorker(**options, planner_only=True).run_forever(health_check=check_archive)
+    finally:
+        archive.terminate()
+        archive.join(timeout=5)
+        if archive.is_alive():
+            archive.kill()
+            archive.join(timeout=5)
 
 
 def _positive_int(value: str) -> int:
@@ -1204,21 +1257,24 @@ def main() -> None:
         )
     if args.mission_id is None:
         parser.error("--mission-id or SWARMDECK_MISSION_ID is required")
-    MolaWorker(
-        args.maps_root,
-        importer=args.importer,
-        timeout_s=args.timeout,
-        poll_s=args.poll,
-        retry_s=args.retry,
-        keep_generations=args.keep_generations,
-        max_output_bytes=args.max_output_bytes,
-        max_points_per_map=args.max_points_per_map,
-        max_resident_points=args.max_resident_points,
-        max_maps=args.max_maps,
-        planner_maps=args.planner_maps,
-        mission_id=args.mission_id,
-        parallel_peers=args.parallel_peers,
-    ).run_forever()
+    signal.signal(signal.SIGTERM, _terminate_worker)
+    run_product_workers(
+        dict(
+            maps_root=args.maps_root,
+            importer=args.importer,
+            timeout_s=args.timeout,
+            poll_s=args.poll,
+            retry_s=args.retry,
+            keep_generations=args.keep_generations,
+            max_output_bytes=args.max_output_bytes,
+            max_points_per_map=args.max_points_per_map,
+            max_resident_points=args.max_resident_points,
+            max_maps=args.max_maps,
+            planner_maps=args.planner_maps,
+            mission_id=args.mission_id,
+            parallel_peers=args.parallel_peers,
+        )
+    )
 
 
 if __name__ == "__main__":

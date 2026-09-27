@@ -1889,3 +1889,8 @@ def test_peer_slam_rejects_invalid_product_error(error):
     )
     with pytest.raises(ValueError, match="product error"):
         peer_status(status, "robot_0", mission)
+
+
+def test_planning_product_and_authority_cadences_fit_freshness_budget(bridge_module):
+    assert bridge_module.PRODUCT_SNAPSHOT_PERIOD_S == 0.25
+    assert bridge_module.AUTHORITY_HEARTBEAT_PERIOD_S == 0.25

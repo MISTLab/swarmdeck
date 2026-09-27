@@ -50,11 +50,19 @@ def test_restart_claim_discards_only_target_live_store(tmp_path):
         assert claim_map_epoch(tmp_path, mission, robot) == 0
         root = tmp_path / mission / robot
         (root / "snapshot.json").write_text(robot)
+        for product in ("mola", "planning/mola"):
+            (root / product).mkdir(parents=True, exist_ok=True)
+            for name in ("index.json", "source.json", "worker.json"):
+                (root / product / name).write_text(robot)
         (root / "geometry" / "old-keyframe").write_text(robot)
     old_run = read_map_epoch(tmp_path / mission / "r0")["run_id"]
     assert claim_map_epoch(tmp_path, mission, "r0") == 1
     target, peer = tmp_path / mission / "r0", tmp_path / mission / "r1"
     assert not (target / "snapshot.json").exists()
+    for product in ("mola", "planning/mola"):
+        for name in ("index.json", "source.json", "worker.json"):
+            assert not (target / product / name).exists()
+            assert (peer / product / name).read_text() == "r1"
     assert not (target / "geometry" / "old-keyframe").exists()
     assert (peer / "snapshot.json").read_text() == "r1"
     assert (peer / "geometry" / "old-keyframe").read_text() == "r1"

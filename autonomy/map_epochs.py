@@ -134,6 +134,9 @@ def claim_map_epoch(
                 "mola/index.json",
                 "mola/source.json",
                 "mola/worker.json",
+                "planning/mola/index.json",
+                "planning/mola/source.json",
+                "planning/mola/worker.json",
             ):
                 (peer_root / relative).unlink(missing_ok=True)
             directory = os.open(peer_root, os.O_RDONLY | os.O_DIRECTORY)

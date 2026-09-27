@@ -149,7 +149,7 @@ int serve(const swarmdeck_mapping::RuntimeLimits& configured_limits)
               swarmdeck_mapping::RuntimeErrorCode::InvalidRequest,
               "mode must be replace or pose_only");
         const auto output_path = request.at("output_path").get<std::string>();
-        if (output_path.empty())
+        if (output_path.empty() && !request.value("planner_only", false))
           throw swarmdeck_mapping::RuntimeError(
               swarmdeck_mapping::RuntimeErrorCode::InvalidRequest,
               "JSONL apply requires a nonempty output_path");
@@ -164,7 +164,8 @@ int serve(const swarmdeck_mapping::RuntimeLimits& configured_limits)
              request.value("component_id", ""),
              request.value("planner_output_path", ""),
              request.value("metric_resolution_m", swarmdeck_mapping::kMinMetricResolution),
-             request.value("local_robot_id", "")});
+             request.value("local_robot_id", ""),
+             request.value("planner_only", false)});
         const auto& version = report.snapshot.graph_version;
         const auto& identity = report.snapshot.identity;
         emit(

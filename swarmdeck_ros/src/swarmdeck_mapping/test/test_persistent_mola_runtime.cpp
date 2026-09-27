@@ -751,6 +751,25 @@ int main()
       if (count == 2) require(live.planner_rebuild_pending, "correction launched no background rebuild");
     }
 
+    (void)writeChunk(root / "chunks", 0.0F);
+    swarmdeck_mapping::PersistentMolaRuntime fast_runtime;
+    swarmdeck_mapping::ApplyRequest fast_request{
+        "fast", "peer/fast", swarmdeck_mapping::ApplyMode::Auto,
+        root / "snapshot0.json", source0, root / "chunks", {}, {}, root / "fast.sdpg"};
+    fast_request.planner_only = true;
+    const auto fast = fast_runtime.apply(fast_request);
+    require(fast.point_count == 0 && fast.planner_output_size_bytes > 0,
+            "planner-only request materialized metric geometry or lost its grid");
+    require(plannerMetadata(root / "fast.sdpg").at("source_point_count") == 1,
+            "planner-only request lost source provenance");
+    fast_request.request_id = "mixed";
+    fast_request.planner_only = false;
+    fast_request.planner_output_path = root / "mixed.sdpg";
+    bool mixed_rejected = false;
+    try { fast_runtime.apply(fast_request); }
+    catch (const swarmdeck_mapping::RuntimeError&) { mixed_rejected = true; }
+    require(mixed_rejected, "a metadata-only context was exposed as a metric map");
+
     bool selection_rejected = false;
     try
     {

@@ -34,7 +34,7 @@ def map_backend_parameters(robot):
         raise ValueError("SWARMDECK_MAPS_ROOT must be absolute")
     return {
         "map.backend": backend,
-        "map.mola.peer_root": str(root / mission / robot),
+        "map.mola.peer_root": str(root / mission / robot / "planning"),
         "map.resolution": 0.20,
     }
 

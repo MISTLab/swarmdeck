@@ -331,6 +331,8 @@ try
     }
     else
     {
+      if (found->second.planner_only != request.planner_only)
+        throw RuntimeError(RuntimeErrorCode::Conflict, "cannot mix planner-only and metric contexts");
       provider = found->second.provider;
       previous_planner = found->second.planner;
       previous_rebuild = found->second.rebuild;
@@ -384,7 +386,7 @@ try
   const auto reported_mode = mode;
   // Compaction merges coincident geometry across frames. A real correction
   // must recover the raw source, not move a lossy representative alone.
-  if (mode == ApplyMode::PoseOnly && prior->compaction_resolution_m > 0 &&
+  if (!request.planner_only && mode == ApplyMode::PoseOnly && prior->compaction_resolution_m > 0 &&
       !incremental_prior)
     mode = ApplyMode::Replace;
 
@@ -517,9 +519,24 @@ try
                                        : request.metric_resolution_m;
       try
       {
-        geometry = loadGeometry(
-            parsed, request.chunks_dir, limits_.max_points_per_map,
-            incremental_prior, &metric_resolution);
+        if (request.planner_only)
+        {
+          // Retain pose/evidence identities for append and correction checks,
+          // without reading, compacting or inserting metric point buffers.
+          for (const auto& source : parsed.submaps)
+          {
+            SubmapInput frame{source.external_id, {}, source.T_component_submap,
+                              source.sensor_origins_local, source.observed_at_ns,
+                              source.ray_evidence_qualified, source.geometry_revision, {}};
+            for (const auto& chunk : source.chunks)
+              frame.chunk_fingerprints.push_back(chunk.fingerprint());
+            geometry.push_back(std::move(frame));
+          }
+        }
+        else
+          geometry = loadGeometry(
+              parsed, request.chunks_dir, limits_.max_points_per_map,
+              incremental_prior, &metric_resolution);
       }
       catch (const std::length_error& error)
       {
@@ -569,7 +586,7 @@ try
                        (planner_state ? planner_state->residentUnits() : 0) +
                        (planner_rebuild ? planner_rebuild->reserved_units : 0);
     if (!resident)
-      contexts_.emplace(request.map_id, Context{provider, planner_state, candidate_points, units, planner_rebuild});
+      contexts_.emplace(request.map_id, Context{provider, planner_state, candidate_points, units, planner_rebuild, request.planner_only});
     else
     {
       auto& context = contexts_.at(request.map_id);
@@ -594,8 +611,8 @@ try
       *current,
       parsed.submaps.size(),
       current->geometry_map->point_count(),
-      artifact.size,
-      artifact.sha256,
+      request.planner_only ? planner_artifact.size_bytes : artifact.size,
+      request.planner_only ? planner_artifact.sha256 : artifact.sha256,
       planner_artifact.size_bytes,
       planner_artifact.sha256,
       static_cast<bool>(planner_rebuild)};

@@ -86,6 +86,8 @@ struct ApplyRequest
   double metric_resolution_m{kMinMetricResolution};
   // Only this robot's latest keyframe may define the local carve-reuse radius.
   std::string local_robot_id;
+  // Metadata-only provider; the only materialized product is planner_output_path.
+  bool planner_only{};
 };
 
 struct ApplyReport
@@ -143,6 +145,7 @@ class PersistentMolaRuntime
     std::size_t point_count{};
     std::size_t resident_units{};
     std::shared_ptr<PlannerRebuild> rebuild;
+    bool planner_only{};
   };
   RuntimeLimits limits_;
   // Applies hold this through publication to preserve update order. Release

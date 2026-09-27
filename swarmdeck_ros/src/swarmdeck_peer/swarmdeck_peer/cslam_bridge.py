@@ -109,7 +109,10 @@ BRIDGE_WRITTEN_FILES = ("snapshot.json", "status.json", "graph_solution.json")
 # `_snapshot`'s own 1 Hz timer: `AuthorityHeartbeatPublisher.run` publishes
 # on this period from its own thread, so a snapshot tick that never runs at
 # all (an executor starved by other callbacks) never silences the topic.
-AUTHORITY_HEARTBEAT_PERIOD_S = 1.0
+# Two independent 1 Hz gates used to add up to 2 s after a product was ready.
+# Unchanged snapshots/products retain their existing stat/revision memoization.
+PRODUCT_SNAPSHOT_PERIOD_S = 0.25
+AUTHORITY_HEARTBEAT_PERIOD_S = 0.25
 # How long the heartbeat keeps re-sending the last fresh authority while no
 # fresh one can be built. A healthy robot, parked or not, builds a fresh
 # authority every `_snapshot` tick, so this only bounds a stall: sensors, TF
@@ -684,7 +687,7 @@ class Bridge(Node):
             self.sensor_thread.start()
         self.latest_envelope = None
         self.snapshot_clock, self.snapshot_timer = create_steady_timer(
-            self, 1.0, self.snapshot
+            self, PRODUCT_SNAPSHOT_PERIOD_S, self.snapshot
         )
         self.replica_error, self.acked_revision = "", -1
         self.worker = None
@@ -1568,7 +1571,9 @@ class Bridge(Node):
                 # Advertise the newest product the MOLA worker has published,
                 # paired with the frame state of the revision it was built
                 # from; a revision without a product is never advertised.
-                product = read_published_product(self.root, memo=self._product_memo)
+                product = read_published_product(
+                    self.root / "planning", memo=self._product_memo
+                )
                 selected = product_authority_key(self.core, product)
                 if selected is not None:
                     artifact, frame = selected
@@ -1637,7 +1642,9 @@ class Bridge(Node):
         # logs an *actual* send gap on its own terms.
         # Refresh diagnostics even when re-sending an older product authority.
         # Copy rather than mutate the cached authority used by the send thread.
-        worker_status = read_worker_status(self.root)
+        worker_status = read_worker_status(
+            self.root / "planning"
+        ) or read_worker_status(self.root)
         if "peer_slam" in message:
             message = {
                 **message,

@@ -799,3 +799,15 @@ missing authority at receipt skips that report and logs it; a retained report
 is available to a new subscriber, but a disconnected or unsurveyed robot cannot
 be promised terrain protection. This is planning memory, not a replacement for
 the live tilt guard or controller collision checking.
+
+### Planner-grid freshness
+
+MGG now selects `<peer>/planning/mola` through the existing `map.mola.peer_root`
+parameter, for simulation and hardware. That product is independent of the
+archival metric map under `<peer>/mola`: its own immutable SDMGRID1 artifacts,
+source and atomic index are published while pose-correction re-carves run in the
+background. The bridge advertises the fast product's exact revision and source
+stamp, at a 0.25 s authority cadence. See `mola-runtime.md` for retention, epoch
+fencing, resource bounds and coupled deployment requirements. A cold start still
+needs its first complete carve; the latency improvement applies once an
+accumulator exists.

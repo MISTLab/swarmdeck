@@ -418,3 +418,36 @@ retain MRPT's gzip container with compression level 0: run-8 R3 spent roughly
 1.5 s compressing every metric generation. The product byte limit still applies;
 level 0 trades more storage/bandwidth for reduced publication latency. Metric
 compaction and construction remain coupled to full products at this stage.
+
+### Independent planning product
+
+With planner maps enabled, `swarmdeck-mola-worker` supervises two independent
+processes. The normal-priority planner-only loop publishes
+`<peer>/planning/mola/{source.json,index.json,components/*.sdpg}`; it never loads,
+compacts, constructs or serializes metric point buffers. It retains pose/source
+descriptors and the incremental/background planner accumulators. The archival
+loop runs at nice +10 and continues publishing the complete metric/grid product
+under `<peer>/mola`. Each loop has its own bounded native runtimes, so a slow
+archival generation does not hold the planner's publication lock. An archival
+process failure fails the supervisor too, rather than silently abandoning it.
+The two runtimes have independent memory limits: budget fleet RAM for both.
+
+Each product uses the existing immutable-artifact, source-then-index atomic
+publication protocol, its own source hash and graph revision. Both use the same
+mission/map-epoch commit fence and `keep_generations` retention. Planner-only
+retention counts `.sdpg` generations directly. Map-epoch claims unlink both live
+indexes/sources/status files; whole-mission GC already deletes the entire peer
+subtree, including `planning`. Resuming a worker with an unchanged committed
+product reuses it; a restarted native runtime rebuilds when inputs next change.
+
+The C-SLAM bridge advertises only the fast product's authority. Its cached
+snapshot/product refresh and independent authority heartbeat now run at 4 Hz,
+removing two serial 1 Hz gates (unchanged inputs remain memoized). MGG's existing
+`map.mola.peer_root` points at `<peer>/planning`. `MolaMap` reads the index/source
+and `.sdpg` only; ground, occupancy and gain queries use `NativeMolaGrid`, not the
+metric export. Thus a slower archival metric revision is never mixed into a
+planning query. UI/archive readers keep the original `<peer>/mola` root.
+`deploy/mgg/hardware.launch.py` calls the same `robot_nodes` as simulation, so
+botman and other onboard deployments use the same fast root, without hardware
+message changes. Deploy mapping worker, bridge and launch configuration together;
+an older worker cannot populate the newly selected planning root.
