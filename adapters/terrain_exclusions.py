@@ -15,6 +15,15 @@ from adapters.mapping_authority import (
 from adapters.peer_coordination import deployment_transform
 
 TTL_S = 600.0
+# A trip within this distance (metres, 3-D, in the shared frame) of an active
+# zone from any robot adds none: run 9 added a copy of (16.49, -62.04) on every
+# re-alert of a robot still tilted in place.
+DUPLICATE_ZONE_M = 1.0
+# Where the zone's centre goes: this far ahead of the base along its heading,
+# where the rock the robot tipped on lies, rather than under the robot, whose
+# own way out (backing off) then departs outward. Adapters set it from the
+# platform (``trip_zone_ahead_m``, half the robot's length in simulation).
+DEFAULT_TRIP_ZONE_AHEAD_M = 0.5
 
 
 class TerrainExclusions:
@@ -28,6 +37,15 @@ class TerrainExclusions:
         self.authority = get_mapping_authority(bridge)
         self.deployment_from_map = deployment_transform(
             config.get("deployment_start_pose")
+        )
+        try:
+            ahead = float(config.get("trip_zone_ahead_m", DEFAULT_TRIP_ZONE_AHEAD_M))
+        except (TypeError, ValueError):
+            ahead = DEFAULT_TRIP_ZONE_AHEAD_M
+        self.trip_zone_ahead_m = (
+            ahead
+            if math.isfinite(ahead) and 0.0 <= ahead <= 5.0
+            else DEFAULT_TRIP_ZONE_AHEAD_M
         )
         self.pose_type, self.array_type, self.string_type = Pose, PoseArray, String
         self.clock, self.wall_clock = time.monotonic, time.time
@@ -75,20 +93,33 @@ class TerrainExclusions:
             self.warned.add(reason)
 
     def record_trip(self):
+        """Record a zone where the robot tripped; False when none was added.
+
+        The centre is ``trip_zone_ahead_m`` ahead of the base along its
+        heading (under the base when the pose has no heading). A trip within
+        DUPLICATE_ZONE_M of an active zone adds none.
+        """
         context = self._transform()
         pose_reader = getattr(self.bridge, "_route_progress_pose", None)
         pose = pose_reader(self.frame) if callable(pose_reader) else None
         if context is None or pose is None:
             self._warn("trip pose or map transform unavailable")
-            return
+            return False
         if pose.get("z") is None:
             self._warn("trip altitude unavailable")
-            return
+            return False
         raw, frame, transform = context
-        center = transform @ np.array([pose["x"], pose["y"], pose["z"], 1.0])
+        x, y = float(pose["x"]), float(pose["y"])
+        yaw = pose.get("yaw")
+        if yaw is not None and math.isfinite(float(yaw)):
+            x += self.trip_zone_ahead_m * math.cos(float(yaw))
+            y += self.trip_zone_ahead_m * math.sin(float(yaw))
+        center = transform @ np.array([x, y, pose["z"], 1.0])
         if not np.all(np.isfinite(center)):
             self._warn("nonfinite trip position")
-            return
+            return False
+        if self._near_active_zone(frame, center[:3]):
+            return False
         self.local.append(
             {
                 "frame": frame,
@@ -98,6 +129,24 @@ class TerrainExclusions:
         )
         self._publish_local(raw)
         self.tick()
+        return True
+
+    def _near_active_zone(self, frame, center):
+        """Whether an active zone in ``frame``, from any robot, is that near."""
+        now, wall = self.clock(), self.wall_clock()
+        candidates = [
+            z["center"]
+            for z in self.local
+            if z["frame"] == frame and z["expires"] > wall
+        ]
+        for mission, zones in self.sources.values():
+            if mission == self.mission:
+                candidates.extend(
+                    c for f, c, expiry in zones if f == frame and expiry > now
+                )
+        return any(
+            math.dist(center, existing) <= DUPLICATE_ZONE_M for existing in candidates
+        )
 
     def _publish_local(self, raw):
         payload = {

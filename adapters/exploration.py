@@ -770,18 +770,24 @@ class MggExploration:
         if nav_status != "failed":
             return
         failure_reason = getattr(self.bridge, "_nav_failure_reason", None)
+        tilted = isinstance(failure_reason, str) and "tilt" in failure_reason.lower()
         if not is_physical_no_progress_failure(failure_reason):
             detail = (
                 str(failure_reason).strip()
                 if isinstance(failure_reason, str) and failure_reason.strip()
                 else "reason unavailable"
             )
+            if tilted:
+                # The tilt guard's terminal limit: the worst spots, recorded
+                # before the session stops. Run 9's robot_2 re-tripped 1.1 m
+                # from an unrecorded terminal trip 103 s later.
+                self.terrain_exclusions.record_trip()
             self.warn(f"controller failed without no-progress evidence: {detail}")
             # The controller is already terminal. Retain its exact failure
             # reason in robot telemetry while stopping the planner session.
             self._stop_without_motion(status="blocked")
             return
-        if isinstance(failure_reason, str) and "tilt" in failure_reason.lower():
+        if tilted:
             self.terrain_exclusions.record_trip()
         self.executing_plan = None
         self.executing_goal_generation = None

@@ -1688,3 +1688,10 @@ def test_route_progress_pose_retains_tf_altitude(mod):
     transform.transform.translation.z = 12.5
     bridge.tf_buffer.lookup_transform.return_value = transform
     assert bridge._route_progress_pose("other_planning_frame")["z"] == 12.5
+
+
+def test_route_progress_pose_carries_the_tf_heading(mod):
+    bridge = _bridge(mod)
+    bridge.tf_buffer.lookup_transform.return_value = _yaw_tf(math.pi / 2)
+    pose = bridge._route_progress_pose("other_planning_frame")
+    assert pose["yaw"] == pytest.approx(math.pi / 2)

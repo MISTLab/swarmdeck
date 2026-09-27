@@ -776,8 +776,24 @@ regression. Live Bistro results are in the [acceptance log](acceptance-log.md).
 ### Recoverable terrain trips: fleet no-go zones
 
 A recoverable tilt-limit, rising-tilt/no-progress or tilted-controller-recovery
-failure records the trip position before MGG is asked to replan. Terminal tilts
-still stop exploration; generic no-progress failures do not label terrain.
+failure records the trip position before MGG is asked to replan. A terminal tilt
+still stops exploration, but its position is recorded first: run 9's robot_2
+re-tripped 1.1 m from an unrecorded terminal trip 103 s later. Generic
+no-progress failures do not label terrain.
+
+The zone's centre is placed ahead of the base along its heading, where the rock
+the robot tipped on lies, by the exploration config's `trip_zone_ahead_m`: half
+the platform's length in simulation, 0.5 m by default. So backing away from the
+trip departs the zone outward. Run 9's robot_0 stood 0.5 m from a centre placed
+under an earlier trip, on a slope, and its planner found no way out. A pose
+without a heading keeps the centre under the base. A trip is placed along the
+chassis heading even when the robot was reversing.
+
+A trip within **1 m** (3-D, in the shared frame) of any robot's active zone adds
+no zone. Run 9 added a copy on every re-alert of a robot still tilted in place,
+for example three copies of (16.49, −62.04). The existing zone keeps its
+original expiry.
+
 The adapter retains each centre for **10 minutes**, publishes it to every
 participating adapter on `/swarmdeck/terrain_exclusions`, and projects it into
 each robot's own planning frame. Surveyed deployment transforms bridge unmerged
@@ -797,6 +813,18 @@ MGG integration contract (requires the matching MGG no-go consumer):
   traversal through these discs, as it does peer bodies, not merely discount
   frontier gain or reject endpoints. The older `coordination_exclusions` input
   only affects selection and is deliberately not used for terrain hazards.
+- **One radius for every zone.** The run-9 diagnosis asked for a smaller radius
+  (0.8–1.0 m) for "tilt rising" alerts than for trips. This contract cannot
+  carry one: MGG 57ab402 reads only `position.x/y` of each pose and applies
+  `no_go_radius_m` to all of them, through one `mgg::NoGoZones` reach. Nor can
+  several smaller discs stand in for one large one: a robot inside overlapping
+  discs must move away from every centre at once, which can leave it no way out.
+  So SwarmDeck publishes every zone, rising or trip, with MGG's single radius,
+  and relies on the forward centre and de-duplication above. A per-zone radius
+  needs an MGG change: a per-centre reach in `NoGoZones` (departure, edge
+  blocking and `setNoGoDiscs`), and a radius in the message. For example, a
+  second topic `no_go_zones_small` with its own `no_go_small_radius_m`, which
+  keeps this contract as is.
 
 TTL transport uses host wall time (bounded to 600 s on receipt); keep adapter
 host clocks synchronized. The receiver uses monotonic time after receipt. A

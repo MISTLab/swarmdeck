@@ -961,17 +961,21 @@ def test_sim_bad_threshold_error_explains_zero_scope(sim_module, key):
     assert "tilt_limit_deg=0 disables the whole guard" in message
 
 
-@pytest.mark.parametrize("tilt, expected", [(27, 1), (31, 0)])
-def test_mgg_records_only_recoverable_tilt_as_terrain_no_go(
-    sim_module, clock, tilt, expected
+@pytest.mark.parametrize("tilt, still_exploring", [(27, True), (31, False)])
+def test_mgg_records_recoverable_and_terminal_tilt_as_terrain_no_go(
+    sim_module, clock, tilt, still_exploring
 ):
     from unittest.mock import Mock
 
     bridge, explorer, _, _ = _exploring(sim_module)
     zones = Mock()
+    # A terminal trip is recorded before the session stops (run 9: none was).
+    zones.record_trip.side_effect = lambda: seen.append(explorer.active)
+    seen = []
     explorer.terrain_exclusions = zones
     _sim_ticks(bridge, clock, [{"roll_deg": tilt}])
     explorer.tick()
-    assert zones.record_trip.call_count == expected
+    assert seen == [True]
+    assert explorer.active is still_exploring
     explorer.tick()
-    assert zones.record_trip.call_count == expected  # once per failed controller goal
+    assert zones.record_trip.call_count == 1  # once per failed controller goal

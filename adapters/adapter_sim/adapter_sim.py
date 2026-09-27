@@ -1372,6 +1372,8 @@ def build_bridges(
                 "planar_tolerance_m": robot_spec(platform).max_step_height,
                 "max_inclination_rad": math.radians(30.0),
                 "reservation_settle_s": SIM_RESERVATION_SETTLE_S,
+                # A tilt trip's no-go centre: the front of the chassis.
+                "trip_zone_ahead_m": robot_spec(platform).length / 2.0,
                 # The simulation knows where it spawned every robot, so
                 # frontier reservations can be arbitrated in that frame while
                 # the robots' maps stay separate components.

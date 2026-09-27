@@ -1,6 +1,7 @@
 """Fleet no-go centres are transformed, latched, and expire without a new trip."""
 
 import json
+import math
 import sys
 from types import SimpleNamespace as NS
 
@@ -170,3 +171,78 @@ def test_authority_gap_holds_projection_but_never_past_receipt_ttl(fleet):
     now[0] += 590
     b[0].tick()
     assert b[1][-1][1].poses == []
+
+
+def _poses(robot):
+    return [(p.position.x, p.position.y) for p in robot[1][-1][1].poses]
+
+
+def test_zone_centre_is_ahead_of_the_base_along_its_heading(fleet):
+    _, (a, b) = fleet
+    a[0].trip_zone_ahead_m = 0.5
+    a[0].bridge._route_progress_pose = lambda frame: {
+        "x": 1.0,
+        "y": 2.0,
+        "z": -4.0,
+        "yaw": math.pi / 2,
+    }
+    assert a[0].record_trip() is True
+    ((x, y),) = _poses(a)
+    assert (x, y) == pytest.approx((1.0, 2.5))
+    wire = next(
+        msg for topic, msg, _ in a[1] if topic == "/swarmdeck/terrain_exclusions"
+    )
+    b[0].receive(wire)
+    ((x, y),) = _poses(b)
+    assert (x, y) == pytest.approx((-9.0, 2.5))
+
+
+def test_trip_zone_ahead_distance_comes_from_the_config(fleet, monkeypatch):
+    _, (a, _) = fleet
+    bridge = a[0].bridge
+    monkeypatch.setattr(
+        "adapters.terrain_exclusions.get_mapping_authority",
+        lambda bridge: NS(current=lambda: a[3]),
+    )
+    assert TerrainExclusions(bridge, {}).trip_zone_ahead_m == 0.5
+    assert (
+        TerrainExclusions(bridge, {"trip_zone_ahead_m": 0.55}).trip_zone_ahead_m == 0.55
+    )
+    for invalid in (-1, float("nan"), "far", 50):
+        assert (
+            TerrainExclusions(bridge, {"trip_zone_ahead_m": invalid}).trip_zone_ahead_m
+            == 0.5
+        )
+
+
+def test_trip_within_a_metre_of_an_active_zone_adds_none(fleet):
+    now, (a, b) = fleet
+    pose = {"x": 1.0, "y": 2.0, "z": -4.0, "yaw": 0.0}
+    a[0].trip_zone_ahead_m = 0.0
+    a[0].bridge._route_progress_pose = lambda frame: dict(pose)
+    assert a[0].record_trip() is True
+    sent = len(a[1])
+    # Still tilted in place, and 0.9 m on: the same zone.
+    assert a[0].record_trip() is False
+    pose["x"] = 1.9
+    assert a[0].record_trip() is False
+    assert len(a[0].local) == 1 and len(a[1]) == sent
+    # 1.2 m away is another place.
+    pose["x"] = 2.2
+    assert a[0].record_trip() is True
+    assert len(a[0].local) == 2
+    # A peer's active zone counts too, in the shared frame: b's odom origin is
+    # at component x = 10, so b at x = -8.9 stands 0.1 m from a's first zone.
+    for topic, msg, _ in a[1]:
+        if topic == "/swarmdeck/terrain_exclusions":
+            wire = msg
+    b[0].receive(wire)
+    b[0].trip_zone_ahead_m = 0.0
+    b[0].bridge._route_progress_pose = lambda frame: {"x": -8.9, "y": 2.0, "z": -4.0}
+    assert b[0].record_trip() is False
+    assert not b[0].local
+    # Once the zone has expired, the same place is recorded again.
+    now[0] += 600
+    a[0].tick()
+    b[0].tick()
+    assert b[0].record_trip() is True
