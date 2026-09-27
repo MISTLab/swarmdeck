@@ -63,9 +63,11 @@ built (`--build` lets `sim-up` build them).
    It waits until the products settle: no product index or snapshot changed
    for 5 s, at most 60 s. Then it takes the final snapshot, keeping its raw
    grids, and asks the throttled archival MOLA loop for a current
-   `<peer>/mola` (`archive.request`). It checks, for up to `--archive-wait`
-   (60 s), that each robot's archival index was republished or was already
-   built from the current snapshot.
+   `<peer>/mola` (`archive.request`). It records each expected robot's
+   snapshot digest at the request, then checks, for up to `--archive-wait`
+   (60 s), that every expected robot's archival index was built from that
+   snapshot or a newer one. A robot missing from the volume, or an older
+   build finishing late, does not count.
 7. **Save.** It stops the publishers first: the mapping and `peerN`
    services (`docker stop`), so no worker replaces an index or prunes an
    artifact while the volume is copied. With `--keep-stack` they stay
@@ -83,9 +85,9 @@ built (`--build` lets `sim-up` build them).
    `--attach` included; `--keep-stack` keeps it. Then it writes `metrics.json`.
 
 Steps 7 and 8 run even when the trial fails, whatever failed. Each saving
-phase (recorder stop, trajectory copy, publisher stop, maps, logs) is isolated: a failure is
-recorded in `outcome.json` and the next phase still runs, and the teardown
-runs last in any case. A trial that fails while exploring first sends
+phase (recorder stop, trajectory copy, publisher stop, maps, logs) is
+isolated: a failure is recorded in `outcome.json` and the next phase still
+runs, and the teardown runs last in any case. A trial that fails while exploring first sends
 `stop_explore`, with `--keep-stack` too, so the robots do not keep driving.
 If the simulation clock stops for 300 wall seconds, the trial fails. Nothing
 is pruned.

@@ -230,18 +230,31 @@ def wait_settled(
             state, stable_since = current, clock()
 
 
-def archive_published(before: dict, after: dict) -> dict:
-    """Per robot, whether its archival product is current after a request:
-    republished since ``before``, or already built from the snapshot."""
+def archive_published(robots, targets: dict, after: dict) -> dict:
+    """Per expected robot, whether its archival product is current.
+
+    ``targets`` is each robot's snapshot digest when the archive was
+    requested. A robot counts once its archival index was built from that
+    snapshot, or from the newer one it holds now; a build from an older
+    snapshot finishing late does not. A robot missing from ``after`` or
+    without a target stays False.
+    """
     result = {}
-    for robot, now in after.items():
+    for robot in robots:
+        now = after.get(robot) or {}
         archive = now.get("archive") or {}
-        previous = (before.get(robot) or {}).get("archive") or {}
-        result[robot] = bool(archive) and (
-            archive.get("sha256") != previous.get("sha256")
-            or archive.get("source_sha256") == now.get("snapshot_sha256")
+        source = archive.get("source_sha256")
+        target = targets.get(robot)
+        result[robot] = bool(target and source) and source in (
+            target,
+            now.get("snapshot_sha256"),
         )
     return result
+
+
+def all_published(published: dict) -> bool:
+    """True only for a non-empty set of robots all published."""
+    return bool(published) and all(published.values())
 
 
 def read_trajectory(path: Path):
@@ -790,10 +803,16 @@ class Trial:
         self.maps_report.setdefault("settled", []).append(settled)
         return settled
 
-    def request_archive(self):
+    def request_archive(self, sleep=time.sleep):
         """Ask the throttled archival loop for a current ``<peer>/mola`` and
-        check each robot's publication, within ``--archive-wait``."""
+        check, for every expected robot, that it was built from the snapshot
+        it had at the request (or a newer one), within ``--archive-wait``."""
         before = self.product_state()
+        targets = {
+            robot: (before.get(robot) or {}).get("snapshot_sha256")
+            for robot in self.robots
+        }
+        self.maps_report["archive_targets"] = targets
         self.docker(
             "exec",
             self.container("mapping"),
@@ -805,11 +824,13 @@ class Trial:
             timeout=60,
         )
         deadline = time.monotonic() + self.args.archive_wait
-        published = archive_published(before, before)
-        while not all(published.values()) and time.monotonic() < deadline:
-            time.sleep(2.0)
+        published = archive_published(self.robots, targets, before)
+        while not all_published(published) and time.monotonic() < deadline:
+            sleep(2.0)
             try:
-                published = archive_published(before, self.product_state())
+                published = archive_published(
+                    self.robots, targets, self.product_state()
+                )
             except (subprocess.SubprocessError, ValueError) as exc:
                 print(f"{self.label}: product state unavailable: {exc}")
         self.maps_report["archive_published"] = published

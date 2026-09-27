@@ -628,28 +628,75 @@ def test_products_settle_once_unchanged_for_the_settle_time():
     assert not settled and 60.0 <= clock[0] < 65.0
 
 
-def test_archive_publication_is_a_new_index_or_one_already_current():
-    before = {
-        "robot_0": {
-            "snapshot_sha256": "s1",
-            "archive": {"sha256": "i1", "source_sha256": "s0"},
-        },
-        "robot_1": {
-            "snapshot_sha256": "s1",
-            "archive": {"sha256": "i2", "source_sha256": "s1"},
-        },
-        "robot_2": {
-            "snapshot_sha256": "s1",
-            "archive": {"sha256": "i3", "source_sha256": "s0"},
-        },
+def product(snapshot, archive_source):
+    return {
+        "snapshot_sha256": snapshot,
+        "archive": (
+            None
+            if archive_source is None
+            else {"sha256": "i-" + archive_source, "source_sha256": archive_source}
+        ),
     }
-    after = json.loads(json.dumps(before))
-    after["robot_0"]["archive"] = {"sha256": "i9", "source_sha256": "s1"}
-    assert sim_trial.archive_published(before, after) == {
-        "robot_0": True,  # republished
-        "robot_1": True,  # was already built from the current snapshot
-        "robot_2": False,  # still the stale product
+
+
+ROBOTS = ["robot_0", "robot_1", "robot_2"]
+
+
+def test_archive_publication_needs_the_target_snapshot_of_every_robot():
+    targets = {"robot_0": "s1", "robot_1": "s1", "robot_2": "s1"}
+    after = {
+        "robot_0": product("s1", "s1"),  # republished from the target
+        "robot_1": product("s1", "s0"),  # a stale in-flight build finished
+        "robot_2": product("s2", "s2"),  # moved on: built from a newer one
     }
+    assert sim_trial.archive_published(ROBOTS, targets, after) == {
+        "robot_0": True,
+        "robot_1": False,
+        "robot_2": True,
+    }
+
+
+def test_a_disappearing_peer_or_an_empty_state_is_never_published():
+    targets = {robot: "s1" for robot in ROBOTS}
+    after = {"robot_0": product("s1", "s1"), "robot_1": product("s1", "s1")}
+    published = sim_trial.archive_published(ROBOTS, targets, after)
+    assert published == {"robot_0": True, "robot_1": True, "robot_2": False}
+    assert sim_trial.archive_published(ROBOTS, targets, {}) == dict.fromkeys(
+        ROBOTS, False
+    )
+    # No snapshot at the request: no target, nothing counts as published.
+    assert sim_trial.archive_published(
+        ["robot_0"], {"robot_0": None}, {"robot_0": product(None, None)}
+    ) == {"robot_0": False}
+    assert not sim_trial.all_published({})
+
+
+def test_request_archive_polls_until_every_expected_robot_is_current(tmp_path):
+    trial = sim_trial.Trial(run_args(tmp_path, "--archive-wait", "10"))
+    trial.run.mkdir(parents=True)
+    trial.robots = ["robot_0", "robot_1"]
+    states = iter(
+        [
+            # At the request: robot_0's archive is stale, robot_1 current.
+            {"robot_0": product("s1", "s0"), "robot_1": product("t1", "t1")},
+            # robot_1 disappears from the volume; robot_0 not yet rebuilt.
+            {"robot_0": product("s1", "s0")},
+            {"robot_0": product("s1", "s1")},
+            {"robot_0": product("s1", "s1"), "robot_1": product("t1", "t1")},
+        ]
+    )
+    trial.product_state = lambda: next(states)
+    calls = []
+    trial.docker = lambda *arguments, **kwargs: calls.append(arguments)
+    sleeps = []
+    trial.request_archive(sleep=sleeps.append)
+    assert trial.maps_report["archive_targets"] == {"robot_0": "s1", "robot_1": "t1"}
+    assert trial.maps_report["archive_published"] == {
+        "robot_0": True,
+        "robot_1": True,
+    }
+    assert len(sleeps) == 3
+    assert calls[0][0] == "exec"
 
 
 def make_tgz(path, root, mission):
