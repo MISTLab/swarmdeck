@@ -307,9 +307,11 @@ export const actions = {
     if (!fleet.isEnabled(robotId)) return;
     sendAction({ type: 'return_home', robot_id: robotId });
   },
-  drive(robotId: string, linear: number, angular: number) {
+  /** `vertical` (m/s, up positive) is a drone's Move up / Move down; ground robots leave it out. */
+  drive(robotId: string, linear: number, angular: number, vertical?: number) {
     if (!fleet.isEnabled(robotId)) return;
-    sendAction({ type: 'drive', robot_id: robotId, payload: { linear, angular } });
+    const payload = vertical === undefined ? { linear, angular } : { linear, angular, vertical };
+    sendAction({ type: 'drive', robot_id: robotId, payload });
   },
   selectRobots(ids: string[]) {
     sendAction({ type: 'select_robots', robot_ids: ids });
@@ -358,6 +360,19 @@ export const actions = {
       action,
       ...(height !== undefined ? { height } : {})
     });
+  },
+  takeoff(robotId: string) {
+    if (!fleet.isEnabled(robotId)) return;
+    sendAction({ type: 'flight_command', robot_id: robotId, action: 'takeoff' });
+  },
+  land(robotId: string) {
+    if (!fleet.isEnabled(robotId)) return;
+    sendAction({ type: 'flight_command', robot_id: robotId, action: 'land' });
+  },
+  /** End a drone's "Explore here" task and send it back to scouting. */
+  resumeScouting(robotId: string) {
+    if (!fleet.isEnabled(robotId)) return;
+    sendAction({ type: 'flight_command', robot_id: robotId, action: 'resume_scouting' });
   },
   /**
    * Simulation only. The map clears through the ordinary patch path once the

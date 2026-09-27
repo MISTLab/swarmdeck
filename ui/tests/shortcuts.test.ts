@@ -4,7 +4,8 @@ import test from 'node:test';
 import {
   expandedVideoEscape,
   expandedVideoTogglesGoal,
-  isGoalShortcut
+  isGoalShortcut,
+  verticalKey
 } from '../src/lib/components/controls/shortcuts.ts';
 
 test('g arms the goal, with or without shift or another layout', () => {
@@ -30,4 +31,19 @@ test('in the expanded video, G arms only for a camera-goal robot but always disa
   assert.equal(expandedVideoTogglesGoal(false, true), true);
   assert.equal(expandedVideoTogglesGoal(false, false), false);
   assert.equal(expandedVideoTogglesGoal(true, false), true);
+});
+
+test('R and Page Up move a drone up, F and Page Down move it down', () => {
+  assert.equal(verticalKey({ key: 'r', code: 'KeyR' }), 'rise');
+  assert.equal(verticalKey({ key: 'R', code: 'KeyR' }), 'rise');
+  assert.equal(verticalKey({ key: 'PageUp', code: 'PageUp' }), 'rise');
+  assert.equal(verticalKey({ key: 'f', code: 'KeyF' }), 'descend');
+  assert.equal(verticalKey({ key: 'PageDown', code: 'PageDown' }), 'descend');
+});
+
+test('drive keys and browser combinations are not vertical keys', () => {
+  assert.equal(verticalKey({ key: 'w', code: 'KeyW' }), null);
+  assert.equal(verticalKey({ key: 'ArrowUp', code: 'ArrowUp' }), null);
+  assert.equal(verticalKey({ key: 'r', code: 'KeyR', ctrlKey: true }), null);
+  assert.equal(verticalKey({ key: 'f', code: 'KeyF', metaKey: true }), null);
 });
