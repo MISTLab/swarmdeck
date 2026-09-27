@@ -474,6 +474,24 @@ class DroneBridge(RobotBridge):
             self._rejoin_if_exploring()
         self._probe_home_route(now)
 
+    def flight_home_goal(self, goal):
+        """Objective-planning hook: the home a drone flies to is its pad at
+        take-off height, where it hovered after take-off. MGG's aerial graph
+        cannot link the pad on the ground; the landing that follows arrival
+        descends vertically. Absolute, so applying it twice changes nothing."""
+        if goal is None:
+            return None
+        config = self.flight_config
+        if self._pad is not None:
+            z = self._pad[2] + config.takeoff_height_m
+        else:
+            z = (
+                float(goal.get("z", 0.0))
+                + config.base_height_m
+                + config.takeoff_height_m
+            )
+        return {**goal, "z": z}
+
     def map_epoch_advanced(self) -> None:
         """Mapping-authority hook, under the goal lock, after an epoch
         advance cancelled the goal. A return home (queued, planning or

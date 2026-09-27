@@ -1198,3 +1198,20 @@ def test_an_equal_id_ego_restart_recovers_by_timeout_and_replan(
         assert ego(8, 1.3 + 0.2 * step) == STATUS_EGO
         bridge._ego_tick()
     assert bridge.nav_status == "active"
+
+
+# ------------------------------------------------ Task 15 fix round 3
+
+
+def test_the_home_goal_is_the_pad_at_take_off_height(drone_module, sim_module):
+    """Step 9: MGG's aerial graph cannot link the pad at ground height."""
+    bridge = make_bridge(drone_module, sim_module)
+    home = {"x": 0.9, "y": -0.1, "z": 0.06, "yaw": 0.2, "frame_id": "robot_4/odom"}
+    lifted = bridge.flight_home_goal(home)
+    assert lifted == {**home, "z": pytest.approx(0.125 + 1.2)}
+    assert bridge.flight_home_goal(lifted) == lifted  # idempotent
+    assert home["z"] == 0.06  # not modified in place
+    assert bridge.flight_home_goal(None) is None
+    # Before the first odometry the pad is unknown: lift the goal itself.
+    bridge._pad = None
+    assert bridge.flight_home_goal(home)["z"] == pytest.approx(0.06 + 0.125 + 1.2)

@@ -107,6 +107,8 @@ def rig(monkeypatch, responder):
     bridge.node.create_client.return_value = client
     bridge.node.get_clock().now().to_msg.return_value = NS(sec=12, nanosec=34)
     bridge.node.create_timer.return_value = Mock()
+    # A ground robot: no flight hook for its home goal.
+    bridge.flight_home_goal = None
 
     def cancel_goal():
         with bridge._goal_lock:
@@ -595,3 +597,75 @@ def test_no_home_means_no_probe(monkeypatch):
     outcome, _reason, plan = planner.probe_home_route()
     assert outcome == "failed" and plan is None
     client.call_async.assert_not_called()
+
+
+def drone_home(goal):
+    """A drone's home goal: its pad, at take-off height (Task 15 fix round 3)."""
+    return {**goal, "z": 1.32}
+
+
+def home_authority():
+    current = authority()
+    current["home"] = {
+        "keyframe_id": "home",
+        "T_navigation_home": [
+            [1.0, 0.0, 0.0, -3.0],
+            [0.0, 1.0, 0.0, 2.0],
+            [0.0, 0.0, 1.0, 0.06],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+    }
+    return current
+
+
+def test_a_drone_flies_home_to_its_pad_at_take_off_height(monkeypatch):
+    seen = []
+    bridge, planner, _ = rig(
+        monkeypatch, lambda request: (seen.append(request) or response_for(request))
+    )
+    bridge.flight_home_goal = drone_home
+    current = home_authority()
+    planner.authority_reader = NS(current=lambda: current)
+    assert planner.return_home()
+    goal = seen[0].goal.position
+    assert (goal.x, goal.y, goal.z) == (-3.0, 2.0, 1.32)
+
+
+def test_a_drones_home_route_is_probed_at_take_off_height(monkeypatch):
+    seen = []
+    bridge, planner, _ = rig(
+        monkeypatch, lambda request: (seen.append(request) or response_for(request))
+    )
+    bridge.flight_home_goal = drone_home
+    current = home_authority()
+    planner.authority_reader = NS(current=lambda: current)
+    outcome, _reason, _plan = planner.probe_home_route()
+    assert outcome == "ready"
+    goal = seen[0].goal.position
+    assert (goal.x, goal.y, goal.z) == (-3.0, 2.0, 1.32)
+    # Without an authority home, the configured home is lifted as well.
+    planner.authority_reader = NS(current=lambda: authority())
+    planner.home = {"x": 3.0, "y": 0.0}
+    planner.probe_home_route()
+    assert (seen[1].goal.position.x, seen[1].goal.position.z) == (3.0, 1.32)
+
+
+def test_a_drones_home_stays_lifted_when_the_authority_goes_stale(monkeypatch):
+    calls = []
+    current = [home_authority()]
+
+    def respond(request):
+        calls.append(request)
+        if len(calls) == 1:
+            current[0] = {**home_authority(), "mapping_graph_revision": 4}
+            stale = response_for(request)
+            stale.status = Response.STALE_REVISION
+            return stale
+        return response_for(request)
+
+    bridge, planner, _ = rig(monkeypatch, respond)
+    bridge.flight_home_goal = drone_home
+    planner.authority_reader = NS(current=lambda: current[0])
+    assert planner.return_home()
+    assert [c.mapping_graph_revision for c in calls] == [3, 4]
+    assert [c.goal.position.z for c in calls] == [1.32, 1.32]

@@ -171,6 +171,14 @@ class MggObjectivePlanning:
         except (TypeError, ValueError):
             return None
 
+    def _home_goal(self, authority, fallback):
+        """The home goal: the authority's home, else `fallback`. A bridge
+        with a `flight_home_goal` hook (a drone) moves it where it can fly
+        to: its pad at take-off height, which MGG's aerial graph can link."""
+        goal = self._authority_home(authority) or fallback
+        hook = getattr(self.bridge, "flight_home_goal", None)
+        return hook(goal) if callable(hook) and goal is not None else goal
+
     def _goal_in_frame(self, goal, authority):
         if not isinstance(goal, dict):
             raise ValueError("objective goal is required")
@@ -313,9 +321,7 @@ class MggObjectivePlanning:
         """
         authority = deepcopy(self._authority() or {})
         try:
-            goal = self._goal_in_frame(
-                self._authority_home(authority) or self.home, authority
-            )
+            goal = self._goal_in_frame(self._home_goal(authority, self.home), authority)
         except (KeyError, TypeError, ValueError) as exc:
             return "failed", str(exc), None
         return self._call_once("return_home", goal, None, authority=authority)
@@ -456,7 +462,7 @@ class MggObjectivePlanning:
         else:
             probe = None
             if claim.objective == "return_home":
-                goal = self._authority_home(authority) or goal or self.home
+                goal = self._home_goal(authority, goal or self.home)
             try:
                 goal = self._goal_in_frame(goal, authority)
             except ValueError as exc:
@@ -475,7 +481,7 @@ class MggObjectivePlanning:
             if outcome == "stale":
                 authority = self._authority() or {}
                 if claim.objective == "return_home":
-                    goal = self._authority_home(authority) or goal
+                    goal = self._home_goal(authority, goal)
                 try:
                     goal = self._goal_in_frame(goal, authority)
                 except ValueError as exc:
@@ -569,7 +575,7 @@ class MggObjectivePlanning:
                     self._controller_attempts += 1
                 authority = self._authority() or {}
                 if objective == "return_home":
-                    goal = self._authority_home(authority) or goal
+                    goal = self._home_goal(authority, goal)
                 try:
                     goal = self._goal_in_frame(goal, authority)
                 except ValueError as exc:
