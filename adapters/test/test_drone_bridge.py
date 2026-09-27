@@ -208,6 +208,55 @@ def test_an_ego_failure_fails_the_route_for_replanning(drone_module, sim_module)
     assert bridge._nav_failure_reason.startswith("trajectory failed")
 
 
+def test_a_failed_flight_route_during_exploration_arms_no_ground_escape(
+    drone_module, sim_module
+):
+    """The ground robots' wedge escape (a blind reverse) and its controller-
+    class exemptions live in RobotBridge._finish_goal, which a drone's EGO
+    routes never reach: a failed route while exploring leaves no escape
+    armed and drives nothing, and hands the failure to exploration."""
+    bridge = make_bridge(drone_module, sim_module)
+    bridge._escape_from = None
+    bridge.exploration = MagicMock(active=True)
+    bridge.follow_path(plan())
+    bridge._goal_handle._planning_since = time.monotonic() - 10.0
+    bridge._ego_state = "GEN_NEW_TRAJ"
+    bridge._ego_tick()
+    assert bridge.nav_status == "failed"
+    assert bridge._escape_from is None
+    bridge.pub_cmd.publish.assert_not_called()
+    bridge.exploration.controller_finished.assert_called_once_with()
+
+
+def test_a_drones_route_failures_replan_as_physical_not_controller_or_tilt(
+    drone_module,
+):
+    """Every reason a drone route fails with (or is refused with) is read by
+    exploration as MGG's route being at fault, or is terminal: none is the
+    ground controller's patience class, whose latch and escape rules are
+    Nav2's, and none mentions tilt, which would record a terrain trip."""
+    from adapters.ego_route import (
+        NO_PROGRESS_REASON,
+        NOT_TAKEN_REASON,
+        TRAJECTORY_FAILED_REASON,
+    )
+    from adapters.exploration import is_physical_no_progress_failure
+    from adapters.navigation_result import is_recoverable_controller_failure
+
+    replanned = [
+        TRAJECTORY_FAILED_REASON.format(seconds=3),
+        NOT_TAKEN_REASON.format(seconds=3),
+        NO_PROGRESS_REASON.format(best=2.0, seconds=20),
+        drone_module.SETPOINT_WAITING_REASON.format(seconds=5),
+        "trajectory failed: occupied start, bounded retreat complete; replanning",
+    ]
+    for reason in replanned:
+        assert is_physical_no_progress_failure(reason), reason
+    for reason in [*replanned, LANDED_REASON]:
+        assert not is_recoverable_controller_failure(reason), reason
+        assert "tilt" not in reason.lower(), reason
+
+
 def test_link_loss_keeps_scouting_and_flying_its_route(drone_module, sim_module):
     from adapters.session import _stop_teleop_on_disconnect
 
