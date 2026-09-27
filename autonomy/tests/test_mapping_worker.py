@@ -195,6 +195,8 @@ def fake_runtime(tmp_path: Path, first_failure: str | None = None) -> Path:
                     request["map_id"] + "|" + request["mode"] + "|" +
                     str(revision["revision"])
                 ).encode()
+                if {first_failure!r} == "parked_rebuild":
+                    artifact = b"stable planner content"
                 if request["output_path"]:
                     Path(request["output_path"]).write_bytes(artifact)
                 resident.add(request["map_id"])
@@ -238,9 +240,11 @@ def fake_runtime(tmp_path: Path, first_failure: str | None = None) -> Path:
                         response["planner_output_size_bytes"] = len(planner) + 1
                     if {first_failure!r} == "marker_hashes":
                         response["planner_output_sha256"] = "d" * 64
-                if {first_failure!r} in ("planner_only", "dual") and request.get("planner_only"):
+                if {first_failure!r} in ("planner_only", "dual", "parked_rebuild") and request.get("planner_only"):
                     response["output_size_bytes"] = response["planner_output_size_bytes"]
                     response["output_sha256"] = response["planner_output_sha256"]
+                if {first_failure!r} == "parked_rebuild":
+                    response["planner_rebuild_pending"] = request_number < 4
                 if {first_failure!r} == "pending_rebuild":
                     response["planner_rebuild_pending"] = request_number == 1
                 with (root / "applies.log").open("a") as stream:
@@ -1873,3 +1877,32 @@ def test_cli_runs_and_closes_both_product_processes(tmp_path):
     for pid in runtime_starts(tmp_path):
         with pytest.raises(ProcessLookupError):
             os.kill(pid, 0)
+
+
+def test_parked_rebuild_reuses_unchanged_planner_artifact_and_index(tmp_path):
+    peer = tmp_path / MISSION / "robot_0"
+    write_snapshot(peer, "a" * 64, [manifest("component:a", 0)])
+    worker = MolaWorker(
+        tmp_path,
+        mission_id=MISSION,
+        importer=fake_runtime(tmp_path, "parked_rebuild"),
+        planner_only=True,
+    )
+    try:
+        worker.run_once()
+        root = peer / "planning/mola"
+        original = (root / "index.json").read_bytes()
+        identity = (root / "index.json").stat().st_ino
+        for _ in range(2):
+            assert worker.run_once() == {}
+            assert (root / "index.json").read_bytes() == original
+            assert (root / "index.json").stat().st_ino == identity
+            assert len(list((root / "components").glob("*.sdpg"))) == 1
+        worker.run_once()  # completion changes status, not the artifact generation
+        artifact = json.loads((root / "index.json").read_bytes())["artifacts"][0]
+        assert not artifact["planner_rebuild_pending"]
+        assert artifact["path"] == json.loads(original)["artifacts"][0]["path"]
+        worker.run_once()
+        assert len(runtime_requests(tmp_path)) == 4
+    finally:
+        worker.close()

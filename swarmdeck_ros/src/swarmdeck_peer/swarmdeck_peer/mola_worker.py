@@ -852,6 +852,25 @@ class MolaWorker:
                         raise WorkerError(
                             "native planner artifact does not match its response"
                         )
+                    if (
+                        self.planner_only
+                        and prior is not None
+                        and prior.get("manifest_sha256") == manifest_sha
+                        and prior.get("planner", {}).get("sha256") == planner_sha
+                        and self._artifact_matches(mola_root, prior)
+                        and self._planner_matches(mola_root, prior)
+                    ):
+                        # Polling a pending rebuild must not mint generations
+                        # for identical bytes (MGG hashes/decodes every new index).
+                        staged.pop()
+                        artifacts[-1] = {
+                            **prior,
+                            "planner_rebuild_pending": response.get(
+                                "planner_rebuild_pending"
+                            )
+                            is True,
+                        }
+                        continue
                     planner_final = components_root / planner_path.name
                     if not self.planner_only:
                         staged.append((planner_path, planner_final))
@@ -862,6 +881,27 @@ class MolaWorker:
                         "source_sha256": input_sha,
                         "source_snapshot_id": snapshot_id,
                     }
+
+            if published and artifacts == list(published.values()):
+                prior_index = json.loads(
+                    _bounded_file_bytes(
+                        mola_root / "index.json", MAX_SNAPSHOT_BYTES, "MOLA index"
+                    )
+                )
+                if prior_index.get("source_sha256") == source_sha:
+                    with map_epoch_lock(peer_root):
+                        if read_map_epoch(peer_root) != lifetime:
+                            raise WorkerError(
+                                "robot map epoch advanced during native build"
+                            )
+                        assert_map_epoch_dependencies(peer_root, dependencies)
+                    return ProcessResult(
+                        False,
+                        snapshot_id,
+                        len(manifests),
+                        source_sha,
+                        any(a.get("planner_rebuild_pending", False) for a in artifacts),
+                    )
 
             # source.json and index.json are written and fsynced into the
             # staging directory first; under map_epoch_lock only renames and
