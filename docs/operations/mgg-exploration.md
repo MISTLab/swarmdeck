@@ -26,7 +26,26 @@ is called merely by launching the dashboard or containers.
 
 MGG is built from the `ros2` branch of
 [MGGPlanner](https://github.com/MISTLab/MGGPlanner), currently pinned at commit
-`4777a174a6028ee5a11017e84be551d49a222223` (MOLA grid cells in a flat hash table,
+`d033f6c2a2156df2fa46ef8b2fe582e6df5e8f1c` (a frontier tour that orders the robot's
+frontier clusters, on by default, and a fleet auction over them, off until SwarmDeck
+stops leasing MGG exploration targets: `SWARMDECK_MGG_TOUR` and `SWARMDECK_MGG_FLEET`
+in the `mgg` service; the run-8 fixes: an outward, de-duplicated local lattice, a
+bounded heading penalty, a low-gain handoff, a bounded global search, quarantined
+roadmaps re-admitted, and `no_go_zones`; the run-10 fixes: heading-aligned
+lattice body sweeps, a low-gain handoff the tour no longer blocks (tour cluster
+floor 9000), a robust ground slope, a bounded no-go escape, narrow ends that need
+a way back, and peer frontiers scored from their owner's counts; the keyframe
+source named explicitly (`roadmap_rebuild.graph_solution`, `roadmap_rebuild.robot_id`,
+passed by the launch), with an error when it cannot be read; the run-10b fixes: a
+tour route that cannot be driven sets its target aside and keeps the local path,
+teammates' bodies close roadmap edges for each search (a Navigate or Return Home
+blocked only by a teammate answers BLOCKED), the tour counts only real progress
+toward its target, and a set-aside target stays aside for its retry period; the run-11 fixes: no
+route is sent that ends within the controller's goal tolerance (`reach_distance`,
+which MGG and PCI must share), a target the robot already stands on is set aside
+with a growing retry, and the greedy search skips frontiers within that tolerance; the drone-scout planner
+hooks (exploration region, flight reach, aerial home anchor, leaving the fleet,
+`planner_config_state`), which ground robots do not use; MOLA grid cells in a flat hash table,
 see [performance](performance.md), and roadmap sharing between planners with live
 transforms, see "Roadmap sharing" below; exploration paths join the roadmap at
 their first linkable pose, and path ends keep room for a ground robot to turn plus
@@ -35,8 +54,9 @@ see "Route-end clearance" below; routes cannot cross ground sloping sideways pas
 `max_cross_slope`, and exploration paths turn sharply only on level ground with room
 to turn in place; the ground under the whole footprint must not tilt or step too far,
 a boxed-in robot drives straight out, a ground robot never drives or turns onto
-unobserved ground except in the blind disk at its start, its gain counts only up
-to 0.8 m above its floor and paths prefer its current heading, see "Slopes and
+unobserved ground except in the blind disk at its start (a short gap between
+observed ground on a ramp counts as ground), its gain is cast from its lidar's
+mount height and paths prefer its current heading, see "Slopes and
 turns" below; merged peers' frontiers are re-checked only near the robot, see
 "Roadmap sharing" below; the global graph is
 rebuilt from the robot's own trajectory when it cannot reach the robot, see
@@ -81,16 +101,62 @@ does not use its odometry proximity or stall watchdog to replace a path while
 the controller is still executing it.
 
 After the controller reports success, the adapter releases the peer reservation
-and calls `pci_replan` for the next path. A controller failure also releases the
-reservation, but enters bounded recovery. The default permits two replacement
-paths, which means at most three failed movement attempts including the original
-path. Replacement planning has a 15-second recovery window; a controller action
-already executing can finish, but a subsequent failure cannot extend that window.
-Publishing or accepting a replacement path does not reset
-this budget; only an actual controller success clears it. A rejected replan,
-an unavailable replan service, expiry of the recovery deadline, or the third
-controller failure changes the robot to **EXPLORE BLOCKED**. The operator can
-press Explore again to begin a new session after correcting the cause.
+and calls `pci_replan` for the next path. Physical no-progress failures and
+recognised controller rejection/patience failures release the reservation and
+enter the same bounded recovery. The controller class includes
+`FAILED_TO_MAKE_PROGRESS`, `Controller patience exceeded`, `No valid trajectories`
+and `NO_VALID_CONTROL` / `No valid control`. Typed Nav2 results are decoded using
+the installed action constants. A FollowPath `error_code=104` segment, if present,
+is recognised with or without a preceding semicolon-separated message, including
+the message-less patience failure seen in run 10b. Humble's FollowPath has no
+`error_code`, so only textual diagnostics apply there. These controller failures
+do not by themselves prove a physical stall or label terrain.
+
+The default permits two replacement paths, which means at most three failed
+movement attempts including the original path, shared across both failure
+classes. Each retry requests a fresh MGG plan through `pci_replan`, subject to
+MGG's collision checks (including peer bodies) and the adapter's peer reservation
+and goal-ownership checks; the adapter never resubmits the failed path.
+Controller rejection/patience recovery also suppresses simulation's blind wedge
+reverse while exploration is active. Existing physical no-progress wedge escape
+and escape outside exploration are unchanged. Global-route peer-body validation
+belongs to MGG, not this retry policy.
+Each failed movement starts a new 15-second replacement-planning window; time
+spent executing a path does not consume the next window. Publishing or accepting
+a replacement path does not reset the attempt budget; only an actual controller
+success clears it. A rejected replan, an unavailable replan service, expiry of
+the recovery deadline, or the third failed movement changes the robot to
+**EXPLORE BLOCKED**. The exact controller reason is retained in navigation
+telemetry and included in retry/exhaustion logs.
+
+Terminal tilt limits still record the terrain trip and stop exploration.
+Transport, ownership and goal-generation failures, cancellations, and unknown
+or unavailable reasons do not acquire movement retries. In simulation, a
+lost-monitoring or unknown-status latch also makes a controller-class failure
+terminal when its recorded goal generation matches the failing goal; a latch
+without goal identity is treated as applying to the current goal. Every path
+of one exploration session shares a goal generation, so a latch anywhere in a
+session makes that session's later controller-class failures terminal; a latch
+from an earlier generation (a previous Explore session or a cancelled goal)
+does not block controller retries. This gate never applies
+to physical no-progress or tilted-recovery failures. Controller-class failures
+at terminal tilt still record the trip and stop, regardless of the latch's age.
+The latch still suppresses simulation's automatic reverse recovery as before.
+The operator can press
+Explore again to begin a new session after correcting the cause.
+
+One exception to the recovery deadline: the robot stands inside a no-go zone
+(within `no_go_reach_m`, default 2.2 m, of a centre published to its MGG: the
+1.5 m radius plus the largest simulated planning footprint's half-diagonal,
+checked by `tests/deployment/test_mgg_launch.py`), and
+PCI reports `waiting` with "no path … retrying". The recovery then gets
+another 15-second window each time the deadline passes, and waits for PCI's own
+retry, instead of stopping the session. Run 9's robot_0 stood inside a tilt-trip
+zone on a slope: PCI retried after 1, 4 and 8 s, and the deadline stopped
+exploration in between. The attempt count is unchanged, a later controller
+failure still counts against it, and an operator command or a `blocked`/`complete`
+planner status still ends the session. Once the zone expires (10 minutes), the
+next deadline applies as usual.
 
 An empty native plan, or a path ending within PCI's minimum progress distance
 (`reach_distance`, 0.3 m by default), is not arrival evidence and does not declare exploration
@@ -508,11 +574,18 @@ critic yet.
   drop. Without a keyframe trajectory this does not apply.
 - **Measured tilt at the robot:** where the slope at the robot's own position is
   unknown, MGG uses the tilt from its odometry, if that is below 8 degrees.
-- **Gain height cap:** a ground robot's gain counts only up to
-  `PlanningParams.gain_max_height_above_ground` (default 0.8 m, 0 = off) above
-  its floor. The planner grid leaves the air above that unknown even in explored
-  rooms, so counting it made explored rooms look unexplored. Aerial robots are
-  unchanged.
+- **Gain from the lidar:** a ground robot's gain rays start at its lidar,
+  `SensorParams.<sensor>.mount_height` over the ground under the viewpoint
+  (simulation: base height + lidar height, Bunker 0.72 m, Scout 0.4525 m, Spot
+  0.97 m; 0 keeps rays at the viewpoint). There is no height cap: the old 0.8 m
+  `gain_max_height_above_ground` existed only because the planner grid carved
+  few rays and left explored air unknown, which the full per-keyframe carve now
+  fixes. Aerial robots are unchanged.
+- **Ramp crests:** a short gap in observed ground (at most 3 cells) between
+  two observed cells at a drivable grade counts as ground, unless observed free
+  space lies 0.3 to 5 m below it. A path end on a measured slope above 8 degrees
+  needs no turning room itself, but must have a vertex with room to turn
+  within 2 m back along its path; the robot descends in steps of at most 2 m.
 - **Heading preference (scoring):** path scoring prefers the robot's current
   heading, with `PlanningParams.path_direction_penalty` 1.0 (MGG's default;
   hardware sets it too). An exploration target overrides the heading with the
@@ -759,3 +832,82 @@ docker run --rm --network none -e ROS_DOMAIN_ID=173 \
 Completion and repeated-stall outcomes are tested with native PCI and controlled
 planner responses; a full Bistro coverage run is not part of that short
 regression. Live Bistro results are in the [acceptance log](acceptance-log.md).
+
+### Recoverable terrain trips: fleet no-go zones
+
+A recoverable tilt-limit, rising-tilt/no-progress or tilted-controller-recovery
+failure records the trip position before MGG is asked to replan. A terminal tilt
+still stops exploration, but its position is recorded first: run 9's robot_2
+re-tripped 1.1 m from an unrecorded terminal trip 103 s later. Generic
+no-progress failures do not label terrain.
+
+The zone's centre is placed ahead of the base along its heading, where the rock
+the robot tipped on lies, by the exploration config's `trip_zone_ahead_m`: half
+the platform's length in simulation, 0.5 m by default. So backing away from the
+trip departs the zone outward. Run 9's robot_0 stood 0.5 m from a centre placed
+under an earlier trip, on a slope, and its planner found no way out. A pose
+without a heading keeps the centre under the base. A trip is placed along the
+chassis heading even when the robot was reversing.
+
+A trip within **1 m** (3-D, in the shared frame) of any robot's active zone adds
+no zone. Run 9 added a copy on every re-alert of a robot still tilted in place,
+for example three copies of (16.49, −62.04). The existing zone keeps its
+original expiry.
+
+The adapter retains each centre for **10 minutes**, publishes it to every
+participating adapter on `/swarmdeck/terrain_exclusions`, and projects it into
+each robot's own planning frame. Surveyed deployment transforms bridge unmerged
+components; without a survey, only robots in the same verified map component can
+share a centre. Missing transforms are skipped with a warning, never guessed.
+Altitude is retained so a trip on one floor does not exclude another floor.
+
+MGG integration contract (requires the matching MGG no-go consumer):
+
+- `/<robot>/mgg/no_go_zones`: `geometry_msgs/PoseArray`, reliable transient-local
+  depth 1. Header frame is the robot's configured planning frame. Position is the
+  disc centre; orientation is ignored.
+- A message **replaces** the entire current set. Empty arrays remove expired
+  zones. SwarmDeck republishes on a set/transform change or expiry, even when
+  exploration is stopped; MGG must not give these latched zones a short peer TTL.
+- `no_go_radius_m` is an MGG parameter, default **1.5 m**, which
+  `deploy/mgg/robot.launch.py` pins (`NO_GO_RADIUS_M`). The consumer must block
+  traversal through these discs, as it does peer bodies, not merely discount
+  frontier gain or reject endpoints. The older `coordination_exclusions` input
+  only affects selection and is deliberately not used for terrain hazards.
+- **One radius for every zone.** The run-9 diagnosis asked for a smaller radius
+  (0.8–1.0 m) for "tilt rising" alerts than for trips. This contract cannot
+  carry one: MGG 57ab402 reads only `position.x/y` of each pose and applies
+  `no_go_radius_m` to all of them, through one `mgg::NoGoZones` reach. Nor can
+  several smaller discs stand in for one large one: a robot inside overlapping
+  discs must move away from every centre at once, which can leave it no way out.
+  So SwarmDeck publishes every zone, rising or trip, with MGG's single radius,
+  and relies on the forward centre and de-duplication above. A per-zone radius
+  needs an MGG change: a per-centre reach in `NoGoZones` (departure, edge
+  blocking and `setNoGoDiscs`), and a radius in the message. For example, a
+  second topic `no_go_zones_small` with its own `no_go_small_radius_m`, which
+  keeps this contract as is.
+
+TTL transport uses host wall time (bounded to 600 s on receipt); keep adapter
+host clocks synchronized. The receiver uses monotonic time after receipt. A
+report received before authority is retained until its receipt-time expiry and
+projected when authority becomes available. A transient authority gap holds only
+previously valid projections, bounded by that same TTL; a disconnected or
+unsurveyed robot cannot be promised terrain protection. This is planning memory, not a replacement for
+the live tilt guard or controller collision checking.
+
+### Planner-grid freshness
+
+MGG now selects `<peer>/planning/mola` through the existing `map.mola.peer_root`
+parameter, for simulation and hardware. That product is independent of the
+archival metric map under `<peer>/mola`: its own immutable SDMGRID1 artifacts,
+source and atomic index are published while pose-correction re-carves run in the
+background. The bridge advertises the fast product's exact revision and source
+stamp, at a 0.25 s authority cadence. See `mola-runtime.md` for retention, epoch
+fencing, resource bounds and coupled deployment requirements. A cold start still
+needs its first complete carve; the latency improvement applies once an
+accumulator exists.
+
+Fleet terrain reports are retained before mapping authority arrives, with expiry
+fixed at receipt. A brief authority gap holds the last valid projected discs
+until their original TTL; an authoritative mission/participant/frame change
+revalidates them. Trips without a finite altitude are not recorded.

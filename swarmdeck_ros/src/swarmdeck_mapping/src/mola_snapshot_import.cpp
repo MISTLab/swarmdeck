@@ -149,7 +149,7 @@ int serve(const swarmdeck_mapping::RuntimeLimits& configured_limits)
               swarmdeck_mapping::RuntimeErrorCode::InvalidRequest,
               "mode must be replace or pose_only");
         const auto output_path = request.at("output_path").get<std::string>();
-        if (output_path.empty())
+        if (output_path.empty() && !request.value("planner_only", false))
           throw swarmdeck_mapping::RuntimeError(
               swarmdeck_mapping::RuntimeErrorCode::InvalidRequest,
               "JSONL apply requires a nonempty output_path");
@@ -163,7 +163,9 @@ int serve(const swarmdeck_mapping::RuntimeLimits& configured_limits)
              output_path,
              request.value("component_id", ""),
              request.value("planner_output_path", ""),
-             request.value("metric_resolution_m", swarmdeck_mapping::kMinMetricResolution)});
+             request.value("metric_resolution_m", swarmdeck_mapping::kMinMetricResolution),
+             request.value("local_robot_id", ""),
+             request.value("planner_only", false)});
         const auto& version = report.snapshot.graph_version;
         const auto& identity = report.snapshot.identity;
         emit(
@@ -187,7 +189,8 @@ int serve(const swarmdeck_mapping::RuntimeLimits& configured_limits)
              {"output_size_bytes", report.output_size_bytes},
              {"output_sha256", report.output_sha256},
              {"planner_output_size_bytes", report.planner_output_size_bytes},
-             {"planner_output_sha256", report.planner_output_sha256}},
+             {"planner_output_sha256", report.planner_output_sha256},
+             {"planner_rebuild_pending", report.planner_rebuild_pending}},
             limits.max_response_bytes);
       }
       else if (op == "release")
@@ -247,7 +250,7 @@ int oneShot(char** argv)
     swarmdeck_mapping::PersistentMolaRuntime runtime;
     const auto report = runtime.apply(
         {"one-shot", "one-shot", swarmdeck_mapping::ApplyMode::Replace,
-         argv[1], swarmdeck_mapping::boundedFileSha256(argv[1]), argv[2], temporary, {}, {}});
+         argv[1], swarmdeck_mapping::boundedFileSha256(argv[1]), argv[2], temporary, {}, {}, swarmdeck_mapping::kMinMetricResolution, {}});
     std::filesystem::rename(temporary, output);
     std::cout << "imported " << report.submap_count << " submaps and "
               << report.point_count << " points at "

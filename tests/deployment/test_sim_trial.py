@@ -1,0 +1,1167 @@
+"""The full-run trial's metrics and pure runner helpers, without a stack."""
+
+import json
+import math
+import os
+import struct
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from tools import sim_trial, sim_trial_metrics as metrics
+
+
+@pytest.fixture(autouse=True)
+def no_processes(monkeypatch):
+    """No test here may start docker, sim-up or any other process."""
+
+    def refuse(*args, **kwargs):
+        raise AssertionError(f"a test started a process: {args}")
+
+    monkeypatch.setattr(sim_trial.subprocess, "run", refuse)
+    monkeypatch.setattr(sim_trial.subprocess, "Popen", refuse)
+
+
+def sdpg(surfaces, free, occupied=()):
+    meta = {
+        "resolution_m": 0.2,
+        "occupied_count": len(occupied),
+        "free_count": len(free),
+        "surface_count": len(surfaces),
+    }
+    header = json.dumps(meta).encode()
+    body = b"".join(struct.pack("<qqq", *v) for v in occupied)
+    body += b"".join(struct.pack("<qqq", *v) for v in free)
+    body += b"".join(struct.pack("<qqd", *v) for v in surfaces)
+    return b"SDMGRID1" + struct.pack("<I", len(header)) + header + body
+
+
+def test_sdpg_parses_the_native_layout_and_rejects_a_short_file():
+    raw = sdpg([(1, 2, -0.1)], [(1, 2, 0), (1, 2, 1)], [(5, 5, 5)])
+    meta, occupied, free, surfaces = metrics.parse_sdpg(raw)
+    assert meta["resolution_m"] == 0.2
+    assert occupied.tolist() == [[5, 5, 5]]
+    assert free.tolist() == [[1, 2, 0], [1, 2, 1]]
+    assert surfaces["z"].tolist() == [-0.1]
+    with pytest.raises(ValueError):
+        metrics.parse_sdpg(raw[:-1])
+    with pytest.raises(ValueError):
+        metrics.parse_sdpg(b"NOTAGRID" + raw[8:])
+
+
+def test_floor_needs_two_free_voxels_above_and_keeps_the_highest_surface():
+    # Surface z -0.1 lies in level -1: needs levels 0 and 1 free. Cell (2, 0)
+    # has two surfaces; the upper (level 0, needs 1 and 2) is the floor.
+    surfaces = np.array(
+        [(0, 0, -0.1), (1, 0, -0.1), (2, 0, 0.1), (2, 0, 0.15)],
+        dtype=[("x", "<i8"), ("y", "<i8"), ("z", "<f8")],
+    )
+    free = np.array([(0, 0, 0), (0, 0, 1), (1, 0, 0), (2, 0, 1), (2, 0, 2)])
+    points = metrics.floor_points(surfaces, free)
+    assert np.allclose(points, [[0.1, 0.1, -0.1], [0.5, 0.1, 0.15]])
+    assert metrics.floor_points(surfaces[:0], free).shape == (0, 3)
+
+
+def test_floor_columns_are_placed_in_the_world_and_deduplicated():
+    points = [(0.1, 0.1, 0.0), (0.15, 0.12, 0.0), (1.1, 0.1, 0.0)]
+    assert metrics.floor_columns(points, metrics.se2_matrix(0, 0, 0)) == {
+        (0, 0),
+        (5, 0),
+    }
+    # A quarter turn about the origin and a shift of (-14.5, 1).
+    placed = metrics.floor_columns(
+        [(1.1, 0.1, 0.0)], metrics.se2_matrix(-14.5, 1.0, math.pi / 2)
+    )
+    assert placed == {(math.floor(-14.6 / 0.2), math.floor(2.1 / 0.2))}
+
+
+def test_redriven_counts_own_and_peer_tracks_older_than_a_minute():
+    rows = [(0, 0, 0, 0, 0), (60, 1, 1, 0, 0), (61, 1, 2, 0, 0), (62, 1, 4.1, 0, 0)]
+    totals = metrics.redriven(rows)
+    assert totals[0]["redriven_m"] == 0
+    # 60 -> 61 ends 2 m from robot 0's point, which is 61 s old by then.
+    assert totals[1]["redriven_m"] == pytest.approx(1.0)
+    assert totals[1]["distance_m"] == pytest.approx(3.1)
+    # A robot's own track counts too, once old enough.
+    own = [(0, "r", 0, 0, 0), (30, "r", 5, 0, 0), (100, "r", 0.5, 0, 0)]
+    assert metrics.redriven(own)["r"]["redriven_m"] == pytest.approx(4.5)
+    # Height separates floors.
+    floors = [(0, "a", 0, 0, 0), (100, "b", 0, 0, 5), (101, "b", 0.5, 0, 5)]
+    assert metrics.redriven(floors)["b"]["redriven_m"] == 0
+
+
+def test_stuck_minutes_need_a_whole_minute_within_half_a_metre():
+    rows = []
+    for t in range(0, 180):
+        # Robot a: parked for the first minute, drives in the second, rocks
+        # 0.3 m in the third.
+        x = 0.0 if t < 60 else (t - 60) * 0.5 if t < 120 else 30 + 0.3 * (t % 2)
+        rows.append((1000.0 + t, "a", x, 0.0, 0.0))
+        rows.append((1000.0 + t, "b", t * 1.0, 0.0, 0.0))
+    stuck = metrics.stuck_robot_minutes(rows, 1000.0, 1180.0)
+    assert stuck == {"a": 2, "b": 0}
+    # Samples outside the trial are ignored.
+    assert metrics.stuck_robot_minutes(rows, 1000.0, 1060.0) == {"a": 1, "b": 0}
+
+
+def test_wall_to_sim_follows_a_changing_real_time_factor():
+    to_sim = metrics.wall_to_sim([(100.0, 10.0), (110.0, 20.0), (130.0, 30.0)])
+    assert to_sim(105.0) == pytest.approx(15.0)
+    assert to_sim(120.0) == pytest.approx(25.0)
+    assert to_sim(140.0) == pytest.approx(40.0)
+    with pytest.raises(ValueError):
+        metrics.wall_to_sim([])
+
+
+def test_log_window_uses_docker_timestamps():
+    lines = [
+        "2026-09-27T11:11:19.647818431Z [WARN] early",
+        "2026-09-27T11:11:21.000000000Z [WARN] inside",
+        "no timestamp",
+        "2026-09-27T11:11:30Z [WARN] late",
+    ]
+    start = metrics.log_wall_s(lines[1]) - 0.5
+    inside = metrics.window_lines(lines, start, start + 5)
+    assert [line for _, line in inside] == [lines[1]]
+
+
+# Lines exactly as the simulation adapter logged them in run 9.
+SIM_LOG = [
+    "2026-09-27T10:58:58.514088447Z [WARN] [1790506738.514002759] "
+    "[swarmdeck_adapter_sim]: [robot_2] tilt 25° past the 25° limit (roll -23°, "
+    "pitch 12°); replanning; cancelling the route as a controller no-progress "
+    "failure",
+    "2026-09-27T10:58:58.514399337Z [WARN] [1790506738.514370563] "
+    "[swarmdeck_adapter_sim]: [robot_2] skipping wedge escape: tilt failure; "
+    "leaving recovery to the planner",
+    "2026-09-27T11:05:42.926700964Z [WARN] [1790507142.926603989] "
+    "[swarmdeck_adapter_sim]: [robot_2] tilt rising 12° in 0.1 s without progress "
+    "(0.08 m; roll -2°, pitch 13°); cancelling the route as a controller "
+    "no-progress failure",
+    "2026-09-27T11:11:19.647818431Z [WARN] [1790507479.646961034] "
+    "[swarmdeck_adapter_sim]: [robot_0] tilt 32° exceeds the 30° terminal limit "
+    "(roll -13°, pitch 29°); cancelling the route as a controller no-progress "
+    "failure",
+    "2026-09-27T11:11:19.650770095Z [WARN] [1790507479.649937555] "
+    "[swarmdeck_adapter_sim]: [robot_0] exploration: controller failed without "
+    "no-progress evidence: tilt 32° exceeds the 30° terminal limit (roll -13°, "
+    "pitch 29°)",
+]
+
+
+def test_tilt_trips_are_classified_and_located_on_the_ground_truth():
+    walls = [metrics.log_wall_s(line) for line in SIM_LOG]
+    to_sim = metrics.wall_to_sim([(walls[0], 100.0), (walls[0] + 1000, 1100.0)])
+    rows = [
+        (100.0, "robot_2", 98.9, -4.4, -3.0),
+        (504.0, "robot_2", 58.0, -75.0, -4.0),
+        (841.0, "robot_0", 16.9, -61.7, -4.7),
+    ]
+    trips = metrics.tilt_trips(list(zip(walls, SIM_LOG)), to_sim, rows)
+    assert [(t["robot"], t["kind"]) for t in trips] == [
+        ("robot_2", "limit"),
+        ("robot_2", "rising"),
+        ("robot_0", "terminal"),
+    ]
+    assert (trips[0]["x"], trips[0]["y"]) == (98.9, -4.4)
+    assert (trips[2]["x"], trips[2]["y"], trips[2]["z"]) == (16.9, -61.7, -4.7)
+    assert trips[2]["sim_s"] == pytest.approx(100.0 + walls[3] - walls[0])
+    assert metrics.tilt_trips(list(zip(walls, SIM_LOG)), to_sim)[0]["x"] is None
+
+
+def test_handoffs_and_plan_times_come_from_the_planner_log():
+    prefix = "2026-09-27T11:20:26.286690374Z [mggplanner_node-1] [INFO] [1] "
+    lines = [
+        prefix + "[robot_0.mgg.mggplanner_node]: plan request: grid graph: ...; "
+        "179 ms (global 21, grid 116, gain 40, select 2); tour: ...; low-gain local "
+        "path handed over",
+        prefix + "[robot_1.mgg.mggplanner_node]: plan request: ...; 125 ms (global "
+        "23, grid 58); no local gain, repositioning over the global graph",
+        prefix + "[robot_1.mgg.mggplanner_node]: plan request: ...; 431 ms (global "
+        "2); keeps its low-gain local path",
+        prefix + "[robot_0.mgg.mgg_pci]: planner returned no path; retrying in 1.0 s",
+    ]
+    timed = [(0.0, line) for line in lines]
+    assert metrics.handoffs(timed) == {
+        "robot_0": {"handoffs": 1, "repositionings": 0},
+        "robot_1": {"handoffs": 0, "repositionings": 1},
+    }
+    assert metrics.plan_times_ms(timed) == [179, 125, 431]
+    assert metrics.median([179, 125, 431]) == 179
+    assert metrics.median([1, 2]) == 1.5
+    assert metrics.median([]) is None
+
+
+def test_snapshot_copies_only_coherent_products(tmp_path):
+    import hashlib
+
+    mission = "m"
+    root = tmp_path / "maps" / mission / "robot_0" / "planning" / "mola"
+    (root / "components").mkdir(parents=True)
+    grid = sdpg([(0, 0, -0.1)], [(0, 0, 0), (0, 0, 1)])
+    (root / "components" / "a.sdpg").write_bytes(grid)
+    source = json.dumps({"snapshot_id": "s1"}).encode()
+    (root / "source.json").write_bytes(source)
+    index = {
+        "source_sha256": hashlib.sha256(source).hexdigest(),
+        "source_snapshot_id": "s1",
+        "artifacts": [
+            {
+                "component_id": "component:a",
+                "revision": 3,
+                "planner": {
+                    "path": "components/a.sdpg",
+                    "sha256": hashlib.sha256(grid).hexdigest(),
+                },
+            }
+        ],
+    }
+    (root / "index.json").write_text(json.dumps(index))
+    broken = tmp_path / "maps" / mission / "robot_1" / "planning" / "mola"
+    broken.mkdir(parents=True)
+    (broken / "source.json").write_bytes(source)
+    (broken / "index.json").write_text(json.dumps({**index, "source_sha256": "0"}))
+
+    out = tmp_path / "out"
+    summary = metrics.snapshot(tmp_path / "maps", mission, out, keep_grids=True)
+    component = summary["robots"]["robot_0"]["components"]["component:a"]
+    assert component["floor_points"] == 1 and component["revision"] == 3
+    points = np.load(out / "robot_0" / component["file"])
+    assert np.allclose(points, [[0.1, 0.1, -0.1]])
+    assert (out / "robot_0" / component["file"].replace(".npy", ".sdpg.gz")).exists()
+    assert summary["robots"]["robot_1"] == {"error": "no coherent product"}
+
+
+# ------------------------------------------------------------ runner helpers
+
+
+def test_mgg_switches_pass_through_to_the_launch_environment():
+    base = {"PATH": "/bin", "SWARMDECK_MGG_FLEET": "1"}
+    assert sim_trial.mgg_environment(None, None, base) == base
+    environment = sim_trial.mgg_environment("0", None, base)
+    assert environment["SWARMDECK_MGG_TOUR"] == "0"
+    assert environment["SWARMDECK_MGG_FLEET"] == "1"
+    assert sim_trial.mgg_environment(None, "0", base)["SWARMDECK_MGG_FLEET"] == "0"
+    assert base == {"PATH": "/bin", "SWARMDECK_MGG_FLEET": "1"}
+
+
+def test_fleet_readiness_names_the_first_robot_holding_it_back():
+    ready = {
+        "online": True,
+        "navigation_ready": True,
+        "capabilities": ["navigate", "explore"],
+        "live_mapping": {"component_id": "c"},
+    }
+    robots = [{"robot_id": "robot_0", **ready}, {"robot_id": "robot_1", **ready}]
+    assert sim_trial.fleet_ready(robots, ["robot_0", "robot_1"]) == (True, "ready")
+    assert sim_trial.fleet_ready(robots[:1], ["robot_0", "robot_1"]) == (
+        False,
+        "not connected: robot_1",
+    )
+    for field, reason in (
+        ("online", "offline"),
+        ("navigation_ready", "navigation not ready"),
+        ("capabilities", "cannot explore"),
+        ("live_mapping", "has no mapping authority"),
+    ):
+        robots[1] = {"robot_id": "robot_1", **ready, field: None}
+        assert sim_trial.fleet_ready(robots, ["robot_0", "robot_1"]) == (
+            False,
+            f"robot_1 {reason}",
+        )
+
+
+def test_component_placement_composes_ground_truth_and_authority():
+    # Parked at world (-14.5, 1) facing +y; its odometry reads (0, 0, 0).
+    row = (5.0, "robot_0", -14.5, 1.0, 0.15, math.pi / 2)
+    nav = sim_trial.world_from_navigation(row, {"x": 0.0, "y": 0.0, "yaw": 0.0})
+    assert nav == pytest.approx((-14.5, 1.0, math.pi / 2, 0.15))
+    # The component is the navigation frame shifted by (2, 0).
+    component_from_navigation = [
+        [1.0, 0.0, 0.0, 2.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+    placement = sim_trial.world_from_component(nav, component_from_navigation)
+    # Component point (2, 0) is the navigation origin: the robot's start.
+    T = np.array(metrics.se2_matrix(*placement))
+    assert (T @ [2.0, 0.0, 0.0, 1.0])[:2] == pytest.approx([-14.5, 1.0])
+    assert (T @ [3.0, 0.0, 0.0, 1.0])[:2] == pytest.approx([-14.5, 2.0])
+
+
+def _write_run(run, *, floor_x):
+    snapshots = run / "snapshots"
+    for name, sim_s, count in (("0000", 100.0, 1), ("0060", 160.0, 3)):
+        directory = snapshots / name / "robot_0"
+        directory.mkdir(parents=True)
+        np.save(
+            directory / "c.npy",
+            np.array([(floor_x + 0.2 * i + 0.1, 0.1, 0.0) for i in range(count)]),
+        )
+        (snapshots / name / "summary.json").write_text(
+            json.dumps(
+                {
+                    "robots": {
+                        "robot_0": {"components": {"component:a": {"file": "c.npy"}}},
+                        "robot_1": {"error": "no coherent product"},
+                    }
+                }
+            )
+        )
+        (snapshots / name / "clock.json").write_text(json.dumps({"sim_s": sim_s}))
+        (snapshots / name / "fleet.json").write_text(
+            json.dumps(
+                {
+                    "robots": [
+                        {
+                            "robot_id": "robot_0",
+                            "live_mapping": {
+                                "component_id": "component:a",
+                                "T_component_navigation": metrics.se2_matrix(0, 0, 0),
+                            },
+                        }
+                    ]
+                }
+            )
+        )
+    start = {
+        "sim_s": 100.0,
+        "wall_s": 1000.0,
+        "mission": "m",
+        "world_from_navigation": {"robot_0": [0.0, 0.0, 0.0, 0.0]},
+        "robots": ["robot_0"],
+    }
+    (run / "start.json").write_text(json.dumps(start))
+    (run / "end.json").write_text(json.dumps({"sim_s": 160.0, "wall_s": 1060.0}))
+    with (run / "trajectory.csv").open("w") as stream:
+        stream.write("sim_s,robot,x,y,z,yaw,wall_s\n")
+        for t in range(100, 161):
+            stream.write(f"{t},robot_0,0.0,0.0,0.0,0.0,{900 + t}\n")
+    (run / "logs").mkdir()
+    (run / "logs" / "swarmdeck-sim-1.log").write_text(SIM_LOG[0] + "\n")
+    (run / "mgg.log").write_text("")
+
+
+def test_analyze_scores_a_saved_run_and_pairs_runs(tmp_path):
+    first, second = tmp_path / "a", tmp_path / "b"
+    first.mkdir()
+    second.mkdir()
+    _write_run(first, floor_x=0.0)
+    _write_run(second, floor_x=0.4)
+    result = sim_trial.analyze(first)
+    saved = json.loads((first / "metrics.json").read_text())
+    assert saved["coverage"] == [
+        {
+            "snapshot": "0000",
+            "sim_s": 0.0,
+            "cells": 1,
+            "area_m2": 0.04,
+            "placed_robots": ["robot_0"],
+            "unplaced_robots": {"robot_1": "not in the fleet"},
+        },
+        {
+            "snapshot": "0060",
+            "sim_s": 60.0,
+            "cells": 3,
+            "area_m2": 0.12,
+            "placed_robots": ["robot_0"],
+            "unplaced_robots": {"robot_1": "not in the fleet"},
+        },
+    ]
+    assert saved["stuck_robot_minutes"] == 1  # parked for the whole minute
+    assert saved["redriven_m"] == 0.0
+    # The run-9 trip is outside this run's wall window.
+    assert saved["tilt_trip_count"] == 0
+    assert saved["plan_time_median_ms"] is None
+    assert "stuck 1 robot-min" in sim_trial.summary_line(result)
+    paired = sim_trial.paired_fractions([result, sim_trial.analyze(second)])
+    # a covers columns 0-2, b columns 2-4: the union holds 5.
+    assert paired["union_area_m2"] == pytest.approx(0.2)
+    assert paired["runs"]["a"][-1]["fraction"] == pytest.approx(3 / 5)
+    assert paired["runs"]["b"][0]["fraction"] == pytest.approx(1 / 5)
+
+
+def test_cli_rejects_a_nonpositive_duration():
+    with pytest.raises(SystemExit):
+        sim_trial.main(["run", "--minutes", "0"])
+
+
+def test_calibration_undoes_the_dashboard_transform_of_the_fleet_pose():
+    # /api/fleet (state.robot_state) shows a robot's pose in the dashboard's
+    # shared frame and says how: navigation_transform. The robot's own
+    # navigation-frame pose is (1, 2) facing 0.3 rad.
+    local = (1.0, 2.0, 0.3, 0.1)
+    shown_from_navigation = (-14.5, 1.0, 0.5, 0.15)
+    shown = sim_trial.compose_se2(shown_from_navigation, local)
+    state = {
+        "robot_id": "robot_0",
+        "pose": {"x": shown[0], "y": shown[1], "yaw": shown[2], "z": shown[3]},
+        "navigation_transform": dict(
+            zip(("x", "y", "yaw", "z"), shown_from_navigation)
+        ),
+    }
+    pose = sim_trial.navigation_pose(state)
+    assert (pose["x"], pose["y"], pose["yaw"], pose["z"]) == pytest.approx(local)
+    # Ground truth: the robot stands at world (3, 4) facing 1.0 rad.
+    row = (5.0, "robot_0", 3.0, 4.0, 0.2, 1.0)
+    world_from_nav = sim_trial.calibrate_world_from_navigation(row, state)
+    # The navigation-frame pose, placed in the world, is the ground truth.
+    placed = sim_trial.compose_se2(world_from_nav, local)
+    assert placed == pytest.approx((3.0, 4.0, 1.0, 0.2))
+    # A robot shown in the merged frame carries no transform: its pose is
+    # already its navigation-frame pose.
+    merged = {"robot_id": "robot_1", "pose": {"x": 1.0, "y": 2.0, "yaw": 0.3}}
+    assert sim_trial.navigation_pose(merged)["x"] == 1.0
+
+
+def run_args(tmp_path, *extra):
+    return sim_trial.parser().parse_args(
+        ["run", "--run-dir", str(tmp_path / "run"), *extra]
+    )
+
+
+@pytest.mark.parametrize(
+    "flag, value",
+    [
+        ("--minutes", "0"),
+        ("--minutes", "-1"),
+        ("--minutes", "21"),
+        ("--minutes", "inf"),
+        ("--minutes", "nan"),
+        ("--snapshot-interval", "0"),
+        ("--snapshot-interval", "nan"),
+        ("--ready-timeout", "0"),
+        ("--ready-timeout", "inf"),
+        ("--archive-wait", "-1"),
+        ("--archive-wait", "nan"),
+        ("--snapshot-timeout", "0"),
+        ("--snapshot-timeout", "inf"),
+    ],
+)
+def test_trial_timings_are_finite_and_bounded(tmp_path, flag, value):
+    with pytest.raises(SystemExit):
+        sim_trial.validate_timings(run_args(tmp_path, flag, value))
+
+
+def test_trial_default_and_short_timings_are_accepted(tmp_path):
+    sim_trial.validate_timings(run_args(tmp_path))
+    sim_trial.validate_timings(run_args(tmp_path, "--minutes", "3"))
+    sim_trial.validate_timings(run_args(tmp_path, "--minutes", "20"))
+
+
+def test_a_blocked_snapshot_does_not_delay_the_stop(tmp_path):
+    import threading
+    import time
+
+    args = run_args(tmp_path, "--minutes", "2", "--snapshot-interval", "30")
+    trial = sim_trial.Trial(args)
+    trial.run.mkdir(parents=True)
+    t0 = time.monotonic()
+    # 100 simulated seconds per wall second: 2 minutes pass in 1.2 s.
+    trial.clock = lambda: {"sim_s": 1000.0 + (time.monotonic() - t0) * 100.0}
+    release = threading.Event()
+    snapshots, commands = [], []
+
+    def blocked_snapshot(name, keep_grids=False):
+        snapshots.append(name)
+        release.wait(30)
+
+    trial.snapshot = blocked_snapshot
+    trial.gui = lambda action, log: commands.append((action, time.monotonic()))
+    try:
+        end = trial.explore(1000.0)
+    finally:
+        release.set()
+    action, stopped_at = commands[-1]
+    assert action == "stop"
+    # The deadline falls 1.2 s after t0; the stop may not wait for the
+    # snapshot that is still blocked.
+    assert stopped_at - t0 < 1.2 + 5.0
+    assert snapshots[0] == "0030"
+    assert end["skipped_snapshots"]  # later samples found the worker busy
+    assert end["sim_s"] >= 1120.0
+
+
+CLEANUP_PHASES = (
+    "stop_recorder",
+    "copy_trajectory",
+    "stop_publishers",
+    "save_maps",
+    "save_logs",
+)
+
+
+def lifecycle_trial(tmp_path, monkeypatch, *, failing, main_error, keep_stack=False):
+    extra = ["--keep-stack"] if keep_stack else []
+    trial = sim_trial.Trial(run_args(tmp_path, *extra))
+    calls = []
+
+    def step(name):
+        def action(*args, **kwargs):
+            calls.append(name)
+            if name == failing:
+                raise OSError(f"{name} failed: disk full")
+
+        return action
+
+    def run_trial():
+        calls.append("run_trial")
+        trial.mission = "m"
+        trial.recorder_dir = tmp_path / "recorder"
+        trial.exploring = True  # Explore was sent
+        if main_error:
+            raise sim_trial.TrialError("the simulation clock stopped")
+        trial.exploring = False
+
+    trial.run_trial = run_trial
+    for name in (*CLEANUP_PHASES, "teardown"):
+        setattr(trial, name, step(name))
+    trial.gui = lambda action, log: calls.append(f"gui:{action}")
+    monkeypatch.setattr(
+        sim_trial, "analyze", lambda run: calls.append("analyze") or {"run": "x"}
+    )
+    monkeypatch.setattr(sim_trial, "summary_line", lambda result: "")
+    return trial, calls
+
+
+@pytest.mark.parametrize("failing", [*CLEANUP_PHASES, "teardown"])
+@pytest.mark.parametrize("main_error", [False, True])
+def test_every_cleanup_phase_runs_and_teardown_always_happens(
+    tmp_path, monkeypatch, failing, main_error
+):
+    trial, calls = lifecycle_trial(
+        tmp_path, monkeypatch, failing=failing, main_error=main_error
+    )
+    if main_error:
+        with pytest.raises(sim_trial.TrialError):
+            trial.execute()
+    else:
+        trial.execute()
+    for name in (*CLEANUP_PHASES, "teardown"):
+        assert name in calls
+    assert calls.index("teardown") > max(calls.index(p) for p in CLEANUP_PHASES)
+    # The map archive is taken only once nothing publishes any more.
+    assert calls.index("stop_publishers") < calls.index("save_maps")
+    outcome = json.loads((trial.run / "outcome.json").read_text())
+    assert outcome["phases"][failing].startswith("failed: OSError")
+    assert all(
+        outcome["phases"][name] == "ok"
+        for name in (*CLEANUP_PHASES, "teardown")
+        if name != failing
+    )
+    # Publishers that may still be running invalidate the run, even though
+    # every artifact is still collected.
+    assert outcome["completed"] is (not main_error and failing != "stop_publishers")
+    if failing == "stop_publishers" and not main_error:
+        assert outcome["error"].startswith("publishers not stopped")
+    # Only an exceptional exit, while exploring, sends the extra stop.
+    assert ("gui:stop" in calls) is main_error
+    assert ("analyze" in calls) is (not main_error)
+
+
+def test_an_exceptional_exit_stops_exploration_even_when_keeping_the_stack(
+    tmp_path, monkeypatch
+):
+    trial, calls = lifecycle_trial(
+        tmp_path, monkeypatch, failing=None, main_error=True, keep_stack=True
+    )
+    with pytest.raises(sim_trial.TrialError):
+        trial.execute()
+    assert calls.index("gui:stop") < calls.index("stop_recorder")
+    outcome = json.loads((trial.run / "outcome.json").read_text())
+    assert outcome["phases"]["stop_explore"] == "ok"
+    assert "TrialError" in outcome["error"]
+
+
+# ------------------------------------------------------------ map saving
+
+
+def write_product(peer, product, artifacts, source=b'{"snapshot_id":"s"}'):
+    import hashlib
+
+    root = peer / product
+    (root / "components").mkdir(parents=True, exist_ok=True)
+    for name in artifacts:
+        (root / "components" / name).write_bytes(b"artifact " + name.encode())
+    (root / "source.json").write_bytes(source)
+    index = {
+        "source_sha256": hashlib.sha256(source).hexdigest(),
+        "source_snapshot_id": "s",
+        "artifacts": [
+            {"path": f"components/{name}", "planner": {"path": f"components/{name}"}}
+            for name in artifacts
+        ],
+    }
+    (root / "index.json").write_text(json.dumps(index))
+    return index
+
+
+def test_product_state_names_each_index_and_the_snapshot(tmp_path):
+    peer = tmp_path / "m" / "robot_0"
+    write_product(peer, "planning/mola", ["a.sdpg"])
+    write_product(peer, "mola", ["a.metricmap"])
+    (peer / "snapshot.json").write_bytes(b'{"snapshot_id":"s"}')
+    state = metrics.product_state(tmp_path, "m")
+    robot = state["robot_0"]
+    assert robot["snapshot_sha256"] == robot["archive"]["source_sha256"]
+    assert robot["planning"]["sha256"] != robot["archive"]["sha256"]
+    assert metrics.product_state(tmp_path, "absent") == {}
+
+
+def test_products_settle_once_unchanged_for_the_settle_time():
+    clock = [0.0]
+    states = iter([{"a": 1}, {"a": 2}, {"a": 3}] + [{"a": 3}] * 20)
+    settled, state = sim_trial.wait_settled(
+        lambda: next(states),
+        settle_s=5.0,
+        timeout_s=60.0,
+        clock=lambda: clock[0],
+        sleep=lambda s: clock.__setitem__(0, clock[0] + s),
+    )
+    assert settled and state == {"a": 3}
+    assert clock[0] < 15.0
+    # A publisher that never stops is given up on at the bound.
+    clock[0] = 0.0
+    counter = iter(range(1000))
+    settled, _ = sim_trial.wait_settled(
+        lambda: {"a": next(counter)},
+        settle_s=5.0,
+        timeout_s=60.0,
+        clock=lambda: clock[0],
+        sleep=lambda s: clock.__setitem__(0, clock[0] + s),
+    )
+    assert not settled and 60.0 <= clock[0] < 65.0
+
+
+def product(snapshot, archive_source):
+    return {
+        "snapshot_sha256": snapshot,
+        "archive": (
+            None
+            if archive_source is None
+            else {"sha256": "i-" + archive_source, "source_sha256": archive_source}
+        ),
+    }
+
+
+ROBOTS = ["robot_0", "robot_1", "robot_2"]
+
+
+def test_archive_publication_needs_the_target_snapshot_of_every_robot():
+    targets = {"robot_0": "s1", "robot_1": "s1", "robot_2": "s1"}
+    after = {
+        "robot_0": product("s1", "s1"),  # republished from the target
+        "robot_1": product("s1", "s0"),  # a stale in-flight build finished
+        "robot_2": product("s2", "s2"),  # moved on: built from a newer one
+    }
+    assert sim_trial.archive_published(ROBOTS, targets, after) == {
+        "robot_0": True,
+        "robot_1": False,
+        "robot_2": True,
+    }
+
+
+def test_a_disappearing_peer_or_an_empty_state_is_never_published():
+    targets = {robot: "s1" for robot in ROBOTS}
+    after = {"robot_0": product("s1", "s1"), "robot_1": product("s1", "s1")}
+    published = sim_trial.archive_published(ROBOTS, targets, after)
+    assert published == {"robot_0": True, "robot_1": True, "robot_2": False}
+    assert sim_trial.archive_published(ROBOTS, targets, {}) == dict.fromkeys(
+        ROBOTS, False
+    )
+    # No snapshot at the request: no target, nothing counts as published.
+    assert sim_trial.archive_published(
+        ["robot_0"], {"robot_0": None}, {"robot_0": product(None, None)}
+    ) == {"robot_0": False}
+    assert not sim_trial.all_published({})
+
+
+def test_request_archive_polls_until_every_expected_robot_is_current(tmp_path):
+    trial = sim_trial.Trial(run_args(tmp_path, "--archive-wait", "10"))
+    trial.run.mkdir(parents=True)
+    trial.robots = ["robot_0", "robot_1"]
+    states = iter(
+        [
+            # At the request: robot_0's archive is stale, robot_1 current.
+            {"robot_0": product("s1", "s0"), "robot_1": product("t1", "t1")},
+            # robot_1 disappears from the volume; robot_0 not yet rebuilt.
+            {"robot_0": product("s1", "s0")},
+            {"robot_0": product("s1", "s1")},
+            {"robot_0": product("s1", "s1"), "robot_1": product("t1", "t1")},
+        ]
+    )
+    trial.product_state = lambda: next(states)
+    calls = []
+    trial.docker = lambda *arguments, **kwargs: calls.append(arguments)
+    sleeps = []
+    trial.request_archive(sleep=sleeps.append)
+    assert trial.maps_report["archive_targets"] == {"robot_0": "s1", "robot_1": "t1"}
+    assert trial.maps_report["archive_published"] == {
+        "robot_0": True,
+        "robot_1": True,
+    }
+    assert len(sleeps) == 3
+    assert calls[0][0] == "exec"
+
+
+def make_tgz(path, root, mission):
+    import tarfile
+
+    with tarfile.open(path, "w:gz") as archive:
+        archive.add(root / mission, arcname=mission)
+
+
+def test_archive_check_finds_an_artifact_pruned_while_copying(tmp_path):
+    maps = tmp_path / "maps"
+    peer = maps / "m" / "robot_0"
+    write_product(peer, "planning/mola", ["a.sdpg", "b.sdpg"])
+    write_product(peer, "mola", ["a.metricmap"])
+    make_tgz(tmp_path / "ok.tgz", maps, "m")
+    assert metrics.archive_problems(tmp_path / "ok.tgz", "m") == []
+    # The worker pruned b.sdpg after tar had read the index naming it.
+    (peer / "planning/mola/components/b.sdpg").unlink()
+    make_tgz(tmp_path / "pruned.tgz", maps, "m")
+    assert metrics.archive_problems(tmp_path / "pruned.tgz", "m") == [
+        "missing m/robot_0/planning/mola/components/b.sdpg"
+    ]
+    (tmp_path / "broken.tgz").write_bytes(b"not a tar")
+    assert metrics.archive_problems(tmp_path / "broken.tgz", "m") == [
+        "unreadable archive"
+    ]
+
+
+def test_archive_check_finds_an_index_and_source_of_different_generations(
+    tmp_path,
+):
+    # The publisher replaces source.json and index.json separately: an
+    # archive taken in between holds generation 2's source under generation
+    # 1's index, with every member present.
+    maps = tmp_path / "maps"
+    peer = maps / "m" / "robot_0"
+    write_product(peer, "planning/mola", ["a.sdpg"], source=b'{"snapshot_id":"g1"}')
+    (peer / "planning/mola/source.json").write_bytes(b'{"snapshot_id":"g2"}')
+    write_product(peer, "mola", ["a.metricmap"])
+    make_tgz(tmp_path / "mixed.tgz", maps, "m")
+    assert metrics.archive_problems(tmp_path / "mixed.tgz", "m") == [
+        "source mismatch m/robot_0/planning/mola"
+    ]
+
+
+def publisher_docker(calls, running=()):
+    """Mocked docker: ``stop`` succeeds, ``inspect`` reports each container
+    stopped unless it is in ``running`` ("missing" containers: not found)."""
+
+    def docker(*arguments, **kwargs):
+        calls.append((arguments, kwargs))
+        if arguments[0] == "inspect":
+            name = arguments[-1]
+            if name in running:
+                return "missing" if running[name] == "missing" else "true\n"
+            return "false\n"
+        return SimpleNamespace(returncode=0)
+
+    return docker
+
+
+def test_publishers_are_stopped_and_confirmed_before_the_archive(tmp_path):
+    trial = sim_trial.Trial(run_args(tmp_path))
+    trial.robots = ["robot_0", "robot_1", "robot_2"]
+    calls = []
+    trial.docker = publisher_docker(calls)
+    trial.stop_publishers()
+    (arguments, kwargs), *inspections = calls
+    publishers = (
+        "swarmdeck-mapping-1",
+        "swarmdeck-peer0-1",
+        "swarmdeck-peer1-1",
+        "swarmdeck-peer2-1",
+    )
+    assert arguments == ("stop", "-t", "30", *publishers)
+    assert kwargs["timeout"] > 30
+    assert [a[-1] for a, _ in inspections] == list(publishers)
+    assert all(a[:3] == ("inspect", "-f", "{{.State.Running}}") for a, _ in inspections)
+    assert trial.publishers_stopped is True
+
+
+@pytest.mark.parametrize(
+    "running, shown",
+    [
+        ({"swarmdeck-peer1-1": "true"}, "swarmdeck-peer1-1 running"),
+        ({"swarmdeck-peer1-1": "missing"}, "swarmdeck-peer1-1 not found"),
+    ],
+)
+def test_publishers_not_confirmed_stopped_invalidate_archive_and_run(
+    tmp_path, monkeypatch, running, shown
+):
+    trial = sim_trial.Trial(run_args(tmp_path))
+    trial.robots = ["robot_0", "robot_1"]
+    calls = []
+    trial.docker = publisher_docker(calls, running)
+    tar = []
+
+    def run_trial():
+        trial.mission = "m"
+
+    trial.run_trial = run_trial
+    trial.save_logs = lambda: None
+    trial.teardown = lambda: calls.append((("teardown",), {}))
+
+    def save_maps_docker(*arguments, **kwargs):
+        if arguments[0] == "run":
+            tar.append(arguments)
+            maps = tmp_path / "maps"
+            write_product(maps / "m" / "robot_0", "planning/mola", ["a.sdpg"])
+            make_tgz(trial.run / "peer_maps-m.tgz", maps, "m")
+            return SimpleNamespace(returncode=0)
+        return publisher_docker(calls, running)(*arguments, **kwargs)
+
+    trial.docker = save_maps_docker
+    seen = {}
+    monkeypatch.setattr(
+        sim_trial,
+        "analyze",
+        lambda run: seen.update(outcome=json.loads((run / "outcome.json").read_text()))
+        or {"complete": False},
+    )
+    monkeypatch.setattr(sim_trial, "summary_line", lambda result: "")
+    trial.execute()
+    # The archive is still collected, best effort, and the stack torn down...
+    assert len(tar) == 1
+    assert (("teardown",), {}) in calls
+    # ...but neither the archive nor the run counts as successful.
+    maps = json.loads((trial.run / "maps.json").read_text())
+    assert maps["ok"] is False
+    assert maps["reason"] == f"publishers not stopped: {shown}"
+    outcome = seen["outcome"]
+    assert outcome["completed"] is False
+    assert outcome["error"] == f"publishers not stopped: {shown}"
+    assert outcome["phases"]["stop_publishers"].startswith("failed: TrialError")
+    assert outcome["phases"]["save_maps"].startswith("failed: TrialError")
+
+
+def test_an_incomplete_outcome_makes_the_metrics_incomplete(tmp_path):
+    run = tmp_path / "a"
+    run.mkdir()
+    _write_run(run, floor_x=0.0)
+    (run / "outcome.json").write_text(
+        json.dumps(
+            {
+                "completed": False,
+                "error": "publishers not stopped: swarmdeck-peer1-1 running",
+                "phases": {},
+            }
+        )
+    )
+    result = sim_trial.analyze(run)
+    saved = json.loads((run / "metrics.json").read_text())
+    assert saved["complete"] is False
+    assert saved["coverage_stale"] is False  # the coverage itself is fine
+    assert saved["incomplete_reason"] == (
+        "publishers not stopped: swarmdeck-peer1-1 running"
+    )
+    assert "INCOMPLETE" in sim_trial.summary_line(result)
+
+
+def map_saving_trial(tmp_path, tar_returncode, *, mixed=False):
+    """A trial whose one tar call archives a fixture volume."""
+    trial = sim_trial.Trial(run_args(tmp_path, "--archive-wait", "0"))
+    trial.run.mkdir(parents=True)
+    trial.mission = "m"
+    trial.publishers_stopped = True  # stop_publishers confirmed it
+    maps = tmp_path / "maps"
+    peer = maps / "m" / "robot_0"
+    write_product(peer, "planning/mola", ["a.sdpg", "b.sdpg"])
+    if mixed:
+        (peer / "planning/mola/source.json").write_bytes(b'{"snapshot_id":"g2"}')
+    calls = []
+
+    def docker(*arguments, **kwargs):
+        assert arguments[-1].startswith("tar czf ")
+        calls.append(arguments)
+        make_tgz(trial.run / f"peer_maps-{trial.mission}.tgz", maps, "m")
+        return SimpleNamespace(returncode=tar_returncode)
+
+    trial.docker = docker
+    return trial, calls
+
+
+def test_a_coherent_archive_is_taken_once(tmp_path):
+    trial, calls = map_saving_trial(tmp_path, 0)
+    trial.save_maps()
+    report = json.loads((trial.run / "maps.json").read_text())
+    assert report["ok"] is True
+    assert report["archive"] == {"returncode": 0, "problems": []}
+    assert len(calls) == 1
+
+
+def test_an_incoherent_archive_fails_the_phase(tmp_path):
+    trial, _ = map_saving_trial(tmp_path, 0, mixed=True)
+    assert trial.phase("save_maps", trial.save_maps) is False
+    assert trial.phases["save_maps"].startswith("failed: TrialError")
+    report = json.loads((trial.run / "maps.json").read_text())
+    assert report["ok"] is False
+    assert report["archive"]["problems"] == ["source mismatch m/robot_0/planning/mola"]
+
+
+def test_a_failed_tar_is_reported_without_raising_past_the_phase(tmp_path):
+    trial, calls = map_saving_trial(tmp_path, 2)
+    assert trial.phase("save_maps", trial.save_maps) is False
+    assert trial.phases["save_maps"].startswith("failed: TrialError")
+    report = json.loads((trial.run / "maps.json").read_text())
+    assert report["ok"] is False
+    assert report["archive"] == {"returncode": 2, "problems": None}
+    assert len(calls) == 1
+
+
+def test_a_final_snapshot_must_hold_every_expected_robot(tmp_path):
+    directory = tmp_path / "0180"
+    directory.mkdir()
+    assert "no summary" in sim_trial.validate_snapshot(directory, ["robot_0"])
+    summary = {
+        "robots": {
+            "robot_0": {"components": {"component:a": {"file": "c.npy"}}},
+            "robot_1": {"error": "no coherent product"},
+        }
+    }
+    (directory / "summary.json").write_text(json.dumps(summary))
+    assert sim_trial.validate_snapshot(directory, ["robot_0"]) is None
+    assert "robot_1" in sim_trial.validate_snapshot(directory, ["robot_0", "robot_1"])
+    assert "robot_2" in sim_trial.validate_snapshot(directory, ["robot_0", "robot_2"])
+    (directory / "status.json").write_text(json.dumps({"returncode": 125}))
+    assert "125" in sim_trial.validate_snapshot(directory, ["robot_0"])
+    (directory / "status.json").write_text(json.dumps({"error": "timed out"}))
+    assert "timed out" in sim_trial.validate_snapshot(directory, ["robot_0"])
+
+
+def test_a_failed_final_snapshot_marks_the_coverage_stale(tmp_path):
+    run = tmp_path / "a"
+    run.mkdir()
+    _write_run(run, floor_x=0.0)
+    complete = sim_trial.analyze(run)
+    assert complete["complete"] is True and complete["coverage_stale"] is False
+    # The final capture failed: its helper wrote no summary.
+    (run / "snapshots" / "0060" / "summary.json").unlink()
+    (run / "snapshots" / "0060" / "status.json").write_text(
+        json.dumps({"returncode": 1})
+    )
+    result = sim_trial.analyze(run)
+    saved = json.loads((run / "metrics.json").read_text())
+    assert saved["complete"] is False
+    assert saved["coverage_stale"] is True
+    assert saved["final_snapshot"] == "0060"
+    assert "0060" in saved["final_snapshot_error"]
+    # The last coverage there is, from minute 0, is named as such.
+    assert saved["final_coverage_snapshot"] == "0000"
+    assert saved["final_area_m2"] == 0.04
+    assert "STALE" in sim_trial.summary_line(result)
+
+
+def final_fleet(run, change):
+    path = run / "snapshots" / "0060" / "fleet.json"
+    fleet = json.loads(path.read_text())
+    change(fleet)
+    path.write_text(json.dumps(fleet))
+
+
+def drop_transform(fleet):
+    del fleet["robots"][0]["live_mapping"]["T_component_navigation"]
+
+
+def other_component(fleet):
+    fleet["robots"][0]["live_mapping"]["component_id"] = "component:b"
+
+
+@pytest.mark.parametrize(
+    "change, reason",
+    [
+        (
+            lambda fleet: fleet.update(robots=[], error="timed out"),
+            "robot_0 placement: fleet read failed: timed out",
+        ),
+        (lambda fleet: fleet.update(robots=[]), "robot_0 placement: not in the fleet"),
+        (drop_transform, "robot_0 placement: no T_component_navigation"),
+        (
+            other_component,
+            "robot_0 placement: component:b not in the snapshot",
+        ),
+    ],
+)
+def test_final_coverage_without_placement_is_stale_not_zero(tmp_path, change, reason):
+    run = tmp_path / "a"
+    run.mkdir()
+    _write_run(run, floor_x=0.0)
+    final_fleet(run, change)
+    sim_trial.analyze(run)
+    saved = json.loads((run / "metrics.json").read_text())
+    assert saved["complete"] is False
+    assert saved["coverage_stale"] is True
+    assert saved["final_snapshot_error"] == f"snapshot 0060: {reason}"
+    assert (
+        saved["coverage"][-1]["unplaced_robots"]["robot_0"]
+        == reason.split("placement: ")[1]
+    )
+
+
+def test_a_placed_robot_with_no_floor_is_a_legitimate_zero(tmp_path):
+    run = tmp_path / "a"
+    run.mkdir()
+    _write_run(run, floor_x=0.0)
+    np.save(run / "snapshots" / "0060" / "robot_0" / "c.npy", np.zeros((0, 3)))
+    sim_trial.analyze(run)
+    saved = json.loads((run / "metrics.json").read_text())
+    assert saved["complete"] is True and saved["coverage_stale"] is False
+    assert saved["final_area_m2"] == 0.0
+    assert saved["coverage"][-1]["placed_robots"] == ["robot_0"]
+    assert "robot_0" not in saved["coverage"][-1]["unplaced_robots"]
+
+
+def parked(start, stop, robot="a"):
+    return [(float(t), robot, 0.0, 0.0, 0.0) for t in range(start, stop)]
+
+
+def test_a_partial_minute_is_not_a_stuck_minute():
+    # Two stationary seconds are not a stuck minute.
+    assert metrics.stuck_robot_minutes(parked(0, 2), 0.0, 2.0) == {"a": 0}
+    # A tail after the last whole minute (the stop overran by 30 s) counts
+    # nothing, however still the robot is.
+    assert metrics.stuck_robot_minutes(parked(0, 90), 0.0, 90.0) == {"a": 1}
+
+
+def test_a_minute_with_a_recording_gap_is_not_a_stuck_minute():
+    rows = [row for row in parked(0, 120) if not 10 <= row[0] < 25]
+    # Minute 0 lost 15 s of samples; minute 1 is whole.
+    assert metrics.stuck_robot_minutes(rows, 0.0, 120.0) == {"a": 1}
+    # Too few samples, even evenly spread (one every 5 s), are not enough.
+    sparse = [row for row in parked(0, 60) if row[0] % 5 == 0]
+    assert metrics.stuck_robot_minutes(sparse, 0.0, 60.0) == {"a": 0}
+
+
+def helper_trial(tmp_path, run_error):
+    """A trial whose ``docker run`` raises ``run_error``; records calls."""
+    trial = sim_trial.Trial(run_args(tmp_path))
+    trial.run.mkdir(parents=True)
+    trial.mission = "m"
+    calls = []
+
+    def docker(*arguments, **kwargs):
+        calls.append((arguments, kwargs))
+        if arguments[0] == "run":
+            raise run_error
+        return SimpleNamespace(returncode=0)
+
+    trial.docker = docker
+    return trial, calls
+
+
+def run_name(arguments):
+    return arguments[arguments.index("--name") + 1]
+
+
+@pytest.mark.parametrize(
+    "role, action",
+    [
+        ("products", lambda trial: trial.product_state()),
+        ("tar", lambda trial: trial.save_maps()),
+    ],
+)
+@pytest.mark.parametrize(
+    "run_error",
+    [
+        sim_trial.subprocess.TimeoutExpired(["docker", "run"], 60),
+        OSError("docker CLI crashed"),
+    ],
+)
+def test_a_failed_helper_container_is_force_removed(tmp_path, role, action, run_error):
+    trial, calls = helper_trial(tmp_path, run_error)
+    with pytest.raises(type(run_error)):
+        action(trial)
+    (run, run_kwargs), (remove, remove_kwargs) = calls
+    name = run_name(run)
+    assert f"-{role}-" in name
+    assert "--rm" in run and run_kwargs["timeout"] > 0
+    assert remove == ("rm", "-f", name)
+    assert 0 < remove_kwargs["timeout"] <= 30
+    assert remove_kwargs.get("check") is False
+
+
+def test_a_failing_cleanup_never_hides_the_helper_error(tmp_path):
+    trial = sim_trial.Trial(run_args(tmp_path))
+    trial.run.mkdir(parents=True)
+    trial.mission = "m"
+    removals = []
+
+    def docker(*arguments, **kwargs):
+        if arguments[0] == "rm":
+            removals.append(arguments)
+            raise sim_trial.subprocess.TimeoutExpired(["docker", "rm"], 30)
+        raise sim_trial.subprocess.TimeoutExpired(["docker", "run"], 60)
+
+    trial.docker = docker
+    with pytest.raises(sim_trial.subprocess.TimeoutExpired) as error:
+        trial.product_state()
+    assert error.value.cmd == ["docker", "run"]
+    assert len(removals) == 1
+
+
+def test_helper_names_are_unique_per_call(tmp_path):
+    trial = sim_trial.Trial(run_args(tmp_path))
+    trial.run.mkdir(parents=True)
+    trial.mission = "m"
+    names = []
+
+    def docker(*arguments, **kwargs):
+        names.append(run_name(arguments))
+        return "{}"
+
+    trial.docker = docker
+    trial.product_state()
+    trial.product_state()
+    assert len(set(names)) == 2
+
+
+def test_a_timed_out_snapshot_helper_is_removed_and_recorded(tmp_path):
+    trial, calls = helper_trial(
+        tmp_path, sim_trial.subprocess.TimeoutExpired(["docker", "run"], 120)
+    )
+    trial.clock = lambda: {"sim_s": 5.0}
+    trial.fleet = lambda: []
+    trial.snapshot("0060")
+    (run, _), (remove, remove_kwargs) = calls
+    assert "-snapshot-" in run_name(run)
+    assert remove == ("rm", "-f", run_name(run))
+    status = json.loads((trial.run / "snapshots/0060/status.json").read_text())
+    assert status["error"] == "timed out after 120 s"
+
+
+def test_the_map_archive_runs_as_root_and_hands_the_file_back(tmp_path):
+    """The mapping workers write root-only (0600) epoch files, so a tar
+    running as the host user cannot read them (run 10)."""
+    trial, calls = map_saving_trial(tmp_path, 0)
+    trial.save_maps()
+    (arguments,) = calls
+    user = arguments[arguments.index("-u") + 1]
+    assert user == "0:0"
+    script = arguments[-1]
+    assert "tar czf /out/peer_maps-m.tgz" in script
+    assert f"chown {os.getuid()}:{os.getgid()} /out/peer_maps-m.tgz" in script
+    # tar's own status decides, whatever chown does.
+    assert script.rstrip().endswith('exit "$status"')
+
+
+def test_a_run_can_be_stopped_by_signal_even_from_the_background(monkeypatch):
+    """A job started in the background by a non-interactive shell inherits
+    SIGINT as ignored (run 10), and SIGTERM would kill it without saving.
+    Both must interrupt, so the save and teardown phases still run."""
+    import signal
+
+    installed = {}
+    monkeypatch.setattr(
+        signal, "signal", lambda number, handler: installed.__setitem__(number, handler)
+    )
+    sim_trial.interrupt_on_signals()
+    assert set(installed) == {signal.SIGINT, signal.SIGTERM}
+    for handler in installed.values():
+        with pytest.raises(KeyboardInterrupt):
+            handler(signal.SIGTERM, None)

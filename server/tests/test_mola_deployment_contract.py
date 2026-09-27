@@ -9,7 +9,7 @@ COMPOSE_DIR = REPO / "deploy" / "compose"
 IMPORTER = "/mapping_ws/install/swarmdeck_mapping/bin/swarmdeck-mola-import"
 BOUNDED_OPTIONS = {
     "SWARMDECK_MOLA_TIMEOUT_S": "${SWARMDECK_MOLA_TIMEOUT_S:-30}",
-    "SWARMDECK_MOLA_POLL_S": "${SWARMDECK_MOLA_POLL_S:-1}",
+    "SWARMDECK_MOLA_POLL_S": "${SWARMDECK_MOLA_POLL_S:-0.2}",
     "SWARMDECK_MOLA_RETRY_S": "${SWARMDECK_MOLA_RETRY_S:-5}",
     "SWARMDECK_MOLA_MAX_OUTPUT_BYTES": "${SWARMDECK_MOLA_MAX_OUTPUT_BYTES:-268435456}",
     "SWARMDECK_MOLA_KEEP_GENERATIONS": "${SWARMDECK_MOLA_KEEP_GENERATIONS:-2}",
@@ -80,7 +80,7 @@ def test_central_mapping_worker_is_mission_pinned_and_bounded():
         "--timeout",
         "${SWARMDECK_MOLA_TIMEOUT_S:-30}",
         "--poll",
-        "${SWARMDECK_MOLA_POLL_S:-1}",
+        "${SWARMDECK_MOLA_POLL_S:-0.2}",
         "--retry",
         "${SWARMDECK_MOLA_RETRY_S:-5}",
         "--max-output-bytes",
@@ -115,7 +115,7 @@ def test_robot_peer_worker_is_pinned_to_one_robot_and_uses_the_native_runtime():
         "--timeout",
         "${SWARMDECK_MOLA_TIMEOUT_S:-30}",
         "--poll",
-        "${SWARMDECK_MOLA_POLL_S:-1}",
+        "${SWARMDECK_MOLA_POLL_S:-0.2}",
         "--retry",
         "${SWARMDECK_MOLA_RETRY_S:-5}",
         "--max-output-bytes",
@@ -166,3 +166,11 @@ def test_every_peer_launch_receives_the_mission_gc_settings():
         env = service["environment"]
         for key, value in expected.items():
             assert env[key] == value
+
+
+def test_robot_peer_defaults_to_fast_planning_products():
+    for service in ("peer_mapping", "peer_mola_mapping"):
+        assert (
+            _peer_service(service)["environment"]["SWARMDECK_MOLA_PLANNER_MAPS"]
+            == "${SWARMDECK_MOLA_PLANNER_MAPS:-true}"
+        )

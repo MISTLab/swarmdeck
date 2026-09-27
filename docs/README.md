@@ -21,6 +21,7 @@ peer Swarm-SLAM, native MOLA, MGG path and starts the matching reset supervisor.
 |---|---|
 | Modes, launcher settings, frames and ownership, validation scope | [Current stack](operations/current-stack.md) |
 | Autonomous exploration for simulation and ROS 2 hardware | [MGG exploration](operations/mgg-exploration.md) |
+| Unattended full-run simulation trials and their metrics | [Simulation trials](operations/sim-trials.md) |
 | Native MOLA runtime, products, and query contract | [MOLA runtime](operations/mola-runtime.md) |
 | Fleet component catalogue, compatibility and freshness rules | [Replica components](operations/replica-components.md) |
 | Tactical 3D maps and RGB-D reconstruction | [3D map workflow](operations/tactical-3d-map.md) |

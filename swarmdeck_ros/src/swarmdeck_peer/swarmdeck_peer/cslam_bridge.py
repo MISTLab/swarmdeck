@@ -78,6 +78,7 @@ from autonomy.cslam import (
 )
 from autonomy.mapping import CorrectionAwareMapper, SubmapStore
 from autonomy.map_epochs import (
+    GRAPH_SOLUTION_FILE,
     map_epoch_lock,
     read_map_epoch,
     robot_run_id,
@@ -104,12 +105,15 @@ RAW_CAPTURE_JOIN_GRACE_S = 0.5
 AUTHORITY_SENSOR_TTL_S = 3.0
 # The peer-root files the bridge writes through `write_unique_temporary`;
 # a start deletes their temporaries that a crashed bridge left behind.
-BRIDGE_WRITTEN_FILES = ("snapshot.json", "status.json", "graph_solution.json")
+BRIDGE_WRITTEN_FILES = ("snapshot.json", "status.json", GRAPH_SOLUTION_FILE)
 # The wire cadence of the map authority heartbeat, independent of
 # `_snapshot`'s own 1 Hz timer: `AuthorityHeartbeatPublisher.run` publishes
 # on this period from its own thread, so a snapshot tick that never runs at
 # all (an executor starved by other callbacks) never silences the topic.
-AUTHORITY_HEARTBEAT_PERIOD_S = 1.0
+# Two independent 1 Hz gates used to add up to 2 s after a product was ready.
+# Unchanged snapshots/products retain their existing stat/revision memoization.
+PRODUCT_SNAPSHOT_PERIOD_S = 0.25
+AUTHORITY_HEARTBEAT_PERIOD_S = 0.25
 # How long the heartbeat keeps re-sending the last fresh authority while no
 # fresh one can be built. A healthy robot, parked or not, builds a fresh
 # authority every `_snapshot` tick, so this only bounds a stall: sensors, TF
@@ -389,6 +393,38 @@ def transform_pose(transform):
     return result
 
 
+def closure_rejection_status(core, snapshot):
+    if not isinstance(snapshot, dict) or (
+        snapshot.get("mission_id"),
+        snapshot.get("map_epoch"),
+        snapshot.get("robot_id"),
+    ) != (core.mission_id, core.map_epoch, core.robot_index):
+        return None
+    counters = snapshot.get("counters")
+    gates = {
+        "registration",
+        "translation",
+        "rotation",
+        "invalid_pose",
+        "missing_odometry",
+    }
+    if not isinstance(counters, dict) or any(
+        key not in gates or type(value) is not int or value < 0
+        for key, value in counters.items()
+    ):
+        return None
+    return counters
+
+
+def planning_product_root(peer_root):
+    """Storage selection only: epoch fencing always uses the real peer root."""
+    enabled = os.environ.get("SWARMDECK_MOLA_PLANNER_MAPS", "true").lower() == "true"
+    relative = os.environ.get("SWARMDECK_PLANNING_PRODUCT_ROOT") or (
+        "planning" if enabled else "."
+    )
+    return Path(peer_root) / relative
+
+
 class Bridge(Node):
     def __init__(self):
         super().__init__("onboard_mapper")
@@ -625,6 +661,13 @@ class Bridge(Node):
         ) = self.solution_results_deferred = 0
         self.closure_candidates = self.verified_closures = 0
         self.rejected_closures = 0
+        self.closure_rejection_counts = None
+        self.create_subscription(
+            String,
+            "cslam/closure_rejections",
+            self.closure_rejections,
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
+        )
         self.closures_by_peer = {}
         self.sensor_node.create_subscription(
             PointCloud2, p["cloud_topic"], self.raw_cloud, qos_profile_sensor_data
@@ -684,7 +727,7 @@ class Bridge(Node):
             self.sensor_thread.start()
         self.latest_envelope = None
         self.snapshot_clock, self.snapshot_timer = create_steady_timer(
-            self, 1.0, self.snapshot
+            self, PRODUCT_SNAPSHOT_PERIOD_S, self.snapshot
         )
         self.replica_error, self.acked_revision = "", -1
         self.worker = None
@@ -694,7 +737,7 @@ class Bridge(Node):
             self.worker.start()
         self.status_file = root / "status.json"
         self.snapshot_file = root / "snapshot.json"
-        self.graph_solution_file = root / "graph_solution.json"
+        self.graph_solution_file = root / GRAPH_SOLUTION_FILE
         self.graph_solution_revision = -1
         self.snapshot_file_revision = -1
         # Product-gated authority diagnostics: the product revision advertised
@@ -1019,6 +1062,7 @@ class Bridge(Node):
         points = endpoint_preserving_sample(
             np.asarray(points_base, dtype=np.float64),
             self.max_stored_raw_capture_points,
+            mount,
         )
         points.setflags(write=False)
         record = (
@@ -1364,6 +1408,16 @@ class Bridge(Node):
             self.verified_closures = max(0, self.verified_closures - removed)
             self._product_memo.clear()
 
+    def closure_rejections(self, message):
+        try:
+            if len(message.data) > 4096:
+                return
+            snapshot = json.loads(message.data)
+            if closure_rejection_status(self.core, snapshot) is not None:
+                self.closure_rejection_counts = snapshot
+        except (TypeError, ValueError):
+            return
+
     def inter_robot_closure(self, msg):
         previous_epochs = self.core.peer_epoch_revision
         if not self.core.accepts_epoch_vector(msg):
@@ -1567,7 +1621,11 @@ class Bridge(Node):
                 # Advertise the newest product the MOLA worker has published,
                 # paired with the frame state of the revision it was built
                 # from; a revision without a product is never advertised.
-                product = read_published_product(self.root, memo=self._product_memo)
+                product = read_published_product(
+                    self.root,
+                    product_dir=planning_product_root(self.root) / "mola",
+                    memo=self._product_memo,
+                )
                 selected = product_authority_key(self.core, product)
                 if selected is not None:
                     artifact, frame = selected
@@ -1636,7 +1694,7 @@ class Bridge(Node):
         # logs an *actual* send gap on its own terms.
         # Refresh diagnostics even when re-sending an older product authority.
         # Copy rather than mutate the cached authority used by the send thread.
-        worker_status = read_worker_status(self.root)
+        worker_status = read_worker_status(planning_product_root(self.root))
         if "peer_slam" in message:
             message = {
                 **message,
@@ -1717,6 +1775,9 @@ class Bridge(Node):
             "inter_robot_closure_candidates": self.closure_candidates,
             "inter_robot_closures_verified": self.verified_closures,
             "inter_robot_closures_rejected": self.rejected_closures,
+            "closure_rejection_counters": closure_rejection_status(
+                self.core, getattr(self, "closure_rejection_counts", None)
+            ),
             "inter_robot_closures_by_peer": dict(sorted(self.closures_by_peer.items())),
             # The adopted frame's order, and the newest solver clock seen;
             # they differ after a result that was deferred or moved nothing.

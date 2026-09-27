@@ -672,6 +672,132 @@ int main()
               !contains(compact_grid->free, {4, 0, 0}),
           "new endpoint did not reconfirm a retired obstacle");
   (void)writeNativePlannerGrid(*compact_grid, root / "compact.sdmgrid");
+
+  // A full rebuild carves every keyframe's rays however many keyframes the
+  // map holds. Until 2026-09-26 the runtime shared `max_ray_steps` among a
+  // rebuild's keyframes and dropped each keyframe's longest rays first, so
+  // explored space turned unknown again as the map grew. Each keyframe here
+  // casts 144 rays of 29.9 m (72 azimuth x 2 elevation bins, 28,656 steps);
+  // 150 of them need 4.3 M steps, where the shared budget gave 26,666 each.
+  const PlannerGridLimits rebuild_limits;
+  require(
+      plannerKeyframeRayBudget(rebuild_limits, 0) == 0 &&
+          plannerKeyframeRayBudget(rebuild_limits, 1) == rebuild_limits.max_ray_steps &&
+          plannerKeyframeRayBudget(rebuild_limits, 1737) == kPlannerRayStepsPerKeyframe,
+      "a keyframe's ray budget is not the larger of its share and the floor");
+  std::vector<PointXYZ> ring;
+  for (int azimuth = 0; azimuth < 72; ++azimuth)
+    for (const double elevation : {-2.5, 2.5})
+    {
+      const double a = (5.0 * azimuth + 2.5) * M_PI / 180.0;
+      const double e = elevation * M_PI / 180.0;
+      ring.push_back(
+          {static_cast<float>(0.01 + 29.9 * std::cos(e) * std::cos(a)),
+           static_cast<float>(0.01 + 29.9 * std::cos(e) * std::sin(a)),
+           static_cast<float>(0.01 + 29.9 * std::sin(e))});
+    }
+  NativePlannerAccumulator single(rebuild_limits);
+  single.endpoints(capture("ring-0", ring, 1, true));
+  single.rays(capture("ring-0", ring, 1, true), plannerKeyframeRayBudget(rebuild_limits, 1));
+  const auto keyframe_steps =
+      single.snapshot(version(4, 'd'), identity('d'))->ray_steps;
+  constexpr std::size_t kRebuildKeyframes = 150;
+  require(
+      keyframe_steps * kRebuildKeyframes > rebuild_limits.max_ray_steps &&
+          keyframe_steps > rebuild_limits.max_ray_steps / kRebuildKeyframes,
+      "the rebuild fixture does not exceed the shared ray budget");
+  NativePlannerAccumulator rebuild(rebuild_limits);
+  for (std::size_t index = 0; index < kRebuildKeyframes; ++index)
+    rebuild.endpoints(capture("ring", ring, index + 1, true));
+  const auto keyframe_budget =
+      plannerKeyframeRayBudget(rebuild_limits, kRebuildKeyframes);
+  for (std::size_t index = 0; index < kRebuildKeyframes; ++index)
+    rebuild.rays(capture("ring", ring, index + 1, true), keyframe_budget);
+  const auto rebuilt = rebuild.snapshot(version(5, 'e'), identity('e'));
+  require(
+      rebuilt->ray_steps == keyframe_steps * kRebuildKeyframes &&
+          rebuilt->qualified_ray_keyframes == kRebuildKeyframes,
+      "a full rebuild dropped rays");
+  // Step 194 of each ray's 200, 29 m out: the far end the shared budget cut.
+  const auto far_sample = [](const float endpoint) {
+    const double origin = 0.01F;
+    return static_cast<std::int64_t>(
+        std::floor((origin + (endpoint - origin) * (194.0 / 200.0)) / 0.2));
+  };
+  for (const auto& endpoint : ring)
+    require(
+        contains(
+            rebuilt->free,
+            {far_sample(endpoint.x), far_sample(endpoint.y), far_sample(endpoint.z)}),
+        "a full rebuild left a keyframe's far space unknown");
+  // The product admits a rebuild's ray work, up to the per-keyframe budget.
+  (void)writeNativePlannerGrid(*rebuilt, root / "rebuilt.sdmgrid");
+  NativePlannerGrid overspent = *rebuilt;
+  overspent.ray_steps = kRebuildKeyframes * kPlannerRayStepsPerKeyframe + 1;
+  require(
+      throwsWith(
+          [&] { (void)writeNativePlannerGrid(overspent, root / "overspent.sdmgrid"); },
+          "record count exceeds limit", true),
+      "the product admitted more ray work than its keyframes' budget");
+
+  // A pose revision may keep the previous carve only while no keyframe moved
+  // any point of its bounds more than 0.2 m horizontally or 0.05 m
+  // vertically from the pose it was carved at. The keyframe spans 20 m.
+  NativePlannerAccumulator carve(rebuild_limits);
+  carve.endpoints(
+      {"carved", {{-10.0F, -10.0F, -1.0F}, {10.0F, 10.0F, 2.0F}}, pose(),
+       {{0.0F, 0.0F, 0.5F}}, 1, true});
+  const auto turned = [](const double yaw_deg, const double pitch_deg) {
+    const double a = yaw_deg * M_PI / 180.0, b = pitch_deg * M_PI / 180.0;
+    // Yaw about z after pitch about y, no translation.
+    return Matrix4{std::cos(a) * std::cos(b), -std::sin(a), std::cos(a) * std::sin(b), 0,
+                   std::sin(a) * std::cos(b), std::cos(a), std::sin(a) * std::sin(b), 0,
+                   -std::sin(b), 0, std::cos(b), 0,
+                   0, 0, 0, 1};
+  };
+  const auto near = [&carve](const Matrix4& moved) {
+    return carve.carvedNear({{"carved", moved}, {"new", pose(50)}});
+  };
+  require(
+      near(pose()) && near(pose(0.15)) && near(pose(0.1, 0.1)) &&
+          near(pose(0, 0, 0.04)) && near(turned(0.5, 0)) && near(turned(0, 0.2)),
+      "a correction within the carve reuse tolerance was refused");
+  require(
+      !near(pose(0.25)) && !near(pose(0.15, 0.15)) && !near(pose(0, 0, 0.06)) &&
+          !near(turned(1.0, 0)) && !near(turned(0, 0.4)),
+      "a correction beyond the carve reuse tolerance kept the carve");
+  require(
+      !carve.carvedNear({{"new", pose()}}),
+      "a correction that dropped a carved keyframe kept the carve");
+  const NativePlannerAccumulator carve_copy(carve);
+  require(
+      carve_copy.carvedNear({{"carved", pose(0.15)}}) &&
+          !carve_copy.carvedNear({{"carved", pose(0.3)}}),
+      "a copied accumulator lost the poses its keyframes were carved at");
+  // Far rotation reuse bounds ray displacement near the robot to 0.2 m.
+  const auto local_robot = pose(21.0);
+  const auto boundary_robot = pose(20.0);
+  const auto far = [&carve, &local_robot](const Matrix4& moved) {
+    return carve.carvedNear({{"carved", moved}}, &local_robot);
+  };
+  require(far(turned(0.5, 0)) && far(turned(0, 0.5)),
+          "far sub-degree rotation unnecessarily rebuilt long rays");
+  require(!far(turned(1.01, 0)) && !far(turned(0, 1.01)),
+          "far correction lost its rotation bound");
+  require(far(pose(0.19)) && far(pose(0, 0, 0.049)) &&
+              !far(pose(0.201)) && !far(pose(0, 0, 0.051)),
+          "far correction lost the option-B origin bounds");
+  require(!carve.carvedNear({{"carved", turned(0, 0.99)}}, &boundary_robot),
+          "a keyframe within 20m bypassed its corner bounds");
+  for (const double distance : {20.0001, 40.0})
+  {
+    const auto robot = pose(distance);
+    const auto degrees = std::atan(0.2 / distance) * 180.0 / M_PI;
+    require(carve.carvedNear({{"carved", turned(0, degrees * 0.99)}}, &robot),
+            "far rotation below the displacement bound rebuilt unnecessarily");
+    require(!carve.carvedNear({{"carved", turned(0, degrees * 1.01)}}, &robot),
+            "far rotation exceeded 0.2m ray displacement at the robot");
+  }
   std::filesystem::remove_all(root);
   return 0;
 }

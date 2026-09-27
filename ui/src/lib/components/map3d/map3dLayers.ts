@@ -4,6 +4,7 @@ import { overlayFrameOnGlobalGrid } from '../map/overlayFrame';
 import { Line2 } from 'three/addons/lines/Line2.js';
 import { LineGeometry } from 'three/addons/lines/LineGeometry.js';
 import { LineMaterial } from 'three/addons/lines/LineMaterial.js';
+import { buildTacticalGridMesh } from './tacticalGrid';
 import { fleet } from '$lib/stores/fleet.svelte';
 import { mapStore } from '$lib/stores/mapstore.svelte';
 import { review } from '$lib/stores/review.svelte';
@@ -65,68 +66,24 @@ export class Map3DLayers {
   }
 
   /**
-   * Tactical terrain grid at z = 0.
+   * Tactical infinite terrain grid at z = 0.
    */
-  public buildTacticalGrid(size = 50, majorStep = 5, minorStep = 1) {
+  public buildTacticalGrid(size = 100000, majorStep = 5, minorStep = 1) {
     while (this.gridGroup.children.length) {
       const child = this.gridGroup.children[0];
       this.gridGroup.remove(child);
-      if (child instanceof THREE.LineSegments) {
-        child.geometry.dispose();
-        (child.material as THREE.Material).dispose();
+      if (child instanceof THREE.Mesh || child instanceof THREE.LineSegments) {
+        child.geometry?.dispose();
+        if (Array.isArray(child.material)) {
+          child.material.forEach((m) => m.dispose());
+        } else {
+          (child.material as THREE.Material)?.dispose();
+        }
       }
     }
 
-    const minorPts: number[] = [];
-    const majorPts: number[] = [];
-    const half = size / 2;
-
-    for (let x = -half; x <= half; x += minorStep) {
-      const isMajor = Math.round(x) % majorStep === 0;
-      const target = isMajor ? majorPts : minorPts;
-      target.push(x, -half, 0.005, x, half, 0.005);
-    }
-    for (let y = -half; y <= half; y += minorStep) {
-      const isMajor = Math.round(y) % majorStep === 0;
-      const target = isMajor ? majorPts : minorPts;
-      target.push(-half, y, 0.005, half, y, 0.005);
-    }
-
-    // Minor lines: clean visible grid
-    const minorGeo = new THREE.BufferGeometry();
-    minorGeo.setAttribute('position', new THREE.Float32BufferAttribute(minorPts, 3));
-    const minorMat = new THREE.LineBasicMaterial({
-      color: 0x475569,
-      transparent: true,
-      opacity: 0.65
-    });
-    this.gridGroup.add(new THREE.LineSegments(minorGeo, minorMat));
-
-    // Major lines: bright tactical lines
-    const majorGeo = new THREE.BufferGeometry();
-    majorGeo.setAttribute('position', new THREE.Float32BufferAttribute(majorPts, 3));
-    const majorMat = new THREE.LineBasicMaterial({
-      color: 0x64748b,
-      transparent: true,
-      opacity: 0.9
-    });
-    this.gridGroup.add(new THREE.LineSegments(majorGeo, majorMat));
-
-    // Axis crosshairs at (0, 0)
-    const axisGeo = new THREE.BufferGeometry();
-    axisGeo.setAttribute(
-      'position',
-      new THREE.Float32BufferAttribute(
-        [-half, 0, 0.008, half, 0, 0.008, 0, -half, 0.008, 0, half, 0.008],
-        3
-      )
-    );
-    const axisMat = new THREE.LineBasicMaterial({
-      color: 0x38bdf8,
-      transparent: true,
-      opacity: 0.9
-    });
-    this.gridGroup.add(new THREE.LineSegments(axisGeo, axisMat));
+    const mesh = buildTacticalGridMesh({ size, majorStep, minorStep });
+    this.gridGroup.add(mesh);
   }
 
   /**

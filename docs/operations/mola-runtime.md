@@ -72,7 +72,14 @@ The subprocess protocol has a versioned ready event, correlated requests,
 explicit `replace` and `pose_only` modes, and checked revision/artifact responses.
 Timeout, process death, and malformed output invalidate resident state. A later
 request can rebuild from immutable chunks. Removing a component releases its
-resident context.
+resident context. Each apply may take the worker's `--timeout`
+(`SWARMDECK_MOLA_TIMEOUT_S`, 30 s in the compose files) plus 10 ms per keyframe
+of its component (`NATIVE_TIMEOUT_PER_KEYFRAME_S`), because a pose correction
+rebuilds the MOLA map and re-carves every keyframe's planner rays: about 7 ms
+per keyframe on the workstation (2026-09-26), 11 s at 1,737 keyframes and an
+estimated 26 s at 3,470 and 47 s at 6,950. The previous product stays
+published while a rebuild runs; an apply that takes longer than the base
+timeout is logged with its keyframe count and duration.
 
 | Limit | Default |
 | --- | --- |
@@ -102,9 +109,20 @@ rays, retaining exact minimum/maximum heights per occupied 20 cm voxel, timestam
 and clearing evidence, and observed-free voxels. It does not cast rays from the
 compacted metric representatives.
 
-Append-only updates retain this evidence and process new keyframes. Corrections,
-removals and older observations rebuild it: all endpoints first, then a bounded
-subset of original rays. Omitted rays establish no free space. The resident
+Append-only updates retain this evidence and process new keyframes. So do pose
+corrections that move no earlier keyframe's endpoints or sensor origin more
+than 0.2 m horizontally or 0.05 m vertically from the pose it was carved at
+(`carve_reuse_horizontal_m`, `carve_reuse_vertical_m`): the planner product
+then lags the corrected poses by at most that, while the metric map is
+rebuilt at the corrected poses. The accumulator keeps each keyframe's carve
+pose, so small corrections that add up past the tolerance rebuild. Larger
+corrections, removals and older observations rebuild it: all endpoints first, then every
+keyframe's rays, each keyframe within `max(max_ray_steps / keyframes,
+kPlannerRayStepsPerKeyframe)` steps (65,536; a 5-degree carve of a stored
+capture needed at most 30,785 on run 7). Until 2026-09-26 a rebuild shared
+`max_ray_steps` among its keyframes, 2.3k each at 1,700 keyframes, and dropped
+their longest rays first, so explored space turned unknown again as the map
+grew (see known issues). Omitted rays establish no free space. The resident
 budget includes metric points, occupied/free evidence records and surface
 extrema; it is a record budget, not a byte-exact process memory limit.
 
@@ -187,7 +205,7 @@ Turning on MOLA does not make unqualified Bistro unknown cells traversable.
 | --- | --- |
 | Voxel resolution | 0.2 m |
 | Points (the runtime's `max_points_per_map`) / combined occupied and free voxels | 2,000,000 / 2,000,000 |
-| Selected ray steps / initial angular bins | 4,000,000 / 5° |
+| Selected ray steps (one-shot build) / per keyframe (runtime rebuild, at least) / initial angular bins | 4,000,000 / 65,536 / 5° |
 | Ray sample spacing | 0.75 × voxel resolution |
 | Build deadline | 8 s |
 | Artifact / metadata bytes | 256 MiB / 64 KiB |
@@ -372,3 +390,160 @@ MGG_IMAGE=swarmdeck-mgg:mola-graph-review \
 The script prints image identities and checks initial, reused and corrected
 publications. It uses temporary synthetic maps and containers with networking
 disabled. It does not restart a deployment or establish motion acceptance.
+
+### Run-8 asynchronous planner corrections
+
+A pose correction outside the carve-reuse bounds starts one bounded background
+accumulator per component. The live accumulator continues appending new captures
+and publishes complete immutable SDMGRID1 products. A completed rebuild is swapped
+on the next apply, then captures arriving since its source are appended exactly
+once. Membership changes, retractions and out-of-order captures still require a
+synchronous rebuild. The worker polls `planner_rebuild_pending` even when a robot
+parks, so a completed correction cannot remain unpublished forever. Polls reuse
+unchanged planner artifacts rather than minting another generation. A failed
+background build keeps the last complete product, discards the failed future,
+and falls back to synchronous rebuilding on the next apply. Abandoned builds
+check cancellation per frame; release never joins them under publication or
+operation locks. Their reservations remain charged until the task has exited,
+and later applies reap retired futures outside those locks.
+
+Near the latest **local robot** keyframe (20 m), reuse still bounds every capture
+corner by 0.2 m horizontally and 0.05 m vertically. Beyond 20 m (both old and new
+origins), reuse bounds the origin by those same distances and rotation by
+`atan(0.2 / distance_to_robot)` radians. Distance is the larger original/corrected
+3-D distance, bounding rotational ray displacement near the robot to 0.2 m.
+The original carve poses remain the reference, so small corrections cannot
+accumulate unnoticed. While an asynchronous
+correction runs, older evidence may exceed those bounds temporarily; fresh local
+captures continue to arrive rather than waiting behind a full carve.
+
+Worker polling defaults to 0.2 s rather than 1 s. Snapshot reads validate the open
+inode, not a newer file installed at its pathname during the read. Metric exports
+retain MRPT's gzip container with compression level 0: run-8 R3 spent roughly
+1.5 s compressing every metric generation. The product byte limit still applies;
+level 0 trades more storage/bandwidth for reduced publication latency. Metric
+compaction and construction remain coupled to full products at this stage.
+
+### Independent planning product
+
+With planner maps enabled, `swarmdeck-mola-worker` supervises two independent
+processes. The normal-priority planner-only loop publishes
+`<peer>/planning/mola/{source.json,index.json,components/*.sdpg}`; it never loads,
+compacts, constructs or serializes metric point buffers. It retains pose/source
+descriptors and the incremental/background planner accumulators. The archival
+loop runs at nice +10 and continues publishing the complete metric product
+under `<peer>/mola`, without duplicate planner carving. Each loop has its own bounded native runtimes, so a slow
+archival generation does not hold the planner's publication lock. An archival
+process failure fails the supervisor too, rather than silently abandoning it.
+The two runtimes have independent memory limits: budget fleet RAM for both.
+
+Each product uses the existing immutable-artifact, source-then-index atomic
+publication protocol, its own source hash and graph revision. Both use the same
+mission/map-epoch commit fence and `keep_generations` retention. Planner-only
+retention counts `.sdpg` generations directly. Map-epoch claims unlink both live
+indexes/sources/status files; whole-mission GC already deletes the entire peer
+subtree, including `planning`. Resuming a worker with an unchanged committed
+product reuses it; a restarted native runtime rebuilds when inputs next change.
+
+The C-SLAM bridge advertises only the fast product's authority. Its cached
+snapshot/product refresh and independent authority heartbeat now run at 4 Hz,
+removing two serial 1 Hz gates (unchanged inputs remain memoized). MGG's existing
+`map.mola.peer_root` points at `<peer>/planning`. `MolaMap` reads the index/source
+and `.sdpg` only; ground, occupancy and gain queries use `NativeMolaGrid`, not the
+metric export. Thus a slower archival metric revision is never mixed into a
+planning query. Archival metric exports keep the original `<peer>/mola` root.
+`deploy/mgg/hardware.launch.py` calls the same `robot_nodes` as simulation, so
+botman and other onboard deployments use the same fast root, without hardware
+message changes. Deploy mapping worker, bridge and launch configuration together;
+an older worker cannot populate the newly selected planning root.
+
+The bridge selects its product storage with `SWARMDECK_PLANNING_PRODUCT_ROOT`
+(relative to the real peer root, or absolute). By default it selects
+`<peer>/planning` when `SWARMDECK_MOLA_PLANNER_MAPS=true` (the compose default),
+and `<peer>` when disabled, advertising `<selected-root>/mola/index.json`.
+Epoch fencing always reads the real peer root. Disabling planner products
+preserves archival authority/transforms, but does not provide MGG grids.
+The archival process does not carve unused planner grids; only the fast process
+produces `.sdpg`. No in-repo UI/server/tool reader consumes the archival planner grid.
+
+#### Archival build interval
+
+With planner maps enabled, the archival loop starts a robot's next build at most
+every `SWARMDECK_MOLA_ARCHIVE_INTERVAL_S` seconds (`--archive-interval`,
+default 45; 0 restores a build on every snapshot change). Run 9 measured its four
+native runtimes at 125–139 % CPU each (about 5.3 cores) while they re-imported
+every snapshot change. The interval is counted from the start of the robot's
+last published build. A failed build is still retried after `--retry`. Once the
+interval has passed, the newest snapshot is built even when the robot has
+parked. So the archival product lags its source by at most the interval plus
+one build. With planner maps disabled, the single product is the bridge's
+authority and is never throttled.
+
+To get a current archival product sooner, touch
+`<peer>/mola/archive.request` in the mapping container, for example before
+saving a mission's maps:
+
+```sh
+docker exec swarmdeck-mapping-1 sh -c \
+  'touch /maps/$SWARMDECK_MISSION_ID/robot_*/mola/archive.request'
+```
+
+A new or updated request lifts the interval for one build of that robot on the
+next poll. A request that arrives while the product already matches the snapshot
+is met without a build.
+
+Readers of `<peer>/mola`, checked against this tree:
+
+- Planning path: none. MGG's `map.mola.peer_root` is `<peer>/planning`. With
+  planner maps on, the bridge's authority, `product_error` and status read
+  `<peer>/planning/mola`.
+- UI path: none. The server, the UI's only data source, does not mount the
+  peer-map volume. The 2D map is the server's replica-store raster
+  (`deployment_raster.py`).
+- Housekeeping: map-epoch claims unlink `mola/{index,source,worker}.json`, and
+  mission GC deletes the peer subtree. Neither needs a current product.
+- Mission archive: a saved copy of the peer-map volume, for example the run
+  directory's maps tgz, holds the newest archival product. Request a build
+  first when that copy must match the final snapshot. No in-repo replay or
+  export code reads it.
+- `tests/deployment/mola_remote_acceptance.sh` checks the archival index of a
+  fixture. It sets the interval to 0.
+
+### Run-9 fleet freshness/resource sampler
+
+Run on the deployment's Linux Docker host, listing **only** the mapping
+containers being measured (never a wildcard), with growing MGG log files:
+
+```sh
+python3 tools/mapping_runtime_sample.py --container project-mapping-1 \
+  --log /tmp/run9-mgg0.log --log /tmp/run9-mgg1.log \
+  --log /tmp/run9-mgg2.log --log /tmp/run9-mgg3.log \
+  --duration 300 --interval 1 > /tmp/run9-mapping-samples.jsonl
+```
+
+This only reads `docker top` through the local Unix socket, `/proc`, and logs.
+Each process record contains interval CPU (100% = one core), RSS, process peak
+RSS, start ticks (PID reuse fencing), command, and nice value (archive is +10).
+The first sample has null CPU, not a fabricated zero. For fleet totals, sum RSS
+and CPU across the process records of each sampling round; preserve per-process
+peaks as well. No containers are started/stopped by the sampler.
+
+MGG emits `mapping_age {"robot_id":"robot_0","authority_to_mgg_age_s":1.2,
+"source_to_mgg_age_s":2.3}` at actual grid installation. The first age uses
+monotonic authority receipt→installation; the second uses MGG's node clock minus
+the product's newest capture stamp (ROS simulation time with `use_sim_time`,
+system time otherwise). They are different measurements, not substitutes.
+Start log capture before the sampler; existing lines are skipped, rotation is
+handled. Missing robot samples are listed explicitly in the final summary.
+Run-9 live four-robot validation remains the controller/MGG lane's gate; replay
+benchmarks alone do not establish the ≤2 s / ≤5 s fleet target.
+
+Background rebuild reservations estimate 125% of the current planner accumulator.
+A task starts only when spare capacity after the publishing candidate can hold
+both that estimate and another publication of the current size. Otherwise,
+including zero spare capacity, the incremental product publishes with recovery
+pending and the next apply rebuilds synchronously, even for a parked source.
+After a background budget failure, that context stays on synchronous correction
+rebuilding for 60 monotonic seconds (unchanged carves may still reuse). A correction
+completed in that back-off apply clears pending; it does not request a duplicate
+carve. Successful publication does not clear or extend the back-off deadline.

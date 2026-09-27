@@ -67,15 +67,18 @@ async def release_in_turn(
     *,
     clearance_m: float,
     timeout_s: float,
+    interval_s: float = 0.0,
     poll_s: float = 0.25,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> list[str]:
-    """Release each robot once the one before it has cleared the start.
+    """Release each robot once the one before it has cleared the start, and
+    no sooner than `interval_s` after it.
 
     Returns the robots the release did not reach. A robot that was not reached,
-    or that does not move, holds the next one back only until the timeout.
-    Cancelling the task stops the sequence: robots not yet released stay put.
+    or that does not move, holds the next one back only until the timeout
+    (or the interval, if longer). Cancelling the task stops the sequence:
+    robots not yet released stay put.
     """
     undelivered: list[str] = []
     for index, robot in enumerate(order):
@@ -85,9 +88,14 @@ async def release_in_turn(
             undelivered.append(robot)
         if index + 1 == len(order) or not delivered:
             continue
-        deadline = clock() + timeout_s
+        released_at = clock()
+        deadline = released_at + max(timeout_s, interval_s)
+        earliest = released_at + interval_s
         while clock() < deadline:
-            if displacement_m(origin, pose_of(robot)) >= clearance_m:
+            if (
+                clock() >= earliest
+                and displacement_m(origin, pose_of(robot)) >= clearance_m
+            ):
                 break
             await sleep(poll_s)
     return undelivered

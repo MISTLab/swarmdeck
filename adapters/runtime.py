@@ -848,6 +848,12 @@ class AdapterTelemetryMixin:
             "global_planned_path": list(global_planned_path or []),
             "local_planned_path": list(local_planned_path or []),
         }
+        try:
+            # The node clock (simulation time under use_sim_time), the clock
+            # keyframes are stamped in: the server times its raster lag by it.
+            state["clock_ns"] = int(self.node.get_clock().now().nanoseconds)
+        except Exception:
+            pass
         readiness = getattr(self, "navigation_ready", None)
         if callable(readiness):
             # A connected adapter can precede Nav2 activation. Publish the

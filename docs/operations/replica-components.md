@@ -61,6 +61,27 @@ re-classified; the PNG is encoded when the raster is published. The refresh
 report carries `stale_slots` and `oldest_stale_s`: a stale submap can be
 arbitrarily far off until its correction completes.
 
+The refresh also times how far the fleet raster (the scope the 2D global map
+shows) trails each robot. Each adapter's `robot_state` carries `clock_ns`, its
+ROS node clock: simulation time under `use_sim_time`, the clock keyframes'
+`observed_at_ns` is in. Per robot, the report's `observation_lag` holds:
+
+- `newest_observed_ns`: the newest `observed_at_ns` among that robot's
+  submaps in the scope;
+- `clock_ns` and `clock_age_s`: the robot's last reported clock, and how long
+  ago the server received it;
+- `observed_lag_s`: the difference between the two, in seconds;
+- `stale_slots`: the robot's stale submaps in the scope.
+
+The report also carries `tick_ms`, the refresh's duration. The server logs
+these as `Raster observation lag <scope>: tick … ms; robot_N observed
+…, … s behind its clock (… s old), N stale` at INFO level. The line
+is logged every 30 s, and at once when the set of robots with stale submaps
+changes. A parked robot adds no keyframes, so its lag grows without any fault;
+the lag is therefore never a warning. So a robot drawn outside the map, as in
+run 9 (Q5), can be timed from the server log: `docker logs swarmdeck-server-1
+| grep 'observation lag'`.
+
 Local 2D maps use `robot:<selected robot>` and contain only that robot's owned
 submaps, even in a merged component. Missing local scopes remain pending; the UI
 never substitutes a global map and clears the prior canvas when changing scope.

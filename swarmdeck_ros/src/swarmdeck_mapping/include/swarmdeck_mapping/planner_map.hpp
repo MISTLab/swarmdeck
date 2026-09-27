@@ -16,6 +16,14 @@ inline constexpr std::size_t kMaxPlannerMetadataBytes = 64 * 1024;
 inline constexpr std::size_t kMaxPlannerArtifactBytes = 256 * 1024 * 1024;
 inline constexpr std::size_t kMaxPlannerProductVoxels = 2'000'000;
 inline constexpr std::size_t kMaxPlannerProductRaySteps = 4'000'000;
+// Ray steps every keyframe may spend in one build, however many keyframes the
+// build carves. A 5-degree carve of a stored 4,096-point capture needed at
+// most 30,785 steps per keyframe (13,177 to 15,872 on average) on run 7's
+// robot_1 and robot_2 (1,728 and 1,737 keyframes, tuf, 2026-09-25). Until
+// 2026-09-26 a full rebuild shared `max_ray_steps` among its keyframes, 2.3k
+// each at 1,700 keyframes, dropped the longest rays first, and turned
+// robot_2's explored hangar 53 to 99 % unknown (free cells 337k -> 60k).
+inline constexpr std::size_t kPlannerRayStepsPerKeyframe = 65'536;
 
 struct PlannerVoxel
 {
@@ -61,7 +69,10 @@ struct PlannerGridLimits
   // last within `max_build_s` here but not on a slower host.
   std::size_t max_points{kMaxPointsPerMap};
   std::size_t max_voxels{2'000'000};
-  // Maximum work admitted from a deterministic, conservative subset of rays.
+  // Maximum ray work of `buildNativePlannerGrid`, admitted from a
+  // deterministic, conservative subset of rays. The accumulator's builds
+  // share it among their keyframes but give each at least
+  // `kPlannerRayStepsPerKeyframe` (see `plannerKeyframeRayBudget`).
   std::size_t max_ray_steps{4'000'000};
   double max_build_s{8.0};
   double ray_angular_resolution_rad{0.08726646259971647};  // 5 degrees
@@ -77,6 +88,15 @@ struct PlannerGridLimits
   // own ground voxels above that sheet; those rays prove nothing about the
   // road. 0.05 m covers the simulated 0.03 m range noise.
   double clearing_height_tolerance_m{0.05};
+  // A pose revision keeps the previous carve when no keyframe's endpoints
+  // and sensor origin moved farther than these distances, horizontally and
+  // vertically, from the pose the keyframe was carved at (see
+  // `NativePlannerAccumulator::carvedNear`); the product then lags the
+  // corrected poses by at most this. Vertically much less than a voxel:
+  // surface heights decide steps and slopes. Otherwise a full rebuild
+  // re-carves every keyframe's rays, about 4 ms per keyframe.
+  double carve_reuse_horizontal_m{0.2};
+  double carve_reuse_vertical_m{0.05};
 };
 
 /** Immutable sparse map product. Unknown is represented by voxel absence. */
@@ -110,6 +130,17 @@ class NativePlannerAccumulator
   ~NativePlannerAccumulator();
   void endpoints(const SubmapInput& frame);
   void rays(const SubmapInput& frame, std::size_t work_budget);
+  /**
+   * True when `poses` names every keyframe this accumulator holds and none of
+   * them moves a point of its endpoint and sensor-origin bounds farther than
+   * the carve reuse tolerances from the pose it was ingested at. Poses of
+   * keyframes it does not hold are ignored. A reused accumulator keeps the
+   * original poses, so repeated small corrections cannot add up unnoticed.
+   * Beyond 20 m of robot_pose, compare origins at the same tolerances and
+   * bound rotation by 1 degree, instead of amplifying it over distant rays.
+   */
+  [[nodiscard]] bool carvedNear(
+      const std::vector<PoseUpdate>& poses, const Matrix4* robot_pose = nullptr) const;
   [[nodiscard]] std::uint64_t newestStamp() const;
   [[nodiscard]] std::size_t residentUnits() const;
   [[nodiscard]] std::shared_ptr<const NativePlannerGrid> snapshot(
@@ -118,6 +149,14 @@ class NativePlannerAccumulator
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
+
+/**
+ * Ray steps each keyframe of an accumulator build may spend: an equal share
+ * of `max_ray_steps`, never less than `kPlannerRayStepsPerKeyframe`, so a
+ * full rebuild carves every keyframe's rays however long the map is.
+ */
+std::size_t plannerKeyframeRayBudget(
+    const PlannerGridLimits& limits, std::size_t keyframes);
 
 struct PlannerGridArtifact
 {

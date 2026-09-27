@@ -1419,6 +1419,16 @@ def test_hardware_state_probes_link_quality_towards_the_backend(mod, monkeypatch
     assert calls == [("wlan0", {"host": "backend", "port": 8080})]
 
 
+def test_state_reports_the_node_clock_for_raster_lag(mod):
+    bridge = _bridge(mod)
+    bridge.battery = None
+    bridge.planned_path = []
+    bridge.node.get_clock.return_value.now.return_value.nanoseconds = 1234
+    assert bridge.state()["clock_ns"] == 1234
+    bridge.node.get_clock.side_effect = RuntimeError("context shut down")
+    assert "clock_ns" not in bridge.state()
+
+
 def test_hardware_reports_controller_acceptance_and_terminal_to_exploration(
     mod, monkeypatch
 ):
@@ -1680,3 +1690,18 @@ def test_hardware_offers_camera_goals_only_when_the_planner_reads_its_frame(mod)
 
     bridge.objective_planner = SimpleNamespace(frame="map")
     assert "project_pixel" not in bridge.capabilities()
+
+
+def test_route_progress_pose_retains_tf_altitude(mod):
+    bridge = _bridge(mod)
+    transform = _yaw_tf(0.0)
+    transform.transform.translation.z = 12.5
+    bridge.tf_buffer.lookup_transform.return_value = transform
+    assert bridge._route_progress_pose("other_planning_frame")["z"] == 12.5
+
+
+def test_route_progress_pose_carries_the_tf_heading(mod):
+    bridge = _bridge(mod)
+    bridge.tf_buffer.lookup_transform.return_value = _yaw_tf(math.pi / 2)
+    pose = bridge._route_progress_pose("other_planning_frame")
+    assert pose["yaw"] == pytest.approx(math.pi / 2)

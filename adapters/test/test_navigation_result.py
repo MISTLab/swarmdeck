@@ -41,3 +41,47 @@ def test_existing_diagnostic_is_preserved_without_duplication():
     assert (
         navigation_failure_reason(result) == "Failed to make progress; error_code=105"
     )
+
+
+@pytest.mark.parametrize(
+    "constant, code, label",
+    [
+        ("PATIENCE_EXCEEDED", 104, "Controller patience exceeded"),
+        ("NO_VALID_CONTROL", 106, "No valid control"),
+        ("PATIENCE_EXCEEDED", 9, "Controller patience exceeded"),
+        ("NO_VALID_CONTROL", 7, "No valid control"),
+    ],
+)
+def test_typed_controller_failure_retains_diagnostic_without_claiming_physical_stall(
+    constant, code, label
+):
+    result = NS(error_msg="", error_code=code, **{constant: code})
+    reason = navigation_failure_reason(result)
+    assert reason == f"{label}; error_code={code}"
+    assert not is_physical_no_progress_failure(reason)
+
+
+@pytest.mark.parametrize(
+    "reason, recoverable",
+    [
+        ("Controller patience exceeded; error_code=104", True),
+        ("error_code=104", True),
+        ("FAILED_TO_MAKE_PROGRESS; error_code=105", True),
+        ("No valid trajectories out of 440!", True),
+        ("NO_VALID_CONTROL; error_code=106", True),
+        ("No valid control", True),
+        ("error_code=1040", False),
+        ("error_code=999", False),
+        ("controller transport failed", False),
+        ("controller goal ownership changed", False),
+        ("goal generation failed", False),
+        ("cancelled", False),
+        ("tilt 32° exceeds the 30° terminal limit", False),
+        (None, False),
+        ("", False),
+    ],
+)
+def test_recoverable_controller_failure_classifier_is_explicit(reason, recoverable):
+    from adapters import navigation_result
+
+    assert navigation_result.is_recoverable_controller_failure(reason) is recoverable

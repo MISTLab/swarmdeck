@@ -312,6 +312,7 @@ async def handle_gui_message(msg: dict[str, Any], source: Any = None) -> None:
                         ),
                         clearance_m=clearance_m,
                         timeout_s=float(departure.get("timeout_s", 30.0)),
+                        interval_s=float(departure.get("interval_s", 0.0)),
                     )
                     state.events.log(
                         kind, {"robots": order, "undelivered": sorted(undelivered)}

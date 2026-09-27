@@ -436,3 +436,32 @@ def test_subt_true_revisit_is_still_admitted(consistency_gate):
         _fake_transform(0.02, 0.0, np.radians(1.0)),
         path_length_m=0.0,
     )
+
+
+def test_consistency_diagnostics_identify_binding_term_without_loosening_gate():
+    consistent = _consistency_function()
+    diagnostics = {}
+    assert not consistent(
+        _fake_odom(0, 0, 0),
+        _fake_odom(150, 0, 0),
+        _fake_transform(150, 2.5, 0.6, z=0.9),
+        path_length_m=150,
+        translation_sigma_per_m=0.02,
+        diagnostics=diagnostics,
+    )
+    assert diagnostics["failed"] == ["rotation"]
+    assert diagnostics["translation_bound_m"] == pytest.approx(15)
+    assert diagnostics["vertical_error_m"] == pytest.approx(0.9)
+    assert diagnostics["rotation_bound_rad"] == pytest.approx(0.5)
+    assert diagnostics["path_m"] == 150
+
+
+def test_consistency_diagnostics_do_not_admit_nonfinite_translation():
+    diagnostics = {}
+    assert not _consistency_function()(
+        _fake_odom(0, 0, 0),
+        _fake_odom(1, 0, 0),
+        _fake_transform(float("nan"), 0, 0),
+        diagnostics=diagnostics,
+    )
+    assert diagnostics["failed"] == ["translation"]

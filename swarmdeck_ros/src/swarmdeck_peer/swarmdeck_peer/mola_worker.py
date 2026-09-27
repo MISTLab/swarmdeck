@@ -59,6 +59,8 @@ import argparse
 import concurrent.futures
 import hashlib
 import json
+import multiprocessing
+import signal
 import os
 import shutil
 import sys
@@ -97,6 +99,19 @@ METRIC_RESOLUTIONS_M = tuple(0.05 * 2**step for step in range(7))
 DEFAULT_MAX_RESIDENT_POINTS = 4 * DEFAULT_MAX_POINTS_PER_MAP
 DEFAULT_MAX_MAPS = 256
 DEFAULT_PARALLEL_PEERS = 4
+# A pose correction rebuilds a component: the MOLA replace and a planner grid
+# that re-carves every keyframe's rays. Measured on the workstation
+# (2026-09-26, run 7's robot_1 and robot_2 captures): the replace takes about
+# 3 ms per keyframe and the planner rebuild about 4 ms, 11 s at 1,737
+# keyframes; replaying those keyframes twice and four times, the planner took
+# 15 to 17 s at 3,470 and 24 to 27 s at 6,950 (with the replace, about 26
+# and 47 s). A fixed `--timeout` of 30 s would kill such rebuilds from about
+# 4,000 keyframes on, and a killed runtime restarts into the same full
+# rebuild, so the product would stay frozen. Each apply therefore gets `--timeout`
+# plus this allowance per keyframe of its component, about twice the measured
+# cost: 60 s at 3,000 keyframes, 90 s at 6,000. The previous product stays
+# published until the rebuild completes.
+NATIVE_TIMEOUT_PER_KEYFRAME_S = 0.01
 # ``<peer>/mola/worker.json``: the outcome of this worker's last build attempt
 # for the peer, written after every attempt. ``error`` is empty after a
 # published build and the failure message otherwise; ``source_sha256`` names
@@ -104,6 +119,19 @@ DEFAULT_PARALLEL_PEERS = 4
 # into the peer's ``status.json`` as ``product_error``.
 WORKER_STATUS_VERSION = 1
 WORKER_STATUS_MAX_ERROR_CHARS = 2000
+# With planner maps enabled, the archival loop (the complete metric product
+# under ``<peer>/mola``) starts a peer's next build at most this often. Run 9
+# (2026-09-27, four robots) measured its four native runtimes at 125-139 % CPU
+# each, about 5.3 cores, re-importing every snapshot change, while nothing on
+# the planning or UI path reads that product: MGG and the bridge's authority
+# read ``<peer>/planning/mola`` and the UI raster reads the server's replica
+# store. ``--archive-interval`` / ``SWARMDECK_MOLA_ARCHIVE_INTERVAL_S``
+# configures it; 0 builds on every snapshot change as before.
+DEFAULT_ARCHIVE_INTERVAL_S = 45.0
+# Touching (creating or updating) ``<peer>/mola/archive.request`` asks the
+# throttled archival loop for a build of that peer on its next poll, e.g.
+# before a mission's maps are saved.
+ARCHIVE_REQUEST_NAME = "archive.request"
 
 
 class WorkerError(RuntimeError):
@@ -162,19 +190,18 @@ def _canonical_mission_id(value: str) -> str:
 
 def _bounded_file_bytes(path: Path, maximum: int, label: str) -> bytes:
     try:
-        expected_size = path.stat().st_size
-        if expected_size > maximum:
-            raise WorkerError(f"{label} exceeds {maximum} byte limit")
         with path.open("rb") as stream:
             raw = stream.read(maximum + 1)
             if len(raw) > maximum:
                 raise WorkerError(f"{label} exceeds {maximum} byte limit")
             if stream.read(1):
                 raise WorkerError(f"{label} exceeds {maximum} byte limit")
+            # Atomic replacement changes the pathname, not this open inode.
+            # Comparing a newer snapshot's size used to reject coherent reads.
+            if os.fstat(stream.fileno()).st_size != len(raw):
+                raise WorkerError(f"{label} changed while reading")
     except FileNotFoundError as exc:
         raise WorkerError(f"{label} disappeared while reading") from exc
-    if len(raw) != expected_size or path.stat().st_size != len(raw):
-        raise WorkerError(f"{label} changed while reading")
     return raw
 
 
@@ -301,6 +328,7 @@ class ProcessResult:
     # the published source.json. run_once records it so an unchanged snapshot
     # is not rebuilt, even when snapshot.json moved on during the build.
     source_sha256: str
+    planner_rebuild_pending: bool = False
 
 
 class MolaWorker:
@@ -313,7 +341,7 @@ class MolaWorker:
             "/mapping_ws/install/swarmdeck_mapping/bin/swarmdeck-mola-import"
         ),
         timeout_s: float = 120.0,
-        poll_s: float = 1.0,
+        poll_s: float = 0.2,
         retry_s: float = 5.0,
         max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
         max_points_per_map: int = DEFAULT_MAX_POINTS_PER_MAP,
@@ -321,9 +349,16 @@ class MolaWorker:
         max_maps: int = DEFAULT_MAX_MAPS,
         keep_generations: int = 2,
         planner_maps: bool = False,
+        planner_only: bool = False,
         parallel_peers: int = DEFAULT_PARALLEL_PEERS,
+        min_build_interval_s: float = 0.0,
     ):
-        if timeout_s <= 0 or poll_s <= 0 or retry_s < 0:
+        if (
+            timeout_s <= 0
+            or poll_s <= 0
+            or retry_s < 0
+            or not min_build_interval_s >= 0
+        ):
             raise ValueError("worker timing values are invalid")
         if (
             max_output_bytes <= 0
@@ -349,9 +384,17 @@ class MolaWorker:
         self.max_resident_points = max_resident_points
         self.max_maps = max_maps
         self.keep_generations = keep_generations
-        self.planner_maps = planner_maps
+        self.planner_maps = planner_maps or planner_only
+        self.planner_only = planner_only
         self.mission_id = _canonical_mission_id(mission_id)
         self.parallel_peers = parallel_peers
+        # A peer's next build starts at least this long after its last
+        # published build started, unless ``mola/archive.request`` changed
+        # since that build (DEFAULT_ARCHIVE_INTERVAL_S). A failed build is
+        # retried after ``retry_s`` as before.
+        self.min_build_interval_s = float(min_build_interval_s)
+        self._published_build_started: dict[Path, float] = {}
+        self._honoured_request: dict[Path, tuple[int, int, int, int] | None] = {}
         # Per-peer native state: one ``swarmdeck-mola-import --serve`` client
         # per peer root, created on the peer's first native build and closed
         # when the peer disappears or its runtime is invalidated, and the map
@@ -390,6 +433,9 @@ class MolaWorker:
     def _map_id(peer_root: Path, component_id: str) -> str:
         peer_digest = hashlib.sha256(str(peer_root.resolve()).encode()).hexdigest()
         return f"{peer_digest}:{component_id}"
+
+    def _product_peer(self, peer: Path) -> Path:
+        return peer / "planning" if self.planner_only else peer
 
     def _published_artifacts(
         self, mola_root: Path, components_root: Path
@@ -563,30 +609,43 @@ class MolaWorker:
         request = {
             "mode": mode,
             "map_id": map_id,
+            "local_robot_id": peer_root.name,
             "snapshot_path": str(input_path),
             "snapshot_sha256": input_sha,
             "chunks_dir": str(chunks),
-            "output_path": str(output_path),
+            "output_path": "" if self.planner_only else str(output_path),
+            "planner_only": self.planner_only,
         }
         if planner_output_path is not None:
             request["planner_output_path"] = str(planner_output_path)
         if metric_resolution_m is not None:
             request["metric_resolution_m"] = metric_resolution_m
+        keyframes = len(manifest["submaps"])
+        timeout_s = self.timeout_s + NATIVE_TIMEOUT_PER_KEYFRAME_S * keyframes
+        started = time.monotonic()
         try:
-            response = runtime.apply(request)
+            response = runtime.apply(request, timeout_s=timeout_s)
         except NativeRequestError as exc:
             if mode != "pose_only" or exc.code != "cache_miss":
                 raise WorkerError(str(exc)) from exc
             mode = "replace"
             request["mode"] = mode
             try:
-                response = runtime.apply(request)
+                response = runtime.apply(request, timeout_s=timeout_s)
             except MolaProcessError as retry_exc:
                 self._invalidate_runtime(peer_root)
                 raise WorkerError(str(retry_exc)) from retry_exc
         except MolaProcessError as exc:
             self._invalidate_runtime(peer_root)
             raise WorkerError(str(exc)) from exc
+        elapsed_s = time.monotonic() - started
+        if elapsed_s > self.timeout_s:
+            print(
+                f"swarmdeck-mola-worker: {peer_root}: {map_id} {mode} of {keyframes} "
+                f"keyframes took {elapsed_s:.1f} s, over the {self.timeout_s:g} s "
+                f"base timeout (allowed {timeout_s:.1f} s)",
+                flush=True,
+            )
         try:
             self._validate_runtime_response(
                 response,
@@ -688,9 +747,9 @@ class MolaWorker:
             manifests, list
         )  # narrowed by _read_snapshot; never a test predicate
 
-        mola_root = peer_root / "mola"
+        mola_root = self._product_peer(peer_root) / "mola"
         components_root = mola_root / "components"
-        mola_root.mkdir(exist_ok=True)
+        mola_root.mkdir(parents=True, exist_ok=True)
         components_root.mkdir(exist_ok=True)
         staging = mola_root / f".staging-{uuid.uuid4().hex}"
         staging.mkdir()
@@ -709,6 +768,7 @@ class MolaWorker:
                 prior = published.get(component_id)
                 if (
                     prior is not None
+                    and not prior.get("planner_rebuild_pending", False)
                     and prior.get("manifest_sha256") == manifest_sha
                     and self._artifact_matches(mola_root, prior)
                     and (
@@ -734,6 +794,8 @@ class MolaWorker:
                 ).encode()
                 input_path.write_bytes(input_bytes)
                 input_sha = hashlib.sha256(input_bytes).hexdigest()
+                if self.planner_only:
+                    filename = str(Path(filename).with_suffix(".sdpg"))
                 output_path = staging / filename
                 planner_path = (
                     output_path.with_suffix(".sdpg") if self.planner_maps else None
@@ -786,6 +848,10 @@ class MolaWorker:
                         "geometry_revision": manifest["geometry_revision"],
                         "manifest_sha256": manifest_sha,
                         "geometry_fingerprint": geometry_fingerprint,
+                        "planner_rebuild_pending": response.get(
+                            "planner_rebuild_pending"
+                        )
+                        is True,
                         "metric_resolution_m": response.get(
                             "metric_resolution_m", 0.05
                         ),
@@ -812,8 +878,28 @@ class MolaWorker:
                         raise WorkerError(
                             "native planner artifact does not match its response"
                         )
+                    if (
+                        self.planner_only
+                        and prior is not None
+                        and prior.get("manifest_sha256") == manifest_sha
+                        and prior.get("planner", {}).get("sha256") == planner_sha
+                        and self._artifact_matches(mola_root, prior)
+                        and self._planner_matches(mola_root, prior)
+                    ):
+                        # Polling a pending rebuild must not mint generations
+                        # for identical bytes (MGG hashes/decodes every new index).
+                        staged.pop()
+                        artifacts[-1] = {
+                            **prior,
+                            "planner_rebuild_pending": response.get(
+                                "planner_rebuild_pending"
+                            )
+                            is True,
+                        }
+                        continue
                     planner_final = components_root / planner_path.name
-                    staged.append((planner_path, planner_final))
+                    if not self.planner_only:
+                        staged.append((planner_path, planner_final))
                     artifacts[-1]["planner"] = {
                         "path": f"components/{planner_path.name}",
                         "size_bytes": planner_size,
@@ -821,6 +907,27 @@ class MolaWorker:
                         "source_sha256": input_sha,
                         "source_snapshot_id": snapshot_id,
                     }
+
+            if published and artifacts == list(published.values()):
+                prior_index = json.loads(
+                    _bounded_file_bytes(
+                        mola_root / "index.json", MAX_SNAPSHOT_BYTES, "MOLA index"
+                    )
+                )
+                if prior_index.get("source_sha256") == source_sha:
+                    with map_epoch_lock(peer_root):
+                        if read_map_epoch(peer_root) != lifetime:
+                            raise WorkerError(
+                                "robot map epoch advanced during native build"
+                            )
+                        assert_map_epoch_dependencies(peer_root, dependencies)
+                    return ProcessResult(
+                        False,
+                        snapshot_id,
+                        len(manifests),
+                        source_sha,
+                        any(a.get("planner_rebuild_pending", False) for a in artifacts),
+                    )
 
             # source.json and index.json are written and fsynced into the
             # staging directory first; under map_epoch_lock only renames and
@@ -869,7 +976,13 @@ class MolaWorker:
                 for manifest in manifests
             }
             self._release_inactive_maps(peer_root, active_map_ids)
-            return ProcessResult(True, snapshot_id, len(manifests), source_sha)
+            return ProcessResult(
+                True,
+                snapshot_id,
+                len(manifests),
+                source_sha,
+                any(a.get("planner_rebuild_pending", False) for a in artifacts),
+            )
         except FileNotFoundError as exc:
             self._invalidate_runtime(peer_root)
             raise WorkerError("snapshot or native artifact disappeared") from exc
@@ -880,8 +993,9 @@ class MolaWorker:
             shutil.rmtree(staging, ignore_errors=True)
 
     def _prune(self, directory: Path, current: set[Path]) -> None:
+        suffix = "*.sdpg" if self.planner_only else "*.metricmap"
         previous = sorted(
-            (path for path in directory.glob("*.metricmap") if path not in current),
+            (path for path in directory.glob(suffix) if path not in current),
             key=lambda path: path.stat().st_mtime_ns,
             reverse=True,
         )
@@ -889,6 +1003,8 @@ class MolaWorker:
         for path in previous[keep_previous:]:
             path.unlink(missing_ok=True)
             path.with_suffix(".sdpg").unlink(missing_ok=True)
+        if self.planner_only:
+            return
         for path in directory.glob("*.sdpg"):
             if not path.with_suffix(".metricmap").exists():
                 path.unlink(missing_ok=True)
@@ -900,6 +1016,12 @@ class MolaWorker:
             return self.process_peer(peer)
         except (WorkerError, OSError, KeyError, TypeError, ValueError) as exc:
             return f"{type(exc).__name__}: {exc}"
+
+    def _timed_attempt(self, peer: Path) -> tuple[float, ProcessResult | str]:
+        """``_attempt`` with the monotonic time it actually started: with
+        queued or serial builds, later peers start well after the poll."""
+        started = time.monotonic()
+        return started, self._attempt(peer)
 
     @staticmethod
     def _write_worker_status(peer: Path, source_sha: str, error: str) -> None:
@@ -920,7 +1042,7 @@ class MolaWorker:
             "error": error[:WORKER_STATUS_MAX_ERROR_CHARS],
         }
         try:
-            mola_root.mkdir(exist_ok=True)
+            mola_root.mkdir(parents=True, exist_ok=True)
             _atomic_json(mola_root / "worker.json", status)
         except OSError:
             pass
@@ -960,6 +1082,7 @@ class MolaWorker:
             | self._completed.keys()
             | self._retry_after.keys()
             | self._logged_errors.keys()
+            | self._published_build_started.keys()
         )
         for missing_peer in known - set(peers):
             self._invalidate_runtime(missing_peer)
@@ -968,8 +1091,16 @@ class MolaWorker:
             self._logged_errors.pop(missing_peer, None)
             self._peer_runs.pop(missing_peer, None)
             self._snapshot_identity.pop(missing_peer, None)
+            self._published_build_started.pop(missing_peer, None)
+            self._honoured_request.pop(missing_peer, None)
         due: list[tuple[Path, str, tuple[int, int, int, int] | None]] = []
+        requests: dict[Path, tuple[int, int, int, int] | None] = {}
         for peer in peers:
+            if self.min_build_interval_s > 0:
+                request = self._archive_request_identity(peer)
+                if self._build_throttled(peer, now, request):
+                    continue
+                requests[peer] = request
             source = peer / "snapshot.json"
             identity = _file_identity(source)
             if (
@@ -983,13 +1114,14 @@ class MolaWorker:
                 # written) always changes its identity, so this is exact,
                 # not a heuristic, and skips reading and hashing the whole
                 # file for nothing.
+                self._honour_request(peer, requests)
                 continue
             try:
                 raw = _bounded_file_bytes(source, MAX_SNAPSHOT_BYTES, "snapshot")
                 source_sha = hashlib.sha256(raw).hexdigest()
             except (OSError, WorkerError) as exc:
                 errors[peer] = str(exc)
-                self._write_worker_status(peer, "", errors[peer])
+                self._write_worker_status(self._product_peer(peer), "", errors[peer])
                 self._log_outcome(peer, errors[peer])
                 continue
             if self._completed.get(peer) == source_sha:
@@ -998,6 +1130,7 @@ class MolaWorker:
                 # recurs.
                 if identity is not None:
                     self._snapshot_identity[peer] = identity
+                self._honour_request(peer, requests)
                 continue
             if now < self._retry_after.get(peer, 0):
                 continue
@@ -1007,17 +1140,32 @@ class MolaWorker:
             peer: Path,
             source_sha: str,
             identity: tuple[int, int, int, int] | None,
-            outcome: ProcessResult | str,
+            timed: tuple[float, ProcessResult | str],
         ) -> None:
+            started, outcome = timed
             if isinstance(outcome, ProcessResult):
                 # Record the bytes the product was built from, which process_peer
                 # read itself. If snapshot.json moved on meanwhile, the next poll
                 # sees a digest that differs from this one and builds it.
-                self._completed[peer] = outcome.source_sha256
+                if outcome.planner_rebuild_pending:
+                    self._completed.pop(peer, None)
+                else:
+                    self._completed[peer] = outcome.source_sha256
                 self._retry_after.pop(peer, None)
-                self._write_worker_status(peer, outcome.source_sha256, "")
+                if self.min_build_interval_s > 0:
+                    # This peer's own build start, so the interval is never
+                    # shortened by time it spent queued behind other peers.
+                    self._published_build_started[peer] = started
+                    self._honoured_request[peer] = requests.get(peer)
+                self._write_worker_status(
+                    self._product_peer(peer), outcome.source_sha256, ""
+                )
                 self._log_outcome(peer, None)
-                if identity is not None and outcome.source_sha256 == source_sha:
+                if (
+                    identity is not None
+                    and outcome.source_sha256 == source_sha
+                    and not outcome.planner_rebuild_pending
+                ):
                     # This poll's `stat` and content agreed with what was
                     # just published: the next poll may trust that identity
                     # alone. A snapshot that moved on between this read and
@@ -1029,29 +1177,58 @@ class MolaWorker:
             else:
                 errors[peer] = outcome
                 self._retry_after[peer] = now + self.retry_s
-                self._write_worker_status(peer, source_sha, outcome)
+                self._write_worker_status(self._product_peer(peer), source_sha, outcome)
                 self._log_outcome(peer, outcome)
                 self._snapshot_identity.pop(peer, None)
 
         if self.parallel_peers == 1 or len(due) < 2:
             for peer, source_sha, identity in due:
-                record(peer, source_sha, identity, self._attempt(peer))
+                record(peer, source_sha, identity, self._timed_attempt(peer))
             return errors
         with concurrent.futures.ThreadPoolExecutor(
             max_workers=min(self.parallel_peers, len(due)),
             thread_name_prefix="swarmdeck-mola-build",
         ) as pool:
             futures = [
-                (peer, source_sha, identity, pool.submit(self._attempt, peer))
+                (peer, source_sha, identity, pool.submit(self._timed_attempt, peer))
                 for peer, source_sha, identity in due
             ]
             for peer, source_sha, identity, future in futures:
                 record(peer, source_sha, identity, future.result())
         return errors
 
-    def run_forever(self) -> None:
+    def _archive_request_identity(self, peer: Path) -> tuple[int, int, int, int] | None:
+        return _file_identity(self._product_peer(peer) / "mola" / ARCHIVE_REQUEST_NAME)
+
+    def _honour_request(
+        self, peer: Path, requests: dict[Path, tuple[int, int, int, int] | None]
+    ) -> None:
+        # The product already matches the snapshot: a pending request is met.
+        if peer in requests:
+            self._honoured_request[peer] = requests[peer]
+
+    def _build_throttled(
+        self,
+        peer: Path,
+        now: float,
+        request: tuple[int, int, int, int] | None,
+    ) -> bool:
+        """True while ``peer``'s last published build is under the interval.
+
+        A request file that appeared or changed since that build lifts the
+        throttle for one build.
+        """
+
+        started = self._published_build_started.get(peer)
+        if started is None or now >= started + self.min_build_interval_s:
+            return False
+        return request is None or request == self._honoured_request.get(peer)
+
+    def run_forever(self, health_check=None) -> None:
         try:
             while True:
+                if health_check is not None:
+                    health_check()
                 self.run_once()
                 time.sleep(self.poll_s)
         finally:
@@ -1065,6 +1242,56 @@ class MolaWorker:
         self._resident_by_peer.clear()
 
 
+def _terminate_worker(_signal, _frame):
+    # Let run_forever's finally close its native child processes.
+    raise SystemExit(0)
+
+
+def _run_archival_worker(options, archive_interval_s=DEFAULT_ARCHIVE_INTERVAL_S):
+    signal.signal(signal.SIGTERM, _terminate_worker)
+    os.nice(10)  # Fast planner subprocesses stay at the normal CPU priority.
+    MolaWorker(
+        **{
+            **options,
+            "planner_maps": False,
+            "min_build_interval_s": archive_interval_s,
+        }
+    ).run_forever()
+
+
+def run_product_workers(options):
+    """Independent fast/archival processes, supervised as one service lifetime.
+
+    ``options["archive_interval_s"]`` throttles only the archival process. With
+    planner maps disabled the single product is the bridge's authority, so it
+    is never throttled.
+    """
+    options = dict(options)
+    archive_interval_s = options.pop("archive_interval_s", DEFAULT_ARCHIVE_INTERVAL_S)
+    if not options["planner_maps"]:
+        MolaWorker(**options).run_forever()
+        return
+    archive = multiprocessing.get_context("spawn").Process(
+        target=_run_archival_worker,
+        args=(options, archive_interval_s),
+        name="mola-archival",
+    )
+    archive.start()
+
+    def check_archive():
+        if archive.exitcode is not None:
+            raise WorkerError(f"archival worker exited ({archive.exitcode})")
+
+    try:
+        MolaWorker(**options, planner_only=True).run_forever(health_check=check_archive)
+    finally:
+        archive.terminate()
+        archive.join(timeout=5)
+        if archive.is_alive():
+            archive.kill()
+            archive.join(timeout=5)
+
+
 def _positive_int(value: str) -> int:
     try:
         parsed = int(value)
@@ -1072,6 +1299,16 @@ def _positive_int(value: str) -> int:
         raise argparse.ArgumentTypeError(f"{value!r} is not an integer") from exc
     if parsed < 1:
         raise argparse.ArgumentTypeError("must be at least 1")
+    return parsed
+
+
+def _nonnegative_float(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a number") from exc
+    if not parsed >= 0 or parsed == float("inf"):
+        raise argparse.ArgumentTypeError("must be a finite number of at least 0")
     return parsed
 
 
@@ -1093,13 +1330,26 @@ def main() -> None:
         ),
     )
     parser.add_argument("--timeout", type=float, default=120.0)
-    parser.add_argument("--poll", type=float, default=1.0)
+    parser.add_argument("--poll", type=float, default=0.2)
     parser.add_argument("--retry", type=float, default=5.0)
+    parser.add_argument(
+        "--archive-interval",
+        type=_nonnegative_float,
+        default=os.getenv(
+            "SWARMDECK_MOLA_ARCHIVE_INTERVAL_S", str(DEFAULT_ARCHIVE_INTERVAL_S)
+        ),
+        help=(
+            "with planner maps, start each robot's archival metric build at "
+            "most this often in seconds; touching <peer>/mola/archive.request "
+            "asks for one now (defaults to SWARMDECK_MOLA_ARCHIVE_INTERVAL_S or "
+            f"{DEFAULT_ARCHIVE_INTERVAL_S:g}; 0 builds on every change)"
+        ),
+    )
     parser.add_argument("--keep-generations", type=int, default=2)
     parser.add_argument(
         "--planner-maps",
         action="store_true",
-        default=os.getenv("SWARMDECK_MOLA_PLANNER_MAPS", "false").lower() == "true",
+        default=os.getenv("SWARMDECK_MOLA_PLANNER_MAPS", "true").lower() == "true",
         help="publish native planner grids alongside MOLA metric maps",
     )
     parser.add_argument(
@@ -1161,21 +1411,25 @@ def main() -> None:
         )
     if args.mission_id is None:
         parser.error("--mission-id or SWARMDECK_MISSION_ID is required")
-    MolaWorker(
-        args.maps_root,
-        importer=args.importer,
-        timeout_s=args.timeout,
-        poll_s=args.poll,
-        retry_s=args.retry,
-        keep_generations=args.keep_generations,
-        max_output_bytes=args.max_output_bytes,
-        max_points_per_map=args.max_points_per_map,
-        max_resident_points=args.max_resident_points,
-        max_maps=args.max_maps,
-        planner_maps=args.planner_maps,
-        mission_id=args.mission_id,
-        parallel_peers=args.parallel_peers,
-    ).run_forever()
+    signal.signal(signal.SIGTERM, _terminate_worker)
+    run_product_workers(
+        dict(
+            maps_root=args.maps_root,
+            importer=args.importer,
+            timeout_s=args.timeout,
+            poll_s=args.poll,
+            retry_s=args.retry,
+            keep_generations=args.keep_generations,
+            max_output_bytes=args.max_output_bytes,
+            max_points_per_map=args.max_points_per_map,
+            max_resident_points=args.max_resident_points,
+            max_maps=args.max_maps,
+            planner_maps=args.planner_maps,
+            mission_id=args.mission_id,
+            parallel_peers=args.parallel_peers,
+            archive_interval_s=args.archive_interval,
+        )
+    )
 
 
 if __name__ == "__main__":

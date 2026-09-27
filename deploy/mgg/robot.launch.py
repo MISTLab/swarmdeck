@@ -18,6 +18,11 @@ ROADMAP_REMAPS = [
     ("neighbour_graph_out", ROADMAP_TOPIC),
     ("neighbour_graph_in", ROADMAP_TOPIC),
 ]
+# Radius of each terrain no-go zone SwarmDeck publishes on no_go_zones
+# (MGG's own default, pinned here). The adapter's
+# terrain_exclusions.DEFAULT_NO_GO_REACH_M must cover it plus the largest
+# planning footprint's half-diagonal (tests/deployment/test_mgg_launch.py).
+NO_GO_RADIUS_M = 1.5
 
 
 def map_backend_parameters(robot):
@@ -32,11 +37,29 @@ def map_backend_parameters(robot):
     root = Path(os.environ.get("SWARMDECK_MAPS_ROOT", "/maps"))
     if not root.is_absolute():
         raise ValueError("SWARMDECK_MAPS_ROOT must be absolute")
+    peer = root / mission / robot
     return {
         "map.backend": backend,
-        "map.mola.peer_root": str(root / mission / robot),
+        "map.mola.peer_root": str(peer / "planning"),
         "map.resolution": 0.20,
+        # The robot's keyframes, where the bridge writes them
+        # (autonomy.map_epochs.GRAPH_SOLUTION_FILE): MGG would otherwise look
+        # in the planning product directory, for a robot named "planning",
+        # and have neither a standing start nor a roadmap rebuild.
+        "roadmap_rebuild.graph_solution": str(peer / "graph_solution.json"),
+        "roadmap_rebuild.robot_id": robot,
     }
+
+
+def _env_flag(name, default):
+    value = os.environ.get(name)
+    if value is None or value == "":
+        return default
+    if value.lower() in ("1", "true", "yes", "on"):
+        return True
+    if value.lower() in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"Invalid {name}: {value!r}")
 
 
 def robot_nodes(
@@ -86,6 +109,12 @@ def robot_nodes(
         # no planner has, so an MGG without the topic source merges nothing.
         "neighbour_pose_source": "topic",
         "neighbour_offsets": [0.0, 0.0, 0.0, 0.0],
+        # MGG's frontier tour (on) and its fleet auction (off until SwarmDeck
+        # stops leasing MGG exploration targets). SWARMDECK_MGG_TOUR=0 runs a
+        # tour-off baseline; SWARMDECK_MGG_FLEET=1 turns the auction on.
+        "tour.enabled": _env_flag("SWARMDECK_MGG_TOUR", True),
+        "fleet.enabled": _env_flag("SWARMDECK_MGG_FLEET", False),
+        "PlanningParams.no_go_radius_m": NO_GO_RADIUS_M,
     }
     overrides.update(planner_overrides or {})
     overrides.update(map_backend_parameters(robot))

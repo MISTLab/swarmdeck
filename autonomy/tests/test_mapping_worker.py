@@ -195,7 +195,13 @@ def fake_runtime(tmp_path: Path, first_failure: str | None = None) -> Path:
                     request["map_id"] + "|" + request["mode"] + "|" +
                     str(revision["revision"])
                 ).encode()
-                Path(request["output_path"]).write_bytes(artifact)
+                if {first_failure!r} == "parked_rebuild":
+                    artifact = b"stable planner content"
+                if {first_failure!r} == "failed_rebuild":
+                    # Launch, failed background result, synchronous recovery.
+                    artifact = b"old carve" if request_number < 3 else b"corrected carve"
+                if request["output_path"]:
+                    Path(request["output_path"]).write_bytes(artifact)
                 resident.add(request["map_id"])
                 response = {{
                     "protocol": 1,
@@ -237,6 +243,15 @@ def fake_runtime(tmp_path: Path, first_failure: str | None = None) -> Path:
                         response["planner_output_size_bytes"] = len(planner) + 1
                     if {first_failure!r} == "marker_hashes":
                         response["planner_output_sha256"] = "d" * 64
+                if {first_failure!r} in ("planner_only", "dual", "parked_rebuild", "failed_rebuild") and request.get("planner_only"):
+                    response["output_size_bytes"] = response["planner_output_size_bytes"]
+                    response["output_sha256"] = response["planner_output_sha256"]
+                if {first_failure!r} == "parked_rebuild":
+                    response["planner_rebuild_pending"] = request_number < 4
+                if {first_failure!r} == "failed_rebuild":
+                    response["planner_rebuild_pending"] = request_number < 3
+                if {first_failure!r} == "pending_rebuild":
+                    response["planner_rebuild_pending"] = request_number == 1
                 with (root / "applies.log").open("a") as stream:
                     stream.write(json.dumps({{
                         "pid": os.getpid(),
@@ -974,6 +989,33 @@ def test_persistent_runtime_failure_is_reaped_and_next_attempt_restarts(
         worker.close()
 
 
+def test_native_timeout_grows_with_the_component_keyframes(tmp_path, capsys) -> None:
+    # The fake runtime answers each apply after 0.3 s, over the 0.2 s base.
+    small = tmp_path / MISSION / "robot_0"
+    large = tmp_path / MISSION / "robot_1"
+    write_snapshot(small, "a" * 64, [manifest("component:a", 1)])
+    keyframes = manifest("component:b", 1)
+    keyframes["submaps"] = [{"chunks": [], "keyframes": []} for _ in range(50)]
+    write_snapshot(large, "b" * 64, [keyframes])
+    worker = MolaWorker(
+        tmp_path,
+        mission_id=MISSION,
+        importer=fake_runtime(tmp_path, "slow"),
+        timeout_s=0.2,
+        retry_s=0,
+        parallel_peers=1,
+    )
+    try:
+        with pytest.raises(WorkerError, match="exceeded 0.2s"):
+            worker.process_peer(small)
+        # 50 keyframes allow 0.2 + 50 x 0.01 s: the rebuild completes, and is
+        # logged as over the base timeout.
+        assert worker.process_peer(large).published
+        assert "component:b replace of 50 keyframes took" in capsys.readouterr().out
+    finally:
+        worker.close()
+
+
 def test_lost_native_cache_retries_pose_revision_as_coherent_replace(tmp_path) -> None:
     peer = tmp_path / MISSION / "robot_0"
     first = manifest("component:a", 1)
@@ -1367,14 +1409,9 @@ def test_cli_parses_parallel_peers_flag_and_environment_default(
 ) -> None:
     created: list[dict[str, object]] = []
 
-    class RecordingWorker:
-        def __init__(self, maps_root, **kwargs):
-            created.append(kwargs)
-
-        def run_forever(self):
-            return None
-
-    monkeypatch.setattr(worker_module, "MolaWorker", RecordingWorker)
+    # Parsing tests stop at the supervisor boundary; default planner mode now
+    # starts two processes, whose lifecycle has separate integration coverage.
+    monkeypatch.setattr(worker_module, "run_product_workers", created.append)
     monkeypatch.setenv("SWARMDECK_MISSION_ID", "12345678-1234-5678-9234-567812345678")
     monkeypatch.delenv("SWARMDECK_MOLA_PARALLEL_PEERS", raising=False)
     monkeypatch.setattr(sys, "argv", ["swarmdeck-mola-worker"])
@@ -1405,14 +1442,9 @@ def test_cli_parses_parallel_peers_flag_and_environment_default(
 def test_cli_requires_one_mission_and_rejects_all_missions(monkeypatch) -> None:
     created: list[dict[str, object]] = []
 
-    class RecordingWorker:
-        def __init__(self, maps_root, **kwargs):
-            created.append(kwargs)
-
-        def run_forever(self):
-            return None
-
-    monkeypatch.setattr(worker_module, "MolaWorker", RecordingWorker)
+    # Parsing tests stop at the supervisor boundary; default planner mode now
+    # starts two processes, whose lifecycle has separate integration coverage.
+    monkeypatch.setattr(worker_module, "run_product_workers", created.append)
     monkeypatch.delenv("SWARMDECK_MISSION_ID", raising=False)
     monkeypatch.setattr(sys, "argv", ["swarmdeck-mola-worker"])
     with pytest.raises(SystemExit):
@@ -1432,14 +1464,9 @@ def test_cli_accepts_the_deprecated_persistent_mode_and_rejects_oneshot(
 ) -> None:
     created: list[dict[str, object]] = []
 
-    class RecordingWorker:
-        def __init__(self, maps_root, **kwargs):
-            created.append(kwargs)
-
-        def run_forever(self):
-            return None
-
-    monkeypatch.setattr(worker_module, "MolaWorker", RecordingWorker)
+    # Parsing tests stop at the supervisor boundary; default planner mode now
+    # starts two processes, whose lifecycle has separate integration coverage.
+    monkeypatch.setattr(worker_module, "run_product_workers", created.append)
     monkeypatch.setenv("SWARMDECK_MISSION_ID", "12345678-1234-5678-9234-567812345678")
     monkeypatch.setattr(sys, "argv", ["swarmdeck-mola-worker", "--mode", "persistent"])
     worker_module.main()
@@ -1673,3 +1700,472 @@ def test_corrupt_index_metric_resolution_is_dropped_before_rebuild(
     ]
     applies = [request for request in requests if request["op"] == "apply"]
     assert applies[-1]["metric_resolution_m"] == 0.05
+
+
+def test_background_rebuild_is_polled_even_without_new_keyframes(tmp_path):
+    peer = tmp_path / MISSION / "robot_0"
+    write_snapshot(peer, "a" * 64, [manifest("component:a", 0)])
+    worker = MolaWorker(
+        tmp_path,
+        mission_id=MISSION,
+        importer=fake_runtime(tmp_path, "pending_rebuild"),
+        planner_maps=True,
+    )
+    try:
+        worker.run_once()
+        assert len(runtime_requests(tmp_path)) == 1
+        assert (peer / "mola/index.json").is_file()  # incremental already visible
+        worker.run_once()
+        assert len(runtime_requests(tmp_path)) == 2
+        worker.run_once()
+        assert len(runtime_requests(tmp_path)) == 2  # completed, parked source cached
+        assert runtime_requests(tmp_path)[0]["local_robot_id"] == "robot_0"
+    finally:
+        worker.close()
+
+
+def test_atomic_snapshot_replacement_during_read_keeps_open_generation(tmp_path):
+    old = tmp_path / "snapshot.json"
+    new = tmp_path / "next.json"
+    old.write_bytes(b"old generation")
+    new.write_bytes(b"new generation with a different size")
+
+    class ReplacingPath:
+        def stat(self):
+            return old.stat()
+
+        def open(self, mode):
+            stream = old.open(mode)
+            new.replace(old)
+            return stream
+
+    assert bounded_file_bytes(ReplacingPath(), 100, "snapshot") == b"old generation"
+
+
+def test_planner_only_pipeline_has_independent_atomic_product_and_retention(tmp_path):
+    peer = tmp_path / MISSION / "robot_0"
+    write_snapshot(peer, "a" * 64, [manifest("component:a", 0)])
+    worker = MolaWorker(
+        tmp_path,
+        mission_id=MISSION,
+        importer=fake_runtime(tmp_path, "planner_only"),
+        planner_maps=True,
+        planner_only=True,
+        keep_generations=2,
+    )
+    try:
+        for revision in range(4):
+            write_snapshot(
+                peer, f"{revision:064x}", [manifest("component:a", revision)]
+            )
+            worker.run_once()
+        root = peer / "planning/mola"
+        assert not (peer / "mola/index.json").exists()
+        index = json.loads((root / "index.json").read_text())
+        assert index["source_sha256"] == sha256((root / "source.json").read_bytes())
+        assert len(list((root / "components").glob("*.sdpg"))) == 2
+        assert not list((root / "components").glob("*.metricmap"))
+        assert runtime_requests(tmp_path)[0]["planner_only"] is True
+        # Native process restart reuses the committed fast product unchanged.
+        worker.close()
+        worker.run_once()
+        assert len(runtime_requests(tmp_path)) == 4
+    finally:
+        worker.close()
+
+
+def test_fast_and_archival_workers_have_separate_lifetimes_and_fail_together(
+    monkeypatch,
+):
+    calls = []
+
+    class Process:
+        exitcode = None
+
+        def start(self):
+            calls.append("archive-start")
+
+        def terminate(self):
+            calls.append("archive-stop")
+
+        def join(self, timeout):
+            calls.append("archive-join")
+
+        def is_alive(self):
+            return False
+
+    def factory(**options):
+        calls.append(options)
+
+        def run_forever(health_check=None):
+            health_check()
+            raise KeyboardInterrupt
+
+        return SimpleNamespace(run_forever=run_forever)
+
+    monkeypatch.setattr(worker_module, "MolaWorker", factory)
+    monkeypatch.setattr(
+        worker_module.multiprocessing,
+        "get_context",
+        lambda method: SimpleNamespace(Process=lambda **kw: Process()),
+    )
+    with pytest.raises(KeyboardInterrupt):
+        worker_module.run_product_workers({"planner_maps": True, "mission_id": MISSION})
+    assert calls == [
+        "archive-start",
+        {"planner_maps": True, "mission_id": MISSION, "planner_only": True},
+        "archive-stop",
+        "archive-join",
+    ]
+
+
+def test_cli_runs_and_closes_both_product_processes(tmp_path):
+    import os
+    import subprocess
+
+    peer = tmp_path / MISSION / "robot_0"
+    write_snapshot(peer, "a" * 64, [manifest("component:a", 0)])
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            str(MODULE_PATH),
+            "--maps-root",
+            str(tmp_path),
+            "--mission-id",
+            MISSION,
+            "--importer",
+            str(fake_runtime(tmp_path, "dual")),
+            "--planner-maps",
+            "--poll",
+            "0.05",
+        ],
+        env={**os.environ, "PYTHONPATH": str(MODULE_PATH.parents[4])},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if all(
+                (peer / root / "index.json").exists()
+                for root in ("mola", "planning/mola")
+            ):
+                break
+            if process.poll() is not None:
+                raise AssertionError(process.communicate())
+            time.sleep(0.05)
+        else:
+            raise AssertionError("both products were not published")
+        assert not list((peer / "mola/components").glob("*.sdpg"))
+        requests = runtime_requests(tmp_path)
+        assert {r["planner_only"] for r in requests if r.get("op") == "apply"} == {
+            False,
+            True,
+        }
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
+    for pid in runtime_starts(tmp_path):
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
+
+def test_parked_rebuild_reuses_unchanged_planner_artifact_and_index(tmp_path):
+    peer = tmp_path / MISSION / "robot_0"
+    write_snapshot(peer, "a" * 64, [manifest("component:a", 0)])
+    worker = MolaWorker(
+        tmp_path,
+        mission_id=MISSION,
+        importer=fake_runtime(tmp_path, "parked_rebuild"),
+        planner_only=True,
+    )
+    try:
+        worker.run_once()
+        root = peer / "planning/mola"
+        original = (root / "index.json").read_bytes()
+        identity = (root / "index.json").stat().st_ino
+        for _ in range(2):
+            assert worker.run_once() == {}
+            assert (root / "index.json").read_bytes() == original
+            assert (root / "index.json").stat().st_ino == identity
+            assert len(list((root / "components").glob("*.sdpg"))) == 1
+        worker.run_once()  # completion changes status, not the artifact generation
+        artifact = json.loads((root / "index.json").read_bytes())["artifacts"][0]
+        assert not artifact["planner_rebuild_pending"]
+        assert artifact["path"] == json.loads(original)["artifacts"][0]["path"]
+        worker.run_once()
+        assert len(runtime_requests(tmp_path)) == 4
+    finally:
+        worker.close()
+
+
+def test_archival_loop_does_not_carve_unused_planner_grids(monkeypatch):
+    calls = []
+    monkeypatch.setattr(worker_module.os, "nice", lambda n: None)
+    monkeypatch.setattr(worker_module.signal, "signal", lambda *args: None)
+    monkeypatch.setattr(
+        worker_module,
+        "MolaWorker",
+        lambda **kw: SimpleNamespace(run_forever=lambda: calls.append(kw)),
+    )
+    worker_module._run_archival_worker({"planner_maps": True, "mission_id": MISSION})
+    assert calls == [
+        {
+            "planner_maps": False,
+            "mission_id": MISSION,
+            "min_build_interval_s": worker_module.DEFAULT_ARCHIVE_INTERVAL_S,
+        }
+    ]
+
+
+def test_archive_interval_throttles_only_the_archival_process(monkeypatch):
+    created = []
+    archival = []
+
+    class Process:
+        exitcode = None
+
+        def __init__(self, target, args, name):
+            archival.append(args)
+
+        def start(self):
+            pass
+
+        def terminate(self):
+            pass
+
+        def join(self, timeout):
+            pass
+
+        def is_alive(self):
+            return False
+
+    def factory(**options):
+        created.append(options)
+        return SimpleNamespace(run_forever=lambda health_check=None: None)
+
+    monkeypatch.setattr(worker_module, "MolaWorker", factory)
+    monkeypatch.setattr(
+        worker_module.multiprocessing,
+        "get_context",
+        lambda method: SimpleNamespace(Process=Process),
+    )
+    options = {"planner_maps": True, "mission_id": MISSION, "archive_interval_s": 60}
+    worker_module.run_product_workers(options)
+    assert created == [
+        {"planner_maps": True, "mission_id": MISSION, "planner_only": True}
+    ]
+    assert archival == [({"planner_maps": True, "mission_id": MISSION}, 60)]
+    assert options["archive_interval_s"] == 60  # the caller's options are kept
+
+    # Without planner maps the one product is the bridge's authority: never
+    # throttled.
+    created.clear()
+    worker_module.run_product_workers(
+        {"planner_maps": False, "mission_id": MISSION, "archive_interval_s": 60}
+    )
+    assert created == [{"planner_maps": False, "mission_id": MISSION}]
+
+
+def test_archival_builds_are_throttled_per_peer_and_requested_on_demand(
+    tmp_path, monkeypatch
+):
+    clock = [1000.0]
+    monkeypatch.setattr(
+        worker_module,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: clock[0], time_ns=time.time_ns, sleep=time.sleep
+        ),
+    )
+    peer = tmp_path / MISSION / "robot_0"
+    other = tmp_path / MISSION / "robot_1"
+    builds = []
+
+    def importer(command, timeout):
+        builds.append(command)
+        Path(command[3]).write_bytes(b"real-metric-map")
+
+    worker = in_process_worker(tmp_path, importer, min_build_interval_s=45)
+    write_snapshot(peer, "a" * 64, [manifest("component:a", 0)])
+    assert worker.run_once() == {}
+    assert len(builds) == 1
+
+    def published(root):
+        return json.loads((root / "mola/index.json").read_text())["source_snapshot_id"]
+
+    # A newer snapshot inside the interval waits; a new peer does not.
+    clock[0] += 10
+    write_snapshot(peer, "b" * 64, [manifest("component:a", 1)])
+    write_snapshot(other, "c" * 64, [manifest("component:a", 0)])
+    assert worker.run_once() == {}
+    assert published(peer) == "a" * 64
+    assert published(other) == "c" * 64
+    assert len(builds) == 2
+
+    # Touching the request file asks for one build now.
+    request = peer / "mola" / worker_module.ARCHIVE_REQUEST_NAME
+    request.touch()
+    clock[0] += 1
+    assert worker.run_once() == {}
+    assert published(peer) == "b" * 64
+    assert len(builds) == 3
+
+    # The honoured request does not lift the throttle again.
+    clock[0] += 1
+    write_snapshot(peer, "d" * 64, [manifest("component:a", 2)])
+    assert worker.run_once() == {}
+    assert published(peer) == "b" * 64
+    assert len(builds) == 3
+
+    # Once the interval since the last build has passed, the newest snapshot
+    # is built even when nothing changes any more.
+    clock[0] += 44
+    assert worker.run_once() == {}
+    assert published(peer) == "d" * 64
+    assert len(builds) == 4
+    clock[0] += 100
+    assert worker.run_once() == {}
+    assert len(builds) == 4
+    worker.close()
+
+
+def test_unthrottled_worker_ignores_the_archive_request(tmp_path):
+    peer = tmp_path / MISSION / "robot_0"
+    builds = []
+
+    def importer(command, timeout):
+        builds.append(command)
+        Path(command[3]).write_bytes(b"real-metric-map")
+
+    worker = in_process_worker(tmp_path, importer)
+    write_snapshot(peer, "a" * 64, [manifest("component:a", 0)])
+    worker.run_once()
+    write_snapshot(peer, "b" * 64, [manifest("component:a", 1)])
+    worker.run_once()
+    assert len(builds) == 2
+    assert not (peer / "mola" / worker_module.ARCHIVE_REQUEST_NAME).exists()
+    with pytest.raises(ValueError, match="timing"):
+        MolaWorker(tmp_path, mission_id=MISSION, min_build_interval_s=-1)
+    worker.close()
+
+
+def test_early_planning_error_creates_nested_status_directory(tmp_path):
+    peer = tmp_path / "not-yet-published" / "planning"
+    MolaWorker._write_worker_status(peer, "", "snapshot unavailable")
+    assert (
+        json.loads((peer / "mola/worker.json").read_text())["error"]
+        == "snapshot unavailable"
+    )
+
+
+def test_failed_background_rebuild_gets_an_unprompted_synchronous_republish(tmp_path):
+    peer = tmp_path / MISSION / "robot_0"
+    write_snapshot(peer, "a" * 64, [manifest("component:a", 0)])
+    source = (peer / "snapshot.json").read_bytes()
+    worker = MolaWorker(
+        tmp_path,
+        mission_id=MISSION,
+        planner_only=True,
+        importer=fake_runtime(tmp_path, "failed_rebuild"),
+    )
+    try:
+        assert worker.run_once() == {}
+        index = peer / "planning/mola/index.json"
+        original = index.read_bytes()
+        assert worker.run_once() == {}  # failure keeps the old carve and pending retry
+        assert index.read_bytes() == original
+        assert worker.run_once() == {}  # no capture or caller prompt triggers recovery
+        final = json.loads(index.read_bytes())["artifacts"][0]
+        assert final["sha256"] != json.loads(original)["artifacts"][0]["sha256"]
+        assert final["planner_rebuild_pending"] is False
+        assert (peer / "snapshot.json").read_bytes() == source
+        worker.run_once()
+        assert len(runtime_requests(tmp_path)) == 3
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize(
+    "value,enabled", [(None, True), ("true", True), ("false", False)]
+)
+def test_cli_planner_product_default_matches_bridge(monkeypatch, value, enabled):
+    if value is None:
+        monkeypatch.delenv("SWARMDECK_MOLA_PLANNER_MAPS", raising=False)
+    else:
+        monkeypatch.setenv("SWARMDECK_MOLA_PLANNER_MAPS", value)
+    monkeypatch.setattr(sys, "argv", ["worker", "--mission-id", MISSION])
+    monkeypatch.setattr(worker_module.signal, "signal", lambda *args: None)
+    calls = []
+    monkeypatch.setattr(worker_module, "run_product_workers", calls.append)
+    worker_module.main()
+    assert calls[0]["planner_maps"] is enabled
+
+
+def test_cli_archive_interval_flag_and_environment_default(monkeypatch):
+    monkeypatch.setattr(worker_module.signal, "signal", lambda *args: None)
+    calls = []
+    monkeypatch.setattr(worker_module, "run_product_workers", calls.append)
+    monkeypatch.delenv("SWARMDECK_MOLA_ARCHIVE_INTERVAL_S", raising=False)
+    monkeypatch.setattr(sys, "argv", ["worker", "--mission-id", MISSION])
+    worker_module.main()
+    assert calls[-1]["archive_interval_s"] == 45.0
+    monkeypatch.setenv("SWARMDECK_MOLA_ARCHIVE_INTERVAL_S", "30")
+    worker_module.main()
+    assert calls[-1]["archive_interval_s"] == 30.0
+    monkeypatch.setattr(
+        sys, "argv", ["worker", "--mission-id", MISSION, "--archive-interval", "0"]
+    )
+    worker_module.main()
+    assert calls[-1]["archive_interval_s"] == 0.0
+    for invalid in ("-1", "nan", "inf", "soon"):
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["worker", "--mission-id", MISSION, "--archive-interval", invalid],
+        )
+        with pytest.raises(SystemExit):
+            worker_module.main()
+    assert len(calls) == 3
+
+
+def test_archival_interval_counts_from_each_peers_own_build_start(
+    tmp_path, monkeypatch
+):
+    # One build at a time: robot_0 builds from 1000 to 1040, robot_1 from
+    # 1040 to 1041. robot_1's next build is due at 1085, not 1045.
+    clock = [1000.0]
+    monkeypatch.setattr(
+        worker_module,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: clock[0], time_ns=time.time_ns, sleep=time.sleep
+        ),
+    )
+    peers = [tmp_path / MISSION / f"robot_{i}" for i in range(2)]
+    builds = []
+
+    def importer(command, timeout):
+        robot = next(
+            part for part in Path(command[1]).parts if part.startswith("robot_")
+        )
+        builds.append((robot, clock[0]))
+        clock[0] += 40.0 if robot == "robot_0" else 1.0
+        Path(command[3]).write_bytes(b"real-metric-map")
+
+    worker = in_process_worker(
+        tmp_path, importer, min_build_interval_s=45, parallel_peers=1
+    )
+    for peer in peers:
+        write_snapshot(peer, "a" * 64, [manifest("component:a", 0)])
+    assert worker.run_once() == {}
+    assert builds == [("robot_0", 1000.0), ("robot_1", 1040.0)]
+    for peer in peers:
+        write_snapshot(peer, "b" * 64, [manifest("component:a", 1)])
+    clock[0] = 1046.0
+    assert worker.run_once() == {}
+    assert [robot for robot, _ in builds[2:]] == ["robot_0"]
+    clock[0] = 1090.0
+    assert worker.run_once() == {}
+    assert [robot for robot, _ in builds[3:]] == ["robot_1"]
+    worker.close()

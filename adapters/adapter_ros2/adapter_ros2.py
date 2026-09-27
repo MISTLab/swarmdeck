@@ -1682,7 +1682,7 @@ class HardwareBridge(
             watchdog.reset()
 
     def _route_progress_pose(self, frame) -> dict[str, float] | None:
-        """The robot's XY pose in the route's frame, via tf2, or None."""
+        """The robot's XYZ pose and yaw in the route's frame, via tf2, or None."""
         if frame is None:
             return None
         target = str(frame).lstrip("/")
@@ -1695,6 +1695,8 @@ class HardwareBridge(
             pose = {
                 "x": float(tf.transform.translation.x),
                 "y": float(tf.transform.translation.y),
+                "z": float(tf.transform.translation.z),
+                "yaw": float(yaw_of(tf.transform.rotation)),
             }
         except Exception:
             return None

@@ -297,14 +297,92 @@ def test_raw_geometry_without_the_provider_source_contract_stays_unknown():
     assert capture.deskew_status is DeskewStatus.UNKNOWN
 
 
+def os1_32_scan(pose: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The simulated os1_32's column-major scan in ``pose``'s parent frame.
+
+    Returns the points and each point's column and ring: 1024 columns of 33
+    rings over +/-22.5 degrees, ranges varying by ring and column.
+    """
+
+    column, ring = np.meshgrid(np.arange(1024), np.arange(33), indexing="ij")
+    column, ring = column.ravel(), ring.ravel()
+    azimuth = 2 * np.pi * column / 1024
+    elevation = np.radians(-22.5 + 45.0 * ring / 32)
+    distance = 2.0 + 0.1 * ring + 0.01 * (column % 7)
+    local = np.stack(
+        [
+            distance * np.cos(elevation) * np.cos(azimuth),
+            distance * np.cos(elevation) * np.sin(azimuth),
+            distance * np.sin(elevation),
+        ],
+        axis=1,
+    ).astype(np.float32)
+    return local @ pose[:3, :3].T + pose[:3, 3], column, ring
+
+
+def mount(yaw: float = 0.4) -> np.ndarray:
+    pose = np.eye(4)
+    pose[:3, :3] = [
+        [np.cos(yaw), -np.sin(yaw), 0],
+        [np.sin(yaw), np.cos(yaw), 0],
+        [0, 0, 1],
+    ]
+    pose[:3, 3] = [-0.18, 0.02, 0.64]
+    return pose
+
+
+def sampled_rows(points: np.ndarray, sampled: np.ndarray) -> np.ndarray:
+    """Indices of ``sampled``'s rows in ``points``; every row must be one."""
+
+    rows = {tuple(row): index for index, row in enumerate(points)}
+    return np.array([rows[tuple(row)] for row in sampled])
+
+
+def test_endpoint_sampling_keeps_whole_scan_columns_with_every_ring():
+    points, column, ring = os1_32_scan(mount())
+    sampled = endpoint_preserving_sample(points, 4096, mount())
+    rows = sampled_rows(points, sampled)
+    # Every 9th column with all 33 rings, the input's order and returns kept.
+    # 1024 is not a multiple of 9: one gap, where the azimuth order wraps, is
+    # shorter.
+    kept = np.unique(column[rows])
+    assert len(sampled) == 114 * 33 == 3762
+    assert len(kept) == 114 and np.count_nonzero(np.diff(kept) != 9) <= 1
+    assert all(set(ring[rows][column[rows] == c]) == set(range(33)) for c in kept)
+    assert np.all(np.diff(rows) > 0)
+    np.testing.assert_array_equal(sampled, points[rows])
+    np.testing.assert_array_equal(
+        endpoint_preserving_sample(points, 4096, mount()), sampled
+    )
+    # A budget of 4224 keeps every 8th column.
+    assert len(endpoint_preserving_sample(points, 4224, mount())) == 128 * 33
+
+
+def test_endpoint_sampling_fits_columns_with_missing_returns():
+    points, column, ring = os1_32_scan(mount())
+    # Upward rings miss beyond the columns facing a wall.
+    hit = (ring < 20) | (column < 300)
+    points, column = points[hit], column[hit]
+    sampled = endpoint_preserving_sample(points, 2000, mount())
+    rows = sampled_rows(points, sampled)
+    assert len(sampled) <= 2000
+    for c in np.unique(column[rows]):
+        assert np.count_nonzero(column[rows] == c) == np.count_nonzero(column == c)
+
+
 def test_endpoint_sampling_is_bounded_deterministic_and_never_averages_rays():
     points = np.arange(30, dtype=np.float64).reshape(10, 3)
-    sampled = endpoint_preserving_sample(points, 4)
-    np.testing.assert_array_equal(sampled, points[[0, 3, 6, 9]])
-    assert len(sampled) == 4
-    assert all(
-        any(np.array_equal(point, source) for source in points) for point in sampled
-    )
     np.testing.assert_array_equal(endpoint_preserving_sample(points, 20), points)
+    # One azimuth, so one column larger than the budget: a uniform stride.
+    line = np.stack([np.arange(10.0), np.zeros(10), np.zeros(10)], axis=1)
+    np.testing.assert_array_equal(
+        endpoint_preserving_sample(line, 4), line[[0, 3, 6, 9]]
+    )
+    for max_points in (1, 3, 7):
+        sampled = endpoint_preserving_sample(points, max_points)
+        assert 1 <= len(sampled) <= max_points
+        sampled_rows(points, sampled)
     with pytest.raises(ValueError, match="positive integer"):
         endpoint_preserving_sample(points, 0)
+    with pytest.raises(ValueError, match="4x4"):
+        endpoint_preserving_sample(points, 4, np.eye(3))

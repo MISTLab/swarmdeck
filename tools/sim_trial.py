@@ -1,0 +1,1267 @@
+#!/usr/bin/env python3
+"""Full simulated exploration trial: launch, explore, record, tear down, score.
+
+For full runs the operator's directive is: start exploration automatically,
+run at most 20 simulated minutes, never wait for the operator. ``run`` does
+that end to end, on the Docker host of the simulation:
+
+1. launches the stack with ``scripts/sim-up`` (or ``--attach`` to a running
+   one), passing ``SWARMDECK_MGG_TOUR`` / ``SWARMDECK_MGG_FLEET`` through;
+2. starts ``tools/sim_trial_recorder.py`` in the simulation container
+   (ground truth once per simulated second, and the simulation clock);
+3. waits until every adapter is online, navigation-ready and can explore;
+4. sends Explore for the fleet, exactly as the dashboard does;
+5. every 60 simulated seconds, copies each robot's planner grid read-only
+   (``tools/sim_trial_metrics.py snapshot`` in a throwaway mapping container)
+   together with the fleet state;
+6. after ``--minutes`` simulated minutes, stops exploration, takes the final
+   snapshot, saves the peer-map volume (``.staging`` excluded), every
+   container's log and ``mgg.log``;
+7. tears the stack down (unless ``--keep-stack``) and writes ``metrics.json``.
+
+``analyze RUN_DIR...`` recomputes the metrics of saved runs; given several
+(paired runs), it also reports each run's coverage as a fraction of the
+union of their final coverage.
+
+Nothing is pruned. The only containers started are the stack itself and
+``docker run --rm`` helpers with the peer-map volume mounted read-only (the
+archive request touches one file per robot in the mapping container).
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import csv
+import datetime
+import json
+import math
+import os
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+try:
+    from tools import sim_trial_metrics as metrics
+except ModuleNotFoundError:  # Run as tools/sim_trial.py from a checkout.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import sim_trial_metrics as metrics
+
+REPO = Path(__file__).resolve().parents[1]
+TOOLS = Path(__file__).resolve().parent
+MGG_ENV = ("SWARMDECK_MGG_TOUR", "SWARMDECK_MGG_FLEET")
+MAPPING_IMAGE = "swarmdeck-mapping:mola-native"
+RECORDER_CONTAINER_PATH = "/tmp/sim_trial_recorder.py"
+CLOCK_WEDGE_S = 300.0
+# After the stop, the products count as settled once no index or snapshot
+# changed for SETTLE_S; the wait gives up after SETTLE_TIMEOUT_S.
+SETTLE_S = 5.0
+SETTLE_TIMEOUT_S = 60.0
+# How long removing a helper container after a failed call may take.
+HELPER_CLEANUP_S = 30.0
+# The operator's bound for a full run, simulated minutes.
+MAX_MINUTES = 20.0
+
+# Runs in the server container, which has `websockets`: the dashboard's own
+# socket and message. argv: action (start|stop) and optional robot ids; no
+# robot id is the fleet-wide Explore, which releases parked robots in turn.
+GUI_CLIENT = r"""
+import asyncio, json, sys, time
+import websockets
+async def main():
+    action, robots = sys.argv[1], sys.argv[2:]
+    async with websockets.connect("ws://127.0.0.1:8080/ws", max_size=16 << 20) as ws:
+        commands = [{"type": action + "_explore", **({"robot_id": r} if r else {})}
+                    for r in (robots or [""])]
+        for command in commands:
+            await ws.send(json.dumps(command))
+            print(json.dumps({"wall_s": time.time(), "command": command}), flush=True)
+        await asyncio.sleep(1)
+asyncio.run(main())
+"""
+
+
+class TrialError(RuntimeError):
+    """The trial cannot continue; the stack is still torn down."""
+
+
+# ------------------------------------------------------------ pure helpers
+
+
+def mgg_environment(tour: str | None, fleet: str | None, base=None) -> dict:
+    """The launch environment with the MGG tour/fleet switches passed through.
+
+    A flag given on the command line wins; otherwise the caller's environment
+    value, if any, is kept, and compose's default applies.
+    """
+    environment = dict(os.environ if base is None else base)
+    for name, value in zip(MGG_ENV, (tour, fleet)):
+        if value is not None:
+            environment[name] = value
+    return environment
+
+
+def container_env(inspect_env: list[str]) -> dict[str, str]:
+    """``docker inspect`` ``Config.Env`` lines as a dictionary."""
+    return dict(line.split("=", 1) for line in inspect_env if "=" in line)
+
+
+def fleet_ready(robots: list[dict], expected: list[str]) -> tuple[bool, str]:
+    """Whether every expected robot is online, navigation-ready and can explore."""
+    by_id = {robot.get("robot_id"): robot for robot in robots}
+    missing = [robot for robot in expected if robot not in by_id]
+    if missing:
+        return False, f"not connected: {', '.join(missing)}"
+    for robot in expected:
+        state = by_id[robot]
+        if not state.get("online"):
+            return False, f"{robot} offline"
+        if not state.get("navigation_ready"):
+            return False, f"{robot} navigation not ready"
+        if "explore" not in (state.get("capabilities") or []):
+            return False, f"{robot} cannot explore"
+        if not state.get("live_mapping"):
+            return False, f"{robot} has no mapping authority"
+    return True, "ready"
+
+
+def se2_of(matrix) -> tuple[float, float, float, float]:
+    """``(x, y, yaw, z)`` of a 4x4 transform."""
+    return (
+        float(matrix[0][3]),
+        float(matrix[1][3]),
+        math.atan2(float(matrix[1][0]), float(matrix[0][0])),
+        float(matrix[2][3]),
+    )
+
+
+def compose_se2(a, b):
+    ax, ay, ayaw, az = a
+    bx, by, byaw, bz = b
+    c, s = math.cos(ayaw), math.sin(ayaw)
+    return (ax + c * bx - s * by, ay + s * bx + c * by, ayaw + byaw, az + bz)
+
+
+def invert_se2(a):
+    x, y, yaw, z = a
+    c, s = math.cos(yaw), math.sin(yaw)
+    return (-(c * x + s * y), -(-s * x + c * y), -yaw, -z)
+
+
+def world_from_navigation(ground_truth_row, navigation_pose):
+    """The robot's navigation frame in the world, from a parked robot's
+    ground-truth pose and its navigation-frame pose at the same moment."""
+    _, _, x, y, z, yaw = ground_truth_row[:6]
+    pose = (
+        float(navigation_pose["x"]),
+        float(navigation_pose["y"]),
+        float(navigation_pose.get("yaw", 0.0)),
+        float(navigation_pose.get("z", 0.0)),
+    )
+    return compose_se2((x, y, yaw, z), invert_se2(pose))
+
+
+def navigation_pose(state: dict) -> dict:
+    """A fleet state's pose in the robot's own navigation frame.
+
+    ``/api/fleet`` (``state.robot_state``) shows an unmerged robot's pose in
+    the dashboard's shared frame and names the placement it applied as
+    ``navigation_transform`` (x, y, z, yaw); this undoes it. A robot already
+    in the merged frame carries no transform.
+    """
+    pose = state["pose"]
+    shown = (
+        float(pose["x"]),
+        float(pose["y"]),
+        float(pose.get("yaw", 0.0)),
+        float(pose.get("z", 0.0)),
+    )
+    transform = state.get("navigation_transform")
+    if transform:
+        placement = tuple(
+            float(transform.get(key, 0.0)) for key in ("x", "y", "yaw", "z")
+        )
+        shown = compose_se2(invert_se2(placement), shown)
+    return dict(zip(("x", "y", "yaw", "z"), shown))
+
+
+def calibrate_world_from_navigation(ground_truth_row, fleet_state):
+    """World <- navigation for a parked robot, from its ground truth and its
+    ``/api/fleet`` state at the same moment."""
+    return world_from_navigation(ground_truth_row, navigation_pose(fleet_state))
+
+
+def world_from_component(world_from_nav, component_from_navigation):
+    """A robot's current component in the world: world <- nav <- component."""
+    return compose_se2(world_from_nav, invert_se2(se2_of(component_from_navigation)))
+
+
+def wait_settled(
+    read_state,
+    *,
+    settle_s: float = SETTLE_S,
+    timeout_s: float = SETTLE_TIMEOUT_S,
+    clock=time.monotonic,
+    sleep=time.sleep,
+    poll_s: float = 1.0,
+):
+    """``(settled, state)``: poll ``read_state`` until it is unchanged for
+    ``settle_s``, or ``timeout_s`` has passed. A failed read counts as a
+    change."""
+    started = clock()
+    try:
+        state = read_state()
+    except Exception:
+        state = None
+    stable_since = clock()
+    while True:
+        now = clock()
+        if state is not None and now - stable_since >= settle_s:
+            return True, state
+        if now - started >= timeout_s:
+            return False, state
+        sleep(poll_s)
+        try:
+            current = read_state()
+        except Exception:
+            current = None
+        if current is None or current != state:
+            state, stable_since = current, clock()
+
+
+def archive_published(robots, targets: dict, after: dict) -> dict:
+    """Per expected robot, whether its archival product is current.
+
+    ``targets`` is each robot's snapshot digest when the archive was
+    requested. A robot counts once its archival index was built from that
+    snapshot, or from the newer one it holds now; a build from an older
+    snapshot finishing late does not. A robot missing from ``after`` or
+    without a target stays False.
+    """
+    result = {}
+    for robot in robots:
+        now = after.get(robot) or {}
+        archive = now.get("archive") or {}
+        source = archive.get("source_sha256")
+        target = targets.get(robot)
+        result[robot] = bool(target and source) and source in (
+            target,
+            now.get("snapshot_sha256"),
+        )
+    return result
+
+
+def all_published(published: dict) -> bool:
+    """True only for a non-empty set of robots all published."""
+    return bool(published) and all(published.values())
+
+
+def read_trajectory(path: Path):
+    """``(rows, clock_pairs)``: ``(sim_s, robot, x, y, z, yaw)`` samples and
+    the recorder's ``(wall_s, sim_s)`` pairs."""
+    rows, pairs = [], []
+    with path.open(newline="") as stream:
+        for record in csv.DictReader(stream):
+            try:
+                sim_s, wall_s = float(record["sim_s"]), float(record["wall_s"])
+                row = (
+                    sim_s,
+                    record["robot"],
+                    float(record["x"]),
+                    float(record["y"]),
+                    float(record["z"]),
+                    float(record.get("yaw") or 0.0),
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+            rows.append(row)
+            pairs.append((wall_s, sim_s))
+    return rows, pairs
+
+
+def robot_placement(robot, fleet: dict, summary: dict, start: dict):
+    """``(placement, points file, None)`` for a robot in one snapshot, or
+    ``(None, None, reason)`` when its grid cannot be placed in the world."""
+    if fleet.get("error"):
+        return None, None, f"fleet read failed: {fleet['error']}"
+    state = next(
+        (r for r in fleet.get("robots", []) if r.get("robot_id") == robot), None
+    )
+    if state is None:
+        return None, None, "not in the fleet"
+    live = state.get("live_mapping") or {}
+    component = live.get("component_id")
+    if not component:
+        return None, None, "no mapping authority"
+    if live.get("T_component_navigation") is None:
+        return None, None, "no T_component_navigation"
+    nav = start.get("world_from_navigation", {}).get(robot)
+    if nav is None:
+        return None, None, "no start calibration"
+    entry = summary.get("robots", {}).get(robot)
+    if entry is None:
+        return None, None, "not in the snapshot"
+    if entry.get("error"):
+        return None, None, f"no product: {entry['error']}"
+    info = entry.get("components", {}).get(component)
+    if info is None:
+        return None, None, f"{component} not in the snapshot"
+    return world_from_component(nav, live["T_component_navigation"]), info, None
+
+
+def coverage_series(run: Path, start: dict):
+    """Per snapshot: simulated time since the start, world floor columns.
+
+    Every expected robot (``start["robots"]``) and every robot in the
+    snapshot is either placed (``placed_robots``; zero floor points is a
+    legitimate zero) or listed in ``unplaced_robots`` with the reason its
+    grid could not be placed.
+    """
+    import numpy as np
+
+    series = []
+    for directory in sorted((run / "snapshots").glob("[0-9]*")):
+        try:
+            clock = json.loads((directory / "clock.json").read_text())
+            summary = json.loads((directory / "summary.json").read_text())
+            fleet = json.loads((directory / "fleet.json").read_text())
+        except (OSError, ValueError):
+            continue
+        columns, placed, unplaced = set(), [], {}
+        robots = sorted(set(start.get("robots") or []) | set(summary.get("robots", {})))
+        for robot in robots:
+            placement, info, reason = robot_placement(robot, fleet, summary, start)
+            if reason is not None:
+                unplaced[robot] = reason
+                continue
+            points = np.load(directory / robot / info["file"])
+            columns |= metrics.floor_columns(points, metrics.se2_matrix(*placement))
+            placed.append(robot)
+        series.append(
+            {
+                "snapshot": directory.name,
+                "sim_s": clock["sim_s"] - start["sim_s"],
+                "cells": len(columns),
+                "area_m2": round(len(columns) * metrics.RESOLUTION_M**2, 2),
+                "placed_robots": placed,
+                "unplaced_robots": unplaced,
+                "columns": columns,
+            }
+        )
+    return series
+
+
+def validate_snapshot(directory: Path, robots) -> str | None:
+    """Why a snapshot is unusable, or None: its helper failed, it has no
+    summary, or an expected robot has no placed product in it."""
+    try:
+        status = json.loads((directory / "status.json").read_text())
+    except (OSError, ValueError):
+        status = {}
+    if status.get("error"):
+        return f"snapshot {directory.name}: {status['error']}"
+    if status.get("returncode", 0) != 0:
+        return f"snapshot {directory.name}: helper exited {status['returncode']}"
+    try:
+        summary = json.loads((directory / "summary.json").read_text())
+    except (OSError, ValueError):
+        return f"snapshot {directory.name}: no summary"
+    entries = summary.get("robots", {})
+    for robot in robots:
+        entry = entries.get(robot)
+        if entry is None:
+            return f"snapshot {directory.name}: {robot} missing"
+        if entry.get("error") or not entry.get("components"):
+            reason = entry.get("error") or "no component"
+            return f"snapshot {directory.name}: {robot} {reason}"
+    return None
+
+
+def final_snapshot_name(run: Path, end: dict) -> str | None:
+    """The final snapshot's name: as recorded in ``end.json``, else the
+    highest-numbered snapshot directory."""
+    if end.get("final_snapshot"):
+        return end["final_snapshot"]
+    names = sorted(p.name for p in (run / "snapshots").glob("[0-9]*"))
+    return names[-1] if names else None
+
+
+def analyze(run: Path) -> dict:
+    """Every metric of one saved run; writes ``metrics.json`` and returns it
+    with the final floor columns (``_final_columns``) for paired analysis."""
+    start = json.loads((run / "start.json").read_text())
+    end = json.loads((run / "end.json").read_text())
+    rows, pairs = read_trajectory(run / "trajectory.csv")
+    to_sim = metrics.wall_to_sim(pairs)
+    window = [row[:5] for row in rows if start["sim_s"] <= row[0] <= end["sim_s"]]
+    per_robot = metrics.redriven(window)
+    stuck = metrics.stuck_robot_minutes(window, start["sim_s"], end["sim_s"])
+    logs = run / "logs"
+    sim_log = next(iter(sorted(logs.glob("*-sim-1.log"))), None)
+    sim_lines = (
+        metrics.window_lines(
+            sim_log.read_text(errors="replace").splitlines(),
+            start["wall_s"],
+            end["wall_s"],
+        )
+        if sim_log
+        else []
+    )
+    mgg_log = run / "mgg.log"
+    mgg_lines = (
+        metrics.window_lines(
+            mgg_log.read_text(errors="replace").splitlines(),
+            start["wall_s"],
+            end["wall_s"],
+        )
+        if mgg_log.exists()
+        else []
+    )
+    trips = metrics.tilt_trips(sim_lines, to_sim, window)
+    for trip in trips:
+        trip["sim_s"] = round(trip["sim_s"] - start["sim_s"], 1)
+    plans = metrics.plan_times_ms(mgg_lines)
+    handoff_counts = metrics.handoffs(mgg_lines)
+    coverage = coverage_series(run, start)
+    final_columns = coverage[-1]["columns"] if coverage else set()
+    final_name = final_snapshot_name(run, end)
+    expected = start.get("robots") or []
+    final_error = (
+        "no final snapshot"
+        if final_name is None
+        else validate_snapshot(run / "snapshots" / final_name, expected)
+    )
+    if final_error is None and (not coverage or coverage[-1]["snapshot"] != final_name):
+        final_error = f"snapshot {final_name}: no coverage"
+    if final_error is None:
+        # Complete only if every expected robot's grid was placed: a failed
+        # fleet read or a missing transform is not zero coverage.
+        unplaced = coverage[-1]["unplaced_robots"]
+        missing = [robot for robot in expected if robot in unplaced]
+        if missing:
+            final_error = f"snapshot {final_name}: " + "; ".join(
+                f"{robot} placement: {unplaced[robot]}" for robot in missing
+            )
+    outcome_path = run / "outcome.json"
+    outcome = json.loads(outcome_path.read_text()) if outcome_path.exists() else {}
+    result = {
+        "run": run.name,
+        "mission": start.get("mission"),
+        "complete": final_error is None and outcome.get("completed", True),
+        "incomplete_reason": (
+            outcome.get("error") or "run not completed"
+            if not outcome.get("completed", True)
+            else final_error
+        ),
+        "coverage_stale": final_error is not None,
+        "final_snapshot": final_name,
+        "final_snapshot_error": final_error,
+        "final_coverage_snapshot": coverage[-1]["snapshot"] if coverage else None,
+        "parameters": start.get("parameters", {}),
+        "sim_duration_s": end["sim_s"] - start["sim_s"],
+        "wall_duration_s": end["wall_s"] - start["wall_s"],
+        "coverage": [
+            {k: v for k, v in sample.items() if k != "columns"} for sample in coverage
+        ],
+        "final_area_m2": coverage[-1]["area_m2"] if coverage else None,
+        "redriven_m": round(sum(v["redriven_m"] for v in per_robot.values()), 1),
+        "distance_m": round(sum(v["distance_m"] for v in per_robot.values()), 1),
+        "per_robot": {
+            robot: {
+                **{k: round(v, 2) for k, v in values.items()},
+                "stuck_minutes": stuck.get(robot, 0),
+            }
+            for robot, values in sorted(per_robot.items())
+        },
+        "stuck_robot_minutes": sum(stuck.values()),
+        "tilt_trip_count": len(trips),
+        "tilt_trips": trips,
+        "handoff_count": sum(v["handoffs"] for v in handoff_counts.values()),
+        "handoffs": handoff_counts,
+        "plan_count": len(plans),
+        "plan_time_median_ms": metrics.median(plans),
+    }
+    (run / "metrics.json").write_text(json.dumps(result, indent=2))
+    result["_final_columns"] = final_columns
+    result["_coverage_columns"] = [sample["columns"] for sample in coverage]
+    return result
+
+
+def paired_fractions(results: list[dict]) -> dict:
+    """Each run's coverage as a fraction of the union of all final coverage."""
+    union = set().union(*(r["_final_columns"] for r in results)) if results else set()
+    fractions = {}
+    for result in results:
+        fractions[result["run"]] = [
+            {
+                "sim_s": sample["sim_s"],
+                "fraction": (len(columns & union) / len(union)) if union else None,
+            }
+            for sample, columns in zip(result["coverage"], result["_coverage_columns"])
+        ]
+    return {"union_area_m2": len(union) * metrics.RESOLUTION_M**2, "runs": fractions}
+
+
+def summary_line(result: dict) -> str:
+    stale = (
+        f" (STALE: {result['final_snapshot_error']})"
+        if result.get("coverage_stale")
+        else (
+            f" (INCOMPLETE: {result['incomplete_reason']})"
+            if result.get("complete") is False
+            else ""
+        )
+    )
+    return (
+        f"{result['run']}: area {result['final_area_m2']} m²{stale}, re-driven "
+        f"{result['redriven_m']} m of {result['distance_m']} m, stuck "
+        f"{result['stuck_robot_minutes']} robot-min, tilt trips "
+        f"{result['tilt_trip_count']}, handoffs {result['handoff_count']}, "
+        f"plan median {result['plan_time_median_ms']} ms ({result['plan_count']} plans)"
+    )
+
+
+# ------------------------------------------------------------------ trial
+
+
+class Trial:
+    def __init__(self, args):
+        self.args = args
+        self.project = os.environ.get("COMPOSE_PROJECT", "swarmdeck")
+        self.label = args.label or datetime.datetime.now().strftime(
+            "trial-%Y%m%dT%H%M%S"
+        )
+        self.run = Path(args.run_dir) if args.run_dir else None
+        self.recorder_dir: Path | None = None
+        # Snapshots run here, one at a time, so a slow or hung copy never
+        # holds up the stop at the deadline.
+        self.snapshot_worker = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="sim-trial-snapshot"
+        )
+        self.pending_snapshot: concurrent.futures.Future | None = None
+        self.recorder_container_dir = ""
+        self.robots: list[str] = []
+        self.mission = ""
+        self.phases: dict[str, str] = {}
+        self.exploring = False
+        self.maps_report: dict = {}
+        self.helper_count = 0
+        self.publishers_stopped = False
+        self.publishers_reason = "publishers not stopped: stop not confirmed"
+
+    # ---- docker
+    def container(self, service: str) -> str:
+        return f"{self.project}-{service}-1"
+
+    def docker(self, *arguments, log=None, check=True, capture=False, **kw):
+        command = ["docker", *arguments]
+        if capture:
+            return subprocess.run(
+                command, check=check, capture_output=True, text=True, **kw
+            ).stdout
+        if log is None:
+            return subprocess.run(command, check=check, **kw)
+        with (self.run / log).open("a") as stream:
+            return subprocess.run(
+                command, check=check, stdout=stream, stderr=subprocess.STDOUT, **kw
+            )
+
+    def inspect_env(self, service: str) -> dict[str, str]:
+        raw = self.docker(
+            "inspect",
+            "-f",
+            "{{json .Config.Env}}",
+            self.container(service),
+            capture=True,
+        )
+        return container_env(json.loads(raw))
+
+    def sessions_mount(self) -> Path:
+        mounts = json.loads(
+            self.docker(
+                "inspect", "-f", "{{json .Mounts}}", self.container("sim"), capture=True
+            )
+        )
+        for mount in mounts:
+            if mount.get("Destination") == "/app/sessions":
+                return Path(mount["Source"])
+        raise TrialError("the simulation container has no /app/sessions mount")
+
+    def fleet(self) -> list[dict]:
+        with urllib.request.urlopen(
+            self.args.server_url + "/api/fleet", timeout=10
+        ) as r:
+            return json.load(r)["robots"]
+
+    def gui(self, action: str, log: str):
+        robots = self.robots if self.args.per_robot_explore else []
+        return self.docker(
+            "exec",
+            self.container("server"),
+            "python",
+            "-c",
+            GUI_CLIENT,
+            action,
+            *robots,
+            log=log,
+        )
+
+    def clock(self) -> dict:
+        return json.loads((self.recorder_dir / "clock.json").read_text())
+
+    # ---- phases
+    def launch(self):
+        if self.args.attach:
+            return
+        environment = mgg_environment(self.args.mgg_tour, self.args.mgg_fleet)
+        command = [
+            str(REPO / "scripts" / "sim-up"),
+            "--scenario",
+            self.args.scenario,
+            "--render",
+            self.args.render,
+            "--odometry",
+            self.args.odometry,
+            "--robot-poses",
+            self.args.robot_poses,
+            "--build" if self.args.build else "--no-build",
+        ]
+        with (self.run / "startup.log").open("a") as stream:
+            subprocess.run(
+                command,
+                cwd=REPO,
+                env=environment,
+                check=True,
+                stdout=stream,
+                stderr=subprocess.STDOUT,
+            )
+
+    def describe_stack(self):
+        sim_env = self.inspect_env("sim")
+        mgg_env = self.inspect_env("mgg")
+        self.mission = sim_env["SWARMDECK_MISSION_ID"]
+        count = int(sim_env.get("SWARMDECK_ROBOT_COUNT") or 4)
+        names = mgg_env.get("SWARMDECK_PEER_NAMES")
+        self.robots = (
+            json.loads(names) if names else [f"robot_{i}" for i in range(count)]
+        )
+        effective = {name: mgg_env.get(name, "(compose default)") for name in MGG_ENV}
+        for name, wanted in zip(MGG_ENV, (self.args.mgg_tour, self.args.mgg_fleet)):
+            if wanted is not None and effective[name] != wanted:
+                raise TrialError(
+                    f"the running stack has {name}={effective[name]}, not {wanted}; "
+                    "relaunch instead of --attach"
+                )
+        return {
+            **effective,
+            "SWARMDECK_ODOMETRY": sim_env.get("SWARMDECK_ODOMETRY"),
+            "SWARMDECK_CONFIG": sim_env.get("SWARMDECK_CONFIG"),
+            "SWARMDECK_ROBOT_POSES": mgg_env.get("SWARMDECK_ROBOT_POSES"),
+            "attach": self.args.attach,
+            "minutes": self.args.minutes,
+            "snapshot_interval_s": self.args.snapshot_interval,
+            "explore": "per-robot" if self.args.per_robot_explore else "fleet",
+        }
+
+    def start_recorder(self):
+        sessions = self.sessions_mount()
+        relative = Path("sim-trials") / self.label / "recorder"
+        self.recorder_dir = sessions / relative
+        self.recorder_container_dir = f"/app/sessions/{relative.as_posix()}"
+        self.docker(
+            "cp",
+            str(TOOLS / "sim_trial_recorder.py"),
+            f"{self.container('sim')}:{RECORDER_CONTAINER_PATH}",
+            log="recorder.log",
+        )
+        script = (
+            "source /opt/ros/jazzy/setup.bash && exec python3 "
+            f"{RECORDER_CONTAINER_PATH} {self.recorder_container_dir} "
+            f"--robots {' '.join(self.robots)}"
+        )
+        self.docker(
+            "exec",
+            "-d",
+            self.container("sim"),
+            "bash",
+            "-c",
+            script,
+            log="recorder.log",
+        )
+
+    def stop_recorder(self):
+        # The recorder exits within a second once this exists; created in
+        # the container, which owns the directory.
+        self.docker(
+            "exec",
+            self.container("sim"),
+            "touch",
+            f"{self.recorder_container_dir}/stop",
+            log="recorder.log",
+            check=False,
+        )
+        time.sleep(3)
+
+    def wait_ready(self):
+        deadline = time.monotonic() + self.args.ready_timeout
+        reason = "no answer"
+        while time.monotonic() < deadline:
+            try:
+                clock = self.clock()
+                if set(clock.get("robots", {})) >= set(self.robots):
+                    ready, reason = fleet_ready(self.fleet(), self.robots)
+                    if ready:
+                        return
+                else:
+                    reason = "no ground truth for every robot yet"
+            except (OSError, ValueError, KeyError) as exc:
+                reason = str(exc)
+            time.sleep(5)
+        raise TrialError(
+            f"stack not ready in {self.args.ready_timeout:.0f} s: {reason}"
+        )
+
+    def snapshot(self, name: str, keep_grids: bool = False):
+        directory = self.run / "snapshots" / name
+        directory.mkdir(parents=True, exist_ok=True)
+        clock = self.clock()
+        command = [
+            "python3",
+            "/trial/sim_trial_metrics.py",
+            "snapshot",
+            self.mission,
+            "/out",
+        ]
+        if keep_grids:
+            command.append("--keep-grids")
+        status = {"name": name}
+        try:
+            result = self.helper(
+                "snapshot",
+                *command,
+                out=directory,
+                log="snapshots.log",
+                check=False,
+                timeout=self.args.snapshot_timeout,
+            )
+            status["returncode"] = result.returncode
+        except subprocess.TimeoutExpired:
+            status["error"] = f"timed out after {self.args.snapshot_timeout:.0f} s"
+        (directory / "status.json").write_text(json.dumps(status))
+        (directory / "clock.json").write_text(json.dumps(clock))
+        try:
+            fleet = {"robots": self.fleet(), "wall_s": time.time()}
+        except (OSError, ValueError) as exc:
+            fleet = {"robots": [], "error": str(exc)}
+        (directory / "fleet.json").write_text(json.dumps(fleet))
+
+    def explore(self, start_sim: float) -> dict:
+        """Explore until ``--minutes`` simulated minutes have passed, then
+        stop; returns and saves ``end.json``.
+
+        Periodic snapshots run on the snapshot worker. A sample that finds
+        the previous snapshot still running is skipped and listed, so the
+        stop is never later than one loop period after the deadline.
+        """
+        duration = self.args.minutes * 60.0
+        next_sample = self.args.snapshot_interval
+        skipped = []
+        last_sim, progressed = start_sim, time.monotonic()
+        while True:
+            now = self.clock()
+            elapsed = now["sim_s"] - start_sim
+            if now["sim_s"] > last_sim:
+                last_sim, progressed = now["sim_s"], time.monotonic()
+            if time.monotonic() - progressed > CLOCK_WEDGE_S:
+                raise TrialError("simulation clock stopped for 300 wall seconds")
+            if elapsed >= duration:
+                break
+            if elapsed >= next_sample:
+                name = f"{int(next_sample):04d}"
+                if self.pending_snapshot is None or self.pending_snapshot.done():
+                    self.pending_snapshot = self.snapshot_worker.submit(
+                        self.snapshot, name
+                    )
+                    print(f"{self.label}: {elapsed / 60:.1f} min")
+                else:
+                    skipped.append(name)
+                next_sample += self.args.snapshot_interval
+            time.sleep(0.5)
+        self.gui("stop", "commands.jsonl")
+        self.exploring = False
+        end = self.clock()
+        end["wall_s"] = time.time()
+        end["skipped_snapshots"] = skipped
+        (self.run / "end.json").write_text(json.dumps(end, indent=2))
+        return end
+
+    def wait_for_snapshot(self):
+        """Let a periodic snapshot still running finish, within its timeout."""
+        if self.pending_snapshot is not None:
+            try:
+                self.pending_snapshot.result(timeout=self.args.snapshot_timeout + 30)
+            except Exception as exc:  # recorded; the final snapshot follows
+                print(f"{self.label}: periodic snapshot failed: {exc}")
+
+    def helper(
+        self,
+        role: str,
+        *command,
+        out: Path | None = None,
+        timeout=60.0,
+        user: str | None = None,
+        **kw,
+    ):
+        """``docker run --rm`` in the mapping image, peer maps read-only,
+        ``out`` (default: the run directory) at ``/out``. It runs as the host
+        user unless ``user`` says otherwise.
+
+        The container is named, so when the call times out or fails (the
+        Docker CLI dies, not necessarily its container) it is force-removed
+        with a bounded ``docker rm -f``; the original error is re-raised.
+        """
+        self.helper_count += 1
+        name = f"sim-trial-{role}-{os.getpid()}-{self.helper_count}"
+        try:
+            return self.docker(
+                "run",
+                "--rm",
+                "--name",
+                name,
+                "--network",
+                "none",
+                "-u",
+                user or f"{os.getuid()}:{os.getgid()}",
+                "-v",
+                f"{self.project}_peer_maps:/maps:ro",
+                "-v",
+                f"{TOOLS}:/trial:ro",
+                "-v",
+                f"{(out or self.run).resolve()}:/out",
+                self.args.mapping_image,
+                *command,
+                timeout=timeout,
+                **kw,
+            )
+        except BaseException:
+            self.remove_helper(name)
+            raise
+
+    def remove_helper(self, name: str):
+        """Best effort, bounded: never raises."""
+        try:
+            self.docker(
+                "rm", "-f", name, check=False, capture=True, timeout=HELPER_CLEANUP_S
+            )
+        except Exception as exc:
+            print(f"{self.label}: could not remove helper {name}: {exc}")
+
+    def product_state(self) -> dict:
+        raw = self.helper(
+            "products",
+            "python3",
+            "/trial/sim_trial_metrics.py",
+            "products",
+            self.mission,
+            capture=True,
+        )
+        return json.loads(raw)
+
+    def settle_products(self) -> bool:
+        """Wait until no product changes for SETTLE_S (at most
+        SETTLE_TIMEOUT_S); recorded in ``maps.json``."""
+        settled, _ = wait_settled(self.product_state)
+        self.maps_report.setdefault("settled", []).append(settled)
+        return settled
+
+    def request_archive(self, sleep=time.sleep):
+        """Ask the throttled archival loop for a current ``<peer>/mola`` and
+        check, for every expected robot, that it was built from the snapshot
+        it had at the request (or a newer one), within ``--archive-wait``."""
+        before = self.product_state()
+        targets = {
+            robot: (before.get(robot) or {}).get("snapshot_sha256")
+            for robot in self.robots
+        }
+        self.maps_report["archive_targets"] = targets
+        self.docker(
+            "exec",
+            self.container("mapping"),
+            "sh",
+            "-c",
+            'for d in /maps/"$SWARMDECK_MISSION_ID"/*/mola; do '
+            'touch "$d/archive.request"; done',
+            log="archive.log",
+            timeout=60,
+        )
+        deadline = time.monotonic() + self.args.archive_wait
+        published = archive_published(self.robots, targets, before)
+        while not all_published(published) and time.monotonic() < deadline:
+            sleep(2.0)
+            try:
+                published = archive_published(
+                    self.robots, targets, self.product_state()
+                )
+            except (subprocess.SubprocessError, ValueError) as exc:
+                print(f"{self.label}: product state unavailable: {exc}")
+        self.maps_report["archive_published"] = published
+
+    def stop_publishers(self):
+        """Stop the mapping and peer services, so nothing replaces or prunes
+        a product while the maps are archived (the stack is torn down next;
+        with ``--keep-stack`` they stay stopped).
+
+        Each container must then be confirmed stopped (``docker inspect``
+        ``State.Running`` false); one that is running or cannot be found
+        raises TrialError, and the archive and the run are not accepted.
+        """
+        self.publishers_stopped = False
+        try:
+            self._stop_and_confirm_publishers()
+        except TrialError:
+            raise
+        except Exception as exc:
+            self.publishers_reason = (
+                f"publishers not stopped: {type(exc).__name__}: {exc}"
+            )
+            raise
+        self.publishers_stopped = True
+
+    def _stop_and_confirm_publishers(self):
+        publishers = [self.container("mapping")] + [
+            self.container(f"peer{index}") for index in range(len(self.robots))
+        ]
+        try:
+            self.docker(
+                "stop",
+                "-t",
+                "30",
+                *publishers,
+                log="maps.log",
+                check=False,
+                timeout=120,
+            )
+        except subprocess.TimeoutExpired:
+            pass  # what matters is what inspect confirms
+        not_stopped = []
+        for name in publishers:
+            try:
+                state = self.docker(
+                    "inspect",
+                    "-f",
+                    "{{.State.Running}}",
+                    name,
+                    capture=True,
+                    check=False,
+                    timeout=30,
+                ).strip()
+            except subprocess.SubprocessError:
+                state = ""
+            if state != "false":
+                not_stopped.append(
+                    f"{name} {'running' if state == 'true' else 'not found'}"
+                )
+        if not_stopped:
+            self.publishers_reason = "publishers not stopped: " + ", ".join(not_stopped)
+            raise TrialError(self.publishers_reason)
+
+    def save_maps(self):
+        """Archive the mission's peer maps, with the publishers stopped, and
+        check that every archived product index has its members and its own
+        generation's ``source.json``. Raises TrialError otherwise;
+        ``maps.json`` records the result."""
+        target = self.run / f"peer_maps-{self.mission}.tgz"
+        try:
+            # The mapping workers write root-only (0600) epoch files, so tar
+            # runs as root and then hands the archive to the host user; tar's
+            # own status decides.
+            archive = f"/out/{target.name}"
+            result = self.helper(
+                "tar",
+                "sh",
+                "-c",
+                f"tar czf {archive} --exclude='.staging*' -C /maps"
+                f" {shlex.quote(self.mission)}; status=$?;"
+                f" chown {os.getuid()}:{os.getgid()} {archive};"
+                ' exit "$status"',
+                user="0:0",
+                log="maps.log",
+                check=False,
+                timeout=600,
+            )
+            problems = (
+                metrics.archive_problems(target, self.mission)
+                if result.returncode == 0
+                else None
+            )
+            self.maps_report["archive"] = {
+                "returncode": result.returncode,
+                "problems": problems,
+            }
+            self.maps_report["ok"] = result.returncode == 0 and not problems
+            if self.maps_report["ok"] and not self.publishers_stopped:
+                # Copied best effort, but a publisher may have written into it.
+                self.maps_report["ok"] = False
+                self.maps_report["reason"] = self.publishers_reason
+                raise TrialError(self.publishers_reason)
+            if not self.maps_report["ok"]:
+                raise TrialError(
+                    f"peer maps not saved coherently: {self.maps_report['archive']}"
+                )
+        finally:
+            (self.run / "maps.json").write_text(json.dumps(self.maps_report, indent=2))
+
+    def save_logs(self):
+        logs = self.run / "logs"
+        logs.mkdir(exist_ok=True)
+        names = self.docker(
+            "ps",
+            "-a",
+            "--filter",
+            f"label=com.docker.compose.project={self.project}",
+            "--format",
+            "{{.Names}}",
+            capture=True,
+            check=False,
+        ).split()
+        for name in names:
+            with (logs / f"{name}.log").open("w") as stream:
+                subprocess.run(
+                    ["docker", "logs", "--timestamps", name],
+                    stdout=stream,
+                    stderr=subprocess.STDOUT,
+                    check=False,
+                )
+        mgg = logs / f"{self.container('mgg')}.log"
+        if mgg.exists():
+            shutil.copy2(mgg, self.run / "mgg.log")
+
+    def teardown(self):
+        if self.args.keep_stack:
+            return
+        with (self.run / "down.log").open("a") as stream:
+            subprocess.run(
+                [str(REPO / "scripts" / "sim-up"), "--down"],
+                cwd=REPO,
+                stdout=stream,
+                stderr=subprocess.STDOUT,
+                check=False,
+            )
+
+    def phase(self, name: str, action) -> bool:
+        """Run one cleanup phase; a failure is recorded, never raised."""
+        try:
+            action()
+        except Exception as exc:
+            self.phases[name] = f"failed: {type(exc).__name__}: {exc}"
+            print(f"{self.label}: {name} {self.phases[name]}", file=sys.stderr)
+            return False
+        self.phases[name] = "ok"
+        return True
+
+    def copy_trajectory(self):
+        if (self.recorder_dir / "trajectory.csv").exists():
+            shutil.copy2(self.recorder_dir / "trajectory.csv", self.run)
+
+    def run_trial(self):
+        """Launch, wait, explore and take the final snapshot."""
+        self.launch()
+        parameters = self.describe_stack()
+        print(f"{self.label}: mission {self.mission}, robots {self.robots}")
+        self.start_recorder()
+        self.wait_ready()
+        parked = {robot["robot_id"]: robot for robot in self.fleet()}
+        clock = self.clock()
+        start = {
+            "sim_s": clock["sim_s"],
+            "wall_s": time.time(),
+            "mission": self.mission,
+            "robots": self.robots,
+            "parameters": parameters,
+            "world_from_navigation": {
+                robot: calibrate_world_from_navigation(
+                    clock["robots"][robot], parked[robot]
+                )
+                for robot in self.robots
+            },
+        }
+        self.snapshot("0000")
+        (self.run / "start.json").write_text(json.dumps(start, indent=2))
+        # From here until the stop, an exceptional exit must stop the fleet.
+        self.exploring = True
+        self.gui("start", "commands.jsonl")
+        print(f"{self.label}: exploring from sim {start['sim_s']:.0f} s")
+        self.explore(start["sim_s"])
+        self.wait_for_snapshot()
+        self.settle_products()
+        duration = self.args.minutes * 60.0
+        final = f"{int(duration):04d}"
+        self.snapshot(final, keep_grids=True)
+        # Required: without it the trial is incomplete and its coverage stale.
+        error = validate_snapshot(self.run / "snapshots" / final, self.robots)
+        end = json.loads((self.run / "end.json").read_text())
+        end.update(final_snapshot=final, final_snapshot_error=error)
+        (self.run / "end.json").write_text(json.dumps(end, indent=2))
+        if error:
+            print(f"{self.label}: trial incomplete: {error}", file=sys.stderr)
+        # A stale archival product is reported in maps.json, not fatal.
+        self.phase("request_archive", self.request_archive)
+
+    def execute(self) -> dict:
+        """The whole trial. Whatever fails, the artifacts are saved phase by
+        phase and the stack is torn down; ``outcome.json`` says what failed."""
+        if self.run is None:
+            self.run = REPO / "sessions" / "sim-trials" / self.label
+        self.run.mkdir(parents=True, exist_ok=False)
+        self.phases: dict[str, str] = {}
+        self.exploring = False
+        error = None
+        # Reasons the run cannot count as complete although it ran through.
+        incomplete: list[str] = []
+        try:
+            try:
+                self.run_trial()
+            except BaseException as exc:
+                error = f"{type(exc).__name__}: {exc}"
+                if self.exploring:
+                    # Even with --keep-stack, the robots must not keep going.
+                    self.phase(
+                        "stop_explore", lambda: self.gui("stop", "commands.jsonl")
+                    )
+                raise
+            finally:
+                if self.recorder_dir is not None:
+                    self.phase("stop_recorder", self.stop_recorder)
+                    self.phase("copy_trajectory", self.copy_trajectory)
+                if self.mission:
+                    if not self.phase("stop_publishers", self.stop_publishers):
+                        incomplete.append(self.publishers_reason)
+                    self.phase("save_maps", self.save_maps)
+                self.phase("save_logs", self.save_logs)
+        finally:
+            self.phase("teardown", self.teardown)
+            self.snapshot_worker.shutdown(wait=False)
+            outcome = {
+                "completed": error is None and not incomplete,
+                "error": error or (incomplete[0] if incomplete else None),
+                "incomplete_reasons": incomplete,
+                "phases": self.phases,
+            }
+            self.phase(
+                "outcome",
+                lambda: (self.run / "outcome.json").write_text(
+                    json.dumps(outcome, indent=2)
+                ),
+            )
+        result = analyze(self.run)
+        print(summary_line(result))
+        return result
+
+
+# -------------------------------------------------------------------- cli
+
+
+def parser() -> argparse.ArgumentParser:
+    result = argparse.ArgumentParser(description=__doc__)
+    commands = result.add_subparsers(dest="command", required=True)
+    run = commands.add_parser("run", help="launch (or attach), explore, score")
+    run.add_argument("--attach", action="store_true", help="use the running stack")
+    run.add_argument("--scenario", default="subt_finals")
+    run.add_argument("--render", default="gpu")
+    run.add_argument("--odometry", default="fast_livo2")
+    run.add_argument("--robot-poses", default="cslam")
+    run.add_argument("--build", action="store_true", help="let sim-up build images")
+    run.add_argument(
+        "--mgg-tour",
+        choices=("0", "1"),
+        help="SWARMDECK_MGG_TOUR for the launch (default: environment, then 1)",
+    )
+    run.add_argument(
+        "--mgg-fleet",
+        choices=("0", "1"),
+        help="SWARMDECK_MGG_FLEET for the launch (default: environment, then 0)",
+    )
+    run.add_argument(
+        "--minutes",
+        type=float,
+        default=MAX_MINUTES,
+        help=f"simulated minutes, at most {MAX_MINUTES:g}",
+    )
+    run.add_argument("--snapshot-interval", type=float, default=60.0)
+    run.add_argument("--snapshot-timeout", type=float, default=120.0)
+    run.add_argument("--ready-timeout", type=float, default=900.0)
+    run.add_argument("--archive-wait", type=float, default=60.0)
+    run.add_argument("--per-robot-explore", action="store_true")
+    run.add_argument("--keep-stack", action="store_true")
+    run.add_argument("--label")
+    run.add_argument("--run-dir", help="default: sessions/sim-trials/<label>")
+    run.add_argument("--server-url", default="http://127.0.0.1:8080")
+    run.add_argument("--mapping-image", default=MAPPING_IMAGE)
+    again = commands.add_parser("analyze", help="recompute the metrics of saved runs")
+    again.add_argument("runs", nargs="+", type=Path)
+    return result
+
+
+def validate_timings(args) -> None:
+    """Every timing option finite and bounded; SystemExit otherwise."""
+    bounds = {
+        "minutes": (0.0, MAX_MINUTES, False),
+        "snapshot_interval": (0.0, 600.0, False),
+        "snapshot_timeout": (0.0, 600.0, False),
+        "ready_timeout": (0.0, 3600.0, False),
+        "archive_wait": (0.0, 600.0, True),
+    }
+    for name, (low, high, zero_allowed) in bounds.items():
+        value = getattr(args, name)
+        above = value >= low if zero_allowed else value > low
+        if not (math.isfinite(value) and above and value <= high):
+            flag = "--" + name.replace("_", "-")
+            lowest = f"at least {low:g}" if zero_allowed else f"above {low:g}"
+            raise SystemExit(f"{flag} must be {lowest} and at most {high:g}: {value}")
+
+
+def _interrupt(number, frame):
+    raise KeyboardInterrupt(f"signal {number}")
+
+
+def interrupt_on_signals():
+    """SIGINT and SIGTERM interrupt the run, so its save and teardown phases
+    still run. A job started in the background by a non-interactive shell
+    inherits SIGINT as ignored, and SIGTERM would otherwise end it at once."""
+    signal.signal(signal.SIGINT, _interrupt)
+    signal.signal(signal.SIGTERM, _interrupt)
+
+
+def main(argv=None) -> int:
+    args = parser().parse_args(argv)
+    if args.command == "run":
+        validate_timings(args)
+        interrupt_on_signals()
+        result = Trial(args).execute()
+        return 0 if result.get("complete") else 1
+    results = [analyze(run) for run in args.runs]
+    for result in results:
+        print(summary_line(result))
+    if len(results) > 1:
+        paired = paired_fractions(results)
+        (args.runs[0].parent / "paired-coverage.json").write_text(
+            json.dumps(paired, indent=2)
+        )
+        print(f"union of final coverage: {paired['union_area_m2']:.1f} m²")
+        for name, series in paired["runs"].items():
+            final = series[-1]["fraction"] if series else None
+            print(f"  {name}: final fraction {final}")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (TrialError, subprocess.CalledProcessError) as exc:
+        print(f"sim_trial: {exc}", file=sys.stderr)
+        raise SystemExit(2) from exc

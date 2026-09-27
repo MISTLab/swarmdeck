@@ -14,6 +14,8 @@ import re
 import threading
 import time
 
+from adapters.navigation_result import is_recoverable_controller_failure
+
 
 def is_physical_no_progress_failure(reason) -> bool:
     """Recognize a terminal result proving execution was physically blocked.
@@ -41,6 +43,11 @@ def is_physical_no_progress_failure(reason) -> bool:
             re.IGNORECASE,
         )
     )
+
+
+# MGG PCI's status while it retries a plan that found nothing, e.g. "planner
+# returned no path; retrying automatically in 1.0 s".
+NO_PATH_REASON = re.compile(r"\bno path\b.*\bretrying\b", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -383,6 +390,9 @@ class MggExploration:
         self.controller_replan_backoff_s = self._bounded_float(
             config.get("controller_replan_backoff_s", 0.25), 0.0, 10.0, 0.25
         )
+        from adapters.terrain_exclusions import TerrainExclusions
+
+        self.terrain_exclusions = TerrainExclusions(bridge, config)
         self.coordinator = None
         if config.get("peer_coordination", False):
             from adapters.peer_coordination import PeerCoordinator
@@ -696,6 +706,7 @@ class MggExploration:
         # A planner restart can orphan a DDS request forever. Retire expired
         # futures even after Stop, so a later operator start can recover.
         now = time.monotonic()
+        self.terrain_exclusions.tick()
         self._completed_goal_superseded()
         self._check_controller_result(now)
         self._drive_controller_replan(now)
@@ -850,17 +861,34 @@ class MggExploration:
         if nav_status != "failed":
             return
         failure_reason = getattr(self.bridge, "_nav_failure_reason", None)
-        if not is_physical_no_progress_failure(failure_reason):
+        tilted = isinstance(failure_reason, str) and "tilt" in failure_reason.lower()
+        quiet_generation = getattr(self.bridge, "_nav_quiet_unknown_generation", None)
+        quiet_for_goal = getattr(self.bridge, "_nav_quiet_unknown", False) is True and (
+            type(quiet_generation) is not int or quiet_generation == goal_generation
+        )
+        if not (
+            is_physical_no_progress_failure(failure_reason)
+            or (
+                is_recoverable_controller_failure(failure_reason) and not quiet_for_goal
+            )
+        ):
             detail = (
                 str(failure_reason).strip()
                 if isinstance(failure_reason, str) and failure_reason.strip()
                 else "reason unavailable"
             )
+            if tilted:
+                # The tilt guard's terminal limit: the worst spots, recorded
+                # before the session stops. Run 9's robot_2 re-tripped 1.1 m
+                # from an unrecorded terminal trip 103 s later.
+                self.terrain_exclusions.record_trip()
             self.warn(f"controller failed without no-progress evidence: {detail}")
             # The controller is already terminal. Retain its exact failure
             # reason in robot telemetry while stopping the planner session.
             self._stop_without_motion(status="blocked")
             return
+        if tilted:
+            self.terrain_exclusions.record_trip()
         self.executing_plan = None
         self.executing_goal_generation = None
         if self.coordinator is not None:
@@ -877,10 +905,11 @@ class MggExploration:
             self.warn(
                 f"controller recovery exhausted after "
                 f"{self.controller_replan_attempts + 1} failed movement attempts; "
-                "exploration is blocked"
+                f"exploration is blocked: {failure_reason}"
             )
             self._stop_without_motion(status="blocked")
             return
+        self.warn(f"controller failed; requesting a fresh MGG plan: {failure_reason}")
         self.status = "waiting"
         self.awaiting_replan_path = False
         self.controller_replan_due = now + self.controller_replan_backoff_s
@@ -893,6 +922,18 @@ class MggExploration:
             or self.executing_plan is not None
         ):
             return
+        if now >= self.controller_replan_deadline and self._retrying_inside_no_go():
+            # Run 9 (robot_0, 11:21): standing inside a tilt-trip zone on a
+            # slope, MGG found no path and PCI retried after 1, 4 and 8 s;
+            # this deadline stopped the session in between. MGG keeps
+            # retrying on its own and says "blocked" when it gives up, so the
+            # recovery waits for it in fresh windows; an operator command
+            # still ends it below.
+            self.controller_replan_deadline = now + self.controller_replan_deadline_s
+            self.bridge.node.get_logger().info(
+                f"[{self.bridge.id}] exploration: no replacement path inside a "
+                "no-go zone; waiting for the planner's retry"
+            )
         if now >= self.controller_replan_deadline:
             self.warn("controller recovery timed out waiting for a replacement path")
             # The failed/cancelled controller path no longer owns motion here.
@@ -909,6 +950,17 @@ class MggExploration:
         self.controller_replan_attempts += 1
         self.controller_replan_due = math.inf
         self._request_replan(self.generation, recovery=True)
+
+    def _retrying_inside_no_go(self):
+        """MGG accepted the recovery replan, reports "no path" and is retrying,
+        while the robot stands inside a no-go zone."""
+        return bool(
+            self.awaiting_replan_path
+            and self.status == "waiting"
+            and isinstance(self.reason, str)
+            and NO_PATH_REASON.search(self.reason)
+            and self.terrain_exclusions.robot_inside_zone() is True
+        )
 
     def _clear_controller_replan(self):
         self.controller_replan_generation = -1

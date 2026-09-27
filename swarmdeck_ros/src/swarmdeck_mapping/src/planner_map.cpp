@@ -129,10 +129,14 @@ void validateLimits(const PlannerGridLimits& limits)
       !(std::isfinite(limits.ray_step_fraction) &&
         limits.ray_step_fraction > 0 && limits.ray_step_fraction <= 1) ||
       !(std::isfinite(limits.clearing_height_tolerance_m) &&
-        limits.clearing_height_tolerance_m >= 0))
+        limits.clearing_height_tolerance_m >= 0) ||
+      !(std::isfinite(limits.carve_reuse_horizontal_m) &&
+        limits.carve_reuse_horizontal_m >= 0) ||
+      !(std::isfinite(limits.carve_reuse_vertical_m) &&
+        limits.carve_reuse_vertical_m >= 0))
     throw std::invalid_argument(
         "planner grid limits must be finite and positive (the clearing height "
-        "tolerance may be zero)");
+        "and carve reuse tolerances may be zero)");
 }
 
 void checkTime(const Clock::time_point started, const PlannerGridLimits& limits)
@@ -194,8 +198,11 @@ void writeU32(std::ostream& output, const std::uint32_t value)
 
 void writeU64(std::ostream& output, const std::uint64_t value)
 {
-  for (unsigned int shift = 0; shift < 64; shift += 8)
-    output.put(static_cast<char>((value >> shift) & 0xff));
+  std::array<char, 8> bytes{};
+  for (unsigned int index = 0; index < bytes.size(); ++index)
+    bytes[index] = static_cast<char>((value >> (8 * index)) & 0xff);
+  // One stream operation per coordinate, rather than per byte of every voxel.
+  output.write(bytes.data(), bytes.size());
 }
 
 void writeI64(std::ostream& output, const std::int64_t value)
@@ -280,9 +287,17 @@ struct NativePlannerAccumulator::Impl
     VoxelEvidence visibility;
     double low{std::numeric_limits<double>::infinity()};
   };
+  // The pose a keyframe was ingested at and the local bounds of its
+  // endpoints and sensor origins, for `carvedNear`.
+  struct CarvedKeyframe
+  {
+    Matrix4 pose;
+    PointXYZ low, high;
+  };
   PlannerGridLimits limits;
   std::unordered_map<PlannerVoxel, Evidence, VoxelHash> occupied;
   std::unordered_set<PlannerVoxel, VoxelHash> free;
+  std::unordered_map<std::string, CarvedKeyframe> carved;
   std::size_t samples{}, source_points{}, steps{}, qualified{};
   std::uint64_t newest{};
 
@@ -321,6 +336,19 @@ void NativePlannerAccumulator::endpoints(const SubmapInput& frame)
   const auto started = Clock::now();
   state.newest = std::max(state.newest, frame.observed_at_ns);
   state.source_points = checkedAdd(state.source_points, frame.points_local.size());
+  Impl::CarvedKeyframe carved{frame.T_component_submap, {}, {}};
+  bool bounded = false;
+  for (const auto* locals : {&frame.points_local, &frame.sensor_origins_local})
+    for (const auto& local : *locals)
+    {
+      if (!bounded) carved.low = carved.high = local;
+      bounded = true;
+      carved.low = {std::min(carved.low.x, local.x), std::min(carved.low.y, local.y),
+                    std::min(carved.low.z, local.z)};
+      carved.high = {std::max(carved.high.x, local.x), std::max(carved.high.y, local.y),
+                     std::max(carved.high.z, local.z)};
+    }
+  state.carved[frame.external_id] = carved;
   std::size_t index = 0;
   for (const auto& local : frame.points_local)
   {
@@ -386,12 +414,14 @@ void NativePlannerAccumulator::rays(const SubmapInput& frame, std::size_t work_b
   });
   for (const auto& ray : rays)
   {
-    if (ray.additions > work_budget ||
-        ray.additions > state.limits.max_ray_steps - state.steps) break;
+    if (ray.additions > work_budget) break;
     work_budget -= ray.additions;
     state.steps += ray.additions;
     PlannerVoxel previous{};
     bool have_previous = false, counted = false;
+    // Rays add no endpoints, so a voxel is looked up once on entry and its
+    // iterator stays valid while the ray's steps remain in it.
+    auto found = state.occupied.end();
     for (std::size_t step = 1; step <= ray.additions; ++step)
     {
       const double t = static_cast<double>(step) / (ray.additions + 1);
@@ -402,15 +432,15 @@ void NativePlannerAccumulator::rays(const SubmapInput& frame, std::size_t work_b
       if (!have_previous || !(previous == voxel))
       {
         previous = voxel; have_previous = true; counted = false;
+        found = state.occupied.find(voxel);
+        if (found == state.occupied.end())
+        {
+          state.free.insert(voxel);
+          if (state.occupied.size() + state.free.size() > state.limits.max_voxels)
+            throw std::runtime_error("planner materialized voxel budget exceeded");
+        }
       }
-      const auto found = state.occupied.find(voxel);
-      if (found == state.occupied.end())
-      {
-        state.free.insert(voxel);
-        if (state.occupied.size() + state.free.size() > state.limits.max_voxels)
-          throw std::runtime_error("planner materialized voxel budget exceeded");
-      }
-      else
+      if (found != state.occupied.end())
       {
         auto& evidence = found->second.visibility;
         if (!counted && frame.observed_at_ns > evidence.newest_endpoint_ns &&
@@ -425,6 +455,64 @@ void NativePlannerAccumulator::rays(const SubmapInput& frame, std::size_t work_b
     }
     checkTime(started, state.limits);
   }
+}
+
+bool NativePlannerAccumulator::carvedNear(
+    const std::vector<PoseUpdate>& poses, const Matrix4* robot_pose) const
+{
+  const auto& state = *impl_;
+  std::size_t held = 0;
+  for (const auto& update : poses)
+  {
+    const auto found = state.carved.find(update.external_id);
+    if (found == state.carved.end()) continue;
+    ++held;
+    const auto& carved = found->second;
+    const auto& next = update.T_component_submap;
+    // Both original and corrected origins must be outside the local radius.
+    // Nearby terrain keeps the stricter corner bound for steps and slopes.
+    if (robot_pose &&
+        std::hypot(carved.pose[3] - (*robot_pose)[3], carved.pose[7] - (*robot_pose)[7]) > 20.0 &&
+        std::hypot(next[3] - (*robot_pose)[3], next[7] - (*robot_pose)[7]) > 20.0)
+    {
+      double trace = 0;
+      for (std::size_t row = 0; row < 3; ++row)
+        for (std::size_t col = 0; col < 3; ++col)
+          trace += carved.pose[row * 4 + col] * next[row * 4 + col];
+      const double angle = std::acos(std::clamp((trace - 1.0) / 2.0, -1.0, 1.0));
+      if (std::hypot(next[3] - carved.pose[3], next[7] - carved.pose[7]) >
+              state.limits.carve_reuse_horizontal_m ||
+          std::abs(next[11] - carved.pose[11]) > state.limits.carve_reuse_vertical_m ||
+          angle > std::atan(state.limits.carve_reuse_horizontal_m / std::max(
+              std::hypot(carved.pose[3] - (*robot_pose)[3], carved.pose[7] - (*robot_pose)[7],
+                         carved.pose[11] - (*robot_pose)[11]),
+              std::hypot(next[3] - (*robot_pose)[3], next[7] - (*robot_pose)[7],
+                         next[11] - (*robot_pose)[11]))))
+        return false;
+      continue;
+    }
+    // A point's displacement is affine in its local position, so its largest
+    // horizontal and vertical values over the bounds are at their corners.
+    for (const float x : {carved.low.x, carved.high.x})
+      for (const float y : {carved.low.y, carved.high.y})
+        for (const float z : {carved.low.z, carved.high.z})
+        {
+          const auto before = Impl::point(carved.pose, {x, y, z});
+          const auto after = Impl::point(update.T_component_submap, {x, y, z});
+          if (std::hypot(after.x - before.x, after.y - before.y) >
+                  state.limits.carve_reuse_horizontal_m ||
+              std::abs(after.z - before.z) > state.limits.carve_reuse_vertical_m)
+            return false;
+        }
+  }
+  return held == state.carved.size();
+}
+
+std::size_t plannerKeyframeRayBudget(
+    const PlannerGridLimits& limits, const std::size_t keyframes)
+{
+  if (keyframes == 0) return 0;
+  return std::max(limits.max_ray_steps / keyframes, kPlannerRayStepsPerKeyframe);
 }
 
 std::shared_ptr<const NativePlannerGrid> NativePlannerAccumulator::snapshot(
@@ -808,7 +896,11 @@ PlannerGridArtifact writeNativePlannerGrid(
       grid.free.size() >
           kMaxPlannerProductVoxels -
               std::min(kMaxPlannerProductVoxels, grid.occupied.size()) ||
-      grid.ray_steps > kMaxPlannerProductRaySteps)
+      grid.ray_steps >
+          std::max(
+              kMaxPlannerProductRaySteps,
+              checkedMultiply(
+                  grid.qualified_ray_keyframes, kPlannerRayStepsPerKeyframe)))
     throw std::invalid_argument("planner grid record count exceeds limit");
   if (!std::is_sorted(grid.occupied.begin(), grid.occupied.end()) ||
       !std::is_sorted(grid.free.begin(), grid.free.end()) ||

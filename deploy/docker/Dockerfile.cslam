@@ -156,6 +156,10 @@ COPY deploy/patches/cslam-gnc-known-inliers.patch /tmp/cslam-gnc-known-inliers.p
 # only to a robot it is linked to; unlinked robots optimize their own graph.
 # It adds a request id to RobotIds and PoseGraph, so every peer needs this image.
 COPY deploy/patches/cslam-optimizer-election.patch /tmp/cslam-optimizer-election.patch
+COPY deploy/patches/cslam-closure-quota.patch /tmp/cslam-closure-quota.patch
+COPY deploy/cslam/closure_quota.py /cslam_ws/src/cslam/cslam/closure_quota.py
+COPY deploy/cslam/closure_rejections.py /cslam_ws/src/cslam/cslam/closure_rejections.py
+COPY deploy/patches/cslam-rejection-counters.patch /tmp/cslam-rejection-counters.patch
 RUN cd src && git apply --check /tmp/cslam-solution-version.patch \
     && git apply /tmp/cslam-solution-version.patch \
     && git apply /tmp/cslam-keyframe-readiness.patch \
@@ -173,7 +177,9 @@ RUN cd src && git apply --check /tmp/cslam-solution-version.patch \
     && git apply /tmp/cslam-downsample-buffer.patch \
     && git apply /tmp/cslam-scancontext-distance.patch \
     && git apply /tmp/cslam-gnc-known-inliers.patch \
-    && git apply /tmp/cslam-optimizer-election.patch
+    && git apply /tmp/cslam-optimizer-election.patch \
+    && git apply /tmp/cslam-closure-quota.patch \
+    && git apply /tmp/cslam-rejection-counters.patch
 
 # Native compilation verifies the versioned peer message contract.
 RUN . /opt/ros/jazzy/setup.sh \

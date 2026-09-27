@@ -14,6 +14,9 @@ from uuid import UUID, uuid5
 
 _ROBOT = re.compile(r"[A-Za-z0-9_.-]{1,128}\Z")
 MAP_EPOCH_LOCK_POLL_S = 0.01
+# The robot's keyframe solution, in its peer root: the bridge writes it and
+# MGG reads it (deploy/mgg/robot.launch.py names the same file).
+GRAPH_SOLUTION_FILE = "graph_solution.json"
 
 
 def robot_run_id(mission_id: str, robot_id: str, map_epoch: int) -> str:
@@ -129,11 +132,14 @@ def claim_map_epoch(
             os.replace(link, live_geometry)
             for relative in (
                 "snapshot.json",
-                "graph_solution.json",
+                GRAPH_SOLUTION_FILE,
                 "status.json",
                 "mola/index.json",
                 "mola/source.json",
                 "mola/worker.json",
+                "planning/mola/index.json",
+                "planning/mola/source.json",
+                "planning/mola/worker.json",
             ):
                 (peer_root / relative).unlink(missing_ok=True)
             directory = os.open(peer_root, os.O_RDONLY | os.O_DIRECTORY)

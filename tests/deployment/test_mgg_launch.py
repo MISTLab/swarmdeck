@@ -9,6 +9,8 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
+from adapters import terrain_exclusions
+
 
 @pytest.fixture
 def launch_module(monkeypatch):
@@ -41,6 +43,8 @@ def launch_module(monkeypatch):
         "SWARMDECK_MGG_ROBOT",
         "SWARMDECK_ROBOT_POSES",
         "SWARMDECK_PEER_NAMES",
+        "SWARMDECK_MGG_TOUR",
+        "SWARMDECK_MGG_FLEET",
     ):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("SWARMDECK_MISSION_ID", "6f6afc5c-9a34-4eb4-8243-731629872d25")
@@ -68,7 +72,7 @@ def test_mola_launch_binds_exact_robot_and_mission(launch_module, monkeypatch):
     planner = next(node for node in nodes if getattr(node, "package", "") == "mgg_ros")
     overrides = planner.parameters[-1]
     assert overrides["map.backend"] == "mola_snapshot"
-    assert overrides["map.mola.peer_root"] == f"/custom/maps/{mission}/robot_2"
+    assert overrides["map.mola.peer_root"] == f"/custom/maps/{mission}/robot_2/planning"
     assert overrides["map.resolution"] == 0.20
     assert overrides["PlanningParams.global_frame_id"] == "robot_2/odom"
     assert "indexed_map_query_service" not in overrides
@@ -79,6 +83,27 @@ def test_mola_launch_binds_exact_robot_and_mission(launch_module, monkeypatch):
         node for node in nodes if getattr(node, "package", "") == "mgg_pci"
     )
     assert controller.parameters[-1]["world_frame"] == "robot_2/odom"
+
+
+def test_planner_reads_the_graph_solution_the_bridge_writes(launch_module, monkeypatch):
+    # Runs 9 and 10: the peer root MGG is given is the planning product
+    # directory, <peer>/planning. MGG derived its keyframe file and robot id
+    # from it, <peer>/planning/graph_solution.json of robot "planning", which
+    # the bridge never writes: no robot had a standing start, and every one
+    # was boxed in where it was placed. Both are given explicitly, the file
+    # where the bridge writes it.
+    from autonomy.map_epochs import GRAPH_SOLUTION_FILE
+
+    mission = "6f6afc5c-9a34-4eb4-8243-731629872d25"
+    monkeypatch.setenv("SWARMDECK_MISSION_ID", mission)
+    monkeypatch.setenv("SWARMDECK_MAPS_ROOT", "/custom/maps")
+    overrides = launch_module.map_backend_parameters("robot_2")
+    peer = Path("/custom/maps") / mission / "robot_2"
+    assert overrides["roadmap_rebuild.graph_solution"] == str(
+        peer / GRAPH_SOLUTION_FILE
+    )
+    assert overrides["roadmap_rebuild.robot_id"] == "robot_2"
+    assert Path(overrides["map.mola.peer_root"]).parent == peer
 
 
 def test_planner_and_pci_share_mgg_default_reach(launch_module, monkeypatch):
@@ -504,6 +529,10 @@ def test_sim_terrain_limits_are_per_platform(launch_module, monkeypatch, tmp_pat
     assert [p["PlanningParams.viewpoint_clearance_margin"] for p in planners] == (
         pytest.approx([0.1, 0.1])
     )
+    # Gain rays start at each platform's lidar height over the ground.
+    assert [p["SensorParams.VLP16.mount_height"] for p in planners] == (
+        pytest.approx([0.72, 0.97])
+    )
 
 
 def test_viewpoint_clearance_margin_is_mgg_default(
@@ -561,6 +590,122 @@ def test_hardware_footprint_limits_and_reverse_are_optional(launch_module):
     )
     assert settings["PlanningParams.max_footprint_step"] == pytest.approx(0.12)
     assert settings["PlanningParams.departure_reverse_allowed"] is False
+
+
+def test_hardware_launch_uses_the_same_fast_planning_root(launch_module, monkeypatch):
+    repo = Path(__file__).parents[2]
+    spec = importlib.util.spec_from_file_location(
+        "mgg_hardware_fast_root", repo / "deploy/mgg/hardware.launch.py"
+    )
+    hardware = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hardware)
+    monkeypatch.setenv(
+        "SWARMDECK_ROBOT_CONFIG", str(repo / "adapters/adapter_ros2/config/bunker.yaml")
+    )
+    monkeypatch.setenv("SWARMDECK_ROBOT_ID", "botman_0")
+    monkeypatch.setenv("SWARMDECK_PEER_NAMES", '["botman_0"]')
+    description = hardware.generate_launch_description()
+    planner = next(
+        node for node in description if getattr(node, "package", "") == "mgg_ros"
+    )
+    assert planner.parameters[-1]["map.mola.peer_root"].endswith("/botman_0/planning")
+
+
+def _planner_overrides(launch_module):
+    nodes = launch_module.robot_nodes(
+        "robot_1",
+        "robot_1/odom",
+        "/robot_1/odom",
+        "/tf",
+        "/tf_static",
+        "params.yaml",
+        True,
+    )
+    planner = next(node for node in nodes if getattr(node, "package", "") == "mgg_ros")
+    return planner.parameters[-1]
+
+
+def test_mgg_runs_the_tour_without_the_fleet_auction_by_default(launch_module):
+    overrides = _planner_overrides(launch_module)
+    assert overrides["tour.enabled"] is True
+    assert overrides["fleet.enabled"] is False
+
+
+@pytest.mark.parametrize(
+    ("tour", "fleet", "expected"),
+    [("0", "", (False, False)), ("1", "1", (True, True)), ("off", "on", (False, True))],
+)
+def test_mgg_tour_and_fleet_follow_the_environment(
+    launch_module, monkeypatch, tour, fleet, expected
+):
+    monkeypatch.setenv("SWARMDECK_MGG_TOUR", tour)
+    monkeypatch.setenv("SWARMDECK_MGG_FLEET", fleet)
+    overrides = _planner_overrides(launch_module)
+    assert (overrides["tour.enabled"], overrides["fleet.enabled"]) == expected
+
+
+def test_mgg_rejects_a_malformed_tour_flag(launch_module, monkeypatch):
+    monkeypatch.setenv("SWARMDECK_MGG_TOUR", "maybe")
+    with pytest.raises(ValueError, match="SWARMDECK_MGG_TOUR"):
+        _planner_overrides(launch_module)
+
+
+# The adapter's no-go reach covers every simulated robot MGG keeps out. MGG
+# blocks a no-go zone out to PlanningParams.no_go_radius_m plus half the
+# robot's planning box (NoGoZones reach). The adapter decides whether a robot
+# stands inside a zone (TerrainExclusions.robot_inside_zone, which keeps a
+# "no path" recovery waiting for the planner) from its own copy,
+# no_go_reach_m. That copy must cover the radius plus the largest planning
+# footprint's half-diagonal.
+#
+# MGG's simulation parameters (mgg_argos/config/bistro.yaml at the pinned MGG
+# revision): RobotParams.size_extension, added to RobotParams.size (length,
+# width) for the planning box (RobotParams::getPlanningSize, kExtendedBound).
+MGG_SIM_SIZE_EXTENSION_M = 0.05
+SPAWN_FLEET = (
+    Path(__file__).parents[2]
+    / "swarmdeck_ros/src/swarmdeck_sim/scenario/spawn_fleet.py"
+)
+
+
+def robot_profiles():
+    """The simulated platforms, as the spawner and fleet.launch.py see them."""
+    spec = importlib.util.spec_from_file_location("spawn_fleet_under_test", SPAWN_FLEET)
+    module = importlib.util.module_from_spec(spec)
+    # Its dataclasses look their module up while being defined.
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module.ROBOT_PROFILES
+
+
+def test_adapter_reach_covers_mgg_radius_and_the_largest_footprint(launch_module):
+    radius = _planner_overrides(launch_module)["PlanningParams.no_go_radius_m"]
+    half_diagonal = max(
+        0.5
+        * math.hypot(
+            spec.length + MGG_SIM_SIZE_EXTENSION_M,
+            spec.width + MGG_SIM_SIZE_EXTENSION_M,
+        )
+        for spec in robot_profiles().values()
+    )
+    assert terrain_exclusions.DEFAULT_NO_GO_REACH_M >= radius + half_diagonal
+
+
+def test_sim_cell_rise_is_enabled_below_platform_step_capability(
+    launch_module, monkeypatch, tmp_path
+):
+    fleet_module = load_fleet_launch(monkeypatch, tmp_path, "mgg_cell_rise")
+    assert fleet_module.MAX_FOOTPRINT_CELL_RISE_M == {
+        "scout_mini": 0.075, "bunker": 0.12, "spot": 0.25,
+    }
+    planners = [
+        node.parameters[-1]
+        for node in fleet_module.generate_launch_description()
+        if getattr(node, "package", "") == "mgg_ros"
+    ]
+    assert [p["PlanningParams.max_footprint_cell_rise"] for p in planners] == (
+        pytest.approx([0.12, 0.25])
+    )
 
 
 def test_sim_drone_plans_in_aerial_mode_with_its_own_lidar(

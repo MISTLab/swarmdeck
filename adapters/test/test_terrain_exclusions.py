@@ -1,0 +1,270 @@
+"""Fleet no-go centres are transformed, latched, and expire without a new trip."""
+
+import json
+import math
+import sys
+from types import SimpleNamespace as NS
+
+import numpy as np
+import pytest
+
+from adapters.terrain_exclusions import TerrainExclusions
+
+
+@pytest.fixture
+def fleet(monkeypatch):
+    monkeypatch.setitem(sys.modules, "std_msgs.msg", NS(String=lambda **kw: NS(**kw)))
+    monkeypatch.setitem(
+        sys.modules,
+        "geometry_msgs.msg",
+        NS(
+            Pose=lambda: NS(position=NS(x=0.0, y=0.0, z=0.0), orientation=NS(w=1.0)),
+            PoseArray=lambda: NS(header=NS(frame_id=""), poses=[]),
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "rclpy.qos",
+        NS(QoSProfile=lambda **kw: NS(**kw), DurabilityPolicy=NS(TRANSIENT_LOCAL=7)),
+    )
+    monkeypatch.setenv("SWARMDECK_PLANNING_FRAME_TEMPLATE", "{robot}/odom")
+    now = [1000.0]
+    robots = []
+    for i in range(2):
+        sent, warnings = [], []
+        node = NS(
+            create_publisher=lambda ty, topic, qos, sent=sent: NS(
+                publish=lambda msg: sent.append((topic, msg, qos))
+            ),
+            create_subscription=lambda *args: None,
+            get_logger=lambda warnings=warnings: NS(warning=warnings.append),
+        )
+        authority = {
+            "mission_id": "mission",
+            "participants": ["r0", "r1"],
+            "component_id": "component:shared",
+            "navigation_frame": f"r{i}/odom",
+            "T_component_navigation": np.eye(4).tolist(),
+        }
+        authority["T_component_navigation"][0][3] = i * 10
+        bridge = NS(
+            id=f"r{i}",
+            node=node,
+            navigation_frame=f"r{i}/odom",
+            _route_progress_pose=lambda frame: {"x": 1.0, "y": 2.0, "z": -4.0},
+        )
+        monkeypatch.setattr(
+            "adapters.terrain_exclusions.get_mapping_authority",
+            lambda bridge, authority=authority: NS(current=lambda: authority),
+        )
+        zones = TerrainExclusions(bridge, {})
+        zones.clock = zones.wall_clock = lambda: now[0]
+        robots.append((zones, sent, warnings, authority))
+    return now, robots
+
+
+def test_trip_reaches_both_robots_in_their_own_frames_and_retains_height(fleet):
+    now, (a, b) = fleet
+    a[0].record_trip()
+    wire = next(
+        msg for topic, msg, qos in a[1] if topic == "/swarmdeck/terrain_exclusions"
+    )
+    b[0].receive(wire)
+    for robot, x in ((a, 1.0), (b, -9.0)):
+        topic, msg, qos = robot[1][-1]
+        assert topic.endswith("/mgg/no_go_zones")
+        assert msg.header.frame_id == robot[0].frame
+        assert qos.depth == 1 and qos.durability == 7
+        assert [(p.position.x, p.position.y, p.position.z) for p in msg.poses] == [
+            (x, 2.0, -4.0)
+        ]
+    now[0] += 600
+    a[0].tick()
+    b[0].tick()
+    assert a[1][-1][1].poses == b[1][-1][1].poses == []
+
+
+def test_incompatible_frame_skips_and_logs_then_recovers_with_authority(fleet):
+    _, (a, b) = fleet
+    a[0].record_trip()
+    wire = next(
+        msg for topic, msg, _ in a[1] if topic == "/swarmdeck/terrain_exclusions"
+    )
+    b[3]["component_id"] = "component:other"
+    b[0].receive(wire)
+    assert not b[1][-1][1].poses
+    assert b[2]
+    b[3]["component_id"] = "component:shared"
+    b[0].tick()
+    assert len(b[1][-1][1].poses) == 1
+
+
+def test_wrong_mission_and_nonfinite_centres_cannot_create_discs(fleet):
+    _, (a, b) = fleet
+    a[0].record_trip()
+    wire = next(
+        msg for topic, msg, _ in a[1] if topic == "/swarmdeck/terrain_exclusions"
+    )
+    payload = json.loads(wire.data)
+    payload["mission_id"] = "wrong"
+    b[0].receive(NS(data=json.dumps(payload)))
+    assert not b[0].sources
+    payload["mission_id"] = "mission"
+    payload["zones"][0]["center"][0] = float("nan")
+    b[0].receive(NS(data=json.dumps(payload)))
+    assert not b[0].sources
+
+
+def test_surveyed_deployment_transforms_share_across_unmerged_components(fleet):
+    now, (a, b) = fleet
+    for robot, shift in ((a, 10.0), (b, 30.0)):
+        robot[0].deployment_from_map = np.eye(4)
+        robot[0].deployment_from_map[0, 3] = shift
+    b[3]["component_id"] = "component:unmerged"
+    a[0].record_trip()
+    wire = next(
+        msg for topic, msg, _ in a[1] if topic == "/swarmdeck/terrain_exclusions"
+    )
+    b[0].receive(wire)
+    assert b[1][-1][1].poses[0].position.x == pytest.approx(-19)
+    now[0] += 599
+    b[0].receive(wire)  # replaying a retained report must not restart its TTL
+    now[0] += 1
+    b[0].tick()
+    assert b[1][-1][1].poses == []
+
+
+def test_trip_without_height_is_refused_and_logged(fleet):
+    _, (a, _) = fleet
+    a[0].bridge._route_progress_pose = lambda frame: {"x": 1.0, "y": 2.0}
+    a[0].record_trip()
+    assert not a[0].local and not a[1]
+    assert any("altitude" in warning for warning in a[2])
+
+
+def test_fleet_report_before_authority_is_projected_when_authority_arrives(fleet):
+    _, (a, b) = fleet
+    a[0].record_trip()
+    wire = next(
+        msg for topic, msg, _ in a[1] if topic == "/swarmdeck/terrain_exclusions"
+    )
+    b[0].authority.current = lambda: None
+    b[0].receive(wire)
+    assert b[0].sources
+    b[0].authority.current = lambda: b[3]
+    b[0].tick()
+    assert b[1][-1][1].poses[0].position.x == -9.0
+
+
+def test_authority_gap_holds_projection_but_never_past_receipt_ttl(fleet):
+    now, (a, b) = fleet
+    a[0].record_trip()
+    wire = next(
+        msg for topic, msg, _ in a[1] if topic == "/swarmdeck/terrain_exclusions"
+    )
+    b[0].receive(wire)
+    before = b[1][-1][1]
+    b[0].authority.current = lambda: None
+    now[0] += 10
+    b[0].tick()
+    assert b[1][-1][1] is before
+    now[0] += 590
+    b[0].tick()
+    assert b[1][-1][1].poses == []
+
+
+def _poses(robot):
+    return [(p.position.x, p.position.y) for p in robot[1][-1][1].poses]
+
+
+def test_zone_centre_is_ahead_of_the_base_along_its_heading(fleet):
+    _, (a, b) = fleet
+    a[0].trip_zone_ahead_m = 0.5
+    a[0].bridge._route_progress_pose = lambda frame: {
+        "x": 1.0,
+        "y": 2.0,
+        "z": -4.0,
+        "yaw": math.pi / 2,
+    }
+    assert a[0].record_trip() is True
+    ((x, y),) = _poses(a)
+    assert (x, y) == pytest.approx((1.0, 2.5))
+    wire = next(
+        msg for topic, msg, _ in a[1] if topic == "/swarmdeck/terrain_exclusions"
+    )
+    b[0].receive(wire)
+    ((x, y),) = _poses(b)
+    assert (x, y) == pytest.approx((-9.0, 2.5))
+
+
+def test_trip_zone_ahead_and_no_go_reach_come_from_the_config(fleet, monkeypatch):
+    _, (a, _) = fleet
+    bridge = a[0].bridge
+    monkeypatch.setattr(
+        "adapters.terrain_exclusions.get_mapping_authority",
+        lambda bridge: NS(current=lambda: a[3]),
+    )
+    assert TerrainExclusions(bridge, {}).trip_zone_ahead_m == 0.5
+    assert (
+        TerrainExclusions(bridge, {"trip_zone_ahead_m": 0.55}).trip_zone_ahead_m == 0.55
+    )
+    assert TerrainExclusions(bridge, {"no_go_reach_m": 1.8}).no_go_reach_m == 1.8
+    assert TerrainExclusions(bridge, {"no_go_reach_m": 0}).no_go_reach_m == 2.2
+    for invalid in (-1, float("nan"), "far", 50):
+        assert (
+            TerrainExclusions(bridge, {"trip_zone_ahead_m": invalid}).trip_zone_ahead_m
+            == 0.5
+        )
+
+
+def test_trip_within_a_metre_of_an_active_zone_adds_none(fleet):
+    now, (a, b) = fleet
+    pose = {"x": 1.0, "y": 2.0, "z": -4.0, "yaw": 0.0}
+    a[0].trip_zone_ahead_m = 0.0
+    a[0].bridge._route_progress_pose = lambda frame: dict(pose)
+    assert a[0].record_trip() is True
+    sent = len(a[1])
+    # Still tilted in place, and 0.9 m on: the same zone.
+    assert a[0].record_trip() is False
+    pose["x"] = 1.9
+    assert a[0].record_trip() is False
+    assert len(a[0].local) == 1 and len(a[1]) == sent
+    # 1.2 m away is another place.
+    pose["x"] = 2.2
+    assert a[0].record_trip() is True
+    assert len(a[0].local) == 2
+    # A peer's active zone counts too, in the shared frame: b's odom origin is
+    # at component x = 10, so b at x = -8.9 stands 0.1 m from a's first zone.
+    for topic, msg, _ in a[1]:
+        if topic == "/swarmdeck/terrain_exclusions":
+            wire = msg
+    b[0].receive(wire)
+    b[0].trip_zone_ahead_m = 0.0
+    b[0].bridge._route_progress_pose = lambda frame: {"x": -8.9, "y": 2.0, "z": -4.0}
+    assert b[0].record_trip() is False
+    assert not b[0].local
+    # Once the zone has expired, the same place is recorded again.
+    now[0] += 600
+    a[0].tick()
+    b[0].tick()
+    assert b[0].record_trip() is True
+
+
+def test_robot_inside_zone_uses_the_published_centres_and_reach(fleet):
+    _, (a, _) = fleet
+    zones = a[0]
+    zones.trip_zone_ahead_m = 0.0
+    assert zones.no_go_reach_m == 2.2
+    assert zones.robot_inside_zone() is False  # no zone yet
+    zones.record_trip()  # at (1, 2)
+    pose = {"x": 1.0, "y": 2.0, "z": 30.0}  # MGG's discs have no height
+    zones.bridge._route_progress_pose = lambda frame: dict(pose)
+    assert zones.robot_inside_zone() is True
+    pose["x"] = 3.15
+    assert zones.robot_inside_zone() is True
+    pose["x"] = 3.3
+    assert zones.robot_inside_zone() is False
+    zones.no_go_reach_m = 2.5
+    assert zones.robot_inside_zone() is True
+    zones.bridge._route_progress_pose = lambda frame: None
+    assert zones.robot_inside_zone() is False

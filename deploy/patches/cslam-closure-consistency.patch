@@ -1,7 +1,7 @@
 diff --git a/cslam/cslam/lidar_handler_node.py b/cslam/cslam/lidar_handler_node.py
 --- a/cslam/cslam/lidar_handler_node.py
 +++ b/cslam/cslam/lidar_handler_node.py
-@@ -14,2 +14,105 @@ from diagnostic_msgs.msg import KeyValue
+@@ -14,2 +14,125 @@ from diagnostic_msgs.msg import KeyValue
  
 +def _quaternion_rotation(q):
 +    norm = float(np.sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w))
@@ -54,7 +54,7 @@ diff --git a/cslam/cslam/lidar_handler_node.py b/cslam/cslam/lidar_handler_node.
 +                                 translation_sigma_per_m=0.10,
 +                                 rotation_floor_rad=0.05,
 +                                 rotation_sigma_per_m=0.005,
-+                                 max_rotation_error_rad=0.5):
++                                 max_rotation_error_rad=0.5, diagnostics=None):
 +    """Reject scan matches that contradict local odometry too strongly.
 +
 +    ``transform`` is the BetweenFactor measurement, namely pose 0 to pose 1.
@@ -67,6 +67,8 @@ diff --git a/cslam/cslam/lidar_handler_node.py b/cslam/cslam/lidar_handler_node.
 +    odom1_matrix = _pose_matrix(odom1)
 +    registration = _transform_matrix(transform)
 +    if odom0_matrix is None or odom1_matrix is None or registration is None:
++        if diagnostics is not None:
++            diagnostics.update(failed=["invalid_pose"])
 +        return False
 +    odom_relative = np.linalg.inv(odom0_matrix) @ odom1_matrix
 +    translation_error = float(np.linalg.norm(
@@ -80,6 +82,9 @@ diff --git a/cslam/cslam/lidar_handler_node.py b/cslam/cslam/lidar_handler_node.
 +                            float(translation_sigma_per_m) * path)
 +    rotation_sigma = max(float(rotation_floor_rad),
 +                         float(rotation_sigma_per_m) * path)
++
++    path_translation_sigma = translation_sigma
++    path_rotation_sigma = rotation_sigma
 +
 +    # Use supplied covariance when the sensor provides it, while retaining a
 +    # path-length process-noise floor for captures that omit covariance.
@@ -101,9 +106,24 @@ diff --git a/cslam/cslam/lidar_handler_node.py b/cslam/cslam/lidar_handler_node.
 +        except (TypeError, ValueError):
 +            continue
 +
-+    return (translation_error <= float(max_sigma) * translation_sigma and
-+            rotation_error <= min(float(max_rotation_error_rad),
-+                                  float(max_sigma) * rotation_sigma))
++    translation_bound = float(max_sigma) * translation_sigma
++    rotation_bound = min(float(max_rotation_error_rad), float(max_sigma) * rotation_sigma)
++    failed = []
++    if not translation_error <= translation_bound:
++        failed.append("translation")
++    if not rotation_error <= rotation_bound:
++        failed.append("rotation")
++    if diagnostics is not None:
++        diagnostics.update(
++            failed=failed, translation_error_m=translation_error,
++            translation_bound_m=translation_bound,
++            vertical_error_m=abs(float(registration[2, 3] - odom_relative[2, 3])),
++            rotation_error_rad=rotation_error, rotation_bound_rad=rotation_bound,
++            path_m=path, path_translation_sigma_m=path_translation_sigma,
++            path_rotation_sigma_rad=path_rotation_sigma,
++            covariance_or_path_translation_sigma_m=translation_sigma,
++            covariance_or_path_rotation_sigma_rad=rotation_sigma)
++    return not failed
 +
 +
  class LidarHandler: 
@@ -115,13 +135,14 @@ diff --git a/cslam/cslam/lidar_handler_node.py b/cslam/cslam/lidar_handler_node.
 +        self.local_odom_path_length = {}
  
          if self.params["evaluation.enable_logs"]:
-@@ -146,3 +221,20 @@ class LidarHandler: 
+@@ -146,3 +221,23 @@ class LidarHandler: 
          pc1 = self.local_descriptors_map[msg.keyframe1_id]
          transform, success = icp_utils.compute_transform(pc0, pc1, self.params["frontend.voxel_size"], self.params["frontend.registration_min_inliers"], self.params["frontend.registration_min_overlap"])
 +        odom0 = self.local_odom_map.get(msg.keyframe0_id)
 +        odom1 = self.local_odom_map.get(msg.keyframe1_id)
 +        path0 = self.local_odom_path_length.get(msg.keyframe0_id, 0.0)
 +        path1 = self.local_odom_path_length.get(msg.keyframe1_id, 0.0)
++        diagnostics = {}
 +        if success and (odom0 is None or odom1 is None or
 +                        not registration_odom_consistent(
 +                            odom0, odom1, transform, abs(path1 - path0),
@@ -130,10 +151,12 @@ diff --git a/cslam/cslam/lidar_handler_node.py b/cslam/cslam/lidar_handler_node.
 +                            self.params["frontend.registration_odom_translation_sigma_per_m"],
 +                            self.params["frontend.registration_odom_rotation_floor_rad"],
 +                            self.params["frontend.registration_odom_rotation_sigma_per_m"],
-+                            self.params["frontend.registration_odom_max_rotation_error_rad"])):
-+            self.node.get_logger().warn(
-+                "Rejecting intra-robot loop closure: registration contradicts "
-+                "odometry beyond its uncertainty envelope")
++                            self.params["frontend.registration_odom_max_rotation_error_rad"], diagnostics)):
++            self.node.get_logger().info(
++                "Rejecting intra-robot loop closure %s -> %s: %s" % (
++                    msg.keyframe0_id, msg.keyframe1_id,
++                    diagnostics or {"failed": ["missing_odometry"]}),
++                throttle_duration_sec=5.0)
 +            success = False
          out_msg = self.epochs.stamp(IntraRobotLoopClosure())
 @@ -219,3 +310,9 @@ class LidarHandler: 

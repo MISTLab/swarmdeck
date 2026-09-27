@@ -4,8 +4,11 @@
 #include <swarmdeck_mapping/planner_map.hpp>
 #include <swarmdeck_mapping/snapshot_io.hpp>
 
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <filesystem>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -83,6 +86,10 @@ struct ApplyRequest
   std::filesystem::path planner_output_path;
   // Restore the last published metric resolution after a runtime restart.
   double metric_resolution_m{kMinMetricResolution};
+  // Only this robot's latest keyframe may define the local carve-reuse radius.
+  std::string local_robot_id;
+  // Metadata-only provider; the only materialized product is planner_output_path.
+  bool planner_only{};
 };
 
 struct ApplyReport
@@ -98,6 +105,7 @@ struct ApplyReport
   std::string output_sha256;
   std::size_t planner_output_size_bytes{};
   std::string planner_output_sha256;
+  bool planner_rebuild_pending{};
 };
 
 /**
@@ -126,12 +134,24 @@ class PersistentMolaRuntime
   [[nodiscard]] PlannerGridLimits plannerGridLimits() const noexcept;
 
  private:
+  friend struct PersistentMolaRuntimeTestAccess;
+  struct PlannerRebuild
+  {
+    std::vector<ParsedSubmap> source;
+    std::shared_future<std::shared_ptr<NativePlannerAccumulator>> result;
+    std::size_t reserved_units{};
+    std::shared_ptr<std::atomic_bool> cancelled{std::make_shared<std::atomic_bool>(false)};
+  };
   struct Context
   {
     std::shared_ptr<MolaSubmapBridge> provider;
     std::shared_ptr<NativePlannerAccumulator> planner;
     std::size_t point_count{};
     std::size_t resident_units{};
+    std::shared_ptr<PlannerRebuild> rebuild;
+    bool planner_only{};
+    bool force_planner_rebuild{};
+    std::chrono::steady_clock::time_point planner_rebuild_retry_after{};
   };
   RuntimeLimits limits_;
   // Applies hold this through publication to preserve update order. Release
@@ -143,6 +163,10 @@ class PersistentMolaRuntime
   mutable std::mutex mutex_;
   std::unordered_map<std::string, Context> contexts_;
   std::size_t resident_points_{};
+  // Own every running future, including abandoned builds. Reservations belong
+  // to this list, not contexts, until the worker has exited or is installed.
+  std::vector<std::shared_ptr<PlannerRebuild>> planner_rebuilds_;
+  void reapPlannerRebuilds();
 };
 
 std::string applyModeName(ApplyMode mode);

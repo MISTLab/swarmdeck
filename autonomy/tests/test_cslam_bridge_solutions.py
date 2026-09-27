@@ -1799,6 +1799,7 @@ def test_worker_budget_error_reaches_robot_state_on_cached_authority(
     from adapters.navigation_display import live_state
     from swarmdeck_server.fleet.registry import Registry
 
+    monkeypatch.setenv("SWARMDECK_MOLA_PLANNER_MAPS", "false")
     peer = tmp_path / MISSION / "robot_0"
     write_snapshot(peer, "a" * 64, [manifest("component:a", 1)])
     (tmp_path / "over-budget").touch()
@@ -1889,3 +1890,52 @@ def test_peer_slam_rejects_invalid_product_error(error):
     )
     with pytest.raises(ValueError, match="product error"):
         peer_status(status, "robot_0", mission)
+
+
+def test_planning_product_and_authority_cadences_fit_freshness_budget(bridge_module):
+    assert bridge_module.PRODUCT_SNAPSHOT_PERIOD_S == 0.25
+    assert bridge_module.AUTHORITY_HEARTBEAT_PERIOD_S == 0.25
+
+
+@pytest.mark.parametrize("enabled,relative", [("true", "planning"), ("false", ".")])
+def test_planning_product_root_configuration(
+    bridge_module, monkeypatch, tmp_path, enabled, relative
+):
+    monkeypatch.delenv("SWARMDECK_PLANNING_PRODUCT_ROOT", raising=False)
+    monkeypatch.setenv("SWARMDECK_MOLA_PLANNER_MAPS", enabled)
+    assert bridge_module.planning_product_root(tmp_path) == tmp_path / relative
+    monkeypatch.setenv("SWARMDECK_PLANNING_PRODUCT_ROOT", "custom")
+    assert bridge_module.planning_product_root(tmp_path) == tmp_path / "custom"
+
+
+def test_rejection_counter_snapshots_are_local_epoch_fenced_and_optional(bridge_module):
+    core = NS(mission_id="mission", map_epoch=2, robot_index=1)
+    bridge = NS(core=core, closure_rejection_counts=None)
+    status = lambda: bridge_module.closure_rejection_status(
+        core, bridge.closure_rejection_counts
+    )
+    assert status() is None
+    payload = dict(
+        mission_id="mission",
+        map_epoch=2,
+        robot_id=1,
+        counters={"registration": 105, "translation": 7, "rotation": 2},
+    )
+    receive = lambda value: bridge_module.Bridge.closure_rejections(
+        bridge, NS(data=json.dumps(value))
+    )
+    receive(payload)
+    assert status() == payload["counters"]
+    for changes in (
+        {"mission_id": "other"},
+        {"map_epoch": 1},
+        {"robot_id": 2},
+        {"counters": {"translation": -1}},
+        {"counters": {"rotation": True}},
+    ):
+        receive({**payload, **changes})
+        assert status() == payload["counters"]
+    core.map_epoch = 3
+    assert status() is None
+    receive({**payload, "map_epoch": 3, "counters": {"registration": 0}})
+    assert status() == {"registration": 0}

@@ -409,6 +409,90 @@ def test_tick_reads_placements_then_builds_off_loop(setup, caplog):
     assert "2 robots" in line and "cells" in line and "ms" in line
 
 
+def test_observation_lag_is_timed_against_each_robot_clock(setup, caplog):
+    # Run 9, Q5: robot_3 was reported outside the 2D map, but the lag could
+    # not be timed. Each tick reports and logs, per robot, its newest
+    # replicated observation against the clock the robot reports.
+    session, refresher, registry = (
+        setup["session"],
+        setup["refresher"],
+        setup["registry"],
+    )
+    # The peers' submaps were observed at 100 ns; robot_0 reports its clock
+    # 12 s later, robot_1 2 s later.
+    for robot_id, clock in (
+        ("robot_0", 100 + 12 * 10**9),
+        ("robot_1", 100 + 2 * 10**9),
+    ):
+        registry.update_state(
+            dict(
+                robot_id=robot_id,
+                pose=dict(x=1, y=1),
+                clock_ns=clock,
+                live_mapping=live_payload(
+                    robot_id, setup["components"][robot_id], session, IDENTITY_SE3
+                ),
+            )
+        )
+    clocks = deployment_raster.robot_clocks()
+    assert clocks["robot_0"][0] == 100 + 12 * 10**9
+    assert 0.0 <= clocks["robot_0"][1] < 5.0
+    with caplog.at_level(logging.INFO, logger=deployment_raster.__name__):
+        report = refresher.refresh(session, placements(session), None, clocks)
+    assert report["status"] == "built"
+    assert report["tick_ms"] >= 0.0
+    lag = report["observation_lag"]
+    assert set(lag) == {"robot_0", "robot_1"}
+    assert lag["robot_0"]["newest_observed_ns"] == 100
+    assert lag["robot_0"]["observed_lag_s"] == pytest.approx(12.0)
+    assert lag["robot_1"]["observed_lag_s"] == pytest.approx(2.0)
+    assert lag["robot_1"]["stale_slots"] == 0
+    (record,) = [r for r in caplog.records if "observation lag" in r.message]
+    assert record.levelno == logging.INFO
+    assert "robot_0 observed 0.0, 12.0 s behind its clock" in record.message
+    assert "tick" in record.message and "0 stale" in record.message
+
+    def lag_lines():
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger=deployment_raster.__name__):
+            refresher.refresh(session, placements(session), None, clocks)
+        return [r.message for r in caplog.records if "observation lag" in r.message]
+
+    # Within LAG_LOG_PERIOD_S nothing new is logged, however far a parked
+    # robot's clock runs ahead of its last keyframe...
+    assert lag_lines() == []
+    # ...but a robot whose submaps turn stale is logged at once, and again
+    # once they are corrected.
+    refresher._correct = lambda state, now: None
+    slots = refresher.streams[report["scope"]].slots.values()
+    slot = next(s for s in slots if s.value["submap_id"].startswith("robot_1/"))
+    slot.stale_since = 1.0
+    (line,) = lag_lines()
+    assert "robot_1 observed 0.0, 2.0 s behind its clock (" in line
+    assert line.endswith("1 stale")
+    assert lag_lines() == []
+    slot.stale_since = None
+    (line,) = lag_lines()
+    assert "1 stale" not in line
+    refresher._lag_logged_at = -math.inf
+    assert len(lag_lines()) == 1  # the period elapsed
+
+    # A robot without a reported clock is listed with an unknown lag.
+    report = refresher.refresh(session, placements(session))
+    assert report["observation_lag"]["robot_0"]["observed_lag_s"] is None
+
+
+def test_registry_keeps_only_a_valid_reported_clock(setup):
+    registry = setup["registry"]
+    robot = registry.robots["robot_0"]
+    assert robot.clock_ns is None
+    registry.update_state(dict(robot_id="robot_0", clock_ns=5))
+    assert robot.clock_ns == 5
+    for invalid in (-1, 2**63, 5.5, "7", True):
+        registry.update_state(dict(robot_id="robot_0", clock_ns=invalid))
+        assert robot.clock_ns == 5
+
+
 def test_routes_list_and_serve_the_deployment_scope(setup):
     from swarmdeck_server.api.app import app
 
