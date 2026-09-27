@@ -2544,3 +2544,59 @@ def test_safety_actions_do_not_wait_for_mgg(
     assert bridge.mgg.region.state == (False, None, None)
     assert bridge.mgg.target.state is None
     assert bridge.mgg.leave.state is True and not bridge.in_fleet
+
+
+# ------------------------------------------------ Task 19 fix round 1: M1
+
+
+@pytest.mark.parametrize(
+    "goal",
+    [
+        None,
+        {},
+        {"x": 1.0},
+        {"y": 1.0, "z": 1.3},
+        {"x": float("nan"), "y": 0.0},
+        {"x": "far", "y": 0.0},
+        {"x": True, "y": 0.0},
+        {"x": 1.0, "y": 2.0, "z": float("inf")},
+        {"component_goal": {"x": 1.0}},
+    ],
+)
+def test_explore_here_needs_a_whole_centre_through_the_real_resolver(
+    drone_module, sim_module, monkeypatch, goal
+):
+    """Review M1: the objective planner's resolver fills a missing y with 0
+    and a missing z with the current altitude, so the centre's x and y are
+    checked before it resolves the point."""
+    from adapters.test.test_objective_planning import response_for, rig
+
+    _rig_bridge, planner, _client = rig(monkeypatch, response_for)
+    bridge = with_mgg(make_bridge(drone_module, sim_module))
+    bridge.objective_planner = planner
+    reason = bridge.flight_command("explore_region", goal=goal)
+    assert reason is not None and "centre" in reason
+    assert bridge.supervisor.operator_task is None
+    bridge._call_region.assert_not_called()
+    bridge._call_leave_fleet.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "goal, center",
+    [
+        # A 2-D click keeps the drone's current altitude (0 in the rig).
+        ({"x": 10.0, "y": 0.0}, (10.0, 0.0, 0.0)),
+        ({"x": 10, "y": -2, "z": 1.3}, (10.0, -2.0, 1.3)),
+        ({"component_goal": {"x": 4.0, "y": 5.0, "z": 1.0}}, (4.0, 5.0, 1.0)),
+    ],
+)
+def test_explore_here_resolves_a_whole_centre_through_the_real_resolver(
+    drone_module, sim_module, monkeypatch, goal, center
+):
+    from adapters.test.test_objective_planning import response_for, rig
+
+    _rig_bridge, planner, _client = rig(monkeypatch, response_for)
+    bridge = with_mgg(make_bridge(drone_module, sim_module))
+    bridge.objective_planner = planner
+    assert bridge.flight_command("explore_region", goal=goal) is None
+    assert bridge.mgg.target.state == center

@@ -175,6 +175,30 @@ class RegionTask:
     epoch_ns: int | None = None
 
 
+def centre_problem(goal) -> str | None:
+    """What is wrong with an "Explore here" point before it is resolved, or
+    None. The point (a navigate goal, or its `component_goal`) needs a
+    finite x and y; z may be left out (a 2-D click keeps the drone's
+    altitude) but not given as anything but a finite number. The resolver
+    would fill a missing y with 0."""
+    if not isinstance(goal, dict):
+        return "no point was given"
+    point = goal.get("component_goal", goal)
+    if not isinstance(point, dict):
+        return "no point was given"
+    for key in ("x", "y", "z"):
+        if key not in point:
+            if key == "z":
+                continue
+            return f"the point has no {key}"
+        value = point[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return f"the point's {key} is not a number"
+        if not math.isfinite(value):
+            return f"the point's {key} is not finite"
+    return None
+
+
 def region_box(center, half_extent_m, below_m, above_m):
     """The "Explore here" box around the clicked point: +/- half_extent_m
     horizontally, below_m down and above_m up (the drone config's defaults,
@@ -744,6 +768,9 @@ class DroneBridge(RobotBridge):
         exploration = getattr(self, "exploration", None)
         if planner is None or exploration is None:
             return "exploration is not configured for this drone", []
+        missing = centre_problem(goal)
+        if missing is not None:
+            return f"explore region centre: {missing}", []
         try:
             resolved = planner._goal_in_frame(goal, planner._authority() or {})
             center = tuple(float(resolved[k]) for k in ("x", "y", "z"))
