@@ -1786,3 +1786,13 @@ def test_occupied_start_preserves_callback_history_unless_there_is_contact(
     else:
         assert bridge.nav_status == "active"
         assert not any(a.code == "retreat_failed" for a in bridge.supervisor.alerts())
+
+
+def test_invalid_band_does_not_hide_the_supervisors_route_refusal(
+    drone_module, sim_module
+):
+    bridge = make_bridge(drone_module, sim_module, state=LANDED)
+    object.__setattr__(bridge.flight_config, "height_band_m", (1.0, 1.4))
+    assert bridge.follow_path(plan()) is False
+    assert bridge._nav_failure_reason == LANDED_REASON
+    bridge._send_ego_goal.assert_not_called()

@@ -639,7 +639,7 @@ class DroneBridge(RobotBridge):
             # band on the way); operator goals and the way home fly where
             # they were asked to.
             low, high = self.flight_config.height_band_m
-            if high - low < MIN_SCOUT_BAND_WIDTH_M - 1e-9:
+            if refusal is None and high - low < MIN_SCOUT_BAND_WIDTH_M - 1e-9:
                 refusal = "insufficient band margin for scouting"
             else:
                 clamp = self._band_clamp
