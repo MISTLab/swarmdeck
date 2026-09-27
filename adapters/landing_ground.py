@@ -64,6 +64,21 @@ class GroundPatchMap:
     def top(self, x: float, y: float) -> float | None:
         return self._tops.get(self._cell(x, y))
 
+    def nearest_top(self, x: float, y: float, radius: float) -> float | None:
+        """The top of the observed cell nearest (x, y) within `radius`."""
+        span = int(math.ceil(radius / self.cell_m)) + 1
+        cx, cy = self._cell(x, y)
+        best = None
+        for i in range(cx - span, cx + span + 1):
+            for j in range(cy - span, cy + span + 1):
+                top = self._tops.get((i, j))
+                if top is None:
+                    continue
+                d = math.hypot((i + 0.5) * self.cell_m - x, (j + 0.5) * self.cell_m - y)
+                if d <= radius and (best is None or d < best[0]):
+                    best = (d, top)
+        return None if best is None else best[1]
+
     def disk(self, x: float, y: float, radius: float) -> list[float | None]:
         span = int(math.ceil(radius / self.cell_m)) + 1
         cx, cy = self._cell(x, y)

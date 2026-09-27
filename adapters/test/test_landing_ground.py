@@ -93,3 +93,15 @@ def test_a_higher_return_raises_the_remembered_top():
     ground.add_points(np.array([(0.1, 0.1, 0.0)]), sensor=(0.0, 0.0, 1.5))
     ground.add_points(np.array([(0.1, 0.1, 0.2)]), sensor=(0.0, 0.0, 1.5))
     assert ground.top(0.1, 0.1) == pytest.approx(0.2)
+
+
+def test_the_nearest_observed_top_is_found_within_a_radius():
+    import numpy as np
+
+    from adapters.landing_ground import GroundPatchMap
+
+    ground = GroundPatchMap()
+    ground.add_points(np.array([[1.05, 0.05, -4.0], [3.05, 0.05, -2.0]]), (0, 0, 1.0))
+    assert ground.nearest_top(0.0, 0.0, 2.0) == -4.0
+    assert ground.nearest_top(2.5, 0.0, 2.0) == -2.0
+    assert ground.nearest_top(10.0, 0.0, 2.0) is None

@@ -60,6 +60,7 @@ def make_bridge(drone_module, sim_module, state=FLYING):
     bridge.ground = GroundPatchMap()
     bridge.obstacles = ObstacleCells()
     bridge.clearance_unresolved = 0
+    bridge._level_ground = None
     bridge.lidar_z = -0.08
     bridge._latest_points = None
     bridge._ego_state = "WAIT_TARGET"
@@ -1311,3 +1312,37 @@ def test_an_unresolved_goal_is_logged_and_counted(
     bridge.node.get_logger().warn.assert_called()
     message = bridge.node.get_logger().warn.call_args.args[0]
     assert "left within 1.0 m of a seen wall" in message
+
+
+def test_scouting_on_a_lower_level_keeps_to_that_level(
+    drone_module, sim_module, monkeypatch
+):
+    """Review r3 F3: after flying down to a lower level, exploring over
+    ground not yet seen there must not climb back toward the take-off floor."""
+    from types import SimpleNamespace
+
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.supervisor._ground_z = 0.0  # took off from the floor at z 0
+    # The operator's goal took it 4 m down a shaft, to hover at z -3.0.
+    bridge._objectives[0] = "navigate"
+    bridge.follow_path(scouting_route((1.0, 2.0, 1.3), (1.5, 2.0, -3.0)), 0)
+    bridge.map_pose = lambda: {"x": 1.5, "y": 2.0, "z": -3.0, "yaw": 0.0}
+    xs, ys = np.meshgrid(np.arange(-0.5, 3.5, 0.1), np.arange(0.0, 4.0, 0.1))
+    lower = np.column_stack([xs.ravel(), ys.ravel(), np.full(xs.size, -4.0)])
+    monkeypatch.setattr(drone_module, "cloud_xyz", lambda msg: lower)
+    bridge._on_points(SimpleNamespace())  # it sees the lower floor under it
+    # Scouting on, over lower ground it has not seen yet.
+    bridge.follow_path(scouting_route((1.5, 2.0, -3.0), (12.0, 2.0, -3.2)))
+    final = bridge._goal_handle.waypoints[-1]
+    config = bridge.flight_config
+    low, high = (config.base_height_m + h for h in config.height_band_m)
+    # In the band over the lower level (-4 m), nowhere near the take-off
+    # floor's band (0.925 m and up).
+    assert -4.0 + low - 1e-9 <= final[2] <= -4.0 + high + 1e-9
+    assert final[2] == pytest.approx(-4.0 + low)
+
+
+def test_before_any_ground_is_seen_the_take_off_ground_stands(drone_module, sim_module):
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.supervisor._ground_z = 0.0
+    assert bridge._ground_under(40.0, 40.0) == 0.0

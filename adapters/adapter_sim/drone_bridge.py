@@ -93,6 +93,8 @@ SETPOINT_WAITING_REASON = (
 ODOMETRY_STALE_S = 0.5
 # EGO goals are moved at least this far from lidar-seen walls (drone_clearance).
 WALL_CLEARANCE_M = 1.0
+# The level ground: the nearest seen ground cell within this of the drone.
+LEVEL_GROUND_RADIUS_M = 2.0
 CLIMB_FILTER_TAU_S = 0.5
 
 
@@ -168,6 +170,9 @@ class DroneBridge(RobotBridge):
         self.obstacles = ObstacleCells()
         # EGO goals left short of WALL_CLEARANCE_M (drone_clearance).
         self.clearance_unresolved = 0
+        # The ground last seen under or near the drone: the level it flies
+        # over now, for scouting goals over ground not yet seen.
+        self._level_ground: float | None = None
         self._latest_points = None
         self._ego_state: str | None = None
         self._armed = False
@@ -259,6 +264,9 @@ class DroneBridge(RobotBridge):
         pose = self.map_pose()
         sensor = (pose["x"], pose["y"], pose.get("z", 0.0) + self.lidar_z)
         self.ground.add_points(points[::4], sensor)
+        under = self.ground.nearest_top(pose["x"], pose["y"], LEVEL_GROUND_RADIUS_M)
+        if under is not None:
+            self._level_ground = under
         self.obstacles.add_points(points[::4], sensor)
 
     # ---------------------------------------------------------- ROS output
@@ -661,10 +669,15 @@ class DroneBridge(RobotBridge):
 
     def _ground_under(self, x: float, y: float) -> float | None:
         """The observed ground at (x, y); over ground not yet seen, the
-        ground the drone took off from, so no scouting goal keeps MGG's
-        height there."""
+        ground last seen under or near the drone (the level it is on: after
+        flying down a shaft, not the take-off floor), and before any, the
+        ground it took off from. No scouting goal keeps MGG's height."""
         top = self.ground.top(x, y)
-        return top if top is not None else self.supervisor.takeoff_ground_z
+        if top is not None:
+            return top
+        if self._level_ground is not None:
+            return self._level_ground
+        return self.supervisor.takeoff_ground_z
 
     def _base_height_band(self) -> tuple[float, float]:
         """The height band for base_link: the band is the drone's height
