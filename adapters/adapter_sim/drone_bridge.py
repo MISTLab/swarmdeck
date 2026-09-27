@@ -166,6 +166,8 @@ class DroneBridge(RobotBridge):
         )
         self.ground = GroundPatchMap()
         self.obstacles = ObstacleCells()
+        # EGO goals left short of WALL_CLEARANCE_M (drone_clearance).
+        self.clearance_unresolved = 0
         self._latest_points = None
         self._ego_state: str | None = None
         self._armed = False
@@ -571,7 +573,7 @@ class DroneBridge(RobotBridge):
                 waypoints, self._ground_under, self._base_height_band()
             )
         # Every goal a metre from the walls seen (Step 9: 0.7 m hit the wall).
-        waypoints = with_clearance(waypoints, self.obstacles, WALL_CLEARANCE_M)
+        waypoints = self._clear_of_walls(waypoints, objective)
         with self._goal_lock:
             if (
                 expected_generation is not None
@@ -629,6 +631,33 @@ class DroneBridge(RobotBridge):
         if exploration is not None:
             exploration.controller_accepted(generation)
         return generation
+
+    def _clear_of_walls(self, waypoints, objective: str):
+        """`waypoints` placed WALL_CLEARANCE_M from the walls seen, where the
+        bounded search finds room; scouting goals may also move within the
+        height band. Goals left short are logged and counted."""
+        band = self._base_height_band()
+
+        def z_limits(x, y):
+            ground = self._ground_under(x, y)
+            return None if ground is None else (ground + band[0], ground + band[1])
+
+        placements = with_clearance(
+            waypoints,
+            self.obstacles,
+            WALL_CLEARANCE_M,
+            z_limits=z_limits if objective == "explore" else None,
+        )
+        short = [p for p in placements if not p.resolved]
+        if short:
+            self.clearance_unresolved += len(short)
+            worst = min(p.clearance_m for p in short)
+            self.node.get_logger().warn(
+                f"[{self.id}] {len(short)} EGO goal(s) of this {objective} route "
+                f"left within {WALL_CLEARANCE_M:.1f} m of a seen wall "
+                f"(closest {worst:.2f} m): no clearer place within reach"
+            )
+        return tuple(p.point for p in placements)
 
     def _ground_under(self, x: float, y: float) -> float | None:
         """The observed ground at (x, y); over ground not yet seen, the

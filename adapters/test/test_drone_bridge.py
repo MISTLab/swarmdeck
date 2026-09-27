@@ -59,6 +59,7 @@ def make_bridge(drone_module, sim_module, state=FLYING):
     bridge.supervisor._machine.state = state
     bridge.ground = GroundPatchMap()
     bridge.obstacles = ObstacleCells()
+    bridge.clearance_unresolved = 0
     bridge.lidar_z = -0.08
     bridge._latest_points = None
     bridge._ego_state = "WAIT_TARGET"
@@ -1286,3 +1287,27 @@ def test_ego_goals_keep_a_metre_from_walls_the_lidar_saw(
     final = bridge._goal_handle.waypoints[-1]
     assert final[1] >= -5.5 + 1.0 - 0.1 - 1e-6  # cell centres: +/-0.1 m
     assert final[2] == pytest.approx(1.57)
+
+
+def test_an_unresolved_goal_is_logged_and_counted(
+    drone_module, sim_module, monkeypatch
+):
+    """Review r3 F2: a goal the search cannot clear is flagged, not passed
+    off as cleared."""
+    from types import SimpleNamespace
+
+    bridge = make_bridge(drone_module, sim_module)
+    xs, zs = np.meshgrid(np.arange(-3.0, 8.0, 0.1), np.arange(0.0, 3.0, 0.1))
+    corridor = np.concatenate(
+        [
+            np.column_stack([xs.ravel(), np.full(xs.size, y), zs.ravel()])
+            for y in (1.4, 2.6)  # a 1.2 m wide corridor around y = 2
+        ]
+    )
+    monkeypatch.setattr(drone_module, "cloud_xyz", lambda msg: corridor)
+    bridge._on_points(SimpleNamespace())
+    bridge.follow_path(scouting_route((1.0, 2.0, 1.3), (5.0, 2.0, 1.3)))
+    assert bridge.clearance_unresolved >= 1
+    bridge.node.get_logger().warn.assert_called()
+    message = bridge.node.get_logger().warn.call_args.args[0]
+    assert "left within 1.0 m of a seen wall" in message
