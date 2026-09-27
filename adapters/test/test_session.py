@@ -577,3 +577,61 @@ def test_the_bridge_hears_which_objective_owns_a_claim():
 
     asyncio.run(run())
     bridge.objective_claimed.assert_called_once_with("return_home", 7)
+
+
+def test_a_flight_command_runs_in_the_map_epoch_it_was_checked_in():
+    """Task 15 F3: an epoch advance (which takes the goal lock, then cancels
+    motion) cannot slip between the epoch check and the take-off or landing."""
+    import time
+
+    lock = threading.RLock()
+    authority = {"mission_id": "m", "robot_map_epoch": 1, "run_id": "r"}
+    advanced = threading.Event()
+
+    def advance():
+        with lock:
+            authority["robot_map_epoch"] = 2
+        advanced.set()
+
+    def current():
+        return dict(authority)
+
+    executed_in = []
+
+    def flight_command(action, goal=None):
+        # Give a pending epoch advance every chance to run first.
+        advanced.wait(0.3)
+        executed_in.append(authority["robot_map_epoch"])
+
+    bridge = SimpleNamespace(
+        _goal_lock=lock,
+        _mapping_authority=SimpleNamespace(current=current),
+        flight_command=flight_command,
+    )
+    msg = {
+        "type": "flight_command",
+        "action": "takeoff",
+        "mission_id": "m",
+        "robot_map_epoch": 1,
+        "map_run_id": "r",
+    }
+    checks = []
+
+    def current_then_advance():
+        # The second check is the one made just before the bridge call; the
+        # advance starts right after it and waits for the goal lock.
+        value = current()
+        checks.append(value["robot_map_epoch"])
+        if len(checks) == 2:
+            threading.Thread(target=advance).start()
+            time.sleep(0.05)
+        return value
+
+    bridge._mapping_authority = SimpleNamespace(current=current_then_advance)
+
+    async def run():
+        await dispatch_command(bridge, msg, asyncio.get_running_loop())
+
+    asyncio.run(run())
+    advanced.wait(1.0)
+    assert checks == [1, 1] and executed_in == [1]

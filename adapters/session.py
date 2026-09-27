@@ -303,10 +303,13 @@ async def dispatch_command(
             goal = msg.get("goal")
 
             def flight_if_current():
+                # Check and act in one lock hold, so an epoch advance (which
+                # takes this lock) cannot come between them. Unlike a body
+                # command, a flight command waits on no ROS reply.
                 with getattr(bridge, "_goal_lock", nullcontext()):
                     if not command_matches_map_epoch(bridge, msg):
                         return None
-                return fn(action, goal=goal)
+                    return fn(action, goal=goal)
 
             await loop.run_in_executor(None, flight_if_current)
 
