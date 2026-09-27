@@ -76,7 +76,7 @@ class BreadcrumbRetreat:
             return self._stop("retreat deadline")
         if contact:
             if self.contact_since is None:
-                self.contact_since = self.started
+                self.contact_since = now
             if now - self.contact_since > 1.0:
                 return self._stop("persistent contact")
         else:

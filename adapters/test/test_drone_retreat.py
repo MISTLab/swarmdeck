@@ -31,17 +31,17 @@ def test_retreat_retraces_at_most_a_metre_in_small_steps():
     assert 0.5 <= distance <= 1.000001
 
 
-@pytest.mark.parametrize("case", ["stale", "owner", "contact", "stalled", "deadline"])
+@pytest.mark.parametrize("case", ["stale", "owner", "stalled", "deadline"])
 def test_retreat_aborts_instead_of_blindly_pushing(case):
     r = prepared()
     assert r.begin(2.0, (1, 0, 1.2), 7)
-    now = {"contact": 3.1, "stalled": 4.1, "deadline": 10.1}.get(case, 2.5)
+    now = {"stalled": 4.1, "deadline": 10.1}.get(case, 2.5)
     target = r.tick(
         now,
         (1, 0, 1.2),
         8 if case == "owner" else 7,
         1.0 if case == "stale" else now,
-        case == "contact",
+        False,
     )
     assert target is None and r.done and r.reason
 
@@ -77,3 +77,14 @@ def test_unsafe_odometry_is_a_barrier_not_a_shortcut_between_safe_crumbs():
     assert r.begin(2.8, (2.8, 0, 1.2), 1)
     assert min(p[0] for p in r.targets) >= 2.3 - 1e-9
     assert min(p[0] for p in r.targets) == pytest.approx(2.3)
+
+
+def test_only_persistent_contact_aborts_and_a_transient_tick_resets_the_clock():
+    r = prepared()
+    assert r.begin(2.0, (1, 0, 1.2), 7)
+    assert r.tick(3.2, (0.9, 0, 1.2), 7, 3.2, True) is not None
+    assert r.tick(3.4, (0.85, 0, 1.2), 7, 3.4, False) is not None
+    assert r.tick(4.0, (0.8, 0, 1.2), 7, 4.0, True) is not None
+    assert r.tick(4.9, (0.7, 0, 1.2), 7, 4.9, True) is not None
+    assert r.tick(5.01, (0.65, 0, 1.2), 7, 5.01, True) is None
+    assert r.done and r.reason == "persistent contact"
