@@ -141,7 +141,10 @@ def test_invalid_session_values_are_refused(fleet):
 def test_height_band_leaves_room_for_scouting_margins(band):
     with pytest.raises(ValueError, match="insufficient band margin"):
         DroneConfig.from_session(
-            {"drone": {"height_band_m": [1.0, 1.4]}}, FLIGHT, 0.354, 0.125
+            {"drone": {"height_band_m": [band[0], band[1] - 0.1]}},
+            FLIGHT,
+            0.354,
+            0.125,
         )
     config = DroneConfig.from_session(
         {"drone": {"height_band_m": band}}, FLIGHT, 0.354, 0.125
