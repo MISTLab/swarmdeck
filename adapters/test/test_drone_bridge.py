@@ -292,7 +292,8 @@ def test_a_low_battery_goes_home_even_with_the_link_lost(drone_module, sim_modul
         if bridge._fly_home.called:
             break
         time.sleep(0.01)
-    bridge._fly_home.assert_called_once_with()
+    # With the ownership token taken when the return was scheduled (F2).
+    bridge._fly_home.assert_called_once_with(bridge._goal_generation)
 
 
 def test_move_up_climbs_within_limits_and_release_hovers(drone_module, sim_module):
@@ -832,3 +833,109 @@ def test_a_refused_landing_hold_outlives_teleop(drone_module, sim_module, monkey
     bridge.drive_watchdog()
     bridge.stop_teleop()
     bridge._publish_setpoint.assert_not_called()
+
+
+def paused_workers(drone_module, monkeypatch):
+    """Threads the bridge starts, held until the test runs them."""
+    from types import SimpleNamespace
+
+    workers = []
+
+    class Paused:
+        def __init__(self, target, args=(), daemon=None):
+            workers.append(lambda: target(*args))
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(drone_module, "threading", SimpleNamespace(Thread=Paused))
+    return workers
+
+
+@pytest.mark.parametrize("scheduled_by", ["battery", "retry"])
+def test_a_stop_before_the_return_worker_claims_wins(
+    drone_module, sim_module, monkeypatch, scheduled_by
+):
+    """F2: a return scheduled before an operator Stop never claims a route
+    home afterwards."""
+    from adapters.flight_supervisor import FlyHome
+
+    workers = paused_workers(drone_module, monkeypatch)
+    bridge = make_bridge(drone_module, sim_module, state=RETURNING)
+    planner = MagicMock()
+    bridge.objective_planner = planner
+    with bridge._goal_lock:
+        if scheduled_by == "battery":
+            bridge._apply([FlyHome()])
+        else:
+            bridge._objectives[0] = "return_home"
+            bridge.follow_path(plan(), expected_generation=0)
+            bridge._finish_route("failed", 0, "no progress along the route")
+    assert len(workers) == 1
+    bridge._send_ego_goal.reset_mock()
+    bridge.stop()
+    assert bridge.supervisor.state == FLYING
+    workers[0]()
+    planner.claim_objective.assert_not_called()
+    planner.execute_claimed.assert_not_called()
+    bridge._send_ego_goal.assert_not_called()
+
+
+def test_an_undisturbed_return_worker_claims_the_route_home(
+    drone_module, sim_module, monkeypatch
+):
+    from adapters.flight_supervisor import FlyHome
+
+    workers = paused_workers(drone_module, monkeypatch)
+    bridge = make_bridge(drone_module, sim_module, state=RETURNING)
+    planner = MagicMock()
+    planner.claim_objective.return_value.generation = 7
+    bridge.objective_planner = planner
+    bridge._apply([FlyHome()])
+    workers[0]()
+    planner.claim_objective.assert_called_once_with("return_home", None)
+    planner.execute_claimed.assert_called_once_with(
+        planner.claim_objective.return_value
+    )
+    assert bridge._return_generation == 7 and bridge._objectives[7] == "return_home"
+
+
+def test_the_return_claim_is_checked_and_made_under_the_goal_lock(
+    drone_module, sim_module, monkeypatch
+):
+    """F2: validation and claim are one lock hold; planning is outside it."""
+    from adapters.flight_supervisor import FlyHome
+
+    workers = paused_workers(drone_module, monkeypatch)
+    bridge = make_bridge(drone_module, sim_module, state=RETURNING)
+    held = {}
+
+    def lock_held():
+        # An RLock is re-entrant: probe it from another thread.
+        result = []
+
+        def probe():
+            got = bridge._goal_lock.acquire(blocking=False)
+            if got:
+                bridge._goal_lock.release()
+            result.append(got)
+
+        prober = threading.Thread(target=probe)
+        prober.start()
+        prober.join()
+        return not result[0]
+
+    def claim(objective, goal):
+        held["claim"] = lock_held()
+        return MagicMock(generation=3)
+
+    def execute(claim):
+        held["execute"] = lock_held()
+
+    planner = MagicMock()
+    planner.claim_objective.side_effect = claim
+    planner.execute_claimed.side_effect = execute
+    bridge.objective_planner = planner
+    bridge._apply([FlyHome()])
+    workers[0]()
+    assert held == {"claim": True, "execute": False}

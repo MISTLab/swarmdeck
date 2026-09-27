@@ -343,7 +343,11 @@ class DroneBridge(RobotBridge):
                 self.planned_path = []
                 self.nav_status, self.mode = "idle", "idle"
             elif isinstance(action, FlyHome):
-                threading.Thread(target=self._fly_home, daemon=True).start()
+                # The worker may only claim while nothing has superseded
+                # this return: same goal generation, still RETURNING.
+                threading.Thread(
+                    target=self._fly_home, args=(self._goal_generation,), daemon=True
+                ).start()
             elif isinstance(action, LeaveFleet):
                 self.leave_fleet()
             elif isinstance(action, RejoinFleet):
@@ -394,12 +398,24 @@ class DroneBridge(RobotBridge):
         self._return_generation = generation
         self._apply(actions)
 
-    def _fly_home(self) -> None:
+    def _fly_home(self, scheduled_generation: int) -> None:
+        """Claim and plan the route home for a return scheduled at
+        `scheduled_generation`. The check that nothing superseded it (an
+        operator Stop, a new goal) and the claim are one lock hold; the
+        planning runs outside it."""
         planner = getattr(self, "objective_planner", None)
         if planner is None:
             return
-        claim = planner.claim_objective("return_home", None)
         with self._goal_lock:
+            if (
+                scheduled_generation != self._goal_generation
+                or self.supervisor.state != RETURNING
+            ):
+                self.node.get_logger().info(
+                    f"[{self.id}] return home superseded before it was planned"
+                )
+                return
+            claim = planner.claim_objective("return_home", None)
             self._remember_objective(claim.generation, "return_home")
             self._return_generation = claim.generation
         planner.execute_claimed(claim)
