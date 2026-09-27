@@ -291,11 +291,10 @@ class DroneBridge(RobotBridge):
         self._climb_mps = self._climb_filter.update(now, velocity[2])
         self._odom_at = now
         p = msg.pose.pose.position
-        self._retreat.record(
-            now,
-            (p.x, p.y, p.z),
-            safe=not self._colliding and self._ego_state != "OCCUPIED_START",
-        )
+        # Contact breaks the observed corridor. A planner refusal only pauses
+        # recording: the timer still needs those crumbs to begin its retreat.
+        if self._colliding or self._ego_state != "OCCUPIED_START":
+            self._retreat.record(now, (p.x, p.y, p.z), safe=not self._colliding)
         if self._pad is None:
             p = msg.pose.pose.position
             # The pad is where the drone started: its odometry origin.

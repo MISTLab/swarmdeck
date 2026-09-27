@@ -1758,3 +1758,31 @@ def test_only_an_accepted_route_clears_a_retreat_failure(
     assert ("retreat_failed" in [a.code for a in bridge.supervisor.alerts()]) == (
         state == LANDED
     )
+
+
+@pytest.mark.parametrize("contact", [False, True])
+def test_occupied_start_preserves_callback_history_unless_there_is_contact(
+    drone_module, sim_module, monkeypatch, contact
+):
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.follow_path(plan())
+    for i in range(21):
+        clock[0] += 0.1
+        bridge._on_odom(odometry(i * 0.05, 2.0, 1.3))
+    history = tuple(bridge._retreat.history)
+    bridge._on_ego_state(type("Msg", (), {"data": "OCCUPIED_START"})())
+    bridge._colliding = contact
+    clock[0] += 0.05
+    bridge._on_odom(odometry(1.0, 2.0, 1.3))
+    assert tuple(bridge._retreat.history) == (() if contact else history)
+    bridge._ego_tick()
+    assert bridge._retreat.active is (not contact)
+    if contact:
+        assert bridge.nav_status == "failed"
+        assert (
+            "no recent continuous collision-free corridor" in bridge._nav_failure_reason
+        )
+    else:
+        assert bridge.nav_status == "active"
+        assert not any(a.code == "retreat_failed" for a in bridge.supervisor.alerts())
