@@ -1288,8 +1288,11 @@ def test_ego_goals_keep_a_metre_from_walls_the_lidar_saw(
     route = scouting_route((1.0, 2.0, 1.3), (-0.8, -3.6, 1.37), (-0.8, -4.8, 1.57))
     bridge.follow_path(route)  # scouting: MGG's viewpoint may move
     final = bridge._goal_handle.waypoints[-1]
-    assert final[1] >= -5.5 + 1.0 - 0.1 - 1e-6  # cell centres: +/-0.1 m
-    assert final[2] == pytest.approx(1.57)
+    # Pulled back along MGG's last leg (x -0.8, climbing 1.37 -> 1.57 m) to
+    # the first point 1 m from the wall's cells (centres at y -5.5).
+    assert final[0] == pytest.approx(-0.8)
+    assert final[1] == pytest.approx(-4.5, abs=0.02)  # 0.1 m steps of 3D arc
+    assert 1.37 < final[2] < 1.57
 
 
 def test_an_unresolved_goal_is_logged_and_counted(
@@ -1313,7 +1316,7 @@ def test_an_unresolved_goal_is_logged_and_counted(
     assert bridge.clearance_unresolved >= 1
     bridge.node.get_logger().warn.assert_called()
     message = bridge.node.get_logger().warn.call_args.args[0]
-    assert "left within 1.0 m of a seen wall" in message
+    assert "from a seen wall (less than 1.0 m)" in message
 
 
 def test_scouting_on_a_lower_level_keeps_to_that_level(

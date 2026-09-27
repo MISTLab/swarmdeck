@@ -73,7 +73,7 @@ from adapters.flight_supervisor import (
     StartExploration,
     StopExploration,
 )
-from adapters.drone_clearance import ObstacleCells, with_clearance
+from adapters.drone_clearance import ObstacleCells, clear_route
 from adapters.landing_ground import GroundPatchMap, nearest_safe_site
 from adapters.landing_ground import space_above_clear
 from adapters.runtime import cloud_xyz, goal_lock_if_free
@@ -573,14 +573,15 @@ class DroneBridge(RobotBridge):
         objective = self._objectives.get(expected_generation, "explore")
         refusal = self.supervisor.route_refusal(objective)
         waypoints = ego_waypoints(plan)
+        path = tuple((p.x, p.y, p.z) for p in plan.poses)
         if objective == "explore":
             # Scouting keeps to the preferred height band; operator goals
             # and the way home fly where they were asked to.
-            waypoints = within_height_band(
-                waypoints, self._ground_under, self._base_height_band()
-            )
+            band = self._base_height_band()
+            waypoints = within_height_band(waypoints, self._ground_under, band)
+            path = within_height_band(path, self._ground_under, band)
         # Every goal a metre from the walls seen (Step 9: 0.7 m hit the wall).
-        waypoints = self._clear_of_walls(waypoints, objective)
+        waypoints = self._clear_of_walls(waypoints, path, objective)
         with self._goal_lock:
             if (
                 expected_generation is not None
@@ -639,45 +640,44 @@ class DroneBridge(RobotBridge):
             exploration.controller_accepted(generation)
         return generation
 
-    def _clear_of_walls(self, waypoints, objective: str):
-        """`waypoints` placed WALL_CLEARANCE_M from the walls seen, where the
-        bounded search finds room; scouting goals may also move within the
-        height band. An operator's endpoint (a navigate goal, the pad at
+    def _clear_of_walls(self, waypoints, path, objective: str):
+        """The route's EGO goals kept WALL_CLEARANCE_M from the walls seen,
+        a backstop to MGG's viewpoint clearance and EGO's inflation
+        (adapters.drone_clearance): goals too close are dropped, and a
+        scouting route's last goal is pulled back along `path`, MGG's
+        planned path. An operator's endpoint (a navigate goal, the pad at
         take-off height) is never moved: arrival is judged against what was
-        asked for. Goals left short are logged, and searches that found no
-        room counted."""
-        band = self._base_height_band()
-
-        def z_limits(x, y):
-            ground = self._ground_under(x, y)
-            return None if ground is None else (ground + band[0], ground + band[1])
-
-        endpoint = objective in ("navigate", "return_home") and waypoints
-        placements = with_clearance(
+        asked for. A last goal left short is logged and counted."""
+        endpoint = objective in ("navigate", "return_home")
+        result = clear_route(
             waypoints,
             self.obstacles,
             WALL_CLEARANCE_M,
-            fixed={len(waypoints) - 1} if endpoint else frozenset(),
-            z_limits=z_limits if objective == "explore" else None,
+            route=path,
+            keep_endpoint=endpoint,
         )
+        final = result.final
         log = self.node.get_logger()
-        if endpoint and not placements[-1].resolved:
-            log.warn(
-                f"[{self.id}] keeping the requested endpoint of this {objective} "
-                f"route {placements[-1].clearance_m:.2f} m from a seen wall "
-                f"(less than {WALL_CLEARANCE_M:.1f} m): it was asked for there"
+        if not final.resolved:
+            if endpoint:
+                log.warn(
+                    f"[{self.id}] keeping the requested endpoint of this {objective} "
+                    f"route {final.clearance_m:.2f} m from a seen wall (less than "
+                    f"{WALL_CLEARANCE_M:.1f} m): it was asked for there"
+                )
+            else:
+                self.clearance_unresolved += 1
+                log.warn(
+                    f"[{self.id}] the last EGO goal of this {objective} route is "
+                    f"left {final.clearance_m:.2f} m from a seen wall (less than "
+                    f"{WALL_CLEARANCE_M:.1f} m): no point of the route back is clear"
+                )
+        if result.dropped or result.cut:
+            log.info(
+                f"[{self.id}] {objective} route: {result.dropped} EGO goal(s) near "
+                f"walls dropped, {result.cut} beyond the pulled-back end"
             )
-        searched = placements[:-1] if endpoint else placements
-        short = [p for p in searched if not p.resolved]
-        if short:
-            self.clearance_unresolved += len(short)
-            worst = min(p.clearance_m for p in short)
-            log.warn(
-                f"[{self.id}] {len(short)} EGO goal(s) of this {objective} route "
-                f"left within {WALL_CLEARANCE_M:.1f} m of a seen wall "
-                f"(closest {worst:.2f} m): no clearer place within reach"
-            )
-        return tuple(p.point for p in placements)
+        return result.waypoints
 
     def _ground_under(self, x: float, y: float) -> float | None:
         """The observed ground at (x, y); over ground not yet seen, the
