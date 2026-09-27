@@ -1409,14 +1409,9 @@ def test_cli_parses_parallel_peers_flag_and_environment_default(
 ) -> None:
     created: list[dict[str, object]] = []
 
-    class RecordingWorker:
-        def __init__(self, maps_root, **kwargs):
-            created.append(kwargs)
-
-        def run_forever(self):
-            return None
-
-    monkeypatch.setattr(worker_module, "MolaWorker", RecordingWorker)
+    # Parsing tests stop at the supervisor boundary; default planner mode now
+    # starts two processes, whose lifecycle has separate integration coverage.
+    monkeypatch.setattr(worker_module, "run_product_workers", created.append)
     monkeypatch.setenv("SWARMDECK_MISSION_ID", "12345678-1234-5678-9234-567812345678")
     monkeypatch.delenv("SWARMDECK_MOLA_PARALLEL_PEERS", raising=False)
     monkeypatch.setattr(sys, "argv", ["swarmdeck-mola-worker"])
@@ -1447,14 +1442,9 @@ def test_cli_parses_parallel_peers_flag_and_environment_default(
 def test_cli_requires_one_mission_and_rejects_all_missions(monkeypatch) -> None:
     created: list[dict[str, object]] = []
 
-    class RecordingWorker:
-        def __init__(self, maps_root, **kwargs):
-            created.append(kwargs)
-
-        def run_forever(self):
-            return None
-
-    monkeypatch.setattr(worker_module, "MolaWorker", RecordingWorker)
+    # Parsing tests stop at the supervisor boundary; default planner mode now
+    # starts two processes, whose lifecycle has separate integration coverage.
+    monkeypatch.setattr(worker_module, "run_product_workers", created.append)
     monkeypatch.delenv("SWARMDECK_MISSION_ID", raising=False)
     monkeypatch.setattr(sys, "argv", ["swarmdeck-mola-worker"])
     with pytest.raises(SystemExit):
@@ -1474,14 +1464,9 @@ def test_cli_accepts_the_deprecated_persistent_mode_and_rejects_oneshot(
 ) -> None:
     created: list[dict[str, object]] = []
 
-    class RecordingWorker:
-        def __init__(self, maps_root, **kwargs):
-            created.append(kwargs)
-
-        def run_forever(self):
-            return None
-
-    monkeypatch.setattr(worker_module, "MolaWorker", RecordingWorker)
+    # Parsing tests stop at the supervisor boundary; default planner mode now
+    # starts two processes, whose lifecycle has separate integration coverage.
+    monkeypatch.setattr(worker_module, "run_product_workers", created.append)
     monkeypatch.setenv("SWARMDECK_MISSION_ID", "12345678-1234-5678-9234-567812345678")
     monkeypatch.setattr(sys, "argv", ["swarmdeck-mola-worker", "--mode", "persistent"])
     worker_module.main()
@@ -1961,3 +1946,19 @@ def test_failed_background_rebuild_gets_an_unprompted_synchronous_republish(tmp_
         assert len(runtime_requests(tmp_path)) == 3
     finally:
         worker.close()
+
+
+@pytest.mark.parametrize(
+    "value,enabled", [(None, True), ("true", True), ("false", False)]
+)
+def test_cli_planner_product_default_matches_bridge(monkeypatch, value, enabled):
+    if value is None:
+        monkeypatch.delenv("SWARMDECK_MOLA_PLANNER_MAPS", raising=False)
+    else:
+        monkeypatch.setenv("SWARMDECK_MOLA_PLANNER_MAPS", value)
+    monkeypatch.setattr(sys, "argv", ["worker", "--mission-id", MISSION])
+    monkeypatch.setattr(worker_module.signal, "signal", lambda *args: None)
+    calls = []
+    monkeypatch.setattr(worker_module, "run_product_workers", calls.append)
+    worker_module.main()
+    assert calls[0]["planner_maps"] is enabled

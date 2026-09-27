@@ -1235,7 +1235,7 @@ def main() -> None:
     parser.add_argument(
         "--planner-maps",
         action="store_true",
-        default=os.getenv("SWARMDECK_MOLA_PLANNER_MAPS", "false").lower() == "true",
+        default=os.getenv("SWARMDECK_MOLA_PLANNER_MAPS", "true").lower() == "true",
         help="publish native planner grids alongside MOLA metric maps",
     )
     parser.add_argument(
