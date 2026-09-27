@@ -327,6 +327,9 @@ class FlightSupervisor:
         if inputs.colliding and state in (FLYING, RETURNING):
             self._collision_at = now
             self._alert("collision", "critical", "Collision while flying")
+        elif inputs.colliding and self._collision_at is not None:
+            # Still in contact (landing against something): not quiet yet.
+            self._collision_at = now
         elif (
             self._collision_at is not None
             and now - self._collision_at >= COLLISION_CLEAR_S

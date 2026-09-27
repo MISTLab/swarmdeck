@@ -688,3 +688,27 @@ def test_touchdown_clears_the_collision_alert():
     # Resting on the pad is contact, not a collision.
     sup.tick(inputs(t + 1.0, colliding=True))
     assert "collision" not in [a.code for a in sup.alerts()]
+
+
+@pytest.mark.parametrize("emergency", [False, True])
+def test_the_collision_alert_stays_while_contact_lasts_through_a_landing(emergency):
+    """Task 15 review r3 F1: a drone blocked in contact while it lands keeps
+    its collision alert until the contact ends or it touches down."""
+    from adapters.flight_supervisor import COLLISION_CLEAR_S
+
+    sup = supervisor()
+    t = fly(sup)
+    sup.tick(inputs(t, pose=(0, 0, 1.3, 0), armed=True, colliding=True))
+    if emergency:
+        sup._emergency(inputs(t, pose=(0, 0, 1.3, 0)), "test")
+        # Over known ground, so 1.3 m up is not taken for a touchdown.
+        sup._landing_site = (0.0, 0.0, 0.0)
+    else:
+        sup.land(inputs(t, pose=(0, 0, 1.3, 0)), SAFE)
+    # Held 1.3 m up, against something, well past COLLISION_CLEAR_S.
+    end = t + 2 * COLLISION_CLEAR_S
+    while t < end:
+        t += 0.2
+        sup.tick(inputs(t, pose=(0, 0, 1.3, 0), armed=True, colliding=True))
+        assert sup.state in (LANDING, EMERGENCY_LANDING, FLYING)
+        assert "collision" in [a.code for a in sup.alerts()]
