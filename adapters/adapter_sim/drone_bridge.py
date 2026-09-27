@@ -324,6 +324,9 @@ class DroneBridge(RobotBridge):
         exploration = getattr(self, "exploration", None)
         for action in actions:
             if isinstance(action, Hold):
+                # The supervisor's hold owns the setpoint now (a refused
+                # landing, a stop, a failed return): teleop must not move it.
+                self._retire_teleop()
                 self._publish_setpoint(action)
                 self._publish_source(SOURCE_ADAPTER)
             elif isinstance(action, Arm):
@@ -544,6 +547,9 @@ class DroneBridge(RobotBridge):
             self.nav_status, self.mode = "active", "nav"
             self._nav_failure_reason = None
             self._waiting_since = None
+            # The route owns the drone: teleop left behind (a latched drive
+            # included) must neither steer it nor cancel it by its deadman.
+            self._retire_teleop()
             # The relay follows trajectories newer than the switch: switch
             # first, so EGO's answer to this goal is not dropped (Task 7).
             self._publish_source(SOURCE_EGO)
@@ -724,6 +730,20 @@ class DroneBridge(RobotBridge):
             self._teleop_command = command
             self._last_drive_at = now
             self.mode = "teleop"
+
+    def cancel(self) -> int:
+        """Cancel the goal; navigation or exploration takes over from here
+        (objective claims, exploration start), so teleop is retired too."""
+        with self._goal_lock:
+            self._retire_teleop()
+            return super().cancel()
+
+    def _retire_teleop(self) -> None:
+        """Ownership has passed to a route or a supervisor hold: drop the
+        teleop command, its setpoint and a latched drive. Not called from
+        `_cancel_nav`, which every drive goes through."""
+        self._pending_drive = None
+        self._end_teleop()
 
     def _end_teleop(self) -> None:
         self._teleop_command = None

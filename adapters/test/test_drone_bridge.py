@@ -759,3 +759,76 @@ def test_waiting_through_egos_startup_handshake_is_not_a_timeout(
         pose_at(bridge, 1.0 + 0.1 * step, 2.0, 1.3)
         bridge._ego_tick()
     assert bridge.nav_status == "active"
+
+
+# ------------------------------------------------ Task 15 fix round 1
+
+
+@pytest.mark.parametrize("owner", ["navigate", "explore"])
+@pytest.mark.parametrize("after", ["timer", "deadman", "disconnect", "link_loss"])
+def test_teleop_is_retired_when_a_route_takes_over(
+    drone_module, sim_module, monkeypatch, owner, after
+):
+    """F1: teleop left behind by a navigate claim (cancel_goal, then the
+    route) or by an exploration route must not steer the drone back to the
+    adapter, and its deadman or link loss must not cancel the route."""
+    import adapters.runtime as runtime
+
+    clock = fake_clock(monkeypatch, drone_module, runtime)
+    bridge = make_bridge(drone_module, sim_module)
+    bridge._last_link_at = clock[0]
+    bridge.drive(0.5, 0.0, 0.3)
+    bridge.note_drive_command(0.5, 0.0, 0.3)  # a drive still latched
+    if owner == "navigate":
+        generation = bridge.cancel_goal()
+        bridge._objectives[generation] = "navigate"
+        assert bridge.follow_path(plan(), expected_generation=generation) == generation
+    else:
+        assert bridge.follow_path(plan()) == bridge._goal_generation
+    assert bridge._teleop_command is None and not bridge.teleop.active
+    assert bridge._pending_drive is None
+    bridge._publish_source.reset_mock()
+    bridge._publish_setpoint.reset_mock()
+    if after == "timer":
+        clock[0] += 0.1
+        bridge._last_link_at = clock[0]
+        bridge.apply_pending_drive()
+        bridge._teleop_tick()
+    elif after == "deadman":
+        clock[0] += 1.0
+        bridge._last_link_at = clock[0]
+        bridge.drive_watchdog()
+    elif after == "disconnect":
+        bridge.stop_teleop()
+    else:
+        clock[0] += 10.0
+        bridge.link_watchdog()
+    assert bridge.nav_status == "active" and isinstance(bridge._goal_handle, EgoRoute)
+    bridge._publish_ego_cancel.assert_not_called()
+    bridge._publish_setpoint.assert_not_called()
+    assert "adapter" not in [c.args[0] for c in bridge._publish_source.call_args_list]
+
+
+def test_a_refused_landing_hold_outlives_teleop(drone_module, sim_module, monkeypatch):
+    """F1: the supervisor's hover after a refused landing owns the setpoint."""
+    import adapters.runtime as runtime
+
+    clock = fake_clock(monkeypatch, drone_module, runtime)
+    bridge = make_bridge(drone_module, sim_module)
+    bridge._last_link_at = clock[0]
+    bridge.drive(1.0, 0.0)
+    for _ in range(3):
+        clock[0] += 0.1
+        bridge._last_drive_at = bridge._last_link_at = clock[0]
+        bridge._teleop_tick()
+    assert "no safe observed ground" in bridge.flight_command("land")
+    bridge._publish_setpoint.assert_called_with(Hold(1.0, 2.0, 1.3, 0.5))
+    assert bridge._teleop_command is None and not bridge.teleop.active
+    bridge._publish_setpoint.reset_mock()
+    clock[0] += 0.1
+    bridge._teleop_tick()
+    clock[0] += 1.0
+    bridge._last_link_at = clock[0]
+    bridge.drive_watchdog()
+    bridge.stop_teleop()
+    bridge._publish_setpoint.assert_not_called()
