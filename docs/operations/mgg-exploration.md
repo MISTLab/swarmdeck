@@ -26,7 +26,7 @@ is called merely by launching the dashboard or containers.
 
 MGG is built from the `ros2` branch of
 [MGGPlanner](https://github.com/MISTLab/MGGPlanner), currently pinned at commit
-`466b08b1eca9ffe584f7ec2029a58d5081d0e923` (a frontier tour that orders the robot's
+`4c129517c2e69603988f561e1fb2e81bc37ccb0b` (a frontier tour that orders the robot's
 frontier clusters, on by default, and a fleet auction over them, off until SwarmDeck
 stops leasing MGG exploration targets: `SWARMDECK_MGG_TOUR` and `SWARMDECK_MGG_FLEET`
 in the `mgg` service; the run-8 fixes: an outward, de-duplicated local lattice, a
@@ -36,7 +36,11 @@ lattice body sweeps, a low-gain handoff the tour no longer blocks (tour cluster
 floor 9000), a robust ground slope, a bounded no-go escape, narrow ends that need
 a way back, and peer frontiers scored from their owner's counts; the keyframe
 source named explicitly (`roadmap_rebuild.graph_solution`, `roadmap_rebuild.robot_id`,
-passed by the launch), with an error when it cannot be read; MOLA grid cells in a flat hash table,
+passed by the launch), with an error when it cannot be read; the run-10b fixes: a
+tour route that cannot be driven sets its target aside and keeps the local path,
+teammates' bodies close roadmap edges for each search (a Navigate or Return Home
+blocked only by a teammate answers BLOCKED), the tour counts only real progress
+toward its target, and a set-aside target stays aside for its retry period; MOLA grid cells in a flat hash table,
 see [performance](performance.md), and roadmap sharing between planners with live
 transforms, see "Roadmap sharing" below; exploration paths join the roadmap at
 their first linkable pose, and path ends keep room for a ground robot to turn plus
