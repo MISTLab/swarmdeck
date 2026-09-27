@@ -38,11 +38,15 @@ def drive_message(msg: dict[str, Any], flight: bool) -> dict[str, Any] | None:
     try:
         linear = max(-0.8, min(0.8, float(payload.get("linear", 0.0))))
         angular = max(-1.5, min(1.5, float(payload.get("angular", 0.0))))
-        vertical = float(payload.get("vertical", 0.0) or 0.0)
     except (TypeError, ValueError):
         return None
     command = {"type": "drive", "linear": linear, "angular": angular}
     if flight:
+        # Read only for a drone: a ground robot's drive ignores the field.
+        try:
+            vertical = float(payload.get("vertical", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            return None
         if not math.isfinite(vertical):
             vertical = 0.0
         limit = VERTICAL_LIMIT_MPS

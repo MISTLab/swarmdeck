@@ -109,3 +109,18 @@ def test_a_vertical_only_drive_supersedes_a_pending_stop():
     climb = {"type": "drive", "linear": 0.0, "angular": 0.0, "vertical": 0.5}
     assert asyncio.run(registry.send("robot_4", climb)) is True
     assert registry.robots["robot_4"].stop_sent_at is None
+
+
+def test_a_ground_drive_ignores_a_malformed_vertical_field():
+    """Task 15 F4: `vertical` means nothing to a ground robot, so a malformed
+    one cannot reject its drive, the zero-drive release included."""
+    for linear in (0.3, 0.0):
+        msg = {"payload": {"linear": linear, "angular": 0.0, "vertical": "unused"}}
+        assert gui_socket.drive_message(msg, flight=False) == {
+            "type": "drive",
+            "linear": linear,
+            "angular": 0.0,
+        }
+    # A drone still refuses a vertical speed it cannot read.
+    msg = {"payload": {"linear": 0.3, "angular": 0.0, "vertical": "unused"}}
+    assert gui_socket.drive_message(msg, flight=True) is None
