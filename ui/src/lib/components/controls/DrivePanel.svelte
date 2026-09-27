@@ -60,6 +60,8 @@
 
   let driveTimer: number | null = null;
   let driving = false;
+  // Selection can change before effects clean up: stop the robot we actually drove.
+  let driveTarget: { id: string; flying: boolean } | null = null;
   let driveLabel = $state('Ready');
   let maxSpeed = $state(0.5);
   let bodyHeight = $state(0.0);
@@ -99,7 +101,12 @@
     const wasDriving = driving;
     stopTimer();
     driving = false;
-    if (activeId && (wasDriving || force)) actions.drive(activeId, 0, 0);
+    const target = driveTarget ?? (activeId ? { id: activeId, flying: canFly } : null);
+    driveTarget = null;
+    if (target && (wasDriving || force)) {
+      if (target.flying) actions.drive(target.id, 0, 0, 0);
+      else actions.drive(target.id, 0, 0);
+    }
     driveLabel = 'Ready';
   }
 
@@ -191,10 +198,10 @@
     }
     navigation.cancelGoalMode();
     // A drone always carries its vertical speed, zero included; a ground robot never does.
+    const id = activeId;
     const flying = canFly;
-    const send = () => {
-      if (activeId) actions.drive(activeId, linear, angular, flying ? vertical : undefined);
-    };
+    const send = () => actions.drive(id, linear, angular, flying ? vertical : undefined);
+    driveTarget = { id, flying };
     send();
     driving = true;
     driveLabel = labelFor(linear, angular, vertical);
@@ -318,7 +325,7 @@
   });
 
   $effect(() => {
-    const id = activeId;
+    activeId;
     const down = (event: KeyboardEvent) => {
       if (event.repeat || isTypingTarget(event.target)) return;
       if (isGoalShortcut(event)) {
@@ -342,13 +349,15 @@
       updateDrive();
     };
     const up = (event: KeyboardEvent) => {
-      if (isTypingTarget(event.target)) return;
-      const vertical = verticalKey(event);
-      if (vertical) {
+      // A key already held must release even after modifiers or focus change.
+      // The stricter shortcut/typing checks apply only when starting a climb.
+      const vertical = canFly ? verticalKey({ key: event.key, code: event.code }) : null;
+      if (vertical && verticalKeys[vertical]) {
         verticalKeys[vertical] = false;
         updateDrive();
         return;
       }
+      if (isTypingTarget(event.target)) return;
       const direction = keyDirection(event);
       if (!direction) return;
       keyDirs[direction] = false;
@@ -369,18 +378,21 @@
       resetPad();
       stopDrive();
     };
+    const visibilityChanged = () => {
+      if (document.hidden && canFly) clearAll();
+    };
+    document.addEventListener('visibilitychange', visibilityChanged);
     window.addEventListener('keydown', down);
     window.addEventListener('keyup', up);
     window.addEventListener('pointerup', pointerUp);
     window.addEventListener('pointercancel', pointerUp);
     window.addEventListener('blur', clearAll);
     return () => {
-      stopTimer();
-      if (id && driving) actions.drive(id, 0, 0);
-      driving = false;
+      stopDrive();
       resetKeys();
       resetJoystick();
       resetPad();
+      document.removeEventListener('visibilitychange', visibilityChanged);
       window.removeEventListener('keydown', down);
       window.removeEventListener('keyup', up);
       window.removeEventListener('pointerup', pointerUp);
