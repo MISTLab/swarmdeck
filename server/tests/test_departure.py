@@ -37,7 +37,9 @@ def test_displacement_tolerates_missing_poses():
     assert displacement_m({"x": 0, "y": 0}, {"x": 3, "y": 4}) == 5.0
 
 
-def run_release(order, moves, *, reached=lambda robot: True, timeout_s=30.0):
+def run_release(
+    order, moves, *, reached=lambda robot: True, timeout_s=30.0, interval_s=0.0
+):
     """Drive release_in_turn on a fake clock. `moves` is metres per second."""
     now = [0.0]
     released: list[tuple[str, float]] = []
@@ -66,6 +68,7 @@ def run_release(order, moves, *, reached=lambda robot: True, timeout_s=30.0):
             pose_of,
             clearance_m=5.0,
             timeout_s=timeout_s,
+            interval_s=interval_s,
             poll_s=0.5,
             clock=lambda: now[0],
             sleep=sleep,
@@ -78,6 +81,22 @@ def test_the_next_robot_waits_until_the_previous_one_has_cleared():
     released, undelivered = run_release(["a", "b", "c"], {"a": 0.5, "b": 1.0, "c": 1.0})
     assert undelivered == []
     assert released == [("a", 0.0), ("b", 10.0), ("c", 15.0)]
+
+
+def test_a_minimum_interval_staggers_robots_that_clear_quickly():
+    # Run 11: the second robot left 12 s after the first, which was still at
+    # the doorway. With an interval, clearing early does not release sooner.
+    released, _ = run_release(
+        ["a", "b", "c"], {"a": 2.0, "b": 2.0, "c": 2.0}, interval_s=30.0
+    )
+    assert released == [("a", 0.0), ("b", 30.0), ("c", 60.0)]
+
+
+def test_the_interval_does_not_shorten_the_wait_for_clearance():
+    released, _ = run_release(
+        ["a", "b"], {"a": 0.1}, timeout_s=60.0, interval_s=30.0
+    )
+    assert released == [("a", 0.0), ("b", 50.0)]
 
 
 def test_a_robot_that_does_not_move_holds_the_rest_only_until_the_timeout():

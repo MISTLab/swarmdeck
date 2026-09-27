@@ -12,8 +12,10 @@ world: subt_finals
 fleet:
   # Fleet-wide Explore releases the robots one at a time, head of the group
   # first: the next leaves once the previous one is clearance_m from where it
-  # stood, or after timeout_s. The gate to the tunnel is 3.3 m wide.
-  departure: {clearance_m: 5.0, timeout_s: 30.0}
+  # stood, or after timeout_s, and never sooner than interval_s after it. The
+  # gate to the tunnel is 3.3 m wide; run 11's second robot left 12 s after the
+  # first while the first was still at the doorway, so they go 30 s apart.
+  departure: {clearance_m: 5.0, timeout_s: 30.0, interval_s: 30.0}
   robot_count: 4
   robot_prefix: robot_
   # Mirroring the reference deployment: two Bunkers, one Scout Mini, one Spot.
