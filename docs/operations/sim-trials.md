@@ -66,21 +66,24 @@ built (`--build` lets `sim-up` build them).
    `<peer>/mola` (`archive.request`). It checks, for up to `--archive-wait`
    (60 s), that each robot's archival index was republished or was already
    built from the current snapshot.
-7. **Save.** It saves `peer_maps-<mission>.tgz` (without `.staging*`
-   directories) and checks tar's exit status. Every product index in the
-   archive must come with its `source.json` and every artifact it names; a
-   worker can prune an artifact while tar reads the volume. If that fails,
-   the runner lets the products settle again and archives once more.
-   `maps.json` records the settling, the archival publication per robot and
-   each attempt (exit status, missing members); a map save that never holds
-   is a failed phase in `outcome.json`, and the teardown still follows. It
-   also saves every project container's `docker logs --timestamps` under
-   `logs/`, and `mgg.log`.
+7. **Save.** It stops the publishers first: the mapping and `peerN`
+   services (`docker stop`), so no worker replaces an index or prunes an
+   artifact while the volume is copied. With `--keep-stack` they stay
+   stopped. It then saves `peer_maps-<mission>.tgz` (without `.staging*`
+   directories), checks tar's exit status, and checks every product index in
+   the archive: each member it names (`source.json`, every artifact) is
+   there, and `source.json` has the index's `source_sha256`, so index and
+   source are the same generation. `maps.json` records the settling, the
+   archival publication per robot and the archive result (exit status,
+   problems); an archive that fails the check is a failed phase in
+   `outcome.json`, and the teardown still follows. It also saves every
+   project container's `docker logs --timestamps` under `logs/`, and
+   `mgg.log`.
 8. **Tear down and score.** It tears the stack down with `sim-up --down`,
    `--attach` included; `--keep-stack` keeps it. Then it writes `metrics.json`.
 
 Steps 7 and 8 run even when the trial fails, whatever failed. Each saving
-phase (recorder stop, trajectory copy, maps, logs) is isolated: a failure is
+phase (recorder stop, trajectory copy, publisher stop, maps, logs) is isolated: a failure is
 recorded in `outcome.json` and the next phase still runs, and the teardown
 runs last in any case. A trial that fails while exploring first sends
 `stop_explore`, with `--keep-stack` too, so the robots do not keep driving.
@@ -98,7 +101,7 @@ overrides it):
 | `trajectory.csv` | `sim_s,robot,x,y,z,yaw,wall_s`, ground truth at 1 Hz simulated |
 | `snapshots/NNNN/` | Per simulated second: `summary.json`; `<robot>/{index.json,source.json.gz,<component>.npy}`; `clock.json`; `fleet.json`. The final snapshot also has `<component>.sdpg.gz` |
 | `peer_maps-<mission>.tgz` | The peer-map volume at the end |
-| `maps.json` | Product settling, archival publication per robot, archive attempts and whether the archive is complete |
+| `maps.json` | Product settling, archival publication per robot, the archive's exit status and coherence problems, and whether it is complete |
 | `logs/*.log`, `mgg.log` | Container logs, with Docker timestamps |
 | `commands.jsonl`, `*.log` | Explore commands sent, launch, recorder, snapshot and teardown output |
 | `outcome.json` | `completed`, the error that ended the trial, and each cleanup phase: `ok` or `failed: …` |

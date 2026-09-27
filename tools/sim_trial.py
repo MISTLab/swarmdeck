@@ -814,51 +814,59 @@ class Trial:
                 print(f"{self.label}: product state unavailable: {exc}")
         self.maps_report["archive_published"] = published
 
+    def stop_publishers(self):
+        """Stop the mapping and peer services, so nothing replaces or prunes
+        a product while the maps are archived (the stack is torn down next;
+        with ``--keep-stack`` they stay stopped)."""
+        publishers = [self.container("mapping")] + [
+            self.container(f"peer{index}") for index in range(len(self.robots))
+        ]
+        self.docker("stop", "-t", "30", *publishers, log="maps.log", timeout=120)
+
     def save_maps(self):
-        """Archive the mission's peer maps, check that every product index
-        in the archive has its source and artifacts, and retry once after
-        the products settle again. Raises TrialError when it never holds;
-        ``maps.json`` records every attempt."""
+        """Archive the mission's peer maps, with the publishers stopped, and
+        check that every archived product index has its members and its own
+        generation's ``source.json``. Raises TrialError otherwise;
+        ``maps.json`` records the result."""
         target = self.run / f"peer_maps-{self.mission}.tgz"
-        attempts = self.maps_report.setdefault("attempts", [])
         try:
-            for attempt in (1, 2):
-                if attempt == 2:
-                    self.settle_products()
-                result = self.docker(
-                    "run",
-                    "--rm",
-                    "--network",
-                    "none",
-                    "-u",
-                    f"{os.getuid()}:{os.getgid()}",
-                    "-v",
-                    f"{self.project}_peer_maps:/maps:ro",
-                    "-v",
-                    f"{self.run.resolve()}:/out",
-                    self.args.mapping_image,
-                    "tar",
-                    "czf",
-                    f"/out/{target.name}",
-                    "--exclude=.staging*",
-                    "-C",
-                    "/maps",
-                    self.mission,
-                    log="maps.log",
-                    check=False,
-                    timeout=600,
+            result = self.docker(
+                "run",
+                "--rm",
+                "--network",
+                "none",
+                "-u",
+                f"{os.getuid()}:{os.getgid()}",
+                "-v",
+                f"{self.project}_peer_maps:/maps:ro",
+                "-v",
+                f"{self.run.resolve()}:/out",
+                self.args.mapping_image,
+                "tar",
+                "czf",
+                f"/out/{target.name}",
+                "--exclude=.staging*",
+                "-C",
+                "/maps",
+                self.mission,
+                log="maps.log",
+                check=False,
+                timeout=600,
+            )
+            problems = (
+                metrics.archive_problems(target, self.mission)
+                if result.returncode == 0
+                else None
+            )
+            self.maps_report["archive"] = {
+                "returncode": result.returncode,
+                "problems": problems,
+            }
+            self.maps_report["ok"] = result.returncode == 0 and not problems
+            if not self.maps_report["ok"]:
+                raise TrialError(
+                    f"peer maps not saved coherently: {self.maps_report['archive']}"
                 )
-                missing = (
-                    metrics.archive_missing_references(target, self.mission)
-                    if result.returncode == 0
-                    else None
-                )
-                attempts.append({"returncode": result.returncode, "missing": missing})
-                if result.returncode == 0 and not missing:
-                    self.maps_report["ok"] = True
-                    return
-            self.maps_report["ok"] = False
-            raise TrialError(f"peer maps not saved completely: {attempts[-1]}")
         finally:
             (self.run / "maps.json").write_text(json.dumps(self.maps_report, indent=2))
 
@@ -983,6 +991,7 @@ class Trial:
                     self.phase("stop_recorder", self.stop_recorder)
                     self.phase("copy_trajectory", self.copy_trajectory)
                 if self.mission:
+                    self.phase("stop_publishers", self.stop_publishers)
                     self.phase("save_maps", self.save_maps)
                 self.phase("save_logs", self.save_logs)
         finally:

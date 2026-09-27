@@ -465,19 +465,22 @@ def product_state(maps_root: Path, mission: str) -> dict:
 INDEX_MEMBER = re.compile(r"^(?P<root>[^/]+/[^/]+/(?:planning/)?mola)/index\.json$")
 
 
-def archive_missing_references(archive_path: Path, mission: str) -> list[str]:
-    """Members an archived product index names but the archive lacks.
+def archive_problems(archive_path: Path, mission: str) -> list[str]:
+    """What makes an archived map set incoherent, or ``[]``.
 
     For every ``<mission>/<robot>/[planning/]mola/index.json`` in the
-    archive: its ``source.json`` and each artifact's ``path`` and planner
-    ``path``. An archive tar cannot read is reported as unreadable.
+    archive: each member it names (its ``source.json``, each artifact's
+    ``path`` and planner ``path``) that is missing, and a ``source.json``
+    whose SHA-256 is not the index's ``source_sha256``: an index and a
+    source of different generations. An archive tar cannot read is
+    reported as unreadable.
     """
     import tarfile
 
     try:
         with tarfile.open(archive_path, "r:gz") as archive:
             members = {member.name.rstrip("/"): member for member in archive}
-            missing = []
+            problems = []
             for name, member in sorted(members.items()):
                 match = INDEX_MEMBER.match(name)
                 if match is None or not name.startswith(mission + "/"):
@@ -490,8 +493,13 @@ def archive_missing_references(archive_path: Path, mission: str) -> list[str]:
                     planner = artifact.get("planner")
                     if planner:
                         wanted.add(f"{root}/{planner['path']}")
-                missing.extend(sorted(wanted - members.keys()))
-            return missing
+                problems.extend(f"missing {m}" for m in sorted(wanted - members.keys()))
+                source = members.get(f"{root}/source.json")
+                if source is not None:
+                    raw = archive.extractfile(source).read()
+                    if hashlib.sha256(raw).hexdigest() != index.get("source_sha256"):
+                        problems.append(f"source mismatch {root}")
+            return problems
     except (OSError, EOFError, tarfile.TarError, ValueError, KeyError, TypeError):
         return ["unreadable archive"]
 

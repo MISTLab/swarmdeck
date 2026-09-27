@@ -11,6 +11,17 @@ import pytest
 from tools import sim_trial, sim_trial_metrics as metrics
 
 
+@pytest.fixture(autouse=True)
+def no_processes(monkeypatch):
+    """No test here may start docker, sim-up or any other process."""
+
+    def refuse(*args, **kwargs):
+        raise AssertionError(f"a test started a process: {args}")
+
+    monkeypatch.setattr(sim_trial.subprocess, "run", refuse)
+    monkeypatch.setattr(sim_trial.subprocess, "Popen", refuse)
+
+
 def sdpg(surfaces, free, occupied=()):
     meta = {
         "resolution_m": 0.2,
@@ -470,20 +481,19 @@ def test_a_blocked_snapshot_does_not_delay_the_stop(tmp_path):
     assert end["sim_s"] >= 1120.0
 
 
-CLEANUP_PHASES = ("stop_recorder", "copy_trajectory", "save_maps", "save_logs")
+CLEANUP_PHASES = (
+    "stop_recorder",
+    "copy_trajectory",
+    "stop_publishers",
+    "save_maps",
+    "save_logs",
+)
 
 
 def lifecycle_trial(tmp_path, monkeypatch, *, failing, main_error, keep_stack=False):
     extra = ["--keep-stack"] if keep_stack else []
     trial = sim_trial.Trial(run_args(tmp_path, *extra))
     calls = []
-
-    def no_process(*args, **kwargs):
-        raise AssertionError(f"a lifecycle test started a process: {args}")
-
-    # Nothing here may reach docker or sim-up.
-    monkeypatch.setattr(sim_trial.subprocess, "run", no_process)
-    monkeypatch.setattr(sim_trial.subprocess, "Popen", no_process)
 
     def step(name):
         def action(*args, **kwargs):
@@ -529,6 +539,8 @@ def test_every_cleanup_phase_runs_and_teardown_always_happens(
     for name in (*CLEANUP_PHASES, "teardown"):
         assert name in calls
     assert calls.index("teardown") > max(calls.index(p) for p in CLEANUP_PHASES)
+    # The map archive is taken only once nothing publishes any more.
+    assert calls.index("stop_publishers") < calls.index("save_maps")
     outcome = json.loads((trial.run / "outcome.json").read_text())
     assert outcome["phases"][failing].startswith("failed: OSError")
     assert all(
@@ -653,65 +665,103 @@ def test_archive_check_finds_an_artifact_pruned_while_copying(tmp_path):
     write_product(peer, "planning/mola", ["a.sdpg", "b.sdpg"])
     write_product(peer, "mola", ["a.metricmap"])
     make_tgz(tmp_path / "ok.tgz", maps, "m")
-    assert metrics.archive_missing_references(tmp_path / "ok.tgz", "m") == []
+    assert metrics.archive_problems(tmp_path / "ok.tgz", "m") == []
     # The worker pruned b.sdpg after tar had read the index naming it.
     (peer / "planning/mola/components/b.sdpg").unlink()
     make_tgz(tmp_path / "pruned.tgz", maps, "m")
-    assert metrics.archive_missing_references(tmp_path / "pruned.tgz", "m") == [
-        "m/robot_0/planning/mola/components/b.sdpg"
+    assert metrics.archive_problems(tmp_path / "pruned.tgz", "m") == [
+        "missing m/robot_0/planning/mola/components/b.sdpg"
     ]
     (tmp_path / "broken.tgz").write_bytes(b"not a tar")
-    assert metrics.archive_missing_references(tmp_path / "broken.tgz", "m") == [
+    assert metrics.archive_problems(tmp_path / "broken.tgz", "m") == [
         "unreadable archive"
     ]
 
 
-def map_saving_trial(tmp_path, monkeypatch, tar_results):
-    """A trial whose tar calls write the archives ``tar_results`` names."""
+def test_archive_check_finds_an_index_and_source_of_different_generations(
+    tmp_path,
+):
+    # The publisher replaces source.json and index.json separately: an
+    # archive taken in between holds generation 2's source under generation
+    # 1's index, with every member present.
+    maps = tmp_path / "maps"
+    peer = maps / "m" / "robot_0"
+    write_product(peer, "planning/mola", ["a.sdpg"], source=b'{"snapshot_id":"g1"}')
+    (peer / "planning/mola/source.json").write_bytes(b'{"snapshot_id":"g2"}')
+    write_product(peer, "mola", ["a.metricmap"])
+    make_tgz(tmp_path / "mixed.tgz", maps, "m")
+    assert metrics.archive_problems(tmp_path / "mixed.tgz", "m") == [
+        "source mismatch m/robot_0/planning/mola"
+    ]
+
+
+def test_publishers_are_stopped_before_the_archive(tmp_path):
+    trial = sim_trial.Trial(run_args(tmp_path))
+    trial.robots = ["robot_0", "robot_1", "robot_2"]
+    calls = []
+    trial.docker = lambda *arguments, **kwargs: calls.append((arguments, kwargs))
+    trial.stop_publishers()
+    ((arguments, kwargs),) = calls
+    assert arguments == (
+        "stop",
+        "-t",
+        "30",
+        "swarmdeck-mapping-1",
+        "swarmdeck-peer0-1",
+        "swarmdeck-peer1-1",
+        "swarmdeck-peer2-1",
+    )
+    assert kwargs["timeout"] > 30
+
+
+def map_saving_trial(tmp_path, tar_returncode, *, mixed=False):
+    """A trial whose one tar call archives a fixture volume."""
     trial = sim_trial.Trial(run_args(tmp_path, "--archive-wait", "0"))
     trial.run.mkdir(parents=True)
     trial.mission = "m"
     maps = tmp_path / "maps"
     peer = maps / "m" / "robot_0"
     write_product(peer, "planning/mola", ["a.sdpg", "b.sdpg"])
-    settles = []
-    trial.settle_products = lambda: settles.append(1) or True
-    results = iter(tar_results)
+    if mixed:
+        (peer / "planning/mola/source.json").write_bytes(b'{"snapshot_id":"g2"}')
+    calls = []
 
     def docker(*arguments, **kwargs):
         assert "tar" in arguments
-        returncode, pruned = next(results)
-        target = trial.run / f"peer_maps-{trial.mission}.tgz"
-        if pruned:
-            (peer / "planning/mola/components/b.sdpg").rename(tmp_path / "b")
-        make_tgz(target, maps, "m")
-        if pruned:
-            (tmp_path / "b").rename(peer / "planning/mola/components/b.sdpg")
-        return SimpleNamespace(returncode=returncode)
+        calls.append(arguments)
+        make_tgz(trial.run / f"peer_maps-{trial.mission}.tgz", maps, "m")
+        return SimpleNamespace(returncode=tar_returncode)
 
     trial.docker = docker
-    return trial, settles
+    return trial, calls
 
 
-def test_an_incomplete_archive_is_retaken_once(tmp_path, monkeypatch):
-    trial, settles = map_saving_trial(tmp_path, monkeypatch, [(0, True), (0, False)])
+def test_a_coherent_archive_is_taken_once(tmp_path):
+    trial, calls = map_saving_trial(tmp_path, 0)
     trial.save_maps()
     report = json.loads((trial.run / "maps.json").read_text())
     assert report["ok"] is True
-    assert [a["missing"] for a in report["attempts"]] == [
-        ["m/robot_0/planning/mola/components/b.sdpg"],
-        [],
-    ]
-    assert len(settles) == 1  # settled again before the retry
+    assert report["archive"] == {"returncode": 0, "problems": []}
+    assert len(calls) == 1
 
 
-def test_a_failed_tar_is_reported_without_raising_past_the_phase(tmp_path, monkeypatch):
-    trial, _ = map_saving_trial(tmp_path, monkeypatch, [(2, False), (2, False)])
+def test_an_incoherent_archive_fails_the_phase(tmp_path):
+    trial, _ = map_saving_trial(tmp_path, 0, mixed=True)
     assert trial.phase("save_maps", trial.save_maps) is False
     assert trial.phases["save_maps"].startswith("failed: TrialError")
     report = json.loads((trial.run / "maps.json").read_text())
     assert report["ok"] is False
-    assert [a["returncode"] for a in report["attempts"]] == [2, 2]
+    assert report["archive"]["problems"] == ["source mismatch m/robot_0/planning/mola"]
+
+
+def test_a_failed_tar_is_reported_without_raising_past_the_phase(tmp_path):
+    trial, calls = map_saving_trial(tmp_path, 2)
+    assert trial.phase("save_maps", trial.save_maps) is False
+    assert trial.phases["save_maps"].startswith("failed: TrialError")
+    report = json.loads((trial.run / "maps.json").read_text())
+    assert report["ok"] is False
+    assert report["archive"] == {"returncode": 2, "problems": None}
+    assert len(calls) == 1
 
 
 def test_a_final_snapshot_must_hold_every_expected_robot(tmp_path):
