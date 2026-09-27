@@ -356,6 +356,9 @@ def test_takeoff_command_arms_when_the_space_above_is_clear(drone_module, sim_mo
     bridge2.map_pose = bridge.map_pose
     bridge2._latest_points = ceiling
     assert "not clear" in bridge2.flight_command("takeoff")
+    state2 = bridge2.state()
+    assert state2["flight"]["takeoff_ready"] is False
+    assert "not clear" in state2["flight"]["takeoff_reason"]
 
 
 def test_land_on_unobserved_ground_is_refused(drone_module, sim_module):

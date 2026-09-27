@@ -160,18 +160,22 @@ class FlightSupervisor:
             return "the drone is returning home"
         return None
 
-    def telemetry(self, now: float, z: float | None = None) -> dict:
+    def telemetry(
+        self,
+        now: float,
+        z: float | None = None,
+        space_above_clear: bool | None = None,
+    ) -> dict:
         verdict = self._verdict
         remaining = (
             verdict.remaining_s if verdict else self.battery.remaining_flight_s()
         )
         recharge = self.battery.recharge_remaining_s(now)
-        # The supervisor does not retain a space-above flag; assume True.
         check = takeoff_check(
             self.state,
             self.battery.charge,
             self.config.battery.takeoff_min,
-            True,
+            bool(space_above_clear),
             recharge,
         )
         return {

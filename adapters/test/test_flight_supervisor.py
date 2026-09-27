@@ -287,16 +287,40 @@ def test_telemetry():
 def test_telemetry_takeoff_readiness_low_battery():
     sup = supervisor(takeoff_min=0.30)
     sup.battery.charge = 0.20
-    telemetry = sup.telemetry(0.0)
+    telemetry = sup.telemetry(0.0, space_above_clear=True)
     assert telemetry["takeoff_ready"] is False
     assert (
         telemetry["takeoff_reason"] == "battery 20% is below the 30% take-off minimum"
     )
 
     sup.battery.charge = 1.0
-    telemetry_ready = sup.telemetry(0.0)
+    telemetry_ready = sup.telemetry(0.0, space_above_clear=True)
     assert telemetry_ready["takeoff_ready"] is True
     assert telemetry_ready["takeoff_reason"] is None
+
+
+def test_telemetry_takeoff_readiness_space_above_parity():
+    sup = supervisor()
+    sup.battery.charge = 1.0
+
+    # clear -> ready
+    clear_telem = sup.telemetry(0.0, space_above_clear=True)
+    assert clear_telem["takeoff_ready"] is True
+    assert clear_telem["takeoff_reason"] is None
+
+    # obstructed -> not ready with the takeoff_check reason
+    obstructed_telem = sup.telemetry(0.0, space_above_clear=False)
+    assert obstructed_telem["takeoff_ready"] is False
+    assert obstructed_telem["takeoff_reason"] == "the space above is not clear"
+
+    # None (unknown/default) -> not ready
+    none_telem = sup.telemetry(0.0, space_above_clear=None)
+    assert none_telem["takeoff_ready"] is False
+    assert none_telem["takeoff_reason"] == "the space above is not clear"
+
+    default_telem = sup.telemetry(0.0)
+    assert default_telem["takeoff_ready"] is False
+    assert default_telem["takeoff_reason"] == "the space above is not clear"
 
 
 def test_critical_battery_during_takeoff_emergency_lands():

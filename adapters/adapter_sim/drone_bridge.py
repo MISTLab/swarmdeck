@@ -173,6 +173,7 @@ class DroneBridge(RobotBridge):
         self._odom_at: float | None = None
         self._setpoint_status: str | None = None
         self._waiting_since: float | None = None
+        self._last_landed_clear: tuple[float, bool] | None = None
         # On the pad: out of the auction until a take-off rejoins it.
         self.in_fleet = False
         self._pad: tuple[float, float, float] | None = None
@@ -428,11 +429,12 @@ class DroneBridge(RobotBridge):
 
         `goal` is the clicked point of an `explore_region` task (Task 19)."""
         with self._goal_lock:
-            inputs = self._flight_inputs(time.monotonic())
+            now = time.monotonic()
+            inputs = self._flight_inputs(now)
             if action == "takeoff":
-                reason, actions = self.supervisor.takeoff(
-                    inputs, self._space_above_clear(inputs)
-                )
+                clear = self._space_above_clear(inputs)
+                self._last_landed_clear = (now, clear)
+                reason, actions = self.supervisor.takeoff(inputs, clear)
             elif action == "land":
                 x, y, _z, _yaw = inputs.pose
                 reason, actions = self.supervisor.land(inputs, self._landing_site(x, y))
@@ -449,11 +451,11 @@ class DroneBridge(RobotBridge):
             if not held:
                 return
             inputs = self._flight_inputs(now)
-            clear = (
-                self._space_above_clear(inputs)
-                if self.supervisor.state == LANDED
-                else False
-            )
+            if self.supervisor.state == LANDED:
+                clear = self._space_above_clear(inputs)
+                self._last_landed_clear = (now, clear)
+            else:
+                clear = False
             actions = self.supervisor.tick(inputs, clear)
             if (
                 self.supervisor.state == RETURNING
@@ -872,9 +874,26 @@ class DroneBridge(RobotBridge):
     def capabilities(self) -> list[str]:
         return [*super().capabilities(), "battery", "flight"]
 
+    def _current_space_above_clear(self, now: float) -> bool:
+        if (
+            self.supervisor.state == LANDED
+            and self._last_landed_clear is not None
+            and now - self._last_landed_clear[0] <= 0.5
+        ):
+            return self._last_landed_clear[1]
+        inputs = self._flight_inputs(now)
+        clear = self._space_above_clear(inputs)
+        if self.supervisor.state == LANDED:
+            self._last_landed_clear = (now, clear)
+        return clear
+
     def state(self):
         state = super().state()
         pose = self.map_pose()
+        now = time.monotonic()
+        clear = self._current_space_above_clear(now)
         state["battery"] = round(self.battery_model.charge, 3)
-        state["flight"] = self.supervisor.telemetry(time.monotonic(), pose.get("z"))
+        state["flight"] = self.supervisor.telemetry(
+            now, pose.get("z"), space_above_clear=clear
+        )
         return state
