@@ -854,3 +854,48 @@ def test_every_ground_robot_bids_at_its_controllers_top_speed(
         fleet_module.GROUND_CRUISE_MPS["spot"],
     ]
     assert all(p["PlanningParams.v_max"] > 0.0 for p in planners)
+
+
+@pytest.mark.parametrize("tour, fleet", [("", ""), ("0", "1")])
+def test_a_drone_fleet_keeps_planning_refactors_parameters_beside_the_aerial_ones(
+    launch_module, monkeypatch, tmp_path, tour, fleet
+):
+    """The merge of planning-refactor and the drone scout: every planner of
+    a fleet with a drone reads its own keyframes (explicit graph_solution and
+    robot_id) and follows the tour and fleet flags; the drone's aerial
+    overrides take none of the ground-only terrain and gain parameters, and
+    the ground robot keeps its bid speed, lidar height and cell rise."""
+    from autonomy.map_epochs import GRAPH_SOLUTION_FILE
+
+    monkeypatch.setenv("SWARMDECK_MGG_TOUR", tour)
+    monkeypatch.setenv("SWARMDECK_MGG_FLEET", fleet)
+    module, (ground, drone) = load_drone_fleet_launch(
+        monkeypatch, tmp_path, f"mgg_drone_merge_{tour}_{fleet}"
+    )
+    mission = "6f6afc5c-9a34-4eb4-8243-731629872d25"
+    for robot, planner in (("robot_0", ground), ("robot_1", drone)):
+        peer = Path("/maps") / mission / robot
+        assert planner["map.mola.peer_root"] == str(peer / "planning")
+        assert planner["roadmap_rebuild.graph_solution"] == str(
+            peer / GRAPH_SOLUTION_FILE
+        )
+        assert planner["roadmap_rebuild.robot_id"] == robot
+        assert (planner["tour.enabled"], planner["fleet.enabled"]) == (
+            tour != "0",
+            fleet == "1",
+        )
+        assert planner["PlanningParams.no_go_radius_m"] == 1.5
+    assert drone["RobotParams.type"] == "kAerialRobot"
+    assert drone["PlanningParams.nearest_range_z"] == 100.0
+    assert drone["aerial_home_height_m"] == 1.2
+    assert drone["PlanningParams.v_max"] == 3.0
+    for ground_only in (
+        "PlanningParams.max_footprint_cell_rise",
+        "SensorParams.VLP16.mount_height",
+        "PlanningParams.max_step_height",
+    ):
+        assert ground_only not in drone
+    assert ground["PlanningParams.v_max"] == module.GROUND_CRUISE_MPS["bunker"]
+    assert ground["PlanningParams.max_footprint_cell_rise"] == pytest.approx(0.12)
+    assert ground["SensorParams.VLP16.mount_height"] == pytest.approx(0.72)
+    assert "PlanningParams.nearest_range_z" not in ground
