@@ -1148,3 +1148,20 @@ def test_the_map_archive_runs_as_root_and_hands_the_file_back(tmp_path):
     assert f"chown {os.getuid()}:{os.getgid()} /out/peer_maps-m.tgz" in script
     # tar's own status decides, whatever chown does.
     assert script.rstrip().endswith('exit "$status"')
+
+
+def test_a_run_can_be_stopped_by_signal_even_from_the_background(monkeypatch):
+    """A job started in the background by a non-interactive shell inherits
+    SIGINT as ignored (run 10), and SIGTERM would kill it without saving.
+    Both must interrupt, so the save and teardown phases still run."""
+    import signal
+
+    installed = {}
+    monkeypatch.setattr(
+        signal, "signal", lambda number, handler: installed.__setitem__(number, handler)
+    )
+    sim_trial.interrupt_on_signals()
+    assert set(installed) == {signal.SIGINT, signal.SIGTERM}
+    for handler in installed.values():
+        with pytest.raises(KeyboardInterrupt):
+            handler(signal.SIGTERM, None)

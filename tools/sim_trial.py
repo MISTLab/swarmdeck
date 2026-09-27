@@ -39,6 +39,7 @@ import math
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -1224,10 +1225,23 @@ def validate_timings(args) -> None:
             raise SystemExit(f"{flag} must be {lowest} and at most {high:g}: {value}")
 
 
+def _interrupt(number, frame):
+    raise KeyboardInterrupt(f"signal {number}")
+
+
+def interrupt_on_signals():
+    """SIGINT and SIGTERM interrupt the run, so its save and teardown phases
+    still run. A job started in the background by a non-interactive shell
+    inherits SIGINT as ignored, and SIGTERM would otherwise end it at once."""
+    signal.signal(signal.SIGINT, _interrupt)
+    signal.signal(signal.SIGTERM, _interrupt)
+
+
 def main(argv=None) -> int:
     args = parser().parse_args(argv)
     if args.command == "run":
         validate_timings(args)
+        interrupt_on_signals()
         result = Trial(args).execute()
         return 0 if result.get("complete") else 1
     results = [analyze(run) for run in args.runs]

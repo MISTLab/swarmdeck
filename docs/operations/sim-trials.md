@@ -77,7 +77,9 @@ built (`--build` lets `sim-up` build them).
    with the reason (`publishers not stopped: …`), `outcome.json` has
    `completed: false` with that error, and `metrics.json` has
    `complete: false` with `incomplete_reason`. It then saves `peer_maps-<mission>.tgz` (without `.staging*`
-   directories), checks tar's exit status, and checks every product index in
+   directories). tar runs as root, because the mapping workers write
+   root-only epoch files, and the archive is then handed to the host user.
+   It checks tar's exit status, and checks every product index in
    the archive: each member it names (`source.json`, every artifact) is
    there, and `source.json` has the index's `source_sha256`, so index and
    source are the same generation. `maps.json` records the settling, the
@@ -102,6 +104,11 @@ runs, and the teardown runs last in any case. A trial that fails while exploring
 `stop_explore`, with `--keep-stack` too, so the robots do not keep driving.
 If the simulation clock stops for 300 wall seconds, the trial fails. Nothing
 is pruned.
+
+To stop a trial early, send it SIGINT or SIGTERM (`kill <pid>`): both
+interrupt it like a failure, so steps 7 and 8 still run. This also works
+for a trial started in the background by a script, which inherits SIGINT as
+ignored.
 
 ## Run directory
 
