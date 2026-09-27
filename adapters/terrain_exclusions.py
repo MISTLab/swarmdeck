@@ -24,6 +24,10 @@ DUPLICATE_ZONE_M = 1.0
 # own way out (backing off) then departs outward. Adapters set it from the
 # platform (``trip_zone_ahead_m``, half the robot's length in simulation).
 DEFAULT_TRIP_ZONE_AHEAD_M = 0.5
+# How near a published centre the robot counts as inside a zone: MGG's
+# default no_go_radius_m (1.5 m) plus half the longest simulated body (Spot,
+# 1.1 m), the reach MGG blocks. ``no_go_reach_m`` overrides it.
+DEFAULT_NO_GO_REACH_M = 2.1
 
 
 class TerrainExclusions:
@@ -46,6 +50,13 @@ class TerrainExclusions:
             ahead
             if math.isfinite(ahead) and 0.0 <= ahead <= 5.0
             else DEFAULT_TRIP_ZONE_AHEAD_M
+        )
+        try:
+            reach = float(config.get("no_go_reach_m", DEFAULT_NO_GO_REACH_M))
+        except (TypeError, ValueError):
+            reach = DEFAULT_NO_GO_REACH_M
+        self.no_go_reach_m = (
+            reach if math.isfinite(reach) and reach > 0.0 else DEFAULT_NO_GO_REACH_M
         )
         self.pose_type, self.array_type, self.string_type = Pose, PoseArray, String
         self.clock, self.wall_clock = time.monotonic, time.time
@@ -130,6 +141,23 @@ class TerrainExclusions:
         self._publish_local(raw)
         self.tick()
         return True
+
+    def robot_inside_zone(self):
+        """Whether the robot stands within reach of a zone published to MGG.
+
+        Horizontal distance in the planning frame, like MGG's discs of
+        unbounded height; False when the pose is unavailable.
+        """
+        pose_reader = getattr(self.bridge, "_route_progress_pose", None)
+        try:
+            pose = pose_reader(self.frame) if callable(pose_reader) else None
+            x, y = float(pose["x"]), float(pose["y"])
+        except (KeyError, TypeError, ValueError):
+            return False
+        return any(
+            math.hypot(x - cx, y - cy) <= self.no_go_reach_m
+            for cx, cy, _ in self.last_projection or ()
+        )
 
     def _near_active_zone(self, frame, center):
         """Whether an active zone in ``frame``, from any robot, is that near."""

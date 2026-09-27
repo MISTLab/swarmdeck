@@ -1005,6 +1005,85 @@ def test_controller_replan_times_out_if_no_replacement_path_arrives():
     assert explorer.status == "blocked"
 
 
+def _recovering_without_a_path(bridge, explorer, reason):
+    request = Future()
+    explorer.replan_client.call_async.return_value = request
+    _start_with_path(explorer)
+    bridge.nav_status = "failed"
+    explorer.tick()
+    request.set_result(NS(success=True, message=""))
+    assert explorer.awaiting_replan_path
+    explorer.on_status(
+        NS(
+            data=json.dumps(
+                {"stamp_ns": 3_000_000_000, "state": "waiting", "reason": reason}
+            )
+        )
+    )
+
+
+def test_no_path_inside_a_no_go_zone_waits_for_the_planner_retry():
+    # Run 9 robot_0 at 11:21: inside a tilt-trip zone, MGG found no path and
+    # PCI retried after 1, 4 and 8 s; the 15 s recovery deadline stopped the
+    # session. Now the recovery waits for the planner's retry.
+    bridge, explorer = rig()
+    explorer.terrain_exclusions.robot_inside_zone.return_value = True
+    _recovering_without_a_path(
+        bridge, explorer, "planner returned no path; retrying automatically in 8.0 s"
+    )
+    goal_generation = explorer.controller_goal_generation
+    for _ in range(3):
+        explorer.controller_replan_deadline = time.monotonic() - 1.0
+        explorer.tick()
+        assert explorer.active
+        assert explorer.status == "waiting"
+        assert explorer.controller_replan_deadline > time.monotonic()
+    assert explorer.controller_replan_attempts == 1
+    explorer.replan_client.call_async.assert_called_once()  # PCI retries itself
+
+    explorer.on_path(path(stamp=4, points=[(0.5, 0.0, 0.0), (1.5, 0.0, 0.0)]))
+    assert explorer.status == "exploring"
+    assert bridge.follow_path.call_args.kwargs == {
+        "expected_generation": goal_generation
+    }
+
+
+def test_no_path_inside_a_no_go_zone_still_yields_to_an_operator_command():
+    bridge, explorer = rig()
+    explorer.terrain_exclusions.robot_inside_zone.return_value = True
+    _recovering_without_a_path(
+        bridge, explorer, "planner returned no path; retrying automatically in 1.0 s"
+    )
+    explorer.controller_replan_deadline = time.monotonic() - 1.0
+    bridge._goal_generation += 1  # the operator's goal
+    explorer.tick()
+    assert not explorer.active
+    assert explorer.status == "stopped"
+
+
+@pytest.mark.parametrize(
+    "inside, reason",
+    [
+        (False, "planner returned no path; retrying automatically in 1.0 s"),
+        (
+            True,
+            "planner path makes no progress beyond the controller goal "
+            "tolerance; retrying automatically in 1.0 s",
+        ),
+    ],
+)
+def test_recovery_deadline_still_stops_outside_a_zone_or_without_no_path(
+    inside, reason
+):
+    bridge, explorer = rig()
+    explorer.terrain_exclusions.robot_inside_zone.return_value = inside
+    _recovering_without_a_path(bridge, explorer, reason)
+    explorer.controller_replan_deadline = time.monotonic() - 1.0
+    explorer.tick()
+    assert not explorer.active
+    assert explorer.status == "blocked"
+
+
 def test_controller_replan_deadline_never_cancels_a_new_owner():
     bridge, explorer = rig()
     explorer.active = True

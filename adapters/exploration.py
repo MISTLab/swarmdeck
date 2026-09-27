@@ -40,6 +40,11 @@ def is_physical_no_progress_failure(reason) -> bool:
     )
 
 
+# MGG PCI's status while it retries a plan that found nothing, e.g. "planner
+# returned no path; retrying automatically in 1.0 s".
+NO_PATH_REASON = re.compile(r"\bno path\b.*\bretrying\b", re.IGNORECASE)
+
+
 @dataclass(frozen=True)
 class PlannerPose:
     """One MGG pose, retained in full for the controller boundary."""
@@ -821,6 +826,18 @@ class MggExploration:
             or self.executing_plan is not None
         ):
             return
+        if now >= self.controller_replan_deadline and self._retrying_inside_no_go():
+            # Run 9 (robot_0, 11:21): standing inside a tilt-trip zone on a
+            # slope, MGG found no path and PCI retried after 1, 4 and 8 s;
+            # this deadline stopped the session in between. MGG keeps
+            # retrying on its own and says "blocked" when it gives up, so the
+            # recovery waits for it in fresh windows; an operator command
+            # still ends it below.
+            self.controller_replan_deadline = now + self.controller_replan_deadline_s
+            self.bridge.node.get_logger().info(
+                f"[{self.bridge.id}] exploration: no replacement path inside a "
+                "no-go zone; waiting for the planner's retry"
+            )
         if now >= self.controller_replan_deadline:
             self.warn("controller recovery timed out waiting for a replacement path")
             # The failed/cancelled controller path no longer owns motion here.
@@ -837,6 +854,17 @@ class MggExploration:
         self.controller_replan_attempts += 1
         self.controller_replan_due = math.inf
         self._request_replan(self.generation, recovery=True)
+
+    def _retrying_inside_no_go(self):
+        """MGG accepted the recovery replan, reports "no path" and is retrying,
+        while the robot stands inside a no-go zone."""
+        return bool(
+            self.awaiting_replan_path
+            and self.status == "waiting"
+            and isinstance(self.reason, str)
+            and NO_PATH_REASON.search(self.reason)
+            and self.terrain_exclusions.robot_inside_zone() is True
+        )
 
     def _clear_controller_replan(self):
         self.controller_replan_generation = -1

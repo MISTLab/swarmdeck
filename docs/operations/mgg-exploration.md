@@ -98,6 +98,17 @@ an unavailable replan service, expiry of the recovery deadline, or the third
 controller failure changes the robot to **EXPLORE BLOCKED**. The operator can
 press Explore again to begin a new session after correcting the cause.
 
+One exception to the recovery deadline: the robot stands inside a no-go zone
+(within `no_go_reach_m`, default 2.1 m, of a centre published to its MGG), and
+PCI reports `waiting` with "no path … retrying". The recovery then gets
+another 15-second window each time the deadline passes, and waits for PCI's own
+retry, instead of stopping the session. Run 9's robot_0 stood inside a tilt-trip
+zone on a slope: PCI retried after 1, 4 and 8 s, and the deadline stopped
+exploration in between. The attempt count is unchanged, a later controller
+failure still counts against it, and an operator command or a `blocked`/`complete`
+planner status still ends the session. Once the zone expires (10 minutes), the
+next deadline applies as usual.
+
 An empty native plan, or a path ending within PCI's minimum progress distance
 (`reach_distance`, 0.3 m by default), is not arrival evidence and does not declare exploration
 complete in external-execution mode. PCI remains in `waiting` and retries after

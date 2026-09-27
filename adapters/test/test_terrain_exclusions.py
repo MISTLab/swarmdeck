@@ -197,7 +197,7 @@ def test_zone_centre_is_ahead_of_the_base_along_its_heading(fleet):
     assert (x, y) == pytest.approx((-9.0, 2.5))
 
 
-def test_trip_zone_ahead_distance_comes_from_the_config(fleet, monkeypatch):
+def test_trip_zone_ahead_and_no_go_reach_come_from_the_config(fleet, monkeypatch):
     _, (a, _) = fleet
     bridge = a[0].bridge
     monkeypatch.setattr(
@@ -208,6 +208,8 @@ def test_trip_zone_ahead_distance_comes_from_the_config(fleet, monkeypatch):
     assert (
         TerrainExclusions(bridge, {"trip_zone_ahead_m": 0.55}).trip_zone_ahead_m == 0.55
     )
+    assert TerrainExclusions(bridge, {"no_go_reach_m": 1.8}).no_go_reach_m == 1.8
+    assert TerrainExclusions(bridge, {"no_go_reach_m": 0}).no_go_reach_m == 2.1
     for invalid in (-1, float("nan"), "far", 50):
         assert (
             TerrainExclusions(bridge, {"trip_zone_ahead_m": invalid}).trip_zone_ahead_m
@@ -246,3 +248,23 @@ def test_trip_within_a_metre_of_an_active_zone_adds_none(fleet):
     a[0].tick()
     b[0].tick()
     assert b[0].record_trip() is True
+
+
+def test_robot_inside_zone_uses_the_published_centres_and_reach(fleet):
+    _, (a, _) = fleet
+    zones = a[0]
+    zones.trip_zone_ahead_m = 0.0
+    assert zones.no_go_reach_m == 2.1
+    assert zones.robot_inside_zone() is False  # no zone yet
+    zones.record_trip()  # at (1, 2)
+    pose = {"x": 1.0, "y": 2.0, "z": 30.0}  # MGG's discs have no height
+    zones.bridge._route_progress_pose = lambda frame: dict(pose)
+    assert zones.robot_inside_zone() is True
+    pose["x"] = 3.05
+    assert zones.robot_inside_zone() is True
+    pose["x"] = 3.2
+    assert zones.robot_inside_zone() is False
+    zones.no_go_reach_m = 2.5
+    assert zones.robot_inside_zone() is True
+    zones.bridge._route_progress_pose = lambda frame: None
+    assert zones.robot_inside_zone() is False
