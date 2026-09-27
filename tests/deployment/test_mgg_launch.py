@@ -696,7 +696,9 @@ def test_sim_cell_rise_is_enabled_below_platform_step_capability(
 ):
     fleet_module = load_fleet_launch(monkeypatch, tmp_path, "mgg_cell_rise")
     assert fleet_module.MAX_FOOTPRINT_CELL_RISE_M == {
-        "scout_mini": 0.075, "bunker": 0.12, "spot": 0.25,
+        "scout_mini": 0.075,
+        "bunker": 0.12,
+        "spot": 0.25,
     }
     planners = [
         node.parameters[-1]
