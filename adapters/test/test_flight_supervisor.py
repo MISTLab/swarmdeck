@@ -367,6 +367,52 @@ def test_emergency_after_stalled_landing_preserves_nearby_ground(distance):
     assert "no_safe_ground" not in [a.code for a in sup.alerts()]
 
 
+def land_on_upper_pad(sup):
+    t = fly(sup)
+    ground = 2.0
+    z = ground + GROUND + 1.2
+    sup.land(inputs(t, pose=(0, 0, z, 0)), LandingCheck(True, 0, 0, ground))
+    for _ in range(150):
+        t += 0.2
+        actions = sup.tick(inputs(t, pose=(0, 0, z, 0), armed=True))
+        z = max(ground + GROUND, holds(actions)[0].z)
+        if Arm(False) in actions:
+            break
+    assert sup.state == LANDED
+    return t
+
+
+def test_touchdown_forgets_the_previous_landing_site():
+    sup = supervisor()
+    land_on_upper_pad(sup)
+    assert sup._landing_site is None
+
+
+def test_new_takeoff_forgets_old_level_and_emergency_uses_current_takeoff_ground():
+    sup = supervisor(recharge_s=0)
+    t = land_on_upper_pad(sup)
+    # The disarmed drone was moved to the lower level before its next flight.
+    reason, _actions = sup.takeoff(inputs(t), True)
+    assert reason is None
+    assert sup._landing_site is None
+    sup.battery.charge = 0.02
+    t += 0.2
+    sup.tick(inputs(t, pose=(0, 0, 0.6, 0), armed=True))
+    assert sup.state == EMERGENCY_LANDING
+    assert sup._landing_site == (0, 0, 0.0)
+    # It cannot claim touchdown above the new pad, or descend to the old floor.
+    for _ in range(30):
+        t += 0.2
+        actions = sup.tick(inputs(t, pose=(0, 0, 0.6, 0), armed=True))
+        assert Arm(False) not in actions
+    for _ in range(15):
+        t += 0.2
+        actions = sup.tick(inputs(t, armed=True))
+        if Arm(False) in actions:
+            break
+    assert Arm(False) in actions and sup.state == LANDED
+
+
 def test_stalled_home_landing_preserves_exploration_after_recharge_and_relaunch():
     sup = supervisor(auto_relaunch=True)
     t = fly(sup)

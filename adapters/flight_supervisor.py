@@ -204,6 +204,7 @@ class FlightSupervisor:
         self._clear("recharging")
         x, y, z, yaw = inputs.pose
         self._ground_z = z - self.config.base_height_m
+        self._landing_site = None
         self._target_z = z + self.config.takeoff_height_m
         self._hold_since = None
         self._relaunch_due = False
@@ -392,7 +393,7 @@ class FlightSupervisor:
 
     def _emergency(self, inputs: FlightInputs, why: str):
         x, y, z, yaw = inputs.pose
-        ground = None
+        ground = self._ground_z if self.state == TAKING_OFF else None
         if self._landing_site is not None:
             site_x, site_y, site_ground = self._landing_site
             if math.hypot(x - site_x, y - site_y) <= LANDING_SITE_TOLERANCE_M:
@@ -474,6 +475,7 @@ class FlightSupervisor:
         x, y, z, _yaw = inputs.pose
         self._ground_z = z - self.config.base_height_m
         self._machine.go(LANDED, inputs.now)
+        self._landing_site = None
         self.operator_task = None
         for code in (
             "emergency_landing",
