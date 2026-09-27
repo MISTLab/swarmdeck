@@ -466,6 +466,49 @@ preserves archival authority/transforms, but does not provide MGG grids.
 The archival process does not carve unused planner grids; only the fast process
 produces `.sdpg`. No in-repo UI/server/tool reader consumes the archival planner grid.
 
+#### Archival build interval
+
+With planner maps enabled, the archival loop starts a robot's next build at most
+every `SWARMDECK_MOLA_ARCHIVE_INTERVAL_S` seconds (`--archive-interval`,
+default 45; 0 restores a build on every snapshot change). Run 9 measured its four
+native runtimes at 125–139 % CPU each (about 5.3 cores) while they re-imported
+every snapshot change. The interval is counted from the start of the robot's
+last published build. A failed build is still retried after `--retry`. Once the
+interval has passed, the newest snapshot is built even when the robot has
+parked. So the archival product lags its source by at most the interval plus
+one build. With planner maps disabled, the single product is the bridge's
+authority and is never throttled.
+
+To get a current archival product sooner, touch
+`<peer>/mola/archive.request` in the mapping container, for example before
+saving a mission's maps:
+
+```sh
+docker exec swarmdeck-mapping-1 sh -c \
+  'touch /maps/$SWARMDECK_MISSION_ID/robot_*/mola/archive.request'
+```
+
+A new or updated request lifts the interval for one build of that robot on the
+next poll. A request that arrives while the product already matches the snapshot
+is met without a build.
+
+Readers of `<peer>/mola`, checked against this tree:
+
+- Planning path: none. MGG's `map.mola.peer_root` is `<peer>/planning`. With
+  planner maps on, the bridge's authority, `product_error` and status read
+  `<peer>/planning/mola`.
+- UI path: none. The server, the UI's only data source, does not mount the
+  peer-map volume. The 2D map is the server's replica-store raster
+  (`deployment_raster.py`).
+- Housekeeping: map-epoch claims unlink `mola/{index,source,worker}.json`, and
+  mission GC deletes the peer subtree. Neither needs a current product.
+- Mission archive: a saved copy of the peer-map volume, for example the run
+  directory's maps tgz, holds the newest archival product. Request a build
+  first when that copy must match the final snapshot. No in-repo replay or
+  export code reads it.
+- `tests/deployment/mola_remote_acceptance.sh` checks the archival index of a
+  fixture. It sets the interval to 0.
+
 ### Run-9 fleet freshness/resource sampler
 
 Run on the deployment's Linux Docker host, listing **only** the mapping

@@ -60,7 +60,7 @@ cp "$tmp/fixture/snapshot.json" "$tmp/maps/$mission/$robot/snapshot.json"
 cp "$tmp/fixture/chunks/"* "$tmp/maps/$mission/$robot/geometry/chunks/"
 
 docker run -d --init --network none --user "$(id -u):$(id -g)" --name "$name" \
-  -e "SWARMDECK_MISSION_ID=$mission" \
+  -e "SWARMDECK_MISSION_ID=$mission" -e SWARMDECK_MOLA_ARCHIVE_INTERVAL_S=0 \
   -v "$tmp/maps:/maps" "$image" swarmdeck-mola-worker \
   --maps-root /maps --timeout 30 --poll 1 --retry 2 \
   --max-output-bytes 268435456 --keep-generations 2 >/dev/null

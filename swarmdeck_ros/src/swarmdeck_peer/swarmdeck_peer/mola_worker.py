@@ -119,6 +119,19 @@ NATIVE_TIMEOUT_PER_KEYFRAME_S = 0.01
 # into the peer's ``status.json`` as ``product_error``.
 WORKER_STATUS_VERSION = 1
 WORKER_STATUS_MAX_ERROR_CHARS = 2000
+# With planner maps enabled, the archival loop (the complete metric product
+# under ``<peer>/mola``) starts a peer's next build at most this often. Run 9
+# (2026-09-27, four robots) measured its four native runtimes at 125-139 % CPU
+# each, about 5.3 cores, re-importing every snapshot change, while nothing on
+# the planning or UI path reads that product: MGG and the bridge's authority
+# read ``<peer>/planning/mola`` and the UI raster reads the server's replica
+# store. ``--archive-interval`` / ``SWARMDECK_MOLA_ARCHIVE_INTERVAL_S``
+# configures it; 0 builds on every snapshot change as before.
+DEFAULT_ARCHIVE_INTERVAL_S = 45.0
+# Touching (creating or updating) ``<peer>/mola/archive.request`` asks the
+# throttled archival loop for a build of that peer on its next poll, e.g.
+# before a mission's maps are saved.
+ARCHIVE_REQUEST_NAME = "archive.request"
 
 
 class WorkerError(RuntimeError):
@@ -338,8 +351,14 @@ class MolaWorker:
         planner_maps: bool = False,
         planner_only: bool = False,
         parallel_peers: int = DEFAULT_PARALLEL_PEERS,
+        min_build_interval_s: float = 0.0,
     ):
-        if timeout_s <= 0 or poll_s <= 0 or retry_s < 0:
+        if (
+            timeout_s <= 0
+            or poll_s <= 0
+            or retry_s < 0
+            or not min_build_interval_s >= 0
+        ):
             raise ValueError("worker timing values are invalid")
         if (
             max_output_bytes <= 0
@@ -369,6 +388,13 @@ class MolaWorker:
         self.planner_only = planner_only
         self.mission_id = _canonical_mission_id(mission_id)
         self.parallel_peers = parallel_peers
+        # A peer's next build starts at least this long after its last
+        # published build started, unless ``mola/archive.request`` changed
+        # since that build (DEFAULT_ARCHIVE_INTERVAL_S). A failed build is
+        # retried after ``retry_s`` as before.
+        self.min_build_interval_s = float(min_build_interval_s)
+        self._published_build_started: dict[Path, float] = {}
+        self._honoured_request: dict[Path, tuple[int, int, int, int] | None] = {}
         # Per-peer native state: one ``swarmdeck-mola-import --serve`` client
         # per peer root, created on the peer's first native build and closed
         # when the peer disappears or its runtime is invalidated, and the map
@@ -1050,6 +1076,7 @@ class MolaWorker:
             | self._completed.keys()
             | self._retry_after.keys()
             | self._logged_errors.keys()
+            | self._published_build_started.keys()
         )
         for missing_peer in known - set(peers):
             self._invalidate_runtime(missing_peer)
@@ -1058,8 +1085,16 @@ class MolaWorker:
             self._logged_errors.pop(missing_peer, None)
             self._peer_runs.pop(missing_peer, None)
             self._snapshot_identity.pop(missing_peer, None)
+            self._published_build_started.pop(missing_peer, None)
+            self._honoured_request.pop(missing_peer, None)
         due: list[tuple[Path, str, tuple[int, int, int, int] | None]] = []
+        requests: dict[Path, tuple[int, int, int, int] | None] = {}
         for peer in peers:
+            if self.min_build_interval_s > 0:
+                request = self._archive_request_identity(peer)
+                if self._build_throttled(peer, now, request):
+                    continue
+                requests[peer] = request
             source = peer / "snapshot.json"
             identity = _file_identity(source)
             if (
@@ -1073,6 +1108,7 @@ class MolaWorker:
                 # written) always changes its identity, so this is exact,
                 # not a heuristic, and skips reading and hashing the whole
                 # file for nothing.
+                self._honour_request(peer, requests)
                 continue
             try:
                 raw = _bounded_file_bytes(source, MAX_SNAPSHOT_BYTES, "snapshot")
@@ -1088,6 +1124,7 @@ class MolaWorker:
                 # recurs.
                 if identity is not None:
                     self._snapshot_identity[peer] = identity
+                self._honour_request(peer, requests)
                 continue
             if now < self._retry_after.get(peer, 0):
                 continue
@@ -1108,6 +1145,9 @@ class MolaWorker:
                 else:
                     self._completed[peer] = outcome.source_sha256
                 self._retry_after.pop(peer, None)
+                if self.min_build_interval_s > 0:
+                    self._published_build_started[peer] = now
+                    self._honoured_request[peer] = requests.get(peer)
                 self._write_worker_status(
                     self._product_peer(peer), outcome.source_sha256, ""
                 )
@@ -1148,6 +1188,33 @@ class MolaWorker:
                 record(peer, source_sha, identity, future.result())
         return errors
 
+    def _archive_request_identity(self, peer: Path) -> tuple[int, int, int, int] | None:
+        return _file_identity(self._product_peer(peer) / "mola" / ARCHIVE_REQUEST_NAME)
+
+    def _honour_request(
+        self, peer: Path, requests: dict[Path, tuple[int, int, int, int] | None]
+    ) -> None:
+        # The product already matches the snapshot: a pending request is met.
+        if peer in requests:
+            self._honoured_request[peer] = requests[peer]
+
+    def _build_throttled(
+        self,
+        peer: Path,
+        now: float,
+        request: tuple[int, int, int, int] | None,
+    ) -> bool:
+        """True while ``peer``'s last published build is under the interval.
+
+        A request file that appeared or changed since that build lifts the
+        throttle for one build.
+        """
+
+        started = self._published_build_started.get(peer)
+        if started is None or now >= started + self.min_build_interval_s:
+            return False
+        return request is None or request == self._honoured_request.get(peer)
+
     def run_forever(self, health_check=None) -> None:
         try:
             while True:
@@ -1171,19 +1238,34 @@ def _terminate_worker(_signal, _frame):
     raise SystemExit(0)
 
 
-def _run_archival_worker(options):
+def _run_archival_worker(options, archive_interval_s=DEFAULT_ARCHIVE_INTERVAL_S):
     signal.signal(signal.SIGTERM, _terminate_worker)
     os.nice(10)  # Fast planner subprocesses stay at the normal CPU priority.
-    MolaWorker(**{**options, "planner_maps": False}).run_forever()
+    MolaWorker(
+        **{
+            **options,
+            "planner_maps": False,
+            "min_build_interval_s": archive_interval_s,
+        }
+    ).run_forever()
 
 
 def run_product_workers(options):
-    """Independent fast/archival processes, supervised as one service lifetime."""
+    """Independent fast/archival processes, supervised as one service lifetime.
+
+    ``options["archive_interval_s"]`` throttles only the archival process. With
+    planner maps disabled the single product is the bridge's authority, so it
+    is never throttled.
+    """
+    options = dict(options)
+    archive_interval_s = options.pop("archive_interval_s", DEFAULT_ARCHIVE_INTERVAL_S)
     if not options["planner_maps"]:
         MolaWorker(**options).run_forever()
         return
     archive = multiprocessing.get_context("spawn").Process(
-        target=_run_archival_worker, args=(options,), name="mola-archival"
+        target=_run_archival_worker,
+        args=(options, archive_interval_s),
+        name="mola-archival",
     )
     archive.start()
 
@@ -1211,6 +1293,16 @@ def _positive_int(value: str) -> int:
     return parsed
 
 
+def _nonnegative_float(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a number") from exc
+    if not parsed >= 0 or parsed == float("inf"):
+        raise argparse.ArgumentTypeError("must be a finite number of at least 0")
+    return parsed
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -1231,6 +1323,19 @@ def main() -> None:
     parser.add_argument("--timeout", type=float, default=120.0)
     parser.add_argument("--poll", type=float, default=0.2)
     parser.add_argument("--retry", type=float, default=5.0)
+    parser.add_argument(
+        "--archive-interval",
+        type=_nonnegative_float,
+        default=os.getenv(
+            "SWARMDECK_MOLA_ARCHIVE_INTERVAL_S", str(DEFAULT_ARCHIVE_INTERVAL_S)
+        ),
+        help=(
+            "with planner maps, start each robot's archival metric build at "
+            "most this often in seconds; touching <peer>/mola/archive.request "
+            "asks for one now (defaults to SWARMDECK_MOLA_ARCHIVE_INTERVAL_S or "
+            f"{DEFAULT_ARCHIVE_INTERVAL_S:g}; 0 builds on every change)"
+        ),
+    )
     parser.add_argument("--keep-generations", type=int, default=2)
     parser.add_argument(
         "--planner-maps",
@@ -1313,6 +1418,7 @@ def main() -> None:
             planner_maps=args.planner_maps,
             mission_id=args.mission_id,
             parallel_peers=args.parallel_peers,
+            archive_interval_s=args.archive_interval,
         )
     )
 

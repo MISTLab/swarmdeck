@@ -1909,7 +1909,145 @@ def test_archival_loop_does_not_carve_unused_planner_grids(monkeypatch):
         lambda **kw: SimpleNamespace(run_forever=lambda: calls.append(kw)),
     )
     worker_module._run_archival_worker({"planner_maps": True, "mission_id": MISSION})
-    assert calls == [{"planner_maps": False, "mission_id": MISSION}]
+    assert calls == [
+        {
+            "planner_maps": False,
+            "mission_id": MISSION,
+            "min_build_interval_s": worker_module.DEFAULT_ARCHIVE_INTERVAL_S,
+        }
+    ]
+
+
+def test_archive_interval_throttles_only_the_archival_process(monkeypatch):
+    created = []
+    archival = []
+
+    class Process:
+        exitcode = None
+
+        def __init__(self, target, args, name):
+            archival.append(args)
+
+        def start(self):
+            pass
+
+        def terminate(self):
+            pass
+
+        def join(self, timeout):
+            pass
+
+        def is_alive(self):
+            return False
+
+    def factory(**options):
+        created.append(options)
+        return SimpleNamespace(run_forever=lambda health_check=None: None)
+
+    monkeypatch.setattr(worker_module, "MolaWorker", factory)
+    monkeypatch.setattr(
+        worker_module.multiprocessing,
+        "get_context",
+        lambda method: SimpleNamespace(Process=Process),
+    )
+    options = {"planner_maps": True, "mission_id": MISSION, "archive_interval_s": 60}
+    worker_module.run_product_workers(options)
+    assert created == [
+        {"planner_maps": True, "mission_id": MISSION, "planner_only": True}
+    ]
+    assert archival == [({"planner_maps": True, "mission_id": MISSION}, 60)]
+    assert options["archive_interval_s"] == 60  # the caller's options are kept
+
+    # Without planner maps the one product is the bridge's authority: never
+    # throttled.
+    created.clear()
+    worker_module.run_product_workers(
+        {"planner_maps": False, "mission_id": MISSION, "archive_interval_s": 60}
+    )
+    assert created == [{"planner_maps": False, "mission_id": MISSION}]
+
+
+def test_archival_builds_are_throttled_per_peer_and_requested_on_demand(
+    tmp_path, monkeypatch
+):
+    clock = [1000.0]
+    monkeypatch.setattr(
+        worker_module,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: clock[0], time_ns=time.time_ns, sleep=time.sleep
+        ),
+    )
+    peer = tmp_path / MISSION / "robot_0"
+    other = tmp_path / MISSION / "robot_1"
+    builds = []
+
+    def importer(command, timeout):
+        builds.append(command)
+        Path(command[3]).write_bytes(b"real-metric-map")
+
+    worker = in_process_worker(tmp_path, importer, min_build_interval_s=45)
+    write_snapshot(peer, "a" * 64, [manifest("component:a", 0)])
+    assert worker.run_once() == {}
+    assert len(builds) == 1
+
+    def published(root):
+        return json.loads((root / "mola/index.json").read_text())["source_snapshot_id"]
+
+    # A newer snapshot inside the interval waits; a new peer does not.
+    clock[0] += 10
+    write_snapshot(peer, "b" * 64, [manifest("component:a", 1)])
+    write_snapshot(other, "c" * 64, [manifest("component:a", 0)])
+    assert worker.run_once() == {}
+    assert published(peer) == "a" * 64
+    assert published(other) == "c" * 64
+    assert len(builds) == 2
+
+    # Touching the request file asks for one build now.
+    request = peer / "mola" / worker_module.ARCHIVE_REQUEST_NAME
+    request.touch()
+    clock[0] += 1
+    assert worker.run_once() == {}
+    assert published(peer) == "b" * 64
+    assert len(builds) == 3
+
+    # The honoured request does not lift the throttle again.
+    clock[0] += 1
+    write_snapshot(peer, "d" * 64, [manifest("component:a", 2)])
+    assert worker.run_once() == {}
+    assert published(peer) == "b" * 64
+    assert len(builds) == 3
+
+    # Once the interval since the last build has passed, the newest snapshot
+    # is built even when nothing changes any more.
+    clock[0] += 44
+    assert worker.run_once() == {}
+    assert published(peer) == "d" * 64
+    assert len(builds) == 4
+    clock[0] += 100
+    assert worker.run_once() == {}
+    assert len(builds) == 4
+    worker.close()
+
+
+def test_unthrottled_worker_ignores_the_archive_request(tmp_path):
+    peer = tmp_path / MISSION / "robot_0"
+    builds = []
+
+    def importer(command, timeout):
+        builds.append(command)
+        Path(command[3]).write_bytes(b"real-metric-map")
+
+    worker = in_process_worker(tmp_path, importer)
+    write_snapshot(peer, "a" * 64, [manifest("component:a", 0)])
+    worker.run_once()
+    write_snapshot(peer, "b" * 64, [manifest("component:a", 1)])
+    worker.run_once()
+    assert len(builds) == 2
+    assert not (peer / "mola" / worker_module.ARCHIVE_REQUEST_NAME).exists()
+    with pytest.raises(ValueError, match="timing"):
+        MolaWorker(tmp_path, mission_id=MISSION, min_build_interval_s=-1)
+    worker.close()
 
 
 def test_early_planning_error_creates_nested_status_directory(tmp_path):
@@ -1962,3 +2100,30 @@ def test_cli_planner_product_default_matches_bridge(monkeypatch, value, enabled)
     monkeypatch.setattr(worker_module, "run_product_workers", calls.append)
     worker_module.main()
     assert calls[0]["planner_maps"] is enabled
+
+
+def test_cli_archive_interval_flag_and_environment_default(monkeypatch):
+    monkeypatch.setattr(worker_module.signal, "signal", lambda *args: None)
+    calls = []
+    monkeypatch.setattr(worker_module, "run_product_workers", calls.append)
+    monkeypatch.delenv("SWARMDECK_MOLA_ARCHIVE_INTERVAL_S", raising=False)
+    monkeypatch.setattr(sys, "argv", ["worker", "--mission-id", MISSION])
+    worker_module.main()
+    assert calls[-1]["archive_interval_s"] == 45.0
+    monkeypatch.setenv("SWARMDECK_MOLA_ARCHIVE_INTERVAL_S", "30")
+    worker_module.main()
+    assert calls[-1]["archive_interval_s"] == 30.0
+    monkeypatch.setattr(
+        sys, "argv", ["worker", "--mission-id", MISSION, "--archive-interval", "0"]
+    )
+    worker_module.main()
+    assert calls[-1]["archive_interval_s"] == 0.0
+    for invalid in ("-1", "nan", "inf", "soon"):
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["worker", "--mission-id", MISSION, "--archive-interval", invalid],
+        )
+        with pytest.raises(SystemExit):
+            worker_module.main()
+    assert len(calls) == 3
