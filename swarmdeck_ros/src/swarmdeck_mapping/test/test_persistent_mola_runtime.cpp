@@ -45,6 +45,30 @@ struct PersistentMolaRuntimeTestAccess
       return result;
     }).share();
   }
+  static bool holdClippedRebuild(PersistentMolaRuntime& runtime, const std::string& map_id,
+                                 std::shared_future<void> gate)
+  {
+    auto& context = runtime.contexts_.at(map_id);
+    auto job = context.rebuild;
+    if (!job) return false;
+    // Park even a failed clipped-budget task before the runtime consumes it.
+    // Preserve its real reservation; no worker can finish during the next apply.
+    job->result.wait();
+    job->result = std::async(std::launch::async, [gate, planner = context.planner]() {
+      gate.wait();
+      return planner;
+    }).share();
+    return true;
+  }
+  static void failRebuildBudget(PersistentMolaRuntime& runtime, const std::string& map_id)
+  {
+    auto job = runtime.contexts_.at(map_id).rebuild;
+    job->result.wait();
+    std::promise<std::shared_ptr<NativePlannerAccumulator>> failed;
+    failed.set_exception(std::make_exception_ptr(
+        std::length_error("planner rebuild exceeds reserved resident budget")));
+    job->result = failed.get_future().share();
+  }
   static std::weak_ptr<NativePlannerAccumulator> rebuildResult(
       PersistentMolaRuntime& runtime, const std::string& map_id)
   { return runtime.contexts_.at(map_id).rebuild->result.get(); }
@@ -776,18 +800,9 @@ int main()
     require(x_bytes[0] == 6, "completed rebuild did not move the endpoint from voxel 5 to 6");
 
 
-    // A tiny spare budget fails only the private background accumulator.
-    // The failed future must not poison subsequent publications.
-    const auto failure_source = swarmdeck_mapping::parseComponentSnapshot(
-        root / "carve0.json", swarmdeck_mapping::boundedFileSha256(root / "carve0.json"));
-    swarmdeck_mapping::NativePlannerAccumulator measured(carve_runtime.plannerGridLimits());
-    const auto measured_frame = swarmdeck_mapping::loadRawSubmap(
-        failure_source.submaps.front(), root / "chunks");
-    measured.endpoints(measured_frame);
-    measured.rays(measured_frame, 100000);
-    swarmdeck_mapping::RuntimeLimits failure_limits;
-    failure_limits.max_resident_points = 2 * measured.residentUnits() + 1;
-    swarmdeck_mapping::PersistentMolaRuntime failure_runtime(failure_limits);
+    // Inject a budget-failed future: near-capacity launch policy can prevent
+    // a tiny-budget task entirely, but real estimates may still fall short.
+    swarmdeck_mapping::PersistentMolaRuntime failure_runtime;
     auto failure_apply = [&](int revision) {
       const auto source = revision == 0 ? "carve0.json" : "carve2.json";
       swarmdeck_mapping::ApplyRequest request{
@@ -799,7 +814,8 @@ int main()
     };
     failure_apply(0);
     require(failure_apply(1).planner_rebuild_pending, "no background failure was scheduled");
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    swarmdeck_mapping::PersistentMolaRuntimeTestAccess::failRebuildBudget(
+        failure_runtime, "peer/failure");
     require(!failure_apply(2).planner_rebuild_pending &&
                 plannerMetadata(root / "failure2.sdpg").at("ray_steps") > 0,
             "backoff did not complete the correction in the failed-result apply");
@@ -832,6 +848,78 @@ int main()
                     swarmdeck_mapping::PersistentMolaRuntimeTestAccess::retryAfter(
                         failure_runtime, "peer/failure") == retry_after,
                 "budget failures repeatedly relaunched a doomed asynchronous carve");
+    }
+
+    // At 2.5x planner units, holding the old clipped reservation starves an
+    // append. The fixed policy defers synchronously instead of launching it.
+    const auto write_tight_source = [&](const std::string& name, int count,
+                                        int revision, bool evidence_change = false) {
+      auto manifest = manifestFrom(root / "carve0.json");
+      const auto prototype = manifest["submaps"][0];
+      manifest["submaps"] = json::array();
+      manifest["graph_revision"]["revision"] = revision;
+      json members = json::array();
+      for (int i = 0; i < count; ++i)
+      {
+        auto frame = prototype;
+        frame["submap_id"]["seq"] = i;
+        frame["observed_at_ns"] = 100 + i + (evidence_change && i == 0 ? 1 : 0);
+        frame["T_component_submap"] = pose(10 * i + (revision > 1000 && i == 0 ? 0.3 : 0));
+        frame["pose_revision"] = manifest["graph_revision"];
+        manifest["submaps"].push_back(frame);
+        members.push_back(json::array({"robot/session/submap/" + std::to_string(i),
+                                       0, json::array({chunk1})}));
+      }
+      manifest["geometry_revision"] = sha256(members.dump());
+      return writePeerSnapshot(root / (name + ".json"), {manifest}, revision);
+    };
+    const auto tight_sha = write_tight_source("tight-base", 8, 1000);
+    write_tight_source("tight-correction", 8, 1001);
+    write_tight_source("tight-append", 9, 1002);
+    write_tight_source("tight-structural", 9, 1003, true);
+    const auto tight_source = swarmdeck_mapping::parseComponentSnapshot(root / "tight-base.json", tight_sha);
+    swarmdeck_mapping::NativePlannerAccumulator tight_measured(carve_runtime.plannerGridLimits());
+    for (const auto& frame : tight_source.submaps)
+      tight_measured.endpoints(swarmdeck_mapping::loadRawSubmap(frame, root / "chunks"));
+    for (const auto& frame : tight_source.submaps)
+      tight_measured.rays(swarmdeck_mapping::loadRawSubmap(frame, root / "chunks"), 100000);
+    const auto tight_units = tight_measured.residentUnits();
+    for (const auto maximum : {tight_units * 5 / 2, tight_units * 2})
+    {
+      swarmdeck_mapping::RuntimeLimits limits;
+      limits.max_resident_points = maximum;
+      swarmdeck_mapping::PersistentMolaRuntime tight_runtime(limits);
+      const auto apply_tight = [&](const std::string& name) {
+        swarmdeck_mapping::ApplyRequest request{
+            name, "peer/tight", swarmdeck_mapping::ApplyMode::Auto,
+            root / (name + ".json"), swarmdeck_mapping::boundedFileSha256(root / (name + ".json")),
+            root / "chunks", {}, {}, root / (name + std::to_string(maximum) + ".sdpg")};
+        request.planner_only = true;
+        return tight_runtime.apply(request);
+      };
+      apply_tight("tight-base");
+      require(apply_tight("tight-correction").planner_rebuild_pending,
+              "near-capacity correction did not publish a pending incremental product");
+      std::promise<void> tight_gate;
+      const bool held = swarmdeck_mapping::PersistentMolaRuntimeTestAccess::holdClippedRebuild(
+          tight_runtime, "peer/tight", tight_gate.get_future().share());
+      try
+      {
+        if (maximum > tight_units * 2)
+        {
+          require(!apply_tight("tight-append").planner_rebuild_pending,
+                  "near-capacity append did not complete synchronous recovery");
+          require(!apply_tight("tight-structural").planner_rebuild_pending,
+                  "near-capacity structural replacement did not publish");
+          for (const std::string name : {"tight-append", "tight-structural"})
+            require(plannerMetadata(root / (name + std::to_string(maximum) + ".sdpg"))
+                        .at("source_point_count") == 9,
+                    "near-capacity publication lost captures");
+        }
+        require(!held, "near-capacity correction reserved the headroom needed by publication");
+      }
+      catch (...) { tight_gate.set_value(); throw; }
+      tight_gate.set_value();
     }
 
     // New captures keep appearing both in the launch product and after a

@@ -545,27 +545,35 @@ try
             // carving. An underestimate uses the synchronous failure fallback.
             const auto estimate = static_cast<std::size_t>(planner_state->residentUnits() * 1.25);
             const auto budget = std::min(available - candidate_units, estimate);
-            if (budget == 0) throw std::length_error("no resident budget for planner rebuild");
-            planner_rebuild = std::make_shared<PlannerRebuild>();
-            planner_rebuild->source = parsed.submaps;
-            planner_rebuild->reserved_units = budget;
-            const auto source = planner_rebuild->source;
-            const auto chunks = request.chunks_dir;
-            const auto limits = limits_;
-            const auto grid_limits = plannerGridLimits();
-            const auto cancelled = planner_rebuild->cancelled;
-            planner_rebuild->result = std::async(std::launch::async,
-                [source, chunks, limits, grid_limits, budget, cancelled]() {
-                  auto rebuilt = std::make_shared<NativePlannerAccumulator>(grid_limits);
-                  std::vector<const ParsedSubmap*> frames;
-                  for (const auto& frame : source) frames.push_back(&frame);
-                  appendPlannerFrames(*rebuilt, frames, chunks, limits, grid_limits, budget, cancelled);
-                  return rebuilt;
-                }).share();
+            if (budget == 0 || available - candidate_units < estimate + candidate_units)
             {
-              std::lock_guard<std::mutex> registry_lock(mutex_);
-              planner_rebuilds_.push_back(planner_rebuild);
-              resident_points_ += budget;
+              // Do not consume the next publication's headroom. Publish this
+              // incremental carve and let its pending flag schedule a sync retry.
+              force_planner_rebuild = true;
+            }
+            else
+            {
+              planner_rebuild = std::make_shared<PlannerRebuild>();
+              planner_rebuild->source = parsed.submaps;
+              planner_rebuild->reserved_units = budget;
+              const auto source = planner_rebuild->source;
+              const auto chunks = request.chunks_dir;
+              const auto limits = limits_;
+              const auto grid_limits = plannerGridLimits();
+              const auto cancelled = planner_rebuild->cancelled;
+              planner_rebuild->result = std::async(std::launch::async,
+                  [source, chunks, limits, grid_limits, budget, cancelled]() {
+                    auto rebuilt = std::make_shared<NativePlannerAccumulator>(grid_limits);
+                    std::vector<const ParsedSubmap*> frames;
+                    for (const auto& frame : source) frames.push_back(&frame);
+                    appendPlannerFrames(*rebuilt, frames, chunks, limits, grid_limits, budget, cancelled);
+                    return rebuilt;
+                  }).share();
+              {
+                std::lock_guard<std::mutex> registry_lock(mutex_);
+                planner_rebuilds_.push_back(planner_rebuild);
+                resident_points_ += budget;
+              }
             }
           }
           planner = planner_state->snapshot(candidate.graph_version, candidate.identity);
