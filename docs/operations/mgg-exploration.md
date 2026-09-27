@@ -26,7 +26,12 @@ is called merely by launching the dashboard or containers.
 
 MGG is built from the `ros2` branch of
 [MGGPlanner](https://github.com/MISTLab/MGGPlanner), currently pinned at commit
-`33b22719dd1ce363e40f7180f0d616871c1dd302` (MOLA grid cells in a flat hash table,
+`57ab40240d4a164b9629a9589e0e25456442c65c` (a frontier tour that orders the robot's
+frontier clusters, on by default, and a fleet auction over them, off until SwarmDeck
+stops leasing MGG exploration targets: `SWARMDECK_MGG_TOUR` and `SWARMDECK_MGG_FLEET`
+in the `mgg` service; the run-8 fixes: an outward, de-duplicated local lattice, a
+bounded heading penalty, a low-gain handoff, a bounded global search, quarantined
+roadmaps re-admitted, and `no_go_zones`; MOLA grid cells in a flat hash table,
 see [performance](performance.md), and roadmap sharing between planners with live
 transforms, see "Roadmap sharing" below; exploration paths join the roadmap at
 their first linkable pose, and path ends keep room for a ground robot to turn plus

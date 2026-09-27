@@ -39,6 +39,17 @@ def map_backend_parameters(robot):
     }
 
 
+def _env_flag(name, default):
+    value = os.environ.get(name)
+    if value is None or value == "":
+        return default
+    if value.lower() in ("1", "true", "yes", "on"):
+        return True
+    if value.lower() in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"Invalid {name}: {value!r}")
+
+
 def robot_nodes(
     robot,
     frame,
@@ -86,6 +97,11 @@ def robot_nodes(
         # no planner has, so an MGG without the topic source merges nothing.
         "neighbour_pose_source": "topic",
         "neighbour_offsets": [0.0, 0.0, 0.0, 0.0],
+        # MGG's frontier tour (on) and its fleet auction (off until SwarmDeck
+        # stops leasing MGG exploration targets). SWARMDECK_MGG_TOUR=0 runs a
+        # tour-off baseline; SWARMDECK_MGG_FLEET=1 turns the auction on.
+        "tour.enabled": _env_flag("SWARMDECK_MGG_TOUR", True),
+        "fleet.enabled": _env_flag("SWARMDECK_MGG_FLEET", False),
     }
     overrides.update(planner_overrides or {})
     overrides.update(map_backend_parameters(robot))

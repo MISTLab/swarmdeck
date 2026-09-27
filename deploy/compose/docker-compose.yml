@@ -406,6 +406,9 @@ services:
       # Inter-robot transforms for roadmap sharing: cslam or ground_truth
       # (`sim-up --robot-poses`, deploy/mgg/robot_poses.py).
       SWARMDECK_ROBOT_POSES: "${SWARMDECK_ROBOT_POSES:-cslam}"
+      # MGG's frontier tour (on) and fleet auction (off); deploy/mgg/robot.launch.py.
+      SWARMDECK_MGG_TOUR: "${SWARMDECK_MGG_TOUR:-1}"
+      SWARMDECK_MGG_FLEET: "${SWARMDECK_MGG_FLEET:-0}"
     volumes:
       - ../../configs:/app/configs:ro
       - ../mgg:/app/deploy/mgg:ro

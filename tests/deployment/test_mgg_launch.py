@@ -41,6 +41,8 @@ def launch_module(monkeypatch):
         "SWARMDECK_MGG_ROBOT",
         "SWARMDECK_ROBOT_POSES",
         "SWARMDECK_PEER_NAMES",
+        "SWARMDECK_MGG_TOUR",
+        "SWARMDECK_MGG_FLEET",
     ):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("SWARMDECK_MISSION_ID", "6f6afc5c-9a34-4eb4-8243-731629872d25")
@@ -584,3 +586,42 @@ def test_hardware_launch_uses_the_same_fast_planning_root(launch_module, monkeyp
         node for node in description if getattr(node, "package", "") == "mgg_ros"
     )
     assert planner.parameters[-1]["map.mola.peer_root"].endswith("/botman_0/planning")
+
+
+def _planner_overrides(launch_module):
+    nodes = launch_module.robot_nodes(
+        "robot_1",
+        "robot_1/odom",
+        "/robot_1/odom",
+        "/tf",
+        "/tf_static",
+        "params.yaml",
+        True,
+    )
+    planner = next(node for node in nodes if getattr(node, "package", "") == "mgg_ros")
+    return planner.parameters[-1]
+
+
+def test_mgg_runs_the_tour_without_the_fleet_auction_by_default(launch_module):
+    overrides = _planner_overrides(launch_module)
+    assert overrides["tour.enabled"] is True
+    assert overrides["fleet.enabled"] is False
+
+
+@pytest.mark.parametrize(
+    ("tour", "fleet", "expected"),
+    [("0", "", (False, False)), ("1", "1", (True, True)), ("off", "on", (False, True))],
+)
+def test_mgg_tour_and_fleet_follow_the_environment(
+    launch_module, monkeypatch, tour, fleet, expected
+):
+    monkeypatch.setenv("SWARMDECK_MGG_TOUR", tour)
+    monkeypatch.setenv("SWARMDECK_MGG_FLEET", fleet)
+    overrides = _planner_overrides(launch_module)
+    assert (overrides["tour.enabled"], overrides["fleet.enabled"]) == expected
+
+
+def test_mgg_rejects_a_malformed_tour_flag(launch_module, monkeypatch):
+    monkeypatch.setenv("SWARMDECK_MGG_TOUR", "maybe")
+    with pytest.raises(ValueError, match="SWARMDECK_MGG_TOUR"):
+        _planner_overrides(launch_module)
