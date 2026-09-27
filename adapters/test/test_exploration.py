@@ -1434,15 +1434,16 @@ def test_an_ego_trajectory_failure_is_replanned_like_no_progress():
     assert is_physical_no_progress_failure(TRAJECTORY_FAILED_REASON.format(seconds=3))
 
 
-def test_mgg_ending_a_session_records_its_report_stamp():
-    """The drone's "Explore here" tells an end MGG reported before it held
-    the region by this stamp (Task 19 review I5)."""
+def test_each_session_is_numbered_and_its_end_recorded():
+    """The drone's "Explore here" counts only its own session's end (Task 19
+    review r1 R4): each start is a new session, and the session a stop
+    (the operator's or MGG's) ends is recorded once."""
     import json
 
     for status_first in (True, False):
         _, explorer = rig()
         explorer.start()
-        assert explorer.terminal_stamp_ns is None
+        first = explorer.session
         message = NS(data=json.dumps({"state": "complete", "stamp_ns": 3000000000}))
         calls = [
             lambda: explorer.on_status(message),
@@ -1450,13 +1451,14 @@ def test_mgg_ending_a_session_records_its_report_stamp():
         ]
         for call in calls if status_first else reversed(calls):
             call()
-        # The status decides the end: its stamp, whichever came first.
-        assert explorer.terminal_stamp_ns == 3000000000
+        assert explorer.ended_session == first and explorer.status == "complete"
         explorer.start_client.call_async.return_value = Future()
         explorer.pending = None
         explorer.start()
-        assert explorer.active and explorer.terminal_stamp_ns is None
+        assert explorer.active and explorer.session == first + 1
+        assert explorer.ended_session == first
+        explorer.stop()
+        assert explorer.ended_session == first + 1
     _, explorer = rig()
-    explorer.start()
-    explorer.stop()
-    assert explorer.terminal_stamp_ns is None  # an operator stop is not MGG's
+    explorer.stop()  # nothing running: no session ended
+    assert getattr(explorer, "ended_session", None) is None
