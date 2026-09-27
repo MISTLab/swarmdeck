@@ -93,8 +93,8 @@ class TeleopSetpoint:
         reach = math.hypot(dx, dy)
         if reach > self.leash_m:
             x, y = px + dx * self.leash_m / reach, py + dy * self.leash_m / reach
-        z = min(pz + self.leash_m, max(pz - self.leash_m, z))
-        if ground_z is not None:
+        if ground_z is not None and ground_z < pz:
             z = max(z, ground_z + self.clearance_m)
+        z = min(pz + self.leash_m, max(pz - self.leash_m, z))
         self._target = (x, y, z, yaw)
         return Hold(x, y, z, yaw)

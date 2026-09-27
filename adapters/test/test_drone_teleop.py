@@ -62,6 +62,23 @@ def test_move_down_stops_short_of_observed_ground_but_not_over_a_shaft():
     assert shaft.step(0.2, here, down, None).z == pytest.approx(0.62)
 
 
+@pytest.mark.parametrize("ground_z", [0.7, 3.0])
+def test_an_overhang_cell_does_not_raise_the_teleop_setpoint(ground_z):
+    here = (0, 0, 0.7, 0)
+    teleop = TeleopSetpoint()
+    teleop.start(here, now=0.0)
+    hold = teleop.step(0.2, here, TeleopCommand(0, 0, -0.4), ground_z)
+    assert hold.z == pytest.approx(0.62)
+
+
+def test_ground_clearance_never_overrides_the_vertical_leash():
+    here = (0, 0, 0.7, 0)
+    teleop = TeleopSetpoint(leash_m=0.1, clearance_m=0.5)
+    teleop.start(here, now=0.0)
+    hold = teleop.step(0.2, here, TeleopCommand(0, 0, -0.4), 0.65)
+    assert hold.z == pytest.approx(0.8)
+
+
 def test_a_late_step_moves_at_most_max_step():
     teleop = TeleopSetpoint()
     teleop.start((0.0, 0.0, 1.3, 0.0), now=0.0)
