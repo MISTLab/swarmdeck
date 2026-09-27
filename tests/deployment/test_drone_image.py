@@ -28,3 +28,9 @@ def test_the_build_environment_is_a_named_stage():
     assert re.search(
         r"^FROM ros:jazzy-perception AS deps$", DOCKERFILE.read_text(), re.M
     )
+
+
+def test_the_launch_has_its_shared_drone_configuration_in_the_image():
+    assert "COPY adapters/drone_config.py /app/adapters/drone_config.py" in (
+        DOCKERFILE.read_text()
+    )

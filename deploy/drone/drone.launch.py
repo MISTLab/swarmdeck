@@ -24,6 +24,7 @@ BROADCAST_TOPIC = "/ego/broadcast_bspline"
 SWARM_TRAJS_TEMPLATE = "drone_{drone_id}_planning/swarm_trajs"
 ROS_SRC = Path(os.environ.get("SWARMDECK_ROS_SRC", "/app/swarmdeck_ros/src"))
 sys.path.insert(0, str(ROS_SRC))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, os.environ.get("SWARMDECK_PROTOCOL_SRC", "/app/adapters/protocol"))
 
 
@@ -199,6 +200,8 @@ def generate_launch_description():
         for index, robot in enumerate(json.loads(probe_robots)):
             nodes += ego_nodes(robot, index, max_vel, 3.0)
         return LaunchDescription(nodes)
+    from adapters.drone_config import DroneConfig
+
     with open(os.environ.get("SWARMDECK_CONFIG", "/app/configs/4robot.yaml")) as stream:
         config = yaml.safe_load(stream)
     count = os.environ.get("SWARMDECK_ROBOT_COUNT") or None
@@ -206,7 +209,9 @@ def generate_launch_description():
     nodes = []
     for robot, drone_id, spec in drone_robots(config, count):
         speed = ego_speed(spec.flight, override)
-        band = config["fleet"].get("drone", {}).get("height_band_m", [0.8, 2.5])
+        band = DroneConfig.from_session(
+            config["fleet"], spec.flight, spec.footprint_radius, spec.base_height
+        ).height_band_m
         nodes += ego_nodes(
             robot,
             drone_id,

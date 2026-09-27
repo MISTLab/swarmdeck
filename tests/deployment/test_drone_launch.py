@@ -156,3 +156,32 @@ def test_ground_relative_band_is_opt_in_and_uses_the_drone_config(drone_launch):
     assert params["grid_map/flight_band_max"] == 2.5
     assert params["grid_map/base_height"] == 0.12
     assert params["fsm/report_occupied_start"]
+
+
+@pytest.mark.parametrize("block", [None, {}, {"height_band_m": [0.9, 2.1]}])
+def test_generate_launch_passes_the_same_resolved_band_as_the_adapter(
+    drone_launch, tmp_path, monkeypatch, block
+):
+    from dataclasses import replace
+    import yaml
+    from adapters.drone_config import DroneConfig
+    from swarmdeck_sim.scenario import spawn_fleet
+
+    spec = spawn_fleet.robot_spec("drone")
+    spec = replace(spec, flight=replace(spec.flight, height_band_m=(1.0, 3.0)))
+    monkeypatch.setitem(spawn_fleet.ROBOT_PROFILES, "drone", spec)
+    path = write_config(tmp_path, {"robot_1": "drone"})
+    config = yaml.safe_load(path.read_text())
+    config["fleet"]["drone"] = block
+    path.write_text(yaml.safe_dump(config))
+    monkeypatch.delenv("SWARMDECK_DRONE_ROBOTS", raising=False)
+    monkeypatch.setenv("SWARMDECK_CONFIG", str(path))
+    params = drone_launch.generate_launch_description()[0].parameters[0]
+    resolved = DroneConfig.from_session(
+        config["fleet"], spec.flight, spec.footprint_radius, spec.base_height
+    )
+    assert params["grid_map/flight_band_enabled"]
+    assert (params["grid_map/flight_band_min"], params["grid_map/flight_band_max"]) == (
+        resolved.height_band_m
+    )
+    assert params["grid_map/base_height"] == resolved.base_height_m

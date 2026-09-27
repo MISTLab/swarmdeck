@@ -445,6 +445,7 @@ services:
       - ../dds:/app/deploy/dds:ro
       - ../../swarmdeck_ros/src:/app/swarmdeck_ros/src:ro
       - ../../adapters/protocol:/app/adapters/protocol:ro
+      - ../../adapters/drone_config.py:/app/adapters/drone_config.py:ro
     command: ["bash", "-lc", "source /opt/ros/jazzy/setup.bash && source /opt/ego/install/setup.bash && exec ros2 launch /app/deploy/drone/drone.launch.py"]
     depends_on:
       sim:

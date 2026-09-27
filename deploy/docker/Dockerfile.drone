@@ -35,6 +35,7 @@ RUN source /opt/ros/jazzy/setup.bash \
 # ----------------------------------------------------------------- runtime
 FROM deps
 COPY --from=build /opt/ego/install /opt/ego/install
+COPY adapters/drone_config.py /app/adapters/drone_config.py
 COPY deploy/drone /app/deploy/drone
 COPY deploy/dds /app/deploy/dds
 WORKDIR /app
