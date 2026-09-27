@@ -1866,6 +1866,7 @@ def test_cli_runs_and_closes_both_product_processes(tmp_path):
             time.sleep(0.05)
         else:
             raise AssertionError("both products were not published")
+        assert not list((peer / "mola/components").glob("*.sdpg"))
         requests = runtime_requests(tmp_path)
         assert {r["planner_only"] for r in requests if r.get("op") == "apply"} == {
             False,
@@ -1906,3 +1907,16 @@ def test_parked_rebuild_reuses_unchanged_planner_artifact_and_index(tmp_path):
         assert len(runtime_requests(tmp_path)) == 4
     finally:
         worker.close()
+
+
+def test_archival_loop_does_not_carve_unused_planner_grids(monkeypatch):
+    calls = []
+    monkeypatch.setattr(worker_module.os, "nice", lambda n: None)
+    monkeypatch.setattr(worker_module.signal, "signal", lambda *args: None)
+    monkeypatch.setattr(
+        worker_module,
+        "MolaWorker",
+        lambda **kw: SimpleNamespace(run_forever=lambda: calls.append(kw)),
+    )
+    worker_module._run_archival_worker({"planner_maps": True, "mission_id": MISSION})
+    assert calls == [{"planner_maps": False, "mission_id": MISSION}]

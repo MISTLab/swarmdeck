@@ -451,3 +451,13 @@ planning query. UI/archive readers keep the original `<peer>/mola` root.
 botman and other onboard deployments use the same fast root, without hardware
 message changes. Deploy mapping worker, bridge and launch configuration together;
 an older worker cannot populate the newly selected planning root.
+
+The bridge selects its product storage with `SWARMDECK_PLANNING_PRODUCT_ROOT`
+(relative to the real peer root, or absolute). By default it selects
+`<peer>/planning` when `SWARMDECK_MOLA_PLANNER_MAPS=true` (the compose default),
+and `<peer>` when disabled, advertising `<selected-root>/mola/index.json`.
+Epoch fencing always reads the real peer root. Disabling planner products
+preserves archival authority/transforms, but does not provide MGG grids.
+The archival process does not carve unused planner grids; only the fast process
+produces `.sdpg`. UI/server geometry uses metric products/raw captures, not the
+archival planner grid.

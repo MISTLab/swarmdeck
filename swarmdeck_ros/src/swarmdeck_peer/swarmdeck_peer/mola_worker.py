@@ -1174,7 +1174,7 @@ def _terminate_worker(_signal, _frame):
 def _run_archival_worker(options):
     signal.signal(signal.SIGTERM, _terminate_worker)
     os.nice(10)  # Fast planner subprocesses stay at the normal CPU priority.
-    MolaWorker(**options).run_forever()
+    MolaWorker(**{**options, "planner_maps": False}).run_forever()
 
 
 def run_product_workers(options):

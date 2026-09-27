@@ -392,6 +392,15 @@ def transform_pose(transform):
     return result
 
 
+def planning_product_root(peer_root):
+    """Storage selection only: epoch fencing always uses the real peer root."""
+    enabled = os.environ.get("SWARMDECK_MOLA_PLANNER_MAPS", "true").lower() == "true"
+    relative = os.environ.get("SWARMDECK_PLANNING_PRODUCT_ROOT") or (
+        "planning" if enabled else "."
+    )
+    return Path(peer_root) / relative
+
+
 class Bridge(Node):
     def __init__(self):
         super().__init__("onboard_mapper")
@@ -1572,7 +1581,9 @@ class Bridge(Node):
                 # paired with the frame state of the revision it was built
                 # from; a revision without a product is never advertised.
                 product = read_published_product(
-                    self.root, product_dir="planning/mola", memo=self._product_memo
+                    self.root,
+                    product_dir=planning_product_root(self.root) / "mola",
+                    memo=self._product_memo,
                 )
                 selected = product_authority_key(self.core, product)
                 if selected is not None:
@@ -1642,9 +1653,7 @@ class Bridge(Node):
         # logs an *actual* send gap on its own terms.
         # Refresh diagnostics even when re-sending an older product authority.
         # Copy rather than mutate the cached authority used by the send thread.
-        worker_status = read_worker_status(
-            self.root / "planning"
-        ) or read_worker_status(self.root)
+        worker_status = read_worker_status(planning_product_root(self.root))
         if "peer_slam" in message:
             message = {
                 **message,

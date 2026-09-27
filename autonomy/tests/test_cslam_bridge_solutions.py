@@ -1799,6 +1799,7 @@ def test_worker_budget_error_reaches_robot_state_on_cached_authority(
     from adapters.navigation_display import live_state
     from swarmdeck_server.fleet.registry import Registry
 
+    monkeypatch.setenv("SWARMDECK_MOLA_PLANNER_MAPS", "false")
     peer = tmp_path / MISSION / "robot_0"
     write_snapshot(peer, "a" * 64, [manifest("component:a", 1)])
     (tmp_path / "over-budget").touch()
@@ -1894,3 +1895,14 @@ def test_peer_slam_rejects_invalid_product_error(error):
 def test_planning_product_and_authority_cadences_fit_freshness_budget(bridge_module):
     assert bridge_module.PRODUCT_SNAPSHOT_PERIOD_S == 0.25
     assert bridge_module.AUTHORITY_HEARTBEAT_PERIOD_S == 0.25
+
+
+@pytest.mark.parametrize("enabled,relative", [("true", "planning"), ("false", ".")])
+def test_planning_product_root_configuration(
+    bridge_module, monkeypatch, tmp_path, enabled, relative
+):
+    monkeypatch.delenv("SWARMDECK_PLANNING_PRODUCT_ROOT", raising=False)
+    monkeypatch.setenv("SWARMDECK_MOLA_PLANNER_MAPS", enabled)
+    assert bridge_module.planning_product_root(tmp_path) == tmp_path / relative
+    monkeypatch.setenv("SWARMDECK_PLANNING_PRODUCT_ROOT", "custom")
+    assert bridge_module.planning_product_root(tmp_path) == tmp_path / "custom"

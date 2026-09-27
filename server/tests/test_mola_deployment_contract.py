@@ -166,3 +166,11 @@ def test_every_peer_launch_receives_the_mission_gc_settings():
         env = service["environment"]
         for key, value in expected.items():
             assert env[key] == value
+
+
+def test_robot_peer_defaults_to_fast_planning_products():
+    for service in ("peer_mapping", "peer_mola_mapping"):
+        assert (
+            _peer_service(service)["environment"]["SWARMDECK_MOLA_PLANNER_MAPS"]
+            == "${SWARMDECK_MOLA_PLANNER_MAPS:-true}"
+        )
