@@ -139,3 +139,34 @@ def test_trip_without_height_is_refused_and_logged(fleet):
     a[0].record_trip()
     assert not a[0].local and not a[1]
     assert any("altitude" in warning for warning in a[2])
+
+
+def test_fleet_report_before_authority_is_projected_when_authority_arrives(fleet):
+    _, (a, b) = fleet
+    a[0].record_trip()
+    wire = next(
+        msg for topic, msg, _ in a[1] if topic == "/swarmdeck/terrain_exclusions"
+    )
+    b[0].authority.current = lambda: None
+    b[0].receive(wire)
+    assert b[0].sources
+    b[0].authority.current = lambda: b[3]
+    b[0].tick()
+    assert b[1][-1][1].poses[0].position.x == -9.0
+
+
+def test_authority_gap_holds_projection_but_never_past_receipt_ttl(fleet):
+    now, (a, b) = fleet
+    a[0].record_trip()
+    wire = next(
+        msg for topic, msg, _ in a[1] if topic == "/swarmdeck/terrain_exclusions"
+    )
+    b[0].receive(wire)
+    before = b[1][-1][1]
+    b[0].authority.current = lambda: None
+    now[0] += 10
+    b[0].tick()
+    assert b[1][-1][1] is before
+    now[0] += 590
+    b[0].tick()
+    assert b[1][-1][1].poses == []

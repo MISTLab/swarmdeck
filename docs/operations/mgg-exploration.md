@@ -811,3 +811,8 @@ stamp, at a 0.25 s authority cadence. See `mola-runtime.md` for retention, epoch
 fencing, resource bounds and coupled deployment requirements. A cold start still
 needs its first complete carve; the latency improvement applies once an
 accumulator exists.
+
+Fleet terrain reports are retained before mapping authority arrives, with expiry
+fixed at receipt. A brief authority gap holds the last valid projected discs
+until their original TTL; an authoritative mission/participant/frame change
+revalidates them. Trips without a finite altitude are not recorded.

@@ -32,6 +32,7 @@ class TerrainExclusions:
         self.pose_type, self.array_type, self.string_type = Pose, PoseArray, String
         self.clock, self.wall_clock = time.monotonic, time.time
         self.sources = {}
+        self.projected = {}
         self.local = []
         self.last_projection = None
         self.warned = set()
@@ -60,8 +61,9 @@ class TerrainExclusions:
             )
             coordinate_frame = "deployment:" + raw["mission_id"]
         if self.mission != raw["mission_id"]:
-            self.sources.clear()
-            self.local.clear()
+            if self.mission is not None:
+                self.projected.clear()
+                self.local.clear()
             self.mission = raw["mission_id"]
         return raw, coordinate_frame, transform
 
@@ -111,17 +113,9 @@ class TerrainExclusions:
         try:
             if len(message.data) > 65536:
                 return
-            context = self._transform()
-            if context is None:
-                self._warn("map transform unavailable for fleet report")
-                return
-            raw, _, _ = context
             value = json.loads(message.data)
-            robot = value["robot_id"]
-            if (
-                value["mission_id"] != raw["mission_id"]
-                or robot not in raw["participants"]
-            ):
+            robot, mission = value["robot_id"], value["mission_id"]
+            if not isinstance(robot, str) or not isinstance(mission, str):
                 return
             zones = []
             for zone in value["zones"]:
@@ -137,7 +131,7 @@ class TerrainExclusions:
                 remaining = min(TTL_S, expiry - self.wall_clock())
                 if remaining > 0:
                     zones.append((frame, center, self.clock() + remaining))
-            self.sources[robot] = zones
+            self.sources[robot] = (mission, zones)
             self.tick()
         except (KeyError, TypeError, ValueError, OverflowError):
             return
@@ -149,16 +143,34 @@ class TerrainExclusions:
             self.local = active_local
             if context is not None:
                 self._publish_local(context[0])
-        centers = []
-        for robot, zones in list(self.sources.items()):
+        centers, projected_now = [], {}
+        for robot, (mission, zones) in list(self.sources.items()):
             zones = [z for z in zones if z[2] > self.clock()]
-            self.sources[robot] = zones
+            if not zones or (
+                context is not None
+                and (
+                    mission != context[0]["mission_id"]
+                    or robot not in context[0]["participants"]
+                )
+            ):
+                del self.sources[robot]
+                continue
+            self.sources[robot] = (mission, zones)
             for frame, center, _ in zones:
-                if context is None or frame != context[1]:
+                key = (mission, robot, frame, center)
+                if context is None:
+                    projected = self.projected.get(key)
+                    if projected is None:
+                        continue
+                elif frame != context[1]:
                     self._warn(f"no transform from {frame} to {self.frame}")
                     continue
-                projected = np.linalg.solve(context[2], np.array([*center, 1.0]))
-                centers.append(tuple(float(v) for v in projected[:3]))
+                else:
+                    point = np.linalg.solve(context[2], np.array([*center, 1.0]))
+                    projected = tuple(float(v) for v in point[:3])
+                centers.append(projected)
+                projected_now[key] = projected
+        self.projected = projected_now
         projection = tuple(sorted(centers))
         if projection == self.last_projection:
             return
