@@ -308,9 +308,16 @@ class FlightSupervisor:
             self._alert("setpoints_lost", "warn", "Trajectory setpoints lost; hovering")
         else:
             self._clear("setpoints_lost")
+        verdict = self._verdict
+        if state == LANDING and verdict.action == LAND_NOW:
+            site_x, site_y, _ground = self._landing_site
+            x, y, _z, _yaw = inputs.pose
+            if math.hypot(x - site_x, y - site_y) > LANDING_SITE_TOLERANCE_M:
+                return self._emergency(
+                    inputs, "battery critical during landing approach"
+                )
         if state in (LANDING, EMERGENCY_LANDING):
             return self._descend(inputs, dt)
-        verdict = self._verdict
         if verdict.action == LAND_NOW:
             return self._emergency(inputs, "battery critical")
         if state == TAKING_OFF:
@@ -408,11 +415,6 @@ class FlightSupervisor:
         site_x, site_y, ground = self._landing_site
         x, y, z, _yaw = inputs.pose
         _sx, _sy, z_set, yaw_set = self._setpoint
-        if self.state == LANDING and (
-            math.hypot(x - site_x, y - site_y) > LANDING_SITE_TOLERANCE_M
-        ):
-            self._reset_descent()
-            return [self._hold(site_x, site_y, z_set, yaw_set)]
         if self._descent_z is None or z <= self._descent_z - LANDING_PROGRESS_M:
             self._descent_z = z
             self._descent_since = inputs.now
@@ -422,25 +424,29 @@ class FlightSupervisor:
         )
         # A low vertical speed also occurs when the drone is blocked in midair.
         # Observed ground lets us distinguish that from a real touchdown.
-        if (
-            ground is not None
-            and z > ground + self.config.base_height_m + TOUCHDOWN_HEIGHT_M
-            and inputs.now - self._descent_since >= LANDING_STALL_S
-        ):
+        if not near_ground and inputs.now - self._descent_since >= LANDING_STALL_S:
             if self.state == LANDING:
                 self._alert(
                     "no_safe_ground",
                     "critical",
-                    "Landing stalled above observed ground; hovering",
+                    "Landing stalled away from observed ground; hovering",
                 )
+                if self._verdict.action == LAND_NOW:
+                    return self._emergency(
+                        inputs, "battery critical during stalled landing"
+                    )
                 return self.stop(inputs)
             if not self._landing_stalled:
                 self._alert(
                     "no_safe_ground",
                     "critical",
-                    "Emergency landing stalled above observed ground",
+                    "Emergency landing stalled away from observed ground",
                 )
                 self._landing_stalled = True
+        if self.state == LANDING and (
+            math.hypot(x - site_x, y - site_y) > LANDING_SITE_TOLERANCE_M
+        ):
+            return [self._hold(site_x, site_y, z_set, yaw_set)]
         floor = (
             ground + self.config.base_height_m - 0.3
             if ground is not None

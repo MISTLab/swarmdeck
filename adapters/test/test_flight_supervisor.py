@@ -303,7 +303,7 @@ def test_landing_stuck_above_observed_ground_hovers_and_alerts_without_disarming
     assert holds(actions) == [Hold(0, 0, 1.3, 0)]
     alert = next(a for a in sup.alerts() if a.code == "no_safe_ground")
     assert alert.level == "critical"
-    assert "Landing stalled above observed ground" in alert.message
+    assert "Landing stalled away from observed ground" in alert.message
 
 
 def test_slow_descent_progress_restarts_the_landing_stall_window():
@@ -353,7 +353,7 @@ def test_emergency_after_stalled_landing_preserves_nearby_ground(distance):
         assert sup.state == EMERGENCY_LANDING
     alerts = [a for a in sup.alerts() if a.code == "no_safe_ground"]
     assert len(alerts) == 1 and alerts[0].level == "critical"
-    assert alerts[0].message == "Emergency landing stalled above observed ground"
+    assert alerts[0].message == "Emergency landing stalled away from observed ground"
     # A persistent stall does not create a new alert on every tick.
     sup.tick(inputs(t + 0.2, pose=pose, armed=True))
     assert next(a for a in sup.alerts() if a.code == "no_safe_ground") is alerts[0]
@@ -365,6 +365,48 @@ def test_emergency_after_stalled_landing_preserves_nearby_ground(distance):
             break
     assert Arm(False) in actions and sup.state == LANDED
     assert "no_safe_ground" not in [a.code for a in sup.alerts()]
+
+
+def test_critical_battery_during_sideways_landing_approach_lands_in_place():
+    sup = supervisor()
+    t = fly(sup)
+    pose = (2, 0, 1.3, 0)
+    sup.land(inputs(t, pose=pose), SAFE)
+    sup.battery.charge = 0.02
+    actions = sup.tick(inputs(t + 0.2, pose=pose, armed=True))
+    assert sup.state == EMERGENCY_LANDING
+    assert CancelRoute() in actions and LeaveFleet() in actions
+    assert holds(actions) == [Hold(*pose)]
+    assert Arm(False) not in actions
+
+
+@pytest.mark.parametrize(
+    "pose, critical",
+    [
+        ((2, 0, 1.3, 0), False),
+        ((0, 0, GROUND - 0.2, 0), False),
+        ((0, 0, GROUND - 0.2, 0), True),
+    ],
+)
+def test_landing_stall_covers_sideways_approach_and_below_observed_ground(
+    pose, critical
+):
+    sup = supervisor()
+    t = fly(sup)
+    sup.land(inputs(t, pose=pose), SAFE)
+    sup.tick(inputs(t + 0.2, pose=pose, armed=True))
+    if critical:
+        sup.battery.charge = 0.02
+    actions = sup.tick(inputs(t + 19.0, pose=pose, armed=True))
+    assert sup.state == LANDING
+    assert Arm(False) not in actions
+    actions = sup.tick(inputs(t + 20.3, pose=pose, armed=True))
+    assert sup.state == (EMERGENCY_LANDING if critical else FLYING)
+    assert holds(actions) == [Hold(*pose)]
+    assert CancelRoute() in actions and Arm(False) not in actions
+    assert (
+        next(a for a in sup.alerts() if a.code == "no_safe_ground").level == "critical"
+    )
 
 
 def test_emergency_away_from_last_landing_site_uses_unknown_ground_behavior():
