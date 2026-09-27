@@ -104,6 +104,8 @@ LEVEL_DEPTH_MARGIN_M = 0.5
 LEVEL_RADIUS_MARGIN_M = 1.0
 LEVEL_MIN_RETURNS = 3
 LEVEL_SURFACE_M = 0.1
+# ... spread at least this far in both x and y: a floor, not a wall.
+LEVEL_MIN_SPREAD_M = 0.3
 CLIMB_FILTER_TAU_S = 0.5
 
 
@@ -710,14 +712,27 @@ class DroneBridge(RobotBridge):
             & (z < underside)
             & (z >= underside - depth)
         )
-        heights = np.sort(z[near])
-        if len(heights) < LEVEL_MIN_RETURNS:
+        candidates = points[near]
+        if len(candidates) < LEVEL_MIN_RETURNS:
             return None
-        counts = np.searchsorted(heights, heights, side="right") - np.searchsorted(
-            heights, heights - LEVEL_SURFACE_M, side="left"
-        )
-        surfaces = heights[counts >= LEVEL_MIN_RETURNS]
-        return float(surfaces[-1]) if len(surfaces) else None
+        candidates = candidates[np.argsort(-candidates[:, 2])]
+        # From the highest down, in LEVEL_SURFACE_M layers: the first layer
+        # of enough returns spread out in x and y (a floor, not a wall).
+        top = candidates[0, 2]
+        while True:
+            layer = candidates[
+                (candidates[:, 2] <= top) & (candidates[:, 2] > top - LEVEL_SURFACE_M)
+            ]
+            if len(layer) >= LEVEL_MIN_RETURNS:
+                spread = layer[:, :2].max(axis=0) - layer[:, :2].min(axis=0)
+                if np.all(spread >= LEVEL_MIN_SPREAD_M):
+                    # The median: a wall's lowest returns in the layer do
+                    # not lift the floor's height.
+                    return float(np.median(layer[:, 2]))
+            lower = candidates[candidates[:, 2] <= top - LEVEL_SURFACE_M]
+            if not len(lower):
+                return None
+            top = lower[0, 2]
 
     def _band_clamp(self, point):
         """`point` (a scouting goal) moved vertically into the height band

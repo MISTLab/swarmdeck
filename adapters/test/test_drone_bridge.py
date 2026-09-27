@@ -1594,3 +1594,19 @@ def test_a_remembered_upper_floor_above_the_goal_is_not_its_ground(
     assert bridge._goal_handle.waypoints[-1][2] == pytest.approx(
         -4.0 + config.base_height_m + config.height_band_m[0]
     )
+
+
+def test_a_wall_beside_the_drone_is_not_its_level(
+    drone_module, sim_module, monkeypatch
+):
+    """Found in fix round 6: a wall's returns just below the drone formed a
+    'surface' of 3 returns within 0.1 m, so the level jumped to the wall's
+    height. A level needs a surface spread out in x and y, as a floor is."""
+    bridge = make_bridge(drone_module, sim_module)
+    wall = plane_xz(1.0, -3.0, 3.0, -1.0, 3.0)
+    cloud = np.vstack([wall, plane(0.0, -2.0, 2.0, -2.0, 0.9)])
+    scan(bridge, drone_module, monkeypatch, cloud, (0.0, 0.0, 1.3))
+    assert bridge._level_ground == pytest.approx(0.0)
+    # A wall alone is no level: the last one stands.
+    scan(bridge, drone_module, monkeypatch, wall, (0.0, 0.0, 1.3))
+    assert bridge._level_ground == pytest.approx(0.0)
