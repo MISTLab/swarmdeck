@@ -778,9 +778,15 @@ class MggExploration:
             return
         failure_reason = getattr(self.bridge, "_nav_failure_reason", None)
         tilted = isinstance(failure_reason, str) and "tilt" in failure_reason.lower()
-        if getattr(self.bridge, "_nav_quiet_unknown", False) is True or not (
+        quiet_generation = getattr(self.bridge, "_nav_quiet_unknown_generation", None)
+        quiet_for_goal = getattr(self.bridge, "_nav_quiet_unknown", False) is True and (
+            type(quiet_generation) is not int or quiet_generation == goal_generation
+        )
+        if not (
             is_physical_no_progress_failure(failure_reason)
-            or is_recoverable_controller_failure(failure_reason)
+            or (
+                is_recoverable_controller_failure(failure_reason) and not quiet_for_goal
+            )
         ):
             detail = (
                 str(failure_reason).strip()

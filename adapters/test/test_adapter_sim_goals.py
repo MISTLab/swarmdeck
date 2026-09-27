@@ -503,3 +503,54 @@ def test_sim_pending_goal_reports_active(sim_module):
     assert bridge.nav_status == "active"
     assert bridge.set_nav_status_if_current(3, "active") is True
     assert bridge.nav_status == "active"
+
+
+@pytest.mark.parametrize(
+    "event, expected_generation",
+    [
+        ("request_error", 5),
+        ("stale_request_error", 4),
+        ("unmonitored_accept", 5),
+        ("stale_unmonitored_accept", 4),
+        ("result_error", 5),
+        ("stale_result_error", 4),
+        ("unknown_status", 5),
+        ("stale_unknown_status", 4),
+        ("stalled_result_error", 5),
+        ("stalled_unknown_status", 5),
+        ("cancel_error", 5),
+        ("route_cancel_error", 5),
+    ],
+)
+def test_sim_unknown_monitoring_records_the_affected_goal(
+    sim_module, event, expected_generation
+):
+    bridge = _bridge(sim_module)
+    bridge._goal_generation = 5
+    handle = MagicMock()
+    handle.accepted = True
+    bridge._goal_handle = handle
+    bridge.nav_status = "active"
+    generation = 4 if event.startswith("stale_") else 5
+    error = RuntimeError("monitoring lost")
+
+    if event.endswith("request_error"):
+        bridge._goal_response(_ImmediateFuture(error), generation)
+    elif event.endswith("unmonitored_accept"):
+        handle.get_result_async.side_effect = error
+        bridge._goal_response(_ImmediateFuture(handle), generation)
+    elif event in ("cancel_error", "route_cancel_error"):
+        handle.cancel_goal_async.side_effect = error
+        if event == "cancel_error":
+            bridge._cancel_nav()
+            assert bridge._goal_generation == 6
+        else:
+            assert bridge._fail_route_progress(5, "no progress along the route")
+    else:
+        if event.startswith("stalled_"):
+            bridge._route_stalled_handle = handle
+        outcome = error if event.endswith("result_error") else SimpleNamespace(status=0)
+        bridge._goal_result(_ImmediateFuture(outcome), generation, handle)
+
+    assert bridge._nav_quiet_unknown is True
+    assert getattr(bridge, "_nav_quiet_unknown_generation", None) == expected_generation

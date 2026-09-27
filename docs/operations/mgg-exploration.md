@@ -97,9 +97,11 @@ recognised controller rejection/patience failures release the reservation and
 enter the same bounded recovery. The controller class includes
 `FAILED_TO_MAKE_PROGRESS`, `Controller patience exceeded`, `No valid trajectories`
 and `NO_VALID_CONTROL` / `No valid control`. Typed Nav2 results are decoded using
-the installed action constants; a bare `error_code=104` also identifies the
-message-less FollowPath patience failure seen in run 10b. These controller
-failures do not by themselves prove a physical stall or label terrain.
+the installed action constants. A FollowPath `error_code=104` segment, if present,
+is recognised with or without a preceding semicolon-separated message, including
+the message-less patience failure seen in run 10b. Humble's FollowPath has no
+`error_code`, so only textual diagnostics apply there. These controller failures
+do not by themselves prove a physical stall or label terrain.
 
 The default permits two replacement paths, which means at most three failed
 movement attempts including the original path, shared across both failure
@@ -120,7 +122,15 @@ telemetry and included in retry/exhaustion logs.
 
 Terminal tilt limits still record the terrain trip and stop exploration.
 Transport, ownership and goal-generation failures, cancellations, and unknown
-or unavailable reasons do not acquire movement retries. The operator can press
+or unavailable reasons do not acquire movement retries. In simulation, a
+lost-monitoring or unknown-status latch also makes a controller-class failure
+terminal when its recorded goal generation matches the failing goal; a latch
+without goal identity is treated as applying to the current goal. A latch from
+an earlier goal does not block controller retries, and this gate never applies
+to physical no-progress or tilted-recovery failures. Controller-class failures
+at terminal tilt still record the trip and stop, regardless of the latch's age.
+The latch still suppresses simulation's automatic reverse recovery as before.
+The operator can press
 Explore again to begin a new session after correcting the cause.
 
 One exception to the recovery deadline: the robot stands inside a no-go zone

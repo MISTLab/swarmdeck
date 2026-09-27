@@ -6,9 +6,10 @@ import re
 def is_recoverable_controller_failure(reason) -> bool:
     """Recognize controller rejection/patience, not proof of a physical stall.
 
-    The bare 104 fallback covers FollowPath results from the deployed Nav2
-    controller that omit their message. Other numeric codes require the
-    installed action's typed constant to be decoded below.
+    A FollowPath error_code=104 segment, if present, matches with or without
+    a preceding semicolon-separated message. Other numeric codes require the
+    installed action's typed constant to be decoded below. Humble's FollowPath
+    has no error_code, so only textual diagnostics apply there.
     """
     return bool(
         isinstance(reason, str)

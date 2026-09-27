@@ -60,6 +60,7 @@ from adapters.runtime import (
     yaw_of,
 )
 from adapters.session import run_adapter_session
+from adapters.exploration import is_physical_no_progress_failure
 from adapters.navigation_result import (
     is_recoverable_controller_failure,
     navigation_failure_reason,
@@ -343,9 +344,11 @@ class RobotBridge(
         self._nav_execution_enabled = False
         self._last_link_at = 0.0
         self._pending_drive = None
-        # Lost action monitoring still suppresses automatic reverse recovery;
-        # it no longer blocks ownership while the velocity relay is closed.
+        # Lost action monitoring latches off automatic reverse recovery.
+        # Its goal generation also fences controller-class exploration retries,
+        # but does not change physical no-progress or tilted recovery.
         self._nav_quiet_unknown = False
+        self._nav_quiet_unknown_generation = None
         # The FollowPath handle the route progress watchdog cancelled. Its late
         # CANCELED result must not overwrite the failure recorded for it.
         self._route_stalled_handle = None
@@ -719,12 +722,19 @@ class RobotBridge(
             future.add_done_callback(lambda done: self._goal_response(done, generation))
             return generation
 
+    def _mark_nav_quiet_unknown(self, generation: int) -> None:
+        self._nav_quiet_unknown = True
+        previous = getattr(self, "_nav_quiet_unknown_generation", None)
+        # A late callback from an older goal must not erase a current latch.
+        if type(previous) is not int or generation > previous:
+            self._nav_quiet_unknown_generation = generation
+
     def _goal_response(self, future, generation: int) -> None:
         try:
             handle = future.result()
         except Exception as exc:
             with self._goal_lock:
-                self._nav_quiet_unknown = True
+                self._mark_nav_quiet_unknown(generation)
                 if generation != self._goal_generation:
                     return
                 self.node.get_logger().error(f"[{self.id}] goal request failed: {exc}")
@@ -745,7 +755,7 @@ class RobotBridge(
                             lambda done: self._goal_result(done, generation, handle)
                         )
                     except Exception:
-                        self._nav_quiet_unknown = True
+                        self._mark_nav_quiet_unknown(generation)
                 return
             if not handle.accepted:
                 self.node.get_logger().warn(f"[{self.id}] navigation goal rejected")
@@ -762,7 +772,7 @@ class RobotBridge(
                     lambda done: self._goal_result(done, generation, handle)
                 )
             except Exception:
-                self._nav_quiet_unknown = True
+                self._mark_nav_quiet_unknown(generation)
                 try:
                     handle.cancel_goal_async()
                 except Exception:
@@ -786,33 +796,33 @@ class RobotBridge(
                 try:
                     status = future.result().status
                 except Exception:
-                    self._nav_quiet_unknown = True
+                    self._mark_nav_quiet_unknown(generation)
                     return
                 if status not in {
                     GoalStatus.STATUS_SUCCEEDED,
                     GoalStatus.STATUS_CANCELED,
                     GoalStatus.STATUS_ABORTED,
                 }:
-                    self._nav_quiet_unknown = True
+                    self._mark_nav_quiet_unknown(generation)
                 return
             if generation != self._goal_generation:
                 try:
                     status = future.result().status
                 except Exception:
-                    self._nav_quiet_unknown = True
+                    self._mark_nav_quiet_unknown(generation)
                     return
                 if status not in {
                     GoalStatus.STATUS_SUCCEEDED,
                     GoalStatus.STATUS_CANCELED,
                     GoalStatus.STATUS_ABORTED,
                 }:
-                    self._nav_quiet_unknown = True
+                    self._mark_nav_quiet_unknown(generation)
                 return
             try:
                 outcome = future.result()
                 status = outcome.status
             except Exception as exc:
-                self._nav_quiet_unknown = True
+                self._mark_nav_quiet_unknown(generation)
                 self.node.get_logger().error(
                     f"[{self.id}] navigation result failed: {exc}"
                 )
@@ -830,7 +840,7 @@ class RobotBridge(
                 GoalStatus.STATUS_CANCELED,
                 GoalStatus.STATUS_ABORTED,
             }:
-                self._nav_quiet_unknown = True
+                self._mark_nav_quiet_unknown(generation)
             self._finish_goal(
                 terminal,
                 generation,
@@ -850,7 +860,15 @@ class RobotBridge(
         self._nav_failure_reason = reason if status == "failed" else None
         self._reset_route_watchdog()
         exploration = getattr(self, "exploration", None)
-        if status == "failed" and not self._nav_quiet_unknown:
+        if status == "failed" and (
+            not self._nav_quiet_unknown
+            or (
+                is_recoverable_controller_failure(reason)
+                and not is_physical_no_progress_failure(reason)
+            )
+        ):
+            # A monitoring latch must not hide terminal tilt on a controller
+            # rejection. Physical recovery retains its existing latch behavior.
             attitude = self._attitude_sample()
             tilted = (
                 attitude is not None
@@ -875,7 +893,7 @@ class RobotBridge(
                     f"{math.degrees(guard.terminal):.0f}° terminal limit"
                 )
                 tilt_failure = True
-            if tilted or tilt_failure:
+            if not self._nav_quiet_unknown and (tilted or tilt_failure):
                 self.node.get_logger().warn(
                     f"[{self.id}] skipping wedge escape: "
                     + ("tilt failure" if tilt_failure else "roll or pitch exceeds 8°")
@@ -887,7 +905,7 @@ class RobotBridge(
                         if reason
                         else "tilted recovery; replanning"
                     )
-            elif not (
+            elif not self._nav_quiet_unknown and not (
                 getattr(exploration, "active", False)
                 and is_recoverable_controller_failure(reason)
             ):
@@ -954,7 +972,7 @@ class RobotBridge(
             try:
                 handle.cancel_goal_async()
             except Exception:
-                self._nav_quiet_unknown = True
+                self._mark_nav_quiet_unknown(generation)
             self._route_stalled_handle = handle
             self.node.get_logger().warn(
                 f"[{self.id}] {reason}; cancelling the route as a controller "
@@ -1098,12 +1116,13 @@ class RobotBridge(
     def _cancel_nav(self) -> int:
         with self._goal_lock:
             self._hold_goal_motion()
+            cancelled_generation = self._goal_generation
             self._goal_generation += 1  # Ignore callbacks from superseded goals.
             if self._goal_handle is not None:
                 try:
                     self._goal_handle.cancel_goal_async()
                 except Exception:
-                    self._nav_quiet_unknown = True
+                    self._mark_nav_quiet_unknown(cancelled_generation)
             self._goal_handle = None
             self._nav_failure_reason = None
             self._reset_route_watchdog()
