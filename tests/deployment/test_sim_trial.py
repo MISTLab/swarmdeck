@@ -357,14 +357,16 @@ def test_analyze_scores_a_saved_run_and_pairs_runs(tmp_path):
             "sim_s": 0.0,
             "cells": 1,
             "area_m2": 0.04,
-            "unplaced_robots": ["robot_1"],
+            "placed_robots": ["robot_0"],
+            "unplaced_robots": {"robot_1": "not in the fleet"},
         },
         {
             "snapshot": "0060",
             "sim_s": 60.0,
             "cells": 3,
             "area_m2": 0.12,
-            "unplaced_robots": ["robot_1"],
+            "placed_robots": ["robot_0"],
+            "unplaced_robots": {"robot_1": "not in the fleet"},
         },
     ]
     assert saved["stuck_robot_minutes"] == 1  # parked for the whole minute
@@ -852,6 +854,65 @@ def test_a_failed_final_snapshot_marks_the_coverage_stale(tmp_path):
     assert saved["final_coverage_snapshot"] == "0000"
     assert saved["final_area_m2"] == 0.04
     assert "STALE" in sim_trial.summary_line(result)
+
+
+def final_fleet(run, change):
+    path = run / "snapshots" / "0060" / "fleet.json"
+    fleet = json.loads(path.read_text())
+    change(fleet)
+    path.write_text(json.dumps(fleet))
+
+
+def drop_transform(fleet):
+    del fleet["robots"][0]["live_mapping"]["T_component_navigation"]
+
+
+def other_component(fleet):
+    fleet["robots"][0]["live_mapping"]["component_id"] = "component:b"
+
+
+@pytest.mark.parametrize(
+    "change, reason",
+    [
+        (
+            lambda fleet: fleet.update(robots=[], error="timed out"),
+            "robot_0 placement: fleet read failed: timed out",
+        ),
+        (lambda fleet: fleet.update(robots=[]), "robot_0 placement: not in the fleet"),
+        (drop_transform, "robot_0 placement: no T_component_navigation"),
+        (
+            other_component,
+            "robot_0 placement: component:b not in the snapshot",
+        ),
+    ],
+)
+def test_final_coverage_without_placement_is_stale_not_zero(tmp_path, change, reason):
+    run = tmp_path / "a"
+    run.mkdir()
+    _write_run(run, floor_x=0.0)
+    final_fleet(run, change)
+    sim_trial.analyze(run)
+    saved = json.loads((run / "metrics.json").read_text())
+    assert saved["complete"] is False
+    assert saved["coverage_stale"] is True
+    assert saved["final_snapshot_error"] == f"snapshot 0060: {reason}"
+    assert (
+        saved["coverage"][-1]["unplaced_robots"]["robot_0"]
+        == reason.split("placement: ")[1]
+    )
+
+
+def test_a_placed_robot_with_no_floor_is_a_legitimate_zero(tmp_path):
+    run = tmp_path / "a"
+    run.mkdir()
+    _write_run(run, floor_x=0.0)
+    np.save(run / "snapshots" / "0060" / "robot_0" / "c.npy", np.zeros((0, 3)))
+    sim_trial.analyze(run)
+    saved = json.loads((run / "metrics.json").read_text())
+    assert saved["complete"] is True and saved["coverage_stale"] is False
+    assert saved["final_area_m2"] == 0.0
+    assert saved["coverage"][-1]["placed_robots"] == ["robot_0"]
+    assert "robot_0" not in saved["coverage"][-1]["unplaced_robots"]
 
 
 def parked(start, stop, robot="a"):

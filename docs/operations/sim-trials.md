@@ -133,12 +133,17 @@ The world placement of each robot's grid is world ← navigation ← component:
 - navigation ← component is the robot's live `T_component_navigation` at each
   snapshot.
 
-Only the robot's current component is placed. Robots whose component cannot be
-placed are listed in `unplaced_robots`. Odometry drift after the start is not
-corrected, so with `--odometry drift` the columns spread over time.
+Only the robot's current component is placed. Each coverage sample lists the
+robots placed (`placed_robots`) and, in `unplaced_robots`, every other robot
+with the reason: the fleet read failed, the robot or its
+`T_component_navigation` is missing from the fleet state, it has no start
+calibration, or its current component is not in the snapshot. A placed robot
+with no floor points is a legitimate zero. Odometry drift after the start is
+not corrected, so with `--odometry drift` the columns spread over time.
 
-The final snapshot is required. When its helper failed, or it lacks an
-expected robot's product, `end.json` names the error, `metrics.json` has
+The final snapshot is required. When its helper failed, it lacks an expected
+robot's product, or any expected robot could not be placed,
+`end.json` or `metrics.json` names the error, `metrics.json` has
 `complete: false`, `coverage_stale: true`, `final_snapshot_error` and the
 snapshot the last coverage really comes from (`final_coverage_snapshot`), the
 summary line says `STALE`, and `run` exits with status 1. `analyze`

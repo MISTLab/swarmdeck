@@ -280,8 +280,44 @@ def read_trajectory(path: Path):
     return rows, pairs
 
 
+def robot_placement(robot, fleet: dict, summary: dict, start: dict):
+    """``(placement, points file, None)`` for a robot in one snapshot, or
+    ``(None, None, reason)`` when its grid cannot be placed in the world."""
+    if fleet.get("error"):
+        return None, None, f"fleet read failed: {fleet['error']}"
+    state = next(
+        (r for r in fleet.get("robots", []) if r.get("robot_id") == robot), None
+    )
+    if state is None:
+        return None, None, "not in the fleet"
+    live = state.get("live_mapping") or {}
+    component = live.get("component_id")
+    if not component:
+        return None, None, "no mapping authority"
+    if live.get("T_component_navigation") is None:
+        return None, None, "no T_component_navigation"
+    nav = start.get("world_from_navigation", {}).get(robot)
+    if nav is None:
+        return None, None, "no start calibration"
+    entry = summary.get("robots", {}).get(robot)
+    if entry is None:
+        return None, None, "not in the snapshot"
+    if entry.get("error"):
+        return None, None, f"no product: {entry['error']}"
+    info = entry.get("components", {}).get(component)
+    if info is None:
+        return None, None, f"{component} not in the snapshot"
+    return world_from_component(nav, live["T_component_navigation"]), info, None
+
+
 def coverage_series(run: Path, start: dict):
-    """Per snapshot: simulated time since the start, world floor columns."""
+    """Per snapshot: simulated time since the start, world floor columns.
+
+    Every expected robot (``start["robots"]``) and every robot in the
+    snapshot is either placed (``placed_robots``; zero floor points is a
+    legitimate zero) or listed in ``unplaced_robots`` with the reason its
+    grid could not be placed.
+    """
     import numpy as np
 
     series = []
@@ -292,26 +328,24 @@ def coverage_series(run: Path, start: dict):
             fleet = json.loads((directory / "fleet.json").read_text())
         except (OSError, ValueError):
             continue
-        states = {robot["robot_id"]: robot for robot in fleet.get("robots", [])}
-        columns, unplaced = set(), []
-        for robot, entry in summary.get("robots", {}).items():
-            live = (states.get(robot) or {}).get("live_mapping") or {}
-            nav = start["world_from_navigation"].get(robot)
-            component = live.get("component_id")
-            info = entry.get("components", {}).get(component)
-            if nav is None or info is None:
-                unplaced.append(robot)
+        columns, placed, unplaced = set(), [], {}
+        robots = sorted(set(start.get("robots") or []) | set(summary.get("robots", {})))
+        for robot in robots:
+            placement, info, reason = robot_placement(robot, fleet, summary, start)
+            if reason is not None:
+                unplaced[robot] = reason
                 continue
             points = np.load(directory / robot / info["file"])
-            placement = world_from_component(nav, live["T_component_navigation"])
             columns |= metrics.floor_columns(points, metrics.se2_matrix(*placement))
+            placed.append(robot)
         series.append(
             {
                 "snapshot": directory.name,
                 "sim_s": clock["sim_s"] - start["sim_s"],
                 "cells": len(columns),
                 "area_m2": round(len(columns) * metrics.RESOLUTION_M**2, 2),
-                "unplaced_robots": sorted(unplaced),
+                "placed_robots": placed,
+                "unplaced_robots": unplaced,
                 "columns": columns,
             }
         )
@@ -400,6 +434,15 @@ def analyze(run: Path) -> dict:
     )
     if final_error is None and (not coverage or coverage[-1]["snapshot"] != final_name):
         final_error = f"snapshot {final_name}: no coverage"
+    if final_error is None:
+        # Complete only if every expected robot's grid was placed: a failed
+        # fleet read or a missing transform is not zero coverage.
+        unplaced = coverage[-1]["unplaced_robots"]
+        missing = [robot for robot in expected if robot in unplaced]
+        if missing:
+            final_error = f"snapshot {final_name}: " + "; ".join(
+                f"{robot} placement: {unplaced[robot]}" for robot in missing
+            )
     outcome_path = run / "outcome.json"
     outcome = json.loads(outcome_path.read_text()) if outcome_path.exists() else {}
     result = {
