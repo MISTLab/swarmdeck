@@ -1906,3 +1906,36 @@ def test_planning_product_root_configuration(
     assert bridge_module.planning_product_root(tmp_path) == tmp_path / relative
     monkeypatch.setenv("SWARMDECK_PLANNING_PRODUCT_ROOT", "custom")
     assert bridge_module.planning_product_root(tmp_path) == tmp_path / "custom"
+
+
+def test_rejection_counter_snapshots_are_local_epoch_fenced_and_optional(bridge_module):
+    core = NS(mission_id="mission", map_epoch=2, robot_index=1)
+    bridge = NS(core=core, closure_rejection_counts=None)
+    status = lambda: bridge_module.closure_rejection_status(
+        core, bridge.closure_rejection_counts
+    )
+    assert status() is None
+    payload = dict(
+        mission_id="mission",
+        map_epoch=2,
+        robot_id=1,
+        counters={"registration": 105, "translation": 7, "rotation": 2},
+    )
+    receive = lambda value: bridge_module.Bridge.closure_rejections(
+        bridge, NS(data=json.dumps(value))
+    )
+    receive(payload)
+    assert status() == payload["counters"]
+    for changes in (
+        {"mission_id": "other"},
+        {"map_epoch": 1},
+        {"robot_id": 2},
+        {"counters": {"translation": -1}},
+        {"counters": {"rotation": True}},
+    ):
+        receive({**payload, **changes})
+        assert status() == payload["counters"]
+    core.map_epoch = 3
+    assert status() is None
+    receive({**payload, "map_epoch": 3, "counters": {"registration": 0}})
+    assert status() == {"registration": 0}

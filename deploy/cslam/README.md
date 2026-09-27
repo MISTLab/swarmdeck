@@ -211,3 +211,10 @@ path length and path/covariance sigma terms at INFO (at most once per 5 s).
 Vertical residual is in the first keyframe's body frame and is part of the 3-D
 translation gate, not an independent vertical limit. Re-tune only from those
 terms plus verified registration ground truth, not the aggregate rejection count.
+
+`cslam/closure_rejections` is a robot-local transient-local JSON counter snapshot
+(depth 1), published on change at most every 5 seconds. Registration failures and
+odometry `translation`, `rotation`, `invalid_pose`, and `missing_odometry` gates
+are counted without log throttling. The bridge exposes valid local mission/epoch
+snapshots as `status.json:closure_rejection_counters` (null before receipt).
+Counters reset with the lidar's epoch; this does not change admission thresholds.

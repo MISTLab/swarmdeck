@@ -392,6 +392,29 @@ def transform_pose(transform):
     return result
 
 
+def closure_rejection_status(core, snapshot):
+    if not isinstance(snapshot, dict) or (
+        snapshot.get("mission_id"),
+        snapshot.get("map_epoch"),
+        snapshot.get("robot_id"),
+    ) != (core.mission_id, core.map_epoch, core.robot_index):
+        return None
+    counters = snapshot.get("counters")
+    gates = {
+        "registration",
+        "translation",
+        "rotation",
+        "invalid_pose",
+        "missing_odometry",
+    }
+    if not isinstance(counters, dict) or any(
+        key not in gates or type(value) is not int or value < 0
+        for key, value in counters.items()
+    ):
+        return None
+    return counters
+
+
 def planning_product_root(peer_root):
     """Storage selection only: epoch fencing always uses the real peer root."""
     enabled = os.environ.get("SWARMDECK_MOLA_PLANNER_MAPS", "true").lower() == "true"
@@ -637,6 +660,13 @@ class Bridge(Node):
         ) = self.solution_results_deferred = 0
         self.closure_candidates = self.verified_closures = 0
         self.rejected_closures = 0
+        self.closure_rejection_counts = None
+        self.create_subscription(
+            String,
+            "cslam/closure_rejections",
+            self.closure_rejections,
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
+        )
         self.closures_by_peer = {}
         self.sensor_node.create_subscription(
             PointCloud2, p["cloud_topic"], self.raw_cloud, qos_profile_sensor_data
@@ -1377,6 +1407,16 @@ class Bridge(Node):
             self.verified_closures = max(0, self.verified_closures - removed)
             self._product_memo.clear()
 
+    def closure_rejections(self, message):
+        try:
+            if len(message.data) > 4096:
+                return
+            snapshot = json.loads(message.data)
+            if closure_rejection_status(self.core, snapshot) is not None:
+                self.closure_rejection_counts = snapshot
+        except (TypeError, ValueError):
+            return
+
     def inter_robot_closure(self, msg):
         previous_epochs = self.core.peer_epoch_revision
         if not self.core.accepts_epoch_vector(msg):
@@ -1734,6 +1774,9 @@ class Bridge(Node):
             "inter_robot_closure_candidates": self.closure_candidates,
             "inter_robot_closures_verified": self.verified_closures,
             "inter_robot_closures_rejected": self.rejected_closures,
+            "closure_rejection_counters": closure_rejection_status(
+                self.core, getattr(self, "closure_rejection_counts", None)
+            ),
             "inter_robot_closures_by_peer": dict(sorted(self.closures_by_peer.items())),
             # The adopted frame's order, and the newest solver clock seen;
             # they differ after a result that was deferred or moved nothing.
