@@ -457,6 +457,7 @@ The stack was up for 13 minutes.
 | Date | SwarmDeck | `EGO_REV` | `ARGOS_REF` | Registration | Navigate while landed | Take-off | Explore | Return Home | Land at the pad | UI |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 2026-09-27 | `eee5bcd` | `a20da68` | `90a4c804` | pass: `flight` and `battery` capabilities, `flight.state` `landed`, `takeoff_ready` true | pass (qualified): "the drone is landed; take off first" | pass: `taking_off` → `flying` in about 8 s, `height_m` 1.2 | pass (qualified): about 60 s of MGG paths flown by EGO; collision alert | **fail**: MGG refuses the home goal | pass by the manual path: landed, disarmed, recharge counting down | pass: bundle served on :5173; card data present |
+| 2026-09-27 (re-run) | `76b5d2b` | `a20da68` | `90a4c804` | pass | pass: a plannable goal is refused with "the drone is landed; take off first" | pass: `height_m` 1.2 | pass, qualified: about 60 s of routes. No contact in the hangar, but two contacts in the tunnel beyond the gate, and the drone flew 0.61–3.37 m high | pass from the hangar: MGG plans over the global graph to the pad at take-off height, then the drone lands on the pad; **fail from the tunnel** (MGG) | pass: landed on the pad, recharge counting down | pass |
 
 **Registration.** Capabilities `battery, camera, estop, explore, flight, map,
 navigate, plan_objective, project_pixel, reset`. The flight telemetry was
@@ -527,3 +528,55 @@ inspected visually.
 3. **The `collision` alert is never cleared**, not even at touchdown.
 4. **The HTTP stop does not end a drone's return**; only the `stop` command
    (Stop All) does.
+
+### Re-run after fix round 3
+
+Fixes `3330f6a`, `5c5ea08`, `85d8cbb`, `3408a6c` and `76b5d2b` (Task 15 fix
+round 3), on the same setup. The stack was rebuilt, with its heavy layers
+cached, and was up for about 11 minutes. A clearance monitor ran in the `drone`
+container. For each lidar scan it recorded the drone's odometry and
+ground-truth pose, the contact flag (`/robot_0/flight/collision`), and the
+smallest horizontal distance from the drone to a lidar hit within ±0.3 m of its
+height (`min_slab_m`). 4,652 airborne scans were recorded over 465 s.
+
+- **Home goal.** The home goal is now the pad at take-off height:
+  `goal … 1.27`, and later `(1.14, -0.08, 1.27)` once the authority's home had
+  moved. From the hangar, MGG planned it over the global graph: routes of 12,
+  18, 15 and 6 poses. So the home-route probe feeds the time-needed estimate
+  with the real route.
+  - Return Home from the hangar flew the route and then landed on the pad at
+    world (-14.5, 0.0). The recharge countdown started at 299 s, and
+    touchdown cleared the stale `return_retry` and `return_failed` alerts.
+  - **From inside the tunnel beyond the gate, MGG refused every RETURN_HOME
+    and navigate goal back into the hangar:** "the goal's roadmap link is not
+    reachable … none onto the robot's roadmap". The aerial global graph does
+    not connect the tunnel to the hangar. This is on the MGG side (MGG drone
+    hooks, Tasks 16–18).
+- **Stop.** `POST /api/robot/robot_0/stop` ended the failed return: the drone
+  went from `returning` to `flying`, with mode `estop`.
+- **Scouting goals.** Every EGO goal was in the band: z 0.97–2.67 over the
+  z 0 floor, which is 0.85–2.55 m for the drone's underside.
+  - The first goal of the flight moved away from the hangar wall, from world
+    y ≈ −4.8 to −4.3.
+  - No contact in the hangar. There, the smallest `min_slab_m` was 0.705 m, and
+    ground truth came no closer than 0.9 m centre-to-wall to the long walls
+    (world |y| ≤ 4.6 against the wall at 5.5).
+- **Remaining, EGO's trajectories.**
+  - **Height.** Between goals that were inside the band, the drone flew 0.61
+    to 3.37 m high.
+  - **Contacts in the tunnel.** In the tunnel beyond the gate the drone
+    touched geometry twice: 0.7 s at world z 3.48 (a ceiling), and 20.5 s held
+    against geometry at (2.33, 1.95, 2.54). The smallest `min_slab_m` there
+    was 0.195 m.
+  - **After the contacts.** EGO then reported "the drone is in obstacle" and
+    could not plan out. Move down (1 m), then backing 1 m away with teleop,
+    freed it.
+  - **Likely cause** (not verified): EGO's rolling map counts unknown cells
+    as free, and the ±45° lidar leaves a blind cone straight above and below
+    the drone, so a climb can reach a ceiling it has not seen.
+  - The goal clamp and the wall clearance hold EGO's goals, not its
+    trajectory. Candidates: EGO's `grid_map` virtual ceiling and ground
+    parameters, or unknown-as-occupied inside the rolling window.
+- **Collision alert.** It no longer outlives the flight. The re-run's last
+  checks show no `collision` alert. It clears 10 s after the last contact, and
+  at touchdown.
