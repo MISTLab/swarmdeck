@@ -70,3 +70,26 @@ def test_space_above_is_clear_without_a_low_ceiling():
     assert space_above_clear(walls, 0.0, 0.0, 0.0, 1.2)
     ceiling = floor(-2, 2, -2, 2, 1.0)
     assert not space_above_clear(ceiling, 0.0, 0.0, 0.0, 1.2)
+
+
+def test_a_lower_return_does_not_erase_a_remembered_obstacle():
+    """Task 13 review I2: a later scan seeing lower ground in a cell is not
+    evidence that what stood there has gone."""
+    centres = (-0.3, -0.1, 0.1, 0.3)
+    grid = np.array(
+        [(x, y, 0.3 if (x, y) == (0.1, 0.1) else 0.0) for x in centres for y in centres]
+    )
+    ground = GroundPatchMap()
+    ground.add_points(grid, sensor=(0.0, 0.0, 1.5))
+    assert "not flat" in landing_check(ground, 0.0, 0.0, 0.354).reason
+    ground.add_points(np.array([(0.11, 0.11, 0.0)]), sensor=(0.0, 0.0, 1.5))
+    assert ground.top(0.1, 0.1) == pytest.approx(0.3)
+    check = landing_check(ground, 0.0, 0.0, 0.354)
+    assert not check.safe and "not flat" in check.reason
+
+
+def test_a_higher_return_raises_the_remembered_top():
+    ground = GroundPatchMap()
+    ground.add_points(np.array([(0.1, 0.1, 0.0)]), sensor=(0.0, 0.0, 1.5))
+    ground.add_points(np.array([(0.1, 0.1, 0.2)]), sensor=(0.0, 0.0, 1.5))
+    assert ground.top(0.1, 0.1) == pytest.approx(0.2)

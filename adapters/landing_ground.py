@@ -6,6 +6,11 @@ it is remembered from earlier scans: for each 0.2 m cell, the highest return
 below the drone (what it would land on), kept within `radius_m` of it. A spot
 is safe when every cell under the footprint was observed and their tops agree
 to within `flat_tol_m`.
+
+A cell keeps the highest return it has seen while it is remembered: a later,
+lower return is not evidence that what stood there has gone. This is
+conservative: an obstacle that moved away leaves the spot looking unsafe
+until the drone is `radius_m` away and the cell is forgotten.
 """
 
 from __future__ import annotations
@@ -46,8 +51,8 @@ class GroundPatchMap:
             unique, inverse = np.unique(cells, axis=0, return_inverse=True)
             tops = np.full(len(unique), -np.inf)
             np.maximum.at(tops, inverse.ravel(), below[:, 2])
-            for (cx, cy), top in zip(unique.tolist(), tops.tolist()):
-                self._tops[(cx, cy)] = top
+            for key, top in zip(map(tuple, unique.tolist()), tops.tolist()):
+                self._tops[key] = max(top, self._tops.get(key, top))
         reach = (self.radius_m / self.cell_m) ** 2
         ox, oy = self._cell(sx, sy)
         self._tops = {
