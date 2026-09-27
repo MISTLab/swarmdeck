@@ -598,3 +598,75 @@ def test_sim_drone_plans_in_aerial_mode_with_its_own_lidar(
     assert "PlanningParams.max_step_height" not in drone
     assert "RobotParams.type" not in ground
     assert ground["SensorParams.VLP16.fov"][1] == pytest.approx(2 * 0.2618)
+
+
+def load_drone_fleet_launch(monkeypatch, tmp_path, name, drone_block=""):
+    repo = Path(__file__).parents[2]
+    monkeypatch.syspath_prepend(str(repo / "adapters/protocol"))
+    monkeypatch.syspath_prepend(str(repo / "swarmdeck_ros/src"))
+    config = tmp_path / "fleet.yaml"
+    config.write_text(f"""fleet:
+  robot_count: 2
+  robot_type: bunker
+  robot_types:
+    robot_1: drone
+  lidar:
+    profile: vlp16
+{drone_block}""")
+    monkeypatch.setenv("SWARMDECK_CONFIG", str(config))
+    spec = importlib.util.spec_from_file_location(
+        name, repo / "deploy/mgg/fleet.launch.py"
+    )
+    fleet_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fleet_module)
+    planners = [
+        node.parameters[-1]
+        for node in fleet_module.generate_launch_description()
+        if getattr(node, "package", "") == "mgg_ros"
+    ]
+    return fleet_module, planners
+
+
+def test_a_drones_roadmap_may_link_across_heights(launch_module, monkeypatch, tmp_path):
+    """Task 17 C: bistro.yaml's 0.15 m vertical window refuses every aerial
+    climb beyond 1 m of home; any value past edge_length_max makes it inert
+    for the drone, whose edges keep their collision checks."""
+    _module, (ground, drone) = load_drone_fleet_launch(
+        monkeypatch, tmp_path, "mgg_drone_window"
+    )
+    assert drone["PlanningParams.nearest_range_z"] == 100.0
+    assert "PlanningParams.nearest_range_z" not in ground
+
+
+@pytest.mark.parametrize(
+    "block, height",
+    [("", 1.2), ("  drone:\n    takeoff_height_m: 1.6\n", 1.6)],
+)
+def test_a_drones_home_is_anchored_at_its_take_off_height(
+    launch_module, monkeypatch, tmp_path, block, height
+):
+    """MGG lifts a landed drone's home by aerial_home_height_m over its pad:
+    where the adapter's take-off climbs to (the session's resolved
+    DroneConfig) and where Return Home flies to."""
+    from adapters.drone_config import DroneConfig
+    from swarmdeck_sim.scenario.spawn_fleet import robot_spec
+
+    _module, (ground, drone) = load_drone_fleet_launch(
+        monkeypatch, tmp_path, f"mgg_drone_home_{height}", block
+    )
+    spec = robot_spec("drone")
+    fleet = {"drone": {"takeoff_height_m": 1.6}} if block else {}
+    resolved = DroneConfig.from_session(
+        fleet, spec.flight, spec.footprint_radius, spec.base_height
+    )
+    assert drone["aerial_home_height_m"] == resolved.takeoff_height_m == height
+    assert "aerial_home_height_m" not in ground
+
+
+def test_the_mgg_image_has_the_shared_drone_configuration():
+    repo = Path(__file__).parents[2]
+    dockerfile = (repo / "deploy/docker/Dockerfile.mgg").read_text()
+    assert "COPY adapters/drone_config.py /app/adapters/drone_config.py" in dockerfile
+    compose = (repo / "deploy/compose/docker-compose.yml").read_text()
+    mgg = compose.split("\n  mgg:\n", 1)[1].split("\n  drone:\n", 1)[0]
+    assert "../../adapters/drone_config.py:/app/adapters/drone_config.py:ro" in mgg

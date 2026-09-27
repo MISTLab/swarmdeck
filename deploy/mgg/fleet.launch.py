@@ -43,6 +43,10 @@ VIEWPOINT_CLEARANCE_MARGIN_M = {"scout_mini": 0.1, "bunker": 0.1, "spot": 0.1}
 # A boxed-in robot may back straight out: every simulated platform reverses
 # through the sim Nav2 DWB (min_vel_x -0.15 in swarmdeck_nav nav2_params.yaml).
 DEPARTURE_REVERSE_ALLOWED = {"scout_mini": True, "bunker": True, "spot": True}
+# bistro.yaml's vertical link window (0.15 m beyond 1 m of home) is a ground
+# robot's "another floor" rule: it refuses a drone's every climb (drone scout
+# Task 17 C). Past edge_length_max it is inert; collision checks remain.
+AERIAL_NEAREST_RANGE_Z_M = 100.0
 
 
 def simulation_sensor_overrides(lidar):
@@ -54,14 +58,19 @@ def simulation_sensor_overrides(lidar):
     }
 
 
-def aerial_overrides(spec, sensor_overrides, bounds_min, bounds_max):
+def aerial_overrides(spec, drone, sensor_overrides, bounds_min, bounds_max):
     """MGG's aerial mode for a drone: 3D exploration paths, none of the
-    ground-only checks (terrain, turn room, departures, unobserved ground)."""
+    ground-only checks (terrain, turn room, departures, unobserved ground).
+    `drone` is the session's DroneConfig, as the adapter resolves it: MGG's
+    home for a drone that starts landed is its take-off height over the
+    pad, where the take-off climbs to and Return Home flies back to."""
     return {
         "RobotParams.type": "kAerialRobot",
         "PlanningParams.v_max": spec.flight.cruise_mps,
         "PlanningParams.v_homing_max": spec.flight.cruise_mps,
         "PlanningParams.yaw_rate_max": spec.flight.max_yaw_rate_rps,
+        "PlanningParams.nearest_range_z": AERIAL_NEAREST_RANGE_Z_M,
+        "aerial_home_height_m": drone.takeoff_height_m,
         "SensorParams.VLP16.center_offset": [spec.lidar_x, 0.0, spec.lidar_z],
         **sensor_overrides,
         "BoundedSpaceParams.Global.min_val": bounds_min,
@@ -145,6 +154,8 @@ def generate_launch_description():
     spec.loader.exec_module(module)
     sys.path.insert(0, "/app/swarmdeck_ros/src")
     sys.path.insert(0, "/app/adapters/protocol")
+    sys.path.insert(0, str(here.resolve().parents[1]))
+    from adapters.drone_config import DroneConfig
     from swarmdeck_sim.scenario.spawn_fleet import (
         robot_lidar_spec,
         robot_types,
@@ -171,7 +182,12 @@ def generate_launch_description():
         sensor_overrides = simulation_sensor_overrides(lidar)
         bounds_min, bounds_max = global_bounds(config, robot)
         if spec.flight is not None:
-            overrides = aerial_overrides(spec, sensor_overrides, bounds_min, bounds_max)
+            drone = DroneConfig.from_session(
+                fleet, spec.flight, spec.footprint_radius, spec.base_height
+            )
+            overrides = aerial_overrides(
+                spec, drone, sensor_overrides, bounds_min, bounds_max
+            )
         else:
             initial_ground_reach = mola_initial_ground_reach(spec, lidar)
             terrain = TERRAIN_LIMITS[platform]

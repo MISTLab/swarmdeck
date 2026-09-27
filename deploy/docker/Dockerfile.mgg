@@ -21,6 +21,7 @@ RUN source /opt/ros/jazzy/setup.bash && \
     --executor sequential --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DMGG_WITH_OCTOMAP=OFF
 COPY deploy/mgg /app/deploy/mgg
 COPY adapters/protocol /app/adapters/protocol
+COPY adapters/drone_config.py /app/adapters/drone_config.py
 COPY swarmdeck_ros/src/swarmdeck_sim /app/swarmdeck_ros/src/swarmdeck_sim
 COPY configs /app/configs
 CMD ["bash", "-lc", "source /opt/ros/jazzy/setup.bash && source /opt/mgg/ros2/install/setup.bash && exec python3 /app/deploy/mgg/supervisor.py"]

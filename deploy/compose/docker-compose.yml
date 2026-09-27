@@ -411,6 +411,7 @@ services:
     volumes:
       - ../../configs:/app/configs:ro
       - ../mgg:/app/deploy/mgg:ro
+      - ../../adapters/drone_config.py:/app/adapters/drone_config.py:ro
       - ../dds:/app/deploy/dds:ro
       - ../../sessions/simulation-reset:/run/swarmdeck-reset
       - peer_maps:/maps:ro
