@@ -39,6 +39,8 @@ def supervisor(**battery):
 
 def inputs(now, pose=(0.0, 0.0, GROUND, 0.0), **fields):
     fields.setdefault("home", HOME)
+    # The bridge's filtered climb rate of fresh odometry; None when stale.
+    fields.setdefault("climb_mps", 0.0)
     return FlightInputs(now=now, pose=pose, **fields)
 
 
@@ -123,6 +125,31 @@ def test_landing_descends_touches_down_disarms_and_recharges_at_home():
     assert disarmed and sup.state == LANDED
     assert sup.battery.recharge_remaining_s(t) == pytest.approx(300.0)
     assert "recharging" in [a.code for a in sup.alerts()]
+
+
+@pytest.mark.parametrize("emergency", [False, True])
+def test_no_touchdown_without_a_climb_rate_from_fresh_odometry(emergency):
+    """Task 15 carry 6: an unknown climb rate (stale odometry) never lands."""
+    sup = supervisor()
+    t = fly(sup)
+    if emergency:
+        sup._emergency(inputs(t, pose=(0, 0, GROUND + 1.2, 0)), "test")
+    else:
+        sup.land(inputs(t, pose=(0, 0, GROUND + 1.2, 0)), SAFE)
+    for _ in range(100):
+        t += 0.2
+        actions = sup.tick(
+            inputs(t, pose=(0, 0, GROUND, 0), armed=True, climb_mps=None)
+        )
+        assert Arm(False) not in actions
+    assert sup.state in (LANDING, EMERGENCY_LANDING)
+    # The battery drains as for a hover meanwhile.
+    assert 0.0 < sup.battery.charge < 1.0
+    actions = []
+    for _ in range(10):
+        t += 0.2
+        actions += sup.tick(inputs(t, pose=(0, 0, GROUND, 0), armed=True))
+    assert Arm(False) in actions and sup.state == LANDED
 
 
 def test_takeoff_while_recharging_is_refused():

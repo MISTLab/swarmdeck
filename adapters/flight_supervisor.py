@@ -103,7 +103,9 @@ class FlightInputs:
     now: float
     pose: tuple[float, float, float, float]
     speed_mps: float = 0.0
-    climb_mps: float = 0.0
+    # Filtered vertical speed of fresh odometry; None when the odometry is
+    # stale or absent, which never counts as a touchdown.
+    climb_mps: float | None = None
     armed: bool = False
     colliding: bool = False
     exploring: bool = False
@@ -285,7 +287,7 @@ class FlightSupervisor:
         now = inputs.now
         dt = max(0.0, now - self._last_now)
         self._last_now = now
-        self.battery.step(dt, inputs.armed, inputs.speed_mps, inputs.climb_mps)
+        self.battery.step(dt, inputs.armed, inputs.speed_mps, inputs.climb_mps or 0.0)
         self._verdict = battery_verdict(
             self.config.battery,
             self.battery.remaining_flight_s(),
@@ -465,6 +467,7 @@ class FlightSupervisor:
         touching = (
             near_ground
             and z_next < z - 0.2
+            and inputs.climb_mps is not None
             and abs(inputs.climb_mps) < self.config.touchdown_speed_mps
         )
         if not touching:
