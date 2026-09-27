@@ -739,10 +739,17 @@ The three settings are reconciled level-triggered against
   or not) and is ignored and logged; it never displaces the current one.
   Within an incarnation an older `generation` is ignored. Stamps are not
   compared (a simulation reset restarts the clock with the planner). A
-  planner restarted with its wall clock set back is ignored, with a log,
-  until its clock passes the old one (the contract's accepted risk).
+  planner started after its host's wall clock went back keeps its smaller
+  incarnation for its whole life: it is ignored, with a log, until SwarmDeck
+  or MGG restarts after the clock has caught up (the contract's accepted
+  risk).
 - **No fleet.** With `fleet_enabled` false, leaving the fleet does not apply
   and counts as held; nothing is sent.
+
+**Threads.** The drone bridge's module docstring (`adapters/adapter_sim/
+drone_bridge.py`, "Threads and locks") says which thread changes what: every
+"Explore here" transition happens under the bridge's goal lock and reads
+exploration's end record and MGG's configuration only as snapshots.
 
 **The home anchor's startup race.** MGG lifts a drone's home to take-off
 height only if the latest `flight_state` it holds when its first odometry
@@ -762,24 +769,36 @@ or returns). The drone leaves the fleet at once; MGG gets the box
 (`explore_half_extent_m` 5 horizontally, `explore_below_m` 10 below,
 `explore_above_m` 2 above) and the point as its target. The task then
 advances only as MGG's published configuration shows it applied:
-- **Start.** Once `planner_config_state` shows the region and the target,
-  its `generation` then is the task's. Scouting already running goes on (MGG
-  plans under the region from that generation); otherwise exploration
-  starts, retried (0.5 s doubling to 4 s) while an earlier request is
-  unanswered. Not shown within 5 s, or exploration not running 5 s after
-  that: the task is refused with an `explore_region` alert saying why, and
-  rolled back.
-- **Explored.** How exploration ended is read from its record of ends, so an
-  end between two flight ticks is not missed; nothing is decided between
-  MGG's empty path and its status. `complete` / `locally_exhausted` counts
-  only if MGG's state shows `last_plan_generation` at or past the task's
-  generation, waiting up to 2 s for that state (it comes on another topic);
-  otherwise it was planned under the old bounds: it is ignored and
-  exploration starts again. PCI's answer to an earlier stop (`blocked`,
-  reason `stopped`) is ignored the same way. When the region is explored,
-  the drone stops exploring and hovers, and the region and target are
-  cleared. `resume_scouting` ends the task early the same way. Other ends
-  (MGG blocked, an unusable path) end the task without scouting.
+- **Start.** If MGG already holds this very region (an earlier task's, not
+  seen cleared), it is cleared first and then set again, so that the task's
+  region comes with a new `generation`: setting an identical region changes
+  nothing, and the latest plan made under it would pass for this task's.
+  Once `planner_config_state` shows the region and the target, its
+  `generation` in that same observation is the task's. Scouting already
+  running goes on (MGG plans under the region from that generation);
+  otherwise exploration starts, retried (0.5 s doubling to 4 s) while an
+  earlier request is unanswered. Not shown within 5 s, or exploration not
+  running 5 s after that: the task is refused with an `explore_region`
+  alert saying why, and rolled back.
+- **No start before the last end is classified.** After MGG's empty path,
+  its terminal status is awaited (2 s at most, then dropped) before
+  exploration may start again, anywhere: a start would let MGG plan again,
+  and the late status pass for the new plan's.
+- **Explored.** How exploration ended is read from its record of ends, taken
+  whole under exploration's lock, so an end between two flight ticks is not
+  missed and never read half-written. An end MGG reports counts only if it
+  was published after that exploration started (PCI's status is latched,
+  and `last_plan_generation` is the latest answer's, not the reported
+  one's); an older one is ignored and exploration starts again.
+  `complete` / `locally_exhausted` then counts only if MGG's state shows
+  `last_plan_generation` at or past the task's generation, waiting up to
+  2 s for that state (it comes on another topic); otherwise it was planned
+  under the old bounds: it is ignored and exploration starts again. PCI's
+  answer to an earlier stop (`blocked`, reason `stopped`) is ignored the
+  same way. When the region is explored, the drone stops exploring and
+  hovers, and the region and target are cleared. `resume_scouting` ends the
+  task early the same way. Other ends (MGG blocked, an unusable path) end
+  the task without scouting.
 - **Back to the fleet only when cleared.** The fleet and scouting come back
   only once MGG's state shows the region and target cleared: after an
   explored region or `resume_scouting`, the drone rejoins and scouts; after

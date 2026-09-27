@@ -446,9 +446,10 @@ def test_an_older_planner_never_seen_before_cannot_displace_the_current_one():
 
 
 def test_a_planner_restarted_with_its_clock_set_back_is_ignored_and_logged():
-    """Contract A1's accepted risk: a new planner whose wall clock went back
-    has a smaller incarnation, and is ignored (with a log) until its clock
-    passes the old one."""
+    """Contract A1's accepted risk: a planner started after its host's wall
+    clock went back has a smaller incarnation for its whole life, and is
+    ignored (with a log) until SwarmDeck or MGG restarts after the clock has
+    caught up."""
     mgg = SimulatedMgg()
     logs = []
     observer = PlannerConfigObserver(logs.append)
