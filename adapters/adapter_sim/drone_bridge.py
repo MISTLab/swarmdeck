@@ -56,6 +56,36 @@ exploration (an operator goal, MGG refusing), without scouting.
 The supervisor's climb rate is the world vertical speed of the odometry,
 low-pass filtered (CLIMB_FILTER_TAU_S); odometry older than
 ODOMETRY_STALE_S gives none, which never counts as a touchdown.
+
+Threads and locks ("Explore here" and the fleet):
+- Threads. The ROS thread (adapter_sim spins one EventsExecutor) runs every
+  subscription callback -- odometry, EGO, exploration's command_path and
+  status, planner_config_state -- every timer (_flight_tick, _ego_tick, the
+  watchdogs, exploration's and explore-to-goal's ticks) and the service
+  futures' done callbacks. The session's asyncio thread runs most operator
+  commands (cancel, drive, stop, the takeover hook); its executor workers
+  run flight_command, objective claims and plans. _fly_home and the home
+  probe run on threads of their own.
+- The RegionTask (self._region) and its companions (_start_retry,
+  _awaited_since, _region_active, in_fleet) belong to _goal_lock (an RLock).
+  Every transition happens with it held: flight_command and objective_claimed
+  on a worker, exploration_taken_over on the asyncio thread (with the
+  exploration stop, session._take_exploration_over), _flight_tick and
+  _finish_route on the ROS thread (goal_lock_if_free: a tick that cannot
+  take it skips), stop().
+- Exploration's end record -- active, awaiting_terminal, the end count and
+  the latest end with its freshness -- belongs to the exploration's
+  _end_lock; its callbacks and any stop() change it in one step, and the
+  bridge reads it only as one ExplorationEnds (end_state()).
+- MGG's configuration belongs to the PlannerConfigObserver's lock; its
+  callback replaces one immutable PlannerConfig, and the bridge and the
+  reconcilers read it only as that snapshot. Whatever is judged together
+  (a region held, the generation it was held at, a plan's generation) is
+  judged from one snapshot.
+- Each Reconciler and the ExplorationTarget have their own lock; the target
+  judges its owner and MGG's state together (released_by, is_confirmed).
+The rule: every RegionTask transition happens under _goal_lock and reads
+only snapshots (end_state(), snapshot()) of what other threads change.
 """
 
 from __future__ import annotations
@@ -817,7 +847,7 @@ class DroneBridge(RobotBridge):
             resume_on_rollback=(
                 previous.resume_on_rollback
                 if previous is not None
-                else exploration.active is True
+                else exploration.end_state().active
             ),
             deadline=now + REGION_CONFIRM_WAIT_S,
         )
@@ -956,9 +986,10 @@ class DroneBridge(RobotBridge):
             # already running goes on; otherwise exploration starts.
             task.phase = RUNNING
             task.applied = (snapshot.incarnation, snapshot.generation)
-            task.ends_seen = self._exploration_ends().ended
+            ends = self._exploration_ends()
+            task.ends_seen = ends.ended
             task.deadline = None
-            if exploration.active is not True:
+            if not ends.active:
                 self._restart_region_exploration(task, now)
             return []
         if task.phase == RUNNING:
@@ -1129,11 +1160,8 @@ class DroneBridge(RobotBridge):
         snapshot = self._planner_snapshot()
         if snapshot is None:
             return False
-        target = self.exploration_target
         # Explore-to-goal may have taken the target over: not ours to clear.
-        target_clear = target.owner not in (None, EXPLORE_REGION) or (
-            target.is_confirmed(None, None, snapshot)
-        )
+        target_clear = self.exploration_target.released_by(EXPLORE_REGION, snapshot)
         return target_clear and self._region_request.is_confirmed(
             _region_value(False, None, None), snapshot
         )
@@ -1189,15 +1217,19 @@ class DroneBridge(RobotBridge):
         if (
             exploration is None
             or self.supervisor.state != FLYING
-            or exploration.active is True
+            or exploration.end_state().active
         ):
             self._start_retry = None
             return
         due, delay = retry
         if now < due or self._start_held(now):
             return
+        before = exploration.end_state().ended
         exploration.start()
-        if exploration.active is True:
+        # Started, even if MGG ended it already (on the ROS thread, between
+        # the start and this read): the end is recorded, not retried over.
+        after = exploration.end_state()
+        if after.active or after.ended != before:
             self._start_retry = None
             return
         if delay == START_RETRY_S[0]:

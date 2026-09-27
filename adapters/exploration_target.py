@@ -66,6 +66,15 @@ class ExplorationTarget:
                 return self._request.is_confirmed(value)
             return self._request.is_confirmed(value, snapshot)
 
+    def released_by(self, owner: str, snapshot) -> bool:
+        """`owner` holds the target no more: another feature took it, or it
+        is cleared and MGG's state (`snapshot`) shows it cleared. Owner and
+        state are judged together, under the target's lock."""
+        with self._lock:
+            if self.owner not in (None, owner):
+                return True
+            return self.owner is None and self._request.is_confirmed(None, snapshot)
+
 
 def exploration_target_for(bridge, namespace: str) -> ExplorationTarget:
     """The robot's one ExplorationTarget, created by whichever feature needs

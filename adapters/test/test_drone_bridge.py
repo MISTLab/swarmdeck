@@ -3130,3 +3130,28 @@ def test_a_task_repeating_the_region_mgg_holds_needs_a_new_plan(
         clock[0] += 0.2
         bridge._flight_tick()
     assert region_task(bridge) is None and bridge.mgg.leave.state is False
+
+
+def test_a_start_that_mgg_ends_before_the_pump_looks_is_not_retried(
+    drone_module, sim_module, monkeypatch
+):
+    """MGG may end a session on the ROS thread between the start and the
+    retry pump's look at it: the end is recorded, and the start is not taken
+    for refused (which would start exploration over and over)."""
+    from adapters.flight_supervisor import StartExploration
+
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = with_mgg(make_bridge(drone_module, sim_module))
+    exploration = bridge.exploration
+    real_start = exploration.start
+
+    def start_and_end_at_once():
+        real_start()
+        exploration.finish("complete")
+
+    exploration.start = start_and_end_at_once
+    bridge._apply([StartExploration()])
+    for _ in range(40):
+        clock[0] += 0.2
+        bridge._flight_tick()
+    assert exploration.starts == 1 and bridge._start_retry is None
