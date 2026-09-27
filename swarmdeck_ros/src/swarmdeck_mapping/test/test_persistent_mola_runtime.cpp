@@ -37,6 +37,16 @@ struct PersistentMolaRuntimeTestAccess
   }
   static std::size_t reserved(const PersistentMolaRuntime& runtime)
   { return runtime.resident_points_; }
+  static std::size_t cancelAndReap(PersistentMolaRuntime& runtime)
+  {
+    auto job = runtime.contexts_.at("peer/fast").rebuild;
+    job->cancelled->store(true);
+    job->result.wait();
+    runtime.reapPlannerRebuilds();
+    // A failed structural publication can leave the retired job in its old
+    // context. Later result handling must not release its reservation twice.
+    return job->reserved_units;
+  }
 };
 }
 
@@ -845,6 +855,12 @@ int main()
     require(abandon_task.get().planner_output_size_bytes > 0 && abandon_did_not_join,
             "structural replacement joined its obsolete rebuild");
     fast_request = changed_request;
+    std::promise<void> retired_gate;
+    swarmdeck_mapping::PersistentMolaRuntimeTestAccess::block(
+        fast_runtime, retired_gate.get_future().share());
+    retired_gate.set_value();
+    require(swarmdeck_mapping::PersistentMolaRuntimeTestAccess::cancelAndReap(fast_runtime) == 0,
+            "a reaped reservation can be released again by its surviving context");
     fast_request.request_id = "mixed";
     fast_request.planner_only = false;
     fast_request.planner_output_path = root / "mixed.sdpg";

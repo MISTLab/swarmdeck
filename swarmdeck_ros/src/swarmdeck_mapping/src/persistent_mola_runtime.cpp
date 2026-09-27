@@ -291,6 +291,7 @@ void PersistentMolaRuntime::reapPlannerRebuilds()
           job->result.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
       {
         resident_points_ -= job->reserved_units;
+        job->reserved_units = 0;
         finished.push_back(std::move(job));
         it = planner_rebuilds_.erase(it);
       }
@@ -448,7 +449,13 @@ try
           if (reuse)
             for (const auto& frame : prior->keyframes) previous_ids.insert(frame.external_id);
           const auto abandon = [&]() {
-            if (previous_rebuild) previous_rebuild->cancelled->store(true);
+            if (previous_rebuild)
+            {
+              previous_rebuild->cancelled->store(true);
+              std::lock_guard<std::mutex> registry_lock(mutex_);
+              auto& context = contexts_.at(request.map_id);
+              if (context.rebuild == previous_rebuild) context.rebuild.reset();
+            }
             planner_rebuild.reset();
           };
           planner_rebuild = previous_rebuild;
