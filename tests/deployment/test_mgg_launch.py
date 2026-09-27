@@ -85,6 +85,27 @@ def test_mola_launch_binds_exact_robot_and_mission(launch_module, monkeypatch):
     assert controller.parameters[-1]["world_frame"] == "robot_2/odom"
 
 
+def test_planner_reads_the_graph_solution_the_bridge_writes(launch_module, monkeypatch):
+    # Runs 9 and 10: the peer root MGG is given is the planning product
+    # directory, <peer>/planning. MGG derived its keyframe file and robot id
+    # from it, <peer>/planning/graph_solution.json of robot "planning", which
+    # the bridge never writes: no robot had a standing start, and every one
+    # was boxed in where it was placed. Both are given explicitly, the file
+    # where the bridge writes it.
+    from autonomy.map_epochs import GRAPH_SOLUTION_FILE
+
+    mission = "6f6afc5c-9a34-4eb4-8243-731629872d25"
+    monkeypatch.setenv("SWARMDECK_MISSION_ID", mission)
+    monkeypatch.setenv("SWARMDECK_MAPS_ROOT", "/custom/maps")
+    overrides = launch_module.map_backend_parameters("robot_2")
+    peer = Path("/custom/maps") / mission / "robot_2"
+    assert overrides["roadmap_rebuild.graph_solution"] == str(
+        peer / GRAPH_SOLUTION_FILE
+    )
+    assert overrides["roadmap_rebuild.robot_id"] == "robot_2"
+    assert Path(overrides["map.mola.peer_root"]).parent == peer
+
+
 def test_planner_and_pci_share_mgg_default_reach(launch_module, monkeypatch):
     # The planner drops a best path ending within reach_distance, PCI's goal
     # tolerance. Both default to 0.3 m, so neither may be set on its own.

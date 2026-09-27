@@ -37,10 +37,17 @@ def map_backend_parameters(robot):
     root = Path(os.environ.get("SWARMDECK_MAPS_ROOT", "/maps"))
     if not root.is_absolute():
         raise ValueError("SWARMDECK_MAPS_ROOT must be absolute")
+    peer = root / mission / robot
     return {
         "map.backend": backend,
-        "map.mola.peer_root": str(root / mission / robot / "planning"),
+        "map.mola.peer_root": str(peer / "planning"),
         "map.resolution": 0.20,
+        # The robot's keyframes, where the bridge writes them
+        # (autonomy.map_epochs.GRAPH_SOLUTION_FILE): MGG would otherwise look
+        # in the planning product directory, for a robot named "planning",
+        # and have neither a standing start nor a roadmap rebuild.
+        "roadmap_rebuild.graph_solution": str(peer / "graph_solution.json"),
+        "roadmap_rebuild.robot_id": robot,
     }
 
 

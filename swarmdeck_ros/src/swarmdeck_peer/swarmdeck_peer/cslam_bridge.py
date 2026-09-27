@@ -78,6 +78,7 @@ from autonomy.cslam import (
 )
 from autonomy.mapping import CorrectionAwareMapper, SubmapStore
 from autonomy.map_epochs import (
+    GRAPH_SOLUTION_FILE,
     map_epoch_lock,
     read_map_epoch,
     robot_run_id,
@@ -104,7 +105,7 @@ RAW_CAPTURE_JOIN_GRACE_S = 0.5
 AUTHORITY_SENSOR_TTL_S = 3.0
 # The peer-root files the bridge writes through `write_unique_temporary`;
 # a start deletes their temporaries that a crashed bridge left behind.
-BRIDGE_WRITTEN_FILES = ("snapshot.json", "status.json", "graph_solution.json")
+BRIDGE_WRITTEN_FILES = ("snapshot.json", "status.json", GRAPH_SOLUTION_FILE)
 # The wire cadence of the map authority heartbeat, independent of
 # `_snapshot`'s own 1 Hz timer: `AuthorityHeartbeatPublisher.run` publishes
 # on this period from its own thread, so a snapshot tick that never runs at
@@ -736,7 +737,7 @@ class Bridge(Node):
             self.worker.start()
         self.status_file = root / "status.json"
         self.snapshot_file = root / "snapshot.json"
-        self.graph_solution_file = root / "graph_solution.json"
+        self.graph_solution_file = root / GRAPH_SOLUTION_FILE
         self.graph_solution_revision = -1
         self.snapshot_file_revision = -1
         # Product-gated authority diagnostics: the product revision advertised
