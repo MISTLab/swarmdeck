@@ -867,7 +867,7 @@ class DroneBridge(RobotBridge):
             message = f"Occupied start: {reason}; hovering, operator back-off required"
             self.supervisor._alert("retreat_failed", "warn", message)
         else:
-            message = "trajectory failed: occupied start; bounded retreat complete; replanning"
+            message = "trajectory failed: occupied start, bounded retreat complete; replanning"
         self._finish_route("failed", generation, message)
 
     def _finish_route(

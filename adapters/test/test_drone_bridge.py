@@ -1685,3 +1685,34 @@ def test_an_occupied_start_retires_retreat_when_cancelled(drone_module, sim_modu
     bridge._publish_setpoint.reset_mock()
     bridge._ego_tick()
     bridge._publish_setpoint.assert_not_called()
+
+
+def test_completed_retreat_requests_a_replannable_route_failure(
+    drone_module, sim_module, monkeypatch
+):
+    from adapters.exploration import is_physical_no_progress_failure
+
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.follow_path(plan())
+    now = [time.monotonic()]
+    pose = dict(bridge.map_pose())
+    for i in range(21):
+        bridge._retreat.record(
+            now[0] - 2 + i * 0.1,
+            (pose["x"] - 1 + i * 0.05, pose["y"], pose["z"]),
+            safe=True,
+        )
+    monkeypatch.setattr(drone_module.time, "monotonic", lambda: now[0])
+    bridge.map_pose = lambda: pose
+    bridge._ego_state = "OCCUPIED_START"
+    for _ in range(60):
+        bridge._odom_at = now[0]
+        bridge._ego_tick()
+        if bridge.nav_status != "active":
+            break
+        hold = bridge._publish_setpoint.call_args.args[0]
+        pose.update(x=hold.x, y=hold.y, z=hold.z)
+        now[0] += 0.1
+    assert bridge._retreat.done and bridge._retreat.reason is None
+    assert bridge.nav_status == "failed"
+    assert is_physical_no_progress_failure(bridge._nav_failure_reason)
