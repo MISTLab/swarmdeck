@@ -63,6 +63,9 @@ def make_bridge(drone_module, sim_module, state=FLYING):
     bridge._level_ground = None
     bridge.lidar_z = -0.08
     bridge._latest_points = None
+    from adapters.drone_retreat import BreadcrumbRetreat
+
+    bridge._retreat = BreadcrumbRetreat()
     bridge._ego_state = "WAIT_TARGET"
     bridge._armed = state != LANDED
     bridge._colliding = False
@@ -1647,3 +1650,38 @@ def test_a_diagonal_wall_is_not_a_floor(drone_module, sim_module, monkeypatch):
     assert bridge._level_ground == pytest.approx(0.0)
     scan(bridge, drone_module, monkeypatch, diagonal, (0.0, 0.0, 1.3))
     assert bridge._level_ground == pytest.approx(0.0)
+
+
+def test_an_occupied_start_without_corridor_holds_and_alerts(drone_module, sim_module):
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.follow_path(plan())
+    bridge._on_ego_state(type("Msg", (), {"data": "OCCUPIED_START"})())
+    bridge._publish_ego_cancel.reset_mock()
+    bridge._ego_tick()
+    assert bridge.nav_status == "failed"
+    assert "operator" in bridge._nav_failure_reason
+    assert any(a.code == "retreat_failed" for a in bridge.supervisor.alerts())
+    bridge._publish_ego_cancel.assert_called()
+    assert bridge._publish_source.call_args.args[0] == "adapter"
+
+
+def test_an_occupied_start_retires_retreat_when_cancelled(drone_module, sim_module):
+    from adapters.drone_retreat import BreadcrumbRetreat
+
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.follow_path(plan())
+    bridge._retreat = BreadcrumbRetreat()
+    now = time.monotonic()
+    p = bridge.map_pose()
+    for i in range(20):
+        bridge._retreat.record(
+            now - 2 + i * 0.1, (p["x"] - 1 + i * 0.05, p["y"], p["z"]), safe=True
+        )
+    bridge._on_ego_state(type("Msg", (), {"data": "OCCUPIED_START"})())
+    bridge._ego_tick()
+    assert bridge._retreat.active
+    bridge.cancel()
+    assert not bridge._retreat.active
+    bridge._publish_setpoint.reset_mock()
+    bridge._ego_tick()
+    bridge._publish_setpoint.assert_not_called()

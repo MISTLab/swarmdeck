@@ -59,6 +59,7 @@ from adapter_sim import RobotBridge
 from adapters.drone_battery import DroneBattery
 from adapters.drone_config import DroneConfig
 from adapters.drone_teleop import TeleopSetpoint, teleop_command
+from adapters.drone_retreat import BreadcrumbRetreat
 from adapters.ego_route import ARRIVED, EGO_STARTING, FAILED, NEXT, EgoRoute
 from adapters.ego_route import ego_waypoints, plan_cruise_equivalent_m
 from adapters.flight_state import AIRBORNE, FLYING, LANDED, RETURNING
@@ -221,6 +222,7 @@ class DroneBridge(RobotBridge):
         self._level_ground: float | None = None
         self._latest_points = None
         self._ego_state: str | None = None
+        self._retreat = BreadcrumbRetreat()
         self._armed = False
         self._colliding = False
         self._setpoints_lost = False
@@ -284,6 +286,12 @@ class DroneBridge(RobotBridge):
         self._velocity = velocity
         self._climb_mps = self._climb_filter.update(now, velocity[2])
         self._odom_at = now
+        p = msg.pose.pose.position
+        self._retreat.record(
+            now,
+            (p.x, p.y, p.z),
+            safe=not self._colliding and self._ego_state != "OCCUPIED_START",
+        )
         if self._pad is None:
             p = msg.pose.pose.position
             # The pad is where the drone started: its odometry origin.
@@ -391,6 +399,7 @@ class DroneBridge(RobotBridge):
                 # The supervisor's hold owns the setpoint now (a refused
                 # landing, a stop, a failed return): teleop must not move it.
                 self._retire_teleop()
+                self._retreat = BreadcrumbRetreat()
                 self._publish_setpoint(action)
                 self._publish_source(SOURCE_ADAPTER)
             elif isinstance(action, Arm):
@@ -817,6 +826,9 @@ class DroneBridge(RobotBridge):
                 return
             now = time.monotonic()
             generation = self._goal_generation
+            if self._retreat.active or self._ego_state == "OCCUPIED_START":
+                self._occupied_start_tick(now, generation)
+                return
             if self._setpoints_waited_too_long(now):
                 reason = SETPOINT_WAITING_REASON.format(
                     seconds=now - self._waiting_since
@@ -835,6 +847,28 @@ class DroneBridge(RobotBridge):
                 self._finish_route("succeeded", generation)
             elif outcome == FAILED:
                 self._finish_route("failed", generation, route.failure_reason())
+
+    def _occupied_start_tick(self, now: float, generation: int) -> None:
+        pose = self.map_pose()
+        xyz = (pose["x"], pose["y"], pose.get("z", 0.0))
+        if not self._retreat.active:
+            self._publish_ego_cancel()
+            self._hold_here()
+            self._retreat.begin(now, xyz, generation)
+        target = self._retreat.tick(
+            now, xyz, generation, self._odom_at, self._colliding
+        )
+        if target is not None:
+            self._publish_setpoint(Hold(*target, pose["yaw"]))
+            self._publish_source(SOURCE_ADAPTER)
+            return
+        reason = self._retreat.reason
+        if reason:
+            message = f"Occupied start: {reason}; hovering, operator back-off required"
+            self.supervisor._alert("retreat_failed", "warn", message)
+        else:
+            message = "trajectory failed: occupied start; bounded retreat complete; replanning"
+        self._finish_route("failed", generation, message)
 
     def _finish_route(
         self, status: str, generation: int, reason: str | None = None
@@ -889,6 +923,7 @@ class DroneBridge(RobotBridge):
     def _cancel_nav(self) -> int:
         with self._goal_lock:
             self._hold_goal_motion()
+            self._retreat = BreadcrumbRetreat()
             self._goal_generation += 1
             if isinstance(self._goal_handle, EgoRoute):
                 self._publish_ego_cancel()

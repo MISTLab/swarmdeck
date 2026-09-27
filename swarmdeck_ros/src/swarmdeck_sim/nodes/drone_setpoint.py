@@ -22,6 +22,7 @@ Non-finite values are never forwarded. No ROS in this module.
 from __future__ import annotations
 
 from dataclasses import astuple, dataclass
+from bisect import bisect_right
 import math
 
 SOURCE_ADAPTER = "adapter"
@@ -53,9 +54,49 @@ class EgoCommand:
     vz: float
     yaw: float
     trajectory_id: int
+    stamp: float | None = None  # EGO's wall-clock command time, not receipt time
 
     def finite(self) -> bool:
         return all(math.isfinite(value) for value in astuple(self)[:7])
+
+
+@dataclass(frozen=True)
+class EgoTrajectory:
+    """The actual EGO B-spline, sampled rather than tangent-extrapolated."""
+
+    trajectory_id: int
+    start: float
+    degree: int
+    knots: tuple[float, ...]
+    points: tuple[tuple[float, float, float], ...]
+
+    def __post_init__(self):
+        if (
+            self.degree != 3
+            or len(self.points) < 4
+            or len(self.knots) != len(self.points) + self.degree + 1
+            or not math.isfinite(self.start)
+            or not all(math.isfinite(k) for k in self.knots)
+            or any(
+                len(p) != 3 or not all(math.isfinite(v) for v in p) for p in self.points
+            )
+            or any(b < a for a, b in zip(self.knots, self.knots[1:]))
+            or self.knots[self.degree] >= self.knots[-self.degree - 1]
+        ):
+            raise ValueError("invalid EGO cubic B-spline")
+
+    def sample(self, stamp: float) -> tuple[float, float, float]:
+        lo, hi = self.knots[self.degree], self.knots[-self.degree - 1]
+        t = min(hi, max(lo, stamp - self.start + lo))
+        k = min(len(self.points) - 1, bisect_right(self.knots, t) - 1)
+        d = [list(self.points[j + k - self.degree]) for j in range(self.degree + 1)]
+        for r in range(1, self.degree + 1):
+            for j in range(self.degree, r - 1, -1):
+                left = self.knots[j + k - self.degree]
+                width = self.knots[j + 1 + k - r] - left
+                a = (t - left) / width if width > 0.0 else 0.0
+                d[j] = [(1 - a) * x + a * y for x, y in zip(d[j - 1], d[j])]
+        return tuple(d[self.degree])
 
 
 class SetpointRelay:
@@ -68,6 +109,15 @@ class SetpointRelay:
         self._ego: tuple[EgoCommand, float] | None = None
         self._newest_trajectory = -1
         self._gate = -1
+        self._trajectory: EgoTrajectory | None = None
+        self._band: tuple[float, float, float] | None = None
+
+    def trajectory(self, trajectory: EgoTrajectory) -> None:
+        self._trajectory = trajectory
+
+    def flight_band(self, low: float, high: float, now: float) -> None:
+        if math.isfinite(low) and math.isfinite(high) and low < high:
+            self._band = (low, high, now)
 
     @property
     def source(self) -> str:
@@ -111,11 +161,31 @@ class SetpointRelay:
         if now - received > self._timeout_s:
             return position, STATUS_LOST
         lead = self._lead_s
+        trajectory = self._trajectory
+        if (
+            trajectory is not None
+            and trajectory.trajectory_id == command.trajectory_id
+            and command.stamp is not None
+            and math.isfinite(command.stamp)
+            and trajectory.start
+            <= command.stamp
+            <= trajectory.start
+            + trajectory.knots[-4]
+            - trajectory.knots[3]
+            + self._timeout_s
+        ):
+            x, y, z = trajectory.sample(command.stamp + lead)
+            return Setpoint(x, y, z, command.yaw), STATUS_EGO
+        # Missing spline (including DDS arrival order): never launch vertically
+        # along an unchecked 1 s tangent. Fresh EGO map bounds follow levels.
+        z = command.z + min(0.3, max(-0.3, command.vz * lead))
+        if self._band is not None and now - self._band[2] <= 1.0:
+            z = min(self._band[1], max(self._band[0], z))
         return (
             Setpoint(
                 command.x + command.vx * lead,
                 command.y + command.vy * lead,
-                command.z + command.vz * lead,
+                z,
                 command.yaw,
             ),
             STATUS_EGO,

@@ -580,3 +580,38 @@ height (`min_slab_m`). 4,652 airborne scans were recorded over 465 s.
 - **Collision alert.** It no longer outlives the flight. The re-run's last
   checks show no `collision` alert. It clears 10 s after the last contact, and
   at touchdown.
+
+## Tunnel ceiling protection
+
+EGO's opt-in `grid_map/flight_band_enabled` applies the configured underside
+height band (default 0.8–2.5 m, plus the platform's base height) to planning
+occupancy, not just goals. For each queried column it uses the nearest observed
+occupied cell below the drone's current underside, no deeper than band_max +
+0.5 m. Missing columns fall back to ground under the drone, then the last known
+ground. The initial reference assumes the first odometry is on the ground.
+Rolling-column caches are invalidated on map/odometry updates. Defaults in the
+fork and the isolated DDS probe remain unchanged; the drone deployment opts in.
+
+This is a conservative flight band, not semantic terrain reconstruction:
+walls, stacked floors, narrow decks and unobserved shafts remain ambiguous.
+An airborne planner restart cannot infer its original ground. Goals outside
+the band are not silently changed by EGO; they may be refused. A deliberate
+shaft traversal needs a separately validated flight policy, not a fixed
+world-height ceiling or permission to fly through unknown space.
+
+The simulation relay samples the matching EGO B-spline at command time + lead,
+clamped to its endpoint, rather than extrapolating the instantaneous velocity
+through a ceiling or around a corner. Without a matching spline, vertical
+linear lead is limited to 0.3 m and clamped to the current ground-relative band
+when fresh. EGO publishes that pair of base-link z limits in
+`ego/grid_map/flight_band` (`std_msgs/Float64MultiArray`, [min, max]).
+
+With `fsm/report_occupied_start`, an occupied actual odometry start publishes
+one hover and the latched FSM status `OCCUPIED_START`; no optimizer retries or
+nearest-free-cell teleportation follow. The adapter cancels EGO, hovers, and
+may retrace at most 1 m of recent collision-free odometry in steps no larger
+than 0.2 m. Missing/discontinuous history denies retreat. Stale odometry,
+a new owner, persistent contact, no progress or the 8 s deadline ends it in
+a hover. A denied/aborted retreat raises `retreat_failed` for operator back-off;
+a completed retreat fails the old route for a fresh replan. Historical passage
+is not a guarantee against newly moved obstacles.

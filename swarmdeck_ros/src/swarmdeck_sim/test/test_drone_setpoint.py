@@ -127,3 +127,53 @@ def test_a_restart_before_the_switch_keeps_the_gate_on_the_new_numbering():
     assert relay.output(1.2) == (Setpoint(0.0, 0.0, 1.2, 0.0), STATUS_WAITING)
     relay.ego_command(command(0.5, trajectory_id=3), 1.3)
     assert relay.output(1.3) == (Setpoint(0.5, 0.0, 1.2, 0.1), STATUS_EGO)
+
+
+def test_vertical_fallback_lead_is_bounded():
+    relay = SetpointRelay(lead_s=1.0)
+    relay.set_source(SOURCE_EGO, 0.0)
+    relay.ego_command(EgoCommand(0, 0, 2.5, 0, 0, 3.0, 0, 1), 0.0)
+    assert relay.output(0.1)[0].z == pytest.approx(2.8)
+
+
+def test_fallback_is_clamped_to_current_ground_relative_band():
+    relay = SetpointRelay(lead_s=1.0)
+    relay.set_source(SOURCE_EGO, 0.0)
+    relay.flight_band(0.92, 2.62, 0.0)
+    relay.ego_command(EgoCommand(0, 0, 2.5, 0, 0, 3.0, 0, 1), 0.0)
+    assert relay.output(0.1)[0].z == pytest.approx(2.62)
+    relay.flight_band(-4.08, -2.38, 0.2)
+    relay.ego_command(EgoCommand(0, 0, -3.9, 0, 0, -3.0, 0, 2), 0.2)
+    assert relay.output(0.3)[0].z == pytest.approx(-4.08)
+
+
+def test_lead_samples_the_spline_and_stops_at_its_endpoint():
+    from drone_setpoint import EgoTrajectory
+
+    # A cubic Bezier arch; linear velocity extrapolation would leave the arch.
+    traj = EgoTrajectory(
+        7,
+        100.0,
+        3,
+        (0, 0, 0, 0, 2, 2, 2, 2),
+        ((0, 0, 1), (0, 0, 2.6), (2, 0, 2.6), (2, 0, 1)),
+    )
+    relay = SetpointRelay(lead_s=1.0)
+    relay.set_source(SOURCE_EGO, 0.0)
+    relay.trajectory(traj)
+    relay.ego_command(EgoCommand(0, 0, 1, 0, 0, 3, 0, 7, 100.0), 0.0)
+    p, _ = relay.output(0.1)
+    assert (p.x, p.y, p.z) == pytest.approx((1, 0, 2.2))
+    relay.ego_command(EgoCommand(1.9, 0, 1.2, 3, 0, -3, 0, 7, 101.9), 0.2)
+    p, _ = relay.output(0.3)
+    assert (p.x, p.y, p.z) == pytest.approx((2, 0, 1))
+    # Wrong trajectory id (DDS ordering/restart): bounded fallback, not old path.
+    relay.ego_command(EgoCommand(10, 0, 2, 0, 0, 3, 0, 8, 102.0), 0.4)
+    assert relay.output(0.4)[0].z == pytest.approx(2.3)
+
+
+def test_malformed_spline_is_rejected():
+    from drone_setpoint import EgoTrajectory
+
+    with pytest.raises(ValueError):
+        EgoTrajectory(1, 0.0, 3, (0, 1), ((0, 0, 1),))

@@ -1,0 +1,60 @@
+"""Bounded retracing, not a guessed straight-line escape from an obstacle."""
+
+import math
+import pytest
+from adapters.drone_retreat import BreadcrumbRetreat
+
+
+def prepared():
+    r = BreadcrumbRetreat()
+    for i in range(21):
+        r.record(i * 0.1, (i * 0.05, 0, 1.2), safe=True)
+    return r
+
+
+def test_retreat_retraces_at_most_a_metre_in_small_steps():
+    r = prepared()
+    assert r.begin(2.0, (1, 0, 1.2), 7)
+    pos = (1, 0, 1.2)
+    assert r.tick(2.1, pos, 7, 2.1, False) == pos  # initial hover
+    distance = 0.0
+    for i in range(100):
+        now = 2.4 + i * 0.1
+        target = r.tick(now, pos, 7, now, False)
+        if target is None:
+            break
+        assert math.dist(pos, target) <= 0.200001
+        distance += math.dist(pos, target)
+        pos = target
+    assert r.done
+    assert r.reason is None
+    assert 0.5 <= distance <= 1.000001
+
+
+@pytest.mark.parametrize("case", ["stale", "owner", "contact", "stalled", "deadline"])
+def test_retreat_aborts_instead_of_blindly_pushing(case):
+    r = prepared()
+    assert r.begin(2.0, (1, 0, 1.2), 7)
+    now = {"contact": 3.1, "stalled": 4.1, "deadline": 10.1}.get(case, 2.5)
+    target = r.tick(
+        now,
+        (1, 0, 1.2),
+        8 if case == "owner" else 7,
+        1.0 if case == "stale" else now,
+        case == "contact",
+    )
+    assert target is None and r.done and r.reason
+
+
+def test_denied_without_a_recent_continuous_safe_corridor():
+    for records in [
+        [],
+        [(0, (0, 0, 1), True)],
+        [(1.9, (0, 0, 1), False)],
+        [(1.9, (3, 0, 1), True)],
+    ]:
+        r = BreadcrumbRetreat()
+        for now, pos, safe in records:
+            r.record(now, pos, safe=safe)
+        assert not r.begin(2.0, (1, 0, 1.2), 7)
+        assert r.done and r.reason

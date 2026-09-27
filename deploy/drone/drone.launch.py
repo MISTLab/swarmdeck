@@ -27,7 +27,9 @@ sys.path.insert(0, str(ROS_SRC))
 sys.path.insert(0, os.environ.get("SWARMDECK_PROTOCOL_SRC", "/app/adapters/protocol"))
 
 
-def ego_parameters(robot, drone_id, max_vel, max_acc):
+def ego_parameters(
+    robot, drone_id, max_vel, max_acc, *, height_band=None, base_height=0.12
+):
     """Upstream advanced_param.launch.py values, with SwarmDeck's frame,
     speed and goal source."""
     return {
@@ -39,6 +41,11 @@ def ego_parameters(robot, drone_id, max_vel, max_acc):
         "fsm/emergency_time": 1.0,
         "fsm/realworld_experiment": False,
         "fsm/fail_safe": True,
+        "fsm/report_occupied_start": height_band is not None,
+        "grid_map/flight_band_enabled": height_band is not None,
+        "grid_map/flight_band_min": float(height_band[0]) if height_band else 0.8,
+        "grid_map/flight_band_max": float(height_band[1]) if height_band else 2.5,
+        "grid_map/base_height": float(base_height),
         "fsm/waypoint_num": 1,
         "fsm/waypoint0_x": 0.0,
         "fsm/waypoint0_y": 0.0,
@@ -110,7 +117,7 @@ def ego_remappings(robot, drone_id):
     return remaps
 
 
-def ego_nodes(robot, drone_id, max_vel, max_acc):
+def ego_nodes(robot, drone_id, max_vel, max_acc, *, height_band=None, base_height=0.12):
     namespace = EGO_NAMESPACE_TEMPLATE.format(robot=robot)
     return [
         Node(
@@ -119,7 +126,16 @@ def ego_nodes(robot, drone_id, max_vel, max_acc):
             name="ego_planner",
             namespace=namespace,
             output="screen",
-            parameters=[ego_parameters(robot, drone_id, max_vel, max_acc)],
+            parameters=[
+                ego_parameters(
+                    robot,
+                    drone_id,
+                    max_vel,
+                    max_acc,
+                    height_band=height_band,
+                    base_height=base_height,
+                )
+            ],
             remappings=ego_remappings(robot, drone_id),
         ),
         Node(
@@ -190,6 +206,14 @@ def generate_launch_description():
     nodes = []
     for robot, drone_id, spec in drone_robots(config, count):
         speed = ego_speed(spec.flight, override)
-        nodes += ego_nodes(robot, drone_id, speed, spec.flight.max_accel_mps2)
+        band = config["fleet"].get("drone", {}).get("height_band_m", [0.8, 2.5])
+        nodes += ego_nodes(
+            robot,
+            drone_id,
+            speed,
+            spec.flight.max_accel_mps2,
+            height_band=band,
+            base_height=spec.base_height,
+        )
         nodes.append(setpoint_bridge_process(robot))
     return LaunchDescription(nodes)

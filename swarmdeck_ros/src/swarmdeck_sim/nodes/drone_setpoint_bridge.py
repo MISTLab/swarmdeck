@@ -19,7 +19,12 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from drone_setpoint import EgoCommand, Setpoint, SetpointRelay  # noqa: E402
+from drone_setpoint import (
+    EgoCommand,
+    EgoTrajectory,
+    Setpoint,
+    SetpointRelay,
+)  # noqa: E402
 
 
 def main(argv=None) -> int:
@@ -40,7 +45,8 @@ def main(argv=None) -> int:
     from geometry_msgs.msg import PoseStamped
     from quadrotor_msgs.msg import PositionCommand
     from rclpy.qos import DurabilityPolicy, QoSProfile
-    from std_msgs.msg import String
+    from std_msgs.msg import Float64MultiArray, String
+    from traj_utils.msg import Bspline
 
     rclpy.init()
     node = rclpy.create_node(f"{args.robot}_setpoint_bridge")
@@ -83,9 +89,28 @@ def main(argv=None) -> int:
                 msg.velocity.z,
                 msg.yaw,
                 int(msg.trajectory_id),
+                msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9,
             ),
             time.monotonic(),
         )
+
+    def on_trajectory(msg) -> None:
+        try:
+            relay.trajectory(
+                EgoTrajectory(
+                    int(msg.traj_id),
+                    msg.start_time.sec + msg.start_time.nanosec * 1e-9,
+                    int(msg.order),
+                    tuple(msg.knots),
+                    tuple((p.x, p.y, p.z) for p in msg.pos_pts),
+                )
+            )
+        except ValueError as exc:
+            node.get_logger().warn(str(exc))
+
+    def on_band(msg) -> None:
+        if len(msg.data) == 2:
+            relay.flight_band(*msg.data, time.monotonic())
 
     def tick() -> None:
         setpoint, status = relay.output(time.monotonic())
@@ -115,6 +140,12 @@ def main(argv=None) -> int:
     )
     node.create_subscription(
         PositionCommand, f"/{args.robot}/flight/position_cmd", on_command, 100
+    )
+    node.create_subscription(
+        Bspline, f"/{args.robot}/ego/planning/bspline", on_trajectory, 10
+    )
+    node.create_subscription(
+        Float64MultiArray, f"/{args.robot}/ego/grid_map/flight_band", on_band, 10
     )
     node.create_timer(1.0 / args.rate, tick)
     node.get_logger().info(f"[{args.robot}] setpoint bridge, lead {args.lead_s} s")

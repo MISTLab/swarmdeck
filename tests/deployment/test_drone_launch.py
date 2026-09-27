@@ -143,3 +143,16 @@ def test_vertical_goal_spacing_fits_the_documented_window_margin(drone_launch):
     assert spacing, "Document the vertical EGO goal spacing"
     params = drone_launch.ego_parameters("robot_4", 0, 3.0, 3.0)
     assert params["grid_map/window_size_z"] / 2 - 0.5 >= float(spacing[1])
+
+
+def test_ground_relative_band_is_opt_in_and_uses_the_drone_config(drone_launch):
+    defaults = drone_launch.ego_parameters("robot_0", 0, 3.0, 3.0)
+    assert not defaults.get("grid_map/flight_band_enabled", False)
+    params = drone_launch.ego_parameters(
+        "robot_0", 0, 3.0, 3.0, height_band=(0.8, 2.5), base_height=0.12
+    )
+    assert params["grid_map/flight_band_enabled"]
+    assert params["grid_map/flight_band_min"] == 0.8
+    assert params["grid_map/flight_band_max"] == 2.5
+    assert params["grid_map/base_height"] == 0.12
+    assert params["fsm/report_occupied_start"]
