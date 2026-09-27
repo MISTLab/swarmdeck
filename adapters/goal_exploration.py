@@ -5,8 +5,10 @@ reason exploring can fix is handed here instead of failing: the goal is not
 linked to the explored map or has no mapped ground under it, the graph is
 still empty, or the robot's own pose cannot be linked to it yet. This sets
 the goal as MGG's exploration target, which biases exploration toward it
-softly, and runs ordinary exploration. MGG forgets the target when it
-restarts, so the target is sent again whenever MGG's service comes back.
+softly, and runs ordinary exploration. The target is the robot's one
+adapters.exploration_target, shared with a drone's "Explore here": it is
+replayed to a restarted MGG, and ending here clears it only while this
+feature still holds it.
 Every few seconds it asks MGG, without driving, whether a route exists yet;
 once one does, exploration stops and the goal is navigated to like any other. The probe route is reused only for that
 handoff while its goal and map identity still match; otherwise it is replanned.
@@ -49,6 +51,8 @@ POSE_REFUSAL_PHRASES = (
 # the goal.
 STUCK_PROBES = 6
 STUCK_MOVE_M = 0.5
+# This feature's name as the exploration target's owner.
+TARGET_OWNER = "explore_to_goal"
 
 
 def exploration_ended_reason(status, why=None) -> str:
@@ -88,16 +92,14 @@ def is_pose_refusal(reason) -> bool:
 
 class GoalExploration:
     def __init__(self, bridge, planner, exploration, config):
-        from mgg_msgs.srv import PlannerSetExplorationTarget
+        from adapters.exploration_target import exploration_target_for
 
         self.bridge = bridge
         self.planner = planner
         self.exploration = exploration
-        self.service_type = PlannerSetExplorationTarget
         namespace = str(config.get("namespace") or f"/{bridge.id}/mgg").rstrip("/")
-        self.client = bridge.node.create_client(
-            PlannerSetExplorationTarget, f"{namespace}/set_exploration_target"
-        )
+        self.target = exploration_target_for(bridge, namespace)
+        self.client = self.target.client
         self.probe_period_s = max(
             0.5, float(config.get("explore_to_goal_probe_period_s", 5.0))
         )
@@ -114,10 +116,6 @@ class GoalExploration:
         # refused with a pose refusal without moving since: (x, y, t, probes).
         self.last_probe_reason = None
         self._stuck = None
-        # Whether the target service was ready at the last tick. MGG forgets
-        # its exploration target when it restarts, so the target is sent again
-        # when the service comes back.
-        self._service_ready = False
         self.timer = bridge.node.create_timer(0.5, self.tick)
 
     @property
@@ -142,8 +140,7 @@ class GoalExploration:
             self._next_probe = time.monotonic() + self.probe_period_s
             self.last_probe_reason = None
             self._stuck = None
-            self._service_ready = True
-        self._send_target(goal)
+            self._send_target(goal)
         self.exploration.start()
         if not self.exploration.active:
             self._end(run)
@@ -159,20 +156,11 @@ class GoalExploration:
             self._end(run)
 
     def tick(self):
-        ready = bool(self.client.service_is_ready())
+        # Replays the target to a restarted planner, and retries it.
+        self.target.tick(time.monotonic())
         with self._lock:
-            came_back = ready and not self._service_ready
-            self._service_ready = ready
             if not self.active:
                 return
-            if came_back:
-                # Sent under the lock so that _end's clearing request, sent
-                # after it marks the run inactive, always comes last.
-                self._log(
-                    "the planner's exploration target service is back; "
-                    "sending the goal again"
-                )
-                self._send_target(self.goal)
             run = self._run
             probing = self._probe is not None and self._probe.is_alive()
             due = time.monotonic() >= self._next_probe
@@ -284,20 +272,18 @@ class GoalExploration:
             self.active = False
             self.goal = None
             self.requested_goal = None
-        self._send_target(None)
+            self._send_target(None)
         return True
 
     def _send_target(self, goal):
-        request = self.service_type.Request()
-        request.active = goal is not None
-        if goal is not None:
-            request.target.x = float(goal["x"])
-            request.target.y = float(goal["y"])
-            request.target.z = float(goal.get("z", 0.0))
-        try:
-            self.client.call_async(request)
-        except Exception as exc:
-            self._log(f"exploration target request failed: {exc}")
+        """Take the robot's exploration target for `goal`, or give it up
+        (None) if this feature still holds it."""
+        now = time.monotonic()
+        if goal is None:
+            self.target.clear(TARGET_OWNER, now)
+            return
+        point = (float(goal["x"]), float(goal["y"]), float(goal.get("z", 0.0)))
+        self.target.set(TARGET_OWNER, point, now)
 
     def _log(self, text):
         self.bridge.node.get_logger().info(f"[{self.bridge.id}] {text}")

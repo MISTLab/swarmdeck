@@ -48,9 +48,16 @@ def rig(monkeypatch, probe_outcome="failed"):
     targets = []
     client = Mock()
     client.service_is_ready.return_value = True
-    client.call_async.side_effect = lambda request: targets.append(
-        (request.active, request.target.x, request.target.y)
-    )
+
+    def call_async(request):
+        # Answered at once, as MGG does.
+        targets.append((request.active, request.target.x, request.target.y))
+        future = Mock()
+        future.done.return_value = True
+        future.result.return_value = NS(success=True, message="")
+        return future
+
+    client.call_async.side_effect = call_async
     bridge = Mock()
     bridge.id = "robot_1"
     bridge._goal_generation = 9

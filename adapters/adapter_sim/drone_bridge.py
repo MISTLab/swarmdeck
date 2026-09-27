@@ -38,13 +38,14 @@ only when it explores again while flying: an operator Explore, or the
 supervisor's automatic resume. An operator stop, a refused landing or a
 stalled one leaves it hovering out of the auction until then.
 
-MGG is told three states, each driven to the latest wanted value one call
-at a time (adapters.latest_request): whether the drone is in the fleet, the
-"Explore here" region and its target. It is also told the flight state
-(`mgg/flight_state`, latched first thing, so that a planner starting while
-the drone is on its pad lifts its home to take-off height) and, while
-flying, the battery reach (`mgg/flight_reach_m`), which caps its tour and
-bids.
+MGG is told three states, each reconciled to the latest wanted value one
+call at a time (adapters.latest_request): whether the drone is in the
+fleet, the "Explore here" region and its target. The target is the robot's
+one (adapters.exploration_target), shared with explore-to-goal. MGG is also
+told the flight state (`mgg/flight_state`, latched first thing, so that a
+planner starting while the drone is on its pad lifts its home to take-off
+height) and, while flying, the battery reach (`mgg/flight_reach_m`), which
+caps its tour and bids.
 
 "Explore here" (design section 3.5): the drone leaves the fleet and MGG
 explores only the box around the clicked point, toward it. Explored, the
@@ -346,11 +347,10 @@ class DroneBridge(RobotBridge):
         self._ego_timer = node.create_timer(0.1, self._ego_tick)
 
     def _create_mgg_requests(self, node, ns):
-        from mgg_msgs.srv import (
-            PlannerSetExplorationRegion,
-            PlannerSetExplorationTarget,
-        )
+        from mgg_msgs.srv import PlannerSetExplorationRegion
         from std_srvs.srv import SetBool
+
+        from adapters.exploration_target import exploration_target_for
 
         def leave(value):
             request = SetBool.Request()
@@ -366,13 +366,6 @@ class DroneBridge(RobotBridge):
                 request.max.x, request.max.y, request.max.z = high
             return request
 
-        def target(center):
-            request = PlannerSetExplorationTarget.Request()
-            request.active = center is not None
-            if center is not None:
-                request.target.x, request.target.y, request.target.z = center
-            return request
-
         def warn(text):
             node.get_logger().warn(f"[{self.id}] MGG {text}")
 
@@ -385,7 +378,8 @@ class DroneBridge(RobotBridge):
                 name, client, build, warn, initial=initial, restart_key=restart_key
             )
 
-        # What a planner starts with: in the fleet, no region, no target.
+        # What a planner starts with: in the fleet, no region. The target is
+        # the robot's one, shared with explore-to-goal.
         self._leave_request = requested("leave_fleet", SetBool, leave, False)
         self._region_request = requested(
             "set_exploration_region",
@@ -393,10 +387,8 @@ class DroneBridge(RobotBridge):
             region,
             (False, None, None),
         )
-        self._target_request = requested(
-            "set_exploration_target", PlannerSetExplorationTarget, target, None
-        )
-        return (self._leave_request, self._region_request, self._target_request)
+        self.exploration_target = exploration_target_for(self, f"{ns}/mgg")
+        return (self._leave_request, self._region_request, self.exploration_target)
 
     # ----------------------------------------------------------- MGG output
 
@@ -408,8 +400,13 @@ class DroneBridge(RobotBridge):
         self._region_request.set(value, time.monotonic())
 
     def _call_target(self, center) -> None:
-        value = None if center is None else tuple(float(v) for v in center)
-        self._target_request.set(value, time.monotonic())
+        """Take MGG's exploration target for the region, or give it up if
+        the region still holds it (explore-to-goal may have taken it)."""
+        now = time.monotonic()
+        if center is None:
+            self.exploration_target.clear(EXPLORE_REGION, now)
+        else:
+            self.exploration_target.set(EXPLORE_REGION, center, now)
 
     def _publish_reach(self, reach_m: float) -> None:
         self.pub_reach.publish(Float64(data=float(reach_m)))

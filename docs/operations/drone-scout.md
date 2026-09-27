@@ -700,7 +700,7 @@ The drone adapter (`adapters/adapter_sim/drone_bridge.py`) and the MGG launch
 | `flight_reach_m` | `std_msgs/Float64` | while `flying` only: metres it can still fly out and back (time left after landing and the reserve, at cruise, over the route factor), rounded down to 5 m, on change and every 2 s. Otherwise nothing: MGG takes none as unlimited and keeps the last value it had |
 | `leave_fleet` | `std_srvs/SetBool` | true at start (on the pad), on a landing, a return and "Explore here"; false after a take-off, when "Explore here" ends in scouting, and when the drone explores again after a stop |
 | `set_exploration_region` | `mgg_msgs/PlannerSetExplorationRegion` | "Explore here": the box around the point; cleared when the task ends |
-| `set_exploration_target` | `mgg_msgs/PlannerSetExplorationTarget` | "Explore here": the point; cleared with the region |
+| `set_exploration_target` | `mgg_msgs/PlannerSetExplorationTarget` | "Explore here": the point; cleared with the region. The robot's one target, shared with explore-to-goal (`adapters/exploration_target.py`): the latest feature to set it owns it, and an ending feature clears it only while it still owns it |
 
 The three services are states, each reconciled by `adapters/latest_request.py`:
 - **One call at a time**, carrying the latest wanted value. A call unanswered
