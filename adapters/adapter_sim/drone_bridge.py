@@ -89,7 +89,7 @@ from adapters.drone_retreat import BreadcrumbRetreat
 from adapters.ego_route import ARRIVED, EGO_STARTING, FAILED, NEXT, EgoRoute
 from adapters.ego_route import ego_waypoints, plan_cruise_equivalent_m
 from adapters.flight_state import AIRBORNE, FLYING, LANDED, RETURNING
-from adapters.planner_config import Reconciler, planner_config_for
+from adapters.planner_config import Reconciler, planner_config_for, same
 from adapters.flight_supervisor import (
     Arm,
     CancelRoute,
@@ -158,7 +158,7 @@ REGION_CLEAR_WAIT_S = 10.0
 # A refused exploration start is tried again after a backoff doubling from
 # the first value up to the second.
 START_RETRY_S = (0.5, 4.0)
-STARTING, RUNNING, ENDING = "starting", "running", "ending"
+RESETTING, STARTING, RUNNING, ENDING = "resetting", "starting", "running", "ending"
 
 
 def _region_value(active: bool, low, high):
@@ -824,7 +824,16 @@ class DroneBridge(RobotBridge):
         self.supervisor._clear(EXPLORE_REGION)
         self._start_retry = None
         self._region_active = True
-        self._call_region(True, *box)
+        snapshot = self._planner_snapshot()
+        if snapshot is not None and same(snapshot.region, _region_value(True, *box)):
+            # MGG already holds this very region (an earlier task's): set
+            # again it would keep its generation, and the latest plan made
+            # under it would pass for this task's. Cleared first, then set
+            # (RESETTING), the region comes with a new generation.
+            self._region.phase = RESETTING
+            self._call_region(False, None, None)
+        else:
+            self._call_region(True, *box)
         self._call_target(center)
         self.node.get_logger().info(
             f"[{self.id}] exploring the region around "
@@ -882,6 +891,8 @@ class DroneBridge(RobotBridge):
 
     def _region_step(self, inputs: FlightInputs, now: float):
         """Advance "Explore here" as MGG's published configuration shows it:
+        - resetting: MGG already held this very region when the task began;
+          once it shows it cleared, it is set again (a new generation);
         - starting: once MGG shows the region and target applied (else,
           after REGION_CONFIRM_WAIT_S, it is rolled back), the generation it
           showed them at is the task's; exploration runs (started if it was
@@ -912,6 +923,21 @@ class DroneBridge(RobotBridge):
     def _region_phase(self, task: "RegionTask", inputs: FlightInputs, now: float):
         exploration = self.exploration
         log = self.node.get_logger()
+        if task.phase == RESETTING:
+            self._tick_mgg(now)
+            snapshot = self._planner_snapshot()
+            if snapshot is not None and not snapshot.region[0]:
+                task.phase = STARTING
+                self._call_region(True, *task.box)
+                return []
+            if now < task.deadline:
+                return []
+            return self._roll_back_region(
+                task,
+                inputs,
+                f"MGG did not clear the earlier region in "
+                f"{REGION_CONFIRM_WAIT_S:.0f} s",
+            )
         if task.phase == STARTING:
             # One observation: the fields held, and the generation they
             # were held at, are the same planner's.

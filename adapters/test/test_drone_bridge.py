@@ -3091,3 +3091,42 @@ def test_a_completion_published_before_the_regions_start_cannot_count(
     assert bridge._region.phase == drone_module.RUNNING
     assert explorer.active  # exploring the region again
     bridge._call_leave_fleet.assert_called_once_with(True)
+
+
+def test_a_task_repeating_the_region_mgg_holds_needs_a_new_plan(
+    drone_module, sim_module, monkeypatch
+):
+    """MGG review r0 §2: MGG still holds the very region and target a new
+    task asks for (an earlier task's, never seen cleared), and its latest
+    plan used them. Setting them again changes nothing, so the generation
+    would stay that plan's: the region is cleared first and set again, and
+    only a plan after that counts."""
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = with_mgg(make_bridge(drone_module, sim_module))
+    sim = bridge.mgg.sim
+    sim.state["region"] = (True, (5.0, -5.0, -8.7), (15.0, 5.0, 3.3))
+    sim.state["target"] = (10.0, 0.0, 1.3)
+    sim.generation += 1
+    sim._announce()
+    sim.plan()  # the earlier task's plan, under this very region
+    before = sim.generation
+    bridge.exploration.start()  # scouting
+    bridge.flight_command("explore_region", goal=HERE)
+    for _ in range(3):
+        clock[0] += 0.2
+        bridge._flight_tick()
+    assert bridge._region.phase == drone_module.RUNNING
+    assert bridge._region.applied[1] > before
+    assert sim.state["region"] == (True, (5.0, -5.0, -8.7), (15.0, 5.0, 3.3))
+    bridge.exploration.finish("complete")  # no plan since the region was set
+    for _ in range(15):  # stale after 2 s: exploring again
+        clock[0] += 0.2
+        bridge._flight_tick()
+    assert region_task(bridge) == "explore_region"
+    assert bridge.exploration.active
+    sim.plan()  # a plan under the region set again
+    bridge.exploration.finish("complete")
+    for _ in range(15):
+        clock[0] += 0.2
+        bridge._flight_tick()
+    assert region_task(bridge) is None and bridge.mgg.leave.state is False
