@@ -451,6 +451,11 @@ def analyze(run: Path) -> dict:
         "run": run.name,
         "mission": start.get("mission"),
         "complete": final_error is None and outcome.get("completed", True),
+        "incomplete_reason": (
+            outcome.get("error") or "run not completed"
+            if not outcome.get("completed", True)
+            else final_error
+        ),
         "coverage_stale": final_error is not None,
         "final_snapshot": final_name,
         "final_snapshot_error": final_error,
@@ -504,7 +509,11 @@ def summary_line(result: dict) -> str:
     stale = (
         f" (STALE: {result['final_snapshot_error']})"
         if result.get("coverage_stale")
-        else ""
+        else (
+            f" (INCOMPLETE: {result['incomplete_reason']})"
+            if result.get("complete") is False
+            else ""
+        )
     )
     return (
         f"{result['run']}: area {result['final_area_m2']} m²{stale}, re-driven "
@@ -540,6 +549,8 @@ class Trial:
         self.exploring = False
         self.maps_report: dict = {}
         self.helper_count = 0
+        self.publishers_stopped = False
+        self.publishers_reason = "publishers not stopped: stop not confirmed"
 
     # ---- docker
     def container(self, service: str) -> str:
@@ -892,11 +903,61 @@ class Trial:
     def stop_publishers(self):
         """Stop the mapping and peer services, so nothing replaces or prunes
         a product while the maps are archived (the stack is torn down next;
-        with ``--keep-stack`` they stay stopped)."""
+        with ``--keep-stack`` they stay stopped).
+
+        Each container must then be confirmed stopped (``docker inspect``
+        ``State.Running`` false); one that is running or cannot be found
+        raises TrialError, and the archive and the run are not accepted.
+        """
+        self.publishers_stopped = False
+        try:
+            self._stop_and_confirm_publishers()
+        except TrialError:
+            raise
+        except Exception as exc:
+            self.publishers_reason = (
+                f"publishers not stopped: {type(exc).__name__}: {exc}"
+            )
+            raise
+        self.publishers_stopped = True
+
+    def _stop_and_confirm_publishers(self):
         publishers = [self.container("mapping")] + [
             self.container(f"peer{index}") for index in range(len(self.robots))
         ]
-        self.docker("stop", "-t", "30", *publishers, log="maps.log", timeout=120)
+        try:
+            self.docker(
+                "stop",
+                "-t",
+                "30",
+                *publishers,
+                log="maps.log",
+                check=False,
+                timeout=120,
+            )
+        except subprocess.TimeoutExpired:
+            pass  # what matters is what inspect confirms
+        not_stopped = []
+        for name in publishers:
+            try:
+                state = self.docker(
+                    "inspect",
+                    "-f",
+                    "{{.State.Running}}",
+                    name,
+                    capture=True,
+                    check=False,
+                    timeout=30,
+                ).strip()
+            except subprocess.SubprocessError:
+                state = ""
+            if state != "false":
+                not_stopped.append(
+                    f"{name} {'running' if state == 'true' else 'not found'}"
+                )
+        if not_stopped:
+            self.publishers_reason = "publishers not stopped: " + ", ".join(not_stopped)
+            raise TrialError(self.publishers_reason)
 
     def save_maps(self):
         """Archive the mission's peer maps, with the publishers stopped, and
@@ -928,6 +989,11 @@ class Trial:
                 "problems": problems,
             }
             self.maps_report["ok"] = result.returncode == 0 and not problems
+            if self.maps_report["ok"] and not self.publishers_stopped:
+                # Copied best effort, but a publisher may have written into it.
+                self.maps_report["ok"] = False
+                self.maps_report["reason"] = self.publishers_reason
+                raise TrialError(self.publishers_reason)
             if not self.maps_report["ok"]:
                 raise TrialError(
                     f"peer maps not saved coherently: {self.maps_report['archive']}"
@@ -1040,6 +1106,8 @@ class Trial:
         self.phases: dict[str, str] = {}
         self.exploring = False
         error = None
+        # Reasons the run cannot count as complete although it ran through.
+        incomplete: list[str] = []
         try:
             try:
                 self.run_trial()
@@ -1056,15 +1124,17 @@ class Trial:
                     self.phase("stop_recorder", self.stop_recorder)
                     self.phase("copy_trajectory", self.copy_trajectory)
                 if self.mission:
-                    self.phase("stop_publishers", self.stop_publishers)
+                    if not self.phase("stop_publishers", self.stop_publishers):
+                        incomplete.append(self.publishers_reason)
                     self.phase("save_maps", self.save_maps)
                 self.phase("save_logs", self.save_logs)
         finally:
             self.phase("teardown", self.teardown)
             self.snapshot_worker.shutdown(wait=False)
             outcome = {
-                "completed": error is None,
-                "error": error,
+                "completed": error is None and not incomplete,
+                "error": error or (incomplete[0] if incomplete else None),
+                "incomplete_reasons": incomplete,
                 "phases": self.phases,
             }
             self.phase(

@@ -71,7 +71,12 @@ built (`--build` lets `sim-up` build them).
 7. **Save.** It stops the publishers first: the mapping and `peerN`
    services (`docker stop`), so no worker replaces an index or prunes an
    artifact while the volume is copied. With `--keep-stack` they stay
-   stopped. It then saves `peer_maps-<mission>.tgz` (without `.staging*`
+   stopped. Each container must then be confirmed stopped (`docker inspect`
+   `State.Running` is `false`). If any is still running or cannot be found,
+   the maps are still archived, best effort, but `maps.json` has `ok: false`
+   with the reason (`publishers not stopped: …`), `outcome.json` has
+   `completed: false` with that error, and `metrics.json` has
+   `complete: false` with `incomplete_reason`. It then saves `peer_maps-<mission>.tgz` (without `.staging*`
    directories), checks tar's exit status, and checks every product index in
    the archive: each member it names (`source.json`, every artifact) is
    there, and `source.json` has the index's `source_sha256`, so index and

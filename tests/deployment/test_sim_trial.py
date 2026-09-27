@@ -550,7 +550,11 @@ def test_every_cleanup_phase_runs_and_teardown_always_happens(
         for name in (*CLEANUP_PHASES, "teardown")
         if name != failing
     )
-    assert outcome["completed"] is (not main_error)
+    # Publishers that may still be running invalidate the run, even though
+    # every artifact is still collected.
+    assert outcome["completed"] is (not main_error and failing != "stop_publishers")
+    if failing == "stop_publishers" and not main_error:
+        assert outcome["error"].startswith("publishers not stopped")
     # Only an exceptional exit, while exploring, sends the extra stop.
     assert ("gui:stop" in calls) is main_error
     assert ("analyze" in calls) is (not main_error)
@@ -744,23 +748,119 @@ def test_archive_check_finds_an_index_and_source_of_different_generations(
     ]
 
 
-def test_publishers_are_stopped_before_the_archive(tmp_path):
+def publisher_docker(calls, running=()):
+    """Mocked docker: ``stop`` succeeds, ``inspect`` reports each container
+    stopped unless it is in ``running`` ("missing" containers: not found)."""
+
+    def docker(*arguments, **kwargs):
+        calls.append((arguments, kwargs))
+        if arguments[0] == "inspect":
+            name = arguments[-1]
+            if name in running:
+                return "missing" if running[name] == "missing" else "true\n"
+            return "false\n"
+        return SimpleNamespace(returncode=0)
+
+    return docker
+
+
+def test_publishers_are_stopped_and_confirmed_before_the_archive(tmp_path):
     trial = sim_trial.Trial(run_args(tmp_path))
     trial.robots = ["robot_0", "robot_1", "robot_2"]
     calls = []
-    trial.docker = lambda *arguments, **kwargs: calls.append((arguments, kwargs))
+    trial.docker = publisher_docker(calls)
     trial.stop_publishers()
-    ((arguments, kwargs),) = calls
-    assert arguments == (
-        "stop",
-        "-t",
-        "30",
+    (arguments, kwargs), *inspections = calls
+    publishers = (
         "swarmdeck-mapping-1",
         "swarmdeck-peer0-1",
         "swarmdeck-peer1-1",
         "swarmdeck-peer2-1",
     )
+    assert arguments == ("stop", "-t", "30", *publishers)
     assert kwargs["timeout"] > 30
+    assert [a[-1] for a, _ in inspections] == list(publishers)
+    assert all(a[:3] == ("inspect", "-f", "{{.State.Running}}") for a, _ in inspections)
+    assert trial.publishers_stopped is True
+
+
+@pytest.mark.parametrize(
+    "running, shown",
+    [
+        ({"swarmdeck-peer1-1": "true"}, "swarmdeck-peer1-1 running"),
+        ({"swarmdeck-peer1-1": "missing"}, "swarmdeck-peer1-1 not found"),
+    ],
+)
+def test_publishers_not_confirmed_stopped_invalidate_archive_and_run(
+    tmp_path, monkeypatch, running, shown
+):
+    trial = sim_trial.Trial(run_args(tmp_path))
+    trial.robots = ["robot_0", "robot_1"]
+    calls = []
+    trial.docker = publisher_docker(calls, running)
+    tar = []
+
+    def run_trial():
+        trial.mission = "m"
+
+    trial.run_trial = run_trial
+    trial.save_logs = lambda: None
+    trial.teardown = lambda: calls.append((("teardown",), {}))
+
+    def save_maps_docker(*arguments, **kwargs):
+        if arguments[0] == "run":
+            tar.append(arguments)
+            maps = tmp_path / "maps"
+            write_product(maps / "m" / "robot_0", "planning/mola", ["a.sdpg"])
+            make_tgz(trial.run / "peer_maps-m.tgz", maps, "m")
+            return SimpleNamespace(returncode=0)
+        return publisher_docker(calls, running)(*arguments, **kwargs)
+
+    trial.docker = save_maps_docker
+    seen = {}
+    monkeypatch.setattr(
+        sim_trial,
+        "analyze",
+        lambda run: seen.update(outcome=json.loads((run / "outcome.json").read_text()))
+        or {"complete": False},
+    )
+    monkeypatch.setattr(sim_trial, "summary_line", lambda result: "")
+    trial.execute()
+    # The archive is still collected, best effort, and the stack torn down...
+    assert len(tar) == 1
+    assert (("teardown",), {}) in calls
+    # ...but neither the archive nor the run counts as successful.
+    maps = json.loads((trial.run / "maps.json").read_text())
+    assert maps["ok"] is False
+    assert maps["reason"] == f"publishers not stopped: {shown}"
+    outcome = seen["outcome"]
+    assert outcome["completed"] is False
+    assert outcome["error"] == f"publishers not stopped: {shown}"
+    assert outcome["phases"]["stop_publishers"].startswith("failed: TrialError")
+    assert outcome["phases"]["save_maps"].startswith("failed: TrialError")
+
+
+def test_an_incomplete_outcome_makes_the_metrics_incomplete(tmp_path):
+    run = tmp_path / "a"
+    run.mkdir()
+    _write_run(run, floor_x=0.0)
+    (run / "outcome.json").write_text(
+        json.dumps(
+            {
+                "completed": False,
+                "error": "publishers not stopped: swarmdeck-peer1-1 running",
+                "phases": {},
+            }
+        )
+    )
+    result = sim_trial.analyze(run)
+    saved = json.loads((run / "metrics.json").read_text())
+    assert saved["complete"] is False
+    assert saved["coverage_stale"] is False  # the coverage itself is fine
+    assert saved["incomplete_reason"] == (
+        "publishers not stopped: swarmdeck-peer1-1 running"
+    )
+    assert "INCOMPLETE" in sim_trial.summary_line(result)
 
 
 def map_saving_trial(tmp_path, tar_returncode, *, mixed=False):
@@ -768,6 +868,7 @@ def map_saving_trial(tmp_path, tar_returncode, *, mixed=False):
     trial = sim_trial.Trial(run_args(tmp_path, "--archive-wait", "0"))
     trial.run.mkdir(parents=True)
     trial.mission = "m"
+    trial.publishers_stopped = True  # stop_publishers confirmed it
     maps = tmp_path / "maps"
     peer = maps / "m" / "robot_0"
     write_product(peer, "planning/mola", ["a.sdpg", "b.sdpg"])
