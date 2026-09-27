@@ -296,6 +296,8 @@ class MggExploration:
 
         self.bridge = bridge
         self.awaiting_terminal = False
+        # The stamp of MGG's report that ended the session, if MGG ended it.
+        self.terminal_stamp_ns = None
         self.status = "idle"
         self.reason = None
         self.active = False
@@ -511,6 +513,7 @@ class MggExploration:
         self.replan_requested_recovery = False
         self._clear_controller_replan()
         self.awaiting_terminal = False
+        self.terminal_stamp_ns = None
         self.status = "starting"
         self.active = True
         self.deadline = time.monotonic() + 30.0
@@ -875,6 +878,7 @@ class MggExploration:
                     if state == "complete" and self.coordinator is not None
                     else state
                 )
+                self.terminal_stamp_ns = stamp
                 self.stop(notify_planner=False, status=terminal)
                 self.awaiting_terminal = False
         elif (
@@ -927,6 +931,7 @@ class MggExploration:
             # status topic distinguishes exhaustion from blocked planning.
             self.stop(notify_planner=False, status="stopped")
             self.awaiting_terminal = True
+            self.terminal_stamp_ns = stamp
             return
         received_at = self.timing.clock()
         try:

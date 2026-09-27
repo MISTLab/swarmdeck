@@ -1432,3 +1432,31 @@ def test_an_ego_trajectory_failure_is_replanned_like_no_progress():
     from adapters.exploration import is_physical_no_progress_failure
 
     assert is_physical_no_progress_failure(TRAJECTORY_FAILED_REASON.format(seconds=3))
+
+
+def test_mgg_ending_a_session_records_its_report_stamp():
+    """The drone's "Explore here" tells an end MGG reported before it held
+    the region by this stamp (Task 19 review I5)."""
+    import json
+
+    for status_first in (True, False):
+        _, explorer = rig()
+        explorer.start()
+        assert explorer.terminal_stamp_ns is None
+        message = NS(data=json.dumps({"state": "complete", "stamp_ns": 3000000000}))
+        calls = [
+            lambda: explorer.on_status(message),
+            lambda: explorer.on_path(path(stamp=2, empty=True)),
+        ]
+        for call in calls if status_first else reversed(calls):
+            call()
+        # The status decides the end: its stamp, whichever came first.
+        assert explorer.terminal_stamp_ns == 3000000000
+        explorer.start_client.call_async.return_value = Future()
+        explorer.pending = None
+        explorer.start()
+        assert explorer.active and explorer.terminal_stamp_ns is None
+    _, explorer = rig()
+    explorer.start()
+    explorer.stop()
+    assert explorer.terminal_stamp_ns is None  # an operator stop is not MGG's

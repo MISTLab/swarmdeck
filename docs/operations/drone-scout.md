@@ -733,14 +733,25 @@ odometry, before seeding).
 
 **"Explore here".** `explore_region` with the clicked point (converted into
 the drone's frame by the objective planner): refused unless the drone is
-flying (not while it takes off, lands or returns). The drone leaves the fleet;
-MGG gets the box (`explore_half_extent_m` 5 horizontally, `explore_below_m`
-10 below, `explore_above_m` 2 above) and the point as its target. Scouting
-already running is not restarted, so the bounds apply from MGG's next plan;
-otherwise exploration starts, and the task is refused if it cannot. When MGG
-reports the region explored (`complete` / `locally_exhausted`), the region is
-cleared and the drone rejoins and scouts. `resume_scouting` ends the task
-early the same way. A stop, a landing or a return ends it and clears the
-region; a low-battery return says so in its alert. Anything else that stops
-the exploration (an operator goal or teleop, MGG refusing) ends the task
-without scouting: the drone hovers out of the fleet until it explores again.
+flying (not while it takes off, lands or returns). The drone leaves the fleet
+at once; MGG gets the box (`explore_half_extent_m` 5 horizontally,
+`explore_below_m` 10 below, `explore_above_m` 2 above) and the point as its
+target. The task then advances only as MGG confirms it:
+- **Start.** Exploration runs (scouting already running is kept) once MGG
+  holds both the region and the target. Not confirmed within 5 s, or
+  exploration not running 5 s after that (a refused start is retried with a
+  backoff of 0.5 s doubling to 4 s), the task is refused with an
+  `explore_region` alert saying why, and rolled back: region and target
+  cleared, and the fleet rejoined if the task left it.
+- **Explored.** When MGG reports the region explored (`complete` /
+  `locally_exhausted`, after both its empty path and its status), the region
+  is cleared, and the drone rejoins and scouts only once MGG confirms the
+  clear (10 s at most; then it hovers out of the fleet, with an alert). An
+  end MGG reported before it held the region is about the old bounds: it is
+  ignored and exploration runs again. `resume_scouting` ends the task early
+  the same way.
+- **Other ends, at once.** A stop, a landing or a return ends it and clears
+  the region without waiting for MGG; a low-battery return says so in its
+  alert. An operator command that takes the drone off (a goal, a cancel, a
+  drive, Explore off) ends it without scouting, and so does MGG refusing:
+  the drone hovers out of the fleet until it explores again.

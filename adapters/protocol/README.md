@@ -192,9 +192,11 @@ reported through `alerts`. `explore_region` carries `goal` (the clicked
 point, as a navigate goal): the drone leaves the fleet auction (its claims
 are released), flies to the point and MGG explores the box around it only
 (the drone config's `explore_half_extent_m`, `explore_below_m`,
-`explore_above_m`); `operator_task` reads `explore_region` meanwhile. When
-the box is explored the drone rejoins and scouts. `resume_scouting` ends the
-task early. A low-battery return ends the task and says so; a stop, a
+`explore_above_m`); `operator_task` reads `explore_region` meanwhile. It
+explores once MGG holds the box; if MGG does not confirm it, or exploration
+cannot start, the task is undone and an `explore_region` alert says why.
+When the box is explored the drone rejoins and scouts. `resume_scouting`
+ends the task early. A low-battery return ends the task and says so; a stop, a
 landing or a return ends it too, and so does anything else that stops the
 exploration (an operator goal, teleop), which leaves the drone hovering out
 of the auction until it explores again. A navigation
