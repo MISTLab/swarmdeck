@@ -525,6 +525,7 @@ class FlightSupervisor:
             "setpoints_lost",
             "return_retry",
             "return_failed",
+            "retreat_failed",
             "no_safe_ground",
         ):
             self._clear(code)

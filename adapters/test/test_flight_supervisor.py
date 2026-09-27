@@ -712,3 +712,19 @@ def test_the_collision_alert_stays_while_contact_lasts_through_a_landing(emergen
         sup.tick(inputs(t, pose=(0, 0, 1.3, 0), armed=True, colliding=True))
         assert sup.state in (LANDING, EMERGENCY_LANDING, FLYING)
         assert "collision" in [a.code for a in sup.alerts()]
+
+
+def test_touchdown_clears_a_retreat_failure():
+    sup = supervisor()
+    t = fly(sup)
+    sup._alert("retreat_failed", "warn", "operator back-off required")
+    sup.land(inputs(t, pose=(0, 0, GROUND + 1.2, 0)), SAFE)
+    z = GROUND + 1.2
+    for _ in range(200):
+        t += 0.2
+        actions = sup.tick(inputs(t, pose=(0, 0, z, 0), armed=True))
+        z = max(GROUND, holds(actions)[0].z)
+        if sup.state == LANDED:
+            break
+    assert sup.state == LANDED
+    assert "retreat_failed" not in [a.code for a in sup.alerts()]

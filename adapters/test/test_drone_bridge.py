@@ -1746,3 +1746,15 @@ def test_scouting_accepts_an_exact_half_metre_band(drone_module, sim_module):
     object.__setattr__(bridge.flight_config, "height_band_m", (0.9, 1.4))
     assert bridge.follow_path(plan()) is not False
     assert bridge.nav_status == "active"
+
+
+@pytest.mark.parametrize("state", [FLYING, LANDED])
+def test_only_an_accepted_route_clears_a_retreat_failure(
+    drone_module, sim_module, state
+):
+    bridge = make_bridge(drone_module, sim_module, state=state)
+    bridge.supervisor._alert("retreat_failed", "warn", "operator back-off required")
+    bridge.follow_path(plan())
+    assert ("retreat_failed" in [a.code for a in bridge.supervisor.alerts()]) == (
+        state == LANDED
+    )

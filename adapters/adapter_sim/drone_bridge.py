@@ -692,6 +692,7 @@ class DroneBridge(RobotBridge):
             self._reset_route_watchdog()
             self.nav_status, self.mode = "active", "nav"
             self._nav_failure_reason = None
+            self.supervisor._clear("retreat_failed")
             self._waiting_since = None
             # The route owns the drone: teleop left behind (a latched drive
             # included) must neither steer it nor cancel it by its deadman.
