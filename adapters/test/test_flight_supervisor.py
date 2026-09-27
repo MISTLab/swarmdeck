@@ -493,17 +493,39 @@ def test_landing_stall_covers_sideways_approach_and_below_observed_ground(
     )
 
 
-def test_emergency_away_from_last_landing_site_uses_unknown_ground_behavior():
+def test_emergency_away_from_last_landing_site_discards_its_ground():
     sup = supervisor()
-    t, _actions = stalled_landing(sup)
+    t = fly(sup)
+    sup.land(inputs(t, pose=(0, 0, 1.3, 0)), SAFE)
+    sup.stop(inputs(t, pose=(0, 0, 1.3, 0)))
     sup.battery.charge = 0.02
     pose = (0.21, 0, 1.3, 0)
-    t += 0.2
-    sup.tick(inputs(t, pose=pose, armed=True))
+    actions = sup.tick(inputs(t + 0.2, pose=pose, armed=True))
     assert sup.state == EMERGENCY_LANDING
-    for _ in range(50):
-        t += 0.2
-        actions = sup.tick(inputs(t, pose=pose, armed=True))
-        if Arm(False) in actions:
-            break
-    assert Arm(False) in actions and sup.state == LANDED
+    assert sup._landing_site == (0.21, 0, None)
+    assert Arm(False) not in actions
+
+
+def test_critical_battery_while_returning_emergency_lands():
+    sup = supervisor()
+    t = fly(sup)
+    pose = (10, 0, 1.3, 0)
+    sup.operator_return(inputs(t, pose=pose))
+    assert sup.state == RETURNING
+    sup.battery.charge = 0.02
+    actions = sup.tick(inputs(t + 0.2, pose=pose, armed=True))
+    assert sup.state == EMERGENCY_LANDING
+    assert CancelRoute() in actions and LeaveFleet() in actions
+    assert holds(actions) == [Hold(*pose)]
+    assert Arm(False) not in actions
+
+
+def test_stop_during_takeoff_hovers_without_disarming():
+    sup = supervisor()
+    sup.takeoff(inputs(0.0), True)
+    pose = (0, 0, 0.6, 0.2)
+    actions = sup.stop(inputs(0.5, pose=pose, armed=True))
+    assert sup.state == FLYING
+    assert CancelRoute() in actions and StopExploration() in actions
+    assert holds(actions) == [Hold(*pose)]
+    assert Arm(False) not in actions
