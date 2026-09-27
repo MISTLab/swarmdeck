@@ -81,16 +81,23 @@ def test_patch_preserves_deferred_candidates_and_reserves_selected_batch():
     now = [0.0]
     quota = ClosureQuota(2, 300, 30, clock=lambda: now[0])
     edges = [edge(0, k, 1, k) for k in range(4)]
-    candidates = {quota.key(e): e for e in edges}
+
+    def edge_key(e):
+        a, b = sorted(
+            ((e.robot0_id, e.robot0_keyframe_id), (e.robot1_id, e.robot1_keyframe_id))
+        )
+        return (*a, *b)
+
+    candidates = {edge_key(e): e for e in edges}
     selector = NS(
-        candidate_edges=candidates, already_considered_matches=set(), edge_key=quota.key
+        candidate_edges=candidates, already_considered_matches=set(), edge_key=edge_key
     )
 
     def select(*args):
         result = list(candidates.values())
         for e in result:
-            del candidates[quota.key(e)]
-            selector.already_considered_matches.add(quota.key(e))
+            del candidates[edge_key(e)]
+            selector.already_considered_matches.add(edge_key(e))
         return result
 
     obj = NS(
@@ -98,6 +105,7 @@ def test_patch_preserves_deferred_candidates_and_reserves_selected_batch():
         lcm=NS(candidate_selector=selector, select_candidates=select),
         params={"frontend.inter_robot_loop_closure_budget": 5},
     )
+    assert selector.edge_key(edges[0]) == (0, 0, 1, 0)
     namespace = {"self": obj, "neighbors_is_in_range": {1: True}}
     exec(code, namespace)
     assert namespace["selection"] == edges[:2]

@@ -218,3 +218,11 @@ odometry `translation`, `rotation`, `invalid_pose`, and `missing_odometry` gates
 are counted without log throttling. The bridge exposes valid local mission/epoch
 snapshots as `status.json:closure_rejection_counters` (null before receipt).
 Counters reset with the lidar's epoch; this does not change admission thresholds.
+
+For upstream API compatibility, run `tests/check_closure_quota_api.py` inside the
+built C-SLAM image after sourcing its installed workspace. It uses the real
+`AlgebraicConnectivityMaximization` selector and the installed admission block,
+including quota overflow, restoration of consumed candidates, and renewal. Its
+edge keys are flattened 4-tuples; `ClosureQuota.key` is intentionally a different,
+private pair-of-pairs key. The test also checks odometry/capture ID correspondence
+and the `cslam/keyframe_odom` subscription against the installed lidar producer.
