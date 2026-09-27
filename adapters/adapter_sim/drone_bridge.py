@@ -1003,6 +1003,16 @@ class DroneBridge(RobotBridge):
             self._start_retry = None
             task.deadline = None
             status, reason, by_planner = ends.end
+            if by_planner and not ends.end_fresh:
+                # Stamped at or before this exploration's start: PCI's
+                # latched status may be an older answer's (its watermark is
+                # the latest answer's, not this one's).
+                log.info(
+                    f"[{self.id}] exploration ended ({status}) by a report "
+                    "not published after it started; exploring the region again"
+                )
+                self._restart_region_exploration(task, now)
+                return []
             if by_planner and status in REGION_EXPLORED:
                 if self._planned_under_region(task):
                     log.info(f"[{self.id}] the region is explored; back to scouting")

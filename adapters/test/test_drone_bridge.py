@@ -1859,7 +1859,7 @@ class FakeExploration:
         from adapters.exploration import ExplorationEnds
 
         return ExplorationEnds(
-            self.active, self.awaiting_terminal, self.ended, self.end
+            self.active, self.awaiting_terminal, self.ended, self.end, True
         )
 
     def drop_awaited_terminal(self):
@@ -2580,8 +2580,8 @@ def test_a_completion_planned_under_the_old_bounds_is_ignored_and_exploring_goes
         bridge._flight_tick()
     assert explorer.active and region_task(bridge) == "explore_region"
     bridge._call_leave_fleet.assert_called_once_with(True)
-    bridge.mgg.sim.plan()  # planned under the region
-    status("complete", stamp_s=3)
+    bridge.mgg.sim.plan()  # planned under the region, after the restart
+    status("complete", stamp_s=3.5)
     assert region_explored_and_cleared(bridge, clock)
 
 
@@ -2635,7 +2635,7 @@ def test_a_retried_start_that_completes_between_flight_ticks_counts(
         bridge._flight_tick()  # the retry starts it at the end of a tick
         assert clock[0] < 1010.0
     bridge.mgg.sim.plan()
-    status("complete", stamp_s=2)  # at once, before the next tick
+    status("complete", stamp_s=2.1)  # at once, before the next tick
     assert not explorer.active
     assert region_explored_and_cleared(bridge, clock)
 
@@ -3066,3 +3066,28 @@ def test_a_restart_between_confirmation_and_identity_cannot_lend_its_generation(
         bridge._flight_tick()
     assert region_task(bridge) == "explore_region"
     assert bridge._region.phase == drone_module.RUNNING
+
+
+def test_a_completion_published_before_the_regions_start_cannot_count(
+    drone_module, sim_module, monkeypatch
+):
+    """MGG review r0 §2: PCI's `complete` at generation G-1, stamped at the
+    very instant the adapter starts the region's exploration (equal
+    simulation timestamps), is delivered after MGG's first answer under the
+    region has raised last_plan_generation past G. It was not published
+    after the start: it does not count, and exploration starts again."""
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = with_mgg(make_bridge(drone_module, sim_module))
+    explorer, status, _path = real_exploration(bridge)
+    bridge.exploration = explorer
+    bridge.flight_command("explore_region", goal=HERE)  # started at 1 s
+    assert explorer.active
+    bridge.mgg.sim.plan()  # the first answer under the region
+    status("complete", stamp_s=1)  # the older answer's, delivered late
+    for _ in range(5):
+        clock[0] += 0.2
+        bridge._flight_tick()
+    assert region_task(bridge) == "explore_region"
+    assert bridge._region.phase == drone_module.RUNNING
+    assert explorer.active  # exploring the region again
+    bridge._call_leave_fleet.assert_called_once_with(True)

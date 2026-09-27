@@ -1506,6 +1506,21 @@ def test_a_planner_end_is_published_whole_while_its_stop_blocks():
     assert not state.active
 
 
+def test_a_planner_end_is_fresh_only_if_published_after_the_session_started():
+    """PCI's status is latched and stamped when published: an end stamped
+    at or before the session's start may be an older answer's."""
+    import json
+
+    for stamp, fresh in ((1000000000, False), (1000000001, True)):
+        _, explorer = rig()
+        explorer.start()  # at 1 s
+        explorer.on_status(
+            NS(data=json.dumps({"state": "complete", "stamp_ns": stamp}))
+        )
+        state = explorer.end_state()
+        assert state.end[0] == "complete" and state.end_fresh is fresh
+
+
 def test_pci_answering_a_stop_is_recorded_as_its_reason():
     """PCI answers pci_stop with `blocked` and reason `stopped`; delivered
     into a session started at the same instant it ends that session, and is

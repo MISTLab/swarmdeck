@@ -299,12 +299,17 @@ class ExplorationEnds:
     awaiting_terminal: bool
     ended: int
     end: tuple | None
+    # The planner's end was published after the session it ended started
+    # (PCI's status is latched: one stamped at or before the start may be
+    # an older answer's).
+    end_fresh: bool = True
 
 
 class MggExploration:
     # How sessions end (see __init__), also for instances built without it.
     ended = 0
     end = None
+    end_fresh = True
     awaiting_terminal = False
     _end_lock = threading.Lock()
 
@@ -513,7 +518,11 @@ class MggExploration:
     def end_state(self) -> ExplorationEnds:
         with self._end_lock:
             return ExplorationEnds(
-                self.active, self.awaiting_terminal, self.ended, self.end
+                self.active,
+                self.awaiting_terminal,
+                self.ended,
+                self.end,
+                self.end_fresh,
             )
 
     def drop_awaited_terminal(self) -> bool:
@@ -625,6 +634,7 @@ class MggExploration:
         status="stopped",
         cancel_navigation=True,
         end=None,
+        fresh=True,
     ):
         """Stop the session. `end`: None, the adapter's own stop, recorded
         as such; AWAIT_PLANNER_END, MGG's empty path (the end is its status,
@@ -647,9 +657,11 @@ class MggExploration:
                     if was_active or awaited:
                         self.ended += 1
                         self.end = end
+                        self.end_fresh = fresh
                 elif was_active:
                     self.ended += 1
                     self.end = (status, None, False)
+                    self.end_fresh = True
             self.active = False
         self.generation += 1
         self._log_timing(self.timing.finish(status))
@@ -949,6 +961,7 @@ class MggExploration:
                     notify_planner=False,
                     status=terminal,
                     end=(terminal, detail if isinstance(detail, str) else None, True),
+                    fresh=stamp > self.started_ns,
                 )
         elif (
             state in ("starting", "exploring", "waiting")
