@@ -521,6 +521,7 @@ try
             // synchronous publications. Unchanged carves still reuse normally.
             reuse = false;
             needs_rebuild = false;
+            force_planner_rebuild = false;
           }
           planner_state = reuse
               ? std::make_shared<NativePlannerAccumulator>(*base)
