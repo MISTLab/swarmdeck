@@ -197,6 +197,9 @@ def fake_runtime(tmp_path: Path, first_failure: str | None = None) -> Path:
                 ).encode()
                 if {first_failure!r} == "parked_rebuild":
                     artifact = b"stable planner content"
+                if {first_failure!r} == "failed_rebuild":
+                    # Launch, failed background result, synchronous recovery.
+                    artifact = b"old carve" if request_number < 3 else b"corrected carve"
                 if request["output_path"]:
                     Path(request["output_path"]).write_bytes(artifact)
                 resident.add(request["map_id"])
@@ -240,11 +243,13 @@ def fake_runtime(tmp_path: Path, first_failure: str | None = None) -> Path:
                         response["planner_output_size_bytes"] = len(planner) + 1
                     if {first_failure!r} == "marker_hashes":
                         response["planner_output_sha256"] = "d" * 64
-                if {first_failure!r} in ("planner_only", "dual", "parked_rebuild") and request.get("planner_only"):
+                if {first_failure!r} in ("planner_only", "dual", "parked_rebuild", "failed_rebuild") and request.get("planner_only"):
                     response["output_size_bytes"] = response["planner_output_size_bytes"]
                     response["output_sha256"] = response["planner_output_sha256"]
                 if {first_failure!r} == "parked_rebuild":
                     response["planner_rebuild_pending"] = request_number < 4
+                if {first_failure!r} == "failed_rebuild":
+                    response["planner_rebuild_pending"] = request_number < 3
                 if {first_failure!r} == "pending_rebuild":
                     response["planner_rebuild_pending"] = request_number == 1
                 with (root / "applies.log").open("a") as stream:
@@ -1929,3 +1934,30 @@ def test_early_planning_error_creates_nested_status_directory(tmp_path):
         json.loads((peer / "mola/worker.json").read_text())["error"]
         == "snapshot unavailable"
     )
+
+
+def test_failed_background_rebuild_gets_an_unprompted_synchronous_republish(tmp_path):
+    peer = tmp_path / MISSION / "robot_0"
+    write_snapshot(peer, "a" * 64, [manifest("component:a", 0)])
+    source = (peer / "snapshot.json").read_bytes()
+    worker = MolaWorker(
+        tmp_path,
+        mission_id=MISSION,
+        planner_only=True,
+        importer=fake_runtime(tmp_path, "failed_rebuild"),
+    )
+    try:
+        assert worker.run_once() == {}
+        index = peer / "planning/mola/index.json"
+        original = index.read_bytes()
+        assert worker.run_once() == {}  # failure keeps the old carve and pending retry
+        assert index.read_bytes() == original
+        assert worker.run_once() == {}  # no capture or caller prompt triggers recovery
+        final = json.loads(index.read_bytes())["artifacts"][0]
+        assert final["sha256"] != json.loads(original)["artifacts"][0]["sha256"]
+        assert final["planner_rebuild_pending"] is False
+        assert (peer / "snapshot.json").read_bytes() == source
+        worker.run_once()
+        assert len(runtime_requests(tmp_path)) == 3
+    finally:
+        worker.close()

@@ -796,7 +796,7 @@ int main()
     failure_apply(0);
     require(failure_apply(1).planner_rebuild_pending, "no background failure was scheduled");
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    require(!failure_apply(2).planner_rebuild_pending, "failed future was retained");
+    require(failure_apply(2).planner_rebuild_pending, "failed rebuild hid its synchronous retry from the worker");
     require(!failure_apply(3).planner_rebuild_pending &&
                 plannerMetadata(root / "failure3.sdpg").at("ray_steps") > 0,
             "next apply failed to rebuild synchronously after background failure");

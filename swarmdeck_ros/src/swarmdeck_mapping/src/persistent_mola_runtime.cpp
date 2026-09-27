@@ -694,7 +694,7 @@ try
       request.planner_only ? planner_artifact.sha256 : artifact.sha256,
       planner_artifact.size_bytes,
       planner_artifact.sha256,
-      static_cast<bool>(planner_rebuild)};
+      static_cast<bool>(planner_rebuild) || force_planner_rebuild};
 }
 catch (const RuntimeError&)
 {
