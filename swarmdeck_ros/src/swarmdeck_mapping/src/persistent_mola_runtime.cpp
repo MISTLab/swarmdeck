@@ -10,6 +10,7 @@
 #include <atomic>
 #include <fstream>
 #include <iomanip>
+#include <iostream>
 #include <regex>
 #include <sstream>
 #include <tuple>
@@ -318,6 +319,7 @@ try
   std::shared_ptr<NativePlannerAccumulator> planner_state;
   std::shared_ptr<PlannerRebuild> previous_rebuild, planner_rebuild;
   std::optional<NativeGeometrySnapshot> prior;
+  bool force_planner_rebuild = false;
   std::size_t old_points = 0;
   std::size_t old_units = 0;
   std::size_t resident_points = 0;
@@ -336,6 +338,7 @@ try
       provider = found->second.provider;
       previous_planner = found->second.planner;
       previous_rebuild = found->second.rebuild;
+      force_planner_rebuild = found->second.force_planner_rebuild;
       old_units = found->second.resident_units;
       old_points = found->second.point_count;
       prior = provider->currentSnapshot();
@@ -411,7 +414,8 @@ try
         {
           // A changed membership/older capture cannot be appended safely: only
           // pose corrections run in the background. Retractions stay synchronous.
-          bool reuse = prior && previous_planner && appendedTo(parsed, *prior, false);
+          bool reuse = !force_planner_rebuild && prior && previous_planner && appendedTo(parsed, *prior, false);
+          force_planner_rebuild = false;
           auto base = previous_planner;
           std::unordered_set<std::string> previous_ids;
           if (reuse)
@@ -422,9 +426,31 @@ try
           if (planner_rebuild && planner_rebuild->result.wait_for(std::chrono::seconds(0)) ==
                                      std::future_status::ready)
           {
-            base = planner_rebuild->result.get();  // failure preserves the old publication
-            previous_ids.clear();
-            for (const auto& frame : planner_rebuild->source) previous_ids.insert(frame.external_id);
+            try
+            {
+              base = planner_rebuild->result.get();
+              previous_ids.clear();
+              for (const auto& frame : planner_rebuild->source) previous_ids.insert(frame.external_id);
+            }
+            catch (const std::exception& error)
+            {
+              std::cerr << "planner background rebuild failed; next apply rebuilds synchronously: "
+                        << error.what() << std::endl;
+              force_planner_rebuild = true;
+            }
+            // A completed task owns no private accumulator beyond base. Drop
+            // its reservation and failed future even if this publication fails.
+            {
+              std::lock_guard<std::mutex> registry_lock(mutex_);
+              auto& context = contexts_.at(request.map_id);
+              const auto reservation = planner_rebuild->reserved_units;
+              context.rebuild.reset();
+              context.force_planner_rebuild = force_planner_rebuild;
+              context.resident_units -= reservation;
+              resident_points_ -= reservation;
+              old_units -= reservation;
+              resident_points -= reservation;
+            }
             planner_rebuild.reset();
           }
           for (const auto& frame : parsed.submaps)
@@ -453,11 +479,11 @@ try
                                        planner_state->residentUnits();
           if (candidate_units > available)
             throw std::runtime_error("candidate evidence exceeds resident budget");
-          if (needs_rebuild && !planner_rebuild)
+          if (needs_rebuild && !planner_rebuild && !force_planner_rebuild)
           {
             // Reserve the extra accumulator before starting it. Each context
             // owns at most one rebuild; no task references mutable runtime state.
-            const auto budget = std::min(limits_.max_points_per_map, available - candidate_units);
+            const auto budget = available - candidate_units;
             if (budget == 0) throw std::length_error("no resident budget for planner rebuild");
             planner_rebuild = std::make_shared<PlannerRebuild>();
             planner_rebuild->source = parsed.submaps;
@@ -593,6 +619,7 @@ try
       context.point_count = candidate_points;
       context.planner = planner_state;
       context.rebuild = planner_rebuild;
+      context.force_planner_rebuild = force_planner_rebuild;
       context.resident_units = units;
     }
     resident_points_ = resident_points_ - old_units + units;

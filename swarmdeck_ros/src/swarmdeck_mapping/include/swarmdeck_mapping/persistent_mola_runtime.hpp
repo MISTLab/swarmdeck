@@ -146,6 +146,7 @@ class PersistentMolaRuntime
     std::size_t resident_units{};
     std::shared_ptr<PlannerRebuild> rebuild;
     bool planner_only{};
+    bool force_planner_rebuild{};
   };
   RuntimeLimits limits_;
   // Applies hold this through publication to preserve update order. Release

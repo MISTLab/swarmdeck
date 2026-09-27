@@ -720,6 +720,35 @@ int main()
     require(x_bytes[0] == 6, "completed rebuild did not move the endpoint from voxel 5 to 6");
 
 
+    // A tiny spare budget fails only the private background accumulator.
+    // The failed future must not poison subsequent publications.
+    const auto failure_source = swarmdeck_mapping::parseComponentSnapshot(
+        root / "carve0.json", swarmdeck_mapping::boundedFileSha256(root / "carve0.json"));
+    swarmdeck_mapping::NativePlannerAccumulator measured(carve_runtime.plannerGridLimits());
+    const auto measured_frame = swarmdeck_mapping::loadRawSubmap(
+        failure_source.submaps.front(), root / "chunks");
+    measured.endpoints(measured_frame);
+    measured.rays(measured_frame, 100000);
+    swarmdeck_mapping::RuntimeLimits failure_limits;
+    failure_limits.max_resident_points = 2 * measured.residentUnits() + 1;
+    swarmdeck_mapping::PersistentMolaRuntime failure_runtime(failure_limits);
+    auto failure_apply = [&](int revision) {
+      const auto source = revision == 0 ? "carve0.json" : "carve2.json";
+      swarmdeck_mapping::ApplyRequest request{
+          "failure", "peer/failure", swarmdeck_mapping::ApplyMode::Auto,
+          root / source, swarmdeck_mapping::boundedFileSha256(root / source),
+          root / "chunks", {}, {}, root / ("failure" + std::to_string(revision) + ".sdpg")};
+      request.planner_only = true;
+      return failure_runtime.apply(request);
+    };
+    failure_apply(0);
+    require(failure_apply(1).planner_rebuild_pending, "no background failure was scheduled");
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    require(!failure_apply(2).planner_rebuild_pending, "failed future was retained");
+    require(!failure_apply(3).planner_rebuild_pending &&
+                plannerMetadata(root / "failure3.sdpg").at("ray_steps") > 0,
+            "next apply failed to rebuild synchronously after background failure");
+
     // New captures keep appearing both in the launch product and after a
     // ready/running rebuild. They must be appended exactly once to either base.
     auto live_manifest = manifestFrom(root / "carve2.json");
