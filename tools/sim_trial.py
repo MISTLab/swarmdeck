@@ -56,6 +56,10 @@ MGG_ENV = ("SWARMDECK_MGG_TOUR", "SWARMDECK_MGG_FLEET")
 MAPPING_IMAGE = "swarmdeck-mapping:mola-native"
 RECORDER_CONTAINER_PATH = "/tmp/sim_trial_recorder.py"
 CLOCK_WEDGE_S = 300.0
+# After the stop, the products count as settled once no index or snapshot
+# changed for SETTLE_S; the wait gives up after SETTLE_TIMEOUT_S.
+SETTLE_S = 5.0
+SETTLE_TIMEOUT_S = 60.0
 # The operator's bound for a full run, simulated minutes.
 MAX_MINUTES = 20.0
 
@@ -191,6 +195,53 @@ def calibrate_world_from_navigation(ground_truth_row, fleet_state):
 def world_from_component(world_from_nav, component_from_navigation):
     """A robot's current component in the world: world <- nav <- component."""
     return compose_se2(world_from_nav, invert_se2(se2_of(component_from_navigation)))
+
+
+def wait_settled(
+    read_state,
+    *,
+    settle_s: float = SETTLE_S,
+    timeout_s: float = SETTLE_TIMEOUT_S,
+    clock=time.monotonic,
+    sleep=time.sleep,
+    poll_s: float = 1.0,
+):
+    """``(settled, state)``: poll ``read_state`` until it is unchanged for
+    ``settle_s``, or ``timeout_s`` has passed. A failed read counts as a
+    change."""
+    started = clock()
+    try:
+        state = read_state()
+    except Exception:
+        state = None
+    stable_since = clock()
+    while True:
+        now = clock()
+        if state is not None and now - stable_since >= settle_s:
+            return True, state
+        if now - started >= timeout_s:
+            return False, state
+        sleep(poll_s)
+        try:
+            current = read_state()
+        except Exception:
+            current = None
+        if current is None or current != state:
+            state, stable_since = current, clock()
+
+
+def archive_published(before: dict, after: dict) -> dict:
+    """Per robot, whether its archival product is current after a request:
+    republished since ``before``, or already built from the snapshot."""
+    result = {}
+    for robot, now in after.items():
+        archive = now.get("archive") or {}
+        previous = (before.get(robot) or {}).get("archive") or {}
+        result[robot] = bool(archive) and (
+            archive.get("sha256") != previous.get("sha256")
+            or archive.get("source_sha256") == now.get("snapshot_sha256")
+        )
+    return result
 
 
 def read_trajectory(path: Path):
@@ -373,6 +424,7 @@ class Trial:
         self.mission = ""
         self.phases: dict[str, str] = {}
         self.exploring = False
+        self.maps_report: dict = {}
 
     # ---- docker
     def container(self, service: str) -> str:
@@ -644,22 +696,9 @@ class Trial:
             except Exception as exc:  # recorded; the final snapshot follows
                 print(f"{self.label}: periodic snapshot failed: {exc}")
 
-    def request_archive(self):
-        """Ask the throttled archival loop for a current ``<peer>/mola`` now."""
-        self.docker(
-            "exec",
-            self.container("mapping"),
-            "sh",
-            "-c",
-            'for d in /maps/"$SWARMDECK_MISSION_ID"/*/mola; do '
-            'touch "$d/archive.request"; done',
-            log="archive.log",
-            check=False,
-        )
-        time.sleep(self.args.archive_wait)
-
-    def save_maps(self):
-        self.docker(
+    def helper(self, *command, timeout=60.0, **kw):
+        """``docker run --rm`` in the mapping image, peer maps read-only."""
+        return self.docker(
             "run",
             "--rm",
             "--network",
@@ -669,18 +708,103 @@ class Trial:
             "-v",
             f"{self.project}_peer_maps:/maps:ro",
             "-v",
+            f"{TOOLS}:/trial:ro",
+            "-v",
             f"{self.run.resolve()}:/out",
             self.args.mapping_image,
-            "tar",
-            "czf",
-            f"/out/peer_maps-{self.mission}.tgz",
-            "--exclude=.staging*",
-            "-C",
-            "/maps",
-            self.mission,
-            log="maps.log",
-            check=False,
+            *command,
+            timeout=timeout,
+            **kw,
         )
+
+    def product_state(self) -> dict:
+        raw = self.helper(
+            "python3",
+            "/trial/sim_trial_metrics.py",
+            "products",
+            self.mission,
+            capture=True,
+        )
+        return json.loads(raw)
+
+    def settle_products(self) -> bool:
+        """Wait until no product changes for SETTLE_S (at most
+        SETTLE_TIMEOUT_S); recorded in ``maps.json``."""
+        settled, _ = wait_settled(self.product_state)
+        self.maps_report.setdefault("settled", []).append(settled)
+        return settled
+
+    def request_archive(self):
+        """Ask the throttled archival loop for a current ``<peer>/mola`` and
+        check each robot's publication, within ``--archive-wait``."""
+        before = self.product_state()
+        self.docker(
+            "exec",
+            self.container("mapping"),
+            "sh",
+            "-c",
+            'for d in /maps/"$SWARMDECK_MISSION_ID"/*/mola; do '
+            'touch "$d/archive.request"; done',
+            log="archive.log",
+            timeout=60,
+        )
+        deadline = time.monotonic() + self.args.archive_wait
+        published = archive_published(before, before)
+        while not all(published.values()) and time.monotonic() < deadline:
+            time.sleep(2.0)
+            try:
+                published = archive_published(before, self.product_state())
+            except (subprocess.SubprocessError, ValueError) as exc:
+                print(f"{self.label}: product state unavailable: {exc}")
+        self.maps_report["archive_published"] = published
+
+    def save_maps(self):
+        """Archive the mission's peer maps, check that every product index
+        in the archive has its source and artifacts, and retry once after
+        the products settle again. Raises TrialError when it never holds;
+        ``maps.json`` records every attempt."""
+        target = self.run / f"peer_maps-{self.mission}.tgz"
+        attempts = self.maps_report.setdefault("attempts", [])
+        try:
+            for attempt in (1, 2):
+                if attempt == 2:
+                    self.settle_products()
+                result = self.docker(
+                    "run",
+                    "--rm",
+                    "--network",
+                    "none",
+                    "-u",
+                    f"{os.getuid()}:{os.getgid()}",
+                    "-v",
+                    f"{self.project}_peer_maps:/maps:ro",
+                    "-v",
+                    f"{self.run.resolve()}:/out",
+                    self.args.mapping_image,
+                    "tar",
+                    "czf",
+                    f"/out/{target.name}",
+                    "--exclude=.staging*",
+                    "-C",
+                    "/maps",
+                    self.mission,
+                    log="maps.log",
+                    check=False,
+                    timeout=600,
+                )
+                missing = (
+                    metrics.archive_missing_references(target, self.mission)
+                    if result.returncode == 0
+                    else None
+                )
+                attempts.append({"returncode": result.returncode, "missing": missing})
+                if result.returncode == 0 and not missing:
+                    self.maps_report["ok"] = True
+                    return
+            self.maps_report["ok"] = False
+            raise TrialError(f"peer maps not saved completely: {attempts[-1]}")
+        finally:
+            (self.run / "maps.json").write_text(json.dumps(self.maps_report, indent=2))
 
     def save_logs(self):
         logs = self.run / "logs"
@@ -764,9 +888,11 @@ class Trial:
         print(f"{self.label}: exploring from sim {start['sim_s']:.0f} s")
         self.explore(start["sim_s"])
         self.wait_for_snapshot()
+        self.settle_products()
         duration = self.args.minutes * 60.0
         self.snapshot(f"{int(duration):04d}", keep_grids=True)
-        self.request_archive()
+        # A stale archival product is reported in maps.json, not fatal.
+        self.phase("request_archive", self.request_archive)
 
     def execute(self) -> dict:
         """The whole trial. Whatever fails, the artifacts are saved phase by

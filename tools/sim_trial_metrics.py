@@ -408,6 +408,76 @@ def snapshot(maps_root: Path, mission: str, output: Path, keep_grids: bool) -> d
     return summary
 
 
+def _file_state(path: Path) -> dict | None:
+    """An index's digest, mtime and the source it names, or None."""
+    try:
+        raw = path.read_bytes()
+        stat = path.stat()
+    except OSError:
+        return None
+    try:
+        source = json.loads(raw).get("source_sha256")
+    except (ValueError, AttributeError):
+        source = None
+    return {
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "mtime_ns": stat.st_mtime_ns,
+        "source_sha256": source,
+    }
+
+
+def product_state(maps_root: Path, mission: str) -> dict:
+    """Per robot: its planning and archival index and its snapshot digest.
+
+    Two equal states taken a few seconds apart mean no publisher replaced
+    anything in between.
+    """
+    state = {}
+    for peer in sorted((maps_root / mission).glob("*/snapshot.json")):
+        root = peer.parent
+        snapshot = _file_state(peer)
+        state[root.name] = {
+            "snapshot_sha256": None if snapshot is None else snapshot["sha256"],
+            "planning": _file_state(root / "planning" / "mola" / "index.json"),
+            "archive": _file_state(root / "mola" / "index.json"),
+        }
+    return state
+
+
+INDEX_MEMBER = re.compile(r"^(?P<root>[^/]+/[^/]+/(?:planning/)?mola)/index\.json$")
+
+
+def archive_missing_references(archive_path: Path, mission: str) -> list[str]:
+    """Members an archived product index names but the archive lacks.
+
+    For every ``<mission>/<robot>/[planning/]mola/index.json`` in the
+    archive: its ``source.json`` and each artifact's ``path`` and planner
+    ``path``. An archive tar cannot read is reported as unreadable.
+    """
+    import tarfile
+
+    try:
+        with tarfile.open(archive_path, "r:gz") as archive:
+            members = {member.name.rstrip("/"): member for member in archive}
+            missing = []
+            for name, member in sorted(members.items()):
+                match = INDEX_MEMBER.match(name)
+                if match is None or not name.startswith(mission + "/"):
+                    continue
+                root = match["root"]
+                index = json.loads(archive.extractfile(member).read())
+                wanted = {f"{root}/source.json"}
+                for artifact in index.get("artifacts", []):
+                    wanted.add(f"{root}/{artifact['path']}")
+                    planner = artifact.get("planner")
+                    if planner:
+                        wanted.add(f"{root}/{planner['path']}")
+                missing.extend(sorted(wanted - members.keys()))
+            return missing
+    except (OSError, EOFError, tarfile.TarError, ValueError, KeyError, TypeError):
+        return ["unreadable archive"]
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -416,7 +486,13 @@ def main(argv=None) -> int:
     shot.add_argument("output", type=Path)
     shot.add_argument("--maps-root", type=Path, default=Path("/maps"))
     shot.add_argument("--keep-grids", action="store_true")
+    products = commands.add_parser("products", help="index digests (in-container)")
+    products.add_argument("mission")
+    products.add_argument("--maps-root", type=Path, default=Path("/maps"))
     args = parser.parse_args(argv)
+    if args.command == "products":
+        print(json.dumps(product_state(args.maps_root, args.mission)))
+        return 0
     summary = snapshot(args.maps_root, args.mission, args.output, args.keep_grids)
     print(
         json.dumps({"snapshot": str(args.output), "robots": sorted(summary["robots"])})

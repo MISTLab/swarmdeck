@@ -3,6 +3,7 @@
 import json
 import math
 import struct
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -552,3 +553,161 @@ def test_an_exceptional_exit_stops_exploration_even_when_keeping_the_stack(
     outcome = json.loads((trial.run / "outcome.json").read_text())
     assert outcome["phases"]["stop_explore"] == "ok"
     assert "TrialError" in outcome["error"]
+
+
+# ------------------------------------------------------------ map saving
+
+
+def write_product(peer, product, artifacts, source=b'{"snapshot_id":"s"}'):
+    import hashlib
+
+    root = peer / product
+    (root / "components").mkdir(parents=True, exist_ok=True)
+    for name in artifacts:
+        (root / "components" / name).write_bytes(b"artifact " + name.encode())
+    (root / "source.json").write_bytes(source)
+    index = {
+        "source_sha256": hashlib.sha256(source).hexdigest(),
+        "source_snapshot_id": "s",
+        "artifacts": [
+            {"path": f"components/{name}", "planner": {"path": f"components/{name}"}}
+            for name in artifacts
+        ],
+    }
+    (root / "index.json").write_text(json.dumps(index))
+    return index
+
+
+def test_product_state_names_each_index_and_the_snapshot(tmp_path):
+    peer = tmp_path / "m" / "robot_0"
+    write_product(peer, "planning/mola", ["a.sdpg"])
+    write_product(peer, "mola", ["a.metricmap"])
+    (peer / "snapshot.json").write_bytes(b'{"snapshot_id":"s"}')
+    state = metrics.product_state(tmp_path, "m")
+    robot = state["robot_0"]
+    assert robot["snapshot_sha256"] == robot["archive"]["source_sha256"]
+    assert robot["planning"]["sha256"] != robot["archive"]["sha256"]
+    assert metrics.product_state(tmp_path, "absent") == {}
+
+
+def test_products_settle_once_unchanged_for_the_settle_time():
+    clock = [0.0]
+    states = iter([{"a": 1}, {"a": 2}, {"a": 3}] + [{"a": 3}] * 20)
+    settled, state = sim_trial.wait_settled(
+        lambda: next(states),
+        settle_s=5.0,
+        timeout_s=60.0,
+        clock=lambda: clock[0],
+        sleep=lambda s: clock.__setitem__(0, clock[0] + s),
+    )
+    assert settled and state == {"a": 3}
+    assert clock[0] < 15.0
+    # A publisher that never stops is given up on at the bound.
+    clock[0] = 0.0
+    counter = iter(range(1000))
+    settled, _ = sim_trial.wait_settled(
+        lambda: {"a": next(counter)},
+        settle_s=5.0,
+        timeout_s=60.0,
+        clock=lambda: clock[0],
+        sleep=lambda s: clock.__setitem__(0, clock[0] + s),
+    )
+    assert not settled and 60.0 <= clock[0] < 65.0
+
+
+def test_archive_publication_is_a_new_index_or_one_already_current():
+    before = {
+        "robot_0": {
+            "snapshot_sha256": "s1",
+            "archive": {"sha256": "i1", "source_sha256": "s0"},
+        },
+        "robot_1": {
+            "snapshot_sha256": "s1",
+            "archive": {"sha256": "i2", "source_sha256": "s1"},
+        },
+        "robot_2": {
+            "snapshot_sha256": "s1",
+            "archive": {"sha256": "i3", "source_sha256": "s0"},
+        },
+    }
+    after = json.loads(json.dumps(before))
+    after["robot_0"]["archive"] = {"sha256": "i9", "source_sha256": "s1"}
+    assert sim_trial.archive_published(before, after) == {
+        "robot_0": True,  # republished
+        "robot_1": True,  # was already built from the current snapshot
+        "robot_2": False,  # still the stale product
+    }
+
+
+def make_tgz(path, root, mission):
+    import tarfile
+
+    with tarfile.open(path, "w:gz") as archive:
+        archive.add(root / mission, arcname=mission)
+
+
+def test_archive_check_finds_an_artifact_pruned_while_copying(tmp_path):
+    maps = tmp_path / "maps"
+    peer = maps / "m" / "robot_0"
+    write_product(peer, "planning/mola", ["a.sdpg", "b.sdpg"])
+    write_product(peer, "mola", ["a.metricmap"])
+    make_tgz(tmp_path / "ok.tgz", maps, "m")
+    assert metrics.archive_missing_references(tmp_path / "ok.tgz", "m") == []
+    # The worker pruned b.sdpg after tar had read the index naming it.
+    (peer / "planning/mola/components/b.sdpg").unlink()
+    make_tgz(tmp_path / "pruned.tgz", maps, "m")
+    assert metrics.archive_missing_references(tmp_path / "pruned.tgz", "m") == [
+        "m/robot_0/planning/mola/components/b.sdpg"
+    ]
+    (tmp_path / "broken.tgz").write_bytes(b"not a tar")
+    assert metrics.archive_missing_references(tmp_path / "broken.tgz", "m") == [
+        "unreadable archive"
+    ]
+
+
+def map_saving_trial(tmp_path, monkeypatch, tar_results):
+    """A trial whose tar calls write the archives ``tar_results`` names."""
+    trial = sim_trial.Trial(run_args(tmp_path, "--archive-wait", "0"))
+    trial.run.mkdir(parents=True)
+    trial.mission = "m"
+    maps = tmp_path / "maps"
+    peer = maps / "m" / "robot_0"
+    write_product(peer, "planning/mola", ["a.sdpg", "b.sdpg"])
+    settles = []
+    trial.settle_products = lambda: settles.append(1) or True
+    results = iter(tar_results)
+
+    def docker(*arguments, **kwargs):
+        assert "tar" in arguments
+        returncode, pruned = next(results)
+        target = trial.run / f"peer_maps-{trial.mission}.tgz"
+        if pruned:
+            (peer / "planning/mola/components/b.sdpg").rename(tmp_path / "b")
+        make_tgz(target, maps, "m")
+        if pruned:
+            (tmp_path / "b").rename(peer / "planning/mola/components/b.sdpg")
+        return SimpleNamespace(returncode=returncode)
+
+    trial.docker = docker
+    return trial, settles
+
+
+def test_an_incomplete_archive_is_retaken_once(tmp_path, monkeypatch):
+    trial, settles = map_saving_trial(tmp_path, monkeypatch, [(0, True), (0, False)])
+    trial.save_maps()
+    report = json.loads((trial.run / "maps.json").read_text())
+    assert report["ok"] is True
+    assert [a["missing"] for a in report["attempts"]] == [
+        ["m/robot_0/planning/mola/components/b.sdpg"],
+        [],
+    ]
+    assert len(settles) == 1  # settled again before the retry
+
+
+def test_a_failed_tar_is_reported_without_raising_past_the_phase(tmp_path, monkeypatch):
+    trial, _ = map_saving_trial(tmp_path, monkeypatch, [(2, False), (2, False)])
+    assert trial.phase("save_maps", trial.save_maps) is False
+    assert trial.phases["save_maps"].startswith("failed: TrialError")
+    report = json.loads((trial.run / "maps.json").read_text())
+    assert report["ok"] is False
+    assert [a["returncode"] for a in report["attempts"]] == [2, 2]

@@ -60,11 +60,21 @@ built (`--build` lets `sim-up` build them).
    before it is removed. So a slow snapshot never delays the stop: a sample
    that finds the previous snapshot still running is skipped and listed in
    `end.json` (`skipped_snapshots`).
-   It takes the final snapshot, keeping its raw grids, and asks the throttled
-   archival MOLA loop for a current `<peer>/mola` (`archive.request`, then
-   `--archive-wait` 60 s).
+   It waits until the products settle: no product index or snapshot changed
+   for 5 s, at most 60 s. Then it takes the final snapshot, keeping its raw
+   grids, and asks the throttled archival MOLA loop for a current
+   `<peer>/mola` (`archive.request`). It checks, for up to `--archive-wait`
+   (60 s), that each robot's archival index was republished or was already
+   built from the current snapshot.
 7. **Save.** It saves `peer_maps-<mission>.tgz` (without `.staging*`
-   directories), every project container's `docker logs --timestamps` under
+   directories) and checks tar's exit status. Every product index in the
+   archive must come with its `source.json` and every artifact it names; a
+   worker can prune an artifact while tar reads the volume. If that fails,
+   the runner lets the products settle again and archives once more.
+   `maps.json` records the settling, the archival publication per robot and
+   each attempt (exit status, missing members); a map save that never holds
+   is a failed phase in `outcome.json`, and the teardown still follows. It
+   also saves every project container's `docker logs --timestamps` under
    `logs/`, and `mgg.log`.
 8. **Tear down and score.** It tears the stack down with `sim-up --down`,
    `--attach` included; `--keep-stack` keeps it. Then it writes `metrics.json`.
@@ -88,6 +98,7 @@ overrides it):
 | `trajectory.csv` | `sim_s,robot,x,y,z,yaw,wall_s`, ground truth at 1 Hz simulated |
 | `snapshots/NNNN/` | Per simulated second: `summary.json`; `<robot>/{index.json,source.json.gz,<component>.npy}`; `clock.json`; `fleet.json`. The final snapshot also has `<component>.sdpg.gz` |
 | `peer_maps-<mission>.tgz` | The peer-map volume at the end |
+| `maps.json` | Product settling, archival publication per robot, archive attempts and whether the archive is complete |
 | `logs/*.log`, `mgg.log` | Container logs, with Docker timestamps |
 | `commands.jsonl`, `*.log` | Explore commands sent, launch, recorder, snapshot and teardown output |
 | `outcome.json` | `completed`, the error that ended the trial, and each cleanup phase: `ok` or `failed: …` |
