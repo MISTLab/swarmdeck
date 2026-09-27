@@ -1407,3 +1407,97 @@ def test_the_home_goal_without_a_pad_is_lifted_once(drone_module, sim_module):
     # Once the pad is known, the pad decides, whatever went before.
     bridge._pad = (0.0, 0.0, 0.2)
     assert bridge.flight_home_goal(goal)["z"] == pytest.approx(0.2 + 1.2)
+
+
+def plane(z, x0, x1, y0, y1, step=0.1):
+    xs, ys = np.meshgrid(np.arange(x0, x1, step), np.arange(y0, y1, step))
+    return np.column_stack([xs.ravel(), ys.ravel(), np.full(xs.size, z)])
+
+
+def scan(bridge, drone_module, monkeypatch, cloud, pose):
+    from types import SimpleNamespace
+
+    bridge.map_pose = lambda: {"x": pose[0], "y": pose[1], "z": pose[2], "yaw": 0.0}
+    monkeypatch.setattr(drone_module, "cloud_xyz", lambda msg: cloud)
+    bridge._on_points(SimpleNamespace())
+
+
+def test_a_remembered_upper_floor_is_not_the_level_below_it(
+    drone_module, sim_module, monkeypatch
+):
+    """Review r4 R2's reproduction: the upper floor at z 0 was seen at this
+    XY; the drone came back under it at z -3 and sees the lower floor at -4.
+    The level is -4, and a scouting goal over unseen ground (or over the
+    remembered upper-floor cell) keeps to the lower level's band."""
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.supervisor._ground_z = 0.0
+    scan(
+        bridge, drone_module, monkeypatch, plane(0.0, -1, 1.2, -1, 1.2), (0.1, 0.1, 1.3)
+    )
+    assert bridge._level_ground == pytest.approx(0.0)
+    scan(
+        bridge,
+        drone_module,
+        monkeypatch,
+        plane(-4.0, -1, 1.2, -1, 1.2),
+        (0.1, 0.1, -3.0),
+    )
+    assert bridge._level_ground == pytest.approx(-4.0)
+    config = bridge.flight_config
+    low = config.base_height_m + config.height_band_m[0]
+    for goal_xy in ((12.0, 0.1), (0.1, 0.1)):  # unseen; the remembered cell
+        bridge.follow_path(scouting_route((0.1, 0.1, -3.0), (*goal_xy, -3.3)))
+        assert bridge._goal_handle.waypoints[-1][2] == pytest.approx(-4.0 + low)
+
+
+def test_overlapping_storeys_give_the_floor_just_below(
+    drone_module, sim_module, monkeypatch
+):
+    """A floor 1.2 m below, a storey 2.8 m further down seen through an
+    opening beside it, and a ceiling above: the level is the floor below."""
+    bridge = make_bridge(drone_module, sim_module)
+    cloud = np.vstack(
+        [
+            plane(0.0, -1.0, 1.0, -3.0, 3.0),  # this floor
+            plane(-2.8, 1.5, 3.0, -3.0, 3.0),  # the storey below, via an opening
+            plane(2.6, -3.0, 3.0, -3.0, 3.0),  # the ceiling
+        ]
+    )
+    scan(bridge, drone_module, monkeypatch, cloud, (0.0, 0.0, 1.325))
+    assert bridge._level_ground == pytest.approx(0.0)
+
+
+def test_over_an_opening_the_level_is_kept(drone_module, sim_module, monkeypatch):
+    """Flying over an opening onto a floor 5 m down (beyond the band plus
+    0.5 m below the drone): no return of this level in the scan, so the last
+    level stands; it does not drop to the floor below the opening."""
+    bridge = make_bridge(drone_module, sim_module)
+    scan(bridge, drone_module, monkeypatch, plane(0.0, -2, 2, -2, 2), (0.0, 0.0, 1.325))
+    assert bridge._level_ground == pytest.approx(0.0)
+    scan(bridge, drone_module, monkeypatch, plane(-5.0, 4, 8, -2, 2), (6.0, 0.0, 1.325))
+    assert bridge._level_ground == pytest.approx(0.0)
+
+
+def test_a_few_stray_returns_are_not_a_floor(drone_module, sim_module, monkeypatch):
+    bridge = make_bridge(drone_module, sim_module)
+    floor_and_pipe = np.vstack(
+        [plane(0.0, -2, 2, -2, 2), np.array([[0.5, 0.5, 0.9], [0.6, 0.5, 0.95]])]
+    )
+    scan(bridge, drone_module, monkeypatch, floor_and_pipe, (0.0, 0.0, 1.325))
+    assert bridge._level_ground == pytest.approx(0.0)
+
+
+def test_a_ledge_ahead_is_still_ground_to_fly_over(
+    drone_module, sim_module, monkeypatch
+):
+    """Only a top a storey up (more than the band's top above the drone) is
+    set aside; a ledge 1 m above the drone keeps its band."""
+    bridge = make_bridge(drone_module, sim_module)
+    cloud = np.vstack([plane(0.0, -2, 2, -1, 1), plane(2.0, 4, 6, -1, 1)])
+    scan(bridge, drone_module, monkeypatch, cloud, (0.0, 0.0, 2.5))
+    bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "z": 1.3, "yaw": 0.0}
+    assert bridge._ground_under(5.0, 0.0) == pytest.approx(2.0)
+    bridge.follow_path(scouting_route((0.0, 0.0, 1.3), (5.0, 0.0, 2.2)))
+    config = bridge.flight_config
+    low = config.base_height_m + config.height_band_m[0]
+    assert bridge._goal_handle.waypoints[-1][2] == pytest.approx(2.0 + low)

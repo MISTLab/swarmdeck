@@ -48,6 +48,8 @@ import math
 import threading
 import time
 
+import numpy as np
+
 from geometry_msgs.msg import PoseStamped
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from sensor_msgs.msg import PointCloud2
@@ -93,8 +95,16 @@ SETPOINT_WAITING_REASON = (
 ODOMETRY_STALE_S = 0.5
 # EGO goals are moved at least this far from lidar-seen walls (drone_clearance).
 WALL_CLEARANCE_M = 1.0
-# The level ground: the nearest seen ground cell within this of the drone.
-LEVEL_GROUND_RADIUS_M = 2.0
+# The level the drone is on (drone_bridge._level_from_scan): the highest
+# surface of this scan below its underside, at most the band's top plus
+# LEVEL_DEPTH_MARGIN_M below it, within the band's top plus
+# LEVEL_RADIUS_MARGIN_M horizontally (the lidar looks 45 degrees down, so a
+# floor that deep shows that far out), made of at least LEVEL_MIN_RETURNS
+# returns within LEVEL_SURFACE_M of each other.
+LEVEL_DEPTH_MARGIN_M = 0.5
+LEVEL_RADIUS_MARGIN_M = 1.0
+LEVEL_MIN_RETURNS = 3
+LEVEL_SURFACE_M = 0.1
 CLIMB_FILTER_TAU_S = 0.5
 
 
@@ -264,9 +274,9 @@ class DroneBridge(RobotBridge):
         pose = self.map_pose()
         sensor = (pose["x"], pose["y"], pose.get("z", 0.0) + self.lidar_z)
         self.ground.add_points(points[::4], sensor)
-        under = self.ground.nearest_top(pose["x"], pose["y"], LEVEL_GROUND_RADIUS_M)
-        if under is not None:
-            self._level_ground = under
+        level = self._level_from_scan(points, pose)
+        if level is not None:
+            self._level_ground = level
         self.obstacles.add_points(points[::4], sensor)
 
     # ---------------------------------------------------------- ROS output
@@ -679,13 +689,45 @@ class DroneBridge(RobotBridge):
             )
         return result.waypoints
 
+    def _level_from_scan(self, points, pose) -> float | None:
+        """The level the drone is on, from this scan only: the highest
+        surface below its underside within the band's top plus a margin
+        below it, near the drone; None when the scan has none (over an
+        opening, say), so the last level stands. Not the landing map's
+        all-time highest return per cell, which keeps an upper floor the
+        drone has since flown under."""
+        config = self.flight_config
+        underside = pose.get("z", 0.0) - config.base_height_m
+        depth = config.height_band_m[1] + LEVEL_DEPTH_MARGIN_M
+        radius = config.height_band_m[1] + LEVEL_RADIUS_MARGIN_M
+        points = np.asarray(points, dtype=float).reshape(-1, 3)
+        z = points[:, 2]
+        near = (
+            (np.hypot(points[:, 0] - pose["x"], points[:, 1] - pose["y"]) <= radius)
+            & (z < underside)
+            & (z >= underside - depth)
+        )
+        heights = np.sort(z[near])
+        if len(heights) < LEVEL_MIN_RETURNS:
+            return None
+        counts = np.searchsorted(heights, heights, side="right") - np.searchsorted(
+            heights, heights - LEVEL_SURFACE_M, side="left"
+        )
+        surfaces = heights[counts >= LEVEL_MIN_RETURNS]
+        return float(surfaces[-1]) if len(surfaces) else None
+
     def _ground_under(self, x: float, y: float) -> float | None:
         """The observed ground at (x, y); over ground not yet seen, the
-        ground last seen under or near the drone (the level it is on: after
-        flying down a shaft, not the take-off floor), and before any, the
-        ground it took off from. No scouting goal keeps MGG's height."""
+        level the drone is on (after flying down a shaft, not the take-off
+        floor), and before any level is known, the ground it took off from.
+        No scouting goal keeps MGG's height. A remembered top more than the
+        band's top above the drone's underside is a floor it has flown under
+        (a storey up), not the ground there now: the level stands in for
+        it. A ledge within the band is still ground to fly over."""
         top = self.ground.top(x, y)
-        if top is not None:
+        config = self.flight_config
+        underside = self.map_pose().get("z", 0.0) - config.base_height_m
+        if top is not None and top <= underside + config.height_band_m[1]:
             return top
         if self._level_ground is not None:
             return self._level_ground
