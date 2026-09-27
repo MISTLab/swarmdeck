@@ -853,7 +853,10 @@ class DroneBridge(RobotBridge):
         """Session hook: an operator command (a goal, a cancel, a drive,
         Explore off) takes the drone off what it explores. "Explore here"
         ends there, without scouting, whatever MGG reports afterwards; and
-        no pending start of scouting survives it."""
+        no pending start of scouting survives it. The session calls this and
+        stops exploration within one hold of the goal lock
+        (session._take_exploration_over): no flight tick sees the task gone
+        with exploration still running, and rejoins the fleet."""
         with self._goal_lock:
             self._start_retry = None
             if self.supervisor.operator_task != EXPLORE_REGION:

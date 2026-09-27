@@ -2721,3 +2721,59 @@ def test_a_rollback_rejoins_only_once_mgg_shows_the_region_cleared(
         bridge.mgg.sim.deliver()
     assert bridge.in_fleet and bridge.exploration.active  # as before the task
     assert region_task(bridge) is None
+
+
+# ------------------------------------------------ Task 19 fix round 2: R6
+
+
+@pytest.mark.parametrize("kind", ["cancel_goal", "drive", "explore_off"])
+def test_a_flight_tick_cannot_rejoin_between_the_takeover_and_the_stop(
+    drone_module, sim_module, kind
+):
+    """Review r1 R6: the ROS flight tick runs on its own thread. Forced in
+    right after the takeover hook retires the region task, it must not see
+    the task gone with exploration still running (and rejoin the fleet):
+    retiring the task and stopping exploration are one critical section."""
+    import asyncio
+
+    from adapters.session import dispatch_command
+
+    bridge = with_mgg(make_bridge(drone_module, sim_module))
+    bridge.flight_command("explore_region", goal=HERE)
+    assert bridge.exploration.active and not bridge.in_fleet
+    barrier = threading.Barrier(2, timeout=2.0)
+    hook = bridge.exploration_taken_over
+
+    def tick_between():
+        barrier.wait()
+        bridge._flight_tick()
+
+    def hook_then_tick():
+        hook()
+        ticker = threading.Thread(target=tick_between)
+        ticker.start()
+        barrier.wait()
+        ticker.join(2.0)
+        assert not ticker.is_alive()
+
+    bridge.exploration_taken_over = hook_then_tick
+    msg = {
+        "cancel_goal": {"type": "cancel_goal"},
+        "drive": {"type": "drive", "linear": 0.0, "angular": 0.0},
+        "explore_off": {"type": "explore", "enabled": False},
+    }[kind]
+
+    class InlineLoop:
+        def run_in_executor(self, _executor, fn, *args):
+            future = asyncio.get_running_loop().create_future()
+            future.set_result(fn(*args))
+            return future
+
+    async def run():
+        await dispatch_command(bridge, msg, InlineLoop())
+
+    asyncio.run(run())
+    bridge._flight_tick()
+    assert bridge.supervisor.operator_task is None
+    assert not bridge.exploration.active
+    assert not bridge.in_fleet and bridge.mgg.leave.state is True

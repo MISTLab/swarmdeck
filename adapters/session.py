@@ -61,6 +61,17 @@ async def _offload(loop: asyncio.AbstractEventLoop, bridge: Any, name: str) -> A
     return await loop.run_in_executor(None, fn)
 
 
+def _take_exploration_over(bridge: Any, exploration: Any) -> None:
+    """The operator takes the robot off whatever it explores (a drone's
+    "Explore here" ends without resuming scouting). Retiring that and
+    stopping exploration are one goal-lock critical section, so the robot's
+    own ticks never see one without the other (a drone would rejoin the
+    fleet for exploration still running)."""
+    with getattr(bridge, "_goal_lock", nullcontext()):
+        _call(bridge, "exploration_taken_over")
+        exploration.stop()
+
+
 def command_matches_map_epoch(bridge, msg):
     kind = msg.get("type")
     moving = (
@@ -184,10 +195,7 @@ async def dispatch_command(
                     if command_matches_map_epoch(bridge, msg):
                         exploration.start()
             else:
-                # The operator takes the robot off whatever it explores (a
-                # drone's "Explore here" ends without resuming scouting).
-                _call(bridge, "exploration_taken_over")
-                exploration.stop()
+                _take_exploration_over(bridge, exploration)
         if kind in (
             "plan_objective",
             "cancel_goal",
@@ -195,8 +203,7 @@ async def dispatch_command(
             "stop",
             "body_command",
         ):
-            _call(bridge, "exploration_taken_over")
-            exploration.stop()
+            _take_exploration_over(bridge, exploration)
     if kind == "plan_objective":
         objective = msg.get("objective")
         planner = getattr(bridge, "objective_planner", None)
