@@ -16,6 +16,7 @@ from adapters.ego_route import EgoRoute
 from adapters.exploration import PlannerPath, PlannerPose
 from adapters.flight_state import FLYING, LANDED, LANDING, RETURNING
 from adapters.flight_supervisor import LANDED_REASON, FlightSupervisor, Hold
+from adapters.drone_clearance import ObstacleCells
 from adapters.landing_ground import GroundPatchMap
 
 
@@ -57,6 +58,7 @@ def make_bridge(drone_module, sim_module, state=FLYING):
     bridge.supervisor = FlightSupervisor(config, battery, time.monotonic())
     bridge.supervisor._machine.state = state
     bridge.ground = GroundPatchMap()
+    bridge.obstacles = ObstacleCells()
     bridge.lidar_z = -0.08
     bridge._latest_points = None
     bridge._ego_state = "WAIT_TARGET"
@@ -1264,3 +1266,23 @@ def test_operator_goals_are_not_held_to_the_band(drone_module, sim_module):
     bridge._objectives[0] = "navigate"
     bridge.follow_path(scouting_route((1.0, 2.0, 1.3), (1.5, 2.0, -2.0)), 0)
     assert bridge._goal_handle.waypoints[-1][2] == pytest.approx(-2.0)
+
+
+def test_ego_goals_keep_a_metre_from_walls_the_lidar_saw(
+    drone_module, sim_module, monkeypatch
+):
+    """Step 9: MGG's first route of the flight ended 0.7 m from the hangar
+    wall (MGG sizes the drone at 0.5 m plus 0.1 m) and the drone hit it."""
+    from types import SimpleNamespace
+
+    bridge = make_bridge(drone_module, sim_module)
+    xs, zs = np.meshgrid(np.arange(-3.0, 3.0, 0.1), np.arange(0.0, 3.0, 0.1))
+    hangar_wall = np.column_stack([xs.ravel(), np.full(xs.size, -5.5), zs.ravel()])
+    monkeypatch.setattr(drone_module, "cloud_xyz", lambda msg: hangar_wall)
+    bridge._on_points(SimpleNamespace())
+    route = scouting_route((1.0, 2.0, 1.3), (-0.8, -3.6, 1.37), (-0.8, -4.8, 1.57))
+    bridge._objectives[0] = "navigate"
+    bridge.follow_path(route, expected_generation=0)
+    final = bridge._goal_handle.waypoints[-1]
+    assert final[1] >= -5.5 + 1.0 - 0.1 - 1e-6  # cell centres: +/-0.1 m
+    assert final[2] == pytest.approx(1.57)

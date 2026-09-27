@@ -73,6 +73,7 @@ from adapters.flight_supervisor import (
     StartExploration,
     StopExploration,
 )
+from adapters.drone_clearance import ObstacleCells, with_clearance
 from adapters.landing_ground import GroundPatchMap, nearest_safe_site
 from adapters.landing_ground import space_above_clear
 from adapters.runtime import cloud_xyz, goal_lock_if_free
@@ -90,6 +91,8 @@ SETPOINT_WAITING_REASON = (
     "{seconds:.0f} s; replanning"
 )
 ODOMETRY_STALE_S = 0.5
+# EGO goals are moved at least this far from lidar-seen walls (drone_clearance).
+WALL_CLEARANCE_M = 1.0
 CLIMB_FILTER_TAU_S = 0.5
 
 
@@ -162,6 +165,7 @@ class DroneBridge(RobotBridge):
             self.flight_config, self.battery_model, time.monotonic()
         )
         self.ground = GroundPatchMap()
+        self.obstacles = ObstacleCells()
         self._latest_points = None
         self._ego_state: str | None = None
         self._armed = False
@@ -251,9 +255,9 @@ class DroneBridge(RobotBridge):
             return
         self._latest_points = points
         pose = self.map_pose()
-        self.ground.add_points(
-            points[::4], (pose["x"], pose["y"], pose.get("z", 0.0) + self.lidar_z)
-        )
+        sensor = (pose["x"], pose["y"], pose.get("z", 0.0) + self.lidar_z)
+        self.ground.add_points(points[::4], sensor)
+        self.obstacles.add_points(points[::4], sensor)
 
     # ---------------------------------------------------------- ROS output
 
@@ -566,6 +570,8 @@ class DroneBridge(RobotBridge):
             waypoints = within_height_band(
                 waypoints, self._ground_under, self._base_height_band()
             )
+        # Every goal a metre from the walls seen (Step 9: 0.7 m hit the wall).
+        waypoints = with_clearance(waypoints, self.obstacles, WALL_CLEARANCE_M)
         with self._goal_lock:
             if (
                 expected_generation is not None
