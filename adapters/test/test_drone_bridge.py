@@ -157,7 +157,7 @@ def test_scouting_flies_within_the_height_band(drone_module, sim_module):
     # drone's height above the ground, as its telemetry's height_m, with
     # base_link 0.125 m above its underside (fix round 3).
     bridge._send_ego_goal.assert_called_once_with((5.0, 2.0, 4.0))
-    assert bridge._goal_handle.waypoints[-1] == (9.0, 2.0, 2.625)
+    assert bridge._goal_handle.waypoints[-1] == (9.0, 2.0, 2.475)
 
 
 def test_goal_while_landed_is_refused_with_take_off_first(drone_module, sim_module):
@@ -1249,7 +1249,7 @@ def test_scouting_goals_keep_the_band_over_unobserved_ground(drone_module, sim_m
     low = scouting_route((1.0, 2.0, 1.3), (5.0, 2.0, 0.3), (9.0, 2.0, 0.3))
     bridge.follow_path(low)
     config = bridge.flight_config
-    lowest = config.base_height_m + config.height_band_m[0]
+    lowest = config.base_height_m + config.height_band_m[0] + 0.15
     assert [p[2] for p in bridge._goal_handle.waypoints] == [
         pytest.approx(0.3),
         pytest.approx(lowest),
@@ -1267,7 +1267,7 @@ def test_scouting_goals_follow_observed_ground_before_the_take_off_ground(
     bridge.follow_path(scouting_route((1.0, 2.0, 1.3), (5.0, 2.0, 1.3)))
     config = bridge.flight_config
     assert bridge._goal_handle.waypoints[-1][2] == pytest.approx(
-        1.0 + config.base_height_m + config.height_band_m[0]
+        1.0 + config.base_height_m + config.height_band_m[0] + 0.15
     )
 
 
@@ -1351,7 +1351,7 @@ def test_scouting_on_a_lower_level_keeps_to_that_level(
     # In the band over the lower level (-4 m), nowhere near the take-off
     # floor's band (0.925 m and up).
     assert -4.0 + low - 1e-9 <= final[2] <= -4.0 + high + 1e-9
-    assert final[2] == pytest.approx(-4.0 + low)
+    assert final[2] == pytest.approx(-4.0 + low + 0.15)
 
 
 def test_before_any_ground_is_seen_the_take_off_ground_stands(drone_module, sim_module):
@@ -1457,7 +1457,7 @@ def test_a_remembered_upper_floor_is_not_the_level_below_it(
     )
     assert bridge._level_ground == pytest.approx(-4.0)
     config = bridge.flight_config
-    low = config.base_height_m + config.height_band_m[0]
+    low = config.base_height_m + config.height_band_m[0] + 0.15
     for goal_xy in ((12.0, 0.1), (0.1, 0.1)):  # unseen; the remembered cell
         bridge.follow_path(scouting_route((0.1, 0.1, -3.0), (*goal_xy, -3.3)))
         assert bridge._goal_handle.waypoints[-1][2] == pytest.approx(-4.0 + low)
@@ -1512,7 +1512,7 @@ def test_a_ledge_ahead_is_still_ground_to_fly_over(
     assert bridge._ground_under(5.0, 0.0, 2.2) == pytest.approx(2.0)
     bridge.follow_path(scouting_route((0.0, 0.0, 1.3), (5.0, 0.0, 2.2)))
     config = bridge.flight_config
-    low = config.base_height_m + config.height_band_m[0]
+    low = config.base_height_m + config.height_band_m[0] + 0.15
     assert bridge._goal_handle.waypoints[-1][2] == pytest.approx(2.0 + low)
 
 
@@ -1559,7 +1559,7 @@ def test_a_pulled_back_goal_gets_the_band_clamp(drone_module, sim_module, monkey
     x, y, z = bridge._goal_handle.waypoints[-1]
     config = bridge.flight_config
     assert (x, y) == pytest.approx((-0.8, -4.5), abs=0.02)
-    assert z == pytest.approx(config.base_height_m + config.height_band_m[0])
+    assert z == pytest.approx(config.base_height_m + config.height_band_m[0] + 0.15)
     assert bridge.clearance_unresolved == 0
 
 
@@ -1595,7 +1595,7 @@ def test_a_remembered_upper_floor_above_the_goal_is_not_its_ground(
     bridge.follow_path(scouting_route((0.1, 0.1, -3.0), (0.1, 0.1, -3.3)))
     config = bridge.flight_config
     assert bridge._goal_handle.waypoints[-1][2] == pytest.approx(
-        -4.0 + config.base_height_m + config.height_band_m[0]
+        -4.0 + config.base_height_m + config.height_band_m[0] + 0.15
     )
 
 
@@ -1716,3 +1716,33 @@ def test_completed_retreat_requests_a_replannable_route_failure(
     assert bridge._retreat.done and bridge._retreat.reason is None
     assert bridge.nav_status == "failed"
     assert is_physical_no_progress_failure(bridge._nav_failure_reason)
+
+
+@pytest.mark.parametrize("z, height", [(0.5, 0.95), (5.0, 2.35)])
+def test_scouting_goal_has_margin_inside_both_band_edges(
+    drone_module, sim_module, z, height
+):
+    bridge = make_bridge(drone_module, sim_module)
+    bridge._level_ground = 0.0
+    bridge.follow_path(scouting_route((1.0, 2.0, 1.3), (3.0, 2.0, z)))
+    assert bridge._goal_handle.waypoints[-1][2] == pytest.approx(
+        height + bridge.flight_config.base_height_m
+    )
+
+
+def test_scouting_refuses_an_unusable_band_even_if_config_validation_was_bypassed(
+    drone_module, sim_module
+):
+    bridge = make_bridge(drone_module, sim_module)
+    object.__setattr__(bridge.flight_config, "height_band_m", (1.0, 1.4))
+    assert bridge.follow_path(plan()) is False
+    assert bridge.nav_status == "failed"
+    assert "insufficient band margin" in bridge._nav_failure_reason
+    bridge._send_ego_goal.assert_not_called()
+
+
+def test_scouting_accepts_an_exact_half_metre_band(drone_module, sim_module):
+    bridge = make_bridge(drone_module, sim_module)
+    object.__setattr__(bridge.flight_config, "height_band_m", (0.9, 1.4))
+    assert bridge.follow_path(plan()) is not False
+    assert bridge.nav_status == "active"

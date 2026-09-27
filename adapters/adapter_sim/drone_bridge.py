@@ -57,7 +57,11 @@ from std_msgs.msg import Bool, Empty, String
 
 from adapter_sim import RobotBridge
 from adapters.drone_battery import DroneBattery
-from adapters.drone_config import DroneConfig
+from adapters.drone_config import (
+    DroneConfig,
+    MIN_SCOUT_BAND_WIDTH_M,
+    SCOUT_BAND_MARGIN_M,
+)
 from adapters.drone_teleop import TeleopSetpoint, teleop_command
 from adapters.drone_retreat import BreadcrumbRetreat
 from adapters.ego_route import ARRIVED, EGO_STARTING, FAILED, NEXT, EgoRoute
@@ -635,8 +639,12 @@ class DroneBridge(RobotBridge):
             # band. MGG's route itself is not reshaped (EGO keeps its own
             # band on the way); operator goals and the way home fly where
             # they were asked to.
-            clamp = self._band_clamp
-            waypoints = (*waypoints[:-1], clamp(waypoints[-1]))
+            low, high = self.flight_config.height_band_m
+            if high - low < MIN_SCOUT_BAND_WIDTH_M - 1e-9:
+                refusal = "insufficient band margin for scouting"
+            else:
+                clamp = self._band_clamp
+                waypoints = (*waypoints[:-1], clamp(waypoints[-1]))
         # Every goal a metre from the walls seen (Step 9: 0.7 m hit the wall).
         waypoints = self._clear_of_walls(waypoints, path, objective, clamp)
         with self._goal_lock:
@@ -769,7 +777,14 @@ class DroneBridge(RobotBridge):
         if ground is None:
             return (x, y, z)
         low, high = self._base_height_band()
-        return (x, y, min(max(z, ground + low), ground + high))
+        return (
+            x,
+            y,
+            min(
+                max(z, ground + low + SCOUT_BAND_MARGIN_M),
+                ground + high - SCOUT_BAND_MARGIN_M,
+            ),
+        )
 
     def _ground_under(self, x: float, y: float, z: float) -> float | None:
         """The ground under a scouting goal at (x, y, z): the remembered

@@ -135,3 +135,15 @@ def test_the_critical_level_must_lie_below_the_reserve(battery):
 def test_invalid_session_values_are_refused(fleet):
     with pytest.raises(ValueError):
         DroneConfig.from_session(fleet, FLIGHT, 0.354, 0.125)
+
+
+@pytest.mark.parametrize("band", [(1.0, 1.5), (0.9, 1.4)])
+def test_height_band_leaves_room_for_scouting_margins(band):
+    with pytest.raises(ValueError, match="insufficient band margin"):
+        DroneConfig.from_session(
+            {"drone": {"height_band_m": [1.0, 1.4]}}, FLIGHT, 0.354, 0.125
+        )
+    config = DroneConfig.from_session(
+        {"drone": {"height_band_m": band}}, FLIGHT, 0.354, 0.125
+    )
+    assert config.height_band_m == band

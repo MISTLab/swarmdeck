@@ -28,6 +28,9 @@ from dataclasses import dataclass, field, fields
 import math
 from typing import Any
 
+SCOUT_BAND_MARGIN_M = 0.15
+MIN_SCOUT_BAND_WIDTH_M = 2 * SCOUT_BAND_MARGIN_M + 0.2
+
 
 def _number(value, where: str) -> float:
     if isinstance(value, bool):
@@ -110,6 +113,10 @@ class DroneConfig:
         low, high = self.height_band_m
         if not 0.0 < low < high:
             raise ValueError("drone height_band_m must be 0 < low < high")
+        if high - low < MIN_SCOUT_BAND_WIDTH_M - 1e-9:
+            raise ValueError(
+                "drone height_band_m: insufficient band margin (width < 0.5 m)"
+            )
         if not low <= self.takeoff_height_m <= high:
             raise ValueError("drone takeoff_height_m must lie in the height band")
         if self.climb_mps <= 0.0 or self.descent_mps <= 0.0:
