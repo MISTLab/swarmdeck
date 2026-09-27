@@ -1,0 +1,187 @@
+"""The drone's mission parameters (drone scout design §2, §4).
+
+Flight limits come from the platform (`spawn_fleet.FlightSpec`); the session
+config may adjust the mission under `fleet.drone`:
+
+    fleet:
+      drone:
+        takeoff_height_m: 1.2
+        height_band_m: [0.8, 2.5]
+        # "Explore here": the box around the clicked point.
+        explore_half_extent_m: 5.0
+        explore_below_m: 10.0
+        explore_above_m: 2.0
+        teleop_mps: 1.0          # teleoperation speed along the heading
+        battery:
+          recharge_s: 300        # 0 = instant swap
+          auto_relaunch: true
+          takeoff_min: 0.4
+
+Unknown keys are refused: a misspelt battery setting must not silently leave
+the default in force.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field, fields
+import math
+from typing import Any
+
+
+def _number(value, where: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{where} must be a number, got {value!r}")
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{where} must be a number, got {value!r}") from None
+    if not math.isfinite(number):
+        raise ValueError(f"{where} must be finite")
+    return number
+
+
+@dataclass(frozen=True)
+class BatteryConfig:
+    """The simulated battery. Flight time is at hover; speed and climb cost more."""
+
+    flight_time_s: float = 1200.0
+    speed_coeff: float = 0.15
+    climb_coeff: float = 0.5
+    climb_ref_mps: float = 1.0
+    recharge_s: float = 300.0
+    takeoff_min: float = 0.40
+    auto_relaunch: bool = False
+    reserve_s: float = 120.0
+    critical_s: float = 60.0
+    route_factor: float = 1.3
+    straight_factor: float = 1.5
+    warn_margin_s: float = 180.0
+
+    def __post_init__(self) -> None:
+        if self.flight_time_s <= 0.0 or self.climb_ref_mps <= 0.0:
+            raise ValueError("battery flight_time_s and climb_ref_mps must be > 0")
+        for name in (
+            "speed_coeff",
+            "climb_coeff",
+            "recharge_s",
+            "reserve_s",
+            "critical_s",
+            "warn_margin_s",
+        ):
+            if getattr(self, name) < 0.0:
+                raise ValueError(f"battery.{name} must be >= 0")
+        if not 0.0 <= self.takeoff_min <= 1.0:
+            raise ValueError("battery.takeoff_min is a fraction in [0, 1]")
+        if self.route_factor < 1.0 or self.straight_factor < 1.0:
+            raise ValueError("battery route and straight-line factors must be >= 1")
+
+
+@dataclass(frozen=True)
+class DroneConfig:
+    cruise_mps: float = 3.0
+    max_mps: float = 5.0
+    height_band_m: tuple[float, float] = (0.8, 2.5)
+    takeoff_height_m: float = 1.2
+    climb_mps: float = 0.8
+    descent_mps: float = 0.4
+    takeoff_hold_s: float = 2.0
+    # Below this vertical speed, with the setpoint under the drone, it has
+    # touched down.
+    touchdown_speed_mps: float = 0.05
+    home_tolerance_m: float = 1.0
+    footprint_radius_m: float = 0.354
+    base_height_m: float = 0.125
+    # "Explore here" (§3.5): the region explored around the clicked point,
+    # +/- half extent horizontally, below and above it vertically.
+    explore_half_extent_m: float = 5.0
+    explore_below_m: float = 10.0
+    explore_above_m: float = 2.0
+    # Teleoperation (§5): speed along the heading and yaw rate. Climb and
+    # descent use climb_mps and descent_mps.
+    teleop_mps: float = 1.0
+    teleop_yaw_rate_rps: float = 1.0
+    battery: BatteryConfig = field(default_factory=BatteryConfig)
+
+    def __post_init__(self) -> None:
+        low, high = self.height_band_m
+        if not 0.0 < low < high:
+            raise ValueError("drone height_band_m must be 0 < low < high")
+        if not low <= self.takeoff_height_m <= high:
+            raise ValueError("drone takeoff_height_m must lie in the height band")
+        if self.climb_mps <= 0.0 or self.descent_mps <= 0.0:
+            raise ValueError("drone climb and descent speeds must be > 0")
+        if self.explore_half_extent_m <= 0.0:
+            raise ValueError("drone explore_half_extent_m must be > 0")
+        if self.explore_below_m < 0.0 or self.explore_above_m < 0.0:
+            raise ValueError("drone explore_below_m and explore_above_m must be >= 0")
+        if self.explore_below_m + self.explore_above_m <= 0.0:
+            raise ValueError("the drone's explore region needs a height range")
+        if self.teleop_mps <= 0.0 or self.teleop_yaw_rate_rps <= 0.0:
+            raise ValueError("drone teleop speeds must be > 0")
+
+    def landing_s(self, height_m: float) -> float:
+        """Time to descend `height_m` and settle."""
+        return max(0.0, float(height_m)) / self.descent_mps + 2.0
+
+    @classmethod
+    def from_session(
+        cls,
+        fleet_cfg: Mapping[str, Any] | None,
+        flight_spec,
+        footprint_radius_m: float,
+        base_height_m: float,
+    ) -> "DroneConfig":
+        block = dict((fleet_cfg or {}).get("drone") or {})
+        battery_block = dict(block.pop("battery", None) or {})
+        numbers = (
+            "climb_mps",
+            "descent_mps",
+            "explore_half_extent_m",
+            "explore_below_m",
+            "explore_above_m",
+            "teleop_mps",
+        )
+        allowed = {"height_band_m", "takeoff_height_m", *numbers}
+        unknown = set(block) - allowed
+        if unknown:
+            raise ValueError(f"unknown fleet.drone keys {sorted(unknown)}")
+        battery_fields = {f.name: f for f in fields(BatteryConfig)}
+        unknown = set(battery_block) - set(battery_fields)
+        if unknown:
+            raise ValueError(f"unknown fleet.drone.battery keys {sorted(unknown)}")
+        battery_values = {}
+        for name, value in battery_block.items():
+            if name == "auto_relaunch":
+                if not isinstance(value, bool):
+                    raise ValueError(
+                        "fleet.drone.battery.auto_relaunch must be true/false"
+                    )
+                battery_values[name] = value
+            else:
+                battery_values[name] = _number(value, f"fleet.drone.battery.{name}")
+        band = block.get("height_band_m", flight_spec.height_band_m)
+        try:
+            band = tuple(_number(v, "fleet.drone.height_band_m") for v in band)
+        except TypeError:
+            raise ValueError("fleet.drone.height_band_m must be [low, high]") from None
+        if len(band) != 2:
+            raise ValueError("fleet.drone.height_band_m must be [low, high]")
+        extra = {
+            name: _number(block[name], f"fleet.drone.{name}")
+            for name in numbers
+            if name in block
+        }
+        return cls(
+            cruise_mps=float(flight_spec.cruise_mps),
+            max_mps=float(flight_spec.max_mps),
+            height_band_m=band,
+            takeoff_height_m=_number(
+                block.get("takeoff_height_m", flight_spec.takeoff_height_m),
+                "fleet.drone.takeoff_height_m",
+            ),
+            footprint_radius_m=float(footprint_radius_m),
+            base_height_m=float(base_height_m),
+            battery=BatteryConfig(**battery_values),
+            **extra,
+        )
