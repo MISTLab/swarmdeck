@@ -1,6 +1,7 @@
 """The simulated drone's adapter, without a ROS graph."""
 
 import importlib
+import math
 import threading
 import time
 from unittest.mock import MagicMock
@@ -63,6 +64,12 @@ def make_bridge(drone_module, sim_module, state=FLYING):
     bridge._colliding = False
     bridge._setpoints_lost = False
     bridge._velocity = (0.0, 0.0, 0.0)
+    bridge._climb_filter = drone_module.ClimbRateFilter()
+    bridge._climb_mps = 0.0
+    bridge._odom_at = time.monotonic()
+    bridge._setpoint_status = None
+    bridge._waiting_since = None
+    bridge.in_fleet = state != LANDED
     bridge._pad = (0.0, 0.0, 0.125)
     bridge._home_route_m = None
     bridge._home_probe = None
@@ -84,6 +91,21 @@ def make_bridge(drone_module, sim_module, state=FLYING):
     ):
         setattr(bridge, name, MagicMock())
     return bridge
+
+
+def odometry(x, y, z, vx=0.0, vy=0.0, vz=0.0):
+    """An odometry message as the ARGoS bridge sends it (level, body twist)."""
+    from types import SimpleNamespace as NS
+
+    return NS(
+        pose=NS(
+            pose=NS(
+                position=NS(x=x, y=y, z=z),
+                orientation=NS(x=0.0, y=0.0, z=0.0, w=1.0),
+            )
+        ),
+        twist=NS(twist=NS(linear=NS(x=vx, y=vy, z=vz))),
+    )
 
 
 def plan():
@@ -226,6 +248,8 @@ def test_link_loss_while_returning_keeps_flying_home_and_lands(
     bridge.map_pose = lambda: {"x": 0.1, "y": 0.0, "z": 0.125, "yaw": 0.0}
     for _ in range(40):
         clock[0] += 0.5
+        # Touchdown needs fresh odometry (Task 15 carry item 6).
+        bridge._on_odom(odometry(0.1, 0.0, 0.125))
         bridge._flight_tick()
     assert bridge.supervisor.state == LANDED
     bridge._publish_arm.assert_called_with(False)
@@ -354,3 +378,384 @@ def test_state_carries_flight_telemetry_and_height(drone_module, sim_module):
     assert state["flight"]["state"] == FLYING
     assert state["battery"] == pytest.approx(1.0)
     assert "flight" in bridge.capabilities()
+
+
+# ------------------------------------------------ Task 15 carry items
+
+
+def fake_clock(monkeypatch, *modules, start=1000.0):
+    from types import SimpleNamespace
+
+    clock = [start]
+    fake = SimpleNamespace(monotonic=lambda: clock[0], sleep=time.sleep)
+    for module in modules:
+        monkeypatch.setattr(module, "time", fake)
+    return clock
+
+
+def pose_at(bridge, x, y, z, yaw=0.0):
+    bridge.map_pose = lambda: {"x": x, "y": y, "z": z, "yaw": yaw}
+    bridge._odom_to_base = {"x": x, "y": y, "z": z, "yaw": yaw}
+
+
+def test_the_first_leg_from_the_drone_is_split_too(drone_module, sim_module):
+    """Carry 1: EgoRoute(start=) the drone's odometry, so a goal 10 m below
+    the drone is not handed to EGO beyond its rolling map."""
+    from adapters.ego_route import EGO_GOAL_STEP_M
+
+    bridge = make_bridge(drone_module, sim_module)
+    bridge._objectives[0] = "navigate"
+    shaft = PlannerPath(
+        "robot_4/odom",
+        1,
+        (
+            PlannerPose(1.0, 2.0, -8.7, 0.0, 0.0, 0.0, 1.0),
+            PlannerPose(2.0, 2.0, -8.7, 0.0, 0.0, 0.0, 1.0),
+        ),
+    )
+    assert bridge.follow_path(shaft, expected_generation=0) == 0
+    first = bridge._send_ego_goal.call_args.args[0]
+    assert 1.3 - first[2] <= EGO_GOAL_STEP_M + 1e-9
+    heights = [1.3] + [p[2] for p in bridge._goal_handle.waypoints]
+    assert all(
+        abs(b - a) <= EGO_GOAL_STEP_M + 1e-9 for a, b in zip(heights, heights[1:])
+    )
+
+
+def climb_route():
+    return PlannerPath(
+        "robot_4/odom",
+        1,
+        (
+            PlannerPose(1.0, 2.0, 1.3, 0.0, 0.0, 0.0, 1.0),
+            PlannerPose(1.0, 2.0, 9.3, 0.0, 0.0, 0.0, 1.0),
+            PlannerPose(5.0, 2.0, 9.3, 0.0, 0.0, 0.0, 1.0),
+        ),
+    )
+
+
+def test_a_long_climb_is_not_failed_by_the_xy_route_watchdog(
+    drone_module, sim_module, monkeypatch
+):
+    """Carry 2: EGO routes bypass the shared XY watchdog (30 s); a 32 s climb
+    making steady 3D progress keeps flying."""
+    import adapters.route_progress as route_progress
+
+    clock = fake_clock(monkeypatch, drone_module, route_progress)
+    bridge = make_bridge(drone_module, sim_module)
+    del bridge._reset_route_watchdog  # the real one
+    bridge._objectives[0] = "navigate"
+    bridge._ego_state = "EXEC_TRAJ"
+    pose_at(bridge, 1.0, 2.0, 1.3)
+    bridge.follow_path(climb_route(), expected_generation=0)
+    z = 1.3
+    for _ in range(34):
+        clock[0] += 1.0
+        z = min(9.3, z + 0.25)
+        pose_at(bridge, 1.0, 2.0, z)
+        bridge.route_progress_watchdog()
+        bridge._ego_tick()
+    assert bridge.nav_status == "active", bridge._nav_failure_reason
+    assert isinstance(bridge._goal_handle, EgoRoute)
+
+
+def test_a_stalled_climb_still_fails_in_3d(drone_module, sim_module, monkeypatch):
+    """Carry 2: EgoRoute's 3D progress window (0.5 m / 20 s) replaces it."""
+    import adapters.route_progress as route_progress
+
+    clock = fake_clock(monkeypatch, drone_module, route_progress)
+    bridge = make_bridge(drone_module, sim_module)
+    bridge._objectives[0] = "navigate"
+    bridge._ego_state = "EXEC_TRAJ"
+    pose_at(bridge, 1.0, 2.0, 1.3)
+    bridge.follow_path(climb_route(), expected_generation=0)
+    for _ in range(22):
+        clock[0] += 1.0
+        bridge.route_progress_watchdog()
+        bridge._ego_tick()
+    assert bridge.nav_status == "failed"
+    assert bridge._nav_failure_reason.startswith("no progress along the route: ")
+    bridge._publish_ego_cancel.assert_called()
+
+
+def shaft_home():
+    return PlannerPath(
+        "robot_4/odom",
+        1,
+        (
+            PlannerPose(1.0, 2.0, 1.3, 0.0, 0.0, 0.0, 1.0),
+            PlannerPose(1.0, 2.0, -8.7, 0.0, 0.0, 0.0, 1.0),
+        ),
+    )
+
+
+def test_the_home_route_prices_a_shaft_at_descent_speed(drone_module, sim_module):
+    """Carry 3: a 10 m descent home costs 25 s at 0.4 m/s, 75 m at cruise."""
+    from types import SimpleNamespace
+
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.objective_planner = SimpleNamespace(
+        probe_home_route=lambda: ("ready", "", shaft_home())
+    )
+    bridge._probe_home_route(time.monotonic())
+    bridge._home_probe.join(timeout=5.0)
+    config = bridge.flight_config
+    assert bridge._home_route_m == pytest.approx(
+        10.0 / config.descent_mps * config.cruise_mps
+    )
+
+
+@pytest.mark.parametrize("ending", ["release", "deadman", "link_loss"])
+def test_teleop_ends_holding_where_the_drone_is(
+    drone_module, sim_module, monkeypatch, ending
+):
+    """Carry 4 (Task 14 M-4): the teleop setpoint ran leash_m ahead of a
+    drone held by a wall; ending teleop holds the drone's own pose and a new
+    drive starts from it."""
+    import adapters.runtime as runtime
+
+    clock = fake_clock(monkeypatch, drone_module, runtime)
+    bridge = make_bridge(drone_module, sim_module)
+    bridge._last_link_at = clock[0]
+    bridge.drive(1.0, 0.0)
+    for _ in range(4):
+        clock[0] += 0.1
+        bridge._last_drive_at = clock[0]
+        bridge._last_link_at = clock[0]
+        bridge._teleop_tick()
+    ahead = bridge._publish_setpoint.call_args.args[0]
+    assert ahead.x > 1.3
+    if ending == "release":
+        bridge.drive(0.0, 0.0)
+    elif ending == "deadman":
+        clock[0] += 1.0
+        bridge._last_link_at = clock[0]
+        bridge.drive_watchdog()
+    else:
+        clock[0] += 10.0
+        bridge.link_watchdog()
+    assert not bridge.teleop.active and bridge._teleop_command is None
+    bridge._publish_setpoint.assert_called_with(Hold(1.0, 2.0, 1.3, 0.5))
+    bridge._publish_setpoint.reset_mock()
+    bridge._teleop_tick()
+    bridge._publish_setpoint.assert_not_called()
+    bridge._last_link_at = clock[0]
+    bridge.drive(1.0, 0.0)
+    clock[0] += 0.1
+    bridge._teleop_tick()
+    fresh = bridge._publish_setpoint.call_args.args[0]
+    assert fresh.x < 1.2
+
+
+def test_releasing_one_key_reanchors_that_axis(drone_module, sim_module, monkeypatch):
+    """Carry 4: letting go of Forward while still holding Move up stops the
+    horizontal push at once; the climb goes on."""
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.drive(1.0, 0.0, 0.5)
+    for _ in range(4):
+        clock[0] += 0.1
+        bridge._teleop_tick()
+    assert bridge._publish_setpoint.call_args.args[0].x > 1.3
+    bridge.drive(0.0, 0.0, 0.5)
+    clock[0] += 0.1
+    bridge._teleop_tick()
+    hold = bridge._publish_setpoint.call_args.args[0]
+    assert (hold.x, hold.y) == pytest.approx((1.0, 2.0))
+    assert hold.z > 1.3
+
+
+def test_the_deadman_and_link_watchdog_hold_whatever_the_mode_says(
+    drone_module, sim_module, monkeypatch
+):
+    """Carry 4: a `set_mode` from the GUI must not disarm the deadman or the
+    link watchdog of a drone whose teleop setpoint is still moving."""
+    import adapters.runtime as runtime
+
+    clock = fake_clock(monkeypatch, drone_module, runtime)
+    bridge = make_bridge(drone_module, sim_module)
+    bridge._last_link_at = clock[0]
+    bridge.drive(1.0, 0.0)
+    bridge.mode = "idle"  # {"type": "set_mode", "mode": "idle"}
+    clock[0] += 1.0
+    bridge._last_link_at = clock[0]
+    bridge.drive_watchdog()
+    assert bridge._teleop_command is None and not bridge.teleop.active
+    bridge.drive(1.0, 0.0)
+    bridge.mode = "idle"
+    clock[0] += 10.0
+    bridge.link_watchdog()
+    assert bridge._teleop_command is None and not bridge.teleop.active
+    bridge._publish_setpoint.assert_called_with(Hold(1.0, 2.0, 1.3, 0.5))
+
+
+def test_a_drone_out_of_the_fleet_rejoins_only_when_it_explores_again(
+    drone_module, sim_module
+):
+    """Carry 5 (Task 14 M-5): after leaving the fleet and hovering again
+    (an operator stop here), the drone rejoins the auction when it next
+    explores (an operator Explore, or the supervisor's automatic resume),
+    and never while it is returning."""
+    bridge = make_bridge(drone_module, sim_module, state=RETURNING)
+    bridge.exploration = MagicMock(active=False, generation=3)
+    bridge.leave_fleet()
+    assert not bridge.in_fleet
+    bridge.exploration.coordinator.release.assert_called_once_with(3)
+    bridge.stop()
+    assert bridge.supervisor.state == FLYING
+    bridge._flight_tick()
+    assert not bridge.in_fleet
+    bridge.exploration.active = True  # the operator's Explore started it
+    bridge._flight_tick()
+    assert bridge.in_fleet
+
+
+def test_exploring_while_returning_does_not_rejoin(drone_module, sim_module):
+    bridge = make_bridge(drone_module, sim_module, state=RETURNING)
+    bridge.exploration = MagicMock(active=True)
+    bridge.leave_fleet()
+    bridge._flight_tick()
+    assert not bridge.in_fleet and bridge.supervisor.state == RETURNING
+
+
+def test_take_off_rejoins_the_fleet(drone_module, sim_module):
+    from adapters.flight_supervisor import RejoinFleet
+
+    bridge = make_bridge(drone_module, sim_module, state=LANDED)
+    bridge._apply([RejoinFleet()])
+    assert bridge.in_fleet
+
+
+def test_climb_rate_is_filtered_fresh_odometry(drone_module, sim_module, monkeypatch):
+    """Carry 6: FlightInputs.climb_mps is a low-pass filtered vertical speed
+    of fresh odometry, never the 0.0 default."""
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = make_bridge(drone_module, sim_module)
+    bridge._odom_at = None
+    assert bridge._flight_inputs(clock[0]).climb_mps is None
+    bridge._on_odom(odometry(1.0, 2.0, 1.3, vz=-0.4))
+    assert bridge._flight_inputs(clock[0]).climb_mps == pytest.approx(-0.4)
+    for _ in range(5):  # 0.5 s of climbing at 1 m/s after descending
+        clock[0] += 0.1
+        bridge._on_odom(odometry(1.0, 2.0, 1.3, vz=1.0))
+    climb = bridge._flight_inputs(clock[0]).climb_mps
+    # One time constant: about 63 % of the way from -0.4 to 1.0.
+    assert climb == pytest.approx(-0.4 + 1.4 * (1 - math.exp(-1.0)), abs=1e-6)
+    # One noisy sample moves it by a tenth of the jump at most.
+    clock[0] += 0.02
+    bridge._on_odom(odometry(1.0, 2.0, 1.3, vz=-5.0))
+    assert abs(bridge._flight_inputs(clock[0]).climb_mps - climb) < 0.25
+    # Odometry older than 0.5 s gives no climb rate at all.
+    clock[0] += 0.51
+    assert bridge._flight_inputs(clock[0]).climb_mps is None
+
+
+def test_climb_rate_is_the_world_vertical_speed(drone_module, sim_module):
+    """The twist is in the body frame; a pitched drone flying forward is not
+    climbing."""
+    bridge = make_bridge(drone_module, sim_module)
+    pitch = math.radians(20.0)  # nose down
+    # Level flight at 2 m/s, expressed in the pitched body frame.
+    msg = odometry(1.0, 2.0, 1.3, vx=2.0 * math.cos(pitch), vz=2.0 * math.sin(pitch))
+    msg.pose.pose.orientation.y = math.sin(pitch / 2.0)
+    msg.pose.pose.orientation.w = math.cos(pitch / 2.0)
+    bridge._on_odom(msg)
+    assert bridge._climb_mps == pytest.approx(0.0, abs=1e-9)
+    assert bridge._velocity[0] == pytest.approx(2.0)
+
+
+def test_stale_odometry_never_lands_the_drone(drone_module, sim_module, monkeypatch):
+    """Carry 6: touchdown needs odometry fresher than 0.5 s."""
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = make_bridge(drone_module, sim_module, state=LANDING)
+    xs, ys = np.meshgrid(np.arange(-3.0, 3.0, 0.1), np.arange(-3.0, 3.0, 0.1))
+    floor = np.column_stack([xs.ravel(), ys.ravel(), np.zeros(xs.size)])
+    bridge.ground.add_points(floor, (0.0, 0.0, 1.3))
+    bridge.supervisor._landing_site = (0.0, 0.0, 0.0)
+    bridge.supervisor._setpoint = (0.0, 0.0, 0.3, 0.0)
+    bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "z": 0.125, "yaw": 0.0}
+    bridge._on_odom(odometry(0.0, 0.0, 0.125))
+    for _ in range(10):
+        clock[0] += 0.6
+        bridge._flight_tick()
+    assert bridge.supervisor.state == LANDING
+    for _ in range(10):
+        clock[0] += 0.2
+        bridge._on_odom(odometry(0.0, 0.0, 0.125))
+        bridge._flight_tick()
+    assert bridge.supervisor.state == LANDED
+
+
+def recorded(bridge):
+    calls = []
+    bridge._publish_source.side_effect = lambda source: calls.append(source)
+    bridge._send_ego_goal.side_effect = lambda target: calls.append("goal")
+    return calls
+
+
+def test_the_source_switches_to_ego_before_ego_hears_the_goal(drone_module, sim_module):
+    """Carry 7 (Task 7): the relay gates on trajectories newer than the
+    switch, so EGO's answer to a goal sent first could be dropped."""
+    bridge = make_bridge(drone_module, sim_module)
+    calls = recorded(bridge)
+    bridge.follow_path(plan())
+    assert calls.index("ego") < calls.index("goal")
+
+
+def test_a_cancel_stops_ego_and_holds_where_the_drone_is(drone_module, sim_module):
+    """Carry 7 (Task 9): cancel is a real stop, not EGO's last trajectory."""
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.follow_path(plan())
+    pose_at(bridge, 3.0, 2.0, 1.4, 0.1)
+    bridge.cancel_goal()
+    bridge._publish_ego_cancel.assert_called_once_with()
+    bridge._publish_setpoint.assert_called_with(Hold(3.0, 2.0, 1.4, 0.1))
+    bridge._publish_source.assert_called_with("adapter")
+    assert bridge._goal_handle is None and bridge.nav_status == "cancelled"
+
+
+def test_a_route_whose_trajectory_never_reaches_the_drone_fails(
+    drone_module, sim_module, monkeypatch
+):
+    """Carry 7 (Task 7): the relay 'waiting' for EGO's trajectory times out."""
+    from types import SimpleNamespace
+
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.follow_path(plan())
+    bridge._on_setpoint_status(SimpleNamespace(data="waiting"))
+    bridge._ego_state = "EXEC_TRAJ"
+    for _ in range(int(drone_module.SETPOINT_WAITING_TIMEOUT_S / 0.5)):
+        clock[0] += 0.5
+        bridge._ego_tick()
+    assert bridge.nav_status == "active"
+    clock[0] += 0.6
+    bridge._ego_tick()
+    assert bridge.nav_status == "failed"
+    assert bridge._nav_failure_reason.startswith("trajectory failed: ")
+    assert bridge._nav_failure_reason.endswith("; replanning")
+    bridge._publish_ego_cancel.assert_called()
+    bridge._publish_source.assert_called_with("adapter")
+
+
+def test_waiting_through_egos_startup_handshake_is_not_a_timeout(
+    drone_module, sim_module, monkeypatch
+):
+    from types import SimpleNamespace
+
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.follow_path(plan())
+    bridge._on_setpoint_status(SimpleNamespace(data="waiting"))
+    bridge._ego_state = "SEQUENTIAL_START"
+    for _ in range(16):
+        clock[0] += 0.5
+        bridge._ego_tick()
+    assert bridge.nav_status == "active"
+    bridge._ego_state = "EXEC_TRAJ"
+    bridge._on_setpoint_status(SimpleNamespace(data="ego"))
+    for step in range(16):
+        clock[0] += 0.5
+        pose_at(bridge, 1.0 + 0.1 * step, 2.0, 1.3)
+        bridge._ego_tick()
+    assert bridge.nav_status == "active"

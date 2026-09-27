@@ -21,6 +21,25 @@ inherited link watchdog and `stop_teleop` (a dropped server connection) end
 teleop through `drive(0, 0)`, which hovers. Scouting, a route to a goal, a
 take-off, a return and a landing (every battery-triggered action included)
 carry on out of contact.
+
+Routes: EGO is handed the first goal only once the setpoint relay follows
+EGO, so the relay's trajectory gate cannot drop EGO's answer to it; a relay
+still `waiting` for a trajectory after SETPOINT_WAITING_TIMEOUT_S (EGO's
+startup handshake aside) fails the route for replanning. A cancelled or
+finished route cancels EGO (an emergency stop in EGO) and holds the drone
+where it is. Progress is supervised in 3D by EgoRoute (0.5 m in 20 s); the
+ground robots' XY route watchdog is not used, as it cannot see a climb.
+
+The fleet (the frontier auction): a drone leaves it whenever the supervisor
+says so (a landing, a return), releasing its claims at once. It rejoins at
+the end of a take-off, and otherwise only when it explores again while
+flying: an operator Explore, or the supervisor's automatic resume. An
+operator stop, a refused landing or a stalled one leaves it hovering out of
+the auction until then.
+
+The supervisor's climb rate is the world vertical speed of the odometry,
+low-pass filtered (CLIMB_FILTER_TAU_S); odometry older than
+ODOMETRY_STALE_S gives none, which never counts as a touchdown.
 """
 
 from __future__ import annotations
@@ -38,8 +57,9 @@ from adapter_sim import RobotBridge
 from adapters.drone_battery import DroneBattery
 from adapters.drone_config import DroneConfig
 from adapters.drone_teleop import TeleopSetpoint, teleop_command
-from adapters.ego_route import ARRIVED, FAILED, NEXT, EgoRoute, ego_waypoints
-from adapters.ego_route import plan_length_m, within_height_band
+from adapters.ego_route import ARRIVED, EGO_STARTING, FAILED, NEXT, EgoRoute
+from adapters.ego_route import ego_waypoints, plan_cruise_equivalent_m
+from adapters.ego_route import within_height_band
 from adapters.flight_state import AIRBORNE, FLYING, LANDED, RETURNING
 from adapters.flight_supervisor import (
     Arm,
@@ -62,6 +82,64 @@ SOURCE_ADAPTER = "adapter"
 SOURCE_EGO = "ego"
 HOME_PROBE_PERIOD_S = 5.0
 OBJECTIVES_REMEMBERED = 8
+# The relay `waiting` this long for EGO's first trajectory of a route (outside
+# EGO's startup handshake) fails the route: EGO plans in under 3 s.
+SETPOINT_WAITING_TIMEOUT_S = 5.0
+SETPOINT_WAITING_REASON = (
+    "trajectory failed: no EGO-Planner trajectory reached the drone within "
+    "{seconds:.0f} s; replanning"
+)
+ODOMETRY_STALE_S = 0.5
+CLIMB_FILTER_TAU_S = 0.5
+
+
+class ClimbRateFilter:
+    """Exponential low-pass filter of the vertical speed, time constant
+    `tau_s`; a gap longer than `stale_s` restarts it at the new sample."""
+
+    def __init__(
+        self, tau_s: float = CLIMB_FILTER_TAU_S, stale_s: float = ODOMETRY_STALE_S
+    ) -> None:
+        self.tau_s = tau_s
+        self.stale_s = stale_s
+        self.value: float | None = None
+        self._at: float | None = None
+
+    def update(self, now: float, sample: float) -> float:
+        dt = None if self._at is None else now - self._at
+        if self.value is None or dt is None or dt > self.stale_s or dt < 0.0:
+            self.value = sample
+        else:
+            self.value += (1.0 - math.exp(-dt / self.tau_s)) * (sample - self.value)
+        self._at = now
+        return self.value
+
+
+def world_velocity(orientation, linear):
+    """The body-frame twist `linear` in the odometry frame, or None if not finite."""
+    qw, qx, qy, qz = orientation.w, orientation.x, orientation.y, orientation.z
+    vx, vy, vz = linear.x, linear.y, linear.z
+    if not all(math.isfinite(v) for v in (qw, qx, qy, qz, vx, vy, vz)):
+        return None
+    norm = math.sqrt(qw * qw + qx * qx + qy * qy + qz * qz)
+    if norm < 1e-9:
+        return None
+    qw, qx, qy, qz = qw / norm, qx / norm, qy / norm, qz / norm
+    return (
+        (1 - 2 * (qy * qy + qz * qz)) * vx
+        + 2 * (qx * qy - qw * qz) * vy
+        + 2 * (qx * qz + qw * qy) * vz,
+        2 * (qx * qy + qw * qz) * vx
+        + (1 - 2 * (qx * qx + qz * qz)) * vy
+        + 2 * (qy * qz - qw * qx) * vz,
+        2 * (qx * qz - qw * qy) * vx
+        + 2 * (qy * qz + qw * qx) * vy
+        + (1 - 2 * (qx * qx + qy * qy)) * vz,
+    )
+
+
+def _released(before: float, now: float) -> bool:
+    return abs(before) > 1e-3 and abs(now) <= 1e-3
 
 
 class DroneBridge(RobotBridge):
@@ -90,6 +168,13 @@ class DroneBridge(RobotBridge):
         self._colliding = False
         self._setpoints_lost = False
         self._velocity = (0.0, 0.0, 0.0)
+        self._climb_filter = ClimbRateFilter()
+        self._climb_mps = 0.0
+        self._odom_at: float | None = None
+        self._setpoint_status: str | None = None
+        self._waiting_since: float | None = None
+        # On the pad: out of the auction until a take-off rejoins it.
+        self.in_fleet = False
         self._pad: tuple[float, float, float] | None = None
         self._home_route_m: float | None = None
         self._home_probe: threading.Thread | None = None
@@ -131,8 +216,13 @@ class DroneBridge(RobotBridge):
 
     def _on_odom(self, msg) -> None:
         super()._on_odom(msg)
-        linear = msg.twist.twist.linear
-        self._velocity = (linear.x, linear.y, linear.z)
+        velocity = world_velocity(msg.pose.pose.orientation, msg.twist.twist.linear)
+        if velocity is None:
+            return
+        now = time.monotonic()
+        self._velocity = velocity
+        self._climb_mps = self._climb_filter.update(now, velocity[2])
+        self._odom_at = now
         if self._pad is None:
             p = msg.pose.pose.position
             # The pad is where the drone started: its odometry origin.
@@ -142,6 +232,7 @@ class DroneBridge(RobotBridge):
         self._ego_state = str(msg.data)
 
     def _on_setpoint_status(self, msg) -> None:
+        self._setpoint_status = str(msg.data)
         self._setpoints_lost = msg.data == "lost"
 
     def _on_collision(self, msg) -> None:
@@ -196,13 +287,14 @@ class DroneBridge(RobotBridge):
 
     def _flight_inputs(self, now: float) -> FlightInputs:
         pose = self.map_pose()
-        vx, vy, vz = self._velocity
+        vx, vy, _vz = self._velocity
+        fresh = self._odom_at is not None and now - self._odom_at <= ODOMETRY_STALE_S
         exploration = getattr(self, "exploration", None)
         return FlightInputs(
             now=now,
             pose=(pose["x"], pose["y"], pose.get("z", 0.0), pose["yaw"]),
             speed_mps=math.hypot(vx, vy),
-            climb_mps=vz,
+            climb_mps=self._climb_mps if fresh else None,
             armed=self._armed,
             colliding=self._colliding,
             exploring=bool(exploration is not None and exploration.active),
@@ -256,13 +348,28 @@ class DroneBridge(RobotBridge):
 
     def leave_fleet(self) -> None:
         """Give up this drone's frontier reservations at once (§4.4)."""
+        self.in_fleet = False
         exploration = getattr(self, "exploration", None)
         coordinator = getattr(exploration, "coordinator", None)
         if coordinator is not None:
             coordinator.release(exploration.generation)
 
     def rejoin_fleet(self) -> None:
+        self.in_fleet = True
         self.node.get_logger().info(f"[{self.id}] flying again; rejoining the fleet")
+
+    def _rejoin_if_exploring(self) -> None:
+        """Out of the fleet and hovering (after a stop, or a refused or
+        stalled landing): exploring again, by the operator's Explore or the
+        supervisor's resume, rejoins it. Never while returning or landing."""
+        exploration = getattr(self, "exploration", None)
+        if (
+            not self.in_fleet
+            and self.supervisor.state == FLYING
+            and exploration is not None
+            and exploration.active
+        ):
+            self.rejoin_fleet()
 
     def _remember_objective(self, generation: int, objective: str) -> None:
         self._objectives[generation] = objective
@@ -339,6 +446,7 @@ class DroneBridge(RobotBridge):
                     inputs, "return_home", False, None
                 )
             self._apply(actions)
+            self._rejoin_if_exploring()
         self._probe_home_route(now)
 
     def _probe_home_route(self, now: float) -> None:
@@ -353,9 +461,18 @@ class DroneBridge(RobotBridge):
             return
         self._next_home_probe = now + HOME_PROBE_PERIOD_S
 
+        config = self.flight_config
+
         def run():
             outcome, _reason, route = probe()
-            self._home_route_m = plan_length_m(route) if outcome == "ready" else None
+            # Vertical legs priced at climb and descent speed (a shaft home).
+            self._home_route_m = (
+                plan_cruise_equivalent_m(
+                    route, config.cruise_mps, config.climb_mps, config.descent_mps
+                )
+                if outcome == "ready"
+                else None
+            )
 
         self._home_probe = threading.Thread(target=run, daemon=True)
         self._home_probe.start()
@@ -400,7 +517,12 @@ class DroneBridge(RobotBridge):
             if expected_generation is None:
                 self._cancel_nav()
             generation = self._goal_generation
-            route = EgoRoute(waypoints, plan.frame_id, time.monotonic())
+            route = EgoRoute(
+                waypoints,
+                plan.frame_id,
+                time.monotonic(),
+                start=self._route_start(plan.frame_id),
+            )
             self._goal_handle = route
             self._route_objective = objective
             final = plan.poses[-1]
@@ -421,12 +543,39 @@ class DroneBridge(RobotBridge):
             self._reset_route_watchdog()
             self.nav_status, self.mode = "active", "nav"
             self._nav_failure_reason = None
-            self._send_ego_goal(route.target())
+            self._waiting_since = None
+            # The relay follows trajectories newer than the switch: switch
+            # first, so EGO's answer to this goal is not dropped (Task 7).
             self._publish_source(SOURCE_EGO)
+            self._send_ego_goal(route.target())
         exploration = getattr(self, "exploration", None)
         if exploration is not None:
             exploration.controller_accepted(generation)
         return generation
+
+    def _route_start(self, frame_id):
+        """The drone's position in the route's frame (its odometry frame),
+        so EgoRoute splits the first leg too; None for another frame."""
+        if str(frame_id or "").lstrip("/") != self.navigation_frame.lstrip("/"):
+            if getattr(self, "_warned_route_frame", None) != frame_id:
+                self._warned_route_frame = frame_id
+                self.node.get_logger().warn(
+                    f"[{self.id}] route in frame {frame_id!r}, not "
+                    f"{self.navigation_frame!r}; its first leg is not split"
+                )
+            return None
+        pose = self.map_pose()
+        return (pose["x"], pose["y"], pose.get("z", 0.0))
+
+    def _setpoints_waited_too_long(self, now: float) -> bool:
+        """The relay has been `waiting` for EGO's trajectory for too long.
+        EGO's startup handshake is not counted: it plans nothing then."""
+        if self._setpoint_status != "waiting" or self._ego_state == EGO_STARTING:
+            self._waiting_since = None
+            return False
+        if self._waiting_since is None:
+            self._waiting_since = now
+        return now - self._waiting_since > SETPOINT_WAITING_TIMEOUT_S
 
     def _ego_tick(self) -> None:
         with goal_lock_if_free(self) as held:
@@ -435,13 +584,20 @@ class DroneBridge(RobotBridge):
             route = self._goal_handle
             if not isinstance(route, EgoRoute) or self.nav_status != "active":
                 return
+            now = time.monotonic()
+            generation = self._goal_generation
+            if self._setpoints_waited_too_long(now):
+                reason = SETPOINT_WAITING_REASON.format(
+                    seconds=now - self._waiting_since
+                )
+                self._finish_route("failed", generation, reason)
+                return
             pose = self.map_pose()
             outcome = route.observe(
-                time.monotonic(),
+                now,
                 (pose["x"], pose["y"], pose.get("z", 0.0)),
                 self._ego_state,
             )
-            generation = self._goal_generation
             if outcome == NEXT:
                 self._send_ego_goal(route.target())
             elif outcome == ARRIVED:
@@ -491,6 +647,13 @@ class DroneBridge(RobotBridge):
                 return False
             self._finish_route("failed", generation, reason)
             return True
+
+    def route_progress_watchdog(self) -> bool:
+        """Not for a drone: every route is an EGO route, which EgoRoute
+        supervises in 3D (0.5 m in 20 s). The ground robots' watchdog
+        measures progress along the route in XY only, so a vertical leg would
+        go unsupervised and a long climb could fail as no progress."""
+        return False
 
     def _cancel_nav(self) -> int:
         with self._goal_lock:
@@ -547,8 +710,17 @@ class DroneBridge(RobotBridge):
                 self._hold_here()
                 return
             now = time.monotonic()
+            previous = self._teleop_command
             if not self.teleop.active:
                 self.teleop.start(self._pose_tuple(), now)
+            elif previous is not None:
+                # A released key stops that push at once: the setpoint may
+                # be leash_m ahead of a drone held back by a wall.
+                self.teleop.reanchor(
+                    self._pose_tuple(),
+                    horizontal=_released(previous.forward_mps, command.forward_mps),
+                    vertical=_released(previous.climb_mps, command.climb_mps),
+                )
             self._teleop_command = command
             self._last_drive_at = now
             self.mode = "teleop"
@@ -588,20 +760,31 @@ class DroneBridge(RobotBridge):
 
     def drive_watchdog(self) -> None:
         """The deadman, as for the ground robots: teleop input older than
-        drive_timeout_s hovers the drone."""
-        if self.mode != "teleop" or self._last_drive_at == 0.0:
+        drive_timeout_s hovers the drone. Keyed on the moving teleop
+        setpoint, not on `mode`, which the GUI's set_mode can overwrite."""
+        if self._teleop_command is None or self._last_drive_at == 0.0:
             return
         if time.monotonic() - self._last_drive_at <= self._cfg_timeout(
             "drive_timeout_s"
         ):
             return
         with goal_lock_if_free(self) as held:
-            if held and self.mode == "teleop":
+            if held and self._teleop_command is not None:
                 self.drive(0.0, 0.0)
 
-    # `link_watchdog` and `stop_teleop` are AdapterLinkMixin's, unchanged: a
-    # lost link stops teleop only, through `_stop_teleop` -> `drive(0, 0)`,
-    # which hovers. Scouting, routes and the supervisor's flight carry on.
+    # `link_watchdog` and `stop_teleop` are AdapterLinkMixin's: a lost link
+    # stops teleop only, through `_stop_teleop` -> `drive(0, 0)`, which
+    # hovers. Scouting, routes and the supervisor's flight carry on.
+
+    def _teleop_in_progress(self) -> bool:
+        return self._teleop_command is not None or super()._teleop_in_progress()
+
+    def _stop_teleop(self) -> None:
+        """Hover a teleoperated drone and drop a latched drive, whatever
+        `mode` says."""
+        self._pending_drive = None
+        if self._teleop_command is not None or self.mode == "teleop":
+            self.drive(0.0, 0.0)
 
     # ------------------------------------------------------------ status
 
