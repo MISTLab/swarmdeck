@@ -1,5 +1,26 @@
 """Decode navigation results without depending on a particular ROS release."""
 
+import re
+
+
+def is_recoverable_controller_failure(reason) -> bool:
+    """Recognize controller rejection/patience, not proof of a physical stall.
+
+    The bare 104 fallback covers FollowPath results from the deployed Nav2
+    controller that omit their message. Other numeric codes require the
+    installed action's typed constant to be decoded below.
+    """
+    return bool(
+        isinstance(reason, str)
+        and re.search(
+            r"\bcontroller patience exceeded\b|\bfailed_to_make_progress\b"
+            r"|\bno valid trajectories\b|\bno[ _]valid[ _]control\b"
+            r"|(?:^|;\s*)error_code=104(?:\s*;|\s*$)",
+            reason,
+            re.IGNORECASE,
+        )
+    )
+
 
 def navigation_failure_reason(result):
     parts = []
@@ -8,16 +29,21 @@ def navigation_failure_reason(result):
         if value and value not in parts:
             parts.append(value)
     code = getattr(result, "error_code", None)
-    progress_code = getattr(result, "FAILED_TO_MAKE_PROGRESS", None)
     # Some Nav2 controllers return the typed error but leave error_msg empty.
     # Use the installed action's constant; numeric codes vary by action/release.
-    if (
-        type(code) is int
-        and type(progress_code) is int
-        and code == progress_code != 0
-        and not any("failed to make progress" in part.lower() for part in parts)
+    for constant, label in (
+        ("FAILED_TO_MAKE_PROGRESS", "Failed to make progress"),
+        ("PATIENCE_EXCEEDED", "Controller patience exceeded"),
+        ("NO_VALID_CONTROL", "No valid control"),
     ):
-        parts.insert(0, "Failed to make progress")
+        typed_code = getattr(result, constant, None)
+        if (
+            type(code) is int
+            and type(typed_code) is int
+            and code == typed_code != 0
+            and not any(label.lower() in part.lower() for part in parts)
+        ):
+            parts.insert(0, label)
     if code not in (None, "", 0, "0"):
         parts.append(f"error_code={code}")
     return "; ".join(parts) or None

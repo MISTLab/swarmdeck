@@ -92,16 +92,36 @@ does not use its odometry proximity or stall watchdog to replace a path while
 the controller is still executing it.
 
 After the controller reports success, the adapter releases the peer reservation
-and calls `pci_replan` for the next path. A controller failure also releases the
-reservation, but enters bounded recovery. The default permits two replacement
-paths, which means at most three failed movement attempts including the original
-path. Replacement planning has a 15-second recovery window; a controller action
-already executing can finish, but a subsequent failure cannot extend that window.
-Publishing or accepting a replacement path does not reset
-this budget; only an actual controller success clears it. A rejected replan,
-an unavailable replan service, expiry of the recovery deadline, or the third
-controller failure changes the robot to **EXPLORE BLOCKED**. The operator can
-press Explore again to begin a new session after correcting the cause.
+and calls `pci_replan` for the next path. Physical no-progress failures and
+recognised controller rejection/patience failures release the reservation and
+enter the same bounded recovery. The controller class includes
+`FAILED_TO_MAKE_PROGRESS`, `Controller patience exceeded`, `No valid trajectories`
+and `NO_VALID_CONTROL` / `No valid control`. Typed Nav2 results are decoded using
+the installed action constants; a bare `error_code=104` also identifies the
+message-less FollowPath patience failure seen in run 10b. These controller
+failures do not by themselves prove a physical stall or label terrain.
+
+The default permits two replacement paths, which means at most three failed
+movement attempts including the original path, shared across both failure
+classes. Each retry requests a fresh MGG plan through `pci_replan`, subject to
+MGG's collision checks (including peer bodies) and the adapter's peer reservation
+and goal-ownership checks; the adapter never resubmits the failed path.
+Controller rejection/patience recovery also suppresses simulation's blind wedge
+reverse while exploration is active. Existing physical no-progress wedge escape
+and escape outside exploration are unchanged. Global-route peer-body validation
+belongs to MGG, not this retry policy.
+Each failed movement starts a new 15-second replacement-planning window; time
+spent executing a path does not consume the next window. Publishing or accepting
+a replacement path does not reset the attempt budget; only an actual controller
+success clears it. A rejected replan, an unavailable replan service, expiry of
+the recovery deadline, or the third failed movement changes the robot to
+**EXPLORE BLOCKED**. The exact controller reason is retained in navigation
+telemetry and included in retry/exhaustion logs.
+
+Terminal tilt limits still record the terrain trip and stop exploration.
+Transport, ownership and goal-generation failures, cancellations, and unknown
+or unavailable reasons do not acquire movement retries. The operator can press
+Explore again to begin a new session after correcting the cause.
 
 One exception to the recovery deadline: the robot stands inside a no-go zone
 (within `no_go_reach_m`, default 2.2 m, of a centre published to its MGG: the

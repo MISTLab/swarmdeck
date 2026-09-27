@@ -18,6 +18,7 @@ from adapters.exploration import (
     is_physical_no_progress_failure,
     planner_path,
 )
+from adapters.navigation_result import navigation_failure_reason
 from adapters.session import dispatch_command, _stop_teleop_on_disconnect
 
 
@@ -942,7 +943,13 @@ def test_repeated_controller_failures_exhaust_replan_budget():
 
 @pytest.mark.parametrize(
     "reason",
-    [None, "", "NO_VALID_CONTROL", "controller transport failed", "progress pending"],
+    [
+        None,
+        "",
+        "controller transport failed",
+        "progress pending",
+        "unknown controller failure; error_code=999",
+    ],
 )
 def test_generic_controller_failure_does_not_enter_movement_retry(reason):
     bridge, explorer = rig()
@@ -1509,3 +1516,130 @@ def test_path_validation_time_is_its_own_stage_not_planner_round_trip(monkeypatc
     assert "replan->path 0.200 s" in lines[0]
     assert "->validated 0.300 s" in lines[0]
     assert "->sent 0.300 s" in lines[0]
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        NS(error_msg="Controller patience exceeded", error_code=104),
+        NS(error_msg="", error_code=104),  # Run 10b's actual adapter result.
+        NS(error_msg="NO_VALID_CONTROL", error_code=106),
+        NS(error_msg="No valid trajectories out of 440!", error_code=106),
+        NS(error_msg="FAILED_TO_MAKE_PROGRESS", error_code=105),
+    ],
+)
+def test_recoverable_controller_failure_requires_a_fresh_mgg_path(result):
+    bridge, explorer = rig()
+    _start_with_path(explorer)
+    reason = navigation_failure_reason(result)
+    bridge._nav_failure_reason = reason
+    bridge.nav_status = "failed"
+    bridge.cancel_goal.reset_mock()
+
+    explorer.tick()
+
+    assert explorer.active
+    assert explorer.status == "waiting"
+    assert explorer.executing_plan is None
+    assert explorer.controller_replan_attempts == 1
+    assert explorer.pending_kind == "replan"
+    assert explorer.pending_recovery
+    assert bridge._nav_failure_reason == reason
+    assert reason in explorer.reason
+    assert reason in bridge.node.get_logger().warning.call_args.args[0]
+    explorer.terrain_exclusions.record_trip.assert_not_called()
+    bridge.cancel_goal.assert_not_called()
+    bridge.drive.assert_not_called()
+    assert bridge.follow_path.call_count == 1
+
+    explorer.pending.set_result(NS(success=True, message=""))
+    explorer.on_path(path(stamp=2))  # Latched failed path is not a replacement.
+    explorer.tick()
+    assert explorer.executing_plan is None
+    assert bridge.follow_path.call_count == 1
+    explorer.on_path(path(stamp=3, points=[(0.5, 0.0, 0.0), (1.5, 0.0, 0.0)]))
+    assert explorer.status == "exploring"
+    assert explorer.executing_plan[0].revision_ns == 3_000_000_000
+    assert bridge.follow_path.call_count == 2
+
+
+def test_fleet_patience_failures_share_each_robots_three_movement_attempt_budget():
+    fleet = [rig() for _ in range(4)]
+    reasons = []
+    for index, (bridge, explorer) in enumerate(fleet):
+        bridge.id = f"robot_{index}"
+        _start_with_path(explorer)
+        reasons.append("Controller patience exceeded; error_code=104")
+        explorer.replan_client.call_async.side_effect = [Future(), Future()]
+
+    for attempt in range(1, 4):
+        for (bridge, explorer), reason in zip(fleet, reasons):
+            bridge._nav_failure_reason = reason
+            bridge.nav_status = "failed"
+            explorer.tick()
+            assert bridge._nav_failure_reason == reason
+            assert reason in explorer.reason
+            if attempt < 3:
+                assert explorer.active
+                assert explorer.status == "waiting"
+                assert explorer.controller_replan_attempts == attempt
+                assert bridge.follow_path.call_count == attempt
+                explorer.pending.set_result(NS(success=True, message=""))
+                explorer.on_path(path(stamp=2 + attempt))
+            else:
+                assert not explorer.active
+                assert explorer.status == "blocked"
+                assert "3 failed movement attempts" in explorer.reason
+                assert explorer.replan_client.call_async.call_count == 2
+                assert bridge.follow_path.call_count == 3
+                assert reason in bridge.node.get_logger().warning.call_args.args[0]
+
+
+def test_success_resets_shared_physical_and_controller_failure_budget():
+    bridge, explorer = rig()
+    explorer.replan_client.call_async.side_effect = [Future() for _ in range(5)]
+    _start_with_path(explorer)
+    # Both classes consume the same budget, not separate retry allowances.
+    for stamp, reason in enumerate(
+        [
+            "Controller patience exceeded; error_code=104",
+            "Failed to make progress; error_code=105",
+        ],
+        start=3,
+    ):
+        bridge.nav_status = "failed"
+        bridge._nav_failure_reason = reason
+        explorer.tick()
+        assert explorer.active
+        assert explorer.controller_replan_attempts == stamp - 2
+        explorer.pending.set_result(NS(success=True, message=""))
+        explorer.on_path(path(stamp=stamp))
+
+    bridge.nav_status = "succeeded"
+    explorer.tick()
+    assert explorer.controller_replan_attempts == 0
+    explorer.pending.set_result(NS(success=True, message=""))
+    explorer.on_path(path(stamp=5))
+    bridge.nav_status = "failed"
+    bridge._nav_failure_reason = "Controller patience exceeded; error_code=104"
+    explorer.tick()
+    assert explorer.active
+    assert explorer.status == "waiting"
+    assert explorer.controller_replan_attempts == 1
+
+
+def test_terminal_tilt_failure_still_records_trip_without_retry():
+    bridge, explorer = rig()
+    _start_with_path(explorer)
+    reason = "tilt 32° exceeds the 30° terminal limit (roll -13°, pitch 29°)"
+    bridge.nav_status = "failed"
+    bridge._nav_failure_reason = reason
+
+    explorer.tick()
+
+    assert not explorer.active
+    assert explorer.status == "blocked"
+    assert bridge._nav_failure_reason == reason
+    assert reason in explorer.reason
+    explorer.terrain_exclusions.record_trip.assert_called_once_with()
+    explorer.replan_client.call_async.assert_not_called()

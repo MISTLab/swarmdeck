@@ -60,7 +60,10 @@ from adapters.runtime import (
     yaw_of,
 )
 from adapters.session import run_adapter_session
-from adapters.navigation_result import navigation_failure_reason
+from adapters.navigation_result import (
+    is_recoverable_controller_failure,
+    navigation_failure_reason,
+)
 from adapters.route_progress import route_progress_tick
 from adapters.tilt_guard import AttitudeSample, bridge_tilt_guard, roll_pitch_of
 
@@ -846,6 +849,7 @@ class RobotBridge(
         self.nav_status, self.mode = status, "idle"
         self._nav_failure_reason = reason if status == "failed" else None
         self._reset_route_watchdog()
+        exploration = getattr(self, "exploration", None)
         if status == "failed" and not self._nav_quiet_unknown:
             attitude = self._attitude_sample()
             tilted = (
@@ -883,9 +887,13 @@ class RobotBridge(
                         if reason
                         else "tilted recovery; replanning"
                     )
-            else:
+            elif not (
+                getattr(exploration, "active", False)
+                and is_recoverable_controller_failure(reason)
+            ):
+                # A controller rejecting every local motion needs a fresh
+                # collision-checked MGG path, not an unchecked reverse.
                 self._arm_escape()
-        exploration = getattr(self, "exploration", None)
         if exploration is not None:
             exploration.controller_finished()
 

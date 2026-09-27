@@ -14,6 +14,8 @@ import re
 import threading
 import time
 
+from adapters.navigation_result import is_recoverable_controller_failure
+
 
 def is_physical_no_progress_failure(reason) -> bool:
     """Recognize a terminal result proving execution was physically blocked.
@@ -776,7 +778,10 @@ class MggExploration:
             return
         failure_reason = getattr(self.bridge, "_nav_failure_reason", None)
         tilted = isinstance(failure_reason, str) and "tilt" in failure_reason.lower()
-        if not is_physical_no_progress_failure(failure_reason):
+        if getattr(self.bridge, "_nav_quiet_unknown", False) is True or not (
+            is_physical_no_progress_failure(failure_reason)
+            or is_recoverable_controller_failure(failure_reason)
+        ):
             detail = (
                 str(failure_reason).strip()
                 if isinstance(failure_reason, str) and failure_reason.strip()
@@ -810,10 +815,11 @@ class MggExploration:
             self.warn(
                 f"controller recovery exhausted after "
                 f"{self.controller_replan_attempts + 1} failed movement attempts; "
-                "exploration is blocked"
+                f"exploration is blocked: {failure_reason}"
             )
             self._stop_without_motion(status="blocked")
             return
+        self.warn(f"controller failed; requesting a fresh MGG plan: {failure_reason}")
         self.status = "waiting"
         self.awaiting_replan_path = False
         self.controller_replan_due = now + self.controller_replan_backoff_s
