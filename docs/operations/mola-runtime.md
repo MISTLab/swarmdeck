@@ -399,16 +399,21 @@ and publishes complete immutable SDMGRID1 products. A completed rebuild is swapp
 on the next apply, then captures arriving since its source are appended exactly
 once. Membership changes, retractions and out-of-order captures still require a
 synchronous rebuild. The worker polls `planner_rebuild_pending` even when a robot
-parks, so a completed correction cannot remain unpublished forever. Failed builds
-keep the last complete product; background memory is reserved in the resident
-budget before starting the task.
+parks, so a completed correction cannot remain unpublished forever. Polls reuse
+unchanged planner artifacts rather than minting another generation. A failed
+background build keeps the last complete product, discards the failed future,
+and falls back to synchronous rebuilding on the next apply. Abandoned builds
+check cancellation per frame; release never joins them under publication or
+operation locks. Their reservations remain charged until the task has exited,
+and later applies reap retired futures outside those locks.
 
 Near the latest **local robot** keyframe (20 m), reuse still bounds every capture
 corner by 0.2 m horizontally and 0.05 m vertically. Beyond 20 m (both old and new
-origins), reuse bounds the origin by those same distances plus a 1-degree rotation
-limit. The original carve poses remain the reference, so small corrections cannot
-accumulate unnoticed. Nearby geometry governs local terrain safety; sub-degree
-changes to far rays chiefly perturb distant frontier gain. While an asynchronous
+origins), reuse bounds the origin by those same distances and rotation by
+`atan(0.2 / distance_to_robot)` radians. Distance is the larger original/corrected
+3-D distance, bounding rotational ray displacement near the robot to 0.2 m.
+The original carve poses remain the reference, so small corrections cannot
+accumulate unnoticed. While an asynchronous
 correction runs, older evidence may exceed those bounds temporarily; fresh local
 captures continue to arrive rather than waiting behind a full carve.
 
@@ -426,8 +431,8 @@ processes. The normal-priority planner-only loop publishes
 `<peer>/planning/mola/{source.json,index.json,components/*.sdpg}`; it never loads,
 compacts, constructs or serializes metric point buffers. It retains pose/source
 descriptors and the incremental/background planner accumulators. The archival
-loop runs at nice +10 and continues publishing the complete metric/grid product
-under `<peer>/mola`. Each loop has its own bounded native runtimes, so a slow
+loop runs at nice +10 and continues publishing the complete metric product
+under `<peer>/mola`, without duplicate planner carving. Each loop has its own bounded native runtimes, so a slow
 archival generation does not hold the planner's publication lock. An archival
 process failure fails the supervisor too, rather than silently abandoning it.
 The two runtimes have independent memory limits: budget fleet RAM for both.
@@ -446,7 +451,7 @@ removing two serial 1 Hz gates (unchanged inputs remain memoized). MGG's existin
 `map.mola.peer_root` points at `<peer>/planning`. `MolaMap` reads the index/source
 and `.sdpg` only; ground, occupancy and gain queries use `NativeMolaGrid`, not the
 metric export. Thus a slower archival metric revision is never mixed into a
-planning query. UI/archive readers keep the original `<peer>/mola` root.
+planning query. Archival metric exports keep the original `<peer>/mola` root.
 `deploy/mgg/hardware.launch.py` calls the same `robot_nodes` as simulation, so
 botman and other onboard deployments use the same fast root, without hardware
 message changes. Deploy mapping worker, bridge and launch configuration together;
@@ -459,8 +464,7 @@ and `<peer>` when disabled, advertising `<selected-root>/mola/index.json`.
 Epoch fencing always reads the real peer root. Disabling planner products
 preserves archival authority/transforms, but does not provide MGG grids.
 The archival process does not carve unused planner grids; only the fast process
-produces `.sdpg`. UI/server geometry uses metric products/raw captures, not the
-archival planner grid.
+produces `.sdpg`. No in-repo UI/server/tool reader consumes the archival planner grid.
 
 ### Run-9 fleet freshness/resource sampler
 
