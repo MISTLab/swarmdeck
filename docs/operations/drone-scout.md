@@ -437,3 +437,93 @@ The results below are from tuf (RTX 4070, `--render gpu`, `--odometry drift`), w
 - **Collisions.** "None" is ARGoS's contact flag, which reports penetration
   only (see "Scripted flight check"). A stall at a wall would also have
   failed the leg.
+
+## Adapter smoke test in SubT
+
+The drone adapter (`DroneBridge`), driven through the server: registration,
+the flight commands, Explore on EGO routes, and Return Home. One fresh stack on tuf:
+
+    cd ~/swarmdeck-ws/drone-scout
+    ./scripts/sim-up --scenario drone_subt --render gpu --odometry drift --build
+
+Checks, all through the server:
+- `GET /api/fleet` for registration and `robot_state.flight`;
+- `POST /api/robot/robot_0/goal` for navigate goals (odometry-frame x, y, optional z);
+- GUI-socket messages (`flight_command`, `start_explore`, `return_home`, `stop_all`), sent from a small client inside the `server` container;
+- ROS topics in the `drone` container: `/robot_0/ego/goal`, `/robot_0/ego/planning/fsm_state` and `/robot_0/flight/setpoint_source`.
+
+The stack was up for 13 minutes.
+
+| Date | SwarmDeck | `EGO_REV` | `ARGOS_REF` | Registration | Navigate while landed | Take-off | Explore | Return Home | Land at the pad | UI |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 2026-09-27 | `eee5bcd` | `a20da68` | `90a4c804` | pass: `flight` and `battery` capabilities, `flight.state` `landed`, `takeoff_ready` true | pass (qualified): "the drone is landed; take off first" | pass: `taking_off` → `flying` in about 8 s, `height_m` 1.2 | pass (qualified): about 60 s of MGG paths flown by EGO; collision alert | **fail**: MGG refuses the home goal | pass by the manual path: landed, disarmed, recharge counting down | pass: bundle served on :5173; card data present |
+
+**Registration.** Capabilities `battery, camera, estop, explore, flight, map,
+navigate, plan_objective, project_pixel, reset`. The flight telemetry was
+`landed`, battery 100 %, `needed_home_s` 122, `takeoff_ready` true and
+`takeoff_reason` null.
+
+**Navigate while landed.** A goal 2 m ahead in the odometry frame was planned,
+and the adapter refused it with "the drone is landed; take off first". The
+refusal applies only once MGG has planned a path: goals MGG cannot link from
+the pad failed first with MGG's own reason ("goal cannot be linked to the
+global graph").
+
+**Take-off.** The `flight_command` `takeoff` went through the GUI socket. The
+drone climbed from z 0.12 to 1.32 m in about 8 s, including the 2 s hold.
+`takeoff_reason` then read "already flying".
+
+**Explore.** `start_explore` started exploration. EXPLORE ran for 55 s:
+- EGO received 30 goals;
+- `planning/fsm_state` showed EXEC_TRAJ, GEN_NEW_TRAJ, REPLAN_TRAJ,
+  WAIT_TARGET and EMERGENCY_STOP ("Suddenly discovered obstacles" once);
+- `setpoint_source` alternated `ego` for each route and `adapter` between
+  routes;
+- `nav_status` cycled between active and succeeded, and the exploration status
+  between exploring and waiting.
+
+Two problems:
+- **Collision.** A critical `collision` alert was raised about 3 s into the
+  first route. That route's first EGO goal was at world y ≈ −4.8, about 0.7 m
+  from the hangar wall. The alert stays set until touchdown, and even after
+  it (see "What failed").
+- **Height.** The height above the take-off ground went down to 0.4 m. That is
+  below the height band's 0.8 m, over ground the band clamp had not observed.
+
+**Return Home.** `return_home` put the drone in `returning`. MGG then refused
+every attempt: "objective RETURN_HOME refused … goal 0.95, −0.03, 0.06 … goal
+cannot be linked to the global graph". The home goal is the pad at ground
+height, which the drone's aerial graph cannot link. After the bounded retries
+the drone hovered in `return_failed`. The home-route probe fails the same way,
+so `needed_home_s` falls back to the straight line.
+
+**Landing at the pad.** Done by hand:
+1. `stop_all` put the drone back to `flying`. The HTTP
+   `/api/robot/robot_0/stop` sends `cancel_goal` and a zero drive, which leave
+   a returning drone returning.
+2. A navigate goal at (0, 0, 1.3) in the odometry frame brought the drone
+   0.37 m from the pad.
+3. The `flight_command` `land` took `landing` → `landed` in about 7 s, and the
+   drone disarmed (`/robot_0/flight/armed` false).
+
+After that, `recharge_remaining_s` counted down from 299.4 s,
+`takeoff_reason` read "recharging (N s left)", and the `recharging` alert was
+raised.
+
+**UI (Task 21).** The UI on :5173 served the bundle, which contains the drone
+card's strings and fields: "Take off", "Land", "Move up/down", `flight_command`,
+`takeoff_ready`, `takeoff_reason`, `recharge_remaining_s`, `needed_home_s` and
+`auto_relaunch`. `/api/fleet` through the UI's proxy carried the whole flight
+block, including `takeoff_ready` and `takeoff_reason`. The card was not
+inspected visually.
+
+**What failed** (fixes to come):
+1. **Return Home cannot plan for a drone.** The home goal is the pad at ground
+   height (z 0.06), which the aerial graph cannot link. It should sit at the
+   take-off height above the pad, and the landing then follows.
+2. **A collision while exploring near the hangar wall**, with exploration
+   flying as low as 0.4 m. Not investigated in this run; no ground-truth
+   clearance was recorded.
+3. **The `collision` alert is never cleared**, not even at touchdown.
+4. **The HTTP stop does not end a drone's return**; only the `stop` command
+   (Stop All) does.
