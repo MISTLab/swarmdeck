@@ -179,8 +179,9 @@ def clear_route(
     # The cells that can matter to any point of the route, once.
     reach = clearance_m + _TOLERANCE_M
     everything = np.vstack([polyline, goals])
-    low = everything.min(axis=0) - (reach, reach, slab_m)
-    high = everything.max(axis=0) + (reach, reach, slab_m)
+    # Vertically, also what a clamp can reach (MAX_CLAMP_M).
+    low = everything.min(axis=0) - (reach, reach, slab_m + MAX_CLAMP_M)
+    high = everything.max(axis=0) + (reach, reach, slab_m + MAX_CLAMP_M)
     centres = cells._centres
     near = (
         centres[np.all((centres >= low) & (centres <= high), axis=1)]
@@ -228,8 +229,9 @@ def clear_route(
                 if abs(clamped[2] - point[2]) > MAX_CLAMP_M + _TOLERANCE_M:
                     point = None  # the band would take it off the route
                 else:
+                    # Measured again where it now is, against every cell.
                     point = clamped
-                    value = float(_clearances(np.array([point]), near, slab_m)[0])
+                    value = clearance_at(point, cells, slab_m)
             if point is not None and clear(value):
                 end_arc = float(samples[i])
                 final = Placement(point, value, True, True)
@@ -246,4 +248,8 @@ def clear_route(
             dropped += 1
         else:
             kept.append(tuple(float(v) for v in goals[index]))
+    # The clearance reported is the one clearance_at gives, on every cell
+    # (the route's gathered cells stop at the clearance asked for).
+    measured = clearance_at(final.point, cells, slab_m)
+    final = Placement(final.point, measured, bool(clear(measured)), final.moved)
     return RouteClearance(tuple(kept) + (final.point,), final, dropped, cut)

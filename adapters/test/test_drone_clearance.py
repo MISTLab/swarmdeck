@@ -191,3 +191,30 @@ def test_a_clamped_point_near_a_wall_leaves_the_goal_unresolved():
     route = [(0.0, 0.0, 1.9), (0.0, -3.0, 1.9), (0.0, -4.9, 1.3)]
     result = clear_route(route[1:], cells, route=route, clamp=lift_to(0.9))
     assert not result.final.resolved and not result.final.moved
+
+
+def test_a_clamp_onto_a_cell_is_measured_against_every_cell():
+    """Review r6 R6-1: the cell at z 1.9 above the pulled-back point was
+    outside the cells gathered for the route (z 1.3 +/- 0.5); the clamp to
+    z 1.6 put the point 0.3 m under it, and it was reported 1 m clear."""
+    cells = seen(np.array([[0.1, -5.5, 1.3], [0.1, -4.5, 1.9]]))
+    route = [(0.1, 0.0, 1.3), (0.1, -3.0, 1.3), (0.1, -4.9, 1.3)]
+    result = clear_route(route[1:], cells, route=route, clamp=lift_to(1.6))
+    assert clearance_at((0.1, -4.5, 1.6), cells) == pytest.approx(0.0)
+    assert not result.final.resolved
+    assert result.final.point == (0.1, -4.9, 1.3)
+    assert result.final.clearance_m == pytest.approx(
+        clearance_at(result.final.point, cells)
+    )
+
+
+@pytest.mark.parametrize("lift", [None, 1.4, 1.6, 1.9])
+@pytest.mark.parametrize("end_y", [-4.9, -4.6, -3.0])
+def test_the_reported_clearance_is_the_full_cell_sets(lift, end_y):
+    cells = seen(wall(-5.5), np.array([[0.1, -4.5, 1.9], [0.3, -4.1, 1.0]]))
+    route = [(0.1, 0.0, 1.3), (0.1, -2.0, 1.3), (0.1, end_y, 1.3)]
+    clamp = None if lift is None else lift_to(lift)
+    result = clear_route(route[1:], cells, route=route, clamp=clamp)
+    measured = clearance_at(result.final.point, cells)
+    assert result.final.clearance_m == pytest.approx(measured)
+    assert result.final.resolved == (measured >= 1.0 - 1e-9)
