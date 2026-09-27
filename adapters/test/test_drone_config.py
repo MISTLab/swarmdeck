@@ -150,3 +150,18 @@ def test_height_band_leaves_room_for_scouting_margins(band):
         {"drone": {"height_band_m": band}}, FLIGHT, 0.354, 0.125
     )
     assert config.height_band_m == band
+
+
+@pytest.mark.parametrize("takeoff", [0.8, 0.9])
+def test_take_off_climbs_past_the_band_margin(takeoff):
+    """ego-ceiling r2 Minor 2: a take-off at the band's lower edge could start
+    the first scouting route out of EGO's band (OCCUPIED_START) and retreat
+    down its climb. It must clear the scouting margin."""
+    with pytest.raises(ValueError, match="takeoff_height_m"):
+        DroneConfig.from_session(
+            {"drone": {"takeoff_height_m": takeoff}}, FLIGHT, 0.354, 0.125
+        )
+    config = DroneConfig.from_session(
+        {"drone": {"takeoff_height_m": 0.95}}, FLIGHT, 0.354, 0.125
+    )
+    assert config.takeoff_height_m == 0.95

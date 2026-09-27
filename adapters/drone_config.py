@@ -119,6 +119,13 @@ class DroneConfig:
             )
         if not low <= self.takeoff_height_m <= high:
             raise ValueError("drone takeoff_height_m must lie in the height band")
+        if self.takeoff_height_m < low + SCOUT_BAND_MARGIN_M - 1e-9:
+            # At the band's edge the first scouting route could start out of
+            # EGO's band (OCCUPIED_START) and retreat down the climb.
+            raise ValueError(
+                "drone takeoff_height_m must be at least the band's low + "
+                f"{SCOUT_BAND_MARGIN_M} m"
+            )
         if self.climb_mps <= 0.0 or self.descent_mps <= 0.0:
             raise ValueError("drone climb and descent speeds must be > 0")
         if self.explore_half_extent_m <= 0.0:
