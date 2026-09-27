@@ -1680,3 +1680,11 @@ def test_hardware_offers_camera_goals_only_when_the_planner_reads_its_frame(mod)
 
     bridge.objective_planner = SimpleNamespace(frame="map")
     assert "project_pixel" not in bridge.capabilities()
+
+
+def test_route_progress_pose_retains_tf_altitude(mod):
+    bridge = _bridge(mod)
+    transform = _yaw_tf(0.0)
+    transform.transform.translation.z = 12.5
+    bridge.tf_buffer.lookup_transform.return_value = transform
+    assert bridge._route_progress_pose("other_planning_frame")["z"] == 12.5

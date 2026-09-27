@@ -131,3 +131,11 @@ def test_surveyed_deployment_transforms_share_across_unmerged_components(fleet):
     now[0] += 1
     b[0].tick()
     assert b[1][-1][1].poses == []
+
+
+def test_trip_without_height_is_refused_and_logged(fleet):
+    _, (a, _) = fleet
+    a[0].bridge._route_progress_pose = lambda frame: {"x": 1.0, "y": 2.0}
+    a[0].record_trip()
+    assert not a[0].local and not a[1]
+    assert any("altitude" in warning for warning in a[2])

@@ -79,8 +79,11 @@ class TerrainExclusions:
         if context is None or pose is None:
             self._warn("trip pose or map transform unavailable")
             return
+        if pose.get("z") is None:
+            self._warn("trip altitude unavailable")
+            return
         raw, frame, transform = context
-        center = transform @ np.array([pose["x"], pose["y"], pose.get("z", 0.0), 1.0])
+        center = transform @ np.array([pose["x"], pose["y"], pose["z"], 1.0])
         if not np.all(np.isfinite(center)):
             self._warn("nonfinite trip position")
             return
