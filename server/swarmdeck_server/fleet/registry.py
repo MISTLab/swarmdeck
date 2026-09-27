@@ -175,7 +175,10 @@ def supersedes_stop(msg: dict[str, Any]) -> bool:
     kind = msg.get("type")
     return (
         kind == "plan_objective"
-        or (kind == "drive" and bool(msg.get("linear") or msg.get("angular")))
+        or (
+            kind == "drive"
+            and bool(msg.get("linear") or msg.get("angular") or msg.get("vertical"))
+        )
         or (kind == "explore" and msg.get("enabled") is True)
     )
 

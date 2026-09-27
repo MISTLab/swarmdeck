@@ -88,3 +88,24 @@ def test_flight_alerts_follow_the_robot(monkeypatch):
     Robot.flight = {"alerts": []}
     asyncio.run(app.sync_flight_alerts(Robot))
     assert cleared == ["flight_robot_4_low_battery_return"]
+
+
+def test_a_vertical_only_drive_supersedes_a_pending_stop():
+    """Task 15 carry 4 (6a1bfe5): Move up is a motion command."""
+    from swarmdeck_server.fleet.registry import supersedes_stop
+
+    assert supersedes_stop(
+        {"type": "drive", "linear": 0, "angular": 0, "vertical": 0.5}
+    )
+    assert supersedes_stop(
+        {"type": "drive", "linear": 0, "angular": 0, "vertical": -0.2}
+    )
+    assert not supersedes_stop(
+        {"type": "drive", "linear": 0, "angular": 0, "vertical": 0.0}
+    )
+    registry = Registry()
+    registry.hello({"robot_id": "robot_4", "capabilities": ["flight"]}, Sink())
+    registry.robots["robot_4"].stop_sent_at = 1.0
+    climb = {"type": "drive", "linear": 0.0, "angular": 0.0, "vertical": 0.5}
+    assert asyncio.run(registry.send("robot_4", climb)) is True
+    assert registry.robots["robot_4"].stop_sent_at is None
