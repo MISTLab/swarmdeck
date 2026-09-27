@@ -45,6 +45,16 @@ struct PersistentMolaRuntimeTestAccess
       return result;
     }).share();
   }
+  static std::weak_ptr<NativePlannerAccumulator> rebuildResult(
+      PersistentMolaRuntime& runtime, const std::string& map_id)
+  { return runtime.contexts_.at(map_id).rebuild->result.get(); }
+  static bool installedAccountingExact(const PersistentMolaRuntime& runtime,
+                                       const std::string& map_id)
+  {
+    const auto& context = runtime.contexts_.at(map_id);
+    return runtime.planner_rebuilds_.empty() && !context.rebuild &&
+           runtime.resident_points_ == context.planner->residentUnits() + context.point_count;
+  }
   static std::size_t reserved(const PersistentMolaRuntime& runtime)
   { return runtime.resident_points_; }
   static std::size_t cancelAndReap(PersistentMolaRuntime& runtime)
@@ -858,6 +868,26 @@ int main()
     }
     catch (...) { held_gate.set_value(); throw; }
     held_gate.set_value();
+
+    swarmdeck_mapping::PersistentMolaRuntime install_runtime;
+    swarmdeck_mapping::ApplyRequest install_request{
+        "install", "peer/install", swarmdeck_mapping::ApplyMode::Auto,
+        root / "carve0.json", swarmdeck_mapping::boundedFileSha256(root / "carve0.json"),
+        root / "chunks", {}, {}, root / "install-initial.sdpg"};
+    install_request.planner_only = true;
+    install_runtime.apply(install_request);
+    install_request.snapshot_path = root / "carve2.json";
+    install_request.snapshot_sha256 = swarmdeck_mapping::boundedFileSha256(install_request.snapshot_path);
+    install_request.planner_output_path = root / "install-pending.sdpg";
+    require(install_runtime.apply(install_request).planner_rebuild_pending, "install fixture has no task");
+    const auto retired_result = swarmdeck_mapping::PersistentMolaRuntimeTestAccess::rebuildResult(
+        install_runtime, "peer/install");
+    install_request.planner_output_path = root / "installed.sdpg";
+    require(!install_runtime.apply(install_request).planner_rebuild_pending, "ready rebuild was not installed");
+    require(retired_result.expired() &&
+                swarmdeck_mapping::PersistentMolaRuntimeTestAccess::installedAccountingExact(
+                    install_runtime, "peer/install"),
+            "installed rebuild retained an unaccounted result or reservation");
 
     (void)writeChunk(root / "chunks", 0.0F);
     swarmdeck_mapping::PersistentMolaRuntime fast_runtime;

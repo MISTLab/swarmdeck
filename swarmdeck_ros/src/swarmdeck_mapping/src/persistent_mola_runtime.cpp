@@ -488,7 +488,13 @@ try
               resident_points -= reservation;
               planner_rebuild->reserved_units = 0;
               planner_rebuild->cancelled->store(true);
+              planner_rebuilds_.erase(
+                  std::remove(planner_rebuilds_.begin(), planner_rebuilds_.end(), planner_rebuild),
+                  planner_rebuilds_.end());
             }
+            // Local references keep the ready future alive until after mutex_
+            // is released; the installed copy must not retain a second grid.
+            previous_rebuild.reset();
             planner_rebuild.reset();
           }
           for (const auto& frame : parsed.submaps)
