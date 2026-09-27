@@ -398,3 +398,71 @@ def test_calibration_undoes_the_dashboard_transform_of_the_fleet_pose():
     # already its navigation-frame pose.
     merged = {"robot_id": "robot_1", "pose": {"x": 1.0, "y": 2.0, "yaw": 0.3}}
     assert sim_trial.navigation_pose(merged)["x"] == 1.0
+
+
+def run_args(tmp_path, *extra):
+    return sim_trial.parser().parse_args(
+        ["run", "--run-dir", str(tmp_path / "run"), *extra]
+    )
+
+
+@pytest.mark.parametrize(
+    "flag, value",
+    [
+        ("--minutes", "0"),
+        ("--minutes", "-1"),
+        ("--minutes", "21"),
+        ("--minutes", "inf"),
+        ("--minutes", "nan"),
+        ("--snapshot-interval", "0"),
+        ("--snapshot-interval", "nan"),
+        ("--ready-timeout", "0"),
+        ("--ready-timeout", "inf"),
+        ("--archive-wait", "-1"),
+        ("--archive-wait", "nan"),
+        ("--snapshot-timeout", "0"),
+        ("--snapshot-timeout", "inf"),
+    ],
+)
+def test_trial_timings_are_finite_and_bounded(tmp_path, flag, value):
+    with pytest.raises(SystemExit):
+        sim_trial.validate_timings(run_args(tmp_path, flag, value))
+
+
+def test_trial_default_and_short_timings_are_accepted(tmp_path):
+    sim_trial.validate_timings(run_args(tmp_path))
+    sim_trial.validate_timings(run_args(tmp_path, "--minutes", "3"))
+    sim_trial.validate_timings(run_args(tmp_path, "--minutes", "20"))
+
+
+def test_a_blocked_snapshot_does_not_delay_the_stop(tmp_path):
+    import threading
+    import time
+
+    args = run_args(tmp_path, "--minutes", "2", "--snapshot-interval", "30")
+    trial = sim_trial.Trial(args)
+    trial.run.mkdir(parents=True)
+    t0 = time.monotonic()
+    # 100 simulated seconds per wall second: 2 minutes pass in 1.2 s.
+    trial.clock = lambda: {"sim_s": 1000.0 + (time.monotonic() - t0) * 100.0}
+    release = threading.Event()
+    snapshots, commands = [], []
+
+    def blocked_snapshot(name, keep_grids=False):
+        snapshots.append(name)
+        release.wait(30)
+
+    trial.snapshot = blocked_snapshot
+    trial.gui = lambda action, log: commands.append((action, time.monotonic()))
+    try:
+        end = trial.explore(1000.0)
+    finally:
+        release.set()
+    action, stopped_at = commands[-1]
+    assert action == "stop"
+    # The deadline falls 1.2 s after t0; the stop may not wait for the
+    # snapshot that is still blocked.
+    assert stopped_at - t0 < 1.2 + 5.0
+    assert snapshots[0] == "0030"
+    assert end["skipped_snapshots"]  # later samples found the worker busy
+    assert end["sim_s"] >= 1120.0

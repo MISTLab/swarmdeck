@@ -31,6 +31,7 @@ archive request touches one file per robot in the mapping container).
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import csv
 import datetime
 import json
@@ -55,6 +56,8 @@ MGG_ENV = ("SWARMDECK_MGG_TOUR", "SWARMDECK_MGG_FLEET")
 MAPPING_IMAGE = "swarmdeck-mapping:mola-native"
 RECORDER_CONTAINER_PATH = "/tmp/sim_trial_recorder.py"
 CLOCK_WEDGE_S = 300.0
+# The operator's bound for a full run, simulated minutes.
+MAX_MINUTES = 20.0
 
 # Runs in the server container, which has `websockets`: the dashboard's own
 # socket and message. argv: action (start|stop) and optional robot ids; no
@@ -359,6 +362,12 @@ class Trial:
         )
         self.run = Path(args.run_dir) if args.run_dir else None
         self.recorder_dir: Path | None = None
+        # Snapshots run here, one at a time, so a slow or hung copy never
+        # holds up the stop at the deadline.
+        self.snapshot_worker = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="sim-trial-snapshot"
+        )
+        self.pending_snapshot: concurrent.futures.Future | None = None
         self.recorder_container_dir = ""
         self.robots: list[str] = []
         self.mission = ""
@@ -539,9 +548,12 @@ class Trial:
         directory = self.run / "snapshots" / name
         directory.mkdir(parents=True, exist_ok=True)
         clock = self.clock()
+        helper = f"sim-trial-snapshot-{os.getpid()}-{name}"
         arguments = [
             "run",
             "--rm",
+            "--name",
+            helper,
             "--network",
             "none",
             "-u",
@@ -561,13 +573,73 @@ class Trial:
         ]
         if keep_grids:
             arguments.append("--keep-grids")
-        self.docker(*arguments, log="snapshots.log", check=False)
+        status = {"name": name}
+        try:
+            result = self.docker(
+                *arguments,
+                log="snapshots.log",
+                check=False,
+                timeout=self.args.snapshot_timeout,
+            )
+            status["returncode"] = result.returncode
+        except subprocess.TimeoutExpired:
+            # The CLI is gone, not its container: remove that too.
+            self.docker("rm", "-f", helper, log="snapshots.log", check=False)
+            status["error"] = f"timed out after {self.args.snapshot_timeout:.0f} s"
+        (directory / "status.json").write_text(json.dumps(status))
         (directory / "clock.json").write_text(json.dumps(clock))
         try:
             fleet = {"robots": self.fleet(), "wall_s": time.time()}
         except (OSError, ValueError) as exc:
             fleet = {"robots": [], "error": str(exc)}
         (directory / "fleet.json").write_text(json.dumps(fleet))
+
+    def explore(self, start_sim: float) -> dict:
+        """Explore until ``--minutes`` simulated minutes have passed, then
+        stop; returns and saves ``end.json``.
+
+        Periodic snapshots run on the snapshot worker. A sample that finds
+        the previous snapshot still running is skipped and listed, so the
+        stop is never later than one loop period after the deadline.
+        """
+        duration = self.args.minutes * 60.0
+        next_sample = self.args.snapshot_interval
+        skipped = []
+        last_sim, progressed = start_sim, time.monotonic()
+        while True:
+            now = self.clock()
+            elapsed = now["sim_s"] - start_sim
+            if now["sim_s"] > last_sim:
+                last_sim, progressed = now["sim_s"], time.monotonic()
+            if time.monotonic() - progressed > CLOCK_WEDGE_S:
+                raise TrialError("simulation clock stopped for 300 wall seconds")
+            if elapsed >= duration:
+                break
+            if elapsed >= next_sample:
+                name = f"{int(next_sample):04d}"
+                if self.pending_snapshot is None or self.pending_snapshot.done():
+                    self.pending_snapshot = self.snapshot_worker.submit(
+                        self.snapshot, name
+                    )
+                    print(f"{self.label}: {elapsed / 60:.1f} min")
+                else:
+                    skipped.append(name)
+                next_sample += self.args.snapshot_interval
+            time.sleep(0.5)
+        self.gui("stop", "commands.jsonl")
+        end = self.clock()
+        end["wall_s"] = time.time()
+        end["skipped_snapshots"] = skipped
+        (self.run / "end.json").write_text(json.dumps(end, indent=2))
+        return end
+
+    def wait_for_snapshot(self):
+        """Let a periodic snapshot still running finish, within its timeout."""
+        if self.pending_snapshot is not None:
+            try:
+                self.pending_snapshot.result(timeout=self.args.snapshot_timeout + 30)
+            except Exception as exc:  # recorded; the final snapshot follows
+                print(f"{self.label}: periodic snapshot failed: {exc}")
 
     def request_archive(self):
         """Ask the throttled archival loop for a current ``<peer>/mola`` now."""
@@ -673,27 +745,9 @@ class Trial:
             (self.run / "start.json").write_text(json.dumps(start, indent=2))
             self.gui("start", "commands.jsonl")
             print(f"{self.label}: exploring from sim {start['sim_s']:.0f} s")
+            self.explore(start["sim_s"])
+            self.wait_for_snapshot()
             duration = self.args.minutes * 60.0
-            next_sample = self.args.snapshot_interval
-            last_sim, progressed = start["sim_s"], time.monotonic()
-            while True:
-                now = self.clock()
-                elapsed = now["sim_s"] - start["sim_s"]
-                if now["sim_s"] > last_sim:
-                    last_sim, progressed = now["sim_s"], time.monotonic()
-                if time.monotonic() - progressed > CLOCK_WEDGE_S:
-                    raise TrialError("simulation clock stopped for 300 wall seconds")
-                if elapsed >= duration:
-                    break
-                if elapsed >= next_sample:
-                    self.snapshot(f"{int(next_sample):04d}")
-                    print(f"{self.label}: {elapsed / 60:.1f} min")
-                    next_sample += self.args.snapshot_interval
-                time.sleep(0.5)
-            self.gui("stop", "commands.jsonl")
-            end = self.clock()
-            end["wall_s"] = time.time()
-            (self.run / "end.json").write_text(json.dumps(end, indent=2))
             self.snapshot(f"{int(duration):04d}", keep_grids=True)
             self.request_archive()
         finally:
@@ -733,8 +787,14 @@ def parser() -> argparse.ArgumentParser:
         choices=("0", "1"),
         help="SWARMDECK_MGG_FLEET for the launch (default: environment, then 0)",
     )
-    run.add_argument("--minutes", type=float, default=20.0, help="simulated minutes")
+    run.add_argument(
+        "--minutes",
+        type=float,
+        default=MAX_MINUTES,
+        help=f"simulated minutes, at most {MAX_MINUTES:g}",
+    )
     run.add_argument("--snapshot-interval", type=float, default=60.0)
+    run.add_argument("--snapshot-timeout", type=float, default=120.0)
     run.add_argument("--ready-timeout", type=float, default=900.0)
     run.add_argument("--archive-wait", type=float, default=60.0)
     run.add_argument("--per-robot-explore", action="store_true")
@@ -748,11 +808,28 @@ def parser() -> argparse.ArgumentParser:
     return result
 
 
+def validate_timings(args) -> None:
+    """Every timing option finite and bounded; SystemExit otherwise."""
+    bounds = {
+        "minutes": (0.0, MAX_MINUTES, False),
+        "snapshot_interval": (0.0, 600.0, False),
+        "snapshot_timeout": (0.0, 600.0, False),
+        "ready_timeout": (0.0, 3600.0, False),
+        "archive_wait": (0.0, 600.0, True),
+    }
+    for name, (low, high, zero_allowed) in bounds.items():
+        value = getattr(args, name)
+        above = value >= low if zero_allowed else value > low
+        if not (math.isfinite(value) and above and value <= high):
+            flag = "--" + name.replace("_", "-")
+            lowest = f"at least {low:g}" if zero_allowed else f"above {low:g}"
+            raise SystemExit(f"{flag} must be {lowest} and at most {high:g}: {value}")
+
+
 def main(argv=None) -> int:
     args = parser().parse_args(argv)
     if args.command == "run":
-        if args.minutes <= 0 or args.snapshot_interval <= 0:
-            raise SystemExit("--minutes and --snapshot-interval must be positive")
+        validate_timings(args)
         Trial(args).execute()
         return 0
     results = [analyze(run) for run in args.runs]

@@ -53,7 +53,13 @@ built (`--build` lets `sim-up` build them).
    source, grids whose hashes match the index) and writes the floor-proxy
    points of each component. The fleet state (`/api/fleet`) and the simulation
    clock are saved beside it.
-6. **Stop.** After `--minutes` (20) simulated minutes it sends `stop_explore`.
+6. **Stop.** After `--minutes` simulated minutes it sends `stop_explore`. The
+   default and maximum is 20; the value must be finite and positive, and the
+   other timing options are bounded the same way. Periodic snapshots run on a
+   worker thread, and each helper container gets `--snapshot-timeout` (120 s)
+   before it is removed. So a slow snapshot never delays the stop: a sample
+   that finds the previous snapshot still running is skipped and listed in
+   `end.json` (`skipped_snapshots`).
    It takes the final snapshot, keeping its raw grids, and asks the throttled
    archival MOLA loop for a current `<peer>/mola` (`archive.request`, then
    `--archive-wait` 60 s).
