@@ -187,7 +187,17 @@ A drone advertises `flight`. Its `robot_state.pose` carries `z`, and
 `remaining_s` (flight time left at cruise), `needed_home_s`, `margin_s`,
 `margin_warning`, `recharge_remaining_s`, `auto_relaunch`, `operator_task`,
 `height_m` and `alerts` (`code`, `level`, `message`). `flight_command` takes
-`takeoff` and `land`; a refusal is reported through `alerts`. A navigation
+`takeoff`, `land`, `explore_region` and `resume_scouting`; a refusal is
+reported through `alerts`. `explore_region` carries `goal` (the clicked
+point, as a navigate goal): the drone leaves the fleet auction (its claims
+are released), flies to the point and MGG explores the box around it only
+(the drone config's `explore_half_extent_m`, `explore_below_m`,
+`explore_above_m`); `operator_task` reads `explore_region` meanwhile. When
+the box is explored the drone rejoins and scouts. `resume_scouting` ends the
+task early. A low-battery return ends the task and says so; a stop, a
+landing or a return ends it too, and so does anything else that stops the
+exploration (an operator goal, teleop), which leaves the drone hovering out
+of the auction until it explores again. A navigation
 goal while landed fails with "the drone is landed; take off first". `drive`
 takes an optional `vertical` (m/s, up positive; the server sends it to
 drones only, ground robots ignore it): while flying, the drone flies along

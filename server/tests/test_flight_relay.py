@@ -124,3 +124,13 @@ def test_a_ground_drive_ignores_a_malformed_vertical_field():
     # A drone still refuses a vertical speed it cannot read.
     msg = {"payload": {"linear": 0.3, "angular": 0.0, "vertical": "unused"}}
     assert gui_socket.drive_message(msg, flight=True) is None
+
+
+def test_resume_scouting_is_a_gui_flight_action():
+    assert (
+        gui_socket.flight_command_message({"action": "resume_scouting"})["action"]
+        == "resume_scouting"
+    )
+    # "Explore here" goes through the live goal endpoint (Task 20), which
+    # converts the clicked point into the robot's frame.
+    assert gui_socket.flight_command_message({"action": "explore_region"}) is None

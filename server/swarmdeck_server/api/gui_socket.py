@@ -14,7 +14,7 @@ from . import state
 
 router = APIRouter()
 
-FLIGHT_ACTIONS = ("takeoff", "land")
+FLIGHT_ACTIONS = ("takeoff", "land", "resume_scouting")
 
 
 def flight_command_message(msg: dict[str, Any]) -> dict[str, Any] | None:
