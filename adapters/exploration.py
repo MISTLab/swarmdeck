@@ -24,7 +24,9 @@ def is_physical_no_progress_failure(reason) -> bool:
     or the tilt guard's recoverable forms (``adapters.tilt_guard``): a robot starting
     to climb what it pushes against. The guard's terminal-limit form is
     deliberately not matched, so it stays terminal. Simulation controller
-    failures while tilted also replan rather than blindly reversing.
+    failures while tilted also replan rather than blindly reversing. Or the
+    drone's EGO-Planner finding no trajectory (``adapters.ego_route``), which
+    replans as MGG's route choice may be at fault.
     """
 
     return bool(
@@ -33,7 +35,8 @@ def is_physical_no_progress_failure(reason) -> bool:
             r"\bfailed to make progress\b|\bno progress along the route\b"
             r"|\btilt rising\b[^;]*\bwithout progress\b"
             r"|\btilt \d+° past the \d+° limit \([^;]*\); replanning\b"
-            r"|\btilted recovery; replanning\b",
+            r"|\btilted recovery; replanning\b"
+            r"|\btrajectory failed\b[^;]*; replanning\b",
             reason,
             re.IGNORECASE,
         )

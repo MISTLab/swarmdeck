@@ -1,0 +1,224 @@
+"""MGG's paths handed to EGO-Planner, and EGO's progress (drone scout §3.2).
+
+MGG plans a whole path; EGO flies to one goal at a time and smooths between
+them. The path's waypoints become a sequence of EGO goals, spaced so EGO can
+smooth between them and so each lies within reach of EGO's rolling map (8 m
+tall: a 10 m descent is split), ending exactly at the path's final pose. The
+next goal is handed over shortly before the current one is reached, so the
+drone does not stop at each.
+
+Vertical reach (Task 10 review): the rolling map is 8 m tall around the
+drone and outside it counts as occupied, so a goal beyond it makes EGO's
+planning fail rather than stop at the edge. Every goal EGO is handed lies
+within `EGO_GOAL_REACH_M` of the drone's height when it is sent:
+consecutive goals are at most `EGO_GOAL_STEP_M` apart vertically (the first
+one from the drone's position, when the route knows it), and a goal is
+handed over only once it is within reach of the drone's current height.
+
+EGO reports its state (`planning/fsm_state`). Planning that does not produce
+a trajectory within `plan_timeout_s` is a trajectory failure, worded so that
+exploration and objective planning replan as after a no-progress failure.
+A drone's first goal after launch waits in SEQUENTIAL_START for EGO's startup
+handshake (up to `fsm/sequential_start_timeout_s`, 10 s): EGO has not started
+it yet, so this is not planning; the goal is re-sent meanwhile.
+"""
+
+from __future__ import annotations
+
+import math
+
+EGO_EXECUTING = "EXEC_TRAJ"
+EGO_STARTING = "SEQUENTIAL_START"
+EGO_PLANNING_STATES = frozenset({"GEN_NEW_TRAJ", "REPLAN_TRAJ", "EMERGENCY_STOP"})
+# EGO's fsm/sequential_start_timeout_s (deploy/drone/drone.launch.py).
+EGO_STARTUP_TIMEOUT_S = 10.0
+# The rolling map spans 8 m vertically on 0.1 m voxels: a goal within 3.5 m
+# of the drone's height keeps 0.4-0.5 m of margin above and 0.5-0.6 m below.
+EGO_GOAL_REACH_M = 3.5
+# Consecutive goals at most this far apart vertically, so the next goal comes
+# within reach while the drone is still within hand-off distance.
+EGO_GOAL_STEP_M = 3.0
+TRAJECTORY_FAILED_REASON = (
+    "trajectory failed: EGO-Planner found no collision-free trajectory for "
+    "{seconds:.0f} s; replanning"
+)
+NOT_TAKEN_REASON = (
+    "trajectory failed: EGO-Planner did not take the goal within {seconds:.0f} s; "
+    "replanning"
+)
+CONTINUE = "continue"
+NEXT = "next"
+ARRIVED = "arrived"
+FAILED = "failed"
+
+
+def _lerp(a, b, t):
+    return tuple(a[i] + (b[i] - a[i]) * t for i in range(3))
+
+
+def ego_waypoints(plan, spacing_m: float = 4.0, max_vertical_m: float = 3.0):
+    """Goals along the plan: one whenever `spacing_m` of horizontal travel or
+    `max_vertical_m` of height change has accumulated, and the final pose."""
+    points = [(float(p.x), float(p.y), float(p.z)) for p in plan.poses]
+    if len(points) == 1:
+        return (points[0],)
+    out = []
+    progress = 0.0
+    for a, b in zip(points, points[1:]):
+        horizontal = math.hypot(b[0] - a[0], b[1] - a[1])
+        vertical = abs(b[2] - a[2])
+        cost = max(horizontal / spacing_m, vertical / max_vertical_m)
+        if cost <= 0.0:
+            continue
+        t = 0.0
+        while progress + cost * (1.0 - t) >= 1.0 - 1e-12:
+            t += (1.0 - progress) / cost
+            out.append(_lerp(a, b, min(1.0, t)))
+            progress = 0.0
+        progress += cost * (1.0 - t)
+    final = points[-1]
+    if out and math.dist(out[-1], final) < 1e-6:
+        out[-1] = final
+    else:
+        out.append(final)
+    # A goal just before the end is dropped, unless the end would then lie
+    # further than max_vertical_m below or above the goal before it.
+    before = out[-3] if len(out) >= 3 else points[0]
+    if (
+        len(out) >= 2
+        and math.dist(out[-2], out[-1]) < 1.0
+        and abs(final[2] - before[2]) <= max_vertical_m + 1e-9
+    ):
+        del out[-2]
+    return tuple(out)
+
+
+def within_height_band(waypoints, ground_at, band):
+    """Scouting waypoints kept within the preferred height band above the
+    ground under them (drone scout §2). `ground_at(x, y)` is the observed
+    ground there, or None: over unobserved ground MGG's height stands.
+    EgoRoute splits any vertical step this leaves too large."""
+    low, high = band
+    out = []
+    for x, y, z in waypoints:
+        ground = ground_at(x, y)
+        if ground is not None:
+            z = min(max(z, ground + low), ground + high)
+        out.append((x, y, z))
+    return tuple(out)
+
+
+def plan_length_m(plan) -> float:
+    points = [(p.x, p.y, p.z) for p in plan.poses]
+    return sum(math.dist(a, b) for a, b in zip(points, points[1:]))
+
+
+def _split_vertical_steps(waypoints, start):
+    """`waypoints` with goals inserted so that no two consecutive ones (nor
+    `start` and the first) are more than EGO_GOAL_STEP_M apart vertically."""
+    out = []
+    previous = start
+    for point in waypoints:
+        if previous is not None:
+            steps = math.ceil(abs(point[2] - previous[2]) / EGO_GOAL_STEP_M - 1e-9)
+            for k in range(1, steps):
+                out.append(_lerp(previous, point, k / steps))
+        out.append(point)
+        previous = point
+    return tuple(out)
+
+
+class EgoRoute:
+    """One MGG path being flown by EGO, goal by goal.
+
+    `start` is the drone's position when the route begins; with it, the leg
+    from there to the first goal is split like the others.
+    """
+
+    def __init__(
+        self,
+        waypoints,
+        frame_id: str,
+        started_at: float,
+        handoff_m: float = 1.5,
+        arrival_m: float = 0.5,
+        plan_timeout_s: float = 3.0,
+        *,
+        start=None,
+    ) -> None:
+        if not waypoints:
+            raise ValueError("an EGO route needs at least one waypoint")
+        self.waypoints = _split_vertical_steps(
+            tuple(tuple(float(v) for v in p) for p in waypoints),
+            None if start is None else tuple(float(v) for v in start),
+        )
+        self.frame_id = frame_id
+        self.handoff_m = handoff_m
+        self.arrival_m = arrival_m
+        self.plan_timeout_s = plan_timeout_s
+        self.index = 0
+        self._goal_sent_at = float(started_at)
+        self._planning_since: float | None = None
+        self._starting_since: float | None = None
+        self._resend_at: float | None = None
+        self._taken = False
+        self._reason: str | None = None
+
+    def target(self):
+        return self.waypoints[self.index]
+
+    def is_final(self) -> bool:
+        return self.index == len(self.waypoints) - 1
+
+    def failure_reason(self) -> str | None:
+        return self._reason
+
+    def observe(self, now: float, position, fsm_state: str | None) -> str:
+        """CONTINUE, NEXT (send `target()` to EGO: the next goal, or the same
+        one again during EGO's sequential start), ARRIVED or FAILED."""
+        if fsm_state == EGO_STARTING:
+            return self._observe_starting(now)
+        self._starting_since = None
+        if fsm_state == EGO_EXECUTING:
+            self._taken = True
+            self._planning_since = None
+        elif fsm_state in EGO_PLANNING_STATES:
+            self._taken = True
+            if self._planning_since is None:
+                self._planning_since = now
+            elif now - self._planning_since >= self.plan_timeout_s:
+                self._reason = TRAJECTORY_FAILED_REASON.format(
+                    seconds=now - self._planning_since
+                )
+                return FAILED
+        elif not self._taken and now - self._goal_sent_at > 2 * self.plan_timeout_s:
+            self._reason = NOT_TAKEN_REASON.format(seconds=now - self._goal_sent_at)
+            return FAILED
+        distance = math.dist(position, self.target())
+        if self.is_final():
+            return ARRIVED if distance <= self.arrival_m else CONTINUE
+        following = self.waypoints[self.index + 1]
+        if (
+            distance <= self.handoff_m
+            and abs(following[2] - position[2]) <= EGO_GOAL_REACH_M + 1e-9
+        ):
+            self.index += 1
+            self._goal_sent_at = now
+            self._planning_since = None
+            self._taken = False
+            return NEXT
+        return CONTINUE
+
+    def _observe_starting(self, now: float) -> str:
+        if self._starting_since is None:
+            self._starting_since = now
+            self._resend_at = now + self.plan_timeout_s
+        waited = now - self._starting_since
+        if waited > EGO_STARTUP_TIMEOUT_S + self.plan_timeout_s:
+            self._reason = NOT_TAKEN_REASON.format(seconds=waited)
+            return FAILED
+        if now >= self._resend_at:
+            self._resend_at = now + self.plan_timeout_s
+            self._goal_sent_at = now
+            return NEXT
+        return CONTINUE

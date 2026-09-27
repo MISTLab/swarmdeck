@@ -1425,3 +1425,10 @@ def test_path_validation_time_is_its_own_stage_not_planner_round_trip(monkeypatc
     assert "replan->path 0.200 s" in lines[0]
     assert "->validated 0.300 s" in lines[0]
     assert "->sent 0.300 s" in lines[0]
+
+
+def test_an_ego_trajectory_failure_is_replanned_like_no_progress():
+    from adapters.ego_route import TRAJECTORY_FAILED_REASON
+    from adapters.exploration import is_physical_no_progress_failure
+
+    assert is_physical_no_progress_failure(TRAJECTORY_FAILED_REASON.format(seconds=3))

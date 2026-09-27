@@ -1,0 +1,220 @@
+"""MGG's paths as EGO-Planner goals, and following EGO's progress."""
+
+import math
+
+import pytest
+
+from adapters.ego_route import (
+    ARRIVED,
+    CONTINUE,
+    FAILED,
+    NEXT,
+    EgoRoute,
+    ego_waypoints,
+    plan_length_m,
+)
+from adapters.exploration import PlannerPath, PlannerPose
+
+
+def path(*points):
+    return PlannerPath(
+        "robot_4/odom",
+        1,
+        tuple(PlannerPose(x, y, z, 0.0, 0.0, 0.0, 1.0) for x, y, z in points),
+    )
+
+
+def test_waypoints_are_spaced_and_end_at_the_path_end():
+    points = ego_waypoints(path((0, 0, 1), (10, 0, 1), (10, 10, 1)), spacing_m=4.0)
+    assert points[-1] == (10.0, 10.0, 1.0)
+    steps = [math.dist(a, b) for a, b in zip(((0.0, 0.0, 1.0),) + points, points)]
+    assert all(step <= 4.0 + 1e-9 for step in steps)
+    assert points[0] == pytest.approx((4.0, 0.0, 1.0))
+
+
+def test_deep_descent_is_split_within_the_rolling_window():
+    """EGO's window is 8 m high: a 10 m drop must arrive in reachable steps."""
+    points = ego_waypoints(path((0, 0, 1.2), (0.5, 0, -8.8)), max_vertical_m=3.0)
+    heights = [1.2] + [p[2] for p in points]
+    assert all(abs(b - a) <= 3.0 + 1e-9 for a, b in zip(heights, heights[1:]))
+    assert points[-1] == (0.5, 0.0, -8.8)
+
+
+def test_a_single_pose_path_is_its_own_waypoint():
+    assert ego_waypoints(path((2, 3, 1))) == ((2.0, 3.0, 1.0),)
+
+
+def test_a_waypoint_right_before_the_end_is_dropped():
+    points = ego_waypoints(path((0, 0, 1), (4.5, 0, 1)), spacing_m=4.0)
+    assert points == ((4.5, 0.0, 1.0),)
+
+
+def test_scouting_waypoints_keep_to_the_height_band_over_observed_ground():
+    from adapters.ego_route import within_height_band
+
+    def ground_at(x, y):
+        return 0.0 if x < 8.0 else None
+
+    points = ((0.0, 0.0, 0.2), (5.0, 0.0, 4.0), (9.0, 0.0, 6.0))
+    assert within_height_band(points, ground_at, (0.8, 2.5)) == (
+        (0.0, 0.0, 0.8),
+        (5.0, 0.0, 2.5),
+        (9.0, 0.0, 6.0),
+    )
+
+
+def test_plan_length_is_three_dimensional():
+    assert plan_length_m(path((0, 0, 0), (3, 4, 0), (3, 4, 12))) == pytest.approx(17.0)
+
+
+def route():
+    return EgoRoute(((4.0, 0.0, 1.0), (8.0, 0.0, 1.0)), "robot_4/odom", 0.0)
+
+
+def test_the_next_goal_is_handed_over_before_arrival():
+    r = route()
+    assert r.observe(1.0, (1.0, 0.0, 1.0), "EXEC_TRAJ") == CONTINUE
+    assert r.observe(2.0, (2.8, 0.0, 1.0), "EXEC_TRAJ") == NEXT
+    assert r.target() == (8.0, 0.0, 1.0) and r.is_final()
+
+
+def test_the_end_is_reached_within_the_arrival_tolerance():
+    r = route()
+    r.observe(1.0, (3.0, 0.0, 1.0), "EXEC_TRAJ")
+    assert r.observe(2.0, (7.3, 0.0, 1.0), "EXEC_TRAJ") == CONTINUE
+    assert r.observe(3.0, (7.7, 0.1, 1.0), "WAIT_TARGET") == ARRIVED
+
+
+def test_ego_stuck_planning_is_a_trajectory_failure():
+    r = route()
+    assert r.observe(1.0, (0.0, 0.0, 1.0), "GEN_NEW_TRAJ") == CONTINUE
+    assert r.observe(3.9, (0.0, 0.0, 1.0), "GEN_NEW_TRAJ") == CONTINUE
+    assert r.observe(4.1, (0.0, 0.0, 1.0), "REPLAN_TRAJ") == FAILED
+    assert r.failure_reason().startswith("trajectory failed")
+
+
+def test_a_goal_ego_never_takes_is_a_failure():
+    r = route()
+    assert r.observe(5.0, (0.0, 0.0, 1.0), "WAIT_TARGET") == CONTINUE
+    assert r.observe(6.1, (0.0, 0.0, 1.0), "WAIT_TARGET") == FAILED
+    assert "did not take" in r.failure_reason()
+
+
+def test_planning_between_executions_is_fine():
+    r = route()
+    r.observe(1.0, (0.0, 0.0, 1.0), "EXEC_TRAJ")
+    assert r.observe(2.0, (0.5, 0.0, 1.0), "REPLAN_TRAJ") == CONTINUE
+    assert r.observe(2.5, (0.9, 0.0, 1.0), "EXEC_TRAJ") == CONTINUE
+    assert r.observe(4.4, (1.2, 0.0, 1.0), "REPLAN_TRAJ") == CONTINUE
+
+
+# Route spacing against EGO's 8 m rolling window (Task 10 review): every goal
+# EGO is handed lies within 3.5 m of the drone's height when it is sent.
+
+
+def heights_within(heights, limit):
+    return all(abs(b - a) <= limit + 1e-9 for a, b in zip(heights, heights[1:]))
+
+
+@pytest.mark.parametrize("drop", [3.2, 3.5, 6.5, 7.1, 10.0])
+def test_no_vertical_step_exceeds_the_limit_near_the_end(drop):
+    """Dropping the waypoint just before the end must not merge two vertical
+    steps into one beyond the limit."""
+    points = ego_waypoints(path((0, 0, 1.0), (0.2, 0, 1.0 - drop)))
+    assert heights_within([1.0] + [p[2] for p in points], 3.0)
+    assert points[-1] == pytest.approx((0.2, 0.0, 1.0 - drop))
+
+
+def test_a_climb_along_a_multi_pose_path_stays_within_the_limit():
+    plan = path((0, 0, 1), (1, 0, 3), (1.5, 0, 6.5), (1.6, 0, 11.0), (6, 0, 11.0))
+    points = ego_waypoints(plan)
+    assert heights_within([1.0] + [p[2] for p in points], 3.0)
+    assert points[-1] == (6.0, 0.0, 11.0)
+
+
+def test_the_route_splits_the_first_leg_from_the_drone():
+    """MGG's path may start away from the drone: the leg from the drone's
+    odometry to the first goal is split too."""
+    r = EgoRoute(((0.0, 0.0, -6.0),), "robot_4/odom", 0.0, start=(0.0, 0.0, 1.0))
+    heights = [1.0] + [p[2] for p in r.waypoints]
+    assert heights_within(heights, 3.0)
+    assert r.waypoints[-1] == (0.0, 0.0, -6.0)
+    assert abs(r.target()[2] - 1.0) <= 3.5
+
+
+def test_the_route_splits_steps_the_height_band_widened():
+    """within_height_band can pull one goal down to the ground and leave the
+    next where MGG put it; the route splits the step it leaves."""
+    r = EgoRoute(((4.0, 0.0, 1.0), (8.0, 0.0, 9.0)), "robot_4/odom", 0.0)
+    heights = [p[2] for p in r.waypoints]
+    assert heights_within(heights, 3.0)
+    assert r.waypoints[0] == (4.0, 0.0, 1.0)
+    assert r.waypoints[-1] == (8.0, 0.0, 9.0)
+
+
+def test_the_next_goal_waits_until_it_is_within_reach_of_the_drone_height():
+    r = EgoRoute(((0.0, 0.0, -2.0), (0.0, 0.0, -5.0)), "robot_4/odom", 0.0)
+    # 1.0 m above the current goal: close enough for a hand-off, but the next
+    # goal would be 4 m below the drone.
+    assert r.observe(1.0, (0.0, 0.0, -1.0), "EXEC_TRAJ") == CONTINUE
+    assert r.index == 0
+    assert r.observe(2.0, (0.0, 0.0, -1.6), "EXEC_TRAJ") == NEXT
+    assert r.target() == (0.0, 0.0, -5.0)
+
+
+def test_every_goal_sent_down_a_shaft_is_within_reach():
+    """Fly a 10 m descent: each goal, when sent, is within 3.5 m of the
+    drone's height."""
+    plan = path((0, 0, 1.2), (0.5, 0, -8.8))
+    r = EgoRoute(ego_waypoints(plan), "robot_4/odom", 0.0, start=(0.0, 0.0, 1.2))
+    z = 1.2
+    sent = [(z, r.target()[2])]
+    now = 0.0
+    outcome = CONTINUE
+    while outcome != ARRIVED and now < 200.0:
+        now += 0.1
+        z = max(r.target()[2], z - 0.1)
+        x = 0.5 * (1.2 - z) / 10.0
+        outcome = r.observe(now, (x, 0.0, z), "EXEC_TRAJ")
+        if outcome == NEXT:
+            sent.append((z, r.target()[2]))
+    assert outcome == ARRIVED
+    assert len(sent) >= 4
+    assert all(abs(goal - drone) <= 3.5 for drone, goal in sent)
+
+
+# EGO's sequential start (Task 9): the first goal after launch waits in
+# SEQUENTIAL_START until the startup handshake, up to 10 s. It has not
+# started; the goal is re-sent meanwhile.
+
+
+def test_sequential_start_is_not_a_planning_failure():
+    r = route()
+    for now in (0.5, 2.0, 3.5, 5.0, 6.5, 8.0, 9.5):
+        assert r.observe(now, (0.0, 0.0, 1.0), "SEQUENTIAL_START") in (
+            CONTINUE,
+            NEXT,
+        )
+    assert r.observe(10.5, (0.0, 0.0, 1.0), "GEN_NEW_TRAJ") == CONTINUE
+    assert r.observe(11.5, (0.0, 0.0, 1.0), "EXEC_TRAJ") == CONTINUE
+
+
+def test_sequential_start_resends_the_same_goal():
+    r = route()
+    assert r.observe(1.0, (0.0, 0.0, 1.0), "SEQUENTIAL_START") == CONTINUE
+    assert r.observe(3.9, (0.0, 0.0, 1.0), "SEQUENTIAL_START") == CONTINUE
+    assert r.observe(4.1, (0.0, 0.0, 1.0), "SEQUENTIAL_START") == NEXT
+    assert r.index == 0 and r.target() == (4.0, 0.0, 1.0)
+    assert r.observe(5.0, (0.0, 0.0, 1.0), "SEQUENTIAL_START") == CONTINUE
+
+
+def test_a_sequential_start_that_never_ends_fails():
+    r = route()
+    outcome = CONTINUE
+    now = 0.0
+    while outcome != FAILED and now < 30.0:
+        now += 0.5
+        outcome = r.observe(now, (0.0, 0.0, 1.0), "SEQUENTIAL_START")
+    assert outcome == FAILED
+    assert 13.0 <= now <= 14.0
+    assert "did not take" in r.failure_reason()

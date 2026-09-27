@@ -571,3 +571,27 @@ def test_probe_rejects_unresolvable_requested_goal_without_mgg_call(monkeypatch)
     assert reason and probe is None
     client.call_async.assert_not_called()
     bridge.follow_path.assert_not_called()
+
+
+def test_the_route_home_is_probed_without_driving(monkeypatch):
+    seen = []
+
+    def respond(request):
+        seen.append(request)
+        return response_for(request, [pose(0, 0), pose(1.5, 0), pose(3.0, 0)])
+
+    bridge, planner, _client = rig(monkeypatch, respond)
+    planner.home = {"x": 3.0, "y": 0.0}
+    outcome, reason, plan = planner.probe_home_route()
+    assert outcome == "ready" and reason == ""
+    assert seen[0].objective == Request.RETURN_HOME
+    assert [(p.x, p.y) for p in plan.poses][-1] == (3.0, 0.0)
+    bridge.follow_path.assert_not_called()
+
+
+def test_no_home_means_no_probe(monkeypatch):
+    bridge, planner, client = rig(monkeypatch, response_for)
+    planner.home = None
+    outcome, _reason, plan = planner.probe_home_route()
+    assert outcome == "failed" and plan is None
+    client.call_async.assert_not_called()

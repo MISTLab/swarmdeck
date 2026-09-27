@@ -304,6 +304,22 @@ class MggObjectivePlanning:
         )
         return outcome, reason, probe
 
+    def probe_home_route(self):
+        """The route home as MGG would plan it now, without driving.
+
+        The drone's battery budget needs the length of the global-graph route
+        home every few seconds (drone scout §4.3). Returns (outcome, reason,
+        plan) like probe_route.
+        """
+        authority = deepcopy(self._authority() or {})
+        try:
+            goal = self._goal_in_frame(
+                self._authority_home(authority) or self.home, authority
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            return "failed", str(exc), None
+        return self._call_once("return_home", goal, None, authority=authority)
+
     def _call_once(self, objective, goal, generation, deadline=None, *, authority=None):
         if authority is None:
             authority = self._authority() or {}
