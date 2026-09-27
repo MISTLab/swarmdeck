@@ -26,7 +26,7 @@ is called merely by launching the dashboard or containers.
 
 MGG is built from the `ros2` branch of
 [MGGPlanner](https://github.com/MISTLab/MGGPlanner), currently pinned at commit
-`8492e08d8303b0467fb7fdad14a7860577a05221` (a frontier tour that orders the robot's
+`466b08b1eca9ffe584f7ec2029a58d5081d0e923` (a frontier tour that orders the robot's
 frontier clusters, on by default, and a fleet auction over them, off until SwarmDeck
 stops leasing MGG exploration targets: `SWARMDECK_MGG_TOUR` and `SWARMDECK_MGG_FLEET`
 in the `mgg` service; the run-8 fixes: an outward, de-duplicated local lattice, a
