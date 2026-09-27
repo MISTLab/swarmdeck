@@ -136,8 +136,11 @@ class NativePlannerAccumulator
    * the carve reuse tolerances from the pose it was ingested at. Poses of
    * keyframes it does not hold are ignored. A reused accumulator keeps the
    * original poses, so repeated small corrections cannot add up unnoticed.
+   * Beyond 20 m of robot_pose, compare origins at the same tolerances and
+   * bound rotation by 1 degree, instead of amplifying it over distant rays.
    */
-  [[nodiscard]] bool carvedNear(const std::vector<PoseUpdate>& poses) const;
+  [[nodiscard]] bool carvedNear(
+      const std::vector<PoseUpdate>& poses, const Matrix4* robot_pose = nullptr) const;
   [[nodiscard]] std::uint64_t newestStamp() const;
   [[nodiscard]] std::size_t residentUnits() const;
   [[nodiscard]] std::shared_ptr<const NativePlannerGrid> snapshot(

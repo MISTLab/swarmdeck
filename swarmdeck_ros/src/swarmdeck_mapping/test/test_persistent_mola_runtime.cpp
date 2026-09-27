@@ -14,6 +14,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -389,6 +390,8 @@ int main()
     for (auto& frame : compact_manifest["submaps"])
       frame["pose_revision"] = compact_manifest["graph_revision"];
     compact_manifest["submaps"][5]["T_component_submap"] = pose(1.0);
+    // Changed capture evidence forces a synchronous, transactional rebuild.
+    compact_manifest["submaps"][5]["observed_at_ns"] = 200;
     compact_manifest["submaps"][4]["T_component_submap"] = pose(0.3);
     const auto refused_sha = writePeerSnapshot(root / "refused.json", {compact_manifest}, 103);
     bool planner_refused = false;
@@ -683,8 +686,70 @@ int main()
         carve_steps(1, 0.15, 'e') == 0,
         "a correction within the carve reuse tolerance rebuilt the planner grid");
     require(
-        carve_steps(2, 0.3, '9') > 0,
-        "corrections adding up beyond the carve reuse tolerance kept the carve");
+        carve_steps(2, 0.3, '9') == 0,
+        "a background rebuild blocked the incremental product");
+
+    // The worker must poll pending rebuilds even while the source is parked.
+    // The next apply swaps the fully built accumulator, never partial rays.
+    bool swapped = false;
+    std::filesystem::path swapped_path;
+    for (std::uint64_t revision = 3; revision < 100 && !swapped; ++revision)
+    {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      carve_steps(revision, 0.3, 'a');
+      const auto path = root / ("carve" + std::to_string(revision) + ".sdmgrid");
+      const auto report = carve_runtime.apply(
+          {"poll" + std::to_string(revision), "peer/carve", swarmdeck_mapping::ApplyMode::Auto,
+           root / ("carve" + std::to_string(revision) + ".json"),
+           swarmdeck_mapping::boundedFileSha256(root / ("carve" + std::to_string(revision) + ".json")),
+           root / "chunks", {}, {}, root / ("poll" + std::to_string(revision) + ".sdpg")});
+      swapped = !report.planner_rebuild_pending;
+      swapped_path = root / ("poll" + std::to_string(revision) + ".sdpg");
+    }
+    require(swapped, "completed background rebuild was never installed");
+    std::ifstream swapped_grid(swapped_path, std::ios::binary);
+    // Find the first occupied voxel after SDMGRID1's bounded JSON header.
+    swapped_grid.seekg(8);
+    std::array<unsigned char, 4> header_bytes{};
+    swapped_grid.read(reinterpret_cast<char*>(header_bytes.data()), 4);
+    const std::uint32_t header_size = header_bytes[0] | (header_bytes[1] << 8) |
+        (header_bytes[2] << 16) | (header_bytes[3] << 24);
+    swapped_grid.seekg(12 + header_size);
+    std::array<unsigned char, 8> x_bytes{};
+    swapped_grid.read(reinterpret_cast<char*>(x_bytes.data()), 8);
+    require(x_bytes[0] == 6, "completed rebuild did not move the endpoint from voxel 5 to 6");
+
+
+    // New captures keep appearing both in the launch product and after a
+    // ready/running rebuild. They must be appended exactly once to either base.
+    auto live_manifest = manifestFrom(root / "carve2.json");
+    for (int count = 2; count <= 3; ++count)
+    {
+      live_manifest["graph_revision"]["revision"] = 200 + count;
+      auto frame = live_manifest["submaps"][0];
+      frame["submap_id"]["seq"] = count - 1;
+      frame["observed_at_ns"] = 100 + count;
+      frame["T_component_submap"] = pose(10 * count);
+      live_manifest["submaps"].push_back(frame);
+      json members = json::array();
+      for (int i = 0; i < count; ++i)
+      {
+        live_manifest["submaps"][i]["pose_revision"] = live_manifest["graph_revision"];
+        members.push_back(json::array({"robot/session/submap/" + std::to_string(i),
+                                      0, json::array({chunk1})}));
+      }
+      live_manifest["submaps"][0]["T_component_submap"] = pose(0.6);
+      live_manifest["geometry_revision"] = sha256(members.dump());
+      const auto name = "live" + std::to_string(count);
+      const auto hash = writePeerSnapshot(root / (name + ".json"), {live_manifest}, 200 + count);
+      const auto live = carve_runtime.apply(
+          {name, "peer/carve", swarmdeck_mapping::ApplyMode::Auto,
+           root / (name + ".json"), hash, root / "chunks", {}, {}, root / (name + ".sdpg")});
+      const auto meta = plannerMetadata(root / (name + ".sdpg"));
+      require(meta.at("source_point_count") == count && meta.at("source_stamp_ns") == 100 + count,
+              "background rebuild dropped or duplicated arriving captures");
+      if (count == 2) require(live.planner_rebuild_pending, "correction launched no background rebuild");
+    }
 
     bool selection_rejected = false;
     try

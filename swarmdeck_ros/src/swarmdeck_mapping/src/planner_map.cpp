@@ -454,7 +454,8 @@ void NativePlannerAccumulator::rays(const SubmapInput& frame, std::size_t work_b
   }
 }
 
-bool NativePlannerAccumulator::carvedNear(const std::vector<PoseUpdate>& poses) const
+bool NativePlannerAccumulator::carvedNear(
+    const std::vector<PoseUpdate>& poses, const Matrix4* robot_pose) const
 {
   const auto& state = *impl_;
   std::size_t held = 0;
@@ -464,6 +465,25 @@ bool NativePlannerAccumulator::carvedNear(const std::vector<PoseUpdate>& poses) 
     if (found == state.carved.end()) continue;
     ++held;
     const auto& carved = found->second;
+    const auto& next = update.T_component_submap;
+    // Both original and corrected origins must be outside the local radius.
+    // Nearby terrain keeps the stricter corner bound for steps and slopes.
+    if (robot_pose &&
+        std::hypot(carved.pose[3] - (*robot_pose)[3], carved.pose[7] - (*robot_pose)[7]) > 20.0 &&
+        std::hypot(next[3] - (*robot_pose)[3], next[7] - (*robot_pose)[7]) > 20.0)
+    {
+      double trace = 0;
+      for (std::size_t row = 0; row < 3; ++row)
+        for (std::size_t col = 0; col < 3; ++col)
+          trace += carved.pose[row * 4 + col] * next[row * 4 + col];
+      const double angle = std::acos(std::clamp((trace - 1.0) / 2.0, -1.0, 1.0));
+      if (std::hypot(next[3] - carved.pose[3], next[7] - carved.pose[7]) >
+              state.limits.carve_reuse_horizontal_m ||
+          std::abs(next[11] - carved.pose[11]) > state.limits.carve_reuse_vertical_m ||
+          angle > M_PI / 180.0)
+        return false;
+      continue;
+    }
     // A point's displacement is affine in its local position, so its largest
     // horizontal and vertical values over the bounds are at their corners.
     for (const float x : {carved.low.x, carved.high.x})

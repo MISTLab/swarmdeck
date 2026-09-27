@@ -774,6 +774,21 @@ int main()
       carve_copy.carvedNear({{"carved", pose(0.15)}}) &&
           !carve_copy.carvedNear({{"carved", pose(0.3)}}),
       "a copied accumulator lost the poses its keyframes were carved at");
+  // Far corrections use the origin, but never allow a rotation over 1 deg.
+  const auto local_robot = pose(21.0);
+  const auto boundary_robot = pose(20.0);
+  const auto far = [&carve, &local_robot](const Matrix4& moved) {
+    return carve.carvedNear({{"carved", moved}}, &local_robot);
+  };
+  require(far(turned(0.99, 0)) && far(turned(0, 0.99)),
+          "far sub-degree rotation unnecessarily rebuilt long rays");
+  require(!far(turned(1.01, 0)) && !far(turned(0, 1.01)),
+          "far correction lost its rotation bound");
+  require(far(pose(0.19)) && far(pose(0, 0, 0.049)) &&
+              !far(pose(0.201)) && !far(pose(0, 0, 0.051)),
+          "far correction lost the option-B origin bounds");
+  require(!carve.carvedNear({{"carved", turned(0, 0.99)}}, &boundary_robot),
+          "a keyframe within 20m bypassed its corner bounds");
   std::filesystem::remove_all(root);
   return 0;
 }

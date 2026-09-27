@@ -175,19 +175,18 @@ def _canonical_mission_id(value: str) -> str:
 
 def _bounded_file_bytes(path: Path, maximum: int, label: str) -> bytes:
     try:
-        expected_size = path.stat().st_size
-        if expected_size > maximum:
-            raise WorkerError(f"{label} exceeds {maximum} byte limit")
         with path.open("rb") as stream:
             raw = stream.read(maximum + 1)
             if len(raw) > maximum:
                 raise WorkerError(f"{label} exceeds {maximum} byte limit")
             if stream.read(1):
                 raise WorkerError(f"{label} exceeds {maximum} byte limit")
+            # Atomic replacement changes the pathname, not this open inode.
+            # Comparing a newer snapshot's size used to reject coherent reads.
+            if os.fstat(stream.fileno()).st_size != len(raw):
+                raise WorkerError(f"{label} changed while reading")
     except FileNotFoundError as exc:
         raise WorkerError(f"{label} disappeared while reading") from exc
-    if len(raw) != expected_size or path.stat().st_size != len(raw):
-        raise WorkerError(f"{label} changed while reading")
     return raw
 
 
@@ -314,6 +313,7 @@ class ProcessResult:
     # the published source.json. run_once records it so an unchanged snapshot
     # is not rebuilt, even when snapshot.json moved on during the build.
     source_sha256: str
+    planner_rebuild_pending: bool = False
 
 
 class MolaWorker:
@@ -326,7 +326,7 @@ class MolaWorker:
             "/mapping_ws/install/swarmdeck_mapping/bin/swarmdeck-mola-import"
         ),
         timeout_s: float = 120.0,
-        poll_s: float = 1.0,
+        poll_s: float = 0.2,
         retry_s: float = 5.0,
         max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
         max_points_per_map: int = DEFAULT_MAX_POINTS_PER_MAP,
@@ -576,6 +576,7 @@ class MolaWorker:
         request = {
             "mode": mode,
             "map_id": map_id,
+            "local_robot_id": peer_root.name,
             "snapshot_path": str(input_path),
             "snapshot_sha256": input_sha,
             "chunks_dir": str(chunks),
@@ -733,6 +734,7 @@ class MolaWorker:
                 prior = published.get(component_id)
                 if (
                     prior is not None
+                    and not prior.get("planner_rebuild_pending", False)
                     and prior.get("manifest_sha256") == manifest_sha
                     and self._artifact_matches(mola_root, prior)
                     and (
@@ -810,6 +812,10 @@ class MolaWorker:
                         "geometry_revision": manifest["geometry_revision"],
                         "manifest_sha256": manifest_sha,
                         "geometry_fingerprint": geometry_fingerprint,
+                        "planner_rebuild_pending": response.get(
+                            "planner_rebuild_pending"
+                        )
+                        is True,
                         "metric_resolution_m": response.get(
                             "metric_resolution_m", 0.05
                         ),
@@ -893,7 +899,13 @@ class MolaWorker:
                 for manifest in manifests
             }
             self._release_inactive_maps(peer_root, active_map_ids)
-            return ProcessResult(True, snapshot_id, len(manifests), source_sha)
+            return ProcessResult(
+                True,
+                snapshot_id,
+                len(manifests),
+                source_sha,
+                any(a.get("planner_rebuild_pending", False) for a in artifacts),
+            )
         except FileNotFoundError as exc:
             self._invalidate_runtime(peer_root)
             raise WorkerError("snapshot or native artifact disappeared") from exc
@@ -1037,11 +1049,18 @@ class MolaWorker:
                 # Record the bytes the product was built from, which process_peer
                 # read itself. If snapshot.json moved on meanwhile, the next poll
                 # sees a digest that differs from this one and builds it.
-                self._completed[peer] = outcome.source_sha256
+                if outcome.planner_rebuild_pending:
+                    self._completed.pop(peer, None)
+                else:
+                    self._completed[peer] = outcome.source_sha256
                 self._retry_after.pop(peer, None)
                 self._write_worker_status(peer, outcome.source_sha256, "")
                 self._log_outcome(peer, None)
-                if identity is not None and outcome.source_sha256 == source_sha:
+                if (
+                    identity is not None
+                    and outcome.source_sha256 == source_sha
+                    and not outcome.planner_rebuild_pending
+                ):
                     # This poll's `stat` and content agreed with what was
                     # just published: the next poll may trust that identity
                     # alone. A snapshot that moved on between this read and
@@ -1117,7 +1136,7 @@ def main() -> None:
         ),
     )
     parser.add_argument("--timeout", type=float, default=120.0)
-    parser.add_argument("--poll", type=float, default=1.0)
+    parser.add_argument("--poll", type=float, default=0.2)
     parser.add_argument("--retry", type=float, default=5.0)
     parser.add_argument("--keep-generations", type=int, default=2)
     parser.add_argument(

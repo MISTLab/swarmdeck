@@ -390,3 +390,31 @@ MGG_IMAGE=swarmdeck-mgg:mola-graph-review \
 The script prints image identities and checks initial, reused and corrected
 publications. It uses temporary synthetic maps and containers with networking
 disabled. It does not restart a deployment or establish motion acceptance.
+
+### Run-8 asynchronous planner corrections
+
+A pose correction outside the carve-reuse bounds starts one bounded background
+accumulator per component. The live accumulator continues appending new captures
+and publishes complete immutable SDMGRID1 products. A completed rebuild is swapped
+on the next apply, then captures arriving since its source are appended exactly
+once. Membership changes, retractions and out-of-order captures still require a
+synchronous rebuild. The worker polls `planner_rebuild_pending` even when a robot
+parks, so a completed correction cannot remain unpublished forever. Failed builds
+keep the last complete product; background memory is reserved in the resident
+budget before starting the task.
+
+Near the latest **local robot** keyframe (20 m), reuse still bounds every capture
+corner by 0.2 m horizontally and 0.05 m vertically. Beyond 20 m (both old and new
+origins), reuse bounds the origin by those same distances plus a 1-degree rotation
+limit. The original carve poses remain the reference, so small corrections cannot
+accumulate unnoticed. Nearby geometry governs local terrain safety; sub-degree
+changes to far rays chiefly perturb distant frontier gain. While an asynchronous
+correction runs, older evidence may exceed those bounds temporarily; fresh local
+captures continue to arrive rather than waiting behind a full carve.
+
+Worker polling defaults to 0.2 s rather than 1 s. Snapshot reads validate the open
+inode, not a newer file installed at its pathname during the read. Metric exports
+retain MRPT's gzip container with compression level 0: run-8 R3 spent roughly
+1.5 s compressing every metric generation. The product byte limit still applies;
+level 0 trades more storage/bandwidth for reduced publication latency. Metric
+compaction and construction remain coupled to full products at this stage.

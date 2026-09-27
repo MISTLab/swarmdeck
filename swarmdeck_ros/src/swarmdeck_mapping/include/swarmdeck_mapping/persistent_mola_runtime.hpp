@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -83,6 +84,8 @@ struct ApplyRequest
   std::filesystem::path planner_output_path;
   // Restore the last published metric resolution after a runtime restart.
   double metric_resolution_m{kMinMetricResolution};
+  // Only this robot's latest keyframe may define the local carve-reuse radius.
+  std::string local_robot_id;
 };
 
 struct ApplyReport
@@ -98,6 +101,7 @@ struct ApplyReport
   std::string output_sha256;
   std::size_t planner_output_size_bytes{};
   std::string planner_output_sha256;
+  bool planner_rebuild_pending{};
 };
 
 /**
@@ -126,12 +130,19 @@ class PersistentMolaRuntime
   [[nodiscard]] PlannerGridLimits plannerGridLimits() const noexcept;
 
  private:
+  struct PlannerRebuild
+  {
+    std::vector<ParsedSubmap> source;
+    std::shared_future<std::shared_ptr<NativePlannerAccumulator>> result;
+    std::size_t reserved_units{};
+  };
   struct Context
   {
     std::shared_ptr<MolaSubmapBridge> provider;
     std::shared_ptr<NativePlannerAccumulator> planner;
     std::size_t point_count{};
     std::size_t resident_units{};
+    std::shared_ptr<PlannerRebuild> rebuild;
   };
   RuntimeLimits limits_;
   // Applies hold this through publication to preserve update order. Release

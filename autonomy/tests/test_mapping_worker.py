@@ -237,6 +237,8 @@ def fake_runtime(tmp_path: Path, first_failure: str | None = None) -> Path:
                         response["planner_output_size_bytes"] = len(planner) + 1
                     if {first_failure!r} == "marker_hashes":
                         response["planner_output_sha256"] = "d" * 64
+                if {first_failure!r} == "pending_rebuild":
+                    response["planner_rebuild_pending"] = request_number == 1
                 with (root / "applies.log").open("a") as stream:
                     stream.write(json.dumps({{
                         "pid": os.getpid(),
@@ -1700,3 +1702,43 @@ def test_corrupt_index_metric_resolution_is_dropped_before_rebuild(
     ]
     applies = [request for request in requests if request["op"] == "apply"]
     assert applies[-1]["metric_resolution_m"] == 0.05
+
+
+def test_background_rebuild_is_polled_even_without_new_keyframes(tmp_path):
+    peer = tmp_path / MISSION / "robot_0"
+    write_snapshot(peer, "a" * 64, [manifest("component:a", 0)])
+    worker = MolaWorker(
+        tmp_path,
+        mission_id=MISSION,
+        importer=fake_runtime(tmp_path, "pending_rebuild"),
+        planner_maps=True,
+    )
+    try:
+        worker.run_once()
+        assert len(runtime_requests(tmp_path)) == 1
+        assert (peer / "mola/index.json").is_file()  # incremental already visible
+        worker.run_once()
+        assert len(runtime_requests(tmp_path)) == 2
+        worker.run_once()
+        assert len(runtime_requests(tmp_path)) == 2  # completed, parked source cached
+        assert runtime_requests(tmp_path)[0]["local_robot_id"] == "robot_0"
+    finally:
+        worker.close()
+
+
+def test_atomic_snapshot_replacement_during_read_keeps_open_generation(tmp_path):
+    old = tmp_path / "snapshot.json"
+    new = tmp_path / "next.json"
+    old.write_bytes(b"old generation")
+    new.write_bytes(b"new generation with a different size")
+
+    class ReplacingPath:
+        def stat(self):
+            return old.stat()
+
+        def open(self, mode):
+            stream = old.open(mode)
+            new.replace(old)
+            return stream
+
+    assert bounded_file_bytes(ReplacingPath(), 100, "snapshot") == b"old generation"

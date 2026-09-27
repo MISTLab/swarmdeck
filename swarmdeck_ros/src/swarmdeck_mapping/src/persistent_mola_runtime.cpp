@@ -85,6 +85,56 @@ bool appendOnly(
   return appendedTo(next, prior, true);
 }
 
+// Background rebuilds retain only source descriptors, not another metric map.
+bool appendedTo(const ParsedComponentSnapshot& next, const std::vector<ParsedSubmap>& prior)
+{
+  std::unordered_map<std::string, const ParsedSubmap*> by_id;
+  for (const auto& frame : next.submaps) by_id.emplace(frame.external_id, &frame);
+  for (const auto& old : prior)
+  {
+    const auto found = by_id.find(old.external_id);
+    if (found == by_id.end()) return false;
+    const auto& frame = *found->second;
+    if (frame.geometry_revision != old.geometry_revision ||
+        frame.observed_at_ns != old.observed_at_ns ||
+        frame.ray_evidence_qualified != old.ray_evidence_qualified ||
+        frame.chunks.size() != old.chunks.size() ||
+        frame.sensor_origins_local.size() != old.sensor_origins_local.size()) return false;
+    for (std::size_t i = 0; i < frame.chunks.size(); ++i)
+      if (frame.chunks[i].fingerprint() != old.chunks[i].fingerprint()) return false;
+    for (std::size_t i = 0; i < frame.sensor_origins_local.size(); ++i)
+    {
+      const auto& a = frame.sensor_origins_local[i];
+      const auto& b = old.sensor_origins_local[i];
+      if (a.x != b.x || a.y != b.y || a.z != b.z) return false;
+    }
+  }
+  return true;
+}
+
+void appendPlannerFrames(
+    NativePlannerAccumulator& accumulator, const std::vector<const ParsedSubmap*>& frames,
+    const std::filesystem::path& chunks, const RuntimeLimits& limits,
+    const PlannerGridLimits& grid_limits, const std::size_t resident_budget)
+{
+  const auto check = [&]() {
+    if (accumulator.residentUnits() > resident_budget)
+      throw std::length_error("planner rebuild exceeds reserved resident budget");
+  };
+  // Endpoints precede rays: later endpoint observations fence clearing.
+  for (const auto* frame : frames)
+  {
+    accumulator.endpoints(loadRawSubmap(*frame, chunks, limits.max_points_per_map));
+    check();
+  }
+  const auto ray_budget = plannerKeyframeRayBudget(grid_limits, frames.size());
+  for (const auto* frame : frames)
+  {
+    accumulator.rays(loadRawSubmap(*frame, chunks, limits.max_points_per_map), ray_budget);
+    check();
+  }
+}
+
 void validateToken(
     const std::string& value, const char* field, const std::size_t maximum,
     const std::regex& pattern)
@@ -176,7 +226,9 @@ void serializeArtifact(
   try
   {
     {
-      mrpt::io::CFileGZOutputStream stream(temporary.string());
+      // MRPT's gzip container stays readable by existing consumers. Level 0
+      // avoids spending ~1.5 s compressing every archival map on run-8 R3.
+      mrpt::io::CFileGZOutputStream stream(temporary.string(), mrpt::io::OpenMode::TRUNCATE, 0);
       if (!stream.is_open())
         throw RuntimeError(RuntimeErrorCode::Io, "cannot open temporary metric map");
       auto archive = mrpt::serialization::archiveFrom(stream);
@@ -264,6 +316,7 @@ try
   std::shared_ptr<MolaSubmapBridge> provider;
   std::shared_ptr<NativePlannerAccumulator> previous_planner;
   std::shared_ptr<NativePlannerAccumulator> planner_state;
+  std::shared_ptr<PlannerRebuild> previous_rebuild, planner_rebuild;
   std::optional<NativeGeometrySnapshot> prior;
   std::size_t old_points = 0;
   std::size_t old_units = 0;
@@ -280,6 +333,7 @@ try
     {
       provider = found->second.provider;
       previous_planner = found->second.planner;
+      previous_rebuild = found->second.rebuild;
       old_units = found->second.resident_units;
       old_points = found->second.point_count;
       prior = provider->currentSnapshot();
@@ -353,43 +407,72 @@ try
         std::shared_ptr<const NativePlannerGrid> planner;
         try
         {
-          // Keep the previous carve when only keyframes were appended and
-          // no earlier keyframe moved beyond the carve reuse tolerances;
-          // otherwise rebuild every keyframe.
-          bool reuse = prior && previous_planner &&
-                       appendedTo(parsed, *prior, false) &&
-                       previous_planner->carvedNear(poseUpdates(parsed));
+          // A changed membership/older capture cannot be appended safely: only
+          // pose corrections run in the background. Retractions stay synchronous.
+          bool reuse = prior && previous_planner && appendedTo(parsed, *prior, false);
+          auto base = previous_planner;
           std::unordered_set<std::string> previous_ids;
           if (reuse)
-            for (const auto& frame : prior->keyframes)
-              previous_ids.insert(frame.external_id);
+            for (const auto& frame : prior->keyframes) previous_ids.insert(frame.external_id);
+          planner_rebuild = reuse ? previous_rebuild : nullptr;
+          if (planner_rebuild && !appendedTo(parsed, planner_rebuild->source))
+            planner_rebuild.reset();
+          if (planner_rebuild && planner_rebuild->result.wait_for(std::chrono::seconds(0)) ==
+                                     std::future_status::ready)
+          {
+            base = planner_rebuild->result.get();  // failure preserves the old publication
+            previous_ids.clear();
+            for (const auto& frame : planner_rebuild->source) previous_ids.insert(frame.external_id);
+            planner_rebuild.reset();
+          }
           for (const auto& frame : parsed.submaps)
-            if (!previous_ids.count(frame.external_id) && reuse &&
-                frame.observed_at_ns < previous_planner->newestStamp())
-              reuse = false;
+            if (reuse && !previous_ids.count(frame.external_id) &&
+                frame.observed_at_ns < base->newestStamp()) reuse = false;
+          if (!reuse) planner_rebuild.reset();
+          const ParsedSubmap* latest_local = nullptr;
+          if (!request.local_robot_id.empty())
+            for (const auto& frame : parsed.submaps)
+              if (frame.external_id.rfind(request.local_robot_id + "/", 0) == 0 &&
+                  (!latest_local || frame.observed_at_ns > latest_local->observed_at_ns))
+                latest_local = &frame;
+          const bool needs_rebuild = reuse && !base->carvedNear(
+              poseUpdates(parsed), latest_local ? &latest_local->T_component_submap : nullptr);
           planner_state = reuse
-              ? std::make_shared<NativePlannerAccumulator>(*previous_planner)
+              ? std::make_shared<NativePlannerAccumulator>(*base)
               : std::make_shared<NativePlannerAccumulator>(plannerGridLimits());
           std::vector<const ParsedSubmap*> pending;
           for (const auto& frame : parsed.submaps)
-            if (!reuse || !previous_ids.count(frame.external_id))
-              pending.push_back(&frame);
-          // Endpoints precede rays so later endpoint observations fence clearing.
-          for (const auto* frame : pending)
-            planner_state->endpoints(loadRawSubmap(
-                *frame, request.chunks_dir, limits_.max_points_per_map));
-          // A rebuild carves every keyframe here; each keeps a full
-          // keyframe's ray budget so explored space stays carved.
-          const auto ray_budget =
-              plannerKeyframeRayBudget(plannerGridLimits(), pending.size());
-          for (const auto* frame : pending)
-            planner_state->rays(loadRawSubmap(
-                *frame, request.chunks_dir, limits_.max_points_per_map), ray_budget);
+            if (!reuse || !previous_ids.count(frame.external_id)) pending.push_back(&frame);
+          const auto available = limits_.max_resident_points -
+              std::min(limits_.max_resident_points, resident_points);
+          appendPlannerFrames(*planner_state, pending, request.chunks_dir, limits_,
+                              plannerGridLimits(), available);
           const auto candidate_units = candidate.geometry_map->point_count() +
                                        planner_state->residentUnits();
-          if (candidate_units > limits_.max_resident_points -
-                                    std::min(limits_.max_resident_points, resident_points))
+          if (candidate_units > available)
             throw std::runtime_error("candidate evidence exceeds resident budget");
+          if (needs_rebuild && !planner_rebuild)
+          {
+            // Reserve the extra accumulator before starting it. Each context
+            // owns at most one rebuild; no task references mutable runtime state.
+            const auto budget = std::min(limits_.max_points_per_map, available - candidate_units);
+            if (budget == 0) throw std::length_error("no resident budget for planner rebuild");
+            planner_rebuild = std::make_shared<PlannerRebuild>();
+            planner_rebuild->source = parsed.submaps;
+            planner_rebuild->reserved_units = budget;
+            const auto source = planner_rebuild->source;
+            const auto chunks = request.chunks_dir;
+            const auto limits = limits_;
+            const auto grid_limits = plannerGridLimits();
+            planner_rebuild->result = std::async(std::launch::async,
+                [source, chunks, limits, grid_limits, budget]() {
+                  auto rebuilt = std::make_shared<NativePlannerAccumulator>(grid_limits);
+                  std::vector<const ParsedSubmap*> frames;
+                  for (const auto& frame : source) frames.push_back(&frame);
+                  appendPlannerFrames(*rebuilt, frames, chunks, limits, grid_limits, budget);
+                  return rebuilt;
+                }).share();
+          }
           planner = planner_state->snapshot(candidate.graph_version, candidate.identity);
         }
         catch (const std::length_error& error)
@@ -483,14 +566,16 @@ try
   {
     std::lock_guard<std::mutex> registry_lock(mutex_);
     const auto units = candidate_points +
-                       (planner_state ? planner_state->residentUnits() : 0);
+                       (planner_state ? planner_state->residentUnits() : 0) +
+                       (planner_rebuild ? planner_rebuild->reserved_units : 0);
     if (!resident)
-      contexts_.emplace(request.map_id, Context{provider, planner_state, candidate_points, units});
+      contexts_.emplace(request.map_id, Context{provider, planner_state, candidate_points, units, planner_rebuild});
     else
     {
       auto& context = contexts_.at(request.map_id);
       context.point_count = candidate_points;
       context.planner = planner_state;
+      context.rebuild = planner_rebuild;
       context.resident_units = units;
     }
     resident_points_ = resident_points_ - old_units + units;
@@ -512,7 +597,8 @@ try
       artifact.size,
       artifact.sha256,
       planner_artifact.size_bytes,
-      planner_artifact.sha256};
+      planner_artifact.sha256,
+      static_cast<bool>(planner_rebuild)};
 }
 catch (const RuntimeError&)
 {
