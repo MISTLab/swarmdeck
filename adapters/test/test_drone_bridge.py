@@ -95,6 +95,7 @@ def make_bridge(drone_module, sim_module, state=FLYING):
     bridge._region_active = False
     bridge._mgg_requests = ()
     bridge._region = None
+    bridge._awaited_since = None
     bridge._start_retry = None
     # Every bridge that leaves the fleet or ticks the flight reaches MGG's
     # services and the reach topic.
@@ -2933,4 +2934,94 @@ def test_a_planner_completion_racing_a_command_worker_is_counted_as_explored(
     # Explored: back in the fleet and scouting (not hovering out of it).
     assert region_task(bridge) is None
     assert bridge.in_fleet and bridge.mgg.leave.state is False
+    assert explorer.active
+
+
+def test_an_old_completion_awaited_across_the_region_start_is_not_its_completion(
+    drone_module, sim_module, monkeypatch
+):
+    """Review r3 finding 1, the reviewer's sequence: scouting completes under
+    the old bounds; its empty path arrives while the region task is
+    starting, its status later. Exploration must not be started while that
+    status is awaited: a start would let MGG plan under the region (its
+    new path delayed), and the old `complete`, stamped at the same instant
+    as the start, would then pass as the region's."""
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = with_mgg(make_bridge(drone_module, sim_module), auto=False)
+    explorer, status, empty_path = real_exploration(bridge)
+    bridge.exploration = explorer
+    explorer.start()  # scouting, at 1 s
+    bridge.mgg.sim.plan()  # planned under the old configuration
+    bridge.flight_command("explore_region", goal=HERE)  # starting
+    bridge.node.get_clock().now().nanoseconds = 2_000_000_000
+    empty_path(stamp_s=2)  # the old completion's path
+    assert explorer.end_state().awaiting_terminal
+    for view in (bridge.mgg.leave, bridge.mgg.region, bridge.mgg.target):
+        view.deliver()
+    clock[0] += 0.2
+    bridge._flight_tick()  # MGG holds the region: running
+    assert bridge._region.phase == drone_module.RUNNING
+    if explorer.start_client.call_async.call_count > 1:
+        bridge.mgg.sim.plan()  # a start let MGG plan under the region
+    status("complete", stamp_s=2)  # the old completion's status, late
+
+    def ticks(count):
+        for _ in range(count):
+            clock[0] += 0.2
+            bridge._flight_tick()
+            while bridge.mgg.sim.pending:  # MGG applies what it is asked
+                bridge.mgg.sim.deliver()
+
+    ticks(5)
+    assert region_task(bridge) == "explore_region"
+    assert bridge._region.phase == drone_module.RUNNING
+    assert not explorer.active  # judged first: stale, waiting to be sure
+    ticks(10)  # past COMPLETION_CATCH_UP_S: exploring again
+    assert region_task(bridge) == "explore_region" and explorer.active
+    bridge._call_leave_fleet.assert_called_once_with(True)
+
+
+def test_a_terminal_status_that_never_comes_is_dropped_before_starting(
+    drone_module, sim_module, monkeypatch
+):
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = with_mgg(make_bridge(drone_module, sim_module))
+    explorer, _status, empty_path = real_exploration(bridge)
+    bridge.exploration = explorer
+    explorer.start()
+    empty_path(stamp_s=2)  # MGG's status never follows
+    bridge.flight_command("explore_region", goal=HERE)
+    started = []
+    while not explorer.active and clock[0] < 1020.0:
+        clock[0] += 0.2
+        bridge._flight_tick()
+        started.append(clock[0])
+    assert explorer.active and region_task(bridge) == "explore_region"
+    assert clock[0] - 1000.0 == pytest.approx(
+        drone_module.TERMINAL_STATUS_WAIT_S, abs=0.5
+    )
+
+
+def test_a_resumed_scouting_start_also_waits_for_an_awaited_terminal(
+    drone_module, sim_module, monkeypatch
+):
+    """Every start goes through the retry pump, which holds it while a
+    terminal status is awaited, then starts once it has come."""
+    from adapters.flight_supervisor import StartExploration
+
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = with_mgg(make_bridge(drone_module, sim_module))
+    explorer, status, empty_path = real_exploration(bridge)
+    bridge.exploration = explorer
+    explorer.start()
+    empty_path(stamp_s=2)
+    bridge._apply([StartExploration()])
+    for _ in range(5):
+        clock[0] += 0.2
+        bridge._flight_tick()
+    assert not explorer.active and explorer.end_state().awaiting_terminal
+    status("complete", stamp_s=2)
+    for _ in range(3):
+        clock[0] += 0.2
+        bridge._flight_tick()
     assert explorer.active

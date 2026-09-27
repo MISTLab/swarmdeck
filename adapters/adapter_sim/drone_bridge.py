@@ -151,6 +151,9 @@ EXPLORATION_START_WAIT_S = 5.0
 # A completion waits this long for MGG's state to show the plan behind it
 # used the region (the two come on different topics); then it is stale.
 COMPLETION_CATCH_UP_S = 2.0
+# After MGG's empty path, its terminal status is awaited this long before
+# exploration may start again without it.
+TERMINAL_STATUS_WAIT_S = COMPLETION_CATCH_UP_S
 REGION_CLEAR_WAIT_S = 10.0
 # A refused exploration start is tried again after a backoff doubling from
 # the first value up to the second.
@@ -395,6 +398,8 @@ class DroneBridge(RobotBridge):
         self._reach_sent: tuple[float, float] | None = None
         self._region_active = False
         self._region: RegionTask | None = None
+        # When a terminal status after an empty path began to be awaited.
+        self._awaited_since: float | None = None
         # A wanted exploration start not yet taken: (next try, backoff).
         self._start_retry: tuple[float, float] | None = None
         self._mgg_requests = self._create_mgg_requests(node, ns)
@@ -972,9 +977,9 @@ class DroneBridge(RobotBridge):
         self._follow_restart(task)
         # One read of how exploration's sessions ended: its callbacks run on
         # the ROS thread, and change these together (end_state).
-        ends = self._exploration_ends()
-        if ends.awaiting_terminal:
+        if self._awaited_terminal_outstanding(now):
             return []
+        ends = self._exploration_ends()
         if task.completion_wait is not None:
             if self._planned_under_region(task):
                 task.completion_wait = None
@@ -990,7 +995,11 @@ class DroneBridge(RobotBridge):
             self._restart_region_exploration(task, now)
             return []
         if ends.ended != task.ends_seen:
+            # Classified before any start: each outcome restarts exploration
+            # itself if it should.
             task.ends_seen = ends.ended
+            self._start_retry = None
+            task.deadline = None
             status, reason, by_planner = ends.end
             if by_planner and status in REGION_EXPLORED:
                 if self._planned_under_region(task):
@@ -1090,6 +1099,39 @@ class DroneBridge(RobotBridge):
         for request in self._mgg_requests:
             request.tick(now)
 
+    def _awaited_terminal_outstanding(self, now: float) -> bool:
+        """MGG's empty path stopped exploration and its terminal status is
+        still awaited: nothing may start exploration before it is classified
+        (a start would let MGG plan again, and the late status pass for the
+        new plan's). Awaited TERMINAL_STATUS_WAIT_S at most, then dropped."""
+        exploration = getattr(self, "exploration", None)
+        if exploration is None or exploration.end_state().awaiting_terminal is not True:
+            self._awaited_since = None
+            return False
+        if self._awaited_since is None:
+            self._awaited_since = now
+        if now - self._awaited_since < TERMINAL_STATUS_WAIT_S:
+            return True
+        self._awaited_since = None
+        if exploration.drop_awaited_terminal():
+            self.node.get_logger().warn(
+                f"[{self.id}] MGG's terminal status did not follow its empty "
+                f"path within {TERMINAL_STATUS_WAIT_S:.0f} s; going on without it"
+            )
+        return False
+
+    def _start_held(self, now: float) -> bool:
+        """A start waits while a terminal status is awaited, or while the
+        region task has an end it has not classified yet."""
+        if self._awaited_terminal_outstanding(now):
+            return True
+        task = self._region
+        return (
+            task is not None
+            and task.phase == RUNNING
+            and self._exploration_ends().ended != task.ends_seen
+        )
+
     def _request_start(self, now: float) -> None:
         """Start exploration now, or keep trying: it refuses while its
         previous MGG request is unanswered, or while MGG is away."""
@@ -1109,7 +1151,7 @@ class DroneBridge(RobotBridge):
             self._start_retry = None
             return
         due, delay = retry
-        if now < due:
+        if now < due or self._start_held(now):
             return
         exploration.start()
         if exploration.active is True:
