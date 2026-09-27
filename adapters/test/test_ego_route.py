@@ -218,3 +218,71 @@ def test_a_sequential_start_that_never_ends_fails():
     assert outcome == FAILED
     assert 13.0 <= now <= 14.0
     assert "did not take" in r.failure_reason()
+
+
+# Physical progress (Task 13 review I1): whatever EGO's state, a goal the drone
+# does not get at least 0.5 m closer to within the stall window fails, worded
+# so that exploration and objective planning replan.
+
+
+def test_a_drone_executing_without_moving_fails():
+    from adapters.exploration import is_physical_no_progress_failure
+
+    r = EgoRoute(((0.0, 0.0, 4.0),), "odom", 0.0, start=(0.0, 0.0, 1.0))
+    assert r.observe(1.0, (0.0, 0.0, 1.0), "EXEC_TRAJ") == CONTINUE
+    assert r.observe(20.9, (0.0, 0.0, 1.0), "EXEC_TRAJ") == CONTINUE
+    assert r.observe(21.1, (0.0, 0.0, 1.0), "EXEC_TRAJ") == FAILED
+    assert "no progress" in r.failure_reason()
+    assert is_physical_no_progress_failure(r.failure_reason())
+
+
+def test_a_drone_oscillating_without_getting_closer_fails():
+    r = EgoRoute(((10.0, 0.0, 1.0),), "odom", 0.0, stall_s=20.0)
+    outcome = CONTINUE
+    now = 0.0
+    while outcome == CONTINUE and now < 60.0:
+        now += 0.5
+        x = 0.4 * math.sin(now)  # back and forth, never 0.5 m closer
+        outcome = r.observe(now, (x, 0.0, 1.0), "EXEC_TRAJ")
+    assert outcome == FAILED and 20.0 < now <= 21.0
+    assert "no progress" in r.failure_reason()
+
+
+def test_an_accepted_goal_left_in_wait_target_fails():
+    r = route()
+    assert r.observe(1.0, (0.0, 0.0, 1.0), "EXEC_TRAJ") == CONTINUE
+    assert r.observe(2.0, (0.6, 0.0, 1.0), "EXEC_TRAJ") == CONTINUE
+    assert r.observe(10.0, (0.6, 0.0, 1.0), "WAIT_TARGET") == CONTINUE
+    assert r.observe(22.1, (0.6, 0.0, 1.0), "WAIT_TARGET") == FAILED
+    assert "no progress" in r.failure_reason()
+
+
+def test_slow_real_progress_up_a_shaft_never_stalls():
+    """0.05 m/s climbing, 0.5 m every 10 s: well within the stall window."""
+    plan = path((0, 0, 1.0), (0, 0, 13.0))
+    r = EgoRoute(ego_waypoints(plan), "odom", 0.0, start=(0.0, 0.0, 1.0))
+    z, now, outcome = 1.0, 0.0, CONTINUE
+    while outcome != ARRIVED and now < 400.0:
+        now += 1.0
+        z = min(13.0, z + 0.05)
+        outcome = r.observe(now, (0.0, 0.0, z), "EXEC_TRAJ")
+        assert outcome != FAILED, r.failure_reason()
+    assert outcome == ARRIVED
+
+
+def test_a_handoff_restarts_the_stall_window():
+    r = route()
+    assert r.observe(1.0, (1.0, 0.0, 1.0), "EXEC_TRAJ") == CONTINUE
+    assert r.observe(19.0, (2.8, 0.0, 1.0), "EXEC_TRAJ") == NEXT
+    # 5.2 m from the new goal: its window starts at the hand-off.
+    assert r.observe(38.9, (2.8, 0.0, 1.0), "EXEC_TRAJ") == CONTINUE
+    assert r.observe(39.1, (2.8, 0.0, 1.0), "EXEC_TRAJ") == FAILED
+
+
+def test_the_startup_handshake_does_not_count_as_a_stall():
+    r = route()
+    for now in range(1, 13):
+        assert r.observe(float(now), (0.0, 0.0, 1.0), "SEQUENTIAL_START") != FAILED
+    assert r.observe(13.0, (0.0, 0.0, 1.0), "EXEC_TRAJ") == CONTINUE
+    assert r.observe(32.9, (0.0, 0.0, 1.0), "EXEC_TRAJ") == CONTINUE
+    assert r.observe(33.1, (0.0, 0.0, 1.0), "EXEC_TRAJ") == FAILED

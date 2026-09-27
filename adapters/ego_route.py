@@ -18,6 +18,11 @@ handed over only once it is within reach of the drone's current height.
 EGO reports its state (`planning/fsm_state`). Planning that does not produce
 a trajectory within `plan_timeout_s` is a trajectory failure, worded so that
 exploration and objective planning replan as after a no-progress failure.
+Physical progress is supervised in 3D whatever EGO's state: a goal the drone
+has not come `progress_m` closer to within `stall_s` fails with the ground
+robots' no-progress wording (EGO may be executing a trajectory that goes
+nowhere, or sit in WAIT_TARGET after taking the goal). The window restarts
+on progress and on each hand-off.
 A drone's first goal after launch waits in SEQUENTIAL_START for EGO's startup
 handshake (up to `fsm/sequential_start_timeout_s`, 10 s): EGO has not started
 it yet, so this is not planning; the goal is re-sent meanwhile.
@@ -45,6 +50,10 @@ TRAJECTORY_FAILED_REASON = (
 NOT_TAKEN_REASON = (
     "trajectory failed: EGO-Planner did not take the goal within {seconds:.0f} s; "
     "replanning"
+)
+NO_PROGRESS_REASON = (
+    "no progress along the route: the drone came no closer than {best:.1f} m "
+    "to its EGO goal for {seconds:.0f} s; replanning"
 )
 CONTINUE = "continue"
 NEXT = "next"
@@ -145,6 +154,8 @@ class EgoRoute:
         plan_timeout_s: float = 3.0,
         *,
         start=None,
+        stall_s: float = 20.0,
+        progress_m: float = 0.5,
     ) -> None:
         if not waypoints:
             raise ValueError("an EGO route needs at least one waypoint")
@@ -156,7 +167,13 @@ class EgoRoute:
         self.handoff_m = handoff_m
         self.arrival_m = arrival_m
         self.plan_timeout_s = plan_timeout_s
+        self.stall_s = stall_s
+        self.progress_m = progress_m
         self.index = 0
+        # The distance to the goal at the last progress, and when; None until
+        # the first observation outside EGO's startup handshake.
+        self._best: float | None = None
+        self._best_at = 0.0
         self._goal_sent_at = float(started_at)
         self._planning_since: float | None = None
         self._starting_since: float | None = None
@@ -195,8 +212,10 @@ class EgoRoute:
             self._reason = NOT_TAKEN_REASON.format(seconds=now - self._goal_sent_at)
             return FAILED
         distance = math.dist(position, self.target())
+        if self._best is None or distance <= self._best - self.progress_m:
+            self._best, self._best_at = distance, now
         if self.is_final():
-            return ARRIVED if distance <= self.arrival_m else CONTINUE
+            return ARRIVED if distance <= self.arrival_m else self._stalled(now)
         following = self.waypoints[self.index + 1]
         if (
             distance <= self.handoff_m
@@ -206,10 +225,21 @@ class EgoRoute:
             self._goal_sent_at = now
             self._planning_since = None
             self._taken = False
+            self._best = math.dist(position, self.target())
+            self._best_at = now
             return NEXT
+        return self._stalled(now)
+
+    def _stalled(self, now: float) -> str:
+        if now - self._best_at > self.stall_s:
+            self._reason = NO_PROGRESS_REASON.format(
+                best=self._best, seconds=now - self._best_at
+            )
+            return FAILED
         return CONTINUE
 
     def _observe_starting(self, now: float) -> str:
+        self._best = None  # the handshake is not a stall
         if self._starting_since is None:
             self._starting_since = now
             self._resend_at = now + self.plan_timeout_s
