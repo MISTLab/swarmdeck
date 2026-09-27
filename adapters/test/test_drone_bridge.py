@@ -145,7 +145,9 @@ def test_scouting_flies_within_the_height_band(drone_module, sim_module):
         ),
     )
     bridge.follow_path(high)
-    bridge._send_ego_goal.assert_called_once_with((5.0, 2.0, 2.5))
+    # The band is the drone's height above the ground, as its telemetry's
+    # height_m: base_link 0.125 m above its underside (fix round 3).
+    bridge._send_ego_goal.assert_called_once_with((5.0, 2.0, 2.625))
 
 
 def test_goal_while_landed_is_refused_with_take_off_first(drone_module, sim_module):
@@ -1215,3 +1217,50 @@ def test_the_home_goal_is_the_pad_at_take_off_height(drone_module, sim_module):
     # Before the first odometry the pad is unknown: lift the goal itself.
     bridge._pad = None
     assert bridge.flight_home_goal(home)["z"] == pytest.approx(0.06 + 0.125 + 1.2)
+
+
+def scouting_route(*points):
+    return PlannerPath(
+        "robot_4/odom",
+        1,
+        tuple(PlannerPose(x, y, z, 0.0, 0.0, 0.0, 1.0) for x, y, z in points),
+    )
+
+
+def test_scouting_goals_keep_the_band_over_unobserved_ground(drone_module, sim_module):
+    """Scouting goals over ground the drone has not seen kept MGG's height;
+    they now keep the band above the ground it took off from."""
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.supervisor._ground_z = 0.0  # took off from the floor at z 0
+    low = scouting_route((1.0, 2.0, 1.3), (5.0, 2.0, 0.3), (9.0, 2.0, 0.3))
+    bridge.follow_path(low)
+    config = bridge.flight_config
+    lowest = config.base_height_m + config.height_band_m[0]
+    assert [p[2] for p in bridge._goal_handle.waypoints] == [
+        pytest.approx(lowest),
+        pytest.approx(lowest),
+    ]
+
+
+def test_scouting_goals_follow_observed_ground_before_the_take_off_ground(
+    drone_module, sim_module
+):
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.supervisor._ground_z = 0.0
+    xs, ys = np.meshgrid(np.arange(3.0, 7.0, 0.1), np.arange(0.0, 4.0, 0.1))
+    step = np.column_stack([xs.ravel(), ys.ravel(), np.full(xs.size, 1.0)])
+    bridge.ground.add_points(step, (5.0, 2.0, 5.0))  # a 1 m platform
+    bridge.follow_path(scouting_route((1.0, 2.0, 1.3), (5.0, 2.0, 1.3)))
+    config = bridge.flight_config
+    assert bridge._goal_handle.waypoints[-1][2] == pytest.approx(
+        1.0 + config.base_height_m + config.height_band_m[0]
+    )
+
+
+def test_operator_goals_are_not_held_to_the_band(drone_module, sim_module):
+    """A navigate goal down a shaft flies where it was asked (§3.5)."""
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.supervisor._ground_z = 0.0
+    bridge._objectives[0] = "navigate"
+    bridge.follow_path(scouting_route((1.0, 2.0, 1.3), (1.5, 2.0, -2.0)), 0)
+    assert bridge._goal_handle.waypoints[-1][2] == pytest.approx(-2.0)

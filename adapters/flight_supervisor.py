@@ -144,6 +144,11 @@ class FlightSupervisor:
     def state(self) -> str:
         return self._machine.state
 
+    @property
+    def takeoff_ground_z(self) -> float | None:
+        """The ground the drone last took off from (or landed on), or None."""
+        return self._ground_z
+
     def alerts(self) -> list[FlightAlert]:
         return list(self._alerts.values())
 

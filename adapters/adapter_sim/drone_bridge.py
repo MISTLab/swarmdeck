@@ -564,7 +564,7 @@ class DroneBridge(RobotBridge):
             # Scouting keeps to the preferred height band; operator goals
             # and the way home fly where they were asked to.
             waypoints = within_height_band(
-                waypoints, self.ground.top, self.flight_config.height_band_m
+                waypoints, self._ground_under, self._base_height_band()
             )
         with self._goal_lock:
             if (
@@ -623,6 +623,22 @@ class DroneBridge(RobotBridge):
         if exploration is not None:
             exploration.controller_accepted(generation)
         return generation
+
+    def _ground_under(self, x: float, y: float) -> float | None:
+        """The observed ground at (x, y); over ground not yet seen, the
+        ground the drone took off from, so no scouting goal keeps MGG's
+        height there."""
+        top = self.ground.top(x, y)
+        return top if top is not None else self.supervisor.takeoff_ground_z
+
+    def _base_height_band(self) -> tuple[float, float]:
+        """The height band for base_link: the band is the drone's height
+        above the ground, as its telemetry's height_m, and base_link is
+        base_height_m above its underside. (Step 9: goals at the band's
+        floor put the drone 0.68 m up, not 0.8 m.)"""
+        low, high = self.flight_config.height_band_m
+        base = self.flight_config.base_height_m
+        return (low + base, high + base)
 
     def _route_start(self, frame_id):
         """The drone's position in the route's frame (its odometry frame),
