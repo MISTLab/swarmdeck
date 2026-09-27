@@ -31,11 +31,26 @@ where it is. Progress is supervised in 3D by EgoRoute (0.5 m in 20 s); the
 ground robots' XY route watchdog is not used, as it cannot see a climb.
 
 The fleet (the frontier auction): a drone leaves it whenever the supervisor
-says so (a landing, a return), releasing its claims at once. It rejoins at
-the end of a take-off, and otherwise only when it explores again while
-flying: an operator Explore, or the supervisor's automatic resume. An
-operator stop, a refused landing or a stalled one leaves it hovering out of
-the auction until then.
+says so (a landing, a return, "Explore here"), releasing its claims at once,
+SwarmDeck's and MGG's (`leave_fleet`). It starts on the pad, out of it. It
+rejoins at the end of a take-off, at the end of "Explore here", and otherwise
+only when it explores again while flying: an operator Explore, or the
+supervisor's automatic resume. An operator stop, a refused landing or a
+stalled one leaves it hovering out of the auction until then.
+
+MGG is told three states, each driven to the latest wanted value one call
+at a time (adapters.latest_request): whether the drone is in the fleet, the
+"Explore here" region and its target. It is also told the flight state
+(`mgg/flight_state`, latched first thing, so that a planner starting while
+the drone is on its pad lifts its home to take-off height) and, while
+flying, the battery reach (`mgg/flight_reach_m`), which caps its tour and
+bids.
+
+"Explore here" (design section 3.5): the drone leaves the fleet and MGG
+explores only the box around the clicked point, toward it. Explored, the
+drone rejoins and scouts again; `resume_scouting` ends it early. A stop, a
+landing or a return ends it; so does anything else that stops the
+exploration (an operator goal, MGG refusing), without scouting.
 
 The supervisor's climb rate is the world vertical speed of the odometry,
 low-pass filtered (CLIMB_FILTER_TAU_S); odometry older than
@@ -51,12 +66,17 @@ import time
 import numpy as np
 
 from geometry_msgs.msg import PoseStamped
-from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
+from rclpy.qos import (
+    DurabilityPolicy,
+    QoSProfile,
+    ReliabilityPolicy,
+    qos_profile_sensor_data,
+)
 from sensor_msgs.msg import PointCloud2
-from std_msgs.msg import Bool, Empty, String
+from std_msgs.msg import Bool, Empty, Float64, String
 
 from adapter_sim import RobotBridge
-from adapters.drone_battery import DroneBattery
+from adapters.drone_battery import DroneBattery, flight_reach_m
 from adapters.drone_config import (
     DroneConfig,
     MIN_SCOUT_BAND_WIDTH_M,
@@ -67,6 +87,7 @@ from adapters.drone_retreat import BreadcrumbRetreat
 from adapters.ego_route import ARRIVED, EGO_STARTING, FAILED, NEXT, EgoRoute
 from adapters.ego_route import ego_waypoints, plan_cruise_equivalent_m
 from adapters.flight_state import AIRBORNE, FLYING, LANDED, RETURNING
+from adapters.latest_request import LatestRequest
 from adapters.flight_supervisor import (
     Arm,
     CancelRoute,
@@ -113,6 +134,27 @@ LEVEL_SURFACE_M = 0.1
 # minor principal axis at least this (a wall's slice is a line).
 LEVEL_MIN_SPREAD_M = 0.3
 CLIMB_FILTER_TAU_S = 0.5
+# The reach sent to MGG: rounded down to whole REACH_STEP_M (each change makes
+# MGG solve its tour again), and sent again every REACH_REFRESH_S.
+REACH_STEP_M = 5.0
+REACH_REFRESH_S = 2.0
+EXPLORE_REGION = "explore_region"
+# Exploration states that end "Explore here" with the region explored.
+REGION_EXPLORED = ("complete", "locally_exhausted")
+
+
+def region_box(center, half_extent_m, below_m, above_m):
+    """The "Explore here" box around the clicked point: +/- half_extent_m
+    horizontally, below_m down and above_m up (the drone config's defaults,
+    validated there). None for a non-finite point."""
+    if not all(math.isfinite(v) for v in center):
+        return None
+    x, y, z = center
+    half = half_extent_m
+    return (
+        (x - half, y - half, round(z - below_m, 6)),
+        (x + half, y + half, round(z + above_m, 6)),
+    )
 
 
 class ClimbRateFilter:
@@ -205,6 +247,23 @@ class DroneBridge(RobotBridge):
     def __init__(
         self, node, robot_id, http_url, platform=None, *, fleet_cfg=None, **kwargs
     ):
+        ns = f"/{robot_id}"
+        # First of all, before anything that could let MGG start planning:
+        # the drone starts on its pad, landed (the supervisor's first state).
+        # A planner whose first odometry arrives after this lifts its home to
+        # take-off height (Task 17). One whose odometry wins seeds home at
+        # the pad, unlifted.
+        self.pub_flight_state = node.create_publisher(
+            String,
+            f"{ns}/mgg/flight_state",
+            QoSProfile(
+                depth=1,
+                durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                reliability=ReliabilityPolicy.RELIABLE,
+            ),
+        )
+        self.pub_flight_state.publish(String(data=LANDED))
+        self._flight_state_sent = LANDED
         super().__init__(node, robot_id, http_url, platform, **kwargs)
         spec = robot_spec(self.platform)
         self.flight_config = DroneConfig.from_session(
@@ -252,7 +311,6 @@ class DroneBridge(RobotBridge):
         self.teleop = TeleopSetpoint()
         self._teleop_command = None
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
-        ns = f"/{robot_id}"
         self.pub_ego_goal = node.create_publisher(PoseStamped, f"{ns}/ego/goal", 10)
         self.pub_ego_cancel = node.create_publisher(Empty, f"{ns}/ego/cancel", 10)
         self.pub_source = node.create_publisher(
@@ -262,6 +320,12 @@ class DroneBridge(RobotBridge):
             PoseStamped, f"{ns}/flight/adapter_setpoint", 10
         )
         self.pub_arm = node.create_publisher(Bool, f"{ns}/flight/arm", 10)
+        self.pub_reach = node.create_publisher(Float64, f"{ns}/mgg/flight_reach_m", 10)
+        self._reach_sent: tuple[float, float] | None = None
+        self._region_active = False
+        self._mgg_requests = self._create_mgg_requests(node, ns)
+        # On the pad: out of MGG's auction too, until a take-off rejoins it.
+        self._call_leave_fleet(True)
         node.create_subscription(
             String, f"{ns}/ego/planning/fsm_state", self._on_ego_state, latched
         )
@@ -278,6 +342,98 @@ class DroneBridge(RobotBridge):
         )
         self._flight_timer = node.create_timer(0.2, self._flight_tick)
         self._ego_timer = node.create_timer(0.1, self._ego_tick)
+
+    def _create_mgg_requests(self, node, ns):
+        from mgg_msgs.srv import (
+            PlannerSetExplorationRegion,
+            PlannerSetExplorationTarget,
+        )
+        from std_srvs.srv import SetBool
+
+        def leave(value):
+            request = SetBool.Request()
+            request.data = bool(value)
+            return request
+
+        def region(value):
+            active, low, high = value
+            request = PlannerSetExplorationRegion.Request()
+            request.active = bool(active)
+            if active:
+                request.min.x, request.min.y, request.min.z = low
+                request.max.x, request.max.y, request.max.z = high
+            return request
+
+        def target(center):
+            request = PlannerSetExplorationTarget.Request()
+            request.active = center is not None
+            if center is not None:
+                request.target.x, request.target.y, request.target.z = center
+            return request
+
+        def warn(text):
+            node.get_logger().warn(f"[{self.id}] MGG {text}")
+
+        def requested(name, srv_type, build):
+            client = node.create_client(srv_type, f"{ns}/mgg/{name}")
+            return LatestRequest(name, client, build, warn)
+
+        self._leave_request = requested("leave_fleet", SetBool, leave)
+        self._region_request = requested(
+            "set_exploration_region", PlannerSetExplorationRegion, region
+        )
+        self._target_request = requested(
+            "set_exploration_target", PlannerSetExplorationTarget, target
+        )
+        return (self._leave_request, self._region_request, self._target_request)
+
+    # ----------------------------------------------------------- MGG output
+
+    def _call_leave_fleet(self, leave: bool) -> None:
+        self._leave_request.set(bool(leave), time.monotonic())
+
+    def _call_region(self, active: bool, low, high) -> None:
+        value = (True, tuple(low), tuple(high)) if active else (False, None, None)
+        self._region_request.set(value, time.monotonic())
+
+    def _call_target(self, center) -> None:
+        value = None if center is None else tuple(float(v) for v in center)
+        self._target_request.set(value, time.monotonic())
+
+    def _publish_reach(self, reach_m: float) -> None:
+        self.pub_reach.publish(Float64(data=float(reach_m)))
+
+    def _publish_flight_state(self) -> None:
+        state = self.supervisor.state
+        if state != self._flight_state_sent:
+            self.pub_flight_state.publish(String(data=state))
+            self._flight_state_sent = state
+
+    def _clear_region(self) -> None:
+        self._region_active = False
+        self._call_region(False, None, None)
+        self._call_target(None)
+
+    def _update_reach(self, now: float, inputs: FlightInputs) -> None:
+        """While flying (in the fleet or exploring), MGG's reach; otherwise
+        none is sent: MGG takes none as unlimited, and a drone on the ground
+        or on its way home is out of the auction."""
+        if self.supervisor.state != FLYING:
+            self._reach_sent = None
+            return
+        telemetry = self.supervisor.telemetry(now, inputs.pose[2])
+        config = self.flight_config
+        reach = flight_reach_m(
+            config.battery,
+            telemetry["remaining_s"],
+            config.cruise_mps,
+            config.landing_s(telemetry["height_m"] or 0.0),
+        )
+        reach = math.floor(reach / REACH_STEP_M) * REACH_STEP_M
+        sent = self._reach_sent
+        if sent is None or sent[1] != reach or now - sent[0] >= REACH_REFRESH_S:
+            self._publish_reach(reach)
+            self._reach_sent = (now, reach)
 
     # ------------------------------------------------------------ ROS input
 
@@ -428,27 +584,36 @@ class DroneBridge(RobotBridge):
                 self.leave_fleet()
             elif isinstance(action, RejoinFleet):
                 self.rejoin_fleet()
+        # A stop, a landing or a return ended "Explore here": MGG's bounds go.
+        if self._region_active and self.supervisor.operator_task != EXPLORE_REGION:
+            self._clear_region()
+        self._publish_flight_state()
 
     def leave_fleet(self) -> None:
-        """Give up this drone's frontier reservations at once (§4.4)."""
+        """Give up this drone's frontier claims at once (§4.4): SwarmDeck's
+        reservations and MGG's auction."""
         self.in_fleet = False
         exploration = getattr(self, "exploration", None)
         coordinator = getattr(exploration, "coordinator", None)
         if coordinator is not None:
             coordinator.release(exploration.generation)
+        self._call_leave_fleet(True)
 
     def rejoin_fleet(self) -> None:
         self.in_fleet = True
         self.node.get_logger().info(f"[{self.id}] flying again; rejoining the fleet")
+        self._call_leave_fleet(False)
 
     def _rejoin_if_exploring(self) -> None:
         """Out of the fleet and hovering (after a stop, or a refused or
         stalled landing): exploring again, by the operator's Explore or the
-        supervisor's resume, rejoins it. Never while returning or landing."""
+        supervisor's resume, rejoins it. Never while returning or landing,
+        nor during "Explore here", which explores out of the fleet."""
         exploration = getattr(self, "exploration", None)
         if (
             not self.in_fleet
             and self.supervisor.state == FLYING
+            and self.supervisor.operator_task is None
             and exploration is not None
             and exploration.active
         ):
@@ -510,6 +675,10 @@ class DroneBridge(RobotBridge):
             elif action == "land":
                 x, y, _z, _yaw = inputs.pose
                 reason, actions = self.supervisor.land(inputs, self._landing_site(x, y))
+            elif action == EXPLORE_REGION:
+                reason, actions = self._start_region(inputs, goal)
+            elif action == "resume_scouting":
+                reason, actions = None, self._end_region(inputs, resume_scouting=True)
             else:
                 reason, actions = f"unknown flight action {action!r}", []
             self._apply(actions)
@@ -517,8 +686,84 @@ class DroneBridge(RobotBridge):
             self.node.get_logger().warn(f"[{self.id}] {action} refused: {reason}")
         return reason
 
+    def _start_region(self, inputs: FlightInputs, goal):
+        """Explore the default box around the clicked point (§3.5): MGG's
+        exploration target is the point, its bounds the box, and the drone
+        explores out of the fleet. Scouting already running is not
+        restarted (a stop leaves an MGG request in flight that would refuse
+        the start): the new bounds take effect on MGG's next plan."""
+        refusal = self.supervisor.route_refusal("navigate")
+        if refusal is not None:
+            return refusal, []
+        planner = getattr(self, "objective_planner", None)
+        exploration = getattr(self, "exploration", None)
+        if planner is None or exploration is None:
+            return "exploration is not configured for this drone", []
+        try:
+            resolved = planner._goal_in_frame(goal, planner._authority() or {})
+            center = tuple(float(resolved[k]) for k in ("x", "y", "z"))
+        except (KeyError, TypeError, ValueError) as exc:
+            return f"explore region centre: {exc}", []
+        config = self.flight_config
+        box = region_box(
+            center,
+            config.explore_half_extent_m,
+            config.explore_below_m,
+            config.explore_above_m,
+        )
+        if box is None:
+            return "explore region centre: not a finite point", []
+        reason, actions = self.supervisor.start_operator_task(inputs, EXPLORE_REGION)
+        if reason is not None:
+            return reason, []
+        self._region_active = True
+        self._call_region(True, *box)
+        self._call_target(center)
+        if not exploration.active:
+            exploration.start()
+        if not exploration.active:
+            self.supervisor.end_operator_task(inputs, resume_scouting=False)
+            self._clear_region()
+            status = getattr(exploration, "status", None)
+            return f"exploration could not start ({status})", []
+        self.node.get_logger().info(
+            f"[{self.id}] exploring the region around "
+            f"({center[0]:.1f}, {center[1]:.1f}, {center[2]:.1f}) out of the fleet"
+        )
+        return None, actions
+
+    def _end_region(self, inputs: FlightInputs, resume_scouting: bool):
+        if self.supervisor.operator_task != EXPLORE_REGION:
+            return []
+        self._clear_region()
+        return self.supervisor.end_operator_task(inputs, resume_scouting)
+
+    def _region_progress(self, inputs: FlightInputs):
+        """Explored: back to scouting. Stopped by anything else (an operator
+        goal or teleop, MGG refusing): the task ends, without scouting."""
+        exploration = getattr(self, "exploration", None)
+        if (
+            self.supervisor.operator_task != EXPLORE_REGION
+            or exploration is None
+            or exploration.active
+        ):
+            return []
+        status = getattr(exploration, "status", None)
+        explored = status in REGION_EXPLORED
+        log = self.node.get_logger()
+        if explored:
+            log.info(f"[{self.id}] the region is explored; back to scouting")
+        else:
+            log.warn(
+                f"[{self.id}] exploring the region ended ({status}); "
+                "hovering out of the fleet"
+            )
+        return self._end_region(inputs, resume_scouting=explored)
+
     def _flight_tick(self) -> None:
         now = time.monotonic()
+        for request in self._mgg_requests:
+            request.tick(now)
         with goal_lock_if_free(self) as held:
             if not held:
                 return
@@ -542,8 +787,10 @@ class DroneBridge(RobotBridge):
                     inputs, "return_home", False, None
                 )
             actions += self._resume_interrupted_return(inputs)
+            actions += self._region_progress(inputs)
             self._apply(actions)
             self._rejoin_if_exploring()
+            self._update_reach(now, inputs)
         self._probe_home_route(now)
 
     def flight_home_goal(self, goal):

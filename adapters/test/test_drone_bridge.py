@@ -89,6 +89,13 @@ def make_bridge(drone_module, sim_module, state=FLYING):
     bridge._teleop_command = None
     bridge._last_drive_at = 0.0
     bridge.map_pose = lambda: {"x": 1.0, "y": 2.0, "z": 1.3, "yaw": 0.5}
+    bridge.pub_flight_state = MagicMock()
+    bridge._flight_state_sent = state
+    bridge._reach_sent = None
+    bridge._region_active = False
+    bridge._mgg_requests = ()
+    # Every bridge that leaves the fleet or ticks the flight reaches MGG's
+    # services and the reach topic.
     for name in (
         "_publish_source",
         "_publish_setpoint",
@@ -96,6 +103,10 @@ def make_bridge(drone_module, sim_module, state=FLYING):
         "_send_ego_goal",
         "_publish_ego_cancel",
         "_reset_route_watchdog",
+        "_call_leave_fleet",
+        "_call_region",
+        "_call_target",
+        "_publish_reach",
     ):
         setattr(bridge, name, MagicMock())
     return bridge
@@ -1796,3 +1807,370 @@ def test_invalid_band_does_not_hide_the_supervisors_route_refusal(
     assert bridge.follow_path(plan()) is False
     assert bridge._nav_failure_reason == LANDED_REASON
     bridge._send_ego_goal.assert_not_called()
+
+
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+
+class FakeExploration:
+    def __init__(self):
+        self.active = False
+        self.status = "idle"
+        self.coordinator = None
+        self.generation = 0
+
+    def start(self):
+        self.active = True
+        self.status = "exploring"
+
+    def stop(self, **_kwargs):
+        self.active = False
+
+
+def with_mgg(bridge):
+    for name in ("_call_leave_fleet", "_call_region", "_call_target", "_publish_reach"):
+        setattr(bridge, name, Mock())
+    bridge.exploration = FakeExploration()
+    bridge.objective_planner = SimpleNamespace(
+        _authority=lambda: {},
+        _goal_in_frame=lambda goal, authority: dict(goal, frame_id="robot_4/odom"),
+        client=None,
+    )
+    return bridge
+
+
+HERE = {"x": 10.0, "y": 0.0, "z": 1.3}
+
+
+def test_explore_here_bounds_mgg_to_the_default_region_and_leaves_the_fleet(
+    drone_module, sim_module
+):
+    bridge = with_mgg(make_bridge(drone_module, sim_module))
+    assert bridge.flight_command("explore_region", goal=HERE) is None
+    # DroneConfig defaults: +/- 5 m, 10 m below, 2 m above the clicked point.
+    bridge._call_region.assert_called_once_with(
+        True, (5.0, -5.0, -8.7), (15.0, 5.0, 3.3)
+    )
+    bridge._call_target.assert_called_once_with((10.0, 0.0, 1.3))
+    bridge._call_leave_fleet.assert_called_once_with(True)
+    assert bridge.exploration.active
+    assert bridge.supervisor.operator_task == "explore_region"
+
+
+def test_when_the_region_is_explored_the_drone_goes_back_to_scouting(
+    drone_module, sim_module
+):
+    bridge = with_mgg(make_bridge(drone_module, sim_module))
+    bridge.flight_command("explore_region", goal=HERE)
+    bridge.exploration.active = False
+    bridge.exploration.status = "locally_exhausted"
+    bridge._flight_tick()
+    bridge._call_region.assert_called_with(False, None, None)
+    bridge._call_target.assert_called_with(None)
+    bridge._call_leave_fleet.assert_called_with(False)
+    assert bridge.exploration.active and bridge.supervisor.operator_task is None
+
+
+def test_resume_scouting_ends_the_task_early(drone_module, sim_module):
+    bridge = with_mgg(make_bridge(drone_module, sim_module))
+    bridge.flight_command("explore_region", goal=HERE)
+    assert bridge.flight_command("resume_scouting") is None
+    assert bridge.supervisor.operator_task is None
+    bridge._call_region.assert_called_with(False, None, None)
+    bridge._call_leave_fleet.assert_called_with(False)
+
+
+def test_explore_here_needs_a_flying_drone_and_a_point(drone_module, sim_module):
+    landed = with_mgg(make_bridge(drone_module, sim_module, state=LANDED))
+    assert landed.flight_command("explore_region", goal=HERE) == LANDED_REASON
+    flying = with_mgg(make_bridge(drone_module, sim_module))
+    assert "centre" in flying.flight_command("explore_region", goal={"x": 1.0})
+    assert "centre" in flying.flight_command("explore_region", goal=None)
+    flying._call_region.assert_not_called()
+
+
+def test_reach_is_published_while_flying(drone_module, sim_module):
+    bridge = with_mgg(make_bridge(drone_module, sim_module))
+    bridge._flight_tick()
+    reach = bridge._publish_reach.call_args.args[0]
+    assert reach > 1000.0  # a full battery near home
+
+
+# ------------------------------------------- Task 19 carries (controller)
+
+
+def test_explore_here_keeps_scouting_running_under_the_new_bounds(
+    drone_module, sim_module
+):
+    """An exploration already running is not stopped and restarted (a stop
+    leaves an MGG request in flight that refuses the restart): MGG's new
+    bounds and target take effect on its next plan."""
+    bridge = with_mgg(make_bridge(drone_module, sim_module))
+    bridge.exploration.start()
+    bridge.exploration.start = Mock()
+    bridge.exploration.stop = Mock()
+    assert bridge.flight_command("explore_region", goal=HERE) is None
+    bridge.exploration.start.assert_not_called()
+    bridge.exploration.stop.assert_not_called()
+    assert bridge.exploration.active
+
+
+def test_explore_here_is_refused_when_exploration_cannot_start(
+    drone_module, sim_module
+):
+    bridge = with_mgg(make_bridge(drone_module, sim_module))
+
+    def blocked():
+        bridge.exploration.status = "blocked"
+
+    bridge.exploration.start = blocked
+    reason = bridge.flight_command("explore_region", goal=HERE)
+    assert "exploration" in reason and "blocked" in reason
+    assert bridge.supervisor.operator_task is None
+    bridge._call_region.assert_called_with(False, None, None)
+    bridge._call_target.assert_called_with(None)
+    bridge._call_leave_fleet.assert_not_called()
+
+
+def test_the_task_is_not_rejoined_while_the_region_is_explored(
+    drone_module, sim_module
+):
+    """Exploring while out of the fleet rejoins it (Task 14 M-5), but not
+    during "Explore here", which explores out of the fleet."""
+    bridge = with_mgg(make_bridge(drone_module, sim_module))
+    bridge.flight_command("explore_region", goal=HERE)
+    bridge._call_leave_fleet.reset_mock()
+    for _ in range(3):
+        bridge._flight_tick()
+    bridge._call_leave_fleet.assert_not_called()
+    assert not bridge.in_fleet
+
+
+@pytest.mark.parametrize("status", ["stopped", "blocked"])
+def test_a_region_exploration_taken_over_ends_without_scouting(
+    drone_module, sim_module, status
+):
+    """The operator sent a goal or teleop (exploration stopped), or MGG
+    refused: the task ends and the region is cleared, but nothing starts
+    scouting behind the operator's back. The drone stays out of the fleet
+    until it explores again."""
+    bridge = with_mgg(make_bridge(drone_module, sim_module))
+    bridge.flight_command("explore_region", goal=HERE)
+    bridge.exploration.active = False
+    bridge.exploration.status = status
+    bridge.exploration.start = Mock()
+    bridge._call_leave_fleet.reset_mock()
+    bridge._flight_tick()
+    assert bridge.supervisor.operator_task is None
+    bridge._call_region.assert_called_with(False, None, None)
+    bridge._call_target.assert_called_with(None)
+    bridge.exploration.start.assert_not_called()
+    bridge._call_leave_fleet.assert_not_called()
+
+
+def test_a_stop_ends_explore_here_and_clears_the_region(drone_module, sim_module):
+    bridge = with_mgg(make_bridge(drone_module, sim_module))
+    bridge.flight_command("explore_region", goal=HERE)
+    bridge.stop()
+    assert bridge.supervisor.operator_task is None
+    bridge._call_region.assert_called_with(False, None, None)
+    bridge._call_target.assert_called_with(None)
+
+
+def test_a_low_battery_return_ends_explore_here_and_clears_the_region(
+    drone_module, sim_module, monkeypatch
+):
+    bridge = with_mgg(make_bridge(drone_module, sim_module))
+    monkeypatch.setattr(drone_module.threading, "Thread", MagicMock())
+    bridge.flight_command("explore_region", goal=HERE)
+    bridge.battery_model.charge = 0.2
+    bridge.map_pose = lambda: {"x": 300.0, "y": 0.0, "z": 1.3, "yaw": 0.0}
+    bridge._flight_tick()
+    assert bridge.supervisor.state == RETURNING
+    assert bridge.supervisor.operator_task is None
+    bridge._call_region.assert_called_with(False, None, None)
+    bridge._call_leave_fleet.assert_called_with(True)
+    alert = next(
+        a for a in bridge.supervisor.alerts() if a.code == "low_battery_return"
+    )
+    assert "operator task" in alert.message
+
+
+def test_resume_scouting_without_a_task_changes_nothing(drone_module, sim_module):
+    bridge = with_mgg(make_bridge(drone_module, sim_module))
+    assert bridge.flight_command("resume_scouting") is None
+    bridge._call_region.assert_not_called()
+    bridge._call_leave_fleet.assert_not_called()
+
+
+def test_region_box_refuses_a_non_finite_point(drone_module):
+    assert drone_module.region_box((0.0, 0.0, float("nan")), 5.0, 10.0, 2.0) is None
+    assert drone_module.region_box((1.0, 2.0, 3.0), 1.0, 0.5, 0.25) == (
+        (0.0, 1.0, 2.5),
+        (2.0, 3.0, 3.25),
+    )
+
+
+@pytest.mark.parametrize("state", [LANDED, RETURNING, LANDING])
+def test_reach_is_not_published_unless_flying(drone_module, sim_module, state):
+    """MGG treats no reach as unlimited, and ignores NaN and negative values:
+    only a flying drone, bidding in the fleet, publishes one."""
+    bridge = with_mgg(make_bridge(drone_module, sim_module, state=state))
+    bridge.supervisor._landing_site = (1.0, 2.0, 0.0)
+    bridge.supervisor._setpoint = (1.0, 2.0, 1.3, 0.5)
+    bridge._flight_tick()
+    bridge._publish_reach.assert_not_called()
+
+
+def test_reach_is_published_in_whole_steps_and_refreshed(
+    drone_module, sim_module, monkeypatch
+):
+    """A changed reach makes MGG solve the tour again: it is sent rounded
+    down to REACH_STEP_M when that changes, and refreshed every
+    REACH_REFRESH_S for a planner that missed it."""
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = with_mgg(make_bridge(drone_module, sim_module))
+    bridge._flight_tick()
+    first = bridge._publish_reach.call_args.args[0]
+    assert first % drone_module.REACH_STEP_M == 0.0
+    clock[0] += 0.2
+    bridge._flight_tick()
+    assert bridge._publish_reach.call_count == 1
+    clock[0] += drone_module.REACH_REFRESH_S
+    bridge._flight_tick()
+    assert bridge._publish_reach.call_count == 2
+    bridge.battery_model.charge = 0.5
+    clock[0] += 0.2
+    bridge._flight_tick()
+    assert bridge._publish_reach.call_count == 3
+    assert bridge._publish_reach.call_args.args[0] < first
+
+
+def test_the_drone_leaves_mgg_s_fleet_on_landing_and_rejoins_after_take_off(
+    drone_module, sim_module
+):
+    from adapters.flight_supervisor import LeaveFleet, RejoinFleet
+
+    bridge = make_bridge(drone_module, sim_module)
+    bridge._apply([LeaveFleet()])
+    bridge._call_leave_fleet.assert_called_once_with(True)
+    bridge._apply([RejoinFleet()])
+    bridge._call_leave_fleet.assert_called_with(False)
+
+
+def test_the_flight_state_is_published_on_every_change(drone_module, sim_module):
+    bridge = make_bridge(drone_module, sim_module, state=LANDED)
+    sent = []
+    bridge.pub_flight_state.publish.side_effect = lambda msg: sent.append(msg)
+    drone_module_string = drone_module.String
+    try:
+        drone_module.String = lambda data: SimpleNamespace(data=data)
+        bridge._latest_points = np.zeros((0, 3))
+        bridge._space_above_clear = lambda inputs: True
+        bridge.flight_command("takeoff")
+        bridge._flight_tick()
+        bridge._apply([])
+    finally:
+        drone_module.String = drone_module_string
+    assert [m.data for m in sent] == ["taking_off"]
+
+
+def test_mgg_requests_are_driven_even_when_the_goal_lock_is_busy(
+    drone_module, sim_module
+):
+    bridge = make_bridge(drone_module, sim_module)
+    request = MagicMock()
+    bridge._mgg_requests = (request,)
+    held = threading.Event()
+    release = threading.Event()
+
+    def hold():
+        with bridge._goal_lock:
+            held.set()
+            release.wait(2.0)
+
+    worker = threading.Thread(target=hold)
+    worker.start()
+    held.wait(2.0)
+    try:
+        bridge._flight_tick()
+    finally:
+        release.set()
+        worker.join()
+    request.tick.assert_called_once()
+
+
+def test_the_landed_state_is_latched_for_mgg_before_anything_else_starts(
+    drone_module, sim_module, monkeypatch
+):
+    """MGG lifts a drone's home over its pad only if the latest flight_state
+    it has when its first odometry arrives is "landed" (Task 17). The
+    adapter's first act is to latch that state -- reliable, transient local,
+    depth 1 -- before the robot bridge starts (its odometry and the rest);
+    then it takes the drone out of MGG's fleet, as it is on the pad."""
+    import sys
+    from types import ModuleType
+
+    events = []
+
+    class Publisher:
+        def __init__(self, topic):
+            self.topic = topic
+
+        def publish(self, msg):
+            events.append(("publish", self.topic, getattr(msg, "data", msg)))
+
+    class Node:
+        def create_publisher(self, _type, topic, qos):
+            events.append(("publisher", topic, qos))
+            return Publisher(topic)
+
+        def create_subscription(self, _type, topic, *_args):
+            events.append(("subscription", topic))
+
+        def create_client(self, _type, name):
+            events.append(("client", name))
+            return MagicMock()
+
+        def create_timer(self, *_args):
+            return MagicMock()
+
+        def get_logger(self):
+            return MagicMock()
+
+    def robot_bridge_init(self, node, robot_id, http_url, platform=None, **kwargs):
+        events.append(("robot_bridge",))
+        self.node, self.id, self.platform = node, robot_id, platform
+
+    srv = ModuleType("mgg_msgs.srv")
+    srv.PlannerSetExplorationRegion = MagicMock()
+    srv.PlannerSetExplorationTarget = MagicMock()
+    monkeypatch.setitem(sys.modules, "mgg_msgs", ModuleType("mgg_msgs"))
+    monkeypatch.setitem(sys.modules, "mgg_msgs.srv", srv)
+    monkeypatch.setattr(drone_module.RobotBridge, "__init__", robot_bridge_init)
+    monkeypatch.setattr(drone_module, "String", lambda data: SimpleNamespace(data=data))
+    qos = []
+    monkeypatch.setattr(
+        drone_module,
+        "QoSProfile",
+        lambda **kwargs: qos.append(kwargs) or SimpleNamespace(**kwargs),
+    )
+    bridge = drone_module.DroneBridge(Node(), "robot_4", "http://backend", "drone")
+    assert events[0][:2] == ("publisher", "/robot_4/mgg/flight_state")
+    assert events[1] == ("publish", "/robot_4/mgg/flight_state", "landed")
+    assert events[2] == ("robot_bridge",)
+    assert qos[0] == {
+        "depth": 1,
+        "durability": drone_module.DurabilityPolicy.TRANSIENT_LOCAL,
+        "reliability": drone_module.ReliabilityPolicy.RELIABLE,
+    }
+    assert bridge.supervisor.state == LANDED
+    assert ("client", "/robot_4/mgg/leave_fleet") in events
+    assert ("client", "/robot_4/mgg/set_exploration_region") in events
+    assert ("client", "/robot_4/mgg/set_exploration_target") in events
+    assert any(e[:2] == ("publisher", "/robot_4/mgg/flight_reach_m") for e in events)
+    leave = next(r for r in bridge._mgg_requests if r.name == "leave_fleet")
+    assert leave._desired is True
+    # Nothing publishes the state again until it changes.
+    assert [e for e in events if e[0] == "publish"] == [events[1]]
