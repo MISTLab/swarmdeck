@@ -167,12 +167,18 @@ class RegionTask:
     center: tuple[float, float, float]
     box: tuple
     rejoin_on_rollback: bool
+    # Scouting ran when the task began: a rollback resumes it.
+    resume_on_rollback: bool = False
     phase: str = STARTING
     # When the phase gives up waiting (monotonic seconds), if it does.
     deadline: float | None = None
     # The exploration session started once MGG showed the region applied:
     # only its end ends the task.
     session: int | None = None
+    # Ending: once MGG shows the region cleared, "scouting" (back to the
+    # fleet and scouting), or "restore" (a rollback: the fleet and scouting
+    # only as they were before the task).
+    after_clear: str = "scouting"
 
 
 def centre_problem(goal) -> str | None:
@@ -796,6 +802,11 @@ class DroneBridge(RobotBridge):
             rejoin_on_rollback=(
                 previous.rejoin_on_rollback if previous is not None else self.in_fleet
             ),
+            resume_on_rollback=(
+                previous.resume_on_rollback
+                if previous is not None
+                else exploration.active is True
+            ),
             deadline=now + REGION_CONFIRM_WAIT_S,
         )
         self.supervisor._clear(EXPLORE_REGION)
@@ -812,8 +823,8 @@ class DroneBridge(RobotBridge):
 
     def _end_region(self, inputs: FlightInputs, resume_scouting: bool):
         """End "Explore here". Back to scouting (`resume_scouting`) only once
-        MGG has cleared the region; otherwise at once, hovering out of the
-        fleet."""
+        MGG shows the region cleared, hovering meanwhile; otherwise at once,
+        hovering out of the fleet."""
         if self.supervisor.operator_task != EXPLORE_REGION:
             return []
         task = self._region
@@ -822,11 +833,21 @@ class DroneBridge(RobotBridge):
             self._start_retry = None
             self._clear_region()
             return self.supervisor.end_operator_task(inputs, resume_scouting=False)
-        if task.phase != ENDING:
-            task.phase = ENDING
-            task.deadline = inputs.now + REGION_CLEAR_WAIT_S
-            self._clear_region()
-        return self._region_step(inputs, inputs.now)
+        if task.phase == ENDING:
+            return []
+        return self._begin_ending(task, inputs, "scouting") + self._region_step(
+            inputs, inputs.now
+        )
+
+    def _begin_ending(self, task: "RegionTask", inputs: FlightInputs, after: str):
+        """Stop exploring and hover, and clear MGG's region and target; what
+        follows (`after`) waits for MGG to show them cleared."""
+        task.phase = ENDING
+        task.after_clear = after
+        task.deadline = inputs.now + REGION_CLEAR_WAIT_S
+        self._start_retry = None
+        self._clear_region()
+        return [StopExploration(), CancelRoute(), self.supervisor._hold(*inputs.pose)]
 
     def exploration_taken_over(self) -> None:
         """Session hook: an operator command (a goal, a cancel, a drive,
@@ -859,18 +880,19 @@ class DroneBridge(RobotBridge):
         - ending: back to scouting once MGG has cleared the region (after
           REGION_CLEAR_WAIT_S without that, hovering out of the fleet).
         Safety actions do not come here: they end the task at once."""
+        actions = []
         for _ in range(3):
             task = self._region
             if task is None:
-                return []
+                return actions
             if self.supervisor.operator_task != EXPLORE_REGION:
                 self._region = None
-                return []
-            phase = task.phase
-            actions = self._region_phase(task, inputs, now)
-            if actions or self._region is not task or task.phase == phase:
                 return actions
-        return []
+            phase = task.phase
+            actions += self._region_phase(task, inputs, now)
+            if self._region is not task or task.phase == phase:
+                return actions
+        return actions
 
     def _region_phase(self, task: "RegionTask", inputs: FlightInputs, now: float):
         exploration = self.exploration
@@ -919,19 +941,23 @@ class DroneBridge(RobotBridge):
             status = getattr(exploration, "status", None)
             if status in REGION_EXPLORED:
                 log.info(f"[{self.id}] the region is explored; back to scouting")
-                task.phase = ENDING
-                task.deadline = now + REGION_CLEAR_WAIT_S
-                self._clear_region()
-                return []
+                return self._begin_ending(task, inputs, "scouting")
             log.warn(
                 f"[{self.id}] exploring the region ended ({status}); "
                 "hovering out of the fleet"
             )
             return self._end_region(inputs, resume_scouting=False)
-        # ENDING
+        # ENDING: the drone hovers, out of exploration and the fleet.
         if self._region_cleared(now):
             self._region = None
-            return self.supervisor.end_operator_task(inputs, resume_scouting=True)
+            if task.after_clear == "scouting":
+                return self.supervisor.end_operator_task(inputs, resume_scouting=True)
+            actions = self.supervisor.end_operator_task(inputs, resume_scouting=False)
+            if task.rejoin_on_rollback:
+                actions.append(RejoinFleet())
+            if task.resume_on_rollback:
+                actions.append(StartExploration())
+            return actions
         if now < task.deadline:
             return []
         self._region = None
@@ -944,16 +970,14 @@ class DroneBridge(RobotBridge):
         return self.supervisor.end_operator_task(inputs, resume_scouting=False)
 
     def _roll_back_region(self, task: "RegionTask", inputs: FlightInputs, why: str):
-        """Undo a region task that could not start: MGG's region and target,
-        and the fleet if the task took the drone out of it; say why."""
-        self._region = None
-        self._start_retry = None
-        self._clear_region()
-        self.supervisor.end_operator_task(inputs, resume_scouting=False)
+        """Undo a region task that could not start; say why. Exploration
+        stops and the drone hovers at once; the fleet (if the task took the
+        drone out of it) and scouting (if it ran before) come back only once
+        MGG shows the region and target cleared."""
         message = f"Explore here refused: {why}"
         self.supervisor._alert(EXPLORE_REGION, "warn", message)
         self.node.get_logger().warn(f"[{self.id}] {message}")
-        return [RejoinFleet()] if task.rejoin_on_rollback else []
+        return self._begin_ending(task, inputs, "restore")
 
     def _region_held(self, task: "RegionTask", now: float) -> bool:
         self._tick_mgg(now)

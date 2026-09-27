@@ -2647,3 +2647,77 @@ def test_explore_here_resolves_a_whole_centre_through_the_real_resolver(
     bridge.objective_planner = planner
     assert bridge.flight_command("explore_region", goal=goal) is None
     assert bridge.mgg.target.state == center
+
+
+# ------------------------------------------------ Task 19 fix round 2: R5
+
+
+def held_here(bridge):
+    """The drone was last told to hold where it is, on adapter setpoints."""
+    hold = bridge._publish_setpoint.call_args.args[0]
+    pose = bridge.map_pose()
+    return (hold.x, hold.y, hold.z) == (pose["x"], pose["y"], pose["z"]) and (
+        bridge._publish_source.call_args.args[0] == "adapter"
+    )
+
+
+def test_resume_scouting_that_mgg_cannot_clear_holds_out_of_the_fleet(
+    drone_module, sim_module, monkeypatch
+):
+    """Review r1 R5: resume_scouting while the region's exploration runs,
+    and MGG never clears the region: exploration stops at once and the drone
+    hovers; after the wait it holds out of the fleet with an alert, and
+    nothing rejoins it."""
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = with_mgg(make_bridge(drone_module, sim_module))
+    bridge.flight_command("explore_region", goal=HERE)
+    assert bridge.exploration.active
+    bridge.mgg.region.ready = False
+    assert bridge.flight_command("resume_scouting") is None
+    assert not bridge.exploration.active and held_here(bridge)
+    while region_task(bridge) is not None and clock[0] < 1100.0:
+        clock[0] += 0.2
+        bridge._flight_tick()
+    assert clock[0] - 1000.0 == pytest.approx(drone_module.REGION_CLEAR_WAIT_S, abs=0.3)
+    for _ in range(10):
+        clock[0] += 0.2
+        bridge._flight_tick()
+    assert not bridge.exploration.active and not bridge.in_fleet
+    assert bridge.mgg.leave.state is True
+    alert = next(a for a in bridge.supervisor.alerts() if a.code == "explore_region")
+    assert "clear" in alert.message
+
+
+def test_a_rollback_rejoins_only_once_mgg_shows_the_region_cleared(
+    drone_module, sim_module, monkeypatch
+):
+    """Review r1 R5: the region was applied, its reply lost; the target
+    never was. The task is refused, exploration stops and the drone hovers,
+    and it rejoins the fleet and scouts again only once MGG's state shows the
+    region cleared."""
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = with_mgg(make_bridge(drone_module, sim_module), auto=False)
+    bridge.exploration.start()  # scouting
+    bridge.mgg.target.ready = False
+    bridge.flight_command("explore_region", goal=HERE)
+    bridge.mgg.leave.deliver()
+    bridge.mgg.region.deliver(reply=False)  # applied, unacknowledged
+    while "explore_region" not in [a.code for a in bridge.supervisor.alerts()]:
+        clock[0] += 0.2
+        bridge._flight_tick()
+        assert clock[0] < 1100.0
+    assert not bridge.exploration.active and held_here(bridge)
+    assert bridge.mgg.region.state[0] is True
+    for _ in range(20):  # the clear is sent, MGG has not applied it
+        clock[0] += 0.2
+        bridge._flight_tick()
+    assert bridge.mgg.region.sent[-1] == (False, None, None)
+    assert not bridge.in_fleet and bridge.mgg.leave.state is True
+    assert not bridge.exploration.active
+    bridge.mgg.region.deliver()
+    clock[0] += 0.2
+    bridge._flight_tick()
+    while bridge.mgg.sim.pending:
+        bridge.mgg.sim.deliver()
+    assert bridge.in_fleet and bridge.exploration.active  # as before the task
+    assert region_task(bridge) is None
