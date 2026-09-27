@@ -728,3 +728,63 @@ def test_touchdown_clears_a_retreat_failure():
             break
     assert sup.state == LANDED
     assert "retreat_failed" not in [a.code for a in sup.alerts()]
+
+
+from adapters.flight_supervisor import RejoinFleet as _Rejoin
+
+
+def test_an_operator_task_leaves_the_fleet_and_ends_in_scouting():
+    sup = supervisor()
+    assert sup.start_operator_task(inputs(0.0), "explore_region")[0] == LANDED_REASON
+    t = fly(sup)
+    reason, actions = sup.start_operator_task(inputs(t), "explore_region")
+    assert reason is None and LeaveFleet() in actions
+    assert sup.operator_task == "explore_region"
+    scout = sup.end_operator_task(inputs(t + 1))
+    assert _Rejoin() in scout and StartExploration() in scout
+    assert sup.operator_task is None
+
+
+def test_low_battery_breaks_off_an_operator_task_and_says_so():
+    sup = supervisor()
+    t = fly(sup)
+    sup.start_operator_task(inputs(t), "explore_region")
+    sup.battery.charge = 0.2
+    sup.tick(inputs(t + 0.2, pose=(300.0, 0.0, 1.325, 0.0), armed=True))
+    assert sup.state == RETURNING and sup.operator_task is None
+    alert = next(a for a in sup.alerts() if a.code == "low_battery_return")
+    assert "operator task" in alert.message
+
+
+def test_an_operator_task_the_operator_took_over_ends_without_scouting():
+    """A Stop, a goal or teleop took the drone off its task: the task ends,
+    and nothing starts scouting behind the operator's back."""
+    sup = supervisor()
+    t = fly(sup)
+    sup.start_operator_task(inputs(t), "explore_region")
+    assert sup.end_operator_task(inputs(t + 1), resume_scouting=False) == []
+    assert sup.operator_task is None
+
+
+@pytest.mark.parametrize("command", ["stop", "land", "return"])
+def test_a_stop_a_landing_or_a_return_ends_the_operator_task(command):
+    sup = supervisor()
+    t = fly(sup)
+    sup.start_operator_task(inputs(t), "explore_region")
+    here = inputs(t + 1, pose=(0.0, 0.0, GROUND + 1.2, 0.0), armed=True)
+    if command == "stop":
+        sup.stop(here)
+    elif command == "land":
+        sup.land(here, SAFE)
+    else:
+        sup.operator_return(here)
+    assert sup.operator_task is None
+    assert sup.telemetry(t + 1)["operator_task"] is None
+
+
+def test_an_operator_task_ends_with_nothing_to_resume_once_not_flying():
+    sup = supervisor()
+    t = fly(sup)
+    sup.start_operator_task(inputs(t), "explore_region")
+    sup.operator_return(inputs(t + 1))
+    assert sup.end_operator_task(inputs(t + 2)) == []

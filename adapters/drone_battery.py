@@ -85,6 +85,16 @@ def time_needed_home(
     return distance / cruise_mps + landing_s + config.reserve_s
 
 
+def flight_reach_m(
+    config: BatteryConfig, remaining_s: float, cruise_mps: float, landing_s: float
+) -> float:
+    """Metres the drone may still fly out and back (drone scout §4.3): the
+    time left after landing and the reserve, at cruise, over the route
+    factor. MGG caps the drone's tour and bids by it."""
+    spare = remaining_s - landing_s - config.reserve_s
+    return max(0.0, spare) * cruise_mps / config.route_factor
+
+
 @dataclass(frozen=True)
 class BatteryVerdict:
     remaining_s: float

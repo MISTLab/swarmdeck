@@ -91,3 +91,12 @@ def test_exactly_the_critical_level_lands_now():
 def test_landing_now_beats_returning():
     verdict = battery_verdict(CONFIG, 55.0, 300.0)
     assert verdict.action == LAND_NOW and verdict.warning
+
+
+from adapters.drone_battery import flight_reach_m
+
+
+def test_reach_is_what_is_left_after_landing_and_the_reserve():
+    # (600 - 10 - 120) s at 3 m/s, over the 1.3 route factor.
+    assert flight_reach_m(CONFIG, 600.0, 3.0, 10.0) == pytest.approx(470 * 3 / 1.3)
+    assert flight_reach_m(CONFIG, 100.0, 3.0, 10.0) == 0.0

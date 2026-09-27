@@ -8,7 +8,9 @@ slowly, disarm on touchdown; at home the battery recharges, and with
 drains and the return budget is checked: at or below the time needed to get
 home the drone stops exploring, leaves the fleet and flies home; at the
 critical level it lands where it is. An operator stop hovers in place; the
-motors are cut only on touchdown.
+motors are cut only on touchdown. An operator task ("Explore here") takes
+the drone out of the fleet until it is done or ended; a stop, a landing or a
+return ends it.
 
 The supervisor decides; the bridge carries out the actions it returns. No ROS.
 """
@@ -248,6 +250,7 @@ class FlightSupervisor:
             return reason, [CancelRoute(), StopExploration(), self._hold(x, y, z, yaw)]
         self._clear("no_safe_ground")
         self._resume_exploration = self._resume_exploration or inputs.exploring
+        self.operator_task = None
         self._landing_site = (site.x, site.y, site.ground_z)
         self._reset_descent()
         self._machine.go(LANDING, inputs.now)
@@ -263,6 +266,7 @@ class FlightSupervisor:
         if self.state == FLYING:
             self._resume_exploration = False
             self._return_attempts = 0
+            self.operator_task = None
             self._machine.go(RETURNING, inputs.now)
             return None, [StopExploration(), LeaveFleet()]
         if self.state == RETURNING:
@@ -270,12 +274,32 @@ class FlightSupervisor:
         return self.route_refusal("return_home") or "not flying", []
 
     def stop(self, inputs: FlightInputs):
-        """Hover in place. Never cuts the motors."""
+        """Hover in place. Never cuts the motors. Ends an operator task."""
         state = self.state
         if state not in (TAKING_OFF, FLYING, RETURNING, LANDING):
             return []
         self._resume_exploration = False
+        self.operator_task = None
         return self._hover(inputs)
+
+    def start_operator_task(self, inputs: FlightInputs, task: str):
+        """An operator task ("explore_region"): the drone leaves the fleet
+        and its claims go while it is away (§3.5)."""
+        refusal = self.route_refusal("navigate")
+        if refusal is not None:
+            return refusal, []
+        self.operator_task = task
+        return None, [LeaveFleet()]
+
+    def end_operator_task(self, inputs: FlightInputs, resume_scouting: bool = True):
+        """The task is done (or the operator ended it): back to scouting.
+        Outside `flying` (a return or a landing took over) there is nothing
+        to resume; without `resume_scouting` (the operator took the drone
+        off its task: a goal, teleop) it hovers out of the fleet."""
+        self.operator_task = None
+        if self.state != FLYING or not resume_scouting:
+            return []
+        return [RejoinFleet(), StartExploration()]
 
     def route_finished(
         self,
@@ -366,11 +390,13 @@ class FlightSupervisor:
             self._resume_exploration = self._resume_exploration or inputs.exploring
             self._return_attempts = 0
             self._machine.go(RETURNING, now)
+            abandoned = "; breaking off the operator task" if self.operator_task else ""
+            self.operator_task = None
             self._alert(
                 "low_battery_return",
                 "warn",
                 f"Low battery: returning home ({verdict.remaining_s:.0f} s left, "
-                f"{verdict.needed_s:.0f} s needed)",
+                f"{verdict.needed_s:.0f} s needed){abandoned}",
             )
             return [StopExploration(), LeaveFleet(), FlyHome()]
         return []
@@ -435,6 +461,7 @@ class FlightSupervisor:
         self._landing_site = (x, y, ground)
         self._reset_descent()
         self._machine.go(EMERGENCY_LANDING, inputs.now)
+        self.operator_task = None
         self._alert("emergency_landing", "critical", f"Emergency landing: {why}")
         return [
             CancelRoute(),
