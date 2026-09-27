@@ -2,6 +2,7 @@
 
 import json
 import math
+import os
 import struct
 from types import SimpleNamespace
 
@@ -877,7 +878,7 @@ def map_saving_trial(tmp_path, tar_returncode, *, mixed=False):
     calls = []
 
     def docker(*arguments, **kwargs):
-        assert "tar" in arguments
+        assert arguments[-1].startswith("tar czf ")
         calls.append(arguments)
         make_tgz(trial.run / f"peer_maps-{trial.mission}.tgz", maps, "m")
         return SimpleNamespace(returncode=tar_returncode)
@@ -1132,3 +1133,18 @@ def test_a_timed_out_snapshot_helper_is_removed_and_recorded(tmp_path):
     assert remove == ("rm", "-f", run_name(run))
     status = json.loads((trial.run / "snapshots/0060/status.json").read_text())
     assert status["error"] == "timed out after 120 s"
+
+
+def test_the_map_archive_runs_as_root_and_hands_the_file_back(tmp_path):
+    """The mapping workers write root-only (0600) epoch files, so a tar
+    running as the host user cannot read them (run 10)."""
+    trial, calls = map_saving_trial(tmp_path, 0)
+    trial.save_maps()
+    (arguments,) = calls
+    user = arguments[arguments.index("-u") + 1]
+    assert user == "0:0"
+    script = arguments[-1]
+    assert "tar czf /out/peer_maps-m.tgz" in script
+    assert f"chown {os.getuid()}:{os.getgid()} /out/peer_maps-m.tgz" in script
+    # tar's own status decides, whatever chown does.
+    assert script.rstrip().endswith('exit "$status"')

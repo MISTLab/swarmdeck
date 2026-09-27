@@ -37,6 +37,7 @@ import datetime
 import json
 import math
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -806,9 +807,18 @@ class Trial:
             except Exception as exc:  # recorded; the final snapshot follows
                 print(f"{self.label}: periodic snapshot failed: {exc}")
 
-    def helper(self, role: str, *command, out: Path | None = None, timeout=60.0, **kw):
+    def helper(
+        self,
+        role: str,
+        *command,
+        out: Path | None = None,
+        timeout=60.0,
+        user: str | None = None,
+        **kw,
+    ):
         """``docker run --rm`` in the mapping image, peer maps read-only,
-        ``out`` (default: the run directory) at ``/out``.
+        ``out`` (default: the run directory) at ``/out``. It runs as the host
+        user unless ``user`` says otherwise.
 
         The container is named, so when the call times out or fails (the
         Docker CLI dies, not necessarily its container) it is force-removed
@@ -825,7 +835,7 @@ class Trial:
                 "--network",
                 "none",
                 "-u",
-                f"{os.getuid()}:{os.getgid()}",
+                user or f"{os.getuid()}:{os.getgid()}",
                 "-v",
                 f"{self.project}_peer_maps:/maps:ro",
                 "-v",
@@ -966,15 +976,19 @@ class Trial:
         ``maps.json`` records the result."""
         target = self.run / f"peer_maps-{self.mission}.tgz"
         try:
+            # The mapping workers write root-only (0600) epoch files, so tar
+            # runs as root and then hands the archive to the host user; tar's
+            # own status decides.
+            archive = f"/out/{target.name}"
             result = self.helper(
                 "tar",
-                "tar",
-                "czf",
-                f"/out/{target.name}",
-                "--exclude=.staging*",
-                "-C",
-                "/maps",
-                self.mission,
+                "sh",
+                "-c",
+                f"tar czf {archive} --exclude='.staging*' -C /maps"
+                f" {shlex.quote(self.mission)}; status=$?;"
+                f" chown {os.getuid()}:{os.getgid()} {archive};"
+                ' exit "$status"',
+                user="0:0",
                 log="maps.log",
                 check=False,
                 timeout=600,
