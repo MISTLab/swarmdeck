@@ -81,7 +81,9 @@ class SimulatedMgg:
         self.futures = []
         self.most_outstanding = 0
         self.now_s = 100.0
-        self.incarnation = 7001
+        # The planner process's start, wall-clock nanoseconds (contract A1):
+        # a later planner's is greater.
+        self.incarnation = 1_790_000_000_000_000_000
         self._fresh()
         self.region_client = Service(self, "region")
         self.target_client = Service(self, "target")
@@ -157,7 +159,7 @@ class SimulatedMgg:
             future.reply(True)
 
     def restart(self):
-        self.incarnation += 1
+        self.incarnation += 5_000_000_000  # started 5 s later
         self._fresh()
         self._announce()
 
@@ -400,6 +402,47 @@ def test_a_late_message_from_an_older_planner_or_generation_is_ignored():
     observer.on_state(old)  # the old planner's last state, delivered late
     assert observer.incarnation == mgg.incarnation
     assert observer.leaving() is True
+
+
+def test_an_older_planner_never_seen_before_cannot_displace_the_current_one():
+    """Review r2 F1: planner C is current; a delayed message from B, an
+    older planner this observer never saw (an intermediate restart), comes
+    in, then C's next message. B is stale by its incarnation (contract A1):
+    ignored and logged; C stays authoritative."""
+    mgg = SimulatedMgg()
+    logs = []
+    observer = PlannerConfigObserver(logs.append)
+    mgg.restart()  # B
+    from_b = mgg.message()
+    from_b.leaving_fleet = True  # B's obsolete setting
+    mgg.restart()  # C
+    mgg.subscribe(observer.on_state)
+    c = mgg.incarnation
+    observer.on_state(from_b)
+    assert observer.incarnation == c and observer.leaving() is False
+    assert len(logs) == 1 and "older" in logs[0]
+    observer.on_state(from_b)  # logged once per stale planner
+    assert len(logs) == 1
+    mgg.state["leaving"] = True
+    mgg.generation += 1
+    observer.on_state(mgg.message())  # C again
+    assert observer.incarnation == c and observer.leaving() is True
+
+
+def test_a_planner_restarted_with_its_clock_set_back_is_ignored_and_logged():
+    """Contract A1's accepted risk: a new planner whose wall clock went back
+    has a smaller incarnation, and is ignored (with a log) until its clock
+    passes the old one."""
+    mgg = SimulatedMgg()
+    logs = []
+    observer = PlannerConfigObserver(logs.append)
+    mgg.subscribe(observer.on_state)
+    first = mgg.incarnation
+    mgg.incarnation -= 10  # restarted with the clock set back
+    mgg._fresh()
+    mgg._announce()
+    observer.on_state(mgg.message())
+    assert observer.incarnation == first and logs
 
 
 def test_a_restart_with_a_reset_clock_is_taken_over():

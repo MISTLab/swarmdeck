@@ -66,18 +66,21 @@ def same(a, b, tol: float = 1e-6) -> bool:
 class PlannerConfigObserver:
     """The latest planner_config_state of the running planner.
 
-    Within one incarnation a lower generation is out of date and ignored (a
-    republish keeps its generation). Another incarnation is a restarted
-    planner and is taken over; the one it replaces is retired, so a late
-    message from it cannot bring it back. (Stamps are not compared: a
-    simulation reset restarts the clock with the planner.)"""
+    Incarnations are ordered (contract amendment A1: the planner process's
+    start, wall-clock nanoseconds): a greater one is a restarted planner and
+    is taken over; a smaller one is stale (a late message from an earlier
+    planner, seen before or not) and is ignored and logged. Within one
+    incarnation a lower generation is out of date and ignored (a republish
+    keeps its generation). Stamps are not compared: a simulation reset
+    restarts the clock with the planner."""
 
-    def __init__(self) -> None:
+    def __init__(self, log: Callable[[str], None] | None = None) -> None:
         self._lock = threading.Lock()
+        self._log = log
         self._state = None
         self.incarnation = None
         self.generation = None
-        self._retired: set[int] = set()
+        self._stale_logged = None
 
     def on_state(self, message) -> None:
         try:
@@ -98,17 +101,29 @@ class PlannerConfigObserver:
             }
         except (AttributeError, TypeError, ValueError):
             return
+        stale_note = None
         with self._lock:
-            if self.incarnation == incarnation:
-                if generation < self.generation:
-                    return
-            elif incarnation in self._retired:
+            if self.incarnation is not None and incarnation < self.incarnation:
+                if incarnation != self._stale_logged:
+                    self._stale_logged = incarnation
+                    stale_note = (
+                        f"ignoring planner_config_state from planner {incarnation}, "
+                        f"older than the current planner {self.incarnation} (a "
+                        "late message, or a planner restarted with its clock set "
+                        "back)"
+                    )
+            elif incarnation == self.incarnation and generation < self.generation:
                 return
-            elif self.incarnation is not None:
-                self._retired.add(self.incarnation)
-            self.incarnation = incarnation
-            self.generation = generation
-            self._state = state
+            else:
+                self._accept(incarnation, generation, state)
+                return
+        if stale_note is not None and self._log is not None:
+            self._log(stale_note)
+
+    def _accept(self, incarnation: int, generation: int, state: dict) -> None:
+        self.incarnation = incarnation
+        self.generation = generation
+        self._state = state
 
     def _field(self, name: str):
         with self._lock:
@@ -252,7 +267,12 @@ def planner_config_for(bridge, namespace: str) -> PlannerConfigObserver:
     from mgg_msgs.msg import PlannerConfigState
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 
-    observer = PlannerConfigObserver()
+    node = bridge.node
+
+    def log(text):
+        node.get_logger().warning(f"[{bridge.id}] MGG {text}")
+
+    observer = PlannerConfigObserver(log)
     bridge.node.create_subscription(
         PlannerConfigState,
         f"{namespace.rstrip('/')}/planner_config_state",
