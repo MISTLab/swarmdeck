@@ -1010,7 +1010,7 @@ class MolaWorker:
             "error": error[:WORKER_STATUS_MAX_ERROR_CHARS],
         }
         try:
-            mola_root.mkdir(exist_ok=True)
+            mola_root.mkdir(parents=True, exist_ok=True)
             _atomic_json(mola_root / "worker.json", status)
         except OSError:
             pass

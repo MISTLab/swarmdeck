@@ -1920,3 +1920,12 @@ def test_archival_loop_does_not_carve_unused_planner_grids(monkeypatch):
     )
     worker_module._run_archival_worker({"planner_maps": True, "mission_id": MISSION})
     assert calls == [{"planner_maps": False, "mission_id": MISSION}]
+
+
+def test_early_planning_error_creates_nested_status_directory(tmp_path):
+    peer = tmp_path / "not-yet-published" / "planning"
+    MolaWorker._write_worker_status(peer, "", "snapshot unavailable")
+    assert (
+        json.loads((peer / "mola/worker.json").read_text())["error"]
+        == "snapshot unavailable"
+    )
