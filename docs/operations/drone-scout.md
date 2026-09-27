@@ -363,3 +363,77 @@ x / world-frame vx. Tracing is off by default and does not change the protocol.
 
 The arming safety fix was also checked live: an external disarm after armed
 acknowledgement makes the check exit 2, and no later True arm command appears.
+
+## EGO in the stack
+
+`drone_flight_check.py --ego` has EGO-Planner fly the drone, instead of the
+scripted lines and the wall run.
+
+**Sequence:**
+1. Take-off and hover on adapter setpoints, as in the scripted check.
+2. The bridge switches to `ego`, and the check sends two odometry-frame goals
+   on `/<robot>/ego/goal`, at cruise height: through the gate into the tunnel
+   to (26, 0), then back to (2, 0).
+3. The adapter takes over again, holds, and lands.
+
+**Gates:**
+- **Legs:** both reached, within 0.5 m horizontally and within 60 s each.
+- **Collisions:** none, from `/<robot>/flight/collision`.
+- **traj_server's commands:** at least 90 Hz, gap p99 at most 30 ms and age
+  p99 at most 20 ms.
+- **EGO's replanning:** at least 0.5 Hz of `planning/bspline`.
+- **The scripted check's other gates**, except the lines and the wall.
+
+**Failure path.** It covers everything from the switch to `ego` until the
+handover back to the adapter. A leg timeout, a collision, an exception or
+Ctrl-C there stops the goals. Then:
+1. It cancels EGO.
+2. It switches to the adapter and holds at the current pose.
+3. It lands vertically in place.
+4. It disarms only after fresh odometry confirms touchdown, or after the 30 s
+   landing deadline.
+
+Ctrl-C is deferred during recovery, and every stage runs even if an earlier
+one fails. The report's `ego.failure` and `ego.recovery` describe what
+happened, and the check exits 2.
+
+On tuf, one fresh stack per speed:
+
+    cd ~/swarmdeck-ws/drone-scout
+    SWARMDECK_DRONE_SPEED_MPS=3 ./scripts/sim-up --scenario drone_subt --render gpu --odometry drift
+    sleep 120
+    docker exec swarmdeck-drone-1 bash -lc 'source /opt/ros/jazzy/setup.bash \
+      && source /opt/ego/install/setup.bash \
+      && python3 /app/swarmdeck_ros/src/swarmdeck_sim/nodes/drone_flight_check.py \
+         --robot robot_0 --ego' | tee /tmp/drone-ego-3.json
+    docker stats --no-stream --format '{{.Name}} {{.MemUsage}}' swarmdeck-drone-1
+    ./scripts/sim-up --down
+
+Repeat with `SWARMDECK_DRONE_SPEED_MPS=5`.
+
+The results below are from tuf (RTX 4070, `--render gpu`, `--odometry drift`), with images built at the pins. `/clock` ran at real time. The bridge lead was the default 1.0 s. DDS was FastDDS with `deploy/dds/fastdds_large_data.xml`. In each run, EGO's `manager/max_vel` was read back from the running planner (3.0 or 5.0), with `max_acc` 3.0.
+
+| Date | SwarmDeck | `EGO_REV` | `ARGOS_REF` | Lead (s) | What | Legs reached | Collisions | Commands: rate (Hz) / gap p99 (ms) / age p99 (ms) | Replan rate (Hz) | Drone container memory | DDS |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 2026-09-26 | `6e7acce` | `a20da68` | `90a4c804` | 1.0 | EGO through the SubT gate, speed 3 (run 1) | 2 of 2 | none | 100.00 / 10.3 / 0.45 | 1.00 | 291 MiB | FastDDS |
+| 2026-09-26 | `6e7acce` | `a20da68` | `90a4c804` | 1.0 | EGO through the SubT gate, speed 5 | 2 of 2 | none | 100.00 / 10.6 / 0.63 | 1.06 | 351 MiB | FastDDS |
+| 2026-09-26 | `6e7acce` | `a20da68` | `90a4c804` | 1.0 | EGO through the SubT gate, speed 3 (run 2, `max_vel` read back) | 2 of 2 | none | 100.00 / 10.6 / 0.52 | 0.97 | 347 MiB | FastDDS |
+
+- **Result.** All three checks exit 0, with no failures and no recovery.
+  - `states_seen`: `EXEC_TRAJ`, `GEN_NEW_TRAJ`, `REPLAN_TRAJ`, `WAIT_TARGET`.
+  - Both flights lasted about 26 s at 3 m/s and 17 s at 5 m/s, for about 50 m.
+- **The rest of each check:**
+  - hover drift 0.001 m, and the height's standard deviation 0.024 m;
+  - landed and disarmed within 0.002 m of the start height;
+  - odometry, IMU and lidar at 10 Hz, and the camera at 5 Hz.
+- **In-stack FastDDS.** The command stream from traj_server matches the
+  isolated probe: 100 Hz, gap p99 about 10 ms and age p99 below 1 ms. The
+  measured lag does not appear on FastDDS, so CycloneDDS was not needed.
+- **Memory.** The drone container stayed at 0.3–0.35 GiB. That is well under
+  1 GiB with the rolling map.
+- **Failure path.** It did not trigger in these flights. It is covered only by
+  unit tests and by fake-drone ROS runs of timeout, collision and Ctrl-C
+  (Task 11 fix rounds).
+- **Collisions.** "None" is ARGoS's contact flag, which reports penetration
+  only (see "Scripted flight check"). A stall at a wall would also have
+  failed the leg.
