@@ -461,3 +461,32 @@ preserves archival authority/transforms, but does not provide MGG grids.
 The archival process does not carve unused planner grids; only the fast process
 produces `.sdpg`. UI/server geometry uses metric products/raw captures, not the
 archival planner grid.
+
+### Run-9 fleet freshness/resource sampler
+
+Run on the deployment's Linux Docker host, listing **only** the mapping
+containers being measured (never a wildcard), with growing MGG log files:
+
+```sh
+python3 tools/mapping_runtime_sample.py --container project-mapping-1 \
+  --log /tmp/run9-mgg0.log --log /tmp/run9-mgg1.log \
+  --log /tmp/run9-mgg2.log --log /tmp/run9-mgg3.log \
+  --duration 300 --interval 1 > /tmp/run9-mapping-samples.jsonl
+```
+
+This only reads `docker top` through the local Unix socket, `/proc`, and logs.
+Each process record contains interval CPU (100% = one core), RSS, process peak
+RSS, start ticks (PID reuse fencing), command, and nice value (archive is +10).
+The first sample has null CPU, not a fabricated zero. For fleet totals, sum RSS
+and CPU across the process records of each sampling round; preserve per-process
+peaks as well. No containers are started/stopped by the sampler.
+
+MGG emits `mapping_age {"robot_id":"robot_0","authority_to_mgg_age_s":1.2,
+"source_to_mgg_age_s":2.3}` at actual grid installation. The first age uses
+monotonic authority receipt→installation; the second uses MGG's node clock minus
+the product's newest capture stamp (ROS simulation time with `use_sim_time`,
+system time otherwise). They are different measurements, not substitutes.
+Start log capture before the sampler; existing lines are skipped, rotation is
+handled. Missing robot samples are listed explicitly in the final summary.
+Run-9 live four-robot validation remains the controller/MGG lane's gate; replay
+benchmarks alone do not establish the ≤2 s / ≤5 s fleet target.
