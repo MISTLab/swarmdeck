@@ -12,6 +12,17 @@ The simulated drone scout (design: `docs/superpowers/specs/2026-09-25-drone-scou
 EGO-Planner-Swarm is GPL-3.0. It runs in the `drone` container as separate ROS
 nodes and exchanges only topics with SwarmDeck.
 
+**Requires MGG with drone scout Tasks 16–18** (MGGPlanner `drone-hooks`
+`c52f72f`, to be merged into `ros2` and pinned as `MGG_REV` in
+`deploy/docker/Dockerfile.mgg`, `Dockerfile.sim` and `Dockerfile.robot-ros2`).
+They add the exploration region (`set_exploration_region`), the battery reach
+(`flight_reach_m`), speed-costed bids (`TourBid` `speed_mps`, `reach_m`,
+`home`, `leaving`), `leave_fleet`, the `flight_state` home anchor
+(`aerial_home_height_m`) and the refusal of `PlanningParams.v_max` <= 0. Every
+MGG participant must be rebuilt together (the `TourBid` message changed), and
+the drone adapter needs the new `mgg_msgs` services at start: an older pin
+stops it.
+
 ## Building
 
     docker build -f deploy/docker/Dockerfile.drone -t swarmdeck-drone:local .
@@ -661,3 +672,63 @@ Evidence and complete commit/test accounting:
 checkout, with `ego-ceiling-evidence/` (bags, extraction/replay tools, mesh
 clearance calculations, logs). Final checks: 28 EGO gtests, 15 FSM scenarios,
 1916 SwarmDeck tests (7 skipped), and 468 deployment/autonomy tests.
+
+## MGG hook-up
+
+The drone adapter (`adapters/adapter_sim/drone_bridge.py`) and the MGG launch
+(`deploy/mgg/fleet.launch.py`) connect the drone to MGG (design §3.5, §4.3,
+§4.4).
+
+**Launch (the drone's planner):**
+- `PlanningParams.nearest_range_z` 100: bistro.yaml's 0.15 m vertical link
+  window, a ground robot's "other floor" rule, refused every climb of the
+  drone beyond 1 m of home (Task 17 C). Collision checks still guard every
+  edge.
+- `aerial_home_height_m` = the session's take-off height (`DroneConfig`, the
+  adapter's own; `adapters/drone_config.py` is in the MGG image for this).
+- `PlanningParams.v_max` = cruise (3 m/s). Each simulated ground robot bids
+  at its controller's top speed, the sim Nav2 DWB's `max_vel_x` 0.6 m/s
+  (`GROUND_CRUISE_MPS`). MGG reads `v_max` for bids only: they are costed in
+  time, so the 0.2 m/s default made a ground robot about 15 times costlier
+  than the drone.
+
+**Adapter → MGG (`/<robot>/mgg/...`):**
+
+| Name | Type | When |
+|---|---|---|
+| `flight_state` | `std_msgs/String`, reliable, transient local, depth 1 | first thing when the adapter starts (`landed`), then on every change: `landed`, `taking_off`, `flying`, `returning`, `landing`, `emergency_landing` |
+| `flight_reach_m` | `std_msgs/Float64` | while `flying` only: metres it can still fly out and back (time left after landing and the reserve, at cruise, over the route factor), rounded down to 5 m, on change and every 2 s. Otherwise nothing: MGG takes none as unlimited and keeps the last value it had |
+| `leave_fleet` | `std_srvs/SetBool` | true at start (on the pad), on a landing, a return and "Explore here"; false after a take-off, when "Explore here" ends in scouting, and when the drone explores again after a stop |
+| `set_exploration_region` | `mgg_msgs/PlannerSetExplorationRegion` | "Explore here": the box around the point; cleared when the task ends |
+| `set_exploration_target` | `mgg_msgs/PlannerSetExplorationTarget` | "Explore here": the point; cleared with the region |
+
+The three services are states: `adapters/latest_request.py` keeps one call in
+flight per service, sends only the latest wanted value, confirms it by the
+reply's `success`, retries a refusal, an error or no reply in 5 s with a
+backoff doubling from 0.5 s to 8 s (logging each distinct reason once), and
+sends the value again when a restarted planner's service comes back.
+
+**The home anchor's startup race.** MGG lifts a drone's home to take-off
+height only if the latest `flight_state` it holds when its first odometry
+arrives is `landed`. The adapter latches `landed` before anything else it
+starts, but MGG reads the drone's odometry straight from the simulator, not
+through the adapter. If MGG receives odometry before the latched state (the
+adapter starts after MGG, or discovery is slow), home is seeded unlifted on
+the pad, which is the old behaviour: until the graph is reseeded, Return Home
+and a finite reach may find home unreachable. MGG is to close this on its
+side (wait for the first `flight_state`, or a bounded time after the first
+odometry, before seeding).
+
+**"Explore here".** `explore_region` with the clicked point (converted into
+the drone's frame by the objective planner): refused unless the drone is
+flying (not while it takes off, lands or returns). The drone leaves the fleet;
+MGG gets the box (`explore_half_extent_m` 5 horizontally, `explore_below_m`
+10 below, `explore_above_m` 2 above) and the point as its target. Scouting
+already running is not restarted, so the bounds apply from MGG's next plan;
+otherwise exploration starts, and the task is refused if it cannot. When MGG
+reports the region explored (`complete` / `locally_exhausted`), the region is
+cleared and the drone rejoins and scouts. `resume_scouting` ends the task
+early the same way. A stop, a landing or a return ends it and clears the
+region; a low-battery return says so in its alert. Anything else that stops
+the exploration (an operator goal or teleop, MGG refusing) ends the task
+without scouting: the drone hovers out of the fleet until it explores again.
