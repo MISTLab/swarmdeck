@@ -184,6 +184,9 @@ async def dispatch_command(
                     if command_matches_map_epoch(bridge, msg):
                         exploration.start()
             else:
+                # The operator takes the robot off whatever it explores (a
+                # drone's "Explore here" ends without resuming scouting).
+                _call(bridge, "exploration_taken_over")
                 exploration.stop()
         if kind in (
             "plan_objective",
@@ -192,6 +195,7 @@ async def dispatch_command(
             "stop",
             "body_command",
         ):
+            _call(bridge, "exploration_taken_over")
             exploration.stop()
     if kind == "plan_objective":
         objective = msg.get("objective")

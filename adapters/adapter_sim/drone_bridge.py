@@ -746,14 +746,30 @@ class DroneBridge(RobotBridge):
         self._clear_region()
         return self.supervisor.end_operator_task(inputs, resume_scouting)
 
+    def exploration_taken_over(self) -> None:
+        """Session hook: an operator command (a goal, a cancel, a drive,
+        Explore off) takes the drone off what it explores. "Explore here"
+        ends there, without scouting, whatever MGG reports afterwards."""
+        with self._goal_lock:
+            if self.supervisor.operator_task != EXPLORE_REGION:
+                return
+            self.node.get_logger().info(
+                f"[{self.id}] the operator took the drone off its region; "
+                "hovering out of the fleet"
+            )
+            inputs = self._flight_inputs(time.monotonic())
+            self._apply(self._end_region(inputs, resume_scouting=False))
+
     def _region_progress(self, inputs: FlightInputs):
-        """Explored: back to scouting. Stopped by anything else (an operator
-        goal or teleop, MGG refusing): the task ends, without scouting."""
+        """Explored: back to scouting. Stopped by anything else (MGG
+        refusing, an unusable path): the task ends, without scouting. An
+        empty path that awaits MGG's terminal status decides nothing yet."""
         exploration = getattr(self, "exploration", None)
         if (
             self.supervisor.operator_task != EXPLORE_REGION
             or exploration is None
             or exploration.active
+            or getattr(exploration, "awaiting_terminal", False) is True
         ):
             return []
         status = getattr(exploration, "status", None)

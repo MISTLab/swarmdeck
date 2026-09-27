@@ -2174,3 +2174,109 @@ def test_the_landed_state_is_latched_for_mgg_before_anything_else_starts(
     assert leave._desired is True
     # Nothing publishes the state again until it changes.
     assert [e for e in events if e[0] == "publish"] == [events[1]]
+
+
+# ------------------------------------------------ Task 19 fix round 1: I1
+
+
+def real_exploration():
+    """adapters.exploration's MggExploration without ROS (test_exploration's
+    rig), its start answered by MGG at once."""
+    import json
+    from concurrent.futures import Future
+
+    from adapters.test.test_exploration import rig
+
+    _bridge, explorer = rig()
+
+    def answered():
+        future = Future()
+        future.set_result(SimpleNamespace(success=True, message=""))
+        return future
+
+    explorer.start_client.call_async.side_effect = lambda _request: answered()
+    explorer.stop_client.call_async.side_effect = lambda _request: answered()
+
+    def status(state, stamp_s=2):
+        payload = {"state": state, "stamp_ns": int(stamp_s * 1e9)}
+        explorer.on_status(SimpleNamespace(data=json.dumps(payload)))
+
+    def empty_path(stamp_s=2):
+        from adapters.test.test_exploration import path
+
+        explorer.on_path(path(stamp=stamp_s, empty=True))
+
+    return explorer, status, empty_path
+
+
+@pytest.mark.parametrize("path_first", [True, False])
+def test_a_region_explored_resumes_scouting_whichever_message_comes_first(
+    drone_module, sim_module, path_first
+):
+    """Review I1: MGG ends exploration with an empty path and a separate
+    status. Between the two the real exploration reads `stopped` while it
+    awaits the status; a flight tick then must not take that for a
+    takeover."""
+    bridge = with_mgg(make_bridge(drone_module, sim_module))
+    explorer, status, empty_path = real_exploration()
+    bridge.exploration = explorer
+    assert bridge.flight_command("explore_region", goal=HERE) is None
+    assert explorer.active
+    first, second = (
+        (empty_path, lambda: status("complete"))
+        if path_first
+        else (lambda: status("complete"), empty_path)
+    )
+    # MGG's messages (stamped 2 s) arrive at 3 s: a session started from
+    # here on starts after them.
+    explorer.bridge.node.get_clock().now().nanoseconds = 3_000_000_000
+    first()
+    bridge._flight_tick()
+    second()
+    bridge._flight_tick()
+    assert bridge.supervisor.operator_task is None
+    bridge._call_region.assert_called_with(False, None, None)
+    bridge._call_leave_fleet.assert_called_with(False)
+    assert explorer.active and explorer.status == "starting"
+
+
+@pytest.mark.parametrize("kind", ["cancel_goal", "drive", "explore_off"])
+def test_an_operator_takeover_ends_the_region_task_without_scouting(
+    drone_module, sim_module, kind
+):
+    """The operator took the drone off the region (a goal cancelled, a
+    drive, Explore switched off), even while exploration awaits MGG's
+    terminal status: recorded where it happens, it ends the task without
+    scouting, and a later `complete` does not restart scouting."""
+    import asyncio
+
+    from adapters.session import dispatch_command
+
+    bridge = with_mgg(make_bridge(drone_module, sim_module))
+    explorer, status, empty_path = real_exploration()
+    bridge.exploration = explorer
+    bridge.flight_command("explore_region", goal=HERE)
+    empty_path()  # MGG's terminal status still to come
+    msg = {
+        "cancel_goal": {"type": "cancel_goal"},
+        "drive": {"type": "drive", "linear": 0.0, "angular": 0.0},
+        "explore_off": {"type": "explore", "enabled": False},
+    }[kind]
+
+    class InlineLoop:
+        def run_in_executor(self, _executor, fn, *args):
+            future = asyncio.get_running_loop().create_future()
+            future.set_result(fn(*args))
+            return future
+
+    async def run():
+        await dispatch_command(bridge, msg, InlineLoop())
+
+    asyncio.run(run())
+    assert bridge.supervisor.operator_task is None
+    bridge._call_region.assert_called_with(False, None, None)
+    bridge._call_leave_fleet.reset_mock()
+    status("complete")
+    bridge._flight_tick()
+    assert not explorer.active
+    bridge._call_leave_fleet.assert_not_called()
