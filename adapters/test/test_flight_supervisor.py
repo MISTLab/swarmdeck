@@ -253,3 +253,131 @@ def test_telemetry():
     assert telemetry["auto_relaunch"] is True
     assert telemetry["recharge_remaining_s"] is None
     assert telemetry["alerts"] == []
+
+
+def test_critical_battery_during_takeoff_emergency_lands():
+    sup = supervisor()
+    sup.takeoff(inputs(0.0), True)
+    sup.battery.charge = 0.02
+    actions = sup.tick(inputs(0.2, pose=(0, 0, 0.6, 0), armed=True))
+    assert sup.state == EMERGENCY_LANDING
+    assert CancelRoute() in actions and LeaveFleet() in actions
+    assert Arm(False) not in actions
+
+
+def test_takeoff_requires_an_uninterrupted_hold_at_height():
+    sup = supervisor()
+    sup.takeoff(inputs(0.0), True)
+    high = (0, 0, GROUND + 1.2, 0)
+    sup.tick(inputs(2.0, pose=high, armed=True))
+    sup.tick(inputs(3.0, pose=(0, 0, GROUND + 0.8, 0), armed=True))
+    actions = sup.tick(inputs(4.1, pose=high, armed=True))
+    assert sup.state == TAKING_OFF
+    assert RejoinFleet() not in actions
+    actions = sup.tick(inputs(6.2, pose=high, armed=True))
+    assert sup.state == FLYING
+    assert RejoinFleet() in actions
+
+
+def stalled_landing(sup):
+    """A drone blocked above an observed pad, rather than resting on it."""
+    t = fly(sup)
+    pose = (0, 0, 1.3, 0)
+    sup.land(inputs(t, pose=pose), SAFE)
+    started = t
+    for _ in range(150):
+        t += 0.2
+        actions = sup.tick(inputs(t, pose=pose, armed=True))
+        assert Arm(False) not in actions
+        if sup.state == FLYING:
+            assert 20.0 <= t - started <= 20.5
+            return t, actions
+    pytest.fail("a blocked landing must time out to an armed hover")
+
+
+def test_landing_stuck_above_observed_ground_hovers_and_alerts_without_disarming():
+    sup = supervisor()
+    t, actions = stalled_landing(sup)
+    assert t >= 20.0
+    assert CancelRoute() in actions and StopExploration() in actions
+    assert holds(actions) == [Hold(0, 0, 1.3, 0)]
+    alert = next(a for a in sup.alerts() if a.code == "no_safe_ground")
+    assert alert.level == "critical"
+    assert "Landing stalled above observed ground" in alert.message
+
+
+def test_slow_descent_progress_restarts_the_landing_stall_window():
+    sup = supervisor()
+    t = fly(sup)
+    z = 1.3
+    sup.land(inputs(t, pose=(0, 0, z, 0)), SAFE)
+    # A real descent slower than the commanded 0.4 m/s still makes progress.
+    for _ in range(200):
+        t += 0.2
+        z -= 0.02 * 0.2
+        actions = sup.tick(inputs(t, pose=(0, 0, z, 0), armed=True, climb_mps=-0.02))
+        assert Arm(False) not in actions
+        assert sup.state == LANDING
+    assert "no_safe_ground" not in [a.code for a in sup.alerts()]
+
+
+@pytest.mark.parametrize("offset, disarms", [(0.14, True), (0.16, False)])
+def test_known_ground_touchdown_requires_proximity(offset, disarms):
+    sup = supervisor()
+    t = fly(sup)
+    pose = (0, 0, GROUND + offset, 0)
+    sup.land(inputs(t, pose=pose), SAFE)
+    did_disarm = False
+    for _ in range(50):
+        t += 0.2
+        actions = sup.tick(inputs(t, pose=pose, armed=True))
+        if Arm(False) in actions:
+            did_disarm = True
+            break
+    assert did_disarm is disarms
+
+
+@pytest.mark.parametrize("distance", [0.0, 0.2])
+def test_emergency_after_stalled_landing_preserves_nearby_ground(distance):
+    sup = supervisor()
+    t, _actions = stalled_landing(sup)
+    sup.battery.charge = 0.02
+    pose = (distance, 0, 1.3, 0)
+    t += 0.2
+    sup.tick(inputs(t, pose=pose, armed=True))
+    assert sup.state == EMERGENCY_LANDING
+    for _ in range(150):
+        t += 0.2
+        actions = sup.tick(inputs(t, pose=pose, armed=True))
+        assert Arm(False) not in actions
+        assert sup.state == EMERGENCY_LANDING
+    alerts = [a for a in sup.alerts() if a.code == "no_safe_ground"]
+    assert len(alerts) == 1 and alerts[0].level == "critical"
+    assert alerts[0].message == "Emergency landing stalled above observed ground"
+    # A persistent stall does not create a new alert on every tick.
+    sup.tick(inputs(t + 0.2, pose=pose, armed=True))
+    assert next(a for a in sup.alerts() if a.code == "no_safe_ground") is alerts[0]
+    # Once it really reaches the pad, emergency landing may disarm.
+    for _ in range(15):
+        t += 0.2
+        actions = sup.tick(inputs(t, pose=(distance, 0, GROUND, 0), armed=True))
+        if Arm(False) in actions:
+            break
+    assert Arm(False) in actions and sup.state == LANDED
+    assert "no_safe_ground" not in [a.code for a in sup.alerts()]
+
+
+def test_emergency_away_from_last_landing_site_uses_unknown_ground_behavior():
+    sup = supervisor()
+    t, _actions = stalled_landing(sup)
+    sup.battery.charge = 0.02
+    pose = (0.21, 0, 1.3, 0)
+    t += 0.2
+    sup.tick(inputs(t, pose=pose, armed=True))
+    assert sup.state == EMERGENCY_LANDING
+    for _ in range(50):
+        t += 0.2
+        actions = sup.tick(inputs(t, pose=pose, armed=True))
+        if Arm(False) in actions:
+            break
+    assert Arm(False) in actions and sup.state == LANDED

@@ -41,6 +41,10 @@ from adapters.landing_ground import LandingCheck
 
 LANDED_REASON = "the drone is landed; take off first"
 TOUCHDOWN_SETTLE_S = 1.0
+TOUCHDOWN_HEIGHT_M = 0.15
+LANDING_STALL_S = 20.0
+LANDING_PROGRESS_M = 0.1
+LANDING_SITE_TOLERANCE_M = 0.2
 RETURN_ATTEMPTS = 3
 
 
@@ -124,6 +128,9 @@ class FlightSupervisor:
         self._landing_site: tuple[float, float, float | None] | None = None
         self._hold_since: float | None = None
         self._touch_since: float | None = None
+        self._descent_z: float | None = None
+        self._descent_since: float | None = None
+        self._landing_stalled = False
         self._resume_exploration = False
         self._relaunch_due = False
         self._return_attempts = 0
@@ -217,7 +224,7 @@ class FlightSupervisor:
         self._clear("no_safe_ground")
         self._resume_exploration = self._resume_exploration or inputs.exploring
         self._landing_site = (site.x, site.y, site.ground_z)
-        self._touch_since = None
+        self._reset_descent()
         self._machine.go(LANDING, inputs.now)
         return None, [
             CancelRoute(),
@@ -301,11 +308,13 @@ class FlightSupervisor:
             self._alert("setpoints_lost", "warn", "Trajectory setpoints lost; hovering")
         else:
             self._clear("setpoints_lost")
-        if state == TAKING_OFF:
-            return self._climb(inputs, dt)
         if state in (LANDING, EMERGENCY_LANDING):
             return self._descend(inputs, dt)
         verdict = self._verdict
+        if verdict.action == LAND_NOW:
+            return self._emergency(inputs, "battery critical")
+        if state == TAKING_OFF:
+            return self._climb(inputs, dt)
         if verdict.warning:
             self._alert(
                 "battery_margin",
@@ -314,8 +323,6 @@ class FlightSupervisor:
             )
         else:
             self._clear("battery_margin")
-        if verdict.action == LAND_NOW:
-            return self._emergency(inputs, "battery critical")
         if verdict.action == RETURN and state == FLYING:
             self._resume_exploration = self._resume_exploration or inputs.exploring
             self._return_attempts = 0
@@ -369,12 +376,19 @@ class FlightSupervisor:
                 if self._resume_exploration:
                     self._resume_exploration = False
                     actions.append(StartExploration())
+        else:
+            self._hold_since = None
         return actions
 
     def _emergency(self, inputs: FlightInputs, why: str):
         x, y, z, yaw = inputs.pose
-        self._landing_site = (x, y, None)
-        self._touch_since = None
+        ground = None
+        if self._landing_site is not None:
+            site_x, site_y, site_ground = self._landing_site
+            if math.hypot(x - site_x, y - site_y) <= LANDING_SITE_TOLERANCE_M:
+                ground = site_ground
+        self._landing_site = (x, y, ground)
+        self._reset_descent()
         self._machine.go(EMERGENCY_LANDING, inputs.now)
         self._alert("emergency_landing", "critical", f"Emergency landing: {why}")
         return [
@@ -384,12 +398,49 @@ class FlightSupervisor:
             self._hold(x, y, z, yaw),
         ]
 
+    def _reset_descent(self) -> None:
+        self._touch_since = None
+        self._descent_z = None
+        self._descent_since = None
+        self._landing_stalled = False
+
     def _descend(self, inputs: FlightInputs, dt: float):
         site_x, site_y, ground = self._landing_site
         x, y, z, _yaw = inputs.pose
         _sx, _sy, z_set, yaw_set = self._setpoint
-        if self.state == LANDING and math.hypot(x - site_x, y - site_y) > 0.2:
+        if self.state == LANDING and (
+            math.hypot(x - site_x, y - site_y) > LANDING_SITE_TOLERANCE_M
+        ):
+            self._reset_descent()
             return [self._hold(site_x, site_y, z_set, yaw_set)]
+        if self._descent_z is None or z <= self._descent_z - LANDING_PROGRESS_M:
+            self._descent_z = z
+            self._descent_since = inputs.now
+            self._landing_stalled = False
+        near_ground = ground is None or (
+            abs(z - ground - self.config.base_height_m) <= TOUCHDOWN_HEIGHT_M
+        )
+        # A low vertical speed also occurs when the drone is blocked in midair.
+        # Observed ground lets us distinguish that from a real touchdown.
+        if (
+            ground is not None
+            and z > ground + self.config.base_height_m + TOUCHDOWN_HEIGHT_M
+            and inputs.now - self._descent_since >= LANDING_STALL_S
+        ):
+            if self.state == LANDING:
+                self._alert(
+                    "no_safe_ground",
+                    "critical",
+                    "Landing stalled above observed ground; hovering",
+                )
+                return self.stop(inputs)
+            if not self._landing_stalled:
+                self._alert(
+                    "no_safe_ground",
+                    "critical",
+                    "Emergency landing stalled above observed ground",
+                )
+                self._landing_stalled = True
         floor = (
             ground + self.config.base_height_m - 0.3
             if ground is not None
@@ -398,7 +449,9 @@ class FlightSupervisor:
         z_next = max(floor, z_set - self.config.descent_mps * dt)
         actions = [self._hold(site_x, site_y, z_next, yaw_set)]
         touching = (
-            z_next < z - 0.2 and abs(inputs.climb_mps) < self.config.touchdown_speed_mps
+            near_ground
+            and z_next < z - 0.2
+            and abs(inputs.climb_mps) < self.config.touchdown_speed_mps
         )
         if not touching:
             self._touch_since = None
@@ -420,6 +473,7 @@ class FlightSupervisor:
             "setpoints_lost",
             "return_retry",
             "return_failed",
+            "no_safe_ground",
         ):
             self._clear(code)
         home = inputs.home
