@@ -795,9 +795,10 @@ MGG integration contract (requires the matching MGG no-go consumer):
 
 TTL transport uses host wall time (bounded to 600 s on receipt); keep adapter
 host clocks synchronized. The receiver uses monotonic time after receipt. A
-missing authority at receipt skips that report and logs it; a retained report
-is available to a new subscriber, but a disconnected or unsurveyed robot cannot
-be promised terrain protection. This is planning memory, not a replacement for
+report received before authority is retained until its receipt-time expiry and
+projected when authority becomes available. A transient authority gap holds only
+previously valid projections, bounded by that same TTL; a disconnected or
+unsurveyed robot cannot be promised terrain protection. This is planning memory, not a replacement for
 the live tilt guard or controller collision checking.
 
 ### Planner-grid freshness
