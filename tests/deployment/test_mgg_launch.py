@@ -689,3 +689,20 @@ def test_adapter_reach_covers_mgg_radius_and_the_largest_footprint(launch_module
         for spec in robot_profiles().values()
     )
     assert terrain_exclusions.DEFAULT_NO_GO_REACH_M >= radius + half_diagonal
+
+
+def test_sim_cell_rise_is_enabled_below_platform_step_capability(
+    launch_module, monkeypatch, tmp_path
+):
+    fleet_module = load_fleet_launch(monkeypatch, tmp_path, "mgg_cell_rise")
+    assert fleet_module.MAX_FOOTPRINT_CELL_RISE_M == {
+        "scout_mini": 0.075, "bunker": 0.12, "spot": 0.25,
+    }
+    planners = [
+        node.parameters[-1]
+        for node in fleet_module.generate_launch_description()
+        if getattr(node, "package", "") == "mgg_ros"
+    ]
+    assert [p["PlanningParams.max_footprint_cell_rise"] for p in planners] == (
+        pytest.approx([0.12, 0.25])
+    )
