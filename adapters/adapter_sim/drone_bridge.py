@@ -87,7 +87,7 @@ from adapters.drone_retreat import BreadcrumbRetreat
 from adapters.ego_route import ARRIVED, EGO_STARTING, FAILED, NEXT, EgoRoute
 from adapters.ego_route import ego_waypoints, plan_cruise_equivalent_m
 from adapters.flight_state import AIRBORNE, FLYING, LANDED, RETURNING
-from adapters.latest_request import LatestRequest
+from adapters.latest_request import LatestRequest, publisher_identity
 from adapters.flight_supervisor import (
     Arm,
     CancelRoute,
@@ -324,8 +324,10 @@ class DroneBridge(RobotBridge):
         self._reach_sent: tuple[float, float] | None = None
         self._region_active = False
         self._mgg_requests = self._create_mgg_requests(node, ns)
-        # On the pad: out of MGG's auction too, until a take-off rejoins it.
+        # On the pad: out of MGG's auction too, until a take-off rejoins it;
+        # and no region an earlier adapter may have left in a running MGG.
         self._call_leave_fleet(True)
+        self._call_region(False, None, None)
         node.create_subscription(
             String, f"{ns}/ego/planning/fsm_state", self._on_ego_state, latched
         )
@@ -374,16 +376,25 @@ class DroneBridge(RobotBridge):
         def warn(text):
             node.get_logger().warn(f"[{self.id}] MGG {text}")
 
-        def requested(name, srv_type, build):
-            client = node.create_client(srv_type, f"{ns}/mgg/{name}")
-            return LatestRequest(name, client, build, warn)
+        # The running planner: the endpoint of the tour it publishes.
+        restart_key = publisher_identity(node, f"{ns}/mgg/tour")
 
-        self._leave_request = requested("leave_fleet", SetBool, leave)
+        def requested(name, srv_type, build, initial):
+            client = node.create_client(srv_type, f"{ns}/mgg/{name}")
+            return LatestRequest(
+                name, client, build, warn, initial=initial, restart_key=restart_key
+            )
+
+        # What a planner starts with: in the fleet, no region, no target.
+        self._leave_request = requested("leave_fleet", SetBool, leave, False)
         self._region_request = requested(
-            "set_exploration_region", PlannerSetExplorationRegion, region
+            "set_exploration_region",
+            PlannerSetExplorationRegion,
+            region,
+            (False, None, None),
         )
         self._target_request = requested(
-            "set_exploration_target", PlannerSetExplorationTarget, target
+            "set_exploration_target", PlannerSetExplorationTarget, target, None
         )
         return (self._leave_request, self._region_request, self._target_request)
 

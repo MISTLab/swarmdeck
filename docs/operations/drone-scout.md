@@ -702,11 +702,23 @@ The drone adapter (`adapters/adapter_sim/drone_bridge.py`) and the MGG launch
 | `set_exploration_region` | `mgg_msgs/PlannerSetExplorationRegion` | "Explore here": the box around the point; cleared when the task ends |
 | `set_exploration_target` | `mgg_msgs/PlannerSetExplorationTarget` | "Explore here": the point; cleared with the region |
 
-The three services are states: `adapters/latest_request.py` keeps one call in
-flight per service, sends only the latest wanted value, confirms it by the
-reply's `success`, retries a refusal, an error or no reply in 5 s with a
-backoff doubling from 0.5 s to 8 s (logging each distinct reason once), and
-sends the value again when a restarted planner's service comes back.
+The three services are states, each reconciled by `adapters/latest_request.py`:
+- **One call at a time**, carrying the latest wanted value. A call unanswered
+  after 5 s is logged and still waited for (it may yet be applied); it is
+  given up after 30 s, or after 20 s once the planner it went to is gone.
+- **Confirmation** is a `success` reply from the planner the call went to.
+  An unanswered or failed call leaves the planner's value unknown, so the
+  wanted value is sent again even if it was confirmed before. A refusal or
+  an error is retried with a backoff doubling from 0.5 s to 8 s, each
+  distinct reason logged once.
+- **Restarts.** The planner is identified by the endpoint of its
+  `/<robot>/mgg/tour` publisher. A new one holds MGG's start values (in the
+  fleet, no region, no target) and is sent anything else wanted; a reply
+  from the old one confirms nothing. The first planner seen is told the
+  wanted value regardless, since an earlier adapter may have left anything.
+- **No periodic resend.** MGG's handlers are not all idempotent: a repeated
+  target resets the path scoring's turn-back hysteresis, and a repeated leave
+  announces the exit again. Only the region handler is (a tour re-solve).
 
 **The home anchor's startup race.** MGG lifts a drone's home to take-off
 height only if the latest `flight_state` it holds when its first odometry
