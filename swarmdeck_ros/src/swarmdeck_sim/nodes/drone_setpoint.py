@@ -180,7 +180,9 @@ class SetpointRelay:
         # along an unchecked 1 s tangent. Fresh EGO map bounds follow levels.
         z = command.z + min(0.3, max(-0.3, command.vz * lead))
         if self._band is not None and now - self._band[2] <= 1.0:
-            z = min(self._band[1], max(self._band[0], z))
+            low = min(command.z, self._band[0])
+            high = max(command.z, self._band[1])
+            z = min(high, max(low, z))
         return (
             Setpoint(
                 command.x + command.vx * lead,

@@ -177,3 +177,41 @@ def test_malformed_spline_is_rejected():
 
     with pytest.raises(ValueError):
         EgoTrajectory(1, 0.0, 3, (0, 1), ((0, 0, 1),))
+
+
+@pytest.mark.parametrize(
+    "band, vz, expected",
+    [
+        ((4.0, 6.0), 3.0, 2.3),
+        ((4.0, 6.0), -3.0, 2.0),
+        ((-5.0, -3.0), -3.0, 1.7),
+        ((-5.0, -3.0), 3.0, 2.0),
+    ],
+)
+def test_fallback_never_jumps_to_a_band_that_shifted_away(band, vz, expected):
+    relay = SetpointRelay(lead_s=1.0)
+    relay.set_source(SOURCE_EGO, 0.0)
+    relay.flight_band(*band, 0.0)
+    relay.ego_command(EgoCommand(0, 0, 2.0, 0, 0, vz, 0, 1), 0.0)
+    assert relay.output(0.1)[0].z == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("stamp", [99.9, 102.51])
+def test_a_matching_id_outside_the_splines_time_window_uses_fallback(stamp):
+    from drone_setpoint import EgoTrajectory
+
+    relay = SetpointRelay(lead_s=1.0, timeout_s=0.5)
+    relay.set_source(SOURCE_EGO, 0.0)
+    relay.trajectory(
+        EgoTrajectory(
+            7,
+            100.0,
+            3,
+            (0, 0, 0, 0, 2, 2, 2, 2),
+            ((0, 0, 1), (0, 0, 1), (2, 0, 1), (2, 0, 1)),
+        )
+    )
+    relay.ego_command(EgoCommand(10, 0, 2, 1, 0, 3, 0, 7, stamp), 0.0)
+    target, status = relay.output(0.1)
+    assert status == STATUS_EGO
+    assert (target.x, target.z) == pytest.approx((11.0, 2.3))
