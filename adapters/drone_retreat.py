@@ -91,6 +91,8 @@ class BreadcrumbRetreat:
         if not self.targets:
             return self._stop()
         # A tracking excursion is not permission to cut across unknown space.
-        if math.dist(pos, self.targets[0]) > 0.3:
+        distance = math.dist(pos, self.targets[0])
+        if distance > 0.3:
             return self._stop("left the recorded corridor")
-        return self.targets[0]
+        fraction = min(1.0, 0.2 / distance)
+        return tuple(a + (b - a) * fraction for a, b in zip(pos, self.targets[0]))

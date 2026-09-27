@@ -58,3 +58,13 @@ def test_denied_without_a_recent_continuous_safe_corridor():
             r.record(now, pos, safe=safe)
         assert not r.begin(2.0, (1, 0, 1.2), 7)
         assert r.done and r.reason
+
+
+def test_each_command_is_within_point_two_metres_of_actual_odometry():
+    r = BreadcrumbRetreat()
+    for i in range(5):
+        r.record(i * 0.1, (i * 0.2, 0, 1.2), safe=True)
+    pos = (1.0, 0, 1.2)
+    assert r.begin(0.8, pos, 1)
+    target = r.tick(1.2, (0.85, 0, 1.2), 1, 1.2, False)
+    assert math.dist((0.85, 0, 1.2), target) <= 0.2 + 1e-9

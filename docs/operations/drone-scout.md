@@ -615,3 +615,49 @@ a new owner, persistent contact, no progress or the 8 s deadline ends it in
 a hover. A denied/aborted retreat raises `retreat_failed` for operator back-off;
 a completed retreat fails the old route for a fresh replan. Historical passage
 is not a guarantee against newly moved obstacles.
+
+### Ceiling investigation and re-flight (2026-09-27, tuf)
+
+Baseline EGO `a20da68`, scripted Step-9 goal sequence: four goals reached,
+then a ceiling contact on the fifth at truth (2.54, 0.43, 3.49). Recorded
+B-spline 12 rose to odom z 4.117: a receipt-ordered replay through the fork's
+GridMap found 31/51 samples unknown, none inflated-occupied. Its high point
+was about 55° above the drone's lidar origin, outside the ±45° scan. The
+relay's tangent lead requested z 5.39. This confirms an unseen-space planning
+failure, compounded by unchecked lead, rather than only unsafe goal placement.
+
+Final EGO `d70d559` (including a full-spline band check after optimization),
+ARGoS `90a4c804`, default 3 m/s, lead 1 s, GPU/drifting odometry:
+
+| Flight | Reached | Airborne contacts | Minimum mesh clearance above / below / sides (m) |
+|---|---:|---:|---|
+| Baseline, Step-9 goals into the first tunnel | 4/5 | ceiling contact | approximately 0 / 1.484 / −0.044 |
+| Final, odom (26,0,1.3) → (2,0,1.3) → (26,0,1.3) | **3/3** | **0** | **1.719 / 1.176 / 1.484** |
+
+The final flight traversed about 74 m in 39.9 s: command rate 100 Hz, p99 gap
+10.8 ms, p99 age 1.05 ms; replanning 0.93 Hz. Take-off, hover, landing and
+sensor-rate gates passed. Each stack was brought down; no pruning.
+
+Clearances are computed from ground-truth poses and the actual Jolt collision
+mesh, not lidar: up/down centre rays minus 0.125 m, and 72 horizontal rays
+minus the conservative 0.354 m radius. They are directional sampled-envelope
+estimates, not exact oriented body-to-mesh separation. The baseline side
+estimate is negative near the curved ceiling; the actual contact is confirmed
+by ARGoS. **The routes/heights differ**, so this is not a controlled numerical
+clearance comparison on the same trajectory.
+
+An intermediate run with the exact old goal list reached only 2/5, without
+an airborne contact: EGO's optimized endpoint stopped 0.94 m short of the
+third goal and went to WAIT_TARGET. The old tangent lead had overshot that
+endpoint. This upstream endpoint/progress defect is not repaired here. Old
+goals outside the enforced band must be replanned, not forced through it.
+One other run was invalidated when a concurrent ground lane replaced the
+compose stack; it is excluded. Subsequent flights held the shared tuf stack
+lock. Occupied-start recovery has real-planner FSM and adapter/helper tests;
+it was **not** exercised against a live physical contact in the final flight.
+
+Evidence and complete commit/test accounting:
+`.superpowers/sdd/2026-09-25-drone-scout/ego-ceiling-report.md` in the controller
+checkout, with `ego-ceiling-evidence/` (bags, extraction/replay tools, mesh
+clearance calculations, logs). Final checks: 28 EGO gtests, 15 FSM scenarios,
+1916 SwarmDeck tests (7 skipped), and 468 deployment/autonomy tests.
