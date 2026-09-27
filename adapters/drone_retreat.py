@@ -24,6 +24,7 @@ class BreadcrumbRetreat:
             self.history.clear()  # never interpolate back through an unsafe gap
             return
         if self.history and math.dist(self.history[-1][1], pos) < 0.03:
+            self.history[-1] = (now, self.history[-1][1])
             return
         self.history.append((now, tuple(pos)))
 

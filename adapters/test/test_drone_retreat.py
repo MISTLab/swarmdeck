@@ -88,3 +88,13 @@ def test_only_persistent_contact_aborts_and_a_transient_tick_resets_the_clock():
     assert r.tick(4.9, (0.7, 0, 1.2), 7, 4.9, True) is not None
     assert r.tick(5.01, (0.65, 0, 1.2), 7, 5.01, True) is None
     assert r.done and r.reason == "persistent contact"
+
+
+def test_hover_refreshes_the_last_safe_crumb_without_erasing_its_anchor():
+    r = BreadcrumbRetreat()
+    r.record(0.0, (1.0, 0, 1.2), safe=True)
+    r.record(6.0, (1.01, 0, 1.2), safe=True)
+    assert list(r.history) == [(6.0, (1.0, 0, 1.2))]
+    # A short subsequent move can retreat to that freshly observed hover.
+    assert r.begin(6.1, (1.4, 0, 1.2), 1)
+    assert r.targets[-1] == pytest.approx((1.0, 0, 1.2))
