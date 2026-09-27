@@ -321,20 +321,71 @@ def test_slow_descent_progress_restarts_the_landing_stall_window():
     assert "no_safe_ground" not in [a.code for a in sup.alerts()]
 
 
-@pytest.mark.parametrize("offset, disarms", [(0.14, True), (0.16, False)])
-def test_known_ground_touchdown_requires_proximity(offset, disarms):
+@pytest.mark.parametrize("emergency", [False, True])
+@pytest.mark.parametrize(
+    "offset, disarms", [(0.14, True), (-0.12, True), (-0.2, False), (0.16, False)]
+)
+def test_known_ground_touchdown_requires_proximity(offset, disarms, emergency):
     sup = supervisor()
     t = fly(sup)
     pose = (0, 0, GROUND + offset, 0)
     sup.land(inputs(t, pose=pose), SAFE)
+    if emergency:
+        sup.stop(inputs(t, pose=pose))
+        sup.battery.charge = 0.02
+        t += 0.2
+        sup.tick(inputs(t, pose=pose, armed=True))
+        assert sup.state == EMERGENCY_LANDING
     did_disarm = False
-    for _ in range(50):
+    for _ in range(150):
         t += 0.2
         actions = sup.tick(inputs(t, pose=pose, armed=True))
         if Arm(False) in actions:
             did_disarm = True
             break
+        if sup.state == FLYING:
+            break
     assert did_disarm is disarms
+    if disarms:
+        assert sup.state == LANDED
+    else:
+        assert sup.state == (EMERGENCY_LANDING if emergency else FLYING)
+        alert = next(a for a in sup.alerts() if a.code == "no_safe_ground")
+        assert alert.level == "critical"
+        assert "stalled" in alert.message
+
+
+def test_sideways_landing_approach_stalls_even_at_the_sites_ground_height():
+    sup = supervisor()
+    t = fly(sup)
+    pose = (2, 0, GROUND, 0)
+    sup.land(inputs(t, pose=pose), SAFE)
+    sup.tick(inputs(t + 0.2, pose=pose, armed=True))
+    actions = sup.tick(inputs(t + 20.3, pose=pose, armed=True))
+    assert sup.state == FLYING
+    assert holds(actions) == [Hold(*pose)]
+    assert Arm(False) not in actions
+    assert (
+        next(a for a in sup.alerts() if a.code == "no_safe_ground").level == "critical"
+    )
+
+
+def test_touchdown_requires_a_fresh_settle_after_sideways_drift():
+    sup = supervisor()
+    t = fly(sup)
+    sup.land(inputs(t), SAFE)
+    # The setpoint is below the stationary drone: touchdown settling starts.
+    actions = sup.tick(inputs(t + 0.8, armed=True))
+    assert Arm(False) not in actions
+    actions = sup.tick(inputs(t + 1.2, pose=(0.21, 0, GROUND, 0), armed=True))
+    assert Arm(False) not in actions
+    # Returning after the old settle deadline must not disarm immediately.
+    actions = sup.tick(inputs(t + 2.0, armed=True))
+    assert Arm(False) not in actions and sup.state == LANDING
+    actions = sup.tick(inputs(t + 2.8, armed=True))
+    assert Arm(False) not in actions
+    actions = sup.tick(inputs(t + 3.1, armed=True))
+    assert Arm(False) in actions and sup.state == LANDED
 
 
 @pytest.mark.parametrize("distance", [0.0, 0.2])

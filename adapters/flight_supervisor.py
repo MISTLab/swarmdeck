@@ -419,6 +419,7 @@ class FlightSupervisor:
         site_x, site_y, ground = self._landing_site
         x, y, z, _yaw = inputs.pose
         _sx, _sy, z_set, yaw_set = self._setpoint
+        off_site = math.hypot(x - site_x, y - site_y) > LANDING_SITE_TOLERANCE_M
         if self._descent_z is None or z <= self._descent_z - LANDING_PROGRESS_M:
             self._descent_z = z
             self._descent_since = inputs.now
@@ -428,7 +429,9 @@ class FlightSupervisor:
         )
         # A low vertical speed also occurs when the drone is blocked in midair.
         # Observed ground lets us distinguish that from a real touchdown.
-        if not near_ground and inputs.now - self._descent_since >= LANDING_STALL_S:
+        if (
+            off_site or not near_ground
+        ) and inputs.now - self._descent_since >= LANDING_STALL_S:
             if self.state == LANDING:
                 self._alert(
                     "no_safe_ground",
@@ -447,12 +450,13 @@ class FlightSupervisor:
                     "Emergency landing stalled away from observed ground",
                 )
                 self._landing_stalled = True
-        if self.state == LANDING and (
-            math.hypot(x - site_x, y - site_y) > LANDING_SITE_TOLERANCE_M
-        ):
+        if self.state == LANDING and off_site:
+            self._touch_since = None
             return [self._hold(site_x, site_y, z_set, yaw_set)]
+        # Keep the target more than 0.2 m below every pose in the +/-0.15 m
+        # touchdown band, including a pose below the observed ground.
         floor = (
-            ground + self.config.base_height_m - 0.3
+            ground + self.config.base_height_m - 0.4
             if ground is not None
             else -math.inf
         )
