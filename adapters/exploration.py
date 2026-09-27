@@ -286,10 +286,27 @@ def _planar_xy(pose):
     return (x, y) if math.isfinite(x) and math.isfinite(y) else None
 
 
+# `stop(end=AWAIT_PLANNER_END)`: MGG's empty path stopped the session; its
+# end is MGG's terminal status, still to come.
+AWAIT_PLANNER_END = object()
+
+
+@dataclass(frozen=True)
+class ExplorationEnds:
+    """How exploration's sessions ended, read in one step (end_state)."""
+
+    active: bool
+    awaiting_terminal: bool
+    ended: int
+    end: tuple | None
+
+
 class MggExploration:
     # How sessions end (see __init__), also for instances built without it.
     ended = 0
     end = None
+    awaiting_terminal = False
+    _end_lock = threading.Lock()
 
     def __init__(self, bridge, config):
         from std_srvs.srv import Trigger
@@ -302,7 +319,11 @@ class MggExploration:
         self.awaiting_terminal = False
         # How sessions end, recorded as they do: `ended` counts the ends,
         # `end` is the latest (status, the planner's reason, reported by the
-        # planner rather than stopped by the adapter).
+        # planner rather than stopped by the adapter). With `active` and
+        # `awaiting_terminal` they change together under _end_lock, and are
+        # read together through end_state(): a reader on another thread (the
+        # drone's region task) never sees half an end.
+        self._end_lock = threading.Lock()
         self.ended = 0
         self.end = None
         self.status = "idle"
@@ -489,6 +510,20 @@ class MggExploration:
             return default
         return min(upper, max(lower, parsed))
 
+    def end_state(self) -> ExplorationEnds:
+        with self._end_lock:
+            return ExplorationEnds(
+                self.active, self.awaiting_terminal, self.ended, self.end
+            )
+
+    def drop_awaited_terminal(self) -> bool:
+        """Give up on MGG's terminal status after an empty path (it did not
+        come); True if one was awaited."""
+        with self._end_lock:
+            awaited = self.awaiting_terminal
+            self.awaiting_terminal = False
+            return awaited
+
     def start(self):
         if self.active:
             return
@@ -519,9 +554,10 @@ class MggExploration:
         self.replan_requested_generation = -1
         self.replan_requested_recovery = False
         self._clear_controller_replan()
-        self.awaiting_terminal = False
-        self.status = "starting"
-        self.active = True
+        with self._end_lock:
+            self.awaiting_terminal = False
+            self.status = "starting"
+            self.active = True
         self.deadline = time.monotonic() + 30.0
         try:
             self.pending = self.start_client.call_async(self.request_type())
@@ -582,18 +618,39 @@ class MggExploration:
             self.warn(f"{request_kind} failed: {exc}")
             self.stop(status="blocked" if request_kind == "replan" else "stopped")
 
-    def stop(self, *, notify_planner=True, status="stopped", cancel_navigation=True):
-        self.status = status
+    def stop(
+        self,
+        *,
+        notify_planner=True,
+        status="stopped",
+        cancel_navigation=True,
+        end=None,
+    ):
+        """Stop the session. `end`: None, the adapter's own stop, recorded
+        as such; AWAIT_PLANNER_END, MGG's empty path (the end is its status,
+        to come); or MGG's whole end (status, reason, True), recorded even
+        after an empty path. The record, the end count and the flags change
+        in one step, before anything that can block."""
         if status in ("complete", "locally_exhausted"):
             self.reason = None
-        self.awaiting_terminal = False
         # Disable intake before touching ROS: a late service response or path
         # cannot re-arm exploration after Stop All or manual control.
-        was_active = self.active
-        if was_active:
-            self.ended += 1
-            self.end = (status, None, False)
-        self.active = False
+        with self._end_lock:
+            self.status = status
+            was_active = self.active
+            awaited = self.awaiting_terminal
+            if end is AWAIT_PLANNER_END:
+                self.awaiting_terminal = was_active
+            else:
+                self.awaiting_terminal = False
+                if end is not None:
+                    if was_active or awaited:
+                        self.ended += 1
+                        self.end = end
+                elif was_active:
+                    self.ended += 1
+                    self.end = (status, None, False)
+            self.active = False
         self.generation += 1
         self._log_timing(self.timing.finish(status))
         self.pending_plan = None
@@ -887,11 +944,12 @@ class MggExploration:
                     if state == "complete" and self.coordinator is not None
                     else state
                 )
-                self.stop(notify_planner=False, status=terminal)
-                self.awaiting_terminal = False
-                # MGG's report: it replaces an empty path's provisional end.
                 detail = report.get("reason")
-                self.end = (terminal, detail if isinstance(detail, str) else None, True)
+                self.stop(
+                    notify_planner=False,
+                    status=terminal,
+                    end=(terminal, detail if isinstance(detail, str) else None, True),
+                )
         elif (
             state in ("starting", "exploring", "waiting")
             and self.active
@@ -939,9 +997,9 @@ class MggExploration:
             return
         if not path.poses:
             # Stop immediately without sending pci_stop back: the accompanying
-            # status topic distinguishes exhaustion from blocked planning.
-            self.stop(notify_planner=False, status="stopped")
-            self.awaiting_terminal = True
+            # status topic distinguishes exhaustion from blocked planning, and
+            # is the session's end.
+            self.stop(notify_planner=False, status="stopped", end=AWAIT_PLANNER_END)
             return
         received_at = self.timing.clock()
         try:

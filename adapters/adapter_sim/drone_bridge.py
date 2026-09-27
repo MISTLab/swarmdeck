@@ -923,7 +923,7 @@ class DroneBridge(RobotBridge):
             # already running goes on; otherwise exploration starts.
             task.phase = RUNNING
             task.applied = self._observed_generation()
-            task.ends_seen = getattr(exploration, "ended", 0)
+            task.ends_seen = self._exploration_ends().ended
             task.deadline = None
             if exploration.active is not True:
                 self._restart_region_exploration(task, now)
@@ -970,7 +970,10 @@ class DroneBridge(RobotBridge):
         exploration = self.exploration
         log = self.node.get_logger()
         self._follow_restart(task)
-        if getattr(exploration, "awaiting_terminal", False) is True:
+        # One read of how exploration's sessions ended: its callbacks run on
+        # the ROS thread, and change these together (end_state).
+        ends = self._exploration_ends()
+        if ends.awaiting_terminal:
             return []
         if task.completion_wait is not None:
             if self._planned_under_region(task):
@@ -986,10 +989,9 @@ class DroneBridge(RobotBridge):
             )
             self._restart_region_exploration(task, now)
             return []
-        ended = getattr(exploration, "ended", 0)
-        if ended != task.ends_seen:
-            task.ends_seen = ended
-            status, reason, by_planner = exploration.end
+        if ends.ended != task.ends_seen:
+            task.ends_seen = ends.ended
+            status, reason, by_planner = ends.end
             if by_planner and status in REGION_EXPLORED:
                 if self._planned_under_region(task):
                     log.info(f"[{self.id}] the region is explored; back to scouting")
@@ -1008,7 +1010,7 @@ class DroneBridge(RobotBridge):
                 "hovering out of the fleet"
             )
             return self._end_region(inputs, resume_scouting=False)
-        if exploration.active is True:
+        if ends.active:
             task.deadline = None
             return []
         if task.deadline is None:
@@ -1022,6 +1024,9 @@ class DroneBridge(RobotBridge):
         return self._roll_back_region(
             task, inputs, f"exploration could not start ({status}{detail})"
         )
+
+    def _exploration_ends(self):
+        return self.exploration.end_state()
 
     def _restart_region_exploration(self, task: "RegionTask", now: float) -> None:
         task.deadline = now + EXPLORATION_START_WAIT_S

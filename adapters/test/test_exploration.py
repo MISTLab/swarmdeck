@@ -1438,34 +1438,72 @@ def test_every_end_of_a_session_is_recorded_with_who_reported_it():
     """The drone's "Explore here" classifies an end from these records, not
     from sampling `active` (Task 19 review r2 F3): `ended` counts ends, and
     `end` is the latest (status, the planner's reason, reported by the
-    planner). MGG's report replaces the empty path's provisional end."""
+    planner). An empty path records no end of its own: it awaits MGG's
+    status, which is the end (review r3 finding 2)."""
     import json
 
     for status_first in (True, False):
         _, explorer = rig()
         explorer.start()
-        assert explorer.ended == 0 and explorer.end is None
+        state = explorer.end_state()
+        assert (state.ended, state.end) == (0, None)
         message = NS(
             data=json.dumps(
                 {"state": "complete", "stamp_ns": 3000000000, "reason": "done"}
             )
         )
-        calls = [
-            lambda: explorer.on_status(message),
-            lambda: explorer.on_path(path(stamp=2, empty=True)),
-        ]
-        for call in calls if status_first else reversed(calls):
-            call()
-        assert explorer.ended == 1
-        assert explorer.end == ("complete", "done", True)
+        if not status_first:
+            explorer.on_path(path(stamp=2, empty=True))
+            state = explorer.end_state()
+            assert not state.active and state.awaiting_terminal
+            assert (state.ended, state.end) == (0, None)
+        explorer.on_status(message)
+        if status_first:
+            explorer.on_path(path(stamp=2, empty=True))
+        state = explorer.end_state()
+        assert (state.ended, state.end) == (1, ("complete", "done", True))
+        assert not state.active and not state.awaiting_terminal
         explorer.start_client.call_async.return_value = Future()
         explorer.pending = None
         explorer.start()
         explorer.stop()  # the adapter's own stop
-        assert explorer.ended == 2 and explorer.end == ("stopped", None, False)
+        state = explorer.end_state()
+        assert (state.ended, state.end) == (2, ("stopped", None, False))
     _, explorer = rig()
     explorer.stop()  # nothing running: nothing ended
-    assert explorer.ended == 0
+    assert explorer.end_state().ended == 0
+
+
+def test_a_planner_end_is_published_whole_while_its_stop_blocks():
+    """Review r3 finding 2: MGG's terminal status stops the session, and
+    that stop can block (cancelling navigation waits for the goal lock a
+    command worker holds). A reader meanwhile sees either no end yet or the
+    planner's whole end, never a provisional adapter end."""
+    import json
+    import threading
+
+    bridge, explorer = rig()
+    explorer.start()
+    reached = threading.Barrier(2, timeout=2.0)
+    release = threading.Event()
+
+    def cancel_goal():
+        reached.wait()
+        release.wait(2.0)
+
+    bridge.cancel_goal.side_effect = cancel_goal
+    message = NS(
+        data=json.dumps({"state": "complete", "stamp_ns": 3000000000, "reason": "x"})
+    )
+    callback = threading.Thread(target=explorer.on_status, args=(message,))
+    callback.start()
+    reached.wait()  # the status callback is inside its stop, blocked
+    state = explorer.end_state()
+    release.set()
+    callback.join(2.0)
+    assert not callback.is_alive()
+    assert (state.ended, state.end) == (1, ("complete", "x", True))
+    assert not state.active
 
 
 def test_pci_answering_a_stop_is_recorded_as_its_reason():

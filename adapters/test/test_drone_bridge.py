@@ -1845,11 +1845,26 @@ class FakeExploration:
 
     def finish(self, status, reason=None):
         """MGG ends the session (its empty path and terminal status)."""
-        if self.active:
+        if self.active or self.awaiting_terminal:
             self.ended += 1
+            self.end = (status, reason, True)
         self.active = False
+        self.awaiting_terminal = False
         self.status = status
-        self.end = (status, reason, True)
+
+    awaiting_terminal = False
+
+    def end_state(self):
+        from adapters.exploration import ExplorationEnds
+
+        return ExplorationEnds(
+            self.active, self.awaiting_terminal, self.ended, self.end
+        )
+
+    def drop_awaited_terminal(self):
+        awaited = self.awaiting_terminal
+        self.awaiting_terminal = False
+        return awaited
 
 
 def explored(bridge, status="complete"):
@@ -2875,3 +2890,47 @@ def test_a_flight_tick_cannot_rejoin_between_the_takeover_and_the_stop(
     assert bridge.supervisor.operator_task is None
     assert not bridge.exploration.active
     assert not bridge.in_fleet and bridge.mgg.leave.state is True
+
+
+# ------------------------------------------------ Task 19 fix round 4
+
+
+def test_a_planner_completion_racing_a_command_worker_is_counted_as_explored(
+    drone_module, sim_module, monkeypatch
+):
+    """Review r3 finding 2: a command worker holds the goal lock and steps
+    the region task while MGG's terminal status is handled on the ROS
+    thread, whose stop waits for that lock to cancel navigation. The worker
+    must see the planner's whole end (explored), not a provisional adapter
+    end (which would end the task without scouting)."""
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = with_mgg(make_bridge(drone_module, sim_module))
+    explorer, status, _path = real_exploration(bridge)
+    bridge.exploration = explorer
+    bridge.flight_command("explore_region", goal=HERE)
+    assert explorer.active
+    bridge.mgg.sim.plan()  # MGG plans under the region
+    reached = threading.Barrier(2, timeout=2.0)
+
+    def cancel_goal():
+        explorer.bridge.cancel_goal.side_effect = None  # only this stop waits
+        reached.wait()
+        with bridge._goal_lock:
+            pass
+
+    explorer.bridge.cancel_goal.side_effect = cancel_goal
+    callback = threading.Thread(target=status, args=("complete",))
+    with bridge._goal_lock:  # the command worker
+        callback.start()
+        reached.wait()  # the status callback waits for the worker's lock
+        clock[0] += 0.2
+        bridge._flight_tick()  # the worker steps the region task
+    callback.join(2.0)
+    assert not callback.is_alive()
+    for _ in range(5):
+        clock[0] += 0.2
+        bridge._flight_tick()
+    # Explored: back in the fleet and scouting (not hovering out of it).
+    assert region_task(bridge) is None
+    assert bridge.in_fleet and bridge.mgg.leave.state is False
+    assert explorer.active
