@@ -1,0 +1,434 @@
+"""The drone's flight orchestration (drone scout design §4).
+
+Take-off: arm, climb to `takeoff_height_m` above the ground it stood on, hold
+`takeoff_hold_s`, then fly; exploration resumes only if the drone was
+exploring when it last left. Landing: move over a safe observed spot, descend
+slowly, disarm on touchdown; at home the battery recharges, and with
+`battery.auto_relaunch` the drone takes off again. Every tick the battery
+drains and the return budget is checked: at or below the time needed to get
+home the drone stops exploring, leaves the fleet and flies home; at the
+critical level it lands where it is. An operator stop hovers in place; the
+motors are cut only on touchdown.
+
+The supervisor decides; the bridge carries out the actions it returns. No ROS.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+
+from adapters.drone_battery import (
+    LAND_NOW,
+    RETURN,
+    DroneBattery,
+    battery_verdict,
+    time_needed_home,
+)
+from adapters.drone_config import DroneConfig
+from adapters.flight_state import (
+    AIRBORNE,
+    EMERGENCY_LANDING,
+    FLYING,
+    LANDED,
+    LANDING,
+    RETURNING,
+    TAKING_OFF,
+    FlightStateMachine,
+    takeoff_check,
+)
+from adapters.landing_ground import LandingCheck
+
+LANDED_REASON = "the drone is landed; take off first"
+TOUCHDOWN_SETTLE_S = 1.0
+RETURN_ATTEMPTS = 3
+
+
+@dataclass(frozen=True)
+class Hold:
+    x: float
+    y: float
+    z: float
+    yaw: float
+
+
+@dataclass(frozen=True)
+class Arm:
+    armed: bool
+
+
+@dataclass(frozen=True)
+class StopExploration:
+    pass
+
+
+@dataclass(frozen=True)
+class StartExploration:
+    pass
+
+
+@dataclass(frozen=True)
+class FlyHome:
+    pass
+
+
+@dataclass(frozen=True)
+class CancelRoute:
+    pass
+
+
+@dataclass(frozen=True)
+class LeaveFleet:
+    pass
+
+
+@dataclass(frozen=True)
+class RejoinFleet:
+    pass
+
+
+@dataclass(frozen=True)
+class FlightAlert:
+    code: str
+    level: str
+    message: str
+
+
+@dataclass(frozen=True)
+class FlightInputs:
+    now: float
+    pose: tuple[float, float, float, float]
+    speed_mps: float = 0.0
+    climb_mps: float = 0.0
+    armed: bool = False
+    colliding: bool = False
+    exploring: bool = False
+    home: tuple[float, float, float] | None = None
+    home_route_m: float | None = None
+    setpoints_lost: bool = False
+
+
+class FlightSupervisor:
+    def __init__(
+        self, config: DroneConfig, battery: DroneBattery, now: float = 0.0
+    ) -> None:
+        self.config = config
+        self.battery = battery
+        self.operator_task: str | None = None
+        self._machine = FlightStateMachine(now)
+        self._last_now = float(now)
+        self._alerts: dict[str, FlightAlert] = {}
+        self._setpoint: tuple[float, float, float, float] | None = None
+        self._target_z = 0.0
+        self._ground_z: float | None = None
+        self._landing_site: tuple[float, float, float | None] | None = None
+        self._hold_since: float | None = None
+        self._touch_since: float | None = None
+        self._resume_exploration = False
+        self._relaunch_due = False
+        self._return_attempts = 0
+        self._verdict = None
+
+    # ------------------------------------------------------------- queries
+
+    @property
+    def state(self) -> str:
+        return self._machine.state
+
+    def alerts(self) -> list[FlightAlert]:
+        return list(self._alerts.values())
+
+    def route_refusal(self, objective: str) -> str | None:
+        """Why a route cannot be flown now, or None."""
+        state = self.state
+        if state == LANDED:
+            return LANDED_REASON
+        if state == TAKING_OFF:
+            return "the drone is taking off"
+        if state in (LANDING, EMERGENCY_LANDING):
+            return "the drone is landing"
+        if state == RETURNING and objective != "return_home":
+            return "the drone is returning home"
+        return None
+
+    def telemetry(self, now: float, z: float | None = None) -> dict:
+        verdict = self._verdict
+        remaining = (
+            verdict.remaining_s if verdict else self.battery.remaining_flight_s()
+        )
+        recharge = self.battery.recharge_remaining_s(now)
+        return {
+            "state": self.state,
+            "battery_pct": round(self.battery.charge * 100.0, 1),
+            "remaining_s": round(remaining, 1),
+            "needed_home_s": round(verdict.needed_s, 1) if verdict else None,
+            "margin_s": round(verdict.margin_s, 1) if verdict else None,
+            "margin_warning": bool(
+                verdict and verdict.warning and self.state in AIRBORNE
+            ),
+            "recharge_remaining_s": None if recharge is None else round(recharge, 1),
+            "auto_relaunch": self.config.battery.auto_relaunch,
+            "operator_task": self.operator_task,
+            "height_m": (
+                round(z - self.config.base_height_m - self._ground_z, 2)
+                if z is not None and self._ground_z is not None
+                else None
+            ),
+            "alerts": [
+                {"code": a.code, "level": a.level, "message": a.message}
+                for a in self._alerts.values()
+            ],
+        }
+
+    # ------------------------------------------------------------ commands
+
+    def takeoff(self, inputs: FlightInputs, space_above_clear: bool):
+        check = takeoff_check(
+            self.state,
+            self.battery.charge,
+            self.config.battery.takeoff_min,
+            space_above_clear,
+            self.battery.recharge_remaining_s(inputs.now),
+        )
+        if not check.allowed:
+            self._alert("takeoff_refused", "warn", f"Take-off refused: {check.reason}")
+            return check.reason, []
+        self._clear("takeoff_refused")
+        self._clear("recharging")
+        x, y, z, yaw = inputs.pose
+        self._ground_z = z - self.config.base_height_m
+        self._target_z = z + self.config.takeoff_height_m
+        self._hold_since = None
+        self._relaunch_due = False
+        self._machine.go(TAKING_OFF, inputs.now)
+        return None, [Arm(True), self._hold(x, y, z, yaw)]
+
+    def land(self, inputs: FlightInputs, site: LandingCheck):
+        state = self.state
+        if state not in (TAKING_OFF, FLYING, RETURNING):
+            return ("not flying" if state == LANDED else "already landing"), []
+        x, y, z, yaw = inputs.pose
+        if not site.safe:
+            reason = site.reason or "no safe ground below"
+            self._alert("no_safe_ground", "warn", f"Cannot land: {reason}; hovering")
+            if state != FLYING:
+                self._machine.go(FLYING, inputs.now)
+            return reason, [CancelRoute(), StopExploration(), self._hold(x, y, z, yaw)]
+        self._clear("no_safe_ground")
+        self._resume_exploration = self._resume_exploration or inputs.exploring
+        self._landing_site = (site.x, site.y, site.ground_z)
+        self._touch_since = None
+        self._machine.go(LANDING, inputs.now)
+        return None, [
+            CancelRoute(),
+            StopExploration(),
+            LeaveFleet(),
+            self._hold(site.x, site.y, z, yaw),
+        ]
+
+    def operator_return(self, inputs: FlightInputs):
+        """Return Home from the operator; the bridge runs the MGG objective."""
+        if self.state == FLYING:
+            self._resume_exploration = False
+            self._return_attempts = 0
+            self._machine.go(RETURNING, inputs.now)
+            return None, [StopExploration(), LeaveFleet()]
+        if self.state == RETURNING:
+            return None, []
+        return self.route_refusal("return_home") or "not flying", []
+
+    def stop(self, inputs: FlightInputs):
+        """Hover in place. Never cuts the motors."""
+        state = self.state
+        if state not in (TAKING_OFF, FLYING, RETURNING, LANDING):
+            return []
+        if state != FLYING:
+            self._machine.go(FLYING, inputs.now)
+        self._resume_exploration = False
+        x, y, z, yaw = inputs.pose
+        return [CancelRoute(), StopExploration(), self._hold(x, y, z, yaw)]
+
+    def route_finished(
+        self,
+        inputs: FlightInputs,
+        objective: str,
+        succeeded: bool,
+        home_site: LandingCheck | None,
+    ):
+        if self.state != RETURNING or objective != "return_home":
+            return []
+        x, y, z, yaw = inputs.pose
+        if succeeded:
+            self._return_attempts = 0
+            site = home_site or LandingCheck(False, x, y, None, "no check at home")
+            _reason, actions = self.land(inputs, site)
+            return actions
+        self._return_attempts += 1
+        if self._return_attempts < RETURN_ATTEMPTS:
+            self._alert("return_retry", "warn", "Route home failed; retrying")
+            return [FlyHome()]
+        self._alert(
+            "return_failed",
+            "critical",
+            "No route home; hovering until the battery forces a landing in place",
+        )
+        return [self._hold(x, y, z, yaw)]
+
+    # ---------------------------------------------------------------- tick
+
+    def tick(self, inputs: FlightInputs, space_above_clear: bool = False):
+        now = inputs.now
+        dt = max(0.0, now - self._last_now)
+        self._last_now = now
+        self.battery.step(dt, inputs.armed, inputs.speed_mps, inputs.climb_mps)
+        self._verdict = battery_verdict(
+            self.config.battery,
+            self.battery.remaining_flight_s(),
+            self._time_needed(inputs),
+        )
+        state = self.state
+        if state == LANDED:
+            if self.battery.update_recharge(now):
+                self._clear("recharging")
+                self._relaunch_due = self.config.battery.auto_relaunch
+            if not self._relaunch_due:
+                return []
+            _reason, actions = self.takeoff(inputs, space_above_clear)
+            return actions
+        if inputs.colliding and state in (FLYING, RETURNING):
+            self._alert("collision", "critical", "Collision while flying")
+        if inputs.setpoints_lost:
+            self._alert("setpoints_lost", "warn", "Trajectory setpoints lost; hovering")
+        else:
+            self._clear("setpoints_lost")
+        if state == TAKING_OFF:
+            return self._climb(inputs, dt)
+        if state in (LANDING, EMERGENCY_LANDING):
+            return self._descend(inputs, dt)
+        verdict = self._verdict
+        if verdict.warning:
+            self._alert(
+                "battery_margin",
+                "warn",
+                f"Battery margin {verdict.margin_s:.0f} s over the trip home",
+            )
+        else:
+            self._clear("battery_margin")
+        if verdict.action == LAND_NOW:
+            return self._emergency(inputs, "battery critical")
+        if verdict.action == RETURN and state == FLYING:
+            self._resume_exploration = self._resume_exploration or inputs.exploring
+            self._return_attempts = 0
+            self._machine.go(RETURNING, now)
+            self._alert(
+                "low_battery_return",
+                "warn",
+                f"Low battery: returning home ({verdict.remaining_s:.0f} s left, "
+                f"{verdict.needed_s:.0f} s needed)",
+            )
+            return [StopExploration(), LeaveFleet(), FlyHome()]
+        return []
+
+    # ------------------------------------------------------------ internals
+
+    def _alert(self, code: str, level: str, message: str) -> None:
+        self._alerts[code] = FlightAlert(code, level, message)
+
+    def _clear(self, code: str) -> None:
+        self._alerts.pop(code, None)
+
+    def _hold(self, x, y, z, yaw) -> Hold:
+        self._setpoint = (x, y, z, yaw)
+        return Hold(x, y, z, yaw)
+
+    def _time_needed(self, inputs: FlightInputs) -> float:
+        if inputs.home is None:
+            return self.config.battery.reserve_s
+        x, y, z, _yaw = inputs.pose
+        straight = math.dist((x, y, z), inputs.home)
+        ground = self._ground_z if self._ground_z is not None else inputs.home[2]
+        height = max(0.0, z - self.config.base_height_m - ground)
+        return time_needed_home(
+            self.config.battery,
+            inputs.home_route_m,
+            straight,
+            self.config.cruise_mps,
+            self.config.landing_s(height),
+        )
+
+    def _climb(self, inputs: FlightInputs, dt: float):
+        x0, y0, z_set, yaw0 = self._setpoint
+        z_next = min(self._target_z, z_set + self.config.climb_mps * dt)
+        actions = [self._hold(x0, y0, z_next, yaw0)]
+        if inputs.pose[2] >= self._target_z - 0.1:
+            if self._hold_since is None:
+                self._hold_since = inputs.now
+            elif inputs.now - self._hold_since >= self.config.takeoff_hold_s:
+                self._machine.go(FLYING, inputs.now)
+                actions.append(RejoinFleet())
+                if self._resume_exploration:
+                    self._resume_exploration = False
+                    actions.append(StartExploration())
+        return actions
+
+    def _emergency(self, inputs: FlightInputs, why: str):
+        x, y, z, yaw = inputs.pose
+        self._landing_site = (x, y, None)
+        self._touch_since = None
+        self._machine.go(EMERGENCY_LANDING, inputs.now)
+        self._alert("emergency_landing", "critical", f"Emergency landing: {why}")
+        return [
+            CancelRoute(),
+            StopExploration(),
+            LeaveFleet(),
+            self._hold(x, y, z, yaw),
+        ]
+
+    def _descend(self, inputs: FlightInputs, dt: float):
+        site_x, site_y, ground = self._landing_site
+        x, y, z, _yaw = inputs.pose
+        _sx, _sy, z_set, yaw_set = self._setpoint
+        if self.state == LANDING and math.hypot(x - site_x, y - site_y) > 0.2:
+            return [self._hold(site_x, site_y, z_set, yaw_set)]
+        floor = (
+            ground + self.config.base_height_m - 0.3
+            if ground is not None
+            else -math.inf
+        )
+        z_next = max(floor, z_set - self.config.descent_mps * dt)
+        actions = [self._hold(site_x, site_y, z_next, yaw_set)]
+        touching = (
+            z_next < z - 0.2 and abs(inputs.climb_mps) < self.config.touchdown_speed_mps
+        )
+        if not touching:
+            self._touch_since = None
+        elif self._touch_since is None:
+            self._touch_since = inputs.now
+        elif inputs.now - self._touch_since >= TOUCHDOWN_SETTLE_S:
+            actions += self._touchdown(inputs)
+        return actions
+
+    def _touchdown(self, inputs: FlightInputs):
+        x, y, z, _yaw = inputs.pose
+        self._ground_z = z - self.config.base_height_m
+        self._machine.go(LANDED, inputs.now)
+        self.operator_task = None
+        for code in (
+            "emergency_landing",
+            "low_battery_return",
+            "battery_margin",
+            "setpoints_lost",
+            "return_retry",
+            "return_failed",
+        ):
+            self._clear(code)
+        home = inputs.home
+        if home is not None and math.hypot(x - home[0], y - home[1]) <= (
+            self.config.home_tolerance_m
+        ):
+            self.battery.start_recharge(inputs.now)
+            if self.battery.recharge_remaining_s(inputs.now) is not None:
+                self._alert("recharging", "info", "Landed at home: recharging")
+            else:
+                self._relaunch_due = self.config.battery.auto_relaunch
+        return [Arm(False)]
