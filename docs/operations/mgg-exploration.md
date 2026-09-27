@@ -34,7 +34,9 @@ bounded heading penalty, a low-gain handoff, a bounded global search, quarantine
 roadmaps re-admitted, and `no_go_zones`; the run-10 fixes: heading-aligned
 lattice body sweeps, a low-gain handoff the tour no longer blocks (tour cluster
 floor 9000), a robust ground slope, a bounded no-go escape, narrow ends that need
-a way back, and peer frontiers scored from their owner's counts; MOLA grid cells in a flat hash table,
+a way back, and peer frontiers scored from their owner's counts; the keyframe
+source named explicitly (`roadmap_rebuild.graph_solution`, `roadmap_rebuild.robot_id`,
+passed by the launch), with an error when it cannot be read; MOLA grid cells in a flat hash table,
 see [performance](performance.md), and roadmap sharing between planners with live
 transforms, see "Roadmap sharing" below; exploration paths join the roadmap at
 their first linkable pose, and path ends keep room for a ground robot to turn plus
