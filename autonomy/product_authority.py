@@ -228,6 +228,7 @@ def _file_identity(path: Path) -> tuple[int, int, int, int] | None:
 def read_published_product(
     peer_root: str | Path,
     *,
+    product_dir: str | Path = "mola",
     max_bytes: int = MAX_PRODUCT_BYTES,
     attempts: int = DEFAULT_READ_ATTEMPTS,
     retry_pause_s: float = READ_RETRY_PAUSE_S,
@@ -246,7 +247,8 @@ def read_published_product(
     replaces both files atomically, which changes their identity.
     """
 
-    mola_root = Path(peer_root) / "mola"
+    # Product storage can be nested; durable epoch watermarks belong to peer_root.
+    mola_root = Path(peer_root) / product_dir
     index_path, source_path = mola_root / "index.json", mola_root / "source.json"
     identity = (_file_identity(index_path), _file_identity(source_path))
     if memo is not None and None not in identity and memo.get("identity") == identity:

@@ -1572,7 +1572,7 @@ class Bridge(Node):
                 # paired with the frame state of the revision it was built
                 # from; a revision without a product is never advertised.
                 product = read_published_product(
-                    self.root / "planning", memo=self._product_memo
+                    self.root, product_dir="planning/mola", memo=self._product_memo
                 )
                 selected = product_authority_key(self.core, product)
                 if selected is not None:

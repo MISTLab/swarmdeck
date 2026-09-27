@@ -618,3 +618,28 @@ def test_authority_carries_the_frame_the_product_was_built_under(tmp_path):
         )
         is None
     )
+
+
+def test_planning_product_uses_peer_epoch_watermarks_not_product_directory(tmp_path):
+    from autonomy.map_epochs import claim_map_epoch, robot_run_id, write_peer_epochs
+
+    mission = str(uuid.uuid4())
+    epoch = claim_map_epoch(tmp_path, mission, "r0")
+    peer = tmp_path / mission / "r0"
+    epochs = {"r0": epoch, "r1": 0}
+    write_peer_epochs(peer, mission, epochs)
+    value = snapshot(manifest("component:merged", 0, 7))
+    value.update(
+        mission_id=mission,
+        robot_id="r0",
+        robot_map_epoch=epoch,
+        run_id=robot_run_id(mission, "r0", epoch),
+        robot_map_epochs=epochs,
+        participant_robot_ids=["r0", "r1"],
+    )
+    write_product(peer / "planning", value)
+    memo = {}
+    product = read_published_product(peer, product_dir="planning/mola", memo=memo)
+    assert product is not None and product.artifacts[0].revision == 7
+    write_peer_epochs(peer, mission, {**epochs, "r1": 1})
+    assert read_published_product(peer, product_dir="planning/mola", memo=memo) is None
