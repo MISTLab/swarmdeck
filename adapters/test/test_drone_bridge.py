@@ -2401,6 +2401,63 @@ def test_an_operator_takeover_ends_the_region_task_without_scouting(
     bridge._call_leave_fleet.assert_not_called()
 
 
+def test_explore_here_rides_out_a_controller_patience_retry_and_ends_on_terminal_tilt(
+    drone_module, sim_module
+):
+    """planning-refactor's bounded controller recovery inside "Explore here":
+    a patience failure is retried on a fresh MGG plan within the same
+    exploration session, so exploration records no end and the region task
+    goes on; a terminal tilt stops exploration (the adapter's own end, with
+    the trip recorded), and the task ends without scouting."""
+    from concurrent.futures import Future
+
+    from adapters.test.test_exploration import path
+
+    bridge = with_mgg(make_bridge(drone_module, sim_module))
+    explorer, _status, _empty_path = real_exploration()
+    bridge.exploration = explorer
+    controller = explorer.bridge  # the controller exploration drives
+    assert bridge.flight_command("explore_region", goal=HERE) is None
+    explorer.on_path(path(stamp=2))
+    assert explorer.status == "exploring"
+    session = explorer.generation
+    replan = Future()
+    explorer.replan_client.call_async.return_value = replan
+    bridge._call_leave_fleet.reset_mock()
+
+    controller.nav_status = "failed"
+    controller._nav_failure_reason = "Controller patience exceeded; error_code=104"
+    explorer.tick()
+    for _ in range(3):
+        bridge._flight_tick()
+    state = explorer.end_state()
+    assert state.active and state.ended == 0
+    assert explorer.generation == session  # retried, not restarted
+    assert explorer.status == "waiting" and explorer.controller_replan_attempts == 1
+    assert bridge.supervisor.operator_task == "explore_region"
+    assert bridge._region is not None
+    replan.set_result(SimpleNamespace(success=True, message=""))
+    explorer.on_path(path(stamp=3, points=[(0.5, 0.0, 0.0), (1.5, 0.0, 0.0)]))
+    assert explorer.status == "exploring"
+    bridge._flight_tick()
+    assert bridge.supervisor.operator_task == "explore_region"
+
+    controller.nav_status = "failed"
+    controller._nav_failure_reason = (
+        "tilt 32° exceeds the 30° terminal limit (roll -13°, pitch 29°)"
+    )
+    explorer.tick()
+    state = explorer.end_state()
+    assert not state.active and state.ended == 1
+    assert state.end == ("blocked", None, False)
+    explorer.terrain_exclusions.record_trip.assert_called_once_with()
+    bridge._flight_tick()
+    assert bridge.supervisor.operator_task is None
+    bridge._call_region.assert_called_with(False, None, None)
+    bridge._call_leave_fleet.assert_not_called()
+    assert not explorer.active
+
+
 # ------------------------------------------------ Task 19 fix round 1: I5
 
 
