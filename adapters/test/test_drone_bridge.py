@@ -1077,3 +1077,47 @@ def test_an_epoch_advance_while_not_returning_schedules_nothing(
     restore()
     bridge._flight_tick()
     assert workers == [] and bridge._return_retry_generation is None
+
+
+@pytest.mark.parametrize("taken_by", ["cancel", "stalled_claim"])
+def test_cancelling_teleop_holds_where_the_drone_is(
+    drone_module, sim_module, monkeypatch, taken_by
+):
+    """F6: teleop's target ran ahead of a drone held by a wall; a cancel, or
+    a navigation claim whose planning then stalls, replaces it at once with
+    a hold at the drone's pose, and the watchdogs leave that hold alone."""
+    import adapters.runtime as runtime
+
+    clock = fake_clock(monkeypatch, drone_module, runtime)
+    bridge = make_bridge(drone_module, sim_module)
+    bridge._last_link_at = clock[0]
+    bridge.drive(1.0, 0.0)
+    for _ in range(4):
+        clock[0] += 0.1
+        bridge._last_drive_at = bridge._last_link_at = clock[0]
+        bridge._teleop_tick()
+    assert bridge._publish_setpoint.call_args.args[0].x > 1.3
+    if taken_by == "cancel":
+        bridge.cancel_goal()
+    else:
+        ObjectivePlannerLike(bridge).claim_objective("navigate", {"x": 5, "y": 2})
+    bridge._publish_setpoint.assert_called_with(Hold(1.0, 2.0, 1.3, 0.5))
+    bridge._publish_source.assert_called_with("adapter")
+    bridge._publish_setpoint.reset_mock()
+    for _ in range(3):
+        clock[0] += 1.0
+        bridge.apply_pending_drive()
+        bridge._teleop_tick()
+        bridge.drive_watchdog()
+    clock[0] += 10.0
+    bridge.link_watchdog()
+    bridge.stop_teleop()
+    bridge._publish_setpoint.assert_not_called()
+
+
+def test_cancelling_without_teleop_publishes_no_hold(drone_module, sim_module):
+    """The hold is teleop's replacement only; a cancel with no teleop and no
+    route leaves the setpoint (a supervisor's hold, say) as it is."""
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.cancel_goal()
+    bridge._publish_setpoint.assert_not_called()

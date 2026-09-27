@@ -780,7 +780,13 @@ class DroneBridge(RobotBridge):
         """Cancel the goal; navigation or exploration takes over from here
         (objective claims, exploration start), so teleop is retired too."""
         with self._goal_lock:
+            teleop = self._teleop_command is not None or self.teleop.active
             self._retire_teleop()
+            if teleop:
+                # Teleop's last target may lead the drone by up to leash_m
+                # (into a wall), and nothing else replaces it until a route
+                # starts: hold where the drone is.
+                self._hold_here()
             return super().cancel()
 
     def _retire_teleop(self) -> None:
