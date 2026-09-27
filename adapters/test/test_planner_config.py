@@ -230,7 +230,8 @@ def rig(mgg=None, field="leaving", **kwargs):
         field,
         client,
         lambda value: value,
-        getattr(observer, field),
+        observer.snapshot,
+        field,
         logs.append,
         **kwargs,
     )
@@ -268,7 +269,12 @@ def test_nothing_is_confirmed_or_sent_before_mgg_has_published_its_state():
     mgg = SimulatedMgg()
     observer = PlannerConfigObserver()
     leave = Reconciler(
-        "leaving", mgg.leave_client, lambda v: v, observer.leaving, lambda _t: None
+        "leaving",
+        mgg.leave_client,
+        lambda v: v,
+        observer.snapshot,
+        "leaving",
+        lambda _t: None,
     )
     leave.set(False, 0.0)
     run(leave, 0.0, 3.0)
@@ -541,18 +547,41 @@ def test_the_backoff_must_be_positive_and_bounded_above_its_start(backoff):
         rig(backoff_s=backoff)
 
 
+def marks(observer):
+    snapshot = observer.snapshot()
+    return (snapshot.incarnation, snapshot.generation, snapshot.last_plan_generation)
+
+
 def test_the_generation_a_plan_used_is_observed_without_a_new_generation():
     """Contract A2: last_plan_generation, published when a plan answered
     under a newer configuration than the last one."""
     mgg, observer, region, _logs = rig(field="region")
-    assert observer.snapshot() == (mgg.incarnation, 1, 0)
+    assert marks(observer) == (mgg.incarnation, 1, 0)
     region.set(BOX, 0.0)
-    assert observer.snapshot() == (mgg.incarnation, 2, 0)
+    assert marks(observer) == (mgg.incarnation, 2, 0)
     published = len(mgg.futures)
     mgg.plan()
-    assert observer.snapshot() == (mgg.incarnation, 2, 2)
+    assert marks(observer) == (mgg.incarnation, 2, 2)
     mgg.plan()  # the same configuration again: nothing new
-    assert observer.snapshot() == (mgg.incarnation, 2, 2)
+    assert marks(observer) == (mgg.incarnation, 2, 2)
     assert len(mgg.futures) == published
     fresh = PlannerConfigObserver()
     assert fresh.snapshot() is None
+
+
+def test_a_snapshot_is_one_whole_observation_that_never_changes():
+    """Review r3 finding 3: everything judged from MGG's state is judged
+    from one immutable observation."""
+    import dataclasses
+
+    mgg, observer, region, _logs = rig(field="region")
+    before = observer.snapshot()
+    region.set(BOX, 0.0)
+    after = observer.snapshot()
+    assert before.region == REGION_OFF and before.generation == 1
+    assert after.region == BOX and after.generation == 2
+    assert after.incarnation == before.incarnation == mgg.incarnation
+    assert (after.target, after.leaving, after.fleet_enabled) == (None, False, True)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        after.generation = 3
+    assert region.is_confirmed(BOX, after) and not region.is_confirmed(BOX, before)

@@ -28,14 +28,14 @@ class ExplorationTarget:
         self,
         client,
         build: Callable[[Any], Any],
-        observed: Callable[[], Any],
+        snapshot: Callable[[], Any],
         log: Callable[[str], None],
     ) -> None:
         self.client = client
         self._lock = threading.RLock()
         self.owner: str | None = None
         self._request = Reconciler(
-            "set_exploration_target", client, build, observed, log
+            "set_exploration_target", client, build, snapshot, "target", log
         )
 
     def set(self, owner: str, point, now: float) -> None:
@@ -55,12 +55,16 @@ class ExplorationTarget:
     def tick(self, now: float) -> None:
         self._request.tick(now)
 
-    def is_confirmed(self, owner: str | None, point) -> bool:
-        """`owner` holds the target and MGG has confirmed `point` for it
-        (None: cleared)."""
+    def is_confirmed(self, owner: str | None, point, snapshot=None) -> bool:
+        """`owner` holds the target and MGG's state (`snapshot`, or the
+        current one) holds `point` for it (None: cleared)."""
         with self._lock:
             value = None if point is None else tuple(float(v) for v in point)
-            return self.owner == owner and self._request.is_confirmed(value)
+            if self.owner != owner:
+                return False
+            if snapshot is None:
+                return self._request.is_confirmed(value)
+            return self._request.is_confirmed(value, snapshot)
 
 
 def exploration_target_for(bridge, namespace: str) -> ExplorationTarget:
@@ -88,6 +92,6 @@ def exploration_target_for(bridge, namespace: str) -> ExplorationTarget:
         PlannerSetExplorationTarget, f"{namespace}/set_exploration_target"
     )
     observer = planner_config_for(bridge, namespace)
-    target = ExplorationTarget(client, build, observer.target, log)
+    target = ExplorationTarget(client, build, observer.snapshot, log)
     bridge.exploration_target = target
     return target

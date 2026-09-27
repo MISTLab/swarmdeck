@@ -1902,13 +1902,18 @@ def with_mgg(bridge, auto=True):
         target=sim.view("target"),
     )
     bridge._leave_request = Reconciler(
-        "leave_fleet", sim.leave_client, same, observer.leaving, log
+        "leave_fleet", sim.leave_client, same, observer.snapshot, "leaving", log
     )
     bridge._region_request = Reconciler(
-        "set_exploration_region", sim.region_client, same, observer.region, log
+        "set_exploration_region",
+        sim.region_client,
+        same,
+        observer.snapshot,
+        "region",
+        log,
     )
     bridge.exploration_target = ExplorationTarget(
-        sim.target_client, same, observer.target, log
+        sim.target_client, same, observer.snapshot, log
     )
     bridge._mgg_requests = (
         bridge._leave_request,
@@ -3025,3 +3030,39 @@ def test_a_resumed_scouting_start_also_waits_for_an_awaited_terminal(
         clock[0] += 0.2
         bridge._flight_tick()
     assert explorer.active
+
+
+def test_a_restart_between_confirmation_and_identity_cannot_lend_its_generation(
+    drone_module, sim_module, monkeypatch
+):
+    """Review r3 finding 3: planner A is seen holding the region and target;
+    right then MGG restarts as B (no region, no target). The task's applied
+    generation must be A's, from the same observation, not B's: B's plans
+    under its defaults then complete nothing."""
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = with_mgg(make_bridge(drone_module, sim_module))
+    explorer, status, _path = real_exploration(bridge)
+    bridge.exploration = explorer
+    held = bridge._region_held
+    restarted = []
+
+    def held_then_restart(*args, **kwargs):
+        result = held(*args, **kwargs)
+        if result and not restarted:
+            restarted.append(True)
+            bridge.mgg.sim.auto = False  # B does not get the region yet
+            bridge.mgg.sim.restart()
+        return result
+
+    monkeypatch.setattr(bridge, "_region_held", held_then_restart)
+    bridge.flight_command("explore_region", goal=HERE)
+    assert restarted and bridge._region.phase == drone_module.RUNNING
+    b = bridge.mgg.sim.incarnation
+    assert bridge._region.applied[0] != b
+    bridge.mgg.sim.plan()  # B plans under its defaults
+    status("complete", stamp_s=2)
+    for _ in range(5):
+        clock[0] += 0.2
+        bridge._flight_tick()
+    assert region_task(bridge) == "explore_region"
+    assert bridge._region.phase == drone_module.RUNNING

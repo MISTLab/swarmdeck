@@ -28,7 +28,7 @@ def writer(mgg):
     observer = PlannerConfigObserver()
     mgg.subscribe(observer.on_state)
     return ExplorationTarget(
-        mgg.target_client, lambda point: point, observer.target, lambda _t: None
+        mgg.target_client, lambda point: point, observer.snapshot, lambda _t: None
     )
 
 

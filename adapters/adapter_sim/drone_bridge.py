@@ -450,18 +450,16 @@ class DroneBridge(RobotBridge):
         # What MGG says it uses: the truth each setting is reconciled to.
         observed = planner_config_for(self, f"{ns}/mgg")
 
-        def reconciled(name, srv_type, build, observe):
+        def reconciled(name, srv_type, build, field):
             client = node.create_client(srv_type, f"{ns}/mgg/{name}")
-            return Reconciler(name, client, build, observe, warn)
+            return Reconciler(name, client, build, observed.snapshot, field, warn)
 
-        self._leave_request = reconciled(
-            "leave_fleet", SetBool, leave, observed.leaving
-        )
+        self._leave_request = reconciled("leave_fleet", SetBool, leave, "leaving")
         self._region_request = reconciled(
             "set_exploration_region",
             PlannerSetExplorationRegion,
             region,
-            observed.region,
+            "region",
         )
         # The target is the robot's one, shared with explore-to-goal.
         self.exploration_target = exploration_target_for(self, f"{ns}/mgg")
@@ -915,7 +913,11 @@ class DroneBridge(RobotBridge):
         exploration = self.exploration
         log = self.node.get_logger()
         if task.phase == STARTING:
-            if not self._region_held(task, now):
+            # One observation: the fields held, and the generation they
+            # were held at, are the same planner's.
+            self._tick_mgg(now)
+            snapshot = self._planner_snapshot()
+            if not self._region_held(task, snapshot):
                 if now < task.deadline:
                     return []
                 return self._roll_back_region(
@@ -927,7 +929,7 @@ class DroneBridge(RobotBridge):
             # MGG plans under the region from this generation on. Scouting
             # already running goes on; otherwise exploration starts.
             task.phase = RUNNING
-            task.applied = self._observed_generation()
+            task.applied = (snapshot.incarnation, snapshot.generation)
             task.ends_seen = self._exploration_ends().ended
             task.deadline = None
             if exploration.active is not True:
@@ -1041,10 +1043,6 @@ class DroneBridge(RobotBridge):
         task.deadline = now + EXPLORATION_START_WAIT_S
         self._request_start(now)
 
-    def _observed_generation(self) -> tuple[int, int] | None:
-        snapshot = self._planner_snapshot()
-        return None if snapshot is None else snapshot[:2]
-
     def _planner_snapshot(self):
         observer = getattr(self, "planner_config", None)
         return None if observer is None else observer.snapshot()
@@ -1055,16 +1053,18 @@ class DroneBridge(RobotBridge):
         snapshot = self._planner_snapshot()
         if snapshot is None or task.applied is None:
             return
-        if snapshot[0] != task.applied[0] and self._region_held(task, None):
-            task.applied = snapshot[:2]
+        if snapshot.incarnation != task.applied[0] and self._region_held(
+            task, snapshot
+        ):
+            task.applied = (snapshot.incarnation, snapshot.generation)
 
     def _planned_under_region(self, task: "RegionTask") -> bool:
         snapshot = self._planner_snapshot()
         return (
             snapshot is not None
             and task.applied is not None
-            and snapshot[0] == task.applied[0]
-            and snapshot[2] >= task.applied[1]
+            and snapshot.incarnation == task.applied[0]
+            and snapshot.last_plan_generation >= task.applied[1]
         )
 
     def _roll_back_region(self, task: "RegionTask", inputs: FlightInputs, why: str):
@@ -1077,22 +1077,29 @@ class DroneBridge(RobotBridge):
         self.node.get_logger().warn(f"[{self.id}] {message}")
         return self._begin_ending(task, inputs, "restore")
 
-    def _region_held(self, task: "RegionTask", now: float | None) -> bool:
-        if now is not None:
-            self._tick_mgg(now)
+    def _region_held(self, task: "RegionTask", snapshot) -> bool:
+        """MGG's configuration `snapshot` (one observation) holds the task's
+        region and target."""
+        if snapshot is None:
+            return False
         return self._region_request.is_confirmed(
-            _region_value(True, *task.box)
-        ) and self.exploration_target.is_confirmed(EXPLORE_REGION, task.center)
+            _region_value(True, *task.box), snapshot
+        ) and self.exploration_target.is_confirmed(
+            EXPLORE_REGION, task.center, snapshot
+        )
 
     def _region_cleared(self, now: float) -> bool:
         self._tick_mgg(now)
+        snapshot = self._planner_snapshot()
+        if snapshot is None:
+            return False
         target = self.exploration_target
         # Explore-to-goal may have taken the target over: not ours to clear.
         target_clear = target.owner not in (None, EXPLORE_REGION) or (
-            target.is_confirmed(None, None)
+            target.is_confirmed(None, None, snapshot)
         )
         return target_clear and self._region_request.is_confirmed(
-            _region_value(False, None, None)
+            _region_value(False, None, None), snapshot
         )
 
     def _tick_mgg(self, now: float) -> None:

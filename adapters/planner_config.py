@@ -27,6 +27,7 @@ setting is reconciled level-triggered (Reconciler):
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import math
 import threading
 from typing import Any, Callable
@@ -63,8 +64,36 @@ def same(a, b, tol: float = 1e-6) -> bool:
     return a == b
 
 
+@dataclass(frozen=True)
+class PlannerConfig:
+    """One planner_config_state of the running planner, whole and immutable:
+    whatever is judged from it (a setting confirmed, the generation a region
+    was applied at, whether a plan used it) is judged from the same
+    observation."""
+
+    incarnation: int
+    generation: int
+    last_plan_generation: int
+    region: tuple  # (active, low, high)
+    target: tuple | None
+    leaving: bool
+    fleet_enabled: bool
+
+    def setting(self, name: str):
+        """A setting as reconciled: `leaving` is NOT_APPLICABLE without a
+        fleet."""
+        if name == "leaving" and not self.fleet_enabled:
+            return NOT_APPLICABLE
+        return getattr(self, name)
+
+
+def _observed(snapshot: PlannerConfig | None, name: str):
+    return UNKNOWN if snapshot is None else snapshot.setting(name)
+
+
 class PlannerConfigObserver:
-    """The latest planner_config_state of the running planner.
+    """The latest planner_config_state of the running planner, as one
+    immutable PlannerConfig (snapshot()).
 
     Incarnations are ordered (contract amendment A1: the planner process's
     start, wall-clock nanoseconds): a greater one is a restarted planner and
@@ -77,96 +106,87 @@ class PlannerConfigObserver:
     def __init__(self, log: Callable[[str], None] | None = None) -> None:
         self._lock = threading.Lock()
         self._log = log
-        self._state = None
-        self.incarnation = None
-        self.generation = None
+        self._snapshot: PlannerConfig | None = None
         self._stale_logged = None
+
+    @property
+    def incarnation(self):
+        snapshot = self._snapshot
+        return None if snapshot is None else snapshot.incarnation
 
     def on_state(self, message) -> None:
         try:
-            incarnation = int(message.incarnation)
-            generation = int(message.generation)
-            state = {
-                "region": (
+            observed = PlannerConfig(
+                incarnation=int(message.incarnation),
+                generation=int(message.generation),
+                last_plan_generation=int(message.last_plan_generation),
+                region=(
                     (True, _point(message.region_low), _point(message.region_high))
                     if message.region_active
                     else (False, None, None)
                 ),
-                "target": _point(message.target) if message.target_active else None,
-                "leaving": (
-                    bool(message.leaving_fleet)
-                    if message.fleet_enabled
-                    else NOT_APPLICABLE
-                ),
-                "last_plan_generation": int(message.last_plan_generation),
-            }
+                target=_point(message.target) if message.target_active else None,
+                leaving=bool(message.leaving_fleet),
+                fleet_enabled=bool(message.fleet_enabled),
+            )
         except (AttributeError, TypeError, ValueError):
             return
         stale_note = None
         with self._lock:
-            if self.incarnation is not None and incarnation < self.incarnation:
-                if incarnation != self._stale_logged:
-                    self._stale_logged = incarnation
+            current = self._snapshot
+            if current is not None and observed.incarnation < current.incarnation:
+                if observed.incarnation != self._stale_logged:
+                    self._stale_logged = observed.incarnation
                     stale_note = (
-                        f"ignoring planner_config_state from planner {incarnation}, "
-                        f"older than the current planner {self.incarnation} (a "
-                        "late message, or a planner restarted with its clock set "
-                        "back)"
+                        "ignoring planner_config_state from planner "
+                        f"{observed.incarnation}, older than the current planner "
+                        f"{current.incarnation} (a late message, or a planner "
+                        "restarted with its clock set back)"
                     )
-            elif incarnation == self.incarnation and generation < self.generation:
+            elif (
+                current is not None
+                and observed.incarnation == current.incarnation
+                and observed.generation < current.generation
+            ):
                 return
             else:
-                self._accept(incarnation, generation, state)
+                self._snapshot = observed
                 return
         if stale_note is not None and self._log is not None:
             self._log(stale_note)
 
-    def _accept(self, incarnation: int, generation: int, state: dict) -> None:
-        self.incarnation = incarnation
-        self.generation = generation
-        self._state = state
-
-    def snapshot(self) -> tuple[int, int, int] | None:
-        """(incarnation, generation, last_plan_generation) of the running
-        planner, or None before it has published: the configuration
-        generation, and the one its latest exploration plan was computed
-        under (contract amendment A2)."""
+    def snapshot(self) -> PlannerConfig | None:
+        """The running planner's configuration, or None before it has
+        published anything."""
         with self._lock:
-            if self._state is None:
-                return None
-            return (
-                self.incarnation,
-                self.generation,
-                self._state["last_plan_generation"],
-            )
-
-    def _field(self, name: str):
-        with self._lock:
-            return UNKNOWN if self._state is None else self._state[name]
+            return self._snapshot
 
     def region(self):
         """(active, low, high), or UNKNOWN."""
-        return self._field("region")
+        return _observed(self.snapshot(), "region")
 
     def target(self):
         """The target point, None for none, or UNKNOWN."""
-        return self._field("target")
+        return _observed(self.snapshot(), "target")
 
     def leaving(self):
         """Whether the drone is out of the auction; NOT_APPLICABLE without a
         fleet; UNKNOWN."""
-        return self._field("leaving")
+        return _observed(self.snapshot(), "leaving")
 
 
 class Reconciler:
-    """One MGG setting driven to the wanted value (see the module)."""
+    """One MGG setting (`field` of PlannerConfig) driven to the wanted value
+    (see the module). `snapshot` reads the observer's current PlannerConfig;
+    every judgement reads it once."""
 
     def __init__(
         self,
         name: str,
         client,
         build: Callable[[Any], Any],
-        observe: Callable[[], Any],
+        snapshot: Callable[[], PlannerConfig | None],
+        field: str,
         log: Callable[[str], None],
         *,
         settle_s: float = 1.0,
@@ -179,7 +199,8 @@ class Reconciler:
         self.name = name
         self.client = client
         self.build = build
-        self.observe = observe
+        self.snapshot = snapshot
+        self.field = field
         self.log = log
         self.settle_s = float(settle_s)
         self.timeout_s = float(timeout_s)
@@ -201,13 +222,16 @@ class Reconciler:
             return False
         return observed is NOT_APPLICABLE or same(observed, value)
 
-    def is_confirmed(self, value) -> bool:
-        """MGG's published state holds `value`, and it is the wanted one."""
+    def is_confirmed(self, value, snapshot=_UNSET) -> bool:
+        """MGG's published state (`snapshot`, or the current one) holds
+        `value`, and it is the wanted one."""
+        if snapshot is _UNSET:
+            snapshot = self.snapshot()
         with self._lock:
             return (
                 self._desired is not _UNSET
                 and same(self._desired, value)
-                and self._holds(self.observe(), value)
+                and self._holds(_observed(snapshot, self.field), value)
             )
 
     def set(self, value, now: float) -> None:
@@ -233,7 +257,7 @@ class Reconciler:
                 self._delay = min(self._delay * 2.0, self.backoff_s[1])
             if self._desired is _UNSET:
                 return
-            observed = self.observe()
+            observed = _observed(self.snapshot(), self.field)
             if observed is UNKNOWN:
                 return
             if self._holds(observed, self._desired):
