@@ -125,8 +125,11 @@ Transport, ownership and goal-generation failures, cancellations, and unknown
 or unavailable reasons do not acquire movement retries. In simulation, a
 lost-monitoring or unknown-status latch also makes a controller-class failure
 terminal when its recorded goal generation matches the failing goal; a latch
-without goal identity is treated as applying to the current goal. A latch from
-an earlier goal does not block controller retries, and this gate never applies
+without goal identity is treated as applying to the current goal. Every path
+of one exploration session shares a goal generation, so a latch anywhere in a
+session makes that session's later controller-class failures terminal; a latch
+from an earlier generation (a previous Explore session or a cancelled goal)
+does not block controller retries. This gate never applies
 to physical no-progress or tilted-recovery failures. Controller-class failures
 at terminal tilt still record the trip and stop, regardless of the latch's age.
 The latch still suppresses simulation's automatic reverse recovery as before.
