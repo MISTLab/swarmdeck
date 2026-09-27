@@ -670,3 +670,40 @@ def test_the_mgg_image_has_the_shared_drone_configuration():
     compose = (repo / "deploy/compose/docker-compose.yml").read_text()
     mgg = compose.split("\n  mgg:\n", 1)[1].split("\n  drone:\n", 1)[0]
     assert "../../adapters/drone_config.py:/app/adapters/drone_config.py:ro" in mgg
+
+
+def test_every_ground_robot_bids_at_its_controllers_top_speed(
+    launch_module, monkeypatch, tmp_path
+):
+    """MGG costs every fleet bid in time at PlanningParams.v_max and refuses
+    a planner without a positive one (drone scout Task 17). Its 0.2 m/s
+    default made a ground robot some 15x costlier than the 3 m/s drone.
+    v_max sets bid speed only; single-robot planning does not read it. Each
+    simulated ground platform tracks MGG's paths through the sim Nav2 DWB,
+    whose max_vel_x is its top speed."""
+    import yaml
+
+    repo = Path(__file__).parents[2]
+    nav2 = yaml.safe_load(
+        (repo / "swarmdeck_ros/src/swarmdeck_nav/config/nav2_params.yaml").read_text()
+    )
+    dwb = nav2["controller_server"]["ros__parameters"]["FollowPath"]
+    fleet_module = load_fleet_launch(monkeypatch, tmp_path, "mgg_ground_speeds")
+    from swarmdeck_sim.scenario.spawn_fleet import GROUND_PROFILES
+
+    assert set(fleet_module.GROUND_CRUISE_MPS) == set(GROUND_PROFILES)
+    assert all(
+        speed == dwb["max_vel_x"] == dwb["max_speed_xy"]
+        for speed in fleet_module.GROUND_CRUISE_MPS.values()
+    )
+    planners = [
+        node.parameters[-1]
+        for node in fleet_module.generate_launch_description()
+        if getattr(node, "package", "") == "mgg_ros"
+    ]
+    # robot_0 is a Bunker, robot_1 a Spot.
+    assert [p["PlanningParams.v_max"] for p in planners] == [
+        fleet_module.GROUND_CRUISE_MPS["bunker"],
+        fleet_module.GROUND_CRUISE_MPS["spot"],
+    ]
+    assert all(p["PlanningParams.v_max"] > 0.0 for p in planners)

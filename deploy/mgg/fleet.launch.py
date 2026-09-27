@@ -43,6 +43,11 @@ VIEWPOINT_CLEARANCE_MARGIN_M = {"scout_mini": 0.1, "bunker": 0.1, "spot": 0.1}
 # A boxed-in robot may back straight out: every simulated platform reverses
 # through the sim Nav2 DWB (min_vel_x -0.15 in swarmdeck_nav nav2_params.yaml).
 DEPARTURE_REVERSE_ALLOWED = {"scout_mini": True, "bunker": True, "spot": True}
+# The speed MGG costs a robot's fleet bids at (PlanningParams.v_max; bids are
+# time since drone scout Task 17, and MGG refuses a planner without one). Only
+# bids read it. Every simulated ground platform follows MGG's paths through the
+# sim Nav2 DWB, max_vel_x 0.6 m/s (swarmdeck_nav nav2_params.yaml).
+GROUND_CRUISE_MPS = {"scout_mini": 0.6, "bunker": 0.6, "spot": 0.6}
 # bistro.yaml's vertical link window (0.15 m beyond 1 m of home) is a ground
 # robot's "another floor" rule: it refuses a drone's every climb (drone scout
 # Task 17 C). Past edge_length_max it is inert; collision checks remain.
@@ -218,6 +223,7 @@ def generate_launch_description():
                 "PlanningParams.departure_reverse_allowed": DEPARTURE_REVERSE_ALLOWED[
                     platform
                 ],
+                "PlanningParams.v_max": GROUND_CRUISE_MPS[platform],
             }
         nodes += module.robot_nodes(
             robot,
