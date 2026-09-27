@@ -149,9 +149,12 @@ def test_scouting_flies_within_the_height_band(drone_module, sim_module):
         ),
     )
     bridge.follow_path(high)
-    # The band is the drone's height above the ground, as its telemetry's
-    # height_m: base_link 0.125 m above its underside (fix round 3).
-    bridge._send_ego_goal.assert_called_once_with((5.0, 2.0, 2.625))
+    # Only the final scouting goal is held to the band (fix round 6: MGG's
+    # route is not reshaped; EGO keeps its own band); the band is the
+    # drone's height above the ground, as its telemetry's height_m, with
+    # base_link 0.125 m above its underside (fix round 3).
+    bridge._send_ego_goal.assert_called_once_with((5.0, 2.0, 4.0))
+    assert bridge._goal_handle.waypoints[-1] == (9.0, 2.0, 2.625)
 
 
 def test_goal_while_landed_is_refused_with_take_off_first(drone_module, sim_module):
@@ -1235,8 +1238,9 @@ def scouting_route(*points):
 
 
 def test_scouting_goals_keep_the_band_over_unobserved_ground(drone_module, sim_module):
-    """Scouting goals over ground the drone has not seen kept MGG's height;
-    they now keep the band above the ground it took off from."""
+    """A final scouting goal over ground the drone has not seen kept MGG's
+    height; it now keeps the band above the ground it took off from. The
+    goals before it keep MGG's heights (fix round 6)."""
     bridge = make_bridge(drone_module, sim_module)
     bridge.supervisor._ground_z = 0.0  # took off from the floor at z 0
     low = scouting_route((1.0, 2.0, 1.3), (5.0, 2.0, 0.3), (9.0, 2.0, 0.3))
@@ -1244,7 +1248,7 @@ def test_scouting_goals_keep_the_band_over_unobserved_ground(drone_module, sim_m
     config = bridge.flight_config
     lowest = config.base_height_m + config.height_band_m[0]
     assert [p[2] for p in bridge._goal_handle.waypoints] == [
-        pytest.approx(lowest),
+        pytest.approx(0.3),
         pytest.approx(lowest),
     ]
 
@@ -1414,6 +1418,12 @@ def plane(z, x0, x1, y0, y1, step=0.1):
     return np.column_stack([xs.ravel(), ys.ravel(), np.full(xs.size, z)])
 
 
+def plane_xz(y, x0, x1, z0, z1, step=0.1):
+    """A vertical wall at `y`, from x0 to x1 and z0 to z1."""
+    xs, zs = np.meshgrid(np.arange(x0, x1, step), np.arange(z0, z1, step))
+    return np.column_stack([xs.ravel(), np.full(xs.size, y), zs.ravel()])
+
+
 def scan(bridge, drone_module, monkeypatch, cloud, pose):
     from types import SimpleNamespace
 
@@ -1501,3 +1511,50 @@ def test_a_ledge_ahead_is_still_ground_to_fly_over(
     config = bridge.flight_config
     low = config.base_height_m + config.height_band_m[0]
     assert bridge._goal_handle.waypoints[-1][2] == pytest.approx(2.0 + low)
+
+
+# ------------------------------------------------ Task 15 fix round 6
+
+
+def test_a_pull_back_over_a_wall_is_not_trusted_after_the_band_clamp(
+    drone_module, sim_module, monkeypatch
+):
+    """Review r5 I1: MGG climbs over a wall (top 3.1 m) at z 4 and drops to
+    an endpoint 0.7 m beyond it. Lowering the route to the band used to put
+    its top leg through the wall, and the pull-back followed it back to the
+    near side. Now the route stays MGG's, and the clear point found on it
+    (up the descent, above the wall) would need a 1.1 m clamp: unresolved,
+    the endpoint stays, nothing crosses."""
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.supervisor._ground_z = 0.0
+    wall = plane_xz(2.1, -3.0, 3.0, 0.0, 3.1)
+    scan(bridge, drone_module, monkeypatch, wall, (0.1, 0.0, 1.3))
+    bridge._level_ground = 0.0  # on the floor at z 0
+    route = scouting_route(
+        (0.1, 0.0, 1.3), (0.1, 1.3, 4.0), (0.1, 2.8, 4.0), (0.1, 2.8, 1.3)
+    )
+    bridge.map_pose = lambda: {"x": 0.1, "y": 0.0, "z": 1.3, "yaw": 0.0}
+    bridge.follow_path(route)
+    waypoints = bridge._goal_handle.waypoints
+    assert waypoints[-1] == (0.1, 2.8, 1.3)
+    assert bridge.clearance_unresolved == 1
+    # MGG's heights over the wall are kept: no goal inside the wall's span.
+    for x, y, z in waypoints:
+        assert not (1.3 < y < 2.8 and z < 3.6)
+
+
+def test_a_pulled_back_goal_gets_the_band_clamp(drone_module, sim_module, monkeypatch):
+    """The Step 9 case with a floor under it: the goal pulled back along
+    MGG's (original) last leg is then held to the band, a small move."""
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.supervisor._ground_z = 0.0
+    hangar_wall = plane_xz(-5.5, -3.0, 3.0, 0.0, 3.0)
+    scan(bridge, drone_module, monkeypatch, hangar_wall, (1.0, 2.0, 1.3))
+    bridge._level_ground = 0.0  # on the floor at z 0
+    route = scouting_route((1.0, 2.0, 1.3), (-0.8, -3.6, 0.9), (-0.8, -4.8, 0.7))
+    bridge.follow_path(route)
+    x, y, z = bridge._goal_handle.waypoints[-1]
+    config = bridge.flight_config
+    assert (x, y) == pytest.approx((-0.8, -4.5), abs=0.02)
+    assert z == pytest.approx(config.base_height_m + config.height_band_m[0])
+    assert bridge.clearance_unresolved == 0

@@ -161,3 +161,33 @@ def test_an_empty_map_moves_nothing():
     result = clear_route(route[1:], ObstacleCells(), route=route)
     assert result.waypoints == ((4.0, 5.0, 6.0),)
     assert result.final.resolved and math.isinf(result.final.clearance_m)
+
+
+def lift_to(z):
+    return lambda point: (point[0], point[1], z)
+
+
+def test_a_pulled_back_point_is_clamped_then_measured():
+    cells = seen(wall(-5.5))
+    route = [(0.0, 0.0, 1.3), (0.0, -3.0, 1.3), (0.0, -4.9, 1.3)]
+    result = clear_route(route[1:], cells, route=route, clamp=lift_to(1.6))
+    assert result.final.resolved and result.final.moved
+    assert result.final.point == pytest.approx((0.0, -4.5, 1.6))
+
+
+def test_a_clamp_of_more_than_half_a_metre_leaves_the_goal_unresolved():
+    cells = seen(wall(-5.5))
+    route = [(0.0, 0.0, 1.3), (0.0, -3.0, 1.3), (0.0, -4.9, 1.3)]
+    result = clear_route(route[1:], cells, route=route, clamp=lift_to(1.9))
+    assert not result.final.resolved and not result.final.moved
+    assert result.final.point == (0.0, -4.9, 1.3)
+    assert result.cut == 0 and result.waypoints[:-1] == ((0.0, -3.0, 1.3),)
+
+
+def test_a_clamped_point_near_a_wall_leaves_the_goal_unresolved():
+    # A wall that ends at z 1.0: clear on the route at 1.3 m, not clamped
+    # down to 0.9 m.
+    cells = seen(wall(-5.5, z0=0.0, z1=1.0))
+    route = [(0.0, 0.0, 1.9), (0.0, -3.0, 1.9), (0.0, -4.9, 1.3)]
+    result = clear_route(route[1:], cells, route=route, clamp=lift_to(0.9))
+    assert not result.final.resolved and not result.final.moved

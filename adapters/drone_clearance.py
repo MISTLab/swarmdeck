@@ -20,8 +20,10 @@ the height band sees to those.
   path, MGG's, from the drone to the goal), toward the previous goal, in
   `step_m` steps, to the first point with clearance >= `clearance_m`. That
   path was planned obstacle-free, so the goal never crosses a wall; goals
-  beyond the new end are dropped. With no such point on the route, the goal
-  stays and is unresolved;
+  beyond the new end are dropped. A scouting goal's pulled-back point is
+  then held to the height band (`clamp`); if that moves it more than
+  MAX_CLAMP_M off the route, or short of the clearance, it is not trusted.
+  With no such point on the route, the goal stays and is unresolved;
 - an operator's endpoint (`keep_endpoint`) is never moved, only measured.
 `resolved` means exactly: clearance >= clearance_m.
 """
@@ -104,6 +106,9 @@ class RouteClearance:
 
 
 _TOLERANCE_M = 1e-9
+# A pulled-back point the height band moves further than this vertically is
+# off the planned route: not trusted (clear_route).
+MAX_CLAMP_M = 0.5
 
 
 def _clearances(points: np.ndarray, cells: np.ndarray, slab_m: float) -> np.ndarray:
@@ -150,12 +155,17 @@ def clear_route(
     *,
     route=None,
     keep_endpoint: bool = False,
+    clamp=None,
     step_m: float = 0.1,
     slab_m: float = 0.5,
 ) -> RouteClearance:
     """`waypoints` (EGO goals) clear of `cells`, as described above. `route`
     is the planned path the goals lie on, from the drone to the last goal
-    (MGG's path); without it, the goals themselves."""
+    (MGG's path, as planned); without it, the goals themselves. `clamp`
+    (a point -> point function, the scouting height band) is applied to a
+    pulled-back point; one it moves more than MAX_CLAMP_M vertically off
+    the route, or leaves short of the clearance, is not trusted: the goal
+    stays, unresolved."""
     goals = np.asarray([tuple(float(v) for v in p) for p in waypoints], dtype=float)
     if not len(goals):
         raise ValueError("a route needs at least one goal")
@@ -208,14 +218,21 @@ def clear_route(
         )
         values = _clearances(points, near, slab_m)
         found = np.nonzero(clear(values))[0]
+        final = Placement(final_point, final_value, False, False)
         if len(found):
             i = int(found[0])
-            end_arc = float(samples[i])
-            final = Placement(
-                tuple(float(v) for v in points[i]), float(values[i]), True, True
-            )
-        else:
-            final = Placement(final_point, final_value, False, False)
+            point = tuple(float(v) for v in points[i])
+            value = float(values[i])
+            if clamp is not None:
+                clamped = tuple(float(v) for v in clamp(point))
+                if abs(clamped[2] - point[2]) > MAX_CLAMP_M + _TOLERANCE_M:
+                    point = None  # the band would take it off the route
+                else:
+                    point = clamped
+                    value = float(_clearances(np.array([point]), near, slab_m)[0])
+            if point is not None and clear(value):
+                end_arc = float(samples[i])
+                final = Placement(point, value, True, True)
     positions = (
         _arc_positions(goals[:-1], polyline, arcs)
         if len(goals) > 1 and math.isfinite(end_arc)

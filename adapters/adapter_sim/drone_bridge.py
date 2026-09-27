@@ -584,14 +584,20 @@ class DroneBridge(RobotBridge):
         refusal = self.supervisor.route_refusal(objective)
         waypoints = ego_waypoints(plan)
         path = tuple((p.x, p.y, p.z) for p in plan.poses)
+        clamp = None
         if objective == "explore":
-            # Scouting keeps to the preferred height band; operator goals
-            # and the way home fly where they were asked to.
+            # A scouting route's last goal keeps to the preferred height
+            # band. MGG's route itself is not reshaped (EGO keeps its own
+            # band on the way); operator goals and the way home fly where
+            # they were asked to.
             band = self._base_height_band()
-            waypoints = within_height_band(waypoints, self._ground_under, band)
-            path = within_height_band(path, self._ground_under, band)
+
+            def clamp(point):
+                return within_height_band((point,), self._ground_under, band)[0]
+
+            waypoints = (*waypoints[:-1], clamp(waypoints[-1]))
         # Every goal a metre from the walls seen (Step 9: 0.7 m hit the wall).
-        waypoints = self._clear_of_walls(waypoints, path, objective)
+        waypoints = self._clear_of_walls(waypoints, path, objective, clamp)
         with self._goal_lock:
             if (
                 expected_generation is not None
@@ -650,12 +656,13 @@ class DroneBridge(RobotBridge):
             exploration.controller_accepted(generation)
         return generation
 
-    def _clear_of_walls(self, waypoints, path, objective: str):
+    def _clear_of_walls(self, waypoints, path, objective: str, clamp=None):
         """The route's EGO goals kept WALL_CLEARANCE_M from the walls seen,
         a backstop to MGG's viewpoint clearance and EGO's inflation
         (adapters.drone_clearance): goals too close are dropped, and a
         scouting route's last goal is pulled back along `path`, MGG's
-        planned path. An operator's endpoint (a navigate goal, the pad at
+        planned path as planned, then held to the band by `clamp` (not
+        trusted if that takes it off the path). An operator's endpoint (a navigate goal, the pad at
         take-off height) is never moved: arrival is judged against what was
         asked for. A last goal left short is logged and counted."""
         endpoint = objective in ("navigate", "return_home")
@@ -665,6 +672,7 @@ class DroneBridge(RobotBridge):
             WALL_CLEARANCE_M,
             route=path,
             keep_endpoint=endpoint,
+            clamp=clamp,
         )
         final = result.final
         log = self.node.get_logger()
