@@ -68,3 +68,12 @@ def test_each_command_is_within_point_two_metres_of_actual_odometry():
     assert r.begin(0.8, pos, 1)
     target = r.tick(1.2, (0.85, 0, 1.2), 1, 1.2, False)
     assert math.dist((0.85, 0, 1.2), target) <= 0.2 + 1e-9
+
+
+def test_unsafe_odometry_is_a_barrier_not_a_shortcut_between_safe_crumbs():
+    r = BreadcrumbRetreat()
+    for i in range(19, 28):
+        r.record(i * 0.1, (i * 0.1, 0, 1.2), safe=i not in (21, 22))
+    assert r.begin(2.8, (2.8, 0, 1.2), 1)
+    assert min(p[0] for p in r.targets) >= 2.3 - 1e-9
+    assert min(p[0] for p in r.targets) == pytest.approx(2.3)

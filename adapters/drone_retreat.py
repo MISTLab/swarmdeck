@@ -21,6 +21,7 @@ class BreadcrumbRetreat:
         if self.active:
             return
         if not safe:
+            self.history.clear()  # never interpolate back through an unsafe gap
             return
         if self.history and math.dist(self.history[-1][1], pos) < 0.03:
             return
