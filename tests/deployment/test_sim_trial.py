@@ -1,0 +1,372 @@
+"""The full-run trial's metrics and pure runner helpers, without a stack."""
+
+import json
+import math
+import struct
+
+import numpy as np
+import pytest
+
+from tools import sim_trial, sim_trial_metrics as metrics
+
+
+def sdpg(surfaces, free, occupied=()):
+    meta = {
+        "resolution_m": 0.2,
+        "occupied_count": len(occupied),
+        "free_count": len(free),
+        "surface_count": len(surfaces),
+    }
+    header = json.dumps(meta).encode()
+    body = b"".join(struct.pack("<qqq", *v) for v in occupied)
+    body += b"".join(struct.pack("<qqq", *v) for v in free)
+    body += b"".join(struct.pack("<qqd", *v) for v in surfaces)
+    return b"SDMGRID1" + struct.pack("<I", len(header)) + header + body
+
+
+def test_sdpg_parses_the_native_layout_and_rejects_a_short_file():
+    raw = sdpg([(1, 2, -0.1)], [(1, 2, 0), (1, 2, 1)], [(5, 5, 5)])
+    meta, occupied, free, surfaces = metrics.parse_sdpg(raw)
+    assert meta["resolution_m"] == 0.2
+    assert occupied.tolist() == [[5, 5, 5]]
+    assert free.tolist() == [[1, 2, 0], [1, 2, 1]]
+    assert surfaces["z"].tolist() == [-0.1]
+    with pytest.raises(ValueError):
+        metrics.parse_sdpg(raw[:-1])
+    with pytest.raises(ValueError):
+        metrics.parse_sdpg(b"NOTAGRID" + raw[8:])
+
+
+def test_floor_needs_two_free_voxels_above_and_keeps_the_highest_surface():
+    # Surface z -0.1 lies in level -1: needs levels 0 and 1 free. Cell (2, 0)
+    # has two surfaces; the upper (level 0, needs 1 and 2) is the floor.
+    surfaces = np.array(
+        [(0, 0, -0.1), (1, 0, -0.1), (2, 0, 0.1), (2, 0, 0.15)],
+        dtype=[("x", "<i8"), ("y", "<i8"), ("z", "<f8")],
+    )
+    free = np.array([(0, 0, 0), (0, 0, 1), (1, 0, 0), (2, 0, 1), (2, 0, 2)])
+    points = metrics.floor_points(surfaces, free)
+    assert np.allclose(points, [[0.1, 0.1, -0.1], [0.5, 0.1, 0.15]])
+    assert metrics.floor_points(surfaces[:0], free).shape == (0, 3)
+
+
+def test_floor_columns_are_placed_in_the_world_and_deduplicated():
+    points = [(0.1, 0.1, 0.0), (0.15, 0.12, 0.0), (1.1, 0.1, 0.0)]
+    assert metrics.floor_columns(points, metrics.se2_matrix(0, 0, 0)) == {
+        (0, 0),
+        (5, 0),
+    }
+    # A quarter turn about the origin and a shift of (-14.5, 1).
+    placed = metrics.floor_columns(
+        [(1.1, 0.1, 0.0)], metrics.se2_matrix(-14.5, 1.0, math.pi / 2)
+    )
+    assert placed == {(math.floor(-14.6 / 0.2), math.floor(2.1 / 0.2))}
+
+
+def test_redriven_counts_own_and_peer_tracks_older_than_a_minute():
+    rows = [(0, 0, 0, 0, 0), (60, 1, 1, 0, 0), (61, 1, 2, 0, 0), (62, 1, 4.1, 0, 0)]
+    totals = metrics.redriven(rows)
+    assert totals[0]["redriven_m"] == 0
+    # 60 -> 61 ends 2 m from robot 0's point, which is 61 s old by then.
+    assert totals[1]["redriven_m"] == pytest.approx(1.0)
+    assert totals[1]["distance_m"] == pytest.approx(3.1)
+    # A robot's own track counts too, once old enough.
+    own = [(0, "r", 0, 0, 0), (30, "r", 5, 0, 0), (100, "r", 0.5, 0, 0)]
+    assert metrics.redriven(own)["r"]["redriven_m"] == pytest.approx(4.5)
+    # Height separates floors.
+    floors = [(0, "a", 0, 0, 0), (100, "b", 0, 0, 5), (101, "b", 0.5, 0, 5)]
+    assert metrics.redriven(floors)["b"]["redriven_m"] == 0
+
+
+def test_stuck_minutes_need_a_whole_minute_within_half_a_metre():
+    rows = []
+    for t in range(0, 180):
+        # Robot a: parked for the first minute, drives in the second, rocks
+        # 0.3 m in the third.
+        x = 0.0 if t < 60 else (t - 60) * 0.5 if t < 120 else 30 + 0.3 * (t % 2)
+        rows.append((1000.0 + t, "a", x, 0.0, 0.0))
+        rows.append((1000.0 + t, "b", t * 1.0, 0.0, 0.0))
+    stuck = metrics.stuck_robot_minutes(rows, 1000.0, 1180.0)
+    assert stuck == {"a": 2, "b": 0}
+    # Samples outside the trial are ignored.
+    assert metrics.stuck_robot_minutes(rows, 1000.0, 1060.0) == {"a": 1, "b": 0}
+
+
+def test_wall_to_sim_follows_a_changing_real_time_factor():
+    to_sim = metrics.wall_to_sim([(100.0, 10.0), (110.0, 20.0), (130.0, 30.0)])
+    assert to_sim(105.0) == pytest.approx(15.0)
+    assert to_sim(120.0) == pytest.approx(25.0)
+    assert to_sim(140.0) == pytest.approx(40.0)
+    with pytest.raises(ValueError):
+        metrics.wall_to_sim([])
+
+
+def test_log_window_uses_docker_timestamps():
+    lines = [
+        "2026-09-27T11:11:19.647818431Z [WARN] early",
+        "2026-09-27T11:11:21.000000000Z [WARN] inside",
+        "no timestamp",
+        "2026-09-27T11:11:30Z [WARN] late",
+    ]
+    start = metrics.log_wall_s(lines[1]) - 0.5
+    inside = metrics.window_lines(lines, start, start + 5)
+    assert [line for _, line in inside] == [lines[1]]
+
+
+# Lines exactly as the simulation adapter logged them in run 9.
+SIM_LOG = [
+    "2026-09-27T10:58:58.514088447Z [WARN] [1790506738.514002759] "
+    "[swarmdeck_adapter_sim]: [robot_2] tilt 25° past the 25° limit (roll -23°, "
+    "pitch 12°); replanning; cancelling the route as a controller no-progress "
+    "failure",
+    "2026-09-27T10:58:58.514399337Z [WARN] [1790506738.514370563] "
+    "[swarmdeck_adapter_sim]: [robot_2] skipping wedge escape: tilt failure; "
+    "leaving recovery to the planner",
+    "2026-09-27T11:05:42.926700964Z [WARN] [1790507142.926603989] "
+    "[swarmdeck_adapter_sim]: [robot_2] tilt rising 12° in 0.1 s without progress "
+    "(0.08 m; roll -2°, pitch 13°); cancelling the route as a controller "
+    "no-progress failure",
+    "2026-09-27T11:11:19.647818431Z [WARN] [1790507479.646961034] "
+    "[swarmdeck_adapter_sim]: [robot_0] tilt 32° exceeds the 30° terminal limit "
+    "(roll -13°, pitch 29°); cancelling the route as a controller no-progress "
+    "failure",
+    "2026-09-27T11:11:19.650770095Z [WARN] [1790507479.649937555] "
+    "[swarmdeck_adapter_sim]: [robot_0] exploration: controller failed without "
+    "no-progress evidence: tilt 32° exceeds the 30° terminal limit (roll -13°, "
+    "pitch 29°)",
+]
+
+
+def test_tilt_trips_are_classified_and_located_on_the_ground_truth():
+    walls = [metrics.log_wall_s(line) for line in SIM_LOG]
+    to_sim = metrics.wall_to_sim([(walls[0], 100.0), (walls[0] + 1000, 1100.0)])
+    rows = [
+        (100.0, "robot_2", 98.9, -4.4, -3.0),
+        (504.0, "robot_2", 58.0, -75.0, -4.0),
+        (841.0, "robot_0", 16.9, -61.7, -4.7),
+    ]
+    trips = metrics.tilt_trips(list(zip(walls, SIM_LOG)), to_sim, rows)
+    assert [(t["robot"], t["kind"]) for t in trips] == [
+        ("robot_2", "limit"),
+        ("robot_2", "rising"),
+        ("robot_0", "terminal"),
+    ]
+    assert (trips[0]["x"], trips[0]["y"]) == (98.9, -4.4)
+    assert (trips[2]["x"], trips[2]["y"], trips[2]["z"]) == (16.9, -61.7, -4.7)
+    assert trips[2]["sim_s"] == pytest.approx(100.0 + walls[3] - walls[0])
+    assert metrics.tilt_trips(list(zip(walls, SIM_LOG)), to_sim)[0]["x"] is None
+
+
+def test_handoffs_and_plan_times_come_from_the_planner_log():
+    prefix = "2026-09-27T11:20:26.286690374Z [mggplanner_node-1] [INFO] [1] "
+    lines = [
+        prefix + "[robot_0.mgg.mggplanner_node]: plan request: grid graph: ...; "
+        "179 ms (global 21, grid 116, gain 40, select 2); tour: ...; low-gain local "
+        "path handed over",
+        prefix + "[robot_1.mgg.mggplanner_node]: plan request: ...; 125 ms (global "
+        "23, grid 58); no local gain, repositioning over the global graph",
+        prefix + "[robot_1.mgg.mggplanner_node]: plan request: ...; 431 ms (global "
+        "2); keeps its low-gain local path",
+        prefix + "[robot_0.mgg.mgg_pci]: planner returned no path; retrying in 1.0 s",
+    ]
+    timed = [(0.0, line) for line in lines]
+    assert metrics.handoffs(timed) == {
+        "robot_0": {"handoffs": 1, "repositionings": 0},
+        "robot_1": {"handoffs": 0, "repositionings": 1},
+    }
+    assert metrics.plan_times_ms(timed) == [179, 125, 431]
+    assert metrics.median([179, 125, 431]) == 179
+    assert metrics.median([1, 2]) == 1.5
+    assert metrics.median([]) is None
+
+
+def test_snapshot_copies_only_coherent_products(tmp_path):
+    import hashlib
+
+    mission = "m"
+    root = tmp_path / "maps" / mission / "robot_0" / "planning" / "mola"
+    (root / "components").mkdir(parents=True)
+    grid = sdpg([(0, 0, -0.1)], [(0, 0, 0), (0, 0, 1)])
+    (root / "components" / "a.sdpg").write_bytes(grid)
+    source = json.dumps({"snapshot_id": "s1"}).encode()
+    (root / "source.json").write_bytes(source)
+    index = {
+        "source_sha256": hashlib.sha256(source).hexdigest(),
+        "source_snapshot_id": "s1",
+        "artifacts": [
+            {
+                "component_id": "component:a",
+                "revision": 3,
+                "planner": {
+                    "path": "components/a.sdpg",
+                    "sha256": hashlib.sha256(grid).hexdigest(),
+                },
+            }
+        ],
+    }
+    (root / "index.json").write_text(json.dumps(index))
+    broken = tmp_path / "maps" / mission / "robot_1" / "planning" / "mola"
+    broken.mkdir(parents=True)
+    (broken / "source.json").write_bytes(source)
+    (broken / "index.json").write_text(json.dumps({**index, "source_sha256": "0"}))
+
+    out = tmp_path / "out"
+    summary = metrics.snapshot(tmp_path / "maps", mission, out, keep_grids=True)
+    component = summary["robots"]["robot_0"]["components"]["component:a"]
+    assert component["floor_points"] == 1 and component["revision"] == 3
+    points = np.load(out / "robot_0" / component["file"])
+    assert np.allclose(points, [[0.1, 0.1, -0.1]])
+    assert (out / "robot_0" / component["file"].replace(".npy", ".sdpg.gz")).exists()
+    assert summary["robots"]["robot_1"] == {"error": "no coherent product"}
+
+
+# ------------------------------------------------------------ runner helpers
+
+
+def test_mgg_switches_pass_through_to_the_launch_environment():
+    base = {"PATH": "/bin", "SWARMDECK_MGG_FLEET": "1"}
+    assert sim_trial.mgg_environment(None, None, base) == base
+    environment = sim_trial.mgg_environment("0", None, base)
+    assert environment["SWARMDECK_MGG_TOUR"] == "0"
+    assert environment["SWARMDECK_MGG_FLEET"] == "1"
+    assert sim_trial.mgg_environment(None, "0", base)["SWARMDECK_MGG_FLEET"] == "0"
+    assert base == {"PATH": "/bin", "SWARMDECK_MGG_FLEET": "1"}
+
+
+def test_fleet_readiness_names_the_first_robot_holding_it_back():
+    ready = {
+        "online": True,
+        "navigation_ready": True,
+        "capabilities": ["navigate", "explore"],
+        "live_mapping": {"component_id": "c"},
+    }
+    robots = [{"robot_id": "robot_0", **ready}, {"robot_id": "robot_1", **ready}]
+    assert sim_trial.fleet_ready(robots, ["robot_0", "robot_1"]) == (True, "ready")
+    assert sim_trial.fleet_ready(robots[:1], ["robot_0", "robot_1"]) == (
+        False,
+        "not connected: robot_1",
+    )
+    for field, reason in (
+        ("online", "offline"),
+        ("navigation_ready", "navigation not ready"),
+        ("capabilities", "cannot explore"),
+        ("live_mapping", "has no mapping authority"),
+    ):
+        robots[1] = {"robot_id": "robot_1", **ready, field: None}
+        assert sim_trial.fleet_ready(robots, ["robot_0", "robot_1"]) == (
+            False,
+            f"robot_1 {reason}",
+        )
+
+
+def test_component_placement_composes_ground_truth_and_authority():
+    # Parked at world (-14.5, 1) facing +y; its odometry reads (0, 0, 0).
+    row = (5.0, "robot_0", -14.5, 1.0, 0.15, math.pi / 2)
+    nav = sim_trial.world_from_navigation(row, {"x": 0.0, "y": 0.0, "yaw": 0.0})
+    assert nav == pytest.approx((-14.5, 1.0, math.pi / 2, 0.15))
+    # The component is the navigation frame shifted by (2, 0).
+    component_from_navigation = [
+        [1.0, 0.0, 0.0, 2.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+    placement = sim_trial.world_from_component(nav, component_from_navigation)
+    # Component point (2, 0) is the navigation origin: the robot's start.
+    T = np.array(metrics.se2_matrix(*placement))
+    assert (T @ [2.0, 0.0, 0.0, 1.0])[:2] == pytest.approx([-14.5, 1.0])
+    assert (T @ [3.0, 0.0, 0.0, 1.0])[:2] == pytest.approx([-14.5, 2.0])
+
+
+def _write_run(run, *, floor_x):
+    snapshots = run / "snapshots"
+    for name, sim_s, count in (("0000", 100.0, 1), ("0060", 160.0, 3)):
+        directory = snapshots / name / "robot_0"
+        directory.mkdir(parents=True)
+        np.save(
+            directory / "c.npy",
+            np.array([(floor_x + 0.2 * i + 0.1, 0.1, 0.0) for i in range(count)]),
+        )
+        (snapshots / name / "summary.json").write_text(
+            json.dumps(
+                {
+                    "robots": {
+                        "robot_0": {"components": {"component:a": {"file": "c.npy"}}},
+                        "robot_1": {"error": "no coherent product"},
+                    }
+                }
+            )
+        )
+        (snapshots / name / "clock.json").write_text(json.dumps({"sim_s": sim_s}))
+        (snapshots / name / "fleet.json").write_text(
+            json.dumps(
+                {
+                    "robots": [
+                        {
+                            "robot_id": "robot_0",
+                            "live_mapping": {
+                                "component_id": "component:a",
+                                "T_component_navigation": metrics.se2_matrix(0, 0, 0),
+                            },
+                        }
+                    ]
+                }
+            )
+        )
+    start = {
+        "sim_s": 100.0,
+        "wall_s": 1000.0,
+        "mission": "m",
+        "world_from_navigation": {"robot_0": [0.0, 0.0, 0.0, 0.0]},
+    }
+    (run / "start.json").write_text(json.dumps(start))
+    (run / "end.json").write_text(json.dumps({"sim_s": 160.0, "wall_s": 1060.0}))
+    with (run / "trajectory.csv").open("w") as stream:
+        stream.write("sim_s,robot,x,y,z,yaw,wall_s\n")
+        for t in range(100, 161):
+            stream.write(f"{t},robot_0,0.0,0.0,0.0,0.0,{900 + t}\n")
+    (run / "logs").mkdir()
+    (run / "logs" / "swarmdeck-sim-1.log").write_text(SIM_LOG[0] + "\n")
+    (run / "mgg.log").write_text("")
+
+
+def test_analyze_scores_a_saved_run_and_pairs_runs(tmp_path):
+    first, second = tmp_path / "a", tmp_path / "b"
+    first.mkdir()
+    second.mkdir()
+    _write_run(first, floor_x=0.0)
+    _write_run(second, floor_x=0.4)
+    result = sim_trial.analyze(first)
+    saved = json.loads((first / "metrics.json").read_text())
+    assert saved["coverage"] == [
+        {
+            "snapshot": "0000",
+            "sim_s": 0.0,
+            "cells": 1,
+            "area_m2": 0.04,
+            "unplaced_robots": ["robot_1"],
+        },
+        {
+            "snapshot": "0060",
+            "sim_s": 60.0,
+            "cells": 3,
+            "area_m2": 0.12,
+            "unplaced_robots": ["robot_1"],
+        },
+    ]
+    assert saved["stuck_robot_minutes"] == 1  # parked for the whole minute
+    assert saved["redriven_m"] == 0.0
+    # The run-9 trip is outside this run's wall window.
+    assert saved["tilt_trip_count"] == 0
+    assert saved["plan_time_median_ms"] is None
+    assert "stuck 1 robot-min" in sim_trial.summary_line(result)
+    paired = sim_trial.paired_fractions([result, sim_trial.analyze(second)])
+    # a covers columns 0-2, b columns 2-4: the union holds 5.
+    assert paired["union_area_m2"] == pytest.approx(0.2)
+    assert paired["runs"]["a"][-1]["fraction"] == pytest.approx(3 / 5)
+    assert paired["runs"]["b"][0]["fraction"] == pytest.approx(1 / 5)
+
+
+def test_cli_rejects_a_nonpositive_duration():
+    with pytest.raises(SystemExit):
+        sim_trial.main(["run", "--minutes", "0"])

@@ -1,0 +1,115 @@
+# Full-run simulation trials
+
+`tools/sim_trial.py` runs one full exploration trial without an operator and
+scores it. This follows the operator directive for full runs:
+
+- exploration starts automatically;
+- the trial lasts at most 20 simulated minutes;
+- nothing waits for the operator.
+
+The runner is based on the run-8 tour measurements (`/tmp/mgg-tour/metrics` on
+tuf). The metric definitions are unchanged. The planner-grid source moved from
+the archival `<peer>/mola` to `<peer>/planning/mola`.
+
+## Running a trial
+
+Run it on the simulation's Docker host, from the checkout whose stack it
+launches:
+
+```sh
+python3 tools/sim_trial.py run --label tour-on --mgg-tour 1 --mgg-fleet 0
+python3 tools/sim_trial.py run --label tour-off --mgg-tour 0 --mgg-fleet 0
+python3 tools/sim_trial.py analyze sessions/sim-trials/tour-on sessions/sim-trials/tour-off
+```
+
+The host needs Python 3 with NumPy, and the stack's images must already be
+built (`--build` lets `sim-up` build them).
+
+`run` goes through these steps:
+
+1. **Launch.** It runs `scripts/sim-up` with `--scenario subt_finals --render
+   gpu --odometry fast_livo2 --robot-poses cslam` by default. Each of these has
+   a flag of the same name. `--mgg-tour` and `--mgg-fleet` set
+   `SWARMDECK_MGG_TOUR` and `SWARMDECK_MGG_FLEET` for the launch. Without the
+   flags, the caller's environment and then compose's defaults (tour on, fleet
+   off) apply. `--attach` uses the stack that is already running instead. It
+   refuses a `--mgg-*` value that differs from what the running MGG container
+   has.
+2. **Record.** It copies `tools/sim_trial_recorder.py` into the simulation
+   container and starts it there. The recorder writes the first
+   `/<robot>/ground_truth` message of every simulated second, and the
+   `/clock`, under the sim container's `/app/sessions/sim-trials/<label>/recorder`.
+3. **Wait.** It waits (`--ready-timeout`, 900 s) until every robot has ground
+   truth and `/api/fleet` shows it online, navigation-ready, explore-capable
+   and holding mapping authority.
+4. **Explore.** It sends the dashboard's fleet-wide `start_explore` over the
+   server's `/ws` (from inside the server container). The robots leave the
+   staging area in turn, as they do when the operator presses Explore.
+   `--per-robot-explore` sends one command per robot instead, as the run-8
+   scratch runs did.
+5. **Snapshot.** Every `--snapshot-interval` (60) simulated seconds, a
+   throwaway `swarmdeck-mapping:mola-native` container mounts the peer-map
+   volume read-only. It copies each robot's coherent planner product (index,
+   source, grids whose hashes match the index) and writes the floor-proxy
+   points of each component. The fleet state (`/api/fleet`) and the simulation
+   clock are saved beside it.
+6. **Stop.** After `--minutes` (20) simulated minutes it sends `stop_explore`.
+   It takes the final snapshot, keeping its raw grids, and asks the throttled
+   archival MOLA loop for a current `<peer>/mola` (`archive.request`, then
+   `--archive-wait` 60 s).
+7. **Save.** It saves `peer_maps-<mission>.tgz` (without `.staging*`
+   directories), every project container's `docker logs --timestamps` under
+   `logs/`, and `mgg.log`.
+8. **Tear down and score.** It tears the stack down with `sim-up --down`,
+   `--attach` included; `--keep-stack` keeps it. Then it writes `metrics.json`.
+
+These steps run even when the trial fails. After step 1, the run always ends
+with steps 7 and 8. If the simulation clock stops for 300 wall seconds, the
+trial fails. Nothing is pruned.
+
+## Run directory
+
+The default run directory is `sessions/sim-trials/<label>` (`--run-dir`
+overrides it):
+
+| File | Content |
+|---|---|
+| `start.json`, `end.json` | Simulated and wall time at the start and at the stop; the mission; the effective parameters; each robot's navigation frame in the world |
+| `trajectory.csv` | `sim_s,robot,x,y,z,yaw,wall_s`, ground truth at 1 Hz simulated |
+| `snapshots/NNNN/` | Per simulated second: `summary.json`; `<robot>/{index.json,source.json.gz,<component>.npy}`; `clock.json`; `fleet.json`. The final snapshot also has `<component>.sdpg.gz` |
+| `peer_maps-<mission>.tgz` | The peer-map volume at the end |
+| `logs/*.log`, `mgg.log` | Container logs, with Docker timestamps |
+| `commands.jsonl`, `*.log` | Explore commands sent, launch, recorder, snapshot and teardown output |
+| `metrics.json` | The metrics below |
+
+## Metrics
+
+| Metric | Definition |
+|---|---|
+| `coverage` | Per snapshot: the distinct 0.2 m world XY columns of the floor proxy, in cells and m². A planner-grid surface cell is floor when the two voxels above it are observed free. |
+| `redriven_m` | Metres driven where the segment's end lies within 2 m (3-D) of where any robot, the same one included, drove more than 60 s earlier |
+| `stuck_robot_minutes` | Simulated minutes, summed over robots, during which a robot stayed within 0.5 m of where it was at the start of that minute. It includes a robot that finished or was stopped. |
+| `tilt_trips` | Each adapter tilt-guard trip: robot, simulated time, `limit`/`rising`/`terminal`, and the ground-truth position at that time |
+| `handoff_count` | MGG "low-gain local path handed over" lines; `handoffs` also counts "repositioning over the global graph" per robot |
+| `plan_time_median_ms` | Median of every MGG plan request's total time |
+
+Logs are windowed to the trial's wall time. Log time is converted to
+simulated time through the recorder's samples, which follow a changing
+real-time factor.
+
+The world placement of each robot's grid is world ← navigation ← component:
+
+- world ← navigation is computed once from the parked robot's ground truth and
+  its navigation-frame pose at the start;
+- navigation ← component is the robot's live `T_component_navigation` at each
+  snapshot.
+
+Only the robot's current component is placed. Robots whose component cannot be
+placed are listed in `unplaced_robots`. Odometry drift after the start is not
+corrected, so with `--odometry drift` the columns spread over time.
+
+`analyze` with several run directories also writes `paired-coverage.json` next
+to them. It holds each run's coverage as a fraction of the union of all their
+final coverage, the denominator the run-8 tour comparison used.
+
+The metric functions are tested in `tests/deployment/test_sim_trial.py`.
