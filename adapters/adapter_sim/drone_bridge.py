@@ -182,6 +182,9 @@ class DroneBridge(RobotBridge):
         self._objectives: dict[int, str] = {}
         self._route_objective: str | None = None
         self._return_generation: int | None = None
+        # A return home a map-epoch advance cancelled, to plan again (once)
+        # from this goal generation when the authority is usable again.
+        self._return_retry_generation: int | None = None
         self.teleop = TeleopSetpoint()
         self._teleop_command = None
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
@@ -464,9 +467,35 @@ class DroneBridge(RobotBridge):
                 actions += self.supervisor.route_finished(
                     inputs, "return_home", False, None
                 )
+            actions += self._resume_interrupted_return(inputs)
             self._apply(actions)
             self._rejoin_if_exploring()
         self._probe_home_route(now)
+
+    def map_epoch_advanced(self) -> None:
+        """Mapping-authority hook, under the goal lock, after an epoch
+        advance cancelled the goal. A return home (queued, planning or
+        flying) is kept as one retry owned by the generation after the
+        cancellation."""
+        if self.supervisor.state == RETURNING:
+            self._return_retry_generation = self._goal_generation
+
+    def _resume_interrupted_return(self, inputs: FlightInputs):
+        """Plan the interrupted return again, through the supervisor's
+        bounded retry path, once the map authority is usable. Anything that
+        took the goal since (an operator Stop or goal) or a flight-state
+        change drops it."""
+        pending = self._return_retry_generation
+        if pending is None:
+            return []
+        if self.supervisor.state != RETURNING or pending != self._goal_generation:
+            self._return_retry_generation = None
+            return []
+        reader = getattr(self, "_mapping_authority", None)
+        if reader is not None and reader.current() is None:
+            return []
+        self._return_retry_generation = None
+        return self.supervisor.route_finished(inputs, "return_home", False, None)
 
     def _probe_home_route(self, now: float) -> None:
         planner = getattr(self, "objective_planner", None)

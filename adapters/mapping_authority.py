@@ -286,6 +286,10 @@ class MappingAuthority:
                     exploration.stop()
                 self.bridge.cancel_goal()
                 self.bridge.drive(0.0, 0.0)
+                # Optional hook: a drone keeps a return home this cancelled.
+                advanced = getattr(self.bridge, "map_epoch_advanced", None)
+                if callable(advanced):
+                    advanced()
                 self.bridge._display_anchor = None
                 self.value = None
                 self.source_reset_stamp_ns = None

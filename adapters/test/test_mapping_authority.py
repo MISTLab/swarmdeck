@@ -488,3 +488,20 @@ def test_invalid_solution_origin_is_refused(monkeypatch, origin):
     reader.receive(NS(data=json.dumps(invalid)))
     assert reader.current() is None
     assert published == []
+
+
+def test_an_epoch_advance_tells_the_bridge_after_cancelling_its_goal(monkeypatch):
+    """Task 15 F2 residual: a drone keeps an interrupted return home."""
+    calls = []
+    target = NS(
+        id="r0",
+        cancel_goal=lambda: calls.append("cancel_goal"),
+        drive=lambda *_: calls.append("drive"),
+        map_epoch_advanced=lambda: calls.append("map_epoch_advanced"),
+    )
+    reader = NS(bridge=target, robot_map_epoch=0, value={}, source_reset_stamp_ns=None)
+    MappingAuthority._advance_lifetime(reader, 1)
+    assert calls == ["cancel_goal", "drive", "map_epoch_advanced"]
+    calls.clear()
+    MappingAuthority._advance_lifetime(reader, 1)  # not an advance
+    assert calls == []

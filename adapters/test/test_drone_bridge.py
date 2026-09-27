@@ -77,6 +77,7 @@ def make_bridge(drone_module, sim_module, state=FLYING):
     bridge._objectives = {}
     bridge._route_objective = None
     bridge._return_generation = None
+    bridge._return_retry_generation = None
     bridge.teleop = TeleopSetpoint()
     bridge._teleop_command = None
     bridge._last_drive_at = 0.0
@@ -939,3 +940,140 @@ def test_the_return_claim_is_checked_and_made_under_the_goal_lock(
     bridge._apply([FlyHome()])
     workers[0]()
     assert held == {"claim": True, "execute": False}
+
+
+# ------------------------------------------------ Task 15 fix round 2
+
+
+class ObjectivePlannerLike:
+    """Claims and plans like MggObjectivePlanning: a claim cancels the goal
+    and owns the new generation; planning submits only while it still owns
+    it. `during_planning` runs while the plan is being computed."""
+
+    def __init__(self, bridge, during_planning=None):
+        self.bridge = bridge
+        self.claims = []
+        self.during_planning = during_planning
+
+    def claim_objective(self, objective, goal=None):
+        claim = MagicMock(objective=objective, generation=self.bridge.cancel_goal())
+        self.claims.append(claim)
+        return claim
+
+    def execute_claimed(self, claim):
+        if self.during_planning is not None:
+            self.during_planning()
+        with self.bridge._goal_lock:
+            if claim.generation != self.bridge._goal_generation:
+                return False
+        home = PlannerPath(
+            "robot_4/odom",
+            1,
+            (
+                PlannerPose(1.0, 2.0, 1.3, 0.0, 0.0, 0.0, 1.0),
+                PlannerPose(0.0, 0.0, 1.3, 0.0, 0.0, 0.0, 1.0),
+            ),
+        )
+        return self.bridge.follow_path(home, expected_generation=claim.generation)
+
+
+def with_map_authority(bridge):
+    """The bridge's map authority, and a real epoch advance of it."""
+    from types import SimpleNamespace
+
+    from adapters.mapping_authority import MappingAuthority
+
+    reader = SimpleNamespace(
+        bridge=bridge,
+        robot_map_epoch=0,
+        value={"robot_map_epoch": 0},
+        source_reset_stamp_ns=None,
+    )
+    bridge._mapping_authority = SimpleNamespace(current=lambda: reader.value)
+
+    def advance():
+        MappingAuthority._advance_lifetime(reader, reader.robot_map_epoch + 1)
+
+    def restore():
+        reader.value = {"robot_map_epoch": reader.robot_map_epoch}
+
+    return advance, restore
+
+
+@pytest.mark.parametrize("interrupted", ["queued", "planning", "flying"])
+def test_a_return_interrupted_by_a_map_epoch_advance_resumes_once(
+    drone_module, sim_module, monkeypatch, interrupted
+):
+    """F2 residual: an epoch advance cancels the return; once the map
+    authority is usable again, exactly one fresh return is planned through
+    the bounded retry path, and the stale worker never claims."""
+    from adapters.flight_supervisor import FlyHome
+
+    workers = paused_workers(drone_module, monkeypatch)
+    bridge = make_bridge(drone_module, sim_module, state=RETURNING)
+    advance, restore = with_map_authority(bridge)
+    planner = ObjectivePlannerLike(bridge)
+    bridge.objective_planner = planner
+    bridge._apply([FlyHome()])
+    stale = workers.pop()
+    if interrupted == "queued":
+        advance()
+        stale()
+        assert planner.claims == []
+    elif interrupted == "planning":
+        planner.during_planning = advance
+        stale()
+        planner.during_planning = None
+        assert len(planner.claims) == 1 and bridge._goal_handle is None
+    else:
+        stale()
+        assert bridge.nav_status == "active"
+        advance()
+        bridge._publish_ego_cancel.assert_called()
+    claims = len(planner.claims)
+    assert bridge.supervisor.state == RETURNING and bridge._goal_handle is None
+    bridge._flight_tick()  # the authority is not usable yet
+    assert workers == []
+    restore()
+    bridge._flight_tick()
+    bridge._flight_tick()
+    assert len(workers) == 1
+    workers.pop()()
+    assert len(planner.claims) == claims + 1
+    assert bridge.nav_status == "active" and isinstance(bridge._goal_handle, EgoRoute)
+    assert bridge._objectives[bridge._goal_generation] == "return_home"
+    bridge._flight_tick()
+    assert workers == []
+
+
+def test_a_stop_after_the_epoch_advance_drops_the_interrupted_return(
+    drone_module, sim_module, monkeypatch
+):
+    workers = paused_workers(drone_module, monkeypatch)
+    bridge = make_bridge(drone_module, sim_module, state=RETURNING)
+    advance, restore = with_map_authority(bridge)
+    planner = ObjectivePlannerLike(bridge)
+    bridge.objective_planner = planner
+    bridge._objectives[0] = "return_home"
+    bridge.follow_path(plan(), expected_generation=0)
+    advance()
+    bridge.stop()
+    restore()
+    for _ in range(3):
+        bridge._flight_tick()
+    assert workers == [] and planner.claims == []
+    assert bridge.supervisor.state == FLYING
+
+
+def test_an_epoch_advance_while_not_returning_schedules_nothing(
+    drone_module, sim_module, monkeypatch
+):
+    workers = paused_workers(drone_module, monkeypatch)
+    bridge = make_bridge(drone_module, sim_module)
+    advance, restore = with_map_authority(bridge)
+    bridge.objective_planner = ObjectivePlannerLike(bridge)
+    bridge.follow_path(plan())
+    advance()
+    restore()
+    bridge._flight_tick()
+    assert workers == [] and bridge._return_retry_generation is None
