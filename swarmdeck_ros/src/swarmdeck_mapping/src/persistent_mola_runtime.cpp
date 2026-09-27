@@ -521,7 +521,10 @@ try
           {
             // Reserve the extra accumulator before starting it. Each context
             // owns at most one rebuild; no task references mutable runtime state.
-            const auto budget = available - candidate_units;
+            // Leave headroom for incremental/structural publications while
+            // carving. An underestimate uses the synchronous failure fallback.
+            const auto estimate = static_cast<std::size_t>(planner_state->residentUnits() * 1.25);
+            const auto budget = std::min(available - candidate_units, estimate);
             if (budget == 0) throw std::length_error("no resident budget for planner rebuild");
             planner_rebuild = std::make_shared<PlannerRebuild>();
             planner_rebuild->source = parsed.submaps;

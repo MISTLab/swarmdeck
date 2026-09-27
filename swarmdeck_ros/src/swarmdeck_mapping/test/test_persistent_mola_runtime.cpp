@@ -35,6 +35,16 @@ struct PersistentMolaRuntimeTestAccess
     runtime.planner_rebuilds_.push_back(job);
     runtime.contexts_.at("peer/fast").rebuild = job;
   }
+  static void holdRebuild(PersistentMolaRuntime& runtime, const std::string& map_id,
+                          std::shared_future<void> gate)
+  {
+    auto job = runtime.contexts_.at(map_id).rebuild;
+    auto result = job->result.get();
+    job->result = std::async(std::launch::async, [gate, result]() {
+      gate.wait();
+      return result;
+    }).share();
+  }
   static std::size_t reserved(const PersistentMolaRuntime& runtime)
   { return runtime.resident_points_; }
   static std::size_t cancelAndReap(PersistentMolaRuntime& runtime)
@@ -811,6 +821,43 @@ int main()
               "background rebuild dropped or duplicated arriving captures");
       if (count == 2) require(live.planner_rebuild_pending, "correction launched no background rebuild");
     }
+
+    // Hold a real launched job, including its production reservation. New
+    // captures and structural replacements must publish while it is blocked.
+    swarmdeck_mapping::PersistentMolaRuntime held_runtime;
+    auto held_apply = [&](const std::string& source, const std::string& name) {
+      swarmdeck_mapping::ApplyRequest request{
+          name, "peer/held", swarmdeck_mapping::ApplyMode::Auto,
+          root / source, swarmdeck_mapping::boundedFileSha256(root / source),
+          root / "chunks", {}, {}, root / (name + ".sdpg")};
+      request.planner_only = true;
+      return held_runtime.apply(request);
+    };
+    held_apply("carve0.json", "held-initial");
+    require(held_apply("carve2.json", "held-correction").planner_rebuild_pending,
+            "held fixture did not start a real rebuild");
+    std::promise<void> held_gate;
+    swarmdeck_mapping::PersistentMolaRuntimeTestAccess::holdRebuild(
+        held_runtime, "peer/held", held_gate.get_future().share());
+    try
+    {
+      require(held_apply("live2.json", "held-append").planner_rebuild_pending,
+              "append did not publish while the rebuild was held");
+      require(plannerMetadata(root / "held-append.sdpg").at("source_point_count") == 2,
+              "held rebuild lost the arriving keyframe");
+      auto structural = manifestFrom(root / "live2.json");
+      structural["graph_revision"]["revision"] = 204;
+      for (auto& frame : structural["submaps"])
+        frame["pose_revision"] = structural["graph_revision"];
+      structural["submaps"][0]["observed_at_ns"] = 101;
+      writePeerSnapshot(root / "held-structural.json", {structural}, 204);
+      require(!held_apply("held-structural.json", "held-structural").planner_rebuild_pending,
+              "structural change did not publish while the obsolete task was held");
+      require(plannerMetadata(root / "held-structural.sdpg").at("source_point_count") == 2,
+              "structural replacement lost evidence");
+    }
+    catch (...) { held_gate.set_value(); throw; }
+    held_gate.set_value();
 
     (void)writeChunk(root / "chunks", 0.0F);
     swarmdeck_mapping::PersistentMolaRuntime fast_runtime;
