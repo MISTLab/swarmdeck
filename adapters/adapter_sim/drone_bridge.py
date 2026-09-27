@@ -104,7 +104,8 @@ LEVEL_DEPTH_MARGIN_M = 0.5
 LEVEL_RADIUS_MARGIN_M = 1.0
 LEVEL_MIN_RETURNS = 3
 LEVEL_SURFACE_M = 0.1
-# ... spread at least this far in both x and y: a floor, not a wall.
+# ... spread floor-like: twice the standard deviation of their XY along the
+# minor principal axis at least this (a wall's slice is a line).
 LEVEL_MIN_SPREAD_M = 0.3
 CLIMB_FILTER_TAU_S = 0.5
 
@@ -152,6 +153,40 @@ def world_velocity(orientation, linear):
         + 2 * (qy * qz + qw * qx) * vy
         + (1 - 2 * (qx * qx + qy * qy)) * vz,
     )
+
+
+def _floor_height(points: np.ndarray) -> float | None:
+    """The height of the highest floor among `points`: the top window of
+    LEVEL_SURFACE_M height (sliding, one per return, so an unrelated return
+    cannot split a floor) holding at least LEVEL_MIN_RETURNS returns whose
+    XY spread is floor-like, not a wall's line in any direction: twice the
+    standard deviation along their minor principal axis is at least
+    LEVEL_MIN_SPREAD_M. The height is the window's median. None if none.
+    Every window at once from prefix sums: O(n log n)."""
+    order = np.argsort(points[:, 2])
+    z = points[order, 2]
+    xy = points[order, :2] - points[:, :2].mean(axis=0)
+    starts = np.searchsorted(z, z - LEVEL_SURFACE_M, side="right")
+    ends = np.arange(1, len(z) + 1)
+    counts = ends - starts
+
+    def window_sums(values):
+        prefix = np.concatenate([[0.0], np.cumsum(values)])
+        return prefix[ends] - prefix[starts]
+
+    x, y = xy[:, 0], xy[:, 1]
+    n = np.maximum(counts, 1)
+    mx, my = window_sums(x) / n, window_sums(y) / n
+    vxx = window_sums(x * x) / n - mx * mx
+    vyy = window_sums(y * y) / n - my * my
+    vxy = window_sums(x * y) / n - mx * my
+    minor = (vxx + vyy) / 2.0 - np.sqrt(((vxx - vyy) / 2.0) ** 2 + vxy * vxy)
+    spread = 2.0 * np.sqrt(np.maximum(minor, 0.0))
+    good = np.nonzero((counts >= LEVEL_MIN_RETURNS) & (spread >= LEVEL_MIN_SPREAD_M))[0]
+    if not len(good):
+        return None
+    top = int(good[-1])
+    return float(np.median(z[starts[top] : top + 1]))
 
 
 def _released(before: float, now: float) -> bool:
@@ -715,24 +750,7 @@ class DroneBridge(RobotBridge):
         candidates = points[near]
         if len(candidates) < LEVEL_MIN_RETURNS:
             return None
-        candidates = candidates[np.argsort(-candidates[:, 2])]
-        # From the highest down, in LEVEL_SURFACE_M layers: the first layer
-        # of enough returns spread out in x and y (a floor, not a wall).
-        top = candidates[0, 2]
-        while True:
-            layer = candidates[
-                (candidates[:, 2] <= top) & (candidates[:, 2] > top - LEVEL_SURFACE_M)
-            ]
-            if len(layer) >= LEVEL_MIN_RETURNS:
-                spread = layer[:, :2].max(axis=0) - layer[:, :2].min(axis=0)
-                if np.all(spread >= LEVEL_MIN_SPREAD_M):
-                    # The median: a wall's lowest returns in the layer do
-                    # not lift the floor's height.
-                    return float(np.median(layer[:, 2]))
-            lower = candidates[candidates[:, 2] <= top - LEVEL_SURFACE_M]
-            if not len(lower):
-                return None
-            top = lower[0, 2]
+        return _floor_height(candidates)
 
     def _band_clamp(self, point):
         """`point` (a scouting goal) moved vertically into the height band

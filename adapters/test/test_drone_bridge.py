@@ -1610,3 +1610,40 @@ def test_a_wall_beside_the_drone_is_not_its_level(
     # A wall alone is no level: the last one stands.
     scan(bridge, drone_module, monkeypatch, wall, (0.0, 0.0, 1.3))
     assert bridge._level_ground == pytest.approx(0.0)
+
+
+def test_a_stray_return_does_not_split_a_floor(drone_module, sim_module, monkeypatch):
+    """Review r6 R6-2: a floor of four returns (0.4 m square, 0.08 m tall)
+    and one unrelated return 0.06 m above it. Disjoint 0.1 m layers split
+    the floor; sliding windows find it."""
+    bridge = make_bridge(drone_module, sim_module)
+    bridge._level_ground = -4.0  # an old level, to be replaced
+    cloud = np.array(
+        [
+            [0.5, 0.5, 0.04],
+            [0.9, 0.5, 0.04],
+            [0.5, 0.9, -0.04],
+            [0.9, 0.9, -0.04],
+            [0.7, 0.5, 0.10],
+        ]
+    )
+    scan(bridge, drone_module, monkeypatch, cloud, (0.0, 0.0, 1.3))
+    assert bridge._level_ground == pytest.approx(0.0)
+
+
+def test_a_diagonal_wall_is_not_a_floor(drone_module, sim_module, monkeypatch):
+    """A wall at 45 degrees: each height slice spans x and y alike, but
+    along a line. Its smaller principal extent is what counts."""
+    bridge = make_bridge(drone_module, sim_module)
+    t, z = np.meshgrid(np.arange(-2.0, 2.0, 0.1), np.arange(-1.0, 3.0, 0.1))
+    diagonal = np.column_stack([t.ravel() + 1.0, t.ravel() - 1.0, z.ravel()])
+    scan(
+        bridge,
+        drone_module,
+        monkeypatch,
+        np.vstack([diagonal, plane(0.0, -2.0, 0.0, -0.5, 1.5)]),
+        (0.0, 0.0, 1.3),
+    )
+    assert bridge._level_ground == pytest.approx(0.0)
+    scan(bridge, drone_module, monkeypatch, diagonal, (0.0, 0.0, 1.3))
+    assert bridge._level_ground == pytest.approx(0.0)
