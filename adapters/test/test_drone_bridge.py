@@ -1121,3 +1121,77 @@ def test_cancelling_without_teleop_publishes_no_hold(drone_module, sim_module):
     bridge = make_bridge(drone_module, sim_module)
     bridge.cancel_goal()
     bridge._publish_setpoint.assert_not_called()
+
+
+def test_an_equal_id_ego_restart_recovers_by_timeout_and_replan(
+    drone_module, sim_module, monkeypatch
+):
+    """F5 residual: a restarted EGO whose first trajectory reuses the old
+    process's last id stays gated; the relay waits, the bridge fails the
+    route after SETPOINT_WAITING_TIMEOUT_S, and the replanned route flies the
+    restarted EGO's next, higher id. The gate rule itself is unchanged."""
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    monkeypatch.syspath_prepend(
+        str(
+            Path(__file__).resolve().parents[2]
+            / "swarmdeck_ros/src/swarmdeck_sim/nodes"
+        )
+    )
+    from drone_setpoint import (
+        SOURCE_ADAPTER,
+        STATUS_EGO,
+        STATUS_WAITING,
+        EgoCommand,
+        Setpoint,
+        SetpointRelay,
+    )
+
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = make_bridge(drone_module, sim_module)
+    relay = SetpointRelay()
+
+    def report():
+        status = relay.output(clock[0])[1]
+        bridge._on_setpoint_status(SimpleNamespace(data=status))
+        return status
+
+    def source(name):
+        relay.set_source(name, clock[0])
+        report()
+
+    def ego(trajectory_id, x):
+        relay.ego_command(
+            EgoCommand(x, 2.0, 1.3, 0.0, 0.0, 0.0, 0.0, trajectory_id), clock[0]
+        )
+        return report()
+
+    bridge._publish_source.side_effect = source
+    bridge._publish_setpoint.side_effect = lambda hold: relay.adapter_setpoint(
+        Setpoint(hold.x, hold.y, hold.z, hold.yaw), clock[0]
+    )
+    ego(7, 30.0)  # the old EGO's last trajectory
+    bridge._ego_state = "EXEC_TRAJ"
+    bridge.follow_path(plan())
+    # EGO restarts; its first trajectory for this goal is numbered 7 again.
+    assert ego(7, 1.2) == STATUS_WAITING
+    for _ in range(20):
+        clock[0] += 0.5
+        ego(7, 1.2)
+        bridge._ego_tick()
+        if bridge.nav_status != "active":
+            break
+    assert bridge.nav_status == "failed"
+    assert bridge._nav_failure_reason.startswith("trajectory failed: ")
+    assert relay.source == SOURCE_ADAPTER
+    # The replan: a new route, and the restarted EGO's next trajectory.
+    bridge.follow_path(plan())
+    assert ego(7, 1.2) == STATUS_WAITING
+    assert ego(8, 1.3) == STATUS_EGO
+    for step in range(12):
+        clock[0] += 0.5
+        pose_at(bridge, 1.0 + 0.2 * step, 2.0, 1.3)
+        assert ego(8, 1.3 + 0.2 * step) == STATUS_EGO
+        bridge._ego_tick()
+    assert bridge.nav_status == "active"
