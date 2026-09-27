@@ -250,9 +250,15 @@ def test_a_drones_route_failures_replan_as_physical_not_controller_or_tilt(
         drone_module.SETPOINT_WAITING_REASON.format(seconds=5),
         "trajectory failed: occupied start, bounded retreat complete; replanning",
     ]
+    terminal = [
+        LANDED_REASON,
+        "Occupied start: persistent contact; hovering, operator back-off required",
+    ]
     for reason in replanned:
         assert is_physical_no_progress_failure(reason), reason
-    for reason in [*replanned, LANDED_REASON]:
+    for reason in terminal:
+        assert not is_physical_no_progress_failure(reason), reason
+    for reason in [*replanned, *terminal]:
         assert not is_recoverable_controller_failure(reason), reason
         assert "tilt" not in reason.lower(), reason
 
