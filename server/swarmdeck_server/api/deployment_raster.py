@@ -54,6 +54,12 @@ from .replica_stream import displacement_bound
 log = logging.getLogger(__name__)
 
 REFRESH_INTERVAL_S = 3.0
+# Observation lag (``DeploymentRasterRefresher._observation_lag``) is logged
+# every this many seconds, and at once when the robots with stale submaps
+# change, so a robot drawn outside its map (run 9, Q5) can be timed from the
+# server log. A parked robot adds no keyframes, so a growing lag alone is no
+# fault and is never a warning.
+LAG_LOG_PERIOD_S = 30.0
 MAX_POINTS = 8_000_000
 CACHE_BYTES = 256 * 1024 * 1024
 # A placement change smaller than this moves no mapped point by more than it:
@@ -126,6 +132,21 @@ def component_frames(session_id: str | None) -> dict[str, tuple[str, Any]]:
             continue
         frames[robot.robot_id] = (str(live["component_id"]), transform)
     return frames
+
+
+def robot_clocks() -> dict[str, tuple[int, float]]:
+    """Each robot's last reported node clock and how old that report is.
+
+    ``clock_ns`` is the adapter's ROS node clock (simulation time under
+    ``use_sim_time``), the clock its keyframes' ``observed_at_ns`` is in.
+    """
+    clocks: dict[str, tuple[int, float]] = {}
+    now = time.monotonic()
+    for robot in list(replica_views.registry.robots.values()):
+        clock = getattr(robot, "clock_ns", None)
+        if type(clock) is int:
+            clocks[robot.robot_id] = (clock, max(0.0, now - robot.clock_received_at))
+    return clocks
 
 
 def verified_component(catalogue, session_id: str) -> str | None:
@@ -267,6 +288,8 @@ class DeploymentRasterRefresher:
         # placement's yaw change is measured with.
         self._composite_meta: GridMeta | None = None
         self.counters = self._zero_counters()
+        self._lag_logged_at = -math.inf
+        self._lag_logged_stale: frozenset = frozenset()
 
     @staticmethod
     def _zero_counters() -> dict[str, int]:
@@ -349,7 +372,10 @@ class DeploymentRasterRefresher:
         session_id = active_session_id()
         placements = replica_views.deployment_placements(session_id)
         frames = component_frames(session_id)
-        return await asyncio.to_thread(self.refresh, session_id, placements, frames)
+        clocks = robot_clocks()
+        return await asyncio.to_thread(
+            self.refresh, session_id, placements, frames, clocks
+        )
 
     def _chunk_points(self, chunk: Mapping[str, Any]) -> np.ndarray | None:
         digest = str(chunk["sha256"])
@@ -667,14 +693,91 @@ class DeploymentRasterRefresher:
         session_id: str | None,
         placements: Mapping[str, Mapping[str, Any]],
         frames: Mapping[str, tuple[str, Any]] | None = None,
+        clocks: Mapping[str, tuple[int, float]] | None = None,
     ) -> dict[str, Any]:
         """Bring every raster scope of the active mission up to date.
 
         ``placements`` are ``deployment_placements``, read on the loop as the
         3D stream route reads them; ``frames`` maps each robot to
-        ``(component_id, T_component_navigation)`` from its live authority.
-        Returns a small report (``status`` plus counts) for logs and tests.
+        ``(component_id, T_component_navigation)`` from its live authority;
+        ``clocks`` is ``robot_clocks()``. Returns a small report (``status``
+        plus counts, ``tick_ms`` and ``observation_lag``) for logs and tests.
         """
+        started = time.perf_counter()
+        report = self._refresh(session_id, placements, frames)
+        tick_ms = (time.perf_counter() - started) * 1000.0
+        report["tick_ms"] = tick_ms
+        scope = report.get("scope")
+        if session_id and scope in self.streams:
+            lag = self._observation_lag(self.streams[scope], clocks or {})
+            report["observation_lag"] = lag
+            self._log_lag(scope, lag, tick_ms)
+        return report
+
+    @staticmethod
+    def _observation_lag(
+        state: _StreamRaster, clocks: Mapping[str, tuple[int, float]]
+    ) -> dict[str, dict[str, Any]]:
+        """Per robot in the fleet scope: its newest submap's ``observed_at_ns``
+        against the robot's last reported clock, and its stale submaps."""
+        newest: dict[str, int] = {}
+        stale: dict[str, int] = {}
+        for slot in state.slots.values():
+            robot = str(slot.value.get("submap_id", "")).split("/", 1)[0]
+            observed = slot.value.get("observed_at_ns", 0)
+            if type(observed) is int:
+                newest[robot] = max(newest.get(robot, 0), observed)
+            stale[robot] = stale.get(robot, 0) + (slot.stale_since is not None)
+        lag: dict[str, dict[str, Any]] = {}
+        for robot in sorted(newest):
+            observed = newest.get(robot)
+            clock, clock_age = clocks.get(robot, (None, None))
+            lag[robot] = {
+                "newest_observed_ns": observed,
+                "clock_ns": clock,
+                "clock_age_s": clock_age,
+                "observed_lag_s": (
+                    (clock - observed) / 1e9 if clock is not None and observed else None
+                ),
+                "stale_slots": stale.get(robot, 0),
+            }
+        return lag
+
+    def _log_lag(self, scope: str, lag: Mapping[str, Mapping], tick_ms: float):
+        now = time.monotonic()
+        stale = frozenset(robot for robot, value in lag.items() if value["stale_slots"])
+        if (
+            stale == self._lag_logged_stale
+            and now - self._lag_logged_at < LAG_LOG_PERIOD_S
+        ):
+            return
+        self._lag_logged_at, self._lag_logged_stale = now, stale
+        parts = []
+        for robot, value in lag.items():
+            behind = value["observed_lag_s"]
+            parts.append(
+                f"{robot} observed {value['newest_observed_ns'] / 1e9:.1f}"
+                + (
+                    f", {behind:.1f} s behind its clock"
+                    f" ({value['clock_age_s']:.1f} s old)"
+                    if behind is not None
+                    else ", clock unknown"
+                )
+                + f", {value['stale_slots']} stale"
+            )
+        log.info(
+            "Raster observation lag %s: tick %.0f ms; %s",
+            scope,
+            tick_ms,
+            "; ".join(parts) or "no robots",
+        )
+
+    def _refresh(
+        self,
+        session_id: str | None,
+        placements: Mapping[str, Mapping[str, Any]],
+        frames: Mapping[str, tuple[str, Any]] | None,
+    ) -> dict[str, Any]:
         generation = map_routes.raster_generation()
         frames = frames or {}
         now = self.clock()

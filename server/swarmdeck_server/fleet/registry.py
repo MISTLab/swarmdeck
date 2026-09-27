@@ -80,6 +80,11 @@ class Robot:
     live_mapping: dict[str, Any] | None = None
     peer_slam: dict[str, Any] | None = None
     live_mapping_received_at: float = 0.0
+    # The adapter's ROS node clock (simulation time under use_sim_time) and
+    # when it was received (monotonic): the clock keyframe observed_at_ns is
+    # in, for the fleet raster's observation-lag log.
+    clock_ns: int | None = None
+    clock_received_at: float = 0.0
     command_generation: int = 0
     # When a stop was last sent that the robot has not yet confirmed by
     # reporting itself stopped; None once confirmed or superseded by a motion
@@ -256,6 +261,9 @@ class Registry:
             r.live_mapping = None
         if "pose" in msg:
             r.pose = msg["pose"]
+        clock = msg.get("clock_ns")
+        if type(clock) is int and 0 <= clock < 2**63:
+            r.clock_ns, r.clock_received_at = clock, r.last_seen
         if r.home_pose is None and floor is not None and r.live_mapping:
             home = r.live_mapping.get("home")
             if home:

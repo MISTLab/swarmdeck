@@ -1419,6 +1419,16 @@ def test_hardware_state_probes_link_quality_towards_the_backend(mod, monkeypatch
     assert calls == [("wlan0", {"host": "backend", "port": 8080})]
 
 
+def test_state_reports_the_node_clock_for_raster_lag(mod):
+    bridge = _bridge(mod)
+    bridge.battery = None
+    bridge.planned_path = []
+    bridge.node.get_clock.return_value.now.return_value.nanoseconds = 1234
+    assert bridge.state()["clock_ns"] == 1234
+    bridge.node.get_clock.side_effect = RuntimeError("context shut down")
+    assert "clock_ns" not in bridge.state()
+
+
 def test_hardware_reports_controller_acceptance_and_terminal_to_exploration(
     mod, monkeypatch
 ):
