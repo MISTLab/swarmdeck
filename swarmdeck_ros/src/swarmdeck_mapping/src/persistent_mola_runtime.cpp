@@ -116,7 +116,8 @@ bool appendedTo(const ParsedComponentSnapshot& next, const std::vector<ParsedSub
 void appendPlannerFrames(
     NativePlannerAccumulator& accumulator, const std::vector<const ParsedSubmap*>& frames,
     const std::filesystem::path& chunks, const RuntimeLimits& limits,
-    const PlannerGridLimits& grid_limits, const std::size_t resident_budget)
+    const PlannerGridLimits& grid_limits, const std::size_t resident_budget,
+    const std::shared_ptr<std::atomic_bool>& cancelled = {})
 {
   const auto check = [&]() {
     if (accumulator.residentUnits() > resident_budget)
@@ -125,12 +126,14 @@ void appendPlannerFrames(
   // Endpoints precede rays: later endpoint observations fence clearing.
   for (const auto* frame : frames)
   {
+    if (cancelled && cancelled->load()) throw std::runtime_error("planner rebuild cancelled");
     accumulator.endpoints(loadRawSubmap(*frame, chunks, limits.max_points_per_map));
     check();
   }
   const auto ray_budget = plannerKeyframeRayBudget(grid_limits, frames.size());
   for (const auto* frame : frames)
   {
+    if (cancelled && cancelled->load()) throw std::runtime_error("planner rebuild cancelled");
     accumulator.rays(loadRawSubmap(*frame, chunks, limits.max_points_per_map), ray_budget);
     check();
   }
@@ -274,9 +277,33 @@ PlannerGridLimits PersistentMolaRuntime::plannerGridLimits() const noexcept
   return limits;
 }
 
+void PersistentMolaRuntime::reapPlannerRebuilds()
+{
+  std::vector<std::shared_ptr<PlannerRebuild>> finished;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto it = planner_rebuilds_.begin(); it != planner_rebuilds_.end();)
+    {
+      auto& job = *it;
+      // An export failure may orphan a task before a context adopts it.
+      if (job.use_count() == 1) job->cancelled->store(true);
+      if (job->cancelled->load() &&
+          job->result.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+      {
+        resident_points_ -= job->reserved_units;
+        finished.push_back(std::move(job));
+        it = planner_rebuilds_.erase(it);
+      }
+      else ++it;
+    }
+  }
+  // Future destruction (and any final thread join) is outside all runtime locks.
+}
+
 ApplyReport PersistentMolaRuntime::apply(const ApplyRequest& request)
 try
 {
+  reapPlannerRebuilds();
   static const std::regex request_pattern{"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"};
   static const std::regex map_pattern{"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,511}$"};
   validateToken(request.request_id, "request_id", 128, request_pattern);
@@ -420,9 +447,13 @@ try
           std::unordered_set<std::string> previous_ids;
           if (reuse)
             for (const auto& frame : prior->keyframes) previous_ids.insert(frame.external_id);
-          planner_rebuild = reuse ? previous_rebuild : nullptr;
-          if (planner_rebuild && !appendedTo(parsed, planner_rebuild->source))
+          const auto abandon = [&]() {
+            if (previous_rebuild) previous_rebuild->cancelled->store(true);
             planner_rebuild.reset();
+          };
+          planner_rebuild = previous_rebuild;
+          if (!reuse || (planner_rebuild && !appendedTo(parsed, planner_rebuild->source)))
+            abandon();
           if (planner_rebuild && planner_rebuild->result.wait_for(std::chrono::seconds(0)) ==
                                      std::future_status::ready)
           {
@@ -446,17 +477,17 @@ try
               const auto reservation = planner_rebuild->reserved_units;
               context.rebuild.reset();
               context.force_planner_rebuild = force_planner_rebuild;
-              context.resident_units -= reservation;
               resident_points_ -= reservation;
-              old_units -= reservation;
               resident_points -= reservation;
+              planner_rebuild->reserved_units = 0;
+              planner_rebuild->cancelled->store(true);
             }
             planner_rebuild.reset();
           }
           for (const auto& frame : parsed.submaps)
             if (reuse && !previous_ids.count(frame.external_id) &&
                 frame.observed_at_ns < base->newestStamp()) reuse = false;
-          if (!reuse) planner_rebuild.reset();
+          if (!reuse) abandon();
           const ParsedSubmap* latest_local = nullptr;
           if (!request.local_robot_id.empty())
             for (const auto& frame : parsed.submaps)
@@ -492,14 +523,20 @@ try
             const auto chunks = request.chunks_dir;
             const auto limits = limits_;
             const auto grid_limits = plannerGridLimits();
+            const auto cancelled = planner_rebuild->cancelled;
             planner_rebuild->result = std::async(std::launch::async,
-                [source, chunks, limits, grid_limits, budget]() {
+                [source, chunks, limits, grid_limits, budget, cancelled]() {
                   auto rebuilt = std::make_shared<NativePlannerAccumulator>(grid_limits);
                   std::vector<const ParsedSubmap*> frames;
                   for (const auto& frame : source) frames.push_back(&frame);
-                  appendPlannerFrames(*rebuilt, frames, chunks, limits, grid_limits, budget);
+                  appendPlannerFrames(*rebuilt, frames, chunks, limits, grid_limits, budget, cancelled);
                   return rebuilt;
                 }).share();
+            {
+              std::lock_guard<std::mutex> registry_lock(mutex_);
+              planner_rebuilds_.push_back(planner_rebuild);
+              resident_points_ += budget;
+            }
           }
           planner = planner_state->snapshot(candidate.graph_version, candidate.identity);
         }
@@ -609,8 +646,7 @@ try
   {
     std::lock_guard<std::mutex> registry_lock(mutex_);
     const auto units = candidate_points +
-                       (planner_state ? planner_state->residentUnits() : 0) +
-                       (planner_rebuild ? planner_rebuild->reserved_units : 0);
+                       (planner_state ? planner_state->residentUnits() : 0);
     if (!resident)
       contexts_.emplace(request.map_id, Context{provider, planner_state, candidate_points, units, planner_rebuild, request.planner_only});
     else
@@ -674,6 +710,7 @@ bool PersistentMolaRuntime::release(const std::string& map_id)
   const auto found = contexts_.find(map_id);
   if (found == contexts_.end()) return false;
   resident_points_ -= found->second.resident_units;
+  if (found->second.rebuild) found->second.rebuild->cancelled->store(true);
   contexts_.erase(found);
   return true;
 }

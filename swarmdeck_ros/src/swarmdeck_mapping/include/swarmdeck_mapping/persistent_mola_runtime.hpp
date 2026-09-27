@@ -4,6 +4,7 @@
 #include <swarmdeck_mapping/planner_map.hpp>
 #include <swarmdeck_mapping/snapshot_io.hpp>
 
+#include <atomic>
 #include <cstddef>
 #include <filesystem>
 #include <future>
@@ -132,11 +133,13 @@ class PersistentMolaRuntime
   [[nodiscard]] PlannerGridLimits plannerGridLimits() const noexcept;
 
  private:
+  friend struct PersistentMolaRuntimeTestAccess;
   struct PlannerRebuild
   {
     std::vector<ParsedSubmap> source;
     std::shared_future<std::shared_ptr<NativePlannerAccumulator>> result;
     std::size_t reserved_units{};
+    std::shared_ptr<std::atomic_bool> cancelled{std::make_shared<std::atomic_bool>(false)};
   };
   struct Context
   {
@@ -158,6 +161,10 @@ class PersistentMolaRuntime
   mutable std::mutex mutex_;
   std::unordered_map<std::string, Context> contexts_;
   std::size_t resident_points_{};
+  // Own every running future, including abandoned builds. Reservations belong
+  // to this list, not contexts, until the worker has exited or is installed.
+  std::vector<std::shared_ptr<PlannerRebuild>> planner_rebuilds_;
+  void reapPlannerRebuilds();
 };
 
 std::string applyModeName(ApplyMode mode);

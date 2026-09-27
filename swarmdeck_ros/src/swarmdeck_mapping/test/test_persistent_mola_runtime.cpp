@@ -18,6 +18,28 @@
 #include <utility>
 #include <vector>
 
+namespace swarmdeck_mapping
+{
+// Deterministic blocked task, so release is tested while a rebuild is running.
+struct PersistentMolaRuntimeTestAccess
+{
+  static void block(PersistentMolaRuntime& runtime, std::shared_future<void> gate)
+  {
+    auto job = std::make_shared<PersistentMolaRuntime::PlannerRebuild>();
+    job->result = std::async(std::launch::async, [gate]() {
+      gate.wait();
+      return std::make_shared<NativePlannerAccumulator>(PlannerGridLimits{});
+    }).share();
+    job->reserved_units = 1;
+    runtime.resident_points_ += 1;
+    runtime.planner_rebuilds_.push_back(job);
+    runtime.contexts_.at("peer/fast").rebuild = job;
+  }
+  static std::size_t reserved(const PersistentMolaRuntime& runtime)
+  { return runtime.resident_points_; }
+};
+}
+
 namespace
 {
 using json = nlohmann::json;
@@ -791,6 +813,38 @@ int main()
             "planner-only request materialized metric geometry or lost its grid");
     require(plannerMetadata(root / "fast.sdpg").at("source_point_count") == 1,
             "planner-only request lost source provenance");
+    std::promise<void> release_gate;
+    swarmdeck_mapping::PersistentMolaRuntimeTestAccess::block(
+        fast_runtime, release_gate.get_future().share());
+    auto release_task = std::async(std::launch::async, [&]() {
+      return fast_runtime.release("peer/fast");
+    });
+    const bool release_did_not_join = release_task.wait_for(std::chrono::milliseconds(100)) ==
+                                     std::future_status::ready;
+    const auto held_reservation = release_did_not_join
+        ? swarmdeck_mapping::PersistentMolaRuntimeTestAccess::reserved(fast_runtime) : 0;
+    release_gate.set_value();
+    require(release_task.get() && release_did_not_join,
+            "release joined an abandoned rebuild under runtime locks");
+    require(held_reservation == 1, "release lost the live worker reservation");
+    fast_request.planner_output_path = root / "fast-readd.sdpg";
+    fast_runtime.apply(fast_request);  // reap the retired task outside publication locks
+    std::promise<void> abandon_gate;
+    swarmdeck_mapping::PersistentMolaRuntimeTestAccess::block(
+        fast_runtime, abandon_gate.get_future().share());
+    auto changed_request = fast_request;
+    changed_request.snapshot_path = root / "snapshot3.json";
+    changed_request.snapshot_sha256 = source3;
+    changed_request.planner_output_path = root / "abandon.sdpg";
+    auto abandon_task = std::async(std::launch::async, [&]() {
+      return fast_runtime.apply(changed_request);
+    });
+    const bool abandon_did_not_join = abandon_task.wait_for(std::chrono::milliseconds(500)) ==
+                                     std::future_status::ready;
+    abandon_gate.set_value();
+    require(abandon_task.get().planner_output_size_bytes > 0 && abandon_did_not_join,
+            "structural replacement joined its obsolete rebuild");
+    fast_request = changed_request;
     fast_request.request_id = "mixed";
     fast_request.planner_only = false;
     fast_request.planner_output_path = root / "mixed.sdpg";
