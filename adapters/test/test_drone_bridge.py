@@ -1214,7 +1214,10 @@ def test_the_home_goal_is_the_pad_at_take_off_height(drone_module, sim_module):
     bridge = make_bridge(drone_module, sim_module)
     home = {"x": 0.9, "y": -0.1, "z": 0.06, "yaw": 0.2, "frame_id": "robot_4/odom"}
     lifted = bridge.flight_home_goal(home)
-    assert lifted == {**home, "z": pytest.approx(0.125 + 1.2)}
+    assert {k: v for k, v in lifted.items() if k != "home_ground_z"} == {
+        **home,
+        "z": pytest.approx(0.125 + 1.2),
+    }
     assert bridge.flight_home_goal(lifted) == lifted  # idempotent
     assert home["z"] == 0.06  # not modified in place
     assert bridge.flight_home_goal(None) is None
@@ -1385,3 +1388,19 @@ def test_an_operator_endpoint_is_never_moved_off_the_requested_goal(
         route_handle.observe(time.monotonic(), (-0.2, -4.7, 1.57), "EXEC_TRAJ")
         == ARRIVED
     )
+
+
+def test_the_home_goal_without_a_pad_is_lifted_once(drone_module, sim_module):
+    """Review r3 F5: stale and recovery replans feed the resolved goal back
+    in; without a pad, each pass used to lift it another 1.325 m."""
+    bridge = make_bridge(drone_module, sim_module)
+    bridge._pad = None
+    home = {"x": 0.9, "y": -0.1, "z": 0.06, "yaw": 0.2}
+    goal = home
+    for _ in range(4):
+        goal = bridge.flight_home_goal(goal)
+        assert goal["z"] == pytest.approx(0.06 + 0.125 + 1.2)
+    assert home == {"x": 0.9, "y": -0.1, "z": 0.06, "yaw": 0.2}
+    # Once the pad is known, the pad decides, whatever went before.
+    bridge._pad = (0.0, 0.0, 0.2)
+    assert bridge.flight_home_goal(goal)["z"] == pytest.approx(0.2 + 1.2)
