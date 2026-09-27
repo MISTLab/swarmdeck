@@ -100,7 +100,9 @@ real-time factor.
 The world placement of each robot's grid is world ← navigation ← component:
 
 - world ← navigation is computed once from the parked robot's ground truth and
-  its navigation-frame pose at the start;
+  its navigation-frame pose at the start. `/api/fleet` shows an unmerged
+  robot's pose in the dashboard's shared frame, so the runner first undoes
+  the `navigation_transform` the server reports with it;
 - navigation ← component is the robot's live `T_component_navigation` at each
   snapshot.
 

@@ -370,3 +370,31 @@ def test_analyze_scores_a_saved_run_and_pairs_runs(tmp_path):
 def test_cli_rejects_a_nonpositive_duration():
     with pytest.raises(SystemExit):
         sim_trial.main(["run", "--minutes", "0"])
+
+
+def test_calibration_undoes_the_dashboard_transform_of_the_fleet_pose():
+    # /api/fleet (state.robot_state) shows a robot's pose in the dashboard's
+    # shared frame and says how: navigation_transform. The robot's own
+    # navigation-frame pose is (1, 2) facing 0.3 rad.
+    local = (1.0, 2.0, 0.3, 0.1)
+    shown_from_navigation = (-14.5, 1.0, 0.5, 0.15)
+    shown = sim_trial.compose_se2(shown_from_navigation, local)
+    state = {
+        "robot_id": "robot_0",
+        "pose": {"x": shown[0], "y": shown[1], "yaw": shown[2], "z": shown[3]},
+        "navigation_transform": dict(
+            zip(("x", "y", "yaw", "z"), shown_from_navigation)
+        ),
+    }
+    pose = sim_trial.navigation_pose(state)
+    assert (pose["x"], pose["y"], pose["yaw"], pose["z"]) == pytest.approx(local)
+    # Ground truth: the robot stands at world (3, 4) facing 1.0 rad.
+    row = (5.0, "robot_0", 3.0, 4.0, 0.2, 1.0)
+    world_from_nav = sim_trial.calibrate_world_from_navigation(row, state)
+    # The navigation-frame pose, placed in the world, is the ground truth.
+    placed = sim_trial.compose_se2(world_from_nav, local)
+    assert placed == pytest.approx((3.0, 4.0, 1.0, 0.2))
+    # A robot shown in the merged frame carries no transform: its pose is
+    # already its navigation-frame pose.
+    merged = {"robot_id": "robot_1", "pose": {"x": 1.0, "y": 2.0, "yaw": 0.3}}
+    assert sim_trial.navigation_pose(merged)["x"] == 1.0

@@ -155,6 +155,36 @@ def world_from_navigation(ground_truth_row, navigation_pose):
     return compose_se2((x, y, yaw, z), invert_se2(pose))
 
 
+def navigation_pose(state: dict) -> dict:
+    """A fleet state's pose in the robot's own navigation frame.
+
+    ``/api/fleet`` (``state.robot_state``) shows an unmerged robot's pose in
+    the dashboard's shared frame and names the placement it applied as
+    ``navigation_transform`` (x, y, z, yaw); this undoes it. A robot already
+    in the merged frame carries no transform.
+    """
+    pose = state["pose"]
+    shown = (
+        float(pose["x"]),
+        float(pose["y"]),
+        float(pose.get("yaw", 0.0)),
+        float(pose.get("z", 0.0)),
+    )
+    transform = state.get("navigation_transform")
+    if transform:
+        placement = tuple(
+            float(transform.get(key, 0.0)) for key in ("x", "y", "yaw", "z")
+        )
+        shown = compose_se2(invert_se2(placement), shown)
+    return dict(zip(("x", "y", "yaw", "z"), shown))
+
+
+def calibrate_world_from_navigation(ground_truth_row, fleet_state):
+    """World <- navigation for a parked robot, from its ground truth and its
+    ``/api/fleet`` state at the same moment."""
+    return world_from_navigation(ground_truth_row, navigation_pose(fleet_state))
+
+
 def world_from_component(world_from_nav, component_from_navigation):
     """A robot's current component in the world: world <- nav <- component."""
     return compose_se2(world_from_nav, invert_se2(se2_of(component_from_navigation)))
@@ -633,8 +663,8 @@ class Trial:
                 "robots": self.robots,
                 "parameters": parameters,
                 "world_from_navigation": {
-                    robot: world_from_navigation(
-                        clock["robots"][robot], parked[robot]["pose"]
+                    robot: calibrate_world_from_navigation(
+                        clock["robots"][robot], parked[robot]
                     )
                     for robot in self.robots
                 },
