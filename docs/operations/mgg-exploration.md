@@ -98,7 +98,10 @@ the complete ordered `command_path`, including every MGG waypoint, to Nav2
 `FollowPath` or the configured hardware trajectory action. That controller owns
 path tracking, collision handling, arrival, and movement-failure detection. PCI
 does not use its odometry proximity or stall watchdog to replace a path while
-the controller is still executing it.
+the controller is still executing it. A simulated drone flies the path through
+EGO-Planner instead; its replanning route failures count as physical
+no-progress failures, and the Nav2 rules below (controller class, monitoring latch, wedge escape) do not
+apply to it ([drone scout](drone-scout.md), "Failed routes while exploring").
 
 After the controller reports success, the adapter releases the peer reservation
 and calls `pci_replan` for the next path. Physical no-progress failures and

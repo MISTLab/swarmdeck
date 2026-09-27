@@ -8,13 +8,14 @@ The simulated drone scout (design: `docs/superpowers/specs/2026-09-25-drone-scou
 |---|---|---|---|
 | EGO-Planner-Swarm | https://github.com/MISTLab/ego-planner-swarm (fork of ZJU-FAST-Lab/ego-planner-swarm `ros2_version`) | `swarmdeck` | `EGO_REV` in `deploy/docker/Dockerfile.drone` |
 | ARGoS | https://github.com/beltrame/argos3 | `drone-scout` | `ARGOS_REF` in `deploy/docker/Dockerfile.argos` and `deploy/compose/docker-compose.yml` |
+| MGG | https://github.com/MISTLab/MGGPlanner | `ros2` | `MGG_REV` `d033f6c` in `deploy/docker/Dockerfile.mgg`, `Dockerfile.sim` and `Dockerfile.robot-ros2` |
 
 EGO-Planner-Swarm is GPL-3.0. It runs in the `drone` container as separate ROS
 nodes and exchanges only topics with SwarmDeck.
 
-**Requires MGG with drone scout Tasks 16–18** (MGGPlanner `drone-hooks`
-`c52f72f`, to be merged into `ros2` and pinned as `MGG_REV` in
-`deploy/docker/Dockerfile.mgg`, `Dockerfile.sim` and `Dockerfile.robot-ros2`).
+**The MGG pin, `d033f6c`, carries drone scout Tasks 16–18** (MGGPlanner
+`drone-hooks`, merged onto the `ros2` run-11 fixes; the same pin the ground
+robots use, `docs/operations/mgg-exploration.md`).
 They add the exploration region (`set_exploration_region`), the battery reach
 (`flight_reach_m`), speed-costed bids (`TourBid` `speed_mps`, `reach_m`,
 `home`, `leaving`), `leave_fleet`, the `flight_state` home anchor
@@ -23,11 +24,11 @@ MGG participant must be rebuilt together (the `TourBid` message changed), and
 the drone adapter needs the new `mgg_msgs` services at start: an older pin
 stops it.
 
-**Also requires the `drone-hooks` commits that add `PlannerConfigState`**
+**It also carries `PlannerConfigState`**
 (the published planner configuration of the Task 19 fix round 2 contract,
 `.superpowers/sdd/2026-09-25-drone-scout/planner-config-state-contract.md`,
 with its Amendment 1: the wall-clock `incarnation` and
-`last_plan_generation`; being written on `drone-hooks` after `4c0d487`). The drone adapter imports
+`last_plan_generation`). The drone adapter imports
 `mgg_msgs/msg/PlannerConfigState` at start and reconciles against it; with a
 pin without it the adapter does not start, and with an MGG that never
 publishes it "Explore here" and leaving the fleet never count as applied.
@@ -700,6 +701,33 @@ The drone adapter (`adapters/adapter_sim/drone_bridge.py`) and the MGG launch
   (`GROUND_CRUISE_MPS`). MGG reads `v_max` for bids only: they are costed in
   time, so the 0.2 m/s default made a ground robot about 15 times costlier
   than the drone.
+- Shared with every planner (`deploy/mgg/robot.launch.py`): the keyframe
+  source (`roadmap_rebuild.graph_solution` and `roadmap_rebuild.robot_id`,
+  the drone's own), `PlanningParams.no_go_radius_m`, and MGG's frontier tour
+  (on) and fleet auction (off) from `SWARMDECK_MGG_TOUR` and
+  `SWARMDECK_MGG_FLEET`. With the auction off (the default), the bids above
+  are unused and MGG reports `fleet_enabled` false (no fleet coordinator),
+  so leaving the fleet counts as held (see "No fleet" below); `SWARMDECK_MGG_FLEET=1` turns the
+  auction on for the whole fleet.
+- None of the ground robots' terrain and gain parameters (step height,
+  footprint tilt and cell rise, the lidar's `mount_height`): the aerial
+  overrides leave these ground-only checks out
+  (`tests/deployment/test_mgg_launch.py`).
+
+**Failed routes while exploring.** A drone's EGO route fails with
+`trajectory failed: ...; replanning` or `no progress along the route`, which
+exploration replans as a physical no-progress failure, within the same
+bounded budget as a ground robot's (`docs/operations/mgg-exploration.md`);
+a retreat from an occupied start that fails (`Occupied start: ...; hovering,
+operator back-off required`) stops exploration. The ground robots' Nav2
+rules do not apply: a drone's routes never reach the simulation bridge's
+wedge escape or its lost-monitoring latch, none of its reasons is a
+controller patience failure, and none mentions tilt (its tilt guard is off),
+so it records no terrain trip (`adapters/test/test_drone_bridge.py`). A
+retried route is not an end of exploration, so "Explore here" goes on
+through it; a failure that stops exploration ends the task without
+scouting. The fleet's terrain trips still reach the drone's planner on its
+`no_go_zones`, like every robot's.
 
 **Adapter → MGG (`/<robot>/mgg/...`):**
 
