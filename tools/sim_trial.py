@@ -371,6 +371,8 @@ class Trial:
         self.recorder_container_dir = ""
         self.robots: list[str] = []
         self.mission = ""
+        self.phases: dict[str, str] = {}
+        self.exploring = False
 
     # ---- docker
     def container(self, service: str) -> str:
@@ -627,6 +629,7 @@ class Trial:
                 next_sample += self.args.snapshot_interval
             time.sleep(0.5)
         self.gui("stop", "commands.jsonl")
+        self.exploring = False
         end = self.clock()
         end["wall_s"] = time.time()
         end["skipped_snapshots"] = skipped
@@ -716,49 +719,96 @@ class Trial:
                 check=False,
             )
 
+    def phase(self, name: str, action) -> bool:
+        """Run one cleanup phase; a failure is recorded, never raised."""
+        try:
+            action()
+        except Exception as exc:
+            self.phases[name] = f"failed: {type(exc).__name__}: {exc}"
+            print(f"{self.label}: {name} {self.phases[name]}", file=sys.stderr)
+            return False
+        self.phases[name] = "ok"
+        return True
+
+    def copy_trajectory(self):
+        if (self.recorder_dir / "trajectory.csv").exists():
+            shutil.copy2(self.recorder_dir / "trajectory.csv", self.run)
+
+    def run_trial(self):
+        """Launch, wait, explore and take the final snapshot."""
+        self.launch()
+        parameters = self.describe_stack()
+        print(f"{self.label}: mission {self.mission}, robots {self.robots}")
+        self.start_recorder()
+        self.wait_ready()
+        parked = {robot["robot_id"]: robot for robot in self.fleet()}
+        clock = self.clock()
+        start = {
+            "sim_s": clock["sim_s"],
+            "wall_s": time.time(),
+            "mission": self.mission,
+            "robots": self.robots,
+            "parameters": parameters,
+            "world_from_navigation": {
+                robot: calibrate_world_from_navigation(
+                    clock["robots"][robot], parked[robot]
+                )
+                for robot in self.robots
+            },
+        }
+        self.snapshot("0000")
+        (self.run / "start.json").write_text(json.dumps(start, indent=2))
+        # From here until the stop, an exceptional exit must stop the fleet.
+        self.exploring = True
+        self.gui("start", "commands.jsonl")
+        print(f"{self.label}: exploring from sim {start['sim_s']:.0f} s")
+        self.explore(start["sim_s"])
+        self.wait_for_snapshot()
+        duration = self.args.minutes * 60.0
+        self.snapshot(f"{int(duration):04d}", keep_grids=True)
+        self.request_archive()
+
     def execute(self) -> dict:
+        """The whole trial. Whatever fails, the artifacts are saved phase by
+        phase and the stack is torn down; ``outcome.json`` says what failed."""
         if self.run is None:
             self.run = REPO / "sessions" / "sim-trials" / self.label
         self.run.mkdir(parents=True, exist_ok=False)
+        self.phases: dict[str, str] = {}
+        self.exploring = False
+        error = None
         try:
-            self.launch()
-            parameters = self.describe_stack()
-            print(f"{self.label}: mission {self.mission}, robots {self.robots}")
-            self.start_recorder()
-            self.wait_ready()
-            parked = {robot["robot_id"]: robot for robot in self.fleet()}
-            clock = self.clock()
-            start = {
-                "sim_s": clock["sim_s"],
-                "wall_s": time.time(),
-                "mission": self.mission,
-                "robots": self.robots,
-                "parameters": parameters,
-                "world_from_navigation": {
-                    robot: calibrate_world_from_navigation(
-                        clock["robots"][robot], parked[robot]
+            try:
+                self.run_trial()
+            except BaseException as exc:
+                error = f"{type(exc).__name__}: {exc}"
+                if self.exploring:
+                    # Even with --keep-stack, the robots must not keep going.
+                    self.phase(
+                        "stop_explore", lambda: self.gui("stop", "commands.jsonl")
                     )
-                    for robot in self.robots
-                },
-            }
-            self.snapshot("0000")
-            (self.run / "start.json").write_text(json.dumps(start, indent=2))
-            self.gui("start", "commands.jsonl")
-            print(f"{self.label}: exploring from sim {start['sim_s']:.0f} s")
-            self.explore(start["sim_s"])
-            self.wait_for_snapshot()
-            duration = self.args.minutes * 60.0
-            self.snapshot(f"{int(duration):04d}", keep_grids=True)
-            self.request_archive()
+                raise
+            finally:
+                if self.recorder_dir is not None:
+                    self.phase("stop_recorder", self.stop_recorder)
+                    self.phase("copy_trajectory", self.copy_trajectory)
+                if self.mission:
+                    self.phase("save_maps", self.save_maps)
+                self.phase("save_logs", self.save_logs)
         finally:
-            if self.recorder_dir is not None:
-                self.stop_recorder()
-                if (self.recorder_dir / "trajectory.csv").exists():
-                    shutil.copy2(self.recorder_dir / "trajectory.csv", self.run)
-            if self.mission:
-                self.save_maps()
-            self.save_logs()
-            self.teardown()
+            self.phase("teardown", self.teardown)
+            self.snapshot_worker.shutdown(wait=False)
+            outcome = {
+                "completed": error is None,
+                "error": error,
+                "phases": self.phases,
+            }
+            self.phase(
+                "outcome",
+                lambda: (self.run / "outcome.json").write_text(
+                    json.dumps(outcome, indent=2)
+                ),
+            )
         result = analyze(self.run)
         print(summary_line(result))
         return result

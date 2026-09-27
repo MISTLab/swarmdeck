@@ -466,3 +466,89 @@ def test_a_blocked_snapshot_does_not_delay_the_stop(tmp_path):
     assert snapshots[0] == "0030"
     assert end["skipped_snapshots"]  # later samples found the worker busy
     assert end["sim_s"] >= 1120.0
+
+
+CLEANUP_PHASES = ("stop_recorder", "copy_trajectory", "save_maps", "save_logs")
+
+
+def lifecycle_trial(tmp_path, monkeypatch, *, failing, main_error, keep_stack=False):
+    extra = ["--keep-stack"] if keep_stack else []
+    trial = sim_trial.Trial(run_args(tmp_path, *extra))
+    calls = []
+
+    def no_process(*args, **kwargs):
+        raise AssertionError(f"a lifecycle test started a process: {args}")
+
+    # Nothing here may reach docker or sim-up.
+    monkeypatch.setattr(sim_trial.subprocess, "run", no_process)
+    monkeypatch.setattr(sim_trial.subprocess, "Popen", no_process)
+
+    def step(name):
+        def action(*args, **kwargs):
+            calls.append(name)
+            if name == failing:
+                raise OSError(f"{name} failed: disk full")
+
+        return action
+
+    def run_trial():
+        calls.append("run_trial")
+        trial.mission = "m"
+        trial.recorder_dir = tmp_path / "recorder"
+        trial.exploring = True  # Explore was sent
+        if main_error:
+            raise sim_trial.TrialError("the simulation clock stopped")
+        trial.exploring = False
+
+    trial.run_trial = run_trial
+    for name in (*CLEANUP_PHASES, "teardown"):
+        setattr(trial, name, step(name))
+    trial.gui = lambda action, log: calls.append(f"gui:{action}")
+    monkeypatch.setattr(
+        sim_trial, "analyze", lambda run: calls.append("analyze") or {"run": "x"}
+    )
+    monkeypatch.setattr(sim_trial, "summary_line", lambda result: "")
+    return trial, calls
+
+
+@pytest.mark.parametrize("failing", [*CLEANUP_PHASES, "teardown"])
+@pytest.mark.parametrize("main_error", [False, True])
+def test_every_cleanup_phase_runs_and_teardown_always_happens(
+    tmp_path, monkeypatch, failing, main_error
+):
+    trial, calls = lifecycle_trial(
+        tmp_path, monkeypatch, failing=failing, main_error=main_error
+    )
+    if main_error:
+        with pytest.raises(sim_trial.TrialError):
+            trial.execute()
+    else:
+        trial.execute()
+    for name in (*CLEANUP_PHASES, "teardown"):
+        assert name in calls
+    assert calls.index("teardown") > max(calls.index(p) for p in CLEANUP_PHASES)
+    outcome = json.loads((trial.run / "outcome.json").read_text())
+    assert outcome["phases"][failing].startswith("failed: OSError")
+    assert all(
+        outcome["phases"][name] == "ok"
+        for name in (*CLEANUP_PHASES, "teardown")
+        if name != failing
+    )
+    assert outcome["completed"] is (not main_error)
+    # Only an exceptional exit, while exploring, sends the extra stop.
+    assert ("gui:stop" in calls) is main_error
+    assert ("analyze" in calls) is (not main_error)
+
+
+def test_an_exceptional_exit_stops_exploration_even_when_keeping_the_stack(
+    tmp_path, monkeypatch
+):
+    trial, calls = lifecycle_trial(
+        tmp_path, monkeypatch, failing=None, main_error=True, keep_stack=True
+    )
+    with pytest.raises(sim_trial.TrialError):
+        trial.execute()
+    assert calls.index("gui:stop") < calls.index("stop_recorder")
+    outcome = json.loads((trial.run / "outcome.json").read_text())
+    assert outcome["phases"]["stop_explore"] == "ok"
+    assert "TrialError" in outcome["error"]

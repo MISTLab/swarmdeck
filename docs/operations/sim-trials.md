@@ -69,9 +69,13 @@ built (`--build` lets `sim-up` build them).
 8. **Tear down and score.** It tears the stack down with `sim-up --down`,
    `--attach` included; `--keep-stack` keeps it. Then it writes `metrics.json`.
 
-These steps run even when the trial fails. After step 1, the run always ends
-with steps 7 and 8. If the simulation clock stops for 300 wall seconds, the
-trial fails. Nothing is pruned.
+Steps 7 and 8 run even when the trial fails, whatever failed. Each saving
+phase (recorder stop, trajectory copy, maps, logs) is isolated: a failure is
+recorded in `outcome.json` and the next phase still runs, and the teardown
+runs last in any case. A trial that fails while exploring first sends
+`stop_explore`, with `--keep-stack` too, so the robots do not keep driving.
+If the simulation clock stops for 300 wall seconds, the trial fails. Nothing
+is pruned.
 
 ## Run directory
 
@@ -86,6 +90,7 @@ overrides it):
 | `peer_maps-<mission>.tgz` | The peer-map volume at the end |
 | `logs/*.log`, `mgg.log` | Container logs, with Docker timestamps |
 | `commands.jsonl`, `*.log` | Explore commands sent, launch, recorder, snapshot and teardown output |
+| `outcome.json` | `completed`, the error that ended the trial, and each cleanup phase: `ok` or `failed: …` |
 | `metrics.json` | The metrics below |
 
 ## Metrics
