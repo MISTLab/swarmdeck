@@ -122,6 +122,25 @@ def plan_length_m(plan) -> float:
     return sum(math.dist(a, b) for a, b in zip(points, points[1:]))
 
 
+def plan_cruise_equivalent_m(
+    plan, cruise_mps: float, climb_mps: float, descent_mps: float
+) -> float:
+    """The plan's flight time as metres flown at cruise (the return budget).
+
+    Horizontal travel is flown at cruise, climbs at `climb_mps` and descents
+    at `descent_mps`. A sloped leg pays its horizontal and vertical times in
+    full: conservative, and the budget only ever errs towards leaving early.
+    A 10 m shaft costs 10 / descent_mps s, not 10 / cruise_mps s.
+    """
+    points = [(p.x, p.y, p.z) for p in plan.poses]
+    seconds = 0.0
+    for a, b in zip(points, points[1:]):
+        seconds += math.hypot(b[0] - a[0], b[1] - a[1]) / cruise_mps
+        rise = b[2] - a[2]
+        seconds += rise / climb_mps if rise > 0.0 else -rise / descent_mps
+    return seconds * cruise_mps
+
+
 def _split_vertical_steps(waypoints, start):
     """`waypoints` with goals inserted so that no two consecutive ones (nor
     `start` and the first) are more than EGO_GOAL_STEP_M apart vertically."""

@@ -286,3 +286,27 @@ def test_the_startup_handshake_does_not_count_as_a_stall():
     assert r.observe(13.0, (0.0, 0.0, 1.0), "EXEC_TRAJ") == CONTINUE
     assert r.observe(32.9, (0.0, 0.0, 1.0), "EXEC_TRAJ") == CONTINUE
     assert r.observe(33.1, (0.0, 0.0, 1.0), "EXEC_TRAJ") == FAILED
+
+
+def test_a_shaft_costs_its_climb_and_descent_time_at_cruise():
+    """Task 15 carry 3: the return budget prices vertical legs at the drone's
+    climb and descent speeds, as metres flown at cruise."""
+    from adapters.ego_route import plan_cruise_equivalent_m
+
+    cruise, climb, descent = 3.0, 0.8, 0.4
+    down = path((0, 0, 1.3), (0, 0, -8.7))
+    up = path((0, 0, -8.7), (0, 0, 1.3))
+    assert plan_length_m(down) == pytest.approx(10.0)
+    assert plan_cruise_equivalent_m(down, cruise, climb, descent) == pytest.approx(
+        10.0 / descent * cruise
+    )
+    assert plan_cruise_equivalent_m(up, cruise, climb, descent) == pytest.approx(
+        10.0 / climb * cruise
+    )
+    # Horizontal metres stay metres; a sloped leg pays both.
+    level = path((0, 0, 1), (6, 8, 1))
+    assert plan_cruise_equivalent_m(level, cruise, climb, descent) == pytest.approx(10)
+    slope = path((0, 0, 1), (6, 8, 3))
+    assert plan_cruise_equivalent_m(slope, cruise, climb, descent) == pytest.approx(
+        10.0 + 2.0 / climb * cruise
+    )
