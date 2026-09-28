@@ -1975,3 +1975,29 @@ def test_solution_diagnostics_preserve_restarted_optimizer_epoch(tmp_path):
     second = persist_solution_diagnostics(tmp_path, "run", msg)
     assert first != second
     assert json.loads(first.read_text())["robot_map_epochs"] == [0]
+
+
+def test_solution_diagnostics_skip_unchanged_payload_but_keep_epoch_changes(tmp_path):
+    from autonomy.cslam_diagnostics import persist_solution_diagnostics
+
+    last_written = {}
+    msg = result("mission", 1, 0.0)
+    msg.closure_diagnostics_json = '{"closures":[]}'
+    first = persist_solution_diagnostics(
+        tmp_path, "run", msg, last_written=last_written
+    )
+    msg.solution_clock = 2
+    assert (
+        persist_solution_diagnostics(tmp_path, "run", msg, last_written=last_written)
+        is None
+    )
+    assert list(first.parent.iterdir()) == [first]
+    msg.map_epoch = 1
+    msg.robot_map_epochs = [1]
+    assert (
+        persist_solution_diagnostics(tmp_path, "run", msg, last_written=last_written)
+        != first
+    )
+    msg.closure_diagnostics_json = '{"closures":[{"weight":1}]}'
+    msg.solution_clock = 3
+    assert persist_solution_diagnostics(tmp_path, "run", msg, last_written=last_written)

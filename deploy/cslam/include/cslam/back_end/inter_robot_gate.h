@@ -230,14 +230,14 @@ inline GateResult gate_inter_robot_closures(const gtsam::NonlinearFactorGraph& i
       decisions[i] = decisions[j] = "pcm_admitted";
   }
   std::ostringstream log;
-  log << std::setprecision(17) << '[';
+  log << '[';
   for (size_t i=0; i<candidates.size(); ++i) {
     if (i) log << ',';
     log << '{'; diagnostic_keys(log,candidates[i].key1(),candidates[i].key2());
     log << ",\"stamp_ns\":" << candidates[i].stamp_ns
-        << ",\"decision\":\"" << decisions[i] << "\",\"translation_error_m\":" << translation[i]
-        << ",\"rotation_error_rad\":" << rotation[i] << ",\"graph_path_m\":" << paths[i]
-        << ",\"translation_bound_m\":" << tb[i] << ",\"rotation_bound_rad\":" << rb[i] << '}';
+        << ",\"decision\":\"" << decisions[i] << "\",\"translation_error_m\":" << diagnostic_number(translation[i])
+        << ",\"rotation_error_rad\":" << diagnostic_radians(rotation[i]) << ",\"graph_path_m\":" << diagnostic_number(paths[i])
+        << ",\"translation_bound_m\":" << diagnostic_number(tb[i]) << ",\"rotation_bound_rad\":" << diagnostic_radians(rb[i]) << '}';
     if (decisions[i] == "admitted" || decisions[i] == "pcm_admitted") result.graph.push_back(candidates[i]);
   }
   log << ']'; result.decisions = log.str();

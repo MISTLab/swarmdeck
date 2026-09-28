@@ -6,10 +6,23 @@ from pathlib import Path
 from autonomy.cslam import write_unique_temporary
 
 
-def persist_solution_diagnostics(root, run_id, message, replace=None):
+def persist_solution_diagnostics(
+    root, run_id, message, replace=None, *, last_written=None
+):
     """Keep even guard-refused solutions, fenced by the caller's map epoch."""
     payload = getattr(message, "closure_diagnostics_json", "")
     if not payload:
+        return None
+    identity = (
+        str(root),
+        run_id,
+        message.mission_id,
+        int(message.optimizer_robot_id),
+        int(message.map_epoch),
+        tuple(message.robot_map_epochs),
+        bool(message.success),
+    )
+    if last_written is not None and last_written.get("value") == (identity, payload):
         return None
     diagnostics = json.loads(payload)
     directory = Path(root) / "solution_diagnostics" / run_id
@@ -30,10 +43,13 @@ def persist_solution_diagnostics(root, run_id, message, replace=None):
                 "diagnostics": diagnostics,
             },
             allow_nan=False,
+            separators=(",", ":"),
         ),
     )
     if replace is None:
         temporary.replace(path)
     else:
         replace(temporary, path)
+    if last_written is not None:
+        last_written["value"] = (identity, payload)
     return path

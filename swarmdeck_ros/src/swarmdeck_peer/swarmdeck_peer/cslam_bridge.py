@@ -663,6 +663,7 @@ class Bridge(Node):
         self.closure_candidates = self.verified_closures = 0
         self.rejected_closures = 0
         self.closure_rejection_counts = None
+        self._last_solution_diagnostics = {}
         self.create_subscription(
             String,
             "cslam/closure_rejections",
@@ -1366,7 +1367,11 @@ class Bridge(Node):
         ):
             try:
                 persist_solution_diagnostics(
-                    self.root, self.core.run_id, msg, self._replace_if_current
+                    self.root,
+                    self.core.run_id,
+                    msg,
+                    self._replace_if_current,
+                    last_written=self._last_solution_diagnostics,
                 )
             except (ValueError, OSError, MapEpochRetired) as error:
                 self.get_logger().warning(
