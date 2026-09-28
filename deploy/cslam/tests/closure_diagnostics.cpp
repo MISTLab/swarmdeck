@@ -14,5 +14,9 @@ int main() {
   assert(json.find("\"to\":[3,144]") != std::string::npos);
   assert(json.find("\"from\":[0,0]") == std::string::npos);
   assert(json.find("\"translation\":[0.1235,0,0]") != std::string::npos);
+  assert(cslam::diagnostic_number(std::numeric_limits<double>::infinity()) == "null");
+  assert(cslam::diagnostic_radians(std::numeric_limits<double>::quiet_NaN()) == "null");
+  weights(1) = std::numeric_limits<double>::infinity();
+  assert(cslam::closure_diagnostics(graph, weights).find("\"weight\":null") != std::string::npos);
   std::cout << json << std::endl;
 }

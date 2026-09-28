@@ -1,9 +1,15 @@
 """Immutable per-solution backend evidence, separate from map adoption."""
 
 import json
+import math
 from pathlib import Path
 
 from autonomy.cslam import write_unique_temporary
+
+
+def _finite_json_float(text):
+    value = float(text)
+    return value if math.isfinite(value) else None
 
 
 def persist_solution_diagnostics(
@@ -24,7 +30,9 @@ def persist_solution_diagnostics(
     )
     if last_written is not None and last_written.get("value") == (identity, payload):
         return None
-    diagnostics = json.loads(payload)
+    diagnostics = json.loads(
+        payload, parse_float=_finite_json_float, parse_constant=lambda _: None
+    )
     directory = Path(root) / "solution_diagnostics" / run_id
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / (

@@ -10,6 +10,7 @@
 namespace cslam {
 // Round telemetry only; optimizer measurements and gate comparisons stay exact.
 inline std::string diagnostic_number(double value, int decimals = 4) {
+  if (!std::isfinite(value)) return "null";
   std::ostringstream out;
   out << std::fixed << std::setprecision(decimals) << value;
   auto text = out.str();

@@ -2032,3 +2032,16 @@ def test_backend_failure_status_is_epoch_fenced(bridge_module):
     assert (
         bridge_module.backend_counter_status(core, bridge.backend_status_counts) is None
     )
+
+
+def test_solution_diagnostics_nonfinite_values_become_null(tmp_path):
+    from autonomy.cslam_diagnostics import persist_solution_diagnostics
+
+    msg = result("mission", 1, 0.0)
+    msg.closure_diagnostics_json = '{"pre_solve_ms":NaN,"closures":[{"weight":Infinity}],"values":[-Infinity,1e999]}'
+    path = persist_solution_diagnostics(tmp_path, "run", msg)
+    assert json.loads(path.read_text())["diagnostics"] == {
+        "pre_solve_ms": None,
+        "closures": [{"weight": None}],
+        "values": [None, None],
+    }
