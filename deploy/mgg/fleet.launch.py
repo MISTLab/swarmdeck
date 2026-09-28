@@ -36,11 +36,14 @@ TERRAIN_LIMITS = {
     "bunker": {"max_inclination_deg": 27.0, "tilt_deg": 20.0, "step_m": 0.10},
     "spot": {"max_inclination_deg": 30.0, "tilt_deg": 25.0, "step_m": 0.25},
 }
-# Maximum rise between neighbouring support cells, not plane residual.
-# Scout: below its 0.0875 m wheel radius; Bunker: below the simulated
-# track's 0.15 m step; Spot: below its 0.30 m leg step. All retain a smooth
-# 15 degree ramp (0.054 m rise per 0.2 m cell). No other terrain limit changes.
-MAX_FOOTPRINT_CELL_RISE_M = {"scout_mini": 0.075, "bunker": 0.12, "spot": 0.25}
+# Maximum rise between neighbouring support cells, not plane residual
+# (0 disables it). Bunker: below the simulated track's 0.15 m step; Spot:
+# below its 0.30 m leg step; both keep a smooth 15 degree ramp (0.054 m per
+# 0.2 m cell). The Scout's is off: no value both rejects the SubT gate's
+# rubble toe (0.115 m) and keeps the SubT ramps, whose mapped cells step
+# 0.14-0.16 m (run-5 sweep: 0.08 m kept 31-43 % of the ramp's edges), so the
+# Scout relies on the clearance preference at narrow passages instead.
+MAX_FOOTPRINT_CELL_RISE_M = {"scout_mini": 0.0, "bunker": 0.12, "spot": 0.25}
 # Extra room a path end keeps from any wall. MGG already keeps a ground
 # robot's path end its turning radius 0.5*hypot(L, W) plus 0.05 m from walls,
 # and adds this margin on top. Every platform takes MGG's default.
