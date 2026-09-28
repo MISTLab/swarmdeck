@@ -258,18 +258,29 @@ exist only with a surveyed deployment frame
   at the velocity of its last poses, after first extrapolating its stale pose
   to now. A peer with a single pose so far counts as standing, with its pose
   age × 0.6 m/s (Nav2's `max_vel_x`) added to the required gap.
+- **Required gap.** The two robots' half chassis lengths, from the platform
+  table (the long axis, so conservative across the width), plus a margin:
+  at most `peer_gap_margin_m` (default 0.1 m), and at most what MGG's own
+  peer clearance for this robot leaves over those half-lengths, less 0.02 m.
+  That clearance is MGG's peer body disc plus half the robot's planning box
+  (length + size extension): `MGG_PEER_BODY_RADIUS_M` (0.6 m, MGG's
+  default) and `MGG_SIZE_EXTENSION_M` (0.05 m, bistro.yaml) in
+  `spawn_fleet.py`, which `deploy/mgg/fleet.launch.py` sets on every
+  simulated planner. A Scout therefore needs 0.911 m from a Spot (clearance
+  0.931 m), a Bunker 1.1165 m (clearance 1.1365 m), so a route MGG admits
+  past a standing peer is not stopped and replanned into the same stop until
+  the budget runs out. `peer_stop_distance_m` in the bridge's exploration
+  config replaces the gap.
 - **Stop.** When the predicted minimum centre distance over H, or the
-  age-corrected current distance, is below the required gap (the two robots'
-  half chassis lengths, from the platform table, plus `peer_gap_margin_m`,
-  default 0.1 m; `peer_stop_distance_m` in the bridge's exploration config
-  replaces the gap), the goal is cancelled with a zero Twist. Its failure
+  age-corrected current distance, is below the required gap, the goal is
+  cancelled with a zero Twist. Its failure
   reason, which the bridge also logs, is `yielding to peer <id> (predicted
   gap <g> m < <required> m within horizon <H> s; now <d> m, pose age <a> s,
   speed <v> m/s)`. There is no direction cone or "closing" test of its own:
   a crossing, head-on or catching-up peer stops the route through the
-  prediction, while a route passing a parked peer at the required gap (Scout
-  1.0 m abeam of a parked Spot), leaving a staged neighbour, or pulling away
-  from a receding peer is not stopped.
+  prediction, while a route passing a parked peer at the required gap (a
+  Scout 0.93 m or a Bunker 1.15 m abeam of a parked Spot), leaving a staged
+  neighbour, or pulling away from a receding peer is not stopped.
 - **Never reverse.** A yield arms no wedge escape and no tilt retreat, is not
   relabelled a tilted recovery, and records no terrain zone. A yield at the
   terminal tilt still stops as that terminal tilt failure.
@@ -291,7 +302,7 @@ exist only with a surveyed deployment frame
   exploration tick, so a received pose can be 0.6 s old. In the head-on
   regression (0.6 m/s each way, poses up to 0.6 s old, braking at 0.5 m/s²
   after the cancellation, 240 phase/gap combinations) both robots stop
-  2.07-2.43 m apart, centre to centre, against a Scout/Spot half-length sum
+  2.07-2.40 m apart, centre to centre, against a Scout/Spot half-length sum
   of 0.86 m. Pose age is measured from receipt; transport delay before
   receipt is not seen. The real braking after a cancelled goal is not
   measured yet: each yield's log line gives the predicted gap, horizon and

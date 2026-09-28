@@ -346,7 +346,10 @@ def _bridge_for(sim_module, robot, platform_half, pose, path, feed, submit=True)
     bridge.pose = dict(pose)
     bridge._odom_to_base = None
     bridge._odom_topic_pose = bridge.pose
-    bridge._peer_separation = PeerSeparationMonitor(platform_half, HALVES)
+    # As the bridge builds it: the margin bounded by MGG's peer clearance.
+    bridge._peer_separation = PeerSeparationMonitor(
+        platform_half, HALVES, pin_clearance_m=0.6 + platform_half + 0.025
+    )
     bridge.exploration = NS(
         coordinator=feed.coordinator_for(robot),
         controller_accepted=lambda _generation: None,
@@ -708,18 +711,21 @@ def test_each_ground_platform_gets_a_monitor_configured_from_exploration(
     fleet = sim_module.fleet_half_lengths("robot_", ["scout_mini", "spot"])
     scout = sim_module.robot_spec("scout_mini")
     default = sim_module.peer_separation_monitor(scout, fleet, {})
-    assert default.required_gap_m("robot_1") == pytest.approx(0.306 + 0.55 + 0.1)
+    # MGG keeps a Scout 0.6 + 0.662 / 2 = 0.931 m from a peer's centre, so
+    # of the 0.1 m margin over the 0.856 m half-lengths only 0.055 m remains.
+    assert default.pin_clearance_m == pytest.approx(0.931)
+    assert default.required_gap_m("robot_1") == pytest.approx(0.911)
     assert default.brake_decel_mps2 == 0.5
     tuned = sim_module.peer_separation_monitor(
         scout,
         fleet,
         {
-            "peer_gap_margin_m": 0.3,
+            "peer_gap_margin_m": 0.03,
             "peer_brake_decel_mps2": 1.2,
             "peer_stop_distance_m": None,
         },
     )
-    assert tuned.required_gap_m("robot_1") == pytest.approx(0.306 + 0.55 + 0.3)
+    assert tuned.required_gap_m("robot_1") == pytest.approx(0.306 + 0.55 + 0.03)
     assert tuned.brake_decel_mps2 == 1.2
     fixed = sim_module.peer_separation_monitor(
         scout, fleet, {"peer_stop_distance_m": 1.5}
@@ -727,3 +733,158 @@ def test_each_ground_platform_gets_a_monitor_configured_from_exploration(
     assert fixed.required_gap_m("robot_1") == 1.5
     aerial = NS(length=0.5, flight=object())
     assert sim_module.peer_separation_monitor(aerial, fleet, {}) is None
+
+
+def test_margin_is_what_mgg_peer_clearance_leaves_over_the_half_lengths():
+    """margin = clamp(pin clearance - half-length sum - 0.02, 0, 0.1)."""
+    scout = PeerSeparationMonitor(SCOUT_HALF_M, HALVES, pin_clearance_m=0.931)
+    assert scout.required_gap_m("robot_3") == pytest.approx(0.931 - 0.02)
+    assert scout.required_gap_m("robot_2") == pytest.approx(2 * SCOUT_HALF_M + 0.1)
+    bunker = PeerSeparationMonitor(BUNKER_HALF_M, HALVES, pin_clearance_m=1.1365)
+    assert bunker.required_gap_m("robot_3") == pytest.approx(1.1365 - 0.02)
+    # Never below the physical half-length sum, however small the clearance.
+    tight = PeerSeparationMonitor(SCOUT_HALF_M, HALVES, pin_clearance_m=0.5)
+    assert tight.required_gap_m("robot_3") == pytest.approx(CONTACT_M)
+    # The explicit override still replaces the gap.
+    fixed = PeerSeparationMonitor(
+        SCOUT_HALF_M, HALVES, pin_clearance_m=0.931, stop_distance_m=2.0
+    )
+    assert fixed.required_gap_m("robot_3") == 2.0
+
+
+# ------------------------------------------- through exploration's recovery
+
+
+class _FakeCoordinator:
+    """Peer coordination for exploration: every reservation granted, and the
+    feed's peer poses for the bridge's monitor."""
+
+    def __init__(self, feed, robot):
+        self.peer_poses_in_map = feed.coordinator_for(robot).peer_poses_in_map
+        self.last_decision_reason = "reservation granted"
+
+    def reserve(self, _plan, _generation):
+        return "granted"
+
+    def tick(self):
+        pass
+
+    def release(self, _generation):
+        pass
+
+
+def _exploring_bridge(sim_module, feed, robot, half, pin_clearance, pose):
+    """A simulated robot whose MGG exploration drives it with a real monitor."""
+    from adapters.test.test_exploration import rig
+    from test_route_progress import _accepted_handle, _ImmediateFuture
+
+    bridge, _generation, _handle = _bridge_for(
+        sim_module, robot, half, pose, None, feed, submit=False
+    )
+    bridge._peer_separation = PeerSeparationMonitor(
+        half, HALVES, pin_clearance_m=pin_clearance
+    )
+    bridge.node.get_clock().now().nanoseconds = 1_000_000_000
+    _mock_bridge, explorer = rig()
+    explorer.bridge = bridge
+    explorer.frame = f"{robot}/odom"
+    explorer.coordinator = _FakeCoordinator(feed, robot)
+    bridge.exploration = explorer
+    bridge.path_client.send_goal_async.side_effect = lambda _goal: _ImmediateFuture(
+        _accepted_handle()
+    )
+    return bridge, explorer
+
+
+class _FakeMgg:
+    """Answers every start and replan with a straight route from where the
+    robot stands to ``goal``, as MGG would for an unchanged corridor."""
+
+    def __init__(self, bridge, explorer, goal):
+        from concurrent.futures import Future
+
+        self.bridge, self.explorer, self.goal = bridge, explorer, goal
+        self.stamp = 1
+        self.routes = 0
+        explorer.start_client.call_async.side_effect = lambda _r: Future()
+        explorer.replan_client.call_async.side_effect = lambda _r: Future()
+
+    def serve(self):
+        from unittest.mock import patch
+
+        from adapters.test.test_exploration import path as planner_msg
+
+        pending = self.explorer.pending
+        if pending is None or pending.done():
+            return
+        pending.set_result(NS(success=True, message=""))
+        self.stamp += 1
+        here = (self.bridge.pose["x"], self.bridge.pose["y"])
+        count = max(2, int(math.dist(here, self.goal) / 0.25) + 1)
+        points = [
+            (
+                here[0] + (self.goal[0] - here[0]) * i / (count - 1),
+                here[1] + (self.goal[1] - here[1]) * i / (count - 1),
+                0.0,
+            )
+            for i in range(count)
+        ]
+        with patch("adapters.exploration.follow_path_goal", return_value=MagicMock()):
+            self.explorer.on_path(
+                planner_msg(
+                    frame=f"{self.bridge.id}/odom", stamp=self.stamp, points=points
+                )
+            )
+        self.routes += 1
+
+
+def _explore_to(clock, feed, bridge, explorer, goal, *, warm_up_s, seconds=40.0):
+    """Stand ``warm_up_s``, then explore; True once the robot arrives."""
+    driver = _Driver(bridge, 0.0)
+    for _ in range(int(round(warm_up_s / 0.05))):
+        _tick(clock, feed, (bridge,), (driver,))
+    mgg = _FakeMgg(bridge, explorer, goal)
+    explorer.start()
+    yields = 0
+    for _ in range(int(round(seconds / 0.05))):
+        mgg.serve()
+        was = bridge.nav_status
+        _tick(clock, feed, (bridge,), (driver,))
+        if was == "active" and is_peer_yield(bridge._nav_failure_reason):
+            yields += 1
+        explorer.tick()
+        if bridge.nav_status == "active" and (
+            math.dist((bridge.pose["x"], bridge.pose["y"]), goal) < 0.05
+        ):
+            bridge._finish_goal("succeeded", bridge._goal_generation)
+            return True, yields, mgg.routes
+        assert explorer.active, (explorer.status, explorer.reason)
+    return False, yields, mgg.routes
+
+
+@pytest.mark.parametrize(
+    "robot, half, pin, lateral",
+    [
+        # Review r1: a Scout passing a stationary Spot 0.93 m away, and a
+        # Bunker passing one 1.15 m away; MGG admits both routes.
+        ("robot_2", SCOUT_HALF_M, 0.931, 0.93),
+        ("robot_0", BUNKER_HALF_M, 1.1365, 1.15),
+    ],
+)
+@pytest.mark.parametrize("start_x", [-4.0, -0.1])
+def test_mgg_valid_pass_beside_a_stationary_spot_completes(
+    sim_module, clock, robot, half, pin, lateral, start_x
+):
+    feed = _PeerFeed(clock)
+    bridge, explorer = _exploring_bridge(
+        sim_module, feed, robot, half, pin, {"x": start_x, "y": 0.0, "yaw": 0.0}
+    )
+    spot = _Parked("robot_3", 0.0, lateral)
+    feed.add(spot, clock[0])
+    feed.add(bridge, clock[0] + 0.2)
+    arrived, yields, routes = _explore_to(
+        clock, feed, bridge, explorer, (4.0, 0.0), warm_up_s=2.0
+    )
+    assert arrived, (bridge.nav_status, bridge._nav_failure_reason, explorer.reason)
+    assert yields == 0 and routes == 1
+    assert explorer.controller_replan_attempts == 0

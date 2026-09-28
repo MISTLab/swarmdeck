@@ -99,6 +99,7 @@ sys.path.insert(0, str(REPO / "swarmdeck_ros" / "src" / "swarmdeck_sim" / "scena
 from spawn_fleet import (  # noqa: E402
     DEFAULT_ROBOT_PROFILE,
     ROBOT_PROFILES,
+    mgg_peer_clearance_m,
     robot_spec,
     robot_types,
 )
@@ -1825,7 +1826,9 @@ def peer_separation_monitor(spec, fleet_half_lengths_m, exploration_config):
     """The platform's peer separation monitor, or None for an aerial one.
 
     ``exploration_config`` may set ``peer_stop_distance_m`` (the required
-    centre gap), ``peer_gap_margin_m`` and ``peer_brake_decel_mps2``.
+    centre gap), ``peer_gap_margin_m`` and ``peer_brake_decel_mps2``. The
+    margin is also bounded by the clearance MGG keeps this platform's routes
+    from a peer (``spawn_fleet.mgg_peer_clearance_m``).
     """
     if not is_ground_platform(spec):
         return None
@@ -1836,6 +1839,7 @@ def peer_separation_monitor(spec, fleet_half_lengths_m, exploration_config):
         stop_distance_m=config.get("peer_stop_distance_m"),
         margin_m=config.get("peer_gap_margin_m", DEFAULT_GAP_MARGIN_M),
         brake_decel_mps2=config.get("peer_brake_decel_mps2", DEFAULT_BRAKE_DECEL_MPS2),
+        pin_clearance_m=mgg_peer_clearance_m(spec),
     )
 
 

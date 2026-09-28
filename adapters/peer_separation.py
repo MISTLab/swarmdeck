@@ -15,11 +15,18 @@ at its current speed and each peer, first from its stale pose to now, at the
 velocity of its recent poses. A peer whose velocity is not known yet (a
 single pose) is taken as stationary, and its pose age times
 ``peer_max_speed_mps`` is added to the required gap. When the predicted
-minimum centre distance falls below the required gap (both half-lengths plus
-``margin_m``, or ``stop_distance_m`` when configured), the bridge cancels the
+minimum centre distance falls below the required gap, the bridge cancels the
 goal with a zero Twist and records ``PeerYield.reason()`` as the goal's
 failure. It never reverses. A route passing a parked peer at a safe distance,
 or leaving a staged one, is not stopped.
+
+The required gap is both half-lengths (the long axis: conservative across
+the width) plus a margin of at most ``margin_m``, and no more than MGG's own
+peer clearance for this robot (``pin_clearance_m``: its peer disc plus half
+its planning box) leaves over those half-lengths, less
+``PIN_CLEARANCE_TOLERANCE_M``. A route MGG admits past a standing peer is
+therefore not stopped, and replanned into the same stop, until the movement
+budget runs out. ``stop_distance_m``, when configured, replaces the gap.
 
 Planners treat that reason as a recoverable wait: they hold the robot for
 ``peer_yield_hold_s`` and then request a fresh plan, which MGG routes around
@@ -38,6 +45,9 @@ import re
 from adapters.route_progress import advance_route_progress, route_points
 
 DEFAULT_GAP_MARGIN_M = 0.1
+# Of MGG's peer clearance, what the stopping gap leaves to a route MGG admits
+# at exactly that clearance (tracking error, pose rounding).
+PIN_CLEARANCE_TOLERANCE_M = 0.02
 # Conservative until the simulated platforms' braking after a cancelled goal
 # is measured; run 13 logs the predicted gap and horizon at every yield.
 DEFAULT_BRAKE_DECEL_MPS2 = 0.5
@@ -128,8 +138,9 @@ class PeerSeparationMonitor:
     watchdog), also between routes, so the robot's and the peers' pose
     histories are ready when a route starts. ``half_length_m`` is this
     robot's; ``peer_half_lengths_m`` maps peer ids to theirs, and an unknown
-    peer counts as the longest known. ``stop_distance_m``, when given,
-    replaces the required gap for every peer.
+    peer counts as the longest known. ``pin_clearance_m`` is MGG's clearance
+    between this robot's route and a peer's centre; it bounds the margin.
+    ``stop_distance_m``, when given, replaces the required gap for every peer.
     """
 
     def __init__(
@@ -141,6 +152,7 @@ class PeerSeparationMonitor:
         brake_decel_mps2: float = DEFAULT_BRAKE_DECEL_MPS2,
         latency_s: float = DEFAULT_LATENCY_S,
         peer_max_speed_mps: float = DEFAULT_PEER_MAX_SPEED_MPS,
+        pin_clearance_m: float | None = None,
     ):
         self.half_length_m = max(0.0, float(half_length_m))
         self.peer_half_lengths_m = {
@@ -149,6 +161,7 @@ class PeerSeparationMonitor:
         }
         self.fixed_gap_m = _positive(stop_distance_m, None)
         self.margin_m = max(0.0, _finite(margin_m, DEFAULT_GAP_MARGIN_M))
+        self.pin_clearance_m = _positive(pin_clearance_m, None)
         self.brake_decel_mps2 = _positive(brake_decel_mps2, DEFAULT_BRAKE_DECEL_MPS2)
         self.latency_s = max(0.0, _finite(latency_s, DEFAULT_LATENCY_S))
         self.peer_max_speed_mps = max(
@@ -162,12 +175,22 @@ class PeerSeparationMonitor:
         self._progress = None
 
     def required_gap_m(self, peer_id) -> float:
-        """Centre distance that must remain: both half-lengths plus margin."""
+        """Centre distance that must remain: both half-lengths plus a margin.
+
+        The margin is ``margin_m`` at most, and at most what MGG's peer
+        clearance leaves over the half-lengths, less the tolerance; never
+        negative.
+        """
         if self.fixed_gap_m is not None:
             return self.fixed_gap_m
         longest = max([self.half_length_m, *self.peer_half_lengths_m.values()])
         peer = self.peer_half_lengths_m.get(str(peer_id), longest)
-        return self.half_length_m + peer + self.margin_m
+        contact = self.half_length_m + peer
+        margin = self.margin_m
+        if self.pin_clearance_m is not None:
+            available = self.pin_clearance_m - contact - PIN_CLEARANCE_TOLERANCE_M
+            margin = min(margin, max(0.0, available))
+        return contact + margin
 
     def observe(self, now, pose, peers, *, path=None, active=True):
         """A ``PeerYield`` for the peer predicted to come closest, or None.

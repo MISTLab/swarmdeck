@@ -139,7 +139,13 @@ def generate_launch_description():
     spec.loader.exec_module(module)
     sys.path.insert(0, "/app/swarmdeck_ros/src")
     sys.path.insert(0, "/app/adapters/protocol")
-    from swarmdeck_sim.scenario.spawn_fleet import lidar_spec, robot_types, robot_spec
+    from swarmdeck_sim.scenario.spawn_fleet import (
+        MGG_PEER_BODY_RADIUS_M,
+        MGG_SIZE_EXTENSION_M,
+        lidar_spec,
+        robot_types,
+        robot_spec,
+    )
 
     with open(os.environ.get("SWARMDECK_CONFIG", "/app/configs/4robot.yaml")) as stream:
         config = yaml.safe_load(stream)
@@ -205,6 +211,10 @@ def generate_launch_description():
                 "PlanningParams.departure_reverse_allowed": DEPARTURE_REVERSE_ALLOWED[
                     platform
                 ],
+                # The peer clearance the adapter's peer separation monitor
+                # derives its stopping gap from (spawn_fleet.MGG_PEER_*).
+                "peer_body_radius_m": MGG_PEER_BODY_RADIUS_M,
+                "RobotParams.size_extension": [MGG_SIZE_EXTENSION_M] * 3,
             },
             peers=[name for name in names if name != robot],
             robot_poses=robot_poses,
