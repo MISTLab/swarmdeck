@@ -177,12 +177,17 @@ def yielded_peer(reason) -> str | None:
 
 
 def robot_id_order(robot_id) -> tuple:
-    """Natural order of robot ids: robot_9 before robot_10."""
-    return tuple(
+    """Natural order of robot ids: robot_9 before robot_10.
+
+    The id string itself breaks ties of the natural key (robot_01 and
+    robot_1), so distinct ids are always strictly ordered.
+    """
+    natural = tuple(
         (0, int(part), "") if part.isdigit() else (1, 0, part)
         for part in re.split(r"(\d+)", str(robot_id))
         if part
     )
+    return natural, str(robot_id)
 
 
 def peer_yield_hold_s(own_id, peer_id, hold_s=DEFAULT_YIELD_HOLD_S) -> float:

@@ -337,9 +337,11 @@ exist only with a surveyed deployment frame
   until its result arrives, so a late `CANCELED` of an earlier route cannot
   relabel a later yield.
 - **Deadlock.** When two robots yield to each other, the one with the lower
-  robot id (numeric order: robot_9 before robot_10) holds twice as long, so
-  the other replans first; a turn-waiting robot holds as the lower id. The rule needs no messages; a robot yielding to a
-  peer that is not yielding back simply holds longer.
+  robot id (numeric order: robot_9 before robot_10; the id string breaks a
+  tie such as robot_1 and robot_01) holds twice as long, so the other
+  replans first; a turn-waiting robot holds as the lower id. The rule needs
+  no messages; a robot yielding to a peer that is not yielding back simply
+  holds longer.
 - **Margin.** Peer poses are published about every 0.5 s from the 0.2 s
   exploration tick, so a received pose can be 0.6 s old. In the head-on
   regression (0.6 m/s each way, poses up to 0.6 s old, braking at 0.5 m/s²

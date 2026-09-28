@@ -305,6 +305,27 @@ def test_lower_robot_id_holds_longer_so_the_other_replans_first():
     assert peer_yield_hold_s("robot_2", None, 2.0) == 2.0
 
 
+def test_ids_equal_in_natural_order_are_still_strictly_ordered():
+    """Review r3 P2: robot_1 and robot_01 share a natural key. The original
+    string breaks the tie, so exactly one of them outranks the other."""
+    from adapters.peer_separation import robot_id_order
+
+    assert robot_id_order("robot_1") != robot_id_order("robot_01")
+    holds = sorted(
+        [
+            peer_yield_hold_s("robot_1", "robot_01"),
+            peer_yield_hold_s("robot_01", "robot_1"),
+        ]
+    )
+    assert holds == [2.0, 4.0]
+    one = _scout(robot_id="robot_1")
+    zero_one = _scout(robot_id="robot_01")
+    assert one._outranks("robot_01") != zero_one._outranks("robot_1")
+    # The natural order still decides first.
+    assert robot_id_order("robot_9") < robot_id_order("robot_10")
+    assert robot_id_order("robot_01") < robot_id_order("robot_2")
+
+
 def test_coordinator_peer_poses_keep_ids_and_receipt_times_in_the_robots_frame():
     from adapters.peer_coordination import PeerCoordinator, deployment_transform
 
