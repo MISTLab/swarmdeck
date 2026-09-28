@@ -865,7 +865,7 @@ def test_sim_controller_error_104_at_terminal_tilt_records_trip_and_stops(
 
     assert not explorer.active
     assert explorer.status == "blocked"
-    explorer.terrain_exclusions.record_trip.assert_called_once_with()
+    explorer.terrain_exclusions.record_trip.assert_called_once()
     explorer.replan_client.call_async.assert_not_called()
 
 
@@ -886,7 +886,7 @@ def test_sim_tilt_does_not_downgrade_terminal_or_unknown_ownership(
     assert "terminal limit" in bridge._nav_failure_reason
     explorer.tick()
     assert not explorer.active
-    explorer.terrain_exclusions.record_trip.assert_called_once_with()
+    explorer.terrain_exclusions.record_trip.assert_called_once()
     explorer.replan_client.call_async.assert_not_called()
 
 
@@ -999,7 +999,7 @@ def test_mgg_records_recoverable_and_terminal_tilt_as_terrain_no_go(
     bridge, explorer, _, _ = _exploring(sim_module)
     zones = Mock()
     # A terminal trip is recorded before the session stops (run 9: none was).
-    zones.record_trip.side_effect = lambda: seen.append(explorer.active)
+    zones.record_trip.side_effect = lambda **_pose: seen.append(explorer.active)
     seen = []
     explorer.terrain_exclusions = zones
     _sim_ticks(bridge, clock, [{"roll_deg": tilt}])
@@ -1061,7 +1061,7 @@ def test_sim_stale_unknown_result_only_retries_below_terminal_tilt(
         assert not explorer.active
         assert explorer.status == "blocked"
         assert "terminal limit" in bridge._nav_failure_reason
-        explorer.terrain_exclusions.record_trip.assert_called_once_with()
+        explorer.terrain_exclusions.record_trip.assert_called_once()
         explorer.replan_client.call_async.assert_not_called()
     else:
         assert explorer.active
@@ -1093,7 +1093,7 @@ def test_sim_same_goal_unknown_result_keeps_controller_failure_terminal(
     assert explorer.status == "blocked"
     if roll == 32:
         assert "terminal limit" in bridge._nav_failure_reason
-        explorer.terrain_exclusions.record_trip.assert_called_once_with()
+        explorer.terrain_exclusions.record_trip.assert_called_once()
     else:
         assert bridge._nav_failure_reason == "error_code=104"
         explorer.terrain_exclusions.record_trip.assert_not_called()

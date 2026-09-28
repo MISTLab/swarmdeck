@@ -26,7 +26,7 @@ is called merely by launching the dashboard or containers.
 
 MGG is built from the `ros2` branch of
 [MGGPlanner](https://github.com/MISTLab/MGGPlanner), currently pinned at commit
-`d033f6c2a2156df2fa46ef8b2fe582e6df5e8f1c` (a frontier tour that orders the robot's
+`c27ac3fff5a243d95bff471ef5f91eea45589db2` (a frontier tour that orders the robot's
 frontier clusters, on by default, and a fleet auction over them, off until SwarmDeck
 stops leasing MGG exploration targets: `SWARMDECK_MGG_TOUR` and `SWARMDECK_MGG_FLEET`
 in the `mgg` service; the run-8 fixes: an outward, de-duplicated local lattice, a
@@ -45,7 +45,10 @@ route is sent that ends within the controller's goal tolerance (`reach_distance`
 which MGG and PCI must share), a target the robot already stands on is set aside
 with a growing retry, and the greedy search skips frontiers within that tolerance; the drone-scout planner
 hooks (exploration region, flight reach, aerial home anchor, leaving the fleet,
-`planner_config_state`), which ground robots do not use; MOLA grid cells in a flat hash table,
+`planner_config_state`), which ground robots do not use; the gate-terrain fixes: a
+soft clearance preference through narrow passages (`PlanningParams.path_clearance_margin`),
+weighted for route choice only, and a per-platform footprint cell-rise limit (Spot only;
+see `deploy/mgg/fleet.launch.py`); MOLA grid cells in a flat hash table,
 see [performance](performance.md), and roadmap sharing between planners with live
 transforms, see "Roadmap sharing" below; exploration paths join the roadmap at
 their first linkable pose, and path ends keep room for a ground robot to turn plus
@@ -133,6 +136,9 @@ the recovery deadline, or the third failed movement changes the robot to
 telemetry and included in retry/exhaustion logs.
 
 Terminal tilt limits still record the terrain trip and stop exploration.
+In simulation, a recoverable tilt-limit trip first backs the ground robot out
+along its own track, and the replacement plan waits for that to end; see
+[Tilt retreat](#tilt-retreat-backing-out-along-the-robots-own-track).
 Transport, ownership and goal-generation failures, cancellations, and unknown
 or unavailable reasons do not acquire movement retries. In simulation, a
 lost-monitoring or unknown-status latch also makes a controller-class failure
@@ -842,7 +848,9 @@ regression. Live Bistro results are in the [acceptance log](acceptance-log.md).
 ### Recoverable terrain trips: fleet no-go zones
 
 A recoverable tilt-limit, rising-tilt/no-progress or tilted-controller-recovery
-failure records the trip position before MGG is asked to replan. A terminal tilt
+failure records the trip position before MGG is asked to replan (in
+simulation, the bridge records it for every goal that fails on tilt, from the
+pose at the failure; see the tilt retreat below). A terminal tilt
 still stops exploration, but its position is recorded first: run 9's robot_2
 re-tripped 1.1 m from an unrecorded terminal trip 103 s later. Generic
 no-progress failures do not label terrain.
@@ -900,6 +908,156 @@ projected when authority becomes available. A transient authority gap holds only
 previously valid projections, bounded by that same TTL; a disconnected or
 unsurveyed robot cannot be promised terrain protection. This is planning memory, not a replacement for
 the live tilt guard or controller collision checking.
+
+### Tilt retreat: backing out along the robot's own track
+
+**Operator decision (2026-09-27): "Back out automatically."** A ground robot
+that tilts past its recoverable limit (`tilt_limit_deg`, 25° by default) backs
+out by itself, slowly, retracing its own recent track, instead of waiting inside
+its own no-go zone. At the SubT hangar gate (diag-gate), a Scout tilted to 27°
+on the rubble apron: the zone blocked its way ahead, MGG refused a straight
+reverse on the first 0.25 m (cross-slope 25.4° > 18°), and it waited 600 s for
+the zone to expire, then retripped at once.
+
+The logic is ROS-free in `adapters/tilt_retreat.py`; only the simulation bridge
+wires it today.
+
+**Operator decision (2026-09-27): "Trust its own track."** The retreat moves
+only along a track the robot drove forward, level (below `tilt_limit_deg`),
+moments earlier. Along that track it does **not** apply these checks:
+
+- the tilt limit itself: it moves while the tilt is above `tilt_limit_deg`;
+- MGG's map-based terrain checks: cross-slope, footprint plane (tilt and
+  residual) and step/cell rise. The robot just drove that ground level, which
+  is better evidence than the map; MGG refused the gate reverse on
+  cross-slope for exactly this ground.
+
+It still enforces these checks:
+
+- **peers:** a peer body within 0.8 m of the next crumb, from the fresh peer
+  poses peer coordination already receives (surveyed deployments only);
+- **no-go zones:** every active zone published to the robot's MGG except the
+  one zone that stands for this trip (see below), for both the track and the
+  robot's actual motion;
+- **staying on its track:** the trust covers only the track itself. More
+  than 0.25 m from it, the retreat aborts;
+- **worsening tilt:** more than 2° above the tilt at the start;
+- **the terminal tilt limit** (30° by default), which stays terminal;
+- **odometry freshness and continuity:** pose and attitude arrive together
+  from each `odom -> base_link` TF as one timestamped sample. A sample older
+  than 0.5 s stops the retreat, and so does a jump over 0.5 m between two
+  consecutive samples. A sample is published to the retreat only together
+  with its continuity check, so no tick steers on an unchecked one. Motion is
+  never renewed from an unchanged sample: each non-zero command needs a sample
+  newer than the one that authorized the previous command, since the body has
+  been moving since. A tick without one publishes a zero Twist (a hold) and
+  advances nothing, until fresh odometry arrives or the sample goes stale at
+  0.5 s. With TF at 10 Hz or faster, each 5 Hz tick nominally has a new one;
+- **forward-driven track only:** it never follows a stretch the robot drove in
+  reverse.
+
+Details:
+
+- **Breadcrumbs.** The bridge records one crumb per 0.1 m of travel, over the
+  last 5 m, only while the tilt is below `tilt_limit_deg`. Each crumb keeps
+  the robot's heading and whether it drove forward to reach it. Continuity is
+  judged on every sample, of any tilt and during a retreat too. A jump over
+  0.5 m between consecutive samples restarts the track, and so does a level
+  pose more than 0.5 m from the last crumb (a stretch driven past the limit).
+  A jump during a retreat also stops it. The crumbs backed over are dropped
+  afterwards.
+- **Trigger.** Only the tilt guard's recoverable limit failure (`tilt N° past
+  the M° limit (...); replanning`) below the terminal limit, during exploration
+  or a navigate/return-home goal. It replaces "skipping wedge escape: tilt
+  failure", and clears any wedge escape still armed. The rising-tilt and
+  terminal forms, tilted Nav2 failures, and a lost-monitoring latch keep their
+  existing behaviour.
+- **Refusals** (logged as `no tilt retreat: <why>`, existing behaviour
+  otherwise):
+  - no planner owns the goal's recovery, or its movement attempts are spent;
+  - the zone set is unavailable: unreadable in the odometry frame, or nothing
+    projected yet (an empty projection, by contrast, means no zones);
+  - the odometry sample is stale;
+  - no recorded track, or the robot stands more than 0.5 m from its newest
+    crumb;
+  - the newest stretch was driven in reverse;
+  - the robot's heading differs from its last crumb's by more than 30°;
+  - the track enters another no-go zone at once;
+  - two retreats already started within 1.5 m of this start (for the life of
+    the adapter).
+- **Motion.** Reverse at 0.15 m/s in the robot's own frame, pure-pursuit
+  steering along the crumbs backwards (0.25 m lookahead, curvature at most
+  1 /m), for at most 2.0 m of track, stopping where the robot had reversed
+  earlier. Commands go straight to `cmd_vel`, as the wedge escape's do, never
+  through Nav2, whose costmap and critics refuse a tilted start. Motion runs on
+  the adapter's 5 Hz state tick. A 20 Hz watchdog on the ROS timer applies the
+  freshness and continuity stops between ticks, so a TF dropout stops the robot
+  at the first check once the sample is 0.5 s old: nominally 0.55 s after the
+  last TF, or 0.7 s by the state tick if the ROS timer stalls.
+- **No-go zones.** These are the centres TerrainExclusions projects into the
+  robot's planning frame (`{robot}/odom`, the frame the retreat steers in). A
+  zone counts as entered within `no_go_reach_m` (2.2 m) of its centre, the
+  same reach the adapter uses to judge a robot inside a zone. Exactly one zone
+  is exempt, named when the trip is recorded, before the retreat starts
+  (`TerrainExclusions.last_trip_zone`): the zone the trip added, or, when the
+  trip was within `DUPLICATE_ZONE_M` (1 m) of existing zones and added none,
+  the single nearest of them. Every other zone is enforced, however near. A
+  path standing inside a zone may only move away from its centre, as MGG's
+  start-zone exemption allows. The remaining path is checked before starting
+  and on every tick, so a zone published meanwhile counts too. The motion is
+  checked too: before each command is sent, the current pose and the command
+  driven for 0.3 s (one tick plus margin) are checked by the same rules. The
+  retreat stops before entering, at the last point outside.
+- **Outcomes** (logged `tilt retreat <outcome>: <reason>; retraced D m, tilt
+  A° -> B°`):
+  - **succeeded:** tilt at most 15° after at least 0.3 m of track, or the start
+    of its forward-driven track reached below `tilt_limit_deg`.
+  - **bounded:** stopped at the 2.0 m bound, or at another zone's boundary,
+    below `tilt_limit_deg`. The planner replans from there as after a success.
+  - **aborted** (stop, zero velocity):
+    - such a stop still at or above the limit;
+    - the start of the track reached still past the limit;
+    - worsening tilt;
+    - no progress along the track for 3 s;
+    - contact, where a bridge reports it (the simulation bridge does not);
+    - a peer;
+    - 20 s in all;
+    - stale or jumping odometry, or an unavailable zone set;
+    - more than 0.25 m off its recorded track;
+    - the track coming to lie ahead of the robot.
+
+    The robot is then left stopped, waiting in its no-go zone as before.
+    `nav_failure_reason` gains `; tilt retreat aborted: <reason>`, which
+    re-raises the navigation alert.
+  - **terminal:** a tilt at or beyond the terminal limit. This is the existing
+    terminal failure (`tilt N° exceeds the M° terminal limit during the tilt
+    retreat`), set before the outcome is visible to a planner: exploration
+    stops **EXPLORE BLOCKED**, and a navigate goal fails.
+- **The trip.** The bridge records the terrain trip for every goal that fails
+  on tilt (exploration, navigate, return home), once. It uses the pose
+  captured at the failure, before the retreat moves the robot, so the planner
+  avoids the spot. Exploration does not record it again; hardware bridges keep
+  exploration's own record. Exploration and the objective planner share one
+  TerrainExclusions.
+- **Afterwards.** Exploration and navigate-goal recovery hold their
+  replacement plan while the retreat runs, each check restarting the 15-second
+  replacement window. Then they request a fresh plan from where the robot
+  stopped, which counts as one movement attempt against the existing budget.
+  A planner that ends first (exploration blocked or stopped, a navigate goal
+  failed) stops the retreat with a zero Twist before reporting that outcome.
+- **Operator.** Any new command (stop, cancel, drive, a new goal) ends the
+  retreat at once, logged as `tilt retreat stopped: superseded by a new
+  command`, without an alert. The robot reports mode `recover` while backing
+  out.
+- **Scope.** Ground robots only; an aerial platform (a spec with `flight`)
+  gets no breadcrumbs and never retreats. The ROS 1 and ROS 2 hardware bridges
+  are not wired yet and keep the existing behaviour.
+
+Timers are wall-clock (monotonic), like the wedge escape's; at a low simulation
+real-time factor the 20 s and 3 s bounds cover less simulated motion. The
+timing figures above (0.55 s, 0.7 s, one 5 Hz tick) are nominal scheduling
+bounds, not guarantees: the watchdog skips a busy lock; the motion tick waits
+for it. A stalled executor or state loop delays both further.
 
 ### Planner-grid freshness
 

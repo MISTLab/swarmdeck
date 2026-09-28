@@ -74,6 +74,12 @@ _EXPLANATIONS: tuple[tuple[tuple[str, ...], str], ...] = (
         "The planner is not ready or not answering. Retry in a moment.",
     ),
     (
+        ("tilt retreat aborted", "during the tilt retreat"),
+        "The robot tipped past its tilt limit and could not back out along "
+        "its own track, so it is stopped where it tipped. Check it on camera "
+        "before driving it clear.",
+    ),
+    (
         (
             "failed to make progress",
             "made no progress",

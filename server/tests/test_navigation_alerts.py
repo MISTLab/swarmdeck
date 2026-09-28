@@ -38,6 +38,22 @@ def test_planner_reasons_become_actionable_explanations():
     assert "without a reported reason" in explain_navigation_failure(None)
 
 
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "tilt 27° past the 25° limit (roll -27°, pitch 5°); replanning; "
+        "tilt retreat aborted: no progress along its track for 3 s",
+        "tilt 31° exceeds the 30° terminal limit during the tilt retreat",
+    ],
+)
+def test_a_failed_tilt_retreat_says_the_robot_is_stopped_tipped(reason):
+    assert explain_navigation_failure(reason) == (
+        "The robot tipped past its tilt limit and could not back out along "
+        "its own track, so it is stopped where it tipped. Check it on camera "
+        "before driving it clear."
+    )
+
+
 @pytest.mark.parametrize("status", ["complete", "locally_exhausted"])
 def test_exploring_toward_the_goal_running_out_says_it_may_be_unreachable(status):
     assert explain_navigation_failure(

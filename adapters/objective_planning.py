@@ -17,6 +17,8 @@ from adapters.exploration import (
 from autonomy.live_mapping import navigation_goal
 
 MAX_NAV_FAILURE_REASON_LENGTH = 512
+# How often controller recovery checks whether a tilt retreat has ended, s.
+TILT_RETREAT_POLL_S = 0.1
 FULL_ROUTE_ENDPOINT_TOLERANCE_M = 0.001
 
 
@@ -553,9 +555,45 @@ class MggObjectivePlanning:
             self._recovery_thread = worker
             worker.start()
 
+    def recovery_remaining(self, generation):
+        """Whether this planner owns ``generation``'s route and can replan it.
+
+        None when it does not own that route; otherwise whether a failure
+        now would still get a replacement (asked before a tilt retreat).
+        """
+        with self._lock:
+            active = self._active_route
+            if active is None or active[0] != generation:
+                return None
+            return self._controller_attempts < self.controller_replan_max_attempts
+
+    def _tilt_retreat_status(self, generation):
+        """The bridge's tilt retreat for ``generation``, if any."""
+        read = getattr(self.bridge, "tilt_retreat_status", None)
+        status = read(generation) if callable(read) else None
+        return status if isinstance(status, str) else None
+
     def _controller_recovery_worker(self, generation):
         try:
             while self._owns(generation):
+                retreat = self._tilt_retreat_status(generation)
+                if retreat == "active":
+                    # The bridge is backing out along its own track
+                    # (adapters/tilt_retreat.py). Plan from where that ends,
+                    # in a fresh window, as one counted attempt.
+                    with self._lock:
+                        self._controller_deadline = (
+                            time.monotonic() + self.controller_replan_deadline_s
+                        )
+                    time.sleep(TILT_RETREAT_POLL_S)
+                    continue
+                if retreat == "terminal":
+                    reason = getattr(self.bridge, "_nav_failure_reason", None)
+                    self._fail_if_current(
+                        str(reason or "tilt retreat reached the terminal tilt"),
+                        generation,
+                    )
+                    return
                 with self._lock:
                     if self._controller_attempts >= self.controller_replan_max_attempts:
                         self._fail_if_current(
@@ -634,6 +672,9 @@ class MggObjectivePlanning:
             self._start_controller_recovery(active[0])
 
     def tick(self):
+        zones = getattr(self, "terrain_exclusions", None)
+        if zones is not None:
+            zones.tick()  # Zone expiry, also without an Explore session.
         self._check_controller_result()
 
     def decorate_state(self, state):
@@ -696,6 +737,11 @@ class MggObjectivePlanning:
         return explorer.begin(claim.goal, goal)
 
     def _fail_if_current(self, message, generation):
+        stop_retreat = getattr(self.bridge, "stop_tilt_retreat", None)
+        if callable(stop_retreat):
+            # A tilt retreat served this goal's recovery; it stops, with a
+            # zero Twist, before the failure is reported.
+            stop_retreat({generation}, "navigation failed")
         if self.bridge.set_nav_status_if_current(generation, "failed"):
             with self._lock:
                 self._nav_failure_reason = str(message).strip()[
@@ -717,6 +763,12 @@ def configure_objective_planning(bridge):
     bridge.objective_planner = (
         MggObjectivePlanning(bridge, config) if backend == "mgg" else None
     )
+    if bridge.objective_planner is not None:
+        from adapters.terrain_exclusions import shared_terrain_exclusions
+
+        # A navigate or return-home trip is recorded too (the bridge records
+        # it); exploration shares this instance when it is configured.
+        bridge.objective_planner.terrain_exclusions = shared_terrain_exclusions(bridge)
     bridge.goal_exploration = None
     exploration = getattr(bridge, "exploration", None)
     if bridge.objective_planner is not None and exploration is not None:

@@ -390,9 +390,9 @@ class MggExploration:
         self.controller_replan_backoff_s = self._bounded_float(
             config.get("controller_replan_backoff_s", 0.25), 0.0, 10.0, 0.25
         )
-        from adapters.terrain_exclusions import TerrainExclusions
+        from adapters.terrain_exclusions import shared_terrain_exclusions
 
-        self.terrain_exclusions = TerrainExclusions(bridge, config)
+        self.terrain_exclusions = shared_terrain_exclusions(bridge, config)
         self.coordinator = None
         if config.get("peer_coordination", False):
             from adapters.peer_coordination import PeerCoordinator
@@ -651,6 +651,21 @@ class MggExploration:
         to come); or MGG's whole end (status, reason, True), recorded even
         after an empty path. The record, the end count and the flags change
         in one step, before anything that can block."""
+        if self.active:
+            # A tilt retreat serves this session's recovery; it stops, with
+            # a zero Twist, before the session reports its outcome.
+            owned = {
+                owned
+                for owned in (
+                    self.executing_goal_generation,
+                    self.controller_goal_generation,
+                    self.completed_goal_generation,
+                )
+                if type(owned) is int
+            }
+            stop_retreat = getattr(self.bridge, "stop_tilt_retreat", None)
+            if owned and callable(stop_retreat):
+                stop_retreat(owned, f"exploration {status}")
         if status in ("complete", "locally_exhausted"):
             self.reason = None
         # Disable intake before touching ROS: a late service response or path
@@ -881,14 +896,14 @@ class MggExploration:
                 # The tilt guard's terminal limit: the worst spots, recorded
                 # before the session stops. Run 9's robot_2 re-tripped 1.1 m
                 # from an unrecorded terminal trip 103 s later.
-                self.terrain_exclusions.record_trip()
+                self._record_trip()
             self.warn(f"controller failed without no-progress evidence: {detail}")
             # The controller is already terminal. Retain its exact failure
             # reason in robot telemetry while stopping the planner session.
             self._stop_without_motion(status="blocked")
             return
         if tilted:
-            self.terrain_exclusions.record_trip()
+            self._record_trip()
         self.executing_plan = None
         self.executing_goal_generation = None
         if self.coordinator is not None:
@@ -922,6 +937,21 @@ class MggExploration:
             or self.executing_plan is not None
         ):
             return
+        retreat = self._tilt_retreat_status()
+        if retreat == "active":
+            # The bridge is backing the robot out along its own track
+            # (adapters/tilt_retreat.py). The replacement is planned from
+            # where that ends, in a fresh window, as one counted attempt.
+            self.controller_replan_deadline = now + self.controller_replan_deadline_s
+            self.controller_replan_due = max(
+                self.controller_replan_due, now + self.controller_replan_backoff_s
+            )
+            return
+        if retreat == "terminal":
+            detail = getattr(self.bridge, "_nav_failure_reason", None)
+            self.warn(f"tilt retreat reached the terminal tilt: {detail}")
+            self._stop_without_motion(status="blocked")
+            return
         if now >= self.controller_replan_deadline and self._retrying_inside_no_go():
             # Run 9 (robot_0, 11:21): standing inside a tilt-trip zone on a
             # slope, MGG found no path and PCI retried after 1, 4 and 8 s;
@@ -950,6 +980,43 @@ class MggExploration:
         self.controller_replan_attempts += 1
         self.controller_replan_due = math.inf
         self._request_replan(self.generation, recovery=True)
+
+    def _record_trip(self):
+        """Record the terrain trip, unless the bridge already has.
+
+        The simulation bridge records every goal's trip itself, from the
+        pose captured at the failure, before a tilt retreat moves the robot.
+        """
+        if getattr(self.bridge, "records_tilt_trips", False) is True:
+            return
+        self.terrain_exclusions.record_trip()
+
+    def recovery_remaining(self, goal_generation):
+        """Whether this session owns ``goal_generation`` and can replan it.
+
+        None when it does not own that controller goal; otherwise whether a
+        failure now would still get a replacement path (the bridge asks this
+        before it starts a tilt retreat).
+        """
+        if (
+            not self.active
+            or self.executing_plan is None
+            or self.executing_plan[1] != self.generation
+            or self.executing_goal_generation != goal_generation
+        ):
+            return None
+        attempts = (
+            self.controller_replan_attempts
+            if self.controller_replan_generation == self.generation
+            else 0
+        )
+        return attempts < self.controller_replan_max_attempts
+
+    def _tilt_retreat_status(self):
+        """The bridge's tilt retreat for the failed controller goal, if any."""
+        read = getattr(self.bridge, "tilt_retreat_status", None)
+        status = read(self.controller_goal_generation) if callable(read) else None
+        return status if isinstance(status, str) else None
 
     def _retrying_inside_no_go(self):
         """MGG accepted the recovery replan, reports "no path" and is retrying,
