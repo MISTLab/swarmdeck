@@ -899,6 +899,8 @@ def test_a_drone_fleet_keeps_planning_refactors_parameters_beside_the_aerial_one
     ):
         assert ground_only not in drone
     assert ground["PlanningParams.v_max"] == module.GROUND_CRUISE_MPS["bunker"]
-    assert ground["PlanningParams.max_footprint_cell_rise"] == pytest.approx(0.12)
+    assert ground["PlanningParams.max_footprint_cell_rise"] == pytest.approx(
+        module.MAX_FOOTPRINT_CELL_RISE_M["bunker"]
+    )
     assert ground["SensorParams.VLP16.mount_height"] == pytest.approx(0.72)
     assert "PlanningParams.nearest_range_z" not in ground
