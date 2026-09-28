@@ -1526,6 +1526,8 @@ def test_path_validation_time_is_its_own_stage_not_planner_round_trip(monkeypatc
         NS(error_msg="NO_VALID_CONTROL", error_code=106),
         NS(error_msg="No valid trajectories out of 440!", error_code=106),
         NS(error_msg="FAILED_TO_MAKE_PROGRESS", error_code=105),
+        # Run 12's Scout: Jazzy INVALID_PATH, typed, with no message.
+        NS(error_msg="", error_code=103, INVALID_PATH=103),
     ],
 )
 def test_recoverable_controller_failure_requires_a_fresh_mgg_path(result):
@@ -1593,6 +1595,34 @@ def test_fleet_patience_failures_share_each_robots_three_movement_attempt_budget
                 assert explorer.replan_client.call_async.call_count == 2
                 assert bridge.follow_path.call_count == 3
                 assert reason in bridge.node.get_logger().warning.call_args.args[0]
+
+
+def test_repeated_invalid_path_failures_exhaust_the_budget_then_block():
+    bridge, explorer = rig()
+    _start_with_path(explorer)
+    reason = navigation_failure_reason(
+        NS(error_msg="", error_code=103, INVALID_PATH=103)
+    )
+    explorer.replan_client.call_async.side_effect = [Future(), Future()]
+    for attempt in range(1, 4):
+        bridge._nav_failure_reason = reason
+        bridge.nav_status = "failed"
+        explorer.tick()
+        explorer.terrain_exclusions.record_trip.assert_not_called()
+        if attempt < 3:
+            assert explorer.active and explorer.status == "waiting"
+            assert explorer.controller_replan_attempts == attempt
+            explorer.pending.set_result(NS(success=True, message=""))
+            # Each retry executes a fresh MGG path, never the failed one.
+            explorer.on_path(path(stamp=2 + attempt))
+            assert explorer.executing_plan[0].revision_ns == (2 + attempt) * 10**9
+        else:
+            assert not explorer.active
+            assert explorer.status == "blocked"
+            assert "3 failed movement attempts" in explorer.reason
+            assert reason in explorer.reason
+    assert explorer.replan_client.call_async.call_count == 2
+    assert bridge.follow_path.call_count == 3
 
 
 def test_success_resets_shared_physical_and_controller_failure_budget():

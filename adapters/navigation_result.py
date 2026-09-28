@@ -10,12 +10,16 @@ def is_recoverable_controller_failure(reason) -> bool:
     a preceding semicolon-separated message. Other numeric codes require the
     installed action's typed constant to be decoded below. Humble's FollowPath
     has no error_code, so only textual diagnostics apply there.
+
+    INVALID_PATH is Jazzy DWB pruning a path the robot has left to nothing
+    (run 12, error_code=103): a fresh plan from the current pose replaces it.
     """
     return bool(
         isinstance(reason, str)
         and re.search(
             r"\bcontroller patience exceeded\b|\bfailed_to_make_progress\b"
             r"|\bno valid trajectories\b|\bno[ _]valid[ _]control\b"
+            r"|\binvalid[ _]path\b"
             r"|(?:^|;\s*)error_code=104(?:\s*;|\s*$)",
             reason,
             re.IGNORECASE,
@@ -36,6 +40,7 @@ def navigation_failure_reason(result):
         ("FAILED_TO_MAKE_PROGRESS", "Failed to make progress"),
         ("PATIENCE_EXCEEDED", "Controller patience exceeded"),
         ("NO_VALID_CONTROL", "No valid control"),
+        ("INVALID_PATH", "Invalid path"),
     ):
         typed_code = getattr(result, constant, None)
         if (

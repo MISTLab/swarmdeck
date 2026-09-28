@@ -847,6 +847,31 @@ def test_sim_controller_error_104_replans_without_blind_escape(
     assert explorer.terrain_exclusions.record_trip.call_count == int(physical)
 
 
+def test_sim_typed_invalid_path_replans_without_escape_or_terrain_zone(
+    sim_module, clock
+):
+    """Run 12's Scout: a message-less Jazzy INVALID_PATH on level ground."""
+    from test_route_progress import _ImmediateFuture
+
+    bridge, explorer, _, _ = _exploring(sim_module)
+    _sim_attitude(bridge)
+    outcome = NS(
+        status=sim_module.GoalStatus.STATUS_ABORTED,
+        result=NS(error_msg="", error_code=103, INVALID_PATH=103),
+    )
+    bridge._goal_result(
+        _ImmediateFuture(outcome), bridge._goal_generation, bridge._goal_handle
+    )
+    assert bridge._nav_failure_reason == "Invalid path; error_code=103"
+    assert not is_physical_no_progress_failure(bridge._nav_failure_reason)
+    assert bridge._escape_from is None and bridge.mode == "idle"
+    explorer.tick()
+    assert explorer.active and explorer.status == "waiting"
+    assert explorer.controller_replan_attempts == 1
+    assert explorer.replan_client.call_async.call_count == 1
+    explorer.terrain_exclusions.record_trip.assert_not_called()
+
+
 def test_sim_controller_error_104_at_terminal_tilt_records_trip_and_stops(
     sim_module, clock
 ):
