@@ -76,6 +76,7 @@ from autonomy.cslam import (
     remove_stale_unique_temporaries,
     write_unique_temporary,
 )
+from autonomy.cslam_diagnostics import persist_solution_diagnostics
 from autonomy.mapping import CorrectionAwareMapper, SubmapStore
 from autonomy.map_epochs import (
     GRAPH_SOLUTION_FILE,
@@ -1359,6 +1360,18 @@ class Bridge(Node):
         """
 
         self.solution_results_received += 1
+        if (
+            getattr(msg, "closure_diagnostics_json", "")
+            and msg.mission_id == self.core.mission_id
+        ):
+            try:
+                persist_solution_diagnostics(
+                    self.root, self.core.run_id, msg, self._replace_if_current
+                )
+            except (ValueError, OSError, MapEpochRetired) as error:
+                self.get_logger().warning(
+                    f"Could not persist solver diagnostics: {error}"
+                )
         previous_order = self.core.solver_order
         previous_epochs = self.core.peer_epoch_revision
         previous_rejected = self.core.solution_results_rejected_inconsistent

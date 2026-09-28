@@ -1,0 +1,38 @@
+"""Immutable per-solution backend evidence, separate from map adoption."""
+
+import json
+from pathlib import Path
+
+from autonomy.cslam import write_unique_temporary
+
+
+def persist_solution_diagnostics(root, run_id, message, replace=None):
+    """Keep even guard-refused solutions, fenced by the caller's map epoch."""
+    payload = getattr(message, "closure_diagnostics_json", "")
+    if not payload:
+        return None
+    diagnostics = json.loads(payload)
+    directory = Path(root) / "solution_diagnostics" / run_id
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / (
+        f"{int(message.solution_clock)}_{int(message.optimizer_robot_id)}.json"
+    )
+    temporary = write_unique_temporary(
+        path,
+        json.dumps(
+            {
+                "mission_id": message.mission_id,
+                "robot_map_epochs": list(message.robot_map_epochs),
+                "solution_clock": int(message.solution_clock),
+                "optimizer_robot_id": int(message.optimizer_robot_id),
+                "success": bool(message.success),
+                "diagnostics": diagnostics,
+            },
+            allow_nan=False,
+        ),
+    )
+    if replace is None:
+        temporary.replace(path)
+    else:
+        replace(temporary, path)
+    return path

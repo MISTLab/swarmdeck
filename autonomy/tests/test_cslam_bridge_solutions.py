@@ -1939,3 +1939,26 @@ def test_rejection_counter_snapshots_are_local_epoch_fenced_and_optional(bridge_
     assert status() is None
     receive({**payload, "map_epoch": 3, "counters": {"registration": 0}})
     assert status() == {"registration": 0}
+
+
+def test_solution_diagnostics_persist_received_closures_and_weights(
+    tmp_path, bridge_module
+):
+    from autonomy.cslam_diagnostics import persist_solution_diagnostics
+
+    msg = result("mission", 27, 0.0)
+    msg.closure_diagnostics_json = json.dumps(
+        {
+            "closures": [{"from": [0, 152], "to": [3, 144], "weight": 0.0}],
+            "gate_decisions": [{"decision": "refused", "rotation_error_rad": 0.3}],
+        }
+    )
+    path = persist_solution_diagnostics(tmp_path, "run", msg)
+    saved = json.loads(path.read_text())
+    assert saved["solution_clock"] == 27
+    assert saved["mission_id"] == "mission"
+    assert saved["diagnostics"] == json.loads(msg.closure_diagnostics_json)
+    assert path.parent == tmp_path / "solution_diagnostics" / "run"
+    # Periodic cached solutions have distinct clocks and remain inspectable.
+    msg.solution_clock = 28
+    assert persist_solution_diagnostics(tmp_path, "run", msg) != path
