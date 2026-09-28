@@ -581,6 +581,21 @@ class MggExploration:
             self.stop(status="blocked" if request_kind == "replan" else "stopped")
 
     def stop(self, *, notify_planner=True, status="stopped", cancel_navigation=True):
+        if self.active:
+            # A tilt retreat serves this session's recovery; it stops, with
+            # a zero Twist, before the session reports its outcome.
+            owned = {
+                owned
+                for owned in (
+                    self.executing_goal_generation,
+                    self.controller_goal_generation,
+                    self.completed_goal_generation,
+                )
+                if type(owned) is int
+            }
+            stop_retreat = getattr(self.bridge, "stop_tilt_retreat", None)
+            if owned and callable(stop_retreat):
+                stop_retreat(owned, f"exploration {status}")
         self.status = status
         if status in ("complete", "locally_exhausted"):
             self.reason = None
@@ -881,6 +896,27 @@ class MggExploration:
         self.controller_replan_attempts += 1
         self.controller_replan_due = math.inf
         self._request_replan(self.generation, recovery=True)
+
+    def recovery_remaining(self, goal_generation):
+        """Whether this session owns ``goal_generation`` and can replan it.
+
+        None when it does not own that controller goal; otherwise whether a
+        failure now would still get a replacement path (the bridge asks this
+        before it starts a tilt retreat).
+        """
+        if (
+            not self.active
+            or self.executing_plan is None
+            or self.executing_plan[1] != self.generation
+            or self.executing_goal_generation != goal_generation
+        ):
+            return None
+        attempts = (
+            self.controller_replan_attempts
+            if self.controller_replan_generation == self.generation
+            else 0
+        )
+        return attempts < self.controller_replan_max_attempts
 
     def _tilt_retreat_status(self):
         """The bridge's tilt retreat for the failed controller goal, if any."""

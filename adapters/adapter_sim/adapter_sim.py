@@ -1176,6 +1176,20 @@ class RobotBridge(
         retreat = getattr(self, "_tilt_retreat", None)
         if retreat is None or not is_recoverable_tilt_limit(reason):
             return False
+        remaining = self._tilt_retreat_recovery(generation)
+        if not remaining:
+            # Without a planner to replan from where it stops, or with its
+            # movement attempts spent, backing out only moves a robot that
+            # will then stand; keep the existing behaviour.
+            self.node.get_logger().warn(
+                f"[{self.id}] no tilt retreat: "
+                + (
+                    "no planner recovery owns this goal"
+                    if remaining is None
+                    else "its recovery budget is spent"
+                )
+            )
+            return False
         sample = getattr(self, "_pose_sample", None)
         if sample is None:
             return False
@@ -1199,6 +1213,37 @@ class RobotBridge(
         )
         self.mode = "recover"
         return True
+
+    def _tilt_retreat_recovery(self, generation: int) -> bool | None:
+        """Whether a planner owns ``generation``'s recovery and can replan.
+
+        None when neither exploration nor the objective planner owns it;
+        otherwise whether it has a movement attempt left.
+        """
+        for owner in (
+            getattr(self, "exploration", None),
+            getattr(self, "objective_planner", None),
+        ):
+            read = getattr(owner, "recovery_remaining", None)
+            remaining = read(generation) if callable(read) else None
+            if remaining is not None:
+                return bool(remaining)
+        return None
+
+    def stop_tilt_retreat(self, generations, reason: str) -> bool:
+        """Stop the retreat of one of ``generations`` with a zero Twist.
+
+        For a planner whose recovery ended (blocked, failed): the retreat it
+        owned must stop before that outcome is reported.
+        """
+        retreat = getattr(self, "_tilt_retreat", None)
+        if retreat is None:
+            return False
+        with self._goal_lock:
+            if not any(retreat.status(g) == "active" for g in generations):
+                return False
+            self._stop_tilt_retreat(reason)
+            return True
 
     def _stop_tilt_retreat(self, reason: str) -> None:
         """End a retreat for a new command or route. Caller holds the lock."""

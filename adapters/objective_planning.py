@@ -533,6 +533,18 @@ class MggObjectivePlanning:
             self._recovery_thread = worker
             worker.start()
 
+    def recovery_remaining(self, generation):
+        """Whether this planner owns ``generation``'s route and can replan it.
+
+        None when it does not own that route; otherwise whether a failure
+        now would still get a replacement (asked before a tilt retreat).
+        """
+        with self._lock:
+            active = self._active_route
+            if active is None or active[0] != generation:
+                return None
+            return self._controller_attempts < self.controller_replan_max_attempts
+
     def _tilt_retreat_status(self, generation):
         """The bridge's tilt retreat for ``generation``, if any."""
         read = getattr(self.bridge, "tilt_retreat_status", None)
@@ -700,6 +712,11 @@ class MggObjectivePlanning:
         return explorer.begin(claim.goal, goal)
 
     def _fail_if_current(self, message, generation):
+        stop_retreat = getattr(self.bridge, "stop_tilt_retreat", None)
+        if callable(stop_retreat):
+            # A tilt retreat served this goal's recovery; it stops, with a
+            # zero Twist, before the failure is reported.
+            stop_retreat({generation}, "navigation failed")
         if self.bridge.set_nav_status_if_current(generation, "failed"):
             with self._lock:
                 self._nav_failure_reason = str(message).strip()[

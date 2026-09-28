@@ -473,7 +473,6 @@ def test_at_most_two_retreats_per_trip_location():
     assert begin(retreat, x=13.05) is None
 
 
-
 def test_the_cap_counts_actual_starts_across_an_anchor_boundary():
     """Review r0 I4: starts at 0, 1.4, 1.6, 1.7 m on one axis.
 
@@ -574,11 +573,25 @@ def _twists(bridge):
     ]
 
 
-def _sim_route_with_retreat(sim_module):
+class _RecoveryOwner:
+    """A planner that owns the goal's recovery and has budget left."""
+
+    client = None
+
+    def __init__(self, remaining=True):
+        self.remaining = remaining
+
+    def recovery_remaining(self, _generation):
+        return self.remaining
+
+
+def _sim_route_with_retreat(sim_module, owner=True):
     from test_tilt_guard import _sim_route
 
     bridge, generation, handle = _sim_route(sim_module)
     bridge._tilt_retreat = TiltRetreat()
+    if owner:
+        bridge.objective_planner = _RecoveryOwner()
     return bridge, generation, handle
 
 
@@ -1040,3 +1053,178 @@ def test_exploration_terminal_trip_is_unchanged_with_a_retreat(sim_module, clock
     explorer.terrain_exclusions.record_trip.assert_called_once()
     assert not explorer.active and explorer.status == "blocked"
     explorer.replan_client.call_async.assert_not_called()
+
+
+# ------------------------------------- recovery ownership and budget (r0 I5)
+
+
+def _trip_exploring(sim_module, clock, explorer_setup=None):
+    from test_route_progress import _sim_tick
+    from test_tilt_guard import _exploring
+
+    bridge, explorer, _execute, _handle = _exploring(sim_module)
+    bridge._tilt_retreat = TiltRetreat()
+    if explorer_setup is not None:
+        explorer_setup(bridge, explorer)
+    for i in range(41):
+        clock[0] += 0.05
+        _tf(bridge, 0.5 + 0.05 * i)
+        _sim_tick(bridge)
+    clock[0] += 0.05
+    bridge.pub_cmd.publish.reset_mock()
+    _tf(bridge, 2.55, pitch_deg=-27.0)
+    _sim_tick(bridge)
+    return bridge, explorer
+
+
+def test_sim_goal_without_a_recovering_planner_does_not_retreat(sim_module, clock):
+    bridge, generation, _handle = _sim_route_with_retreat(sim_module, owner=False)
+    _approach_and_trip(bridge, clock)
+    assert bridge.tilt_retreat_status(generation) is None
+    assert any("no planner recovery owns" in l for l in _logged(bridge))
+    assert any("skipping wedge escape: tilt failure" in l for l in _logged(bridge))
+
+
+def test_exploration_with_its_budget_spent_does_not_retreat(sim_module, clock):
+    def spent(bridge, explorer):
+        explorer.controller_replan_generation = explorer.generation
+        explorer.controller_goal_generation = bridge._goal_generation
+        explorer.controller_replan_attempts = explorer.controller_replan_max_attempts
+
+    bridge, explorer = _trip_exploring(sim_module, clock, spent)
+    generation = bridge._goal_generation
+    assert bridge.nav_status == "failed"
+    assert bridge.tilt_retreat_status(generation) is None
+    assert any("recovery budget is spent" in l for l in _logged(bridge))
+    explorer.tick()
+    assert not explorer.active and explorer.status == "blocked"
+    clock[0] += 0.2
+    bridge.session_state_tick()
+    assert not [c for c in _twists(bridge) if c.linear.x != 0.0]
+
+
+def test_exploration_blocked_stops_its_active_retreat_first(sim_module, clock):
+    import json
+
+    bridge, explorer = _trip_exploring(sim_module, clock)
+    generation = bridge._goal_generation
+    explorer.tick()
+    clock[0] += 0.2
+    bridge.session_state_tick()
+    assert bridge.tilt_retreat_status(generation) == "active"
+    assert _twists(bridge)[-1].linear.x < 0
+
+    published = []
+    bridge.pub_cmd.publish.side_effect = lambda twist: published.append(
+        (twist, explorer.status, explorer.active)
+    )
+    explorer.on_status(
+        NS(data=json.dumps({"stamp_ns": 2_000_000_000, "state": "blocked"}))
+    )
+    assert not explorer.active and explorer.status == "blocked"
+    assert bridge.tilt_retreat_status(generation) == "aborted"
+    zero, status, active = published[0]
+    assert (zero.linear.x, zero.angular.z) == (0.0, 0.0)
+    assert active and status != "blocked", "stopped before blocked was reported"
+    bridge.pub_cmd.publish.side_effect = None
+    bridge.pub_cmd.publish.reset_mock()
+    clock[0] += 0.2
+    bridge.session_state_tick()
+    assert _twists(bridge) == []
+
+
+def _navigating(sim_module, monkeypatch, clock):
+    """A simulated robot following a real MGG navigate objective's route."""
+    import sys
+    from types import ModuleType
+    from unittest.mock import patch
+
+    from adapters.objective_planning import MggObjectivePlanning
+    from test_objective_planning import (
+        Service,
+        authority,
+        completed,
+        pose,
+        response_for,
+    )
+    from test_route_progress import _ImmediateFuture, _accepted_handle, _sim_bridge
+
+    package, services = ModuleType("mgg_msgs"), ModuleType("mgg_msgs.srv")
+    services.PlanObjective = Service
+    monkeypatch.setitem(sys.modules, "mgg_msgs", package)
+    monkeypatch.setitem(sys.modules, "mgg_msgs.srv", services)
+    bridge = _sim_bridge(sim_module, route_progress_timeout_s=0)
+    bridge.navigation_frame = "r0/odom"
+    bridge._tilt_retreat = TiltRetreat()
+    frame_authority = {**authority(), "navigation_frame": "r0/odom"}
+    bridge._mapping_authority = NS(current=lambda: frame_authority)
+    bridge.node.get_clock().now().to_msg.return_value = NS(sec=12, nanosec=34)
+    client = bridge.node.create_client.return_value
+    client.wait_for_service.return_value = True
+    route = [pose(0.5 + 0.25 * i, 0.0) for i in range(19)]
+    client.call_async.side_effect = lambda request: completed(
+        response_for(request, path=route)
+    )
+    planner = MggObjectivePlanning(
+        bridge,
+        {"objective_timeout_s": 1.0, "controller_replan_backoff_s": 0.0},
+    )
+    bridge.objective_planner = planner
+    _tf(bridge, 0.5)
+    bridge.path_client.send_goal_async.return_value = _ImmediateFuture(
+        _accepted_handle()
+    )
+    with patch("adapters.exploration.follow_path_goal", return_value=NS()):
+        assert planner.navigate({"x": 5.0, "y": 0.0, "z": 0.0})
+    assert bridge.nav_status == "active"
+    return bridge, planner
+
+
+def _trip_navigating(bridge, clock):
+    from test_route_progress import _sim_tick
+
+    for i in range(41):
+        clock[0] += 0.05
+        _tf(bridge, 0.5 + 0.05 * i)
+        _sim_tick(bridge)
+    clock[0] += 0.05
+    bridge.pub_cmd.publish.reset_mock()
+    _tf(bridge, 2.55, pitch_deg=-27.0)
+    _sim_tick(bridge)
+    assert bridge.nav_status == "failed"
+
+
+def test_navigate_goal_with_its_budget_spent_does_not_retreat(
+    sim_module, monkeypatch, clock
+):
+    bridge, planner = _navigating(sim_module, monkeypatch, clock)
+    planner._controller_attempts = planner.controller_replan_max_attempts
+    _trip_navigating(bridge, clock)
+    generation = bridge._goal_generation
+    assert bridge.tilt_retreat_status(generation) is None
+    assert any("recovery budget is spent" in l for l in _logged(bridge))
+    planner.tick()
+    assert bridge.nav_status == "failed"
+    assert planner._recovery_thread is None
+
+
+def test_navigate_goal_failure_stops_its_active_retreat_first(
+    sim_module, monkeypatch, clock
+):
+    bridge, planner = _navigating(sim_module, monkeypatch, clock)
+    _trip_navigating(bridge, clock)
+    generation = bridge._goal_generation
+    clock[0] += 0.2
+    bridge.session_state_tick()
+    assert bridge.tilt_retreat_status(generation) == "active"
+
+    published = []
+    bridge.pub_cmd.publish.side_effect = lambda twist: published.append(
+        (twist, planner._nav_failure_reason)
+    )
+    planner._fail_if_current("controller recovery timed out", generation)
+    assert bridge.tilt_retreat_status(generation) == "aborted"
+    zero, reason = published[0]
+    assert (zero.linear.x, zero.angular.z) == (0.0, 0.0)
+    assert reason is None, "stopped before the failure was reported"
+    assert planner._nav_failure_reason == "controller recovery timed out"
