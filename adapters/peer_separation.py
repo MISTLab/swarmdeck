@@ -7,13 +7,19 @@ request. Run 12 (sim ~716 s): Scout robot_2 and Spot robot_3 held leases
 then keeps them 0.86 m apart, their half-length sum, while Scout is pushed
 backwards.
 
-While a FollowPath goal executes, ``PeerSeparationMonitor`` compares the
-robot with the fresh peer poses peer coordination already receives. A peer
-within the stop distance (both half-lengths plus ``DEFAULT_STOP_MARGIN_M``)
-that is closing the gap, or that stands ahead within
-``AHEAD_HALF_ANGLE_DEG`` of the direction of travel along the path, stops the
-route: the bridge cancels the goal with a zero Twist and records
-``PeerYield.reason()`` as the goal's failure. It never reverses.
+While a FollowPath goal executes, ``PeerSeparationMonitor`` predicts contact
+with the fresh peer poses peer coordination already receives. Over a horizon
+of the peer pose's age, the watchdog latency and this robot's stopping time
+(speed / ``brake_decel_mps2``), it moves the robot along the rest of its path
+at its current speed and each peer, first from its stale pose to now, at the
+velocity of its recent poses. A peer whose velocity is not known yet (a
+single pose) is taken as stationary, and its pose age times
+``peer_max_speed_mps`` is added to the required gap. When the predicted
+minimum centre distance falls below the required gap (both half-lengths plus
+``margin_m``, or ``stop_distance_m`` when configured), the bridge cancels the
+goal with a zero Twist and records ``PeerYield.reason()`` as the goal's
+failure. It never reverses. A route passing a parked peer at a safe distance,
+or leaving a staged one, is not stopped.
 
 Planners treat that reason as a recoverable wait: they hold the robot for
 ``peer_yield_hold_s`` and then request a fresh plan, which MGG routes around
@@ -31,19 +37,24 @@ import re
 
 from adapters.route_progress import advance_route_progress, route_points
 
-DEFAULT_STOP_MARGIN_M = 0.5
+DEFAULT_GAP_MARGIN_M = 0.1
+# Conservative until the simulated platforms' braking after a cancelled goal
+# is measured; run 13 logs the predicted gap and horizon at every yield.
+DEFAULT_BRAKE_DECEL_MPS2 = 0.5
+# From a pose sample to the cancelled goal: the 20 Hz watchdog period and
+# the cancellation itself.
+DEFAULT_LATENCY_S = 0.1
+# Nav2's max_vel_x for every simulated ground platform
+# (swarmdeck_nav/config/nav2_params.yaml); bounds a peer of unknown velocity.
+DEFAULT_PEER_MAX_SPEED_MPS = 0.6
 DEFAULT_YIELD_HOLD_S = 2.0
 # Peer coordination drops a peer's pose after the same interval.
 PEER_FRESH_S = 3.0
-AHEAD_HALF_ANGLE_DEG = 60.0
-# How far along the path the direction of travel is taken, metres.
-LOOKAHEAD_M = 1.0
-# The gap is closing when it shrank by CLOSING_MIN_M against the oldest
-# sample of the last CLOSING_WINDOW_S that is at least CLOSING_MIN_AGE_S old.
-# Peer poses arrive about every 0.5 s, so the window spans at least one.
-CLOSING_WINDOW_S = 1.0
-CLOSING_MIN_AGE_S = 0.1
-CLOSING_MIN_M = 0.02
+# Velocities come from two samples at least this far apart, within the
+# history kept. Peer poses arrive about every 0.5 s, odometry at 10 Hz.
+VELOCITY_MIN_DT_S = 0.2
+HISTORY_S = 1.5
+PREDICTION_STEP_S = 0.05
 REASON_PATTERN = re.compile(r"\byielding to peer ([A-Za-z0-9_./-]+)")
 
 
@@ -52,21 +63,20 @@ class PeerYield:
     """Why the route stops for ``peer_id``."""
 
     peer_id: str
-    distance_m: float
-    stop_distance_m: float
-    closing: bool
-    ahead: bool
+    predicted_gap_m: float
+    required_gap_m: float
+    current_gap_m: float
+    horizon_s: float
+    pose_age_s: float
+    speed_mps: float
 
     def reason(self) -> str:
         """The goal's failure reason; ``is_peer_yield`` matches it."""
-        why = " and ".join(
-            word
-            for word, on in (("ahead", self.ahead), ("closing", self.closing))
-            if on
-        )
         return (
-            f"yielding to peer {self.peer_id} ({self.distance_m:.2f} m, {why}; "
-            f"stop distance {self.stop_distance_m:.2f} m)"
+            f"yielding to peer {self.peer_id} (predicted gap "
+            f"{self.predicted_gap_m:.2f} m < {self.required_gap_m:.2f} m within "
+            f"horizon {self.horizon_s:.2f} s; now {self.current_gap_m:.2f} m, "
+            f"pose age {self.pose_age_s:.2f} s, speed {self.speed_mps:.2f} m/s)"
         )
 
 
@@ -115,10 +125,11 @@ class PeerSeparationMonitor:
     """Decides, one observation at a time, whether to stop for a peer.
 
     ``observe`` is called periodically (the simulation bridge's 20 Hz
-    watchdog), also between routes, so the gap history is ready when a route
-    starts. ``half_length_m`` is this robot's; ``peer_half_lengths_m`` maps
-    peer ids to theirs, and an unknown peer counts as the longest known.
-    ``stop_distance_m``, when given, replaces the per-peer default.
+    watchdog), also between routes, so the robot's and the peers' pose
+    histories are ready when a route starts. ``half_length_m`` is this
+    robot's; ``peer_half_lengths_m`` maps peer ids to theirs, and an unknown
+    peer counts as the longest known. ``stop_distance_m``, when given,
+    replaces the required gap for every peer.
     """
 
     def __init__(
@@ -126,42 +137,101 @@ class PeerSeparationMonitor:
         half_length_m: float,
         peer_half_lengths_m: dict | None = None,
         stop_distance_m: float | None = None,
-        margin_m: float = DEFAULT_STOP_MARGIN_M,
+        margin_m: float = DEFAULT_GAP_MARGIN_M,
+        brake_decel_mps2: float = DEFAULT_BRAKE_DECEL_MPS2,
+        latency_s: float = DEFAULT_LATENCY_S,
+        peer_max_speed_mps: float = DEFAULT_PEER_MAX_SPEED_MPS,
     ):
         self.half_length_m = max(0.0, float(half_length_m))
         self.peer_half_lengths_m = {
             str(robot): max(0.0, float(half))
             for robot, half in (peer_half_lengths_m or {}).items()
         }
-        fixed = None if stop_distance_m is None else float(stop_distance_m)
-        self.fixed_stop_distance_m = (
-            fixed if fixed is not None and math.isfinite(fixed) and fixed > 0 else None
+        self.fixed_gap_m = _positive(stop_distance_m, None)
+        self.margin_m = max(0.0, _finite(margin_m, DEFAULT_GAP_MARGIN_M))
+        self.brake_decel_mps2 = _positive(brake_decel_mps2, DEFAULT_BRAKE_DECEL_MPS2)
+        self.latency_s = max(0.0, _finite(latency_s, DEFAULT_LATENCY_S))
+        self.peer_max_speed_mps = max(
+            0.0, _finite(peer_max_speed_mps, DEFAULT_PEER_MAX_SPEED_MPS)
         )
-        self.margin_m = max(0.0, float(margin_m))
-        self._gaps: dict[str, deque] = {}
+        self._own = deque()
+        self._peers: dict[str, deque] = {}
         self._path = None
         self._points: tuple = ()
+        self._cumulative: tuple = ()
         self._progress = None
 
-    def stop_distance_m(self, peer_id) -> float:
-        if self.fixed_stop_distance_m is not None:
-            return self.fixed_stop_distance_m
+    def required_gap_m(self, peer_id) -> float:
+        """Centre distance that must remain: both half-lengths plus margin."""
+        if self.fixed_gap_m is not None:
+            return self.fixed_gap_m
         longest = max([self.half_length_m, *self.peer_half_lengths_m.values()])
         peer = self.peer_half_lengths_m.get(str(peer_id), longest)
         return self.half_length_m + peer + self.margin_m
 
     def observe(self, now, pose, peers, *, path=None, active=True):
-        """A ``PeerYield`` for the nearest peer to stop for, or None.
+        """A ``PeerYield`` for the peer predicted to come closest, or None.
 
-        ``pose`` is the robot's pose ({x, y[, yaw]}) in the frame of the
-        ``peers`` mapping (peer id -> (x, y, received_at)); ``path``, if
+        ``pose`` is the robot's odometry pose ({x, y[, yaw]}) in the frame of
+        the ``peers`` mapping (peer id -> (x, y, received_at)); ``path``, if
         given, is the executing route in that same frame. Peers received more
         than ``PEER_FRESH_S`` before ``now`` are ignored.
         """
         here = _xy(pose)
         if here is None:
             return None
-        fresh = {}
+        velocity = self._record_own(now, here)
+        self._record_peers(now, peers)
+        if not active:
+            self._path, self._points, self._progress = None, (), None
+            return None
+        speed = math.hypot(*velocity) if velocity is not None else 0.0
+        own_at = self._own_prediction(here, pose, path, speed)
+        stopping_s = self.latency_s + speed / self.brake_decel_mps2
+        worst = None
+        for robot, samples in self._peers.items():
+            x, y, seen = samples[-1]
+            age = max(0.0, now - seen)
+            required = self.required_gap_m(robot)
+            peer_velocity = _velocity(samples)
+            if peer_velocity is None:
+                peer_velocity = (0.0, 0.0)
+                required += age * self.peer_max_speed_mps
+            vx, vy = peer_velocity
+            peer_now = (x + vx * age, y + vy * age)
+            current = math.dist(here, peer_now)
+            horizon = age + stopping_s
+            predicted = current
+            steps = max(1, math.ceil(horizon / PREDICTION_STEP_S))
+            for step in range(1, steps + 1):
+                t = horizon * step / steps
+                own = own_at(t)
+                predicted = min(
+                    predicted,
+                    math.dist(own, (peer_now[0] + vx * t, peer_now[1] + vy * t)),
+                )
+            if predicted >= required:
+                continue
+            verdict = PeerYield(
+                robot, predicted, required, current, horizon, age, speed
+            )
+            if worst is None or (
+                verdict.predicted_gap_m - verdict.required_gap_m
+                < worst.predicted_gap_m - worst.required_gap_m
+            ):
+                worst = verdict
+        return worst
+
+    def _record_own(self, now, here):
+        samples = self._own
+        if not samples or samples[-1][0] < now:
+            samples.append((now, *here))
+        while len(samples) > 1 and now - samples[0][0] > HISTORY_S:
+            samples.popleft()
+        return _velocity([(x, y, at) for at, x, y in samples])
+
+    def _record_peers(self, now, peers):
+        fresh = set()
         for robot, value in dict(peers or {}).items():
             there = _xy(value)
             try:
@@ -170,86 +240,87 @@ class PeerSeparationMonitor:
                 continue
             if there is None or not math.isfinite(seen) or now - seen > PEER_FRESH_S:
                 continue
-            fresh[str(robot)] = there
-        closing = self._record_gaps(now, here, fresh)
-        if not active:
-            self._path, self._points, self._progress = None, (), None
-            return None
-        heading = self._direction_of_travel(here, pose, path)
-        best = None
-        for robot, there in fresh.items():
-            distance = math.dist(here, there)
-            stop = self.stop_distance_m(robot)
-            if distance > stop:
-                continue
-            ahead = False
-            if heading is not None and distance > 1e-6:
-                bearing = math.atan2(there[1] - here[1], there[0] - here[0])
-                offset = abs((bearing - heading + math.pi) % (2.0 * math.pi) - math.pi)
-                ahead = offset <= math.radians(AHEAD_HALF_ANGLE_DEG)
-            if not (ahead or closing.get(robot, False)):
-                continue
-            if best is None or distance < best.distance_m:
-                best = PeerYield(
-                    robot, distance, stop, closing.get(robot, False), ahead
-                )
-        return best
-
-    def _record_gaps(self, now, here, fresh):
-        closing = {}
-        for robot in list(self._gaps):
-            if robot not in fresh:
-                del self._gaps[robot]
-        for robot, there in fresh.items():
-            distance = math.dist(here, there)
-            samples = self._gaps.setdefault(robot, deque())
-            while samples and now - samples[0][0] > CLOSING_WINDOW_S:
+            robot = str(robot)
+            fresh.add(robot)
+            samples = self._peers.setdefault(robot, deque())
+            if not samples or seen > samples[-1][2]:
+                samples.append((*there, seen))
+            while len(samples) > 1 and seen - samples[0][2] > HISTORY_S:
                 samples.popleft()
-            reference = next(
-                (gap for at, gap in samples if now - at >= CLOSING_MIN_AGE_S), None
-            )
-            closing[robot] = (
-                reference is not None and reference - distance >= CLOSING_MIN_M
-            )
-            samples.append((now, distance))
-        return closing
+        for robot in list(self._peers):
+            if robot not in fresh:
+                del self._peers[robot]
 
-    def _direction_of_travel(self, here, pose, path):
-        """Towards the point LOOKAHEAD_M further along the path; else heading."""
+    def _own_prediction(self, here, pose, path, speed):
+        """Where the robot is ``t`` s from now at ``speed``, as a function.
+
+        Along the rest of the path when it is usable, keeping the robot's
+        offset from it; otherwise straight along the heading; otherwise still.
+        """
         if path is not None and path is not self._path:
             self._path, self._points, self._progress = path, route_points(path), None
+            cumulative = [0.0]
+            for a, b in zip(self._points, self._points[1:]):
+                cumulative.append(cumulative[-1] + math.dist(a, b))
+            self._cumulative = tuple(cumulative)
         if path is not None and len(self._points) >= 2:
             self._progress = advance_route_progress(self._points, here, self._progress)
-            direction = self._path_direction(here)
-            if direction is not None:
-                return direction
+        if path is not None and self._progress is not None:
+            start = self._progress.distance_m
+            origin = self._point_at(start)
+            offset = (here[0] - origin[0], here[1] - origin[1])
+
+            def along_path(t):
+                point = self._point_at(start + speed * t)
+                return (point[0] + offset[0], point[1] + offset[1])
+
+            return along_path
         try:
             yaw = float(pose["yaw"])
         except (KeyError, TypeError, ValueError):
-            return None
-        return yaw if math.isfinite(yaw) else None
+            yaw = math.nan
+        if not math.isfinite(yaw):
+            return lambda t: here
+        c, s = math.cos(yaw), math.sin(yaw)
+        return lambda t: (here[0] + c * speed * t, here[1] + s * speed * t)
 
-    def _path_direction(self, here):
-        progress = self._progress
-        if progress is None:
-            return None
-        points = self._points
-        target = progress.distance_m + LOOKAHEAD_M
-        travelled = 0.0
-        for index, (a, b) in enumerate(zip(points, points[1:])):
-            length = math.dist(a, b)
-            if index >= progress.index and travelled + length >= target:
-                fraction = (target - travelled) / length if length > 0 else 1.0
-                point = (
+    def _point_at(self, distance):
+        """The path point ``distance`` metres along it, clamped to its ends."""
+        points, cumulative = self._points, self._cumulative
+        if distance <= 0.0:
+            return points[0]
+        for index in range(len(points) - 1):
+            if cumulative[index + 1] >= distance:
+                a, b = points[index], points[index + 1]
+                length = cumulative[index + 1] - cumulative[index]
+                fraction = (distance - cumulative[index]) / length if length else 1.0
+                return (
                     a[0] + fraction * (b[0] - a[0]),
                     a[1] + fraction * (b[1] - a[1]),
                 )
-                break
-            travelled += length
-        else:
-            point = points[-1]
-        if math.dist(here, point) > 0.05:
-            return math.atan2(point[1] - here[1], point[0] - here[0])
-        index = min(progress.index, len(points) - 2)
-        a, b = points[index], points[index + 1]
-        return math.atan2(b[1] - a[1], b[0] - a[0])
+        return points[-1]
+
+
+def _velocity(samples):
+    """(vx, vy) from the newest sample and the newest one VELOCITY_MIN_DT_S
+    older, as (x, y, at) tuples; None without two such samples."""
+    if len(samples) < 2:
+        return None
+    x1, y1, t1 = samples[-1]
+    for x0, y0, t0 in reversed(list(samples)[:-1]):
+        if t1 - t0 >= VELOCITY_MIN_DT_S:
+            return ((x1 - x0) / (t1 - t0), (y1 - y0) / (t1 - t0))
+    return None
+
+
+def _finite(value, default):
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return parsed if math.isfinite(parsed) else default
+
+
+def _positive(value, default):
+    parsed = _finite(value, math.nan) if value is not None else math.nan
+    return parsed if math.isfinite(parsed) and parsed > 0 else default

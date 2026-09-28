@@ -246,14 +246,26 @@ robot id, at most 3 s old) that peer coordination already receives. These
 exist only with a surveyed deployment frame
 (`SWARMDECK_COORDINATION_FRAME=deployment`).
 
-- **Stop.** A peer within the stop distance (the two robots' half chassis
-  lengths, from the platform table, plus 0.5 m; `peer_stop_distance_m` in the
-  bridge's exploration config replaces it) that is closing the gap, or that
-  stands ahead within ±60° of the direction of travel along the path (1 m
-  ahead on the route; the heading for a route in another frame), cancels the
-  goal with a zero Twist. Its failure reason is
-  `yielding to peer <id> (<distance> m, ahead|closing; stop distance <d> m)`.
-  A peer behind that is receding does not stop the route.
+- **Predicted contact.** Each tick predicts, over a horizon H = the peer
+  pose's age + 0.1 s watchdog latency + this robot's stopping time (speed /
+  `peer_brake_decel_mps2`, default 0.5 m/s², conservative until measured),
+  this robot moving along the rest of its route at its current odometry
+  speed (along its heading for a route in another frame) and the peer moving
+  at the velocity of its last poses, after first extrapolating its stale pose
+  to now. A peer with a single pose so far counts as standing, with its pose
+  age × 0.6 m/s (Nav2's `max_vel_x`) added to the required gap.
+- **Stop.** When the predicted minimum centre distance over H, or the
+  age-corrected current distance, is below the required gap (the two robots'
+  half chassis lengths, from the platform table, plus `peer_gap_margin_m`,
+  default 0.1 m; `peer_stop_distance_m` in the bridge's exploration config
+  replaces the gap), the goal is cancelled with a zero Twist. Its failure
+  reason, which the bridge also logs, is `yielding to peer <id> (predicted
+  gap <g> m < <required> m within horizon <H> s; now <d> m, pose age <a> s,
+  speed <v> m/s)`. There is no direction cone or "closing" test of its own:
+  a crossing, head-on or catching-up peer stops the route through the
+  prediction, while a route passing a parked peer at the required gap (Scout
+  1.0 m abeam of a parked Spot), leaving a staged neighbour, or pulling away
+  from a receding peer is not stopped.
 - **Never reverse.** A yield arms no wedge escape and no tilt retreat, is not
   relabelled a tilted recovery, and records no terrain zone. A yield at the
   terminal tilt still stops as that terminal tilt failure.
@@ -262,24 +274,27 @@ exist only with a surveyed deployment frame
   planning configs) and then request a fresh plan; MGG's per-request peer pin
   then routes around the peer or answers blocked. The yield counts as a
   failed movement attempt against the shared budget, so repeated yields end
-  in **EXPLORE BLOCKED** or a failed goal. A
-  lost-monitoring latch on the goal makes an exploration yield terminal, as
-  for controller-class failures.
+  in **EXPLORE BLOCKED** or a failed goal. A lost-monitoring latch on the
+  goal makes an exploration yield terminal, as for controller-class
+  failures.
 - **Deadlock.** When two robots yield to each other, the one with the lower
   robot id (numeric order: robot_9 before robot_10) holds twice as long, so
   the other replans first. The rule needs no messages; a robot yielding to a
   peer that is not yielding back simply holds longer.
 - **Margin.** Peer poses are published about every 0.5 s from the 0.2 s
-  exploration tick, so a received pose can be 0.6 s old. The head-on
-  regression (0.6 m/s each way, several publication phases) stops both
-  robots about 1.0 m apart or more, centre to centre, against a Scout/Spot
-  half-length sum of 0.86 m, assuming the robot stops when its goal is
-  cancelled.
-  Braking distance and slower delivery consume the 0.5 m margin.
+  exploration tick, so a received pose can be 0.6 s old. In the head-on
+  regression (0.6 m/s each way, poses up to 0.6 s old, braking at 0.5 m/s²
+  after the cancellation, 240 phase/gap combinations) both robots stop
+  2.07-2.43 m apart, centre to centre, against a Scout/Spot half-length sum
+  of 0.86 m. Pose age is measured from receipt; transport delay before
+  receipt is not seen. The real braking after a cancelled goal is not
+  measured yet: each yield's log line gives the predicted gap, horizon and
+  pose age for comparison.
 - **Scope.** Simulation ground robots only; the ROS 1 and ROS 2 hardware
-  bridges have no monitor yet. A peer beside the route that is closing (for
-  example while the robot passes a parked peer within the stop distance)
-  also stops the route.
+  bridges have no monitor yet. The gap is between centres with each robot
+  counted by its half-length, so it is conservative across the width. A
+  peer that does not yield itself (one without a monitor) can still drive
+  into a stopped robot; the monitor never reverses away.
 
 ## ARGoS simulation
 

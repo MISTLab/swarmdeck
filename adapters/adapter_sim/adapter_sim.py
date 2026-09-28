@@ -65,7 +65,12 @@ from adapters.navigation_result import (
     is_recoverable_controller_failure,
     navigation_failure_reason,
 )
-from adapters.peer_separation import PeerSeparationMonitor, is_peer_yield
+from adapters.peer_separation import (
+    DEFAULT_BRAKE_DECEL_MPS2,
+    DEFAULT_GAP_MARGIN_M,
+    PeerSeparationMonitor,
+    is_peer_yield,
+)
 from adapters.route_progress import route_progress_tick
 from adapters.tilt_guard import AttitudeSample, bridge_tilt_guard, roll_pitch_of
 from adapters.tilt_retreat import (
@@ -387,15 +392,9 @@ class RobotBridge(
         # callback that records crumbs can race the watchdog to build it.
         self._tilt_retreat = TiltRetreat() if is_ground_platform(spec) else None
         bridge_tilt_guard(self)
-        # Stops a route for a peer robot too close; see peer_separation_watchdog.
-        self._peer_separation = (
-            PeerSeparationMonitor(
-                spec.length / 2.0,
-                fleet_half_lengths_m,
-                stop_distance_m=(exploration_config or {}).get("peer_stop_distance_m"),
-            )
-            if is_ground_platform(spec)
-            else None
+        # Stops a route predicted to meet a peer; see peer_separation_watchdog.
+        self._peer_separation = peer_separation_monitor(
+            spec, fleet_half_lengths_m, exploration_config
         )
         # Nav2 bringup recovery — see NAV_READY_GRACE_S.
         self._nav_down_since = 0.0
@@ -1447,14 +1446,16 @@ class RobotBridge(
         self.tilt_retreat_watchdog()
 
     def peer_separation_watchdog(self) -> None:
-        """Stop a FollowPath route for a peer robot, at the 20 Hz watchdog rate.
+        """Stop a FollowPath route predicted to meet a peer, at 20 Hz.
 
         See adapters/peer_separation.py. Peer poses are the ones peer
         coordination receives, in the ``map_pose`` frame, which is this
-        bridge's odometry frame; a route in another frame is judged by the
+        bridge's odometry frame; the robot's speed comes from the same
+        odometry poses. A route in another frame is predicted along the
         robot's heading. The stop is a zero Twist and the goal's failure
-        ``yielding to peer <id> ...``, which the planners hold on and then
-        replan. Never waits for the goal lock: this is the ROS thread.
+        ``yielding to peer <id> (predicted gap ...)``, logged with the
+        horizon and pose age; the planners hold on it and then replan.
+        Never waits for the goal lock: this is the ROS thread.
         """
         monitor = getattr(self, "_peer_separation", None)
         if monitor is None:
@@ -1818,6 +1819,24 @@ def fleet_half_lengths(prefix: str, platforms: list[str]) -> dict[str, float]:
         f"{prefix}{i}": robot_spec(platform).length / 2.0
         for i, platform in enumerate(platforms)
     }
+
+
+def peer_separation_monitor(spec, fleet_half_lengths_m, exploration_config):
+    """The platform's peer separation monitor, or None for an aerial one.
+
+    ``exploration_config`` may set ``peer_stop_distance_m`` (the required
+    centre gap), ``peer_gap_margin_m`` and ``peer_brake_decel_mps2``.
+    """
+    if not is_ground_platform(spec):
+        return None
+    config = exploration_config or {}
+    return PeerSeparationMonitor(
+        spec.length / 2.0,
+        fleet_half_lengths_m,
+        stop_distance_m=config.get("peer_stop_distance_m"),
+        margin_m=config.get("peer_gap_margin_m", DEFAULT_GAP_MARGIN_M),
+        brake_decel_mps2=config.get("peer_brake_decel_mps2", DEFAULT_BRAKE_DECEL_MPS2),
+    )
 
 
 def build_bridges(

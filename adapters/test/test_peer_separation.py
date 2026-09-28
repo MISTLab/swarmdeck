@@ -24,7 +24,8 @@ from adapters.exploration import (
 )
 from adapters.navigation_result import is_recoverable_controller_failure
 from adapters.peer_separation import (
-    DEFAULT_STOP_MARGIN_M,
+    DEFAULT_BRAKE_DECEL_MPS2,
+    DEFAULT_GAP_MARGIN_M,
     PeerSeparationMonitor,
     is_peer_yield,
     peer_yield_hold_s,
@@ -33,7 +34,10 @@ from adapters.peer_separation import (
 
 SCOUT_HALF_M = 0.612 / 2.0
 SPOT_HALF_M = 1.100 / 2.0
+BUNKER_HALF_M = 1.023 / 2.0
 HALVES = {"robot_2": SCOUT_HALF_M, "robot_3": SPOT_HALF_M}
+CONTACT_M = SCOUT_HALF_M + SPOT_HALF_M  # 0.856, run 12's standstill gap
+REQUIRED_M = CONTACT_M + 0.1
 
 
 def _path(start, end, frame="r0/odom", step=0.25):
@@ -53,144 +57,210 @@ def _path(start, end, frame="r0/odom", step=0.25):
     return PlannerPath(frame, 1, poses)
 
 
-def _scout():
-    return PeerSeparationMonitor(SCOUT_HALF_M, HALVES)
+def _scout(**kwargs):
+    return PeerSeparationMonitor(SCOUT_HALF_M, HALVES, **kwargs)
+
+
+def _run(monitor, own, velocity, peers, *, path=None, seconds=8.0, period=0.6):
+    """Drive the monitor at 20 Hz: the robot from ``own`` at ``velocity``, each
+    peer ``id -> t -> (x, y)`` published every ``period`` seconds.
+
+    Returns (first verdict or None, time of it, robot position then).
+    """
+    published = {}
+    dt = 0.05
+    here = None
+    for step in range(int(round(seconds / dt)) + 1):
+        t = step * dt
+        for robot, where in peers.items():
+            if robot not in published or t - published[robot][2] >= period - 1e-9:
+                published[robot] = (*where(t), t)
+        here = {
+            "x": own[0] + velocity[0] * t,
+            "y": own[1] + velocity[1] * t,
+            "yaw": math.atan2(velocity[1], velocity[0]),
+        }
+        verdict = monitor.observe(t, here, dict(published), path=path)
+        if verdict is not None:
+            return verdict, t, here
+    return None, t, here
+
+
+def _parked(x, y):
+    return lambda t: (x, y)
 
 
 # ------------------------------------------------------------ pure monitor
 
 
-def test_default_stop_distance_is_both_half_lengths_plus_half_a_metre():
+def test_required_gap_is_both_half_lengths_plus_the_margin_or_the_override():
     monitor = _scout()
-    assert DEFAULT_STOP_MARGIN_M == 0.5
-    assert monitor.stop_distance_m("robot_3") == pytest.approx(0.306 + 0.55 + 0.5)
+    assert DEFAULT_GAP_MARGIN_M == 0.1
+    assert DEFAULT_BRAKE_DECEL_MPS2 == 0.5
+    assert monitor.required_gap_m("robot_3") == pytest.approx(REQUIRED_M)
     # An unknown peer is assumed to be the longest platform known.
-    assert monitor.stop_distance_m("robot_9") == pytest.approx(0.306 + 0.55 + 0.5)
-    fixed = PeerSeparationMonitor(SCOUT_HALF_M, HALVES, stop_distance_m=2.0)
-    assert fixed.stop_distance_m("robot_3") == 2.0
+    assert monitor.required_gap_m("robot_9") == pytest.approx(REQUIRED_M)
+    fixed = _scout(stop_distance_m=2.0)
+    assert fixed.required_gap_m("robot_3") == 2.0
 
 
-def test_peer_ahead_on_the_path_within_the_stop_distance_triggers():
-    monitor = _scout()
-    path = _path((0.0, 0.0), (5.0, 0.0))
-    verdict = monitor.observe(
-        10.0, {"x": 0.0, "y": 0.0}, {"robot_3": (1.2, 0.3, 9.9)}, path=path
+def test_a_parked_peer_on_the_path_stops_the_robot_its_stopping_distance_early():
+    """0.6 m/s at 0.5 m/s^2: 0.36 m of braking plus 0.06 m of latency."""
+    path = _path((0.0, 0.0), (10.0, 0.0))
+    verdict, _t, here = _run(
+        _scout(), (0.0, 0.0), (0.6, 0.0), {"robot_3": _parked(6.0, 0.0)}, path=path
     )
     assert verdict is not None and verdict.peer_id == "robot_3"
-    assert verdict.ahead
-    assert verdict.distance_m == pytest.approx(math.hypot(1.2, 0.3))
+    assert verdict.speed_mps == pytest.approx(0.6)
+    assert verdict.horizon_s == pytest.approx(verdict.pose_age_s + 0.1 + 1.2)
+    assert verdict.required_gap_m == pytest.approx(REQUIRED_M)
+    assert verdict.predicted_gap_m < REQUIRED_M
+    stopped_at = verdict.current_gap_m - 0.6 * 0.1 - 0.6**2 / (2 * 0.5)
+    assert stopped_at >= REQUIRED_M - 0.05
+    assert verdict.current_gap_m == pytest.approx(6.0 - here["x"])
+
+
+@pytest.mark.parametrize("lateral", [1.0, 1.2])
+def test_a_parked_peer_abeam_of_the_route_does_not_stop_it(lateral):
+    """Review I-1: the route keeps 1.0-1.2 m from Spot's centre, more than the
+    0.956 m required; MGG's peer pin can keep such a route, so stopping on it
+    would only spend the movement budget."""
+    path = _path((-4.0, 0.0), (4.0, 0.0))
+    verdict, _t, here = _run(
+        _scout(),
+        (-4.0, 0.0),
+        (0.6, 0.0),
+        {"robot_3": _parked(0.0, lateral)},
+        path=path,
+        seconds=13.0,
+    )
+    assert verdict is None
+    assert here["x"] > 3.5
+
+
+def test_a_peer_of_unknown_velocity_widens_the_gap_by_its_age_at_top_speed():
+    monitor = _scout()
+    here = {"x": 0.0, "y": 0.0}
+    # One pose, 0.5 s old, 1.2 m away: it may have come 0.3 m closer.
+    verdict = monitor.observe(10.0, here, {"robot_3": (0.0, 1.2, 9.5)})
+    assert verdict is not None
+    assert verdict.required_gap_m == pytest.approx(REQUIRED_M + 0.3)
+    # Once a second pose shows it standing, the plain gap applies.
+    assert monitor.observe(10.1, here, {"robot_3": (0.0, 1.2, 10.1)}) is None
+
+
+def test_a_stale_pose_is_extrapolated_to_now():
+    """The last pose says 1.14 m, but at 0.6 m/s, 0.5 s later it is 0.84 m."""
+    monitor = _scout()
+    here = {"x": 0.0, "y": 0.0}
+    assert monitor.observe(9.0, here, {"robot_3": (1.5, 0.0, 8.9)}) is None
+    verdict = monitor.observe(10.0, here, {"robot_3": (1.14, 0.0, 9.5)})
+    assert verdict is not None
+    assert verdict.current_gap_m == pytest.approx(0.84)
+    assert verdict.pose_age_s == pytest.approx(0.5)
+
+
+def test_a_peer_crossing_the_path_stops_the_robot():
+    path = _path((-6.0, 0.0), (8.0, 0.0))
+    # Both reach (1, 0) after 11.67 s at 0.6 m/s.
+    verdict, t, here = _run(
+        _scout(),
+        (-6.0, 0.0),
+        (0.6, 0.0),
+        {"robot_3": lambda t: (1.0, -7.0 + 0.6 * t)},
+        path=path,
+        seconds=14.0,
+    )
+    assert verdict is not None and verdict.peer_id == "robot_3"
+    assert verdict.current_gap_m > REQUIRED_M
+
+
+def test_a_receding_peer_behind_does_not_stop_the_robot():
+    path = _path((0.0, 0.0), (10.0, 0.0))
+    verdict, _t, _here = _run(
+        _scout(),
+        (0.0, 0.0),
+        (0.6, 0.0),
+        {"robot_3": lambda t: (-1.2 - 0.6 * t, 0.0)},
+        path=path,
+        seconds=5.0,
+    )
+    assert verdict is None
+
+
+def test_a_peer_catching_up_from_behind_stops_the_robot():
+    path = _path((0.0, 0.0), (20.0, 0.0))
+    verdict, _t, _here = _run(
+        _scout(),
+        (0.0, 0.0),
+        (0.3, 0.0),
+        {"robot_3": lambda t: (-3.0 + 0.9 * t, 0.0)},
+        path=path,
+        seconds=10.0,
+    )
+    assert verdict is not None and verdict.peer_id == "robot_3"
+
+
+def test_prediction_follows_the_path_not_the_heading():
+    """A reversing robot travels along its path, whatever way it faces."""
+    reverse = _path((0.0, 0.0), (-8.0, 0.0))
+    for peer_x, stops in ((-3.0, True), (3.0, False)):
+        monitor = _scout()
+        verdict = None
+        for step in range(60):
+            t = 0.05 * step
+            here = {"x": -0.6 * t, "y": 0.0, "yaw": 0.0}  # facing +x
+            verdict = (
+                monitor.observe(
+                    t,
+                    here,
+                    {"robot_3": (peer_x, 0.0, 0.6 * (step // 12))},
+                    path=reverse,
+                )
+                or verdict
+            )
+        assert (verdict is not None) is stops
+
+
+def test_heading_is_the_prediction_without_a_usable_path():
+    monitor = _scout()
+    verdict = None
+    for step in range(30):
+        t = 0.05 * step
+        here = {"x": 0.0, "y": 0.6 * t, "yaw": math.pi / 2}
+        verdict = verdict or monitor.observe(
+            t, here, {"robot_3": (0.0, 2.2, 0.6 * (step // 12))}
+        )
+    assert verdict is not None
+
+
+def test_no_verdict_without_an_active_route_and_stale_poses_are_ignored():
+    monitor = _scout()
+    here = {"x": 0.0, "y": 0.0}
+    assert (
+        monitor.observe(10.0, here, {"robot_3": (0.5, 0.0, 10.0)}, active=False) is None
+    )
+    assert monitor.observe(10.0, here, {"robot_3": (0.5, 0.0, 6.9)}) is None
+    assert monitor.observe(10.0, here, {"robot_3": (0.5, 0.0, 7.1)}) is not None
+
+
+def test_the_peer_predicted_closest_to_contact_is_reported():
+    monitor = _scout()
+    here = {"x": 0.0, "y": 0.0}
+    peers = {"robot_1": (0.9, 0.0, 10.0), "robot_3": (0.6, 0.0, 10.0)}
+    verdict = monitor.observe(10.0, here, peers)
+    assert verdict.peer_id == "robot_3"
     reason = verdict.reason()
-    assert reason.startswith("yielding to peer robot_3")
+    assert reason.startswith("yielding to peer robot_3 (predicted gap 0.60 m")
+    assert "horizon 0.10 s" in reason and "pose age 0.00 s" in reason
     assert is_peer_yield(reason) and yielded_peer(reason) == "robot_3"
 
 
-def test_no_verdict_without_an_active_route_or_outside_the_stop_distance():
-    monitor = _scout()
-    path = _path((0.0, 0.0), (5.0, 0.0))
-    here = {"x": 0.0, "y": 0.0}
-    assert (
-        monitor.observe(1.0, here, {"robot_3": (1.2, 0.0, 1.0)}, active=False) is None
-    )
-    assert monitor.observe(1.0, here, {"robot_3": (1.4, 0.0, 1.0)}, path=path) is None
-
-
-def test_direction_of_travel_follows_the_path_not_the_heading():
-    """A reversing robot travels along its path, whatever way it faces."""
-    monitor = _scout()
-    reverse = _path((0.0, 0.0), (-5.0, 0.0))
-    facing_away = {"x": 0.0, "y": 0.0, "yaw": 0.0}
-    verdict = monitor.observe(
-        1.0, facing_away, {"robot_3": (-1.2, 0.0, 1.0)}, path=reverse
-    )
-    assert verdict is not None and verdict.ahead
-    assert (
-        _scout().observe(1.0, facing_away, {"robot_3": (1.2, 0.0, 1.0)}, path=reverse)
-        is None
-    )
-
-
-def test_heading_is_the_direction_of_travel_without_a_usable_path():
-    monitor = _scout()
-    verdict = monitor.observe(
-        1.0, {"x": 0.0, "y": 0.0, "yaw": math.pi / 2}, {"robot_3": (0.0, 1.2, 1.0)}
-    )
-    assert verdict is not None and verdict.ahead
-
-
-def test_peer_outside_the_sixty_degree_cone_triggers_only_while_closing():
-    path = _path((0.0, 0.0), (5.0, 0.0))
-    beside = (0.3, 1.2)  # ~76 degrees off the direction of travel
-    monitor = _scout()
-    for step in range(10):
-        verdict = monitor.observe(
-            0.1 * step,
-            {"x": 0.0, "y": 0.0},
-            {"robot_3": (*beside, 0.1 * step)},
-            path=path,
-        )
-        assert verdict is None, "a stationary peer abeam is not closing"
-    # The same peer now drives towards the robot.
-    verdict = None
-    for step in range(10, 20):
-        y = beside[1] - 0.03 * (step - 9)
-        verdict = monitor.observe(
-            0.1 * step,
-            {"x": 0.0, "y": 0.0},
-            {"robot_3": (0.3, y, 0.1 * step)},
-            path=path,
-        )
-        if verdict is not None:
-            break
-    assert verdict is not None and verdict.closing and not verdict.ahead
-
-
-def test_a_receding_peer_behind_does_not_trigger():
-    monitor = _scout()
-    path = _path((0.0, 0.0), (10.0, 0.0))
-    for step in range(40):
-        t = 0.05 * step
-        x = 0.6 * t
-        peer_x = x - 1.0 - 0.6 * t  # behind, driving the other way
-        verdict = monitor.observe(
-            t, {"x": x, "y": 0.0}, {"robot_3": (peer_x, 0.0, t)}, path=path
-        )
-        assert verdict is None
-
-
-def test_a_closing_peer_behind_triggers():
-    """A peer catching up from behind is closing the gap."""
-    monitor = _scout()
-    path = _path((0.0, 0.0), (10.0, 0.0))
-    verdict = None
-    for step in range(40):
-        t = 0.05 * step
-        verdict = monitor.observe(
-            t, {"x": 0.0, "y": 0.0}, {"robot_3": (-2.0 + 0.6 * t, 0.0, t)}, path=path
-        )
-        if verdict is not None:
-            break
-    assert verdict is not None and verdict.closing and not verdict.ahead
-
-
-def test_stale_peer_poses_are_ignored():
-    monitor = _scout()
-    path = _path((0.0, 0.0), (5.0, 0.0))
-    stale = {"robot_3": (1.0, 0.0, 6.9)}
-    assert monitor.observe(10.0, {"x": 0.0, "y": 0.0}, stale, path=path) is None
-    fresh = {"robot_3": (1.0, 0.0, 7.1)}
-    assert monitor.observe(10.0, {"x": 0.0, "y": 0.0}, fresh, path=path) is not None
-
-
-def test_nearest_triggering_peer_is_reported():
-    monitor = _scout()
-    path = _path((0.0, 0.0), (5.0, 0.0))
-    peers = {"robot_1": (1.3, 0.0, 1.0), "robot_3": (1.0, 0.0, 1.0)}
-    verdict = monitor.observe(1.0, {"x": 0.0, "y": 0.0}, peers, path=path)
-    assert verdict.peer_id == "robot_3"
-
-
 def test_yield_reason_is_neither_a_stall_nor_a_controller_failure():
-    reason = "yielding to peer robot_3 (1.30 m ahead; stop distance 1.36 m)"
+    reason = (
+        "yielding to peer robot_3 (predicted gap 0.95 m < 0.96 m within horizon "
+        "1.60 s; now 2.31 m, pose age 0.30 s, speed 0.60 m/s)"
+    )
     assert is_peer_yield(reason)
     assert not is_physical_no_progress_failure(reason)
     assert not is_recoverable_controller_failure(reason)
@@ -267,7 +337,7 @@ class _PeerFeed:
         )
 
 
-def _bridge_for(sim_module, robot, platform_half, pose, path, feed):
+def _bridge_for(sim_module, robot, platform_half, pose, path, feed, submit=True):
     from test_route_progress import _sim_bridge, _submit
 
     bridge = _sim_bridge(sim_module, route_progress_timeout_s=0)
@@ -283,8 +353,18 @@ def _bridge_for(sim_module, robot, platform_half, pose, path, feed):
         controller_finished=lambda: None,
         active=False,
     )
+    if not submit:
+        return bridge, None, None
     generation, handle = _submit(bridge, path)
     return bridge, generation, handle
+
+
+class _Parked:
+    """A peer that only stands and publishes its pose."""
+
+    def __init__(self, robot, x, y):
+        self.id = robot
+        self.pose = {"x": x, "y": y, "yaw": 0.0}
 
 
 @pytest.fixture
@@ -294,12 +374,44 @@ def clock(sim_module, monkeypatch):
     return clock
 
 
+class _Driver:
+    """Simulated motion: 0.6 m/s along the route while the goal is active,
+    then deceleration at ``brake`` m/s^2 once it is cancelled."""
+
+    def __init__(self, bridge, heading, brake=DEFAULT_BRAKE_DECEL_MPS2, speed=0.6):
+        self.bridge, self.heading, self.brake = bridge, heading, brake
+        self.speed, self.cruise = 0.0, speed
+
+    def step(self, dt=0.05):
+        if self.bridge.nav_status == "active":
+            self.speed = self.cruise
+        else:
+            self.speed = max(0.0, self.speed - self.brake * dt)
+        self.bridge.pose["x"] += math.cos(self.heading) * self.speed * dt
+        self.bridge.pose["y"] += math.sin(self.heading) * self.speed * dt
+
+
+def _tick(clock, feed, bridges, drivers, dt=0.05):
+    clock[0] += dt
+    feed.tick()
+    for bridge in bridges:
+        bridge.note_link_activity()
+        bridge._watchdogs()
+    for driver in drivers:
+        driver.step(dt)
+
+
+HEAD_ON_MINIMA = {}
+
+
 @pytest.mark.parametrize("phase", [0.0, 0.1, 0.25, 0.4, 0.55])
 @pytest.mark.parametrize("gap", [6.0, 6.13, 6.27])
-def test_run12_head_on_approach_stops_both_robots_before_contact(
+def test_run12_head_on_with_stale_poses_and_braking_keeps_the_robots_apart(
     sim_module, clock, phase, gap
 ):
-    """Scout robot_2 and Spot robot_3 driving at each other at 0.6 m/s."""
+    """Scout robot_2 and Spot robot_3 at 0.6 m/s each. Each sees the other's
+    pose as published every 0.6 s, and brakes at 0.5 m/s^2 after its goal is
+    cancelled."""
     feed = _PeerFeed(clock)
     scout, scout_gen, scout_handle = _bridge_for(
         sim_module,
@@ -319,22 +431,14 @@ def test_run12_head_on_approach_stops_both_robots_before_contact(
     )
     feed.add(scout, clock[0])
     feed.add(spot, clock[0] + phase)
+    drivers = [_Driver(scout, 0.0), _Driver(spot, math.pi)]
     closest = math.inf
     for _ in range(400):  # 20 s at the 20 Hz watchdog rate
-        clock[0] += 0.05
-        feed.tick()
-        for bridge in (scout, spot):
-            bridge.note_link_activity()
-            bridge._watchdogs()
-        # The controller drives only while its goal is active; a cancelled
-        # goal and a zero Twist stop the robot.
-        if scout.nav_status == "active":
-            scout.pose["x"] += 0.6 * 0.05
-        if spot.nav_status == "active":
-            spot.pose["x"] -= 0.6 * 0.05
+        _tick(clock, feed, (scout, spot), drivers)
         closest = min(closest, spot.pose["x"] - scout.pose["x"])
-    assert closest > SCOUT_HALF_M + SPOT_HALF_M
-    assert closest < SCOUT_HALF_M + SPOT_HALF_M + DEFAULT_STOP_MARGIN_M
+    HEAD_ON_MINIMA[(phase, gap)] = closest
+    assert closest >= CONTACT_M
+    assert all(driver.speed == 0.0 for driver in drivers)
     for bridge, generation, handle, peer in (
         (scout, scout_gen, scout_handle, "robot_3"),
         (spot, spot_gen, spot_handle, "robot_2"),
@@ -355,6 +459,111 @@ def test_run12_head_on_approach_stops_both_robots_before_contact(
             getattr(getattr(c.args[0], "linear", None), "x", 0.0) < 0.0
             for c in bridge.pub_cmd.publish.call_args_list
         )
+        # The yield's log line carries what run 13 needs to judge braking.
+        warned = " ".join(
+            str(c.args[0]) for c in bridge.node.get_logger().warn.call_args_list
+        )
+        assert "yielding to peer" in warned and "predicted gap" in warned
+        assert "horizon" in warned and "pose age" in warned
+
+
+def _complete_when_arrived(bridge, generation, goal):
+    """The controller reports success once the robot reaches the route end."""
+    if bridge.nav_status != "active":
+        return
+    if math.dist((bridge.pose["x"], bridge.pose["y"]), goal) < 0.05:
+        bridge._finish_goal("succeeded", generation)
+
+
+@pytest.mark.parametrize("lateral", [1.0, 1.2])
+def test_scout_passes_a_parked_spot_abeam_and_completes_its_route(
+    sim_module, clock, lateral
+):
+    """Review I-1's corridor: Scout east along y=0, Spot parked beside it."""
+    feed = _PeerFeed(clock)
+    goal = (4.0, 0.0)
+    scout, generation, handle = _bridge_for(
+        sim_module,
+        "robot_2",
+        SCOUT_HALF_M,
+        {"x": -4.0, "y": 0.0, "yaw": 0.0},
+        _path((-4.0, 0.0), goal, frame="robot_2/odom"),
+        feed,
+    )
+    feed.add(_Parked("robot_3", 0.0, lateral), clock[0])
+    driver = _Driver(scout, 0.0)
+    for _ in range(400):
+        _tick(clock, feed, (scout,), (driver,))
+        _complete_when_arrived(scout, generation, goal)
+    assert scout.nav_status == "succeeded", scout._nav_failure_reason
+    handle.cancel_goal_async.assert_not_called()
+    assert not is_peer_yield(scout._nav_failure_reason)
+
+
+@pytest.mark.parametrize("spacing", [2.0, 2.4, 2.8])
+def test_a_staged_robot_departs_past_its_staged_neighbours(sim_module, clock, spacing):
+    """Staging: a Bunker leaves east between two peers staged diagonally
+    ahead of it, ``spacing`` metres away, which stay put."""
+    feed = _PeerFeed(clock)
+    goal = (8.0, 0.0)
+    bunker, _, _ = _bridge_for(
+        sim_module,
+        "robot_0",
+        BUNKER_HALF_M,
+        {"x": 0.0, "y": 0.0, "yaw": 0.0},
+        None,
+        feed,
+        submit=False,
+    )
+    side = spacing / math.sqrt(2.0)
+    feed.add(_Parked("robot_3", side, side), clock[0])
+    feed.add(_Parked("robot_1", side, -side), clock[0] + 0.3)
+    feed.add(bunker, clock[0] + 0.1)
+    driver = _Driver(bunker, 0.0)
+    for _ in range(40):  # standing at staging for 2 s before departure
+        _tick(clock, feed, (bunker,), (driver,))
+    from test_route_progress import _submit
+
+    generation, handle = _submit(bunker, _path((0.0, 0.0), goal, frame="robot_0/odom"))
+    for _ in range(400):
+        _tick(clock, feed, (bunker,), (driver,))
+        _complete_when_arrived(bunker, generation, goal)
+    assert bunker.nav_status == "succeeded", bunker._nav_failure_reason
+    handle.cancel_goal_async.assert_not_called()
+
+
+def test_a_peer_crossing_the_route_still_stops_the_robot(sim_module, clock):
+    """Spot crosses Scout's route without yielding; Scout stops and brakes."""
+    feed = _PeerFeed(clock)
+    scout, generation, handle = _bridge_for(
+        sim_module,
+        "robot_2",
+        SCOUT_HALF_M,
+        {"x": -6.0, "y": 0.0, "yaw": 0.0},
+        _path((-6.0, 0.0), (8.0, 0.0), frame="robot_2/odom"),
+        feed,
+    )
+    crossing = _Parked("robot_3", 1.0, -7.0)
+    feed.add(scout, clock[0])
+    feed.add(crossing, clock[0] + 0.3)
+    drivers = [
+        _Driver(scout, 0.0),
+        _Driver(NS(nav_status="active", pose=crossing.pose), math.pi / 2),
+    ]
+    closest = math.inf
+    for _ in range(600):
+        _tick(clock, feed, (scout,), drivers)
+        closest = min(
+            closest,
+            math.dist(
+                (scout.pose["x"], scout.pose["y"]),
+                (crossing.pose["x"], crossing.pose["y"]),
+            ),
+        )
+    assert scout.nav_status == "failed"
+    assert yielded_peer(scout._nav_failure_reason) == "robot_3"
+    handle.cancel_goal_async.assert_called_once()
+    assert closest >= CONTACT_M
 
 
 def test_sim_watchdog_ignores_peers_without_an_active_route(sim_module, clock):
@@ -397,7 +606,7 @@ def test_late_cancelled_result_does_not_relabel_the_yield(sim_module, clock):
         _path((0.0, 0.0), (5.0, 0.0), frame="robot_2/odom"),
         feed,
     )
-    feed.published["robot_3"] = (1.0, 0.0, clock[0])
+    feed.published["robot_3"] = (0.5, 0.0, clock[0])
     bridge.note_link_activity()
     bridge._watchdogs()
     reason = bridge._nav_failure_reason
@@ -491,3 +700,30 @@ def test_build_bridges_hands_every_bridge_the_fleet_half_lengths(sim_module):
         "robot_0": pytest.approx(0.306),
         "robot_1": pytest.approx(0.55),
     }
+
+
+def test_each_ground_platform_gets_a_monitor_configured_from_exploration(
+    sim_module,
+):
+    fleet = sim_module.fleet_half_lengths("robot_", ["scout_mini", "spot"])
+    scout = sim_module.robot_spec("scout_mini")
+    default = sim_module.peer_separation_monitor(scout, fleet, {})
+    assert default.required_gap_m("robot_1") == pytest.approx(0.306 + 0.55 + 0.1)
+    assert default.brake_decel_mps2 == 0.5
+    tuned = sim_module.peer_separation_monitor(
+        scout,
+        fleet,
+        {
+            "peer_gap_margin_m": 0.3,
+            "peer_brake_decel_mps2": 1.2,
+            "peer_stop_distance_m": None,
+        },
+    )
+    assert tuned.required_gap_m("robot_1") == pytest.approx(0.306 + 0.55 + 0.3)
+    assert tuned.brake_decel_mps2 == 1.2
+    fixed = sim_module.peer_separation_monitor(
+        scout, fleet, {"peer_stop_distance_m": 1.5}
+    )
+    assert fixed.required_gap_m("robot_1") == 1.5
+    aerial = NS(length=0.5, flight=object())
+    assert sim_module.peer_separation_monitor(aerial, fleet, {}) is None
