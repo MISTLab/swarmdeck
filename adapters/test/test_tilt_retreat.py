@@ -1529,8 +1529,8 @@ def test_operator_supersession_is_logged_without_an_alert(sim_module, clock):
 # -------------------------------------- other robots' zones (C1, bridge level)
 
 
-def _zone_from(zones, robot, centre):
-    """Another robot's trip zone, as it arrives on the fleet topic."""
+def _zone_from(zones, robot, *centres):
+    """Another robot's trip zones, as they arrive on the fleet topic."""
     import json
     import time as real_time
 
@@ -1546,12 +1546,24 @@ def _zone_from(zones, robot, centre):
                             "center": list(centre),
                             "expires": real_time.time() + 300.0,
                         }
+                        for centre in centres
                     ],
                 }
             )
         )
     )
-    assert any(c[:2] == pytest.approx(centre[:2]) for c in zones.last_projection)
+    for centre in centres:
+        assert any(c[:2] == pytest.approx(centre[:2]) for c in zones.last_projection)
+
+
+def _exempted(bridge, zones):
+    """The published zone centres the bridge's retreat does not enforce."""
+    enforced = bridge._tilt_retreat_zones()
+    return [
+        c[:2]
+        for c in zones.last_projection
+        if not any(math.dist(c[:2], e) < 1e-6 for e in enforced)
+    ]
 
 
 def _back_out_navigating(bridge, clock, tilt_of):
@@ -1582,6 +1594,8 @@ def test_navigate_retreat_stops_at_another_robots_zone_boundary(
     assert x == pytest.approx(2.41, abs=0.06)
     assert math.hypot(x - 0.9, 1.6) >= 2.2 - 0.01
     assert any("boundary of another no-go zone" in l for l in _logged(bridge))
+    # Only this trip's new zone, 0.3 m ahead of the trip pose, is exempt.
+    assert _exempted(bridge, planner.terrain_exclusions) == [pytest.approx((2.85, 0.0))]
 
 
 def test_navigate_retreat_is_not_stopped_by_its_own_trip_zone(
@@ -1621,3 +1635,46 @@ def test_sim_retreat_without_a_no_go_zone_source_does_not_start(sim_module, cloc
     _approach_and_trip(bridge, clock)
     assert bridge.tilt_retreat_status(generation) is None
     assert any("no-go zones unavailable" in l for l in _logged(bridge))
+
+
+# ------------------------------------------- one own zone, explicitly (r1 I1)
+
+
+def test_two_nearby_zones_exempt_only_the_one_that_absorbed_the_trip(
+    sim_module, monkeypatch, clock
+):
+    """Review r1: zones at x = 2.3 and 3.39, trip at 2.55 (centre 2.85).
+
+    Both lie within DUPLICATE_ZONE_M of this trip's centre; the nearer, 3.39,
+    absorbed it and is its own. The one at 2.3 stays enforced: the robot
+    stands inside it and backing out would close on its centre, so no
+    retreat starts.
+    """
+    bridge, planner = _navigating(sim_module, monkeypatch, clock)
+    zones = planner.terrain_exclusions
+    _zone_from(zones, "r1", (2.3, 0.0, 0.2), (3.39, 0.0, 0.2))
+    _trip_navigating(bridge, clock)
+    assert len(zones.last_projection) == 2, "the trip added no zone"
+    assert _exempted(bridge, zones) == [pytest.approx((3.39, 0.0))]
+    assert bridge.tilt_retreat_status(bridge._goal_generation) is None
+    assert any(
+        "no tilt retreat" in l and "enters another no-go zone" in l
+        for l in _logged(bridge)
+    )
+
+
+def test_the_absorbing_zone_is_exempt_and_the_other_still_enforced(
+    sim_module, monkeypatch, clock
+):
+    """Mirror: 2.31 absorbed the trip; the robot backs out through it, and
+    leaves the enforced 3.4 zone outward, as MGG's start-zone rule allows."""
+    bridge, planner = _navigating(sim_module, monkeypatch, clock)
+    zones = planner.terrain_exclusions
+    _zone_from(zones, "r1", (2.31, 0.0, 0.2), (3.4, 0.0, 0.2))
+    _trip_navigating(bridge, clock)
+    generation = bridge._goal_generation
+    assert _exempted(bridge, zones) == [pytest.approx((2.31, 0.0))]
+    assert bridge.tilt_retreat_status(generation) == "active"
+    x = _back_out_navigating(bridge, clock, lambda x: 27.0 - 40.0 * max(0.0, 2.55 - x))
+    assert bridge.tilt_retreat_status(generation) == "succeeded"
+    assert x < 2.25

@@ -268,3 +268,16 @@ def test_robot_inside_zone_uses_the_published_centres_and_reach(fleet):
     assert zones.robot_inside_zone() is True
     zones.bridge._route_progress_pose = lambda frame: None
     assert zones.robot_inside_zone() is False
+
+
+def test_last_trip_zone_names_the_zone_added_or_the_nearest_that_absorbed_it(fleet):
+    _, (a, b) = fleet
+    zones = a[0]
+    assert zones.record_trip() is True
+    assert zones.last_trip_zone == pytest.approx((1.0, 2.0, -4.0))
+    # A second trip 0.4 m away is absorbed by that zone, which stands for it.
+    assert zones.record_trip(pose={"x": 1.4, "y": 2.0, "z": -4.0}) is False
+    assert zones.last_trip_zone == pytest.approx((1.0, 2.0, -4.0))
+    # Nothing to stand for a trip whose pose is unavailable.
+    zones.record_trip(pose={"x": 1.4, "y": 2.0})
+    assert zones.last_trip_zone is None

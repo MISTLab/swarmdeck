@@ -85,6 +85,10 @@ class TerrainExclusions:
         self.projected = {}
         self.local = []
         self.last_projection = None
+        # The zone that stands for the last recorded trip, in this robot's
+        # planning frame: the zone it added, or the nearest active zone that
+        # absorbed it (within DUPLICATE_ZONE_M). None when there is none.
+        self.last_trip_zone = None
         self.warned = set()
         self.mission = None
         qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
@@ -131,8 +135,11 @@ class TerrainExclusions:
         it (before a tilt retreat moved the robot); otherwise the robot's
         pose now. The centre is ``trip_zone_ahead_m`` ahead of the base along
         its heading (under the base when the pose has no heading). A trip
-        within DUPLICATE_ZONE_M of an active zone adds none.
+        within DUPLICATE_ZONE_M of an active zone adds none; that nearest
+        zone then stands for it. ``last_trip_zone`` names the zone standing
+        for this trip, in the planning frame.
         """
+        self.last_trip_zone = None
         context = self._transform()
         if pose is None:
             pose_reader = getattr(self.bridge, "_route_progress_pose", None)
@@ -153,8 +160,12 @@ class TerrainExclusions:
         if not np.all(np.isfinite(center)):
             self._warn("nonfinite trip position")
             return False
-        if self._near_active_zone(frame, center[:3]):
+        absorbing = self._nearest_active_zone(frame, center[:3])
+        if absorbing is not None:
+            local = np.linalg.solve(transform, np.array([*absorbing, 1.0]))
+            self.last_trip_zone = tuple(float(v) for v in local[:3])
             return False
+        self.last_trip_zone = (x, y, float(pose["z"]))
         self.local.append(
             {
                 "frame": frame,
@@ -185,6 +196,10 @@ class TerrainExclusions:
 
     def _near_active_zone(self, frame, center):
         """Whether an active zone in ``frame``, from any robot, is that near."""
+        return self._nearest_active_zone(frame, center) is not None
+
+    def _nearest_active_zone(self, frame, center):
+        """The nearest active centre in ``frame`` within DUPLICATE_ZONE_M, or None."""
         now, wall = self.clock(), self.wall_clock()
         candidates = [
             z["center"]
@@ -196,9 +211,12 @@ class TerrainExclusions:
                 candidates.extend(
                     c for f, c, expiry in zones if f == frame and expiry > now
                 )
-        return any(
-            math.dist(center, existing) <= DUPLICATE_ZONE_M for existing in candidates
-        )
+        near = [
+            (math.dist(center, existing), tuple(existing))
+            for existing in candidates
+            if math.dist(center, existing) <= DUPLICATE_ZONE_M
+        ]
+        return min(near)[1] if near else None
 
     def _publish_local(self, raw):
         payload = {
