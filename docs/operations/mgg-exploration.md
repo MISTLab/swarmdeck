@@ -941,7 +941,12 @@ It still enforces these checks:
   from each `odom -> base_link` TF as one timestamped sample. A sample older
   than 0.5 s stops the retreat, and so does a jump over 0.5 m between two
   consecutive samples. A sample is published to the retreat only together
-  with its continuity check, so no tick steers on an unchecked one;
+  with its continuity check, so no tick steers on an unchecked one. Motion is
+  never renewed from an unchanged sample: each non-zero command needs a sample
+  newer than the one that authorized the previous command, since the body has
+  been moving since. A tick without one publishes a zero Twist (a hold) and
+  advances nothing, until fresh odometry arrives or the sample goes stale at
+  0.5 s. With TF at 10 Hz or faster, each 5 Hz tick nominally has a new one;
 - **forward-driven track only:** it never follows a stretch the robot drove in
   reverse.
 
@@ -1045,8 +1050,8 @@ Details:
 Timers are wall-clock (monotonic), like the wedge escape's; at a low simulation
 real-time factor the 20 s and 3 s bounds cover less simulated motion. The
 timing figures above (0.55 s, 0.7 s, one 5 Hz tick) are nominal scheduling
-bounds, not guarantees: both checks skip a cycle while the goal lock is held,
-and a stalled executor or state loop delays them further.
+bounds, not guarantees: the watchdog skips a busy lock; the motion tick waits
+for it. A stalled executor or state loop delays both further.
 
 ### Planner-grid freshness
 

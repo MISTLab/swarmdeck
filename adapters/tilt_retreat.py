@@ -54,7 +54,12 @@ centre of one it stands in, ends the path there. The same rules apply to the
 motion itself: before each command is returned, the current pose and the
 command driven for ``MOTION_HORIZON_S`` are checked, so drift off the track
 never carries the robot into a zone. The trust extends only to the track:
-more than ``MAX_TRACK_ERROR_M`` from it, the retreat aborts. Reaching that boundary is
+more than ``MAX_TRACK_ERROR_M`` from it, the retreat aborts. Motion is never
+renewed from an unchanged sample: each non-zero command needs a sample newer
+than the one that authorized the previous command, since re-validating from
+an old pose ignores the motion already executed since. A tick without one
+returns ``HOLD`` (zero velocity) and advances nothing, until a fresh sample
+arrives or the sample goes stale (``STALE_SAMPLE_S``) and the retreat aborts. Reaching that boundary is
 outcome ``bounded`` below the limit, an abort at or above it.
 
 Nothing here imports ROS. A bridge feeds ``record`` with every pose sample,
@@ -161,6 +166,10 @@ class RetreatCommand:
 
     linear: float
     angular: float
+
+
+# Zero velocity while waiting for a newer sample than the last command's.
+HOLD = RetreatCommand(0.0, 0.0)
 
 
 @dataclass(frozen=True)
@@ -480,6 +489,8 @@ class TiltRetreat:
             self._started = self._progress_at = float(now)
             self._progress_s = self._retraced = 0.0
             self._jump = None
+            # ``at`` of the sample that authorized the last non-zero command.
+            self._authorized_at = None
             self._start_tilt = float(tilt)
             self._limit, self._terminal = float(limit), float(terminal)
             self._active = True
@@ -550,6 +561,10 @@ class TiltRetreat:
         stopped = self._safety_stop(now, sample)
         if stopped is not None:
             return stopped
+        if self._authorized_at is not None and sample.at <= self._authorized_at:
+            # That pose already authorized motion the body has since been
+            # executing: hold until odometry shows where it is now.
+            return HOLD
         x, y, yaw, tilt = sample.x, sample.y, sample.yaw, float(sample.tilt)
         if self._terminal > 0.0 and tilt >= self._terminal:
             return self._end(
@@ -637,6 +652,7 @@ class TiltRetreat:
             if tilt < self._limit:
                 return self._end("bounded", f"reached {where}", tilt)
             return self._end("aborted", f"reached {where} still past the limit", tilt)
+        self._authorized_at = float(sample.at)
         return command
 
     def _project(self, here) -> tuple[float, float]:

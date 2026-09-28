@@ -1917,3 +1917,125 @@ def test_the_reviews_exact_two_zone_sequence_exempts_exactly_one(
         )
         assert bridge.tilt_retreat_status(generation) == "succeeded"
         assert x < 2.25
+
+
+# ---------------------- no motion renewed from an unchanged sample (r2 I1)
+
+DROPOUT_ZONE = (2.8, -2.21)  # review r2: the first 0.3 s window clears it
+
+
+def test_an_unchanged_sample_holds_instead_of_renewing_motion():
+    """Review r2's sequence: 20° heading, zone at (2.8, -2.21), TF stops
+    after the first command. Re-validating 0.3 s from the old pose would let
+    the body, still moving, enter the zone before the stale stop."""
+    retreat = TiltRetreat()
+    straight_track(retreat)
+    assert begin_with_zones(retreat, [DROPOUT_ZONE], 2.2, yaw=deg(20.0)) is None
+    robot, poses = Robot(yaw=deg(20.0)), [(3.05, 0.0)]
+    last = PoseSample(robot.x, robot.y, robot.yaw, deg(27.0), 0.2)
+    first = retreat.tick(0.2, last, zones=[DROPOUT_ZONE])
+    assert isinstance(first, RetreatCommand) and first.linear < 0
+    command, now, steps = first, 0.2, [first]
+    while True:
+        for _ in range(10):  # the body keeps executing the last command
+            robot.apply(command, 0.02)
+            poses.append((robot.x, robot.y))
+        now += 0.2
+        step = retreat.tick(now, last, zones=[DROPOUT_ZONE])  # no new TF
+        steps.append(step)
+        if isinstance(step, RetreatEnd):
+            break
+        command = step
+    hold = steps[1]
+    assert isinstance(hold, RetreatCommand)
+    assert (hold.linear, hold.angular) == (0.0, 0.0), "held on the next tick"
+    end = steps[-1]
+    assert end.outcome == "aborted" and "stale" in end.reason
+    assert min(math.dist(p, DROPOUT_ZONE) for p in poses) > 2.2
+
+
+def test_a_fresh_sample_renews_motion_after_a_hold():
+    retreat = TiltRetreat()
+    straight_track(retreat)
+    assert begin(retreat) is None
+    sample = PoseSample(3.05, 0.0, 0.0, deg(26.0), 0.2)
+    assert retreat.tick(0.2, sample).linear < 0
+    hold = retreat.tick(0.4, sample)
+    assert (hold.linear, hold.angular) == (0.0, 0.0)
+    fresher = PoseSample(3.02, 0.0, 0.0, deg(26.0), 0.45)
+    assert retreat.tick(0.6, fresher).linear < 0
+
+
+def test_sim_tf_dropout_beside_a_zone_holds_then_stops_stale(sim_module, clock):
+    """Bridge, unicycle-integrated: the review's sequence relative to a trip at
+    2.55. After TF stops, the next state tick publishes a zero Twist; the
+    body never enters the zone; the retreat ends aborted on staleness."""
+    from test_route_progress import _sim_tick
+
+    bridge, generation, _handle = _sim_route_with_retreat(sim_module)
+    zone = (DROPOUT_ZONE[0] - 0.5, DROPOUT_ZONE[1])
+    bridge.objective_planner.terrain_exclusions.last_projection = ((*zone, 0.2),)
+    for i in range(41):
+        clock[0] += 0.05
+        _tf(bridge, 0.5 + 0.05 * i)
+        _sim_tick(bridge)
+    x, y, yaw = 2.55, 0.0, deg(20.0)
+    clock[0] += 0.05
+    _tf(bridge, x, y, yaw, pitch_deg=-27.0)
+    _sim_tick(bridge)
+    assert bridge.tilt_retreat_status(generation) == "active"
+    bridge.pub_cmd.publish.reset_mock()
+    bridge.session_state_tick()  # the first command; TF stops now
+    (command,) = _twists(bridge)
+    assert command.linear.x < 0
+    poses, state_ticks = [(x, y)], []
+    for tick in range(1, 40):  # 20 Hz watchdog; the 5 Hz state tick
+        for _ in range(5):
+            yaw += command.angular.z * 0.01
+            x += command.linear.x * 0.01 * math.cos(yaw)
+            y += command.linear.x * 0.01 * math.sin(yaw)
+            poses.append((x, y))
+        clock[0] += 0.05
+        bridge.pub_cmd.publish.reset_mock()
+        bridge.note_link_activity()
+        bridge._watchdogs()
+        if tick % 4 == 0:
+            bridge.session_state_tick()
+        sent = _twists(bridge)
+        if tick % 4 == 0 and not state_ticks:
+            state_ticks.append(sent)
+        if sent:
+            command = sent[-1]
+        if bridge.tilt_retreat_status(generation) != "active":
+            break
+    ((hold,),) = state_ticks
+    assert (hold.linear.x, hold.angular.z) == (0.0, 0.0), "held on the next tick"
+    assert bridge.tilt_retreat_status(generation) == "aborted"
+    assert "stale" in bridge._nav_failure_reason
+    assert (command.linear.x, command.angular.z) == (0.0, 0.0)
+    assert min(math.dist(p, zone) for p in poses) > 2.2
+
+
+def test_sim_fresh_tf_at_20_hz_moves_every_state_tick(sim_module, clock):
+    """No hold while TF is fresh: every 5 Hz tick drives."""
+    bridge, generation, _handle = _sim_route_with_retreat(sim_module)
+    _approach_and_trip(bridge, clock)
+    x, command, sent_all = 2.55, None, []
+    for tick in range(1, 100):
+        clock[0] += 0.05
+        if command is not None:
+            x += command.linear.x * 0.05
+        _tf(bridge, x, pitch_deg=-(27.0 - 40.0 * max(0.0, 2.55 - x)))
+        bridge.pub_cmd.publish.reset_mock()
+        bridge.note_link_activity()
+        bridge._watchdogs()
+        if tick % 4 == 0:
+            bridge.session_state_tick()
+            active = bridge.tilt_retreat_status(generation) == "active"
+            sent = _twists(bridge)
+            if not active:
+                break
+            (command,) = sent
+            sent_all.append(command)
+    assert bridge.tilt_retreat_status(generation) == "succeeded"
+    assert sent_all and all(c.linear.x < 0 for c in sent_all), "never held"
