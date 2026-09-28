@@ -113,8 +113,12 @@ Typed Nav2 results are decoded using the installed action constants. Jazzy's
 `INVALID_PATH` (103) is DWB pruning a path the robot has been pushed or
 displaced off to nothing (run 12's Scout, with an empty message); a bare
 `error_code=103` without the installed constant is not recognised, since
-another action or release can use that number differently. A FollowPath
-`error_code=104` segment, if present,
+another action or release can use that number differently. Both rules hold
+on level ground only. The inherited simulation tilt policy still applies to
+every failed goal: with roll or pitch above 8°, an `Invalid path` or a bare
+`error_code=103` (like a patience failure) becomes a `tilted recovery;
+replanning`, which counts as physical evidence, records a terrain trip and
+replans. A FollowPath `error_code=104` segment, if present,
 is recognised with or without a preceding semicolon-separated message, including
 the message-less patience failure seen in run 10b. Humble's FollowPath has no
 `error_code`, so only textual diagnostics apply there. These controller failures
@@ -276,7 +280,9 @@ exist only with a surveyed deployment frame
   failed movement attempt against the shared budget, so repeated yields end
   in **EXPLORE BLOCKED** or a failed goal. A lost-monitoring latch on the
   goal makes an exploration yield terminal, as for controller-class
-  failures.
+  failures. Every cancelled route handle of the goal's generation is kept
+  until its result arrives, so a late `CANCELED` of an earlier route cannot
+  relabel a later yield.
 - **Deadlock.** When two robots yield to each other, the one with the lower
   robot id (numeric order: robot_9 before robot_10) holds twice as long, so
   the other replans first. The rule needs no messages; a robot yielding to a
