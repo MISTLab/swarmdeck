@@ -691,15 +691,16 @@ def test_adapter_reach_covers_mgg_radius_and_the_largest_footprint(launch_module
     assert terrain_exclusions.DEFAULT_NO_GO_REACH_M >= radius + half_diagonal
 
 
-def test_sim_cell_rise_is_enabled_below_platform_step_capability(
+def test_sim_cell_rise_is_enabled_only_where_it_keeps_the_ramps(
     launch_module, monkeypatch, tmp_path
 ):
     fleet_module = load_fleet_launch(monkeypatch, tmp_path, "mgg_cell_rise")
-    # The Scout's would close the SubT ramps (their mapped cells step
-    # 0.14-0.16 m), so it is off (gate-terrain review r0, Important 1).
+    # The Scout's and the Bunker's would close parts of the SubT ramps (their
+    # mapped cells step 0.14-0.16 m), so they are off (gate-terrain review r0
+    # and the ramp replay).
     assert fleet_module.MAX_FOOTPRINT_CELL_RISE_M == {
         "scout_mini": 0.0,
-        "bunker": 0.12,
+        "bunker": 0.0,
         "spot": 0.25,
     }
     planners = [
@@ -708,5 +709,5 @@ def test_sim_cell_rise_is_enabled_below_platform_step_capability(
         if getattr(node, "package", "") == "mgg_ros"
     ]
     assert [p["PlanningParams.max_footprint_cell_rise"] for p in planners] == (
-        pytest.approx([0.12, 0.25])
+        pytest.approx([0.0, 0.25])
     )
