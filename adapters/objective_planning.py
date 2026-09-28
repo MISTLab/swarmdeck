@@ -135,6 +135,10 @@ class MggObjectivePlanning:
         self._priority_waited_s = 0.0
         self._recovery_thread = None
         self._recovery_generation = None
+        # Advanced by every terminal failure: a recovery started before it
+        # no longer owns its goal, even though the goal generation is
+        # unchanged, and must never submit a route.
+        self._recovery_epoch = 0
         self._authority_timer = bridge.node.create_timer(
             max(0.05, float(config.get("authority_check_period_s", 0.1))), self.tick
         )
@@ -561,7 +565,7 @@ class MggObjectivePlanning:
             )
             worker = threading.Thread(
                 target=self._controller_recovery_worker,
-                args=(generation,),
+                args=(generation, self._recovery_epoch),
                 daemon=True,
             )
             self._recovery_thread = worker
@@ -585,9 +589,15 @@ class MggObjectivePlanning:
         status = read(generation) if callable(read) else None
         return status if isinstance(status, str) else None
 
-    def _controller_recovery_worker(self, generation):
+    def _recovery_owns(self, generation, epoch):
+        """The recovery of ``epoch`` still owns ``generation``'s goal."""
+        return self._owns(generation) and self._recovery_epoch == epoch
+
+    def _controller_recovery_worker(self, generation, epoch=None):
+        if epoch is None:
+            epoch = self._recovery_epoch
         try:
-            while self._owns(generation):
+            while self._recovery_owns(generation, epoch):
                 retreat = self._tilt_retreat_status(generation)
                 if retreat == "active":
                     # The bridge is backing out along its own track
@@ -629,6 +639,8 @@ class MggObjectivePlanning:
                         self._remaining(deadline),
                     )
                 )
+                if not self._recovery_owns(generation, epoch):
+                    return  # failed, or superseded, while this recovery held
                 with self._lock:
                     if self._controller_uncounted:
                         self._controller_uncounted = False
@@ -650,7 +662,14 @@ class MggObjectivePlanning:
                 if outcome != "ready":
                     self._fail_if_current(reason, generation)
                     return
-                accepted = self.bridge.follow_path(plan, expected_generation=generation)
+                # Checked again under the bridge's goal lock, where a terminal
+                # failure also advances the epoch: a failure reported while
+                # this recovery slept or planned forbids its submission.
+                accepted = self.bridge.follow_path(
+                    plan,
+                    expected_generation=generation,
+                    pre_submit=lambda: self._recovery_epoch == epoch,
+                )
                 if (
                     type(accepted) is not int
                     or accepted != self.bridge._goal_generation
@@ -780,7 +799,11 @@ class MggObjectivePlanning:
             # A tilt retreat served this goal's recovery; it stops, with a
             # zero Twist, before the failure is reported.
             stop_retreat({generation}, "navigation failed")
-        if self.bridge.set_nav_status_if_current(generation, "failed"):
+        with self.bridge._goal_lock:
+            failed = self.bridge.set_nav_status_if_current(generation, "failed")
+            if failed:
+                self._recovery_epoch += 1
+        if failed:
             with self._lock:
                 self._nav_failure_reason = str(message).strip()[
                     :MAX_NAV_FAILURE_REASON_LENGTH

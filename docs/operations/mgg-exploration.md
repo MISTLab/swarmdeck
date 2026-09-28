@@ -331,7 +331,11 @@ exist only with a surveyed deployment frame
   `peer_priority_wait_max_s` of holds per goal (30 s, bounded to 0 to
   600 s; reset by a controller success in exploration, by a new objective
   for Navigate/Return Home). Beyond that a further wait counts as a failure,
-  so a peer that keeps moving nearby cannot hold a robot forever. A lost-monitoring latch on the
+  so a peer that keeps moving nearby cannot hold a robot forever. A
+  terminal failure of a Navigate/Return Home goal (the cap reached with the
+  budget spent, for example while a recovery holds) takes the goal from any
+  recovery already under way: it neither replans nor submits a route, which
+  the bridge also refuses under its goal lock. A lost-monitoring latch on the
   goal makes an exploration yield terminal, as for controller-class
   failures. Every cancelled route handle of the goal's generation is kept
   until its result arrives, so a late `CANCELED` of an earlier route cannot

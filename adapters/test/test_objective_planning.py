@@ -121,12 +121,14 @@ def rig(monkeypatch, responder):
             bridge.nav_status = status
             return True
 
-    def follow_path(plan, *, expected_generation=None):
+    def follow_path(plan, *, expected_generation=None, pre_submit=None):
         with bridge._goal_lock:
             if (
                 expected_generation is not None
                 and expected_generation != bridge._goal_generation
             ):
+                return None
+            if pre_submit is not None and not pre_submit():
                 return None
             bridge._goal_generation += 1
             bridge.nav_status = "active"
@@ -326,6 +328,84 @@ def test_priority_wait_replans_without_spending_the_budget(monkeypatch):
     assert len(calls) == 2 and bridge.follow_path.call_count == 2
     assert planner._controller_attempts == 0
     assert planner._priority_waited_s == pytest.approx(4.0)
+
+
+PRIORITY_WAIT = (
+    "waiting for peer robot_3 to depart (departure priority: waiting 4.0 s "
+    "more for the higher id to stand still; predicted gap 0.85 m, required "
+    "0.91 m, horizon 1.30 s; now 0.85 m, pose age 0.00 s, speed 0.00 m/s)"
+)
+
+
+def test_terminal_failure_during_a_recovery_hold_forbids_its_submission(
+    monkeypatch,
+):
+    """Review r3 P1: the budget is spent and 28 of the 30 s of waiting are
+    used. A priority wait is still allowed and its 4 s hold is charged
+    (32 s). A planner tick during the hold then finds the cap reached and
+    fails the objective. The sleeping recovery must not drive afterwards."""
+    import adapters.objective_planning as objective_planning
+
+    sleeping, release = threading.Event(), threading.Event()
+
+    def paused_sleep(_seconds):
+        sleeping.set()
+        assert release.wait(timeout=5.0)
+
+    bridge, planner, _ = rig(monkeypatch, lambda request: response_for(request))
+    bridge.id = "robot_2"
+    planner.controller_replan_deadline_s = 30.0
+    planner.controller_replan_max_attempts = 0
+    monkeypatch.setattr(objective_planning.time, "sleep", paused_sleep)
+    assert planner.navigate({"x": 1, "y": 1})
+    planner._priority_waited_s = 28.0
+    bridge._nav_failure_reason = PRIORITY_WAIT
+    bridge.nav_status = "failed"
+    planner.tick()
+    assert sleeping.wait(timeout=5.0), "the recovery holds"
+    assert planner._priority_waited_s == pytest.approx(32.0)
+
+    planner.tick()  # the cap is reached and the budget is spent
+    assert bridge.nav_status == "failed"
+    state = planner.decorate_state({"nav_status": "failed"})
+    assert "waiting for peer robot_3 to depart" in state["nav_failure_reason"]
+
+    release.set()
+    planner._recovery_thread.join(timeout=5.0)
+    assert bridge.follow_path.call_count == 1, "no motion after the failure"
+    assert bridge.nav_status == "failed"
+
+
+def test_a_failure_while_the_recovery_plans_refuses_its_submission(monkeypatch):
+    """The same guarantee under the bridge's goal lock: a terminal failure
+    reported while the recovery is already planning makes the bridge refuse
+    its route (pre_submit)."""
+    import adapters.objective_planning as objective_planning
+
+    bridge, planner, _ = rig(monkeypatch, lambda request: response_for(request))
+    monkeypatch.setattr(objective_planning.time, "sleep", lambda _s: None)
+    planner.controller_replan_max_attempts = 1
+    assert planner.navigate({"x": 1, "y": 1})
+    generation = bridge._goal_generation
+    submitted = []
+    original = bridge.follow_path.side_effect
+
+    def fail_then_submit(plan, *, expected_generation=None, pre_submit=None):
+        # The objective fails between planning and submission.
+        planner._fail_if_current("operator-visible failure", generation)
+        result = original(
+            plan, expected_generation=expected_generation, pre_submit=pre_submit
+        )
+        submitted.append(result)
+        return result
+
+    bridge.follow_path.side_effect = fail_then_submit
+    bridge._nav_failure_reason = "failed to make progress along the route"
+    bridge.nav_status = "failed"
+    planner.tick()
+    planner._recovery_thread.join(timeout=5.0)
+    assert submitted == [None], "the bridge refused the route"
+    assert bridge.nav_status == "failed" and bridge._goal_generation == generation
 
 
 def test_other_controller_failure_is_blocked_without_replan(monkeypatch):
