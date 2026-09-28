@@ -1853,3 +1853,39 @@ def test_a_tick_never_steers_on_a_sample_before_its_continuity_check(sim_module,
     assert bridge.tilt_retreat_status(generation) == "aborted"
     (stop,) = _twists(bridge)
     assert (stop.linear.x, stop.angular.z) == (0.0, 0.0)
+
+
+# ---------------------------- no projection yet is unavailable (r1 minor)
+
+
+def test_no_zone_projection_yet_means_unavailable_and_starts_no_retreat(
+    sim_module, clock
+):
+    bridge, generation, _handle = _sim_route_with_retreat(sim_module)
+    bridge.objective_planner.terrain_exclusions.last_projection = None
+    _approach_and_trip(bridge, clock)
+    assert bridge._tilt_retreat_zones() is None
+    assert bridge.tilt_retreat_status(generation) is None
+    assert any("no-go zones unavailable" in l for l in _logged(bridge))
+
+
+def test_an_empty_zone_projection_is_known_empty(sim_module, clock):
+    bridge, generation, _handle = _sim_route_with_retreat(sim_module)
+    bridge.objective_planner.terrain_exclusions.last_projection = ()
+    _approach_and_trip(bridge, clock)
+    assert bridge._tilt_retreat_zones() == []
+    assert bridge.tilt_retreat_status(generation) == "active"
+
+
+def test_a_projection_lost_mid_retreat_stops_it(sim_module, clock):
+    bridge, generation, _handle = _sim_route_with_retreat(sim_module)
+    _approach_and_trip(bridge, clock)
+    assert bridge.tilt_retreat_status(generation) == "active"
+    bridge.objective_planner.terrain_exclusions.last_projection = None
+    clock[0] += 0.2
+    bridge.pub_cmd.publish.reset_mock()
+    bridge.session_state_tick()
+    assert bridge.tilt_retreat_status(generation) == "aborted"
+    (stop,) = _twists(bridge)
+    assert (stop.linear.x, stop.angular.z) == (0.0, 0.0)
+    assert "no-go zones unavailable" in bridge._nav_failure_reason

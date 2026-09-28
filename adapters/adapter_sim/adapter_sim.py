@@ -1271,9 +1271,11 @@ class RobotBridge(
         try:
             if str(zones.frame).lstrip("/") != f"{self.id}/odom":
                 return None
-            centres = [
-                tuple(float(v) for v in c[:3]) for c in zones.last_projection or ()
-            ]
+            projection = zones.last_projection
+            if projection is None:
+                # Nothing projected yet: unknown, not empty. Fail closed.
+                return None
+            centres = [tuple(float(v) for v in c[:3]) for c in projection]
         except (AttributeError, TypeError, ValueError):
             return None
         exempt = None
