@@ -12,7 +12,11 @@ way in. This deliberately allows motion above the tilt limit, and only this:
 
 - The track is breadcrumbs of the driven pose, one per ``CRUMB_SPACING_M`` of
   travel over the last ``TRACK_LENGTH_M``, recorded only while the tilt is
-  below the limit. Each crumb keeps the heading and whether the robot drove
+  below the limit. Every sample, level or not and during a retreat too, is
+  checked for continuity: a jump over ``TRACK_GAP_M`` from the previous one
+  (a teleport, a localisation reset) restarts the track and aborts an active
+  retreat, and a retreat never starts more than ``TRACK_GAP_M`` from the
+  newest crumb (ground driven over the limit is never bridged). Each crumb keeps the heading and whether the robot drove
   forward to it: only forward driving is retraced in reverse, never a
   stretch the robot reversed along, nor a track it has turned more than
   ``MAX_HEADING_CHANGE_DEG`` away from since its last crumb. A gap wider than ``TRACK_GAP_M`` between the last crumb and
@@ -185,6 +189,10 @@ class TiltRetreat:
         self._active = False
         self._generation = None
         self._outcome = None
+        # The previous sample of any tilt, for continuity, and a jump seen
+        # during a retreat (metres), which stops it at its next check.
+        self._last_seen: tuple[float, float] | None = None
+        self._jump: float | None = None
 
     # -------------------------------------------------------- breadcrumbs
 
@@ -192,6 +200,15 @@ class TiltRetreat:
         """One pose sample; kept as a crumb when level-ish and far enough on."""
         with self._lock:
             x, y, tilt = sample.x, sample.y, sample.tilt
+            if _finite(x, y):
+                seen = (float(x), float(y))
+                if self._last_seen is not None:
+                    jump = math.dist(self._last_seen, seen)
+                    if jump > TRACK_GAP_M:
+                        self._clear_track()
+                        if self._active and self._jump is None:
+                            self._jump = jump
+                self._last_seen = seen
             if self._active or not _finite(x, y, tilt, limit):
                 return
             if limit <= 0.0 or tilt >= limit:
@@ -269,6 +286,12 @@ class TiltRetreat:
             if not self._track:
                 return "no recorded track to back out along"
             newest = self._track[-1]
+            gap = math.dist(here, newest[:2])
+            if gap > TRACK_GAP_M:
+                return (
+                    f"it is {gap:.2f} m from its last crumb, over ground "
+                    "it never recorded"
+                )
             if newest.forward is False:
                 return "its recent track was driven in reverse"
             turned = abs(_wrapped(float(sample.yaw) - newest.yaw))
@@ -311,6 +334,7 @@ class TiltRetreat:
             self._outcome = None
             self._started = self._progress_at = float(now)
             self._progress_s = self._retraced = 0.0
+            self._jump = None
             self._start_tilt = float(tilt)
             self._limit, self._terminal = float(limit), float(terminal)
             self._active = True
@@ -338,6 +362,10 @@ class TiltRetreat:
         unusable = _unusable(now, sample)
         if unusable is not None:
             return self._end("aborted", unusable, None)
+        if self._jump is not None:
+            return self._end(
+                "aborted", f"odometry jumped {self._jump:.2f} m", sample.tilt
+            )
         return None
 
     def tick(self, now, sample: PoseSample | None, *, peers=(), contact=None):

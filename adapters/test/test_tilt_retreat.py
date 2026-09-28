@@ -157,6 +157,38 @@ def test_nothing_is_recorded_while_retreating():
     assert retreat.track() == before
 
 
+def test_a_teleport_while_tilted_restarts_the_track():
+    """Continuity is judged on every sample, not only on level ones."""
+    retreat = TiltRetreat()
+    straight_track(retreat)
+    record(retreat, 8.0, 4.0, deg(27.0))
+    assert retreat.track() == []
+    refusal = begin(retreat, x=8.02, y=4.0)
+    assert refusal is not None and "no recorded track" in refusal
+
+
+def test_a_long_stretch_over_the_limit_is_not_bridged():
+    """1 m driven tilted after the last crumb: that ground was never recorded."""
+    retreat = TiltRetreat()
+    straight_track(retreat, length=2.0)
+    for i in range(1, 21):
+        record(retreat, 2.0 + 0.05 * i, 0.0, deg(27.0))
+    refusal = begin(retreat, x=3.0)
+    assert refusal is not None and "from its last crumb" in refusal
+
+
+def test_a_pose_jump_during_a_retreat_aborts_it():
+    retreat = TiltRetreat()
+    straight_track(retreat)
+    assert begin(retreat) is None
+    record(retreat, 3.0, 0.0, deg(26.0), at=0.1)
+    assert retreat.check(0.1, PoseSample(3.0, 0.0, 0.0, deg(26.0), 0.1)) is None
+    record(retreat, 5.0, 1.0, deg(26.0), at=0.2)
+    end = retreat.check(0.2, PoseSample(5.0, 1.0, 0.0, deg(26.0), 0.2))
+    assert end.outcome == "aborted" and "jumped" in end.reason
+    assert retreat.track() == []
+
+
 # ------------------------------------------------------------------ motion
 
 
@@ -628,6 +660,24 @@ def test_sim_reverse_approach_keeps_the_existing_behaviour(sim_module, clock):
     bridge.pub_cmd.publish.reset_mock()
     bridge.session_state_tick()
     assert not [c for c in _twists(bridge) if c.linear.x != 0.0]
+
+
+def test_sim_pose_jump_mid_retreat_stops_with_a_zero_twist(sim_module, clock):
+    bridge, generation, _handle = _sim_route_with_retreat(sim_module)
+    _approach_and_trip(bridge, clock)
+    clock[0] += 0.2
+    bridge.session_state_tick()
+    assert _twists(bridge)[-1].linear.x < 0
+    # A localisation reset moves the pose 2 m in one TF message.
+    clock[0] += 0.05
+    bridge.pub_cmd.publish.reset_mock()
+    _tf(bridge, 0.5, 1.5, pitch_deg=-26.0)
+    bridge.note_link_activity()
+    bridge._watchdogs()
+    (stop,) = _twists(bridge)
+    assert (stop.linear.x, stop.angular.z) == (0.0, 0.0)
+    assert bridge.tilt_retreat_status(generation) == "aborted"
+    assert "tilt retreat aborted: odometry jumped" in bridge._nav_failure_reason
 
 
 def test_sim_retreat_abort_stops_and_alerts_through_the_failure_reason(
