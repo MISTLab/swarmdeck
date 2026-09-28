@@ -257,6 +257,9 @@ class RobotBridge(
 
     adapter_name = "adapter_sim/0.1.0"
     coordinate_frame = "local"
+    # Every failed goal's terrain trip is recorded here, from the pose
+    # captured at the failure; exploration does not record it again.
+    records_tilt_trips = True
     _TRACK_IDS = staticmethod(track_ids)
 
     def __init__(
@@ -893,6 +896,12 @@ class RobotBridge(
         self._nav_failure_reason = reason if status == "failed" else None
         self._reset_route_watchdog()
         exploration = getattr(self, "exploration", None)
+        # The trip pose, captured before a tilt retreat can move the robot.
+        zones = self._terrain_trip_recorder() if status == "failed" else None
+        trip_pose = None
+        if zones is not None:
+            captured = self._route_progress_pose(getattr(zones, "frame", None))
+            trip_pose = None if captured is None else dict(captured)
         if status == "failed" and (
             not self._nav_quiet_unknown
             or (
@@ -952,6 +961,16 @@ class RobotBridge(
                 # A controller rejecting every local motion needs a fresh
                 # collision-checked MGG path, not an unchecked reverse.
                 self._arm_escape()
+        failure = self._nav_failure_reason if status == "failed" else None
+        if zones is not None and isinstance(failure, str) and "tilt" in failure.lower():
+            # Every tilted failure of every goal (exploration, navigate,
+            # return home), once: exploration skips its own record_trip.
+            try:
+                zones.record_trip(pose=trip_pose)
+            except Exception as exc:
+                self.node.get_logger().warn(
+                    f"[{self.id}] terrain trip not recorded: {exc}"
+                )
         if exploration is not None:
             exploration.controller_finished()
 
@@ -1213,6 +1232,17 @@ class RobotBridge(
         )
         self.mode = "recover"
         return True
+
+    def _terrain_trip_recorder(self):
+        """The shared TerrainExclusions of exploration or the objective planner."""
+        for owner in (
+            getattr(self, "exploration", None),
+            getattr(self, "objective_planner", None),
+        ):
+            zones = getattr(owner, "terrain_exclusions", None)
+            if zones is not None:
+                return zones
+        return None
 
     def _tilt_retreat_recovery(self, generation: int) -> bool | None:
         """Whether a planner owns ``generation``'s recovery and can replan.

@@ -1064,6 +1064,7 @@ def _trip_exploring(sim_module, clock, explorer_setup=None):
 
     bridge, explorer, _execute, _handle = _exploring(sim_module)
     bridge._tilt_retreat = TiltRetreat()
+    explorer.terrain_exclusions.frame = "r0/odom"  # the planning frame
     if explorer_setup is not None:
         explorer_setup(bridge, explorer)
     for i in range(41):
@@ -1153,10 +1154,44 @@ def _navigating(sim_module, monkeypatch, clock):
     services.PlanObjective = Service
     monkeypatch.setitem(sys.modules, "mgg_msgs", package)
     monkeypatch.setitem(sys.modules, "mgg_msgs.srv", services)
-    bridge = _sim_bridge(sim_module, route_progress_timeout_s=0)
+    # Inspectable messages for the terrain no-go publisher.
+    monkeypatch.setitem(sys.modules, "std_msgs.msg", NS(String=lambda **kw: NS(**kw)))
+    monkeypatch.setitem(
+        sys.modules,
+        "geometry_msgs.msg",
+        NS(
+            Pose=lambda: NS(position=NS(x=0.0, y=0.0, z=0.0), orientation=NS(w=1.0)),
+            PoseArray=lambda: NS(header=NS(frame_id=""), poses=[]),
+            Twist=_Twist,
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "rclpy.qos",
+        NS(QoSProfile=lambda **kw: NS(**kw), DurabilityPolicy=NS(TRANSIENT_LOCAL=7)),
+    )
+    bridge = _sim_bridge(
+        sim_module,
+        route_progress_timeout_s=0,
+        exploration={"trip_zone_ahead_m": 0.3},
+        planning={
+            "backend": "mgg",
+            "objective_timeout_s": 1.0,
+            "controller_replan_backoff_s": 0.0,
+        },
+    )
     bridge.navigation_frame = "r0/odom"
     bridge._tilt_retreat = TiltRetreat()
-    frame_authority = {**authority(), "navigation_frame": "r0/odom"}
+    bridge.published = []
+    bridge.node._swarmdeck_shared_subscriptions = {}
+    bridge.node.create_publisher = lambda _type, topic, _qos: NS(
+        publish=lambda message: bridge.published.append((topic, message))
+    )
+    frame_authority = {
+        **authority(),
+        "navigation_frame": "r0/odom",
+        "participants": ["r0"],
+    }
     bridge._mapping_authority = NS(current=lambda: frame_authority)
     bridge.node.get_clock().now().to_msg.return_value = NS(sec=12, nanosec=34)
     client = bridge.node.create_client.return_value
@@ -1165,11 +1200,11 @@ def _navigating(sim_module, monkeypatch, clock):
     client.call_async.side_effect = lambda request: completed(
         response_for(request, path=route)
     )
-    planner = MggObjectivePlanning(
-        bridge,
-        {"objective_timeout_s": 1.0, "controller_replan_backoff_s": 0.0},
-    )
-    bridge.objective_planner = planner
+    from adapters.objective_planning import configure_objective_planning
+
+    configure_objective_planning(bridge)
+    planner = bridge.objective_planner
+    assert isinstance(planner, MggObjectivePlanning)
     _tf(bridge, 0.5)
     bridge.path_client.send_goal_async.return_value = _ImmediateFuture(
         _accepted_handle()
@@ -1228,3 +1263,50 @@ def test_navigate_goal_failure_stops_its_active_retreat_first(
     assert (zero.linear.x, zero.angular.z) == (0.0, 0.0)
     assert reason is None, "stopped before the failure was reported"
     assert planner._nav_failure_reason == "controller recovery timed out"
+
+
+# ------------------------------------------------ the terrain trip (r0 I6)
+
+
+def test_navigate_goal_trip_publishes_its_zone_at_the_captured_trip_pose(
+    sim_module, monkeypatch, clock
+):
+    """No Explore session: the objective's trip is still a no-go zone."""
+    bridge, planner = _navigating(sim_module, monkeypatch, clock)
+    zones = planner.terrain_exclusions
+    calls = []
+    record = zones.record_trip
+    zones.record_trip = lambda **kw: calls.append(kw) or record(**kw)
+    _trip_navigating(bridge, clock)
+    generation = bridge._goal_generation
+    assert bridge.tilt_retreat_status(generation) == "active"
+    x = 2.55
+    for _ in range(5):
+        clock[0] += 0.2
+        bridge.session_state_tick()
+        x += _twists(bridge)[-1].linear.x * 0.2
+        _tf(bridge, x, pitch_deg=-26.0)
+    assert x < 2.45, "the retreat moved the robot"
+    assert len(calls) == 1
+    _topic, message = [m for m in bridge.published if m[0] == "/r0/mgg/no_go_zones"][-1]
+    assert message.header.frame_id == "r0/odom"
+    # The trip pose (2.55, 0, 0.2, heading +x), 0.3 m ahead to the rock.
+    (zone,) = message.poses
+    assert (zone.position.x, zone.position.y, zone.position.z) == pytest.approx(
+        (2.85, 0.0, 0.2)
+    )
+
+
+def test_exploration_trip_is_recorded_once_from_the_captured_pose(sim_module, clock):
+    bridge, explorer = _trip_exploring(sim_module, clock)
+    record = explorer.terrain_exclusions.record_trip
+    record.assert_called_once()
+    captured = record.call_args.kwargs["pose"]
+    assert (captured["x"], captured["y"], captured["yaw"]) == pytest.approx(
+        (2.55, 0.0, 0.0)
+    )
+    explorer.tick()
+    clock[0] += 0.2
+    bridge.session_state_tick()
+    explorer.tick()
+    record.assert_called_once()

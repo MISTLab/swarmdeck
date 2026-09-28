@@ -352,9 +352,9 @@ class MggExploration:
         self.controller_replan_backoff_s = self._bounded_float(
             config.get("controller_replan_backoff_s", 0.25), 0.0, 10.0, 0.25
         )
-        from adapters.terrain_exclusions import TerrainExclusions
+        from adapters.terrain_exclusions import shared_terrain_exclusions
 
-        self.terrain_exclusions = TerrainExclusions(bridge, config)
+        self.terrain_exclusions = shared_terrain_exclusions(bridge, config)
         self.coordinator = None
         if config.get("peer_coordination", False):
             from adapters.peer_coordination import PeerCoordinator
@@ -812,14 +812,14 @@ class MggExploration:
                 # The tilt guard's terminal limit: the worst spots, recorded
                 # before the session stops. Run 9's robot_2 re-tripped 1.1 m
                 # from an unrecorded terminal trip 103 s later.
-                self.terrain_exclusions.record_trip()
+                self._record_trip()
             self.warn(f"controller failed without no-progress evidence: {detail}")
             # The controller is already terminal. Retain its exact failure
             # reason in robot telemetry while stopping the planner session.
             self._stop_without_motion(status="blocked")
             return
         if tilted:
-            self.terrain_exclusions.record_trip()
+            self._record_trip()
         self.executing_plan = None
         self.executing_goal_generation = None
         if self.coordinator is not None:
@@ -896,6 +896,16 @@ class MggExploration:
         self.controller_replan_attempts += 1
         self.controller_replan_due = math.inf
         self._request_replan(self.generation, recovery=True)
+
+    def _record_trip(self):
+        """Record the terrain trip, unless the bridge already has.
+
+        The simulation bridge records every goal's trip itself, from the
+        pose captured at the failure, before a tilt retreat moves the robot.
+        """
+        if getattr(self.bridge, "records_tilt_trips", False) is True:
+            return
+        self.terrain_exclusions.record_trip()
 
     def recovery_remaining(self, goal_generation):
         """Whether this session owns ``goal_generation`` and can replan it.

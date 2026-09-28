@@ -650,6 +650,9 @@ class MggObjectivePlanning:
             self._start_controller_recovery(active[0])
 
     def tick(self):
+        zones = getattr(self, "terrain_exclusions", None)
+        if zones is not None:
+            zones.tick()  # Zone expiry, also without an Explore session.
         self._check_controller_result()
 
     def decorate_state(self, state):
@@ -738,6 +741,12 @@ def configure_objective_planning(bridge):
     bridge.objective_planner = (
         MggObjectivePlanning(bridge, config) if backend == "mgg" else None
     )
+    if bridge.objective_planner is not None:
+        from adapters.terrain_exclusions import shared_terrain_exclusions
+
+        # A navigate or return-home trip is recorded too (the bridge records
+        # it); exploration shares this instance when it is configured.
+        bridge.objective_planner.terrain_exclusions = shared_terrain_exclusions(bridge)
     bridge.goal_exploration = None
     exploration = getattr(bridge, "exploration", None)
     if bridge.objective_planner is not None and exploration is not None:

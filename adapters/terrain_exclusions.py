@@ -34,6 +34,23 @@ DEFAULT_TRIP_ZONE_AHEAD_M = 0.5
 DEFAULT_NO_GO_REACH_M = 2.2
 
 
+def shared_terrain_exclusions(bridge, config=None):
+    """The bridge's one TerrainExclusions, built on first use.
+
+    Exploration and the objective planner share it, so a trip is published
+    once, on one set of topics. ``config`` is the exploration config, which
+    carries ``trip_zone_ahead_m`` and the deployment start pose; it defaults
+    to the bridge's.
+    """
+    existing = getattr(bridge, "_terrain_exclusions", None)
+    if isinstance(existing, TerrainExclusions):
+        return existing
+    if config is None:
+        config = (getattr(bridge, "cfg", None) or {}).get("exploration") or {}
+    bridge._terrain_exclusions = TerrainExclusions(bridge, config)
+    return bridge._terrain_exclusions
+
+
 class TerrainExclusions:
     def __init__(self, bridge, config):
         from geometry_msgs.msg import Pose, PoseArray
@@ -107,16 +124,19 @@ class TerrainExclusions:
             )
             self.warned.add(reason)
 
-    def record_trip(self):
+    def record_trip(self, pose=None):
         """Record a zone where the robot tripped; False when none was added.
 
-        The centre is ``trip_zone_ahead_m`` ahead of the base along its
-        heading (under the base when the pose has no heading). A trip within
-        DUPLICATE_ZONE_M of an active zone adds none.
+        ``pose`` is the trip pose in ``self.frame`` when the caller captured
+        it (before a tilt retreat moved the robot); otherwise the robot's
+        pose now. The centre is ``trip_zone_ahead_m`` ahead of the base along
+        its heading (under the base when the pose has no heading). A trip
+        within DUPLICATE_ZONE_M of an active zone adds none.
         """
         context = self._transform()
-        pose_reader = getattr(self.bridge, "_route_progress_pose", None)
-        pose = pose_reader(self.frame) if callable(pose_reader) else None
+        if pose is None:
+            pose_reader = getattr(self.bridge, "_route_progress_pose", None)
+            pose = pose_reader(self.frame) if callable(pose_reader) else None
         if context is None or pose is None:
             self._warn("trip pose or map transform unavailable")
             return False
