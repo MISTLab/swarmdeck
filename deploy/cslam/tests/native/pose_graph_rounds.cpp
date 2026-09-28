@@ -77,6 +77,8 @@ int main(int argc, char** argv) {
   }
   assert(subscription->get_publisher_count() > 0);
   for (unsigned int round = 0; round < 3; ++round) {
+    // A revoked asynchronous solve may finish after the last cached result.
+    if (round == 1) manager.closure_diagnostics_json_ = "discarded round";
     manager.start_optimization();
     if (manager.optimizer_state_ == OptimizerState::OPTIMIZATION) {
       manager.optimization_result_.wait();
@@ -88,6 +90,7 @@ int main(int argc, char** argv) {
     }
     assert(reports.size() == round + 1);
     assert(reports.back().solution_clock == round + 1);
+    assert(reports.back().closure_diagnostics_json == reports.front().closure_diagnostics_json);
     assert(manager.optimization_count_ == 1);
     if (residual) {
       // Real report conversion and the subscriber update feed the next prior.

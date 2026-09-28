@@ -1,0 +1,59 @@
+#include <cslam/back_end/inter_robot_gate.h>
+#include <gtsam/slam/PriorFactor.h>
+#include <gtsam/navigation/AttitudeFactor.h>
+#include <cassert>
+#include <iostream>
+using namespace cslam;
+using Between = gtsam::BetweenFactor<gtsam::Pose3>;
+auto key(int robot, int i) { return gtsam::LabeledSymbol('x', 'A' + robot, i); }
+int main() {
+  gtsam::NonlinearFactorGraph graph;
+  auto noise = gtsam::noiseModel::Isotropic::Sigma(6, 0.01);
+  auto pose = [](double x, double yaw=0.0) { return gtsam::Pose3(gtsam::Rot3::Rz(yaw), gtsam::Point3(x,0,0)); };
+  // Run-12: ~45 m + 35 m graph path; closure slid 2.6 m and yawed 17 degrees.
+  const double detour = std::sqrt(22.5*22.5 - 17.5*17.5);
+  graph.emplace_shared<Between>(key(0,0), key(0,76), gtsam::Pose3(gtsam::Rot3(),gtsam::Point3(17.5,detour,0)), noise);
+  graph.emplace_shared<Between>(key(0,76), key(0,152), gtsam::Pose3(gtsam::Rot3(),gtsam::Point3(17.5,-detour,0)), noise);
+  graph.emplace_shared<Between>(key(3,0), key(3,144), pose(35, 14.5*M_PI/180), noise);
+  graph.emplace_shared<StampedBetweenFactor>(key(0,0), key(3,0), pose(2.8), noise, 1);
+  graph.emplace_shared<StampedBetweenFactor>(key(0,152), key(3,144), pose(0.2,31.8*M_PI/180), noise, 252600000000ULL);
+  graph.addPrior(key(0,0), pose(0), noise);
+  GateParameters params = GateParameters::simulation();
+  auto result = gate_inter_robot_closures(graph, params);
+  assert(result.graph.size() == graph.size()-1);
+  assert(result.decisions.find("refused") != std::string::npos);
+  assert(result.decisions.find("\"from\":[0,152]") != std::string::npos);
+  assert(result.decisions.find("rotation_error_rad") != std::string::npos);
+  // Election/delivery order and initial solution generations cannot affect admission.
+  std::reverse(graph.begin(), graph.end());
+  auto reversed = gate_inter_robot_closures(graph, params);
+  assert(result.decisions == reversed.decisions);
+  // Different elected optimizers have different feedback priors. Neither
+  // its key nor its tilt may influence the canonical admission reference.
+  for (auto k : graph.keys())
+    graph.emplace_shared<gtsam::Pose3AttitudeFactor>(k, gtsam::Unit3(0,0,1),
+        gtsam::noiseModel::Isotropic::Sigma(2,.01), gtsam::Unit3(0,0,1));
+  const auto gravity_reference = gate_inter_robot_closures(graph, params);
+  for (size_t i=0;i<graph.size();++i)
+    if (dynamic_cast<const gtsam::PriorFactor<gtsam::Pose3>*>(graph[i].get())) graph.remove(i);
+  graph.addPrior(key(3,0), gtsam::Pose3(gtsam::Rot3::Ypr(1,.3,.2),gtsam::Point3(100,90,5)), noise);
+  const auto different_optimizer = gate_inter_robot_closures(graph, params);
+  assert(gravity_reference.decisions == different_optimizer.decisions);
+  // Restore the original prior for the independent PCM checks below.
+  graph.remove(graph.size()-1);
+  graph.addPrior(key(0,0), pose(0), noise);
+  // A second spatially distinct refused closure agreeing in relative frame is PCM evidence.
+  graph.emplace_shared<Between>(key(0,152), key(0,153), pose(0.25), noise);
+  graph.emplace_shared<Between>(key(3,144), key(3,145), pose(0.25), noise);
+  const auto bad = pose(0.2,31.8*M_PI/180);
+  graph.emplace_shared<StampedBetweenFactor>(key(0,153), key(3,145), pose(0.25).inverse()*bad*pose(0.25), noise, 253000000000ULL);
+  auto pcm = gate_inter_robot_closures(graph, params);
+  assert(pcm.graph.size() == graph.nrFactors());
+  assert(pcm.decisions.find("pcm_admitted") != std::string::npos);
+  // A duplicate reversed registration is not independent confirmation.
+  graph.remove(graph.size()-1);
+  graph.emplace_shared<StampedBetweenFactor>(key(3,144), key(0,152), bad.inverse(), noise, 254000000000ULL);
+  auto duplicate = gate_inter_robot_closures(graph, params);
+  assert(duplicate.decisions.find("pcm_admitted") == std::string::npos);
+  std::cout << result.decisions << std::endl;
+}

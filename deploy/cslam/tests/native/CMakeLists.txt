@@ -9,7 +9,7 @@ find_package(GTSAM REQUIRED)
 if(NOT CSLAM_SOURCE)
   set(CSLAM_SOURCE /cslam_ws/src/cslam)
 endif()
-foreach(test pose_graph_rounds pose_graph_inliers pose_graph_election)
+foreach(test pose_graph_rounds pose_graph_inliers pose_graph_election pose_graph_gate )
 add_executable(${test}
   ${test}.cpp
   ${CSLAM_SOURCE}/src/back_end/decentralized_pgo.cpp
@@ -22,4 +22,10 @@ ament_target_dependencies(${test} rclcpp tf2_ros cslam_common_interfaces
 target_link_libraries(${test} gtsam)
 # Inspect counters/input state in the test without introducing production seams.
 target_compile_options(${test} PRIVATE -fno-access-control)
+endforeach()
+
+foreach(test closure_diagnostics inter_robot_gate benchmark_inter_robot_gate)
+  add_executable(${test} ../${test}.cpp)
+  target_include_directories(${test} PRIVATE ${CSLAM_SOURCE}/include)
+  target_link_libraries(${test} gtsam)
 endforeach()

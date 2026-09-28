@@ -234,3 +234,43 @@ timer to publish to a local DDS subscriber. Run only in an isolated
 installed workspace (e.g. `ROS_DOMAIN_ID=221 RMW_IMPLEMENTATION=rmw_fastrtps_cpp`).
 It needs no sensors, simulator or external peer and checks payload fencing and
 transient-local QoS. This is startup/telemetry validation, not registration quality.
+
+## Optimizer inter-robot consistency and evidence
+
+The final two patches are applied after the quota/counter patches:
+`cslam-closure-instrumentation` and `cslam-inter-robot-gate`. Rebuild **every** C-SLAM image together: result diagnostics
+and immutable registration stamps extend the wire contract. No joint poses are
+added to OptimizationResult and no peer keyframe-odometry subscription is added.
+
+Accepted registrations log fitness, TEASER inliers and the published SE(3)
+measurement. Quota reservations log the broker and endpoint IDs. Every solution
+carries closure measurements and GNC weights, trusted-pre-solve weights, each
+gate decision/residual/bound/path, and pre-solve milliseconds. The bridge keeps
+these even for solutions its adoption guard refuses, beside `graph_solution.json`
+in `solution_diagnostics/<run_id>/<clock>_<optimizer>.json`. Cached reports retain
+the diagnostics of their cached solve, not an intervening discarded solve.
+
+At the optimizer, each changed graph is canonically ordered by registration stamp
+and endpoint IDs (reverse duplicates count once). Odometry and intra closures,
+plus the earliest links needed to join disconnected components, form the trusted
+pre-solve graph. GNC protects odometry and priors in **both** solves. A deterministic
+odometry-first measurement spanning tree seeds the joint pre-solve: neither peer
+solution generations nor arrival order define its reference. Each other inter
+closure is checked against that reference and its shortest trusted-graph path.
+Refused closures of the same pair get PCM re-admission only with another distinct
+closure agreeing within 1 m/3 degrees in the first closure's relative frame.
+Admission is recomputed on every changed graph, including across elections.
+First links cannot be checked for consistency; this remains a deliberate limit.
+
+`backend.use_simulation_model` is set only for the simulation capture provider,
+not merely for ROS simulated time. The YAML has separate hardware and simulation
+gate envelopes. Simulation uses translation max(1 m, 0.02 m/m × path) × 3 and
+rotation max(3 degrees, 0.02 degrees/m × path) × 3 (a **9-degree** minimum bound).
+Hardware keeps the conservative intra-gate envelope and 0.5-radian rotation cap.
+A failed pre-solve publishes no fallback result.
+
+Native tests also include `closure_diagnostics`, `inter_robot_gate`,
+`pose_graph_gate` (real optimizer and stamp serialization), and
+`benchmark_inter_robot_gate`. The run-12 fixture uses the diagnosed 2.6 m slide
+and 17.3-degree rotation error; it is an inferred measurement, not a recorded raw
+registration. The benchmark is a synthetic 2000-keyframe graph, not a live replay.

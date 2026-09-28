@@ -139,6 +139,7 @@ def generate_launch_description():
             "frontend.keyframe_min_subscribers": 2,
             **inter_robot_overrides,
             **odometry_overrides,
+            "backend.use_simulation_model": capture_provider == "simulation",
             "backend.max_waiting_time_sec": 30,
             # Correction TF is owned by the downstream solution adapter. The
             # experimental upstream reference-frame TF is never a second authority.

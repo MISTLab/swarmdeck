@@ -20,9 +20,11 @@ inline void diagnostic_keys(std::ostream& out, gtsam::Key from, gtsam::Key to) {
 inline std::string closure_diagnostics(const gtsam::NonlinearFactorGraph& graph,
                                        const gtsam::Vector& weights,
                                        const std::string& decisions = "[]",
-                                       double pre_solve_ms = 0.0) {
+                                       double pre_solve_ms = 0.0,
+                                       const std::string& trusted = "{}") {
   std::ostringstream out;
   out << std::setprecision(17) << "{\"pre_solve_ms\":" << pre_solve_ms
+      << ",\"trusted_pre_solve\":" << trusted
       << ",\"gate_decisions\":" << decisions << ",\"closures\":[";
   bool first = true;
   for (size_t i = 0; i < graph.size(); ++i) {
