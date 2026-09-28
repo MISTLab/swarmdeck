@@ -107,13 +107,21 @@ After the controller reports success, the adapter releases the peer reservation
 and calls `pci_replan` for the next path. Physical no-progress failures and
 recognised controller rejection/patience failures release the reservation and
 enter the same bounded recovery. The controller class includes
-`FAILED_TO_MAKE_PROGRESS`, `Controller patience exceeded`, `No valid trajectories`
-and `NO_VALID_CONTROL` / `No valid control`. Typed Nav2 results are decoded using
-the installed action constants. A FollowPath `error_code=104` segment, if present,
+`FAILED_TO_MAKE_PROGRESS`, `Controller patience exceeded`, `No valid trajectories`,
+`NO_VALID_CONTROL` / `No valid control` and `INVALID_PATH` / `Invalid path`.
+Typed Nav2 results are decoded using the installed action constants. Jazzy's
+`INVALID_PATH` (103) is DWB pruning a path the robot has been pushed or
+displaced off to nothing (run 12's Scout, with an empty message); a bare
+`error_code=103` without the installed constant is not recognised, since
+another action or release can use that number differently. A FollowPath
+`error_code=104` segment, if present,
 is recognised with or without a preceding semicolon-separated message, including
 the message-less patience failure seen in run 10b. Humble's FollowPath has no
 `error_code`, so only textual diagnostics apply there. These controller failures
 do not by themselves prove a physical stall or label terrain.
+A robot that stops for a peer robot (see
+[Peer separation while driving](#peer-separation-while-driving)) enters the
+same recovery after a hold.
 
 The default permits two replacement paths, which means at most three failed
 movement attempts including the original path, shared across both failure
@@ -186,6 +194,14 @@ is dispatched the moment that interval ends. The simulation sets 0.15 s, since
 its robots' intentions are published and received by one process. A claim that
 arrives after the grant still revokes it and stops the path.
 
+Each `reservation invalidated by material map correction` also writes one
+info line: the token, the correction and mapping-graph revisions at the grant
+and now, the guard change (sum of squared transform-entry differences,
+threshold 0.01), how far the reserved target and the remaining route (from
+the path pose nearest the robot) moved in the reservation's own frame
+(`deployment` or `component`), and the guard transforms before and after. It
+only records the correction; the invalidation is unchanged.
+
 The adapter logs one `exploration timing:` line per path at info level, when
 the robot has moved 0.10 m from where it stood when the path was submitted, or
 when the path ends before that (superseded, rejected, stopped, controller
@@ -217,6 +233,53 @@ responses cannot re-enable the session. A new start waits for earlier start/stop
 requests to finish (or expire after 30 seconds if the planner restarted).
 No independent path follower should also consume
 `command_path`: that would bypass SwarmDeck's stop gate.
+
+### Peer separation while driving
+
+Endpoint reservations do not reserve the corridor between two endpoints, and
+MGG pins peer bodies once per planning request. In run 12 Scout robot_2 and
+Spot robot_3 held leases about 50 m apart on routes through one corridor and
+met head-on. In simulation the bridge therefore watches every ground robot's
+FollowPath route, exploration and Navigate/Return Home alike, at its 20 Hz
+watchdog rate (`adapters/peer_separation.py`), using the fresh peer poses (by
+robot id, at most 3 s old) that peer coordination already receives. These
+exist only with a surveyed deployment frame
+(`SWARMDECK_COORDINATION_FRAME=deployment`).
+
+- **Stop.** A peer within the stop distance (the two robots' half chassis
+  lengths, from the platform table, plus 0.5 m; `peer_stop_distance_m` in the
+  bridge's exploration config replaces it) that is closing the gap, or that
+  stands ahead within ±60° of the direction of travel along the path (1 m
+  ahead on the route; the heading for a route in another frame), cancels the
+  goal with a zero Twist. Its failure reason is
+  `yielding to peer <id> (<distance> m, ahead|closing; stop distance <d> m)`.
+  A peer behind that is receding does not stop the route.
+- **Never reverse.** A yield arms no wedge escape and no tilt retreat, is not
+  relabelled a tilted recovery, and records no terrain zone. A yield at the
+  terminal tilt still stops as that terminal tilt failure.
+- **Hold, then replan.** Exploration and objective recovery hold the robot
+  for `peer_yield_hold_s` (2 s, bounded to 0 to 10 s, in the exploration and
+  planning configs) and then request a fresh plan; MGG's per-request peer pin
+  then routes around the peer or answers blocked. The yield counts as a
+  failed movement attempt against the shared budget, so repeated yields end
+  in **EXPLORE BLOCKED** or a failed goal. A
+  lost-monitoring latch on the goal makes an exploration yield terminal, as
+  for controller-class failures.
+- **Deadlock.** When two robots yield to each other, the one with the lower
+  robot id (numeric order: robot_9 before robot_10) holds twice as long, so
+  the other replans first. The rule needs no messages; a robot yielding to a
+  peer that is not yielding back simply holds longer.
+- **Margin.** Peer poses are published about every 0.5 s from the 0.2 s
+  exploration tick, so a received pose can be 0.6 s old. The head-on
+  regression (0.6 m/s each way, several publication phases) stops both
+  robots about 1.0 m apart or more, centre to centre, against a Scout/Spot
+  half-length sum of 0.86 m, assuming the robot stops when its goal is
+  cancelled.
+  Braking distance and slower delivery consume the 0.5 m margin.
+- **Scope.** Simulation ground robots only; the ROS 1 and ROS 2 hardware
+  bridges have no monitor yet. A peer beside the route that is closing (for
+  example while the robot passes a parked peer within the stop distance)
+  also stops the route.
 
 ## ARGoS simulation
 
