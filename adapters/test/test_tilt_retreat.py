@@ -240,11 +240,22 @@ def test_the_retreat_is_bounded_to_two_metres_of_track():
     assert begin(retreat, x=4.05) is None
     robot = Robot(x=4.05)
     # Still 20°: never "well under the limit", so only the path end stops it.
+    # Older crumbs remain, so this is the bound, not the start of the track.
     _commands, end = run(retreat, robot, lambda r: 20.0)
-    assert end.outcome == "succeeded"
-    assert "end of" in end.reason
+    assert end.outcome == "bounded"
+    assert "2.0 m bound" in end.reason
     assert end.retraced_m == pytest.approx(RETREAT_PATH_M, abs=0.06)
     assert robot.x == pytest.approx(4.05 - RETREAT_PATH_M, abs=0.08)
+    assert retreat.status(7) == "bounded"
+
+
+def test_the_bound_reached_still_past_the_limit_aborts():
+    retreat = TiltRetreat()
+    straight_track(retreat, length=4.0)
+    assert begin(retreat, x=4.05, tilt_deg=26.0) is None
+    _commands, end = run(retreat, Robot(x=4.05), lambda r: 25.0)
+    assert end.outcome == "aborted"
+    assert "2.0 m bound still past the limit" in end.reason
 
 
 def test_reaching_the_start_of_a_short_track_below_the_limit_succeeds():
@@ -1310,3 +1321,43 @@ def test_exploration_trip_is_recorded_once_from_the_captured_pose(sim_module, cl
     bridge.session_state_tick()
     explorer.tick()
     record.assert_called_once()
+
+
+# -------------------------------------------- the 2 m bound (interpretation 2)
+
+
+def test_exploration_replans_after_a_bounded_retreat(sim_module, clock):
+    """Bound reached below the limit: logged as bounded, then one fresh plan."""
+    from test_route_progress import _sim_tick
+    from test_tilt_guard import _exploring
+
+    bridge, explorer, _execute, _handle = _exploring(sim_module)
+    bridge._tilt_retreat = TiltRetreat()
+    explorer.terrain_exclusions.frame = "r0/odom"
+    for i in range(81):  # 4 m of level track
+        clock[0] += 0.05
+        _tf(bridge, -1.5 + 0.05 * i)
+        _sim_tick(bridge)
+    clock[0] += 0.05
+    _tf(bridge, 2.55, pitch_deg=-27.0)
+    _sim_tick(bridge)
+    generation = bridge._goal_generation
+    explorer.tick()
+    x = 2.55
+    for _ in range(100):
+        clock[0] += 0.2
+        bridge.session_state_tick()
+        explorer.tick()
+        if bridge.tilt_retreat_status(generation) != "active":
+            break
+        x += bridge.pub_cmd.publish.call_args.args[0].linear.x * 0.2
+        _tf(bridge, x, pitch_deg=-20.0)  # off the toe, but not level yet
+    assert bridge.tilt_retreat_status(generation) == "bounded"
+    assert any(
+        "tilt retreat bounded: reached its 2.0 m bound" in l for l in _logged(bridge)
+    )
+    assert "tilt retreat" not in bridge._nav_failure_reason
+    clock[0] += 0.3
+    explorer.tick()
+    explorer.replan_client.call_async.assert_called_once()
+    assert explorer.controller_replan_attempts == 1

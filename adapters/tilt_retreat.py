@@ -26,7 +26,10 @@ way in. This deliberately allows motion above the tilt limit, and only this:
   steering pure-pursuit style along the crumbs backwards, curvature capped at
   ``MAX_CURVATURE``, for at most ``RETREAT_PATH_M`` of track.
 - It succeeds at ``SUCCESS_TILT_DEG`` or less after ``SUCCESS_MIN_RETRACED_M``
-  of track, or at the end of its track below the limit. It aborts (stops) on a
+  of track, or at the end of its track below the limit. Stopping at the
+  ``RETREAT_PATH_M`` bound with older crumbs left is outcome ``bounded``
+  below the limit (a planner replans as after success) and an abort at or
+  above it. It aborts (stops) on a
   tilt ``TILT_RISE_ABORT_DEG`` above its start, no progress along the track for
   ``NO_PROGRESS_S``, contact, a peer within ``PEER_CLEARANCE_M`` of the next
   crumb, ``TIMEOUT_S`` in all, or the end of its track still past the limit.
@@ -135,7 +138,11 @@ class RetreatCommand:
 
 @dataclass(frozen=True)
 class RetreatEnd:
-    """How a retreat ended: ``succeeded``, ``aborted`` or ``terminal``."""
+    """How a retreat ended: ``succeeded``, ``bounded``, ``aborted`` or ``terminal``.
+
+    ``bounded`` stopped at the ``RETREAT_PATH_M`` bound below the limit:
+    not the start of its track, but recovered enough to replan from.
+    """
 
     outcome: str
     reason: str
@@ -301,7 +308,7 @@ class TiltRetreat:
                     "so its track is not behind it"
                 )
             path, crumbs_left = [here], []
-            length = 0.0
+            length, bounded = 0.0, False
             for index in range(len(self._track) - 1, -1, -1):
                 if index < len(self._track) - 1 and not self._track[index + 1].forward:
                     break  # It reversed along the stretch before here.
@@ -315,6 +322,7 @@ class TiltRetreat:
                     path.append(tuple(a + (b - a) * f for a, b in zip(path[-1], crumb)))
                     # Passing this point leaves crumb ``index`` still behind.
                     crumbs_left.append(index + 1)
+                    bounded = True
                     break
                 path.append(crumb)
                 length += step
@@ -326,6 +334,7 @@ class TiltRetreat:
             for a, b in zip(path, path[1:]):
                 arc.append(arc[-1] + math.dist(a, b))
             self._path, self._arc, self._crumbs_left = path, arc, crumbs_left
+            self._bounded = bounded
             self._begun_epoch = self._track_epoch
             self._generation = generation
             self._outcome = None
@@ -400,6 +409,18 @@ class TiltRetreat:
                 return self._end(
                     "succeeded",
                     f"tilt down to {math.degrees(tilt):.0f}°",
+                    tilt,
+                )
+            if s >= total - END_TOLERANCE_M and self._bounded:
+                if tilt < self._limit:
+                    return self._end(
+                        "bounded",
+                        f"reached its {RETREAT_PATH_M:.1f} m bound",
+                        tilt,
+                    )
+                return self._end(
+                    "aborted",
+                    f"reached its {RETREAT_PATH_M:.1f} m bound still past the limit",
                     tilt,
                 )
             if s >= total - END_TOLERANCE_M:

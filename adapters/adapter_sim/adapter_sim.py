@@ -1349,7 +1349,9 @@ class RobotBridge(
         if self.mode == "recover":
             self.mode = "idle"
         text = f"[{self.id}] tilt retreat {end.outcome}: {end.summary()}"
-        if end.outcome == "succeeded":
+        if end.outcome in ("succeeded", "bounded"):
+            # Bounded: stopped at the 2 m bound below the limit; the planner
+            # replans from there as after a success.
             self.node.get_logger().info(text)
             return
         self.node.get_logger().warn(text)
