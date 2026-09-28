@@ -6,6 +6,17 @@
 using namespace cslam;
 using Between = gtsam::BetweenFactor<gtsam::Pose3>;
 auto key(int robot, int i) { return gtsam::LabeledSymbol('x', 'A' + robot, i); }
+double decision_number(const std::string& json, const std::string& field) {
+  const auto closure=json.find("\"from\":[0,152]");
+  assert(closure!=std::string::npos);
+  const std::string marker="\""+field+"\":";
+  const auto at=json.find(marker,closure);
+  assert(at!=std::string::npos);
+  return std::stod(json.substr(at+marker.size()));
+}
+void near(double actual, double expected, double tolerance=1e-4) {
+  assert(std::abs(actual-expected)<=tolerance);
+}
 int main() {
   gtsam::NonlinearFactorGraph graph;
   auto noise = gtsam::noiseModel::Isotropic::Sigma(6, 0.01);
@@ -24,6 +35,11 @@ int main() {
   assert(result.decisions.find("refused") != std::string::npos);
   assert(result.decisions.find("\"from\":[0,152]") != std::string::npos);
   assert(result.decisions.find("rotation_error_rad") != std::string::npos);
+  near(decision_number(result.decisions,"translation_error_m"),2.6);
+  near(decision_number(result.decisions,"rotation_error_rad")*180/M_PI,17.3,.001);
+  near(decision_number(result.decisions,"graph_path_m"),82.8);
+  near(decision_number(result.decisions,"translation_bound_m"),4.968);
+  near(decision_number(result.decisions,"rotation_bound_rad")*180/M_PI,9,.001);
   // The same error must remain refused late in a mission, at a 400 m path.
   auto long_graph = graph;
   const double long_detour = std::sqrt(std::pow((400.0-35.0-2.8)/2,2)-17.5*17.5);
@@ -33,6 +49,9 @@ int main() {
       gtsam::Pose3(gtsam::Rot3(),gtsam::Point3(17.5,-long_detour,0)), noise);
   auto late = gate_inter_robot_closures(long_graph, params);
   assert(late.decisions.find("refused") != std::string::npos);
+  near(decision_number(late.decisions,"graph_path_m"),400.0);
+  near(decision_number(late.decisions,"translation_bound_m"),5.0);
+  near(decision_number(late.decisions,"rotation_bound_rad")*180/M_PI,10,.001);
   long_graph[4] = boost::make_shared<StampedBetweenFactor>(key(0,152), key(3,144),
       pose(10.8,14.5*M_PI/180), noise, 252600000000ULL);
   assert(gate_inter_robot_closures(long_graph, params).decisions.find("refused") != std::string::npos);
