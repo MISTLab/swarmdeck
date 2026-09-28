@@ -1802,3 +1802,54 @@ def test_sim_drift_toward_a_zone_stops_before_entering_it(sim_module, clock):
     assert (sent[-1].linear.x, sent[-1].angular.z) == (0.0, 0.0)
     assert poses and min(math.dist(p, zone) for p in poses) > 2.2
     assert "no-go zone" in bridge._nav_failure_reason
+
+
+# ------------------------- sample publication and continuity (r1 minor)
+
+
+def test_a_tick_never_steers_on_a_sample_before_its_continuity_check(sim_module, clock):
+    """Barrier interleaving: a TF with a 2 m jump is arriving on the ROS
+    thread; the 5 Hz tick runs on the state thread at the worst moment, after
+    the TF callback has the new sample but before it went through the
+    continuity check. The tick must still see only the previous sample, and
+    the next one must stop the retreat."""
+    import threading
+
+    bridge, generation, _handle = _sim_route_with_retreat(sim_module)
+    _approach_and_trip(bridge, clock)
+    retreat = bridge._tilt_retreat
+    steered_on, real_tick, real_record = [], retreat.tick, retreat.record
+
+    def spying_tick(now, sample, **kw):
+        steered_on.append(sample)
+        return real_tick(now, sample, **kw)
+
+    retreat.tick = spying_tick
+    arrived, ticked = threading.Event(), threading.Event()
+
+    def state_thread():
+        arrived.wait(5)
+        bridge.session_state_tick()
+        ticked.set()
+
+    def record_after_the_tick(sample, limit):
+        if math.hypot(sample.x - 2.55, sample.y) > 1.0:  # the jumped sample
+            arrived.set()
+            assert ticked.wait(5)
+        return real_record(sample, limit)
+
+    retreat.record = record_after_the_tick
+    worker = threading.Thread(target=state_thread)
+    worker.start()
+    clock[0] += 0.2
+    _tf(bridge, 0.5, 1.5, pitch_deg=-26.0)  # a localisation reset
+    worker.join(5)
+    assert steered_on, "the tick ran in the window"
+    assert all(math.hypot(s.x - 0.5, s.y - 1.5) > 1.0 for s in steered_on)
+    bridge.pub_cmd.publish.reset_mock()
+    clock[0] += 0.05
+    bridge.note_link_activity()
+    bridge._watchdogs()
+    assert bridge.tilt_retreat_status(generation) == "aborted"
+    (stop,) = _twists(bridge)
+    assert (stop.linear.x, stop.angular.z) == (0.0, 0.0)

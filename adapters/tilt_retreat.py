@@ -305,6 +305,8 @@ class TiltRetreat:
         # during a retreat (metres), which stops it at its next check.
         self._last_seen: tuple[float, float] | None = None
         self._jump: float | None = None
+        # The newest sample, published only once its continuity is judged.
+        self._latest: PoseSample | None = None
 
     # -------------------------------------------------------- breadcrumbs
 
@@ -321,6 +323,9 @@ class TiltRetreat:
                         if self._active and self._jump is None:
                             self._jump = jump
                 self._last_seen = seen
+            # One step with the continuity check above: a reader never gets
+            # a sample whose jump is not yet latched.
+            self._latest = sample
             if self._active or not _finite(x, y, tilt, limit):
                 return
             if limit <= 0.0 or tilt >= limit:
@@ -348,6 +353,11 @@ class TiltRetreat:
             while len(self._track) > 1 and self._track_length > TRACK_LENGTH_M:
                 oldest = self._track.popleft()
                 self._track_length -= math.dist(oldest[:2], self._track[0][:2])
+
+    def latest_sample(self) -> PoseSample | None:
+        """The newest sample ``record`` took, its continuity already judged."""
+        with self._lock:
+            return self._latest
 
     def reset_track(self) -> None:
         """Forget the track, e.g. after a map reset."""

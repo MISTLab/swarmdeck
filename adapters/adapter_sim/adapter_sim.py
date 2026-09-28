@@ -320,10 +320,6 @@ class RobotBridge(
         self._odom_to_base: dict[str, float] | None = None
         # Roll and pitch of the same TF, for the tilt guard.
         self._odom_roll_pitch: tuple[float, float] | None = None
-        # The same TF again as one immutable, timestamped sample, for the
-        # tilt retreat: read once, never a pose from one message and an
-        # attitude from another, and never stale unnoticed.
-        self._pose_sample: PoseSample | None = None
         self._odom_topic_pose = {"x": 0.0, "y": 0.0, "yaw": 0.0}
         self._warned_no_tf_base = False
         self.goal: dict | None = None
@@ -470,7 +466,10 @@ class RobotBridge(
                 AttitudeSample(0.0, 0.0, *self._odom_roll_pitch).tilt,
                 time.monotonic(),
             )
-            self._pose_sample = sample
+            # The same TF as one immutable, timestamped sample, for the tilt
+            # retreat: never a pose from one message and an attitude from
+            # another, never stale unnoticed. The retreat publishes it
+            # (latest_sample) in one step with its continuity check.
             retreat = getattr(self, "_tilt_retreat", None)
             if retreat is not None:
                 retreat.record(sample, bridge_tilt_guard(self).limit)
@@ -1228,7 +1227,7 @@ class RobotBridge(
                 )
             )
             return False
-        sample = getattr(self, "_pose_sample", None)
+        sample = retreat.latest_sample()
         if sample is None:
             return False
         guard = bridge_tilt_guard(self)
@@ -1372,7 +1371,7 @@ class RobotBridge(
             # retreat so its outcome is never visible before its reason.
             step = retreat.tick(
                 time.monotonic(),
-                getattr(self, "_pose_sample", None),
+                retreat.latest_sample(),
                 peers=self._tilt_retreat_peers(),
                 zones=self._tilt_retreat_zones(),
                 on_end=self._tilt_retreat_ended,
@@ -1403,7 +1402,7 @@ class RobotBridge(
                     return
                 retreat.check(
                     time.monotonic(),
-                    getattr(self, "_pose_sample", None),
+                    retreat.latest_sample(),
                     on_end=self._tilt_retreat_ended,
                 )
         except Exception as exc:
