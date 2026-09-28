@@ -50,7 +50,11 @@ no-go zone except the one this trip created: ``zones`` are the other zones'
 centres, reached within ``zone_reach`` as the adapter already judges a robot
 inside a zone. A path starting inside one of them may only move away from
 its centre (as MGG's start-zone exemption); entering one, or closing on the
-centre of one it stands in, ends the path there. Reaching that boundary is
+centre of one it stands in, ends the path there. The same rules apply to the
+motion itself: before each command is returned, the current pose and the
+command driven for ``MOTION_HORIZON_S`` are checked, so drift off the track
+never carries the robot into a zone. The trust extends only to the track:
+more than ``MAX_TRACK_ERROR_M`` from it, the retreat aborts. Reaching that boundary is
 outcome ``bounded`` below the limit, an abort at or above it.
 
 Nothing here imports ROS. A bridge feeds ``record`` with every pose sample,
@@ -93,12 +97,18 @@ MAX_RETREATS_PER_SPOT = 2
 SPOT_RADIUS_M = 1.5
 # The end of the track counts as reached this close to it, along the track.
 END_TOLERANCE_M = 0.05
+# How far ahead in time each command's own motion is checked against no-go
+# zones: one 5 Hz motion tick, plus margin, seconds.
+MOTION_HORIZON_S = 0.3
 # Spacing of the points at which the remaining path is checked against no-go
 # zones, metres; the retreat stops at the last point outside a zone.
 ZONE_STEP_M = 0.02
+# Further than this from its recorded track, the robot is no longer on the
+# ground it drove level, and the own-track trust ends: the retreat aborts.
+MAX_TRACK_ERROR_M = 0.25
 # Turned further than this from the newest crumb's heading, the track is no
 # longer behind the robot, and reversing would not retrace it.
-MAX_HEADING_CHANGE_DEG = 45.0
+MAX_HEADING_CHANGE_DEG = 30.0
 
 # The tilt guard's recoverable limit form (adapters.tilt_guard), which alone
 # starts a retreat; its terminal and rising forms do not.
@@ -205,7 +215,18 @@ def _zone_limit(path, arc, s0, zones, reach):
     if stations[-1] < total:
         stations.append(total)
     points = [_point_at(path, arc, s) for s in stations]
-    limit = None
+    index = _zone_violation(points, zones, reach)
+    return None if index is None else stations[index - 1]
+
+
+def _zone_violation(points, zones, reach):
+    """The first index of ``points`` (a motion) that breaks a no-go zone.
+
+    Moving into a zone (within ``reach`` of its centre) breaks it; so does
+    closing on the centre of one the motion starts inside, which it may only
+    leave. None when no point does. Index 0 is where the motion starts.
+    """
+    first = None
     for zone in zones:
         if not _finite(*zone[:2]):
             continue
@@ -224,9 +245,27 @@ def _zone_limit(path, arc, s0, zones, reach):
             previous = distance
         else:
             continue
-        stop = stations[index - 1]
-        limit = stop if limit is None else min(limit, stop)
-    return limit
+        first = index if first is None else min(first, index)
+    return first
+
+
+def _driven(here, yaw, command, horizon_s):
+    """Where ``command`` drives the body from ``here`` over ``horizon_s``.
+
+    A unicycle, sampled every ZONE_STEP_M of travel; index 0 is ``here``.
+    """
+    travel = abs(command.linear) * horizon_s
+    steps = max(1, math.ceil(travel / ZONE_STEP_M))
+    dt = horizon_s / steps
+    x, y, heading = here[0], here[1], yaw
+    points = [(x, y)]
+    for _ in range(steps):
+        heading += command.angular * dt / 2.0
+        x += command.linear * dt * math.cos(heading)
+        y += command.linear * dt * math.sin(heading)
+        heading += command.angular * dt / 2.0
+        points.append((x, y))
+    return points
 
 
 def _wrapped(angle) -> float:
@@ -479,22 +518,24 @@ class TiltRetreat:
         zones=(),
         contact=None,
         on_end=None,
+        horizon_s=MOTION_HORIZON_S,
     ):
         """The next command, a ``RetreatEnd``, or None when not retreating.
 
         ``zones`` as for ``begin``, now: a zone published meanwhile stops the
-        retreat at its boundary.
+        retreat at its boundary. ``horizon_s`` is how long the returned
+        command may be driven before the next tick (plus margin).
         """
         with self._lock:
             if not self._active:
                 return None
             self._on_end = on_end
             try:
-                return self._tick(now, sample, peers, zones, contact)
+                return self._tick(now, sample, peers, zones, contact, horizon_s)
             finally:
                 self._on_end = None
 
-    def _tick(self, now, sample, peers, zones, contact):
+    def _tick(self, now, sample, peers, zones, contact, horizon_s):
         # Under the lock, from tick().
         stopped = self._safety_stop(now, sample)
         if stopped is not None:
@@ -519,8 +560,12 @@ class TiltRetreat:
         if zones is None:
             return self._end("aborted", "no-go zones unavailable", tilt)
         here = (float(x), float(y))
-        s = self._project(here)
+        s, off_track = self._project(here)
         self._retraced = s
+        if off_track > MAX_TRACK_ERROR_M:
+            return self._end(
+                "aborted", f"left its recorded track by {off_track:.2f} m", tilt
+            )
         if s > self._progress_s + PROGRESS_M:
             self._progress_s, self._progress_at = s, float(now)
         boundary = _zone_limit(self._path, self._arc, s, zones, self._zone_reach)
@@ -575,10 +620,18 @@ class TiltRetreat:
         command = self._steer(here, float(yaw), s)
         if command is None:
             return self._end("aborted", "its track is no longer behind it", tilt)
+        driven = _driven(here, float(yaw), command, horizon_s)
+        if _zone_violation(driven, zones, self._zone_reach) is not None:
+            # Off the crumbs, the body itself would enter a zone: stop here.
+            where = "the boundary of another no-go zone"
+            if tilt < self._limit:
+                return self._end("bounded", f"reached {where}", tilt)
+            return self._end("aborted", f"reached {where} still past the limit", tilt)
         return command
 
-    def _project(self, here) -> float:
-        """Arc length along the retreat path of the point nearest ``here``."""
+    def _project(self, here) -> tuple[float, float]:
+        """Arc length along the retreat path of the point nearest ``here``,
+        and how far ``here`` is from it."""
         best, best_s = math.inf, 0.0
         for (a, b), start in zip(zip(self._path, self._path[1:]), self._arc):
             dx, dy = b[0] - a[0], b[1] - a[1]
@@ -597,7 +650,7 @@ class TiltRetreat:
             distance = math.dist(here, nearest)
             if distance < best:
                 best, best_s = distance, start + t * math.sqrt(length_sq)
-        return best_s
+        return best_s, best
 
     def _point_at(self, s):
         return _point_at(self._path, self._arc, s)

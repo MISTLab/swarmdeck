@@ -21,6 +21,7 @@ from adapters.tilt_retreat import (
     RETREAT_PATH_M,
     RETREAT_SPEED_M_S,
     STALE_SAMPLE_S,
+    MAX_TRACK_ERROR_M,
     TRACK_LENGTH_M,
     PoseSample,
     RetreatCommand,
@@ -66,16 +67,32 @@ class Robot:
         self.x, self.y, self.yaw = x, y, yaw
         self.travelled = 0.0
 
-    def apply(self, command, dt, gain=1.0):
-        self.yaw += command.angular * dt * gain
+    def apply(self, command, dt, gain=1.0, turn_gain=1.0):
+        self.yaw += command.angular * dt * gain * turn_gain
         step = command.linear * dt * gain
         self.x += step * math.cos(self.yaw)
         self.y += step * math.sin(self.yaw)
         self.travelled += abs(step)
 
 
-def run(retreat, robot, tilt_of, *, dt=0.2, start=0.0, seconds=30.0, gain=1.0, **kw):
-    """Tick until the retreat ends; return (commands, end)."""
+def run(
+    retreat,
+    robot,
+    tilt_of,
+    *,
+    dt=0.2,
+    start=0.0,
+    seconds=30.0,
+    gain=1.0,
+    turn_gain=1.0,
+    poses=None,
+    **kw,
+):
+    """Tick until the retreat ends; return (commands, end).
+
+    ``turn_gain`` below 1 models steering that slips (the body turns less
+    than commanded); ``poses``, a list, collects every pose driven through.
+    """
     commands = []
     now = start
     while now <= start + seconds:
@@ -86,7 +103,10 @@ def run(retreat, robot, tilt_of, *, dt=0.2, start=0.0, seconds=30.0, gain=1.0, *
             return commands, step
         assert isinstance(step, RetreatCommand)
         commands.append(step)
-        robot.apply(step, dt, gain)
+        for _ in range(10):  # the body moves continuously between ticks
+            robot.apply(step, dt / 10, gain, turn_gain)
+            if poses is not None:
+                poses.append((robot.x, robot.y))
     raise AssertionError("the retreat never ended")
 
 
@@ -462,10 +482,10 @@ def test_a_stale_sample_starts_no_retreat():
 # ----------------------------------- no-go zones on its own track (C1 ruling)
 
 
-def begin_with_zones(retreat, zones, reach, tilt_deg=27.0):
+def begin_with_zones(retreat, zones, reach, tilt_deg=27.0, yaw=0.0):
     return retreat.begin(
         0.0,
-        PoseSample(3.05, 0.0, 0.0, deg(tilt_deg), 0.0),
+        PoseSample(3.05, 0.0, yaw, deg(tilt_deg), 0.0),
         7,
         limit=LIMIT,
         terminal=TERMINAL,
@@ -535,6 +555,72 @@ def test_unknown_no_go_zones_stop_the_retreat():
     assert begin(retreat) is None
     end = retreat.tick(0.2, PoseSample(3.0, 0.0, 0.0, deg(26.0), 0.2), zones=None)
     assert end.outcome == "aborted" and "no-go zones unavailable" in end.reason
+
+
+# ------------------------------------------- the motion itself (r1 I2)
+
+REVIEW_ZONE = (2.8, -2.22)  # reach 2.2: every crumb on y = 0 stays outside
+
+
+def test_the_review_heading_of_40_degrees_is_refused_at_admission():
+    retreat = TiltRetreat()
+    straight_track(retreat)
+    refusal = begin_with_zones(retreat, [REVIEW_ZONE], 2.2, yaw=deg(40.0))
+    assert refusal is not None and "turned 40°" in refusal
+    assert retreat.status(7) is None
+
+
+@pytest.mark.parametrize("heading_deg, admitted", [(29.0, True), (31.0, False)])
+def test_admission_allows_at_most_30_degrees_from_the_track(heading_deg, admitted):
+    retreat = TiltRetreat()
+    straight_track(retreat)
+    refusal = begin_with_zones(retreat, [], 2.2, yaw=deg(heading_deg))
+    assert (refusal is None) is admitted
+
+
+def test_drifting_motion_stops_before_it_enters_a_zone_beside_the_track():
+    """Admissible 20° heading, steering slipping: the body drifts toward the
+    zone although every crumb is outside it; the command is checked first."""
+    retreat = TiltRetreat()
+    straight_track(retreat)
+    assert begin_with_zones(retreat, [REVIEW_ZONE], 2.2, yaw=deg(20.0)) is None
+    robot, poses = Robot(yaw=deg(20.0)), []
+    commands, end = run(
+        retreat,
+        robot,
+        lambda r: 26.0,
+        turn_gain=0.0,
+        poses=poses,
+        zones=[REVIEW_ZONE],
+    )
+    assert commands, "it backed out some way first"
+    assert end.outcome == "aborted"
+    assert "boundary of another no-go zone still past the limit" in end.reason
+    assert min(math.dist(p, REVIEW_ZONE) for p in poses) > 2.2
+
+
+def test_drifting_off_the_track_aborts_at_the_following_error_bound():
+    retreat = TiltRetreat()
+    straight_track(retreat)
+    assert begin(retreat, yaw=deg(20.0)) is None
+    robot, poses = Robot(yaw=deg(20.0)), []
+    _commands, end = run(retreat, robot, lambda r: 20.0, turn_gain=0.0, poses=poses)
+    assert end.outcome == "aborted"
+    assert "left its recorded track" in end.reason
+    # Checked every tick: at most one tick of drift past the bound.
+    assert max(abs(y) for _x, y in poses) <= MAX_TRACK_ERROR_M + 0.015
+
+
+def test_following_the_track_stays_well_within_the_error_bound():
+    retreat = TiltRetreat()
+    straight_track(retreat)
+    assert begin(retreat, yaw=deg(20.0)) is None
+    robot, poses = Robot(yaw=deg(20.0)), []
+    _commands, end = run(
+        retreat, robot, lambda r: 27.0 - 40.0 * max(0.0, 3.05 - r.x), poses=poses
+    )
+    assert end.outcome == "succeeded"
+    assert max(abs(y) for _x, y in poses) < MAX_TRACK_ERROR_M
 
 
 # ------------------------------------------------------------- when it runs
@@ -1678,3 +1764,41 @@ def test_the_absorbing_zone_is_exempt_and_the_other_still_enforced(
     x = _back_out_navigating(bridge, clock, lambda x: 27.0 - 40.0 * max(0.0, 2.55 - x))
     assert bridge.tilt_retreat_status(generation) == "succeeded"
     assert x < 2.25
+
+
+def test_sim_drift_toward_a_zone_stops_before_entering_it(sim_module, clock):
+    """Bridge, unicycle-integrated: steering slips at a 20° heading; the zone
+    beside the track is never entered, and the last command is a zero."""
+    bridge, generation, _handle = _sim_route_with_retreat(sim_module)
+    zone = (2.3, -2.22)  # the review's zone, relative to a trip at 2.55
+    bridge.objective_planner.terrain_exclusions.last_projection = ((*zone, 0.2),)
+    from test_route_progress import _sim_tick
+
+    for i in range(41):
+        clock[0] += 0.05
+        _tf(bridge, 0.5 + 0.05 * i)
+        _sim_tick(bridge)
+    clock[0] += 0.05
+    x, y, yaw = 2.55, 0.0, deg(20.0)
+    _tf(bridge, x, y, yaw, pitch_deg=-27.0)
+    _sim_tick(bridge)
+    assert bridge.tilt_retreat_status(generation) == "active"
+    sent, poses = [], []
+    for _ in range(40):
+        clock[0] += 0.2
+        bridge.pub_cmd.publish.reset_mock()
+        bridge.session_state_tick()
+        sent += _twists(bridge)
+        if bridge.tilt_retreat_status(generation) != "active":
+            break
+        command = _twists(bridge)[-1]
+        for _ in range(10):  # the steering slips: no turn
+            x += command.linear.x * 0.02 * math.cos(yaw)
+            y += command.linear.x * 0.02 * math.sin(yaw)
+            poses.append((x, y))
+        _tf(bridge, x, y, yaw, pitch_deg=-26.0)
+    assert bridge.tilt_retreat_status(generation) == "aborted"
+    assert any(c.linear.x < 0 for c in sent), "it backed out some way first"
+    assert (sent[-1].linear.x, sent[-1].angular.z) == (0.0, 0.0)
+    assert poses and min(math.dist(p, zone) for p in poses) > 2.2
+    assert "no-go zone" in bridge._nav_failure_reason
