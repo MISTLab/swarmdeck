@@ -548,7 +548,7 @@ def test_sim_unknown_monitoring_records_the_affected_goal(
             assert bridge._fail_route_progress(5, "no progress along the route")
     else:
         if event.startswith("stalled_"):
-            bridge._route_stalled_handle = handle
+            bridge._retired_route_handles = [(generation, handle)]
         outcome = error if event.endswith("result_error") else SimpleNamespace(status=0)
         bridge._goal_result(_ImmediateFuture(outcome), generation, handle)
 

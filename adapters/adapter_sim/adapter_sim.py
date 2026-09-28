@@ -220,6 +220,11 @@ ESCAPE_MAX_TILT_RAD = math.radians(8.0)
 # trip to be that zone: the same centre through the same transform, metres.
 OWN_ZONE_MATCH_M = 0.01
 
+# Cancelled FollowPath handles of one goal generation whose results are
+# awaited (RobotBridge._retire_route_handle). Each needs a watchdog failure
+# and a replacement route, so a handful covers any realistic backlog.
+MAX_RETIRED_ROUTE_HANDLES = 8
+
 # ------------------------------------------------------- Nav2 bringup recovery
 #
 # Simulation launches the bounded, state-aware navigation_startup owner, not
@@ -365,9 +370,11 @@ class RobotBridge(
         # but does not change physical no-progress or tilted recovery.
         self._nav_quiet_unknown = False
         self._nav_quiet_unknown_generation = None
-        # The FollowPath handle the route progress watchdog cancelled. Its late
-        # CANCELED result must not overwrite the failure recorded for it.
-        self._route_stalled_handle = None
+        # (generation, handle) of every FollowPath goal a watchdog cancelled
+        # (route progress, tilt guard, peer yield) whose result has not come
+        # back. A late CANCELED result must not overwrite the failure recorded
+        # for it, nor that of a later route of the same generation.
+        self._retired_route_handles: list[tuple[int, object]] = []
         self._last_drive_at = 0.0
         # Wedge escape — see ESCAPE_SPEED. `_escape_from` is the pose the failed
         # goal ended at, which is what the retreat is measured against.
@@ -833,16 +840,37 @@ class RobotBridge(
             if self._goal_handle is handle:
                 self._nav_execution_enabled = True
 
+    def _retire_route_handle(self, generation: int, handle) -> None:
+        """Remember a cancelled handle until its result settles. Caller locks.
+
+        Only the current generation's handles are kept: an older generation's
+        result is already ignored by ``_goal_result``. At most
+        ``MAX_RETIRED_ROUTE_HANDLES``; the oldest is forgotten first.
+        """
+        retired = [
+            entry
+            for entry in getattr(self, "_retired_route_handles", [])
+            if entry[0] == generation
+        ]
+        retired.append((generation, handle))
+        self._retired_route_handles = retired[-MAX_RETIRED_ROUTE_HANDLES:]
+
+    def _settle_retired_route_handle(self, handle) -> bool:
+        """Forget ``handle`` if a watchdog retired it. Caller holds the lock."""
+        retired = getattr(self, "_retired_route_handles", [])
+        for index, (_generation, candidate) in enumerate(retired):
+            if candidate is handle:
+                del retired[index]
+                return True
+        return False
+
     def _goal_result(self, future, generation: int, handle=None) -> None:
         with self._goal_lock:
-            if handle is not None and handle is getattr(
-                self, "_route_stalled_handle", None
-            ):
-                # The route progress watchdog already recorded this goal's
-                # failure and cancelled it. Its generation is still current,
-                # possibly with a replacement route in flight, so only settle
-                # the cancellation rather than relabel the outcome.
-                self._route_stalled_handle = None
+            if handle is not None and self._settle_retired_route_handle(handle):
+                # A watchdog already recorded this goal's failure and
+                # cancelled it. Its generation is still current, possibly
+                # with a replacement route in flight, so only settle the
+                # cancellation rather than relabel the outcome.
                 try:
                     status = future.result().status
                 except Exception:
@@ -1062,7 +1090,7 @@ class RobotBridge(
                 handle.cancel_goal_async()
             except Exception:
                 self._mark_nav_quiet_unknown(generation)
-            self._route_stalled_handle = handle
+            self._retire_route_handle(generation, handle)
             self.node.get_logger().warn(
                 f"[{self.id}] {reason}; cancelling the route as {kind}"
             )

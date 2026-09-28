@@ -409,6 +409,66 @@ def test_late_cancelled_result_does_not_relabel_the_yield(sim_module, clock):
     assert bridge.nav_status == "failed" and bridge._nav_failure_reason == reason
 
 
+def test_an_earlier_yields_late_cancel_cannot_relabel_a_later_yield(sim_module, clock):
+    """H1 yields; its replacement H2, same goal generation, yields too; then
+    H1's CANCELED result arrives late. Both results settle quietly."""
+    from test_route_progress import _ImmediateFuture, _submit
+
+    feed = _PeerFeed(clock)
+    bridge, generation, first = _bridge_for(
+        sim_module,
+        "robot_2",
+        SCOUT_HALF_M,
+        {"x": 0.0, "y": 0.0, "yaw": 0.0},
+        _path((0.0, 0.0), (5.0, 0.0), frame="robot_2/odom"),
+        feed,
+    )
+    feed.published["robot_3"] = (0.5, 0.0, clock[0])
+    bridge.note_link_activity()
+    bridge._watchdogs()
+    assert is_peer_yield(bridge._nav_failure_reason)
+    first.cancel_goal_async.assert_called_once()
+
+    replanned, second = _submit(
+        bridge,
+        _path((0.0, 0.0), (5.0, 0.5), frame="robot_2/odom"),
+        expected_generation=generation,
+    )
+    assert replanned == generation
+    clock[0] += 0.05
+    feed.published["robot_3"] = (0.5, 0.0, clock[0])
+    bridge._watchdogs()
+    assert bridge.nav_status == "failed"
+    later = bridge._nav_failure_reason
+    assert is_peer_yield(later)
+    second.cancel_goal_async.assert_called_once()
+
+    cancelled = NS(status=sim_module.GoalStatus.STATUS_CANCELED, result=None)
+    bridge._goal_result(_ImmediateFuture(cancelled), generation, first)
+    assert bridge.nav_status == "failed" and bridge._nav_failure_reason == later
+    bridge._goal_result(_ImmediateFuture(cancelled), generation, second)
+    assert bridge.nav_status == "failed" and bridge._nav_failure_reason == later
+    assert not bridge._nav_quiet_unknown
+    assert bridge._retired_route_handles == []
+
+
+def test_retired_route_handles_are_a_small_set_of_the_current_generation(
+    sim_module,
+):
+    from test_route_progress import _sim_bridge
+
+    bridge = _sim_bridge(sim_module)
+    bridge._retire_route_handle(4, "old")
+    handles = [f"h{index}" for index in range(10)]
+    for handle in handles:
+        bridge._retire_route_handle(5, handle)
+    limit = sim_module.MAX_RETIRED_ROUTE_HANDLES
+    assert bridge._retired_route_handles == [(5, h) for h in handles[-limit:]]
+    assert bridge._settle_retired_route_handle(handles[-1])
+    assert not bridge._settle_retired_route_handle(handles[-1])
+    assert not bridge._settle_retired_route_handle("old")
+
+
 def test_a_tilted_yield_is_not_relabelled_as_terrain_evidence(sim_module):
     from test_tilt_guard import _sim_attitude, _sim_route
 
