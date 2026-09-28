@@ -850,7 +850,11 @@ def _explore_to(clock, feed, bridge, explorer, goal, *, warm_up_s, seconds=40.0)
         mgg.serve()
         was = bridge.nav_status
         _tick(clock, feed, (bridge,), (driver,))
-        if was == "active" and is_peer_yield(bridge._nav_failure_reason):
+        if (
+            was == "active"
+            and bridge.nav_status == "failed"
+            and is_peer_yield(bridge._nav_failure_reason)
+        ):
             yields += 1
         explorer.tick()
         if bridge.nav_status == "active" and (
@@ -888,3 +892,54 @@ def test_mgg_valid_pass_beside_a_stationary_spot_completes(
     assert arrived, (bridge.nav_status, bridge._nav_failure_reason, explorer.reason)
     assert yields == 0 and routes == 1
     assert explorer.controller_replan_attempts == 0
+
+
+@pytest.mark.parametrize("spacing", [2.0, 2.4, 2.8])
+def test_cold_start_departure_past_a_staged_spot_recovers_and_completes(
+    sim_module, clock, spacing
+):
+    """Review r1: a Bunker departs at once, with only the staged Spot's first
+    pose, whose unknown velocity widens the gap. It may yield once; the hold
+    brings the second pose, and the fresh plan completes within the budget."""
+    feed = _PeerFeed(clock)
+    bridge, explorer = _exploring_bridge(
+        sim_module,
+        feed,
+        "robot_0",
+        BUNKER_HALF_M,
+        1.1365,
+        {"x": 0.0, "y": 0.0, "yaw": 0.0},
+    )
+    side = spacing / math.sqrt(2.0)
+    feed.add(_Parked("robot_3", side, side), clock[0] + 0.05)
+    feed.add(bridge, clock[0] + 0.05)
+    arrived, yields, routes = _explore_to(
+        clock, feed, bridge, explorer, (8.0, 0.0), warm_up_s=0.0
+    )
+    assert arrived, (bridge.nav_status, bridge._nav_failure_reason, explorer.reason)
+    assert yields <= 1 and routes == 1 + yields
+    assert explorer.active
+    assert explorer.controller_replan_attempts == yields
+    assert yields <= explorer.controller_replan_max_attempts
+
+
+def test_cold_start_single_pose_yield_holds_then_completes(sim_module, clock):
+    """The same recovery when the first pose certainly stops the robot: a
+    staged Spot 1.3 m abeam, seen once, 0.3 s before departure."""
+    feed = _PeerFeed(clock)
+    bridge, explorer = _exploring_bridge(
+        sim_module,
+        feed,
+        "robot_0",
+        BUNKER_HALF_M,
+        1.1365,
+        {"x": 0.0, "y": 0.0, "yaw": 0.0},
+    )
+    feed.add(_Parked("robot_3", 0.0, 1.3), clock[0] + 0.05)
+    feed.add(bridge, clock[0] + 0.05)
+    arrived, yields, routes = _explore_to(
+        clock, feed, bridge, explorer, (8.0, 0.0), warm_up_s=0.3
+    )
+    assert arrived, (bridge.nav_status, bridge._nav_failure_reason, explorer.reason)
+    assert yields == 1 and routes == 2
+    assert explorer.controller_replan_attempts == 1
