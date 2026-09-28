@@ -1361,3 +1361,30 @@ def test_exploration_replans_after_a_bounded_retreat(sim_module, clock):
     explorer.tick()
     explorer.replan_client.call_async.assert_called_once()
     assert explorer.controller_replan_attempts == 1
+
+
+# ------------------------------------------------------------------ minors
+
+
+def test_admitting_a_retreat_clears_an_outstanding_wedge_escape(sim_module, clock):
+    """One motion owner: the wedge escape never shares cmd_vel with a retreat."""
+    from test_route_progress import _sim_tick
+
+    bridge, generation, _handle = _sim_route_with_retreat(sim_module)
+    for i in range(41):
+        clock[0] += 0.05
+        _tf(bridge, 0.5 + 0.05 * i)
+        _sim_tick(bridge)
+    # An escape left armed on this goal generation.
+    bridge._escape_from = (2.5, 0.0)
+    bridge._escape_started_at = bridge._escape_progress_at = clock[0]
+    clock[0] += 0.05
+    _tf(bridge, 2.55, pitch_deg=-27.0)
+    bridge.note_link_activity()
+    bridge._watchdogs()  # the tilt guard trips; no state tick has run yet
+    assert bridge.tilt_retreat_status(generation) == "active"
+    assert bridge._escape_from is None
+    assert bridge.mode == "recover"
+    bridge.pub_cmd.publish.reset_mock()
+    bridge.escape_tick()
+    assert _twists(bridge) == []

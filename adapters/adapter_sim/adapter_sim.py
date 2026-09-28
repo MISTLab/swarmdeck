@@ -1230,6 +1230,9 @@ class RobotBridge(
             f"{math.degrees(sample.tilt):.0f}° "
             f"({retreat.path_length():.2f} m of track)"
         )
+        # The retreat is now the only motion owner: retire any wedge escape
+        # still armed, rather than rely on its own tilt check to stop it.
+        self._escape_from = None
         self.mode = "recover"
         return True
 
