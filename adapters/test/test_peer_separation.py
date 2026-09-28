@@ -1303,10 +1303,21 @@ class _ViaMgg(_FakeMgg):
 
 
 def _fleet_departure(
-    sim_module, clock, robots, *, parked_s, seconds=40.0, strict=True, phases=None
+    sim_module,
+    clock,
+    robots,
+    *,
+    parked_s,
+    seconds=40.0,
+    strict=True,
+    phases=None,
+    start_after=None,
 ):
     """``robots``: id -> (start (x, y), via points). Every robot stands
     ``parked_s`` publishing, then all start exploring at the same instant.
+
+    ``start_after`` delays some robots' exploration start (id -> seconds
+    after the common start).
 
     Returns (per-robot (arrived, collision yields, departure-priority waits,
     routes, departed_at), closest
@@ -1341,6 +1352,7 @@ def _fleet_departure(
     drivers = [entry["driver"] for entry in fleet.values()]
     for _ in range(int(round(parked_s / 0.05))):
         _tick(clock, feed, bridges, drivers)
+    delays = dict(start_after or {})
     for robot, entry in fleet.items():
         others = [e["bridge"] for r, e in fleet.items() if r != robot]
         entry["mgg"] = _ViaMgg(
@@ -1350,19 +1362,27 @@ def _fleet_departure(
             lambda others=others: [(b.pose["x"], b.pose["y"]) for b in others],
             0.931,
         )
-        entry["explorer"].start()
+        entry["started"] = False
     started = clock[0]
+    for robot, entry in fleet.items():
+        if delays.get(robot, 0.0) <= 0.0:
+            entry["explorer"].start()
+            entry["started"] = True
     closest = math.inf
     for _ in range(int(round(seconds / 0.05))):
+        for robot, entry in fleet.items():
+            if not entry["started"] and clock[0] - started >= delays[robot] - 1e-9:
+                entry["explorer"].start()
+                entry["started"] = True
         was = {}
         for robot, entry in fleet.items():
-            if not entry["arrived"]:
+            if entry["started"] and not entry["arrived"]:
                 entry["mgg"].serve()
             was[robot] = entry["bridge"].nav_status
         _tick(clock, feed, bridges, drivers)
         for robot, entry in fleet.items():
             bridge = entry["bridge"]
-            if entry["arrived"]:
+            if entry["arrived"] or not entry["started"]:
                 continue
             if was[robot] == "active" and bridge.nav_status == "failed":
                 entry["yields"] += is_peer_yield(bridge._nav_failure_reason)
@@ -1749,3 +1769,36 @@ def test_waiting_for_a_peer_that_keeps_moving_nearby_is_capped(sim_module, clock
     # Eight uncounted 4 s holds reach the 30 s cap, then three counted.
     assert waits == 8 + 3
     assert bridge.pose["x"] == 0.0, "never moved"
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "Review r3 P0, waived as a documented residual: an asynchronous start "
+        "of the higher id just as the lower id's settle expires. Needs a "
+        "departure-intent protocol and higher-rate peer state (follow-up)."
+    ),
+)
+@pytest.mark.parametrize(
+    "offset, phases",
+    [(4.1, (0.4, 0.4)), (4.5, (0.2, 0.4)), (4.55, (0.2, 0.4))],
+)
+def test_higher_id_starting_as_the_lower_ids_settle_expires_keeps_apart(
+    sim_module, clock, offset, phases
+):
+    """The follow-up's target. Two Scouts 0.70 m apart on the converging
+    curves; only robot_0 (the lower id) gets a route at first and waits its
+    turn; robot_1 gets its first route ``offset`` s later, just as robot_0's
+    settle expires. Both see the other standing and leave together; a sweep
+    of 306 offsets/phases/spacings put 12 below the 0.612 m floor (worst
+    0.537 m)."""
+    _outcome, closest = _fleet_departure(
+        sim_module,
+        clock,
+        _converging_curves(0.70),
+        parked_s=10.0,
+        seconds=30.0,
+        phases=list(phases),
+        start_after={"robot_1": offset},
+    )
+    assert closest >= 2 * SCOUT_HALF_M

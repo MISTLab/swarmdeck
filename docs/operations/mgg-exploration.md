@@ -366,6 +366,29 @@ exist only with a surveyed deployment frame
   that turns toward a peer just departing from rest near it, can converge
   in a way neither predicts until the next pose; only departures from rest
   are ordered.
+
+  **Asynchronous starts (known residual, review r3).** Departure order is
+  decided locally from 2 Hz poses, with no exchange of intent, so it cannot
+  exclude every start that is not simultaneous. The sequence:
+  1. the lower id gets a route first, beside an idle higher id, and waits
+     its turn (one 4 s hold);
+  2. just as its settle period expires and it replans, the higher id gets
+     its first route;
+  3. each sees the other known, fresh and standing, and both leave;
+  4. until the next pose (up to 0.6 s later) each predicts the other still
+     standing, and braking from then on no longer keeps them apart on
+     converging routes.
+
+  For two Scouts 0.70 m apart on the review's converging curves the
+  reviewer derived about 0.58 m; a sweep of higher-id start offsets
+  3.8–4.6 s over publication phases and 0.70/0.90 m spacings put 12 of 306
+  runs below the 0.612 m half-length sum, the worst at 0.537 m.
+  `test_higher_id_starting_as_the_lower_ids_settle_expires_keeps_apart`
+  encodes three of those cases as expected failures. A fix needs a
+  departure-intent protocol (broadcast the intent to leave, wait one
+  publication period, the highest id wins) and higher-rate peer state; it is
+  a separate follow-up. The monitor is still a strict addition over run 12,
+  which had no execution-time separation at all.
 - **Scope.** Simulation ground robots only; the ROS 1 and ROS 2 hardware
   bridges have no monitor yet. The gap is between centres with each robot
   counted by its half-length, so it is conservative across the width. A
