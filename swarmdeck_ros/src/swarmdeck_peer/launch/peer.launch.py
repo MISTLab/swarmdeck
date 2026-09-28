@@ -13,6 +13,7 @@ pose stream for every robot in one shared frame
 """
 
 import os
+import math
 import json
 from pathlib import Path
 from uuid import UUID
@@ -46,6 +47,21 @@ def reset_minimum(mission, robot):
     minimum = request.get("map_epoch")
     robot_run_id(mission, robot, minimum)
     return minimum
+
+
+def simulation_keyframe_overrides(capture_provider):
+    if capture_provider != "simulation":
+        return {}
+    spacing = float(os.environ.get("SWARMDECK_CSLAM_KEYFRAME_SPACING_M", "0.5"))
+    if not math.isfinite(spacing) or spacing <= 0:
+        raise ValueError(
+            "SWARMDECK_CSLAM_KEYFRAME_SPACING_M must be finite and positive"
+        )
+    return {
+        "frontend.keyframe_generation_ratio_distance": spacing,
+        # Whole frames: round upward so the nominal exclusion remains >=5 m.
+        "frontend.intra_loop_min_inbetween_keyframes": max(1, math.ceil(5.0 / spacing)),
+    }
 
 
 def generate_launch_description():
@@ -101,6 +117,7 @@ def generate_launch_description():
         if capture_provider == "simulation"
         else {}
     )
+    keyframe_overrides = simulation_keyframe_overrides(capture_provider)
     store_root = Path(os.environ.get("SWARMDECK_MAP_STORE", "/maps"))
     # Startup is the one point guaranteed to run before any node opens this
     # peer's stores: reclaim old missions under store_root and fold back the
@@ -136,9 +153,12 @@ def generate_launch_description():
             ),
             "frontend.odom_topic": f"/r{index}/normalized_odom",
             "frontend.pointcloud_topic": f"/r{index}/normalized_cloud",
-            "frontend.keyframe_min_subscribers": 2,
+            "frontend.keyframe_odom_min_subscribers": 3,
+            "frontend.keyframe_pointcloud_min_subscribers": 2,
             **inter_robot_overrides,
             **odometry_overrides,
+            **keyframe_overrides,
+            "backend.use_simulation_model": capture_provider == "simulation",
             "backend.max_waiting_time_sec": 30,
             # Correction TF is owned by the downstream solution adapter. The
             # experimental upstream reference-frame TF is never a second authority.

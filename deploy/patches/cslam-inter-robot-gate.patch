@@ -1,0 +1,264 @@
+diff --git a/cslam/cslam/lidar_handler_node.py b/cslam/cslam/lidar_handler_node.py
+index 39b898e..59a4ebe 100755
+--- a/cslam/cslam/lidar_handler_node.py
++++ b/cslam/cslam/lidar_handler_node.py
+@@ -269,6 +269,7 @@ class LidarHandler:
+             out_msg.robot1_keyframe_id = msg.keyframe_id
+             if success:
+                 out_msg.success = True
++                out_msg.stamp_ns = self.node.get_clock().now().nanoseconds
+                 out_msg.transform = transform
+                 diagnostics.update({
+                     "from": [out_msg.robot0_id, out_msg.robot0_keyframe_id],
+diff --git a/cslam/include/cslam/back_end/decentralized_pgo.h b/cslam/include/cslam/back_end/decentralized_pgo.h
+index 7802af7..69b6f46 100644
+--- a/cslam/include/cslam/back_end/decentralized_pgo.h
++++ b/cslam/include/cslam/back_end/decentralized_pgo.h
+@@ -40,6 +40,7 @@
+ #include "cslam/back_end/gtsam_utils.h"
+ #include "cslam/back_end/unchanged_graph.h"
+ #include "cslam/back_end/closure_diagnostics.h"
++#include "cslam/back_end/inter_robot_gate.h"
+ #include "cslam/back_end/utils/logger.h"
+ #include "cslam/back_end/utils/simulated_rendezvous.h"
+ 
+@@ -328,6 +329,8 @@ namespace cslam
+ 
+     private:
+         std::string closure_diagnostics_json_;
++        std::string cached_closure_diagnostics_json_;
++        GateParameters gate_parameters_;
+         std::shared_ptr<rclcpp::Node> node_;
+ 
+         unsigned int max_nb_robots_, robot_id_, optimization_count_;
+@@ -358,7 +361,7 @@ namespace cslam
+         bool enable_pose_timestamps_recording_;
+ 
+         std::map<std::pair<unsigned int, unsigned int>,
+-                 std::vector<gtsam::BetweenFactor<gtsam::Pose3>>>
++                 std::vector<StampedBetweenFactor>>
+             inter_robot_loop_closures_;
+ 
+         rclcpp::Subscription<cslam_common_interfaces::msg::KeyframeOdom>::SharedPtr
+diff --git a/cslam/src/back_end/decentralized_pgo.cpp b/cslam/src/back_end/decentralized_pgo.cpp
+index f43f64b..358ad76 100644
+--- a/cslam/src/back_end/decentralized_pgo.cpp
++++ b/cslam/src/back_end/decentralized_pgo.cpp
+@@ -38,6 +38,49 @@ DecentralizedPGO::DecentralizedPGO(std::shared_ptr<rclcpp::Node> &node)
+   node_->get_parameter("visualization.publishing_period_ms",
+                        visualization_period_ms_);
+ 
++  const bool simulation_model = node_->declare_parameter<bool>("backend.use_simulation_model", false);
++  const auto simulation_gate = GateParameters::simulation();
++  {
++    const double hardware = node_->declare_parameter<double>("backend.inter_robot_gate.translation_floor_m", gate_parameters_.translation_floor);
++    const double simulation = node_->declare_parameter<double>("backend.inter_robot_gate_simulation.translation_floor_m", simulation_gate.translation_floor);
++    gate_parameters_.translation_floor = simulation_model ? simulation : hardware;
++  }
++  {
++    const double hardware = node_->declare_parameter<double>("backend.inter_robot_gate.translation_sigma_per_m", gate_parameters_.translation_per_m);
++    const double simulation = node_->declare_parameter<double>("backend.inter_robot_gate_simulation.translation_sigma_per_m", simulation_gate.translation_per_m);
++    gate_parameters_.translation_per_m = simulation_model ? simulation : hardware;
++  }
++  {
++    const double hardware = node_->declare_parameter<double>("backend.inter_robot_gate.rotation_floor_rad", gate_parameters_.rotation_floor);
++    const double simulation = node_->declare_parameter<double>("backend.inter_robot_gate_simulation.rotation_floor_rad", simulation_gate.rotation_floor);
++    gate_parameters_.rotation_floor = simulation_model ? simulation : hardware;
++  }
++  {
++    const double hardware = node_->declare_parameter<double>("backend.inter_robot_gate.rotation_sigma_per_m", gate_parameters_.rotation_per_m);
++    const double simulation = node_->declare_parameter<double>("backend.inter_robot_gate_simulation.rotation_sigma_per_m", simulation_gate.rotation_per_m);
++    gate_parameters_.rotation_per_m = simulation_model ? simulation : hardware;
++  }
++  {
++    const double hardware = node_->declare_parameter<double>("backend.inter_robot_gate.max_sigma", gate_parameters_.multiplier);
++    const double simulation = node_->declare_parameter<double>("backend.inter_robot_gate_simulation.max_sigma", simulation_gate.multiplier);
++    gate_parameters_.multiplier = simulation_model ? simulation : hardware;
++  }
++  {
++    const double hardware = node_->declare_parameter<double>("backend.inter_robot_gate.max_rotation_error_rad", gate_parameters_.rotation_cap);
++    const double simulation = node_->declare_parameter<double>("backend.inter_robot_gate_simulation.max_rotation_error_rad", simulation_gate.rotation_cap);
++    gate_parameters_.rotation_cap = simulation_model ? simulation : hardware;
++  }
++  {
++    const double hardware = node_->declare_parameter<double>("backend.inter_robot_gate.pcm_translation_m", gate_parameters_.pcm_translation);
++    const double simulation = node_->declare_parameter<double>("backend.inter_robot_gate_simulation.pcm_translation_m", simulation_gate.pcm_translation);
++    gate_parameters_.pcm_translation = simulation_model ? simulation : hardware;
++  }
++  {
++    const double hardware = node_->declare_parameter<double>("backend.inter_robot_gate.pcm_rotation_rad", gate_parameters_.pcm_rotation);
++    const double simulation = node_->declare_parameter<double>("backend.inter_robot_gate_simulation.pcm_rotation_rad", simulation_gate.pcm_rotation);
++    gate_parameters_.pcm_rotation = simulation_model ? simulation : hardware;
++  }
++
+   int max_waiting_param;
+   node_->get_parameter("backend.max_waiting_time_sec", max_waiting_param);
+   max_waiting_time_sec_ = rclcpp::Duration(max_waiting_param, 0);
+@@ -131,7 +174,7 @@ DecentralizedPGO::DecentralizedPGO(std::shared_ptr<rclcpp::Node> &node)
+     for (unsigned int j = i + 1; j < max_nb_robots_; j++)
+     {
+       inter_robot_loop_closures_.insert(
+-          {{i, j}, std::vector<gtsam::BetweenFactor<gtsam::Pose3>>()});
++          {{i, j}, std::vector<StampedBetweenFactor>()});
+     }
+   }
+ 
+@@ -351,9 +394,8 @@ void DecentralizedPGO::intra_robot_loop_closure_callback(
+     gtsam::LabeledSymbol symbol_to(GRAPH_LABEL, ROBOT_LABEL(robot_id_),
+                                    msg->keyframe1_id);
+ 
+-    gtsam::BetweenFactor<gtsam::Pose3> factor =
+-        gtsam::BetweenFactor<gtsam::Pose3>(symbol_from, symbol_to, measurement,
+-                                           default_noise_model_);
++    gtsam::BetweenFactor<gtsam::Pose3> factor(symbol_from, symbol_to, measurement,
++                                default_noise_model_);
+ 
+     pose_graph_->push_back(factor);
+     RCLCPP_INFO(node_->get_logger(), "New intra-robot loop closure (%d, %d).", msg->keyframe0_id, msg->keyframe1_id);
+@@ -375,9 +417,8 @@ void DecentralizedPGO::inter_robot_loop_closure_callback(
+     unsigned char robot1_c = ROBOT_LABEL(msg->robot1_id);
+     gtsam::LabeledSymbol symbol_to(GRAPH_LABEL, robot1_c, msg->robot1_keyframe_id);
+ 
+-    gtsam::BetweenFactor<gtsam::Pose3> factor =
+-        gtsam::BetweenFactor<gtsam::Pose3>(symbol_from, symbol_to, measurement,
+-                                           default_noise_model_);
++    StampedBetweenFactor factor(symbol_from, symbol_to, measurement,
++                                default_noise_model_, msg->stamp_ns);
+ 
+     inter_robot_loop_closures_[{std::min(msg->robot0_id, msg->robot1_id),
+                                 std::max(msg->robot0_id, msg->robot1_id)}]
+@@ -802,7 +843,8 @@ DecentralizedPGO::aggregate_pose_graphs()
+         {
+           if (estimates->exists(factor.key1()) &&
+               estimates->exists(factor.key2()) &&
+-              added_loop_closures.count({factor.key1(), factor.key2()}) == 0)
++              (inter_robot_factor(factor) ||
++               added_loop_closures.count({factor.key1(), factor.key2()}) == 0))
+           {
+             graph->push_back(factor);
+             added_loop_closures.insert({factor.key1(), factor.key2()});
+@@ -829,7 +871,8 @@ DecentralizedPGO::aggregate_pose_graphs()
+       {
+         if (estimates->exists(factor->key1()) &&
+             estimates->exists(factor->key2()) &&
+-            added_loop_closures.count({factor->key1(), factor->key2()}) == 0)
++            (inter_robot_factor(*factor) ||
++             added_loop_closures.count({factor->key1(), factor->key2()}) == 0))
+         {
+           graph->push_back(factor);
+           added_loop_closures.insert({factor->key1(), factor->key2()});
+@@ -1054,14 +1097,21 @@ void DecentralizedPGO::broadcast_tf_callback()
+ }
+ 
+ gtsam::Values
+-DecentralizedPGO::optimize(const gtsam::NonlinearFactorGraph::shared_ptr &graph,
++DecentralizedPGO::optimize(const gtsam::NonlinearFactorGraph::shared_ptr &input_graph,
+                            const gtsam::Values::shared_ptr &initial)
+ {
+   gtsam::Values result;
++  auto graph = input_graph;
++  auto joint_initial = initial;
+   if (enable_logs_){
+     logger_->start_timer();
+   }
+   try{
++    auto gated = gate_inter_robot_closures(*input_graph, gate_parameters_);
++    graph = boost::make_shared<gtsam::NonlinearFactorGraph>(gated.graph);
++    joint_initial = boost::make_shared<gtsam::Values>(gated.reference);
++    RCLCPP_INFO(node_->get_logger(), "Inter-robot gate pre-solve %.3f ms decisions=%s",
++                gated.pre_solve_ms, gated.decisions.c_str());
+     gtsam::GncParams<gtsam::LevenbergMarquardtParams> params;
+     // GNC may reject loop closures, never the odometry chain or its priors.
+     // Otherwise a mutually consistent alias cluster can discard a single
+@@ -1091,9 +1141,10 @@ DecentralizedPGO::optimize(const gtsam::NonlinearFactorGraph::shared_ptr &graph,
+     }
+     params.setKnownInliers(known_inliers);
+     gtsam::GncOptimizer<gtsam::GncParams<gtsam::LevenbergMarquardtParams>>
+-        optimizer(*graph, *initial, params);
++        optimizer(*graph, *joint_initial, params);
+     result = optimizer.optimize();
+-    closure_diagnostics_json_ = closure_diagnostics(*graph, optimizer.getWeights());
++    closure_diagnostics_json_ = closure_diagnostics(*graph, optimizer.getWeights(),
++                                                    gated.decisions, gated.pre_solve_ms, gated.trusted_diagnostics);
+     optimization_succeeded_ = true;
+   }
+   catch (const std::exception &e)
+@@ -1148,6 +1199,7 @@ void DecentralizedPGO::start_optimization()
+                                optimization_inputs_.second,
+                                optimization_epochs_, origin_robot_id_)) {
+     // Consumers rely on periodic reports for deferred adoption and recovery.
++    closure_diagnostics_json_ = cached_closure_diagnostics_json_;
+     share_optimized_estimates(unchanged_graph_.result());
+     optimizer_state_ = OptimizerState::IDLE;
+     return;
+@@ -1222,11 +1274,17 @@ void DecentralizedPGO::check_result_and_finish_optimization()
+     }
+     optimization_count_++;
+     if (optimization_succeeded_) {
++      cached_closure_diagnostics_json_ = closure_diagnostics_json_;
+       unchanged_graph_.remember(optimization_inputs_.first,
+                                 optimization_inputs_.second,
+                                 optimization_epochs_, origin_robot_id_, result);
+     }
+ 
++    // A failed pre-solve has no consistent reference; never publish a fallback.
++    if (!optimization_succeeded_) {
++      optimizer_state_ = OptimizerState::IDLE;
++      return;
++    }
+     // Share results
+     share_optimized_estimates(result);
+     optimizer_state_ = OptimizerState::IDLE;
+diff --git a/cslam/src/back_end/gtsam_utils.cpp b/cslam/src/back_end/gtsam_utils.cpp
+index c207f1e..3c749f1 100644
+--- a/cslam/src/back_end/gtsam_utils.cpp
++++ b/cslam/src/back_end/gtsam_utils.cpp
+@@ -1,4 +1,5 @@
+ #include "cslam/back_end/gtsam_utils.h"
++#include "cslam/back_end/stamped_between_factor.h"
+ 
+ namespace cslam {
+ 
+@@ -72,6 +73,8 @@ gtsam_factors_to_msg(const gtsam::NonlinearFactorGraph &factors) {
+       edge_msg.key_to.robot_id = ROBOT_ID(key_to.label());
+       edge_msg.key_to.keyframe_id = key_to.index();
+ 
++      if (const auto* stamped = dynamic_cast<const StampedBetweenFactor*>(factor.get()))
++        edge_msg.stamp_ns = stamped->stamp_ns;
+       edge_msg.measurement = gtsam_pose_to_msg(factor->measured());
+ 
+       gtsam::SharedNoiseModel model = factor->noiseModel();
+@@ -138,8 +141,7 @@ gtsam::NonlinearFactorGraph::shared_ptr edges_msg_to_gtsam(
+         e.noise_std[4], e.noise_std[5];
+     auto noise_model = gtsam::noiseModel::Diagonal::Sigmas(sigmas);
+ 
+-    gtsam::BetweenFactor<gtsam::Pose3> factor(symbol_from, symbol_to, pose,
+-                                              noise_model);
++    StampedBetweenFactor factor(symbol_from, symbol_to, pose, noise_model, e.stamp_ns);
+     graph->push_back(factor);
+   }
+   return graph;
+diff --git a/cslam_interfaces/cslam_common_interfaces/msg/InterRobotLoopClosure.msg b/cslam_interfaces/cslam_common_interfaces/msg/InterRobotLoopClosure.msg
+index 09852e8..03624dd 100644
+--- a/cslam_interfaces/cslam_common_interfaces/msg/InterRobotLoopClosure.msg
++++ b/cslam_interfaces/cslam_common_interfaces/msg/InterRobotLoopClosure.msg
+@@ -12,3 +12,6 @@ string mission_id
+ uint32 publisher_robot_id
+ uint64 map_epoch
+ uint64[] robot_map_epochs
++
++# Immutable registration time; propagated through collected graphs.
++uint64 stamp_ns
+diff --git a/cslam_interfaces/cslam_common_interfaces/msg/PoseGraphEdge.msg b/cslam_interfaces/cslam_common_interfaces/msg/PoseGraphEdge.msg
+index 2a733ee..cb09ff7 100644
+--- a/cslam_interfaces/cslam_common_interfaces/msg/PoseGraphEdge.msg
++++ b/cslam_interfaces/cslam_common_interfaces/msg/PoseGraphEdge.msg
+@@ -3,4 +3,6 @@ MultiRobotKey key_to
+ 
+ geometry_msgs/Pose measurement
+ 
+-float64[6] noise_std
+\ No newline at end of file
++float64[6] noise_std
++# Immutable registration time; propagated through collected graphs.
++uint64 stamp_ns

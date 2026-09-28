@@ -1,4 +1,5 @@
 #include <cslam/back_end/decentralized_pgo.h>
+#include "configured_noise.h"
 #include <algorithm>
 #include <cassert>
 #include <iostream>
@@ -6,7 +7,7 @@
 using namespace cslam;
 
 std::shared_ptr<rclcpp::Node> make_node(const std::string &name = "graph_inliers_test") {
-  auto node = std::make_shared<rclcpp::Node>(name, "/r0");
+  auto node = std::make_shared<rclcpp::Node>(name, "/r0", test_model_options());
   node->declare_parameter<int>("max_nb_robots", 2);
   node->declare_parameter<int>("robot_id", 0);
   node->declare_parameter<int64_t>("swarmdeck.map_epoch", 0);
@@ -71,6 +72,7 @@ bool two_robot_inliers(DecentralizedPGO &manager) {
   graph->emplace_shared<gtsam::BetweenFactor<gtsam::Pose3>>(
       key(0, 200), key(1, 201), false_inter_robot, manager.default_noise_model_);
   manager.optimization_succeeded_ = false;
+  configured_noise(manager, *graph);
   const auto result = manager.optimize(graph, initial);
   assert(manager.optimization_succeeded_);
   int violations[2] = {0, 0};
@@ -173,6 +175,7 @@ bool slope_keeps_odometry_attitude() {
   manager.odometry_pose_estimates_->insert(odometry);
   add_odometry(*manager.pose_graph_, odometry, 0, manager.default_noise_model_);
   *manager.current_pose_estimates_ = odometry;
+  configured_noise(manager, *manager.pose_graph_);
   manager.start_optimization();
   manager.optimization_result_.wait();
   const auto result = manager.optimization_result_.get();
@@ -224,8 +227,10 @@ bool closures_cannot_tilt_chains() {
   manager.current_neighbors_ids_.robots.ids = {1};
   manager.connected_robots_.insert(1);
   manager.received_pose_graphs_connectivity_[1] = {0};
+  configured_noise(manager, *graph1);
   manager.other_robots_graph_and_estimates_[1] = {
       graph1, boost::make_shared<gtsam::Values>(odometry1)};
+  configured_noise(manager, *manager.pose_graph_);
   manager.start_optimization();
   manager.optimization_result_.wait();
   const auto result = manager.optimization_result_.get();
@@ -266,6 +271,7 @@ int main(int argc, char** argv) {
         key(300 + i), key(100 + i), alias, manager.default_noise_model_);
   }
   *manager.current_pose_estimates_ = *manager.odometry_pose_estimates_;
+  configured_noise(manager, *manager.pose_graph_);
   manager.start_optimization();
   manager.optimization_result_.wait();
   const auto result = manager.optimization_result_.get();
@@ -282,6 +288,7 @@ int main(int argc, char** argv) {
     max_rotation = std::max(max_rotation, rotation);
     if (translation > 0.1 || rotation > M_PI / 180) ++violations;
   }
+  std::cout << "Alias diagnostics: " << manager.closure_diagnostics_json_ << std::endl;
   std::cout << "400 keyframes, 6 false closures: odometry violations=" << violations
             << ", max translation=" << max_translation
             << " m, max rotation=" << max_rotation * 180 / M_PI << " deg" << std::endl;

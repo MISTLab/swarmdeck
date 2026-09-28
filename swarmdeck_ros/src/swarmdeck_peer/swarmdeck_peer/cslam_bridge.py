@@ -76,6 +76,7 @@ from autonomy.cslam import (
     remove_stale_unique_temporaries,
     write_unique_temporary,
 )
+from autonomy.cslam_diagnostics import persist_solution_diagnostics
 from autonomy.mapping import CorrectionAwareMapper, SubmapStore
 from autonomy.map_epochs import (
     GRAPH_SOLUTION_FILE,
@@ -416,6 +417,25 @@ def closure_rejection_status(core, snapshot):
     return counters
 
 
+def backend_counter_status(core, snapshot):
+    """Only this backend's current mission/epoch can supply status counters."""
+    if not isinstance(snapshot, dict) or (
+        snapshot.get("mission_id"),
+        snapshot.get("map_epoch"),
+        snapshot.get("robot_id"),
+    ) != (core.mission_id, core.map_epoch, core.robot_index):
+        return None
+    counters = snapshot.get("counters")
+    if not isinstance(counters, dict) or any(
+        key not in {"pre_solve_failures", "missing_keyframe0_skips"}
+        or type(value) is not int
+        or value < 0
+        for key, value in counters.items()
+    ):
+        return None
+    return counters
+
+
 def planning_product_root(peer_root):
     """Storage selection only: epoch fencing always uses the real peer root."""
     enabled = os.environ.get("SWARMDECK_MOLA_PLANNER_MAPS", "true").lower() == "true"
@@ -661,7 +681,15 @@ class Bridge(Node):
         ) = self.solution_results_deferred = 0
         self.closure_candidates = self.verified_closures = 0
         self.rejected_closures = 0
+        self.backend_status_counts = None
+        self.create_subscription(
+            String,
+            "cslam/backend_status",
+            self.backend_status,
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
+        )
         self.closure_rejection_counts = None
+        self._last_solution_diagnostics = {}
         self.create_subscription(
             String,
             "cslam/closure_rejections",
@@ -1359,6 +1387,22 @@ class Bridge(Node):
         """
 
         self.solution_results_received += 1
+        if (
+            getattr(msg, "closure_diagnostics_json", "")
+            and msg.mission_id == self.core.mission_id
+        ):
+            try:
+                persist_solution_diagnostics(
+                    self.root,
+                    self.core.run_id,
+                    msg,
+                    self._replace_if_current,
+                    last_written=self._last_solution_diagnostics,
+                )
+            except (ValueError, OSError, MapEpochRetired) as error:
+                self.get_logger().warning(
+                    f"Could not persist solver diagnostics: {error}"
+                )
         previous_order = self.core.solver_order
         previous_epochs = self.core.peer_epoch_revision
         previous_rejected = self.core.solution_results_rejected_inconsistent
@@ -1407,6 +1451,16 @@ class Bridge(Node):
             removed = self.closures_by_peer.pop(peer, 0)
             self.verified_closures = max(0, self.verified_closures - removed)
             self._product_memo.clear()
+
+    def backend_status(self, message):
+        try:
+            if len(message.data) > 4096:
+                return
+            snapshot = json.loads(message.data)
+            if backend_counter_status(self.core, snapshot) is not None:
+                self.backend_status_counts = snapshot
+        except (TypeError, ValueError):
+            return
 
     def closure_rejections(self, message):
         try:
@@ -1775,6 +1829,9 @@ class Bridge(Node):
             "inter_robot_closure_candidates": self.closure_candidates,
             "inter_robot_closures_verified": self.verified_closures,
             "inter_robot_closures_rejected": self.rejected_closures,
+            "backend_status_counters": backend_counter_status(
+                self.core, getattr(self, "backend_status_counts", None)
+            ),
             "closure_rejection_counters": closure_rejection_status(
                 self.core, getattr(self, "closure_rejection_counts", None)
             ),
