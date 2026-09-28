@@ -67,6 +67,13 @@ from adapters.navigation_result import (
 )
 from adapters.route_progress import route_progress_tick
 from adapters.tilt_guard import AttitudeSample, bridge_tilt_guard, roll_pitch_of
+from adapters.tilt_retreat import (
+    RetreatCommand,
+    RetreatEnd,
+    TiltRetreat,
+    is_ground_platform,
+    is_recoverable_tilt_limit,
+)
 
 from sim_cslam import (
     SLAM_GRAPHS,
@@ -358,6 +365,12 @@ class RobotBridge(
         self._escape_from: tuple[float, float] | None = None
         self._escape_started_at = 0.0
         self._escape_progress_at = 0.0
+        # Tilt retreat: breadcrumbs of the driven track, and backing out along
+        # them after a recoverable tilt failure. Ground robots only; see
+        # adapters/tilt_retreat.py. The guard is built here, before the TF
+        # callback that records crumbs can race the watchdog to build it.
+        self._tilt_retreat = TiltRetreat() if is_ground_platform(spec) else None
+        bridge_tilt_guard(self)
         # Nav2 bringup recovery — see NAV_READY_GRACE_S.
         self._nav_down_since = 0.0
         self._nav_recovered_at = 0.0
@@ -439,6 +452,14 @@ class RobotBridge(
             }
             # Kept apart from the pose, which robot_state reports as it is.
             self._odom_roll_pitch = roll_pitch_of(t.rotation)
+            retreat = getattr(self, "_tilt_retreat", None)
+            if retreat is not None:
+                retreat.record(
+                    t.translation.x,
+                    t.translation.y,
+                    AttitudeSample(0.0, 0.0, *self._odom_roll_pitch).tilt,
+                    bridge_tilt_guard(self).limit,
+                )
 
     def map_pose(self) -> dict[str, float]:
         pose = self._odom_to_base or self._odom_topic_pose
@@ -693,6 +714,10 @@ class RobotBridge(
                 return None
             if expected_generation is None:
                 self._cancel_nav()
+            else:
+                # A recovery route is planned from where a retreat ended;
+                # one arriving earlier must never share cmd_vel with it.
+                self._stop_tilt_retreat("superseded by a new route")
             generation = self._goal_generation
             self._hold_goal_motion()
             try:
@@ -894,11 +919,18 @@ class RobotBridge(
                 )
                 tilt_failure = True
             if not self._nav_quiet_unknown and (tilted or tilt_failure):
-                self.node.get_logger().warn(
-                    f"[{self.id}] skipping wedge escape: "
-                    + ("tilt failure" if tilt_failure else "roll or pitch exceeds 8°")
-                    + "; leaving recovery to the planner"
-                )
+                # A recoverable tilt-limit failure backs out along the track
+                # instead (tilt_retreat_tick); anything else stays put.
+                if not (tilt_failure and self._begin_tilt_retreat(generation, reason)):
+                    self.node.get_logger().warn(
+                        f"[{self.id}] skipping wedge escape: "
+                        + (
+                            "tilt failure"
+                            if tilt_failure
+                            else "roll or pitch exceeds 8°"
+                        )
+                        + "; leaving recovery to the planner"
+                    )
                 if tilted and not tilt_failure:
                     self._nav_failure_reason = (
                         f"{reason}; tilted recovery; replanning"
@@ -1113,6 +1145,131 @@ class RobotBridge(
                 return
             self.pub_cmd.publish(command)
 
+    # -- tilt retreat --------------------------------------------------
+    #
+    # Operator decision (2026-09-27): a ground robot tipped past its tilt
+    # limit backs out by itself, slowly, along its own recent track, rather
+    # than wait inside its tilt-trip no-go zone. The logic is ROS-free in
+    # adapters/tilt_retreat.py; this bridge feeds it TF poses, drives its
+    # commands straight to cmd_vel like the wedge escape (Nav2's costmap and
+    # critics refuse a tilted start), and reports how it ended.
+
+    def tilt_retreat_status(self, generation) -> str | None:
+        """``active``, or how the retreat begun for ``generation`` ended."""
+        retreat = getattr(self, "_tilt_retreat", None)
+        return None if retreat is None else retreat.status(generation)
+
+    def _begin_tilt_retreat(self, generation: int, reason) -> bool:
+        """Start backing out after a recoverable tilt-limit failure.
+
+        Called from _finish_goal under the goal lock. False leaves the
+        existing behaviour: stopped, recovery left to the planner.
+        """
+        retreat = getattr(self, "_tilt_retreat", None)
+        if retreat is None or not is_recoverable_tilt_limit(reason):
+            return False
+        base = getattr(self, "_odom_to_base", None)
+        attitude = self._attitude_sample()
+        if base is None or attitude is None:
+            return False
+        guard = bridge_tilt_guard(self)
+        if guard.terminal > 0 and attitude.tilt >= guard.terminal:
+            return False
+        refusal = retreat.begin(
+            time.monotonic(),
+            base["x"],
+            base["y"],
+            base["yaw"],
+            attitude.tilt,
+            generation,
+            limit=guard.limit,
+            terminal=guard.terminal,
+        )
+        if refusal is not None:
+            self.node.get_logger().warn(f"[{self.id}] no tilt retreat: {refusal}")
+            return False
+        self.node.get_logger().warn(
+            f"[{self.id}] tilt retreat: backing out along its track from tilt "
+            f"{math.degrees(attitude.tilt):.0f}° "
+            f"({retreat.path_length():.2f} m of track)"
+        )
+        self.mode = "recover"
+        return True
+
+    def _stop_tilt_retreat(self, reason: str) -> None:
+        """End a retreat for a new command or route. Caller holds the lock."""
+        retreat = getattr(self, "_tilt_retreat", None)
+        end = retreat.stop(reason) if retreat is not None else None
+        if end is None:
+            return
+        self.pub_cmd.publish(Twist())
+        if self.mode == "recover":
+            self.mode = "idle"
+        self.node.get_logger().warn(
+            f"[{self.id}] tilt retreat aborted: {end.summary()}"
+        )
+
+    def _tilt_retreat_peers(self) -> list[tuple[float, float]]:
+        coordinator = getattr(getattr(self, "exploration", None), "coordinator", None)
+        read = getattr(coordinator, "peer_positions_in_map", None)
+        return read() if callable(read) else []
+
+    def tilt_retreat_tick(self) -> None:
+        """Drive one cycle of the retreat. Called from the adapter's main loop."""
+        retreat = getattr(self, "_tilt_retreat", None)
+        if retreat is None or not retreat.active:
+            return
+        with self._goal_lock:
+            if retreat.status(self._goal_generation) != "active":
+                self._stop_tilt_retreat("goal ownership changed")
+                return
+            base = getattr(self, "_odom_to_base", None)
+            attitude = self._attitude_sample()
+            pose = (
+                (None, None, None)
+                if base is None
+                else (base["x"], base["y"], base["yaw"])
+            )
+            step = retreat.tick(
+                time.monotonic(),
+                *pose,
+                None if attitude is None else attitude.tilt,
+                peers=self._tilt_retreat_peers(),
+            )
+            if isinstance(step, RetreatCommand):
+                command = Twist()
+                command.linear.x = step.linear
+                command.angular.z = step.angular
+                self.pub_cmd.publish(command)
+            elif isinstance(step, RetreatEnd):
+                self._tilt_retreat_ended(step)
+
+    def _tilt_retreat_ended(self, end: RetreatEnd) -> None:
+        """Stop, log, and on an abort alert through the failure reason."""
+        self.pub_cmd.publish(Twist())
+        if self.mode == "recover":
+            self.mode = "idle"
+        text = f"[{self.id}] tilt retreat {end.outcome}: {end.summary()}"
+        if end.outcome == "succeeded":
+            self.node.get_logger().info(text)
+            return
+        self.node.get_logger().warn(text)
+        if self.nav_status != "failed":
+            return
+        if end.outcome == "terminal":
+            # The guard's terminal form, so recovery stops as it always has.
+            terminal = math.degrees(bridge_tilt_guard(self).terminal)
+            self._nav_failure_reason = (
+                f"tilt {end.end_tilt_deg:.0f}° exceeds the {terminal:.0f}° "
+                "terminal limit during the tilt retreat"
+            )
+        else:
+            # Still the recoverable form: the robot waits, stopped, for the
+            # planner as before; the changed reason re-raises the alert.
+            self._nav_failure_reason = (
+                f"{self._nav_failure_reason}; tilt retreat aborted: {end.reason}"
+            )[:512]
+
     def _cancel_nav(self) -> int:
         with self._goal_lock:
             self._hold_goal_motion()
@@ -1129,6 +1286,7 @@ class RobotBridge(
             # Every operator command that supersedes what the robot is doing
             # comes through here, so an escape can never outlive operator input.
             self._clear_escape()
+            self._stop_tilt_retreat("superseded by a new command")
             return self._goal_generation
 
     def stop(self) -> None:
@@ -1223,6 +1381,7 @@ class RobotBridge(
 
     def session_state_tick(self) -> None:
         self.escape_tick()
+        self.tilt_retreat_tick()
 
     def route_progress_watchdog(self) -> bool:
         """Cancel a FollowPath goal whose progress along the route stalled."""

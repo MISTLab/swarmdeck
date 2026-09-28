@@ -1,0 +1,393 @@
+"""Tilt retreat: back a tilted ground robot out along its own recent track.
+
+Operator decision (2026-09-27): "Back out automatically." diag-gate (SubT
+hangar gate): a Scout climbing the rubble apron tilted to 27°. Its way ahead
+lay inside its own tilt-trip no-go zone, and MGG refused a straight reverse on
+the first 0.25 m (cross-slope 25.4° > 18°). The adapter skipped the wedge
+escape, waited 600 s for the zone to expire, and retripped at once.
+
+So a recoverable tilt failure (past ``tilt_limit_deg``, below the terminal
+limit) now backs the robot out, slowly, over ground it held level-ish on the
+way in. This deliberately allows motion above the tilt limit, and only this:
+
+- The track is breadcrumbs of the driven pose, one per ``CRUMB_SPACING_M`` of
+  travel over the last ``TRACK_LENGTH_M``, recorded only while the tilt is
+  below the limit. A gap wider than ``TRACK_GAP_M`` between the last crumb and
+  the next level pose (a teleport, a map reset, a stretch driven over the
+  limit) restarts it.
+- The retreat reverses at ``RETREAT_SPEED_M_S`` in the robot's own frame,
+  steering pure-pursuit style along the crumbs backwards, curvature capped at
+  ``MAX_CURVATURE``, for at most ``RETREAT_PATH_M`` of track.
+- It succeeds at ``SUCCESS_TILT_DEG`` or less after ``SUCCESS_MIN_RETRACED_M``
+  of track, or at the end of its track below the limit. It aborts (stops) on a
+  tilt ``TILT_RISE_ABORT_DEG`` above its start, no progress along the track for
+  ``NO_PROGRESS_S``, contact, a peer within ``PEER_CLEARANCE_M`` of the next
+  crumb, ``TIMEOUT_S`` in all, or the end of its track still past the limit.
+  The terminal tilt ends it as the terminal failure it is.
+- At most ``MAX_RETREATS_PER_SPOT`` retreats start within ``SPOT_RADIUS_M`` of
+  one trip location, for as long as this object lives.
+
+Nothing here imports ROS. A bridge feeds ``record`` with every pose sample,
+calls ``begin`` from its tilt failure, sends each ``tick``'s ``RetreatCommand``
+on its low-level velocity path (never Nav2, whose costmap and critics refuse a
+tilted start), and stops the robot on a ``RetreatEnd``. Only ground robots
+retreat this way; see ``is_ground_platform``.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+import math
+import re
+import threading
+
+CRUMB_SPACING_M = 0.1
+TRACK_LENGTH_M = 5.0
+TRACK_GAP_M = 0.5
+RETREAT_SPEED_M_S = 0.15
+RETREAT_PATH_M = 2.0
+LOOKAHEAD_M = 0.25
+MAX_CURVATURE = 1.0  # 1/m
+SUCCESS_TILT_DEG = 15.0
+SUCCESS_MIN_RETRACED_M = 0.3
+TILT_RISE_ABORT_DEG = 2.0
+NO_PROGRESS_S = 3.0
+# Less than this much further along the track in NO_PROGRESS_S is no progress.
+PROGRESS_M = 0.02
+PEER_CLEARANCE_M = 0.8
+TIMEOUT_S = 20.0
+MAX_RETREATS_PER_SPOT = 2
+SPOT_RADIUS_M = 1.5
+# The end of the track counts as reached this close to it, along the track.
+END_TOLERANCE_M = 0.05
+
+# The tilt guard's recoverable limit form (adapters.tilt_guard), which alone
+# starts a retreat; its terminal and rising forms do not.
+RECOVERABLE_LIMIT_PATTERN = re.compile(
+    r"\btilt \d+° past the \d+° limit \([^;]*\); replanning\b"
+)
+
+
+def is_recoverable_tilt_limit(reason) -> bool:
+    """Whether ``reason`` is the tilt guard's recoverable limit failure."""
+    return isinstance(reason, str) and bool(RECOVERABLE_LIMIT_PATTERN.search(reason))
+
+
+def is_ground_platform(spec) -> bool:
+    """Whether a platform drives on the ground. Aerial specs carry ``flight``."""
+    return getattr(spec, "flight", None) is None
+
+
+@dataclass(frozen=True)
+class RetreatCommand:
+    """One velocity command in the robot's frame; ``linear`` < 0 is reverse."""
+
+    linear: float
+    angular: float
+
+
+@dataclass(frozen=True)
+class RetreatEnd:
+    """How a retreat ended: ``succeeded``, ``aborted`` or ``terminal``."""
+
+    outcome: str
+    reason: str
+    retraced_m: float
+    start_tilt_deg: float
+    end_tilt_deg: float | None
+
+    def summary(self) -> str:
+        end = "unknown" if self.end_tilt_deg is None else f"{self.end_tilt_deg:.0f}°"
+        return (
+            f"{self.reason}; retraced {self.retraced_m:.2f} m, "
+            f"tilt {self.start_tilt_deg:.0f}° -> {end}"
+        )
+
+
+def _finite(*values) -> bool:
+    try:
+        return all(math.isfinite(float(v)) for v in values)
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+class TiltRetreat:
+    """Breadcrumbs of one ground robot, and at most one retreat along them.
+
+    ``record`` may run on another thread than ``begin``/``tick``/``stop``.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._track: deque[tuple[float, float]] = deque()
+        self._track_length = 0.0
+        self._track_epoch = 0
+        # [x, y, retreats started] per trip location.
+        self._spots: list[list[float]] = []
+        self._active = False
+        self._generation = None
+        self._outcome = None
+
+    # -------------------------------------------------------- breadcrumbs
+
+    def record(self, x, y, tilt, limit) -> None:
+        """One pose sample; kept as a crumb when level-ish and far enough on."""
+        with self._lock:
+            if self._active or not _finite(x, y, tilt, limit):
+                return
+            if limit <= 0.0 or tilt >= limit:
+                return
+            here = (float(x), float(y))
+            if not self._track:
+                self._track.append(here)
+                return
+            moved = math.dist(self._track[-1], here)
+            if moved > TRACK_GAP_M:
+                self._clear_track()
+                self._track.append(here)
+                return
+            if moved < CRUMB_SPACING_M:
+                return
+            self._track.append(here)
+            self._track_length += moved
+            while len(self._track) > 1 and self._track_length > TRACK_LENGTH_M:
+                oldest = self._track.popleft()
+                self._track_length -= math.dist(oldest, self._track[0])
+
+    def reset_track(self) -> None:
+        """Forget the track, e.g. after a map reset."""
+        with self._lock:
+            self._clear_track()
+
+    def track(self) -> list[tuple[float, float]]:
+        with self._lock:
+            return list(self._track)
+
+    def _clear_track(self):
+        self._track.clear()
+        self._track_length = 0.0
+        self._track_epoch += 1
+
+    # ------------------------------------------------------------ retreat
+
+    def status(self, generation) -> str | None:
+        """``active`` or the outcome of the retreat begun for ``generation``."""
+        with self._lock:
+            if generation is None or generation != self._generation:
+                return None
+            return "active" if self._active else self._outcome
+
+    @property
+    def active(self) -> bool:
+        return self._active
+
+    def begin(self, now, x, y, yaw, tilt, generation, *, limit, terminal):
+        """Start backing out from a trip; None when started, else why not."""
+        with self._lock:
+            if self._active:
+                return "a retreat is already in progress"
+            if not _finite(now, x, y, yaw, tilt):
+                return "pose or attitude unavailable"
+            here = (float(x), float(y))
+            spot = next(
+                (s for s in self._spots if math.dist(s[:2], here) <= SPOT_RADIUS_M),
+                None,
+            )
+            if spot is not None and spot[2] >= MAX_RETREATS_PER_SPOT:
+                return (
+                    f"already {MAX_RETREATS_PER_SPOT} retreats within "
+                    f"{SPOT_RADIUS_M:.1f} m of this trip"
+                )
+            path, crumbs_left = [here], []
+            length = 0.0
+            for index in range(len(self._track) - 1, -1, -1):
+                crumb = self._track[index]
+                step = math.dist(path[-1], crumb)
+                if step < 0.01:
+                    crumbs_left[-1:] = [index] if crumbs_left else []
+                    continue
+                if length + step >= RETREAT_PATH_M:
+                    f = (RETREAT_PATH_M - length) / step
+                    path.append(tuple(a + (b - a) * f for a, b in zip(path[-1], crumb)))
+                    # Passing this point leaves crumb ``index`` still behind.
+                    crumbs_left.append(index + 1)
+                    break
+                path.append(crumb)
+                length += step
+                crumbs_left.append(index)
+            if len(path) < 2:
+                return "no recorded track to back out along"
+            if spot is None:
+                spot = [here[0], here[1], 0]
+                self._spots.append(spot)
+            spot[2] += 1
+            arc = [0.0]
+            for a, b in zip(path, path[1:]):
+                arc.append(arc[-1] + math.dist(a, b))
+            self._path, self._arc, self._crumbs_left = path, arc, crumbs_left
+            self._begun_epoch = self._track_epoch
+            self._generation = generation
+            self._outcome = None
+            self._started = self._progress_at = float(now)
+            self._progress_s = self._retraced = 0.0
+            self._start_tilt = float(tilt)
+            self._limit, self._terminal = float(limit), float(terminal)
+            self._active = True
+            return None
+
+    def path_length(self) -> float:
+        with self._lock:
+            return self._arc[-1] if self._active else 0.0
+
+    def stop(self, reason) -> RetreatEnd | None:
+        """End an active retreat from outside (a new command, a new route)."""
+        with self._lock:
+            if not self._active:
+                return None
+            return self._end("aborted", reason, None)
+
+    def tick(self, now, x, y, yaw, tilt, *, peers=(), contact=None):
+        """The next command, a ``RetreatEnd``, or None when not retreating."""
+        with self._lock:
+            if not self._active:
+                return None
+            if not _finite(now, x, y, yaw, tilt):
+                return self._end("aborted", "pose or attitude unavailable", None)
+            tilt = float(tilt)
+            if self._terminal > 0.0 and tilt >= self._terminal:
+                return self._end(
+                    "terminal",
+                    f"tilt {math.degrees(tilt):.0f}° reached the "
+                    f"{math.degrees(self._terminal):.0f}° terminal limit",
+                    tilt,
+                )
+            if tilt > self._start_tilt + math.radians(TILT_RISE_ABORT_DEG):
+                return self._end(
+                    "aborted",
+                    f"tilt rose to {math.degrees(tilt):.0f}° from "
+                    f"{math.degrees(self._start_tilt):.0f}°",
+                    tilt,
+                )
+            if contact:
+                return self._end("aborted", "contact", tilt)
+            here = (float(x), float(y))
+            s = self._project(here)
+            self._retraced = s
+            if s > self._progress_s + PROGRESS_M:
+                self._progress_s, self._progress_at = s, float(now)
+            total = self._arc[-1]
+            if tilt <= math.radians(SUCCESS_TILT_DEG) and s >= SUCCESS_MIN_RETRACED_M:
+                return self._end(
+                    "succeeded",
+                    f"tilt down to {math.degrees(tilt):.0f}°",
+                    tilt,
+                )
+            if s >= total - END_TOLERANCE_M:
+                if tilt < self._limit:
+                    return self._end(
+                        "succeeded", "reached the end of its recorded track", tilt
+                    )
+                return self._end(
+                    "aborted",
+                    "reached the end of its recorded track still past the limit",
+                    tilt,
+                )
+            if now - self._started > TIMEOUT_S:
+                return self._end(
+                    "aborted", f"no success within {TIMEOUT_S:.0f} s", tilt
+                )
+            if now - self._progress_at > NO_PROGRESS_S:
+                return self._end(
+                    "aborted",
+                    f"no progress along its track for {NO_PROGRESS_S:.0f} s",
+                    tilt,
+                )
+            following = next(
+                (p for p, a in zip(self._path, self._arc) if a > s + 1e-6),
+                self._path[-1],
+            )
+            for peer in peers or ():
+                if _finite(*peer[:2]) and (
+                    math.dist(following, peer[:2]) < PEER_CLEARANCE_M
+                ):
+                    return self._end(
+                        "aborted",
+                        f"a peer robot is within {PEER_CLEARANCE_M:.1f} m of its track",
+                        tilt,
+                    )
+            return self._steer(here, float(yaw), s)
+
+    def _project(self, here) -> float:
+        """Arc length along the retreat path of the point nearest ``here``."""
+        best, best_s = math.inf, 0.0
+        for (a, b), start in zip(zip(self._path, self._path[1:]), self._arc):
+            dx, dy = b[0] - a[0], b[1] - a[1]
+            length_sq = dx * dx + dy * dy
+            t = (
+                0.0
+                if length_sq <= 0.0
+                else max(
+                    0.0,
+                    min(
+                        1.0, ((here[0] - a[0]) * dx + (here[1] - a[1]) * dy) / length_sq
+                    ),
+                )
+            )
+            nearest = (a[0] + t * dx, a[1] + t * dy)
+            distance = math.dist(here, nearest)
+            if distance < best:
+                best, best_s = distance, start + t * math.sqrt(length_sq)
+        return best_s
+
+    def _point_at(self, s):
+        for (a, b), start, end in zip(
+            zip(self._path, self._path[1:]), self._arc, self._arc[1:]
+        ):
+            if s <= end:
+                f = 0.0 if end <= start else (s - start) / (end - start)
+                return (a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f)
+        return self._path[-1]
+
+    def _steer(self, here, yaw, s) -> RetreatCommand:
+        """Reverse pure pursuit toward the track ``LOOKAHEAD_M`` further back.
+
+        The arc through the robot, tangent to its heading, through the target
+        has curvature 2*y/d² in the robot's frame whichever way it drives, and
+        reversing at speed v along it turns at v times that curvature.
+        """
+        target = self._point_at(min(s + LOOKAHEAD_M, self._arc[-1]))
+        dx, dy = target[0] - here[0], target[1] - here[1]
+        cos_yaw, sin_yaw = math.cos(yaw), math.sin(yaw)
+        ahead = cos_yaw * dx + sin_yaw * dy
+        left = -sin_yaw * dx + cos_yaw * dy
+        distance_sq = ahead * ahead + left * left
+        curvature = 2.0 * left / distance_sq if distance_sq > 1e-9 else 0.0
+        curvature = max(-MAX_CURVATURE, min(MAX_CURVATURE, curvature))
+        linear = -RETREAT_SPEED_M_S
+        return RetreatCommand(linear, linear * curvature)
+
+    def _end(self, outcome, reason, tilt) -> RetreatEnd:
+        self._active = False
+        self._outcome = outcome
+        if self._begun_epoch == self._track_epoch:
+            # The crumbs backed over now lie ahead of the robot.
+            passed = [
+                left
+                for left, a in zip(self._crumbs_left, self._arc[1:])
+                if a <= self._retraced + END_TOLERANCE_M
+            ]
+            if passed:
+                keep = passed[-1]
+                while len(self._track) > keep:
+                    self._track.pop()
+                self._track_length = sum(
+                    math.dist(a, b) for a, b in zip(self._track, list(self._track)[1:])
+                )
+        return RetreatEnd(
+            outcome,
+            reason,
+            self._retraced,
+            math.degrees(self._start_tilt),
+            None if tilt is None else math.degrees(tilt),
+        )

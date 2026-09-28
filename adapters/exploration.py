@@ -838,6 +838,21 @@ class MggExploration:
             or self.executing_plan is not None
         ):
             return
+        retreat = self._tilt_retreat_status()
+        if retreat == "active":
+            # The bridge is backing the robot out along its own track
+            # (adapters/tilt_retreat.py). The replacement is planned from
+            # where that ends, in a fresh window, as one counted attempt.
+            self.controller_replan_deadline = now + self.controller_replan_deadline_s
+            self.controller_replan_due = max(
+                self.controller_replan_due, now + self.controller_replan_backoff_s
+            )
+            return
+        if retreat == "terminal":
+            detail = getattr(self.bridge, "_nav_failure_reason", None)
+            self.warn(f"tilt retreat reached the terminal tilt: {detail}")
+            self._stop_without_motion(status="blocked")
+            return
         if now >= self.controller_replan_deadline and self._retrying_inside_no_go():
             # Run 9 (robot_0, 11:21): standing inside a tilt-trip zone on a
             # slope, MGG found no path and PCI retried after 1, 4 and 8 s;
@@ -866,6 +881,12 @@ class MggExploration:
         self.controller_replan_attempts += 1
         self.controller_replan_due = math.inf
         self._request_replan(self.generation, recovery=True)
+
+    def _tilt_retreat_status(self):
+        """The bridge's tilt retreat for the failed controller goal, if any."""
+        read = getattr(self.bridge, "tilt_retreat_status", None)
+        status = read(self.controller_goal_generation) if callable(read) else None
+        return status if isinstance(status, str) else None
 
     def _retrying_inside_no_go(self):
         """MGG accepted the recovery replan, reports "no path" and is retrying,

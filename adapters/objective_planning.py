@@ -17,6 +17,8 @@ from adapters.exploration import (
 from autonomy.live_mapping import navigation_goal
 
 MAX_NAV_FAILURE_REASON_LENGTH = 512
+# How often controller recovery checks whether a tilt retreat has ended, s.
+TILT_RETREAT_POLL_S = 0.1
 FULL_ROUTE_ENDPOINT_TOLERANCE_M = 0.001
 
 
@@ -531,9 +533,33 @@ class MggObjectivePlanning:
             self._recovery_thread = worker
             worker.start()
 
+    def _tilt_retreat_status(self, generation):
+        """The bridge's tilt retreat for ``generation``, if any."""
+        read = getattr(self.bridge, "tilt_retreat_status", None)
+        status = read(generation) if callable(read) else None
+        return status if isinstance(status, str) else None
+
     def _controller_recovery_worker(self, generation):
         try:
             while self._owns(generation):
+                retreat = self._tilt_retreat_status(generation)
+                if retreat == "active":
+                    # The bridge is backing out along its own track
+                    # (adapters/tilt_retreat.py). Plan from where that ends,
+                    # in a fresh window, as one counted attempt.
+                    with self._lock:
+                        self._controller_deadline = (
+                            time.monotonic() + self.controller_replan_deadline_s
+                        )
+                    time.sleep(TILT_RETREAT_POLL_S)
+                    continue
+                if retreat == "terminal":
+                    reason = getattr(self.bridge, "_nav_failure_reason", None)
+                    self._fail_if_current(
+                        str(reason or "tilt retreat reached the terminal tilt"),
+                        generation,
+                    )
+                    return
                 with self._lock:
                     if self._controller_attempts >= self.controller_replan_max_attempts:
                         self._fail_if_current(
