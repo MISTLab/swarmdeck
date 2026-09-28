@@ -68,6 +68,7 @@ from adapters.navigation_result import (
 from adapters.route_progress import route_progress_tick
 from adapters.tilt_guard import AttitudeSample, bridge_tilt_guard, roll_pitch_of
 from adapters.tilt_retreat import (
+    PoseSample,
     RetreatCommand,
     RetreatEnd,
     TiltRetreat,
@@ -313,6 +314,10 @@ class RobotBridge(
         self._odom_to_base: dict[str, float] | None = None
         # Roll and pitch of the same TF, for the tilt guard.
         self._odom_roll_pitch: tuple[float, float] | None = None
+        # The same TF again as one immutable, timestamped sample, for the
+        # tilt retreat: read once, never a pose from one message and an
+        # attitude from another, and never stale unnoticed.
+        self._pose_sample: PoseSample | None = None
         self._odom_topic_pose = {"x": 0.0, "y": 0.0, "yaw": 0.0}
         self._warned_no_tf_base = False
         self.goal: dict | None = None
@@ -452,14 +457,17 @@ class RobotBridge(
             }
             # Kept apart from the pose, which robot_state reports as it is.
             self._odom_roll_pitch = roll_pitch_of(t.rotation)
+            sample = PoseSample(
+                t.translation.x,
+                t.translation.y,
+                self._odom_to_base["yaw"],
+                AttitudeSample(0.0, 0.0, *self._odom_roll_pitch).tilt,
+                time.monotonic(),
+            )
+            self._pose_sample = sample
             retreat = getattr(self, "_tilt_retreat", None)
             if retreat is not None:
-                retreat.record(
-                    t.translation.x,
-                    t.translation.y,
-                    AttitudeSample(0.0, 0.0, *self._odom_roll_pitch).tilt,
-                    bridge_tilt_guard(self).limit,
-                )
+                retreat.record(sample, bridge_tilt_guard(self).limit)
 
     def map_pose(self) -> dict[str, float]:
         pose = self._odom_to_base or self._odom_topic_pose
@@ -1168,19 +1176,15 @@ class RobotBridge(
         retreat = getattr(self, "_tilt_retreat", None)
         if retreat is None or not is_recoverable_tilt_limit(reason):
             return False
-        base = getattr(self, "_odom_to_base", None)
-        attitude = self._attitude_sample()
-        if base is None or attitude is None:
+        sample = getattr(self, "_pose_sample", None)
+        if sample is None:
             return False
         guard = bridge_tilt_guard(self)
-        if guard.terminal > 0 and attitude.tilt >= guard.terminal:
+        if guard.terminal > 0 and sample.tilt >= guard.terminal:
             return False
         refusal = retreat.begin(
             time.monotonic(),
-            base["x"],
-            base["y"],
-            base["yaw"],
-            attitude.tilt,
+            sample,
             generation,
             limit=guard.limit,
             terminal=guard.terminal,
@@ -1190,7 +1194,7 @@ class RobotBridge(
             return False
         self.node.get_logger().warn(
             f"[{self.id}] tilt retreat: backing out along its track from tilt "
-            f"{math.degrees(attitude.tilt):.0f}° "
+            f"{math.degrees(sample.tilt):.0f}° "
             f"({retreat.path_length():.2f} m of track)"
         )
         self.mode = "recover"
@@ -1223,17 +1227,9 @@ class RobotBridge(
             if retreat.status(self._goal_generation) != "active":
                 self._stop_tilt_retreat("goal ownership changed")
                 return
-            base = getattr(self, "_odom_to_base", None)
-            attitude = self._attitude_sample()
-            pose = (
-                (None, None, None)
-                if base is None
-                else (base["x"], base["y"], base["yaw"])
-            )
             step = retreat.tick(
                 time.monotonic(),
-                *pose,
-                None if attitude is None else attitude.tilt,
+                getattr(self, "_pose_sample", None),
                 peers=self._tilt_retreat_peers(),
             )
             if isinstance(step, RetreatCommand):
@@ -1243,6 +1239,34 @@ class RobotBridge(
                 self.pub_cmd.publish(command)
             elif isinstance(step, RetreatEnd):
                 self._tilt_retreat_ended(step)
+
+    def _watchdogs(self) -> None:
+        super()._watchdogs()
+        self.tilt_retreat_watchdog()
+
+    def tilt_retreat_watchdog(self) -> None:
+        """Stop a retreat whose odometry went stale, at the 20 Hz watchdog rate.
+
+        Motion runs on the 5 Hz state tick; this only applies the safety
+        stops (TiltRetreat.check) between those ticks. It never waits for the
+        goal lock: this is the ROS thread.
+        """
+        retreat = getattr(self, "_tilt_retreat", None)
+        if retreat is None or not retreat.active:
+            return
+        try:
+            with goal_lock_if_free(self) as held:
+                if not held:
+                    return
+                end = retreat.check(
+                    time.monotonic(), getattr(self, "_pose_sample", None)
+                )
+                if end is not None:
+                    self._tilt_retreat_ended(end)
+        except Exception as exc:
+            self.node.get_logger().warn(
+                f"[{self.id}] tilt retreat watchdog failed: {exc}"
+            )
 
     def _tilt_retreat_ended(self, end: RetreatEnd) -> None:
         """Stop, log, and on an abort alert through the failure reason."""

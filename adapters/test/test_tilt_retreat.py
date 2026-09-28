@@ -20,7 +20,9 @@ from adapters.tilt_retreat import (
     MAX_CURVATURE,
     RETREAT_PATH_M,
     RETREAT_SPEED_M_S,
+    STALE_SAMPLE_S,
     TRACK_LENGTH_M,
+    PoseSample,
     RetreatCommand,
     RetreatEnd,
     TiltRetreat,
@@ -36,19 +38,21 @@ def deg(value):
     return math.radians(value)
 
 
+def record(retreat, x, y, tilt, limit=LIMIT, yaw=0.0, at=0.0):
+    """One odometry sample, as the bridge takes it from a TF message."""
+    retreat.record(PoseSample(x, y, yaw, tilt, at), limit)
+
+
 def straight_track(retreat, length=3.0, step=0.05):
     """Drive level along +x from 0 to ``length``, sampled every ``step``."""
     for i in range(int(round(length / step)) + 1):
-        retreat.record(i * step, 0.0, deg(2.0), LIMIT)
+        record(retreat, i * step, 0.0, deg(2.0))
 
 
 def begin(retreat, now=0.0, x=3.05, y=0.0, yaw=0.0, tilt_deg=27.0, generation=7):
     return retreat.begin(
         now,
-        x,
-        y,
-        yaw,
-        deg(tilt_deg),
+        PoseSample(x, y, yaw, deg(tilt_deg), now),
         generation,
         limit=LIMIT,
         terminal=TERMINAL,
@@ -76,7 +80,8 @@ def run(retreat, robot, tilt_of, *, dt=0.2, start=0.0, seconds=30.0, gain=1.0, *
     now = start
     while now <= start + seconds:
         now += dt
-        step = retreat.tick(now, robot.x, robot.y, robot.yaw, deg(tilt_of(robot)), **kw)
+        sample = PoseSample(robot.x, robot.y, robot.yaw, deg(tilt_of(robot)), now)
+        step = retreat.tick(now, sample, **kw)
         if isinstance(step, RetreatEnd):
             return commands, step
         assert isinstance(step, RetreatCommand)
@@ -91,7 +96,7 @@ def run(retreat, robot, tilt_of, *, dt=0.2, start=0.0, seconds=30.0, gain=1.0, *
 def test_crumbs_are_at_least_a_tenth_of_a_metre_apart():
     retreat = TiltRetreat()
     for i in range(101):
-        retreat.record(i * 0.01, 0.0, deg(3.0), LIMIT)
+        record(retreat, i * 0.01, 0.0, deg(3.0), LIMIT)
     crumbs = retreat.track()
     # 1 m in 1 cm samples: a crumb per 0.1 m, less floating-point shortfall.
     assert 10 <= len(crumbs) <= 11
@@ -114,15 +119,15 @@ def test_no_crumb_is_recorded_at_or_above_the_tilt_limit():
     straight_track(retreat, length=1.0)
     before = retreat.track()
     for i in range(1, 6):
-        retreat.record(1.0 + 0.1 * i, 0.0, deg(25.0 + i), LIMIT)
-    retreat.record(1.6, 0.0, math.nan, LIMIT)
+        record(retreat, 1.0 + 0.1 * i, 0.0, deg(25.0 + i), LIMIT)
+    record(retreat, 1.6, 0.0, math.nan, LIMIT)
     assert retreat.track() == before
 
 
 def test_a_teleport_restarts_the_track():
     retreat = TiltRetreat()
     straight_track(retreat, length=2.0)
-    retreat.record(10.0, 5.0, deg(1.0), LIMIT)
+    record(retreat, 10.0, 5.0, deg(1.0), LIMIT)
     assert retreat.track() == [(10.0, 5.0)]
 
 
@@ -131,8 +136,8 @@ def test_a_tilted_stretch_breaks_the_track_where_it_leaves_a_gap():
     retreat = TiltRetreat()
     straight_track(retreat, length=2.0)
     for i in range(1, 10):
-        retreat.record(2.0 + 0.1 * i, 0.0, deg(27.0), LIMIT)
-    retreat.record(3.0, 0.0, deg(5.0), LIMIT)
+        record(retreat, 2.0 + 0.1 * i, 0.0, deg(27.0), LIMIT)
+    record(retreat, 3.0, 0.0, deg(5.0), LIMIT)
     assert retreat.track() == [(3.0, 0.0)]
 
 
@@ -148,7 +153,7 @@ def test_nothing_is_recorded_while_retreating():
     straight_track(retreat)
     assert begin(retreat) is None
     before = retreat.track()
-    retreat.record(2.9, 0.0, deg(20.0), LIMIT)
+    record(retreat, 2.9, 0.0, deg(20.0), LIMIT)
     assert retreat.track() == before
 
 
@@ -174,10 +179,11 @@ def test_a_level_track_behind_a_trip_is_retraced_slowly_in_reverse():
 
 def test_steering_follows_a_curved_track_backwards_within_the_curvature_cap():
     retreat = TiltRetreat()
-    # An arc of radius 2 m, driven counter-clockwise, heading +x at its end.
+    # An arc of radius 2 m, driven forward counter-clockwise.
     for i in range(61):
         angle = -math.pi / 2 + i * 0.01
-        retreat.record(2.0 * math.cos(angle), 2.0 + 2.0 * math.sin(angle), 0.0, LIMIT)
+        x, y = 2.0 * math.cos(angle), 2.0 + 2.0 * math.sin(angle)
+        record(retreat, x, y, 0.0, yaw=angle + math.pi / 2)
     end_angle = -math.pi / 2 + 0.6
     robot = Robot(
         2.0 * math.cos(end_angle),
@@ -236,7 +242,7 @@ def test_a_retraced_track_is_consumed():
     run(retreat, robot, lambda r: 27.0 - 40.0 * max(0.0, 3.05 - r.x))
     assert all(x <= robot.x + CRUMB_SPACING_M for x, _y in retreat.track())
     # Driving on continues the same track from where the robot stands.
-    retreat.record(robot.x + 0.1, 0.0, deg(3.0), LIMIT)
+    record(retreat, robot.x + 0.1, 0.0, deg(3.0), LIMIT)
     assert retreat.track()[0] == (0.0, 0.0)
 
 
@@ -323,7 +329,44 @@ def test_an_external_stop_ends_the_retreat():
     end = retreat.stop("an operator command")
     assert end.outcome == "aborted" and "operator" in end.reason
     assert retreat.stop("again") is None
-    assert retreat.tick(1.0, 3.0, 0.0, 0.0, deg(20.0)) is None
+    assert retreat.tick(1.0, PoseSample(3.0, 0.0, 0.0, deg(20.0), 1.0)) is None
+
+
+def test_a_stale_sample_aborts():
+    """Pose and attitude older than STALE_SAMPLE_S never steer the retreat."""
+    retreat = TiltRetreat()
+    straight_track(retreat)
+    assert begin(retreat) is None
+    fresh = PoseSample(3.0, 0.0, 0.0, deg(26.0), 10.0)
+    assert isinstance(retreat.tick(10.0 + STALE_SAMPLE_S - 0.01, fresh), RetreatCommand)
+    end = retreat.tick(10.0 + STALE_SAMPLE_S + 0.01, fresh)
+    assert end.outcome == "aborted" and "stale" in end.reason
+
+
+def test_the_safety_check_alone_catches_a_stale_sample():
+    """The bridge's 20 Hz watchdog calls check() between motion ticks."""
+    retreat = TiltRetreat()
+    straight_track(retreat)
+    assert begin(retreat) is None
+    fresh = PoseSample(3.0, 0.0, 0.0, deg(26.0), 10.0)
+    assert retreat.check(10.2, fresh) is None
+    assert retreat.status(7) == "active"
+    end = retreat.check(10.0 + STALE_SAMPLE_S + 0.01, fresh)
+    assert end.outcome == "aborted" and "stale" in end.reason
+    assert retreat.check(20.0, fresh) is None, "ends once"
+
+
+def test_a_stale_sample_starts_no_retreat():
+    retreat = TiltRetreat()
+    straight_track(retreat)
+    refusal = retreat.begin(
+        10.0,
+        PoseSample(3.05, 0.0, 0.0, deg(27.0), 10.0 - STALE_SAMPLE_S - 0.01),
+        7,
+        limit=LIMIT,
+        terminal=TERMINAL,
+    )
+    assert refusal is not None and "stale" in refusal
 
 
 # ------------------------------------------------------------- when it runs
@@ -347,7 +390,7 @@ def test_at_most_two_retreats_per_trip_location():
     # Somewhere else (more than 1.5 m away) starts afresh.
     retreat.reset_track()
     for i in range(61):
-        retreat.record(10.0 + 0.05 * i, 0.0, 0.0, LIMIT)
+        record(retreat, 10.0 + 0.05 * i, 0.0, 0.0, LIMIT)
     assert begin(retreat, x=13.05) is None
 
 
@@ -486,15 +529,45 @@ def test_sim_tilt_failure_backs_out_through_cmd_vel_then_stops(sim_module, clock
     assert any("succeeded" in line and "retraced" in line for line in lines)
 
 
+def test_sim_tf_dropout_mid_retreat_stops_at_the_stale_bound(sim_module, clock):
+    """No TF: no reverse on a sample past STALE_SAMPLE_S, then a zero Twist."""
+    bridge, generation, _handle = _sim_route_with_retreat(sim_module)
+    _approach_and_trip(bridge, clock)
+    x, events, last_tf = 2.55, [], None
+    for tick in range(60):  # the 20 Hz ROS watchdog; the state tick at 5 Hz
+        clock[0] += 0.05
+        bridge.pub_cmd.publish.reset_mock()
+        bridge.note_link_activity()
+        bridge._watchdogs()
+        if tick % 4 == 3:
+            bridge.session_state_tick()
+        events += [(clock[0], c) for c in _twists(bridge)]
+        reverse = [c for c in _twists(bridge) if c.linear.x < 0]
+        if tick < 12:  # TF stops after 0.6 s of backing out
+            x += reverse[-1].linear.x * 0.2 if reverse else 0.0
+            _tf(bridge, x, pitch_deg=-26.0)
+            last_tf = clock[0]
+    assert any(c.linear.x < 0 for _t, c in events), "it was backing out"
+    assert not [t for t, c in events if c.linear.x < 0 and t - last_tf > STALE_SAMPLE_S]
+    zeros = [
+        t for t, c in events if t > last_tf and (c.linear.x, c.angular.z) == (0, 0)
+    ]
+    # The first 20 Hz watchdog check once the sample is STALE_SAMPLE_S old.
+    assert zeros and zeros[0] - last_tf <= STALE_SAMPLE_S + 0.05 + 1e-9
+    assert bridge.tilt_retreat_status(generation) == "aborted"
+    assert "tilt retreat aborted: odometry sample stale" in (bridge._nav_failure_reason)
+
+
 def test_sim_retreat_abort_stops_and_alerts_through_the_failure_reason(
     sim_module, clock
 ):
     bridge, generation, _handle = _sim_route_with_retreat(sim_module)
     _approach_and_trip(bridge, clock)
     reason = bridge._nav_failure_reason
-    # The body never moves: the tracks spin on the rubble.
+    # The body never moves: the tracks spin on the rubble. TF keeps coming.
     for _ in range(40):
         clock[0] += 0.2
+        _tf(bridge, 2.55, pitch_deg=-27.0)
         bridge.pub_cmd.publish.reset_mock()
         bridge.session_state_tick()
         if bridge.tilt_retreat_status(generation) != "active":

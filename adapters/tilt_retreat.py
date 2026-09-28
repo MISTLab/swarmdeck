@@ -23,6 +23,9 @@ way in. This deliberately allows motion above the tilt limit, and only this:
   tilt ``TILT_RISE_ABORT_DEG`` above its start, no progress along the track for
   ``NO_PROGRESS_S``, contact, a peer within ``PEER_CLEARANCE_M`` of the next
   crumb, ``TIMEOUT_S`` in all, or the end of its track still past the limit.
+  Pose and attitude arrive together as one ``PoseSample``; one older than
+  ``STALE_SAMPLE_S`` aborts it too, so a TF dropout never leaves it driving
+  on stale attitude.
   The terminal tilt ends it as the terminal failure it is.
 - At most ``MAX_RETREATS_PER_SPOT`` retreats start within ``SPOT_RADIUS_M`` of
   one trip location, for as long as this object lives.
@@ -30,7 +33,8 @@ way in. This deliberately allows motion above the tilt limit, and only this:
 Nothing here imports ROS. A bridge feeds ``record`` with every pose sample,
 calls ``begin`` from its tilt failure, sends each ``tick``'s ``RetreatCommand``
 on its low-level velocity path (never Nav2, whose costmap and critics refuse a
-tilted start), and stops the robot on a ``RetreatEnd``. Only ground robots
+tilted start), and stops the robot on a ``RetreatEnd``. Between motion ticks
+it may call ``check``, which only applies the safety stops. Only ground robots
 retreat this way; see ``is_ground_platform``.
 """
 
@@ -57,6 +61,8 @@ NO_PROGRESS_S = 3.0
 PROGRESS_M = 0.02
 PEER_CLEARANCE_M = 0.8
 TIMEOUT_S = 20.0
+# A pose/attitude sample older than this stops the retreat, seconds.
+STALE_SAMPLE_S = 0.5
 MAX_RETREATS_PER_SPOT = 2
 SPOT_RADIUS_M = 1.5
 # The end of the track counts as reached this close to it, along the track.
@@ -77,6 +83,21 @@ def is_recoverable_tilt_limit(reason) -> bool:
 def is_ground_platform(spec) -> bool:
     """Whether a platform drives on the ground. Aerial specs carry ``flight``."""
     return getattr(spec, "flight", None) is None
+
+
+@dataclass(frozen=True)
+class PoseSample:
+    """One odometry pose with its attitude, taken together at ``at``.
+
+    ``yaw`` and ``tilt`` are radians; ``at`` is the caller's clock (monotonic
+    seconds) when the sample arrived.
+    """
+
+    x: float
+    y: float
+    yaw: float
+    tilt: float
+    at: float
 
 
 @dataclass(frozen=True)
@@ -112,6 +133,18 @@ def _finite(*values) -> bool:
         return False
 
 
+def _unusable(now, sample) -> str | None:
+    """Why ``sample`` cannot steer a retreat at ``now``, or None."""
+    if sample is None or not _finite(
+        now, sample.x, sample.y, sample.yaw, sample.tilt, sample.at
+    ):
+        return "pose or attitude unavailable"
+    age = float(now) - float(sample.at)
+    if age > STALE_SAMPLE_S:
+        return f"odometry sample stale ({age:.2f} s old)"
+    return None
+
+
 class TiltRetreat:
     """Breadcrumbs of one ground robot, and at most one retreat along them.
 
@@ -131,9 +164,10 @@ class TiltRetreat:
 
     # -------------------------------------------------------- breadcrumbs
 
-    def record(self, x, y, tilt, limit) -> None:
+    def record(self, sample: PoseSample, limit) -> None:
         """One pose sample; kept as a crumb when level-ish and far enough on."""
         with self._lock:
+            x, y, tilt = sample.x, sample.y, sample.tilt
             if self._active or not _finite(x, y, tilt, limit):
                 return
             if limit <= 0.0 or tilt >= limit:
@@ -182,13 +216,15 @@ class TiltRetreat:
     def active(self) -> bool:
         return self._active
 
-    def begin(self, now, x, y, yaw, tilt, generation, *, limit, terminal):
+    def begin(self, now, sample: PoseSample | None, generation, *, limit, terminal):
         """Start backing out from a trip; None when started, else why not."""
         with self._lock:
             if self._active:
                 return "a retreat is already in progress"
-            if not _finite(now, x, y, yaw, tilt):
-                return "pose or attitude unavailable"
+            unusable = _unusable(now, sample)
+            if unusable is not None:
+                return unusable
+            x, y, tilt = sample.x, sample.y, sample.tilt
             here = (float(x), float(y))
             spot = next(
                 (s for s in self._spots if math.dist(s[:2], here) <= SPOT_RADIUS_M),
@@ -247,14 +283,28 @@ class TiltRetreat:
                 return None
             return self._end("aborted", reason, None)
 
-    def tick(self, now, x, y, yaw, tilt, *, peers=(), contact=None):
+    def check(self, now, sample: PoseSample | None) -> RetreatEnd | None:
+        """The safety stops alone, between motion ticks; a ``RetreatEnd`` or None."""
+        with self._lock:
+            if not self._active:
+                return None
+            return self._safety_stop(now, sample)
+
+    def _safety_stop(self, now, sample):
+        unusable = _unusable(now, sample)
+        if unusable is not None:
+            return self._end("aborted", unusable, None)
+        return None
+
+    def tick(self, now, sample: PoseSample | None, *, peers=(), contact=None):
         """The next command, a ``RetreatEnd``, or None when not retreating."""
         with self._lock:
             if not self._active:
                 return None
-            if not _finite(now, x, y, yaw, tilt):
-                return self._end("aborted", "pose or attitude unavailable", None)
-            tilt = float(tilt)
+            stopped = self._safety_stop(now, sample)
+            if stopped is not None:
+                return stopped
+            x, y, yaw, tilt = sample.x, sample.y, sample.yaw, float(sample.tilt)
             if self._terminal > 0.0 and tilt >= self._terminal:
                 return self._end(
                     "terminal",
