@@ -12,7 +12,10 @@ way in. This deliberately allows motion above the tilt limit, and only this:
 
 - The track is breadcrumbs of the driven pose, one per ``CRUMB_SPACING_M`` of
   travel over the last ``TRACK_LENGTH_M``, recorded only while the tilt is
-  below the limit. A gap wider than ``TRACK_GAP_M`` between the last crumb and
+  below the limit. Each crumb keeps the heading and whether the robot drove
+  forward to it: only forward driving is retraced in reverse, never a
+  stretch the robot reversed along, nor a track it has turned more than
+  ``MAX_HEADING_CHANGE_DEG`` away from since its last crumb. A gap wider than ``TRACK_GAP_M`` between the last crumb and
   the next level pose (a teleport, a map reset, a stretch driven over the
   limit) restarts it.
 - The retreat reverses at ``RETREAT_SPEED_M_S`` in the robot's own frame,
@@ -42,6 +45,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+from typing import NamedTuple
 import math
 import re
 import threading
@@ -67,6 +71,9 @@ MAX_RETREATS_PER_SPOT = 2
 SPOT_RADIUS_M = 1.5
 # The end of the track counts as reached this close to it, along the track.
 END_TOLERANCE_M = 0.05
+# Turned further than this from the newest crumb's heading, the track is no
+# longer behind the robot, and reversing would not retrace it.
+MAX_HEADING_CHANGE_DEG = 45.0
 
 # The tilt guard's recoverable limit form (adapters.tilt_guard), which alone
 # starts a retreat; its terminal and rising forms do not.
@@ -98,6 +105,19 @@ class PoseSample:
     yaw: float
     tilt: float
     at: float
+
+
+class Crumb(NamedTuple):
+    """A recorded pose, and whether the robot drove forward to reach it.
+
+    ``forward`` is None for the first crumb of a track, which has no
+    predecessor to have driven from.
+    """
+
+    x: float
+    y: float
+    yaw: float
+    forward: bool | None
 
 
 @dataclass(frozen=True)
@@ -133,6 +153,10 @@ def _finite(*values) -> bool:
         return False
 
 
+def _wrapped(angle) -> float:
+    return math.atan2(math.sin(angle), math.cos(angle))
+
+
 def _unusable(now, sample) -> str | None:
     """Why ``sample`` cannot steer a retreat at ``now``, or None."""
     if sample is None or not _finite(
@@ -153,7 +177,7 @@ class TiltRetreat:
 
     def __init__(self):
         self._lock = threading.Lock()
-        self._track: deque[tuple[float, float]] = deque()
+        self._track: deque[Crumb] = deque()
         self._track_length = 0.0
         self._track_epoch = 0
         # [x, y, retreats started] per trip location.
@@ -172,22 +196,29 @@ class TiltRetreat:
                 return
             if limit <= 0.0 or tilt >= limit:
                 return
-            here = (float(x), float(y))
-            if not self._track:
-                self._track.append(here)
+            if not _finite(sample.yaw):
                 return
-            moved = math.dist(self._track[-1], here)
+            here = (float(x), float(y))
+            yaw = float(sample.yaw)
+            if not self._track:
+                self._track.append(Crumb(*here, yaw, None))
+                return
+            last = self._track[-1]
+            moved = math.dist(last[:2], here)
             if moved > TRACK_GAP_M:
                 self._clear_track()
-                self._track.append(here)
+                self._track.append(Crumb(*here, yaw, None))
                 return
             if moved < CRUMB_SPACING_M:
                 return
-            self._track.append(here)
+            along = (here[0] - last.x) * math.cos(yaw) + (here[1] - last.y) * math.sin(
+                yaw
+            )
+            self._track.append(Crumb(*here, yaw, along >= 0.0))
             self._track_length += moved
             while len(self._track) > 1 and self._track_length > TRACK_LENGTH_M:
                 oldest = self._track.popleft()
-                self._track_length -= math.dist(oldest, self._track[0])
+                self._track_length -= math.dist(oldest[:2], self._track[0][:2])
 
     def reset_track(self) -> None:
         """Forget the track, e.g. after a map reset."""
@@ -196,7 +227,7 @@ class TiltRetreat:
 
     def track(self) -> list[tuple[float, float]]:
         with self._lock:
-            return list(self._track)
+            return [crumb[:2] for crumb in self._track]
 
     def _clear_track(self):
         self._track.clear()
@@ -235,10 +266,23 @@ class TiltRetreat:
                     f"already {MAX_RETREATS_PER_SPOT} retreats within "
                     f"{SPOT_RADIUS_M:.1f} m of this trip"
                 )
+            if not self._track:
+                return "no recorded track to back out along"
+            newest = self._track[-1]
+            if newest.forward is False:
+                return "its recent track was driven in reverse"
+            turned = abs(_wrapped(float(sample.yaw) - newest.yaw))
+            if turned > math.radians(MAX_HEADING_CHANGE_DEG):
+                return (
+                    f"it turned {math.degrees(turned):.0f}° since its last crumb, "
+                    "so its track is not behind it"
+                )
             path, crumbs_left = [here], []
             length = 0.0
             for index in range(len(self._track) - 1, -1, -1):
-                crumb = self._track[index]
+                if index < len(self._track) - 1 and not self._track[index + 1].forward:
+                    break  # It reversed along the stretch before here.
+                crumb = self._track[index][:2]
                 step = math.dist(path[-1], crumb)
                 if step < 0.01:
                     crumbs_left[-1:] = [index] if crumbs_left else []
@@ -366,7 +410,10 @@ class TiltRetreat:
                         f"a peer robot is within {PEER_CLEARANCE_M:.1f} m of its track",
                         tilt,
                     )
-            return self._steer(here, float(yaw), s)
+            command = self._steer(here, float(yaw), s)
+            if command is None:
+                return self._end("aborted", "its track is no longer behind it", tilt)
+            return command
 
     def _project(self, here) -> float:
         """Arc length along the retreat path of the point nearest ``here``."""
@@ -399,7 +446,7 @@ class TiltRetreat:
                 return (a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f)
         return self._path[-1]
 
-    def _steer(self, here, yaw, s) -> RetreatCommand:
+    def _steer(self, here, yaw, s) -> RetreatCommand | None:
         """Reverse pure pursuit toward the track ``LOOKAHEAD_M`` further back.
 
         The arc through the robot, tangent to its heading, through the target
@@ -411,6 +458,8 @@ class TiltRetreat:
         cos_yaw, sin_yaw = math.cos(yaw), math.sin(yaw)
         ahead = cos_yaw * dx + sin_yaw * dy
         left = -sin_yaw * dx + cos_yaw * dy
+        if ahead > 0.0:
+            return None  # Reversing would drive away from the track.
         distance_sq = ahead * ahead + left * left
         curvature = 2.0 * left / distance_sq if distance_sq > 1e-9 else 0.0
         curvature = max(-MAX_CURVATURE, min(MAX_CURVATURE, curvature))
@@ -432,7 +481,8 @@ class TiltRetreat:
                 while len(self._track) > keep:
                     self._track.pop()
                 self._track_length = sum(
-                    math.dist(a, b) for a, b in zip(self._track, list(self._track)[1:])
+                    math.dist(a[:2], b[:2])
+                    for a, b in zip(self._track, list(self._track)[1:])
                 )
         return RetreatEnd(
             outcome,

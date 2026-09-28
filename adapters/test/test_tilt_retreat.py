@@ -246,6 +246,53 @@ def test_a_retraced_track_is_consumed():
     assert retreat.track()[0] == (0.0, 0.0)
 
 
+def test_a_track_driven_in_reverse_is_not_backed_along():
+    """Reversing along -x laid the crumbs; backing on would drive further in."""
+    retreat = TiltRetreat()
+    for i in range(41):
+        record(retreat, 3.0 - 0.05 * i, 0.0, deg(2.0), yaw=0.0)
+    refusal = begin(retreat, x=0.95, yaw=0.0)
+    assert refusal is not None and "driven in reverse" in refusal
+    assert retreat.status(7) is None
+
+
+def test_the_retreat_stops_where_the_forward_stretch_began():
+    """Forward 0-2 m, reversed to 1.5 m, forward again: only 3.05-1.5 m."""
+    retreat = TiltRetreat()
+    for i in range(41):
+        record(retreat, 0.05 * i, 0.0, deg(2.0), yaw=0.0)
+    for i in range(1, 11):
+        record(retreat, 2.0 - 0.05 * i, 0.0, deg(2.0), yaw=0.0)
+    for i in range(1, 31):
+        record(retreat, 1.5 + 0.05 * i, 0.0, deg(2.0), yaw=0.0)
+    assert begin(retreat) is None
+    robot = Robot()
+    _commands, end = run(retreat, robot, lambda r: 20.0)
+    assert end.outcome == "succeeded" and "end of" in end.reason
+    assert robot.x == pytest.approx(1.5, abs=0.08)
+
+
+@pytest.mark.parametrize("turned_deg", [90.0, 180.0])
+def test_a_heading_change_since_the_last_crumb_is_refused(turned_deg):
+    """Turned in place after driving forward: the track is not behind it."""
+    retreat = TiltRetreat()
+    straight_track(retreat)
+    refusal = begin(retreat, x=3.02, yaw=deg(turned_deg))
+    assert refusal is not None and "turned" in refusal
+
+
+def test_a_track_that_ends_up_ahead_of_the_robot_aborts():
+    retreat = TiltRetreat()
+    straight_track(retreat)
+    assert begin(retreat) is None
+    robot = Robot()
+    step = retreat.tick(0.2, PoseSample(robot.x, 0.0, 0.0, deg(26.0), 0.2))
+    assert isinstance(step, RetreatCommand) and step.linear < 0
+    # Spun half a turn on the rubble: reversing now drives away from the track.
+    end = retreat.tick(0.4, PoseSample(robot.x, 0.0, math.pi, deg(26.0), 0.4))
+    assert end.outcome == "aborted" and "no longer behind" in end.reason
+
+
 # ------------------------------------------------------------------ aborts
 
 
@@ -556,6 +603,31 @@ def test_sim_tf_dropout_mid_retreat_stops_at_the_stale_bound(sim_module, clock):
     assert zeros and zeros[0] - last_tf <= STALE_SAMPLE_S + 0.05 + 1e-9
     assert bridge.tilt_retreat_status(generation) == "aborted"
     assert "tilt retreat aborted: odometry sample stale" in (bridge._nav_failure_reason)
+
+
+def test_sim_reverse_approach_keeps_the_existing_behaviour(sim_module, clock):
+    """Nav2 reversed onto the rubble: no retreat, no motion, logged."""
+    from test_route_progress import _sim_tick
+
+    bridge, generation, _handle = _sim_route_with_retreat(sim_module)
+    for i in range(41):
+        clock[0] += 0.05
+        _tf(bridge, 3.0 - 0.05 * i)  # heading +x, travelling -x
+        _sim_tick(bridge)
+    clock[0] += 0.05
+    bridge.pub_cmd.publish.reset_mock()
+    _tf(bridge, 0.95, pitch_deg=-27.0)
+    _sim_tick(bridge)
+    assert bridge.nav_status == "failed"
+    assert bridge.tilt_retreat_status(generation) is None
+    assert bridge.mode == "idle"
+    lines = _logged(bridge)
+    assert any("no tilt retreat: " in l and "driven in reverse" in l for l in lines)
+    assert any("skipping wedge escape: tilt failure" in l for l in lines)
+    clock[0] += 0.2
+    bridge.pub_cmd.publish.reset_mock()
+    bridge.session_state_tick()
+    assert not [c for c in _twists(bridge) if c.linear.x != 0.0]
 
 
 def test_sim_retreat_abort_stops_and_alerts_through_the_failure_reason(
