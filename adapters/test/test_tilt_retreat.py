@@ -459,6 +459,84 @@ def test_a_stale_sample_starts_no_retreat():
     assert refusal is not None and "stale" in refusal
 
 
+# ----------------------------------- no-go zones on its own track (C1 ruling)
+
+
+def begin_with_zones(retreat, zones, reach, tilt_deg=27.0):
+    return retreat.begin(
+        0.0,
+        PoseSample(3.05, 0.0, 0.0, deg(tilt_deg), 0.0),
+        7,
+        limit=LIMIT,
+        terminal=TERMINAL,
+        zones=zones,
+        zone_reach=reach,
+    )
+
+
+def test_the_retreat_stops_at_the_boundary_of_another_no_go_zone():
+    """Another robot's zone at (1.5, 1.2), reach 1.5: its edge crosses x=2.4."""
+    retreat = TiltRetreat()
+    straight_track(retreat)
+    assert begin_with_zones(retreat, [(1.5, 1.2)], 1.5) is None
+    robot = Robot()
+    _commands, end = run(retreat, robot, lambda r: 20.0, zones=[(1.5, 1.2)])
+    assert end.outcome == "bounded"
+    assert "no-go zone" in end.reason
+    assert robot.x == pytest.approx(2.4, abs=0.06)
+    assert math.hypot(robot.x - 1.5, robot.y - 1.2) >= 1.5 - 0.01
+
+
+def test_the_zone_boundary_reached_still_past_the_limit_aborts():
+    retreat = TiltRetreat()
+    straight_track(retreat)
+    assert begin_with_zones(retreat, [(1.5, 1.2)], 1.5) is None
+    _commands, end = run(retreat, Robot(), lambda r: 26.0, zones=[(1.5, 1.2)])
+    assert end.outcome == "aborted"
+    assert "no-go zone still past the limit" in end.reason
+
+
+def test_a_zone_published_during_the_retreat_stops_it_at_its_boundary():
+    retreat = TiltRetreat()
+    straight_track(retreat)
+    assert begin_with_zones(retreat, [], 1.5) is None
+    robot = Robot()
+    first = retreat.tick(0.2, PoseSample(robot.x, 0.0, 0.0, deg(20.0), 0.2))
+    robot.apply(first, 0.2)
+    _commands, end = run(retreat, robot, lambda r: 20.0, start=0.2, zones=[(1.5, 1.2)])
+    assert end.outcome == "bounded" and "no-go zone" in end.reason
+    assert robot.x == pytest.approx(2.4, abs=0.06)
+
+
+def test_a_track_entering_a_zone_at_once_starts_no_retreat():
+    """It stands inside a zone whose centre lies on its track behind it."""
+    retreat = TiltRetreat()
+    straight_track(retreat)
+    refusal = begin_with_zones(retreat, [(2.5, 0.0)], 2.2)
+    assert refusal is not None and "no-go zone" in refusal
+    assert retreat.status(7) is None
+
+
+def test_leaving_a_zone_it_stands_in_is_allowed():
+    """As MGG's start-zone exemption: moving monotonically away is allowed."""
+    retreat = TiltRetreat()
+    straight_track(retreat)
+    zones = [(3.5, 0.0)]  # ahead of the robot; backing out leaves it
+    assert begin_with_zones(retreat, zones, 2.2) is None
+    _commands, end = run(
+        retreat, Robot(), lambda r: 27.0 - 40.0 * max(0.0, 3.05 - r.x), zones=zones
+    )
+    assert end.outcome == "succeeded"
+
+
+def test_unknown_no_go_zones_stop_the_retreat():
+    retreat = TiltRetreat()
+    straight_track(retreat)
+    assert begin(retreat) is None
+    end = retreat.tick(0.2, PoseSample(3.0, 0.0, 0.0, deg(26.0), 0.2), zones=None)
+    assert end.outcome == "aborted" and "no-go zones unavailable" in end.reason
+
+
 # ------------------------------------------------------------- when it runs
 
 
@@ -584,6 +662,15 @@ def _twists(bridge):
     ]
 
 
+def _zone_source(zones, centres=()):
+    """A terrain no-go set, as TerrainExclusions exposes it, in odom."""
+    zones.frame = "r0/odom"
+    zones.last_projection = tuple(centres)
+    zones.no_go_reach_m = 2.2
+    zones.trip_zone_ahead_m = 0.3
+    return zones
+
+
 class _RecoveryOwner:
     """A planner that owns the goal's recovery and has budget left."""
 
@@ -591,6 +678,7 @@ class _RecoveryOwner:
 
     def __init__(self, remaining=True):
         self.remaining = remaining
+        self.terrain_exclusions = _zone_source(NS(record_trip=lambda **_pose: True))
 
     def recovery_remaining(self, _generation):
         return self.remaining
@@ -862,6 +950,7 @@ def test_exploration_trip_retreats_then_requests_one_counted_fresh_plan(
 
     bridge, explorer, _execute, _handle = _exploring(sim_module)
     bridge._tilt_retreat = TiltRetreat()
+    _zone_source(explorer.terrain_exclusions)
     generation = bridge._goal_generation
     for i in range(41):
         clock[0] += 0.05
@@ -908,6 +997,7 @@ def test_exploration_stops_blocked_when_the_retreat_reaches_the_terminal_tilt(
 
     bridge, explorer, _execute, _handle = _exploring(sim_module)
     bridge._tilt_retreat = TiltRetreat()
+    _zone_source(explorer.terrain_exclusions)
     generation = bridge._goal_generation
     for i in range(41):
         clock[0] += 0.05
@@ -1051,6 +1141,7 @@ def test_exploration_terminal_trip_is_unchanged_with_a_retreat(sim_module, clock
 
     bridge, explorer, _execute, _handle = _exploring(sim_module)
     bridge._tilt_retreat = TiltRetreat()
+    _zone_source(explorer.terrain_exclusions)
     generation = bridge._goal_generation
     for i in range(41):
         clock[0] += 0.05
@@ -1075,7 +1166,7 @@ def _trip_exploring(sim_module, clock, explorer_setup=None):
 
     bridge, explorer, _execute, _handle = _exploring(sim_module)
     bridge._tilt_retreat = TiltRetreat()
-    explorer.terrain_exclusions.frame = "r0/odom"  # the planning frame
+    _zone_source(explorer.terrain_exclusions)
     if explorer_setup is not None:
         explorer_setup(bridge, explorer)
     for i in range(41):
@@ -1201,7 +1292,7 @@ def _navigating(sim_module, monkeypatch, clock):
     frame_authority = {
         **authority(),
         "navigation_frame": "r0/odom",
-        "participants": ["r0"],
+        "participants": ["r0", "r1"],
     }
     bridge._mapping_authority = NS(current=lambda: frame_authority)
     bridge.node.get_clock().now().to_msg.return_value = NS(sec=12, nanosec=34)
@@ -1333,7 +1424,7 @@ def test_exploration_replans_after_a_bounded_retreat(sim_module, clock):
 
     bridge, explorer, _execute, _handle = _exploring(sim_module)
     bridge._tilt_retreat = TiltRetreat()
-    explorer.terrain_exclusions.frame = "r0/odom"
+    _zone_source(explorer.terrain_exclusions)
     for i in range(81):  # 4 m of level track
         clock[0] += 0.05
         _tf(bridge, -1.5 + 0.05 * i)
@@ -1433,3 +1524,100 @@ def test_operator_supersession_is_logged_without_an_alert(sim_module, clock):
     )
     # Not a fault: nothing for the navigation alert to explain.
     assert bridge._nav_failure_reason is None
+
+
+# -------------------------------------- other robots' zones (C1, bridge level)
+
+
+def _zone_from(zones, robot, centre):
+    """Another robot's trip zone, as it arrives on the fleet topic."""
+    import json
+    import time as real_time
+
+    zones.receive(
+        NS(
+            data=json.dumps(
+                {
+                    "mission_id": "mission-1",
+                    "robot_id": robot,
+                    "zones": [
+                        {
+                            "frame": "component-a",
+                            "center": list(centre),
+                            "expires": real_time.time() + 300.0,
+                        }
+                    ],
+                }
+            )
+        )
+    )
+    assert any(c[:2] == pytest.approx(centre[:2]) for c in zones.last_projection)
+
+
+def _back_out_navigating(bridge, clock, tilt_of):
+    generation = bridge._goal_generation
+    x = 2.55
+    for _ in range(60):
+        clock[0] += 0.2
+        bridge.session_state_tick()
+        if bridge.tilt_retreat_status(generation) != "active":
+            break
+        x += _twists(bridge)[-1].linear.x * 0.2
+        _tf(bridge, x, pitch_deg=-tilt_of(x))
+    return x
+
+
+def test_navigate_retreat_stops_at_another_robots_zone_boundary(
+    sim_module, monkeypatch, clock
+):
+    bridge, planner = _navigating(sim_module, monkeypatch, clock)
+    # r1's zone beside the approach: reach 2.2 m from (0.9, 1.6) meets the
+    # track at x = 0.9 + sqrt(2.2² - 1.6²) = 2.41.
+    _zone_from(planner.terrain_exclusions, "r1", (0.9, 1.6, 0.2))
+    _trip_navigating(bridge, clock)
+    generation = bridge._goal_generation
+    assert bridge.tilt_retreat_status(generation) == "active"
+    x = _back_out_navigating(bridge, clock, lambda x: 20.0)
+    assert bridge.tilt_retreat_status(generation) == "bounded"
+    assert x == pytest.approx(2.41, abs=0.06)
+    assert math.hypot(x - 0.9, 1.6) >= 2.2 - 0.01
+    assert any("boundary of another no-go zone" in l for l in _logged(bridge))
+
+
+def test_navigate_retreat_is_not_stopped_by_its_own_trip_zone(
+    sim_module, monkeypatch, clock
+):
+    """This trip's zone does not stop the robot backing out along its track.
+
+    A zone at (2.3, 0) from an earlier trip at this spot absorbs this trip
+    (within DUPLICATE_ZONE_M of its centre, 2.85 m), so it is this trip's
+    zone: it does not stop the robot, although the track runs through its
+    centre and any other zone there would.
+    """
+    bridge, planner = _navigating(sim_module, monkeypatch, clock)
+    _zone_from(planner.terrain_exclusions, "r0", (2.3, 0.0, 0.2))
+    _trip_navigating(bridge, clock)
+    generation = bridge._goal_generation
+    assert bridge.tilt_retreat_status(generation) == "active"
+    x = _back_out_navigating(bridge, clock, lambda x: 27.0 - 40.0 * max(0.0, 2.55 - x))
+    assert bridge.tilt_retreat_status(generation) == "succeeded"
+    assert x < 2.25
+
+
+def test_navigate_retreat_is_stopped_by_another_zone_on_its_track(
+    sim_module, monkeypatch, clock
+):
+    """The same zone 1.1 m from this trip's centre is another zone: no retreat."""
+    bridge, planner = _navigating(sim_module, monkeypatch, clock)
+    _zone_from(planner.terrain_exclusions, "r1", (1.75, 0.0, 0.2))
+    _trip_navigating(bridge, clock)
+    assert bridge.tilt_retreat_status(bridge._goal_generation) is None
+    assert any("no-go zone" in l and "no tilt retreat" in l for l in _logged(bridge))
+
+
+def test_sim_retreat_without_a_no_go_zone_source_does_not_start(sim_module, clock):
+    bridge, generation, _handle = _sim_route_with_retreat(sim_module)
+    bridge.objective_planner.terrain_exclusions = None
+    _approach_and_trip(bridge, clock)
+    assert bridge.tilt_retreat_status(generation) is None
+    assert any("no-go zones unavailable" in l for l in _logged(bridge))

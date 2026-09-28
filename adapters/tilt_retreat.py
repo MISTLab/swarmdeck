@@ -41,6 +41,18 @@ way in. This deliberately allows motion above the tilt limit, and only this:
   started within ``SPOT_RADIUS_M`` of where it would start, for as long as
   this object lives.
 
+Operator decision (2026-09-27): "Trust its own track." Along this track,
+driven forward and level moments ago, the retreat does not apply MGG's
+map-based terrain checks (cross-slope, footprint plane, rise). It still
+stops for peers, for worsening or terminal tilt, for stale or discontinuous
+odometry, off a forward-driven stretch, and at the boundary of every active
+no-go zone except the one this trip created: ``zones`` are the other zones'
+centres, reached within ``zone_reach`` as the adapter already judges a robot
+inside a zone. A path starting inside one of them may only move away from
+its centre (as MGG's start-zone exemption); entering one, or closing on the
+centre of one it stands in, ends the path there. Reaching that boundary is
+outcome ``bounded`` below the limit, an abort at or above it.
+
 Nothing here imports ROS. A bridge feeds ``record`` with every pose sample,
 calls ``begin`` from its tilt failure, sends each ``tick``'s ``RetreatCommand``
 on its low-level velocity path (never Nav2, whose costmap and critics refuse a
@@ -81,6 +93,9 @@ MAX_RETREATS_PER_SPOT = 2
 SPOT_RADIUS_M = 1.5
 # The end of the track counts as reached this close to it, along the track.
 END_TOLERANCE_M = 0.05
+# Spacing of the points at which the remaining path is checked against no-go
+# zones, metres; the retreat stops at the last point outside a zone.
+ZONE_STEP_M = 0.02
 # Turned further than this from the newest crumb's heading, the track is no
 # longer behind the robot, and reversing would not retrace it.
 MAX_HEADING_CHANGE_DEG = 45.0
@@ -165,6 +180,53 @@ def _finite(*values) -> bool:
         return all(math.isfinite(float(v)) for v in values)
     except (TypeError, ValueError, OverflowError):
         return False
+
+
+def _point_at(path, arc, s):
+    """The point ``s`` metres along ``path``, whose arc lengths are ``arc``."""
+    for (a, b), start, end in zip(zip(path, path[1:]), arc, arc[1:]):
+        if s <= end:
+            f = 0.0 if end <= start else (s - start) / (end - start)
+            return (a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f)
+    return path[-1]
+
+
+def _zone_limit(path, arc, s0, zones, reach):
+    """Where, from ``s0`` along ``path``, it would enter a no-go zone.
+
+    The arc length of the last checked point before it enters one (comes
+    within ``reach`` of a centre), or closes on the centre of one it stands
+    in; None when the rest of the path does neither.
+    """
+    total = arc[-1]
+    stations = [s0]
+    while stations[-1] + ZONE_STEP_M < total:
+        stations.append(stations[-1] + ZONE_STEP_M)
+    if stations[-1] < total:
+        stations.append(total)
+    points = [_point_at(path, arc, s) for s in stations]
+    limit = None
+    for zone in zones:
+        if not _finite(*zone[:2]):
+            continue
+        centre = (float(zone[0]), float(zone[1]))
+        previous = math.dist(points[0], centre)
+        inside = previous <= reach
+        for index in range(1, len(points)):
+            distance = math.dist(points[index], centre)
+            if inside:
+                if distance > reach:
+                    inside = False
+                elif distance < previous - 1e-9:
+                    break
+            elif distance <= reach:
+                break
+            previous = distance
+        else:
+            continue
+        stop = stations[index - 1]
+        limit = stop if limit is None else min(limit, stop)
+    return limit
 
 
 def _wrapped(angle) -> float:
@@ -275,11 +337,28 @@ class TiltRetreat:
     def active(self) -> bool:
         return self._active
 
-    def begin(self, now, sample: PoseSample | None, generation, *, limit, terminal):
-        """Start backing out from a trip; None when started, else why not."""
+    def begin(
+        self,
+        now,
+        sample: PoseSample | None,
+        generation,
+        *,
+        limit,
+        terminal,
+        zones=(),
+        zone_reach=0.0,
+    ):
+        """Start backing out from a trip; None when started, else why not.
+
+        ``zones`` are the (x, y) centres of the active no-go zones other than
+        this trip's, None when they are unknown; ``zone_reach`` is how near a
+        centre counts as inside one.
+        """
         with self._lock:
             if self._active:
                 return "a retreat is already in progress"
+            if zones is None:
+                return "no-go zones unavailable"
             unusable = _unusable(now, sample)
             if unusable is not None:
                 return unusable
@@ -332,12 +411,20 @@ class TiltRetreat:
                 crumbs_left.append(index)
             if len(path) < 2:
                 return "no recorded track to back out along"
-            self._starts.append(here)
             arc = [0.0]
             for a, b in zip(path, path[1:]):
                 arc.append(arc[-1] + math.dist(a, b))
+            reach = float(zone_reach)
+            stop_s, stop_kind = arc[-1], ("bound" if bounded else "track")
+            boundary = _zone_limit(path, arc, 0.0, zones, reach)
+            if boundary is not None:
+                if boundary <= END_TOLERANCE_M:
+                    return "its track enters another no-go zone at once"
+                stop_s, stop_kind = boundary, "zone"
+            self._starts.append(here)
             self._path, self._arc, self._crumbs_left = path, arc, crumbs_left
-            self._bounded = bounded
+            self._zone_reach = reach
+            self._stop_s, self._stop_kind = stop_s, stop_kind
             self._begun_epoch = self._track_epoch
             self._generation = generation
             self._outcome = None
@@ -384,19 +471,30 @@ class TiltRetreat:
         return None
 
     def tick(
-        self, now, sample: PoseSample | None, *, peers=(), contact=None, on_end=None
+        self,
+        now,
+        sample: PoseSample | None,
+        *,
+        peers=(),
+        zones=(),
+        contact=None,
+        on_end=None,
     ):
-        """The next command, a ``RetreatEnd``, or None when not retreating."""
+        """The next command, a ``RetreatEnd``, or None when not retreating.
+
+        ``zones`` as for ``begin``, now: a zone published meanwhile stops the
+        retreat at its boundary.
+        """
         with self._lock:
             if not self._active:
                 return None
             self._on_end = on_end
             try:
-                return self._tick(now, sample, peers, contact)
+                return self._tick(now, sample, peers, zones, contact)
             finally:
                 self._on_end = None
 
-    def _tick(self, now, sample, peers, contact):
+    def _tick(self, now, sample, peers, zones, contact):
         # Under the lock, from tick().
         stopped = self._safety_stop(now, sample)
         if stopped is not None:
@@ -418,31 +516,32 @@ class TiltRetreat:
             )
         if contact:
             return self._end("aborted", "contact", tilt)
+        if zones is None:
+            return self._end("aborted", "no-go zones unavailable", tilt)
         here = (float(x), float(y))
         s = self._project(here)
         self._retraced = s
         if s > self._progress_s + PROGRESS_M:
             self._progress_s, self._progress_at = s, float(now)
-        total = self._arc[-1]
+        boundary = _zone_limit(self._path, self._arc, s, zones, self._zone_reach)
+        if boundary is not None and boundary < self._stop_s:
+            self._stop_s, self._stop_kind = boundary, "zone"
         if tilt <= math.radians(SUCCESS_TILT_DEG) and s >= SUCCESS_MIN_RETRACED_M:
             return self._end(
                 "succeeded",
                 f"tilt down to {math.degrees(tilt):.0f}°",
                 tilt,
             )
-        if s >= total - END_TOLERANCE_M and self._bounded:
-            if tilt < self._limit:
-                return self._end(
-                    "bounded",
-                    f"reached its {RETREAT_PATH_M:.1f} m bound",
-                    tilt,
-                )
-            return self._end(
-                "aborted",
-                f"reached its {RETREAT_PATH_M:.1f} m bound still past the limit",
-                tilt,
+        if s >= self._stop_s - END_TOLERANCE_M and self._stop_kind != "track":
+            where = (
+                "the boundary of another no-go zone"
+                if self._stop_kind == "zone"
+                else f"its {RETREAT_PATH_M:.1f} m bound"
             )
-        if s >= total - END_TOLERANCE_M:
+            if tilt < self._limit:
+                return self._end("bounded", f"reached {where}", tilt)
+            return self._end("aborted", f"reached {where} still past the limit", tilt)
+        if s >= self._stop_s - END_TOLERANCE_M:
             if tilt < self._limit:
                 return self._end(
                     "succeeded", "reached the end of its recorded track", tilt
@@ -501,13 +600,7 @@ class TiltRetreat:
         return best_s
 
     def _point_at(self, s):
-        for (a, b), start, end in zip(
-            zip(self._path, self._path[1:]), self._arc, self._arc[1:]
-        ):
-            if s <= end:
-                f = 0.0 if end <= start else (s - start) / (end - start)
-                return (a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f)
-        return self._path[-1]
+        return _point_at(self._path, self._arc, s)
 
     def _steer(self, here, yaw, s) -> RetreatCommand | None:
         """Reverse pure pursuit toward the track ``LOOKAHEAD_M`` further back.
@@ -516,7 +609,7 @@ class TiltRetreat:
         has curvature 2*y/d² in the robot's frame whichever way it drives, and
         reversing at speed v along it turns at v times that curvature.
         """
-        target = self._point_at(min(s + LOOKAHEAD_M, self._arc[-1]))
+        target = self._point_at(min(s + LOOKAHEAD_M, self._stop_s))
         dx, dy = target[0] - here[0], target[1] - here[1]
         cos_yaw, sin_yaw = math.cos(yaw), math.sin(yaw)
         ahead = cos_yaw * dx + sin_yaw * dy

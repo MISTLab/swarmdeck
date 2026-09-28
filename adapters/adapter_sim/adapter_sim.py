@@ -938,7 +938,10 @@ class RobotBridge(
             if not self._nav_quiet_unknown and (tilted or tilt_failure):
                 # A recoverable tilt-limit failure backs out along the track
                 # instead (tilt_retreat_tick); anything else stays put.
-                if not (tilt_failure and self._begin_tilt_retreat(generation, reason)):
+                if not (
+                    tilt_failure
+                    and self._begin_tilt_retreat(generation, reason, trip_pose)
+                ):
                     self.node.get_logger().warn(
                         f"[{self.id}] skipping wedge escape: "
                         + (
@@ -1186,11 +1189,13 @@ class RobotBridge(
         retreat = getattr(self, "_tilt_retreat", None)
         return None if retreat is None else retreat.status(generation)
 
-    def _begin_tilt_retreat(self, generation: int, reason) -> bool:
+    def _begin_tilt_retreat(self, generation: int, reason, trip_pose=None) -> bool:
         """Start backing out after a recoverable tilt-limit failure.
 
-        Called from _finish_goal under the goal lock. False leaves the
-        existing behaviour: stopped, recovery left to the planner.
+        Called from _finish_goal under the goal lock, with the trip pose it
+        captured (planning frame), which names this trip's own no-go zone.
+        False leaves the existing behaviour: stopped, recovery left to the
+        planner.
         """
         retreat = getattr(self, "_tilt_retreat", None)
         if retreat is None or not is_recoverable_tilt_limit(reason):
@@ -1215,12 +1220,15 @@ class RobotBridge(
         guard = bridge_tilt_guard(self)
         if guard.terminal > 0 and sample.tilt >= guard.terminal:
             return False
+        self._tilt_trip_zone = self._own_trip_zone(trip_pose)
         refusal = retreat.begin(
             time.monotonic(),
             sample,
             generation,
             limit=guard.limit,
             terminal=guard.terminal,
+            zones=self._tilt_retreat_zones(),
+            zone_reach=self._tilt_retreat_zone_reach(),
         )
         if refusal is not None:
             self.node.get_logger().warn(f"[{self.id}] no tilt retreat: {refusal}")
@@ -1235,6 +1243,60 @@ class RobotBridge(
         self._escape_from = None
         self.mode = "recover"
         return True
+
+    def _own_trip_zone(self, trip_pose):
+        """Where this trip's no-go centre is (or would be), planning frame.
+
+        As TerrainExclusions.record_trip places it: ``trip_zone_ahead_m``
+        along the heading from the trip pose.
+        """
+        zones = self._terrain_trip_recorder()
+        try:
+            ahead = float(zones.trip_zone_ahead_m)
+            x, y, z = (float(trip_pose[k]) for k in ("x", "y", "z"))
+            yaw = float(trip_pose.get("yaw", math.nan))
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return None
+        if math.isfinite(yaw):
+            x, y = x + ahead * math.cos(yaw), y + ahead * math.sin(yaw)
+        return (x, y, z)
+
+    def _tilt_retreat_zones(self) -> list[tuple[float, float]] | None:
+        """The (x, y) centres of the active no-go zones a retreat must not enter.
+
+        Operator ruling (2026-09-27): every zone published to this robot's
+        MGG except this trip's own, the one within DUPLICATE_ZONE_M of its
+        centre (a trip that near an existing zone adds none, so that zone
+        stands for it). None, which stops the retreat, when they cannot be
+        read in the odometry frame the retreat steers in.
+        """
+        from adapters.terrain_exclusions import DUPLICATE_ZONE_M
+
+        zones = self._terrain_trip_recorder()
+        own = getattr(self, "_tilt_trip_zone", None)
+        try:
+            if str(zones.frame).lstrip("/") != f"{self.id}/odom":
+                return None
+            centres = [
+                tuple(float(v) for v in c[:3]) for c in zones.last_projection or ()
+            ]
+        except (AttributeError, TypeError, ValueError):
+            return None
+        return [
+            (c[0], c[1])
+            for c in centres
+            if own is None or math.dist(c, own) > DUPLICATE_ZONE_M
+        ]
+
+    def _tilt_retreat_zone_reach(self) -> float:
+        """How near a no-go centre counts as inside it (``no_go_reach_m``)."""
+        from adapters.terrain_exclusions import DEFAULT_NO_GO_REACH_M
+
+        try:
+            reach = float(self._terrain_trip_recorder().no_go_reach_m)
+        except (AttributeError, TypeError, ValueError):
+            return DEFAULT_NO_GO_REACH_M
+        return reach if math.isfinite(reach) and reach > 0 else DEFAULT_NO_GO_REACH_M
 
     def _terrain_trip_recorder(self):
         """The shared TerrainExclusions of exploration or the objective planner."""
@@ -1313,6 +1375,7 @@ class RobotBridge(
                 time.monotonic(),
                 getattr(self, "_pose_sample", None),
                 peers=self._tilt_retreat_peers(),
+                zones=self._tilt_retreat_zones(),
                 on_end=self._tilt_retreat_ended,
             )
             if isinstance(step, RetreatCommand):
