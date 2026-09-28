@@ -1305,18 +1305,19 @@ class RobotBridge(
             if retreat.status(self._goal_generation) != "active":
                 self._stop_tilt_retreat("goal ownership changed")
                 return
+            # An end is handled by _tilt_retreat_ended, called inside the
+            # retreat so its outcome is never visible before its reason.
             step = retreat.tick(
                 time.monotonic(),
                 getattr(self, "_pose_sample", None),
                 peers=self._tilt_retreat_peers(),
+                on_end=self._tilt_retreat_ended,
             )
             if isinstance(step, RetreatCommand):
                 command = Twist()
                 command.linear.x = step.linear
                 command.angular.z = step.angular
                 self.pub_cmd.publish(command)
-            elif isinstance(step, RetreatEnd):
-                self._tilt_retreat_ended(step)
 
     def _watchdogs(self) -> None:
         super()._watchdogs()
@@ -1336,18 +1337,22 @@ class RobotBridge(
             with goal_lock_if_free(self) as held:
                 if not held:
                     return
-                end = retreat.check(
-                    time.monotonic(), getattr(self, "_pose_sample", None)
+                retreat.check(
+                    time.monotonic(),
+                    getattr(self, "_pose_sample", None),
+                    on_end=self._tilt_retreat_ended,
                 )
-                if end is not None:
-                    self._tilt_retreat_ended(end)
         except Exception as exc:
             self.node.get_logger().warn(
                 f"[{self.id}] tilt retreat watchdog failed: {exc}"
             )
 
     def _tilt_retreat_ended(self, end: RetreatEnd) -> None:
-        """Stop, log, and on an abort alert through the failure reason."""
+        """Stop, log, and on an abort alert through the failure reason.
+
+        Runs inside TiltRetreat.tick/check under the goal lock, before the
+        outcome is visible to a planner: never call back into the retreat.
+        """
         self.pub_cmd.publish(Twist())
         if self.mode == "recover":
             self.mode = "idle"

@@ -45,7 +45,9 @@ Nothing here imports ROS. A bridge feeds ``record`` with every pose sample,
 calls ``begin`` from its tilt failure, sends each ``tick``'s ``RetreatCommand``
 on its low-level velocity path (never Nav2, whose costmap and critics refuse a
 tilted start), and stops the robot on a ``RetreatEnd``. Between motion ticks
-it may call ``check``, which only applies the safety stops. Only ground robots
+it may call ``check``, which only applies the safety stops. An ``on_end``
+callback passed to ``tick``/``check`` runs before ``status`` can report the
+outcome to another thread, so the bridge publishes its failure reason first. Only ground robots
 retreat this way; see ``is_ground_platform``.
 """
 
@@ -197,6 +199,7 @@ class TiltRetreat:
         self._active = False
         self._generation = None
         self._outcome = None
+        self._on_end = None
         # The previous sample of any tilt, for continuity, and a jump seen
         # during a retreat (metres), which stops it at its next check.
         self._last_seen: tuple[float, float] | None = None
@@ -357,12 +360,18 @@ class TiltRetreat:
                 return None
             return self._end("aborted", reason, None)
 
-    def check(self, now, sample: PoseSample | None) -> RetreatEnd | None:
+    def check(
+        self, now, sample: PoseSample | None, *, on_end=None
+    ) -> RetreatEnd | None:
         """The safety stops alone, between motion ticks; a ``RetreatEnd`` or None."""
         with self._lock:
             if not self._active:
                 return None
-            return self._safety_stop(now, sample)
+            self._on_end = on_end
+            try:
+                return self._safety_stop(now, sample)
+            finally:
+                self._on_end = None
 
     def _safety_stop(self, now, sample):
         unusable = _unusable(now, sample)
@@ -374,92 +383,100 @@ class TiltRetreat:
             )
         return None
 
-    def tick(self, now, sample: PoseSample | None, *, peers=(), contact=None):
+    def tick(
+        self, now, sample: PoseSample | None, *, peers=(), contact=None, on_end=None
+    ):
         """The next command, a ``RetreatEnd``, or None when not retreating."""
         with self._lock:
             if not self._active:
                 return None
-            stopped = self._safety_stop(now, sample)
-            if stopped is not None:
-                return stopped
-            x, y, yaw, tilt = sample.x, sample.y, sample.yaw, float(sample.tilt)
-            if self._terminal > 0.0 and tilt >= self._terminal:
-                return self._end(
-                    "terminal",
-                    f"tilt {math.degrees(tilt):.0f}° reached the "
-                    f"{math.degrees(self._terminal):.0f}° terminal limit",
-                    tilt,
-                )
-            if tilt > self._start_tilt + math.radians(TILT_RISE_ABORT_DEG):
-                return self._end(
-                    "aborted",
-                    f"tilt rose to {math.degrees(tilt):.0f}° from "
-                    f"{math.degrees(self._start_tilt):.0f}°",
-                    tilt,
-                )
-            if contact:
-                return self._end("aborted", "contact", tilt)
-            here = (float(x), float(y))
-            s = self._project(here)
-            self._retraced = s
-            if s > self._progress_s + PROGRESS_M:
-                self._progress_s, self._progress_at = s, float(now)
-            total = self._arc[-1]
-            if tilt <= math.radians(SUCCESS_TILT_DEG) and s >= SUCCESS_MIN_RETRACED_M:
-                return self._end(
-                    "succeeded",
-                    f"tilt down to {math.degrees(tilt):.0f}°",
-                    tilt,
-                )
-            if s >= total - END_TOLERANCE_M and self._bounded:
-                if tilt < self._limit:
-                    return self._end(
-                        "bounded",
-                        f"reached its {RETREAT_PATH_M:.1f} m bound",
-                        tilt,
-                    )
-                return self._end(
-                    "aborted",
-                    f"reached its {RETREAT_PATH_M:.1f} m bound still past the limit",
-                    tilt,
-                )
-            if s >= total - END_TOLERANCE_M:
-                if tilt < self._limit:
-                    return self._end(
-                        "succeeded", "reached the end of its recorded track", tilt
-                    )
-                return self._end(
-                    "aborted",
-                    "reached the end of its recorded track still past the limit",
-                    tilt,
-                )
-            if now - self._started > TIMEOUT_S:
-                return self._end(
-                    "aborted", f"no success within {TIMEOUT_S:.0f} s", tilt
-                )
-            if now - self._progress_at > NO_PROGRESS_S:
-                return self._end(
-                    "aborted",
-                    f"no progress along its track for {NO_PROGRESS_S:.0f} s",
-                    tilt,
-                )
-            following = next(
-                (p for p, a in zip(self._path, self._arc) if a > s + 1e-6),
-                self._path[-1],
+            self._on_end = on_end
+            try:
+                return self._tick(now, sample, peers, contact)
+            finally:
+                self._on_end = None
+
+    def _tick(self, now, sample, peers, contact):
+        # Under the lock, from tick().
+        stopped = self._safety_stop(now, sample)
+        if stopped is not None:
+            return stopped
+        x, y, yaw, tilt = sample.x, sample.y, sample.yaw, float(sample.tilt)
+        if self._terminal > 0.0 and tilt >= self._terminal:
+            return self._end(
+                "terminal",
+                f"tilt {math.degrees(tilt):.0f}° reached the "
+                f"{math.degrees(self._terminal):.0f}° terminal limit",
+                tilt,
             )
-            for peer in peers or ():
-                if _finite(*peer[:2]) and (
-                    math.dist(following, peer[:2]) < PEER_CLEARANCE_M
-                ):
-                    return self._end(
-                        "aborted",
-                        f"a peer robot is within {PEER_CLEARANCE_M:.1f} m of its track",
-                        tilt,
-                    )
-            command = self._steer(here, float(yaw), s)
-            if command is None:
-                return self._end("aborted", "its track is no longer behind it", tilt)
-            return command
+        if tilt > self._start_tilt + math.radians(TILT_RISE_ABORT_DEG):
+            return self._end(
+                "aborted",
+                f"tilt rose to {math.degrees(tilt):.0f}° from "
+                f"{math.degrees(self._start_tilt):.0f}°",
+                tilt,
+            )
+        if contact:
+            return self._end("aborted", "contact", tilt)
+        here = (float(x), float(y))
+        s = self._project(here)
+        self._retraced = s
+        if s > self._progress_s + PROGRESS_M:
+            self._progress_s, self._progress_at = s, float(now)
+        total = self._arc[-1]
+        if tilt <= math.radians(SUCCESS_TILT_DEG) and s >= SUCCESS_MIN_RETRACED_M:
+            return self._end(
+                "succeeded",
+                f"tilt down to {math.degrees(tilt):.0f}°",
+                tilt,
+            )
+        if s >= total - END_TOLERANCE_M and self._bounded:
+            if tilt < self._limit:
+                return self._end(
+                    "bounded",
+                    f"reached its {RETREAT_PATH_M:.1f} m bound",
+                    tilt,
+                )
+            return self._end(
+                "aborted",
+                f"reached its {RETREAT_PATH_M:.1f} m bound still past the limit",
+                tilt,
+            )
+        if s >= total - END_TOLERANCE_M:
+            if tilt < self._limit:
+                return self._end(
+                    "succeeded", "reached the end of its recorded track", tilt
+                )
+            return self._end(
+                "aborted",
+                "reached the end of its recorded track still past the limit",
+                tilt,
+            )
+        if now - self._started > TIMEOUT_S:
+            return self._end("aborted", f"no success within {TIMEOUT_S:.0f} s", tilt)
+        if now - self._progress_at > NO_PROGRESS_S:
+            return self._end(
+                "aborted",
+                f"no progress along its track for {NO_PROGRESS_S:.0f} s",
+                tilt,
+            )
+        following = next(
+            (p for p, a in zip(self._path, self._arc) if a > s + 1e-6),
+            self._path[-1],
+        )
+        for peer in peers or ():
+            if _finite(*peer[:2]) and (
+                math.dist(following, peer[:2]) < PEER_CLEARANCE_M
+            ):
+                return self._end(
+                    "aborted",
+                    f"a peer robot is within {PEER_CLEARANCE_M:.1f} m of its track",
+                    tilt,
+                )
+        command = self._steer(here, float(yaw), s)
+        if command is None:
+            return self._end("aborted", "its track is no longer behind it", tilt)
+        return command
 
     def _project(self, here) -> float:
         """Arc length along the retreat path of the point nearest ``here``."""
@@ -530,10 +547,14 @@ class TiltRetreat:
                     math.dist(a[:2], b[:2])
                     for a, b in zip(self._track, list(self._track)[1:])
                 )
-        return RetreatEnd(
+        end = RetreatEnd(
             outcome,
             reason,
             self._retraced,
             math.degrees(self._start_tilt),
             None if tilt is None else math.degrees(tilt),
         )
+        if self._on_end is not None:
+            # Still under the lock: no other thread sees the outcome first.
+            self._on_end(end)
+        return end

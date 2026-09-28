@@ -1388,3 +1388,34 @@ def test_admitting_a_retreat_clears_an_outstanding_wedge_escape(sim_module, cloc
     bridge.pub_cmd.publish.reset_mock()
     bridge.escape_tick()
     assert _twists(bridge) == []
+
+
+def test_terminal_status_is_never_seen_before_the_terminal_reason(sim_module, clock):
+    """A planner reading 'terminal' must also read the terminal failure."""
+    import threading
+
+    bridge, generation, _handle = _sim_route_with_retreat(sim_module)
+    _approach_and_trip(bridge, clock, tilt_deg=29.0)
+    seen, readers = [], []
+
+    def read_from_another_thread(_twist):
+        reader = threading.Thread(
+            target=lambda: seen.append(
+                (bridge.tilt_retreat_status(generation), bridge._nav_failure_reason)
+            )
+        )
+        reader.start()
+        reader.join(0.2)
+        readers.append(reader)
+
+    bridge.pub_cmd.publish.side_effect = read_from_another_thread
+    clock[0] += 0.2
+    _tf(bridge, 2.54, pitch_deg=-31.0)
+    bridge.session_state_tick()
+    for reader in readers:
+        reader.join(2.0)
+    assert seen
+    for status, reason in seen:
+        if status == "terminal":
+            assert "terminal limit during the tilt retreat" in reason
+    assert bridge.tilt_retreat_status(generation) == "terminal"
