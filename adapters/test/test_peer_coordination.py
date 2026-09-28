@@ -99,6 +99,101 @@ def test_stable_reservation_ignores_map_gauge_and_rejects_planning_shift(
     )
 
 
+def test_material_correction_logs_what_moved_without_changing_the_decision(
+    monkeypatch,
+):
+    """Run 12 lost 12 reservations to material map corrections, with no
+    record of what the correction moved. The log line says it; the decision
+    stays exactly the same."""
+    logged = []
+    monkeypatch.setenv("SWARMDECK_PLANNING_FRAME_TEMPLATE", "{robot}/odom")
+    monkeypatch.delenv("SWARMDECK_MISSION_ID", raising=False)
+    monkeypatch.setitem(sys.modules, "std_msgs.msg", NS(String=lambda **kw: NS(**kw)))
+    monkeypatch.setitem(
+        sys.modules,
+        "geometry_msgs.msg",
+        NS(
+            Pose=lambda: NS(position=NS(x=0, y=0, z=0), orientation=NS(w=1)),
+            PoseArray=lambda: NS(header=NS(frame_id=""), poses=[]),
+        ),
+    )
+    node = NS(
+        create_publisher=lambda *args: NS(publish=lambda msg: None),
+        create_subscription=lambda *args: None,
+        get_logger=lambda: NS(info=logged.append, warning=lambda _text: None),
+    )
+    bridge = NS(
+        node=node,
+        id="r0",
+        navigation_frame="r0/navigation_frame",
+        # The robot has driven 0.5 m along the route's first leg.
+        _route_progress_pose=lambda frame: (
+            {"x": 0.5, "y": 0.0} if frame == "r0/odom" else None
+        ),
+    )
+    coordinator = PeerCoordinator(bridge, {})
+    now = [0.0]
+    coordinator.clock = lambda: now[0]
+    mission = str(uuid.uuid4())
+
+    def authority(order, yaw):
+        c, s = math.cos(yaw), math.sin(yaw)
+        return {
+            "robot_id": "r0",
+            "mission_id": mission,
+            "robot_map_epoch": 0,
+            "run_id": robot_run_id(mission, "r0", 0),
+            "participants": ["r0"],
+            "component_id": "component:test",
+            "solution_order": [order, 0],
+            "correction_revision": order,
+            "navigation_frame": "r0/navigation_frame",
+            "T_component_navigation": np.eye(4).tolist(),
+            "planning_frame": "r0/odom",
+            "T_component_planning": [
+                [c, -s, 0, 0],
+                [s, c, 0, 0],
+                [0, 0, 1, 0],
+                [0, 0, 0, 1],
+            ],
+        }
+
+    coordinator.on_authority(NS(data=json.dumps(authority(1, 0.0))))
+    # Out 6 m and back to 1 m: the far end of the remaining route moves most.
+    plan = PlannerPath(
+        "r0/odom",
+        100,
+        tuple(PlannerPose(x, 0, 0, 0, 0, 0, 1) for x in (0.0, 2.0, 4.0, 6.0, 3.0, 1.0)),
+    )
+    assert coordinator.reserve(plan, 1) == "pending"
+    now[0] = 1.0
+    assert coordinator.reserve(plan, 1) == "granted"
+    token = coordinator.token
+    assert logged == []
+
+    coordinator.on_authority(NS(data=json.dumps(authority(2, 0.1))))
+
+    assert coordinator.token is None
+    assert coordinator.invalid_token == token
+    assert coordinator.reserve(plan, 1) == "rejected"
+    assert coordinator.last_decision_reason == (
+        "reservation invalidated by material map correction"
+    )
+    (line,) = logged
+    assert line.startswith(
+        "[r0] reservation invalidated by material map correction: token (1, 100)"
+    )
+    assert "correction revision 1 -> 2" in line
+    assert "mapping graph revision n/a -> n/a" in line
+    assert "guard change 0.0200 > 0.01" in line
+    # 2 r sin(0.05): 1 m for the target, 6 m for the far end of the route.
+    assert "target moved 0.100 m" in line
+    assert "remaining route moved up to 0.600 m" in line
+    assert "in the component frame" in line
+    assert "guard before [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0," in line
+    assert "guard after [[0.995, -0.0998, 0.0, 0.0], [0.0998, 0.995," in line
+
+
 def test_authority_freshness_path_generation_and_correction(monkeypatch):
     messages = []
     monkeypatch.delenv("SWARMDECK_MISSION_ID", raising=False)
