@@ -164,18 +164,16 @@
       # correct pair 3.4 m apart scored 0.653 and one 7.0 m apart scored 0.561,
       # while the best score in either mission was 0.932.
       #
-      # CPU is the reason not to go lower. Inter-robot verification is rate
-      # limited by `inter_robot_loop_closure_budget` below, but intra-robot
-      # verification is NOT: `detect_intra` can emit one match per keyframe, and
-      # each match costs a full TEASER++ registration. At 0.95 that queue was
-      # empty because nothing passed; at 0.70 it is one registration per
-      # keyframe in the worst case, which the simulated fleet absorbs because a
-      # keyframe takes tens of seconds to earn. A platform that covers
-      # `keyframe_generation_ratio_distance` in under a couple of seconds needs
-      # this measured again on its own hardware before it is trusted.
+      # Intra-robot verification can run one TEASER++ registration per keyframe;
+      # unlike inter-robot verification, it has no per-period budget. ARGoS now
+      # runs 1:1 at up to 0.6 m/s, so keyframes are not tens of seconds apart.
+      # Simulation uses 0.5 m spacing (~1.2 distance frames/s at maximum speed)
+      # to reduce descriptor, registration and mapping work. Keep this measured
+      # admission threshold; use the spacing override for a 0.25/0.5 m A/B test.
       similarity_threshold: 0.70
       global_descriptors_topic: "global_descriptors"
       global_descriptor_technique: "scancontext"
+      # Hardware: 20 x 0.25 m. Simulation scales this to ceil(5 m / spacing).
       intra_loop_min_inbetween_keyframes: 20
       detection_publication_period_sec: 1.0
       detection_publication_max_elems_per_msg: 100
@@ -184,13 +182,11 @@
       # robots can pass through the same room without either holding a frame
       # from it, which is exactly the event the whole system exists to catch.
       #
-      # 0.25 rather than upstream's 0.5, because the simulated fleet is slow:
-      # running 12 cslam nodes alongside Gazebo and four RTAB-Map stacks drops
-      # the real-time factor far enough that robots cover ~1.4 cm of ground per
-      # wall-clock second. At 0.5 m spacing that is one keyframe per robot every
-      # ~36 s, which looks exactly like "cslam is producing nothing" for the
-      # first several minutes of a run. Halving it doubles the rate at which the
-      # graph (and therefore any inter-robot encounter) can accumulate.
+      # Hardware retains 0.25 m until qualified. peer.launch selects 0.5 m only
+      # for the simulation capture provider: ARGoS runs in real time, unlike the
+      # old slow Gazebo deployment that motivated this denser hardware default.
+      # SWARMDECK_CSLAM_KEYFRAME_SPACING_M overrides simulation spacing for A/B
+      # runs; its intra exclusion count scales to keep approximately 5 m travel.
       keyframe_generation_ratio_distance: 0.25
       # Scene-change keyframes, added by
       # `deploy/patches/cslam-scene-change-keyframe.patch`. Keyframes are earned

@@ -191,3 +191,81 @@ def test_launch_checkpoints_the_previous_runs_geometry_wal(monkeypatch, tmp_path
         assert database.resolve().parent != previous_wal.parent
     finally:
         writer.close()
+
+
+@pytest.mark.parametrize(
+    "provider,override,spacing,in_between",
+    [
+        ("simulation", None, 0.5, 10),
+        ("simulation", "0.25", 0.25, 20),
+        ("simulation", "0.75", 0.75, 7),
+        ("fast_livo2", None, 0.25, 20),
+        ("fast_livo2", "0.5", 0.25, 20),
+    ],
+)
+def test_simulation_keyframe_spacing_preserves_five_metre_intra_window(
+    monkeypatch, tmp_path, provider, override, spacing, in_between
+):
+    monkeypatch.setenv("SWARMDECK_MISSION_ID", "6f6afc5c-9a34-4eb4-8243-731629872d25")
+    monkeypatch.setenv("SWARMDECK_PEER_NAMES", '["alpha"]')
+    monkeypatch.setenv("SWARMDECK_PEER_INDEX", "0")
+    monkeypatch.setenv("ROS_DOMAIN_ID", "173")
+    monkeypatch.setenv("SWARMDECK_MAP_STORE", str(tmp_path))
+    monkeypatch.setenv("SWARMDECK_CAPTURE_PROVIDER", provider)
+    monkeypatch.setenv("SWARMDECK_USE_SIM_TIME", "true")
+    monkeypatch.delenv("SWARMDECK_SIM_RESET_DIR", raising=False)
+    if override is None:
+        monkeypatch.delenv("SWARMDECK_CSLAM_KEYFRAME_SPACING_M", raising=False)
+    else:
+        monkeypatch.setenv("SWARMDECK_CSLAM_KEYFRAME_SPACING_M", override)
+    nodes = _load(monkeypatch).generate_launch_description()
+    config_dir = Path(__file__).parents[2] / "swarmdeck_ros/src/swarmdeck_cslam/config"
+    cslam = [
+        node
+        for action in nodes
+        for node in getattr(action, "actions", [])
+        if getattr(node, "package", "") == "cslam"
+    ]
+    assert len(cslam) == 3
+    for node in cslam:
+        config, overrides = node.parameters
+        frontend = yaml.safe_load((config_dir / Path(config).name).read_text())["/**"][
+            "ros__parameters"
+        ]["frontend"]
+        assert (
+            overrides.get(
+                "frontend.keyframe_generation_ratio_distance",
+                frontend["keyframe_generation_ratio_distance"],
+            )
+            == spacing
+        )
+        assert (
+            overrides.get(
+                "frontend.intra_loop_min_inbetween_keyframes",
+                frontend["intra_loop_min_inbetween_keyframes"],
+            )
+            == in_between
+        )
+        assert overrides["frontend.keyframe_odom_min_subscribers"] == 3
+        assert overrides["frontend.keyframe_pointcloud_min_subscribers"] == 2
+
+
+def test_spacing_override_is_passed_to_every_compose_peer():
+    root = Path(__file__).parents[2]
+    services = yaml.safe_load((root / "deploy/compose/docker-compose.yml").read_text())[
+        "services"
+    ]
+    for name in ("peer0", "peer1", "peer2", "peer3"):
+        assert (
+            services[name]["environment"]["SWARMDECK_CSLAM_KEYFRAME_SPACING_M"]
+            == "${SWARMDECK_CSLAM_KEYFRAME_SPACING_M:-0.5}"
+        )
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "nan", "inf"])
+def test_simulation_spacing_rejects_invalid_values(monkeypatch, value):
+    monkeypatch.setenv("SWARMDECK_CSLAM_KEYFRAME_SPACING_M", value)
+    module = _load(monkeypatch)
+    with pytest.raises(ValueError, match="finite and positive"):
+        module.simulation_keyframe_overrides("simulation")
+    assert module.simulation_keyframe_overrides("fast_livo2") == {}

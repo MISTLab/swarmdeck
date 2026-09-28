@@ -260,7 +260,8 @@ elected-optimizer prior is retained only for the final solve: neither peer
 solution generations nor arrival order define its reference. Each other inter
 closure is checked against that reference and its shortest trusted-graph path.
 Refused closures of the same pair get PCM re-admission only with another distinct
-closure agreeing within 1 m/3 degrees in the first closure's relative frame.
+closure agreeing within 1 m/3 degrees in the first closure's relative frame, with at least
+30 m separation on each robot and no shared keyframe.
 Admission is recomputed on every changed graph, including across elections.
 First links cannot be checked for consistency; this remains a deliberate limit.
 
@@ -268,7 +269,9 @@ First links cannot be checked for consistency; this remains a deliberate limit.
 not merely for ROS simulated time. The YAML has separate hardware and simulation
 gate envelopes. Simulation uses translation max(1 m, 0.02 m/m × path) × 3 and
 rotation max(3 degrees, 0.02 degrees/m × path) × 3 (a **9-degree** minimum bound).
-Hardware keeps the conservative intra-gate envelope and 0.5-radian rotation cap.
+Simulation additionally caps errors at 5 m / 10 degrees. Hardware keeps the
+conservative intra-gate envelope, 0.5-radian rotation cap and a lenient 100 m
+translation cap.
 A failed pre-solve publishes no fallback result.
 
 Native tests also include `closure_diagnostics`, `inter_robot_gate`,
@@ -286,3 +289,54 @@ intra and inter closures use closure noise; anchor/attitude priors are unchanged
 Peer graph messages already carry factor sigmas, so both solves use the same
 model regardless of optimizer. Native `backend_noise` checks the formulas and
 `pose_graph_noise` exercises actual callbacks and serialized noise values.
+
+### Review-round safeguards and simulation spacing
+
+PCM confirmation now requires distinct keyframes and at least
+`pcm_min_separation_m` (30 m by default) on **both** robots in the reference.
+Simulation envelopes have absolute caps of 5 m / 10 degrees. Hardware caps are
+intentionally lenient, 100 m / 0.5 rad, only to stop unbounded growth until real
+odometry drift is qualified; tightening hardware is a separate decision.
+
+Diagnostics round translations/paths to 0.0001 m and angular residuals/bounds to
+0.001 degrees (encoded as radians); quaternion components and weights use six
+places. Non-finite values serialize as null. The bridge skips a new diagnostics
+file if payload and mission/producer/epoch identity match its last successful
+write. `status.json.backend_status_counters` exposes epoch-fenced
+`pre_solve_failures` and `missing_keyframe0_skips`, supplied by the backend's
+transient-local heartbeat telemetry even when there is no solution. Both causes
+emit WARNs. Missing keyframe 0 returns to IDLE for the next round rather than
+spinning every optimization-loop tick. Initial keyframe readiness now requires
+three odometry readers (bridge, quota, backend) and two point-cloud readers
+(bridge, descriptor detector); neither topic's threshold blocks the other.
+
+Simulation alone defaults to 0.5 m distance keyframes and a ten-keyframe intra
+exclusion window. Hardware remains 0.25 m / 20. For a simulation A/B trial set
+`SWARMDECK_CSLAM_KEYFRAME_SPACING_M=0.25` (passed to all compose peers); the intra
+window is `ceil(5 m / spacing)`, at least one frame. Only a simulation capture
+provider selects this override: simulated ROS time on hardware does not.
+
+Spacing dependencies checked:
+- Distance-triggered scene-counter resets now require 0.5 m in simulation.
+  Scene-change fraction/range, the five-second period and twelve-frame stationary
+  cap are unchanged. Scene keyframes mean the count-based intra exclusion is
+  only an approximate five-metre window, not a traveled-distance gate.
+- `CslamMapper.capture` creates one capture per unique keyframe, with no fixed
+  spacing assumption. Bridge joins, raw provenance and IDs remain one-to-one.
+  Fewer captures mean less descriptor/registration and map-product work, but also
+  fewer observations; map coverage needs the planned A/B measurement.
+- Backend odometry noise uses the actual 3-D step: at 0.5 m the simulation sigma
+  is 0.012 m / 0.12 degrees. The 0.25 m formula tests and run-12 fixtures remain as
+  historical/regression cases, not assertions of the deployed default. The
+  realistic-drift outcome test now runs both 0.25 m and 0.5 m steps.
+- The bridge's 0.25-second snapshot/authority cadences and the mapper's 0.25 m
+  large-correction threshold are unrelated and unchanged. Quota/PCM separation
+  is in metres and does not scale with keyframe IDs.
+
+Use `ctest --test-dir /tmp/native-tests --output-on-failure` after the native
+build to include hardware and simulation inliers/rounds/residual cases plus the
+realistic-drift fixture. Its correct closure retains final GNC weight 1 at both
+spacings, but a 4–5 degree residual remains: this tests retention, not perfect
+correction of the two chains' opposite yaw drift. The turn-in-place rotation
+floor, late-earlier-stamp first-link replacement and mixed-image detection remain
+qualification/procedural notes, not fixes in this round.

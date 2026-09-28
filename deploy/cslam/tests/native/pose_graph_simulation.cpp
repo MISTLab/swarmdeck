@@ -32,16 +32,18 @@ std::shared_ptr<rclcpp::Node> make_node(const std::string &name = "graph_inliers
 
 int main(int argc, char** argv) {
   rclcpp::init(argc,argv);
+  for (double spacing : {.25, .5}) {
+  const int steps=std::lround(150.0/spacing);
   auto node=make_node("realistic_drift_test");
   DecentralizedPGO manager(node);
   assert(node->get_parameter("backend.use_simulation_model").as_bool());
   auto graph=boost::make_shared<gtsam::NonlinearFactorGraph>();
   auto initial=boost::make_shared<gtsam::Values>();
   auto key=[](int r,int i){return gtsam::LabeledSymbol(GRAPH_LABEL,ROBOT_LABEL(r),i);};
-  for(int r=0;r<2;++r) for(int i=0;i<=600;++i) {
-    const double t=i/600.0, sign=r ? -1.0 : 1.0;
+  for(int r=0;r<2;++r) for(int i=0;i<=steps;++i) {
+    const double t=i/double(steps), sign=r ? -1.0 : 1.0;
     const gtsam::Pose3 odom(gtsam::Rot3::Rz(sign*t*3*M_PI/180),
-                           gtsam::Point3(.25*i+sign*.5*t,2.8*r,0));
+                           gtsam::Point3(spacing*i+sign*.5*t,2.8*r,0));
     initial->insert(key(r,i),odom);
     if(i) {
       const auto step=initial->at<gtsam::Pose3>(key(r,i-1)).between(odom);
@@ -53,20 +55,21 @@ int main(int argc, char** argv) {
   }
   const gtsam::Pose3 correct(gtsam::Rot3(),gtsam::Point3(0,2.8,0));
   graph->emplace_shared<StampedBetweenFactor>(key(0,0),key(1,0),correct,manager.backend_noise_.closure(),1);
-  graph->emplace_shared<StampedBetweenFactor>(key(0,600),key(1,600),correct,manager.backend_noise_.closure(),2);
+  graph->emplace_shared<StampedBetweenFactor>(key(0,steps),key(1,steps),correct,manager.backend_noise_.closure(),2);
   graph->addPrior(key(0,0),gtsam::Pose3(),manager.default_noise_model_);
   const auto solved=manager.optimize(graph,initial);
   assert(manager.optimization_succeeded_);
   const auto& diagnostics=manager.closure_diagnostics_json_;
   assert(diagnostics.find("\"decision\":\"admitted\"")!=std::string::npos);
-  const auto closure=diagnostics.rfind("\"from\":[0,600]");
+  const auto closure=diagnostics.rfind("\"from\":[0,"+std::to_string(steps)+"]");
   assert(closure!=std::string::npos);
   const auto weight_at=diagnostics.find("\"weight\":",closure);
   const double weight=std::stod(diagnostics.substr(weight_at+9));
   assert(weight>.95);
-  const auto error=correct.between(solved.at<gtsam::Pose3>(key(0,600)).between(solved.at<gtsam::Pose3>(key(1,600))));
+  const auto error=correct.between(solved.at<gtsam::Pose3>(key(0,steps)).between(solved.at<gtsam::Pose3>(key(1,steps))));
   assert(error.translation().norm()<.5);
 
-  std::cout<<"Simulation drift: 2 x 150m, .5m/3deg each; correct closure weight="<<weight<<", final residual="<<error.translation().norm()<<"m/"<<gtsam::Rot3::Logmap(error.rotation()).norm()*180/M_PI<<"deg\n";
+  std::cout<<"Simulation spacing="<<spacing<<"m: 2 x 150m, .5m/3deg each; correct closure weight="<<weight<<", final residual="<<error.translation().norm()<<"m/"<<gtsam::Rot3::Logmap(error.rotation()).norm()*180/M_PI<<"deg\n";
+  }
   rclcpp::shutdown();
 }
