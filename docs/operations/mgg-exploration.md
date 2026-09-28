@@ -26,7 +26,7 @@ is called merely by launching the dashboard or containers.
 
 MGG is built from the `ros2` branch of
 [MGGPlanner](https://github.com/MISTLab/MGGPlanner), currently pinned at commit
-`d033f6c2a2156df2fa46ef8b2fe582e6df5e8f1c` (a frontier tour that orders the robot's
+`c27ac3fff5a243d95bff471ef5f91eea45589db2` (a frontier tour that orders the robot's
 frontier clusters, on by default, and a fleet auction over them, off until SwarmDeck
 stops leasing MGG exploration targets: `SWARMDECK_MGG_TOUR` and `SWARMDECK_MGG_FLEET`
 in the `mgg` service; the run-8 fixes: an outward, de-duplicated local lattice, a
@@ -45,7 +45,10 @@ route is sent that ends within the controller's goal tolerance (`reach_distance`
 which MGG and PCI must share), a target the robot already stands on is set aside
 with a growing retry, and the greedy search skips frontiers within that tolerance; the drone-scout planner
 hooks (exploration region, flight reach, aerial home anchor, leaving the fleet,
-`planner_config_state`), which ground robots do not use; MOLA grid cells in a flat hash table,
+`planner_config_state`), which ground robots do not use; the gate-terrain fixes: a
+soft clearance preference through narrow passages (`PlanningParams.path_clearance_margin`),
+weighted for route choice only, and a per-platform footprint cell-rise limit (Spot only;
+see `deploy/mgg/fleet.launch.py`); MOLA grid cells in a flat hash table,
 see [performance](performance.md), and roadmap sharing between planners with live
 transforms, see "Roadmap sharing" below; exploration paths join the roadmap at
 their first linkable pose, and path ends keep room for a ground robot to turn plus
