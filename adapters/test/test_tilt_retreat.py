@@ -1889,3 +1889,31 @@ def test_a_projection_lost_mid_retreat_stops_it(sim_module, clock):
     (stop,) = _twists(bridge)
     assert (stop.linear.x, stop.angular.z) == (0.0, 0.0)
     assert "no-go zones unavailable" in bridge._nav_failure_reason
+
+
+def test_the_reviews_exact_two_zone_sequence_exempts_exactly_one(
+    sim_module, monkeypatch, clock
+):
+    """Zones at x = 2.3 and 3.4, trip at 2.55: both 0.55 m from its centre.
+
+    Exactly one, the nearest (ties broken deterministically), is exempt; the
+    other is enforced on the track and on the motion alike.
+    """
+    bridge, planner = _navigating(sim_module, monkeypatch, clock)
+    zones = planner.terrain_exclusions
+    _zone_from(zones, "r1", (2.3, 0.0, 0.2), (3.4, 0.0, 0.2))
+    _trip_navigating(bridge, clock)
+    exempt = _exempted(bridge, zones)
+    assert len(exempt) == 1
+    assert len(bridge._tilt_retreat_zones()) == 1
+    generation = bridge._goal_generation
+    if exempt[0][0] == pytest.approx(3.4):
+        # 2.3 enforced: it stands inside it and would close on its centre.
+        assert bridge.tilt_retreat_status(generation) is None
+    else:
+        # 3.4 enforced: backing out only leaves it.
+        x = _back_out_navigating(
+            bridge, clock, lambda x: 27.0 - 40.0 * max(0.0, 2.55 - x)
+        )
+        assert bridge.tilt_retreat_status(generation) == "succeeded"
+        assert x < 2.25
