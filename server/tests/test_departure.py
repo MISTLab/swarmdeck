@@ -93,9 +93,7 @@ def test_a_minimum_interval_staggers_robots_that_clear_quickly():
 
 
 def test_the_interval_does_not_shorten_the_wait_for_clearance():
-    released, _ = run_release(
-        ["a", "b"], {"a": 0.1}, timeout_s=60.0, interval_s=30.0
-    )
+    released, _ = run_release(["a", "b"], {"a": 0.1}, timeout_s=60.0, interval_s=30.0)
     assert released == [("a", 0.0), ("b", 50.0)]
 
 
