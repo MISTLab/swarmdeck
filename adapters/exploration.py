@@ -15,6 +15,12 @@ import threading
 import time
 
 from adapters.navigation_result import is_recoverable_controller_failure
+from adapters.peer_separation import (
+    DEFAULT_YIELD_HOLD_S,
+    is_peer_yield,
+    peer_yield_hold_s,
+    yielded_peer,
+)
 
 
 def is_physical_no_progress_failure(reason) -> bool:
@@ -351,6 +357,14 @@ class MggExploration:
         )
         self.controller_replan_backoff_s = self._bounded_float(
             config.get("controller_replan_backoff_s", 0.25), 0.0, 10.0, 0.25
+        )
+        # How long a robot that stopped for a peer stands before it asks for
+        # a fresh plan (adapters/peer_separation.py).
+        self.peer_yield_hold_s = self._bounded_float(
+            config.get("peer_yield_hold_s", DEFAULT_YIELD_HOLD_S),
+            0.0,
+            10.0,
+            DEFAULT_YIELD_HOLD_S,
         )
         from adapters.terrain_exclusions import shared_terrain_exclusions
 
@@ -797,11 +811,14 @@ class MggExploration:
         quiet_for_goal = getattr(self.bridge, "_nav_quiet_unknown", False) is True and (
             type(quiet_generation) is not int or quiet_generation == goal_generation
         )
+        # The bridge stopped this route for a peer robot: a recoverable wait.
+        yielding = is_peer_yield(failure_reason) and not quiet_for_goal
         if not (
             is_physical_no_progress_failure(failure_reason)
             or (
                 is_recoverable_controller_failure(failure_reason) and not quiet_for_goal
             )
+            or yielding
         ):
             detail = (
                 str(failure_reason).strip()
@@ -840,11 +857,25 @@ class MggExploration:
             )
             self._stop_without_motion(status="blocked")
             return
-        self.warn(f"controller failed; requesting a fresh MGG plan: {failure_reason}")
+        hold = self.controller_replan_backoff_s
+        if yielding:
+            hold = max(
+                hold,
+                peer_yield_hold_s(
+                    self.bridge.id,
+                    yielded_peer(failure_reason),
+                    self.peer_yield_hold_s,
+                ),
+            )
+            self.warn(f"{failure_reason}; holding {hold:.1f} s before a fresh MGG plan")
+        else:
+            self.warn(
+                f"controller failed; requesting a fresh MGG plan: {failure_reason}"
+            )
         self.status = "waiting"
         self.awaiting_replan_path = False
-        self.controller_replan_due = now + self.controller_replan_backoff_s
-        self.wake(self.controller_replan_backoff_s)
+        self.controller_replan_due = now + hold
+        self.wake(hold)
 
     def _drive_controller_replan(self, now):
         if (

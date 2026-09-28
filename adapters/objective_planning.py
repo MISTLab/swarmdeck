@@ -14,6 +14,12 @@ from adapters.exploration import (
     is_physical_no_progress_failure,
     planner_path,
 )
+from adapters.peer_separation import (
+    DEFAULT_YIELD_HOLD_S,
+    is_peer_yield,
+    peer_yield_hold_s,
+    yielded_peer,
+)
 from autonomy.live_mapping import navigation_goal
 
 MAX_NAV_FAILURE_REASON_LENGTH = 512
@@ -94,6 +100,14 @@ class MggObjectivePlanning:
         self.controller_replan_backoff_s = self._bounded_float(
             config.get("controller_replan_backoff_s", 0.25), 0.0, 10.0, 0.25
         )
+        # How long a route stopped for a peer robot stands before its fresh
+        # plan (adapters/peer_separation.py).
+        self.peer_yield_hold_s = self._bounded_float(
+            config.get("peer_yield_hold_s", DEFAULT_YIELD_HOLD_S),
+            0.0,
+            10.0,
+            DEFAULT_YIELD_HOLD_S,
+        )
         self.home = config.get("home")
         self._lock = threading.RLock()
         self._objective_kind = None
@@ -106,6 +120,7 @@ class MggObjectivePlanning:
         self._controller_attempts = 0
         self._controller_deadline = 0.0
         self._controller_due = 0.0
+        self._controller_hold_s = 0.0
         self._recovery_thread = None
         self._recovery_generation = None
         self._authority_timer = bridge.node.create_timer(
@@ -517,11 +532,12 @@ class MggObjectivePlanning:
                 return None
             return active[1]
 
-    def _start_controller_recovery(self, generation):
+    def _start_controller_recovery(self, generation, hold_s=0.0):
         with self._lock:
             if self._recovery_thread is not None or not self._owns(generation):
                 return
             self._recovery_generation = generation
+            self._controller_hold_s = hold_s
             self._controller_deadline = (
                 time.monotonic() + self.controller_replan_deadline_s
             )
@@ -581,11 +597,15 @@ class MggObjectivePlanning:
                     deadline = self._controller_deadline
                     objective = self._objective_kind
                     goal = deepcopy(self._objective_goal)
+                    hold, self._controller_hold_s = self._controller_hold_s, 0.0
                 if self._remaining(deadline) <= 0.0:
                     self._fail_if_current("controller recovery timed out", generation)
                     return
                 time.sleep(
-                    min(self.controller_replan_backoff_s, self._remaining(deadline))
+                    min(
+                        max(self.controller_replan_backoff_s, hold),
+                        self._remaining(deadline),
+                    )
                 )
                 with self._lock:
                     self._controller_attempts += 1
@@ -634,7 +654,9 @@ class MggObjectivePlanning:
         if self.bridge.nav_status != "failed":
             return
         reason = getattr(self.bridge, "_nav_failure_reason", None)
-        if not is_physical_no_progress_failure(reason):
+        # The bridge stopped this route for a peer robot: hold, then replan.
+        yielding = is_peer_yield(reason)
+        if not (is_physical_no_progress_failure(reason) or yielding):
             self._fail_if_current(str(reason or "controller failed"), active[0])
             return
         with self._lock:
@@ -647,7 +669,14 @@ class MggObjectivePlanning:
                 str(reason or "controller made no progress"), active[0]
             )
         else:
-            self._start_controller_recovery(active[0])
+            hold = (
+                peer_yield_hold_s(
+                    self.bridge.id, yielded_peer(reason), self.peer_yield_hold_s
+                )
+                if yielding
+                else 0.0
+            )
+            self._start_controller_recovery(active[0], hold)
 
     def tick(self):
         zones = getattr(self, "terrain_exclusions", None)

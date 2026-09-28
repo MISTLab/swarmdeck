@@ -115,6 +115,7 @@ def rig():
     explorer.controller_replan_max_attempts = 2
     explorer.controller_replan_deadline_s = 15.0
     explorer.controller_replan_backoff_s = 0.0
+    explorer.peer_yield_hold_s = 2.0
     explorer.pending = None
     explorer.pending_kind = None
     explorer.pending_recovery = False
@@ -1672,4 +1673,108 @@ def test_terminal_tilt_failure_still_records_trip_without_retry():
     assert bridge._nav_failure_reason == reason
     assert reason in explorer.reason
     explorer.terrain_exclusions.record_trip.assert_called_once_with()
+    explorer.replan_client.call_async.assert_not_called()
+
+
+# ------------------------------------------------ yielding to a peer robot
+
+
+def _yield_to(bridge, peer):
+    bridge._nav_failure_reason = (
+        f"yielding to peer {peer} (1.30 m ahead; stop distance 1.36 m)"
+    )
+    bridge.nav_status = "failed"
+
+
+def _yielding_rig(monkeypatch, robot, now):
+    bridge, explorer = rig()
+    bridge.id = robot
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    _start_with_path(explorer)
+    bridge.cancel_goal.reset_mock()
+    bridge.drive.reset_mock()
+    return bridge, explorer
+
+
+def test_peer_yield_holds_stopped_then_requests_a_fresh_plan(monkeypatch):
+    now = [50.0]
+    bridge, explorer = _yielding_rig(monkeypatch, "robot_3", now)
+    _yield_to(bridge, "robot_2")
+    explorer.tick()
+
+    assert explorer.active and explorer.status == "waiting"
+    assert explorer.executing_plan is None
+    assert "yielding to peer robot_2" in explorer.reason
+    assert "holding 2.0 s" in explorer.reason
+    explorer.replan_client.call_async.assert_not_called()
+    now[0] = 51.9
+    explorer.tick()
+    explorer.replan_client.call_async.assert_not_called()
+
+    now[0] = 52.0
+    explorer.tick()
+    explorer.replan_client.call_async.assert_called_once()
+    assert explorer.pending_recovery
+    assert explorer.controller_replan_attempts == 1
+    # A yield is no terrain evidence and never a reverse.
+    explorer.terrain_exclusions.record_trip.assert_not_called()
+    bridge.drive.assert_not_called()
+    bridge.cancel_goal.assert_not_called()
+
+    explorer.pending.set_result(NS(success=True, message=""))
+    explorer.on_path(path(stamp=3, points=[(0.5, 1.0, 0.0), (1.5, 1.0, 0.0)]))
+    assert explorer.status == "exploring"
+    assert explorer.executing_plan[0].revision_ns == 3_000_000_000
+
+
+def test_mutual_yield_lower_robot_id_holds_while_the_other_replans(monkeypatch):
+    now = [50.0]
+    low_bridge, low = _yielding_rig(monkeypatch, "robot_2", now)
+    high_bridge, high = _yielding_rig(monkeypatch, "robot_3", now)
+    _yield_to(low_bridge, "robot_3")
+    _yield_to(high_bridge, "robot_2")
+    low.tick()
+    high.tick()
+
+    now[0] = 52.0
+    low.tick()
+    high.tick()
+    high.replan_client.call_async.assert_called_once()
+    low.replan_client.call_async.assert_not_called()
+    assert low.active and low.status == "waiting"
+    assert "holding 4.0 s" in low.reason
+
+    now[0] = 54.0
+    low.tick()
+    low.replan_client.call_async.assert_called_once()
+    assert low.controller_replan_attempts == high.controller_replan_attempts == 1
+
+
+def test_repeated_peer_yields_count_against_the_recovery_budget(monkeypatch):
+    now = [50.0]
+    bridge, explorer = _yielding_rig(monkeypatch, "robot_3", now)
+    explorer.replan_client.call_async.side_effect = [Future(), Future()]
+    for attempt in range(1, 4):
+        _yield_to(bridge, "robot_2")
+        explorer.tick()
+        if attempt < 3:
+            now[0] += 2.0
+            explorer.tick()
+            assert explorer.controller_replan_attempts == attempt
+            explorer.pending.set_result(NS(success=True, message=""))
+            explorer.on_path(path(stamp=2 + attempt))
+    assert not explorer.active and explorer.status == "blocked"
+    assert "3 failed movement attempts" in explorer.reason
+    assert "yielding to peer robot_2" in explorer.reason
+    assert explorer.replan_client.call_async.call_count == 2
+
+
+def test_peer_yield_with_lost_controller_monitoring_is_terminal(monkeypatch):
+    now = [50.0]
+    bridge, explorer = _yielding_rig(monkeypatch, "robot_3", now)
+    bridge._nav_quiet_unknown = True
+    bridge._nav_quiet_unknown_generation = explorer.executing_goal_generation
+    _yield_to(bridge, "robot_2")
+    explorer.tick()
+    assert not explorer.active and explorer.status == "blocked"
     explorer.replan_client.call_async.assert_not_called()

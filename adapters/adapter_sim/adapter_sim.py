@@ -65,6 +65,7 @@ from adapters.navigation_result import (
     is_recoverable_controller_failure,
     navigation_failure_reason,
 )
+from adapters.peer_separation import PeerSeparationMonitor, is_peer_yield
 from adapters.route_progress import route_progress_tick
 from adapters.tilt_guard import AttitudeSample, bridge_tilt_guard, roll_pitch_of
 from adapters.tilt_retreat import (
@@ -276,6 +277,7 @@ class RobotBridge(
         planning_config: dict | None = None,
         tilt_limit_deg: float | None = None,
         tilt_terminal_deg: float | None = None,
+        fleet_half_lengths_m: dict | None = None,
     ) -> None:
         self.node = node
         self.id = robot_id
@@ -378,6 +380,16 @@ class RobotBridge(
         # callback that records crumbs can race the watchdog to build it.
         self._tilt_retreat = TiltRetreat() if is_ground_platform(spec) else None
         bridge_tilt_guard(self)
+        # Stops a route for a peer robot too close; see peer_separation_watchdog.
+        self._peer_separation = (
+            PeerSeparationMonitor(
+                spec.length / 2.0,
+                fleet_half_lengths_m,
+                stop_distance_m=(exploration_config or {}).get("peer_stop_distance_m"),
+            )
+            if is_ground_platform(spec)
+            else None
+        )
         # Nav2 bringup recovery — see NAV_READY_GRACE_S.
         self._nav_down_since = 0.0
         self._nav_recovered_at = 0.0
@@ -938,7 +950,14 @@ class RobotBridge(
                     f"{math.degrees(guard.terminal):.0f}° terminal limit"
                 )
                 tilt_failure = True
-            if not self._nav_quiet_unknown and (tilted or tilt_failure):
+            # A stop for a peer robot (peer_separation_watchdog) is no
+            # terrain evidence: tilted, it is not relabelled a tilted recovery.
+            yielding = is_peer_yield(reason) and not tilt_failure
+            if (
+                not self._nav_quiet_unknown
+                and not yielding
+                and (tilted or tilt_failure)
+            ):
                 # A recoverable tilt-limit failure backs out along the track
                 # instead (tilt_retreat_tick); anything else stays put.
                 if not (
@@ -959,9 +978,14 @@ class RobotBridge(
                         if reason
                         else "tilted recovery; replanning"
                     )
-            elif not self._nav_quiet_unknown and not (
-                getattr(exploration, "active", False)
-                and is_recoverable_controller_failure(reason)
+            elif (
+                not self._nav_quiet_unknown
+                and not (
+                    getattr(exploration, "active", False)
+                    and is_recoverable_controller_failure(reason)
+                )
+                # A stop for a peer robot never reverses.
+                and not is_peer_yield(reason)
             ):
                 # A controller rejecting every local motion needs a fresh
                 # collision-checked MGG path, not an unchecked reverse.
@@ -1022,6 +1046,12 @@ class RobotBridge(
         route. The cancelled handle is remembered so its late result cannot
         relabel this failure.
         """
+        return self._cancel_route(
+            generation, reason, "a controller no-progress failure"
+        )
+
+    def _cancel_route(self, generation: int, reason: str, kind: str) -> bool:
+        """Cancel the current FollowPath goal, stop, and fail it with ``reason``."""
         with self._goal_lock:
             if generation != self._goal_generation or self.nav_status != "active":
                 return False
@@ -1034,8 +1064,7 @@ class RobotBridge(
                 self._mark_nav_quiet_unknown(generation)
             self._route_stalled_handle = handle
             self.node.get_logger().warn(
-                f"[{self.id}] {reason}; cancelling the route as a controller "
-                "no-progress failure"
+                f"[{self.id}] {reason}; cancelling the route as {kind}"
             )
             self.pub_cmd.publish(Twist())
             self._finish_goal("failed", generation, reason=reason)
@@ -1386,7 +1415,56 @@ class RobotBridge(
 
     def _watchdogs(self) -> None:
         super()._watchdogs()
+        self.peer_separation_watchdog()
         self.tilt_retreat_watchdog()
+
+    def peer_separation_watchdog(self) -> None:
+        """Stop a FollowPath route for a peer robot, at the 20 Hz watchdog rate.
+
+        See adapters/peer_separation.py. Peer poses are the ones peer
+        coordination receives, in the ``map_pose`` frame, which is this
+        bridge's odometry frame; a route in another frame is judged by the
+        robot's heading. The stop is a zero Twist and the goal's failure
+        ``yielding to peer <id> ...``, which the planners hold on and then
+        replan. Never waits for the goal lock: this is the ROS thread.
+        """
+        monitor = getattr(self, "_peer_separation", None)
+        if monitor is None:
+            return
+        try:
+            with goal_lock_if_free(self) as held:
+                if not held:
+                    return
+                coordinator = getattr(
+                    getattr(self, "exploration", None), "coordinator", None
+                )
+                read = getattr(coordinator, "peer_poses_in_map", None)
+                peers = read() if callable(read) else {}
+                retained = getattr(self, "_follow_path_display", None)
+                generation = self._goal_generation
+                active = (
+                    isinstance(retained, tuple)
+                    and len(retained) == 2
+                    and retained[0] == generation
+                    and self.nav_status == "active"
+                    and self._goal_handle is not None
+                )
+                plan = retained[1] if active else None
+                frame = str(getattr(plan, "frame_id", "")).lstrip("/")
+                odometry = (f"{self.id}/odom", self.navigation_frame.lstrip("/"))
+                verdict = monitor.observe(
+                    time.monotonic(),
+                    self.map_pose(),
+                    peers,
+                    path=plan if frame in odometry else None,
+                    active=active,
+                )
+                if verdict is not None:
+                    self._cancel_route(generation, verdict.reason(), "a peer yield")
+        except Exception as exc:
+            self.node.get_logger().warn(
+                f"[{self.id}] peer separation watchdog failed: {exc}"
+            )
 
     def tilt_retreat_watchdog(self) -> None:
         """Stop a retreat whose odometry went stale, at the 20 Hz watchdog rate.
@@ -1706,6 +1784,14 @@ def sim_tilt_thresholds(fleet_cfg: dict) -> dict[str, dict[str, float]]:
     return thresholds
 
 
+def fleet_half_lengths(prefix: str, platforms: list[str]) -> dict[str, float]:
+    """Each simulated robot's half chassis length, for peer separation."""
+    return {
+        f"{prefix}{i}": robot_spec(platform).length / 2.0
+        for i, platform in enumerate(platforms)
+    }
+
+
 def build_bridges(
     node,
     http_url: str,
@@ -1716,6 +1802,7 @@ def build_bridges(
 ) -> list[RobotBridge]:
     """One RobotBridge per simulated robot, configured from the session config."""
     thresholds = sim_tilt_thresholds(fleet_cfg)
+    half_lengths = fleet_half_lengths(prefix, platforms)
     return [
         RobotBridge(
             node,
@@ -1749,6 +1836,7 @@ def build_bridges(
                 "planar_tolerance_m": robot_spec(platform).max_step_height,
                 "max_inclination_rad": math.radians(30.0),
             },
+            fleet_half_lengths_m=half_lengths,
             **thresholds[platform],
         )
         for i, platform in enumerate(platforms)

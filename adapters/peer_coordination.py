@@ -339,15 +339,24 @@ class PeerCoordinator:
         The tilt retreat (adapters/tilt_retreat.py) stops for a peer near its
         track. Empty without a surveyed deployment transform.
         """
+        return [(x, y) for x, y, _seen in self.peer_poses_in_map().values()]
+
+    def peer_poses_in_map(self):
+        """Fresh peer positions in this robot's ``map_pose`` frame, by robot.
+
+        Each value is (x, y, received_at) on this coordinator's monotonic
+        clock; the peer separation monitor (adapters/peer_separation.py)
+        stops a route for them. Empty without a surveyed deployment transform.
+        """
         if self.deployment_from_map is None:
-            return []
+            return {}
         map_from_deployment = np.linalg.inv(self.deployment_from_map)
-        peers = []
-        for x, y, seen in list(self.peer_positions.values()):
+        peers = {}
+        for robot, (x, y, seen) in list(self.peer_positions.items()):
             if self.clock() - seen > 3.0:
                 continue
             here = map_from_deployment @ np.array([x, y, 0.0, 1.0])
-            peers.append((float(here[0]), float(here[1])))
+            peers[robot] = (float(here[0]), float(here[1]), float(seen))
         return peers
 
     def publish_peer_bodies(self):

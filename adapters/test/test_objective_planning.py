@@ -271,6 +271,33 @@ def test_nonprogress_controller_failure_replans_whole_path(monkeypatch):
     assert bridge.follow_path.call_count == 2
 
 
+def test_peer_yield_holds_then_replans_whole_path(monkeypatch):
+    import adapters.objective_planning as objective_planning
+
+    calls, slept = [], []
+
+    def respond(request):
+        calls.append(request)
+        return response_for(request)
+
+    bridge, planner, _ = rig(monkeypatch, respond)
+    bridge.id = "robot_2"
+    planner.controller_replan_deadline_s = 10.0
+    monkeypatch.setattr(objective_planning.time, "sleep", slept.append)
+    assert planner.navigate({"x": 1, "y": 1})
+    bridge._nav_failure_reason = (
+        "yielding to peer robot_3 (1.30 m ahead; stop distance 1.36 m)"
+    )
+    bridge.nav_status = "failed"
+    planner.tick()
+    planner._recovery_thread.join(timeout=1.0)
+    # The lower robot id holds twice the 2 s hold before its fresh plan.
+    assert slept and slept[0] == pytest.approx(4.0, abs=0.05)
+    assert len(calls) == 2
+    assert bridge.follow_path.call_count == 2
+    assert planner._controller_attempts == 1
+
+
 def test_other_controller_failure_is_blocked_without_replan(monkeypatch):
     bridge, planner, client = rig(
         monkeypatch,
