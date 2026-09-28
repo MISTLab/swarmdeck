@@ -1287,8 +1287,10 @@ class RobotBridge(
         self.pub_cmd.publish(Twist())
         if self.mode == "recover":
             self.mode = "idle"
+        # Stopped from outside (an operator command, a new route, a planner
+        # that gave up): logged, but not a retreat fault, so no alert.
         self.node.get_logger().warn(
-            f"[{self.id}] tilt retreat aborted: {end.summary()}"
+            f"[{self.id}] tilt retreat stopped: {end.summary()}"
         )
 
     def _tilt_retreat_peers(self) -> list[tuple[float, float]]:

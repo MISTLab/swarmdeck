@@ -1419,3 +1419,17 @@ def test_terminal_status_is_never_seen_before_the_terminal_reason(sim_module, cl
         if status == "terminal":
             assert "terminal limit during the tilt retreat" in reason
     assert bridge.tilt_retreat_status(generation) == "terminal"
+
+
+def test_operator_supersession_is_logged_without_an_alert(sim_module, clock):
+    bridge, generation, _handle = _sim_route_with_retreat(sim_module)
+    _approach_and_trip(bridge, clock)
+    bridge.session_state_tick()
+    bridge.drive(0.2, 0.0)
+    assert bridge.tilt_retreat_status(generation) == "aborted"
+    assert any(
+        "tilt retreat stopped: superseded by a new command" in line
+        for line in _logged(bridge)
+    )
+    # Not a fault: nothing for the navigation alert to explain.
+    assert bridge._nav_failure_reason is None
