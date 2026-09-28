@@ -473,6 +473,27 @@ def test_at_most_two_retreats_per_trip_location():
     assert begin(retreat, x=13.05) is None
 
 
+
+def test_the_cap_counts_actual_starts_across_an_anchor_boundary():
+    """Review r0 I4: starts at 0, 1.4, 1.6, 1.7 m on one axis.
+
+    The last has two earlier starts within 1.5 m (1.4 and 1.6), so it is
+    refused, although the first start is 1.7 m away.
+    """
+    retreat = TiltRetreat()
+    for x in (0.0, 1.4, 1.6):
+        retreat.reset_track()
+        for i in range(21):
+            record(retreat, x - 1.0 + 0.05 * i, 0.0, deg(2.0))
+        assert begin(retreat, x=x + 0.02) is None, x
+        retreat.stop("test")
+    retreat.reset_track()
+    for i in range(21):
+        record(retreat, 0.7 + 0.05 * i, 0.0, deg(2.0))
+    refusal = begin(retreat, x=1.72)
+    assert refusal is not None and "2 retreats" in refusal
+
+
 def test_only_the_recoverable_limit_form_starts_a_retreat():
     from adapters.tilt_guard import AttitudeSample, TiltGuard
 

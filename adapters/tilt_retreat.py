@@ -34,8 +34,9 @@ way in. This deliberately allows motion above the tilt limit, and only this:
   ``STALE_SAMPLE_S`` aborts it too, so a TF dropout never leaves it driving
   on stale attitude.
   The terminal tilt ends it as the terminal failure it is.
-- At most ``MAX_RETREATS_PER_SPOT`` retreats start within ``SPOT_RADIUS_M`` of
-  one trip location, for as long as this object lives.
+- A retreat is refused when ``MAX_RETREATS_PER_SPOT`` retreats have already
+  started within ``SPOT_RADIUS_M`` of where it would start, for as long as
+  this object lives.
 
 Nothing here imports ROS. A bridge feeds ``record`` with every pose sample,
 calls ``begin`` from its tilt failure, sends each ``tick``'s ``RetreatCommand``
@@ -184,8 +185,8 @@ class TiltRetreat:
         self._track: deque[Crumb] = deque()
         self._track_length = 0.0
         self._track_epoch = 0
-        # [x, y, retreats started] per trip location.
-        self._spots: list[list[float]] = []
+        # Where every retreat so far started.
+        self._starts: list[tuple[float, float]] = []
         self._active = False
         self._generation = None
         self._outcome = None
@@ -274,11 +275,10 @@ class TiltRetreat:
                 return unusable
             x, y, tilt = sample.x, sample.y, sample.tilt
             here = (float(x), float(y))
-            spot = next(
-                (s for s in self._spots if math.dist(s[:2], here) <= SPOT_RADIUS_M),
-                None,
+            nearby = sum(
+                math.dist(start, here) <= SPOT_RADIUS_M for start in self._starts
             )
-            if spot is not None and spot[2] >= MAX_RETREATS_PER_SPOT:
+            if nearby >= MAX_RETREATS_PER_SPOT:
                 return (
                     f"already {MAX_RETREATS_PER_SPOT} retreats within "
                     f"{SPOT_RADIUS_M:.1f} m of this trip"
@@ -321,10 +321,7 @@ class TiltRetreat:
                 crumbs_left.append(index)
             if len(path) < 2:
                 return "no recorded track to back out along"
-            if spot is None:
-                spot = [here[0], here[1], 0]
-                self._spots.append(spot)
-            spot[2] += 1
+            self._starts.append(here)
             arc = [0.0]
             for a, b in zip(path, path[1:]):
                 arc.append(arc[-1] + math.dist(a, b))
