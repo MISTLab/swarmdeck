@@ -15,7 +15,7 @@ struct GateParameters {
   // Hardware: the intra gate's conservative drift envelope and rotation cap.
   double translation_floor = 0.25, translation_per_m = 0.10;
   double rotation_floor = 0.05, rotation_per_m = 0.005;
-  double multiplier = 5.0, rotation_cap = 0.5;
+  double multiplier = 5.0, rotation_cap = 0.5, translation_cap = 100.0;
   double pcm_min_separation_m = 30.0;
   double pcm_translation = 1.0, pcm_rotation = 3.0 * M_PI / 180.0;
   static GateParameters simulation() {
@@ -23,7 +23,7 @@ struct GateParameters {
     p.translation_floor = 1.0; p.translation_per_m = 0.02;
     p.rotation_floor = 3.0 * M_PI / 180.0;
     p.rotation_per_m = 0.02 * M_PI / 180.0;
-    p.multiplier = 3.0; p.rotation_cap = std::numeric_limits<double>::max();
+    p.multiplier = 3.0; p.rotation_cap = 10.0 * M_PI / 180.0; p.translation_cap = 5.0;
     return p;
   }
 };
@@ -202,7 +202,8 @@ inline GateResult gate_inter_robot_closures(const gtsam::NonlinearFactorGraph& i
     translation[i] = error.translation().norm();
     rotation[i] = gtsam::Rot3::Logmap(error.rotation()).norm();
     paths[i] = path_length(c.key1(),c.key2());
-    tb[i] = params.multiplier * std::max(params.translation_floor, params.translation_per_m*paths[i]);
+    tb[i] = std::min(params.translation_cap, params.multiplier *
+        std::max(params.translation_floor, params.translation_per_m*paths[i]));
     rb[i] = std::min(params.rotation_cap, params.multiplier *
         std::max(params.rotation_floor, params.rotation_per_m*paths[i]));
     if (!std::isfinite(translation[i]) || !std::isfinite(rotation[i]) ||

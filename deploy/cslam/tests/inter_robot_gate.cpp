@@ -24,6 +24,18 @@ int main() {
   assert(result.decisions.find("refused") != std::string::npos);
   assert(result.decisions.find("\"from\":[0,152]") != std::string::npos);
   assert(result.decisions.find("rotation_error_rad") != std::string::npos);
+  // The same error must remain refused late in a mission, at a 400 m path.
+  auto long_graph = graph;
+  const double long_detour = std::sqrt(std::pow((400.0-35.0-2.8)/2,2)-17.5*17.5);
+  long_graph[0] = boost::make_shared<Between>(key(0,0), key(0,76),
+      gtsam::Pose3(gtsam::Rot3(),gtsam::Point3(17.5,long_detour,0)), noise);
+  long_graph[1] = boost::make_shared<Between>(key(0,76), key(0,152),
+      gtsam::Pose3(gtsam::Rot3(),gtsam::Point3(17.5,-long_detour,0)), noise);
+  auto late = gate_inter_robot_closures(long_graph, params);
+  assert(late.decisions.find("refused") != std::string::npos);
+  long_graph[4] = boost::make_shared<StampedBetweenFactor>(key(0,152), key(3,144),
+      pose(10.8,14.5*M_PI/180), noise, 252600000000ULL);
+  assert(gate_inter_robot_closures(long_graph, params).decisions.find("refused") != std::string::npos);
   // Election/delivery order and initial solution generations cannot affect admission.
   std::reverse(graph.begin(), graph.end());
   auto reversed = gate_inter_robot_closures(graph, params);
