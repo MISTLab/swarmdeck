@@ -931,13 +931,17 @@ It still enforces these checks:
 - **peers:** a peer body within 0.8 m of the next crumb, from the fresh peer
   poses peer coordination already receives (surveyed deployments only);
 - **no-go zones:** every active zone published to the robot's MGG except the
-  one this trip created (see below);
+  one zone that stands for this trip (see below), for both the track and the
+  robot's actual motion;
+- **staying on its track:** the trust covers only the track itself. More
+  than 0.25 m from it, the retreat aborts;
 - **worsening tilt:** more than 2° above the tilt at the start;
 - **the terminal tilt limit** (30° by default), which stays terminal;
 - **odometry freshness and continuity:** pose and attitude arrive together
   from each `odom -> base_link` TF as one timestamped sample. A sample older
   than 0.5 s stops the retreat, and so does a jump over 0.5 m between two
-  consecutive samples;
+  consecutive samples. A sample is published to the retreat only together
+  with its continuity check, so no tick steers on an unchecked one;
 - **forward-driven track only:** it never follows a stretch the robot drove in
   reverse.
 
@@ -960,12 +964,13 @@ Details:
 - **Refusals** (logged as `no tilt retreat: <why>`, existing behaviour
   otherwise):
   - no planner owns the goal's recovery, or its movement attempts are spent;
-  - the zone set is unreadable in the odometry frame;
+  - the zone set is unavailable: unreadable in the odometry frame, or nothing
+    projected yet (an empty projection, by contrast, means no zones);
   - the odometry sample is stale;
   - no recorded track, or the robot stands more than 0.5 m from its newest
     crumb;
   - the newest stretch was driven in reverse;
-  - the robot turned more than 45° since its last crumb;
+  - the robot's heading differs from its last crumb's by more than 30°;
   - the track enters another no-go zone at once;
   - two retreats already started within 1.5 m of this start (for the life of
     the adapter).
@@ -976,19 +981,22 @@ Details:
   through Nav2, whose costmap and critics refuse a tilted start. Motion runs on
   the adapter's 5 Hz state tick. A 20 Hz watchdog on the ROS timer applies the
   freshness and continuity stops between ticks, so a TF dropout stops the robot
-  at the first check once the sample is 0.5 s old (at most 0.55 s after the
-  last TF).
+  at the first check once the sample is 0.5 s old: nominally 0.55 s after the
+  last TF, or 0.7 s by the state tick if the ROS timer stalls.
 - **No-go zones.** These are the centres TerrainExclusions projects into the
   robot's planning frame (`{robot}/odom`, the frame the retreat steers in). A
   zone counts as entered within `no_go_reach_m` (2.2 m) of its centre, the
-  same reach the adapter uses to judge a robot inside a zone. This trip's zone
-  is excluded: the one within `DUPLICATE_ZONE_M` (1 m) of the trip's centre
-  (`trip_zone_ahead_m` ahead of the trip pose). A trip that near an existing
-  zone adds none, so that zone stands for it. A path standing inside another
-  zone may only move away from its centre, as MGG's start-zone exemption
-  allows. The remaining path is checked before starting and on every tick,
-  so a zone published meanwhile counts too. The retreat stops at the last
-  point outside.
+  same reach the adapter uses to judge a robot inside a zone. Exactly one zone
+  is exempt, named when the trip is recorded, before the retreat starts
+  (`TerrainExclusions.last_trip_zone`): the zone the trip added, or, when the
+  trip was within `DUPLICATE_ZONE_M` (1 m) of existing zones and added none,
+  the single nearest of them. Every other zone is enforced, however near. A
+  path standing inside a zone may only move away from its centre, as MGG's
+  start-zone exemption allows. The remaining path is checked before starting
+  and on every tick, so a zone published meanwhile counts too. The motion is
+  checked too: before each command is sent, the current pose and the command
+  driven for 0.3 s (one tick plus margin) are checked by the same rules. The
+  retreat stops before entering, at the last point outside.
 - **Outcomes** (logged `tilt retreat <outcome>: <reason>; retraced D m, tilt
   A° -> B°`):
   - **succeeded:** tilt at most 15° after at least 0.3 m of track, or the start
@@ -1003,7 +1011,8 @@ Details:
     - contact, where a bridge reports it (the simulation bridge does not);
     - a peer;
     - 20 s in all;
-    - stale or jumping odometry, or an unreadable zone set;
+    - stale or jumping odometry, or an unavailable zone set;
+    - more than 0.25 m off its recorded track;
     - the track coming to lie ahead of the robot.
 
     The robot is then left stopped, waiting in its no-go zone as before.
@@ -1034,7 +1043,10 @@ Details:
   are not wired yet and keep the existing behaviour.
 
 Timers are wall-clock (monotonic), like the wedge escape's; at a low simulation
-real-time factor the 20 s and 3 s bounds cover less simulated motion.
+real-time factor the 20 s and 3 s bounds cover less simulated motion. The
+timing figures above (0.55 s, 0.7 s, one 5 Hz tick) are nominal scheduling
+bounds, not guarantees: both checks skip a cycle while the goal lock is held,
+and a stalled executor or state loop delays them further.
 
 ### Planner-grid freshness
 
