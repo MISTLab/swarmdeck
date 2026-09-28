@@ -408,6 +408,50 @@ def test_a_failure_while_the_recovery_plans_refuses_its_submission(monkeypatch):
     assert bridge.nav_status == "failed" and bridge._goal_generation == generation
 
 
+def _priority_waits_until_failure(monkeypatch, *, hold_s, backoff_s, cap_s, attempts):
+    """Repeat priority waits on a Navigate goal; return (waits, failed)."""
+    import adapters.objective_planning as objective_planning
+
+    bridge, planner, _ = rig(monkeypatch, lambda request: response_for(request))
+    bridge.id = "robot_2"
+    planner.peer_yield_hold_s = hold_s
+    planner.controller_replan_backoff_s = backoff_s
+    planner.peer_priority_wait_max_s = cap_s
+    planner.controller_replan_max_attempts = attempts
+    planner.controller_replan_deadline_s = 30.0
+    monkeypatch.setattr(objective_planning.time, "sleep", lambda _s: None)
+    assert planner.navigate({"x": 1, "y": 1})
+    for waits in range(1, 20):
+        bridge._nav_failure_reason = PRIORITY_WAIT
+        bridge.nav_status = "failed"
+        planner.tick()
+        if planner._recovery_thread is not None:
+            planner._recovery_thread.join(timeout=5.0)
+        if bridge.nav_status == "failed":
+            return waits, planner
+    return None, planner
+
+
+def test_zero_hold_priority_waits_count_against_the_budget(monkeypatch):
+    """Review r3 P1: with no hold and no backoff a wait waits for nothing;
+    it counts as a movement attempt, so the budget still ends it."""
+    waits, planner = _priority_waits_until_failure(
+        monkeypatch, hold_s=0.0, backoff_s=0.0, cap_s=30.0, attempts=2
+    )
+    assert waits == 3, "two counted replacements, then the goal fails"
+    assert planner._priority_waited_s == 0.0
+
+
+def test_zero_hold_priority_waits_charge_their_backoff_to_the_cap(monkeypatch):
+    """With no hold the 0.25 s backoff is the wait actually slept: it is
+    what the cap is charged, so the cap is reached."""
+    waits, planner = _priority_waits_until_failure(
+        monkeypatch, hold_s=0.0, backoff_s=0.25, cap_s=0.5, attempts=0
+    )
+    assert waits == 3, "two 0.25 s waits reach the 0.5 s cap; the third fails"
+    assert planner._priority_waited_s == pytest.approx(0.5)
+
+
 def test_other_controller_failure_is_blocked_without_replan(monkeypatch):
     bridge, planner, client = rig(
         monkeypatch,

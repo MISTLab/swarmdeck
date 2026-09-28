@@ -1881,3 +1881,49 @@ def test_success_resets_the_priority_waiting(monkeypatch):
     bridge.nav_status = "succeeded"
     explorer.tick()
     assert explorer.peer_priority_waited_s == 0.0
+
+
+def _explore_priority_waits(monkeypatch, *, hold_s, backoff_s, cap_s):
+    """Repeat priority waits in one session; return (waits until blocked,
+    explorer, the waiting charged after each wait)."""
+    now = [50.0]
+    bridge, explorer = _yielding_rig(monkeypatch, "robot_2", now)
+    explorer.peer_yield_hold_s = hold_s
+    explorer.controller_replan_backoff_s = backoff_s
+    explorer.peer_priority_wait_max_s = cap_s
+    explorer.replan_client.call_async.side_effect = [Future() for _ in range(20)]
+    charged = []
+    for waits in range(1, 20):
+        _wait_for(bridge, "robot_3")
+        explorer.tick()
+        if not explorer.active:
+            return waits, explorer, charged
+        charged.append(explorer.peer_priority_waited_s)
+        now[0] += max(hold_s * 2, backoff_s) + 0.01
+        explorer.tick()
+        explorer.pending.set_result(NS(success=True, message=""))
+        explorer.on_path(path(stamp=2 + waits))
+    return None, explorer, charged
+
+
+def test_zero_hold_priority_waits_count_against_the_exploration_budget(
+    monkeypatch,
+):
+    """Review r3 P1: no hold and no backoff means no wait at all; such a
+    recovery is a counted movement attempt."""
+    waits, explorer, charged = _explore_priority_waits(
+        monkeypatch, hold_s=0.0, backoff_s=0.0, cap_s=30.0
+    )
+    assert waits == 3 and explorer.status == "blocked"
+    assert charged == [0.0, 0.0]
+    assert "3 failed movement attempts" in explorer.reason
+
+
+def test_zero_hold_priority_waits_charge_the_backoff_to_the_cap(monkeypatch):
+    waits, explorer, charged = _explore_priority_waits(
+        monkeypatch, hold_s=0.0, backoff_s=0.25, cap_s=0.5
+    )
+    # Two 0.25 s waits reach the cap; then two counted, then blocked.
+    assert waits == 5 and explorer.status == "blocked"
+    assert charged == pytest.approx([0.25, 0.5, 0.5, 0.5])
+    assert "3 failed movement attempts" in explorer.reason

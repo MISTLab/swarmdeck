@@ -863,11 +863,23 @@ class MggExploration:
         # spent physically attempting the current path does not consume the
         # next recovery window.
         self.controller_replan_deadline = now + self.controller_replan_deadline_s
+        hold = self.controller_replan_backoff_s
+        if yielding:
+            hold = max(
+                hold,
+                peer_yield_hold_s(
+                    self.bridge.id,
+                    yielded_peer(failure_reason),
+                    self.peer_yield_hold_s,
+                ),
+            )
         # Waiting for a higher-id peer to depart first is not a failure,
-        # within its own cap.
+        # within its own cap, which is charged the wait actually held. A wait
+        # of nothing (no hold, no backoff) is an ordinary counted attempt.
         waiting_turn = (
             yielding
             and is_priority_wait(failure_reason)
+            and hold > 0.0
             and self.peer_priority_waited_s < self.peer_priority_wait_max_s
         )
         if (
@@ -881,16 +893,7 @@ class MggExploration:
             )
             self._stop_without_motion(status="blocked")
             return
-        hold = self.controller_replan_backoff_s
         if yielding:
-            hold = max(
-                hold,
-                peer_yield_hold_s(
-                    self.bridge.id,
-                    yielded_peer(failure_reason),
-                    self.peer_yield_hold_s,
-                ),
-            )
             if waiting_turn:
                 self.peer_priority_waited_s += hold
                 self.controller_replan_uncounted = True

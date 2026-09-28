@@ -330,8 +330,11 @@ exist only with a surveyed deployment frame
   budget (a robot in a chain of n close robots waits n − 1 turns), up to
   `peer_priority_wait_max_s` of holds per goal (30 s, bounded to 0 to
   600 s; reset by a controller success in exploration, by a new objective
-  for Navigate/Return Home). Beyond that a further wait counts as a failure,
-  so a peer that keeps moving nearby cannot hold a robot forever. A
+  for Navigate/Return Home). The cap is charged the wait actually held (the
+  hold, or the controller backoff when that is longer), and a wait of
+  nothing (`peer_yield_hold_s` and the backoff both zero) counts as an
+  ordinary movement attempt. Beyond the cap a further wait counts as a
+  failure, so a peer that keeps moving nearby cannot hold a robot forever. A
   terminal failure of a Navigate/Return Home goal (the cap reached with the
   budget spent, for example while a recovery holds) takes the goal from any
   recovery already under way: it neither replans nor submits a route, which
