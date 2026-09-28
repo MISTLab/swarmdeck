@@ -15,7 +15,8 @@ def persist_solution_diagnostics(root, run_id, message, replace=None):
     directory = Path(root) / "solution_diagnostics" / run_id
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / (
-        f"{int(message.solution_clock)}_{int(message.optimizer_robot_id)}.json"
+        f"{int(message.solution_clock)}_{int(message.optimizer_robot_id)}"
+        f"_{int(message.map_epoch)}.json"
     )
     temporary = write_unique_temporary(
         path,

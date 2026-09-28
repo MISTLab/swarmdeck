@@ -47,16 +47,19 @@ def main():
             edge.robot1_keyframe_id,
         )
         assert selector.candidate_edges[selector.edge_key(edge)] == edge
+    logs = []
     obj = NS(
+        node=NS(get_logger=lambda: NS(info=logs.append)),
         closure_quota=quota,
         lcm=NS(
             candidate_selector=selector, select_candidates=selector.select_candidates
         ),
-        params={"frontend.inter_robot_loop_closure_budget": 5},
+        params={"frontend.inter_robot_loop_closure_budget": 5, "robot_id": 0},
     )
     scope = {"self": obj, "neighbors_is_in_range": {0: True, 1: True}}
     exec(admission, scope)
     assert len(scope["selection"]) == 2
+    assert len(logs) == 2 and all("broker=0" in line for line in logs)
     assert len(selector.candidate_edges) == 2
     assert len(selector.already_considered_matches) == 2
     assert not set(selector.candidate_edges) & selector.already_considered_matches

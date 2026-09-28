@@ -257,6 +257,25 @@
       heartbeat_period_sec: 1.0
 
     backend:
+      # Only the simulation capture provider selects this model in peer.launch.
+      # Hardware preserves upstream noise; qualify drift before changing it.
+      use_simulation_model: false
+      noise:
+        hardware:
+          odometry_translation_floor_m: 0.1
+          odometry_rotation_floor_rad: 0.01
+          odometry_translation_per_m: 0.0
+          odometry_rotation_per_m: 0.0
+          closure_translation_m: 0.1
+          closure_rotation_rad: 0.01
+        simulation:
+          # sigma = floor + drift_per_m * measured 3-D keyframe step.
+          odometry_translation_floor_m: 0.002
+          odometry_rotation_floor_rad: 0.00034906585039886593  # 0.02 degrees
+          odometry_translation_per_m: 0.02
+          odometry_rotation_per_m: 0.003490658503988659  # 0.2 degrees/m
+          closure_translation_m: 0.4
+          closure_rotation_rad: 0.04363323129985824  # 2.5 degrees
       # Optimizer-side gate. Hardware retains the conservative intra envelope;
       # simulation selects the separately configured, measured drift envelope.
       inter_robot_gate:

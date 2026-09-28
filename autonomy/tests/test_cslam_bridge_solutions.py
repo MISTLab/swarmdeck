@@ -1962,3 +1962,16 @@ def test_solution_diagnostics_persist_received_closures_and_weights(
     # Periodic cached solutions have distinct clocks and remain inspectable.
     msg.solution_clock = 28
     assert persist_solution_diagnostics(tmp_path, "run", msg) != path
+
+
+def test_solution_diagnostics_preserve_restarted_optimizer_epoch(tmp_path):
+    from autonomy.cslam_diagnostics import persist_solution_diagnostics
+
+    msg = result("mission", 1, 0.0)
+    msg.closure_diagnostics_json = '{"closures":[]}'
+    first = persist_solution_diagnostics(tmp_path, "run", msg)
+    msg.map_epoch = 1
+    msg.robot_map_epochs = [1]
+    second = persist_solution_diagnostics(tmp_path, "run", msg)
+    assert first != second
+    assert json.loads(first.read_text())["robot_map_epochs"] == [0]

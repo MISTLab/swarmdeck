@@ -247,14 +247,16 @@ measurement. Quota reservations log the broker and endpoint IDs. Every solution
 carries closure measurements and GNC weights, trusted-pre-solve weights, each
 gate decision/residual/bound/path, and pre-solve milliseconds. The bridge keeps
 these even for solutions its adoption guard refuses, beside `graph_solution.json`
-in `solution_diagnostics/<run_id>/<clock>_<optimizer>.json`. Cached reports retain
+in `solution_diagnostics/<run_id>/<clock>_<optimizer>_<publisher_epoch>.json`. Cached reports retain
 the diagnostics of their cached solve, not an intervening discarded solve.
 
 At the optimizer, each changed graph is canonically ordered by registration stamp
 and endpoint IDs (reverse duplicates count once). Odometry and intra closures,
 plus the earliest links needed to join disconnected components, form the trusted
 pre-solve graph. GNC protects odometry and priors in **both** solves. A deterministic
-odometry-first measurement spanning tree seeds the joint pre-solve: neither peer
+odometry-first measurement spanning tree and canonical gravity-aligned anchor
+(smallest graph key, zero translation/yaw) seed the joint pre-solve. The original
+elected-optimizer prior is retained only for the final solve: neither peer
 solution generations nor arrival order define its reference. Each other inter
 closure is checked against that reference and its shortest trusted-graph path.
 Refused closures of the same pair get PCM re-admission only with another distinct
@@ -274,3 +276,13 @@ Native tests also include `closure_diagnostics`, `inter_robot_gate`,
 `benchmark_inter_robot_gate`. The run-12 fixture uses the diagnosed 2.6 m slide
 and 17.3-degree rotation error; it is an inferred measurement, not a recorded raw
 registration. The benchmark is a synthetic 2000-keyframe graph, not a live replay.
+
+`cslam-backend-noise.patch` follows the gate. `backend.noise.hardware` preserves
+0.1 m/0.01 rad for odometry and closures; `backend.noise.simulation` uses odometry
+sigma = floor + drift × measured 3-D keyframe step (2 mm/0.02-degree floors,
+0.02 m/m and 0.2 degrees/m), and 0.4 m/2.5-degree closure sigmas. At a 0.25 m step
+that is 0.007 m/0.07 degrees. Stationary keyframes keep positive floors. Both
+intra and inter closures use closure noise; anchor/attitude priors are unchanged.
+Peer graph messages already carry factor sigmas, so both solves use the same
+model regardless of optimizer. Native `backend_noise` checks the formulas and
+`pose_graph_noise` exercises actual callbacks and serialized noise values.

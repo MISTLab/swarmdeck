@@ -282,6 +282,7 @@ int main(int argc, char** argv) {
     max_rotation = std::max(max_rotation, rotation);
     if (translation > 0.1 || rotation > M_PI / 180) ++violations;
   }
+  std::cout << "Alias diagnostics: " << manager.closure_diagnostics_json_ << std::endl;
   std::cout << "400 keyframes, 6 false closures: odometry violations=" << violations
             << ", max translation=" << max_translation
             << " m, max rotation=" << max_rotation * 180 / M_PI << " deg" << std::endl;
