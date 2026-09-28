@@ -15,7 +15,9 @@ at its current speed and each peer, first from its stale pose to now, at the
 velocity of its recent poses. A peer whose velocity is not known yet (a
 single pose) is taken as stationary, and its pose age times
 ``peer_max_speed_mps`` is added to the required gap. When the predicted
-minimum centre distance falls below the required gap, the bridge cancels the
+minimum centre distance falls below the required gap and more than
+``CLOSING_TOLERANCE_M`` below the current one, or at all below the current
+one and below both half-lengths, the bridge cancels the
 goal with a zero Twist and records ``PeerYield.reason()`` as the goal's
 failure. It never reverses. A route passing a parked peer at a safe distance,
 or leaving a staged one, is not stopped.
@@ -48,6 +50,10 @@ DEFAULT_GAP_MARGIN_M = 0.1
 # Of MGG's peer clearance, what the stopping gap leaves to a route MGG admits
 # at exactly that clearance (tracking error, pose rounding).
 PIN_CLEARANCE_TOLERANCE_M = 0.02
+# Inside the required gap, a route stops only if it brings the robot this
+# much closer than it already is (MGG's sweep rule admits motion that does
+# not bring the body closer). Below the half-length sum any approach stops.
+CLOSING_TOLERANCE_M = 0.02
 # Conservative until the simulated platforms' braking after a cancelled goal
 # is measured; run 13 logs the predicted gap and horizon at every yield.
 DEFAULT_BRAKE_DECEL_MPS2 = 0.5
@@ -55,7 +61,10 @@ DEFAULT_BRAKE_DECEL_MPS2 = 0.5
 # the cancellation itself.
 DEFAULT_LATENCY_S = 0.1
 # Nav2's max_vel_x for every simulated ground platform
-# (swarmdeck_nav/config/nav2_params.yaml); bounds a peer of unknown velocity.
+# (swarmdeck_nav/config/nav2_params.yaml). It bounds a peer of unknown
+# velocity, and is the least speed the robot itself is predicted at: from a
+# standstill odometry shows no speed for 0.2 s, while the robot may already
+# be accelerating toward a peer.
 DEFAULT_PEER_MAX_SPEED_MPS = 0.6
 DEFAULT_YIELD_HOLD_S = 2.0
 # Peer coordination drops a peer's pose after the same interval.
@@ -174,6 +183,11 @@ class PeerSeparationMonitor:
         self._cumulative: tuple = ()
         self._progress = None
 
+    def contact_m(self, peer_id) -> float:
+        """Both half-lengths: the physical floor (long axis, conservative)."""
+        longest = max([self.half_length_m, *self.peer_half_lengths_m.values()])
+        return self.half_length_m + self.peer_half_lengths_m.get(str(peer_id), longest)
+
     def required_gap_m(self, peer_id) -> float:
         """Centre distance that must remain: both half-lengths plus a margin.
 
@@ -183,9 +197,7 @@ class PeerSeparationMonitor:
         """
         if self.fixed_gap_m is not None:
             return self.fixed_gap_m
-        longest = max([self.half_length_m, *self.peer_half_lengths_m.values()])
-        peer = self.peer_half_lengths_m.get(str(peer_id), longest)
-        contact = self.half_length_m + peer
+        contact = self.contact_m(peer_id)
         margin = self.margin_m
         if self.pin_clearance_m is not None:
             available = self.pin_clearance_m - contact - PIN_CLEARANCE_TOLERANCE_M
@@ -209,13 +221,15 @@ class PeerSeparationMonitor:
             self._path, self._points, self._progress = None, (), None
             return None
         speed = math.hypot(*velocity) if velocity is not None else 0.0
-        own_at = self._own_prediction(here, pose, path, speed)
-        stopping_s = self.latency_s + speed / self.brake_decel_mps2
+        predicted_speed = max(speed, self.peer_max_speed_mps)
+        own_at = self._own_prediction(here, pose, path, predicted_speed)
+        stopping_s = self.latency_s + predicted_speed / self.brake_decel_mps2
         worst = None
         for robot, samples in self._peers.items():
             x, y, seen = samples[-1]
             age = max(0.0, now - seen)
             required = self.required_gap_m(robot)
+            contact = self.contact_m(robot)
             peer_velocity = _velocity(samples)
             if peer_velocity is None:
                 peer_velocity = (0.0, 0.0)
@@ -233,7 +247,9 @@ class PeerSeparationMonitor:
                     predicted,
                     math.dist(own, (peer_now[0] + vx * t, peer_now[1] + vy * t)),
                 )
-            if predicted >= required:
+            closing = predicted < current - CLOSING_TOLERANCE_M
+            into_contact = predicted < contact and predicted < current - 1e-9
+            if not ((predicted < required and closing) or into_contact):
                 continue
             verdict = PeerYield(
                 robot, predicted, required, current, horizon, age, speed

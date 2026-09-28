@@ -140,13 +140,15 @@ def test_a_parked_peer_abeam_of_the_route_does_not_stop_it(lateral):
 
 def test_a_peer_of_unknown_velocity_widens_the_gap_by_its_age_at_top_speed():
     monitor = _scout()
-    here = {"x": 0.0, "y": 0.0}
-    # One pose, 0.5 s old, 1.2 m away: it may have come 0.3 m closer.
-    verdict = monitor.observe(10.0, here, {"robot_3": (0.0, 1.2, 9.5)})
+    path = _path((-0.5, 0.0), (4.0, 0.0))
+    here = {"x": -0.5, "y": 0.0}
+    # Passing 1.2 m under a peer seen once, 0.5 s ago: it may have come
+    # 0.3 m closer.
+    verdict = monitor.observe(10.0, here, {"robot_3": (0.0, 1.2, 9.5)}, path=path)
     assert verdict is not None
     assert verdict.required_gap_m == pytest.approx(REQUIRED_M + 0.3)
     # Once a second pose shows it standing, the plain gap applies.
-    assert monitor.observe(10.1, here, {"robot_3": (0.0, 1.2, 10.1)}) is None
+    assert monitor.observe(10.1, here, {"robot_3": (0.0, 1.2, 10.1)}, path=path) is None
 
 
 def test_a_stale_pose_is_extrapolated_to_now():
@@ -236,7 +238,7 @@ def test_heading_is_the_prediction_without_a_usable_path():
 
 def test_no_verdict_without_an_active_route_and_stale_poses_are_ignored():
     monitor = _scout()
-    here = {"x": 0.0, "y": 0.0}
+    here = {"x": 0.0, "y": 0.0, "yaw": 0.0}
     assert (
         monitor.observe(10.0, here, {"robot_3": (0.5, 0.0, 10.0)}, active=False) is None
     )
@@ -246,13 +248,14 @@ def test_no_verdict_without_an_active_route_and_stale_poses_are_ignored():
 
 def test_the_peer_predicted_closest_to_contact_is_reported():
     monitor = _scout()
-    here = {"x": 0.0, "y": 0.0}
-    peers = {"robot_1": (0.9, 0.0, 10.0), "robot_3": (0.6, 0.0, 10.0)}
+    here = {"x": 0.0, "y": 0.0, "yaw": 0.0}
+    peers = {"robot_1": (1.1, 0.85, 10.0), "robot_3": (1.4, 0.0, 10.0)}
     verdict = monitor.observe(10.0, here, peers)
     assert verdict.peer_id == "robot_3"
     reason = verdict.reason()
-    assert reason.startswith("yielding to peer robot_3 (predicted gap 0.60 m")
-    assert "horizon 0.10 s" in reason and "pose age 0.00 s" in reason
+    assert reason.startswith("yielding to peer robot_3 (predicted gap 0.62 m")
+    # At a standstill the robot is predicted at 0.6 m/s: 0.1 + 0.6 / 0.5.
+    assert "horizon 1.30 s" in reason and "pose age 0.00 s" in reason
     assert is_peer_yield(reason) and yielded_peer(reason) == "robot_3"
 
 
@@ -925,7 +928,8 @@ def test_cold_start_departure_past_a_staged_spot_recovers_and_completes(
 
 def test_cold_start_single_pose_yield_holds_then_completes(sim_module, clock):
     """The same recovery when the first pose certainly stops the robot: a
-    staged Spot 1.3 m abeam, seen once, 0.3 s before departure."""
+    staged Spot the route passes 1.2 m from, seen once, 0.3 s before
+    departure: 1.2 m is below the widened gap, above the plain one."""
     feed = _PeerFeed(clock)
     bridge, explorer = _exploring_bridge(
         sim_module,
@@ -935,7 +939,7 @@ def test_cold_start_single_pose_yield_holds_then_completes(sim_module, clock):
         1.1365,
         {"x": 0.0, "y": 0.0, "yaw": 0.0},
     )
-    feed.add(_Parked("robot_3", 0.0, 1.3), clock[0] + 0.05)
+    feed.add(_Parked("robot_3", 0.6, 1.2), clock[0] + 0.05)
     feed.add(bridge, clock[0] + 0.05)
     arrived, yields, routes = _explore_to(
         clock, feed, bridge, explorer, (8.0, 0.0), warm_up_s=0.3
@@ -943,3 +947,126 @@ def test_cold_start_single_pose_yield_holds_then_completes(sim_module, clock):
     assert arrived, (bridge.nav_status, bridge._nav_failure_reason, explorer.reason)
     assert yields == 1 and routes == 2
     assert explorer.controller_replan_attempts == 1
+
+
+# ------------------------------------------- starting inside the gap (2b)
+
+
+def test_at_a_standstill_the_robot_is_predicted_at_full_speed():
+    """Odometry needs 0.2 s of motion to measure a speed; until then the
+    robot is taken to reach 0.6 m/s, so a route toward a peer 1.2 m ahead
+    stops before it starts."""
+    monitor = _scout()
+    path = _path((0.0, 0.0), (5.0, 0.0))
+    verdict = monitor.observe(
+        10.0, {"x": 0.0, "y": 0.0}, {"robot_3": (1.2, 0.0, 10.0)}, path=path
+    )
+    assert verdict is not None
+    assert verdict.horizon_s == pytest.approx(0.1 + 0.6 / 0.5)
+    assert verdict.speed_mps == 0.0
+    assert verdict.current_gap_m == pytest.approx(1.2)
+
+
+@pytest.mark.parametrize(
+    "peer, goal",
+    [
+        ((-0.85, 0.0), (4.0, 0.0)),  # driving directly away
+        ((0.0, 0.85), (4.0, 0.0)),  # tangent: the distance only grows
+    ],
+)
+def test_inside_the_gap_a_route_that_does_not_close_proceeds(peer, goal):
+    """MGG's own sweep rule: motion that does not bring the robot closer is
+    admitted, however close it starts."""
+    monitor = _scout(pin_clearance_m=0.931)
+    path = _path((0.0, 0.0), goal)
+    verdict, _t, here = _run(
+        monitor, (0.0, 0.0), (0.6, 0.0), {"robot_3": _parked(*peer)}, path=path
+    )
+    assert verdict is None and here["x"] > 3.5
+
+
+def test_inside_the_gap_a_route_closing_by_less_than_the_tolerance_proceeds():
+    """0.9 m from the Spot, passing 0.015 m closer, at 0.885 m."""
+    monitor = _scout(pin_clearance_m=0.931)
+    x = -math.sqrt(0.9**2 - 0.885**2)
+    path = _path((x, 0.0), (4.0, 0.0))
+    verdict = None
+    for step in range(2):
+        verdict = verdict or monitor.observe(
+            0.6 * step,
+            {"x": x, "y": 0.0},
+            {"robot_3": (0.0, 0.885, 0.6 * step)},
+            path=path,
+        )
+    assert verdict is None
+
+
+def test_below_the_half_length_sum_any_approach_stops():
+    """The physical floor: 0.86 m from the Spot, a pass whose closest point
+    is 0.85 m, only 0.01 m nearer, still stops."""
+    monitor = _scout(pin_clearance_m=0.931)
+    x = -math.sqrt(0.86**2 - 0.85**2)
+    path = _path((x, 0.0), (4.0, 0.0))
+    verdict = None
+    for step in range(2):
+        verdict = verdict or monitor.observe(
+            0.6 * step,
+            {"x": x, "y": 0.0},
+            {"robot_3": (0.0, 0.85, 0.6 * step)},
+            path=path,
+        )
+    assert verdict is not None
+    assert verdict.predicted_gap_m == pytest.approx(0.85, abs=0.01)
+    assert verdict.predicted_gap_m > verdict.current_gap_m - 0.02
+
+
+@pytest.mark.parametrize(
+    "peer, goal",
+    [
+        ((-0.85, 0.0), (4.0, 0.0)),  # driving directly away
+        ((0.0, 0.85), (4.0, 0.0)),  # tangent
+    ],
+)
+def test_scout_parked_inside_the_gap_departs_and_completes(
+    sim_module, clock, peer, goal
+):
+    """Review round 2 residual 2: a Scout parked 0.85 m from a stationary Spot
+    leaves along a route that does not bring it closer."""
+    feed = _PeerFeed(clock)
+    bridge, explorer = _exploring_bridge(
+        sim_module,
+        feed,
+        "robot_2",
+        SCOUT_HALF_M,
+        0.931,
+        {"x": 0.0, "y": 0.0, "yaw": 0.0},
+    )
+    feed.add(_Parked("robot_3", *peer), clock[0])
+    feed.add(bridge, clock[0] + 0.2)
+    arrived, yields, routes = _explore_to(
+        clock, feed, bridge, explorer, goal, warm_up_s=2.0
+    )
+    assert arrived, (bridge.nav_status, bridge._nav_failure_reason, explorer.reason)
+    assert yields == 0 and routes == 1
+
+
+@pytest.mark.parametrize("distance", [0.85, 1.2])
+def test_route_toward_a_close_spot_stops_on_its_first_tick(sim_module, clock, distance):
+    """From a standstill, before odometry shows any speed."""
+    feed = _PeerFeed(clock)
+    bridge, generation, handle = _bridge_for(
+        sim_module,
+        "robot_2",
+        SCOUT_HALF_M,
+        {"x": 0.0, "y": 0.0, "yaw": 0.0},
+        _path((0.0, 0.0), (5.0, 0.0), frame="robot_2/odom"),
+        feed,
+    )
+    feed.add(_Parked("robot_3", distance, 0.0), clock[0])
+    feed.add(bridge, clock[0])
+    driver = _Driver(bridge, 0.0)
+    _tick(clock, feed, (bridge,), (driver,))
+    assert bridge.nav_status == "failed"
+    assert yielded_peer(bridge._nav_failure_reason) == "robot_3"
+    handle.cancel_goal_async.assert_called_once()
+    assert bridge.pose["x"] == 0.0, "stopped before it moved"

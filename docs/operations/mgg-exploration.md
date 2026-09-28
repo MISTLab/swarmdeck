@@ -253,8 +253,10 @@ exist only with a surveyed deployment frame
 - **Predicted contact.** Each tick predicts, over a horizon H = the peer
   pose's age + 0.1 s watchdog latency + this robot's stopping time (speed /
   `peer_brake_decel_mps2`, default 0.5 m/s², conservative until measured),
-  this robot moving along the rest of its route at its current odometry
-  speed (along its heading for a route in another frame) and the peer moving
+  this robot moving along the rest of its route at its odometry speed, but
+  never less than 0.6 m/s (odometry shows no speed for the first 0.2 s of a
+  start, while the robot may already be accelerating; along its heading for
+  a route in another frame), and the peer moving
   at the velocity of its last poses, after first extrapolating its stale pose
   to now. A peer with a single pose so far counts as standing, with its pose
   age × 0.6 m/s (Nav2's `max_vel_x`) added to the required gap.
@@ -271,9 +273,14 @@ exist only with a surveyed deployment frame
   past a standing peer is not stopped and replanned into the same stop until
   the budget runs out. `peer_stop_distance_m` in the bridge's exploration
   config replaces the gap.
-- **Stop.** When the predicted minimum centre distance over H, or the
-  age-corrected current distance, is below the required gap, the goal is
-  cancelled with a zero Twist. Its failure
+- **Stop.** When the predicted minimum centre distance over H is below the
+  required gap and more than 0.02 m below the age-corrected current
+  distance, or below the half-length sum and below the current distance at
+  all (the physical floor), the goal is cancelled with a zero Twist. As in
+  MGG's own sweep rule, a route that keeps or increases the separation
+  proceeds even when it starts inside the gap: a Scout parked 0.85 m from a
+  Spot can drive away from it or along a tangent, while one starting toward
+  it stops on the first tick, before it moves. Its failure
   reason, which the bridge also logs, is `yielding to peer <id> (predicted
   gap <g> m < <required> m within horizon <H> s; now <d> m, pose age <a> s,
   speed <v> m/s)`. There is no direction cone or "closing" test of its own:
