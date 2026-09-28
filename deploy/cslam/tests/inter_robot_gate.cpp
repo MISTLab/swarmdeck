@@ -48,8 +48,25 @@ int main() {
   const auto bad = pose(0.2,31.8*M_PI/180);
   graph.emplace_shared<StampedBetweenFactor>(key(0,153), key(3,145), pose(0.25).inverse()*bad*pose(0.25), noise, 253000000000ULL);
   auto pcm = gate_inter_robot_closures(graph, params);
-  assert(pcm.graph.size() == graph.nrFactors());
-  assert(pcm.decisions.find("pcm_admitted") != std::string::npos);
+  assert(pcm.graph.size() == graph.nrFactors()-2);
+  assert(pcm.decisions.find("pcm_admitted") == std::string::npos);
+  // Both sides need independent, >=30 m-separated observations.
+  graph.remove(graph.size()-1);
+  graph.emplace_shared<Between>(key(0,153), key(0,154), pose(30), noise);
+  graph.emplace_shared<StampedBetweenFactor>(key(0,154), key(3,145),
+      pose(30.25).inverse()*bad*pose(.25), noise, 253250000000ULL);
+  assert(gate_inter_robot_closures(graph, params).decisions.find("pcm_admitted") == std::string::npos);
+  graph.remove(graph.size()-1);
+  graph.emplace_shared<StampedBetweenFactor>(key(0,154), key(3,144),
+      pose(30.25).inverse()*bad, noise, 253300000000ULL);
+  assert(gate_inter_robot_closures(graph, params).decisions.find("pcm_admitted") == std::string::npos);
+  graph.remove(graph.size()-1);
+  graph.emplace_shared<Between>(key(3,145), key(3,146), pose(30), noise);
+  graph.emplace_shared<StampedBetweenFactor>(key(0,154), key(3,146),
+      pose(30.25).inverse()*bad*pose(30.25), noise, 253500000000ULL);
+  auto separated = gate_inter_robot_closures(graph, params);
+  assert(separated.decisions.find("pcm_admitted") != std::string::npos);
+  assert(separated.graph.size() == graph.nrFactors());
   // A duplicate reversed registration is not independent confirmation.
   graph.remove(graph.size()-1);
   graph.emplace_shared<StampedBetweenFactor>(key(3,144), key(0,152), bad.inverse(), noise, 254000000000ULL);

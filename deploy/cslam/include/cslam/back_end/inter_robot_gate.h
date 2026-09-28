@@ -16,6 +16,7 @@ struct GateParameters {
   double translation_floor = 0.25, translation_per_m = 0.10;
   double rotation_floor = 0.05, rotation_per_m = 0.005;
   double multiplier = 5.0, rotation_cap = 0.5;
+  double pcm_min_separation_m = 30.0;
   double pcm_translation = 1.0, pcm_rotation = 3.0 * M_PI / 180.0;
   static GateParameters simulation() {
     GateParameters p;
@@ -219,6 +220,9 @@ inline GateResult gate_inter_robot_closures(const gtsam::NonlinearFactorGraph& i
         gtsam::LabeledSymbol(c.key2()).label()!=gtsam::LabeledSymbol(d.key2()).label()) continue;
     const auto left = result.reference.at<gtsam::Pose3>(c.key1()).between(result.reference.at<gtsam::Pose3>(d.key1()));
     const auto right = result.reference.at<gtsam::Pose3>(d.key2()).between(result.reference.at<gtsam::Pose3>(c.key2()));
+    if (c.key1() == d.key1() || c.key2() == d.key2() ||
+        left.translation().norm() < params.pcm_min_separation_m ||
+        right.translation().norm() < params.pcm_min_separation_m) continue;
     const auto error = c.measured().between(left * d.measured() * right);
     if (error.translation().norm() <= params.pcm_translation &&
         gtsam::Rot3::Logmap(error.rotation()).norm() <= params.pcm_rotation)

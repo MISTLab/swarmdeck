@@ -279,6 +279,7 @@
       # Optimizer-side gate. Hardware retains the conservative intra envelope;
       # simulation selects the separately configured, measured drift envelope.
       inter_robot_gate:
+        pcm_min_separation_m: 30.0
         translation_floor_m: 0.25
         translation_sigma_per_m: 0.10
         rotation_floor_rad: 0.05
@@ -288,6 +289,7 @@
         pcm_translation_m: 1.0
         pcm_rotation_rad: 0.05235987755982989
       inter_robot_gate_simulation:
+        pcm_min_separation_m: 30.0
         translation_floor_m: 1.0
         translation_sigma_per_m: 0.02
         rotation_floor_rad: 0.05235987755982989

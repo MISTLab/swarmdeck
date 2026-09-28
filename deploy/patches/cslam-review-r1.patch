@@ -1,0 +1,16 @@
+diff --git a/cslam/src/back_end/decentralized_pgo.cpp b/cslam/src/back_end/decentralized_pgo.cpp
+index a32ad53..8418fc2 100644
+--- a/cslam/src/back_end/decentralized_pgo.cpp
++++ b/cslam/src/back_end/decentralized_pgo.cpp
+@@ -40,6 +40,11 @@ DecentralizedPGO::DecentralizedPGO(std::shared_ptr<rclcpp::Node> &node)
+ 
+   const bool simulation_model = node_->declare_parameter<bool>("backend.use_simulation_model", false);
+   const auto simulation_gate = GateParameters::simulation();
++  {
++    const double hardware = node_->declare_parameter<double>("backend.inter_robot_gate.pcm_min_separation_m", gate_parameters_.pcm_min_separation_m);
++    const double simulation = node_->declare_parameter<double>("backend.inter_robot_gate_simulation.pcm_min_separation_m", simulation_gate.pcm_min_separation_m);
++    gate_parameters_.pcm_min_separation_m = simulation_model ? simulation : hardware;
++  }
+   const auto simulation_noise = BackendNoise::simulation();
+   {
+     const double hardware = node_->declare_parameter<double>("backend.noise.hardware.odometry_translation_floor_m", backend_noise_.odometry_translation_floor_m);
