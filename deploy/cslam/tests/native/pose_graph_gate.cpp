@@ -68,6 +68,18 @@ int main(int argc, char** argv) {
   manager.optimization_succeeded_=false;
   manager.optimize(graph,initial);
   assert(!manager.optimization_succeeded_);
+  assert(manager.pre_solve_failures_.load()==1);
+  std::string status;
+  auto subscriber=node->create_subscription<std_msgs::msg::String>(
+      "cslam/backend_status", rclcpp::QoS(1).transient_local(),
+      [&](std_msgs::msg::String::ConstSharedPtr m){status=m->data;});
+  manager.heartbeat_timer_callback();
+  for(int i=0;i<100 && status.empty();++i) {
+    rclcpp::spin_some(node);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  assert(status.find("\"pre_solve_failures\":1")!=std::string::npos);
+  assert(status.find("\"mission_id\":\"native-test\"")!=std::string::npos);
   rclcpp::shutdown();
   std::cout << "Optimizer gate and measurement-stamp wire roundtrip passed\n";
 }

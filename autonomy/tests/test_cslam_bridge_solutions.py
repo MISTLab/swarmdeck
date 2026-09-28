@@ -1584,6 +1584,7 @@ def test_status_reports_each_counter_under_one_key():
     )
     keys = [key.value for key in status.keys if key is not None]
     values = [ast.unparse(value) for value in status.values]
+    assert "backend_status_counters" in keys
     assert "solutions" in keys and "corrections_applied" not in keys
     assert len(set(values)) == len(values)
 
@@ -2001,3 +2002,33 @@ def test_solution_diagnostics_skip_unchanged_payload_but_keep_epoch_changes(tmp_
     msg.closure_diagnostics_json = '{"closures":[{"weight":1}]}'
     msg.solution_clock = 3
     assert persist_solution_diagnostics(tmp_path, "run", msg, last_written=last_written)
+
+
+def test_backend_failure_status_is_epoch_fenced(bridge_module):
+    core = NS(mission_id="mission", map_epoch=2, robot_index=1)
+    bridge = NS(core=core, backend_status_counts=None)
+    payload = dict(
+        mission_id="mission",
+        map_epoch=2,
+        robot_id=1,
+        counters={"pre_solve_failures": 3},
+    )
+    bridge_module.Bridge.backend_status(bridge, NS(data=json.dumps(payload)))
+    assert bridge_module.backend_counter_status(core, bridge.backend_status_counts) == {
+        "pre_solve_failures": 3
+    }
+    for invalid in (
+        {"map_epoch": 1},
+        {"robot_id": 0},
+        {"mission_id": "other"},
+        {"counters": {"pre_solve_failures": -1}},
+        {"counters": {"pre_solve_failures": True}},
+    ):
+        bridge_module.Bridge.backend_status(
+            bridge, NS(data=json.dumps({**payload, **invalid}))
+        )
+        assert bridge.backend_status_counts == payload
+    core.map_epoch = 3
+    assert (
+        bridge_module.backend_counter_status(core, bridge.backend_status_counts) is None
+    )
