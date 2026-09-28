@@ -15,8 +15,10 @@ from adapters.exploration import (
     planner_path,
 )
 from adapters.peer_separation import (
+    DEFAULT_PRIORITY_WAIT_MAX_S,
     DEFAULT_YIELD_HOLD_S,
-    is_peer_yield,
+    is_peer_stop,
+    is_priority_wait,
     peer_yield_hold_s,
     yielded_peer,
 )
@@ -108,6 +110,14 @@ class MggObjectivePlanning:
             10.0,
             DEFAULT_YIELD_HOLD_S,
         )
+        # Waiting to depart after a higher-id peer is not a movement failure,
+        # up to this much of it per objective (adapters/peer_separation.py).
+        self.peer_priority_wait_max_s = self._bounded_float(
+            config.get("peer_priority_wait_max_s", DEFAULT_PRIORITY_WAIT_MAX_S),
+            0.0,
+            600.0,
+            DEFAULT_PRIORITY_WAIT_MAX_S,
+        )
         self.home = config.get("home")
         self._lock = threading.RLock()
         self._objective_kind = None
@@ -121,6 +131,8 @@ class MggObjectivePlanning:
         self._controller_deadline = 0.0
         self._controller_due = 0.0
         self._controller_hold_s = 0.0
+        self._controller_uncounted = False
+        self._priority_waited_s = 0.0
         self._recovery_thread = None
         self._recovery_generation = None
         self._authority_timer = bridge.node.create_timer(
@@ -431,6 +443,7 @@ class MggObjectivePlanning:
             self._nav_failure_reason = None
             self._nav_failure_generation = None
             self._controller_attempts = 0
+            self._priority_waited_s = 0.0
         self.bridge.set_goal_pending_if_current(generation)
         return ObjectivePlanClaim(
             objective,
@@ -532,12 +545,17 @@ class MggObjectivePlanning:
                 return None
             return active[1]
 
-    def _start_controller_recovery(self, generation, hold_s=0.0):
+    def _start_controller_recovery(self, generation, hold_s=0.0, uncounted=False):
+        """Replan ``generation``'s route after ``hold_s``; an ``uncounted``
+        recovery (waiting a peer's turn) spends waiting time, not attempts."""
         with self._lock:
             if self._recovery_thread is not None or not self._owns(generation):
                 return
             self._recovery_generation = generation
             self._controller_hold_s = hold_s
+            self._controller_uncounted = uncounted
+            if uncounted:
+                self._priority_waited_s += hold_s
             self._controller_deadline = (
                 time.monotonic() + self.controller_replan_deadline_s
             )
@@ -589,7 +607,11 @@ class MggObjectivePlanning:
                     )
                     return
                 with self._lock:
-                    if self._controller_attempts >= self.controller_replan_max_attempts:
+                    if (
+                        not self._controller_uncounted
+                        and self._controller_attempts
+                        >= self.controller_replan_max_attempts
+                    ):
                         self._fail_if_current(
                             "controller recovery exhausted", generation
                         )
@@ -608,7 +630,10 @@ class MggObjectivePlanning:
                     )
                 )
                 with self._lock:
-                    self._controller_attempts += 1
+                    if self._controller_uncounted:
+                        self._controller_uncounted = False
+                    else:
+                        self._controller_attempts += 1
                 authority = self._authority() or {}
                 if objective == "return_home":
                     goal = self._authority_home(authority) or goal
@@ -655,15 +680,21 @@ class MggObjectivePlanning:
             return
         reason = getattr(self.bridge, "_nav_failure_reason", None)
         # The bridge stopped this route for a peer robot: hold, then replan.
-        yielding = is_peer_yield(reason)
+        yielding = is_peer_stop(reason)
         if not (is_physical_no_progress_failure(reason) or yielding):
             self._fail_if_current(str(reason or "controller failed"), active[0])
             return
         with self._lock:
-            if self._controller_attempts >= self.controller_replan_max_attempts:
-                exhausted = True
-            else:
-                exhausted = False
+            # Waiting for a higher-id peer to depart first is not a failure,
+            # within its own cap.
+            waiting_turn = (
+                is_priority_wait(reason)
+                and self._priority_waited_s < self.peer_priority_wait_max_s
+            )
+            exhausted = (
+                not waiting_turn
+                and self._controller_attempts >= self.controller_replan_max_attempts
+            )
         if exhausted:
             self._fail_if_current(
                 str(reason or "controller made no progress"), active[0]
@@ -676,7 +707,7 @@ class MggObjectivePlanning:
                 if yielding
                 else 0.0
             )
-            self._start_controller_recovery(active[0], hold)
+            self._start_controller_recovery(active[0], hold, uncounted=waiting_turn)
 
     def tick(self):
         zones = getattr(self, "terrain_exclusions", None)

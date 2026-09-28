@@ -67,9 +67,11 @@ from adapters.navigation_result import (
 )
 from adapters.peer_separation import (
     DEFAULT_BRAKE_DECEL_MPS2,
+    DEFAULT_CLOSE_SETTLE_S,
     DEFAULT_GAP_MARGIN_M,
     PeerSeparationMonitor,
-    is_peer_yield,
+    is_peer_stop,
+    is_priority_wait,
 )
 from adapters.route_progress import route_progress_tick
 from adapters.tilt_guard import AttitudeSample, bridge_tilt_guard, roll_pitch_of
@@ -395,7 +397,7 @@ class RobotBridge(
         bridge_tilt_guard(self)
         # Stops a route predicted to meet a peer; see peer_separation_watchdog.
         self._peer_separation = peer_separation_monitor(
-            spec, fleet_half_lengths_m, exploration_config
+            spec, fleet_half_lengths_m, exploration_config, robot_id
         )
         # Nav2 bringup recovery — see NAV_READY_GRACE_S.
         self._nav_down_since = 0.0
@@ -980,7 +982,7 @@ class RobotBridge(
                 tilt_failure = True
             # A stop for a peer robot (peer_separation_watchdog) is no
             # terrain evidence: tilted, it is not relabelled a tilted recovery.
-            yielding = is_peer_yield(reason) and not tilt_failure
+            yielding = is_peer_stop(reason) and not tilt_failure
             if (
                 not self._nav_quiet_unknown
                 and not yielding
@@ -1013,7 +1015,7 @@ class RobotBridge(
                     and is_recoverable_controller_failure(reason)
                 )
                 # A stop for a peer robot never reverses.
-                and not is_peer_yield(reason)
+                and not is_peer_stop(reason)
             ):
                 # A controller rejecting every local motion needs a fresh
                 # collision-checked MGG path, not an unchecked reverse.
@@ -1490,7 +1492,16 @@ class RobotBridge(
                     active=active,
                 )
                 if verdict is not None:
-                    self._cancel_route(generation, verdict.reason(), "a peer yield")
+                    reason = verdict.reason()
+                    self._cancel_route(
+                        generation,
+                        reason,
+                        (
+                            "a departure-priority wait"
+                            if is_priority_wait(reason)
+                            else "a peer yield"
+                        ),
+                    )
         except Exception as exc:
             self.node.get_logger().warn(
                 f"[{self.id}] peer separation watchdog failed: {exc}"
@@ -1822,11 +1833,14 @@ def fleet_half_lengths(prefix: str, platforms: list[str]) -> dict[str, float]:
     }
 
 
-def peer_separation_monitor(spec, fleet_half_lengths_m, exploration_config):
+def peer_separation_monitor(
+    spec, fleet_half_lengths_m, exploration_config, robot_id=None
+):
     """The platform's peer separation monitor, or None for an aerial one.
 
     ``exploration_config`` may set ``peer_stop_distance_m`` (the required
-    centre gap), ``peer_gap_margin_m`` and ``peer_brake_decel_mps2``. The
+    centre gap), ``peer_gap_margin_m``, ``peer_brake_decel_mps2`` and
+    ``peer_close_settle_s``; ``robot_id`` decides departure priority. The
     margin is also bounded by the clearance MGG keeps this platform's routes
     from a peer (``spawn_fleet.mgg_peer_clearance_m``).
     """
@@ -1840,6 +1854,8 @@ def peer_separation_monitor(spec, fleet_half_lengths_m, exploration_config):
         margin_m=config.get("peer_gap_margin_m", DEFAULT_GAP_MARGIN_M),
         brake_decel_mps2=config.get("peer_brake_decel_mps2", DEFAULT_BRAKE_DECEL_MPS2),
         pin_clearance_m=mgg_peer_clearance_m(spec),
+        robot_id=robot_id,
+        settle_s=config.get("peer_close_settle_s", DEFAULT_CLOSE_SETTLE_S),
     )
 
 

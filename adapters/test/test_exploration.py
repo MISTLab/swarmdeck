@@ -116,6 +116,9 @@ def rig():
     explorer.controller_replan_deadline_s = 15.0
     explorer.controller_replan_backoff_s = 0.0
     explorer.peer_yield_hold_s = 2.0
+    explorer.peer_priority_wait_max_s = 30.0
+    explorer.peer_priority_waited_s = 0.0
+    explorer.controller_replan_uncounted = False
     explorer.pending = None
     explorer.pending_kind = None
     explorer.pending_recovery = False
@@ -1778,3 +1781,103 @@ def test_peer_yield_with_lost_controller_monitoring_is_terminal(monkeypatch):
     explorer.tick()
     assert not explorer.active and explorer.status == "blocked"
     explorer.replan_client.call_async.assert_not_called()
+
+
+# ------------------------------------------ waiting for a peer to depart
+
+
+def _wait_for(bridge, peer):
+    bridge._nav_failure_reason = (
+        f"waiting for peer {peer} to depart (departure priority: waiting 4.0 s "
+        "more for the higher id to stand still; predicted gap 0.85 m, required "
+        "0.91 m, horizon 1.30 s; now 0.85 m, pose age 0.00 s, speed 0.00 m/s)"
+    )
+    bridge.nav_status = "failed"
+
+
+def test_priority_wait_holds_then_replans_without_spending_the_budget(monkeypatch):
+    now = [50.0]
+    bridge, explorer = _yielding_rig(monkeypatch, "robot_2", now)
+    _wait_for(bridge, "robot_3")
+    explorer.tick()
+
+    assert explorer.active and explorer.status == "waiting"
+    assert "waiting for peer robot_3 to depart" in explorer.reason
+    assert "holding 4.0 s" in explorer.reason
+    assert "not counted" in explorer.reason
+    now[0] = 53.9
+    explorer.tick()
+    explorer.replan_client.call_async.assert_not_called()
+    now[0] = 54.0
+    explorer.tick()
+    explorer.replan_client.call_async.assert_called_once()
+    assert explorer.controller_replan_attempts == 0
+    assert explorer.peer_priority_waited_s == 4.0
+    explorer.terrain_exclusions.record_trip.assert_not_called()
+    bridge.drive.assert_not_called()
+    explorer.pending.set_result(NS(success=True, message=""))
+    explorer.on_path(path(stamp=3, points=[(0.5, 1.0, 0.0), (1.5, 1.0, 0.0)]))
+    assert explorer.status == "exploring"
+
+
+def test_priority_waits_after_a_spent_budget_still_do_not_block(monkeypatch):
+    now = [50.0]
+    bridge, explorer = _yielding_rig(monkeypatch, "robot_2", now)
+    explorer.replan_client.call_async.side_effect = [Future() for _ in range(6)]
+    for stamp in (3, 4):  # two collision yields spend the budget
+        _yield_to(bridge, "robot_3")
+        explorer.tick()
+        now[0] += 4.0
+        explorer.tick()
+        explorer.pending.set_result(NS(success=True, message=""))
+        explorer.on_path(path(stamp=stamp))
+    assert explorer.controller_replan_attempts == 2
+    for stamp in (5, 6):
+        _wait_for(bridge, "robot_3")
+        explorer.tick()
+        assert explorer.active, explorer.reason
+        now[0] += 4.0
+        explorer.tick()
+        explorer.pending.set_result(NS(success=True, message=""))
+        explorer.on_path(path(stamp=stamp))
+    assert explorer.controller_replan_attempts == 2
+    assert explorer.status == "exploring"
+
+
+def test_priority_waiting_beyond_its_cap_counts_as_failures(monkeypatch):
+    now = [50.0]
+    bridge, explorer = _yielding_rig(monkeypatch, "robot_2", now)
+    explorer.peer_priority_wait_max_s = 10.0
+    explorer.replan_client.call_async.side_effect = [Future() for _ in range(8)]
+    stamp = 2
+    for expected_attempts in (0, 0, 0, 1, 2):
+        _wait_for(bridge, "robot_3")
+        explorer.tick()
+        assert explorer.active
+        now[0] += 4.0
+        explorer.tick()
+        assert explorer.controller_replan_attempts == expected_attempts
+        stamp += 1
+        explorer.pending.set_result(NS(success=True, message=""))
+        explorer.on_path(path(stamp=stamp))
+    assert explorer.peer_priority_waited_s == 12.0
+    _wait_for(bridge, "robot_3")
+    explorer.tick()
+    assert not explorer.active and explorer.status == "blocked"
+    assert "3 failed movement attempts" in explorer.reason
+    assert "waiting for peer robot_3 to depart" in explorer.reason
+
+
+def test_success_resets_the_priority_waiting(monkeypatch):
+    now = [50.0]
+    bridge, explorer = _yielding_rig(monkeypatch, "robot_2", now)
+    _wait_for(bridge, "robot_3")
+    explorer.tick()
+    now[0] += 4.0
+    explorer.tick()
+    explorer.pending.set_result(NS(success=True, message=""))
+    explorer.on_path(path(stamp=3))
+    assert explorer.peer_priority_waited_s == 4.0
+    bridge.nav_status = "succeeded"
+    explorer.tick()
+    assert explorer.peer_priority_waited_s == 0.0

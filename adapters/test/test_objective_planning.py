@@ -298,6 +298,36 @@ def test_peer_yield_holds_then_replans_whole_path(monkeypatch):
     assert planner._controller_attempts == 1
 
 
+def test_priority_wait_replans_without_spending_the_budget(monkeypatch):
+    import adapters.objective_planning as objective_planning
+
+    calls, slept = [], []
+
+    def respond(request):
+        calls.append(request)
+        return response_for(request)
+
+    bridge, planner, _ = rig(monkeypatch, respond)
+    bridge.id = "robot_2"
+    planner.controller_replan_deadline_s = 10.0
+    planner.controller_replan_max_attempts = 0
+    monkeypatch.setattr(objective_planning.time, "sleep", slept.append)
+    assert planner.navigate({"x": 1, "y": 1})
+    bridge._nav_failure_reason = (
+        "waiting for peer robot_3 to depart (departure priority: waiting 4.0 s "
+        "more for the higher id to stand still; predicted gap 0.85 m, required "
+        "0.91 m, horizon 1.30 s; now 0.85 m, pose age 0.00 s, speed 0.00 m/s)"
+    )
+    bridge.nav_status = "failed"
+    planner.tick()
+    planner._recovery_thread.join(timeout=1.0)
+    # No movement attempts at all, yet the wait replans after its hold.
+    assert slept and slept[0] == pytest.approx(4.0, abs=0.05)
+    assert len(calls) == 2 and bridge.follow_path.call_count == 2
+    assert planner._controller_attempts == 0
+    assert planner._priority_waited_s == pytest.approx(4.0)
+
+
 def test_other_controller_failure_is_blocked_without_replan(monkeypatch):
     bridge, planner, client = rig(
         monkeypatch,

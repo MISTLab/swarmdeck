@@ -27,7 +27,9 @@ from adapters.peer_separation import (
     DEFAULT_BRAKE_DECEL_MPS2,
     DEFAULT_GAP_MARGIN_M,
     PeerSeparationMonitor,
+    is_peer_stop,
     is_peer_yield,
+    is_priority_wait,
     peer_yield_hold_s,
     yielded_peer,
 )
@@ -57,18 +59,40 @@ def _path(start, end, frame="r0/odom", step=0.25):
     return PlannerPath(frame, 1, poses)
 
 
-def _scout(**kwargs):
-    return PeerSeparationMonitor(SCOUT_HALF_M, HALVES, **kwargs)
+def _scout(halves=HALVES, **kwargs):
+    # robot_9 outranks every peer below, so departure priority is not in play
+    # unless a test names another id.
+    kwargs.setdefault("robot_id", "robot_9")
+    return PeerSeparationMonitor(SCOUT_HALF_M, halves, **kwargs)
 
 
-def _run(monitor, own, velocity, peers, *, path=None, seconds=8.0, period=0.6):
+def _run(
+    monitor,
+    own,
+    velocity,
+    peers,
+    *,
+    path=None,
+    seconds=8.0,
+    period=0.6,
+    history_s=0.0,
+):
     """Drive the monitor at 20 Hz: the robot from ``own`` at ``velocity``, each
-    peer ``id -> t -> (x, y)`` published every ``period`` seconds.
+    peer ``id -> t -> (x, y)`` published every ``period`` seconds. With
+    ``history_s``, the robot first stands that long without a route while
+    the peers publish.
 
     Returns (first verdict or None, time of it, robot position then).
     """
     published = {}
     dt = 0.05
+    standing = {"x": own[0], "y": own[1]}
+    t = -history_s
+    while t < -1e-9:
+        for robot, where in peers.items():
+            published[robot] = (*where(t), t)
+        monitor.observe(t, standing, dict(published), active=False)
+        t += period
     here = None
     for step in range(int(round(seconds / dt)) + 1):
         t = step * dt
@@ -351,7 +375,10 @@ def _bridge_for(sim_module, robot, platform_half, pose, path, feed, submit=True)
     bridge._odom_topic_pose = bridge.pose
     # As the bridge builds it: the margin bounded by MGG's peer clearance.
     bridge._peer_separation = PeerSeparationMonitor(
-        platform_half, HALVES, pin_clearance_m=0.6 + platform_half + 0.025
+        platform_half,
+        HALVES,
+        pin_clearance_m=0.6 + platform_half + 0.025,
+        robot_id=robot,
     )
     bridge.exploration = NS(
         coordinator=feed.coordinator_for(robot),
@@ -776,7 +803,9 @@ class _FakeCoordinator:
         pass
 
 
-def _exploring_bridge(sim_module, feed, robot, half, pin_clearance, pose):
+def _exploring_bridge(
+    sim_module, feed, robot, half, pin_clearance, pose, halves=HALVES
+):
     """A simulated robot whose MGG exploration drives it with a real monitor."""
     from adapters.test.test_exploration import rig
     from test_route_progress import _accepted_handle, _ImmediateFuture
@@ -785,7 +814,7 @@ def _exploring_bridge(sim_module, feed, robot, half, pin_clearance, pose):
         sim_module, robot, half, pose, None, feed, submit=False
     )
     bridge._peer_separation = PeerSeparationMonitor(
-        half, HALVES, pin_clearance_m=pin_clearance
+        half, halves, pin_clearance_m=pin_clearance, robot_id=robot
     )
     bridge.node.get_clock().now().nanoseconds = 1_000_000_000
     _mock_bridge, explorer = rig()
@@ -842,31 +871,31 @@ class _FakeMgg:
 
 
 def _explore_to(clock, feed, bridge, explorer, goal, *, warm_up_s, seconds=40.0):
-    """Stand ``warm_up_s``, then explore; True once the robot arrives."""
+    """Stand ``warm_up_s``, then explore.
+
+    Returns (arrived, collision yields, departure-priority waits, routes).
+    """
     driver = _Driver(bridge, 0.0)
     for _ in range(int(round(warm_up_s / 0.05))):
         _tick(clock, feed, (bridge,), (driver,))
     mgg = _FakeMgg(bridge, explorer, goal)
     explorer.start()
-    yields = 0
+    yields = waits = 0
     for _ in range(int(round(seconds / 0.05))):
         mgg.serve()
         was = bridge.nav_status
         _tick(clock, feed, (bridge,), (driver,))
-        if (
-            was == "active"
-            and bridge.nav_status == "failed"
-            and is_peer_yield(bridge._nav_failure_reason)
-        ):
-            yields += 1
+        if was == "active" and bridge.nav_status == "failed":
+            yields += is_peer_yield(bridge._nav_failure_reason)
+            waits += is_priority_wait(bridge._nav_failure_reason)
         explorer.tick()
         if bridge.nav_status == "active" and (
             math.dist((bridge.pose["x"], bridge.pose["y"]), goal) < 0.05
         ):
             bridge._finish_goal("succeeded", bridge._goal_generation)
-            return True, yields, mgg.routes
+            return True, yields, waits, mgg.routes
         assert explorer.active, (explorer.status, explorer.reason)
-    return False, yields, mgg.routes
+    return False, yields, waits, mgg.routes
 
 
 @pytest.mark.parametrize(
@@ -889,11 +918,14 @@ def test_mgg_valid_pass_beside_a_stationary_spot_completes(
     spot = _Parked("robot_3", 0.0, lateral)
     feed.add(spot, clock[0])
     feed.add(bridge, clock[0] + 0.2)
-    arrived, yields, routes = _explore_to(
+    arrived, yields, waits, routes = _explore_to(
         clock, feed, bridge, explorer, (4.0, 0.0), warm_up_s=2.0
     )
     assert arrived, (bridge.nav_status, bridge._nav_failure_reason, explorer.reason)
-    assert yields == 0 and routes == 1
+    # From afar the pass is yield-free. Starting at rest beside the Spot, the
+    # lower id first waits its turn once (not a failure), then passes.
+    assert yields == 0 and waits == (1 if start_x > -1.0 else 0)
+    assert routes == 1 + waits
     assert explorer.controller_replan_attempts == 0
 
 
@@ -916,14 +948,13 @@ def test_cold_start_departure_past_a_staged_spot_recovers_and_completes(
     side = spacing / math.sqrt(2.0)
     feed.add(_Parked("robot_3", side, side), clock[0] + 0.05)
     feed.add(bridge, clock[0] + 0.05)
-    arrived, yields, routes = _explore_to(
+    arrived, yields, waits, routes = _explore_to(
         clock, feed, bridge, explorer, (8.0, 0.0), warm_up_s=0.0
     )
     assert arrived, (bridge.nav_status, bridge._nav_failure_reason, explorer.reason)
-    assert yields <= 1 and routes == 1 + yields
+    assert yields + waits <= 1 and routes == 1 + yields + waits
     assert explorer.active
     assert explorer.controller_replan_attempts == yields
-    assert yields <= explorer.controller_replan_max_attempts
 
 
 def test_cold_start_single_pose_yield_holds_then_completes(sim_module, clock):
@@ -941,12 +972,12 @@ def test_cold_start_single_pose_yield_holds_then_completes(sim_module, clock):
     )
     feed.add(_Parked("robot_3", 0.6, 1.2), clock[0] + 0.05)
     feed.add(bridge, clock[0] + 0.05)
-    arrived, yields, routes = _explore_to(
+    arrived, yields, waits, routes = _explore_to(
         clock, feed, bridge, explorer, (8.0, 0.0), warm_up_s=0.3
     )
     assert arrived, (bridge.nav_status, bridge._nav_failure_reason, explorer.reason)
-    assert yields == 1 and routes == 2
-    assert explorer.controller_replan_attempts == 1
+    assert yields + waits == 1 and routes == 2
+    assert explorer.controller_replan_attempts == yields
 
 
 # ------------------------------------------- starting inside the gap (2b)
@@ -980,7 +1011,12 @@ def test_inside_the_gap_a_route_that_does_not_close_proceeds(peer, goal):
     monitor = _scout(pin_clearance_m=0.931)
     path = _path((0.0, 0.0), goal)
     verdict, _t, here = _run(
-        monitor, (0.0, 0.0), (0.6, 0.0), {"robot_3": _parked(*peer)}, path=path
+        monitor,
+        (0.0, 0.0),
+        (0.6, 0.0),
+        {"robot_3": _parked(*peer)},
+        path=path,
+        history_s=1.2,
     )
     assert verdict is None and here["x"] > 3.5
 
@@ -990,13 +1026,13 @@ def test_inside_the_gap_a_route_closing_by_less_than_the_tolerance_proceeds():
     monitor = _scout(pin_clearance_m=0.931)
     x = -math.sqrt(0.9**2 - 0.885**2)
     path = _path((x, 0.0), (4.0, 0.0))
+    here = {"x": x, "y": 0.0}
+    # The Spot's standing is known: two poses before the route starts.
+    monitor.observe(-0.6, here, {"robot_3": (0.0, 0.885, -0.6)}, active=False)
     verdict = None
     for step in range(2):
         verdict = verdict or monitor.observe(
-            0.6 * step,
-            {"x": x, "y": 0.0},
-            {"robot_3": (0.0, 0.885, 0.6 * step)},
-            path=path,
+            0.6 * step, here, {"robot_3": (0.0, 0.885, 0.6 * step)}, path=path
         )
     assert verdict is None
 
@@ -1027,11 +1063,13 @@ def test_below_the_half_length_sum_any_approach_stops():
         ((0.0, 0.85), (4.0, 0.0)),  # tangent
     ],
 )
-def test_scout_parked_inside_the_gap_departs_and_completes(
+def test_scout_parked_beside_an_idle_spot_departs_after_one_settle_period(
     sim_module, clock, peer, goal
 ):
-    """Review round 2 residual 2: a Scout parked 0.85 m from a stationary Spot
-    leaves along a route that does not bring it closer."""
+    """Review round 2 residual 2 and round 3: a Scout parked 0.85 m from a
+    stationary Spot (a higher robot id) leaves along a route that does not
+    bring it closer. As the lower id departing from rest inside the close
+    zone it first waits: one yield, the 4 s hold, then the route completes."""
     feed = _PeerFeed(clock)
     bridge, explorer = _exploring_bridge(
         sim_module,
@@ -1043,11 +1081,42 @@ def test_scout_parked_inside_the_gap_departs_and_completes(
     )
     feed.add(_Parked("robot_3", *peer), clock[0])
     feed.add(bridge, clock[0] + 0.2)
-    arrived, yields, routes = _explore_to(
+    arrived, yields, waits, routes = _explore_to(
         clock, feed, bridge, explorer, goal, warm_up_s=2.0
     )
     assert arrived, (bridge.nav_status, bridge._nav_failure_reason, explorer.reason)
-    assert yields == 0 and routes == 1
+    assert yields == 0 and waits == 1 and routes == 2
+    assert explorer.controller_replan_attempts == 0, "waiting is not a failure"
+
+
+@pytest.mark.parametrize(
+    "peer, goal",
+    [
+        ((-0.85, 0.0), (4.0, 0.0)),  # driving directly away
+        ((0.0, 0.85), (4.0, 0.0)),  # tangent
+    ],
+)
+def test_the_higher_id_departs_from_beside_a_stationary_peer_at_once(
+    sim_module, clock, peer, goal
+):
+    """The same departure by the higher id (Spot robot_3 beside a stationary
+    Scout robot_2): it relies on the known-stationary peer, no yield."""
+    feed = _PeerFeed(clock)
+    bridge, explorer = _exploring_bridge(
+        sim_module,
+        feed,
+        "robot_3",
+        SPOT_HALF_M,
+        1.175,
+        {"x": 0.0, "y": 0.0, "yaw": 0.0},
+    )
+    feed.add(_Parked("robot_2", *peer), clock[0])
+    feed.add(bridge, clock[0] + 0.2)
+    arrived, yields, waits, routes = _explore_to(
+        clock, feed, bridge, explorer, goal, warm_up_s=2.0
+    )
+    assert arrived, (bridge.nav_status, bridge._nav_failure_reason, explorer.reason)
+    assert yields == 0 and waits == 0 and routes == 1
 
 
 @pytest.mark.parametrize("distance", [0.85, 1.2])
@@ -1070,3 +1139,592 @@ def test_route_toward_a_close_spot_stops_on_its_first_tick(sim_module, clock, di
     assert yielded_peer(bridge._nav_failure_reason) == "robot_3"
     handle.cancel_goal_async.assert_called_once()
     assert bridge.pose["x"] == 0.0, "stopped before it moved"
+
+
+# --------------------------------------- close-zone departures (round 3)
+
+SCOUT_HALVES = {
+    "robot_0": SCOUT_HALF_M,
+    "robot_1": SCOUT_HALF_M,
+    "robot_2": SCOUT_HALF_M,
+}
+
+
+class _PathDriver:
+    """Simulated motion along the executing route: 0.6 m/s while the goal is
+    active, then braking at ``brake`` m/s^2 along the same route once it is
+    cancelled. Stops dead on arrival."""
+
+    def __init__(self, bridge, brake=DEFAULT_BRAKE_DECEL_MPS2, speed=0.6):
+        self.bridge, self.brake, self.cruise = bridge, brake, speed
+        self.speed = 0.0
+        self.points = None
+        self.travelled = 0.0
+
+    def step(self, dt=0.05):
+        from adapters.route_progress import route_points
+
+        retained = getattr(self.bridge, "_follow_path_display", None)
+        if self.bridge.nav_status == "active" and isinstance(retained, tuple):
+            points = route_points(retained[1])
+            if points != self.points:
+                self.points, self.travelled = points, 0.0
+            self.speed = self.cruise
+        else:
+            self.speed = max(0.0, self.speed - self.brake * dt)
+        if not self.points or self.speed <= 0.0:
+            return
+        self.travelled += self.speed * dt
+        remaining = self.travelled
+        for a, b in zip(self.points, self.points[1:]):
+            length = math.dist(a, b)
+            if remaining <= length:
+                f = remaining / length if length else 1.0
+                x, y = a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1])
+                break
+            remaining -= length
+        else:
+            x, y = self.points[-1]
+            self.speed = 0.0
+        self.bridge.pose["x"], self.bridge.pose["y"] = x, y
+
+
+def _mgg_route_clear(points, peers, reach):
+    """MGG's peer-body sweep rule (MolaMap::discSetBlocksSweep): no segment
+    comes within ``reach`` of a peer's centre, unless it starts inside that
+    reach and does not bring the body closer."""
+    for a, b in zip(points, points[1:]):
+        ax, ay = a
+        dx, dy = b[0] - ax, b[1] - ay
+        length_sq = dx * dx + dy * dy
+        for px, py in peers:
+            t = 0.0
+            if length_sq > 1e-12:
+                t = min(1.0, max(0.0, ((px - ax) * dx + (py - ay) * dy) / length_sq))
+            closest = math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+            if closest >= reach:
+                continue
+            at_start = math.hypot(px - ax, py - ay)
+            if at_start < reach and closest >= at_start - 1e-9:
+                continue
+            return False
+    return True
+
+
+def _densify(points, step=0.1):
+    dense = [points[0]]
+    for a in points[1:]:
+        start = dense[-1]
+        count = max(1, int(math.dist(start, a) / step))
+        dense += [
+            (
+                start[0] + (a[0] - start[0]) * i / count,
+                start[1] + (a[1] - start[1]) * i / count,
+            )
+            for i in range(1, count + 1)
+        ]
+    return dense
+
+
+class _ViaMgg(_FakeMgg):
+    """A stand-in for MGG with its peer pin: answers every start and replan
+    with a route from where the robot stands through the ``via`` points, or,
+    when that passes a peer body (``peers()``, MGG's ``reach``), the
+    shortest detour through one intermediate waypoint that does not. With
+    no such route it keeps the request pending, as MGG retrying "no path"."""
+
+    def __init__(self, bridge, explorer, via, peers, reach):
+        super().__init__(bridge, explorer, via[-1])
+        self.via, self.peers, self.reach = list(via), peers, reach
+
+    def _route(self):
+        here = (self.bridge.pose["x"], self.bridge.pose["y"])
+        peers = self.peers()
+        direct = [here] + [a for a in self.via if math.dist(here, a) > 0.01]
+        if _mgg_route_clear(direct, peers, self.reach):
+            return direct
+        best = None
+        goal = self.via[-1]
+        for i in range(-16, 17):
+            for j in range(-16, 17):
+                w = (here[0] + 0.25 * i, here[1] + 0.25 * j)
+                route = [here, w, goal]
+                if not _mgg_route_clear(route, peers, self.reach):
+                    continue
+                length = math.dist(here, w) + math.dist(w, goal)
+                if best is None or length < best[0]:
+                    best = (length, route)
+        return None if best is None else best[1]
+
+    def serve(self):
+        from unittest.mock import patch
+
+        from adapters.test.test_exploration import path as planner_msg
+
+        pending = self.explorer.pending
+        if pending is None or pending.done():
+            return
+        route = self._route()
+        if route is None:
+            return
+        pending.set_result(NS(success=True, message=""))
+        self.stamp += 1
+        points = _densify(route)
+        with patch("adapters.exploration.follow_path_goal", return_value=MagicMock()):
+            self.explorer.on_path(
+                planner_msg(
+                    frame=f"{self.bridge.id}/odom",
+                    stamp=self.stamp,
+                    points=[(x, y, 0.0) for x, y in points],
+                )
+            )
+        self.routes += 1
+
+
+def _fleet_departure(
+    sim_module, clock, robots, *, parked_s, seconds=40.0, strict=True, phases=None
+):
+    """``robots``: id -> (start (x, y), via points). Every robot stands
+    ``parked_s`` publishing, then all start exploring at the same instant.
+
+    Returns (per-robot (arrived, collision yields, departure-priority waits,
+    routes, departed_at), closest
+    centre distance between any two robots throughout).
+    """
+    feed = _PeerFeed(clock)
+    fleet = {}
+    for index, (robot, (start, via)) in enumerate(sorted(robots.items())):
+        bridge, explorer = _exploring_bridge(
+            sim_module,
+            feed,
+            robot,
+            SCOUT_HALF_M,
+            0.931,
+            {"x": start[0], "y": start[1], "yaw": math.pi / 2},
+            halves=SCOUT_HALVES,
+        )
+        phase = 0.2 * index if phases is None else phases[index]
+        feed.add(bridge, clock[0] + phase)
+        fleet[robot] = {
+            "bridge": bridge,
+            "explorer": explorer,
+            "driver": _PathDriver(bridge),
+            "via": via,
+            "start": start,
+            "yields": 0,
+            "waits": 0,
+            "arrived": False,
+            "departed": None,
+        }
+    bridges = [entry["bridge"] for entry in fleet.values()]
+    drivers = [entry["driver"] for entry in fleet.values()]
+    for _ in range(int(round(parked_s / 0.05))):
+        _tick(clock, feed, bridges, drivers)
+    for robot, entry in fleet.items():
+        others = [e["bridge"] for r, e in fleet.items() if r != robot]
+        entry["mgg"] = _ViaMgg(
+            entry["bridge"],
+            entry["explorer"],
+            entry["via"],
+            lambda others=others: [(b.pose["x"], b.pose["y"]) for b in others],
+            0.931,
+        )
+        entry["explorer"].start()
+    started = clock[0]
+    closest = math.inf
+    for _ in range(int(round(seconds / 0.05))):
+        was = {}
+        for robot, entry in fleet.items():
+            if not entry["arrived"]:
+                entry["mgg"].serve()
+            was[robot] = entry["bridge"].nav_status
+        _tick(clock, feed, bridges, drivers)
+        for robot, entry in fleet.items():
+            bridge = entry["bridge"]
+            if entry["arrived"]:
+                continue
+            if was[robot] == "active" and bridge.nav_status == "failed":
+                entry["yields"] += is_peer_yield(bridge._nav_failure_reason)
+                entry["waits"] += is_priority_wait(bridge._nav_failure_reason)
+            if entry["departed"] is None and (
+                math.dist((bridge.pose["x"], bridge.pose["y"]), entry["start"]) > 0.05
+            ):
+                entry["departed"] = clock[0] - started
+            entry["explorer"].tick()
+            if bridge.nav_status == "active" and (
+                math.dist((bridge.pose["x"], bridge.pose["y"]), entry["via"][-1]) < 0.05
+            ):
+                bridge._finish_goal("succeeded", bridge._goal_generation)
+                entry["driver"].speed = 0.0
+                entry["arrived"] = True
+            assert not strict or entry["explorer"].active or entry["arrived"], (
+                robot,
+                entry["explorer"].status,
+                entry["explorer"].reason,
+            )
+        for a, b in [(a, b) for a in bridges for b in bridges if a.id < b.id]:
+            closest = min(
+                closest,
+                math.dist((a.pose["x"], a.pose["y"]), (b.pose["x"], b.pose["y"])),
+            )
+        if all(entry["arrived"] for entry in fleet.values()):
+            break
+    outcome = {
+        robot: (
+            entry["arrived"],
+            entry["yields"],
+            entry["waits"],
+            entry["mgg"].routes,
+            entry["departed"],
+        )
+        for robot, entry in fleet.items()
+    }
+    return outcome, closest
+
+
+def _converging_curves(spacing):
+    """Review r2: two robots ``spacing`` apart drive north 0.62 m, turn 45°
+    inward, cross, and go on to distant, different endpoints."""
+    half = spacing / 2.0
+    diagonal = 1.0 / math.sqrt(2.0)
+    robots = {}
+    for robot, x0, inward in (("robot_0", -half, 1.0), ("robot_1", half, -1.0)):
+        turn = (x0, 0.62)
+        far = (x0 + inward * 6.0 * diagonal, 0.62 + 6.0 * diagonal)
+        robots[robot] = ((x0, 0.0), [turn, far])
+    return robots
+
+
+def test_close_zone_band_is_what_a_peer_from_rest_closes_before_a_stop():
+    """v_max (publication period + latency) + v_max^2 / (2 a_brake)."""
+    monitor = _scout()
+    assert monitor.close_band_m == pytest.approx(0.6 * (0.6 + 0.1) + 0.36)
+    softer = _scout(brake_decel_mps2=0.3, publication_period_s=1.0)
+    assert softer.close_band_m == pytest.approx(0.6 * 1.1 + 0.36 / 0.6)
+
+
+def _standing_peer(monitor, peer, at, since=0.0, period=0.6):
+    """Feed ``monitor`` a peer standing at ``at`` from ``since`` to ``since + 3``
+    s, with the robot inactive and at rest."""
+    here = {"x": 0.0, "y": 0.0, "yaw": 0.0}
+    t = since
+    while t <= since + 3.0 + 1e-9:
+        monitor.observe(t, here, {peer: (*at, t)}, active=False)
+        t += period
+    return t - period
+
+
+def test_departing_from_rest_the_lower_id_waits_for_the_settle_period():
+    path = _path((0.0, 0.0), (4.0, 0.0))
+    here = {"x": 0.0, "y": 0.0, "yaw": 0.0}
+    low = _scout(robot_id="robot_2")
+    seen = _standing_peer(low, "robot_3", (-0.85, 0.0))
+    peers = {"robot_3": (-0.85, 0.0, seen)}
+    verdict = low.observe(seen, here, peers, path=path)
+    assert verdict is not None and verdict.peer_id == "robot_3"
+    reason = verdict.reason()
+    assert reason.startswith("waiting for peer robot_3 to depart")
+    assert is_priority_wait(reason) and is_peer_stop(reason)
+    assert not is_peer_yield(reason) and yielded_peer(reason) == "robot_3"
+    # Still waiting 3.9 s after it first wanted to go ...
+    peers = {"robot_3": (-0.85, 0.0, seen + 3.6)}
+    assert low.observe(seen + 3.9, here, peers, path=path) is not None
+    # ... and free to leave once the peer stood still 4 s since then.
+    peers = {"robot_3": (-0.85, 0.0, seen + 4.2)}
+    assert low.observe(seen + 4.2, here, peers, path=path) is None
+
+
+def test_departing_from_rest_the_higher_id_relies_on_a_known_stationary_peer():
+    path = _path((0.0, 0.0), (4.0, 0.0))
+    here = {"x": 0.0, "y": 0.0, "yaw": 0.0}
+    high = _scout(robot_id="robot_3", halves={"robot_2": SCOUT_HALF_M})
+    seen = _standing_peer(high, "robot_2", (-0.70, 0.0))
+    assert high.observe(seen, here, {"robot_2": (-0.70, 0.0, seen)}, path=path) is None
+    # Not with a stale pose (older than one publication period) ...
+    stale = _scout(robot_id="robot_3", halves={"robot_2": SCOUT_HALF_M})
+    seen = _standing_peer(stale, "robot_2", (-0.70, 0.0))
+    peers = {"robot_2": (-0.70, 0.0, seen)}
+    assert stale.observe(seen + 0.7, here, peers, path=path) is not None
+    # ... nor with a single pose, whose velocity is unknown.
+    fresh = _scout(robot_id="robot_3", halves={"robot_2": SCOUT_HALF_M})
+    assert fresh.observe(5.0, here, {"robot_2": (-0.70, 0.0, 5.0)}, path=path)
+
+
+def test_a_moving_peer_restarts_the_settle_period():
+    path = _path((0.0, 0.0), (4.0, 0.0))
+    here = {"x": 0.0, "y": 0.0, "yaw": 0.0}
+    low = _scout(robot_id="robot_2")
+    seen = _standing_peer(low, "robot_3", (-0.85, 0.0))
+    assert low.observe(seen, here, {"robot_3": (-0.85, 0.0, seen)}, path=path)
+    # The peer shuffles 0.1 m and stands again: its stillness starts anew.
+    t = seen + 0.6
+    low.observe(t, here, {"robot_3": (-0.95, 0.0, t)}, path=path)
+    for step in range(1, 7):
+        t = seen + 0.6 + 0.6 * step
+        stopped = low.observe(t, here, {"robot_3": (-0.95, 0.0, t)}, path=path)
+    assert t - seen > 4.0 and stopped is not None
+    t += 0.6
+    assert low.observe(t, here, {"robot_3": (-0.95, 0.0, t)}, path=path) is None
+
+
+def test_intent_resets_after_the_route_has_been_gone_15_s_or_the_peer_left():
+    path = _path((0.0, 0.0), (4.0, 0.0))
+    here = {"x": 0.0, "y": 0.0, "yaw": 0.0}
+    low = _scout(robot_id="robot_2")
+    seen = _standing_peer(low, "robot_3", (-0.85, 0.0))
+    assert low.observe(seen, here, {"robot_3": (-0.85, 0.0, seen)}, path=path)
+    # 15.1 s with no active route: the next departure waits a full period.
+    t = seen
+    while t < seen + 15.1:
+        t += 0.6
+        low.observe(t, here, {"robot_3": (-0.85, 0.0, t)}, active=False)
+    assert low.observe(t, here, {"robot_3": (-0.85, 0.0, t)}, path=path)
+    assert low.observe(t + 3.9, here, {"robot_3": (-0.85, 0.0, t + 3.6)}, path=path)
+    assert (
+        low.observe(t + 4.2, here, {"robot_3": (-0.85, 0.0, t + 4.2)}, path=path)
+        is None
+    )
+
+
+def test_a_peers_stillness_while_it_waits_for_a_higher_id_does_not_count():
+    """robot_0 waits for robot_1, which stands still only because robot_2
+    is beside it. robot_0's wait runs from when robot_2 left robot_1's close
+    zone, not from when robot_0 first wanted to go."""
+    path = _path((0.0, 0.0), (0.0, 4.0))
+    here = {"x": 0.0, "y": 0.0, "yaw": math.pi / 2}
+    low = _scout(robot_id="robot_0", halves=SCOUT_HALVES)
+    t = 0.0
+    while t <= 3.0 + 1e-9:
+        peers = {"robot_1": (0.8, 0.0, t), "robot_2": (1.6, 0.0, t)}
+        low.observe(t, here, peers, active=False)
+        t += 0.6
+    assert low.observe(
+        t, here, {"robot_1": (0.8, 0.0, t), "robot_2": (1.6, 0.0, t)}, path=path
+    )
+    wanted = t
+    # robot_2 drives off; `last_in` is when it was last seen in robot_1's
+    # close zone.
+    last_in = wanted
+    while t < wanted + 6.0:
+        t += 0.6
+        x2 = 1.6 + 0.6 * (t - wanted)
+        if x2 - 0.8 < 0.712 + low.close_band_m:
+            last_in = t
+        peers = {"robot_1": (0.8, 0.0, t), "robot_2": (x2, 0.0, t)}
+        verdict = low.observe(t, here, peers, path=path)
+        if t < last_in + 4.0 - 1e-9:
+            assert verdict is not None and verdict.peer_id == "robot_1", t
+    assert last_in > wanted, "robot_1 was gated after robot_0 wanted to go"
+    assert t >= last_in + 4.0 and verdict is None
+
+
+def test_a_moving_robot_is_not_held_by_departure_priority():
+    """A lower-id Scout driving past a parked Spot is not departing from rest."""
+    path = _path((-4.0, 0.0), (4.0, 0.0))
+    verdict, _t, here = _run(
+        _scout(robot_id="robot_2", pin_clearance_m=0.931),
+        (-4.0, 0.0),
+        (0.6, 0.0),
+        {"robot_3": _parked(0.0, 0.93)},
+        path=path,
+        seconds=13.0,
+    )
+    assert verdict is None and here["x"] > 3.5
+
+
+# ----------------------------------------------- simultaneous departures
+
+
+SPACINGS = [round(0.65 + 0.05 * i, 2) for i in range(20)]  # 0.65 ... 1.60
+PHASE_PAIRS = [(0.0, 0.0), (0.5, 0.5), (0.0, 0.3), (0.3, 0.0)]
+DEPARTURE_MINIMA = {}
+
+
+@pytest.mark.parametrize("phases", PHASE_PAIRS)
+@pytest.mark.parametrize("spacing", SPACINGS)
+def test_two_scouts_departing_on_converging_curves_never_touch(
+    sim_module, clock, spacing, phases
+):
+    """Review r2's counterexample, as two exploring simulated bridges: parked
+    10 s, both given routes at the same instant, north 0.62 m, then 45°
+    inward across each other's path. Poses every 0.6 s, braking 0.5 m/s^2."""
+    outcome, closest = _fleet_departure(
+        sim_module,
+        clock,
+        _converging_curves(spacing),
+        parked_s=10.0,
+        phases=list(phases),
+    )
+    DEPARTURE_MINIMA[(spacing, phases)] = closest
+    assert closest >= 2 * SCOUT_HALF_M
+    for robot, (arrived, yields, waits, routes, _departed) in outcome.items():
+        assert arrived, (robot, outcome)
+        assert yields <= 2 and routes == yields + waits + 1
+    zone = 0.712 + 0.78
+    if spacing < zone:
+        # The higher id leaves at once; the lower one waits its turn once,
+        # leaves after it, and completes. No collision-predicted yields.
+        assert outcome["robot_1"][4] < outcome["robot_0"][4]
+        assert outcome["robot_1"][1:3] == (0, 0)
+        assert outcome["robot_0"][1:3] == (0, 1)
+
+
+def test_three_close_robots_started_at_once_leave_in_descending_id_order(
+    sim_module, clock
+):
+    """robot_0, robot_1 and robot_2 0.8 m apart, all routes converging on one
+    point 1.4 m ahead, all started together. robot_1's stillness while it
+    waits for robot_2 does not settle robot_0's wait for robot_1."""
+    diagonal = 1.0 / math.sqrt(2.0)
+    robots = {
+        "robot_0": (
+            (-0.8, 0.0),
+            [(-0.8, 0.62), (-0.8 + 6 * diagonal, 0.62 + 6 * diagonal)],
+        ),
+        "robot_1": ((0.0, 0.0), [(0.0, 6.0)]),
+        "robot_2": (
+            (0.8, 0.0),
+            [(0.8, 0.62), (0.8 - 6 * diagonal, 0.62 + 6 * diagonal)],
+        ),
+    }
+    outcome, closest = _fleet_departure(
+        sim_module, clock, robots, parked_s=10.0, seconds=60.0
+    )
+    DEPARTURE_MINIMA[("three", None)] = closest
+    assert closest >= 2 * SCOUT_HALF_M
+    departed = {robot: result[4] for robot, result in outcome.items()}
+    assert departed["robot_2"] < departed["robot_1"] < departed["robot_0"]
+    for robot, (arrived, yields, waits, routes, _departed) in outcome.items():
+        assert arrived, (robot, outcome)
+        assert yields == 0 and routes == waits + 1
+    assert outcome["robot_2"][2] == 0 and outcome["robot_1"][2] >= 1
+
+
+def test_four_close_robots_started_at_once_all_complete_in_descending_order(
+    sim_module, clock
+):
+    """ids 0-3 in a row 0.8 m apart, the outer two crossing the inner two's
+    routes. robot_0 waits for three turns: waits are not failures, so no
+    movement budget runs out."""
+    diagonal = 1.0 / math.sqrt(2.0)
+    robots = {
+        "robot_0": (
+            (-1.2, 0.0),
+            [(-1.2, 0.62), (-1.2 + 6 * diagonal, 0.62 + 6 * diagonal)],
+        ),
+        "robot_1": ((-0.4, 0.0), [(-0.4, 6.0)]),
+        "robot_2": ((0.4, 0.0), [(0.4, 6.0)]),
+        "robot_3": (
+            (1.2, 0.0),
+            [(1.2, 0.62), (1.2 - 6 * diagonal, 0.62 + 6 * diagonal)],
+        ),
+    }
+    outcome, closest = _fleet_departure(
+        sim_module, clock, robots, parked_s=10.0, seconds=90.0
+    )
+    DEPARTURE_MINIMA[("four", None)] = closest
+    assert closest >= 2 * SCOUT_HALF_M
+    departed = [outcome[f"robot_{i}"][4] for i in range(3, -1, -1)]
+    assert departed == sorted(departed) and len(set(departed)) == 4, outcome
+    for robot, (arrived, yields, waits, routes, _departed) in outcome.items():
+        assert arrived, (robot, outcome)
+        assert yields == 0 and routes == waits + 1
+    assert outcome["robot_0"][2] >= 2
+
+
+def test_a_route_turning_back_toward_a_stationary_peer_is_stopped(sim_module, clock):
+    """Review r2's third check: the higher id leaves a stationary peer 0.85 m
+    away along a route that first opens the gap, then turns back across the
+    peer. The prediction stops it before the turn, and braking keeps it off."""
+    feed = _PeerFeed(clock)
+    peer = _Parked("robot_0", -0.85, 0.0)
+    bridge, _generation, handle = _bridge_for(
+        sim_module,
+        "robot_1",
+        SCOUT_HALF_M,
+        {"x": 0.0, "y": 0.0, "yaw": 0.0},
+        None,
+        feed,
+        submit=False,
+    )
+    bridge._peer_separation = PeerSeparationMonitor(
+        SCOUT_HALF_M, SCOUT_HALVES, pin_clearance_m=0.931, robot_id="robot_1"
+    )
+    feed.add(peer, clock[0])
+    feed.add(bridge, clock[0] + 0.2)
+    driver = _PathDriver(bridge)
+    for _ in range(40):
+        _tick(clock, feed, (bridge,), (driver,))
+    from test_route_progress import _submit
+
+    route = PlannerPath(
+        "robot_1/odom",
+        1,
+        tuple(
+            PlannerPose(x, y, 0.0, 0.0, 0.0, 0.0, 1.0)
+            for x, y in [(0.0, 0.0), (0.4, 0.0), (0.4, 0.3), (-2.0, 0.3)]
+        ),
+    )
+    generation, handle = _submit(bridge, route)
+    closest = math.inf
+    moved = 0.0
+    for _ in range(200):
+        _tick(clock, feed, (bridge,), (driver,))
+        here = (bridge.pose["x"], bridge.pose["y"])
+        closest = min(closest, math.dist(here, (peer.pose["x"], peer.pose["y"])))
+        moved = max(moved, here[0])
+    assert moved > 0.2, "the opening leg is driven"
+    assert bridge.nav_status == "failed"
+    assert yielded_peer(bridge._nav_failure_reason) == "robot_0"
+    handle.cancel_goal_async.assert_called_once()
+    assert closest >= 2 * SCOUT_HALF_M
+
+
+def test_waiting_for_a_peer_that_keeps_moving_nearby_is_capped(sim_module, clock):
+    """A lower-id Scout at rest while a Spot keeps driving to and fro beside
+    it: it waits its turn, uncounted, for 30 s of holds, then each further
+    wait is a counted failure and exploration ends blocked."""
+    feed = _PeerFeed(clock)
+    bridge, explorer = _exploring_bridge(
+        sim_module,
+        feed,
+        "robot_2",
+        SCOUT_HALF_M,
+        0.931,
+        {"x": 0.0, "y": 0.0, "yaw": 0.0},
+    )
+    spot = _Parked("robot_3", -1.0, 1.0)
+    feed.add(spot, clock[0])
+    feed.add(bridge, clock[0] + 0.2)
+    driver = _Driver(bridge, 0.0)
+    shuttle = [0.3]
+
+    def move_spot():
+        spot.pose["x"] += shuttle[0] * 0.05
+        if abs(spot.pose["x"]) >= 1.0:
+            shuttle[0] = -shuttle[0]
+
+    for _ in range(40):
+        move_spot()
+        _tick(clock, feed, (bridge,), (driver,))
+    mgg = _FakeMgg(bridge, explorer, (4.0, 0.0))
+    explorer.start()
+    started = clock[0]
+    waits = 0
+    for _ in range(int(80.0 / 0.05)):
+        mgg.serve()
+        move_spot()
+        was = bridge.nav_status
+        _tick(clock, feed, (bridge,), (driver,))
+        if was == "active" and bridge.nav_status == "failed":
+            assert is_priority_wait(bridge._nav_failure_reason)
+            waits += 1
+        explorer.tick()
+        if not explorer.active:
+            break
+    assert not explorer.active and explorer.status == "blocked"
+    assert "waiting for peer robot_3 to depart" in explorer.reason
+    assert clock[0] - started > 30.0
+    # Eight uncounted 4 s holds reach the 30 s cap, then three counted.
+    assert waits == 8 + 3
+    assert bridge.pose["x"] == 0.0, "never moved"
