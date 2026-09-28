@@ -2011,12 +2011,13 @@ def test_backend_failure_status_is_epoch_fenced(bridge_module):
         mission_id="mission",
         map_epoch=2,
         robot_id=1,
-        counters={"pre_solve_failures": 3},
+        counters={"pre_solve_failures": 3, "missing_keyframe0_skips": 1},
     )
     bridge_module.Bridge.backend_status(bridge, NS(data=json.dumps(payload)))
-    assert bridge_module.backend_counter_status(core, bridge.backend_status_counts) == {
-        "pre_solve_failures": 3
-    }
+    assert (
+        bridge_module.backend_counter_status(core, bridge.backend_status_counts)
+        == payload["counters"]
+    )
     for invalid in (
         {"map_epoch": 1},
         {"robot_id": 0},

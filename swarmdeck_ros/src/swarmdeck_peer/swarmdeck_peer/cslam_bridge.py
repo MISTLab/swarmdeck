@@ -427,7 +427,9 @@ def backend_counter_status(core, snapshot):
         return None
     counters = snapshot.get("counters")
     if not isinstance(counters, dict) or any(
-        key not in {"pre_solve_failures"} or type(value) is not int or value < 0
+        key not in {"pre_solve_failures", "missing_keyframe0_skips"}
+        or type(value) is not int
+        or value < 0
         for key, value in counters.items()
     ):
         return None

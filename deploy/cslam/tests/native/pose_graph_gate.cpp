@@ -69,6 +69,11 @@ int main(int argc, char** argv) {
   manager.optimize(graph,initial);
   assert(!manager.optimization_succeeded_);
   assert(manager.pre_solve_failures_.load()==1);
+  manager.odometry_pose_estimates_->insert(key(0,1),pose(1));
+  manager.optimizer_state_=OptimizerState::START_OPTIMIZATION;
+  manager.start_optimization();
+  assert(manager.optimizer_state_==OptimizerState::IDLE);
+  assert(manager.missing_keyframe0_skips_.load()==1);
   std::string status;
   auto subscriber=node->create_subscription<std_msgs::msg::String>(
       "cslam/backend_status", rclcpp::QoS(1).transient_local(),
@@ -79,6 +84,7 @@ int main(int argc, char** argv) {
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
   assert(status.find("\"pre_solve_failures\":1")!=std::string::npos);
+  assert(status.find("\"missing_keyframe0_skips\":1")!=std::string::npos);
   assert(status.find("\"mission_id\":\"native-test\"")!=std::string::npos);
   rclcpp::shutdown();
   std::cout << "Optimizer gate and measurement-stamp wire roundtrip passed\n";
