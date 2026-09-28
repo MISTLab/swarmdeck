@@ -1,4 +1,5 @@
 #include <cslam/back_end/decentralized_pgo.h>
+#include "configured_noise.h"
 #include <algorithm>
 #include <cassert>
 #include <iostream>
@@ -6,7 +7,7 @@
 using namespace cslam;
 
 std::shared_ptr<rclcpp::Node> make_node(const std::string &name = "graph_inliers_test") {
-  auto node = std::make_shared<rclcpp::Node>(name, "/r0");
+  auto node = std::make_shared<rclcpp::Node>(name, "/r0", test_model_options(true));
   node->declare_parameter<int>("max_nb_robots", 2);
   node->declare_parameter<int>("robot_id", 0);
   node->declare_parameter<int64_t>("swarmdeck.map_epoch", 0);
@@ -43,6 +44,12 @@ int main(int argc, char** argv) {
   graph->emplace_shared<gtsam::BetweenFactor<gtsam::Pose3>>(key(3,0),key(3,144),pose(35,14.5*M_PI/180),noise);
   graph->emplace_shared<StampedBetweenFactor>(key(0,0),key(3,0),pose(12.8),noise,1);
   graph->emplace_shared<StampedBetweenFactor>(key(0,152),key(3,144),pose(.2,31.8*M_PI/180),noise,252600000000ULL);
+  configured_noise(manager, *graph);
+  for (size_t i=0;i<2;++i) {
+    const auto* b=dynamic_cast<const gtsam::BetweenFactor<gtsam::Pose3>*>((*graph)[i].get());
+    (*graph)[i]=boost::make_shared<gtsam::BetweenFactor<gtsam::Pose3>>(
+        b->key1(),b->key2(),b->measured(),manager.backend_noise_.odometry(b->measured().translation().norm()));
+  }
   auto wire=gtsam_factors_to_msg(graph);
   assert(wire.back().stamp_ns == 252600000000ULL);
   graph=edges_msg_to_gtsam(wire);

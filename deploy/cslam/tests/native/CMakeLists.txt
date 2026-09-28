@@ -9,7 +9,7 @@ find_package(GTSAM REQUIRED)
 if(NOT CSLAM_SOURCE)
   set(CSLAM_SOURCE /cslam_ws/src/cslam)
 endif()
-foreach(test pose_graph_rounds pose_graph_inliers pose_graph_election pose_graph_gate pose_graph_noise)
+foreach(test pose_graph_rounds pose_graph_inliers pose_graph_election pose_graph_gate pose_graph_noise pose_graph_simulation)
 add_executable(${test}
   ${test}.cpp
   ${CSLAM_SOURCE}/src/back_end/decentralized_pgo.cpp
@@ -29,3 +29,16 @@ foreach(test closure_diagnostics inter_robot_gate benchmark_inter_robot_gate bac
   target_include_directories(${test} PRIVATE ${CSLAM_SOURCE}/include)
   target_link_libraries(${test} gtsam)
 endforeach()
+
+# Simulation must exercise configured factor noise, not only enable the gate.
+enable_testing()
+foreach(test pose_graph_inliers pose_graph_rounds pose_graph_election pose_graph_gate pose_graph_noise pose_graph_simulation closure_diagnostics inter_robot_gate backend_noise)
+  add_test(NAME ${test} COMMAND ${test})
+endforeach()
+foreach(test pose_graph_inliers pose_graph_rounds)
+  add_test(NAME ${test}_simulation COMMAND ${CMAKE_COMMAND} -E env
+    CSLAM_TEST_SIMULATION=1 $<TARGET_FILE:${test}>)
+endforeach()
+add_test(NAME pose_graph_rounds_residual COMMAND pose_graph_rounds residual)
+add_test(NAME pose_graph_rounds_residual_simulation COMMAND ${CMAKE_COMMAND} -E env
+  CSLAM_TEST_SIMULATION=1 $<TARGET_FILE:pose_graph_rounds> residual)
