@@ -1001,3 +1001,34 @@ def test_the_typed_departure_constant_is_used_once_installed(monkeypatch):
     bridge, planner, _client = rig(monkeypatch, departure_for)
     assert planner.navigate({"x": 4, "y": 1})
     assert bridge.follow_path.call_args.args[0].poses[-1].x == -1.8
+
+
+def test_a_leg_success_captured_before_the_handoff_is_not_completion(monkeypatch):
+    """Review r0 P1: telemetry captures the leg's success, then the route
+    home is submitted at the same generation (as the adapters do) before the
+    capture is decorated. That capture must not publish completion."""
+    answers = []
+
+    def respond(request):
+        answers.append(request)
+        if len(answers) == 1:
+            return departure_for(request)
+        return response_for(request, [pose(-1.8, 0), pose(-3.0, 2.0)])
+
+    bridge, planner, _client = rig(monkeypatch, respond)
+    planner.authority_reader = NS(current=authority_with_home)
+    assert planner.return_home()
+    generation = bridge._goal_generation
+    bridge.nav_status = "succeeded"
+    captured = {"nav_status": "succeeded"}  # bridge.state() at the leg's end
+    planner.tick()
+    join_recovery(planner)
+    assert bridge.follow_path.call_count == 2
+    assert bridge._goal_generation == generation, "the route keeps the generation"
+    assert planner.decorate_state(captured)["nav_status"] == "active"
+
+    # The route's own success is completion, once the planner has seen it.
+    bridge.nav_status = "succeeded"
+    assert planner.decorate_state(captured)["nav_status"] == "active"
+    planner.tick()
+    assert planner.decorate_state(captured)["nav_status"] == "succeeded"

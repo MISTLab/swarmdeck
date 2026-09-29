@@ -153,10 +153,13 @@ class MggObjectivePlanning:
         self._controller_uncounted = False
         self._priority_waited_s = 0.0
         self._controller_departed = False
-        # Departure legs taken for this objective, and the goal generation of
-        # the one executing, if any.
+        # Departure legs taken for this objective. Routes are told apart by
+        # their plan, not their generation: the adapters keep the generation
+        # across the leg and the route after it. _departure_route is the
+        # executing leg, _completed_route a route whose own success was seen.
         self._departure_legs = 0
-        self._departure_generation = None
+        self._departure_route = None
+        self._completed_route = None
         self._recovery_thread = None
         self._recovery_generation = None
         # Advanced by every terminal failure: a recovery started before it
@@ -535,7 +538,8 @@ class MggObjectivePlanning:
             self._controller_attempts = 0
             self._priority_waited_s = 0.0
             self._departure_legs = 0
-            self._departure_generation = None
+            self._departure_route = None
+            self._completed_route = None
         self.bridge.set_goal_pending_if_current(generation)
         return ObjectivePlanClaim(
             objective,
@@ -625,9 +629,7 @@ class MggObjectivePlanning:
                 self._planning_generation = None
                 self._objective_goal = deepcopy(goal)
                 self._active_route = (accepted, plan)
-                self._departure_generation = (
-                    accepted if outcome == "departure" else None
-                )
+                self._departure_route = plan if outcome == "departure" else None
             return True
         return False
 
@@ -789,9 +791,7 @@ class MggObjectivePlanning:
                 with self._lock:
                     self._objective_goal = deepcopy(goal)
                     self._active_route = (accepted, plan)
-                    self._departure_generation = (
-                        accepted if outcome == "departure" else None
-                    )
+                    self._departure_route = plan if outcome == "departure" else None
                 return
         finally:
             with self._lock:
@@ -799,16 +799,19 @@ class MggObjectivePlanning:
                 self._recovery_generation = None
 
     def _check_controller_result(self, now=None):
+        # The route is read before the status: a success read afterwards is
+        # that route's, or an earlier one's, never a later route's.
         with self._lock:
             active = self._active_route
+            departed = active is not None and active[1] is self._departure_route
         if active is None or active[0] != self.bridge._goal_generation:
             return
         if self.bridge.nav_status == "succeeded":
             with self._lock:
-                self._active_route = active
                 self._nav_failure_reason = None
                 self._nav_failure_generation = None
-                departed = self._departure_generation == active[0]
+                if not departed:
+                    self._completed_route = active[1]
             if departed:
                 # At the refuge: the objective itself is still to come.
                 self._start_controller_recovery(active[0], departed=True)
@@ -876,12 +879,16 @@ class MggObjectivePlanning:
             )
             planning = self._planning_generation == generation
             recovering = self._recovery_generation == generation
-            departing = self._departure_generation == generation
+            # After a departure leg, a success in this state may be the leg's,
+            # captured before the route that followed it: only the route's
+            # own success, as the planner saw it, completes the objective.
+            completion_seen = not self._departure_legs or (
+                active is not None and active[1] is self._completed_route
+            )
         active_owned = active is not None and active[0] == generation
         owned = objective is not None and (planning or recovering or active_owned)
-        # A departure leg reaching its refuge has not completed the objective.
         final = {"failed", "cancelled", "estop"} | (
-            set() if departing else {"succeeded"}
+            {"succeeded"} if completion_seen else set()
         )
         if owned and decorated.get("nav_status") not in final:
             decorated["nav_status"] = "active"
@@ -938,7 +945,7 @@ class MggObjectivePlanning:
                 ]
                 self._nav_failure_generation = generation
                 self._active_route = None
-                self._departure_generation = None
+                self._departure_route = None
                 self._planning_generation = None
                 self._initial_claim_generation = None
             logger = self.bridge.node.get_logger()
