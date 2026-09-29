@@ -1176,3 +1176,75 @@ def test_recovery_exhaustion_does_not_deadlock_a_replacement_dispatch(monkeypatc
         claim.generation
     )
     assert planner.decorate_state({"nav_status": "active"})["nav_status"] == "active"
+
+
+class PausingLock:
+    """The planner lock, pausing once in the thread that just failed its
+    goal: after _fail_if_current's status check, before its cleanup."""
+
+    def __init__(self, timeout_s):
+        self.lock = threading.RLock()
+        self.timeout_s = timeout_s
+        self.armed = None  # the thread whose next acquisition pauses
+        self.checked, self.replaced = threading.Event(), threading.Event()
+
+    def __enter__(self):
+        if self.armed is threading.current_thread():
+            self.armed = None
+            self.checked.set()
+            # Returns at once when the replacement could claim meanwhile;
+            # waits out the timeout when the goal lock keeps it out.
+            self.replaced.wait(timeout=self.timeout_s)
+        self.lock.acquire()
+        return self
+
+    def __exit__(self, *_exc):
+        self.lock.release()
+
+
+def test_a_failure_being_reported_cannot_erase_a_replacement_claim(monkeypatch):
+    """Review r2 P1: objective A's failure passed its generation check; an
+    operator's replacement B is dispatched before A clears the planner's
+    state. A must not clear or overwrite B's claim."""
+    bridge, planner, _client = rig(monkeypatch, response_for)
+    assert planner.navigate({"x": 1.0, "y": 1.0})
+    old_generation = bridge._goal_generation
+    lock = PausingLock(timeout_s=0.5)
+    planner._lock = lock
+    set_status = bridge.set_nav_status_if_current.side_effect
+
+    def checked_status(generation, status):
+        failed = set_status(generation, status)
+        if failed and generation == old_generation:
+            lock.armed = threading.current_thread()
+        return failed
+
+    bridge.set_nav_status_if_current.side_effect = checked_status
+    bridge._nav_failure_reason = "controller rejected malformed trajectory"
+    bridge.nav_status = "failed"
+    failing = threading.Thread(target=planner.tick, daemon=True)
+    failing.start()
+    assert lock.checked.wait(timeout=5.0), "A passed its status check"
+    claims = []
+
+    def dispatch():  # adapters/session.py plan_objective
+        with bridge._goal_lock:
+            claims.append(planner.claim_objective("navigate", {"x": 2.0, "y": 1.0}))
+        lock.replaced.set()
+
+    operator = threading.Thread(target=dispatch, daemon=True)
+    operator.start()
+    operator.join(timeout=5.0)
+    failing.join(timeout=5.0)
+    assert not operator.is_alive() and not failing.is_alive()
+
+    claim = claims[0]
+    assert claim.generation == old_generation + 1
+    assert planner.execute_claimed(claim), "B's claim survived A's cleanup"
+    assert bridge.follow_path.call_args.kwargs["expected_generation"] == (
+        claim.generation
+    )
+    assert planner._active_route[0] == claim.generation
+    assert bridge.nav_status == "active"
+    state = planner.decorate_state({"nav_status": "active"})
+    assert state["nav_status"] == "active" and "nav_failure_reason" not in state

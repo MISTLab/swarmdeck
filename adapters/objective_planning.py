@@ -964,20 +964,24 @@ class MggObjectivePlanning:
             # A tilt retreat served this goal's recovery; it stops, with a
             # zero Twist, before the failure is reported.
             stop_retreat({generation}, "navigation failed")
+        # The goal lock spans the generation check and the cleanup: a
+        # replacement claimed in between would otherwise have its claim
+        # cleared. Goal lock, then planner lock, as objective dispatch takes
+        # them; no caller may hold the planner lock here.
         with self.bridge._goal_lock:
             failed = self.bridge.set_nav_status_if_current(generation, "failed")
             if failed:
                 self._recovery_epoch += 1
+                with self._lock:
+                    self._nav_failure_reason = str(message).strip()[
+                        :MAX_NAV_FAILURE_REASON_LENGTH
+                    ]
+                    self._nav_failure_generation = generation
+                    self._active_route = None
+                    self._departure_route = None
+                    self._planning_generation = None
+                    self._initial_claim_generation = None
         if failed:
-            with self._lock:
-                self._nav_failure_reason = str(message).strip()[
-                    :MAX_NAV_FAILURE_REASON_LENGTH
-                ]
-                self._nav_failure_generation = generation
-                self._active_route = None
-                self._departure_route = None
-                self._planning_generation = None
-                self._initial_claim_generation = None
             logger = self.bridge.node.get_logger()
             logger.warning(f"[{self.bridge.id}] {message}")
 
