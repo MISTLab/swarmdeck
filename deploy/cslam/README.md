@@ -212,6 +212,18 @@ leave most wrong slides admitted by the path term. Across six trials this keeps
 525/525 closures with ground-truth translation error <0.3 m, refuses 34/34 with
 error >1 m, and keeps 7/8 in between. The largest good odometry residual is
 0.237 m; the smallest bad is 1.109 m. Hardware retains its uncapped envelope.
+
+With these settings the simulation intra floor and slope are inert under the
+1 m cap: `5 × 0.2 m` already equals the cap, so the effective bound is constant.
+Raising the cap re-enables the `0.01 m/m` path allowance above 100 m and can
+re-admit slides; it is not an isolated increase in long-loop recall. At the
+observed roughly 0.002–0.0022 m/m drift, true revisits may reach the cap after
+about **450–500 m** of odometry path between their keyframes. This is an estimate,
+not a fixed path cutoff. Earlier optimized closures do not reset the raw-odometry
+residual used by this gate. In longer trials, watch intra translation rejections
+with `path_m > 300 m`, verify the registrations against ground truth, and track
+good-revisit recall before changing the cap or path allowance.
+
 Rejections log IDs,
 failed gates, translation/vertical residuals, rotation residual, both bounds,
 path length and path/covariance sigma terms at INFO (at most once per 5 s).
