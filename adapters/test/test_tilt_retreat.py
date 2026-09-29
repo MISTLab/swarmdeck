@@ -992,8 +992,13 @@ def test_sim_third_trip_at_the_same_spot_keeps_the_existing_behaviour(
     assert any("skipping wedge escape: tilt failure" in l for l in _logged(bridge))
 
 
-def test_a_drone_never_retreats_this_way(sim_module, monkeypatch):
-    """An aerial platform gets no breadcrumbs and no tilt retreat."""
+@pytest.mark.parametrize("code", [104, 105, 106])
+def test_a_drone_never_retreats_this_way(sim_module, monkeypatch, code):
+    """A spec with flight gets no ground retreat, even for tilted 104/105/106.
+
+    Exercise the inherited ground failure handler defensively; DroneBridge's
+    actual EGO routes finish through _finish_route, not this Nav2 handler.
+    """
     from unittest.mock import MagicMock
 
     real_spec = sim_module.robot_spec
@@ -1018,6 +1023,17 @@ def test_a_drone_never_retreats_this_way(sim_module, monkeypatch):
     )
     assert drone._tilt_retreat is None
     assert drone.tilt_retreat_status(drone._goal_generation) is None
+    _tf(drone, 2.5, pitch_deg=-11.0)
+    drone.exploration = MagicMock(active=True)
+    drone._finish_goal("failed", drone._goal_generation, reason=f"error_code={code}")
+    assert drone.nav_status == "failed"
+    assert (
+        drone._nav_failure_reason == f"error_code={code}; tilted recovery; replanning"
+    )
+    assert drone._tilt_retreat is None
+    assert drone.tilt_retreat_status(drone._goal_generation) is None
+    assert drone._escape_from is None
+    assert not any(command.linear.x < 0.0 for command in _twists(drone))
     monkeypatch.setattr(sim_module, "robot_spec", real_spec)
     (ground,) = sim_module.build_bridges(
         MagicMock(), "http://backend", "robot_", ["scout_mini"], {}, {}

@@ -976,11 +976,12 @@ def test_sim_reverse_departures_match_the_controller(
     monkeypatch.syspath_prepend(str(repo / "swarmdeck_ros/src"))
     config = tmp_path / "fleet.yaml"
     config.write_text("""fleet:
-  robot_count: 3
+  robot_count: 4
   robot_type: bunker
   robot_types:
     robot_1: scout_mini
     robot_2: spot
+    robot_3: drone
   lidar:
     profile: vlp16
 """)
@@ -990,7 +991,7 @@ def test_sim_reverse_departures_match_the_controller(
     )
     fleet_module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(fleet_module)
-    # Only the approved platforms are simulated; none may not reverse.
+    # Only these ground platforms reverse; the fleet may also contain a drone.
     assert fleet_module.DEPARTURE_REVERSE_ALLOWED == {
         "scout_mini": True,
         "bunker": True,
@@ -1002,10 +1003,14 @@ def test_sim_reverse_departures_match_the_controller(
         for node in nodes
         if getattr(node, "package", "") == "mgg_ros"
     ]
-    assert len(planners) == 3
-    for params in planners:
+    assert len(planners) == 4
+    for params in planners[:3]:
         assert params["PlanningParams.departure_reverse_allowed"] is True
         assert params["PlanningParams.reverse_exit_max_length"] == 6.0
+    drone = planners[3]
+    assert drone["RobotParams.type"] == "kAerialRobot"
+    assert "PlanningParams.departure_reverse_allowed" not in drone
+    assert "PlanningParams.reverse_exit_max_length" not in drone
 
     nav2 = yaml.safe_load(
         (repo / "swarmdeck_ros/src/swarmdeck_nav/config/nav2_params.yaml")

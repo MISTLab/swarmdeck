@@ -1461,3 +1461,87 @@ def test_a_run_can_be_stopped_by_signal_even_from_the_background(monkeypatch):
     for handler in installed.values():
         with pytest.raises(KeyboardInterrupt):
             handler(signal.SIGTERM, None)
+
+
+def test_recorder_subscribes_to_a_drone_and_records_flight_at_ten_hz(
+    monkeypatch, tmp_path
+):
+    """Run the recorder callbacks for a mixed fleet, preserving flight pose."""
+    import csv
+    import sys
+    from types import ModuleType
+    from unittest.mock import Mock
+
+    callbacks = {}
+    node = Mock()
+
+    def subscribe(_kind, topic, callback, _qos):
+        callbacks[topic] = callback
+        return callback
+
+    node.create_subscription.side_effect = subscribe
+    ros = ModuleType("rclpy")
+    ros.init = Mock()
+    ros.create_node = Mock(return_value=node)
+    ros.try_shutdown = Mock()
+    qos = ModuleType("rclpy.qos")
+    qos.qos_profile_sensor_data = object()
+    nav = ModuleType("nav_msgs.msg")
+    nav.Odometry = object
+    graph = ModuleType("rosgraph_msgs.msg")
+    graph.Clock = object
+    for name, module in (
+        ("rclpy", ros),
+        ("rclpy.qos", qos),
+        ("nav_msgs.msg", nav),
+        ("rosgraph_msgs.msg", graph),
+    ):
+        monkeypatch.setitem(sys.modules, name, module)
+
+    def spin_once(_node, timeout_sec):
+        assert set(callbacks) == {
+            "/robot_0/ground_truth",
+            "/drone_1/ground_truth",
+            "/clock",
+        }
+        for i in range(20):
+            stamp = i * 50_000_000
+            callbacks["/robot_0/ground_truth"](_ground_truth(stamp))
+            drone = _ground_truth(stamp, roll=0.12, pitch=-0.23, yaw=0.34)
+            drone.pose.pose.position.z = 1.2 + i * 0.05
+            callbacks["/drone_1/ground_truth"](drone)
+        callbacks["/clock"](SimpleNamespace(clock=SimpleNamespace(sec=1, nanosec=0)))
+        (tmp_path / "stop").touch()
+
+    ros.spin_once = spin_once
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "sim_trial_recorder",
+            str(tmp_path),
+            "--robots",
+            "robot_0",
+            "drone_1",
+        ],
+    )
+    assert sim_trial_recorder.main() == 0
+    with (tmp_path / "trajectory.csv").open() as stream:
+        rows = list(csv.DictReader(stream))
+    ground = [r for r in rows if r["robot"] == "robot_0"]
+    drone = [r for r in rows if r["robot"] == "drone_1"]
+    assert len(ground) == len(drone) == 10
+    assert [float(r["sim_s"]) for r in drone] == pytest.approx(
+        [i / 10 for i in range(10)]
+    )
+    assert [float(r["z"]) for r in drone] == pytest.approx(
+        [1.2 + i / 10 for i in range(10)]
+    )
+    assert all(float(r["z"]) == 0.3 for r in ground)
+    assert all(
+        [float(r[k]) for k in ("roll", "pitch", "yaw")]
+        == pytest.approx([0.12, -0.23, 0.34])
+        for r in drone
+    )
+    clock = json.loads((tmp_path / "clock.json").read_text())
+    assert clock["robots"]["drone_1"][4] == 2.1
