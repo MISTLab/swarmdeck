@@ -1,7 +1,7 @@
 diff --git a/cslam/cslam/lidar_handler_node.py b/cslam/cslam/lidar_handler_node.py
 --- a/cslam/cslam/lidar_handler_node.py
 +++ b/cslam/cslam/lidar_handler_node.py
-@@ -14,2 +14,125 @@ from diagnostic_msgs.msg import KeyValue
+@@ -14,2 +14,129 @@ from diagnostic_msgs.msg import KeyValue
  
 +def _quaternion_rotation(q):
 +    norm = float(np.sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w))
@@ -54,7 +54,8 @@ diff --git a/cslam/cslam/lidar_handler_node.py b/cslam/cslam/lidar_handler_node.
 +                                 translation_sigma_per_m=0.10,
 +                                 rotation_floor_rad=0.05,
 +                                 rotation_sigma_per_m=0.005,
-+                                 max_rotation_error_rad=0.5, diagnostics=None):
++                                 max_rotation_error_rad=0.5, diagnostics=None,
++                                 max_translation_error_m=0.0):
 +    """Reject scan matches that contradict local odometry too strongly.
 +
 +    ``transform`` is the BetweenFactor measurement, namely pose 0 to pose 1.
@@ -107,6 +108,9 @@ diff --git a/cslam/cslam/lidar_handler_node.py b/cslam/cslam/lidar_handler_node.
 +            continue
 +
 +    translation_bound = float(max_sigma) * translation_sigma
++    # Zero preserves the uncapped hardware envelope; simulation opts in.
++    if max_translation_error_m > 0.0:
++        translation_bound = min(translation_bound, float(max_translation_error_m))
 +    rotation_bound = min(float(max_rotation_error_rad), float(max_sigma) * rotation_sigma)
 +    failed = []
 +    if not translation_error <= translation_bound:

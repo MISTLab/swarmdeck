@@ -113,7 +113,11 @@ def generate_launch_description():
     # qualified. ROS simulated time alone may mean a hardware bag replay.
     # See docs/operations/known-issues.md#folded-c-slam-maps-in-repetitive-tunnels.
     odometry_overrides = (
-        {"frontend.registration_odom_translation_sigma_per_m": 0.02}
+        {
+            "frontend.registration_odom_translation_floor_m": 0.2,
+            "frontend.registration_odom_translation_sigma_per_m": 0.002,
+            "frontend.registration_odom_max_translation_error_m": 1.0,
+        }
         if capture_provider == "simulation"
         else {}
     )

@@ -1,0 +1,30 @@
+--- a/cslam/cslam/lidar_handler_node.py
++++ b/cslam/cslam/lidar_handler_node.py
+@@ -312,7 +312,8 @@
+                             self.params["frontend.registration_odom_translation_sigma_per_m"],
+                             self.params["frontend.registration_odom_rotation_floor_rad"],
+                             self.params["frontend.registration_odom_rotation_sigma_per_m"],
+-                            self.params["frontend.registration_odom_max_rotation_error_rad"], diagnostics)):
++                            self.params["frontend.registration_odom_max_rotation_error_rad"], diagnostics,
++                            self.params["frontend.registration_odom_max_translation_error_m"])):
+             for gate in diagnostics.get("failed", ["missing_odometry"]):
+                 self.rejection_counters.record(gate)
+             self.node.get_logger().info(
+@@ -515,6 +516,7 @@
+                         ('frontend.registration_odom_rotation_floor_rad', 0.05),
+                         ('frontend.registration_odom_rotation_sigma_per_m', 0.005),
+                         ('frontend.registration_odom_max_rotation_error_rad', 0.5),
++                        ('frontend.registration_odom_max_translation_error_m', 0.0),
+                         ('frontend.keyframe_generation_ratio_distance', 0.5),
+                         ('frontend.keyframe_scene_change_fraction', 0.0),
+                         ('frontend.keyframe_scene_change_range_m', 0.5),
+@@ -551,7 +553,8 @@
+                  'registration_odom_translation_sigma_per_m',
+                  'registration_odom_rotation_floor_rad',
+                  'registration_odom_rotation_sigma_per_m',
+-                 'registration_odom_max_rotation_error_rad'):
++                 'registration_odom_max_rotation_error_rad',
++                 'registration_odom_max_translation_error_m'):
+         params['frontend.' + name] = node.get_parameter(
+             'frontend.' + name).value
+     params['frontend.keyframe_generation_ratio_distance'] = node.get_parameter(

@@ -17,7 +17,29 @@ double decision_number(const std::string& json, const std::string& field) {
 void near(double actual, double expected, double tolerance=1e-4) {
   assert(std::abs(actual-expected)<=tolerance);
 }
+void run13_residuals() {
+  auto noise = gtsam::noiseModel::Isotropic::Sigma(6, .01);
+  // Persisted extrema across all run-13 solves: four wrong admits, then
+  // a synthetic 1.15 m slide with little rotation on a short path, and
+  // the largest good translation/rotation residuals combined conservatively.
+  const double rows[][4] = {{1.1159,7.135,98.8591,0},
+      {1.2278,.300,61.0884,0}, {1.2227,.235,49.9192,0},
+      {2.4975,.294,47.6964,0}, {1.15,.3,50.,0}, {.13,1.19,47.6964,1}};
+  for (const auto& row : rows) {
+    gtsam::NonlinearFactorGraph graph;
+    auto pose=[](double x,double degrees=0.) {
+      return gtsam::Pose3(gtsam::Rot3::Rz(degrees*M_PI/180),gtsam::Point3(x,0,0));
+    };
+    graph.emplace_shared<Between>(key(0,0),key(0,1),pose(row[2]/2),noise);
+    graph.emplace_shared<Between>(key(1,0),key(1,1),pose(row[2]/2),noise);
+    graph.emplace_shared<StampedBetweenFactor>(key(0,0),key(1,0),pose(0),noise,1);
+    graph.emplace_shared<StampedBetweenFactor>(key(0,1),key(1,1),pose(row[0],row[1]),noise,2);
+    auto result=gate_inter_robot_closures(graph,GateParameters::simulation());
+    assert((result.decisions.find("\"decision\":\"admitted\"")!=std::string::npos)==bool(row[3]));
+  }
+}
 int main() {
+  run13_residuals();
   gtsam::NonlinearFactorGraph graph;
   auto noise = gtsam::noiseModel::Isotropic::Sigma(6, 0.01);
   auto pose = [](double x, double yaw=0.0) { return gtsam::Pose3(gtsam::Rot3::Rz(yaw), gtsam::Point3(x,0,0)); };
@@ -30,6 +52,9 @@ int main() {
   graph.emplace_shared<StampedBetweenFactor>(key(0,152), key(3,144), pose(0.2,31.8*M_PI/180), noise, 252600000000ULL);
   graph.addPrior(key(0,0), pose(0), noise);
   GateParameters params = GateParameters::simulation();
+  // Historical run-12 numeric regression keeps the original envelope.
+  params.translation_floor=1.; params.translation_per_m=.02;
+  params.rotation_floor=3*M_PI/180; params.rotation_per_m=.02*M_PI/180;
   auto result = gate_inter_robot_closures(graph, params);
   assert(result.graph.size() == graph.size()-1);
   assert(result.decisions.find("refused") != std::string::npos);

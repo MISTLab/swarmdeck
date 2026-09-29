@@ -205,7 +205,26 @@ raising the simulation's 0.02 m/m term: the actual translation gate multiplies
 sigma by 5, already allowing 15 m over 150 m. The old 105 rejection logs omitted
 candidate IDs and all residuals, so they cannot distinguish rotation aliases,
 short-baseline translation errors, missing odometry, or accumulated drift.
-The simulation allowance stays 0.02 pending evidence. Rejections now log IDs,
+Run-13 capture-odometry replay supersedes that allowance: simulation now uses
+`5 × max(0.2 m, 0.002 m/m × path, reported covariance sigma)`, capped at **1 m**.
+The cap is decisive on long revisits; lowering only the old 0.25 m floor would
+leave most wrong slides admitted by the path term. Across six trials this keeps
+525/525 closures with ground-truth translation error <0.3 m, refuses 34/34 with
+error >1 m, and keeps 7/8 in between. The largest good odometry residual is
+0.237 m; the smallest bad is 1.109 m. Hardware retains its uncapped envelope.
+
+With these settings the simulation intra floor and slope are inert under the
+1 m cap: `5 × 0.2 m` already equals the cap, so the effective bound is constant.
+Raising the cap re-enables the `0.01 m/m` path allowance above 100 m and can
+re-admit slides; it is not an isolated increase in long-loop recall. At the
+observed roughly 0.002–0.0022 m/m drift, true revisits may reach the cap after
+about **450–500 m** of odometry path between their keyframes. This is an estimate,
+not a fixed path cutoff. Earlier optimized closures do not reset the raw-odometry
+residual used by this gate. In longer trials, watch intra translation rejections
+with `path_m > 300 m`, verify the registrations against ground truth, and track
+good-revisit recall before changing the cap or path allowance.
+
+Rejections log IDs,
 failed gates, translation/vertical residuals, rotation residual, both bounds,
 path length and path/covariance sigma terms at INFO (at most once per 5 s).
 Vertical residual is in the first keyframe's body frame and is part of the 3-D
@@ -256,8 +275,9 @@ plus the earliest links needed to join disconnected components, form the trusted
 pre-solve graph. GNC protects odometry and priors in **both** solves. A deterministic
 odometry-first measurement spanning tree and canonical gravity-aligned anchor
 (smallest graph key, zero translation/yaw) seed the joint pre-solve. The original
-elected-optimizer prior is retained only for the final solve: neither peer
-solution generations nor arrival order define its reference. Each other inter
+elected-optimizer pose prior is retained only for the final solve. Attitude
+factors still come from collected optimized values, so their gravity inputs can
+change between rounds even when closures do not. Each other inter
 closure is checked against that reference and its shortest trusted-graph path.
 Refused closures of the same pair get PCM re-admission only with another distinct
 closure agreeing within 1 m/3 degrees in the first closure's relative frame, with at least
@@ -267,12 +287,19 @@ First links cannot be checked for consistency; this remains a deliberate limit.
 
 `backend.use_simulation_model` is set only for the simulation capture provider,
 not merely for ROS simulated time. The YAML has separate hardware and simulation
-gate envelopes. Simulation uses translation max(1 m, 0.02 m/m × path) × 3 and
-rotation max(3 degrees, 0.02 degrees/m × path) × 3 (a **9-degree** minimum bound).
+gate envelopes. Simulation uses translation max(0.3 m, 0.005 m/m × path) × 3 and
+rotation max(2 degrees, 0.02 degrees/m × path) × 3 (a **6-degree** minimum bound).
+Run-13 persisted-residual replay retains all 71 good admits and 63 refusals and
+catches all four wrong admits. The 0.3 m floor adds headroom against the observed
+1.1–1.2 m slide cluster rather than fitting the least-tight passing envelope;
+the closest observed translation rejection margin is 0.311 m.
 Simulation additionally caps errors at 5 m / 10 degrees. Hardware keeps the
 conservative intra-gate envelope, 0.5-radian rotation cap and a lenient 100 m
 translation cap.
-A failed pre-solve publishes no fallback result.
+A failed pre-solve publishes no fallback result. Pre-solve reuse is deliberately
+not implemented: native growing-graph feedback changed the support attitude
+factors in 9/9 transitions, defeating an exact cache. Removing wrong intra
+closures addresses the observed cost spikes without a second gravity model.
 
 Native tests also include `closure_diagnostics`, `inter_robot_gate`,
 `pose_graph_gate` (real optimizer and stamp serialization), and
