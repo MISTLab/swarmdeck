@@ -2165,7 +2165,7 @@ def _progress_logs(bridge):
     ]
 
 
-def test_one_metre_from_the_streak_start_resets_both_budgets(monkeypatch):
+def test_one_metre_of_recovery_progress_resets_only_the_peer_stops(monkeypatch):
     now = [50.0]
     bridge, explorer, pose = _progress_rig(monkeypatch, now)
     _replace_after(_fail_physically, bridge, explorer, now, 3)
@@ -2182,11 +2182,13 @@ def test_one_metre_from_the_streak_start_resets_both_budgets(monkeypatch):
 
     pose[0] = 1.0
     explorer.tick()
-    assert explorer.controller_replan_attempts == 0
+    # Physical attempts reset only on a controller success.
+    assert explorer.controller_replan_attempts == 1
     assert explorer.consecutive_peer_stops == 0
     assert explorer.active and explorer.status == "exploring"
     (line,) = _progress_logs(bridge)
-    assert "1.0 m" in line and "1 movement attempt(s), 2 peer stop(s)" in line
+    assert "1.0 m" in line and "resetting 2 peer stop(s)" in line
+    assert "movement attempts unchanged" in line
 
     # The streak restarts where the robot now stands.
     reason = _replace_after(_yield_to_robot_2, bridge, explorer, now, 6)
@@ -2276,21 +2278,24 @@ def _retreat_rig(monkeypatch, now):
 def test_a_tilt_retreat_end_is_a_progress_anchor(monkeypatch):
     now = [50.0]
     bridge, explorer, pose, retreat = _retreat_rig(monkeypatch, now)
+    _replace_after(_yield_to_robot_2, bridge, explorer, now, 3)
     _trip_and_retreat(bridge, explorer, now, pose, retreat, to=[-1.5, 0.0])
     explorer.pending.set_result(NS(success=True, message=""))
-    explorer.on_path(path(stamp=3))
+    explorer.on_path(path(stamp=4))
     assert explorer.controller_replan_attempts == 1
+    assert explorer.consecutive_peer_stops == 1
     # 1.5 m from the trip, but where the retreat left it: no progress.
     explorer.tick()
     # Back toward the trip: 1.0 m from the retreat end, 0.5 m from the trip.
     pose[:] = [-0.5, 0.0]
     explorer.tick()
-    assert explorer.controller_replan_attempts == 1
+    assert explorer.consecutive_peer_stops == 1
     assert not _progress_logs(bridge)
     # Aside: 1.2 m from the retreat end and 1.9 m from the trip.
     pose[:] = [-1.5, 1.2]
     explorer.tick()
-    assert explorer.controller_replan_attempts == 0
+    assert explorer.consecutive_peer_stops == 0
+    assert explorer.controller_replan_attempts == 1
     assert len(_progress_logs(bridge)) == 1
 
 
@@ -2312,6 +2317,28 @@ def test_trip_retreat_trip_loop_still_exhausts(monkeypatch):
     assert not explorer.active and explorer.status == "blocked"
     assert "recovery exhausted after 3 failed movement attempts" in explorer.reason
     assert not _progress_logs(bridge)
+
+
+def test_offset_return_after_a_near_limit_retreat_keeps_the_movement_attempts(
+    monkeypatch,
+):
+    # Review r0 #3: a 1.96 m retreat, then a return path through
+    # (-0.98, 0.25), 1.011 m from both the trip and the retreat end.
+    now = [50.0]
+    bridge, explorer, pose, retreat = _retreat_rig(monkeypatch, now)
+    for stamp in (3, 4):
+        _trip_and_retreat(bridge, explorer, now, pose, retreat, to=[-1.96, 0.0])
+        explorer.pending.set_result(NS(success=True, message=""))
+        explorer.on_path(path(stamp=stamp))
+        for xy in ([-1.5, 0.15], [-0.98, 0.25], [-0.5, 0.15], [-0.1, 0.0]):
+            pose[:] = xy
+            explorer.tick()
+        assert explorer.active and explorer.status == "exploring"
+        assert explorer.controller_replan_attempts == stamp - 2
+    _trip(bridge)
+    explorer.tick()
+    assert not explorer.active and explorer.status == "blocked"
+    assert "recovery exhausted after 3 failed movement attempts" in explorer.reason
 
 
 def test_peer_yield_with_lost_controller_monitoring_is_terminal(monkeypatch):

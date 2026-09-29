@@ -55,7 +55,8 @@ def is_physical_no_progress_failure(reason) -> bool:
 NO_PATH_REASON = re.compile(r"\bno path\b.*\bretrying\b", re.IGNORECASE)
 
 # XY displacement, during a recovery, that counts as progress: it resets the
-# movement attempts and the peer stops as a controller success does.
+# peer stops. Movement attempts reset only on a controller success, so this
+# can never re-admit a tilt retreat (recovery_remaining).
 RECOVERY_PROGRESS_M = 1.0
 
 
@@ -1053,14 +1054,13 @@ class MggExploration:
             self.recovery_anchor_pending = False
 
     def _observe_recovery_progress(self):
-        """Reset both recovery budgets once a replacement path has carried the
+        """Reset the peer stops once a replacement path has carried the
         robot RECOVERY_PROGRESS_M from every anchor of its recovery.
 
         Sampled only while a replacement path executes, never while holding,
         backing out or waiting for a path. The anchors are where the recovery
         began and where each tilt retreat ended: a retreat moves the robot up
-        to 2 m back along its own track, which must not reset the budget that
-        admits the next retreat.
+        to 2 m back along its own track, which is no progress.
         """
         if (
             not self.active
@@ -1072,7 +1072,7 @@ class MggExploration:
         if self.recovery_anchor_pending:
             self._anchor_recovery_progress()
             return
-        if not (self.controller_replan_attempts or self.consecutive_peer_stops):
+        if not self.consecutive_peer_stops:
             return
         here = self._robot_xy()
         if here is None or not self.recovery_progress_anchors:
@@ -1083,11 +1083,9 @@ class MggExploration:
         self.bridge.node.get_logger().info(
             f"[{self.bridge.id}] exploration: recovery progress, at least "
             f"{nearest:.1f} m from where the recovery began and from where each "
-            "retreat ended; resetting "
-            f"{self.controller_replan_attempts} movement attempt(s), "
-            f"{self.consecutive_peer_stops} peer stop(s)"
+            f"retreat ended; resetting {self.consecutive_peer_stops} peer "
+            "stop(s), movement attempts unchanged"
         )
-        self.controller_replan_attempts = 0
         self.consecutive_peer_stops = 0
         self.recovery_progress_anchors = [here]
 
