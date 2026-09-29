@@ -367,6 +367,7 @@ class MggExploration:
         self.controller_replan_uncounted = False
         self.peer_priority_waited_s = 0.0
         self.awaiting_replan_path = False
+        self.no_go_retry_windows = 0
         self.pending = None
         self.pending_kind = None
         self.pending_recovery = False
@@ -399,6 +400,13 @@ class MggExploration:
         )
         self.controller_replan_backoff_s = self._bounded_float(
             config.get("controller_replan_backoff_s", 0.25), 0.0, 10.0, 0.25
+        )
+        # How many further recovery windows a robot inside a no-go zone waits
+        # for MGG's own retry of a "no path" before exploration is blocked:
+        # 8 windows of controller_replan_deadline_s, about 2 minutes. Run 13
+        # (diag-run13 §2): without a bound, two robots waited 214 and 527 s.
+        self.no_go_retry_max_windows = self._bounded_int(
+            config.get("no_go_retry_max_windows", 8), 0, 100, 8
         )
         # How long a robot that stopped for a peer stands before it asks for
         # a fresh plan (adapters/peer_separation.py).
@@ -1025,14 +1033,26 @@ class MggExploration:
         if now >= self.controller_replan_deadline and self._retrying_inside_no_go():
             # Run 9 (robot_0, 11:21): standing inside a tilt-trip zone on a
             # slope, MGG found no path and PCI retried after 1, 4 and 8 s;
-            # this deadline stopped the session in between. MGG keeps
-            # retrying on its own and says "blocked" when it gives up, so the
-            # recovery waits for it in fresh windows; an operator command
-            # still ends it below.
+            # this deadline stopped the session in between. So the recovery
+            # waits for MGG's retry in fresh windows; an operator command
+            # still ends it below. MGG never says "blocked" there (run 13:
+            # 214 and 527 s), so at most no_go_retry_max_windows of them.
+            if self.no_go_retry_windows >= self.no_go_retry_max_windows:
+                self.warn(
+                    "controller recovery blocked: no replacement path inside a "
+                    f"no-go zone after {self.no_go_retry_windows} planner "
+                    f"retries ({self.no_go_retry_windows + 1} windows of "
+                    f"{self.controller_replan_deadline_s:.0f} s); exploration "
+                    "is blocked"
+                )
+                self._stop_without_motion(status="blocked")
+                return
+            self.no_go_retry_windows += 1
             self.controller_replan_deadline = now + self.controller_replan_deadline_s
             self.bridge.node.get_logger().info(
                 f"[{self.bridge.id}] exploration: no replacement path inside a "
-                "no-go zone; waiting for the planner's retry"
+                "no-go zone; waiting for the planner's retry "
+                f"({self.no_go_retry_windows} of {self.no_go_retry_max_windows})"
             )
         if now >= self.controller_replan_deadline:
             self.warn("controller recovery timed out waiting for a replacement path")
@@ -1111,6 +1131,7 @@ class MggExploration:
         self.controller_replan_uncounted = False
         self.peer_priority_waited_s = 0.0
         self.awaiting_replan_path = False
+        self.no_go_retry_windows = 0
 
     def _stop_without_motion(self, *, status):
         """Retire MGG after another command has taken bridge goal ownership."""
@@ -1242,6 +1263,7 @@ class MggExploration:
             self._stop_without_motion(status="stopped")
             return
         self.awaiting_replan_path = False
+        self.no_go_retry_windows = 0
         self.controller_replan_due = math.inf
         if not self.active:
             return

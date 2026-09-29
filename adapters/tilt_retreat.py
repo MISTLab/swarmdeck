@@ -26,7 +26,9 @@ way in. This deliberately allows motion above the tilt limit, and only this:
   steering pure-pursuit style along the crumbs backwards, curvature capped at
   ``MAX_CURVATURE``, for at most ``RETREAT_PATH_M`` of track.
 - It succeeds at ``SUCCESS_TILT_DEG`` or less after ``SUCCESS_MIN_RETRACED_M``
-  of track, or at the end of its track below the limit. Stopping at the
+  of track (and, begun with ``clear_of``, once far enough along to stand
+  beyond ``zone_reach`` of its own zone, and actually standing there), or at
+  the end of its track below the limit. Stopping at the
   ``RETREAT_PATH_M`` bound with older crumbs left is outcome ``bounded``
   below the limit (a planner replans as after success) and an abort at or
   above it. It aborts (stops) on a
@@ -61,6 +63,17 @@ an old pose ignores the motion already executed since. A tick without one
 returns ``HOLD`` (zero velocity) and advances nothing, until a fresh sample
 arrives or the sample goes stale (``STALE_SAMPLE_S``) and the retreat aborts. Reaching that boundary is
 outcome ``bounded`` below the limit, an abort at or above it.
+
+diag-run13 §2 (run 13, off-2): a Scout on a slope got Nav2's 104 with roll or
+pitch past 8°. That "tilted recovery" records a trip zone at the robot's own
+pose, and MGG then found no admissible end outside it for 527 s. Operator
+directive: a tilted ground robot backs out along its own track. So a stalled
+controller (``is_stalled_controller_failure``: 104, 105, 106) while tilted
+starts this same retreat after its zone is recorded, with the same admission,
+stops, breadcrumbs and exemption of only its own zone. Its success waits
+too until the robot stands beyond its own zone's planning reach (``clear_of``,
+review decision on sd-run13 risk 1): at 11° the 0.3 m rule alone left it where
+MGG finds no admissible end. The 2 m bound first is ``bounded``, as always.
 
 Nothing here imports ROS. A bridge feeds ``record`` with every pose sample,
 calls ``begin`` from its tilt failure, sends each ``tick``'s ``RetreatCommand``
@@ -125,6 +138,24 @@ RECOVERABLE_LIMIT_PATTERN = re.compile(
 def is_recoverable_tilt_limit(reason) -> bool:
     """Whether ``reason`` is the tilt guard's recoverable limit failure."""
     return isinstance(reason, str) and bool(RECOVERABLE_LIMIT_PATTERN.search(reason))
+
+
+# Nav2 FollowPath failures of a controller that could not move the robot on:
+# 104 PATIENCE_EXCEEDED, 105 FAILED_TO_MAKE_PROGRESS and 106 NO_VALID_CONTROL
+# (Jazzy), by typed label, DWB's text or bare code. With roll or pitch past 8°
+# these also start a retreat (diag-run13 §2); INVALID_PATH (103) and the
+# others do not.
+STALLED_CONTROLLER_PATTERN = re.compile(
+    r"\bcontroller patience exceeded\b|\bfailed[ _]to[ _]make[ _]progress\b"
+    r"|\bno[ _]valid[ _]control\b|\bno valid trajectories\b"
+    r"|(?:^|;\s*)error_code=10[456](?:\s*;|\s*$)",
+    re.IGNORECASE,
+)
+
+
+def is_stalled_controller_failure(reason) -> bool:
+    """Whether ``reason`` is a Nav2 controller failure 104, 105 or 106."""
+    return isinstance(reason, str) and bool(STALLED_CONTROLLER_PATTERN.search(reason))
 
 
 def is_ground_platform(spec) -> bool:
@@ -256,6 +287,24 @@ def _zone_violation(points, zones, reach):
             continue
         first = index if first is None else min(first, index)
     return first
+
+
+def clear_distance(path, arc, centre, reach):
+    """How far along ``path`` it first stands beyond ``reach`` of ``centre``.
+
+    Checked every ZONE_STEP_M; ``math.inf`` when no point of the path does,
+    so only its end (the 2 m bound, a zone, the track's start) stops it.
+    """
+    if not _finite(*centre[:2]):
+        return math.inf
+    centre = (float(centre[0]), float(centre[1]))
+    s = 0.0
+    while True:
+        if math.dist(_point_at(path, arc, s), centre) > reach:
+            return s
+        if s >= arc[-1]:
+            return math.inf
+        s = min(arc[-1], s + ZONE_STEP_M)
 
 
 def _driven(here, yaw, command, horizon_s):
@@ -405,12 +454,18 @@ class TiltRetreat:
         terminal,
         zones=(),
         zone_reach=0.0,
+        clear_of=None,
     ):
         """Start backing out from a trip; None when started, else why not.
 
         ``zones`` are the (x, y) centres of the active no-go zones other than
         this trip's, None when they are unknown; ``zone_reach`` is how near a
-        centre counts as inside one.
+        centre counts as inside one. ``clear_of``, the (x, y) centre of this
+        trip's own zone, makes success also wait until the robot has retraced
+        far enough along its track to stand beyond ``zone_reach`` of it (a
+        tilted controller failure; see ``clear_distance``) and its own pose
+        does stand at least ``zone_reach`` from it; short of that it keeps
+        reversing within the usual bound, track end and stops.
         """
         with self._lock:
             if self._active:
@@ -473,6 +528,15 @@ class TiltRetreat:
             for a, b in zip(path, path[1:]):
                 arc.append(arc[-1] + math.dist(a, b))
             reach = float(zone_reach)
+            success_s = SUCCESS_MIN_RETRACED_M
+            clear_centre = None
+            if clear_of is not None:
+                clear_s = clear_distance(path, arc, clear_of, reach)
+                # Never beyond the path: the stop there ends it as before
+                # (``bounded`` at the 2 m bound).
+                success_s = max(success_s, clear_s)
+                if math.isfinite(clear_s):
+                    clear_centre = (float(clear_of[0]), float(clear_of[1]))
             stop_s, stop_kind = arc[-1], ("bound" if bounded else "track")
             boundary = _zone_limit(path, arc, 0.0, zones, reach)
             if boundary is not None:
@@ -482,6 +546,11 @@ class TiltRetreat:
             self._starts.append(here)
             self._path, self._arc, self._crumbs_left = path, arc, crumbs_left
             self._zone_reach = reach
+            self._success_s = success_s
+            self._clear_of = clear_of is not None
+            # Where the robot itself must stand beyond ``reach`` of: the
+            # track's projection allows MAX_TRACK_ERROR_M of slide (r0 P1).
+            self._clear_centre = clear_centre
             self._stop_s, self._stop_kind = stop_s, stop_kind
             self._begun_epoch = self._track_epoch
             self._generation = generation
@@ -596,10 +665,18 @@ class TiltRetreat:
         boundary = _zone_limit(self._path, self._arc, s, zones, self._zone_reach)
         if boundary is not None and boundary < self._stop_s:
             self._stop_s, self._stop_kind = boundary, "zone"
-        if tilt <= math.radians(SUCCESS_TILT_DEG) and s >= SUCCESS_MIN_RETRACED_M:
+        if (
+            tilt <= math.radians(SUCCESS_TILT_DEG)
+            and s >= self._success_s
+            and (
+                self._clear_centre is None
+                or math.dist(here, self._clear_centre) >= self._zone_reach
+            )
+        ):
             return self._end(
                 "succeeded",
-                f"tilt down to {math.degrees(tilt):.0f}°",
+                f"tilt down to {math.degrees(tilt):.0f}°"
+                + (", clear of its own no-go zone" if self._clear_of else ""),
                 tilt,
             )
         if s >= self._stop_s - END_TOLERANCE_M and self._stop_kind != "track":

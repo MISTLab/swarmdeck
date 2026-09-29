@@ -82,6 +82,7 @@ from adapters.tilt_retreat import (
     TiltRetreat,
     is_ground_platform,
     is_recoverable_tilt_limit,
+    is_stalled_controller_failure,
 )
 
 from sim_cslam import (
@@ -994,10 +995,29 @@ class RobotBridge(
                 and not yielding
                 and (tilted or tilt_failure)
             ):
-                # A recoverable tilt-limit failure backs out along the track
-                # instead (tilt_retreat_tick); anything else stays put.
+                # A recoverable tilt-limit failure, or a stalled controller
+                # (104, 105, 106) while tilted (diag-run13 §2), backs out
+                # along the track instead (tilt_retreat_tick); anything else
+                # stays put.
+                retreats = (
+                    is_recoverable_tilt_limit(reason)
+                    if tilt_failure
+                    else is_stalled_controller_failure(reason)
+                )
+                if tilted and not tilt_failure:
+                    # One line per tilted recovery, whose trip is recorded
+                    # below: tools/sim_trial_metrics.py counts it a tilt trip.
+                    self.node.get_logger().warn(
+                        f"[{self.id}] tilted recovery (roll "
+                        f"{math.degrees(attitude.roll):.0f}°, pitch "
+                        f"{math.degrees(attitude.pitch):.0f}°): "
+                        f"{reason or 'reason unavailable'}"
+                    )
                 if not (
-                    tilt_failure and self._begin_tilt_retreat(generation, reason, trip)
+                    retreats
+                    and self._begin_tilt_retreat(
+                        generation, trip, clear_own_zone=not tilt_failure
+                    )
                 ):
                     self.node.get_logger().warn(
                         f"[{self.id}] skipping wedge escape: "
@@ -1241,10 +1261,12 @@ class RobotBridge(
     #
     # Operator decision (2026-09-27): a ground robot tipped past its tilt
     # limit backs out by itself, slowly, along its own recent track, rather
-    # than wait inside its tilt-trip no-go zone. The logic is ROS-free in
-    # adapters/tilt_retreat.py; this bridge feeds it TF poses, drives its
-    # commands straight to cmd_vel like the wedge escape (Nav2's costmap and
-    # critics refuse a tilted start), and reports how it ended.
+    # than wait inside its tilt-trip no-go zone; since diag-run13 §2 so does
+    # one whose controller stalled (104, 105, 106) with roll or pitch past 8°.
+    # The logic is ROS-free in adapters/tilt_retreat.py; this bridge feeds it
+    # TF poses, drives its commands straight to cmd_vel like the wedge escape
+    # (Nav2's costmap and critics refuse a tilted start), and reports how it
+    # ended.
 
     def tilt_retreat_status(self, generation) -> str | None:
         """``active``, or how the retreat begun for ``generation`` ended."""
@@ -1262,17 +1284,23 @@ class RobotBridge(
         except Exception as exc:
             self.node.get_logger().warn(f"[{self.id}] terrain trip not recorded: {exc}")
 
-    def _begin_tilt_retreat(self, generation: int, reason, trip=None) -> bool:
-        """Start backing out after a recoverable tilt-limit failure.
+    def _begin_tilt_retreat(
+        self, generation: int, trip=None, *, clear_own_zone=False
+    ) -> bool:
+        """Start backing out after a recoverable tilt-limit failure, or a
+        stalled controller while tilted (``clear_own_zone``).
 
         Called from _finish_goal under the goal lock, with the trip it
         captured. The trip is recorded first, so the zone standing for it
         (the one added, or the one that absorbed it) is known: that zone
-        alone is exempt. False leaves the existing behaviour: stopped,
-        recovery left to the planner.
+        alone is exempt. With ``clear_own_zone`` (review decision, sd-run13
+        risk 1), success also needs the robot beyond that zone's planning
+        reach, or the 2 m bound: at a mild tilt the tilt-limit rule (15°
+        after 0.3 m) left it where MGG finds no admissible end. False leaves
+        the existing behaviour: stopped, recovery left to the planner.
         """
         retreat = getattr(self, "_tilt_retreat", None)
-        if retreat is None or not is_recoverable_tilt_limit(reason):
+        if retreat is None:
             return False
         self._tilt_trip_zone = None
         if trip is not None:
@@ -1306,6 +1334,7 @@ class RobotBridge(
             terminal=guard.terminal,
             zones=self._tilt_retreat_zones(),
             zone_reach=self._tilt_retreat_zone_reach(),
+            clear_of=self._tilt_retreat_own_zone() if clear_own_zone else None,
         )
         if refusal is not None:
             self.node.get_logger().warn(f"[{self.id}] no tilt retreat: {refusal}")
@@ -1352,6 +1381,29 @@ class RobotBridge(
         if exempt is not None:
             enforced.remove(exempt)
         return [(c[0], c[1]) for c in enforced]
+
+    def _tilt_retreat_own_zone(self) -> tuple[float, float] | None:
+        """The (x, y) centre of this trip's own zone in the odometry frame.
+
+        The projected centre the retreat exempts, else the zone as recorded;
+        None when no zone stands for the trip (nothing to back out of).
+        """
+        own = getattr(self, "_tilt_trip_zone", None)
+        try:
+            own = (float(own[0]), float(own[1]))
+        except (IndexError, TypeError, ValueError):
+            return None
+        if not all(math.isfinite(v) for v in own):
+            return None
+        try:
+            projection = self._terrain_trip_recorder().last_projection or ()
+            centres = [(float(c[0]), float(c[1])) for c in projection]
+        except (AttributeError, IndexError, TypeError, ValueError):
+            return own
+        nearest = min(centres, key=lambda c: math.dist(c, own), default=None)
+        if nearest is not None and math.dist(nearest, own) <= OWN_ZONE_MATCH_M:
+            return nearest
+        return own
 
     def _tilt_retreat_zone_reach(self) -> float:
         """How near a no-go centre counts as inside it (``no_go_reach_m``)."""

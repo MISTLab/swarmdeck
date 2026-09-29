@@ -28,6 +28,17 @@ MAX_NAV_FAILURE_REASON_LENGTH = 512
 # How often controller recovery checks whether a tilt retreat has ended, s.
 TILT_RETREAT_POLL_S = 0.1
 FULL_ROUTE_ENDPOINT_TOLERANCE_M = 0.001
+# PlanObjective.Response.DEPARTURE_FIRST: a validated departure leg to a
+# refuge where the robot can turn, not the objective's route. MGG's stored
+# reverse exit or an ordinary departure, forward or reverse. Read from the
+# message when installed; mgg_msgs before the constant lacks it.
+DEPARTURE_FIRST_STATUS = 5
+# Departure legs one objective may take; MGG asking for another fails it.
+MAX_DEPARTURE_LEGS = 2
+# MGG applies a stored reverse exit while the robot is within its
+# reach_distance (0.3 m) plus 0.05 m of the exit's start, and joins the leg
+# to the robot's pose at plan time: a leg starting this far off is MGG's own.
+DEFAULT_DEPARTURE_START_TOLERANCE_M = 0.35
 
 
 @dataclass(frozen=True)
@@ -81,6 +92,14 @@ class MggObjectivePlanning:
         self.max_inclination_rad = max(
             0.0, float(config.get("max_inclination_rad", math.radians(30.0)))
         )
+        self.departure_start_tolerance_m = self._bounded_float(
+            config.get(
+                "departure_start_tolerance_m", DEFAULT_DEPARTURE_START_TOLERANCE_M
+            ),
+            0.01,
+            2.0,
+            DEFAULT_DEPARTURE_START_TOLERANCE_M,
+        )
         self.authority_replan_max_attempts = self._bounded_int(
             config.get("authority_replan_max_attempts", 3), 1, 20, 3
         )
@@ -133,6 +152,17 @@ class MggObjectivePlanning:
         self._controller_hold_s = 0.0
         self._controller_uncounted = False
         self._priority_waited_s = 0.0
+        self._controller_departed = False
+        # Departure legs taken for this objective. Routes are told apart by
+        # their plan, not their generation: the adapters keep the generation
+        # across the leg and the route after it. _departure_route is the
+        # executing leg, _completed_route a route whose own success was seen.
+        self._departure_legs = 0
+        self._departure_route = None
+        self._completed_route = None
+        # The leg whose arrival started the objective's re-request: each
+        # arrival is taken once.
+        self._arrived_leg = None
         self._recovery_thread = None
         self._recovery_generation = None
         # Advanced by every terminal failure: a recovery started before it
@@ -230,20 +260,7 @@ class MggObjectivePlanning:
                 raise ValueError("objective has no current navigation altitude")
             height = current["z"]
             if self.frame != self.bridge.navigation_frame.lstrip("/"):
-                import numpy as np
-                from adapters.mapping_authority import authority_for_frame
-
-                source = authority_for_frame(
-                    self._raw_authority(), self.bridge.navigation_frame
-                )
-                transform = np.linalg.solve(
-                    np.asarray(authority["T_component_navigation"]),
-                    np.asarray(source["T_component_navigation"]),
-                )
-                position = transform @ np.array(
-                    [current["x"], current["y"], current["z"], 1.0]
-                )
-                height = position[2]
+                height = self._navigation_to_planning(current, authority)[2]
             resolved["z"] = height
         values = [resolved.get(key, 0.0) for key in ("x", "y", "z", "yaw")]
         try:
@@ -255,6 +272,52 @@ class MggObjectivePlanning:
         resolved.update(dict(zip(("x", "y", "z", "yaw"), values)))
         resolved["frame_id"] = self.frame
         return resolved
+
+    def _navigation_to_planning(self, current, authority):
+        """The navigation-frame pose ``current`` as (x, y, z) in ``self.frame``."""
+        import numpy as np
+        from adapters.mapping_authority import authority_for_frame
+
+        source = authority_for_frame(
+            self._raw_authority(), self.bridge.navigation_frame
+        )
+        transform = np.linalg.solve(
+            np.asarray(authority["T_component_navigation"]),
+            np.asarray(source["T_component_navigation"]),
+        )
+        position = transform @ np.array([current["x"], current["y"], current["z"], 1.0])
+        return tuple(float(value) for value in position[:3])
+
+    def _robot_planar_position(self, authority):
+        """The robot's (x, y) in ``self.frame``; ValueError without one."""
+        current = self.bridge.map_pose()
+        try:
+            current = {key: float(current.get(key, 0.0)) for key in ("x", "y", "z")}
+            if self.frame != self.bridge.navigation_frame.lstrip("/"):
+                current = dict(
+                    zip(
+                        ("x", "y", "z"),
+                        self._navigation_to_planning(current, authority),
+                    )
+                )
+        except (AttributeError, KeyError, TypeError, ValueError):
+            raise ValueError("no current pose") from None
+        x, y = current["x"], current["y"]
+        if not (math.isfinite(x) and math.isfinite(y)):
+            raise ValueError("no current pose")
+        return x, y
+
+    def _departure_start_error(self, plan, authority):
+        """Why MGG's departure leg does not start at the robot, if it does not."""
+        try:
+            x, y = self._robot_planar_position(authority)
+        except ValueError:
+            return "no current pose to validate the MGG departure leg"
+        start = plan.poses[0]
+        offset = math.hypot(start.x - x, start.y - y)
+        if offset > self.departure_start_tolerance_m:
+            return f"MGG departure leg starts {offset:.2f} m from the robot"
+        return None
 
     @staticmethod
     def _snapshot(authority):
@@ -401,7 +464,10 @@ class MggObjectivePlanning:
             )
         if response.status == stale or not self._identity_matches(request, response):
             return "stale", "MGG returned a stale map identity", None
-        if response.status != self.service_type.Response.SUCCEEDED:
+        departure = response.status == getattr(
+            self.service_type.Response, "DEPARTURE_FIRST", DEPARTURE_FIRST_STATUS
+        )
+        if not departure and response.status != self.service_type.Response.SUCCEEDED:
             reason = str(
                 getattr(response, "reason", "") or "MGG objective was rejected"
             )
@@ -420,11 +486,42 @@ class MggObjectivePlanning:
             )
         except (AttributeError, TypeError, ValueError) as exc:
             return "failed", f"MGG returned an unsupported path: {exc}", None
+        if departure:
+            # Only the leg to the refuge: it ends there, not at the goal.
+            refused = self._departure_start_error(plan, authority)
+            if refused:
+                return "failed", refused, None
+            reason = str(getattr(response, "reason", "") or "").strip()
+            return "departure", reason or "MGG asked for a departure leg first", plan
         endpoint = plan.poses[-1]
         distance = math.hypot(endpoint.x - goal["x"], endpoint.y - goal["y"])
         if distance > FULL_ROUTE_ENDPOINT_TOLERANCE_M:
             return "failed", "MGG whole route endpoint differs from objective", None
         return "ready", "", plan
+
+    def _admit_departure(self, reason, generation, epoch):
+        """Count one of this objective's departure legs: (outcome, reason).
+
+        The leg is neither completion nor a failed attempt; one past
+        MAX_DEPARTURE_LEGS fails the objective as a refused plan does. Only
+        the owner counts, checked with the count: an answer for a replaced
+        objective must not spend its successor's legs (claim_objective
+        advances the generation before it resets the count).
+        """
+        with self._lock:
+            if not self._owns(generation) or self._recovery_epoch != epoch:
+                return "superseded", ""
+            if self._departure_legs >= MAX_DEPARTURE_LEGS:
+                return (
+                    "failed",
+                    "MGG asked for a third departure leg; at most "
+                    f"{MAX_DEPARTURE_LEGS} per objective ({reason})",
+                )
+            self._departure_legs += 1
+        self.bridge.node.get_logger().info(
+            f"[{self.bridge.id}] objective: departing to refuge first ({reason})"
+        )
+        return "departure", reason
 
     def _call_until_ready(self, objective, goal, generation, deadline):
         """_call_once, waiting out BLOCKED answers until `deadline`; a
@@ -470,6 +567,10 @@ class MggObjectivePlanning:
             self._nav_failure_generation = None
             self._controller_attempts = 0
             self._priority_waited_s = 0.0
+            self._departure_legs = 0
+            self._departure_route = None
+            self._completed_route = None
+            self._arrived_leg = None
         self.bridge.set_goal_pending_if_current(generation)
         return ObjectivePlanClaim(
             objective,
@@ -482,8 +583,15 @@ class MggObjectivePlanning:
     def execute_claimed(self, claim):
         if not isinstance(claim, ObjectivePlanClaim):
             raise TypeError("objective plan claim is required")
-        if not self._owns(claim.generation):
-            return False
+        with self._lock:
+            # A claim executes once: its route keeps the claim's generation,
+            # so ownership alone would let it be replayed.
+            if self._initial_claim_generation != claim.generation or not self._owns(
+                claim.generation
+            ):
+                return False
+            self._initial_claim_generation = None
+            epoch = self._recovery_epoch
         goal = claim.goal
         authority = self._authority() or {}
         probe = claim.probe
@@ -531,7 +639,9 @@ class MggObjectivePlanning:
                     continue
                 reason = "MGG objective map identity stayed stale"
                 outcome = "failed"
-            if outcome != "ready":
+            if outcome == "departure":
+                outcome, reason = self._admit_departure(reason, claim.generation, epoch)
+            if outcome not in ("ready", "departure"):
                 if outcome != "superseded" and not self._explore_instead(
                     claim, goal, reason
                 ):
@@ -551,6 +661,7 @@ class MggObjectivePlanning:
                 self._planning_generation = None
                 self._objective_goal = deepcopy(goal)
                 self._active_route = (accepted, plan)
+                self._departure_route = plan if outcome == "departure" else None
             return True
         return False
 
@@ -572,17 +683,20 @@ class MggObjectivePlanning:
             return active[1]
 
     def _start_controller_recovery(
-        self, generation, hold_s=0.0, uncounted=False, charge_s=0.0
+        self, generation, hold_s=0.0, uncounted=False, charge_s=0.0, departed=False
     ):
         """Replan ``generation``'s route after ``hold_s``; an ``uncounted``
         recovery (waiting a peer's turn) spends ``charge_s`` of waiting time,
-        not a movement attempt."""
+        not a movement attempt. A ``departed`` one, after a departure leg
+        reached its refuge, requests the objective at once, uncounted.
+        True when this call started the recovery."""
         with self._lock:
             if self._recovery_thread is not None or not self._owns(generation):
-                return
+                return False
             self._recovery_generation = generation
             self._controller_hold_s = hold_s
             self._controller_uncounted = uncounted
+            self._controller_departed = departed
             if uncounted:
                 self._priority_waited_s += charge_s
             self._controller_deadline = (
@@ -590,11 +704,12 @@ class MggObjectivePlanning:
             )
             worker = threading.Thread(
                 target=self._controller_recovery_worker,
-                args=(generation, self._recovery_epoch),
+                args=(generation, self._recovery_epoch, departed),
                 daemon=True,
             )
             self._recovery_thread = worker
             worker.start()
+            return True
 
     def recovery_remaining(self, generation):
         """Whether this planner owns ``generation``'s route and can replan it.
@@ -618,7 +733,7 @@ class MggObjectivePlanning:
         """The recovery of ``epoch`` still owns ``generation``'s goal."""
         return self._owns(generation) and self._recovery_epoch == epoch
 
-    def _controller_recovery_worker(self, generation, epoch=None):
+    def _controller_recovery_worker(self, generation, epoch=None, after_leg=False):
         if epoch is None:
             epoch = self._recovery_epoch
         try:
@@ -642,32 +757,39 @@ class MggObjectivePlanning:
                     )
                     return
                 with self._lock:
-                    if (
-                        not self._controller_uncounted
+                    departed = self._controller_departed
+                    exhausted = (
+                        not departed
+                        and not self._controller_uncounted
                         and self._controller_attempts
                         >= self.controller_replan_max_attempts
-                    ):
-                        self._fail_if_current(
-                            "controller recovery exhausted", generation
-                        )
-                        return
+                    )
                     deadline = self._controller_deadline
                     objective = self._objective_kind
                     goal = deepcopy(self._objective_goal)
                     hold, self._controller_hold_s = self._controller_hold_s, 0.0
+                if exhausted:
+                    # Reported without the planner lock: _fail_if_current
+                    # takes the bridge goal lock, which objective dispatch
+                    # holds while it claims (goal lock, then planner lock).
+                    self._fail_if_current("controller recovery exhausted", generation)
+                    return
                 if self._remaining(deadline) <= 0.0:
                     self._fail_if_current("controller recovery timed out", generation)
                     return
-                time.sleep(
-                    min(
-                        max(self.controller_replan_backoff_s, hold),
-                        self._remaining(deadline),
+                if not departed:
+                    time.sleep(
+                        min(
+                            max(self.controller_replan_backoff_s, hold),
+                            self._remaining(deadline),
+                        )
                     )
-                )
                 if not self._recovery_owns(generation, epoch):
                     return  # failed, or superseded, while this recovery held
                 with self._lock:
-                    if self._controller_uncounted:
+                    if self._controller_departed:
+                        self._controller_departed = False
+                    elif self._controller_uncounted:
                         self._controller_uncounted = False
                     else:
                         self._controller_attempts += 1
@@ -684,7 +806,11 @@ class MggObjectivePlanning:
                 )
                 if outcome == "stale":
                     continue
-                if outcome != "ready":
+                if outcome == "departure":
+                    outcome, reason = self._admit_departure(reason, generation, epoch)
+                if outcome == "superseded":
+                    return
+                if outcome not in ("ready", "departure"):
                     self._fail_if_current(reason, generation)
                     return
                 # Checked again under the bridge's goal lock, where a terminal
@@ -696,6 +822,16 @@ class MggObjectivePlanning:
                     pre_submit=lambda: self._recovery_epoch == epoch,
                 )
                 if (
+                    after_leg
+                    and accepted is not None
+                    and type(accepted) is not int
+                    and self._recovery_owns(generation, epoch)
+                ):
+                    # Not accepted, and not superseded. The leg's success
+                    # stays the bridge's status and is not taken again, so
+                    # this recovery replans, counted, until its budget ends.
+                    continue
+                if (
                     type(accepted) is not int
                     or accepted != self.bridge._goal_generation
                 ):
@@ -703,6 +839,7 @@ class MggObjectivePlanning:
                 with self._lock:
                     self._objective_goal = deepcopy(goal)
                     self._active_route = (accepted, plan)
+                    self._departure_route = plan if outcome == "departure" else None
                 return
         finally:
             with self._lock:
@@ -710,15 +847,26 @@ class MggObjectivePlanning:
                 self._recovery_generation = None
 
     def _check_controller_result(self, now=None):
+        # The route is read before the status: a success read afterwards is
+        # that route's, or an earlier one's, never a later route's.
         with self._lock:
             active = self._active_route
+            departed = active is not None and active[1] is self._departure_route
         if active is None or active[0] != self.bridge._goal_generation:
             return
         if self.bridge.nav_status == "succeeded":
             with self._lock:
-                self._active_route = active
                 self._nav_failure_reason = None
                 self._nav_failure_generation = None
+                if not departed:
+                    self._completed_route = active[1]
+            if departed:
+                # At the refuge: the objective itself is still to come.
+                with self._lock:
+                    if self._arrived_leg is not active[1] and (
+                        self._start_controller_recovery(active[0], departed=True)
+                    ):
+                        self._arrived_leg = active[1]
             return
         if self.bridge.nav_status != "failed":
             return
@@ -783,14 +931,18 @@ class MggObjectivePlanning:
             )
             planning = self._planning_generation == generation
             recovering = self._recovery_generation == generation
+            # After a departure leg, a success in this state may be the leg's,
+            # captured before the route that followed it: only the route's
+            # own success, as the planner saw it, completes the objective.
+            completion_seen = not self._departure_legs or (
+                active is not None and active[1] is self._completed_route
+            )
         active_owned = active is not None and active[0] == generation
         owned = objective is not None and (planning or recovering or active_owned)
-        if owned and decorated.get("nav_status") not in {
-            "failed",
-            "cancelled",
-            "estop",
-            "succeeded",
-        }:
+        final = {"failed", "cancelled", "estop"} | (
+            {"succeeded"} if completion_seen else set()
+        )
+        if owned and decorated.get("nav_status") not in final:
             decorated["nav_status"] = "active"
             if goal is not None:
                 decorated["goal"] = goal
@@ -834,19 +986,24 @@ class MggObjectivePlanning:
             # A tilt retreat served this goal's recovery; it stops, with a
             # zero Twist, before the failure is reported.
             stop_retreat({generation}, "navigation failed")
+        # The goal lock spans the generation check and the cleanup: a
+        # replacement claimed in between would otherwise have its claim
+        # cleared. Goal lock, then planner lock, as objective dispatch takes
+        # them; no caller may hold the planner lock here.
         with self.bridge._goal_lock:
             failed = self.bridge.set_nav_status_if_current(generation, "failed")
             if failed:
                 self._recovery_epoch += 1
+                with self._lock:
+                    self._nav_failure_reason = str(message).strip()[
+                        :MAX_NAV_FAILURE_REASON_LENGTH
+                    ]
+                    self._nav_failure_generation = generation
+                    self._active_route = None
+                    self._departure_route = None
+                    self._planning_generation = None
+                    self._initial_claim_generation = None
         if failed:
-            with self._lock:
-                self._nav_failure_reason = str(message).strip()[
-                    :MAX_NAV_FAILURE_REASON_LENGTH
-                ]
-                self._nav_failure_generation = generation
-                self._active_route = None
-                self._planning_generation = None
-                self._initial_claim_generation = None
             logger = self.bridge.node.get_logger()
             logger.warning(f"[{self.bridge.id}] {message}")
 

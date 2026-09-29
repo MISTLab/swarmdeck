@@ -24,7 +24,8 @@ target_link_libraries(${test} gtsam)
 target_compile_options(${test} PRIVATE -fno-access-control)
 endforeach()
 
-foreach(test closure_diagnostics inter_robot_gate benchmark_inter_robot_gate backend_noise)
+# Replay is built with the suite but requires persisted stdin, so is not a CTest.
+foreach(test closure_diagnostics inter_robot_gate benchmark_inter_robot_gate backend_noise replay_gate_residuals)
   add_executable(${test} ../${test}.cpp)
   target_include_directories(${test} PRIVATE ${CSLAM_SOURCE}/include)
   target_link_libraries(${test} gtsam)

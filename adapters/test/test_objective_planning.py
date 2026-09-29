@@ -132,7 +132,10 @@ def rig(monkeypatch, responder):
                 return None
             if pre_submit is not None and not pre_submit():
                 return None
-            bridge._goal_generation += 1
+            # As the adapters: a route owned by a generation keeps it; only
+            # an unowned route cancels (advances) the previous goal.
+            if expected_generation is None:
+                bridge._goal_generation += 1
             bridge.nav_status = "active"
             return bridge._goal_generation
 
@@ -629,8 +632,45 @@ def test_probe_is_the_exact_plan_followed_by_its_claim(monkeypatch):
     assert planner.execute_claimed(claim)
     assert bridge.follow_path.call_args.args[0] is probe.plan
     assert client.call_async.call_count == 1
-    # Following the route advances the generation: the claim cannot replay it.
+    # A claim executes once: the route keeps its generation, yet the claim
+    # cannot replay it.
     assert not planner.execute_claimed(claim)
+    assert bridge.follow_path.call_count == 1
+
+
+def test_a_claim_executes_once(monkeypatch):
+    bridge, planner, client = rig(monkeypatch, response_for)
+    claim = planner.claim_objective("navigate", {"x": 2.0, "y": 1.0})
+    assert planner.execute_claimed(claim)
+    generation = bridge._goal_generation
+    assert not planner.execute_claimed(claim)
+    assert client.call_async.call_count == 1
+    assert bridge.follow_path.call_count == 1
+    assert bridge._goal_generation == generation
+
+
+def test_concurrent_executions_of_one_claim_send_one_route(monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+
+    def respond(request):
+        entered.set()
+        assert release.wait(timeout=5.0)
+        return response_for(request)
+
+    bridge, planner, client = rig(monkeypatch, respond)
+    planner.timeout_s = 5.0
+    claim = planner.claim_objective("navigate", {"x": 2.0, "y": 1.0})
+    results = []
+    first = threading.Thread(
+        target=lambda: results.append(planner.execute_claimed(claim))
+    )
+    first.start()
+    assert entered.wait(timeout=5.0), "the first execution is planning"
+    assert not planner.execute_claimed(claim)
+    release.set()
+    first.join(timeout=5.0)
+    assert results == [True]
+    assert client.call_async.call_count == 1
     assert bridge.follow_path.call_count == 1
 
 
@@ -850,3 +890,459 @@ def test_a_drones_home_stays_lifted_when_the_authority_goes_stale(monkeypatch):
     assert planner.return_home()
     assert [c.mapping_graph_revision for c in calls] == [3, 4]
     assert [c.goal.position.z for c in calls] == [1.32, 1.32]
+
+
+# PlanObjective.Response.DEPARTURE_FIRST. The fake Response above lacks the
+# constant, as the installed mgg_msgs does until its pin moves.
+DEPARTURE_FIRST = 5
+REFUGE_REASON = "reverse to refuge first: 1.8 m; then request the objective again"
+# Both keep the robot's heading (yaw 0): MGG's stored reverse exit backs out,
+# an ordinary departure may drive forward.
+REFUGE_LEG = [pose(0, 0), pose(-1.0, 0), pose(-1.8, 0)]
+FORWARD_LEG = [pose(0, 0), pose(0.8, 0), pose(1.5, 0)]
+
+
+def departure_for(request, path=None):
+    """MGG's departure leg from the robot to a refuge, not to the goal."""
+    return response_for(
+        request, path or REFUGE_LEG, status=DEPARTURE_FIRST, reason=REFUGE_REASON
+    )
+
+
+def authority_with_home():
+    current = authority()
+    current["home"] = {
+        "keyframe_id": "home",
+        "T_navigation_home": [
+            [1.0, 0.0, 0.0, -3.0],
+            [0.0, 1.0, 0.0, 2.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+    }
+    return current
+
+
+def join_recovery(planner):
+    worker = planner._recovery_thread
+    if worker is not None:
+        worker.join(timeout=5.0)
+        assert not worker.is_alive()
+
+
+@pytest.mark.parametrize("leg", [REFUGE_LEG, FORWARD_LEG], ids=["reverse", "forward"])
+def test_return_home_departs_to_the_refuge_then_follows_the_route_home(
+    monkeypatch, leg
+):
+    import adapters.objective_planning as objective_planning
+
+    answers, slept = [], []
+    refuge = leg[-1].position
+
+    def respond(request):
+        answers.append(request)
+        if len(answers) == 1:
+            return departure_for(request, leg)
+        x, y = request.goal.position.x, request.goal.position.y
+        return response_for(request, [pose(refuge.x, refuge.y), pose(x, y)])
+
+    bridge, planner, _client = rig(monkeypatch, respond)
+    planner.authority_reader = NS(current=authority_with_home)
+    planner.controller_replan_backoff_s = 5.0
+    monkeypatch.setattr(objective_planning.time, "sleep", slept.append)
+    assert planner.return_home()
+    sent = bridge.follow_path.call_args.args[0]
+    assert [(p.x, p.y) for p in sent.poses] == [
+        (p.position.x, p.position.y) for p in leg
+    ]
+    bridge.node.get_logger.return_value.info.assert_any_call(
+        f"[robot_1] objective: departing to refuge first ({REFUGE_REASON})"
+    )
+    assert planner.global_display_plan() is sent
+
+    # The leg's arrival is not the objective's: it requests the route at once.
+    bridge.nav_status = "succeeded"
+    state = planner.decorate_state({"nav_status": "succeeded"})
+    assert state["nav_status"] == "active"
+    bridge.map_pose.return_value = {"x": refuge.x, "y": 0.0, "z": 0.0, "yaw": 0.0}
+    planner.tick()
+    join_recovery(planner)
+    assert len(answers) == 2
+    assert answers[1].objective == Request.RETURN_HOME
+    assert (answers[1].goal.position.x, answers[1].goal.position.y) == (-3.0, 2.0)
+    route = bridge.follow_path.call_args.args[0]
+    assert (route.poses[-1].x, route.poses[-1].y) == (-3.0, 2.0)
+    assert not any(seconds >= 5.0 for seconds in slept), "no backoff first"
+    assert planner._controller_attempts == 0, "the leg is not a failed attempt"
+    assert planner.decorate_state({"nav_status": "active"})["nav_status"] == "active"
+
+    bridge.nav_status = "succeeded"
+    planner.tick()
+    state = planner.decorate_state({"nav_status": "succeeded"})
+    assert state["nav_status"] == "succeeded"
+    assert "nav_failure_reason" not in state
+    assert planner._recovery_thread is None
+    assert bridge.follow_path.call_count == 2 and len(answers) == 2
+
+
+@pytest.mark.parametrize(
+    "failure, recovered",
+    [
+        ("failed to make progress along the route", True),
+        ("controller rejected malformed trajectory", False),
+    ],
+)
+def test_a_failed_departure_leg_takes_the_normal_controller_recovery(
+    monkeypatch, failure, recovered
+):
+    answers = []
+
+    def respond(request):
+        answers.append(request)
+        if len(answers) == 1:
+            return departure_for(request)
+        return response_for(request)
+
+    bridge, planner, _client = rig(monkeypatch, respond)
+    planner.authority_reader = NS(current=authority_with_home)
+    planner.controller_replan_deadline_s = 1.0
+    assert planner.return_home()
+    bridge._nav_failure_reason = failure
+    bridge.nav_status = "failed"
+    planner.tick()
+    join_recovery(planner)
+    if recovered:
+        assert len(answers) == 2
+        assert bridge.follow_path.call_count == 2
+        assert planner._controller_attempts == 1
+        assert bridge.nav_status == "active"
+    else:
+        assert len(answers) == 1
+        assert bridge.follow_path.call_count == 1
+        assert planner._nav_failure_reason == failure
+
+
+def test_a_third_departure_leg_fails_the_objective(monkeypatch):
+    bridge, planner, client = rig(monkeypatch, departure_for)
+    planner.authority_reader = NS(current=authority_with_home)
+    assert planner.return_home()
+    for _leg in range(2):
+        bridge.nav_status = "succeeded"
+        planner.tick()
+        join_recovery(planner)
+    assert client.call_async.call_count == 3
+    assert bridge.follow_path.call_count == 2, "two legs, never a third"
+    assert bridge.nav_status == "failed"
+    state = planner.decorate_state({"nav_status": "failed"})
+    assert state["nav_failure_reason"].startswith(
+        "MGG asked for a third departure leg; at most 2 per objective"
+    )
+    assert REFUGE_REASON in state["nav_failure_reason"]
+
+
+def test_a_departure_leg_with_a_mismatched_identity_is_stale(monkeypatch):
+    def respond(request):
+        result = departure_for(request)
+        result.component_id = "other-component"
+        return result
+
+    bridge, planner, client = rig(monkeypatch, respond)
+    planner.authority_replan_max_attempts = 2
+    assert not planner.navigate({"x": 1, "y": 1})
+    assert client.call_async.call_count == 3
+    assert bridge.nav_status == "failed"
+    state = planner.decorate_state({"nav_status": "failed"})
+    assert "stale" in state["nav_failure_reason"]
+    bridge.follow_path.assert_not_called()
+
+
+def test_an_unknown_objective_status_is_still_a_failure(monkeypatch):
+    bridge, planner, _client = rig(
+        monkeypatch,
+        lambda request: response_for(request, status=9, reason="new MGG status"),
+    )
+    assert not planner.navigate({"x": 1, "y": 1})
+    assert bridge.nav_status == "failed"
+    assert planner._nav_failure_reason == "new MGG status"
+    bridge.follow_path.assert_not_called()
+
+
+@pytest.mark.parametrize("start_x, accepted", [(0.3, True), (0.5, False)])
+def test_a_departure_leg_must_start_at_the_robot(monkeypatch, start_x, accepted):
+    leg = [pose(start_x, 0), pose(-1.8, 0)]
+    bridge, planner, _client = rig(
+        monkeypatch, lambda request: departure_for(request, leg)
+    )
+    assert planner.navigate({"x": 4, "y": 1}) is accepted
+    if accepted:
+        assert bridge.follow_path.call_args.args[0].poses[-1].x == -1.8
+    else:
+        bridge.follow_path.assert_not_called()
+        assert bridge.nav_status == "failed"
+        assert planner._nav_failure_reason == (
+            "MGG departure leg starts 0.50 m from the robot"
+        )
+
+
+def test_a_departure_leg_is_refused_without_a_current_pose(monkeypatch):
+    bridge, planner, _client = rig(monkeypatch, departure_for)
+    bridge.map_pose.return_value = None
+    assert not planner.navigate({"x": 4, "y": 1, "z": 0.0})
+    bridge.follow_path.assert_not_called()
+    assert planner._nav_failure_reason == (
+        "no current pose to validate the MGG departure leg"
+    )
+
+
+def test_the_typed_departure_constant_is_used_once_installed(monkeypatch):
+    monkeypatch.setattr(Response, "DEPARTURE_FIRST", DEPARTURE_FIRST, raising=False)
+    bridge, planner, _client = rig(monkeypatch, departure_for)
+    assert planner.navigate({"x": 4, "y": 1})
+    assert bridge.follow_path.call_args.args[0].poses[-1].x == -1.8
+
+
+def test_a_leg_success_captured_before_the_handoff_is_not_completion(monkeypatch):
+    """Review r0 P1: telemetry captures the leg's success, then the route
+    home is submitted at the same generation (as the adapters do) before the
+    capture is decorated. That capture must not publish completion."""
+    answers = []
+
+    def respond(request):
+        answers.append(request)
+        if len(answers) == 1:
+            return departure_for(request)
+        return response_for(request, [pose(-1.8, 0), pose(-3.0, 2.0)])
+
+    bridge, planner, _client = rig(monkeypatch, respond)
+    planner.authority_reader = NS(current=authority_with_home)
+    assert planner.return_home()
+    generation = bridge._goal_generation
+    bridge.nav_status = "succeeded"
+    captured = {"nav_status": "succeeded"}  # bridge.state() at the leg's end
+    planner.tick()
+    join_recovery(planner)
+    assert bridge.follow_path.call_count == 2
+    assert bridge._goal_generation == generation, "the route keeps the generation"
+    assert planner.decorate_state(captured)["nav_status"] == "active"
+
+    # The route's own success is completion, once the planner has seen it.
+    bridge.nav_status = "succeeded"
+    assert planner.decorate_state(captured)["nav_status"] == "active"
+    planner.tick()
+    assert planner.decorate_state(captured)["nav_status"] == "succeeded"
+
+
+def test_a_route_the_controller_never_accepts_after_a_leg_ends_the_objective(
+    monkeypatch,
+):
+    """Review r0 P1: the leg arrives, MGG plans the route, but the FollowPath
+    server stays unavailable (follow_path returns False and leaves the leg's
+    success in place). Recovery is bounded and ends the objective."""
+    bridge, planner, client = rig(
+        monkeypatch,
+        lambda request: (
+            departure_for(request)
+            if client.call_async.call_count == 1
+            else response_for(request)
+        ),
+    )
+    planner.authority_reader = NS(current=authority_with_home)
+    planner.controller_replan_max_attempts = 2
+    assert planner.return_home()
+    bridge.follow_path.side_effect = lambda plan, **_kwargs: False
+    bridge.nav_status = "succeeded"
+    for _tick in range(10):
+        planner.tick()
+        join_recovery(planner)
+    # The leg's re-request, then the two counted replacements; then no more.
+    assert client.call_async.call_count == 4
+    assert bridge.follow_path.call_count == 4
+    assert bridge.nav_status == "failed"
+    assert planner._nav_failure_reason == "controller recovery exhausted"
+    state = planner.decorate_state({"nav_status": "failed"})
+    assert state["nav_status"] == "failed"
+
+
+def test_a_superseded_departure_leaves_the_next_objective_both_legs(monkeypatch):
+    """Review r0 P1: objective A's departure answer is being validated when
+    B replaces A. A's leg must not count against B's two."""
+    paused, release = threading.Event(), threading.Event()
+    poses = []
+
+    def map_pose():
+        poses.append(True)
+        if len(poses) == 1:  # A validates its leg's start
+            paused.set()
+            assert release.wait(timeout=5.0)
+        return {"x": 0.0, "y": 0.0, "z": 0.0, "yaw": 0.0}
+
+    bridge, planner, _client = rig(monkeypatch, departure_for)
+    planner.authority_reader = NS(current=authority_with_home)
+    bridge.map_pose.side_effect = map_pose
+    submitted = []
+    original = bridge.follow_path.side_effect
+
+    def follow_path(plan, **kwargs):
+        result = original(plan, **kwargs)
+        submitted.append(result)
+        return result
+
+    bridge.follow_path.side_effect = follow_path
+    claim_a = planner.claim_objective("navigate", {"x": 4.0, "y": 1.0, "z": 0.0})
+    results = []
+    worker = threading.Thread(
+        target=lambda: results.append(planner.execute_claimed(claim_a))
+    )
+    worker.start()
+    assert paused.wait(timeout=5.0), "A is validating its departure leg"
+    claim_b = planner.claim_objective("return_home")
+    release.set()
+    worker.join(timeout=5.0)
+    assert results == [False]
+    assert [result for result in submitted if result is not None] == []
+
+    assert planner.execute_claimed(claim_b)
+    for _leg in range(2):
+        bridge.nav_status = "succeeded"
+        planner.tick()
+        join_recovery(planner)
+    assert len([result for result in submitted if result is not None]) == 2
+    assert bridge.nav_status == "failed"
+    assert planner._nav_failure_reason.startswith("MGG asked for a third departure leg")
+
+
+def test_recovery_exhaustion_does_not_deadlock_a_replacement_dispatch(monkeypatch):
+    """Review r1 P1: the recovery gives up (a route refused after a leg, no
+    attempts left) while an operator's replacement objective is dispatched.
+    Dispatch holds the bridge goal lock and then claims (the planner lock);
+    the recovery must not hold the planner lock while it reports failure
+    (the goal lock). Both finish, and the old generation stays silent."""
+    exhausting, dispatching = threading.Event(), threading.Event()
+    bridge, planner, client = rig(
+        monkeypatch,
+        lambda request: (
+            departure_for(request)
+            if client.call_async.call_count == 1
+            else response_for(request)
+        ),
+    )
+    planner.authority_reader = NS(current=authority_with_home)
+    planner.controller_replan_max_attempts = 0
+    assert planner.return_home()
+    old_generation = bridge._goal_generation
+    original = bridge.follow_path.side_effect
+    submitted = []
+
+    def refused(plan, **kwargs):
+        submitted.append(kwargs.get("expected_generation"))
+        return False  # FollowPath server unavailable
+
+    def stop_tilt_retreat(generations, _reason):
+        # _fail_if_current's first step, on the exhausted recovery.
+        if old_generation in generations and not exhausting.is_set():
+            exhausting.set()
+            assert dispatching.wait(timeout=5.0)
+
+    bridge.follow_path.side_effect = refused
+    bridge.stop_tilt_retreat.side_effect = stop_tilt_retreat
+    bridge.nav_status = "succeeded"  # the leg arrived
+    planner.tick()
+    recovery = planner._recovery_thread
+    assert recovery is not None
+    claims = []
+
+    def dispatch():  # adapters/session.py plan_objective
+        assert exhausting.wait(timeout=5.0)
+        with bridge._goal_lock:
+            dispatching.set()
+            claims.append(planner.claim_objective("navigate", {"x": 2.0, "y": 1.0}))
+
+    operator = threading.Thread(target=dispatch, daemon=True)
+    operator.start()
+    operator.join(timeout=5.0)
+    recovery.join(timeout=5.0)
+    assert not operator.is_alive() and not recovery.is_alive(), "deadlock"
+
+    claim = claims[0]
+    assert claim.generation == old_generation + 1
+    assert submitted == [old_generation], "no submission after giving up"
+    assert bridge.nav_status == "active", "the replacement is not relabelled"
+    assert planner._nav_failure_reason is None
+    bridge.follow_path.side_effect = original
+    assert planner.execute_claimed(claim)
+    assert bridge.follow_path.call_args.kwargs["expected_generation"] == (
+        claim.generation
+    )
+    assert planner.decorate_state({"nav_status": "active"})["nav_status"] == "active"
+
+
+class PausingLock:
+    """The planner lock, pausing once in the thread that just failed its
+    goal: after _fail_if_current's status check, before its cleanup."""
+
+    def __init__(self, timeout_s):
+        self.lock = threading.RLock()
+        self.timeout_s = timeout_s
+        self.armed = None  # the thread whose next acquisition pauses
+        self.checked, self.replaced = threading.Event(), threading.Event()
+
+    def __enter__(self):
+        if self.armed is threading.current_thread():
+            self.armed = None
+            self.checked.set()
+            # Returns at once when the replacement could claim meanwhile;
+            # waits out the timeout when the goal lock keeps it out.
+            self.replaced.wait(timeout=self.timeout_s)
+        self.lock.acquire()
+        return self
+
+    def __exit__(self, *_exc):
+        self.lock.release()
+
+
+def test_a_failure_being_reported_cannot_erase_a_replacement_claim(monkeypatch):
+    """Review r2 P1: objective A's failure passed its generation check; an
+    operator's replacement B is dispatched before A clears the planner's
+    state. A must not clear or overwrite B's claim."""
+    bridge, planner, _client = rig(monkeypatch, response_for)
+    assert planner.navigate({"x": 1.0, "y": 1.0})
+    old_generation = bridge._goal_generation
+    lock = PausingLock(timeout_s=0.5)
+    planner._lock = lock
+    set_status = bridge.set_nav_status_if_current.side_effect
+
+    def checked_status(generation, status):
+        failed = set_status(generation, status)
+        if failed and generation == old_generation:
+            lock.armed = threading.current_thread()
+        return failed
+
+    bridge.set_nav_status_if_current.side_effect = checked_status
+    bridge._nav_failure_reason = "controller rejected malformed trajectory"
+    bridge.nav_status = "failed"
+    failing = threading.Thread(target=planner.tick, daemon=True)
+    failing.start()
+    assert lock.checked.wait(timeout=5.0), "A passed its status check"
+    claims = []
+
+    def dispatch():  # adapters/session.py plan_objective
+        with bridge._goal_lock:
+            claims.append(planner.claim_objective("navigate", {"x": 2.0, "y": 1.0}))
+        lock.replaced.set()
+
+    operator = threading.Thread(target=dispatch, daemon=True)
+    operator.start()
+    operator.join(timeout=5.0)
+    failing.join(timeout=5.0)
+    assert not operator.is_alive() and not failing.is_alive()
+
+    claim = claims[0]
+    assert claim.generation == old_generation + 1
+    assert planner.execute_claimed(claim), "B's claim survived A's cleanup"
+    assert bridge.follow_path.call_args.kwargs["expected_generation"] == (
+        claim.generation
+    )
+    assert planner._active_route[0] == claim.generation
+    assert bridge.nav_status == "active"
+    state = planner.decorate_state({"nav_status": "active"})
+    assert state["nav_status"] == "active" and "nav_failure_reason" not in state

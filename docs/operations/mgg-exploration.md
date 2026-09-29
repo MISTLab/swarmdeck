@@ -121,7 +121,9 @@ on level ground only. The inherited simulation tilt policy still applies to
 every failed goal: with roll or pitch above 8°, an `Invalid path` or a bare
 `error_code=103` (like a patience failure) becomes a `tilted recovery;
 replanning`, which counts as physical evidence, records a terrain trip and
-replans. A FollowPath `error_code=104` segment, if present,
+replans. The adapter logs each one as `tilted recovery (roll R°, pitch P°):
+<reason>`. A tilted 104, 105 or 106 first backs out along its own track; see
+[Tilt retreat](#tilt-retreat-backing-out-along-the-robots-own-track). A FollowPath `error_code=104` segment, if present,
 is recognised with or without a preceding semicolon-separated message, including
 the message-less patience failure seen in run 10b. Humble's FollowPath has no
 `error_code`, so only textual diagnostics apply there. These controller failures
@@ -177,7 +179,14 @@ zone on a slope: PCI retried after 1, 4 and 8 s, and the deadline stopped
 exploration in between. The attempt count is unchanged, a later controller
 failure still counts against it, and an operator command or a `blocked`/`complete`
 planner status still ends the session. Once the zone expires (10 minutes), the
-next deadline applies as usual.
+next deadline applies as usual. MGG never reports `blocked` there, so the
+extra windows are bounded: after `no_go_retry_max_windows` of them (default 8,
+2 minutes at the 15-second window) the next deadline stops exploration
+**EXPLORE BLOCKED**, with the reason `controller recovery blocked: no
+replacement path inside a no-go zone after N planner retries (...)`. A
+replacement path restarts the count. In run 13 (diag-run13 §2), two robots
+boxed in by their own tilted-recovery zones waited 214 and 527 s, until the
+trial ended.
 
 An empty native plan, or a path ending within PCI's minimum progress distance
 (`reach_distance`, 0.3 m by default), is not arrival evidence and does not declare exploration
@@ -810,6 +819,10 @@ The planner and PCI both use `reach_distance` 0.3 m, MGG's default; SwarmDeck
 sets it on neither, so they agree. That agreement also relies on MGG's
 `bistro.yaml`, the planner's base parameters in the MGG image, not setting it;
 `test_planner_and_pci_share_mgg_default_reach` checks only SwarmDeck's overrides.
+It must stay at least the sim Nav2 `xy_goal_tolerance` (0.25 m), and every
+platform sets `reverse_exit_max_length` 6 m (MGG's default);
+`test_sim_reverse_departures_match_the_controller` checks both and the DWB
+reversing.
 
 Hardware keeps MGG's defaults unless the robot config sets
 `exploration.planner.max_footprint_tilt_deg`, `max_footprint_step_m` or
@@ -1010,6 +1023,41 @@ the goal as well as below it. A robot whose body touches a wall may leave along 
 centre-line-checked link to the nearest roadmap vertex; that link serves only the
 current route and is never stored, shared or reused.
 
+**Departure first.** From a narrow endpoint, a Navigate or Return Home route may
+start with a turn the robot has no room for. MGG then answers
+`PlanObjective` with `DEPARTURE_FIRST` (status 5) instead of `SUCCEEDED`: `path`
+is a validated leg from the robot to a refuge where it can turn, and `reason`
+says why, for example `reverse to refuge first: 1.8 m; then request the
+objective again`. The leg is MGG's revalidated stored reverse exit or an
+ordinary departure, forward or reverse. The adapter
+(`adapters/objective_planning.py`) handles it as follows:
+
+- The map identity is checked as for a route; a mismatch is stale, as today.
+- The leg must start within `planning.departure_start_tolerance_m` (0.35 m,
+  MGG's stored-exit gate: `reach_distance` plus 0.05 m) of the robot's pose in
+  the planning frame. It need not end at the goal. A leg starting farther away,
+  or no current pose, fails the objective.
+- The leg goes to the controller as any route does, with reversing allowed
+  (the sim DWB's `min_vel_x` is -0.15). The peer separation monitor, the tilt
+  guard and tilt retreat apply to it. The adapter logs
+  `objective: departing to refuge first (<reason>)`.
+- It is neither completion nor a failed attempt. At the refuge the objective
+  stays active and is requested again at once, with no backoff and no
+  controller attempt spent.
+- A failed leg takes the normal controller recovery: a no-progress or
+  peer-stop failure replans the objective; any other failure ends it.
+- An objective may take at most 2 legs. A third `DEPARTURE_FIRST` fails it with
+  `MGG asked for a third departure leg; at most 2 per objective (<reason>)`.
+- Any other unknown status remains a failure.
+
+The adapter reads the constant with a fallback to 5, so it works with
+`mgg_msgs` from before the constant existed. Simulation allows reverse
+departures for Spot, Bunker and Scout (`departure_reverse_allowed`), with the
+reverse exit capped at `reverse_exit_max_length` 6 m. MGG's `reach_distance`
+(0.3 m) stays at least the Nav2 `xy_goal_tolerance` (0.25 m), so a leg the
+controller calls reached is one MGG takes as reached. `tests/deployment/test_mgg_launch.py`
+checks both.
+
 Regression checks include adapter/backend tests, `deploy/patches/argos/test_steps.cpp`
 against Jolt, and `adapters/test/ros/mgg_contract_smoke.py` against native PCI
 in an isolated ROS domain with an inert navigation sink.
@@ -1151,12 +1199,18 @@ Details:
   pose more than 0.5 m from the last crumb (a stretch driven past the limit).
   A jump during a retreat also stops it. The crumbs backed over are dropped
   afterwards.
-- **Trigger.** Only the tilt guard's recoverable limit failure (`tilt N° past
+- **Trigger.** The tilt guard's recoverable limit failure (`tilt N° past
   the M° limit (...); replanning`) below the terminal limit, during exploration
-  or a navigate/return-home goal. It replaces "skipping wedge escape: tilt
-  failure", and clears any wedge escape still armed. The rising-tilt and
-  terminal forms, tilted Nav2 failures, and a lost-monitoring latch keep their
-  existing behaviour.
+  or a navigate/return-home goal. Also (diag-run13 §2) a stalled Nav2
+  controller, 104 (patience exceeded), 105 (failed to make progress) or 106
+  (no valid control), with roll or pitch above 8°: the tilted recovery whose
+  zone at the robot's own pose left run 13's off-2 Scout without an admissible
+  end for 527 s. Its trip is recorded first, and the retreat is the same:
+  admission, stops, breadcrumbs, and only this trip's zone exempt; the zone
+  stays for every other purpose. Either replaces "skipping wedge escape: ...",
+  and clears any wedge escape still armed. The rising-tilt and terminal forms,
+  other tilted Nav2 failures (103, for one), and a lost-monitoring latch keep
+  their existing behaviour.
 - **Refusals** (logged as `no tilt retreat: <why>`, existing behaviour
   otherwise):
   - no planner owns the goal's recovery, or its movement attempts are spent;
@@ -1196,7 +1250,15 @@ Details:
 - **Outcomes** (logged `tilt retreat <outcome>: <reason>; retraced D m, tilt
   A° -> B°`):
   - **succeeded:** tilt at most 15° after at least 0.3 m of track, or the start
-    of its forward-driven track reached below `tilt_limit_deg`.
+    of its forward-driven track reached below `tilt_limit_deg`. A retreat
+    begun by a tilted 104, 105 or 106 also needs enough track retraced to
+    stand beyond `no_go_reach_m` (2.2 m: the 1.5 m radius plus MGG's planning
+    footprint) of its own zone's centre, and the robot's own position must be
+    that far from it (it may track up to 0.25 m off its crumbs; short of that
+    it keeps reversing within the same bounds), logged `…, clear of its own
+    no-go zone`: at 11° the 0.3 m rule alone left run 13's Scout where MGG finds no
+    admissible end. When the 2.0 m bound comes first, the outcome is
+    **bounded**.
   - **bounded:** stopped at the 2.0 m bound, or at another zone's boundary,
     below `tilt_limit_deg`. The planner replans from there as after a success.
   - **aborted** (stop, zero velocity):

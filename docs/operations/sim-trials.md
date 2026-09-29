@@ -37,8 +37,9 @@ built (`--build` lets `sim-up` build them).
    has.
 2. **Record.** It copies `tools/sim_trial_recorder.py` into the simulation
    container and starts it there. The recorder writes the first
-   `/<robot>/ground_truth` message of every simulated second, and the
-   `/clock`, under the sim container's `/app/sessions/sim-trials/<label>/recorder`.
+   `/<robot>/ground_truth` message of every tenth of a simulated second
+   (10 Hz, the ARGoS bridge's exchange rate, so in practice every message),
+   and the `/clock`, under the sim container's `/app/sessions/sim-trials/<label>/recorder`.
 3. **Wait.** It waits (`--ready-timeout`, 900 s) until every robot has ground
    truth and `/api/fleet` shows it online, navigation-ready, explore-capable
    and holding mapping authority.
@@ -118,7 +119,7 @@ overrides it):
 | File | Content |
 |---|---|
 | `start.json`, `end.json` | Simulated and wall time at the start and at the stop; the mission; the effective parameters; each robot's navigation frame in the world |
-| `trajectory.csv` | `sim_s,robot,x,y,z,yaw,wall_s`, ground truth at 1 Hz simulated |
+| `trajectory.csv` | `sim_s,robot,x,y,z,yaw,wall_s,roll,pitch`, ground truth at up to 10 Hz simulated (the recorder's `--rate-hz`), positions rounded to 0.1 mm and angles (radians) to 1e-5: about 45 KB per robot-minute, 1.8 MB for four robots over 10 minutes. Recordings before sd-run13 are 1 Hz without `roll` and `pitch`, and still read |
 | `snapshots/NNNN/` | Per simulated second: `summary.json`; `<robot>/{index.json,source.json.gz,<component>.npy}`; `clock.json`; `fleet.json`. The final snapshot also has `<component>.sdpg.gz` |
 | `peer_maps-<mission>.tgz` | The peer-map volume at the end |
 | `maps.json` | Product settling, archival publication per robot, the archive's exit status and coherence problems, and whether it is complete |
@@ -132,11 +133,17 @@ overrides it):
 | Metric | Definition |
 |---|---|
 | `coverage` | Per snapshot: the distinct 0.2 m world XY columns of the floor proxy, in cells and m². A planner-grid surface cell is floor when the two voxels above it are observed free. |
-| `redriven_m` | Metres driven where the segment's end lies within 2 m (3-D) of where any robot, the same one included, drove more than 60 s earlier |
-| `stuck_robot_minutes` | Simulated minutes, summed over robots, during which a robot stayed within 0.5 m of where it was at the start of that minute. Only whole minutes of the trial count, with at least 48 samples and no gap over 5 s, so a partial tail or a recording gap adds nothing. It includes a robot that finished or was stopped. |
-| `tilt_trips` | Each adapter tilt-guard trip: robot, simulated time, `limit`/`rising`/`terminal`, and the ground-truth position at that time |
+| `redriven_m` | Scored, like `stuck_robot_minutes`, on each robot's first sample of every simulated second, the 1 Hz track earlier trials recorded, so the values stay comparable. Metres driven where the segment's end lies within 2 m (3-D) of where any robot, the same one included, drove more than 60 s earlier |
+| `stuck_robot_minutes` | Simulated minutes, summed over robots, during which a robot stayed within 0.5 m of where it was at the start of that minute. Each robot's minutes start at its own departure (`per_robot.<robot>.departure_s`, its first MGG plan request), so the staggered fleet release is not counted; a robot never released keeps the trial's clock. Only whole minutes of the trial count, with at least 48 samples and no gap over 5 s, so a partial tail or a recording gap adds nothing. It includes a robot that finished or was stopped. |
+| `tilt_trips` | Each adapter tilt trip: robot, simulated time, `limit`/`rising`/`terminal` (the tilt guard's) or `tilted_recovery` (a failure with roll or pitch above 8°, whose trip zone the adapter records too), and the ground-truth position at that time. Logs from before the `tilted recovery (roll …)` line count its `skipping wedge escape: roll or pitch exceeds 8°` line instead |
 | `handoff_count` | MGG "low-gain local path handed over" lines; `handoffs` also counts "repositioning over the global graph" per robot |
+| `yield_count`, `priority_wait_count`, `reservation_invalidation_count` | The adapter's peer yields, departure-priority waits and reservations invalidated by a material map correction; `adapter_events` has them per robot |
+| `no_map_refusal_count` | MGG `plan request refused: no map` lines (`no_map_refusals` per robot). MGG throttles that warning to one per 5 s per robot, so this is a lower bound |
+| `cslam_gate` | The C-SLAM inter-robot gate's decisions (`first_link`, `admitted`, `refused`, `pcm_admitted`) in the trial's last `Inter-robot gate pre-solve` line: every solve re-decides every candidate |
 | `plan_time_median_ms` | Median of every MGG plan request's total time |
+
+The one-line summary also names the yields, priority waits, reservation
+invalidations, no-map refusals and the gate's refused and admitted counts.
 
 Logs are windowed to the trial's wall time. Log time is converted to
 simulated time through the recorder's samples, which follow a changing

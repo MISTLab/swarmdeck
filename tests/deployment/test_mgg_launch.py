@@ -955,3 +955,69 @@ def test_a_drone_fleet_keeps_planning_refactors_parameters_beside_the_aerial_one
     )
     assert ground["SensorParams.VLP16.mount_height"] == pytest.approx(0.72)
     assert "PlanningParams.nearest_range_z" not in ground
+
+
+# MGG's reach_distance default (mgg_ros planner_node.h, mgg_pci pci_node.h);
+# no SwarmDeck launch sets it (test_planner_and_pci_share_mgg_default_reach).
+MGG_DEFAULT_REACH_DISTANCE_M = 0.3
+
+
+def test_sim_reverse_departures_match_the_controller(
+    launch_module, monkeypatch, tmp_path
+):
+    """The operator-approved reverse-capable platforms, Spot, Bunker and
+    Scout, may back out to a refuge (MGG's reverse exit and DEPARTURE_FIRST
+    legs). The sim DWB every one of them runs must reverse, and a leg ends
+    within the controller's goal tolerance of where MGG takes it as reached."""
+    import yaml
+
+    repo = Path(__file__).parents[2]
+    monkeypatch.syspath_prepend(str(repo / "adapters/protocol"))
+    monkeypatch.syspath_prepend(str(repo / "swarmdeck_ros/src"))
+    config = tmp_path / "fleet.yaml"
+    config.write_text("""fleet:
+  robot_count: 3
+  robot_type: bunker
+  robot_types:
+    robot_1: scout_mini
+    robot_2: spot
+  lidar:
+    profile: vlp16
+""")
+    monkeypatch.setenv("SWARMDECK_CONFIG", str(config))
+    spec = importlib.util.spec_from_file_location(
+        "mgg_reverse_departure_launch", repo / "deploy/mgg/fleet.launch.py"
+    )
+    fleet_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fleet_module)
+    # Only the approved platforms are simulated; none may not reverse.
+    assert fleet_module.DEPARTURE_REVERSE_ALLOWED == {
+        "scout_mini": True,
+        "bunker": True,
+        "spot": True,
+    }
+    nodes = fleet_module.generate_launch_description()
+    planners = [
+        node.parameters[-1]
+        for node in nodes
+        if getattr(node, "package", "") == "mgg_ros"
+    ]
+    assert len(planners) == 3
+    for params in planners:
+        assert params["PlanningParams.departure_reverse_allowed"] is True
+        assert params["PlanningParams.reverse_exit_max_length"] == 6.0
+
+    nav2 = yaml.safe_load(
+        (repo / "swarmdeck_ros/src/swarmdeck_nav/config/nav2_params.yaml")
+        .read_text()
+        .replace("<robot_namespace>", "robot_0")
+    )["controller_server"]["ros__parameters"]
+    assert nav2["FollowPath"]["min_vel_x"] < 0.0
+    tolerance = nav2["goal_checker"]["xy_goal_tolerance"]
+    assert tolerance == 0.25
+    for node in nodes:
+        if getattr(node, "package", "") in ("mgg_ros", "mgg_pci"):
+            reach = node.parameters[-1].get(
+                "reach_distance", MGG_DEFAULT_REACH_DISTANCE_M
+            )
+            assert reach >= tolerance

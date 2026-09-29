@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from tools import sim_trial, sim_trial_metrics as metrics
+from tools import sim_trial, sim_trial_metrics as metrics, sim_trial_recorder
 
 
 @pytest.fixture(autouse=True)
@@ -168,6 +168,138 @@ def test_tilt_trips_are_classified_and_located_on_the_ground_truth():
     assert (trips[2]["x"], trips[2]["y"], trips[2]["z"]) == (16.9, -61.7, -4.7)
     assert trips[2]["sim_s"] == pytest.approx(100.0 + walls[3] - walls[0])
     assert metrics.tilt_trips(list(zip(walls, SIM_LOG)), to_sim)[0]["x"] is None
+
+
+# Lines exactly as the simulation adapter logged them in run 13 (diag-run13),
+# plus the tilted-recovery line the adapter logs since sd-run13.
+RUN13_SIM_LOG = [
+    "2026-09-29T00:41:29.031009754Z [WARN] [1790642489.030961688] "
+    "[swarmdeck_adapter_sim]: [robot_2] skipping wedge escape: roll or pitch "
+    "exceeds 8°; leaving recovery to the planner",
+    "2026-09-29T00:41:29.033412465Z [WARN] [1790642489.033369881] "
+    "[swarmdeck_adapter_sim]: [robot_2] exploration: controller failed; "
+    "requesting a fresh MGG plan: Controller patience exceeded; error_code=104; "
+    "tilted recovery; replanning",
+    "2026-09-29T00:16:39.928490616Z [WARN] [1790640999.927440659] "
+    "[swarmdeck_adapter_sim]: [robot_2] yielding to peer robot_3 (predicted gap "
+    "0.87 m < 0.91 m within horizon 1.63 s; now 2.13 m, pose age 0.33 s, speed "
+    "0.00 m/s); cancelling the route as a peer yield",
+    "2026-09-29T00:16:39.932697014Z [WARN] [1790640999.932481914] "
+    "[swarmdeck_adapter_sim]: [robot_2] exploration: yielding to peer robot_3 "
+    "(predicted gap 0.87 m < 0.91 m within horizon 1.63 s; now 2.13 m, pose age "
+    "0.33 s, speed 0.00 m/s); holding 4.0 s before a fresh MGG plan",
+    "2026-09-29T00:16:41.000000000Z [WARN] [1] [swarmdeck_adapter_sim]: "
+    "[robot_1] waiting for peer robot_3 to depart (departure priority: waiting "
+    "1.0 s more for the higher id to stand still; predicted gap 0.50 m, required "
+    "0.91 m, horizon 1.80 s; now 1.60 m, pose age 0.10 s, speed 0.00 m/s); "
+    "cancelling the route as a departure-priority wait",
+    "2026-09-29T01:00:30.100000000Z [INFO] [1] [swarmdeck_adapter_sim]: "
+    "[robot_0] reservation invalidated by material map correction: token (1, "
+    "531600000000); correction revision 3 -> 4",
+]
+
+TILTED_RECOVERY_LINE = (
+    "2026-09-30T00:41:29.031009754Z [WARN] [1] [swarmdeck_adapter_sim]: "
+    "[robot_2] tilted recovery (roll 3°, pitch -11°): Controller patience "
+    "exceeded; error_code=104"
+)
+
+
+def _timed(lines):
+    return [(metrics.log_wall_s(line), line) for line in lines]
+
+
+def test_tilted_recovery_zones_count_as_tilt_trips():
+    to_sim = lambda wall: wall - 1790640000.0  # noqa: E731
+    trips = metrics.tilt_trips(_timed(RUN13_SIM_LOG), to_sim)
+    # Run 13's off-2 Scout: 0 trips reported, though its zone boxed it in.
+    assert [(t["robot"], t["kind"]) for t in trips] == [("robot_2", "tilted_recovery")]
+    assert trips[0]["sim_s"] == pytest.approx(2489.031, abs=1e-3)
+    # Since sd-run13 each tilted recovery logs one line of its own; the older
+    # "skipping wedge escape" line then accompanies only a refused retreat.
+    current = [TILTED_RECOVERY_LINE, RUN13_SIM_LOG[0]]
+    (trip,) = metrics.tilt_trips(_timed(current), to_sim)
+    assert trip["kind"] == "tilted_recovery"
+    assert trip["reason"] == (
+        "tilted recovery (roll 3°, pitch -11°): Controller patience exceeded; "
+        "error_code=104"
+    )
+
+
+def test_peer_stops_and_reservation_invalidations_are_counted_per_robot():
+    counts = metrics.adapter_events(_timed(RUN13_SIM_LOG))
+    assert counts == {
+        "robot_0": {"yields": 0, "priority_waits": 0, "reservation_invalidations": 1},
+        "robot_1": {"yields": 0, "priority_waits": 1, "reservation_invalidations": 0},
+        "robot_2": {"yields": 1, "priority_waits": 0, "reservation_invalidations": 0},
+    }
+
+
+MGG_PREFIX = "2026-09-29T01:00:32.140078311Z [mggplanner_node-1] [WARN] [1] "
+
+
+def test_no_map_refusals_and_departures_come_from_the_planner_log():
+    lines = [
+        "2026-09-29T00:01:03.210045827Z [mggplanner_node-1] [INFO] [1] "
+        "[robot_0.mgg.mggplanner_node]: plan request: grid graph: ...",
+        "2026-09-29T00:01:33.365651348Z [mggplanner_node-1] [WARN] [1] "
+        "[robot_1.mgg.mggplanner_node]: plan request refused: no map",
+        "2026-09-29T00:02:03.237879675Z [mggplanner_node-1] [INFO] [1] "
+        "[robot_1.mgg.mggplanner_node]: plan request: grid graph: ...",
+        MGG_PREFIX + "[robot_0.mgg.mggplanner_node]: plan request refused: no map",
+        MGG_PREFIX + "[robot_0.mgg.mgg_pci]: planner returned no path; retrying "
+        "in 1.0 s",
+    ]
+    timed = _timed(lines)
+    assert metrics.no_map_refusals(timed) == {"robot_0": 1, "robot_1": 1}
+    to_sim = lambda wall: wall - 1790640000.0  # noqa: E731
+    departures = metrics.departures(timed, to_sim)
+    # A robot departs when the fleet releases it: its first plan request,
+    # refused or not.
+    assert departures == {
+        "robot_0": pytest.approx(63.210, abs=1e-3),
+        "robot_1": pytest.approx(93.366, abs=1e-3),
+    }
+
+
+def test_the_cslam_gate_counts_come_from_the_last_pre_solve():
+    def gate(stamp, decisions):
+        return (
+            f"2026-09-29T00:11:{stamp}Z [pose_graph_manager-4] [INFO] [1] "
+            "[r0.pose_graph_manager]: Inter-robot gate pre-solve 387.152 ms "
+            "decisions=" + json.dumps([{"decision": d} for d in decisions])
+        )
+
+    lines = [
+        gate("10.0", ["first_link", "refused"]),
+        "2026-09-29T00:11:10.5Z [pose_graph_manager-4] [INFO] [1] unrelated",
+        gate("11.7", ["first_link", "admitted", "admitted", "refused", "pcm_admitted"]),
+    ]
+    # Every solve re-decides every candidate: the last line is the trial's.
+    assert metrics.cslam_gate_decisions(_timed(lines)) == {
+        "first_link": 1,
+        "admitted": 2,
+        "refused": 1,
+        "pcm_admitted": 1,
+    }
+    assert metrics.cslam_gate_decisions([]) == {}
+
+
+def test_stuck_minutes_start_at_each_robots_own_departure():
+    # Run 13: robots 2 and 3 are released 61 and 91 s after the start, so
+    # their first minute parked at the spawn is the stagger, not stuck.
+    rows = parked(0, 91, "late") + [
+        (float(t), "late", (t - 91) * 0.5, 0.0, 0.0) for t in range(91, 240)
+    ]
+    rows += parked(0, 240, "boxed")  # released at 30 s and never moved
+    rows += parked(0, 240, "unreleased")
+    stuck = metrics.stuck_robot_minutes(
+        rows, 0.0, 240.0, departures={"late": 91.0, "boxed": 30.0}
+    )
+    # "late": minutes from 91 s, all driving; "boxed": the three whole minutes
+    # from 30 s; a robot never released keeps the trial's clock.
+    assert stuck == {"late": 0, "boxed": 3, "unreleased": 4}
+    assert metrics.stuck_robot_minutes(rows, 0.0, 240.0)["late"] == 1
 
 
 def test_handoffs_and_plan_times_come_from_the_planner_log():
@@ -340,8 +472,24 @@ def _write_run(run, *, floor_x):
         for t in range(100, 161):
             stream.write(f"{t},robot_0,0.0,0.0,0.0,0.0,{900 + t}\n")
     (run / "logs").mkdir()
-    (run / "logs" / "swarmdeck-sim-1.log").write_text(SIM_LOG[0] + "\n")
-    (run / "mgg.log").write_text("")
+    inside = "1970-01-01T00:16:50.000000000Z "  # wall 1010 s, inside the run
+    (run / "logs" / "swarmdeck-sim-1.log").write_text(
+        SIM_LOG[0]
+        + "\n"
+        + inside
+        + "[WARN] [1] [swarmdeck_adapter_sim]: [robot_0] yielding to peer robot_1 "
+        "(predicted gap 0.87 m < 0.91 m within horizon 1.63 s; now 2.13 m, pose "
+        "age 0.33 s, speed 0.00 m/s); cancelling the route as a peer yield\n"
+    )
+    (run / "logs" / "swarmdeck-peer0-1.log").write_text(
+        inside + "[INFO] [1] [r0.pose_graph_manager]: Inter-robot gate pre-solve "
+        '1.0 ms decisions=[{"decision":"refused"},{"decision":"admitted"},'
+        '{"decision":"admitted"}]\n'
+    )
+    (run / "mgg.log").write_text(
+        inside + "[mggplanner_node-1] [WARN] [1] [robot_0.mgg.mggplanner_node]: "
+        "plan request refused: no map\n"
+    )
 
 
 def test_analyze_scores_a_saved_run_and_pairs_runs(tmp_path):
@@ -370,17 +518,165 @@ def test_analyze_scores_a_saved_run_and_pairs_runs(tmp_path):
             "unplaced_robots": {"robot_1": "not in the fleet"},
         },
     ]
-    assert saved["stuck_robot_minutes"] == 1  # parked for the whole minute
+    # Released at its first plan request, 10 s in: no whole minute is left.
+    assert saved["per_robot"]["robot_0"]["departure_s"] == 10.0
+    assert saved["stuck_robot_minutes"] == 0
+    assert saved["yield_count"] == 1 and saved["priority_wait_count"] == 0
+    assert saved["reservation_invalidation_count"] == 0
+    assert saved["no_map_refusal_count"] == 1
+    assert saved["cslam_gate"] == {"refused": 1, "admitted": 2}
+    assert saved["adapter_events"]["robot_0"]["yields"] == 1
+    assert saved["no_map_refusals"] == {"robot_0": 1}
     assert saved["redriven_m"] == 0.0
     # The run-9 trip is outside this run's wall window.
     assert saved["tilt_trip_count"] == 0
     assert saved["plan_time_median_ms"] is None
-    assert "stuck 1 robot-min" in sim_trial.summary_line(result)
+    line = sim_trial.summary_line(result)
+    assert "stuck 0 robot-min" in line
+    assert (
+        "yields 1, priority waits 0, reservation invalidations 0, no-map refusals "
+        "1, C-SLAM gate refused 1 / admitted 2" in line
+    )
     paired = sim_trial.paired_fractions([result, sim_trial.analyze(second)])
     # a covers columns 0-2, b columns 2-4: the union holds 5.
     assert paired["union_area_m2"] == pytest.approx(0.2)
     assert paired["runs"]["a"][-1]["fraction"] == pytest.approx(3 / 5)
     assert paired["runs"]["b"][0]["fraction"] == pytest.approx(1 / 5)
+
+
+def _quaternion(roll, pitch, yaw):
+    cr, sr = math.cos(roll / 2), math.sin(roll / 2)
+    cp, sp = math.cos(pitch / 2), math.sin(pitch / 2)
+    cy, sy = math.cos(yaw / 2), math.sin(yaw / 2)
+    return SimpleNamespace(
+        w=cr * cp * cy + sr * sp * sy,
+        x=sr * cp * cy - cr * sp * sy,
+        y=cr * sp * cy + sr * cp * sy,
+        z=cr * cp * sy - sr * sp * cy,
+    )
+
+
+def _ground_truth(stamp_ns, x=1.0, roll=0.0, pitch=0.0, yaw=0.0):
+    return SimpleNamespace(
+        header=SimpleNamespace(
+            stamp=SimpleNamespace(
+                sec=stamp_ns // 1_000_000_000, nanosec=stamp_ns % 1_000_000_000
+            )
+        ),
+        pose=SimpleNamespace(
+            pose=SimpleNamespace(
+                position=SimpleNamespace(x=x, y=-2.0, z=0.3),
+                orientation=_quaternion(roll, pitch, yaw),
+            )
+        ),
+    )
+
+
+def test_the_recorder_keeps_the_first_pose_of_every_tenth_of_a_second():
+    """10 Hz, or every pose when the simulator publishes slower."""
+    sampler = sim_trial_recorder.GroundTruthSampler(rate_hz=10.0)
+    # The ARGoS bridge publishes at its exchange rate; 20 Hz here.
+    kept = [
+        t for t in range(0, 2_000_000_000, 50_000_000) if sampler.keep("robot_0", t)
+    ]
+    assert kept == list(range(0, 2_000_000_000, 100_000_000))
+    # Each robot has its own clock; an old or repeated stamp is never kept.
+    assert sampler.keep("robot_1", 50_000_000)
+    assert not sampler.keep("robot_0", 1_900_000_000)
+    # A 4 Hz publisher keeps every pose.
+    slow = sim_trial_recorder.GroundTruthSampler(rate_hz=10.0)
+    stamps = range(0, 2_000_000_000, 250_000_000)
+    assert all(slow.keep("robot_0", t) for t in stamps)
+    with pytest.raises(ValueError):
+        sim_trial_recorder.GroundTruthSampler(rate_hz=0.0)
+
+
+def test_a_trajectory_row_carries_roll_and_pitch_rounded_to_a_tenth_of_a_mm():
+    message = _ground_truth(
+        12_345_678_901,
+        x=1.234567891,
+        roll=math.radians(3.0),
+        pitch=math.radians(-11.0),
+        yaw=math.radians(35.0),
+    )
+    row = sim_trial_recorder.trajectory_row(message, "robot_2", 1790640004.94712)
+    assert sim_trial_recorder.COLUMNS == [
+        "sim_s",
+        "robot",
+        "x",
+        "y",
+        "z",
+        "yaw",
+        "wall_s",
+        "roll",
+        "pitch",
+    ]
+    assert row[:3] == [12.346, "robot_2", 1.2346]
+    assert row[6] == 1790640004.947
+    assert row[5] == pytest.approx(math.radians(35.0), abs=1e-4)
+    assert row[7] == pytest.approx(math.radians(3.0), abs=1e-4)
+    assert row[8] == pytest.approx(math.radians(-11.0), abs=1e-4)
+
+
+def test_ten_hz_ground_truth_stays_under_60_kb_per_robot_minute(tmp_path):
+    import csv
+
+    sampler = sim_trial_recorder.GroundTruthSampler(rate_hz=10.0)
+    path = tmp_path / "trajectory.csv"
+    with path.open("w", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(sim_trial_recorder.COLUMNS)
+        # One robot for a minute at 20 Hz, driving and tilting like a Scout.
+        for tick in range(1200):
+            stamp = 600_000_000_000 + tick * 50_000_000
+            if sampler.keep("robot_0", stamp):
+                message = _ground_truth(
+                    stamp,
+                    x=-16.5 + 0.03 * tick,
+                    roll=0.01 * math.sin(tick),
+                    pitch=-0.2 + 0.001 * tick,
+                    yaw=0.6 + 0.0001 * tick,
+                )
+                writer.writerow(
+                    sim_trial_recorder.trajectory_row(
+                        message, "robot_0", 1790640004.0 + tick * 0.05
+                    )
+                )
+    rows, pairs = sim_trial.read_trajectory(path)
+    assert len(rows) == 600 and len(pairs) == 600
+    assert path.stat().st_size < 60_000
+    assert rows[1][6:] == (
+        pytest.approx(0.01 * math.sin(2), abs=1e-4),
+        pytest.approx(-0.2 + 0.002, abs=1e-4),
+    )
+
+
+def test_a_one_hz_trajectory_still_reads_without_roll_and_pitch(tmp_path):
+    path = tmp_path / "trajectory.csv"
+    path.write_text(
+        "sim_s,robot,x,y,z,yaw,wall_s\n1.0,robot_0,-14.5,1.0,0.19,0.0,1790640004.9\n"
+    )
+    rows, _ = sim_trial.read_trajectory(path)
+    assert rows == [(1.0, "robot_0", -14.5, 1.0, 0.19, 0.0, None, None)]
+
+
+def test_redriven_and_stuck_minutes_score_the_first_sample_of_each_second():
+    """The metrics defined on 1 Hz ground truth are unchanged at 10 Hz."""
+    one_hz = [(float(t), "a", t * 0.5, 0.0, 0.0) for t in range(0, 180)]
+    one_hz += [(float(t), "b", 0.0, 0.0, 0.0) for t in range(0, 180)]
+    ten_hz = [
+        (t / 10.0, robot, x0 + (0.05 * (t % 10) if robot == "a" else 0.0), y, z)
+        for t in range(0, 1800)
+        for (_s, robot, x0, y, z) in one_hz
+        if _s == t // 10
+    ]
+    assert len(ten_hz) == 10 * len(one_hz)
+    thinned = metrics.per_second(ten_hz)
+    assert sorted(thinned) == sorted(one_hz)
+    assert metrics.redriven(thinned) == metrics.redriven(one_hz)
+    assert metrics.stuck_robot_minutes(
+        thinned, 0.0, 180.0
+    ) == metrics.stuck_robot_minutes(one_hz, 0.0, 180.0)
 
 
 def test_cli_rejects_a_nonpositive_duration():
