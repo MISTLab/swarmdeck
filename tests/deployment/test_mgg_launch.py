@@ -691,6 +691,38 @@ def test_adapter_reach_covers_mgg_radius_and_the_largest_footprint(launch_module
     assert terrain_exclusions.DEFAULT_NO_GO_REACH_M >= radius + half_diagonal
 
 
+def test_sim_planners_pin_the_peer_clearance_the_adapter_monitor_derives(
+    launch_module, monkeypatch, tmp_path
+):
+    """MGG keeps a route peer_body_radius_m plus half the planning box from a
+    peer's centre. The adapter's peer separation monitor derives its gap
+    margin from that clearance (adapters/peer_separation.py), so both come
+    from one pair of constants in the platform table."""
+    fleet_module = load_fleet_launch(monkeypatch, tmp_path, "mgg_peer_clearance")
+    from swarmdeck_sim.scenario import spawn_fleet
+
+    assert spawn_fleet.MGG_PEER_BODY_RADIUS_M == 0.6  # planner_node.h default
+    assert spawn_fleet.MGG_SIZE_EXTENSION_M == MGG_SIM_SIZE_EXTENSION_M
+    planners = [
+        node.parameters[-1]
+        for node in fleet_module.generate_launch_description()
+        if getattr(node, "package", "") == "mgg_ros"
+    ]
+    assert len(planners) == 2
+    for overrides in planners:
+        assert overrides["peer_body_radius_m"] == spawn_fleet.MGG_PEER_BODY_RADIUS_M
+        assert overrides["RobotParams.size_extension"] == pytest.approx(
+            [spawn_fleet.MGG_SIZE_EXTENSION_M] * 3
+        )
+    clearance = {
+        name: spawn_fleet.mgg_peer_clearance_m(spawn_fleet.robot_spec(name))
+        for name in ("scout_mini", "bunker", "spot")
+    }
+    assert clearance == pytest.approx(
+        {"scout_mini": 0.931, "bunker": 1.1365, "spot": 1.175}
+    )
+
+
 def test_sim_cell_rise_is_enabled_only_where_it_keeps_the_ramps(
     launch_module, monkeypatch, tmp_path
 ):

@@ -385,7 +385,7 @@ def test_sim_tick_cancels_a_stalled_route_as_a_no_progress_failure(sim_module, c
     bridge._goal_result(_ImmediateFuture(outcome), generation, handle)
     assert bridge.nav_status == "failed"
     assert bridge._nav_failure_reason == reason
-    assert bridge._route_stalled_handle is None
+    assert bridge._retired_route_handles == []
     assert not bridge._nav_quiet_unknown
 
     # And the failure fires once; later ticks do not cancel anything else.

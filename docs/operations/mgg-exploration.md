@@ -110,13 +110,25 @@ After the controller reports success, the adapter releases the peer reservation
 and calls `pci_replan` for the next path. Physical no-progress failures and
 recognised controller rejection/patience failures release the reservation and
 enter the same bounded recovery. The controller class includes
-`FAILED_TO_MAKE_PROGRESS`, `Controller patience exceeded`, `No valid trajectories`
-and `NO_VALID_CONTROL` / `No valid control`. Typed Nav2 results are decoded using
-the installed action constants. A FollowPath `error_code=104` segment, if present,
+`FAILED_TO_MAKE_PROGRESS`, `Controller patience exceeded`, `No valid trajectories`,
+`NO_VALID_CONTROL` / `No valid control` and `INVALID_PATH` / `Invalid path`.
+Typed Nav2 results are decoded using the installed action constants. Jazzy's
+`INVALID_PATH` (103) is DWB pruning a path the robot has been pushed or
+displaced off to nothing (run 12's Scout, with an empty message); a bare
+`error_code=103` without the installed constant is not recognised, since
+another action or release can use that number differently. Both rules hold
+on level ground only. The inherited simulation tilt policy still applies to
+every failed goal: with roll or pitch above 8°, an `Invalid path` or a bare
+`error_code=103` (like a patience failure) becomes a `tilted recovery;
+replanning`, which counts as physical evidence, records a terrain trip and
+replans. A FollowPath `error_code=104` segment, if present,
 is recognised with or without a preceding semicolon-separated message, including
 the message-less patience failure seen in run 10b. Humble's FollowPath has no
 `error_code`, so only textual diagnostics apply there. These controller failures
 do not by themselves prove a physical stall or label terrain.
+A robot that stops for a peer robot (see
+[Peer separation while driving](#peer-separation-while-driving)) enters the
+same recovery after a hold.
 
 The default permits two replacement paths, which means at most three failed
 movement attempts including the original path, shared across both failure
@@ -189,6 +201,14 @@ is dispatched the moment that interval ends. The simulation sets 0.15 s, since
 its robots' intentions are published and received by one process. A claim that
 arrives after the grant still revokes it and stops the path.
 
+Each `reservation invalidated by material map correction` also writes one
+info line: the token, the correction and mapping-graph revisions at the grant
+and now, the guard change (sum of squared transform-entry differences,
+threshold 0.01), how far the reserved target and the remaining route (from
+the path pose nearest the robot) moved in the reservation's own frame
+(`deployment` or `component`), and the guard transforms before and after. It
+only records the correction; the invalidation is unchanged.
+
 The adapter logs one `exploration timing:` line per path at info level, when
 the robot has moved 0.10 m from where it stood when the path was submitted, or
 when the path ends before that (superseded, rejected, stopped, controller
@@ -220,6 +240,163 @@ responses cannot re-enable the session. A new start waits for earlier start/stop
 requests to finish (or expire after 30 seconds if the planner restarted).
 No independent path follower should also consume
 `command_path`: that would bypass SwarmDeck's stop gate.
+
+### Peer separation while driving
+
+Endpoint reservations do not reserve the corridor between two endpoints, and
+MGG pins peer bodies once per planning request. In run 12 Scout robot_2 and
+Spot robot_3 held leases about 50 m apart on routes through one corridor and
+met head-on. In simulation the bridge therefore watches every ground robot's
+FollowPath route, exploration and Navigate/Return Home alike, at its 20 Hz
+watchdog rate (`adapters/peer_separation.py`), using the fresh peer poses (by
+robot id, at most 3 s old) that peer coordination already receives. These
+exist only with a surveyed deployment frame
+(`SWARMDECK_COORDINATION_FRAME=deployment`).
+
+- **Predicted contact.** Each tick predicts, over a horizon H = the peer
+  pose's age + 0.1 s watchdog latency + this robot's stopping time (speed /
+  `peer_brake_decel_mps2`, default 0.5 m/s², conservative until measured),
+  this robot moving along the rest of its route at its odometry speed, but
+  never less than 0.6 m/s (odometry shows no speed for the first 0.2 s of a
+  start, while the robot may already be accelerating; along its heading for
+  a route in another frame), and the peer moving
+  at the velocity of its last poses, after first extrapolating its stale pose
+  to now. A peer with a single pose so far counts as standing, with its pose
+  age × 0.6 m/s (Nav2's `max_vel_x`) added to the required gap.
+- **Required gap.** The two robots' half chassis lengths, from the platform
+  table (the long axis, so conservative across the width), plus a margin:
+  at most `peer_gap_margin_m` (default 0.1 m), and at most what MGG's own
+  peer clearance for this robot leaves over those half-lengths, less 0.02 m.
+  That clearance is MGG's peer body disc plus half the robot's planning box
+  (length + size extension): `MGG_PEER_BODY_RADIUS_M` (0.6 m, MGG's
+  default) and `MGG_SIZE_EXTENSION_M` (0.05 m, bistro.yaml) in
+  `spawn_fleet.py`, which `deploy/mgg/fleet.launch.py` sets on every
+  simulated planner. A Scout therefore needs 0.911 m from a Spot (clearance
+  0.931 m), a Bunker 1.1165 m (clearance 1.1365 m), so a route MGG admits
+  past a standing peer is not stopped and replanned into the same stop until
+  the budget runs out. `peer_stop_distance_m` in the bridge's exploration
+  config replaces the gap.
+- **Stop.** When the predicted minimum centre distance over H is below the
+  required gap and more than 0.02 m below the age-corrected current
+  distance, or below the half-length sum and below the current distance at
+  all (the physical floor), the goal is cancelled with a zero Twist. As in
+  MGG's own sweep rule, a route that keeps or increases the separation
+  proceeds even when it starts inside the gap: a Scout parked 0.85 m from a
+  Spot can drive away from it or along a tangent (after its turn, below),
+  while one starting toward it stops on the first tick, before it moves. Its
+  failure
+  reason, which the bridge also logs, is `yielding to peer <id> (predicted
+  gap <g> m < <required> m within horizon <H> s; now <d> m, pose age <a> s,
+  speed <v> m/s)`. There is no direction cone or "closing" test of its own:
+  a crossing, head-on or catching-up peer stops the route through the
+  prediction, while a route passing a parked peer at the required gap (a
+  Scout 0.93 m or a Bunker 1.15 m abeam of a parked Spot), leaving a staged
+  neighbour, or pulling away from a receding peer is not stopped.
+- **Departing from rest close to a peer.** Two robots that start together,
+  each trusting the other to stand still, can both turn into the same space
+  before either sees the other move (review r2: two Scouts 0.70 m apart on
+  converging curves ended 0.56 m apart). A peer is in the close zone while
+  the age-corrected distance is below the required gap plus the distance a
+  peer starting from rest closes before this robot sees it and stops:
+  0.6 m/s × (0.6 s publication period + 0.1 s latency) + 0.6² / (2 ×
+  `peer_brake_decel_mps2`), 0.78 m by default, derived from the monitor's
+  parameters. A robot departing from rest (measured speed below 0.05 m/s)
+  with a peer in that zone:
+  - as the **higher** robot id, relies on the peer standing still only if its
+    velocity is known from two poses, its newest pose is at most one
+    publication period old, and it is below 0.05 m/s; otherwise any predicted
+    minimum below the required gap (including the current distance) stops it;
+  - as the **lower** robot id, waits its turn: `waiting for peer <id> to
+    depart (departure priority: waiting <s> s more for the higher id to stand
+    still; …)`, until the peer has stood still for `peer_close_settle_s`
+    (4 s, the lower id's hold) since the latest of: the start of that
+    stillness, the first tick this robot wanted to leave with the peer in the
+    zone, and the last time a peer of still higher id stood in the peer's own
+    close zone (a peer that stands still only because it waits its own turn
+    says nothing about staying put). The intent is forgotten when the peer
+    leaves the zone, or after 15 s without an active route.
+
+  So in a close group started together the robots leave in descending id
+  order; a robot parked beside a retired or idle peer leaves after one
+  settle period. A robot already moving is not held; the prediction applies.
+  The physical floor is absolute.
+- **Never reverse.** A yield arms no wedge escape and no tilt retreat, is not
+  relabelled a tilted recovery, and records no terrain zone. A yield at the
+  terminal tilt still stops as that terminal tilt failure.
+- **Hold, then replan.** Exploration and objective recovery hold the robot
+  for `peer_yield_hold_s` (2 s, bounded to 0 to 10 s, in the exploration and
+  planning configs) and then request a fresh plan; MGG's per-request peer pin
+  then routes around the peer or answers blocked. A yield for predicted
+  contact counts as a failed movement attempt against the shared budget, so
+  repeated yields end in **EXPLORE BLOCKED** or a failed goal. Waiting a turn
+  to depart is not a failure: it holds and replans without spending the
+  budget (a robot in a chain of n close robots waits n − 1 turns), up to
+  `peer_priority_wait_max_s` of holds per goal (30 s, bounded to 0 to
+  600 s; reset by a controller success in exploration, by a new objective
+  for Navigate/Return Home). The cap is charged the wait actually held (the
+  hold, or the controller backoff when that is longer), and a wait of
+  nothing (`peer_yield_hold_s` and the backoff both zero) counts as an
+  ordinary movement attempt. Beyond the cap a further wait counts as a
+  failure, so a peer that keeps moving nearby cannot hold a robot forever. A
+  terminal failure of a Navigate/Return Home goal (the cap reached with the
+  budget spent, for example while a recovery holds) takes the goal from any
+  recovery already under way: it neither replans nor submits a route, which
+  the bridge also refuses under its goal lock. A lost-monitoring latch on the
+  goal makes an exploration yield terminal, as for controller-class
+  failures. Every cancelled route handle of the goal's generation is kept
+  until its result arrives, so a late `CANCELED` of an earlier route cannot
+  relabel a later yield.
+- **Deadlock.** When two robots yield to each other, the one with the lower
+  robot id (numeric order: robot_9 before robot_10; the id string breaks a
+  tie such as robot_1 and robot_01) holds twice as long, so the other
+  replans first; a turn-waiting robot holds as the lower id. The rule needs
+  no messages; a robot yielding to a peer that is not yielding back simply
+  holds longer.
+- **Margin.** Peer poses are published about every 0.5 s from the 0.2 s
+  exploration tick, so a received pose can be 0.6 s old. In the head-on
+  regression (0.6 m/s each way, poses up to 0.6 s old, braking at 0.5 m/s²
+  after the cancellation, 240 phase/gap combinations) both robots stop
+  2.07-2.40 m apart, centre to centre, against a Scout/Spot half-length sum
+  of 0.86 m. Pose age is measured from receipt; transport delay before
+  receipt is not seen. The real braking after a cancelled goal is not
+  measured yet: each yield's log line gives the predicted gap, horizon and
+  pose age for comparison. Two Scouts parked 0.65-1.60 m apart and started
+  together on converging curves (720 phase/spacing combinations) never come
+  closer than 0.65 m (half-length sum 0.61 m); groups of three and four
+  0.8 m apart leave in descending id order without closing in.
+- **Prediction limit.** Peers are predicted at constant velocity from their
+  last poses. Two robots that are both already moving, or a moving robot
+  that turns toward a peer just departing from rest near it, can converge
+  in a way neither predicts until the next pose; only departures from rest
+  are ordered.
+
+  **Asynchronous starts (known residual, review r3).** Departure order is
+  decided locally from 2 Hz poses, with no exchange of intent, so it cannot
+  exclude every start that is not simultaneous. The sequence:
+  1. the lower id gets a route first, beside an idle higher id, and waits
+     its turn (one 4 s hold);
+  2. just as its settle period expires and it replans, the higher id gets
+     its first route;
+  3. each sees the other known, fresh and standing, and both leave;
+  4. until the next pose (up to 0.6 s later) each predicts the other still
+     standing, and braking from then on no longer keeps them apart on
+     converging routes.
+
+  For two Scouts 0.70 m apart on the review's converging curves the
+  reviewer derived about 0.58 m; a sweep of higher-id start offsets
+  3.8–4.6 s over publication phases and 0.70/0.90 m spacings put 12 of 306
+  runs below the 0.612 m half-length sum, the worst at 0.537 m.
+  `test_higher_id_starting_as_the_lower_ids_settle_expires_keeps_apart`
+  encodes three of those cases as expected failures. A fix needs a
+  departure-intent protocol (broadcast the intent to leave, wait one
+  publication period, the highest id wins) and higher-rate peer state; it is
+  a separate follow-up. The monitor is still a strict addition over run 12,
+  which had no execution-time separation at all.
+- **Scope.** Simulation ground robots only; the ROS 1 and ROS 2 hardware
+  bridges have no monitor yet. The gap is between centres with each robot
+  counted by its half-length, so it is conservative across the width. A
+  peer that does not yield itself (one without a monitor) can still drive
+  into a stopped robot; the monitor never reverses away.
 
 ## ARGoS simulation
 

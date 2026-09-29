@@ -171,6 +171,8 @@ def generate_launch_description():
     sys.path.insert(0, str(here.resolve().parents[1]))
     from adapters.drone_config import DroneConfig
     from swarmdeck_sim.scenario.spawn_fleet import (
+        MGG_PEER_BODY_RADIUS_M,
+        MGG_SIZE_EXTENSION_M,
         robot_lidar_spec,
         robot_types,
         robot_spec,
@@ -239,6 +241,10 @@ def generate_launch_description():
                     platform
                 ],
                 "PlanningParams.v_max": GROUND_CRUISE_MPS[platform],
+                # The peer clearance the adapter's peer separation monitor
+                # derives its stopping gap from (spawn_fleet.MGG_PEER_*).
+                "peer_body_radius_m": MGG_PEER_BODY_RADIUS_M,
+                "RobotParams.size_extension": [MGG_SIZE_EXTENSION_M] * 3,
             }
         nodes += module.robot_nodes(
             robot,

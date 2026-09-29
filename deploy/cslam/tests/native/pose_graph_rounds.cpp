@@ -1,11 +1,12 @@
 #include <cslam/back_end/decentralized_pgo.h>
+#include "configured_noise.h"
 #include <cassert>
 #include <iostream>
 
 using namespace cslam;
 
 std::shared_ptr<rclcpp::Node> make_node(bool residual) {
-  auto node = std::make_shared<rclcpp::Node>("graph_rounds_test", "/r0");
+  auto node = std::make_shared<rclcpp::Node>("graph_rounds_test", "/r0", test_model_options());
   node->declare_parameter<int>("max_nb_robots", 1);
   node->declare_parameter<int>("robot_id", 0);
   node->declare_parameter<int64_t>("swarmdeck.map_epoch", 0);
@@ -77,7 +78,10 @@ int main(int argc, char** argv) {
   }
   assert(subscription->get_publisher_count() > 0);
   for (unsigned int round = 0; round < 3; ++round) {
-    manager.start_optimization();
+    // A revoked asynchronous solve may finish after the last cached result.
+    if (round == 1) manager.closure_diagnostics_json_ = "discarded round";
+    configured_noise(manager, *manager.pose_graph_);
+  manager.start_optimization();
     if (manager.optimizer_state_ == OptimizerState::OPTIMIZATION) {
       manager.optimization_result_.wait();
       manager.check_result_and_finish_optimization();
@@ -88,6 +92,7 @@ int main(int argc, char** argv) {
     }
     assert(reports.size() == round + 1);
     assert(reports.back().solution_clock == round + 1);
+    assert(reports.back().closure_diagnostics_json == reports.front().closure_diagnostics_json);
     assert(manager.optimization_count_ == 1);
     if (residual) {
       // Real report conversion and the subscriber update feed the next prior.

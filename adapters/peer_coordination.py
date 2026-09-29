@@ -85,6 +85,9 @@ class PeerCoordinator:
         self.decisions = {"granted": 0, "conflict": 0, "pending": 0}
         self.reservation_transform = None
         self.reservation_signature = None
+        # What the reservation was granted on, kept only to log what a
+        # material map correction moved (_log_material_correction).
+        self.reservation_route = None
         self.last_publish = 0.0
         self.radius = float(config.get("reservation_radius_m", 2.0))
         # How long a new claim waits to hear conflicting peer claims before it
@@ -206,6 +209,8 @@ class PeerCoordinator:
                         if component_changed
                         else "material map correction"
                     )
+                    if not component_changed:
+                        self._log_material_correction(guard, transform, value)
                     self.release(self.generation)
             if self.arbiter is None or self.arbiter.session_id != value["mission_id"]:
                 self.arbiter = LeaseArbiter(
@@ -225,6 +230,62 @@ class PeerCoordinator:
             }
             self.received_at = self.clock()
         except (ValueError, KeyError, TypeError):
+            return
+
+    def _log_material_correction(self, guard, transform, value):
+        """Log what a material map correction moved; never alters the decision.
+
+        The before/after guard transforms, how far the reserved target and
+        the rest of the route (from the pose nearest the robot) moved in the
+        reservation's own frame, the map revisions and the token. Run 12 lost
+        12 reservations this way without a record of what moved.
+        """
+        try:
+            route = self.reservation_route
+            before = np.asarray(self.reservation_transform, dtype=float)
+            after = np.asarray(guard, dtype=float)
+            points = np.array(
+                [[x, y, z, 1.0] for x, y, z in route["points"]], dtype=float
+            )
+            moved = np.linalg.norm(
+                (np.asarray(transform, dtype=float) @ points.T)[:3]
+                - (np.asarray(route["transform"], dtype=float) @ points.T)[:3],
+                axis=0,
+            )
+            read = getattr(self.bridge, "_route_progress_pose", None)
+            pose = read(route["frame"]) if callable(read) else None
+            start = 0
+            if pose is not None:
+                here = np.array([float(pose["x"]), float(pose["y"])])
+                start = int(np.argmin(np.linalg.norm(points[:, :2] - here, axis=1)))
+
+            def revision(key):
+                old, new = (
+                    "n/a" if revision is None else revision
+                    for revision in (route.get(key), value.get(key))
+                )
+                return f"{old} -> {new}"
+
+            def matrix(values):
+                return str((np.round(values, 4) + 0.0).tolist())  # no -0.0
+
+            frame = (
+                "deployment" if self.deployment_from_map is not None else "component"
+            )
+            change = transform_change_squared(after.tolist(), before.tolist())
+            self.bridge.node.get_logger().info(
+                f"[{self.bridge.id}] reservation invalidated by material map "
+                f"correction: token {self.token}; "
+                f"correction revision {revision('correction_revision')}, "
+                f"mapping graph revision {revision('mapping_graph_revision')}; "
+                f"guard change {change:.4f} > 0.01; "
+                f"target moved {moved[-1]:.3f} m, remaining route moved up to "
+                f"{moved[start:].max():.3f} m, in the {frame} frame; "
+                f"guard before {matrix(before)}, guard after {matrix(after)}"
+            )
+        except Exception:
+            # Diagnostics only: a missing logger or pose never changes the
+            # invalidation that follows.
             return
 
     def receive(self, msg):
@@ -261,6 +322,13 @@ class PeerCoordinator:
             T = np.asarray(self.authority["T_component_navigation"])
             self.reservation_transform = self.authority["reservation_guard"]
             self.reservation_signature = self.authority["signature"]
+            self.reservation_route = {
+                "frame": plan.frame_id,
+                "points": [(p.x, p.y, p.z) for p in plan.poses],
+                "transform": self.authority["T_component_navigation"],
+                "mapping_graph_revision": self.authority.get("mapping_graph_revision"),
+                "correction_revision": self.authority.get("correction_revision"),
+            }
             target = (T @ np.array([final.x, final.y, final.z, 1.0]))[:3]
             cost = sum(
                 math.dist((a.x, a.y, a.z), (b.x, b.y, b.z))
@@ -339,15 +407,24 @@ class PeerCoordinator:
         The tilt retreat (adapters/tilt_retreat.py) stops for a peer near its
         track. Empty without a surveyed deployment transform.
         """
+        return [(x, y) for x, y, _seen in self.peer_poses_in_map().values()]
+
+    def peer_poses_in_map(self):
+        """Fresh peer positions in this robot's ``map_pose`` frame, by robot.
+
+        Each value is (x, y, received_at) on this coordinator's monotonic
+        clock; the peer separation monitor (adapters/peer_separation.py)
+        stops a route for them. Empty without a surveyed deployment transform.
+        """
         if self.deployment_from_map is None:
-            return []
+            return {}
         map_from_deployment = np.linalg.inv(self.deployment_from_map)
-        peers = []
-        for x, y, seen in list(self.peer_positions.values()):
+        peers = {}
+        for robot, (x, y, seen) in list(self.peer_positions.items()):
             if self.clock() - seen > 3.0:
                 continue
             here = map_from_deployment @ np.array([x, y, 0.0, 1.0])
-            peers.append((float(here[0]), float(here[1])))
+            peers[robot] = (float(here[0]), float(here[1]), float(seen))
         return peers
 
     def publish_peer_bodies(self):
@@ -427,6 +504,7 @@ class PeerCoordinator:
             self.token = None
             self.reservation_transform = None
             self.reservation_signature = None
+            self.reservation_route = None
         self.generation = max(self.generation, generation)
 
     def begin_run(self, run_id, participants):

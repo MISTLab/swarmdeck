@@ -1,0 +1,92 @@
+diff --git a/cslam/include/cslam/back_end/decentralized_pgo.h b/cslam/include/cslam/back_end/decentralized_pgo.h
+index 69b6f46..492277a 100644
+--- a/cslam/include/cslam/back_end/decentralized_pgo.h
++++ b/cslam/include/cslam/back_end/decentralized_pgo.h
+@@ -41,6 +41,7 @@
+ #include "cslam/back_end/unchanged_graph.h"
+ #include "cslam/back_end/closure_diagnostics.h"
+ #include "cslam/back_end/inter_robot_gate.h"
++#include "cslam/back_end/backend_noise.h"
+ #include "cslam/back_end/utils/logger.h"
+ #include "cslam/back_end/utils/simulated_rendezvous.h"
+ 
+@@ -331,6 +332,7 @@ namespace cslam
+         std::string closure_diagnostics_json_;
+         std::string cached_closure_diagnostics_json_;
+         GateParameters gate_parameters_;
++        BackendNoise backend_noise_;
+         std::shared_ptr<rclcpp::Node> node_;
+ 
+         unsigned int max_nb_robots_, robot_id_, optimization_count_;
+diff --git a/cslam/src/back_end/decentralized_pgo.cpp b/cslam/src/back_end/decentralized_pgo.cpp
+index 358ad76..a32ad53 100644
+--- a/cslam/src/back_end/decentralized_pgo.cpp
++++ b/cslam/src/back_end/decentralized_pgo.cpp
+@@ -40,6 +40,40 @@ DecentralizedPGO::DecentralizedPGO(std::shared_ptr<rclcpp::Node> &node)
+ 
+   const bool simulation_model = node_->declare_parameter<bool>("backend.use_simulation_model", false);
+   const auto simulation_gate = GateParameters::simulation();
++  const auto simulation_noise = BackendNoise::simulation();
++  {
++    const double hardware = node_->declare_parameter<double>("backend.noise.hardware.odometry_translation_floor_m", backend_noise_.odometry_translation_floor_m);
++    const double simulation = node_->declare_parameter<double>("backend.noise.simulation.odometry_translation_floor_m", simulation_noise.odometry_translation_floor_m);
++    backend_noise_.odometry_translation_floor_m = simulation_model ? simulation : hardware;
++  }
++  {
++    const double hardware = node_->declare_parameter<double>("backend.noise.hardware.odometry_rotation_floor_rad", backend_noise_.odometry_rotation_floor_rad);
++    const double simulation = node_->declare_parameter<double>("backend.noise.simulation.odometry_rotation_floor_rad", simulation_noise.odometry_rotation_floor_rad);
++    backend_noise_.odometry_rotation_floor_rad = simulation_model ? simulation : hardware;
++  }
++  {
++    const double hardware = node_->declare_parameter<double>("backend.noise.hardware.odometry_translation_per_m", backend_noise_.odometry_translation_per_m);
++    const double simulation = node_->declare_parameter<double>("backend.noise.simulation.odometry_translation_per_m", simulation_noise.odometry_translation_per_m);
++    backend_noise_.odometry_translation_per_m = simulation_model ? simulation : hardware;
++  }
++  {
++    const double hardware = node_->declare_parameter<double>("backend.noise.hardware.odometry_rotation_per_m", backend_noise_.odometry_rotation_per_m);
++    const double simulation = node_->declare_parameter<double>("backend.noise.simulation.odometry_rotation_per_m", simulation_noise.odometry_rotation_per_m);
++    backend_noise_.odometry_rotation_per_m = simulation_model ? simulation : hardware;
++  }
++  {
++    const double hardware = node_->declare_parameter<double>("backend.noise.hardware.closure_translation_m", backend_noise_.closure_translation_m);
++    const double simulation = node_->declare_parameter<double>("backend.noise.simulation.closure_translation_m", simulation_noise.closure_translation_m);
++    backend_noise_.closure_translation_m = simulation_model ? simulation : hardware;
++  }
++  {
++    const double hardware = node_->declare_parameter<double>("backend.noise.hardware.closure_rotation_rad", backend_noise_.closure_rotation_rad);
++    const double simulation = node_->declare_parameter<double>("backend.noise.simulation.closure_rotation_rad", simulation_noise.closure_rotation_rad);
++    backend_noise_.closure_rotation_rad = simulation_model ? simulation : hardware;
++  }
++  backend_noise_.odometry(0.0);  // Validate configured floors before callbacks.
++  backend_noise_.closure();
++
+   {
+     const double hardware = node_->declare_parameter<double>("backend.inter_robot_gate.translation_floor_m", gate_parameters_.translation_floor);
+     const double simulation = node_->declare_parameter<double>("backend.inter_robot_gate_simulation.translation_floor_m", simulation_gate.translation_floor);
+@@ -358,7 +392,7 @@ void DecentralizedPGO::odometry_callback(
+   {
+     gtsam::Pose3 odom_diff = latest_local_pose_.inverse() * current_estimate;
+     gtsam::BetweenFactor<gtsam::Pose3> factor(latest_local_symbol_, symbol,
+-                                              odom_diff, default_noise_model_);
++                                              odom_diff, backend_noise_.odometry(odom_diff.translation().norm()));
+     pose_graph_->push_back(factor);
+   }
+ 
+@@ -395,7 +429,7 @@ void DecentralizedPGO::intra_robot_loop_closure_callback(
+                                    msg->keyframe1_id);
+ 
+     gtsam::BetweenFactor<gtsam::Pose3> factor(symbol_from, symbol_to, measurement,
+-                                default_noise_model_);
++                                backend_noise_.closure());
+ 
+     pose_graph_->push_back(factor);
+     RCLCPP_INFO(node_->get_logger(), "New intra-robot loop closure (%d, %d).", msg->keyframe0_id, msg->keyframe1_id);
+@@ -418,7 +452,7 @@ void DecentralizedPGO::inter_robot_loop_closure_callback(
+     gtsam::LabeledSymbol symbol_to(GRAPH_LABEL, robot1_c, msg->robot1_keyframe_id);
+ 
+     StampedBetweenFactor factor(symbol_from, symbol_to, measurement,
+-                                default_noise_model_, msg->stamp_ns);
++                                backend_noise_.closure(), msg->stamp_ns);
+ 
+     inter_robot_loop_closures_[{std::min(msg->robot0_id, msg->robot1_id),
+                                 std::max(msg->robot0_id, msg->robot1_id)}]

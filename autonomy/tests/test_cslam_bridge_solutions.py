@@ -1584,6 +1584,7 @@ def test_status_reports_each_counter_under_one_key():
     )
     keys = [key.value for key in status.keys if key is not None]
     values = [ast.unparse(value) for value in status.values]
+    assert "backend_status_counters" in keys
     assert "solutions" in keys and "corrections_applied" not in keys
     assert len(set(values)) == len(values)
 
@@ -1939,3 +1940,109 @@ def test_rejection_counter_snapshots_are_local_epoch_fenced_and_optional(bridge_
     assert status() is None
     receive({**payload, "map_epoch": 3, "counters": {"registration": 0}})
     assert status() == {"registration": 0}
+
+
+def test_solution_diagnostics_persist_received_closures_and_weights(
+    tmp_path, bridge_module
+):
+    from autonomy.cslam_diagnostics import persist_solution_diagnostics
+
+    msg = result("mission", 27, 0.0)
+    msg.closure_diagnostics_json = json.dumps(
+        {
+            "closures": [{"from": [0, 152], "to": [3, 144], "weight": 0.0}],
+            "gate_decisions": [{"decision": "refused", "rotation_error_rad": 0.3}],
+        }
+    )
+    path = persist_solution_diagnostics(tmp_path, "run", msg)
+    saved = json.loads(path.read_text())
+    assert saved["solution_clock"] == 27
+    assert saved["mission_id"] == "mission"
+    assert saved["diagnostics"] == json.loads(msg.closure_diagnostics_json)
+    assert path.parent == tmp_path / "solution_diagnostics" / "run"
+    # Periodic cached solutions have distinct clocks and remain inspectable.
+    msg.solution_clock = 28
+    assert persist_solution_diagnostics(tmp_path, "run", msg) != path
+
+
+def test_solution_diagnostics_preserve_restarted_optimizer_epoch(tmp_path):
+    from autonomy.cslam_diagnostics import persist_solution_diagnostics
+
+    msg = result("mission", 1, 0.0)
+    msg.closure_diagnostics_json = '{"closures":[]}'
+    first = persist_solution_diagnostics(tmp_path, "run", msg)
+    msg.map_epoch = 1
+    msg.robot_map_epochs = [1]
+    second = persist_solution_diagnostics(tmp_path, "run", msg)
+    assert first != second
+    assert json.loads(first.read_text())["robot_map_epochs"] == [0]
+
+
+def test_solution_diagnostics_skip_unchanged_payload_but_keep_epoch_changes(tmp_path):
+    from autonomy.cslam_diagnostics import persist_solution_diagnostics
+
+    last_written = {}
+    msg = result("mission", 1, 0.0)
+    msg.closure_diagnostics_json = '{"closures":[]}'
+    first = persist_solution_diagnostics(
+        tmp_path, "run", msg, last_written=last_written
+    )
+    msg.solution_clock = 2
+    assert (
+        persist_solution_diagnostics(tmp_path, "run", msg, last_written=last_written)
+        is None
+    )
+    assert list(first.parent.iterdir()) == [first]
+    msg.map_epoch = 1
+    msg.robot_map_epochs = [1]
+    assert (
+        persist_solution_diagnostics(tmp_path, "run", msg, last_written=last_written)
+        != first
+    )
+    msg.closure_diagnostics_json = '{"closures":[{"weight":1}]}'
+    msg.solution_clock = 3
+    assert persist_solution_diagnostics(tmp_path, "run", msg, last_written=last_written)
+
+
+def test_backend_failure_status_is_epoch_fenced(bridge_module):
+    core = NS(mission_id="mission", map_epoch=2, robot_index=1)
+    bridge = NS(core=core, backend_status_counts=None)
+    payload = dict(
+        mission_id="mission",
+        map_epoch=2,
+        robot_id=1,
+        counters={"pre_solve_failures": 3, "missing_keyframe0_skips": 1},
+    )
+    bridge_module.Bridge.backend_status(bridge, NS(data=json.dumps(payload)))
+    assert (
+        bridge_module.backend_counter_status(core, bridge.backend_status_counts)
+        == payload["counters"]
+    )
+    for invalid in (
+        {"map_epoch": 1},
+        {"robot_id": 0},
+        {"mission_id": "other"},
+        {"counters": {"pre_solve_failures": -1}},
+        {"counters": {"pre_solve_failures": True}},
+    ):
+        bridge_module.Bridge.backend_status(
+            bridge, NS(data=json.dumps({**payload, **invalid}))
+        )
+        assert bridge.backend_status_counts == payload
+    core.map_epoch = 3
+    assert (
+        bridge_module.backend_counter_status(core, bridge.backend_status_counts) is None
+    )
+
+
+def test_solution_diagnostics_nonfinite_values_become_null(tmp_path):
+    from autonomy.cslam_diagnostics import persist_solution_diagnostics
+
+    msg = result("mission", 1, 0.0)
+    msg.closure_diagnostics_json = '{"pre_solve_ms":NaN,"closures":[{"weight":Infinity}],"values":[-Infinity,1e999]}'
+    path = persist_solution_diagnostics(tmp_path, "run", msg)
+    assert json.loads(path.read_text())["diagnostics"] == {
+        "pre_solve_ms": None,
+        "closures": [{"weight": None}],
+        "values": [None, None],
+    }

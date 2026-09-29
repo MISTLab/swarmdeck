@@ -160,6 +160,11 @@ COPY deploy/patches/cslam-closure-quota.patch /tmp/cslam-closure-quota.patch
 COPY deploy/cslam/closure_quota.py /cslam_ws/src/cslam/cslam/closure_quota.py
 COPY deploy/cslam/closure_rejections.py /cslam_ws/src/cslam/cslam/closure_rejections.py
 COPY deploy/patches/cslam-rejection-counters.patch /tmp/cslam-rejection-counters.patch
+COPY deploy/cslam/include/ /cslam_ws/src/cslam/include/
+COPY deploy/patches/cslam-closure-instrumentation.patch /tmp/cslam-closure-instrumentation.patch
+COPY deploy/patches/cslam-inter-robot-gate.patch /tmp/cslam-inter-robot-gate.patch
+COPY deploy/patches/cslam-backend-noise.patch /tmp/cslam-backend-noise.patch
+COPY deploy/patches/cslam-review-r1.patch /tmp/cslam-review-r1.patch
 RUN cd src && git apply --check /tmp/cslam-solution-version.patch \
     && git apply /tmp/cslam-solution-version.patch \
     && git apply /tmp/cslam-keyframe-readiness.patch \
@@ -179,7 +184,11 @@ RUN cd src && git apply --check /tmp/cslam-solution-version.patch \
     && git apply /tmp/cslam-gnc-known-inliers.patch \
     && git apply /tmp/cslam-optimizer-election.patch \
     && git apply /tmp/cslam-closure-quota.patch \
-    && git apply /tmp/cslam-rejection-counters.patch
+    && git apply /tmp/cslam-rejection-counters.patch \
+    && git apply /tmp/cslam-closure-instrumentation.patch \
+    && git apply /tmp/cslam-inter-robot-gate.patch \
+    && git apply /tmp/cslam-backend-noise.patch \
+    && git apply /tmp/cslam-review-r1.patch
 
 # Native compilation verifies the versioned peer message contract.
 RUN . /opt/ros/jazzy/setup.sh \

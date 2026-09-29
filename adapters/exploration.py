@@ -15,6 +15,14 @@ import threading
 import time
 
 from adapters.navigation_result import is_recoverable_controller_failure
+from adapters.peer_separation import (
+    DEFAULT_PRIORITY_WAIT_MAX_S,
+    DEFAULT_YIELD_HOLD_S,
+    is_peer_stop,
+    is_priority_wait,
+    peer_yield_hold_s,
+    yielded_peer,
+)
 
 
 def is_physical_no_progress_failure(reason) -> bool:
@@ -356,6 +364,8 @@ class MggExploration:
         self.controller_replan_attempts = 0
         self.controller_replan_deadline = 0.0
         self.controller_replan_due = 0.0
+        self.controller_replan_uncounted = False
+        self.peer_priority_waited_s = 0.0
         self.awaiting_replan_path = False
         self.pending = None
         self.pending_kind = None
@@ -389,6 +399,23 @@ class MggExploration:
         )
         self.controller_replan_backoff_s = self._bounded_float(
             config.get("controller_replan_backoff_s", 0.25), 0.0, 10.0, 0.25
+        )
+        # How long a robot that stopped for a peer stands before it asks for
+        # a fresh plan (adapters/peer_separation.py).
+        self.peer_yield_hold_s = self._bounded_float(
+            config.get("peer_yield_hold_s", DEFAULT_YIELD_HOLD_S),
+            0.0,
+            10.0,
+            DEFAULT_YIELD_HOLD_S,
+        )
+        # Holds while this robot waits its turn to depart beside a higher id
+        # (adapters/peer_separation.py) are not movement failures; at most
+        # this much of them per goal, after which a wait counts as one.
+        self.peer_priority_wait_max_s = self._bounded_float(
+            config.get("peer_priority_wait_max_s", DEFAULT_PRIORITY_WAIT_MAX_S),
+            0.0,
+            600.0,
+            DEFAULT_PRIORITY_WAIT_MAX_S,
         )
         from adapters.terrain_exclusions import shared_terrain_exclusions
 
@@ -881,11 +908,14 @@ class MggExploration:
         quiet_for_goal = getattr(self.bridge, "_nav_quiet_unknown", False) is True and (
             type(quiet_generation) is not int or quiet_generation == goal_generation
         )
+        # The bridge stopped this route for a peer robot: a recoverable wait.
+        yielding = is_peer_stop(failure_reason) and not quiet_for_goal
         if not (
             is_physical_no_progress_failure(failure_reason)
             or (
                 is_recoverable_controller_failure(failure_reason) and not quiet_for_goal
             )
+            or yielding
         ):
             detail = (
                 str(failure_reason).strip()
@@ -912,11 +942,34 @@ class MggExploration:
             self.controller_replan_generation = self.generation
             self.controller_goal_generation = goal_generation
             self.controller_replan_attempts = 0
+            self.peer_priority_waited_s = 0.0
         # This deadline bounds production of the next replacement path. Time
         # spent physically attempting the current path does not consume the
         # next recovery window.
         self.controller_replan_deadline = now + self.controller_replan_deadline_s
-        if self.controller_replan_attempts >= self.controller_replan_max_attempts:
+        hold = self.controller_replan_backoff_s
+        if yielding:
+            hold = max(
+                hold,
+                peer_yield_hold_s(
+                    self.bridge.id,
+                    yielded_peer(failure_reason),
+                    self.peer_yield_hold_s,
+                ),
+            )
+        # Waiting for a higher-id peer to depart first is not a failure,
+        # within its own cap, which is charged the wait actually held. A wait
+        # of nothing (no hold, no backoff) is an ordinary counted attempt.
+        waiting_turn = (
+            yielding
+            and is_priority_wait(failure_reason)
+            and hold > 0.0
+            and self.peer_priority_waited_s < self.peer_priority_wait_max_s
+        )
+        if (
+            not waiting_turn
+            and self.controller_replan_attempts >= self.controller_replan_max_attempts
+        ):
             self.warn(
                 f"controller recovery exhausted after "
                 f"{self.controller_replan_attempts + 1} failed movement attempts; "
@@ -924,11 +977,28 @@ class MggExploration:
             )
             self._stop_without_motion(status="blocked")
             return
-        self.warn(f"controller failed; requesting a fresh MGG plan: {failure_reason}")
+        if yielding:
+            if waiting_turn:
+                self.peer_priority_waited_s += hold
+                self.controller_replan_uncounted = True
+                self.warn(
+                    f"{failure_reason}; holding {hold:.1f} s before a fresh MGG "
+                    "plan, not counted against the movement budget "
+                    f"({self.peer_priority_waited_s:.1f} of "
+                    f"{self.peer_priority_wait_max_s:.0f} s of waiting)"
+                )
+            else:
+                self.warn(
+                    f"{failure_reason}; holding {hold:.1f} s before a fresh MGG plan"
+                )
+        else:
+            self.warn(
+                f"controller failed; requesting a fresh MGG plan: {failure_reason}"
+            )
         self.status = "waiting"
         self.awaiting_replan_path = False
-        self.controller_replan_due = now + self.controller_replan_backoff_s
-        self.wake(self.controller_replan_backoff_s)
+        self.controller_replan_due = now + hold
+        self.wake(hold)
 
     def _drive_controller_replan(self, now):
         if (
@@ -977,7 +1047,10 @@ class MggExploration:
             return
         if self.awaiting_replan_path or now < self.controller_replan_due:
             return
-        self.controller_replan_attempts += 1
+        if self.controller_replan_uncounted:
+            self.controller_replan_uncounted = False
+        else:
+            self.controller_replan_attempts += 1
         self.controller_replan_due = math.inf
         self._request_replan(self.generation, recovery=True)
 
@@ -1035,6 +1108,8 @@ class MggExploration:
         self.controller_replan_attempts = 0
         self.controller_replan_deadline = 0.0
         self.controller_replan_due = 0.0
+        self.controller_replan_uncounted = False
+        self.peer_priority_waited_s = 0.0
         self.awaiting_replan_path = False
 
     def _stop_without_motion(self, *, status):

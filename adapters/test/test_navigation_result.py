@@ -50,6 +50,7 @@ def test_existing_diagnostic_is_preserved_without_duplication():
         ("NO_VALID_CONTROL", 106, "No valid control"),
         ("PATIENCE_EXCEEDED", 9, "Controller patience exceeded"),
         ("NO_VALID_CONTROL", 7, "No valid control"),
+        ("INVALID_PATH", 103, "Invalid path"),
     ],
 )
 def test_typed_controller_failure_retains_diagnostic_without_claiming_physical_stall(
@@ -70,6 +71,9 @@ def test_typed_controller_failure_retains_diagnostic_without_claiming_physical_s
         ("No valid trajectories out of 440!", True),
         ("NO_VALID_CONTROL; error_code=106", True),
         ("No valid control", True),
+        ("Invalid path; error_code=103", True),
+        ("INVALID_PATH", True),
+        ("error_code=103", False),
         ("error_code=1040", False),
         ("error_code=999", False),
         ("controller transport failed", False),
@@ -85,3 +89,24 @@ def test_recoverable_controller_failure_classifier_is_explicit(reason, recoverab
     from adapters import navigation_result
 
     assert navigation_result.is_recoverable_controller_failure(reason) is recoverable
+
+
+def test_typed_invalid_path_with_empty_message_is_a_recoverable_controller_failure():
+    """Run 12: Jazzy DWB pruned the plan to nothing and FollowPath returned
+    INVALID_PATH (103) with no message; it retired exploration outright."""
+    from adapters import navigation_result
+
+    result = NS(error_msg="", error_code=103, INVALID_PATH=103, PATIENCE_EXCEEDED=104)
+    reason = navigation_failure_reason(result)
+    assert reason == "Invalid path; error_code=103"
+    assert navigation_result.is_recoverable_controller_failure(reason)
+    assert not is_physical_no_progress_failure(reason)
+
+
+def test_invalid_path_number_is_decoded_only_from_the_installed_constant():
+    """Another action or release can use 103 for something else."""
+    from adapters import navigation_result
+
+    reason = navigation_failure_reason(NS(error_msg="", error_code=103))
+    assert reason == "error_code=103"
+    assert not navigation_result.is_recoverable_controller_failure(reason)
