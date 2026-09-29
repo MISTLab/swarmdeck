@@ -129,6 +129,9 @@ class MggObjectivePlanning:
             10.0,
             DEFAULT_YIELD_HOLD_S,
         )
+        self.peer_yield_max_total = self._bounded_int(
+            config.get("peer_yield_max_total", 18), 0, 1000, 18
+        )
         # Waiting to depart after a higher-id peer is not a movement failure,
         # up to this much of it per objective (adapters/peer_separation.py).
         self.peer_priority_wait_max_s = self._bounded_float(
@@ -147,6 +150,7 @@ class MggObjectivePlanning:
         self._nav_failure_reason = None
         self._nav_failure_generation = None
         self._controller_attempts = 0
+        self._peer_stops = 0
         self._controller_deadline = 0.0
         self._controller_due = 0.0
         self._controller_hold_s = 0.0
@@ -552,6 +556,7 @@ class MggObjectivePlanning:
             self._nav_failure_reason = None
             self._nav_failure_generation = None
             self._controller_attempts = 0
+            self._peer_stops = 0
             self._priority_waited_s = 0.0
             self._departure_legs = 0
             self._departure_route = None
@@ -864,6 +869,12 @@ class MggObjectivePlanning:
             self._fail_if_current(str(reason or "controller failed"), active[0])
             return
         with self._lock:
+            if not self._owns(active[0]):
+                return
+            # Repeated ticks of the stopped route are not new peer stops,
+            # even if this recovery's hold has just crossed the priority cap.
+            if yielding and self._recovery_thread is not None:
+                return
             # Waiting for a higher-id peer to depart first is not a failure,
             # within its own cap.
             hold = (
@@ -885,21 +896,30 @@ class MggObjectivePlanning:
                 and effective > 0.0
                 and self._priority_waited_s < self.peer_priority_wait_max_s
             )
+            peer_stop = yielding and not waiting_turn
+            peer_exhausted = peer_stop and self._peer_stops >= self.peer_yield_max_total
             exhausted = (
                 not yielding
                 and self._controller_attempts >= self.controller_replan_max_attempts
             )
-        if exhausted:
-            self._fail_if_current(
-                str(reason or "controller made no progress"), active[0]
-            )
-        else:
-            self._start_controller_recovery(
-                active[0],
-                hold,
-                uncounted=yielding,
-                charge_s=effective if waiting_turn else 0.0,
-            )
+            if peer_exhausted:
+                failure = f"objective blocked after {self._peer_stops + 1} peer stops: {reason}"
+            elif exhausted:
+                failure = str(reason or "controller made no progress")
+            else:
+                if (
+                    self._start_controller_recovery(
+                        active[0],
+                        hold,
+                        uncounted=yielding,
+                        charge_s=effective if waiting_turn else 0.0,
+                    )
+                    and peer_stop
+                ):
+                    self._peer_stops += 1
+                return
+        # Failure takes the goal lock: never report it under the planner lock.
+        self._fail_if_current(failure, active[0])
 
     def tick(self):
         zones = getattr(self, "terrain_exclusions", None)

@@ -86,7 +86,7 @@ def completed(value):
     return future
 
 
-def rig(monkeypatch, responder):
+def rig(monkeypatch, responder, config=None):
     package = ModuleType("mgg_msgs")
     services = ModuleType("mgg_msgs.srv")
     services.PlanObjective = Service
@@ -150,6 +150,7 @@ def rig(monkeypatch, responder):
             "objective_timeout_s": 0.1,
             "authority_replan_backoff_s": 0.0,
             "controller_replan_backoff_s": 0.0,
+            **(config or {}),
         },
     )
     return bridge, planner, client
@@ -423,7 +424,7 @@ def _priority_waits_until_failure(monkeypatch, *, hold_s, backoff_s, cap_s, atte
     planner.controller_replan_deadline_s = 30.0
     monkeypatch.setattr(objective_planning.time, "sleep", lambda _s: None)
     assert planner.navigate({"x": 1, "y": 1})
-    for waits in range(1, 20):
+    for waits in range(1, 22):
         bridge._nav_failure_reason = PRIORITY_WAIT
         bridge.nav_status = "failed"
         planner.tick()
@@ -439,7 +440,7 @@ def test_zero_hold_priority_waits_do_not_spend_physical_attempts(monkeypatch):
     waits, planner = _priority_waits_until_failure(
         monkeypatch, hold_s=0.0, backoff_s=0.0, cap_s=30.0, attempts=2
     )
-    assert waits is None
+    assert waits == 19, "the 19th peer stop exceeds the default total"
     assert planner._controller_attempts == 0
     assert planner._priority_waited_s == 0.0
 
@@ -450,7 +451,7 @@ def test_zero_hold_priority_waits_charge_their_backoff_to_the_cap(monkeypatch):
     waits, planner = _priority_waits_until_failure(
         monkeypatch, hold_s=0.0, backoff_s=0.25, cap_s=0.5, attempts=0
     )
-    assert waits is None
+    assert waits == 21, "two exempt waits, then 19 counted peer stops"
     assert planner._controller_attempts == 0
     assert planner._priority_waited_s == pytest.approx(0.5)
 
@@ -1430,3 +1431,149 @@ def test_physical_only_objective_still_exhausts_at_configured_attempts(monkeypat
         == PHYSICAL_105
     )
     assert client.call_async.call_count == 3
+
+
+@pytest.mark.parametrize("objective", ["navigate", "return_home"])
+def test_nineteenth_peer_stop_fails_the_objective_with_peer_reason(
+    monkeypatch, objective
+):
+    import adapters.objective_planning as objective_planning
+
+    bridge, planner, client = rig(monkeypatch, response_for)
+    monkeypatch.setattr(objective_planning.time, "sleep", lambda _s: None)
+    assert planner.plan(objective, {"x": 1, "y": 1})
+    for _ in range(18):
+        fail_route(bridge, planner, PEER_YIELD)
+        assert bridge.nav_status == "active"
+    fail_route(bridge, planner, PEER_YIELD)
+    assert bridge.nav_status == "failed"
+    assert planner.decorate_state({"nav_status": "failed"})["nav_failure_reason"] == (
+        f"objective blocked after 19 peer stops: {PEER_YIELD}"
+    )
+    assert planner._controller_attempts == 0
+    assert client.call_async.call_count == 19
+    assert planner.global_display_plan() is None
+
+
+@pytest.mark.parametrize(
+    "configured, allowed",
+    [(0, 0), (-1, 0), (1, 1), (2, 2), (1001, 1000), ("invalid", 18)],
+)
+def test_objective_peer_stop_budget_uses_configured_bounds(
+    monkeypatch, configured, allowed
+):
+    import adapters.objective_planning as objective_planning
+
+    bridge, planner, client = rig(
+        monkeypatch, response_for, {"peer_yield_max_total": configured}
+    )
+    monkeypatch.setattr(objective_planning.time, "sleep", lambda _s: None)
+    assert planner.navigate({"x": 1, "y": 1})
+    for _ in range(allowed):
+        fail_route(bridge, planner, PEER_YIELD)
+        assert bridge.nav_status == "active"
+    fail_route(bridge, planner, PEER_YIELD)
+    assert bridge.nav_status == "failed"
+    assert (
+        planner._nav_failure_reason
+        == f"objective blocked after {allowed + 1} peer stops: {PEER_YIELD}"
+    )
+    assert client.call_async.call_count == allowed + 1
+
+
+def test_new_objective_claim_resets_the_peer_stop_budget(monkeypatch):
+    import adapters.objective_planning as objective_planning
+
+    bridge, planner, _ = rig(monkeypatch, response_for, {"peer_yield_max_total": 1})
+    monkeypatch.setattr(objective_planning.time, "sleep", lambda _s: None)
+    assert planner.navigate({"x": 1, "y": 1})
+    fail_route(bridge, planner, PEER_YIELD)
+    fail_route(bridge, planner, PEER_YIELD)
+    assert bridge.nav_status == "failed"
+    claim = planner.claim_objective("return_home", {"x": 0, "y": 0})
+    assert planner._peer_stops == 0
+    assert planner.execute_claimed(claim)
+    fail_route(bridge, planner, PEER_YIELD)
+    assert bridge.nav_status == "active"
+    fail_route(bridge, planner, PEER_YIELD)
+    assert (
+        planner._nav_failure_reason
+        == f"objective blocked after 2 peer stops: {PEER_YIELD}"
+    )
+
+
+def test_departure_leg_success_does_not_reset_objective_peer_stops(monkeypatch):
+    import adapters.objective_planning as objective_planning
+
+    def respond(request):
+        if client.call_async.call_count == 2:
+            return departure_for(request)
+        return response_for(request)
+
+    bridge, planner, client = rig(monkeypatch, respond, {"peer_yield_max_total": 1})
+    monkeypatch.setattr(objective_planning.time, "sleep", lambda _s: None)
+    assert planner.return_home({"x": 1, "y": 1})
+    fail_route(bridge, planner, PEER_YIELD)
+    assert planner._departure_route is not None
+    bridge.nav_status = "succeeded"
+    planner.tick()
+    join_recovery(planner)
+    assert bridge.nav_status == "active"
+    fail_route(bridge, planner, PEER_YIELD)
+    assert bridge.nav_status == "failed"
+    assert (
+        planner._nav_failure_reason
+        == f"objective blocked after 2 peer stops: {PEER_YIELD}"
+    )
+    assert client.call_async.call_count == 3
+    assert planner._controller_attempts == 0
+
+
+@pytest.mark.parametrize("reason", [PEER_YIELD, PRIORITY_WAIT])
+def test_repeated_ticks_during_one_peer_hold_charge_only_one_stop(monkeypatch, reason):
+    import adapters.objective_planning as objective_planning
+
+    sleeping, release = threading.Event(), threading.Event()
+
+    def paused_sleep(_seconds):
+        sleeping.set()
+        assert release.wait(timeout=5.0)
+
+    bridge, planner, _ = rig(monkeypatch, response_for, {"peer_yield_max_total": 1})
+    planner.peer_priority_wait_max_s = 0.0
+    monkeypatch.setattr(objective_planning.time, "sleep", paused_sleep)
+    assert planner.navigate({"x": 1, "y": 1})
+    bridge._nav_failure_reason = reason
+    bridge.nav_status = "failed"
+    planner.tick()
+    assert sleeping.wait(timeout=5.0)
+    try:
+        for _ in range(25):
+            planner.tick()
+        assert planner._nav_failure_reason is None
+        assert planner._peer_stops == 1
+    finally:
+        release.set()
+        join_recovery(planner)
+    assert bridge.nav_status == "active"
+    fail_route(bridge, planner, reason)
+    assert (
+        planner._nav_failure_reason == f"objective blocked after 2 peer stops: {reason}"
+    )
+
+
+def test_within_cap_priority_wait_is_exempt_from_a_zero_peer_budget(monkeypatch):
+    import adapters.objective_planning as objective_planning
+
+    bridge, planner, _ = rig(monkeypatch, response_for, {"peer_yield_max_total": 0})
+    monkeypatch.setattr(objective_planning.time, "sleep", lambda _s: None)
+    assert planner.navigate({"x": 1, "y": 1})
+    fail_route(bridge, planner, PRIORITY_WAIT)
+    assert bridge.nav_status == "active"
+    assert planner._priority_waited_s == 4.0
+    assert planner._peer_stops == 0
+    fail_route(bridge, planner, PEER_YIELD)
+    assert (
+        planner._nav_failure_reason
+        == f"objective blocked after 1 peer stops: {PEER_YIELD}"
+    )
