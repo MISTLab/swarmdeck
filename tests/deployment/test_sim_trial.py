@@ -591,6 +591,62 @@ def test_the_recorder_keeps_the_first_pose_of_every_tenth_of_a_second():
         sim_trial_recorder.GroundTruthSampler(rate_hz=0.0)
 
 
+def test_the_recorder_exits_at_its_sim_cutoff_on_a_frozen_clock(monkeypatch, tmp_path):
+    """Review r0: the stop-file check overwrote the cutoff's done=True with
+    False, and a clock frozen at the cutoff never calls back again."""
+    import sys
+    from types import ModuleType
+
+    callbacks, spins = {}, []
+    frozen = SimpleNamespace(clock=SimpleNamespace(sec=30, nanosec=0))
+    node = SimpleNamespace(
+        create_subscription=lambda _type, topic, callback, _qos: callbacks.update(
+            {topic: callback}
+        ),
+        destroy_node=lambda: None,
+    )
+
+    def spin_once(_node, timeout_sec):
+        spins.append(timeout_sec)
+        assert len(spins) <= 3, "the recorder ignored its --until-sim-s cutoff"
+        callbacks["/clock"](frozen)
+
+    rclpy = ModuleType("rclpy")
+    rclpy.init = lambda: None
+    rclpy.create_node = lambda _name: node
+    rclpy.spin_once = spin_once
+    rclpy.try_shutdown = lambda: None
+    qos = ModuleType("rclpy.qos")
+    qos.qos_profile_sensor_data = None
+    nav_msgs, nav_messages = ModuleType("nav_msgs"), ModuleType("nav_msgs.msg")
+    nav_messages.Odometry = object
+    rosgraph, rosgraph_messages = (
+        ModuleType("rosgraph_msgs"),
+        ModuleType("rosgraph_msgs.msg"),
+    )
+    rosgraph_messages.Clock = object
+    for name, module in {
+        "rclpy": rclpy,
+        "rclpy.qos": qos,
+        "nav_msgs": nav_msgs,
+        "nav_msgs.msg": nav_messages,
+        "rosgraph_msgs": rosgraph,
+        "rosgraph_msgs.msg": rosgraph_messages,
+    }.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["sim_trial_recorder", str(tmp_path), "--robots", "robot_0"]
+        + ["--until-sim-s", "30"],
+    )
+
+    assert sim_trial_recorder.main() == 0
+    assert len(spins) == 1
+    assert not (tmp_path / "stop").exists()
+    assert json.loads((tmp_path / "clock.json").read_text())["sim_s"] == 30.0
+
+
 def test_a_trajectory_row_carries_roll_and_pitch_rounded_to_a_tenth_of_a_mm():
     message = _ground_truth(
         12_345_678_901,

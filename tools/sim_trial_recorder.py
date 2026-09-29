@@ -146,7 +146,8 @@ def main() -> int:
             rclpy.spin_once(node, timeout_sec=0.5)
             if time.monotonic() - checked >= 1.0:
                 checked = time.monotonic()
-                state["done"] = stop.exists()
+                if stop.exists():
+                    state["done"] = True
     except KeyboardInterrupt:
         pass
     finally:
