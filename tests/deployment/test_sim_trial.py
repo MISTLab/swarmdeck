@@ -170,6 +170,138 @@ def test_tilt_trips_are_classified_and_located_on_the_ground_truth():
     assert metrics.tilt_trips(list(zip(walls, SIM_LOG)), to_sim)[0]["x"] is None
 
 
+# Lines exactly as the simulation adapter logged them in run 13 (diag-run13),
+# plus the tilted-recovery line the adapter logs since sd-run13.
+RUN13_SIM_LOG = [
+    "2026-09-29T00:41:29.031009754Z [WARN] [1790642489.030961688] "
+    "[swarmdeck_adapter_sim]: [robot_2] skipping wedge escape: roll or pitch "
+    "exceeds 8°; leaving recovery to the planner",
+    "2026-09-29T00:41:29.033412465Z [WARN] [1790642489.033369881] "
+    "[swarmdeck_adapter_sim]: [robot_2] exploration: controller failed; "
+    "requesting a fresh MGG plan: Controller patience exceeded; error_code=104; "
+    "tilted recovery; replanning",
+    "2026-09-29T00:16:39.928490616Z [WARN] [1790640999.927440659] "
+    "[swarmdeck_adapter_sim]: [robot_2] yielding to peer robot_3 (predicted gap "
+    "0.87 m < 0.91 m within horizon 1.63 s; now 2.13 m, pose age 0.33 s, speed "
+    "0.00 m/s); cancelling the route as a peer yield",
+    "2026-09-29T00:16:39.932697014Z [WARN] [1790640999.932481914] "
+    "[swarmdeck_adapter_sim]: [robot_2] exploration: yielding to peer robot_3 "
+    "(predicted gap 0.87 m < 0.91 m within horizon 1.63 s; now 2.13 m, pose age "
+    "0.33 s, speed 0.00 m/s); holding 4.0 s before a fresh MGG plan",
+    "2026-09-29T00:16:41.000000000Z [WARN] [1] [swarmdeck_adapter_sim]: "
+    "[robot_1] waiting for peer robot_3 to depart (departure priority: waiting "
+    "1.0 s more for the higher id to stand still; predicted gap 0.50 m, required "
+    "0.91 m, horizon 1.80 s; now 1.60 m, pose age 0.10 s, speed 0.00 m/s); "
+    "cancelling the route as a departure-priority wait",
+    "2026-09-29T01:00:30.100000000Z [INFO] [1] [swarmdeck_adapter_sim]: "
+    "[robot_0] reservation invalidated by material map correction: token (1, "
+    "531600000000); correction revision 3 -> 4",
+]
+
+TILTED_RECOVERY_LINE = (
+    "2026-09-30T00:41:29.031009754Z [WARN] [1] [swarmdeck_adapter_sim]: "
+    "[robot_2] tilted recovery (roll 3°, pitch -11°): Controller patience "
+    "exceeded; error_code=104"
+)
+
+
+def _timed(lines):
+    return [(metrics.log_wall_s(line), line) for line in lines]
+
+
+def test_tilted_recovery_zones_count_as_tilt_trips():
+    to_sim = lambda wall: wall - 1790640000.0  # noqa: E731
+    trips = metrics.tilt_trips(_timed(RUN13_SIM_LOG), to_sim)
+    # Run 13's off-2 Scout: 0 trips reported, though its zone boxed it in.
+    assert [(t["robot"], t["kind"]) for t in trips] == [("robot_2", "tilted_recovery")]
+    assert trips[0]["sim_s"] == pytest.approx(2489.031, abs=1e-3)
+    # Since sd-run13 each tilted recovery logs one line of its own; the older
+    # "skipping wedge escape" line then accompanies only a refused retreat.
+    current = [TILTED_RECOVERY_LINE, RUN13_SIM_LOG[0]]
+    (trip,) = metrics.tilt_trips(_timed(current), to_sim)
+    assert trip["kind"] == "tilted_recovery"
+    assert trip["reason"] == (
+        "tilted recovery (roll 3°, pitch -11°): Controller patience exceeded; "
+        "error_code=104"
+    )
+
+
+def test_peer_stops_and_reservation_invalidations_are_counted_per_robot():
+    counts = metrics.adapter_events(_timed(RUN13_SIM_LOG))
+    assert counts == {
+        "robot_0": {"yields": 0, "priority_waits": 0, "reservation_invalidations": 1},
+        "robot_1": {"yields": 0, "priority_waits": 1, "reservation_invalidations": 0},
+        "robot_2": {"yields": 1, "priority_waits": 0, "reservation_invalidations": 0},
+    }
+
+
+MGG_PREFIX = "2026-09-29T01:00:32.140078311Z [mggplanner_node-1] [WARN] [1] "
+
+
+def test_no_map_refusals_and_departures_come_from_the_planner_log():
+    lines = [
+        "2026-09-29T00:01:03.210045827Z [mggplanner_node-1] [INFO] [1] "
+        "[robot_0.mgg.mggplanner_node]: plan request: grid graph: ...",
+        "2026-09-29T00:01:33.365651348Z [mggplanner_node-1] [WARN] [1] "
+        "[robot_1.mgg.mggplanner_node]: plan request refused: no map",
+        "2026-09-29T00:02:03.237879675Z [mggplanner_node-1] [INFO] [1] "
+        "[robot_1.mgg.mggplanner_node]: plan request: grid graph: ...",
+        MGG_PREFIX + "[robot_0.mgg.mggplanner_node]: plan request refused: no map",
+        MGG_PREFIX + "[robot_0.mgg.mgg_pci]: planner returned no path; retrying "
+        "in 1.0 s",
+    ]
+    timed = _timed(lines)
+    assert metrics.no_map_refusals(timed) == {"robot_0": 1, "robot_1": 1}
+    to_sim = lambda wall: wall - 1790640000.0  # noqa: E731
+    departures = metrics.departures(timed, to_sim)
+    # A robot departs when the fleet releases it: its first plan request,
+    # refused or not.
+    assert departures == {
+        "robot_0": pytest.approx(63.210, abs=1e-3),
+        "robot_1": pytest.approx(93.366, abs=1e-3),
+    }
+
+
+def test_the_cslam_gate_counts_come_from_the_last_pre_solve():
+    def gate(stamp, decisions):
+        return (
+            f"2026-09-29T00:11:{stamp}Z [pose_graph_manager-4] [INFO] [1] "
+            "[r0.pose_graph_manager]: Inter-robot gate pre-solve 387.152 ms "
+            "decisions=" + json.dumps([{"decision": d} for d in decisions])
+        )
+
+    lines = [
+        gate("10.0", ["first_link", "refused"]),
+        "2026-09-29T00:11:10.5Z [pose_graph_manager-4] [INFO] [1] unrelated",
+        gate("11.7", ["first_link", "admitted", "admitted", "refused", "pcm_admitted"]),
+    ]
+    # Every solve re-decides every candidate: the last line is the trial's.
+    assert metrics.cslam_gate_decisions(_timed(lines)) == {
+        "first_link": 1,
+        "admitted": 2,
+        "refused": 1,
+        "pcm_admitted": 1,
+    }
+    assert metrics.cslam_gate_decisions([]) == {}
+
+
+def test_stuck_minutes_start_at_each_robots_own_departure():
+    # Run 13: robots 2 and 3 are released 61 and 91 s after the start, so
+    # their first minute parked at the spawn is the stagger, not stuck.
+    rows = parked(0, 91, "late") + [
+        (float(t), "late", (t - 91) * 0.5, 0.0, 0.0) for t in range(91, 240)
+    ]
+    rows += parked(0, 240, "boxed")  # released at 30 s and never moved
+    rows += parked(0, 240, "unreleased")
+    stuck = metrics.stuck_robot_minutes(
+        rows, 0.0, 240.0, departures={"late": 91.0, "boxed": 30.0}
+    )
+    # "late": minutes from 91 s, all driving; "boxed": the three whole minutes
+    # from 30 s; a robot never released keeps the trial's clock.
+    assert stuck == {"late": 0, "boxed": 3, "unreleased": 4}
+    assert metrics.stuck_robot_minutes(rows, 0.0, 240.0)["late"] == 1
+
+
 def test_handoffs_and_plan_times_come_from_the_planner_log():
     prefix = "2026-09-27T11:20:26.286690374Z [mggplanner_node-1] [INFO] [1] "
     lines = [
@@ -340,8 +472,24 @@ def _write_run(run, *, floor_x):
         for t in range(100, 161):
             stream.write(f"{t},robot_0,0.0,0.0,0.0,0.0,{900 + t}\n")
     (run / "logs").mkdir()
-    (run / "logs" / "swarmdeck-sim-1.log").write_text(SIM_LOG[0] + "\n")
-    (run / "mgg.log").write_text("")
+    inside = "1970-01-01T00:16:50.000000000Z "  # wall 1010 s, inside the run
+    (run / "logs" / "swarmdeck-sim-1.log").write_text(
+        SIM_LOG[0]
+        + "\n"
+        + inside
+        + "[WARN] [1] [swarmdeck_adapter_sim]: [robot_0] yielding to peer robot_1 "
+        "(predicted gap 0.87 m < 0.91 m within horizon 1.63 s; now 2.13 m, pose "
+        "age 0.33 s, speed 0.00 m/s); cancelling the route as a peer yield\n"
+    )
+    (run / "logs" / "swarmdeck-peer0-1.log").write_text(
+        inside + "[INFO] [1] [r0.pose_graph_manager]: Inter-robot gate pre-solve "
+        '1.0 ms decisions=[{"decision":"refused"},{"decision":"admitted"},'
+        '{"decision":"admitted"}]\n'
+    )
+    (run / "mgg.log").write_text(
+        inside + "[mggplanner_node-1] [WARN] [1] [robot_0.mgg.mggplanner_node]: "
+        "plan request refused: no map\n"
+    )
 
 
 def test_analyze_scores_a_saved_run_and_pairs_runs(tmp_path):
@@ -370,12 +518,25 @@ def test_analyze_scores_a_saved_run_and_pairs_runs(tmp_path):
             "unplaced_robots": {"robot_1": "not in the fleet"},
         },
     ]
-    assert saved["stuck_robot_minutes"] == 1  # parked for the whole minute
+    # Released at its first plan request, 10 s in: no whole minute is left.
+    assert saved["per_robot"]["robot_0"]["departure_s"] == 10.0
+    assert saved["stuck_robot_minutes"] == 0
+    assert saved["yield_count"] == 1 and saved["priority_wait_count"] == 0
+    assert saved["reservation_invalidation_count"] == 0
+    assert saved["no_map_refusal_count"] == 1
+    assert saved["cslam_gate"] == {"refused": 1, "admitted": 2}
+    assert saved["adapter_events"]["robot_0"]["yields"] == 1
+    assert saved["no_map_refusals"] == {"robot_0": 1}
     assert saved["redriven_m"] == 0.0
     # The run-9 trip is outside this run's wall window.
     assert saved["tilt_trip_count"] == 0
     assert saved["plan_time_median_ms"] is None
-    assert "stuck 1 robot-min" in sim_trial.summary_line(result)
+    line = sim_trial.summary_line(result)
+    assert "stuck 0 robot-min" in line
+    assert (
+        "yields 1, priority waits 0, reservation invalidations 0, no-map refusals "
+        "1, C-SLAM gate refused 1 / admitted 2" in line
+    )
     paired = sim_trial.paired_fractions([result, sim_trial.analyze(second)])
     # a covers columns 0-2, b columns 2-4: the union holds 5.
     assert paired["union_area_m2"] == pytest.approx(0.2)

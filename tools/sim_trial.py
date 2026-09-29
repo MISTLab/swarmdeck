@@ -400,7 +400,6 @@ def analyze(run: Path) -> dict:
     to_sim = metrics.wall_to_sim(pairs)
     window = [row[:5] for row in rows if start["sim_s"] <= row[0] <= end["sim_s"]]
     per_robot = metrics.redriven(window)
-    stuck = metrics.stuck_robot_minutes(window, start["sim_s"], end["sim_s"])
     logs = run / "logs"
     sim_log = next(iter(sorted(logs.glob("*-sim-1.log"))), None)
     sim_lines = (
@@ -422,11 +421,26 @@ def analyze(run: Path) -> dict:
         if mgg_log.exists()
         else []
     )
+    peer_lines = sorted(
+        timed
+        for peer_log in sorted(logs.glob("*-peer*.log"))
+        for timed in metrics.window_lines(
+            peer_log.read_text(errors="replace").splitlines(),
+            start["wall_s"],
+            end["wall_s"],
+        )
+    )
+    departures = metrics.departures(mgg_lines, to_sim)
+    stuck = metrics.stuck_robot_minutes(
+        window, start["sim_s"], end["sim_s"], departures=departures
+    )
     trips = metrics.tilt_trips(sim_lines, to_sim, window)
     for trip in trips:
         trip["sim_s"] = round(trip["sim_s"] - start["sim_s"], 1)
     plans = metrics.plan_times_ms(mgg_lines)
     handoff_counts = metrics.handoffs(mgg_lines)
+    events = metrics.adapter_events(sim_lines)
+    no_map = metrics.no_map_refusals(mgg_lines)
     coverage = coverage_series(run, start)
     final_columns = coverage[-1]["columns"] if coverage else set()
     final_name = final_snapshot_name(run, end)
@@ -475,6 +489,12 @@ def analyze(run: Path) -> dict:
             robot: {
                 **{k: round(v, 2) for k, v in values.items()},
                 "stuck_minutes": stuck.get(robot, 0),
+                # Simulated seconds after the start; None when never released.
+                "departure_s": (
+                    round(departures[robot] - start["sim_s"], 1)
+                    if robot in departures
+                    else None
+                ),
             }
             for robot, values in sorted(per_robot.items())
         },
@@ -483,6 +503,15 @@ def analyze(run: Path) -> dict:
         "tilt_trips": trips,
         "handoff_count": sum(v["handoffs"] for v in handoff_counts.values()),
         "handoffs": handoff_counts,
+        "yield_count": sum(v["yields"] for v in events.values()),
+        "priority_wait_count": sum(v["priority_waits"] for v in events.values()),
+        "reservation_invalidation_count": sum(
+            v["reservation_invalidations"] for v in events.values()
+        ),
+        "adapter_events": events,
+        "no_map_refusal_count": sum(no_map.values()),
+        "no_map_refusals": no_map,
+        "cslam_gate": metrics.cslam_gate_decisions(peer_lines),
         "plan_count": len(plans),
         "plan_time_median_ms": metrics.median(plans),
     }
@@ -508,6 +537,7 @@ def paired_fractions(results: list[dict]) -> dict:
 
 
 def summary_line(result: dict) -> str:
+    gate = result.get("cslam_gate") or {}
     stale = (
         f" (STALE: {result['final_snapshot_error']})"
         if result.get("coverage_stale")
@@ -522,6 +552,11 @@ def summary_line(result: dict) -> str:
         f"{result['redriven_m']} m of {result['distance_m']} m, stuck "
         f"{result['stuck_robot_minutes']} robot-min, tilt trips "
         f"{result['tilt_trip_count']}, handoffs {result['handoff_count']}, "
+        f"yields {result['yield_count']}, priority waits "
+        f"{result['priority_wait_count']}, reservation invalidations "
+        f"{result['reservation_invalidation_count']}, no-map refusals "
+        f"{result['no_map_refusal_count']}, C-SLAM gate refused "
+        f"{gate.get('refused', 0)} / admitted {gate.get('admitted', 0)}, "
         f"plan median {result['plan_time_median_ms']} ms ({result['plan_count']} plans)"
     )
 

@@ -10,9 +10,11 @@ functions take plain rows and log lines, so they are tested without a stack:
 - ``redriven``: metres driven within 2 m (3-D) of where any robot, itself
   included, drove more than 60 s earlier.
 - ``stuck_robot_minutes``: whole, fully sampled simulated minutes a robot
-  stayed within 0.5 m of where it was at the start of that minute.
-- ``tilt_trips``, ``handoffs``, ``plan_times_ms``: from the adapter and MGG
-  logs, restricted to the trial's wall-time window.
+  stayed within 0.5 m of where it was at the start of that minute, counted
+  from its own departure (``departures``), so a staggered release is not stuck.
+- ``tilt_trips``, ``handoffs``, ``plan_times_ms``, ``adapter_events``,
+  ``no_map_refusals``, ``departures``, ``cslam_gate_decisions``: from the
+  adapter, MGG and peer logs, restricted to the trial's wall-time window.
 
 Run as a script inside the mapping image (``snapshot`` command), it copies
 each robot's coherent ``<peer>/planning/mola`` product from a read-only
@@ -45,8 +47,40 @@ TILT_LINE = re.compile(
     r"\[(?P<robot>[A-Za-z0-9_]+)\] (?P<reason>tilt (?:\d+° past the|rising|\d+° "
     r"exceeds the).*?)(?:; replanning)?; cancelling the route"
 )
+# One per tilted recovery (a failure with roll or pitch past 8°, whose trip
+# zone the adapter records), as the adapter logs it since sd-run13.
+TILTED_RECOVERY_LINE = re.compile(
+    r"\[(?P<robot>[A-Za-z0-9_]+)\] (?P<reason>tilted recovery \(roll -?\d+°, "
+    r"pitch -?\d+°\):.*)$"
+)
+# Before sd-run13 a tilted recovery was logged only as this line.
+LEGACY_TILTED_RECOVERY_LINE = re.compile(
+    r"\[(?P<robot>[A-Za-z0-9_]+)\] skipping wedge escape: roll or pitch exceeds 8°"
+)
 PLAN_TIME = re.compile(r"; (\d+) ms \(global")
 MGG_ROBOT = re.compile(r"\[(robot_\d+)\.mgg\.mggplanner_node\]")
+# The adapter's own lines for a route stopped for a peer robot
+# (adapters/peer_separation.py) and for a reservation lost to a map
+# correction (adapters/peer_coordination.py).
+ADAPTER_EVENTS = {
+    "yields": re.compile(
+        r"\[(?P<robot>[A-Za-z0-9_]+)\] yielding to peer .*; cancelling the route "
+        r"as a peer yield"
+    ),
+    "priority_waits": re.compile(
+        r"\[(?P<robot>[A-Za-z0-9_]+)\] waiting for peer .* to depart .*; "
+        r"cancelling the route as a departure-priority wait"
+    ),
+    "reservation_invalidations": re.compile(
+        r"\[(?P<robot>[A-Za-z0-9_]+)\] reservation invalidated by material map "
+        r"correction"
+    ),
+}
+NO_MAP = "]: plan request refused: no map"
+PLAN_REQUEST = "]: plan request"
+GATE_LINE = re.compile(
+    r"Inter-robot gate pre-solve [\d.]+ ms decisions=(?P<decisions>\[.*\])"
+)
 HANDOFF = "low-gain local path handed over"
 REPOSITION = "no local gain, repositioning over the global graph"
 
@@ -184,6 +218,7 @@ def stuck_robot_minutes(
     start_s: float,
     end_s: float,
     *,
+    departures=None,
     radius_m: float = 0.5,
     minute_s: float = 60.0,
     min_samples: int = 48,
@@ -191,23 +226,28 @@ def stuck_robot_minutes(
 ):
     """Per robot, the stuck simulated minutes of the trial.
 
-    Minute ``k`` is ``[start_s + k*60, start_s + (k+1)*60)``. It counts only
-    when it lies wholly inside the trial, holds at least ``min_samples``
-    samples (80 % of the recorder's 1 Hz) with no gap over ``max_gap_s``,
-    window edges included, and every sample stays within ``radius_m``
-    (horizontal) of the minute's first. A partial tail or a recording gap
-    therefore never counts as a stuck minute.
+    A robot's clock starts at its departure, ``departures[robot]`` (simulated
+    seconds), or at ``start_s`` without one or before it. Its minute ``k`` is
+    ``[t0 + k*60, t0 + (k+1)*60)`` from that start ``t0``. It counts only when
+    it lies wholly inside the trial, holds at least ``min_samples`` samples
+    (80 % of the recorder's 1 Hz) with no gap over ``max_gap_s``, window
+    edges included, and every sample stays within ``radius_m`` (horizontal)
+    of the minute's first. A partial tail or a recording gap therefore never
+    counts as a stuck minute.
     """
+    departures = departures or {}
     minutes = defaultdict(lambda: defaultdict(list))
-    robots = set()
+    robots, starts = set(), {}
     for t, robot, x, y, _z in rows:
         robots.add(robot)
-        if start_s <= t < end_s:
-            minutes[robot][int((t - start_s) // minute_s)].append((t, x, y))
+        if robot not in starts:
+            starts[robot] = max(start_s, float(departures.get(robot, start_s)))
+        if starts[robot] <= t < end_s:
+            minutes[robot][int((t - starts[robot]) // minute_s)].append((t, x, y))
     stuck = {robot: 0 for robot in robots}
     for robot, buckets in minutes.items():
         for k, samples in buckets.items():
-            window_start = start_s + k * minute_s
+            window_start = starts[robot] + k * minute_s
             window_end = window_start + minute_s
             if window_end > end_s or len(samples) < min_samples:
                 continue
@@ -290,24 +330,34 @@ def window_lines(lines, start_wall: float, end_wall: float):
 
 
 def tilt_trips(timed_lines, to_sim, rows=()):
-    """The adapter's tilt-guard trips, with the robot's position at the time.
+    """The adapter's tilt trips, with the robot's position at the time.
 
     ``timed_lines`` are ``(wall_s, line)`` from the simulation adapter's log.
     Each trip is ``{robot, sim_s, kind, reason, x, y, z}``, ``kind`` one of
-    ``limit``, ``rising`` or ``terminal``; the position is the nearest
-    ground-truth sample, or None without one.
+    ``limit``, ``rising`` or ``terminal`` (the tilt guard's) or
+    ``tilted_recovery`` (a failure with roll or pitch past 8°, whose trip zone
+    the adapter records too); the position is the nearest ground-truth sample,
+    or None without one. A log without the tilted-recovery line predates it;
+    there its "skipping wedge escape: roll or pitch exceeds 8°" line counts.
     """
+    current = any(TILTED_RECOVERY_LINE.search(line) for _, line in timed_lines)
     trips = []
     for wall, line in timed_lines:
         match = TILT_LINE.search(line)
-        if match is None:
-            continue
-        reason = match["reason"]
-        kind = (
-            "terminal"
-            if "terminal limit" in reason
-            else "rising" if reason.startswith("tilt rising") else "limit"
-        )
+        if match is not None:
+            reason = match["reason"]
+            kind = (
+                "terminal"
+                if "terminal limit" in reason
+                else "rising" if reason.startswith("tilt rising") else "limit"
+            )
+        else:
+            pattern = TILTED_RECOVERY_LINE if current else LEGACY_TILTED_RECOVERY_LINE
+            match = pattern.search(line)
+            if match is None:
+                continue
+            kind = "tilted_recovery"
+            reason = match["reason"] if current else "tilted recovery"
         robot, sim_s = match["robot"], to_sim(wall)
         sample = position_at(rows, robot, sim_s)
         trips.append(
@@ -322,6 +372,72 @@ def tilt_trips(timed_lines, to_sim, rows=()):
             }
         )
     return trips
+
+
+def adapter_events(timed_lines):
+    """Per robot, the adapter's peer yields, departure-priority waits and
+    reservations invalidated by a material map correction."""
+    counts = defaultdict(lambda: {name: 0 for name in ADAPTER_EVENTS})
+    for _, line in timed_lines:
+        for name, pattern in ADAPTER_EVENTS.items():
+            match = pattern.search(line)
+            if match is not None:
+                counts[match["robot"]][name] += 1
+    return dict(sorted(counts.items()))
+
+
+def no_map_refusals(timed_lines):
+    """Per robot, MGG's logged "plan request refused: no map" lines.
+
+    MGG throttles that warning to one per 5 s per robot, so this is a lower
+    bound on the refusals themselves.
+    """
+    counts = defaultdict(int)
+    for _, line in timed_lines:
+        robot = MGG_ROBOT.search(line)
+        if robot is not None and NO_MAP in line:
+            counts[robot[1]] += 1
+    return dict(sorted(counts.items()))
+
+
+def departures(timed_lines, to_sim):
+    """Per robot, the simulated time of its first MGG plan request.
+
+    MGG plans only once the robot's exploration is started, so this is when
+    the fleet released it (``fleet.departure`` staggers the releases), refused
+    plan or not.
+    """
+    first = {}
+    for wall, line in timed_lines:
+        robot = MGG_ROBOT.search(line)
+        if robot is not None and PLAN_REQUEST in line and robot[1] not in first:
+            first[robot[1]] = to_sim(wall)
+    return first
+
+
+def cslam_gate_decisions(timed_lines):
+    """How the C-SLAM inter-robot gate decided each candidate, by decision.
+
+    Every pre-solve re-decides the whole candidate set, so the trial's last
+    ``Inter-robot gate pre-solve`` line (any peer's) holds its final count;
+    empty without one.
+    """
+    last = None
+    for wall, line in timed_lines:
+        match = GATE_LINE.search(line)
+        if match is not None and (last is None or wall >= last[0]):
+            last = (wall, match["decisions"])
+    if last is None:
+        return {}
+    try:
+        decisions = json.loads(last[1])
+    except ValueError:
+        return {}
+    counts = defaultdict(int)
+    for decision in decisions:
+        if isinstance(decision, dict):
+            counts[str(decision.get("decision"))] += 1
+    return dict(counts)
 
 
 def handoffs(timed_lines):
