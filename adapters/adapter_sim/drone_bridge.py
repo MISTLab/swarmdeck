@@ -750,16 +750,26 @@ class DroneBridge(RobotBridge):
     def exploration_refusal(self) -> str | None:
         """Preserve a return or descent before an Explore-on can cancel it.
         Landed and taking-off exploration behavior is unchanged."""
+        reason = None
         if self.supervisor.state == RETURNING:
-            return "the drone is returning home"
-        if self.supervisor.state in (LANDING, EMERGENCY_LANDING):
-            return "the drone is landing"
-        return None
+            reason = "the drone is returning home"
+        elif self.supervisor.state in (LANDING, EMERGENCY_LANDING):
+            reason = "the drone is landing"
+        if reason is not None:
+            self.supervisor._alert("exploration_refused", "warn", reason)
+        else:
+            self.supervisor._clear("exploration_refused")
+        return reason
 
     def objective_refusal(self, objective: str) -> str | None:
         """Session pre-claim hook, under the goal lock: preserve a route
         when the supervisor will not accept its replacement."""
-        return self.supervisor.route_refusal(objective)
+        reason = self.supervisor.route_refusal(objective)
+        if reason is not None:
+            self.supervisor._alert("objective_refused", "warn", reason)
+        else:
+            self.supervisor._clear("objective_refused")
+        return reason
 
     def objective_claimed(self, objective: str, generation: int) -> None:
         """Session hook: `generation` now belongs to an operator objective."""

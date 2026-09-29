@@ -634,6 +634,12 @@ def test_refused_command_during_return_keeps_flying_home_and_lands(
         "the drone is returning home" in call.args[0]
         for call in bridge.node.get_logger().warning.call_args_list
     )
+    alert_code = "exploration_refused" if command == "explore" else "objective_refused"
+    assert {
+        "code": alert_code,
+        "level": "warn",
+        "message": "the drone is returning home",
+    } in bridge.state()["flight"]["alerts"]
     bridge._flight_tick()
     assert bridge.supervisor.state == RETURNING and bridge._goal_handle is route
 
@@ -666,6 +672,31 @@ def test_exploration_refusal_preserves_takeoff_and_landed_behavior(
 ):
     bridge = make_bridge(drone_module, sim_module, state=state)
     assert bridge.exploration_refusal() == reason
+
+
+@pytest.mark.parametrize("kind", ["objective", "exploration"])
+def test_a_later_allowed_request_clears_its_flight_refusal_alert(
+    drone_module, sim_module, kind
+):
+    bridge = make_bridge(drone_module, sim_module, state=RETURNING)
+    bridge.nav_status = "active"
+
+    def check():
+        if kind == "objective":
+            return bridge.objective_refusal("navigate")
+        return bridge.exploration_refusal()
+
+    assert check() == "the drone is returning home"
+    assert any(
+        a["code"] == f"{kind}_refused" for a in bridge.state()["flight"]["alerts"]
+    )
+    assert bridge.nav_status == "active"
+    bridge.supervisor._machine.state = FLYING
+    assert check() is None
+    assert not any(
+        a["code"] == f"{kind}_refused" for a in bridge.state()["flight"]["alerts"]
+    )
+    assert bridge.nav_status == "active"
 
 
 @pytest.mark.parametrize("configured", [False, True])
