@@ -409,6 +409,80 @@ def test_an_operator_claim_after_its_early_cancel_stops_goal_exploration(
     assert bridge.nav_status == "active"
 
 
+class WatchedLock:
+    """The bridge goal lock, reporting when the watched thread first tries
+    to take it."""
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.watched = None
+        self.attempted = threading.Event()
+
+    def __enter__(self):
+        if threading.current_thread() is self.watched:
+            self.attempted.set()
+        self.lock.acquire()
+        return self
+
+    def __exit__(self, *_exc):
+        self.lock.release()
+
+
+def test_an_operator_cancel_during_begin_waits_for_the_started_exploration(
+    monkeypatch,
+):
+    """Review sd-claims r0 P1: A's begin has published its run (active) and
+    not yet started exploring when B's dispatch cancels goal exploration,
+    stops exploration and claims. The cancel must not clear A's run before
+    A starts exploring, or B's claim finds nothing to stop."""
+    bridge, planner, explorer, exploration, target_client = refused_then_routed_rig(
+        monkeypatch
+    )
+    goal_lock = WatchedLock()
+    bridge._goal_lock = goal_lock
+    published, release = threading.Event(), threading.Event()
+
+    def publish_then_pause(request):
+        if request.active and not published.is_set():
+            published.set()  # A: active, exploration not started yet
+            assert release.wait(timeout=5.0)
+
+    target_client.call_async.side_effect = publish_then_pause
+    claim_a = planner.claim_objective(
+        "navigate", {"x": 40.0, "y": 3.0}, explore_if_unknown=True
+    )
+    first = threading.Thread(
+        target=planner.execute_claimed, args=(claim_a,), daemon=True
+    )
+    first.start()
+    assert published.wait(timeout=5.0), "A is inside begin"
+    assert explorer.active and not exploration.active
+    claims = []
+
+    def dispatch():  # adapters/session.py dispatch_command, plan_objective
+        explorer.cancel()
+        exploration.stop()
+        with bridge._goal_lock:
+            claims.append(planner.claim_objective("navigate", {"x": 2.0, "y": 1.0}))
+
+    operator = threading.Thread(target=dispatch, daemon=True)
+    goal_lock.watched = operator
+    operator.start()
+    assert goal_lock.attempted.wait(timeout=5.0), "B waits for the goal lock"
+    release.set()
+    first.join(timeout=5.0)
+    operator.join(timeout=5.0)
+    assert not first.is_alive() and not operator.is_alive()
+
+    assert not explorer.active and not exploration.active
+    assert explorer.display_goal is None
+    assert planner.execute_claimed(claims[0]), "B executes"
+    assert bridge.follow_path.call_args.kwargs["expected_generation"] == (
+        claims[0].generation
+    )
+    assert bridge.nav_status == "active"
+
+
 def test_a_battery_return_claim_stops_goal_exploration(monkeypatch):
     """sd-claims item 4: a claim made outside session dispatch, as the
     drone's battery return claims return_home, stops goal exploration."""

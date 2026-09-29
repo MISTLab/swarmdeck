@@ -163,11 +163,19 @@ class GoalExploration:
         return True
 
     def cancel(self):
-        """An operator command superseded the goal: stop quietly."""
-        with self._lock:
-            run = self._run if self.active else None
-        if run is not None:
-            self._end(run)
+        """An operator command superseded the goal: stop quietly.
+
+        Ends the run only; the exploration it started keeps running, for the
+        dispatch to stop or keep (an enabled Explore). The goal lock, which
+        begin holds throughout, keeps a cancel from ending a run begin has
+        published but not yet started exploring for. Goal lock, then this
+        lock; callers hold neither this lock nor the planner lock.
+        """
+        with getattr(self.bridge, "_goal_lock", nullcontext()):
+            with self._lock:
+                run = self._run if self.active else None
+            if run is not None:
+                self._end(run)
 
     def stop_for_claim(self):
         """A new objective was claimed: end the running goal exploration and
