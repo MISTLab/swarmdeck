@@ -1191,7 +1191,20 @@ class MggExploration:
             return
         if self.coordinator is not None:
             if self.executing_plan is not None:
-                self.bridge.cancel_goal()
+                owner = self.executing_goal_generation
+                cancel_if_current = getattr(self.bridge, "cancel_goal_if_current", None)
+                cancelled_generation = (
+                    cancel_if_current(owner)
+                    if callable(cancel_if_current) and type(owner) is int
+                    else None
+                )
+                if cancelled_generation is None:
+                    self.warn(
+                        "controller goal ownership changed before path reservation"
+                    )
+                    self._stop_without_motion(status="stopped")
+                    return
+                self.completed_goal_generation = cancelled_generation
                 self.executing_plan = None
                 self.executing_goal_generation = None
             decision = self.coordinator.reserve(plan, generation)
@@ -1245,11 +1258,15 @@ class MggExploration:
         except Exception as exc:
             self.warn(f"path execution failed: {exc}")
             self.stop()
+            return
         # Some hardware service calls block briefly. Stop still wins if it
-        # arrives while the navigation request is being prepared.
+        # arrives while the navigation request is being prepared, but must
+        # not cancel a newer objective. Keep the zero drive under the same
+        # goal lock so it cannot interrupt a replacement after the cancel.
         if not self.active or generation != self.generation:
-            self.bridge.cancel_goal()
-            self.bridge.drive(0.0, 0.0)
+            with self.bridge._goal_lock:
+                if self.bridge.cancel_goal_if_current(accepted) is not None:
+                    self.bridge.drive(0.0, 0.0)
             return
         if accepted != self.bridge._goal_generation:
             self.warn("controller goal ownership changed during path submission")
