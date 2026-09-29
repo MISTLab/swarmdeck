@@ -109,6 +109,7 @@ def rig(monkeypatch, responder):
     bridge.node.create_timer.return_value = Mock()
     # A ground robot: no flight hook for its home goal.
     bridge.flight_home_goal = None
+    bridge.exploration_refusal = None
 
     def cancel_goal():
         with bridge._goal_lock:

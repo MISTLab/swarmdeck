@@ -138,6 +138,7 @@ def test_explore_to_goal_and_the_region_share_one_writer_per_robot(monkeypatch):
     )
     del bridge.exploration_target
     del bridge.planner_config
+    del bridge.exploration_refusal
     exploration = NS(active=False, status="idle", reason=None)
 
     def start():

@@ -140,6 +140,9 @@ class GoalExploration:
                 and expected_generation != self.bridge._goal_generation
             ):
                 return False
+            refusal = getattr(self.bridge, "exploration_refusal", None)
+            if callable(refusal) and refusal() is not None:
+                return False
             if self.exploration is None or not self.client.service_is_ready():
                 return False
             with self._lock:

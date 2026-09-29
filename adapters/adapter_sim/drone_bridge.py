@@ -684,6 +684,11 @@ class DroneBridge(RobotBridge):
                 self._publish_arm(action.armed)
             elif isinstance(action, StopExploration):
                 self._start_retry = None
+                goal_exploration = getattr(self, "goal_exploration", None)
+                if goal_exploration is not None:
+                    # End probes under the goal lock without cancelling the
+                    # flown leg; the return's claim will replace that route.
+                    goal_exploration.cancel()
                 if exploration is not None and exploration.active:
                     exploration.stop(cancel_navigation=False)
             elif isinstance(action, StartExploration):

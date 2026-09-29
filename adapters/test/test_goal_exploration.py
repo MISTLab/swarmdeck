@@ -88,6 +88,7 @@ def rig(monkeypatch, probe_outcome="failed"):
     bridge.id = "robot_1"
     bridge._goal_generation = 9
     bridge._goal_lock = threading.RLock()
+    bridge.exploration_refusal = None
     bridge._odom_pose = {"x": 0.0, "y": 0.0, "z": 0.0, "yaw": 0.0}
     bridge.node.create_client.return_value = client
     planner = Mock()

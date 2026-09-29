@@ -616,6 +616,104 @@ def returning_drone_with_objective_planner(drone_module, sim_module, monkeypatch
     return bridge, clock, client, dispatch
 
 
+def with_goal_exploration(bridge):
+    from adapters.goal_exploration import GoalExploration
+
+    planner = bridge.objective_planner
+    with_mgg(bridge)
+    bridge.objective_planner = planner
+    exploration, _status, _empty_path = real_exploration(bridge)
+    exploration.bridge = bridge
+    bridge.exploration = exploration
+    bridge.goal_exploration = GoalExploration(bridge, planner, exploration, {})
+    return bridge.goal_exploration
+
+
+def land_at_home(bridge, clock):
+    bridge._ego_state = "EXEC_TRAJ"
+    pose_at(bridge, 0.1, 0.0, 1.325)
+    bridge._ego_tick()
+    assert bridge.supervisor.state == LANDING
+    pose_at(bridge, 0.1, 0.0, 0.125)
+    for _ in range(40):
+        clock[0] += 0.5
+        bridge._on_odom(odometry(0.1, 0.0, 0.125))
+        bridge._flight_tick()
+    assert bridge.supervisor.state == LANDED
+    bridge._publish_arm.assert_called_with(False)
+
+
+@pytest.mark.parametrize("home_first", [False, True])
+def test_ready_goal_probe_racing_battery_return_still_lands_at_home(
+    drone_module, sim_module, monkeypatch, home_first
+):
+    import adapters.goal_exploration as goal_module
+
+    bridge, clock, _client, _dispatch = returning_drone_with_objective_planner(
+        drone_module, sim_module, monkeypatch
+    )
+    bridge.operator_cancel_goal()
+    explorer = with_goal_exploration(bridge)
+    requested = {"x": 9.0, "y": 2.0, "z": 1.3}
+    assert explorer.begin(requested, requested)
+    bridge.follow_path(plan())
+    old_route = bridge._goal_handle
+    bridge._publish_ego_cancel.reset_mock()
+    workers = paused_workers(drone_module, monkeypatch)
+    monkeypatch.setattr(goal_module, "threading", drone_module.threading)
+    probe_route = bridge.objective_planner.probe_route
+
+    def ready_after_return(goal):
+        result = probe_route(goal)
+        assert result[0] == "ready"
+        bridge.battery_model.charge = 0.2
+        bridge._home_route_m = 300.0
+        generation = bridge._goal_generation
+        bridge._flight_tick()
+        assert bridge.supervisor.state == RETURNING
+        # StopExploration must not emit CancelRoute or end the flown leg.
+        assert bridge._goal_generation == generation
+        assert bridge._goal_handle is old_route
+        bridge._publish_ego_cancel.assert_not_called()
+        assert len(workers) == 1
+        if home_first:
+            workers.pop(0)()
+        return result
+
+    monkeypatch.setattr(bridge.objective_planner, "probe_route", ready_after_return)
+    explorer._probe_route(explorer._run, requested)
+    while workers:
+        workers.pop(0)()
+    assert not explorer.active and not bridge.exploration.active
+    assert explorer.target.owner is None
+    assert bridge._return_generation == bridge._goal_generation
+    assert bridge.nav_status == "active"
+    assert bridge._route_objective == "return_home"
+    assert isinstance(bridge._goal_handle, EgoRoute)
+    land_at_home(bridge, clock)
+
+
+def test_goal_exploration_begin_during_return_is_refused(
+    drone_module, sim_module, monkeypatch
+):
+    bridge, _clock, _client, _dispatch = returning_drone_with_objective_planner(
+        drone_module, sim_module, monkeypatch
+    )
+    explorer = with_goal_exploration(bridge)
+    generation, route = bridge._goal_generation, bridge._goal_handle
+    goal = {"x": 9.0, "y": 2.0, "z": 1.3}
+    assert not explorer.begin(goal, goal, expected_generation=generation)
+    assert bridge._goal_generation == generation and bridge._goal_handle is route
+    assert bridge.nav_status == "active" and bridge.supervisor.state == RETURNING
+    assert not explorer.active and not bridge.exploration.active
+    assert explorer.target.owner is None
+    assert {
+        "code": "exploration_refused",
+        "level": "warn",
+        "message": "the drone is returning home",
+    } in bridge.state()["flight"]["alerts"]
+
+
 @pytest.mark.parametrize("command", ["navigate", "explore"])
 def test_refused_command_during_return_keeps_flying_home_and_lands(
     drone_module, sim_module, monkeypatch, command
