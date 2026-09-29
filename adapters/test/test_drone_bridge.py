@@ -767,6 +767,37 @@ def test_refused_command_during_return_keeps_flying_home_and_lands(
     bridge._publish_arm.assert_called_with(False)
 
 
+@pytest.mark.parametrize("transition", ["operator_cancel", "touchdown"])
+def test_flight_state_changes_clear_command_refusal_alerts(
+    drone_module, sim_module, monkeypatch, transition
+):
+    bridge, clock, _client, _dispatch = returning_drone_with_objective_planner(
+        drone_module, sim_module, monkeypatch
+    )
+    if transition == "touchdown":
+        bridge._ego_state = "EXEC_TRAJ"
+        pose_at(bridge, 0.1, 0.0, 1.325)
+        bridge._ego_tick()
+        assert bridge.supervisor.state == LANDING
+    assert bridge.objective_refusal("navigate") is not None
+    assert bridge.exploration_refusal() is not None
+    codes = {"objective_refused", "exploration_refused"}
+    assert codes <= {a["code"] for a in bridge.state()["flight"]["alerts"]}
+    bridge._flight_tick()
+    assert codes <= {a["code"] for a in bridge.state()["flight"]["alerts"]}
+    if transition == "operator_cancel":
+        bridge.operator_cancel_goal()
+        assert bridge.supervisor.state == FLYING
+    else:
+        pose_at(bridge, 0.1, 0.0, 0.125)
+        for _ in range(40):
+            clock[0] += 0.5
+            bridge._on_odom(odometry(0.1, 0.0, 0.125))
+            bridge._flight_tick()
+        assert bridge.supervisor.state == LANDED
+    assert not codes & {a["code"] for a in bridge.state()["flight"]["alerts"]}
+
+
 def test_operator_cancel_return_hovers_and_accepts_a_later_navigate(
     drone_module, sim_module, monkeypatch
 ):

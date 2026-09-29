@@ -525,6 +525,8 @@ class DroneBridge(RobotBridge):
     def _publish_flight_state(self) -> None:
         state = self.supervisor.state
         if state != self._flight_state_sent:
+            self.supervisor._clear("objective_refused")
+            self.supervisor._clear("exploration_refused")
             self.pub_flight_state.publish(String(data=state))
             self._flight_state_sent = state
 
