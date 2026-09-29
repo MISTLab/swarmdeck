@@ -3,6 +3,14 @@ import type { Point } from '$lib/types/protocol';
 import { exploreHereStillValid } from '$lib/components/fleet/flightStatus';
 import { fleet } from './fleet.svelte';
 import { session } from './session.svelte';
+import {
+  armExploreHere,
+  beginGoal,
+  endGoal,
+  enterGoalMode,
+  leaveGoalMode,
+  type GoalIntent
+} from './goalIntent';
 
 const state = $state({
   goalMode: false,
@@ -10,6 +18,7 @@ const state = $state({
   exploreIfUnknown: false,
   // The drone whose next goal click is an "Explore here".
   exploreHereRobot: null as string | null,
+  armed: 0,
   lastTarget: null as Point | null
 });
 
@@ -31,24 +40,26 @@ export const navigation = {
     return state.exploreHereRobot;
   },
   armExploreHere(robotId: string) {
-    state.exploreHereRobot = robotId;
-    state.goalMode = true;
-  },
-  clearExploreHere() {
-    state.exploreHereRobot = null;
+    armExploreHere(state, robotId);
   },
   toggleGoalMode() {
-    state.goalMode = !state.goalMode;
-    if (!state.goalMode) state.exploreHereRobot = null;
+    if (state.goalMode) leaveGoalMode(state);
+    else enterGoalMode(state);
   },
   cancelGoalMode() {
-    state.goalMode = false;
-    state.exploreHereRobot = null;
+    leaveGoalMode(state);
   },
   finishGoal(target: Point) {
     state.lastTarget = target;
-    state.goalMode = false;
-    state.exploreHereRobot = null;
+    leaveGoalMode(state);
+  },
+  /** Snapshot a goal click as it starts: see goalIntent.ts. */
+  beginGoal(): GoalIntent {
+    return beginGoal(state);
+  },
+  /** End the click `intent` began: only the goal mode it started in ends. */
+  endGoal(intent: GoalIntent, target?: Point) {
+    endGoal(state, intent, target);
   }
 };
 

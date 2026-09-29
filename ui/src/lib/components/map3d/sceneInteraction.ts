@@ -1,3 +1,5 @@
+import type { GoalIntent } from '../../stores/goalIntent.ts';
+
 type XY = { x: number; y: number };
 type XYZ = { x: number; y: number; z: number };
 
@@ -44,16 +46,23 @@ export interface SceneInteractionHost<S> {
   drawnRobotIds(): string[];
   selected(): readonly string[];
   canNavigate(robotId: string): boolean;
-  /** `goal` is the ground pick; `surface`, the displayed surface the click hit (a drone's goal). */
+  /** Snapshot the goal click as it starts (an Explore here, and whose). */
+  beginGoal(): GoalIntent;
+  /**
+   * `goal` is the ground pick; `surface`, the displayed surface the click hit
+   * (a drone's goal); `intent`, the click's snapshot from `beginGoal`.
+   */
   sendGoal(
     context: LiveGoalContext<S>,
     robotId: string,
     goal: XYZ & { yaw: number },
-    surface: XYZ | null
+    surface: XYZ | null,
+    intent: GoalIntent
   ): Promise<void>;
   goalFailed(message: string): void;
-  cancelGoalMode(): void;
-  finishGoal(goal: XY): void;
+  /** Leave goal mode; with `intent`, only if still the one that click began in. */
+  cancelGoalMode(intent?: GoalIntent): void;
+  finishGoal(goal: XY, intent: GoalIntent): void;
   selectRobot(robotId: string, additive: boolean): void;
   selectDetection(id: string | null): void;
   detectionSelected(): string | null;
@@ -191,14 +200,16 @@ export class SceneInteraction<S> {
       host.cancelGoalMode();
       return false;
     }
+    // The click is what it was when it started, however long its requests take.
+    const intent = host.beginGoal();
     try {
       for (const id of targets) {
-        await host.sendGoal(live, id, { x: hit.x, y: hit.y, z: hit.z, yaw: 0 }, surface);
+        await host.sendGoal(live, id, { x: hit.x, y: hit.y, z: hit.z, yaw: 0 }, surface, intent);
       }
-      host.finishGoal({ x: hit.x, y: hit.y });
+      host.finishGoal({ x: hit.x, y: hit.y }, intent);
     } catch (reason) {
       host.goalFailed(reason instanceof Error ? reason.message : String(reason));
-      host.cancelGoalMode();
+      host.cancelGoalMode(intent);
     }
     return true;
   }

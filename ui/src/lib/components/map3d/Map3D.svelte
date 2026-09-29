@@ -423,7 +423,8 @@
     drawnRobotIds: () => robotsOnMap().map((robot) => robot.robot_id),
     selected: () => fleet.selected,
     canNavigate: (id) => fleet.can(id, 'navigate'),
-    sendGoal: (live, id, ground, surface) => {
+    beginGoal: () => navigation.beginGoal(),
+    sendGoal: (live, id, ground, surface, intent) => {
       const robot = fleet.get(id);
       const refusal = droneGoalRefusal(robot);
       if (refusal) {
@@ -433,8 +434,8 @@
       // A drone flies above the displayed surface the click hit.
       const goal = mapClickGoal(ground, surface, robot);
       if (!goal) return Promise.reject(new Error(`${robotDisplayName(id)}: no mapped surface under the click`));
-      const exploreHere = navigation.exploreHereRobot === id;
-      if (exploreHere) navigation.clearExploreHere();
+      // As armed when the click started, not as armed now.
+      const exploreHere = intent.exploreHereRobot === id;
       return postLiveReplicaGoal(
         live.selection,
         id,
@@ -446,8 +447,8 @@
       );
     },
     goalFailed: (message) => (error = message),
-    cancelGoalMode: () => navigation.cancelGoalMode(),
-    finishGoal: (goal) => navigation.finishGoal(goal),
+    cancelGoalMode: (intent) => (intent ? navigation.endGoal(intent) : navigation.cancelGoalMode()),
+    finishGoal: (goal, intent) => navigation.endGoal(intent, goal),
     selectRobot: (id, additive) => {
       fleet.select(id, additive);
       actions.selectRobots(fleet.selected);

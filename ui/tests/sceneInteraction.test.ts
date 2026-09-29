@@ -7,6 +7,14 @@ import {
   type LiveGoalContext,
   type SceneInteractionHost
 } from '../src/lib/components/map3d/sceneInteraction.ts';
+import {
+  armExploreHere,
+  beginGoal,
+  endGoal,
+  enterGoalMode,
+  type GoalIntent,
+  type GoalModeState
+} from '../src/lib/stores/goalIntent.ts';
 
 type Live = LiveGoalContext<string>;
 
@@ -60,6 +68,7 @@ function harness(options: Options = {}) {
       if (surface) log(`surface ${surface.x},${surface.y},${surface.z}`);
     },
     goalFailed: (message) => log(`failed ${message}`),
+    beginGoal: () => ({ armed: 1, exploreHereRobot: null }),
     cancelGoalMode: () => log('cancel'),
     finishGoal: (goal) => log(`finish ${goal.x},${goal.y}`),
     selectRobot: (id, additive) => log(`select ${id}${additive ? ' +' : ''}`),
@@ -179,4 +188,56 @@ test('a goal click with no displayed surface under it still reaches the host, wi
   const { calls, click } = harness({ goalMode: true, replica: 'live', surface: null });
   await click();
   assert.deepEqual(calls.slice(2), ['goal component:ab r0 1,2,0.5,0', 'finish 1,2', 'render']);
+});
+
+test('an in-flight click neither consumes nor ends an Explore here armed after it started', async () => {
+  // Ground robot g and drone d selected; an ordinary goal click; while g's
+  // request is pending, the operator arms an Explore here for d.
+  const store: GoalModeState = { goalMode: false, exploreHereRobot: null, armed: 0, lastTarget: null };
+  enterGoalMode(store);
+  const sent: string[] = [];
+  let answerFirst!: () => void;
+  const first = new Promise<void>((resolve) => (answerFirst = resolve));
+  const scene: InteractionScene = {
+    yaw: 0,
+    pitch: 1,
+    panBy: () => {},
+    groundAt: () => ({ x: 1, y: 2, z: 0 }),
+    surfaceAt: () => ({ x: 1, y: 2, z: 0 }),
+    robotAt: () => null,
+    detectionAt: () => null,
+    reticle: { visible: false, position: { set: () => {} } }
+  };
+  const interaction = new SceneInteraction<string>({
+    scene: () => scene,
+    requestRender: () => {},
+    cameraMoved: () => {},
+    setDragging: () => {},
+    setCursor: () => {},
+    goalMode: () => store.goalMode,
+    replicaShown: () => true,
+    liveReplica: () => ({ selection: 'c', solutionOrder: [1, 1], solutionOrderKnown: true }),
+    drawnRobotIds: () => ['g', 'd'],
+    selected: () => ['g', 'd'],
+    canNavigate: () => true,
+    beginGoal: () => beginGoal(store),
+    sendGoal: async (_live, id, _goal, _surface, intent: GoalIntent) => {
+      sent.push(`${id}${intent.exploreHereRobot === id ? ' explore_here' : ''}`);
+      if (id === 'g') await first;
+    },
+    goalFailed: () => {},
+    cancelGoalMode: (intent) => endGoal(store, intent),
+    finishGoal: (goal, intent) => endGoal(store, intent, goal),
+    selectRobot: () => {},
+    selectDetection: () => {},
+    detectionSelected: () => null
+  });
+  interaction.pointerDown({ x: 0, y: 0 }, 0, false);
+  const click = interaction.pointerUp(0, false, () => ({ x: 0, y: 0 }), false);
+  await Promise.resolve();
+  armExploreHere(store, 'd');
+  answerFirst();
+  await click;
+  assert.deepEqual(sent, ['g', 'd'], 'the old click sends d an ordinary goal');
+  assert.deepEqual([store.goalMode, store.exploreHereRobot], [true, 'd'], 'the new arm waits for its own click');
 });

@@ -506,8 +506,9 @@
         actions.offerTakeoff(id, refusal);
         return Promise.reject(new Error(refusal));
       }
+      // Read as the click is handled: every target is sent, and goal mode
+      // finished, before this click's requests can be answered.
       const exploreHere = navigation.exploreHereRobot === id;
-      if (exploreHere) navigation.clearExploreHere();
       // A 2D click has no surface height: a drone flies level to it.
       return postGlobalRasterGoal(id, scope, world, fetch, navigation.exploreIfUnknown, exploreHere);
     },
