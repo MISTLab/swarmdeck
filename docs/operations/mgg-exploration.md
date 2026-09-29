@@ -1200,8 +1200,10 @@ Details:
     of its forward-driven track reached below `tilt_limit_deg`. A retreat
     begun by a tilted 104, 105 or 106 also needs enough track retraced to
     stand beyond `no_go_reach_m` (2.2 m: the 1.5 m radius plus MGG's planning
-    footprint) of its own zone's centre, logged `…, clear of its own no-go
-    zone`: at 11° the 0.3 m rule alone left run 13's Scout where MGG finds no
+    footprint) of its own zone's centre, and the robot's own position must be
+    that far from it (it may track up to 0.25 m off its crumbs; short of that
+    it keeps reversing within the same bounds), logged `…, clear of its own
+    no-go zone`: at 11° the 0.3 m rule alone left run 13's Scout where MGG finds no
     admissible end. When the 2.0 m bound comes first, the outcome is
     **bounded**.
   - **bounded:** stopped at the 2.0 m bound, or at another zone's boundary,

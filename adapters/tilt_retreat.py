@@ -27,8 +27,8 @@ way in. This deliberately allows motion above the tilt limit, and only this:
   ``MAX_CURVATURE``, for at most ``RETREAT_PATH_M`` of track.
 - It succeeds at ``SUCCESS_TILT_DEG`` or less after ``SUCCESS_MIN_RETRACED_M``
   of track (and, begun with ``clear_of``, once far enough along to stand
-  beyond ``zone_reach`` of its own zone), or at the end of its track below
-  the limit. Stopping at the
+  beyond ``zone_reach`` of its own zone, and actually standing there), or at
+  the end of its track below the limit. Stopping at the
   ``RETREAT_PATH_M`` bound with older crumbs left is outcome ``bounded``
   below the limit (a planner replans as after success) and an abort at or
   above it. It aborts (stops) on a
@@ -462,8 +462,10 @@ class TiltRetreat:
         this trip's, None when they are unknown; ``zone_reach`` is how near a
         centre counts as inside one. ``clear_of``, the (x, y) centre of this
         trip's own zone, makes success also wait until the robot has retraced
-        far enough to stand beyond ``zone_reach`` of it (a tilted controller
-        failure; see ``clear_distance``).
+        far enough along its track to stand beyond ``zone_reach`` of it (a
+        tilted controller failure; see ``clear_distance``) and its own pose
+        does stand at least ``zone_reach`` from it; short of that it keeps
+        reversing within the usual bound, track end and stops.
         """
         with self._lock:
             if self._active:
@@ -527,11 +529,14 @@ class TiltRetreat:
                 arc.append(arc[-1] + math.dist(a, b))
             reach = float(zone_reach)
             success_s = SUCCESS_MIN_RETRACED_M
+            clear_centre = None
             if clear_of is not None:
                 clear_s = clear_distance(path, arc, clear_of, reach)
                 # Never beyond the path: the stop there ends it as before
                 # (``bounded`` at the 2 m bound).
                 success_s = max(success_s, clear_s)
+                if math.isfinite(clear_s):
+                    clear_centre = (float(clear_of[0]), float(clear_of[1]))
             stop_s, stop_kind = arc[-1], ("bound" if bounded else "track")
             boundary = _zone_limit(path, arc, 0.0, zones, reach)
             if boundary is not None:
@@ -543,6 +548,9 @@ class TiltRetreat:
             self._zone_reach = reach
             self._success_s = success_s
             self._clear_of = clear_of is not None
+            # Where the robot itself must stand beyond ``reach`` of: the
+            # track's projection allows MAX_TRACK_ERROR_M of slide (r0 P1).
+            self._clear_centre = clear_centre
             self._stop_s, self._stop_kind = stop_s, stop_kind
             self._begun_epoch = self._track_epoch
             self._generation = generation
@@ -657,7 +665,14 @@ class TiltRetreat:
         boundary = _zone_limit(self._path, self._arc, s, zones, self._zone_reach)
         if boundary is not None and boundary < self._stop_s:
             self._stop_s, self._stop_kind = boundary, "zone"
-        if tilt <= math.radians(SUCCESS_TILT_DEG) and s >= self._success_s:
+        if (
+            tilt <= math.radians(SUCCESS_TILT_DEG)
+            and s >= self._success_s
+            and (
+                self._clear_centre is None
+                or math.dist(here, self._clear_centre) >= self._zone_reach
+            )
+        ):
             return self._end(
                 "succeeded",
                 f"tilt down to {math.degrees(tilt):.0f}°"

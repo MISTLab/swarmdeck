@@ -2476,3 +2476,58 @@ def test_navigate_goal_waits_for_a_tilted_104_retreat_then_replans(
     assert bridge.path_client.send_goal_async.call_count == sent + 1
     assert bridge.nav_status == "active"
     assert planner._active_route[0] == bridge._goal_generation
+
+
+# ---------------- clearance is the robot's actual distance (review r0 P1)
+#
+# Review r0 P1: success compared progress projected onto the track with the
+# clearance distance along it, so a robot sliding 0.2 m sideways (within the
+# 0.25 m tracking bound) reported "clear" 2.19 m from an absorbing zone at
+# (3.35, 0.5). Success now also needs the robot's own XY distance from its
+# zone's centre to reach the zone reach.
+
+
+def _slide(retreat, reach=REACH, own=(3.35, 0.5), slide_m=0.2):
+    """Back out while the body slides toward +y by up to ``slide_m``.
+
+    The tracks turn nothing (``turn_gain`` 0), so the steering never corrects
+    the slide, and the body stays ``slide_m`` off its straight track, inside
+    the 0.25 m tracking bound. Returns (end, robot).
+    """
+    straight_track(retreat)
+    # The trip at (3.05, 0) was absorbed by an existing zone 0.58 m away,
+    # within DUPLICATE_ZONE_M: that zone is its own zone.
+    assert begin_clear_of(retreat, own, reach=reach) is None
+    robot, now, dt = Robot(), 0.0, 0.2
+    while now < 30.0:
+        now += dt
+        sample = PoseSample(robot.x, robot.y, robot.yaw, deg(11.0), now)
+        step = retreat.tick(now, sample)
+        if isinstance(step, RetreatEnd):
+            return step, robot
+        for _ in range(10):
+            robot.apply(step, dt / 10, turn_gain=0.0)
+            slide = 0.2 * abs(step.linear) * dt / 10
+            robot.y = min(slide_m, robot.y + slide)
+    raise AssertionError("the retreat never ended")
+
+
+def test_sliding_off_the_track_is_never_reported_clear_inside_the_reach():
+    retreat = TiltRetreat()
+    end, robot = _slide(retreat)
+    assert robot.y == pytest.approx(0.2), "0.2 m off the track, still tracking"
+    assert end.outcome == "succeeded"
+    assert "clear of its own no-go zone" in end.reason
+    assert math.dist((robot.x, robot.y), (3.35, 0.5)) >= REACH
+    # Further along than the 1.86 m the straight track alone needs.
+    assert end.retraced_m > 1.87
+
+
+def test_a_slide_that_keeps_it_inside_until_the_bound_is_bounded():
+    # Along the track y = 0 it clears 2.33 m after 1.98 m; 0.2 m to the side,
+    # not before 2.01 m, past the 2 m bound.
+    retreat = TiltRetreat()
+    end, robot = _slide(retreat, reach=2.33)
+    assert end.outcome == "bounded"
+    assert "clear of" not in end.reason
+    assert math.dist((robot.x, robot.y), (3.35, 0.5)) < 2.33
