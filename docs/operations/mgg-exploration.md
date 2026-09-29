@@ -805,6 +805,10 @@ The planner and PCI both use `reach_distance` 0.3 m, MGG's default; SwarmDeck
 sets it on neither, so they agree. That agreement also relies on MGG's
 `bistro.yaml`, the planner's base parameters in the MGG image, not setting it;
 `test_planner_and_pci_share_mgg_default_reach` checks only SwarmDeck's overrides.
+It must stay at least the sim Nav2 `xy_goal_tolerance` (0.25 m), and every
+platform sets `reverse_exit_max_length` 6 m (MGG's default);
+`test_sim_reverse_departures_match_the_controller` checks both and the DWB
+reversing.
 
 Hardware keeps MGG's defaults unless the robot config sets
 `exploration.planner.max_footprint_tilt_deg`, `max_footprint_step_m` or
@@ -1004,6 +1008,41 @@ the robot's altitude is found by searching up to `max_goal_ground_rise` (6 m) ab
 the goal as well as below it. A robot whose body touches a wall may leave along a
 centre-line-checked link to the nearest roadmap vertex; that link serves only the
 current route and is never stored, shared or reused.
+
+**Departure first.** From a narrow endpoint, a Navigate or Return Home route may
+start with a turn the robot has no room for. MGG then answers
+`PlanObjective` with `DEPARTURE_FIRST` (status 5) instead of `SUCCEEDED`: `path`
+is a validated leg from the robot to a refuge where it can turn, and `reason`
+says why, for example `reverse to refuge first: 1.8 m; then request the
+objective again`. The leg is MGG's revalidated stored reverse exit or an
+ordinary departure, forward or reverse. The adapter
+(`adapters/objective_planning.py`) handles it as follows:
+
+- The map identity is checked as for a route; a mismatch is stale, as today.
+- The leg must start within `planning.departure_start_tolerance_m` (0.35 m,
+  MGG's stored-exit gate: `reach_distance` plus 0.05 m) of the robot's pose in
+  the planning frame. It need not end at the goal. A leg starting farther away,
+  or no current pose, fails the objective.
+- The leg goes to the controller as any route does, with reversing allowed
+  (the sim DWB's `min_vel_x` is -0.15). The peer separation monitor, the tilt
+  guard and tilt retreat apply to it. The adapter logs
+  `objective: departing to refuge first (<reason>)`.
+- It is neither completion nor a failed attempt. At the refuge the objective
+  stays active and is requested again at once, with no backoff and no
+  controller attempt spent.
+- A failed leg takes the normal controller recovery: a no-progress or
+  peer-stop failure replans the objective; any other failure ends it.
+- An objective may take at most 2 legs. A third `DEPARTURE_FIRST` fails it with
+  `MGG asked for a third departure leg; at most 2 per objective (<reason>)`.
+- Any other unknown status remains a failure.
+
+The adapter reads the constant with a fallback to 5, so it works with
+`mgg_msgs` from before the constant existed. Simulation allows reverse
+departures for Spot, Bunker and Scout (`departure_reverse_allowed`), with the
+reverse exit capped at `reverse_exit_max_length` 6 m. MGG's `reach_distance`
+(0.3 m) stays at least the Nav2 `xy_goal_tolerance` (0.25 m), so a leg the
+controller calls reached is one MGG takes as reached. `tests/deployment/test_mgg_launch.py`
+checks both.
 
 Regression checks include adapter/backend tests, `deploy/patches/argos/test_steps.cpp`
 against Jolt, and `adapters/test/ros/mgg_contract_smoke.py` against native PCI
