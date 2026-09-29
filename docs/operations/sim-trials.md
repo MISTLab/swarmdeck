@@ -96,7 +96,8 @@ built (`--build` lets `sim-up` build them).
    project container's `docker logs --timestamps` under `logs/`, and
    `mgg.log`.
 8. **Tear down and score.** It tears the stack down with `sim-up --down`,
-   `--attach` included; `--keep-stack` keeps it. Then it writes `metrics.json`.
+   `--attach` included; `--keep-stack` keeps it, unless the trial ended
+   exceptionally after a drone's take-off. Then it writes `metrics.json`.
 
 Every helper container (snapshot, product state, tar) is named
 `sim-trial-<role>-<pid>-<n>`. When its call times out or fails, the runner
@@ -111,7 +112,10 @@ runs, and the teardown runs last in any case. A trial that fails while exploring
 `stop_explore`, with `--keep-stack` too, so the robots do not keep driving;
 one that fails or is interrupted after a drone's take-off was sent, before
 or after Explore, also sends each such drone the operator's stop
-(`POST /api/robot/<id>/stop`, phase `stop_drones`), which hovers it.
+(`POST /api/robot/<id>/stop`, phase `stop_drones`, failed when the server
+reports it `undelivered`), which hovers it, and then tears the stack down
+even with `--keep-stack` ("a launched drone cannot be left unattended",
+`teardown_reason` in `outcome.json`).
 If the simulation clock stops for 300 wall seconds, the trial fails. Nothing
 is pruned.
 

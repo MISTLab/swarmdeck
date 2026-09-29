@@ -15,11 +15,13 @@ while the maps settle, are reported under `after_window`) and measures
 file (`record` below, from the dashboard socket for a stack brought up by
 hand), it judges every record, on the dashboard's poses.
 
-"Ahead": the drone's farthest horizontal distance from the mean of the
-ground robots' starting positions exceeds every ground robot's. "Merged":
-the drone and a ground robot in the same adopted map component
-(`live_mapping.component_id`) at one sample; `peer_slam.by_peer`
-registrations are reported as `registered_with` only.
+"Ahead": the drone's farthest horizontal distance from the mean of every
+robot's starting position (the drone's included) exceeds every ground
+robot's by more than AHEAD_MARGIN_M. "Merged": at one sample the drone and a
+ground robot in the same adopted map component (`live_mapping`), with the
+merged-view assembler's rule met by that component's publishers (every one
+holding an accepted solution, all from one optimizer);
+`peer_slam.by_peer` registrations are reported as `registered_with` only.
 
     # judge a sim_trial run
     python3 scripts/drone_run_report.py judge sessions/sim-trials/drone-3mps \
@@ -45,6 +47,10 @@ import sys
 import time
 from pathlib import Path
 
+# "Ahead": the drone's farthest distance from the fleet's reference must
+# exceed every ground robot's by more than this. Its start behind the fleet
+# alone puts it farther from the reference (0.5 m more in the SubT hangar).
+AHEAD_MARGIN_M = 5.0
 # Checks of the run that cannot be made; reported, never failed.
 SKIPPED = {
     "fleet_award": (
@@ -111,12 +117,12 @@ def positions(records, robot_id, trajectory=None) -> list[tuple[float, float]]:
     return [xy for xy in map(_xy, _of(records, robot_id)) if xy is not None]
 
 
-def ground_reference(records, ground, trajectory=None) -> tuple[float, float] | None:
-    """The mean of the ground robots' first positions: one point every
-    robot's progress is measured from."""
+def fleet_reference(records, robots, trajectory=None) -> tuple[float, float] | None:
+    """The mean of every robot's first position, the drone's included: one
+    point every robot's progress is measured from."""
     starts = [
         track[0]
-        for track in (positions(records, g, trajectory) for g in ground)
+        for track in (positions(records, r, trajectory) for r in robots)
         if track
     ]
     if not starts:
@@ -192,29 +198,93 @@ def collision_alerts(records, robot_id) -> int:
     return count
 
 
-def _component(record):
+def accepted_solution_order(value) -> tuple[int, int] | None:
+    """A publisher's accepted Swarm-SLAM solution ``(clock, optimizer)``, or
+    None before any (absent, or the pre-solution sentinel ``[0, -1]``).
+    As replica_components.solution_order in the server."""
+    if value is None or value == [0, -1]:
+        return None
+    if not isinstance(value, list) or len(value) != 2:
+        raise ValueError("Invalid accepted solution order")
+    if any(type(item) is not int or item < 0 for item in value):
+        raise ValueError("Invalid accepted solution order")
+    return (value[0], value[1])
+
+
+def common_accepted_solution(orders) -> bool:
+    """Whether the merged-view assembler would assemble one component from
+    publishers holding these solution orders (each the publisher's raw
+    ``solution_order``, None when it carries none). The rule of
+    ComponentCatalogue._resolve (swarmdeck_server/api/replica_components.py):
+    with several publishers every one must hold an accepted solution, and
+    all from one optimizer; their clocks may differ. Replicated so the judge
+    runs on a host without the server package;
+    tests/deployment/test_drone_run_report.py pins the two together.
+
+    A publisher whose order is malformed is a source error to the assembler:
+    it takes no part in the component, and neither does it here."""
+    parsed = []
+    for order in orders:
+        try:
+            parsed.append(accepted_solution_order(order))
+        except ValueError:
+            continue
+    if len(parsed) > 1 and None in parsed:
+        return False
+    if len(parsed) > 1 and len({order[1] for order in parsed}) != 1:
+        return False
+    return True
+
+
+def _well_formed(order) -> bool:
+    try:
+        accepted_solution_order(order)
+    except ValueError:
+        return False
+    return True
+
+
+def _authority(record):
+    """``(component_id, solution_order)`` of the robot's live mapping
+    authority, or None without one."""
     live = record.get("live_mapping")
-    component = live.get("component_id") if isinstance(live, dict) else None
-    return component if isinstance(component, str) and component else None
+    if not isinstance(live, dict):
+        return None
+    component = live.get("component_id")
+    if not isinstance(component, str) or not component:
+        return None
+    return component, live.get("solution_order")
 
 
 def merged_with(records, robot_id, others) -> set[str]:
-    """The robots in `others` that shared an adopted map component with
-    `robot_id` at one sample. Each robot's live mapping authority names the
-    component of the newest map product it adopted (product-gated, see
-    swarmdeck_peer/cslam_bridge.py); a sample is the records of one time
-    `t`, each robot as last recorded."""
-    component: dict[str, str | None] = {}
+    """The robots in `others` in one merged map with `robot_id` at one
+    sample: in the same component as it and the merged-view assembler's
+    rule met by every robot publishing that component then
+    (common_accepted_solution). Each robot's live mapping authority names
+    the component and solution of the newest map product it adopted
+    (product-gated, see swarmdeck_peer/cslam_bridge.py); a sample is the
+    records of one time `t`, each robot as last recorded."""
+    authority: dict = {}
     merged = set()
     by_time: dict = {}
     for r in records:
         by_time.setdefault(r.get("t"), []).append(r)
     for _t, sample in by_time.items():
         for r in sample:
-            component[r.get("robot_id")] = _component(r)
-        ours = component.get(robot_id)
-        if ours is not None:
-            merged |= {o for o in others if component.get(o) == ours}
+            authority[r.get("robot_id")] = _authority(r)
+        ours = authority.get(robot_id)
+        if ours is None:
+            continue
+        group = {
+            robot: value[1]
+            for robot, value in authority.items()
+            if value is not None and value[0] == ours[0] and _well_formed(value[1])
+        }
+        if robot_id not in group:
+            continue
+        members = {o for o in others if o in group}
+        if members and common_accepted_solution(list(group.values())):
+            merged |= members
     return merged
 
 
@@ -244,7 +314,7 @@ def run_report(records, drone, ground, reserve_s, window=None, trajectory=None) 
         if trajectory is None
         else [row for row in trajectory if in_window(row[0], window)]
     )
-    reference = ground_reference(judged, ground, track)
+    reference = fleet_reference(judged, [*ground, drone], track)
     ground_far = max(
         (farthest_from(judged, g, reference, track) for g in ground), default=0.0
     )
@@ -253,6 +323,7 @@ def run_report(records, drone, ground, reserve_s, window=None, trajectory=None) 
         "window_sim_s": None if window is None else list(window),
         "position_source": "dashboard" if track is None else "ground_truth",
         "reference": None if reference is None else list(reference),
+        "ahead_margin_m": AHEAD_MARGIN_M,
         "drone_farthest_m": farthest_from(judged, drone, reference, track),
         "ground_farthest_m": ground_far,
         "merged_with": sorted(merged_with(judged, drone, ground)),
@@ -277,7 +348,7 @@ def run_report(records, drone, ground, reserve_s, window=None, trajectory=None) 
 
 def report_failures(report) -> list[str]:
     failures = []
-    if not report["drone_farthest_m"] > report["ground_farthest_m"]:
+    if not report["drone_farthest_m"] > report["ground_farthest_m"] + AHEAD_MARGIN_M:
         failures.append("the drone did not explore ahead of the ground robots")
     if not report["merged_with"]:
         failures.append("the drone's map did not merge with a ground robot's")

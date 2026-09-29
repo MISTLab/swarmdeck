@@ -902,8 +902,14 @@ fails the trial with its state and take-off refusal. Whatever ends a trial
 early after a take-off was sent (that timeout, an interrupt, an error,
 before or after Explore), each launched drone gets the operator's stop
 (`POST /api/robot/<id>/stop`): it hovers where it is, from its take-off, its
-flight or its return, and is not landed; with `--keep-stack` it stays up
-hovering. `scripts/drone_run_report.py record` records the same states from
+flight or its return, and is not landed. A stop the server reports as
+`undelivered`, or an answer it cannot read, fails the `stop_drones` phase.
+The stack is then torn down even with `--keep-stack` ("a launched drone
+cannot be left unattended", in `down.log` and `outcome.json`'s
+`teardown_reason`): the stop may not have arrived, and it does not end a
+landed drone's recharge, after which the drone takes off again by itself.
+An emergency landing carries on as it would without the trial. A trial that
+completes keeps its stack with `--keep-stack`. `scripts/drone_run_report.py record` records the same states from
 the dashboard socket for a stack brought up by hand, taking the drone off
 and starting it exploring itself.
 
@@ -918,16 +924,24 @@ archive after the stop; those records are counted under `after_window`,
 with whether a relaunch came only then, and decide nothing. It exits 0
 when, inside the window:
 - **ahead:** the drone's farthest horizontal distance from one reference,
-  the mean of the ground robots' starting positions, exceeds every ground
-  robot's farthest distance from it; positions are the world-frame ground
-  truth of `trajectory.csv` (`position_source` `ground_truth`), or the
-  dashboard's poses when a run has none;
-- **merged:** at one sample the drone and a ground robot report the same
+  the mean of every robot's starting position (the drone's included),
+  exceeds every ground robot's farthest distance from it by more than 5 m
+  (`ahead_margin_m`): its start behind the fleet alone puts it 0.5 m
+  farther out in the hangar. Positions are the world-frame ground truth of
+  `trajectory.csv` (`position_source` `ground_truth`), or the dashboard's
+  poses when a run has none;
+- **merged:** at one sample the drone and a ground robot are in one map as
+  the merged-view assembler accepts it (`ComponentCatalogue._resolve` in
+  `server/swarmdeck_server/api/replica_components.py`): the same
   `live_mapping.component_id`, the component of the map product each has
-  adopted (the map authority is product-gated), listed in `merged_with`.
-  `peer_slam.by_peer` counts closures at frontend registration, before the
-  optimizer and product adoption; it is reported as `registered_with` and
-  decides nothing;
+  adopted (the map authority is product-gated), and every robot publishing
+  that component then holding an accepted solution (`solution_order` not
+  the pre-solution `[0, -1]`), all from one optimizer (their clocks may
+  differ). An anchor robot still on its own pre-solution product shares the
+  component ID of a solution anchored at it, but is not merged. Listed in
+  `merged_with`. `peer_slam.by_peer` counts closures at frontend
+  registration, before the optimizer and product adoption; it is reported
+  as `registered_with` and decides nothing;
 - it made at least one automatic return and landing, each with
   `remaining_s` at least the reserve; it took off again after a recharge;
   and no `collision` alert was raised.

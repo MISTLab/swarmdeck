@@ -1718,25 +1718,43 @@ def test_the_launched_drones_are_known_before_the_take_off_is_sent(tmp_path):
 
 
 class Response:
+    """The stop endpoint's answer: HTTP 200 whether or not it reached the
+    robot (swarmdeck_server/api/teleop_routes.py, post_robot_stop)."""
+
+    def __init__(self, robot="robot_4", undelivered=()):
+        self.body = json.dumps(
+            {"ok": True, "stopped": [robot], "undelivered": list(undelivered)}
+        ).encode()
+
     def __enter__(self):
         return self
 
     def __exit__(self, *exc):
         return False
 
+    def read(self):
+        return self.body
 
-def drone_trial(tmp_path, monkeypatch, failure):
-    """A trial whose take-off wait ends with `failure`, with --keep-stack:
-    teardown keeps the stack, so only the stop can halt the drone."""
+
+def drone_trial(tmp_path, monkeypatch, failure, undelivered=(), real_teardown=False):
+    """A trial whose take-off wait ends with `failure`, with --keep-stack.
+    With `real_teardown`, the teardown runs, with `sim-up --down` recorded in
+    `downs` instead of run."""
     trial = sim_trial.Trial(run_args(tmp_path, "--keep-stack"))
     sent = []
 
     def urlopen(request, timeout=None):
         sent.append((request.get_method(), request.full_url))
-        return Response()
+        return Response(undelivered=undelivered)
 
     monkeypatch.setattr(sim_trial.urllib.request, "urlopen", urlopen)
-    for name in (*CLEANUP_PHASES, "teardown"):
+    trial.downs = []
+    monkeypatch.setattr(
+        sim_trial.subprocess,
+        "run",
+        lambda command, **kw: trial.downs.append(command),
+    )
+    for name in (*CLEANUP_PHASES, *(() if real_teardown else ("teardown",))):
         setattr(trial, name, lambda *a, **kw: None)
     trial.fleet = lambda: [fleet_robot("robot_4", "taking_off")]
     trial.gui = lambda action, log, robots=None: None
@@ -1795,6 +1813,94 @@ def test_a_completed_trial_sends_no_drone_stop(tmp_path, monkeypatch):
     trial.fleet = lambda: [fleet_robot("robot_4", "flying")]
     trial.execute()
     assert sent == []
+
+
+def test_an_undelivered_stop_fails_the_stop_phase(tmp_path, monkeypatch):
+    """The endpoint answers 200 and names the robots the stop did not reach."""
+    trial, sent = drone_trial(
+        tmp_path, monkeypatch, sim_trial.TrialError, undelivered=["robot_4"]
+    )
+    with pytest.raises(sim_trial.TrialError):
+        trial.execute()
+    assert sent == [("POST", "http://127.0.0.1:8080/api/robot/robot_4/stop")]
+    outcome = json.loads((trial.run / "outcome.json").read_text())
+    assert outcome["phases"]["stop_drones"].startswith("failed: TrialError")
+    assert "robot_4" in outcome["phases"]["stop_drones"]
+    assert "undelivered" in outcome["phases"]["stop_drones"]
+
+
+def test_an_unreadable_stop_answer_fails_the_stop_phase(tmp_path, monkeypatch):
+    trial, _sent = drone_trial(tmp_path, monkeypatch, sim_trial.TrialError)
+    garbled = Response()
+    garbled.body = b"<html>proxy error</html>"
+    monkeypatch.setattr(
+        sim_trial.urllib.request, "urlopen", lambda request, timeout=None: garbled
+    )
+    with pytest.raises(sim_trial.TrialError):
+        trial.execute()
+    outcome = json.loads((trial.run / "outcome.json").read_text())
+    assert outcome["phases"]["stop_drones"].startswith("failed: TrialError")
+
+
+def sim_up_downs(trial):
+    return [c for c in trial.downs if c[-1] == "--down" and c[0].endswith("sim-up")]
+
+
+@pytest.mark.parametrize("undelivered", [(), ["robot_4"]])
+def test_an_interrupt_while_recharging_tears_a_kept_stack_down(
+    tmp_path, monkeypatch, undelivered
+):
+    """Stop does not end a landed drone's recharge: it would take off again
+    when the recharge completes. Nor can an undelivered stop be trusted. A
+    launched drone cannot be left unattended, so --keep-stack gives way."""
+    trial, sent = drone_trial(
+        tmp_path, monkeypatch, None, undelivered=undelivered, real_teardown=True
+    )
+    trial.fleet = lambda: [fleet_robot("robot_4", "flying")]
+    launched = trial.run_trial
+
+    def run_trial():
+        launched()
+        trial.exploring = True
+        # Later: back on its pad, recharging, relaunch pending.
+        trial.fleet = lambda: [fleet_robot("robot_4", "landed")]
+        raise KeyboardInterrupt("signal 2")
+
+    trial.run_trial = run_trial
+    with pytest.raises(KeyboardInterrupt):
+        trial.execute()
+    assert sent == [("POST", "http://127.0.0.1:8080/api/robot/robot_4/stop")]
+    assert len(sim_up_downs(trial)) == 1
+    outcome = json.loads((trial.run / "outcome.json").read_text())
+    assert outcome["phases"]["teardown"] == "ok"
+    assert outcome["teardown_reason"] == "a launched drone cannot be left unattended"
+    assert (
+        "a launched drone cannot be left unattended"
+        in (trial.run / "down.log").read_text()
+    )
+
+
+def test_a_successful_trial_keeps_its_stack_with_keep_stack(tmp_path, monkeypatch):
+    trial, sent = drone_trial(tmp_path, monkeypatch, None, real_teardown=True)
+    trial.fleet = lambda: [fleet_robot("robot_4", "flying")]
+    trial.execute()
+    assert sent == []
+    assert sim_up_downs(trial) == []
+    outcome = json.loads((trial.run / "outcome.json").read_text())
+    assert outcome["teardown_reason"] is None
+
+
+def test_a_ground_trial_failure_keeps_its_stack_with_keep_stack(tmp_path, monkeypatch):
+    trial, sent = drone_trial(tmp_path, monkeypatch, None, real_teardown=True)
+
+    def run_trial():
+        trial.mission = "m"
+        raise sim_trial.TrialError("the simulation clock stopped")
+
+    trial.run_trial = run_trial
+    with pytest.raises(sim_trial.TrialError):
+        trial.execute()
+    assert sent == [] and sim_up_downs(trial) == []
 
 
 def test_robot_state_records_keep_what_the_drone_report_judges():

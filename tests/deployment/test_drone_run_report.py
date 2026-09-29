@@ -12,11 +12,16 @@ report = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(report)
 
 SHARED = "component:shared"
+# Swarm-SLAM's pre-solution sentinel: a robot's own map before any solution.
+PRE_SOLUTION = [0, -1]
 
 
-def state(t, robot, x, flight=None, by_peer=None, component=None):
-    """A robot_states.jsonl record; `sim_s` runs with `t`, and each robot is
-    alone in its own component unless told otherwise."""
+def state(t, robot, x, flight=None, by_peer=None, component=None, order=None):
+    """A robot_states.jsonl record; `sim_s` runs with `t`. Each robot is
+    alone in its own component, before any solution, unless told otherwise;
+    in SHARED it holds optimizer 7's accepted solution at clock 12."""
+    if order is None:
+        order = [12, 7] if component == SHARED else PRE_SOLUTION
     return {
         "t": t,
         "sim_s": 1000.0 + t,
@@ -24,7 +29,10 @@ def state(t, robot, x, flight=None, by_peer=None, component=None):
         "pose": {"x": x, "y": 0.0, "z": 1.3 if flight else 0.2, "yaw": 0.0},
         "flight": flight,
         "peer_slam": {"by_peer": by_peer or {}},
-        "live_mapping": {"component_id": component or f"component:{robot}"},
+        "live_mapping": {
+            "component_id": component or f"component:{robot}",
+            "solution_order": order,
+        },
     }
 
 
@@ -119,6 +127,111 @@ def test_registration_without_a_shared_component_is_not_a_merge():
     assert "merge" in " ".join(report.report_failures(result))
 
 
+def test_an_anchors_pre_solution_product_is_not_a_merge():
+    """The review's case: the drone adopted a joint solution anchored at
+    robot_0 (same component ID), but robot_0 still publishes its
+    pre-solution product; the merged view waits for a common accepted
+    solution."""
+    run = good_run()
+    run[4]["live_mapping"]["solution_order"] = PRE_SOLUTION
+    result = judge(run)
+    assert result["merged_with"] == []
+    assert "merge" in " ".join(report.report_failures(result))
+
+
+@pytest.mark.parametrize(
+    "drone_order, ground_order, merged",
+    [
+        ([40, 7], [12, 7], True),  # one optimizer, reports apart
+        ([40, 7], [40, 8], False),  # different optimizers
+        ([40, 7], None, False),  # no accepted solution known
+        ([40, 7], [0, -1], False),
+        ([0, -1], [0, -1], False),
+        ([40, 7], [40], False),  # malformed
+    ],
+)
+def test_a_merge_needs_a_common_accepted_solution(drone_order, ground_order, merged):
+    run = good_run()
+    run[3]["live_mapping"]["solution_order"] = drone_order
+    run[4]["live_mapping"]["solution_order"] = ground_order
+    assert (judge(run)["merged_with"] == ["robot_0"]) is merged
+
+
+def test_a_pre_solution_publisher_in_the_component_holds_the_merge_back():
+    """The assembler judges every publisher of the component together."""
+    run = [
+        state(0, "robot_0", 0.0, component=SHARED),
+        state(0, "robot_1", 0.0, component=SHARED, order=PRE_SOLUTION),
+        state(0, "robot_4", 0.0, flight("flying"), component=SHARED),
+    ]
+    assert report.merged_with(run, "robot_4", ["robot_0", "robot_1"]) == set()
+
+
+SESSION = "6f6afc5c-9a34-4eb4-8243-731629872d25"
+
+
+def assembler_accepts(orders):
+    """Whether the merged-view assembler
+    (swarmdeck_server/api/replica_components.py, ComponentCatalogue._resolve)
+    assembles one component whose publishers hold `orders` (None: the
+    envelope carries no solution_order)."""
+    from swarmdeck_server.api.replica_components import (
+        ComponentCatalogue,
+        solution_order,
+    )
+
+    def normalizer(envelope):
+        # As _normalize_envelope derives the two order fields.
+        return {
+            "robot_id": envelope["robot_id"],
+            "session_id": SESSION,
+            "map_epoch": 1,
+            "run_id": "run",
+            "revision": 1,
+            "snapshot_id": envelope["robot_id"],
+            "generated_at_ns": 1,
+            "solution_order": solution_order(envelope),
+            "solution_order_known": (
+                "solution_order" in envelope and envelope["solution_order"] is not None
+            ),
+            "components": {
+                SHARED: {"frame_id": "frame", "submaps": (), "tombstones": ()}
+            },
+        }
+
+    envelopes = [
+        {"robot_id": f"robot_{i}", "session_id": SESSION, "solution_order": order}
+        for i, order in enumerate(orders)
+    ]
+    try:
+        ComponentCatalogue(envelopes, normalizer=normalizer)._resolve((SESSION, SHARED))
+    except (LookupError, ValueError):
+        return False
+    return True
+
+
+@pytest.mark.parametrize(
+    "orders",
+    [
+        [[3, 7], [5, 7]],
+        [[3, 7], [3, 7], [9, 7]],
+        [[3, 7], [3, 8]],
+        [[3, 7], [0, -1]],
+        [[0, -1], [0, -1]],
+        [[3, 7], None],
+        [None, None],
+        [[3, 7]],
+        [[0, -1]],
+        [[3, 7], [3]],
+        [[3, 7], [-1, 7]],
+    ],
+)
+def test_the_merge_rule_is_the_merged_view_assemblers(orders):
+    """The judge replicates the assembler's rule (it runs on the host without
+    the server package); this pins the two together."""
+    assert report.common_accepted_solution(orders) is assembler_accepts(orders)
+
+
 def test_a_merge_is_a_shared_component_at_one_sample():
     run = [
         state(0, "robot_0", 0.0),
@@ -128,8 +241,15 @@ def test_a_merge_is_a_shared_component_at_one_sample():
         state(10, "robot_0", 1.0, component=SHARED),
         state(20, "robot_0", 2.0),
         state(20, "robot_4", -3.0, flight("flying"), component=SHARED),
-        state(30, "robot_1", 3.0, component="component:second"),
-        state(30, "robot_4", -2.0, flight("flying"), component="component:second"),
+        state(30, "robot_1", 3.0, component="component:second", order=[5, 3]),
+        state(
+            30,
+            "robot_4",
+            -2.0,
+            flight("flying"),
+            component="component:second",
+            order=[6, 3],
+        ),
     ]
     assert report.merged_with(run, "robot_4", ["robot_0", "robot_1"]) == {"robot_1"}
 
@@ -154,13 +274,13 @@ def test_a_trailing_drone_is_not_ahead():
         state(60, "robot_4", 9.0, flight("flying")),
     ]
     result = judge(run)
-    assert result["reference"] == [-14.5, 0.0]
-    assert result["ground_farthest_m"] == pytest.approx(24.5)
-    assert result["drone_farthest_m"] == pytest.approx(23.5)
+    assert result["reference"] == [-16.5, 0.0]
+    assert result["ground_farthest_m"] == pytest.approx(26.5)
+    assert result["drone_farthest_m"] == pytest.approx(25.5)
     assert "ahead" in " ".join(report.report_failures(result))
 
 
-def test_the_reference_is_the_mean_of_the_ground_starts():
+def test_the_reference_is_the_mean_of_every_start_drone_included():
     run = [
         state(0, "robot_0", -14.5),
         state(0, "robot_1", -16.5),
@@ -168,8 +288,47 @@ def test_the_reference_is_the_mean_of_the_ground_starts():
         state(60, "robot_4", 20.5, flight("flying")),
     ]
     result = report.run_report(run, "robot_4", ["robot_0", "robot_1"], reserve_s=120.0)
-    assert result["reference"] == [-15.5, 0.0]
-    assert result["drone_farthest_m"] == pytest.approx(36.0)
+    assert result["reference"] == [-16.5, 0.0]
+    assert result["drone_farthest_m"] == pytest.approx(37.0)
+
+
+SUBT_STARTS = {
+    "robot_0": (-14.5, 1.0),
+    "robot_1": (-14.5, -1.0),
+    "robot_2": (-16.5, 1.0),
+    "robot_3": (-16.5, -1.0),
+    "robot_4": (-18.5, 0.0),
+}
+
+
+def test_a_stationary_fleet_with_the_drone_over_its_pad_is_not_ahead():
+    """configs/5robot_subt_drone.yaml's starts: the drone behind the fleet is
+    farther from the fleet's centre than any ground robot without having
+    explored anything."""
+    trajectory = [
+        (1000.0 + t, robot, x + (0.3 if robot == "robot_4" and t else 0.0), y)
+        for t in (0.0, 600.0)
+        for robot, (x, y) in SUBT_STARTS.items()
+    ]
+    result = report.run_report(
+        [], "robot_4", sorted(SUBT_STARTS)[:4], reserve_s=120.0, trajectory=trajectory
+    )
+    assert result["drone_farthest_m"] > result["ground_farthest_m"]
+    assert "ahead" in " ".join(report.report_failures(result))
+
+
+@pytest.mark.parametrize("lead_m, ahead", [(5.5, True), (4.5, False)])
+def test_ahead_needs_a_lead_of_more_than_five_metres(lead_m, ahead):
+    run = [
+        state(0, "robot_0", -14.5),
+        state(0, "robot_4", -18.5, flight("flying")),
+        state(60, "robot_0", 10.0),  # 26.5 m from the reference, -16.5
+        state(60, "robot_4", 10.0 + lead_m, flight("flying")),
+    ]
+    result = judge(run)
+    assert report.AHEAD_MARGIN_M == 5.0
+    failures = " ".join(report.report_failures(result))
+    assert ("ahead" not in failures) is ahead
 
 
 def test_ahead_prefers_world_ground_truth_to_the_dashboard_frame():
@@ -188,7 +347,7 @@ def test_ahead_prefers_world_ground_truth_to_the_dashboard_frame():
     ]
     result = judge(run, trajectory=trajectory)
     assert result["position_source"] == "ground_truth"
-    assert result["drone_farthest_m"] == pytest.approx(19.5)
+    assert result["drone_farthest_m"] == pytest.approx(21.5)
     assert "ahead" in " ".join(report.report_failures(result))
 
 

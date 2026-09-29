@@ -74,6 +74,11 @@ MAX_MINUTES = 20.0
 # How long, in wall seconds, a drone may take to report `flying` after its
 # take-off command (climb and hold take about 8 s).
 TAKEOFF_TIMEOUT_S = 120.0
+# Why a trial that ends exceptionally after a take-off tears the stack down
+# even with --keep-stack: the stop hovers a drone that is taking off, flying
+# or returning, but may not arrive, and does not end a landed drone's
+# recharge, after which it takes off again by itself.
+UNATTENDED_DRONE = "a launched drone cannot be left unattended"
 # robot_states.jsonl: every robot's state from /api/fleet, this often (wall
 # seconds). A drone's taking_off lasts at least 3.5 s, so 1 Hz sees it.
 STATE_PERIOD_S = 1.0
@@ -678,6 +683,8 @@ class Trial:
         self.state_recorder: threading.Thread | None = None
         # Drones sent a take-off: an exceptional exit stops (hovers) them.
         self.drones_launched: list[str] = []
+        # Set when the stack must go even with --keep-stack.
+        self.teardown_reason: str | None = None
         self.state_recorder_stop = threading.Event()
 
     # ---- docker
@@ -884,7 +891,10 @@ class Trial:
     def stop_drones(self):
         """The operator's stop for every launched drone
         (``POST /api/robot/<id>/stop``): the drone hovers where it is, from
-        a take-off, a flight or a return; it is never landed here."""
+        a take-off, a flight or a return; it is never landed here. The
+        endpoint answers 200 either way and lists the robots it did not
+        reach under ``undelivered``: such a drone, or an answer that cannot
+        be read, fails the phase."""
         failed = []
         for drone in self.drones_launched:
             request = urllib.request.Request(
@@ -893,10 +903,14 @@ class Trial:
                 method="POST",
             )
             try:
-                with urllib.request.urlopen(request, timeout=10):
-                    pass
-            except OSError as exc:
-                failed.append(f"{drone}: {exc}")
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    answer = json.loads(response.read())
+                undelivered = answer["undelivered"]
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                failed.append(f"{drone}: no readable answer ({exc})")
+                continue
+            if drone in undelivered:
+                failed.append(f"{drone}: undelivered")
         if failed:
             raise TrialError("drone stop not delivered: " + "; ".join(failed))
 
@@ -1254,9 +1268,14 @@ class Trial:
             shutil.copy2(mgg, self.run / "mgg.log")
 
     def teardown(self):
-        if self.args.keep_stack:
+        if self.args.keep_stack and self.teardown_reason is None:
             return
         with (self.run / "down.log").open("a") as stream:
+            if self.args.keep_stack:
+                note = f"tearing the stack down despite --keep-stack: {self.teardown_reason}"
+                print(f"{self.label}: {note}", file=sys.stderr)
+                stream.write(note + "\n")
+                stream.flush()
             subprocess.run(
                 [str(REPO / "scripts" / "sim-up"), "--down"],
                 cwd=REPO,
@@ -1350,8 +1369,11 @@ class Trial:
                     )
                 if self.drones_launched:
                     # Nor a drone, from its take-off on: its flight
-                    # controller carries on without the trial.
+                    # controller carries on without the trial. Stop it
+                    # first, then take the stack down whatever
+                    # --keep-stack says (UNATTENDED_DRONE).
                     self.phase("stop_drones", self.stop_drones)
+                    self.teardown_reason = UNATTENDED_DRONE
                 raise
             finally:
                 if self.state_recorder is not None:
@@ -1371,6 +1393,7 @@ class Trial:
                 "completed": error is None and not incomplete,
                 "error": error or (incomplete[0] if incomplete else None),
                 "incomplete_reasons": incomplete,
+                "teardown_reason": self.teardown_reason,
                 "phases": self.phases,
             }
             self.phase(
