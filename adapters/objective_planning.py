@@ -548,8 +548,14 @@ class MggObjectivePlanning:
     def execute_claimed(self, claim):
         if not isinstance(claim, ObjectivePlanClaim):
             raise TypeError("objective plan claim is required")
-        if not self._owns(claim.generation):
-            return False
+        with self._lock:
+            # A claim executes once: its route keeps the claim's generation,
+            # so ownership alone would let it be replayed.
+            if self._initial_claim_generation != claim.generation or not self._owns(
+                claim.generation
+            ):
+                return False
+            self._initial_claim_generation = None
         goal = claim.goal
         authority = self._authority() or {}
         probe = claim.probe

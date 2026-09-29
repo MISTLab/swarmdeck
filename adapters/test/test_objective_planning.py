@@ -130,7 +130,10 @@ def rig(monkeypatch, responder):
                 return None
             if pre_submit is not None and not pre_submit():
                 return None
-            bridge._goal_generation += 1
+            # As the adapters: a route owned by a generation keeps it; only
+            # an unowned route cancels (advances) the previous goal.
+            if expected_generation is None:
+                bridge._goal_generation += 1
             bridge.nav_status = "active"
             return bridge._goal_generation
 
@@ -627,8 +630,45 @@ def test_probe_is_the_exact_plan_followed_by_its_claim(monkeypatch):
     assert planner.execute_claimed(claim)
     assert bridge.follow_path.call_args.args[0] is probe.plan
     assert client.call_async.call_count == 1
-    # Following the route advances the generation: the claim cannot replay it.
+    # A claim executes once: the route keeps its generation, yet the claim
+    # cannot replay it.
     assert not planner.execute_claimed(claim)
+    assert bridge.follow_path.call_count == 1
+
+
+def test_a_claim_executes_once(monkeypatch):
+    bridge, planner, client = rig(monkeypatch, response_for)
+    claim = planner.claim_objective("navigate", {"x": 2.0, "y": 1.0})
+    assert planner.execute_claimed(claim)
+    generation = bridge._goal_generation
+    assert not planner.execute_claimed(claim)
+    assert client.call_async.call_count == 1
+    assert bridge.follow_path.call_count == 1
+    assert bridge._goal_generation == generation
+
+
+def test_concurrent_executions_of_one_claim_send_one_route(monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+
+    def respond(request):
+        entered.set()
+        assert release.wait(timeout=5.0)
+        return response_for(request)
+
+    bridge, planner, client = rig(monkeypatch, respond)
+    planner.timeout_s = 5.0
+    claim = planner.claim_objective("navigate", {"x": 2.0, "y": 1.0})
+    results = []
+    first = threading.Thread(
+        target=lambda: results.append(planner.execute_claimed(claim))
+    )
+    first.start()
+    assert entered.wait(timeout=5.0), "the first execution is planning"
+    assert not planner.execute_claimed(claim)
+    release.set()
+    first.join(timeout=5.0)
+    assert results == [True]
+    assert client.call_async.call_count == 1
     assert bridge.follow_path.call_count == 1
 
 
