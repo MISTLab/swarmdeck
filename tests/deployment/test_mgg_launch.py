@@ -323,6 +323,58 @@ def test_sim_planners_share_roadmaps_on_one_topic(launch_module, monkeypatch, tm
     ]
 
 
+def test_every_planner_shares_the_fleet_auction_topics(
+    launch_module, monkeypatch, tmp_path
+):
+    """MGG publishes bids and awards on tour_bid_out/tour_award_out and reads
+    its peers' on tour_bid_in/tour_award_in, expecting the deployment to remap
+    each pair to one shared topic (MGG 2eafb80, planner_node.cpp). Without it
+    every planner holds an auction of one. The pubs and subs exist only with
+    fleet.enabled, so the remaps are inert while the auction is off."""
+    fleet_module = load_fleet_launch(monkeypatch, tmp_path, "mgg_auction_launch")
+    planners = [
+        node
+        for node in fleet_module.generate_launch_description()
+        if getattr(node, "package", "") == "mgg_ros"
+    ]
+    assert len(planners) == 2
+    for planner in planners:
+        assert ("tour_bid_out", "/mgg/tour_bids") in planner.remappings
+        assert ("tour_bid_in", "/mgg/tour_bids") in planner.remappings
+        assert ("tour_award_out", "/mgg/tour_awards") in planner.remappings
+        assert ("tour_award_in", "/mgg/tour_awards") in planner.remappings
+
+
+def test_the_drone_scenario_plans_the_drone_aerial_and_the_rest_on_the_ground(
+    launch_module, monkeypatch
+):
+    repo = Path(__file__).parents[2]
+    monkeypatch.syspath_prepend(str(repo / "adapters/protocol"))
+    monkeypatch.syspath_prepend(str(repo / "swarmdeck_ros/src"))
+    monkeypatch.setenv("SWARMDECK_CONFIG", str(repo / "configs/5robot_subt_drone.yaml"))
+    spec = importlib.util.spec_from_file_location(
+        "mgg_subt_drone_launch", repo / "deploy/mgg/fleet.launch.py"
+    )
+    fleet_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fleet_module)
+    planners = [
+        node
+        for node in fleet_module.generate_launch_description()
+        if getattr(node, "package", "") == "mgg_ros"
+    ]
+    assert [p.namespace for p in planners] == [f"robot_{i}/mgg" for i in range(5)]
+    kinds = [p.parameters[-1].get("RobotParams.type") for p in planners]
+    assert kinds == [None, None, None, None, "kAerialRobot"]
+    # Distinct 1-based ids: the merge and the auction drop their own id.
+    assert [p.parameters[-1]["PlanningParams.robot_id"] for p in planners] == [
+        1,
+        2,
+        3,
+        4,
+        5,
+    ]
+
+
 def test_sim_robot_poses_source_is_selectable(launch_module, monkeypatch, tmp_path):
     fleet_module = load_fleet_launch(monkeypatch, tmp_path, "mgg_truth_launch")
     monkeypatch.setenv("SWARMDECK_ROBOT_POSES", "ground_truth")

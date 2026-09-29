@@ -510,6 +510,11 @@ services:
     environment:
       <<: *peer-env
       SWARMDECK_PEER_INDEX: "3"
+  peer4:
+    <<: *peer0
+    environment:
+      <<: *peer-env
+      SWARMDECK_PEER_INDEX: "4"
 
   mapping:
     build:

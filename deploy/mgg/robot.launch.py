@@ -18,6 +18,17 @@ ROADMAP_REMAPS = [
     ("neighbour_graph_out", ROADMAP_TOPIC),
     ("neighbour_graph_in", ROADMAP_TOPIC),
 ]
+# MGG's fleet auction: every planner publishes its bids and awards to one
+# shared topic each and reads its peers' from it, as it does roadmaps. MGG
+# creates these publishers and subscriptions only with fleet.enabled.
+TOUR_BID_TOPIC = "/mgg/tour_bids"
+TOUR_AWARD_TOPIC = "/mgg/tour_awards"
+TOUR_REMAPS = [
+    ("tour_bid_out", TOUR_BID_TOPIC),
+    ("tour_bid_in", TOUR_BID_TOPIC),
+    ("tour_award_out", TOUR_AWARD_TOPIC),
+    ("tour_award_in", TOUR_AWARD_TOPIC),
+]
 # Radius of each terrain no-go zone SwarmDeck publishes on no_go_zones
 # (MGG's own default, pinned here). The adapter's
 # terrain_exclusions.DEFAULT_NO_GO_REACH_M must cover it plus the largest
@@ -126,7 +137,7 @@ def robot_nodes(
             executable="mggplanner_node",
             namespace=ns,
             parameters=[params, common, overrides],
-            remappings=tf_remaps + [("odometry", odom)] + ROADMAP_REMAPS,
+            remappings=tf_remaps + [("odometry", odom)] + ROADMAP_REMAPS + TOUR_REMAPS,
         ),
         Node(
             package="mgg_pci",

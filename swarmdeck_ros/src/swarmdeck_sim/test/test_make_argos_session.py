@@ -848,6 +848,32 @@ def test_subt_fleet_deploys_in_the_hangar_facing_the_tunnel(subt_tree):
     assert front == "robot_0"
 
 
+def test_subt_drone_scenario_stands_the_drone_behind_the_ground_fleet():
+    """configs/5robot_subt_drone.yaml: the SubT fleet as in
+    4robot_subt_finals.yaml, and the drone on its pad at the back of the
+    hangar, facing the tunnel, so fleet-wide Explore releases it last."""
+    tree = ElementTree.fromstring(
+        mas.generate_argos_xml(REPO / "configs" / "5robot_subt_drone.yaml")
+    )
+    arena = tree.find("arena")
+    ground = {
+        e.get("id"): e.find("body")
+        for e in arena
+        if e.tag in ("bunker", "scout_mini", "spot")
+    }
+    assert sorted(ground) == ["robot_0", "robot_1", "robot_2", "robot_3"]
+    drone = arena.find("drone[@id='robot_4']")
+    assert drone is not None
+    x, y, z = (float(v) for v in drone.find("body").get("position").split(","))
+    assert -19.5 < x < -11.5 and abs(y) < 4.5
+    yaw, _p, _r = (float(v) for v in drone.find("body").get("orientation").split(","))
+    assert yaw == pytest.approx(0.0, abs=1e-6)
+    assert all(
+        x < float(body.get("position").split(",")[0]) - 1.0 for body in ground.values()
+    )
+    assert drone.find("flight_system").get("armed") == "false"
+
+
 def test_subt_is_lit_by_its_own_lamps_only(subt_tree):
     pr = subt_tree.find("media/photorealism")
     assert pr.get("draw_floor") == "false"

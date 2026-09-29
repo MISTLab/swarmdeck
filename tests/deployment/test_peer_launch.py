@@ -259,7 +259,7 @@ def test_spacing_override_is_passed_to_every_compose_peer():
     services = yaml.safe_load((root / "deploy/compose/docker-compose.yml").read_text())[
         "services"
     ]
-    for name in ("peer0", "peer1", "peer2", "peer3"):
+    for name in ("peer0", "peer1", "peer2", "peer3", "peer4"):
         assert (
             services[name]["environment"]["SWARMDECK_CSLAM_KEYFRAME_SPACING_M"]
             == "${SWARMDECK_CSLAM_KEYFRAME_SPACING_M:-0.5}"

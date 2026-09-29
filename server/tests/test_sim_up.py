@@ -66,11 +66,30 @@ def test_custom_scenario_mounts_config_and_selects_exact_peers(tmp_path):
     assert str(config) in overlay.read_text()
 
 
-def test_custom_scenario_rejects_more_than_four_peers(tmp_path):
-    config = tmp_path / "five.yaml"
-    config.write_text("fleet:\n  robot_count: 5\n  robot_prefix: robot_\n")
-    with pytest.raises(ValueError, match="at most 4 peers"):
+def test_custom_scenario_rejects_more_than_five_peers(tmp_path):
+    config = tmp_path / "six.yaml"
+    config.write_text("fleet:\n  robot_count: 6\n  robot_prefix: robot_\n")
+    with pytest.raises(ValueError, match="at most 5 peers"):
         launch.build_spec(arguments("--scenario", str(config)), "test")
+
+
+def test_the_drone_scenario_starts_five_peers_and_the_drone():
+    spec = launch.build_spec(arguments("--scenario", "subt_drone"), "test")
+    assert spec["robot_platforms"]["robot_4"] == "drone"
+    assert {"peer4", "drone"}.issubset(spec["services"])
+    assert "peer4" in launch.OPTIONAL_SIMULATION_SERVICES
+
+
+def test_every_simulation_peer_has_a_compose_service():
+    import yaml
+
+    services = yaml.safe_load((launch.COMPOSE / "docker-compose.yml").read_text())[
+        "services"
+    ]
+    for index in range(launch.MAX_SIMULATION_PEERS):
+        peer = services[f"peer{index}"]
+        assert peer["environment"]["SWARMDECK_PEER_INDEX"] == str(index)
+        assert peer["image"] == services["peer0"]["image"]
 
 
 def test_state_loader_rejects_obsolete_versions(tmp_path, monkeypatch):

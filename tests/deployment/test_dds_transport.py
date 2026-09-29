@@ -15,7 +15,7 @@ def test_sim_and_peers_share_ipc_and_large_data_profile():
     sim = services["sim"]
     assert sim["ipc"] == "shareable"
     assert sim["shm_size"] == "2gb"
-    for name in ("sim", "peer0", "peer1", "peer2", "peer3"):
+    for name in ("sim", "peer0", "peer1", "peer2", "peer3", "peer4"):
         service = services[name]
         assert service["environment"]["FASTRTPS_DEFAULT_PROFILES_FILE"] == PROFILE
         assert "FASTDDS_BUILTIN_TRANSPORTS" not in service["environment"]

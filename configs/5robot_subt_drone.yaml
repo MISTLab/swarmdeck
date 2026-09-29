@@ -1,0 +1,58 @@
+# SwarmDeck session config: the SubT Finals fleet (two Bunkers, a Scout Mini,
+# a Spot) and the drone scout (docs/superpowers/specs/2026-09-25-drone-scout-design.md).
+# The ground fleet stands as in 4robot_subt_finals.yaml; the drone stands
+# behind it in the hangar, on its pad, facing the tunnel, so fleet-wide
+# Explore releases it last.
+name: 5robot_subt_drone
+seed: 20260801
+world: subt_finals
+
+fleet:
+  # As 4robot_subt_finals.yaml: one at a time through the 3.3 m gate.
+  departure: {clearance_m: 5.0, timeout_s: 30.0, interval_s: 30.0}
+  robot_count: 5
+  robot_prefix: robot_
+  robot_type: bunker
+  robot_types:
+    robot_2: scout_mini
+    robot_3: spot
+    robot_4: drone
+  floodlight: true
+  odometry: fast_livo2
+  # The drone has no wheels for Fast-LIVO2's wheel channel.
+  odometry_types:
+    robot_4: drift
+  lidar:
+    profile: os1_32
+  drone:
+    battery:
+      # Simulation only: 900 s at hover instead of 1200 s, so that take-off,
+      # the low-battery return, the 300 s recharge and the relaunch fit in a
+      # 20-simulated-minute trial (tools/sim_trial.py), whose deadline is
+      # simulated time while the battery drains in wall time
+      # (docs/operations/drone-scout.md, "Live SubT run").
+      flight_time_s: 900
+      recharge_s: 300
+      auto_relaunch: true
+
+map:
+  start_poses:
+    robot_0: {x: -14.5, y: 1.0, z: 0.15, yaw: 0.0}
+    robot_1: {x: -14.5, y: -1.0, z: 0.15, yaw: 0.0}
+    robot_2: {x: -16.5, y: 1.0, z: 0.15, yaw: 0.0}
+    robot_3: {x: -16.5, y: -1.0, z: 0.15, yaw: 0.0}
+    robot_4: {x: -18.5, y: 0.0, z: 0.05, yaw: 0.0}
+
+alerts:
+  unattended_threshold_s: 45
+  nav_failure: true
+  adapter_disconnect: true
+
+video:
+  width: 640
+  height: 480
+  fps: 15
+
+recording:
+  enabled: true
+  output_dir: sessions

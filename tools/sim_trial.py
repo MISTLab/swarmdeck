@@ -9,8 +9,11 @@ that end to end, on the Docker host of the simulation:
    one), passing ``SWARMDECK_MGG_TOUR`` / ``SWARMDECK_MGG_FLEET`` through;
 2. starts ``tools/sim_trial_recorder.py`` in the simulation container
    (ground truth at up to 10 Hz simulated, and the simulation clock);
-3. waits until every adapter is online, navigation-ready and can explore;
-4. sends Explore for the fleet, exactly as the dashboard does;
+3. waits until every adapter is online, navigation-ready and can explore,
+   then records every robot's ``/api/fleet`` state once a second to
+   ``robot_states.jsonl`` (``scripts/drone_run_report.py judge`` reads it);
+4. takes off every drone (the ``flight`` capability) and waits until it is
+   flying, then sends Explore for the fleet, exactly as the dashboard does;
 5. every 60 simulated seconds, copies each robot's planner grid read-only
    (``tools/sim_trial_metrics.py snapshot`` in a throwaway mapping container)
    together with the fleet state;
@@ -42,6 +45,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -67,17 +71,33 @@ HELPER_CLEANUP_S = 30.0
 # The operator's bound for a full run, simulated minutes.
 MAX_MINUTES = 20.0
 
+# How long, in wall seconds, a drone may take to report `flying` after its
+# take-off command (climb and hold take about 8 s).
+TAKEOFF_TIMEOUT_S = 120.0
+# robot_states.jsonl: every robot's state from /api/fleet, this often (wall
+# seconds). A drone's taking_off lasts at least 3.5 s, so 1 Hz sees it.
+STATE_PERIOD_S = 1.0
+# The fields of a fleet state that scripts/drone_run_report.py judges.
+STATE_FIELDS = (
+    "robot_id",
+    "online",
+    "pose",
+    "navigation_transform",
+    "home_pose",
+    "flight",
+    "peer_slam",
+    "exploration_status",
+    "nav_status",
+)
+
 # Runs in the server container, which has `websockets`: the dashboard's own
-# socket and message. argv: action (start|stop) and optional robot ids; no
-# robot id is the fleet-wide Explore, which releases parked robots in turn.
+# socket and messages (gui_commands), as a JSON list in argv[1].
 GUI_CLIENT = r"""
 import asyncio, json, sys, time
 import websockets
 async def main():
-    action, robots = sys.argv[1], sys.argv[2:]
+    commands = json.loads(sys.argv[1])
     async with websockets.connect("ws://127.0.0.1:8080/ws", max_size=16 << 20) as ws:
-        commands = [{"type": action + "_explore", **({"robot_id": r} if r else {})}
-                    for r in (robots or [""])]
         for command in commands:
             await ws.send(json.dumps(command))
             print(json.dumps({"wall_s": time.time(), "command": command}), flush=True)
@@ -104,6 +124,60 @@ def mgg_environment(tour: str | None, fleet: str | None, base=None) -> dict:
         if value is not None:
             environment[name] = value
     return environment
+
+
+def gui_commands(action: str, robots: list[str]) -> list[dict]:
+    """The dashboard's messages for ``action``: ``start`` / ``stop`` explore
+    (no robot: the fleet-wide Explore, which releases parked robots in turn),
+    or ``takeoff`` for each named drone."""
+    if action == "takeoff":
+        if not robots:
+            raise ValueError("takeoff needs the drones to launch")
+        return [
+            {"type": "flight_command", "robot_id": robot, "action": "takeoff"}
+            for robot in robots
+        ]
+    return [
+        {"type": f"{action}_explore", **({"robot_id": robot} if robot else {})}
+        for robot in (robots or [""])
+    ]
+
+
+def fleet_drones(robots: list[dict]) -> list[str]:
+    """The robots that fly (the adapter's ``flight`` capability)."""
+    return [
+        robot["robot_id"]
+        for robot in robots
+        if "flight" in (robot.get("capabilities") or [])
+    ]
+
+
+def drones_airborne(robots: list[dict], drones: list[str]) -> tuple[bool, str]:
+    """Whether every drone reports ``flying``; otherwise the first one that
+    does not, with its take-off refusal if it gives one."""
+    by_id = {robot.get("robot_id"): robot for robot in robots}
+    for drone in drones:
+        if drone not in by_id:
+            return False, f"{drone} not connected"
+        flight = by_id[drone].get("flight") or {}
+        state = flight.get("state")
+        if state != "flying":
+            reason = flight.get("takeoff_reason") if state == "landed" else None
+            return False, f"{drone} {state}" + (f": {reason}" if reason else "")
+    return True, "flying"
+
+
+def robot_state_records(robots: list[dict], t: float, sim_s) -> list[dict]:
+    """One robot_states.jsonl record per robot: the recording time ``t``
+    (wall seconds), the simulation clock and STATE_FIELDS."""
+    return [
+        {
+            "t": t,
+            "sim_s": sim_s,
+            **{field: robot.get(field) for field in STATE_FIELDS if field in robot},
+        }
+        for robot in robots
+    ]
 
 
 def container_env(inspect_env: list[str]) -> dict[str, str]:
@@ -600,6 +674,8 @@ class Trial:
         self.helper_count = 0
         self.publishers_stopped = False
         self.publishers_reason = "publishers not stopped: stop not confirmed"
+        self.state_recorder: threading.Thread | None = None
+        self.state_recorder_stop = threading.Event()
 
     # ---- docker
     def container(self, service: str) -> str:
@@ -645,16 +721,16 @@ class Trial:
         ) as r:
             return json.load(r)["robots"]
 
-    def gui(self, action: str, log: str):
-        robots = self.robots if self.args.per_robot_explore else []
+    def gui(self, action: str, log: str, robots: list[str] | None = None):
+        if robots is None:
+            robots = self.robots if self.args.per_robot_explore else []
         return self.docker(
             "exec",
             self.container("server"),
             "python",
             "-c",
             GUI_CLIENT,
-            action,
-            *robots,
+            json.dumps(gui_commands(action, robots)),
             log=log,
         )
 
@@ -772,6 +848,68 @@ class Trial:
         raise TrialError(
             f"stack not ready in {self.args.ready_timeout:.0f} s: {reason}"
         )
+
+    def take_off_drones(
+        self, sleep=time.sleep, clock=time.monotonic, poll_s: float = 2.0
+    ) -> list[str]:
+        """Launch every drone from its pad and wait until it is flying, so
+        the fleet-wide Explore finds it airborne (a landed drone refuses to
+        fly a route). Returns the drones; TrialError after TAKEOFF_TIMEOUT_S."""
+        drones = fleet_drones(self.fleet())
+        if not drones:
+            return []
+        self.gui("takeoff", "commands.jsonl", drones)
+        deadline = clock() + TAKEOFF_TIMEOUT_S
+        reason = "no answer"
+        while clock() < deadline:
+            try:
+                airborne, reason = drones_airborne(self.fleet(), drones)
+            except (OSError, ValueError, KeyError) as exc:
+                airborne, reason = False, str(exc)
+            if airborne:
+                return drones
+            sleep(poll_s)
+        raise TrialError(
+            f"drones not flying {TAKEOFF_TIMEOUT_S:.0f} s after take-off: {reason}"
+        )
+
+    def record_states(self, stop: threading.Event, period_s: float = STATE_PERIOD_S):
+        """Append every robot's state to ``robot_states.jsonl`` each period
+        until ``stop``. A failed read skips that period: the thread must not
+        end before the trial does."""
+        started = time.monotonic()
+        with (self.run / "robot_states.jsonl").open("a") as sink:
+            while True:
+                try:
+                    robots = self.fleet()
+                    try:
+                        sim_s = self.clock().get("sim_s")
+                    except Exception:
+                        sim_s = None
+                    t = round(time.monotonic() - started, 2)
+                    for record in robot_state_records(robots, t, sim_s):
+                        sink.write(json.dumps(record) + "\n")
+                    sink.flush()
+                except Exception:
+                    pass
+                if stop.wait(period_s):
+                    return
+
+    def start_state_recorder(self):
+        self.state_recorder_stop.clear()
+        self.state_recorder = threading.Thread(
+            target=self.record_states,
+            args=(self.state_recorder_stop,),
+            name="sim-trial-states",
+            daemon=True,
+        )
+        self.state_recorder.start()
+
+    def stop_state_recorder(self):
+        self.state_recorder_stop.set()
+        self.state_recorder.join(timeout=30)
+        if self.state_recorder.is_alive():
+            raise TrialError("the robot state recorder did not stop")
 
     def snapshot(self, name: str, keep_grids: bool = False):
         directory = self.run / "snapshots" / name
@@ -1122,6 +1260,7 @@ class Trial:
         print(f"{self.label}: mission {self.mission}, robots {self.robots}")
         self.start_recorder()
         self.wait_ready()
+        self.start_state_recorder()
         parked = {robot["robot_id"]: robot for robot in self.fleet()}
         clock = self.clock()
         start = {
@@ -1138,6 +1277,8 @@ class Trial:
             },
         }
         self.snapshot("0000")
+        # After the parked calibration: a drone leaves its pad first.
+        start["drones"] = self.take_off_drones()
         (self.run / "start.json").write_text(json.dumps(start, indent=2))
         # From here until the stop, an exceptional exit must stop the fleet.
         self.exploring = True
@@ -1182,6 +1323,8 @@ class Trial:
                     )
                 raise
             finally:
+                if self.state_recorder is not None:
+                    self.phase("stop_state_recorder", self.stop_state_recorder)
                 if self.recorder_dir is not None:
                     self.phase("stop_recorder", self.stop_recorder)
                     self.phase("copy_trajectory", self.copy_trajectory)
