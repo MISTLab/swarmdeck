@@ -135,6 +135,7 @@ from adapters.flight_supervisor import (
     FlyHome,
     Hold,
     LeaveFleet,
+    Notice,
     RejoinFleet,
     StartExploration,
     StopExploration,
@@ -718,6 +719,8 @@ class DroneBridge(RobotBridge):
                 self.leave_fleet()
             elif isinstance(action, RejoinFleet):
                 self.rejoin_fleet()
+            elif isinstance(action, Notice):
+                self.node.get_logger().info(f"[{self.id}] {action.message}")
         # A stop, a landing or a return ended "Explore here", at once: MGG's
         # bounds go, and nothing waits for MGG.
         if self.supervisor.operator_task != EXPLORE_REGION:

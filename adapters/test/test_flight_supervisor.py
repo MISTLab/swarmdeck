@@ -14,6 +14,7 @@ from adapters.flight_state import (
 )
 from adapters.flight_supervisor import (
     LANDED_REASON,
+    RELAUNCH_CANCELLED,
     Arm,
     CancelRoute,
     FlightInputs,
@@ -21,6 +22,7 @@ from adapters.flight_supervisor import (
     FlyHome,
     Hold,
     LeaveFleet,
+    Notice,
     RejoinFleet,
     StartExploration,
     StopExploration,
@@ -172,6 +174,69 @@ def test_recharge_then_automatic_relaunch_resumes_exploring():
         t += 0.2
         actions = sup.tick(inputs(t, pose=(0, 0, GROUND + 1.2, 0), armed=True))
     assert StartExploration() in actions
+
+
+def test_a_stop_while_recharging_cancels_the_automatic_relaunch():
+    """After an operator stop the drone never takes off without a new
+    operator command: the recharge completes and it stays landed."""
+    sup = supervisor(auto_relaunch=True, recharge_s=300.0)
+    sup._machine.state = LANDED
+    sup.battery.charge = 0.1
+    sup.battery.start_recharge(0.0)
+    actions = sup.stop(inputs(100.0))
+    assert actions == [Notice(RELAUNCH_CANCELLED)]
+    assert RELAUNCH_CANCELLED == "automatic relaunch cancelled by operator stop"
+    assert sup.telemetry(100.0)["auto_relaunch"] is False
+    for t in (299.0, 300.0, 300.2, 600.0):
+        assert sup.tick(inputs(t), space_above_clear=True) == []
+    assert sup.state == LANDED and sup.battery.charge == 1.0
+    # A second stop has nothing left to cancel.
+    assert sup.stop(inputs(601.0)) == []
+
+
+def test_after_a_cancelled_relaunch_an_operator_takeoff_flies_and_relaunches_again():
+    sup = supervisor(auto_relaunch=True, recharge_s=300.0)
+    sup._machine.state = LANDED
+    sup.battery.start_recharge(0.0)
+    sup.stop(inputs(100.0))
+    sup.tick(inputs(300.0), space_above_clear=True)
+    reason, actions = sup.takeoff(inputs(310.0), True)
+    assert reason is None and Arm(True) in actions and sup.state == TAKING_OFF
+    # The cancel was for that recharge only: the next one relaunches.
+    assert sup.telemetry(310.0)["auto_relaunch"] is True
+    sup._machine.state = LANDED
+    sup.battery.start_recharge(400.0)
+    actions = sup.tick(inputs(700.0), space_above_clear=True)
+    assert Arm(True) in actions and sup.state == TAKING_OFF
+
+
+def test_a_stop_cancels_a_due_relaunch_after_an_instant_swap():
+    sup = supervisor(auto_relaunch=True, recharge_s=0.0)
+    sup._machine.state = LANDED
+    sup._relaunch_due = True  # landed at home with an instant swap
+    assert sup.stop(inputs(1.0)) == [Notice(RELAUNCH_CANCELLED)]
+    assert sup.tick(inputs(1.2), space_above_clear=True) == []
+    assert sup.state == LANDED
+
+
+def test_a_stop_on_the_pad_without_automatic_relaunch_changes_nothing():
+    sup = supervisor(auto_relaunch=False, recharge_s=300.0)
+    sup._machine.state = LANDED
+    sup.battery.start_recharge(0.0)
+    assert sup.stop(inputs(100.0)) == []
+    assert sup.tick(inputs(300.0), space_above_clear=True) == []
+    reason, _actions = sup.takeoff(inputs(310.0), True)
+    assert reason is None
+
+
+def test_a_stop_leaves_an_emergency_landing_alone():
+    sup = supervisor(auto_relaunch=True)
+    t = fly(sup)
+    sup.battery.charge = 0.05
+    sup.tick(inputs(t + 0.2, pose=(5, 5, 1.3, 0), armed=True))
+    assert sup.state == EMERGENCY_LANDING
+    assert sup.stop(inputs(t + 0.4, pose=(5, 5, 1.2, 0))) == []
+    assert sup.state == EMERGENCY_LANDING
 
 
 def test_low_battery_returns_home_and_leaves_the_fleet():

@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from adapters.drone_battery import DroneBattery
-from adapters.drone_config import DroneConfig
+from adapters.drone_config import BatteryConfig, DroneConfig
 from adapters.drone_teleop import TeleopSetpoint
 from adapters.ego_route import EgoRoute
 from adapters.exploration import PlannerPath, PlannerPose
@@ -424,6 +424,18 @@ def test_stop_hovers_in_place(drone_module, sim_module):
     assert bridge.mode == "estop" and bridge.supervisor.state == FLYING
     bridge._publish_setpoint.assert_called_with(Hold(1.0, 2.0, 1.3, 0.5))
     assert all(call.args != (False,) for call in bridge._publish_arm.call_args_list)
+
+
+def test_a_stop_on_the_pad_logs_the_cancelled_relaunch(drone_module, sim_module):
+    bridge = make_bridge(drone_module, sim_module, state=LANDED)
+    bridge.supervisor.config = DroneConfig(battery=BatteryConfig(auto_relaunch=True))
+    bridge.battery_model.start_recharge(time.monotonic())
+    bridge.stop()
+    bridge.node.get_logger().info.assert_any_call(
+        "[robot_4] automatic relaunch cancelled by operator stop"
+    )
+    assert bridge.supervisor.state == LANDED
+    bridge._publish_arm.assert_not_called()
 
 
 def test_takeoff_command_arms_when_the_space_above_is_clear(drone_module, sim_module):

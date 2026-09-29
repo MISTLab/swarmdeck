@@ -1903,6 +1903,72 @@ def test_a_ground_trial_failure_keeps_its_stack_with_keep_stack(tmp_path, monkey
     assert sent == [] and sim_up_downs(trial) == []
 
 
+def test_the_drone_stop_comes_before_every_lengthy_cleanup_phase(tmp_path, monkeypatch):
+    """A landed drone's relaunch is cancelled by the stop (the adapter's
+    FlightSupervisor.stop); it must arrive before recorder shutdown, publisher
+    shutdown, map archival and log collection, which can take minutes."""
+    trial, sent = drone_trial(tmp_path, monkeypatch, None, real_teardown=True)
+    order = []
+    for name in CLEANUP_PHASES:
+        setattr(trial, name, lambda name=name: order.append(name))
+    trial.state_recorder = SimpleNamespace(is_alive=lambda: False)
+    trial.stop_state_recorder = lambda: order.append("stop_state_recorder")
+    trial.recorder_dir = tmp_path / "recorder"
+    stop_drones = trial.stop_drones
+    trial.stop_drones = lambda: order.append("stop_drones") or stop_drones()
+    trial.gui = lambda action, log, robots=None: order.append(f"gui:{action}")
+    trial.fleet = lambda: [fleet_robot("robot_4", "flying")]
+    launched = trial.run_trial
+
+    def run_trial():
+        launched()
+        trial.exploring = True
+        raise KeyboardInterrupt("signal 2")
+
+    trial.run_trial = run_trial
+    with pytest.raises(KeyboardInterrupt):
+        trial.execute()
+    assert sent == [("POST", "http://127.0.0.1:8080/api/robot/robot_4/stop")]
+    first_cleanup = min(
+        order.index(name) for name in ("stop_state_recorder", *CLEANUP_PHASES)
+    )
+    assert order.index("stop_drones") < first_cleanup
+    assert order.index("gui:stop") < order.index("stop_drones")
+
+
+@pytest.mark.parametrize("interrupted", ["stop_explore", "stop_drones"])
+def test_an_interrupt_during_the_stops_still_tears_a_kept_stack_down(
+    tmp_path, monkeypatch, interrupted
+):
+    """Ctrl-C while a stop is pending escapes the phase; the teardown
+    requirement was latched before either stop was sent."""
+    trial, _sent = drone_trial(tmp_path, monkeypatch, None, real_teardown=True)
+    trial.fleet = lambda: [fleet_robot("robot_4", "flying")]
+    launched = trial.run_trial
+
+    def run_trial():
+        launched()
+        trial.exploring = True
+        raise sim_trial.TrialError("the simulation clock stopped")
+
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt("signal 2")
+
+    trial.run_trial = run_trial
+    trial.gui = lambda action, log, robots=None: (
+        interrupt() if action == "stop" and interrupted == "stop_explore" else None
+    )
+    if interrupted == "stop_drones":
+        trial.stop_drones = interrupt
+    with pytest.raises(KeyboardInterrupt):
+        trial.execute()
+    assert len(sim_up_downs(trial)) == 1
+    assert (
+        "a launched drone cannot be left unattended"
+        in (trial.run / "down.log").read_text()
+    )
+
+
 def test_robot_state_records_keep_what_the_drone_report_judges():
     robots = [
         fleet_robot(

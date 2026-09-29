@@ -75,9 +75,8 @@ MAX_MINUTES = 20.0
 # take-off command (climb and hold take about 8 s).
 TAKEOFF_TIMEOUT_S = 120.0
 # Why a trial that ends exceptionally after a take-off tears the stack down
-# even with --keep-stack: the stop hovers a drone that is taking off, flying
-# or returning, but may not arrive, and does not end a landed drone's
-# recharge, after which it takes off again by itself.
+# even with --keep-stack: the stop (a hover in the air, a cancelled automatic
+# relaunch on the pad) may not arrive, and an emergency landing ignores it.
 UNATTENDED_DRONE = "a launched drone cannot be left unattended"
 # robot_states.jsonl: every robot's state from /api/fleet, this often (wall
 # seconds). A drone's taking_off lasts at least 3.5 s, so 1 Hz sees it.
@@ -1362,6 +1361,10 @@ class Trial:
                 self.run_trial()
             except BaseException as exc:
                 error = f"{type(exc).__name__}: {exc}"
+                if self.drones_launched:
+                    # Latched before any stop is sent: an interrupt while a
+                    # stop is pending must not leave the stack up.
+                    self.teardown_reason = UNATTENDED_DRONE
                 if self.exploring:
                     # Even with --keep-stack, the robots must not keep going.
                     self.phase(
@@ -1370,10 +1373,10 @@ class Trial:
                 if self.drones_launched:
                     # Nor a drone, from its take-off on: its flight
                     # controller carries on without the trial. Stop it
-                    # first, then take the stack down whatever
-                    # --keep-stack says (UNATTENDED_DRONE).
+                    # before the lengthy cleanup (on the pad the stop
+                    # cancels its automatic relaunch); the stack goes
+                    # whatever --keep-stack says (UNATTENDED_DRONE).
                     self.phase("stop_drones", self.stop_drones)
-                    self.teardown_reason = UNATTENDED_DRONE
                 raise
             finally:
                 if self.state_recorder is not None:

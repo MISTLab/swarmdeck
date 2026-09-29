@@ -8,7 +8,9 @@ slowly, disarm on touchdown; at home the battery recharges, and with
 drains and the return budget is checked: at or below the time needed to get
 home the drone stops exploring, leaves the fleet and flies home; at the
 critical level it lands where it is. An operator stop hovers in place; the
-motors are cut only on touchdown. An operator task ("Explore here") takes
+motors are cut only on touchdown. On the pad a stop cancels the pending
+automatic relaunch: after a stop the drone takes off only on a new operator
+command, whose take-off re-enables it for the next recharge. An operator task ("Explore here") takes
 the drone out of the fleet until it is done or ended; a stop, a landing or a
 return ends it.
 
@@ -42,6 +44,7 @@ from adapters.flight_state import (
 from adapters.landing_ground import LandingCheck
 
 LANDED_REASON = "the drone is landed; take off first"
+RELAUNCH_CANCELLED = "automatic relaunch cancelled by operator stop"
 TOUCHDOWN_SETTLE_S = 1.0
 TOUCHDOWN_HEIGHT_M = 0.15
 LANDING_STALL_S = 20.0
@@ -96,6 +99,13 @@ class RejoinFleet:
 
 
 @dataclass(frozen=True)
+class Notice:
+    """Something the bridge logs; no flight action."""
+
+    message: str
+
+
+@dataclass(frozen=True)
 class FlightAlert:
     code: str
     level: str
@@ -139,6 +149,9 @@ class FlightSupervisor:
         self._landing_stalled = False
         self._resume_exploration = False
         self._relaunch_due = False
+        # An operator stop on the pad: no automatic relaunch until the next
+        # take-off.
+        self._relaunch_cancelled = False
         self._return_attempts = 0
         self._verdict = None
         self._collision_at: float | None = None
@@ -198,7 +211,9 @@ class FlightSupervisor:
                 verdict and verdict.warning and self.state in AIRBORNE
             ),
             "recharge_remaining_s": None if recharge is None else round(recharge, 1),
-            "auto_relaunch": self.config.battery.auto_relaunch,
+            "auto_relaunch": (
+                self.config.battery.auto_relaunch and not self._relaunch_cancelled
+            ),
             "operator_task": self.operator_task,
             "height_m": (
                 round(z - self.config.base_height_m - self._ground_z, 2)
@@ -234,6 +249,7 @@ class FlightSupervisor:
         self._target_z = z + self.config.takeoff_height_m
         self._hold_since = None
         self._relaunch_due = False
+        self._relaunch_cancelled = False
         self._machine.go(TAKING_OFF, inputs.now)
         return None, [Arm(True), self._hold(x, y, z, yaw)]
 
@@ -274,8 +290,19 @@ class FlightSupervisor:
         return self.route_refusal("return_home") or "not flying", []
 
     def stop(self, inputs: FlightInputs):
-        """Hover in place. Never cuts the motors. Ends an operator task."""
+        """Hover in place. Never cuts the motors. Ends an operator task.
+
+        On the pad it cancels the automatic relaunch of the current recharge
+        (or a due one): after a stop the drone takes off only on a new
+        operator command. Any other state (an emergency landing) is left
+        alone."""
         state = self.state
+        if state == LANDED:
+            if not self.config.battery.auto_relaunch or self._relaunch_cancelled:
+                return []
+            self._relaunch_cancelled = True
+            self._relaunch_due = False
+            return [Notice(RELAUNCH_CANCELLED)]
         if state not in (TAKING_OFF, FLYING, RETURNING, LANDING):
             return []
         self._resume_exploration = False
@@ -343,7 +370,9 @@ class FlightSupervisor:
         if state == LANDED:
             if self.battery.update_recharge(now):
                 self._clear("recharging")
-                self._relaunch_due = self.config.battery.auto_relaunch
+                self._relaunch_due = (
+                    self.config.battery.auto_relaunch and not self._relaunch_cancelled
+                )
             if not self._relaunch_due:
                 return []
             _reason, actions = self.takeoff(inputs, space_above_clear)
@@ -564,5 +593,7 @@ class FlightSupervisor:
             if self.battery.recharge_remaining_s(inputs.now) is not None:
                 self._alert("recharging", "info", "Landed at home: recharging")
             else:
-                self._relaunch_due = self.config.battery.auto_relaunch
+                self._relaunch_due = (
+                    self.config.battery.auto_relaunch and not self._relaunch_cancelled
+                )
         return [Arm(False)]
