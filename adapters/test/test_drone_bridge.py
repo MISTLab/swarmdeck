@@ -832,6 +832,47 @@ def test_a_drone_navigate_endpoint_losing_its_safe_height_fails_the_objective(
     } in bridge.state()["flight"]["alerts"]
 
 
+@pytest.mark.parametrize("refusal", ["no_safe_height", "returning"])
+def test_a_refused_navigate_goal_leaves_exploration_and_explore_here_running(
+    drone_module, sim_module, monkeypatch, refusal
+):
+    """Review r1 R1: an objective the drone refuses is refused before any
+    operator takeover. Scouting under an "Explore here" region, its route,
+    its generation and the region task all go on as they were."""
+    bridge, requests, _current, navigate = flying_drone_with_objective_planner(
+        drone_module, sim_module, monkeypatch
+    )
+    planner = bridge.objective_planner
+    with_mgg(bridge)
+    bridge.objective_planner = planner
+    explorer, _status, _empty_path = real_exploration(bridge)
+    explorer.bridge = bridge
+    bridge.exploration = explorer
+    assert bridge.flight_command("explore_region", goal=HERE) is None
+    assert explorer.active and region_task(bridge) == "explore_region"
+    assert bridge.follow_path(plan()) is not None  # scouting's current route
+    generation, route = bridge._goal_generation, bridge._goal_handle
+    session, region = explorer.generation, bridge._region
+    if refusal == "no_safe_height":
+        ceiling_over(bridge, 2.0, 0.0, 1.25)
+        reason = "no safe height at the goal"
+    else:
+        bridge.supervisor._machine.state = RETURNING
+        reason = "the drone is returning home"
+    navigate({"x": 2.0, "y": 0.0, "z": 1.5, "yaw": 0.0})
+    assert requests == [], "a refused goal must not reach MGG"
+    assert any(
+        f"Objective refused: {reason}" in call.args[0]
+        for call in bridge.node.get_logger().warning.call_args_list
+    )
+    assert bridge._goal_generation == generation and bridge._goal_handle is route
+    assert bridge.nav_status == "active"
+    assert explorer.active and explorer.generation == session
+    assert region_task(bridge) == "explore_region" and bridge._region is region
+    bridge._call_region.assert_called_once()  # never cleared
+    bridge._call_leave_fleet.assert_called_once_with(True)
+
+
 def test_a_drone_navigate_goal_outside_its_navigation_frame_fails_closed(
     drone_module, sim_module
 ):

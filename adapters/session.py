@@ -72,6 +72,29 @@ def _take_exploration_over(bridge: Any, exploration: Any) -> None:
         exploration.stop()
 
 
+def _claimable_objective(bridge: Any, msg: dict[str, Any]) -> bool:
+    """A navigate or return-home objective the bridge's planner claims."""
+    planner = getattr(bridge, "objective_planner", None)
+    return (
+        msg.get("objective") in ("navigate", "return_home")
+        and callable(getattr(planner, "claim_objective", None))
+        and callable(getattr(planner, "execute_claimed", None))
+    )
+
+
+def _objective_refusal(bridge: Any, msg: dict[str, Any]) -> str | None:
+    """Why the bridge refuses this objective now (a drone: its flight state,
+    then its endpoint's safe height), or None. Called under the goal lock."""
+    objective = msg.get("objective")
+    refusal = getattr(bridge, "objective_refusal", None)
+    reason = refusal(objective) if callable(refusal) else None
+    if reason is not None:
+        return reason
+    goal = msg.get("goal", {}) if objective == "navigate" else None
+    qualify = getattr(bridge, "objective_goal_refusal", None)
+    return qualify(objective, goal) if callable(qualify) else None
+
+
 def command_matches_map_epoch(bridge, msg):
     kind = msg.get("type")
     moving = (
@@ -160,6 +183,17 @@ async def dispatch_command(
             "Command rejected: robot map epoch changed or is unavailable",
         )
         return
+    if kind == "plan_objective" and _claimable_objective(bridge, msg):
+        # A drone refuses an objective before any operator takeover below,
+        # so a refused one leaves exploration, an "Explore here" task, the
+        # route and its generation as they were.
+        with getattr(bridge, "_goal_lock", nullcontext()):
+            if not command_matches_map_epoch(bridge, msg):
+                return
+            reason = _objective_refusal(bridge, msg)
+        if reason is not None:
+            _emit(bridge, "warning", f"Objective refused: {reason}")
+            return
     goal_exploration = getattr(bridge, "goal_exploration", None)
     if goal_exploration is not None and kind in (
         "explore",
@@ -223,18 +257,13 @@ async def dispatch_command(
                 with getattr(bridge, "_goal_lock", nullcontext()):
                     if not command_matches_map_epoch(bridge, msg):
                         return
-                    refusal = getattr(bridge, "objective_refusal", None)
-                    reason = refusal(objective) if callable(refusal) else None
+                    # Checked again under the claim's own lock hold: the
+                    # takeover above released it.
+                    reason = _objective_refusal(bridge, msg)
                     if reason is not None:
                         _emit(bridge, "warning", f"Objective refused: {reason}")
                         return
                     goal = msg.get("goal", {}) if objective == "navigate" else None
-                    # A drone qualifies its endpoint's height before the claim.
-                    qualify = getattr(bridge, "objective_goal_refusal", None)
-                    reason = qualify(objective, goal) if callable(qualify) else None
-                    if reason is not None:
-                        _emit(bridge, "warning", f"Objective refused: {reason}")
-                        return
                     # Only asked of planners when set, so one without the
                     # option keeps working for ordinary goals.
                     options = (

@@ -699,6 +699,75 @@ def test_a_goal_refusal_after_the_objective_check_prevents_the_claim(capsys):
     assert "Objective refused: no safe height at the goal" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("drone", [True, False])
+def test_an_accepted_objective_keeps_its_takeover_and_claim_order(drone):
+    """The refusal checks come first; an accepted objective then takes over
+    goal exploration and exploration, and is claimed, as before. A ground
+    robot has no refusal hooks and sees only the takeover and the claim."""
+    from unittest.mock import Mock
+
+    calls = []
+    planner = SimpleNamespace(
+        claim_objective=lambda objective, goal, **_: calls.append("claim")
+        or SimpleNamespace(generation=1),
+        execute_claimed=Mock(),
+    )
+    bridge = SimpleNamespace(
+        objective_planner=planner,
+        goal_exploration=SimpleNamespace(
+            cancel=lambda: calls.append("goal exploration")
+        ),
+        exploration=SimpleNamespace(stop=lambda: calls.append("exploration stop")),
+        exploration_taken_over=lambda: calls.append("taken over"),
+    )
+    if drone:
+        bridge.objective_refusal = lambda objective: calls.append("refusal") or None
+        bridge.objective_goal_refusal = lambda objective, goal: (
+            calls.append("goal refusal") or None
+        )
+
+    async def run():
+        await dispatch_command(
+            bridge,
+            {"type": "plan_objective", "objective": "navigate", "goal": {"x": 1}},
+            asyncio.get_running_loop(),
+        )
+
+    asyncio.run(run())
+    takeover = ["goal exploration", "taken over", "exploration stop"]
+    checks = ["refusal", "goal refusal"] if drone else []
+    assert calls == [*checks, *takeover, *checks, "claim"]
+
+
+def test_a_refused_objective_takes_nothing_over(capsys):
+    from unittest.mock import Mock
+
+    calls = []
+    planner = SimpleNamespace(claim_objective=Mock(), execute_claimed=Mock())
+    bridge = SimpleNamespace(
+        objective_planner=planner,
+        goal_exploration=SimpleNamespace(
+            cancel=lambda: calls.append("goal exploration")
+        ),
+        exploration=SimpleNamespace(stop=lambda: calls.append("exploration stop")),
+        exploration_taken_over=lambda: calls.append("taken over"),
+        objective_refusal=lambda objective: None,
+        objective_goal_refusal=lambda objective, goal: "no safe height at the goal",
+    )
+
+    async def run():
+        await dispatch_command(
+            bridge,
+            {"type": "plan_objective", "objective": "navigate", "goal": {"x": 1}},
+            asyncio.get_running_loop(),
+        )
+
+    asyncio.run(run())
+    assert calls == []
+    planner.claim_objective.assert_not_called()
+    assert "Objective refused: no safe height at the goal" in capsys.readouterr().out
+
+
 def test_a_flight_command_runs_in_the_map_epoch_it_was_checked_in():
     """Task 15 F3: an epoch advance (which takes the goal lock, then cancels
     motion) cannot slip between the epoch check and the take-off or landing."""
