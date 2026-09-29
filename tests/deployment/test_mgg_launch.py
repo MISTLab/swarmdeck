@@ -809,6 +809,25 @@ def load_drone_fleet_launch(monkeypatch, tmp_path, name, drone_block=""):
     return fleet_module, planners
 
 
+def test_a_drones_planner_pins_the_same_peer_clearance_as_the_ground_ones(
+    launch_module, monkeypatch, tmp_path
+):
+    """MGG's peer bodies are unbounded-height discs in every planner, aerial
+    or ground (MolaMap::setTransientDiscs, PlannerNode::peerBlocksSegment),
+    and the drone's adapter hands its planner the peers' positions as a
+    ground robot's does, so both kinds of planner take the one clearance."""
+    from swarmdeck_sim.scenario import spawn_fleet
+
+    _module, (ground, drone) = load_drone_fleet_launch(
+        monkeypatch, tmp_path, "mgg_drone_peer_clearance"
+    )
+    for planner in (ground, drone):
+        assert planner["peer_body_radius_m"] == spawn_fleet.MGG_PEER_BODY_RADIUS_M
+        assert planner["RobotParams.size_extension"] == pytest.approx(
+            [spawn_fleet.MGG_SIZE_EXTENSION_M] * 3
+        )
+
+
 def test_a_drones_roadmap_may_link_across_heights(launch_module, monkeypatch, tmp_path):
     """Task 17 C: bistro.yaml's 0.15 m vertical window refuses every aerial
     climb beyond 1 m of home; any value past edge_length_max makes it inert

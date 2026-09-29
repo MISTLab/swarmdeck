@@ -241,11 +241,13 @@ def generate_launch_description():
                     platform
                 ],
                 "PlanningParams.v_max": GROUND_CRUISE_MPS[platform],
-                # The peer clearance the adapter's peer separation monitor
-                # derives its stopping gap from (spawn_fleet.MGG_PEER_*).
-                "peer_body_radius_m": MGG_PEER_BODY_RADIUS_M,
-                "RobotParams.size_extension": [MGG_SIZE_EXTENSION_M] * 3,
             }
+        # The peer clearance, on every planner: a drone's MGG keeps its routes
+        # from the peer bodies it is handed as a ground robot's does. The
+        # adapter's peer separation monitor derives a ground robot's stopping
+        # gap from it (spawn_fleet.MGG_PEER_*).
+        overrides["peer_body_radius_m"] = MGG_PEER_BODY_RADIUS_M
+        overrides["RobotParams.size_extension"] = [MGG_SIZE_EXTENSION_M] * 3
         nodes += module.robot_nodes(
             robot,
             f"{robot}/odom",

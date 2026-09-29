@@ -703,7 +703,11 @@ The drone adapter (`adapters/adapter_sim/drone_bridge.py`) and the MGG launch
   than the drone.
 - Shared with every planner (`deploy/mgg/robot.launch.py`): the keyframe
   source (`roadmap_rebuild.graph_solution` and `roadmap_rebuild.robot_id`,
-  the drone's own), `PlanningParams.no_go_radius_m`, and MGG's frontier tour
+  the drone's own), `PlanningParams.no_go_radius_m`, the peer clearance
+  (`peer_body_radius_m` and `RobotParams.size_extension`, which
+  `fleet.launch.py` sets from `spawn_fleet.MGG_PEER_*`: MGG's peer bodies are unbounded-height discs in
+  the aerial planner too, and the drone's adapter hands its planner the
+  peers' positions as a ground robot's does), and MGG's frontier tour
   (on) and fleet auction (off) from `SWARMDECK_MGG_TOUR` and
   `SWARMDECK_MGG_FLEET`. With the auction off (the default), the bids above
   are unused and MGG reports `fleet_enabled` false (no fleet coordinator),
