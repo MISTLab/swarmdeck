@@ -1259,6 +1259,9 @@ class RobotBridge(
     # limit backs out by itself, slowly, along its own recent track, rather
     # than wait inside its tilt-trip no-go zone; since diag-run13 §2 so does
     # one whose controller stalled (104, 105, 106) with roll or pitch past 8°.
+    # Rising-tilt cancellations also retreat (run 14 off-1), with the same
+    # admission/stops and controller-style own-zone clearance or 2 m bound.
+    # A recent track driven in reverse is still refused.
     # The logic is ROS-free in adapters/tilt_retreat.py; this bridge feeds it
     # TF poses, drives its commands straight to cmd_vel like the wedge escape
     # (Nav2's costmap and critics refuse a tilted start), and reports how it

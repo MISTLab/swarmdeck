@@ -6,9 +6,11 @@ lay inside its own tilt-trip no-go zone, and MGG refused a straight reverse on
 the first 0.25 m (cross-slope 25.4° > 18°). The adapter skipped the wedge
 escape, waited 600 s for the zone to expire, and retripped at once.
 
-So a recoverable tilt failure (past ``tilt_limit_deg``, below the terminal
-limit) now backs the robot out, slowly, over ground it held level-ish on the
-way in. This deliberately allows motion above the tilt limit, and only this:
+A recoverable tilt-limit failure (past ``tilt_limit_deg``, below the terminal
+limit), rising tilt without progress, or a stalled 104/105/106 controller while
+tilted can now back the robot out, slowly, over its own recent forward-driven
+track. The limit form deliberately allows motion above the tilt limit, with
+these bounds:
 
 - The track is breadcrumbs of the driven pose, one per ``CRUMB_SPACING_M`` of
   travel over the last ``TRACK_LENGTH_M``, recorded only while the tilt is
@@ -74,6 +76,11 @@ stops, breadcrumbs and exemption of only its own zone. Its success waits
 too until the robot stands beyond its own zone's planning reach (``clear_of``,
 review decision on sd-run13 risk 1): at 11° the 0.3 m rule alone left it where
 MGG finds no admissible end. The 2 m bound first is ``bounded``, as always.
+Run 14 off-1's robot_1 stalled at the hangar hazard on rising tilt without
+progress. That cancellation now starts the same retreat and uses this same
+controller-style clearance rule: actual XY beyond the own-zone reach, or the
+2 m bound. All admission and safety stops remain, including refusal of a
+recent track driven in reverse; rising tilt does not relax that refusal.
 
 Nothing here imports ROS. A bridge feeds ``record`` with every pose sample,
 calls ``begin`` from its tilt failure, sends each ``tick``'s ``RetreatCommand``

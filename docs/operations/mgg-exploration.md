@@ -147,8 +147,9 @@ the recovery deadline, or the third failed movement changes the robot to
 telemetry and included in retry/exhaustion logs.
 
 Terminal tilt limits still record the terrain trip and stop exploration.
-In simulation, a recoverable tilt-limit trip first backs the ground robot out
-along its own track, and the replacement plan waits for that to end; see
+In simulation, a recoverable tilt-limit or rising-tilt trip, or a tilted
+104/105/106 controller failure, first backs the ground robot out along its own
+track if admitted, and the replacement plan waits for that to end; see
 [Tilt retreat](#tilt-retreat-backing-out-along-the-robots-own-track).
 Transport, ownership and goal-generation failures, cancellations, and unknown
 or unavailable reasons do not acquire movement retries. In simulation, a
@@ -165,7 +166,8 @@ The latch still suppresses simulation's automatic reverse recovery as before.
 The operator can press
 Explore again to begin a new session after correcting the cause.
 
-One exception to the recovery deadline: the robot stands inside a no-go zone
+A bounded exception to the recovery deadline applies when the robot stands
+inside a no-go zone
 (within `no_go_reach_m`, default 2.2 m, of a centre published to its MGG: the
 1.5 m radius plus the largest simulated planning footprint's half-diagonal,
 checked by `tests/deployment/test_mgg_launch.py`), and
@@ -184,6 +186,17 @@ replacement path inside a no-go zone after N planner retries (...)`. A
 replacement path restarts the count. In run 13 (diag-run13 §2), two robots
 boxed in by their own tilted-recovery zones waited 214 and 527 s, until the
 trial ended.
+
+The same extra windows also apply outside a no-go zone when the most recent
+failure was a peer yield or priority wait and PCI reports "no path … retrying".
+Peers moving away can change the map and open a route: in run 14 off-3 a Spot
+yielded near spawn, was boxed in, and the ordinary 15-second deadline blocked
+it before that could happen. This uses the same `no_go_retry_max_windows` cap
+and resets on a replacement path, but the cap reason is `controller recovery
+blocked: no replacement path after a peer stop after N planner retries (...)`.
+A later controller failure does not inherit peer-stop windows: outside a no-go
+zone its ordinary recovery deadline applies. These passive waits add no
+movement attempts and never override an operator command.
 
 An empty native plan, or a path ending within PCI's minimum progress distance
 (`reach_distance`, 0.3 m by default), is not arrival evidence and does not declare exploration
@@ -1193,10 +1206,15 @@ Details:
   zone at the robot's own pose left run 13's off-2 Scout without an admissible
   end for 527 s. Its trip is recorded first, and the retreat is the same:
   admission, stops, breadcrumbs, and only this trip's zone exempt; the zone
-  stays for every other purpose. Either replaces "skipping wedge escape: ...",
-  and clears any wedge escape still armed. The rising-tilt and terminal forms,
-  other tilted Nav2 failures (103, for one), and a lost-monitoring latch keep
-  their existing behaviour.
+  stays for every other purpose. Rising-tilt cancellations (`tilt rising …
+  without progress`) also trigger this retreat: run 14's off-1 robot_1 stalled
+  at the hangar hazard after a 13° rise. Like the tilted-controller retreat,
+  success requires actual XY clearance beyond its own zone's reach, or the
+  2 m bound gives a **bounded** outcome. Admission and stops are unchanged,
+  including refusal of a recent track driven in reverse. All these triggers
+  replace "skipping wedge escape: ..." and clear any wedge escape still armed.
+  The terminal form, other tilted Nav2 failures (103, for one), and a
+  lost-monitoring latch keep their existing behaviour.
 - **Refusals** (logged as `no tilt retreat: <why>`, existing behaviour
   otherwise):
   - no planner owns the goal's recovery, or its movement attempts are spent;
@@ -1237,8 +1255,8 @@ Details:
   A° -> B°`):
   - **succeeded:** tilt at most 15° after at least 0.3 m of track, or the start
     of its forward-driven track reached below `tilt_limit_deg`. A retreat
-    begun by a tilted 104, 105 or 106 also needs enough track retraced to
-    stand beyond `no_go_reach_m` (2.2 m: the 1.5 m radius plus MGG's planning
+    begun by rising tilt or a tilted 104, 105 or 106 also needs enough track
+    retraced to stand beyond `no_go_reach_m` (2.2 m: the 1.5 m radius plus MGG's planning
     footprint) of its own zone's centre, and the robot's own position must be
     that far from it (it may track up to 0.25 m off its crumbs; short of that
     it keeps reversing within the same bounds), logged `…, clear of its own
