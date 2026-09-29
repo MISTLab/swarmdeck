@@ -56,6 +56,13 @@ speed below ``STATIONARY_SPEED_MPS``) with a peer in that zone:
 A robot already moving is not held; the prediction applies as above. The
 physical floor (never closer below both half-lengths) is absolute.
 
+Aerial peers (``aerial_peer_ids``) are not watched at all: they neither
+stop the route nor take part in departure priority. Peer poses are 2-D and
+carry no flight state, so a drone flying over or beside the route would read
+as a peer in the way whether it is airborne or landed; a flying drone keeps
+clear of the ground robots itself (EGO-Planner), and MGG still routes around
+every peer's body disc.
+
 Planners treat that reason as a recoverable wait: they hold the robot for
 ``peer_yield_hold_s`` and then request a fresh plan, which MGG routes around
 the peer's pinned body or answers blocked. When two robots yield to each
@@ -223,6 +230,7 @@ class PeerSeparationMonitor:
     peer counts as the longest known. ``pin_clearance_m`` is MGG's clearance
     between this robot's route and a peer's centre; it bounds the margin.
     ``stop_distance_m``, when given, replaces the required gap for every peer.
+    Peers in ``aerial_peer_ids`` are ignored (see the module docstring).
     """
 
     def __init__(
@@ -238,6 +246,7 @@ class PeerSeparationMonitor:
         robot_id: str | None = None,
         publication_period_s: float = DEFAULT_PUBLICATION_PERIOD_S,
         settle_s: float = DEFAULT_CLOSE_SETTLE_S,
+        aerial_peer_ids=None,
     ):
         self.half_length_m = max(0.0, float(half_length_m))
         self.peer_half_lengths_m = {
@@ -257,6 +266,7 @@ class PeerSeparationMonitor:
             publication_period_s, DEFAULT_PUBLICATION_PERIOD_S
         )
         self.settle_s = max(0.0, _finite(settle_s, DEFAULT_CLOSE_SETTLE_S))
+        self.aerial_peer_ids = frozenset(str(robot) for robot in aerial_peer_ids or ())
         v = self.peer_max_speed_mps
         self.close_band_m = v * (self.publication_period_s + self.latency_s) + v * v / (
             2.0 * self.brake_decel_mps2
@@ -437,6 +447,8 @@ class PeerSeparationMonitor:
             if there is None or not math.isfinite(seen) or now - seen > PEER_FRESH_S:
                 continue
             robot = str(robot)
+            if robot in self.aerial_peer_ids:
+                continue
             fresh.add(robot)
             samples = self._peers.setdefault(robot, deque())
             if not samples or seen > samples[-1][2]:

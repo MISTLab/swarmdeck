@@ -1802,3 +1802,136 @@ def test_higher_id_starting_as_the_lower_ids_settle_expires_keeps_apart(
         start_after={"robot_1": offset},
     )
     assert closest >= 2 * SCOUT_HALF_M
+
+
+# ------------------------------------------------------------ aerial peers
+
+# A drone scout: peer poses are 2-D and carry no flight state, so the
+# monitor cannot tell a drone hovering over the route from one on the ground
+# in the way. Aerial peers are not watched at all; a flying drone keeps clear
+# of the ground robots itself (EGO-Planner).
+DRONE_ID = "robot_4"
+DRONE_HALVES = {**HALVES, "robot_0": SCOUT_HALF_M, DRONE_ID: 0.25}
+
+
+@pytest.mark.parametrize(
+    "hover",
+    [
+        (1.0, 0.0),  # over the route, 1 m ahead of the robot
+        (3.0, 0.0),  # over the route, further on
+        (0.0, 1.0),  # beside the robot's start, 1 m off the route
+        (3.0, 0.5),  # beside the route, 0.5 m off it
+    ],
+)
+def test_a_drone_hovering_over_or_beside_the_route_causes_no_yield_or_wait(hover):
+    """robot_0, the lowest id, leaves from rest past a hovering drone. A
+    ground peer standing there would stop it or make it wait its turn."""
+    path = _path((0.0, 0.0), (6.0, 0.0))
+
+    def drive(monitor):
+        return _run(
+            monitor,
+            (0.0, 0.0),
+            (0.6, 0.0),
+            {DRONE_ID: _parked(*hover)},
+            path=path,
+            seconds=10.0,
+            history_s=3.0,
+        )
+
+    as_ground, _t, _here = drive(_scout(DRONE_HALVES, robot_id="robot_0"))
+    assert as_ground is not None and is_peer_stop(as_ground.reason())
+    monitor = _scout(DRONE_HALVES, robot_id="robot_0", aerial_peer_ids={DRONE_ID})
+    verdict, _t, here = drive(monitor)
+    assert verdict is None and here["x"] == pytest.approx(6.0)
+
+
+def test_a_hovering_drone_takes_no_part_in_departure_priority():
+    """robot_0 waits its turn for robot_1, a stationary Scout, which has the
+    drone robot_2 hovering beside it the whole time. A ground robot_2 there
+    would keep robot_1 gated (it may be standing only to wait for robot_2),
+    and robot_0 would never go; the drone does not, so robot_0 leaves after
+    one settle period."""
+    path = _path((0.0, 0.0), (0.0, 4.0))
+    here = {"x": 0.0, "y": 0.0, "yaw": math.pi / 2}
+
+    def wait_until_free(monitor, seconds=12.0):
+        t = 0.0
+        while t <= 3.0 + 1e-9:
+            peers = {"robot_1": (0.8, 0.0, t), "robot_2": (1.6, 0.0, t)}
+            monitor.observe(t, here, peers, active=False)
+            t += 0.6
+        wanted = t
+        while t < wanted + seconds:
+            peers = {"robot_1": (0.8, 0.0, t), "robot_2": (1.6, 0.0, t)}
+            verdict = monitor.observe(t, here, peers, path=path)
+            if verdict is None:
+                return t - wanted
+            assert verdict.peer_id == "robot_1" and verdict.priority_wait_s
+            t += 0.6
+        return None
+
+    assert wait_until_free(_scout(robot_id="robot_0", halves=SCOUT_HALVES)) is None
+    monitor = _scout(
+        robot_id="robot_0", halves=SCOUT_HALVES, aerial_peer_ids={"robot_2"}
+    )
+    waited = wait_until_free(monitor)
+    assert waited is not None and 4.0 - 1e-9 <= waited <= 4.0 + 0.6
+
+
+def test_fleet_aerial_ids_and_monitors_of_a_fleet_with_a_drone(sim_module, monkeypatch):
+    """build_bridges hands every bridge the fleet's aerial ids: a ground
+    robot's monitor ignores the drone, and the drone has no monitor (and no
+    tilt retreat: its spec carries ``flight``)."""
+    import sys
+    import types
+
+    class DroneBridge(sim_module.RobotBridge):
+        """The real one needs MGG's messages; RobotBridge decides both."""
+
+        def __init__(self, *args, fleet_cfg=None, **kwargs):
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setitem(
+        sys.modules, "drone_bridge", types.SimpleNamespace(DroneBridge=DroneBridge)
+    )
+    platforms = ["scout_mini", "drone", "spot"]
+    assert sim_module.fleet_aerial_ids("robot_", platforms) == {"robot_1"}
+    scout, drone, spot = sim_module.build_bridges(
+        MagicMock(), "http://backend", "robot_", platforms, {}, {}
+    )
+    for ground in (scout, spot):
+        assert ground._peer_separation.aerial_peer_ids == {"robot_1"}
+        assert ground._peer_separation.robot_id == ground.id
+    assert drone._peer_separation is None
+    assert drone._tilt_retreat is None
+
+
+def test_sim_scout_drives_under_a_hovering_drone_and_completes(sim_module, clock):
+    """The watchdog end to end: the drone robot_4 hovers over the middle of
+    Scout robot_0's route, its pose published like any peer's."""
+    feed = _PeerFeed(clock)
+    goal = (4.0, 0.0)
+    scout, generation, handle = _bridge_for(
+        sim_module,
+        "robot_0",
+        SCOUT_HALF_M,
+        {"x": -4.0, "y": 0.0, "yaw": 0.0},
+        _path((-4.0, 0.0), goal, frame="robot_0/odom"),
+        feed,
+    )
+    scout._peer_separation = sim_module.peer_separation_monitor(
+        sim_module.robot_spec("scout_mini"),
+        DRONE_HALVES,
+        {},
+        "robot_0",
+        aerial_peer_ids=frozenset({DRONE_ID}),
+    )
+    feed.add(_Parked(DRONE_ID, 0.0, 0.0), clock[0])
+    feed.add(scout, clock[0] + 0.2)
+    driver = _Driver(scout, 0.0)
+    for _ in range(400):
+        _tick(clock, feed, (scout,), (driver,))
+        _complete_when_arrived(scout, generation, goal)
+    assert scout.nav_status == "succeeded", scout._nav_failure_reason
+    handle.cancel_goal_async.assert_not_called()

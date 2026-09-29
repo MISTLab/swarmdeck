@@ -346,6 +346,14 @@ exist only with a surveyed deployment frame
   failures. Every cancelled route handle of the goal's generation is kept
   until its result arrives, so a late `CANCELED` of an earlier route cannot
   relabel a later yield.
+- **Aerial peers.** A drone (a platform spec with `flight`) has no monitor,
+  and no ground robot's monitor watches it: it never stops a route, never
+  makes a robot wait its turn, and takes no part in the id order
+  (`fleet_aerial_ids` in `adapter_sim.py`). Peer poses are 2-D and carry no
+  flight state, so a drone hovering over or beside a route cannot be told
+  from one standing in the way, landed or airborne alike. A flying drone
+  keeps clear of the ground robots itself (EGO-Planner); MGG still keeps
+  every route, the drone's included, clear of each peer's body disc.
 - **Deadlock.** When two robots yield to each other, the one with the lower
   robot id (numeric order: robot_9 before robot_10; the id string breaks a
   tie such as robot_1 and robot_01) holds twice as long, so the other

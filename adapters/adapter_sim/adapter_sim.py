@@ -292,6 +292,7 @@ class RobotBridge(
         tilt_limit_deg: float | None = None,
         tilt_terminal_deg: float | None = None,
         fleet_half_lengths_m: dict | None = None,
+        fleet_aerial_ids: frozenset | None = None,
     ) -> None:
         self.node = node
         self.id = robot_id
@@ -398,7 +399,11 @@ class RobotBridge(
         bridge_tilt_guard(self)
         # Stops a route predicted to meet a peer; see peer_separation_watchdog.
         self._peer_separation = peer_separation_monitor(
-            spec, fleet_half_lengths_m, exploration_config, robot_id
+            spec,
+            fleet_half_lengths_m,
+            exploration_config,
+            robot_id,
+            aerial_peer_ids=fleet_aerial_ids,
         )
         # Nav2 bringup recovery — see NAV_READY_GRACE_S.
         self._nav_down_since = 0.0
@@ -1856,8 +1861,20 @@ def fleet_half_lengths(prefix: str, platforms: list[str]) -> dict[str, float]:
     }
 
 
+def fleet_aerial_ids(prefix: str, platforms: list[str]) -> frozenset[str]:
+    """The simulated robots that fly, which peer separation does not watch."""
+    return frozenset(
+        f"{prefix}{i}" for i, platform in enumerate(platforms) if is_aerial(platform)
+    )
+
+
 def peer_separation_monitor(
-    spec, fleet_half_lengths_m, exploration_config, robot_id=None
+    spec,
+    fleet_half_lengths_m,
+    exploration_config,
+    robot_id=None,
+    *,
+    aerial_peer_ids=None,
 ):
     """The platform's peer separation monitor, or None for an aerial one.
 
@@ -1865,7 +1882,8 @@ def peer_separation_monitor(
     centre gap), ``peer_gap_margin_m``, ``peer_brake_decel_mps2`` and
     ``peer_close_settle_s``; ``robot_id`` decides departure priority. The
     margin is also bounded by the clearance MGG keeps this platform's routes
-    from a peer (``spawn_fleet.mgg_peer_clearance_m``).
+    from a peer (``spawn_fleet.mgg_peer_clearance_m``). The peers in
+    ``aerial_peer_ids`` (``fleet_aerial_ids``) are not watched.
     """
     if not is_ground_platform(spec):
         return None
@@ -1879,6 +1897,7 @@ def peer_separation_monitor(
         pin_clearance_m=mgg_peer_clearance_m(spec),
         robot_id=robot_id,
         settle_s=config.get("peer_close_settle_s", DEFAULT_CLOSE_SETTLE_S),
+        aerial_peer_ids=aerial_peer_ids,
     )
 
 
@@ -1895,6 +1914,7 @@ def build_bridges(
     from drone_bridge import DroneBridge
 
     half_lengths = fleet_half_lengths(prefix, platforms)
+    aerial_ids = fleet_aerial_ids(prefix, platforms)
     bridges = []
     for i, platform in enumerate(platforms):
         drone = is_aerial(platform)
@@ -1931,6 +1951,7 @@ def build_bridges(
                     **planning_limits(platform),
                 },
                 fleet_half_lengths_m=half_lengths,
+                fleet_aerial_ids=aerial_ids,
                 **thresholds[platform],
             )
         )
