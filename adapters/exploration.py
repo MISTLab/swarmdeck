@@ -335,6 +335,7 @@ class MggExploration:
         self.controller_replan_peer_stop = False
         self.peer_priority_waited_s = 0.0
         self.consecutive_peer_stops = 0
+        self.peer_stops_since_success = 0
         self.recovery_progress_xy = (0.0, 0.0)
         self.recovery_stint_start = None
         self.recovery_stint_last = None
@@ -405,6 +406,12 @@ class MggExploration:
         # 23.4 robot-min, were retired after 2-3 ordinary yields).
         self.peer_yield_max_consecutive = self._bounded_int(
             config.get("peer_yield_max_consecutive", 6), 0, 100, 6
+        )
+        # Progress resets the count above, not this ceiling on all the peer
+        # stops of one recovery (since the last goal success): a robot that
+        # yields, drives 1 m, yields and drives back cannot recover forever.
+        self.peer_yield_max_total = self._bounded_int(
+            config.get("peer_yield_max_total", 18), 0, 1000, 18
         )
         from adapters.terrain_exclusions import shared_terrain_exclusions
 
@@ -887,6 +894,7 @@ class MggExploration:
             self.controller_goal_generation = goal_generation
             self.controller_replan_attempts = 0
             self.consecutive_peer_stops = 0
+            self.peer_stops_since_success = 0
             self.peer_priority_waited_s = 0.0
         self.controller_replan_peer_stop = yielding
         # This deadline bounds production of the next replacement path. Time
@@ -922,6 +930,14 @@ class MggExploration:
             )
             self._stop_without_motion(status="blocked")
             return
+        if peer_stop and self.peer_stops_since_success >= self.peer_yield_max_total:
+            self.warn(
+                f"controller recovery blocked after "
+                f"{self.peer_stops_since_success + 1} peer stops since the last "
+                f"goal success; exploration is blocked: {failure_reason}"
+            )
+            self._stop_without_motion(status="blocked")
+            return
         if (
             not yielding
             and self.controller_replan_attempts >= self.controller_replan_max_attempts
@@ -948,6 +964,7 @@ class MggExploration:
                 # The streak starts here; so does its progress.
                 self._restart_recovery_progress()
             self.consecutive_peer_stops += 1
+            self.peer_stops_since_success += 1
             self.warn(
                 f"{failure_reason}; holding {hold:.1f} s before a fresh MGG plan, "
                 f"peer stop {self.consecutive_peer_stops} of "
@@ -1164,6 +1181,7 @@ class MggExploration:
         self.controller_replan_uncounted = False
         self.controller_replan_peer_stop = False
         self.consecutive_peer_stops = 0
+        self.peer_stops_since_success = 0
         self._restart_recovery_progress()
         self.peer_priority_waited_s = 0.0
         self.awaiting_replan_path = False

@@ -50,6 +50,8 @@ def test_exploration_uses_configured_stable_planning_frame(monkeypatch):
     assert explorer.frame == "r0/odom"
     assert explorer.no_go_retry_max_windows == 8
     assert explorer.peer_yield_max_consecutive == 6
+    assert explorer.peer_yield_max_total == 18
+    assert MggExploration(bridge, {"peer_yield_max_total": 4}).peer_yield_max_total == 4
     assert (
         MggExploration(
             bridge, {"peer_yield_max_consecutive": 2}
@@ -134,6 +136,8 @@ def rig():
     explorer.peer_priority_waited_s = 0.0
     explorer.consecutive_peer_stops = 0
     explorer.peer_yield_max_consecutive = 6
+    explorer.peer_stops_since_success = 0
+    explorer.peer_yield_max_total = 18
     explorer.recovery_progress_xy = (0.0, 0.0)
     explorer.recovery_stint_start = None
     explorer.recovery_stint_last = None
@@ -2138,9 +2142,11 @@ def test_success_resets_the_peer_stop_count(monkeypatch):
     explorer.replan_client.call_async.side_effect = lambda _request: Future()
     for stop in range(1, 3):
         _replace_after(_yield_to_robot_2, bridge, explorer, now, 2 + stop)
+    assert explorer.peer_stops_since_success == 2
     bridge.nav_status = "succeeded"
     explorer.tick()
     assert explorer.consecutive_peer_stops == 0
+    assert explorer.peer_stops_since_success == 0
     assert explorer.controller_replan_attempts == 0
 
 
@@ -2278,6 +2284,42 @@ def test_the_streak_starts_at_its_first_counted_peer_stop(monkeypatch):
     pose[0] = 4.0
     explorer.tick()
     assert explorer.consecutive_peer_stops == 0
+
+
+def test_oscillating_yields_are_blocked_at_the_total_peer_stop_cap(monkeypatch):
+    # Review r0 #1: yield at x=0, drive to x=1 (progress), yield there, drive
+    # back to x=0 (progress), ... never completes a goal.
+    now = [50.0]
+    bridge, explorer, pose = _progress_rig(monkeypatch, now)
+    for stop in range(1, 19):
+        _replace_after(_yield_to_robot_2, bridge, explorer, now, 2 + stop)
+        pose[0] = 1.0 - pose[0]
+        explorer.tick()
+        assert explorer.consecutive_peer_stops == 0
+        assert explorer.peer_stops_since_success == stop
+    assert len(_progress_logs(bridge)) == 18
+    _yield_to(bridge, "robot_2")
+    explorer.tick()
+    assert not explorer.active and explorer.status == "blocked"
+    assert "after 19 peer stops since the last goal success" in explorer.reason
+    assert "yielding to peer robot_2" in explorer.reason
+    assert explorer.replan_client.call_async.call_count == 18
+    bridge.drive.assert_not_called()
+    bridge.cancel_goal.assert_not_called()
+
+
+def test_total_peer_stop_cap_is_configurable(monkeypatch):
+    now = [50.0]
+    bridge, explorer, pose = _progress_rig(monkeypatch, now)
+    explorer.peer_yield_max_total = 2
+    for stop in (1, 2):
+        _replace_after(_yield_to_robot_2, bridge, explorer, now, 2 + stop)
+        pose[0] += 1.0
+        explorer.tick()
+    _yield_to(bridge, "robot_2")
+    explorer.tick()
+    assert not explorer.active and explorer.status == "blocked"
+    assert "after 3 peer stops since the last goal success" in explorer.reason
 
 
 def _trip(bridge):
