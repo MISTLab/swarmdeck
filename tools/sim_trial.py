@@ -8,7 +8,7 @@ that end to end, on the Docker host of the simulation:
 1. launches the stack with ``scripts/sim-up`` (or ``--attach`` to a running
    one), passing ``SWARMDECK_MGG_TOUR`` / ``SWARMDECK_MGG_FLEET`` through;
 2. starts ``tools/sim_trial_recorder.py`` in the simulation container
-   (ground truth once per simulated second, and the simulation clock);
+   (ground truth at up to 10 Hz simulated, and the simulation clock);
 3. waits until every adapter is online, navigation-ready and can explore;
 4. sends Explore for the fleet, exactly as the dashboard does;
 5. every 60 simulated seconds, copies each robot's planner grid read-only
@@ -262,8 +262,15 @@ def all_published(published: dict) -> bool:
 
 
 def read_trajectory(path: Path):
-    """``(rows, clock_pairs)``: ``(sim_s, robot, x, y, z, yaw)`` samples and
-    the recorder's ``(wall_s, sim_s)`` pairs."""
+    """``(rows, clock_pairs)``: ``(sim_s, robot, x, y, z, yaw, roll, pitch)``
+    samples and the recorder's ``(wall_s, sim_s)`` pairs. ``roll`` and
+    ``pitch`` are None in a recording from before the recorder wrote them
+    (1 Hz, until sd-run13); it now samples at up to 10 Hz."""
+
+    def angle(record, key):
+        value = record.get(key)
+        return None if value in (None, "") else float(value)
+
     rows, pairs = [], []
     with path.open(newline="") as stream:
         for record in csv.DictReader(stream):
@@ -276,6 +283,8 @@ def read_trajectory(path: Path):
                     float(record["y"]),
                     float(record["z"]),
                     float(record.get("yaw") or 0.0),
+                    angle(record, "roll"),
+                    angle(record, "pitch"),
                 )
             except (KeyError, TypeError, ValueError):
                 continue
@@ -399,7 +408,10 @@ def analyze(run: Path) -> dict:
     rows, pairs = read_trajectory(run / "trajectory.csv")
     to_sim = metrics.wall_to_sim(pairs)
     window = [row[:5] for row in rows if start["sim_s"] <= row[0] <= end["sim_s"]]
-    per_robot = metrics.redriven(window)
+    # Re-driving and stuck minutes are defined on 1 Hz ground truth; tilt
+    # trips are placed on the full-rate track.
+    per_second = metrics.per_second(window)
+    per_robot = metrics.redriven(per_second)
     logs = run / "logs"
     sim_log = next(iter(sorted(logs.glob("*-sim-1.log"))), None)
     sim_lines = (
@@ -432,7 +444,7 @@ def analyze(run: Path) -> dict:
     )
     departures = metrics.departures(mgg_lines, to_sim)
     stuck = metrics.stuck_robot_minutes(
-        window, start["sim_s"], end["sim_s"], departures=departures
+        per_second, start["sim_s"], end["sim_s"], departures=departures
     )
     trips = metrics.tilt_trips(sim_lines, to_sim, window)
     for trip in trips:

@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from tools import sim_trial, sim_trial_metrics as metrics
+from tools import sim_trial, sim_trial_metrics as metrics, sim_trial_recorder
 
 
 @pytest.fixture(autouse=True)
@@ -542,6 +542,141 @@ def test_analyze_scores_a_saved_run_and_pairs_runs(tmp_path):
     assert paired["union_area_m2"] == pytest.approx(0.2)
     assert paired["runs"]["a"][-1]["fraction"] == pytest.approx(3 / 5)
     assert paired["runs"]["b"][0]["fraction"] == pytest.approx(1 / 5)
+
+
+def _quaternion(roll, pitch, yaw):
+    cr, sr = math.cos(roll / 2), math.sin(roll / 2)
+    cp, sp = math.cos(pitch / 2), math.sin(pitch / 2)
+    cy, sy = math.cos(yaw / 2), math.sin(yaw / 2)
+    return SimpleNamespace(
+        w=cr * cp * cy + sr * sp * sy,
+        x=sr * cp * cy - cr * sp * sy,
+        y=cr * sp * cy + sr * cp * sy,
+        z=cr * cp * sy - sr * sp * cy,
+    )
+
+
+def _ground_truth(stamp_ns, x=1.0, roll=0.0, pitch=0.0, yaw=0.0):
+    return SimpleNamespace(
+        header=SimpleNamespace(
+            stamp=SimpleNamespace(
+                sec=stamp_ns // 1_000_000_000, nanosec=stamp_ns % 1_000_000_000
+            )
+        ),
+        pose=SimpleNamespace(
+            pose=SimpleNamespace(
+                position=SimpleNamespace(x=x, y=-2.0, z=0.3),
+                orientation=_quaternion(roll, pitch, yaw),
+            )
+        ),
+    )
+
+
+def test_the_recorder_keeps_the_first_pose_of_every_tenth_of_a_second():
+    """10 Hz, or every pose when the simulator publishes slower."""
+    sampler = sim_trial_recorder.GroundTruthSampler(rate_hz=10.0)
+    # The ARGoS bridge publishes at its exchange rate; 20 Hz here.
+    kept = [
+        t for t in range(0, 2_000_000_000, 50_000_000) if sampler.keep("robot_0", t)
+    ]
+    assert kept == list(range(0, 2_000_000_000, 100_000_000))
+    # Each robot has its own clock; an old or repeated stamp is never kept.
+    assert sampler.keep("robot_1", 50_000_000)
+    assert not sampler.keep("robot_0", 1_900_000_000)
+    # A 4 Hz publisher keeps every pose.
+    slow = sim_trial_recorder.GroundTruthSampler(rate_hz=10.0)
+    stamps = range(0, 2_000_000_000, 250_000_000)
+    assert all(slow.keep("robot_0", t) for t in stamps)
+    with pytest.raises(ValueError):
+        sim_trial_recorder.GroundTruthSampler(rate_hz=0.0)
+
+
+def test_a_trajectory_row_carries_roll_and_pitch_rounded_to_a_tenth_of_a_mm():
+    message = _ground_truth(
+        12_345_678_901,
+        x=1.234567891,
+        roll=math.radians(3.0),
+        pitch=math.radians(-11.0),
+        yaw=math.radians(35.0),
+    )
+    row = sim_trial_recorder.trajectory_row(message, "robot_2", 1790640004.94712)
+    assert sim_trial_recorder.COLUMNS == [
+        "sim_s",
+        "robot",
+        "x",
+        "y",
+        "z",
+        "yaw",
+        "wall_s",
+        "roll",
+        "pitch",
+    ]
+    assert row[:3] == [12.346, "robot_2", 1.2346]
+    assert row[6] == 1790640004.947
+    assert row[5] == pytest.approx(math.radians(35.0), abs=1e-4)
+    assert row[7] == pytest.approx(math.radians(3.0), abs=1e-4)
+    assert row[8] == pytest.approx(math.radians(-11.0), abs=1e-4)
+
+
+def test_ten_hz_ground_truth_stays_under_60_kb_per_robot_minute(tmp_path):
+    import csv
+
+    sampler = sim_trial_recorder.GroundTruthSampler(rate_hz=10.0)
+    path = tmp_path / "trajectory.csv"
+    with path.open("w", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(sim_trial_recorder.COLUMNS)
+        # One robot for a minute at 20 Hz, driving and tilting like a Scout.
+        for tick in range(1200):
+            stamp = 600_000_000_000 + tick * 50_000_000
+            if sampler.keep("robot_0", stamp):
+                message = _ground_truth(
+                    stamp,
+                    x=-16.5 + 0.03 * tick,
+                    roll=0.01 * math.sin(tick),
+                    pitch=-0.2 + 0.001 * tick,
+                    yaw=0.6 + 0.0001 * tick,
+                )
+                writer.writerow(
+                    sim_trial_recorder.trajectory_row(
+                        message, "robot_0", 1790640004.0 + tick * 0.05
+                    )
+                )
+    rows, pairs = sim_trial.read_trajectory(path)
+    assert len(rows) == 600 and len(pairs) == 600
+    assert path.stat().st_size < 60_000
+    assert rows[1][6:] == (
+        pytest.approx(0.01 * math.sin(2), abs=1e-4),
+        pytest.approx(-0.2 + 0.002, abs=1e-4),
+    )
+
+
+def test_a_one_hz_trajectory_still_reads_without_roll_and_pitch(tmp_path):
+    path = tmp_path / "trajectory.csv"
+    path.write_text(
+        "sim_s,robot,x,y,z,yaw,wall_s\n1.0,robot_0,-14.5,1.0,0.19,0.0,1790640004.9\n"
+    )
+    rows, _ = sim_trial.read_trajectory(path)
+    assert rows == [(1.0, "robot_0", -14.5, 1.0, 0.19, 0.0, None, None)]
+
+
+def test_redriven_and_stuck_minutes_score_the_first_sample_of_each_second():
+    """The metrics defined on 1 Hz ground truth are unchanged at 10 Hz."""
+    one_hz = [(float(t), "a", t * 0.5, 0.0, 0.0) for t in range(0, 180)]
+    one_hz += [(float(t), "b", 0.0, 0.0, 0.0) for t in range(0, 180)]
+    ten_hz = [
+        (t / 10.0, robot, x0 + (0.05 * (t % 10) if robot == "a" else 0.0), y, z)
+        for t in range(0, 1800)
+        for (_s, robot, x0, y, z) in one_hz
+        if _s == t // 10
+    ]
+    assert len(ten_hz) == 10 * len(one_hz)
+    thinned = metrics.per_second(ten_hz)
+    assert sorted(thinned) == sorted(one_hz)
+    assert metrics.redriven(thinned) == metrics.redriven(one_hz)
+    assert metrics.stuck_robot_minutes(
+        thinned, 0.0, 180.0
+    ) == metrics.stuck_robot_minutes(one_hz, 0.0, 180.0)
 
 
 def test_cli_rejects_a_nonpositive_duration():

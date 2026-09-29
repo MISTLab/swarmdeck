@@ -173,6 +173,22 @@ def floor_columns(points, world_from_grid, resolution: float = RESOLUTION_M):
 # ----------------------------------------------------------- trajectories
 
 
+def per_second(rows):
+    """Each robot's first sample of every simulated second, in time order.
+
+    The recorder used to keep exactly these (1 Hz); it now keeps up to 10 Hz.
+    ``redriven`` and ``stuck_robot_minutes`` score this view, so their values
+    stay comparable with earlier trials and their cost stays linear.
+    """
+    seen, kept = set(), []
+    for row in sorted(rows, key=lambda row: (row[0], str(row[1]))):
+        key = (row[1], math.floor(row[0]))
+        if key not in seen:
+            seen.add(key)
+            kept.append(row)
+    return kept
+
+
 def redriven(rows, *, window_s: float = 60.0, radius_m: float = 2.0):
     """Per robot: ``distance_m``, ``redriven_m``, ``samples``, ``max_gap_s``.
 
@@ -230,7 +246,7 @@ def stuck_robot_minutes(
     seconds), or at ``start_s`` without one or before it. Its minute ``k`` is
     ``[t0 + k*60, t0 + (k+1)*60)`` from that start ``t0``. It counts only when
     it lies wholly inside the trial, holds at least ``min_samples`` samples
-    (80 % of the recorder's 1 Hz) with no gap over ``max_gap_s``, window
+    (80 % of 1 Hz; see ``per_second``) with no gap over ``max_gap_s``, window
     edges included, and every sample stays within ``radius_m`` (horizontal)
     of the minute's first. A partial tail or a recording gap therefore never
     counts as a stuck minute.
