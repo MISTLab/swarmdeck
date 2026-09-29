@@ -134,8 +134,9 @@ def rig():
     explorer.peer_priority_waited_s = 0.0
     explorer.consecutive_peer_stops = 0
     explorer.peer_yield_max_consecutive = 6
-    explorer.recovery_progress_anchors = []
-    explorer.recovery_anchor_pending = False
+    explorer.recovery_progress_xy = (0.0, 0.0)
+    explorer.recovery_stint_start = None
+    explorer.recovery_stint_last = None
     explorer.controller_replan_uncounted = False
     explorer.pending = None
     explorer.pending_kind = None
@@ -2204,17 +2205,49 @@ def test_progress_is_measured_only_while_a_replacement_path_executes(monkeypatch
     _yield_to(bridge, "robot_2")
     explorer.tick()
     assert explorer.consecutive_peer_stops == 1
-    # Displacement while holding (a pose jump, a push) is no progress.
+    # Review r0 #2: displacement while holding (a pose jump, a push) is no
+    # progress, also when the pose stays where it jumped to.
     pose[0] = 3.0
     explorer.tick()
-    pose[0] = 0.0
     now[0] = explorer.controller_replan_due
     explorer.tick()
     explorer.pending.set_result(NS(success=True, message=""))
     explorer.on_path(path(stamp=3))
-    explorer.tick()
+    for _ in range(3):
+        explorer.tick()
     assert explorer.consecutive_peer_stops == 1
     assert not _progress_logs(bridge)
+    # Only motion driven on the replacement counts.
+    pose[0] = 3.99
+    explorer.tick()
+    assert explorer.consecutive_peer_stops == 1
+    pose[0] = 4.0
+    explorer.tick()
+    assert explorer.consecutive_peer_stops == 0
+
+
+def test_progress_sums_the_motion_of_executed_stints(monkeypatch):
+    now = [50.0]
+    bridge, explorer, pose = _progress_rig(monkeypatch, now)
+    _replace_after(_yield_to_robot_2, bridge, explorer, now, 3)
+    pose[0] = 0.6
+    explorer.tick()
+    _yield_to(bridge, "robot_2")
+    explorer.tick()
+    # Localisation moves the standing robot back 1.2 m during the hold.
+    pose[0] = -0.6
+    now[0] = explorer.controller_replan_due
+    explorer.tick()
+    explorer.pending.set_result(NS(success=True, message=""))
+    explorer.on_path(path(stamp=4))
+    explorer.tick()
+    assert explorer.consecutive_peer_stops == 2
+    # Back at x=0, but it has driven 0.6 + 0.6 m on replacement paths.
+    pose[0] = 0.0
+    explorer.tick()
+    assert explorer.consecutive_peer_stops == 0
+    (line,) = _progress_logs(bridge)
+    assert "1.2 m" in line
 
 
 def test_many_short_replacement_legs_add_up_to_progress(monkeypatch):
@@ -2275,7 +2308,7 @@ def _retreat_rig(monkeypatch, now):
     return bridge, explorer, pose, retreat
 
 
-def test_a_tilt_retreat_end_is_a_progress_anchor(monkeypatch):
+def test_a_tilt_retreat_is_no_progress_but_driving_back_is(monkeypatch):
     now = [50.0]
     bridge, explorer, pose, retreat = _retreat_rig(monkeypatch, now)
     _replace_after(_yield_to_robot_2, bridge, explorer, now, 3)
@@ -2284,15 +2317,14 @@ def test_a_tilt_retreat_end_is_a_progress_anchor(monkeypatch):
     explorer.on_path(path(stamp=4))
     assert explorer.controller_replan_attempts == 1
     assert explorer.consecutive_peer_stops == 1
-    # 1.5 m from the trip, but where the retreat left it: no progress.
+    # 1.5 m from the trip, but the retreat drove no replacement path.
     explorer.tick()
-    # Back toward the trip: 1.0 m from the retreat end, 0.5 m from the trip.
-    pose[:] = [-0.5, 0.0]
+    pose[:] = [-0.6, 0.0]
     explorer.tick()
     assert explorer.consecutive_peer_stops == 1
     assert not _progress_logs(bridge)
-    # Aside: 1.2 m from the retreat end and 1.9 m from the trip.
-    pose[:] = [-1.5, 1.2]
+    # 1.0 m driven on the replacement, back toward the trip.
+    pose[:] = [-0.5, 0.0]
     explorer.tick()
     assert explorer.consecutive_peer_stops == 0
     assert explorer.controller_replan_attempts == 1

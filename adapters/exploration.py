@@ -54,8 +54,8 @@ def is_physical_no_progress_failure(reason) -> bool:
 # returned no path; retrying automatically in 1.0 s".
 NO_PATH_REASON = re.compile(r"\bno path\b.*\bretrying\b", re.IGNORECASE)
 
-# XY displacement, during a recovery, that counts as progress: it resets the
-# peer stops. Movement attempts reset only on a controller success, so this
+# XY displacement driven on recovery replacement paths that counts as
+# progress: it resets the peer stops. Movement attempts reset only on a controller success, so this
 # can never re-admit a tilt retreat (recovery_remaining).
 RECOVERY_PROGRESS_M = 1.0
 
@@ -335,8 +335,9 @@ class MggExploration:
         self.controller_replan_peer_stop = False
         self.peer_priority_waited_s = 0.0
         self.consecutive_peer_stops = 0
-        self.recovery_progress_anchors = []
-        self.recovery_anchor_pending = False
+        self.recovery_progress_xy = (0.0, 0.0)
+        self.recovery_stint_start = None
+        self.recovery_stint_last = None
         self.awaiting_replan_path = False
         self.no_go_retry_windows = 0
         self.pending = None
@@ -697,7 +698,7 @@ class MggExploration:
         if self.executing_plan is not None:
             pose = self._robot_pose(self.executing_plan[0])
             self._log_timing(self.timing.observe(pose))
-            self._observe_recovery_progress()
+        self._observe_recovery_progress()
         if self.coordinator is not None:
             self.coordinator.tick()
             candidate = self.executing_plan or self.pending_plan
@@ -887,11 +888,6 @@ class MggExploration:
             self.controller_replan_attempts = 0
             self.consecutive_peer_stops = 0
             self.peer_priority_waited_s = 0.0
-        if not (self.controller_replan_attempts or self.consecutive_peer_stops):
-            # A counted streak starts here: progress is measured from here.
-            self.recovery_progress_anchors = []
-            self.recovery_anchor_pending = True
-            self._anchor_recovery_progress()
         self.controller_replan_peer_stop = yielding
         # This deadline bounds production of the next replacement path. Time
         # spent physically attempting the current path does not consume the
@@ -948,6 +944,9 @@ class MggExploration:
                 f"{self.peer_priority_wait_max_s:.0f} s of waiting)"
             )
         elif peer_stop:
+            if not self.consecutive_peer_stops:
+                # The streak starts here; so does its progress.
+                self._restart_recovery_progress()
             self.consecutive_peer_stops += 1
             self.warn(
                 f"{failure_reason}; holding {hold:.1f} s before a fresh MGG plan, "
@@ -975,8 +974,6 @@ class MggExploration:
             # The bridge is backing the robot out along its own track
             # (adapters/tilt_retreat.py). The replacement is planned from
             # where that ends, in a fresh window, as one counted attempt.
-            # Where it ends is no progress: that is measured from there too.
-            self.recovery_anchor_pending = True
             self.controller_replan_deadline = now + self.controller_replan_deadline_s
             self.controller_replan_due = max(
                 self.controller_replan_due, now + self.controller_replan_backoff_s
@@ -987,8 +984,6 @@ class MggExploration:
             self.warn(f"tilt retreat reached the terminal tilt: {detail}")
             self._stop_without_motion(status="blocked")
             return
-        if self.recovery_anchor_pending:
-            self._anchor_recovery_progress()
         if now >= self.controller_replan_deadline and self._retrying_without_path():
             # Run 9 (robot_0, 11:21): standing inside a tilt-trip zone on a
             # slope, MGG found no path and PCI retried after 1, 4 and 8 s;
@@ -1046,48 +1041,69 @@ class MggExploration:
         except Exception:
             return None
 
-    def _anchor_recovery_progress(self):
-        """Measure recovery progress also from where the robot stands now."""
-        here = self._robot_xy()
-        if here is not None:
-            self.recovery_progress_anchors.append(here)
-            self.recovery_anchor_pending = False
+    def _restart_recovery_progress(self):
+        """Measure recovery progress from zero, from where the robot is."""
+        self.recovery_progress_xy = (0.0, 0.0)
+        self.recovery_stint_start = self.recovery_stint_last = None
+
+    def _begin_recovery_stint(self):
+        """A recovery replacement path starts executing where the robot is."""
+        self._end_recovery_stint()
+        self.recovery_stint_start = self.recovery_stint_last = self._robot_xy()
+
+    def _end_recovery_stint(self):
+        """Add the stint's displacement, first to last executing sample."""
+        start, last = self.recovery_stint_start, self.recovery_stint_last
+        if start is not None and last is not None:
+            x, y = self.recovery_progress_xy
+            self.recovery_progress_xy = (
+                x + last[0] - start[0],
+                y + last[1] - start[1],
+            )
+        self.recovery_stint_start = self.recovery_stint_last = None
 
     def _observe_recovery_progress(self):
-        """Reset the peer stops once a replacement path has carried the
-        robot RECOVERY_PROGRESS_M from every anchor of its recovery.
+        """Reset the peer stops once replacement paths have carried the robot
+        RECOVERY_PROGRESS_M from where its peer-stop streak began.
 
-        Sampled only while a replacement path executes, never while holding,
-        backing out or waiting for a path. The anchors are where the recovery
-        began and where each tilt retreat ended: a retreat moves the robot up
-        to 2 m back along its own track, which is no progress.
+        Progress is executed motion only: the sum, over each stint of ticks
+        with a recovery replacement path executing, of the pose at its last
+        sample less the pose at its start. Displacement between stints
+        (holds, tilt retreats, waiting for a path, a pose that jumps while
+        the robot stands) never counts.
         """
-        if (
-            not self.active
-            or self.controller_replan_generation != self.generation
-            or self.executing_plan is None
-            or self.executing_plan[1] != self.generation
+        if not (
+            self.active
+            and self.controller_replan_generation == self.generation
+            and self.executing_plan is not None
+            and self.executing_plan[1] == self.generation
         ):
-            return
-        if self.recovery_anchor_pending:
-            self._anchor_recovery_progress()
-            return
-        if not self.consecutive_peer_stops:
+            self._end_recovery_stint()
             return
         here = self._robot_xy()
-        if here is None or not self.recovery_progress_anchors:
+        if here is None:
             return
-        nearest = min(math.dist(here, at) for at in self.recovery_progress_anchors)
-        if nearest < RECOVERY_PROGRESS_M:
+        if self.recovery_stint_start is None:
+            self.recovery_stint_start = here
+        self.recovery_stint_last = here
+        if not self.consecutive_peer_stops:
+            return
+        x, y = self.recovery_progress_xy
+        driven = math.hypot(
+            x + here[0] - self.recovery_stint_start[0],
+            y + here[1] - self.recovery_stint_start[1],
+        )
+        if driven < RECOVERY_PROGRESS_M:
             return
         self.bridge.node.get_logger().info(
-            f"[{self.bridge.id}] exploration: recovery progress, at least "
-            f"{nearest:.1f} m from where the recovery began and from where each "
-            f"retreat ended; resetting {self.consecutive_peer_stops} peer "
-            "stop(s), movement attempts unchanged"
+            f"[{self.bridge.id}] exploration: recovery progress, {driven:.1f} m "
+            "driven on replacement paths since the peer stops began; resetting "
+            f"{self.consecutive_peer_stops} peer stop(s), movement attempts "
+            "unchanged"
         )
         self.consecutive_peer_stops = 0
-        self.recovery_progress_anchors = [here]
+        self._restart_recovery_progress()
+        self.recovery_stint_start = self.recovery_stint_last = here
 
     def _record_trip(self):
         """Record the terrain trip, unless the bridge already has.
@@ -1148,8 +1164,7 @@ class MggExploration:
         self.controller_replan_uncounted = False
         self.controller_replan_peer_stop = False
         self.consecutive_peer_stops = 0
-        self.recovery_progress_anchors = []
-        self.recovery_anchor_pending = False
+        self._restart_recovery_progress()
         self.peer_priority_waited_s = 0.0
         self.awaiting_replan_path = False
         self.no_go_retry_windows = 0
@@ -1374,6 +1389,8 @@ class MggExploration:
         self.completed_goal_generation = None
         self.awaiting_replan_path = False
         self.timing.sent(self._robot_pose(plan))
+        if self.controller_replan_generation == generation:
+            self._begin_recovery_stint()
 
     def _request_replan(self, generation, *, recovery=False):
         if not self.active or generation != self.generation:
