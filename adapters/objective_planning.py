@@ -866,6 +866,15 @@ class MggObjectivePlanning:
         reason = getattr(self.bridge, "_nav_failure_reason", None)
         # The bridge stopped this route for a peer robot: hold, then replan.
         yielding = is_peer_stop(reason)
+        quiet_generation = getattr(self.bridge, "_nav_quiet_unknown_generation", None)
+        quiet_for_goal = getattr(self.bridge, "_nav_quiet_unknown", False) is True and (
+            type(quiet_generation) is not int or quiet_generation == active[0]
+        )
+        if yielding and quiet_for_goal:
+            self._fail_if_current(
+                f"controller failed without no-progress evidence: {reason}", active[0]
+            )
+            return
         if not (is_physical_no_progress_failure(reason) or yielding):
             self._fail_if_current(str(reason or "controller failed"), active[0])
             return

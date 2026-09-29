@@ -1577,3 +1577,46 @@ def test_within_cap_priority_wait_is_exempt_from_a_zero_peer_budget(monkeypatch)
         planner._nav_failure_reason
         == f"objective blocked after 1 peer stops: {PEER_YIELD}"
     )
+
+
+@pytest.mark.parametrize("reason", [PEER_YIELD, PRIORITY_WAIT])
+@pytest.mark.parametrize(
+    "latched, generation, terminal",
+    [
+        (True, "current", True),
+        (True, None, True),
+        (True, "previous", False),
+        (False, "current", False),
+        (1, "current", False),
+    ],
+)
+def test_objective_peer_stop_obeys_quiet_unknown_goal_latch(
+    monkeypatch, reason, latched, generation, terminal
+):
+    import adapters.objective_planning as objective_planning
+
+    bridge, planner, client = rig(monkeypatch, response_for)
+    monkeypatch.setattr(objective_planning.time, "sleep", lambda _s: None)
+    assert planner.navigate({"x": 1, "y": 1})
+    bridge._nav_quiet_unknown = latched
+    bridge._nav_quiet_unknown_generation = {
+        "current": bridge._goal_generation,
+        "previous": bridge._goal_generation - 1,
+        None: None,
+    }[generation]
+    fail_route(bridge, planner, reason)
+    assert planner._controller_attempts == 0
+    if terminal:
+        assert bridge.nav_status == "failed"
+        assert client.call_async.call_count == 1, "no replan after lost monitoring"
+        assert bridge.follow_path.call_count == 1
+        assert planner._peer_stops == 0
+        assert planner.global_display_plan() is None
+        assert planner.decorate_state({"nav_status": "failed"})[
+            "nav_failure_reason"
+        ] == (f"controller failed without no-progress evidence: {reason}")
+    else:
+        assert bridge.nav_status == "active"
+        assert client.call_async.call_count == 2
+        assert bridge.follow_path.call_count == 2
+        assert planner.global_display_plan() is not None

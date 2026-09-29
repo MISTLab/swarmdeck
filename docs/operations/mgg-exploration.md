@@ -416,8 +416,8 @@ exist only with a surveyed deployment frame
   its physical budget spent, for example while a recovery holds) takes the
   goal from any recovery already under way: it neither replans nor submits a route, which
   the bridge also refuses under its goal lock. A lost-monitoring latch on the
-  goal makes an exploration yield terminal, as for controller-class
-  failures. Every cancelled route handle of the goal's generation is kept
+  goal makes a peer stop terminal in both exploration and Navigate/Return
+  Home, without replanning. Every cancelled route handle of the goal's generation is kept
   until its result arrives, so a late `CANCELED` of an earlier route cannot
   relabel a later yield.
 - **Deadlock.** When two robots yield to each other, the one with the lower
