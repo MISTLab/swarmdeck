@@ -477,13 +477,18 @@ class MggObjectivePlanning:
             return "failed", "MGG whole route endpoint differs from objective", None
         return "ready", "", plan
 
-    def _admit_departure(self, reason):
+    def _admit_departure(self, reason, generation, epoch):
         """Count one of this objective's departure legs: (outcome, reason).
 
         The leg is neither completion nor a failed attempt; one past
-        MAX_DEPARTURE_LEGS fails the objective as a refused plan does.
+        MAX_DEPARTURE_LEGS fails the objective as a refused plan does. Only
+        the owner counts, checked with the count: an answer for a replaced
+        objective must not spend its successor's legs (claim_objective
+        advances the generation before it resets the count).
         """
         with self._lock:
+            if not self._owns(generation) or self._recovery_epoch != epoch:
+                return "superseded", ""
             if self._departure_legs >= MAX_DEPARTURE_LEGS:
                 return (
                     "failed",
@@ -564,6 +569,7 @@ class MggObjectivePlanning:
             ):
                 return False
             self._initial_claim_generation = None
+            epoch = self._recovery_epoch
         goal = claim.goal
         authority = self._authority() or {}
         probe = claim.probe
@@ -612,7 +618,7 @@ class MggObjectivePlanning:
                 reason = "MGG objective map identity stayed stale"
                 outcome = "failed"
             if outcome == "departure":
-                outcome, reason = self._admit_departure(reason)
+                outcome, reason = self._admit_departure(reason, claim.generation, epoch)
             if outcome not in ("ready", "departure"):
                 if outcome != "superseded" and not self._explore_instead(
                     claim, goal, reason
@@ -777,7 +783,9 @@ class MggObjectivePlanning:
                 if outcome == "stale":
                     continue
                 if outcome == "departure":
-                    outcome, reason = self._admit_departure(reason)
+                    outcome, reason = self._admit_departure(reason, generation, epoch)
+                if outcome == "superseded":
+                    return
                 if outcome not in ("ready", "departure"):
                     self._fail_if_current(reason, generation)
                     return

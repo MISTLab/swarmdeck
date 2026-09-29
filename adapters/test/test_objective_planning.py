@@ -1063,3 +1063,51 @@ def test_a_route_the_controller_never_accepts_after_a_leg_ends_the_objective(
     assert planner._nav_failure_reason == "controller recovery exhausted"
     state = planner.decorate_state({"nav_status": "failed"})
     assert state["nav_status"] == "failed"
+
+
+def test_a_superseded_departure_leaves_the_next_objective_both_legs(monkeypatch):
+    """Review r0 P1: objective A's departure answer is being validated when
+    B replaces A. A's leg must not count against B's two."""
+    paused, release = threading.Event(), threading.Event()
+    poses = []
+
+    def map_pose():
+        poses.append(True)
+        if len(poses) == 1:  # A validates its leg's start
+            paused.set()
+            assert release.wait(timeout=5.0)
+        return {"x": 0.0, "y": 0.0, "z": 0.0, "yaw": 0.0}
+
+    bridge, planner, _client = rig(monkeypatch, departure_for)
+    planner.authority_reader = NS(current=authority_with_home)
+    bridge.map_pose.side_effect = map_pose
+    submitted = []
+    original = bridge.follow_path.side_effect
+
+    def follow_path(plan, **kwargs):
+        result = original(plan, **kwargs)
+        submitted.append(result)
+        return result
+
+    bridge.follow_path.side_effect = follow_path
+    claim_a = planner.claim_objective("navigate", {"x": 4.0, "y": 1.0, "z": 0.0})
+    results = []
+    worker = threading.Thread(
+        target=lambda: results.append(planner.execute_claimed(claim_a))
+    )
+    worker.start()
+    assert paused.wait(timeout=5.0), "A is validating its departure leg"
+    claim_b = planner.claim_objective("return_home")
+    release.set()
+    worker.join(timeout=5.0)
+    assert results == [False]
+    assert [result for result in submitted if result is not None] == []
+
+    assert planner.execute_claimed(claim_b)
+    for _leg in range(2):
+        bridge.nav_status = "succeeded"
+        planner.tick()
+        join_recovery(planner)
+    assert len([result for result in submitted if result is not None]) == 2
+    assert bridge.nav_status == "failed"
+    assert planner._nav_failure_reason.startswith("MGG asked for a third departure leg")
