@@ -81,6 +81,7 @@ STATE_PERIOD_S = 1.0
 STATE_FIELDS = (
     "robot_id",
     "online",
+    "live_mapping",
     "pose",
     "navigation_transform",
     "home_pose",
@@ -675,6 +676,8 @@ class Trial:
         self.publishers_stopped = False
         self.publishers_reason = "publishers not stopped: stop not confirmed"
         self.state_recorder: threading.Thread | None = None
+        # Drones sent a take-off: an exceptional exit stops (hovers) them.
+        self.drones_launched: list[str] = []
         self.state_recorder_stop = threading.Event()
 
     # ---- docker
@@ -850,14 +853,19 @@ class Trial:
         )
 
     def take_off_drones(
-        self, sleep=time.sleep, clock=time.monotonic, poll_s: float = 2.0
+        self,
+        drones: list[str],
+        sleep=time.sleep,
+        clock=time.monotonic,
+        poll_s: float = 2.0,
     ) -> list[str]:
-        """Launch every drone from its pad and wait until it is flying, so
-        the fleet-wide Explore finds it airborne (a landed drone refuses to
-        fly a route). Returns the drones; TrialError after TAKEOFF_TIMEOUT_S."""
-        drones = fleet_drones(self.fleet())
+        """Launch `drones` from their pads and wait until they are flying, so
+        the fleet-wide Explore finds them airborne (a landed drone refuses to
+        fly a route). Returns them; TrialError after TAKEOFF_TIMEOUT_S."""
         if not drones:
             return []
+        # Before sending: a take-off that fails half-way may have arrived.
+        self.drones_launched = list(drones)
         self.gui("takeoff", "commands.jsonl", drones)
         deadline = clock() + TAKEOFF_TIMEOUT_S
         reason = "no answer"
@@ -872,6 +880,25 @@ class Trial:
         raise TrialError(
             f"drones not flying {TAKEOFF_TIMEOUT_S:.0f} s after take-off: {reason}"
         )
+
+    def stop_drones(self):
+        """The operator's stop for every launched drone
+        (``POST /api/robot/<id>/stop``): the drone hovers where it is, from
+        a take-off, a flight or a return; it is never landed here."""
+        failed = []
+        for drone in self.drones_launched:
+            request = urllib.request.Request(
+                f"{self.args.server_url}/api/robot/{drone}/stop",
+                data=b"",
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=10):
+                    pass
+            except OSError as exc:
+                failed.append(f"{drone}: {exc}")
+        if failed:
+            raise TrialError("drone stop not delivered: " + "; ".join(failed))
 
     def record_states(self, stop: threading.Event, period_s: float = STATE_PERIOD_S):
         """Append every robot's state to ``robot_states.jsonl`` each period
@@ -1278,7 +1305,7 @@ class Trial:
         }
         self.snapshot("0000")
         # After the parked calibration: a drone leaves its pad first.
-        start["drones"] = self.take_off_drones()
+        start["drones"] = self.take_off_drones(fleet_drones(list(parked.values())))
         (self.run / "start.json").write_text(json.dumps(start, indent=2))
         # From here until the stop, an exceptional exit must stop the fleet.
         self.exploring = True
@@ -1321,6 +1348,10 @@ class Trial:
                     self.phase(
                         "stop_explore", lambda: self.gui("stop", "commands.jsonl")
                     )
+                if self.drones_launched:
+                    # Nor a drone, from its take-off on: its flight
+                    # controller carries on without the trial.
+                    self.phase("stop_drones", self.stop_drones)
                 raise
             finally:
                 if self.state_recorder is not None:

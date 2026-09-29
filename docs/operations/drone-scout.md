@@ -888,18 +888,22 @@ drone's speed is `SWARMDECK_DRONE_SPEED_MPS`, 3 then 5 m/s):
         --scenario subt_drone --render gpu --odometry drift \
         --robot-poses ground_truth --mgg-tour 1 --mgg-fleet 0 --build \
         --label drone-3mps
-    python3 scripts/drone_run_report.py judge \
-        sessions/sim-trials/drone-3mps/robot_states.jsonl --drone robot_4 \
-        --ground robot_0 robot_1 robot_2 robot_3
+    python3 scripts/drone_run_report.py judge sessions/sim-trials/drone-3mps \
+        --drone robot_4 --ground robot_0 robot_1 robot_2 robot_3
 
 `tools/sim_trial.py` does for the drone what an operator would: once the
 fleet is ready it records every robot's `/api/fleet` state once a second
-to `robot_states.jsonl` (pose, `flight`, `peer_slam`, `home_pose`), sends
-the drone's take-off (`flight_command` `takeoff`, the robots with the
-`flight` capability, listed as `drones` in `start.json`) and waits until it
-reports `flying`, then sends the fleet-wide Explore. A drone that is not
-flying 120 s after the take-off fails the trial with its state and take-off
-refusal. `scripts/drone_run_report.py record` records the same states from
+to `robot_states.jsonl` (pose, `live_mapping`, `flight`, `peer_slam`,
+`home_pose`), sends the drone's take-off (`flight_command` `takeoff`, to the
+robots of the parked fleet state with the `flight` capability, listed as
+`drones` in `start.json`) and waits until it reports `flying`, then sends
+the fleet-wide Explore. A drone that is not flying 120 s after the take-off
+fails the trial with its state and take-off refusal. Whatever ends a trial
+early after a take-off was sent (that timeout, an interrupt, an error,
+before or after Explore), each launched drone gets the operator's stop
+(`POST /api/robot/<id>/stop`): it hovers where it is, from its take-off, its
+flight or its return, and is not landed; with `--keep-stack` it stays up
+hovering. `scripts/drone_run_report.py record` records the same states from
 the dashboard socket for a stack brought up by hand, taking the drone off
 and starting it exploring itself.
 
@@ -907,19 +911,46 @@ While it explores, EGO's rates in the drone container:
 
     docker exec swarmdeck-drone-1 bash -lc 'source /opt/ros/jazzy/setup.bash && source /opt/ego/install/setup.bash && timeout 60 ros2 topic hz /robot_4/flight/position_cmd | tail -n 4; timeout 60 ros2 topic hz /robot_4/ego/planning/bspline | tail -n 4'
 
-**The judge** exits 0 when the drone's farthest horizontal distance from
-where it was first recorded exceeds every ground robot's; its map merged
-with at least one ground robot (`merged_with`: a verified closure in either
-robot's `peer_slam.by_peer`); it made at least one automatic return and
-landing, each with `remaining_s` at least the reserve; it took off again
-after a recharge; and no `collision` alert was raised. It exits 2 and names
-each failed criterion otherwise. The fleet-award check of the
+**The judge**, given the run directory, judges only the trial's window:
+records whose `sim_s` lies from `start.json`'s `sim_s` through its deadline
+(`parameters.minutes` later). Recording goes on while the maps settle and
+archive after the stop; those records are counted under `after_window`,
+with whether a relaunch came only then, and decide nothing. It exits 0
+when, inside the window:
+- **ahead:** the drone's farthest horizontal distance from one reference,
+  the mean of the ground robots' starting positions, exceeds every ground
+  robot's farthest distance from it; positions are the world-frame ground
+  truth of `trajectory.csv` (`position_source` `ground_truth`), or the
+  dashboard's poses when a run has none;
+- **merged:** at one sample the drone and a ground robot report the same
+  `live_mapping.component_id`, the component of the map product each has
+  adopted (the map authority is product-gated), listed in `merged_with`.
+  `peer_slam.by_peer` counts closures at frontend registration, before the
+  optimizer and product adoption; it is reported as `registered_with` and
+  decides nothing;
+- it made at least one automatic return and landing, each with
+  `remaining_s` at least the reserve; it took off again after a recharge;
+  and no `collision` alert was raised.
+
+It exits 2 and names each failed criterion otherwise. The fleet-award check of the
 operator-directed run below is reported under `skipped`: N/A (blocked) while
 the auction is off. `position_cmd` should be near 100 Hz and the replan
 (`bspline`) at least 0.5 Hz while exploring.
 
-**Operator-directed exploration in the lower level** (with the 3 m/s stack
-kept up: `--keep-stack`), in the dashboard:
+**Operator-directed exploration in the lower level**, on a stack launched
+for these checks alone, not one kept after a trial: a trial stops the
+mapping service and every C-SLAM peer before it archives the maps, even with
+`--keep-stack`, so its stack no longer maps. On tuf:
+
+    cd ~/swarmdeck-ws/drone-scout
+    ./scripts/sim-up --down
+    SWARMDECK_DRONE_SPEED_MPS=3 ./scripts/sim-up --scenario subt_drone \
+        --render gpu --odometry drift --robot-poses ground_truth
+
+With `SWARMDECK_MGG_TOUR` and `SWARMDECK_MGG_FLEET` unset, MGG runs with
+its tour on and its auction off, as in the trial. Wait until all five robots
+are online on the dashboard and the drone reports `landed`; take it off and
+press Explore, and once it scouts the tunnel, in the dashboard:
 1. With the drone selected and Set goal armed, click the floor of the lower
    level reached by the ramp descent (about z = −3.9 m) with "Explore if
    unknown" on: the goal is 1 m above the clicked floor, EGO flies it and the

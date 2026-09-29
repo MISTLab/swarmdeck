@@ -7,16 +7,28 @@ theirs; it returns home and lands automatically with at least the reserve
 left, recharges and relaunches; no collisions.
 
 The judge reads robot_state records, one JSON object per line with the
-recording time `t`: `tools/sim_trial.py run --scenario subt_drone` writes
-them to `<run>/robot_states.jsonl`; `record` below writes them from the
-dashboard socket for a stack brought up by hand.
+recording time `t`. Given a `tools/sim_trial.py run --scenario subt_drone`
+run directory, it judges `robot_states.jsonl` inside the trial's simulated
+window only (start.json's `sim_s` through its deadline; later records, taken
+while the maps settle, are reported under `after_window`) and measures
+"ahead" on the world-frame ground truth of `trajectory.csv`. Given a JSONL
+file (`record` below, from the dashboard socket for a stack brought up by
+hand), it judges every record, on the dashboard's poses.
 
-    # record 20 min from the dashboard server, launching the drone first
+"Ahead": the drone's farthest horizontal distance from the mean of the
+ground robots' starting positions exceeds every ground robot's. "Merged":
+the drone and a ground robot in the same adopted map component
+(`live_mapping.component_id`) at one sample; `peer_slam.by_peer`
+registrations are reported as `registered_with` only.
+
+    # judge a sim_trial run
+    python3 scripts/drone_run_report.py judge sessions/sim-trials/drone-3mps \
+        --drone robot_4 --ground robot_0 robot_1 robot_2 robot_3
+    # or record 20 min from the dashboard server, launching the drone
+    # first, and judge the recording
     python3 scripts/drone_run_report.py record --url ws://localhost:8080/ws \
         --out sessions/drone-run.jsonl --duration 1200 --drone robot_4
-    # judge it
-    python3 scripts/drone_run_report.py judge sessions/drone-run.jsonl \
-        --drone robot_4 --ground robot_0 robot_1 robot_2 robot_3
+    python3 scripts/drone_run_report.py judge sessions/drone-run.jsonl
 
 Tracking error at 3 and 5 m/s and EGO's rates are measured by
 swarmdeck_sim/nodes/drone_flight_check.py (docs/operations/drone-scout.md).
@@ -26,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import csv
 import json
 import math
 import sys
@@ -48,6 +61,35 @@ def load_records(path) -> list[dict]:
     ]
 
 
+def load_trajectory(path) -> list[tuple[float, str, float, float]]:
+    """``(sim_s, robot, x, y)`` world-frame ground truth from a trial's
+    ``trajectory.csv`` (tools/sim_trial_recorder.py); unreadable rows are
+    skipped."""
+    rows = []
+    with Path(path).open(newline="") as stream:
+        for row in csv.DictReader(stream):
+            try:
+                sample = (
+                    float(row["sim_s"]),
+                    row["robot"],
+                    float(row["x"]),
+                    float(row["y"]),
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+            if all(math.isfinite(v) for v in (sample[0], sample[2], sample[3])):
+                rows.append(sample)
+    return rows
+
+
+def in_window(sim_s, window) -> bool:
+    if window is None:
+        return True
+    if not isinstance(sim_s, (int, float)) or not math.isfinite(sim_s):
+        return False
+    return window[0] <= sim_s <= window[1]
+
+
 def _of(records, robot_id):
     return [r for r in records if r.get("robot_id") == robot_id]
 
@@ -61,21 +103,41 @@ def _xy(record):
     return (x, y) if math.isfinite(x) and math.isfinite(y) else None
 
 
-def farthest_from_start(records, robot_id) -> float:
-    """Farthest horizontal distance from the robot's first recorded pose.
+def positions(records, robot_id, trajectory=None) -> list[tuple[float, float]]:
+    """The robot's horizontal positions in time order: world-frame ground
+    truth when there is a trajectory, otherwise the dashboard's poses."""
+    if trajectory is not None:
+        return [(x, y) for _s, robot, x, y in trajectory if robot == robot_id]
+    return [xy for xy in map(_xy, _of(records, robot_id)) if xy is not None]
 
-    The dashboard shows poses in its shared frame, where the fleet starts in
-    the hangar, not at the origin."""
-    start = None
-    best = 0.0
-    for r in _of(records, robot_id):
-        xy = _xy(r)
-        if xy is None:
-            continue
-        if start is None:
-            start = xy
-        best = max(best, math.hypot(xy[0] - start[0], xy[1] - start[1]))
-    return best
+
+def ground_reference(records, ground, trajectory=None) -> tuple[float, float] | None:
+    """The mean of the ground robots' first positions: one point every
+    robot's progress is measured from."""
+    starts = [
+        track[0]
+        for track in (positions(records, g, trajectory) for g in ground)
+        if track
+    ]
+    if not starts:
+        return None
+    return (
+        sum(x for x, _y in starts) / len(starts),
+        sum(y for _x, y in starts) / len(starts),
+    )
+
+
+def farthest_from(records, robot_id, reference, trajectory=None) -> float:
+    """The robot's farthest horizontal distance from `reference`."""
+    if reference is None:
+        return 0.0
+    return max(
+        (
+            math.hypot(x - reference[0], y - reference[1])
+            for x, y in positions(records, robot_id, trajectory)
+        ),
+        default=0.0,
+    )
 
 
 def _states(records, robot_id):
@@ -130,7 +192,33 @@ def collision_alerts(records, robot_id) -> int:
     return count
 
 
-def _closure_peers(records, robot_id) -> set[str]:
+def _component(record):
+    live = record.get("live_mapping")
+    component = live.get("component_id") if isinstance(live, dict) else None
+    return component if isinstance(component, str) and component else None
+
+
+def merged_with(records, robot_id, others) -> set[str]:
+    """The robots in `others` that shared an adopted map component with
+    `robot_id` at one sample. Each robot's live mapping authority names the
+    component of the newest map product it adopted (product-gated, see
+    swarmdeck_peer/cslam_bridge.py); a sample is the records of one time
+    `t`, each robot as last recorded."""
+    component: dict[str, str | None] = {}
+    merged = set()
+    by_time: dict = {}
+    for r in records:
+        by_time.setdefault(r.get("t"), []).append(r)
+    for _t, sample in by_time.items():
+        for r in sample:
+            component[r.get("robot_id")] = _component(r)
+        ours = component.get(robot_id)
+        if ours is not None:
+            merged |= {o for o in others if component.get(o) == ours}
+    return merged
+
+
+def _registration_peers(records, robot_id) -> set[str]:
     peers = set()
     for r in _of(records, robot_id):
         by_peer = (r.get("peer_slam") or {}).get("by_peer") or {}
@@ -138,29 +226,53 @@ def _closure_peers(records, robot_id) -> set[str]:
     return peers
 
 
-def merged_with(records, robot_id, others=()) -> set[str]:
-    """Robots with a verified closure to `robot_id`, as either side reports
-    it: a closure is counted by the peer that registered it."""
-    peers = _closure_peers(records, robot_id)
-    peers |= {other for other in others if robot_id in _closure_peers(records, other)}
+def registered_with(records, robot_id, others=()) -> set[str]:
+    """Robots with a registered closure to `robot_id`, as either side counts
+    it (peer_slam.by_peer). A diagnostic only: the count rises at frontend
+    registration, before the optimizer and product adoption."""
+    peers = _registration_peers(records, robot_id)
+    peers |= {o for o in others if robot_id in _registration_peers(records, o)}
     return peers
 
 
-def run_report(records, drone, ground, reserve_s) -> dict:
-    ground_far = max((farthest_from_start(records, g) for g in ground), default=0.0)
-    automatic = [
-        landing for landing in landings(records, drone) if landing["automatic"]
-    ]
-    return {
-        "drone_farthest_m": farthest_from_start(records, drone),
+def run_report(records, drone, ground, reserve_s, window=None, trajectory=None) -> dict:
+    """The criteria over the records (and ground truth) inside `window`,
+    ``(first, last)`` simulated seconds, or over all of them without one."""
+    judged = [r for r in records if in_window(r.get("sim_s"), window)]
+    track = (
+        None
+        if trajectory is None
+        else [row for row in trajectory if in_window(row[0], window)]
+    )
+    reference = ground_reference(judged, ground, track)
+    ground_far = max(
+        (farthest_from(judged, g, reference, track) for g in ground), default=0.0
+    )
+    automatic = [landing for landing in landings(judged, drone) if landing["automatic"]]
+    result = {
+        "window_sim_s": None if window is None else list(window),
+        "position_source": "dashboard" if track is None else "ground_truth",
+        "reference": None if reference is None else list(reference),
+        "drone_farthest_m": farthest_from(judged, drone, reference, track),
         "ground_farthest_m": ground_far,
-        "merged_with": sorted(merged_with(records, drone, ground) & set(ground)),
+        "merged_with": sorted(merged_with(judged, drone, ground)),
+        "registered_with": sorted(registered_with(judged, drone, ground) & set(ground)),
         "automatic_landings": automatic,
         "reserve_s": reserve_s,
-        "relaunched": relaunched_after_recharge(records, drone),
-        "collisions": collision_alerts(records, drone),
+        "relaunched": relaunched_after_recharge(judged, drone),
+        "collisions": collision_alerts(judged, drone),
         "skipped": dict(SKIPPED),
     }
+    if window is not None:
+        result["after_window"] = {
+            "records": sum(
+                1
+                for r in records
+                if isinstance(r.get("sim_s"), (int, float)) and r["sim_s"] > window[1]
+            ),
+            "relaunched": relaunched_after_recharge(records, drone),
+        }
+    return result
 
 
 def report_failures(report) -> list[str]:
@@ -179,6 +291,22 @@ def report_failures(report) -> list[str]:
     if report["collisions"]:
         failures.append(f"{report['collisions']} collision(s)")
     return failures
+
+
+def load_run(path):
+    """``(records, window, trajectory)`` from a sim_trial run directory
+    (robot_states.jsonl; the window from start.json's sim_s through its
+    deadline; trajectory.csv if present), or the records of one JSONL file
+    with neither."""
+    path = Path(path)
+    if not path.is_dir():
+        return load_records(path), None, None
+    start = json.loads((path / "start.json").read_text())
+    first = float(start["sim_s"])
+    window = (first, first + float(start["parameters"]["minutes"]) * 60.0)
+    trajectory_path = path / "trajectory.csv"
+    trajectory = load_trajectory(trajectory_path) if trajectory_path.exists() else None
+    return load_records(path / "robot_states.jsonl"), window, trajectory
 
 
 async def record(url, path, duration_s, drone) -> None:
@@ -247,8 +375,9 @@ def main(argv=None) -> int:
     if args.command == "record":
         asyncio.run(record(args.url, args.out, args.duration, args.drone))
         return 0
+    records, window, trajectory = load_run(args.path)
     result = run_report(
-        load_records(args.path), args.drone, args.ground, args.reserve_s
+        records, args.drone, args.ground, args.reserve_s, window, trajectory
     )
     result["failures"] = report_failures(result)
     print(json.dumps(result, indent=2))

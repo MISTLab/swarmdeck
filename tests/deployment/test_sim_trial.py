@@ -1679,15 +1679,17 @@ def test_drones_take_off_before_exploration_and_are_waited_for(tmp_path):
     sent = []
     trial.fleet = lambda: [fleet_robot("robot_0"), fleet_robot("robot_4", next(states))]
     trial.gui = lambda action, log, robots=None: sent.append((action, robots))
-    assert trial.take_off_drones(sleep=lambda s: None) == ["robot_4"]
+    assert trial.take_off_drones(["robot_4"], sleep=lambda s: None) == ["robot_4"]
     assert sent == [("takeoff", ["robot_4"])]
+    assert trial.drones_launched == ["robot_4"]
 
 
-def test_a_ground_fleet_sends_no_flight_command(tmp_path):
+def test_a_ground_fleet_sends_no_flight_command_and_polls_nothing(tmp_path):
     trial = sim_trial.Trial(run_args(tmp_path))
-    trial.fleet = lambda: [fleet_robot("robot_0")]
+    trial.fleet = lambda: pytest.fail("no fleet request for a ground fleet")
     trial.gui = lambda *a, **kw: pytest.fail("no command for a ground fleet")
-    assert trial.take_off_drones(sleep=lambda s: None) == []
+    assert trial.take_off_drones([], sleep=lambda s: None) == []
+    assert trial.drones_launched == []
 
 
 def test_a_drone_that_does_not_take_off_fails_the_trial(tmp_path):
@@ -1696,7 +1698,103 @@ def test_a_drone_that_does_not_take_off_fails_the_trial(tmp_path):
     trial.gui = lambda action, log, robots=None: None
     clock = iter(range(0, 10_000, 10))
     with pytest.raises(sim_trial.TrialError, match="robot_4 landed"):
-        trial.take_off_drones(sleep=lambda s: None, clock=lambda: next(clock))
+        trial.take_off_drones(
+            ["robot_4"], sleep=lambda s: None, clock=lambda: next(clock)
+        )
+
+
+def test_the_launched_drones_are_known_before_the_take_off_is_sent(tmp_path):
+    """A take-off whose sending fails half-way may still have reached the
+    drone: it counts as commanded."""
+    trial = sim_trial.Trial(run_args(tmp_path))
+
+    def gui(action, log, robots=None):
+        assert trial.drones_launched == ["robot_4"]
+        raise KeyboardInterrupt("signal 15")
+
+    trial.gui = gui
+    with pytest.raises(KeyboardInterrupt):
+        trial.take_off_drones(["robot_4"], sleep=lambda s: None)
+
+
+class Response:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def drone_trial(tmp_path, monkeypatch, failure):
+    """A trial whose take-off wait ends with `failure`, with --keep-stack:
+    teardown keeps the stack, so only the stop can halt the drone."""
+    trial = sim_trial.Trial(run_args(tmp_path, "--keep-stack"))
+    sent = []
+
+    def urlopen(request, timeout=None):
+        sent.append((request.get_method(), request.full_url))
+        return Response()
+
+    monkeypatch.setattr(sim_trial.urllib.request, "urlopen", urlopen)
+    for name in (*CLEANUP_PHASES, "teardown"):
+        setattr(trial, name, lambda *a, **kw: None)
+    trial.fleet = lambda: [fleet_robot("robot_4", "taking_off")]
+    trial.gui = lambda action, log, robots=None: None
+    clock = iter(range(0, 10_000, 10))
+
+    def sleep(_s):
+        if failure is KeyboardInterrupt:
+            raise KeyboardInterrupt("signal 2")
+
+    def run_trial():
+        trial.mission = "m"
+        trial.take_off_drones(["robot_4"], sleep=sleep, clock=lambda: next(clock))
+
+    trial.run_trial = run_trial
+    monkeypatch.setattr(sim_trial, "analyze", lambda run: {"run": "x"})
+    monkeypatch.setattr(sim_trial, "summary_line", lambda result: "")
+    return trial, sent
+
+
+@pytest.mark.parametrize("failure", [sim_trial.TrialError, KeyboardInterrupt])
+def test_a_launched_drone_is_stopped_on_an_exceptional_exit(
+    tmp_path, monkeypatch, failure
+):
+    """A take-off that times out or is interrupted leaves the drone climbing
+    or flying under its own controller, which survives loss of contact; the
+    operator's stop hovers it (never lands it)."""
+    trial, sent = drone_trial(tmp_path, monkeypatch, failure)
+    with pytest.raises(failure):
+        trial.execute()
+    assert sent == [("POST", "http://127.0.0.1:8080/api/robot/robot_4/stop")]
+    outcome = json.loads((trial.run / "outcome.json").read_text())
+    assert outcome["phases"]["stop_drones"] == "ok"
+
+
+def test_a_drone_is_stopped_after_exploration_started_too(tmp_path, monkeypatch):
+    trial, sent = drone_trial(tmp_path, monkeypatch, None)
+    trial.fleet = lambda: [fleet_robot("robot_4", "flying")]
+    calls = []
+    trial.gui = lambda action, log, robots=None: calls.append(action)
+    launched = trial.run_trial
+
+    def run_trial():
+        launched()
+        trial.exploring = True
+        raise sim_trial.TrialError("the simulation clock stopped")
+
+    trial.run_trial = run_trial
+    with pytest.raises(sim_trial.TrialError):
+        trial.execute()
+    assert calls == ["takeoff", "stop"]
+    assert sent == [("POST", "http://127.0.0.1:8080/api/robot/robot_4/stop")]
+
+
+def test_a_completed_trial_sends_no_drone_stop(tmp_path, monkeypatch):
+    trial, sent = drone_trial(tmp_path, monkeypatch, None)
+    trial.fleet = lambda: [fleet_robot("robot_4", "flying")]
+    trial.execute()
+    assert sent == []
 
 
 def test_robot_state_records_keep_what_the_drone_report_judges():
@@ -1706,6 +1804,7 @@ def test_robot_state_records_keep_what_the_drone_report_judges():
             "flying",
             peer_slam={"by_peer": {"robot_0": 2}},
             home_pose={"x": 0.0, "y": 0.0, "z": 0.0, "yaw": 0.0},
+            live_mapping={"component_id": "component:abc", "robot_id": "robot_4"},
             planned_path=[{"x": 0.0, "y": 0.0}] * 500,
         )
     ]
@@ -1716,6 +1815,7 @@ def test_robot_state_records_keep_what_the_drone_report_judges():
     assert record["peer_slam"]["by_peer"] == {"robot_0": 2}
     assert record["pose"] == robots[0]["pose"]
     assert "home_pose" in record
+    assert record["live_mapping"]["component_id"] == "component:abc"
     assert "planned_path" not in record
 
 
@@ -1757,13 +1857,17 @@ def test_run_trial_records_states_and_launches_drones_before_explore(
     trial.start_recorder = lambda: calls.append("recorder")
     trial.wait_ready = lambda: calls.append("ready")
     trial.start_state_recorder = lambda: calls.append("states")
-    trial.fleet = lambda: [fleet_robot("robot_0"), fleet_robot("robot_4", "landed")]
+    polls = []
+    trial.fleet = lambda: polls.append(1) or [
+        fleet_robot("robot_0"),
+        fleet_robot("robot_4", "landed"),
+    ]
     trial.clock = lambda: {
         "sim_s": 10.0,
         "robots": {r: [10.0, r, 0.0, 0.0, 0.0, 0.0] for r in trial.robots},
     }
     trial.snapshot = lambda name, keep_grids=False: calls.append(f"snapshot:{name}")
-    trial.take_off_drones = lambda: calls.append("takeoff") or ["robot_4"]
+    trial.take_off_drones = lambda drones: calls.append(("takeoff", drones)) or drones
     trial.gui = lambda action, log, robots=None: calls.append(f"gui:{action}")
 
     def explore(start_sim):
@@ -1776,9 +1880,43 @@ def test_run_trial_records_states_and_launches_drones_before_explore(
     trial.request_archive = lambda: None
     monkeypatch.setattr(sim_trial, "validate_snapshot", lambda *a: None)
     trial.run_trial()
-    assert calls.index("states") < calls.index("takeoff") < calls.index("gui:start")
+    takeoff = ("takeoff", ["robot_4"])
+    assert calls.index("states") < calls.index(takeoff) < calls.index("gui:start")
     start = json.loads((trial.run / "start.json").read_text())
     assert start["drones"] == ["robot_4"]
+    # The drones come from the parked fleet state it read for calibration.
+    assert len(polls) == 1
+
+
+def test_a_ground_only_run_asks_the_fleet_once(tmp_path, monkeypatch):
+    trial = sim_trial.Trial(run_args(tmp_path))
+    trial.run.mkdir(parents=True)
+    trial.launch = lambda: None
+    trial.describe_stack = lambda: {}
+    trial.robots = ["robot_0"]
+    trial.mission = "m"
+    trial.start_recorder = trial.wait_ready = trial.start_state_recorder = lambda: None
+    polls, commands = [], []
+    trial.fleet = lambda: polls.append(1) or [fleet_robot("robot_0")]
+    trial.clock = lambda: {
+        "sim_s": 10.0,
+        "robots": {"robot_0": [10.0, "robot_0", 0, 0, 0, 0]},
+    }
+    trial.snapshot = lambda name, keep_grids=False: None
+    trial.gui = lambda action, log, robots=None: commands.append(action)
+
+    def explore(start_sim):
+        (trial.run / "end.json").write_text(json.dumps({"sim_s": 1210.0}))
+
+    trial.explore = explore
+    trial.wait_for_snapshot = trial.settle_products = trial.request_archive = (
+        lambda: None
+    )
+    monkeypatch.setattr(sim_trial, "validate_snapshot", lambda *a: None)
+    trial.run_trial()
+    assert len(polls) == 1
+    assert commands == ["start"]
+    assert json.loads((trial.run / "start.json").read_text())["drones"] == []
 
 
 def test_the_state_recorder_is_stopped_whatever_ends_the_trial(tmp_path, monkeypatch):

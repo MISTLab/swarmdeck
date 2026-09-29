@@ -48,9 +48,11 @@ built (`--build` lets `sim-up` build them).
    server's `/ws` (from inside the server container). The robots leave the
    staging area in turn, as they do when the operator presses Explore.
    `--per-robot-explore` sends one command per robot instead, as the run-8
-   scratch runs did. A drone (a robot with the `flight` capability) is
-   taken off first, and Explore is sent once it reports `flying`; one not
-   flying within 120 s fails the trial (`docs/operations/drone-scout.md`,
+   scratch runs did. A drone (a robot with the `flight` capability in the
+   parked fleet state) is taken off first, and Explore is sent once it
+   reports `flying`; one not flying within 120 s fails the trial. A trial
+   that fails or is interrupted after a take-off was sent sends each drone
+   the operator's stop, which hovers it (`docs/operations/drone-scout.md`,
    "Live SubT run").
 5. **Snapshot.** Every `--snapshot-interval` (60) simulated seconds, a
    throwaway `swarmdeck-mapping:mola-native` container mounts the peer-map
@@ -106,7 +108,10 @@ Steps 7 and 8 run even when the trial fails, whatever failed. Each saving
 phase (recorder stop, trajectory copy, publisher stop, maps, logs) is
 isolated: a failure is recorded in `outcome.json` and the next phase still
 runs, and the teardown runs last in any case. A trial that fails while exploring first sends
-`stop_explore`, with `--keep-stack` too, so the robots do not keep driving.
+`stop_explore`, with `--keep-stack` too, so the robots do not keep driving;
+one that fails or is interrupted after a drone's take-off was sent, before
+or after Explore, also sends each such drone the operator's stop
+(`POST /api/robot/<id>/stop`, phase `stop_drones`), which hovers it.
 If the simulation clock stops for 300 wall seconds, the trial fails. Nothing
 is pruned.
 
@@ -128,7 +133,7 @@ overrides it):
 | `peer_maps-<mission>.tgz` | The peer-map volume at the end |
 | `maps.json` | Product settling, archival publication per robot, the archive's exit status and coherence problems, and whether it is complete |
 | `logs/*.log`, `mgg.log` | Container logs, with Docker timestamps |
-| `robot_states.jsonl` | Every robot's `/api/fleet` state once a second from readiness to the end: `t` (wall seconds since the first), `sim_s`, `robot_id`, `online`, `pose`, `navigation_transform`, `home_pose`, `flight`, `peer_slam`, `exploration_status`, `nav_status`; `scripts/drone_run_report.py judge` reads it |
+| `robot_states.jsonl` | Every robot's `/api/fleet` state once a second from readiness to the end: `t` (wall seconds since the first), `sim_s`, `robot_id`, `online`, `live_mapping`, `pose`, `navigation_transform`, `home_pose`, `flight`, `peer_slam`, `exploration_status`, `nav_status`; `scripts/drone_run_report.py judge` reads it |
 | `commands.jsonl`, `*.log` | Explore and take-off commands sent, launch, recorder, snapshot and teardown output |
 | `outcome.json` | `completed`, the error that ended the trial, and each cleanup phase: `ok` or `failed: …` |
 | `metrics.json` | The metrics below |
