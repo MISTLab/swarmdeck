@@ -422,6 +422,45 @@ def test_stop_wins_during_navigation_dispatch():
     bridge.drive.assert_called_with(0.0, 0.0)
 
 
+@pytest.mark.parametrize("replacement", [False, True])
+def test_post_submission_stop_cancels_only_the_accepted_ground_goal(replacement):
+    bridge, explorer = rig()
+    explorer.start()
+    follow = bridge.follow_path.side_effect
+    accepted_goals = []
+
+    def stop_after_accept(plan):
+        accepted = follow(plan)
+        accepted_goals.append(accepted)
+        explorer.stop(cancel_navigation=False)
+        if replacement:
+            bridge.cancel_goal()
+            bridge.nav_status = "active"
+        return accepted
+
+    bridge.follow_path.side_effect = stop_after_accept
+    bridge.drive.reset_mock()
+    explorer.on_path(path())
+    if replacement:
+        assert bridge._goal_generation == accepted_goals[0] + 1
+        assert bridge.nav_status == "active"
+        bridge.drive.assert_not_called()
+    else:
+        assert bridge._goal_generation > accepted_goals[0]
+        assert bridge.nav_status == "cancelled"
+        bridge.drive.assert_called_once_with(0.0, 0.0)
+    assert not explorer.active
+
+
+def test_a_path_submission_exception_stops_exploration():
+    bridge, explorer = rig()
+    explorer.start()
+    bridge.follow_path.side_effect = RuntimeError("controller disconnected")
+    explorer.on_path(path())
+    assert not explorer.active and bridge.nav_status == "cancelled"
+    bridge.drive.assert_called_with(0.0, 0.0)
+
+
 def test_start_waits_for_previous_requests_and_service_availability():
     bridge, explorer = rig()
     explorer.stop_client.service_is_ready.return_value = False

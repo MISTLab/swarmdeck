@@ -1323,11 +1323,15 @@ class MggExploration:
         except Exception as exc:
             self.warn(f"path execution failed: {exc}")
             self.stop()
+            return
         # Some hardware service calls block briefly. Stop still wins if it
-        # arrives while the navigation request is being prepared.
+        # arrives while the navigation request is being prepared, but must
+        # not cancel a newer objective. Keep the zero drive under the same
+        # goal lock so it cannot interrupt a replacement after the cancel.
         if not self.active or generation != self.generation:
-            self.bridge.cancel_goal()
-            self.bridge.drive(0.0, 0.0)
+            with self.bridge._goal_lock:
+                if self.bridge.cancel_goal_if_current(accepted) is not None:
+                    self.bridge.drive(0.0, 0.0)
             return
         if accepted != self.bridge._goal_generation:
             self.warn("controller goal ownership changed during path submission")

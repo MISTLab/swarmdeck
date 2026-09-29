@@ -767,6 +767,43 @@ def test_refused_command_during_return_keeps_flying_home_and_lands(
     bridge._publish_arm.assert_called_with(False)
 
 
+def test_return_claim_survives_exploration_post_submission_cleanup(
+    drone_module, sim_module, monkeypatch
+):
+    bridge, clock, _client, _dispatch = returning_drone_with_objective_planner(
+        drone_module, sim_module, monkeypatch
+    )
+    bridge.operator_cancel_goal()
+    exploration, _status, _empty_path = real_exploration(bridge)
+    exploration.bridge = bridge
+    bridge.exploration = exploration
+    exploration.start()
+    follow_path = bridge.follow_path
+    claims = []
+
+    def returned_from_follow_path(plan, **kwargs):
+        accepted = follow_path(plan, **kwargs)
+        assert type(accepted) is int
+        # The old route is accepted; the operator claims home before
+        # exploration notices that StopExploration ended its session.
+        with bridge._goal_lock:
+            claim = bridge.objective_planner.claim_objective("return_home")
+            bridge.objective_claimed("return_home", claim.generation)
+            claims.append(claim)
+        return accepted
+
+    monkeypatch.setattr(bridge, "follow_path", returned_from_follow_path)
+    exploration._execute(plan(), exploration.generation)
+    claim = claims[0]
+    assert bridge._goal_generation == claim.generation
+    assert not exploration.active
+    assert bridge.supervisor.state == RETURNING
+    monkeypatch.setattr(bridge, "follow_path", follow_path)
+    assert bridge.objective_planner.execute_claimed(claim)
+    assert bridge._route_objective == "return_home" and bridge.nav_status == "active"
+    land_at_home(bridge, clock)
+
+
 @pytest.mark.parametrize("transition", ["operator_cancel", "touchdown"])
 def test_flight_state_changes_clear_command_refusal_alerts(
     drone_module, sim_module, monkeypatch, transition
