@@ -2,7 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  DRONE_GOAL_ABOVE_SURFACE_M,
   DRONE_VERTICAL_MPS,
+  droneGoal,
+  droneGoalRefusal,
   flightStateLabel,
   formatDuration,
   heightLabel,
@@ -127,4 +130,30 @@ test('Move up and Move down give a vertical speed; both at once cancel', () => {
   assert.equal(verticalVelocity(false, true), -DRONE_VERTICAL_MPS);
   assert.equal(verticalVelocity(true, true), 0);
   assert.equal(verticalVelocity(false, false), 0);
+});
+
+test('a goal for a drone that is not flying asks for a take-off first', () => {
+  assert.equal(droneGoalRefusal({ online: true, flight: flight() }), 'Landed: take off first');
+  assert.equal(
+    droneGoalRefusal({ online: true, flight: flight({ state: 'taking_off' }) }),
+    'Taking off: send the goal once it flies'
+  );
+  assert.equal(droneGoalRefusal({ online: true, flight: flight({ state: 'landing' }) }), 'Landing');
+  assert.equal(droneGoalRefusal({ online: true, flight: flight({ state: 'emergency_landing' }) }), 'Landing');
+  assert.equal(droneGoalRefusal({ online: true, flight: flight({ state: 'flying' }) }), null);
+  assert.equal(droneGoalRefusal({ online: true, flight: flight({ state: 'returning' }) }), null);
+  assert.equal(droneGoalRefusal({ online: true }), null);
+  assert.equal(droneGoalRefusal(undefined), null);
+});
+
+test('a drone goal flies above the clicked surface; other robots go to it', () => {
+  const clicked = { x: 1, y: 2, z: -6, yaw: 0 };
+  assert.deepEqual(droneGoal(clicked, { online: true, flight: flight({ state: 'flying' }) }), {
+    x: 1,
+    y: 2,
+    z: -6 + DRONE_GOAL_ABOVE_SURFACE_M,
+    yaw: 0
+  });
+  assert.deepEqual(droneGoal(clicked, { online: true }), clicked);
+  assert.deepEqual(droneGoal(clicked, undefined), clicked);
 });

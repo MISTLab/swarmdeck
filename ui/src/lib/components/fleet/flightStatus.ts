@@ -86,3 +86,25 @@ export function verticalVelocity(rise: boolean, descend: boolean): number {
   if (rise === descend) return 0;
   return rise ? DRONE_VERTICAL_MPS : -DRONE_VERTICAL_MPS;
 }
+
+/** Why a goal cannot be sent to this drone now; null for any other robot. */
+export function droneGoalRefusal(robot: FlightRobot | undefined): string | null {
+  const state = robot?.flight?.state;
+  if (!state) return null;
+  if (state === 'landed') return 'Landed: take off first';
+  if (state === 'taking_off') return 'Taking off: send the goal once it flies';
+  if (state === 'landing' || state === 'emergency_landing') return 'Landing';
+  return null;
+}
+
+/**
+ * A drone flies this far above the surface a 3D goal click lands on (a floor,
+ * a pit's bottom, a ledge): the height its adapter gives a camera goal on a
+ * surface (drone_bridge.DRONE_GOAL_ABOVE_SURFACE_M).
+ */
+export const DRONE_GOAL_ABOVE_SURFACE_M = 1.0;
+
+/** The goal click for this robot: a drone flies above the clicked surface. */
+export function droneGoal<T extends { z: number }>(goal: T, robot: FlightRobot | undefined): T {
+  return robot?.flight ? { ...goal, z: goal.z + DRONE_GOAL_ABOVE_SURFACE_M } : goal;
+}

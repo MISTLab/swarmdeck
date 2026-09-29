@@ -77,6 +77,33 @@ export async function postCameraGoal(
     body: JSON.stringify({ u: point.u, v: point.v, explore_if_unknown: exploreIfUnknown })
   });
   if (response.ok) return;
-  const body = (await response.json().catch(() => null)) as { error?: unknown } | null;
-  throw new Error(typeof body?.error === 'string' ? body.error : `camera goal ${response.status}`);
+  const body = (await response.json().catch(() => null)) as { error?: unknown; reason?: unknown } | null;
+  throw new CameraGoalRefusal(
+    typeof body?.error === 'string' ? body.error : `camera goal ${response.status}`,
+    typeof body?.reason === 'string' ? body.reason : null
+  );
+}
+
+/** A camera goal the backend refused: its message, and the reason code when given. */
+export class CameraGoalRefusal extends Error {
+  readonly reason: string | null;
+
+  constructor(message: string, reason: string | null) {
+    super(message);
+    this.name = 'CameraGoalRefusal';
+    this.reason = reason;
+  }
+}
+
+/** A drone refused a camera goal because it is landed: offer to launch it. */
+export function offersTakeoff(refusal: unknown): boolean {
+  return refusal instanceof CameraGoalRefusal && refusal.reason === 'not_flying';
+}
+
+/**
+ * Whether a click on the camera view can be a goal. An armed "Explore here"
+ * waits for a click on the 2D or 3D map: the camera goal has no explore-here.
+ */
+export function cameraTakesGoalClicks(goalMode: boolean, exploreHereRobot: string | null): boolean {
+  return goalMode && exploreHereRobot === null;
 }

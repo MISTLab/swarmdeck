@@ -44,6 +44,7 @@
   import { detectionCatalog } from '$lib/stores/detection.svelte';
   import { actions } from '$lib/api/connection';
   import { postGlobalRasterGoal } from './globalGoal';
+  import { droneGoalRefusal } from '../fleet/flightStatus';
   import { robotDisplayName } from '$lib/robotDisplayName';
   import ReplicaCatalogueSelector from '$lib/components/replicas/ReplicaCatalogueSelector.svelte';
   import ReplicaCatalogueAuto from '$lib/components/replicas/ReplicaCatalogueAuto.svelte';
@@ -499,7 +500,17 @@
     },
     goalTargets: navigateTargets,
     goalScope: () => mapStore.globalOptimizedScope,
-    sendGoal: (id, scope, world) => postGlobalRasterGoal(id, scope, world, fetch, navigation.exploreIfUnknown),
+    sendGoal: (id, scope, world) => {
+      const refusal = droneGoalRefusal(fleet.get(id));
+      if (refusal) {
+        actions.offerTakeoff(id, refusal);
+        return Promise.reject(new Error(refusal));
+      }
+      const exploreHere = navigation.exploreHereRobot === id;
+      if (exploreHere) navigation.clearExploreHere();
+      // A 2D click has no surface height: a drone flies level to it.
+      return postGlobalRasterGoal(id, scope, world, fetch, navigation.exploreIfUnknown, exploreHere);
+    },
     goalRefused: (id, reason) =>
       session.addAlert({
         id: `raster_goal_${id}`,

@@ -36,6 +36,7 @@
   import { ReplicaStreamLoad, type StreamCloud } from './replicaStreamLoad';
   import { CeilingCut } from './ceilingCut';
   import { postLiveReplicaGoal } from './liveReplicaFrame';
+  import { droneGoal, droneGoalRefusal } from '../fleet/flightStatus';
   import { liveTelemetryMapRobot, liveTelemetryTransform } from './liveTelemetry';
   import { Map3DScene } from './Map3DScene';
   import { GaussianFetch } from './gaussianFetch';
@@ -421,8 +422,25 @@
     drawnRobotIds: () => robotsOnMap().map((robot) => robot.robot_id),
     selected: () => fleet.selected,
     canNavigate: (id) => fleet.can(id, 'navigate'),
-    sendGoal: (live, id, goal) =>
-      postLiveReplicaGoal(live.selection, id, live.solutionOrder ?? null, goal, undefined, navigation.exploreIfUnknown),
+    sendGoal: (live, id, goal) => {
+      const robot = fleet.get(id);
+      const refusal = droneGoalRefusal(robot);
+      if (refusal) {
+        actions.offerTakeoff(id, refusal);
+        return Promise.reject(new Error(`${robotDisplayName(id)}: ${refusal}`));
+      }
+      const exploreHere = navigation.exploreHereRobot === id;
+      if (exploreHere) navigation.clearExploreHere();
+      return postLiveReplicaGoal(
+        live.selection,
+        id,
+        live.solutionOrder ?? null,
+        droneGoal(goal, robot),
+        undefined,
+        navigation.exploreIfUnknown,
+        exploreHere
+      );
+    },
     goalFailed: (message) => (error = message),
     cancelGoalMode: () => navigation.cancelGoalMode(),
     finishGoal: (goal) => navigation.finishGoal(goal),

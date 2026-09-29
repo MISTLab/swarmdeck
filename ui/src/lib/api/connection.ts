@@ -5,6 +5,8 @@ import { session } from '$lib/stores/session.svelte';
 import { settings } from '$lib/stores/settings.svelte';
 import { detectionCatalog } from '$lib/stores/detection.svelte';
 import { review } from '$lib/stores/review.svelte';
+import { robotDisplayName } from '$lib/robotDisplayName';
+import { takeoffControl } from '$lib/components/fleet/flightStatus';
 import type { MockFleet } from './mock';
 import { canResetSimulation, fetchJsonWithTimeout, resetRequestId, resetRobotMap } from './resetHttp';
 
@@ -373,6 +375,21 @@ export const actions = {
   resumeScouting(robotId: string) {
     if (!fleet.isEnabled(robotId)) return;
     sendAction({ type: 'flight_command', robot_id: robotId, action: 'resume_scouting' });
+  },
+  /**
+   * A goal was refused because the drone is not flying: offer to launch it.
+   * `droneSaysLanded`: the drone itself refused as landed, which outranks a
+   * flight state the UI has not heard change yet.
+   */
+  offerTakeoff(robotId: string, reason: string, droneSaysLanded = false) {
+    if (!fleet.isEnabled(robotId) || typeof window === 'undefined') return;
+    const robot = fleet.get(robotId);
+    const flight = robot?.flight && droneSaysLanded ? { ...robot.flight, state: 'landed' as const } : robot?.flight;
+    // Only when Take off would be allowed now: not while recharging or unready.
+    if (!robot || !takeoffControl({ online: robot.online, flight }).enabled) return;
+    if (window.confirm(`${robotDisplayName(robotId)}: ${reason}. Take off now? Send the goal again once it flies.`)) {
+      actions.takeoff(robotId);
+    }
   },
   /**
    * Simulation only. The map clears through the ordinary patch path once the

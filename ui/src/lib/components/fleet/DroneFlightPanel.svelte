@@ -1,6 +1,8 @@
 <script lang="ts">
-  import { BatteryCharging, Plane, PlaneLanding, PlaneTakeoff, ScanSearch } from 'lucide-svelte';
+  import { BatteryCharging, Crosshair, Plane, PlaneLanding, PlaneTakeoff, ScanSearch } from 'lucide-svelte';
   import { actions } from '$lib/api/connection';
+  import { fleet } from '$lib/stores/fleet.svelte';
+  import { navigation } from '$lib/stores/navigation.svelte';
   import type { RobotState } from '$lib/types/protocol';
   import {
     flightStateLabel,
@@ -20,6 +22,9 @@
   const tone = $derived(marginTone(flight));
   const recharge = $derived(rechargeLabel(flight));
   const height = $derived(heightLabel(flight.height_m));
+  // "Explore here": the next goal click on the map sends this drone to explore there.
+  const canExploreHere = $derived(robot.online && flight.state === 'flying' && !flight.operator_task);
+  const armed = $derived(navigation.goalMode && navigation.exploreHereRobot === robot.robot_id);
   const button =
     'inline-flex h-6 items-center gap-1 rounded-full bg-surface-3 px-2 text-[9.5px] font-semibold text-fg-muted hover:bg-surface-4 disabled:opacity-40';
 </script>
@@ -72,5 +77,21 @@
     {#if flight.auto_relaunch}
       <span title="Takes off again by itself once recharged">auto relaunch</span>
     {/if}
+    <button
+      class={button}
+      disabled={!canExploreHere && !armed}
+      aria-pressed={armed}
+      title="Click a point on the map: the drone flies there and explores around it, then scouts again"
+      onclick={(e) => {
+        e.stopPropagation();
+        if (armed) {
+          navigation.cancelGoalMode();
+          return;
+        }
+        fleet.focus(robot.robot_id);
+        actions.selectRobots(fleet.selected);
+        navigation.armExploreHere(robot.robot_id);
+      }}
+    ><Crosshair class="h-3 w-3" />{armed ? 'Click a point on the map' : 'Explore here'}</button>
   </div>
 </div>

@@ -290,7 +290,8 @@ export async function postLiveReplicaGoal(
   displayedSolutionOrder: [number, number] | null,
   goal: { x: number; y: number; z: number; yaw: number },
   signal?: AbortSignal,
-  exploreIfUnknown = false
+  exploreIfUnknown = false,
+  exploreHere = false
 ): Promise<void> {
   const response = await fetch(`/api/autonomy/replicas/components/live/${encodeURIComponent(selection.sessionId)}/goal`, {
     method: 'POST',
@@ -301,7 +302,9 @@ export async function postLiveReplicaGoal(
       component_id: selection.componentId,
       solution_order: solutionOrder(displayedSolutionOrder, true),
       goal,
-      explore_if_unknown: exploreIfUnknown
+      explore_if_unknown: exploreIfUnknown,
+      // A drone's "Explore here"; ordinary goals keep their exact body.
+      ...(exploreHere ? { explore_here: true } : {})
     }),
     signal
   });
