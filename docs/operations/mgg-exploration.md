@@ -392,8 +392,15 @@ exist only with a surveyed deployment frame
   `peer_yield_max_consecutive` of them without progress, or more than
   `peer_yield_max_total` since the last goal success, end in **EXPLORE
   BLOCKED** (see the peer-stop budget under [Interface checked](#interface-checked)
-  above). In Navigate/Return Home a yield still counts as a failed movement
-  attempt against the shared budget, so repeated yields end in a failed goal.
+  above). In Navigate/Return Home a yield also never spends a physical
+  movement attempt, including when its recovery retries a stale plan. The
+  objective has its own `peer_yield_max_total` (18, bounded to 0–1000, in the
+  planning config): the 19th counted stop fails it with
+  `objective blocked after 19 peer stops: <peer reason>`. A new objective claim
+  resets this count; progress and a DEPARTURE_FIRST leg's success do not.
+  There is no consecutive-stop budget for these single-goal objectives.
+  Physical failures retain their `controller_replan_max_attempts` budget
+  (default 2), and each recovery retains its existing deadline.
   Waiting a turn to depart is not a failure: it holds and replans without
   spending either budget (a robot in a chain of n close robots waits n − 1
   turns), up to
@@ -402,12 +409,12 @@ exist only with a surveyed deployment frame
   for Navigate/Return Home). The cap is charged the wait actually held (the
   hold, or the controller backoff when that is longer), and a wait of
   nothing (`peer_yield_hold_s` and the backoff both zero) counts as an
-  ordinary peer stop in exploration (a movement attempt in Navigate/Return
-  Home). Beyond the cap a further wait counts the same way, so a peer that
+  ordinary peer stop in both exploration and Navigate/Return Home. Beyond
+  the cap a further wait counts the same way, so a peer that
   keeps moving nearby cannot hold a robot forever. A
-  terminal failure of a Navigate/Return Home goal (the cap reached with the
-  budget spent, for example while a recovery holds) takes the goal from any
-  recovery already under way: it neither replans nor submits a route, which
+  terminal failure of a Navigate/Return Home goal (a physical failure with
+  its physical budget spent, for example while a recovery holds) takes the
+  goal from any recovery already under way: it neither replans nor submits a route, which
   the bridge also refuses under its goal lock. A lost-monitoring latch on the
   goal makes an exploration yield terminal, as for controller-class
   failures. Every cancelled route handle of the goal's generation is kept

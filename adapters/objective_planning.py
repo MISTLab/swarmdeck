@@ -681,8 +681,9 @@ class MggObjectivePlanning:
     ):
         """Replan ``generation``'s route after ``hold_s``; an ``uncounted``
         peer recovery spends ``charge_s`` of priority waiting time,
-        not a movement attempt, including across stale-plan retries. A ``departed`` one, after a departure leg
-        reached its refuge, requests the objective at once, uncounted.
+        not a movement attempt, including across stale-plan retries. A
+        ``departed`` one, after a departure leg reached its refuge, requests
+        the objective at once, uncounted.
         True when this call started the recovery."""
         with self._lock:
             if self._recovery_thread is not None or not self._owns(generation):
