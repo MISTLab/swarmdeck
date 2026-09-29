@@ -1372,6 +1372,7 @@ def test_return_home_three_peer_yields_reach_home_without_physical_attempts(
         assert (route.poses[-1].x, route.poses[-1].y) == (-3.0, 2.0)
     bridge.nav_status = "succeeded"
     planner.tick()
+    assert planner._completed_route is planner._active_route[1]
     assert (
         planner.decorate_state({"nav_status": "succeeded"})["nav_status"] == "succeeded"
     )
