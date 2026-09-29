@@ -58,6 +58,9 @@ def ground_point(value: Any) -> dict[str, Any] | None:
         }
     if isinstance(value.get("camera_goal_reason"), str):
         point["camera_goal_reason"] = value["camera_goal_reason"]
+    if isinstance(value.get("camera_goal_refusal"), str):
+        # A drone's own words for a `busy` refusal, shown to the operator.
+        point["camera_goal_refusal"] = value["camera_goal_refusal"][:200]
     return point
 
 

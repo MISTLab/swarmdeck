@@ -1882,6 +1882,16 @@ class DroneBridge(RobotBridge):
             if top is not None and abs(position["z"] - top) <= CAMERA_TOP_TOLERANCE_M
             else "side"
         )
+        # The flight state first: a drone that cannot take a route now gets
+        # no goal, and one that has never flown has no ground to place it on.
+        refusal = self.supervisor.route_refusal("navigate")
+        if refusal is not None:
+            if self.supervisor.state == LANDED:
+                position["camera_goal_reason"] = "not_flying"
+            else:
+                position["camera_goal_reason"] = "busy"
+                position["camera_goal_refusal"] = refusal
+            return
         target_z = (
             top + DRONE_GOAL_ABOVE_SURFACE_M
             if position["surface"] == "top"

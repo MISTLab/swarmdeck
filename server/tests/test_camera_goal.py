@@ -514,6 +514,31 @@ def test_a_drone_camera_goal_without_finite_height_is_refused(fleet, z):
             "no_safe_height",
             "No safe height there",
         ),
+        (
+            {"camera_goal_reason": "not_flying"},
+            "not_flying",
+            "Landed: take off first",
+        ),
+        # The flight state outranks the geometry: no z from a landed drone.
+        (
+            {"camera_goal_reason": "not_flying", "z": None},
+            "not_flying",
+            "Landed: take off first",
+        ),
+        (
+            {
+                "camera_goal_reason": "busy",
+                "camera_goal_refusal": "the drone is returning home",
+            },
+            "busy",
+            "The drone is returning home",
+        ),
+        ({"camera_goal_reason": "busy"}, "busy", "The drone is busy"),
+        (
+            {"camera_goal_reason": "busy", "camera_goal_refusal": 7},
+            "busy",
+            "The drone is busy",
+        ),
     ],
 )
 def test_drone_camera_refusals_have_specific_bodies(fleet, extra, reason, message):

@@ -3969,6 +3969,162 @@ def test_drone_camera_goal_at_a_lidar_seen_lower_wall(
         )
 
 
+def camera_goal_through_the_adapter_session(
+    bridge, sim_module, monkeypatch, *, before_objective=None
+):
+    """Click the camera: the real server endpoint, the adapter's session,
+    projection and objective handling. Only the depth sample is faked.
+    Returns the endpoint's response, the command types the server sent, and
+    the objectives the planner claimed."""
+    import asyncio
+
+    from adapters.session import dispatch_command
+    from swarmdeck_server.api import pixel_projection, state, teleop_routes
+    from swarmdeck_server.fleet.registry import Registry
+
+    claims = []
+    bridge.objective_planner = MagicMock(
+        frame=None,
+        claim_objective=lambda *args, **kwargs: claims.append(args),
+        execute_claimed=lambda owned: claims.append(owned),
+    )
+    fake_camera_hit(monkeypatch, sim_module, bridge, 3.0, 0.0, 0.0)
+    bridge._pixel_projection_lock = threading.Lock()
+    bridge._pixel_projections_in_flight = 0
+    bridge._depth_is_fresh = lambda: True
+    sent = []
+
+    async def to_server(message):
+        assert message["type"] == "pixel_projection"
+        pixel_projection.resolve_pixel_projection(message)
+
+    class Socket:
+        async def send_json(self, message):
+            sent.append(message["type"])
+            if message["type"] == "plan_objective" and before_objective:
+                before_objective()
+            loop = asyncio.get_running_loop()
+            await dispatch_command(bridge, message, loop, to_server)
+
+    registry = Registry()
+    registry.hello(
+        {
+            "robot_id": "robot_4",
+            "coordinate_frame": "merged",
+            "capabilities": ["navigate", "plan_objective", "project_pixel", "flight"],
+        },
+        Socket(),
+    )
+    monkeypatch.setattr(state, "registry", registry)
+    monkeypatch.setattr(teleop_routes, "navigation_goal_refusal", lambda rid: None)
+    monkeypatch.setattr(state.events, "log", lambda *args, **kwargs: None)
+
+    class Request:
+        async def json(self):
+            return {"u": 0.5, "v": 0.5}
+
+    response = asyncio.run(teleop_routes.post_robot_camera_goal("robot_4", Request()))
+    return response, sent, claims
+
+
+@pytest.mark.parametrize("known_ground", [True, False])
+def test_a_landed_drones_camera_goal_is_refused_as_not_flying(
+    drone_module, sim_module, monkeypatch, known_ground
+):
+    """Refused before any goal is computed: a drone that has never flown has
+    no ground to place one over, and must not read "No safe height there"."""
+    import json
+
+    bridge = make_bridge(drone_module, sim_module, state=LANDED)
+    bridge.base_height = 0.125
+    bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "z": 0.125, "yaw": 0.0}
+    bridge._level_ground = 0.0 if known_ground else None
+    assert bridge.supervisor.takeoff_ground_z is None
+    response, sent, claims = camera_goal_through_the_adapter_session(
+        bridge, sim_module, monkeypatch
+    )
+    assert response.status_code == 422
+    assert json.loads(response.body) == {
+        "error": "Landed: take off first",
+        "reason": "not_flying",
+    }
+    assert sent == ["project_pixel"] and claims == []
+
+
+def test_a_never_flown_drone_taking_off_refuses_a_camera_goal_as_busy(
+    drone_module, sim_module, monkeypatch
+):
+    import json
+
+    from adapters.flight_state import TAKING_OFF
+
+    bridge = make_bridge(drone_module, sim_module, state=TAKING_OFF)
+    bridge.base_height = 0.125
+    bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "z": 0.4, "yaw": 0.0}
+    assert bridge._level_ground is None
+    response, sent, claims = camera_goal_through_the_adapter_session(
+        bridge, sim_module, monkeypatch
+    )
+    assert response.status_code == 422
+    assert json.loads(response.body) == {
+        "error": "The drone is taking off",
+        "reason": "busy",
+    }
+    assert sent == ["project_pixel"] and claims == []
+
+
+def test_a_drone_landing_after_its_camera_goal_raises_a_readable_alert(
+    drone_module, sim_module, monkeypatch
+):
+    """The UI's and the projection's view of the flight can both be stale:
+    a drone that lands between the projection and the objective refuses the
+    objective itself, and the operator reads why in its flight alert."""
+    import asyncio
+
+    from swarmdeck_server.api import state
+
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.base_height = 0.125
+    bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "z": 1.3, "yaw": 0.0}
+    bridge._level_ground = 0.0
+
+    def lands():
+        bridge.supervisor._machine.state = LANDED
+        bridge._last_landed_clear = None
+
+    response, sent, claims = camera_goal_through_the_adapter_session(
+        bridge, sim_module, monkeypatch, before_objective=lands
+    )
+    # The server handed the drone the goal; the drone itself refused it.
+    assert response["ok"] is True
+    assert sent == ["project_pixel", "plan_objective"]
+    assert claims == []
+    alerts = bridge.state()["flight"]["alerts"]
+    assert {
+        "code": "objective_refused",
+        "level": "warn",
+        "message": LANDED_REASON,
+    } in alerts
+
+    raised = []
+
+    async def raise_alert(alert_id, level, kind, message, robot_id=None, detail=None):
+        raised.append((alert_id, level, kind, message, robot_id))
+
+    monkeypatch.setattr(state, "raise_alert", raise_alert)
+    monkeypatch.setattr(state, "_flight_alerts", {})
+    robot = state.registry.robots["robot_4"]
+    robot.flight = {"alerts": alerts}
+    asyncio.run(state.sync_flight_alerts(robot))
+    assert (
+        "flight_robot_4_objective_refused",
+        "warn",
+        "flight",
+        "the drone is landed; take off first",
+        "robot_4",
+    ) in raised
+
+
 def test_a_drone_camera_goal_uses_the_pose_its_hit_was_projected_from(
     drone_module, sim_module, monkeypatch
 ):

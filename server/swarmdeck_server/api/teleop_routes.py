@@ -231,7 +231,7 @@ async def post_robot_camera_goal(robot_id: str, request: Request) -> Any:
         goal, reason = drone_camera_goal(point)
         if goal is None:
             return JSONResponse(
-                {"error": DRONE_CAMERA_REFUSALS[reason], "reason": reason},
+                {"error": drone_camera_refusal(reason, point), "reason": reason},
                 status_code=422,
             )
     else:
@@ -292,7 +292,20 @@ DRONE_CAMERA_REFUSALS = {
     "no_height": "No height at the click",
     "too_close": "Too close to what you clicked",
     "no_safe_height": "No safe height there",
+    # The adapter's flight state: landed, or busy taking off, landing or
+    # flying home (its own words in `camera_goal_refusal`).
+    "not_flying": "Landed: take off first",
+    "busy": "The drone is busy",
 }
+
+
+def drone_camera_refusal(reason: str, point: dict[str, Any]) -> str:
+    """The operator's message for a refused drone camera goal."""
+    text = point.get("camera_goal_refusal")
+    if reason == "busy" and isinstance(text, str) and text.strip():
+        text = text.strip()
+        return text[0].upper() + text[1:]
+    return DRONE_CAMERA_REFUSALS[reason]
 
 
 def drone_camera_goal(
@@ -302,7 +315,10 @@ def drone_camera_goal(
 
     Only the adapter can classify the surface and sample the height band and
     ceiling at the backed-off XY. Old adapters without that answer fail closed.
+    The flight state outranks the geometry: a landed or busy drone says so.
     """
+    if point.get("camera_goal_reason") in ("not_flying", "busy"):
+        return None, point["camera_goal_reason"]
     try:
         if not math.isfinite(float(point["z"])):
             return None, "no_height"
