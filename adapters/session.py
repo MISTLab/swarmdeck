@@ -193,6 +193,11 @@ async def dispatch_command(
                         return
                 with getattr(bridge, "_goal_lock", nullcontext()):
                     if command_matches_map_epoch(bridge, msg):
+                        refusal = getattr(bridge, "exploration_refusal", None)
+                        reason = refusal() if callable(refusal) else None
+                        if reason is not None:
+                            _emit(bridge, "warning", f"Exploration refused: {reason}")
+                            return
                         exploration.start()
             else:
                 _take_exploration_over(bridge, exploration)

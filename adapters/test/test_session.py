@@ -41,13 +41,16 @@ def test_a_legacy_reset_command_is_ignored():
     assert calls == []
 
 
-def test_explore_command_binds_common_run_before_start():
+@pytest.mark.parametrize("optional_hook", [False, True])
+def test_explore_command_binds_common_run_before_start(optional_hook):
     calls = []
     coordinator = SimpleNamespace(begin_run=lambda *args: calls.append(("run", *args)))
     explorer = SimpleNamespace(
         coordinator=coordinator, active=False, start=lambda: calls.append(("start",))
     )
     bridge = SimpleNamespace(exploration=explorer)
+    if optional_hook:
+        bridge.exploration_refusal = None
 
     async def run():
         await dispatch_command(
@@ -68,6 +71,37 @@ def test_explore_command_binds_common_run_before_start():
     coordinator.run_id = "previous"
     asyncio.run(run())
     assert calls == [("run", "shared", ["r0", "r1"]), ("start",)]
+
+
+def test_exploration_refusal_holds_goal_lock_and_does_not_start(capsys):
+    from unittest.mock import Mock
+
+    lock = threading.Lock()
+    held = []
+
+    def refusal():
+        acquired = lock.acquire(blocking=False)
+        held.append(not acquired)
+        if acquired:
+            lock.release()
+        return "the drone is returning home"
+
+    explorer = SimpleNamespace(start=Mock())
+    bridge = SimpleNamespace(
+        _goal_lock=lock, exploration=explorer, exploration_refusal=refusal
+    )
+
+    async def run():
+        await dispatch_command(
+            bridge,
+            {"type": "explore", "enabled": True},
+            asyncio.get_running_loop(),
+        )
+
+    asyncio.run(run())
+    assert held == [True]
+    explorer.start.assert_not_called()
+    assert "the drone is returning home" in capsys.readouterr().out
 
 
 def test_home_objective_stops_exploration_before_dispatching_home():

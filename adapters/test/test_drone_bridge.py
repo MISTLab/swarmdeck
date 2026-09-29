@@ -544,8 +544,9 @@ def test_refused_return_home_never_flies_after_takeoff(
     assert not planner.execute_claimed(claim)
 
 
-def test_navigate_during_return_keeps_flying_home_and_lands(
-    drone_module, sim_module, monkeypatch
+@pytest.mark.parametrize("command", ["navigate", "explore"])
+def test_refused_command_during_return_keeps_flying_home_and_lands(
+    drone_module, sim_module, monkeypatch, command
 ):
     import asyncio
     from types import SimpleNamespace
@@ -598,8 +599,9 @@ def test_navigate_during_return_keeps_flying_home_and_lands(
         await dispatch_command(
             bridge,
             {
-                "type": "plan_objective",
+                "type": "explore" if objective == "explore" else "plan_objective",
                 "objective": objective,
+                "enabled": True,
                 "goal": {"x": 9.0, "y": 2.0, "z": 1.3},
                 "mission_id": current["mission_id"],
                 "robot_map_epoch": 0,
@@ -614,12 +616,20 @@ def test_navigate_during_return_keeps_flying_home_and_lands(
     assert isinstance(route, EgoRoute)
     bridge._publish_ego_cancel.assert_not_called()
 
-    asyncio.run(dispatch("navigate"))
+    if command == "explore":
+        explorer, _status, _empty_path = real_exploration(bridge)
+        explorer.bridge = bridge
+        bridge.exploration = explorer
+        assert not explorer.active
+    asyncio.run(dispatch(command))
     assert bridge._goal_generation == generation
     assert bridge._goal_handle is route and bridge.nav_status == "active"
     assert bridge._return_generation == generation
     bridge._publish_ego_cancel.assert_not_called()
-    assert client.call_async.call_count == 1, "refused navigate must not reach MGG"
+    assert client.call_async.call_count == 1, "refused command must not reach MGG"
+    if command == "explore":
+        assert not explorer.active
+        explorer.start_client.call_async.assert_not_called()
     assert any(
         "the drone is returning home" in call.args[0]
         for call in bridge.node.get_logger().warning.call_args_list
@@ -638,6 +648,24 @@ def test_navigate_during_return_keeps_flying_home_and_lands(
         bridge._flight_tick()
     assert bridge.supervisor.state == LANDED
     bridge._publish_arm.assert_called_with(False)
+
+
+@pytest.mark.parametrize(
+    "state, reason",
+    [
+        ("landed", None),
+        ("taking_off", None),
+        ("flying", None),
+        ("returning", "the drone is returning home"),
+        ("landing", "the drone is landing"),
+        ("emergency_landing", "the drone is landing"),
+    ],
+)
+def test_exploration_refusal_preserves_takeoff_and_landed_behavior(
+    drone_module, sim_module, state, reason
+):
+    bridge = make_bridge(drone_module, sim_module, state=state)
+    assert bridge.exploration_refusal() == reason
 
 
 @pytest.mark.parametrize("configured", [False, True])

@@ -118,7 +118,14 @@ from adapters.drone_teleop import TeleopSetpoint, teleop_command
 from adapters.drone_retreat import BreadcrumbRetreat
 from adapters.ego_route import ARRIVED, EGO_STARTING, FAILED, NEXT, EgoRoute
 from adapters.ego_route import ego_waypoints, plan_cruise_equivalent_m
-from adapters.flight_state import AIRBORNE, FLYING, LANDED, RETURNING
+from adapters.flight_state import (
+    AIRBORNE,
+    EMERGENCY_LANDING,
+    FLYING,
+    LANDED,
+    LANDING,
+    RETURNING,
+)
 from adapters.planner_config import Reconciler, planner_config_for, same
 from adapters.flight_supervisor import (
     Arm,
@@ -739,6 +746,15 @@ class DroneBridge(RobotBridge):
         self._objectives[generation] = objective
         while len(self._objectives) > OBJECTIVES_REMEMBERED:
             del self._objectives[next(iter(self._objectives))]
+
+    def exploration_refusal(self) -> str | None:
+        """Preserve a return or descent before an Explore-on can cancel it.
+        Landed and taking-off exploration behavior is unchanged."""
+        if self.supervisor.state == RETURNING:
+            return "the drone is returning home"
+        if self.supervisor.state in (LANDING, EMERGENCY_LANDING):
+            return "the drone is landing"
+        return None
 
     def objective_refusal(self, objective: str) -> str | None:
         """Session pre-claim hook, under the goal lock: preserve a route
