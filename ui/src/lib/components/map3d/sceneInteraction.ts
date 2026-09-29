@@ -10,6 +10,8 @@ export interface InteractionScene {
   pitch: number;
   panBy(dx: number, dy: number): void;
   groundAt(ndc: NDC): XYZ | null;
+  /** The displayed terrain surface the pointer's ray meets, or null. */
+  surfaceAt(ndc: NDC): XYZ | null;
   robotAt(ndc: NDC): string | null;
   detectionAt(ndc: NDC): string | null;
   /** The goal cursor ring that follows the pointer in goal mode. */
@@ -42,7 +44,13 @@ export interface SceneInteractionHost<S> {
   drawnRobotIds(): string[];
   selected(): readonly string[];
   canNavigate(robotId: string): boolean;
-  sendGoal(context: LiveGoalContext<S>, robotId: string, goal: XYZ & { yaw: number }): Promise<void>;
+  /** `goal` is the ground pick; `surface`, the displayed surface the click hit (a drone's goal). */
+  sendGoal(
+    context: LiveGoalContext<S>,
+    robotId: string,
+    goal: XYZ & { yaw: number },
+    surface: XYZ | null
+  ): Promise<void>;
   goalFailed(message: string): void;
   cancelGoalMode(): void;
   finishGoal(goal: XY): void;
@@ -147,7 +155,7 @@ export class SceneInteraction<S> {
       const hit = scene.groundAt(ndc);
       if (hit) {
         // A goal refused before sending leaves the reticle to the next hover.
-        if (live && !(await this.sendGoal(live, hit))) return;
+        if (live && !(await this.sendGoal(live, hit, scene.surfaceAt(ndc)))) return;
         if (!live) host.cancelGoalMode();
         scene.reticle.visible = false;
         host.requestRender();
@@ -172,7 +180,7 @@ export class SceneInteraction<S> {
   }
 
   /** False when the goal was refused before anything was sent. */
-  private async sendGoal(live: LiveGoalContext<S>, hit: XYZ): Promise<boolean> {
+  private async sendGoal(live: LiveGoalContext<S>, hit: XYZ, surface: XYZ | null): Promise<boolean> {
     const host = this.host;
     if (!live.solutionOrderKnown || live.solutionOrder === undefined) {
       host.cancelGoalMode();
@@ -185,7 +193,7 @@ export class SceneInteraction<S> {
     }
     try {
       for (const id of targets) {
-        await host.sendGoal(live, id, { x: hit.x, y: hit.y, z: hit.z, yaw: 0 });
+        await host.sendGoal(live, id, { x: hit.x, y: hit.y, z: hit.z, yaw: 0 }, surface);
       }
       host.finishGoal({ x: hit.x, y: hit.y });
     } catch (reason) {

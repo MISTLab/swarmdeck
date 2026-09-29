@@ -108,3 +108,18 @@ export const DRONE_GOAL_ABOVE_SURFACE_M = 1.0;
 export function droneGoal<T extends { z: number }>(goal: T, robot: FlightRobot | undefined): T {
   return robot?.flight ? { ...goal, z: goal.z + DRONE_GOAL_ABOVE_SURFACE_M } : goal;
 }
+
+/**
+ * A 3D map click as a goal for this robot. A drone flies
+ * DRONE_GOAL_ABOVE_SURFACE_M above the displayed surface the click hit, at
+ * the hit (null when it hit none); any other robot goes to the ground pick.
+ */
+export function mapClickGoal<T extends { x: number; y: number; z: number; yaw: number }>(
+  ground: T,
+  surface: { x: number; y: number; z: number } | null,
+  robot: FlightRobot | undefined
+): T | { x: number; y: number; z: number; yaw: number } | null {
+  if (!robot?.flight) return ground;
+  if (!surface) return null;
+  return droneGoal({ x: surface.x, y: surface.y, z: surface.z, yaw: ground.yaw }, robot);
+}

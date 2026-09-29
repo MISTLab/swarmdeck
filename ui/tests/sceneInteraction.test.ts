@@ -15,6 +15,7 @@ interface Options {
   replica?: 'none' | 'live' | 'readonly';
   solutionOrderKnown?: boolean;
   ground?: { x: number; y: number; z: number } | null;
+  surface?: { x: number; y: number; z: number } | null;
   robotAt?: string | null;
   detectionAt?: string | null;
   detectionSelected?: string | null;
@@ -32,6 +33,7 @@ function harness(options: Options = {}) {
     pitch: 1,
     panBy: (dx, dy) => log(`pan ${dx},${dy}`),
     groundAt: () => (options.ground === undefined ? { x: 1, y: 2, z: 0.5 } : options.ground),
+    surfaceAt: () => (options.surface === undefined ? { x: 1.5, y: 2, z: 2.2 } : options.surface),
     robotAt: () => options.robotAt ?? null,
     detectionAt: () => options.detectionAt ?? null,
     reticle: { visible: false, position: { set: (x, y, z) => reticlePositions.push([x, y, z]) } }
@@ -52,9 +54,10 @@ function harness(options: Options = {}) {
     drawnRobotIds: () => options.drawn ?? ['r0', 'r1'],
     selected: () => options.selected ?? ['r0', 'r1'],
     canNavigate: (id) => id !== 'r1',
-    sendGoal: async (live: Live, id, goal) => {
+    sendGoal: async (live: Live, id, goal, surface) => {
       if (id === options.refuse) throw new Error('stale solution order');
       log(`goal ${live.selection} ${id} ${goal.x},${goal.y},${goal.z},${goal.yaw}`);
+      if (surface) log(`surface ${surface.x},${surface.y},${surface.z}`);
     },
     goalFailed: (message) => log(`failed ${message}`),
     cancelGoalMode: () => log('cancel'),
@@ -127,7 +130,12 @@ test('a goal on a live replica goes to the drawn robots that can navigate, then 
   const { calls, click, scene } = harness({ goalMode: true, replica: 'live', selected: ['r0', 'r1', 'r9'] });
   scene.reticle.visible = true;
   await click();
-  assert.deepEqual(calls.slice(2), ['goal component:ab r0 1,2,0.5,0', 'finish 1,2', 'render']);
+  assert.deepEqual(calls.slice(2), [
+    'goal component:ab r0 1,2,0.5,0',
+    'surface 1.5,2,2.2',
+    'finish 1,2',
+    'render'
+  ]);
   assert.equal(scene.reticle.visible, false);
 });
 
@@ -165,4 +173,10 @@ test('a cancelled pointer never clicks', async () => {
 
 test('live goal qualification needs a drawn robot that can navigate', () => {
   assert.deepEqual(liveGoalTargets(['a', 'b', 'c'], ['a', 'b'], (id) => id !== 'b'), ['a']);
+});
+
+test('a goal click with no displayed surface under it still reaches the host, without one', async () => {
+  const { calls, click } = harness({ goalMode: true, replica: 'live', surface: null });
+  await click();
+  assert.deepEqual(calls.slice(2), ['goal component:ab r0 1,2,0.5,0', 'finish 1,2', 'render']);
 });

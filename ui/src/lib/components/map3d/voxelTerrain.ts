@@ -39,6 +39,17 @@ export class VoxelTerrain {
     setColorMode(mode: Map3DColorMode) { if (mode === this.colorMode)
         return; this.colorMode = mode; this.points.colorMode.value = { elevation: 0, robot: 1, camera: 2 }[mode]; for (const t of this.tiles.values())
         this.recolor(t); }
+    /**
+     * The nearest displayed terrain surface along `raycaster`'s ray: the voxel
+     * boxes, or the triangle mesh in mesh mode (the voxels stand for the same
+     * surface under points and gaussians), skipping what the ceiling cut
+     * clips away. Null when the ray meets none.
+     */
+    surfaceHit(raycaster: THREE.Raycaster): THREE.Vector3 | null {
+        const shown = [...this.tiles.values()].map((t) => (this.renderMode === 'mesh' ? t.mesh : t.voxel));
+        const hit = raycaster.intersectObjects(shown, false).find((h) => this.ceilingClipPlane.distanceToPoint(h.point) >= -1e-6);
+        return hit ? hit.point.clone() : null;
+    }
     getGroundZ(x: number, y: number) { const k = `${Math.floor(x / 0.5)},${Math.floor(y / 0.5)}`, values = this.ground.get(k); return values?.size ? Math.min(...values.values()) : 0; }
     private remove(key: string) {
         const t = this.tiles.get(key);
