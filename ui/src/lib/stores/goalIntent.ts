@@ -34,9 +34,16 @@ export function leaveGoalMode(state: GoalModeState) {
   state.exploreHereRobot = null;
 }
 
-/** Snapshot a goal click as it starts. */
+/**
+ * Snapshot a goal click as it starts. An Explore here arming is one-shot:
+ * this click takes it whole and goal mode ends at once, so another click
+ * before this one's requests are answered is no goal click. The snapshot
+ * keeps the arming's count, so this click's own end stays scoped to it.
+ */
 export function beginGoal(state: GoalModeState): GoalIntent {
-  return { armed: state.armed, exploreHereRobot: state.goalMode ? state.exploreHereRobot : null };
+  const intent = { armed: state.armed, exploreHereRobot: state.goalMode ? state.exploreHereRobot : null };
+  if (intent.exploreHereRobot !== null) leaveGoalMode(state);
+  return intent;
 }
 
 /**

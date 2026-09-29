@@ -32,3 +32,18 @@ test('a click ends the goal mode it started in, and only that one', () => {
   endGoal(state, explore, { x: 3, y: 4 });
   assert.deepEqual(state, { goalMode: false, exploreHereRobot: null, armed: 2, lastTarget: { x: 3, y: 4 } });
 });
+
+test('the first click takes an Explore here arming whole; its end stays scoped', () => {
+  const state = idle();
+  armExploreHere(state, 'drone');
+  const explore = beginGoal(state);
+  assert.deepEqual(explore, { armed: 1, exploreHereRobot: 'drone' });
+  assert.deepEqual([state.goalMode, state.exploreHereRobot], [false, null]);
+  // A second click from the same arming is no longer in goal mode.
+  assert.deepEqual(beginGoal(state), { armed: 1, exploreHereRobot: null });
+  // A newer arming is neither consumed nor ended by the first click's end.
+  armExploreHere(state, 'drone');
+  endGoal(state, explore, { x: 1, y: 2 });
+  endGoal(state, explore);
+  assert.deepEqual([state.goalMode, state.exploreHereRobot, state.armed], [true, 'drone', 2]);
+});
