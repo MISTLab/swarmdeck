@@ -159,6 +159,10 @@ SETPOINT_WAITING_REASON = (
 ODOMETRY_STALE_S = 0.5
 # EGO goals are moved at least this far from lidar-seen walls (drone_clearance).
 WALL_CLEARANCE_M = 1.0
+# Camera goals back off on the approach ray before sampling the safe band.
+CAMERA_GOAL_CLEARANCE_M = 0.2
+CAMERA_TOP_TOLERANCE_M = 0.15
+DRONE_GOAL_ABOVE_SURFACE_M = 1.0
 # The level the drone is on (drone_bridge._level_from_scan): the highest
 # surface of this scan below its underside, at most the band's top plus
 # LEVEL_DEPTH_MARGIN_M below it, within the band's top plus
@@ -1873,9 +1877,86 @@ class DroneBridge(RobotBridge):
             bbox, image_header, polygon, with_height=with_height
         )
         if position is not None and with_height and "height" in position:
-            ground = self.map_pose().get("z", 0.0) - self.base_height
+            pose = self.map_pose()
+            ground = pose.get("z", 0.0) - self.base_height
             position["z"] = round(ground + position["height"], 3)
+            top = self.ground.top(position["x"], position["y"])
+            position["surface"] = (
+                "top"
+                if top is not None
+                and abs(position["z"] - top) <= CAMERA_TOP_TOLERANCE_M
+                else "side"
+            )
+            target_z = (
+                top + DRONE_GOAL_ABOVE_SURFACE_M
+                if position["surface"] == "top"
+                else position["z"]
+            )
+            goal, refusal = self._camera_goal(position, pose, target_z)
+            if goal is not None:
+                position["camera_goal"] = goal
+            else:
+                position["camera_goal_reason"] = refusal
         return position, reason
+
+    def _camera_goal(self, hit, pose, target_z):
+        """Back off and clamp on the adapter, where the map and band live.
+
+        The server must keep this complete goal: recomputing XY from newer
+        telemetry would apply a safe height at a different ground/ceiling cell.
+        """
+        corners = [math.hypot(x, y) for x, y in self.cfg.get("footprint", ())]
+        radius = max(corners) if corners else self.flight_config.footprint_radius_m
+        dx, dy = hit["x"] - pose["x"], hit["y"] - pose["y"]
+        distance = math.hypot(dx, dy)
+        kept = distance - (radius + CAMERA_GOAL_CLEARANCE_M)
+        if not math.isfinite(kept) or kept < 0.0:
+            return None, "too_close"
+        x, y = pose["x"] + dx * kept / distance, pose["y"] + dy * kept / distance
+        ground = self._ground_under(x, y, target_z)
+        if ground is None:
+            return None, "no_safe_height"
+        low, high = self._base_height_band()
+        low += ground + SCOUT_BAND_MARGIN_M
+        high += ground - SCOUT_BAND_MARGIN_M
+        # Count cells intersecting the footprint, not only their centres.
+        # Their bottom faces bound the ceiling, keeping the body's top and
+        # the same safety margin below even a cell at the footprint's edge.
+        cell = self.obstacles.cell_m
+        cells = self.obstacles.near(
+            x,
+            y,
+            ground,
+            radius + cell / math.sqrt(2),
+            high
+            - ground
+            + self.flight_config.base_height_m
+            + SCOUT_BAND_MARGIN_M
+            + cell,
+        )
+        bottoms = cells[:, 2] - cell / 2
+        ceilings = bottoms[bottoms > ground + 0.3]
+        if len(ceilings):
+            high = min(
+                high,
+                float(ceilings.min())
+                - self.flight_config.base_height_m
+                - SCOUT_BAND_MARGIN_M,
+            )
+        if hit["surface"] == "side" and hit["z"] > pose["z"]:
+            # The depth camera may see a roof before the lidar does. Treat
+            # any upper side hit conservatively as a possible ceiling.
+            high = min(
+                high, hit["z"] - self.flight_config.base_height_m - SCOUT_BAND_MARGIN_M
+            )
+        if not all(math.isfinite(v) for v in (low, high, target_z)) or low > high:
+            return None, "no_safe_height"
+        return {
+            "x": x,
+            "y": y,
+            "z": min(max(target_z, low), high),
+            "yaw": math.atan2(dy, dx),
+        }, None
 
     def navigation_ready(self) -> bool:
         planner = getattr(self, "objective_planner", None)

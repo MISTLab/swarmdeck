@@ -31,7 +31,7 @@ class ProjectionUndelivered(Exception):
     """The robot has no command connection for the request."""
 
 
-def ground_point(value: Any) -> dict[str, float] | None:
+def ground_point(value: Any) -> dict[str, Any] | None:
     """Finite (x, y), plus optional floor-relative `height` and navigation `z`."""
     if not isinstance(value, dict):
         return None
@@ -49,12 +49,21 @@ def ground_point(value: Any) -> dict[str, float] | None:
             continue
         if math.isfinite(coordinate):
             point[key] = coordinate
+    if value.get("surface") in ("top", "side"):
+        point["surface"] = value["surface"]
+    if isinstance(value.get("camera_goal"), dict):
+        # The flight goal validator checks these values before dispatch.
+        point["camera_goal"] = {
+            key: value["camera_goal"].get(key) for key in ("x", "y", "z", "yaw")
+        }
+    if isinstance(value.get("camera_goal_reason"), str):
+        point["camera_goal_reason"] = value["camera_goal_reason"]
     return point
 
 
 async def project_pixel(
     registry, robot_id: str, u: float, v: float
-) -> tuple[dict[str, float] | None, str | None]:
+) -> tuple[dict[str, Any] | None, str | None]:
     """The robot's ground point under normalized video point (u, v).
 
     Returns `(point, None)`, or `(None, reason)` without valid depth.

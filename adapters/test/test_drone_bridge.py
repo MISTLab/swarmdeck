@@ -3760,3 +3760,160 @@ def test_a_camera_hit_reports_its_navigation_frame_height(
     assert reason is None
     # base_link at 1.3, floor reference at 1.175, hit 3 m below that.
     assert position["z"] == pytest.approx(1.3 - 0.125 - 3.0)
+
+
+@pytest.mark.parametrize(
+    "hit_z,ground_z,ceiling,expected_z,surface,refusal",
+    [
+        (0.6, 0.0, None, 1.075, "side", None),  # lower wall
+        (0.0, 0.0, None, 1.075, "top", None),  # wall's foot
+        (-4.0, -4.0, None, -2.925, "top", None),  # pit bottom
+        (3.0, 0.0, (4.75, 0.0, 2.0), 1.725, "side", None),  # roof at footprint edge
+        (3.0, 0.0, (4.75, 0.0, 1.2), None, "side", "no_safe_height"),
+        (0.6, None, None, None, "side", "no_safe_height"),
+        (1.8, 0.0, None, 1.525, "side", None),  # roof seen only by depth
+        (1.31, 0.0, None, None, "side", "no_safe_height"),
+    ],
+)
+def test_drone_map_camera_goals_through_the_projection_path(
+    drone_module,
+    sim_module,
+    monkeypatch,
+    hit_z,
+    ground_z,
+    ceiling,
+    expected_z,
+    surface,
+    refusal,
+):
+    """The real map -> adapter projection -> server endpoint -> objective path.
+
+    Only the camera depth sample and command socket are simulated. A ceiling
+    cell centred at x=4.7 is outside the goal centre but inside its footprint.
+    """
+    import asyncio
+    import json
+    from swarmdeck_server.api import pixel_projection, state, teleop_routes
+    from swarmdeck_server.fleet.registry import Registry
+
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.base_height = 0.125
+    bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "z": 1.3, "yaw": 0.0}
+    if ground_z is not None:
+        bridge.ground.add_points(plane(ground_z, 3.5, 5.5, -1, 1), (0, 0, 1.3))
+    if ceiling:
+        bridge.obstacles.add_points([ceiling], (0, 0, 1.3))
+    monkeypatch.setattr(
+        sim_module.RobotBridge,
+        "_depth_hit",
+        lambda self, *args, **kwargs: (
+            {"x": 5.0, "y": 0.0, "height": hit_z - 1.175},
+            None,
+        ),
+    )
+    messages = []
+    projected = []
+
+    class Socket:
+        async def send_json(self, message):
+            messages.append(message)
+            if message["type"] == "project_pixel":
+                point, reason = bridge._depth_hit((0, 0, 1, 1), with_height=True)
+                projected.append(point)
+                pixel_projection.resolve_pixel_projection(
+                    {
+                        "robot_id": "robot_4",
+                        "request_id": message["request_id"],
+                        "point": point,
+                        "reason": reason,
+                    }
+                )
+
+    registry = Registry()
+    registry.hello(
+        {
+            "robot_id": "robot_4",
+            "coordinate_frame": "merged",
+            "capabilities": ["navigate", "plan_objective", "project_pixel", "flight"],
+        },
+        Socket(),
+    )
+    # Deliberately newer/different telemetry: the server must not recompute XY.
+    registry.robots["robot_4"].pose = {"x": 1, "y": 2, "z": 1.4, "yaw": 0.5}
+    monkeypatch.setattr(state, "registry", registry)
+    monkeypatch.setattr(teleop_routes, "navigation_goal_refusal", lambda rid: None)
+    monkeypatch.setattr(state.events, "log", lambda *args, **kwargs: None)
+
+    class Request:
+        async def json(self):
+            return {"u": 0.5, "v": 0.5}
+
+    response = asyncio.run(teleop_routes.post_robot_camera_goal("robot_4", Request()))
+    assert projected[0]["surface"] == surface
+    if refusal:
+        assert response.status_code == 422
+        assert json.loads(response.body) == {
+            "error": "No safe height there",
+            "reason": refusal,
+        }
+        assert [m["type"] for m in messages] == ["project_pixel"]
+    else:
+        assert response["ok"] is True
+        goal = messages[-1]["goal"]
+        assert goal == pytest.approx(
+            {"x": 4.446, "y": 0.0, "z": expected_z, "yaw": 0.0}
+        )
+        assert messages[-1]["type"] == "plan_objective"
+
+
+@pytest.mark.parametrize(
+    "hit_z,surface", [(0.15, "top"), (0.151, "side"), (-0.15, "top"), (-0.151, "side")]
+)
+def test_drone_camera_hit_surface_uses_the_map_top_tolerance(
+    drone_module,
+    sim_module,
+    monkeypatch,
+    hit_z,
+    surface,
+):
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.base_height = 0.125
+    bridge.ground.add_points([[5, 0, 0]], (0, 0, 1.3))
+    monkeypatch.setattr(
+        sim_module.RobotBridge,
+        "_depth_hit",
+        lambda *args, **kwargs: (
+            {"x": 5, "y": 0, "height": hit_z - 1.175},
+            None,
+        ),
+    )
+    point, _ = bridge._depth_hit((0, 0, 1, 1), with_height=True)
+    assert point["surface"] == surface
+
+
+@pytest.mark.parametrize("hit_x,refused", [(0.553, True), (0.554, False), (0.6, False)])
+def test_drone_camera_backoff_refuses_only_when_there_is_no_room(
+    drone_module,
+    sim_module,
+    monkeypatch,
+    hit_x,
+    refused,
+):
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.base_height = 0.125
+    bridge._level_ground = 0.0
+    bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "z": 1.3, "yaw": 0.0}
+    monkeypatch.setattr(
+        sim_module.RobotBridge,
+        "_depth_hit",
+        lambda *args, **kwargs: (
+            {"x": hit_x, "y": 0, "height": 0.125},
+            None,
+        ),
+    )
+    point, _ = bridge._depth_hit((0, 0, 1, 1), with_height=True)
+    if refused:
+        assert point["camera_goal_reason"] == "too_close"
+        assert "camera_goal" not in point
+    else:
+        assert point["camera_goal"]["x"] == pytest.approx(hit_x - 0.554)

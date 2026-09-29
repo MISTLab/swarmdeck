@@ -228,7 +228,12 @@ async def post_robot_camera_goal(robot_id: str, request: Request) -> Any:
         # Discarded while its answer was awaited.
         return JSONResponse({"error": f"Robot '{robot_id}' not found"}, status_code=404)
     if state.registry.can(robot_id, "flight"):
-        goal = drone_camera_goal(point, robot.pose, footprint_half_diagonal(robot))
+        goal, reason = drone_camera_goal(point)
+        if goal is None:
+            return JSONResponse(
+                {"error": DRONE_CAMERA_REFUSALS[reason], "reason": reason},
+                status_code=422,
+            )
     else:
         goal = camera_goal(point, robot.pose, footprint_half_diagonal(robot))
     if goal is None:
@@ -283,46 +288,37 @@ def camera_goal(
     return {"x": x, "y": y, "yaw": yaw}
 
 
-# A drone flies to a surface it clicked below it, this far above it.
-DRONE_GOAL_ABOVE_SURFACE_M = 1.0
+DRONE_CAMERA_REFUSALS = {
+    "no_height": "No height at the click",
+    "too_close": "Too close to what you clicked",
+    "no_safe_height": "No safe height there",
+}
 
 
 def drone_camera_goal(
-    point: dict[str, float], pose: dict[str, Any], half_diagonal: float
-) -> dict[str, float] | None:
-    """A drone's camera click as a 3D goal (drone scout §3.5).
+    point: dict[str, Any],
+) -> tuple[dict[str, float] | None, str | None]:
+    """Validate the adapter's map-qualified goal, never recompute its position.
 
-    A hit more than WALL_HIT_HEIGHT_M below the drone is a surface to fly
-    over (a floor, the bottom of a pit). Anything else is a wall or a ledge
-    face: keep the hit's height, backed off toward the drone like a ground
-    robot's wall goal. None without `z`, or when too little room remains.
+    Only the adapter can classify the surface and sample the height band and
+    ceiling at the backed-off XY. Old adapters without that answer fail closed.
     """
-    if "z" not in point:
-        return None
     try:
-        here_x, here_y = float(pose["x"]), float(pose["y"])
-        here_z = float(pose.get("z", 0.0))
-    except (KeyError, TypeError, ValueError):
-        return None
-    dx, dy = point["x"] - here_x, point["y"] - here_y
-    yaw = math.atan2(dy, dx)
-    if point["z"] < here_z - WALL_HIT_HEIGHT_M:
-        return {
-            "x": point["x"],
-            "y": point["y"],
-            "z": point["z"] + DRONE_GOAL_ABOVE_SURFACE_M,
-            "yaw": yaw,
-        }
-    distance = math.hypot(dx, dy)
-    kept = distance - (half_diagonal + WALL_CLEARANCE_M)
-    if not math.isfinite(kept) or kept < WALL_GOAL_MIN_DISTANCE_M:
-        return None
-    return {
-        "x": here_x + dx * kept / distance,
-        "y": here_y + dy * kept / distance,
-        "z": point["z"],
-        "yaw": yaw,
-    }
+        if not math.isfinite(float(point["z"])):
+            return None, "no_height"
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None, "no_height"
+    if point.get("camera_goal_reason") == "too_close":
+        return None, "too_close"
+    if point.get("camera_goal_reason"):
+        return None, "no_safe_height"
+    try:
+        goal = {key: float(point["camera_goal"][key]) for key in ("x", "y", "z", "yaw")}
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None, "no_safe_height"
+    if not all(math.isfinite(v) for v in goal.values()):
+        return None, "no_safe_height"
+    return goal, None
 
 
 async def post_robot_cancel(robot_id: str) -> Any:

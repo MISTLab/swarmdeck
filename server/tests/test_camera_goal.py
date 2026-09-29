@@ -434,7 +434,7 @@ def test_a_late_answer_after_the_timeout_is_ignored(fleet, monkeypatch):
     [
         (
             {"x": 5.0, "y": 1.0, "z": -4.0, "height": -5.175},
-            {"x": 5.0, "y": 1.0, "z": -3.0, "yaw": 0.0},
+            {"x": 4.5, "y": 1.0, "z": -2.925, "yaw": 0.0},
             {"x": 5.0, "y": 1.0, "yaw": 0.0},
         ),
         (
@@ -445,7 +445,7 @@ def test_a_late_answer_after_the_timeout_is_ignored(fleet, monkeypatch):
         # z is independent of the optional floor-relative height.
         (
             {"x": 5.0, "y": 1.0, "z": -4.0},
-            {"x": 5.0, "y": 1.0, "z": -3.0, "yaw": 0.0},
+            {"x": 4.5, "y": 1.0, "z": -2.925, "yaw": 0.0},
             {"x": 5.0, "y": 1.0, "yaw": 0.0},
         ),
     ],
@@ -456,7 +456,7 @@ def test_camera_projection_height_is_used_only_for_flight(
     registry, connect = fleet
     socket = connect(
         "r0",
-        AdapterSocket("r0", point=point),
+        AdapterSocket("r0", point={**point, "camera_goal": drone_goal}),
         capabilities=[*CAMERA_GOAL_CAPS, *(["flight"] if flight else [])],
     )
     registry.robots["r0"].pose["z"] = 1.3
@@ -479,5 +479,51 @@ def test_a_drone_camera_goal_without_finite_height_is_refused(fleet, z):
         capabilities=[*CAMERA_GOAL_CAPS, "flight"],
     )
     registry.robots["r0"].pose["z"] = 1.3
-    assert camera_goal().status_code == 422
+    response = camera_goal()
+    assert response.status_code == 422
+    assert response.json() == {"error": "No height at the click", "reason": "no_height"}
+    assert socket.types() == ["project_pixel"]
+
+
+@pytest.mark.parametrize(
+    "extra,reason,message",
+    [
+        ({}, "no_safe_height", "No safe height there"),
+        (
+            {"camera_goal_reason": "too_close"},
+            "too_close",
+            "Too close to what you clicked",
+        ),
+        (
+            {"camera_goal_reason": "no_safe_height"},
+            "no_safe_height",
+            "No safe height there",
+        ),
+        (
+            {"camera_goal": {"x": 4, "y": 1, "yaw": 0}},
+            "no_safe_height",
+            "No safe height there",
+        ),
+        (
+            {"camera_goal": {"x": 4, "y": 1, "z": float("nan"), "yaw": 0}},
+            "no_safe_height",
+            "No safe height there",
+        ),
+        (
+            {"camera_goal": {"x": float("inf"), "y": 1, "z": 1.3, "yaw": 0}},
+            "no_safe_height",
+            "No safe height there",
+        ),
+    ],
+)
+def test_drone_camera_refusals_have_specific_bodies(fleet, extra, reason, message):
+    _, connect = fleet
+    socket = connect(
+        "r0",
+        AdapterSocket("r0", point={"x": 5, "y": 1, "z": 0.6, **extra}),
+        capabilities=[*CAMERA_GOAL_CAPS, "flight"],
+    )
+    response = camera_goal()
+    assert response.status_code == 422
+    assert response.json() == {"error": message, "reason": reason}
     assert socket.types() == ["project_pixel"]

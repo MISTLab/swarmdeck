@@ -136,20 +136,11 @@ def test_resume_scouting_is_a_gui_flight_action():
     assert gui_socket.flight_command_message({"action": "explore_region"}) is None
 
 
-HOVERING = {"x": 0.0, "y": 0.0, "z": 1.3, "yaw": 0.0}
-
-
-def test_a_drone_flies_one_metre_above_a_surface_it_clicked_below_it():
+def test_drone_camera_goal_uses_the_adapters_goal_without_recomputing_it():
     from swarmdeck_server.api.teleop_routes import drone_camera_goal
 
-    goal = drone_camera_goal({"x": 5.0, "y": 0.0, "z": -4.0}, HOVERING, 0.354)
-    assert goal == {"x": 5.0, "y": 0.0, "z": -3.0, "yaw": 0.0}
-
-
-def test_a_drone_stops_short_of_a_wall_at_its_height():
-    from swarmdeck_server.api.teleop_routes import drone_camera_goal
-
-    goal = drone_camera_goal({"x": 4.0, "y": 0.0, "z": 1.5}, HOVERING, 0.354)
-    assert goal == {"x": 4.0 - (0.354 + 0.2), "y": 0.0, "z": 1.5, "yaw": 0.0}
-    assert drone_camera_goal({"x": 0.6, "y": 0.0, "z": 1.3}, HOVERING, 0.354) is None
-    assert drone_camera_goal({"x": 4.0, "y": 0.0}, HOVERING, 0.354) is None
+    prepared = {"x": 4.446, "y": 0.0, "z": 1.075, "yaw": 0.0}
+    goal, reason = drone_camera_goal(
+        {"x": 5.0, "y": 0.0, "z": 0.6, "camera_goal": prepared}
+    )
+    assert goal == prepared and reason is None
