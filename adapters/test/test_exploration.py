@@ -1892,8 +1892,22 @@ def test_peer_stop_no_path_waits_three_windows_then_resumes_or_caps(
         explorer.replan_client.call_async.return_value = Future()
         explorer.tick()
         explorer.pending.set_result(NS(success=True, message=""))
+        explorer.on_status(
+            NS(
+                data=json.dumps(
+                    {
+                        "stamp_ns": 5_000_000_000,
+                        "state": "waiting",
+                        "reason": "planner returned no path; retrying automatically in 8.0 s",
+                    }
+                )
+            )
+        )
         now[0] = explorer.controller_replan_deadline
         explorer.tick()
+        assert explorer.reason == (
+            "controller recovery timed out waiting for a replacement path"
+        )
     else:
         now[0] = explorer.controller_replan_deadline
         explorer.tick()
