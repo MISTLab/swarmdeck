@@ -124,9 +124,11 @@
       registration_odom_consistency_max_sigma: 5.0
       registration_odom_translation_floor_m: 0.25
       # Hardware default pending drift qualification. peer.launch.py overrides
-      # this to 0.02 only for SWARMDECK_CAPTURE_PROVIDER=simulation; see
+      # floor/slope/cap to 0.2 m / 0.002 m/m / 1 m only for the simulation
+      # capture provider (run-13: 525/525 good kept, 34/34 slides refused); see
       # docs/operations/known-issues.md#folded-c-slam-maps-in-repetitive-tunnels.
       registration_odom_translation_sigma_per_m: 0.10
+      registration_odom_max_translation_error_m: 0.0  # hardware: uncapped
       registration_odom_rotation_floor_rad: 0.05
       registration_odom_rotation_sigma_per_m: 0.005
       registration_odom_max_rotation_error_rad: 0.5

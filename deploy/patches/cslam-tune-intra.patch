@@ -1,0 +1,50 @@
+--- a/cslam/cslam/lidar_handler_node.py
++++ b/cslam/cslam/lidar_handler_node.py
+@@ -68,7 +68,8 @@
+                                  translation_sigma_per_m=0.10,
+                                  rotation_floor_rad=0.05,
+                                  rotation_sigma_per_m=0.005,
+-                                 max_rotation_error_rad=0.5, diagnostics=None):
++                                 max_rotation_error_rad=0.5, diagnostics=None,
++                                 max_translation_error_m=0.0):
+     """Reject scan matches that contradict local odometry too strongly.
+ 
+     ``transform`` is the BetweenFactor measurement, namely pose 0 to pose 1.
+@@ -121,6 +122,9 @@
+             continue
+ 
+     translation_bound = float(max_sigma) * translation_sigma
++    # Zero preserves the uncapped hardware envelope; simulation opts in.
++    if max_translation_error_m > 0.0:
++        translation_bound = min(translation_bound, float(max_translation_error_m))
+     rotation_bound = min(float(max_rotation_error_rad), float(max_sigma) * rotation_sigma)
+     failed = []
+     if not translation_error <= translation_bound:
+@@ -308,7 +312,8 @@
+                             self.params["frontend.registration_odom_translation_sigma_per_m"],
+                             self.params["frontend.registration_odom_rotation_floor_rad"],
+                             self.params["frontend.registration_odom_rotation_sigma_per_m"],
+-                            self.params["frontend.registration_odom_max_rotation_error_rad"], diagnostics)):
++                            self.params["frontend.registration_odom_max_rotation_error_rad"], diagnostics,
++                            self.params["frontend.registration_odom_max_translation_error_m"])):
+             for gate in diagnostics.get("failed", ["missing_odometry"]):
+                 self.rejection_counters.record(gate)
+             self.node.get_logger().info(
+@@ -511,6 +516,7 @@
+                         ('frontend.registration_odom_rotation_floor_rad', 0.05),
+                         ('frontend.registration_odom_rotation_sigma_per_m', 0.005),
+                         ('frontend.registration_odom_max_rotation_error_rad', 0.5),
++                        ('frontend.registration_odom_max_translation_error_m', 0.0),
+                         ('frontend.keyframe_generation_ratio_distance', 0.5),
+                         ('frontend.keyframe_scene_change_fraction', 0.0),
+                         ('frontend.keyframe_scene_change_range_m', 0.5),
+@@ -547,7 +553,8 @@
+                  'registration_odom_translation_sigma_per_m',
+                  'registration_odom_rotation_floor_rad',
+                  'registration_odom_rotation_sigma_per_m',
+-                 'registration_odom_max_rotation_error_rad'):
++                 'registration_odom_max_rotation_error_rad',
++                 'registration_odom_max_translation_error_m'):
+         params['frontend.' + name] = node.get_parameter(
+             'frontend.' + name).value
+     params['frontend.keyframe_generation_ratio_distance'] = node.get_parameter(
