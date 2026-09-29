@@ -327,6 +327,7 @@ class MggExploration:
         self.controller_replan_deadline = 0.0
         self.controller_replan_due = 0.0
         self.controller_replan_uncounted = False
+        self.controller_replan_peer_stop = False
         self.peer_priority_waited_s = 0.0
         self.awaiting_replan_path = False
         self.no_go_retry_windows = 0
@@ -363,7 +364,8 @@ class MggExploration:
         self.controller_replan_backoff_s = self._bounded_float(
             config.get("controller_replan_backoff_s", 0.25), 0.0, 10.0, 0.25
         )
-        # How many further recovery windows a robot inside a no-go zone waits
+        # How many further recovery windows a robot stopped for a peer or
+        # inside a no-go zone waits
         # for MGG's own retry of a "no path" before exploration is blocked:
         # 8 windows of controller_replan_deadline_s, about 2 minutes. Run 13
         # (diag-run13 §2): without a bound, two robots waited 214 and 527 s.
@@ -867,6 +869,7 @@ class MggExploration:
             self.controller_goal_generation = goal_generation
             self.controller_replan_attempts = 0
             self.peer_priority_waited_s = 0.0
+        self.controller_replan_peer_stop = yielding
         # This deadline bounds production of the next replacement path. Time
         # spent physically attempting the current path does not consume the
         # next recovery window.
@@ -946,17 +949,22 @@ class MggExploration:
             self.warn(f"tilt retreat reached the terminal tilt: {detail}")
             self._stop_without_motion(status="blocked")
             return
-        if now >= self.controller_replan_deadline and self._retrying_inside_no_go():
+        if now >= self.controller_replan_deadline and self._retrying_without_path():
             # Run 9 (robot_0, 11:21): standing inside a tilt-trip zone on a
             # slope, MGG found no path and PCI retried after 1, 4 and 8 s;
             # this deadline stopped the session in between. So the recovery
             # waits for MGG's retry in fresh windows; an operator command
             # still ends it below. MGG never says "blocked" there (run 13:
             # 214 and 527 s), so at most no_go_retry_max_windows of them.
+            context = (
+                "after a peer stop"
+                if self.controller_replan_peer_stop
+                else "inside a no-go zone"
+            )
             if self.no_go_retry_windows >= self.no_go_retry_max_windows:
                 self.warn(
-                    "controller recovery blocked: no replacement path inside a "
-                    f"no-go zone after {self.no_go_retry_windows} planner "
+                    f"controller recovery blocked: no replacement path {context} "
+                    f"after {self.no_go_retry_windows} planner "
                     f"retries ({self.no_go_retry_windows + 1} windows of "
                     f"{self.controller_replan_deadline_s:.0f} s); exploration "
                     "is blocked"
@@ -966,8 +974,8 @@ class MggExploration:
             self.no_go_retry_windows += 1
             self.controller_replan_deadline = now + self.controller_replan_deadline_s
             self.bridge.node.get_logger().info(
-                f"[{self.bridge.id}] exploration: no replacement path inside a "
-                "no-go zone; waiting for the planner's retry "
+                f"[{self.bridge.id}] exploration: no replacement path {context}; "
+                "waiting for the planner's retry "
                 f"({self.no_go_retry_windows} of {self.no_go_retry_max_windows})"
             )
         if now >= self.controller_replan_deadline:
@@ -1027,15 +1035,17 @@ class MggExploration:
         status = read(self.controller_goal_generation) if callable(read) else None
         return status if isinstance(status, str) else None
 
-    def _retrying_inside_no_go(self):
-        """MGG accepted the recovery replan, reports "no path" and is retrying,
-        while the robot stands inside a no-go zone."""
+    def _retrying_without_path(self):
+        """MGG retries no path after a peer stop or inside a no-go zone."""
         return bool(
             self.awaiting_replan_path
             and self.status == "waiting"
             and isinstance(self.reason, str)
             and NO_PATH_REASON.search(self.reason)
-            and self.terrain_exclusions.robot_inside_zone() is True
+            and (
+                self.controller_replan_peer_stop
+                or self.terrain_exclusions.robot_inside_zone() is True
+            )
         )
 
     def _clear_controller_replan(self):
@@ -1045,6 +1055,7 @@ class MggExploration:
         self.controller_replan_deadline = 0.0
         self.controller_replan_due = 0.0
         self.controller_replan_uncounted = False
+        self.controller_replan_peer_stop = False
         self.peer_priority_waited_s = 0.0
         self.awaiting_replan_path = False
         self.no_go_retry_windows = 0

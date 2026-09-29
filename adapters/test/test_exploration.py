@@ -1776,6 +1776,55 @@ def test_peer_yield_holds_stopped_then_requests_a_fresh_plan(monkeypatch):
     assert explorer.executing_plan[0].revision_ns == 3_000_000_000
 
 
+@pytest.mark.parametrize("peer_stop", [_yield_to, lambda b, p: _wait_for(b, p)])
+@pytest.mark.parametrize("resolves", [False, True])
+def test_peer_stop_no_path_waits_three_windows_then_resumes_or_caps(
+    monkeypatch, peer_stop, resolves
+):
+    # Run 14 off-3: a Spot 1.5 m from spawn yields, then MGG is boxed in.
+    now = [50.0]
+    bridge, explorer = _yielding_rig(monkeypatch, "robot_3", now)
+    explorer.no_go_retry_max_windows = 3
+    explorer.terrain_exclusions.robot_inside_zone.return_value = False
+    peer_stop(bridge, "robot_2")
+    explorer.tick()
+    now[0] = explorer.controller_replan_due
+    explorer.tick()
+    explorer.pending.set_result(NS(success=True, message=""))
+    explorer.on_status(
+        NS(
+            data=json.dumps(
+                {
+                    "stamp_ns": 3_000_000_000,
+                    "state": "waiting",
+                    "reason": "planner returned no path; retrying automatically in 8.0 s",
+                }
+            )
+        )
+    )
+    for _ in range(3):
+        now[0] = explorer.controller_replan_deadline
+        explorer.tick()
+        assert explorer.active and explorer.status == "waiting"
+    if resolves:
+        explorer.on_path(path(stamp=4))
+        assert explorer.active and explorer.status == "exploring"
+        assert explorer.no_go_retry_windows == 0
+        # A subsequent controller failure must not inherit the peer wait.
+        bridge._nav_failure_reason = "Failed to make progress; error_code=4"
+        bridge.nav_status = "failed"
+        explorer.replan_client.call_async.return_value = Future()
+        explorer.tick()
+        explorer.pending.set_result(NS(success=True, message=""))
+        now[0] = explorer.controller_replan_deadline
+        explorer.tick()
+    else:
+        now[0] = explorer.controller_replan_deadline
+        explorer.tick()
+    assert not explorer.active and explorer.status == "blocked"
+    bridge.drive.assert_not_called()
+
+
 def test_mutual_yield_lower_robot_id_holds_while_the_other_replans(monkeypatch):
     now = [50.0]
     low_bridge, low = _yielding_rig(monkeypatch, "robot_2", now)
