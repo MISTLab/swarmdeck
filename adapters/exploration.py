@@ -329,6 +329,7 @@ class MggExploration:
         self.controller_replan_uncounted = False
         self.controller_replan_peer_stop = False
         self.peer_priority_waited_s = 0.0
+        self.consecutive_peer_stops = 0
         self.awaiting_replan_path = False
         self.no_go_retry_windows = 0
         self.pending = None
@@ -388,6 +389,14 @@ class MggExploration:
             0.0,
             600.0,
             DEFAULT_PRIORITY_WAIT_MAX_S,
+        )
+        # A stop for a peer robot (a yield, or a turn wait beyond that cap)
+        # is no physical failure, so it never spends the movement attempts
+        # above. It has its own bound instead: more than this many peer stops
+        # without progress block exploration (diag-run15 §2: three robots,
+        # 23.4 robot-min, were retired after 2-3 ordinary yields).
+        self.peer_yield_max_consecutive = self._bounded_int(
+            config.get("peer_yield_max_consecutive", 6), 0, 100, 6
         )
         from adapters.terrain_exclusions import shared_terrain_exclusions
 
@@ -868,6 +877,7 @@ class MggExploration:
             self.controller_replan_generation = self.generation
             self.controller_goal_generation = goal_generation
             self.controller_replan_attempts = 0
+            self.consecutive_peer_stops = 0
             self.peer_priority_waited_s = 0.0
         self.controller_replan_peer_stop = yielding
         # This deadline bounds production of the next replacement path. Time
@@ -886,15 +896,25 @@ class MggExploration:
             )
         # Waiting for a higher-id peer to depart first is not a failure,
         # within its own cap, which is charged the wait actually held. A wait
-        # of nothing (no hold, no backoff) is an ordinary counted attempt.
+        # of nothing (no hold, no backoff) is an ordinary counted peer stop.
         waiting_turn = (
             yielding
             and is_priority_wait(failure_reason)
             and hold > 0.0
             and self.peer_priority_waited_s < self.peer_priority_wait_max_s
         )
+        # Every other peer stop counts against the peer-stop bound only.
+        peer_stop = yielding and not waiting_turn
+        if peer_stop and self.consecutive_peer_stops >= self.peer_yield_max_consecutive:
+            self.warn(
+                f"controller recovery blocked after "
+                f"{self.consecutive_peer_stops + 1} peer stops without progress; "
+                f"exploration is blocked: {failure_reason}"
+            )
+            self._stop_without_motion(status="blocked")
+            return
         if (
-            not waiting_turn
+            not yielding
             and self.controller_replan_attempts >= self.controller_replan_max_attempts
         ):
             self.warn(
@@ -905,19 +925,22 @@ class MggExploration:
             self._stop_without_motion(status="blocked")
             return
         if yielding:
-            if waiting_turn:
-                self.peer_priority_waited_s += hold
-                self.controller_replan_uncounted = True
-                self.warn(
-                    f"{failure_reason}; holding {hold:.1f} s before a fresh MGG "
-                    "plan, not counted against the movement budget "
-                    f"({self.peer_priority_waited_s:.1f} of "
-                    f"{self.peer_priority_wait_max_s:.0f} s of waiting)"
-                )
-            else:
-                self.warn(
-                    f"{failure_reason}; holding {hold:.1f} s before a fresh MGG plan"
-                )
+            self.controller_replan_uncounted = True
+        if waiting_turn:
+            self.peer_priority_waited_s += hold
+            self.warn(
+                f"{failure_reason}; holding {hold:.1f} s before a fresh MGG "
+                "plan, not counted against the movement budget "
+                f"({self.peer_priority_waited_s:.1f} of "
+                f"{self.peer_priority_wait_max_s:.0f} s of waiting)"
+            )
+        elif peer_stop:
+            self.consecutive_peer_stops += 1
+            self.warn(
+                f"{failure_reason}; holding {hold:.1f} s before a fresh MGG plan, "
+                f"peer stop {self.consecutive_peer_stops} of "
+                f"{self.peer_yield_max_consecutive} (not a movement attempt)"
+            )
         else:
             self.warn(
                 f"controller failed; requesting a fresh MGG plan: {failure_reason}"
@@ -1056,6 +1079,7 @@ class MggExploration:
         self.controller_replan_due = 0.0
         self.controller_replan_uncounted = False
         self.controller_replan_peer_stop = False
+        self.consecutive_peer_stops = 0
         self.peer_priority_waited_s = 0.0
         self.awaiting_replan_path = False
         self.no_go_retry_windows = 0

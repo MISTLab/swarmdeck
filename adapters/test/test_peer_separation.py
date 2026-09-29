@@ -975,7 +975,8 @@ def test_cold_start_departure_past_a_staged_spot_recovers_and_completes(
     assert arrived, (bridge.nav_status, bridge._nav_failure_reason, explorer.reason)
     assert yields + waits <= 1 and routes == 1 + yields + waits
     assert explorer.active
-    assert explorer.controller_replan_attempts == yields
+    # A yield is a peer stop, never a physical movement attempt.
+    assert explorer.controller_replan_attempts == 0
 
 
 def test_cold_start_single_pose_yield_holds_then_completes(sim_module, clock):
@@ -998,7 +999,8 @@ def test_cold_start_single_pose_yield_holds_then_completes(sim_module, clock):
     )
     assert arrived, (bridge.nav_status, bridge._nav_failure_reason, explorer.reason)
     assert yields + waits == 1 and routes == 2
-    assert explorer.controller_replan_attempts == yields
+    # A yield is a peer stop, never a physical movement attempt.
+    assert explorer.controller_replan_attempts == 0
 
 
 # ------------------------------------------- starting inside the gap (2b)
@@ -1724,7 +1726,7 @@ def test_a_route_turning_back_toward_a_stationary_peer_is_stopped(sim_module, cl
 def test_waiting_for_a_peer_that_keeps_moving_nearby_is_capped(sim_module, clock):
     """A lower-id Scout at rest while a Spot keeps driving to and fro beside
     it: it waits its turn, uncounted, for 30 s of holds, then each further
-    wait is a counted failure and exploration ends blocked."""
+    wait is a counted peer stop and exploration ends blocked."""
     feed = _PeerFeed(clock)
     bridge, explorer = _exploring_bridge(
         sim_module,
@@ -1765,9 +1767,11 @@ def test_waiting_for_a_peer_that_keeps_moving_nearby_is_capped(sim_module, clock
             break
     assert not explorer.active and explorer.status == "blocked"
     assert "waiting for peer robot_3 to depart" in explorer.reason
+    assert "after 7 peer stops without progress" in explorer.reason
     assert clock[0] - started > 30.0
-    # Eight uncounted 4 s holds reach the 30 s cap, then three counted.
-    assert waits == 8 + 3
+    # Eight uncounted 4 s holds reach the 30 s cap, then six counted peer
+    # stops; the seventh blocks.
+    assert waits == 8 + 7
     assert bridge.pose["x"] == 0.0, "never moved"
 
 
