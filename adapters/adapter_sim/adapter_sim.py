@@ -641,16 +641,23 @@ class RobotBridge(
         )
         if camera_point is None:
             return None, "no_depth"
-        position = camera_point_to_map(
-            camera_point, self.map_pose(), self.camera_x, self.camera_z
-        )
+        pose = self.map_pose()
+        position = camera_point_to_map(camera_point, pose, self.camera_x, self.camera_z)
         if position is None:
             return None, "no_depth"
         if with_height:
             position["height"] = round(
                 self.base_height + self.camera_z - float(camera_point[1]), 3
             )
+            self._add_camera_goal(position, pose)
         return position, None
+
+    def _add_camera_goal(self, position: dict, pose: dict[str, float]) -> None:
+        """Complete a camera-goal hit from the pose it was projected with.
+
+        Ground robots' camera goals are made on the server from `height`; a
+        drone adds its 3D goal here, from this same pose snapshot.
+        """
 
     def _warn_depth(self, reason: str) -> None:
         """Say why detections are not reaching the map, at most every 10 s."""

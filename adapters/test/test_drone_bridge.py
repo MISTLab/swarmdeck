@@ -3743,19 +3743,38 @@ def test_a_start_that_mgg_ends_before_the_pump_looks_is_not_retried(
     assert exploration.starts == 1 and bridge._start_retry is None
 
 
+def fake_camera_hit(monkeypatch, sim_module, bridge, x, y, height):
+    """Only the depth sample is faked: the runtime's `_depth_hit` still reads
+    the pose and hands it to the drone. The level-camera projection returns
+    (x, y) and records each pose it projects from."""
+    from types import SimpleNamespace
+
+    projected_from = []
+    bridge._camera_depth = SimpleNamespace(header=None)
+    bridge._camera_info = SimpleNamespace()
+    bridge.camera_x = 0.0
+    bridge.camera_z = 0.0
+    monkeypatch.setattr(
+        sim_module,
+        "point_for_depth_image",
+        lambda *args, **kwargs: (0.0, bridge.base_height - height, 1.0),
+    )
+
+    def project(point, pose, camera_x, camera_z):
+        projected_from.append(dict(pose))
+        return {"x": x, "y": y}
+
+    monkeypatch.setattr(sim_module, "camera_point_to_map", project)
+    return projected_from
+
+
 def test_a_camera_hit_reports_its_navigation_frame_height(
     drone_module, sim_module, monkeypatch
 ):
     bridge = make_bridge(drone_module, sim_module)
     bridge.base_height = 0.125
-    monkeypatch.setattr(
-        sim_module.RobotBridge,
-        "_depth_hit",
-        lambda self, bbox, image_header=None, polygon=None, *, with_height=False: (
-            {"x": 5.0, "y": 0.0, "height": -3.0},
-            None,
-        ),
-    )
+    bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "z": 1.3, "yaw": 0.0}
+    fake_camera_hit(monkeypatch, sim_module, bridge, 5.0, 0.0, -3.0)
     position, reason = bridge._depth_hit((0, 0, 1, 1), None, with_height=True)
     assert reason is None
     # base_link at 1.3, floor reference at 1.175, hit 3 m below that.
@@ -3803,14 +3822,7 @@ def test_drone_map_camera_goals_through_the_projection_path(
         bridge.ground.add_points(plane(ground_z, 3.5, 5.5, -1, 1), (0, 0, 1.3))
     if ceiling:
         bridge.obstacles.add_points([ceiling], (0, 0, 1.3))
-    monkeypatch.setattr(
-        sim_module.RobotBridge,
-        "_depth_hit",
-        lambda self, *args, **kwargs: (
-            {"x": 5.0, "y": 0.0, "height": hit_z - 1.175},
-            None,
-        ),
-    )
+    fake_camera_hit(monkeypatch, sim_module, bridge, 5.0, 0.0, hit_z - 1.175)
     messages = []
     projected = []
 
@@ -3879,14 +3891,7 @@ def test_drone_camera_hit_surface_uses_the_map_top_tolerance(
     bridge = make_bridge(drone_module, sim_module)
     bridge.base_height = 0.125
     bridge.ground.add_points([[5, 0, 0]], (0, 0, 1.3))
-    monkeypatch.setattr(
-        sim_module.RobotBridge,
-        "_depth_hit",
-        lambda *args, **kwargs: (
-            {"x": 5, "y": 0, "height": hit_z - 1.175},
-            None,
-        ),
-    )
+    fake_camera_hit(monkeypatch, sim_module, bridge, 5, 0, hit_z - 1.175)
     point, _ = bridge._depth_hit((0, 0, 1, 1), with_height=True)
     assert point["surface"] == surface
 
@@ -3903,17 +3908,40 @@ def test_drone_camera_backoff_refuses_only_when_there_is_no_room(
     bridge.base_height = 0.125
     bridge._level_ground = 0.0
     bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "z": 1.3, "yaw": 0.0}
-    monkeypatch.setattr(
-        sim_module.RobotBridge,
-        "_depth_hit",
-        lambda *args, **kwargs: (
-            {"x": hit_x, "y": 0, "height": 0.125},
-            None,
-        ),
-    )
+    fake_camera_hit(monkeypatch, sim_module, bridge, hit_x, 0, 0.125)
     point, _ = bridge._depth_hit((0, 0, 1, 1), with_height=True)
     if refused:
         assert point["camera_goal_reason"] == "too_close"
         assert "camera_goal" not in point
     else:
         assert point["camera_goal"]["x"] == pytest.approx(hit_x - 0.554)
+
+
+def test_a_drone_camera_goal_uses_the_pose_its_hit_was_projected_from(
+    drone_module, sim_module, monkeypatch
+):
+    """One pose snapshot: the height, surface and back-off come from the pose
+    the runtime projected the hit with, not from a second, newer read."""
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.base_height = 0.125
+    bridge._level_ground = 0.0
+    poses = iter(
+        [
+            {"x": 0.0, "y": 0.0, "z": 1.3, "yaw": 0.0},
+            {"x": 2.0, "y": 0.0, "z": 1.8, "yaw": 0.0},
+        ]
+    )
+    reads = []
+
+    def map_pose():
+        reads.append(next(poses))
+        return reads[-1]
+
+    bridge.map_pose = map_pose
+    projected_from = fake_camera_hit(monkeypatch, sim_module, bridge, 5.0, 0.0, 0.0)
+    point, reason = bridge._depth_hit((0, 0, 1, 1), with_height=True)
+    assert reason is None
+    assert len(reads) == 1 and projected_from == reads
+    # Floor reference 1.3 - 0.125; the hit lies on it.
+    assert point["z"] == pytest.approx(1.175)
+    assert point["camera_goal"]["x"] == pytest.approx(5.0 - 0.554)

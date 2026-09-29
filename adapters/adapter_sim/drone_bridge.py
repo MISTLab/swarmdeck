@@ -1871,33 +1871,27 @@ class DroneBridge(RobotBridge):
 
     # ------------------------------------------------------------ status
 
-    def _depth_hit(self, bbox, image_header=None, polygon=None, *, with_height=False):
-        """RobotBridge's hit, plus navigation-frame `z` for a 3D camera goal."""
-        position, reason = super()._depth_hit(
-            bbox, image_header, polygon, with_height=with_height
+    def _add_camera_goal(self, position, pose):
+        """Navigation-frame `z` and the 3D camera goal, from the one pose the
+        runtime projected the hit with."""
+        ground = pose.get("z", 0.0) - self.base_height
+        position["z"] = round(ground + position["height"], 3)
+        top = self.ground.top(position["x"], position["y"])
+        position["surface"] = (
+            "top"
+            if top is not None and abs(position["z"] - top) <= CAMERA_TOP_TOLERANCE_M
+            else "side"
         )
-        if position is not None and with_height and "height" in position:
-            pose = self.map_pose()
-            ground = pose.get("z", 0.0) - self.base_height
-            position["z"] = round(ground + position["height"], 3)
-            top = self.ground.top(position["x"], position["y"])
-            position["surface"] = (
-                "top"
-                if top is not None
-                and abs(position["z"] - top) <= CAMERA_TOP_TOLERANCE_M
-                else "side"
-            )
-            target_z = (
-                top + DRONE_GOAL_ABOVE_SURFACE_M
-                if position["surface"] == "top"
-                else position["z"]
-            )
-            goal, refusal = self._camera_goal(position, pose, target_z)
-            if goal is not None:
-                position["camera_goal"] = goal
-            else:
-                position["camera_goal_reason"] = refusal
-        return position, reason
+        target_z = (
+            top + DRONE_GOAL_ABOVE_SURFACE_M
+            if position["surface"] == "top"
+            else position["z"]
+        )
+        goal, refusal = self._camera_goal(position, pose, target_z)
+        if goal is not None:
+            position["camera_goal"] = goal
+        else:
+            position["camera_goal_reason"] = refusal
 
     def _camera_goal(self, hit, pose, target_z):
         """Back off and clamp on the adapter, where the map and band live.
