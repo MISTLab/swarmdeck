@@ -8,9 +8,10 @@ slowly, disarm on touchdown; at home the battery recharges, and with
 drains and the return budget is checked: at or below the time needed to get
 home the drone stops exploring, leaves the fleet and flies home; at the
 critical level it lands where it is. An operator stop hovers in place; the
-motors are cut only on touchdown. On the pad a stop cancels the pending
-automatic relaunch: after a stop the drone takes off only on a new operator
-command, whose take-off re-enables it for the next recharge. An operator task ("Explore here") takes
+motors are cut only on touchdown. Any stop but during an emergency landing
+also cancels the automatic relaunch: after a stop the drone takes off only
+on a new operator command, whose take-off re-enables it for later
+recharges. An operator task ("Explore here") takes
 the drone out of the fleet until it is done or ended; a stop, a landing or a
 return ends it.
 
@@ -149,8 +150,7 @@ class FlightSupervisor:
         self._landing_stalled = False
         self._resume_exploration = False
         self._relaunch_due = False
-        # An operator stop on the pad: no automatic relaunch until the next
-        # take-off.
+        # An operator stop: no automatic relaunch until the next take-off.
         self._relaunch_cancelled = False
         self._return_attempts = 0
         self._verdict = None
@@ -292,22 +292,24 @@ class FlightSupervisor:
     def stop(self, inputs: FlightInputs):
         """Hover in place. Never cuts the motors. Ends an operator task.
 
-        On the pad it cancels the automatic relaunch of the current recharge
-        (or a due one): after a stop the drone takes off only on a new
-        operator command. Any other state (an emergency landing) is left
-        alone."""
+        Taking off, flying, returning, landing or landed, it cancels the
+        automatic relaunch (a due one included) until the next operator
+        take-off: after a stop the drone takes off only on a new operator
+        command. Airborne, it hovers; a low-battery return and landing still
+        follow. An emergency landing is left alone."""
         state = self.state
-        if state == LANDED:
-            if not self.config.battery.auto_relaunch or self._relaunch_cancelled:
-                return []
-            self._relaunch_cancelled = True
-            self._relaunch_due = False
-            return [Notice(RELAUNCH_CANCELLED)]
-        if state not in (TAKING_OFF, FLYING, RETURNING, LANDING):
+        if state not in (TAKING_OFF, FLYING, RETURNING, LANDING, LANDED):
             return []
+        notice = []
+        if self.config.battery.auto_relaunch and not self._relaunch_cancelled:
+            notice = [Notice(RELAUNCH_CANCELLED)]
+        self._relaunch_cancelled = True
+        self._relaunch_due = False
+        if state == LANDED:
+            return notice
         self._resume_exploration = False
         self.operator_task = None
-        return self._hover(inputs)
+        return self._hover(inputs) + notice
 
     def start_operator_task(self, inputs: FlightInputs, task: str):
         """An operator task ("explore_region"): the drone leaves the fleet

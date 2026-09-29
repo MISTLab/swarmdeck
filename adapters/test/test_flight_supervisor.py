@@ -229,6 +229,82 @@ def test_a_stop_on_the_pad_without_automatic_relaunch_changes_nothing():
     assert reason is None
 
 
+def land_at_home(sup, t, z=GROUND + 1.2):
+    """Land from over the pad at `z` until touchdown; returns the time."""
+    sup.land(inputs(t, pose=(0, 0, z, 0)), SAFE)
+    for _ in range(300):
+        t += 0.2
+        actions = sup.tick(inputs(t, pose=(0, 0, z, 0), armed=True))
+        z = max(GROUND, holds(actions)[0].z) if holds(actions) else z
+        if Arm(False) in actions:
+            break
+    assert sup.state == LANDED
+    return t
+
+
+def test_a_stop_during_a_low_battery_return_cancels_the_next_relaunch():
+    """After any operator stop the drone never takes off without a new
+    operator command: the stop hovers it, the battery sends it home again
+    and it lands, but the completed recharge does not relaunch it."""
+    sup = supervisor(auto_relaunch=True, recharge_s=300.0)
+    t = fly(sup)
+    sup.battery.charge = 0.2
+    far = (300.0, 0.0, GROUND + 1.2, 0.0)
+    t += 0.2
+    sup.tick(inputs(t, pose=far, armed=True, exploring=True))
+    assert sup.state == RETURNING
+    t += 0.2
+    actions = sup.stop(inputs(t, pose=far))
+    assert sup.state == FLYING and holds(actions) == [Hold(*far)]
+    assert Notice(RELAUNCH_CANCELLED) in actions
+    assert sup.telemetry(t, far[2])["auto_relaunch"] is False
+    # The battery check sends it home again, as it would without the stop.
+    t += 0.2
+    sup.tick(inputs(t, pose=far, armed=True))
+    assert sup.state == RETURNING
+    t = land_at_home(sup, t)
+    assert sup.battery.recharge_remaining_s(t) == pytest.approx(300.0)
+    for dt in (299.0, 300.0, 300.2, 600.0):
+        actions = sup.tick(inputs(t + dt), space_above_clear=True)
+        assert Arm(True) not in actions
+    assert sup.state == LANDED and sup.battery.charge == 1.0
+    assert sup.telemetry(t + 600.0)["auto_relaunch"] is False
+    # A successful operator take-off re-enables it.
+    reason, actions = sup.takeoff(inputs(t + 610.0), True)
+    assert reason is None and Arm(True) in actions
+    assert sup.telemetry(t + 610.0)["auto_relaunch"] is True
+
+
+def test_a_stop_during_an_automatic_takeoff_cancels_the_next_cycles_relaunch():
+    sup = supervisor(auto_relaunch=True, recharge_s=300.0)
+    sup._machine.state = LANDED
+    sup.battery.start_recharge(0.0)
+    actions = sup.tick(inputs(300.0), space_above_clear=True)
+    assert Arm(True) in actions and sup.state == TAKING_OFF
+    actions = sup.stop(inputs(300.4, pose=(0, 0, GROUND + 0.3, 0)))
+    assert sup.state == FLYING and Notice(RELAUNCH_CANCELLED) in actions
+    t = land_at_home(sup, 301.0, z=GROUND + 0.3)
+    actions = sup.tick(inputs(t + 300.0), space_above_clear=True)
+    assert Arm(True) not in actions and sup.state == LANDED
+
+
+@pytest.mark.parametrize("state", [FLYING, RETURNING, LANDING, TAKING_OFF])
+def test_every_non_emergency_stop_logs_the_cancel_once_when_relaunch_is_on(state):
+    sup = supervisor(auto_relaunch=True)
+    t = fly(sup)
+    sup._machine.state = state
+    if state == LANDING:
+        sup._landing_site = (0.0, 0.0, 0.0)
+    here = inputs(t, pose=(0, 0, 1.3, 0))
+    assert sup.stop(here).count(Notice(RELAUNCH_CANCELLED)) == 1
+    assert Notice(RELAUNCH_CANCELLED) not in sup.stop(here)
+    off = supervisor(auto_relaunch=False)
+    fly(off)
+    off._machine.state = state
+    assert Notice(RELAUNCH_CANCELLED) not in off.stop(here)
+    assert holds(off.stop(here)) == [Hold(0, 0, 1.3, 0)]
+
+
 def test_a_stop_leaves_an_emergency_landing_alone():
     sup = supervisor(auto_relaunch=True)
     t = fly(sup)
@@ -237,6 +313,7 @@ def test_a_stop_leaves_an_emergency_landing_alone():
     assert sup.state == EMERGENCY_LANDING
     assert sup.stop(inputs(t + 0.4, pose=(5, 5, 1.2, 0))) == []
     assert sup.state == EMERGENCY_LANDING
+    assert sup.telemetry(t + 0.4)["auto_relaunch"] is True
 
 
 def test_low_battery_returns_home_and_leaves_the_fleet():

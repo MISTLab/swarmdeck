@@ -903,8 +903,9 @@ early after a take-off was sent (that timeout, an interrupt, an error,
 before or after Explore), each launched drone gets the operator's stop
 (`POST /api/robot/<id>/stop`), sent before any of the trial's lengthy
 cleanup (recorder, publishers, maps, logs). The stop hovers a drone that is
-taking off, flying, returning or landing, and never lands it; on its pad it
-cancels the pending automatic relaunch (see "Operator stop" below). A stop
+taking off, flying, returning or landing, and never lands it; in every one
+of these states and on its pad it cancels the automatic relaunch (see
+"Operator stop" below). A stop
 the server reports as `undelivered`, or an answer it cannot read, fails the
 `stop_drones` phase. The stack is torn down even with `--keep-stack` ("a
 launched drone cannot be left unattended", in `down.log` and `outcome.json`'s
@@ -912,22 +913,24 @@ launched drone cannot be left unattended", in `down.log` and `outcome.json`'s
 starts, before either stop is sent, so an interrupt during a stop still
 tears it down: the stop may not have arrived, and an emergency landing
 carries on regardless. A trial that completes keeps its stack with
-`--keep-stack`.
+`--keep-stack`. `scripts/drone_run_report.py record` records the same states
+from the dashboard socket for a stack brought up by hand, taking the drone
+off and starting it exploring itself.
 
 **Operator stop** (`stop`, from Stop All or `POST /api/robot/<id>/stop`;
 `FlightSupervisor.stop`): taking off, flying, returning or landing, the
-drone hovers where it is and stops exploring; the motors are never cut. On
-the pad, with `battery.auto_relaunch`, it cancels the automatic relaunch of
-the current recharge (or one already due): the recharge completes and the
-drone stays landed; the adapter logs "automatic relaunch cancelled by
-operator stop" and `flight.auto_relaunch` reads false. After a stop the drone
-never takes off without a new operator command. The next operator take-off
-(the only command that launches a landed drone; Explore does not) starts
-autonomy again, and with it the automatic relaunch after the following
-recharge. An emergency landing is
-not interrupted. `scripts/drone_run_report.py record` records the same states from
-the dashboard socket for a stack brought up by hand, taking the drone off
-and starting it exploring itself.
+drone hovers where it is and stops exploring; the motors are never cut. In
+those states and landed, with `battery.auto_relaunch`, it also cancels the
+automatic relaunch, one already due included, until the next operator
+take-off: the low-battery return and landing still happen after an airborne
+stop, and every recharge then completes with the drone staying landed. The
+adapter logs "automatic relaunch cancelled by operator stop" once, at the
+stop that cancels it, and `flight.auto_relaunch` reads false. After any
+stop the drone never takes off without a new operator command. The next
+successful operator take-off (the only command that launches a landed drone;
+Explore does not) starts autonomy again, and with it the automatic relaunch
+after later recharges. An emergency landing is not interrupted, and a stop
+during one cancels nothing.
 
 While it explores, EGO's rates in the drone container:
 

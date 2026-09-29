@@ -75,8 +75,8 @@ MAX_MINUTES = 20.0
 # take-off command (climb and hold take about 8 s).
 TAKEOFF_TIMEOUT_S = 120.0
 # Why a trial that ends exceptionally after a take-off tears the stack down
-# even with --keep-stack: the stop (a hover in the air, a cancelled automatic
-# relaunch on the pad) may not arrive, and an emergency landing ignores it.
+# even with --keep-stack: the stop (a hover in the air, and no automatic
+# relaunch after it) may not arrive, and an emergency landing ignores it.
 UNATTENDED_DRONE = "a launched drone cannot be left unattended"
 # robot_states.jsonl: every robot's state from /api/fleet, this often (wall
 # seconds). A drone's taking_off lasts at least 3.5 s, so 1 Hz sees it.
@@ -1373,8 +1373,8 @@ class Trial:
                 if self.drones_launched:
                     # Nor a drone, from its take-off on: its flight
                     # controller carries on without the trial. Stop it
-                    # before the lengthy cleanup (on the pad the stop
-                    # cancels its automatic relaunch); the stack goes
+                    # before the lengthy cleanup (the stop also cancels
+                    # its automatic relaunch); the stack goes
                     # whatever --keep-stack says (UNATTENDED_DRONE).
                     self.phase("stop_drones", self.stop_drones)
                 raise

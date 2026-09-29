@@ -438,6 +438,20 @@ def test_a_stop_on_the_pad_logs_the_cancelled_relaunch(drone_module, sim_module)
     bridge._publish_arm.assert_not_called()
 
 
+def test_an_airborne_stop_hovers_and_logs_the_cancelled_relaunch(
+    drone_module, sim_module
+):
+    bridge = make_bridge(drone_module, sim_module, state=RETURNING)
+    bridge.supervisor.config = DroneConfig(battery=BatteryConfig(auto_relaunch=True))
+    bridge.stop()
+    assert bridge.supervisor.state == FLYING
+    bridge._publish_setpoint.assert_called_with(Hold(1.0, 2.0, 1.3, 0.5))
+    bridge.node.get_logger().info.assert_any_call(
+        "[robot_4] automatic relaunch cancelled by operator stop"
+    )
+    assert bridge.state()["flight"]["auto_relaunch"] is False
+
+
 def test_takeoff_command_arms_when_the_space_above_is_clear(drone_module, sim_module):
     bridge = make_bridge(drone_module, sim_module, state=LANDED)
     bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "z": 0.125, "yaw": 0.0}
