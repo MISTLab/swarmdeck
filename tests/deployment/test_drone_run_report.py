@@ -297,8 +297,31 @@ SUBT_STARTS = {
     "robot_1": (-14.5, -1.0),
     "robot_2": (-16.5, 1.0),
     "robot_3": (-16.5, -1.0),
-    "robot_4": (-18.5, 0.0),
+    "robot_4": (-17.9, 3.4),
 }
+
+
+def test_the_subt_drone_pad_keeps_the_take_off_radius_clear():
+    """The take-off check refuses any lidar return within 2 m of the pad
+    (adapters/landing_ground.py): the pad must keep that radius from the
+    hangar walls and from every ground robot's body (at most 0.6 m from its
+    start point), or the live trial's take-off is refused."""
+    import yaml
+
+    config = yaml.safe_load(
+        (Path(__file__).parents[2] / "configs/5robot_subt_drone.yaml").read_text()
+    )
+    poses = config["map"]["start_poses"]
+    pad = poses["robot_4"]
+    assert (pad["x"], pad["y"]) == SUBT_STARTS["robot_4"]
+    radius, body = 2.0, 0.6
+    assert pad["x"] - (-20.0) > radius  # back wall
+    assert 5.5 - abs(pad["y"]) > radius  # side walls
+    for robot, pose in poses.items():
+        if robot == "robot_4":
+            continue
+        gap = ((pose["x"] - pad["x"]) ** 2 + (pose["y"] - pad["y"]) ** 2) ** 0.5
+        assert gap - body > radius, robot
 
 
 def test_a_stationary_fleet_with_the_drone_over_its_pad_is_not_ahead():
