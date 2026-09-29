@@ -456,6 +456,94 @@ def test_operator_return_home_sets_returning(drone_module, sim_module):
     assert bridge._return_generation == 3 and bridge._objectives[3] == "return_home"
 
 
+@pytest.mark.parametrize("execute_after_takeoff", [False, True])
+def test_refused_return_home_never_flies_after_takeoff(
+    drone_module, sim_module, monkeypatch, execute_after_takeoff
+):
+    """A refusal retires the claim, even if MGG is BLOCKED until take-off
+    finishes or the session's executor does not run until then."""
+    from types import SimpleNamespace
+
+    import adapters.objective_planning as objective_planning
+    from adapters.flight_state import TAKING_OFF
+    from adapters.test.test_objective_planning import (
+        Response,
+        authority_with_home,
+        pose,
+        response_for,
+        rig,
+    )
+
+    clock = fake_clock(
+        monkeypatch, drone_module, objective_planning, start=time.monotonic()
+    )
+    bridge = make_bridge(drone_module, sim_module, state=LANDED)
+    bridge._next_home_probe = math.inf
+    pose_at(bridge, 1.0, 2.0, 0.125)
+    reason, actions = bridge.supervisor.takeoff(bridge._flight_inputs(clock[0]), True)
+    assert reason is None
+    bridge._apply(actions)
+    bridge._armed = True
+    assert bridge.supervisor.state == TAKING_OFF
+
+    def respond(request):
+        if bridge.supervisor.state == TAKING_OFF:
+            return response_for(request, status=Response.BLOCKED, reason="map settling")
+        return response_for(
+            request,
+            [
+                pose(1.0, 2.0, 1.325),
+                pose(request.goal.position.x, request.goal.position.y, 1.325),
+            ],
+        )
+
+    _rig_bridge, _rig_planner, client = rig(monkeypatch, respond)
+    current = authority_with_home()
+    current["navigation_frame"] = bridge.navigation_frame
+    bridge._mapping_authority = SimpleNamespace(current=lambda: current)
+    bridge.node.create_client.return_value = client
+    bridge.node.get_clock().now().to_msg.return_value = SimpleNamespace(
+        sec=12, nanosec=0
+    )
+    planner = objective_planning.MggObjectivePlanning(bridge, {})
+    bridge.objective_planner = planner
+
+    def complete_takeoff(_delay=0.0):
+        pose_at(bridge, 1.0, 2.0, 1.325)
+        bridge._flight_tick()
+        clock[0] += bridge.flight_config.takeoff_hold_s + 0.1
+        bridge._flight_tick()
+        assert bridge.supervisor.state == FLYING
+
+    monkeypatch.setattr(objective_planning.time, "sleep", complete_takeoff)
+    # The map is blocked now. Before the fix, execution retries this same
+    # answer and submits a route once the take-off completes during its wait.
+    assert planner.probe_home_route()[0] == "blocked"
+    with bridge._goal_lock:  # The session claims and notifies under this lock.
+        claim = planner.claim_objective("return_home")
+        epoch = planner._recovery_epoch
+        bridge.objective_claimed("return_home", claim.generation)
+    assert bridge.nav_status == "failed"
+    if execute_after_takeoff:
+        complete_takeoff()
+    accepted = planner.execute_claimed(claim)
+    if bridge.supervisor.state == TAKING_OFF:
+        complete_takeoff()
+    for _ in range(3):
+        planner.tick()
+        bridge._flight_tick()
+
+    bridge._send_ego_goal.assert_not_called()
+    assert bridge._goal_handle is None
+    assert not accepted
+    assert bridge.supervisor.state == FLYING
+    assert bridge.nav_status == "failed"
+    state = planner.decorate_state({"nav_status": bridge.nav_status})
+    assert state["nav_failure_reason"] == "the drone is taking off"
+    assert planner._recovery_epoch > epoch
+    assert not planner.execute_claimed(claim)
+
+
 def test_state_carries_flight_telemetry_and_height(drone_module, sim_module):
     bridge = make_bridge(drone_module, sim_module)
     bridge.objective_planner = None

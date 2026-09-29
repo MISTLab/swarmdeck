@@ -749,8 +749,9 @@ class DroneBridge(RobotBridge):
             self._flight_inputs(time.monotonic())
         )
         if reason is not None:
-            if self.set_nav_status_if_current(generation, "failed"):
-                self._nav_failure_reason = reason
+            # The session holds the goal lock, not the planner lock. Retire
+            # the claim before its queued executor can start planning.
+            self.objective_planner._fail_if_current(reason, generation)
             return
         self._return_generation = generation
         self._apply(actions)
