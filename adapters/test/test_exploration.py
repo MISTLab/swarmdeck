@@ -2075,6 +2075,30 @@ def test_on2_three_yields_without_a_controller_failure_are_not_exhausted(
     assert explorer.replan_client.call_async.call_count == 3
 
 
+def test_off3_physical_failure_then_yields_counts_the_failure_once(monkeypatch):
+    # diag-run15 §2 off-3 robot_0: a real 105 at 122.9 s, then yields at
+    # 144.1 and 160.5 s; the second yield retired it.
+    now = [50.0]
+    bridge, explorer = _yielding_rig(monkeypatch, "robot_0", now)
+    explorer.replan_client.call_async.side_effect = lambda _request: Future()
+    reason = _replace_after(_fail_physically, bridge, explorer, now, 3)
+    assert "peer stop" not in reason
+    _replace_after(_yield_to_robot_2, bridge, explorer, now, 4)
+    reason = _replace_after(_yield_to_robot_2, bridge, explorer, now, 5)
+    assert "peer stop 2 of 6 (not a movement attempt)" in reason
+    assert explorer.controller_replan_attempts == 1
+    assert explorer.consecutive_peer_stops == 2
+
+    # Physical exhaustion still takes three physical failures in all.
+    _replace_after(_fail_physically, bridge, explorer, now, 6)
+    assert explorer.controller_replan_attempts == 2
+    _fail_physically(bridge)
+    explorer.tick()
+    assert not explorer.active and explorer.status == "blocked"
+    assert "recovery exhausted after 3 failed movement attempts" in explorer.reason
+    assert "error_code=105" in explorer.reason
+
+
 def test_seven_peer_stops_without_progress_block_without_motion(monkeypatch):
     now = [50.0]
     bridge, explorer = _yielding_rig(monkeypatch, "robot_3", now)
