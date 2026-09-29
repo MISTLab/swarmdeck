@@ -134,6 +134,8 @@ def rig():
     explorer.peer_priority_waited_s = 0.0
     explorer.consecutive_peer_stops = 0
     explorer.peer_yield_max_consecutive = 6
+    explorer.recovery_progress_anchors = []
+    explorer.recovery_anchor_pending = False
     explorer.controller_replan_uncounted = False
     explorer.pending = None
     explorer.pending_kind = None
@@ -2115,6 +2117,177 @@ def test_success_resets_the_peer_stop_count(monkeypatch):
     explorer.tick()
     assert explorer.consecutive_peer_stops == 0
     assert explorer.controller_replan_attempts == 0
+
+
+# ------------------------------------------ progress during a recovery
+
+
+def _progress_rig(monkeypatch, now):
+    """A yielding rig whose robot stands at ``pose`` (x, y), in its plan frame."""
+    bridge, explorer = _yielding_rig(monkeypatch, "robot_3", now)
+    explorer.replan_client.call_async.side_effect = lambda _request: Future()
+    pose = [0.0, 0.0]
+    bridge._route_progress_pose = lambda frame: (
+        {"x": pose[0], "y": pose[1]} if frame == explorer.frame else None
+    )
+    return bridge, explorer, pose
+
+
+def _progress_logs(bridge):
+    return [
+        call.args[0]
+        for call in bridge.node.get_logger().info.call_args_list
+        if "recovery progress" in call.args[0]
+    ]
+
+
+def test_one_metre_from_the_streak_start_resets_both_budgets(monkeypatch):
+    now = [50.0]
+    bridge, explorer, pose = _progress_rig(monkeypatch, now)
+    _replace_after(_fail_physically, bridge, explorer, now, 3)
+    _replace_after(_yield_to_robot_2, bridge, explorer, now, 4)
+    _replace_after(_yield_to_robot_2, bridge, explorer, now, 5)
+    assert explorer.controller_replan_attempts == 1
+    assert explorer.consecutive_peer_stops == 2
+
+    pose[0] = 0.99
+    explorer.tick()
+    assert explorer.controller_replan_attempts == 1
+    assert explorer.consecutive_peer_stops == 2
+    assert not _progress_logs(bridge)
+
+    pose[0] = 1.0
+    explorer.tick()
+    assert explorer.controller_replan_attempts == 0
+    assert explorer.consecutive_peer_stops == 0
+    assert explorer.active and explorer.status == "exploring"
+    (line,) = _progress_logs(bridge)
+    assert "1.0 m" in line and "1 movement attempt(s), 2 peer stop(s)" in line
+
+    # The streak restarts where the robot now stands.
+    reason = _replace_after(_yield_to_robot_2, bridge, explorer, now, 6)
+    assert "peer stop 1 of 6 (not a movement attempt)" in reason
+    pose[0] = 1.5
+    explorer.tick()
+    assert explorer.consecutive_peer_stops == 1
+
+
+def test_progress_is_measured_only_while_a_replacement_path_executes(monkeypatch):
+    now = [50.0]
+    bridge, explorer, pose = _progress_rig(monkeypatch, now)
+    _yield_to(bridge, "robot_2")
+    explorer.tick()
+    assert explorer.consecutive_peer_stops == 1
+    # Displacement while holding (a pose jump, a push) is no progress.
+    pose[0] = 3.0
+    explorer.tick()
+    pose[0] = 0.0
+    now[0] = explorer.controller_replan_due
+    explorer.tick()
+    explorer.pending.set_result(NS(success=True, message=""))
+    explorer.on_path(path(stamp=3))
+    explorer.tick()
+    assert explorer.consecutive_peer_stops == 1
+    assert not _progress_logs(bridge)
+
+
+def test_many_short_replacement_legs_add_up_to_progress(monkeypatch):
+    now = [50.0]
+    bridge, explorer, pose = _progress_rig(monkeypatch, now)
+    for stamp in range(3, 7):
+        _replace_after(_yield_to_robot_2, bridge, explorer, now, stamp)
+        pose[0] += 0.3
+        explorer.tick()
+    # 0.3, 0.6 and 0.9 m after three peer stops; 1.2 m after the fourth.
+    assert explorer.consecutive_peer_stops == 0
+    assert len(_progress_logs(bridge)) == 1
+
+
+def test_the_streak_starts_at_its_first_counted_peer_stop(monkeypatch):
+    now = [50.0]
+    bridge, explorer, pose = _progress_rig(monkeypatch, now)
+    # An uncounted turn wait, then a replacement that drives 3 m.
+    _replace_after(lambda b: _wait_for(b, "robot_3"), bridge, explorer, now, 3)
+    pose[0] = 3.0
+    explorer.tick()
+    # A yield there begins the counted streak; creeping 0.5 m on is none.
+    _replace_after(_yield_to_robot_2, bridge, explorer, now, 4)
+    pose[0] = 3.5
+    explorer.tick()
+    assert explorer.consecutive_peer_stops == 1
+    assert not _progress_logs(bridge)
+    pose[0] = 4.0
+    explorer.tick()
+    assert explorer.consecutive_peer_stops == 0
+
+
+def _trip(bridge):
+    bridge._nav_failure_reason = "tilt 27\u00b0 past the 25\u00b0 limit (roll -27\u00b0, pitch 5\u00b0); replanning"
+    bridge.nav_status = "failed"
+
+
+def _trip_and_retreat(bridge, explorer, now, pose, retreat, *, to):
+    """Trip, back out along the track to ``to``, then wait for the plan."""
+    _trip(bridge)
+    retreat[0] = "active"
+    explorer.tick()
+    assert explorer.active, explorer.reason
+    pose[:] = to
+    now[0] += 1.0
+    explorer.tick()
+    retreat[0] = "succeeded"
+    now[0] += 0.2
+    explorer.tick()
+
+
+def _retreat_rig(monkeypatch, now):
+    bridge, explorer, pose = _progress_rig(monkeypatch, now)
+    retreat = [None]
+    bridge.tilt_retreat_status = lambda generation: (
+        retreat[0] if generation == explorer.controller_goal_generation else None
+    )
+    return bridge, explorer, pose, retreat
+
+
+def test_a_tilt_retreat_end_is_a_progress_anchor(monkeypatch):
+    now = [50.0]
+    bridge, explorer, pose, retreat = _retreat_rig(monkeypatch, now)
+    _trip_and_retreat(bridge, explorer, now, pose, retreat, to=[-1.5, 0.0])
+    explorer.pending.set_result(NS(success=True, message=""))
+    explorer.on_path(path(stamp=3))
+    assert explorer.controller_replan_attempts == 1
+    # 1.5 m from the trip, but where the retreat left it: no progress.
+    explorer.tick()
+    # Back toward the trip: 1.0 m from the retreat end, 0.5 m from the trip.
+    pose[:] = [-0.5, 0.0]
+    explorer.tick()
+    assert explorer.controller_replan_attempts == 1
+    assert not _progress_logs(bridge)
+    # Aside: 1.2 m from the retreat end and 1.9 m from the trip.
+    pose[:] = [-1.5, 1.2]
+    explorer.tick()
+    assert explorer.controller_replan_attempts == 0
+    assert len(_progress_logs(bridge)) == 1
+
+
+def test_trip_retreat_trip_loop_still_exhausts(monkeypatch):
+    now = [50.0]
+    bridge, explorer, pose, retreat = _retreat_rig(monkeypatch, now)
+    for stamp in (3, 4):
+        _trip_and_retreat(bridge, explorer, now, pose, retreat, to=[-1.5, 0.0])
+        explorer.pending.set_result(NS(success=True, message=""))
+        explorer.on_path(path(stamp=stamp))
+        # The replacement drives back up to the same slope.
+        for x in (-1.0, -0.5, -0.1):
+            pose[:] = [x, 0.0]
+            explorer.tick()
+        assert explorer.active and explorer.status == "exploring"
+    assert explorer.controller_replan_attempts == 2
+    _trip(bridge)
+    explorer.tick()
+    assert not explorer.active and explorer.status == "blocked"
+    assert "recovery exhausted after 3 failed movement attempts" in explorer.reason
+    assert not _progress_logs(bridge)
 
 
 def test_peer_yield_with_lost_controller_monitoring_is_terminal(monkeypatch):
