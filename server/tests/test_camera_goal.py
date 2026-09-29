@@ -527,3 +527,52 @@ def test_drone_camera_refusals_have_specific_bodies(fleet, extra, reason, messag
     assert response.status_code == 422
     assert response.json() == {"error": message, "reason": reason}
     assert socket.types() == ["project_pixel"]
+
+
+@pytest.mark.parametrize(
+    "separation,status", [(1.0, 200), (-1.0, 200), (0.999, 409), (-0.999, 409)]
+)
+def test_drone_camera_goal_taken_compares_vertical_separation(
+    fleet, separation, status
+):
+    registry, connect = fleet
+    goal = {"x": 4.5, "y": 1.0, "z": 3.0 + separation, "yaw": 0.0}
+    socket = connect(
+        "r0",
+        AdapterSocket("r0", point={"x": 5, "y": 1, "z": 0, "camera_goal": goal}),
+        capabilities=[*CAMERA_GOAL_CAPS, "flight"],
+    )
+    connect("r1", AdapterSocket("r1"))
+    registry.robots["r1"].goal = {"x": 4.5, "y": 1.0, "z": 3.0}
+    response = camera_goal()
+    assert response.status_code == status
+    if status == 200:
+        assert socket.messages[-1]["goal"] == goal
+    else:
+        assert response.json() == {
+            "error": "Goal position is already occupied/assigned to r1"
+        }
+        assert socket.types() == ["project_pixel"]
+
+
+@pytest.mark.parametrize("current_z,goal_z", [(None, None), (None, 10.0), (10.0, None)])
+def test_goal_taken_remains_2d_when_either_goal_has_no_height(fleet, current_z, goal_z):
+    registry, connect = fleet
+    connect("r1", AdapterSocket("r1"))
+    current = {"x": 4.5, "y": 1.0}
+    goal = {"x": 4.5, "y": 1.0}
+    if current_z is not None:
+        current["z"] = current_z
+    if goal_z is not None:
+        goal["z"] = goal_z
+    registry.robots["r1"].goal = current
+    assert state.goal_taken(goal, exclude="r0") == "r1"
+
+
+def test_goal_taken_compares_heights_in_the_shared_frame(fleet):
+    registry, connect = fleet
+    connect("r1", AdapterSocket("r1"), frame="local")
+    state.map_service.set_transform("r1", 10, 0, 0, z=10)
+    registry.robots["r1"].goal = {"x": 4.5, "y": 1.0, "z": 0.0}
+    assert state.goal_taken({"x": 14.5, "y": 1, "z": 11}, exclude="r0") is None
+    assert state.goal_taken({"x": 14.5, "y": 1, "z": 10.9}, exclude="r0") == "r1"

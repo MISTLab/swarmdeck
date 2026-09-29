@@ -652,7 +652,11 @@ async def reset_fleet(request_id: str | None = None) -> dict[str, Any]:
 
 
 def goal_taken(goal: dict[str, float], exclude: str, tol: float = 0.5) -> str | None:
-    """Find a duplicate goal after normalizing every robot to the shared frame."""
+    """Find a duplicate goal in the shared frame.
+
+    Goals with heights can share XY when at least 1 m apart vertically;
+    when either height is absent, retain the conservative 2D comparison.
+    """
     for rid, robot in registry.robots.items():
         if rid == exclude or not robot.goal:
             continue
@@ -661,6 +665,8 @@ def goal_taken(goal: dict[str, float], exclude: str, tol: float = 0.5) -> str | 
             if robot.coordinate_frame == "merged"
             else map_service.robot_to_world(rid, robot.goal)
         )
+        if "z" in current and "z" in goal and abs(current["z"] - goal["z"]) >= 1.0:
+            continue
         if abs(current["x"] - goal["x"]) < tol and abs(current["y"] - goal["y"]) < tol:
             return rid
     return None
