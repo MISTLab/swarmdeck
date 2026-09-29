@@ -2039,3 +2039,252 @@ def test_sim_fresh_tf_at_20_hz_moves_every_state_tick(sim_module, clock):
             sent_all.append(command)
     assert bridge.tilt_retreat_status(generation) == "succeeded"
     assert sent_all and all(c.linear.x < 0 for c in sent_all), "never held"
+
+
+# ------------------------------ tilted controller failures (diag-run13 §2)
+#
+# Run 13 off-2: a Scout climbing out of the hangar at about 11° got Nav2's
+# 104 (controller patience exceeded). Tilted past 8°, that is a "tilted
+# recovery": a trip zone at its own pose, after which MGG found no admissible
+# end and the robot waited 527 s. Operator directive: a tilted ground robot
+# backs out along its own track, so these failures get the tilt retreat too.
+
+
+def _controller_failure(sim_module, bridge, result):
+    """Nav2 aborts the active FollowPath goal with ``result``."""
+    from test_route_progress import _ImmediateFuture
+
+    bridge.pub_cmd.publish.reset_mock()
+    outcome = NS(status=sim_module.GoalStatus.STATUS_ABORTED, result=result)
+    bridge._goal_result(
+        _ImmediateFuture(outcome), bridge._goal_generation, bridge._goal_handle
+    )
+    assert bridge.nav_status == "failed"
+
+
+def _climb(bridge, clock, pitch_deg=11.0):
+    """Drive 1.5 m level along +x to 2.0 m, then onto a slope to 2.5 m."""
+    from test_route_progress import _sim_tick
+
+    for i in range(31):
+        clock[0] += 0.05
+        _tf(bridge, 0.5 + 0.05 * i)
+        _sim_tick(bridge)
+    for i in range(1, 11):
+        clock[0] += 0.05
+        _tf(bridge, 2.0 + 0.05 * i, pitch_deg=-pitch_deg * i / 10.0)
+        _sim_tick(bridge)
+
+
+def _exploring_with_retreat(sim_module):
+    from test_tilt_guard import _exploring
+
+    bridge, explorer, _execute, _handle = _exploring(sim_module)
+    bridge._tilt_retreat = TiltRetreat()
+    _zone_source(explorer.terrain_exclusions)
+    return bridge, explorer
+
+
+@pytest.mark.parametrize("code", [104, 105, 106])
+def test_tilted_controller_failure_records_its_zone_backs_out_then_replans(
+    sim_module, clock, code
+):
+    """The off-2 sequence: slope, 104 while tilted, zone, retreat, one replan."""
+    bridge, explorer = _exploring_with_retreat(sim_module)
+    generation = bridge._goal_generation
+    _climb(bridge, clock)
+    _controller_failure(sim_module, bridge, NS(error_code=code))
+    assert bridge._nav_failure_reason == (
+        f"error_code={code}; tilted recovery; replanning"
+    )
+    explorer.terrain_exclusions.record_trip.assert_called_once()
+    assert bridge.tilt_retreat_status(generation) == "active"
+    assert bridge.mode == "recover" and bridge._escape_from is None
+    lines = _logged(bridge)
+    assert any(
+        f"tilted recovery (roll 0°, pitch -11°): error_code={code}" in l for l in lines
+    )
+    assert any(
+        "tilt retreat: backing out along its track from tilt 11°" in l for l in lines
+    )
+    assert not any("skipping wedge escape" in l for l in lines)
+
+    explorer.tick()
+    assert explorer.active and explorer.status == "waiting"
+    x, x0 = 2.5, 2.5
+    for _ in range(100):
+        clock[0] += 0.2
+        bridge.pub_cmd.publish.reset_mock()
+        bridge.session_state_tick()
+        explorer.tick()
+        if bridge.tilt_retreat_status(generation) != "active":
+            break
+        explorer.replan_client.call_async.assert_not_called()
+        (command,) = _twists(bridge)
+        assert -0.15 <= command.linear.x < 0.0
+        x += command.linear.x * 0.2
+        _tf(bridge, x, pitch_deg=-11.0 * min(1.0, max(0.0, x - 2.0) / 0.5))
+    assert bridge.tilt_retreat_status(generation) == "succeeded"
+    assert x < x0 - 0.3
+    assert bridge.mode == "idle"
+    # The zone stays for every other purpose: recorded once, never removed.
+    explorer.terrain_exclusions.record_trip.assert_called_once()
+
+    clock[0] += 0.3
+    explorer.tick()
+    explorer.replan_client.call_async.assert_called_once()
+    assert explorer.controller_replan_attempts == 1
+    assert explorer.active and explorer.status == "waiting"
+
+
+def test_tilted_controller_failure_replans_after_a_bounded_retreat(sim_module, clock):
+    """Bound reached still tilted but below the limit: replan as after success."""
+    from test_route_progress import _sim_tick
+
+    bridge, explorer = _exploring_with_retreat(sim_module)
+    generation = bridge._goal_generation
+    for i in range(81):  # 4 m, all of it on an 18° slope below the 25° limit
+        clock[0] += 0.05
+        _tf(bridge, -1.5 + 0.05 * i, pitch_deg=-18.0)
+        _sim_tick(bridge)
+    _controller_failure(sim_module, bridge, NS(error_code=104))
+    assert bridge.tilt_retreat_status(generation) == "active"
+    explorer.tick()
+    x = 2.5
+    for _ in range(100):
+        clock[0] += 0.2
+        bridge.session_state_tick()
+        explorer.tick()
+        if bridge.tilt_retreat_status(generation) != "active":
+            break
+        x += bridge.pub_cmd.publish.call_args.args[0].linear.x * 0.2
+        _tf(bridge, x, pitch_deg=-18.0)
+    assert bridge.tilt_retreat_status(generation) == "bounded"
+    clock[0] += 0.3
+    explorer.tick()
+    explorer.replan_client.call_async.assert_called_once()
+    assert explorer.controller_replan_attempts == 1
+
+
+def test_a_refused_tilted_retreat_never_moves_and_the_no_go_retry_cap_blocks(
+    sim_module, clock
+):
+    """No breadcrumbs: no motion; MGG's endless "no path" ends in blocked."""
+    import json
+    from concurrent.futures import Future
+
+    from test_route_progress import _sim_tick
+
+    bridge, explorer = _exploring_with_retreat(sim_module)
+    generation = bridge._goal_generation
+    clock[0] += 0.05
+    _tf(bridge, 2.5, pitch_deg=-11.0)  # dropped here: one crumb, no track
+    _sim_tick(bridge)
+    _controller_failure(sim_module, bridge, NS(error_code=104))
+    assert bridge.tilt_retreat_status(generation) is None
+    assert bridge.mode == "idle" and bridge._escape_from is None
+    lines = _logged(bridge)
+    assert any("no tilt retreat: no recorded track" in l for l in lines)
+    assert any("skipping wedge escape: roll or pitch exceeds 8°" in l for l in lines)
+    explorer.terrain_exclusions.record_trip.assert_called_once()
+
+    request = Future()
+    explorer.replan_client.call_async.return_value = request
+    explorer.tick()
+    clock[0] += 0.3
+    explorer.tick()
+    explorer.replan_client.call_async.assert_called_once()
+    request.set_result(NS(success=True, message=""))
+    explorer.terrain_exclusions.robot_inside_zone.return_value = True
+    explorer.on_status(
+        NS(
+            data=json.dumps(
+                {
+                    "stamp_ns": 3_000_000_000,
+                    "state": "waiting",
+                    "reason": "planner returned no path; retrying automatically "
+                    "in 8.0 s",
+                }
+            )
+        )
+    )
+    windows = explorer.no_go_retry_max_windows
+    assert windows == 8
+    for window in range(windows + 1):
+        clock[0] += explorer.controller_replan_deadline_s + 0.1
+        bridge.pub_cmd.publish.reset_mock()
+        bridge.session_state_tick()
+        explorer.tick()
+        assert not [c for c in _twists(bridge) if c.linear.x or c.angular.z]
+        if window < windows:
+            assert explorer.active and explorer.status == "waiting"
+    assert not explorer.active and explorer.status == "blocked"
+    assert "no replacement path inside a no-go zone after 8 planner retries" in (
+        explorer.reason
+    )
+    explorer.replan_client.call_async.assert_called_once()  # PCI retried itself
+
+
+def test_a_level_controller_failure_is_unchanged_by_the_retreat(sim_module, clock):
+    """Level 104: the existing recoverable replan, no zone, no retreat."""
+    from test_route_progress import _sim_tick
+
+    bridge, explorer = _exploring_with_retreat(sim_module)
+    generation = bridge._goal_generation
+    for i in range(41):
+        clock[0] += 0.05
+        _tf(bridge, 0.5 + 0.05 * i)
+        _sim_tick(bridge)
+    _controller_failure(sim_module, bridge, NS(error_code=104))
+    assert bridge._nav_failure_reason == "error_code=104"
+    assert bridge.tilt_retreat_status(generation) is None
+    assert bridge._escape_from is None and bridge.mode == "idle"
+    assert not any("tilt" in l for l in _logged(bridge))
+    explorer.tick()
+    clock[0] += 0.2
+    bridge.pub_cmd.publish.reset_mock()
+    bridge.session_state_tick()
+    assert not [c for c in _twists(bridge) if c.linear.x or c.angular.z]
+    assert explorer.active and explorer.status == "waiting"
+    assert explorer.controller_replan_attempts == 1
+    explorer.replan_client.call_async.assert_called_once()
+    explorer.terrain_exclusions.record_trip.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "result", [NS(error_code=103), NS(error_code=102), NS(error_msg="TF error")]
+)
+def test_other_tilted_failures_keep_the_existing_tilted_recovery(
+    sim_module, clock, result
+):
+    """Only 104, 105 and 106 back out; any other tilted failure stays put."""
+    bridge, _explorer = _exploring_with_retreat(sim_module)
+    generation = bridge._goal_generation
+    _climb(bridge, clock)
+    _controller_failure(sim_module, bridge, result)
+    assert bridge._nav_failure_reason.endswith("tilted recovery; replanning")
+    assert bridge.tilt_retreat_status(generation) is None
+    assert any(
+        "skipping wedge escape: roll or pitch exceeds 8°" in l for l in _logged(bridge)
+    )
+
+
+@pytest.mark.parametrize(
+    "reason, stalled",
+    [
+        ("Controller patience exceeded; error_code=104", True),
+        ("error_code=104", True),
+        ("Failed to make progress; error_code=105", True),
+        ("No valid control; error_code=106", True),
+        ("No valid trajectories out of 440", True),
+        ("Invalid path; error_code=103", False),
+        ("error_code=1040", False),
+        ("tilt 27° past the 25° limit (roll 27°, pitch 0°); replanning", False),
+        ("no progress along the route for 30 s", False),
+        (None, False),
+    ],
+)
+def test_stalled_controller_failures_are_104_105_and_106(reason, stalled):
+    from adapters.tilt_retreat import is_stalled_controller_failure
+
+    assert is_stalled_controller_failure(reason) is stalled

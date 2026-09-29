@@ -62,6 +62,14 @@ returns ``HOLD`` (zero velocity) and advances nothing, until a fresh sample
 arrives or the sample goes stale (``STALE_SAMPLE_S``) and the retreat aborts. Reaching that boundary is
 outcome ``bounded`` below the limit, an abort at or above it.
 
+diag-run13 §2 (run 13, off-2): a Scout on a slope got Nav2's 104 with roll or
+pitch past 8°. That "tilted recovery" records a trip zone at the robot's own
+pose, and MGG then found no admissible end outside it for 527 s. Operator
+directive: a tilted ground robot backs out along its own track. So a stalled
+controller (``is_stalled_controller_failure``: 104, 105, 106) while tilted
+starts this same retreat after its zone is recorded, with the same admission,
+stops, breadcrumbs and exemption of only its own zone.
+
 Nothing here imports ROS. A bridge feeds ``record`` with every pose sample,
 calls ``begin`` from its tilt failure, sends each ``tick``'s ``RetreatCommand``
 on its low-level velocity path (never Nav2, whose costmap and critics refuse a
@@ -125,6 +133,24 @@ RECOVERABLE_LIMIT_PATTERN = re.compile(
 def is_recoverable_tilt_limit(reason) -> bool:
     """Whether ``reason`` is the tilt guard's recoverable limit failure."""
     return isinstance(reason, str) and bool(RECOVERABLE_LIMIT_PATTERN.search(reason))
+
+
+# Nav2 FollowPath failures of a controller that could not move the robot on:
+# 104 PATIENCE_EXCEEDED, 105 FAILED_TO_MAKE_PROGRESS and 106 NO_VALID_CONTROL
+# (Jazzy), by typed label, DWB's text or bare code. With roll or pitch past 8°
+# these also start a retreat (diag-run13 §2); INVALID_PATH (103) and the
+# others do not.
+STALLED_CONTROLLER_PATTERN = re.compile(
+    r"\bcontroller patience exceeded\b|\bfailed[ _]to[ _]make[ _]progress\b"
+    r"|\bno[ _]valid[ _]control\b|\bno valid trajectories\b"
+    r"|(?:^|;\s*)error_code=10[456](?:\s*;|\s*$)",
+    re.IGNORECASE,
+)
+
+
+def is_stalled_controller_failure(reason) -> bool:
+    """Whether ``reason`` is a Nav2 controller failure 104, 105 or 106."""
+    return isinstance(reason, str) and bool(STALLED_CONTROLLER_PATTERN.search(reason))
 
 
 def is_ground_platform(spec) -> bool:

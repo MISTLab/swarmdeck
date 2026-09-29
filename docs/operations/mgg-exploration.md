@@ -118,7 +118,9 @@ on level ground only. The inherited simulation tilt policy still applies to
 every failed goal: with roll or pitch above 8°, an `Invalid path` or a bare
 `error_code=103` (like a patience failure) becomes a `tilted recovery;
 replanning`, which counts as physical evidence, records a terrain trip and
-replans. A FollowPath `error_code=104` segment, if present,
+replans. The adapter logs each one as `tilted recovery (roll R°, pitch P°):
+<reason>`. A tilted 104, 105 or 106 first backs out along its own track; see
+[Tilt retreat](#tilt-retreat-backing-out-along-the-robots-own-track). A FollowPath `error_code=104` segment, if present,
 is recognised with or without a preceding semicolon-separated message, including
 the message-less patience failure seen in run 10b. Humble's FollowPath has no
 `error_code`, so only textual diagnostics apply there. These controller failures
@@ -174,7 +176,14 @@ zone on a slope: PCI retried after 1, 4 and 8 s, and the deadline stopped
 exploration in between. The attempt count is unchanged, a later controller
 failure still counts against it, and an operator command or a `blocked`/`complete`
 planner status still ends the session. Once the zone expires (10 minutes), the
-next deadline applies as usual.
+next deadline applies as usual. MGG never reports `blocked` there, so the
+extra windows are bounded: after `no_go_retry_max_windows` of them (default 8,
+2 minutes at the 15-second window) the next deadline stops exploration
+**EXPLORE BLOCKED**, with the reason `controller recovery blocked: no
+replacement path inside a no-go zone after N planner retries (...)`. A
+replacement path restarts the count. In run 13 (diag-run13 §2), two robots
+boxed in by their own tilted-recovery zones waited 214 and 527 s, until the
+trial ended.
 
 An empty native plan, or a path ending within PCI's minimum progress distance
 (`reach_distance`, 0.3 m by default), is not arrival evidence and does not declare exploration
@@ -1137,12 +1146,18 @@ Details:
   pose more than 0.5 m from the last crumb (a stretch driven past the limit).
   A jump during a retreat also stops it. The crumbs backed over are dropped
   afterwards.
-- **Trigger.** Only the tilt guard's recoverable limit failure (`tilt N° past
+- **Trigger.** The tilt guard's recoverable limit failure (`tilt N° past
   the M° limit (...); replanning`) below the terminal limit, during exploration
-  or a navigate/return-home goal. It replaces "skipping wedge escape: tilt
-  failure", and clears any wedge escape still armed. The rising-tilt and
-  terminal forms, tilted Nav2 failures, and a lost-monitoring latch keep their
-  existing behaviour.
+  or a navigate/return-home goal. Also (diag-run13 §2) a stalled Nav2
+  controller, 104 (patience exceeded), 105 (failed to make progress) or 106
+  (no valid control), with roll or pitch above 8°: the tilted recovery whose
+  zone at the robot's own pose left run 13's off-2 Scout without an admissible
+  end for 527 s. Its trip is recorded first, and the retreat is the same:
+  admission, stops, breadcrumbs, and only this trip's zone exempt; the zone
+  stays for every other purpose. Either replaces "skipping wedge escape: ...",
+  and clears any wedge escape still armed. The rising-tilt and terminal forms,
+  other tilted Nav2 failures (103, for one), and a lost-monitoring latch keep
+  their existing behaviour.
 - **Refusals** (logged as `no tilt retreat: <why>`, existing behaviour
   otherwise):
   - no planner owns the goal's recovery, or its movement attempts are spent;

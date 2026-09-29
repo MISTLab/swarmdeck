@@ -48,6 +48,11 @@ def test_exploration_uses_configured_stable_planning_frame(monkeypatch):
     explorer = MggExploration(bridge, {})
 
     assert explorer.frame == "r0/odom"
+    assert explorer.no_go_retry_max_windows == 8
+    assert (
+        MggExploration(bridge, {"no_go_retry_max_windows": 3}).no_go_retry_max_windows
+        == 3
+    )
     with pytest.raises(ValueError, match="configured MGG planning frame"):
         MggExploration(bridge, {"frame": "r0/navigation_frame"})
 
@@ -112,6 +117,8 @@ def rig():
     explorer.controller_replan_deadline = 0.0
     explorer.controller_replan_due = 0.0
     explorer.awaiting_replan_path = False
+    explorer.no_go_retry_windows = 0
+    explorer.no_go_retry_max_windows = 8
     explorer.controller_replan_max_attempts = 2
     explorer.controller_replan_deadline_s = 15.0
     explorer.controller_replan_backoff_s = 0.0
@@ -1057,6 +1064,45 @@ def test_no_path_inside_a_no_go_zone_waits_for_the_planner_retry():
     assert bridge.follow_path.call_args.kwargs == {
         "expected_generation": goal_generation
     }
+
+
+def test_no_path_inside_a_no_go_zone_is_blocked_after_the_retry_cap():
+    # Run 13 (diag-run13 §2): MGG never says "blocked" to a robot boxed in by
+    # its own tilted-recovery zone, which then waited 214 and 527 s.
+    bridge, explorer = rig()
+    explorer.no_go_retry_max_windows = 3
+    explorer.terrain_exclusions.robot_inside_zone.return_value = True
+    _recovering_without_a_path(
+        bridge, explorer, "planner returned no path; retrying automatically in 8.0 s"
+    )
+    for _ in range(3):
+        explorer.controller_replan_deadline = time.monotonic() - 1.0
+        explorer.tick()
+        assert explorer.active and explorer.status == "waiting"
+    explorer.controller_replan_deadline = time.monotonic() - 1.0
+    explorer.tick()
+    assert not explorer.active and explorer.status == "blocked"
+    assert explorer.reason.startswith(
+        "controller recovery blocked: no replacement path inside a no-go zone "
+        "after 3 planner retries (4 windows of 15 s)"
+    )
+    explorer.replan_client.call_async.assert_called_once()
+
+
+def test_a_replacement_path_restarts_the_no_go_retry_count():
+    bridge, explorer = rig()
+    explorer.no_go_retry_max_windows = 2
+    explorer.terrain_exclusions.robot_inside_zone.return_value = True
+    _recovering_without_a_path(
+        bridge, explorer, "planner returned no path; retrying automatically in 8.0 s"
+    )
+    for _ in range(2):
+        explorer.controller_replan_deadline = time.monotonic() - 1.0
+        explorer.tick()
+    assert explorer.no_go_retry_windows == 2
+    explorer.on_path(path(stamp=4, points=[(0.5, 0.0, 0.0), (1.5, 0.0, 0.0)]))
+    assert explorer.status == "exploring"
+    assert explorer.no_go_retry_windows == 0
 
 
 def test_no_path_inside_a_no_go_zone_still_yields_to_an_operator_command():
