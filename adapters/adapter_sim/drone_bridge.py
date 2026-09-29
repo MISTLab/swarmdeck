@@ -1769,6 +1769,14 @@ class DroneBridge(RobotBridge):
             self._last_drive_at = now
             self.mode = "teleop"
 
+    def operator_cancel_goal(self) -> int:
+        """An operator cancellation ends a return in hover. Internal cancels
+        (claims and map-epoch recovery) must keep their return intent."""
+        with self._goal_lock:
+            if self.supervisor.state == RETURNING:
+                self._apply(self.supervisor.stop(self._flight_inputs(time.monotonic())))
+            return self.cancel()
+
     def cancel(self) -> int:
         """Cancel the goal; navigation or exploration takes over from here
         (objective claims, exploration start), so teleop is retired too."""

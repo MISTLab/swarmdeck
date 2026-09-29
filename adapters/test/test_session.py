@@ -104,6 +104,26 @@ def test_exploration_refusal_holds_goal_lock_and_does_not_start(capsys):
     assert "the drone is returning home" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("optional_hook", [False, True])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_cancel_without_operator_hook_preserves_ground_behavior(optional_hook, legacy):
+    calls = []
+    bridge = SimpleNamespace()
+    setattr(
+        bridge, "cancel" if legacy else "cancel_goal", lambda: calls.append("cancel")
+    )
+    if optional_hook:
+        bridge.operator_cancel_goal = None
+
+    async def run():
+        await dispatch_command(
+            bridge, {"type": "cancel_goal"}, asyncio.get_running_loop()
+        )
+
+    asyncio.run(run())
+    assert calls == ["cancel"]
+
+
 def test_home_objective_stops_exploration_before_dispatching_home():
     calls = []
     bridge = SimpleNamespace(

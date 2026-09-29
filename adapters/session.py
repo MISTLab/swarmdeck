@@ -279,7 +279,11 @@ async def dispatch_command(
 
                 await loop.run_in_executor(None, run_if_current)
     elif kind == "cancel_goal":
-        (getattr(bridge, "cancel_goal", None) or bridge.cancel)()
+        operator_cancel = getattr(bridge, "operator_cancel_goal", None)
+        if callable(operator_cancel):
+            operator_cancel()
+        else:
+            (getattr(bridge, "cancel_goal", None) or bridge.cancel)()
     elif kind == "drive":
         lin, ang = msg.get("linear", 0.0), msg.get("angular", 0.0)
         # Only a drone climbs or descends; ground robots never see `vertical`.

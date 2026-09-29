@@ -544,10 +544,7 @@ def test_refused_return_home_never_flies_after_takeoff(
     assert not planner.execute_claimed(claim)
 
 
-@pytest.mark.parametrize("command", ["navigate", "explore"])
-def test_refused_command_during_return_keeps_flying_home_and_lands(
-    drone_module, sim_module, monkeypatch, command
-):
+def returning_drone_with_objective_planner(drone_module, sim_module, monkeypatch):
     import asyncio
     from types import SimpleNamespace
 
@@ -599,7 +596,11 @@ def test_refused_command_during_return_keeps_flying_home_and_lands(
         await dispatch_command(
             bridge,
             {
-                "type": "explore" if objective == "explore" else "plan_objective",
+                "type": (
+                    objective
+                    if objective in ("explore", "cancel_goal")
+                    else "plan_objective"
+                ),
                 "objective": objective,
                 "enabled": True,
                 "goal": {"x": 9.0, "y": 2.0, "z": 1.3},
@@ -612,6 +613,18 @@ def test_refused_command_during_return_keeps_flying_home_and_lands(
 
     asyncio.run(dispatch("return_home"))
     assert bridge.supervisor.state == RETURNING and bridge.nav_status == "active"
+    return bridge, clock, client, dispatch
+
+
+@pytest.mark.parametrize("command", ["navigate", "explore"])
+def test_refused_command_during_return_keeps_flying_home_and_lands(
+    drone_module, sim_module, monkeypatch, command
+):
+    import asyncio
+
+    bridge, clock, client, dispatch = returning_drone_with_objective_planner(
+        drone_module, sim_module, monkeypatch
+    )
     generation, route = bridge._goal_generation, bridge._goal_handle
     assert isinstance(route, EgoRoute)
     bridge._publish_ego_cancel.assert_not_called()
@@ -654,6 +667,46 @@ def test_refused_command_during_return_keeps_flying_home_and_lands(
         bridge._flight_tick()
     assert bridge.supervisor.state == LANDED
     bridge._publish_arm.assert_called_with(False)
+
+
+def test_operator_cancel_return_hovers_and_accepts_a_later_navigate(
+    drone_module, sim_module, monkeypatch
+):
+    import asyncio
+
+    bridge, _clock, _client, dispatch = returning_drone_with_objective_planner(
+        drone_module, sim_module, monkeypatch
+    )
+    generation = bridge._goal_generation
+    asyncio.run(dispatch("cancel_goal"))
+    assert bridge.supervisor.state == FLYING
+    assert bridge._goal_generation > generation
+    assert bridge._goal_handle is None
+    assert bridge.nav_status == "cancelled" and bridge.mode == "idle"
+    bridge._publish_ego_cancel.assert_called_once()
+    bridge._publish_setpoint.assert_called_with(Hold(1.0, 2.0, 1.3, 0.5))
+    bridge._flight_tick()
+    assert bridge.supervisor.state == FLYING and bridge._goal_handle is None
+    asyncio.run(dispatch("navigate"))
+    assert bridge.supervisor.state == FLYING and bridge.nav_status == "active"
+    assert isinstance(bridge._goal_handle, EgoRoute)
+    assert bridge.goal["x"] == 9.0
+
+
+def test_internal_return_claim_preserves_returning_state(
+    drone_module, sim_module, monkeypatch
+):
+    bridge, _clock, _client, _dispatch = returning_drone_with_objective_planner(
+        drone_module, sim_module, monkeypatch
+    )
+    planner = bridge.objective_planner
+    with bridge._goal_lock:
+        claim = planner.claim_objective("return_home")
+        assert bridge.supervisor.state == RETURNING
+        bridge.objective_claimed("return_home", claim.generation)
+    assert planner.execute_claimed(claim)
+    assert bridge.supervisor.state == RETURNING and bridge.nav_status == "active"
+    assert isinstance(bridge._goal_handle, EgoRoute)
 
 
 @pytest.mark.parametrize(
