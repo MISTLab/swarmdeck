@@ -1929,13 +1929,18 @@ class DroneBridge(RobotBridge):
             + cell,
         )
         bottoms = cells[:, 2] - cell / 2
-        ceilings = bottoms[bottoms > ground + 0.3]
+        floor_clutter = ground + 0.3
+        ceilings = bottoms[bottoms > floor_clutter]
+        # A capping cell within one cell of the clutter cut-off belongs to a
+        # wall standing on this floor beside or ahead of the goal, not to an
+        # overhead obstacle: the goal is too close to that wall.
+        beside_wall = False
         if len(ceilings):
+            lowest = float(ceilings.min())
+            beside_wall = lowest <= floor_clutter + cell + 1e-9
             high = min(
                 high,
-                float(ceilings.min())
-                - self.flight_config.base_height_m
-                - SCOUT_BAND_MARGIN_M,
+                lowest - self.flight_config.base_height_m - SCOUT_BAND_MARGIN_M,
             )
         if hit["surface"] == "side" and hit["z"] > pose["z"]:
             # The depth camera may see a roof before the lidar does. Treat
@@ -1943,8 +1948,10 @@ class DroneBridge(RobotBridge):
             high = min(
                 high, hit["z"] - self.flight_config.base_height_m - SCOUT_BAND_MARGIN_M
             )
-        if not all(math.isfinite(v) for v in (low, high, target_z)) or low > high:
+        if not all(math.isfinite(v) for v in (low, high, target_z)):
             return None, "no_safe_height"
+        if low > high:
+            return None, "too_close" if beside_wall else "no_safe_height"
         return {
             "x": x,
             "y": y,

@@ -3917,6 +3917,58 @@ def test_drone_camera_backoff_refuses_only_when_there_is_no_room(
         assert point["camera_goal"]["x"] == pytest.approx(hit_x - 0.554)
 
 
+def lower_wall(angle_deg, top=0.95):
+    """Lidar returns off a wall through (5, 0) up to `top`, turned
+    `angle_deg` from facing a drone at the origin head-on."""
+    angle = math.radians(angle_deg)
+    along = np.arange(-3.0, 3.0, 0.05)
+    points = []
+    for depth in (0.05, 0.15):  # the wall's two faces, 0.2 m thick
+        for z in np.arange(0.0, top + 1e-9, 0.05):
+            points.append(
+                np.column_stack(
+                    [
+                        5.0 + depth * math.cos(angle) - along * math.sin(angle),
+                        depth * math.sin(angle) + along * math.cos(angle),
+                        np.full(along.size, z),
+                    ]
+                )
+            )
+    return np.vstack(points)
+
+
+@pytest.mark.parametrize(
+    "angle_deg,refusal",
+    [
+        (0.0, None),  # head-on: the backed-off goal clears the wall's cells
+        (60.0, "too_close"),  # at an angle: the goal sits beside the wall
+    ],
+)
+def test_drone_camera_goal_at_a_lidar_seen_lower_wall(
+    drone_module, sim_module, monkeypatch, angle_deg, refusal
+):
+    """A lower wall the lidar has seen: its cells reach down to the floor.
+    A goal beside such a wall is too close to it, not short of a safe
+    height under a ceiling."""
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.base_height = 0.125
+    bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "z": 1.3, "yaw": 0.0}
+    bridge.ground.add_points(plane(0.0, 3.5, 5.5, -1, 1), (0, 0, 1.3))
+    wall = lower_wall(angle_deg)
+    bridge.ground.add_points(wall, (0, 0, 1.3))
+    bridge.obstacles.add_points(wall, (0, 0, 1.3))
+    fake_camera_hit(monkeypatch, sim_module, bridge, 5.0, 0.0, 0.6 - 1.175)
+    point, reason = bridge._depth_hit((0, 0, 1, 1), with_height=True)
+    assert reason is None and point["surface"] == "side"
+    if refusal:
+        assert point["camera_goal_reason"] == refusal
+        assert "camera_goal" not in point
+    else:
+        assert point["camera_goal"] == pytest.approx(
+            {"x": 4.446, "y": 0.0, "z": 1.075, "yaw": 0.0}
+        )
+
+
 def test_a_drone_camera_goal_uses_the_pose_its_hit_was_projected_from(
     drone_module, sim_module, monkeypatch
 ):
