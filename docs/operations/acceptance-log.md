@@ -26,6 +26,14 @@ changed downstream files exactly. These checks do not constitute a live rollout.
 The patch has since been committed to MGGPlanner `ros2` as `32b7608`, which
 `MGG_REV` pins; its full MGG suite passed (236 tests).
 
+<!--
+Entry template for the drone scout's live SubT run (drone scout Task 23;
+docs/operations/drone-scout.md, "Live SubT run"). Add it as the first row
+once the run is done; nothing is recorded until then.
+
+| <date> | SwarmDeck `<commit>`; `ARGOS_REF` `<ref>`, `EGO_REV` `<rev>`, `MGG_REV` `<rev>` | tuf SubT Finals, 4 ground + drone (`subt_drone`), missions `<3 m/s id>`, `<5 m/s id>` | 3 m/s: judge `<exit>`, drone `<m>` m vs ground `<m>` m, merged with `<robots>`, automatic landing at `<s>` s left, relaunched `<yes/no>`, `<n>` collisions, `position_cmd` `<Hz>`, replan `<Hz>`, RTF `<x>`. 5 m/s: the same. Lower level: goal, Explore here, Move up/down, landing `<pass/fail>`; fleet award N/A (blocked, auction off) | Real hardware; multi-drone behaviour; runs beyond 20 simulated minutes; the fleet auction with the drone (off); the default 1200 s battery (the scenario flies 900 s) |
+-->
+
 | Date | Revision / images | Scenario and mission | Result | What it does not establish |
 | --- | --- | --- | --- | --- |
 | 2026-09-22 (map-growth rollout) | `swarmdeck-mapping`, `swarmdeck-mgg`, and `swarmdeck-ui`: `map-growth-20260922`; updated bound Python replication/server sources | Benchbot `planning-next`, UI 15173, `subt_finals`, mission `c96d301a-642b-4d3e-9bad-7d5dd5e9cbfd` | Built and deployed matching native product writer/reader plus the local-map UI. Restarting peers/MGG into the current simulator network namespace restored telemetry: the old namespace had no routes while the simulator had its live interface. All four robots remained online with navigation ready; every native worker published without error. The actual deployed browser rendered Local R2 with 4,096 points from one source versus the global composite's 16,384 points from four sources, with 4/4 online and a playing 320×240 camera. ARGoS traction/floodlight image unchanged. Rollback source/config archive retained at `/home/sroy/map-growth-build/pre-rollout-python.tar.gz`. | No motion or exploration was commanded. Peer restart advanced map epochs to 2 and began fresh local maps; the earlier large-history evidence remains an offline qualification, not a long-duration live mission test. |

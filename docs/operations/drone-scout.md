@@ -707,7 +707,10 @@ The drone adapter (`adapters/adapter_sim/drone_bridge.py`) and the MGG launch
   (`peer_body_radius_m` and `RobotParams.size_extension`, which
   `fleet.launch.py` sets from `spawn_fleet.MGG_PEER_*`: MGG's peer bodies are unbounded-height discs in
   the aerial planner too, and the drone's adapter hands its planner the
-  peers' positions as a ground robot's does), and MGG's frontier tour
+  peers' positions as a ground robot's does), the fleet auction's shared
+  topics (`tour_bid_out`/`tour_bid_in` on `/mgg/tour_bids`,
+  `tour_award_out`/`tour_award_in` on `/mgg/tour_awards`, as roadmaps share
+  `/mgg/graphs`; MGG creates them only with the auction on), and MGG's frontier tour
   (on) and fleet auction (off) from `SWARMDECK_MGG_TOUR` and
   `SWARMDECK_MGG_FLEET`. With the auction off (the default), the bids above
   are unused and MGG reports `fleet_enabled` false (no fleet coordinator),
@@ -844,3 +847,101 @@ advances only as MGG's published configuration shows it applied:
   task and stops exploration in one hold of the goal lock, so no flight tick
   in between can rejoin the fleet. MGG refusing ends it without scouting
   too: the drone hovers out of the fleet until it explores again.
+
+## Live SubT run
+
+Four ground robots and the drone in the SubT Finals world (drone scout design
+§1, Task 23): the drone explores ahead of the ground robots and its map merges
+with theirs; it returns home and lands automatically with at least the
+reserve left, recharges and relaunches; no collisions.
+
+**Scenario.** `configs/5robot_subt_drone.yaml`, alias `subt_drone`
+(`scripts/sim-up --scenario subt_drone`; the simulation now takes up to five
+peers, `peer0`–`peer4`). The ground fleet stands as in
+`4robot_subt_finals.yaml`; the drone (`robot_4`, drift odometry) stands on
+its pad behind it at (−18.5, 0), facing the tunnel, so the fleet-wide
+Explore releases it last. `fleet.drone.battery`: `flight_time_s` 900 (1200 by
+default), `recharge_s` 300, `auto_relaunch` true, the reserve at its default
+120 s. The shorter battery is for the trial's 20 simulated minutes: the
+battery drains in wall time while the trial's deadline is simulated time,
+and at a real-time factor of 1 the drone, airborne from the start and
+released about 2 min later, turns home after about 11 min of flight, lands,
+recharges for 5 min and relaunches with about 3 min left. A slower real-time
+factor only leaves more simulated time.
+
+**Stack settings.** As the ground runs 13–15: `--odometry drift` (the drone
+is drift in any case), `--robot-poses ground_truth`, MGG's tour on and its
+fleet auction off (`--mgg-tour 1 --mgg-fleet 0`: the auction stays off until
+SwarmDeck stops leasing MGG exploration targets). Inter-robot closures come
+from the host's `sessions/simulation-reset/deployment.env`
+(`SWARMDECK_INTER_ROBOT_CLOSURES=true` on tuf, as for those runs); without
+them the drone's map merges with nobody's. The drone's C-SLAM peer (`peer4`)
+needs nothing more: the peer-body mask knows the drone platform
+(`autonomy/peer_mask.py`).
+
+**Running it**, on tuf, from the checkout whose stack it launches (the
+drone's speed is `SWARMDECK_DRONE_SPEED_MPS`, 3 then 5 m/s):
+
+    cd ~/swarmdeck-ws/drone-scout
+    ./scripts/sim-up --down
+    SWARMDECK_DRONE_SPEED_MPS=3 python3 tools/sim_trial.py run \
+        --scenario subt_drone --render gpu --odometry drift \
+        --robot-poses ground_truth --mgg-tour 1 --mgg-fleet 0 --build \
+        --label drone-3mps
+    python3 scripts/drone_run_report.py judge \
+        sessions/sim-trials/drone-3mps/robot_states.jsonl --drone robot_4 \
+        --ground robot_0 robot_1 robot_2 robot_3
+
+`tools/sim_trial.py` does for the drone what an operator would: once the
+fleet is ready it records every robot's `/api/fleet` state once a second
+to `robot_states.jsonl` (pose, `flight`, `peer_slam`, `home_pose`), sends
+the drone's take-off (`flight_command` `takeoff`, the robots with the
+`flight` capability, listed as `drones` in `start.json`) and waits until it
+reports `flying`, then sends the fleet-wide Explore. A drone that is not
+flying 120 s after the take-off fails the trial with its state and take-off
+refusal. `scripts/drone_run_report.py record` records the same states from
+the dashboard socket for a stack brought up by hand, taking the drone off
+and starting it exploring itself.
+
+While it explores, EGO's rates in the drone container:
+
+    docker exec swarmdeck-drone-1 bash -lc 'source /opt/ros/jazzy/setup.bash && source /opt/ego/install/setup.bash && timeout 60 ros2 topic hz /robot_4/flight/position_cmd | tail -n 4; timeout 60 ros2 topic hz /robot_4/ego/planning/bspline | tail -n 4'
+
+**The judge** exits 0 when the drone's farthest horizontal distance from
+where it was first recorded exceeds every ground robot's; its map merged
+with at least one ground robot (`merged_with`: a verified closure in either
+robot's `peer_slam.by_peer`); it made at least one automatic return and
+landing, each with `remaining_s` at least the reserve; it took off again
+after a recharge; and no `collision` alert was raised. It exits 2 and names
+each failed criterion otherwise. The fleet-award check of the
+operator-directed run below is reported under `skipped`: N/A (blocked) while
+the auction is off. `position_cmd` should be near 100 Hz and the replan
+(`bspline`) at least 0.5 Hz while exploring.
+
+**Operator-directed exploration in the lower level** (with the 3 m/s stack
+kept up: `--keep-stack`), in the dashboard:
+1. With the drone selected and Set goal armed, click the floor of the lower
+   level reached by the ramp descent (about z = −3.9 m) with "Explore if
+   unknown" on: the goal is 1 m above the clicked floor, EGO flies it and the
+   drone reaches it (`nav_status` `succeeded`) with no collision alert.
+2. "Explore here" on the drone's card, then a point on the lower level: the
+   drone flies there, the card reads EXPLORING REGION, and it explores
+   inside its default box around the point only; when the box is exhausted
+   it scouts again. MGG's "left the fleet; claims released" and the ground
+   robots' next award without the drone are N/A (blocked): with the auction
+   off, leaving the fleet counts as held and there is no award.
+3. Move down (F) for two seconds, then Move up (R): it descends, climbs, and
+   hovers on release; over the lower level's floor, Move down stops about
+   0.5 m above it.
+4. Land on the lower level, then Take off: the landing is refused or
+   relocated if the ground under the drone was never observed.
+
+**Results.** One row per run: date, SwarmDeck commit, `ARGOS_REF`,
+`EGO_REV`, `MGG_REV`, speed, real-time factor, the judge's numbers
+(`drone_farthest_m`, `ground_farthest_m`, `merged_with`, the automatic
+landings' `remaining_s`, `relaunched`, `collisions`) and the two `topic hz`
+rates; then one row per operator-directed check with its observed messages.
+No run has been recorded yet.
+
+| Date | SwarmDeck | `ARGOS_REF` | `EGO_REV` | `MGG_REV` | Speed | RTF | Judge | `position_cmd` | `bspline` |
+|---|---|---|---|---|---|---|---|---|---|

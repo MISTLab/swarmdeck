@@ -42,12 +42,16 @@ built (`--build` lets `sim-up` build them).
    and the `/clock`, under the sim container's `/app/sessions/sim-trials/<label>/recorder`.
 3. **Wait.** It waits (`--ready-timeout`, 900 s) until every robot has ground
    truth and `/api/fleet` shows it online, navigation-ready, explore-capable
-   and holding mapping authority.
+   and holding mapping authority. From then on it records every robot's
+   `/api/fleet` state once a second to `robot_states.jsonl`.
 4. **Explore.** It sends the dashboard's fleet-wide `start_explore` over the
    server's `/ws` (from inside the server container). The robots leave the
    staging area in turn, as they do when the operator presses Explore.
    `--per-robot-explore` sends one command per robot instead, as the run-8
-   scratch runs did.
+   scratch runs did. A drone (a robot with the `flight` capability) is
+   taken off first, and Explore is sent once it reports `flying`; one not
+   flying within 120 s fails the trial (`docs/operations/drone-scout.md`,
+   "Live SubT run").
 5. **Snapshot.** Every `--snapshot-interval` (60) simulated seconds, a
    throwaway `swarmdeck-mapping:mola-native` container mounts the peer-map
    volume read-only. It copies each robot's coherent planner product (index,
@@ -124,7 +128,8 @@ overrides it):
 | `peer_maps-<mission>.tgz` | The peer-map volume at the end |
 | `maps.json` | Product settling, archival publication per robot, the archive's exit status and coherence problems, and whether it is complete |
 | `logs/*.log`, `mgg.log` | Container logs, with Docker timestamps |
-| `commands.jsonl`, `*.log` | Explore commands sent, launch, recorder, snapshot and teardown output |
+| `robot_states.jsonl` | Every robot's `/api/fleet` state once a second from readiness to the end: `t` (wall seconds since the first), `sim_s`, `robot_id`, `online`, `pose`, `navigation_transform`, `home_pose`, `flight`, `peer_slam`, `exploration_status`, `nav_status`; `scripts/drone_run_report.py judge` reads it |
+| `commands.jsonl`, `*.log` | Explore and take-off commands sent, launch, recorder, snapshot and teardown output |
 | `outcome.json` | `completed`, the error that ended the trial, and each cleanup phase: `ok` or `failed: …` |
 | `metrics.json` | The metrics below |
 
