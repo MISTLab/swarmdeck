@@ -1059,7 +1059,7 @@ class MggExploration:
             return None
 
     def _restart_recovery_progress(self):
-        """Measure recovery progress from zero, from where the robot is."""
+        """Measure recovery progress from zero."""
         self.recovery_progress_xy = (0.0, 0.0)
         self.recovery_stint_start = self.recovery_stint_last = None
 
@@ -1080,8 +1080,8 @@ class MggExploration:
         self.recovery_stint_start = self.recovery_stint_last = None
 
     def _observe_recovery_progress(self):
-        """Reset the peer stops once replacement paths have carried the robot
-        RECOVERY_PROGRESS_M from where its peer-stop streak began.
+        """Reset the consecutive peer stops once replacement paths have
+        carried the robot RECOVERY_PROGRESS_M since its peer-stop streak began.
 
         Progress is executed motion only: the sum, over each stint of ticks
         with a recovery replacement path executing, of the pose at its last

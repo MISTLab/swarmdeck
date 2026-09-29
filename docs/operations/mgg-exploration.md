@@ -140,11 +140,11 @@ and escape outside exploration are unchanged. Global-route peer-body validation
 belongs to MGG, not this retry policy.
 Each failed movement starts a new 15-second replacement-planning window; time
 spent executing a path does not consume the next window. Publishing or accepting
-a replacement path does not reset the attempt budget; a controller success or
-recovery progress (below) clears it. A rejected replan, an unavailable replan
-service, expiry of the recovery deadline, or the third failed movement changes
-the robot to **EXPLORE BLOCKED**. The exact controller reason is retained in
-navigation telemetry and included in retry/exhaustion logs.
+a replacement path does not reset the attempt budget, nor does recovery progress
+(below); only an actual controller success clears it. A rejected replan, an
+unavailable replan service, expiry of the recovery deadline, or the third failed
+movement changes the robot to **EXPLORE BLOCKED**. The exact controller reason
+is retained in navigation telemetry and included in retry/exhaustion logs.
 
 **Peer stops have their own budget.** A peer yield, or a departure-priority
 wait beyond its cap (see
@@ -155,8 +155,12 @@ plan, peer stop k of N (not a movement attempt)`. More than
 `peer_yield_max_consecutive` peer stops without progress (default 6, bounded
 to 0 to 100, in the exploration config) end the session **EXPLORE BLOCKED**
 without motion, with the reason `controller recovery blocked after N peer stops
-without progress; exploration is blocked: <peer reason>`. A priority wait within
-its cap counts in neither budget. In a mixed sequence each physical or
+without progress; exploration is blocked: <peer reason>`. Independently, more
+than `peer_yield_max_total` peer stops since the last goal success (default 18,
+bounded to 0 to 1000; recovery progress does not reset this count) end it the
+same way, with the reason `controller recovery blocked after N peer stops since
+the last goal success; exploration is blocked: <peer reason>`. A priority wait
+within its cap counts in neither budget. In a mixed sequence each physical or
 controller failure (104, 105, 106, tilted recovery, …) counts once as a
 movement attempt and each peer stop only as a peer stop, so physical exhaustion
 still takes `controller_replan_max_attempts` + 1 physical failures. In run 15
@@ -165,22 +169,24 @@ exhausted" after two or three ordinary yields (on-1 Spot and on-2 robot_0 with
 yields only, off-3 robot_0 after a 105 and two yields), each while it still
 received and drove replacement paths.
 
-**Recovery progress resets both budgets.** A controller success resets the
-movement attempts and the peer stops. So does progress: once the robot's XY,
-in the planning frame, is at least 1.0 m from every anchor of the current
-recovery streak, both counts reset to zero (logged `recovery progress, at least
-D m from where the recovery began and from where each retreat ended; resetting
-A movement attempt(s), P peer stop(s)`). The anchors are the robot's position at
-the first counted failure or peer stop of the streak and the position where
-each tilt retreat ended. It is sampled on the 0.2 s exploration tick only while
-a recovery replacement path executes, never while holding, backing out or
-waiting for a path: displacement the robot did not drive on a replacement path
-(a retreat, a push, a localisation jump while standing) is no progress. The
-retreat anchors keep a tilt retreat, which backs the robot up to 2 m along its
-own track, from resetting the attempt count that admits the next retreat: a
-trip, retreat, drive back, trip loop still exhausts after three trips. The
-departure-priority wait cap and the no-go/peer-stop retry windows are not
-reset by progress.
+**Recovery progress resets the consecutive peer stops.** A controller success
+resets the movement attempts and both peer-stop counts. Progress resets only
+the consecutive peer stops: once the robot has driven at least 1.0 m on
+recovery replacement paths since the first peer stop of the current streak,
+that count resets to zero (logged `recovery progress, D m driven on replacement
+paths since the peer stops began; resetting P peer stop(s), movement attempts
+unchanged`) and measuring starts again from zero. Progress is executed motion
+only: the vector sum, over each stint (a contiguous run of 0.2 s exploration
+ticks with a recovery replacement path executing), of the robot's planning-frame
+XY at the stint's last sample less its XY where the stint began (at path
+submission). Displacement between stints never counts: a hold, a tilt retreat
+(the bridge backs out with no replacement path executing), waiting for a path,
+or a pose that jumps or is pushed while the robot stands, even if it stays
+there. Progress never resets the movement attempts, so it cannot re-admit a
+tilt retreat: a trip, retreat, drive back, trip loop exhausts after three trips
+however the return path runs. Nor does it reset the peer stops since the last
+goal success, the departure-priority wait cap, or the no-go/peer-stop retry
+windows.
 
 Terminal tilt limits still record the terrain trip and stop exploration.
 In simulation, a recoverable tilt-limit or rising-tilt trip, or a tilted
@@ -383,7 +389,8 @@ exist only with a surveyed deployment frame
   planning configs) and then request a fresh plan; MGG's per-request peer pin
   then routes around the peer or answers blocked. In exploration a yield for
   predicted contact counts as a peer stop, not a movement attempt; more than
-  `peer_yield_max_consecutive` of them without progress end in **EXPLORE
+  `peer_yield_max_consecutive` of them without progress, or more than
+  `peer_yield_max_total` since the last goal success, end in **EXPLORE
   BLOCKED** (see the peer-stop budget under [Interface checked](#interface-checked)
   above). In Navigate/Return Home a yield still counts as a failed movement
   attempt against the shared budget, so repeated yields end in a failed goal.
