@@ -1032,3 +1032,34 @@ def test_a_leg_success_captured_before_the_handoff_is_not_completion(monkeypatch
     assert planner.decorate_state(captured)["nav_status"] == "active"
     planner.tick()
     assert planner.decorate_state(captured)["nav_status"] == "succeeded"
+
+
+def test_a_route_the_controller_never_accepts_after_a_leg_ends_the_objective(
+    monkeypatch,
+):
+    """Review r0 P1: the leg arrives, MGG plans the route, but the FollowPath
+    server stays unavailable (follow_path returns False and leaves the leg's
+    success in place). Recovery is bounded and ends the objective."""
+    bridge, planner, client = rig(
+        monkeypatch,
+        lambda request: (
+            departure_for(request)
+            if client.call_async.call_count == 1
+            else response_for(request)
+        ),
+    )
+    planner.authority_reader = NS(current=authority_with_home)
+    planner.controller_replan_max_attempts = 2
+    assert planner.return_home()
+    bridge.follow_path.side_effect = lambda plan, **_kwargs: False
+    bridge.nav_status = "succeeded"
+    for _tick in range(10):
+        planner.tick()
+        join_recovery(planner)
+    # The leg's re-request, then the two counted replacements; then no more.
+    assert client.call_async.call_count == 4
+    assert bridge.follow_path.call_count == 4
+    assert bridge.nav_status == "failed"
+    assert planner._nav_failure_reason == "controller recovery exhausted"
+    state = planner.decorate_state({"nav_status": "failed"})
+    assert state["nav_status"] == "failed"

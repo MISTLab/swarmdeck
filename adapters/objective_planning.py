@@ -160,6 +160,9 @@ class MggObjectivePlanning:
         self._departure_legs = 0
         self._departure_route = None
         self._completed_route = None
+        # The leg whose arrival started the objective's re-request: each
+        # arrival is taken once.
+        self._arrived_leg = None
         self._recovery_thread = None
         self._recovery_generation = None
         # Advanced by every terminal failure: a recovery started before it
@@ -540,6 +543,7 @@ class MggObjectivePlanning:
             self._departure_legs = 0
             self._departure_route = None
             self._completed_route = None
+            self._arrived_leg = None
         self.bridge.set_goal_pending_if_current(generation)
         return ObjectivePlanClaim(
             objective,
@@ -656,10 +660,11 @@ class MggObjectivePlanning:
         """Replan ``generation``'s route after ``hold_s``; an ``uncounted``
         recovery (waiting a peer's turn) spends ``charge_s`` of waiting time,
         not a movement attempt. A ``departed`` one, after a departure leg
-        reached its refuge, requests the objective at once, uncounted."""
+        reached its refuge, requests the objective at once, uncounted.
+        True when this call started the recovery."""
         with self._lock:
             if self._recovery_thread is not None or not self._owns(generation):
-                return
+                return False
             self._recovery_generation = generation
             self._controller_hold_s = hold_s
             self._controller_uncounted = uncounted
@@ -671,11 +676,12 @@ class MggObjectivePlanning:
             )
             worker = threading.Thread(
                 target=self._controller_recovery_worker,
-                args=(generation, self._recovery_epoch),
+                args=(generation, self._recovery_epoch, departed),
                 daemon=True,
             )
             self._recovery_thread = worker
             worker.start()
+            return True
 
     def recovery_remaining(self, generation):
         """Whether this planner owns ``generation``'s route and can replan it.
@@ -699,7 +705,7 @@ class MggObjectivePlanning:
         """The recovery of ``epoch`` still owns ``generation``'s goal."""
         return self._owns(generation) and self._recovery_epoch == epoch
 
-    def _controller_recovery_worker(self, generation, epoch=None):
+    def _controller_recovery_worker(self, generation, epoch=None, after_leg=False):
         if epoch is None:
             epoch = self._recovery_epoch
         try:
@@ -784,6 +790,16 @@ class MggObjectivePlanning:
                     pre_submit=lambda: self._recovery_epoch == epoch,
                 )
                 if (
+                    after_leg
+                    and accepted is not None
+                    and type(accepted) is not int
+                    and self._recovery_owns(generation, epoch)
+                ):
+                    # Not accepted, and not superseded. The leg's success
+                    # stays the bridge's status and is not taken again, so
+                    # this recovery replans, counted, until its budget ends.
+                    continue
+                if (
                     type(accepted) is not int
                     or accepted != self.bridge._goal_generation
                 ):
@@ -814,7 +830,11 @@ class MggObjectivePlanning:
                     self._completed_route = active[1]
             if departed:
                 # At the refuge: the objective itself is still to come.
-                self._start_controller_recovery(active[0], departed=True)
+                with self._lock:
+                    if self._arrived_leg is not active[1] and (
+                        self._start_controller_recovery(active[0], departed=True)
+                    ):
+                        self._arrived_leg = active[1]
             return
         if self.bridge.nav_status != "failed":
             return
