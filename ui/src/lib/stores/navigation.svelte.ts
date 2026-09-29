@@ -1,4 +1,8 @@
+import { untrack } from 'svelte';
 import type { Point } from '$lib/types/protocol';
+import { exploreHereStillValid } from '$lib/components/fleet/flightStatus';
+import { fleet } from './fleet.svelte';
+import { session } from './session.svelte';
 
 const state = $state({
   goalMode: false,
@@ -47,3 +51,21 @@ export const navigation = {
     state.exploreHereRobot = null;
   }
 };
+
+// One place drops an armed "Explore here" that no longer stands: another
+// robot selected, the link lost, or the drone offline, not flying or already
+// on an operator task. Goal mode ends with it: the operator armed an Explore
+// here, not an ordinary goal.
+$effect.root(() => {
+  $effect(() => {
+    const robotId = state.exploreHereRobot;
+    if (robotId === null) return;
+    const valid = exploreHereStillValid({
+      robotId,
+      selected: fleet.selected,
+      connection: session.connection,
+      robot: fleet.get(robotId)
+    });
+    if (!valid) untrack(() => navigation.cancelGoalMode());
+  });
+});

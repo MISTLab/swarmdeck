@@ -6,6 +6,7 @@ import {
   DRONE_VERTICAL_MPS,
   droneGoal,
   droneGoalRefusal,
+  exploreHereStillValid,
   flightStateLabel,
   mapClickGoal,
   formatDuration,
@@ -169,4 +170,23 @@ test('a 3D map click sends a drone 1 m above the surface it hit, at the hit', ()
   // Ground robots keep the ground pick.
   assert.deepEqual(mapClickGoal(ground, ledge, { online: true }), ground);
   assert.deepEqual(mapClickGoal(ground, null, undefined), ground);
+});
+
+test('an armed Explore here holds only while its drone stays selected, reachable and free to go', () => {
+  const flying = { online: true, flight: flight({ state: 'flying' }) };
+  const valid = (overrides: Partial<Parameters<typeof exploreHereStillValid>[0]> = {}) =>
+    exploreHereStillValid({ robotId: 'd', selected: ['d'], connection: 'live', robot: flying, ...overrides });
+  assert.equal(valid(), true);
+  assert.equal(valid({ connection: 'mock' }), true);
+  assert.equal(valid({ selected: ['g'] }), false);
+  assert.equal(valid({ selected: ['d', 'g'] }), false);
+  assert.equal(valid({ selected: [] }), false);
+  assert.equal(valid({ connection: 'lost' }), false);
+  assert.equal(valid({ connection: 'connecting' }), false);
+  assert.equal(valid({ robot: undefined }), false);
+  assert.equal(valid({ robot: { ...flying, online: false } }), false);
+  for (const state of ['landed', 'taking_off', 'returning', 'landing', 'emergency_landing'] as const) {
+    assert.equal(valid({ robot: { online: true, flight: flight({ state }) } }), false, state);
+  }
+  assert.equal(valid({ robot: { online: true, flight: flight({ state: 'flying', operator_task: 'explore_region' }) } }), false);
 });

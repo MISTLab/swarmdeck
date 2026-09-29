@@ -3,6 +3,7 @@ import DroneFlightPanel from '../../src/lib/components/fleet/DroneFlightPanel.sv
 import { actions } from '../../src/lib/api/connection';
 import { fleet } from '../../src/lib/stores/fleet.svelte';
 import { navigation } from '../../src/lib/stores/navigation.svelte';
+import { session } from '../../src/lib/stores/session.svelte';
 import type { FlightState, RobotState } from '../../src/lib/types/protocol';
 
 // Capture only the external command boundary; the panel, the navigation
@@ -32,10 +33,12 @@ const exploreButton = () =>
   [...document.querySelectorAll('button')].find((button) =>
     /Explore here|Click a point on the map/.test(button.textContent ?? '')) as HTMLButtonElement;
 const results: { name: string; error?: string }[] = [];
+const settle = () => new Promise((resolve) => setTimeout(resolve, 0)).then(() => tick());
 async function scenario(name: string, state: FlightState, run: () => Promise<void>, operatorTask: string | null = null) {
   let component: ReturnType<typeof mount> | undefined;
   try {
     navigation.cancelGoalMode();
+    session.setConnection('live');
     fleet.apply(robot('ground', null));
     fleet.apply(robot('drone', state, operatorTask));
     fleet.focus('ground');
@@ -96,4 +99,52 @@ for (const state of ['landed', 'taking_off', 'returning', 'landing'] as const) {
 await scenario('a drone already on an operator task cannot be sent again', 'flying', async () => {
   equal(exploreButton().disabled, true);
 }, 'explore_region');
+// Central invalidation: every transition starts from an armed Explore here.
+async function armed() {
+  exploreButton().click();
+  await settle();
+  equal([navigation.goalMode, navigation.exploreHereRobot], [true, 'drone']);
+}
+async function disarmed() {
+  await settle();
+  equal([navigation.goalMode, navigation.exploreHereRobot], [false, null]);
+}
+await scenario('selecting another robot disarms it', 'flying', async () => {
+  await armed();
+  fleet.focus('ground');
+  await disarmed();
+});
+await scenario('adding a robot to the selection disarms it', 'flying', async () => {
+  await armed();
+  fleet.select('ground', true);
+  await disarmed();
+});
+await scenario('a dropped connection disarms it', 'flying', async () => {
+  await armed();
+  session.setConnection('lost');
+  await disarmed();
+});
+await scenario('the drone going offline disarms it', 'flying', async () => {
+  await armed();
+  fleet.apply({ ...robot('drone', 'flying'), online: false });
+  await disarmed();
+});
+for (const state of ['returning', 'landing', 'emergency_landing', 'landed'] as const) {
+  await scenario(`the drone ${state} disarms it`, 'flying', async () => {
+    await armed();
+    fleet.apply(robot('drone', state));
+    await disarmed();
+  });
+}
+await scenario('the drone taking an operator task disarms it', 'flying', async () => {
+  await armed();
+  fleet.apply(robot('drone', 'flying', 'explore_region'));
+  await disarmed();
+});
+await scenario('telemetry that changes nothing keeps it armed', 'flying', async () => {
+  await armed();
+  fleet.apply({ ...robot('drone', 'flying'), battery: 0.8 });
+  await settle();
+  equal([navigation.goalMode, navigation.exploreHereRobot], [true, 'drone']);
+});
 document.querySelector('#results')!.textContent = encodeURIComponent(JSON.stringify(results));

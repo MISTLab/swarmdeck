@@ -123,3 +123,25 @@ export function mapClickGoal<T extends { x: number; y: number; z: number; yaw: n
   if (!surface) return null;
   return droneGoal({ x: surface.x, y: surface.y, z: surface.z, yaw: ground.yaw }, robot);
 }
+
+/**
+ * Whether an armed "Explore here" still stands: its drone is the whole
+ * selection, the link is up, and the drone is online, flying and free of an
+ * operator task. Anything else drops the armed intent.
+ */
+export function exploreHereStillValid(armed: {
+  robotId: string;
+  selected: readonly string[];
+  connection: string;
+  robot: FlightRobot | undefined;
+}): boolean {
+  const { robotId, selected, connection, robot } = armed;
+  return (
+    selected.length === 1 &&
+    selected[0] === robotId &&
+    (connection === 'live' || connection === 'mock') &&
+    Boolean(robot?.online) &&
+    robot?.flight?.state === 'flying' &&
+    !robot.flight.operator_task
+  );
+}
