@@ -1224,7 +1224,10 @@ class MggExploration:
                 self._log_timing(self.timing.finish("reservation rejected"))
                 self.status = "waiting"
                 self.coordinator.release(generation)
-                self._request_replan(generation)
+                self._request_replan(
+                    generation,
+                    recovery=self.controller_replan_generation == generation,
+                )
                 return
         self._execute(plan, generation)
 

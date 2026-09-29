@@ -943,6 +943,64 @@ def test_pending_peer_goal_rejected_on_tick_requests_replan():
     assert explorer.pending is next_request
 
 
+@pytest.mark.parametrize("peer_stop", [False, True])
+@pytest.mark.parametrize("rejected_on_tick", [False, True])
+@pytest.mark.parametrize("reply_before_path", [False, True])
+def test_rejected_recovery_path_keeps_no_path_retry_windows(
+    monkeypatch, peer_stop, rejected_on_tick, reply_before_path
+):
+    now = [50.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    bridge, explorer = rig()
+    bridge.id = "robot_3"
+    explorer.terrain_exclusions.robot_inside_zone.return_value = not peer_stop
+    first_request, rejected_request = Future(), Future()
+    explorer.replan_client.call_async.side_effect = [first_request, rejected_request]
+    _start_with_path(explorer)
+    if peer_stop:
+        _yield_to(bridge, "robot_2")
+    else:
+        bridge.nav_status = "failed"
+    explorer.tick()
+    now[0] += explorer.peer_yield_hold_s
+    explorer.tick()
+    if reply_before_path:
+        first_request.set_result(NS(success=True, message=""))
+    explorer.coordinator = (
+        Coordinator("pending", "rejected")
+        if rejected_on_tick
+        else Coordinator("rejected")
+    )
+    explorer.on_path(path(stamp=3))
+    if rejected_on_tick:
+        explorer.tick()
+    if not reply_before_path:
+        first_request.set_result(NS(success=True, message=""))
+    rejected_request.set_result(NS(success=True, message=""))
+    explorer.on_status(
+        NS(
+            data=json.dumps(
+                {
+                    "stamp_ns": 4_000_000_000,
+                    "state": "waiting",
+                    "reason": "planner returned no path; retrying automatically in 8.0 s",
+                }
+            )
+        )
+    )
+    for _ in range(3):
+        now[0] = explorer.controller_replan_deadline
+        explorer.tick()
+        assert explorer.active and explorer.status == "waiting"
+    assert explorer.controller_replan_attempts == 1
+    bridge.follow_path.assert_called_once()  # The rejected path never moved.
+    assert explorer.replan_client.call_async.call_count == 2  # PCI retries itself.
+    explorer.on_path(path(stamp=5))
+    assert explorer.active and explorer.status == "exploring"
+    assert explorer.executing_plan[0].revision_ns == 5_000_000_000
+    assert explorer.no_go_retry_windows == 0
+
+
 def test_peer_complete_is_only_local_exhaustion():
     import json
 
