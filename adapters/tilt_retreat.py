@@ -6,9 +6,11 @@ lay inside its own tilt-trip no-go zone, and MGG refused a straight reverse on
 the first 0.25 m (cross-slope 25.4° > 18°). The adapter skipped the wedge
 escape, waited 600 s for the zone to expire, and retripped at once.
 
-So a recoverable tilt failure (past ``tilt_limit_deg``, below the terminal
-limit) now backs the robot out, slowly, over ground it held level-ish on the
-way in. This deliberately allows motion above the tilt limit, and only this:
+A recoverable tilt-limit failure (past ``tilt_limit_deg``, below the terminal
+limit), rising tilt without progress, or a stalled 104/105/106 controller while
+tilted can now back the robot out, slowly, over its own recent forward-driven
+track. The limit form deliberately allows motion above the tilt limit, with
+these bounds:
 
 - The track is breadcrumbs of the driven pose, one per ``CRUMB_SPACING_M`` of
   travel over the last ``TRACK_LENGTH_M``, recorded only while the tilt is
@@ -74,6 +76,11 @@ stops, breadcrumbs and exemption of only its own zone. Its success waits
 too until the robot stands beyond its own zone's planning reach (``clear_of``,
 review decision on sd-run13 risk 1): at 11° the 0.3 m rule alone left it where
 MGG finds no admissible end. The 2 m bound first is ``bounded``, as always.
+Run 14 off-1's robot_1 stalled at the hangar hazard on rising tilt without
+progress. That cancellation now starts the same retreat and uses this same
+controller-style clearance rule: actual XY beyond the own-zone reach, or the
+2 m bound. All admission and safety stops remain, including refusal of a
+recent track driven in reverse; rising tilt does not relax that refusal.
 
 Nothing here imports ROS. A bridge feeds ``record`` with every pose sample,
 calls ``begin`` from its tilt failure, sends each ``tick``'s ``RetreatCommand``
@@ -93,6 +100,8 @@ from typing import NamedTuple
 import math
 import re
 import threading
+
+from adapters.tilt_guard import RISING_REASON_PATTERN
 
 CRUMB_SPACING_M = 0.1
 TRACK_LENGTH_M = 5.0
@@ -128,8 +137,8 @@ MAX_TRACK_ERROR_M = 0.25
 # longer behind the robot, and reversing would not retrace it.
 MAX_HEADING_CHANGE_DEG = 30.0
 
-# The tilt guard's recoverable limit form (adapters.tilt_guard), which alone
-# starts a retreat; its terminal and rising forms do not.
+# The tilt guard's recoverable limit form keeps its tilt-based success rule.
+# Rising failures also retreat, but require the controller-style zone clearance.
 RECOVERABLE_LIMIT_PATTERN = re.compile(
     r"\btilt \d+° past the \d+° limit \([^;]*\); replanning\b"
 )
@@ -138,6 +147,11 @@ RECOVERABLE_LIMIT_PATTERN = re.compile(
 def is_recoverable_tilt_limit(reason) -> bool:
     """Whether ``reason`` is the tilt guard's recoverable limit failure."""
     return isinstance(reason, str) and bool(RECOVERABLE_LIMIT_PATTERN.search(reason))
+
+
+def is_recoverable_tilt_rising(reason) -> bool:
+    """Whether ``reason`` is a rising-tilt no-progress cancellation."""
+    return isinstance(reason, str) and bool(re.search(RISING_REASON_PATTERN, reason))
 
 
 # Nav2 FollowPath failures of a controller that could not move the robot on:

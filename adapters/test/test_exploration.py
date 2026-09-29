@@ -49,6 +49,15 @@ def test_exploration_uses_configured_stable_planning_frame(monkeypatch):
 
     assert explorer.frame == "r0/odom"
     assert explorer.no_go_retry_max_windows == 8
+    assert explorer.peer_yield_max_consecutive == 6
+    assert explorer.peer_yield_max_total == 18
+    assert MggExploration(bridge, {"peer_yield_max_total": 4}).peer_yield_max_total == 4
+    assert (
+        MggExploration(
+            bridge, {"peer_yield_max_consecutive": 2}
+        ).peer_yield_max_consecutive
+        == 2
+    )
     assert (
         MggExploration(bridge, {"no_go_retry_max_windows": 3}).no_go_retry_max_windows
         == 3
@@ -125,6 +134,13 @@ def rig():
     explorer.peer_yield_hold_s = 2.0
     explorer.peer_priority_wait_max_s = 30.0
     explorer.peer_priority_waited_s = 0.0
+    explorer.consecutive_peer_stops = 0
+    explorer.peer_yield_max_consecutive = 6
+    explorer.peer_stops_since_success = 0
+    explorer.peer_yield_max_total = 18
+    explorer.recovery_progress_xy = (0.0, 0.0)
+    explorer.recovery_stint_start = None
+    explorer.recovery_stint_last = None
     explorer.controller_replan_uncounted = False
     explorer.pending = None
     explorer.pending_kind = None
@@ -458,7 +474,44 @@ def test_a_path_submission_exception_stops_exploration():
     bridge.follow_path.side_effect = RuntimeError("controller disconnected")
     explorer.on_path(path())
     assert not explorer.active and bridge.nav_status == "cancelled"
-    bridge.drive.assert_called_with(0.0, 0.0)
+    bridge.drive.assert_called_once_with(0.0, 0.0)
+
+
+@pytest.mark.parametrize("replacement_at", ["validation", "reservation"])
+def test_on_path_cancel_never_preempts_a_new_ground_goal(monkeypatch, replacement_at):
+    from adapters import exploration
+
+    bridge, explorer = rig()
+    explorer.coordinator = Coordinator()
+    explorer.start()
+    validate = exploration.planner_path
+    accepted = []
+
+    def replace():
+        accepted.append(bridge.follow_path(validate(path(stamp=5), "map", 0.1)))
+
+    def concurrent_dispatch(*args):
+        plan = validate(*args)
+        # Another dispatch finishes after on_path's early executing-plan check.
+        explorer._execute(validate(path(stamp=2), "map", 0.1), explorer.generation)
+        if replacement_at == "validation":
+            replace()
+        return plan
+
+    class RacingCoordinator(Coordinator):
+        def reserve(self, plan, generation):
+            if replacement_at == "reservation":
+                replace()
+            return "granted"
+
+    explorer.coordinator = RacingCoordinator()
+    monkeypatch.setattr(exploration, "planner_path", concurrent_dispatch)
+    bridge.drive.reset_mock()
+    explorer.on_path(path(stamp=3))
+    assert not explorer.active and explorer.status == "stopped"
+    assert bridge._goal_generation == accepted[0]
+    assert bridge.nav_status == "active"
+    bridge.drive.assert_not_called()
 
 
 def test_start_waits_for_previous_requests_and_service_availability():
@@ -904,6 +957,66 @@ def test_pending_peer_goal_rejected_on_tick_requests_replan():
     explorer.replan_client.call_async.return_value = next_request
     first_request.set_result(NS(success=True))
     assert explorer.pending is next_request
+
+
+@pytest.mark.parametrize("peer_stop", [False, True])
+@pytest.mark.parametrize("rejected_on_tick", [False, True])
+@pytest.mark.parametrize("reply_before_path", [False, True])
+def test_rejected_recovery_path_keeps_no_path_retry_windows(
+    monkeypatch, peer_stop, rejected_on_tick, reply_before_path
+):
+    now = [50.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    bridge, explorer = rig()
+    bridge.id = "robot_3"
+    explorer.terrain_exclusions.robot_inside_zone.return_value = not peer_stop
+    first_request, rejected_request = Future(), Future()
+    explorer.replan_client.call_async.side_effect = [first_request, rejected_request]
+    _start_with_path(explorer)
+    if peer_stop:
+        _yield_to(bridge, "robot_2")
+    else:
+        bridge.nav_status = "failed"
+    explorer.tick()
+    now[0] += explorer.peer_yield_hold_s
+    explorer.tick()
+    if reply_before_path:
+        first_request.set_result(NS(success=True, message=""))
+    explorer.coordinator = (
+        Coordinator("pending", "rejected")
+        if rejected_on_tick
+        else Coordinator("rejected")
+    )
+    explorer.on_path(path(stamp=3))
+    if rejected_on_tick:
+        explorer.tick()
+    if not reply_before_path:
+        first_request.set_result(NS(success=True, message=""))
+    rejected_request.set_result(NS(success=True, message=""))
+    explorer.on_status(
+        NS(
+            data=json.dumps(
+                {
+                    "stamp_ns": 4_000_000_000,
+                    "state": "waiting",
+                    "reason": "planner returned no path; retrying automatically in 8.0 s",
+                }
+            )
+        )
+    )
+    for _ in range(3):
+        now[0] = explorer.controller_replan_deadline
+        explorer.tick()
+        assert explorer.active and explorer.status == "waiting"
+    # A peer stop is counted apart from the physical movement attempts.
+    assert explorer.controller_replan_attempts == (0 if peer_stop else 1)
+    assert explorer.consecutive_peer_stops == (1 if peer_stop else 0)
+    bridge.follow_path.assert_called_once()  # The rejected path never moved.
+    assert explorer.replan_client.call_async.call_count == 2  # PCI retries itself.
+    explorer.on_path(path(stamp=5))
+    assert explorer.active and explorer.status == "exploring"
+    assert explorer.executing_plan[0].revision_ns == 5_000_000_000
+    assert explorer.no_go_retry_windows == 0
 
 
 def test_peer_complete_is_only_local_exhaustion():
@@ -1906,6 +2019,7 @@ def test_peer_yield_holds_stopped_then_requests_a_fresh_plan(monkeypatch):
     assert explorer.executing_plan is None
     assert "yielding to peer robot_2" in explorer.reason
     assert "holding 2.0 s" in explorer.reason
+    assert "peer stop 1 of 6 (not a movement attempt)" in explorer.reason
     explorer.replan_client.call_async.assert_not_called()
     now[0] = 51.9
     explorer.tick()
@@ -1915,7 +2029,8 @@ def test_peer_yield_holds_stopped_then_requests_a_fresh_plan(monkeypatch):
     explorer.tick()
     explorer.replan_client.call_async.assert_called_once()
     assert explorer.pending_recovery
-    assert explorer.controller_replan_attempts == 1
+    assert explorer.controller_replan_attempts == 0
+    assert explorer.consecutive_peer_stops == 1
     # A yield is no terrain evidence and never a reverse.
     explorer.terrain_exclusions.record_trip.assert_not_called()
     bridge.drive.assert_not_called()
@@ -1925,6 +2040,69 @@ def test_peer_yield_holds_stopped_then_requests_a_fresh_plan(monkeypatch):
     explorer.on_path(path(stamp=3, points=[(0.5, 1.0, 0.0), (1.5, 1.0, 0.0)]))
     assert explorer.status == "exploring"
     assert explorer.executing_plan[0].revision_ns == 3_000_000_000
+
+
+@pytest.mark.parametrize("peer_stop", [_yield_to, lambda b, p: _wait_for(b, p)])
+@pytest.mark.parametrize("resolves", [False, True])
+def test_peer_stop_no_path_waits_three_windows_then_resumes_or_caps(
+    monkeypatch, peer_stop, resolves
+):
+    # Run 14 off-3: a Spot 1.5 m from spawn yields, then MGG is boxed in.
+    now = [50.0]
+    bridge, explorer = _yielding_rig(monkeypatch, "robot_3", now)
+    explorer.no_go_retry_max_windows = 3
+    explorer.terrain_exclusions.robot_inside_zone.return_value = False
+    peer_stop(bridge, "robot_2")
+    explorer.tick()
+    now[0] = explorer.controller_replan_due
+    explorer.tick()
+    explorer.pending.set_result(NS(success=True, message=""))
+    explorer.on_status(
+        NS(
+            data=json.dumps(
+                {
+                    "stamp_ns": 3_000_000_000,
+                    "state": "waiting",
+                    "reason": "planner returned no path; retrying automatically in 8.0 s",
+                }
+            )
+        )
+    )
+    for _ in range(3):
+        now[0] = explorer.controller_replan_deadline
+        explorer.tick()
+        assert explorer.active and explorer.status == "waiting"
+    if resolves:
+        explorer.on_path(path(stamp=4))
+        assert explorer.active and explorer.status == "exploring"
+        assert explorer.no_go_retry_windows == 0
+        # A subsequent controller failure must not inherit the peer wait.
+        bridge._nav_failure_reason = "Failed to make progress; error_code=4"
+        bridge.nav_status = "failed"
+        explorer.replan_client.call_async.return_value = Future()
+        explorer.tick()
+        explorer.pending.set_result(NS(success=True, message=""))
+        explorer.on_status(
+            NS(
+                data=json.dumps(
+                    {
+                        "stamp_ns": 5_000_000_000,
+                        "state": "waiting",
+                        "reason": "planner returned no path; retrying automatically in 8.0 s",
+                    }
+                )
+            )
+        )
+        now[0] = explorer.controller_replan_deadline
+        explorer.tick()
+        assert explorer.reason == (
+            "controller recovery timed out waiting for a replacement path"
+        )
+    else:
+        now[0] = explorer.controller_replan_deadline
+        explorer.tick()
+    assert not explorer.active and explorer.status == "blocked"
+    bridge.drive.assert_not_called()
 
 
 def test_mutual_yield_lower_robot_id_holds_while_the_other_replans(monkeypatch):
@@ -1947,26 +2125,406 @@ def test_mutual_yield_lower_robot_id_holds_while_the_other_replans(monkeypatch):
     now[0] = 54.0
     low.tick()
     low.replan_client.call_async.assert_called_once()
-    assert low.controller_replan_attempts == high.controller_replan_attempts == 1
+    assert low.controller_replan_attempts == high.controller_replan_attempts == 0
+    assert low.consecutive_peer_stops == high.consecutive_peer_stops == 1
 
 
-def test_repeated_peer_yields_count_against_the_recovery_budget(monkeypatch):
+def _fail_physically(bridge):
+    bridge._nav_failure_reason = "Failed to make progress; error_code=105"
+    bridge.nav_status = "failed"
+
+
+def _replace_after(stop, bridge, explorer, now, stamp):
+    """Fail the executing path with ``stop``, hold, then execute a fresh
+    MGG path; return the reason logged for the failure."""
+    stop(bridge)
+    explorer.tick()
+    assert explorer.active, explorer.reason
+    reason = explorer.reason
+    if math.isfinite(explorer.controller_replan_due):  # still holding
+        now[0] = explorer.controller_replan_due
+    explorer.tick()
+    explorer.pending.set_result(NS(success=True, message=""))
+    explorer.on_path(path(stamp=stamp))
+    assert explorer.active and explorer.status == "exploring"
+    return reason
+
+
+def _yield_to_robot_2(bridge):
+    _yield_to(bridge, "robot_2")
+
+
+def test_on1_spot_yields_between_driven_replacements_leave_the_movement_budget(
+    monkeypatch,
+):
+    # diag-run15 §2 on-1 robot_3: yields at 182.9, 193.1 and 195.6 s, each
+    # followed by an accepted replacement it drove; the third retired it.
     now = [50.0]
     bridge, explorer = _yielding_rig(monkeypatch, "robot_3", now)
-    explorer.replan_client.call_async.side_effect = [Future(), Future()]
-    for attempt in range(1, 4):
-        _yield_to(bridge, "robot_2")
+    explorer.replan_client.call_async.side_effect = lambda _request: Future()
+    x = [0.0]
+    bridge._route_progress_pose = lambda _frame: {"x": x[0], "y": 0.0}
+    for stop in range(1, 4):
+        reason = _replace_after(_yield_to_robot_2, bridge, explorer, now, 2 + stop)
+        assert f"peer stop {stop} of 6 (not a movement attempt)" in reason
+        x[0] += 0.3  # It drives, but less than 1 m in all.
+        now[0] += 1.0
         explorer.tick()
-        if attempt < 3:
-            now[0] += 2.0
-            explorer.tick()
-            assert explorer.controller_replan_attempts == attempt
-            explorer.pending.set_result(NS(success=True, message=""))
-            explorer.on_path(path(stamp=2 + attempt))
+    assert explorer.active and explorer.status == "exploring"
+    assert explorer.controller_replan_attempts == 0
+    assert explorer.consecutive_peer_stops == 3
+    bridge.drive.assert_not_called()
+
+
+def test_on2_three_yields_without_a_controller_failure_are_not_exhausted(
+    monkeypatch,
+):
+    # diag-run15 §2 on-2 robot_0: yields at 96.3, 105.1 and 109.8 s with no
+    # 104/105 in the sequence; the third ended as "recovery exhausted".
+    now = [50.0]
+    bridge, explorer = _yielding_rig(monkeypatch, "robot_0", now)
+    explorer.replan_client.call_async.side_effect = lambda _request: Future()
+    for stop in range(1, 4):
+        _replace_after(_yield_to_robot_2, bridge, explorer, now, 2 + stop)
+    assert explorer.active and explorer.status == "exploring"
+    assert explorer.controller_replan_attempts == 0
+    assert explorer.consecutive_peer_stops == 3
+    assert explorer.replan_client.call_async.call_count == 3
+
+
+def test_off3_physical_failure_then_yields_counts_the_failure_once(monkeypatch):
+    # diag-run15 §2 off-3 robot_0: a real 105 at 122.9 s, then yields at
+    # 144.1 and 160.5 s; the second yield retired it.
+    now = [50.0]
+    bridge, explorer = _yielding_rig(monkeypatch, "robot_0", now)
+    explorer.replan_client.call_async.side_effect = lambda _request: Future()
+    reason = _replace_after(_fail_physically, bridge, explorer, now, 3)
+    assert "peer stop" not in reason
+    _replace_after(_yield_to_robot_2, bridge, explorer, now, 4)
+    reason = _replace_after(_yield_to_robot_2, bridge, explorer, now, 5)
+    assert "peer stop 2 of 6 (not a movement attempt)" in reason
+    assert explorer.controller_replan_attempts == 1
+    assert explorer.consecutive_peer_stops == 2
+
+    # Physical exhaustion still takes three physical failures in all.
+    _replace_after(_fail_physically, bridge, explorer, now, 6)
+    assert explorer.controller_replan_attempts == 2
+    _fail_physically(bridge)
+    explorer.tick()
     assert not explorer.active and explorer.status == "blocked"
-    assert "3 failed movement attempts" in explorer.reason
+    assert "recovery exhausted after 3 failed movement attempts" in explorer.reason
+    assert "error_code=105" in explorer.reason
+
+
+def test_seven_peer_stops_without_progress_block_without_motion(monkeypatch):
+    now = [50.0]
+    bridge, explorer = _yielding_rig(monkeypatch, "robot_3", now)
+    explorer.replan_client.call_async.side_effect = lambda _request: Future()
+    for stop in range(1, 7):
+        reason = _replace_after(_yield_to_robot_2, bridge, explorer, now, 2 + stop)
+        assert f"peer stop {stop} of 6 (not a movement attempt)" in reason
+    assert explorer.controller_replan_attempts == 0
+    _yield_to(bridge, "robot_2")
+    explorer.tick()
+    assert not explorer.active and explorer.status == "blocked"
+    assert "after 7 peer stops without progress" in explorer.reason
     assert "yielding to peer robot_2" in explorer.reason
-    assert explorer.replan_client.call_async.call_count == 2
+    assert "movement attempts" not in explorer.reason
+    assert explorer.replan_client.call_async.call_count == 6
+    bridge.drive.assert_not_called()
+    bridge.cancel_goal.assert_not_called()
+
+
+def test_peer_stop_budget_is_configurable(monkeypatch):
+    now = [50.0]
+    bridge, explorer = _yielding_rig(monkeypatch, "robot_3", now)
+    explorer.peer_yield_max_consecutive = 1
+    explorer.replan_client.call_async.side_effect = lambda _request: Future()
+    reason = _replace_after(_yield_to_robot_2, bridge, explorer, now, 3)
+    assert "peer stop 1 of 1 (not a movement attempt)" in reason
+    _yield_to(bridge, "robot_2")
+    explorer.tick()
+    assert not explorer.active and explorer.status == "blocked"
+    assert "after 2 peer stops without progress" in explorer.reason
+
+
+def test_success_resets_the_peer_stop_count(monkeypatch):
+    now = [50.0]
+    bridge, explorer = _yielding_rig(monkeypatch, "robot_3", now)
+    explorer.replan_client.call_async.side_effect = lambda _request: Future()
+    for stop in range(1, 3):
+        _replace_after(_yield_to_robot_2, bridge, explorer, now, 2 + stop)
+    assert explorer.peer_stops_since_success == 2
+    bridge.nav_status = "succeeded"
+    explorer.tick()
+    assert explorer.consecutive_peer_stops == 0
+    assert explorer.peer_stops_since_success == 0
+    assert explorer.controller_replan_attempts == 0
+
+
+# ------------------------------------------ progress during a recovery
+
+
+def _progress_rig(monkeypatch, now):
+    """A yielding rig whose robot stands at ``pose`` (x, y), in its plan frame."""
+    bridge, explorer = _yielding_rig(monkeypatch, "robot_3", now)
+    explorer.replan_client.call_async.side_effect = lambda _request: Future()
+    pose = [0.0, 0.0]
+    bridge._route_progress_pose = lambda frame: (
+        {"x": pose[0], "y": pose[1]} if frame == explorer.frame else None
+    )
+    return bridge, explorer, pose
+
+
+def _progress_logs(bridge):
+    return [
+        call.args[0]
+        for call in bridge.node.get_logger().info.call_args_list
+        if "recovery progress" in call.args[0]
+    ]
+
+
+def test_one_metre_of_recovery_progress_resets_only_the_peer_stops(monkeypatch):
+    now = [50.0]
+    bridge, explorer, pose = _progress_rig(monkeypatch, now)
+    _replace_after(_fail_physically, bridge, explorer, now, 3)
+    _replace_after(_yield_to_robot_2, bridge, explorer, now, 4)
+    _replace_after(_yield_to_robot_2, bridge, explorer, now, 5)
+    assert explorer.controller_replan_attempts == 1
+    assert explorer.consecutive_peer_stops == 2
+
+    pose[0] = 0.99
+    explorer.tick()
+    assert explorer.controller_replan_attempts == 1
+    assert explorer.consecutive_peer_stops == 2
+    assert not _progress_logs(bridge)
+
+    pose[0] = 1.0
+    explorer.tick()
+    # Physical attempts reset only on a controller success.
+    assert explorer.controller_replan_attempts == 1
+    assert explorer.consecutive_peer_stops == 0
+    assert explorer.active and explorer.status == "exploring"
+    (line,) = _progress_logs(bridge)
+    assert "1.0 m" in line and "resetting 2 peer stop(s)" in line
+    assert "movement attempts unchanged" in line
+
+    # The streak restarts where the robot now stands.
+    reason = _replace_after(_yield_to_robot_2, bridge, explorer, now, 6)
+    assert "peer stop 1 of 6 (not a movement attempt)" in reason
+    pose[0] = 1.5
+    explorer.tick()
+    assert explorer.consecutive_peer_stops == 1
+
+
+def test_progress_is_measured_only_while_a_replacement_path_executes(monkeypatch):
+    now = [50.0]
+    bridge, explorer, pose = _progress_rig(monkeypatch, now)
+    _yield_to(bridge, "robot_2")
+    explorer.tick()
+    assert explorer.consecutive_peer_stops == 1
+    # Review r0 #2: displacement while holding (a pose jump, a push) is no
+    # progress, also when the pose stays where it jumped to.
+    pose[0] = 3.0
+    explorer.tick()
+    now[0] = explorer.controller_replan_due
+    explorer.tick()
+    explorer.pending.set_result(NS(success=True, message=""))
+    explorer.on_path(path(stamp=3))
+    for _ in range(3):
+        explorer.tick()
+    assert explorer.consecutive_peer_stops == 1
+    assert not _progress_logs(bridge)
+    # Only motion driven on the replacement counts.
+    pose[0] = 3.99
+    explorer.tick()
+    assert explorer.consecutive_peer_stops == 1
+    pose[0] = 4.0
+    explorer.tick()
+    assert explorer.consecutive_peer_stops == 0
+
+
+def test_progress_sums_the_motion_of_executed_stints(monkeypatch):
+    now = [50.0]
+    bridge, explorer, pose = _progress_rig(monkeypatch, now)
+    _replace_after(_yield_to_robot_2, bridge, explorer, now, 3)
+    pose[0] = 0.6
+    explorer.tick()
+    _yield_to(bridge, "robot_2")
+    explorer.tick()
+    # Localisation moves the standing robot back 1.2 m during the hold.
+    pose[0] = -0.6
+    now[0] = explorer.controller_replan_due
+    explorer.tick()
+    explorer.pending.set_result(NS(success=True, message=""))
+    explorer.on_path(path(stamp=4))
+    explorer.tick()
+    assert explorer.consecutive_peer_stops == 2
+    # Back at x=0, but it has driven 0.6 + 0.6 m on replacement paths.
+    pose[0] = 0.0
+    explorer.tick()
+    assert explorer.consecutive_peer_stops == 0
+    (line,) = _progress_logs(bridge)
+    assert "1.2 m" in line
+
+
+def test_many_short_replacement_legs_add_up_to_progress(monkeypatch):
+    now = [50.0]
+    bridge, explorer, pose = _progress_rig(monkeypatch, now)
+    for stamp in range(3, 7):
+        _replace_after(_yield_to_robot_2, bridge, explorer, now, stamp)
+        pose[0] += 0.3
+        explorer.tick()
+    # 0.3, 0.6 and 0.9 m after three peer stops; 1.2 m after the fourth.
+    assert explorer.consecutive_peer_stops == 0
+    assert len(_progress_logs(bridge)) == 1
+
+
+def test_the_streak_starts_at_its_first_counted_peer_stop(monkeypatch):
+    now = [50.0]
+    bridge, explorer, pose = _progress_rig(monkeypatch, now)
+    # An uncounted turn wait, then a replacement that drives 3 m.
+    _replace_after(lambda b: _wait_for(b, "robot_3"), bridge, explorer, now, 3)
+    pose[0] = 3.0
+    explorer.tick()
+    # A yield there begins the counted streak; creeping 0.5 m on is none.
+    _replace_after(_yield_to_robot_2, bridge, explorer, now, 4)
+    pose[0] = 3.5
+    explorer.tick()
+    assert explorer.consecutive_peer_stops == 1
+    assert not _progress_logs(bridge)
+    pose[0] = 4.0
+    explorer.tick()
+    assert explorer.consecutive_peer_stops == 0
+
+
+def test_oscillating_yields_are_blocked_at_the_total_peer_stop_cap(monkeypatch):
+    # Review r0 #1: yield at x=0, drive to x=1 (progress), yield there, drive
+    # back to x=0 (progress), ... never completes a goal.
+    now = [50.0]
+    bridge, explorer, pose = _progress_rig(monkeypatch, now)
+    for stop in range(1, 19):
+        _replace_after(_yield_to_robot_2, bridge, explorer, now, 2 + stop)
+        pose[0] = 1.0 - pose[0]
+        explorer.tick()
+        assert explorer.consecutive_peer_stops == 0
+        assert explorer.peer_stops_since_success == stop
+    assert len(_progress_logs(bridge)) == 18
+    _yield_to(bridge, "robot_2")
+    explorer.tick()
+    assert not explorer.active and explorer.status == "blocked"
+    assert "after 19 peer stops since the last goal success" in explorer.reason
+    assert "yielding to peer robot_2" in explorer.reason
+    assert explorer.replan_client.call_async.call_count == 18
+    bridge.drive.assert_not_called()
+    bridge.cancel_goal.assert_not_called()
+
+
+def test_total_peer_stop_cap_is_configurable(monkeypatch):
+    now = [50.0]
+    bridge, explorer, pose = _progress_rig(monkeypatch, now)
+    explorer.peer_yield_max_total = 2
+    for stop in (1, 2):
+        _replace_after(_yield_to_robot_2, bridge, explorer, now, 2 + stop)
+        pose[0] += 1.0
+        explorer.tick()
+    _yield_to(bridge, "robot_2")
+    explorer.tick()
+    assert not explorer.active and explorer.status == "blocked"
+    assert "after 3 peer stops since the last goal success" in explorer.reason
+
+
+def _trip(bridge):
+    bridge._nav_failure_reason = "tilt 27\u00b0 past the 25\u00b0 limit (roll -27\u00b0, pitch 5\u00b0); replanning"
+    bridge.nav_status = "failed"
+
+
+def _trip_and_retreat(bridge, explorer, now, pose, retreat, *, to):
+    """Trip, back out along the track to ``to``, then wait for the plan."""
+    _trip(bridge)
+    retreat[0] = "active"
+    explorer.tick()
+    assert explorer.active, explorer.reason
+    pose[:] = to
+    now[0] += 1.0
+    explorer.tick()
+    retreat[0] = "succeeded"
+    now[0] += 0.2
+    explorer.tick()
+
+
+def _retreat_rig(monkeypatch, now):
+    bridge, explorer, pose = _progress_rig(monkeypatch, now)
+    retreat = [None]
+    bridge.tilt_retreat_status = lambda generation: (
+        retreat[0] if generation == explorer.controller_goal_generation else None
+    )
+    return bridge, explorer, pose, retreat
+
+
+def test_a_tilt_retreat_is_no_progress_but_driving_back_is(monkeypatch):
+    now = [50.0]
+    bridge, explorer, pose, retreat = _retreat_rig(monkeypatch, now)
+    _replace_after(_yield_to_robot_2, bridge, explorer, now, 3)
+    _trip_and_retreat(bridge, explorer, now, pose, retreat, to=[-1.5, 0.0])
+    explorer.pending.set_result(NS(success=True, message=""))
+    explorer.on_path(path(stamp=4))
+    assert explorer.controller_replan_attempts == 1
+    assert explorer.consecutive_peer_stops == 1
+    # 1.5 m from the trip, but the retreat drove no replacement path.
+    explorer.tick()
+    pose[:] = [-0.6, 0.0]
+    explorer.tick()
+    assert explorer.consecutive_peer_stops == 1
+    assert not _progress_logs(bridge)
+    # 1.0 m driven on the replacement, back toward the trip.
+    pose[:] = [-0.5, 0.0]
+    explorer.tick()
+    assert explorer.consecutive_peer_stops == 0
+    assert explorer.controller_replan_attempts == 1
+    assert len(_progress_logs(bridge)) == 1
+
+
+def test_trip_retreat_trip_loop_still_exhausts(monkeypatch):
+    now = [50.0]
+    bridge, explorer, pose, retreat = _retreat_rig(monkeypatch, now)
+    for stamp in (3, 4):
+        _trip_and_retreat(bridge, explorer, now, pose, retreat, to=[-1.5, 0.0])
+        explorer.pending.set_result(NS(success=True, message=""))
+        explorer.on_path(path(stamp=stamp))
+        # The replacement drives back up to the same slope.
+        for x in (-1.0, -0.5, -0.1):
+            pose[:] = [x, 0.0]
+            explorer.tick()
+        assert explorer.active and explorer.status == "exploring"
+    assert explorer.controller_replan_attempts == 2
+    _trip(bridge)
+    explorer.tick()
+    assert not explorer.active and explorer.status == "blocked"
+    assert "recovery exhausted after 3 failed movement attempts" in explorer.reason
+    assert not _progress_logs(bridge)
+
+
+def test_offset_return_after_a_near_limit_retreat_keeps_the_movement_attempts(
+    monkeypatch,
+):
+    # Review r0 #3: a 1.96 m retreat, then a return path through
+    # (-0.98, 0.25), 1.011 m from both the trip and the retreat end.
+    now = [50.0]
+    bridge, explorer, pose, retreat = _retreat_rig(monkeypatch, now)
+    for stamp in (3, 4):
+        _trip_and_retreat(bridge, explorer, now, pose, retreat, to=[-1.96, 0.0])
+        explorer.pending.set_result(NS(success=True, message=""))
+        explorer.on_path(path(stamp=stamp))
+        for xy in ([-1.5, 0.15], [-0.98, 0.25], [-0.5, 0.15], [-0.1, 0.0]):
+            pose[:] = xy
+            explorer.tick()
+        assert explorer.active and explorer.status == "exploring"
+        assert explorer.controller_replan_attempts == stamp - 2
+    _trip(bridge)
+    explorer.tick()
+    assert not explorer.active and explorer.status == "blocked"
+    assert "recovery exhausted after 3 failed movement attempts" in explorer.reason
 
 
 def test_peer_yield_with_lost_controller_monitoring_is_terminal(monkeypatch):
@@ -2021,8 +2579,8 @@ def test_priority_waits_after_a_spent_budget_still_do_not_block(monkeypatch):
     now = [50.0]
     bridge, explorer = _yielding_rig(monkeypatch, "robot_2", now)
     explorer.replan_client.call_async.side_effect = [Future() for _ in range(6)]
-    for stamp in (3, 4):  # two collision yields spend the budget
-        _yield_to(bridge, "robot_3")
+    for stamp in (3, 4):  # two physical failures spend the budget
+        _fail_physically(bridge)
         explorer.tick()
         now[0] += 4.0
         explorer.tick()
@@ -2041,19 +2599,21 @@ def test_priority_waits_after_a_spent_budget_still_do_not_block(monkeypatch):
     assert explorer.status == "exploring"
 
 
-def test_priority_waiting_beyond_its_cap_counts_as_failures(monkeypatch):
+def test_priority_waiting_beyond_its_cap_counts_as_peer_stops(monkeypatch):
     now = [50.0]
     bridge, explorer = _yielding_rig(monkeypatch, "robot_2", now)
     explorer.peer_priority_wait_max_s = 10.0
-    explorer.replan_client.call_async.side_effect = [Future() for _ in range(8)]
+    explorer.replan_client.call_async.side_effect = [Future() for _ in range(12)]
     stamp = 2
-    for expected_attempts in (0, 0, 0, 1, 2):
+    # Three waits fit the cap; the next six are counted peer stops.
+    for expected_peer_stops in (0, 0, 0, 1, 2, 3, 4, 5, 6):
         _wait_for(bridge, "robot_3")
         explorer.tick()
         assert explorer.active
         now[0] += 4.0
         explorer.tick()
-        assert explorer.controller_replan_attempts == expected_attempts
+        assert explorer.controller_replan_attempts == 0
+        assert explorer.consecutive_peer_stops == expected_peer_stops
         stamp += 1
         explorer.pending.set_result(NS(success=True, message=""))
         explorer.on_path(path(stamp=stamp))
@@ -2061,7 +2621,7 @@ def test_priority_waiting_beyond_its_cap_counts_as_failures(monkeypatch):
     _wait_for(bridge, "robot_3")
     explorer.tick()
     assert not explorer.active and explorer.status == "blocked"
-    assert "3 failed movement attempts" in explorer.reason
+    assert "after 7 peer stops without progress" in explorer.reason
     assert "waiting for peer robot_3 to depart" in explorer.reason
 
 
@@ -2103,24 +2663,24 @@ def _explore_priority_waits(monkeypatch, *, hold_s, backoff_s, cap_s):
     return None, explorer, charged
 
 
-def test_zero_hold_priority_waits_count_against_the_exploration_budget(
+def test_zero_hold_priority_waits_count_against_the_peer_stop_budget(
     monkeypatch,
 ):
     """Review r3 P1: no hold and no backoff means no wait at all; such a
-    recovery is a counted movement attempt."""
+    recovery is a counted peer stop (never a physical movement attempt)."""
     waits, explorer, charged = _explore_priority_waits(
         monkeypatch, hold_s=0.0, backoff_s=0.0, cap_s=30.0
     )
-    assert waits == 3 and explorer.status == "blocked"
-    assert charged == [0.0, 0.0]
-    assert "3 failed movement attempts" in explorer.reason
+    assert waits == 7 and explorer.status == "blocked"
+    assert charged == [0.0] * 6
+    assert "after 7 peer stops without progress" in explorer.reason
 
 
 def test_zero_hold_priority_waits_charge_the_backoff_to_the_cap(monkeypatch):
     waits, explorer, charged = _explore_priority_waits(
         monkeypatch, hold_s=0.0, backoff_s=0.25, cap_s=0.5
     )
-    # Two 0.25 s waits reach the cap; then two counted, then blocked.
-    assert waits == 5 and explorer.status == "blocked"
-    assert charged == pytest.approx([0.25, 0.5, 0.5, 0.5])
-    assert "3 failed movement attempts" in explorer.reason
+    # Two 0.25 s waits reach the cap; then six peer stops, then blocked.
+    assert waits == 9 and explorer.status == "blocked"
+    assert charged == pytest.approx([0.25, 0.5] + [0.5] * 6)
+    assert "after 7 peer stops without progress" in explorer.reason

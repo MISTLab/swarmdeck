@@ -288,7 +288,13 @@ First links cannot be checked for consistency; this remains a deliberate limit.
 `backend.use_simulation_model` is set only for the simulation capture provider,
 not merely for ROS simulated time. The YAML has separate hardware and simulation
 gate envelopes. Simulation uses translation max(0.3 m, 0.005 m/m × path) × 3 and
-rotation max(2 degrees, 0.02 degrees/m × path) × 3 (a **6-degree** minimum bound).
+rotation max(2 degrees, 0.01 degrees/m × path) × 3 (a **6-degree** minimum bound).
+The rotation slope rejects run-14 on-3's `(1,174)->(2,136)` alias: its 7.39-degree
+residual at 126 m passed the old 7.56-degree bound but exceeds the new 6-degree
+bound. The largest good run-14 rotation residual was 0.6 degrees. Persisted
+run-14 replay catches that one bad admit, loses none of the 72 good admits and
+retains all 77 refusals (first links excluded). This is in-sample evidence, not
+a new live-trial qualification.
 Run-13 persisted-residual replay retains all 71 good admits and 63 refusals and
 catches all four wrong admits. The 0.3 m floor adds headroom against the observed
 1.1–1.2 m slide cluster rather than fitting the least-tight passing envelope;

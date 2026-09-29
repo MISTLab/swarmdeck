@@ -57,6 +57,11 @@ def is_physical_no_progress_failure(reason) -> bool:
 # returned no path; retrying automatically in 1.0 s".
 NO_PATH_REASON = re.compile(r"\bno path\b.*\bretrying\b", re.IGNORECASE)
 
+# XY displacement driven on recovery replacement paths that counts as
+# progress: it resets the peer stops. Movement attempts reset only on a controller success, so this
+# can never re-admit a tilt retreat (recovery_remaining).
+RECOVERY_PROGRESS_M = 1.0
+
 
 @dataclass(frozen=True)
 class PlannerPose:
@@ -365,7 +370,13 @@ class MggExploration:
         self.controller_replan_deadline = 0.0
         self.controller_replan_due = 0.0
         self.controller_replan_uncounted = False
+        self.controller_replan_peer_stop = False
         self.peer_priority_waited_s = 0.0
+        self.consecutive_peer_stops = 0
+        self.peer_stops_since_success = 0
+        self.recovery_progress_xy = (0.0, 0.0)
+        self.recovery_stint_start = None
+        self.recovery_stint_last = None
         self.awaiting_replan_path = False
         self.no_go_retry_windows = 0
         self.pending = None
@@ -401,7 +412,8 @@ class MggExploration:
         self.controller_replan_backoff_s = self._bounded_float(
             config.get("controller_replan_backoff_s", 0.25), 0.0, 10.0, 0.25
         )
-        # How many further recovery windows a robot inside a no-go zone waits
+        # How many further recovery windows a robot stopped for a peer or
+        # inside a no-go zone waits
         # for MGG's own retry of a "no path" before exploration is blocked:
         # 8 windows of controller_replan_deadline_s, about 2 minutes. Run 13
         # (diag-run13 §2): without a bound, two robots waited 214 and 527 s.
@@ -424,6 +436,20 @@ class MggExploration:
             0.0,
             600.0,
             DEFAULT_PRIORITY_WAIT_MAX_S,
+        )
+        # A stop for a peer robot (a yield, or a turn wait beyond that cap)
+        # is no physical failure, so it never spends the movement attempts
+        # above. It has its own bound instead: more than this many peer stops
+        # without progress block exploration (diag-run15 §2: three robots,
+        # 23.4 robot-min, were retired after 2-3 ordinary yields).
+        self.peer_yield_max_consecutive = self._bounded_int(
+            config.get("peer_yield_max_consecutive", 6), 0, 100, 6
+        )
+        # Progress resets the count above, not this ceiling on all the peer
+        # stops of one recovery (since the last goal success): a robot that
+        # yields, drives 1 m, yields and drives back cannot recover forever.
+        self.peer_yield_max_total = self._bounded_int(
+            config.get("peer_yield_max_total", 18), 0, 1000, 18
         )
         from adapters.terrain_exclusions import shared_terrain_exclusions
 
@@ -763,6 +789,7 @@ class MggExploration:
         if self.executing_plan is not None:
             pose = self._robot_pose(self.executing_plan[0])
             self._log_timing(self.timing.observe(pose))
+        self._observe_recovery_progress()
         if self.coordinator is not None:
             self.coordinator.tick()
             candidate = self.executing_plan or self.pending_plan
@@ -950,7 +977,10 @@ class MggExploration:
             self.controller_replan_generation = self.generation
             self.controller_goal_generation = goal_generation
             self.controller_replan_attempts = 0
+            self.consecutive_peer_stops = 0
+            self.peer_stops_since_success = 0
             self.peer_priority_waited_s = 0.0
+        self.controller_replan_peer_stop = yielding
         # This deadline bounds production of the next replacement path. Time
         # spent physically attempting the current path does not consume the
         # next recovery window.
@@ -967,15 +997,33 @@ class MggExploration:
             )
         # Waiting for a higher-id peer to depart first is not a failure,
         # within its own cap, which is charged the wait actually held. A wait
-        # of nothing (no hold, no backoff) is an ordinary counted attempt.
+        # of nothing (no hold, no backoff) is an ordinary counted peer stop.
         waiting_turn = (
             yielding
             and is_priority_wait(failure_reason)
             and hold > 0.0
             and self.peer_priority_waited_s < self.peer_priority_wait_max_s
         )
+        # Every other peer stop counts against the peer-stop bound only.
+        peer_stop = yielding and not waiting_turn
+        if peer_stop and self.consecutive_peer_stops >= self.peer_yield_max_consecutive:
+            self.warn(
+                f"controller recovery blocked after "
+                f"{self.consecutive_peer_stops + 1} peer stops without progress; "
+                f"exploration is blocked: {failure_reason}"
+            )
+            self._stop_without_motion(status="blocked")
+            return
+        if peer_stop and self.peer_stops_since_success >= self.peer_yield_max_total:
+            self.warn(
+                f"controller recovery blocked after "
+                f"{self.peer_stops_since_success + 1} peer stops since the last "
+                f"goal success; exploration is blocked: {failure_reason}"
+            )
+            self._stop_without_motion(status="blocked")
+            return
         if (
-            not waiting_turn
+            not yielding
             and self.controller_replan_attempts >= self.controller_replan_max_attempts
         ):
             self.warn(
@@ -986,19 +1034,26 @@ class MggExploration:
             self._stop_without_motion(status="blocked")
             return
         if yielding:
-            if waiting_turn:
-                self.peer_priority_waited_s += hold
-                self.controller_replan_uncounted = True
-                self.warn(
-                    f"{failure_reason}; holding {hold:.1f} s before a fresh MGG "
-                    "plan, not counted against the movement budget "
-                    f"({self.peer_priority_waited_s:.1f} of "
-                    f"{self.peer_priority_wait_max_s:.0f} s of waiting)"
-                )
-            else:
-                self.warn(
-                    f"{failure_reason}; holding {hold:.1f} s before a fresh MGG plan"
-                )
+            self.controller_replan_uncounted = True
+        if waiting_turn:
+            self.peer_priority_waited_s += hold
+            self.warn(
+                f"{failure_reason}; holding {hold:.1f} s before a fresh MGG "
+                "plan, not counted against the movement budget "
+                f"({self.peer_priority_waited_s:.1f} of "
+                f"{self.peer_priority_wait_max_s:.0f} s of waiting)"
+            )
+        elif peer_stop:
+            if not self.consecutive_peer_stops:
+                # The streak starts here; so does its progress.
+                self._restart_recovery_progress()
+            self.consecutive_peer_stops += 1
+            self.peer_stops_since_success += 1
+            self.warn(
+                f"{failure_reason}; holding {hold:.1f} s before a fresh MGG plan, "
+                f"peer stop {self.consecutive_peer_stops} of "
+                f"{self.peer_yield_max_consecutive} (not a movement attempt)"
+            )
         else:
             self.warn(
                 f"controller failed; requesting a fresh MGG plan: {failure_reason}"
@@ -1030,17 +1085,22 @@ class MggExploration:
             self.warn(f"tilt retreat reached the terminal tilt: {detail}")
             self._stop_without_motion(status="blocked")
             return
-        if now >= self.controller_replan_deadline and self._retrying_inside_no_go():
+        if now >= self.controller_replan_deadline and self._retrying_without_path():
             # Run 9 (robot_0, 11:21): standing inside a tilt-trip zone on a
             # slope, MGG found no path and PCI retried after 1, 4 and 8 s;
             # this deadline stopped the session in between. So the recovery
             # waits for MGG's retry in fresh windows; an operator command
             # still ends it below. MGG never says "blocked" there (run 13:
             # 214 and 527 s), so at most no_go_retry_max_windows of them.
+            context = (
+                "after a peer stop"
+                if self.controller_replan_peer_stop
+                else "inside a no-go zone"
+            )
             if self.no_go_retry_windows >= self.no_go_retry_max_windows:
                 self.warn(
-                    "controller recovery blocked: no replacement path inside a "
-                    f"no-go zone after {self.no_go_retry_windows} planner "
+                    f"controller recovery blocked: no replacement path {context} "
+                    f"after {self.no_go_retry_windows} planner "
                     f"retries ({self.no_go_retry_windows + 1} windows of "
                     f"{self.controller_replan_deadline_s:.0f} s); exploration "
                     "is blocked"
@@ -1050,8 +1110,8 @@ class MggExploration:
             self.no_go_retry_windows += 1
             self.controller_replan_deadline = now + self.controller_replan_deadline_s
             self.bridge.node.get_logger().info(
-                f"[{self.bridge.id}] exploration: no replacement path inside a "
-                "no-go zone; waiting for the planner's retry "
+                f"[{self.bridge.id}] exploration: no replacement path {context}; "
+                "waiting for the planner's retry "
                 f"({self.no_go_retry_windows} of {self.no_go_retry_max_windows})"
             )
         if now >= self.controller_replan_deadline:
@@ -1073,6 +1133,78 @@ class MggExploration:
             self.controller_replan_attempts += 1
         self.controller_replan_due = math.inf
         self._request_replan(self.generation, recovery=True)
+
+    def _robot_xy(self):
+        """The robot's XY in the planning frame, or None."""
+        read = getattr(self.bridge, "_route_progress_pose", None)
+        try:
+            return _planar_xy(read(self.frame)) if callable(read) else None
+        except Exception:
+            return None
+
+    def _restart_recovery_progress(self):
+        """Measure recovery progress from zero."""
+        self.recovery_progress_xy = (0.0, 0.0)
+        self.recovery_stint_start = self.recovery_stint_last = None
+
+    def _begin_recovery_stint(self):
+        """A recovery replacement path starts executing where the robot is."""
+        self._end_recovery_stint()
+        self.recovery_stint_start = self.recovery_stint_last = self._robot_xy()
+
+    def _end_recovery_stint(self):
+        """Add the stint's displacement, first to last executing sample."""
+        start, last = self.recovery_stint_start, self.recovery_stint_last
+        if start is not None and last is not None:
+            x, y = self.recovery_progress_xy
+            self.recovery_progress_xy = (
+                x + last[0] - start[0],
+                y + last[1] - start[1],
+            )
+        self.recovery_stint_start = self.recovery_stint_last = None
+
+    def _observe_recovery_progress(self):
+        """Reset the consecutive peer stops once replacement paths have
+        carried the robot RECOVERY_PROGRESS_M since its peer-stop streak began.
+
+        Progress is executed motion only: the sum, over each stint of ticks
+        with a recovery replacement path executing, of the pose at its last
+        sample less the pose at its start. Displacement between stints
+        (holds, tilt retreats, waiting for a path, a pose that jumps while
+        the robot stands) never counts.
+        """
+        if not (
+            self.active
+            and self.controller_replan_generation == self.generation
+            and self.executing_plan is not None
+            and self.executing_plan[1] == self.generation
+        ):
+            self._end_recovery_stint()
+            return
+        here = self._robot_xy()
+        if here is None:
+            return
+        if self.recovery_stint_start is None:
+            self.recovery_stint_start = here
+        self.recovery_stint_last = here
+        if not self.consecutive_peer_stops:
+            return
+        x, y = self.recovery_progress_xy
+        driven = math.hypot(
+            x + here[0] - self.recovery_stint_start[0],
+            y + here[1] - self.recovery_stint_start[1],
+        )
+        if driven < RECOVERY_PROGRESS_M:
+            return
+        self.bridge.node.get_logger().info(
+            f"[{self.bridge.id}] exploration: recovery progress, {driven:.1f} m "
+            "driven on replacement paths since the peer stops began; resetting "
+            f"{self.consecutive_peer_stops} peer stop(s), movement attempts "
+            "unchanged"
+        )
+        self.consecutive_peer_stops = 0
+        self._restart_recovery_progress()
+        self.recovery_stint_start = self.recovery_stint_last = here
 
     def _record_trip(self):
         """Record the terrain trip, unless the bridge already has.
@@ -1111,15 +1243,17 @@ class MggExploration:
         status = read(self.controller_goal_generation) if callable(read) else None
         return status if isinstance(status, str) else None
 
-    def _retrying_inside_no_go(self):
-        """MGG accepted the recovery replan, reports "no path" and is retrying,
-        while the robot stands inside a no-go zone."""
+    def _retrying_without_path(self):
+        """MGG retries no path after a peer stop or inside a no-go zone."""
         return bool(
             self.awaiting_replan_path
             and self.status == "waiting"
             and isinstance(self.reason, str)
             and NO_PATH_REASON.search(self.reason)
-            and self.terrain_exclusions.robot_inside_zone() is True
+            and (
+                self.controller_replan_peer_stop
+                or self.terrain_exclusions.robot_inside_zone() is True
+            )
         )
 
     def _clear_controller_replan(self):
@@ -1129,6 +1263,10 @@ class MggExploration:
         self.controller_replan_deadline = 0.0
         self.controller_replan_due = 0.0
         self.controller_replan_uncounted = False
+        self.controller_replan_peer_stop = False
+        self.consecutive_peer_stops = 0
+        self.peer_stops_since_success = 0
+        self._restart_recovery_progress()
         self.peer_priority_waited_s = 0.0
         self.awaiting_replan_path = False
         self.no_go_retry_windows = 0
@@ -1269,7 +1407,20 @@ class MggExploration:
             return
         if self.coordinator is not None:
             if self.executing_plan is not None:
-                self.bridge.cancel_goal()
+                owner = self.executing_goal_generation
+                cancel_if_current = getattr(self.bridge, "cancel_goal_if_current", None)
+                cancelled_generation = (
+                    cancel_if_current(owner)
+                    if callable(cancel_if_current) and type(owner) is int
+                    else None
+                )
+                if cancelled_generation is None:
+                    self.warn(
+                        "controller goal ownership changed before path reservation"
+                    )
+                    self._stop_without_motion(status="stopped")
+                    return
+                self.completed_goal_generation = cancelled_generation
                 self.executing_plan = None
                 self.executing_goal_generation = None
             decision = self.coordinator.reserve(plan, generation)
@@ -1289,7 +1440,10 @@ class MggExploration:
                 self._log_timing(self.timing.finish("reservation rejected"))
                 self.status = "waiting"
                 self.coordinator.release(generation)
-                self._request_replan(generation)
+                self._request_replan(
+                    generation,
+                    recovery=self.controller_replan_generation == generation,
+                )
                 return
         self._execute(plan, generation)
 
@@ -1342,6 +1496,8 @@ class MggExploration:
         self.completed_goal_generation = None
         self.awaiting_replan_path = False
         self.timing.sent(self._robot_pose(plan))
+        if self.controller_replan_generation == generation:
+            self._begin_recovery_stint()
 
     def _request_replan(self, generation, *, recovery=False):
         if not self.active or generation != self.generation:

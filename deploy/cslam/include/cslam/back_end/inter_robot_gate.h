@@ -22,7 +22,7 @@ struct GateParameters {
     GateParameters p;
     p.translation_floor = 0.3; p.translation_per_m = 0.005;
     p.rotation_floor = 2.0 * M_PI / 180.0;
-    p.rotation_per_m = 0.02 * M_PI / 180.0;
+    p.rotation_per_m = 0.01 * M_PI / 180.0;
     p.multiplier = 3.0; p.rotation_cap = 10.0 * M_PI / 180.0; p.translation_cap = 5.0;
     return p;
   }

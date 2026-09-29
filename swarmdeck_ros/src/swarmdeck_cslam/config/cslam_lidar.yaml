@@ -296,7 +296,7 @@
         translation_floor_m: 0.3
         translation_sigma_per_m: 0.005
         rotation_floor_rad: 0.03490658503988659  # 2 degrees (6-degree bound)
-        rotation_sigma_per_m: 0.00034906585039886593
+        rotation_sigma_per_m: 0.00017453292519943296  # 0.01 degrees/m
         max_sigma: 3.0
         max_rotation_error_rad: 0.17453292519943295  # 10 degrees
       # 10 s before the first optimisation: with four robots meeting early there

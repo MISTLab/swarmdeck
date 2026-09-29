@@ -130,7 +130,7 @@ the message-less patience failure seen in run 10b. Humble's FollowPath has no
 do not by themselves prove a physical stall or label terrain.
 A robot that stops for a peer robot (see
 [Peer separation while driving](#peer-separation-while-driving)) enters the
-same recovery after a hold.
+same recovery after a hold, but under its own budget (below).
 
 The default permits two replacement paths, which means at most three failed
 movement attempts including the original path, shared across both failure
@@ -143,15 +143,58 @@ and escape outside exploration are unchanged. Global-route peer-body validation
 belongs to MGG, not this retry policy.
 Each failed movement starts a new 15-second replacement-planning window; time
 spent executing a path does not consume the next window. Publishing or accepting
-a replacement path does not reset the attempt budget; only an actual controller
-success clears it. A rejected replan, an unavailable replan service, expiry of
-the recovery deadline, or the third failed movement changes the robot to
-**EXPLORE BLOCKED**. The exact controller reason is retained in navigation
-telemetry and included in retry/exhaustion logs.
+a replacement path does not reset the attempt budget, nor does recovery progress
+(below); only an actual controller success clears it. A rejected replan, an
+unavailable replan service, expiry of the recovery deadline, or the third failed
+movement changes the robot to **EXPLORE BLOCKED**. The exact controller reason
+is retained in navigation telemetry and included in retry/exhaustion logs.
+
+**Peer stops have their own budget.** A peer yield, or a departure-priority
+wait beyond its cap (see
+[Peer separation while driving](#peer-separation-while-driving)), is not a
+physical failure and never spends the movement attempts above. Each counts as
+one peer stop instead, logged `<peer reason>; holding H s before a fresh MGG
+plan, peer stop k of N (not a movement attempt)`. More than
+`peer_yield_max_consecutive` peer stops without progress (default 6, bounded
+to 0 to 100, in the exploration config) end the session **EXPLORE BLOCKED**
+without motion, with the reason `controller recovery blocked after N peer stops
+without progress; exploration is blocked: <peer reason>`. Independently, more
+than `peer_yield_max_total` peer stops since the last goal success (default 18,
+bounded to 0 to 1000; recovery progress does not reset this count) end it the
+same way, with the reason `controller recovery blocked after N peer stops since
+the last goal success; exploration is blocked: <peer reason>`. A priority wait
+within its cap counts in neither budget. In a mixed sequence each physical or
+controller failure (104, 105, 106, tilted recovery, …) counts once as a
+movement attempt and each peer stop only as a peer stop, so physical exhaustion
+still takes `controller_replan_max_attempts` + 1 physical failures. In run 15
+(diag-run15 §2) three robots, 23.4 robot-min, were retired as "recovery
+exhausted" after two or three ordinary yields (on-1 Spot and on-2 robot_0 with
+yields only, off-3 robot_0 after a 105 and two yields), each while it still
+received and drove replacement paths.
+
+**Recovery progress resets the consecutive peer stops.** A controller success
+resets the movement attempts and both peer-stop counts. Progress resets only
+the consecutive peer stops: once the robot has driven at least 1.0 m on
+recovery replacement paths since the first peer stop of the current streak,
+that count resets to zero (logged `recovery progress, D m driven on replacement
+paths since the peer stops began; resetting P peer stop(s), movement attempts
+unchanged`) and measuring starts again from zero. Progress is executed motion
+only: the vector sum, over each stint (a contiguous run of 0.2 s exploration
+ticks with a recovery replacement path executing), of the robot's planning-frame
+XY at the stint's last sample less its XY where the stint began (at path
+submission). Displacement between stints never counts: a hold, a tilt retreat
+(the bridge backs out with no replacement path executing), waiting for a path,
+or a pose that jumps or is pushed while the robot stands, even if it stays
+there. Progress never resets the movement attempts, so it cannot re-admit a
+tilt retreat: a trip, retreat, drive back, trip loop exhausts after three trips
+however the return path runs. Nor does it reset the peer stops since the last
+goal success, the departure-priority wait cap, or the no-go/peer-stop retry
+windows.
 
 Terminal tilt limits still record the terrain trip and stop exploration.
-In simulation, a recoverable tilt-limit trip first backs the ground robot out
-along its own track, and the replacement plan waits for that to end; see
+In simulation, a recoverable tilt-limit or rising-tilt trip, or a tilted
+104/105/106 controller failure, first backs the ground robot out along its own
+track if admitted, and the replacement plan waits for that to end; see
 [Tilt retreat](#tilt-retreat-backing-out-along-the-robots-own-track).
 Transport, ownership and goal-generation failures, cancellations, and unknown
 or unavailable reasons do not acquire movement retries. In simulation, a
@@ -168,7 +211,8 @@ The latch still suppresses simulation's automatic reverse recovery as before.
 The operator can press
 Explore again to begin a new session after correcting the cause.
 
-One exception to the recovery deadline: the robot stands inside a no-go zone
+A bounded exception to the recovery deadline applies when the robot stands
+inside a no-go zone
 (within `no_go_reach_m`, default 2.2 m, of a centre published to its MGG: the
 1.5 m radius plus the largest simulated planning footprint's half-diagonal,
 checked by `tests/deployment/test_mgg_launch.py`), and
@@ -187,6 +231,17 @@ replacement path inside a no-go zone after N planner retries (...)`. A
 replacement path restarts the count. In run 13 (diag-run13 §2), two robots
 boxed in by their own tilted-recovery zones waited 214 and 527 s, until the
 trial ended.
+
+The same extra windows also apply outside a no-go zone when the most recent
+failure was a peer yield or priority wait and PCI reports "no path … retrying".
+Peers moving away can change the map and open a route: in run 14 off-3 a Spot
+yielded near spawn, was boxed in, and the ordinary 15-second deadline blocked
+it before that could happen. This uses the same `no_go_retry_max_windows` cap
+and resets on a replacement path, but the cap reason is `controller recovery
+blocked: no replacement path after a peer stop after N planner retries (...)`.
+A later controller failure does not inherit peer-stop windows: outside a no-go
+zone its ordinary recovery deadline applies. These passive waits add no
+movement attempts and never override an operator command.
 
 An empty native plan, or a path ending within PCI's minimum progress distance
 (`reach_distance`, 0.3 m by default), is not arrival evidence and does not declare exploration
@@ -335,18 +390,24 @@ exist only with a surveyed deployment frame
 - **Hold, then replan.** Exploration and objective recovery hold the robot
   for `peer_yield_hold_s` (2 s, bounded to 0 to 10 s, in the exploration and
   planning configs) and then request a fresh plan; MGG's per-request peer pin
-  then routes around the peer or answers blocked. A yield for predicted
-  contact counts as a failed movement attempt against the shared budget, so
-  repeated yields end in **EXPLORE BLOCKED** or a failed goal. Waiting a turn
-  to depart is not a failure: it holds and replans without spending the
-  budget (a robot in a chain of n close robots waits n − 1 turns), up to
+  then routes around the peer or answers blocked. In exploration a yield for
+  predicted contact counts as a peer stop, not a movement attempt; more than
+  `peer_yield_max_consecutive` of them without progress, or more than
+  `peer_yield_max_total` since the last goal success, end in **EXPLORE
+  BLOCKED** (see the peer-stop budget under [Interface checked](#interface-checked)
+  above). In Navigate/Return Home a yield still counts as a failed movement
+  attempt against the shared budget, so repeated yields end in a failed goal.
+  Waiting a turn to depart is not a failure: it holds and replans without
+  spending either budget (a robot in a chain of n close robots waits n − 1
+  turns), up to
   `peer_priority_wait_max_s` of holds per goal (30 s, bounded to 0 to
   600 s; reset by a controller success in exploration, by a new objective
   for Navigate/Return Home). The cap is charged the wait actually held (the
   hold, or the controller backoff when that is longer), and a wait of
   nothing (`peer_yield_hold_s` and the backoff both zero) counts as an
-  ordinary movement attempt. Beyond the cap a further wait counts as a
-  failure, so a peer that keeps moving nearby cannot hold a robot forever. A
+  ordinary peer stop in exploration (a movement attempt in Navigate/Return
+  Home). Beyond the cap a further wait counts the same way, so a peer that
+  keeps moving nearby cannot hold a robot forever. A
   terminal failure of a Navigate/Return Home goal (the cap reached with the
   budget spent, for example while a recovery holds) takes the goal from any
   recovery already under way: it neither replans nor submits a route, which
@@ -1207,10 +1268,15 @@ Details:
   zone at the robot's own pose left run 13's off-2 Scout without an admissible
   end for 527 s. Its trip is recorded first, and the retreat is the same:
   admission, stops, breadcrumbs, and only this trip's zone exempt; the zone
-  stays for every other purpose. Either replaces "skipping wedge escape: ...",
-  and clears any wedge escape still armed. The rising-tilt and terminal forms,
-  other tilted Nav2 failures (103, for one), and a lost-monitoring latch keep
-  their existing behaviour.
+  stays for every other purpose. Rising-tilt cancellations (`tilt rising …
+  without progress`) also trigger this retreat: run 14's off-1 robot_1 stalled
+  at the hangar hazard after a 13° rise. Like the tilted-controller retreat,
+  success requires actual XY clearance beyond its own zone's reach, or the
+  2 m bound gives a **bounded** outcome. Admission and stops are unchanged,
+  including refusal of a recent track driven in reverse. All these triggers
+  replace "skipping wedge escape: ..." and clear any wedge escape still armed.
+  The terminal form, other tilted Nav2 failures (103, for one), and a
+  lost-monitoring latch keep their existing behaviour.
 - **Refusals** (logged as `no tilt retreat: <why>`, existing behaviour
   otherwise):
   - no planner owns the goal's recovery, or its movement attempts are spent;
@@ -1251,8 +1317,8 @@ Details:
   A° -> B°`):
   - **succeeded:** tilt at most 15° after at least 0.3 m of track, or the start
     of its forward-driven track reached below `tilt_limit_deg`. A retreat
-    begun by a tilted 104, 105 or 106 also needs enough track retraced to
-    stand beyond `no_go_reach_m` (2.2 m: the 1.5 m radius plus MGG's planning
+    begun by rising tilt or a tilted 104, 105 or 106 also needs enough track
+    retraced to stand beyond `no_go_reach_m` (2.2 m: the 1.5 m radius plus MGG's planning
     footprint) of its own zone's centre, and the robot's own position must be
     that far from it (it may track up to 0.25 m off its crumbs; short of that
     it keeps reversing within the same bounds), logged `…, clear of its own
