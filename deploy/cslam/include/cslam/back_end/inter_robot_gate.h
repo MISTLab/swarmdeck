@@ -20,13 +20,23 @@ struct GateParameters {
   double pcm_translation = 1.0, pcm_rotation = 3.0 * M_PI / 180.0;
   static GateParameters simulation() {
     GateParameters p;
-    p.translation_floor = 1.0; p.translation_per_m = 0.02;
-    p.rotation_floor = 3.0 * M_PI / 180.0;
+    p.translation_floor = 0.4; p.translation_per_m = 0.005;
+    p.rotation_floor = 2.0 * M_PI / 180.0;
     p.rotation_per_m = 0.02 * M_PI / 180.0;
     p.multiplier = 3.0; p.rotation_cap = 10.0 * M_PI / 180.0; p.translation_cap = 5.0;
     return p;
   }
 };
+inline std::pair<double,double> gate_bounds(double path, const GateParameters& p) {
+  return {std::min(p.translation_cap,p.multiplier*std::max(p.translation_floor,p.translation_per_m*path)),
+          std::min(p.rotation_cap,p.multiplier*std::max(p.rotation_floor,p.rotation_per_m*path))};
+}
+inline bool gate_residual_consistent(double translation, double rotation, double path,
+                                     const GateParameters& p) {
+  const auto bounds=gate_bounds(path,p);
+  return std::isfinite(translation) && std::isfinite(rotation) &&
+      translation<=bounds.first && rotation<=bounds.second;
+}
 struct GateResult {
   gtsam::NonlinearFactorGraph graph;
   gtsam::Values reference;
@@ -202,12 +212,8 @@ inline GateResult gate_inter_robot_closures(const gtsam::NonlinearFactorGraph& i
     translation[i] = error.translation().norm();
     rotation[i] = gtsam::Rot3::Logmap(error.rotation()).norm();
     paths[i] = path_length(c.key1(),c.key2());
-    tb[i] = std::min(params.translation_cap, params.multiplier *
-        std::max(params.translation_floor, params.translation_per_m*paths[i]));
-    rb[i] = std::min(params.rotation_cap, params.multiplier *
-        std::max(params.rotation_floor, params.rotation_per_m*paths[i]));
-    if (!std::isfinite(translation[i]) || !std::isfinite(rotation[i]) ||
-        translation[i] > tb[i] || rotation[i] > rb[i]) {
+    std::tie(tb[i],rb[i]) = gate_bounds(paths[i],params);
+    if (!gate_residual_consistent(translation[i],rotation[i],paths[i],params)) {
       decisions[i] = "refused"; refused.push_back(i);
     } else decisions[i] = "admitted";
   }
