@@ -20,10 +20,11 @@ void near(double actual, double expected, double tolerance=1e-4) {
 void run13_residuals() {
   auto noise = gtsam::noiseModel::Isotropic::Sigma(6, .01);
   // Persisted extrema across all run-13 solves: four wrong admits, then
+  // a synthetic 1.15 m slide with little rotation on a short path, and
   // the largest good translation/rotation residuals combined conservatively.
   const double rows[][4] = {{1.1159,7.135,98.8591,0},
       {1.2278,.300,61.0884,0}, {1.2227,.235,49.9192,0},
-      {2.4975,.294,47.6964,0}, {.13,1.19,47.6964,1}};
+      {2.4975,.294,47.6964,0}, {1.15,.3,50.,0}, {.13,1.19,47.6964,1}};
   for (const auto& row : rows) {
     gtsam::NonlinearFactorGraph graph;
     auto pose=[](double x,double degrees=0.) {

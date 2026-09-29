@@ -275,11 +275,12 @@ First links cannot be checked for consistency; this remains a deliberate limit.
 
 `backend.use_simulation_model` is set only for the simulation capture provider,
 not merely for ROS simulated time. The YAML has separate hardware and simulation
-gate envelopes. Simulation uses translation max(0.4 m, 0.005 m/m × path) × 3 and
+gate envelopes. Simulation uses translation max(0.3 m, 0.005 m/m × path) × 3 and
 rotation max(2 degrees, 0.02 degrees/m × path) × 3 (a **6-degree** minimum bound).
 Run-13 persisted-residual replay retains all 71 good admits and 63 refusals and
-catches all four wrong admits. These are the least-tight tested coarse-grid
-parameters, not a continuous optimum; the closest rejection margin is 0.0227 m.
+catches all four wrong admits. The 0.3 m floor adds headroom against the observed
+1.1–1.2 m slide cluster rather than fitting the least-tight passing envelope;
+the closest observed translation rejection margin is 0.311 m.
 Simulation additionally caps errors at 5 m / 10 degrees. Hardware keeps the
 conservative intra-gate envelope, 0.5-radian rotation cap and a lenient 100 m
 translation cap.
