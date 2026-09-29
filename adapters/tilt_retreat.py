@@ -94,6 +94,8 @@ import math
 import re
 import threading
 
+from adapters.tilt_guard import RISING_REASON_PATTERN
+
 CRUMB_SPACING_M = 0.1
 TRACK_LENGTH_M = 5.0
 TRACK_GAP_M = 0.5
@@ -128,8 +130,8 @@ MAX_TRACK_ERROR_M = 0.25
 # longer behind the robot, and reversing would not retrace it.
 MAX_HEADING_CHANGE_DEG = 30.0
 
-# The tilt guard's recoverable limit form (adapters.tilt_guard), which alone
-# starts a retreat; its terminal and rising forms do not.
+# The tilt guard's recoverable limit form keeps its tilt-based success rule.
+# Rising failures also retreat, but require the controller-style zone clearance.
 RECOVERABLE_LIMIT_PATTERN = re.compile(
     r"\btilt \d+° past the \d+° limit \([^;]*\); replanning\b"
 )
@@ -138,6 +140,11 @@ RECOVERABLE_LIMIT_PATTERN = re.compile(
 def is_recoverable_tilt_limit(reason) -> bool:
     """Whether ``reason`` is the tilt guard's recoverable limit failure."""
     return isinstance(reason, str) and bool(RECOVERABLE_LIMIT_PATTERN.search(reason))
+
+
+def is_recoverable_tilt_rising(reason) -> bool:
+    """Whether ``reason`` is a rising-tilt no-progress cancellation."""
+    return isinstance(reason, str) and bool(re.search(RISING_REASON_PATTERN, reason))
 
 
 # Nav2 FollowPath failures of a controller that could not move the robot on:

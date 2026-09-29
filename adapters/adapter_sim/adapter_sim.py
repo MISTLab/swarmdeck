@@ -82,6 +82,7 @@ from adapters.tilt_retreat import (
     TiltRetreat,
     is_ground_platform,
     is_recoverable_tilt_limit,
+    is_recoverable_tilt_rising,
     is_stalled_controller_failure,
 )
 
@@ -989,12 +990,13 @@ class RobotBridge(
                 and not yielding
                 and (tilted or tilt_failure)
             ):
-                # A recoverable tilt-limit failure, or a stalled controller
+                # A recoverable tilt-limit/rising failure, or a stalled controller
                 # (104, 105, 106) while tilted (diag-run13 §2), backs out
                 # along the track instead (tilt_retreat_tick); anything else
                 # stays put.
+                rising = is_recoverable_tilt_rising(reason)
                 retreats = (
-                    is_recoverable_tilt_limit(reason)
+                    is_recoverable_tilt_limit(reason) or rising
                     if tilt_failure
                     else is_stalled_controller_failure(reason)
                 )
@@ -1010,7 +1012,7 @@ class RobotBridge(
                 if not (
                     retreats
                     and self._begin_tilt_retreat(
-                        generation, trip, clear_own_zone=not tilt_failure
+                        generation, trip, clear_own_zone=rising or not tilt_failure
                     )
                 ):
                     self.node.get_logger().warn(
@@ -1281,7 +1283,7 @@ class RobotBridge(
     def _begin_tilt_retreat(
         self, generation: int, trip=None, *, clear_own_zone=False
     ) -> bool:
-        """Start backing out after a recoverable tilt-limit failure, or a
+        """Back out after a recoverable tilt-limit failure, or a rising tilt /
         stalled controller while tilted (``clear_own_zone``).
 
         Called from _finish_goal under the goal lock, with the trip it

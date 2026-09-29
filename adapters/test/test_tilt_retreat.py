@@ -2407,6 +2407,79 @@ def test_tilted_104_backs_out_beyond_its_own_zones_reach_not_0_3_m(sim_module, c
     assert explorer.controller_replan_attempts == 1
 
 
+@pytest.mark.parametrize("reach, outcome", [(2.2, "succeeded"), (3.0, "bounded")])
+def test_off1_tilt_rising_backs_out_of_own_zone_then_replans(
+    sim_module, clock, reach, outcome
+):
+    """off-1 robot_1: stalled climb, 13-degree rise to -15 pitch, then settles."""
+    from test_route_progress import _sim_tick
+
+    bridge, explorer = _exploring_with_retreat(sim_module)
+    _recorded_zone(explorer.terrain_exclusions, ())
+    explorer.terrain_exclusions.no_go_reach_m = reach
+    generation = bridge._goal_generation
+    _climb(bridge, clock, pitch_deg=2.0)
+    clock[0] += 0.05
+    _tf(bridge, 2.5, pitch_deg=-15.0)
+    _sim_tick(bridge)
+    assert bridge._nav_failure_reason.startswith("tilt rising 13°")
+    assert bridge.tilt_retreat_status(generation) == "active"
+    explorer.terrain_exclusions.record_trip.assert_called_once()
+    own = explorer.terrain_exclusions.last_trip_zone[:2]
+    explorer.tick()
+    x = 2.5
+    for _ in range(150):
+        clock[0] += 0.2
+        bridge.pub_cmd.publish.reset_mock()
+        bridge.session_state_tick()
+        explorer.tick()
+        if bridge.tilt_retreat_status(generation) != "active":
+            break
+        explorer.replan_client.call_async.assert_not_called()
+        (command,) = _twists(bridge)
+        assert -0.15 <= command.linear.x < 0.0
+        x += command.linear.x * 0.2
+        _tf(bridge, x, pitch_deg=-11.0)
+    assert bridge.tilt_retreat_status(generation) == outcome
+    if outcome == "succeeded":
+        assert math.dist((x, 0.0), own) > reach
+    else:
+        assert 2.5 - x == pytest.approx(2.0, abs=0.06)
+        assert math.dist((x, 0.0), own) < reach
+    assert x < 2.5 - 1.8, "settling tilt alone must not stop at 0.3 m"
+    (stop,) = _twists(bridge)
+    assert (stop.linear.x, stop.angular.z) == (0.0, 0.0)
+    clock[0] += 0.3
+    explorer.tick()
+    assert explorer.active
+    assert explorer.controller_replan_attempts == 1
+    explorer.replan_client.call_async.assert_called_once()
+
+
+def test_tilt_rising_still_refuses_a_track_driven_in_reverse(sim_module, clock):
+    from test_route_progress import _sim_tick
+
+    bridge, explorer = _exploring_with_retreat(sim_module)
+    _recorded_zone(explorer.terrain_exclusions, ())
+    generation = bridge._goal_generation
+    for i in range(41):
+        clock[0] += 0.05
+        _tf(bridge, 3.0 - 0.05 * i, pitch_deg=-2.0)
+        _sim_tick(bridge)
+    clock[0] += 0.05
+    _tf(bridge, 1.0, pitch_deg=-15.0)
+    _sim_tick(bridge)
+    assert bridge._nav_failure_reason.startswith("tilt rising 13°")
+    assert bridge.tilt_retreat_status(generation) is None
+    assert any(
+        "no tilt retreat: its recent track was driven in reverse" in line
+        for line in _logged(bridge)
+    )
+    bridge.pub_cmd.publish.reset_mock()
+    bridge.session_state_tick()
+    assert not any(c.linear.x or c.angular.z for c in _twists(bridge))
+
+
 def test_a_tilt_limit_trip_still_succeeds_after_0_3_m_with_its_zone_known(
     sim_module, clock
 ):
