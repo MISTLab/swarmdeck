@@ -736,20 +736,22 @@ class MggObjectivePlanning:
                     return
                 with self._lock:
                     departed = self._controller_departed
-                    if (
+                    exhausted = (
                         not departed
                         and not self._controller_uncounted
                         and self._controller_attempts
                         >= self.controller_replan_max_attempts
-                    ):
-                        self._fail_if_current(
-                            "controller recovery exhausted", generation
-                        )
-                        return
+                    )
                     deadline = self._controller_deadline
                     objective = self._objective_kind
                     goal = deepcopy(self._objective_goal)
                     hold, self._controller_hold_s = self._controller_hold_s, 0.0
+                if exhausted:
+                    # Reported without the planner lock: _fail_if_current
+                    # takes the bridge goal lock, which objective dispatch
+                    # holds while it claims (goal lock, then planner lock).
+                    self._fail_if_current("controller recovery exhausted", generation)
+                    return
                 if self._remaining(deadline) <= 0.0:
                     self._fail_if_current("controller recovery timed out", generation)
                     return

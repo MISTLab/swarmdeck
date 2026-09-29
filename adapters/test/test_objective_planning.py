@@ -1111,3 +1111,68 @@ def test_a_superseded_departure_leaves_the_next_objective_both_legs(monkeypatch)
     assert len([result for result in submitted if result is not None]) == 2
     assert bridge.nav_status == "failed"
     assert planner._nav_failure_reason.startswith("MGG asked for a third departure leg")
+
+
+def test_recovery_exhaustion_does_not_deadlock_a_replacement_dispatch(monkeypatch):
+    """Review r1 P1: the recovery gives up (a route refused after a leg, no
+    attempts left) while an operator's replacement objective is dispatched.
+    Dispatch holds the bridge goal lock and then claims (the planner lock);
+    the recovery must not hold the planner lock while it reports failure
+    (the goal lock). Both finish, and the old generation stays silent."""
+    exhausting, dispatching = threading.Event(), threading.Event()
+    bridge, planner, client = rig(
+        monkeypatch,
+        lambda request: (
+            departure_for(request)
+            if client.call_async.call_count == 1
+            else response_for(request)
+        ),
+    )
+    planner.authority_reader = NS(current=authority_with_home)
+    planner.controller_replan_max_attempts = 0
+    assert planner.return_home()
+    old_generation = bridge._goal_generation
+    original = bridge.follow_path.side_effect
+    submitted = []
+
+    def refused(plan, **kwargs):
+        submitted.append(kwargs.get("expected_generation"))
+        return False  # FollowPath server unavailable
+
+    def stop_tilt_retreat(generations, _reason):
+        # _fail_if_current's first step, on the exhausted recovery.
+        if old_generation in generations and not exhausting.is_set():
+            exhausting.set()
+            assert dispatching.wait(timeout=5.0)
+
+    bridge.follow_path.side_effect = refused
+    bridge.stop_tilt_retreat.side_effect = stop_tilt_retreat
+    bridge.nav_status = "succeeded"  # the leg arrived
+    planner.tick()
+    recovery = planner._recovery_thread
+    assert recovery is not None
+    claims = []
+
+    def dispatch():  # adapters/session.py plan_objective
+        assert exhausting.wait(timeout=5.0)
+        with bridge._goal_lock:
+            dispatching.set()
+            claims.append(planner.claim_objective("navigate", {"x": 2.0, "y": 1.0}))
+
+    operator = threading.Thread(target=dispatch, daemon=True)
+    operator.start()
+    operator.join(timeout=5.0)
+    recovery.join(timeout=5.0)
+    assert not operator.is_alive() and not recovery.is_alive(), "deadlock"
+
+    claim = claims[0]
+    assert claim.generation == old_generation + 1
+    assert submitted == [old_generation], "no submission after giving up"
+    assert bridge.nav_status == "active", "the replacement is not relabelled"
+    assert planner._nav_failure_reason is None
+    bridge.follow_path.side_effect = original
+    assert planner.execute_claimed(claim)
+    assert bridge.follow_path.call_args.kwargs["expected_generation"] == (
+        claim.generation
+    )
+    assert planner.decorate_state({"nav_status": "active"})["nav_status"] == "active"
