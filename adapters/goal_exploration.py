@@ -169,6 +169,15 @@ class GoalExploration:
         if run is not None:
             self._end(run)
 
+    def stop_for_claim(self):
+        """A new objective was claimed: end the running goal exploration and
+        stop the exploration it started. The caller holds the goal lock, which
+        begin holds too, so no run starts meanwhile. Takes no planner lock."""
+        with self._lock:
+            run = self._run if self.active else None
+        if run is not None and self._end(run):
+            self.exploration.stop()
+
     def tick(self):
         ready = bool(self.client.service_is_ready())
         with self._lock:

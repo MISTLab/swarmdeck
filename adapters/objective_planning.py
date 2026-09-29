@@ -534,7 +534,15 @@ class MggObjectivePlanning:
             or probe.identity != self._map_identity(self._authority())
         ):
             probe = None
-        generation = self.bridge.cancel_goal()
+        explorer = getattr(self.bridge, "goal_exploration", None)
+        # A new objective ends goal exploration, whoever claims it (operator
+        # dispatch, a battery return, the exploration's own handoff, whose run
+        # has already ended). Goal lock, then GoalExploration's lock; the
+        # exploration is stopped before the claim's generation is taken.
+        with self.bridge._goal_lock:
+            if explorer is not None:
+                explorer.stop_for_claim()
+            generation = self.bridge.cancel_goal()
         with self._lock:
             self._objective_kind = objective
             self._objective_goal = copied

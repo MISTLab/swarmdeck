@@ -320,12 +320,9 @@ def test_a_superseded_goal_generation_starts_no_exploration(monkeypatch):
     assert exploration.active and targets == [(True, 38.0, 2.0)]
 
 
-def test_a_claim_superseded_before_its_exploration_begins_explores_nothing(
-    monkeypatch,
-):
-    """Review r0 M1 follow-up: claim A's handoff passed the planner's
-    ownership check; claim B is made before exploration begins. A must not
-    start exploring, and B then executes."""
+def refused_then_routed_rig(monkeypatch):
+    """A real planner whose first objective is refused for an explorable
+    reason (later ones are routed), with a real GoalExploration installed."""
     from adapters.test.test_objective_planning import NO_ROUTE, Response
 
     bridge, planner, client = planning_rig(
@@ -344,6 +341,26 @@ def test_a_claim_superseded_before_its_exploration_begins_explores_nothing(
     exploration = Exploration()
     explorer = GoalExploration(bridge, planner, exploration, {})
     bridge.goal_exploration = explorer
+    return bridge, planner, explorer, exploration, target_client
+
+
+def explore_toward_unrouted_goal(planner):
+    claim = planner.claim_objective(
+        "navigate", {"x": 40.0, "y": 3.0}, explore_if_unknown=True
+    )
+    assert planner.execute_claimed(claim) is False
+    return claim
+
+
+def test_a_claim_superseded_before_its_exploration_begins_explores_nothing(
+    monkeypatch,
+):
+    """Review r0 M1 follow-up: claim A's handoff passed the planner's
+    ownership check; claim B is made before exploration begins. A must not
+    start exploring, and B then executes."""
+    bridge, planner, explorer, exploration, target_client = refused_then_routed_rig(
+        monkeypatch
+    )
     begin, claims = explorer.begin, []
 
     def superseded_then_begin(*args, **kwargs):
@@ -351,10 +368,7 @@ def test_a_claim_superseded_before_its_exploration_begins_explores_nothing(
         return begin(*args, **kwargs)
 
     monkeypatch.setattr(explorer, "begin", superseded_then_begin)
-    claim_a = planner.claim_objective(
-        "navigate", {"x": 40.0, "y": 3.0}, explore_if_unknown=True
-    )
-    assert planner.execute_claimed(claim_a) is False
+    explore_toward_unrouted_goal(planner)
 
     assert not explorer.active and not exploration.active
     target_client.call_async.assert_not_called()
@@ -363,6 +377,67 @@ def test_a_claim_superseded_before_its_exploration_begins_explores_nothing(
     assert bridge.follow_path.call_args.kwargs["expected_generation"] == (
         claims[0].generation
     )
+
+
+def test_an_operator_claim_after_its_early_cancel_stops_goal_exploration(
+    monkeypatch,
+):
+    """sd-claims item 4: operator objective B's dispatch cancels goal
+    exploration outside the goal lock (adapters/session.py), then A's handoff
+    begins exploring, then B claims. B's claim stops that exploration."""
+    bridge, planner, explorer, exploration, target_client = refused_then_routed_rig(
+        monkeypatch
+    )
+    claim_a = planner.claim_objective(
+        "navigate", {"x": 40.0, "y": 3.0}, explore_if_unknown=True
+    )
+    explorer.cancel()  # B's dispatch: nothing to cancel yet
+    exploration.stop()
+    assert planner.execute_claimed(claim_a) is False  # A begins exploring
+    assert explorer.active and exploration.active
+
+    with bridge._goal_lock:  # B's dispatch claims under the goal lock
+        claim_b = planner.claim_objective("navigate", {"x": 2.0, "y": 1.0})
+
+    assert not explorer.active and not exploration.active
+    assert explorer.display_goal is None
+    assert target_client.call_async.call_args.args[0].active is False
+    assert planner.execute_claimed(claim_b), "B executes"
+    assert bridge.follow_path.call_args.kwargs["expected_generation"] == (
+        claim_b.generation
+    )
+    assert bridge.nav_status == "active"
+
+
+def test_a_battery_return_claim_stops_goal_exploration(monkeypatch):
+    """sd-claims item 4: a claim made outside session dispatch, as the
+    drone's battery return claims return_home, stops goal exploration."""
+    bridge, planner, explorer, exploration, target_client = refused_then_routed_rig(
+        monkeypatch
+    )
+    current = authority()
+    current["home"] = {
+        "keyframe_id": "home",
+        "T_navigation_home": [
+            [1.0, 0.0, 0.0, -3.0],
+            [0.0, 1.0, 0.0, 2.0],
+            [0.0, 0.0, 1.0, 0.4],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+    }
+    planner.authority_reader = NS(current=lambda: current)
+    explore_toward_unrouted_goal(planner)
+    assert explorer.active and exploration.active
+
+    claim = planner.claim_objective("return_home")
+
+    assert not explorer.active and not exploration.active
+    assert target_client.call_async.call_args.args[0].active is False
+    assert planner.execute_claimed(claim), "the return home executes"
+    assert bridge.follow_path.call_args.kwargs["expected_generation"] == (
+        claim.generation
+    )
+    assert bridge.nav_status == "active"
 
 
 def real_planner_rig(monkeypatch, requested=None):
@@ -396,6 +471,23 @@ def real_planner_rig(monkeypatch, requested=None):
 def handoff(explorer, done):
     explorer.tick()
     assert done.wait(2.0), "objective handoff did not finish"
+
+
+def test_the_handoff_claim_leaves_its_own_navigation_alone(monkeypatch):
+    """sd-claims item 4: every claim stops goal exploration; _navigate's own
+    claim finds its run already ended, so it neither stops exploration again
+    nor disturbs the navigation it hands off to."""
+    explorer, planner, bridge, client, _, done = real_planner_rig(monkeypatch)
+    bridge.goal_exploration = explorer
+    explorer._probe_route(explorer._run, explorer.requested_goal)
+    handoff(explorer, done)
+    assert not explorer.active and explorer.exploration.stopped == 1
+    assert client.call_async.call_count == 1
+    assert bridge.follow_path.call_count == 1
+    assert bridge.follow_path.call_args.kwargs["expected_generation"] == (
+        bridge._goal_generation
+    )
+    assert bridge.nav_status == "active"
 
 
 def test_same_identity_follows_probe_path_without_second_mgg_call(monkeypatch):
