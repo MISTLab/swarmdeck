@@ -1179,8 +1179,8 @@ def test_recovery_exhaustion_does_not_deadlock_a_replacement_dispatch(monkeypatc
 
 
 class PausingLock:
-    """The planner lock, pausing once in the thread that just failed its
-    goal: after _fail_if_current's status check, before its cleanup."""
+    """The planner lock, pausing once in the armed thread before it takes
+    the lock: after a generation check, before the cleanup it guards."""
 
     def __init__(self, timeout_s):
         self.lock = threading.RLock()
@@ -1248,3 +1248,90 @@ def test_a_failure_being_reported_cannot_erase_a_replacement_claim(monkeypatch):
     assert bridge.nav_status == "active"
     state = planner.decorate_state({"nav_status": "active"})
     assert state["nav_status"] == "active" and "nav_failure_reason" not in state
+
+
+def test_a_route_being_recorded_cannot_erase_a_replacement_claim(monkeypatch):
+    """Review r0 M1: claim A's route was accepted and A passed its ownership
+    check; claim B (a battery return) is made before A records the route. A
+    must neither consume B's claim nor record its superseded route."""
+    bridge, planner, _client = rig(monkeypatch, response_for)
+    lock = PausingLock(timeout_s=5.0)
+    planner._lock = lock
+    follow_path = bridge.follow_path.side_effect
+
+    def accepted_then_pause(plan, **kwargs):
+        accepted = follow_path(plan, **kwargs)
+        lock.armed = threading.current_thread()
+        return accepted
+
+    bridge.follow_path.side_effect = accepted_then_pause
+    claim_a = planner.claim_objective("navigate", {"x": 1.0, "y": 1.0})
+    results = []
+    first = threading.Thread(
+        target=lambda: results.append(planner.execute_claimed(claim_a)), daemon=True
+    )
+    first.start()
+    assert lock.checked.wait(timeout=5.0), "A passed its ownership check"
+    bridge.follow_path.side_effect = follow_path
+    claim_b = planner.claim_objective("navigate", {"x": 2.0, "y": 1.0})
+    lock.replaced.set()
+    first.join(timeout=5.0)
+    assert not first.is_alive()
+
+    assert results == [False], "A's route was superseded before it was recorded"
+    assert planner._active_route is None
+    assert planner._objective_goal == {"x": 2.0, "y": 1.0}
+    assert planner.execute_claimed(claim_b), "B's claim survived A's cleanup"
+    assert bridge.follow_path.call_args.kwargs["expected_generation"] == (
+        claim_b.generation
+    )
+    assert planner._active_route[0] == claim_b.generation
+
+
+def test_an_exploration_handoff_cannot_erase_a_replacement_claim(monkeypatch):
+    """Review r0 M1: claim A, refused for an explorable reason, passed its
+    ownership check in _explore_instead; claim B is made before A clears the
+    planner's claim. A must not clear B's."""
+    import adapters.goal_exploration as goal_exploration
+
+    bridge, planner, client = rig(
+        monkeypatch,
+        lambda request: (
+            response_for(request, status=Response.UNREACHABLE, reason=NO_ROUTE)
+            if client.call_async.call_count == 1
+            else response_for(request)
+        ),
+    )
+    bridge.goal_exploration = Mock()
+    bridge.goal_exploration.begin.return_value = True
+    lock = PausingLock(timeout_s=5.0)
+    planner._lock = lock
+    explorable = goal_exploration.is_explorable_refusal
+
+    def explorable_then_pause(reason):
+        lock.armed = threading.current_thread()
+        return explorable(reason)
+
+    monkeypatch.setattr(
+        goal_exploration, "is_explorable_refusal", explorable_then_pause
+    )
+    claim_a = planner.claim_objective(
+        "navigate", {"x": 40.0, "y": 3.0}, explore_if_unknown=True
+    )
+    first = threading.Thread(
+        target=planner.execute_claimed, args=(claim_a,), daemon=True
+    )
+    first.start()
+    assert lock.checked.wait(timeout=5.0), "A passed its ownership check"
+    claim_b = planner.claim_objective("navigate", {"x": 2.0, "y": 1.0})
+    lock.replaced.set()
+    first.join(timeout=5.0)
+    assert not first.is_alive()
+
+    assert planner._initial_claim_generation == claim_b.generation
+    assert planner._planning_generation == claim_b.generation
+    assert planner.execute_claimed(claim_b), "B's claim survived A's handoff"
+    assert bridge.follow_path.call_args.kwargs["expected_generation"] == (
+        claim_b.generation
+    )
+    assert planner._active_route[0] == claim_b.generation

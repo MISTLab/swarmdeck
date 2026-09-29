@@ -635,8 +635,11 @@ class MggObjectivePlanning:
             if type(accepted) is not int or accepted != self.bridge._goal_generation:
                 return False
             with self._lock:
-                self._initial_claim_generation = None
-                self._planning_generation = None
+                # A claim made since the check above owns the planner's
+                # state: this route is superseded and must not clear it.
+                if accepted != self.bridge._goal_generation:
+                    return False
+                self._clear_claim_if_current(claim.generation)
                 self._objective_goal = deepcopy(goal)
                 self._active_route = (accepted, plan)
                 self._departure_route = plan if outcome == "departure" else None
@@ -954,9 +957,16 @@ class MggObjectivePlanning:
         ):
             return False
         with self._lock:
-            self._planning_generation = None
-            self._initial_claim_generation = None
+            self._clear_claim_if_current(claim.generation)
         return explorer.begin(claim.goal, goal)
+
+    def _clear_claim_if_current(self, generation):
+        """Clear `generation`'s claim, not a newer one made meanwhile; the
+        caller holds the planner lock."""
+        if self._initial_claim_generation == generation:
+            self._initial_claim_generation = None
+        if self._planning_generation == generation:
+            self._planning_generation = None
 
     def _fail_if_current(self, message, generation):
         stop_retreat = getattr(self.bridge, "stop_tilt_retreat", None)
