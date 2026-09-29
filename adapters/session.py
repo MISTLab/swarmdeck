@@ -218,6 +218,11 @@ async def dispatch_command(
                 with getattr(bridge, "_goal_lock", nullcontext()):
                     if not command_matches_map_epoch(bridge, msg):
                         return
+                    refusal = getattr(bridge, "objective_refusal", None)
+                    reason = refusal(objective) if callable(refusal) else None
+                    if reason is not None:
+                        _emit(bridge, "warning", f"Objective refused: {reason}")
+                        return
                     # Only asked of planners when set, so one without the
                     # option keeps working for ordinary goals.
                     options = (

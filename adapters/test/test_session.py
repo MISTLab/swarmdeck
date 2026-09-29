@@ -558,7 +558,9 @@ def test_a_vertical_only_drive_is_fenced_by_the_map_epoch():
     )
 
 
-def test_the_bridge_hears_which_objective_owns_a_claim():
+@pytest.mark.parametrize("objective", ["navigate", "return_home"])
+@pytest.mark.parametrize("optional_hook", [False, True])
+def test_the_bridge_hears_which_objective_owns_a_claim(objective, optional_hook):
     from unittest.mock import Mock
     from types import SimpleNamespace
 
@@ -567,16 +569,51 @@ def test_the_bridge_hears_which_objective_owns_a_claim():
         claim_objective=Mock(return_value=claim), execute_claimed=Mock()
     )
     bridge = SimpleNamespace(objective_planner=planner, objective_claimed=Mock())
+    if optional_hook:
+        bridge.objective_refusal = None
 
     async def run():
         await dispatch_command(
             bridge,
-            {"type": "plan_objective", "objective": "return_home"},
+            {"type": "plan_objective", "objective": objective},
             asyncio.get_running_loop(),
         )
 
     asyncio.run(run())
-    bridge.objective_claimed.assert_called_once_with("return_home", 7)
+    bridge.objective_claimed.assert_called_once_with(objective, 7)
+    planner.execute_claimed.assert_called_once_with(claim)
+
+
+def test_objective_refusal_is_checked_under_the_goal_lock_before_claim(capsys):
+    from unittest.mock import Mock
+
+    lock = threading.Lock()
+    held = []
+
+    def refusal(objective):
+        acquired = lock.acquire(blocking=False)
+        held.append(not acquired)
+        if acquired:
+            lock.release()
+        return "the drone is returning home"
+
+    planner = SimpleNamespace(claim_objective=Mock(), execute_claimed=Mock())
+    bridge = SimpleNamespace(
+        _goal_lock=lock, objective_planner=planner, objective_refusal=refusal
+    )
+
+    async def run():
+        await dispatch_command(
+            bridge,
+            {"type": "plan_objective", "objective": "navigate"},
+            asyncio.get_running_loop(),
+        )
+
+    asyncio.run(run())
+    assert held == [True]
+    planner.claim_objective.assert_not_called()
+    planner.execute_claimed.assert_not_called()
+    assert "the drone is returning home" in capsys.readouterr().out
 
 
 def test_a_flight_command_runs_in_the_map_epoch_it_was_checked_in():

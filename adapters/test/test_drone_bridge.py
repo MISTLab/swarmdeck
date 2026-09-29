@@ -544,6 +544,114 @@ def test_refused_return_home_never_flies_after_takeoff(
     assert not planner.execute_claimed(claim)
 
 
+def test_navigate_during_return_keeps_flying_home_and_lands(
+    drone_module, sim_module, monkeypatch
+):
+    import asyncio
+    from types import SimpleNamespace
+
+    from adapters.objective_planning import MggObjectivePlanning
+    from adapters.session import dispatch_command
+    from adapters.test.test_objective_planning import (
+        authority_with_home,
+        pose,
+        response_for,
+        rig,
+    )
+
+    clock = fake_clock(monkeypatch, drone_module, start=time.monotonic())
+    bridge = make_bridge(drone_module, sim_module)
+    bridge._next_home_probe = math.inf
+    xs, ys = np.meshgrid(np.arange(-3.0, 3.0, 0.1), np.arange(-3.0, 3.0, 0.1))
+    bridge.ground.add_points(
+        np.column_stack([xs.ravel(), ys.ravel(), np.zeros(xs.size)]), (0.0, 0.0, 1.3)
+    )
+
+    def respond(request):
+        return response_for(
+            request,
+            [
+                pose(1.0, 2.0, 1.3),
+                pose(
+                    request.goal.position.x,
+                    request.goal.position.y,
+                    request.goal.position.z,
+                ),
+            ],
+        )
+
+    _rig_bridge, _rig_planner, client = rig(monkeypatch, respond)
+    current = authority_with_home()
+    current.update(
+        navigation_frame=bridge.navigation_frame, robot_map_epoch=0, run_id="run-1"
+    )
+    current["home"]["T_navigation_home"][0][3] = 0.0
+    current["home"]["T_navigation_home"][1][3] = 0.0
+    bridge._mapping_authority = SimpleNamespace(current=lambda: current)
+    bridge.node.create_client.return_value = client
+    bridge.node.get_clock().now().to_msg.return_value = SimpleNamespace(
+        sec=12, nanosec=0
+    )
+    bridge.objective_planner = MggObjectivePlanning(bridge, {})
+
+    async def dispatch(objective):
+        await dispatch_command(
+            bridge,
+            {
+                "type": "plan_objective",
+                "objective": objective,
+                "goal": {"x": 9.0, "y": 2.0, "z": 1.3},
+                "mission_id": current["mission_id"],
+                "robot_map_epoch": 0,
+                "map_run_id": "run-1",
+            },
+            asyncio.get_running_loop(),
+        )
+
+    asyncio.run(dispatch("return_home"))
+    assert bridge.supervisor.state == RETURNING and bridge.nav_status == "active"
+    generation, route = bridge._goal_generation, bridge._goal_handle
+    assert isinstance(route, EgoRoute)
+    bridge._publish_ego_cancel.assert_not_called()
+
+    asyncio.run(dispatch("navigate"))
+    assert bridge._goal_generation == generation
+    assert bridge._goal_handle is route and bridge.nav_status == "active"
+    assert bridge._return_generation == generation
+    bridge._publish_ego_cancel.assert_not_called()
+    assert client.call_async.call_count == 1, "refused navigate must not reach MGG"
+    assert any(
+        "the drone is returning home" in call.args[0]
+        for call in bridge.node.get_logger().warning.call_args_list
+    )
+    bridge._flight_tick()
+    assert bridge.supervisor.state == RETURNING and bridge._goal_handle is route
+
+    bridge._ego_state = "EXEC_TRAJ"
+    pose_at(bridge, 0.1, 0.0, 1.325)
+    bridge._ego_tick()
+    assert bridge.supervisor.state == LANDING
+    pose_at(bridge, 0.1, 0.0, 0.125)
+    for _ in range(40):
+        clock[0] += 0.5
+        bridge._on_odom(odometry(0.1, 0.0, 0.125))
+        bridge._flight_tick()
+    assert bridge.supervisor.state == LANDED
+    bridge._publish_arm.assert_called_with(False)
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_return_refusal_without_an_objective_planner_reports_failure(
+    drone_module, sim_module, configured
+):
+    bridge = make_bridge(drone_module, sim_module, state=LANDED)
+    if configured:
+        bridge.objective_planner = None
+    bridge.objective_claimed("return_home", bridge._goal_generation)
+    assert bridge.nav_status == "failed"
+    assert bridge._nav_failure_reason == LANDED_REASON
+
+
 def test_state_carries_flight_telemetry_and_height(drone_module, sim_module):
     bridge = make_bridge(drone_module, sim_module)
     bridge.objective_planner = None

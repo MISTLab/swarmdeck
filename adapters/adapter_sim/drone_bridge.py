@@ -740,6 +740,11 @@ class DroneBridge(RobotBridge):
         while len(self._objectives) > OBJECTIVES_REMEMBERED:
             del self._objectives[next(iter(self._objectives))]
 
+    def objective_refusal(self, objective: str) -> str | None:
+        """Session pre-claim hook, under the goal lock: preserve a route
+        when the supervisor will not accept its replacement."""
+        return self.supervisor.route_refusal(objective)
+
     def objective_claimed(self, objective: str, generation: int) -> None:
         """Session hook: `generation` now belongs to an operator objective."""
         self._remember_objective(generation, objective)
@@ -751,7 +756,11 @@ class DroneBridge(RobotBridge):
         if reason is not None:
             # The session holds the goal lock, not the planner lock. Retire
             # the claim before its queued executor can start planning.
-            self.objective_planner._fail_if_current(reason, generation)
+            planner = getattr(self, "objective_planner", None)
+            if planner is not None:
+                planner._fail_if_current(reason, generation)
+            elif self.set_nav_status_if_current(generation, "failed"):
+                self._nav_failure_reason = reason
             return
         self._return_generation = generation
         self._apply(actions)
