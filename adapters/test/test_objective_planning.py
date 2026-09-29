@@ -513,6 +513,9 @@ def test_goal_without_a_known_route_is_explored_toward_when_asked(monkeypatch):
     assert claim.explore_if_unknown
     assert planner.execute_claimed(claim) is False
     requested, in_frame = bridge.goal_exploration.begin.call_args.args
+    assert bridge.goal_exploration.begin.call_args.kwargs == {
+        "expected_generation": claim.generation
+    }
     assert requested == {"x": 40.0, "y": 3.0}
     assert (in_frame["x"], in_frame["y"]) == (40.0, 3.0)
     assert bridge.nav_status != "failed"
@@ -1330,6 +1333,7 @@ def test_an_exploration_handoff_cannot_erase_a_replacement_claim(monkeypatch):
 
     assert planner._initial_claim_generation == claim_b.generation
     assert planner._planning_generation == claim_b.generation
+    bridge.goal_exploration.begin.assert_not_called()  # A was superseded
     assert planner.execute_claimed(claim_b), "B's claim survived A's handoff"
     assert bridge.follow_path.call_args.kwargs["expected_generation"] == (
         claim_b.generation

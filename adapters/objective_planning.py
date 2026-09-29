@@ -957,8 +957,13 @@ class MggObjectivePlanning:
         ):
             return False
         with self._lock:
+            # A claim made since the check above owns the planner's state.
+            if not self._owns(claim.generation):
+                return False
             self._clear_claim_if_current(claim.generation)
-        return explorer.begin(claim.goal, goal)
+        # Planner lock released: GoalExploration takes the goal lock and its
+        # own lock, which come before the planner lock.
+        return explorer.begin(claim.goal, goal, expected_generation=claim.generation)
 
     def _clear_claim_if_current(self, generation):
         """Clear `generation`'s claim, not a newer one made meanwhile; the

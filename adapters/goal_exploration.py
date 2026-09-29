@@ -125,29 +125,40 @@ class GoalExploration:
         with self._lock:
             return deepcopy(self.requested_goal) if self.active else None
 
-    def begin(self, requested_goal, goal) -> bool:
+    def begin(self, requested_goal, goal, *, expected_generation=None) -> bool:
         """Take over a navigate objective MGG refused for an explorable reason.
 
         `goal` is in the planning frame. Returns False, leaving the objective
-        to fail as usual, when exploration cannot start.
+        to fail as usual, when exploration cannot start, or when the goal
+        generation is no longer `expected_generation` (a newer command
+        superseded the objective).
         """
-        if self.exploration is None or not self.client.service_is_ready():
-            return False
-        with self._lock:
-            self._run += 1
-            run = self._run
-            self.active = True
-            self.requested_goal = deepcopy(requested_goal)
-            self.goal = deepcopy(goal)
-            self._next_probe = time.monotonic() + self.probe_period_s
-            self.last_probe_reason = None
-            self._stuck = None
-            self._service_ready = True
-        self._send_target(goal)
-        self.exploration.start()
-        if not self.exploration.active:
-            self._end(run)
-            return False
+        # The goal lock spans the generation check and the start: no claim
+        # (which advances the generation under it) lands between them. Goal
+        # lock, then this lock; the caller holds no planner lock.
+        with getattr(self.bridge, "_goal_lock", nullcontext()):
+            if (
+                expected_generation is not None
+                and expected_generation != self.bridge._goal_generation
+            ):
+                return False
+            if self.exploration is None or not self.client.service_is_ready():
+                return False
+            with self._lock:
+                self._run += 1
+                run = self._run
+                self.active = True
+                self.requested_goal = deepcopy(requested_goal)
+                self.goal = deepcopy(goal)
+                self._next_probe = time.monotonic() + self.probe_period_s
+                self.last_probe_reason = None
+                self._stuck = None
+                self._service_ready = True
+            self._send_target(goal)
+            self.exploration.start()
+            if not self.exploration.active:
+                self._end(run)
+                return False
         self._log("the planner cannot route to the goal yet; exploring toward it")
         return True
 

@@ -304,6 +304,67 @@ def test_no_handoff_when_exploration_cannot_start(monkeypatch):
     assert not explorer.active and targets[-1][0] is False
 
 
+def test_a_superseded_goal_generation_starts_no_exploration(monkeypatch):
+    explorer, _planner, exploration, targets = rig(monkeypatch)
+    stale = explorer.bridge._goal_generation - 1
+    assert not explorer.begin(
+        {"x": 40.0, "y": 3.0}, {"x": 38.0, "y": 2.0}, expected_generation=stale
+    )
+    assert not explorer.active and not exploration.active
+    assert targets == [] and explorer.display_goal is None
+    assert explorer.begin(
+        {"x": 40.0, "y": 3.0},
+        {"x": 38.0, "y": 2.0},
+        expected_generation=explorer.bridge._goal_generation,
+    )
+    assert exploration.active and targets == [(True, 38.0, 2.0)]
+
+
+def test_a_claim_superseded_before_its_exploration_begins_explores_nothing(
+    monkeypatch,
+):
+    """Review r0 M1 follow-up: claim A's handoff passed the planner's
+    ownership check; claim B is made before exploration begins. A must not
+    start exploring, and B then executes."""
+    from adapters.test.test_objective_planning import NO_ROUTE, Response
+
+    bridge, planner, client = planning_rig(
+        monkeypatch,
+        lambda request: (
+            response_for(request, status=Response.UNREACHABLE, reason=NO_ROUTE)
+            if client.call_async.call_count == 1
+            else response_for(request)
+        ),
+    )
+    services = sys.modules["mgg_msgs.srv"]
+    services.PlannerSetExplorationTarget = NS(Request=TargetRequest)
+    target_client = Mock()
+    target_client.service_is_ready.return_value = True
+    bridge.node.create_client.return_value = target_client
+    exploration = Exploration()
+    explorer = GoalExploration(bridge, planner, exploration, {})
+    bridge.goal_exploration = explorer
+    begin, claims = explorer.begin, []
+
+    def superseded_then_begin(*args, **kwargs):
+        claims.append(planner.claim_objective("navigate", {"x": 2.0, "y": 1.0}))
+        return begin(*args, **kwargs)
+
+    monkeypatch.setattr(explorer, "begin", superseded_then_begin)
+    claim_a = planner.claim_objective(
+        "navigate", {"x": 40.0, "y": 3.0}, explore_if_unknown=True
+    )
+    assert planner.execute_claimed(claim_a) is False
+
+    assert not explorer.active and not exploration.active
+    target_client.call_async.assert_not_called()
+    assert planner._nav_failure_reason is None
+    assert planner.execute_claimed(claims[0]), "B executes"
+    assert bridge.follow_path.call_args.kwargs["expected_generation"] == (
+        claims[0].generation
+    )
+
+
 def real_planner_rig(monkeypatch, requested=None):
     bridge, planner, client = planning_rig(monkeypatch, response_for)
     services = sys.modules["mgg_msgs.srv"]
