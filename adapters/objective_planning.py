@@ -675,8 +675,8 @@ class MggObjectivePlanning:
         self, generation, hold_s=0.0, uncounted=False, charge_s=0.0, departed=False
     ):
         """Replan ``generation``'s route after ``hold_s``; an ``uncounted``
-        recovery (waiting a peer's turn) spends ``charge_s`` of waiting time,
-        not a movement attempt. A ``departed`` one, after a departure leg
+        peer recovery spends ``charge_s`` of priority waiting time,
+        not a movement attempt, including across stale-plan retries. A ``departed`` one, after a departure leg
         reached its refuge, requests the objective at once, uncounted.
         True when this call started the recovery."""
         with self._lock:
@@ -778,9 +778,7 @@ class MggObjectivePlanning:
                 with self._lock:
                     if self._controller_departed:
                         self._controller_departed = False
-                    elif self._controller_uncounted:
-                        self._controller_uncounted = False
-                    else:
+                    elif not self._controller_uncounted:
                         self._controller_attempts += 1
                 authority = self._authority() or {}
                 if objective == "return_home":
@@ -877,7 +875,7 @@ class MggObjectivePlanning:
             )
             # The cap is charged the wait actually slept (the recovery's
             # first sleep: hold or backoff, within a fresh deadline); a wait
-            # of nothing is an ordinary counted attempt.
+            # of nothing is an ordinary peer stop, never a physical attempt.
             effective = min(
                 max(self.controller_replan_backoff_s, hold),
                 self.controller_replan_deadline_s,
@@ -888,7 +886,7 @@ class MggObjectivePlanning:
                 and self._priority_waited_s < self.peer_priority_wait_max_s
             )
             exhausted = (
-                not waiting_turn
+                not yielding
                 and self._controller_attempts >= self.controller_replan_max_attempts
             )
         if exhausted:
@@ -897,7 +895,10 @@ class MggObjectivePlanning:
             )
         else:
             self._start_controller_recovery(
-                active[0], hold, uncounted=waiting_turn, charge_s=effective
+                active[0],
+                hold,
+                uncounted=yielding,
+                charge_s=effective if waiting_turn else 0.0,
             )
 
     def tick(self):

@@ -300,7 +300,7 @@ def test_peer_yield_holds_then_replans_whole_path(monkeypatch):
     assert slept and slept[0] == pytest.approx(4.0, abs=0.05)
     assert len(calls) == 2
     assert bridge.follow_path.call_count == 2
-    assert planner._controller_attempts == 1
+    assert planner._controller_attempts == 0
 
 
 def test_priority_wait_replans_without_spending_the_budget(monkeypatch):
@@ -343,10 +343,8 @@ PRIORITY_WAIT = (
 def test_terminal_failure_during_a_recovery_hold_forbids_its_submission(
     monkeypatch,
 ):
-    """Review r3 P1: the budget is spent and 28 of the 30 s of waiting are
-    used. A priority wait is still allowed and its 4 s hold is charged
-    (32 s). A planner tick during the hold then finds the cap reached and
-    fails the objective. The sleeping recovery must not drive afterwards."""
+    """A priority wait holds even with no physical budget. A terminal
+    physical failure during that hold must forbid the pending submission."""
     import adapters.objective_planning as objective_planning
 
     sleeping, release = threading.Event(), threading.Event()
@@ -368,10 +366,11 @@ def test_terminal_failure_during_a_recovery_hold_forbids_its_submission(
     assert sleeping.wait(timeout=5.0), "the recovery holds"
     assert planner._priority_waited_s == pytest.approx(32.0)
 
-    planner.tick()  # the cap is reached and the budget is spent
+    bridge._nav_failure_reason = "failed to make progress along the route"
+    planner.tick()  # a physical failure with no movement budget left
     assert bridge.nav_status == "failed"
     state = planner.decorate_state({"nav_status": "failed"})
-    assert "waiting for peer robot_3 to depart" in state["nav_failure_reason"]
+    assert "failed to make progress" in state["nav_failure_reason"]
 
     release.set()
     planner._recovery_thread.join(timeout=5.0)
@@ -435,13 +434,13 @@ def _priority_waits_until_failure(monkeypatch, *, hold_s, backoff_s, cap_s, atte
     return None, planner
 
 
-def test_zero_hold_priority_waits_count_against_the_budget(monkeypatch):
-    """Review r3 P1: with no hold and no backoff a wait waits for nothing;
-    it counts as a movement attempt, so the budget still ends it."""
+def test_zero_hold_priority_waits_do_not_spend_physical_attempts(monkeypatch):
+    """A wait of nothing remains a peer stop, not a physical failure."""
     waits, planner = _priority_waits_until_failure(
         monkeypatch, hold_s=0.0, backoff_s=0.0, cap_s=30.0, attempts=2
     )
-    assert waits == 3, "two counted replacements, then the goal fails"
+    assert waits is None
+    assert planner._controller_attempts == 0
     assert planner._priority_waited_s == 0.0
 
 
@@ -451,7 +450,8 @@ def test_zero_hold_priority_waits_charge_their_backoff_to_the_cap(monkeypatch):
     waits, planner = _priority_waits_until_failure(
         monkeypatch, hold_s=0.0, backoff_s=0.25, cap_s=0.5, attempts=0
     )
-    assert waits == 3, "two 0.25 s waits reach the 0.5 s cap; the third fails"
+    assert waits is None
+    assert planner._controller_attempts == 0
     assert planner._priority_waited_s == pytest.approx(0.5)
 
 
@@ -1339,3 +1339,94 @@ def test_an_exploration_handoff_cannot_erase_a_replacement_claim(monkeypatch):
         claim_b.generation
     )
     assert planner._active_route[0] == claim_b.generation
+
+
+PEER_YIELD = "yielding to peer robot_3 (1.30 m ahead; stop distance 1.36 m)"
+PHYSICAL_105 = "controller failed (105): failed to make progress along the route"
+
+
+def fail_route(bridge, planner, reason):
+    bridge._nav_failure_reason = reason
+    bridge.nav_status = "failed"
+    planner.tick()
+    join_recovery(planner)
+
+
+def test_return_home_three_peer_yields_reach_home_without_physical_attempts(
+    monkeypatch,
+):
+    import adapters.objective_planning as objective_planning
+
+    bridge, planner, client = rig(monkeypatch, response_for)
+    planner.authority_reader = NS(current=authority_with_home)
+    monkeypatch.setattr(objective_planning.time, "sleep", lambda _s: None)
+    assert planner.return_home()
+    for stop in range(1, 4):
+        fail_route(bridge, planner, PEER_YIELD)
+        assert bridge.nav_status == "active"
+        assert planner._controller_attempts == 0
+        assert planner.recovery_remaining(bridge._goal_generation) is True
+        assert client.call_async.call_count == stop + 1
+        route = planner.global_display_plan()
+        assert (route.poses[-1].x, route.poses[-1].y) == (-3.0, 2.0)
+    bridge.nav_status = "succeeded"
+    planner.tick()
+    assert (
+        planner.decorate_state({"nav_status": "succeeded"})["nav_status"] == "succeeded"
+    )
+
+
+def test_objective_105_then_two_yields_spends_only_one_physical_attempt(monkeypatch):
+    import adapters.objective_planning as objective_planning
+
+    bridge, planner, _ = rig(monkeypatch, response_for)
+    monkeypatch.setattr(objective_planning.time, "sleep", lambda _s: None)
+    assert planner.navigate({"x": 1, "y": 1})
+    for reason in [PHYSICAL_105, PEER_YIELD, PEER_YIELD]:
+        fail_route(bridge, planner, reason)
+        assert bridge.nav_status == "active"
+        assert planner._controller_attempts == 1
+    assert planner.recovery_remaining(bridge._goal_generation) is True
+
+
+def test_peer_stale_retries_stay_uncounted_then_physical_recovery_counts(monkeypatch):
+    import adapters.objective_planning as objective_planning
+
+    def respond(request):
+        return response_for(
+            request,
+            status=(
+                Response.STALE_REVISION
+                if client.call_async.call_count in (2, 3, 4)
+                else Response.SUCCEEDED
+            ),
+        )
+
+    bridge, planner, client = rig(monkeypatch, respond)
+    monkeypatch.setattr(objective_planning.time, "sleep", lambda _s: None)
+    assert planner.navigate({"x": 1, "y": 1})
+    fail_route(bridge, planner, PEER_YIELD)
+    assert bridge.nav_status == "active"
+    assert client.call_async.call_count == 5
+    assert planner._controller_attempts == 0
+    fail_route(bridge, planner, PHYSICAL_105)
+    assert bridge.nav_status == "active"
+    assert planner._controller_attempts == 1
+    assert planner._controller_uncounted is False
+
+
+def test_physical_only_objective_still_exhausts_at_configured_attempts(monkeypatch):
+    bridge, planner, client = rig(monkeypatch, response_for)
+    assert planner.navigate({"x": 1, "y": 1})
+    for attempt in (1, 2):
+        fail_route(bridge, planner, PHYSICAL_105)
+        assert bridge.nav_status == "active"
+        assert planner._controller_attempts == attempt
+    assert planner.recovery_remaining(bridge._goal_generation) is False
+    fail_route(bridge, planner, PHYSICAL_105)
+    assert bridge.nav_status == "failed"
+    assert (
+        planner.decorate_state({"nav_status": "failed"})["nav_failure_reason"]
+        == PHYSICAL_105
+    )
+    assert client.call_async.call_count == 3
