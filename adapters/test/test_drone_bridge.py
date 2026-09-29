@@ -3741,3 +3741,22 @@ def test_a_start_that_mgg_ends_before_the_pump_looks_is_not_retried(
         clock[0] += 0.2
         bridge._flight_tick()
     assert exploration.starts == 1 and bridge._start_retry is None
+
+
+def test_a_camera_hit_reports_its_navigation_frame_height(
+    drone_module, sim_module, monkeypatch
+):
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.base_height = 0.125
+    monkeypatch.setattr(
+        sim_module.RobotBridge,
+        "_depth_hit",
+        lambda self, bbox, image_header=None, polygon=None, *, with_height=False: (
+            {"x": 5.0, "y": 0.0, "height": -3.0},
+            None,
+        ),
+    )
+    position, reason = bridge._depth_hit((0, 0, 1, 1), None, with_height=True)
+    assert reason is None
+    # base_link at 1.3, floor reference at 1.175, hit 3 m below that.
+    assert position["z"] == pytest.approx(1.3 - 0.125 - 3.0)

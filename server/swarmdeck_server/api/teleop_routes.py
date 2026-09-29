@@ -170,13 +170,12 @@ WALL_GOAL_MIN_DISTANCE_M = 0.5
 
 
 async def post_robot_camera_goal(robot_id: str, request: Request) -> Any:
-    """Send the robot to the ground point under a click on its camera view.
+    """Send the robot to a goal under a click on its camera view.
 
     `u` and `v` are the click as fractions of the video frame (letterbox
-    removed). The robot projects the click through its depth camera; the goal
-    is that point on the navigation ground (no `z`, so the planner uses the
-    robot's own altitude), heading from the robot toward it, and then follows
-    the same rules as /api/robot/{id}/goal.
+    removed). The robot projects the click through its depth camera. Ground
+    robots use the navigation ground (no `z`); drones use a 3D goal above a
+    surface or backed off from a wall. Both follow /api/robot/{id}/goal rules.
     """
     try:
         body = await request.json()
@@ -228,7 +227,10 @@ async def post_robot_camera_goal(robot_id: str, request: Request) -> Any:
     if robot is None:
         # Discarded while its answer was awaited.
         return JSONResponse({"error": f"Robot '{robot_id}' not found"}, status_code=404)
-    goal = camera_goal(point, robot.pose, footprint_half_diagonal(robot))
+    if state.registry.can(robot_id, "flight"):
+        goal = drone_camera_goal(point, robot.pose, footprint_half_diagonal(robot))
+    else:
+        goal = camera_goal(point, robot.pose, footprint_half_diagonal(robot))
     if goal is None:
         return JSONResponse({"error": WALL_AT_CLICK, "reason": "wall"}, status_code=422)
     return await send_navigation_goal(
@@ -279,6 +281,48 @@ def camera_goal(
             return None
         x, y = here_x + dx * kept / distance, here_y + dy * kept / distance
     return {"x": x, "y": y, "yaw": yaw}
+
+
+# A drone flies to a surface it clicked below it, this far above it.
+DRONE_GOAL_ABOVE_SURFACE_M = 1.0
+
+
+def drone_camera_goal(
+    point: dict[str, float], pose: dict[str, Any], half_diagonal: float
+) -> dict[str, float] | None:
+    """A drone's camera click as a 3D goal (drone scout §3.5).
+
+    A hit more than WALL_HIT_HEIGHT_M below the drone is a surface to fly
+    over (a floor, the bottom of a pit). Anything else is a wall or a ledge
+    face: keep the hit's height, backed off toward the drone like a ground
+    robot's wall goal. None without `z`, or when too little room remains.
+    """
+    if "z" not in point:
+        return None
+    try:
+        here_x, here_y = float(pose["x"]), float(pose["y"])
+        here_z = float(pose.get("z", 0.0))
+    except (KeyError, TypeError, ValueError):
+        return None
+    dx, dy = point["x"] - here_x, point["y"] - here_y
+    yaw = math.atan2(dy, dx)
+    if point["z"] < here_z - WALL_HIT_HEIGHT_M:
+        return {
+            "x": point["x"],
+            "y": point["y"],
+            "z": point["z"] + DRONE_GOAL_ABOVE_SURFACE_M,
+            "yaw": yaw,
+        }
+    distance = math.hypot(dx, dy)
+    kept = distance - (half_diagonal + WALL_CLEARANCE_M)
+    if not math.isfinite(kept) or kept < WALL_GOAL_MIN_DISTANCE_M:
+        return None
+    return {
+        "x": here_x + dx * kept / distance,
+        "y": here_y + dy * kept / distance,
+        "z": point["z"],
+        "yaw": yaw,
+    }
 
 
 async def post_robot_cancel(robot_id: str) -> Any:

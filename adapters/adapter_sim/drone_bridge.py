@@ -1867,6 +1867,16 @@ class DroneBridge(RobotBridge):
 
     # ------------------------------------------------------------ status
 
+    def _depth_hit(self, bbox, image_header=None, polygon=None, *, with_height=False):
+        """RobotBridge's hit, plus navigation-frame `z` for a 3D camera goal."""
+        position, reason = super()._depth_hit(
+            bbox, image_header, polygon, with_height=with_height
+        )
+        if position is not None and with_height and "height" in position:
+            ground = self.map_pose().get("z", 0.0) - self.base_height
+            position["z"] = round(ground + position["height"], 3)
+        return position, reason
+
     def navigation_ready(self) -> bool:
         planner = getattr(self, "objective_planner", None)
         client = getattr(planner, "client", None)

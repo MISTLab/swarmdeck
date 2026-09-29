@@ -17,6 +17,7 @@ from autonomy.live_mapping import (
     point,
     solution_order,
 )
+from ..bus import stamps
 from ..fleet.registry import registry
 from .objective_commands import send_objective
 
@@ -38,6 +39,8 @@ class LiveGoal(BaseModel):
     goal: ComponentGoal
     # Explore toward the goal while it cannot be routed to, instead of failing.
     explore_if_unknown: bool = False
+    # Explore the drone's default region around the goal, then scout again.
+    explore_here: bool = False
 
     @field_validator("solution_order", mode="before")
     @classmethod
@@ -407,6 +410,8 @@ async def set_live_goal(session_id: str, command: LiveGoal):
     robot = registry.robots.get(command.robot_id)
     if robot is None:
         raise HTTPException(404, "Unknown robot")
+    if command.explore_here and not registry.can(robot.robot_id, "flight"):
+        raise HTTPException(409, "Only a drone can explore here")
     error = registry.command_guard(robot.robot_id) if registry.command_guard else None
     if error:
         raise HTTPException(409, error)
@@ -467,12 +472,24 @@ async def set_live_goal(session_id: str, command: LiveGoal):
             component_goal=original,
         )
     registry.attend(robot.robot_id)
-    if not await send_objective(
-        registry,
-        robot.robot_id,
-        "navigate",
-        goal,
-        explore_if_unknown=command.explore_if_unknown,
-    ):
+    if command.explore_here:
+        sent = await registry.send(
+            robot.robot_id,
+            {
+                "type": "flight_command",
+                "action": "explore_region",
+                "goal": goal,
+                **stamps(),
+            },
+        )
+    else:
+        sent = await send_objective(
+            registry,
+            robot.robot_id,
+            "navigate",
+            goal,
+            explore_if_unknown=command.explore_if_unknown,
+        )
+    if not sent:
         raise HTTPException(409, "Robot command connection is unavailable")
     return {"ok": True}

@@ -619,3 +619,68 @@ def test_a_verification_resolving_after_a_reset_does_not_answer(setup, verified_
     # The request started before the reset; it answers with a registration
     # verified after it (a new frame revision the robot does not hold).
     assert [answer.status_code for answer in answers] == [404]
+
+
+def test_explore_here_goes_to_a_drone_as_a_flight_command(setup):
+    client, registry, sink, _ = setup
+    body = dict(
+        robot_id="r0",
+        component_id="component",
+        solution_order=[0, -1],
+        goal=dict(x=7, y=24, z=-5, yaw=0),
+        explore_here=True,
+    )
+    assert client.post(BASE + "/goal", json=body).status_code == 409
+    sink.send_json.assert_not_called()
+    registry.robots["r0"].capabilities.append("flight")
+    registry.robots["r0"].live_mapping["T_component_navigation"] = (
+        (0, -1, 0, 10),
+        (1, 0, 0, 20),
+        (0, 0, 1, 2),
+        (0, 0, 0, 1),
+    )
+    response = client.post(BASE + "/goal", json=body)
+    assert response.status_code == 200
+    sent = sink.send_json.call_args.args[0]
+    assert sent["type"] == "flight_command" and sent["action"] == "explore_region"
+    assert sent["goal"]["component_goal"] == body["goal"]
+    assert sent["goal"]["x"] == 4
+    assert sent["goal"]["y"] == 3
+    assert sent["goal"]["z"] == -7
+    assert sent["goal"]["yaw"] == pytest.approx(-1.5707963267948966)
+    assert sent["goal"]["frame_id"] == "r0/map"
+    assert sent["goal"]["mission_id"] == MISSION
+    assert sent["goal"]["solution_order"] == [0, -1]
+    assert sent["mission_id"] == MISSION
+    assert sent["map_run_id"] == RUN
+    assert "region" not in sent
+
+
+@pytest.mark.parametrize("refusal", ["guard", "stale", "frame", "send"])
+def test_explore_here_keeps_live_goal_fences(setup, refusal):
+    client, registry, sink, catalogue = setup
+    robot = registry.robots["r0"]
+    robot.capabilities.append("flight")
+    if refusal == "guard":
+        registry.command_guard = lambda robot_id: "map reset in progress"
+    elif refusal == "stale":
+        robot.live_mapping_received_at -= 4
+    elif refusal == "frame":
+        catalogue.solution_order = [2, 3]
+    else:
+        sink.send_json.side_effect = RuntimeError("connection lost")
+    response = client.post(
+        BASE + "/goal",
+        json=dict(
+            robot_id="r0",
+            component_id="component",
+            solution_order=[0, -1],
+            goal=dict(x=7, y=24, z=-5, yaw=0),
+            explore_here=True,
+        ),
+    )
+    assert response.status_code == 409
+    if refusal == "send":
+        assert response.json()["detail"] == "Robot command connection is unavailable"
+    else:
+        sink.send_json.assert_not_called()

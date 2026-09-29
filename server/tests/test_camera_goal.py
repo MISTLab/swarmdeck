@@ -426,3 +426,58 @@ def test_a_late_answer_after_the_timeout_is_ignored(fleet, monkeypatch):
     assert socket.types() == ["project_pixel"]
     assert registry.robots["r0"].goal is None
     assert pixel_projection._pending == {}
+
+
+@pytest.mark.parametrize("flight", [True, False])
+@pytest.mark.parametrize(
+    "point,drone_goal,ground_goal",
+    [
+        (
+            {"x": 5.0, "y": 1.0, "z": -4.0, "height": -5.175},
+            {"x": 5.0, "y": 1.0, "z": -3.0, "yaw": 0.0},
+            {"x": 5.0, "y": 1.0, "yaw": 0.0},
+        ),
+        (
+            {"x": 5.0, "y": 1.0, "z": 1.5, "height": 0.325},
+            {"x": 4.5, "y": 1.0, "z": 1.5, "yaw": 0.0},
+            {"x": 4.5, "y": 1.0, "yaw": 0.0},
+        ),
+        # z is independent of the optional floor-relative height.
+        (
+            {"x": 5.0, "y": 1.0, "z": -4.0},
+            {"x": 5.0, "y": 1.0, "z": -3.0, "yaw": 0.0},
+            {"x": 5.0, "y": 1.0, "yaw": 0.0},
+        ),
+    ],
+)
+def test_camera_projection_height_is_used_only_for_flight(
+    fleet, flight, point, drone_goal, ground_goal
+):
+    registry, connect = fleet
+    socket = connect(
+        "r0",
+        AdapterSocket("r0", point=point),
+        capabilities=[*CAMERA_GOAL_CAPS, *(["flight"] if flight else [])],
+    )
+    registry.robots["r0"].pose["z"] = 1.3
+    response = camera_goal(explore_if_unknown=True)
+    assert response.status_code == 200
+    command = socket.messages[-1]
+    assert command["type"] == "plan_objective"
+    assert command["objective"] == "navigate"
+    assert command["explore_if_unknown"] is True
+    assert command["goal"] == (drone_goal if flight else ground_goal)
+    assert registry.robots["r0"].goal == command["goal"]
+
+
+@pytest.mark.parametrize("z", [None, "bad", float("nan"), float("inf"), -float("inf")])
+def test_a_drone_camera_goal_without_finite_height_is_refused(fleet, z):
+    registry, connect = fleet
+    socket = connect(
+        "r0",
+        AdapterSocket("r0", point={"x": 5.0, "y": 1.0, "z": z}),
+        capabilities=[*CAMERA_GOAL_CAPS, "flight"],
+    )
+    registry.robots["r0"].pose["z"] = 1.3
+    assert camera_goal().status_code == 422
+    assert socket.types() == ["project_pixel"]
