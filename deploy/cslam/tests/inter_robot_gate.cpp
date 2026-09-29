@@ -38,8 +38,21 @@ void run13_residuals() {
     assert((result.decisions.find("\"decision\":\"admitted\"")!=std::string::npos)==bool(row[3]));
   }
 }
+void run14_on3_rotation_alias() {
+  // on-3 (1,174)->(2,136): 1.11 m / 7.39 degrees at 126 m of path.
+  // The old 0.02 degrees/m slope admitted it at a 7.56-degree bound.
+  auto params = GateParameters::simulation();
+  auto old = params;
+  old.rotation_per_m = .02*M_PI/180;
+  assert(gate_residual_consistent(1.11,7.39*M_PI/180,126.,old));
+  assert(!gate_residual_consistent(1.11,7.39*M_PI/180,126.,params));
+  near(gate_bounds(126.,params).second*180/M_PI,6.0);
+  // Largest good run-14 rotation residual remains admitted.
+  assert(gate_residual_consistent(.13,.6*M_PI/180,126.,params));
+}
 int main() {
   run13_residuals();
+  run14_on3_rotation_alias();
   gtsam::NonlinearFactorGraph graph;
   auto noise = gtsam::noiseModel::Isotropic::Sigma(6, 0.01);
   auto pose = [](double x, double yaw=0.0) { return gtsam::Pose3(gtsam::Rot3::Rz(yaw), gtsam::Point3(x,0,0)); };
