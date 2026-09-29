@@ -49,9 +49,14 @@ MAX_FOOTPRINT_CELL_RISE_M = {"scout_mini": 0.0, "bunker": 0.0, "spot": 0.25}
 # robot's path end its turning radius 0.5*hypot(L, W) plus 0.05 m from walls,
 # and adds this margin on top. Every platform takes MGG's default.
 VIEWPOINT_CLEARANCE_MARGIN_M = {"scout_mini": 0.1, "bunker": 0.1, "spot": 0.1}
-# A boxed-in robot may back straight out: every simulated platform reverses
-# through the sim Nav2 DWB (min_vel_x -0.15 in swarmdeck_nav nav2_params.yaml).
+# A boxed-in robot may back straight out, and back out of a narrow endpoint
+# to a refuge (MGG's reverse exit, and objective DEPARTURE_FIRST legs). The
+# operator approved Spot, Bunker and Scout; each reverses through the sim
+# Nav2 DWB (min_vel_x -0.15 in swarmdeck_nav nav2_params.yaml). A leg ends
+# within its xy_goal_tolerance (0.25 m), inside MGG's reach_distance (0.3 m).
 DEPARTURE_REVERSE_ALLOWED = {"scout_mini": True, "bunker": True, "spot": True}
+# Longest validated reverse exit to turning room, m: MGG's default.
+REVERSE_EXIT_MAX_LENGTH_M = 6.0
 
 
 def simulation_sensor_overrides(lidar):
@@ -211,6 +216,7 @@ def generate_launch_description():
                 "PlanningParams.departure_reverse_allowed": DEPARTURE_REVERSE_ALLOWED[
                     platform
                 ],
+                "PlanningParams.reverse_exit_max_length": REVERSE_EXIT_MAX_LENGTH_M,
                 # The peer clearance the adapter's peer separation monitor
                 # derives its stopping gap from (spawn_fleet.MGG_PEER_*).
                 "peer_body_radius_m": MGG_PEER_BODY_RADIUS_M,
