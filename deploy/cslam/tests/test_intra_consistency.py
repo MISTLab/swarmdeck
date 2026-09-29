@@ -5,9 +5,10 @@ from nav_msgs.msg import Odometry
 from cslam.lidar_handler_node import registration_odom_consistent
 
 
-def consistent(error, path, **kwargs):
+def consistent(error, path, covariance=0.0, **kwargs):
     odom = Odometry()
     odom.pose.pose.orientation.w = 1.0
+    odom.pose.covariance[0] = covariance
     transform = Transform()
     transform.rotation.w = 1.0
     transform.translation.x = error
@@ -25,8 +26,9 @@ def test_run13_simulation_floor_slope_and_cap_refuse_slides_keep_good():
     assert not consistent(1.108824, 57.1741, **params)
     assert not consistent(3.699914, 40.5399, **params)
     assert not consistent(1.169172, 141.8479, **params)
-    # Covariance must not defeat the finite simulation cap.
     assert not consistent(1.1, 1000.0, **params)
+    # Covariance must not defeat the finite simulation cap either.
+    assert not consistent(1.1, 1.0, covariance=100.0, **params)
 
 
 def test_hardware_has_no_new_translation_cap():
