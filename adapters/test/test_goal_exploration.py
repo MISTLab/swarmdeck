@@ -351,6 +351,231 @@ def test_no_handoff_when_exploration_cannot_start(monkeypatch):
     assert not explorer.active and target_cleared(explorer)
 
 
+def test_a_superseded_goal_generation_starts_no_exploration(monkeypatch):
+    explorer, _planner, exploration, targets = rig(monkeypatch)
+    stale = explorer.bridge._goal_generation - 1
+    assert not explorer.begin(
+        {"x": 40.0, "y": 3.0}, {"x": 38.0, "y": 2.0}, expected_generation=stale
+    )
+    assert not explorer.active and not exploration.active
+    assert targets == [] and explorer.display_goal is None
+    assert explorer.begin(
+        {"x": 40.0, "y": 3.0},
+        {"x": 38.0, "y": 2.0},
+        expected_generation=explorer.bridge._goal_generation,
+    )
+    assert exploration.active and targets == [(True, 38.0, 2.0)]
+
+
+def refused_then_routed_rig(monkeypatch):
+    """A real planner whose first objective is refused for an explorable
+    reason (later ones are routed), with a real GoalExploration installed."""
+    from adapters.test.test_objective_planning import NO_ROUTE, Response
+    from adapters.test.test_planner_config import SimulatedMgg
+
+    bridge, planner, client = planning_rig(
+        monkeypatch,
+        lambda request: (
+            response_for(request, status=Response.UNREACHABLE, reason=NO_ROUTE)
+            if client.call_async.call_count == 1
+            else response_for(request)
+        ),
+    )
+    services = sys.modules["mgg_msgs.srv"]
+    services.PlannerSetExplorationTarget = NS(Request=TargetRequest)
+    stub_planner_config(monkeypatch)
+    mgg = SimulatedMgg()
+    target_client = Mock()
+    target_client.service_is_ready.return_value = True
+    target_client.call_async.side_effect = lambda request: mgg.request(
+        "target",
+        (
+            (request.target.x, request.target.y, request.target.z)
+            if request.active
+            else None
+        ),
+    )
+    bridge.node.create_client.return_value = target_client
+    exploration = Exploration()
+    explorer = GoalExploration(bridge, planner, exploration, {})
+    explorer.mgg = mgg
+    mgg.subscribe(bridge.planner_config.on_state)
+    bridge.goal_exploration = explorer
+    return bridge, planner, explorer, exploration, target_client
+
+
+def explore_toward_unrouted_goal(planner):
+    claim = planner.claim_objective(
+        "navigate", {"x": 40.0, "y": 3.0}, explore_if_unknown=True
+    )
+    assert planner.execute_claimed(claim) is False
+    return claim
+
+
+def test_a_claim_superseded_before_its_exploration_begins_explores_nothing(
+    monkeypatch,
+):
+    """Review r0 M1 follow-up: claim A's handoff passed the planner's
+    ownership check; claim B is made before exploration begins. A must not
+    start exploring, and B then executes."""
+    bridge, planner, explorer, exploration, target_client = refused_then_routed_rig(
+        monkeypatch
+    )
+    begin, claims = explorer.begin, []
+
+    def superseded_then_begin(*args, **kwargs):
+        claims.append(planner.claim_objective("navigate", {"x": 2.0, "y": 1.0}))
+        return begin(*args, **kwargs)
+
+    monkeypatch.setattr(explorer, "begin", superseded_then_begin)
+    explore_toward_unrouted_goal(planner)
+
+    assert not explorer.active and not exploration.active
+    target_client.call_async.assert_not_called()
+    assert planner._nav_failure_reason is None
+    assert planner.execute_claimed(claims[0]), "B executes"
+    assert bridge.follow_path.call_args.kwargs["expected_generation"] == (
+        claims[0].generation
+    )
+
+
+def test_an_operator_claim_after_its_early_cancel_stops_goal_exploration(
+    monkeypatch,
+):
+    """sd-claims item 4: operator objective B's dispatch cancels goal
+    exploration outside the goal lock (adapters/session.py), then A's handoff
+    begins exploring, then B claims. B's claim stops that exploration."""
+    bridge, planner, explorer, exploration, target_client = refused_then_routed_rig(
+        monkeypatch
+    )
+    claim_a = planner.claim_objective(
+        "navigate", {"x": 40.0, "y": 3.0}, explore_if_unknown=True
+    )
+    explorer.cancel()  # B's dispatch: nothing to cancel yet
+    exploration.stop()
+    assert planner.execute_claimed(claim_a) is False  # A begins exploring
+    assert explorer.active and exploration.active
+
+    with bridge._goal_lock:  # B's dispatch claims under the goal lock
+        claim_b = planner.claim_objective("navigate", {"x": 2.0, "y": 1.0})
+
+    assert not explorer.active and not exploration.active
+    assert explorer.display_goal is None
+    assert target_cleared(explorer)
+    assert planner.execute_claimed(claim_b), "B executes"
+    assert bridge.follow_path.call_args.kwargs["expected_generation"] == (
+        claim_b.generation
+    )
+    assert bridge.nav_status == "active"
+
+
+class WatchedLock:
+    """The bridge goal lock, reporting when the watched thread first tries
+    to take it."""
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.watched = None
+        self.attempted = threading.Event()
+
+    def __enter__(self):
+        if threading.current_thread() is self.watched:
+            self.attempted.set()
+        self.lock.acquire()
+        return self
+
+    def __exit__(self, *_exc):
+        self.lock.release()
+
+
+def test_an_operator_cancel_during_begin_waits_for_the_started_exploration(
+    monkeypatch,
+):
+    """Review sd-claims r0 P1: A's begin has published its run (active) and
+    not yet started exploring when B's dispatch cancels goal exploration,
+    stops exploration and claims. The cancel must not clear A's run before
+    A starts exploring, or B's claim finds nothing to stop."""
+    bridge, planner, explorer, exploration, target_client = refused_then_routed_rig(
+        monkeypatch
+    )
+    goal_lock = WatchedLock()
+    bridge._goal_lock = goal_lock
+    published, release = threading.Event(), threading.Event()
+    publish = target_client.call_async.side_effect
+
+    def publish_then_pause(request):
+        if request.active and not published.is_set():
+            published.set()  # A: active, exploration not started yet
+            assert release.wait(timeout=5.0)
+        return publish(request)
+
+    target_client.call_async.side_effect = publish_then_pause
+    claim_a = planner.claim_objective(
+        "navigate", {"x": 40.0, "y": 3.0}, explore_if_unknown=True
+    )
+    first = threading.Thread(
+        target=planner.execute_claimed, args=(claim_a,), daemon=True
+    )
+    first.start()
+    assert published.wait(timeout=5.0), "A is inside begin"
+    assert explorer.active and not exploration.active
+    claims = []
+
+    def dispatch():  # adapters/session.py dispatch_command, plan_objective
+        explorer.cancel()
+        exploration.stop()
+        with bridge._goal_lock:
+            claims.append(planner.claim_objective("navigate", {"x": 2.0, "y": 1.0}))
+
+    operator = threading.Thread(target=dispatch, daemon=True)
+    goal_lock.watched = operator
+    operator.start()
+    assert goal_lock.attempted.wait(timeout=5.0), "B waits for the goal lock"
+    release.set()
+    first.join(timeout=5.0)
+    operator.join(timeout=5.0)
+    assert not first.is_alive() and not operator.is_alive()
+
+    assert not explorer.active and not exploration.active
+    assert explorer.display_goal is None
+    assert planner.execute_claimed(claims[0]), "B executes"
+    assert bridge.follow_path.call_args.kwargs["expected_generation"] == (
+        claims[0].generation
+    )
+    assert bridge.nav_status == "active"
+
+
+def test_a_battery_return_claim_stops_goal_exploration(monkeypatch):
+    """sd-claims item 4: a claim made outside session dispatch, as the
+    drone's battery return claims return_home, stops goal exploration."""
+    bridge, planner, explorer, exploration, target_client = refused_then_routed_rig(
+        monkeypatch
+    )
+    current = authority()
+    current["home"] = {
+        "keyframe_id": "home",
+        "T_navigation_home": [
+            [1.0, 0.0, 0.0, -3.0],
+            [0.0, 1.0, 0.0, 2.0],
+            [0.0, 0.0, 1.0, 0.4],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+    }
+    planner.authority_reader = NS(current=lambda: current)
+    explore_toward_unrouted_goal(planner)
+    assert explorer.active and exploration.active
+
+    claim = planner.claim_objective("return_home")
+
+    assert not explorer.active and not exploration.active
+    assert target_cleared(explorer)
+    assert planner.execute_claimed(claim), "the return home executes"
+    assert bridge.follow_path.call_args.kwargs["expected_generation"] == (
+        claim.generation
+    )
+    assert bridge.nav_status == "active"
+
+
 def real_planner_rig(monkeypatch, requested=None):
     bridge, planner, client = planning_rig(monkeypatch, response_for)
     services = sys.modules["mgg_msgs.srv"]
@@ -383,6 +608,23 @@ def real_planner_rig(monkeypatch, requested=None):
 def handoff(explorer, done):
     explorer.tick()
     assert done.wait(2.0), "objective handoff did not finish"
+
+
+def test_the_handoff_claim_leaves_its_own_navigation_alone(monkeypatch):
+    """sd-claims item 4: every claim stops goal exploration; _navigate's own
+    claim finds its run already ended, so it neither stops exploration again
+    nor disturbs the navigation it hands off to."""
+    explorer, planner, bridge, client, _, done = real_planner_rig(monkeypatch)
+    bridge.goal_exploration = explorer
+    explorer._probe_route(explorer._run, explorer.requested_goal)
+    handoff(explorer, done)
+    assert not explorer.active and explorer.exploration.stopped == 1
+    assert client.call_async.call_count == 1
+    assert bridge.follow_path.call_count == 1
+    assert bridge.follow_path.call_args.kwargs["expected_generation"] == (
+        bridge._goal_generation
+    )
+    assert bridge.nav_status == "active"
 
 
 def test_same_identity_follows_probe_path_without_second_mgg_call(monkeypatch):

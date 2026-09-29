@@ -556,7 +556,15 @@ class MggObjectivePlanning:
             or probe.identity != self._map_identity(self._authority())
         ):
             probe = None
-        generation = self.bridge.cancel_goal()
+        explorer = getattr(self.bridge, "goal_exploration", None)
+        # A new objective ends goal exploration, whoever claims it (operator
+        # dispatch, a battery return, the exploration's own handoff, whose run
+        # has already ended). Goal lock, then GoalExploration's lock; the
+        # exploration is stopped before the claim's generation is taken.
+        with self.bridge._goal_lock:
+            if explorer is not None:
+                explorer.stop_for_claim()
+            generation = self.bridge.cancel_goal()
         with self._lock:
             self._objective_kind = objective
             self._objective_goal = copied
@@ -657,8 +665,11 @@ class MggObjectivePlanning:
             if type(accepted) is not int or accepted != self.bridge._goal_generation:
                 return False
             with self._lock:
-                self._initial_claim_generation = None
-                self._planning_generation = None
+                # A claim made since the check above owns the planner's
+                # state: this route is superseded and must not clear it.
+                if accepted != self.bridge._goal_generation:
+                    return False
+                self._clear_claim_if_current(claim.generation)
                 self._objective_goal = deepcopy(goal)
                 self._active_route = (accepted, plan)
                 self._departure_route = plan if outcome == "departure" else None
@@ -976,9 +987,21 @@ class MggObjectivePlanning:
         ):
             return False
         with self._lock:
-            self._planning_generation = None
+            # A claim made since the check above owns the planner's state.
+            if not self._owns(claim.generation):
+                return False
+            self._clear_claim_if_current(claim.generation)
+        # Planner lock released: GoalExploration takes the goal lock and its
+        # own lock, which come before the planner lock.
+        return explorer.begin(claim.goal, goal, expected_generation=claim.generation)
+
+    def _clear_claim_if_current(self, generation):
+        """Clear `generation`'s claim, not a newer one made meanwhile; the
+        caller holds the planner lock."""
+        if self._initial_claim_generation == generation:
             self._initial_claim_generation = None
-        return explorer.begin(claim.goal, goal)
+        if self._planning_generation == generation:
+            self._planning_generation = None
 
     def _fail_if_current(self, message, generation):
         stop_retreat = getattr(self.bridge, "stop_tilt_retreat", None)
