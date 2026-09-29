@@ -670,6 +670,35 @@ def test_objective_refusal_is_checked_under_the_goal_lock_before_claim(capsys):
     assert "the drone is returning home" in capsys.readouterr().out
 
 
+def test_a_goal_refusal_after_the_objective_check_prevents_the_claim(capsys):
+    from unittest.mock import Mock
+
+    asked = []
+
+    def goal_refusal(objective, goal):
+        asked.append((objective, goal))
+        return "no safe height at the goal"
+
+    planner = SimpleNamespace(claim_objective=Mock(), execute_claimed=Mock())
+    bridge = SimpleNamespace(
+        objective_planner=planner,
+        objective_refusal=lambda objective: None,
+        objective_goal_refusal=goal_refusal,
+    )
+
+    async def run():
+        await dispatch_command(
+            bridge,
+            {"type": "plan_objective", "objective": "navigate", "goal": {"x": 1}},
+            asyncio.get_running_loop(),
+        )
+
+    asyncio.run(run())
+    assert asked == [("navigate", {"x": 1})]
+    planner.claim_objective.assert_not_called()
+    assert "Objective refused: no safe height at the goal" in capsys.readouterr().out
+
+
 def test_a_flight_command_runs_in_the_map_epoch_it_was_checked_in():
     """Task 15 F3: an epoch advance (which takes the goal lock, then cancels
     motion) cannot slip between the epoch check and the take-off or landing."""

@@ -228,6 +228,13 @@ async def dispatch_command(
                     if reason is not None:
                         _emit(bridge, "warning", f"Objective refused: {reason}")
                         return
+                    goal = msg.get("goal", {}) if objective == "navigate" else None
+                    # A drone qualifies its endpoint's height before the claim.
+                    qualify = getattr(bridge, "objective_goal_refusal", None)
+                    reason = qualify(objective, goal) if callable(qualify) else None
+                    if reason is not None:
+                        _emit(bridge, "warning", f"Objective refused: {reason}")
+                        return
                     # Only asked of planners when set, so one without the
                     # option keeps working for ordinary goals.
                     options = (
@@ -235,11 +242,7 @@ async def dispatch_command(
                         if msg.get("explore_if_unknown") is True
                         else {}
                     )
-                    owned = claim(
-                        objective,
-                        msg.get("goal", {}) if objective == "navigate" else None,
-                        **options,
-                    )
+                    owned = claim(objective, goal, **options)
                     noted = getattr(bridge, "objective_claimed", None)
                     if callable(noted):
                         # A drone's adapter flies home differently (§4.2).

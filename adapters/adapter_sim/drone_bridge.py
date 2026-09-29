@@ -163,6 +163,9 @@ WALL_CLEARANCE_M = 1.0
 CAMERA_GOAL_CLEARANCE_M = 0.2
 CAMERA_TOP_TOLERANCE_M = 0.15
 DRONE_GOAL_ABOVE_SURFACE_M = 1.0
+NO_SAFE_HEIGHT_AT_GOAL = "no safe height at the goal"
+# A navigate endpoint's height change is logged beyond this (not per replan).
+NAVIGATE_CLAMP_LOG_M = 0.05
 # The level the drone is on (drone_bridge._level_from_scan): the highest
 # surface of this scan below its underside, at most the band's top plus
 # LEVEL_DEPTH_MARGIN_M below it, within the band's top plus
@@ -1909,17 +1912,47 @@ class DroneBridge(RobotBridge):
         The server must keep this complete goal: recomputing XY from newer
         telemetry would apply a safe height at a different ground/ceiling cell.
         """
-        corners = [math.hypot(x, y) for x, y in self.cfg.get("footprint", ())]
-        radius = max(corners) if corners else self.flight_config.footprint_radius_m
+        radius = self._footprint_radius()
         dx, dy = hit["x"] - pose["x"], hit["y"] - pose["y"]
         distance = math.hypot(dx, dy)
         kept = distance - (radius + CAMERA_GOAL_CLEARANCE_M)
         if not math.isfinite(kept) or kept < 0.0:
             return None, "too_close"
         x, y = pose["x"] + dx * kept / distance, pose["y"] + dy * kept / distance
-        ground = self._ground_under(x, y, target_z)
-        if ground is None:
+        band = self._goal_height_band(x, y, target_z)
+        if band is None:
             return None, "no_safe_height"
+        low, high, beside_wall = band
+        if hit["surface"] == "side" and hit["z"] > pose["z"]:
+            # The depth camera may see a roof before the lidar does. Treat
+            # any upper side hit conservatively as a possible ceiling.
+            high = min(
+                high, hit["z"] - self.flight_config.base_height_m - SCOUT_BAND_MARGIN_M
+            )
+        if not all(math.isfinite(v) for v in (low, high, target_z)):
+            return None, "no_safe_height"
+        if low > high:
+            return None, "too_close" if beside_wall else "no_safe_height"
+        return {
+            "x": x,
+            "y": y,
+            "z": min(max(target_z, low), high),
+            "yaw": math.atan2(dy, dx),
+        }, None
+
+    def _footprint_radius(self) -> float:
+        corners = [math.hypot(x, y) for x, y in self.cfg.get("footprint", ())]
+        return max(corners) if corners else self.flight_config.footprint_radius_m
+
+    def _goal_height_band(self, x, y, z):
+        """(low, high, beside_wall) for base_link at a goal at (x, y), about
+        height z: the height band over the ground there, less the 0.15 m
+        margins, and below any obstacle cell touching the footprint; None
+        without ground. `beside_wall`: the cell capping `high` belongs to a
+        wall standing on that floor, not to an overhead obstacle."""
+        ground = self._ground_under(x, y, z)
+        if ground is None:
+            return None
         low, high = self._base_height_band()
         low += ground + SCOUT_BAND_MARGIN_M
         high += ground - SCOUT_BAND_MARGIN_M
@@ -1931,7 +1964,7 @@ class DroneBridge(RobotBridge):
             x,
             y,
             ground,
-            radius + cell / math.sqrt(2),
+            self._footprint_radius() + cell / math.sqrt(2),
             high
             - ground
             + self.flight_config.base_height_m
@@ -1952,22 +1985,63 @@ class DroneBridge(RobotBridge):
                 high,
                 lowest - self.flight_config.base_height_m - SCOUT_BAND_MARGIN_M,
             )
-        if hit["surface"] == "side" and hit["z"] > pose["z"]:
-            # The depth camera may see a roof before the lidar does. Treat
-            # any upper side hit conservatively as a possible ceiling.
-            high = min(
-                high, hit["z"] - self.flight_config.base_height_m - SCOUT_BAND_MARGIN_M
-            )
-        if not all(math.isfinite(v) for v in (low, high, target_z)):
-            return None, "no_safe_height"
+        return low, high, beside_wall
+
+    def _navigate_goal_z(self, goal) -> float:
+        """The height a navigate endpoint is flown at: its z (the drone's
+        own without one) held into the safe band at its xy, by the camera
+        goals' rules. ValueError when there is none, or when the goal is not
+        in the drone's navigation frame, where its maps are."""
+        frame = str(goal.get("frame_id") or self.navigation_frame).lstrip("/")
+        if frame != str(self.navigation_frame).lstrip("/"):
+            raise ValueError(f"drone goal in frame {frame!r}, not its navigation frame")
+        x, y = float(goal["x"]), float(goal["y"])
+        z = float(goal["z"]) if "z" in goal else float(self.map_pose()["z"])
+        if not all(math.isfinite(v) for v in (x, y, z)):
+            raise ValueError(NO_SAFE_HEIGHT_AT_GOAL)
+        band = self._goal_height_band(x, y, z)
+        if band is None or not all(math.isfinite(v) for v in band[:2]):
+            raise ValueError(NO_SAFE_HEIGHT_AT_GOAL)
+        low, high, _beside_wall = band
         if low > high:
-            return None, "too_close" if beside_wall else "no_safe_height"
-        return {
-            "x": x,
-            "y": y,
-            "z": min(max(target_z, low), high),
-            "yaw": math.atan2(dy, dx),
-        }, None
+            raise ValueError(NO_SAFE_HEIGHT_AT_GOAL)
+        return min(max(z, low), high)
+
+    def objective_goal_refusal(self, objective: str, goal) -> str | None:
+        """Session pre-claim hook, under the goal lock: a navigate endpoint
+        with no safe height at its xy is refused before it is claimed, so
+        the route being flown is kept. A malformed goal is left to the
+        planner's own checks."""
+        if objective != "navigate" or not isinstance(goal, dict):
+            return None
+        try:
+            self._navigate_goal_z(goal)
+        except (KeyError, TypeError):
+            return None
+        except ValueError as exc:
+            reason = str(exc)
+            self.supervisor._alert("objective_refused", "warn", reason)
+            return reason
+        return None
+
+    def flight_navigate_goal(self, goal):
+        """Objective-planning hook, at every resolve of a navigate goal (a
+        replan's fresh transform included): the endpoint's xy is kept and
+        its z held into the safe band there. ValueError, and the alert,
+        when there is none: the objective fails."""
+        try:
+            z = self._navigate_goal_z(goal)
+        except ValueError as exc:
+            self.supervisor._alert("objective_refused", "warn", str(exc))
+            raise
+        requested = float(goal["z"])
+        if abs(z - requested) > NAVIGATE_CLAMP_LOG_M:
+            self.node.get_logger().info(
+                f"[{self.id}] navigate endpoint at ({goal['x']:.2f}, "
+                f"{goal['y']:.2f}) flown at z={z:.2f}, not {requested:.2f}: "
+                "held into the safe height band there"
+            )
+        return {**goal, "z": z}
 
     def navigation_ready(self) -> bool:
         planner = getattr(self, "objective_planner", None)

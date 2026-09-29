@@ -560,6 +560,8 @@ def returning_drone_with_objective_planner(drone_module, sim_module, monkeypatch
     clock = fake_clock(monkeypatch, drone_module, start=time.monotonic())
     bridge = make_bridge(drone_module, sim_module)
     bridge._next_home_probe = math.inf
+    # Flying on the floor it took off from: navigate goals have a ground.
+    bridge._level_ground = 0.0
     xs, ys = np.meshgrid(np.arange(-3.0, 3.0, 0.1), np.arange(-3.0, 3.0, 0.1))
     bridge.ground.add_points(
         np.column_stack([xs.ravel(), ys.ravel(), np.zeros(xs.size)]), (0.0, 0.0, 1.3)
@@ -614,6 +616,232 @@ def returning_drone_with_objective_planner(drone_module, sim_module, monkeypatch
     asyncio.run(dispatch("return_home"))
     assert bridge.supervisor.state == RETURNING and bridge.nav_status == "active"
     return bridge, clock, client, dispatch
+
+
+def flying_drone_with_objective_planner(
+    drone_module, sim_module, monkeypatch, respond=None
+):
+    """A flying drone over a floor at z=0 with the real MGG objective
+    planning and session dispatch; only MGG's service and ROS are faked.
+    Returns the bridge, MGG's requests, the mutable authority and a
+    `navigate(goal)` that dispatches an operator navigate goal."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from adapters.objective_planning import MggObjectivePlanning
+    from adapters.session import dispatch_command
+    from adapters.test.test_objective_planning import (
+        authority_with_home,
+        pose,
+        response_for,
+        rig,
+    )
+
+    fake_clock(monkeypatch, drone_module, start=time.monotonic())
+    bridge = make_bridge(drone_module, sim_module)
+    bridge._next_home_probe = math.inf
+    bridge.base_height = 0.125
+    bridge._level_ground = 0.0
+    pose_at(bridge, 0.0, 0.0, 1.3)
+    bridge.ground.add_points(plane(0.0, -3.0, 6.0, -3.0, 3.0), (0.0, 0.0, 1.3))
+    requests = []
+
+    def mgg(request):
+        requests.append(request)
+        if respond is not None:
+            answer = respond(request, len(requests))
+            if answer is not None:
+                return answer
+        goal = request.goal.position
+        return response_for(
+            request, [pose(0.0, 0.0, 1.3), pose(goal.x, goal.y, goal.z)]
+        )
+
+    _rig_bridge, _rig_planner, client = rig(monkeypatch, mgg)
+    current = authority_with_home()
+    current.update(
+        navigation_frame=bridge.navigation_frame, robot_map_epoch=0, run_id="run-1"
+    )
+    bridge._mapping_authority = SimpleNamespace(current=lambda: current)
+    bridge.node.create_client.return_value = client
+    bridge.node.get_clock().now().to_msg.return_value = SimpleNamespace(
+        sec=12, nanosec=0
+    )
+    bridge.objective_planner = MggObjectivePlanning(bridge, {})
+    bridge.objective_planner.authority_replan_backoff_s = 0.0
+
+    def navigate(goal):
+        async def run():
+            await dispatch_command(
+                bridge,
+                {
+                    "type": "plan_objective",
+                    "objective": "navigate",
+                    "goal": goal,
+                    "mission_id": current["mission_id"],
+                    "robot_map_epoch": 0,
+                    "map_run_id": "run-1",
+                },
+                asyncio.get_running_loop(),
+            )
+
+        asyncio.run(run())
+
+    return bridge, requests, current, navigate
+
+
+def ceiling_over(bridge, x, y, z):
+    """Lidar returns of a ceiling slab around (x, y) at height z."""
+    bridge.obstacles.add_points(
+        plane(z, x - 0.6, x + 0.6, y - 0.6, y + 0.6), (x, y, 1.3)
+    )
+
+
+@pytest.mark.parametrize(
+    "requested_z,ceiling_z,expected_z",
+    [
+        (1.0, None, 1.075),  # a floor click + 1 m: raised into the band
+        (1.5, None, 1.5),  # inside the band: kept
+        (2.0, 1.65, 1.325),  # a low ceiling: kept below it, with margins
+    ],
+)
+def test_a_drone_navigate_endpoint_is_flown_at_a_safe_height(
+    drone_module, sim_module, monkeypatch, requested_z, ceiling_z, expected_z
+):
+    bridge, requests, _current, navigate = flying_drone_with_objective_planner(
+        drone_module, sim_module, monkeypatch
+    )
+    if ceiling_z is not None:
+        ceiling_over(bridge, 2.0, 0.0, ceiling_z)
+    navigate({"x": 2.0, "y": 0.0, "z": requested_z, "yaw": 0.0})
+    assert len(requests) == 1
+    goal = requests[0].goal.position
+    # The endpoint's xy is kept; only its height is qualified.
+    assert (goal.x, goal.y) == pytest.approx((2.0, 0.0))
+    assert goal.z == pytest.approx(expected_z)
+    assert bridge.nav_status == "active"
+    assert bridge.goal["z"] == pytest.approx(expected_z)
+
+
+@pytest.mark.parametrize("cause", ["low_ceiling", "no_ground"])
+def test_a_drone_navigate_endpoint_without_a_safe_height_is_refused_before_claim(
+    drone_module, sim_module, monkeypatch, cause
+):
+    """Refused through the objective-refusal path: nothing is claimed, the
+    route being flown is kept, and the operator reads why."""
+    bridge, requests, _current, navigate = flying_drone_with_objective_planner(
+        drone_module, sim_module, monkeypatch
+    )
+    navigate({"x": 2.0, "y": 0.0, "z": 1.5, "yaw": 0.0})
+    generation, route = bridge._goal_generation, bridge._goal_handle
+    assert bridge.nav_status == "active" and route is not None
+    if cause == "low_ceiling":
+        ceiling_over(bridge, 4.0, 0.0, 1.25)
+        goal = {"x": 4.0, "y": 0.0, "z": 1.5, "yaw": 0.0}
+    else:
+        # Beyond the observed floor, and no level known: no ground there.
+        bridge._level_ground = None
+        goal = {"x": 20.0, "y": 0.0, "z": 1.5, "yaw": 0.0}
+    navigate(goal)
+    assert len(requests) == 1, "a refused goal must not reach MGG"
+    assert bridge._goal_generation == generation and bridge._goal_handle is route
+    assert bridge.nav_status == "active"
+    assert any(
+        "Objective refused: no safe height at the goal" in call.args[0]
+        for call in bridge.node.get_logger().warning.call_args_list
+    )
+    assert {
+        "code": "objective_refused",
+        "level": "warn",
+        "message": "no safe height at the goal",
+    } in bridge.state()["flight"]["alerts"]
+
+
+def test_a_drone_navigate_endpoint_is_requalified_after_a_replan(
+    drone_module, sim_module, monkeypatch
+):
+    """The endpoint is re-resolved from the component goal with each fresh
+    transform, and qualified again at the xy it resolves to."""
+
+    def respond(request, count):
+        if count == 1:
+            # A correction moves the navigation frame 2 m against the
+            # component: the same component goal now resolves to x=2.
+            current["T_component_navigation"][0][3] = 2.0
+            from adapters.test.test_objective_planning import (
+                Response,
+                response_for,
+            )
+
+            stale = response_for(request)
+            stale.status = Response.STALE_REVISION
+            return stale
+        return None
+
+    bridge, requests, current, navigate = flying_drone_with_objective_planner(
+        drone_module, sim_module, monkeypatch, respond
+    )
+    ceiling_over(bridge, 2.0, 0.0, 1.65)
+    navigate(
+        {
+            "x": 4.0,
+            "y": 0.0,
+            "z": 2.0,
+            "yaw": 0.0,
+            "component_goal": {"x": 4.0, "y": 0.0, "z": 2.0, "yaw": 0.0},
+        }
+    )
+    assert len(requests) == 2
+    first, second = (request.goal.position for request in requests)
+    assert (first.x, first.z) == pytest.approx((4.0, 2.0))
+    assert (second.x, second.z) == pytest.approx((2.0, 1.325))
+    assert bridge.nav_status == "active"
+
+
+def test_a_drone_navigate_endpoint_losing_its_safe_height_fails_the_objective(
+    drone_module, sim_module, monkeypatch
+):
+    """The map changes after the claim: a ceiling seen before the replan
+    empties the band, and the objective fails with the reason and alert."""
+
+    def respond(request, count):
+        if count == 1:
+            ceiling_over(bridge, 2.0, 0.0, 1.25)
+            from adapters.test.test_objective_planning import (
+                Response,
+                response_for,
+            )
+
+            stale = response_for(request)
+            stale.status = Response.STALE_REVISION
+            return stale
+        return None
+
+    bridge, requests, _current, navigate = flying_drone_with_objective_planner(
+        drone_module, sim_module, monkeypatch, respond
+    )
+    navigate({"x": 2.0, "y": 0.0, "z": 1.5, "yaw": 0.0})
+    assert len(requests) == 1
+    assert bridge.nav_status == "failed"
+    state = bridge.objective_planner.decorate_state({"nav_status": "failed"})
+    assert state["nav_failure_reason"] == "no safe height at the goal"
+    assert {
+        "code": "objective_refused",
+        "level": "warn",
+        "message": "no safe height at the goal",
+    } in bridge.state()["flight"]["alerts"]
+
+
+def test_a_drone_navigate_goal_outside_its_navigation_frame_fails_closed(
+    drone_module, sim_module
+):
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.base_height = 0.125
+    bridge._level_ground = 0.0
+    with pytest.raises(ValueError):
+        bridge.flight_navigate_goal(
+            {"x": 2.0, "y": 0.0, "z": 1.5, "yaw": 0.0, "frame_id": "map"}
+        )
 
 
 def with_goal_exploration(bridge):

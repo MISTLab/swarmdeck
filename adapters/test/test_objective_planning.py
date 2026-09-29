@@ -109,6 +109,7 @@ def rig(monkeypatch, responder):
     bridge.node.create_timer.return_value = Mock()
     # A ground robot: no flight hook for its home goal.
     bridge.flight_home_goal = None
+    bridge.flight_navigate_goal = None
     bridge.exploration_refusal = None
 
     def cancel_goal():
@@ -208,6 +209,23 @@ def test_return_home_uses_authority_home_and_request_kind(monkeypatch):
     assert seen[0].objective == Request.RETURN_HOME
     assert seen[0].goal.position.x == -3.0
     assert seen[0].goal.position.y == 2.0
+
+
+def test_only_a_navigate_goal_goes_through_the_flight_navigate_hook(monkeypatch):
+    seen = []
+    bridge, planner, client = rig(monkeypatch, lambda request: response_for(request))
+    planner.authority_reader = NS(current=authority_with_home)
+
+    def hook(goal):
+        seen.append(dict(goal))
+        return {**goal, "z": 1.5}
+
+    bridge.flight_navigate_goal = hook
+    assert planner.navigate({"x": 1, "y": 1, "z": 0.2})
+    assert [goal["z"] for goal in seen] == [0.2]
+    assert client.call_async.call_args.args[0].goal.position.z == 1.5
+    assert planner.return_home()
+    assert len(seen) == 1
 
 
 def test_stale_identity_replans_with_latest_authority(monkeypatch):

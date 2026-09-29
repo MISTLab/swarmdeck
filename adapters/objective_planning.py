@@ -242,7 +242,10 @@ class MggObjectivePlanning:
         hook = getattr(self.bridge, "flight_home_goal", None)
         return hook(goal) if callable(hook) and goal is not None else goal
 
-    def _goal_in_frame(self, goal, authority):
+    def _goal_in_frame(self, goal, authority, objective=None):
+        """``goal`` resolved in the planning frame. A ``navigate`` goal is
+        then handed to a bridge's `flight_navigate_goal` hook (a drone),
+        which holds its height where it can fly, or refuses it."""
         if not isinstance(goal, dict):
             raise ValueError("objective goal is required")
         resolved = deepcopy(goal)
@@ -271,6 +274,9 @@ class MggObjectivePlanning:
             raise ValueError("objective goal contains nonfinite coordinates")
         resolved.update(dict(zip(("x", "y", "z", "yaw"), values)))
         resolved["frame_id"] = self.frame
+        hook = getattr(self.bridge, "flight_navigate_goal", None)
+        if objective == "navigate" and callable(hook):
+            resolved = hook(resolved)
         return resolved
 
     def _navigation_to_planning(self, current, authority):
@@ -395,7 +401,7 @@ class MggObjectivePlanning:
         authority = deepcopy(self._authority() or {})
         identity = self._map_identity(authority)
         try:
-            goal = self._goal_in_frame(requested, authority)
+            goal = self._goal_in_frame(requested, authority, "navigate")
         except (KeyError, TypeError, ValueError) as exc:
             return "failed", str(exc), None
         outcome, reason, plan = self._call_once(
@@ -417,7 +423,9 @@ class MggObjectivePlanning:
         """
         authority = deepcopy(self._authority() or {})
         try:
-            goal = self._goal_in_frame(self._home_goal(authority, self.home), authority)
+            goal = self._goal_in_frame(
+                self._home_goal(authority, self.home), authority, "return_home"
+            )
         except (KeyError, TypeError, ValueError) as exc:
             return "failed", str(exc), None
         return self._call_once("return_home", goal, None, authority=authority)
@@ -614,7 +622,7 @@ class MggObjectivePlanning:
             if claim.objective == "return_home":
                 goal = self._home_goal(authority, goal or self.home)
             try:
-                goal = self._goal_in_frame(goal, authority)
+                goal = self._goal_in_frame(goal, authority, claim.objective)
             except ValueError as exc:
                 self._fail_if_current(str(exc), claim.generation)
                 return False
@@ -633,7 +641,7 @@ class MggObjectivePlanning:
                 if claim.objective == "return_home":
                     goal = self._home_goal(authority, goal)
                 try:
-                    goal = self._goal_in_frame(goal, authority)
+                    goal = self._goal_in_frame(goal, authority, claim.objective)
                 except ValueError as exc:
                     self._fail_if_current(str(exc), claim.generation)
                     return False
@@ -808,7 +816,7 @@ class MggObjectivePlanning:
                 if objective == "return_home":
                     goal = self._home_goal(authority, goal)
                 try:
-                    goal = self._goal_in_frame(goal, authority)
+                    goal = self._goal_in_frame(goal, authority, objective)
                 except ValueError as exc:
                     self._fail_if_current(str(exc), generation)
                     return
