@@ -752,3 +752,212 @@ def test_probe_rejects_unresolvable_requested_goal_without_mgg_call(monkeypatch)
     assert reason and probe is None
     client.call_async.assert_not_called()
     bridge.follow_path.assert_not_called()
+
+
+# PlanObjective.Response.DEPARTURE_FIRST. The fake Response above lacks the
+# constant, as the installed mgg_msgs does until its pin moves.
+DEPARTURE_FIRST = 5
+REFUGE_REASON = "reverse to refuge first: 1.8 m; then request the objective again"
+# Both keep the robot's heading (yaw 0): MGG's stored reverse exit backs out,
+# an ordinary departure may drive forward.
+REFUGE_LEG = [pose(0, 0), pose(-1.0, 0), pose(-1.8, 0)]
+FORWARD_LEG = [pose(0, 0), pose(0.8, 0), pose(1.5, 0)]
+
+
+def departure_for(request, path=None):
+    """MGG's departure leg from the robot to a refuge, not to the goal."""
+    return response_for(
+        request, path or REFUGE_LEG, status=DEPARTURE_FIRST, reason=REFUGE_REASON
+    )
+
+
+def authority_with_home():
+    current = authority()
+    current["home"] = {
+        "keyframe_id": "home",
+        "T_navigation_home": [
+            [1.0, 0.0, 0.0, -3.0],
+            [0.0, 1.0, 0.0, 2.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+    }
+    return current
+
+
+def join_recovery(planner):
+    worker = planner._recovery_thread
+    if worker is not None:
+        worker.join(timeout=5.0)
+        assert not worker.is_alive()
+
+
+@pytest.mark.parametrize("leg", [REFUGE_LEG, FORWARD_LEG], ids=["reverse", "forward"])
+def test_return_home_departs_to_the_refuge_then_follows_the_route_home(
+    monkeypatch, leg
+):
+    import adapters.objective_planning as objective_planning
+
+    answers, slept = [], []
+    refuge = leg[-1].position
+
+    def respond(request):
+        answers.append(request)
+        if len(answers) == 1:
+            return departure_for(request, leg)
+        x, y = request.goal.position.x, request.goal.position.y
+        return response_for(request, [pose(refuge.x, refuge.y), pose(x, y)])
+
+    bridge, planner, _client = rig(monkeypatch, respond)
+    planner.authority_reader = NS(current=authority_with_home)
+    planner.controller_replan_backoff_s = 5.0
+    monkeypatch.setattr(objective_planning.time, "sleep", slept.append)
+    assert planner.return_home()
+    sent = bridge.follow_path.call_args.args[0]
+    assert [(p.x, p.y) for p in sent.poses] == [
+        (p.position.x, p.position.y) for p in leg
+    ]
+    bridge.node.get_logger.return_value.info.assert_any_call(
+        f"[robot_1] objective: departing to refuge first ({REFUGE_REASON})"
+    )
+    assert planner.global_display_plan() is sent
+
+    # The leg's arrival is not the objective's: it requests the route at once.
+    bridge.nav_status = "succeeded"
+    state = planner.decorate_state({"nav_status": "succeeded"})
+    assert state["nav_status"] == "active"
+    bridge.map_pose.return_value = {"x": refuge.x, "y": 0.0, "z": 0.0, "yaw": 0.0}
+    planner.tick()
+    join_recovery(planner)
+    assert len(answers) == 2
+    assert answers[1].objective == Request.RETURN_HOME
+    assert (answers[1].goal.position.x, answers[1].goal.position.y) == (-3.0, 2.0)
+    route = bridge.follow_path.call_args.args[0]
+    assert (route.poses[-1].x, route.poses[-1].y) == (-3.0, 2.0)
+    assert not any(seconds >= 5.0 for seconds in slept), "no backoff first"
+    assert planner._controller_attempts == 0, "the leg is not a failed attempt"
+    assert planner.decorate_state({"nav_status": "active"})["nav_status"] == "active"
+
+    bridge.nav_status = "succeeded"
+    planner.tick()
+    state = planner.decorate_state({"nav_status": "succeeded"})
+    assert state["nav_status"] == "succeeded"
+    assert "nav_failure_reason" not in state
+    assert planner._recovery_thread is None
+    assert bridge.follow_path.call_count == 2 and len(answers) == 2
+
+
+@pytest.mark.parametrize(
+    "failure, recovered",
+    [
+        ("failed to make progress along the route", True),
+        ("controller rejected malformed trajectory", False),
+    ],
+)
+def test_a_failed_departure_leg_takes_the_normal_controller_recovery(
+    monkeypatch, failure, recovered
+):
+    answers = []
+
+    def respond(request):
+        answers.append(request)
+        if len(answers) == 1:
+            return departure_for(request)
+        return response_for(request)
+
+    bridge, planner, _client = rig(monkeypatch, respond)
+    planner.authority_reader = NS(current=authority_with_home)
+    planner.controller_replan_deadline_s = 1.0
+    assert planner.return_home()
+    bridge._nav_failure_reason = failure
+    bridge.nav_status = "failed"
+    planner.tick()
+    join_recovery(planner)
+    if recovered:
+        assert len(answers) == 2
+        assert bridge.follow_path.call_count == 2
+        assert planner._controller_attempts == 1
+        assert bridge.nav_status == "active"
+    else:
+        assert len(answers) == 1
+        assert bridge.follow_path.call_count == 1
+        assert planner._nav_failure_reason == failure
+
+
+def test_a_third_departure_leg_fails_the_objective(monkeypatch):
+    bridge, planner, client = rig(monkeypatch, departure_for)
+    planner.authority_reader = NS(current=authority_with_home)
+    assert planner.return_home()
+    for _leg in range(2):
+        bridge.nav_status = "succeeded"
+        planner.tick()
+        join_recovery(planner)
+    assert client.call_async.call_count == 3
+    assert bridge.follow_path.call_count == 2, "two legs, never a third"
+    assert bridge.nav_status == "failed"
+    state = planner.decorate_state({"nav_status": "failed"})
+    assert state["nav_failure_reason"].startswith(
+        "MGG asked for a third departure leg; at most 2 per objective"
+    )
+    assert REFUGE_REASON in state["nav_failure_reason"]
+
+
+def test_a_departure_leg_with_a_mismatched_identity_is_stale(monkeypatch):
+    def respond(request):
+        result = departure_for(request)
+        result.component_id = "other-component"
+        return result
+
+    bridge, planner, client = rig(monkeypatch, respond)
+    planner.authority_replan_max_attempts = 2
+    assert not planner.navigate({"x": 1, "y": 1})
+    assert client.call_async.call_count == 3
+    assert bridge.nav_status == "failed"
+    state = planner.decorate_state({"nav_status": "failed"})
+    assert "stale" in state["nav_failure_reason"]
+    bridge.follow_path.assert_not_called()
+
+
+def test_an_unknown_objective_status_is_still_a_failure(monkeypatch):
+    bridge, planner, _client = rig(
+        monkeypatch,
+        lambda request: response_for(request, status=9, reason="new MGG status"),
+    )
+    assert not planner.navigate({"x": 1, "y": 1})
+    assert bridge.nav_status == "failed"
+    assert planner._nav_failure_reason == "new MGG status"
+    bridge.follow_path.assert_not_called()
+
+
+@pytest.mark.parametrize("start_x, accepted", [(0.3, True), (0.5, False)])
+def test_a_departure_leg_must_start_at_the_robot(monkeypatch, start_x, accepted):
+    leg = [pose(start_x, 0), pose(-1.8, 0)]
+    bridge, planner, _client = rig(
+        monkeypatch, lambda request: departure_for(request, leg)
+    )
+    assert planner.navigate({"x": 4, "y": 1}) is accepted
+    if accepted:
+        assert bridge.follow_path.call_args.args[0].poses[-1].x == -1.8
+    else:
+        bridge.follow_path.assert_not_called()
+        assert bridge.nav_status == "failed"
+        assert planner._nav_failure_reason == (
+            "MGG departure leg starts 0.50 m from the robot"
+        )
+
+
+def test_a_departure_leg_is_refused_without_a_current_pose(monkeypatch):
+    bridge, planner, _client = rig(monkeypatch, departure_for)
+    bridge.map_pose.return_value = None
+    assert not planner.navigate({"x": 4, "y": 1, "z": 0.0})
+    bridge.follow_path.assert_not_called()
+    assert planner._nav_failure_reason == (
+        "no current pose to validate the MGG departure leg"
+    )
+
+
+def test_the_typed_departure_constant_is_used_once_installed(monkeypatch):
+    monkeypatch.setattr(Response, "DEPARTURE_FIRST", DEPARTURE_FIRST, raising=False)
+    bridge, planner, _client = rig(monkeypatch, departure_for)
+    assert planner.navigate({"x": 4, "y": 1})
+    assert bridge.follow_path.call_args.args[0].poses[-1].x == -1.8
