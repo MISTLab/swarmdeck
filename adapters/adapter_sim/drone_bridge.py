@@ -449,8 +449,9 @@ class DroneBridge(RobotBridge):
         self._blocked_retry = BlockedExplorationRetry()
         self._blocked_generation: int | None = None
         # An automatic restart under way: until when it may take to start
-        # exploration, and exploration's end count when it was asked for.
-        self._blocked_restart: tuple[float, int] | None = None
+        # exploration, exploration's end count when it was asked for, and
+        # the goal generation that owns it (review r1 I1).
+        self._blocked_restart: tuple[float, int, int] | None = None
         # Automatic restarts that did not start: each a block of its own;
         # the last one's exploration end count and goal generation (it
         # stays a block until either changes).
@@ -1559,8 +1560,27 @@ class DroneBridge(RobotBridge):
         ends = exploration.end_state()
         log = self.node.get_logger()
         restart = getattr(self, "_blocked_restart", None)
+        if restart is not None and (ends.active or ends.ended != restart[1]):
+            # It started (its own start may have taken a new goal generation).
+            self._blocked_restart = restart = None
+        if restart is not None and (
+            restart[2] != self._goal_generation
+            or supervisor.state != FLYING
+            or supervisor.operator_task is not None
+            or self._region is not None
+            or self._teleop_in_progress()
+        ):
+            # Someone else has the drone (an operator Stop, goal or command,
+            # a return, a landing): the restart is theirs to cancel, and its
+            # deadline does nothing (review r1 I1).
+            self._blocked_restart = None
+            self._blocked_restart_failed = None
+            self._start_retry = None
+            supervisor._clear("exploration_blocked")
+            log.info(f"[{self.id}] exploration restart cancelled: taken over")
+            restart = None
         if restart is not None:
-            until, ended = restart
+            until, ended, _generation = restart
             if ends.active or ends.ended != ended:
                 self._blocked_restart = None  # it started
             elif now < until:
@@ -1630,7 +1650,11 @@ class DroneBridge(RobotBridge):
             )
             supervisor._alert("exploration_blocked", "warn", message)
             log.warn(f"[{self.id}] {message}")
-            self._blocked_restart = (now + BLOCKED_RESTART_S, ends.ended)
+            self._blocked_restart = (
+                now + BLOCKED_RESTART_S,
+                ends.ended,
+                self._goal_generation,
+            )
             return [StartExploration()]
         if outcome == RETURN:
             self._blocked_generation = None

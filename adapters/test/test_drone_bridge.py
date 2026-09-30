@@ -740,6 +740,58 @@ def test_an_automatic_restart_that_never_starts_counts_as_a_retry(
     assert bridge._blocked_retry.retries == 2
 
 
+def test_an_operator_stop_during_a_failing_restart_ends_the_retries(
+    drone_module, sim_module, monkeypatch
+):
+    """Review r1 I1: the restart's deadline outlived an operator Stop; its
+    expiry made a fresh block and, 45 s on, exploration started again."""
+    from adapters.drone_blocked import BLOCKED_HOLD_S, BLOCKED_RESTART_S
+
+    clock, bridge = blocked_rig(drone_module, sim_module, monkeypatch)
+
+    def stuck_start(now):
+        bridge._start_retry = (now + 0.5, 1.0)  # MGG away
+
+    bridge._request_start = MagicMock(side_effect=stuck_start)
+    bridge._pump_start = MagicMock()
+    bridge._flight_tick()
+    clock[0] += BLOCKED_HOLD_S
+    bridge._flight_tick()
+    assert bridge._request_start.call_count == 1
+    clock[0] += 5.0
+    bridge.stop()  # the operator
+    # Worst case: exploration still reads "blocked" after the Stop.
+    for _ in range(4):
+        clock[0] += BLOCKED_RESTART_S + BLOCKED_HOLD_S
+        bridge._flight_tick()
+    bridge._request_start.side_effect = None  # MGG is back
+    for _ in range(4):
+        clock[0] += BLOCKED_HOLD_S
+        bridge._flight_tick()
+    assert bridge._request_start.call_count == 1
+    assert bridge._blocked_restart is None
+
+
+def test_leaving_flight_during_a_restart_invalidates_it(
+    drone_module, sim_module, monkeypatch
+):
+    from adapters.drone_blocked import BLOCKED_HOLD_S, BLOCKED_RESTART_S
+
+    clock, bridge = blocked_rig(drone_module, sim_module, monkeypatch)
+    bridge._request_start = MagicMock(
+        side_effect=lambda now: setattr(bridge, "_start_retry", (now + 0.5, 1.0))
+    )
+    bridge._pump_start = MagicMock()
+    bridge._flight_tick()
+    clock[0] += BLOCKED_HOLD_S
+    bridge._flight_tick()
+    bridge.supervisor._machine.state = RETURNING  # e.g. the battery return
+    clock[0] += BLOCKED_RESTART_S + 1.0
+    bridge._flight_tick()
+    assert bridge._blocked_restart is None
+    assert bridge._blocked_restarts_failed == 0
+
+
 def test_a_failed_flight_route_during_exploration_arms_no_ground_escape(
     drone_module, sim_module
 ):

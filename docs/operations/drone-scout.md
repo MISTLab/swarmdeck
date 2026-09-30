@@ -1093,7 +1093,10 @@ goal or teleop since the block, and the battery verdict asks for nothing:
   fresh plan (retry N of 3)"). If exploration has not started within 20 s
   (`BLOCKED_RESTART_S`; MGG away, say), that retry has failed: "the
   restart did not start within 20 s", and the next hold begins (review r0
-  I6). Operator starts are not bounded;
+  I6). The restart belongs to the goal generation it was asked for in: an
+  operator Stop, goal or other command, a return or landing, or teleop
+  cancels it, and its deadline then does nothing (review r1 I1). Operator
+  starts are not bounded;
 - once 3 retries have been spent without a successful scouting route, the
   next block returns it home at once, with no fourth hold (review r0 M2).
   It alerts `blocked_return`, lands, and after the recharge and relaunch
