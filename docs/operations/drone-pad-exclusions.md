@@ -10,7 +10,11 @@ On hardware, the drone's live Home is used only after its component and optimize
 match the ground robot's. Different solution clocks from the same optimizer are
 accepted, as for live replica frames; this avoids losing protection while one
 product lags. A different component, optimizer or mission withdraws the zone.
-A transform or robot map epoch update replaces the projection.
+A transform update reprojects the pad through the component frame without an
+empty replacement. The last linked Home remains protected when the drone or
+ground authority is stale or disconnected. Epoch/mission/component/optimizer
+changes and explicit resets invalidate the old link; new linked authority can
+establish a new one.
 
 An operator may instead mark a pad in a named ground robot's navigation frame:
 
@@ -31,7 +35,9 @@ mark takes precedence over its automatic Home for that robot. Other ground
 robots receive the mark after their components/optimizers link to the marking
 robot's. There is no UI marker editor in this change. Treat marks as surveyed
 navigation-frame coordinates, not coordinates to reuse after changing the
-physical meaning of that frame.
+physical meaning of that frame. Explicit reset suspends marks in that robot's
+frame and raises a re-mark alert; edit the entry or reload config to restore it.
+Simulation start pads do not depend on mapping resets.
 
 ## Geometry
 
@@ -55,12 +61,19 @@ pad. Circles are reprojected using the same raster/live frame as the robot.
 
 ## Transport and planning
 
+Only capable adapters receive pads: ROS 2 adapters advertise `pad_exclusions`
+after constructing their terrain/pad publisher. Normal delivery requires the
+switch enabled and a configured/registered drone. A previously protected
+capable adapter still receives one empty withdrawal when disabled or removed.
+Unexpected pad messages cannot tear down legacy ROS 1 sessions.
+
 The server sends a whole-set `pad_exclusions` websocket message with `frame`,
 `authority`, and `zones` (`drone_id`, XYZ `center`, `radius_m`). An empty set
 withdraws all pads. Hardware-derived projections carry the recipient's exact
-mission/component/optimizer/epoch/navigation transform; adapters clear them on
-a fence mismatch, even while exploration is inactive. Clock-only updates of the
-same optimizer keep the zone when the recipient matrix/epoch is unchanged. Known simulation and
+mission/component/optimizer/epoch and the original navigation transform.
+Adapters reproject the original component-space placement with their current
+matrix, even while exploration is inactive. Staleness and matrix/clock-only
+changes never withdraw protection; real identity/epoch changes or resets do. Known simulation and
 explicit local marks can be applied without mapping authority.
 
 The adapter publishes reliable, transient-local `geometry_msgs/PoseArray`

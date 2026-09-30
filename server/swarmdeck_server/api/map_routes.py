@@ -264,6 +264,9 @@ async def retire_robot_epoch(robot_id: str, mission_id: str, map_epoch: int) -> 
 
     global _raster_generation
     invalidate_live_registrations()
+    from ..fleet.drone_pads import suspend_pad_marks
+
+    suspend_pad_marks(CONFIG, registry.robots, robot_id)
     robot = registry.robots.get(robot_id)
     if robot is not None:
         robot.command_generation += 1

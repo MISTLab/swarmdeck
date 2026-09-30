@@ -69,6 +69,9 @@ class Robot:
     home_pose: dict[str, float] | None = None
     pad_exclusions: list[dict] = field(default_factory=list)
     pad_command: dict | None = None
+    # Pad placement outlives telemetry freshness, but never an explicit reset.
+    pad_mapping: dict | None = None
+    pad_suspended_marks: list[dict] = field(default_factory=list)
     pad_sync_warned: bool = False
     pad_retrying: bool = False
     battery: float | None = None
@@ -270,6 +273,10 @@ class Registry:
                 else None
             )
             r.live_mapping_received_at = r.last_seen
+            if r.live_mapping is not None:
+                from .drone_pads import retain_pad_mapping
+
+                retain_pad_mapping(r)
         except (KeyError, TypeError, ValueError, OverflowError):
             r.live_mapping = None
         if "pose" in msg:

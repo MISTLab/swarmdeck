@@ -186,7 +186,7 @@ def test_state_loop_transports_pad_without_ui_and_raises_then_clears_retry_alert
     assert "drone_pad_ground" in cleared
     fleet["ground"].live_mapping = None
     asyncio.run(state.state_loop_tick())
-    assert sent[-1]["zones"] == []
+    assert sent[-1]["zones"]  # stale ground authority is not an unlink
 
 
 def test_operator_mark_names_hardware_navigation_frame_before_authority():
@@ -383,3 +383,104 @@ def test_config_load_rejects_missing_or_malformed_pad_list(tmp_path, marks):
     path.write_text(yaml.safe_dump({"map": {"drone_pads": marks}}))
     with pytest.raises(ValueError, match="map.drone_pads"):
         load_config(path)
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_stale_or_disconnected_drone_keeps_last_linked_home(disconnect):
+    from swarmdeck_server.fleet.registry import Registry
+
+    reg = Registry()
+    reg.robots = fleet = robots()
+    for r in fleet.values():
+        r.live_mapping = live(r.robot_id)
+    before = policy({}, fleet, "ground")
+    if disconnect:
+        reg.disconnect("drone")
+    else:
+        fleet["drone"].live_mapping = None
+    assert policy({}, fleet, "ground")["zones"] == before["zones"]
+    fleet["ground"].live_mapping["T_component_navigation"][0][3] = 10
+    assert policy({}, fleet, "ground")["zones"][0]["center"] == [-10, 0, 0]
+    fleet["ground"].live_mapping["solution_order"] = [3, 1]
+    assert not policy({}, fleet, "ground")["zones"]
+
+
+@pytest.mark.parametrize("restore", ["reload", "edit"])
+def test_reset_suspends_operator_mark_until_config_reload_and_alerts(
+    monkeypatch, tmp_path, restore
+):
+    import asyncio
+    import yaml
+    from unittest.mock import AsyncMock
+    from swarmdeck_server.api import state, map_routes
+    from swarmdeck_server.fleet.registry import Registry
+    from swarmdeck_server.fleet.drone_pads import sync_pad_exclusions
+
+    reg = Registry()
+    reg.robots = robots()
+    cfg = {
+        "map": {
+            "drone_pads": [
+                {
+                    "drone_id": "drone",
+                    "robot_id": "ground",
+                    "frame": "ground/odom",
+                    "center": [3, 4, 0],
+                }
+            ]
+        }
+    }
+    reg.send = AsyncMock(return_value=True)
+    monkeypatch.setattr(state, "registry", reg)
+    monkeypatch.setattr(map_routes, "registry", reg)
+    monkeypatch.setattr(state, "CONFIG", cfg)
+    monkeypatch.setattr(state, "broadcast", AsyncMock())
+    monkeypatch.setattr(state, "raise_alert", AsyncMock())
+    monkeypatch.setattr(state, "clear_alert", AsyncMock())
+    monkeypatch.setattr(state, "_alerts", {})
+    asyncio.run(sync_pad_exclusions(state))
+    assert reg.robots["ground"].pad_command["zones"]
+    asyncio.run(map_routes.retire_robot_epoch("ground", "mission", 1))
+    asyncio.run(sync_pad_exclusions(state))
+    assert not reg.robots["ground"].pad_command["zones"]
+    assert any(
+        "suspended after a map reset; re-mark the pad" in str(c)
+        for c in state.raise_alert.call_args_list
+    )
+    aid = state.raise_alert.call_args.args[0]
+    state._alerts[aid] = {}
+    path = tmp_path / "pads.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    if restore == "reload":
+        state.load_config(path)
+    else:
+        cfg["map"]["drone_pads"][0]["center"] = [5, 4, 0]
+    asyncio.run(sync_pad_exclusions(state))
+    assert reg.robots["ground"].pad_command["zones"]
+    state.clear_alert.assert_any_call(aid)
+
+
+def test_sim_pad_does_not_depend_on_retained_mapping_after_reset():
+    fleet = robots()
+    cfg = {
+        "fleet": {"robot_count": 1, "robot_types": {"robot_0": "drone"}},
+        "map": {"start_poses": {"ground": {"x": 0}, "robot_0": {"x": 5}}},
+    }
+    before = policy(cfg, fleet, "ground")
+    fleet["ground"].live_mapping = None
+    from swarmdeck_server.fleet.drone_pads import suspend_pad_marks
+
+    suspend_pad_marks(cfg, fleet, "ground")
+    assert policy(cfg, fleet, "ground")["zones"] == before["zones"]
+
+
+def test_transient_missing_home_does_not_withdraw_last_linked_component_pad():
+    fleet = robots()
+    for robot in fleet.values():
+        robot.live_mapping = live(robot.robot_id)
+    assert policy({}, fleet, "ground")["zones"]
+    fleet["drone"].live_mapping = live("drone", x=10)
+    fleet["drone"].live_mapping["home"] = None
+    assert policy({}, fleet, "ground")["zones"][0]["center"] == [0, 0, 0]
+    fleet["drone"].live_mapping["robot_map_epoch"] = 1
+    assert not policy({}, fleet, "ground")["zones"]

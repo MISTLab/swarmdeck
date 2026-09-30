@@ -138,7 +138,7 @@ def test_pad_frame_fence_refreshes_without_an_active_explorer(fleet):
     assert not pads(sent)[-1].poses
 
 
-def test_clock_only_update_keeps_pad_but_placement_change_needs_redelivery(fleet):
+def test_clock_and_placement_changes_reproject_without_withdrawal(fleet):
     _, (a, _) = fleet
     zones, sent, _, authority = a
     authority.update(robot_map_epoch=0, solution_order=[2, 0])
@@ -156,7 +156,8 @@ def test_clock_only_update_keeps_pad_but_placement_change_needs_redelivery(fleet
     assert len(pads(sent)[-1].poses) == 1
     authority["T_component_navigation"][0][3] = 10
     zones.tick()
-    assert not pads(sent)[-1].poses
+    assert pads(sent)[-1].poses[0].position.x == -9
+    assert all(msg.poses for msg in pads(sent))
     zones.receive_pads(message(authority={k: authority[k] for k in fields}))
     assert len(pads(sent)[-1].poses) == 1
     authority["solution_order"] = [46, 1]
@@ -188,3 +189,25 @@ def test_legacy_bridge_without_rclpy_ignores_pad_message_and_keeps_session(monke
     asyncio.run(receive())
     assert len(warnings) == 1
     assert stops == [True]
+
+
+def test_stale_authority_keeps_pad_until_explicit_reset(fleet):
+    _, (a, _) = fleet
+    zones, sent, _, authority = a
+    authority.update(robot_map_epoch=0, solution_order=[2, 0])
+    fields = (
+        "mission_id",
+        "component_id",
+        "solution_order",
+        "robot_map_epoch",
+        "navigation_frame",
+        "T_component_navigation",
+    )
+    zones.receive_pads(message(authority={k: authority[k] for k in fields}))
+    zones.authority.value = authority
+    zones.authority.current = lambda: None
+    zones.pads.tick()
+    assert len(pads(sent)[-1].poses) == 1
+    zones.authority.value = None  # explicit reset, not expiry
+    zones.pads.tick()
+    assert not pads(sent)[-1].poses

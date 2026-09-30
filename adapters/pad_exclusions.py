@@ -76,7 +76,8 @@ class PadExclusions:
         if message is None:
             return
         projected = []
-        raw = self.authority.current()
+        # Freshness is not an unlink: value survives expiry and is cleared on reset.
+        raw = getattr(self.authority, "value", self.authority.current())
         token = message["authority"]
         current = token is None or (
             raw is not None
@@ -84,14 +85,22 @@ class PadExclusions:
                 (
                     compatible_solution_orders(raw[k], v)
                     if k == "solution_order"
-                    else raw.get(k) == v
+                    else k == "T_component_navigation" or raw.get(k) == v
                 )
                 for k, v in token.items()
             )
         )
         if current:
             try:
-                if message["frame"] == self.frame:
+                if token is not None:
+                    if message["frame"] != token["navigation_frame"]:
+                        raise ValueError("pad navigation frame unavailable")
+                    selected = authority_for_frame(raw, self.frame)
+                    transform = np.linalg.solve(
+                        np.asarray(selected["T_component_navigation"]),
+                        np.asarray(token["T_component_navigation"]),
+                    )
+                elif message["frame"] == self.frame:
                     transform = np.eye(4)
                 else:
                     if raw is None or message["frame"] != raw["navigation_frame"]:

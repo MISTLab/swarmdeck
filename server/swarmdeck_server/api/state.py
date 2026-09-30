@@ -93,6 +93,8 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
 
     validate_drone_pads(config)
     CONFIG = config
+    for robot in registry.robots.values():
+        robot.pad_suspended_marks = []
 
     mcfg = CONFIG.get("map", {}) or {}
     new_service = type(map_service)()

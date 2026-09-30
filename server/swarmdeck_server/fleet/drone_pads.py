@@ -7,6 +7,7 @@ component/solution as the drone's Home, or an explicit operator mark in
 
 from __future__ import annotations
 
+from copy import deepcopy
 import logging
 import math
 
@@ -117,10 +118,46 @@ def _fleet_specs(fleet, robots):
     return specs
 
 
+def retain_pad_mapping(robot):
+    if robot is None:
+        return None
+    if robot.live_mapping is not None:
+        previous = robot.pad_mapping
+        current = deepcopy(robot.live_mapping)
+        if (
+            previous
+            and previous.get("home")
+            and not current.get("home")
+            and _linked(previous, current)
+            and previous["robot_map_epoch"] == current["robot_map_epoch"]
+        ):
+            current["home"] = deepcopy(previous["home"])
+            current["home"]["T_navigation_home"] = np.linalg.solve(
+                np.asarray(current["T_component_navigation"]),
+                np.asarray(previous["T_component_navigation"])
+                @ np.asarray(previous["home"]["T_navigation_home"]),
+            ).tolist()
+        robot.pad_mapping = current
+    return robot.pad_mapping
+
+
+def suspend_pad_marks(config, robots, robot_id):
+    robot = robots.get(robot_id)
+    if robot is not None:
+        robot.pad_mapping = None
+        robot.pad_suspended_marks = deepcopy(
+            [
+                mark
+                for mark in (config.get("map") or {}).get("drone_pads", [])
+                if mark["robot_id"] == robot_id
+            ]
+        )
+
+
 def pad_exclusions(config, robots, robot_id):
     """A whole-set replacement; an empty set explicitly withdraws every pad."""
     robot = robots[robot_id]
-    live = robot.live_mapping
+    live = retain_pad_mapping(robot)
     frame = (
         live.get("navigation_frame", f"{robot_id}/odom") if live else f"{robot_id}/odom"
     )
@@ -163,7 +200,7 @@ def pad_exclusions(config, robots, robot_id):
             message["authority"] = None
         else:
             source = robots.get(drone_id)
-            drone_live = source.live_mapping if source else None
+            drone_live = retain_pad_mapping(source)
             if _linked(live, drone_live) and drone_live.get("home"):
                 center = (
                     np.linalg.solve(
@@ -177,9 +214,9 @@ def pad_exclusions(config, robots, robot_id):
                 if mark.get("drone_id") != drone_id:
                     continue
                 source = robots.get(mark.get("robot_id"))
-                if source is None:
+                if source is None or mark in source.pad_suspended_marks:
                     continue
-                source_live = source.live_mapping
+                source_live = retain_pad_mapping(source)
                 source_frame = (
                     source_live["navigation_frame"]
                     if source_live
@@ -218,6 +255,24 @@ async def sync_pad_exclusions(state=None):
     for robot_id, robot in list(state.registry.robots.items()):
         previous_command, previous_zones = robot.pad_command, robot.pad_exclusions
         try:
+            marks = (state.CONFIG.get("map") or {}).get("drone_pads", [])
+            robot.pad_suspended_marks = [
+                m for m in robot.pad_suspended_marks if m in marks
+            ]
+            mark_alert = f"drone_pad_mark_{robot_id}"
+            if robot.pad_suspended_marks:
+                frames = ", ".join(
+                    sorted({m["frame"] for m in robot.pad_suspended_marks})
+                )
+                await state.raise_alert(
+                    mark_alert,
+                    "warn",
+                    "drone_pad",
+                    f"Drone pad mark for {frames} suspended after a map reset; re-mark the pad.",
+                    robot_id,
+                )
+            elif mark_alert in state._alerts:
+                await state.clear_alert(mark_alert)
             fleet = state.CONFIG.get("fleet") or {}
             enabled = (fleet.get("drone") or {}).get(
                 "pad_exclusion_enabled"
