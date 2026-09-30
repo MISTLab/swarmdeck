@@ -283,12 +283,18 @@ async def sync_pad_exclusions(state=None):
             )
             ground = platform_spec(robot.robot_type)
             previously_sent = bool(robot.pad_command and robot.pad_command["zones"])
+            aid = f"drone_pad_{robot_id}"
             if (
                 "pad_exclusions" not in robot.capabilities
-                or ground is None
-                or ground.flight
-                or not ((enabled and has_drone) or previously_sent)
+                or ((ground is None or ground.flight) and not robot.pad_hello_pending)
+                or not (
+                    (enabled and has_drone)
+                    or previously_sent
+                    or robot.pad_hello_pending
+                )
             ):
+                if aid in state._alerts:
+                    await state.clear_alert(aid)
                 continue
             command = pad_exclusions(state.CONFIG, state.registry.robots, robot_id)
             robot.pad_exclusions = [
@@ -301,20 +307,15 @@ async def sync_pad_exclusions(state=None):
                 }
                 for z in command["zones"]
             ]
-            ground = platform_spec(robot.robot_type)
-            if command != robot.pad_command and (
-                command["zones"]
-                or robot.pad_command is not None
-                or (ground is not None and ground.flight is None)
-            ):
+            if command != robot.pad_command:
                 if await state.registry.send(robot_id, command):
                     robot.pad_command = command
+                    robot.pad_hello_pending = False
             inside = any(
                 math.hypot(robot.pose["x"] - z["x"], robot.pose["y"] - z["y"])
                 <= z["radius_m"]
                 for z in robot.pad_exclusions
             )
-            aid = f"drone_pad_{robot_id}"
             if (
                 robot.online
                 and robot.pad_retrying

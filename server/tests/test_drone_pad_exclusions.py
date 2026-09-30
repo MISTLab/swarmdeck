@@ -484,3 +484,109 @@ def test_transient_missing_home_does_not_withdraw_last_linked_component_pad():
     assert policy({}, fleet, "ground")["zones"][0]["center"] == [0, 0, 0]
     fleet["drone"].live_mapping["robot_map_epoch"] = 1
     assert not policy({}, fleet, "ground")["zones"]
+
+
+@pytest.mark.parametrize("change", ["disabled", "no_drone", "server_restart"])
+@pytest.mark.parametrize("reconnect_type", ["agilex_bunker", "unknown", "iridia_drone"])
+def test_reconnect_with_inactive_pads_delivers_one_empty_set(change, reconnect_type):
+    import asyncio
+    from swarmdeck_server.fleet.drone_pads import sync_pad_exclusions
+    from swarmdeck_server.fleet.registry import Registry
+
+    reg = Registry()
+    sent, held = [], []
+
+    async def receive(command):
+        sent.append(command)
+        held[:] = command["zones"]
+
+    hello = {
+        "robot_id": "ground",
+        "robot_type": "agilex_bunker",
+        "capabilities": ["pad_exclusions"],
+    }
+    reg.hello(hello, NS(send_json=receive))
+    reg.robots["drone"] = Robot("drone", robot_type="iridia_drone")
+    for robot in reg.robots.values():
+        robot.live_mapping = live(robot.robot_id)
+    state = NS(registry=reg, CONFIG={}, _alerts={})
+    asyncio.run(sync_pad_exclusions(state))
+    assert held
+    reg.disconnect("ground")
+    if change == "disabled":
+        state.CONFIG = {"fleet": {"drone": {"pad_exclusion_enabled": False}}}
+    elif change == "no_drone":
+        reg.remove("drone")
+    else:
+        reg = state.registry = Registry()
+    sent.clear()
+    reg.hello({**hello, "robot_type": reconnect_type}, NS(send_json=receive))
+    asyncio.run(sync_pad_exclusions(state))
+    assert not held
+    assert len(sent) == 1 and sent[0]["zones"] == []
+    for _ in range(2):
+        asyncio.run(sync_pad_exclusions(state))
+    assert len(sent) == 1
+
+
+@pytest.mark.parametrize(
+    "reason", ["incapable", "disabled", "no_drone", "unknown_platform", "drone"]
+)
+def test_unserved_robot_clears_pad_retry_alert(reason):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from swarmdeck_server.fleet.drone_pads import sync_pad_exclusions
+    from swarmdeck_server.fleet.registry import Registry
+
+    reg = Registry()
+    reg.robots = robots()
+    ground = reg.robots["ground"]
+    cfg = {}
+    if reason == "incapable":
+        ground.capabilities = []
+    elif reason == "disabled":
+        cfg = {"fleet": {"drone": {"pad_exclusion_enabled": False}}}
+    elif reason == "no_drone":
+        reg.remove("drone")
+    else:
+        ground.robot_type = (
+            "unknown" if reason == "unknown_platform" else "iridia_drone"
+        )
+    state = NS(registry=reg, CONFIG=cfg, _alerts={"drone_pad_ground": {}})
+    cleared = []
+
+    async def clear(aid):
+        cleared.append(aid)
+        state._alerts.pop(aid)
+
+    state.clear_alert = clear
+    reg.send = AsyncMock(return_value=True)
+    for _ in range(2):
+        asyncio.run(sync_pad_exclusions(state))
+    assert cleared == ["drone_pad_ground"]
+    reg.send.assert_not_called()
+
+
+def test_hello_withdrawal_retries_failed_delivery_until_one_success():
+    import asyncio
+    from unittest.mock import AsyncMock
+    from swarmdeck_server.fleet.drone_pads import sync_pad_exclusions
+    from swarmdeck_server.fleet.registry import Registry
+
+    reg = Registry()
+    robot = reg.hello(
+        {
+            "robot_id": "ground",
+            "robot_type": "agilex_bunker",
+            "capabilities": ["pad_exclusions"],
+        },
+        NS(),
+    )
+    reg.send = AsyncMock(side_effect=[False, True])
+    state = NS(registry=reg, CONFIG={}, _alerts={})
+    asyncio.run(sync_pad_exclusions(state))
+    assert robot.pad_hello_pending and robot.pad_command is None
+    asyncio.run(sync_pad_exclusions(state))
+    assert not robot.pad_hello_pending and robot.pad_command["zones"] == []
+    asyncio.run(sync_pad_exclusions(state))
+    assert reg.send.call_count == 2

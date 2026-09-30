@@ -69,6 +69,8 @@ class Robot:
     home_pose: dict[str, float] | None = None
     pad_exclusions: list[dict] = field(default_factory=list)
     pad_command: dict | None = None
+    # A reconnecting adapter may retain pads unknown to this server process.
+    pad_hello_pending: bool = False
     # Pad placement outlives telemetry freshness, but never an explicit reset.
     pad_mapping: dict | None = None
     pad_suspended_marks: list[dict] = field(default_factory=list)
@@ -223,6 +225,7 @@ class Registry:
         r.last_seen = time.monotonic()
         r.live_mapping = None
         r.pad_command = None
+        r.pad_hello_pending = "pad_exclusions" in r.capabilities
         r.pad_exclusions = []
         r.pad_retrying = False
         r.peer_slam = None

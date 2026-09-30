@@ -65,6 +65,10 @@ Only capable adapters receive pads: ROS 2 adapters advertise `pad_exclusions`
 after constructing their terrain/pad publisher. Normal delivery requires the
 switch enabled and a configured/registered drone. A previously protected
 capable adapter still receives one empty withdrawal when disabled or removed.
+Every capable adapter also receives one current set on hello (empty when no pad
+applies), because it may retain protection unknown to this server process.
+Failed delivery is retried until successful; subsequent ticks do not repeat it.
+Retry alerts are cleared for robots excluded from pad service.
 Unexpected pad messages cannot tear down legacy ROS 1 sessions.
 
 The server sends a whole-set `pad_exclusions` websocket message with `frame`,
