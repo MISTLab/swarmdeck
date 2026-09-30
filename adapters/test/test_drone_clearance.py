@@ -430,3 +430,18 @@ def test_the_miss_width_is_the_lidars_noise():
 
     assert LIDAR_RANGE_NOISE_M == 0.03
     assert 2.0 * LIDAR_RANGE_NOISE_M <= MISS_WIDTH_M <= 2.5 * LIDAR_RANGE_NOISE_M
+
+
+def test_a_low_obstacle_beside_a_site_blocks_its_take_off_space():
+    """Review r0 I3: a 0.35 m obstacle 1.2 m beside a site lies in the live
+    take-off check's band (over ground + 0.3 m) though its top is in the
+    [0.2, 0.4) row. The remembered hit's height decides, as live."""
+    from adapters.drone_clearance import takeoff_space_clear
+
+    xs, ys = np.meshgrid(np.arange(1.1, 1.3, 0.05), np.arange(-0.1, 0.1, 0.05))
+    box_top = np.column_stack([xs.ravel(), ys.ravel(), np.full(xs.size, 0.35)])
+    cells = seen(floor(z=0.0), box_top, sensor=(0.0, 0.0, 1.3))
+    assert not takeoff_space_clear(cells, 0.0, 0.0, 0.0, 1.2, 1.755)
+    # Hits below the band (a 0.25 m kerb) are the live check's too: clear.
+    kerb = seen(floor(z=0.0), box_top - (0.0, 0.0, 0.1), sensor=(0.0, 0.0, 1.3))
+    assert takeoff_space_clear(kerb, 0.0, 0.0, 0.0, 1.2, 1.755)

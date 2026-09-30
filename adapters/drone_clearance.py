@@ -55,9 +55,12 @@ from adapters.ray_clearing import (
 _OFFSET = 1 << 20
 _BITS = 21
 _MASK = (1 << _BITS) - 1
-# A cell and its 26 neighbours.
+# The cells a hit protects from misses: its own, its 8 neighbours in its row
+# and the 9 in the row below. Not the row above: a floor hit would keep a
+# robot's lowest remembered hits (0.2-0.4 m, in the take-off band, review r0
+# I3) forever. A wall between rings is still protected by the hits above.
 _NEIGHBOURS = np.array(
-    [(i, j, k) for i in (-1, 0, 1) for j in (-1, 0, 1) for k in (-1, 0, 1)],
+    [(i, j, k) for i in (-1, 0, 1) for j in (-1, 0, 1) for k in (-1, 0)],
     dtype=np.int64,
 )
 
@@ -442,13 +445,17 @@ def takeoff_space_clear(
     height_m: float,
     radius_m: float,
 ) -> bool:
-    """No remembered cell in the space a take-off from (x, y) on ground
-    `ground_z` must find clear (landing_ground.space_above_clear on the live
-    scan): within `radius_m`, from 0.3 m over the ground to 0.5 m over the
-    take-off height. Only cells wholly above the 0.3 m: the row next to the
-    floor keeps its hits from the floor's neighbours (ray clearing) and is
-    left to the live check at take-off."""
-    low = ground_z + 0.3 + cells.cell_m / 2.0 - _TOLERANCE_M
-    high = ground_z + height_m + 0.5 + cells.cell_m / 2.0
-    middle, half = (low + high) / 2.0, (high - low) / 2.0
-    return not len(cells.near(x, y, middle, radius_m, half))
+    """No remembered hit in the space a take-off from (x, y) on ground
+    `ground_z` must find clear, as the live check does it
+    (landing_ground.space_above_clear): within `radius_m` horizontally,
+    over 0.3 m above the ground and up to 0.5 m over the take-off height.
+    By the cells' remembered hits, not their centres (review r0 I3: a
+    0.35 m obstacle's cell, [0.2, 0.4), used to be left out)."""
+    hits = cells._hits
+    if not len(hits):
+        return True
+    near = (np.hypot(hits[:, 0] - x, hits[:, 1] - y) <= radius_m) & (
+        hits[:, 2] > ground_z + 0.3
+    )
+    near &= hits[:, 2] <= ground_z + height_m + 0.5
+    return not bool(np.any(near))

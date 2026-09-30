@@ -711,8 +711,11 @@ MGG's maps are (`adapters/ray_clearing.py`):
   noise (0.03 m). Passing through a cell's 0.2 m voxel is not enough: a ring
   0.185 m under an unchanged overhang, through its voxel, used to erase it
   (review r0, I1).
-- A cell or column the scan hit, or whose neighbour it hit (26 neighbours
-  for cells, 8 for columns, at the column's top height), takes no miss.
+- A cell or column the scan hit, or whose neighbour it hit, takes no miss:
+  for cells, the 8 neighbours in its row and the 9 in the row above it (a
+  hit protects its row and the one below, never the one above, so a floor
+  hit does not keep a robot's lowest hits in the take-off band); for
+  columns, the 8 around it at its top's height.
   Three scans with a miss and no hit clear a cell (`RAY_MISSES_TO_CLEAR`);
   a hit resets the count. A column's top then takes the fresh return
   there, or none: unobserved, never assumed.
@@ -1116,8 +1119,9 @@ drone landed on the first safe spot of a 3 m search, 1.2 m off the pad and
 return home now lands only on a site the adapter finds within 1 m of the
 pad (`DroneBridge._home_landing_site`), on the pad's level (within 0.1 m:
 not on a robot's back), with no remembered obstacle in its take-off space
-(within the 1.755 m take-off radius, from 0.3 m over the ground to 0.5 m
-over the take-off height; `drone_clearance.takeoff_space_clear`). A robot
+(no remembered hit within the 1.755 m take-off radius, over 0.3 m above
+the ground and up to 0.5 m over the take-off height, as the live check
+counts returns; `drone_clearance.takeoff_space_clear`). A robot
 standing there is in the maps by its current hits, so no site next to it is
 chosen; once it has left, ray clearing frees the pad.
 
