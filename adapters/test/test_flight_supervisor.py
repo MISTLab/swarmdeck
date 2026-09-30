@@ -1284,3 +1284,30 @@ def test_an_unchecked_approach_over_a_home_site_keeps_its_qualification():
     )
     assert sup.state == EMERGENCY_LANDING
     assert sup._landing_site == (0.3, 0.0, 0.0) and sup._recharge_authorized
+
+
+def test_a_checked_unqualified_approach_promoted_at_critical_lands_without_recharge():
+    """Review r3, choice 1: a checked approach to a site that is not a home
+    site is kept at the critical level, and its touchdown, even by the pad,
+    recharges nothing."""
+    sup = supervisor(auto_relaunch=True)
+    t = fly(sup)
+    site = LandingCheck(True, 0.6, 0.0, 0.0)
+    sup.land(
+        inputs(t, pose=(0.0, 0, 1.3, 0)), site, qualified=False, approach_checked=True
+    )
+    sup.battery.charge = 0.02
+    x, z = 0.0, 1.3
+    for _ in range(400):
+        t += 0.2
+        x = min(0.6, x + 0.1)
+        actions = sup.tick(inputs(t, pose=(x, 0, z, 0), armed=True))
+        if holds(actions):
+            hold = holds(actions)[0]
+            assert (hold.x, hold.y) == (0.6, 0.0)
+            z = max(GROUND, hold.z)
+        if Arm(False) in actions:
+            break
+    assert sup.state == LANDED
+    assert sup.battery.recharge_remaining_s(t) is None
+    assert "no_recharge" in [a.code for a in sup.alerts()]
