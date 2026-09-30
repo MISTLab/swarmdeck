@@ -563,3 +563,30 @@ def test_the_judge_reports_the_flags_but_fails_on_the_criteria_only():
     run.insert(6, blocked(state(40, "robot_4", 60.0, flight("flying"))))
     result = judge(run)
     assert result["flags"] and not report.report_failures(result)
+
+
+def swapped(record, pct):
+    record["flight"]["battery_pct"] = pct
+    return record
+
+
+def test_an_instant_battery_swap_is_a_recharge():
+    """Review r0 M1: with recharge_s 0 the battery is full at touchdown and
+    no countdown is ever recorded; that is a recharge, not its absence."""
+    run = [
+        swapped(state(0, "robot_4", 0.0, flight("flying")), 20.0),
+        swapped(state(10, "robot_4", 0.0, flight("landing")), 19.5),
+        swapped(state(20, "robot_4", 0.0, flight("landed")), 100.0),
+        swapped(state(22, "robot_4", 0.0, flight("taking_off")), 100.0),
+    ]
+    assert report.drone_flags(run, "robot_4")["landed_without_recharge"] == []
+    assert report.relaunched_after_recharge(run, "robot_4")
+
+
+def test_a_landing_whose_battery_stays_low_is_still_flagged():
+    run = [
+        swapped(state(0, "robot_4", 0.0, flight("flying")), 20.0),
+        swapped(state(20, "robot_4", 0.0, flight("landed")), 19.4),
+        swapped(state(40, "robot_4", 0.0, flight("landed")), 19.4),
+    ]
+    assert report.drone_flags(run, "robot_4")["landed_without_recharge"]

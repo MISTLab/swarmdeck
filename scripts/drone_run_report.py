@@ -173,14 +173,41 @@ def landings(records, robot_id) -> list[dict]:
     return out
 
 
+# A battery at or over this on the ground has been recharged: with
+# `recharge_s` 0 the swap is instant, the battery full at touchdown and no
+# countdown ever recorded (review r0 M1).
+SWAPPED_PCT = 99.5
+
+
+def _swapped(flight, before_pct) -> bool:
+    """A battery full on the ground after landing lower: an instant swap."""
+    pct = flight.get("battery_pct")
+    return (
+        isinstance(pct, (int, float))
+        and isinstance(before_pct, (int, float))
+        and pct >= SWAPPED_PCT > before_pct
+    )
+
+
+def _recharged(flight, before_pct) -> bool:
+    """Evidence of a recharge in a landed record: a countdown, or a swap."""
+    return flight.get("recharge_remaining_s") is not None or _swapped(
+        flight, before_pct
+    )
+
+
 def relaunched_after_recharge(records, robot_id) -> bool:
-    """A take-off after a recharge. taking_off lasts at least the climb and
-    the 2 s hold (3.5 s to 1.2 m), which a 1 Hz recording sees."""
+    """A take-off after a recharge (a countdown, or an instant swap).
+    taking_off lasts at least the climb and the 2 s hold (3.5 s to 1.2 m),
+    which a 1 Hz recording sees."""
     recharging = False
+    airborne_pct = None
     for _t, flight in _states(records, robot_id):
-        if (
-            flight["state"] == "landed"
-            and (flight.get("recharge_remaining_s") or 0) > 0
+        if flight["state"] != "landed":
+            airborne_pct = flight.get("battery_pct", airborne_pct)
+        if flight["state"] == "landed" and (
+            (flight.get("recharge_remaining_s") or 0) > 0
+            or _swapped(flight, airborne_pct)
         ):
             recharging = True
         if recharging and flight["state"] == "taking_off":
@@ -196,7 +223,7 @@ def drone_flags(records, robot_id) -> dict:
     `no_recharge` alert if raised. Reported, never failed: the criteria
     already fail the run these lead to."""
     blocked, landed = [], []
-    since = previous = stretch = None
+    since = previous = stretch = airborne_pct = None
     for record in _of(records, robot_id):
         flight = record.get("flight")
         if not isinstance(flight, dict):
@@ -215,12 +242,13 @@ def drone_flags(records, robot_id) -> dict:
             stretch = {"record": record, "recharged": False, "alert": None}
             landed.append(stretch)
         if state == "landed" and stretch is not None:
-            if flight.get("recharge_remaining_s") is not None:
+            if _recharged(flight, airborne_pct):
                 stretch["recharged"] = True
             if "no_recharge" in codes:
                 stretch["alert"] = "no_recharge"
         elif state != "landed":
             stretch = None
+            airborne_pct = flight.get("battery_pct", airborne_pct)
         previous = state
         last = record
     if since is not None:

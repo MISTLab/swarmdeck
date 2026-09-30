@@ -1205,7 +1205,10 @@ It also flags, without failing on them, what went wrong silently in run
 drone-3mps (diag-drone3): `blocked_airborne`, each stretch of exploration
 `blocked` while the drone hovered (`flying`), with its length in simulated
 seconds; and `landed_without_recharge`, each touchdown after which no
-recharge started, with the `no_recharge` alert if raised. `flags` lists them
+recharge started, with the `no_recharge` alert if raised. A recharge is a
+countdown (`recharge_remaining_s`), or with `recharge_s` 0 an instant swap:
+the battery at 99.5 % or more on the ground after landing lower (review r0
+M1). The relaunch criterion counts both. `flags` lists them
 as text; on run drone-3mps: "blocked while airborne for 546 s (from sim
 219.0 s)" and "landed with no recharge (sim 776.0 s)". `tools/sim_trial.py`
 writes the same per drone (`start.json`'s `drones`) to `metrics.json`'s
