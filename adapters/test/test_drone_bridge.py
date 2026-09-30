@@ -733,7 +733,7 @@ def test_an_automatic_restart_that_never_starts_counts_as_a_retry(
     alert = next(
         a for a in bridge.supervisor.alerts() if a.code == "exploration_blocked"
     )
-    assert "did not start" in alert.message
+    assert "did not get exploring" in alert.message
     clock[0] += BLOCKED_HOLD_S
     bridge._flight_tick()
     assert bridge._request_start.call_count == 2
@@ -809,6 +809,74 @@ def test_a_remembered_platform_overhead_is_no_site_for_a_critical_landing(
     sup = bridge.supervisor
     assert sup.state == drone_module.EMERGENCY_LANDING
     assert sup._landing_site[:2] == (0.0, 0.0)
+
+
+def test_a_restart_ended_by_an_empty_path_is_its_own_not_a_takeover(
+    drone_module, sim_module, monkeypatch
+):
+    """Review r2 I1: the automatic start succeeded (a new goal generation),
+    then MGG's empty path stopped exploration before the next tick, its
+    terminal status never following. That is the restart's own lifecycle:
+    the deadline still spends the retry and the next hold follows."""
+    from adapters.drone_blocked import BLOCKED_HOLD_S, BLOCKED_RESTART_S
+
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = with_mgg(make_bridge(drone_module, sim_module))
+    explorer, _status, empty_path = real_exploration(bridge)
+    bridge.exploration = explorer
+    # A start takes the drone's goal (MggExploration.start: cancel_goal).
+    explorer.bridge.cancel_goal.side_effect = bridge._cancel_nav
+    explorer.start()
+    explorer.stop(status="blocked")
+    bridge._flight_tick()  # the hold
+    clock[0] += BLOCKED_HOLD_S
+    generation = bridge._goal_generation
+    bridge._flight_tick()  # the restart: MGG accepts the start
+    assert explorer.active and bridge._blocked_retry.retries == 1
+    assert bridge._goal_generation != generation
+    empty_path(stamp_s=2)  # before the next tick; no status ever follows
+    assert not explorer.active and explorer.end_state().awaiting_terminal
+    clock[0] += 0.2
+    bridge._flight_tick()
+    assert bridge._blocked_restart is not None  # not taken for a takeover
+    clock[0] += BLOCKED_RESTART_S
+    bridge._flight_tick()
+    alert = next(
+        a for a in bridge.supervisor.alerts() if a.code == "exploration_blocked"
+    )
+    assert "retry 2 of 3" in alert.message  # spent; the next hold
+    starts = explorer.start_client.call_async.call_count
+    for _ in range(int((BLOCKED_HOLD_S + 30.0) / 0.2)):
+        clock[0] += 0.2
+        bridge._flight_tick()
+    assert explorer.start_client.call_async.call_count == starts + 1
+    assert bridge._blocked_retry.retries == 2
+
+
+def test_an_operator_stop_after_the_restarts_empty_path_is_still_a_takeover(
+    drone_module, sim_module, monkeypatch
+):
+    from adapters.drone_blocked import BLOCKED_HOLD_S, BLOCKED_RESTART_S
+
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = with_mgg(make_bridge(drone_module, sim_module))
+    explorer, _status, empty_path = real_exploration(bridge)
+    bridge.exploration = explorer
+    explorer.bridge.cancel_goal.side_effect = bridge._cancel_nav
+    explorer.start()
+    explorer.stop(status="blocked")
+    bridge._flight_tick()
+    clock[0] += BLOCKED_HOLD_S
+    bridge._flight_tick()  # the restart
+    empty_path(stamp_s=2)
+    bridge.stop()  # the operator
+    starts = explorer.start_client.call_async.call_count
+    for _ in range(int((BLOCKED_RESTART_S + 3 * BLOCKED_HOLD_S) / 0.2)):
+        clock[0] += 0.2
+        bridge._flight_tick()
+    assert bridge._blocked_restart is None
+    assert explorer.start_client.call_async.call_count == starts
+    assert not explorer.active
 
 
 def test_a_failed_flight_route_during_exploration_arms_no_ground_escape(

@@ -1583,7 +1583,11 @@ class DroneBridge(RobotBridge):
             # It started (its own start may have taken a new goal generation).
             self._blocked_restart = restart = None
         if restart is not None and (
-            restart[2] != self._goal_generation
+            # A goal generation the restart's own exploration took (its
+            # start, or an empty path's stop) is still the restart's
+            # (review r2 I1); any other change is a takeover.
+            self._goal_generation
+            not in (restart[2], getattr(exploration, "own_goal_generation", None))
             or supervisor.state != FLYING
             or supervisor.operator_task is not None
             or self._region is not None
@@ -1612,8 +1616,8 @@ class DroneBridge(RobotBridge):
                 self._blocked_restarts_failed += 1
                 self._blocked_restart_failed = (ends.ended, self._goal_generation)
                 message = (
-                    f"Exploration blocked: the restart did not start within "
-                    f"{BLOCKED_RESTART_S:.0f} s (retry {policy.retries} of "
+                    f"Exploration blocked: the restart did not get exploring "
+                    f"within {BLOCKED_RESTART_S:.0f} s (retry {policy.retries} of "
                     f"{policy.max_retries})"
                 )
                 supervisor._alert("exploration_blocked", "warn", message)
@@ -1653,8 +1657,8 @@ class DroneBridge(RobotBridge):
                 f"(retry {policy.retries + 1} of {policy.max_retries})"
             )
             message = (
-                f"Exploration blocked: the restart did not start within "
-                f"{BLOCKED_RESTART_S:.0f} s; {then}"
+                f"Exploration blocked: the restart did not get exploring "
+                f"within {BLOCKED_RESTART_S:.0f} s; {then}"
                 if restart_failed
                 else f"Exploration blocked ({reason}); {then}"
             )
