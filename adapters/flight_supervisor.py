@@ -703,6 +703,8 @@ class FlightSupervisor:
             if ground is not None
             else -math.inf
         )
+        # Never an ascent, whatever ground the site claims (review r1 I2).
+        floor = min(floor, z)
         z_next = max(floor, z_set - self.config.descent_mps * dt)
         actions = [self._hold(site_x, site_y, z_next, yaw_set)]
         touching = (

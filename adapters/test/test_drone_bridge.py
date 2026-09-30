@@ -792,6 +792,25 @@ def test_leaving_flight_during_a_restart_invalidates_it(
     assert bridge._blocked_restarts_failed == 0
 
 
+def test_a_remembered_platform_overhead_is_no_site_for_a_critical_landing(
+    drone_module, sim_module
+):
+    """Review r1 I2: a platform top seen from above (z 1.8) stayed in the
+    ground map; back under it at 1.3 m, the emergency search took it, and
+    the descent commanded an ascent. Its ground must be below the drone."""
+    bridge = make_bridge(drone_module, sim_module, state=RETURNING)
+    bridge.supervisor._holding_home = True
+    bridge.supervisor.battery.charge = 0.02
+    xs, ys = np.meshgrid(np.arange(1.0, 2.6, 0.05), np.arange(-0.8, 0.8, 0.05))
+    platform = np.column_stack([xs.ravel(), ys.ravel(), np.full(xs.size, 1.8)])
+    bridge.ground.add_points(platform, (1.8, 0.0, 2.8))
+    bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "z": 1.3, "yaw": 0.0}
+    bridge._flight_tick()
+    sup = bridge.supervisor
+    assert sup.state == drone_module.EMERGENCY_LANDING
+    assert sup._landing_site[:2] == (0.0, 0.0)
+
+
 def test_a_failed_flight_route_during_exploration_arms_no_ground_escape(
     drone_module, sim_module
 ):

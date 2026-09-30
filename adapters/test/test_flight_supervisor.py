@@ -1207,3 +1207,16 @@ def test_an_unqualified_landing_by_the_pad_never_recharges():
         assert "not on a qualified home site" in alert.message
         sup.takeoff(inputs(t), True)
         assert "no_recharge" not in [a.code for a in sup.alerts()]
+
+
+def test_a_descent_never_commands_an_ascent():
+    """Review r1 I2: a site's ground above the drone put the descent's
+    floor over it; the floor is clamped to the drone's height."""
+    sup = supervisor()
+    t = fly(sup)
+    sup.battery.charge = 0.02
+    high = LandingCheck(True, 0.0, 0.0, 1.8)
+    sup._emergency(inputs(t, pose=(0.0, 0, 1.3, 0)), "test", site=high)
+    for k in range(10):
+        actions = sup.tick(inputs(t + 0.2 * (k + 1), pose=(0.0, 0, 1.3, 0), armed=True))
+        assert holds(actions)[0].z <= 1.3

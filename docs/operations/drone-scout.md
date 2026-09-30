@@ -1153,7 +1153,11 @@ chosen; once it has left, ray clearing frees the pad.
   none. The approach is checked at the drone's current altitude: the body
   (footprint radius + 0.2 m) swept along the straight line, from 0.2 m under
   its underside to 0.2 m over it, must meet no remembered hit and no return
-  of the live scan. The drone then flies there level, holding its altitude,
+  of the live scan. The site's ground must also lie at least 0.3 m under
+  the drone's underside (`SITE_BELOW_MARGIN_M`), so a platform remembered
+  from above, with the drone now under it, is never chosen (review r1 I2).
+  A descent never commands a climb: its floor is at most the drone's
+  height. The drone then flies there level, holding its altitude,
   and descends only once over the site. If it is not there within 10 s
   (`EMERGENCY_APPROACH_S`), it descends where it is (review r0 C1).
 - Only a qualified home landing recharges (and relaunches): one on a site

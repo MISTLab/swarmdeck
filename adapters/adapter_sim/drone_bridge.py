@@ -183,6 +183,9 @@ WALL_CLEARANCE_M = 1.0
 # A home landing site is on the pad's level: within the landing check's
 # flatness tolerance of the ground the drone took off from there.
 HOME_LEVEL_TOLERANCE_M = 0.1
+# A landing site's ground lies at least this far under the drone's underside
+# (a level approach, then a vertical descent onto it).
+SITE_BELOW_MARGIN_M = 0.3
 # A scouting route cut before a seen wall with less than this left is
 # refused unflown: the hop would not see more than the drone sees now.
 MIN_CUT_ROUTE_M = 1.0
@@ -798,14 +801,26 @@ class DroneBridge(RobotBridge):
                 return False
         return True
 
+    def _under_the_drone(self, site, z: float) -> str | None:
+        """Why `site` cannot be reached by a level approach at base_link
+        height `z` and a vertical descent, or None: its ground must lie
+        SITE_BELOW_MARGIN_M under the drone's underside (review r1 I2: a
+        platform remembered from above, the drone now under it)."""
+        underside = z - self.flight_config.base_height_m
+        if site.ground_z is None or site.ground_z > underside - SITE_BELOW_MARGIN_M:
+            return "its ground is not below the drone"
+        return None
+
     def _away_landing_site(self, x: float, y: float, z: float):
         """A critical landing's nearest safe site that the drone can reach
         flying level from where it is (review r0 C1)."""
 
         def accept(site):
-            if self._approach_clear((x, y, z), site):
-                return None
-            return "the level approach to it is blocked"
+            return self._under_the_drone(site, z) or (
+                None
+                if self._approach_clear((x, y, z), site)
+                else "the level approach to it is blocked"
+            )
 
         return nearest_safe_site(
             self.ground, x, y, self.flight_config.footprint_radius_m, accept=accept
@@ -838,8 +853,12 @@ class DroneBridge(RobotBridge):
             radius,
         ):
             return f"obstacles seen within {radius:.2f} m of the take-off"
-        if approach_from is not None and not self._approach_clear(approach_from, site):
-            return "the level approach to it is blocked"
+        if approach_from is not None:
+            below = self._under_the_drone(site, approach_from[2])
+            if below is not None:
+                return below
+            if not self._approach_clear(approach_from, site):
+                return "the level approach to it is blocked"
         return None
 
     def _qualifies_as_home(self, site) -> bool:
