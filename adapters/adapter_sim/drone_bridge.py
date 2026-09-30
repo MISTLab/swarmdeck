@@ -108,7 +108,7 @@ from sensor_msgs.msg import PointCloud2
 from std_msgs.msg import Bool, Empty, Float64, String
 
 from adapter_sim import RobotBridge
-from adapters.drone_battery import DroneBattery, flight_reach_m
+from adapters.drone_battery import NO_ACTION, DroneBattery, flight_reach_m
 from adapters.drone_config import (
     DroneConfig,
     MIN_SCOUT_BAND_WIDTH_M,
@@ -116,6 +116,7 @@ from adapters.drone_config import (
 )
 from adapters.drone_teleop import TeleopSetpoint, teleop_command
 from adapters.drone_retreat import BreadcrumbRetreat
+from adapters.drone_blocked import HOLD, RETRY, RETURN, BlockedExplorationRetry
 from adapters.ego_link import LegacyEgoLink, OrderedEgoLink
 from adapters.ego_route import ARRIVED, EGO_STARTING, FAILED, NEXT, EgoRoute
 from adapters.ego_route import MAX_GOAL_RESENDS
@@ -433,6 +434,9 @@ class DroneBridge(RobotBridge):
         self._setpoint_status: str | None = None
         self._waiting_since: float | None = None
         self._last_landed_clear: tuple[float, bool] | None = None
+        # Blocked exploration while airborne: retry, then return.
+        self._blocked_retry = BlockedExplorationRetry()
+        self._blocked_generation: int | None = None
         # On the pad: out of the auction until a take-off rejoins it.
         self.in_fleet = False
         self._pad: tuple[float, float, float] | None = None
@@ -1448,11 +1452,79 @@ class DroneBridge(RobotBridge):
                 )
             actions += self._resume_interrupted_return(inputs)
             actions += self._region_step(inputs, now)
+            actions += self._blocked_step(inputs, now)
             self._apply(actions)
             self._pump_start(now)
             self._rejoin_if_exploring()
             self._update_reach(now, inputs)
         self._probe_home_route(now)
+
+    def _blocked_step(self, inputs: FlightInputs, now: float):
+        """Exploration blocked while flying (adapters/drone_blocked.py):
+        hold, retry with a fresh MGG plan, and after the retries return
+        home. Only while nothing else has the drone: no operator task, goal
+        or teleop since the block, and a battery verdict of no action."""
+        exploration = getattr(self, "exploration", None)
+        policy = getattr(self, "_blocked_retry", None)
+        if exploration is None or policy is None:
+            return []
+        supervisor = self.supervisor
+        if supervisor.state == LANDED:
+            policy.progressed()
+        ends = exploration.end_state()
+        blocked = (
+            not ends.active
+            and getattr(exploration, "status", None) == "blocked"
+            and self._start_retry is None
+        )
+        if not blocked:
+            self._blocked_generation = None
+            if ends.active:
+                supervisor._clear("exploration_blocked")
+        verdict = supervisor._verdict
+        may_act = (
+            supervisor.state == FLYING
+            and supervisor.operator_task is None
+            and self._region is None
+            and self.nav_status != "active"
+            and not self._teleop_in_progress()
+            and (verdict is None or verdict.action == NO_ACTION)
+            and self._blocked_generation in (None, self._goal_generation)
+        )
+        outcome = policy.step(now, blocked=blocked, block=ends.ended, may_act=may_act)
+        reason = getattr(exploration, "reason", None) or "reason unavailable"
+        log = self.node.get_logger()
+        if outcome == HOLD:
+            self._blocked_generation = self._goal_generation
+            if policy.retries < policy.max_retries:
+                then = (
+                    f"a fresh MGG plan in {policy.hold_s:.0f} s "
+                    f"(retry {policy.retries + 1} of {policy.max_retries})"
+                )
+            else:
+                then = f"returning home in {policy.hold_s:.0f} s"
+            message = f"Exploration blocked ({reason}); {then}"
+            supervisor._alert("exploration_blocked", "warn", message)
+            log.warn(f"[{self.id}] {message}")
+            return []
+        if outcome == RETRY:
+            self._blocked_generation = None
+            message = (
+                f"Exploration blocked: asking MGG for a fresh plan "
+                f"(retry {policy.retries} of {policy.max_retries})"
+            )
+            supervisor._alert("exploration_blocked", "warn", message)
+            log.warn(f"[{self.id}] {message}")
+            return [StartExploration()]
+        if outcome == RETURN:
+            self._blocked_generation = None
+            supervisor._clear("exploration_blocked")
+            log.warn(
+                f"[{self.id}] exploration blocked after {policy.max_retries} "
+                f"retries ({reason}); returning home"
+            )
+            return supervisor.blocked_return(inputs, reason)
+        return []
 
     def flight_home_goal(self, goal):
         """Objective-planning hook: the home a drone flies to is its pad at
@@ -1874,6 +1946,9 @@ class DroneBridge(RobotBridge):
         exploration = getattr(self, "exploration", None)
         if exploration is not None:
             exploration.controller_finished()
+        policy = getattr(self, "_blocked_retry", None)
+        if status == "succeeded" and objective == "explore" and policy is not None:
+            policy.progressed()
         if objective == "return_home":
             self._return_generation = None
             inputs = self._flight_inputs(time.monotonic())

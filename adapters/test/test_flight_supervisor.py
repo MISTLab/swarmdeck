@@ -1061,3 +1061,24 @@ def test_a_landing_arriving_at_speed_settles_over_the_site_before_descending():
     assert holds(fast)[0].z == pytest.approx(1.3)
     slow = sup.tick(inputs(t + 0.4, pose=(0, 0, 1.3, 0), armed=True, speed_mps=0.1))
     assert holds(slow)[0].z < 1.3
+
+
+def test_a_blocked_return_flies_home_and_explores_again_after_the_relaunch():
+    """Operator ruling after diag-drone3 §1.5: blocked exploration is
+    retried, then the drone returns home; after the recharge and the
+    relaunch it explores again, with a fresh map."""
+    sup = supervisor()
+    t = fly(sup)
+    actions = sup.blocked_return(inputs(t, pose=(10, 0, 1.3, 0)), "no route")
+    assert sup.state == RETURNING
+    assert FlyHome() in actions and StopExploration() in actions
+    assert LeaveFleet() in actions
+    alert = next(a for a in sup.alerts() if a.code == "blocked_return")
+    assert "no route" in alert.message
+    assert sup._resume_exploration
+
+
+def test_a_blocked_return_is_only_from_flying():
+    sup = supervisor()
+    assert sup.blocked_return(inputs(0.0), "x") == []
+    assert sup.state == LANDED

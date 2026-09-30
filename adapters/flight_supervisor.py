@@ -316,6 +316,24 @@ class FlightSupervisor:
             return None, []
         return self.route_refusal("return_home") or "not flying", []
 
+    def blocked_return(self, inputs: FlightInputs, why: str):
+        """Exploration stayed blocked after its retries (adapters/
+        drone_blocked.py): fly home and land. Exploring resumes after the
+        recharge and relaunch, from a fresh map."""
+        if self.state != FLYING:
+            return []
+        self._resume_exploration = True
+        self._holding_home = False
+        self._return_attempts = 0
+        self.operator_task = None
+        self._machine.go(RETURNING, inputs.now)
+        self._alert(
+            "blocked_return",
+            "warn",
+            f"Exploration blocked after its retries ({why}): returning home",
+        )
+        return [StopExploration(), LeaveFleet(), FlyHome()]
+
     def stop(self, inputs: FlightInputs):
         """Hover in place. Never cuts the motors. Ends an operator task.
 
@@ -657,6 +675,8 @@ class FlightSupervisor:
             "collision",
             "emergency_landing",
             "low_battery_return",
+            "blocked_return",
+            "exploration_blocked",
             "battery_margin",
             "setpoints_lost",
             "return_retry",

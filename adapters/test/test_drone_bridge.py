@@ -98,6 +98,10 @@ def make_bridge(drone_module, sim_module, state=FLYING):
     bridge._region = None
     bridge._awaited_since = None
     bridge._start_retry = None
+    from adapters.drone_blocked import BlockedExplorationRetry
+
+    bridge._blocked_retry = BlockedExplorationRetry()
+    bridge._blocked_generation = None
     # Every bridge that leaves the fleet or ticks the flight reaches MGG's
     # services and the reach topic.
     for name in (
@@ -492,6 +496,97 @@ def test_the_bridge_feeds_home_sites_to_a_drone_holding_at_home(
     assert isinstance(seen[0].home_site, LandingCheck) and seen[0].home_site.safe
     assert seen[0].away_site is not None
     assert bridge.supervisor.state == LANDING
+
+
+def blocked_exploration(ended=5):
+    from adapters.exploration import ExplorationEnds
+
+    exploration = MagicMock()
+    exploration.active = False
+    exploration.status = "blocked"
+    exploration.reason = (
+        "controller recovery exhausted after 3 failed movement attempts"
+    )
+    exploration.end_state.return_value = ExplorationEnds(
+        False, False, ended, ("blocked", None, False)
+    )
+    return exploration
+
+
+def blocked_rig(drone_module, sim_module, monkeypatch):
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.exploration = blocked_exploration()
+    bridge._request_start = MagicMock()
+    return clock, bridge
+
+
+def test_blocked_airborne_exploration_holds_then_asks_mgg_again(
+    drone_module, sim_module, monkeypatch
+):
+    """Operator ruling after diag-drone3 §1.5: hold 45 s, then a fresh MGG
+    plan; each step logged and alerted."""
+    from adapters.drone_blocked import BLOCKED_HOLD_S
+
+    clock, bridge = blocked_rig(drone_module, sim_module, monkeypatch)
+    bridge._flight_tick()
+    alert = next(
+        a for a in bridge.supervisor.alerts() if a.code == "exploration_blocked"
+    )
+    assert "retry 1 of 3" in alert.message
+    bridge._request_start.assert_not_called()
+    clock[0] += BLOCKED_HOLD_S
+    bridge._flight_tick()
+    bridge._request_start.assert_called_once()
+    assert bridge.supervisor.state == FLYING
+    logged = " ".join(str(c) for c in bridge.node.get_logger().warn.call_args_list)
+    assert "exploration blocked" in logged.lower()
+
+
+def test_blocked_exploration_after_its_retries_returns_home(
+    drone_module, sim_module, monkeypatch
+):
+    from adapters.drone_blocked import BLOCKED_HOLD_S
+
+    clock, bridge = blocked_rig(drone_module, sim_module, monkeypatch)
+    bridge._blocked_retry.retries = 3
+    bridge._flight_tick()
+    clock[0] += BLOCKED_HOLD_S
+    bridge._flight_tick()
+    bridge._request_start.assert_not_called()
+    assert bridge.supervisor.state == RETURNING
+    assert "blocked_return" in [a.code for a in bridge.supervisor.alerts()]
+
+
+def test_an_operator_goal_while_blocked_takes_precedence(
+    drone_module, sim_module, monkeypatch
+):
+    from adapters.drone_blocked import BLOCKED_HOLD_S
+
+    clock, bridge = blocked_rig(drone_module, sim_module, monkeypatch)
+    bridge._flight_tick()
+    bridge._goal_generation += 1  # the operator's goal, flown and done
+    bridge.nav_status = "succeeded"
+    for _ in range(3):
+        clock[0] += BLOCKED_HOLD_S
+        bridge._flight_tick()
+    bridge._request_start.assert_not_called()
+    assert bridge.supervisor.state == FLYING
+
+
+def test_a_low_battery_verdict_is_never_overridden_by_a_retry(
+    drone_module, sim_module, monkeypatch
+):
+    from adapters.drone_blocked import BLOCKED_HOLD_S
+
+    clock, bridge = blocked_rig(drone_module, sim_module, monkeypatch)
+    bridge._flight_tick()
+    bridge.supervisor.battery.charge = 0.15  # the return is due
+    clock[0] += BLOCKED_HOLD_S
+    bridge._flight_tick()
+    bridge._request_start.assert_not_called()
+    assert bridge.supervisor.state == RETURNING
+    assert "low_battery_return" in [a.code for a in bridge.supervisor.alerts()]
 
 
 def test_a_failed_flight_route_during_exploration_arms_no_ground_escape(

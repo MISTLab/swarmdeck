@@ -1056,6 +1056,26 @@ Explore does not) starts autonomy again, and with it the automatic relaunch
 after later recharges. An emergency landing is not interrupted, and a stop
 during one cancels nothing.
 
+**Blocked exploration while flying** (`adapters/drone_blocked.py`,
+diag-drone3 §1.5). In run drone-3mps exploration was blocked 27 s after the
+drone's release, and the drone then hovered by the gate for 546 s until the
+low-battery return. Now, while the drone is flying with no operator task,
+goal or teleop since the block, and the battery verdict asks for nothing:
+
+- it holds 45 s, alerting `exploration_blocked` "Exploration blocked (…);
+  a fresh MGG plan in 45 s (retry N of 3)";
+- it then starts exploration again, a fresh MGG plan ("asking MGG for a
+  fresh plan (retry N of 3)");
+- after 3 retries without a successful scouting route it returns home,
+  alerting `blocked_return`, lands, and after the recharge and relaunch
+  explores again.
+
+Each step is logged. Any operator command during the hold, or a battery
+return, ends it; the retries count again from the next successful route or
+landing. The 45 s hold covers one departure interval of the ground fleet
+through the gate (30 s) with margin, and the three holds together (135 s)
+cost 15 % of the scenario's 900 s battery.
+
 **The time needed home** (`needed_home_s`) is the route home at cruise
 × 1.3 (or the straight line × 1.5), plus the return's overhead
 (`DroneConfig.return_overhead_s`), plus the 120 s reserve. In run drone-3mps
