@@ -479,6 +479,30 @@ def final_snapshot_name(run: Path, end: dict) -> str | None:
     return names[-1] if names else None
 
 
+def drone_report_module():
+    """scripts/drone_run_report.py, the drone run's judge (not a package)."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "drone_run_report", REPO / "scripts" / "drone_run_report.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def drone_flags(run: Path, start: dict) -> dict:
+    """Per drone of the run, the judge's flags (drone blocked while
+    airborne, landed with no recharge) from robot_states.jsonl."""
+    drones = start.get("drones") or []
+    states = run / "robot_states.jsonl"
+    if not drones or not states.exists():
+        return {}
+    judge = drone_report_module()
+    records = judge.load_records(states)
+    return {drone: judge.drone_flags(records, drone) for drone in drones}
+
+
 def analyze(run: Path) -> dict:
     """Every metric of one saved run; writes ``metrics.json`` and returns it
     with the final floor columns (``_final_columns``) for paired analysis."""
@@ -605,6 +629,7 @@ def analyze(run: Path) -> dict:
         "cslam_gate": metrics.cslam_gate_decisions(peer_lines),
         "plan_count": len(plans),
         "plan_time_median_ms": metrics.median(plans),
+        "drone_flags": drone_flags(run, start),
     }
     (run / "metrics.json").write_text(json.dumps(result, indent=2))
     result["_final_columns"] = final_columns
@@ -649,6 +674,11 @@ def summary_line(result: dict) -> str:
         f"{result['no_map_refusal_count']}, C-SLAM gate refused "
         f"{gate.get('refused', 0)} / admitted {gate.get('admitted', 0)}, "
         f"plan median {result['plan_time_median_ms']} ms ({result['plan_count']} plans)"
+        + "".join(
+            f"; {drone} {flag}"
+            for drone, flags in sorted((result.get("drone_flags") or {}).items())
+            for flag in flags["flags"]
+        )
     )
 
 

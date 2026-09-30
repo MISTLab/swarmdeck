@@ -2106,3 +2106,56 @@ def test_the_state_recorder_is_stopped_whatever_ends_the_trial(tmp_path, monkeyp
     outcome = json.loads((trial.run / "outcome.json").read_text())
     assert outcome["phases"]["stop_state_recorder"] == "ok"
     assert not trial.state_recorder.is_alive()
+
+
+def test_analyze_flags_a_drone_blocked_while_airborne_and_a_landing_without_recharge(
+    tmp_path,
+):
+    """diag-drone3 fix 9: both failed silently in run drone-3mps."""
+    run = tmp_path / "drone"
+    run.mkdir()
+    _write_run(run, floor_x=0.0)
+    start = json.loads((run / "start.json").read_text())
+    start["drones"] = ["robot_4"]
+    (run / "start.json").write_text(json.dumps(start))
+
+    def record(t, state, status="exploring", alerts=(), recharge=None):
+        return {
+            "t": t,
+            "sim_s": 100.0 + t,
+            "robot_id": "robot_4",
+            "exploration_status": status,
+            "flight": {
+                "state": state,
+                "remaining_s": 500.0,
+                "recharge_remaining_s": recharge,
+                "alerts": [{"code": code} for code in alerts],
+            },
+        }
+
+    records = [
+        record(0, "flying"),
+        record(5, "flying", "blocked"),
+        record(40, "flying", "blocked"),
+        record(45, "landing", "blocked"),
+        record(50, "landed", "blocked", ("no_recharge",)),
+    ]
+    (run / "robot_states.jsonl").write_text(
+        "".join(json.dumps(r) + "\n" for r in records)
+    )
+    result = sim_trial.analyze(run)
+    flags = json.loads((run / "metrics.json").read_text())["drone_flags"]
+    assert flags["robot_4"]["blocked_airborne"][0]["duration_s"] == 40
+    assert flags["robot_4"]["landed_without_recharge"][0]["t"] == 50
+    line = sim_trial.summary_line(result)
+    assert "robot_4 blocked while airborne for 40 s" in line
+    assert "robot_4 landed with no recharge" in line
+
+
+def test_analyze_of_a_run_without_drones_has_no_drone_flags(tmp_path):
+    run = tmp_path / "ground"
+    run.mkdir()
+    _write_run(run, floor_x=0.0)
+    result = sim_trial.analyze(run)
+    assert result["drone_flags"] == {}
+    assert "blocked while airborne" not in sim_trial.summary_line(result)

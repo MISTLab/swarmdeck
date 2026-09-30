@@ -188,6 +188,85 @@ def relaunched_after_recharge(records, robot_id) -> bool:
     return False
 
 
+def drone_flags(records, robot_id) -> dict:
+    """What failed silently in run drone-3mps (diag-drone3 fix 9), flagged:
+    exploration `blocked` while the drone hovered (`flying`), each stretch
+    with its length; and each touchdown after which no recharge started
+    (no `recharge_remaining_s` while it stayed landed), with the
+    `no_recharge` alert if raised. Reported, never failed: the criteria
+    already fail the run these lead to."""
+    blocked, landed = [], []
+    since = previous = stretch = None
+    for record in _of(records, robot_id):
+        flight = record.get("flight")
+        if not isinstance(flight, dict):
+            continue
+        state = flight.get("state")
+        codes = {a.get("code") for a in flight.get("alerts") or []}
+        hovering_blocked = (
+            state == "flying" and record.get("exploration_status") == "blocked"
+        )
+        if hovering_blocked and since is None:
+            since = record
+        elif not hovering_blocked and since is not None:
+            blocked.append(_blocked_stretch(since, record))
+            since = None
+        if state == "landed" and previous not in (None, "landed"):
+            stretch = {"record": record, "recharged": False, "alert": None}
+            landed.append(stretch)
+        if state == "landed" and stretch is not None:
+            if flight.get("recharge_remaining_s") is not None:
+                stretch["recharged"] = True
+            if "no_recharge" in codes:
+                stretch["alert"] = "no_recharge"
+        elif state != "landed":
+            stretch = None
+        previous = state
+        last = record
+    if since is not None:
+        blocked.append(_blocked_stretch(since, last))
+    unrecharged = [
+        {
+            "t": item["record"].get("t"),
+            "sim_s": item["record"].get("sim_s"),
+            "alert": item["alert"],
+        }
+        for item in landed
+        if not item["recharged"]
+    ]
+    flags = [
+        f"blocked while airborne for {item['duration_s']:.0f} s "
+        f"(from sim {item['sim_s']} s)"
+        for item in blocked
+    ] + [
+        f"landed with no recharge (sim {item['sim_s']} s"
+        + (f"; {item['alert']}" if item["alert"] else "")
+        + ")"
+        for item in unrecharged
+    ]
+    return {
+        "blocked_airborne": blocked,
+        "landed_without_recharge": unrecharged,
+        "flags": flags,
+    }
+
+
+def _blocked_stretch(since, until) -> dict:
+    """Its length in simulated seconds when both records carry `sim_s`
+    (the trial's clock), else in recording time."""
+    key = (
+        "sim_s"
+        if isinstance(since.get("sim_s"), (int, float))
+        and isinstance(until.get("sim_s"), (int, float))
+        else "t"
+    )
+    return {
+        "t": since.get("t"),
+        "sim_s": since.get("sim_s"),
+        "duration_s": round(until[key] - since[key], 1),
+    }
+
+
 def collision_alerts(records, robot_id) -> int:
     count = 0
     active = False
@@ -334,6 +413,10 @@ def run_report(records, drone, ground, reserve_s, window=None, trajectory=None) 
         "collisions": collision_alerts(judged, drone),
         "skipped": dict(SKIPPED),
     }
+    flagged = drone_flags(judged, drone)
+    result["blocked_airborne"] = flagged["blocked_airborne"]
+    result["landed_without_recharge"] = flagged["landed_without_recharge"]
+    result["flags"] = flagged["flags"]
     if window is not None:
         result["after_window"] = {
             "records": sum(

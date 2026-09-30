@@ -1160,6 +1160,16 @@ operator-directed run below is reported under `skipped`: N/A (blocked) while
 the auction is off. `position_cmd` should be near 100 Hz and the replan
 (`bspline`) at least 0.5 Hz while exploring.
 
+It also flags, without failing on them, what went wrong silently in run
+drone-3mps (diag-drone3): `blocked_airborne`, each stretch of exploration
+`blocked` while the drone hovered (`flying`), with its length in simulated
+seconds; and `landed_without_recharge`, each touchdown after which no
+recharge started, with the `no_recharge` alert if raised. `flags` lists them
+as text; on run drone-3mps: "blocked while airborne for 546 s (from sim
+219.0 s)" and "landed with no recharge (sim 776.0 s)". `tools/sim_trial.py`
+writes the same per drone (`start.json`'s `drones`) to `metrics.json`'s
+`drone_flags` and appends them to its summary line.
+
 **Operator-directed exploration in the lower level**, on a stack launched
 for these checks alone, not one kept after a trial: a trial stops the
 mapping service and every C-SLAM peer before it archives the maps, even with

@@ -514,3 +514,52 @@ def test_judge_exits_nonzero_on_a_failed_criterion(tmp_path, capsys):
     assert "relaunch" in json.loads(capsys.readouterr().out)["failures"][0]
     path.write_text("\n".join(json.dumps(r) for r in good_run()) + "\n")
     assert report.main(["judge", str(path), "--ground", "robot_0"]) == 0
+
+
+# Flags (diag-drone3 fix 9): what failed silently in run drone-3mps.
+
+
+def blocked(record):
+    return {**record, "exploration_status": "blocked"}
+
+
+def test_a_drone_blocked_while_airborne_is_flagged():
+    run = [
+        state(0, "robot_4", 0.0, flight("flying")),
+        blocked(state(30, "robot_4", 4.8, flight("flying"))),
+        blocked(state(576, "robot_4", 4.8, flight("flying"))),
+        blocked(state(577, "robot_4", 4.8, flight("returning"))),
+        blocked(state(590, "robot_4", 0.0, flight("landed", recharge=300.0))),
+    ]
+    flags = report.drone_flags(run, "robot_4")
+    assert flags["blocked_airborne"] == [{"t": 30, "sim_s": 1030.0, "duration_s": 547}]
+    assert "blocked while airborne for 547 s" in " ".join(flags["flags"])
+
+
+def test_a_landing_that_starts_no_recharge_is_flagged():
+    run = [
+        state(0, "robot_4", 0.0, flight("flying")),
+        state(10, "robot_4", -1.1, flight("landing")),
+        state(20, "robot_4", -1.1, flight("landed", 116.5, alerts=["no_recharge"])),
+        state(600, "robot_4", -1.1, flight("landed", 116.5, alerts=["no_recharge"])),
+    ]
+    flags = report.drone_flags(run, "robot_4")
+    assert flags["landed_without_recharge"] == [
+        {"t": 20, "sim_s": 1020.0, "alert": "no_recharge"}
+    ]
+    assert "landed with no recharge" in " ".join(flags["flags"])
+
+
+def test_a_good_run_raises_no_flags():
+    flags = report.drone_flags(good_run(), "robot_4")
+    assert flags == {"blocked_airborne": [], "landed_without_recharge": [], "flags": []}
+
+
+def test_the_judge_reports_the_flags_but_fails_on_the_criteria_only():
+    result = judge(good_run())
+    assert result["flags"] == []
+    run = good_run()
+    run.insert(5, blocked(state(21, "robot_4", 60.0, flight("flying"))))
+    run.insert(6, blocked(state(40, "robot_4", 60.0, flight("flying"))))
+    result = judge(run)
+    assert result["flags"] and not report.report_failures(result)
