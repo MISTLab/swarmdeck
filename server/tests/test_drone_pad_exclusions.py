@@ -32,7 +32,9 @@ def live(rid, component="linked", x=0.0, epoch=0):
 
 def robots():
     return {
-        "ground": Robot("ground", robot_type="agilex_bunker"),
+        "ground": Robot(
+            "ground", robot_type="agilex_bunker", capabilities=["pad_exclusions"]
+        ),
         "drone": Robot("drone", robot_type="iridia_drone"),
     }
 
@@ -217,7 +219,15 @@ def test_reconnect_without_link_explicitly_clears_planners_old_pad(monkeypatch):
     async def send(msg):
         sent.append(msg)
 
-    reg.hello({"robot_id": "ground", "robot_type": "agilex_bunker"}, NS(send_json=send))
+    reg.hello(
+        {
+            "robot_id": "ground",
+            "robot_type": "agilex_bunker",
+            "capabilities": ["pad_exclusions"],
+        },
+        NS(send_json=send),
+    )
+    reg.robots["drone"] = Robot("drone", robot_type="iridia_drone")
     monkeypatch.setattr(state, "registry", reg)
     monkeypatch.setattr(state, "CONFIG", {})
     monkeypatch.setattr(state, "_gui_clients", set())
@@ -233,3 +243,49 @@ def test_hardware_product_clock_lag_keeps_pad_linked():
     assert len(policy({}, fleet, "ground")["zones"]) == 1
     fleet["drone"].live_mapping["solution_order"] = [46, 1]
     assert not policy({}, fleet, "ground")["zones"]
+
+
+@pytest.mark.parametrize(
+    "capable,drone,enabled",
+    [(False, True, True), (True, False, True), (True, True, False)],
+)
+def test_pad_delivery_requires_capability_enabled_and_drone(capable, drone, enabled):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from swarmdeck_server.fleet.drone_pads import sync_pad_exclusions
+    from swarmdeck_server.fleet.registry import Registry
+
+    reg = Registry()
+    reg.robots = robots()
+    reg.robots["ground"].capabilities = ["pad_exclusions"] if capable else []
+    if not drone:
+        del reg.robots["drone"]
+    reg.send = AsyncMock(return_value=True)
+    state = NS(
+        registry=reg,
+        CONFIG={"fleet": {"drone": {"pad_exclusion_enabled": enabled}}},
+        _alerts={},
+    )
+    asyncio.run(sync_pad_exclusions(state))
+    reg.send.assert_not_called()
+
+
+def test_disabling_pads_sends_one_withdrawal_to_previously_protected_adapter():
+    import asyncio
+    from unittest.mock import AsyncMock
+    from swarmdeck_server.fleet.drone_pads import sync_pad_exclusions
+    from swarmdeck_server.fleet.registry import Registry
+
+    reg = Registry()
+    reg.robots = robots()
+    for robot in reg.robots.values():
+        robot.live_mapping = live(robot.robot_id)
+    reg.send = AsyncMock(return_value=True)
+    state = NS(registry=reg, CONFIG={}, _alerts={})
+    asyncio.run(sync_pad_exclusions(state))
+    assert reg.send.call_count == 1
+    state.CONFIG = {"fleet": {"drone": {"pad_exclusion_enabled": False}}}
+    asyncio.run(sync_pad_exclusions(state))
+    asyncio.run(sync_pad_exclusions(state))
+    assert reg.send.call_count == 2
+    assert reg.send.call_args.args[1]["zones"] == []

@@ -162,3 +162,29 @@ def test_clock_only_update_keeps_pad_but_placement_change_needs_redelivery(fleet
     authority["solution_order"] = [46, 1]
     zones.tick()
     assert not pads(sent)[-1].poses
+
+
+def test_legacy_bridge_without_rclpy_ignores_pad_message_and_keeps_session(monkeypatch):
+    import asyncio
+    import sys
+    from adapters import session
+
+    monkeypatch.setitem(sys.modules, "rclpy.qos", None)
+    warnings, stops = [], []
+    from types import SimpleNamespace
+
+    bridge = SimpleNamespace(stop=lambda: stops.append(True))  # ROS 1: no node or rclpy
+    monkeypatch.setattr(session, "_emit", lambda *args: warnings.append(args))
+
+    async def receive():
+        for _ in range(2):
+            await session.dispatch_command(
+                bridge, message(), asyncio.get_running_loop()
+            )
+        await session.dispatch_command(
+            bridge, {"type": "stop"}, asyncio.get_running_loop()
+        )
+
+    asyncio.run(receive())
+    assert len(warnings) == 1
+    assert stops == [True]

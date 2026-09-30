@@ -78,6 +78,19 @@ def _linked(first, second):
     )
 
 
+def _fleet_specs(fleet, robots):
+    count = int(fleet.get("robot_count", 0))
+    prefix = fleet.get("robot_prefix", "robot_")
+    specs = {rid: platform_spec(r.robot_type) for rid, r in robots.items()}
+    specs.update(
+        {
+            f"{prefix}{i}": platform_spec(name)
+            for i, name in enumerate(robot_types(fleet, count, prefix))
+        }
+    )
+    return specs
+
+
 def pad_exclusions(config, robots, robot_id):
     """A whole-set replacement; an empty set explicitly withdraws every pad."""
     robot = robots[robot_id]
@@ -105,14 +118,7 @@ def pad_exclusions(config, robots, robot_id):
         return message
     starts = (config.get("map") or {}).get("start_poses") or {}
     count = int(fleet.get("robot_count", 0))
-    prefix = fleet.get("robot_prefix", "robot_")
-    specs = {rid: platform_spec(r.robot_type) for rid, r in robots.items()}
-    specs.update(
-        {
-            f"{prefix}{i}": platform_spec(name)
-            for i, name in enumerate(robot_types(fleet, count, prefix))
-        }
-    )
+    specs = _fleet_specs(fleet, robots)
     marks = (config.get("map") or {}).get("drone_pads") or []
     for drone_id, drone in specs.items():
         if drone is None or drone.flight is None:
@@ -183,7 +189,22 @@ async def sync_pad_exclusions(state=None):
     """Apply the fleet's current frame links, even with no GUI connected."""
     if state is None:
         from ..api import state
+    fleet = state.CONFIG.get("fleet") or {}
+    enabled = (fleet.get("drone") or {}).get("pad_exclusion_enabled") is not False
+    has_drone = any(
+        spec and spec.flight
+        for spec in _fleet_specs(fleet, state.registry.robots).values()
+    )
     for robot_id, robot in list(state.registry.robots.items()):
+        ground = platform_spec(robot.robot_type)
+        previously_sent = bool(robot.pad_command and robot.pad_command["zones"])
+        if (
+            "pad_exclusions" not in robot.capabilities
+            or ground is None
+            or ground.flight
+            or not ((enabled and has_drone) or previously_sent)
+        ):
+            continue
         command = pad_exclusions(state.CONFIG, state.registry.robots, robot_id)
         robot.pad_exclusions = [
             {

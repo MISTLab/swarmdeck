@@ -188,12 +188,15 @@ class AdapterHelloMixin:
 
     def hello(self) -> dict[str, Any]:
         cfg = getattr(self, "cfg", {}) or {}
+        capabilities = list(self.capabilities())
+        if getattr(self, "_pad_exclusions_ready", False):
+            capabilities.append("pad_exclusions")
         return hello_message(
             robot_id=self.id,
             robot_type=str(cfg.get("robot_type", "unknown")),
             adapter=self.adapter_name,
             ros=str(cfg.get("ros_distro", "")),
-            capabilities=list(self.capabilities()),
+            capabilities=capabilities,
             footprint_radius=float(cfg.get("footprint_radius", 0.3)),
             footprint=cfg.get("footprint"),
             coordinate_frame=self.coordinate_frame,

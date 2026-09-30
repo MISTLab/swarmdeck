@@ -105,6 +105,8 @@ class TerrainExclusions:
             bridge.node, String, "/swarmdeck/terrain_exclusions", self.receive, qos
         )
 
+        bridge._pad_exclusions_ready = True
+
     def _transform(self):
         raw = self.authority.current()
         if raw is None:

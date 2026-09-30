@@ -191,3 +191,10 @@ def test_exploration_state_outranks_its_navigation_goal():
     bridge.exploration.active = False
     bridge.mode = "estop"
     assert bridge.state()["mode"] == "estop"
+
+
+def test_hello_advertises_pad_support_only_after_terrain_construction():
+    bridge = _ProtocolBridge("adapter_ros2/0.1.0")
+    assert "pad_exclusions" not in bridge.hello()["capabilities"]
+    bridge._pad_exclusions_ready = True
+    assert "pad_exclusions" in bridge.hello()["capabilities"]
