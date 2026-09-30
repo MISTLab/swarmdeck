@@ -4165,6 +4165,42 @@ def test_a_climb_stops_when_the_scans_stop(drone_module, sim_module, monkeypatch
     assert "replanning from the hover" in bridge._nav_failure_reason
 
 
+@pytest.mark.parametrize("space_seen", [True, False])
+def test_a_retreat_off_its_flown_path_falls_back_to_a_climb_or_the_hover(
+    drone_module, sim_module, monkeypatch, space_seen
+):
+    """Review r1 #1: 0.10 m off the recorded path, the drone is not
+    retraced; it climbs where the space above is seen clear, otherwise the
+    route fails for a fresh plan from the hover."""
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = make_bridge(drone_module, sim_module)
+    if space_seen:
+        see_open_space_over(bridge, 1.0, 2.0)
+    bridge.follow_path(plan())
+    for i in range(21):
+        clock[0] += 0.05
+        bridge._on_odom(odometry(i * 0.05, 2.0, 1.1))
+    bridge._on_ego_state(type("Msg", (), {"data": "OCCUPIED_START"})())
+    pose_at(bridge, 1.0, 2.0, 1.1)
+    clock[0] += 0.1
+    bridge._odom_at = bridge._latest_points_at = clock[0]
+    bridge._ego_tick()
+    assert bridge._retreat.active and bridge._retreat.kind == "breadcrumbs"
+    pose_at(bridge, 0.95, 2.1, 1.1)  # 0.10 m off the flown path
+    clock[0] += 0.1
+    bridge._odom_at = bridge._latest_points_at = clock[0]
+    bridge._ego_tick()
+    if space_seen:
+        assert bridge._retreat.active and bridge._retreat.kind == "vertical"
+        hold = bridge._publish_setpoint.call_args.args[0]
+        assert (hold.x, hold.y) == (0.95, 2.1) and hold.z > 1.1
+    else:
+        assert bridge.nav_status == "failed"
+        reason = bridge._nav_failure_reason
+        assert "left the recorded corridor" in reason
+        assert "replanning from the hover" in reason
+
+
 @pytest.mark.parametrize("why", ["ceiling", "low ceiling", "band", "unseen", "expired"])
 def test_no_climb_without_room_in_the_band_and_a_clear_space_above(
     drone_module, sim_module, why

@@ -17,9 +17,10 @@ At rest (the tunnel case), a 0.2 m carrot towards the next crumb crawled at
 about 0.1 m/s and 1 m missed the 8 s deadline. The setpoint is now a carrot
 up to RETREAT_LOOKAHEAD_M along the corridor, so 1 m takes about 3 s, and
 the deadline scales with the corridor's length. The carrot is certified:
-the straight motion from the drone to it stays within RETREAT_CERTIFIED_M of
-the recorded corridor, so it stops short of a bend instead of cutting it
-through space the drone has not flown (review r0 #1).
+the straight motion from the drone to it stays within RETREAT_CORRIDOR_M
+(0.06 m) of the recorded corridor, so it stops short of a bend instead of
+cutting it through space the drone has not flown (review r0 #1); a drone
+farther than that from the corridor is not retraced at all (review r1 #1).
 
 A vertical escape (`begin_vertical`) is the same motion along a corridor
 straight up from the hover; whether the space above allows it is the
@@ -38,12 +39,13 @@ RETREAT_MIN_M = 0.3
 # The carrot's distance along the corridor ahead of the drone's projection
 # onto it: the sim's position loop (1 /s) flies about this many m/s.
 RETREAT_LOOKAHEAD_M = 0.5
-# The straight motion from the drone to its setpoint keeps within this of
-# the recorded corridor (or within the drone's own offset from it, if more):
-# the carrot stops short of a bend rather than cut it (review r0 #1).
-RETREAT_CERTIFIED_M = 0.03
-# Farther than this from the corridor, the drone has left it.
-RETREAT_CORRIDOR_M = 0.3
+# The one, fixed tolerance around the recorded corridor (review r1 #1, the
+# controller's ruling: at most 0.06 m, never widened to the drone's
+# offset). The straight motion from the drone to its setpoint keeps within
+# it, so the carrot stops short of a bend rather than cut it; and a drone
+# farther than this from the corridor has left it: it is not retraced, and
+# the caller falls back (a checked climb, or a replan from the hover).
+RETREAT_CORRIDOR_M = 0.06
 # Within this of the corridor's end, the retreat is complete.
 RETREAT_END_M = 0.08
 # The deadline: this, plus this per metre of corridor (1 m: 6 s).
@@ -214,15 +216,15 @@ class BreadcrumbRetreat:
         offset, along = self._project(pos)
         if offset > RETREAT_CORRIDOR_M:
             return self._stop("left the recorded corridor")
-        return self._certified_carrot(pos, offset, along)
+        return self._certified_carrot(pos, along)
 
-    def _certified_carrot(self, pos, offset, along):
+    def _certified_carrot(self, pos, along):
         """The farthest corridor point up to RETREAT_LOOKAHEAD_M ahead whose
-        straight motion from `pos` stays within RETREAT_CERTIFIED_M of the
-        corridor (or `offset`, the drone's own, if more): short of a bend it
+        straight motion from `pos` (within RETREAT_CORRIDOR_M of the
+        corridor) stays within RETREAT_CORRIDOR_M of it: short of a bend it
         would cut. The projection itself always qualifies (the motion to it
         only comes closer)."""
-        allowed = max(offset, RETREAT_CERTIFIED_M) + 1e-9
+        allowed = RETREAT_CORRIDOR_M
         step = 0.02
         reach = RETREAT_LOOKAHEAD_M
         while reach > 0.0:

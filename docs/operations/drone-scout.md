@@ -819,13 +819,15 @@ than 0.2 m/s, or 2 s at most), recording the odometry it flies meanwhile: at
 is part of the corridor back. It then retraces at most 1 m of recent
 collision-free odometry from where it stopped, with a setpoint up to 0.5 m
 ahead along the recorded corridor: about 3 s for 1 m, where a 0.2 m carrot
-crawled at 0.1 m/s. The setpoint is certified: the straight motion from the
-drone to it stays within 0.03 m of the corridor (`RETREAT_CERTIFIED_M`, or
-the drone's own offset if more), so at a bend it stops short of the corner
-rather than cut it through space the drone has not flown (review r0 #1). Missing/discontinuous
-history denies retreat. Stale odometry, a new owner, persistent contact, no
-progress, leaving the corridor by more than 0.3 m or the deadline (2 s plus
-4 s per metre of corridor) stops it. A retreat that stops short climbs
+crawled at 0.1 m/s. One fixed tolerance, `RETREAT_CORRIDOR_M` (0.06 m),
+bounds it (review r1 #1): the setpoint is certified, the straight motion
+from the drone to it staying within 0.06 m of the corridor, so at a bend it
+stops short of the corner rather than cut it through space the drone has
+not flown (review r0 #1); and a drone more than 0.06 m from its recorded
+path is not retraced at all. Missing/discontinuous history denies retreat.
+Stale odometry, a new owner, persistent contact, no progress, leaving the
+corridor (more than 0.06 m from it) or the deadline (2 s plus 4 s per metre
+of corridor) stops it. A retreat that stops short climbs
 0.5 m straight up (`VERTICAL_ESCAPE_M`) when that stays within the height
 band and the latest scan shows the space above clear (`space_above_clear`
 with `above_z`, the airborne column: every return from the body's top now

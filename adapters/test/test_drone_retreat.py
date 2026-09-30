@@ -4,7 +4,7 @@ import math
 import pytest
 from adapters.drone_retreat import (
     BRAKE_MAX_S,
-    RETREAT_CERTIFIED_M,
+    RETREAT_CORRIDOR_M,
     RETREAT_LOOKAHEAD_M,
     BreadcrumbRetreat,
 )
@@ -99,10 +99,9 @@ def test_the_lookahead_never_cuts_a_bend_through_unflown_space():
     _pos, _now, setpoints = fly(r, (0.25, 0.0, 1.2), 1.6, until=12.0, track=track)
     assert r.done and r.reason is None
     for flown_from, target in setpoints:
-        offset = from_corridor(r, flown_from)
         for k in range(21):
             q = [a + (b - a) * k / 20 for a, b in zip(flown_from, target)]
-            assert from_corridor(r, q) <= max(offset, RETREAT_CERTIFIED_M) + 1e-9
+            assert from_corridor(r, q) <= RETREAT_CORRIDOR_M + 1e-9
     assert max(from_corridor(r, q) for q in track) <= 0.06
     # It still reaches the far end of the corridor.
     assert track[-1][1] == pytest.approx(0.5, abs=0.1)
@@ -255,15 +254,31 @@ def test_denied_without_a_recent_continuous_safe_corridor():
         assert r.done and r.reason
 
 
-def test_each_command_is_on_the_corridor_within_the_lookahead_of_odometry():
+def test_a_drone_near_the_corridor_is_commanded_along_it_within_the_fixed_bound():
     r = BreadcrumbRetreat()
     for i in range(5):
         r.record(i * 0.1, (i * 0.2, 0, 1.2), safe=True)
-    pos = (1.0, 0, 1.2)
-    assert r.begin(0.8, pos, 1)
-    target = r.tick(1.2, (0.85, 0.1, 1.2), 1, 1.2, False)
-    assert on_corridor(r, target)
-    assert math.dist((0.85, 0.1, 1.2), target) <= RETREAT_LOOKAHEAD_M + 0.1
+    assert r.begin(0.8, (1.0, 0, 1.2), 1)
+    pos = (0.85, 0.05, 1.2)
+    target = r.tick(1.2, pos, 1, 1.2, False)
+    assert target is not None and on_corridor(r, target)
+    for k in range(21):
+        q = [a + (b - a) * k / 20 for a, b in zip(pos, target)]
+        assert from_corridor(r, q) <= RETREAT_CORRIDOR_M + 1e-9
+
+
+def test_a_drone_off_its_flown_path_by_more_than_the_bound_is_not_retraced():
+    """Review r1 #1 (the controller's ruling): the tolerance is fixed at
+    RETREAT_CORRIDOR_M (at most 0.06 m), never widened to the drone's own
+    offset; 0.10 m off the flown path, the retreat stops and the bridge
+    falls back (a checked climb, or a replan from the hover)."""
+    assert RETREAT_CORRIDOR_M <= 0.06
+    r = BreadcrumbRetreat()
+    for i in range(5):
+        r.record(i * 0.1, (i * 0.2, 0, 1.2), safe=True)
+    assert r.begin(0.8, (1.0, 0, 1.2), 1)
+    assert r.tick(1.2, (0.85, 0.1, 1.2), 1, 1.2, False) is None
+    assert r.done and r.reason == "left the recorded corridor"
 
 
 def test_a_drone_off_the_corridor_stops_the_retreat():
