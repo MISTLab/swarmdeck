@@ -191,8 +191,11 @@ next two routes were failed on that and exploration was blocked. So:
   `configs/1drone_subt.yaml`, for `drone_flight_check.py --ego`, which
   refuses to fly when EGO subscribes only `command`. With ordered commands
   EGO has no `goal` or `cancel` subscription, so a tool publishing there is
-  ignored, and an adapter on `ordered` facing an EGO launched without it
-  gets no `CommandState`: EGO never takes its goals and its routes fail. The
+  ignored. An adapter on `ordered` facing an EGO launched with
+  `fsm/ordered_commands: false` still sees `CommandState` (EGO publishes it
+  in either mode) but never an acknowledgement of its own sequences; an
+  older EGO without the interface publishes none at all. Either way EGO
+  never takes its goals and the routes fail as not taken. The
   adapter's `traj_utils` is a messages-only build of the same revision in
   the sim image (`deploy/docker/build-ego-msgs.sh`), with the drone image's
   type hashes. The sequence directory is under the sim service's
