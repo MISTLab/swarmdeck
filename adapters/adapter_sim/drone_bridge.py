@@ -455,7 +455,6 @@ class DroneBridge(RobotBridge):
         self._last_landed_clear: tuple[float, bool] | None = None
         # Blocked exploration while airborne: retry, then return.
         self._blocked_retry = BlockedExplorationRetry()
-        self._blocked_generation: int | None = None
         # The operator-takeover epoch (review r4 I1 ruling): every operator
         # command bumps it, before anything else (note_operator_command, from
         # the adapter session's dispatch; Stop also here); the adapter's own
@@ -1674,7 +1673,6 @@ class DroneBridge(RobotBridge):
             and self._start_retry is None
         )
         if not blocked:
-            self._blocked_generation = None
             self._blocked_epoch = None
             if ends.active:
                 supervisor._clear("exploration_blocked")
@@ -1686,7 +1684,6 @@ class DroneBridge(RobotBridge):
             and self.nav_status != "active"
             and not self._teleop_in_progress()
             and (verdict is None or verdict.action == NO_ACTION)
-            and self._blocked_generation in (None, self._goal_generation)
             and getattr(self, "_blocked_epoch", None) in (None, self.operator_epoch)
         )
         outcome = policy.step(
@@ -1694,7 +1691,6 @@ class DroneBridge(RobotBridge):
         )
         reason = getattr(exploration, "reason", None) or "reason unavailable"
         if outcome == HOLD:
-            self._blocked_generation = self._goal_generation
             self._blocked_epoch = self.operator_epoch
             then = (
                 f"a fresh MGG plan in {policy.hold_s:.0f} s "
@@ -1710,7 +1706,6 @@ class DroneBridge(RobotBridge):
             log.warn(f"[{self.id}] {message}")
             return []
         if outcome == RETRY:
-            self._blocked_generation = None
             message = (
                 f"Exploration blocked: asking MGG for a fresh plan "
                 f"(retry {policy.retries} of {policy.max_retries})"
@@ -1724,7 +1719,6 @@ class DroneBridge(RobotBridge):
             )
             return [StartExploration()]
         if outcome == RETURN:
-            self._blocked_generation = None
             supervisor._clear("exploration_blocked")
             log.warn(
                 f"[{self.id}] exploration blocked after {policy.max_retries} "

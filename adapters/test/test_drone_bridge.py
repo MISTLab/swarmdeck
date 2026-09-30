@@ -101,7 +101,6 @@ def make_bridge(drone_module, sim_module, state=FLYING):
     from adapters.drone_blocked import BlockedExplorationRetry
 
     bridge._blocked_retry = BlockedExplorationRetry()
-    bridge._blocked_generation = None
     bridge._operator_epochs = __import__("itertools").count(1)
     bridge.operator_epoch = 0
     bridge._blocked_epoch = None
@@ -586,13 +585,34 @@ def test_an_operator_goal_while_blocked_takes_precedence(
 
     clock, bridge = blocked_rig(drone_module, sim_module, monkeypatch)
     bridge._flight_tick()
-    bridge._goal_generation += 1  # the operator's goal, flown and done
+    bridge.note_operator_command("plan_objective")  # the operator's goal
+    bridge._goal_generation += 1  # flown and done
     bridge.nav_status = "succeeded"
     for _ in range(3):
         clock[0] += BLOCKED_HOLD_S
         bridge._flight_tick()
     bridge._request_start.assert_not_called()
     assert bridge.supervisor.state == FLYING
+
+
+def test_an_internal_cancel_during_the_hold_keeps_the_hold(
+    drone_module, sim_module, monkeypatch
+):
+    """Ruling after fix round 5: the hold relies only on the operator epoch,
+    FLYING and teleop. A map-epoch advance cancels the goal (an internal
+    cancel, routine in flight); the hold stays and the restart follows."""
+    from adapters.drone_blocked import BLOCKED_HOLD_S
+
+    clock, bridge = blocked_rig(drone_module, sim_module, monkeypatch)
+    bridge._flight_tick()  # the hold
+    generation = bridge._goal_generation
+    bridge.cancel_goal()  # the mapping authority's cancel on an epoch advance
+    bridge.map_epoch_advanced()
+    assert bridge._goal_generation != generation
+    clock[0] += BLOCKED_HOLD_S
+    bridge._flight_tick()
+    bridge._request_start.assert_called_once()
+    assert bridge._blocked_retry.retries == 1
 
 
 def test_a_low_battery_verdict_is_never_overridden_by_a_retry(
