@@ -91,6 +91,7 @@ only snapshots (end_state(), snapshot()) of what other threads change.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import itertools
 import math
 import os
 from pathlib import Path
@@ -455,9 +456,18 @@ class DroneBridge(RobotBridge):
         # Blocked exploration while airborne: retry, then return.
         self._blocked_retry = BlockedExplorationRetry()
         self._blocked_generation: int | None = None
+        # The operator-takeover epoch (review r4 I1 ruling): every operator
+        # command bumps it, before anything else (note_operator_command, from
+        # the adapter session's dispatch; Stop also here); the adapter's own
+        # actions (exploration's start and stop, empty paths, MGG's status,
+        # route cancels, holds) never do. Automatic blocked-exploration
+        # recovery belongs to the epoch it began in.
+        self._operator_epochs = itertools.count(1)
+        self.operator_epoch = 0
+        self._blocked_epoch: int | None = None
         # An automatic restart under way: until when it may take to start
         # exploration, exploration's end count when it was asked for, and
-        # the goal generation that owns it (review r1 I1).
+        # the operator-takeover epoch it belongs to (review r4 I1).
         self._blocked_restart: tuple[float, int, int] | None = None
         # Automatic restarts that did not start: each a block of its own;
         # the last one's exploration end count and goal generation (it
@@ -1616,22 +1626,17 @@ class DroneBridge(RobotBridge):
         log = self.node.get_logger()
         restart = getattr(self, "_blocked_restart", None)
         if restart is not None and (ends.active or ends.ended != restart[1]):
-            # It started (its own start may have taken a new goal generation).
-            self._blocked_restart = restart = None
+            self._blocked_restart = restart = None  # it started
         if restart is not None and (
-            # A goal generation the restart's own exploration took (its
-            # start, or an empty path's stop) is still the restart's
-            # (review r2 I1); any other change is a takeover.
-            self._goal_generation
-            not in (restart[2], getattr(exploration, "own_goal_generation", None))
+            restart[2] != self.operator_epoch
             or supervisor.state != FLYING
-            or supervisor.operator_task is not None
-            or self._region is not None
             or self._teleop_in_progress()
         ):
-            # Someone else has the drone (an operator Stop, goal or command,
-            # a return, a landing): the restart is theirs to cancel, and its
-            # deadline does nothing (review r1 I1).
+            # An operator command since it began, or the flight left
+            # FLYING, or teleop: the restart is cancelled, and its deadline
+            # does nothing (review r1 I1, r4 I1). Its own exploration's
+            # start, empty path and stop never count: they leave the
+            # operator-takeover epoch alone.
             self._blocked_restart = None
             self._blocked_restart_failed = None
             self._start_retry = None
@@ -1650,7 +1655,7 @@ class DroneBridge(RobotBridge):
                 self._blocked_restart = None
                 self._start_retry = None
                 self._blocked_restarts_failed += 1
-                self._blocked_restart_failed = (ends.ended, self._goal_generation)
+                self._blocked_restart_failed = (ends.ended, self.operator_epoch)
                 message = (
                     f"Exploration blocked: the restart did not get exploring "
                     f"within {BLOCKED_RESTART_S:.0f} s (retry {policy.retries} of "
@@ -1661,7 +1666,7 @@ class DroneBridge(RobotBridge):
         failed_restarts = getattr(self, "_blocked_restarts_failed", 0)
         restart_failed = getattr(self, "_blocked_restart_failed", None) == (
             ends.ended,
-            self._goal_generation,
+            self.operator_epoch,
         )
         blocked = (
             not ends.active
@@ -1670,6 +1675,7 @@ class DroneBridge(RobotBridge):
         )
         if not blocked:
             self._blocked_generation = None
+            self._blocked_epoch = None
             if ends.active:
                 supervisor._clear("exploration_blocked")
         verdict = supervisor._verdict
@@ -1681,6 +1687,7 @@ class DroneBridge(RobotBridge):
             and not self._teleop_in_progress()
             and (verdict is None or verdict.action == NO_ACTION)
             and self._blocked_generation in (None, self._goal_generation)
+            and getattr(self, "_blocked_epoch", None) in (None, self.operator_epoch)
         )
         outcome = policy.step(
             now, blocked=blocked, block=(ends.ended, failed_restarts), may_act=may_act
@@ -1688,6 +1695,7 @@ class DroneBridge(RobotBridge):
         reason = getattr(exploration, "reason", None) or "reason unavailable"
         if outcome == HOLD:
             self._blocked_generation = self._goal_generation
+            self._blocked_epoch = self.operator_epoch
             then = (
                 f"a fresh MGG plan in {policy.hold_s:.0f} s "
                 f"(retry {policy.retries + 1} of {policy.max_retries})"
@@ -1712,7 +1720,7 @@ class DroneBridge(RobotBridge):
             self._blocked_restart = (
                 now + BLOCKED_RESTART_S,
                 ends.ended,
-                self._goal_generation,
+                self.operator_epoch,
             )
             return [StartExploration()]
         if outcome == RETURN:
@@ -2202,8 +2210,16 @@ class DroneBridge(RobotBridge):
             self._reset_route_watchdog()
             return self._goal_generation
 
+    def note_operator_command(self, kind=None) -> None:
+        """An operator command has come (the adapter session calls this
+        first, for every command; review r4 I1 ruling): a new
+        operator-takeover epoch, which ends any automatic blocked-exploration
+        hold or restart."""
+        self.operator_epoch = next(self._operator_epochs)
+
     def stop(self) -> None:
-        """Hover in place (never cut the motors)."""
+        """Hover in place (never cut the motors). An operator's."""
+        self.note_operator_command("stop")
         exploration = getattr(self, "exploration", None)
         if exploration is not None:
             exploration.stop(cancel_navigation=False)

@@ -102,6 +102,9 @@ def make_bridge(drone_module, sim_module, state=FLYING):
 
     bridge._blocked_retry = BlockedExplorationRetry()
     bridge._blocked_generation = None
+    bridge._operator_epochs = __import__("itertools").count(1)
+    bridge.operator_epoch = 0
+    bridge._blocked_epoch = None
     bridge._blocked_restart = None
     bridge._blocked_restarts_failed = 0
     bridge._blocked_restart_failed = None
@@ -889,6 +892,177 @@ def test_an_operator_stop_after_the_restarts_empty_path_is_still_a_takeover(
     assert bridge._blocked_restart is None
     assert explorer.start_client.call_async.call_count == starts
     assert not explorer.active
+
+
+def operator(bridge, msg):
+    """One operator command, through the adapter session's dispatch."""
+    import asyncio
+
+    from adapters.session import dispatch_command
+
+    async def run():
+        await dispatch_command(bridge, msg, asyncio.get_running_loop())
+
+    asyncio.run(run())
+
+
+def restarted_rig(drone_module, sim_module, monkeypatch):
+    """A blocked drone, its automatic restart just accepted by MGG, with
+    the real exploration, cancel and drive (review r3 I1, r4 I1)."""
+    from adapters.drone_blocked import BLOCKED_HOLD_S
+
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = with_mgg(make_bridge(drone_module, sim_module))
+    explorer, _status, empty_path = real_exploration(bridge)
+    bridge.exploration = explorer
+    explorer.bridge.cancel_goal.side_effect = bridge._cancel_nav
+    explorer.bridge.drive.side_effect = bridge.drive
+    explorer.bridge._goal_lock = bridge._goal_lock
+    type(explorer.bridge)._goal_generation = property(
+        lambda _self: bridge._goal_generation
+    )
+    explorer.start()
+    explorer.stop(status="blocked")
+    bridge._flight_tick()  # the hold
+    clock[0] += BLOCKED_HOLD_S
+    bridge._flight_tick()  # the restart
+    assert explorer.active and bridge._blocked_restart is not None
+    return clock, bridge, explorer, empty_path
+
+
+def no_restart_after(clock, bridge, explorer):
+    from adapters.drone_blocked import BLOCKED_HOLD_S, BLOCKED_RESTART_S
+
+    starts = explorer.start_client.call_async.call_count
+    for _ in range(int((BLOCKED_RESTART_S + 3 * BLOCKED_HOLD_S) / 0.2)):
+        clock[0] += 0.2
+        bridge._flight_tick()
+    assert bridge._blocked_restart is None
+    assert explorer.start_client.call_async.call_count == starts
+    assert not explorer.active
+
+
+def paused_in(mock, real):
+    """Make `mock` (the explorer's bridge call) pause its next call before
+    running `real`: (reached, release) events."""
+    reached, release = threading.Event(), threading.Event()
+
+    def pause(*args):
+        mock.side_effect = real
+        reached.set()
+        assert release.wait(5.0)
+        return real(*args)
+
+    mock.side_effect = pause
+    return reached, release
+
+
+@pytest.mark.parametrize("where", ["before the cancel", "between cancel and hold"])
+def test_an_operator_stop_during_the_restarts_empty_path_stop_is_a_takeover(
+    drone_module, sim_module, monkeypatch, where
+):
+    """Review r4 I1, the reviewer's interleaving (and its cancel-to-hold
+    variant): the empty path's stop is paused, the operator's Stop completes,
+    the stop resumes. The restart must be gone: no further start."""
+    clock, bridge, explorer, empty_path = restarted_rig(
+        drone_module, sim_module, monkeypatch
+    )
+    mock = (
+        explorer.bridge.cancel_goal
+        if where == "before the cancel"
+        else explorer.bridge.drive
+    )
+    reached, release = paused_in(mock, mock.side_effect)
+    callback = threading.Thread(target=empty_path, kwargs={"stamp_s": 2})
+    callback.start()
+    assert reached.wait(5.0)
+    operator(bridge, {"type": "stop"})
+    release.set()
+    callback.join(5.0)
+    assert not callback.is_alive()
+    no_restart_after(clock, bridge, explorer)
+
+
+def test_an_operator_stop_after_the_empty_path_stop_is_a_takeover(
+    drone_module, sim_module, monkeypatch
+):
+    clock, bridge, explorer, empty_path = restarted_rig(
+        drone_module, sim_module, monkeypatch
+    )
+    empty_path(stamp_s=2)
+    operator(bridge, {"type": "stop"})
+    no_restart_after(clock, bridge, explorer)
+
+
+def test_the_restarts_own_empty_path_stop_keeps_the_restart(
+    drone_module, sim_module, monkeypatch
+):
+    from adapters.drone_blocked import BLOCKED_RESTART_S
+
+    clock, bridge, explorer, empty_path = restarted_rig(
+        drone_module, sim_module, monkeypatch
+    )
+    empty_path(stamp_s=2)
+    clock[0] += 0.2
+    bridge._flight_tick()
+    assert bridge._blocked_restart is not None
+    clock[0] += BLOCKED_RESTART_S
+    bridge._flight_tick()
+    assert bridge._blocked_retry.retries == 1
+    assert "retry 2 of 3" in next(
+        a.message for a in bridge.supervisor.alerts() if a.code == "exploration_blocked"
+    )
+
+
+OPERATOR_COMMANDS = [
+    {"type": "stop"},
+    {"type": "cancel_goal"},
+    {"type": "drive", "linear": 0.5, "angular": 0.0},
+    {"type": "drive", "linear": 0.0, "angular": 0.0},
+    {"type": "explore", "enabled": True},
+    {"type": "explore", "enabled": False},
+    {"type": "plan_objective", "objective": "navigate", "goal": {"x": 1, "y": 0}},
+    {"type": "plan_objective", "objective": "return_home"},
+    {"type": "flight_command", "action": "land"},
+    {"type": "flight_command", "action": "takeoff"},
+    {"type": "flight_command", "action": "explore_region", "goal": {"x": 1, "y": 0}},
+    {"type": "flight_command", "action": "resume_scouting"},
+    {"type": "body_command", "action": "stand"},
+    {"type": "set_mode", "mode": "manual"},
+]
+
+
+@pytest.mark.parametrize(
+    "msg", OPERATOR_COMMANDS, ids=lambda m: "-".join(str(v) for v in m.values())[:40]
+)
+def test_every_operator_command_takes_the_drone_over(drone_module, sim_module, msg):
+    """Review r4 I1 ruling: an explicit operator-takeover epoch, bumped by
+    every operator command before anything else happens (even one refused
+    later on), never by the adapter's own actions."""
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.exploration = None
+    before = bridge.operator_epoch
+    try:
+        operator(bridge, msg)
+    except Exception:
+        pass  # what the command does after is not under test
+    assert bridge.operator_epoch > before
+
+
+def test_the_adapters_own_actions_never_take_the_drone_over(
+    drone_module, sim_module, monkeypatch
+):
+    clock, bridge, explorer, empty_path = restarted_rig(
+        drone_module, sim_module, monkeypatch
+    )
+    before = bridge.operator_epoch
+    empty_path(stamp_s=2)  # exploration's own stop: cancel and hold
+    bridge._cancel_nav()
+    bridge._hold_here()
+    for _ in range(3):
+        clock[0] += 0.2
+        bridge._flight_tick()
+    assert bridge.operator_epoch == before
 
 
 def test_a_drone_over_valid_ground_lands_on_it_vertically(drone_module, sim_module):

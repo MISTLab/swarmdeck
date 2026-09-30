@@ -60,19 +60,6 @@ def is_unflown_route_refusal(reason) -> bool:
     return isinstance(reason, str) and reason.startswith("route refused before flight")
 
 
-def _own_after_hold(cancelled, after):
-    """The goal generation a session's own stop ends on: its cancel took
-    `cancelled`, and its zero drive (a hold) may take one more (a drone's
-    drive cancels again, review r3 I1), giving `after`. More than one more
-    means someone else (an operator command) came between: the stop owns
-    only its cancel's, so that command still reads as a takeover."""
-    if type(cancelled) is not int:
-        return after
-    if type(after) is int and cancelled <= after <= cancelled + 1:
-        return after
-    return cancelled
-
-
 # MGG PCI's status while it retries a plan that found nothing, e.g. "planner
 # returned no path; retrying automatically in 1.0 s".
 NO_PATH_REASON = re.compile(r"\bno path\b.*\bretrying\b", re.IGNORECASE)
@@ -478,10 +465,6 @@ class MggExploration:
             config.get("unflown_refusal_max", 3), 0, 100, 3
         )
         self.unflown_refusals = 0
-        # The bridge's goal generation after this session's own start or
-        # stop (its cancel, and a stop's zero drive), so a drone's automatic restart can tell its own
-        # lifecycle from an operator's takeover (drone bridge, review r2 I1).
-        self.own_goal_generation = None
         from adapters.terrain_exclusions import shared_terrain_exclusions
 
         self.terrain_exclusions = shared_terrain_exclusions(bridge, config)
@@ -652,7 +635,7 @@ class MggExploration:
             self.warn("MGG start/stop services are unavailable")
             self.status = "blocked"
             return
-        self.own_goal_generation = self.bridge.cancel_goal()
+        self.bridge.cancel_goal()
         self.generation += 1
         generation = self.generation
         self.started_ns = self.bridge.node.get_clock().now().nanoseconds
@@ -806,11 +789,8 @@ class MggExploration:
             except Exception as exc:
                 self.warn(f"stop request failed; navigation stopped locally: {exc}")
             if cancel_navigation:
-                cancelled = self.bridge.cancel_goal()
+                self.bridge.cancel_goal()
                 self.bridge.drive(0.0, 0.0)
-                self.own_goal_generation = _own_after_hold(
-                    cancelled, getattr(self.bridge, "_goal_generation", None)
-                )
 
     def tick(self):
         # A planner restart can orphan a DDS request forever. Retire expired
