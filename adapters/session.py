@@ -49,6 +49,22 @@ def _emit(bridge: Any, level: str, message: str) -> None:
     print(message)
 
 
+# The operator's command types (dispatch_command): each takes a drone over
+# from its automatic recovery. Nothing else does.
+OPERATOR_COMMAND_TYPES = frozenset(
+    {
+        "stop",
+        "cancel_goal",
+        "drive",
+        "explore",
+        "plan_objective",
+        "flight_command",
+        "body_command",
+        "set_mode",
+    }
+)
+
+
 def _call(bridge: Any, name: str, *args: Any) -> Any:
     fn = getattr(bridge, name, None)
     return fn(*args) if callable(fn) else None
@@ -176,9 +192,12 @@ async def dispatch_command(
     if kind == "project_pixel_arm":
         _call(bridge, "arm_pixel_projection", msg.get("armed") is True)
         return
-    # Every other command is the operator's: a drone's automatic recovery
-    # yields to it before anything else happens (review r4 I1 ruling).
-    _call(bridge, "note_operator_command", kind)
+    if kind in OPERATOR_COMMAND_TYPES:
+        # An operator command: a drone's automatic recovery yields to it
+        # before anything else happens (review r4 I1 ruling). Protocol
+        # messages (hello_ack on every reconnect) and unknown types are no
+        # takeover (review r5 I1).
+        _call(bridge, "note_operator_command", kind)
     if not command_matches_map_epoch(bridge, msg):
         _emit(
             bridge,

@@ -1034,6 +1034,33 @@ def test_the_restarts_own_empty_path_stop_keeps_the_restart(
     )
 
 
+@pytest.mark.parametrize("message", ["hello_ack", "something_new"])
+def test_a_reconnect_keeps_the_hold(drone_module, sim_module, monkeypatch, message):
+    """Review r5 I1: the server's hello_ack on every reconnect (and any
+    message that is not an operator command) is no takeover."""
+    from adapters.drone_blocked import BLOCKED_HOLD_S
+
+    clock, bridge = blocked_rig(drone_module, sim_module, monkeypatch)
+    bridge._flight_tick()  # the hold
+    before = bridge.operator_epoch
+    operator(bridge, {"type": message})
+    assert bridge.operator_epoch == before
+    clock[0] += BLOCKED_HOLD_S
+    bridge._flight_tick()
+    bridge._request_start.assert_called_once()
+
+
+def test_a_reconnect_keeps_the_restart(drone_module, sim_module, monkeypatch):
+    clock, bridge, explorer, empty_path = restarted_rig(
+        drone_module, sim_module, monkeypatch
+    )
+    empty_path(stamp_s=2)
+    operator(bridge, {"type": "hello_ack"})
+    clock[0] += 0.2
+    bridge._flight_tick()
+    assert bridge._blocked_restart is not None
+
+
 OPERATOR_COMMANDS = [
     {"type": "stop"},
     {"type": "cancel_goal"},
@@ -1067,6 +1094,12 @@ def test_every_operator_command_takes_the_drone_over(drone_module, sim_module, m
     except Exception:
         pass  # what the command does after is not under test
     assert bridge.operator_epoch > before
+
+
+def test_the_operator_commands_are_an_explicit_list():
+    from adapters.session import OPERATOR_COMMAND_TYPES
+
+    assert OPERATOR_COMMAND_TYPES == frozenset(m["type"] for m in OPERATOR_COMMANDS)
 
 
 def test_the_adapters_own_actions_never_take_the_drone_over(

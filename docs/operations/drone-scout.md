@@ -1097,7 +1097,9 @@ goal or teleop since the block, and the battery verdict asks for nothing:
   they began in (review r4 I1): every operator command the adapter
   session dispatches bumps it first (Stop, Stop All, goals, Return Home,
   Explore on and off, Explore here, teleop, Land, take-off, cancel, body
-  and mode commands), and so does the bridge's own Stop. The adapter's own
+  and mode commands: `session.OPERATOR_COMMAND_TYPES`), and so does the
+  bridge's own Stop. Protocol messages (`hello_ack` on every reconnect)
+  and unknown types never do (review r5 I1). The adapter's own
   actions never do: exploration's start and stop, MGG's empty path and
   terminal status, route cancels and holds. So a restart ended by MGG's
   empty path is still its own, and its deadline spends the retry if the
