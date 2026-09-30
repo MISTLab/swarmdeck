@@ -2732,3 +2732,23 @@ def test_a_success_resets_the_refused_routes(monkeypatch):
     bridge.nav_status = "succeeded"
     explorer.tick()
     assert explorer.unflown_refusals == 0
+
+
+@pytest.mark.parametrize("between, own", [(0, 2), (1, 1)], ids=["alone", "operator"])
+def test_a_stop_owns_its_cancel_and_hold_but_not_an_operator_between(between, own):
+    """Review r3 I1: a drone's zero drive after the cancel takes one more
+    goal generation, the stop's own; an operator command between the two
+    (one more still) is not the stop's, so it still reads as a takeover."""
+    bridge, explorer = rig()
+    _start_with_path(explorer)
+    bridge._goal_generation = 0
+    bridge.cancel_goal.side_effect = None
+    bridge.cancel_goal.return_value = 1
+
+    def drive(_linear, _angular):
+        bridge._goal_generation = 1 + between + 1  # (operator,) the hold
+
+    bridge._goal_generation = 1
+    bridge.drive.side_effect = drive
+    explorer.stop(status="stopped")
+    assert explorer.own_goal_generation == own

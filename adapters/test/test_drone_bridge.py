@@ -826,6 +826,12 @@ def test_a_restart_ended_by_an_empty_path_is_its_own_not_a_takeover(
     bridge.exploration = explorer
     # A start takes the drone's goal (MggExploration.start: cancel_goal).
     explorer.bridge.cancel_goal.side_effect = bridge._cancel_nav
+    # And its stop's zero drive, the real one: it cancels again (review r3 I1).
+    explorer.bridge.drive.side_effect = bridge.drive
+    explorer.bridge._goal_lock = bridge._goal_lock
+    type(explorer.bridge)._goal_generation = property(
+        lambda _self: bridge._goal_generation
+    )
     explorer.start()
     explorer.stop(status="blocked")
     bridge._flight_tick()  # the hold
@@ -863,6 +869,12 @@ def test_an_operator_stop_after_the_restarts_empty_path_is_still_a_takeover(
     explorer, _status, empty_path = real_exploration(bridge)
     bridge.exploration = explorer
     explorer.bridge.cancel_goal.side_effect = bridge._cancel_nav
+    # And its stop's zero drive, the real one: it cancels again (review r3 I1).
+    explorer.bridge.drive.side_effect = bridge.drive
+    explorer.bridge._goal_lock = bridge._goal_lock
+    type(explorer.bridge)._goal_generation = property(
+        lambda _self: bridge._goal_generation
+    )
     explorer.start()
     explorer.stop(status="blocked")
     bridge._flight_tick()

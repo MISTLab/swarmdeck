@@ -1095,7 +1095,8 @@ goal or teleop since the block, and the battery verdict asks for nothing:
   restart did not start within 20 s", and the next hold begins (review r0
   I6). The restart belongs to the goal generation it was asked for in, or
   one its own exploration then took (the start, or MGG's empty path
-  stopping it: the restart's own lifecycle, and its deadline still spends
+  stopping it, its cancel and the zero-drive hold after it, review r3 I1:
+  the restart's own lifecycle, and its deadline still spends
   the retry if the terminal status never follows, review r2 I1). An
   operator Stop, goal or other command, a return or landing, or teleop
   cancels it, and its deadline then does nothing (review r1 I1). Operator
