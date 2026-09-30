@@ -1337,7 +1337,7 @@ def test_the_automatic_start_fence_drops_an_overtaken_restart(
     clock, bridge, explorer = holding_rig(drone_module, sim_module, monkeypatch)
     starts = explorer.start_client.call_async.call_count
     bridge._blocked_restart = (clock[0] + 20.0, explorer.end_state().ended, 0)
-    bridge._start_retry = (clock[0], 0.5)
+    bridge._start_retry = (clock[0], 0.5, 0)  # automatic, epoch 0
     bridge.note_operator_command("stop")
     bridge._pump_start(clock[0])
     assert explorer.start_client.call_async.call_count == starts
@@ -5809,3 +5809,41 @@ def test_an_automatic_retry_is_fenced_by_its_own_epoch(
     assert started == (0 if owner == "automatic" else 1)
     if owner == "automatic":
         assert bridge._start_retry is None
+
+
+def test_a_stale_restart_marker_never_drops_an_operator_start(
+    drone_module, sim_module, monkeypatch
+):
+    """Review r8 M1: an automatic restart pending (exploration inactive),
+    the operator's Explore here; its region start (owner None) was dropped
+    by the old marker's fence, and the task rolled back 5 s later. The
+    marker fences automatic retries only, and an operator-owned start
+    retires it."""
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = with_mgg(make_bridge(drone_module, sim_module))
+    explorer, _status, _path = real_exploration(bridge)
+    bridge.exploration = explorer
+    bridge._blocked_restart = (clock[0] + 20.0, explorer.end_state().ended, 0)
+    operator(
+        bridge, {"type": "flight_command", "action": "explore_region", "goal": HERE}
+    )
+    assert bridge.operator_epoch != 0  # the marker is stale
+    for _ in range(40):  # 8 s, past the region's 5 s rollback
+        clock[0] += 0.2
+        bridge._flight_tick()
+    assert explorer.active
+    assert region_task(bridge) == "explore_region"
+    assert bridge._blocked_restart is None
+
+
+def test_an_operator_owned_retry_starts_despite_a_stale_marker(
+    drone_module, sim_module, monkeypatch
+):
+    clock, bridge, explorer = holding_rig(drone_module, sim_module, monkeypatch)
+    bridge._blocked_restart = (clock[0] + 20.0, explorer.end_state().ended, 0)
+    bridge.note_operator_command("flight_command", True)
+    bridge._start_retry = (clock[0], 0.5, None)
+    starts = explorer.start_client.call_async.call_count
+    bridge._pump_start(clock[0])
+    assert explorer.start_client.call_async.call_count == starts + 1
+    assert bridge._blocked_restart is None

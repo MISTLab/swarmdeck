@@ -506,8 +506,11 @@ class DroneBridge(RobotBridge):
         self._region: RegionTask | None = None
         # When a terminal status after an empty path began to be awaited.
         self._awaited_since: float | None = None
-        # A wanted exploration start not yet taken: (next try, backoff).
-        self._start_retry: tuple[float, float] | None = None
+        # A wanted exploration start not yet taken: (next try, backoff,
+        # automatic_epoch). automatic_epoch is the operator-takeover epoch of
+        # an automatic (blocked-exploration) start, None for any other start
+        # (review r7 I1, r8 M2).
+        self._start_retry: tuple[float, float, int | None] | None = None
         self._mgg_requests = self._create_mgg_requests(node, ns)
         # On the pad: out of MGG's auction too, until a take-off rejoins it;
         # and no region an earlier adapter may have left in a running MGG.
@@ -1550,11 +1553,17 @@ class DroneBridge(RobotBridge):
         if now < due or self._start_held(now):
             return
         restart = getattr(self, "_blocked_restart", None)
+        if automatic_epoch is None and restart is not None:
+            # An operator-owned start: the old automatic marker is retired,
+            # never fences it (review r8 M1).
+            self._blocked_restart = restart = None
 
         def overtaken():
-            return (
-                automatic_epoch is not None and automatic_epoch != self.operator_epoch
-            ) or (restart is not None and restart[2] != self.operator_epoch)
+            # Only automatic starts are fenced (review r8 M1).
+            return automatic_epoch is not None and (
+                automatic_epoch != self.operator_epoch
+                or (restart is not None and restart[2] != self.operator_epoch)
+            )
 
         if overtaken():
             # An automatic start an operator command has overtaken: never
