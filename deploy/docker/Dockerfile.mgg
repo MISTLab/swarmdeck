@@ -5,7 +5,7 @@ COPY deploy/docker/use-ros-snapshot.sh deploy/docker/ros-snapshot-key.asc /tmp/
 RUN bash /tmp/use-ros-snapshot.sh
 # Pin the planner: the ros2 branch of MGGPlanner. SwarmDeck plans on the MOLA
 # grid only, so MGG is built without OctoMap (MGG_WITH_OCTOMAP=OFF).
-ARG MGG_REV=2afcfbf26e53eca4bd9f24d7b932c624f318347c
+ARG MGG_REV=feab1ad1d931cc9e0dc8527cf9f42de60c877184
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential git python3-colcon-common-extensions python3-yaml \
     libeigen3-dev libboost-dev libyaml-cpp-dev libssl-dev nlohmann-json3-dev \
