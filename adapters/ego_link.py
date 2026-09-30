@@ -131,8 +131,11 @@ class SequenceStore:
 
     def take(self) -> int:
         if self._next >= self._limit:
-            self._limit = self._next + self.block
-            _write_atomically(self.path, str(self._limit))
+            limit = self._next + self.block
+            # Reserved only once durably written (review r1 M2): a failed
+            # write raises and reserves nothing.
+            _write_atomically(self.path, str(limit))
+            self._limit = limit
         sequence = self._next
         self._next += 1
         return sequence

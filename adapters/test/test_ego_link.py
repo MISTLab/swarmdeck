@@ -223,3 +223,27 @@ def test_legacy_planning_baselines_wait_for_a_change(state):
     assert not link.current(goal)
     link.on_fsm_state("EXEC_TRAJ")
     assert link.current(goal)
+
+
+def test_a_failed_watermark_write_reserves_nothing(tmp_path, monkeypatch):
+    """Review r1 M2: the limit moved before the write; after a failed write
+    (ENOSPC, say) the next take used an unreserved sequence."""
+    from adapters import ego_link
+
+    real = ego_link._write_atomically
+    calls = []
+
+    def failing_once(path, text):
+        calls.append(text)
+        if len(calls) == 1:
+            raise OSError(28, "No space left on device")
+        real(path, text)
+
+    monkeypatch.setattr(ego_link, "_write_atomically", failing_once)
+    path = tmp_path / "seq"
+    store = ego_link.SequenceStore(path, block=10, clock=lambda: 100)
+    with pytest.raises(OSError):
+        store.take()
+    assert not path.exists()
+    assert store.take() == 100  # reserved now, by a write that succeeded
+    assert calls == ["110", "110"] and path.read_text() == "110"
