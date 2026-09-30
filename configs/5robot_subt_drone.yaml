@@ -47,7 +47,10 @@ map:
     # Each ground robot's allowance is its spec's half-diagonal; the Spot
     # is closest, with about 0.14 m beyond the take-off radius after that
     # allowance. This replaces (-18.0, -2.75), which failed that bound.
-    robot_4: {x: -18.0, y: -3.0, z: 0.05, yaw: 0.0}
+    # It faces the 3.3 m gate at (-10.5, 0): 0.3805 rad (21.8 deg). Facing
+    # +x, its first scouting plan, straight ahead, stopped it by the front
+    # wall beside the gate (diag-drone3 §1.4).
+    robot_4: {x: -18.0, y: -3.0, z: 0.05, yaw: 0.3805}
 
 alerts:
   unattended_threshold_s: 45

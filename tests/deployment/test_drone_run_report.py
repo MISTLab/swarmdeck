@@ -317,7 +317,12 @@ def test_the_subt_drone_pad_keeps_the_take_off_radius_clear():
     poses = config["map"]["start_poses"]
     pad = poses["robot_4"]
     assert (pad["x"], pad["y"]) == SUBT_STARTS["robot_4"]
-    assert (pad["z"], pad["yaw"]) == (0.05, 0.0)
+    assert pad["z"] == 0.05
+    # Facing the 3.3 m gate at (-10.5, 0) (diag-drone3 §1.4): the first
+    # scouting plan, straight ahead, heads for the gate, not the front wall.
+    assert pad["yaw"] == pytest.approx(
+        math.atan2(0.0 - pad["y"], -10.5 - pad["x"]), abs=1e-3
+    )
     spec = robot_spec("drone")
     flight = DroneConfig.from_session(
         config["fleet"], spec.flight, spec.footprint_radius, spec.base_height

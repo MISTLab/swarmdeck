@@ -980,8 +980,12 @@ reserve left, recharges and relaunches; no collisions.
 (`scripts/sim-up --scenario subt_drone`; the simulation now takes up to five
 peers, `peer0`–`peer4`). The ground fleet stands as in
 `4robot_subt_finals.yaml`; the drone (`robot_4`, drift odometry) stands on
-its pad behind it at (−18.5, 0), facing the tunnel, so the fleet-wide
-Explore releases it last. `fleet.drone.battery`: `flight_time_s` 900 (1200 by
+its pad behind it at (−18.0, −3.0), facing the gate at (−10.5, 0) (yaw
+0.3805 rad, 21.8°), so the fleet-wide Explore releases it last. The pad
+keeps the 1.755 m take-off radius clear of the back wall (2.0 m), the side
+wall (2.5 m) and every ground robot's body; it faces the gate because,
+facing +x, the drone's first scouting plan stopped it by the front wall
+beside the gate (diag-drone3 §1.4). `fleet.drone.battery`: `flight_time_s` 900 (1200 by
 default), `recharge_s` 300, `auto_relaunch` true, the reserve at its default
 120 s. The shorter battery is for the trial's 20 simulated minutes: the
 battery drains in wall time while the trial's deadline is simulated time,

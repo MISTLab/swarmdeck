@@ -867,7 +867,8 @@ def test_subt_drone_scenario_stands_the_drone_behind_the_ground_fleet():
     x, y, z = (float(v) for v in drone.find("body").get("position").split(","))
     assert -19.5 < x < -11.5 and abs(y) < 4.5
     yaw, _p, _r = (float(v) for v in drone.find("body").get("orientation").split(","))
-    assert yaw == pytest.approx(0.0, abs=1e-6)
+    # Facing the gate at (-10.5, 0), in degrees (diag-drone3 §1.4).
+    assert yaw == pytest.approx(math.degrees(math.atan2(-y, -10.5 - x)), abs=0.1)
     assert all(
         x < float(body.get("position").split(",")[0]) - 1.0 for body in ground.values()
     )
