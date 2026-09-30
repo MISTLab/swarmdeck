@@ -41,6 +41,16 @@ def deployment_transform(pose):
     )
 
 
+def deployment_z(pose):
+    """A surveyed start pose's height, 0 without one: the deployment frame
+    is placed in x, y and yaw only, so heights are carried with it."""
+    try:
+        z = float(pose.get("z", 0.0)) if isinstance(pose, dict) else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+    return z if math.isfinite(z) else 0.0
+
+
 DEFAULT_RESERVATION_SETTLE_S = 0.5
 
 
@@ -136,9 +146,22 @@ class PeerCoordinator:
         # in the deployment frame and hands the others' to its own MGG, which
         # keeps a disc around each clear of routes for as long as reports come.
         self.peer_positions = {}
+        # Each peer's base_link height in the deployment frame, lifted by
+        # its start pose's z (deployment_transform has none), when reported.
+        self.peer_heights = {}
+        self.deployment_z = deployment_z(config.get("deployment_start_pose"))
         self.peer_bodies_at = 0.0
         self.peer_pose_publisher = self.peer_pose_subscription = None
         self.peer_bodies_publisher = None
+        # A drone's: each ground peer's [top above base_link, horizontal
+        # radius], m, by robot (adapter_sim.fleet_aerial_peer_specs). Its MGG
+        # gets them as bodies with a top on aerial_peer_bodies, and keeps
+        # aerial_peer_margin_m around and over them (diag-drone4 §5 D3).
+        self.aerial_peer_specs = {
+            str(robot): (float(top), float(radius))
+            for robot, (top, radius) in (config.get("aerial_peer_specs") or {}).items()
+        }
+        self.aerial_peer_bodies_publisher = None
         if self.deployment_from_map is not None:
             self.peer_pose_publisher = bridge.node.create_publisher(
                 String, "/swarmdeck/peer_poses", 20
@@ -149,6 +172,10 @@ class PeerCoordinator:
             self.peer_bodies_publisher = bridge.node.create_publisher(
                 PoseArray, f"/{bridge.id}/mgg/peer_bodies", 5
             )
+            if self.aerial_peer_specs:
+                self.aerial_peer_bodies_publisher = bridge.node.create_publisher(
+                    PoseArray, f"/{bridge.id}/mgg/aerial_peer_bodies", 5
+                )
 
     def publish(self, intention):
         if intention is not None:
@@ -398,6 +425,11 @@ class PeerCoordinator:
             ):
                 return
             self.peer_positions[robot] = (x, y, self.clock())
+            z = value.get("z")
+            if isinstance(z, (int, float)) and math.isfinite(z):
+                self.peer_heights[robot] = float(z)
+            else:
+                self.peer_heights.pop(robot, None)
         except (ValueError, KeyError, TypeError):
             return
 
@@ -441,17 +473,17 @@ class PeerCoordinator:
                     [float(pose["x"]), float(pose["y"]), 0.0, 1.0]
                 )
                 if np.all(np.isfinite(here)):
+                    report = {
+                        "robot_id": self.bridge.id,
+                        "session_id": self.raw_authority["mission_id"],
+                        "x": float(here[0]),
+                        "y": float(here[1]),
+                    }
+                    z = pose.get("z")
+                    if isinstance(z, (int, float)) and math.isfinite(z):
+                        report["z"] = float(z) + self.deployment_z
                     self.peer_pose_publisher.publish(
-                        self.msg_type(
-                            data=json.dumps(
-                                {
-                                    "robot_id": self.bridge.id,
-                                    "session_id": self.raw_authority["mission_id"],
-                                    "x": float(here[0]),
-                                    "y": float(here[1]),
-                                }
-                            )
-                        )
+                        self.msg_type(data=json.dumps(report))
                     )
         except (KeyError, TypeError, ValueError):
             pass
@@ -471,6 +503,40 @@ class PeerCoordinator:
                 body.orientation.w = 1.0
                 message.poses.append(body)
         self.peer_bodies_publisher.publish(message)
+        if self.aerial_peer_bodies_publisher is not None:
+            self.aerial_peer_bodies_publisher.publish(self.aerial_peer_bodies(fresh))
+
+    def aerial_peer_bodies(self, fresh):
+        """The ground peers as bodies with a top, in this robot's planning
+        frame, for a drone's MGG: position x/y a peer's centre, z its top
+        (its base_link height plus its platform's top above it),
+        orientation.x its horizontal radius, orientation.y/z 0 and
+        orientation.w 0 (not a quaternion). A peer without a reported
+        height, or without a spec (a drone), is left out."""
+        message = self.exclusions_type()
+        message.header.frame_id = self.frame
+        if not fresh:
+            return message
+        planning_from_deployment = np.linalg.inv(
+            self.authority["T_component_navigation"]
+        )
+        for robot, (x, y, seen) in self.peer_positions.items():
+            spec = self.aerial_peer_specs.get(robot)
+            z = self.peer_heights.get(robot)
+            if self.clock() - seen > 3.0 or spec is None or z is None:
+                continue
+            top, radius = spec
+            base = planning_from_deployment @ np.array(
+                [x, y, z - self.deployment_z, 1.0]
+            )
+            body = self.pose_type()
+            body.position.x, body.position.y = float(base[0]), float(base[1])
+            body.position.z = float(base[2]) + top
+            body.orientation.x = radius
+            body.orientation.y = body.orientation.z = 0.0
+            body.orientation.w = 0.0
+            message.poses.append(body)
+        return message
 
     def tick(self):
         if self.clock() - self.reported_at >= 1.0:

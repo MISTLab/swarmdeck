@@ -39,6 +39,15 @@ SCOUT_BAND_MARGIN_M = 0.15
 # A landing site the drone has to fly to, level, has its ground at least this
 # far under the drone's underside (review r1 I2).
 LANDING_SITE_BELOW_M = 0.3
+# EGO's grid_map/obstacles_inflation (deploy/drone/drone.launch.py) and the
+# tolerance its occupied-start check allows while executing
+# (ego_replan_fsm.cpp). MGG keeps their sum around and over the ground peers
+# the drone's adapter hands it as aerial bodies (diag-drone4 §5 D3: MGG
+# planned 0.0 m over a parked Spot's top, EGO's inflation reached 0.35 m
+# above it, and three of four occupied starts followed).
+EGO_OBSTACLES_INFLATION_M = 0.25
+EGO_OCCUPIED_START_TOLERANCE_M = 0.1
+AERIAL_PEER_MARGIN_M = EGO_OBSTACLES_INFLATION_M + EGO_OCCUPIED_START_TOLERANCE_M
 # EGO routes arrive within this of their goal (adapters/ego_route.EgoRoute):
 # a return may hold that far under the take-off height it flew home at.
 EGO_ARRIVAL_M = 0.5

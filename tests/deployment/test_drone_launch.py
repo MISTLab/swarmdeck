@@ -154,6 +154,15 @@ def test_the_adapters_short_stop_arrival_is_egos_no_replan_radius(drone_launch):
     assert params["fsm/thresh_no_replan_meter"] == EGO_NO_REPLAN_M
 
 
+def test_egos_inflation_is_the_one_mgg_keeps_over_ground_peers(drone_launch):
+    """MGG's aerial_peer_margin_m (deploy/mgg/fleet.launch.py) is EGO's
+    inflation plus its occupied-start tolerance while executing."""
+    from adapters.drone_config import EGO_OBSTACLES_INFLATION_M
+
+    params = drone_launch.ego_parameters("robot_4", 0, 3.0, 3.0)
+    assert params["grid_map/obstacles_inflation"] == EGO_OBSTACLES_INFLATION_M
+
+
 def test_ground_relative_band_is_opt_in_and_uses_the_drone_config(drone_launch):
     defaults = drone_launch.ego_parameters("robot_0", 0, 3.0, 3.0)
     assert not defaults.get("grid_map/flight_band_enabled", False)

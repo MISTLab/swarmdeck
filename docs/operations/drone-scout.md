@@ -902,6 +902,11 @@ The drone adapter (`adapters/adapter_sim/drone_bridge.py`) and the MGG launch
   edge.
 - `aerial_home_height_m` = the session's take-off height (`DroneConfig`, the
   adapter's own; `adapters/drone_config.py` is in the MGG image for this).
+- `aerial_peer_margin_m` = EGO's inflation (0.25 m) plus its occupied-start
+  tolerance while executing (0.1 m): `AERIAL_PEER_MARGIN_M`, 0.35 m, in
+  `adapters/drone_config.py`. MGG keeps it around and over the ground peers
+  that the drone's adapter publishes on `/<drone>/mgg/aerial_peer_bodies`
+  (diag-drone4 §5 D3; see "Aerial peer bodies" below).
 - `PlanningParams.v_max` = cruise (3 m/s). Each simulated ground robot bids
   at its controller's top speed, the sim Nav2 DWB's `max_vel_x` 0.6 m/s
   (`GROUND_CRUISE_MPS`). MGG reads `v_max` for bids only: they are costed in
@@ -926,6 +931,26 @@ The drone adapter (`adapters/adapter_sim/drone_bridge.py`) and the MGG launch
   footprint tilt and cell rise, the lidar's `mount_height`): the aerial
   overrides leave these ground-only checks out
   (`tests/deployment/test_mgg_launch.py`).
+
+**Aerial peer bodies** (`adapters/peer_coordination.py`, diag-drone4 §5 D3).
+MGG's peer discs have no height. It planned the drone 0.0 m over a parked
+Spot's top, which EGO inflates by 0.25 m. So a drone's coordinator also
+hands its MGG every ground peer as a body with a top, at 2 Hz, on
+`/<drone>/mgg/aerial_peer_bodies`. The message is a `geometry_msgs/PoseArray`
+in the drone's planning frame:
+- `position.x`/`y` is the peer's centre.
+- `position.z` is its top: its base_link height plus its platform's
+  `body_top_above_base_m` (`spawn_fleet`, the peer mask's `top_height`).
+- `orientation.x` is its horizontal radius, the planning half-diagonal
+  `mgg_planning_half_diagonal_m`.
+- `orientation.y` = `z` = `w` = 0 (not a quaternion).
+
+The peers' positions and frame transforms are those of `peer_bodies`. Each
+peer's report on `/swarmdeck/peer_poses` also carries its height, raised by
+its start pose's `z`, because the deployment frame has no height. Peers
+without a height report, peers without a spec (drones) and stale reports
+are left out. `adapter_sim.fleet_aerial_peer_specs` gives each ground
+robot's spec to the drone's bridge (`aerial_peer_specs`).
 
 **Failed routes while exploring.** A drone's EGO route fails with
 `trajectory failed: ...; replanning` or `no progress along the route`, which

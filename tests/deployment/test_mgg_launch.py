@@ -1078,3 +1078,26 @@ def test_sim_reverse_departures_match_the_controller(
                 "reach_distance", MGG_DEFAULT_REACH_DISTANCE_M
             )
             assert reach >= tolerance
+
+
+def test_a_drones_planner_keeps_egos_margin_over_ground_peers(
+    launch_module, monkeypatch, tmp_path
+):
+    """diag-drone4 §5 D3: MGG planned the drone 0.0 m over a parked Spot, EGO
+    required 0.25 m of inflation plus its 0.1 m start tolerance, and three
+    of four occupied starts followed. The drone's planner keeps that margin
+    around and over the aerial peer bodies its adapter publishes."""
+    from adapters.drone_config import (
+        AERIAL_PEER_MARGIN_M,
+        EGO_OBSTACLES_INFLATION_M,
+        EGO_OCCUPIED_START_TOLERANCE_M,
+    )
+
+    _module, (ground, drone) = load_drone_fleet_launch(
+        monkeypatch, tmp_path, "mgg_drone_aerial_peer_margin"
+    )
+    assert drone["aerial_peer_margin_m"] == pytest.approx(0.35)
+    assert AERIAL_PEER_MARGIN_M == pytest.approx(
+        EGO_OBSTACLES_INFLATION_M + EGO_OCCUPIED_START_TOLERANCE_M
+    )
+    assert "aerial_peer_margin_m" not in ground

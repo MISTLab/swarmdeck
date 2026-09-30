@@ -82,7 +82,12 @@ def aerial_overrides(spec, drone, sensor_overrides, bounds_min, bounds_max):
     ground-only checks (terrain, turn room, departures, unobserved ground).
     `drone` is the session's DroneConfig, as the adapter resolves it: MGG's
     home for a drone that starts landed is its take-off height over the
-    pad, where the take-off climbs to and Return Home flies back to."""
+    pad, where the take-off climbs to and Return Home flies back to.
+    `aerial_peer_margin_m`: EGO's inflation plus its occupied-start
+    tolerance, kept around and over the ground peers the adapter publishes
+    on aerial_peer_bodies (adapters/peer_coordination.py)."""
+    from adapters.drone_config import AERIAL_PEER_MARGIN_M
+
     return {
         "RobotParams.type": "kAerialRobot",
         "PlanningParams.v_max": spec.flight.cruise_mps,
@@ -90,6 +95,7 @@ def aerial_overrides(spec, drone, sensor_overrides, bounds_min, bounds_max):
         "PlanningParams.yaw_rate_max": spec.flight.max_yaw_rate_rps,
         "PlanningParams.nearest_range_z": AERIAL_NEAREST_RANGE_Z_M,
         "aerial_home_height_m": drone.takeoff_height_m,
+        "aerial_peer_margin_m": AERIAL_PEER_MARGIN_M,
         "SensorParams.VLP16.center_offset": [spec.lidar_x, 0.0, spec.lidar_z],
         **sensor_overrides,
         "BoundedSpaceParams.Global.min_val": bounds_min,

@@ -103,8 +103,10 @@ sys.path.insert(0, str(REPO / "swarmdeck_ros" / "src" / "swarmdeck_sim" / "scena
 from spawn_fleet import (  # noqa: E402
     DEFAULT_ROBOT_PROFILE,
     ROBOT_PROFILES,
+    body_top_above_base_m,
     is_aerial,
     mgg_peer_clearance_m,
+    mgg_planning_half_diagonal_m,
     robot_spec,
     robot_types,
 )
@@ -1937,6 +1939,20 @@ def fleet_aerial_ids(prefix: str, platforms: list[str]) -> frozenset[str]:
     )
 
 
+def fleet_aerial_peer_specs(prefix: str, platforms: list[str]) -> dict[str, list]:
+    """Each ground robot's [top above base_link, planning half-diagonal], m:
+    the bodies a drone's MGG keeps its margin around and over
+    (adapters/peer_coordination.py, aerial_peer_bodies)."""
+    return {
+        f"{prefix}{i}": [
+            body_top_above_base_m(robot_spec(platform)),
+            mgg_planning_half_diagonal_m(robot_spec(platform)),
+        ]
+        for i, platform in enumerate(platforms)
+        if not is_aerial(platform)
+    }
+
+
 def peer_separation_monitor(
     spec,
     fleet_half_lengths_m,
@@ -1984,6 +2000,7 @@ def build_bridges(
 
     half_lengths = fleet_half_lengths(prefix, platforms)
     aerial_ids = fleet_aerial_ids(prefix, platforms)
+    aerial_peer_specs = fleet_aerial_peer_specs(prefix, platforms)
     bridges = []
     for i, platform in enumerate(platforms):
         drone = is_aerial(platform)
@@ -2014,6 +2031,7 @@ def build_bridges(
                         == "deployment"
                         else None
                     ),
+                    **({"aerial_peer_specs": aerial_peer_specs} if drone else {}),
                 },
                 planning_config={
                     "backend": os.environ.get("SWARMDECK_PLANNING_BACKEND", ""),

@@ -528,6 +528,23 @@ def mgg_peer_clearance_m(spec: RobotSpec) -> float:
     )
 
 
+def mgg_planning_half_diagonal_m(spec: RobotSpec) -> float:
+    """Half the diagonal of MGG's planning box for this platform (its
+    chassis plus MGG_SIZE_EXTENSION_M): its horizontal reach from base_link."""
+    return (
+        math.hypot(
+            spec.length + MGG_SIZE_EXTENSION_M, spec.width + MGG_SIZE_EXTENSION_M
+        )
+        / 2.0
+    )
+
+
+def body_top_above_base_m(spec: RobotSpec) -> float:
+    """The platform's highest point above base_link: its mapping lidar or its
+    deck, whichever is higher (autonomy/peer_mask.py's top_height)."""
+    return max(spec.deck_top, spec.lidar_z)
+
+
 def robot_types(
     fleet_cfg: Mapping[str, Any] | None, count: int, prefix: str
 ) -> list[str]:

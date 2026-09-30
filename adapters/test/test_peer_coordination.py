@@ -885,3 +885,111 @@ def test_equal_clock_handover_authority_follows_the_election(monkeypatch, origin
         coordinator.on_authority(NS(data=json.dumps(stale)))
         assert coordinator.raw_authority == new_owner
         assert coordinator.received_at == 1.0
+
+
+def test_a_drones_coordinator_hands_mgg_its_ground_peers_as_aerial_bodies(
+    monkeypatch,
+):
+    """diag-drone4 §5 D3: MGG planned the drone 0.0 m over a parked Spot
+    whose top EGO inflates. The drone's MGG gets each ground peer as a body
+    with a top (aerial_peer_bodies): position x/y its centre and z its top
+    in the drone's planning frame, orientation.x its planning half-diagonal,
+    orientation.w 0 (not a quaternion)."""
+    monkeypatch.delenv("SWARMDECK_MISSION_ID", raising=False)
+    monkeypatch.setitem(sys.modules, "std_msgs.msg", NS(String=lambda **kw: NS(**kw)))
+    monkeypatch.setitem(
+        sys.modules,
+        "geometry_msgs.msg",
+        NS(
+            Pose=lambda: NS(
+                position=NS(x=0, y=0, z=0), orientation=NS(x=0, y=0, z=0, w=1)
+            ),
+            PoseArray=lambda: NS(header=NS(frame_id=""), poses=[]),
+        ),
+    )
+    mission = str(uuid.uuid4())
+    wire, now = [], [0.0]
+    published = {}
+
+    def coordinator(robot, start, config=None):
+        node = NS(
+            create_publisher=lambda _type, topic, _depth: NS(
+                publish=lambda msg: (
+                    wire.append(msg)
+                    if hasattr(msg, "data")
+                    else published.setdefault(topic, []).append(msg)
+                )
+            ),
+            create_subscription=lambda *args: None,
+        )
+        value = PeerCoordinator(
+            NS(node=node, id=robot, navigation_frame="map"),
+            {"deployment_start_pose": start, **(config or {})},
+        )
+        value.clock = lambda: now[0]
+        value.on_authority(
+            NS(
+                data=json.dumps(
+                    {
+                        "robot_id": robot,
+                        "mission_id": mission,
+                        "robot_map_epoch": 0,
+                        "run_id": robot_run_id(mission, robot, 0),
+                        "participants": ["r0", "r1", "r2", "r4"],
+                        "component_id": f"component:{robot}",
+                        "solution_order": [0, -1],
+                        "navigation_frame": "map",
+                        "T_component_navigation": np.eye(4).tolist(),
+                    }
+                )
+            )
+        )
+        return value
+
+    # A Spot and a Scout start 2 m ahead of the drone's pad; the drone faces
+    # +y (a quarter turn) from 5 cm higher.
+    spot = coordinator("r0", {"x": -16.5, "y": -1.0, "z": 0.15, "yaw": 0.0})
+    scout = coordinator("r2", {"x": -16.5, "y": 1.0, "z": 0.15, "yaw": 0.0})
+    other_drone = coordinator("r1", {"x": -20.0, "y": 0.0, "z": 0.05, "yaw": 0.0})
+    drone = coordinator(
+        "r4",
+        {"x": -18.0, "y": -3.0, "z": 0.05, "yaw": math.pi / 2},
+        {"aerial_peer_specs": {"r0": [0.47, 0.637], "r2": [0.33, 0.43]}},
+    )
+    topic = "/r4/mgg/aerial_peer_bodies"
+    drone.publish_peer_bodies()
+    assert published[topic][-1].poses == []  # no peer heard yet
+    spot.bridge.map_pose = lambda: {"x": 0.8, "y": 0.66, "z": 0.34, "yaw": 1.1}
+    scout.bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "z": -0.03, "yaw": 0.0}
+    other_drone.bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "z": 1.2, "yaw": 0.0}
+    for peer in (spot, scout, other_drone):
+        peer.publish_peer_bodies()
+        report = json.loads(wire[-1].data)
+        # Its height travels with it, from its own start's.
+        assert report["z"] == pytest.approx(
+            peer.bridge.map_pose()["z"] + (0.05 if peer is other_drone else 0.15)
+        )
+        drone.receive_peer_pose(wire[-1])
+    drone.publish_peer_bodies()
+    bodies = published[topic][-1]
+    assert bodies.header.frame_id == drone.frame
+    # Only the ground peers it has a spec for, in its planning frame: a
+    # quarter turn from the deployment frame, 5 cm lower.
+    by_radius = {round(b.orientation.x, 3): b for b in bodies.poses}
+    assert set(by_radius) == {0.637, 0.43}
+    body = by_radius[0.637]
+    # World (-15.70, -0.34): 2.66 m ahead of the pad along its +x (world +y)
+    # and 2.3 m to its right.
+    assert (body.position.x, body.position.y) == pytest.approx((2.66, -2.3))
+    assert body.position.z == pytest.approx(0.34 + 0.15 - 0.05 + 0.47)
+    assert (body.orientation.y, body.orientation.z, body.orientation.w) == (0, 0, 0)
+    assert by_radius[0.43].position.z == pytest.approx(-0.03 + 0.1 + 0.33)
+    # A ground robot's coordinator publishes no aerial bodies.
+    assert "/r0/mgg/aerial_peer_bodies" not in published
+    # Peers that stop reporting stop counting.
+    now[0] = 4.0
+    drone.on_authority(
+        NS(data=json.dumps(drone.raw_authority | {"solution_order": [1, 0]}))
+    )
+    drone.publish_peer_bodies()
+    assert published[topic][-1].poses == []
