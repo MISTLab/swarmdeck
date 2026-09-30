@@ -108,6 +108,7 @@ def make_bridge(drone_module, sim_module, state=FLYING):
     bridge._blocked_restart = None
     bridge._blocked_restarts_failed = 0
     bridge._blocked_restart_failed = None
+    bridge._occupied_start_ban = None
     # Every bridge that leaves the fleet or ticks the flight reaches MGG's
     # services and the reach topic.
     for name in (
@@ -382,6 +383,109 @@ def test_a_scouting_route_into_a_wall_at_hand_is_refused_unflown(
     assert not is_physical_no_progress_failure(bridge._nav_failure_reason)
     bridge._send_ego_goal.assert_not_called()
     assert ("ego",) not in [c.args for c in bridge._publish_source.call_args_list]
+
+
+def banned_at(bridge, point, age_s=1.0):
+    """An occupied start `age_s` ago at `point` (diag-drone4 §5 D5)."""
+    bridge._occupied_start_ban = (point, time.monotonic() - age_s)
+
+
+def test_after_an_occupied_start_a_route_ending_near_it_is_refused_unflown(
+    drone_module, sim_module
+):
+    """D5: the next plan may not target within 1.5 m of the point where EGO
+    found its start occupied; refused unflown, so it costs no attempt."""
+    from adapters.exploration import is_unflown_route_refusal
+
+    bridge = make_bridge(drone_module, sim_module)
+    bridge._objectives[0] = "explore"
+    banned_at(bridge, (9.5, 3.0, 1.3))  # 1.1 m from the end, 1 m off the path
+    assert bridge.follow_path(plan(), expected_generation=0) == 0
+    assert bridge.nav_status == "failed"
+    assert is_unflown_route_refusal(bridge._nav_failure_reason)
+    assert "occupied start" in bridge._nav_failure_reason
+    bridge._send_ego_goal.assert_not_called()
+
+
+def test_after_an_occupied_start_a_route_through_it_is_refused_unflown(
+    drone_module, sim_module
+):
+    """drone-r2: the retry's straight leg passed 0.16 m from the Spot the
+    last occupied start was over, 2.7 m short of its end."""
+    from adapters.exploration import is_unflown_route_refusal
+
+    bridge = make_bridge(drone_module, sim_module)
+    bridge._objectives[0] = "explore"
+    banned_at(bridge, (5.0, 2.3, 1.2))
+    assert bridge.follow_path(plan(), expected_generation=0) == 0
+    assert bridge.nav_status == "failed"
+    assert is_unflown_route_refusal(bridge._nav_failure_reason)
+    assert "passes" in bridge._nav_failure_reason
+
+
+@pytest.mark.parametrize(
+    "point, age_s",
+    [
+        ((5.0, 2.3, 0.7), 1.0),  # the route passes 0.6 m over it
+        ((5.0, 2.8, 1.3), 1.0),  # 0.8 m beside it
+        ((5.0, 2.3, 1.3), 61.0),  # the ban has expired
+    ],
+)
+def test_a_route_clear_of_the_occupied_start_or_after_the_ban_is_flown(
+    drone_module, sim_module, point, age_s
+):
+    bridge = make_bridge(drone_module, sim_module)
+    bridge._objectives[0] = "explore"
+    banned_at(bridge, point, age_s)
+    assert bridge.follow_path(plan(), expected_generation=0) == 0
+    assert bridge.nav_status == "active"
+
+
+def test_a_route_leaving_the_occupied_start_from_over_it_is_flown(
+    drone_module, sim_module
+):
+    """After a climb the drone hovers over the occupied start: a route away
+    from there leaves the ban; it never enters it."""
+    bridge = make_bridge(drone_module, sim_module)
+    bridge._objectives[0] = "explore"
+    banned_at(bridge, (1.0, 2.0, 0.9))
+    assert bridge.follow_path(plan(), expected_generation=0) == 0
+    assert bridge.nav_status == "active"
+
+
+@pytest.mark.parametrize("objective", ["navigate", "return_home"])
+def test_operator_goals_and_the_way_home_ignore_the_occupied_start_ban(
+    drone_module, sim_module, objective
+):
+    bridge = make_bridge(
+        drone_module,
+        sim_module,
+        state=RETURNING if objective == "return_home" else FLYING,
+    )
+    bridge._objectives[0] = objective
+    banned_at(bridge, (5.0, 2.0, 1.3))
+    banned_route = plan()
+    assert bridge.follow_path(banned_route, expected_generation=0) == 0
+    assert bridge.nav_status == "active"
+
+
+def test_an_occupied_start_sets_the_ban_and_a_scouting_success_clears_it(
+    drone_module, sim_module
+):
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.follow_path(plan())
+    bridge._on_ego_state(type("Msg", (), {"data": "OCCUPIED_START"})())
+    bridge._ego_tick()
+    point, _at = bridge._occupied_start_ban
+    assert point == (1.0, 2.0, 1.3)
+    bridge._objectives[2] = "explore"
+    bridge._goal_generation = 2
+    bridge._ego_state = "EXEC_TRAJ"
+    assert bridge.follow_path(scouting_route((4.0, 2.0, 1.3), (6.0, 2.0, 1.3)), 2) == 2
+    bridge.map_pose = lambda: {"x": 6.0, "y": 2.0, "z": 1.3, "yaw": 0.0}
+    bridge._ego_tick()
+    assert bridge.nav_status == "succeeded"
+    assert bridge._occupied_start_ban is None
 
 
 def test_an_operator_route_is_not_cut_at_a_wall(drone_module, sim_module):

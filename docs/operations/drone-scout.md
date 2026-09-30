@@ -831,6 +831,18 @@ retreat raises `retreat_stopped`, "recovering automatically". Only repeats
 exhaust exploration's budget and reach the blocked-exploration hold.
 Historical passage is not a guarantee against newly moved obstacles.
 
+After an occupied start at P (diag-drone4 §5 D5: in run drone-r2 the retry
+flew back over the same parked Spot 1.4 s after restarting, its straight
+leg 0.16 m from it), a scouting route is refused before flight when it ends
+within 1.5 m of P, or when its planned path enters the cylinder 0.5 m
+around P horizontally and vertically (EGO's inflation plus the drone's
+radius). Passing more than 0.5 m over P is allowed, and so is leaving the
+cylinder from within it (after a climb). The ban lasts until a scouting
+route succeeds, or 60 s. A refusal costs no movement attempt; exploration's
+bound on refusals (`unflown_refusal_max`) still applies, as do the battery
+verdict and the operator epoch. Operator goals and the way home are never
+refused.
+
 ### Ceiling investigation and re-flight (2026-09-27, tuf)
 
 Baseline EGO `a20da68`, scripted Step-9 goal sequence: four goals reached,

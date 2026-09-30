@@ -202,6 +202,26 @@ RETREAT_HOVERING_REASON = (
     "trajectory failed: occupied start, the retreat stopped ({why}){then}; "
     "replanning from the hover"
 )
+# After an occupied start at P (diag-drone4 §5 D5: the retry in run drone-r2
+# flew over the same parked Spot 1.4 s after restarting), a scouting route
+# is refused before flight when it ends within OCCUPIED_START_TARGET_BAN_M
+# of P, or when its planned path enters the cylinder of
+# OCCUPIED_START_PATH_BAN_M horizontally and vertically around P (EGO's
+# 0.25 m inflation plus the drone's 0.25 m radius): over P by more than
+# that is allowed, and so is leaving the cylinder from within it. Until a
+# scouting route succeeds, or for OCCUPIED_START_BAN_S. Operator goals and
+# the way home are never refused.
+OCCUPIED_START_TARGET_BAN_M = 1.5
+OCCUPIED_START_PATH_BAN_M = 0.5
+OCCUPIED_START_BAN_S = 60.0
+OCCUPIED_START_TARGET_REASON = (
+    "route refused before flight: it ends {distance:.1f} m from the occupied "
+    "start {age:.0f} s ago at ({x:.1f}, {y:.1f}, {z:.1f}); replanning"
+)
+OCCUPIED_START_PATH_REASON = (
+    "route refused before flight: its planned path passes {distance:.1f} m from "
+    "the occupied start {age:.0f} s ago at ({x:.1f}, {y:.1f}, {z:.1f}); replanning"
+)
 # EGO goals are moved at least this far from lidar-seen walls (drone_clearance).
 WALL_CLEARANCE_M = 1.0
 # A home landing site is on the pad's level: within the landing check's
@@ -409,6 +429,32 @@ def _floor_height(points: np.ndarray) -> float | None:
     return float(np.median(z[starts[top] : top + 1]))
 
 
+def _enters_cylinder(path, centre, radius_m: float, step_m: float = 0.05):
+    """The horizontal distance from `centre` at which `path` enters the
+    vertical cylinder of `radius_m` and half-height `radius_m` around it,
+    or None when it never does. A path that starts inside may leave it
+    (moving no closer); coming back in, or closer while inside, enters."""
+    cx, cy, cz = centre
+
+    def inside(q):
+        return math.hypot(q[0] - cx, q[1] - cy) < radius_m and abs(q[2] - cz) < radius_m
+
+    leaving = bool(path) and inside(path[0])
+    nearest = math.dist(path[0], centre) if path else math.inf
+    for a, b in zip(path, path[1:]):
+        steps = max(1, math.ceil(math.dist(a, b) / step_m))
+        for i in range(1, steps + 1):
+            q = tuple(u + (v - u) * i / steps for u, v in zip(a, b))
+            if not inside(q):
+                leaving = False
+                continue
+            distance = math.dist(q, centre)
+            if not leaving or distance < nearest - step_m:
+                return math.hypot(q[0] - cx, q[1] - cy)
+            nearest = min(nearest, distance)
+    return None
+
+
 def _released(before: float, now: float) -> bool:
     return abs(before) > 1e-3 and abs(now) <= 1e-3
 
@@ -461,6 +507,9 @@ class DroneBridge(RobotBridge):
         self._retreat = BreadcrumbRetreat()
         # Why the retreat along the crumbs stopped, while the drone climbs.
         self._retreat_stop_reason: str | None = None
+        # (point, when) of the last occupied start, while scouting routes
+        # keep away from it (OCCUPIED_START_*_BAN).
+        self._occupied_start_ban: tuple[tuple, float] | None = None
         self._armed = False
         self._colliding = False
         self._setpoints_lost = False
@@ -1945,6 +1994,8 @@ class DroneBridge(RobotBridge):
                 waypoints = (*waypoints[:-1], clamp(waypoints[-1]))
         # Every goal a metre from the walls seen (Step 9: 0.7 m hit the wall).
         waypoints = self._clear_of_walls(waypoints, path, objective, clamp)
+        if objective == "explore" and refusal is None and unflown is None:
+            unflown = self._occupied_start_refusal(waypoints, path)
         with self._goal_lock:
             if (
                 expected_generation is not None
@@ -2026,6 +2077,26 @@ class DroneBridge(RobotBridge):
         if exploration is not None:
             exploration.controller_accepted(generation)
         return generation
+
+    def _occupied_start_refusal(self, waypoints, path) -> str | None:
+        """Why a scouting route may not be flown so soon after an occupied
+        start (OCCUPIED_START_*_BAN), or None."""
+        ban = self._occupied_start_ban
+        if ban is None:
+            return None
+        point, at = ban
+        age = time.monotonic() - at
+        if age > OCCUPIED_START_BAN_S:
+            self._occupied_start_ban = None
+            return None
+        where = dict(x=point[0], y=point[1], z=point[2], age=age)
+        end = math.dist(waypoints[-1], point)
+        if end <= OCCUPIED_START_TARGET_BAN_M:
+            return OCCUPIED_START_TARGET_REASON.format(distance=end, **where)
+        entered = _enters_cylinder(path, point, OCCUPIED_START_PATH_BAN_M)
+        if entered is not None:
+            return OCCUPIED_START_PATH_REASON.format(distance=entered, **where)
+        return None
 
     def _cut_before_wall(self, waypoints, path):
         """(refusal or None, goals, path) of a scouting route whose planned
@@ -2250,6 +2321,7 @@ class DroneBridge(RobotBridge):
             self._publish_ego_cancel()
             retreat.brake(now, xyz, generation)
             self._retreat_stop_reason = None
+            self._occupied_start_ban = (xyz, now)
         target = retreat.tick(
             now,
             xyz,
@@ -2371,6 +2443,8 @@ class DroneBridge(RobotBridge):
         policy = getattr(self, "_blocked_retry", None)
         if status == "succeeded" and objective == "explore" and policy is not None:
             policy.progressed()
+        if status == "succeeded" and objective == "explore":
+            self._occupied_start_ban = None
         if objective == "return_home":
             self._return_generation = None
             inputs = self._flight_inputs(time.monotonic())
