@@ -4094,7 +4094,7 @@ def test_a_retreat_that_stops_short_climbs_where_the_space_above_is_clear(
     assert "climbed 0.5 m" in reason and is_physical_no_progress_failure(reason)
 
 
-@pytest.mark.parametrize("why", ["ceiling", "band", "unseen"])
+@pytest.mark.parametrize("why", ["ceiling", "low ceiling", "band", "unseen"])
 def test_no_climb_without_room_in_the_band_and_a_clear_space_above(
     drone_module, sim_module, why
 ):
@@ -4103,6 +4103,14 @@ def test_no_climb_without_room_in_the_band_and_a_clear_space_above(
     z = 1.3
     if why == "ceiling":
         bridge._latest_points = np.vstack([bridge._latest_points, [[1.3, 2.0, 1.9]]])
+    elif why == "low ceiling":
+        # Review r0 #2: the body's top is 1.425 m; a ceiling at 1.46 m was
+        # inside the take-off check's 0.3 m ground exclusion, yet the climb
+        # to 1.8 m runs into it.
+        ceiling = np.column_stack(
+            [np.full(5, 1.0) + np.arange(5) * 0.1, np.full(5, 2.0), np.full(5, 1.46)]
+        )
+        bridge._latest_points = np.vstack([bridge._latest_points, ceiling])
     elif why == "band":
         z = 2.3  # 0.5 m up would leave the band's top (2.5 m + base - margin)
     else:

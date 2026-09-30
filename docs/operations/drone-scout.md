@@ -825,9 +825,11 @@ history denies retreat. Stale odometry, a new owner, persistent contact, no
 progress, leaving the corridor by more than 0.3 m or the deadline (2 s plus
 4 s per metre of corridor) stops it. A retreat that stops short climbs
 0.5 m straight up (`VERTICAL_ESCAPE_M`) when that stays within the height
-band and the latest scan shows the space above clear (`space_above_clear`,
-from just over the body to 0.5 m over it after the climb, as for a
-take-off); never on stale odometry or contact. Whatever the outcome, the
+band and the latest scan shows the space above clear (`space_above_clear`
+with `above_z`, the airborne column: every return from the body's top now
+to 0.5 m over the body's top after the climb counts, not only those 0.3 m
+over the ground as at take-off; review r0 #2); never on stale odometry or
+contact. Whatever the outcome, the
 old route fails for a fresh plan ("trajectory failed: occupied start, ...;
 replanning"), which exploration counts as a movement attempt; a stopped
 retreat raises `retreat_stopped`, "recovering automatically". Only repeats

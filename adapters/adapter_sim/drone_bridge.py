@@ -2403,8 +2403,8 @@ class DroneBridge(RobotBridge):
         """Where a climb out of an occupied start may go: VERTICAL_ESCAPE_M
         straight up, if that keeps within the height band over the ground
         under the drone and the latest scan shows no return over the drone
-        from just above its body to half a metre above where the climb
-        ends (space_above_clear, as for a take-off). None otherwise: a
+        from its body's top to half a metre above the body's top after the
+        climb (space_above_clear, airborne). None otherwise: a
         drone that has not seen the space above does not climb into it."""
         if self._latest_points is None:
             return None
@@ -2416,8 +2416,8 @@ class DroneBridge(RobotBridge):
         if top > ground + high - SCOUT_BAND_MARGIN_M + 1e-9:
             return None
         base = self.flight_config.base_height_m
-        # From the underside: 0.3 m (just over the body's top) up to the
-        # body's top after the climb, plus 0.5 m.
+        # The column the climb sweeps: from the body's top now to the body's
+        # top after the climb, plus 0.5 m (review r0 #2).
         height = VERTICAL_ESCAPE_M + 2.0 * base
         clear = space_above_clear(
             self._latest_points,
@@ -2426,6 +2426,7 @@ class DroneBridge(RobotBridge):
             z - base,
             height,
             radius_m=takeoff_clearance_radius(height, base + self.lidar_z),
+            above_z=z + base,
         )
         return top if clear else None
 

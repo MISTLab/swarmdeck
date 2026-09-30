@@ -281,12 +281,19 @@ def space_above_clear(
     z_ground: float,
     height_m: float,
     radius_m: float = 2.0,
+    *,
+    above_z: float | None = None,
 ) -> bool:
     """No return within `radius_m` between 0.3 m above the ground and 0.5 m
     above the take-off height. Callers derive the radius with
     `takeoff_clearance_radius` so the +/-45 degree lidar can see a ceiling
-    at the band's top without treating farther side walls as overhead."""
+    at the band's top without treating farther side walls as overhead.
+
+    Airborne (`above_z`, the body's top): the column swept by a climb, from
+    just above the body's top, not from 0.3 m over the ground under it
+    (review r0 #2: a ceiling 0.035 m over the body was excluded)."""
     points = np.asarray(points, dtype=float).reshape(-1, 3)
     near = np.hypot(points[:, 0] - x, points[:, 1] - y) <= radius_m
-    band = (points[:, 2] > z_ground + 0.3) & (points[:, 2] <= z_ground + height_m + 0.5)
+    bottom = z_ground + 0.3 if above_z is None else float(above_z)
+    band = (points[:, 2] > bottom) & (points[:, 2] <= z_ground + height_m + 0.5)
     return not bool(np.any(near & band))

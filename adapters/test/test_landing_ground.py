@@ -204,3 +204,22 @@ def test_returns_beyond_the_retention_radius_are_never_kept():
         ground.add_points(far, (0.0, 0.0, 1.2))
         assert ground.top(5.0, 0.0) is None
         assert ground.top(0.4, 0.0) == pytest.approx(0.0)
+
+
+def test_an_airborne_column_check_counts_returns_just_over_the_body():
+    """Review r0 #2: the take-off check ignores 0.3 m over the ground it is
+    given; airborne, the swept column starts at the body's top (above_z)."""
+    import numpy as np
+
+    from adapters.landing_ground import space_above_clear
+
+    ceiling = np.array([[0.2, 0.0, 1.46]])
+    # Underside 1.175 m: a ceiling 0.285 m over it is excluded as ground...
+    assert space_above_clear(ceiling, 0.0, 0.0, 1.175, 0.75, radius_m=1.0)
+    # ...but not above the body's top at 1.425 m.
+    assert not space_above_clear(
+        ceiling, 0.0, 0.0, 1.175, 0.75, radius_m=1.0, above_z=1.425
+    )
+    # Returns at or below the body's top (beside the drone) are not overhead.
+    beside = np.array([[0.2, 0.0, 1.425], [0.2, 0.0, 1.2]])
+    assert space_above_clear(beside, 0.0, 0.0, 1.175, 0.75, radius_m=1.0, above_z=1.425)
