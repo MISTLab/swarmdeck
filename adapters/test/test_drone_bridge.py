@@ -212,15 +212,36 @@ def test_arrival_hovers_and_reports_success(drone_module, sim_module):
     bridge._publish_source.assert_called_with("adapter")
 
 
-@pytest.mark.parametrize("objective", ["explore", "navigate"])
+@pytest.mark.parametrize(
+    "objective, link, arrives",
+    [
+        ("explore", "ordered", True),
+        ("navigate", "ordered", False),
+        # Review r0 #4: legacy's "current" is a state-change heuristic, not
+        # ordered attribution; its routes keep the 0.5 m arrival.
+        ("explore", "legacy", False),
+    ],
+)
 def test_a_scouting_route_arrives_where_ego_stopped_short(
-    drone_module, sim_module, objective
+    drone_module, sim_module, objective, link, arrives
 ):
     """diag-drone4 §1.2: EGO stopped 0.5-1.4 m short and the route re-sent
     its goal every 3 s. A scouting route arrives where EGO waits within its
-    no-replan radius, the drone settled; an operator's goal still arrives
-    only within 0.5 m of where it was asked for."""
+    no-replan radius, the drone settled, when EGO's state is attributed to
+    the goal (ordered commands); an operator's goal still arrives only
+    within 0.5 m of where it was asked for."""
+    from itertools import count
+
+    from adapters.ego_link import LegacyEgoLink, OrderedEgoLink
+
     bridge = make_bridge(drone_module, sim_module)
+    if link == "ordered":
+        command = type("Command", (), {"GOAL": 1, "CANCEL": 2})
+        bridge.ego_link = OrderedEgoLink(
+            lambda msg: None, command, SimpleNamespace(take=count(10).__next__)
+        )
+    else:
+        bridge.ego_link = LegacyEgoLink(lambda pose: None, lambda: None)
     bridge._objectives[0] = objective
     bridge.follow_path(plan(), expected_generation=0)
     bridge._ego_state = "EXEC_TRAJ"
@@ -234,7 +255,8 @@ def test_a_scouting_route_arrives_where_ego_stopped_short(
     assert bridge.nav_status == "active"  # still moving
     bridge._velocity = (0.05, 0.0, 0.0)
     bridge._ego_tick()
-    assert bridge.nav_status == ("succeeded" if objective == "explore" else "active")
+    assert bridge.nav_status == ("succeeded" if arrives else "active")
+    assert (bridge._goal_handle is None) is arrives
 
 
 def test_an_ego_failure_fails_the_route_for_replanning(drone_module, sim_module):

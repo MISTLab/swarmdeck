@@ -835,6 +835,11 @@ class DroneBridge(RobotBridge):
     def _publish_ego_cancel(self) -> None:
         self.ego_link.cancel()
 
+    def _ego_attribution_ordered(self) -> bool:
+        """EGO's states are attributed to goals by ordered commands
+        (adapters/ego_link.OrderedEgoLink), not legacy's heuristic."""
+        return isinstance(getattr(self, "ego_link", None), OrderedEgoLink)
+
     def _ego_goal_current(self) -> bool:
         """EGO's state is about the goal last sent (adapters/ego_link.py)."""
         link = getattr(self, "ego_link", None)
@@ -2052,9 +2057,15 @@ class DroneBridge(RobotBridge):
                 time.monotonic(),
                 start=self._route_start(plan.frame_id),
                 # A scouting route arrives where EGO stops short within its
-                # no-replan radius (diag-drone4 §1.2); an operator's goal and
-                # the way home are judged against where they were asked for.
-                settled_arrival_m=EGO_NO_REPLAN_M if objective == "explore" else None,
+                # no-replan radius (diag-drone4 §1.2), with ordered commands
+                # only: legacy's attribution is a heuristic (review r0 #4).
+                # An operator's goal and the way home are judged against
+                # where they were asked for.
+                settled_arrival_m=(
+                    EGO_NO_REPLAN_M
+                    if objective == "explore" and self._ego_attribution_ordered()
+                    else None
+                ),
             )
             self._goal_handle = route
             self._route_objective = objective

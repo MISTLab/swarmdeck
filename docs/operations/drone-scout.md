@@ -174,8 +174,10 @@ next two routes were failed on that and exploration was blocked. So:
   (74 re-sends in run drone-r2, about 4 min of hovering). `WAIT_TARGET`
   for the route's final goal, taken and attributed to it, within EGO's
   `fsm/thresh_no_replan_meter` (1 m, `EGO_NO_REPLAN_M`), with the drone
-  slower than 0.2 m/s (`EGO_SETTLED_MPS`), is arrival. Operator goals and
-  the way home still arrive within `EGO_ARRIVAL_M` (0.5 m). EGO's
+  slower than 0.2 m/s (`EGO_SETTLED_MPS`), is arrival. Only with
+  `ego_commands: ordered`: a legacy link's attribution is a state-change
+  heuristic, so its scouting routes keep 0.5 m (review r0 #4). Operator
+  goals and the way home still arrive within `EGO_ARRIVAL_M` (0.5 m). EGO's
   clearance is unchanged; the next scouting plan starts from wherever the
   drone stopped.
 - `fleet.drone.ego_commands: ordered` switches to lane ego-exec's ordered
