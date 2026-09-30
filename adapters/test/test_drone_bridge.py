@@ -64,6 +64,7 @@ def make_bridge(drone_module, sim_module, state=FLYING):
     bridge._level_ground = None
     bridge.lidar_z = -0.08
     bridge._latest_points = None
+    bridge._latest_points_at = None
     from adapters.drone_retreat import BreadcrumbRetreat
 
     bridge._retreat = BreadcrumbRetreat()
@@ -4059,10 +4060,14 @@ def test_an_occupied_start_at_speed_brakes_before_retreating(
     assert bridge.nav_status == "active"
 
 
-def see_open_space_over(bridge, x, y):
-    """A scan of the floor far around (x, y), nothing above the drone."""
+def see_open_space_over(bridge, x, y, age_s=0.0):
+    """A scan of the floor far around (x, y), nothing above the drone,
+    taken `age_s` ago on the bridge's clock."""
+    import sys
+
     xs, ys = np.meshgrid(np.arange(x - 4, x + 4, 0.2), np.arange(y - 4, y + 4, 0.2))
     bridge._latest_points = np.column_stack([xs.ravel(), ys.ravel(), np.zeros(xs.size)])
+    bridge._latest_points_at = sys.modules["drone_bridge"].time.monotonic() - age_s
     bridge._level_ground = 0.0
 
 
@@ -4082,7 +4087,7 @@ def test_a_retreat_that_stops_short_climbs_where_the_space_above_is_clear(
     bridge.map_pose = lambda: dict(pose)
     for _ in range(80):
         clock[0] += 0.1
-        bridge._odom_at = clock[0]
+        bridge._odom_at = bridge._latest_points_at = clock[0]  # scans arrive
         bridge._ego_tick()
         if bridge.nav_status != "active":
             break
@@ -4094,7 +4099,51 @@ def test_a_retreat_that_stops_short_climbs_where_the_space_above_is_clear(
     assert "climbed 0.5 m" in reason and is_physical_no_progress_failure(reason)
 
 
-@pytest.mark.parametrize("why", ["ceiling", "low ceiling", "band", "unseen"])
+def test_an_expired_scan_never_starts_a_climb(drone_module, sim_module, monkeypatch):
+    """Review r0 #3: the climb was judged on the last scan however old;
+    fresh odometry does not make obstacles freshly observed. With the scan
+    expired, the drone holds and the route fails for a fresh plan."""
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = make_bridge(drone_module, sim_module)
+    see_open_space_over(bridge, 1.0, 2.0, age_s=drone_module.SCAN_STALE_S + 0.1)
+    bridge.follow_path(plan())
+    bridge._on_ego_state(type("Msg", (), {"data": "OCCUPIED_START"})())
+    bridge.map_pose = lambda: {"x": 1.0, "y": 2.0, "z": 1.1, "yaw": 0.0}
+    clock[0] += 0.1
+    bridge._odom_at = clock[0]  # odometry is fresh
+    bridge._ego_tick()
+    assert bridge.nav_status == "failed"
+    assert "replanning from the hover" in bridge._nav_failure_reason
+    held = [c.args[0] for c in bridge._publish_setpoint.call_args_list]
+    assert all(h.z == pytest.approx(1.1) for h in held)
+    assert bridge._vertical_escape_top(1.0, 2.0, 1.1) is None
+
+
+def test_a_climb_stops_when_the_scans_stop(drone_module, sim_module, monkeypatch):
+    """Review r0 #3: nor does a climb under way go on without fresh scans."""
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = make_bridge(drone_module, sim_module)
+    see_open_space_over(bridge, 1.0, 2.0)
+    bridge.follow_path(plan())
+    bridge._on_ego_state(type("Msg", (), {"data": "OCCUPIED_START"})())
+    pose = {"x": 1.0, "y": 2.0, "z": 1.1, "yaw": 0.0}
+    bridge.map_pose = lambda: dict(pose)
+    clock[0] += 0.1
+    bridge._odom_at = bridge._latest_points_at = clock[0]
+    bridge._ego_tick()
+    assert bridge._retreat.active and bridge._retreat.kind == "vertical"
+    for _ in range(10):  # odometry goes on; the scans have stopped
+        clock[0] += 0.1
+        bridge._odom_at = clock[0]
+        bridge._ego_tick()
+        if bridge.nav_status != "active":
+            break
+    assert bridge.nav_status == "failed"
+    assert "no fresh scan" in bridge._nav_failure_reason
+    assert "replanning from the hover" in bridge._nav_failure_reason
+
+
+@pytest.mark.parametrize("why", ["ceiling", "low ceiling", "band", "unseen", "expired"])
 def test_no_climb_without_room_in_the_band_and_a_clear_space_above(
     drone_module, sim_module, why
 ):
@@ -4113,6 +4162,8 @@ def test_no_climb_without_room_in_the_band_and_a_clear_space_above(
         bridge._latest_points = np.vstack([bridge._latest_points, ceiling])
     elif why == "band":
         z = 2.3  # 0.5 m up would leave the band's top (2.5 m + base - margin)
+    elif why == "expired":
+        see_open_space_over(bridge, 1.0, 2.0, age_s=drone_module.SCAN_STALE_S + 0.1)
     else:
         bridge._latest_points = None
     assert bridge._vertical_escape_top(1.0, 2.0, z) is None

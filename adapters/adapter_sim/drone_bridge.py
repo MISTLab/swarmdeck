@@ -191,6 +191,10 @@ ODOMETRY_STALE_S = 0.5
 # and the space above allow it (_vertical_escape_top); then a fresh plan.
 # Either way the route fails for replanning: recovery is automatic.
 VERTICAL_ESCAPE_M = 0.5
+# A climb is judged, and goes on, only on a scan at most this old: fresh
+# odometry does not make obstacles freshly observed (review r0 #3). The
+# lidar scans at 10 Hz.
+SCAN_STALE_S = 0.5
 RETREAT_COMPLETE_REASON = (
     "trajectory failed: occupied start, bounded retreat complete; replanning"
 )
@@ -503,6 +507,8 @@ class DroneBridge(RobotBridge):
         # over now, for scouting goals over ground not yet seen.
         self._level_ground: float | None = None
         self._latest_points = None
+        # When the latest usable (non-empty) scan arrived.
+        self._latest_points_at: float | None = None
         self._ego_state: str | None = None
         self._retreat = BreadcrumbRetreat()
         # Why the retreat along the crumbs stopped, while the drone climbs.
@@ -792,6 +798,7 @@ class DroneBridge(RobotBridge):
         if points.size == 0:
             return
         self._latest_points = points
+        self._latest_points_at = time.monotonic()
         pose = self.map_pose()
         sensor = (pose["x"], pose["y"], pose.get("z", 0.0) + self.lidar_z)
         kept = points[::4]
@@ -2330,6 +2337,8 @@ class DroneBridge(RobotBridge):
             self._occupied_starts += 1
             self._retreat_stop_reason = None
             self._occupied_start_ban = (xyz, now)
+        elif retreat.kind == VERTICAL and not self._scan_fresh(now):
+            retreat.abort("no fresh scan")
         target = retreat.tick(
             now,
             xyz,
@@ -2399,14 +2408,20 @@ class DroneBridge(RobotBridge):
             speed=self._speed_mps(now),
         )
 
+    def _scan_fresh(self, now: float) -> bool:
+        """The latest usable scan is at most SCAN_STALE_S old."""
+        at = getattr(self, "_latest_points_at", None)
+        return at is not None and now - at <= SCAN_STALE_S
+
     def _vertical_escape_top(self, x: float, y: float, z: float) -> float | None:
         """Where a climb out of an occupied start may go: VERTICAL_ESCAPE_M
         straight up, if that keeps within the height band over the ground
         under the drone and the latest scan shows no return over the drone
         from its body's top to half a metre above the body's top after the
-        climb (space_above_clear, airborne). None otherwise: a
-        drone that has not seen the space above does not climb into it."""
-        if self._latest_points is None:
+        climb (space_above_clear, airborne). None otherwise, and without a
+        scan fresher than SCAN_STALE_S: a drone that has not seen the space
+        above does not climb into it."""
+        if self._latest_points is None or not self._scan_fresh(time.monotonic()):
             return None
         ground = self._ground_under(x, y, z)
         if ground is None:

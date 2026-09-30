@@ -829,7 +829,9 @@ band and the latest scan shows the space above clear (`space_above_clear`
 with `above_z`, the airborne column: every return from the body's top now
 to 0.5 m over the body's top after the climb counts, not only those 0.3 m
 over the ground as at take-off; review r0 #2); never on stale odometry or
-contact. Whatever the outcome, the
+contact, and only on a scan at most 0.5 s old (`SCAN_STALE_S`): fresh
+odometry does not make obstacles freshly observed. A climb under way stops
+("no fresh scan") when the scans stop (review r0 #3). Whatever the outcome, the
 old route fails for a fresh plan ("trajectory failed: occupied start, ...;
 replanning"), which exploration counts as a movement attempt; a stopped
 retreat raises `retreat_stopped`, "recovering automatically". Only repeats

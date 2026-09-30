@@ -165,6 +165,12 @@ class BreadcrumbRetreat:
         self._segment = 0
         self.active = True
 
+    def abort(self, reason):
+        """Stop now, for a reason the caller judged (a climb without fresh
+        scans, say): the next tick reports it."""
+        if self.active:
+            self._stop(reason)
+
     def _stop(self, reason=None):
         self.active = self.braking = False
         self.done, self.reason = True, reason
