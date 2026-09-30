@@ -798,7 +798,7 @@ class DroneBridge(RobotBridge):
         ):
             return True
         config = self.flight_config
-        for points in (self.obstacles._hits, self._latest_points):
+        for points in (self.obstacles.snapshot().hits, self._latest_points):
             if not level_approach_clear(
                 points,
                 start,

@@ -461,3 +461,30 @@ def test_a_low_obstacle_blocks_the_take_off_space_in_any_point_order(order):
     # Later lower hits in the cell, and no ray past it: still blocked.
     cells.add_points(np.array([(1.2, 0.05, 0.25)]), (0.0, 0.0, 1.3))
     assert not takeoff_space_clear(cells, 0.0, 0.0, 0.0, 1.2, 1.755)
+
+
+def test_a_scan_landing_mid_evaluation_never_mixes_two_maps():
+    """Review r2 M1: hits and spans were published and read separately; a
+    scan changing the cell count between the two reads made the clearance
+    raise (broadcast) or mix rows. Readers take one immutable snapshot."""
+    from adapters.drone_clearance import takeoff_space_clear
+
+    xs, ys = np.meshgrid(np.arange(1.1, 1.3, 0.05), np.arange(-0.1, 0.1, 0.05))
+    low_box = np.column_stack([xs.ravel(), ys.ravel(), np.full(xs.size, 0.35)])
+    cells = seen(floor(z=0.0), low_box, sensor=(0.0, 0.0, 1.3))
+    taken = cells.snapshot
+
+    def snapshot_then_scan():
+        snap = taken()
+        # The ROS thread's next scan lands right after the read: more cells.
+        cells.add_points(wall(3.0, x0=-4.0, x1=4.0), (0.0, 0.0, 1.3))
+        return snap
+
+    cells.snapshot = snapshot_then_scan
+    before = len(cells._keys)
+    assert not takeoff_space_clear(cells, 0.0, 0.0, 0.0, 1.2, 1.755)
+    assert len(cells._keys) > before  # the scan did land mid-evaluation
+    snap = cells.snapshot()
+    assert len(snap.hits) == len(snap.spans) == len(snap.keys)
+    with pytest.raises(ValueError):
+        snap.hits[0, 0] = 1.0  # immutable

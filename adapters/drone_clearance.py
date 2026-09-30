@@ -81,6 +81,27 @@ def _member(sorted_values: np.ndarray, queries: np.ndarray) -> np.ndarray:
     return sorted_values[at] == queries
 
 
+@dataclass(frozen=True)
+class CellSnapshot:
+    """ObstacleCells' arrays at one instant, row-aligned and read-only:
+    `keys` (sorted), `centres`, `misses`, `hits` (each cell's latest hit),
+    `spans` (the lowest and highest hit heights each cell has held since it
+    was added: its conservative height evidence, review r1 M1)."""
+
+    keys: np.ndarray
+    centres: np.ndarray
+    misses: np.ndarray
+    hits: np.ndarray
+    spans: np.ndarray
+
+    @classmethod
+    def of(cls, keys, centres, misses, hits, spans) -> "CellSnapshot":
+        arrays = [np.array(a) for a in (keys, centres, misses, hits, spans)]
+        for array in arrays:
+            array.setflags(write=False)
+        return cls(*arrays)
+
+
 class ObstacleCells:
     """The lidar's hits as 0.2 m cells, cleared by the rays that pass
     through them (adapters/ray_clearing.py): a robot that parks and leaves
@@ -92,18 +113,26 @@ class ObstacleCells:
         self.cell_m = cell_m
         self.radius_m = radius_m
         self.height_m = height_m
-        self._keys = np.zeros(0, dtype=np.int64)
-        self._centres = np.zeros((0, 3))
-        # Scans since the last hit with a ray past the cell's hit, per key.
-        self._misses = np.zeros(0, dtype=np.int64)
-        # The latest hit in each cell: where a ray has to pass to count as
-        # a miss (ray_clearing.MISS_WIDTH_M), and its height (home
-        # clearance, takeoff_space_clear).
-        self._hits = np.zeros((0, 3))
-        # The lowest and highest hit heights each cell has held since it was
-        # added: its conservative height evidence for the home clearance
-        # (review r1 M1: the latest hit alone could hide a higher one).
-        self._z_span = np.zeros((0, 2))
+        self._state = CellSnapshot.of(
+            np.zeros(0, dtype=np.int64),
+            np.zeros((0, 3)),
+            np.zeros(0, dtype=np.int64),
+            np.zeros((0, 3)),
+            np.zeros((0, 2)),
+        )
+
+    def snapshot(self) -> "CellSnapshot":
+        """The cells as one immutable, consistent snapshot. Scans run on
+        the ROS thread; a reader elsewhere (an operator Land on an executor
+        worker) must read everything from one snapshot (review r2 M1)."""
+        return self._state
+
+    # The current snapshot's arrays, for code reading one of them.
+    _keys = property(lambda self: self._state.keys)
+    _centres = property(lambda self: self._state.centres)
+    _misses = property(lambda self: self._state.misses)
+    _hits = property(lambda self: self._state.hits)
+    _z_span = property(lambda self: self._state.spans)
 
     def _encode(self, cells: np.ndarray) -> np.ndarray:
         shifted = (cells + _OFFSET).astype(np.int64)
@@ -127,8 +156,9 @@ class ObstacleCells:
         vertically."""
         points = np.asarray(points, dtype=float).reshape(-1, 3)
         points = points[np.all(np.isfinite(points), axis=1)]
-        keys, misses, stored = self._keys, self._misses, self._hits
-        spans = self._z_span
+        state = self._state
+        keys, misses, stored = state.keys, state.misses, state.hits
+        spans = state.spans
         if points.size:
             point_keys = self._encode(self._cells_of(points))
             order = np.argsort(point_keys, kind="stable")
@@ -202,9 +232,11 @@ class ObstacleCells:
         keep = (np.hypot(centres[:, 0] - sx, centres[:, 1] - sy) <= self.radius_m) & (
             np.abs(centres[:, 2] - sz) <= self.height_m
         )
-        self._keys, self._centres = keys[keep], centres[keep]
-        self._misses, self._hits = misses[keep], stored[keep]
-        self._z_span = spans[keep]
+        # Published in one assignment: a reader sees the old or the new
+        # snapshot, never a mix.
+        self._state = CellSnapshot.of(
+            keys[keep], centres[keep], misses[keep], stored[keep], spans[keep]
+        )
 
     def near(self, x: float, y: float, z: float, radius_m: float, slab_m: float):
         """Cell centres within `radius_m` horizontally and `slab_m`
@@ -420,12 +452,12 @@ def first_wall_crossing(
     `touch_m` horizontally of seen cells both at its height and above it (a
     wall, not a floor or ceiling); None if it meets none."""
     polyline = np.asarray([tuple(float(v) for v in p) for p in route], dtype=float)
-    if len(polyline) < 2 or not len(cells._centres):
+    centres = cells.snapshot().centres  # one snapshot (review r2 M1)
+    if len(polyline) < 2 or not len(centres):
         return None
     points, arcs = _resampled(polyline, step_m)
     low = points.min(axis=0) - (touch_m, touch_m, WALL_LEVEL_M)
     high = points.max(axis=0) + (touch_m, touch_m, WALL_ABOVE_M)
-    centres = cells._centres
     near = centres[np.all((centres >= low) & (centres <= high), axis=1)]
     level = _clearances(points, near, WALL_LEVEL_M) <= touch_m
     half = (WALL_ABOVE_M - WALL_LEVEL_M) / 2.0
@@ -475,10 +507,10 @@ def takeoff_space_clear(
     r0 I3: a 0.35 m obstacle's cell, [0.2, 0.4), used to be left out; r1
     M1: nor its latest hit alone): a cell counts if any hit it held could
     have been in the band."""
-    hits = cells._hits
+    snap = cells.snapshot()
+    hits, spans = snap.hits, snap.spans
     if not len(hits):
         return True
-    spans = cells._z_span
     near = (np.hypot(hits[:, 0] - x, hits[:, 1] - y) <= radius_m) & (
         spans[:, 1] > ground_z + 0.3
     )
