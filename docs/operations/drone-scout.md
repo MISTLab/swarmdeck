@@ -1104,7 +1104,11 @@ goal or teleop since the block, and the battery verdict asks for nothing:
   return) if the live epoch has moved on by the time it would publish it;
   an automatic start is dropped the same way just before it is made. So a
   concurrent operator command, even one refused later, is never adopted by
-  older recovery work (review r5 I2). The adapter's own
+  older recovery work (review r5 I2). Once a hold (or restart) is
+  established, exploration's status no longer ends it: a map-epoch
+  advance stops the blocked session, which then reads `stopped`, and the
+  hold goes on. Only the operator epoch, leaving FLYING, teleop or a
+  battery return end it (review r5 M1). The adapter's own
   actions never do: exploration's start and stop, MGG's empty path and
   terminal status, route cancels and holds. So a restart ended by MGG's
   empty path is still its own, and its deadline spends the retry if the

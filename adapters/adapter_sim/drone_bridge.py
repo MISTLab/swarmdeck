@@ -464,6 +464,8 @@ class DroneBridge(RobotBridge):
         self._operator_epochs = itertools.count(1)
         self.operator_epoch = 0
         self._blocked_epoch: int | None = None
+        # The block an established hold is for (its policy key).
+        self._blocked_hold_block = None
         # An automatic restart under way: until when it may take to start
         # exploration, exploration's end count when it was asked for, and
         # the operator-takeover epoch it belongs to (review r4 I1).
@@ -1678,7 +1680,13 @@ class DroneBridge(RobotBridge):
             ends.ended,
             epoch,
         )
-        blocked = (
+        # An established hold: once it began, exploration's status no longer
+        # ends it (review r5 M1: a map-epoch advance stops the blocked
+        # session, which then reads "stopped"). Only the operator epoch,
+        # leaving FLYING, teleop or a battery return do (may_act below), or
+        # exploration running again.
+        holding = getattr(self, "_blocked_epoch", None) is not None and not ends.active
+        blocked = holding or (
             not ends.active
             and (getattr(exploration, "status", None) == "blocked" or restart_failed)
             and self._start_retry is None
@@ -1697,9 +1705,10 @@ class DroneBridge(RobotBridge):
             and (verdict is None or verdict.action == NO_ACTION)
             and getattr(self, "_blocked_epoch", None) in (None, epoch)
         )
-        outcome = policy.step(
-            now, blocked=blocked, block=(ends.ended, failed_restarts), may_act=may_act
-        )
+        block = self._blocked_hold_block if holding else (ends.ended, failed_restarts)
+        outcome = policy.step(now, blocked=blocked, block=block, may_act=may_act)
+        if not may_act:
+            self._blocked_epoch = None  # the hold, if any, is over
         reason = getattr(exploration, "reason", None) or "reason unavailable"
         if outcome is not None and self.operator_epoch != epoch:
             # An operator command came while this was decided: the decision
@@ -1710,6 +1719,7 @@ class DroneBridge(RobotBridge):
             return []
         if outcome == HOLD:
             self._blocked_epoch = epoch
+            self._blocked_hold_block = block
             then = (
                 f"a fresh MGG plan in {policy.hold_s:.0f} s "
                 f"(retry {policy.retries + 1} of {policy.max_retries})"
@@ -1723,6 +1733,8 @@ class DroneBridge(RobotBridge):
             supervisor._alert("exploration_blocked", "warn", message)
             log.warn(f"[{self.id}] {message}")
             return []
+        if outcome in (RETRY, RETURN):
+            self._blocked_epoch = None  # the hold is over
         if outcome == RETRY:
             message = (
                 f"Exploration blocked: asking MGG for a fresh plan "

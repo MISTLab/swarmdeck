@@ -104,6 +104,7 @@ def make_bridge(drone_module, sim_module, state=FLYING):
     bridge._operator_epochs = __import__("itertools").count(1)
     bridge.operator_epoch = 0
     bridge._blocked_epoch = None
+    bridge._blocked_hold_block = None
     bridge._blocked_restart = None
     bridge._blocked_restarts_failed = 0
     bridge._blocked_restart_failed = None
@@ -1107,6 +1108,44 @@ def test_an_operator_command_between_the_decision_and_its_publication_wins(
         bridge._flight_tick()
     bridge._request_start.assert_not_called()
     assert bridge._blocked_restart is None
+
+
+@pytest.mark.parametrize("then_stop", [False, True], ids=["alone", "operator stop"])
+def test_a_real_map_epoch_advance_during_the_hold_keeps_it(
+    drone_module, sim_module, monkeypatch, then_stop
+):
+    """Review r5 M1: MappingAuthority._advance_lifetime() stops exploration
+    (a blocked session reads "stopped" then), cancels and holds. Once a
+    hold is established, exploration's status no longer ends it: the
+    restart follows. An operator Stop in the same state still ends it."""
+    from adapters.drone_blocked import BLOCKED_HOLD_S
+
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = with_mgg(make_bridge(drone_module, sim_module))
+    explorer, _status, _empty_path = real_exploration(bridge)
+    bridge.exploration = explorer
+    explorer.bridge.cancel_goal.side_effect = bridge._cancel_nav
+    explorer.bridge.drive.side_effect = bridge.drive
+    explorer.bridge._goal_lock = bridge._goal_lock
+    explorer.start()
+    explorer.stop(status="blocked")
+    bridge._flight_tick()  # the hold
+    advance, restore = with_map_authority(bridge)
+    advance()
+    restore()
+    assert explorer.status == "stopped" and not explorer.active
+    if then_stop:
+        operator(bridge, {"type": "stop"})
+    starts = explorer.start_client.call_async.call_count
+    for _ in range(int((BLOCKED_HOLD_S + 1.0) / 0.2)):
+        clock[0] += 0.2
+        bridge._flight_tick()
+    if then_stop:
+        assert explorer.start_client.call_async.call_count == starts
+        assert not explorer.active
+    else:
+        assert explorer.start_client.call_async.call_count == starts + 1
+        assert explorer.active
 
 
 OPERATOR_COMMANDS = [
