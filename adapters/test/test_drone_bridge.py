@@ -4,6 +4,7 @@ import importlib
 import math
 import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -206,6 +207,81 @@ def test_an_ego_failure_fails_the_route_for_replanning(drone_module, sim_module)
     bridge._ego_tick()
     assert bridge.nav_status == "failed"
     assert bridge._nav_failure_reason.startswith("trajectory failed")
+
+
+def legacy_link(bridge):
+    """The bridge on today's EGO, publishing into lists."""
+    from adapters.ego_link import LegacyEgoLink
+
+    sent, cancels = [], []
+    bridge.ego_link = LegacyEgoLink(sent.append, lambda: cancels.append(True))
+    del bridge._send_ego_goal, bridge._publish_ego_cancel
+    bridge._pose_msg = lambda x, y, z, yaw: (x, y, z)
+    return sent, cancels
+
+
+def test_a_route_sent_while_ego_grinds_the_previous_goal_is_resent_not_failed(
+    drone_module, sim_module, monkeypatch
+):
+    """Run drone-3mps (diag-drone3 §1.2): EGO kept planning route 2's goal
+    past route 3's start, then took route 4's goal and a stale cancel after
+    it. Neither is charged to the route: it re-sends its goal."""
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = make_bridge(drone_module, sim_module)
+    sent, _cancels = legacy_link(bridge)
+    bridge._on_ego_state(SimpleNamespace(data="GEN_NEW_TRAJ"))
+    bridge.follow_path(plan())
+    assert sent == [(5.0, 2.0, 1.3)]
+    for _ in range(40):
+        clock[0] += 0.1
+        bridge._ego_tick()
+    assert bridge.nav_status == "active", bridge._nav_failure_reason
+    assert sent == [(5.0, 2.0, 1.3)] * 2
+    # The queued goal, then the stale cancel: EGO waits, idle.
+    bridge._on_ego_state(SimpleNamespace(data="WAIT_TARGET"))
+    for _ in range(22):
+        clock[0] += 0.1
+        bridge._ego_tick()
+    assert bridge.nav_status == "active"
+    assert sent == [(5.0, 2.0, 1.3)] * 3
+    bridge._on_ego_state(SimpleNamespace(data="EXEC_TRAJ"))
+    clock[0] += 0.1
+    bridge._ego_tick()
+    assert bridge.nav_status == "active" and bridge._goal_handle._taken
+
+
+def test_the_session_picks_the_link_to_ego(drone_module, sim_module, monkeypatch):
+    """Legacy goal/cancel topics by default; lane ego-exec's ordered
+    command topic and command state when the session asks for them, with
+    the messages imported only then."""
+    import sys
+    from dataclasses import replace
+
+    from adapters.ego_link import LegacyEgoLink, OrderedEgoLink
+
+    bridge = make_bridge(drone_module, sim_module)
+    node = MagicMock()
+    assert isinstance(bridge._create_ego_link(node, "/robot_4"), LegacyEgoLink)
+    topics = [call.args[1] for call in node.create_publisher.call_args_list]
+    assert topics == ["/robot_4/ego/goal", "/robot_4/ego/cancel"]
+
+    messages = SimpleNamespace(PlannerCommand=MagicMock(), PlannerCommandState=object)
+    monkeypatch.setitem(sys.modules, "traj_utils", SimpleNamespace(msg=messages))
+    monkeypatch.setitem(sys.modules, "traj_utils.msg", messages)
+    bridge.flight_config = replace(bridge.flight_config, ego_commands="ordered")
+    node = MagicMock()
+    link = bridge._create_ego_link(node, "/robot_4")
+    assert isinstance(link, OrderedEgoLink)
+    assert node.create_publisher.call_args.args[:2] == (
+        messages.PlannerCommand,
+        "/robot_4/ego/command",
+    )
+    subscription = node.create_subscription.call_args.args
+    assert subscription[:3] == (
+        object,
+        "/robot_4/ego/planning/command_state",
+        bridge._on_command_state,
+    )
 
 
 def test_a_failed_flight_route_during_exploration_arms_no_ground_escape(

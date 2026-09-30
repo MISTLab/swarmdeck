@@ -12,6 +12,9 @@ config may adjust the mission under `fleet.drone`:
         explore_below_m: 10.0
         explore_above_m: 2.0
         teleop_mps: 1.0          # teleoperation speed along the heading
+        # How the adapter talks to EGO-Planner (adapters/ego_link.py):
+        # "legacy" (goal/cancel topics) or "ordered" (ordered commands).
+        ego_commands: legacy
         battery:
           recharge_s: 300        # 0 = instant swap
           auto_relaunch: true
@@ -28,6 +31,9 @@ from dataclasses import dataclass, field, fields
 import math
 from typing import Any
 
+# How the adapter talks to EGO-Planner (adapters/ego_link.py). Here, not
+# there: the drone and MGG containers mount this file alone.
+EGO_COMMANDS = ("legacy", "ordered")
 SCOUT_BAND_MARGIN_M = 0.15
 MIN_SCOUT_BAND_WIDTH_M = 2 * SCOUT_BAND_MARGIN_M + 0.2
 
@@ -107,6 +113,9 @@ class DroneConfig:
     # descent use climb_mps and descent_mps.
     teleop_mps: float = 1.0
     teleop_yaw_rate_rps: float = 1.0
+    # adapters/ego_link.py: "legacy" until the EGO pin carries lane
+    # ego-exec's ordered commands, then "ordered".
+    ego_commands: str = "legacy"
     battery: BatteryConfig = field(default_factory=BatteryConfig)
 
     def __post_init__(self) -> None:
@@ -136,6 +145,11 @@ class DroneConfig:
             raise ValueError("the drone's explore region needs a height range")
         if self.teleop_mps <= 0.0 or self.teleop_yaw_rate_rps <= 0.0:
             raise ValueError("drone teleop speeds must be > 0")
+        if self.ego_commands not in EGO_COMMANDS:
+            raise ValueError(
+                f"drone ego_commands must be one of {EGO_COMMANDS}, "
+                f"got {self.ego_commands!r}"
+            )
 
     def landing_s(self, height_m: float) -> float:
         """Time to descend `height_m` and settle."""
@@ -159,7 +173,7 @@ class DroneConfig:
             "explore_above_m",
             "teleop_mps",
         )
-        allowed = {"height_band_m", "takeoff_height_m", *numbers}
+        allowed = {"height_band_m", "takeoff_height_m", "ego_commands", *numbers}
         unknown = set(block) - allowed
         if unknown:
             raise ValueError(f"unknown fleet.drone keys {sorted(unknown)}")
@@ -189,6 +203,15 @@ class DroneConfig:
             for name in numbers
             if name in block
         }
+        if "ego_commands" in block:
+            extra_text = {"ego_commands": block["ego_commands"]}
+            if not isinstance(extra_text["ego_commands"], str):
+                raise ValueError(
+                    "fleet.drone.ego_commands must be one of "
+                    f"{EGO_COMMANDS}, got {block['ego_commands']!r}"
+                )
+        else:
+            extra_text = {}
         return cls(
             cruise_mps=float(flight_spec.cruise_mps),
             max_mps=float(flight_spec.max_mps),
@@ -201,4 +224,5 @@ class DroneConfig:
             base_height_m=float(base_height_m),
             battery=BatteryConfig(**battery_values),
             **extra,
+            **extra_text,
         )

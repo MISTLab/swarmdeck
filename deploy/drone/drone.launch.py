@@ -29,11 +29,21 @@ sys.path.insert(0, os.environ.get("SWARMDECK_PROTOCOL_SRC", "/app/adapters/proto
 
 
 def ego_parameters(
-    robot, drone_id, max_vel, max_acc, *, height_band=None, base_height=0.12
+    robot,
+    drone_id,
+    max_vel,
+    max_acc,
+    *,
+    height_band=None,
+    base_height=0.12,
+    ordered_commands=False,
 ):
     """Upstream advanced_param.launch.py values, with SwarmDeck's frame,
-    speed and goal source."""
+    speed and goal source. `ordered_commands` (the session's
+    `fleet.drone.ego_commands: ordered`, adapters/ego_link.py) selects lane
+    ego-exec's ordered command topic; today's EGO pin does not know it."""
     return {
+        **({"fsm/ordered_commands": True} if ordered_commands else {}),
         "fsm/flight_type": 1,
         "fsm/thresh_replan_time": 1.0,
         "fsm/thresh_no_replan_meter": 1.0,
@@ -118,7 +128,16 @@ def ego_remappings(robot, drone_id):
     return remaps
 
 
-def ego_nodes(robot, drone_id, max_vel, max_acc, *, height_band=None, base_height=0.12):
+def ego_nodes(
+    robot,
+    drone_id,
+    max_vel,
+    max_acc,
+    *,
+    height_band=None,
+    base_height=0.12,
+    ordered_commands=False,
+):
     namespace = EGO_NAMESPACE_TEMPLATE.format(robot=robot)
     return [
         Node(
@@ -135,6 +154,7 @@ def ego_nodes(robot, drone_id, max_vel, max_acc, *, height_band=None, base_heigh
                     max_acc,
                     height_band=height_band,
                     base_height=base_height,
+                    ordered_commands=ordered_commands,
                 )
             ],
             remappings=ego_remappings(robot, drone_id),
@@ -209,16 +229,17 @@ def generate_launch_description():
     nodes = []
     for robot, drone_id, spec in drone_robots(config, count):
         speed = ego_speed(spec.flight, override)
-        band = DroneConfig.from_session(
+        drone = DroneConfig.from_session(
             config["fleet"], spec.flight, spec.footprint_radius, spec.base_height
-        ).height_band_m
+        )
         nodes += ego_nodes(
             robot,
             drone_id,
             speed,
             spec.flight.max_accel_mps2,
-            height_band=band,
+            height_band=drone.height_band_m,
             base_height=spec.base_height,
+            ordered_commands=drone.ego_commands == "ordered",
         )
         nodes.append(setpoint_bridge_process(robot))
     return LaunchDescription(nodes)

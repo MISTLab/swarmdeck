@@ -26,6 +26,15 @@ on progress and on each hand-off.
 A drone's first goal after launch waits in SEQUENTIAL_START for EGO's startup
 handshake (up to `fsm/sequential_start_timeout_s`, 10 s): EGO has not started
 it yet, so this is not planning; the goal is re-sent meanwhile.
+
+Whose state (diag-drone3 §1.2): EGO's state may still be about the goal
+before this one. The bridge's link to EGO (adapters/ego_link.py) says
+whether it is this goal's (`current`); one that is not counts as EGO not
+having taken the goal, never as planning for it. A goal EGO has not taken,
+or has dropped (WAIT_TARGET after taking it, short of arrival: a late
+cancel, say), is re-sent every `plan_timeout_s`, at most MAX_GOAL_RESENDS
+times per goal; a hand-off starts the count again. A goal still not taken
+2 x `plan_timeout_s` after its last sending fails as not taken.
 """
 
 from __future__ import annotations
@@ -43,6 +52,10 @@ EGO_GOAL_REACH_M = 3.5
 # Consecutive goals at most this far apart vertically, so the next goal comes
 # within reach while the drone is still within hand-off distance.
 EGO_GOAL_STEP_M = 3.0
+# Per goal. With plan_timeout_s 3 s, a goal EGO never takes fails after
+# 3 + 3 + 3 + 6 = 15 s, inside the 20 s stall window.
+MAX_GOAL_RESENDS = 3
+EGO_WAITING = "WAIT_TARGET"
 TRAJECTORY_FAILED_REASON = (
     "trajectory failed: EGO-Planner found no collision-free trajectory for "
     "{seconds:.0f} s; replanning"
@@ -199,6 +212,9 @@ class EgoRoute:
         self._resend_at: float | None = None
         self._taken = False
         self._reason: str | None = None
+        # Since when EGO has sat in WAIT_TARGET after taking the goal.
+        self._waiting_since: float | None = None
+        self.resends = 0
 
     def target(self):
         return self.waypoints[self.index]
@@ -209,17 +225,23 @@ class EgoRoute:
     def failure_reason(self) -> str | None:
         return self._reason
 
-    def observe(self, now: float, position, fsm_state: str | None) -> str:
+    def observe(
+        self, now: float, position, fsm_state: str | None, current: bool = True
+    ) -> str:
         """CONTINUE, NEXT (send `target()` to EGO: the next goal, or the same
-        one again during EGO's sequential start), ARRIVED or FAILED."""
+        one again), ARRIVED or FAILED. `current`: EGO's state is about this
+        goal (adapters/ego_link.py)."""
         if fsm_state == EGO_STARTING:
             return self._observe_starting(now)
         self._starting_since = None
-        if fsm_state == EGO_EXECUTING:
+        state = fsm_state if current else None
+        if state == EGO_EXECUTING:
             self._taken = True
             self._planning_since = None
-        elif fsm_state in EGO_PLANNING_STATES:
+            self._waiting_since = None
+        elif state in EGO_PLANNING_STATES:
             self._taken = True
+            self._waiting_since = None
             if self._planning_since is None:
                 self._planning_since = now
             elif now - self._planning_since >= self.plan_timeout_s:
@@ -227,27 +249,62 @@ class EgoRoute:
                     seconds=now - self._planning_since
                 )
                 return FAILED
-        elif not self._taken and now - self._goal_sent_at > 2 * self.plan_timeout_s:
+        elif state == EGO_WAITING and self._taken:
+            self._planning_since = None
+            if self._waiting_since is None:
+                self._waiting_since = now
+        elif (
+            not self._taken
+            and self.resends >= MAX_GOAL_RESENDS
+            and now - self._goal_sent_at > 2 * self.plan_timeout_s
+        ):
             self._reason = NOT_TAKEN_REASON.format(seconds=now - self._goal_sent_at)
             return FAILED
         distance = math.dist(position, self.target())
         if self._best is None or distance <= self._best - self.progress_m:
             self._best, self._best_at = distance, now
         if self.is_final():
-            return ARRIVED if distance <= self.arrival_m else self._stalled(now)
-        following = self.waypoints[self.index + 1]
-        if (
-            distance <= self.handoff_m
-            and abs(following[2] - position[2]) <= EGO_GOAL_REACH_M + 1e-9
-        ):
-            self.index += 1
-            self._goal_sent_at = now
-            self._planning_since = None
-            self._taken = False
-            self._best = math.dist(position, self.target())
-            self._best_at = now
-            return NEXT
-        return self._stalled(now)
+            if distance <= self.arrival_m:
+                return ARRIVED
+        else:
+            following = self.waypoints[self.index + 1]
+            if (
+                distance <= self.handoff_m
+                and abs(following[2] - position[2]) <= EGO_GOAL_REACH_M + 1e-9
+            ):
+                self.index += 1
+                self._restart_goal(now)
+                self.resends = 0
+                self._best = math.dist(position, self.target())
+                self._best_at = now
+                return NEXT
+        if self._stalled(now) == FAILED:
+            return FAILED
+        return self._resend_if_due(now)
+
+    def _restart_goal(self, now: float) -> None:
+        self._goal_sent_at = now
+        self._planning_since = None
+        self._waiting_since = None
+        self._taken = False
+
+    def _resend_if_due(self, now: float) -> str:
+        """NEXT to send the same goal again: EGO has not taken it, or has
+        dropped it, for plan_timeout_s; at most MAX_GOAL_RESENDS times."""
+        if self.resends >= MAX_GOAL_RESENDS:
+            return CONTINUE
+        if self._taken:
+            due = (
+                self._waiting_since is not None
+                and now - self._waiting_since >= self.plan_timeout_s
+            )
+        else:
+            due = now - self._goal_sent_at >= self.plan_timeout_s
+        if not due:
+            return CONTINUE
+        self.resends += 1
+        self._restart_goal(now)
+        return NEXT
 
     def _stalled(self, now: float) -> str:
         if now - self._best_at > self.stall_s:

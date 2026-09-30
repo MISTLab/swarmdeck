@@ -9,6 +9,7 @@ from adapters.ego_route import (
     CONTINUE,
     FAILED,
     NEXT,
+    MAX_GOAL_RESENDS,
     EgoRoute,
     ego_waypoints,
     plan_length_m,
@@ -93,11 +94,70 @@ def test_ego_stuck_planning_is_a_trajectory_failure():
     assert r.failure_reason().startswith("trajectory failed")
 
 
-def test_a_goal_ego_never_takes_is_a_failure():
+def test_a_goal_ego_never_takes_is_resent_then_fails():
+    """Resent every plan_timeout_s, at most MAX_GOAL_RESENDS times; then a
+    goal EGO still has not taken fails 2 x plan_timeout_s after the last."""
     r = route()
-    assert r.observe(5.0, (0.0, 0.0, 1.0), "WAIT_TARGET") == CONTINUE
-    assert r.observe(6.1, (0.0, 0.0, 1.0), "WAIT_TARGET") == FAILED
+    assert r.observe(2.9, (0.0, 0.0, 1.0), "WAIT_TARGET") == CONTINUE
+    assert r.observe(3.0, (0.0, 0.0, 1.0), "WAIT_TARGET") == NEXT
+    assert r.index == 0 and r.target() == (4.0, 0.0, 1.0)
+    assert r.observe(6.0, (0.0, 0.0, 1.0), "WAIT_TARGET") == NEXT
+    assert r.observe(9.0, (0.0, 0.0, 1.0), "WAIT_TARGET") == NEXT
+    assert r.resends == MAX_GOAL_RESENDS == 3
+    assert r.observe(14.9, (0.0, 0.0, 1.0), "WAIT_TARGET") == CONTINUE
+    assert r.observe(15.1, (0.0, 0.0, 1.0), "WAIT_TARGET") == FAILED
     assert "did not take" in r.failure_reason()
+
+
+def test_the_previous_goals_planning_is_never_charged_to_a_route():
+    """diag-drone3 §1.2: route 3 failed 'no collision-free trajectory' on
+    the GEN_NEW_TRAJ EGO was still grinding for route 2's goal. A state
+    that is not this goal's (current=False) is not planning for it."""
+    r = route()
+    for now in (0.5, 1.5, 2.5):
+        assert r.observe(now, (0.0, 0.0, 1.0), "GEN_NEW_TRAJ", current=False) == (
+            CONTINUE
+        )
+    assert r.observe(3.0, (0.0, 0.0, 1.0), "GEN_NEW_TRAJ", current=False) == NEXT
+    assert r.observe(4.5, (0.0, 0.0, 1.0), "GEN_NEW_TRAJ", current=False) == (CONTINUE)
+    assert r.failure_reason() is None
+    # EGO switches to this goal: from now on its planning is the route's.
+    assert r.observe(5.0, (0.0, 0.0, 1.0), "GEN_NEW_TRAJ") == CONTINUE
+    assert r.observe(8.1, (0.0, 0.0, 1.0), "GEN_NEW_TRAJ") == FAILED
+    assert r.failure_reason().startswith("trajectory failed")
+
+
+def test_a_goal_ego_dropped_is_resent_bounded():
+    """diag-drone3 §1.2: a stale cancel left EGO in WAIT_TARGET with route
+    4 active; the route waited out its 20 s stall instead of re-sending."""
+    r = route()
+    assert r.observe(0.5, (0.0, 0.0, 1.0), "GEN_NEW_TRAJ") == CONTINUE
+    assert r.observe(1.0, (0.0, 0.0, 1.0), "WAIT_TARGET") == CONTINUE
+    assert r.observe(3.9, (0.0, 0.0, 1.0), "WAIT_TARGET") == CONTINUE
+    assert r.observe(4.0, (0.0, 0.0, 1.0), "WAIT_TARGET") == NEXT
+    assert r.target() == (4.0, 0.0, 1.0) and r.resends == 1
+    # Resent: EGO has to take it again before WAIT_TARGET counts as dropped.
+    assert r.observe(4.5, (0.0, 0.0, 1.0), "EXEC_TRAJ") == CONTINUE
+    assert r.observe(5.0, (0.3, 0.0, 1.0), "WAIT_TARGET") == CONTINUE
+    assert r.observe(8.0, (0.3, 0.0, 1.0), "WAIT_TARGET") == NEXT
+    assert r.observe(8.5, (0.3, 0.0, 1.0), "EXEC_TRAJ") == CONTINUE
+    assert r.observe(9.0, (0.3, 0.0, 1.0), "WAIT_TARGET") == CONTINUE
+    assert r.observe(12.0, (0.3, 0.0, 1.0), "WAIT_TARGET") == NEXT
+    assert r.resends == MAX_GOAL_RESENDS
+    assert r.observe(12.5, (0.3, 0.0, 1.0), "EXEC_TRAJ") == CONTINUE
+    # Exhausted: no more resends; the stall window decides.
+    for now in (13.0, 16.1, 19.0):
+        assert r.observe(now, (0.3, 0.0, 1.0), "WAIT_TARGET") == CONTINUE
+    assert r.observe(20.6, (0.3, 0.0, 1.0), "WAIT_TARGET") == FAILED
+    assert "no progress" in r.failure_reason()
+
+
+def test_a_handoff_resets_the_resends():
+    r = route()
+    assert r.observe(3.0, (1.0, 0.0, 1.0), "WAIT_TARGET") == NEXT
+    assert r.resends == 1
+    assert r.observe(3.5, (2.8, 0.0, 1.0), "EXEC_TRAJ") == NEXT
+    assert r.is_final() and r.resends == 0
 
 
 def test_planning_between_executions_is_fine():

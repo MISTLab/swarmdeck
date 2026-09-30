@@ -149,6 +149,33 @@ Each drone's planner runs in `/<robot>/ego` (`deploy/drone/drone.launch.py`).
   - After a drone has announced itself it ignores the chain: a predecessor
     that restarts later does not hold it back.
 
+**The adapter's side** (`adapters/ego_link.py`, `adapters/ego_route.py`).
+Nothing on `goal`, `cancel` or `fsm_state` says which goal a state is about,
+and the two command topics have no order between them. In run drone-3mps
+(diag-drone3 §1.2) EGO kept planning a goal for 10 s after the adapter
+had moved on, then applied a newer goal and an older cancel after it; the
+next two routes were failed on that and exploration was blocked. So:
+
+- A route's goal sent while EGO is still planning (`GEN_NEW_TRAJ`,
+  `REPLAN_TRAJ`, `EMERGENCY_STOP`) counts EGO's planning as its own only
+  once EGO's state has changed after the send; until then EGO has not
+  taken it.
+- A goal EGO has not taken, or has dropped (`WAIT_TARGET` after taking it,
+  short of arrival), is re-sent every 3 s (`plan_timeout_s`), at most
+  `MAX_GOAL_RESENDS` (3) times per goal; the adapter logs "EGO has not
+  taken or has dropped its goal … re-sending it". A goal still not taken
+  6 s after its last sending fails as "did not take the goal" (15 s in
+  all, inside the 20 s stall window). Re-sends never send a cancel: a
+  cancel could overtake them.
+- `fleet.drone.ego_commands: ordered` switches to lane ego-exec's ordered
+  commands: `traj_utils/PlannerCommand` (a strictly increasing sequence,
+  GOAL or CANCEL) on `command`, reliable and keep-all, and
+  `planning/command_state` (applied sequence, goal sequence, FSM state).
+  A state counts for a goal only when its goal sequence is the goal's, and
+  no cancel sent after it has been applied. Launch then sets
+  `fsm/ordered_commands`. The default, `legacy`, stays until the EGO pin
+  carries those commands.
+
 The fork's `src/planner/plan_manage/test/swarmdeck_fsm_check.py` checks all of
 this against real planner processes with perfect-tracker drones. Run it in an
 isolated container (`--network none`, a private `ROS_DOMAIN_ID`) after sourcing

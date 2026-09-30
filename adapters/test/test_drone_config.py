@@ -165,3 +165,18 @@ def test_take_off_climbs_past_the_band_margin(takeoff):
         {"drone": {"takeoff_height_m": 0.95}}, FLIGHT, 0.354, 0.125
     )
     assert config.takeoff_height_m == 0.95
+
+
+def test_ego_commands_default_to_legacy_and_can_be_ordered():
+    """How the adapter talks to EGO (adapters/ego_link.py): legacy until
+    the EGO pin carries lane ego-exec's ordered commands."""
+    assert DroneConfig.from_session({}, FLIGHT, 0.354, 0.125).ego_commands == "legacy"
+    fleet = {"drone": {"ego_commands": "ordered"}}
+    assert DroneConfig.from_session(fleet, FLIGHT, 0.354, 0.125).ego_commands == (
+        "ordered"
+    )
+    for wrong in ("fast", 1, None):
+        with pytest.raises(ValueError, match="ego_commands"):
+            DroneConfig.from_session(
+                {"drone": {"ego_commands": wrong}}, FLIGHT, 0.354, 0.125
+            )

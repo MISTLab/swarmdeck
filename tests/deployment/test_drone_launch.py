@@ -185,3 +185,28 @@ def test_generate_launch_passes_the_same_resolved_band_as_the_adapter(
         resolved.height_band_m
     )
     assert params["grid_map/base_height"] == resolved.base_height_m
+
+
+def test_ordered_ego_commands_are_opt_in(drone_launch):
+    """fsm/ordered_commands (lane ego-exec) only when the session asks for
+    them: today's EGO pin does not know the parameter."""
+    assert "fsm/ordered_commands" not in drone_launch.ego_parameters(
+        "robot_4", 0, 3.0, 3.0
+    )
+    params = drone_launch.ego_parameters("robot_4", 0, 3.0, 3.0, ordered_commands=True)
+    assert params["fsm/ordered_commands"] is True
+
+
+def test_generate_launch_passes_the_sessions_ego_commands(
+    drone_launch, tmp_path, monkeypatch
+):
+    import yaml
+
+    path = write_config(tmp_path, {"robot_1": "drone"})
+    config = yaml.safe_load(path.read_text())
+    config["fleet"]["drone"] = {"ego_commands": "ordered"}
+    path.write_text(yaml.safe_dump(config))
+    monkeypatch.delenv("SWARMDECK_DRONE_ROBOTS", raising=False)
+    monkeypatch.setenv("SWARMDECK_CONFIG", str(path))
+    params = drone_launch.generate_launch_description()[0].parameters[0]
+    assert params["fsm/ordered_commands"] is True

@@ -116,7 +116,9 @@ from adapters.drone_config import (
 )
 from adapters.drone_teleop import TeleopSetpoint, teleop_command
 from adapters.drone_retreat import BreadcrumbRetreat
+from adapters.ego_link import LegacyEgoLink, OrderedEgoLink
 from adapters.ego_route import ARRIVED, EGO_STARTING, FAILED, NEXT, EgoRoute
+from adapters.ego_route import MAX_GOAL_RESENDS
 from adapters.ego_route import ego_waypoints, plan_cruise_equivalent_m
 from adapters.flight_state import (
     AIRBORNE,
@@ -430,8 +432,9 @@ class DroneBridge(RobotBridge):
         self.teleop = TeleopSetpoint()
         self._teleop_command = None
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
-        self.pub_ego_goal = node.create_publisher(PoseStamped, f"{ns}/ego/goal", 10)
-        self.pub_ego_cancel = node.create_publisher(Empty, f"{ns}/ego/cancel", 10)
+        self.ego_link = self._create_ego_link(node, ns)
+        # What the link returned for the goal last sent to EGO.
+        self._ego_goal = None
         self.pub_source = node.create_publisher(
             String, f"{ns}/flight/setpoint_source", latched
         )
@@ -468,6 +471,35 @@ class DroneBridge(RobotBridge):
         )
         self._flight_timer = node.create_timer(0.2, self._flight_tick)
         self._ego_timer = node.create_timer(0.1, self._ego_tick)
+
+    def _create_ego_link(self, node, ns):
+        """The link to EGO the session's `fleet.drone.ego_commands` picks
+        (adapters/ego_link.py). The ordered command messages are imported
+        only when asked for: today's traj_utils has none."""
+        if self.flight_config.ego_commands == "ordered":
+            from rclpy.qos import HistoryPolicy
+            from traj_utils.msg import PlannerCommand, PlannerCommandState
+
+            publisher = node.create_publisher(
+                PlannerCommand,
+                f"{ns}/ego/command",
+                QoSProfile(
+                    depth=1,
+                    history=HistoryPolicy.KEEP_ALL,
+                    reliability=ReliabilityPolicy.RELIABLE,
+                ),
+            )
+            link = OrderedEgoLink(publisher.publish, PlannerCommand)
+            node.create_subscription(
+                PlannerCommandState,
+                f"{ns}/ego/planning/command_state",
+                self._on_command_state,
+                QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE),
+            )
+            return link
+        goal = node.create_publisher(PoseStamped, f"{ns}/ego/goal", 10)
+        cancel = node.create_publisher(Empty, f"{ns}/ego/cancel", 10)
+        return LegacyEgoLink(goal.publish, lambda: cancel.publish(Empty()))
 
     def _create_mgg_requests(self, node, ns):
         from mgg_msgs.srv import PlannerSetExplorationRegion
@@ -586,7 +618,16 @@ class DroneBridge(RobotBridge):
             self._pad = (p.x, p.y, p.z)
 
     def _on_ego_state(self, msg) -> None:
-        self._ego_state = str(msg.data)
+        link = getattr(self, "ego_link", None)
+        if link is None:
+            self._ego_state = str(msg.data)
+            return
+        link.on_fsm_state(msg.data)
+        self._ego_state = link.state
+
+    def _on_command_state(self, msg) -> None:
+        self.ego_link.on_command_state(msg)
+        self._ego_state = self.ego_link.state
 
     def _on_setpoint_status(self, msg) -> None:
         self._setpoint_status = str(msg.data)
@@ -631,10 +672,15 @@ class DroneBridge(RobotBridge):
         self.pub_arm.publish(Bool(data=armed))
 
     def _send_ego_goal(self, target) -> None:
-        self.pub_ego_goal.publish(self._pose_msg(*target, 0.0))
+        self._ego_goal = self.ego_link.send_goal(self._pose_msg(*target, 0.0))
 
     def _publish_ego_cancel(self) -> None:
-        self.pub_ego_cancel.publish(Empty())
+        self.ego_link.cancel()
+
+    def _ego_goal_current(self) -> bool:
+        """EGO's state is about the goal last sent (adapters/ego_link.py)."""
+        link = getattr(self, "ego_link", None)
+        return True if link is None else link.current(getattr(self, "_ego_goal", None))
 
     def _hold_here(self) -> None:
         pose = self.map_pose()
@@ -1637,12 +1683,20 @@ class DroneBridge(RobotBridge):
                 self._finish_route("failed", generation, reason)
                 return
             pose = self.map_pose()
+            index, resends = route.index, route.resends
             outcome = route.observe(
                 now,
                 (pose["x"], pose["y"], pose.get("z", 0.0)),
                 self._ego_state,
+                self._ego_goal_current(),
             )
             if outcome == NEXT:
+                if route.index == index and route.resends > resends:
+                    self.node.get_logger().warn(
+                        f"[{self.id}] EGO has not taken or has dropped its goal "
+                        f"(state {self._ego_state}); re-sending it "
+                        f"({route.resends} of {MAX_GOAL_RESENDS})"
+                    )
                 self._send_ego_goal(route.target())
             elif outcome == ARRIVED:
                 self._finish_route("succeeded", generation)
