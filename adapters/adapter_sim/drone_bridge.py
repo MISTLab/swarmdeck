@@ -118,7 +118,7 @@ from adapters.drone_config import (
     SCOUT_BAND_MARGIN_M,
 )
 from adapters.drone_teleop import TeleopSetpoint, teleop_command
-from adapters.drone_retreat import BreadcrumbRetreat
+from adapters.drone_retreat import VERTICAL, BreadcrumbRetreat
 from adapters.drone_blocked import (
     BLOCKED_RESTART_S,
     HOLD,
@@ -186,6 +186,22 @@ SETPOINT_WAITING_REASON = (
     "{seconds:.0f} s; replanning"
 )
 ODOMETRY_STALE_S = 0.5
+# An occupied start (diag-drone4 §2): the retreat along the crumbs, then,
+# if it stops short, a climb straight up of this much where the height band
+# and the space above allow it (_vertical_escape_top); then a fresh plan.
+# Either way the route fails for replanning: recovery is automatic.
+VERTICAL_ESCAPE_M = 0.5
+RETREAT_COMPLETE_REASON = (
+    "trajectory failed: occupied start, bounded retreat complete; replanning"
+)
+RETREAT_CLIMBED_REASON = (
+    "trajectory failed: occupied start, the retreat stopped ({why}) and the "
+    "drone climbed {climb:.1f} m; replanning"
+)
+RETREAT_HOVERING_REASON = (
+    "trajectory failed: occupied start, the retreat stopped ({why}){then}; "
+    "replanning from the hover"
+)
 # EGO goals are moved at least this far from lidar-seen walls (drone_clearance).
 WALL_CLEARANCE_M = 1.0
 # A home landing site is on the pad's level: within the landing check's
@@ -443,6 +459,8 @@ class DroneBridge(RobotBridge):
         self._latest_points = None
         self._ego_state: str | None = None
         self._retreat = BreadcrumbRetreat()
+        # Why the retreat along the crumbs stopped, while the drone climbs.
+        self._retreat_stop_reason: str | None = None
         self._armed = False
         self._colliding = False
         self._setpoints_lost = False
@@ -683,10 +701,11 @@ class DroneBridge(RobotBridge):
         self._climb_mps = self._climb_filter.update(now, velocity[2])
         self._odom_at = now
         p = msg.pose.pose.position
-        # Contact breaks the observed corridor. A planner refusal only pauses
-        # recording: the timer still needs those crumbs to begin its retreat.
-        if self._colliding or self._ego_state != "OCCUPIED_START":
-            self._retreat.record(now, (p.x, p.y, p.z), safe=not self._colliding)
+        # Contact breaks the observed corridor. Recording goes on through an
+        # occupied start while the drone brakes: the overshoot it flies is
+        # part of the corridor back (diag-drone4 §2); a retreat under way
+        # records nothing.
+        self._retreat.record(now, (p.x, p.y, p.z), safe=not self._colliding)
         if self._pad is None:
             p = msg.pose.pose.position
             # The pad is where the drone started: its odometry origin.
@@ -1994,7 +2013,7 @@ class DroneBridge(RobotBridge):
             self._reset_route_watchdog()
             self.nav_status, self.mode = "active", "nav"
             self._nav_failure_reason = None
-            self.supervisor._clear("retreat_failed")
+            self.supervisor._clear("retreat_stopped")
             self._waiting_since = None
             # The route owns the drone: teleop left behind (a latched drive
             # included) must neither steer it nor cancel it by its deadman.
@@ -2219,27 +2238,116 @@ class DroneBridge(RobotBridge):
         return math.hypot(*self._velocity)
 
     def _occupied_start_tick(self, now: float, generation: int) -> None:
+        """EGO's occupied start (adapters/drone_retreat.py): brake, retrace
+        the crumbs, climb if that stops short and there is room, and fail
+        the route for a fresh plan whatever happens."""
         pose = self.map_pose()
         xyz = (pose["x"], pose["y"], pose.get("z", 0.0))
-        if not self._retreat.active:
+        retreat = self._retreat
+        if not retreat.active:
             # The adapter's hold owns the setpoints before EGO stops.
             self._hold_here()
             self._publish_ego_cancel()
-            self._retreat.begin(now, xyz, generation)
-        target = self._retreat.tick(
-            now, xyz, generation, self._odom_at, self._colliding
+            retreat.brake(now, xyz, generation)
+            self._retreat_stop_reason = None
+        target = retreat.tick(
+            now,
+            xyz,
+            generation,
+            self._odom_at,
+            self._colliding,
+            speed=self._speed_mps(now),
         )
+        if target is None and retreat.reason and retreat.kind != VERTICAL:
+            target = self._climb_out(now, xyz, generation, retreat.reason)
         if target is not None:
             self._publish_setpoint(Hold(*target, pose["yaw"]))
             self._publish_source(SOURCE_ADAPTER)
             return
-        reason = self._retreat.reason
-        if reason:
-            message = f"Occupied start: {reason}; hovering, operator back-off required"
-            self.supervisor._alert("retreat_failed", "warn", message)
+        why = getattr(self, "_retreat_stop_reason", None)
+        if retreat.kind == VERTICAL and retreat.reason is None:
+            message = RETREAT_CLIMBED_REASON.format(why=why, climb=retreat.length_m)
+        elif retreat.kind == VERTICAL:
+            message = RETREAT_HOVERING_REASON.format(
+                why=why, then=f" and the climb stopped ({retreat.reason})"
+            )
+            self._alert_retreat_stopped(
+                why, f"the climb stopped ({retreat.reason}); replanning from the hover"
+            )
+        elif retreat.reason:
+            message = RETREAT_HOVERING_REASON.format(
+                why=retreat.reason, then=" and it did not climb"
+            )
+            self._alert_retreat_stopped(retreat.reason)
         else:
-            message = "trajectory failed: occupied start, bounded retreat complete; replanning"
+            message = RETREAT_COMPLETE_REASON
+        self.node.get_logger().warn(f"[{self.id}] {message}")
         self._finish_route("failed", generation, message)
+
+    def _alert_retreat_stopped(self, why: str, then: str = "replanning from the hover"):
+        self.supervisor._alert(
+            "retreat_stopped",
+            "warn",
+            f"Occupied start: the retreat stopped ({why}); recovering "
+            f"automatically: {then}",
+        )
+
+    def _climb_out(self, now: float, xyz, generation: int, why: str):
+        """The first setpoint of a climb out of an occupied start whose
+        retreat stopped short, or None when it may not climb: never without
+        fresh odometry, under contact or for a superseded goal."""
+        if why in ("stale odometry", "persistent contact", "new goal owner"):
+            return None
+        if self._colliding:
+            return None
+        top = self._vertical_escape_top(*xyz)
+        if top is None:
+            return None
+        self._retreat_stop_reason = why
+        self._alert_retreat_stopped(why, f"climbing {top - xyz[2]:.1f} m")
+        self.node.get_logger().warn(
+            f"[{self.id}] occupied start: the retreat stopped ({why}); "
+            f"climbing {top - xyz[2]:.1f} m, the space above is clear"
+        )
+        self._retreat.begin_vertical(now, xyz, top, generation)
+        return self._retreat.tick(
+            now,
+            xyz,
+            generation,
+            self._odom_at,
+            self._colliding,
+            speed=self._speed_mps(now),
+        )
+
+    def _vertical_escape_top(self, x: float, y: float, z: float) -> float | None:
+        """Where a climb out of an occupied start may go: VERTICAL_ESCAPE_M
+        straight up, if that keeps within the height band over the ground
+        under the drone and the latest scan shows no return over the drone
+        from just above its body to half a metre above where the climb
+        ends (space_above_clear, as for a take-off). None otherwise: a
+        drone that has not seen the space above does not climb into it."""
+        if self._latest_points is None:
+            return None
+        ground = self._ground_under(x, y, z)
+        if ground is None:
+            return None
+        top = z + VERTICAL_ESCAPE_M
+        _low, high = self._base_height_band()
+        if top > ground + high - SCOUT_BAND_MARGIN_M + 1e-9:
+            return None
+        base = self.flight_config.base_height_m
+        # From the underside: 0.3 m (just over the body's top) up to the
+        # body's top after the climb, plus 0.5 m.
+        height = VERTICAL_ESCAPE_M + 2.0 * base
+        clear = space_above_clear(
+            self._latest_points,
+            x,
+            y,
+            z - base,
+            height,
+            radius_m=takeoff_clearance_radius(height, base + self.lidar_z),
+        )
+        return top if clear else None
 
     def _finish_route(
         self, status: str, generation: int, reason: str | None = None

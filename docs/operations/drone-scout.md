@@ -810,13 +810,26 @@ when fresh. EGO publishes that pair of base-link z limits in
 
 With `fsm/report_occupied_start`, an occupied actual odometry start publishes
 one hover and the latched FSM status `OCCUPIED_START`; no optimizer retries or
-nearest-free-cell teleportation follow. The adapter cancels EGO, hovers, and
-may retrace at most 1 m of recent collision-free odometry in steps no larger
-than 0.2 m. Missing/discontinuous history denies retreat. Stale odometry,
-a new owner, persistent contact, no progress or the 8 s deadline ends it in
-a hover. A denied/aborted retreat raises `retreat_failed` for operator back-off;
-a completed retreat fails the old route for a fresh replan. Historical passage
-is not a guarantee against newly moved obstacles.
+nearest-free-cell teleportation follow. The adapter cancels EGO and holds
+where the occupied start was reported until the drone has stopped (slower
+than 0.2 m/s, or 2 s at most), recording the odometry it flies meanwhile: at
+1.2-2.4 m/s it overshoots by 0.3-0.5 m (diag-drone4 §2), and that overshoot
+is part of the corridor back. It then retraces at most 1 m of recent
+collision-free odometry from where it stopped, with a setpoint 0.5 m ahead
+along the recorded corridor (never across space it has not flown): about
+3 s for 1 m, where a 0.2 m carrot crawled at 0.1 m/s. Missing/discontinuous
+history denies retreat. Stale odometry, a new owner, persistent contact, no
+progress, leaving the corridor by more than 0.3 m or the deadline (2 s plus
+4 s per metre of corridor) stops it. A retreat that stops short climbs
+0.5 m straight up (`VERTICAL_ESCAPE_M`) when that stays within the height
+band and the latest scan shows the space above clear (`space_above_clear`,
+from just over the body to 0.5 m over it after the climb, as for a
+take-off); never on stale odometry or contact. Whatever the outcome, the
+old route fails for a fresh plan ("trajectory failed: occupied start, ...;
+replanning"), which exploration counts as a movement attempt; a stopped
+retreat raises `retreat_stopped`, "recovering automatically". Only repeats
+exhaust exploration's budget and reach the blocked-exploration hold.
+Historical passage is not a guarantee against newly moved obstacles.
 
 ### Ceiling investigation and re-flight (2026-09-27, tuf)
 
@@ -906,8 +919,8 @@ The drone adapter (`adapters/adapter_sim/drone_bridge.py`) and the MGG launch
 `trajectory failed: ...; replanning` or `no progress along the route`, which
 exploration replans as a physical no-progress failure, within the same
 bounded budget as a ground robot's (`docs/operations/mgg-exploration.md`);
-a retreat from an occupied start that fails (`Occupied start: ...; hovering,
-operator back-off required`) stops exploration. The ground robots' Nav2
+an occupied start replans the same way, whether its retreat completed,
+climbed or stopped short. The ground robots' Nav2
 rules do not apply: a drone's routes never reach the simulation bridge's
 wedge escape or its lost-monitoring latch, none of its reasons is a
 controller patience failure, and none mentions tilt (its tilt guard is off),

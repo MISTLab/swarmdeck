@@ -2,7 +2,44 @@
 
 import math
 import pytest
-from adapters.drone_retreat import BreadcrumbRetreat
+from adapters.drone_retreat import (
+    BRAKE_MAX_S,
+    RETREAT_LOOKAHEAD_M,
+    BreadcrumbRetreat,
+)
+
+
+def on_corridor(r, point, tolerance=1e-6):
+    """`point` lies on the retreat's recorded corridor."""
+    corridor = [r.start, *r.targets]
+    for a, b in zip(corridor, corridor[1:]):
+        ab = [y - x for x, y in zip(a, b)]
+        n = sum(v * v for v in ab)
+        t = 0.0 if n == 0 else sum((p - x) * v for p, x, v in zip(point, a, ab)) / n
+        t = min(1.0, max(0.0, t))
+        if math.dist(point, [x + v * t for x, v in zip(a, ab)]) <= tolerance:
+            return True
+    return False
+
+
+def fly(r, pos, now, *, until, speed_of=None, dt=0.01, tick_s=0.1):
+    """The sim's position loop (1 /s, velocity loop 3 /s) following each
+    setpoint, the retreat ticked every tick_s: (pos, now, setpoints)."""
+    velocity = [0.0, 0.0, 0.0]
+    setpoints, target, next_tick = [], None, now
+    while now < until:
+        if now >= next_tick - 1e-9:
+            speed = math.hypot(*velocity) if speed_of is None else speed_of(now)
+            target = r.tick(now, pos, 7, now, False, speed=speed)
+            next_tick += tick_s
+            if target is None:
+                break
+            setpoints.append((pos, target))
+        wanted = [t - p for t, p in zip(target, pos)]
+        velocity = [v + 3.0 * (w - v) * dt for v, w in zip(velocity, wanted)]
+        pos = tuple(p + v * dt for p, v in zip(pos, velocity))
+        now += dt
+    return pos, now, setpoints
 
 
 def prepared():
@@ -12,23 +49,133 @@ def prepared():
     return r
 
 
-def test_retreat_retraces_at_most_a_metre_in_small_steps():
+def test_retreat_retraces_at_most_a_metre_along_the_recorded_corridor():
     r = prepared()
     assert r.begin(2.0, (1, 0, 1.2), 7)
-    pos = (1, 0, 1.2)
-    assert r.tick(2.1, pos, 7, 2.1, False) == pos  # initial hover
-    distance = 0.0
-    for i in range(100):
-        now = 2.4 + i * 0.1
-        target = r.tick(now, pos, 7, now, False)
-        if target is None:
-            break
-        assert math.dist(pos, target) <= 0.200001
-        distance += math.dist(pos, target)
-        pos = target
-    assert r.done
-    assert r.reason is None
-    assert 0.5 <= distance <= 1.000001
+    pos, now, setpoints = fly(r, (1, 0, 1.2), 2.0, until=12.0)
+    assert r.done and r.reason is None
+    assert pos[0] == pytest.approx(0.0, abs=0.1)  # 1 m back, no farther
+    for flown_from, target in setpoints:
+        assert on_corridor(r, target)
+        assert math.dist(flown_from, target) <= RETREAT_LOOKAHEAD_M + 0.02
+
+
+def test_one_metre_takes_about_three_seconds():
+    """diag-drone4 §2: a 0.2 m carrot towards the next crumb crawled at
+    0.1 m/s, and 1 m missed the 8 s deadline in the tunnel."""
+    r = prepared()
+    assert r.begin(2.0, (1, 0, 1.2), 7)
+    assert r.length_m == pytest.approx(1.0)
+    _pos, now, _ = fly(r, (1, 0, 1.2), 2.0, until=12.0)
+    assert r.done and r.reason is None
+    assert now - 2.0 <= 4.0
+
+
+def test_the_deadline_scales_with_the_corridor():
+    long, short = prepared(), BreadcrumbRetreat()
+    for i in range(9):
+        short.record(i * 0.1, (0.6 + i * 0.05, 0, 1.2), safe=True)
+    assert long.begin(2.0, (1, 0, 1.2), 7) and short.begin(0.9, (1, 0, 1.2), 7)
+    assert short.length_m == pytest.approx(0.4)
+    assert short.deadline_s < long.deadline_s
+    assert long.deadline_s == pytest.approx(6.0)
+
+
+def approach_at_speed(r, speed=2.0):
+    """Crumbs of a drone flying +x at `speed` up to x = 0."""
+    for i in range(101):
+        r.record(i * 0.01, (-2.0 + i * 0.02, 0.0, 1.2), safe=True)
+    return 1.0
+
+
+def test_a_retreat_at_speed_brakes_then_retraces_the_overshoot():
+    """diag-drone4 §2: at 1.2-2.4 m/s the drone overshot its hold by
+    0.3-0.5 m and the retreat stopped at once, "left the recorded corridor".
+    It now holds until the drone has stopped, recording the overshoot, and
+    retraces from where it stopped."""
+    r = BreadcrumbRetreat()
+    now = approach_at_speed(r)
+    r.brake(now, (0.0, 0.0, 1.2), 7)
+    overshoot = [
+        (now + 0.02 * k, (0.04 * k - 0.001 * k * k, 0.0, 1.2)) for k in range(1, 21)
+    ]
+    for t, pos in overshoot:
+        r.record(t, pos, safe=True)  # still recording while braking
+        assert r.tick(t, pos, 7, t, False, speed=1.0) == (0.0, 0.0, 1.2)
+    t, stopped = overshoot[-1][0] + 0.02, overshoot[-1][1]
+    assert stopped[0] == pytest.approx(0.4)
+    target = r.tick(t, stopped, 7, t, False, speed=0.1)
+    assert target is not None and r.active and not r.braking
+    assert target[0] < stopped[0] and on_corridor(r, target)
+    # The corridor runs back through the overshoot, 1 m from where it stopped.
+    assert any(0.0 < p[0] < 0.4 for p in r.targets)
+    assert r.targets[-1][0] == pytest.approx(-0.6, abs=0.03)
+    pos, _now, _ = fly(r, stopped, t, until=t + 10.0)
+    assert r.done and r.reason is None
+    assert pos[0] == pytest.approx(-0.6, abs=0.1)
+
+
+def test_braking_is_bounded():
+    r = BreadcrumbRetreat()
+    now = approach_at_speed(r)
+    r.brake(now, (0.0, 0.0, 1.2), 7)
+    assert r.tick(
+        now + BRAKE_MAX_S - 0.05, (0.0, 0.0, 1.2), 7, now + 1.9, False, speed=0.5
+    ) == ((0.0, 0.0, 1.2))
+    later = now + BRAKE_MAX_S + 0.05
+    target = r.tick(later, (0.0, 0.0, 1.2), 7, later, False, speed=0.5)
+    assert target is not None and not r.braking
+    # Speed unknown: braking until the bound too.
+    r = BreadcrumbRetreat()
+    now = approach_at_speed(r)
+    r.brake(now, (0.0, 0.0, 1.2), 7)
+    assert r.tick(now + 0.5, (0.0, 0.0, 1.2), 7, now + 0.5, False) == (0.0, 0.0, 1.2)
+
+
+def test_braking_still_stops_for_staleness_owner_and_contact():
+    for args in [
+        dict(generation=8, odom_at=1.1, contact=False),
+        dict(generation=7, odom_at=0.0, contact=False),
+    ]:
+        r = BreadcrumbRetreat()
+        now = approach_at_speed(r)
+        r.brake(now, (0.0, 0.0, 1.2), 7)
+        assert (
+            r.tick(
+                1.1,
+                (0.0, 0.0, 1.2),
+                args["generation"],
+                args["odom_at"],
+                False,
+                speed=1.0,
+            )
+            is None
+        )
+        assert r.done and r.reason
+    r = BreadcrumbRetreat()
+    now = approach_at_speed(r)
+    r.brake(now, (0.0, 0.0, 1.2), 7)
+    assert r.tick(1.1, (0.1, 0, 1.2), 7, 1.1, True, speed=1.0) is not None
+    assert r.tick(2.2, (0.1, 0, 1.2), 7, 2.2, True, speed=0.0) is None
+    assert r.reason == "persistent contact"
+
+
+def test_nothing_is_recorded_while_retracing():
+    r = prepared()
+    assert r.begin(2.0, (1, 0, 1.2), 7)
+    before = list(r.history)
+    r.record(2.1, (0.5, 0.0, 1.2), safe=True)
+    assert list(r.history) == before
+
+
+def test_a_vertical_escape_climbs_straight_up_and_completes():
+    r = BreadcrumbRetreat()
+    r.begin_vertical(5.0, (1.0, 2.0, 1.1), 1.6, 7)
+    assert r.active and r.kind == "vertical"
+    pos, _now, setpoints = fly(r, (1.0, 2.0, 1.1), 5.0, until=15.0)
+    assert r.done and r.reason is None
+    assert pos[2] == pytest.approx(1.6, abs=0.1)
+    assert all(t[:2] == (1.0, 2.0) for _p, t in setpoints)
 
 
 @pytest.mark.parametrize("case", ["stale", "owner", "stalled", "deadline"])
@@ -60,14 +207,22 @@ def test_denied_without_a_recent_continuous_safe_corridor():
         assert r.done and r.reason
 
 
-def test_each_command_is_within_point_two_metres_of_actual_odometry():
+def test_each_command_is_on_the_corridor_within_the_lookahead_of_odometry():
     r = BreadcrumbRetreat()
     for i in range(5):
         r.record(i * 0.1, (i * 0.2, 0, 1.2), safe=True)
     pos = (1.0, 0, 1.2)
     assert r.begin(0.8, pos, 1)
-    target = r.tick(1.2, (0.85, 0, 1.2), 1, 1.2, False)
-    assert math.dist((0.85, 0, 1.2), target) <= 0.2 + 1e-9
+    target = r.tick(1.2, (0.85, 0.1, 1.2), 1, 1.2, False)
+    assert on_corridor(r, target)
+    assert math.dist((0.85, 0.1, 1.2), target) <= RETREAT_LOOKAHEAD_M + 0.1
+
+
+def test_a_drone_off_the_corridor_stops_the_retreat():
+    r = prepared()
+    assert r.begin(2.0, (1, 0, 1.2), 7)
+    assert r.tick(2.3, (0.8, 0.35, 1.2), 7, 2.3, False) is None
+    assert r.reason == "left the recorded corridor"
 
 
 def test_unsafe_odometry_is_a_barrier_not_a_shortcut_between_safe_crumbs():

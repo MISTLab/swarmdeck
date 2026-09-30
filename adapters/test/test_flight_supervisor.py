@@ -860,7 +860,7 @@ def test_the_collision_alert_stays_while_contact_lasts_through_a_landing(emergen
 def test_touchdown_clears_a_retreat_failure():
     sup = supervisor()
     t = fly(sup)
-    sup._alert("retreat_failed", "warn", "operator back-off required")
+    sup._alert("retreat_stopped", "warn", "recovering automatically")
     sup.land(inputs(t, pose=(0, 0, GROUND + 1.2, 0)), SAFE, qualified=True)
     z = GROUND + 1.2
     for _ in range(200):
@@ -870,7 +870,7 @@ def test_touchdown_clears_a_retreat_failure():
         if sup.state == LANDED:
             break
     assert sup.state == LANDED
-    assert "retreat_failed" not in [a.code for a in sup.alerts()]
+    assert "retreat_stopped" not in [a.code for a in sup.alerts()]
 
 
 from adapters.flight_supervisor import RejoinFleet as _Rejoin

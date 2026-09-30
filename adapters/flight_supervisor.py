@@ -781,7 +781,7 @@ class FlightSupervisor:
             "setpoints_lost",
             "return_retry",
             "return_failed",
-            "retreat_failed",
+            "retreat_stopped",
             "no_safe_ground",
             "no_home_site",
             "no_recharge",

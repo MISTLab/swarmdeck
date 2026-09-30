@@ -1562,12 +1562,18 @@ def test_a_drones_route_failures_replan_as_physical_not_controller_or_tilt(
         NOT_TAKEN_REASON.format(seconds=3),
         NO_PROGRESS_REASON.format(best=2.0, seconds=20),
         drone_module.SETPOINT_WAITING_REASON.format(seconds=5),
-        "trajectory failed: occupied start, bounded retreat complete; replanning",
+        drone_module.RETREAT_COMPLETE_REASON,
+        drone_module.RETREAT_CLIMBED_REASON.format(
+            why="left the recorded corridor", climb=0.5
+        ),
+        drone_module.RETREAT_HOVERING_REASON.format(
+            why="persistent contact", then=" and it did not climb"
+        ),
+        drone_module.RETREAT_HOVERING_REASON.format(
+            why="retreat deadline", then=" and the climb stopped (no retreat progress)"
+        ),
     ]
-    terminal = [
-        LANDED_REASON,
-        "Occupied start: persistent contact; hovering, operator back-off required",
-    ]
+    terminal = [LANDED_REASON]
     for reason in replanned:
         assert is_physical_no_progress_failure(reason), reason
     for reason in terminal:
@@ -3862,17 +3868,116 @@ def test_a_diagonal_wall_is_not_a_floor(drone_module, sim_module, monkeypatch):
     assert bridge._level_ground == pytest.approx(0.0)
 
 
-def test_an_occupied_start_without_corridor_holds_and_alerts(drone_module, sim_module):
+def test_an_occupied_start_without_corridor_or_room_to_climb_replans_from_the_hover(
+    drone_module, sim_module
+):
+    """diag-drone4 §2: a stopped retreat went straight to `blocked` and a
+    45 s hold, with an alert asking the operator to back the drone off.
+    Recovery is automatic: the route fails for a fresh plan."""
+    from adapters.exploration import is_physical_no_progress_failure
+
     bridge = make_bridge(drone_module, sim_module)
     bridge.follow_path(plan())
     bridge._on_ego_state(type("Msg", (), {"data": "OCCUPIED_START"})())
     bridge._publish_ego_cancel.reset_mock()
-    bridge._ego_tick()
+    bridge._ego_tick()  # at rest: braked at once, no corridor, no scan
     assert bridge.nav_status == "failed"
-    assert "operator" in bridge._nav_failure_reason
-    assert any(a.code == "retreat_failed" for a in bridge.supervisor.alerts())
+    reason = bridge._nav_failure_reason
+    assert is_physical_no_progress_failure(reason)
+    assert "no recent continuous collision-free corridor" in reason
+    assert "replanning from the hover" in reason and "operator" not in reason
+    alerts = [a for a in bridge.supervisor.alerts() if a.code == "retreat_stopped"]
+    assert alerts and "automatically" in alerts[0].message
+    assert "operator" not in alerts[0].message
     bridge._publish_ego_cancel.assert_called()
     assert bridge._publish_source.call_args.args[0] == "adapter"
+
+
+def test_an_occupied_start_at_speed_brakes_before_retreating(
+    drone_module, sim_module, monkeypatch
+):
+    """diag-drone4 §2: at 1.2-2.4 m/s the retreat began at once and the
+    overshoot took the drone out of its corridor. The hold comes first,
+    recording goes on, and the retreat begins once the drone has stopped."""
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.follow_path(plan())
+    for i in range(51):
+        clock[0] += 0.01
+        bridge._on_odom(odometry(-1.0 + i * 0.02, 2.0, 1.3, vx=2.0))
+    bridge._on_ego_state(type("Msg", (), {"data": "OCCUPIED_START"})())
+    pose_at(bridge, 0.0, 2.0, 1.3)
+    bridge._ego_tick()
+    assert bridge._retreat.braking
+    bridge._publish_setpoint.assert_called_with(Hold(0.0, 2.0, 1.3, 0.0))
+    for k in range(1, 11):  # the overshoot, still recorded
+        clock[0] += 0.03
+        bridge._on_odom(odometry(0.04 * k - 0.002 * k * k, 2.0, 1.3, vx=1.0))
+        pose_at(bridge, 0.04 * k - 0.002 * k * k, 2.0, 1.3)
+        bridge._ego_tick()
+        assert bridge._retreat.braking
+        assert bridge._publish_setpoint.call_args.args[0] == Hold(0.0, 2.0, 1.3, 0.0)
+    clock[0] += 0.03
+    bridge._on_odom(odometry(0.2, 2.0, 1.3, vx=0.05))
+    bridge._ego_tick()
+    assert bridge._retreat.active and not bridge._retreat.braking
+    assert any(0.0 < p[0] < 0.2 for p in bridge._retreat.targets)
+    hold = bridge._publish_setpoint.call_args.args[0]
+    assert hold.x < 0.2 and hold.y == 2.0
+    assert bridge.nav_status == "active"
+
+
+def see_open_space_over(bridge, x, y):
+    """A scan of the floor far around (x, y), nothing above the drone."""
+    xs, ys = np.meshgrid(np.arange(x - 4, x + 4, 0.2), np.arange(y - 4, y + 4, 0.2))
+    bridge._latest_points = np.column_stack([xs.ravel(), ys.ravel(), np.zeros(xs.size)])
+    bridge._level_ground = 0.0
+
+
+def test_a_retreat_that_stops_short_climbs_where_the_space_above_is_clear(
+    drone_module, sim_module, monkeypatch
+):
+    """diag-drone4 §2 (D4): over the parked Spot, a failed retreat may climb
+    straight up, within the band, once the space above is seen clear."""
+    from adapters.exploration import is_physical_no_progress_failure
+
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = make_bridge(drone_module, sim_module)
+    see_open_space_over(bridge, 1.0, 2.0)
+    bridge.follow_path(plan())
+    bridge._on_ego_state(type("Msg", (), {"data": "OCCUPIED_START"})())
+    pose = {"x": 1.0, "y": 2.0, "z": 1.1, "yaw": 0.0}
+    bridge.map_pose = lambda: dict(pose)
+    for _ in range(80):
+        clock[0] += 0.1
+        bridge._odom_at = clock[0]
+        bridge._ego_tick()
+        if bridge.nav_status != "active":
+            break
+        hold = bridge._publish_setpoint.call_args.args[0]
+        assert (hold.x, hold.y) == (1.0, 2.0) and hold.z >= 1.1
+        pose["z"] = hold.z
+    assert pose["z"] == pytest.approx(1.1 + drone_module.VERTICAL_ESCAPE_M, abs=0.1)
+    reason = bridge._nav_failure_reason
+    assert "climbed 0.5 m" in reason and is_physical_no_progress_failure(reason)
+
+
+@pytest.mark.parametrize("why", ["ceiling", "band", "unseen"])
+def test_no_climb_without_room_in_the_band_and_a_clear_space_above(
+    drone_module, sim_module, why
+):
+    bridge = make_bridge(drone_module, sim_module)
+    see_open_space_over(bridge, 1.0, 2.0)
+    z = 1.3
+    if why == "ceiling":
+        bridge._latest_points = np.vstack([bridge._latest_points, [[1.3, 2.0, 1.9]]])
+    elif why == "band":
+        z = 2.3  # 0.5 m up would leave the band's top (2.5 m + base - margin)
+    else:
+        bridge._latest_points = None
+    assert bridge._vertical_escape_top(1.0, 2.0, z) is None
+    see_open_space_over(bridge, 1.0, 2.0)
+    assert bridge._vertical_escape_top(1.0, 2.0, 1.3) == pytest.approx(1.8)
 
 
 def test_an_occupied_start_retires_retreat_when_cancelled(drone_module, sim_module):
@@ -3963,17 +4068,19 @@ def test_only_an_accepted_route_clears_a_retreat_failure(
     drone_module, sim_module, state
 ):
     bridge = make_bridge(drone_module, sim_module, state=state)
-    bridge.supervisor._alert("retreat_failed", "warn", "operator back-off required")
+    bridge.supervisor._alert("retreat_stopped", "warn", "recovering automatically")
     bridge.follow_path(plan())
-    assert ("retreat_failed" in [a.code for a in bridge.supervisor.alerts()]) == (
+    assert ("retreat_stopped" in [a.code for a in bridge.supervisor.alerts()]) == (
         state == LANDED
     )
 
 
 @pytest.mark.parametrize("contact", [False, True])
-def test_occupied_start_preserves_callback_history_unless_there_is_contact(
+def test_occupied_start_keeps_recording_the_corridor_unless_there_is_contact(
     drone_module, sim_module, monkeypatch, contact
 ):
+    """The overshoot flown after an occupied start is part of the corridor
+    back (diag-drone4 §2); contact still breaks it."""
     clock = fake_clock(monkeypatch, drone_module)
     bridge = make_bridge(drone_module, sim_module)
     bridge.follow_path(plan())
@@ -3984,8 +4091,11 @@ def test_occupied_start_preserves_callback_history_unless_there_is_contact(
     bridge._on_ego_state(type("Msg", (), {"data": "OCCUPIED_START"})())
     bridge._colliding = contact
     clock[0] += 0.05
-    bridge._on_odom(odometry(1.0, 2.0, 1.3))
-    assert tuple(bridge._retreat.history) == (() if contact else history)
+    bridge._on_odom(odometry(1.1, 2.0, 1.3))
+    assert tuple(bridge._retreat.history) == (
+        () if contact else (*history, (clock[0], (1.1, 2.0, 1.3)))
+    )
+    pose_at(bridge, 1.1, 2.0, 1.3)
     bridge._ego_tick()
     assert bridge._retreat.active is (not contact)
     if contact:
@@ -3995,7 +4105,7 @@ def test_occupied_start_preserves_callback_history_unless_there_is_contact(
         )
     else:
         assert bridge.nav_status == "active"
-        assert not any(a.code == "retreat_failed" for a in bridge.supervisor.alerts())
+        assert not any(a.code == "retreat_stopped" for a in bridge.supervisor.alerts())
 
 
 def test_invalid_band_does_not_hide_the_supervisors_route_refusal(
