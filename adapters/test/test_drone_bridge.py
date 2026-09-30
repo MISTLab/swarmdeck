@@ -396,6 +396,104 @@ def test_the_relay_holds_before_ego_is_cancelled(drone_module, sim_module):
     assert order.index("adapter") < order.index("cancel")
 
 
+def hangar_corner():
+    """Floor all around the pad at (0, 0) and the back wall 2 m behind it."""
+    xs, ys = np.meshgrid(np.arange(-2.0, 6.0, 0.05), np.arange(-4.0, 4.0, 0.05))
+    floor = np.column_stack([xs.ravel(), ys.ravel(), np.zeros(xs.size)])
+    ys, zs = np.meshgrid(np.arange(-4.0, 4.0, 0.05), np.arange(0.0, 3.5, 0.05))
+    wall = np.column_stack([np.full(ys.size, -2.0), ys.ravel(), zs.ravel()])
+    return np.vstack([floor, wall])
+
+
+def parked_robot(x=0.6, y=0.0):
+    """A Spot-sized body (1.1 x 0.5 x 0.9 m) parked beside the pad."""
+    xs, ys, zs = np.meshgrid(
+        np.arange(x - 0.55, x + 0.55, 0.05),
+        np.arange(y - 0.25, y + 0.25, 0.05),
+        np.arange(0.0, 0.9, 0.05),
+    )
+    body = np.column_stack([xs.ravel(), ys.ravel(), zs.ravel()])
+    under = (np.abs(xs.ravel() - x) < 0.55) & (np.abs(ys.ravel() - y) < 0.25)
+    return body, under
+
+
+def see(bridge, cloud, sensor=(3.0, 0.0, 1.2)):
+    bridge.ground.add_points(cloud, sensor)
+    bridge.obstacles.add_points(cloud, sensor)
+
+
+def test_the_home_site_is_the_pad_when_it_is_clear(drone_module, sim_module):
+    bridge = make_bridge(drone_module, sim_module)
+    see(bridge, hangar_corner())
+    site = bridge._home_landing_site()
+    assert site.safe and (site.x, site.y) == (0.0, 0.0)
+
+
+def test_no_home_site_is_chosen_next_to_a_robot_standing_there(
+    drone_module, sim_module
+):
+    """diag-drone3 §2.2: the Spot parked 0.6 m from the pad. Every spot
+    within the home tolerance has it inside its take-off space."""
+    bridge = make_bridge(drone_module, sim_module)
+    body, _under = parked_robot()
+    corner = hangar_corner()
+    floor_away = corner[
+        ~((np.abs(corner[:, 0] - 0.6) < 0.6) & (np.abs(corner[:, 1]) < 0.3))
+    ]
+    see(bridge, np.vstack([floor_away, body]))
+    site = bridge._home_landing_site()
+    assert not site.safe
+    assert "within 1 m of the pad" in site.reason
+
+
+def test_the_pad_is_usable_again_once_rays_show_the_robot_has_left(
+    drone_module, sim_module
+):
+    bridge = make_bridge(drone_module, sim_module)
+    body, _under = parked_robot()
+    see(bridge, np.vstack([hangar_corner(), body]))
+    assert not bridge._home_landing_site().safe
+    for _ in range(3):
+        see(bridge, hangar_corner())
+    site = bridge._home_landing_site()
+    assert site.safe and math.hypot(site.x, site.y) <= 1.0
+
+
+def test_a_home_site_never_lies_by_a_wall_it_could_not_take_off_from(
+    drone_module, sim_module
+):
+    """diag-drone3 §2.3: the site it landed on was 0.88 m from the back
+    wall, inside the 1.755 m take-off radius: no relaunch possible."""
+    bridge = make_bridge(drone_module, sim_module)
+    bridge._pad = (-1.12, 0.0, 0.125)
+    see(bridge, hangar_corner())
+    site = bridge._home_landing_site()
+    assert not site.safe
+
+
+def test_the_bridge_feeds_home_sites_to_a_drone_holding_at_home(
+    drone_module, sim_module
+):
+    from adapters.landing_ground import LandingCheck
+
+    bridge = make_bridge(drone_module, sim_module, state=RETURNING)
+    bridge.supervisor._holding_home = True
+    see(bridge, hangar_corner())
+    bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "z": 1.3, "yaw": 0.0}
+    seen = []
+    tick = bridge.supervisor.tick
+
+    def record(inputs, clear=False):
+        seen.append(inputs)
+        return tick(inputs, clear)
+
+    bridge.supervisor.tick = record
+    bridge._flight_tick()
+    assert isinstance(seen[0].home_site, LandingCheck) and seen[0].home_site.safe
+    assert seen[0].away_site is not None
+    assert bridge.supervisor.state == LANDING
+
+
 def test_a_failed_flight_route_during_exploration_arms_no_ground_escape(
     drone_module, sim_module
 ):

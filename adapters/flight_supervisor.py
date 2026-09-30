@@ -15,6 +15,14 @@ recharges. An operator task ("Explore here") takes
 the drone out of the fleet until it is done or ended; a stop, a landing or a
 return ends it.
 
+Home (diag-drone3 §2): a return lands only on a site the bridge found within
+`home_tolerance_m` of the pad and clear for the next take-off
+(`FlightInputs.home_site`), so the recharge follows. With none, the drone
+holds over the pad, alerting "no safe landing site at home", until one
+appears; at the critical level it lands on the nearest safe site anywhere
+(`away_site`), alerting that no recharge will follow, or in place with none.
+A touchdown farther than `home_tolerance_m` from home alerts `no_recharge`.
+
 The supervisor decides; the bridge carries out the actions it returns. No ROS.
 """
 
@@ -127,6 +135,10 @@ class FlightInputs:
     home: tuple[float, float, float] | None = None
     home_route_m: float | None = None
     setpoints_lost: bool = False
+    # While holding over the pad for a site (FlightSupervisor.holding_home):
+    # the best site within the home tolerance, and the nearest safe one.
+    home_site: LandingCheck | None = None
+    away_site: LandingCheck | None = None
 
 
 class FlightSupervisor:
@@ -153,6 +165,8 @@ class FlightSupervisor:
         # An operator stop: no automatic relaunch until the next take-off.
         self._relaunch_cancelled = False
         self._return_attempts = 0
+        # Arrived home with no site to land on: holding over the pad.
+        self._holding_home = False
         self._verdict = None
         self._collision_at: float | None = None
 
@@ -161,6 +175,11 @@ class FlightSupervisor:
     @property
     def state(self) -> str:
         return self._machine.state
+
+    @property
+    def holding_home(self) -> bool:
+        """Returning, arrived over the pad, waiting for a safe home site."""
+        return self._holding_home and self.state == RETURNING
 
     @property
     def takeoff_ground_z(self) -> float | None:
@@ -243,6 +262,8 @@ class FlightSupervisor:
             return check.reason, []
         self._clear("takeoff_refused")
         self._clear("recharging")
+        self._clear("no_recharge")
+        self._holding_home = False
         x, y, z, yaw = inputs.pose
         self._ground_z = z - self.config.base_height_m
         self._landing_site = None
@@ -265,6 +286,8 @@ class FlightSupervisor:
                 self._machine.go(FLYING, inputs.now)
             return reason, [CancelRoute(), StopExploration(), self._hold(x, y, z, yaw)]
         self._clear("no_safe_ground")
+        self._clear("no_home_site")
+        self._holding_home = False
         self._resume_exploration = self._resume_exploration or inputs.exploring
         self.operator_task = None
         self._landing_site = (site.x, site.y, site.ground_z)
@@ -281,6 +304,7 @@ class FlightSupervisor:
         """Return Home from the operator; the bridge runs the MGG objective."""
         if self.state == FLYING:
             self._resume_exploration = False
+            self._holding_home = False
             self._return_attempts = 0
             self.operator_task = None
             self._machine.go(RETURNING, inputs.now)
@@ -305,6 +329,7 @@ class FlightSupervisor:
             notice = [Notice(RELAUNCH_CANCELLED)]
         self._relaunch_cancelled = True
         self._relaunch_due = False
+        self._holding_home = False
         if state == LANDED:
             return notice
         self._resume_exploration = False
@@ -343,6 +368,8 @@ class FlightSupervisor:
         if succeeded:
             self._return_attempts = 0
             site = home_site or LandingCheck(False, x, y, None, "no check at home")
+            if not site.safe:
+                return self._hold_at_home(inputs, site.reason)
             _reason, actions = self.land(inputs, site)
             return actions
         self._return_attempts += 1
@@ -405,6 +432,8 @@ class FlightSupervisor:
                 )
         if state in (LANDING, EMERGENCY_LANDING):
             return self._descend(inputs, dt)
+        if state == RETURNING and self._holding_home:
+            return self._home_hold_tick(inputs, verdict)
         if verdict.action == LAND_NOW:
             return self._emergency(inputs, "battery critical")
         if state == TAKING_OFF:
@@ -439,6 +468,45 @@ class FlightSupervisor:
 
     def _clear(self, code: str) -> None:
         self._alerts.pop(code, None)
+
+    def _hold_at_home(self, inputs: FlightInputs, reason: str | None):
+        """Arrived home with no site to land on: hold over the pad."""
+        x, y, z, yaw = inputs.pose
+        if inputs.home is not None:
+            x, y = inputs.home[0], inputs.home[1]
+        self._holding_home = True
+        self._alert(
+            "no_home_site",
+            "warn",
+            f"No safe landing site at home ({reason or 'unknown'}); "
+            "holding over the pad",
+        )
+        return [CancelRoute(), StopExploration(), self._hold(x, y, z, yaw)]
+
+    def _home_hold_tick(self, inputs: FlightInputs, verdict):
+        site = inputs.home_site
+        if site is not None and site.safe:
+            _reason, actions = self.land(inputs, site)
+            return actions
+        if verdict.action != LAND_NOW:
+            return []
+        self._holding_home = False
+        away = inputs.away_site
+        if away is None or not away.safe:
+            return self._emergency(
+                inputs, "battery critical with no safe landing site near home"
+            )
+        home = inputs.home or inputs.pose
+        distance = math.hypot(away.x - home[0], away.y - home[1])
+        self._alert(
+            "no_recharge",
+            "warn",
+            f"Battery critical with no safe site at home: landing {distance:.1f} m "
+            "from home; no recharge will follow",
+        )
+        return self._emergency(
+            inputs, "battery critical with no safe site at home", site=away
+        )
 
     def _hover(self, inputs: FlightInputs):
         """An automatic hover preserves the intent to resume after recharge."""
@@ -482,13 +550,18 @@ class FlightSupervisor:
             self._hold_since = None
         return actions
 
-    def _emergency(self, inputs: FlightInputs, why: str):
+    def _emergency(self, inputs: FlightInputs, why: str, site=None):
+        """Land now: in place, or on `site` (a safe LandingCheck nearby)."""
         x, y, z, yaw = inputs.pose
         ground = self._ground_z if self.state == TAKING_OFF else None
         if self._landing_site is not None:
             site_x, site_y, site_ground = self._landing_site
             if math.hypot(x - site_x, y - site_y) <= LANDING_SITE_TOLERANCE_M:
                 ground = site_ground
+        if site is not None:
+            x, y, ground = site.x, site.y, site.ground_z
+        self._holding_home = False
+        self._clear("no_home_site")
         self._landing_site = (x, y, ground)
         self._reset_descent()
         self._machine.go(EMERGENCY_LANDING, inputs.now)
@@ -585,12 +658,20 @@ class FlightSupervisor:
             "return_failed",
             "retreat_failed",
             "no_safe_ground",
+            "no_home_site",
+            "no_recharge",
         ):
             self._clear(code)
         home = inputs.home
-        if home is not None and math.hypot(x - home[0], y - home[1]) <= (
-            self.config.home_tolerance_m
-        ):
+        away = None if home is None else math.hypot(x - home[0], y - home[1])
+        if away is not None and away > self.config.home_tolerance_m:
+            self._alert(
+                "no_recharge",
+                "warn",
+                f"Landed {away:.1f} m from home (more than "
+                f"{self.config.home_tolerance_m:g} m): no recharge",
+            )
+        if away is not None and away <= self.config.home_tolerance_m:
             self.battery.start_recharge(inputs.now)
             if self.battery.recharge_remaining_s(inputs.now) is not None:
                 self._alert("recharging", "info", "Landed at home: recharging")

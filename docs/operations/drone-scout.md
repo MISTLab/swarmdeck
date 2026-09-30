@@ -1056,6 +1056,28 @@ Explore does not) starts autonomy again, and with it the automatic relaunch
 after later recharges. An emergency landing is not interrupted, and a stop
 during one cancels nothing.
 
+**Landing at home** (diag-drone3 §2). The recharge starts only on a
+touchdown within `home_tolerance_m` (1 m) of the pad. In run drone-3mps the
+drone landed on the first safe spot of a 3 m search, 1.2 m off the pad and
+0.88 m from the back wall: no recharge, and no relaunch possible there. A
+return home now lands only on a site the adapter finds within 1 m of the
+pad (`DroneBridge._home_landing_site`), on the pad's level (within 0.1 m:
+not on a robot's back), with no remembered obstacle in its take-off space
+(within the 1.755 m take-off radius, from 0.3 m over the ground to 0.5 m
+over the take-off height; `drone_clearance.takeoff_space_clear`). A robot
+standing there is in the maps by its current hits, so no site next to it is
+chosen; once it has left, ray clearing frees the pad.
+
+- With no such site the drone holds over the pad, still `returning`, and
+  alerts `no_home_site` "No safe landing site at home (…); holding over
+  the pad". It lands as soon as a site appears.
+- At the critical level (60 s left) it makes an emergency landing on the
+  nearest safe site within 3 m, alerting `no_recharge` "… no recharge will
+  follow", or in place if there is none.
+- Any touchdown more than 1 m from home alerts `no_recharge` "Landed N m
+  from home …: no recharge"; it stays until the next take-off.
+- An operator stop ends the hold, as it ends a return.
+
 While it explores, EGO's rates in the drone container:
 
     docker exec swarmdeck-drone-1 bash -lc 'source /opt/ros/jazzy/setup.bash && source /opt/ego/install/setup.bash && timeout 60 ros2 topic hz /robot_4/flight/position_cmd | tail -n 4; timeout 60 ros2 topic hz /robot_4/ego/planning/bspline | tail -n 4'

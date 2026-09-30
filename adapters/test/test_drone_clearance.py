@@ -375,3 +375,22 @@ def test_ray_clearing_cost_is_bounded():
     per_scan = (time.perf_counter() - start) / 5
     assert MAX_CLEARING_RAYS <= 2048
     assert per_scan < 0.1, per_scan
+
+
+def test_a_site_whose_take_off_space_holds_a_seen_wall_is_not_clear():
+    """diag-drone3 §2.3: the off-pad site was 0.88 m from the back wall,
+    inside the 1.755 m take-off radius; a relaunch would have been refused."""
+    from adapters.drone_clearance import takeoff_space_clear
+
+    back_wall = np.column_stack(
+        [
+            np.full(400, -2.0),
+            np.repeat(np.arange(-2, 2, 0.2), 20),
+            np.tile(np.arange(0, 4, 0.2), 20),
+        ]
+    )
+    cells = seen(back_wall, floor(z=0.0), sensor=(0.0, 0.0, 1.3))
+    assert takeoff_space_clear(cells, 0.0, 0.0, 0.0, 1.2, 1.755)
+    assert not takeoff_space_clear(cells, -1.12, 0.0, 0.0, 1.2, 1.755)
+    # The floor and the cells just above it are not in the take-off space.
+    assert takeoff_space_clear(seen(floor(z=0.0), floor(z=0.25)), 0, 0, 0.0, 1.2, 1.755)

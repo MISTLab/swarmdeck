@@ -402,3 +402,23 @@ def cut_route(waypoints, route, end_arc: float):
     )
     path = tuple(tuple(float(v) for v in p) for p in polyline[: j + 1]) + (end,)
     return kept + (end,), path
+
+
+def takeoff_space_clear(
+    cells: "ObstacleCells",
+    x: float,
+    y: float,
+    ground_z: float,
+    height_m: float,
+    radius_m: float,
+) -> bool:
+    """No remembered cell in the space a take-off from (x, y) on ground
+    `ground_z` must find clear (landing_ground.space_above_clear on the live
+    scan): within `radius_m`, from 0.3 m over the ground to 0.5 m over the
+    take-off height. Only cells wholly above the 0.3 m: the row next to the
+    floor keeps its hits from the floor's neighbours (ray clearing) and is
+    left to the live check at take-off."""
+    low = ground_z + 0.3 + cells.cell_m / 2.0 - _TOLERANCE_M
+    high = ground_z + height_m + 0.5 + cells.cell_m / 2.0
+    middle, half = (low + high) / 2.0, (high - low) / 2.0
+    return not len(cells.near(x, y, middle, radius_m, half))

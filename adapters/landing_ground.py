@@ -178,28 +178,39 @@ def nearest_safe_site(
     footprint_radius: float,
     search_m: float = 3.0,
     step_m: float = 0.4,
+    accept=None,
 ) -> LandingCheck:
-    """The closest safe spot within `search_m`, or why there is none."""
-    here = landing_check(ground, x, y, footprint_radius)
-    if here.safe:
+    """The closest safe spot within `search_m`, or why there is none.
+    `accept` (a LandingCheck -> reason or None) can refuse a safe spot; the
+    first such reason is given when no spot is left."""
+    refused = None
+
+    def check(cx, cy):
+        nonlocal refused
+        site = landing_check(ground, cx, cy, footprint_radius)
+        if site.safe and accept is not None:
+            reason = accept(site)
+            if reason is not None:
+                refused = refused or reason
+                return None
+        return site if site.safe else None
+
+    here = check(x, y)
+    if here is not None:
         return here
     radius = step_m
     while radius <= search_m + 1e-9:
         count = max(8, int(2 * math.pi * radius / step_m))
         for k in range(count):
             angle = 2 * math.pi * k / count
-            site = landing_check(
-                ground,
-                x + radius * math.cos(angle),
-                y + radius * math.sin(angle),
-                footprint_radius,
-            )
-            if site.safe:
+            site = check(x + radius * math.cos(angle), y + radius * math.sin(angle))
+            if site is not None:
                 return site
         radius += step_m
-    return LandingCheck(
-        False, x, y, None, f"no safe observed ground within {search_m:g} m"
-    )
+    reason = f"no safe observed ground within {search_m:g} m"
+    if refused is not None:
+        reason += f" (safe ground refused: {refused})"
+    return LandingCheck(False, x, y, None, reason)
 
 
 def takeoff_clearance_radius(takeoff_height_m: float, lidar_height_m: float) -> float:

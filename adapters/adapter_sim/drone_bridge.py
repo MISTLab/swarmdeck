@@ -90,7 +90,7 @@ only snapshots (end_state(), snapshot()) of what other threads change.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 import threading
 import time
@@ -147,8 +147,9 @@ from adapters.drone_clearance import (
     clear_route,
     cut_route,
     first_wall_crossing,
+    takeoff_space_clear,
 )
-from adapters.landing_ground import GroundPatchMap, nearest_safe_site
+from adapters.landing_ground import GroundPatchMap, LandingCheck, nearest_safe_site
 from adapters.landing_ground import space_above_clear, takeoff_clearance_radius
 from adapters.runtime import cloud_xyz, goal_lock_if_free
 from spawn_fleet import robot_spec
@@ -167,6 +168,9 @@ SETPOINT_WAITING_REASON = (
 ODOMETRY_STALE_S = 0.5
 # EGO goals are moved at least this far from lidar-seen walls (drone_clearance).
 WALL_CLEARANCE_M = 1.0
+# A home landing site is on the pad's level: within the landing check's
+# flatness tolerance of the ground the drone took off from there.
+HOME_LEVEL_TOLERANCE_M = 0.1
 # A scouting route cut before a seen wall with less than this left is
 # refused unflown: the hop would not see more than the drone sees now.
 MIN_CUT_ROUTE_M = 1.0
@@ -735,17 +739,66 @@ class DroneBridge(RobotBridge):
             y,
             z - self.flight_config.base_height_m,
             self.flight_config.takeoff_height_m,
-            radius_m=takeoff_clearance_radius(
-                self.flight_config.takeoff_height_m,
-                # lidar_z is relative to base_link, not the ground; at
-                # rest base_link is base_height_m above the landing pad.
-                self.flight_config.base_height_m + self.lidar_z,
-            ),
+            radius_m=self._takeoff_radius_m(),
         )
 
     def _landing_site(self, x: float, y: float):
         return nearest_safe_site(
             self.ground, x, y, self.flight_config.footprint_radius_m
+        )
+
+    def _takeoff_radius_m(self) -> float:
+        # lidar_z is relative to base_link, not the ground; at rest
+        # base_link is base_height_m above the landing pad.
+        return takeoff_clearance_radius(
+            self.flight_config.takeoff_height_m,
+            self.flight_config.base_height_m + self.lidar_z,
+        )
+
+    def _home_landing_site(self):
+        """Where a return lands (diag-drone3 §2): the nearest safe site
+        within home_tolerance_m of the pad, so the recharge follows, on the
+        pad's level (not on a robot's back), with no remembered obstacle in
+        the space its next take-off must find clear. A robot standing there
+        is in the maps by its current hits."""
+        if self._pad is None:
+            return LandingCheck(False, 0.0, 0.0, None, "no home pad")
+        config = self.flight_config
+        pad_x, pad_y, pad_z = self._pad
+        pad_ground = pad_z - config.base_height_m
+        radius = self._takeoff_radius_m()
+
+        def accept(site):
+            if abs(site.ground_z - pad_ground) > HOME_LEVEL_TOLERANCE_M:
+                return "not at the pad's level"
+            if not takeoff_space_clear(
+                self.obstacles,
+                site.x,
+                site.y,
+                site.ground_z,
+                config.takeoff_height_m,
+                radius,
+            ):
+                return f"obstacles seen within {radius:.2f} m of the take-off"
+            return None
+
+        site = nearest_safe_site(
+            self.ground,
+            pad_x,
+            pad_y,
+            config.footprint_radius_m,
+            search_m=config.home_tolerance_m,
+            accept=accept,
+        )
+        if site.safe:
+            return site
+        return LandingCheck(
+            False,
+            pad_x,
+            pad_y,
+            None,
+            f"no safe site within {config.home_tolerance_m:g} m of the pad: "
+            f"{site.reason}",
         )
 
     def _apply(self, actions) -> None:
@@ -1368,6 +1421,13 @@ class DroneBridge(RobotBridge):
             if not held:
                 return
             inputs = self._flight_inputs(now)
+            if self.supervisor.holding_home:
+                x, y, _z, _yaw = inputs.pose
+                inputs = replace(
+                    inputs,
+                    home_site=self._home_landing_site(),
+                    away_site=self._landing_site(x, y),
+                )
             if self.supervisor.state == LANDED:
                 clear = self._space_above_clear(inputs)
                 self._last_landed_clear = (now, clear)
@@ -1817,11 +1877,7 @@ class DroneBridge(RobotBridge):
         if objective == "return_home":
             self._return_generation = None
             inputs = self._flight_inputs(time.monotonic())
-            home_site = (
-                self._landing_site(self._pad[0], self._pad[1])
-                if self._pad is not None
-                else None
-            )
+            home_site = self._home_landing_site() if self._pad is not None else None
             self._apply(
                 self.supervisor.route_finished(
                     inputs, "return_home", status == "succeeded", home_site

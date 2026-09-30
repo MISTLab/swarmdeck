@@ -930,3 +930,112 @@ def test_an_operator_task_ends_with_nothing_to_resume_once_not_flying():
     sup.start_operator_task(inputs(t), "explore_region")
     sup.operator_return(inputs(t + 1))
     assert sup.end_operator_task(inputs(t + 2)) == []
+
+
+# ------------------------------------ landing at home (diag-drone3 §2.1-2.3)
+
+UNSAFE_HOME = LandingCheck(False, 0.0, 0.0, None, "no safe site within 1 m of the pad")
+
+
+def returned(sup, t):
+    """A low-battery-free return, arrived over the pad at 1.3 m."""
+    sup.operator_return(inputs(t, pose=(10, 0, 1.3, 0)))
+    return inputs(t + 5, pose=(0.1, 0, 1.3, 0.2), armed=True)
+
+
+def test_no_safe_site_at_home_holds_over_the_pad_and_alerts():
+    sup = supervisor()
+    t = fly(sup)
+    here = returned(sup, t)
+    actions = sup.route_finished(here, "return_home", True, UNSAFE_HOME)
+    assert sup.state == RETURNING and sup.holding_home
+    assert holds(actions) == [Hold(HOME[0], HOME[1], 1.3, 0.2)]
+    assert CancelRoute() in actions
+    alert = next(a for a in sup.alerts() if a.code == "no_home_site")
+    assert "no safe landing site at home" in alert.message.lower()
+    # Nothing lands while it holds, and no second return is started.
+    for k in range(10):
+        actions = sup.tick(
+            inputs(
+                t + 6 + k, pose=(0.0, 0, 1.3, 0.2), armed=True, home_site=UNSAFE_HOME
+            )
+        )
+        assert FlyHome() not in actions
+    assert sup.state == RETURNING
+
+
+def test_a_home_site_that_clears_is_landed_on():
+    sup = supervisor()
+    t = fly(sup)
+    here = returned(sup, t)
+    sup.route_finished(here, "return_home", True, UNSAFE_HOME)
+    site = LandingCheck(True, 0.4, 0.0, 0.0)
+    sup.tick(inputs(t + 6, pose=(0.0, 0, 1.3, 0), armed=True, home_site=site))
+    assert sup.state == LANDING and not sup.holding_home
+    assert "no_home_site" not in [a.code for a in sup.alerts()]
+
+
+def test_critical_battery_while_holding_lands_at_any_safe_site_without_recharge():
+    sup = supervisor()
+    t = fly(sup)
+    here = returned(sup, t)
+    sup.route_finished(here, "return_home", True, UNSAFE_HOME)
+    sup.battery.charge = 0.02
+    away = LandingCheck(True, 1.6, 0.0, 0.0)
+    actions = sup.tick(
+        inputs(
+            t + 6,
+            pose=(0.0, 0, 1.3, 0),
+            armed=True,
+            home_site=UNSAFE_HOME,
+            away_site=away,
+        )
+    )
+    assert sup.state == EMERGENCY_LANDING
+    assert holds(actions) == [Hold(1.6, 0.0, 1.3, 0.0)]
+    codes = {a.code: a for a in sup.alerts()}
+    assert "no recharge" in codes["no_recharge"].message
+
+
+def test_critical_battery_with_no_safe_site_anywhere_lands_in_place():
+    sup = supervisor()
+    t = fly(sup)
+    sup.route_finished(returned(sup, t), "return_home", True, UNSAFE_HOME)
+    sup.battery.charge = 0.02
+    unsafe = LandingCheck(False, 0.0, 0.0, None, "no safe observed ground within 3 m")
+    actions = sup.tick(
+        inputs(
+            t + 6,
+            pose=(0.0, 0, 1.3, 0),
+            armed=True,
+            home_site=UNSAFE_HOME,
+            away_site=unsafe,
+        )
+    )
+    assert sup.state == EMERGENCY_LANDING
+    assert holds(actions) == [Hold(0.0, 0.0, 1.3, 0.0)]
+
+
+def test_an_operator_stop_ends_the_hold_at_home():
+    sup = supervisor()
+    t = fly(sup)
+    sup.route_finished(returned(sup, t), "return_home", True, UNSAFE_HOME)
+    sup.stop(inputs(t + 6, pose=(0.0, 0, 1.3, 0)))
+    assert sup.state == FLYING and not sup.holding_home
+
+
+def test_a_touchdown_away_from_home_says_no_recharge_follows():
+    sup = supervisor(auto_relaunch=True)
+    t = fly(sup)
+    sup.land(inputs(t, pose=(3.0, 0, 1.3, 0)), LandingCheck(True, 3.0, 0.0, 0.0))
+    z = 1.3
+    for _ in range(200):
+        t += 0.2
+        actions = sup.tick(inputs(t, pose=(3.0, 0, z, 0), armed=True))
+        z = max(GROUND, holds(actions)[0].z) if holds(actions) else z
+        if Arm(False) in actions:
+            break
+    assert sup.state == LANDED
+    alert = next(a for a in sup.alerts() if a.code == "no_recharge")
+    assert "3.0 m from home" in alert.message
+    assert sup.battery.recharge_remaining_s(t) is None
