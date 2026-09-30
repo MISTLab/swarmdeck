@@ -53,6 +53,13 @@ def is_physical_no_progress_failure(reason) -> bool:
     )
 
 
+def is_unflown_route_refusal(reason) -> bool:
+    """The drone refused MGG's route before flying any of it: its planned
+    path runs into a wall the drone has seen (adapters/drone_clearance.py,
+    diag-drone3 §1.1). No movement failed; MGG's route choice did."""
+    return isinstance(reason, str) and reason.startswith("route refused before flight")
+
+
 # MGG PCI's status while it retries a plan that found nothing, e.g. "planner
 # returned no path; retrying automatically in 1.0 s".
 NO_PATH_REASON = re.compile(r"\bno path\b.*\bretrying\b", re.IGNORECASE)
@@ -451,6 +458,13 @@ class MggExploration:
         self.peer_yield_max_total = self._bounded_int(
             config.get("peer_yield_max_total", 18), 0, 1000, 18
         )
+        # Routes the drone refused unflown (is_unflown_route_refusal) spend
+        # no movement attempt; more than this many since the last success
+        # block exploration, so MGG cannot repeat one forever.
+        self.unflown_refusal_max = self._bounded_int(
+            config.get("unflown_refusal_max", 3), 0, 100, 3
+        )
+        self.unflown_refusals = 0
         from adapters.terrain_exclusions import shared_terrain_exclusions
 
         self.terrain_exclusions = shared_terrain_exclusions(bridge, config)
@@ -945,8 +959,10 @@ class MggExploration:
         )
         # The bridge stopped this route for a peer robot: a recoverable wait.
         yielding = is_peer_stop(failure_reason) and not quiet_for_goal
+        refused = is_unflown_route_refusal(failure_reason)
         if not (
-            is_physical_no_progress_failure(failure_reason)
+            refused
+            or is_physical_no_progress_failure(failure_reason)
             or (
                 is_recoverable_controller_failure(failure_reason) and not quiet_for_goal
             )
@@ -1022,8 +1038,17 @@ class MggExploration:
             )
             self._stop_without_motion(status="blocked")
             return
+        if refused and self.unflown_refusals >= self.unflown_refusal_max:
+            self.warn(
+                f"controller recovery blocked after {self.unflown_refusals + 1} "
+                f"routes refused before flight; exploration is blocked: "
+                f"{failure_reason}"
+            )
+            self._stop_without_motion(status="blocked")
+            return
         if (
             not yielding
+            and not refused
             and self.controller_replan_attempts >= self.controller_replan_max_attempts
         ):
             self.warn(
@@ -1033,9 +1058,16 @@ class MggExploration:
             )
             self._stop_without_motion(status="blocked")
             return
-        if yielding:
+        if yielding or refused:
             self.controller_replan_uncounted = True
-        if waiting_turn:
+        if refused:
+            self.unflown_refusals += 1
+            self.warn(
+                f"{failure_reason}; requesting a fresh MGG plan, refused route "
+                f"{self.unflown_refusals} of {self.unflown_refusal_max} "
+                "(not a movement attempt)"
+            )
+        elif waiting_turn:
             self.peer_priority_waited_s += hold
             self.warn(
                 f"{failure_reason}; holding {hold:.1f} s before a fresh MGG "
@@ -1270,6 +1302,7 @@ class MggExploration:
         self.peer_priority_waited_s = 0.0
         self.awaiting_replan_path = False
         self.no_go_retry_windows = 0
+        self.unflown_refusals = 0
 
     def _stop_without_motion(self, *, status):
         """Retire MGG after another command has taken bridge goal ownership."""

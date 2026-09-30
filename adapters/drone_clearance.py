@@ -26,6 +26,14 @@ the height band sees to those.
   With no such point on the route, the goal stays and is unresolved;
 - an operator's endpoint (`keep_endpoint`) is never moved, only measured.
 `resolved` means exactly: clearance >= clearance_m.
+
+The far side of a wall (diag-drone3 §1.1): a goal can be clear of every
+wall seen and still lie behind one. MGG ended run drone-3mps's route 2
+1.5 m beyond the hangar's side wall, planning through a wall its own early
+map did not hold yet. `first_wall_crossing` finds where the planned path
+itself (MGG's, not the chords between EGO goals, which cut corners EGO
+plans around) first meets a seen wall: cells within `touch_m` of it both
+at its height and above it; `cut_route` ends a route before that.
 """
 
 from __future__ import annotations
@@ -253,3 +261,77 @@ def clear_route(
     measured = clearance_at(final.point, cells, slab_m)
     final = Placement(final.point, measured, bool(clear(measured)), final.moved)
     return RouteClearance(tuple(kept) + (final.point,), final, dropped, cut)
+
+
+# A path within this of a cell centre runs into what the cell holds: the
+# 0.2 m cells' own size, so one cell missing from a wall's lidar hits (their
+# spacing then 0.4 m) still meets the path within it.
+WALL_TOUCH_M = 0.2
+# A wall is there both at the path's height (within WALL_LEVEL_M) and above
+# it (up to WALL_ABOVE_M): a ledge or floor under the path has no cell above
+# it, a ceiling over it none at its height. Both flown over or under.
+WALL_LEVEL_M = 0.15
+WALL_ABOVE_M = 0.5
+
+
+def _resampled(polyline: np.ndarray, step_m: float):
+    """Points every `step_m` along `polyline` and their arc lengths."""
+    points, arcs, arc = [polyline[0]], [0.0], 0.0
+    for a, b in zip(polyline[:-1], polyline[1:]):
+        length = float(np.linalg.norm(b - a))
+        count = max(1, int(math.ceil(length / step_m)))
+        for k in range(1, count + 1):
+            points.append(a + (b - a) * (k / count))
+            arcs.append(arc + length * k / count)
+        arc += length
+    return np.asarray(points), np.asarray(arcs)
+
+
+def first_wall_crossing(
+    route,
+    cells: "ObstacleCells",
+    *,
+    step_m: float = 0.1,
+    touch_m: float = WALL_TOUCH_M,
+) -> float | None:
+    """The arc length along `route` (a polyline) of its first point within
+    `touch_m` horizontally of seen cells both at its height and above it (a
+    wall, not a floor or ceiling); None if it meets none."""
+    polyline = np.asarray([tuple(float(v) for v in p) for p in route], dtype=float)
+    if len(polyline) < 2 or not len(cells._centres):
+        return None
+    points, arcs = _resampled(polyline, step_m)
+    low = points.min(axis=0) - (touch_m, touch_m, WALL_LEVEL_M)
+    high = points.max(axis=0) + (touch_m, touch_m, WALL_ABOVE_M)
+    centres = cells._centres
+    near = centres[np.all((centres >= low) & (centres <= high), axis=1)]
+    level = _clearances(points, near, WALL_LEVEL_M) <= touch_m
+    half = (WALL_ABOVE_M - WALL_LEVEL_M) / 2.0
+    lifted = points + (0.0, 0.0, WALL_LEVEL_M + half)
+    above = _clearances(lifted, near, half) <= touch_m
+    touching = np.nonzero(level & above)[0]
+    return float(arcs[touching[0]]) if len(touching) else None
+
+
+def cut_route(waypoints, route, end_arc: float):
+    """`waypoints` (EGO goals on `route`) ended at the route's point
+    `end_arc` along it: goals at or beyond it dropped, that point the last
+    goal. Returns (goals, the route up to that point)."""
+    polyline = np.asarray([tuple(float(v) for v in p) for p in route], dtype=float)
+    lengths = np.linalg.norm(np.diff(polyline, axis=0), axis=1)
+    arcs = np.concatenate([[0.0], np.cumsum(lengths)])
+    end_arc = min(max(0.0, float(end_arc)), float(arcs[-1]))
+    j = int(
+        np.clip(np.searchsorted(arcs, end_arc, side="right") - 1, 0, len(lengths) - 1)
+    )
+    t = (end_arc - arcs[j]) / max(float(lengths[j]), _TOLERANCE_M)
+    end = tuple(float(v) for v in polyline[j] + t * (polyline[j + 1] - polyline[j]))
+    goals = np.asarray([tuple(float(v) for v in p) for p in waypoints], dtype=float)
+    positions = _arc_positions(goals, polyline, arcs)
+    kept = tuple(
+        tuple(float(v) for v in goal)
+        for goal, position in zip(goals, positions)
+        if position < end_arc - _TOLERANCE_M
+    )
+    path = tuple(tuple(float(v) for v in p) for p in polyline[: j + 1]) + (end,)
+    return kept + (end,), path

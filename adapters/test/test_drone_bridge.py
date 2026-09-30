@@ -284,6 +284,68 @@ def test_the_session_picks_the_link_to_ego(drone_module, sim_module, monkeypatch
     )
 
 
+def side_wall(y=-2.5):
+    """The SubT hangar's side wall as the drone saw it, in its odom frame."""
+    xs, zs = np.meshgrid(np.arange(-2.0, 12.0, 0.1), np.arange(0.0, 3.5, 0.1))
+    return np.column_stack([xs.ravel(), np.full(xs.size, y), zs.ravel()])
+
+
+def beyond_the_wall(start_y=0.0):
+    """Run drone-3mps route 2 (diag-drone3 §1.1): from the drone's hover to
+    MGG's viewpoint 1.5 m beyond the hangar's side wall."""
+    return PlannerPath(
+        "robot_4/odom",
+        1,
+        (
+            PlannerPose(4.76, start_y, 1.3, 0.0, 0.0, 0.0, 1.0),
+            PlannerPose(3.96, -4.0, 1.55, 0.0, 0.0, 0.0, 1.0),
+        ),
+    )
+
+
+def test_a_scouting_route_through_a_seen_wall_is_cut_before_it(
+    drone_module, sim_module
+):
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.obstacles.add_points(side_wall(), (4.76, 0.0, 1.3))
+    bridge.map_pose = lambda: {"x": 4.76, "y": 0.0, "z": 1.3, "yaw": 0.0}
+    bridge._objectives[0] = "explore"
+    assert bridge.follow_path(beyond_the_wall(), expected_generation=0) == 0
+    assert bridge.nav_status == "active"
+    final = bridge._goal_handle.waypoints[-1]
+    assert -1.6 < final[1] < -1.0  # a metre short of where it meets the wall
+    bridge._send_ego_goal.assert_called_once()
+
+
+def test_a_scouting_route_into_a_wall_at_hand_is_refused_unflown(
+    drone_module, sim_module
+):
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.obstacles.add_points(side_wall(), (4.76, -1.0, 1.3))
+    bridge.map_pose = lambda: {"x": 4.76, "y": -1.0, "z": 1.3, "yaw": 0.0}
+    bridge._objectives[0] = "explore"
+    assert bridge.follow_path(beyond_the_wall(-1.0), expected_generation=0) == 0
+    assert bridge.nav_status == "failed" and bridge._goal_handle is None
+    assert bridge._nav_failure_reason.startswith("route refused before flight")
+    from adapters.exploration import (
+        is_physical_no_progress_failure,
+        is_unflown_route_refusal,
+    )
+
+    assert is_unflown_route_refusal(bridge._nav_failure_reason)
+    assert not is_physical_no_progress_failure(bridge._nav_failure_reason)
+    bridge._send_ego_goal.assert_not_called()
+    assert ("ego",) not in [c.args for c in bridge._publish_source.call_args_list]
+
+
+def test_an_operator_route_is_not_cut_at_a_wall(drone_module, sim_module):
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.obstacles.add_points(side_wall(), (4.76, 0.0, 1.3))
+    bridge._objectives[0] = "navigate"
+    assert bridge.follow_path(beyond_the_wall(), expected_generation=0) == 0
+    assert bridge._goal_handle.waypoints[-1] == (3.96, -4.0, 1.55)
+
+
 def test_a_failed_flight_route_during_exploration_arms_no_ground_escape(
     drone_module, sim_module
 ):

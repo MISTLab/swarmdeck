@@ -138,6 +138,8 @@ def rig():
     explorer.peer_yield_max_consecutive = 6
     explorer.peer_stops_since_success = 0
     explorer.peer_yield_max_total = 18
+    explorer.unflown_refusal_max = 3
+    explorer.unflown_refusals = 0
     explorer.recovery_progress_xy = (0.0, 0.0)
     explorer.recovery_stint_start = None
     explorer.recovery_stint_last = None
@@ -2684,3 +2686,49 @@ def test_zero_hold_priority_waits_charge_the_backoff_to_the_cap(monkeypatch):
     assert waits == 9 and explorer.status == "blocked"
     assert charged == pytest.approx([0.25, 0.5] + [0.5] * 6)
     assert "after 7 peer stops without progress" in explorer.reason
+
+
+# --------------------------------- a drone route refused before it is flown
+
+
+def _refuse_beyond_wall(bridge):
+    bridge._nav_failure_reason = (
+        "route refused before flight: its planned path runs into a wall the "
+        "drone has seen 2.5 m along it; replanning"
+    )
+    bridge.nav_status = "failed"
+
+
+def test_a_route_refused_before_flight_is_not_a_movement_attempt(monkeypatch):
+    """diag-drone3 §1.1: MGG's route 2 ended beyond the hangar wall. The
+    drone's backstop refuses such a route unflown; the fresh plan it asks
+    for spends none of the three movement attempts."""
+    from adapters.exploration import is_unflown_route_refusal
+
+    now = [50.0]
+    bridge, explorer = _yielding_rig(monkeypatch, "robot_4", now)
+    explorer.replan_client.call_async.side_effect = lambda _request: Future()
+    assert is_unflown_route_refusal(bridge_reason := "route refused before flight: x")
+    assert not is_unflown_route_refusal("trajectory failed: x; replanning")
+    del bridge_reason
+    for refusal in range(1, 4):
+        reason = _replace_after(_refuse_beyond_wall, bridge, explorer, now, 2 + refusal)
+        assert f"refused route {refusal} of 3 (not a movement attempt)" in reason
+    assert explorer.controller_replan_attempts == 0
+    _refuse_beyond_wall(bridge)
+    explorer.tick()
+    assert not explorer.active and explorer.status == "blocked"
+    assert "after 4 routes refused before flight" in explorer.reason
+    bridge.drive.assert_not_called()
+
+
+def test_a_success_resets_the_refused_routes(monkeypatch):
+    now = [50.0]
+    bridge, explorer = _yielding_rig(monkeypatch, "robot_4", now)
+    explorer.replan_client.call_async.side_effect = lambda _request: Future()
+    _replace_after(_refuse_beyond_wall, bridge, explorer, now, 3)
+    _replace_after(_refuse_beyond_wall, bridge, explorer, now, 4)
+    assert explorer.unflown_refusals == 2
+    bridge.nav_status = "succeeded"
+    explorer.tick()
+    assert explorer.unflown_refusals == 0

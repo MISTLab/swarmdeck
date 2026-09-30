@@ -142,7 +142,12 @@ from adapters.flight_supervisor import (
     StartExploration,
     StopExploration,
 )
-from adapters.drone_clearance import ObstacleCells, clear_route
+from adapters.drone_clearance import (
+    ObstacleCells,
+    clear_route,
+    cut_route,
+    first_wall_crossing,
+)
 from adapters.landing_ground import GroundPatchMap, nearest_safe_site
 from adapters.landing_ground import space_above_clear, takeoff_clearance_radius
 from adapters.runtime import cloud_xyz, goal_lock_if_free
@@ -162,6 +167,13 @@ SETPOINT_WAITING_REASON = (
 ODOMETRY_STALE_S = 0.5
 # EGO goals are moved at least this far from lidar-seen walls (drone_clearance).
 WALL_CLEARANCE_M = 1.0
+# A scouting route cut before a seen wall with less than this left is
+# refused unflown: the hop would not see more than the drone sees now.
+MIN_CUT_ROUTE_M = 1.0
+UNFLOWN_WALL_REASON = (
+    "route refused before flight: its planned path runs into a wall the "
+    "drone has seen {distance:.1f} m along it; replanning"
+)
 # Camera goals back off on the approach ray before sampling the safe band.
 CAMERA_GOAL_CLEARANCE_M = 0.2
 CAMERA_TOP_TOLERANCE_M = 0.15
@@ -1464,6 +1476,9 @@ class DroneBridge(RobotBridge):
         refusal = self.supervisor.route_refusal(objective)
         waypoints = ego_waypoints(plan)
         path = tuple((p.x, p.y, p.z) for p in plan.poses)
+        unflown = None
+        if objective == "explore" and refusal is None:
+            unflown, waypoints, path = self._cut_before_wall(waypoints, path)
         clamp = None
         if objective == "explore":
             # A scouting route's last goal keeps to the preferred height
@@ -1497,6 +1512,25 @@ class DroneBridge(RobotBridge):
             if expected_generation is None:
                 self._cancel_nav()
             generation = self._goal_generation
+            if unflown is not None:
+                # Accepted and failed at once, flying nothing: exploration
+                # asks MGG for another route without counting a movement
+                # attempt (exploration.is_unflown_route_refusal).
+                self._goal_handle = None
+                self._route_objective = None
+                self.goal = None
+                self.planned_path = []
+                self.nav_status, self.mode = "failed", "idle"
+                self._nav_failure_reason = unflown
+                self._reset_route_watchdog()
+                self._hold_here()
+                self.node.get_logger().warn(f"[{self.id}] {unflown}")
+                exploration = getattr(self, "exploration", None)
+                if exploration is not None:
+                    # As _finish_route does, under the goal lock.
+                    exploration.controller_accepted(generation)
+                    exploration.controller_finished()
+                return generation
             route = EgoRoute(
                 waypoints,
                 plan.frame_id,
@@ -1536,6 +1570,29 @@ class DroneBridge(RobotBridge):
         if exploration is not None:
             exploration.controller_accepted(generation)
         return generation
+
+    def _cut_before_wall(self, waypoints, path):
+        """(refusal or None, goals, path) of a scouting route whose planned
+        path runs into a wall the drone has seen (diag-drone3 §1.1): ended
+        WALL_CLEARANCE_M before it, or refused unflown if that leaves less
+        than MIN_CUT_ROUTE_M to fly."""
+        crossing = first_wall_crossing(path, self.obstacles)
+        if crossing is None:
+            return None, waypoints, path
+        end = crossing - WALL_CLEARANCE_M
+        if end < MIN_CUT_ROUTE_M:
+            return (
+                UNFLOWN_WALL_REASON.format(distance=crossing),
+                waypoints,
+                path,
+            )
+        cut, cut_path = cut_route(waypoints, path, end)
+        self.node.get_logger().info(
+            f"[{self.id}] explore route: its planned path runs into a seen wall "
+            f"{crossing:.1f} m along it; ended {WALL_CLEARANCE_M:.1f} m before, "
+            f"{len(waypoints) - len(cut) + 1} EGO goal(s) dropped"
+        )
+        return None, cut, cut_path
 
     def _clear_of_walls(self, waypoints, path, objective: str, clamp=None):
         """The route's EGO goals kept WALL_CLEARANCE_M from the walls seen,

@@ -657,6 +657,28 @@ height (`min_slab_m`). 4,652 airborne scans were recorded over 465 s.
   checks show no `collision` alert. It clears 10 s after the last contact, and
   at touchdown.
 
+## Scouting routes through a seen wall
+
+The wall clearance keeps EGO goals a metre from the walls the drone has
+seen; it cannot tell a goal behind a wall. In run drone-3mps (diag-drone3
+\u00a71.1) MGG ended a scouting route 1.5 m beyond the hangar's side wall,
+planned through a wall its early map lacked; EGO ground on it and the route
+failed. The adapter now follows MGG's planned path (not the chords between
+EGO goals, which cut corners EGO plans around) and finds where it first
+meets a seen wall: seen cells within 0.2 m of it both at its height
+(\u00b10.15 m) and above it (to +0.5 m), so a ledge flown over or a
+ceiling flown under is no wall (`drone_clearance.first_wall_crossing`).
+
+- The route is ended 1 m (`WALL_CLEARANCE_M`) before that point, goals
+  beyond it dropped; the adapter logs "its planned path runs into a seen
+  wall".
+- If that leaves less than 1 m (`MIN_CUT_ROUTE_M`) to fly, the route is
+  refused unflown: "route refused before flight: \u2026; replanning". Exploration
+  asks MGG for another route without counting a movement attempt; more
+  than 3 such refusals (`unflown_refusal_max`) since the last success block
+  it.
+- Operator goals and the way home are never cut.
+
 ## Tunnel ceiling protection
 
 EGO's opt-in `grid_map/flight_band_enabled` applies the configured underside

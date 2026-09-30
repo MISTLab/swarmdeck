@@ -218,3 +218,57 @@ def test_the_reported_clearance_is_the_full_cell_sets(lift, end_y):
     measured = clearance_at(result.final.point, cells)
     assert result.final.clearance_m == pytest.approx(measured)
     assert result.final.resolved == (measured >= 1.0 - 1e-9)
+
+
+# The far side of a seen wall (diag-drone3 §1.1): MGG's route 2 ended 1.5 m
+# beyond the hangar's side wall. Its goal was more than a metre from the
+# wall, so the clearance above let it through.
+
+
+def test_a_route_into_a_seen_wall_is_found_where_it_meets_it():
+    from adapters.drone_clearance import first_wall_crossing
+
+    cells = seen(wall(-2.5))
+    route = [(4.76, 0.0, 1.3), (3.96, -4.0, 1.55)]
+    crossing = first_wall_crossing(route, cells)
+    length = math.dist(*route)
+    # It meets the wall's cells (0.2 m) a little before the wall's plane.
+    assert length * (2.5 - 0.2) / 4.0 <= crossing <= length * 2.5 / 4.0
+
+
+def test_routes_beside_or_around_walls_cross_nothing():
+    from adapters.drone_clearance import first_wall_crossing
+
+    cells = seen(wall(-2.5), wall(2.5, x0=0.0, x1=4.0))
+    assert first_wall_crossing([(0.0, -2.0, 1.3), (8.0, -2.0, 1.3)], cells) is None
+    # Around the end of the second wall, not through it.
+    around = [(2.0, 0.0, 1.3), (4.5, 1.5, 1.3), (4.5, 3.5, 1.3), (2.0, 4.0, 1.3)]
+    assert first_wall_crossing(around, cells) is None
+    # Floors and ceilings are not walls.
+    assert (
+        first_wall_crossing([(0.0, 0.0, 1.3), (8.0, 0.0, 1.3)], seen(floor())) is None
+    )
+
+
+def test_a_route_is_cut_a_clearance_before_the_wall():
+    from adapters.drone_clearance import cut_route
+
+    goals = ((4.0, 0.0, 1.3), (8.0, 0.0, 1.3), (12.0, 0.0, 1.3))
+    route = [(0.0, 0.0, 1.3), (12.0, 0.0, 1.3)]
+    kept, path = cut_route(goals, route, 9.0)
+    assert kept == ((4.0, 0.0, 1.3), (8.0, 0.0, 1.3), (9.0, 0.0, 1.3))
+    assert path == ((0.0, 0.0, 1.3), (9.0, 0.0, 1.3))
+    kept, path = cut_route(goals, route, 3.0)
+    assert kept == ((3.0, 0.0, 1.3),)
+
+
+def test_a_ledge_under_or_a_ceiling_over_the_route_is_no_wall():
+    from adapters.drone_clearance import first_wall_crossing
+
+    ledge = floor(z=2.0)
+    route = [(0.0, 0.0, 1.3), (5.0, 0.0, 2.2)]
+    assert first_wall_crossing(route, seen(ledge)) is None
+    ceiling = floor(z=1.6)
+    assert (
+        first_wall_crossing([(0.0, 0.0, 1.3), (8.0, 0.0, 1.3)], seen(ceiling)) is None
+    )
