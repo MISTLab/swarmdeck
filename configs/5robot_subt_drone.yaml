@@ -41,12 +41,12 @@ map:
     robot_1: {x: -14.5, y: -1.0, z: 0.15, yaw: 0.0}
     robot_2: {x: -16.5, y: 1.0, z: 0.15, yaw: 0.0}
     robot_3: {x: -16.5, y: -1.0, z: 0.15, yaw: 0.0}
-    # The drone's pad: the take-off check (adapters/landing_ground.py,
-    # space_above_clear) wants no lidar return within 2 m of the pad, so the
-    # pad keeps more than 2 m from the back wall (x = -20), the side wall
-    # (y = 5.5) and every ground robot's body. At (-18.5, 0) the back wall
-    # and the rear robots were inside that radius and take-off was refused.
-    robot_4: {x: -17.9, y: 3.4, z: 0.05, yaw: 0.0}
+    # The drone's pad: takeoff_clearance_radius (adapters/landing_ground.py)
+    # derives 1.755 m from the climb and grounded lidar height. This pad
+    # clears the back wall (x = -20), side walls (y = +/-5.5), and ground
+    # robots' bodies (0.5 m allowance). The operator's live scan measured
+    # the nearest band return at 2.04 m, about 0.29 m beyond the radius.
+    robot_4: {x: -18.0, y: -2.75, z: 0.05, yaw: 0.0}
 
 alerts:
   unattended_threshold_s: 45

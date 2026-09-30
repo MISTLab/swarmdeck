@@ -142,7 +142,7 @@ from adapters.flight_supervisor import (
 )
 from adapters.drone_clearance import ObstacleCells, clear_route
 from adapters.landing_ground import GroundPatchMap, nearest_safe_site
-from adapters.landing_ground import space_above_clear
+from adapters.landing_ground import space_above_clear, takeoff_clearance_radius
 from adapters.runtime import cloud_xyz, goal_lock_if_free
 from spawn_fleet import robot_spec
 
@@ -673,6 +673,12 @@ class DroneBridge(RobotBridge):
             y,
             z - self.flight_config.base_height_m,
             self.flight_config.takeoff_height_m,
+            radius_m=takeoff_clearance_radius(
+                self.flight_config.takeoff_height_m,
+                # lidar_z is relative to base_link, not the ground; at
+                # rest base_link is base_height_m above the landing pad.
+                self.flight_config.base_height_m + self.lidar_z,
+            ),
         )
 
     def _landing_site(self, x: float, y: float):

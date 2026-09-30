@@ -125,6 +125,14 @@ def nearest_safe_site(
     )
 
 
+def takeoff_clearance_radius(takeoff_height_m: float, lidar_height_m: float) -> float:
+    """Horizontal reach of the climb's ceiling check, from a grounded lidar."""
+    # At +/-45 degrees, a ceiling first returns at a horizontal distance
+    # equal to its height above the sensor. Cover the band's top (take-off
+    # height + 0.5 m above ground), plus 0.1 m of radial margin.
+    return takeoff_height_m + 0.5 - lidar_height_m + 0.1
+
+
 def space_above_clear(
     points: np.ndarray,
     x: float,
@@ -134,8 +142,9 @@ def space_above_clear(
     radius_m: float = 2.0,
 ) -> bool:
     """No return within `radius_m` between 0.3 m above the ground and 0.5 m
-    above the take-off height. A +/-45 degree lidar sees a ceiling at its own
-    height's distance, hence the wide radius."""
+    above the take-off height. Callers derive the radius with
+    `takeoff_clearance_radius` so the +/-45 degree lidar can see a ceiling
+    at the band's top without treating farther side walls as overhead."""
     points = np.asarray(points, dtype=float).reshape(-1, 3)
     near = np.hypot(points[:, 0] - x, points[:, 1] - y) <= radius_m
     band = (points[:, 2] > z_ground + 0.3) & (points[:, 2] <= z_ground + height_m + 0.5)

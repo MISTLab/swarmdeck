@@ -33,6 +33,29 @@ with its Amendment 1: the wall-clock `incarnation` and
 pin without it the adapter does not start, and with an MGG that never
 publishes it "Explore here" and leaving the fleet never count as applied.
 
+## Take-off clearance
+
+Both take-off commands and readiness telemetry check lidar returns from more
+than 0.3 m above the ground through `takeoff_height_m + 0.5` m. No scan means
+not clear. The horizontal radius is derived from the climb, not fixed at 2 m:
+
+```
+radius = takeoff_height_m + 0.5 - (base_height_m + lidar_z) + 0.1
+```
+
+The +/-45° lidar first sees a ceiling at a horizontal distance equal to its
+height above the sensor. The radius covers a ceiling at the band's top plus
+0.1 m margin, while farther walls are beside the climb. The drone's lidar is
+below its base: `lidar_z = -0.080` m, `base_height_m = 0.125` m, so its grounded
+sensor height is 0.045 m and the default 1.2 m climb needs **1.755 m** clearance.
+A wall at 1.64 m therefore still blocks take-off; the earlier ~1.5 m radius
+estimate was incorrect.
+
+The SubT pad is now (-18.0, -2.75), yaw 0, spawn z 0.05. The operator's live
+scan measured the nearest band return there at 2.04 m (about 0.29 m margin).
+This position clears the hangar walls and the ground robots with a 0.5 m body
+allowance; it replaces the blocked pad at (-17.9, 3.4).
+
 ## Building
 
     docker build -f deploy/docker/Dockerfile.drone -t swarmdeck-drone:local .
@@ -913,7 +936,10 @@ launched drone cannot be left unattended", in `down.log` and `outcome.json`'s
 starts, before either stop is sent, so an interrupt during a stop still
 tears it down: the stop may not have arrived, and an emergency landing
 carries on regardless. A trial that completes keeps its stack with
-`--keep-stack`. `scripts/drone_run_report.py record` records the same states
+`--keep-stack`. If take-off fails before `start.json` is written, the judge
+prints a JSON failure `trial did not start`, including the `outcome.json`
+error when present, and exits 2 rather than attempting to judge a missing window.
+`scripts/drone_run_report.py record` records the same states
 from the dashboard socket for a stack brought up by hand, taking the drone
 off and starting it exploring itself.
 

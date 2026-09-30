@@ -297,16 +297,18 @@ SUBT_STARTS = {
     "robot_1": (-14.5, -1.0),
     "robot_2": (-16.5, 1.0),
     "robot_3": (-16.5, -1.0),
-    "robot_4": (-17.9, 3.4),
+    "robot_4": (-18.0, -2.75),
 }
 
 
 def test_the_subt_drone_pad_keeps_the_take_off_radius_clear():
-    """The take-off check refuses any lidar return within 2 m of the pad
-    (adapters/landing_ground.py): the pad must keep that radius from the
-    hangar walls and from every ground robot's body (at most 0.6 m from its
-    start point), or the live trial's take-off is refused."""
+    """The pad keeps the geometry-derived radius from the hangar walls and
+    every ground robot's body (at most 0.5 m from its start point)."""
     import yaml
+
+    from adapters.drone_config import DroneConfig
+    from adapters.landing_ground import takeoff_clearance_radius
+    from swarmdeck_ros.src.swarmdeck_sim.scenario.spawn_fleet import robot_spec
 
     config = yaml.safe_load(
         (Path(__file__).parents[2] / "configs/5robot_subt_drone.yaml").read_text()
@@ -314,7 +316,16 @@ def test_the_subt_drone_pad_keeps_the_take_off_radius_clear():
     poses = config["map"]["start_poses"]
     pad = poses["robot_4"]
     assert (pad["x"], pad["y"]) == SUBT_STARTS["robot_4"]
-    radius, body = 2.0, 0.6
+    assert (pad["z"], pad["yaw"]) == (0.05, 0.0)
+    spec = robot_spec("drone")
+    flight = DroneConfig.from_session(
+        config["fleet"], spec.flight, spec.footprint_radius, spec.base_height
+    )
+    radius = takeoff_clearance_radius(
+        flight.takeoff_height_m, flight.base_height_m + spec.lidar_z
+    )
+    assert radius == pytest.approx(1.755)
+    body = 0.5
     assert pad["x"] - (-20.0) > radius  # back wall
     assert 5.5 - abs(pad["y"]) > radius  # side walls
     for robot, pose in poses.items():
@@ -455,6 +466,33 @@ def test_judge_reads_a_trial_run_with_its_window_and_ground_truth(tmp_path, caps
     short = write_run(tmp_path / "short", good_run(), minutes=17.85)
     assert report.main(["judge", str(short), "--ground", "robot_0"]) == 2
     assert "relaunch" in " ".join(json.loads(capsys.readouterr().out)["failures"])
+
+
+@pytest.mark.parametrize(
+    "outcome, failure",
+    [
+        (
+            {"error": "the space above is not clear"},
+            "trial did not start: the space above is not clear",
+        ),
+        ({"error": None}, "trial did not start"),
+        (None, "trial did not start"),
+    ],
+)
+def test_judge_reports_a_trial_that_never_started(tmp_path, outcome, failure):
+    import subprocess
+    import sys
+
+    if outcome is not None:
+        (tmp_path / "outcome.json").write_text(json.dumps(outcome))
+    process = subprocess.run(
+        [sys.executable, str(PATH), "judge", str(tmp_path)],
+        capture_output=True,
+        text=True,
+    )
+    assert process.returncode == 2, process.stderr
+    assert json.loads(process.stdout)["failures"] == [failure]
+    assert process.stderr == ""
 
 
 def test_judge_exits_nonzero_on_a_failed_criterion(tmp_path, capsys):

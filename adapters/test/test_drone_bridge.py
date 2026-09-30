@@ -468,6 +468,64 @@ def test_takeoff_command_arms_when_the_space_above_is_clear(drone_module, sim_mo
     assert "not clear" in state2["flight"]["takeoff_reason"]
 
 
+@pytest.mark.parametrize("caller", ["command", "telemetry"])
+@pytest.mark.parametrize(
+    "points, clear",
+    [
+        ([(0.0, 1.9, z) for z in np.linspace(0.3, 1.7, 30)], True),
+        ([(0.0, 1.70, z) for z in np.linspace(0.3, 1.7, 30)], False),
+        # The lidar is 0.045 m above ground: a 1.7 m ceiling first appears
+        # at radius 1.655 m with its +/-45 degree sweep, not overhead.
+        ([(r, 0.0, 1.7) for r in np.linspace(1.655, 3.0, 30)], False),
+        ([(0.1, 0.1, 0.8)], False),
+        (None, False),
+    ],
+    ids=["outside-wall", "inside-wall", "ceiling", "footprint", "no-scan"],
+)
+def test_takeoff_clearance_geometry_for_command_and_telemetry(
+    drone_module, sim_module, caller, points, clear
+):
+    bridge = make_bridge(drone_module, sim_module, state=LANDED)
+    spec = drone_module.robot_spec("drone")
+    bridge.lidar_z = spec.lidar_z
+    bridge.flight_config = DroneConfig.from_session(
+        {}, spec.flight, spec.footprint_radius, spec.base_height
+    )
+    bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "z": 0.125, "yaw": 0.0}
+    bridge._last_landed_clear = None
+    bridge._latest_points = None if points is None else np.array(points)
+    if caller == "command":
+        reason = bridge.flight_command("takeoff")
+        assert (reason is None) is clear
+        if not clear:
+            assert "not clear" in reason
+    else:
+        flight = bridge.state()["flight"]
+        assert flight["takeoff_ready"] is clear
+        if not clear:
+            assert "not clear" in flight["takeoff_reason"]
+
+
+@pytest.mark.parametrize(
+    "takeoff, base_height, lidar_z, radius",
+    [(1.2, 0.125, -0.080, 1.755), (1.6, 0.2, 0.1, 1.9)],
+)
+def test_takeoff_radius_tracks_config_and_sensor_mount(
+    drone_module, sim_module, takeoff, base_height, lidar_z, radius
+):
+    bridge = make_bridge(drone_module, sim_module, state=LANDED)
+    bridge.flight_config = DroneConfig(
+        takeoff_height_m=takeoff, base_height_m=base_height
+    )
+    bridge.lidar_z = lidar_z
+    bridge.map_pose = lambda: {"x": 2.0, "y": 3.0, "z": base_height, "yaw": 0.0}
+    for distance, clear in [(radius - 0.001, False), (radius + 0.001, True)]:
+        bridge._latest_points = np.array([[2.0 + distance, 3.0, 1.0]])
+        assert (
+            bridge._space_above_clear(bridge._flight_inputs(time.monotonic())) is clear
+        )
+
+
 def test_land_on_unobserved_ground_is_refused(drone_module, sim_module):
     bridge = make_bridge(drone_module, sim_module)
     reason = bridge.flight_command("land")

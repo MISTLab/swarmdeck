@@ -130,6 +130,11 @@ Success means, on the SubT simulation with 4 ground robots + 1 drone:
 - Takeoff (UI button, or auto relaunch): allowed when landed, battery ≥ `battery.takeoff_min` (e.g.
   40 %), and the space above clear in the lidar map. Arm → offboard → climb to `takeoff_height_m`
   (e.g. 1.2 m) → hold → `flying`. Exploration resumes only if enabled for the drone.
+  Clearance refuses returns more than 0.3 m above ground through `takeoff_height_m + 0.5` m,
+  within radius `takeoff_height_m + 0.5 - (base_height_m + lidar_z) + 0.1` m.
+  The +/-45° lidar first sees a ceiling at its height above the sensor in horizontal distance;
+  the radius covers the band's top plus 0.1 m margin. Defaults give 1.755 m
+  (`lidar_z = -0.080`, `base_height_m = 0.125`); no scan still refuses take-off.
 - Land in place (UI button): hover, check that the ground below is observed and flat enough (the
   ground-robot "never onto unobserved ground" check); descend slowly; disarm on touchdown. If the ground
   below is not safe, move to the nearest safe observed spot within a few metres, or refuse and keep

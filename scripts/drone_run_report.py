@@ -446,7 +446,17 @@ def main(argv=None) -> int:
     if args.command == "record":
         asyncio.run(record(args.url, args.out, args.duration, args.drone))
         return 0
-    records, window, trajectory = load_run(args.path)
+    path = Path(args.path)
+    if path.is_dir() and not (path / "start.json").exists():
+        failure = "trial did not start"
+        outcome_path = path / "outcome.json"
+        if outcome_path.exists():
+            error = json.loads(outcome_path.read_text()).get("error")
+            if error:
+                failure += f": {error}"
+        print(json.dumps({"failures": [failure]}, indent=2))
+        return 2
+    records, window, trajectory = load_run(path)
     result = run_report(
         records, args.drone, args.ground, args.reserve_s, window, trajectory
     )

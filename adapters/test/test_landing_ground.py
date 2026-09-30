@@ -72,6 +72,16 @@ def test_space_above_is_clear_without_a_low_ceiling():
     assert not space_above_clear(ceiling, 0.0, 0.0, 0.0, 1.2)
 
 
+@pytest.mark.parametrize(
+    "height, sensor_height, radius",
+    [(1.2, 0.045, 1.755), (1.6, 0.3, 1.9)],
+)
+def test_takeoff_clearance_radius_from_climb_geometry(height, sensor_height, radius):
+    from adapters.landing_ground import takeoff_clearance_radius
+
+    assert takeoff_clearance_radius(height, sensor_height) == pytest.approx(radius)
+
+
 def test_a_lower_return_does_not_erase_a_remembered_obstacle():
     """Task 13 review I2: a later scan seeing lower ground in a cell is not
     evidence that what stood there has gone."""
