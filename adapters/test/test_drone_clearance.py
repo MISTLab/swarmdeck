@@ -445,3 +445,19 @@ def test_a_low_obstacle_beside_a_site_blocks_its_take_off_space():
     # Hits below the band (a 0.25 m kerb) are the live check's too: clear.
     kerb = seen(floor(z=0.0), box_top - (0.0, 0.0, 0.1), sensor=(0.0, 0.0, 1.3))
     assert takeoff_space_clear(kerb, 0.0, 0.0, 0.0, 1.2, 1.755)
+
+
+@pytest.mark.parametrize(
+    "order", [[0.35, 0.25], [0.25, 0.35]], ids=["high first", "low first"]
+)
+def test_a_low_obstacle_blocks_the_take_off_space_in_any_point_order(order):
+    """Review r1 M1: a face's hits share a cell; the cell's latest hit alone
+    (0.25, below the band) hid the 0.35 m return in it."""
+    from adapters.drone_clearance import takeoff_space_clear
+
+    face = np.array([(1.2, 0.05, z) for z in order])
+    cells = seen(floor(z=0.0), face, sensor=(0.0, 0.0, 1.3))
+    assert not takeoff_space_clear(cells, 0.0, 0.0, 0.0, 1.2, 1.755)
+    # Later lower hits in the cell, and no ray past it: still blocked.
+    cells.add_points(np.array([(1.2, 0.05, 0.25)]), (0.0, 0.0, 1.3))
+    assert not takeoff_space_clear(cells, 0.0, 0.0, 0.0, 1.2, 1.755)

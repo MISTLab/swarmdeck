@@ -1136,9 +1136,11 @@ return home now lands only on a site the adapter finds within 1 m of the
 pad (`DroneBridge._home_landing_site`), reachable flying level from where
 the drone is, on the pad's level (within 0.1 m:
 not on a robot's back), with no remembered obstacle in its take-off space
-(no remembered hit within the 1.755 m take-off radius, over 0.3 m above
-the ground and up to 0.5 m over the take-off height, as the live check
-counts returns; `drone_clearance.takeoff_space_clear`). A robot
+(no remembered cell within the 1.755 m take-off radius whose hits have
+spanned any height over 0.3 m above the ground and up to 0.5 m over the
+take-off height, as the live check counts returns; each cell keeps the
+lowest and highest of its hits, so the order of hits in a cell cannot hide
+one in the band, review r1 M1; `drone_clearance.takeoff_space_clear`). A robot
 standing there is in the maps by its current hits, so no site next to it is
 chosen; once it has left, ray clearing frees the pad.
 

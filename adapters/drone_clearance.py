@@ -100,6 +100,10 @@ class ObstacleCells:
         # a miss (ray_clearing.MISS_WIDTH_M), and its height (home
         # clearance, takeoff_space_clear).
         self._hits = np.zeros((0, 3))
+        # The lowest and highest hit heights each cell has held since it was
+        # added: its conservative height evidence for the home clearance
+        # (review r1 M1: the latest hit alone could hide a higher one).
+        self._z_span = np.zeros((0, 2))
 
     def _encode(self, cells: np.ndarray) -> np.ndarray:
         shifted = (cells + _OFFSET).astype(np.int64)
@@ -124,12 +128,23 @@ class ObstacleCells:
         points = np.asarray(points, dtype=float).reshape(-1, 3)
         points = points[np.all(np.isfinite(points), axis=1)]
         keys, misses, stored = self._keys, self._misses, self._hits
+        spans = self._z_span
         if points.size:
             point_keys = self._encode(self._cells_of(points))
             order = np.argsort(point_keys, kind="stable")
             sorted_keys = point_keys[order]
             last = np.concatenate([sorted_keys[1:] != sorted_keys[:-1], [True]])
             hits, hit_points = sorted_keys[last], points[order][last]
+            starts = np.nonzero(
+                np.concatenate([[True], sorted_keys[1:] != sorted_keys[:-1]])
+            )[0]
+            heights = points[order][:, 2]
+            hit_spans = np.column_stack(
+                [
+                    np.minimum.reduceat(heights, starts),
+                    np.maximum.reduceat(heights, starts),
+                ]
+            )
             # A cell hit now, or next to one hit now, takes no miss.
             hit_cells = (
                 np.column_stack(
@@ -168,14 +183,20 @@ class ObstacleCells:
             index = np.searchsorted(hits, keys[refreshed])
             stored = stored.copy()
             stored[refreshed] = hit_points[index]
+            spans = spans.copy()
+            spans[refreshed, 0] = np.minimum(spans[refreshed, 0], hit_spans[index, 0])
+            spans[refreshed, 1] = np.maximum(spans[refreshed, 1], hit_spans[index, 1])
             cleared = misses >= RAY_MISSES_TO_CLEAR
-            keys, misses, stored = keys[~cleared], misses[~cleared], stored[~cleared]
+            keys, misses = keys[~cleared], misses[~cleared]
+            stored, spans = stored[~cleared], spans[~cleared]
             new = ~_member(keys, hits)
             keys = np.concatenate([keys, hits[new]])
             misses = np.concatenate([misses, np.zeros(int(new.sum()), dtype=np.int64)])
             stored = np.vstack([stored, hit_points[new]])
+            spans = np.vstack([spans, hit_spans[new]])
             order = np.argsort(keys)
-            keys, misses, stored = keys[order], misses[order], stored[order]
+            keys, misses = keys[order], misses[order]
+            stored, spans = stored[order], spans[order]
         centres = self._decode(keys)
         sx, sy, sz = (float(v) for v in sensor)
         keep = (np.hypot(centres[:, 0] - sx, centres[:, 1] - sy) <= self.radius_m) & (
@@ -183,6 +204,7 @@ class ObstacleCells:
         )
         self._keys, self._centres = keys[keep], centres[keep]
         self._misses, self._hits = misses[keep], stored[keep]
+        self._z_span = spans[keep]
 
     def near(self, x: float, y: float, z: float, radius_m: float, slab_m: float):
         """Cell centres within `radius_m` horizontally and `slab_m`
@@ -449,15 +471,18 @@ def takeoff_space_clear(
     `ground_z` must find clear, as the live check does it
     (landing_ground.space_above_clear): within `radius_m` horizontally,
     over 0.3 m above the ground and up to 0.5 m over the take-off height.
-    By the cells' remembered hits, not their centres (review r0 I3: a
-    0.35 m obstacle's cell, [0.2, 0.4), used to be left out)."""
+    By the heights the cells' hits have spanned, not their centres (review
+    r0 I3: a 0.35 m obstacle's cell, [0.2, 0.4), used to be left out; r1
+    M1: nor its latest hit alone): a cell counts if any hit it held could
+    have been in the band."""
     hits = cells._hits
     if not len(hits):
         return True
+    spans = cells._z_span
     near = (np.hypot(hits[:, 0] - x, hits[:, 1] - y) <= radius_m) & (
-        hits[:, 2] > ground_z + 0.3
+        spans[:, 1] > ground_z + 0.3
     )
-    near &= hits[:, 2] <= ground_z + height_m + 0.5
+    near &= spans[:, 0] <= ground_z + height_m + 0.5
     return not bool(np.any(near))
 
 
