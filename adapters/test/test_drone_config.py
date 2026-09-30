@@ -196,3 +196,15 @@ def test_ego_commands_default_to_legacy_and_can_be_ordered():
             DroneConfig.from_session(
                 {"drone": {"ego_commands": wrong}}, FLIGHT, 0.354, 0.125
             )
+
+
+def test_a_take_off_height_too_low_for_a_home_landing_is_refused():
+    """Review r2 I2: with height band (0.1, 0.8) and take-off 0.25 m, the
+    drone arrives home with its underside 0.25 m over the pad, less than
+    the 0.3 m a home site within reach needs under it: every return would
+    hold instead of landing. Refused at validation."""
+    from adapters.drone_config import LANDING_SITE_BELOW_M
+
+    with pytest.raises(ValueError, match="takeoff_height_m"):
+        DroneConfig(height_band_m=(0.1, 0.8), takeoff_height_m=0.25)
+    DroneConfig(height_band_m=(0.1, 0.8), takeoff_height_m=LANDING_SITE_BELOW_M)

@@ -879,6 +879,20 @@ def test_an_operator_stop_after_the_restarts_empty_path_is_still_a_takeover(
     assert not explorer.active
 
 
+def test_a_drone_over_valid_ground_lands_on_it_vertically(drone_module, sim_module):
+    """Review r2 I2: the below-margin is for sites reached by a level
+    approach. The site under the drone needs only its ground below the
+    drone's underside (here 0.2 m under it)."""
+    bridge = make_bridge(drone_module, sim_module)
+    see(bridge, hangar_corner())
+    z = bridge.flight_config.base_height_m + 0.2
+    assert bridge._home_landing_site(approach_from=(0.0, 0.0, z)).safe
+    # A site 0.8 m off needs the level approach: 0.2 m is not enough.
+    bridge._pad = (0.8, 0.0, 0.125)
+    site = bridge._home_landing_site(approach_from=(0.0, 0.0, z))
+    assert not site.safe or math.hypot(site.x, site.y) <= 0.2
+
+
 def test_a_failed_flight_route_during_exploration_arms_no_ground_escape(
     drone_module, sim_module
 ):

@@ -138,7 +138,9 @@ from adapters.flight_state import (
     RETURNING,
 )
 from adapters.planner_config import Reconciler, planner_config_for, same
+from adapters.drone_config import LANDING_SITE_BELOW_M
 from adapters.flight_supervisor import (
+    LANDING_SITE_TOLERANCE_M,
     Arm,
     CancelRoute,
     FlightInputs,
@@ -183,9 +185,6 @@ WALL_CLEARANCE_M = 1.0
 # A home landing site is on the pad's level: within the landing check's
 # flatness tolerance of the ground the drone took off from there.
 HOME_LEVEL_TOLERANCE_M = 0.1
-# A landing site's ground lies at least this far under the drone's underside
-# (a level approach, then a vertical descent onto it).
-SITE_BELOW_MARGIN_M = 0.3
 # A scouting route cut before a seen wall with less than this left is
 # refused unflown: the hop would not see more than the drone sees now.
 MIN_CUT_ROUTE_M = 1.0
@@ -787,7 +786,12 @@ class DroneBridge(RobotBridge):
 
     def _approach_clear(self, start, site) -> bool:
         """The level flight from `start` (x, y, z) to over `site` sweeps no
-        remembered hit and no return of the live scan (review r0 C1)."""
+        remembered hit and no return of the live scan (review r0 C1). A site
+        under the drone needs no flight (a vertical descent, review r2 I2)."""
+        if math.hypot(site.x - start[0], site.y - start[1]) <= (
+            LANDING_SITE_TOLERANCE_M
+        ):
+            return True
         config = self.flight_config
         for points in (self.obstacles._hits, self._latest_points):
             if not level_approach_clear(
@@ -801,13 +805,19 @@ class DroneBridge(RobotBridge):
                 return False
         return True
 
-    def _under_the_drone(self, site, z: float) -> str | None:
-        """Why `site` cannot be reached by a level approach at base_link
-        height `z` and a vertical descent, or None: its ground must lie
-        SITE_BELOW_MARGIN_M under the drone's underside (review r1 I2: a
-        platform remembered from above, the drone now under it)."""
+    def _under_the_drone(self, site, x: float, y: float, z: float) -> str | None:
+        """Why the drone at (x, y) and base_link height `z` cannot land on
+        `site`, or None. A site it has to fly to, level, needs its ground
+        LANDING_SITE_BELOW_M under the drone's underside (review r1 I2: a
+        platform remembered from above, the drone now under it). The site
+        under it (within the landing site tolerance) is a vertical descent:
+        its ground below the underside is enough (review r2 I2)."""
         underside = z - self.flight_config.base_height_m
-        if site.ground_z is None or site.ground_z > underside - SITE_BELOW_MARGIN_M:
+        if site.ground_z is None:
+            return "its ground is not observed"
+        under = math.hypot(site.x - x, site.y - y) <= LANDING_SITE_TOLERANCE_M
+        margin = 0.0 if under else LANDING_SITE_BELOW_M
+        if site.ground_z >= underside - margin:
             return "its ground is not below the drone"
         return None
 
@@ -816,7 +826,7 @@ class DroneBridge(RobotBridge):
         flying level from where it is (review r0 C1)."""
 
         def accept(site):
-            return self._under_the_drone(site, z) or (
+            return self._under_the_drone(site, x, y, z) or (
                 None
                 if self._approach_clear((x, y, z), site)
                 else "the level approach to it is blocked"
@@ -854,7 +864,7 @@ class DroneBridge(RobotBridge):
         ):
             return f"obstacles seen within {radius:.2f} m of the take-off"
         if approach_from is not None:
-            below = self._under_the_drone(site, approach_from[2])
+            below = self._under_the_drone(site, *approach_from)
             if below is not None:
                 return below
             if not self._approach_clear(approach_from, site):
