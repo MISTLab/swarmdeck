@@ -4,6 +4,7 @@ import math
 import pytest
 from adapters.drone_retreat import (
     BRAKE_MAX_S,
+    RETREAT_CERTIFIED_M,
     RETREAT_LOOKAHEAD_M,
     BreadcrumbRetreat,
 )
@@ -22,12 +23,28 @@ def on_corridor(r, point, tolerance=1e-6):
     return False
 
 
-def fly(r, pos, now, *, until, speed_of=None, dt=0.01, tick_s=0.1):
+def from_corridor(r, point):
+    """`point`'s distance from the retreat's recorded corridor."""
+    corridor = [r.start, *r.targets]
+    best = math.inf
+    for a, b in zip(corridor, corridor[1:]):
+        ab = [y - x for x, y in zip(a, b)]
+        n = sum(v * v for v in ab)
+        t = 0.0 if n == 0 else sum((p - x) * v for p, x, v in zip(point, a, ab)) / n
+        t = min(1.0, max(0.0, t))
+        best = min(best, math.dist(point, [x + v * t for x, v in zip(a, ab)]))
+    return best
+
+
+def fly(r, pos, now, *, until, speed_of=None, dt=0.01, tick_s=0.1, track=None):
     """The sim's position loop (1 /s, velocity loop 3 /s) following each
-    setpoint, the retreat ticked every tick_s: (pos, now, setpoints)."""
+    setpoint, the retreat ticked every tick_s: (pos, now, setpoints).
+    `track`, a list, receives every simulated position."""
     velocity = [0.0, 0.0, 0.0]
     setpoints, target, next_tick = [], None, now
     while now < until:
+        if track is not None:
+            track.append(pos)
         if now >= next_tick - 1e-9:
             speed = math.hypot(*velocity) if speed_of is None else speed_of(now)
             target = r.tick(now, pos, 7, now, False, speed=speed)
@@ -58,6 +75,37 @@ def test_retreat_retraces_at_most_a_metre_along_the_recorded_corridor():
     for flown_from, target in setpoints:
         assert on_corridor(r, target)
         assert math.dist(flown_from, target) <= RETREAT_LOOKAHEAD_M + 0.02
+
+
+def bent():
+    """The review's corridor: flown down from (0, 0.5) to the corner at
+    (0, 0), then out along +x to (0.25, 0), where the retreat begins."""
+    r = BreadcrumbRetreat()
+    points = [(0.0, 0.5 - 0.05 * i, 1.2) for i in range(11)]
+    points += [(0.05 * i, 0.0, 1.2) for i in range(1, 6)]
+    for i, point in enumerate(points):
+        r.record(i * 0.1, point, safe=True)
+    assert r.begin(1.6, (0.25, 0.0, 1.2), 7)
+    return r
+
+
+def test_the_lookahead_never_cuts_a_bend_through_unflown_space():
+    """Review r0 #1: the carrot 0.5 m along the corridor was (0, 0.25), and
+    the straight flight to it from (0.25, 0) cut the corner through space
+    the drone never flew. Each commanded motion, from where the drone is to
+    its setpoint, now stays on the corridor, and so does the flight."""
+    r = bent()
+    track = []
+    _pos, _now, setpoints = fly(r, (0.25, 0.0, 1.2), 1.6, until=12.0, track=track)
+    assert r.done and r.reason is None
+    for flown_from, target in setpoints:
+        offset = from_corridor(r, flown_from)
+        for k in range(21):
+            q = [a + (b - a) * k / 20 for a, b in zip(flown_from, target)]
+            assert from_corridor(r, q) <= max(offset, RETREAT_CERTIFIED_M) + 1e-9
+    assert max(from_corridor(r, q) for q in track) <= 0.06
+    # It still reaches the far end of the corridor.
+    assert track[-1][1] == pytest.approx(0.5, abs=0.1)
 
 
 def test_one_metre_takes_about_three_seconds():

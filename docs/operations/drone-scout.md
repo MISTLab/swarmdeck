@@ -815,9 +815,12 @@ where the occupied start was reported until the drone has stopped (slower
 than 0.2 m/s, or 2 s at most), recording the odometry it flies meanwhile: at
 1.2-2.4 m/s it overshoots by 0.3-0.5 m (diag-drone4 §2), and that overshoot
 is part of the corridor back. It then retraces at most 1 m of recent
-collision-free odometry from where it stopped, with a setpoint 0.5 m ahead
-along the recorded corridor (never across space it has not flown): about
-3 s for 1 m, where a 0.2 m carrot crawled at 0.1 m/s. Missing/discontinuous
+collision-free odometry from where it stopped, with a setpoint up to 0.5 m
+ahead along the recorded corridor: about 3 s for 1 m, where a 0.2 m carrot
+crawled at 0.1 m/s. The setpoint is certified: the straight motion from the
+drone to it stays within 0.03 m of the corridor (`RETREAT_CERTIFIED_M`, or
+the drone's own offset if more), so at a bend it stops short of the corner
+rather than cut it through space the drone has not flown (review r0 #1). Missing/discontinuous
 history denies retreat. Stale odometry, a new owner, persistent contact, no
 progress, leaving the corridor by more than 0.3 m or the deadline (2 s plus
 4 s per metre of corridor) stops it. A retreat that stops short climbs

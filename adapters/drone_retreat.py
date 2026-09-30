@@ -15,9 +15,11 @@ stopped pose along those crumbs.
 
 At rest (the tunnel case), a 0.2 m carrot towards the next crumb crawled at
 about 0.1 m/s and 1 m missed the 8 s deadline. The setpoint is now a carrot
-RETREAT_LOOKAHEAD_M along the corridor (on the recorded corridor, never
-across space the drone has not flown), so 1 m takes about 3 s, and the
-deadline scales with the corridor's length.
+up to RETREAT_LOOKAHEAD_M along the corridor, so 1 m takes about 3 s, and
+the deadline scales with the corridor's length. The carrot is certified:
+the straight motion from the drone to it stays within RETREAT_CERTIFIED_M of
+the recorded corridor, so it stops short of a bend instead of cutting it
+through space the drone has not flown (review r0 #1).
 
 A vertical escape (`begin_vertical`) is the same motion along a corridor
 straight up from the hover; whether the space above allows it is the
@@ -36,6 +38,10 @@ RETREAT_MIN_M = 0.3
 # The carrot's distance along the corridor ahead of the drone's projection
 # onto it: the sim's position loop (1 /s) flies about this many m/s.
 RETREAT_LOOKAHEAD_M = 0.5
+# The straight motion from the drone to its setpoint keeps within this of
+# the recorded corridor (or within the drone's own offset from it, if more):
+# the carrot stops short of a bend rather than cut it (review r0 #1).
+RETREAT_CERTIFIED_M = 0.03
 # Farther than this from the corridor, the drone has left it.
 RETREAT_CORRIDOR_M = 0.3
 # Within this of the corridor's end, the retreat is complete.
@@ -202,7 +208,48 @@ class BreadcrumbRetreat:
         offset, along = self._project(pos)
         if offset > RETREAT_CORRIDOR_M:
             return self._stop("left the recorded corridor")
-        return self._carrot(along + RETREAT_LOOKAHEAD_M)
+        return self._certified_carrot(pos, offset, along)
+
+    def _certified_carrot(self, pos, offset, along):
+        """The farthest corridor point up to RETREAT_LOOKAHEAD_M ahead whose
+        straight motion from `pos` stays within RETREAT_CERTIFIED_M of the
+        corridor (or `offset`, the drone's own, if more): short of a bend it
+        would cut. The projection itself always qualifies (the motion to it
+        only comes closer)."""
+        allowed = max(offset, RETREAT_CERTIFIED_M) + 1e-9
+        step = 0.02
+        reach = RETREAT_LOOKAHEAD_M
+        while reach > 0.0:
+            target = self._carrot(along + reach)
+            if self._motion_on_corridor(pos, target, allowed):
+                return target
+            reach -= step
+        return self._carrot(along)
+
+    def _motion_on_corridor(self, start, end, allowed, spacing=0.01):
+        """Every point of the straight motion start -> end is within
+        `allowed` of the corridor. The distance changes by at most the
+        spacing along the motion, so samples within `allowed` less half the
+        spacing certify the points between them."""
+        steps = max(1, math.ceil(math.dist(start, end) / spacing))
+        bound = allowed - 0.5 * math.dist(start, end) / steps
+        for k in range(1, steps + 1):
+            q = tuple(a + (b - a) * k / steps for a, b in zip(start, end))
+            if self._from_corridor(q) > bound:
+                return False
+        return True
+
+    def _from_corridor(self, point):
+        """`point`'s distance from the corridor, near the drone's segment."""
+        corridor = self._corridor
+        first = max(0, self._segment - 1)
+        best = math.inf
+        for i in range(first, len(corridor) - 1):
+            if self._arc[i] - self._arc[self._segment] > 2.0 * RETREAT_LOOKAHEAD_M:
+                break
+            _t, closest = _closest_on_segment(point, corridor[i], corridor[i + 1])
+            best = min(best, math.dist(point, closest))
+        return best
 
     def _project(self, pos):
         """(distance from the corridor, arc length of the closest point),
