@@ -1136,3 +1136,26 @@ def test_an_approach_that_never_arrives_descends_in_place():
         "approach"
         in next(a for a in sup.alerts() if a.code == "emergency_landing").message
     )
+
+
+def test_a_home_site_appearing_at_critical_battery_is_kept_until_landed_on():
+    """Review r0 I2: the home site was landed on as an ordinary landing,
+    and the next critical tick replaced it with the drone's position."""
+    sup = supervisor()
+    t = fly(sup)
+    sup.route_finished(returned(sup, t), "return_home", True, UNSAFE_HOME)
+    sup.battery.charge = 0.02
+    site = LandingCheck(True, 0.8, 0.0, 0.0)
+    now = t + 6
+    sup.tick(inputs(now, pose=(0.0, 0, 1.3, 0), armed=True, home_site=site))
+    assert sup.state == EMERGENCY_LANDING
+    assert "no_recharge" not in [a.code for a in sup.alerts()]
+    x = 0.0
+    for _ in range(8):
+        now += 0.2
+        x += 0.05
+        # The bridge's next computations need not find the site again.
+        actions = sup.tick(inputs(now, pose=(x, 0, 1.3, 0), armed=True))
+        hold = holds(actions)[0]
+        assert (hold.x, hold.y, hold.z) == (0.8, 0.0, 1.3)
+    assert sup._landing_site[:2] == (0.8, 0.0)

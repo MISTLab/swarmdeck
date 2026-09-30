@@ -794,12 +794,13 @@ class DroneBridge(RobotBridge):
             self.flight_config.base_height_m + self.lidar_z,
         )
 
-    def _home_landing_site(self):
+    def _home_landing_site(self, approach_from=None):
         """Where a return lands (diag-drone3 §2): the nearest safe site
         within home_tolerance_m of the pad, so the recharge follows, on the
         pad's level (not on a robot's back), with no remembered obstacle in
         the space its next take-off must find clear. A robot standing there
-        is in the maps by its current hits."""
+        is in the maps by its current hits. From `approach_from` (x, y, z),
+        the level flight there must be clear too (review r0 C1, I2)."""
         if self._pad is None:
             return LandingCheck(False, 0.0, 0.0, None, "no home pad")
         config = self.flight_config
@@ -819,6 +820,10 @@ class DroneBridge(RobotBridge):
                 radius,
             ):
                 return f"obstacles seen within {radius:.2f} m of the take-off"
+            if approach_from is not None and not self._approach_clear(
+                approach_from, site
+            ):
+                return "the level approach to it is blocked"
             return None
 
         site = nearest_safe_site(
@@ -1464,7 +1469,7 @@ class DroneBridge(RobotBridge):
                 x, y, z, _yaw = inputs.pose
                 inputs = replace(
                     inputs,
-                    home_site=self._home_landing_site(),
+                    home_site=self._home_landing_site(approach_from=(x, y, z)),
                     away_site=self._away_landing_site(x, y, z),
                 )
             if self.supervisor.state == LANDED:
@@ -1987,7 +1992,12 @@ class DroneBridge(RobotBridge):
         if objective == "return_home":
             self._return_generation = None
             inputs = self._flight_inputs(time.monotonic())
-            home_site = self._home_landing_site() if self._pad is not None else None
+            x, y, z, _yaw = inputs.pose
+            home_site = (
+                self._home_landing_site(approach_from=(x, y, z))
+                if self._pad is not None
+                else None
+            )
             self._apply(
                 self.supervisor.route_finished(
                     inputs, "return_home", status == "succeeded", home_site

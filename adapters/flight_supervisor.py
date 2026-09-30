@@ -514,29 +514,39 @@ class FlightSupervisor:
         return [CancelRoute(), StopExploration(), self._hold(x, y, z, yaw)]
 
     def _home_hold_tick(self, inputs: FlightInputs, verdict):
+        """Holding over the pad: land on a home site once there is one. At
+        the critical level, first (review r0 I2): an emergency landing on
+        the home site if there is one, else on the nearest safe site the
+        bridge found reachable level, else in place; the site chosen is
+        kept through the approach (_emergency)."""
         site = inputs.home_site
-        if site is not None and site.safe:
+        home_ok = site is not None and site.safe
+        if verdict.action == LAND_NOW:
+            self._holding_home = False
+            if home_ok:
+                return self._emergency(
+                    inputs, "battery critical; landing on the home site", site=site
+                )
+            away = inputs.away_site
+            if away is None or not away.safe:
+                return self._emergency(
+                    inputs, "battery critical with no safe landing site near home"
+                )
+            home = inputs.home or inputs.pose
+            distance = math.hypot(away.x - home[0], away.y - home[1])
+            self._alert(
+                "no_recharge",
+                "warn",
+                f"Battery critical with no safe site at home: landing "
+                f"{distance:.1f} m from home; no recharge will follow",
+            )
+            return self._emergency(
+                inputs, "battery critical with no safe site at home", site=away
+            )
+        if home_ok:
             _reason, actions = self.land(inputs, site)
             return actions
-        if verdict.action != LAND_NOW:
-            return []
-        self._holding_home = False
-        away = inputs.away_site
-        if away is None or not away.safe:
-            return self._emergency(
-                inputs, "battery critical with no safe landing site near home"
-            )
-        home = inputs.home or inputs.pose
-        distance = math.hypot(away.x - home[0], away.y - home[1])
-        self._alert(
-            "no_recharge",
-            "warn",
-            f"Battery critical with no safe site at home: landing {distance:.1f} m "
-            "from home; no recharge will follow",
-        )
-        return self._emergency(
-            inputs, "battery critical with no safe site at home", site=away
-        )
+        return []
 
     def _hover(self, inputs: FlightInputs):
         """An automatic hover preserves the intent to resume after recharge."""

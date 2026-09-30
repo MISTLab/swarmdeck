@@ -1117,7 +1117,8 @@ touchdown within `home_tolerance_m` (1 m) of the pad. In run drone-3mps the
 drone landed on the first safe spot of a 3 m search, 1.2 m off the pad and
 0.88 m from the back wall: no recharge, and no relaunch possible there. A
 return home now lands only on a site the adapter finds within 1 m of the
-pad (`DroneBridge._home_landing_site`), on the pad's level (within 0.1 m:
+pad (`DroneBridge._home_landing_site`), reachable flying level from where
+the drone is, on the pad's level (within 0.1 m:
 not on a robot's back), with no remembered obstacle in its take-off space
 (no remembered hit within the 1.755 m take-off radius, over 0.3 m above
 the ground and up to 0.5 m over the take-off height, as the live check
@@ -1129,7 +1130,9 @@ chosen; once it has left, ray clearing frees the pad.
   alerts `no_home_site` "No safe landing site at home (…); holding over
   the pad". It lands as soon as a site appears.
 - At the critical level (60 s left) it makes an emergency landing on the
-  nearest safe site within 3 m that it can reach flying level, alerting
+  home site if one has appeared (review r0 I2: the site chosen is kept
+  through the approach). Otherwise it lands on the nearest safe site within
+  3 m that it can reach flying level, alerting
   `no_recharge` "… no recharge will follow". It lands in place if there is
   none. The approach is checked at the drone's current altitude: the body
   (footprint radius + 0.2 m) swept along the straight line, from 0.2 m under
