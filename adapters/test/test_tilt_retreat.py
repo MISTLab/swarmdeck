@@ -750,6 +750,7 @@ def _twists(bridge):
 
 def _zone_source(zones, centres=()):
     """A terrain no-go set, as TerrainExclusions exposes it, in odom."""
+    zones.pads = NS(projection=())
     zones.frame = "r0/odom"
     zones.last_projection = tuple(centres)
     zones.no_go_reach_m = 2.2
@@ -2627,3 +2628,14 @@ def test_a_slide_that_keeps_it_inside_until_the_bound_is_bounded():
     assert end.outcome == "bounded"
     assert "clear of" not in end.reason
     assert math.dist((robot.x, robot.y), (3.35, 0.5)) < 2.33
+
+
+def test_pad_reach_is_per_disc_and_inside_can_retreat_outward():
+    from adapters.tilt_retreat import _zone_violation
+
+    pad = [(0.0, 0.0, 2.4)]
+    assert _zone_violation([(1.1, 0), (2.0, 0), (2.5, 0)], pad, 1.0) is None
+    assert _zone_violation([(3.0, 0), (2.3, 0)], pad, 1.0) == 1
+    assert _zone_violation([(1.1, 0), (1.0, 0)], pad, 1.0) == 1
+    # Old two-coordinate terrain entries retain their global reach.
+    assert _zone_violation([(3.0, 0), (2.3, 0)], [(0.0, 0.0)], 1.0) is None

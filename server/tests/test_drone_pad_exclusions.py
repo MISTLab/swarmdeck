@@ -1,0 +1,235 @@
+"""Fleet pad policy: spec geometry, known sim frame, and linked hardware frames."""
+
+import math
+from types import SimpleNamespace as NS
+
+import numpy as np
+import pytest
+
+from swarmdeck_server.fleet.registry import Robot
+
+
+def policy(config, robots, target):
+    from swarmdeck_server.fleet.drone_pads import pad_exclusions
+
+    return pad_exclusions(config, robots, target)
+
+
+def live(rid, component="linked", x=0.0, epoch=0):
+    transform = np.eye(4)
+    transform[0, 3] = x
+    return {
+        "robot_id": rid,
+        "mission_id": "mission",
+        "component_id": component,
+        "solution_order": [2, 0],
+        "robot_map_epoch": epoch,
+        "navigation_frame": f"{rid}/odom",
+        "T_component_navigation": transform.tolist(),
+        "home": {"T_navigation_home": np.eye(4).tolist()},
+    }
+
+
+def robots():
+    return {
+        "ground": Robot("ground", robot_type="agilex_bunker"),
+        "drone": Robot("drone", robot_type="iridia_drone"),
+    }
+
+
+def test_pad_reach_derives_from_specs():
+    from swarmdeck_server.fleet.drone_pads import pad_reach, platform_spec
+    from swarmdeck_ros.src.swarmdeck_sim.scenario.spawn_fleet import (
+        MGG_SIZE_EXTENSION_M,
+    )
+
+    drone = platform_spec("iridia_drone")
+    for name in ("bunker", "scout_mini", "spot"):
+        ground = platform_spec(name)
+        half_diagonal = (
+            math.hypot(
+                ground.length + MGG_SIZE_EXTENSION_M,
+                ground.width + MGG_SIZE_EXTENSION_M,
+            )
+            / 2
+        )
+        assert pad_reach(drone, ground) == pytest.approx(1.755 + half_diagonal)
+
+
+def test_sim_published_from_start_before_any_mapping_or_drone_connection():
+    fleet = robots()
+    del fleet["drone"]
+    cfg = {
+        "fleet": {
+            "robot_count": 2,
+            "robot_prefix": "robot_",
+            "robot_type": "bunker",
+            "robot_types": {"robot_1": "drone"},
+        },
+        "map": {
+            "start_poses": {
+                "ground": {"x": 10, "y": 5, "yaw": math.pi / 2},
+                "robot_1": {"x": 12, "y": 5, "z": 0.05},
+            }
+        },
+    }
+    message = policy(cfg, fleet, "ground")
+    assert message["frame"] == "ground/odom"
+    assert message["authority"] is None
+    assert message["zones"][0]["center"] == pytest.approx([0, -2, 0.05])
+    assert message["zones"][0]["radius_m"] > 2.4
+
+
+def test_hardware_link_replace_epoch_and_unlink():
+    fleet = robots()
+    fleet["ground"].live_mapping = live("ground", "unlinked", 10)
+    fleet["drone"].live_mapping = live("drone", "linked", 2)
+    assert policy({}, fleet, "ground")["zones"] == []
+    fleet["ground"].live_mapping["component_id"] = "linked"
+    msg = policy({}, fleet, "ground")
+    assert msg["zones"][0]["center"] == [-8, 0, 0]
+    fleet["ground"].live_mapping = live("ground", x=20, epoch=1)
+    msg = policy({}, fleet, "ground")
+    assert msg["authority"]["robot_map_epoch"] == 1
+    assert msg["zones"][0]["center"] == [-18, 0, 0]
+    fleet["ground"].live_mapping["component_id"] = "split"
+    assert policy({}, fleet, "ground")["zones"] == []
+
+
+def test_drone_never_gets_any_pad_and_switch_removes_ground_zones():
+    fleet = robots()
+    for r in fleet.values():
+        r.live_mapping = live(r.robot_id)
+    assert policy({}, fleet, "drone")["zones"] == []
+    assert len(policy({}, fleet, "ground")["zones"]) == 1
+    cfg = {"fleet": {"drone": {"pad_exclusion_enabled": False}}}
+    assert policy(cfg, fleet, "ground")["zones"] == []
+
+
+def test_operator_mark_works_without_a_merge_in_named_navigation_frame():
+    fleet = robots()
+    cfg = {
+        "map": {
+            "drone_pads": [
+                {
+                    "drone_id": "drone",
+                    "robot_id": "ground",
+                    "frame": "ground/odom",
+                    "center": [3, 4, 0],
+                }
+            ]
+        }
+    }
+    assert policy(cfg, fleet, "ground")["zones"][0]["center"] == [3, 4, 0]
+
+
+def test_different_solution_or_mission_does_not_link_pad():
+    fleet = robots()
+    for r in fleet.values():
+        r.live_mapping = live(r.robot_id)
+    for field, value in (("solution_order", [3, 1]), ("mission_id", "other")):
+        fleet["drone"].live_mapping = {**live("drone"), field: value}
+        assert not policy({}, fleet, "ground")["zones"]
+
+
+def test_takeoff_height_override_changes_pad_reach():
+    fleet = robots()
+    for r in fleet.values():
+        r.live_mapping = live(r.robot_id)
+    first = policy({}, fleet, "ground")["zones"][0]["radius_m"]
+    changed = policy({"fleet": {"drone": {"takeoff_height_m": 1.5}}}, fleet, "ground")
+    assert changed["zones"][0]["radius_m"] == pytest.approx(first + 0.3)
+
+
+def test_state_loop_transports_pad_without_ui_and_raises_then_clears_retry_alert(
+    monkeypatch,
+):
+    import asyncio
+    from swarmdeck_server.api import state
+    from swarmdeck_server.fleet.registry import Registry
+
+    reg = Registry()
+    fleet = robots()
+    sent, alerts, cleared = [], [], []
+
+    async def send(msg):
+        sent.append(msg)
+
+    async def alert(*args):
+        alerts.append(args)
+        state._alerts[args[0]] = {}
+
+    async def clear(aid):
+        cleared.append(aid)
+
+    for rid, robot in fleet.items():
+        reg.robots[rid] = robot
+        reg._sinks[rid] = NS(send_json=send)
+        robot.live_mapping = live(rid)
+    fleet["ground"].pose = {"x": 1.1, "y": 0, "yaw": 0}
+    fleet["ground"].pad_retrying = True
+    fleet["ground"].exploration_status = "waiting"
+    monkeypatch.setattr(state, "registry", reg)
+    monkeypatch.setattr(state, "CONFIG", {})
+    monkeypatch.setattr(state, "raise_alert", alert)
+    monkeypatch.setattr(state, "clear_alert", clear)
+    monkeypatch.setattr(state, "_gui_clients", set())
+    monkeypatch.setattr(state, "_alerts", {})
+    asyncio.run(state.state_loop_tick())
+    assert len(sent) == 1 and sent[0]["type"] == "pad_exclusions"
+    assert len(sent[0]["zones"]) == 1
+    assert any("inside the drone pad zone" in str(a) for a in alerts)
+    fleet["ground"].pose["x"] = 4
+    asyncio.run(state.state_loop_tick())
+    assert "drone_pad_ground" in cleared
+    fleet["ground"].live_mapping = None
+    asyncio.run(state.state_loop_tick())
+    assert sent[-1]["zones"] == []
+
+
+def test_operator_mark_names_hardware_navigation_frame_before_authority():
+    fleet = robots()
+    cfg = {
+        "map": {
+            "drone_pads": [
+                {
+                    "drone_id": "drone",
+                    "robot_id": "ground",
+                    "frame": "ground/map",
+                    "center": [3, 4, 0],
+                }
+            ]
+        }
+    }
+    msg = policy(cfg, fleet, "ground")
+    assert msg["frame"] == "ground/map"
+    assert msg["zones"][0]["center"] == [3, 4, 0]
+
+
+def test_reconnect_without_link_explicitly_clears_planners_old_pad(monkeypatch):
+    import asyncio
+    from swarmdeck_server.api import state
+    from swarmdeck_server.fleet.registry import Registry
+
+    reg = Registry()
+    sent = []
+
+    async def send(msg):
+        sent.append(msg)
+
+    reg.hello({"robot_id": "ground", "robot_type": "agilex_bunker"}, NS(send_json=send))
+    monkeypatch.setattr(state, "registry", reg)
+    monkeypatch.setattr(state, "CONFIG", {})
+    monkeypatch.setattr(state, "_gui_clients", set())
+    asyncio.run(state.state_loop_tick())
+    assert sent[-1]["zones"] == []
+
+
+def test_hardware_product_clock_lag_keeps_pad_linked():
+    fleet = robots()
+    for r in fleet.values():
+        r.live_mapping = live(r.robot_id)
+    fleet["drone"].live_mapping["solution_order"] = [45, 0]
+    assert len(policy({}, fleet, "ground")["zones"]) == 1
+    fleet["drone"].live_mapping["solution_order"] = [46, 1]
+    assert not policy({}, fleet, "ground")["zones"]

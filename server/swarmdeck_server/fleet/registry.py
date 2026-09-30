@@ -67,6 +67,9 @@ class Robot:
     fleet_exploration_status: str = "unknown"
     exploration_coordination: dict | None = None
     home_pose: dict[str, float] | None = None
+    pad_exclusions: list[dict] = field(default_factory=list)
+    pad_command: dict | None = None
+    pad_retrying: bool = False
     battery: float | None = None
     flight: dict[str, Any] | None = None
     mode: str = "idle"
@@ -136,6 +139,7 @@ class Robot:
             "peer": self.peer,
             "pose": self.pose,
             "home_pose": self.home_pose,
+            "pad_exclusions": self.pad_exclusions,
             "exploration_status": self.exploration_status,
             "exploration_reason": self.exploration_reason,
             "exploration_goal": self.exploration_goal,
@@ -214,6 +218,9 @@ class Registry:
             r.footprint = parse_footprint(msg.get("footprint"))
         r.last_seen = time.monotonic()
         r.live_mapping = None
+        r.pad_command = None
+        r.pad_exclusions = []
+        r.pad_retrying = False
         r.peer_slam = None
         r.nav_failure_reason = None
         r.navigation_ready = None
@@ -299,6 +306,7 @@ class Registry:
             r.exploration_reason = (
                 reason.strip()[:512] or None if isinstance(reason, str) else None
             )
+        r.pad_retrying = msg.get("pad_retrying") is True
         if "exploration_goal" in msg:
             goal = msg["exploration_goal"]
             r.exploration_goal = goal if isinstance(goal, dict) else None

@@ -179,6 +179,9 @@ export function liveTelemetryMapRobot(state: RobotState, transform: number[][]):
   return {
     ...state,
     pose: { ...transformed(transform, pose), yaw: transformedYaw(mapping.pose.yaw, transform) },
+    pad_exclusions: state.pad_exclusions
+      ? reused(state.pad_exclusions, key, () => state.pad_exclusions!.map(pad => ({...pad, ...place(pad)})))
+      : undefined,
     goal: state.goal ? reused(state.goal, key, () => place(state.goal!)) : null,
     planned_path: route(state.planned_path),
     global_planned_path: route(state.global_planned_path),

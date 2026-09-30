@@ -25,6 +25,7 @@ fleet:
   lidar:
     profile: os1_32
   drone:
+    pad_exclusion_enabled: true
     battery:
       # Simulation only: 900 s at hover instead of 1200 s, so that take-off,
       # the low-battery return, the 300 s recharge and the relaunch fit in a

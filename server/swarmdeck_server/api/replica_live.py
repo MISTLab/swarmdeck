@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, field_validator
 
 from autonomy.live_mapping import (
     LIVE_MAPPING_MAX_AGE_S,
+    compatible_solution_orders,
     navigation_goal,
     point,
     solution_order,
@@ -241,35 +242,6 @@ def view_solution_order(view):
         if view["solution_order"] is None
         else tuple(solution_order(view["solution_order"]))
     )
-
-
-def compatible_solution_orders(first, second):
-    """Whether two solution orders name one component frame.
-
-    Equal orders do. So do two real solutions of the same optimizer robot
-    (``order[1]``) that differ only in their clock: they are the same frame a
-    few solver reports apart (the rule ``replica_components._assemble``
-    applies to the publishers of a merged view). The pre-optimizer sentinel
-    ``(0, -1)`` on one side only, or two optimizers, are not one frame.
-
-    The live overlay needs the tolerance because a robot's mapping authority
-    is product-gated: it names the frame of the last MOLA product its worker
-    published, which lags the solver by tens of reports while the fleet
-    explores under inter-robot closures (benchbot 2026-09-19, mission
-    1a8cc114: authorities at [413, 0] and [403, 0] against replicas at
-    [443, 0]), and an equality fence hid exactly the lagging robots from the
-    3D view. The displayed pose is placed with the authority's own
-    ``T_component_navigation``, so it sits off the drawn map by the solver's
-    step between the two orders. Goal dispatch still converts a click with
-    the robot's own authority and sends the displayed order; the robot fences
-    the goal on its own frame revision and refuses one it does not hold.
-    """
-    first, second = tuple(first), tuple(second)
-    if first == second:
-        return True
-    if first[1] == -1 or second[1] == -1:
-        return False
-    return first[1] == second[1]
 
 
 def composite_member(view, robot_id):

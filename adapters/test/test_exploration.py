@@ -2732,3 +2732,93 @@ def test_a_success_resets_the_refused_routes(monkeypatch):
     bridge.nav_status = "succeeded"
     explorer.tick()
     assert explorer.unflown_refusals == 0
+
+
+def test_pad_no_path_batches_backoff_alert_and_stop():
+    bridge, explorer = rig()
+    explorer.terrain_exclusions.robot_inside_zone.return_value = True
+    explorer.terrain_exclusions.robot_inside_pad.return_value = True
+    explorer.no_go_retry_max_windows = 0
+    _recovering_without_a_path(
+        bridge, explorer, "planner returned no path; retrying automatically in 8.0 s"
+    )
+    explorer.start_client.call_async.reset_mock()
+    explorer.start_client.call_async.return_value = Future()
+    explorer.stop_client.call_async.return_value = Future()
+    now = time.monotonic()
+    explorer.controller_replan_deadline = now - 1
+    explorer._drive_controller_replan(now)
+    assert explorer.active and explorer.pad_retrying
+    assert explorer.pad_retry_pause_until == pytest.approx(now + 10)
+    explorer.stop_client.call_async.assert_called_once()
+    # A late stopped status/empty path from the internal pause is not operator Stop.
+    explorer.on_status(
+        NS(
+            data=json.dumps(
+                {"stamp_ns": 4_000_000_000, "state": "blocked", "reason": "stopped"}
+            )
+        )
+    )
+    explorer.on_path(path(stamp=4, points=[]))
+    assert explorer.active
+    explorer.pending_stop.set_result(NS(success=True))
+    explorer._drive_controller_replan(now + 9)
+    explorer.start_client.call_async.assert_not_called()
+    explorer._drive_controller_replan(now + 10)
+    explorer.start_client.call_async.assert_called_once()
+    explorer.pending.set_result(NS(success=True))
+    assert explorer.awaiting_replan_path
+    explorer.stop_client.call_async.return_value = Future()
+    explorer.controller_replan_deadline = now + 11
+    explorer._drive_controller_replan(now + 11)
+    assert explorer.pad_retry_pause_until == pytest.approx(now + 31)
+    explorer.stop()
+    assert not explorer.active and not explorer.pad_retrying
+    explorer._drive_controller_replan(now + 100)
+    explorer.start_client.call_async.assert_called_once()
+
+
+def test_pad_retry_watchdog_also_covers_no_path_at_initial_start():
+    bridge, explorer = rig()
+    explorer.terrain_exclusions.robot_inside_pad.return_value = True
+    explorer.terrain_exclusions.robot_inside_zone.return_value = True
+    explorer.active = True
+    explorer.status = "waiting"
+    explorer.reason = "planner returned no path; retrying automatically in 8.0 s"
+    explorer.tick()
+    assert explorer.controller_replan_generation == explorer.generation
+    assert explorer.awaiting_replan_path
+
+
+def test_pad_retry_alert_clears_when_robot_leaves():
+    bridge, explorer = rig()
+    explorer.pad_retry_batches = 1
+    explorer.terrain_exclusions.robot_inside_pad.return_value = False
+    assert explorer.pad_retrying is False
+
+
+def test_pad_retry_never_restarts_after_unacknowledged_pause_or_new_goal():
+    for new_goal in (False, True):
+        bridge, explorer = rig()
+        explorer.terrain_exclusions.robot_inside_pad.return_value = True
+        explorer.terrain_exclusions.robot_inside_zone.return_value = True
+        explorer.no_go_retry_max_windows = 0
+        _recovering_without_a_path(
+            bridge, explorer, "planner returned no path; retrying automatically"
+        )
+        explorer.start_client.call_async.reset_mock()
+        explorer.stop_client.call_async.return_value = Future()
+        now = time.monotonic()
+        explorer.controller_replan_deadline = now - 1
+        explorer._drive_controller_replan(now)
+        assert explorer.pad_retry_pause_until is not None
+        if new_goal:
+            explorer.pending_stop.set_result(NS(success=True))
+            bridge._goal_generation += 1
+            explorer.terrain_exclusions.robot_inside_pad.return_value = False
+        else:
+            # The existing service timeout retired a request with no response.
+            explorer.pending_stop = None
+        explorer._drive_controller_replan(now + 60)
+        explorer.start_client.call_async.assert_not_called()
+        assert not explorer.active

@@ -284,17 +284,20 @@ def _zone_violation(points, zones, reach):
     for zone in zones:
         if not _finite(*zone[:2]):
             continue
+        # Pad discs carry an already body-inflated reach; two-coordinate
+        # terrain centres keep the caller's existing global reach.
+        zone_reach = float(zone[2]) if len(zone) == 3 else reach
         centre = (float(zone[0]), float(zone[1]))
         previous = math.dist(points[0], centre)
-        inside = previous <= reach
+        inside = previous <= zone_reach
         for index in range(1, len(points)):
             distance = math.dist(points[index], centre)
             if inside:
-                if distance > reach:
+                if distance > zone_reach:
                     inside = False
                 elif distance < previous - 1e-9:
                     break
-            elif distance <= reach:
+            elif distance <= zone_reach:
                 break
             previous = distance
         else:

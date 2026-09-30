@@ -37,6 +37,7 @@ def fleet(monkeypatch):
                 publish=lambda msg: sent.append((topic, msg, qos))
             ),
             create_subscription=lambda *args: None,
+            create_timer=lambda *args: NS(),
             get_logger=lambda warnings=warnings: NS(warning=warnings.append),
         )
         authority = {

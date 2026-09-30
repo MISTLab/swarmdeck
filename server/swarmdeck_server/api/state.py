@@ -453,6 +453,9 @@ def _robot_state_signature(message: dict[str, Any]) -> str:
 async def state_loop_tick(now: float | None = None) -> None:
     """Run one state-loop iteration; exposed for focused scheduling tests."""
     now = time.monotonic() if now is None else now
+    from ..fleet.drone_pads import sync_pad_exclusions
+
+    await sync_pad_exclusions()
     threshold = float(settings_store.value["unattended_threshold_s"])
     has_gui_clients = bool(_gui_clients)
     if not has_gui_clients:
@@ -569,6 +572,7 @@ def robot_state(robot: Any) -> dict[str, Any]:
     # navigation frame its component registration places.
     state["navigation_transform"] = {"x": tx, "y": ty, "z": tz, "yaw": yaw}
     state["pose"] = to_world(state["pose"])
+    state["pad_exclusions"] = [to_world(zone) for zone in state["pad_exclusions"]]
     if state["goal"]:
         state["goal"] = to_world(state["goal"])
     for path_name in ("planned_path", "global_planned_path", "local_planned_path"):

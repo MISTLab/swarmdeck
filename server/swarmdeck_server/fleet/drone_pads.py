@@ -1,0 +1,226 @@
+"""Fleet-owned drone-pad exclusions, expressed in each ground robot's navigation frame.
+
+Simulation placements are surveyed by construction. Hardware requires the same
+component/solution as the drone's Home, or an explicit operator mark in
+``map.drone_pads``. No inferred/nearest-frame links are used.
+"""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+from adapters.landing_ground import takeoff_clearance_radius
+from adapters.drone_config import DroneConfig
+from autonomy.live_mapping import compatible_solution_orders
+from swarmdeck_ros.src.swarmdeck_sim.scenario.spawn_fleet import (
+    MGG_SIZE_EXTENSION_M,
+    ROBOT_PROFILES,
+    robot_types,
+)
+
+AUTHORITY_FIELDS = (
+    "mission_id",
+    "component_id",
+    "solution_order",
+    "robot_map_epoch",
+    "navigation_frame",
+    "T_component_navigation",
+)
+
+
+def platform_spec(name):
+    return ROBOT_PROFILES.get(name) or next(
+        (spec for spec in ROBOT_PROFILES.values() if spec.robot_type == name), None
+    )
+
+
+def pad_reach(drone, ground, fleet=None):
+    flight = DroneConfig.from_session(
+        fleet, drone.flight, drone.footprint_radius, drone.base_height
+    )
+    clearance = takeoff_clearance_radius(
+        flight.takeoff_height_m, drone.base_height + drone.lidar_z
+    )
+    return (
+        clearance
+        + math.hypot(
+            ground.length + MGG_SIZE_EXTENSION_M, ground.width + MGG_SIZE_EXTENSION_M
+        )
+        / 2.0
+    )
+
+
+def _placement(pose):
+    yaw = float(pose.get("yaw", 0.0))
+    c, s = math.cos(yaw), math.sin(yaw)
+    return np.array(
+        [
+            [c, -s, 0, pose.get("x", 0)],
+            [s, c, 0, pose.get("y", 0)],
+            [0, 0, 1, pose.get("z", 0)],
+            [0, 0, 0, 1],
+        ],
+        dtype=float,
+    )
+
+
+def _linked(first, second):
+    return (
+        first
+        and second
+        and first["mission_id"] == second["mission_id"]
+        and first["component_id"] == second["component_id"]
+        and compatible_solution_orders(
+            first["solution_order"], second["solution_order"]
+        )
+    )
+
+
+def pad_exclusions(config, robots, robot_id):
+    """A whole-set replacement; an empty set explicitly withdraws every pad."""
+    robot = robots[robot_id]
+    live = robot.live_mapping
+    frame = (
+        live.get("navigation_frame", f"{robot_id}/odom") if live else f"{robot_id}/odom"
+    )
+    message = {
+        "type": "pad_exclusions",
+        "frame": frame,
+        "authority": (
+            {key: live[key] for key in AUTHORITY_FIELDS}
+            if live and all(key in live for key in AUTHORITY_FIELDS)
+            else None
+        ),
+        "zones": [],
+    }
+    ground = platform_spec(robot.robot_type)
+    fleet = config.get("fleet") or {}
+    if (
+        ground is None
+        or ground.flight
+        or (fleet.get("drone") or {}).get("pad_exclusion_enabled") is False
+    ):
+        return message
+    starts = (config.get("map") or {}).get("start_poses") or {}
+    count = int(fleet.get("robot_count", 0))
+    prefix = fleet.get("robot_prefix", "robot_")
+    specs = {rid: platform_spec(r.robot_type) for rid, r in robots.items()}
+    specs.update(
+        {
+            f"{prefix}{i}": platform_spec(name)
+            for i, name in enumerate(robot_types(fleet, count, prefix))
+        }
+    )
+    marks = (config.get("map") or {}).get("drone_pads") or []
+    for drone_id, drone in specs.items():
+        if drone is None or drone.flight is None:
+            continue
+        center = None
+        # Known simulation world, independent of C-SLAM and drone connectivity.
+        if count and drone_id in starts and robot_id in starts:
+            world_navigation = (
+                np.eye(4)
+                if robot.coordinate_frame == "merged"
+                else _placement(starts[robot_id])
+            )
+            center = np.linalg.solve(
+                world_navigation, _placement(starts[drone_id])[:, 3]
+            )[:3]
+            message["authority"] = None
+        else:
+            source = robots.get(drone_id)
+            drone_live = source.live_mapping if source else None
+            if _linked(live, drone_live) and drone_live.get("home"):
+                center = (
+                    np.linalg.solve(
+                        np.asarray(live["T_component_navigation"]),
+                        np.asarray(drone_live["T_component_navigation"])
+                        @ np.asarray(drone_live["home"]["T_navigation_home"]),
+                    )[:, 3]
+                )[:3]
+            # Explicit operator marks take precedence over an automatically found Home.
+            for mark in marks:
+                if mark.get("drone_id") != drone_id:
+                    continue
+                source = robots.get(mark.get("robot_id"))
+                if source is None:
+                    continue
+                source_live = source.live_mapping
+                source_frame = (
+                    source_live["navigation_frame"]
+                    if source_live
+                    else f"{source.robot_id}/odom"
+                )
+                if source_live is not None and mark.get("frame") != source_frame:
+                    continue
+                point = np.asarray([*mark["center"], 1.0], dtype=float)
+                if point.shape != (4,) or not np.all(np.isfinite(point)):
+                    raise ValueError("invalid drone pad centre")
+                if source.robot_id == robot_id:
+                    center = point[:3]
+                    message["frame"] = mark["frame"]
+                elif _linked(live, source_live):
+                    center = (
+                        np.linalg.solve(
+                            np.asarray(live["T_component_navigation"]),
+                            np.asarray(source_live["T_component_navigation"]) @ point,
+                        )
+                    )[:3]
+        if center is not None and np.all(np.isfinite(center)):
+            message["zones"].append(
+                {
+                    "drone_id": drone_id,
+                    "center": center.tolist(),
+                    "radius_m": pad_reach(drone, ground, fleet),
+                }
+            )
+    return message
+
+
+async def sync_pad_exclusions(state=None):
+    """Apply the fleet's current frame links, even with no GUI connected."""
+    if state is None:
+        from ..api import state
+    for robot_id, robot in list(state.registry.robots.items()):
+        command = pad_exclusions(state.CONFIG, state.registry.robots, robot_id)
+        robot.pad_exclusions = [
+            {
+                "drone_id": z["drone_id"],
+                "x": z["center"][0],
+                "y": z["center"][1],
+                "z": z["center"][2],
+                "radius_m": z["radius_m"],
+            }
+            for z in command["zones"]
+        ]
+        ground = platform_spec(robot.robot_type)
+        if command != robot.pad_command and (
+            command["zones"]
+            or robot.pad_command is not None
+            or (ground is not None and ground.flight is None)
+        ):
+            if await state.registry.send(robot_id, command):
+                robot.pad_command = command
+        inside = any(
+            math.hypot(robot.pose["x"] - z["x"], robot.pose["y"] - z["y"])
+            <= z["radius_m"]
+            for z in robot.pad_exclusions
+        )
+        aid = f"drone_pad_{robot_id}"
+        if (
+            robot.online
+            and robot.pad_retrying
+            and inside
+            and robot.exploration_status == "waiting"
+        ):
+            await state.raise_alert(
+                aid,
+                "warn",
+                "drone_pad",
+                f"{robot_id} is inside the drone pad zone and has no way out yet; retrying",
+                robot_id,
+            )
+        elif aid in state._alerts:
+            await state.clear_alert(aid)

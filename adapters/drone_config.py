@@ -141,6 +141,7 @@ class DroneConfig:
     # adapters/ego_link.py: "legacy" until the EGO pin carries lane
     # ego-exec's ordered commands, then "ordered".
     ego_commands: str = "legacy"
+    pad_exclusion_enabled: bool = True
     battery: BatteryConfig = field(default_factory=BatteryConfig)
 
     def __post_init__(self) -> None:
@@ -211,6 +212,9 @@ class DroneConfig:
     ) -> "DroneConfig":
         block = dict((fleet_cfg or {}).get("drone") or {})
         battery_block = dict(block.pop("battery", None) or {})
+        pad_enabled = block.pop("pad_exclusion_enabled", True)
+        if not isinstance(pad_enabled, bool):
+            raise ValueError("fleet.drone.pad_exclusion_enabled must be true/false")
         numbers = (
             "climb_mps",
             "descent_mps",
@@ -259,6 +263,7 @@ class DroneConfig:
         else:
             extra_text = {}
         return cls(
+            pad_exclusion_enabled=pad_enabled,
             cruise_mps=float(flight_spec.cruise_mps),
             max_mps=float(flight_spec.max_mps),
             height_band_m=band,

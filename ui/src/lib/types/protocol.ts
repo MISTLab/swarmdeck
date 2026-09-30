@@ -146,7 +146,14 @@ export interface ExplorationCoordination {
   completion: 'unknown' | 'incomplete' | 'complete';
 }
 
+export interface PadExclusion extends Point {
+  drone_id: string;
+  /** Already body-inflated centre-line reach, metres. */
+  radius_m: number;
+}
+
 export interface RobotState extends Stamps {
+  pad_exclusions?: PadExclusion[];
   type: 'robot_state';
   robot_id: string;
   robot_type: string;
