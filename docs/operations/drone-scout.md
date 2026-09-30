@@ -1129,8 +1129,14 @@ chosen; once it has left, ray clearing frees the pad.
   alerts `no_home_site` "No safe landing site at home (…); holding over
   the pad". It lands as soon as a site appears.
 - At the critical level (60 s left) it makes an emergency landing on the
-  nearest safe site within 3 m, alerting `no_recharge` "… no recharge will
-  follow", or in place if there is none.
+  nearest safe site within 3 m that it can reach flying level, alerting
+  `no_recharge` "… no recharge will follow". It lands in place if there is
+  none. The approach is checked at the drone's current altitude: the body
+  (footprint radius + 0.2 m) swept along the straight line, from 0.2 m under
+  its underside to 0.2 m over it, must meet no remembered hit and no return
+  of the live scan. The drone then flies there level, holding its altitude,
+  and descends only once over the site. If it is not there within 10 s
+  (`EMERGENCY_APPROACH_S`), it descends where it is (review r0 C1).
 - Any touchdown more than 1 m from home alerts `no_recharge` "Landed N m
   from home …: no recharge"; it stays until the next take-off.
 - An operator stop ends the hold, as it ends a return.

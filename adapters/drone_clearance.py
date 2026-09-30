@@ -459,3 +459,35 @@ def takeoff_space_clear(
     )
     near &= hits[:, 2] <= ground_z + height_m + 0.5
     return not bool(np.any(near))
+
+
+# A critical landing's level approach (review r0 C1) keeps the drone's body
+# (footprint_radius) this clear of every point, and its underside this much
+# above anything under it.
+APPROACH_MARGIN_M = 0.2
+
+
+def level_approach_clear(points, start, end_xy, radius_m, below_m, above_m) -> bool:
+    """No point within `radius_m` horizontally of the straight segment from
+    `start` (x, y, z) to `end_xy`, between `below_m` under and `above_m`
+    over the start's height: the space a level flight there sweeps."""
+    if points is None:
+        return True
+    points = np.asarray(points, dtype=float).reshape(-1, 3)
+    if not len(points):
+        return True
+    x, y, z = (float(v) for v in start)
+    band = (points[:, 2] >= z - below_m) & (points[:, 2] <= z + above_m)
+    candidates = points[band, :2]
+    if not len(candidates):
+        return True
+    a = np.array([x, y])
+    ab = np.asarray(end_xy, dtype=float) - a
+    length2 = float(ab @ ab)
+    t = (
+        np.clip(((candidates - a) @ ab) / length2, 0.0, 1.0)
+        if length2 > 0.0
+        else np.zeros(len(candidates))
+    )
+    distance = np.linalg.norm(candidates - (a + t[:, None] * ab), axis=1)
+    return not bool(np.any(distance <= radius_m))

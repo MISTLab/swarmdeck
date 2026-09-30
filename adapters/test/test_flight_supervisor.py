@@ -1082,3 +1082,57 @@ def test_a_blocked_return_is_only_from_flying():
     sup = supervisor()
     assert sup.blocked_return(inputs(0.0), "x") == []
     assert sup.state == LANDED
+
+
+# Fix round 1, C1: a critical landing on a site away from the drone first
+# flies there level, at its altitude, then descends vertically over it.
+
+
+def critical_away(sup, t, away=LandingCheck(True, 1.6, 0.0, 0.0)):
+    sup.route_finished(returned(sup, t), "return_home", True, UNSAFE_HOME)
+    sup.battery.charge = 0.02
+    return sup.tick(
+        inputs(
+            t + 6,
+            pose=(0.0, 0, 1.3, 0),
+            armed=True,
+            home_site=UNSAFE_HOME,
+            away_site=away,
+        )
+    )
+
+
+def test_a_critical_landing_away_holds_its_altitude_until_over_the_site():
+    sup = supervisor()
+    t = fly(sup)
+    critical_away(sup, t)
+    x, now, heights = 0.0, t + 6, []
+    for _ in range(20):
+        now += 0.2
+        x = min(1.6, x + 0.2)
+        actions = sup.tick(inputs(now, pose=(x, 0, 1.3, 0), armed=True))
+        hold = holds(actions)[0]
+        assert (hold.x, hold.y) == (1.6, 0.0)
+        heights.append((x, hold.z))
+    approaching = [z for x, z in heights if 1.6 - x > 0.2]
+    over = [z for x, z in heights if 1.6 - x <= 0.2]
+    assert approaching and all(z == pytest.approx(1.3) for z in approaching)
+    assert over[-1] < 1.3 - 0.1  # descending, vertically over the site
+
+
+def test_an_approach_that_never_arrives_descends_in_place():
+    from adapters.flight_supervisor import EMERGENCY_APPROACH_S
+
+    sup = supervisor()
+    t = fly(sup)
+    critical_away(sup, t)
+    now = t + 6
+    while now < t + 6 + EMERGENCY_APPROACH_S + 0.5:
+        now += 0.2
+        actions = sup.tick(inputs(now, pose=(0.3, 0, 1.3, 0), armed=True))
+    hold = holds(actions)[0]
+    assert (hold.x, hold.y) == (0.3, 0.0) and hold.z < 1.3
+    assert (
+        "approach"
+        in next(a for a in sup.alerts() if a.code == "emergency_landing").message
+    )

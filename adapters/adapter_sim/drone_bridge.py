@@ -148,7 +148,9 @@ from adapters.drone_clearance import (
     clear_route,
     cut_route,
     first_wall_crossing,
+    level_approach_clear,
     takeoff_space_clear,
+    APPROACH_MARGIN_M,
 )
 from adapters.landing_ground import GroundPatchMap, LandingCheck, nearest_safe_site
 from adapters.ray_clearing import cast_rays
@@ -753,6 +755,35 @@ class DroneBridge(RobotBridge):
     def _landing_site(self, x: float, y: float):
         return nearest_safe_site(
             self.ground, x, y, self.flight_config.footprint_radius_m
+        )
+
+    def _approach_clear(self, start, site) -> bool:
+        """The level flight from `start` (x, y, z) to over `site` sweeps no
+        remembered hit and no return of the live scan (review r0 C1)."""
+        config = self.flight_config
+        for points in (self.obstacles._hits, self._latest_points):
+            if not level_approach_clear(
+                points,
+                start,
+                (site.x, site.y),
+                config.footprint_radius_m + APPROACH_MARGIN_M,
+                config.base_height_m + APPROACH_MARGIN_M,
+                APPROACH_MARGIN_M,
+            ):
+                return False
+        return True
+
+    def _away_landing_site(self, x: float, y: float, z: float):
+        """A critical landing's nearest safe site that the drone can reach
+        flying level from where it is (review r0 C1)."""
+
+        def accept(site):
+            if self._approach_clear((x, y, z), site):
+                return None
+            return "the level approach to it is blocked"
+
+        return nearest_safe_site(
+            self.ground, x, y, self.flight_config.footprint_radius_m, accept=accept
         )
 
     def _takeoff_radius_m(self) -> float:
@@ -1430,11 +1461,11 @@ class DroneBridge(RobotBridge):
                 return
             inputs = self._flight_inputs(now)
             if self.supervisor.holding_home:
-                x, y, _z, _yaw = inputs.pose
+                x, y, z, _yaw = inputs.pose
                 inputs = replace(
                     inputs,
                     home_site=self._home_landing_site(),
-                    away_site=self._landing_site(x, y),
+                    away_site=self._away_landing_site(x, y, z),
                 )
             if self.supervisor.state == LANDED:
                 clear = self._space_above_clear(inputs)

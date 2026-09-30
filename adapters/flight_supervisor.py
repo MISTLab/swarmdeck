@@ -59,6 +59,11 @@ TOUCHDOWN_HEIGHT_M = 0.15
 LANDING_STALL_S = 20.0
 LANDING_PROGRESS_M = 0.1
 LANDING_SITE_TOLERANCE_M = 0.2
+# A critical landing on a site away from the drone flies there level at its
+# altitude (the bridge checked that approach, within 3 m) and descends only
+# once over it (review r0 C1); if it is not there within this, it descends
+# where it is. 3 m at the relay's ~1 m/s position tracking, with margin.
+EMERGENCY_APPROACH_S = 10.0
 # A landing descends only once the drone has slowed to this over its site
 # (diag-drone3 §3: the return's landing began at about 2 m/s).
 LANDING_SETTLE_MPS = 0.2
@@ -163,6 +168,9 @@ class FlightSupervisor:
         self._descent_z: float | None = None
         self._descent_since: float | None = None
         self._landing_stalled = False
+        # A critical landing's level approach to its site: the altitude held
+        # and until when (EMERGENCY_APPROACH_S); None when not approaching.
+        self._approach: tuple[float, float] | None = None
         self._resume_exploration = False
         self._relaunch_due = False
         # An operator stop: no automatic relaunch until the next take-off.
@@ -294,6 +302,7 @@ class FlightSupervisor:
         self._resume_exploration = self._resume_exploration or inputs.exploring
         self.operator_task = None
         self._landing_site = (site.x, site.y, site.ground_z)
+        self._approach = None
         self._reset_descent()
         self._machine.go(LANDING, inputs.now)
         return None, [
@@ -579,7 +588,10 @@ class FlightSupervisor:
             site_x, site_y, site_ground = self._landing_site
             if math.hypot(x - site_x, y - site_y) <= LANDING_SITE_TOLERANCE_M:
                 ground = site_ground
+        self._approach = None
         if site is not None:
+            if math.hypot(site.x - x, site.y - y) > LANDING_SITE_TOLERANCE_M:
+                self._approach = (z, inputs.now + EMERGENCY_APPROACH_S)
             x, y, ground = site.x, site.y, site.ground_z
         self._holding_home = False
         self._clear("no_home_site")
@@ -606,6 +618,24 @@ class FlightSupervisor:
         x, y, z, _yaw = inputs.pose
         _sx, _sy, z_set, yaw_set = self._setpoint
         off_site = math.hypot(x - site_x, y - site_y) > LANDING_SITE_TOLERANCE_M
+        if self._approach is not None:
+            altitude, until = self._approach
+            if off_site and inputs.now < until:
+                # Level, at the altitude the approach was checked at.
+                self._reset_descent()
+                return [self._hold(site_x, site_y, altitude, yaw_set)]
+            self._approach = None
+            self._reset_descent()
+            if off_site:
+                self._alert(
+                    "emergency_landing",
+                    "critical",
+                    "Emergency landing: the approach to the site did not "
+                    "arrive in time; landing in place",
+                )
+                self._landing_site = (x, y, None)
+                site_x, site_y, ground = x, y, None
+                off_site = False
         if self._descent_z is None or z <= self._descent_z - LANDING_PROGRESS_M:
             self._descent_z = z
             self._descent_since = inputs.now

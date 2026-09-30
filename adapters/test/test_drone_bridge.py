@@ -599,6 +599,47 @@ def test_a_low_battery_verdict_is_never_overridden_by_a_retry(
     assert "low_battery_return" in [a.code for a in bridge.supervisor.alerts()]
 
 
+def critical_hold_rig(drone_module, sim_module, barrier):
+    """Holding over an unobserved pad at (0, 0), battery critical, the only
+    safe ground 1.4-3.0 m away; a wall at x = 0.9 between if `barrier`."""
+    bridge = make_bridge(drone_module, sim_module, state=RETURNING)
+    bridge.supervisor._holding_home = True
+    bridge.supervisor.battery.charge = 0.02
+    bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "z": 1.3, "yaw": 0.0}
+    xs, ys = np.meshgrid(np.arange(1.4, 3.0, 0.05), np.arange(-1.0, 1.0, 0.05))
+    bridge.ground.add_points(
+        np.column_stack([xs.ravel(), ys.ravel(), np.zeros(xs.size)]), (0, 0, 1.3)
+    )
+    if barrier:
+        ys, zs = np.meshgrid(np.arange(-1.5, 1.5, 0.05), np.arange(0.0, 2.5, 0.05))
+        wall = np.column_stack([np.full(ys.size, 0.9), ys.ravel(), zs.ravel()])
+        bridge.obstacles.add_points(wall, (0.0, 0.0, 1.3))
+        bridge._latest_points = wall
+    return bridge
+
+
+def test_a_critical_landing_flies_to_a_site_it_can_reach_level(
+    drone_module, sim_module
+):
+    bridge = critical_hold_rig(drone_module, sim_module, barrier=False)
+    bridge._flight_tick()
+    sup = bridge.supervisor
+    assert sup.state == drone_module.EMERGENCY_LANDING
+    assert sup._landing_site[0] > 1.3
+
+
+def test_a_barrier_on_the_approach_makes_a_critical_landing_vertical(
+    drone_module, sim_module
+):
+    """Review r0 C1: the approach at the current altitude is checked; with
+    a wall across it the drone descends in place instead."""
+    bridge = critical_hold_rig(drone_module, sim_module, barrier=True)
+    bridge._flight_tick()
+    sup = bridge.supervisor
+    assert sup.state == drone_module.EMERGENCY_LANDING
+    assert sup._landing_site[:2] == (0.0, 0.0)
+
+
 def test_a_failed_flight_route_during_exploration_arms_no_ground_escape(
     drone_module, sim_module
 ):
