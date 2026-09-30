@@ -590,3 +590,23 @@ def test_a_landing_whose_battery_stays_low_is_still_flagged():
         swapped(state(40, "robot_4", 0.0, flight("landed")), 19.4),
     ]
     assert report.drone_flags(run, "robot_4")["landed_without_recharge"]
+
+
+def test_an_instant_swap_after_a_short_flight_is_a_recharge():
+    """Review r1 M3: landed at 99.8 % and swapped to 100 %: an increase to
+    full charge on the ground, whatever it started from."""
+    run = [
+        swapped(state(0, "robot_4", 0.0, flight("flying")), 99.8),
+        swapped(state(10, "robot_4", 0.0, flight("landed")), 100.0),
+        swapped(state(12, "robot_4", 0.0, flight("taking_off")), 100.0),
+    ]
+    assert report.drone_flags(run, "robot_4")["landed_without_recharge"] == []
+    assert report.relaunched_after_recharge(run, "robot_4")
+
+
+def test_a_full_battery_that_never_drained_is_no_recharge():
+    run = [
+        swapped(state(0, "robot_4", 0.0, flight("flying")), 100.0),
+        swapped(state(10, "robot_4", 0.0, flight("landed")), 100.0),
+    ]
+    assert report.drone_flags(run, "robot_4")["landed_without_recharge"]

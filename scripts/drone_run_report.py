@@ -173,19 +173,21 @@ def landings(records, robot_id) -> list[dict]:
     return out
 
 
-# A battery at or over this on the ground has been recharged: with
-# `recharge_s` 0 the swap is instant, the battery full at touchdown and no
-# countdown ever recorded (review r0 M1).
-SWAPPED_PCT = 99.5
+# Full charge as recorded (battery_pct, rounded to 0.1 %). A battery that
+# rises to it on the ground after a landing has been recharged: with
+# `recharge_s` 0 the swap is instant and no countdown is ever recorded
+# (review r0 M1), from any charge below full (r1 M3).
+FULL_PCT = 99.95
 
 
 def _swapped(flight, before_pct) -> bool:
-    """A battery full on the ground after landing lower: an instant swap."""
+    """A battery risen to full on the ground after landing lower."""
     pct = flight.get("battery_pct")
     return (
         isinstance(pct, (int, float))
         and isinstance(before_pct, (int, float))
-        and pct >= SWAPPED_PCT > before_pct
+        and pct >= FULL_PCT
+        and pct > before_pct
     )
 
 
