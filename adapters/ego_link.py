@@ -24,8 +24,11 @@ Two implementations of one small interface (`send_goal`, `cancel`,
   state is a goal's only when its goal sequence is the goal's, the state is
   not INIT (waiting for odometry), and no cancel sent after the goal has
   been applied; a cancel counts once `command_sequence` has reached it.
-  Sequences start at the wall clock in nanoseconds, so an adapter restart
-  never reuses one a running EGO has seen. A command sequence that falls
+  Sequences come from a `SequenceStore`: a high-watermark persisted in the
+  adapter's state directory, reserved a block ahead of use, and seeded from
+  the larger of it and the wall clock in nanoseconds. So an adapter restart
+  never reuses a sequence a surviving EGO has seen, even after a crash or
+  a clock rollback (review r0 I4). A command sequence that falls
   (to 0: EGO restarted) is a new planner session: `take_session_reset`
   tells the bridge, once, to send the current goal again.
 
@@ -35,6 +38,8 @@ No ROS here: the bridge passes publishing callables and message types in.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
+from pathlib import Path
 import time
 
 from adapters.drone_config import EGO_COMMANDS as EGO_COMMANDS
@@ -85,6 +90,54 @@ class OrderedGoal:
     sequence: int
 
 
+def _write_atomically(path: Path, text: str) -> None:
+    """Replace `path` with `text`, durably: a crash leaves the old or the
+    new content, never a torn one, and the new content is on disk."""
+    temporary = path.with_name(path.name + ".tmp")
+    with open(temporary, "w") as stream:
+        stream.write(text)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, path)
+    directory = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+class SequenceStore:
+    """Ordered EGO command sequences that survive adapter restarts.
+
+    `path` holds a high-watermark: every sequence ever issued is below it.
+    Sequences are taken from blocks of `block`; a block's end is written to
+    `path` (durably) before its first sequence is used, so a crash at any
+    point leaves the watermark above everything issued. A new store starts
+    at the larger of the watermark and `clock()` (nanoseconds): above every
+    earlier adapter's sequences whatever the clock did since. A block of
+    10^6 at the few commands a second a drone sends is written about once
+    a day of flight."""
+
+    def __init__(self, path, block: int = 10**6, clock=time.time_ns) -> None:
+        self.path = Path(path)
+        self.block = int(block)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        persisted = 0
+        if self.path.exists():
+            # Unreadable means the watermark is unknown: refuse to guess.
+            persisted = int(self.path.read_text().strip())
+        self._next = max(persisted, int(clock()))
+        self._limit = self._next
+
+    def take(self) -> int:
+        if self._next >= self._limit:
+            self._limit = self._next + self.block
+            _write_atomically(self.path, str(self._limit))
+        sequence = self._next
+        self._next += 1
+        return sequence
+
+
 def command_state_fields(msg) -> tuple[int, int, str]:
     """(command sequence applied, goal sequence applied, FSM state) of a
     `traj_utils/CommandState`; its field names in one place."""
@@ -92,12 +145,12 @@ def command_state_fields(msg) -> tuple[int, int, str]:
 
 
 class OrderedEgoLink:
-    def __init__(
-        self, publish_command, command_type, first_sequence: int | None = None
-    ) -> None:
+    def __init__(self, publish_command, command_type, sequences) -> None:
+        """`sequences`: where command sequences come from (`take()`), a
+        SequenceStore in the bridge."""
         self._publish = publish_command
         self._command_type = command_type
-        self._next = time.time_ns() if first_sequence is None else first_sequence
+        self._sequences = sequences
         self._last_cancel = 0
         self._reset = False
         self.state: str | None = None
@@ -118,8 +171,7 @@ class OrderedEgoLink:
         return reset
 
     def _command(self, kind, pose=None) -> int:
-        sequence = self._next
-        self._next += 1
+        sequence = self._sequences.take()
         msg = self._command_type()
         msg.sequence = sequence
         msg.command = kind

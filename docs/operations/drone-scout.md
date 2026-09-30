@@ -171,8 +171,13 @@ next two routes were failed on that and exploration was blocked. So:
   commands (the fork's `src/planner/plan_manage/test/README.commands.md`):
   one reliable keep-all `traj_utils/PlannerCommand` publisher on `command`
   (`sequence`, `command` GOAL=1 or CANCEL=2, `goal`), goals and cancels
-  from one strictly increasing sequence that starts at the wall clock in
-  nanoseconds, so an adapter restart never reuses one; and
+  from one strictly increasing sequence. The issued high-watermark is kept
+  in `$SWARMDECK_ADAPTER_STATE_DIR/<robot>-ego-sequence` (default
+  `/app/sessions/adapter-state`, the host's `sessions/adapter-state`). It is
+  written durably a block of 10^6 ahead of use, and a restart starts at the
+  larger of it and the wall clock in nanoseconds. So neither a crash nor a
+  clock rollback makes an adapter restart reuse a sequence a surviving EGO
+  has applied (review r0 I4). And
   `traj_utils/CommandState` on `planning/command_state` (reliable,
   transient-local: `command_sequence` applied, `goal_sequence` applied,
   `state`). A state counts for a goal only when its goal sequence is the

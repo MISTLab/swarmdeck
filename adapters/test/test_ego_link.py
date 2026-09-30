@@ -64,9 +64,20 @@ class Command:
         self.goal = None
 
 
+class Counter:
+    """An in-memory sequence source, for these tests."""
+
+    def __init__(self, start):
+        self.next = start
+
+    def take(self):
+        self.next += 1
+        return self.next - 1
+
+
 def ordered(start=100):
     sent = []
-    link = OrderedEgoLink(sent.append, Command, first_sequence=start)
+    link = OrderedEgoLink(sent.append, Command, Counter(start))
     return link, sent
 
 
@@ -88,14 +99,63 @@ def test_ordered_goals_and_cancels_share_one_increasing_sequence():
     assert (goal.sequence, cancel, second.sequence) == (100, 101, 102)
 
 
-def test_the_first_sequence_is_above_any_an_earlier_adapter_issued():
-    """An adapter restart must not reuse a sequence the running EGO has
-    seen: the counter starts at the wall clock in nanoseconds."""
-    import time
+def test_an_adapter_restart_after_a_clock_rollback_never_reuses_a_sequence(
+    tmp_path,
+):
+    """Review r0 I4: sequences seeded from the wall clock fell below those
+    a surviving EGO had applied once the clock went back. The issued
+    high-watermark persists, reserved a block ahead of use."""
+    from adapters.ego_link import SequenceStore
 
-    before = time.time_ns()
-    link = OrderedEgoLink(lambda _msg: None, Command)
-    assert link.send_goal("a").sequence >= before
+    path = tmp_path / "robot_4-ego-sequence"
+    first = SequenceStore(path, block=1000, clock=lambda: 5_000_000)
+    issued = [first.take() for _ in range(1500)]
+    # The clock is corrected backwards; the adapter restarts, EGO does not.
+    second = SequenceStore(path, block=1000, clock=lambda: 1_000)
+    assert second.take() > max(issued)
+
+
+def test_a_crash_right_after_a_use_never_reuses_it(tmp_path):
+    """The block is written to disk before its first sequence is used."""
+    from adapters.ego_link import SequenceStore
+
+    path = tmp_path / "seq"
+    store = SequenceStore(path, block=10**6, clock=lambda: 7)
+    used = store.take()
+    assert int(path.read_text()) > used  # on disk before it was returned
+    # A crash now: nothing else was written.
+    assert SequenceStore(path, block=10**6, clock=lambda: 0).take() > used
+
+
+def test_the_store_writes_once_per_block(tmp_path, monkeypatch):
+    from adapters import ego_link
+
+    writes = []
+    real = ego_link._write_atomically
+    monkeypatch.setattr(
+        ego_link,
+        "_write_atomically",
+        lambda path, text: writes.append(text) or real(path, text),
+    )
+    store = ego_link.SequenceStore(tmp_path / "seq", block=3, clock=lambda: 100)
+    assert [store.take() for _ in range(7)] == list(range(100, 107))
+    assert writes == ["103", "106", "109"]
+
+
+def test_a_new_store_starts_at_the_clock_when_it_is_ahead(tmp_path):
+    from adapters.ego_link import SequenceStore
+
+    path = tmp_path / "seq"
+    SequenceStore(path, block=10, clock=lambda: 50).take()
+    assert SequenceStore(path, block=10, clock=lambda: 10**12).take() == 10**12
+
+
+def test_the_bridge_links_the_ordered_commands_to_a_persistent_store():
+    from adapters.ego_link import SequenceStore
+
+    link, _sent = ordered()
+    assert hasattr(link._sequences, "take")
+    assert SequenceStore.__init__.__defaults__[0] == 10**6
 
 
 def test_ordered_state_counts_only_for_its_own_goal_and_an_active_state():

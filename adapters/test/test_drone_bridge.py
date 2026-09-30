@@ -254,7 +254,9 @@ def test_a_route_sent_while_ego_grinds_the_previous_goal_is_resent_not_failed(
     assert bridge.nav_status == "active" and bridge._goal_handle._taken
 
 
-def test_the_session_picks_the_link_to_ego(drone_module, sim_module, monkeypatch):
+def test_the_session_picks_the_link_to_ego(
+    drone_module, sim_module, monkeypatch, tmp_path
+):
     """Legacy goal/cancel topics by default; lane ego-exec's ordered
     command topic and command state when the session asks for them, with
     the messages imported only then."""
@@ -273,8 +275,12 @@ def test_the_session_picks_the_link_to_ego(drone_module, sim_module, monkeypatch
     monkeypatch.setitem(sys.modules, "traj_utils", SimpleNamespace(msg=messages))
     monkeypatch.setitem(sys.modules, "traj_utils.msg", messages)
     bridge.flight_config = replace(bridge.flight_config, ego_commands="ordered")
+    monkeypatch.setenv("SWARMDECK_ADAPTER_STATE_DIR", str(tmp_path))
     node = MagicMock()
     link = bridge._create_ego_link(node, "/robot_4")
+    # The issued high-watermark is kept in the adapter's state directory.
+    link.send_goal("pose")
+    assert (tmp_path / "robot_4-ego-sequence").exists()
     assert isinstance(link, OrderedEgoLink)
     assert node.create_publisher.call_args.args[:2] == (
         messages.PlannerCommand,
@@ -361,7 +367,10 @@ def test_an_ego_restart_re_sends_the_route_goal_with_a_fresh_sequence(
     bridge = make_bridge(drone_module, sim_module)
     sent = []
     command = type("Command", (), {"GOAL": 1, "CANCEL": 2})
-    bridge.ego_link = OrderedEgoLink(sent.append, command, first_sequence=10)
+    from itertools import count
+
+    sequences = SimpleNamespace(take=count(10).__next__)
+    bridge.ego_link = OrderedEgoLink(sent.append, command, sequences)
     del bridge._send_ego_goal
     bridge._pose_msg = lambda x, y, z, yaw: (x, y, z)
     bridge.follow_path(plan())

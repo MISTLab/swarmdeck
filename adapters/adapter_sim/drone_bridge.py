@@ -92,6 +92,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 import math
+import os
+from pathlib import Path
 import threading
 import time
 
@@ -117,7 +119,7 @@ from adapters.drone_config import (
 from adapters.drone_teleop import TeleopSetpoint, teleop_command
 from adapters.drone_retreat import BreadcrumbRetreat
 from adapters.drone_blocked import HOLD, RETRY, RETURN, BlockedExplorationRetry
-from adapters.ego_link import LegacyEgoLink, OrderedEgoLink
+from adapters.ego_link import LegacyEgoLink, OrderedEgoLink, SequenceStore
 from adapters.ego_route import ARRIVED, EGO_STARTING, FAILED, NEXT, EgoRoute
 from adapters.ego_route import MAX_GOAL_RESENDS
 from adapters.ego_route import ego_waypoints, plan_cruise_equivalent_m
@@ -512,7 +514,15 @@ class DroneBridge(RobotBridge):
                     reliability=ReliabilityPolicy.RELIABLE,
                 ),
             )
-            link = OrderedEgoLink(publisher.publish, PlannerCommand)
+            state = Path(
+                os.environ.get("SWARMDECK_ADAPTER_STATE_DIR")
+                or "/app/sessions/adapter-state"
+            )
+            link = OrderedEgoLink(
+                publisher.publish,
+                PlannerCommand,
+                SequenceStore(state / f"{self.id}-ego-sequence"),
+            )
             node.create_subscription(
                 CommandState,
                 f"{ns}/ego/planning/command_state",
