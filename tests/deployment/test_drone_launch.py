@@ -145,6 +145,15 @@ def test_vertical_goal_spacing_fits_the_documented_window_margin(drone_launch):
     assert params["grid_map/window_size_z"] / 2 - 0.5 >= float(spacing[1])
 
 
+def test_the_adapters_short_stop_arrival_is_egos_no_replan_radius(drone_launch):
+    """A scouting route arrives when EGO waits within this of its goal
+    (adapters/ego_route.EGO_NO_REPLAN_M): within it EGO never replans."""
+    from adapters.ego_route import EGO_NO_REPLAN_M
+
+    params = drone_launch.ego_parameters("robot_4", 0, 3.0, 3.0)
+    assert params["fsm/thresh_no_replan_meter"] == EGO_NO_REPLAN_M
+
+
 def test_ground_relative_band_is_opt_in_and_uses_the_drone_config(drone_launch):
     defaults = drone_launch.ego_parameters("robot_0", 0, 3.0, 3.0)
     assert not defaults.get("grid_map/flight_band_enabled", False)

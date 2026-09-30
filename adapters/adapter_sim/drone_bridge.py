@@ -128,7 +128,7 @@ from adapters.drone_blocked import (
 )
 from adapters.ego_link import LegacyEgoLink, OrderedEgoLink, SequenceStore
 from adapters.ego_route import ARRIVED, EGO_STARTING, FAILED, NEXT, EgoRoute
-from adapters.ego_route import MAX_GOAL_RESENDS
+from adapters.ego_route import EGO_NO_REPLAN_M, MAX_GOAL_RESENDS
 from adapters.ego_route import ego_waypoints, plan_cruise_equivalent_m
 from adapters.flight_state import (
     AIRBORNE,
@@ -1969,6 +1969,10 @@ class DroneBridge(RobotBridge):
                 plan.frame_id,
                 time.monotonic(),
                 start=self._route_start(plan.frame_id),
+                # A scouting route arrives where EGO stops short within its
+                # no-replan radius (diag-drone4 §1.2); an operator's goal and
+                # the way home are judged against where they were asked for.
+                settled_arrival_m=EGO_NO_REPLAN_M if objective == "explore" else None,
             )
             self._goal_handle = route
             self._route_objective = objective
@@ -2193,6 +2197,7 @@ class DroneBridge(RobotBridge):
                 (pose["x"], pose["y"], pose.get("z", 0.0)),
                 self._ego_state,
                 self._ego_goal_current(),
+                self._speed_mps(now),
             )
             if outcome == NEXT:
                 if route.index == index and route.resends > resends:
@@ -2206,6 +2211,12 @@ class DroneBridge(RobotBridge):
                 self._finish_route("succeeded", generation)
             elif outcome == FAILED:
                 self._finish_route("failed", generation, route.failure_reason())
+
+    def _speed_mps(self, now: float) -> float | None:
+        """The drone's 3D speed from fresh odometry, None without it."""
+        if self._odom_at is None or now - self._odom_at > ODOMETRY_STALE_S:
+            return None
+        return math.hypot(*self._velocity)
 
     def _occupied_start_tick(self, now: float, generation: int) -> None:
         pose = self.map_pose()

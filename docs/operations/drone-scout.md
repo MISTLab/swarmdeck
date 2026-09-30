@@ -167,6 +167,17 @@ next two routes were failed on that and exploration was blocked. So:
   6 s after its last sending fails as "did not take the goal" (15 s in
   all, inside the 20 s stall window). Re-sends never send a cancel: a
   cancel could overtake them.
+- A scouting route arrives where EGO stops short (diag-drone4 §1.2): EGO's
+  B-spline has a free end held by a soft terminal cost, and a leg shorter
+  than `fsm/thresh_replan_time` (1 s) is never replanned, so EGO went to
+  `WAIT_TARGET` 0.5-1.4 m short and every re-send stopped short again
+  (74 re-sends in run drone-r2, about 4 min of hovering). `WAIT_TARGET`
+  for the route's final goal, taken and attributed to it, within EGO's
+  `fsm/thresh_no_replan_meter` (1 m, `EGO_NO_REPLAN_M`), with the drone
+  slower than 0.2 m/s (`EGO_SETTLED_MPS`), is arrival. Operator goals and
+  the way home still arrive within `EGO_ARRIVAL_M` (0.5 m). EGO's
+  clearance is unchanged; the next scouting plan starts from wherever the
+  drone stopped.
 - `fleet.drone.ego_commands: ordered` switches to lane ego-exec's ordered
   commands (the fork's `src/planner/plan_manage/test/README.commands.md`):
   one reliable keep-all `traj_utils/PlannerCommand` publisher on `command`

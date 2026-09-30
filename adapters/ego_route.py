@@ -35,6 +35,20 @@ or has dropped (WAIT_TARGET after taking it, short of arrival: a late
 cancel, say), is re-sent every `plan_timeout_s`, at most MAX_GOAL_RESENDS
 times per goal; a hand-off starts the count again. A goal still not taken
 2 x `plan_timeout_s` after its last sending fails as not taken.
+
+Stopping short (diag-drone4 §1.2, run drone-r2): EGO's B-spline has a free
+end, pulled towards the goal by a soft terminal cost (bspline_optimizer.cpp
+`rebound_optimize`, "Free end") against smoothness and obstacle distance,
+so a short leg's trajectory ends short of the goal, the more so when the
+goal is inside EGO's inflated map. EGO replans only after
+`fsm/thresh_replan_time` (1 s) and never within `fsm/thresh_no_replan_meter`
+(1 m) of the goal; 128 of 147 trajectories ended within 1 s, so EGO went to
+WAIT_TARGET wherever the spline ended, 0.5-1.4 m short, and every re-send
+stopped short again (74 re-sends, about 4 min of hovering). A route built
+with `settled_arrival_m` (scouting: EGO_NO_REPLAN_M) arrives when EGO waits
+for its final goal (taken, and EGO's state is this goal's) within that
+distance and the drone has settled below EGO_SETTLED_MPS. Only arrival is
+judged differently; EGO's clearance is untouched.
 """
 
 from __future__ import annotations
@@ -58,6 +72,11 @@ EGO_GOAL_STEP_M = 3.0
 # 3 + 3 + 3 + 6 = 15 s, inside the 20 s stall window.
 MAX_GOAL_RESENDS = 3
 EGO_WAITING = "WAIT_TARGET"
+# EGO's fsm/thresh_no_replan_meter (deploy/drone/drone.launch.py): within it
+# EGO never replans towards the goal, so a trajectory ending there is final.
+EGO_NO_REPLAN_M = 1.0
+# The drone has stopped where EGO's trajectory ended: slower than this.
+EGO_SETTLED_MPS = 0.2
 TRAJECTORY_FAILED_REASON = (
     "trajectory failed: EGO-Planner found no collision-free trajectory for "
     "{seconds:.0f} s; replanning"
@@ -190,6 +209,7 @@ class EgoRoute:
         start=None,
         stall_s: float = 20.0,
         progress_m: float = 0.5,
+        settled_arrival_m: float | None = None,
     ) -> None:
         if not waypoints:
             raise ValueError("an EGO route needs at least one waypoint")
@@ -200,6 +220,9 @@ class EgoRoute:
         self.frame_id = frame_id
         self.handoff_m = handoff_m
         self.arrival_m = arrival_m
+        # EGO waiting for the final goal this close, the drone settled, is
+        # arrival too (see the module docstring); None: arrival_m only.
+        self.settled_arrival_m = settled_arrival_m
         self.plan_timeout_s = plan_timeout_s
         self.stall_s = stall_s
         self.progress_m = progress_m
@@ -228,11 +251,17 @@ class EgoRoute:
         return self._reason
 
     def observe(
-        self, now: float, position, fsm_state: str | None, current: bool = True
+        self,
+        now: float,
+        position,
+        fsm_state: str | None,
+        current: bool = True,
+        speed_mps: float | None = None,
     ) -> str:
         """CONTINUE, NEXT (send `target()` to EGO: the next goal, or the same
         one again), ARRIVED or FAILED. `current`: EGO's state is about this
-        goal (adapters/ego_link.py)."""
+        goal (adapters/ego_link.py). `speed_mps`: the drone's speed, None
+        when unknown (never settled)."""
         if fsm_state == EGO_STARTING:
             return self._observe_starting(now)
         self._starting_since = None
@@ -268,6 +297,8 @@ class EgoRoute:
         if self.is_final():
             if distance <= self.arrival_m:
                 return ARRIVED
+            if self._stopped_short_within(distance, state, speed_mps):
+                return ARRIVED
         else:
             following = self.waypoints[self.index + 1]
             if (
@@ -283,6 +314,19 @@ class EgoRoute:
         if self._stalled(now) == FAILED:
             return FAILED
         return self._resend_if_due(now)
+
+    def _stopped_short_within(self, distance, state, speed_mps) -> bool:
+        """EGO has finished its trajectory for this goal (WAIT_TARGET after
+        taking it, the state this goal's) within settled_arrival_m, and the
+        drone has stopped there."""
+        return (
+            self.settled_arrival_m is not None
+            and state == EGO_WAITING
+            and self._taken
+            and distance <= self.settled_arrival_m
+            and speed_mps is not None
+            and speed_mps < EGO_SETTLED_MPS
+        )
 
     def goal_sent_again(self, now: float) -> None:
         """The bridge sent the current goal again on its own (a new EGO

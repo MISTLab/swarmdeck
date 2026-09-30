@@ -7,6 +7,8 @@ import pytest
 from adapters.ego_route import (
     ARRIVED,
     CONTINUE,
+    EGO_NO_REPLAN_M,
+    EGO_SETTLED_MPS,
     FAILED,
     NEXT,
     MAX_GOAL_RESENDS,
@@ -84,6 +86,72 @@ def test_the_end_is_reached_within_the_arrival_tolerance():
     r.observe(1.0, (3.0, 0.0, 1.0), "EXEC_TRAJ")
     assert r.observe(2.0, (7.3, 0.0, 1.0), "EXEC_TRAJ") == CONTINUE
     assert r.observe(3.0, (7.7, 0.1, 1.0), "WAIT_TARGET") == ARRIVED
+
+
+def scouting_leg():
+    """A scouting route: EGO waiting within its no-replan radius arrives."""
+    return EgoRoute(
+        ((1.5, 0.0, 1.0),), "robot_4/odom", 0.0, settled_arrival_m=EGO_NO_REPLAN_M
+    )
+
+
+def test_ego_stopped_short_within_its_no_replan_radius_arrives_once_settled():
+    """diag-drone4 §1.2: EGO ended its trajectory 0.5-1.4 m short and sat in
+    WAIT_TARGET; each re-send stopped short again. Within EGO's
+    thresh_no_replan_meter it never replans, so that stop is final."""
+    r = scouting_leg()
+    assert r.observe(0.2, (0.0, 0.0, 1.0), "GEN_NEW_TRAJ", speed_mps=0.0) == CONTINUE
+    assert r.observe(0.5, (0.4, 0.0, 1.0), "EXEC_TRAJ", speed_mps=1.5) == CONTINUE
+    # Still moving where EGO's trajectory ended: not yet.
+    assert r.observe(1.0, (0.6, 0.0, 1.0), "WAIT_TARGET", speed_mps=0.5) == CONTINUE
+    assert (
+        r.observe(1.3, (0.6, 0.0, 1.0), "WAIT_TARGET", speed_mps=EGO_SETTLED_MPS / 2)
+        == ARRIVED
+    )
+    assert r.resends == 0
+
+
+@pytest.mark.parametrize(
+    "why, position, state, current, speed",
+    [
+        ("beyond the no-replan radius", (0.3, 0.0, 1.0), "WAIT_TARGET", True, 0.0),
+        ("EGO's state is another goal's", (0.6, 0.0, 1.0), "WAIT_TARGET", False, 0.0),
+        ("still executing", (0.6, 0.0, 1.0), "EXEC_TRAJ", True, 0.0),
+        ("speed unknown", (0.6, 0.0, 1.0), "WAIT_TARGET", True, None),
+    ],
+)
+def test_a_short_stop_is_arrival_only_when_final_for_this_goal(
+    why, position, state, current, speed
+):
+    r = scouting_leg()
+    assert r.observe(0.2, (0.0, 0.0, 1.0), "EXEC_TRAJ") == CONTINUE
+    assert r.observe(1.0, position, state, current, speed) == CONTINUE, why
+
+
+def test_a_goal_ego_has_not_taken_never_arrives_short():
+    """WAIT_TARGET before EGO took the goal is EGO not having it yet."""
+    r = scouting_leg()
+    assert r.observe(0.5, (0.6, 0.0, 1.0), "WAIT_TARGET", speed_mps=0.0) == CONTINUE
+
+
+def test_only_a_route_built_for_it_arrives_short():
+    """Operator goals and the way home arrive within arrival_m only: they
+    are judged against where they were asked for."""
+    r = EgoRoute(((1.5, 0.0, 1.0),), "robot_4/odom", 0.0)
+    assert r.observe(0.2, (0.0, 0.0, 1.0), "EXEC_TRAJ") == CONTINUE
+    assert r.observe(1.0, (0.6, 0.0, 1.0), "WAIT_TARGET", speed_mps=0.0) == CONTINUE
+
+
+def test_an_intermediate_goal_is_handed_over_not_arrived_at():
+    r = EgoRoute(
+        ((4.0, 0.0, 1.0), (8.0, 0.0, 1.0)),
+        "robot_4/odom",
+        0.0,
+        settled_arrival_m=EGO_NO_REPLAN_M,
+    )
+    assert r.observe(0.2, (0.0, 0.0, 1.0), "EXEC_TRAJ") == CONTINUE
+    assert r.observe(1.0, (2.0, 0.0, 1.0), "WAIT_TARGET", speed_mps=0.0) == CONTINUE
+    assert r.observe(1.5, (3.2, 0.0, 1.0), "WAIT_TARGET", speed_mps=0.0) == NEXT
 
 
 def test_ego_stuck_planning_is_a_trajectory_failure():

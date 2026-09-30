@@ -208,6 +208,31 @@ def test_arrival_hovers_and_reports_success(drone_module, sim_module):
     bridge._publish_source.assert_called_with("adapter")
 
 
+@pytest.mark.parametrize("objective", ["explore", "navigate"])
+def test_a_scouting_route_arrives_where_ego_stopped_short(
+    drone_module, sim_module, objective
+):
+    """diag-drone4 §1.2: EGO stopped 0.5-1.4 m short and the route re-sent
+    its goal every 3 s. A scouting route arrives where EGO waits within its
+    no-replan radius, the drone settled; an operator's goal still arrives
+    only within 0.5 m of where it was asked for."""
+    bridge = make_bridge(drone_module, sim_module)
+    bridge._objectives[0] = objective
+    bridge.follow_path(plan(), expected_generation=0)
+    bridge._ego_state = "EXEC_TRAJ"
+    bridge.map_pose = lambda: {"x": 4.0, "y": 2.0, "z": 1.3, "yaw": 0.0}
+    bridge._ego_tick()
+    bridge._ego_tick()  # EGO executes the final goal
+    bridge.map_pose = lambda: {"x": 8.2, "y": 2.0, "z": 1.3, "yaw": 0.0}
+    bridge._ego_state = "WAIT_TARGET"
+    bridge._velocity = (0.5, 0.0, 0.0)
+    bridge._ego_tick()
+    assert bridge.nav_status == "active"  # still moving
+    bridge._velocity = (0.05, 0.0, 0.0)
+    bridge._ego_tick()
+    assert bridge.nav_status == ("succeeded" if objective == "explore" else "active")
+
+
 def test_an_ego_failure_fails_the_route_for_replanning(drone_module, sim_module):
     bridge = make_bridge(drone_module, sim_module)
     bridge.follow_path(plan())
