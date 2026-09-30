@@ -31,14 +31,11 @@ def test_a_block_is_held_then_retried_three_times_then_returned_from():
             now + 1 + BLOCKED_HOLD_S, blocked=True, block=n, may_act=True
         ) == (RETRY)
     assert policy.retries == 3
-    assert policy.step(400.0, blocked=True, block=4, may_act=True) == HOLD
-    assert policy.step(400.0 + BLOCKED_HOLD_S, blocked=True, block=4, may_act=True) == (
-        RETURN
-    )
+    # Retries spent: the next block returns at once, no fourth hold (review
+    # r0 M2: three holds, 135 s, as documented).
+    assert policy.step(400.0, blocked=True, block=4, may_act=True) == RETURN
     # Once.
-    assert (
-        policy.step(401.0 + BLOCKED_HOLD_S, blocked=True, block=4, may_act=True) is None
-    )
+    assert policy.step(401.0, blocked=True, block=4, may_act=True) is None
 
 
 def test_anything_that_takes_the_drone_over_ends_the_hold():

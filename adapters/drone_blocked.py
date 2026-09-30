@@ -6,8 +6,8 @@ until the low-battery return, although the Spot had crossed the gate
 before the block (190-193 s; the block came at 219 s) and both ground
 robots near it had left the hangar by about 300 s. The operator's
 ruling: while flying, and while the battery allows, hold BLOCKED_HOLD_S,
-then ask MGG for a fresh plan; up to BLOCKED_RETRIES times; then return home
-and land. Every step is logged and alerted by the bridge; an operator
+then ask MGG for a fresh plan; up to BLOCKED_RETRIES times; then, at the
+next block, return home at once and land (three holds in all, review r0 M2). Every step is logged and alerted by the bridge; an operator
 command always wins.
 
 BLOCKED_HOLD_S, 45 s: long enough for what blocked the drone to move on. The
@@ -72,6 +72,11 @@ class BlockedExplorationRetry:
             self._block = self._since = None
             return None
         if self._block != block:
+            if self.retries >= self.max_retries:
+                # Retries spent: return now, not after a fourth hold.
+                self._handled = block
+                self._block = self._since = None
+                return RETURN
             self._block, self._since = block, now
             return HOLD
         if now - self._since < self.hold_s:

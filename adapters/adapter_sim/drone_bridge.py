@@ -1609,13 +1609,10 @@ class DroneBridge(RobotBridge):
         reason = getattr(exploration, "reason", None) or "reason unavailable"
         if outcome == HOLD:
             self._blocked_generation = self._goal_generation
-            if policy.retries < policy.max_retries:
-                then = (
-                    f"a fresh MGG plan in {policy.hold_s:.0f} s "
-                    f"(retry {policy.retries + 1} of {policy.max_retries})"
-                )
-            else:
-                then = f"returning home in {policy.hold_s:.0f} s"
+            then = (
+                f"a fresh MGG plan in {policy.hold_s:.0f} s "
+                f"(retry {policy.retries + 1} of {policy.max_retries})"
+            )
             message = (
                 f"Exploration blocked: the restart did not start within "
                 f"{BLOCKED_RESTART_S:.0f} s; {then}"

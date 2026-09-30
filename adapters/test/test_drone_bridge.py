@@ -568,13 +568,9 @@ def test_blocked_airborne_exploration_holds_then_asks_mgg_again(
 def test_blocked_exploration_after_its_retries_returns_home(
     drone_module, sim_module, monkeypatch
 ):
-    from adapters.drone_blocked import BLOCKED_HOLD_S
-
-    clock, bridge = blocked_rig(drone_module, sim_module, monkeypatch)
+    _clock, bridge = blocked_rig(drone_module, sim_module, monkeypatch)
     bridge._blocked_retry.retries = 3
-    bridge._flight_tick()
-    clock[0] += BLOCKED_HOLD_S
-    bridge._flight_tick()
+    bridge._flight_tick()  # at once: no fourth hold (review r0 M2)
     bridge._request_start.assert_not_called()
     assert bridge.supervisor.state == RETURNING
     assert "blocked_return" in [a.code for a in bridge.supervisor.alerts()]
