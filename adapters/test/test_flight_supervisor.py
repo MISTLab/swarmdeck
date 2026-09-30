@@ -113,7 +113,7 @@ def test_unsafe_ground_refuses_landing_and_hovers():
 def test_landing_descends_touches_down_disarms_and_recharges_at_home():
     sup = supervisor()
     t = fly(sup)
-    sup.land(inputs(t, pose=(0, 0, GROUND + 1.2, 0)), SAFE)
+    sup.land(inputs(t, pose=(0, 0, GROUND + 1.2, 0)), SAFE, qualified=True)
     z = GROUND + 1.2
     disarmed = False
     for _ in range(200):
@@ -137,7 +137,7 @@ def test_no_touchdown_without_a_climb_rate_from_fresh_odometry(emergency):
     if emergency:
         sup._emergency(inputs(t, pose=(0, 0, GROUND + 1.2, 0)), "test")
     else:
-        sup.land(inputs(t, pose=(0, 0, GROUND + 1.2, 0)), SAFE)
+        sup.land(inputs(t, pose=(0, 0, GROUND + 1.2, 0)), SAFE, qualified=True)
     for _ in range(100):
         t += 0.2
         actions = sup.tick(
@@ -230,8 +230,9 @@ def test_a_stop_on_the_pad_without_automatic_relaunch_changes_nothing():
 
 
 def land_at_home(sup, t, z=GROUND + 1.2):
-    """Land from over the pad at `z` until touchdown; returns the time."""
-    sup.land(inputs(t, pose=(0, 0, z, 0)), SAFE)
+    """Land from over the pad at `z` on a qualified home site (it passed
+    the home checks) until touchdown; returns the time."""
+    sup.land(inputs(t, pose=(0, 0, z, 0)), SAFE, qualified=True)
     for _ in range(300):
         t += 0.2
         actions = sup.tick(inputs(t, pose=(0, 0, z, 0), armed=True))
@@ -691,7 +692,7 @@ def test_stalled_home_landing_preserves_exploration_after_recharge_and_relaunch(
             break
     assert sup.state == FLYING
     # Retry after the obstruction clears; exploration has already stopped.
-    sup.land(inputs(t, pose=pose), SAFE)
+    sup.land(inputs(t, pose=pose), SAFE, qualified=True)
     z = pose[2]
     for _ in range(150):
         t += 0.2
@@ -817,7 +818,7 @@ def test_touchdown_clears_the_collision_alert():
     sup = supervisor()
     t = fly(sup)
     sup.tick(inputs(t, pose=(0, 0, GROUND + 1.2, 0), armed=True, colliding=True))
-    sup.land(inputs(t, pose=(0, 0, GROUND + 1.2, 0)), SAFE)
+    sup.land(inputs(t, pose=(0, 0, GROUND + 1.2, 0)), SAFE, qualified=True)
     z = GROUND + 1.2
     for _ in range(200):
         t += 0.2
@@ -860,7 +861,7 @@ def test_touchdown_clears_a_retreat_failure():
     sup = supervisor()
     t = fly(sup)
     sup._alert("retreat_failed", "warn", "operator back-off required")
-    sup.land(inputs(t, pose=(0, 0, GROUND + 1.2, 0)), SAFE)
+    sup.land(inputs(t, pose=(0, 0, GROUND + 1.2, 0)), SAFE, qualified=True)
     z = GROUND + 1.2
     for _ in range(200):
         t += 0.2
@@ -1159,3 +1160,50 @@ def test_a_home_site_appearing_at_critical_battery_is_kept_until_landed_on():
         hold = holds(actions)[0]
         assert (hold.x, hold.y, hold.z) == (0.8, 0.0, 1.3)
     assert sup._landing_site[:2] == (0.8, 0.0)
+
+
+# Fix round 1, I7: only a qualified home landing (its site passed the home
+# checks) recharges; `no_recharge` stays until the next take-off.
+
+
+def land_and_settle(sup, t, x, qualified=None, emergency_site=None):
+    site = LandingCheck(True, x, 0.0, 0.0)
+    if emergency_site is not None:
+        sup._emergency(inputs(t, pose=(x, 0, 1.3, 0)), "test", site=site)
+    elif qualified is None:
+        sup.land(inputs(t, pose=(x, 0, 1.3, 0)), site)
+    else:
+        sup.land(inputs(t, pose=(x, 0, 1.3, 0)), site, qualified=qualified)
+    z = 1.3
+    for _ in range(300):
+        t += 0.2
+        actions = sup.tick(inputs(t, pose=(x, 0, z, 0), armed=True))
+        if holds(actions):
+            z = max(GROUND, holds(actions)[0].z)
+        if Arm(False) in actions:
+            break
+    assert sup.state == LANDED
+    return t
+
+
+def test_a_qualified_home_landing_recharges():
+    sup = supervisor(auto_relaunch=True)
+    t = land_and_settle(sup, fly(sup), 0.3, qualified=True)
+    assert sup.battery.recharge_remaining_s(t) is not None
+    assert "no_recharge" not in [a.code for a in sup.alerts()]
+
+
+def test_an_unqualified_landing_by_the_pad_never_recharges():
+    """Review r0 I7: an emergency site can be the pad's floor while its
+    take-off clearance fails; nearness alone started a recharge."""
+    for how in ({"qualified": False}, {"emergency_site": True}, {}):
+        sup = supervisor(auto_relaunch=True)
+        t = land_and_settle(sup, fly(sup), 0.3, **how)
+        assert sup.battery.recharge_remaining_s(t) is None, how
+        for _ in range(10):
+            t += 0.2
+            sup.tick(inputs(t))
+        alert = next(a for a in sup.alerts() if a.code == "no_recharge")
+        assert "not on a qualified home site" in alert.message
+        sup.takeoff(inputs(t), True)
+        assert "no_recharge" not in [a.code for a in sup.alerts()]

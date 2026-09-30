@@ -1140,8 +1140,14 @@ chosen; once it has left, ray clearing frees the pad.
   of the live scan. The drone then flies there level, holding its altitude,
   and descends only once over the site. If it is not there within 10 s
   (`EMERGENCY_APPROACH_S`), it descends where it is (review r0 C1).
-- Any touchdown more than 1 m from home alerts `no_recharge` "Landed N m
-  from home …: no recharge"; it stays until the next take-off.
+- Only a qualified home landing recharges (and relaunches): one on a site
+  that passed these home checks. That covers a return's landing on the
+  home site, a critical landing on it, and an operator's Land where the
+  site under the drone passes them (review r0 I7). Any other touchdown
+  alerts `no_recharge`, and the alert stays until the next take-off. That
+  includes an emergency fallback or an unqualified operator landing, even
+  beside the pad: "… not on a qualified home site …: no recharge". More
+  than 1 m from home it reads "Landed N m from home …: no recharge".
 - An operator stop ends the hold, as it ends a return.
 
 While it explores, EGO's rates in the drone container:

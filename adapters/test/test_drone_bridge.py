@@ -640,6 +640,25 @@ def test_a_barrier_on_the_approach_makes_a_critical_landing_vertical(
     assert sup._landing_site[:2] == (0.0, 0.0)
 
 
+def test_an_operator_landing_recharges_only_on_a_qualified_home_site(
+    drone_module, sim_module
+):
+    """Review r0 I7: the landing's site must pass the home checks."""
+    bridge = make_bridge(drone_module, sim_module)
+    see(bridge, hangar_corner())
+    bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "z": 1.3, "yaw": 0.0}
+    assert bridge.flight_command("land") is None
+    assert bridge.supervisor._recharge_authorized
+    bridge = make_bridge(drone_module, sim_module)
+    see(bridge, hangar_corner())
+    # 0.5 m from the back wall: safe ground, no take-off from it.
+    bridge.map_pose = lambda: {"x": -1.5, "y": 0.0, "z": 1.3, "yaw": 0.0}
+    bridge._pad = (-1.5, 0.0, 0.125)
+    assert bridge.flight_command("land") is None
+    assert bridge.supervisor.state == LANDING
+    assert not bridge.supervisor._recharge_authorized
+
+
 def test_a_failed_flight_route_during_exploration_arms_no_ground_escape(
     drone_module, sim_module
 ):

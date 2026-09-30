@@ -171,6 +171,9 @@ class FlightSupervisor:
         # A critical landing's level approach to its site: the altitude held
         # and until when (EMERGENCY_APPROACH_S); None when not approaching.
         self._approach: tuple[float, float] | None = None
+        # The landing under way is on a qualified home site (it passed the
+        # home checks): only its touchdown recharges (review r0 I7).
+        self._recharge_authorized = False
         self._resume_exploration = False
         self._relaunch_due = False
         # An operator stop: no automatic relaunch until the next take-off.
@@ -285,7 +288,9 @@ class FlightSupervisor:
         self._machine.go(TAKING_OFF, inputs.now)
         return None, [Arm(True), self._hold(x, y, z, yaw)]
 
-    def land(self, inputs: FlightInputs, site: LandingCheck):
+    def land(self, inputs: FlightInputs, site: LandingCheck, qualified: bool = False):
+        """Land on `site`; `qualified`: it passed the home checks, so the
+        touchdown recharges."""
         state = self.state
         if state not in (TAKING_OFF, FLYING, RETURNING):
             return ("not flying" if state == LANDED else "already landing"), []
@@ -303,6 +308,7 @@ class FlightSupervisor:
         self.operator_task = None
         self._landing_site = (site.x, site.y, site.ground_z)
         self._approach = None
+        self._recharge_authorized = bool(qualified)
         self._reset_descent()
         self._machine.go(LANDING, inputs.now)
         return None, [
@@ -400,7 +406,7 @@ class FlightSupervisor:
             site = home_site or LandingCheck(False, x, y, None, "no check at home")
             if not site.safe:
                 return self._hold_at_home(inputs, site.reason)
-            _reason, actions = self.land(inputs, site)
+            _reason, actions = self.land(inputs, site, qualified=True)
             return actions
         self._return_attempts += 1
         if self._return_attempts < RETURN_ATTEMPTS:
@@ -525,7 +531,10 @@ class FlightSupervisor:
             self._holding_home = False
             if home_ok:
                 return self._emergency(
-                    inputs, "battery critical; landing on the home site", site=site
+                    inputs,
+                    "battery critical; landing on the home site",
+                    site=site,
+                    qualified=True,
                 )
             away = inputs.away_site
             if away is None or not away.safe:
@@ -544,7 +553,7 @@ class FlightSupervisor:
                 inputs, "battery critical with no safe site at home", site=away
             )
         if home_ok:
-            _reason, actions = self.land(inputs, site)
+            _reason, actions = self.land(inputs, site, qualified=True)
             return actions
         return []
 
@@ -590,8 +599,12 @@ class FlightSupervisor:
             self._hold_since = None
         return actions
 
-    def _emergency(self, inputs: FlightInputs, why: str, site=None):
-        """Land now: in place, or on `site` (a safe LandingCheck nearby)."""
+    def _emergency(
+        self, inputs: FlightInputs, why: str, site=None, qualified: bool = False
+    ):
+        """Land now: in place, or on `site` (a safe LandingCheck nearby).
+        Only a `qualified` site (a home site, which passed the home checks)
+        recharges; an emergency fallback never does, even by the pad."""
         x, y, z, yaw = inputs.pose
         ground = self._ground_z if self.state == TAKING_OFF else None
         if self._landing_site is not None:
@@ -599,6 +612,7 @@ class FlightSupervisor:
             if math.hypot(x - site_x, y - site_y) <= LANDING_SITE_TOLERANCE_M:
                 ground = site_ground
         self._approach = None
+        self._recharge_authorized = bool(qualified and site is not None)
         if site is not None:
             if math.hypot(site.x - x, site.y - y) > LANDING_SITE_TOLERANCE_M:
                 self._approach = (z, inputs.now + EMERGENCY_APPROACH_S)
@@ -644,6 +658,7 @@ class FlightSupervisor:
                     "arrive in time; landing in place",
                 )
                 self._landing_site = (x, y, None)
+                self._recharge_authorized = False
                 site_x, site_y, ground = x, y, None
                 off_site = False
         if self._descent_z is None or z <= self._descent_z - LANDING_PROGRESS_M:
@@ -729,6 +744,7 @@ class FlightSupervisor:
             self._clear(code)
         home = inputs.home
         away = None if home is None else math.hypot(x - home[0], y - home[1])
+        authorized, self._recharge_authorized = self._recharge_authorized, False
         if away is not None and away > self.config.home_tolerance_m:
             self._alert(
                 "no_recharge",
@@ -736,7 +752,14 @@ class FlightSupervisor:
                 f"Landed {away:.1f} m from home (more than "
                 f"{self.config.home_tolerance_m:g} m): no recharge",
             )
-        if away is not None and away <= self.config.home_tolerance_m:
+        elif away is not None and not authorized:
+            self._alert(
+                "no_recharge",
+                "warn",
+                f"Landed {away:.1f} m from home, but not on a qualified home "
+                "site (clear for the next take-off): no recharge",
+            )
+        elif away is not None:
             self.battery.start_recharge(inputs.now)
             if self.battery.recharge_remaining_s(inputs.now) is not None:
                 self._alert("recharging", "info", "Landed at home: recharging")

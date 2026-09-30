@@ -794,6 +794,41 @@ class DroneBridge(RobotBridge):
             self.flight_config.base_height_m + self.lidar_z,
         )
 
+    def _home_refusal(self, site, approach_from=None) -> str | None:
+        """Why a safe `site` is no home site, or None (see
+        _home_landing_site)."""
+        config = self.flight_config
+        _pad_x, _pad_y, pad_z = self._pad
+        if abs(site.ground_z - (pad_z - config.base_height_m)) > (
+            HOME_LEVEL_TOLERANCE_M
+        ):
+            return "not at the pad's level"
+        radius = self._takeoff_radius_m()
+        if not takeoff_space_clear(
+            self.obstacles,
+            site.x,
+            site.y,
+            site.ground_z,
+            config.takeoff_height_m,
+            radius,
+        ):
+            return f"obstacles seen within {radius:.2f} m of the take-off"
+        if approach_from is not None and not self._approach_clear(approach_from, site):
+            return "the level approach to it is blocked"
+        return None
+
+    def _qualifies_as_home(self, site) -> bool:
+        """A landing on `site` recharges: a safe site within the home
+        tolerance of the pad that passes the home checks (review r0 I7)."""
+        if self._pad is None or not site.safe:
+            return False
+        pad_x, pad_y, _pad_z = self._pad
+        return (
+            math.hypot(site.x - pad_x, site.y - pad_y)
+            <= self.flight_config.home_tolerance_m
+            and self._home_refusal(site) is None
+        )
+
     def _home_landing_site(self, approach_from=None):
         """Where a return lands (diag-drone3 §2): the nearest safe site
         within home_tolerance_m of the pad, so the recharge follows, on the
@@ -804,27 +839,10 @@ class DroneBridge(RobotBridge):
         if self._pad is None:
             return LandingCheck(False, 0.0, 0.0, None, "no home pad")
         config = self.flight_config
-        pad_x, pad_y, pad_z = self._pad
-        pad_ground = pad_z - config.base_height_m
-        radius = self._takeoff_radius_m()
+        pad_x, pad_y, _pad_z = self._pad
 
         def accept(site):
-            if abs(site.ground_z - pad_ground) > HOME_LEVEL_TOLERANCE_M:
-                return "not at the pad's level"
-            if not takeoff_space_clear(
-                self.obstacles,
-                site.x,
-                site.y,
-                site.ground_z,
-                config.takeoff_height_m,
-                radius,
-            ):
-                return f"obstacles seen within {radius:.2f} m of the take-off"
-            if approach_from is not None and not self._approach_clear(
-                approach_from, site
-            ):
-                return "the level approach to it is blocked"
-            return None
+            return self._home_refusal(site, approach_from)
 
         site = nearest_safe_site(
             self.ground,
@@ -1008,7 +1026,10 @@ class DroneBridge(RobotBridge):
                 reason, actions = self.supervisor.takeoff(inputs, clear)
             elif action == "land":
                 x, y, _z, _yaw = inputs.pose
-                reason, actions = self.supervisor.land(inputs, self._landing_site(x, y))
+                site = self._landing_site(x, y)
+                reason, actions = self.supervisor.land(
+                    inputs, site, qualified=self._qualifies_as_home(site)
+                )
             elif action == EXPLORE_REGION:
                 reason, actions = self._start_region(inputs, goal)
             elif action == "resume_scouting":
