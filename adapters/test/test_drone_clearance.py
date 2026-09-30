@@ -394,3 +394,39 @@ def test_a_site_whose_take_off_space_holds_a_seen_wall_is_not_clear():
     assert not takeoff_space_clear(cells, -1.12, 0.0, 0.0, 1.2, 1.755)
     # The floor and the cells just above it are not in the take-off space.
     assert takeoff_space_clear(seen(floor(z=0.0), floor(z=0.25)), 0, 0, 0.0, 1.2, 1.755)
+
+
+# Fix round 1, I1: a ray through a remembered cell is a miss only if it
+# passes where the remembered hit was (within MISS_WIDTH_M), not merely
+# through its voxel. The review's sparse-ring overhang geometry.
+
+OVERHANG = (4.05, 0.05, 1.395)
+LOW_SENSOR = (0.05, 0.05, 1.21)
+
+
+def test_a_ray_under_an_unchanged_overhang_never_clears_it():
+    cells = ObstacleCells()
+    cells.add_points(np.array([OVERHANG]), (0.05, 0.05, 2.0))
+    key = cells._keys.copy()
+    # A horizontal ring passes 0.185 m under it, through its [1.2, 1.4)
+    # voxel, and the next ring up misses it: three identical scans.
+    for _ in range(10):
+        cells.add_points(np.array([(8.05, 0.05, 1.21)]), LOW_SENSOR)
+    assert np.isin(key, cells._keys).all()
+
+
+def test_a_ray_through_where_the_hit_was_still_clears_it():
+    from adapters.drone_clearance import RAY_MISSES_TO_CLEAR
+
+    cells = ObstacleCells()
+    cells.add_points(np.array([(4.05, 0.05, 1.21)]), (0.05, 0.05, 2.0))
+    for _ in range(RAY_MISSES_TO_CLEAR):
+        cells.add_points(np.array([(8.05, 0.05, 1.21)]), LOW_SENSOR)
+    assert not len(cells._keys[np.abs(cells._centres[:, 0] - 4.1) < 0.2])
+
+
+def test_the_miss_width_is_the_lidars_noise():
+    from adapters.ray_clearing import LIDAR_RANGE_NOISE_M, MISS_WIDTH_M
+
+    assert LIDAR_RANGE_NOISE_M == 0.03
+    assert 2.0 * LIDAR_RANGE_NOISE_M <= MISS_WIDTH_M <= 2.5 * LIDAR_RANGE_NOISE_M

@@ -46,8 +46,10 @@ import numpy as np
 
 from adapters.ray_clearing import (
     MAX_CLEARING_RAYS as MAX_CLEARING_RAYS,
+    MISS_WIDTH_M,
+    RAY_STEP_M,
     RAY_MISSES_TO_CLEAR,
-    ray_samples,
+    cast_rays,
 )
 
 _OFFSET = 1 << 20
@@ -89,8 +91,12 @@ class ObstacleCells:
         self.height_m = height_m
         self._keys = np.zeros(0, dtype=np.int64)
         self._centres = np.zeros((0, 3))
-        # Scans since the last hit with a ray through the cell, per key.
+        # Scans since the last hit with a ray past the cell's hit, per key.
         self._misses = np.zeros(0, dtype=np.int64)
+        # The latest hit in each cell: where a ray has to pass to count as
+        # a miss (ray_clearing.MISS_WIDTH_M), and its height (home
+        # clearance, takeoff_space_clear).
+        self._hits = np.zeros((0, 3))
 
     def _encode(self, cells: np.ndarray) -> np.ndarray:
         shifted = (cells + _OFFSET).astype(np.int64)
@@ -105,18 +111,22 @@ class ObstacleCells:
     def _cells_of(self, points: np.ndarray) -> np.ndarray:
         return np.floor(points / self.cell_m).astype(np.int64)
 
-    def add_points(self, points, sensor) -> None:
+    def add_points(self, points, sensor, rays=None) -> None:
         """Remember `points` (lidar hits, odometry frame) seen from
-        `sensor`; count a miss for every remembered cell their rays pass
-        through, and clear those at RAY_MISSES_TO_CLEAR; forget cells more
-        than radius_m from `sensor` horizontally or height_m vertically."""
+        `sensor`; count a miss for every remembered cell whose hit their
+        rays pass (`rays`, cast_rays of the same points and sensor, cast
+        here when not given), and clear those at RAY_MISSES_TO_CLEAR; forget
+        cells more than radius_m from `sensor` horizontally or height_m
+        vertically."""
         points = np.asarray(points, dtype=float).reshape(-1, 3)
         points = points[np.all(np.isfinite(points), axis=1)]
-        keys, misses = self._keys, self._misses
-        hits = np.zeros(0, dtype=np.int64)
+        keys, misses, stored = self._keys, self._misses, self._hits
         if points.size:
-            cells = self._cells_of(points)
-            hits = _sorted_unique(self._encode(cells))
+            point_keys = self._encode(self._cells_of(points))
+            order = np.argsort(point_keys, kind="stable")
+            sorted_keys = point_keys[order]
+            last = np.concatenate([sorted_keys[1:] != sorted_keys[:-1], [True]])
+            hits, hit_points = sorted_keys[last], points[order][last]
             # A cell hit now, or next to one hit now, takes no miss.
             hit_cells = (
                 np.column_stack(
@@ -131,25 +141,45 @@ class ObstacleCells:
             near = self._encode(
                 (hit_cells[:, None, :] + _NEIGHBOURS[None]).reshape(-1, 3)
             )
-            samples = ray_samples(points, sensor)
-            crossed = self._encode(self._cells_of(samples)) if len(samples) else hits
-            missed = _member(np.sort(crossed), keys) & ~_member(np.sort(near), keys)
+            missed = np.zeros(len(keys), dtype=bool)
+            rays = cast_rays(points, sensor) if rays is None else rays
+            if len(rays.samples) and len(keys):
+                crossed = self._encode(self._cells_of(rays.samples))
+                at = np.minimum(np.searchsorted(keys, crossed), len(keys) - 1)
+                # A ray's closest point to a hit is at most half a step from
+                # one of its samples: only samples that near can count.
+                reach = MISS_WIDTH_M + RAY_STEP_M / 2.0
+                inside = np.nonzero(keys[at] == crossed)[0]
+                inside = inside[
+                    np.all(
+                        np.abs(rays.samples[inside] - stored[at[inside]]) <= reach,
+                        axis=1,
+                    )
+                ]
+                close = rays.passes_near(inside, stored[at[inside]])
+                missed[np.unique(at[inside][close])] = True
+            missed &= ~_member(np.sort(near), keys)
             misses = misses + missed
-            misses[_member(hits, keys)] = 0
+            refreshed = _member(hits, keys)
+            misses[refreshed] = 0
+            index = np.searchsorted(hits, keys[refreshed])
+            stored = stored.copy()
+            stored[refreshed] = hit_points[index]
             cleared = misses >= RAY_MISSES_TO_CLEAR
-            keys, misses = keys[~cleared], misses[~cleared]
-            new = hits[~_member(keys, hits)]
-            keys = np.concatenate([keys, new])
-            misses = np.concatenate([misses, np.zeros(len(new), dtype=np.int64)])
+            keys, misses, stored = keys[~cleared], misses[~cleared], stored[~cleared]
+            new = ~_member(keys, hits)
+            keys = np.concatenate([keys, hits[new]])
+            misses = np.concatenate([misses, np.zeros(int(new.sum()), dtype=np.int64)])
+            stored = np.vstack([stored, hit_points[new]])
             order = np.argsort(keys)
-            keys, misses = keys[order], misses[order]
+            keys, misses, stored = keys[order], misses[order], stored[order]
         centres = self._decode(keys)
         sx, sy, sz = (float(v) for v in sensor)
         keep = (np.hypot(centres[:, 0] - sx, centres[:, 1] - sy) <= self.radius_m) & (
             np.abs(centres[:, 2] - sz) <= self.height_m
         )
         self._keys, self._centres = keys[keep], centres[keep]
-        self._misses = misses[keep]
+        self._misses, self._hits = misses[keep], stored[keep]
 
     def near(self, x: float, y: float, z: float, radius_m: float, slab_m: float):
         """Cell centres within `radius_m` horizontally and `slab_m`

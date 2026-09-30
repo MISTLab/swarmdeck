@@ -177,3 +177,19 @@ def test_tops_out_of_the_lidars_view_are_kept():
     for _ in range(10):
         ground.add_points(floor(4.0, 9.0, -2.5, 2.5, 0.0, step=0.1), PAD_SENSOR)
     assert ground.top(0.3, 0.0) == pytest.approx(0.5)
+
+
+# Fix round 1, I1: the review's sparse-ring overhang, for the ground map.
+
+
+def test_a_ray_under_an_unchanged_overhang_never_lowers_its_top():
+    ground = GroundPatchMap()
+    # Seen from above: an overhang top at 1.395 over the column at 4.05.
+    ground.add_points(np.array([(4.05, 0.05, 1.395)]), (0.05, 0.05, 2.2))
+    assert ground.top(4.05, 0.05) == pytest.approx(1.395)
+    # Lower: a ring 0.185 m under it, and a fresh floor return in its column.
+    for _ in range(10):
+        ground.add_points(
+            np.array([(8.05, 0.05, 1.21), (4.05, 0.05, 0.0)]), (0.05, 0.05, 1.21)
+        )
+    assert ground.top(4.05, 0.05) == pytest.approx(1.395)

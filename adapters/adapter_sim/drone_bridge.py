@@ -151,6 +151,7 @@ from adapters.drone_clearance import (
     takeoff_space_clear,
 )
 from adapters.landing_ground import GroundPatchMap, LandingCheck, nearest_safe_site
+from adapters.ray_clearing import cast_rays
 from adapters.landing_ground import space_above_clear, takeoff_clearance_radius
 from adapters.runtime import cloud_xyz, goal_lock_if_free
 from spawn_fleet import robot_spec
@@ -670,11 +671,14 @@ class DroneBridge(RobotBridge):
         self._latest_points = points
         pose = self.map_pose()
         sensor = (pose["x"], pose["y"], pose.get("z", 0.0) + self.lidar_z)
-        self.ground.add_points(points[::4], sensor)
+        kept = points[::4]
+        # One set of clearing rays for both maps (adapters/ray_clearing.py).
+        rays = cast_rays(kept, sensor)
+        self.ground.add_points(kept, sensor, rays)
         level = self._level_from_scan(points, pose)
         if level is not None:
             self._level_ground = level
-        self.obstacles.add_points(points[::4], sensor)
+        self.obstacles.add_points(kept, sensor, rays)
 
     # ---------------------------------------------------------- ROS output
 

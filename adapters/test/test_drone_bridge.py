@@ -457,10 +457,20 @@ def test_the_pad_is_usable_again_once_rays_show_the_robot_has_left(
     body, _under = parked_robot()
     see(bridge, np.vstack([hangar_corner(), body]))
     assert not bridge._home_landing_site().safe
-    for _ in range(3):
-        see(bridge, hangar_corner())
+    # A hovering drone: each scan from a slightly different pose, through
+    # different rays. A ray clears a remembered hit only by passing within
+    # MISS_WIDTH_M of it (fix round 1, I1), so this takes a few more scans
+    # than the three misses a single cell needs: at 10 Hz, about a second.
+    rng = np.random.default_rng(0)
+    corner = hangar_corner()
+    for scan in range(1, 16):
+        sensor = (3.0, 0.0, 1.2) + rng.uniform(-0.05, 0.05, 3) * (1, 1, 0.6)
+        see(bridge, np.roll(corner, 7 * scan, axis=0), sensor)
+        if bridge._home_landing_site().safe:
+            break
     site = bridge._home_landing_site()
     assert site.safe and math.hypot(site.x, site.y) <= 1.0
+    assert scan <= 12
 
 
 def test_a_home_site_never_lies_by_a_wall_it_could_not_take_off_from(

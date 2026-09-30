@@ -22,18 +22,23 @@ import math
 
 import numpy as np
 
-from adapters.ray_clearing import RAY_MISSES_TO_CLEAR, ray_samples
+from adapters.ray_clearing import (
+    MISS_WIDTH_M,
+    RAY_MISSES_TO_CLEAR,
+    RAY_STEP_M,
+    cast_rays,
+)
 
 # Ray clearing (adapters/ray_clearing.py). A column's stored top is lowered
-# only after RAY_MISSES_TO_LOWER scans in which a ray passed through the
-# column between MISS_BELOW_TOP_M and SURFACE_SEEN_M under it, where that
-# surface would have stopped it, and nothing at that height was seen in or
-# next to the column. A return within SURFACE_SEEN_M of the top shows the
-# surface is still there. Rays above a top (grazing a floor) or far under it
-# (under a table) say nothing about it.
+# only after RAY_MISSES_TO_LOWER scans in which a ray passed within
+# ray_clearing.MISS_WIDTH_M of the return that set it, before the ray's own
+# hit (where that surface would have stopped it), and nothing at that height
+# was seen in or next to the column. A return within SURFACE_SEEN_M of the
+# top shows the surface is still there. Rays passing beside, above or under
+# the top's return (a floor grazed, an overhang passed under) say nothing
+# about it.
 RAY_MISSES_TO_LOWER = RAY_MISSES_TO_CLEAR
 SURFACE_SEEN_M = 0.1
-MISS_BELOW_TOP_M = 0.3
 
 
 @dataclass(frozen=True)
@@ -59,29 +64,44 @@ class GroundPatchMap:
         self.radius_m = radius_m
         self.below_m = below_m
         self._tops: dict[tuple[int, int], float] = {}
+        # The return that set each top: where a ray has to pass to count as
+        # a miss (ray_clearing.MISS_WIDTH_M).
+        self._top_points: dict[tuple[int, int], tuple[float, float, float]] = {}
         # Scans since the column's surface was last seen with a ray through
         # where it was (ray clearing, adapters/ray_clearing.py).
         self._misses: dict[tuple[int, int], int] = {}
+        self._pruned_at: tuple[int, int] | None = None
 
     def _cell(self, x: float, y: float) -> tuple[int, int]:
         return int(math.floor(x / self.cell_m)), int(math.floor(y / self.cell_m))
 
-    def add_points(self, points, sensor) -> None:
+    def add_points(self, points, sensor, rays=None) -> None:
+        """Remember the returns below the sensor; `rays` (cast_rays of the
+        same points and sensor) is cast here when not given."""
         sx, sy, sz = (float(v) for v in sensor)
         points = np.asarray(points, dtype=float).reshape(-1, 3)
         points = points[np.all(np.isfinite(points), axis=1)]
         below = points[points[:, 2] < sz - self.below_m]
-        fresh: dict[tuple[int, int], float] = {}
+        fresh: dict[tuple[int, int], tuple[float, float, float]] = {}
         if below.size:
             cells = np.floor(below[:, :2] / self.cell_m).astype(np.int64)
-            unique, inverse = np.unique(cells, axis=0, return_inverse=True)
-            tops = np.full(len(unique), -np.inf)
-            np.maximum.at(tops, inverse.ravel(), below[:, 2])
-            fresh = dict(zip(map(tuple, unique.tolist()), tops.tolist()))
-        missed = self._missed_columns(points, sensor, fresh) if points.size else set()
-        for key, top in list(self._tops.items()):
+            keys = _column_keys(cells)
+            order = np.lexsort((below[:, 2], keys))
+            last = np.concatenate([keys[order][1:] != keys[order][:-1], [True]])
+            highest = order[last]
+            fresh = dict(
+                zip(
+                    map(tuple, cells[highest].tolist()),
+                    map(tuple, below[highest].tolist()),
+                )
+            )
+        missed = (
+            self._missed_columns(points, sensor, fresh, rays) if points.size else set()
+        )
+        for key in missed | (fresh.keys() & self._tops.keys()):
+            top = self._tops[key]
             seen = fresh.get(key)
-            if seen is not None and seen >= top - SURFACE_SEEN_M:
+            if seen is not None and seen[2] >= top - SURFACE_SEEN_M:
                 self._misses.pop(key, None)
             elif key in missed:
                 count = self._misses.get(key, 0) + 1
@@ -91,47 +111,72 @@ class GroundPatchMap:
                     self._misses.pop(key, None)
                     if seen is None:
                         del self._tops[key]
+                        del self._top_points[key]
                     else:
-                        self._tops[key] = seen
+                        self._tops[key] = seen[2]
+                        self._top_points[key] = seen
                     continue
                 self._misses[key] = count
-        for key, top in fresh.items():
-            self._tops[key] = max(top, self._tops.get(key, top))
-        reach = (self.radius_m / self.cell_m) ** 2
+        for key, point in fresh.items():
+            if point[2] >= self._tops.get(key, -math.inf):
+                self._tops[key] = point[2]
+                self._top_points[key] = point
         ox, oy = self._cell(sx, sy)
+        if (ox, oy) == self._pruned_at:
+            return
+        # Forget what is out of reach, when the drone has moved a cell.
+        self._pruned_at = (ox, oy)
+        reach = (self.radius_m / self.cell_m) ** 2
         self._tops = {
             key: top
             for key, top in self._tops.items()
             if (key[0] - ox) ** 2 + (key[1] - oy) ** 2 <= reach
         }
+        self._top_points = {
+            k: v for k, v in self._top_points.items() if k in self._tops
+        }
         self._misses = {k: n for k, n in self._misses.items() if k in self._tops}
 
-    def _missed_columns(self, points, sensor, fresh) -> set:
-        """Columns a ray of this scan passes through just under their
-        stored top (between MISS_BELOW_TOP_M and SURFACE_SEEN_M under it),
-        where it would have hit that surface, and neither they nor a
-        neighbour show a surface at that height in this scan."""
+    def _missed_columns(self, points, sensor, fresh, rays=None) -> set:
+        """Columns a ray of this scan passes within MISS_WIDTH_M of the
+        return that set their top, where it would have hit that surface,
+        and neither they nor a neighbour show a surface at that height in
+        this scan."""
         if not self._tops:
             return set()
-        samples = ray_samples(points, sensor)
-        if not len(samples):
+        rays = cast_rays(points, sensor) if rays is None else rays
+        if not len(rays.samples):
             return set()
-        stored = np.array(list(self._tops.keys()), dtype=np.int64)
-        tops = np.array(list(self._tops.values()))
+        stored = np.array(list(self._top_points.keys()), dtype=np.int64)
+        top_points = np.array(list(self._top_points.values()))
+        tops = top_points[:, 2]
         keys = _column_keys(stored)
         order = np.argsort(keys)
-        keys, stored, tops = keys[order], stored[order], tops[order]
-        columns = np.floor(samples[:, :2] / self.cell_m).astype(np.int64)
-        at = np.minimum(np.searchsorted(keys, _column_keys(columns)), len(keys) - 1)
-        known = keys[at] == _column_keys(columns)
-        depth = tops[at] - samples[:, 2]
-        through = known & (depth >= SURFACE_SEEN_M) & (depth <= MISS_BELOW_TOP_M)
+        keys, stored, tops, top_points = (
+            keys[order],
+            stored[order],
+            tops[order],
+            top_points[order],
+        )
+        columns = _column_keys(
+            np.floor(rays.samples[:, :2] / self.cell_m).astype(np.int64)
+        )
+        at = np.minimum(np.searchsorted(keys, columns), len(keys) - 1)
+        # Only samples at the height of their column's top can lie on a ray
+        # within MISS_WIDTH_M of it (the ray's closest point is at most half
+        # a step from a sample): the rest are over or under it.
+        reach = MISS_WIDTH_M + RAY_STEP_M / 2.0
+        inside = np.nonzero(
+            (keys[at] == columns) & (np.abs(rays.samples[:, 2] - tops[at]) <= reach)
+        )[0]
+        close = rays.passes_near(inside, top_points[at[inside]])
         missed = set()
-        for index in np.unique(at[through]).tolist():
+        for index in np.unique(at[inside][close]).tolist():
             i, j = (int(v) for v in stored[index])
             top = float(tops[index])
             if not any(
-                fresh.get((i + di, j + dj), -math.inf) >= top - SURFACE_SEEN_M
+                fresh.get((i + di, j + dj), (0.0, 0.0, -math.inf))[2]
+                >= top - SURFACE_SEEN_M
                 for di in (-1, 0, 1)
                 for dj in (-1, 0, 1)
             ):

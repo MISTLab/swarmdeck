@@ -704,21 +704,30 @@ MGG's maps are (`adapters/ray_clearing.py`):
 - A ray runs from the sensor to its hit and counts only up to 0.3 m before
   it (the hit's cell and one more) and within 6 m of the sensor, where the
   drone's 17-ring ±45° lidar puts its rings at most 0.59 m apart on a wall.
-- An obstacle cell a ray passes through takes a miss for that scan, unless
-  the scan hit it or one of its 26 neighbours. Three scans with a miss and
-  no hit remove it (`RAY_MISSES_TO_CLEAR`); a hit resets the count. At 10 Hz
-  a robot that has left is gone 0.3 s after it is in view.
-- A ground column's top is lowered after three scans with a ray through
-  the column 0.1 to 0.3 m under that top (where the surface would have
-  stopped it) and nothing at that height seen in or next to the column. It
-  then takes the fresh return there, or none: unobserved, never assumed.
+- Each obstacle cell keeps its latest hit, and each ground column the
+  return that set its top. A ray counts as a miss only where it passes
+  within 0.07 m (`MISS_WIDTH_M`) of that hit, before its own: where it
+  would have hit the surface. That is 2.3 times the simulated lidar's range
+  noise (0.03 m). Passing through a cell's 0.2 m voxel is not enough: a ring
+  0.185 m under an unchanged overhang, through its voxel, used to erase it
+  (review r0, I1).
+- A cell or column the scan hit, or whose neighbour it hit (26 neighbours
+  for cells, 8 for columns, at the column's top height), takes no miss.
+  Three scans with a miss and no hit clear a cell (`RAY_MISSES_TO_CLEAR`);
+  a hit resets the count. A column's top then takes the fresh return
+  there, or none: unobserved, never assumed.
+- Since a ray must pass near a remembered hit, clearing a whole robot needs
+  scans through different rays. A hovering drone provides them: in the
+  tests, a Spot-sized robot that left the pad was gone from both maps within
+  12 jittered scans, about a second at 10 Hz.
 - Nothing is ever cleared by the absence of returns: a hit no ray passes
-  through is kept.
-- Rays are subsampled to 2,048 per scan. On a simulated drone_45 scan
-  (17 x 1,024, the bridge's `points[::4]`: 4,352 points) along a 11 m wide,
-  3.5 m tall tunnel, the two maps take 8.0 and 6.9 ms per scan; after 40
-  scans the walls kept every cell, and only 386 grazed floor and ceiling
-  cells went.
+  is kept.
+- Rays are subsampled to 2,048 per scan and cast once for both maps. On a
+  simulated drone_45 scan (17 x 1,024, the bridge's `points[::4]`: 4,352
+  points) along an 11 m wide, 3.5 m tall tunnel: 3.3 ms for the rays,
+  about 12 ms for the cells and 9 ms for the ground, about 25 ms per
+  scan in all. After 40 scans every cell was kept, walls, floor and
+  ceiling alike.
 
 The actual take-off check still reads the live scan, unmasked and
 uncleared (`landing_ground.space_above_clear`).
