@@ -460,9 +460,18 @@ class FlightSupervisor:
             self._clear("setpoints_lost")
         verdict = self._verdict
         if state == LANDING and verdict.action == LAND_NOW:
-            site_x, site_y, _ground = self._landing_site
+            site_x, site_y, ground = self._landing_site
             x, y, _z, _yaw = inputs.pose
             if math.hypot(x - site_x, y - site_y) > LANDING_SITE_TOLERANCE_M:
+                if self._recharge_authorized:
+                    # A qualified home approach (its site and level approach
+                    # checked): kept, with its qualification (review r1 I3).
+                    return self._emergency(
+                        inputs,
+                        "battery critical during the approach to the home site",
+                        site=LandingCheck(True, site_x, site_y, ground),
+                        qualified=True,
+                    )
                 return self._emergency(
                     inputs, "battery critical during landing approach"
                 )

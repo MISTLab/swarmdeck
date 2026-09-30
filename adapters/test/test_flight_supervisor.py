@@ -1220,3 +1220,34 @@ def test_a_descent_never_commands_an_ascent():
     for k in range(10):
         actions = sup.tick(inputs(t + 0.2 * (k + 1), pose=(0.0, 0, 1.3, 0), armed=True))
         assert holds(actions)[0].z <= 1.3
+
+
+def test_a_qualified_home_approach_crossing_the_critical_level_keeps_its_site():
+    """Review r1 I3: a home site appeared just above the critical level; the
+    ordinary landing's approach crossed 60 s left off-site, and the
+    emergency replaced the site with the drone's position."""
+    sup = supervisor()
+    t = fly(sup)
+    sup.route_finished(returned(sup, t), "return_home", True, UNSAFE_HOME)
+    sup.tick(inputs(t + 6, pose=(0.0, 0, 1.3, 0), armed=True, home_site=UNSAFE_HOME))
+    per_charge = sup.config.battery.flight_time_s / 1.15
+    sup.battery.charge = 60.4 / per_charge
+    site = LandingCheck(True, 0.8, 0.0, 0.0)
+    sup.tick(inputs(t + 6.01, pose=(0.0, 0, 1.3, 0), armed=True, home_site=site))
+    assert sup.state == LANDING and sup._recharge_authorized
+    sup.battery.charge = 59.8 / per_charge
+    actions = sup.tick(inputs(t + 6.2, pose=(0.1, 0, 1.3, 0), armed=True))
+    assert sup.state == EMERGENCY_LANDING
+    assert (holds(actions)[0].x, holds(actions)[0].y, holds(actions)[0].z) == (
+        0.8,
+        0.0,
+        1.3,
+    )
+    assert sup._landing_site == (0.8, 0.0, 0.0)
+    assert sup._recharge_authorized
+    actions = sup.tick(inputs(t + 6.4, pose=(0.3, 0, 1.3, 0), armed=True))
+    assert (holds(actions)[0].x, holds(actions)[0].y, holds(actions)[0].z) == (
+        0.8,
+        0.0,
+        1.3,
+    )
