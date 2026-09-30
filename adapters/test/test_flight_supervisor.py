@@ -1039,3 +1039,25 @@ def test_a_touchdown_away_from_home_says_no_recharge_follows():
     alert = next(a for a in sup.alerts() if a.code == "no_recharge")
     assert "3.0 m from home" in alert.message
     assert sup.battery.recharge_remaining_s(t) is None
+
+
+def test_the_time_needed_home_carries_the_whole_return_overhead():
+    sup = supervisor()
+    t = fly(sup)
+    here = inputs(t + 0.2, pose=(0, 0, GROUND + 1.18, 0), armed=True, home_route_m=4.73)
+    sup.tick(here)
+    needed = sup.telemetry(t + 0.2, GROUND + 1.18)["needed_home_s"]
+    expected = 4.73 * 1.3 / 3.0 + sup.config.return_overhead_s(1.18) + 120.0
+    assert needed == pytest.approx(expected, abs=0.05)
+
+
+def test_a_landing_arriving_at_speed_settles_over_the_site_before_descending():
+    """diag-drone3 §3: the return's landing began at about 2 m/s; the drone
+    overshot the pad and descended while swinging back."""
+    sup = supervisor()
+    t = fly(sup)
+    sup.land(inputs(t, pose=(0, 0, 1.3, 0)), SAFE)
+    fast = sup.tick(inputs(t + 0.2, pose=(0, 0, 1.3, 0), armed=True, speed_mps=1.5))
+    assert holds(fast)[0].z == pytest.approx(1.3)
+    slow = sup.tick(inputs(t + 0.4, pose=(0, 0, 1.3, 0), armed=True, speed_mps=0.1))
+    assert holds(slow)[0].z < 1.3

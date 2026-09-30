@@ -608,7 +608,7 @@ class DroneBridge(RobotBridge):
             config.battery,
             telemetry["remaining_s"],
             config.cruise_mps,
-            config.landing_s(telemetry["height_m"] or 0.0),
+            config.return_overhead_s(telemetry["height_m"] or 0.0),
         )
         reach = math.floor(reach / REACH_STEP_M) * REACH_STEP_M
         sent = self._reach_sent

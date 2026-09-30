@@ -1056,6 +1056,26 @@ Explore does not) starts autonomy again, and with it the automatic relaunch
 after later recharges. An emergency landing is not interrupted, and a stop
 during one cancels nothing.
 
+**The time needed home** (`needed_home_s`) is the route home at cruise
+× 1.3 (or the straight line × 1.5), plus the return's overhead
+(`DroneConfig.return_overhead_s`), plus the 120 s reserve. In run drone-3mps
+the landing took 12.6 s from the return's trigger to touchdown against 7.0 s
+budgeted, and used 3.5 s of the reserve (diag-drone3 §3). The overhead now
+counts, from that run:
+
+- 1 s for the return to start: the claim, MGG's plan (0.3–0.4 s) and EGO
+  taking the goal;
+- 2 s to brake from cruise (1 s at 3 m/s²) and settle over the site. A
+  landing descends only once the drone is below 0.2 m/s over its site;
+- the move to a site up to `home_tolerance_m` off the pad, at 0.8 m/s
+  (1.2 m took 1.5 s): 1.25 s;
+- the descent as flown, at 0.7 × `descent_mps` (1.26 to 0.115 m took
+  4.1 s at 0.4 m/s set);
+- 3 s to confirm touchdown (3.1 s measured).
+
+For the run's 4.73 m route at 1.18 m that is 2.05 + 11.46 = 13.5 s, against
+the 12.6 s measured. The reach MGG is given uses the same overhead.
+
 **Landing at home** (diag-drone3 §2). The recharge starts only on a
 touchdown within `home_tolerance_m` (1 m) of the pad. In run drone-3mps the
 drone landed on the first safe spot of a 3 m search, 1.2 m off the pad and

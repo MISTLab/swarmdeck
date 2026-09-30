@@ -77,7 +77,8 @@ def time_needed_home(
     landing_s: float,
 ) -> float:
     """Route home at cruise x route_factor, else straight line x
-    straight_factor; plus landing and the reserve."""
+    straight_factor; plus `landing_s`, the return's time beyond its route
+    (DroneConfig.return_overhead_s), and the reserve."""
     if route_length_m is not None:
         distance = route_length_m * config.route_factor
     else:

@@ -59,6 +59,9 @@ TOUCHDOWN_HEIGHT_M = 0.15
 LANDING_STALL_S = 20.0
 LANDING_PROGRESS_M = 0.1
 LANDING_SITE_TOLERANCE_M = 0.2
+# A landing descends only once the drone has slowed to this over its site
+# (diag-drone3 §3: the return's landing began at about 2 m/s).
+LANDING_SETTLE_MPS = 0.2
 RETURN_ATTEMPTS = 3
 # The collision alert clears after this long with no contact, and at touchdown.
 COLLISION_CLEAR_S = 10.0
@@ -530,7 +533,7 @@ class FlightSupervisor:
             inputs.home_route_m,
             straight,
             self.config.cruise_mps,
-            self.config.landing_s(height),
+            self.config.return_overhead_s(height),
         )
 
     def _climb(self, inputs: FlightInputs, dt: float):
@@ -615,7 +618,9 @@ class FlightSupervisor:
                     "Emergency landing stalled away from observed ground",
                 )
                 self._landing_stalled = True
-        if self.state == LANDING and off_site:
+        if self.state == LANDING and (
+            off_site or inputs.speed_mps > LANDING_SETTLE_MPS
+        ):
             self._touch_since = None
             return [self._hold(site_x, site_y, z_set, yaw_set)]
         # Keep the target more than 0.2 m below every pose in the +/-0.15 m

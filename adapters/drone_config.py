@@ -35,6 +35,22 @@ from typing import Any
 # there: the drone and MGG containers mount this file alone.
 EGO_COMMANDS = ("legacy", "ordered")
 SCOUT_BAND_MARGIN_M = 0.15
+# The return's time model (diag-drone3 §3, run drone-3mps: 12.6 s from the
+# trigger to touchdown against 7.0 s budgeted, 3.5 s into the reserve).
+# The descent setpoint is followed at this fraction of descent_mps: 1.26 to
+# 0.115 m took 4.1 s at 0.4 m/s set, 0.28 m/s.
+DESCENT_TRACKING = 0.7
+# Touchdown confirmed (setpoint 0.2 m under the drone, climb under
+# touchdown_speed_mps for 1 s, through the climb filter): 3.1 s measured.
+TOUCHDOWN_SETTLE_S = 3.0
+# From the trigger to the route flown: the claim, MGG's plan (0.3-0.4 s in
+# mgg.log) and EGO taking the goal.
+RETURN_START_S = 1.0
+# Braking from cruise (3 m/s at 3 m/s^2: 1 s) and settling over the site
+# below LANDING_SETTLE_MPS (flight_supervisor) before descending.
+ARRIVAL_S = 2.0
+# Moving over a site up to home_tolerance_m off the pad: 1.2 m took 1.5 s.
+SITE_MOVE_MPS = 0.8
 MIN_SCOUT_BAND_WIDTH_M = 2 * SCOUT_BAND_MARGIN_M + 0.2
 
 
@@ -152,8 +168,21 @@ class DroneConfig:
             )
 
     def landing_s(self, height_m: float) -> float:
-        """Time to descend `height_m` and settle."""
-        return max(0.0, float(height_m)) / self.descent_mps + 2.0
+        """Time to descend `height_m`, as the descent is flown, and settle."""
+        return (
+            max(0.0, float(height_m)) / (self.descent_mps * DESCENT_TRACKING)
+            + TOUCHDOWN_SETTLE_S
+        )
+
+    def return_overhead_s(self, height_m: float) -> float:
+        """A return home's time beyond its route: its start, the arrival,
+        the move to a site within home_tolerance_m and the landing."""
+        return (
+            RETURN_START_S
+            + ARRIVAL_S
+            + self.home_tolerance_m / SITE_MOVE_MPS
+            + self.landing_s(height_m)
+        )
 
     @classmethod
     def from_session(

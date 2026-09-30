@@ -79,9 +79,25 @@ def test_an_empty_explore_region_or_no_teleop_speed_is_refused(fleet):
         DroneConfig.from_session(fleet, FLIGHT, 0.354, 0.125)
 
 
-def test_landing_time_is_the_descent_plus_settling():
+def test_landing_time_is_the_descent_as_flown_plus_settling():
+    """diag-drone3 §3: the drone followed the 0.4 m/s descent setpoint at
+    0.28 m/s (1.26 to 0.115 m in 4.1 s), and touchdown took 3.1 s to
+    confirm; the model had 0.4 m/s and 2 s."""
     config = DroneConfig(descent_mps=0.4)
-    assert config.landing_s(1.2) == pytest.approx(1.2 / 0.4 + 2.0)
+    assert config.landing_s(1.2) == pytest.approx(1.2 / 0.28 + 3.0)
+
+
+def test_the_return_overhead_covers_run_drone_3mps_landing():
+    """diag-drone3 §3: 12.6 s from the return's trigger to touchdown, for
+    2.05 s of route (4.73 m x 1.3 at 3 m/s) budgeted with 7.0 s in all;
+    the landing used 3.5 s of the reserve. The terms: the return's start
+    (claim, MGG plan, EGO), braking from cruise and settling over the site
+    before descending, the move to a site up to home_tolerance_m off the
+    pad, the descent as flown and the touchdown settle."""
+    config = DroneConfig()
+    overhead = config.return_overhead_s(1.18)
+    assert overhead == pytest.approx(1.0 + 2.0 + 1.0 / 0.8 + 1.18 / 0.28 + 3.0)
+    assert 4.73 * 1.3 / 3.0 + overhead >= 12.6
 
 
 @pytest.mark.parametrize(
