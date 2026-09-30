@@ -56,6 +56,9 @@ from pathlib import Path
 # this. Its start behind the fleet
 # alone puts it farther from the reference (0.5 m more in the SubT hangar).
 AHEAD_MARGIN_M = 5.0
+# A ground robot never farther than this from its own start in the window
+# never left its start area (diag-drone4 §0: the Spot, 0.64 m). Flagged.
+START_AREA_M = 3.0
 # Checks of the run that cannot be made; reported, never failed.
 SKIPPED = {
     "fleet_award": (
@@ -305,8 +308,9 @@ def drone_flags(records, robot_id) -> dict:
     exploration `blocked` while the drone hovered (`flying`), each stretch
     with its length; and each touchdown after which no recharge started
     (no `recharge_remaining_s` while it stayed landed), with the
-    `no_recharge` alert if raised. Reported, never failed: the criteria
-    already fail the run these lead to."""
+    `no_recharge` alert if raised; and the occupied starts and seconds
+    short of EGO goals the adapter counted (diag-drone4 §5 G3). Reported,
+    never failed: the criteria already fail the run these lead to."""
     blocked, landed = [], []
     since = previous = stretch = airborne_pct = None
     for record in _of(records, robot_id):
@@ -357,11 +361,52 @@ def drone_flags(records, robot_id) -> dict:
         + ")"
         for item in unrecharged
     ]
+    occupied = counter_gain(records, robot_id, "occupied_starts")
+    short = counter_gain(records, robot_id, "short_of_goal_s")
+    if occupied:
+        flags.append(f"{occupied:.0f} occupied start(s)")
+    if short is not None and short >= 1.0:
+        flags.append(f"{short:.0f} s hovering short of EGO goals")
     return {
         "blocked_airborne": blocked,
         "landed_without_recharge": unrecharged,
+        "occupied_starts": occupied,
+        "short_of_goal_s": None if short is None else round(short, 1),
         "flags": flags,
     }
+
+
+def counter_gain(records, robot_id, key):
+    """What a cumulative flight counter of the adapter (diag-drone4 §5 G3:
+    `occupied_starts`, `short_of_goal_s`) gained over the records, a fall
+    being an adapter restart counted from 0; None when never recorded."""
+    values = [
+        r["flight"][key]
+        for r in _of(records, robot_id)
+        if isinstance(r.get("flight"), dict)
+        and isinstance(r["flight"].get(key), (int, float))
+    ]
+    if not values:
+        return None
+    gain = 0
+    for before, after in zip(values, values[1:]):
+        gain += after - before if after >= before else after
+    return gain
+
+
+def stayed_at_start(records, ground, trajectory=None) -> list[dict]:
+    """The ground robots never farther than START_AREA_M from their own
+    first position: stuck from the start (diag-drone4 §0)."""
+    out = []
+    for robot in ground:
+        track = positions(records, robot, trajectory)
+        if not track:
+            continue
+        x0, y0 = track[0]
+        farthest = max(math.hypot(x - x0, y - y0) for x, y in track)
+        if farthest < START_AREA_M:
+            out.append({"robot": robot, "farthest_m": round(farthest, 2)})
+    return out
 
 
 def _blocked_stretch(since, until) -> dict:
@@ -535,7 +580,14 @@ def run_report(records, drone, ground, reserve_s, window=None, trajectory=None) 
     flagged = drone_flags(judged, drone)
     result["blocked_airborne"] = flagged["blocked_airborne"]
     result["landed_without_recharge"] = flagged["landed_without_recharge"]
-    result["flags"] = flagged["flags"]
+    result["occupied_starts"] = flagged["occupied_starts"]
+    result["short_of_goal_s"] = flagged["short_of_goal_s"]
+    result["stayed_at_start"] = stayed_at_start(judged, ground, track)
+    result["flags"] = flagged["flags"] + [
+        f"{item['robot']} never left its start area ({item['farthest_m']:.1f} m "
+        f"from its start at most)"
+        for item in result["stayed_at_start"]
+    ]
     if window is not None:
         result["after_window"] = {
             "records": sum(

@@ -1366,6 +1366,16 @@ as text; on run drone-3mps: "blocked while airborne for 546 s (from sim
 writes the same per drone (`start.json`'s `drones`) to `metrics.json`'s
 `drone_flags` and appends them to its summary line.
 
+Since diag-drone4 §5 G3 the judge also flags three more things:
+- `occupied_starts`: the occupied starts the adapter handled in the window.
+- `short_of_goal_s`: the seconds EGO waited short of a route's goal. Both
+  are gains of cumulative counters in the drone's flight telemetry
+  (`DroneBridge.flight_counters`); a fall in a counter is an adapter
+  restart. They are null for runs recorded before the counters existed.
+- `stayed_at_start`: each ground robot never farther than 3 m
+  (`START_AREA_M`) from its own start. In run drone-r2 it flags "robot_3
+  never left its start area (1.0 m from its start at most)".
+
 **Operator-directed exploration in the lower level**, on a stack launched
 for these checks alone, not one kept after a trial: a trial stops the
 mapping service and every C-SLAM peer before it archives the maps, even with

@@ -507,6 +507,11 @@ class DroneBridge(RobotBridge):
         self._retreat = BreadcrumbRetreat()
         # Why the retreat along the crumbs stopped, while the drone climbs.
         self._retreat_stop_reason: str | None = None
+        # Observability (diag-drone4 §5 G3), in the flight telemetry: the
+        # occupied starts handled, and the seconds EGO waited short of a
+        # route's goal, since the adapter started (flight_counters).
+        self._occupied_starts = 0
+        self._short_of_goal_s = 0.0
         # (point, when) of the last occupied start, while scouting routes
         # keep away from it (OCCUPIED_START_*_BAN).
         self._occupied_start_ban: tuple[tuple, float] | None = None
@@ -2282,6 +2287,7 @@ class DroneBridge(RobotBridge):
                 route.goal_sent_again(now)
             pose = self.map_pose()
             index, resends = route.index, route.resends
+            short_before = route.short_of_goal_s
             outcome = route.observe(
                 now,
                 (pose["x"], pose["y"], pose.get("z", 0.0)),
@@ -2289,6 +2295,7 @@ class DroneBridge(RobotBridge):
                 self._ego_goal_current(),
                 self._speed_mps(now),
             )
+            self._short_of_goal_s += route.short_of_goal_s - short_before
             if outcome == NEXT:
                 if route.index == index and route.resends > resends:
                     self.node.get_logger().warn(
@@ -2320,6 +2327,7 @@ class DroneBridge(RobotBridge):
             self._hold_here()
             self._publish_ego_cancel()
             retreat.brake(now, xyz, generation)
+            self._occupied_starts += 1
             self._retreat_stop_reason = None
             self._occupied_start_ban = (xyz, now)
         target = retreat.tick(
@@ -2834,6 +2842,15 @@ class DroneBridge(RobotBridge):
     def capabilities(self) -> list[str]:
         return [*super().capabilities(), "battery", "flight"]
 
+    def flight_counters(self) -> dict:
+        """Counters the judge flags (diag-drone4 §5 G3), cumulative since
+        the adapter started: occupied starts handled, and seconds EGO
+        waited short of a route's goal."""
+        return {
+            "occupied_starts": self._occupied_starts,
+            "short_of_goal_s": round(self._short_of_goal_s, 1),
+        }
+
     def _current_space_above_clear(self, now: float) -> bool:
         if (
             self.supervisor.state == LANDED
@@ -2853,7 +2870,8 @@ class DroneBridge(RobotBridge):
         now = time.monotonic()
         clear = self._current_space_above_clear(now)
         state["battery"] = round(self.battery_model.charge, 3)
-        state["flight"] = self.supervisor.telemetry(
-            now, pose.get("z"), space_above_clear=clear
-        )
+        state["flight"] = {
+            **self.supervisor.telemetry(now, pose.get("z"), space_above_clear=clear),
+            **self.flight_counters(),
+        }
         return state

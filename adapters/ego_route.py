@@ -240,6 +240,11 @@ class EgoRoute:
         # Since when EGO has sat in WAIT_TARGET after taking the goal.
         self._waiting_since: float | None = None
         self.resends = 0
+        # Seconds EGO has waited (WAIT_TARGET, this goal's, after taking
+        # it) short of arrival, over the route: hovering short of a goal
+        # (diag-drone4 §5 G3); and when that was last observed.
+        self.short_of_goal_s = 0.0
+        self._short_seen_at: float | None = None
 
     def target(self):
         return self.waypoints[self.index]
@@ -291,6 +296,12 @@ class EgoRoute:
         ):
             self._reason = NOT_TAKEN_REASON.format(seconds=now - self._goal_sent_at)
             return FAILED
+        if state == EGO_WAITING and self._taken:
+            if self._short_seen_at is not None:
+                self.short_of_goal_s += now - self._short_seen_at
+            self._short_seen_at = now
+        else:
+            self._short_seen_at = None
         distance = math.dist(position, self.target())
         if self._best is None or distance <= self._best - self.progress_m:
             self._best, self._best_at = distance, now

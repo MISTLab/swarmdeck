@@ -612,7 +612,53 @@ def test_a_landing_that_starts_no_recharge_is_flagged():
 
 def test_a_good_run_raises_no_flags():
     flags = report.drone_flags(good_run(), "robot_4")
-    assert flags == {"blocked_airborne": [], "landed_without_recharge": [], "flags": []}
+    assert flags == {
+        "blocked_airborne": [],
+        "landed_without_recharge": [],
+        # Not recorded by this run's adapter.
+        "occupied_starts": None,
+        "short_of_goal_s": None,
+        "flags": [],
+    }
+
+
+def counted(record, occupied, short):
+    record["flight"].update(occupied_starts=occupied, short_of_goal_s=short)
+    return record
+
+
+def test_occupied_starts_and_time_short_of_goals_are_flagged():
+    """diag-drone4 §5 G3: four occupied starts and about 4 min hovering
+    short of EGO goals went unflagged in run drone-r2. The adapter's
+    counters are cumulative; the window counts what they gained in it,
+    across an adapter restart too."""
+    run = [
+        counted(state(0, "robot_4", 0.0, flight("flying")), 2, 30.0),
+        counted(state(100, "robot_4", 5.0, flight("flying")), 4, 150.5),
+        counted(state(200, "robot_4", 5.0, flight("flying")), 1, 10.0),  # restart
+        counted(state(300, "robot_4", 5.0, flight("flying")), 1, 12.0),
+    ]
+    flags = report.drone_flags(run, "robot_4")
+    assert flags["occupied_starts"] == 3
+    assert flags["short_of_goal_s"] == pytest.approx(132.5)
+    text = " ".join(flags["flags"])
+    assert "3 occupied start(s)" in text
+    assert "132 s hovering short of EGO goals" in text
+
+
+def test_a_ground_robot_that_never_leaves_its_start_area_is_flagged():
+    """diag-drone4 §0: robot_3 (the Spot) moved 1.09 m in the whole run,
+    never farther than 0.64 m from its start. Flagged, never failed."""
+    run = good_run() + [
+        state(0, "robot_3", -16.5),
+        state(500, "robot_3", -15.9),
+    ]
+    result = report.run_report(run, "robot_4", ["robot_0", "robot_3"], 120.0)
+    assert result["stayed_at_start"] == [
+        {"robot": "robot_3", "farthest_m": pytest.approx(0.6)}
+    ]
+    assert "robot_3 never left its start area (0.6 m" in " ".join(result["flags"])
+    assert "robot_3" not in " ".join(report.report_failures(result))
 
 
 def test_the_judge_reports_the_flags_but_fails_on_the_criteria_only():

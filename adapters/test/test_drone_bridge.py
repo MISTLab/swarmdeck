@@ -109,6 +109,8 @@ def make_bridge(drone_module, sim_module, state=FLYING):
     bridge._blocked_restarts_failed = 0
     bridge._blocked_restart_failed = None
     bridge._occupied_start_ban = None
+    bridge._occupied_starts = 0
+    bridge._short_of_goal_s = 0.0
     # Every bridge that leaves the fleet or ticks the flight reaches MGG's
     # services and the reach topic.
     for name in (
@@ -3995,6 +3997,32 @@ def test_an_occupied_start_without_corridor_or_room_to_climb_replans_from_the_ho
     assert "operator" not in alerts[0].message
     bridge._publish_ego_cancel.assert_called()
     assert bridge._publish_source.call_args.args[0] == "adapter"
+
+
+def test_the_flight_telemetry_counts_occupied_starts_and_time_short_of_goals(
+    drone_module, sim_module, monkeypatch
+):
+    """diag-drone4 §5 G3: the judge flags both, from robot_state."""
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.follow_path(plan())
+    assert bridge.flight_counters() == {"occupied_starts": 0, "short_of_goal_s": 0.0}
+    bridge.map_pose = lambda: {"x": 4.0, "y": 2.0, "z": 1.3, "yaw": 0.0}
+    bridge._ego_state = "EXEC_TRAJ"
+    bridge._ego_tick()  # handed the final goal
+    bridge._ego_tick()
+    bridge.map_pose = lambda: {"x": 7.0, "y": 2.0, "z": 1.3, "yaw": 0.0}
+    bridge._ego_state = "WAIT_TARGET"
+    for _ in range(11):
+        clock[0] += 0.1
+        bridge._odom_at = clock[0]
+        bridge._ego_tick()
+    assert bridge.flight_counters()["short_of_goal_s"] == pytest.approx(1.0)
+    bridge._on_ego_state(type("Msg", (), {"data": "OCCUPIED_START"})())
+    bridge._ego_tick()
+    counters = bridge.flight_counters()
+    assert counters["occupied_starts"] == 1
+    assert counters["short_of_goal_s"] == pytest.approx(1.0)  # kept after the route
 
 
 def test_an_occupied_start_at_speed_brakes_before_retreating(

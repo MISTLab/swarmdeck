@@ -154,6 +154,21 @@ def test_an_intermediate_goal_is_handed_over_not_arrived_at():
     assert r.observe(1.5, (3.2, 0.0, 1.0), "WAIT_TARGET", speed_mps=0.0) == NEXT
 
 
+def test_the_time_ego_waits_short_of_the_goal_is_counted():
+    """diag-drone4 §5 G3: about 4 min of hovering short of goals went
+    uncounted. Only WAIT_TARGET after EGO took the goal counts: not the
+    wait before it took it, not executing."""
+    r = EgoRoute(((8.0, 0.0, 1.0),), "robot_4/odom", 0.0)
+    r.observe(1.0, (0.0, 0.0, 1.0), "WAIT_TARGET")  # not taken yet
+    r.observe(2.0, (0.0, 0.0, 1.0), "EXEC_TRAJ")
+    r.observe(3.0, (6.0, 0.0, 1.0), "EXEC_TRAJ")
+    assert r.short_of_goal_s == 0.0
+    r.observe(3.5, (6.6, 0.0, 1.0), "WAIT_TARGET")
+    r.observe(5.5, (6.6, 0.0, 1.0), "WAIT_TARGET")
+    r.observe(6.0, (6.6, 0.0, 1.0), "WAIT_TARGET", current=False)
+    assert r.short_of_goal_s == pytest.approx(2.0)
+
+
 def test_ego_stuck_planning_is_a_trajectory_failure():
     r = route()
     assert r.observe(1.0, (0.0, 0.0, 1.0), "GEN_NEW_TRAJ") == CONTINUE
