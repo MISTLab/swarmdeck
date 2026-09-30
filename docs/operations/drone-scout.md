@@ -1102,7 +1102,14 @@ goal or teleop since the block, and the battery verdict asks for nothing:
   and unknown types never do (review r5 I1). Each recovery step reads the
   epoch once, before deciding, and drops its decision (hold, retry or
   return) if the live epoch has moved on by the time it would publish it;
-  an automatic start is dropped the same way just before it is made. So a
+  an automatic start is dropped the same way just before it is made. The
+  automatic start keeps its epoch through startup: compared again when
+  `exploration.start()` returns, and on the next tick before the start is
+  taken for a success. Overtaken, its exploration is stopped (the
+  adapter's own stop and a hold, which never bump the epoch) and the block
+  is taken over, unless the operator's command was to explore (Explore on,
+  Explore here, resume scouting), whose exploration then runs on (review
+  r6 I1). So a
   concurrent operator command, even one refused later, is never adopted by
   older recovery work (review r5 I2). Once a hold (or restart) is
   established, exploration's status no longer ends it: a map-epoch

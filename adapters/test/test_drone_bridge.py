@@ -1148,6 +1148,132 @@ def test_a_real_map_epoch_advance_during_the_hold_keeps_it(
         assert explorer.active
 
 
+def holding_rig(drone_module, sim_module, monkeypatch):
+    """A blocked drone holding for its automatic restart, with the real
+    exploration, cancel and drive."""
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = with_mgg(make_bridge(drone_module, sim_module))
+    explorer, _status, _empty_path = real_exploration(bridge)
+    bridge.exploration = explorer
+    explorer.bridge.cancel_goal.side_effect = bridge._cancel_nav
+    explorer.bridge.drive.side_effect = bridge.drive
+    explorer.bridge._goal_lock = bridge._goal_lock
+    explorer.bridge.follow_path.side_effect = bridge.follow_path
+    type(explorer.bridge)._goal_generation = property(
+        lambda _self: bridge._goal_generation
+    )
+    explorer.start()
+    explorer.stop(status="blocked")
+    bridge._flight_tick()  # the hold
+    return clock, bridge, explorer
+
+
+REFUSED_OR_STOP = {
+    "stale return home": {"type": "plan_objective", "objective": "return_home"},
+    "refused takeoff": {"type": "flight_command", "action": "takeoff"},
+    "stop": {"type": "stop"},
+    "explore on": {"type": "explore", "enabled": True},
+}
+
+
+@pytest.mark.parametrize("command", list(REFUSED_OR_STOP))
+def test_an_operator_command_during_the_automatic_start_stops_it(
+    drone_module, sim_module, monkeypatch, command
+):
+    """Review r6 I1: the start passed the fence, and paused at the entry of
+    exploration.start() while an operator command came (a Return Home
+    refused for stale map stamps; a Take-off refused while flying; Stop as
+    the control). Released, the start must not stand: exploration ends up
+    stopped, and no route reaches EGO."""
+    from types import SimpleNamespace as NS
+
+    from adapters.drone_blocked import BLOCKED_HOLD_S
+    from adapters.test.test_exploration import path
+
+    clock, bridge, explorer = holding_rig(drone_module, sim_module, monkeypatch)
+    entered, release = threading.Event(), threading.Event()
+    start = explorer.start
+
+    def paused_start():
+        entered.set()
+        assert release.wait(5.0)
+        start()
+
+    explorer.start = paused_start
+    clock[0] += BLOCKED_HOLD_S
+    tick = threading.Thread(target=bridge._flight_tick)
+    tick.start()
+    assert entered.wait(5.0)
+    before = bridge.operator_epoch
+    msg = REFUSED_OR_STOP[command]
+    stale = command == "stale return home"
+    reader = getattr(bridge, "_mapping_authority", None)
+    if stale:
+        bridge._mapping_authority = NS(current=lambda: None)
+    sender = threading.Thread(target=operator, args=(bridge, msg))
+    sender.start()
+    while bridge.operator_epoch == before:  # the command's bump, then it waits
+        time.sleep(0.001)
+    release.set()
+    tick.join(5.0)
+    sender.join(5.0)
+    assert not tick.is_alive() and not sender.is_alive()
+    if stale:
+        bridge._mapping_authority = reader
+    explorer.on_path(path(stamp=3))  # MGG's first path, late
+    for _ in range(int(3 * BLOCKED_HOLD_S / 0.2)):
+        clock[0] += 0.2
+        bridge._flight_tick()
+    assert bridge._blocked_restart is None
+    if command == "explore on":
+        # The operator wants it exploring: the automatic start's
+        # exploration is theirs now, and it runs on.
+        assert explorer.active, (explorer.status, explorer.reason)
+        return
+    assert not explorer.active
+    bridge._send_ego_goal.assert_not_called()
+
+
+@pytest.mark.parametrize("command", ["stale return home", "explore on", "stop"])
+def test_an_operator_command_after_the_automatic_start_before_the_next_tick(
+    drone_module, sim_module, monkeypatch, command
+):
+    """Review r6 I1 ruling: the next tick compares the epoch before taking
+    the start for a success. A refused command stops the automatic start's
+    exploration; an operator Explore keeps it (the operator's now)."""
+    from types import SimpleNamespace as NS
+
+    from adapters.drone_blocked import BLOCKED_HOLD_S
+
+    clock, bridge, explorer = holding_rig(drone_module, sim_module, monkeypatch)
+    clock[0] += BLOCKED_HOLD_S
+    bridge._flight_tick()  # the automatic start
+    assert explorer.active and bridge._blocked_restart is not None
+    reader = getattr(bridge, "_mapping_authority", None)
+    if command == "stale return home":
+        bridge._mapping_authority = NS(current=lambda: None)
+    operator(bridge, REFUSED_OR_STOP[command])
+    bridge._mapping_authority = reader
+    for _ in range(5):
+        clock[0] += 0.2
+        bridge._flight_tick()
+    assert bridge._blocked_restart is None
+    assert explorer.active is (command == "explore on")
+
+
+def test_the_automatic_start_fence_drops_an_overtaken_restart(
+    drone_module, sim_module, monkeypatch
+):
+    clock, bridge, explorer = holding_rig(drone_module, sim_module, monkeypatch)
+    starts = explorer.start_client.call_async.call_count
+    bridge._blocked_restart = (clock[0] + 20.0, explorer.end_state().ended, 0)
+    bridge._start_retry = (clock[0], 0.5)
+    bridge.note_operator_command("stop")
+    bridge._pump_start(clock[0])
+    assert explorer.start_client.call_async.call_count == starts
+    assert bridge._blocked_restart is None and bridge._start_retry is None
+
+
 OPERATOR_COMMANDS = [
     {"type": "stop"},
     {"type": "cancel_goal"},

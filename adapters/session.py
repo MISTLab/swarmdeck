@@ -65,6 +65,16 @@ OPERATOR_COMMAND_TYPES = frozenset(
 )
 
 
+def _starts_exploring(msg: dict[str, Any]) -> bool:
+    """The operator asks for exploring: Explore on, or a drone's "Explore
+    here" or resume scouting."""
+    kind = msg.get("type")
+    return (kind == "explore" and msg.get("enabled") is True) or (
+        kind == "flight_command"
+        and msg.get("action") in ("explore_region", "resume_scouting")
+    )
+
+
 def _call(bridge: Any, name: str, *args: Any) -> Any:
     fn = getattr(bridge, name, None)
     return fn(*args) if callable(fn) else None
@@ -197,7 +207,7 @@ async def dispatch_command(
         # before anything else happens (review r4 I1 ruling). Protocol
         # messages (hello_ack on every reconnect) and unknown types are no
         # takeover (review r5 I1).
-        _call(bridge, "note_operator_command", kind)
+        _call(bridge, "note_operator_command", kind, _starts_exploring(msg))
     if not command_matches_map_epoch(bridge, msg):
         _emit(
             bridge,

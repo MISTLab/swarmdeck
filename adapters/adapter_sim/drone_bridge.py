@@ -1551,6 +1551,13 @@ class DroneBridge(RobotBridge):
             return
         before = exploration.end_state().ended
         exploration.start()
+        if restart is not None and restart[2] != self.operator_epoch:
+            # An operator command came during the automatic start (after
+            # the fence above), refused or not: the start does not stand
+            # (review r6 I1).
+            self._start_retry = None
+            self._stop_overtaken_restart(exploration)
+            return
         # Started, even if MGG ended it already (on the ROS thread, between
         # the start and this read): the end is recorded, not retried over.
         after = exploration.end_state()
@@ -1563,6 +1570,28 @@ class DroneBridge(RobotBridge):
                 f"({getattr(exploration, 'status', None)}); retrying"
             )
         self._start_retry = (now + delay, min(delay * 2.0, START_RETRY_S[1]))
+
+    def _stop_overtaken_restart(self, exploration) -> None:
+        """An automatic restart an operator command overtook during its
+        start: its exploration is stopped (the adapter's own stop, and a
+        hold; neither bumps the operator epoch), and its block is taken
+        over (review r6 I1)."""
+        self._blocked_restart = None
+        self._blocked_restart_failed = None
+        self._blocked_epoch = None
+        policy = getattr(self, "_blocked_retry", None)
+        if policy is not None:
+            policy.taken_over()
+        operator_explores = (
+            getattr(self, "_operator_explore_epoch", None) == self.operator_epoch
+        )
+        if exploration.end_state().active and not operator_explores:
+            exploration.stop(status="stopped")
+            self._hold_here()
+        self.supervisor._clear("exploration_blocked")
+        self.node.get_logger().info(
+            f"[{self.id}] automatic exploration restart stopped: taken over"
+        )
 
     def _flight_tick(self) -> None:
         now = time.monotonic()
@@ -1637,6 +1666,13 @@ class DroneBridge(RobotBridge):
         ends = exploration.end_state()
         log = self.node.get_logger()
         restart = getattr(self, "_blocked_restart", None)
+        if restart is not None and restart[2] != epoch:
+            # Overtaken by an operator command: checked before its start is
+            # taken for a success. A start already made is stopped
+            # (review r6 I1).
+            self._stop_overtaken_restart(exploration)
+            restart = None
+            ends = exploration.end_state()
         if restart is not None and (ends.active or ends.ended != restart[1]):
             self._blocked_restart = restart = None  # it started
         if restart is not None and (
@@ -2230,12 +2266,15 @@ class DroneBridge(RobotBridge):
             self._reset_route_watchdog()
             return self._goal_generation
 
-    def note_operator_command(self, kind=None) -> None:
+    def note_operator_command(self, kind=None, starts_exploring=False) -> None:
         """An operator command has come (the adapter session calls this
-        first, for every command; review r4 I1 ruling): a new
+        first, for every operator command; review r4 I1 ruling): a new
         operator-takeover epoch, which ends any automatic blocked-exploration
-        hold or restart."""
-        self.operator_epoch = next(self._operator_epochs)
+        hold or restart. `starts_exploring`: the operator asks for exploring
+        (an automatic start's exploration is then left running for them)."""
+        epoch = next(self._operator_epochs)
+        self._operator_explore_epoch = epoch if starts_exploring else None
+        self.operator_epoch = epoch
 
     def stop(self) -> None:
         """Hover in place (never cut the motors). An operator's."""
