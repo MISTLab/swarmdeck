@@ -43,10 +43,11 @@ map:
     robot_3: {x: -16.5, y: -1.0, z: 0.15, yaw: 0.0}
     # The drone's pad: takeoff_clearance_radius (adapters/landing_ground.py)
     # derives 1.755 m from the climb and grounded lidar height. This pad
-    # clears the back wall (x = -20), side walls (y = +/-5.5), and ground
-    # robots' bodies (0.5 m allowance). The operator's live scan measured
-    # the nearest band return at 2.04 m, about 0.29 m beyond the radius.
-    robot_4: {x: -18.0, y: -2.75, z: 0.05, yaw: 0.0}
+    # clears the back wall by 2.0 m and the nearest side wall by 2.5 m.
+    # Each ground robot's allowance is its spec's half-diagonal; the Spot
+    # is closest, with about 0.14 m beyond the take-off radius after that
+    # allowance. This replaces (-18.0, -2.75), which failed that bound.
+    robot_4: {x: -18.0, y: -3.0, z: 0.05, yaw: 0.0}
 
 alerts:
   unattended_threshold_s: 45

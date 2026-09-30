@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import math
 from pathlib import Path
 
 import pytest
@@ -297,13 +298,13 @@ SUBT_STARTS = {
     "robot_1": (-14.5, -1.0),
     "robot_2": (-16.5, 1.0),
     "robot_3": (-16.5, -1.0),
-    "robot_4": (-18.0, -2.75),
+    "robot_4": (-18.0, -3.0),
 }
 
 
 def test_the_subt_drone_pad_keeps_the_take_off_radius_clear():
     """The pad keeps the geometry-derived radius from the hangar walls and
-    every ground robot's body (at most 0.5 m from its start point)."""
+    every ground robot's body, bounded by its spec's half-diagonal."""
     import yaml
 
     from adapters.drone_config import DroneConfig
@@ -325,14 +326,18 @@ def test_the_subt_drone_pad_keeps_the_take_off_radius_clear():
         flight.takeoff_height_m, flight.base_height_m + spec.lidar_z
     )
     assert radius == pytest.approx(1.755)
-    body = 0.5
     assert pad["x"] - (-20.0) > radius  # back wall
     assert 5.5 - abs(pad["y"]) > radius  # side walls
     for robot, pose in poses.items():
         if robot == "robot_4":
             continue
-        gap = ((pose["x"] - pad["x"]) ** 2 + (pose["y"] - pad["y"]) ** 2) ** 0.5
-        assert gap - body > radius, robot
+        platform = config["fleet"]["robot_types"].get(
+            robot, config["fleet"]["robot_type"]
+        )
+        body_spec = robot_spec(platform)
+        allowance = math.hypot(body_spec.length, body_spec.width) / 2
+        gap = math.hypot(pose["x"] - pad["x"], pose["y"] - pad["y"])
+        assert gap - allowance > radius, robot
 
 
 def test_a_stationary_fleet_with_the_drone_over_its_pad_is_not_ahead():

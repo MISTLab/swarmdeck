@@ -51,10 +51,15 @@ sensor height is 0.045 m and the default 1.2 m climb needs **1.755 m** clearance
 A wall at 1.64 m therefore still blocks take-off; the earlier ~1.5 m radius
 estimate was incorrect.
 
-The SubT pad is now (-18.0, -2.75), yaw 0, spawn z 0.05. The operator's live
-scan measured the nearest band return there at 2.04 m (about 0.29 m margin).
-This position clears the hangar walls and the ground robots with a 0.5 m body
-allowance; it replaces the blocked pad at (-17.9, 3.4).
+The SubT pad is now (-18.0, -3.0), yaw 0, spawn z 0.05, with 2.0 m to the
+back wall and 2.5 m to the nearest side wall. The test bounds each ground
+robot's body by its spec's half-diagonal, `hypot(length, width) / 2`, and
+requires the centre-to-pad gap minus that allowance to exceed 1.755 m.
+The Spot's allowance is 0.604 m (the Bunker's is 0.643 m); the Spot leaves
+about 0.14 m of margin after that conservative bound. This replaces
+(-18.0, -2.75), which failed the spec-derived allowance check. The earlier
+live scan at that old pad does not validate fixtures at the new position;
+a live trial has not yet verified the new pad.
 
 ## Building
 
