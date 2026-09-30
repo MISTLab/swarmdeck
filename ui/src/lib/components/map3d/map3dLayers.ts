@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { padExclusionRings } from '../map/padExclusions';
 import { decalPose, mapFrameZ, routePositions, type MapPoint3D } from './mapFrames';
 import { overlayFrameOnGlobalGrid } from '../map/overlayFrame';
 import { Line2 } from 'three/addons/lines/Line2.js';
@@ -39,6 +40,7 @@ export class Map3DLayers {
   // Sub-groups
   private gridGroup = new THREE.Group();
   private pathsGroup = new THREE.Group();
+  private padsGroup = new THREE.Group();
   private goalsGroup = new THREE.Group();
   private trailsGroup = new THREE.Group();
   private detectionsGroup = new THREE.Group();
@@ -53,6 +55,7 @@ export class Map3DLayers {
   constructor() {
     this.group.add(this.gridGroup);
     this.group.add(this.pathsGroup);
+    this.group.add(this.padsGroup);
     this.group.add(this.goalsGroup);
     this.group.add(this.trailsGroup);
     this.group.add(this.detectionsGroup);
@@ -135,6 +138,8 @@ export class Map3DLayers {
     // Rebuild only when source data changes. Animation never recreates geometry.
     const robots = options.robots;
     const changed = (key: string, values: unknown[]) => this.dependencies.changed(key, values);
+    if (changed('pads', robots.flatMap(r => [r.robot_id, r.pad_exclusions])))
+      this.updatePads(robots, options.getGroundZ);
     if (changed('goals', goalDependencies(robots, options.showPlans)))
       this.updateGoals(robots, options.showPlans, options.time, options.getGroundZ);
     if (changed('paths', pathDependencies(robots, options.showPlans, fleet.selected)))
@@ -157,6 +162,18 @@ export class Map3DLayers {
     if (changed('loops', loopDependencies(robots, options.showPlans, mapStore.slamGraphs)))
       this.updateLoopClosures(options.showPlans);
     this.updateNetworkDecal(options.showNetwork);
+  }
+
+  private updatePads(robots: MapRobot[], getGroundZ?: (x: number, y: number) => number) {
+    this.clearGroup(this.padsGroup);
+    for (const ring of padExclusionRings(robots)) {
+      const geometry = new THREE.BufferGeometry().setFromPoints(ring.map(p =>
+        new THREE.Vector3(p.x, p.y, mapFrameZ(p, getGroundZ) + 0.05)));
+      const material = new THREE.LineDashedMaterial({color: 0xf59e0b, dashSize: 0.2, gapSize: 0.1});
+      const line = new THREE.Line(geometry, material);
+      line.computeLineDistances();
+      this.padsGroup.add(line);
+    }
   }
 
   public invalidate() {

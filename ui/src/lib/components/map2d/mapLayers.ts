@@ -6,6 +6,7 @@ make pointer handling, map selection, and reset controls harder to navigate.
 The functions intentionally receive the current viewport and layer toggles;
 they remain stateless apart from the trail history supplied by the component. */
 
+import { padExclusionRings } from '../map/padExclusions.ts';
 import { overlayFrameOnGlobalGrid } from '../map/overlayFrame.ts';
 import { displayedRoute, type MapRobot, type RoutePoint } from '../map/mapRobot.ts';
 import { fleet } from '$lib/stores/fleet.svelte';
@@ -427,6 +428,25 @@ export function drawRobots(
   options: RobotLayerOptions
 ) {
   const { info, view, screenOf, trailOf, showTrails, showPlans, showSensors, showLabels } = options;
+  ctx.save();
+  ctx.strokeStyle = '#f59e0b';
+  ctx.fillStyle = 'rgba(245, 158, 11, 0.08)';
+  ctx.lineWidth = 2;
+  ctx.setLineDash([6, 4]);
+  for (const ring of padExclusionRings(robots)) {
+    ctx.beginPath();
+    ring.forEach((point, i) => {
+      const grid = mapStore.worldToGrid(point.x, point.y);
+      if (!grid) return;
+      const screen = screenOf(grid.gx, grid.gy);
+      if (i === 0) ctx.moveTo(screen.sx, screen.sy);
+      else ctx.lineTo(screen.sx, screen.sy);
+    });
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+  }
+  ctx.restore();
   for (const robot of robots) {
     const color = fleet.colorOf(robot.robot_id);
     const g = mapStore.worldToGrid(robot.pose.x, robot.pose.y);

@@ -1392,7 +1392,12 @@ class RobotBridge(
         enforced = list(centres)
         if exempt is not None:
             enforced.remove(exempt)
-        return [(c[0], c[1]) for c in enforced]
+        pads = getattr(getattr(zones, "pads", None), "projection", ())
+        # Unlike this trip's own terrain zone, a pad is not wholly exempt:
+        # retreat may move outward from it, never inward or back into it.
+        return [(c[0], c[1]) for c in enforced] + [
+            (x, y, reach) for x, y, _z, reach in pads
+        ]
 
     def _tilt_retreat_own_zone(self) -> tuple[float, float] | None:
         """The (x, y) centre of this trip's own zone in the odometry frame.

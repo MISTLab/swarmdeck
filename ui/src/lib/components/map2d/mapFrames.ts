@@ -74,6 +74,7 @@ export function projectRobotToRaster(robot: RobotState, frames: FrameTransforms)
   return {
     ...robot,
     pose: point(robot.pose),
+    pad_exclusions: robot.pad_exclusions?.map(point),
     goal: robot.goal ? point(robot.goal) : null,
     planned_path: robot.planned_path.map(point),
     global_planned_path: robot.global_planned_path?.map(point),

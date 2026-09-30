@@ -67,6 +67,15 @@ class Robot:
     fleet_exploration_status: str = "unknown"
     exploration_coordination: dict | None = None
     home_pose: dict[str, float] | None = None
+    pad_exclusions: list[dict] = field(default_factory=list)
+    pad_command: dict | None = None
+    # A reconnecting adapter may retain pads unknown to this server process.
+    pad_hello_pending: bool = False
+    # Pad placement outlives telemetry freshness, but never an explicit reset.
+    pad_mapping: dict | None = None
+    pad_suspended_marks: list[dict] = field(default_factory=list)
+    pad_sync_warned: bool = False
+    pad_retrying: bool = False
     battery: float | None = None
     flight: dict[str, Any] | None = None
     mode: str = "idle"
@@ -136,6 +145,7 @@ class Robot:
             "peer": self.peer,
             "pose": self.pose,
             "home_pose": self.home_pose,
+            "pad_exclusions": self.pad_exclusions,
             "exploration_status": self.exploration_status,
             "exploration_reason": self.exploration_reason,
             "exploration_goal": self.exploration_goal,
@@ -214,6 +224,10 @@ class Registry:
             r.footprint = parse_footprint(msg.get("footprint"))
         r.last_seen = time.monotonic()
         r.live_mapping = None
+        r.pad_command = None
+        r.pad_hello_pending = "pad_exclusions" in r.capabilities
+        r.pad_exclusions = []
+        r.pad_retrying = False
         r.peer_slam = None
         r.nav_failure_reason = None
         r.navigation_ready = None
@@ -262,6 +276,10 @@ class Registry:
                 else None
             )
             r.live_mapping_received_at = r.last_seen
+            if r.live_mapping is not None:
+                from .drone_pads import retain_pad_mapping
+
+                retain_pad_mapping(r)
         except (KeyError, TypeError, ValueError, OverflowError):
             r.live_mapping = None
         if "pose" in msg:
@@ -299,6 +317,7 @@ class Registry:
             r.exploration_reason = (
                 reason.strip()[:512] or None if isinstance(reason, str) else None
             )
+        r.pad_retrying = msg.get("pad_retrying") is True
         if "exploration_goal" in msg:
             goal = msg["exploration_goal"]
             r.exploration_goal = goal if isinstance(goal, dict) else None

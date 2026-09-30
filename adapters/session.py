@@ -191,6 +191,16 @@ async def dispatch_command(
 ) -> None:
     """Map one adapter-protocol command onto the bridge. Unknown types: no-op."""
     kind = msg.get("type")
+    if kind == "pad_exclusions":
+        try:
+            from adapters.terrain_exclusions import shared_terrain_exclusions
+
+            shared_terrain_exclusions(bridge).receive_pads(msg)
+        except Exception as exc:
+            if not getattr(bridge, "_pad_exclusions_warned", False):
+                bridge._pad_exclusions_warned = True
+                _emit(bridge, "warn", f"Ignoring unavailable pad exclusions: {exc}")
+        return
     if kind == "project_pixel":
         # Answered off the receive loop: waiting for depth must not delay a
         # stop that arrives behind it.

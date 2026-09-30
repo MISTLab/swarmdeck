@@ -386,6 +386,8 @@ class MggExploration:
         self.recovery_stint_last = None
         self.awaiting_replan_path = False
         self.no_go_retry_windows = 0
+        self.pad_retry_batches = 0
+        self.pad_retry_pause_until = None
         self.pending = None
         self.pending_kind = None
         self.pending_recovery = False
@@ -799,6 +801,21 @@ class MggExploration:
         self.terrain_exclusions.tick()
         self._completed_goal_superseded()
         self._check_controller_result(now)
+        # Initial exploration can start inside a pad without ever executing a
+        # controller path. Give that no-path wait the same recovery watchdog.
+        if (
+            self.active
+            and self.executing_plan is None
+            and self.controller_replan_generation != self.generation
+            and self.terrain_exclusions.robot_inside_pad() is True
+            and isinstance(self.reason, str)
+            and NO_PATH_REASON.search(self.reason)
+        ):
+            self.controller_replan_generation = self.generation
+            self.controller_goal_generation = self.bridge._goal_generation
+            self.controller_replan_deadline = now + self.controller_replan_deadline_s
+            self.controller_replan_due = math.inf
+            self.awaiting_replan_path = True
         self._drive_controller_replan(now)
         if self.executing_plan is not None:
             pose = self._robot_pose(self.executing_plan[0])
@@ -1102,6 +1119,40 @@ class MggExploration:
             or self.executing_plan is not None
         ):
             return
+        pause = getattr(self, "pad_retry_pause_until", None)
+        if (
+            self.terrain_exclusions.robot_inside_pad() is True or pause is not None
+        ) and self.controller_goal_generation != self.bridge._goal_generation:
+            self._stop_without_motion(status="stopped")
+            return
+        if pause is not None:
+            # Consume an acknowledgement promptly, before the normal service
+            # watchdog retires it during a 40/60-second pause.
+            if self.pending_stop is not None and self.pending_stop.done():
+                try:
+                    self.pad_retry_stop_acknowledged = (
+                        self.pending_stop.result().success is True
+                    )
+                except Exception:
+                    self.pad_retry_stop_acknowledged = False
+                self.pending_stop = None
+            if now < pause or self.pending_stop is not None:
+                return
+            if not self.pad_retry_stop_acknowledged:
+                self.warn("MGG pad retry pause was not acknowledged")
+                self._stop_without_motion(status="blocked")
+                return
+            self.pad_retry_pause_until = None
+            self.started_ns = self.bridge.node.get_clock().now().nanoseconds
+            self.controller_replan_deadline = now + self.controller_replan_deadline_s
+            self.deadline = now + 30.0
+            self.pending = self.start_client.call_async(self.request_type())
+            self.pending_kind, self.pending_recovery = "start", True
+            generation = self.generation
+            self.pending.add_done_callback(
+                lambda future: self.started(future, generation, "start", True)
+            )
+            return
         retreat = self._tilt_retreat_status()
         if retreat == "active":
             # The bridge is backing the robot out along its own track
@@ -1130,6 +1181,21 @@ class MggExploration:
                 else "inside a no-go zone"
             )
             if self.no_go_retry_windows >= self.no_go_retry_max_windows:
+                if self.terrain_exclusions.robot_inside_pad() is True:
+                    self.pad_retry_batches = min(
+                        getattr(self, "pad_retry_batches", 0) + 1, 4
+                    )
+                    hold = min(60.0, 10.0 * 2 ** (self.pad_retry_batches - 1))
+                    self.pad_retry_pause_until = now + hold
+                    self.pad_retry_stop_acknowledged = False
+                    self.no_go_retry_windows = 0
+                    self.warn(
+                        f"{self.bridge.id} is inside the drone pad zone and has no way out yet; retrying after {hold:g} s"
+                    )
+                    self.pending_stop = self.stop_client.call_async(self.request_type())
+                    self.stop_deadline = now + 30.0
+                    self.wake(hold)
+                    return
                 self.warn(
                     f"controller recovery blocked: no replacement path {context} "
                     f"after {self.no_go_retry_windows} planner "
@@ -1275,13 +1341,21 @@ class MggExploration:
         status = read(self.controller_goal_generation) if callable(read) else None
         return status if isinstance(status, str) else None
 
+    @property
+    def pad_retrying(self):
+        return (
+            self.active
+            and getattr(self, "pad_retry_batches", 0) > 0
+            and self.terrain_exclusions.robot_inside_pad() is True
+        )
+
     def _retrying_without_path(self):
         """MGG retries no path after a peer stop or inside a no-go zone."""
         return bool(
             self.awaiting_replan_path
             and self.status == "waiting"
             and isinstance(self.reason, str)
-            and NO_PATH_REASON.search(self.reason)
+            and (NO_PATH_REASON.search(self.reason) or self.pad_retrying)
             and (
                 self.controller_replan_peer_stop
                 or self.terrain_exclusions.robot_inside_zone() is True
@@ -1303,6 +1377,8 @@ class MggExploration:
         self.awaiting_replan_path = False
         self.no_go_retry_windows = 0
         self.unflown_refusals = 0
+        self.pad_retry_batches = 0
+        self.pad_retry_pause_until = None
 
     def _stop_without_motion(self, *, status):
         """Retire MGG after another command has taken bridge goal ownership."""
@@ -1317,6 +1393,8 @@ class MggExploration:
         return True
 
     def on_status(self, message):
+        if getattr(self, "pad_retry_pause_until", None) is not None:
+            return
         if self._completed_goal_superseded():
             return
         try:
@@ -1368,6 +1446,8 @@ class MggExploration:
             )
 
     def on_path(self, path):
+        if getattr(self, "pad_retry_pause_until", None) is not None:
+            return
         if not self.active:
             return
         if self._completed_goal_superseded():

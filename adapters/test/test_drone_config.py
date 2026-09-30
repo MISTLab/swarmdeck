@@ -239,3 +239,15 @@ def test_the_subt_drone_scenario_takes_off_high_enough():
     )
     drone = DroneConfig.from_session(config["fleet"], FLIGHT, 0.354, 0.125)
     assert drone.takeoff_height_m == 1.2
+
+
+def test_pad_switch_is_boolean_and_takeoff_config_still_parses():
+    for value in (True, False):
+        cfg = DroneConfig.from_session(
+            {"drone": {"pad_exclusion_enabled": value}}, FLIGHT, 0.354, 0.125
+        )
+        assert cfg.pad_exclusion_enabled is value
+    with pytest.raises(ValueError, match="pad_exclusion_enabled"):
+        DroneConfig.from_session(
+            {"drone": {"pad_exclusion_enabled": "false"}}, FLIGHT, 0.354, 0.125
+        )

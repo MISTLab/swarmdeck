@@ -20,6 +20,10 @@ COPY configs /app/configs
 RUN ln -s /app/configs /app/study
 COPY adapters /app/adapters
 COPY autonomy /app/autonomy
+# ROS-free platform specs: fleet-owned pad clearance uses the same geometry
+# as the simulator and MGG launch (no duplicated robot dimensions).
+COPY swarmdeck_ros/src/swarmdeck_sim/scenario/spawn_fleet.py \
+     /app/swarmdeck_ros/src/swarmdeck_sim/scenario/spawn_fleet.py
 COPY tools /app/tools
 # Only the ROS-free part of the peer package (RGB-D colouring, used by the
 # reconstruction tests); the rest of swarmdeck_peer needs the ROS peer image.

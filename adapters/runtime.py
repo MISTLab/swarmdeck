@@ -188,12 +188,15 @@ class AdapterHelloMixin:
 
     def hello(self) -> dict[str, Any]:
         cfg = getattr(self, "cfg", {}) or {}
+        capabilities = list(self.capabilities())
+        if getattr(self, "_pad_exclusions_ready", False):
+            capabilities.append("pad_exclusions")
         return hello_message(
             robot_id=self.id,
             robot_type=str(cfg.get("robot_type", "unknown")),
             adapter=self.adapter_name,
             ros=str(cfg.get("ros_distro", "")),
-            capabilities=list(self.capabilities()),
+            capabilities=capabilities,
             footprint_radius=float(cfg.get("footprint_radius", 0.3)),
             footprint=cfg.get("footprint"),
             coordinate_frame=self.coordinate_frame,
@@ -818,6 +821,10 @@ class AdapterTelemetryMixin:
             "exploration_reason": getattr(
                 getattr(self, "exploration", None), "reason", None
             ),
+            "pad_retrying": getattr(
+                getattr(self, "exploration", None), "pad_retrying", False
+            )
+            is True,
             # The waypoint being explored toward, while the planner cannot route to it.
             "exploration_goal": getattr(
                 getattr(self, "goal_exploration", None), "display_goal", None

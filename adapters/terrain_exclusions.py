@@ -60,6 +60,9 @@ class TerrainExclusions:
         self.bridge = bridge
         self.frame = planning_frame(bridge)
         self.authority = get_mapping_authority(bridge)
+        from adapters.pad_exclusions import PadExclusions
+
+        self.pads = PadExclusions(bridge, self.frame, self.authority)
         self.deployment_from_map = deployment_transform(
             config.get("deployment_start_pose")
         )
@@ -101,6 +104,8 @@ class TerrainExclusions:
         self.subscription = shared_subscription(
             bridge.node, String, "/swarmdeck/terrain_exclusions", self.receive, qos
         )
+
+        bridge._pad_exclusions_ready = True
 
     def _transform(self):
         raw = self.authority.current()
@@ -177,6 +182,12 @@ class TerrainExclusions:
         self.tick()
         return True
 
+    def receive_pads(self, message):
+        self.pads.receive(message)
+
+    def robot_inside_pad(self):
+        return self.pads.robot_inside()
+
     def robot_inside_zone(self):
         """Whether the robot stands within reach of a zone published to MGG.
 
@@ -189,7 +200,7 @@ class TerrainExclusions:
             x, y = float(pose["x"]), float(pose["y"])
         except (KeyError, TypeError, ValueError):
             return False
-        return any(
+        return self.robot_inside_pad() or any(
             math.hypot(x - cx, y - cy) <= self.no_go_reach_m
             for cx, cy, _ in self.last_projection or ()
         )
@@ -256,6 +267,7 @@ class TerrainExclusions:
             return
 
     def tick(self):
+        self.pads.tick()
         context = self._transform()
         active_local = [z for z in self.local if z["expires"] > self.wall_clock()]
         if len(active_local) != len(self.local):
