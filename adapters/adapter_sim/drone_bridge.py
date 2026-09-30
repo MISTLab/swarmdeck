@@ -1540,6 +1540,13 @@ class DroneBridge(RobotBridge):
         due, delay = retry
         if now < due or self._start_held(now):
             return
+        restart = getattr(self, "_blocked_restart", None)
+        if restart is not None and restart[2] != self.operator_epoch:
+            # An automatic restart an operator command has overtaken: never
+            # started (review r5 I2).
+            self._blocked_restart = None
+            self._start_retry = None
+            return
         before = exploration.end_state().ended
         exploration.start()
         # Started, even if MGG ended it already (on the ROS thread, between
@@ -1619,6 +1626,10 @@ class DroneBridge(RobotBridge):
         if exploration is None or policy is None:
             return []
         supervisor = self.supervisor
+        # The operator-takeover epoch, read once, before anything is decided:
+        # all of this step's work belongs to it, and is dropped if the live
+        # epoch has moved on when it is published (review r5 I2).
+        epoch = self.operator_epoch
         if supervisor.state == LANDED:
             policy.progressed()
         ends = exploration.end_state()
@@ -1627,7 +1638,7 @@ class DroneBridge(RobotBridge):
         if restart is not None and (ends.active or ends.ended != restart[1]):
             self._blocked_restart = restart = None  # it started
         if restart is not None and (
-            restart[2] != self.operator_epoch
+            restart[2] != epoch
             or supervisor.state != FLYING
             or self._teleop_in_progress()
         ):
@@ -1654,7 +1665,7 @@ class DroneBridge(RobotBridge):
                 self._blocked_restart = None
                 self._start_retry = None
                 self._blocked_restarts_failed += 1
-                self._blocked_restart_failed = (ends.ended, self.operator_epoch)
+                self._blocked_restart_failed = (ends.ended, epoch)
                 message = (
                     f"Exploration blocked: the restart did not get exploring "
                     f"within {BLOCKED_RESTART_S:.0f} s (retry {policy.retries} of "
@@ -1665,7 +1676,7 @@ class DroneBridge(RobotBridge):
         failed_restarts = getattr(self, "_blocked_restarts_failed", 0)
         restart_failed = getattr(self, "_blocked_restart_failed", None) == (
             ends.ended,
-            self.operator_epoch,
+            epoch,
         )
         blocked = (
             not ends.active
@@ -1684,14 +1695,21 @@ class DroneBridge(RobotBridge):
             and self.nav_status != "active"
             and not self._teleop_in_progress()
             and (verdict is None or verdict.action == NO_ACTION)
-            and getattr(self, "_blocked_epoch", None) in (None, self.operator_epoch)
+            and getattr(self, "_blocked_epoch", None) in (None, epoch)
         )
         outcome = policy.step(
             now, blocked=blocked, block=(ends.ended, failed_restarts), may_act=may_act
         )
         reason = getattr(exploration, "reason", None) or "reason unavailable"
+        if outcome is not None and self.operator_epoch != epoch:
+            # An operator command came while this was decided: the decision
+            # is not published under its newer epoch (review r5 I2).
+            policy.taken_over()
+            self._blocked_epoch = None
+            log.info(f"[{self.id}] blocked-exploration {outcome} dropped: taken over")
+            return []
         if outcome == HOLD:
-            self._blocked_epoch = self.operator_epoch
+            self._blocked_epoch = epoch
             then = (
                 f"a fresh MGG plan in {policy.hold_s:.0f} s "
                 f"(retry {policy.retries + 1} of {policy.max_retries})"
@@ -1712,11 +1730,7 @@ class DroneBridge(RobotBridge):
             )
             supervisor._alert("exploration_blocked", "warn", message)
             log.warn(f"[{self.id}] {message}")
-            self._blocked_restart = (
-                now + BLOCKED_RESTART_S,
-                ends.ended,
-                self.operator_epoch,
-            )
+            self._blocked_restart = (now + BLOCKED_RESTART_S, ends.ended, epoch)
             return [StartExploration()]
         if outcome == RETURN:
             supervisor._clear("exploration_blocked")

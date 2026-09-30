@@ -1061,6 +1061,54 @@ def test_a_reconnect_keeps_the_restart(drone_module, sim_module, monkeypatch):
     assert bridge._blocked_restart is not None
 
 
+def refused_return_home_during(bridge, wanted):
+    """Make the blocked policy's next `wanted` decision be followed, before
+    the bridge acts on it, by an operator Return Home refused for stale map
+    stamps (review r5 I2: its epoch bump, then the refusal, no goal lock)."""
+    from types import SimpleNamespace as NS
+
+    step = bridge._blocked_retry.step
+
+    def step_then_operator(*args, **kwargs):
+        outcome = step(*args, **kwargs)
+        if outcome == wanted:
+            bridge._blocked_retry.step = step
+            reader = getattr(bridge, "_mapping_authority", None)
+            bridge._mapping_authority = NS(current=lambda: None)  # stale
+            operator(
+                bridge,
+                {"type": "plan_objective", "objective": "return_home"},
+            )
+            bridge._mapping_authority = reader
+        return outcome
+
+    bridge._blocked_retry.step = step_then_operator
+
+
+@pytest.mark.parametrize("decision", ["hold", "retry"])
+def test_an_operator_command_between_the_decision_and_its_publication_wins(
+    drone_module, sim_module, monkeypatch, decision
+):
+    """Review r5 I2: the step read the epoch again after deciding, and so
+    published the older decision under the operator's newer epoch; 45 s
+    later it started exploring. The epoch is captured once, first, and a
+    decision whose epoch is no longer live is dropped."""
+    from adapters.drone_blocked import BLOCKED_HOLD_S, HOLD, RETRY
+
+    clock, bridge = blocked_rig(drone_module, sim_module, monkeypatch)
+    if decision == "retry":
+        bridge._flight_tick()  # the hold, under the current epoch
+    refused_return_home_during(bridge, HOLD if decision == "hold" else RETRY)
+    if decision == "retry":
+        clock[0] += BLOCKED_HOLD_S
+    bridge._flight_tick()
+    for _ in range(3):
+        clock[0] += BLOCKED_HOLD_S
+        bridge._flight_tick()
+    bridge._request_start.assert_not_called()
+    assert bridge._blocked_restart is None
+
+
 OPERATOR_COMMANDS = [
     {"type": "stop"},
     {"type": "cancel_goal"},

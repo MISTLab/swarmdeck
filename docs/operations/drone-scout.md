@@ -1099,7 +1099,12 @@ goal or teleop since the block, and the battery verdict asks for nothing:
   Explore on and off, Explore here, teleop, Land, take-off, cancel, body
   and mode commands: `session.OPERATOR_COMMAND_TYPES`), and so does the
   bridge's own Stop. Protocol messages (`hello_ack` on every reconnect)
-  and unknown types never do (review r5 I1). The adapter's own
+  and unknown types never do (review r5 I1). Each recovery step reads the
+  epoch once, before deciding, and drops its decision (hold, retry or
+  return) if the live epoch has moved on by the time it would publish it;
+  an automatic start is dropped the same way just before it is made. So a
+  concurrent operator command, even one refused later, is never adopted by
+  older recovery work (review r5 I2). The adapter's own
   actions never do: exploration's start and stop, MGG's empty path and
   terminal status, route cancels and holds. So a restart ended by MGG's
   empty path is still its own, and its deadline spends the retry if the

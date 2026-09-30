@@ -55,6 +55,13 @@ class BlockedExplorationRetry:
         self._since: float | None = None
         self._handled = None
 
+    def taken_over(self) -> None:
+        """Something else has the drone: the block being held for is
+        handled; nothing more is done for it."""
+        if self._block is not None:
+            self._handled = self._block
+        self._block = self._since = None
+
     def progressed(self) -> None:
         """A scouting route succeeded: the retries are restored."""
         self.retries = 0
