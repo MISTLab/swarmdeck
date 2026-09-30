@@ -8,7 +8,8 @@ at least 1 m (drone Task 17) and EGO keeps its own inflation; this layer
 only catches what they miss, and never moves a goal off the planned route.
 
 The bridge keeps the lidar's hits as 0.2 m cells within `radius_m` of the
-drone horizontally and `height_m` vertically (`ObstacleCells`). A point's
+drone horizontally and `height_m` vertically (`ObstacleCells`), cleared by
+the rays that later pass through them (adapters/ray_clearing.py). A point's
 clearance is its horizontal distance to the nearest cell centre within
 `slab_m` of its height: floors and ceilings outside the slab do not count;
 the height band sees to those.
@@ -43,12 +44,43 @@ import math
 
 import numpy as np
 
+from adapters.ray_clearing import (
+    MAX_CLEARING_RAYS as MAX_CLEARING_RAYS,
+    RAY_MISSES_TO_CLEAR,
+    ray_samples,
+)
+
 _OFFSET = 1 << 20
 _BITS = 21
 _MASK = (1 << _BITS) - 1
+# A cell and its 26 neighbours.
+_NEIGHBOURS = np.array(
+    [(i, j, k) for i in (-1, 0, 1) for j in (-1, 0, 1) for k in (-1, 0, 1)],
+    dtype=np.int64,
+)
+
+
+def _sorted_unique(values: np.ndarray) -> np.ndarray:
+    """np.unique by sorting (numpy's hashed unique is slower on these)."""
+    values = np.sort(values)
+    if not len(values):
+        return values
+    return values[np.concatenate([[True], values[1:] != values[:-1]])]
+
+
+def _member(sorted_values: np.ndarray, queries: np.ndarray) -> np.ndarray:
+    """Which `queries` are in `sorted_values` (sorted)."""
+    if not len(sorted_values):
+        return np.zeros(len(queries), dtype=bool)
+    at = np.minimum(np.searchsorted(sorted_values, queries), len(sorted_values) - 1)
+    return sorted_values[at] == queries
 
 
 class ObstacleCells:
+    """The lidar's hits as 0.2 m cells, cleared by the rays that pass
+    through them (adapters/ray_clearing.py): a robot that parks and leaves
+    is not a wall for the rest of the flight."""
+
     def __init__(
         self, cell_m: float = 0.2, radius_m: float = 20.0, height_m: float = 10.0
     ) -> None:
@@ -57,6 +89,8 @@ class ObstacleCells:
         self.height_m = height_m
         self._keys = np.zeros(0, dtype=np.int64)
         self._centres = np.zeros((0, 3))
+        # Scans since the last hit with a ray through the cell, per key.
+        self._misses = np.zeros(0, dtype=np.int64)
 
     def _encode(self, cells: np.ndarray) -> np.ndarray:
         shifted = (cells + _OFFSET).astype(np.int64)
@@ -68,21 +102,54 @@ class ObstacleCells:
         )
         return (cells - _OFFSET + 0.5) * self.cell_m
 
+    def _cells_of(self, points: np.ndarray) -> np.ndarray:
+        return np.floor(points / self.cell_m).astype(np.int64)
+
     def add_points(self, points, sensor) -> None:
-        """Remember `points` (lidar hits, odometry frame); forget cells more
+        """Remember `points` (lidar hits, odometry frame) seen from
+        `sensor`; count a miss for every remembered cell their rays pass
+        through, and clear those at RAY_MISSES_TO_CLEAR; forget cells more
         than radius_m from `sensor` horizontally or height_m vertically."""
         points = np.asarray(points, dtype=float).reshape(-1, 3)
         points = points[np.all(np.isfinite(points), axis=1)]
-        keys = self._keys
+        keys, misses = self._keys, self._misses
+        hits = np.zeros(0, dtype=np.int64)
         if points.size:
-            cells = np.floor(points / self.cell_m).astype(np.int64)
-            keys = np.union1d(keys, self._encode(cells))
+            cells = self._cells_of(points)
+            hits = _sorted_unique(self._encode(cells))
+            # A cell hit now, or next to one hit now, takes no miss.
+            hit_cells = (
+                np.column_stack(
+                    [
+                        (hits >> (2 * _BITS)) & _MASK,
+                        (hits >> _BITS) & _MASK,
+                        hits & _MASK,
+                    ]
+                )
+                - _OFFSET
+            )
+            near = self._encode(
+                (hit_cells[:, None, :] + _NEIGHBOURS[None]).reshape(-1, 3)
+            )
+            samples = ray_samples(points, sensor)
+            crossed = self._encode(self._cells_of(samples)) if len(samples) else hits
+            missed = _member(np.sort(crossed), keys) & ~_member(np.sort(near), keys)
+            misses = misses + missed
+            misses[_member(hits, keys)] = 0
+            cleared = misses >= RAY_MISSES_TO_CLEAR
+            keys, misses = keys[~cleared], misses[~cleared]
+            new = hits[~_member(keys, hits)]
+            keys = np.concatenate([keys, new])
+            misses = np.concatenate([misses, np.zeros(len(new), dtype=np.int64)])
+            order = np.argsort(keys)
+            keys, misses = keys[order], misses[order]
         centres = self._decode(keys)
         sx, sy, sz = (float(v) for v in sensor)
         keep = (np.hypot(centres[:, 0] - sx, centres[:, 1] - sy) <= self.radius_m) & (
             np.abs(centres[:, 2] - sz) <= self.height_m
         )
         self._keys, self._centres = keys[keep], centres[keep]
+        self._misses = misses[keep]
 
     def near(self, x: float, y: float, z: float, radius_m: float, slab_m: float):
         """Cell centres within `radius_m` horizontally and `slab_m`

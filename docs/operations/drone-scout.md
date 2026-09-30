@@ -672,23 +672,56 @@ height (`min_slab_m`). 4,652 airborne scans were recorded over 465 s.
 
 The wall clearance keeps EGO goals a metre from the walls the drone has
 seen; it cannot tell a goal behind a wall. In run drone-3mps (diag-drone3
-\u00a71.1) MGG ended a scouting route 1.5 m beyond the hangar's side wall,
+§1.1) MGG ended a scouting route 1.5 m beyond the hangar's side wall,
 planned through a wall its early map lacked; EGO ground on it and the route
 failed. The adapter now follows MGG's planned path (not the chords between
 EGO goals, which cut corners EGO plans around) and finds where it first
 meets a seen wall: seen cells within 0.2 m of it both at its height
-(\u00b10.15 m) and above it (to +0.5 m), so a ledge flown over or a
+(±0.15 m) and above it (to +0.5 m), so a ledge flown over or a
 ceiling flown under is no wall (`drone_clearance.first_wall_crossing`).
 
 - The route is ended 1 m (`WALL_CLEARANCE_M`) before that point, goals
   beyond it dropped; the adapter logs "its planned path runs into a seen
   wall".
 - If that leaves less than 1 m (`MIN_CUT_ROUTE_M`) to fly, the route is
-  refused unflown: "route refused before flight: \u2026; replanning". Exploration
+  refused unflown: "route refused before flight: …; replanning". Exploration
   asks MGG for another route without counting a movement attempt; more
   than 3 such refusals (`unflown_refusal_max`) since the last success block
   it.
 - Operator goals and the way home are never cut.
+
+## Ray clearing in the drone's own maps
+
+The adapter remembers the drone's lidar hits twice: as 0.2 m obstacle cells
+(`drone_clearance.ObstacleCells`, for the wall clearance, the wall-crossing
+check and the home site's take-off clearance) and as the highest return per
+0.2 m ground column (`landing_ground.GroundPatchMap`, for landing sites).
+Both used to keep a hit for as long as it was remembered: in run drone-3mps
+the Spot that parked 0.6 m from the pad left it unsafe for the rest of the
+flight (diag-drone3 §2.2). Both are now cleared by rays, as EGO's and
+MGG's maps are (`adapters/ray_clearing.py`):
+
+- A ray runs from the sensor to its hit and counts only up to 0.3 m before
+  it (the hit's cell and one more) and within 6 m of the sensor, where the
+  drone's 17-ring ±45° lidar puts its rings at most 0.59 m apart on a wall.
+- An obstacle cell a ray passes through takes a miss for that scan, unless
+  the scan hit it or one of its 26 neighbours. Three scans with a miss and
+  no hit remove it (`RAY_MISSES_TO_CLEAR`); a hit resets the count. At 10 Hz
+  a robot that has left is gone 0.3 s after it is in view.
+- A ground column's top is lowered after three scans with a ray through
+  the column 0.1 to 0.3 m under that top (where the surface would have
+  stopped it) and nothing at that height seen in or next to the column. It
+  then takes the fresh return there, or none: unobserved, never assumed.
+- Nothing is ever cleared by the absence of returns: a hit no ray passes
+  through is kept.
+- Rays are subsampled to 2,048 per scan. On a simulated drone_45 scan
+  (17 x 1,024, the bridge's `points[::4]`: 4,352 points) along a 11 m wide,
+  3.5 m tall tunnel, the two maps take 8.0 and 6.9 ms per scan; after 40
+  scans the walls kept every cell, and only 386 grazed floor and ceiling
+  cells went.
+
+The actual take-off check still reads the live scan, unmasked and
+uncleared (`landing_ground.space_above_clear`).
 
 ## Tunnel ceiling protection
 

@@ -103,3 +103,77 @@ def test_a_higher_return_raises_the_remembered_top():
     ground.add_points(np.array([(0.1, 0.1, 0.0)]), sensor=(0.0, 0.0, 1.5))
     ground.add_points(np.array([(0.1, 0.1, 0.2)]), sensor=(0.0, 0.0, 1.5))
     assert ground.top(0.1, 0.1) == pytest.approx(0.2)
+
+
+# Ray clearing (operator ruling after diag-drone3 §2.2): a stored top can be
+# lowered when fresh rays pass through where it was.
+
+
+def pad_scan(x_far=-5.0):
+    """The floor all around the pad, seen from 3 m away at 1.2 m."""
+    return floor(x_far, 2.5, -2.5, 2.5, 0.0, step=0.1)
+
+
+PAD_SENSOR = (3.0, 0.0, 1.2)
+
+
+def robot_on_pad(top=0.5):
+    """A robot's top over half the pad: 0.8 x 0.6 m at `top` above the
+    floor, as the Spot parked 0.6 m from the pad centre in run drone-3mps."""
+    return floor(0.0, 0.8, -0.3, 0.3, top, step=0.05)
+
+
+def test_a_robot_that_parks_on_the_pad_and_leaves_frees_the_pad():
+    from adapters.landing_ground import RAY_MISSES_TO_LOWER
+
+    ground = GroundPatchMap()
+    ground.add_points(pad_scan(), PAD_SENSOR)
+    assert landing_check(ground, 0.0, 0.0, 0.354).safe
+    ground.add_points(np.vstack([pad_scan(), robot_on_pad()]), PAD_SENSOR)
+    assert not landing_check(ground, 0.0, 0.0, 0.354).safe
+    # It has left: rays now pass where its top was and reach the floor.
+    for _ in range(RAY_MISSES_TO_LOWER - 1):
+        ground.add_points(pad_scan(), PAD_SENSOR)
+        assert not landing_check(ground, 0.0, 0.0, 0.354).safe
+    ground.add_points(pad_scan(), PAD_SENSOR)
+    check = landing_check(ground, 0.0, 0.0, 0.354)
+    assert check.safe and abs(check.ground_z) < 0.01
+
+
+def test_a_lowered_top_waits_for_a_fresh_return():
+    """Rays show the robot's top has gone, but the floor under it was not
+    seen in those scans: unobserved, never assumed."""
+    from adapters.landing_ground import RAY_MISSES_TO_LOWER
+
+    ground = GroundPatchMap()
+    ground.add_points(np.vstack([pad_scan(), robot_on_pad()]), PAD_SENSOR)
+    beyond = floor(-5.0, -1.0, -2.5, 2.5, 0.0, step=0.1)  # nothing near the pad
+    for _ in range(RAY_MISSES_TO_LOWER):
+        ground.add_points(beyond, PAD_SENSOR)
+    assert ground.top(0.3, 0.0) is None
+    assert not landing_check(ground, 0.0, 0.0, 0.354).safe
+
+
+def test_the_floor_itself_is_never_lowered_by_grazing_rays():
+    ground = GroundPatchMap()
+    ground.add_points(pad_scan(), PAD_SENSOR)
+    tops = dict(ground._tops)
+    far = floor(-15.0, -5.0, -2.5, 2.5, 0.0, step=0.1)
+    for _ in range(10):
+        ground.add_points(far, PAD_SENSOR)
+    assert all(ground._tops.get(key) == top for key, top in tops.items())
+
+
+def test_a_robot_still_there_keeps_the_pad_unsafe():
+    ground = GroundPatchMap()
+    for _ in range(10):
+        ground.add_points(np.vstack([pad_scan(), robot_on_pad()]), PAD_SENSOR)
+    assert not landing_check(ground, 0.0, 0.0, 0.354).safe
+
+
+def test_tops_out_of_the_lidars_view_are_kept():
+    ground = GroundPatchMap()
+    ground.add_points(np.vstack([pad_scan(), robot_on_pad()]), PAD_SENSOR)
+    for _ in range(10):
+        ground.add_points(floor(4.0, 9.0, -2.5, 2.5, 0.0, step=0.1), PAD_SENSOR)
+    assert ground.top(0.3, 0.0) == pytest.approx(0.5)

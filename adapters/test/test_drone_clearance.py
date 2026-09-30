@@ -272,3 +272,106 @@ def test_a_ledge_under_or_a_ceiling_over_the_route_is_no_wall():
     assert (
         first_wall_crossing([(0.0, 0.0, 1.3), (8.0, 0.0, 1.3)], seen(ceiling)) is None
     )
+
+
+# Ray clearing (operator ruling after diag-drone3 §2.2): a lidar ray through
+# a remembered cell is a miss for it; RAY_MISSES_TO_CLEAR misses remove it, a
+# hit resets them. Robots that park and leave no longer stay walls.
+
+
+def box(cx, cy, half=0.3, z0=0.0, z1=0.9, step=0.05):
+    xs, ys, zs = np.meshgrid(
+        np.arange(cx - half, cx + half, step),
+        np.arange(cy - half, cy + half, step),
+        np.arange(z0, z1, step),
+    )
+    return np.column_stack([xs.ravel(), ys.ravel(), zs.ravel()])
+
+
+def floor_beyond(x0, x1, y0=-1.0, y1=1.0, step=0.1):
+    xs, ys = np.meshgrid(np.arange(x0, x1, step), np.arange(y0, y1, step))
+    return np.column_stack([xs.ravel(), ys.ravel(), np.zeros(xs.size)])
+
+
+def box_cells(cells, cx, cy, half=0.3, z0=0.4):
+    c = cells._centres
+    inside = (np.abs(c[:, 0] - cx) < half) & (np.abs(c[:, 1] - cy) < half)
+    return int(np.count_nonzero(inside & (c[:, 2] > z0)))
+
+
+SENSOR = (0.0, 0.0, 1.3)
+
+
+def test_a_robot_that_leaves_is_cleared_by_the_rays_through_it():
+    from adapters.drone_clearance import RAY_MISSES_TO_CLEAR
+
+    cells = ObstacleCells()
+    cells.add_points(box(5.0, 0.0), SENSOR)
+    assert box_cells(cells, 5.0, 0.0) > 0
+    # It has gone: the rays now reach the floor beyond where it stood.
+    for scan in range(1, RAY_MISSES_TO_CLEAR):
+        cells.add_points(floor_beyond(5.5, 16.0), SENSOR)
+        assert box_cells(cells, 5.0, 0.0) > 0, scan
+    cells.add_points(floor_beyond(5.5, 16.0), SENSOR)
+    assert box_cells(cells, 5.0, 0.0) == 0
+
+
+def test_a_new_hit_resets_the_misses():
+    from adapters.drone_clearance import RAY_MISSES_TO_CLEAR
+
+    cells = ObstacleCells()
+    cells.add_points(box(5.0, 0.0), SENSOR)
+    for _ in range(RAY_MISSES_TO_CLEAR - 1):
+        cells.add_points(floor_beyond(5.5, 16.0), SENSOR)
+    cells.add_points(box(5.0, 0.0), SENSOR)  # back again
+    for _ in range(RAY_MISSES_TO_CLEAR - 1):
+        cells.add_points(floor_beyond(5.5, 16.0), SENSOR)
+    assert box_cells(cells, 5.0, 0.0) > 0
+
+
+def test_a_wall_is_never_cleared_by_rays_grazing_it():
+    """A rough wall (hits spread over two rows of cells) along the drone's
+    line of sight: rays to its far part run through its near cells at a
+    grazing angle. Each scan keeps a different sixteenth of the hits, so
+    some cells go unhit in a scan that grazes them."""
+    rng = np.random.default_rng(0)
+    face = wall(2.0, x0=0.0, x1=15.0, z0=0.0, z1=3.0, step=0.05)
+    face[:, 1] += rng.uniform(-0.06, 0.06, len(face))
+    cells = ObstacleCells()
+    cells.add_points(face, SENSOR)
+
+    def wall_cells():
+        return int(np.count_nonzero(np.abs(cells._centres[:, 1] - 2.0) < 0.25))
+
+    before = wall_cells()
+    for scan in range(10):
+        seen_now = np.vstack([face, floor_beyond(1.0, 15.0, -1.0, 1.9)])
+        cells.add_points(seen_now[scan % 16 :: 16], SENSOR)
+    assert wall_cells() == before
+
+
+def test_hits_out_of_the_lidars_view_are_kept():
+    """Never cleared by the absence of returns: no ray passes there."""
+    cells = ObstacleCells()
+    cells.add_points(box(5.0, 0.0), SENSOR)
+    before = box_cells(cells, 5.0, 0.0)
+    for _ in range(10):
+        cells.add_points(floor_beyond(-12.0, -2.0), SENSOR)
+    assert box_cells(cells, 5.0, 0.0) == before
+
+
+def test_ray_clearing_cost_is_bounded():
+    """Report: a 32 x 1024 scan, a quarter of it kept (the bridge's
+    points[::4]), in a SubT-sized remembered map."""
+    from adapters.drone_clearance import MAX_CLEARING_RAYS
+
+    rng = np.random.default_rng(1)
+    cells = ObstacleCells()
+    cells.add_points(rng.uniform((-15, -15, 0), (15, 15, 4), (40000, 3)), SENSOR)
+    scan = rng.uniform((-15, -15, 0), (15, 15, 4), (8192, 3))
+    start = time.perf_counter()
+    for _ in range(5):
+        cells.add_points(scan, SENSOR)
+    per_scan = (time.perf_counter() - start) / 5
+    assert MAX_CLEARING_RAYS <= 2048
+    assert per_scan < 0.1, per_scan
