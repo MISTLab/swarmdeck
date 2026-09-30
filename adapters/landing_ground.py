@@ -85,6 +85,14 @@ class GroundPatchMap:
         fresh: dict[tuple[int, int], tuple[float, float, float]] = {}
         if below.size:
             cells = np.floor(below[:, :2] / self.cell_m).astype(np.int64)
+            # Only what is within the retention radius, as the pruning keeps
+            # it, even when the drone has not moved a cell (review r1 M4).
+            ox, oy = self._cell(sx, sy)
+            within = ((cells[:, 0] - ox) ** 2 + (cells[:, 1] - oy) ** 2) <= (
+                self.radius_m / self.cell_m
+            ) ** 2
+            below, cells = below[within], cells[within]
+        if below.size:
             keys = _column_keys(cells)
             order = np.lexsort((below[:, 2], keys))
             last = np.concatenate([keys[order][1:] != keys[order][:-1], [True]])

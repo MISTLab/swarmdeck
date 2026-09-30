@@ -193,3 +193,14 @@ def test_a_ray_under_an_unchanged_overhang_never_lowers_its_top():
             np.array([(8.05, 0.05, 1.21), (4.05, 0.05, 0.0)]), (0.05, 0.05, 1.21)
         )
     assert ground.top(4.05, 0.05) == pytest.approx(1.395)
+
+
+def test_returns_beyond_the_retention_radius_are_never_kept():
+    """Review r1 M4: with the sensor in the same cell, the second scan's
+    distant return skipped the pruning and stayed."""
+    ground = GroundPatchMap(radius_m=1.0)
+    far = np.array([(5.0, 0.0, 0.0), (0.4, 0.0, 0.0)])
+    for _ in range(2):
+        ground.add_points(far, (0.0, 0.0, 1.2))
+        assert ground.top(5.0, 0.0) is None
+        assert ground.top(0.4, 0.0) == pytest.approx(0.0)
