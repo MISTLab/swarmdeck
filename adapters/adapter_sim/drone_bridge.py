@@ -162,7 +162,12 @@ from adapters.drone_clearance import (
     takeoff_space_clear,
     APPROACH_MARGIN_M,
 )
-from adapters.landing_ground import GroundPatchMap, LandingCheck, nearest_safe_site
+from adapters.landing_ground import (
+    GroundPatchMap,
+    LandingCheck,
+    landing_check,
+    nearest_safe_site,
+)
 from adapters.ray_clearing import cast_rays
 from adapters.landing_ground import space_above_clear, takeoff_clearance_radius
 from adapters.runtime import cloud_xyz, goal_lock_if_free
@@ -1079,10 +1084,15 @@ class DroneBridge(RobotBridge):
                 self._last_landed_clear = (now, clear)
                 reason, actions = self.supervisor.takeoff(inputs, clear)
             elif action == "land":
-                x, y, _z, _yaw = inputs.pose
+                x, y, z, _yaw = inputs.pose
                 site = self._landing_site(x, y)
                 reason, actions = self.supervisor.land(
-                    inputs, site, qualified=self._qualifies_as_home(site)
+                    inputs,
+                    site,
+                    qualified=self._qualifies_as_home(site),
+                    approach_checked=site.safe
+                    and self._under_the_drone(site, x, y, z) is None
+                    and self._approach_clear((x, y, z), site),
                 )
             elif action == EXPLORE_REGION:
                 reason, actions = self._start_region(inputs, goal)
@@ -1546,6 +1556,18 @@ class DroneBridge(RobotBridge):
                     inputs,
                     home_site=self._home_landing_site(approach_from=(x, y, z)),
                     away_site=self._away_landing_site(x, y, z),
+                )
+            if self.supervisor.state == LANDING:
+                x, y, z, _yaw = inputs.pose
+                here = landing_check(
+                    self.ground, x, y, self.flight_config.footprint_radius_m
+                )
+                inputs = replace(
+                    inputs,
+                    here_site=here,
+                    here_home=here.safe
+                    and self._under_the_drone(here, x, y, z) is None
+                    and self._qualifies_as_home(here),
                 )
             if self.supervisor.state == LANDED:
                 clear = self._space_above_clear(inputs)

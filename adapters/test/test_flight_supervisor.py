@@ -1251,3 +1251,36 @@ def test_a_qualified_home_approach_crossing_the_critical_level_keeps_its_site():
         0.0,
         1.3,
     )
+
+
+def test_an_unchecked_approach_turning_critical_descends_in_place():
+    """Review r2 I3: recharge authorization is no proof the approach was
+    checked. An operator landing with an unchecked approach that turns
+    critical off-site descends in place; its recharge then follows the
+    in-place site's own home check."""
+    sup = supervisor()
+    t = fly(sup)
+    site = LandingCheck(True, 2.4, 0.0, 0.0)
+    sup.land(inputs(t, pose=(0.0, 0, 1.3, 0)), site, qualified=True)
+    assert sup._recharge_authorized and not sup._approach_checked
+    sup.battery.charge = 0.02
+    actions = sup.tick(inputs(t + 0.2, pose=(0.3, 0, 1.3, 0), armed=True))
+    assert sup.state == EMERGENCY_LANDING
+    assert (holds(actions)[0].x, holds(actions)[0].y) == (0.3, 0.0)
+    assert not sup._recharge_authorized
+
+
+def test_an_unchecked_approach_over_a_home_site_keeps_its_qualification():
+    sup = supervisor()
+    t = fly(sup)
+    site = LandingCheck(True, 2.4, 0.0, 0.0)
+    sup.land(inputs(t, pose=(0.0, 0, 1.3, 0)), site, qualified=True)
+    sup.battery.charge = 0.02
+    here = LandingCheck(True, 0.3, 0.0, 0.0)
+    sup.tick(
+        inputs(
+            t + 0.2, pose=(0.3, 0, 1.3, 0), armed=True, here_site=here, here_home=True
+        )
+    )
+    assert sup.state == EMERGENCY_LANDING
+    assert sup._landing_site == (0.3, 0.0, 0.0) and sup._recharge_authorized

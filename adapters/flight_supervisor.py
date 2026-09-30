@@ -147,6 +147,10 @@ class FlightInputs:
     # the best site within the home tolerance, and the nearest safe one.
     home_site: LandingCheck | None = None
     away_site: LandingCheck | None = None
+    # While landing: the site under the drone, and whether it passes the
+    # home checks (an in-place descent's recharge, review r2 I3).
+    here_site: LandingCheck | None = None
+    here_home: bool = False
 
 
 class FlightSupervisor:
@@ -174,6 +178,9 @@ class FlightSupervisor:
         # The landing under way is on a qualified home site (it passed the
         # home checks): only its touchdown recharges (review r0 I7).
         self._recharge_authorized = False
+        # The landing under way flies a level approach the bridge checked
+        # (review r2 I3): only then may a critical crossing keep flying it.
+        self._approach_checked = False
         self._resume_exploration = False
         self._relaunch_due = False
         # An operator stop: no automatic relaunch until the next take-off.
@@ -288,9 +295,16 @@ class FlightSupervisor:
         self._machine.go(TAKING_OFF, inputs.now)
         return None, [Arm(True), self._hold(x, y, z, yaw)]
 
-    def land(self, inputs: FlightInputs, site: LandingCheck, qualified: bool = False):
+    def land(
+        self,
+        inputs: FlightInputs,
+        site: LandingCheck,
+        qualified: bool = False,
+        approach_checked: bool = False,
+    ):
         """Land on `site`; `qualified`: it passed the home checks, so the
-        touchdown recharges."""
+        touchdown recharges; `approach_checked`: the level flight to it was
+        checked clear (the bridge's _approach_clear)."""
         state = self.state
         if state not in (TAKING_OFF, FLYING, RETURNING):
             return ("not flying" if state == LANDED else "already landing"), []
@@ -309,6 +323,7 @@ class FlightSupervisor:
         self._landing_site = (site.x, site.y, site.ground_z)
         self._approach = None
         self._recharge_authorized = bool(qualified)
+        self._approach_checked = bool(approach_checked)
         self._reset_descent()
         self._machine.go(LANDING, inputs.now)
         return None, [
@@ -406,7 +421,11 @@ class FlightSupervisor:
             site = home_site or LandingCheck(False, x, y, None, "no check at home")
             if not site.safe:
                 return self._hold_at_home(inputs, site.reason)
-            _reason, actions = self.land(inputs, site, qualified=True)
+            # The bridge's home site is checked from the drone's pose,
+            # approach included (_home_landing_site(approach_from=...)).
+            _reason, actions = self.land(
+                inputs, site, qualified=True, approach_checked=True
+            )
             return actions
         self._return_attempts += 1
         if self._return_attempts < RETURN_ATTEMPTS:
@@ -463,13 +482,23 @@ class FlightSupervisor:
             site_x, site_y, ground = self._landing_site
             x, y, _z, _yaw = inputs.pose
             if math.hypot(x - site_x, y - site_y) > LANDING_SITE_TOLERANCE_M:
-                if self._recharge_authorized:
-                    # A qualified home approach (its site and level approach
-                    # checked): kept, with its qualification (review r1 I3).
+                if self._approach_checked:
+                    # A checked level approach: kept, with its site and its
+                    # qualification (review r1 I3).
                     return self._emergency(
                         inputs,
-                        "battery critical during the approach to the home site",
+                        "battery critical during a checked landing approach",
                         site=LandingCheck(True, site_x, site_y, ground),
+                        qualified=self._recharge_authorized,
+                    )
+                # Unchecked (review r2 I3): down where it is; a recharge
+                # follows only if that site passes the home checks itself.
+                here = inputs.here_site
+                if inputs.here_home and here is not None and here.safe:
+                    return self._emergency(
+                        inputs,
+                        "battery critical during landing approach",
+                        site=here,
                         qualified=True,
                     )
                 return self._emergency(
@@ -562,7 +591,9 @@ class FlightSupervisor:
                 inputs, "battery critical with no safe site at home", site=away
             )
         if home_ok:
-            _reason, actions = self.land(inputs, site, qualified=True)
+            _reason, actions = self.land(
+                inputs, site, qualified=True, approach_checked=True
+            )
             return actions
         return []
 
@@ -621,6 +652,7 @@ class FlightSupervisor:
             if math.hypot(x - site_x, y - site_y) <= LANDING_SITE_TOLERANCE_M:
                 ground = site_ground
         self._approach = None
+        self._approach_checked = False
         self._recharge_authorized = bool(qualified and site is not None)
         if site is not None:
             if math.hypot(site.x - x, site.y - y) > LANDING_SITE_TOLERANCE_M:

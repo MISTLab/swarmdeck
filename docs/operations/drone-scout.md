@@ -1152,9 +1152,12 @@ chosen; once it has left, ray clearing frees the pad.
   the pad". It lands as soon as a site appears.
 - At the critical level (60 s left) it makes an emergency landing on the
   home site if one has appeared (review r0 I2: the site chosen is kept
-  through the approach). A qualified home landing still on its way to the
-  site when the battery turns critical keeps that site and its
-  qualification as an emergency landing (review r1 I3). Otherwise it lands on the nearest safe site within
+  through the approach). A landing still on its way to its site when the battery
+  turns critical keeps that site, and its qualification, as an emergency
+  landing only if its level approach was checked (review r1 I3, r2 I3):
+  a return's home site and an operator Land are checked from the drone's
+  pose. Otherwise it descends in place, and recharges only if the site
+  under it passes the home checks itself. Otherwise it lands on the nearest safe site within
   3 m that it can reach flying level, alerting
   `no_recharge` "… no recharge will follow". It lands in place if there is
   none. The approach is checked at the drone's current altitude: the body

@@ -893,6 +893,32 @@ def test_a_drone_over_valid_ground_lands_on_it_vertically(drone_module, sim_modu
     assert not site.safe or math.hypot(site.x, site.y) <= 0.2
 
 
+def test_an_operator_landing_beyond_a_wall_turning_critical_descends_in_place(
+    drone_module, sim_module
+):
+    """Review r2 I3: the qualified pad site lies past a wall (outside its
+    take-off radius) that the level approach crosses. Operator Land checks
+    that approach; unchecked, the critical crossing descends in place."""
+    bridge = make_bridge(drone_module, sim_module)
+    bridge._pad = (2.8, 0.0, 0.125)
+    xs, ys = np.meshgrid(np.arange(2.4, 5.0, 0.05), np.arange(-2.0, 2.0, 0.05))
+    floor = np.column_stack([xs.ravel(), ys.ravel(), np.zeros(xs.size)])
+    ys, zs = np.meshgrid(np.arange(-2.0, 2.0, 0.05), np.arange(0.0, 2.5, 0.05))
+    wall = np.column_stack([np.full(ys.size, 0.6), ys.ravel(), zs.ravel()])
+    see(bridge, np.vstack([floor, wall]), sensor=(3.0, 0.0, 2.5))
+    bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "z": 1.3, "yaw": 0.0}
+    assert bridge.flight_command("land") is None
+    sup = bridge.supervisor
+    assert sup.state == LANDING and sup._recharge_authorized
+    assert not sup._approach_checked
+    sup.battery.charge = 0.02
+    bridge.map_pose = lambda: {"x": 0.3, "y": 0.0, "z": 1.3, "yaw": 0.0}
+    bridge._flight_tick()
+    assert sup.state == drone_module.EMERGENCY_LANDING
+    assert sup._landing_site[:2] == (0.3, 0.0)
+    assert not sup._recharge_authorized
+
+
 def test_a_failed_flight_route_during_exploration_arms_no_ground_escape(
     drone_module, sim_module
 ):
