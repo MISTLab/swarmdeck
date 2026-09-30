@@ -199,12 +199,40 @@ def test_ego_commands_default_to_legacy_and_can_be_ordered():
 
 
 def test_a_take_off_height_too_low_for_a_home_landing_is_refused():
-    """Review r2 I2: with height band (0.1, 0.8) and take-off 0.25 m, the
-    drone arrives home with its underside 0.25 m over the pad, less than
-    the 0.3 m a home site within reach needs under it: every return would
-    hold instead of landing. Refused at validation."""
-    from adapters.drone_config import LANDING_SITE_BELOW_M
+    """Review r2 I2, r3 I2: a return arrives home at take-off height, or up
+    to EGO's arrival tolerance under it (EgoRoute holds where it arrived),
+    and a home site it has to fly to needs its ground LANDING_SITE_BELOW_M
+    under the drone's underside. So the take-off height is at least their
+    sum, plus 0.1 m: 0.9 m."""
+    from adapters.drone_config import (
+        EGO_ARRIVAL_M,
+        LANDING_SITE_BELOW_M,
+        MIN_TAKEOFF_HEIGHT_M,
+    )
 
-    with pytest.raises(ValueError, match="takeoff_height_m"):
-        DroneConfig(height_band_m=(0.1, 0.8), takeoff_height_m=0.25)
-    DroneConfig(height_band_m=(0.1, 0.8), takeoff_height_m=LANDING_SITE_BELOW_M)
+    assert MIN_TAKEOFF_HEIGHT_M == pytest.approx(
+        LANDING_SITE_BELOW_M + EGO_ARRIVAL_M + 0.1
+    )
+    assert MIN_TAKEOFF_HEIGHT_M == pytest.approx(0.9)
+    for low in (0.25, 0.3, 0.85):
+        with pytest.raises(ValueError, match="takeoff_height_m"):
+            DroneConfig(height_band_m=(0.1, 2.5), takeoff_height_m=low)
+    DroneConfig(height_band_m=(0.1, 2.5), takeoff_height_m=MIN_TAKEOFF_HEIGHT_M)
+
+
+def test_ego_routes_arrive_within_the_configured_tolerance():
+    from adapters.drone_config import EGO_ARRIVAL_M
+    from adapters.ego_route import EgoRoute
+
+    assert EgoRoute(((1.0, 0.0, 1.0),), "odom", 0.0).arrival_m == EGO_ARRIVAL_M
+
+
+def test_the_subt_drone_scenario_takes_off_high_enough():
+    import yaml
+    from pathlib import Path
+
+    config = yaml.safe_load(
+        (Path(__file__).parents[2] / "configs/5robot_subt_drone.yaml").read_text()
+    )
+    drone = DroneConfig.from_session(config["fleet"], FLIGHT, 0.354, 0.125)
+    assert drone.takeoff_height_m == 1.2

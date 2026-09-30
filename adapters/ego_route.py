@@ -41,6 +41,8 @@ from __future__ import annotations
 
 import math
 
+from adapters.drone_config import EGO_ARRIVAL_M
+
 EGO_EXECUTING = "EXEC_TRAJ"
 EGO_STARTING = "SEQUENTIAL_START"
 EGO_PLANNING_STATES = frozenset({"GEN_NEW_TRAJ", "REPLAN_TRAJ", "EMERGENCY_STOP"})
@@ -182,7 +184,7 @@ class EgoRoute:
         frame_id: str,
         started_at: float,
         handoff_m: float = 1.5,
-        arrival_m: float = 0.5,
+        arrival_m: float = EGO_ARRIVAL_M,
         plan_timeout_s: float = 3.0,
         *,
         start=None,

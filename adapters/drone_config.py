@@ -36,9 +36,14 @@ from typing import Any
 EGO_COMMANDS = ("legacy", "ordered")
 SCOUT_BAND_MARGIN_M = 0.15
 # A landing site the drone has to fly to, level, has its ground at least this
-# far under the drone's underside (review r1 I2); so the take-off height,
-# the height a return arrives home at, is at least this (review r2 I2).
+# far under the drone's underside (review r1 I2).
 LANDING_SITE_BELOW_M = 0.3
+# EGO routes arrive within this of their goal (adapters/ego_route.EgoRoute):
+# a return may hold that far under the take-off height it flew home at.
+EGO_ARRIVAL_M = 0.5
+# So a return arriving short still finds home sites far enough under it:
+# the take-off height is at least this (review r2 I2, r3 I2), 0.9 m.
+MIN_TAKEOFF_HEIGHT_M = LANDING_SITE_BELOW_M + EGO_ARRIVAL_M + 0.1
 # The return's time model (diag-drone3 §3, run drone-3mps: 12.6 s from the
 # trigger to touchdown against 7.0 s budgeted, 3.5 s into the reserve).
 # The descent setpoint is followed at this fraction of descent_mps: 1.26 to
@@ -155,12 +160,13 @@ class DroneConfig:
                 "drone takeoff_height_m must be at least the band's low + "
                 f"{SCOUT_BAND_MARGIN_M} m"
             )
-        if self.takeoff_height_m < LANDING_SITE_BELOW_M - 1e-9:
-            # A return arrives home at take-off height: no home site it
-            # has to fly to would lie far enough under it (review r2 I2).
+        if self.takeoff_height_m < MIN_TAKEOFF_HEIGHT_M - 1e-9:
+            # A return arrives home at take-off height, or up to EGO's
+            # arrival tolerance under it: no home site it has to fly to
+            # would lie far enough under it (review r2 I2, r3 I2).
             raise ValueError(
                 "drone takeoff_height_m must be at least "
-                f"{LANDING_SITE_BELOW_M} m for a return to land at home"
+                f"{MIN_TAKEOFF_HEIGHT_M:g} m for a return to land at home"
             )
         if self.climb_mps <= 0.0 or self.descent_mps <= 0.0:
             raise ValueError("drone climb and descent speeds must be > 0")

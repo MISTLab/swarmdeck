@@ -820,9 +820,13 @@ class DroneBridge(RobotBridge):
         underside = z - self.flight_config.base_height_m
         if site.ground_z is None:
             return "its ground is not observed"
-        under = math.hypot(site.x - x, site.y - y) <= LANDING_SITE_TOLERANCE_M
-        margin = 0.0 if under else LANDING_SITE_BELOW_M
-        if site.ground_z >= underside - margin:
+        if math.hypot(site.x - x, site.y - y) <= LANDING_SITE_TOLERANCE_M:
+            # Under the drone: strictly below its underside.
+            if site.ground_z >= underside:
+                return "its ground is not below the drone"
+            return None
+        # Flown to: at least LANDING_SITE_BELOW_M under it (review r3 I2).
+        if site.ground_z > underside - LANDING_SITE_BELOW_M + 1e-9:
             return "its ground is not below the drone"
         return None
 

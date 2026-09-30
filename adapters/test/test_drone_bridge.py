@@ -18,7 +18,7 @@ from adapters.exploration import PlannerPath, PlannerPose
 from adapters.flight_state import FLYING, LANDED, LANDING, RETURNING
 from adapters.flight_supervisor import LANDED_REASON, FlightSupervisor, Hold
 from adapters.drone_clearance import ObstacleCells
-from adapters.landing_ground import GroundPatchMap
+from adapters.landing_ground import GroundPatchMap, LandingCheck
 
 
 @pytest.fixture(scope="module")
@@ -929,6 +929,57 @@ def test_an_operator_landing_beyond_a_wall_turning_critical_descends_in_place(
     assert sup.state == drone_module.EMERGENCY_LANDING
     assert sup._landing_site[:2] == (0.3, 0.0)
     assert not sup._recharge_authorized
+
+
+def test_an_off_site_exactly_the_margin_under_the_drone_is_accepted(
+    drone_module, sim_module
+):
+    """Review r3 I2: 'at least 0.3 m' under the underside, inclusive."""
+    from adapters.drone_config import LANDING_SITE_BELOW_M
+
+    bridge = make_bridge(drone_module, sim_module)
+    base = bridge.flight_config.base_height_m
+    site = LandingCheck(True, 0.4, 0.0, 0.0)
+    z = base + LANDING_SITE_BELOW_M
+    assert bridge._under_the_drone(site, 0.0, 0.0, z) is None
+    assert bridge._under_the_drone(site, 0.0, 0.0, z - 0.01) is not None
+    # Under the drone: its ground strictly below the underside, as before.
+    under = LandingCheck(True, 0.0, 0.0, 0.0)
+    assert bridge._under_the_drone(under, 0.0, 0.0, base) is not None
+    assert bridge._under_the_drone(under, 0.0, 0.0, base + 0.01) is None
+
+
+def test_a_return_at_the_lowest_take_off_arriving_short_lands_qualified_off_site(
+    drone_module, sim_module
+):
+    """Review r3 I2: at the minimum take-off height, arrived 0.5 m under it
+    (EGO's arrival tolerance), a wall rules out the pad but not a flat site
+    0.4 m off it: the return lands there, qualified. (The wall is at 1.1 m,
+    not the review's 0.7 m: at 0.9 m the take-off radius is 1.455 m.)"""
+    from dataclasses import replace
+
+    from adapters.drone_config import EGO_ARRIVAL_M, MIN_TAKEOFF_HEIGHT_M
+
+    bridge = make_bridge(drone_module, sim_module, state=RETURNING)
+    config = replace(
+        bridge.flight_config,
+        height_band_m=(0.5, 2.5),
+        takeoff_height_m=MIN_TAKEOFF_HEIGHT_M,
+    )
+    bridge.flight_config = bridge.supervisor.config = config
+    xs, ys = np.meshgrid(np.arange(-2.0, 1.05, 0.05), np.arange(-2.0, 2.0, 0.05))
+    floor = np.column_stack([xs.ravel(), ys.ravel(), np.zeros(xs.size)])
+    ys, zs = np.meshgrid(np.arange(-2.0, 2.0, 0.05), np.arange(0.0, 2.5, 0.05))
+    wall = np.column_stack([np.full(ys.size, 1.1), ys.ravel(), zs.ravel()])
+    see(bridge, np.vstack([floor, wall]), sensor=(-1.0, 0.0, 2.5))
+    z = config.base_height_m + MIN_TAKEOFF_HEIGHT_M - EGO_ARRIVAL_M
+    bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "z": z, "yaw": 0.0}
+    bridge._route_objective = "return_home"
+    bridge._finish_route("succeeded", bridge._goal_generation)
+    sup = bridge.supervisor
+    assert sup.state == LANDING, [a.message for a in sup.alerts()]
+    assert sup._landing_site[:2] == pytest.approx((-0.4, 0.0))
+    assert sup._recharge_authorized and sup._approach_checked
 
 
 def test_a_failed_flight_route_during_exploration_arms_no_ground_escape(
