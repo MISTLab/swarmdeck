@@ -960,7 +960,9 @@ class DroneBridge(RobotBridge):
                     exploration.stop(cancel_navigation=False)
             elif isinstance(action, StartExploration):
                 if exploration is not None and not exploration.active:
-                    self._request_start(time.monotonic())
+                    self._request_start(
+                        time.monotonic(), automatic_epoch=action.automatic_epoch
+                    )
             elif isinstance(action, CancelRoute):
                 self._cancel_nav()
                 self.goal = None
@@ -1521,10 +1523,14 @@ class DroneBridge(RobotBridge):
             and self._exploration_ends().ended != task.ends_seen
         )
 
-    def _request_start(self, now: float) -> None:
+    def _request_start(self, now: float, automatic_epoch: int | None = None) -> None:
         """Start exploration now, or keep trying: it refuses while its
-        previous MGG request is unanswered, or while MGG is away."""
-        self._start_retry = (now, START_RETRY_S[0])
+        previous MGG request is unanswered, or while MGG is away. An
+        automatic start (the blocked-exploration restart) carries the
+        operator-takeover epoch it belongs to: the retry is dropped, and a
+        start made stopped, once that epoch is no longer live (review r7
+        I1). Any other start (automatic_epoch None) is not fenced."""
+        self._start_retry = (now, START_RETRY_S[0], automatic_epoch)
         self._pump_start(now)
 
     def _pump_start(self, now: float) -> None:
@@ -1539,19 +1545,27 @@ class DroneBridge(RobotBridge):
         ):
             self._start_retry = None
             return
-        due, delay = retry
+        due, delay, *owner = retry
+        automatic_epoch = owner[0] if owner else None
         if now < due or self._start_held(now):
             return
         restart = getattr(self, "_blocked_restart", None)
-        if restart is not None and restart[2] != self.operator_epoch:
-            # An automatic restart an operator command has overtaken: never
-            # started (review r5 I2).
+
+        def overtaken():
+            return (
+                automatic_epoch is not None and automatic_epoch != self.operator_epoch
+            ) or (restart is not None and restart[2] != self.operator_epoch)
+
+        if overtaken():
+            # An automatic start an operator command has overtaken: never
+            # started (review r5 I2), with or without its restart marker
+            # (review r7 I1).
             self._blocked_restart = None
             self._start_retry = None
             return
         before = exploration.end_state().ended
         exploration.start()
-        if restart is not None and restart[2] != self.operator_epoch:
+        if overtaken():
             # An operator command came during the automatic start (after
             # the fence above), refused or not: the start does not stand
             # (review r6 I1).
@@ -1569,7 +1583,11 @@ class DroneBridge(RobotBridge):
                 f"[{self.id}] exploration could not start "
                 f"({getattr(exploration, 'status', None)}); retrying"
             )
-        self._start_retry = (now + delay, min(delay * 2.0, START_RETRY_S[1]))
+        self._start_retry = (
+            now + delay,
+            min(delay * 2.0, START_RETRY_S[1]),
+            automatic_epoch,
+        )
 
     def _stop_overtaken_restart(self, exploration) -> None:
         """An automatic restart an operator command overtook during its
@@ -1579,6 +1597,11 @@ class DroneBridge(RobotBridge):
         self._blocked_restart = None
         self._blocked_restart_failed = None
         self._blocked_epoch = None
+        retry = self._start_retry
+        if retry is not None and len(retry) > 2 and retry[2] is not None:
+            # Its automatic retry goes with it (review r7 I1); an operator's
+            # (automatic_epoch None) stays.
+            self._start_retry = None
         policy = getattr(self, "_blocked_retry", None)
         if policy is not None:
             policy.taken_over()
@@ -1779,7 +1802,7 @@ class DroneBridge(RobotBridge):
             supervisor._alert("exploration_blocked", "warn", message)
             log.warn(f"[{self.id}] {message}")
             self._blocked_restart = (now + BLOCKED_RESTART_S, ends.ended, epoch)
-            return [StartExploration()]
+            return [StartExploration(automatic_epoch=epoch)]
         if outcome == RETURN:
             supervisor._clear("exploration_blocked")
             log.warn(

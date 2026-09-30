@@ -738,7 +738,7 @@ def test_an_automatic_restart_that_never_starts_counts_as_a_retry(
 
     clock, bridge = blocked_rig(drone_module, sim_module, monkeypatch)
 
-    def stuck_start(now):
+    def stuck_start(now, automatic_epoch=None):
         bridge._start_retry = (now + 0.5, 1.0)  # refused, retried meanwhile
 
     bridge._request_start = MagicMock(side_effect=stuck_start)
@@ -773,7 +773,7 @@ def test_an_operator_stop_during_a_failing_restart_ends_the_retries(
 
     clock, bridge = blocked_rig(drone_module, sim_module, monkeypatch)
 
-    def stuck_start(now):
+    def stuck_start(now, automatic_epoch=None):
         bridge._start_retry = (now + 0.5, 1.0)  # MGG away
 
     bridge._request_start = MagicMock(side_effect=stuck_start)
@@ -803,7 +803,9 @@ def test_leaving_flight_during_a_restart_invalidates_it(
 
     clock, bridge = blocked_rig(drone_module, sim_module, monkeypatch)
     bridge._request_start = MagicMock(
-        side_effect=lambda now: setattr(bridge, "_start_retry", (now + 0.5, 1.0))
+        side_effect=lambda now, automatic_epoch=None: setattr(
+            bridge, "_start_retry", (now + 0.5, 1.0)
+        )
     )
     bridge._pump_start = MagicMock()
     bridge._flight_tick()
@@ -1259,6 +1261,74 @@ def test_an_operator_command_after_the_automatic_start_before_the_next_tick(
         bridge._flight_tick()
     assert bridge._blocked_restart is None
     assert explorer.active is (command == "explore on")
+
+
+@pytest.mark.parametrize("command", ["stale return home", "refused takeoff"])
+def test_a_takeover_while_mgg_is_away_retires_the_automatic_start_retry(
+    drone_module, sim_module, monkeypatch, command
+):
+    """Review r7 I1: MGG away, the automatic start was refused and a retry
+    scheduled; a refused operator command, the takeover tick, MGG back. The
+    surviving retry must not start exploration (it carries its own epoch)."""
+    from types import SimpleNamespace as NS
+
+    from adapters.drone_blocked import BLOCKED_HOLD_S
+    from adapters.test.test_exploration import path
+
+    clock, bridge, explorer = holding_rig(drone_module, sim_module, monkeypatch)
+    explorer.start_client.service_is_ready.return_value = False  # MGG away
+    clock[0] += BLOCKED_HOLD_S
+    bridge._flight_tick()  # the automatic start, refused: a retry pending
+    assert not explorer.active and bridge._start_retry is not None
+    reader = getattr(bridge, "_mapping_authority", None)
+    if command == "stale return home":
+        bridge._mapping_authority = NS(current=lambda: None)
+    operator(bridge, REFUSED_OR_STOP[command])
+    bridge._mapping_authority = reader
+    clock[0] += 0.2
+    bridge._flight_tick()  # the takeover tick
+    explorer.start_client.service_is_ready.return_value = True  # MGG back
+    starts = explorer.start_client.call_async.call_count
+    for _ in range(int(3 * BLOCKED_HOLD_S / 0.2)):
+        clock[0] += 0.2
+        bridge._flight_tick()
+    explorer.on_path(path(stamp=3))
+    assert explorer.start_client.call_async.call_count == starts
+    assert not explorer.active
+    bridge._send_ego_goal.assert_not_called()
+
+
+@pytest.mark.parametrize("then", ["stale explore on", "stale explore here"])
+def test_a_stop_then_a_refused_explore_leaves_the_drone_hovering(
+    drone_module, sim_module, monkeypatch, then
+):
+    """Review r7: a completed Stop, then an Explore request refused (stale
+    map stamps): the Explore exception keeps nothing, starts nothing."""
+    from types import SimpleNamespace as NS
+
+    from adapters.drone_blocked import BLOCKED_HOLD_S
+
+    clock, bridge, explorer = holding_rig(drone_module, sim_module, monkeypatch)
+    clock[0] += BLOCKED_HOLD_S
+    bridge._flight_tick()  # the automatic start
+    assert explorer.active
+    operator(bridge, {"type": "stop"})
+    reader = getattr(bridge, "_mapping_authority", None)
+    bridge._mapping_authority = NS(current=lambda: None)  # stale stamps
+    msg = (
+        {"type": "explore", "enabled": True}
+        if then == "stale explore on"
+        else {"type": "flight_command", "action": "explore_region", "goal": HERE}
+    )
+    operator(bridge, msg)
+    bridge._mapping_authority = reader
+    starts = explorer.start_client.call_async.call_count
+    for _ in range(int(3 * BLOCKED_HOLD_S / 0.2)):
+        clock[0] += 0.2
+        bridge._flight_tick()
+    assert not explorer.active
+    assert explorer.start_client.call_async.call_count == starts
+    assert bridge._start_retry is None and bridge._blocked_restart is None
 
 
 def test_the_automatic_start_fence_drops_an_overtaken_restart(
@@ -5720,3 +5790,22 @@ def test_a_drone_camera_goal_uses_the_pose_its_hit_was_projected_from(
     # Floor reference 1.3 - 0.125; the hit lies on it.
     assert point["z"] == pytest.approx(1.175)
     assert point["camera_goal"]["x"] == pytest.approx(5.0 - 0.554)
+
+
+@pytest.mark.parametrize("owner", ["automatic", "operator"])
+def test_an_automatic_retry_is_fenced_by_its_own_epoch(
+    drone_module, sim_module, monkeypatch, owner
+):
+    """Review r7 I1 ruling: the retry carries its origin and epoch, fenced
+    with or without a restart marker; an operator-owned retry is not."""
+    clock, bridge, explorer = holding_rig(drone_module, sim_module, monkeypatch)
+    bridge._blocked_restart = None
+    epoch = bridge.operator_epoch if owner == "automatic" else None
+    bridge._start_retry = (clock[0], 0.5, epoch)
+    bridge.note_operator_command("plan_objective")
+    starts = explorer.start_client.call_async.call_count
+    bridge._pump_start(clock[0])
+    started = explorer.start_client.call_async.call_count - starts
+    assert started == (0 if owner == "automatic" else 1)
+    if owner == "automatic":
+        assert bridge._start_retry is None

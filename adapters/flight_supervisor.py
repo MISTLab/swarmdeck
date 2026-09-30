@@ -92,7 +92,9 @@ class StopExploration:
 
 @dataclass(frozen=True)
 class StartExploration:
-    pass
+    # An automatic start's operator-takeover epoch (the drone bridge's
+    # blocked-exploration restart, review r7 I1); None for any other start.
+    automatic_epoch: int | None = None
 
 
 @dataclass(frozen=True)

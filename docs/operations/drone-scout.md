@@ -1109,7 +1109,10 @@ goal or teleop since the block, and the battery verdict asks for nothing:
   adapter's own stop and a hold, which never bump the epoch) and the block
   is taken over, unless the operator's command was to explore (Explore on,
   Explore here, resume scouting), whose exploration then runs on (review
-  r6 I1). So a
+  r6 I1). The automatic start's retries (while MGG is away, say) carry
+  that epoch themselves: an overtaken retry is dropped whether or not its
+  restart marker still exists, and every takeover retires both; retries
+  of other starts are not fenced (review r7 I1). So a
   concurrent operator command, even one refused later, is never adopted by
   older recovery work (review r5 I2). Once a hold (or restart) is
   established, exploration's status no longer ends it: a map-epoch
