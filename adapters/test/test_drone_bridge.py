@@ -102,6 +102,9 @@ def make_bridge(drone_module, sim_module, state=FLYING):
 
     bridge._blocked_retry = BlockedExplorationRetry()
     bridge._blocked_generation = None
+    bridge._blocked_restart = None
+    bridge._blocked_restarts_failed = 0
+    bridge._blocked_restart_failed = None
     # Every bridge that leaves the fleet or ticks the flight reaches MGG's
     # services and the reach topic.
     for name in (
@@ -704,6 +707,41 @@ def test_a_stale_occupied_start_never_starts_a_retreat_for_a_new_goal(
     clock[0] += 0.1
     bridge._ego_tick()
     assert [m for m in sent if m.command == 2 and m.sequence > b]
+
+
+def test_an_automatic_restart_that_never_starts_counts_as_a_retry(
+    drone_module, sim_module, monkeypatch
+):
+    """Review r0 I6: with MGG away, the restart retried for ever and hid the
+    block, so the drone hovered on retry 1 until the battery return."""
+    from adapters.drone_blocked import BLOCKED_HOLD_S, BLOCKED_RESTART_S
+
+    clock, bridge = blocked_rig(drone_module, sim_module, monkeypatch)
+
+    def stuck_start(now):
+        bridge._start_retry = (now + 0.5, 1.0)  # refused, retried meanwhile
+
+    bridge._request_start = MagicMock(side_effect=stuck_start)
+    bridge._pump_start = MagicMock()
+    bridge._flight_tick()
+    clock[0] += BLOCKED_HOLD_S
+    bridge._flight_tick()
+    assert bridge._request_start.call_count == 1
+    assert bridge._blocked_retry.retries == 1
+    clock[0] += BLOCKED_RESTART_S - 1.0
+    bridge._flight_tick()
+    assert bridge._start_retry is not None  # still trying, within its time
+    clock[0] += 1.0
+    bridge._flight_tick()
+    assert bridge._start_retry is None
+    alert = next(
+        a for a in bridge.supervisor.alerts() if a.code == "exploration_blocked"
+    )
+    assert "did not start" in alert.message
+    clock[0] += BLOCKED_HOLD_S
+    bridge._flight_tick()
+    assert bridge._request_start.call_count == 2
+    assert bridge._blocked_retry.retries == 2
 
 
 def test_a_failed_flight_route_during_exploration_arms_no_ground_escape(

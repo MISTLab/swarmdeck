@@ -18,6 +18,10 @@ plans on to take in what the drone and the fleet have seen since. Three
 holds are 135 s, 15 % of the scenario's 900 s battery, and each retry waits
 for the battery verdict.
 
+An automatic restart that has not started exploration within
+BLOCKED_RESTART_S has failed: its retry stays spent and the next hold
+begins. Operator starts are not bounded.
+
 The retries are counted since the last scouting route that succeeded
 (`progressed`): a drone that blocks again after real progress starts over.
 
@@ -27,6 +31,11 @@ Pure logic: `step` says what to do; the bridge acts.
 from __future__ import annotations
 
 BLOCKED_HOLD_S = 45.0
+# Each automatic restart must start exploration within this, or it counts as
+# a failed retry (review r0 I6: with MGG away, a restart retried for ever
+# and hid the block). The bridge's start retries back off 0.5 to 4 s, so
+# this gives it about seven tries; an MGG plan takes 0.6 s (median).
+BLOCKED_RESTART_S = 20.0
 BLOCKED_RETRIES = 3
 HOLD = "hold"
 RETRY = "retry"

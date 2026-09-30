@@ -1090,7 +1090,10 @@ goal or teleop since the block, and the battery verdict asks for nothing:
 - it holds 45 s, alerting `exploration_blocked` "Exploration blocked (…);
   a fresh MGG plan in 45 s (retry N of 3)";
 - it then starts exploration again, a fresh MGG plan ("asking MGG for a
-  fresh plan (retry N of 3)");
+  fresh plan (retry N of 3)"). If exploration has not started within 20 s
+  (`BLOCKED_RESTART_S`; MGG away, say), that retry has failed: "the
+  restart did not start within 20 s", and the next hold begins (review r0
+  I6). Operator starts are not bounded;
 - after 3 retries without a successful scouting route it returns home,
   alerting `blocked_return`, lands, and after the recharge and relaunch
   explores again.

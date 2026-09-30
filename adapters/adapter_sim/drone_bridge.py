@@ -118,7 +118,13 @@ from adapters.drone_config import (
 )
 from adapters.drone_teleop import TeleopSetpoint, teleop_command
 from adapters.drone_retreat import BreadcrumbRetreat
-from adapters.drone_blocked import HOLD, RETRY, RETURN, BlockedExplorationRetry
+from adapters.drone_blocked import (
+    BLOCKED_RESTART_S,
+    HOLD,
+    RETRY,
+    RETURN,
+    BlockedExplorationRetry,
+)
 from adapters.ego_link import LegacyEgoLink, OrderedEgoLink, SequenceStore
 from adapters.ego_route import ARRIVED, EGO_STARTING, FAILED, NEXT, EgoRoute
 from adapters.ego_route import MAX_GOAL_RESENDS
@@ -442,6 +448,14 @@ class DroneBridge(RobotBridge):
         # Blocked exploration while airborne: retry, then return.
         self._blocked_retry = BlockedExplorationRetry()
         self._blocked_generation: int | None = None
+        # An automatic restart under way: until when it may take to start
+        # exploration, and exploration's end count when it was asked for.
+        self._blocked_restart: tuple[float, int] | None = None
+        # Automatic restarts that did not start: each a block of its own;
+        # the last one's exploration end count and goal generation (it
+        # stays a block until either changes).
+        self._blocked_restarts_failed = 0
+        self._blocked_restart_failed: tuple[int, int] | None = None
         # On the pad: out of the auction until a take-off rejoins it.
         self.in_fleet = False
         self._pad: tuple[float, float, float] | None = None
@@ -1543,9 +1557,36 @@ class DroneBridge(RobotBridge):
         if supervisor.state == LANDED:
             policy.progressed()
         ends = exploration.end_state()
+        log = self.node.get_logger()
+        restart = getattr(self, "_blocked_restart", None)
+        if restart is not None:
+            until, ended = restart
+            if ends.active or ends.ended != ended:
+                self._blocked_restart = None  # it started
+            elif now < until:
+                return []
+            else:
+                # It did not start: the retry stays spent, and the drone
+                # holds for the next one (review r0 I6).
+                self._blocked_restart = None
+                self._start_retry = None
+                self._blocked_restarts_failed += 1
+                self._blocked_restart_failed = (ends.ended, self._goal_generation)
+                message = (
+                    f"Exploration blocked: the restart did not start within "
+                    f"{BLOCKED_RESTART_S:.0f} s (retry {policy.retries} of "
+                    f"{policy.max_retries})"
+                )
+                supervisor._alert("exploration_blocked", "warn", message)
+                log.warn(f"[{self.id}] {message}")
+        failed_restarts = getattr(self, "_blocked_restarts_failed", 0)
+        restart_failed = getattr(self, "_blocked_restart_failed", None) == (
+            ends.ended,
+            self._goal_generation,
+        )
         blocked = (
             not ends.active
-            and getattr(exploration, "status", None) == "blocked"
+            and (getattr(exploration, "status", None) == "blocked" or restart_failed)
             and self._start_retry is None
         )
         if not blocked:
@@ -1562,9 +1603,10 @@ class DroneBridge(RobotBridge):
             and (verdict is None or verdict.action == NO_ACTION)
             and self._blocked_generation in (None, self._goal_generation)
         )
-        outcome = policy.step(now, blocked=blocked, block=ends.ended, may_act=may_act)
+        outcome = policy.step(
+            now, blocked=blocked, block=(ends.ended, failed_restarts), may_act=may_act
+        )
         reason = getattr(exploration, "reason", None) or "reason unavailable"
-        log = self.node.get_logger()
         if outcome == HOLD:
             self._blocked_generation = self._goal_generation
             if policy.retries < policy.max_retries:
@@ -1574,7 +1616,12 @@ class DroneBridge(RobotBridge):
                 )
             else:
                 then = f"returning home in {policy.hold_s:.0f} s"
-            message = f"Exploration blocked ({reason}); {then}"
+            message = (
+                f"Exploration blocked: the restart did not start within "
+                f"{BLOCKED_RESTART_S:.0f} s; {then}"
+                if restart_failed
+                else f"Exploration blocked ({reason}); {then}"
+            )
             supervisor._alert("exploration_blocked", "warn", message)
             log.warn(f"[{self.id}] {message}")
             return []
@@ -1586,6 +1633,7 @@ class DroneBridge(RobotBridge):
             )
             supervisor._alert("exploration_blocked", "warn", message)
             log.warn(f"[{self.id}] {message}")
+            self._blocked_restart = (now + BLOCKED_RESTART_S, ends.ended)
             return [StartExploration()]
         if outcome == RETURN:
             self._blocked_generation = None
