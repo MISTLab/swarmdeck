@@ -265,7 +265,7 @@ def test_the_session_picks_the_link_to_ego(drone_module, sim_module, monkeypatch
     topics = [call.args[1] for call in node.create_publisher.call_args_list]
     assert topics == ["/robot_4/ego/goal", "/robot_4/ego/cancel"]
 
-    messages = SimpleNamespace(PlannerCommand=MagicMock(), PlannerCommandState=object)
+    messages = SimpleNamespace(PlannerCommand=MagicMock(), CommandState=object)
     monkeypatch.setitem(sys.modules, "traj_utils", SimpleNamespace(msg=messages))
     monkeypatch.setitem(sys.modules, "traj_utils.msg", messages)
     bridge.flight_config = replace(bridge.flight_config, ego_commands="ordered")
@@ -344,6 +344,56 @@ def test_an_operator_route_is_not_cut_at_a_wall(drone_module, sim_module):
     bridge._objectives[0] = "navigate"
     assert bridge.follow_path(beyond_the_wall(), expected_generation=0) == 0
     assert bridge._goal_handle.waypoints[-1] == (3.96, -4.0, 1.55)
+
+
+def test_an_ego_restart_re_sends_the_route_goal_with_a_fresh_sequence(
+    drone_module, sim_module, monkeypatch
+):
+    """Lane ego-exec: a command state reset to 0 is a new EGO session; the
+    current goal is sent again, at once, with a new sequence."""
+    from adapters.ego_link import OrderedEgoLink
+
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = make_bridge(drone_module, sim_module)
+    sent = []
+    command = type("Command", (), {"GOAL": 1, "CANCEL": 2})
+    bridge.ego_link = OrderedEgoLink(sent.append, command, first_sequence=10)
+    del bridge._send_ego_goal
+    bridge._pose_msg = lambda x, y, z, yaw: (x, y, z)
+    bridge.follow_path(plan())
+    state = SimpleNamespace(command_sequence=10, goal_sequence=10, state="EXEC_TRAJ")
+    bridge._on_command_state(state)
+    clock[0] += 0.1
+    bridge._ego_tick()
+    assert [m.sequence for m in sent] == [10]
+    bridge._on_command_state(
+        SimpleNamespace(command_sequence=0, goal_sequence=0, state="WAIT_TARGET")
+    )
+    clock[0] += 0.1
+    bridge._ego_tick()
+    assert [(m.sequence, m.goal) for m in sent] == [
+        (10, (5.0, 2.0, 1.3)),
+        (11, (5.0, 2.0, 1.3)),
+    ]
+    assert bridge._goal_handle.resends == 0
+    assert not bridge._goal_handle._taken
+
+
+def test_the_relay_holds_before_ego_is_cancelled(drone_module, sim_module):
+    """Lane ego-exec: EGO applies a cancel only after its current optimizer
+    attempt; the adapter's hold owns the setpoints first."""
+    bridge = make_bridge(drone_module, sim_module)
+    order = []
+    bridge._publish_source.side_effect = lambda source: order.append(source)
+    bridge._publish_ego_cancel.side_effect = lambda: order.append("cancel")
+    bridge.follow_path(plan())
+    order.clear()
+    bridge._finish_route("failed", bridge._goal_generation, "x")
+    assert order.index("adapter") < order.index("cancel")
+    bridge.follow_path(plan())
+    order.clear()
+    bridge._cancel_nav()
+    assert order.index("adapter") < order.index("cancel")
 
 
 def test_a_failed_flight_route_during_exploration_arms_no_ground_escape(

@@ -53,65 +53,87 @@ def test_legacy_cancel_and_state_pass_through():
 
 
 class Command:
-    GOAL = 0
-    CANCEL = 1
+    """traj_utils/PlannerCommand as lane ego-exec defines it."""
+
+    GOAL = 1
+    CANCEL = 2
 
     def __init__(self):
-        self.sequence = None
-        self.type = None
+        self.sequence = 0
+        self.command = 0
         self.goal = None
 
 
-def ordered():
+def ordered(start=100):
     sent = []
-    link = OrderedEgoLink(sent.append, Command)
+    link = OrderedEgoLink(sent.append, Command, first_sequence=start)
     return link, sent
 
 
-def test_ordered_goals_and_cancels_carry_increasing_sequences():
+def state(command, goal, fsm):
+    return NS(command_sequence=command, goal_sequence=goal, state=fsm)
+
+
+def test_ordered_goals_and_cancels_share_one_increasing_sequence():
     link, sent = ordered()
     goal = link.send_goal("pose-a")
-    link.cancel()
+    cancel = link.cancel()
     second = link.send_goal("pose-b")
-    assert [(m.sequence, m.type) for m in sent] == [
-        (1, Command.GOAL),
-        (2, Command.CANCEL),
-        (3, Command.GOAL),
+    assert [(m.sequence, m.command) for m in sent] == [
+        (100, Command.GOAL),
+        (101, Command.CANCEL),
+        (102, Command.GOAL),
     ]
     assert sent[0].goal == "pose-a" and sent[2].goal == "pose-b"
-    assert (goal.sequence, second.sequence) == (1, 3)
+    assert (goal.sequence, cancel, second.sequence) == (100, 101, 102)
 
 
-def test_ordered_state_counts_only_for_its_own_goal_sequence():
+def test_the_first_sequence_is_above_any_an_earlier_adapter_issued():
+    """An adapter restart must not reuse a sequence the running EGO has
+    seen: the counter starts at the wall clock in nanoseconds."""
+    import time
+
+    before = time.time_ns()
+    link = OrderedEgoLink(lambda _msg: None, Command)
+    assert link.send_goal("a").sequence >= before
+
+
+def test_ordered_state_counts_only_for_its_own_goal_and_an_active_state():
     link, _sent = ordered()
     first = link.send_goal("a")
     second = link.send_goal("b")
-    link.on_command_state(
-        NS(applied_sequence=1, goal_sequence=1, fsm_state="GEN_NEW_TRAJ")
-    )
+    link.on_command_state(state(100, 100, "GEN_NEW_TRAJ"))
     assert link.state == "GEN_NEW_TRAJ"
     assert link.current(first) and not link.current(second)
-    link.on_command_state(
-        NS(applied_sequence=2, goal_sequence=2, fsm_state="EXEC_TRAJ")
-    )
+    link.on_command_state(state(101, 101, "EXEC_TRAJ"))
     assert link.current(second) and not link.current(first)
+    # INIT, waiting for odometry, is not the goal's progress.
+    link.on_command_state(state(101, 101, "INIT"))
+    assert not link.current(second)
 
 
 def test_ordered_cancel_counts_once_applied():
     link, _sent = ordered()
     goal = link.send_goal("a")
-    link.on_command_state(
-        NS(applied_sequence=1, goal_sequence=1, fsm_state="EXEC_TRAJ")
-    )
+    link.on_command_state(state(100, 100, "EXEC_TRAJ"))
     cancel = link.cancel()
     assert not link.cancel_applied(cancel)
     # Still the goal's state until EGO has applied the cancel.
     assert link.current(goal)
-    link.on_command_state(
-        NS(applied_sequence=2, goal_sequence=1, fsm_state="WAIT_TARGET")
-    )
+    link.on_command_state(state(101, 100, "WAIT_TARGET"))
     assert link.cancel_applied(cancel)
     assert not link.current(goal)
+
+
+def test_an_ego_restart_is_a_new_session_taken_once():
+    link, _sent = ordered()
+    goal = link.send_goal("a")
+    link.on_command_state(state(100, 100, "EXEC_TRAJ"))
+    assert not link.take_session_reset()
+    link.on_command_state(state(0, 0, "WAIT_TARGET"))
+    assert not link.current(goal)
+    assert link.take_session_reset()
+    assert not link.take_session_reset()
 
 
 def test_ordered_link_ignores_the_legacy_string_state():
@@ -121,8 +143,12 @@ def test_ordered_link_ignores_the_legacy_string_state():
 
 
 def test_command_state_fields_are_read_in_one_place():
-    msg = NS(applied_sequence=7, goal_sequence=5, fsm_state="WAIT_TARGET")
-    assert command_state_fields(msg) == (7, 5, "WAIT_TARGET")
+    assert command_state_fields(state(7, 5, "WAIT_TARGET")) == (7, 5, "WAIT_TARGET")
+
+
+def test_legacy_links_have_no_sessions():
+    link, _sent = legacy()
+    assert not link.take_session_reset()
 
 
 def test_the_modes():

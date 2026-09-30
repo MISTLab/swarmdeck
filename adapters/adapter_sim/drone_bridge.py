@@ -490,7 +490,7 @@ class DroneBridge(RobotBridge):
         only when asked for: today's traj_utils has none."""
         if self.flight_config.ego_commands == "ordered":
             from rclpy.qos import HistoryPolicy
-            from traj_utils.msg import PlannerCommand, PlannerCommandState
+            from traj_utils.msg import CommandState, PlannerCommand
 
             publisher = node.create_publisher(
                 PlannerCommand,
@@ -503,10 +503,14 @@ class DroneBridge(RobotBridge):
             )
             link = OrderedEgoLink(publisher.publish, PlannerCommand)
             node.create_subscription(
-                PlannerCommandState,
+                CommandState,
                 f"{ns}/ego/planning/command_state",
                 self._on_command_state,
-                QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE),
+                QoSProfile(
+                    depth=100,
+                    durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                    reliability=ReliabilityPolicy.RELIABLE,
+                ),
             )
             return link
         goal = node.create_publisher(PoseStamped, f"{ns}/ego/goal", 10)
@@ -1739,6 +1743,14 @@ class DroneBridge(RobotBridge):
                 )
                 self._finish_route("failed", generation, reason)
                 return
+            link = getattr(self, "ego_link", None)
+            if link is not None and link.take_session_reset():
+                # A new EGO session (lane ego-exec): it holds no goal.
+                self.node.get_logger().warn(
+                    f"[{self.id}] EGO restarted; sending its goal again"
+                )
+                self._send_ego_goal(route.target())
+                route.goal_sent_again(now)
             pose = self.map_pose()
             index, resends = route.index, route.resends
             outcome = route.observe(
@@ -1764,8 +1776,9 @@ class DroneBridge(RobotBridge):
         pose = self.map_pose()
         xyz = (pose["x"], pose["y"], pose.get("z", 0.0))
         if not self._retreat.active:
-            self._publish_ego_cancel()
+            # The adapter's hold owns the setpoints before EGO stops.
             self._hold_here()
+            self._publish_ego_cancel()
             self._retreat.begin(now, xyz, generation)
         target = self._retreat.tick(
             now, xyz, generation, self._odom_at, self._colliding
@@ -1795,8 +1808,9 @@ class DroneBridge(RobotBridge):
         self.nav_status, self.mode = status, "idle"
         self._nav_failure_reason = reason if status == "failed" else None
         self._reset_route_watchdog()
-        self._publish_ego_cancel()
+        # The adapter's hold owns the setpoints before EGO stops.
         self._hold_here()
+        self._publish_ego_cancel()
         exploration = getattr(self, "exploration", None)
         if exploration is not None:
             exploration.controller_finished()
@@ -1838,8 +1852,9 @@ class DroneBridge(RobotBridge):
             self._retreat = BreadcrumbRetreat()
             self._goal_generation += 1
             if isinstance(self._goal_handle, EgoRoute):
-                self._publish_ego_cancel()
+                # The adapter's hold owns the setpoints before EGO stops.
                 self._hold_here()
+                self._publish_ego_cancel()
             self._goal_handle = None
             self._route_objective = None
             self._nav_failure_reason = None

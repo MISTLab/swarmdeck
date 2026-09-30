@@ -168,13 +168,24 @@ next two routes were failed on that and exploration was blocked. So:
   all, inside the 20 s stall window). Re-sends never send a cancel: a
   cancel could overtake them.
 - `fleet.drone.ego_commands: ordered` switches to lane ego-exec's ordered
-  commands: `traj_utils/PlannerCommand` (a strictly increasing sequence,
-  GOAL or CANCEL) on `command`, reliable and keep-all, and
-  `planning/command_state` (applied sequence, goal sequence, FSM state).
-  A state counts for a goal only when its goal sequence is the goal's, and
-  no cancel sent after it has been applied. Launch then sets
-  `fsm/ordered_commands`. The default, `legacy`, stays until the EGO pin
-  carries those commands.
+  commands (the fork's `src/planner/plan_manage/test/README.commands.md`):
+  one reliable keep-all `traj_utils/PlannerCommand` publisher on `command`
+  (`sequence`, `command` GOAL=1 or CANCEL=2, `goal`), goals and cancels
+  from one strictly increasing sequence that starts at the wall clock in
+  nanoseconds, so an adapter restart never reuses one; and
+  `traj_utils/CommandState` on `planning/command_state` (reliable,
+  transient-local: `command_sequence` applied, `goal_sequence` applied,
+  `state`). A state counts for a goal only when its goal sequence is the
+  goal's, it is not `INIT`, and no cancel sent after the goal has been
+  applied (`command_sequence` at or past it). A command sequence that falls
+  (EGO restarted) is a new session: the adapter sends the current goal
+  again with a new sequence. Launch sets `fsm/ordered_commands` then. The
+  default, `legacy`, stays until the EGO pin carries those commands, and
+  the adapter image needs the new `traj_utils` messages for "ordered".
+- Whenever the adapter stops EGO (a route's end, a cancelled route, an
+  occupied start), its hold and the relay's switch to the adapter's
+  setpoints go first, the cancel after: EGO applies a cancel only once its
+  current optimizer attempt returns.
 
 The fork's `src/planner/plan_manage/test/swarmdeck_fsm_check.py` checks all of
 this against real planner processes with perfect-tracker drones. Run it in an

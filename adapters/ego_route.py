@@ -282,6 +282,11 @@ class EgoRoute:
             return FAILED
         return self._resend_if_due(now)
 
+    def goal_sent_again(self, now: float) -> None:
+        """The bridge sent the current goal again on its own (a new EGO
+        session): EGO has to take it anew. Not a counted resend."""
+        self._restart_goal(now)
+
     def _restart_goal(self, now: float) -> None:
         self._goal_sent_at = now
         self._planning_since = None
