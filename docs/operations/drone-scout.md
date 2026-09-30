@@ -1315,13 +1315,23 @@ records whose `sim_s` lies from `start.json`'s `sim_s` through its deadline
 archive after the stop; those records are counted under `after_window`,
 with whether a relaunch came only then, and decide nothing. It exits 0
 when, inside the window:
-- **ahead:** the drone's farthest horizontal distance from one reference,
-  the mean of every robot's starting position (the drone's included),
-  exceeds every ground robot's farthest distance from it by more than 5 m
-  (`ahead_margin_m`): its start behind the fleet alone puts it 0.5 m
-  farther out in the hangar. Positions are the world-frame ground truth of
+- **ahead** (same time, `ahead_metric` `same_time`; the operator's ruling
+  on diag-drone4 §5 D6): at some time t while the drone flies (its last
+  flight state at or before t is not `landed`), its farthest horizontal
+  distance by t from one reference exceeds every ground robot's farthest
+  distance by t by more than 5 m (`ahead_margin_m`). The reference is the
+  mean of every robot's starting position, the drone's included: its start
+  behind the fleet alone puts it 0.5 m farther out in the hangar. The
+  largest such lead is `drone_lead_m`, at `drone_lead_at_s` (simulated
+  seconds in a trial), with the two running maxima then
+  (`drone_farthest_at_lead_m`, `ground_farthest_at_lead_m`). The whole-run
+  maxima (`drone_farthest_m`, `ground_farthest_m`) are still reported but
+  decide nothing: they compared a battery-limited sortie with 20 minutes of
+  ground driving. Positions are the world-frame ground truth of
   `trajectory.csv` (`position_source` `ground_truth`), or the dashboard's
-  poses when a run has none;
+  poses when a run has none. Recomputed: drone-r2's largest lead is
+  0.9 m, at take-off (after its release, -5.2 m at sim 583: 84.3 m against
+  robot_0's 89.4 m), and drone-3mps's is 0.9 m, also at take-off. Both fail;
 - **merged:** at one sample the drone and a ground robot are in one map as
   the merged-view assembler accepts it (`ComponentCatalogue._resolve` in
   `server/swarmdeck_server/api/replica_components.py`): the same

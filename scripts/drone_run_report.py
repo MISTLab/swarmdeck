@@ -15,9 +15,12 @@ while the maps settle, are reported under `after_window`) and measures
 file (`record` below, from the dashboard socket for a stack brought up by
 hand), it judges every record, on the dashboard's poses.
 
-"Ahead": the drone's farthest horizontal distance from the mean of every
-robot's starting position (the drone's included) exceeds every ground
-robot's by more than AHEAD_MARGIN_M. "Merged": at one sample the drone and a
+"Ahead" (same time, the operator's ruling on diag-drone4 §5 D6): at some
+time t while the drone flies, its farthest horizontal distance by t from the
+mean of every robot's starting position (the drone's included) exceeds
+every ground robot's farthest by t by more than AHEAD_MARGIN_M. A whole-run
+maximum compared a battery-limited sortie with the ground robots' whole
+drive; the whole-run maxima are still reported. "Merged": at one sample the drone and a
 ground robot in the same adopted map component (`live_mapping`), with the
 merged-view assembler's rule met by that component's publishers (every one
 holding an accepted solution, all from one optimizer);
@@ -40,6 +43,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import bisect
 import csv
 import json
 import math
@@ -47,8 +51,9 @@ import sys
 import time
 from pathlib import Path
 
-# "Ahead": the drone's farthest distance from the fleet's reference must
-# exceed every ground robot's by more than this. Its start behind the fleet
+# "Ahead": the drone's farthest distance from the fleet's reference by some
+# time while it flies must exceed every ground robot's by then by more than
+# this. Its start behind the fleet
 # alone puts it farther from the reference (0.5 m more in the SubT hangar).
 AHEAD_MARGIN_M = 5.0
 # Checks of the run that cannot be made; reported, never failed.
@@ -144,6 +149,84 @@ def farthest_from(records, robot_id, reference, trajectory=None) -> float:
         ),
         default=0.0,
     )
+
+
+def _time(record):
+    """A record's time: simulated seconds in a trial (`sim_s`), otherwise
+    the recording's `t`."""
+    sim_s = record.get("sim_s")
+    return sim_s if isinstance(sim_s, (int, float)) else record.get("t")
+
+
+def timed_positions(records, robot_id, trajectory=None):
+    """``(time, x, y)`` of the robot: ground truth on the simulated clock
+    when there is a trajectory, otherwise the dashboard's poses."""
+    if trajectory is not None:
+        return [(s, x, y) for s, robot, x, y in trajectory if robot == robot_id]
+    out = []
+    for record in _of(records, robot_id):
+        xy, time_s = _xy(record), _time(record)
+        if xy is not None and isinstance(time_s, (int, float)):
+            out.append((time_s, *xy))
+    return out
+
+
+def flying_at(records, robot_id):
+    """``flying(time)``: whether the drone was off the ground then, from
+    its robot_state records (the last flight state at or before that time
+    not `landed`). Without any flight state, every time counts."""
+    changes = sorted(
+        (_time(r), r["flight"].get("state") != "landed")
+        for r in _of(records, robot_id)
+        if isinstance(r.get("flight"), dict) and isinstance(_time(r), (int, float))
+    )
+    if not changes:
+        return lambda _time_s: True
+    times = [time_s for time_s, _airborne in changes]
+
+    def flying(time_s):
+        index = bisect.bisect_right(times, time_s) - 1
+        return index >= 0 and changes[index][1]
+
+    return flying
+
+
+def same_time_lead(records, drone, ground, reference, trajectory=None) -> dict:
+    """The drone's largest lead at one time while it flies: its farthest
+    distance from `reference` by then minus every ground robot's farthest
+    by then (running maxima), and when, with the two distances."""
+    best = {"lead_m": None, "at_s": None, "drone_m": None, "ground_m": None}
+    if reference is None:
+        return best
+    samples = sorted(
+        (time_s, robot, math.hypot(x - reference[0], y - reference[1]))
+        for robot in (drone, *ground)
+        for time_s, x, y in timed_positions(records, robot, trajectory)
+    )
+    flying = flying_at(records, drone)
+    drone_far = ground_far = 0.0
+    index = 0
+    while index < len(samples):
+        time_s = samples[index][0]
+        drone_seen = False
+        while index < len(samples) and samples[index][0] == time_s:
+            _t, robot, distance = samples[index]
+            if robot == drone:
+                drone_far, drone_seen = max(drone_far, distance), True
+            else:
+                ground_far = max(ground_far, distance)
+            index += 1
+        if not drone_seen or not flying(time_s):
+            continue
+        lead = drone_far - ground_far
+        if best["lead_m"] is None or lead > best["lead_m"]:
+            best = {
+                "lead_m": lead,
+                "at_s": time_s,
+                "drone_m": drone_far,
+                "ground_m": ground_far,
+            }
+    return best
 
 
 def _states(records, robot_id):
@@ -428,11 +511,17 @@ def run_report(records, drone, ground, reserve_s, window=None, trajectory=None) 
         (farthest_from(judged, g, reference, track) for g in ground), default=0.0
     )
     automatic = [landing for landing in landings(judged, drone) if landing["automatic"]]
+    lead = same_time_lead(judged, drone, ground, reference, track)
     result = {
         "window_sim_s": None if window is None else list(window),
         "position_source": "dashboard" if track is None else "ground_truth",
         "reference": None if reference is None else list(reference),
+        "ahead_metric": "same_time",
         "ahead_margin_m": AHEAD_MARGIN_M,
+        "drone_lead_m": lead["lead_m"],
+        "drone_lead_at_s": lead["at_s"],
+        "drone_farthest_at_lead_m": lead["drone_m"],
+        "ground_farthest_at_lead_m": lead["ground_m"],
         "drone_farthest_m": farthest_from(judged, drone, reference, track),
         "ground_farthest_m": ground_far,
         "merged_with": sorted(merged_with(judged, drone, ground)),
@@ -461,7 +550,8 @@ def run_report(records, drone, ground, reserve_s, window=None, trajectory=None) 
 
 def report_failures(report) -> list[str]:
     failures = []
-    if not report["drone_farthest_m"] > report["ground_farthest_m"] + AHEAD_MARGIN_M:
+    lead = report.get("drone_lead_m")
+    if lead is None or not lead > AHEAD_MARGIN_M:
         failures.append("the drone did not explore ahead of the ground robots")
     if not report["merged_with"]:
         failures.append("the drone's map did not merge with a ground robot's")

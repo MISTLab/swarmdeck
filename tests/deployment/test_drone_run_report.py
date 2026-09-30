@@ -375,6 +375,66 @@ def test_ahead_needs_a_lead_of_more_than_five_metres(lead_m, ahead):
     assert ("ahead" not in failures) is ahead
 
 
+def test_ahead_is_judged_at_the_same_time_not_on_whole_run_maxima():
+    """The operator's ruling (diag-drone4 §5 D6): a 9-minute battery-limited
+    sortie is not compared with 20 minutes of ground driving. The drone is
+    ahead when, at some time while it flies, its farthest distance by then
+    exceeds every ground robot's farthest by then by more than 5 m."""
+    run = [
+        state(0, "robot_0", 0.0),
+        state(0, "robot_4", 0.0, flight("flying")),
+        state(100, "robot_0", 20.0),
+        state(100, "robot_4", 60.0, flight("flying")),  # 40 m ahead then
+        state(700, "robot_4", 0.0, flight("landed")),
+        state(1000, "robot_0", 150.0),  # far beyond the drone, later
+    ]
+    result = judge(run)
+    assert result["ahead_metric"] == "same_time"
+    assert result["drone_farthest_m"] == 60.0
+    assert result["ground_farthest_m"] == 150.0  # whole-run, for context
+    assert result["drone_lead_m"] == pytest.approx(40.0)
+    assert result["drone_lead_at_s"] == 1100.0
+    assert "ahead" not in " ".join(report.report_failures(result))
+
+
+def test_a_lead_while_the_drone_is_landed_does_not_count():
+    """Only times while it flies: a drone on a pad far from the fleet leads
+    a fleet that has not left yet (reference 10 m: 20 m against 10 m)."""
+    run = [
+        state(0, "robot_0", 0.0),
+        state(0, "robot_1", 0.0),
+        state(0, "robot_4", 30.0, flight("landed")),
+        state(10, "robot_0", 40.0),
+        state(20, "robot_4", 30.0, flight("flying")),  # 20 m against 30 m
+        state(30, "robot_4", 42.0, flight("flying")),  # 32 m against 30 m
+    ]
+    result = report.run_report(run, "robot_4", ["robot_0", "robot_1"], 120.0)
+    assert result["drone_lead_m"] == pytest.approx(2.0)
+    assert result["drone_lead_at_s"] == 1030.0
+    assert "ahead" in " ".join(report.report_failures(result))
+
+
+def test_same_time_ahead_on_ground_truth_uses_the_records_flight_times():
+    """A trial: positions from trajectory.csv, the drone's flights from its
+    robot_state records, on one simulated clock."""
+    run = [
+        state(0, "robot_4", -18.5, flight("landed")),
+        state(10, "robot_4", -18.5, flight("flying")),
+        state(300, "robot_4", 40.0, flight("landed")),
+    ]
+    trajectory = [
+        (1000.0, "robot_0", -14.5, 0.0),
+        (1000.0, "robot_4", -18.5, 0.0),
+        (1100.0, "robot_0", 0.0, 0.0),
+        (1100.0, "robot_4", 30.0, 0.0),  # flying: 46.5 m against 16.5 m
+        (1400.0, "robot_0", 80.0, 0.0),
+    ]
+    result = judge(run, trajectory=trajectory)
+    assert result["drone_lead_m"] == pytest.approx(30.0)
+    assert result["drone_lead_at_s"] == 1100.0
+    assert "ahead" not in " ".join(report.report_failures(result))
+
+
 def test_ahead_prefers_world_ground_truth_to_the_dashboard_frame():
     run = [
         state(0, "robot_0", -14.5),
