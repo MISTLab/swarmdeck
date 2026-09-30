@@ -1937,7 +1937,13 @@ class DroneBridge(RobotBridge):
                 return
             now = time.monotonic()
             generation = self._goal_generation
-            if self._retreat.active or self._ego_state == "OCCUPIED_START":
+            # A retreat under way (owned by its goal generation) goes on; a
+            # new one starts only on an OCCUPIED_START that is this goal's
+            # (review r0 I5: a stale one for the previous goal cancelled
+            # the new goal).
+            if self._retreat.active or (
+                self._ego_state == "OCCUPIED_START" and self._ego_goal_current()
+            ):
                 self._occupied_start_tick(now, generation)
                 return
             if self._setpoints_waited_too_long(now):

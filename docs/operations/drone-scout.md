@@ -187,6 +187,10 @@ next two routes were failed on that and exploration was blocked. So:
   again with a new sequence. Launch sets `fsm/ordered_commands` then. The
   default, `legacy`, stays until the EGO pin carries those commands, and
   the adapter image needs the new `traj_utils` messages for "ordered".
+- An occupied-start retreat starts only on an `OCCUPIED_START` that is
+  the current goal's by the same attribution; one already under way (owned
+  by its goal generation) goes on. A stale one for the previous goal used to
+  start a retreat whose cancel cancelled the new goal (review r0 I5).
 - Whenever the adapter stops EGO (a route's end, a cancelled route, an
   occupied start), its hold and the relay's switch to the adapter's
   setpoints go first, the cancel after: EGO applies a cancel only once its

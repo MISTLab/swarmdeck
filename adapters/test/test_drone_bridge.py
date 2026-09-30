@@ -668,6 +668,44 @@ def test_an_operator_landing_recharges_only_on_a_qualified_home_site(
     assert not bridge.supervisor._recharge_authorized
 
 
+def test_a_stale_occupied_start_never_starts_a_retreat_for_a_new_goal(
+    drone_module, sim_module, monkeypatch
+):
+    """Review r0 I5: EGO's OCCUPIED_START for goal A, still reported when
+    goal B has been sent but not applied, began a retreat for B and a
+    cancel that cancelled B."""
+    from itertools import count
+
+    from adapters.ego_link import OrderedEgoLink
+
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = make_bridge(drone_module, sim_module)
+    sent = []
+    command = type("Command", (), {"GOAL": 1, "CANCEL": 2})
+    bridge.ego_link = OrderedEgoLink(
+        sent.append, command, SimpleNamespace(take=count(10).__next__)
+    )
+    del bridge._send_ego_goal, bridge._publish_ego_cancel
+    bridge._pose_msg = lambda x, y, z, yaw: (x, y, z)
+    bridge.follow_path(plan())  # goal A: sequence 10
+    bridge._on_command_state(
+        SimpleNamespace(command_sequence=10, goal_sequence=10, state="OCCUPIED_START")
+    )
+    bridge.follow_path(plan())  # goal B, not applied yet
+    b = [m.sequence for m in sent if m.command == 1][-1]
+    clock[0] += 0.1
+    bridge._ego_tick()
+    assert not bridge._retreat.active
+    assert [m for m in sent if m.command == 2 and m.sequence > b] == []
+    # Attributed to B, the occupied start is handled: EGO is cancelled.
+    bridge._on_command_state(
+        SimpleNamespace(command_sequence=b, goal_sequence=b, state="OCCUPIED_START")
+    )
+    clock[0] += 0.1
+    bridge._ego_tick()
+    assert [m for m in sent if m.command == 2 and m.sequence > b]
+
+
 def test_a_failed_flight_route_during_exploration_arms_no_ground_escape(
     drone_module, sim_module
 ):
