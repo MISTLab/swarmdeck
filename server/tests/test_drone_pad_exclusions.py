@@ -289,3 +289,97 @@ def test_disabling_pads_sends_one_withdrawal_to_previously_protected_adapter():
     asyncio.run(sync_pad_exclusions(state))
     assert reg.send.call_count == 2
     assert reg.send.call_args.args[1]["zones"] == []
+
+
+@pytest.mark.parametrize(
+    "mark",
+    [
+        {"center": [1, 2]},
+        {"center": [1, 2, float("nan")]},
+        {"center": [1, 2, "oops"]},
+        {"center": None},
+        {"frame": ""},
+        {"robot_id": 1},
+        {"drone_id": ""},
+    ],
+)
+def test_config_load_rejects_invalid_pad_marks_with_clear_errors(tmp_path, mark):
+    import yaml
+    from swarmdeck_server.api.state import load_config
+
+    value = {
+        "drone_id": "drone",
+        "robot_id": "ground",
+        "frame": "ground/odom",
+        "center": [1, 2, 0],
+        **mark,
+    }
+    path = tmp_path / "pads.yaml"
+    path.write_text(yaml.safe_dump({"map": {"drone_pads": [value]}}))
+    with pytest.raises(ValueError, match=r"map.drone_pads\[0\]"):
+        load_config(path)
+
+
+def test_state_loop_survives_pad_failure_retaining_command_and_serving_other_robots(
+    monkeypatch, caplog
+):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from swarmdeck_server.api import state
+    from swarmdeck_server.fleet import drone_pads
+    from swarmdeck_server.fleet.registry import Registry
+
+    reg = Registry()
+    reg.robots = robots()
+    for r in reg.robots.values():
+        r.live_mapping = live(r.robot_id)
+    reg.send = AsyncMock(return_value=True)
+    monkeypatch.setattr(state, "registry", reg)
+    monkeypatch.setattr(state, "CONFIG", {})
+    monkeypatch.setattr(state, "_gui_clients", set())
+    monkeypatch.setattr(state, "_alerts", {})
+    asyncio.run(state.state_loop_tick())
+    previous = reg.robots["ground"].pad_command
+    reg.robots["other"] = Robot(
+        "other", robot_type="spot", capabilities=["pad_exclusions"]
+    )
+    reg.robots["other"].live_mapping = live("other")
+    original = drone_pads.pad_exclusions
+
+    def fail_one(config, robots, rid):
+        if rid == "ground":
+            raise ValueError("invalid drone pad centre")
+        return original(config, robots, rid)
+
+    monkeypatch.setattr(drone_pads, "pad_exclusions", fail_one)
+    for _ in range(2):
+        asyncio.run(state.state_loop_tick())
+    assert reg.robots["ground"].pad_command is previous
+    assert reg.robots["other"].pad_command["zones"]
+    assert (
+        sum(
+            "Cannot synchronize drone pads for ground" in r.message
+            for r in caplog.records
+        )
+        == 1
+    )
+    assert "invalid drone pad centre" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "marks",
+    [
+        None,
+        {},
+        [None],
+        [{"drone_id": "drone", "robot_id": "ground", "frame": "ground/odom"}],
+    ],
+)
+def test_config_load_rejects_missing_or_malformed_pad_list(tmp_path, marks):
+    import yaml
+    from swarmdeck_server.api.state import load_config
+
+    path = tmp_path / "pads.yaml"
+    path.write_text(yaml.safe_dump({"map": {"drone_pads": marks}}))
+    with pytest.raises(ValueError, match="map.drone_pads"):
+        load_config(path)

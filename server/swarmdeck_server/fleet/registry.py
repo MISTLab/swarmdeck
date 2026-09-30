@@ -69,6 +69,7 @@ class Robot:
     home_pose: dict[str, float] | None = None
     pad_exclusions: list[dict] = field(default_factory=list)
     pad_command: dict | None = None
+    pad_sync_warned: bool = False
     pad_retrying: bool = False
     battery: float | None = None
     flight: dict[str, Any] | None = None

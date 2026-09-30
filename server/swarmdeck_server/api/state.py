@@ -88,7 +88,11 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
         p = REPO / "configs" / "4robot.yaml"
     else:
         p = REPO / "study" / "4robot.yaml"
-    CONFIG = yaml.safe_load(p.read_text()) if p.exists() else {}
+    config = yaml.safe_load(p.read_text()) if p.exists() else {}
+    from ..fleet.drone_pads import validate_drone_pads
+
+    validate_drone_pads(config)
+    CONFIG = config
 
     mcfg = CONFIG.get("map", {}) or {}
     new_service = type(map_service)()

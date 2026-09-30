@@ -7,6 +7,7 @@ component/solution as the drone's Home, or an explicit operator mark in
 
 from __future__ import annotations
 
+import logging
 import math
 
 import numpy as np
@@ -20,6 +21,8 @@ from swarmdeck_ros.src.swarmdeck_sim.scenario.spawn_fleet import (
     robot_types,
 )
 
+_LOG = logging.getLogger(__name__)
+
 AUTHORITY_FIELDS = (
     "mission_id",
     "component_id",
@@ -28,6 +31,29 @@ AUTHORITY_FIELDS = (
     "navigation_frame",
     "T_component_navigation",
 )
+
+
+def validate_drone_pads(config):
+    """Reject hand-written mark mistakes before the state loop starts."""
+    marks = (config.get("map") or {}).get("drone_pads", [])
+    if not isinstance(marks, list):
+        raise ValueError("map.drone_pads must be a list")
+    for i, mark in enumerate(marks):
+        name = f"map.drone_pads[{i}]"
+        if not isinstance(mark, dict):
+            raise ValueError(f"{name} must be a mapping")
+        for field in ("drone_id", "robot_id", "frame"):
+            if not isinstance(mark.get(field), str) or not mark[field].strip():
+                raise ValueError(f"{name}.{field} must be a non-empty string")
+        center = mark.get("center")
+        if (
+            not isinstance(center, (list, tuple))
+            or len(center) != 3
+            or any(type(v) not in (int, float) or not math.isfinite(v) for v in center)
+        ):
+            raise ValueError(
+                f"{name}.center must contain three finite numbers [x, y, z]"
+            )
 
 
 def platform_spec(name):
@@ -189,59 +215,71 @@ async def sync_pad_exclusions(state=None):
     """Apply the fleet's current frame links, even with no GUI connected."""
     if state is None:
         from ..api import state
-    fleet = state.CONFIG.get("fleet") or {}
-    enabled = (fleet.get("drone") or {}).get("pad_exclusion_enabled") is not False
-    has_drone = any(
-        spec and spec.flight
-        for spec in _fleet_specs(fleet, state.registry.robots).values()
-    )
     for robot_id, robot in list(state.registry.robots.items()):
-        ground = platform_spec(robot.robot_type)
-        previously_sent = bool(robot.pad_command and robot.pad_command["zones"])
-        if (
-            "pad_exclusions" not in robot.capabilities
-            or ground is None
-            or ground.flight
-            or not ((enabled and has_drone) or previously_sent)
-        ):
-            continue
-        command = pad_exclusions(state.CONFIG, state.registry.robots, robot_id)
-        robot.pad_exclusions = [
-            {
-                "drone_id": z["drone_id"],
-                "x": z["center"][0],
-                "y": z["center"][1],
-                "z": z["center"][2],
-                "radius_m": z["radius_m"],
-            }
-            for z in command["zones"]
-        ]
-        ground = platform_spec(robot.robot_type)
-        if command != robot.pad_command and (
-            command["zones"]
-            or robot.pad_command is not None
-            or (ground is not None and ground.flight is None)
-        ):
-            if await state.registry.send(robot_id, command):
-                robot.pad_command = command
-        inside = any(
-            math.hypot(robot.pose["x"] - z["x"], robot.pose["y"] - z["y"])
-            <= z["radius_m"]
-            for z in robot.pad_exclusions
-        )
-        aid = f"drone_pad_{robot_id}"
-        if (
-            robot.online
-            and robot.pad_retrying
-            and inside
-            and robot.exploration_status == "waiting"
-        ):
-            await state.raise_alert(
-                aid,
-                "warn",
-                "drone_pad",
-                f"{robot_id} is inside the drone pad zone and has no way out yet; retrying",
-                robot_id,
+        previous_command, previous_zones = robot.pad_command, robot.pad_exclusions
+        try:
+            fleet = state.CONFIG.get("fleet") or {}
+            enabled = (fleet.get("drone") or {}).get(
+                "pad_exclusion_enabled"
+            ) is not False
+            has_drone = any(
+                spec and spec.flight
+                for spec in _fleet_specs(fleet, state.registry.robots).values()
             )
-        elif aid in state._alerts:
-            await state.clear_alert(aid)
+            ground = platform_spec(robot.robot_type)
+            previously_sent = bool(robot.pad_command and robot.pad_command["zones"])
+            if (
+                "pad_exclusions" not in robot.capabilities
+                or ground is None
+                or ground.flight
+                or not ((enabled and has_drone) or previously_sent)
+            ):
+                continue
+            command = pad_exclusions(state.CONFIG, state.registry.robots, robot_id)
+            robot.pad_exclusions = [
+                {
+                    "drone_id": z["drone_id"],
+                    "x": z["center"][0],
+                    "y": z["center"][1],
+                    "z": z["center"][2],
+                    "radius_m": z["radius_m"],
+                }
+                for z in command["zones"]
+            ]
+            ground = platform_spec(robot.robot_type)
+            if command != robot.pad_command and (
+                command["zones"]
+                or robot.pad_command is not None
+                or (ground is not None and ground.flight is None)
+            ):
+                if await state.registry.send(robot_id, command):
+                    robot.pad_command = command
+            inside = any(
+                math.hypot(robot.pose["x"] - z["x"], robot.pose["y"] - z["y"])
+                <= z["radius_m"]
+                for z in robot.pad_exclusions
+            )
+            aid = f"drone_pad_{robot_id}"
+            if (
+                robot.online
+                and robot.pad_retrying
+                and inside
+                and robot.exploration_status == "waiting"
+            ):
+                await state.raise_alert(
+                    aid,
+                    "warn",
+                    "drone_pad",
+                    f"{robot_id} is inside the drone pad zone and has no way out yet; retrying",
+                    robot_id,
+                )
+            elif aid in state._alerts:
+                await state.clear_alert(aid)
+        except Exception:
+            robot.pad_command, robot.pad_exclusions = previous_command, previous_zones
+            if not robot.pad_sync_warned:
+                robot.pad_sync_warned = True
+                _LOG.exception(
+                    "Cannot synchronize drone pads for %s; keeping last command",
+                    robot_id,
+                )
