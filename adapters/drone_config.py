@@ -13,8 +13,9 @@ config may adjust the mission under `fleet.drone`:
         explore_above_m: 2.0
         teleop_mps: 1.0          # teleoperation speed along the heading
         # How the adapter talks to EGO-Planner (adapters/ego_link.py):
-        # "legacy" (goal/cancel topics) or "ordered" (ordered commands).
-        ego_commands: legacy
+        # "ordered" (ordered commands, the default) or "legacy"
+        # (goal/cancel topics, for tools that publish those themselves).
+        ego_commands: ordered
         battery:
           recharge_s: 300        # 0 = instant swap
           auto_relaunch: true
@@ -138,9 +139,11 @@ class DroneConfig:
     # descent use climb_mps and descent_mps.
     teleop_mps: float = 1.0
     teleop_yaw_rate_rps: float = 1.0
-    # adapters/ego_link.py: "legacy" until the EGO pin carries lane
-    # ego-exec's ordered commands, then "ordered".
-    ego_commands: str = "legacy"
+    # adapters/ego_link.py: the EGO pin carries lane ego-exec's ordered
+    # commands, whose order the legacy goal/cancel topics lack (diag-drone3
+    # §1.2). "legacy" is for sessions whose EGO takes goals from a tool
+    # on those topics (configs/1drone_subt.yaml, drone_flight_check.py).
+    ego_commands: str = "ordered"
     battery: BatteryConfig = field(default_factory=BatteryConfig)
 
     def __post_init__(self) -> None:

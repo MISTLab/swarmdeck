@@ -25,6 +25,9 @@ fleet:
   lidar:
     profile: os1_32
   drone:
+    # Goals and cancels in one ordered stream, with states attributed to
+    # the goal they are about (adapters/ego_link.py; diag-drone3 §1.2).
+    ego_commands: ordered
     battery:
       # Simulation only: 900 s at hover instead of 1200 s, so that take-off,
       # the low-battery return, the 300 s recharge and the relaunch fit in a

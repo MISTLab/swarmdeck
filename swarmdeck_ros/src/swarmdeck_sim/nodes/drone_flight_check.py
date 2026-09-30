@@ -31,6 +31,12 @@ fresh odometry confirms touchdown or the landing times out. Every stage runs
 even if an earlier one fails. The report names the failure and the check
 exits 2.
 
+--ego publishes on EGO's legacy `goal` and `cancel` topics, so it needs a
+session with `fleet.drone.ego_commands: legacy` (configs/1drone_subt.yaml).
+EGO launched for ordered commands (the default; `fsm/ordered_commands`)
+subscribes only its ordered `command` topic and would ignore every goal: the
+check sees that in EGO's subscriptions and refuses before take-off.
+
 The wall counts as hit when ARGoS reports a contact or when ground truth shows
 the drone stalled at the wall with its setpoint beyond it: ARGoS's contact
 flag reports penetration only, and Jolt holds a drone resting against a wall
@@ -81,6 +87,10 @@ EGO_INPUT_TEMPLATES = (
     "/{robot}/scan/origin_odom",
     "/{robot}/odom",
 )
+# EGO's command topics: the legacy pair --ego publishes on, or the ordered
+# topic EGO subscribes instead with fsm/ordered_commands (adapters/ego_link.py).
+EGO_LEGACY_COMMAND_TEMPLATES = ("/{robot}/ego/goal", "/{robot}/ego/cancel")
+EGO_ORDERED_COMMAND_TEMPLATE = "/{robot}/ego/command"
 
 
 class FlightCheckAborted(RuntimeError):
@@ -179,6 +189,19 @@ def missing_ego_inputs(robot, subscriptions):
     found, so all of them)."""
     wanted = [template.format(robot=robot) for template in EGO_INPUT_TEMPLATES]
     return [topic for topic in wanted if topic not in (subscriptions or [])]
+
+
+def ego_command_mode(robot, subscriptions):
+    """How EGO takes goals, from its subscriptions: "legacy" (goal and
+    cancel, what --ego publishes), "ordered" (the ordered command topic
+    only), or None (neither seen)."""
+    topics = subscriptions or []
+    legacy = [template.format(robot=robot) for template in EGO_LEGACY_COMMAND_TEMPLATES]
+    if all(topic in topics for topic in legacy):
+        return "legacy"
+    if EGO_ORDERED_COMMAND_TEMPLATE.format(robot=robot) in topics:
+        return "ordered"
+    return None
 
 
 def check_failures(report):
@@ -514,7 +537,9 @@ def run_check(argv=None) -> int:
     ap.add_argument(
         "--ego",
         action="store_true",
-        help="fly EGO_LEGS with EGO-Planner instead of the scripted lines and wall",
+        help="fly EGO_LEGS with EGO-Planner instead of the scripted lines and "
+        "wall; needs a session with fleet.drone.ego_commands: legacy "
+        "(configs/1drone_subt.yaml): EGO ignores these legacy goals otherwise",
     )
     args = ap.parse_args(argv)
 
@@ -682,7 +707,9 @@ def run_check(argv=None) -> int:
                     EGO_NODE, namespace
                 )
             )
-            return not missing_ego_inputs(r, seen[0])
+            if missing_ego_inputs(r, seen[0]):
+                return False
+            return not args.ego or ego_command_mode(r, seen[0]) is not None
 
         spin_for(15.0, until=complete)
         return seen[0]
@@ -692,6 +719,18 @@ def run_check(argv=None) -> int:
         print(json.dumps({"error": f"no odometry or ground truth for {r}"}))
         return 2
     subscriptions = ego_subscriptions()
+    if args.ego and ego_command_mode(r, subscriptions) == "ordered":
+        print(
+            json.dumps(
+                {
+                    "error": f"EGO for {r} takes ordered commands only "
+                    "(fleet.drone.ego_commands: ordered) and would ignore the "
+                    "legacy goals --ego sends: run it in a legacy session "
+                    "(configs/1drone_subt.yaml)"
+                }
+            )
+        )
+        return 2
     report = {
         "robot": r,
         "ego_inputs": {

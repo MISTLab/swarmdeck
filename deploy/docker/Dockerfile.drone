@@ -20,8 +20,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 FROM deps AS build
 # Pinned: our fork of ros2_version (docs/operations/drone-scout.md). A branch
 # name here would let the planner change under the stack unrecorded.
+# Dockerfile.sim builds the adapter's traj_utils messages from the same
+# EGO_REPO and EGO_REV (tests/deployment/test_drone_image.py keeps them equal).
 ARG EGO_REPO=https://github.com/MISTLab/ego-planner-swarm.git
-ARG EGO_REV=d2c4dcb34c817bf9f7c6aafd3921b571bded2573
+ARG EGO_REV=2f5afccc79d3eacc0cdf5a305db56fe6f9b1eab8
 RUN git clone "${EGO_REPO}" /opt/ego \
     && git -C /opt/ego checkout "${EGO_REV}"
 WORKDIR /opt/ego

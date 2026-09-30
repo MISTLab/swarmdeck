@@ -15,6 +15,12 @@ fleet:
   floodlight: true
   lidar:
     profile: os1_32
+  drone:
+    # drone_flight_check.py --ego publishes its goals and cancels itself on
+    # EGO's legacy goal/cancel topics, which EGO ignores with ordered
+    # commands; the check refuses to fly when EGO does not subscribe them.
+    # This scenario is also where the legacy path stays exercised.
+    ego_commands: legacy
 
 map:
   start_poses:

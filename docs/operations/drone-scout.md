@@ -6,7 +6,7 @@ The simulated drone scout (design: `docs/superpowers/specs/2026-09-25-drone-scou
 
 | Component | Repository | Branch | Pin |
 |---|---|---|---|
-| EGO-Planner-Swarm | https://github.com/MISTLab/ego-planner-swarm (fork of ZJU-FAST-Lab/ego-planner-swarm `ros2_version`) | `swarmdeck` | `EGO_REV` in `deploy/docker/Dockerfile.drone` |
+| EGO-Planner-Swarm | https://github.com/MISTLab/ego-planner-swarm (fork of ZJU-FAST-Lab/ego-planner-swarm `ros2_version`) | `swarmdeck` | `EGO_REV` in `deploy/docker/Dockerfile.drone`; `Dockerfile.sim` builds the adapter's `traj_utils` messages from the same `EGO_REV` (kept equal by `tests/deployment/test_drone_image.py`) |
 | ARGoS | https://github.com/beltrame/argos3 | `drone-scout` | `ARGOS_REF` in `deploy/docker/Dockerfile.argos` and `deploy/compose/docker-compose.yml` |
 | MGG | https://github.com/MISTLab/MGGPlanner | `ros2` | `MGG_REV` `d033f6c` in `deploy/docker/Dockerfile.mgg`, `Dockerfile.sim` and `Dockerfile.robot-ros2` |
 
@@ -184,9 +184,22 @@ next two routes were failed on that and exploration was blocked. So:
   goal's, it is not `INIT`, and no cancel sent after the goal has been
   applied (`command_sequence` at or past it). A command sequence that falls
   (EGO restarted) is a new session: the adapter sends the current goal
-  again with a new sequence. Launch sets `fsm/ordered_commands` then. The
-  default, `legacy`, stays until the EGO pin carries those commands, and
-  the adapter image needs the new `traj_utils` messages for "ordered".
+  again with a new sequence. Launch sets `fsm/ordered_commands` then.
+  `ordered` is the default since `EGO_REV` `2f5afcc`, and
+  `configs/5robot_subt_drone.yaml` names it. `legacy` stays for sessions
+  whose EGO takes goals from a tool on the old topics:
+  `configs/1drone_subt.yaml`, for `drone_flight_check.py --ego`, which
+  refuses to fly when EGO subscribes only `command`. With ordered commands
+  EGO has no `goal` or `cancel` subscription, so a tool publishing there is
+  ignored, and an adapter on `ordered` facing an EGO launched without it
+  gets no `CommandState`: EGO never takes its goals and its routes fail. The
+  adapter's `traj_utils` is a messages-only build of the same revision in
+  the sim image (`deploy/docker/build-ego-msgs.sh`), with the drone image's
+  type hashes. The sequence directory is under the sim service's
+  read-write `sessions` mount. On hardware no drone adapter exists yet
+  (setpoint interface only, above): whatever runs one must install the same
+  messages and give it a writable, persistent
+  `$SWARMDECK_ADAPTER_STATE_DIR`.
 - An occupied-start retreat starts only on an `OCCUPIED_START` that is
   the current goal's by the same attribution; one already under way (owned
   by its goal generation) goes on. A stale one for the previous goal used to
@@ -195,6 +208,18 @@ next two routes were failed on that and exploration was blocked. So:
   occupied start), its hold and the relay's switch to the adapter's
   setpoints go first, the cancel after: EGO applies a cancel only once its
   current optimizer attempt returns.
+
+`tests/integration/ego_ordered_commands.sh` checks the ordered path end to
+end on tuf, outside the pytest gate: EGO from both images' pinned revision,
+launched by `drone.launch.py` from `configs/5robot_subt_drone.yaml`, and the
+adapter's own `_create_ego_link` in the sim image. It replays diag-drone3
+§1.2 (goal B, the cancel meant for A and goal C while EGO grinds an
+unreachable goal A: C is taken, a late copy of the cancel and a legacy
+cancel are dropped, every `CommandState` names its goal) and restarts the
+adapter twice against the same EGO, once with its clock set back:
+
+    EGO_IT_DRONE_IMAGE=swarmdeck-drone:<tag> EGO_IT_SIM_IMAGE=swarmdeck-sim:<tag> \
+      tests/integration/ego_ordered_commands.sh
 
 The fork's `src/planner/plan_manage/test/swarmdeck_fsm_check.py` checks all of
 this against real planner processes with perfect-tracker drones. Run it in an

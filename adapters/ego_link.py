@@ -5,16 +5,17 @@ Two implementations of one small interface (`send_goal`, `cancel`,
 `on_fsm_state`, `state`, `current`, `take_session_reset`), chosen by `fleet.drone.ego_commands`
 (adapters/drone_config.py):
 
-- `LegacyEgoLink` ("legacy", the default): today's EGO, a PoseStamped on
-  `ego/goal`, an Empty on `ego/cancel` and a String `planning/fsm_state`,
-  with nothing that says which goal a state is about, and no order between
+- `LegacyEgoLink` ("legacy"): EGO without `fsm/ordered_commands`, a
+  PoseStamped on `ego/goal`, an Empty on `ego/cancel` and a String
+  `planning/fsm_state`, with nothing that says which goal a state is
+  about, and no order between
   the two command topics. A goal sent while EGO was idle or executing
   (WAIT_TARGET, EXEC_TRAJ, ...) is current at once: what EGO plans next is
   for it. One sent while EGO was still planning (GEN_NEW_TRAJ, REPLAN_TRAJ,
   EMERGENCY_STOP) becomes current only when EGO's state changes: until then
   that planning may be the previous goal's (run drone-3mps: route 3 was
   failed on the 10 s EGO spent on route 2's goal).
-- `OrderedEgoLink` ("ordered"): lane ego-exec's ordered commands
+- `OrderedEgoLink` ("ordered", the default): lane ego-exec's ordered commands
   (the fork's src/planner/plan_manage/test/README.commands.md). One
   `traj_utils/PlannerCommand` (`sequence`, `command` GOAL=1 or CANCEL=2,
   `goal`) on `ego/command` for goals and cancels alike, from one strictly

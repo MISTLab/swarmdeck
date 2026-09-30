@@ -220,7 +220,8 @@ def test_an_ego_failure_fails_the_route_for_replanning(drone_module, sim_module)
 
 
 def legacy_link(bridge):
-    """The bridge on today's EGO, publishing into lists."""
+    """The bridge on a legacy EGO (goal and cancel topics), publishing into
+    lists."""
     from adapters.ego_link import LegacyEgoLink
 
     sent, cancels = [], []
@@ -263,15 +264,18 @@ def test_a_route_sent_while_ego_grinds_the_previous_goal_is_resent_not_failed(
 def test_the_session_picks_the_link_to_ego(
     drone_module, sim_module, monkeypatch, tmp_path
 ):
-    """Legacy goal/cancel topics by default; lane ego-exec's ordered
-    command topic and command state when the session asks for them, with
-    the messages imported only then."""
+    """Lane ego-exec's ordered command topic and command state by default,
+    with the messages imported only then; the legacy goal/cancel topics
+    when the session asks for them, without the messages."""
     import sys
     from dataclasses import replace
 
     from adapters.ego_link import LegacyEgoLink, OrderedEgoLink
 
     bridge = make_bridge(drone_module, sim_module)
+    bridge.flight_config = replace(bridge.flight_config, ego_commands="legacy")
+    monkeypatch.setitem(sys.modules, "traj_utils", None)
+    monkeypatch.setitem(sys.modules, "traj_utils.msg", None)
     node = MagicMock()
     assert isinstance(bridge._create_ego_link(node, "/robot_4"), LegacyEgoLink)
     topics = [call.args[1] for call in node.create_publisher.call_args_list]
@@ -280,7 +284,8 @@ def test_the_session_picks_the_link_to_ego(
     messages = SimpleNamespace(PlannerCommand=MagicMock(), CommandState=object)
     monkeypatch.setitem(sys.modules, "traj_utils", SimpleNamespace(msg=messages))
     monkeypatch.setitem(sys.modules, "traj_utils.msg", messages)
-    bridge.flight_config = replace(bridge.flight_config, ego_commands="ordered")
+    bridge = make_bridge(drone_module, sim_module)
+    assert bridge.flight_config.ego_commands == "ordered"
     monkeypatch.setenv("SWARMDECK_ADAPTER_STATE_DIR", str(tmp_path))
     node = MagicMock()
     link = bridge._create_ego_link(node, "/robot_4")
@@ -4376,7 +4381,7 @@ def test_mgg_requests_are_driven_even_when_the_goal_lock_is_busy(
 
 
 def test_the_landed_state_is_latched_for_mgg_before_anything_else_starts(
-    drone_module, sim_module, monkeypatch
+    drone_module, sim_module, monkeypatch, tmp_path
 ):
     """MGG lifts a drone's home over its pad only if the latest flight_state
     it has when its first odometry arrives is "landed" (Task 17). The
@@ -4425,6 +4430,13 @@ def test_the_landed_state_is_latched_for_mgg_before_anything_else_starts(
     monkeypatch.setitem(sys.modules, "mgg_msgs", ModuleType("mgg_msgs"))
     monkeypatch.setitem(sys.modules, "mgg_msgs.srv", srv)
     monkeypatch.setitem(sys.modules, "mgg_msgs.msg", msg)
+    # The default link to EGO is the ordered one (adapters/ego_link.py).
+    ego_msgs = ModuleType("traj_utils.msg")
+    ego_msgs.PlannerCommand = MagicMock()
+    ego_msgs.CommandState = MagicMock()
+    monkeypatch.setitem(sys.modules, "traj_utils", ModuleType("traj_utils"))
+    monkeypatch.setitem(sys.modules, "traj_utils.msg", ego_msgs)
+    monkeypatch.setenv("SWARMDECK_ADAPTER_STATE_DIR", str(tmp_path))
     monkeypatch.setattr(drone_module.RobotBridge, "__init__", robot_bridge_init)
     monkeypatch.setattr(drone_module, "String", lambda data: SimpleNamespace(data=data))
     qos = []
@@ -4448,6 +4460,8 @@ def test_the_landed_state_is_latched_for_mgg_before_anything_else_starts(
     assert ("client", "/robot_4/mgg/set_exploration_region") in events
     assert ("client", "/robot_4/mgg/set_exploration_target") in events
     assert any(e[:2] == ("publisher", "/robot_4/mgg/flight_reach_m") for e in events)
+    assert any(e[:2] == ("publisher", "/robot_4/ego/command") for e in events)
+    assert ("subscription", "/robot_4/ego/planning/command_state") in events
     leave = next(r for r in bridge._mgg_requests if r.name == "leave_fleet")
     assert leave._desired is True
     # Nothing publishes the state again until it changes.

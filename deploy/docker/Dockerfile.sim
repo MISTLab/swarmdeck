@@ -48,6 +48,18 @@ ENV AMENT_PREFIX_PATH="/opt/swarmdeck-mgg-msgs:${AMENT_PREFIX_PATH}" \
     LD_LIBRARY_PATH="/opt/swarmdeck-mgg-msgs/lib:${LD_LIBRARY_PATH}" \
     PYTHONPATH="/opt/swarmdeck-mgg-msgs/lib/python3.12/site-packages:${PYTHONPATH}"
 
+# EGO-Planner's traj_utils messages, for the drone adapter's ordered commands
+# (adapters/ego_link.py): the messages only, from the same EGO_REPO and
+# EGO_REV as Dockerfile.drone (tests/deployment/test_drone_image.py keeps them
+# equal), so both ends of /<robot>/ego/command have the same types.
+ARG EGO_REPO=https://github.com/MISTLab/ego-planner-swarm.git
+ARG EGO_REV=2f5afccc79d3eacc0cdf5a305db56fe6f9b1eab8
+COPY deploy/docker/build-ego-msgs.sh /tmp/build-ego-msgs.sh
+RUN bash /tmp/build-ego-msgs.sh "$EGO_REV" "$EGO_REPO"
+ENV AMENT_PREFIX_PATH="/opt/swarmdeck-ego-msgs:${AMENT_PREFIX_PATH}" \
+    LD_LIBRARY_PATH="/opt/swarmdeck-ego-msgs/lib:${LD_LIBRARY_PATH}" \
+    PYTHONPATH="/opt/swarmdeck-ego-msgs/lib/python3.12/site-packages:${PYTHONPATH}"
+
 # Adapter protocol deps (system Python; the ROS image is not PEP 668 gated the
 # same way).
 RUN pip3 install --break-system-packages --no-cache-dir websockets

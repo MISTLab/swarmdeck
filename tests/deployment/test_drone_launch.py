@@ -187,9 +187,9 @@ def test_generate_launch_passes_the_same_resolved_band_as_the_adapter(
     assert params["grid_map/base_height"] == resolved.base_height_m
 
 
-def test_ordered_ego_commands_are_opt_in(drone_launch):
-    """fsm/ordered_commands (lane ego-exec) only when the session asks for
-    them: today's EGO pin does not know the parameter."""
+def test_ordered_ego_commands_are_set_only_when_asked_for(drone_launch):
+    """fsm/ordered_commands (lane ego-exec) when the session's drone config
+    resolves to ordered; the probe path (legacy goals) leaves it unset."""
     assert "fsm/ordered_commands" not in drone_launch.ego_parameters(
         "robot_4", 0, 3.0, 3.0
     )
@@ -210,3 +210,81 @@ def test_generate_launch_passes_the_sessions_ego_commands(
     monkeypatch.setenv("SWARMDECK_CONFIG", str(path))
     params = drone_launch.generate_launch_description()[0].parameters[0]
     assert params["fsm/ordered_commands"] is True
+
+
+@pytest.mark.parametrize("block", [None, {}, {"ego_commands": "ordered"}])
+def test_ego_takes_ordered_commands_by_default(
+    drone_launch, tmp_path, monkeypatch, block
+):
+    import yaml
+
+    path = write_config(tmp_path, {"robot_1": "drone"})
+    config = yaml.safe_load(path.read_text())
+    config["fleet"]["drone"] = block
+    path.write_text(yaml.safe_dump(config))
+    monkeypatch.delenv("SWARMDECK_DRONE_ROBOTS", raising=False)
+    monkeypatch.setenv("SWARMDECK_CONFIG", str(path))
+    params = drone_launch.generate_launch_description()[0].parameters[0]
+    assert params["fsm/ordered_commands"] is True
+
+
+def test_a_legacy_session_keeps_ego_on_the_goal_and_cancel_topics(
+    drone_launch, tmp_path, monkeypatch
+):
+    import yaml
+
+    path = write_config(tmp_path, {"robot_1": "drone"})
+    config = yaml.safe_load(path.read_text())
+    config["fleet"]["drone"] = {"ego_commands": "legacy"}
+    path.write_text(yaml.safe_dump(config))
+    monkeypatch.delenv("SWARMDECK_DRONE_ROBOTS", raising=False)
+    monkeypatch.setenv("SWARMDECK_CONFIG", str(path))
+    params = drone_launch.generate_launch_description()[0].parameters[0]
+    assert "fsm/ordered_commands" not in params
+
+
+@pytest.mark.parametrize(
+    "name, ego_commands",
+    [("5robot_subt_drone.yaml", "ordered"), ("1drone_subt.yaml", "legacy")],
+)
+def test_the_drone_configs_ego_commands(drone_launch, monkeypatch, name, ego_commands):
+    """The SubT drone scenario orders EGO's commands; the scripted flight
+    check's scenario stays on the legacy topics it publishes on."""
+    monkeypatch.delenv("SWARMDECK_DRONE_ROBOTS", raising=False)
+    monkeypatch.delenv("SWARMDECK_ROBOT_COUNT", raising=False)
+    monkeypatch.setenv("SWARMDECK_CONFIG", str(REPO / "configs" / name))
+    planners = [
+        node
+        for node in drone_launch.generate_launch_description()
+        if getattr(node, "executable", None) == "ego_planner_node"
+    ]
+    assert planners
+    for planner in planners:
+        ordered = planner.parameters[0].get("fsm/ordered_commands", False)
+        assert ordered is (ego_commands == "ordered")
+
+
+def test_every_drone_config_names_its_ego_commands():
+    """No drone scenario relies on the default silently."""
+    import yaml
+
+    sys.path.insert(0, str(REPO / "swarmdeck_ros/src"))
+    try:
+        from swarmdeck_sim.scenario.spawn_fleet import robot_spec, robot_types
+    finally:
+        sys.path.remove(str(REPO / "swarmdeck_ros/src"))
+    drones = []
+    for path in sorted((REPO / "configs").glob("*.yaml")):
+        fleet = (yaml.safe_load(path.read_text()) or {}).get("fleet") or {}
+        if not fleet:
+            continue
+        count = int(fleet.get("robot_count", 4))
+        prefix = fleet.get("robot_prefix", "robot_")
+        types = robot_types(fleet, count, prefix)
+        if any(robot_spec(platform).flight is not None for platform in types):
+            drones.append(path.name)
+            assert (fleet.get("drone") or {}).get("ego_commands") in (
+                "ordered",
+                "legacy",
+            ), path.name
+    assert "5robot_subt_drone.yaml" in drones and "1drone_subt.yaml" in drones

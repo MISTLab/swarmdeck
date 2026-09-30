@@ -40,8 +40,10 @@ def ego_parameters(
 ):
     """Upstream advanced_param.launch.py values, with SwarmDeck's frame,
     speed and goal source. `ordered_commands` (the session's
-    `fleet.drone.ego_commands: ordered`, adapters/ego_link.py) selects lane
-    ego-exec's ordered command topic; today's EGO pin does not know it."""
+    `fleet.drone.ego_commands: ordered`, the default, adapters/ego_link.py)
+    selects lane ego-exec's ordered command topic; EGO then ignores the
+    legacy `goal` and `cancel` topics, which the probe path below and
+    `legacy` sessions still use."""
     return {
         **({"fsm/ordered_commands": True} if ordered_commands else {}),
         "fsm/flight_type": 1,

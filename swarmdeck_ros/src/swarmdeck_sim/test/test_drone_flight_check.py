@@ -118,6 +118,30 @@ def test_missing_ego_inputs():
     assert check.missing_ego_inputs("robot_0", None) == wanted
 
 
+def test_ego_command_mode_tells_whether_ego_hears_the_legacy_goals():
+    """--ego publishes on goal and cancel; EGO launched for ordered commands
+    subscribes only `command` and would ignore them (the check refuses)."""
+    inputs = ["/robot_0/odom", "/robot_0/scan/points_odom"]
+    legacy = inputs + ["/robot_0/ego/goal", "/robot_0/ego/cancel"]
+    assert check.ego_command_mode("robot_0", legacy) == "legacy"
+    assert check.ego_command_mode("robot_0", inputs + ["/robot_0/ego/command"]) == (
+        "ordered"
+    )
+    assert check.ego_command_mode("robot_0", inputs + ["/robot_0/ego/goal"]) is None
+    assert check.ego_command_mode("robot_0", None) is None
+    # Another drone's topics say nothing about this one.
+    assert check.ego_command_mode("robot_0", ["/robot_1/ego/command"]) is None
+
+
+def test_the_flight_check_scenario_keeps_ego_on_the_legacy_topics():
+    """configs/1drone_subt.yaml is the --ego check's scenario."""
+    import yaml
+
+    repo = Path(__file__).resolve().parents[4]
+    config = yaml.safe_load((repo / "configs/1drone_subt.yaml").read_text())
+    assert config["fleet"]["drone"]["ego_commands"] == "legacy"
+
+
 def good_report():
     return {
         "takeoff_reached": True,

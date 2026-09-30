@@ -536,7 +536,9 @@ class DroneBridge(RobotBridge):
     def _create_ego_link(self, node, ns):
         """The link to EGO the session's `fleet.drone.ego_commands` picks
         (adapters/ego_link.py). The ordered command messages are imported
-        only when asked for: today's traj_utils has none."""
+        only when asked for: from the messages-only traj_utils the sim
+        image builds at the drone image's EGO_REV
+        (deploy/docker/build-ego-msgs.sh)."""
         if self.flight_config.ego_commands == "ordered":
             from rclpy.qos import HistoryPolicy
             from traj_utils.msg import CommandState, PlannerCommand
