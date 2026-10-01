@@ -32,6 +32,10 @@ from adapters.peer_separation import (
     yielded_peer,
 )
 
+# Ordinary ground sessions only; controller recovery and pad retry batches
+# own their separate deadlines. Drones use fleet.drone.no_plan_return_s.
+FIRST_PATH_WAIT_S = 60.0
+
 
 def is_physical_no_progress_failure(reason) -> bool:
     """Recognize a terminal result proving execution was physically blocked.
@@ -686,7 +690,7 @@ class MggExploration:
         first_path_s = (
             flight_config.no_plan_return_s
             if isinstance(flight_config, DroneConfig)
-            else 60.0
+            else FIRST_PATH_WAIT_S
         )
         self.first_path_deadline = now + first_path_s
         try:
@@ -978,6 +982,8 @@ class MggExploration:
             and self.last_path_revision_ns == 0
             and self.pending_plan is None
             and self.executing_plan is None
+            and self.controller_replan_generation != self.generation
+            and getattr(self, "pad_retry_pause_until", None) is None
             and first_path_deadline is not None
             and now >= first_path_deadline
         ):
