@@ -718,6 +718,45 @@ height (`min_slab_m`). 4,652 airborne scans were recorded over 465 s.
   checks show no `collision` alert. It clears 10 s after the last contact, and
   at touchdown.
 
+## Failed scouting endpoints and selection feedback
+
+The adapter still tries to pull goals back to 1 m wall clearance. If the final
+scouting endpoint remains below `AERIAL_PEER_MARGIN_M` (EGO inflation 0.25 m +
+executing tolerance 0.1 m), it refuses the route **before flight**, using D5's
+unflown-refusal budget, not a movement attempt. Operator goals and RETURN_HOME
+retain their endpoints and warn instead. D2's ordered-scouting settled arrival
+stays at 1 m; D4's certified corridor stays at 0.06 m.
+
+Failed sites are published only to the drone's own
+`/<drone>/mgg/scouting_exclusions` (PoseArray, planning frame). Each position's
+x/y is the centre and z is the centre-line reach, **not altitude**; orientation
+is unused. Messages replace the full set (empty clears), on changes and at least
+once per second. The producer keeps at most 16 discs, oldest evicted first:
+occupied start uses 1.5 m reach; clearance refusal or scouting planning-timeout/
+no-progress uses 0.75 m around the actual failed EGO target. They expire after
+60 s or a scouting success. Adapter restart publishes an empty set.
+
+**MGG integration requirement:** apply this topic only to exploration target/
+tour selection and path admission, never NAVIGATE or RETURN_HOME, and count
+its target/path rejections. A path starting inside a disc may leave with
+nondecreasing horizontal distance to its centre, but may not re-enter; its
+target must lie outside every disc. These are soft scouting preferences;
+static geometry, D4/D5 and EGO still enforce physical safety.
+These cannot use `no_go_discs`: that generic topic also blocks home routes. Pad discs remain on that topic, unchanged. XY-only
+scouting discs conservatively exclude other levels and overflight for their TTL;
+none are shared with ground robots. Existing retry/return budgets are unchanged.
+
+Every EGO send logs the actual target, distance, final/intermediate status and
+seen-wall clearance. Flight telemetry records `ego_endpoint`, `last_ego_event`
+and cumulative `arrival_d2`, `arrival_0_5m`, `intermediate`, `ego_resends`,
+`clearance_refusals`, `failed_sites`, `scouting_exclusion_publications`.
+The judge reports counter gains (including restarts). `short_of_goal_s` now
+counts only stationary, current/taken WAIT_TARGET intervals short of arrival,
+with fresh speed at both ends. `settling_s` reports moving WAIT_TARGET intervals
+separately and does not raise a waste flag. Unknown speed and transition
+intervals are conservatively uncharged. Historical runs' old short-of-goal
+counter included settling and is not directly comparable.
+
 ## Scouting routes through a seen wall
 
 The wall clearance keeps EGO goals a metre from the walls the drone has
@@ -1379,7 +1418,9 @@ writes the same per drone (`start.json`'s `drones`) to `metrics.json`'s
 
 Since diag-drone4 §5 G3 the judge also flags three more things:
 - `occupied_starts`: the occupied starts the adapter handled in the window.
-- `short_of_goal_s`: the seconds EGO waited short of a route's goal. Both
+- `short_of_goal_s`: stationary waiting short of arrival (older adapters
+  included settling; see “Failed scouting endpoints and selection feedback”).
+  `settling_s` is reported separately, not flagged. These
   are gains of cumulative counters in the drone's flight telemetry
   (`DroneBridge.flight_counters`); a fall in a counter is an adapter
   restart. They are null for runs recorded before the counters existed.

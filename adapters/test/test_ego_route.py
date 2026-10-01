@@ -163,8 +163,8 @@ def test_the_time_ego_waits_short_of_the_goal_is_counted():
     r.observe(2.0, (0.0, 0.0, 1.0), "EXEC_TRAJ")
     r.observe(3.0, (6.0, 0.0, 1.0), "EXEC_TRAJ")
     assert r.short_of_goal_s == 0.0
-    r.observe(3.5, (6.6, 0.0, 1.0), "WAIT_TARGET")
-    r.observe(5.5, (6.6, 0.0, 1.0), "WAIT_TARGET")
+    r.observe(3.5, (6.6, 0.0, 1.0), "WAIT_TARGET", speed_mps=0.0)
+    r.observe(5.5, (6.6, 0.0, 1.0), "WAIT_TARGET", speed_mps=0.0)
     r.observe(6.0, (6.6, 0.0, 1.0), "WAIT_TARGET", current=False)
     assert r.short_of_goal_s == pytest.approx(2.0)
 
@@ -453,3 +453,38 @@ def test_a_shaft_costs_its_climb_and_descent_time_at_cruise():
     assert plan_cruise_equivalent_m(slope, cruise, climb, descent) == pytest.approx(
         10.0 + 2.0 / climb * cruise
     )
+
+
+def test_short_goal_separates_settling_unknown_speed_and_stationary_waste():
+    route = EgoRoute([(5, 0, 1)], "odom", 0)
+    route.observe(0, (0, 0, 1), "EXEC_TRAJ", speed_mps=1.0)
+    route.observe(1, (3, 0, 1), "WAIT_TARGET", speed_mps=0.4)
+    route.observe(2, (3, 0, 1), "WAIT_TARGET", speed_mps=0.3)
+    assert route.short_of_goal_s == 0
+    assert route.settling_s == 1
+    route.observe(3, (3, 0, 1), "WAIT_TARGET", speed_mps=0.01)
+    route.observe(3.5, (3, 0, 1), "WAIT_TARGET", speed_mps=0.01)
+    assert route.short_of_goal_s == 0.5
+    route.observe(3.6, (3, 0, 1), "WAIT_TARGET", speed_mps=None)
+    assert route.short_of_goal_s == 0.5
+
+
+@pytest.mark.parametrize(
+    "distance,speed,branch",
+    [
+        (0.3, 0.4, "arrival_0_5m"),
+        (0.8, 0.01, "arrival_d2"),
+        (1.4, 0.01, "intermediate"),
+    ],
+)
+def test_arrival_branch_and_actual_target_are_observable(distance, speed, branch):
+    points = [(5, 0, 1)] + ([(9, 0, 1)] if branch == "intermediate" else [])
+    route = EgoRoute(points, "odom", 0, settled_arrival_m=1.0)
+    route.observe(0, (0, 0, 1), "EXEC_TRAJ", speed_mps=1.0)
+    route.observe(1, (5 - distance, 0, 1), "WAIT_TARGET", speed_mps=speed)
+    assert route.last_event == {
+        "branch": branch,
+        "target": (5.0, 0.0, 1.0),
+        "distance_m": pytest.approx(distance),
+        "final": branch != "intermediate",
+    }

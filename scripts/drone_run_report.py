@@ -361,6 +361,19 @@ def drone_flags(records, robot_id) -> dict:
         + ")"
         for item in unrecharged
     ]
+    route_counters = {
+        key: counter_gain(records, robot_id, key)
+        for key in (
+            "settling_s",
+            "clearance_refusals",
+            "failed_sites",
+            "arrival_d2",
+            "arrival_0_5m",
+            "intermediate",
+            "ego_resends",
+            "scouting_exclusion_publications",
+        )
+    }
     occupied = counter_gain(records, robot_id, "occupied_starts")
     short = counter_gain(records, robot_id, "short_of_goal_s")
     if occupied:
@@ -370,6 +383,7 @@ def drone_flags(records, robot_id) -> dict:
     return {
         "blocked_airborne": blocked,
         "landed_without_recharge": unrecharged,
+        **route_counters,
         "occupied_starts": occupied,
         "short_of_goal_s": None if short is None else round(short, 1),
         "flags": flags,
@@ -582,6 +596,17 @@ def run_report(records, drone, ground, reserve_s, window=None, trajectory=None) 
     result["landed_without_recharge"] = flagged["landed_without_recharge"]
     result["occupied_starts"] = flagged["occupied_starts"]
     result["short_of_goal_s"] = flagged["short_of_goal_s"]
+    for key in (
+        "settling_s",
+        "clearance_refusals",
+        "failed_sites",
+        "arrival_d2",
+        "arrival_0_5m",
+        "intermediate",
+        "ego_resends",
+        "scouting_exclusion_publications",
+    ):
+        result[key] = flagged[key]
     result["stayed_at_start"] = stayed_at_start(judged, ground, track)
     result["flags"] = flagged["flags"] + [
         f"{item['robot']} never left its start area ({item['farthest_m']:.1f} m "

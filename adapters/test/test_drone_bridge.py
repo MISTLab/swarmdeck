@@ -33,9 +33,11 @@ def drone_module(sim_module):
 def make_bridge(drone_module, sim_module, state=FLYING):
     bridge = drone_module.DroneBridge.__new__(drone_module.DroneBridge)
     bridge.id = "robot_4"
+    bridge.robot_type = "iridia_drone"
     bridge.t0 = time.monotonic()
     bridge.navigation_frame = "robot_4/odom"
     bridge.node = MagicMock()
+    bridge.node._swarmdeck_shared_subscriptions = {}
     bridge.goal = None
     bridge.planned_path = []
     bridge.nav_status = "idle"
@@ -112,6 +114,16 @@ def make_bridge(drone_module, sim_module, state=FLYING):
     bridge._occupied_start_ban = None
     bridge._occupied_starts = 0
     bridge._short_of_goal_s = 0.0
+    bridge._settling_s = 0.0
+    bridge._route_counters = dict(
+        clearance_refusals=0,
+        failed_sites=0,
+        arrival_d2=0,
+        arrival_0_5m=0,
+        intermediate=0,
+        ego_resends=0,
+    )
+    bridge._last_ego_event = None
     # Every bridge that leaves the fleet or ticks the flight reaches MGG's
     # services and the reach topic.
     for name in (
@@ -257,6 +269,10 @@ def test_a_scouting_route_arrives_where_ego_stopped_short(
     bridge._ego_tick()
     assert bridge.nav_status == ("succeeded" if arrives else "active")
     assert (bridge._goal_handle is None) is arrives
+    assert bridge.flight_counters()["arrival_d2"] == int(arrives)
+    if arrives:
+        assert bridge.flight_counters()["last_ego_event"]["branch"] == "arrival_d2"
+        assert bridge.flight_counters()["last_ego_event"]["target"] == (9.0, 2.0, 1.3)
 
 
 def test_an_ego_failure_fails_the_route_for_replanning(drone_module, sim_module):
@@ -299,6 +315,15 @@ def test_a_route_sent_while_ego_grinds_the_previous_goal_is_resent_not_failed(
         bridge._ego_tick()
     assert bridge.nav_status == "active", bridge._nav_failure_reason
     assert sent == [(5.0, 2.0, 1.3)] * 2
+    assert bridge.flight_counters()["ego_resends"] == 1
+    assert bridge.flight_counters()["last_ego_event"]["distance_m"] == pytest.approx(
+        4.0
+    )
+    logs = " ".join(
+        str(c.args[0]) for c in bridge.node.get_logger().info.call_args_list
+    )
+    assert "endpoint=(5.0, 2.0, 1.3), distance=4.000 m, final=False" in logs
+    assert "clearance=" in logs
     # The queued goal, then the stale cancel: EGO waits, idle.
     bridge._on_ego_state(SimpleNamespace(data="WAIT_TARGET"))
     for _ in range(22):
@@ -4029,7 +4054,13 @@ def test_the_flight_telemetry_counts_occupied_starts_and_time_short_of_goals(
     clock = fake_clock(monkeypatch, drone_module)
     bridge = make_bridge(drone_module, sim_module)
     bridge.follow_path(plan())
-    assert bridge.flight_counters() == {"occupied_starts": 0, "short_of_goal_s": 0.0}
+    counters = bridge.flight_counters()
+    assert counters["occupied_starts"] == counters["short_of_goal_s"] == 0
+    assert counters["ego_endpoint"] == {
+        "point": (5.0, 2.0, 1.3),
+        "frame_id": "robot_4/odom",
+        "final": False,
+    }
     bridge.map_pose = lambda: {"x": 4.0, "y": 2.0, "z": 1.3, "yaw": 0.0}
     bridge._ego_state = "EXEC_TRAJ"
     bridge._ego_tick()  # handed the final goal
@@ -4046,6 +4077,10 @@ def test_the_flight_telemetry_counts_occupied_starts_and_time_short_of_goals(
     counters = bridge.flight_counters()
     assert counters["occupied_starts"] == 1
     assert counters["short_of_goal_s"] == pytest.approx(1.0)  # kept after the route
+    assert counters["failed_sites"] == 1
+    disc, _expiry = bridge._scouting_exclusions.sites[0]
+    assert disc == (7.0, 2.0, 1.3, 1.5)
+    assert counters["scouting_exclusion_publications"] >= 1
 
 
 def test_an_occupied_start_at_speed_brakes_before_retreating(
@@ -4805,6 +4840,8 @@ def test_the_landed_state_is_latched_for_mgg_before_anything_else_starts(
     def robot_bridge_init(self, node, robot_id, http_url, platform=None, **kwargs):
         events.append(("robot_bridge",))
         self.node, self.id, self.platform = node, robot_id, platform
+        self.navigation_frame = f"{robot_id}/odom"
+        self.robot_type = "iridia_drone"
 
     srv = ModuleType("mgg_msgs.srv")
     srv.PlannerSetExplorationRegion = MagicMock()
@@ -4849,7 +4886,10 @@ def test_the_landed_state_is_latched_for_mgg_before_anything_else_starts(
     leave = next(r for r in bridge._mgg_requests if r.name == "leave_fleet")
     assert leave._desired is True
     # Nothing publishes the state again until it changes.
-    assert [e for e in events if e[0] == "publish"] == [events[1]]
+    assert [e for e in events if e[:2] == ("publish", "/robot_4/mgg/flight_state")] == [
+        events[1]
+    ]
+    assert any(e[:2] == ("publish", "/robot_4/mgg/scouting_exclusions") for e in events)
 
 
 # ------------------------------------------------ Task 19 fix round 1: I1
@@ -6245,3 +6285,74 @@ def test_an_operator_owned_retry_starts_despite_a_stale_marker(
     bridge._pump_start(clock[0])
     assert explorer.start_client.call_async.call_count == starts + 1
     assert bridge._blocked_restart is None
+
+
+@pytest.mark.parametrize(
+    "clearance,refused", [(0.349, True), (0.35, False), (0.351, False)]
+)
+def test_final_clearance_boundary_uses_ego_inflation_plus_tolerance(
+    drone_module, sim_module, clearance, refused
+):
+    from adapters.drone_config import (
+        AERIAL_PEER_MARGIN_M,
+        EGO_OBSTACLES_INFLATION_M,
+        EGO_OCCUPIED_START_TOLERANCE_M,
+    )
+
+    assert (
+        AERIAL_PEER_MARGIN_M
+        == EGO_OBSTACLES_INFLATION_M + EGO_OCCUPIED_START_TOLERANCE_M
+    )
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.obstacles.add_points(
+        [(x, 2.11, 1.31) for x in np.arange(0, 10, 0.1)], (1, 2, 1.3)
+    )
+    bridge.follow_path(
+        scouting_route((1.1, 2.1 - clearance, 1.3), (9.1, 2.1 - clearance, 1.3)), 0
+    )
+    assert (bridge.nav_status == "failed") == refused
+
+
+@pytest.mark.parametrize(
+    "objective,refused",
+    [("explore", True), ("navigate", False), ("return_home", False)],
+)
+def test_wall_hugging_endpoint_is_refused_only_for_scouting(
+    drone_module, sim_module, objective, refused
+):
+    from adapters.exploration import is_unflown_route_refusal
+
+    bridge = make_bridge(drone_module, sim_module)
+    bridge._objectives[0] = objective
+    # Entire route parallels a seen wall, 0.1m away: pullback cannot help.
+    bridge.obstacles.add_points(
+        [(x, 2.11, 1.31) for x in np.arange(0, 10, 0.1)], (1, 2, 1.3)
+    )
+    bridge.follow_path(plan(), 0)
+    assert (bridge.nav_status == "failed") == refused
+    if refused:
+        assert is_unflown_route_refusal(bridge._nav_failure_reason)
+        bridge._send_ego_goal.assert_not_called()
+        assert bridge.flight_counters()["clearance_refusals"] == 1
+    else:
+        bridge._send_ego_goal.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "trajectory failed: EGO-Planner found no collision-free trajectory for 3 s; replanning",
+        "no progress along the route: the drone came no closer than 2 m to its EGO goal for 20 s; replanning",
+    ],
+)
+def test_first_sortie_planning_failures_feed_actual_ego_target_back(
+    drone_module, sim_module, monkeypatch, reason
+):
+    bridge = make_bridge(drone_module, sim_module)
+    pads = MagicMock()
+    monkeypatch.setattr(drone_module, "shared_scouting_exclusions", lambda _: pads)
+    generation = bridge.follow_path(plan())
+    target = bridge._goal_handle.target()
+    assert target != (9.0, 2.0, 1.3)  # failed intermediate, not original MGG endpoint
+    bridge._finish_route("failed", generation, reason)
+    pads.record_failed_site.assert_called_once_with(target, 0.75, "robot_4/odom", 60.0)

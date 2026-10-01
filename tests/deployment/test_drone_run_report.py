@@ -618,6 +618,19 @@ def test_a_good_run_raises_no_flags():
         # Not recorded by this run's adapter.
         "occupied_starts": None,
         "short_of_goal_s": None,
+        **{
+            key: None
+            for key in (
+                "settling_s",
+                "clearance_refusals",
+                "failed_sites",
+                "arrival_d2",
+                "arrival_0_5m",
+                "intermediate",
+                "ego_resends",
+                "scouting_exclusion_publications",
+            )
+        },
         "flags": [],
     }
 
@@ -644,6 +657,29 @@ def test_occupied_starts_and_time_short_of_goals_are_flagged():
     text = " ".join(flags["flags"])
     assert "3 occupied start(s)" in text
     assert "132 s hovering short of EGO goals" in text
+
+
+def test_settling_is_reported_but_not_flagged_as_waste():
+    keys = (
+        "settling_s",
+        "clearance_refusals",
+        "failed_sites",
+        "arrival_d2",
+        "arrival_0_5m",
+        "intermediate",
+        "ego_resends",
+        "scouting_exclusion_publications",
+    )
+    run = [state(t, "robot_4", 5.0, flight("flying")) for t in (0, 10)]
+    for i, record in enumerate(run):
+        record["flight"].update({key: i * 3 for key in keys})
+        record["flight"]["short_of_goal_s"] = 0
+    flags = report.drone_flags(run, "robot_4")
+    result = report.run_report(run, "robot_4", [], 0.0)
+    for key in keys:
+        assert flags[key] == 3
+        assert result[key] == 3
+    assert not flags["flags"]
 
 
 def test_a_ground_robot_that_never_leaves_its_start_area_is_flagged():

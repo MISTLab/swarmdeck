@@ -114,10 +114,12 @@ from adapter_sim import RobotBridge
 from adapters.drone_battery import NO_ACTION, DroneBattery, flight_reach_m
 from adapters.drone_config import (
     DroneConfig,
+    AERIAL_PEER_MARGIN_M,
     MIN_SCOUT_BAND_WIDTH_M,
     SCOUT_BAND_MARGIN_M,
 )
 from adapters.drone_teleop import TeleopSetpoint, teleop_command
+from adapters.scouting_exclusions import FAILED_SITE_REACH_M, shared_scouting_exclusions
 from adapters.drone_retreat import VERTICAL, BreadcrumbRetreat
 from adapters.drone_blocked import (
     BLOCKED_RESTART_S,
@@ -157,6 +159,7 @@ from adapters.flight_supervisor import (
 from adapters.drone_clearance import (
     ObstacleCells,
     clear_route,
+    clearance_at,
     cut_route,
     first_wall_crossing,
     level_approach_clear,
@@ -488,6 +491,7 @@ class DroneBridge(RobotBridge):
         self.pub_flight_state.publish(String(data=LANDED))
         self._flight_state_sent = LANDED
         super().__init__(node, robot_id, http_url, platform, **kwargs)
+        shared_scouting_exclusions(self)
         spec = robot_spec(self.platform)
         self.flight_config = DroneConfig.from_session(
             fleet_cfg, spec.flight, spec.footprint_radius, spec.base_height
@@ -518,6 +522,16 @@ class DroneBridge(RobotBridge):
         # route's goal, since the adapter started (flight_counters).
         self._occupied_starts = 0
         self._short_of_goal_s = 0.0
+        self._settling_s = 0.0
+        self._route_counters = dict(
+            clearance_refusals=0,
+            failed_sites=0,
+            arrival_d2=0,
+            arrival_0_5m=0,
+            intermediate=0,
+            ego_resends=0,
+        )
+        self._last_ego_event = None
         # (point, when) of the last occupied start, while scouting routes
         # keep away from it (OCCUPIED_START_*_BAN).
         self._occupied_start_ban: tuple[tuple, float] | None = None
@@ -830,6 +844,15 @@ class DroneBridge(RobotBridge):
         self.pub_arm.publish(Bool(data=armed))
 
     def _send_ego_goal(self, target) -> None:
+        pose = self.map_pose()
+        distance = math.dist((pose["x"], pose["y"], pose.get("z", 0.0)), target)
+        route = self._goal_handle
+        clearance = clearance_at(target, self.obstacles)
+        self.node.get_logger().info(
+            f"[{self.id}] EGO endpoint={target}, distance={distance:.3f} m, "
+            f"final={isinstance(route, EgoRoute) and route.is_final()}, "
+            f"objective={self._route_objective}, clearance={clearance:.3f} m"
+        )
         self._ego_goal = self.ego_link.send_goal(self._pose_msg(*target, 0.0))
 
     def _publish_ego_cancel(self) -> None:
@@ -2011,8 +2034,17 @@ class DroneBridge(RobotBridge):
                 waypoints = (*waypoints[:-1], clamp(waypoints[-1]))
         # Every goal a metre from the walls seen (Step 9: 0.7 m hit the wall).
         waypoints = self._clear_of_walls(waypoints, path, objective, clamp)
+        clearance_refused = False
         if objective == "explore" and refusal is None and unflown is None:
-            unflown = self._occupied_start_refusal(waypoints, path)
+            clearance = clearance_at(waypoints[-1], self.obstacles)
+            if clearance < AERIAL_PEER_MARGIN_M - 1e-9:
+                clearance_refused = True
+                unflown = (
+                    f"route refused before flight: final EGO clearance {clearance:.2f} m "
+                    f"below {AERIAL_PEER_MARGIN_M:.2f} m (inflation plus executing tolerance); replanning"
+                )
+            else:
+                unflown = self._occupied_start_refusal(waypoints, path)
         with self._goal_lock:
             if (
                 expected_generation is not None
@@ -2033,6 +2065,11 @@ class DroneBridge(RobotBridge):
                 self._cancel_nav()
             generation = self._goal_generation
             if unflown is not None:
+                if clearance_refused:
+                    self._route_counters["clearance_refusals"] += 1
+                    self._record_failed_site(
+                        waypoints[-1], FAILED_SITE_REACH_M, plan.frame_id
+                    )
                 # Accepted and failed at once, flying nothing: exploration
                 # asks MGG for another route without counting a movement
                 # attempt (exploration.is_unflown_route_refusal).
@@ -2100,6 +2137,12 @@ class DroneBridge(RobotBridge):
         if exploration is not None:
             exploration.controller_accepted(generation)
         return generation
+
+    def _record_failed_site(self, point, reach, frame):
+        if shared_scouting_exclusions(self).record_failed_site(
+            point, reach, frame, OCCUPIED_START_BAN_S
+        ):
+            self._route_counters["failed_sites"] += 1
 
     def _occupied_start_refusal(self, waypoints, path) -> str | None:
         """Why a scouting route may not be flown so soon after an occupied
@@ -2301,11 +2344,13 @@ class DroneBridge(RobotBridge):
                 self.node.get_logger().warn(
                     f"[{self.id}] EGO restarted; sending its goal again"
                 )
+                self._route_counters["ego_resends"] += 1
                 self._send_ego_goal(route.target())
                 route.goal_sent_again(now)
             pose = self.map_pose()
-            index, resends = route.index, route.resends
+            index = route.index
             short_before = route.short_of_goal_s
+            settling_before = route.settling_s
             outcome = route.observe(
                 now,
                 (pose["x"], pose["y"], pose.get("z", 0.0)),
@@ -2314,12 +2359,23 @@ class DroneBridge(RobotBridge):
                 self._speed_mps(now),
             )
             self._short_of_goal_s += route.short_of_goal_s - short_before
+            self._settling_s += route.settling_s - settling_before
+            if route.last_event is not None:
+                self._last_ego_event = {**route.last_event, "frame_id": route.frame_id}
+                self.node.get_logger().info(
+                    f"[{self.id}] EGO route event: {self._last_ego_event}"
+                )
+                branch = route.last_event["branch"]
+                if branch in self._route_counters:
+                    self._route_counters[branch] += 1
             if outcome == NEXT:
-                if route.index == index and route.resends > resends:
+                if route.index == index:
+                    self._route_counters["ego_resends"] += 1
                     self.node.get_logger().warn(
                         f"[{self.id}] EGO has not taken or has dropped its goal "
                         f"(state {self._ego_state}); re-sending it "
-                        f"({route.resends} of {MAX_GOAL_RESENDS})"
+                        f"({route.resends} of {MAX_GOAL_RESENDS}); "
+                        f"endpoint={route.target()}, distance={math.dist((pose['x'], pose['y'], pose.get('z', 0.0)), route.target()):.3f} m, final={route.is_final()}"
                     )
                 self._send_ego_goal(route.target())
             elif outcome == ARRIVED:
@@ -2348,6 +2404,9 @@ class DroneBridge(RobotBridge):
             self._occupied_starts += 1
             self._retreat_stop_reason = None
             self._occupied_start_ban = (xyz, now)
+            self._record_failed_site(
+                xyz, OCCUPIED_START_TARGET_BAN_M, self.navigation_frame
+            )
         elif retreat.kind == VERTICAL and not self._scan_fresh(now):
             retreat.abort("no fresh scan")
         target = retreat.tick(
@@ -2462,6 +2521,22 @@ class DroneBridge(RobotBridge):
         if generation != self._goal_generation:
             return
         objective = self._route_objective
+        route = self._goal_handle
+        if (
+            status == "failed"
+            and objective == "explore"
+            and isinstance(route, EgoRoute)
+            and reason is not None
+            and reason.startswith(
+                (
+                    "trajectory failed: EGO-Planner found no collision-free trajectory",
+                    "no progress along the route:",
+                )
+            )
+        ):
+            self._record_failed_site(
+                route.target(), FAILED_SITE_REACH_M, route.frame_id
+            )
         self._goal_handle = None
         self._route_objective = None
         self.goal = None
@@ -2480,6 +2555,7 @@ class DroneBridge(RobotBridge):
             policy.progressed()
         if status == "succeeded" and objective == "explore":
             self._occupied_start_ban = None
+            shared_scouting_exclusions(self).clear_failed_sites()
         if objective == "return_home":
             self._return_generation = None
             inputs = self._flight_inputs(time.monotonic())
@@ -2876,6 +2952,21 @@ class DroneBridge(RobotBridge):
         return {
             "occupied_starts": self._occupied_starts,
             "short_of_goal_s": round(self._short_of_goal_s, 1),
+            "settling_s": round(self._settling_s, 1),
+            "scouting_exclusion_publications": getattr(
+                getattr(self, "_scouting_exclusions", None), "publications", 0
+            ),
+            **self._route_counters,
+            "last_ego_event": self._last_ego_event,
+            "ego_endpoint": (
+                {
+                    "point": self._goal_handle.target(),
+                    "frame_id": self._goal_handle.frame_id,
+                    "final": self._goal_handle.is_final(),
+                }
+                if isinstance(self._goal_handle, EgoRoute)
+                else None
+            ),
         }
 
     def _current_space_above_clear(self, now: float) -> bool:

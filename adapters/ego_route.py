@@ -240,11 +240,13 @@ class EgoRoute:
         # Since when EGO has sat in WAIT_TARGET after taking the goal.
         self._waiting_since: float | None = None
         self.resends = 0
-        # Seconds EGO has waited (WAIT_TARGET, this goal's, after taking
-        # it) short of arrival, over the route: hovering short of a goal
-        # (diag-drone4 §5 G3); and when that was last observed.
+        # Stationary WAIT_TARGET waste, separate from moving/settling.
+        # Both interval endpoints need current, taken state and fresh speed.
         self.short_of_goal_s = 0.0
         self._short_seen_at: float | None = None
+        self._wait_kind = None
+        self.settling_s = 0.0
+        self.last_event = None
 
     def target(self):
         return self.waypoints[self.index]
@@ -267,8 +269,13 @@ class EgoRoute:
         one again), ARRIVED or FAILED. `current`: EGO's state is about this
         goal (adapters/ego_link.py). `speed_mps`: the drone's speed, None
         when unknown (never settled)."""
+        self.last_event = None
         if fsm_state == EGO_STARTING:
-            return self._observe_starting(now)
+            self._short_seen_at = None
+            outcome = self._observe_starting(now)
+            if outcome == NEXT:
+                self._event("resend", math.dist(position, self.target()))
+            return outcome
         self._starting_since = None
         state = fsm_state if current else None
         if state == EGO_EXECUTING:
@@ -296,19 +303,45 @@ class EgoRoute:
         ):
             self._reason = NOT_TAKEN_REASON.format(seconds=now - self._goal_sent_at)
             return FAILED
-        if state == EGO_WAITING and self._taken:
-            if self._short_seen_at is not None:
-                self.short_of_goal_s += now - self._short_seen_at
-            self._short_seen_at = now
-        else:
-            self._short_seen_at = None
         distance = math.dist(position, self.target())
+        waiting = state == EGO_WAITING and self._taken
+        kind = None
+        if waiting and speed_mps is not None:
+            if speed_mps >= EGO_SETTLED_MPS:
+                kind = "settling"
+            elif (
+                distance > self.arrival_m
+                and not self._stopped_short_within(distance, state, speed_mps)
+                and (
+                    self.is_final()
+                    or distance > self.handoff_m
+                    or abs(self.waypoints[self.index + 1][2] - position[2])
+                    > EGO_GOAL_REACH_M + 1e-9
+                )
+            ):
+                kind = "stationary"
+        # Require both ends of an interval to agree: unknown/stale speed,
+        # braking and arrival are never charged as stationary waste.
+        if (
+            kind is not None
+            and kind == self._wait_kind
+            and self._short_seen_at is not None
+        ):
+            elapsed = now - self._short_seen_at
+            if kind == "stationary":
+                self.short_of_goal_s += elapsed
+            else:
+                self.settling_s += elapsed
+        self._wait_kind = kind
+        self._short_seen_at = now if kind is not None else None
         if self._best is None or distance <= self._best - self.progress_m:
             self._best, self._best_at = distance, now
         if self.is_final():
             if distance <= self.arrival_m:
+                self._event("arrival_0_5m", distance)
                 return ARRIVED
             if self._stopped_short_within(distance, state, speed_mps):
+                self._event("arrival_d2", distance)
                 return ARRIVED
         else:
             following = self.waypoints[self.index + 1]
@@ -316,6 +349,7 @@ class EgoRoute:
                 distance <= self.handoff_m
                 and abs(following[2] - position[2]) <= EGO_GOAL_REACH_M + 1e-9
             ):
+                self._event("intermediate", distance)
                 self.index += 1
                 self._restart_goal(now)
                 self.resends = 0
@@ -324,7 +358,18 @@ class EgoRoute:
                 return NEXT
         if self._stalled(now) == FAILED:
             return FAILED
-        return self._resend_if_due(now)
+        outcome = self._resend_if_due(now)
+        if outcome == NEXT:
+            self._event("resend", distance)
+        return outcome
+
+    def _event(self, branch, distance):
+        self.last_event = dict(
+            branch=branch,
+            target=self.target(),
+            distance_m=distance,
+            final=self.is_final(),
+        )
 
     def _stopped_short_within(self, distance, state, speed_mps) -> bool:
         """EGO has finished its trajectory for this goal (WAIT_TARGET after
@@ -345,6 +390,8 @@ class EgoRoute:
         self._restart_goal(now)
 
     def _restart_goal(self, now: float) -> None:
+        self._short_seen_at = None
+        self._wait_kind = None
         self._goal_sent_at = now
         self._planning_since = None
         self._waiting_since = None
