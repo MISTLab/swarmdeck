@@ -1,4 +1,8 @@
-"""Drone-local failed sites, applied by MGG to exploration ONLY.
+"""A robot's own failed sites, applied by its MGG to exploration ONLY.
+
+The drone's occupied-start sites (drone_bridge) and a ground robot's
+geometry-wedged sites (adapters/wedge_sites.py, ground-escape D3) both go
+here: per robot, never shared with another, never a fleet terrain zone.
 
 /<drone>/mgg/scouting_exclusions is a full-set PoseArray in the planning
 frame: position.x/y = centre, position.z = centre-line reach (not altitude).
@@ -44,11 +48,10 @@ class ScoutingExclusions:
             self.timer = bridge.node.create_timer(0.2, self.tick)
             self.tick()  # A restarted producer withdraws its old set immediately.
 
-    def record_failed_site(self, point, reach, frame, ttl_s):
-        if getattr(self.bridge, "robot_type", None) not in (
-            "drone",
-            "iridia_drone",
-        ) or str(frame).lstrip("/") != self.frame.lstrip("/"):
+    def record_failed_site(self, point, reach, frame, ttl_s, limit=FAILED_SITE_MAX):
+        """Exclude a disc round ``point`` for ``ttl_s``; the oldest go first
+        beyond ``limit`` sites. False in another frame than the planning one."""
+        if str(frame).lstrip("/") != self.frame.lstrip("/"):
             return False
         with self.lock:
             now = self.clock()
@@ -56,7 +59,7 @@ class ScoutingExclusions:
             live = tuple(
                 (d, until) for d, until in self.sites if until > now and d != disc
             )
-            self.sites = (*live, (disc, now + ttl_s))[-FAILED_SITE_MAX:]
+            self.sites = (*live, (disc, now + ttl_s))[-max(1, int(limit)) :]
             if self.timer is None:
                 self.timer = self.bridge.node.create_timer(0.2, self.tick)
             self.tick()

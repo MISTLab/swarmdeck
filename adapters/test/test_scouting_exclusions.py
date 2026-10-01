@@ -65,16 +65,55 @@ def test_heartbeat_stays_within_one_second_between_timer_ticks(fleet):
     assert len(subscriber(sent)) >= 10
 
 
-def test_ground_and_wrong_frame_cannot_publish_failed_sites(fleet):
+def test_a_wrong_frame_cannot_publish_failed_sites(fleet):
     from adapters.scouting_exclusions import ScoutingExclusions
 
     _, (a, _) = fleet
     zones, sent, _, _ = a
     exclusions = ScoutingExclusions(zones.bridge)
-    assert not exclusions.record_failed_site((1, 2, 3), 1.5, "r0/odom", 60.0)
+    assert not exclusions.record_failed_site((1, 2, 3), 1.5, "other/odom", 60.0)
     zones.bridge.robot_type = "drone"
     assert not exclusions.record_failed_site((1, 2, 3), 1.5, "other/odom", 60.0)
     assert not subscriber(sent)
+
+
+def test_a_ground_robots_wedge_sites_are_its_own_bounded_and_expiring(fleet):
+    """ground-escape D3: a ground robot's wedged sites go to its own MGG's
+    exploration only, at most ``limit`` of them, each for its TTL; never to a
+    peer, never on the pad or terrain topics, and no heartbeat before the
+    first site."""
+    from adapters.scouting_exclusions import ScoutingExclusions
+
+    now, (a, b) = fleet
+    zones, sent, _, _ = a
+    zones.receive_pads(message())
+    pad = pads(sent)[-1]
+    zones.bridge.robot_type = "bunker"
+    timers = []
+    zones.bridge.node.create_timer = (
+        lambda period, callback: timers.append(period) or object()
+    )
+    exclusions = ScoutingExclusions(zones.bridge)
+    exclusions.clock = lambda: now[0]
+    assert not timers and not subscriber(sent)
+    for i in range(4):
+        assert exclusions.record_failed_site(
+            (10.0 + i, 2.0, 0.1), 1.0, "r0/odom", 300.0, limit=3
+        )
+        now[0] += 1.0
+    assert len(timers) == 1
+    output = subscriber(sent)[-1]
+    assert output.header.frame_id == "r0/odom"
+    assert [p.position.x for p in output.poses] == [11.0, 12.0, 13.0]
+    assert all(p.position.z == 1.0 for p in output.poses)
+    assert pads(sent)[-1] is pad
+    assert not b[1]  # nothing was shared to the peer
+    now[0] += 298.5
+    exclusions.tick()
+    assert [p.position.x for p in subscriber(sent)[-1].poses] == [13.0]
+    now[0] += 1.0
+    exclusions.tick()
+    assert not subscriber(sent)[-1].poses
 
 
 def test_success_clears_failed_sites_but_not_pads(fleet):

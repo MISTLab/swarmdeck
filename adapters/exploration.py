@@ -15,6 +15,14 @@ import threading
 import time
 
 from adapters.navigation_result import is_recoverable_controller_failure
+from adapters.wedge_sites import (
+    AERIAL_ROBOT_TYPES,
+    WEDGE_EXCLUSION_MAX,
+    WEDGE_EXCLUSION_REACH_M,
+    WEDGE_EXCLUSION_TTL_S,
+    WedgeSites,
+    wedge_exclusion_centre,
+)
 from adapters.peer_separation import (
     DEFAULT_PRIORITY_WAIT_MAX_S,
     DEFAULT_YIELD_HOLD_S,
@@ -470,6 +478,12 @@ class MggExploration:
         from adapters.terrain_exclusions import shared_terrain_exclusions
 
         self.terrain_exclusions = shared_terrain_exclusions(bridge, config)
+        from adapters.scouting_exclusions import shared_scouting_exclusions
+
+        # This robot's own geometry-wedged sites (adapters/wedge_sites.py),
+        # excluded from its exploration alone.
+        self.scouting_exclusions = shared_scouting_exclusions(bridge)
+        self.wedge_sites = WedgeSites()
         self.coordinator = None
         if config.get("peer_coordination", False):
             from adapters.peer_coordination import PeerCoordinator
@@ -1002,6 +1016,8 @@ class MggExploration:
             return
         if tilted:
             self._record_trip()
+        elif not yielding and is_physical_no_progress_failure(failure_reason):
+            self._remember_wedge(now)
         self.executing_plan = None
         self.executing_goal_generation = None
         if self.coordinator is not None:
@@ -1303,6 +1319,50 @@ class MggExploration:
         self.consecutive_peer_stops = 0
         self._restart_recovery_progress()
         self.recovery_stint_start = self.recovery_stint_last = here
+
+    def _remember_wedge(self, now):
+        """A level physical no-progress failure of a ground robot; the
+        second at one site excludes it from this robot's own exploration
+        (adapters/wedge_sites.py, drone-r3 robot_2)."""
+        exclusions = getattr(self, "scouting_exclusions", None)
+        if (
+            exclusions is None
+            or getattr(self.bridge, "robot_type", None) in AERIAL_ROBOT_TYPES
+        ):
+            return
+        read = getattr(self.bridge, "_route_progress_pose", None)
+        try:
+            pose = read(self.frame) if callable(read) else None
+        except Exception:
+            pose = None
+        here = _planar_xy(pose)
+        if here is None:
+            return
+        sites = getattr(self, "wedge_sites", None)
+        if sites is None:
+            sites = self.wedge_sites = WedgeSites()
+        if not sites.failed(now, *here):
+            return
+        centre = wedge_exclusion_centre(pose)
+        if centre is None:
+            return
+        if (
+            exclusions.record_failed_site(
+                centre,
+                WEDGE_EXCLUSION_REACH_M,
+                self.frame,
+                WEDGE_EXCLUSION_TTL_S,
+                limit=WEDGE_EXCLUSION_MAX,
+            )
+            is True
+        ):
+            self.bridge.node.get_logger().warning(
+                f"[{self.bridge.id}] exploration: wedged twice at "
+                f"({here[0]:.2f}, {here[1]:.2f}); its exploration avoids "
+                f"({centre[0]:.2f}, {centre[1]:.2f}) within "
+                f"{WEDGE_EXCLUSION_REACH_M:.1f} m for "
+                f"{WEDGE_EXCLUSION_TTL_S:.0f} s"
+            )
 
     def _record_trip(self):
         """Record the terrain trip, unless the bridge already has.
