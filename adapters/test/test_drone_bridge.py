@@ -7377,3 +7377,126 @@ def test_randomized_threads_never_publish_across_an_invalidation(
     for generation, outage, captured in published:
         assert outage is None
         assert captured == generation
+
+
+def test_no_plan_active_waiting_drone_r6_replay(drone_module, sim_module, monkeypatch):
+    """Idle healthy EGO + endlessly active MGG waiting must not burn the sortie."""
+    clock, bridge = ego_rig(drone_module, sim_module, monkeypatch)
+    bridge.exploration = EgoPausedExploration()
+    bridge.exploration.status = "waiting"
+    bridge.exploration.reason = "planner returned no path; retrying in 10.0 s"
+    bridge.map_pose = lambda: {"x": 8.45, "y": 1.70, "z": 1.67, "yaw": 0.0}
+    site = LandingCheck(True, 7.5, 1.7, 0.0)
+    bridge._away_landing_site = MagicMock(return_value=site)
+    applied = []
+    apply = bridge._apply
+
+    def record(actions):
+        applied.extend(actions)
+        apply([a for a in actions if not isinstance(a, drone_module.FlyHome)])
+
+    bridge._apply = record
+    run_timers(clock, bridge, 89, beat="WAIT_TARGET")
+    assert bridge.supervisor.state == FLYING
+    assert "ego_down" not in alert_codes(bridge)
+    run_timers(clock, bridge, 2, beat="WAIT_TARGET")
+    assert bridge.supervisor.state == RETURNING
+    assert "no_plan" in alert_codes(bridge)
+    assert sum(isinstance(a, drone_module.FlyHome) for a in applied) == 1
+    # The existing asynchronous return-refusal seam used by MGG's no route.
+    bridge._return_generation = bridge._goal_generation
+    bridge.nav_status = "failed"
+    run_timers(clock, bridge, 1, beat="WAIT_TARGET")
+    assert "return_retry" in alert_codes(bridge)
+    run_timers(clock, bridge, 30, beat="WAIT_TARGET")
+    assert bridge.supervisor.state == LANDING
+    assert "no plan" in alert_codes(bridge)["landing_away"].message.lower()
+
+
+@pytest.mark.parametrize("where", ["live", "remembered"])
+def test_landing_approach_can_leave_start_margin_but_not_cross_wall(
+    drone_module, sim_module, where
+):
+    bridge = make_bridge(drone_module, sim_module)
+    point = (0.43, 0.0, 1.67)
+    if where == "live":
+        bridge._latest_points = np.array([point])
+    else:
+        bridge.obstacles.add_points([point], (0, 0, 1.67))
+    assert bridge._approach_clear((0, 0, 1.67), LandingCheck(True, -1, 0, 0))
+    assert not bridge._approach_clear((0, 0, 1.67), LandingCheck(True, 1, 0, 0))
+
+
+@pytest.mark.parametrize(
+    "ground_case, detail",
+    [
+        ("clear", None),
+        ("unknown", "unobserved_fraction=1.000"),
+        ("step", "step_range_m=0.300"),
+        ("above", "underside_z_m=1.175"),
+        ("peer", "distance_m=0.100"),
+        ("pad", "pad_xy=(5.000, 0.000)"),
+    ],
+)
+def test_no_route_vertical_fallback_checks_and_reports_measured_refusals(
+    drone_module, sim_module, monkeypatch, ground_case, detail
+):
+    clock, bridge = ego_rig(drone_module, sim_module, monkeypatch, state=RETURNING)
+    bridge.map_pose = lambda: {"x": 5.0, "y": 0.0, "z": 1.3, "yaw": 0.0}
+    xs, ys = np.meshgrid(np.arange(4, 6, 0.05), np.arange(-1, 1, 0.05))
+    zs = np.zeros(xs.size)
+    if ground_case == "step":
+        zs[xs.ravel() > 5.0] = 0.3
+    elif ground_case == "above":
+        zs[:] = 1.2
+    if ground_case != "unknown":
+        bridge.ground.add_points(
+            np.column_stack([xs.ravel(), ys.ravel(), zs]), (5, 0, 3)
+        )
+    if ground_case == "pad":
+        foreign_pads(bridge, (5.0, 0.0, 0.0, 2.1))
+    if ground_case == "peer":
+        bridge.exploration = EgoPausedExploration(active=False)
+        bridge.exploration.coordinator = SimpleNamespace(
+            peer_positions_in_map=lambda: [(5.1, 0)]
+        )
+    # Away search unavailable/refused; the directly-under check is separate.
+    bridge._away_landing_site = MagicMock(
+        return_value=LandingCheck(False, 5, 0, None, "no qualified site")
+    )
+    bridge.supervisor._no_plan_return = True
+    bridge.supervisor._no_plan_refused_since = clock[0] - 30
+    run_timers(clock, bridge, 0.4, beat="WAIT_TARGET", period=0.2)
+    alerts = alert_codes(bridge)
+    if detail is None:
+        assert bridge.supervisor.state == LANDING
+        assert bridge.supervisor._landing_site == (5.0, 0.0, 0.0)
+        assert (
+            alerts["landing_away"].message == "no route and no site: vertical descent"
+        )
+        assert not bridge.supervisor._recharge_authorized
+        assert bridge._publish_setpoint.call_args.args[0].z < 1.3
+    else:
+        assert bridge.supervisor.state == RETURNING
+        assert alerts["no_landing_site"].level == "critical"
+        assert detail in alerts["no_landing_site"].message
+        logged = " ".join(
+            str(c.args[0]) for c in bridge.node.get_logger().warn.call_args_list
+        )
+        assert "vertical landing refused" in logged and detail in logged
+        assert bridge._publish_setpoint.call_args.args[0].z == 1.3
+
+
+def test_default_no_plan_deadline_has_headroom_for_healthy_r4_wait(
+    drone_module, sim_module, monkeypatch
+):
+    clock, bridge = ego_rig(drone_module, sim_module, monkeypatch)
+    assert bridge.flight_config.no_plan_return_s == 90
+    bridge.exploration = EgoPausedExploration()
+    bridge.exploration.status = "waiting"
+    run_timers(clock, bridge, 75, beat="WAIT_TARGET")
+    assert bridge.supervisor.state == FLYING
+    assert "no_plan" not in alert_codes(bridge)
+    bridge.follow_path(plan())
+    bridge._flight_tick()
+    assert bridge.supervisor.telemetry(clock[0])["no_plan_s"] is None

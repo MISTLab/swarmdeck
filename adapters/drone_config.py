@@ -19,6 +19,10 @@ config may adjust the mission under `fleet.drone`:
         # EGO-Planner down this long (adapters/ego_health.py): the drone
         # lands at the nearest safe site (lane ego-health).
         ego_down_land_s: 20
+        # Monotonic seconds without an executable exploration path; then
+        # seconds of refused return before trying a qualified landing away.
+        no_plan_return_s: 90
+        no_plan_land_s: 30
         battery:
           recharge_s: 300        # 0 = instant swap
           auto_relaunch: true
@@ -167,6 +171,12 @@ class DroneConfig:
     # flying or returning, the drone lands at the nearest safe site, which
     # needs no planner. Back before that, the objective resumes.
     ego_down_land_s: float = 20.0
+    # r3–r6 recordings: longest waiting stretch that resumed exploration
+    # was 58.15 wall seconds (r4), with up to 59.15 s between active-route
+    # samples. 90 gives at least 30 s headroom while bounding r6's retries.
+    no_plan_return_s: float = 90.0
+    # Three of MGG's 10 s retry windows, after the first refused return.
+    no_plan_land_s: float = 30.0
     pad_exclusion_enabled: bool = True
     battery: BatteryConfig = field(default_factory=BatteryConfig)
 
@@ -207,6 +217,10 @@ class DroneConfig:
             raise ValueError("drone teleop speeds must be > 0")
         if not self.ego_down_land_s > 0.0:
             raise ValueError("drone ego_down_land_s must be > 0")
+        for name in ("no_plan_return_s", "no_plan_land_s"):
+            value = getattr(self, name)
+            if not math.isfinite(value) or value <= 0.0:
+                raise ValueError(f"drone {name} must be finite and > 0")
         if self.ego_commands not in EGO_COMMANDS:
             raise ValueError(
                 f"drone ego_commands must be one of {EGO_COMMANDS}, "
@@ -262,6 +276,8 @@ class DroneConfig:
             "explore_above_m",
             "teleop_mps",
             "ego_down_land_s",
+            "no_plan_return_s",
+            "no_plan_land_s",
         )
         allowed = {"height_band_m", "takeoff_height_m", "ego_commands", *numbers}
         unknown = set(block) - allowed

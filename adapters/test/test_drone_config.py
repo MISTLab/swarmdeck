@@ -275,3 +275,14 @@ def test_a_meaningless_ego_down_landing_grace_is_refused(value):
         DroneConfig.from_session(
             {"drone": {"ego_down_land_s": value}}, FLIGHT, 0.354, 0.125
         )
+
+
+def test_no_plan_deadlines_are_configurable_and_positive_finite():
+    config = DroneConfig.from_session(
+        {"drone": {"no_plan_return_s": 75, "no_plan_land_s": 40}}, FLIGHT, 0.354, 0.125
+    )
+    assert (config.no_plan_return_s, config.no_plan_land_s) == (75, 40)
+    for name in ("no_plan_return_s", "no_plan_land_s"):
+        for value in (0, -1, float("inf"), float("nan")):
+            with pytest.raises(ValueError, match=name):
+                DroneConfig(**{name: value})

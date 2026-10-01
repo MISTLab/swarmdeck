@@ -262,6 +262,7 @@ def landings(records, robot_id) -> list[dict]:
 # Why a landing away from home (the supervisor's `landing_away`) was made.
 LANDED_AWAY_BATTERY = "the battery no longer covered the return"
 LANDED_AWAY_EGO_DOWN = "the trajectory planner was down"
+LANDED_AWAY_NO_PLAN = "no plan and return refused"
 # Full charge as recorded (battery_pct, rounded to 0.1 %). A battery that
 # rises to it on the ground after a landing has been recharged: with
 # `recharge_s` 0 the swap is instant and no countdown is ever recorded
@@ -298,6 +299,8 @@ def _landing_away_reason(flight) -> str:
         (a.get("message") or "" for a in alerts if a.get("code") == "landing_away"),
         "",
     ).lower()
+    if "no plan" in message or message == "no route and no site: vertical descent":
+        return LANDED_AWAY_NO_PLAN
     if "trajectory planner down" in message:
         return LANDED_AWAY_EGO_DOWN
     if "battery no longer covers" in message:
@@ -326,6 +329,72 @@ def relaunched_after_recharge(records, robot_id) -> bool:
     return False
 
 
+def no_plan_periods(records, robot_id) -> list[dict]:
+    """Airborne pathless scouting, including PCI's active-but-waiting state.
+
+    New recordings carry the supervisor's no_plan_s; old ones (r3–r6) use
+    exploration/nav status. Durations use the recording clock as well as
+    sim time: watchdog deadlines are monotonic, not simulated seconds.
+    Escalations require an explicit no-plan return alert or landing reason;
+    a later battery return/emergency is not credited to this watchdog.
+    """
+    periods = []
+    since = pending = last = None
+    for record in _of(records, robot_id):
+        flight = record.get("flight")
+        if not isinstance(flight, dict):
+            continue
+        last = record
+        state = flight.get("state")
+        codes = {a.get("code") for a in flight.get("alerts") or []}
+        pathless = (
+            state == "flying"
+            and "ego_down" not in codes
+            and (
+                flight.get("no_plan_s") is not None
+                if "no_plan_s" in flight
+                else record.get("exploration_status")
+                in ("starting", "waiting", "blocked")
+                and record.get("nav_status") != "active"
+            )
+        )
+        if pathless and since is None:
+            since = record
+            pending = None
+        if not pathless and since is not None:
+            pending = {
+                **_blocked_stretch(since, record),
+                "recording_duration_s": round(record["t"] - since["t"], 1),
+                "escalations": [],
+            }
+            periods.append(pending)
+            since = None
+        if pending is not None:
+            if (
+                state == "returning"
+                and codes & {"no_plan", "blocked_return"}
+                and "return" not in pending["escalations"]
+            ):
+                pending["escalations"].append("return")
+            no_plan_landing = (
+                "landing_away" in codes
+                and _landing_away_reason(flight) == LANDED_AWAY_NO_PLAN
+            )
+            if no_plan_landing and "landing_away" not in pending["escalations"]:
+                pending["escalations"].append("landing_away")
+            if state in ("flying", "landed", "taking_off"):
+                pending = None
+    if since is not None:
+        periods.append(
+            {
+                **_blocked_stretch(since, last),
+                "recording_duration_s": round(last["t"] - since["t"], 1),
+                "escalations": [],
+            }
+        )
+    return periods
+
+
 def drone_flags(records, robot_id) -> dict:
     """What failed silently in run drone-3mps (diag-drone3 fix 9), flagged:
     exploration `blocked` while the drone hovered (`flying`), each stretch
@@ -339,6 +408,7 @@ def drone_flags(records, robot_id) -> dict:
     with its length and how it ended; and the occupied starts and seconds
     short of EGO goals the adapter counted (diag-drone4 §5 G3). Reported,
     never failed: the criteria already fail the run these lead to."""
+    no_plan = no_plan_periods(records, robot_id)
     blocked, landed, ego_down = [], [], []
     since = previous = stretch = airborne_pct = ego_since = None
     landing_away = False
@@ -416,6 +486,12 @@ def drone_flags(records, robot_id) -> dict:
         + ")"
         for item in unrecharged
     ]
+    flags.extend(
+        f"no plan while airborne for {item['recording_duration_s']:.0f} recording s "
+        f"(from sim {item['sim_s']} s; escalations: {item['escalations']})"
+        for item in no_plan
+        if item["recording_duration_s"] >= 90
+    )
     if ego_down:
         flags.append(
             f"EGO-Planner down {len(ego_down)} time(s) while airborne: "
@@ -449,6 +525,10 @@ def drone_flags(records, robot_id) -> dict:
         flags.append(f"{short:.0f} s hovering short of EGO goals")
     return {
         "blocked_airborne": blocked,
+        "no_plan": no_plan,
+        "no_plan_periods": len(no_plan),
+        "no_plan_returns": sum("return" in p["escalations"] for p in no_plan),
+        "no_plan_landings": sum("landing_away" in p["escalations"] for p in no_plan),
         "landed_without_recharge": unrecharged,
         **route_counters,
         "occupied_starts": occupied,

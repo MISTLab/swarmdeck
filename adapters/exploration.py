@@ -32,6 +32,10 @@ from adapters.peer_separation import (
     yielded_peer,
 )
 
+# Ordinary ground sessions only; controller recovery and pad retry batches
+# own their separate deadlines. Drones use fleet.drone.no_plan_return_s.
+FIRST_PATH_WAIT_S = 60.0
+
 
 def is_physical_no_progress_failure(reason) -> bool:
     """Recognize a terminal result proving execution was physically blocked.
@@ -406,6 +410,7 @@ class MggExploration:
         self.pending_recovery = False
         self.pending_stop = None
         self.deadline = 0.0
+        self.first_path_deadline: float | None = None
         self.stop_deadline = 0.0
         self.timing = PlanTiming()
         self.request_type = Trigger.Request
@@ -674,7 +679,20 @@ class MggExploration:
             self.awaiting_terminal = False
             self.status = "starting"
             self.active = True
-        self.deadline = time.monotonic() + 30.0
+        now = time.monotonic()
+        self.deadline = now + 30.0
+        # A successful Start and PCI's repeated "waiting" statuses do not
+        # promise a path. Every fresh session has a first-path deadline;
+        # the drone's flight watchdog spans restarts as well.
+        from adapters.drone_config import DroneConfig
+
+        flight_config = getattr(self.bridge, "flight_config", None)
+        first_path_s = (
+            flight_config.no_plan_return_s
+            if isinstance(flight_config, DroneConfig)
+            else FIRST_PATH_WAIT_S
+        )
+        self.first_path_deadline = now + first_path_s
         try:
             self.pending = self.start_client.call_async(self.request_type())
             self.pending_kind = "start"
@@ -958,6 +976,20 @@ class MggExploration:
         self.terrain_exclusions.tick()
         self._completed_goal_superseded()
         self._check_controller_result(now)
+        first_path_deadline = getattr(self, "first_path_deadline", None)
+        if (
+            self.active
+            and self.last_path_revision_ns == 0
+            and self.pending_plan is None
+            and self.executing_plan is None
+            and self.controller_replan_generation != self.generation
+            and getattr(self, "pad_retry_pause_until", None) is None
+            and first_path_deadline is not None
+            and now >= first_path_deadline
+        ):
+            reason = "Timed out waiting for the first path from MGG"
+            self.warn(reason)
+            self.stop(status="blocked", end=("blocked", reason, False))
         # Initial exploration can start inside a pad without ever executing a
         # controller path. Give that no-path wait the same recovery watchdog.
         if (
