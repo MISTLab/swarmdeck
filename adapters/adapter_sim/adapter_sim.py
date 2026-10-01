@@ -1766,9 +1766,10 @@ class RobotBridge(
 
     def stop(self) -> None:
         exploration = getattr(self, "exploration", None)
-        if exploration is not None:
-            exploration.stop()
         with self._goal_lock:
+            # Ended in the goal-lock section a zone-expiry restart starts in.
+            if exploration is not None:
+                exploration.stop()
             # A latched drive must not re-apply after this stop.
             self._pending_drive = None
             self._cancel_nav()

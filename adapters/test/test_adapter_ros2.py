@@ -1705,3 +1705,33 @@ def test_route_progress_pose_carries_the_tf_heading(mod):
     bridge.tf_buffer.lookup_transform.return_value = _yaw_tf(math.pi / 2)
     pose = bridge._route_progress_pose("other_planning_frame")
     assert pose["yaw"] == pytest.approx(math.pi / 2)
+
+
+def _goal_lock_held_elsewhere(bridge):
+    """Whether another thread holds ``bridge._goal_lock`` right now."""
+    free = []
+
+    def probe():
+        if bridge._goal_lock.acquire(blocking=False):
+            bridge._goal_lock.release()
+            free.append(True)
+        else:
+            free.append(False)
+
+    thread = threading.Thread(target=probe)
+    thread.start()
+    thread.join(timeout=2.0)
+    return free == [False]
+
+
+def test_stop_ends_exploration_under_the_goal_lock(mod):
+    """As the simulation bridge: an internal bridge.stop() ends exploration
+    in the goal-lock section a zone-expiry restart starts in."""
+    bridge = _bridge(mod)
+    held = []
+    bridge.exploration = MagicMock()
+    bridge.exploration.stop.side_effect = lambda: held.append(
+        _goal_lock_held_elsewhere(bridge)
+    )
+    bridge.stop()
+    assert held == [True]
