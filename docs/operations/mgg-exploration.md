@@ -160,11 +160,20 @@ bounded no-go windows as inside a terrain zone.
 ends `locally_exhausted` or blocked within reach of one of its own zones in force
 (a trip zone or a wedge exclusion) explores again 1 s after the first of them
 expires. This happens once, and any operator command, goal, start or stop
-first cancels it. The session's whole ending transition runs under the goal
-lock, as an operator takeover does; the restart is published only while the
-ended session and its goal still own the robot, and revalidated and started,
-again under the goal lock. Only the zone-expiry lookup runs outside it, so a
-Stop or goal landing at any point after the session ended still wins.
+first cancels it. Every operator command type the adapter session dispatches
+(`stop`, `cancel_goal`, `drive`, `explore` on or off, `plan_objective`
+navigate or return home, `flight_command`, `body_command`, `set_mode`: the
+session's `OPERATOR_COMMAND_TYPES`) bumps the bridge's `operator_generation`
+under the goal lock before any validation or early return, so a refused,
+malformed or unavailable-service command counts too. Camera queries
+(`project_pixel`, `project_pixel_arm`), server broadcasts (`pad_exclusions`)
+and protocol messages (`hello_ack`) do not, nor do the adapter's own calls.
+The session's whole ending transition runs under the goal lock, as an
+operator takeover does, and snapshots the session, goal and operator
+generations; the restart is published only while all three are unchanged,
+and started only while the goal and operator generations still are, again
+under the goal lock. Only the zone-expiry lookup runs outside it, so an
+operator command at any point after the session ended wins.
 Each failed movement starts a new 15-second replacement-planning window; time
 spent executing a path does not consume the next window. Publishing or accepting
 a replacement path does not reset the attempt budget, nor does recovery progress
