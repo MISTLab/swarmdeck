@@ -455,6 +455,49 @@ def test_a_tilt_two_degrees_past_its_own_track_still_aborts():
     assert end.outcome == "aborted" and "tilt rose to 16°" in end.reason
 
 
+def test_trimming_the_track_drops_the_tilt_of_the_ground_it_discarded():
+    """Review finding 2: driven forward at 2° to 3.0 m, then on to 3.2 m at
+    24° (below the 25° limit), then reversed back over its own track to
+    1.6 m at 2°. The trim discards the 24° stretch, so a retreat begun there
+    at 10° holds at once on a 20° sample and aborts if it stays: the retained
+    track was driven at 2°, not 24°."""
+    retreat = TiltRetreat()
+    straight_track(retreat)  # 0-3.0 m at 2°
+    record(retreat, 3.2, 0.0, deg(24.0))
+    for i in range(1, 17):
+        record(retreat, 3.2 - 0.1 * i, 0.0, deg(2.0))  # back to 1.6 m
+    assert all(x <= 1.6 + CRUMB_SPACING_M + 1e-9 for x, _y in retreat.track())
+    assert begin(retreat, x=1.6, tilt_deg=10.0) is None
+    steps = [
+        retreat.tick(t, PoseSample(1.6, 0.0, 0.0, deg(20.0), t))
+        for t in (0.2, 0.4, 0.6, 0.8, 1.0)
+    ]
+    assert isinstance(steps[0], RetreatCommand)
+    assert (steps[0].linear, steps[0].angular) == (0.0, 0.0)
+    ends = [s for s in steps if isinstance(s, RetreatEnd)]
+    assert ends and ends[0].outcome == "aborted"
+    assert "tilt rose to 20° from 10°" in ends[0].reason
+    held = steps[: steps.index(ends[0])]
+    assert all((s.linear, s.angular) == (0.0, 0.0) for s in held)
+
+
+def test_a_retreat_consuming_its_track_drops_the_tilt_of_the_ground_it_passed():
+    """The same invariant where a finished retreat trims the crumbs it backed
+    over: the 24° its connector was driven at goes with them."""
+    retreat = TiltRetreat()
+    straight_track(retreat)  # 0-3.0 m at 2°
+    record(retreat, 3.05, 0.0, deg(24.0))  # the connector past the last crumb
+    assert begin(retreat, tilt_deg=10.0) is None
+    robot = Robot()
+    _commands, end = run(retreat, robot, lambda r: 10.0)
+    assert end.outcome == "succeeded" and robot.x < 2.8
+    assert all(x <= robot.x + CRUMB_SPACING_M for x, _y in retreat.track())
+    assert begin(retreat, now=10.0, x=robot.x, yaw=robot.yaw, tilt_deg=10.0) is None
+    hold = retreat.tick(10.2, PoseSample(robot.x, robot.y, robot.yaw, deg(20.0), 10.2))
+    assert isinstance(hold, RetreatCommand)
+    assert (hold.linear, hold.angular) == (0.0, 0.0)
+
+
 def test_a_tilt_rising_two_degrees_above_the_start_aborts():
     retreat = TiltRetreat()
     straight_track(retreat)

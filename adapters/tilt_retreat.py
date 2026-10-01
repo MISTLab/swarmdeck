@@ -38,7 +38,8 @@ these bounds:
   below the limit (a planner replans as after success) and an abort at or
   above it. A tilt more than ``TILT_RISE_ABORT_DEG`` above the worse of
   its start and the highest tilt its own track was driven at (each crumb
-  keeps it) holds the robot still, and aborts it once that has lasted
+  keeps it; trimming the track drops the tilt of what it discards) holds
+  the robot still, and aborts it once that has lasted
   ``TILT_RISE_HOLD_S``: drone-r3 robot_0's retreat aborted on a 10° to 13°
   rise in its first 3 cm, over a track it had driven at up to 15.6°. It
   aborts (stops) on no progress along the track for
@@ -445,7 +446,7 @@ class TiltRetreat:
             along = (here[0] - last.x) * math.cos(yaw) + (here[1] - last.y) * math.sin(
                 yaw
             )
-            if along < 0.0 and self._retrace(here):
+            if along < 0.0 and self._retrace(here, tilt):
                 return
             self._track.append(Crumb(*here, yaw, along >= 0.0, self._tilt_peak))
             self._tilt_peak = tilt
@@ -474,9 +475,11 @@ class TiltRetreat:
         self._track_epoch += 1
         self._tilt_peak = 0.0
 
-    def _retrace(self, here) -> bool:
+    def _retrace(self, here, tilt) -> bool:
         """Trim the track back to ``here``, reversing over its own forward
         track; False when ``here`` is off every forward-driven stretch.
+        ``tilt`` is this sample's: the only evidence left for the connector
+        from the new newest crumb to ``here`` (see ``_trimmed``).
 
         drone-r3 robot_0 rocked 0.15 m back and forth on a ledge for 20 s:
         each reverse laid a reversed crumb, and the retreat, which never
@@ -506,13 +509,22 @@ class TiltRetreat:
         if best is None:
             return False
         _distance, k, t = best
-        keep = k + 2 if t >= 1.0 - 1e-9 else k + 1
+        self._trimmed(k + 2 if t >= 1.0 - 1e-9 else k + 1, tilt)
+        return True
+
+    def _trimmed(self, keep, tilt) -> None:
+        """Drop the crumbs from ``keep`` on, and the tilt peak driven past
+        them: a retreat's tilt envelope may only use the tilt of the track it
+        backs over and of the connector to the robot (review finding 2: a
+        24° stretch discarded by a trim raised the next retreat's envelope
+        over a track driven at 2°). ``tilt`` restarts that connector's peak:
+        the current sample's, or 0.0 when there is none. Under the lock."""
         while len(self._track) > keep:
             self._track.pop()
         self._track_length = sum(
             math.dist(a[:2], b[:2]) for a, b in zip(self._track, list(self._track)[1:])
         )
-        return True
+        self._tilt_peak = tilt
 
     # ------------------------------------------------------------ retreat
 
@@ -895,13 +907,9 @@ class TiltRetreat:
                 if a <= self._retraced + END_TOLERANCE_M
             ]
             if passed:
-                keep = passed[-1]
-                while len(self._track) > keep:
-                    self._track.pop()
-                self._track_length = sum(
-                    math.dist(a[:2], b[:2])
-                    for a, b in zip(self._track, list(self._track)[1:])
-                )
+                # Nothing the retreat itself drove is evidence: the next
+                # level sample restarts the connector's peak.
+                self._trimmed(passed[-1], 0.0)
         end = RetreatEnd(
             outcome,
             reason,
