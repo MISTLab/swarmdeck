@@ -17,7 +17,9 @@
 # Steps: the two images' traj_utils type hashes must be equal; EGO starts
 # from drone.launch.py with configs/5robot_subt_drone.yaml and must have
 # fsm/ordered_commands true; then the incident phase, a restarted adapter,
-# and a restarted adapter whose clock was set back, against the same EGO.
+# and a restarted adapter whose clock was set back, against the same EGO;
+# then EGO killed with SIGKILL mid-goal (lane ego-health): the launch must
+# respawn it, and the adapter's health watch must see it down and back.
 # Last, EGO from configs/1drone_subt.yaml (fsm/ordered_commands false) and
 # the adapter's legacy link. Exit status 0 when every step passes.
 # EGO_IT_LOG_DIR keeps EGO's logs.
@@ -114,6 +116,8 @@ adapter() {
 
 step "incident: A unreachable, then B, cancel, C"
 adapter --phase incident || fail "incident"
+echo "EGO's memory after the incident (RSS kB, VSZ kB):" \
+  $(docker exec "$NAME" ps -o rss=,vsz= -C ego_planner_nod)
 step "adapter restart"
 adapter --phase restart || fail "adapter restart"
 step "adapter restart, clock set back"
@@ -126,6 +130,28 @@ echo "a star errors: $astar"
 if docker logs "$NAME" 2>&1 | grep -q "process has died"; then
   fail "an EGO process died"
 fi
+
+step "respawn: EGO killed mid-goal, respawned by the launch"
+before=$(docker exec "$NAME" pgrep -x ego_planner_nod)
+respawn_log=$(mktemp)
+adapter --phase respawn > "$respawn_log" 2>&1 &
+respawn_pid=$!
+for _ in $(seq 180); do
+  grep -q KILL_EGO_NOW "$respawn_log" && break
+  kill -0 "$respawn_pid" 2> /dev/null || break
+  sleep 0.5
+done
+if grep -q KILL_EGO_NOW "$respawn_log"; then
+  docker exec "$NAME" pkill -9 -x ego_planner_nod || fail "could not kill EGO"
+fi
+wait "$respawn_pid" || fail "respawn"
+cat "$respawn_log"
+rm -f "$respawn_log"
+after=$(docker exec "$NAME" pgrep -x ego_planner_nod)
+echo "EGO pid before the kill $before, after $after"
+[ -n "$after" ] && [ "$after" != "$before" ] || fail "EGO was not respawned"
+docker logs "$NAME" 2>&1 | grep -q "ego_planner_node-1\]: process has died" \
+  || fail "the launch did not see EGO die"
 stop_ego ordered
 
 step "EGO from drone.launch.py, configs/1drone_subt.yaml (legacy)"

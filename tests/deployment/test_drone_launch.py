@@ -306,3 +306,23 @@ def test_every_drone_config_names_its_ego_commands():
                 "legacy",
             ), path.name
     assert "5robot_subt_drone.yaml" in drones and "1drone_subt.yaml" in drones
+
+
+def test_ego_and_its_trajectory_server_respawn_after_a_short_delay(drone_launch):
+    """Run drone-r5 (diag-drone7): EGO-Planner was OOM-killed and nothing
+    started it again. Both EGO nodes respawn; the adapter sees the new
+    session and plans afresh (adapters/ego_health.py)."""
+    for node in drone_launch.ego_nodes("robot_4", 0, 3.0, 3.0):
+        assert node.respawn is True
+        assert node.respawn_delay == drone_launch.EGO_RESPAWN_DELAY_S
+    assert 0.0 < drone_launch.EGO_RESPAWN_DELAY_S <= 5.0
+
+
+def test_the_adapter_watches_the_node_the_launch_starts(drone_launch):
+    """The drone adapter looks for EGO's node in the ROS graph by the name
+    and namespace this launch gives it (adapters/ego_health.py)."""
+    from adapters.ego_health import EGO_NODE_NAME, ego_node_namespace
+
+    planner, _server = drone_launch.ego_nodes("robot_4", 0, 3.0, 3.0)
+    assert EGO_NODE_NAME == planner.name
+    assert ego_node_namespace("robot_4") == planner.namespace

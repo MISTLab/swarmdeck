@@ -59,3 +59,18 @@ def test_the_sim_image_builds_only_egos_messages():
     assert "ego_planner" not in script and "find_package(PCL" not in script
     for message in ("PlannerCommand", "CommandState"):
         assert message in script
+
+
+def test_the_drone_container_has_a_memory_limit_without_swap():
+    """Run drone-r5 (diag-drone7): EGO grew to 20.8 GB, the host's global
+    OOM killer fired and the same pressure dropped the adapter's websocket.
+    The drone service's cgroup bounds EGO (the container's largest process,
+    which its cgroup's OOM killer takes first, and the launch respawns), and
+    swap is no way around the bound."""
+    import yaml
+
+    compose = Path(__file__).parents[2] / "deploy/compose/docker-compose.yml"
+    drone = yaml.safe_load(compose.read_text())["services"]["drone"]
+    limit = drone["mem_limit"]
+    assert re.fullmatch(r"\$\{SWARMDECK_DRONE_MEM_LIMIT:-\d+[mg]\}", limit)
+    assert drone["memswap_limit"] == limit
