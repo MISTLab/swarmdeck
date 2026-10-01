@@ -253,6 +253,9 @@ before landing away. Three defences:
 
 - **Respawn.** `drone.launch.py` starts `ego_planner` and `traj_server`
   with `respawn=True`, `respawn_delay` 2 s (`EGO_RESPAWN_DELAY_S`).
+- **The fix itself.** `EGO_REV` `7f89de2` (lane ego-oom) bounds one
+  replan's initial path and backs off a `REPLAN_TRAJ` that keeps failing
+  (20 ms doubling to 0.5 s) instead of replanning every 10 ms tick.
 - **Memory bound.** The compose `drone` service has `mem_limit` and
   `memswap_limit` `${SWARMDECK_DRONE_MEM_LIMIT:-4g}`: a runaway EGO, the
   container's largest process by far, is killed by the container's own
@@ -275,17 +278,30 @@ before landing away. Three defences:
   only while a beat is late) is a dead process, its node still listed a
   stall (a hung planning loop, drone-r5's replan 8399). A new session (the
   command sequence falling, or the state back to `INIT`) is an outage too,
-  however fast the respawn. EGO is back after a steady heartbeat for 2 s.
-  A FSM that does not change state (idle in `WAIT_TARGET`) is no stall.
-  While flying or returning (not holding over the pad, which needs no
-  planner) the critical alert `ego_down` is raised, the route dropped and
+  however fast the respawn; from then on no goal of the route is sent and
+  no route accepted, before the flight tick has acted. A route commanded
+  for 60 s (`EGO_STALL_S`) without the drone getting 1 m from where it
+  was, heartbeat alive (stuck in `REPLAN_TRAJ`, planning failing again and
+  again), is a stall too; breaks between routes up to 10 s are bridged, a
+  longer one resets it, and it never runs while EGO has no goal. 60 s is
+  above the longest such stretch of a healthy EGO in runs drone-r3 to r5
+  (34 s; 26 s with 5 s breaks), and such a stall ends only with a new EGO
+  session. EGO is back once heartbeats received span 2 s, none more than
+  2.5 s apart; one beat then silence is no recovery. An outage within 30 s
+  of the last recovery keeps the landing grace of the first. A FSM that
+  does not change state (idle in `WAIT_TARGET`) is no stall.
+  While flying or returning (not holding over the pad) the critical alert
+  `ego_down` is raised, the route dropped and
   the drone held; every route is refused, exploration does not start, the
   blocked-exploration retries and the route-home retries pause and a
   failed route home is not counted. Still down after
   `fleet.drone.ego_down_land_s` (default 20 s), the drone lands at the
   nearest safe site (the land-away site with its peer and foreign-pad
   checks), alerting `landing_away` ("trajectory planner down"); with no site
-  it holds and the battery paths and the emergency landing stay. Back
+  it holds and the battery paths and the emergency landing stay. Holding
+  over an unusable pad needs no planner and lands on a home site as soon as
+  one appears; past the grace it lands at the safe site nearby instead of
+  waiting for one. Back
   before that (`ego_recovered`, info, 30 s), exploration resumes if it was
   exploring (or held for a blocked retry), and a return resumes with a
   fresh route and attempt count. An operator task is broken off and an
