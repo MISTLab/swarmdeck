@@ -18,6 +18,15 @@ def test_defaults_are_the_design_values():
     assert battery.reserve_s == 120.0
     assert battery.critical_s == 60.0
     assert (battery.route_factor, battery.straight_factor) == (1.3, 1.5)
+    assert battery.return_slack_s == 25.0
+
+
+def test_the_return_slack_is_read_from_the_session_and_never_negative():
+    fleet = {"drone": {"battery": {"return_slack_s": 40}}}
+    config = DroneConfig.from_session(fleet, FLIGHT, 0.354, 0.125)
+    assert config.battery.return_slack_s == 40.0
+    with pytest.raises(ValueError, match="return_slack_s"):
+        BatteryConfig(return_slack_s=-1.0)
 
 
 def test_session_config_overrides_battery_and_flight():

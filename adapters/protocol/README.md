@@ -186,7 +186,11 @@ A drone advertises `flight`. Its `robot_state.pose` carries `z`, and
 `flying`, `returning`, `landing`, `emergency_landing`), `battery_pct`,
 `remaining_s` (flight time left at cruise), `needed_home_s`, `margin_s`,
 `margin_warning`, `recharge_remaining_s`, `auto_relaunch`, `operator_task`,
-`height_m` and `alerts` (`code`, `level`, `message`). `flight_command` takes
+`height_m`, `fallback_needed_s` (the time a landing at the fallback site where
+the drone is needs, reserve included, or null), `budget_basis` (`home`,
+`landing_site` or `home_no_site`: which budget the return is held to, while
+flying or returning; null otherwise) and `alerts` (`code`, `level`,
+`message`). `flight_command` takes
 `takeoff`, `land`, `explore_region` and `resume_scouting`; a refusal is
 reported through `alerts`. `explore_region` carries `goal` (the clicked
 point, as a navigate goal): the drone leaves the fleet auction (its claims

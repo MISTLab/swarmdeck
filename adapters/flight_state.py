@@ -3,7 +3,8 @@
 landed (disarmed) -> taking_off -> flying (hovering, exploring or flying to
 a goal) -> returning -> landing -> landed; emergency_landing from any flying
 state. A landing that is called off (the ground turned out unsafe) goes back
-to flying. The state is published in the fleet status.
+to flying; a return's landing whose site is taken (a peer on it) goes back to
+returning, to choose another site. The state is published in the fleet status.
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ _TRANSITIONS = {
     TAKING_OFF: {FLYING, LANDING, EMERGENCY_LANDING},
     FLYING: {RETURNING, LANDING, EMERGENCY_LANDING},
     RETURNING: {FLYING, LANDING, EMERGENCY_LANDING},
-    LANDING: {LANDED, FLYING, EMERGENCY_LANDING},
+    LANDING: {LANDED, FLYING, RETURNING, EMERGENCY_LANDING},
     EMERGENCY_LANDING: {LANDED},
 }
 

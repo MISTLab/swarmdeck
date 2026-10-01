@@ -234,6 +234,14 @@ WALL_CLEARANCE_M = 1.0
 # A home landing site is on the pad's level: within the landing check's
 # flatness tolerance of the ground the drone took off from there.
 HOME_LEVEL_TOLERANCE_M = 0.1
+# A landing away from home (critical, or once the battery no longer covers
+# the return) keeps the drone's footprint at least this far from a fresh peer
+# position: a Spot's half-length (0.55 m) with margin.
+PEER_LANDING_CLEARANCE_M = 1.0
+# Flying or returning, the fallback landing site where the drone is is looked
+# up this often whatever the battery, and cached (review r1 of
+# return-persist): the supervisor budgets its landing before any warning.
+FALLBACK_SITE_PERIOD_S = 1.0
 # A scouting route cut before a seen wall with less than this left is
 # refused unflown: the hop would not see more than the drone sees now.
 MIN_CUT_ROUTE_M = 1.0
@@ -581,6 +589,8 @@ class DroneBridge(RobotBridge):
         # A return home a map-epoch advance cancelled, to plan again (once)
         # from this goal generation when the authority is usable again.
         self._return_retry_generation: int | None = None
+        # (when, LandingCheck) of the last fallback site lookup, or None.
+        self._fallback_site = None
         self.teleop = TeleopSetpoint()
         self._teleop_command = None
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
@@ -912,8 +922,17 @@ class DroneBridge(RobotBridge):
 
     def _landing_site(self, x: float, y: float):
         return nearest_safe_site(
-            self.ground, x, y, self.flight_config.footprint_radius_m
+            self.ground,
+            x,
+            y,
+            self.flight_config.footprint_radius_m,
+            accept=self._landing_refusal,
         )
+
+    def _landing_refusal(self, site) -> str | None:
+        """Why no drone may land on `site` whatever the landing: another
+        robot's pad, or a fresh peer there; None when neither."""
+        return self._on_another_robots_pad(site) or self._by_a_peer(site)
 
     def _approach_clear(self, start, site) -> bool:
         """The level flight from `start` (x, y, z) to over `site` sweeps no
@@ -957,19 +976,52 @@ class DroneBridge(RobotBridge):
         return None
 
     def _away_landing_site(self, x: float, y: float, z: float):
-        """A critical landing's nearest safe site that the drone can reach
-        flying level from where it is (review r0 C1)."""
+        """A critical landing's, or a landing away from home's, nearest safe
+        site that the drone can reach flying level from where it is (review
+        r0 C1), off other robots' pads and clear of every fresh peer
+        (_landing_refusal)."""
 
         def accept(site):
-            return self._under_the_drone(site, x, y, z) or (
-                None
-                if self._approach_clear((x, y, z), site)
-                else "the level approach to it is blocked"
+            return (
+                self._under_the_drone(site, x, y, z)
+                or self._landing_refusal(site)
+                or (
+                    None
+                    if self._approach_clear((x, y, z), site)
+                    else "the level approach to it is blocked"
+                )
             )
 
         return nearest_safe_site(
             self.ground, x, y, self.flight_config.footprint_radius_m, accept=accept
         )
+
+    def _on_another_robots_pad(self, site) -> str | None:
+        """Never land on another robot's pad, its owner there or not
+        (review r0 #2): the zones the fleet sends a drone are every other
+        drone's pad (fleet/drone_pads.py), out to its take-off clearance
+        plus this drone's footprint, which PadExclusions keeps for landing
+        only, in the navigation frame. The drone's own pad is never among
+        them."""
+        pads = getattr(getattr(self, "_terrain_exclusions", None), "pads", None)
+        for pad_x, pad_y, _pad_z, reach in getattr(pads, "landing_projection", ()):
+            if math.hypot(site.x - pad_x, site.y - pad_y) <= reach:
+                return "another robot's pad"
+        return None
+
+    def _by_a_peer(self, site) -> str | None:
+        """Never land on or by a peer robot: a site within the footprint
+        radius plus PEER_LANDING_CLEARANCE_M of a peer position peer
+        coordination still holds fresh (peer_positions_in_map)."""
+        coordinator = getattr(getattr(self, "exploration", None), "coordinator", None)
+        read = getattr(coordinator, "peer_positions_in_map", None)
+        if not callable(read):
+            return None
+        reach = self.flight_config.footprint_radius_m + PEER_LANDING_CLEARANCE_M
+        for peer_x, peer_y in read():
+            if math.hypot(site.x - peer_x, site.y - peer_y) <= reach:
+                return "a peer robot is there"
+        return None
 
     def _takeoff_radius_m(self) -> float:
         # lidar_z is relative to base_link, not the ground; at rest
@@ -988,6 +1040,9 @@ class DroneBridge(RobotBridge):
             HOME_LEVEL_TOLERANCE_M
         ):
             return "not at the pad's level"
+        refusal = self._landing_refusal(site)
+        if refusal is not None:
+            return refusal
         radius = self._takeoff_radius_m()
         if not takeoff_space_clear(
             self.obstacles,
@@ -1745,12 +1800,30 @@ class DroneBridge(RobotBridge):
             if not held:
                 return
             inputs = self._flight_inputs(now)
+            inputs = replace(
+                inputs, fallback_site=self._cached_fallback_site(now, inputs)
+            )
             if self.supervisor.holding_home:
                 x, y, z, _yaw = inputs.pose
                 inputs = replace(
                     inputs,
                     home_site=self._home_landing_site(approach_from=(x, y, z)),
                     away_site=self._away_landing_site(x, y, z),
+                )
+            elif self.supervisor.away_site_wanted:
+                # A low battery: a site where the drone is, which the
+                # supervisor lands on before the reserve is used.
+                x, y, z, _yaw = inputs.pose
+                inputs = replace(inputs, away_site=self._away_landing_site(x, y, z))
+            target = self.supervisor.landing_site
+            if target is not None:
+                # Aerial platforms have no peer separation monitor: the site
+                # is checked all through the approach and the descent.
+                inputs = replace(
+                    inputs,
+                    landing_blocked=self._landing_refusal(
+                        LandingCheck(True, target[0], target[1], None)
+                    ),
                 )
             if self.supervisor.state == LANDING:
                 x, y, z, _yaw = inputs.pose
@@ -1790,6 +1863,22 @@ class DroneBridge(RobotBridge):
             self._rejoin_if_exploring()
             self._update_reach(now, inputs)
         self._probe_home_route(now)
+
+    def _cached_fallback_site(self, now: float, inputs: FlightInputs):
+        """The fallback landing site where the drone is, flying or
+        returning, looked up at most every FALLBACK_SITE_PERIOD_S (the same
+        qualification as a landing away: _away_landing_site) and cached: the
+        supervisor budgets its landing whatever the margin warning (review
+        r1). None otherwise."""
+        if self.supervisor.state not in (FLYING, RETURNING):
+            self._fallback_site = None
+            return None
+        cached = getattr(self, "_fallback_site", None)
+        if cached is None or now - cached[0] >= FALLBACK_SITE_PERIOD_S:
+            x, y, z, _yaw = inputs.pose
+            cached = (now, self._away_landing_site(x, y, z))
+            self._fallback_site = cached
+        return cached[1]
 
     def _blocked_step(self, inputs: FlightInputs, now: float):
         """Exploration blocked while flying (adapters/drone_blocked.py):
@@ -1960,7 +2049,7 @@ class DroneBridge(RobotBridge):
 
     def _resume_interrupted_return(self, inputs: FlightInputs):
         """Plan the interrupted return again, through the supervisor's
-        bounded retry path, once the map authority is usable. Anything that
+        retry path, once the map authority is usable. Anything that
         took the goal since (an operator Stop or goal) or a flight-state
         change drops it."""
         pending = self._return_retry_generation

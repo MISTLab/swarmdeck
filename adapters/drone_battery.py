@@ -108,10 +108,14 @@ class BatteryVerdict:
 def battery_verdict(
     config: BatteryConfig, remaining_s: float, needed_s: float
 ) -> BatteryVerdict:
+    """LAND_NOW at the critical level; RETURN once the time left is within
+    `return_slack_s` of the time needed home (diag-drone6 §5.2: a return
+    at 0 s margin leaves no room for a failed route home). `margin_s` is
+    the time left over the time needed, slack not counted."""
     margin = remaining_s - needed_s
     if remaining_s <= config.critical_s:
         action = LAND_NOW
-    elif remaining_s <= needed_s:
+    elif margin <= config.return_slack_s:
         action = RETURN
     else:
         action = NO_ACTION
