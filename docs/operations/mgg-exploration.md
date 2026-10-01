@@ -160,7 +160,8 @@ bounded no-go windows as inside a terrain zone.
 ends `locally_exhausted` or blocked within reach of one of its own zones in force
 (a trip zone or a wedge exclusion) explores again 1 s after the first of them
 expires. This happens once, and any operator command, goal, start or stop
-first cancels it.
+first cancels it: the restart is revalidated and started under the goal lock,
+so a Stop or goal landing during the restart's own check still wins.
 Each failed movement starts a new 15-second replacement-planning window; time
 spent executing a path does not consume the next window. Publishing or accepting
 a replacement path does not reset the attempt budget, nor does recovery progress
@@ -1260,7 +1261,9 @@ It still enforces these checks:
   that the robot holds still (zero velocity); the retreat aborts only once the
   tilt has stayed up for 0.6 s, so a momentary spike or rocking passes.
   drone-r3 robot_0's retreat aborted on a 10° to 13° rise in its first 3 cm,
-  over a track it had driven at up to 15.6°;
+  over a track it had driven at up to 15.6°. Trimming the track (below, or
+  after a retreat) drops the tilt of the ground it discards with it, so only
+  the remaining track counts;
 - **the terminal tilt limit** (30° by default), which stays terminal;
 - **odometry freshness and continuity:** pose and attitude arrive together
   from each `odom -> base_link` TF as one timestamped sample. A sample older
