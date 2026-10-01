@@ -238,6 +238,10 @@ HOME_LEVEL_TOLERANCE_M = 0.1
 # the return) keeps the drone's footprint at least this far from a fresh peer
 # position: a Spot's half-length (0.55 m) with margin.
 PEER_LANDING_CLEARANCE_M = 1.0
+# Flying or returning, the fallback landing site where the drone is is looked
+# up this often whatever the battery, and cached (review r1 of
+# return-persist): the supervisor budgets its landing before any warning.
+FALLBACK_SITE_PERIOD_S = 1.0
 # A scouting route cut before a seen wall with less than this left is
 # refused unflown: the hop would not see more than the drone sees now.
 MIN_CUT_ROUTE_M = 1.0
@@ -585,6 +589,8 @@ class DroneBridge(RobotBridge):
         # A return home a map-epoch advance cancelled, to plan again (once)
         # from this goal generation when the authority is usable again.
         self._return_retry_generation: int | None = None
+        # (when, LandingCheck) of the last fallback site lookup, or None.
+        self._fallback_site = None
         self.teleop = TeleopSetpoint()
         self._teleop_command = None
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
@@ -1794,6 +1800,9 @@ class DroneBridge(RobotBridge):
             if not held:
                 return
             inputs = self._flight_inputs(now)
+            inputs = replace(
+                inputs, fallback_site=self._cached_fallback_site(now, inputs)
+            )
             if self.supervisor.holding_home:
                 x, y, z, _yaw = inputs.pose
                 inputs = replace(
@@ -1854,6 +1863,22 @@ class DroneBridge(RobotBridge):
             self._rejoin_if_exploring()
             self._update_reach(now, inputs)
         self._probe_home_route(now)
+
+    def _cached_fallback_site(self, now: float, inputs: FlightInputs):
+        """The fallback landing site where the drone is, flying or
+        returning, looked up at most every FALLBACK_SITE_PERIOD_S (the same
+        qualification as a landing away: _away_landing_site) and cached: the
+        supervisor budgets its landing whatever the margin warning (review
+        r1). None otherwise."""
+        if self.supervisor.state not in (FLYING, RETURNING):
+            self._fallback_site = None
+            return None
+        cached = getattr(self, "_fallback_site", None)
+        if cached is None or now - cached[0] >= FALLBACK_SITE_PERIOD_S:
+            x, y, z, _yaw = inputs.pose
+            cached = (now, self._away_landing_site(x, y, z))
+            self._fallback_site = cached
+        return cached[1]
 
     def _blocked_step(self, inputs: FlightInputs, now: float):
         """Exploration blocked while flying (adapters/drone_blocked.py):

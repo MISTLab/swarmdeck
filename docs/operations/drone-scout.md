@@ -1415,6 +1415,16 @@ Review r0 of return-persist added three things:
   left no longer covers the costlier of the trip home and that landing, so
   a site 10 m down a shaft is landed on while the battery still covers the
   trip home, and the touchdown keeps the reserve.
+- **The fallback site is known before any warning** (review r1): flying or
+  returning, the adapter looks up the fallback landing site where the drone
+  is once a second (`FALLBACK_SITE_PERIOD_S`), whatever the battery and the
+  `warn_margin_s` setting, and caches it (`FlightInputs.fallback_site`). The
+  supervisor budgets its landing every tick, so the return starts within the
+  slack of the costlier of the trip home and that landing even with
+  `warn_margin_s` 0 over a 20 m shaft. Telemetry says which budget holds:
+  `budget_basis` `landing_site`, `home`, or `home_no_site` (no site found:
+  the trip home only, also said in the `low_battery_return` alert, "no
+  landing site known nearby, home budget only"), and `fallback_needed_s`.
 - **The site is checked all through the landing** (#1): aerial platforms
   have no peer separation monitor, so every tick of a landing (not an
   emergency landing) the adapter checks its site against fresh peers and

@@ -898,6 +898,111 @@ def land_away_rig(drone_module, sim_module):
     return bridge
 
 
+def shaft_floor(depth_m, x=5.0, y=0.0, half_m=3.0):
+    """Only the floor `depth_m` under (x, y) is observed: a shaft."""
+    xs, ys = np.meshgrid(
+        np.arange(x - half_m, x + half_m, 0.05), np.arange(y - half_m, y + half_m, 0.05)
+    )
+    return np.column_stack([xs.ravel(), ys.ravel(), np.full(xs.size, -depth_m)])
+
+
+def test_a_costly_fallback_site_is_budgeted_before_any_warning_and_keeps_the_reserve(
+    drone_module, sim_module, monkeypatch
+):
+    """Review r1 (return-persist): with `warn_margin_s` 0 the home-based
+    warning never asks for a site before the return, and the only site is
+    the floor 20 m under the drone (about 201 s with the reserve, against
+    about 134 s home). The bridge finds and caches a fallback site while
+    airborne whatever the warning, so the return starts within the slack of
+    that landing, and the touchdown keeps the reserve. Wired end to end:
+    the bridge's own ticks, setpoints followed at 0.8 m/s level and
+    0.28 m/s down."""
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = make_bridge(drone_module, sim_module)
+    config = DroneConfig(battery=BatteryConfig(warn_margin_s=0.0))
+    battery = DroneBattery(config.battery, config.cruise_mps)
+    bridge.flight_config = config
+    bridge.battery_model = battery
+    sup = FlightSupervisor(config, battery, clock[0])
+    sup._machine.state = FLYING
+    sup._ground_z = 0.0
+    bridge.supervisor = sup
+    bridge.ground.add_points(shaft_floor(20.0), (5.0, 0.0, 1.3))
+    pose = [5.0, 0.0, 1.3]
+
+    def place():
+        bridge.map_pose = lambda: {"x": pose[0], "y": pose[1], "z": pose[2], "yaw": 0.0}
+        bridge._odom_at = clock[0]
+
+    place()
+    full = DroneBattery(config.battery, 3.0).remaining_flight_s()
+    battery.charge = 260.0 / full
+    dt = 0.2
+    states, margin_at_return = [], None
+    for _ in range(int(400 / dt)):
+        clock[0] += dt
+        bridge._flight_tick()
+        if sup.state != (states[-1] if states else None):
+            states.append(sup.state)
+            if sup.state == RETURNING:
+                margin_at_return = sup._verdict.margin_s
+        if sup.state == LANDED:
+            break
+        call = bridge._publish_setpoint.call_args
+        if call is None or sup.state not in (LANDING, drone_module.EMERGENCY_LANDING):
+            continue
+        hold = call.args[0]
+        gap = math.hypot(hold.x - pose[0], hold.y - pose[1])
+        step = min(gap, 0.8 * dt)
+        if gap > 0.0:
+            pose[0] += (hold.x - pose[0]) * step / gap
+            pose[1] += (hold.y - pose[1]) * step / gap
+        if hold.z < pose[2]:
+            rest = -20.0 + config.base_height_m
+            pose[2] = max(rest, hold.z, pose[2] - 0.28 * dt)
+        place()
+    assert states == [FLYING, RETURNING, LANDING, LANDED], states
+    # The home budget alone would not have called the return yet.
+    assert margin_at_return > config.battery.return_slack_s
+    assert battery.remaining_flight_s() >= config.battery.reserve_s
+    assert "no_recharge" in [a.code for a in sup.alerts()]
+
+
+def test_the_fallback_site_is_looked_up_while_airborne_throttled(
+    drone_module, sim_module, monkeypatch
+):
+    """Cheap: one lookup per FALLBACK_SITE_PERIOD_S, whatever the battery;
+    the supervisor gets the cached site every tick, and says which budget
+    it uses."""
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.supervisor._last_now = clock[0]
+    see(bridge, hangar_corner())
+    bridge.map_pose = lambda: {"x": 5.0, "y": 0.0, "z": 1.3, "yaw": 0.0}
+    looked = []
+    lookup = bridge._away_landing_site
+    bridge._away_landing_site = lambda *a: looked.append(a) or lookup(*a)
+    seen = []
+    tick = bridge.supervisor.tick
+    bridge.supervisor.tick = lambda inputs, clear=False: seen.append(inputs) or tick(
+        inputs, clear
+    )
+    for _ in range(10):
+        clock[0] += 0.2
+        bridge._odom_at = clock[0]
+        bridge._flight_tick()
+    assert len(looked) == 2
+    assert all(i.fallback_site is not None and i.fallback_site.safe for i in seen)
+    telemetry = bridge.supervisor.telemetry(clock[0])
+    assert telemetry["budget_basis"] == "home"
+    assert telemetry["fallback_needed_s"] > 120.0
+    bridge.ground = GroundPatchMap()
+    bridge._fallback_site = None
+    clock[0] += 0.2
+    bridge._flight_tick()
+    assert bridge.supervisor.telemetry(clock[0])["budget_basis"] == "home_no_site"
+
+
 def test_the_bridge_feeds_away_sites_once_the_battery_no_longer_covers_the_return(
     drone_module, sim_module
 ):

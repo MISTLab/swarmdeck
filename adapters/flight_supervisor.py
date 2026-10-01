@@ -33,9 +33,13 @@ left no longer covers the costlier of the trip home and the landing at that
 site (its approach, its descent to the site's ground and the settling), each
 with the reserve. With no site it keeps returning, alerting
 `no_landing_site`, and the emergency landing at the critical level stays the
-last resort. A landing (not an emergency) whose site the bridge finds taken
-(`landing_blocked`: a fresh peer, another robot's pad) stops its descent
-where the drone is and chooses again (`landing_site_taken`).
+last resort. The bridge looks up a fallback site where the drone is every
+second while it flies or returns (`fallback_site`), whatever the battery, so
+the low-battery return starts within the slack of the costlier of the trip
+home and that landing (`budget_basis`). A landing (not an emergency) whose
+site the bridge finds taken (`landing_blocked`: a fresh peer, another
+robot's pad) stops its descent where the drone is and chooses again
+(`landing_site_taken`).
 
 The supervisor decides; the bridge carries out the actions it returns. No ROS.
 """
@@ -177,6 +181,10 @@ class FlightInputs:
     # While landing (not an emergency): why the site landed on is no longer
     # clear (a fresh peer on it, another robot's pad), or None.
     landing_blocked: str | None = None
+    # Flying or returning: the fallback landing site the bridge last found
+    # where the drone was (looked up every FALLBACK_SITE_PERIOD_S whatever
+    # the battery), for the budget only; None when it has not found one.
+    fallback_site: LandingCheck | None = None
 
 
 class FlightSupervisor:
@@ -223,6 +231,9 @@ class FlightSupervisor:
         # Arrived home with no site to land on: holding over the pad.
         self._holding_home = False
         self._verdict = None
+        # The time a landing on `FlightInputs.fallback_site` needs, reserve
+        # included, at the last tick; None without a site (review r1).
+        self._fallback_s: float | None = None
         self._collision_at: float | None = None
 
     # ------------------------------------------------------------- queries
@@ -249,8 +260,27 @@ class FlightSupervisor:
             (self.state == FLYING or self.state == RETURNING)
             and not self._holding_home
             and verdict is not None
-            and (verdict.warning or verdict.action != NO_ACTION)
+            and (
+                verdict.warning
+                or verdict.action != NO_ACTION
+                or verdict.remaining_s
+                <= self._budget_s() + self.config.battery.return_slack_s
+            )
         )
+
+    @property
+    def budget_basis(self) -> str | None:
+        """Which budget the return is held to, flying or returning:
+        "landing_site" (the fallback site's landing costs more than the trip
+        home), "home", or "home_no_site" (no fallback site known: the trip
+        home only); None otherwise."""
+        if self.state not in (FLYING, RETURNING) or self._verdict is None:
+            return None
+        if self._fallback_s is None:
+            return "home_no_site"
+        if self._fallback_s > self._verdict.needed_s:
+            return "landing_site"
+        return "home"
 
     @property
     def landing_site(self) -> tuple[float, float] | None:
@@ -323,6 +353,10 @@ class FlightSupervisor:
             ],
             "takeoff_ready": check.allowed,
             "takeoff_reason": check.reason,
+            "fallback_needed_s": (
+                None if self._fallback_s is None else round(self._fallback_s, 1)
+            ),
+            "budget_basis": self.budget_basis,
         }
 
     # ------------------------------------------------------------ commands
@@ -522,6 +556,12 @@ class FlightSupervisor:
             self._time_needed(inputs),
         )
         state = self.state
+        fallback = inputs.fallback_site
+        self._fallback_s = (
+            self._away_needed_s(inputs, fallback)
+            if state in (FLYING, RETURNING) and fallback is not None and fallback.safe
+            else None
+        )
         if state == LANDED:
             if self.battery.update_recharge(now):
                 self._clear("recharging")
@@ -599,10 +639,12 @@ class FlightSupervisor:
         away_s = (
             self._away_needed_s(inputs, site)
             if state == FLYING and site is not None and site.safe
-            else None
+            else self._fallback_s
         )
         # The fallback landing costs more than the trip home (a site far
         # below, review r0 #3): the return starts within the slack of it.
+        # Its site is the one the bridge found now, else the one it found
+        # last (review r1: whatever the margin warning).
         by_site = (
             away_s is not None
             and away_s > verdict.needed_s
@@ -614,12 +656,18 @@ class FlightSupervisor:
             self._machine.go(RETURNING, now)
             abandoned = "; breaking off the operator task" if self.operator_task else ""
             self.operator_task = None
-            needed = (
-                f"the landing at the nearest safe site needs {away_s:.0f} s, "
-                f"the trip home {verdict.needed_s:.0f} s"
-                if by_site
-                else f"{verdict.needed_s:.0f} s needed"
-            )
+            if by_site:
+                needed = (
+                    f"the landing at the nearest safe site needs {away_s:.0f} s, "
+                    f"the trip home {verdict.needed_s:.0f} s"
+                )
+            elif away_s is None:
+                needed = (
+                    f"{verdict.needed_s:.0f} s needed; no landing site known "
+                    "nearby, home budget only"
+                )
+            else:
+                needed = f"{verdict.needed_s:.0f} s needed"
             self._alert(
                 "low_battery_return",
                 "warn",
@@ -682,6 +730,12 @@ class FlightSupervisor:
             self._return_retry_at = None
             return [FlyHome()]
         return []
+
+    def _budget_s(self) -> float:
+        """The costlier of the trip home and the fallback site's landing,
+        each with the reserve (the home trip alone without a site)."""
+        needed = self._verdict.needed_s if self._verdict is not None else 0.0
+        return max(needed, self._fallback_s or 0.0)
 
     def _away_needed_s(self, inputs: FlightInputs, site: LandingCheck) -> float:
         """The time a landing on `site` needs, the reserve included: the
