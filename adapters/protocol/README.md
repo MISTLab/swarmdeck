@@ -186,11 +186,19 @@ A drone advertises `flight`. Its `robot_state.pose` carries `z`, and
 `flying`, `returning`, `landing`, `emergency_landing`), `battery_pct`,
 `remaining_s` (flight time left at cruise), `needed_home_s`, `margin_s`,
 `margin_warning`, `recharge_remaining_s`, `auto_relaunch`, `operator_task`,
-`height_m`, `fallback_needed_s` (the time a landing at the fallback site where
+`no_plan_s` (monotonic seconds of airborne scouting without an executable
+path, including blocked holds/restarts once the wait began; null when no
+wait is being tracked), `height_m`, `fallback_needed_s` (the time a landing at the fallback site where
 the drone is needs, reserve included, or null), `budget_basis` (`home`,
 `landing_site` or `home_no_site`: which budget the return is held to, while
 flying or returning; null otherwise) and `alerts` (`code`, `level`,
-`message`). `flight_command` takes
+`message`). The no-plan watchdog raises `no_plan` (warn) on return;
+`landing_away` explains a qualified landing or `no route and no site:
+vertical descent`. If the directly-under ground cannot be certified,
+`no_landing_site` is critical and includes the failing check and its
+measurements; operator intervention is required while the drone holds
+between return retries. EGO health and battery emergencies take precedence.
+`flight_command` takes
 `takeoff`, `land`, `explore_region` and `resume_scouting`; a refusal is
 reported through `alerts`. `explore_region` carries `goal` (the clicked
 point, as a navigate goal): the drone leaves the fleet auction (its claims

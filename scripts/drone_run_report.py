@@ -262,6 +262,7 @@ def landings(records, robot_id) -> list[dict]:
 # Why a landing away from home (the supervisor's `landing_away`) was made.
 LANDED_AWAY_BATTERY = "the battery no longer covered the return"
 LANDED_AWAY_EGO_DOWN = "the trajectory planner was down"
+LANDED_AWAY_NO_PLAN = "no plan and return refused"
 # Full charge as recorded (battery_pct, rounded to 0.1 %). A battery that
 # rises to it on the ground after a landing has been recharged: with
 # `recharge_s` 0 the swap is instant and no countdown is ever recorded
@@ -298,8 +299,8 @@ def _landing_away_reason(flight) -> str:
         (a.get("message") or "" for a in alerts if a.get("code") == "landing_away"),
         "",
     ).lower()
-    if "no plan" in message:
-        return "no plan and return refused"
+    if "no plan" in message or message == "no route and no site: vertical descent":
+        return LANDED_AWAY_NO_PLAN
     if "trajectory planner down" in message:
         return LANDED_AWAY_EGO_DOWN
     if "battery no longer covers" in message:
@@ -334,7 +335,8 @@ def no_plan_periods(records, robot_id) -> list[dict]:
     New recordings carry the supervisor's no_plan_s; old ones (r3–r6) use
     exploration/nav status. Durations use the recording clock as well as
     sim time: watchdog deadlines are monotonic, not simulated seconds.
-    Escalations follow the period through return and landing, counted once.
+    Escalations require an explicit no-plan return alert or landing reason;
+    a later battery return/emergency is not credited to this watchdog.
     """
     periods = []
     since = pending = last = None
@@ -368,11 +370,18 @@ def no_plan_periods(records, robot_id) -> list[dict]:
             periods.append(pending)
             since = None
         if pending is not None:
-            if state == "returning" and "return" not in pending["escalations"]:
+            if (
+                state == "returning"
+                and codes & {"no_plan", "blocked_return"}
+                and "return" not in pending["escalations"]
+            ):
                 pending["escalations"].append("return")
-            for code in ("landing_away", "emergency_landing"):
-                if code in codes and code not in pending["escalations"]:
-                    pending["escalations"].append(code)
+            no_plan_landing = (
+                "landing_away" in codes
+                and _landing_away_reason(flight) == LANDED_AWAY_NO_PLAN
+            )
+            if no_plan_landing and "landing_away" not in pending["escalations"]:
+                pending["escalations"].append("landing_away")
             if state in ("flying", "landed", "taking_off"):
                 pending = None
     if since is not None:
@@ -481,7 +490,7 @@ def drone_flags(records, robot_id) -> dict:
         f"no plan while airborne for {item['recording_duration_s']:.0f} recording s "
         f"(from sim {item['sim_s']} s; escalations: {item['escalations']})"
         for item in no_plan
-        if item["recording_duration_s"] >= 60
+        if item["recording_duration_s"] >= 90
     )
     if ego_down:
         flags.append(
@@ -519,10 +528,7 @@ def drone_flags(records, robot_id) -> dict:
         "no_plan": no_plan,
         "no_plan_periods": len(no_plan),
         "no_plan_returns": sum("return" in p["escalations"] for p in no_plan),
-        "no_plan_landings": sum(
-            bool({"landing_away", "emergency_landing"} & set(p["escalations"]))
-            for p in no_plan
-        ),
+        "no_plan_landings": sum("landing_away" in p["escalations"] for p in no_plan),
         "landed_without_recharge": unrecharged,
         **route_counters,
         "occupied_starts": occupied,

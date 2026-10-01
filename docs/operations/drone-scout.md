@@ -322,6 +322,74 @@ this against real planner processes with perfect-tracker drones. Run it in an
 isolated container (`--network none`, a private `ROS_DOMAIN_ID`) after sourcing
 the fork's install.
 
+## No-plan watchdog and no-route landing
+
+```yaml
+fleet:
+  drone:
+    no_plan_return_s: 90
+    no_plan_land_s: 30
+```
+
+Both bounds are finite, positive **monotonic seconds**, not simulation time.
+An active exploration session is not proof of an executable route: `waiting`
+behind MGG's repeated “no path” replies counts. After `no_plan_return_s`
+without an accepted flight path, the drone alerts `no_plan` (warn) and uses
+the existing persistent return. The clock spans subsequent blocked holds and
+automatic restarts. An executable path, operator takeover or EGO outage
+resets it. Existing return/landing tasks are not interrupted.
+
+The 90 s default leaves at least 30 s beyond the longest recovered r3–r6
+wait: r4 had 58.15 recording seconds in `waiting`, and up to 59.15 s between
+active-route samples. A 60 s bound had too little sampling/jitter headroom.
+The return continues retrying refused routes. Once refusal persists for
+`no_plan_land_s` after the first refusal, the drone lands at a qualified
+nearby site (`landing_away`); an executable return path clears this clock.
+The per-tick away-site search is requested only after refusal (or the
+existing battery/EGO conditions); the existing once-per-second fallback
+budget probe remains unchanged.
+
+**No route and no qualified site:** check the point directly under the drone.
+It must pass `landing_check` (at least 90% of the footprint cells observed,
+height range no more than 0.10 m), have its ground strictly below the
+underside, and be clear of fresh peers and other robots' pads. No lateral
+approach, home tolerance or relaunch/take-off clearance is required. If it
+passes, begin a controlled vertical landing immediately, without waiting
+for battery depletion: `landing_away`, reason **`no route and no site:
+vertical descent`**. It is not an emergency landing and authorizes no
+recharge. The normal descent/touchdown controller and peer/pad rechecks
+remain in use.
+
+If any check fails, hold between return retries and raise **critical
+`no_landing_site`**, requesting operator intervention. Each directly-under
+refusal is logged and included in the alert with its check and measured
+values: unobserved fraction/footprint height range, ground and underside
+heights, or peer/pad position, distance and required clearance. Unknown or
+uneven ground and peer/pad refusals are never waived. The critical-battery
+emergency landing remains the last resort, unchanged. The normal away-site
+search already tries the directly-under point first, so this independent
+fallback will usually agree with it; it cannot make the unknown r6 refusal
+safe merely by changing policy.
+
+EGO health owns outages: respawn, then the existing grace/landing policy.
+No-plan escalation cannot land while EGO is down. If EGO recovers during a
+no-plan return, the return reason survives; retries and the refusal grace
+start afresh. This also covers a restart observed only as a generation
+change between ticks.
+
+Every fresh MGG session has a first-path deadline: drones use
+`no_plan_return_s`; ordinary ground sessions use `FIRST_PATH_WAIT_S` (60 s)
+in `adapters/exploration.py`. A repeated `waiting` message cannot extend it.
+Controller recovery and pad-retry pauses own their own deadlines and are
+exempt, preserving the ground robots' no-go windows and 10/20/40/60 s pad
+retry ladder.
+
+The run report records no-plan periods even for old logs. It credits a
+return escalation only with `no_plan`/`blocked_return`, and a landing only
+with an explicit no-plan or vertical-fallback `landing_away` reason. A
+later low-battery return or critical emergency landing is not credited to
+this watchdog. `flight.no_plan_s` exposes the tracked wait on new adapters.
+
 ## Rolling lidar map
 
 EGO's `plan_env` stores a drone-centred rolling window, not a whole-mission
