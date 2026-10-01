@@ -865,3 +865,29 @@ def test_the_landing_away_reason_comes_from_its_message():
     assert flags["landed_without_recharge"][0]["why"] == (
         "the trajectory planner was down"
     )
+
+
+def test_an_explicit_battery_landing_is_not_blamed_on_a_planner_down_too():
+    """Review r2 #2: the battery landing began within the outage grace;
+    `ego_down` is raised with it, but the landing says why it was made."""
+    landing = flight("landing", 130.0, alerts=["ego_down"])
+    landing["alerts"].append(
+        {
+            "code": "landing_away",
+            "level": "warn",
+            "message": "Battery no longer covers the return with a landing to "
+            "spare (130 s left; home needs 140 s, this site 125 s, reserve "
+            "included): landing at a safe site 30.0 m from home; no recharge "
+            "will follow",
+        }
+    )
+    run = [
+        state(0, "robot_4", 0.0, flight("flying")),
+        state(5, "robot_4", 30.0, flight("returning", 140.0, alerts=["ego_down"])),
+        state(10, "robot_4", 30.0, landing),
+        state(20, "robot_4", 30.0, flight("landed", 125.0)),
+    ]
+    flags = report.drone_flags(run, "robot_4")
+    assert flags["landed_without_recharge"][0]["why"] == (
+        "the battery no longer covered the return"
+    )

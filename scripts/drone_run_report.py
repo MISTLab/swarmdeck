@@ -289,14 +289,19 @@ def _recharged(flight, before_pct) -> bool:
 
 def _landing_away_reason(flight) -> str:
     """Why the supervisor's `landing_away` was made: its message says so
-    (flight_supervisor), else whether `ego_down` was raised with it."""
+    (flight_supervisor: "Trajectory planner down ..." or "Battery no longer
+    covers the return ..."), whatever else is raised with it (review r2 #2:
+    a battery landing within an outage's grace). Only a message naming
+    neither (older records) falls back to whether `ego_down` was raised."""
     alerts = flight.get("alerts") or []
     message = next(
         (a.get("message") or "" for a in alerts if a.get("code") == "landing_away"),
         "",
-    )
-    if "trajectory planner down" in message.lower():
+    ).lower()
+    if "trajectory planner down" in message:
         return LANDED_AWAY_EGO_DOWN
+    if "battery no longer covers" in message:
+        return LANDED_AWAY_BATTERY
     if any(a.get("code") == "ego_down" for a in alerts):
         return LANDED_AWAY_EGO_DOWN
     return LANDED_AWAY_BATTERY
