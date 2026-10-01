@@ -747,7 +747,30 @@ class MggExploration:
         as such; AWAIT_PLANNER_END, MGG's empty path (the end is its status,
         to come); or MGG's whole end (status, reason, True), recorded even
         after an empty path. The record, the end count and the flags change
-        in one step, before anything that can block."""
+        in one step, before anything that can block.
+
+        The whole ending transition (whether the session ended, the cancel,
+        the ownership snapshot) runs under the bridge goal lock, outermost,
+        as an operator takeover does (goal lock, then this stop, then
+        _end_lock): an operator command lands before it, and the session has
+        no end to restart from, or after it, and cancels the restart
+        (ground-escape re-review r2). Only the zone-expiry lookup of a
+        restart runs after it; publishing and starting the restart
+        revalidate under the goal lock."""
+        with self.bridge._goal_lock:
+            restart = self._end_session(
+                notify_planner=notify_planner,
+                status=status,
+                cancel_navigation=cancel_navigation,
+                end=end,
+                fresh=fresh,
+            )
+        if restart is not None:
+            self._schedule_zone_restart(*restart)
+
+    def _end_session(self, *, notify_planner, status, cancel_navigation, end, fresh):
+        """stop()'s transition, under the goal lock; returns the restart to
+        schedule as (status, session generation, goal generation), or None."""
         if self.active:
             # A tilt retreat serves this session's recovery; it stops, with
             # a zero Twist, before the session reports its outcome.
@@ -786,9 +809,6 @@ class MggExploration:
                     self.end_fresh = True
             self.active = False
         self.generation += 1
-        # This end's own session token: any later stop or start (an operator
-        # takeover) moves it, so a restart scheduled below can tell.
-        ended_generation = self.generation
         self._log_timing(self.timing.finish(status))
         self.pending_plan = None
         self.pending_authority_replan = None
@@ -818,9 +838,11 @@ class MggExploration:
                 self.bridge.drive(0.0, 0.0)
         self.zone_restart = None
         if (was_active or awaited) and status in ("locally_exhausted", "blocked"):
-            self._schedule_zone_restart(
-                status, ended_generation, self.bridge._goal_generation
-            )
+            # Snapshotted inside the transition: a later stop or start (an
+            # operator takeover) moves the session generation, a later goal
+            # the bridge's.
+            return status, self.generation, self.bridge._goal_generation
+        return None
 
     def _schedule_zone_restart(self, status, ended_generation, goal_generation):
         """Explore again when the robot's own zone it ended beside expires.

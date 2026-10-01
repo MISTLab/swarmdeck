@@ -212,6 +212,129 @@ def test_an_operator_command_while_the_restart_is_scheduled_wins(monkeypatch, co
         assert bridge.nav_status == "active"
 
 
+class _EndLockWithHook:
+    """The session's ``_end_lock``, running ``after_release`` on the thread
+    that armed it right after that thread's next release."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.armed_for = None
+        self.after_release = None
+
+    def __enter__(self):
+        self._lock.acquire()
+        return self
+
+    def __exit__(self, *_exc):
+        self._lock.release()
+        if self.armed_for is threading.current_thread():
+            self.armed_for = None
+            self.after_release()
+        return False
+
+
+def _operator(bridge, explorer, command, issued, operator_goal):
+    """An operator Stop or new goal, as the session dispatches it: taken
+    over and issued under the goal lock."""
+    from adapters.session import _take_exploration_over
+
+    def run():
+        with bridge._goal_lock:
+            _take_exploration_over(bridge, explorer)
+            if command == "stop":
+                operator_goal.append(bridge.cancel_goal())
+            else:
+                operator_goal.append(bridge.follow_path(["operator route"]))
+        issued.set()
+
+    return threading.Thread(target=run, daemon=True)
+
+
+@pytest.mark.parametrize("command", ["stop", "navigate"])
+def test_an_operator_command_as_the_session_ends_wins(monkeypatch, command):
+    """Re-review r2: MGG's terminal status (on the ROS thread) enters stop(),
+    which releases _end_lock with the session ended; an operator Stop or new
+    goal tries to land right there, before the ending transition has taken
+    its ownership snapshot. The whole transition runs under the goal lock,
+    so the operator cannot come in mid-transition; it lands after, and
+    cancels the restart: at expiry nothing restarts and the operator's goal
+    is not cancelled."""
+    now = [100.0]
+    bridge, explorer = _rig(monkeypatch, now)
+    explorer._end_lock = hooked = _EndLockWithHook()
+    issued = threading.Event()
+    operator_goal = []
+    thread = _operator(bridge, explorer, command, issued, operator_goal)
+    inside = []
+
+    def operator_mid_transition():
+        thread.start()
+        inside.append(issued.wait(timeout=0.5))
+
+    hooked.after_release = operator_mid_transition
+    hooked.armed_for = threading.current_thread()
+    _locally_exhausted(explorer, expect=False)
+    thread.join(timeout=5.0)
+    assert not thread.is_alive() and operator_goal
+    now[0] += 420.0 + ZONE_EXPIRY_RESTART_MARGIN_S + 1.0
+    explorer.tick()
+    assert not explorer.active and explorer.zone_restart is None
+    explorer.start_client.call_async.assert_not_called()
+    assert bridge._goal_generation == operator_goal[0]  # not cancelled since
+    if command == "navigate":
+        assert bridge.nav_status == "active"
+    assert inside == [False], "the operator came in mid-transition"
+
+
+def test_terminal_status_and_a_concurrent_operator_stop_both_complete(monkeypatch):
+    """No deadlock between MGG's terminal status on the ROS thread (now
+    ending the session under the goal lock, then _end_lock) and an operator
+    takeover (goal lock, then exploration.stop, then _end_lock), in either
+    order; and whichever wins, nothing restarts over the operator."""
+    for attempt in range(40):
+        now = [100.0]
+        bridge, explorer = _rig(monkeypatch, now)
+        explorer._end_lock = threading.Lock()
+        explorer.coordinator = Mock()
+        explorer.executing_plan = None
+        start = threading.Barrier(2)
+        issued = threading.Event()
+        operator_goal = []
+        operator = _operator(bridge, explorer, "stop", issued, operator_goal)
+
+        def terminal():
+            start.wait(timeout=2.0)
+            explorer.on_status(
+                NS(
+                    data=json.dumps(
+                        {
+                            "stamp_ns": 3_000_000_000,
+                            "state": "complete",
+                            "reason": "none reachable",
+                        }
+                    )
+                )
+            )
+
+        status = threading.Thread(target=terminal, daemon=True)
+
+        def operator_run(run=operator.run):
+            start.wait(timeout=2.0)
+            run()
+
+        operator.run = operator_run
+        status.start()
+        operator.start()
+        status.join(timeout=5.0)
+        operator.join(timeout=5.0)
+        assert not status.is_alive() and not operator.is_alive(), attempt
+        assert issued.is_set() and not explorer.active
+        now[0] += 420.0 + ZONE_EXPIRY_RESTART_MARGIN_S + 1.0
+        explorer.tick()
+        explorer.start_client.call_async.assert_not_called()
+        assert bridge._goal_generation == operator_goal[0]
+
+
 @pytest.mark.parametrize("status", ["stopped", "complete"])
 def test_other_ends_schedule_nothing(monkeypatch, status):
     now = [100.0]

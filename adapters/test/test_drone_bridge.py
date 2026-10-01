@@ -1171,8 +1171,11 @@ def test_an_operator_stop_during_the_restarts_empty_path_stop_is_a_takeover(
     drone_module, sim_module, monkeypatch, where
 ):
     """Review r4 I1, the reviewer's interleaving (and its cancel-to-hold
-    variant): the empty path's stop is paused, the operator's Stop completes,
-    the stop resumes. The restart must be gone: no further start."""
+    variant): the empty path's stop is paused and the operator's Stop comes.
+    The exploration's whole ending transition holds the goal lock
+    (ground-escape re-review r2), so the Stop waits for it rather than
+    completing mid-transition; then it takes over. The restart must be
+    gone: no further start."""
     clock, bridge, explorer, empty_path = restarted_rig(
         drone_module, sim_module, monkeypatch
     )
@@ -1183,12 +1186,22 @@ def test_an_operator_stop_during_the_restarts_empty_path_stop_is_a_takeover(
     )
     reached, release = paused_in(mock, mock.side_effect)
     callback = threading.Thread(target=empty_path, kwargs={"stamp_s": 2})
+    stopped = threading.Event()
+    stop = threading.Thread(
+        target=lambda: (operator(bridge, {"type": "stop"}), stopped.set())
+    )
     callback.start()
-    assert reached.wait(5.0)
-    operator(bridge, {"type": "stop"})
-    release.set()
-    callback.join(5.0)
-    assert not callback.is_alive()
+    try:
+        assert reached.wait(5.0)
+        stop.start()
+        assert not stopped.wait(0.3), "the Stop completed mid-transition"
+    finally:
+        release.set()
+        callback.join(5.0)
+        if stop.ident is not None:
+            stop.join(5.0)
+    assert not callback.is_alive() and not stop.is_alive()
+    assert stopped.is_set()
     no_restart_after(clock, bridge, explorer)
 
 
