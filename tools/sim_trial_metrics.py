@@ -12,6 +12,9 @@ functions take plain rows and log lines, so they are tested without a stack:
 - ``stuck_robot_minutes``: whole, fully sampled simulated minutes a robot
   stayed within 0.5 m of where it was at the start of that minute, counted
   from its own departure (``departures``), so a staggered release is not stuck.
+- ``drone_departure_separation``: sampled world-ground-truth drone/ground
+  origin distances in the first 60 simulated seconds after fleet Explore;
+  synchronous samples only, with coverage gaps reported, not a safety verdict.
 - ``tilt_trips``, ``handoffs``, ``plan_times_ms``, ``adapter_events``,
   ``no_map_refusals``, ``departures``, ``cslam_gate_decisions``: from the
   adapter, MGG and peer logs, restricted to the trial's wall-time window.
@@ -422,7 +425,7 @@ def departures(timed_lines, to_sim):
     MGG plans only once the robot's exploration is started, so this is a
     proxy for its release, refused plan or not (not an exact command time).
     Use each robot's observed request, never its fleet index: airborne drones
-    bypass ``fleet.departure`` while the remaining robots are staggered.
+    in flight state ``flying`` bypass ``fleet.departure`` while the rest stagger.
     """
     first = {}
     for wall, line in timed_lines:
@@ -430,6 +433,59 @@ def departures(timed_lines, to_sim):
         if robot is not None and PLAN_REQUEST in line and robot[1] not in first:
             first[robot[1]] = to_sim(wall)
     return first
+
+
+def drone_departure_separation(rows, drone, ground, explore_sim_s):
+    """Sampled robot-origin distances for 60 simulated seconds after Explore.
+
+    Pair only world-ground-truth positions with identical simulation stamps;
+    never compare independent dashboard frames or carry a stale peer forward.
+    Report sample coverage and gaps: these minima are not swept-body clearance
+    or a collision verdict. Missing commands/synchronized samples remain unknown.
+    """
+    result = {
+        "explore_sim_s": explore_sim_s,
+        "duration_s": 60.0,
+        "alignment": "exact_sim_stamp",
+        "per_ground": {},
+    }
+    if explore_sim_s is None:
+        result["unavailable"] = "no recorded fleet Explore time"
+        return result
+    samples = defaultdict(dict)
+    robots = {drone, *ground}
+    for sim_s, robot, x, y, z, *_ in rows:
+        if (
+            robot in robots
+            and all(math.isfinite(value) for value in (sim_s, x, y, z))
+            and explore_sim_s <= sim_s <= explore_sim_s + 60.0
+        ):
+            samples[sim_s][robot] = (x, y, z)
+    for robot in ground:
+        pairs = [
+            (sim_s - explore_sim_s, sample[drone], sample[robot])
+            for sim_s, sample in sorted(samples.items())
+            if drone in sample and robot in sample
+        ]
+        times = [at for at, _, _ in pairs]
+        coverage = [0.0, *times, 60.0]
+        item = {
+            "paired_samples": len(pairs),
+            "first_s": times[0] if times else None,
+            "last_s": times[-1] if times else None,
+            "max_gap_s": max(b - a for a, b in zip(coverage, coverage[1:])),
+            "min_horizontal": None,
+            "min_3d": None,
+        }
+        if pairs:
+            for key, dimensions in (("min_horizontal", 2), ("min_3d", 3)):
+                distance, at = min(
+                    (math.dist(ours[:dimensions], theirs[:dimensions]), at)
+                    for at, ours, theirs in pairs
+                )
+                item[key] = {"distance_m": distance, "after_explore_s": at}
+        result["per_ground"][robot] = item
+    return result
 
 
 def cslam_gate_decisions(timed_lines):

@@ -2178,3 +2178,94 @@ def test_analyze_of_a_run_without_drones_has_no_drone_flags(tmp_path):
     result = sim_trial.analyze(run)
     assert result["drone_flags"] == {}
     assert "blocked while airborne" not in sim_trial.summary_line(result)
+
+
+def test_drone_departure_separation_uses_synchronous_samples_and_reports_gaps():
+    rows = [
+        (99.0, "drone", 0, 0, 0),
+        (99.0, "ground", 0, 0, 0),  # before Explore: not a minimum
+        (100.0, "drone", 0, 0, 4),
+        (100.0, "ground", 3, 0, 0),
+        (110.0, "drone", 0, 0, 2),
+        (110.0, "ground", 0, 0, 0),  # horizontal minimum, but not contact
+        (130.0, "drone", 0, 0, 0),
+        (130.1, "ground", 0, 0, 0),  # no invented synchronous contact
+        (140.0, "drone", float("nan"), 0, 0),
+        (140.0, "ground", 0, 0, 0),
+        (160.0, "drone", 0, 0, 0),
+        (160.0, "ground", 1, 0, 0),  # 3-D minimum, inclusive deadline
+        (160.1, "drone", 0, 0, 0),
+        (160.1, "ground", 0, 0, 0),  # after deadline
+    ]
+    result = metrics.drone_departure_separation(
+        rows, "drone", ["ground", "absent"], 100.0
+    )
+    assert result["alignment"] == "exact_sim_stamp"
+    assert result["per_ground"]["ground"] == {
+        "paired_samples": 3,
+        "first_s": 0.0,
+        "last_s": 60.0,
+        "max_gap_s": 50.0,
+        "min_horizontal": {"distance_m": 0.0, "after_explore_s": 10.0},
+        "min_3d": {"distance_m": 1.0, "after_explore_s": 60.0},
+    }
+    assert result["per_ground"]["absent"] == {
+        "paired_samples": 0,
+        "first_s": None,
+        "last_s": None,
+        "max_gap_s": 60.0,
+        "min_horizontal": None,
+        "min_3d": None,
+    }
+
+
+def test_analyze_records_first_minute_separation_from_fleet_command_not_trial_start(
+    tmp_path,
+):
+    _write_run(tmp_path, floor_x=0.0)
+    start = json.loads((tmp_path / "start.json").read_text())
+    start["robots"].append("robot_4")
+    start["drones"] = ["robot_4"]
+    (tmp_path / "start.json").write_text(json.dumps(start))
+    commands = [
+        {"wall_s": 1001.0, "command": {"type": "flight_command", "action": "takeoff"}},
+        {"wall_s": 1002.0, "command": {"type": "start_explore", "robot_id": "robot_4"}},
+        {"wall_s": 1010.0, "command": {"type": "start_explore"}},
+        {"wall_s": 1040.0, "command": {"type": "start_explore"}},
+    ]
+    (tmp_path / "commands.jsonl").write_text("\n".join(map(json.dumps, commands)))
+    with (tmp_path / "trajectory.csv").open("a") as stream:
+        for t in range(100, 161):
+            stream.write(f"{t},robot_4,{0 if t < 110 else 3},0,4,0,{900 + t}\n")
+    result = sim_trial.analyze(tmp_path)
+    saved = json.loads((tmp_path / "metrics.json").read_text())
+    assert saved["drone_departure_separation"] == result["drone_departure_separation"]
+    drone = saved["drone_departure_separation"]["robot_4"]
+    assert drone["explore_sim_s"] == 110.0  # start.json was sim 100
+    assert drone["duration_s"] == 60.0
+    ground = drone["per_ground"]["robot_0"]
+    assert ground["min_horizontal"] == {"distance_m": 3.0, "after_explore_s": 0.0}
+    assert ground["min_3d"] == {"distance_m": 5.0, "after_explore_s": 0.0}
+    assert ground["paired_samples"] == 51
+    assert ground["max_gap_s"] == 10.0  # incomplete last 10 s, not a full window
+
+
+@pytest.mark.parametrize(
+    "commands",
+    [
+        None,
+        [{"wall_s": 1000, "command": {"type": "start_explore", "robot_id": "robot_4"}}],
+    ],
+)
+def test_drone_separation_without_fleet_explore_is_unknown(tmp_path, commands):
+    if commands is not None:
+        (tmp_path / "commands.jsonl").write_text("\n".join(map(json.dumps, commands)))
+    result = sim_trial.drone_departure_separation(
+        tmp_path,
+        {"drones": ["robot_4"], "robots": ["robot_0", "robot_4"]},
+        [],
+        lambda t: t,
+    )
+    assert result["robot_4"]["explore_sim_s"] is None
+    assert result["robot_4"]["per_ground"] == {}
+    assert result["robot_4"]["unavailable"] == "no recorded fleet Explore time"

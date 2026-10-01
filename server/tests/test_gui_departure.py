@@ -68,18 +68,15 @@ def start_and_finish():
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize(
-    "flight_state",
-    ["taking_off", "flying", "returning", "landing", "emergency_landing"],
-)
-def test_airborne_drone_leaves_immediately_ground_stays_in_order(fleet, flight_state):
-    registry, sent, events, queues = fleet
-    registry.update_state({"robot_id": "robot_4", "flight": {"state": flight_state}})
+def test_flying_drone_leaves_immediately_ground_stays_in_order(fleet):
+    _, sent, events, queues = fleet
 
     async def scenario():
         await gui_socket.handle_gui_message({"type": "start_explore"})
-        # The background ground departure has not run yet.
-        assert [(robot, at) for robot, at, _ in sent] == [("robot_4", 0.0)]
+        # Immediate means the first event-loop turn, not an awaited send
+        # before the cancellable departure task has been registered.
+        await asyncio.sleep(0)
+        assert sent[0][:2] == ("robot_4", 0.0)
         await state._departure_task
 
     asyncio.run(scenario())
@@ -116,10 +113,21 @@ def test_airborne_drone_leaves_immediately_ground_stays_in_order(fleet, flight_s
 
 
 @pytest.mark.parametrize(
-    "flight", [None, {}, {"state": "landed"}, {"state": "unknown"}]
+    "flight",
+    [None, {}, {"state": "unknown"}]
+    + [
+        {"state": state_name}
+        for state_name in (
+            "landed",
+            "taking_off",
+            "returning",
+            "landing",
+            "emergency_landing",
+        )
+    ],
 )
-def test_drone_without_airborne_state_stays_in_queue(fleet, flight):
-    registry, sent, _, queues = fleet
+def test_drone_without_flying_state_stays_in_queue(fleet, flight):
+    registry, sent, events, queues = fleet
     registry.update_state({"robot_id": "robot_4", "flight": flight})
     start_and_finish()
     robots = [f"robot_{i}" for i in range(5)]
@@ -127,6 +135,10 @@ def test_drone_without_airborne_state_stays_in_queue(fleet, flight):
     assert [(robot, at) for robot, at, _ in sent] == [
         (robot, i * 30.0) for i, robot in enumerate(robots)
     ]
+    assert events[-1] == (
+        "start_explore",
+        {"robots": robots, "airborne": [], "queued": robots, "undelivered": []},
+    )
 
 
 def test_ground_only_fleet_keeps_original_commands_order_and_event(fleet):
@@ -154,7 +166,7 @@ def test_offline_flight_telemetry_does_not_exempt_drone(fleet):
 
 @pytest.mark.parametrize("ground_count", [0, 1])
 def test_at_most_one_remaining_robot_needs_no_stagger(fleet, ground_count):
-    registry, sent, _, queues = fleet
+    registry, sent, events, queues = fleet
     # Keep two airborne robots so this is still a fleet command.
     registry.update_state({"robot_id": "robot_3", "flight": {"state": "flying"}})
     registry.robots["robot_3"].capabilities.append("flight")
@@ -162,21 +174,34 @@ def test_at_most_one_remaining_robot_needs_no_stagger(fleet, ground_count):
         del registry.robots[f"robot_{index}"]
     start_and_finish()
     assert queues == []
-    assert state._departure_task is None
+    assert state._departure_task.done()
     assert [robot for robot, _, _ in sent] == ["robot_3", "robot_4"] + [
         f"robot_{i}" for i in range(ground_count)
     ]
     assert all(at == 0 for _, at, _ in sent)
+    assert events[-1] == (
+        "start_explore",
+        {
+            "robots": sorted(registry.robots),
+            "airborne": ["robot_3", "robot_4"],
+            "queued": [f"robot_{i}" for i in range(ground_count)],
+            "undelivered": [],
+        },
+    )
 
 
 def test_no_clearance_keeps_immediate_registry_order(fleet):
-    _, sent, _, queues = fleet
+    _, sent, events, queues = fleet
     state.CONFIG["fleet"]["departure"]["clearance_m"] = 0
     start_and_finish()
     assert queues == []
     assert [(robot, at) for robot, at, _ in sent] == [
         (f"robot_{i}", 0.0) for i in range(5)
     ]
+    assert events[-1] == (
+        "start_explore",
+        {"robots": [f"robot_{i}" for i in range(5)], "undelivered": []},
+    )
 
 
 def test_cancel_departures_still_leaves_pending_ground_robots_parked(
@@ -240,3 +265,150 @@ def test_unreached_airborne_and_queued_robots_are_both_logged(fleet, monkeypatch
     start_and_finish()
     assert events[-1][1]["undelivered"] == ["robot_1", "robot_4"]
     assert {robot for robot, _, _ in sent} == {f"robot_{i}" for i in range(5)}
+
+
+@pytest.mark.parametrize("ground_count", [0, 1, 4])
+def test_stop_all_cancels_departure_during_blocked_drone_send(
+    fleet, monkeypatch, ground_count
+):
+    registry, sent, _, queues = fleet
+    if ground_count < 4:
+        # Two flying robots still constitute a fleet when no ground remains.
+        registry.robots["robot_3"].capabilities.append("flight")
+        registry.update_state({"robot_id": "robot_3", "flight": {"state": "flying"}})
+        for index in range(ground_count, 3):
+            del registry.robots[f"robot_{index}"]
+    original_send = registry.send
+    entered, unblock = asyncio.Event(), asyncio.Event()
+
+    async def send(robot, message):
+        if robot == "robot_4" and message["type"] == "explore":
+            entered.set()
+            await unblock.wait()
+        return await original_send(robot, message)
+
+    async def alert(*args, **kwargs):
+        pass
+
+    monkeypatch.setattr(registry, "send", send)
+    monkeypatch.setattr(state, "raise_alert", alert)
+
+    async def scenario():
+        handler = asyncio.create_task(
+            gui_socket.handle_gui_message({"type": "start_explore"})
+        )
+        await entered.wait()
+        departure = state._departure_task
+        await gui_socket.handle_gui_message({"type": "stop_all"})
+        unblock.set()
+        await handler
+        if departure is not None:
+            with pytest.raises(asyncio.CancelledError):
+                await departure
+        if state._departure_task is not None:
+            await state._departure_task
+        assert state._departure_task is None
+
+    asyncio.run(scenario())
+    assert queues == []
+    assert not any(
+        message["type"] == "explore"
+        and robot in {f"robot_{i}" for i in range(ground_count)}
+        for robot, _, message in sent
+    )
+    assert [robot for robot, _, message in sent if message["type"] == "stop"] == list(
+        registry.robots
+    )
+
+
+def test_interleaved_fleet_starts_cancel_the_first_blocked_departure(
+    fleet, monkeypatch
+):
+    registry, sent, _, queues = fleet
+    original_send = registry.send
+    entered = [asyncio.Event(), asyncio.Event()]
+    unblock = [asyncio.Event(), asyncio.Event()]
+    attempts = []
+
+    async def send(robot, message):
+        if robot == "robot_4":
+            index = len(attempts)
+            attempts.append(message["run_id"])
+            entered[index].set()
+            await unblock[index].wait()
+        return await original_send(robot, message)
+
+    monkeypatch.setattr(registry, "send", send)
+
+    async def scenario():
+        first = asyncio.create_task(
+            gui_socket.handle_gui_message({"type": "start_explore"})
+        )
+        await entered[0].wait()
+        first_departure = state._departure_task
+        second = asyncio.create_task(
+            gui_socket.handle_gui_message({"type": "start_explore"})
+        )
+        await entered[1].wait()
+        unblock[0].set()
+        unblock[1].set()
+        await asyncio.gather(first, second)
+        if first_departure is not None:
+            with pytest.raises(asyncio.CancelledError):
+                await first_departure
+        await state._departure_task
+        state.cancel_departures()
+        assert state._departure_task is None
+
+    asyncio.run(scenario())
+    assert attempts[0] != attempts[1]
+    assert queues == [[f"robot_{i}" for i in range(4)]]
+    assert [robot for robot, _, _ in sent] == [
+        "robot_4",
+        "robot_0",
+        "robot_1",
+        "robot_2",
+        "robot_3",
+    ]
+    assert all(message["run_id"] == attempts[1] for _, _, message in sent)
+
+
+def test_robot_removed_during_drone_send_is_reported_undelivered(fleet, monkeypatch):
+    registry, _, events, queues = fleet
+    original_send = registry.send
+
+    async def send(robot, message):
+        if robot == "robot_4":
+            await asyncio.sleep(0)
+            del registry.robots["robot_1"]
+        return await original_send(robot, message)
+
+    monkeypatch.setattr(registry, "send", send)
+    start_and_finish()
+    assert queues == [[f"robot_{i}" for i in range(4)]]
+    assert events[-1][1]["undelivered"] == ["robot_1"]
+
+
+def test_departure_order_uses_only_queued_robots_mean_heading(fleet):
+    import math
+
+    registry, _, events, queues = fleet
+    for index in range(4):
+        registry.update_state(
+            {
+                "robot_id": f"robot_{index}",
+                "pose": {
+                    "x": 10.0 * (index % 2),
+                    "y": -2.0 * (index // 2),
+                    "yaw": math.pi / 2,
+                },
+            }
+        )
+    registry.update_state(
+        {"robot_id": "robot_4", "pose": {"x": -20.0, "y": -20.0, "yaw": 0.0}}
+    )
+    start_and_finish()
+    # Including the east-facing drone would tilt the mean heading and put
+    # robot_1 and robot_3 before robot_0. The queued group faces north.
+    assert queues == [["robot_0", "robot_1", "robot_2", "robot_3"]]
+    assert events[-1][1]["queued"] == queues[0]
