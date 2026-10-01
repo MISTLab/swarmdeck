@@ -2230,6 +2230,11 @@ class DroneBridge(RobotBridge):
                 return None
             if not_after is not None and time.monotonic() >= not_after:
                 return None
+            if refusal is None and self._ego_down(time.monotonic()) is not None:
+                # Under the goal lock, as EGO's tick checks it (review r1
+                # #1): no goal goes to a planner down or just restarted,
+                # even before the flight tick has told the supervisor.
+                refusal = EGO_DOWN_REASON
             if refusal is not None:
                 self.goal = None
                 self.planned_path = []
@@ -2504,10 +2509,25 @@ class DroneBridge(RobotBridge):
         with goal_lock_if_free(self) as held:
             if not held:
                 return
-            route = self._goal_handle
-            if not isinstance(route, EgoRoute) or self.nav_status != "active":
-                return
             now = time.monotonic()
+            route = self._goal_handle
+            active = isinstance(route, EgoRoute) and self.nav_status == "active"
+            health = getattr(self, "ego_health", None)
+            if health is not None:
+                # Commanded progress (adapters/ego_health.py): a route of
+                # EGO's under way, not the adapter's own retreat.
+                pose = self.map_pose()
+                health.observe_command(
+                    now,
+                    active and not self._retreat.active,
+                    (pose["x"], pose["y"], pose.get("z", 0.0)),
+                )
+            if not active:
+                return
+            if self._ego_down(now) is not None:
+                # EGO down or just restarted (review r1 #1): nothing of this
+                # route is observed or sent again; the flight tick drops it.
+                return
             generation = self._goal_generation
             # A retreat under way (owned by its goal generation) goes on; a
             # new one starts only on an OCCUPIED_START that is this goal's

@@ -6985,3 +6985,125 @@ def test_an_ego_restart_drops_the_route_goal_and_resumes_from_a_fresh_plan(
     bridge._request_start.assert_called_once()
     assert [m.sequence for m in sent if m.command == command.GOAL] == [10]
     assert bridge.flight_counters()["ego_restarts"] == 1
+
+
+def ordered_rig(drone_module, sim_module, monkeypatch):
+    """ego_rig with the adapter's ordered link to EGO, its goals recorded."""
+    from itertools import count
+
+    from adapters.ego_link import OrderedEgoLink
+
+    clock, bridge = ego_rig(drone_module, sim_module, monkeypatch)
+    bridge.exploration = EgoPausedExploration()
+    sent = []
+    command = type("Command", (), {"GOAL": 1, "CANCEL": 2})
+    bridge.ego_link = OrderedEgoLink(
+        sent.append, command, SimpleNamespace(take=count(10).__next__)
+    )
+    del bridge._send_ego_goal
+    bridge._pose_msg = lambda x, y, z, yaw: (x, y, z)
+
+    def state(sequence, text):
+        bridge._on_command_state(
+            SimpleNamespace(
+                command_sequence=sequence, goal_sequence=sequence, state=text
+            )
+        )
+
+    def goals():
+        return [m.sequence for m in sent if m.command == command.GOAL]
+
+    return clock, bridge, state, goals
+
+
+def test_a_restart_at_the_resend_deadline_sends_the_dead_goal_nowhere(
+    drone_module, sim_module, monkeypatch
+):
+    """Review r1 #1: the restart is seen on the command state; EGO's tick
+    may run before the flight tick drops the route. A goal whose resend is
+    due then is not sent to the new session, and no route is accepted."""
+    clock, bridge, state, goals = ordered_rig(drone_module, sim_module, monkeypatch)
+    state(5, "WAIT_TARGET")  # an older goal's state: ours not yet taken
+    bridge.follow_path(plan())
+    assert goals() == [10]
+    bridge._ego_tick()
+    clock[0] += 3.1  # the resend is due
+    state(0, "WAIT_TARGET")  # a new session
+    bridge._ego_tick()
+    assert goals() == [10]
+    bridge._objectives[bridge._goal_generation + 1] = "explore"
+    assert not bridge.follow_path(plan(), bridge._goal_generation)
+    assert goals() == [10]
+    assert "trajectory planner" in bridge._nav_failure_reason
+
+
+def test_repeated_short_lived_respawns_still_land_after_the_grace(
+    drone_module, sim_module, monkeypatch
+):
+    """Review r1 #2: a respawn that dies after a second never counts as EGO
+    back, so the landing grace runs from the first outage."""
+    clock, bridge, state, goals = ordered_rig(drone_module, sim_module, monkeypatch)
+    see(bridge, hangar_corner())
+    bridge.map_pose = lambda: {"x": 5.0, "y": 0.0, "z": 1.3, "yaw": 0.0}
+    state(5, "EXEC_TRAJ")
+    run_timers(clock, bridge, 1.0)
+    state(0, "INIT")  # the first respawn
+    start = clock[0]
+    sup = bridge.supervisor
+    while clock[0] - start < 30.0 and sup.state != LANDING:
+        for k in range(15):  # 3 s: beats for 1 s, then silence
+            clock[0] += 0.2
+            bridge._odom_at = clock[0]
+            if k in (0, 5):
+                state(0, "WAIT_TARGET")
+            bridge._ego_tick()
+            bridge._flight_tick()
+            assert "ego_recovered" not in alert_codes(bridge)
+            if sup.state == LANDING:
+                break
+        state(0, "INIT")
+        state(5, "EXEC_TRAJ")  # alive a moment
+        state(0, "INIT")  # and respawned again
+    assert sup.state == LANDING
+    assert clock[0] - start <= sup.config.ego_down_land_s + 0.5
+
+
+def test_a_planner_beating_but_never_moving_the_drone_is_stalled(
+    drone_module, sim_module, monkeypatch
+):
+    """Review r1 #4: heartbeat alive, REPLAN_TRAJ on every beat, a route
+    commanded, and the drone where it was: EGO is stalled after EGO_STALL_S;
+    the route is dropped and the landing grace starts."""
+    from adapters.ego_health import EGO_STALL_S
+
+    clock, bridge = ego_rig(drone_module, sim_module, monkeypatch)
+    bridge.exploration = EgoPausedExploration()
+    bridge.follow_path(plan())
+    route = bridge._goal_handle
+    route.observe = lambda *a, **k: __import__("adapters.ego_route").ego_route.CONTINUE
+    run_timers(clock, bridge, EGO_STALL_S - 1.0, beat="REPLAN_TRAJ")
+    assert "ego_down" not in alert_codes(bridge)
+    run_timers(clock, bridge, 1.5, beat="REPLAN_TRAJ")
+    alert = alert_codes(bridge)["ego_down"]
+    assert "without progress" in alert.message
+    assert bridge._goal_handle is None and not bridge.exploration.active
+
+
+def test_a_planner_flying_its_route_is_never_stalled(
+    drone_module, sim_module, monkeypatch
+):
+    from adapters.ego_health import EGO_STALL_S
+
+    clock, bridge = ego_rig(drone_module, sim_module, monkeypatch)
+    bridge.follow_path(plan())
+    route = bridge._goal_handle
+    route.observe = lambda *a, **k: __import__("adapters.ego_route").ego_route.CONTINUE
+    x = [1.0]
+
+    def moving():
+        x[0] += 0.04  # 0.2 m/s at the 5 Hz flight tick... and 10 Hz EGO tick
+        return {"x": x[0], "y": 2.0, "z": 1.3, "yaw": 0.0}
+
+    bridge.map_pose = moving
+    run_timers(clock, bridge, 2 * EGO_STALL_S, beat="REPLAN_TRAJ")
+    assert "ego_down" not in alert_codes(bridge)
