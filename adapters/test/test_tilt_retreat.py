@@ -319,8 +319,14 @@ def test_a_track_driven_in_reverse_is_not_backed_along():
     assert retreat.status(7) is None
 
 
-def test_the_retreat_stops_where_the_forward_stretch_began():
-    """Forward 0-2 m, reversed to 1.5 m, forward again: only 3.05-1.5 m."""
+def test_backing_over_its_own_forward_track_keeps_the_ground_behind_it():
+    """Forward 0-2 m, reversed back over it to 1.5 m, forward again to 3 m.
+
+    The reverse retraced ground driven forward moments before, so the track
+    is trimmed back to 1.5 m rather than ended there (ground-escape D1,
+    drone-r3 robot_0): all of 0-3 m is forward-driven ground, and the
+    retreat runs to its 2 m bound.
+    """
     retreat = TiltRetreat()
     for i in range(41):
         record(retreat, 0.05 * i, 0.0, deg(2.0), yaw=0.0)
@@ -330,6 +336,40 @@ def test_the_retreat_stops_where_the_forward_stretch_began():
         record(retreat, 1.5 + 0.05 * i, 0.0, deg(2.0), yaw=0.0)
     assert begin(retreat) is None
     robot = Robot()
+    _commands, end = run(retreat, robot, lambda r: 20.0)
+    assert end.outcome == "bounded" and "2.0 m bound" in end.reason
+    assert robot.x == pytest.approx(3.05 - RETREAT_PATH_M, abs=0.08)
+
+
+def test_rocking_on_a_ledge_keeps_the_track_it_drove_forward():
+    """drone-r3 robot_0: rocking 0.15 m back and forth for 20 s laid
+    alternating forward and reversed crumbs, and the retreat found 0.18 m of
+    track (S:424). Backing over its own forward track trims it instead."""
+    retreat = TiltRetreat()
+    for i in range(31):
+        record(retreat, 0.05 * i, 0.0, deg(9.0), yaw=0.0)  # forward 0-1.5 m
+    for _ in range(6):
+        for x in (1.45, 1.4, 1.35):
+            record(retreat, x, 0.01, deg(12.0), yaw=0.05)
+        for x in (1.4, 1.45, 1.5):
+            record(retreat, x, -0.01, deg(9.0), yaw=-0.05)
+    assert all(x <= 1.5 + 1e-9 for x, _y in retreat.track())
+    assert begin(retreat, x=1.5, tilt_deg=10.0) is None
+    assert retreat.path_length() == pytest.approx(1.5, abs=0.02)
+
+
+def test_reversing_off_its_own_track_still_ends_the_track_there():
+    """Reversed 0.3 m beside its forward track: that is ground it never drove
+    forward, so the retreat stops where the reverse began, as before."""
+    retreat = TiltRetreat()
+    for i in range(41):
+        record(retreat, 0.05 * i, 0.0, deg(2.0), yaw=0.0)
+    for i in range(1, 11):
+        record(retreat, 2.0 - 0.05 * i, 0.3, deg(2.0), yaw=0.0)
+    for i in range(1, 31):
+        record(retreat, 1.5 + 0.05 * i, 0.3, deg(2.0), yaw=0.0)
+    assert begin(retreat, y=0.3) is None
+    robot = Robot(y=0.3)
     _commands, end = run(retreat, robot, lambda r: 20.0)
     assert end.outcome == "succeeded" and "end of" in end.reason
     assert robot.x == pytest.approx(1.5, abs=0.08)
@@ -357,6 +397,105 @@ def test_a_track_that_ends_up_ahead_of_the_robot_aborts():
 
 
 # ------------------------------------------------------------------ aborts
+
+
+def test_a_momentary_tilt_spike_holds_then_resumes():
+    """drone-r3 robot_0 rocked between 8° and 15.6°; a spike above its start
+    tilt stops the motion, and the retreat resumes once it passes."""
+    retreat = TiltRetreat()
+    straight_track(retreat)  # driven at 2°
+    assert begin(retreat, tilt_deg=10.0) is None
+    first = retreat.tick(0.2, PoseSample(3.05, 0.0, 0.0, deg(10.0), 0.2))
+    assert first.linear < 0
+    spike = retreat.tick(0.4, PoseSample(3.03, 0.0, 0.0, deg(13.0), 0.4))
+    assert (spike.linear, spike.angular) == (0.0, 0.0)
+    assert retreat.status(7) == "active"
+    still = retreat.tick(0.6, PoseSample(3.03, 0.0, 0.0, deg(13.0), 0.6))
+    assert (still.linear, still.angular) == (0.0, 0.0)
+    resumed = retreat.tick(0.8, PoseSample(3.03, 0.0, 0.0, deg(10.5), 0.8))
+    assert isinstance(resumed, RetreatCommand) and resumed.linear < 0
+
+
+def test_a_tilt_held_above_the_rise_threshold_aborts_after_the_hold():
+    retreat = TiltRetreat()
+    straight_track(retreat)
+    assert begin(retreat, tilt_deg=10.0) is None
+    assert retreat.tick(0.2, PoseSample(3.05, 0.0, 0.0, deg(10.0), 0.2)).linear < 0
+    steps = [
+        retreat.tick(t, PoseSample(3.03, 0.0, 0.0, deg(13.0), t))
+        for t in (0.4, 0.6, 0.8, 1.0, 1.2)
+    ]
+    ends = [s for s in steps if isinstance(s, RetreatEnd)]
+    assert ends and ends[0].outcome == "aborted"
+    assert "tilt rose to 13° from 10°" in ends[0].reason
+    held = steps[: steps.index(ends[0])]
+    assert held and all((s.linear, s.angular) == (0.0, 0.0) for s in held)
+    assert steps.index(ends[0]) == 3  # held 0.6 s, from 0.4 to 1.0
+
+
+def test_the_tilt_its_own_track_was_driven_at_is_not_worsening():
+    """Operator: "trust its own track". It drove these crumbs forward at 14°;
+    backing over them at 14° from a 10° start is not a worsening tilt."""
+    retreat = TiltRetreat()
+    for i in range(61):
+        record(retreat, 0.05 * i, 0.0, deg(14.0 if i < 50 else 9.0))
+    assert begin(retreat, tilt_deg=10.0) is None
+    # 13° for the first 0.2 m (1.3 s): past start + 2°, within the track's 14°.
+    _commands, end = run(retreat, Robot(), lambda r: 13.0 if r.x > 2.85 else 10.0)
+    assert end.outcome == "succeeded", end.reason
+    assert end.retraced_m >= 0.3
+
+
+def test_a_tilt_two_degrees_past_its_own_track_still_aborts():
+    retreat = TiltRetreat()
+    for i in range(61):
+        record(retreat, 0.05 * i, 0.0, deg(14.0 if i < 50 else 9.0))
+    assert begin(retreat, tilt_deg=10.0) is None
+    _commands, end = run(retreat, Robot(), lambda r: 16.4 if r.x < 2.9 else 10.0)
+    assert end.outcome == "aborted" and "tilt rose to 16°" in end.reason
+
+
+def test_trimming_the_track_drops_the_tilt_of_the_ground_it_discarded():
+    """Review finding 2: driven forward at 2° to 3.0 m, then on to 3.2 m at
+    24° (below the 25° limit), then reversed back over its own track to
+    1.6 m at 2°. The trim discards the 24° stretch, so a retreat begun there
+    at 10° holds at once on a 20° sample and aborts if it stays: the retained
+    track was driven at 2°, not 24°."""
+    retreat = TiltRetreat()
+    straight_track(retreat)  # 0-3.0 m at 2°
+    record(retreat, 3.2, 0.0, deg(24.0))
+    for i in range(1, 17):
+        record(retreat, 3.2 - 0.1 * i, 0.0, deg(2.0))  # back to 1.6 m
+    assert all(x <= 1.6 + CRUMB_SPACING_M + 1e-9 for x, _y in retreat.track())
+    assert begin(retreat, x=1.6, tilt_deg=10.0) is None
+    steps = [
+        retreat.tick(t, PoseSample(1.6, 0.0, 0.0, deg(20.0), t))
+        for t in (0.2, 0.4, 0.6, 0.8, 1.0)
+    ]
+    assert isinstance(steps[0], RetreatCommand)
+    assert (steps[0].linear, steps[0].angular) == (0.0, 0.0)
+    ends = [s for s in steps if isinstance(s, RetreatEnd)]
+    assert ends and ends[0].outcome == "aborted"
+    assert "tilt rose to 20° from 10°" in ends[0].reason
+    held = steps[: steps.index(ends[0])]
+    assert all((s.linear, s.angular) == (0.0, 0.0) for s in held)
+
+
+def test_a_retreat_consuming_its_track_drops_the_tilt_of_the_ground_it_passed():
+    """The same invariant where a finished retreat trims the crumbs it backed
+    over: the 24° its connector was driven at goes with them."""
+    retreat = TiltRetreat()
+    straight_track(retreat)  # 0-3.0 m at 2°
+    record(retreat, 3.05, 0.0, deg(24.0))  # the connector past the last crumb
+    assert begin(retreat, tilt_deg=10.0) is None
+    robot = Robot()
+    _commands, end = run(retreat, robot, lambda r: 10.0)
+    assert end.outcome == "succeeded" and robot.x < 2.8
+    assert all(x <= robot.x + CRUMB_SPACING_M for x, _y in retreat.track())
+    assert begin(retreat, now=10.0, x=robot.x, yaw=robot.yaw, tilt_deg=10.0) is None
+    hold = retreat.tick(10.2, PoseSample(robot.x, robot.y, robot.yaw, deg(20.0), 10.2))
+    assert isinstance(hold, RetreatCommand)
+    assert (hold.linear, hold.angular) == (0.0, 0.0)
 
 
 def test_a_tilt_rising_two_degrees_above_the_start_aborts():
@@ -1591,6 +1730,36 @@ def test_admitting_a_retreat_clears_an_outstanding_wedge_escape(sim_module, cloc
     assert _twists(bridge) == []
 
 
+def test_a_recovery_route_retires_the_wedge_escape(sim_module, clock):
+    """drone-r3 robot_2 (S:853-860): a level 105 armed the wedge escape, and
+    its -0.15 m/s kept going while the replacement FollowPath route drove
+    forward. The two fought for 8.7 s around the start pose, and the escape
+    then reported "no progress ... against real geometry". One motion owner:
+    the replacement route retires the escape, as it does a tilt retreat."""
+    from test_tilt_guard import _exploring, _sim_attitude
+
+    bridge, explorer, execute, new_handle = _exploring(sim_module)
+    bridge._clear_escape = sim_module.RobotBridge._clear_escape.__get__(bridge)
+    _sim_attitude(bridge)
+    bridge._finish_goal(
+        "failed",
+        bridge._goal_generation,
+        reason="Failed to make progress; error_code=105",
+    )
+    assert bridge._escape_from is not None
+    explorer.tick()
+    explorer.replan_client.call_async.return_value.set_result(
+        NS(success=True, message="")
+    )
+    bridge.pub_cmd.publish.reset_mock()
+    execute(3, new_handle())
+    assert bridge._escape_from is None
+    assert bridge.mode == "nav"
+    bridge.pub_cmd.publish.reset_mock()
+    bridge.escape_tick()
+    assert _twists(bridge) == []
+
+
 def test_terminal_status_is_never_seen_before_the_terminal_reason(sim_module, clock):
     """A planner reading 'terminal' must also read the terminal failure."""
     import threading
@@ -2639,3 +2808,175 @@ def test_pad_reach_is_per_disc_and_inside_can_retreat_outward():
     assert _zone_violation([(1.1, 0), (1.0, 0)], pad, 1.0) == 1
     # Old two-coordinate terrain entries retain their global reach.
     assert _zone_violation([(3.0, 0), (2.3, 0)], [(0.0, 0.0)], 1.0) is None
+
+
+# ------------------- outward-only escape from its own zone (ground-escape ii)
+
+
+def _no_path_inside_a_zone(explorer, stamp_ns=3_000_000_000):
+    """MGG's PCI answers the replacement request with "no path; retrying"."""
+    import json
+
+    explorer.replan_client.call_async.return_value.set_result(
+        NS(success=True, message="")
+    )
+    explorer.terrain_exclusions.robot_inside_zone.return_value = True
+    explorer.on_status(
+        NS(
+            data=json.dumps(
+                {
+                    "stamp_ns": stamp_ns,
+                    "state": "waiting",
+                    "reason": "planner returned no path; retrying automatically "
+                    "in 8.0 s",
+                }
+            )
+        )
+    )
+
+
+def _drive_retreat(bridge, explorer, clock, generation, x, pitch_of):
+    """Follow the bridge's retreat commands along +x until it ends."""
+    xs = [x]
+    for _ in range(200):
+        clock[0] += 0.2
+        bridge.pub_cmd.publish.reset_mock()
+        bridge.session_state_tick()
+        explorer.tick()
+        if bridge.tilt_retreat_status(generation) != "active":
+            return x, xs
+        (command,) = _twists(bridge)
+        x += command.linear.x * 0.2
+        xs.append(x)
+        _tf(bridge, x, pitch_deg=pitch_of(x))
+    raise AssertionError("the retreat never ended")
+
+
+def test_robot_0_backs_out_of_its_own_zone_when_mgg_finds_no_path(sim_module, clock):
+    """drone-r3 robot_0 (S:427-575): its tilt retreat ended at once, MGG found
+    "no straight departure" from inside its own zone (M:200 on), and it waited
+    eight 15 s windows, blocked. Now, when a window ends with MGG still finding
+    no path, the robot backs out of its own zone along its own track,
+    outward only, before the next window."""
+    bridge, explorer = _exploring_with_retreat(sim_module)
+    _recorded_zone(explorer.terrain_exclusions, ())
+    generation = bridge._goal_generation
+    _climb(bridge, clock)
+    _controller_failure(sim_module, bridge, NS(error_code=105))
+    assert bridge.tilt_retreat_status(generation) == "active"
+    own = explorer.terrain_exclusions.last_trip_zone[:2]
+    explorer.tick()
+    # The tilt stays 5° past its track's for longer than the hold: aborted.
+    for _ in range(5):
+        clock[0] += 0.2
+        _tf(bridge, 2.5, pitch_deg=-16.0)
+        bridge.session_state_tick()
+    assert bridge.tilt_retreat_status(generation) == "aborted"
+    clock[0] += 0.2
+    _tf(bridge, 2.5, pitch_deg=-11.0)
+    explorer.tick()
+    explorer.replan_client.call_async.assert_called_once()
+    _no_path_inside_a_zone(explorer)
+
+    clock[0] += explorer.controller_replan_deadline_s + 0.1
+    _tf(bridge, 2.5, pitch_deg=-11.0)
+    explorer.tick()
+    assert bridge.tilt_retreat_status(generation) == "active"
+    assert explorer.active and explorer.no_go_retry_windows == 0
+    assert any(
+        "zone escape: backing out of its own no-go zone" in l for l in _logged(bridge)
+    )
+    x, xs = _drive_retreat(
+        bridge,
+        explorer,
+        clock,
+        generation,
+        2.5,
+        lambda x: -11.0 * min(1.0, max(0.0, x - 2.0) / 0.5),
+    )
+    assert bridge.tilt_retreat_status(generation) == "succeeded"
+    assert any("clear of its own no-go zone" in l for l in _logged(bridge))
+    assert math.dist((x, 0.0), own) > 2.2
+    distances = [math.dist((v, 0.0), own) for v in xs]
+    assert all(b >= a - 1e-9 for a, b in zip(distances, distances[1:])), "outward"
+    assert explorer.active and explorer.status == "waiting"
+    explorer.replan_client.call_async.assert_called_once()  # PCI retries itself
+
+
+def test_the_zone_escape_never_closes_on_its_own_zone(sim_module, clock):
+    """Its track leads back toward its own zone's centre: no escape, no
+    motion; the bounded wait for MGG goes on as before."""
+    from test_route_progress import _sim_tick
+
+    bridge, explorer = _exploring_with_retreat(sim_module)
+    generation = bridge._goal_generation
+    for i in range(41):  # driven along -x from 2.5 to 0.5 ...
+        clock[0] += 0.05
+        _tf(bridge, 2.5 - 0.05 * i, yaw=math.pi)
+        _sim_tick(bridge)
+    # ... with its own (wedge-like) zone behind it, at 2.0: reversing closes on it.
+    explorer.terrain_exclusions.last_trip_zone = (2.0, 0.0, 0.2)
+    _zone_source(explorer.terrain_exclusions, [(2.0, 0.0, 0.2)])
+    bridge._finish_goal("failed", generation, reason="error_code=104")
+    explorer.tick()
+    _no_path_inside_a_zone(explorer)
+    clock[0] += explorer.controller_replan_deadline_s + 0.1
+    _tf(bridge, 0.5, yaw=math.pi)
+    bridge.pub_cmd.publish.reset_mock()
+    explorer.tick()
+    assert bridge.tilt_retreat_status(generation) is None
+    assert any("no zone escape" in l for l in _logged(bridge))
+    assert explorer.no_go_retry_windows == 1
+    bridge.session_state_tick()
+    assert not [c for c in _twists(bridge) if c.linear.x or c.angular.z]
+
+
+def test_a_level_robot_backs_out_of_its_own_wedge_exclusion(sim_module, clock):
+    """ground-escape D3 + ii: a wedge exclusion is its own zone too. MGG
+    finds no path out of it: it backs out along its track, outward only."""
+    from adapters.scouting_exclusions import ScoutingExclusions
+    from test_route_progress import _sim_tick
+
+    bridge, explorer = _exploring_with_retreat(sim_module)
+    generation = bridge._goal_generation
+    for i in range(41):
+        clock[0] += 0.05
+        _tf(bridge, 0.5 + 0.05 * i)
+        _sim_tick(bridge)
+    import threading
+
+    exclusions = ScoutingExclusions.__new__(ScoutingExclusions)
+    exclusions.lock = threading.RLock()
+    exclusions.frame = "r0/odom"
+    exclusions.clock = lambda: clock[0]
+    exclusions.sites = (((3.0, 0.0, 0.2, 1.0), clock[0] + 300.0),)
+    explorer.scouting_exclusions = bridge._scouting_exclusions = exclusions
+    explorer.frame = "r0/odom"  # the planning frame, as in simulation
+    bridge._finish_goal("failed", generation, reason="error_code=104")
+    explorer.tick()
+    import json
+
+    explorer.replan_client.call_async.return_value.set_result(
+        NS(success=True, message="")
+    )
+    explorer.terrain_exclusions.robot_inside_zone.return_value = False
+    explorer.on_status(
+        NS(
+            data=json.dumps(
+                {
+                    "stamp_ns": 3_000_000_000,
+                    "state": "waiting",
+                    "reason": "planner returned no path; retrying automatically "
+                    "in 8.0 s",
+                }
+            )
+        )
+    )
+    clock[0] += explorer.controller_replan_deadline_s + 0.1
+    _tf(bridge, 2.5)
+    explorer.tick()
+    assert bridge.tilt_retreat_status(generation) == "active"
+    x, xs = _drive_retreat(bridge, explorer, clock, generation, 2.5, lambda x: 0.0)
+    assert bridge.tilt_retreat_status(generation) == "succeeded"
+    assert math.dist((x, 0.0), (3.0, 0.0)) >= 1.0
+    assert x > 1.5, "stops once clear of the 1.0 m disc, not at the 2 m bound"

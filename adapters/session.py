@@ -50,7 +50,10 @@ def _emit(bridge: Any, level: str, message: str) -> None:
 
 
 # The operator's command types (dispatch_command): each takes a drone over
-# from its automatic recovery. Nothing else does.
+# from its automatic recovery, and bumps the bridge's operator_generation
+# (note_operator_generation). Nothing else does: camera queries
+# (project_pixel, project_pixel_arm), server broadcasts (pad_exclusions) and
+# protocol messages (hello_ack) neither move the robot nor take it over.
 OPERATOR_COMMAND_TYPES = frozenset(
     {
         "stop",
@@ -63,6 +66,18 @@ OPERATOR_COMMAND_TYPES = frozenset(
         "set_mode",
     }
 )
+
+
+def note_operator_generation(bridge: Any) -> None:
+    """One operator command arrived: bump ``bridge.operator_generation``
+    under the goal lock. Whatever acts on the robot by itself (a zone-expiry
+    restart) snapshots it and stands only while it is unchanged, so any
+    operator command cancels it, refused, malformed or not (ground-escape
+    re-review r3). Only dispatch_command calls this; the adapter's own
+    calls never do."""
+    with getattr(bridge, "_goal_lock", nullcontext()):
+        current = getattr(bridge, "operator_generation", 0)
+        bridge.operator_generation = (current if type(current) is int else 0) + 1
 
 
 def _starts_exploring(msg: dict[str, Any]) -> bool:
@@ -218,6 +233,11 @@ async def dispatch_command(
         # messages (hello_ack on every reconnect) and unknown types are no
         # takeover (review r5 I1).
         _call(bridge, "note_operator_command", kind, _starts_exploring(msg))
+        # Then, before any validation or early return: a refused or
+        # malformed operator command still cancels what the robot does by
+        # itself. After the drone's lock-free takeover note, which must not
+        # wait for a goal-lock holder (review r6 I1, drone lane).
+        note_operator_generation(bridge)
     if not command_matches_map_epoch(bridge, msg):
         _emit(
             bridge,

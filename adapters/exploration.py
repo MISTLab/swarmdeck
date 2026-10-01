@@ -15,6 +15,14 @@ import threading
 import time
 
 from adapters.navigation_result import is_recoverable_controller_failure
+from adapters.wedge_sites import (
+    AERIAL_ROBOT_TYPES,
+    WEDGE_EXCLUSION_MAX,
+    WEDGE_EXCLUSION_REACH_M,
+    WEDGE_EXCLUSION_TTL_S,
+    WedgeSites,
+    wedge_exclusion_centre,
+)
 from adapters.peer_separation import (
     DEFAULT_PRIORITY_WAIT_MAX_S,
     DEFAULT_YIELD_HOLD_S,
@@ -63,6 +71,11 @@ def is_unflown_route_refusal(reason) -> bool:
 # MGG PCI's status while it retries a plan that found nothing, e.g. "planner
 # returned no path; retrying automatically in 1.0 s".
 NO_PATH_REASON = re.compile(r"\bno path\b.*\bretrying\b", re.IGNORECASE)
+
+# A session that ends locally exhausted or blocked within reach of one of the
+# robot's own zones explores again this long after that zone expires, once
+# the zone set without it has reached MGG (drone-r3 robot_1), seconds.
+ZONE_EXPIRY_RESTART_MARGIN_S = 1.0
 
 # XY displacement driven on recovery replacement paths that counts as
 # progress: it resets the peer stops. Movement attempts reset only on a controller success, so this
@@ -470,6 +483,12 @@ class MggExploration:
         from adapters.terrain_exclusions import shared_terrain_exclusions
 
         self.terrain_exclusions = shared_terrain_exclusions(bridge, config)
+        from adapters.scouting_exclusions import shared_scouting_exclusions
+
+        # This robot's own geometry-wedged sites (adapters/wedge_sites.py),
+        # excluded from its exploration alone.
+        self.scouting_exclusions = shared_scouting_exclusions(bridge)
+        self.wedge_sites = WedgeSites()
         self.coordinator = None
         if config.get("peer_coordination", False):
             from adapters.peer_coordination import PeerCoordinator
@@ -623,6 +642,7 @@ class MggExploration:
     def start(self):
         if self.active:
             return
+        self.zone_restart = None
         self.reason = None
         if any(
             future is not None and not future.done()
@@ -727,7 +747,30 @@ class MggExploration:
         as such; AWAIT_PLANNER_END, MGG's empty path (the end is its status,
         to come); or MGG's whole end (status, reason, True), recorded even
         after an empty path. The record, the end count and the flags change
-        in one step, before anything that can block."""
+        in one step, before anything that can block.
+
+        The whole ending transition (whether the session ended, the cancel,
+        the ownership snapshot) runs under the bridge goal lock, outermost,
+        as an operator takeover does (goal lock, then this stop, then
+        _end_lock): an operator command lands before it, and the session has
+        no end to restart from, or after it, and cancels the restart
+        (ground-escape re-review r2). Only the zone-expiry lookup of a
+        restart runs after it; publishing and starting the restart
+        revalidate under the goal lock."""
+        with self.bridge._goal_lock:
+            restart = self._end_session(
+                notify_planner=notify_planner,
+                status=status,
+                cancel_navigation=cancel_navigation,
+                end=end,
+                fresh=fresh,
+            )
+        if restart is not None:
+            self._schedule_zone_restart(*restart)
+
+    def _end_session(self, *, notify_planner, status, cancel_navigation, end, fresh):
+        """stop()'s transition, under the goal lock; returns the restart to
+        schedule as (status, session generation, goal generation), or None."""
         if self.active:
             # A tilt retreat serves this session's recovery; it stops, with
             # a zero Twist, before the session reports its outcome.
@@ -793,6 +836,120 @@ class MggExploration:
             if cancel_navigation:
                 self.bridge.cancel_goal()
                 self.bridge.drive(0.0, 0.0)
+        self.zone_restart = None
+        if (was_active or awaited) and status in ("locally_exhausted", "blocked"):
+            # Snapshotted inside the transition: a later stop or start (an
+            # operator takeover) moves the session generation, a later goal
+            # the bridge's, and any operator command at all the operator
+            # generation (session.note_operator_generation).
+            return (
+                status,
+                self.generation,
+                self.bridge._goal_generation,
+                self._operator_generation(),
+            )
+        return None
+
+    def _operator_generation(self):
+        """The bridge's operator-command count (session.note_operator_generation);
+        0 for a bridge no operator command has reached."""
+        return getattr(self.bridge, "operator_generation", 0)
+
+    def _schedule_zone_restart(
+        self, status, ended_generation, goal_generation, operator_generation
+    ):
+        """Explore again when the robot's own zone it ended beside expires.
+
+        drone-r3 robot_1 (M:1962): stopped 2.1 m from its own tilt-trip zone
+        and facing it, MGG's grid kept 3 vertices and the session ended
+        locally exhausted; the zone expired 7 min later and nothing
+        re-planned. Supervisor ruling: a ground robot whose session ends
+        locally exhausted or blocked within reach of one of its own zones in
+        force (a trip zone or a wedge exclusion) starts exploring again
+        ZONE_EXPIRY_RESTART_MARGIN_S after the first of them expires, once,
+        unless anything else (an operator command, a goal, a start or stop)
+        happens first.
+
+        ``ended_generation``, ``goal_generation`` and ``operator_generation``
+        are the session, goal and operator-command generations this end left
+        behind. The restart is published, under the goal lock operator
+        commands take, only while all three are still current, and starts
+        only while the goal and operator generations still are: any operator
+        command (set_mode and a refused Explore included) landing while the
+        expiries are read or before the expiry cancels it (ground-escape
+        re-reviews), never becomes its owner.
+        """
+        if getattr(self.bridge, "robot_type", None) in AERIAL_ROBOT_TYPES:
+            return
+        here = self._robot_xy()
+        if here is None:
+            return
+        expiries = []
+        for source, name in (
+            (self.terrain_exclusions, "own_zone_expiries"),
+            (getattr(self, "scouting_exclusions", None), "expiries_near"),
+        ):
+            read = getattr(source, name, None)
+            try:
+                values = [float(v) for v in read(*here)] if callable(read) else []
+            except (TypeError, ValueError):
+                continue
+            expiries.extend(v for v in values if math.isfinite(v) and v > 0.0)
+        if not expiries:
+            return
+        delay = min(expiries) + ZONE_EXPIRY_RESTART_MARGIN_S
+        with self.bridge._goal_lock:
+            if (
+                self.active
+                or self.generation != ended_generation
+                or self.bridge._goal_generation != goal_generation
+                or self._operator_generation() != operator_generation
+            ):
+                return  # Something else has the robot now.
+            self.zone_restart = (
+                time.monotonic() + delay,
+                goal_generation,
+                operator_generation,
+            )
+            self.bridge.node.get_logger().info(
+                f"[{self.bridge.id}] exploration: {status} within reach of its "
+                f"own no-go zone; exploring again when it expires, in {delay:.0f} s"
+            )
+
+    def _zone_restart_tick(self, now):
+        """Start the restart _schedule_zone_restart scheduled, when due."""
+        restart = getattr(self, "zone_restart", None)
+        if restart is None or self.active:
+            return
+        due, generation, operator_generation = restart
+        if (
+            generation != self.bridge._goal_generation
+            or operator_generation != self._operator_generation()
+        ):
+            self.zone_restart = None  # Something else has the robot now.
+            return
+        if now < due or any(
+            future is not None and not future.done()
+            for future in (self.pending, self.pending_stop)
+        ):
+            return
+        # An operator Stop or goal (dispatched under the goal lock) may have
+        # landed since the check above: revalidate the restart and start in
+        # one goal-lock critical section, so start() never cancels it.
+        with self.bridge._goal_lock:
+            if (
+                self.zone_restart is not restart
+                or self.active
+                or generation != self.bridge._goal_generation
+                or operator_generation != self._operator_generation()
+            ):
+                return
+            self.zone_restart = None
+            self.bridge.node.get_logger().info(
+                f"[{self.bridge.id}] exploration: its own no-go zone expired; "
+                "exploring again"
+            )
+            self.start()
 
     def tick(self):
         # A planner restart can orphan a DDS request forever. Retire expired
@@ -936,6 +1093,7 @@ class MggExploration:
             future, self.pending_stop = self.pending_stop, None
             self.stop_client.remove_pending_request(future)
             future.cancel()
+        self._zone_restart_tick(now)
 
     def _check_controller_result(self, now):
         if not self.active or self.executing_plan is None:
@@ -1002,6 +1160,8 @@ class MggExploration:
             return
         if tilted:
             self._record_trip()
+        elif not yielding and is_physical_no_progress_failure(failure_reason):
+            self._remember_wedge(now)
         self.executing_plan = None
         self.executing_goal_generation = None
         if self.coordinator is not None:
@@ -1169,6 +1329,14 @@ class MggExploration:
             self._stop_without_motion(status="blocked")
             return
         if now >= self.controller_replan_deadline and self._retrying_without_path():
+            if not self.controller_replan_peer_stop and self._begin_zone_escape():
+                # The bridge backs the robot out of its own zone along its
+                # own track (drone-r3 robot_0); MGG's retry plans from where
+                # that ends, in a fresh window.
+                self.controller_replan_deadline = (
+                    now + self.controller_replan_deadline_s
+                )
+                return
             # Run 9 (robot_0, 11:21): standing inside a tilt-trip zone on a
             # slope, MGG found no path and PCI retried after 1, 4 and 8 s;
             # this deadline stopped the session in between. So the recovery
@@ -1304,6 +1472,50 @@ class MggExploration:
         self._restart_recovery_progress()
         self.recovery_stint_start = self.recovery_stint_last = here
 
+    def _remember_wedge(self, now):
+        """A level physical no-progress failure of a ground robot; the
+        second at one site excludes it from this robot's own exploration
+        (adapters/wedge_sites.py, drone-r3 robot_2)."""
+        exclusions = getattr(self, "scouting_exclusions", None)
+        if (
+            exclusions is None
+            or getattr(self.bridge, "robot_type", None) in AERIAL_ROBOT_TYPES
+        ):
+            return
+        read = getattr(self.bridge, "_route_progress_pose", None)
+        try:
+            pose = read(self.frame) if callable(read) else None
+        except Exception:
+            pose = None
+        here = _planar_xy(pose)
+        if here is None:
+            return
+        sites = getattr(self, "wedge_sites", None)
+        if sites is None:
+            sites = self.wedge_sites = WedgeSites()
+        if not sites.failed(now, *here):
+            return
+        centre = wedge_exclusion_centre(pose)
+        if centre is None:
+            return
+        if (
+            exclusions.record_failed_site(
+                centre,
+                WEDGE_EXCLUSION_REACH_M,
+                self.frame,
+                WEDGE_EXCLUSION_TTL_S,
+                limit=WEDGE_EXCLUSION_MAX,
+            )
+            is True
+        ):
+            self.bridge.node.get_logger().warning(
+                f"[{self.bridge.id}] exploration: wedged twice at "
+                f"({here[0]:.2f}, {here[1]:.2f}); its exploration avoids "
+                f"({centre[0]:.2f}, {centre[1]:.2f}) within "
+                f"{WEDGE_EXCLUSION_REACH_M:.1f} m for "
+                f"{WEDGE_EXCLUSION_TTL_S:.0f} s"
+            )
+
     def _record_trip(self):
         """Record the terrain trip, unless the bridge already has.
 
@@ -1350,7 +1562,8 @@ class MggExploration:
         )
 
     def _retrying_without_path(self):
-        """MGG retries no path after a peer stop or inside a no-go zone."""
+        """MGG retries no path after a peer stop or inside a no-go zone
+        (a terrain zone, a pad, or one of this robot's wedge exclusions)."""
         return bool(
             self.awaiting_replan_path
             and self.status == "waiting"
@@ -1359,8 +1572,36 @@ class MggExploration:
             and (
                 self.controller_replan_peer_stop
                 or self.terrain_exclusions.robot_inside_zone() is True
+                or self._inside_own_exclusion()
             )
         )
+
+    def _inside_own_exclusion(self):
+        """Whether the robot stands inside one of its own wedge exclusions."""
+        live = getattr(getattr(self, "scouting_exclusions", None), "live_sites", None)
+        here = self._robot_xy()
+        if not callable(live) or here is None:
+            return False
+        try:
+            return any(
+                math.dist(here, (float(d[0]), float(d[1]))) <= float(d[3])
+                for d in live()
+            )
+        except (IndexError, TypeError, ValueError):
+            return False
+
+    def _begin_zone_escape(self):
+        """Ask the bridge to back the robot out of its own zone (outward
+        only, along its own track); True when that started."""
+        begin = getattr(self.bridge, "begin_zone_escape", None)
+        generation = self.controller_goal_generation
+        if (
+            not callable(begin)
+            or type(generation) is not int
+            or generation != self.bridge._goal_generation
+        ):
+            return False
+        return begin(generation) is True
 
     def _clear_controller_replan(self):
         self.controller_replan_generation = -1

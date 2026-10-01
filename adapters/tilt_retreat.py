@@ -20,7 +20,10 @@ these bounds:
   retreat, and a retreat never starts more than ``TRACK_GAP_M`` from the
   newest crumb (ground driven over the limit is never bridged). Each crumb keeps the heading and whether the robot drove
   forward to it: only forward driving is retraced in reverse, never a
-  stretch the robot reversed along, nor a track it has turned more than
+  stretch the robot reversed along off its track (reversing back over its
+  own forward track within ``RETRACE_TOLERANCE_M`` trims the track back to
+  that point instead: drone-r3 robot_0, rocking on a ledge), nor a track it
+  has turned more than
   ``MAX_HEADING_CHANGE_DEG`` away from since its last crumb. A gap wider than ``TRACK_GAP_M`` between the last crumb and
   the next level pose (a teleport, a map reset, a stretch driven over the
   limit) restarts it.
@@ -33,8 +36,13 @@ these bounds:
   the end of its track below the limit. Stopping at the
   ``RETREAT_PATH_M`` bound with older crumbs left is outcome ``bounded``
   below the limit (a planner replans as after success) and an abort at or
-  above it. It aborts (stops) on a
-  tilt ``TILT_RISE_ABORT_DEG`` above its start, no progress along the track for
+  above it. A tilt more than ``TILT_RISE_ABORT_DEG`` above the worse of
+  its start and the highest tilt its own track was driven at (each crumb
+  keeps it; trimming the track drops the tilt of what it discards) holds
+  the robot still, and aborts it once that has lasted
+  ``TILT_RISE_HOLD_S``: drone-r3 robot_0's retreat aborted on a 10° to 13°
+  rise in its first 3 cm, over a track it had driven at up to 15.6°. It
+  aborts (stops) on no progress along the track for
   ``NO_PROGRESS_S``, contact, a peer within ``PEER_CLEARANCE_M`` of the next
   crumb, ``TIMEOUT_S`` in all, or the end of its track still past the limit.
   Pose and attitude arrive together as one ``PoseSample``; one older than
@@ -112,7 +120,14 @@ LOOKAHEAD_M = 0.25
 MAX_CURVATURE = 1.0  # 1/m
 SUCCESS_TILT_DEG = 15.0
 SUCCESS_MIN_RETRACED_M = 0.3
+# The tilt may rise this far above the worst of its start and the tilt its
+# own track was driven at; above that the retreat holds still, and aborts
+# once it has stayed above for TILT_RISE_HOLD_S (ground-escape D2).
 TILT_RISE_ABORT_DEG = 2.0
+TILT_RISE_HOLD_S = 0.6
+# A reversing sample this near the forward-driven track backs over it: the
+# track is trimmed back to it rather than ended (ground-escape D1), metres.
+RETRACE_TOLERANCE_M = 0.15
 NO_PROGRESS_S = 3.0
 # Less than this much further along the track in NO_PROGRESS_S is no progress.
 PROGRESS_M = 0.02
@@ -196,13 +211,15 @@ class Crumb(NamedTuple):
     """A recorded pose, and whether the robot drove forward to reach it.
 
     ``forward`` is None for the first crumb of a track, which has no
-    predecessor to have driven from.
+    predecessor to have driven from. ``tilt`` (radians) is the highest tilt
+    sampled on the way from the previous crumb to this one.
     """
 
     x: float
     y: float
     yaw: float
     forward: bool | None
+    tilt: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -382,6 +399,8 @@ class TiltRetreat:
         self._jump: float | None = None
         # The newest sample, published only once its continuity is judged.
         self._latest: PoseSample | None = None
+        # The highest tilt recorded since the newest crumb (radians).
+        self._tilt_peak = 0.0
 
     # -------------------------------------------------------- breadcrumbs
 
@@ -409,21 +428,28 @@ class TiltRetreat:
                 return
             here = (float(x), float(y))
             yaw = float(sample.yaw)
+            tilt = float(tilt)
             if not self._track:
-                self._track.append(Crumb(*here, yaw, None))
+                self._track.append(Crumb(*here, yaw, None, tilt))
+                self._tilt_peak = tilt
                 return
             last = self._track[-1]
             moved = math.dist(last[:2], here)
             if moved > TRACK_GAP_M:
                 self._clear_track()
-                self._track.append(Crumb(*here, yaw, None))
+                self._track.append(Crumb(*here, yaw, None, tilt))
+                self._tilt_peak = tilt
                 return
+            self._tilt_peak = max(self._tilt_peak, tilt)
             if moved < CRUMB_SPACING_M:
                 return
             along = (here[0] - last.x) * math.cos(yaw) + (here[1] - last.y) * math.sin(
                 yaw
             )
-            self._track.append(Crumb(*here, yaw, along >= 0.0))
+            if along < 0.0 and self._retrace(here, tilt):
+                return
+            self._track.append(Crumb(*here, yaw, along >= 0.0, self._tilt_peak))
+            self._tilt_peak = tilt
             self._track_length += moved
             while len(self._track) > 1 and self._track_length > TRACK_LENGTH_M:
                 oldest = self._track.popleft()
@@ -447,6 +473,58 @@ class TiltRetreat:
         self._track.clear()
         self._track_length = 0.0
         self._track_epoch += 1
+        self._tilt_peak = 0.0
+
+    def _retrace(self, here, tilt) -> bool:
+        """Trim the track back to ``here``, reversing over its own forward
+        track; False when ``here`` is off every forward-driven stretch.
+        ``tilt`` is this sample's: the only evidence left for the connector
+        from the new newest crumb to ``here`` (see ``_trimmed``).
+
+        drone-r3 robot_0 rocked 0.15 m back and forth on a ledge for 20 s:
+        each reverse laid a reversed crumb, and the retreat, which never
+        backs along a reversed stretch, found 0.18 m of track. Ground the
+        robot backs over within RETRACE_TOLERANCE_M of a stretch it drove
+        forward is that stretch: the crumbs ahead of it are dropped, so the
+        track stays forward-driven ground only. Under the lock.
+        """
+        best = None
+        for k in range(len(self._track) - 1):
+            a, b = self._track[k], self._track[k + 1]
+            if b.forward is not True:
+                continue
+            dx, dy = b.x - a.x, b.y - a.y
+            length_sq = dx * dx + dy * dy
+            t = (
+                0.0
+                if length_sq <= 0.0
+                else max(
+                    0.0,
+                    min(1.0, ((here[0] - a.x) * dx + (here[1] - a.y) * dy) / length_sq),
+                )
+            )
+            distance = math.dist(here, (a.x + t * dx, a.y + t * dy))
+            if distance <= RETRACE_TOLERANCE_M and (best is None or distance < best[0]):
+                best = (distance, k, t)
+        if best is None:
+            return False
+        _distance, k, t = best
+        self._trimmed(k + 2 if t >= 1.0 - 1e-9 else k + 1, tilt)
+        return True
+
+    def _trimmed(self, keep, tilt) -> None:
+        """Drop the crumbs from ``keep`` on, and the tilt peak driven past
+        them: a retreat's tilt envelope may only use the tilt of the track it
+        backs over and of the connector to the robot (review finding 2: a
+        24° stretch discarded by a trim raised the next retreat's envelope
+        over a track driven at 2°). ``tilt`` restarts that connector's peak:
+        the current sample's, or 0.0 when there is none. Under the lock."""
+        while len(self._track) > keep:
+            self._track.pop()
+        self._track_length = sum(
+            math.dist(a[:2], b[:2]) for a, b in zip(self._track, list(self._track)[1:])
+        )
+        self._tilt_peak = tilt
 
     # ------------------------------------------------------------ retreat
 
@@ -482,7 +560,9 @@ class TiltRetreat:
         far enough along its track to stand beyond ``zone_reach`` of it (a
         tilted controller failure; see ``clear_distance``) and its own pose
         does stand at least ``zone_reach`` from it; short of that it keeps
-        reversing within the usual bound, track end and stops.
+        reversing within the usual bound, track end and stops. A third
+        element of ``clear_of`` is that zone's own reach (a disc), used
+        instead of ``zone_reach`` for it.
         """
         with self._lock:
             if self._active:
@@ -521,9 +601,11 @@ class TiltRetreat:
                 )
             path, crumbs_left = [here], []
             length, bounded = 0.0, False
+            oldest = len(self._track) - 1
             for index in range(len(self._track) - 1, -1, -1):
                 if index < len(self._track) - 1 and not self._track[index + 1].forward:
                     break  # It reversed along the stretch before here.
+                oldest = index
                 crumb = self._track[index][:2]
                 step = math.dist(path[-1], crumb)
                 if step < 0.01:
@@ -547,8 +629,11 @@ class TiltRetreat:
             reach = float(zone_reach)
             success_s = SUCCESS_MIN_RETRACED_M
             clear_centre = None
+            clear_reach = reach
             if clear_of is not None:
-                clear_s = clear_distance(path, arc, clear_of, reach)
+                if len(clear_of) == 3 and _finite(clear_of[2]):
+                    clear_reach = float(clear_of[2])
+                clear_s = clear_distance(path, arc, clear_of, clear_reach)
                 # Never beyond the path: the stop there ends it as before
                 # (``bounded`` at the 2 m bound).
                 success_s = max(success_s, clear_s)
@@ -568,6 +653,7 @@ class TiltRetreat:
             # Where the robot itself must stand beyond ``reach`` of: the
             # track's projection allows MAX_TRACK_ERROR_M of slide (r0 P1).
             self._clear_centre = clear_centre
+            self._clear_reach = clear_reach
             self._stop_s, self._stop_kind = stop_s, stop_kind
             self._begun_epoch = self._track_epoch
             self._generation = generation
@@ -578,6 +664,14 @@ class TiltRetreat:
             # ``at`` of the sample that authorized the last non-zero command.
             self._authorized_at = None
             self._start_tilt = float(tilt)
+            # The worst tilt it may meet backing over its own track: what it
+            # was driven forward at (operator: "trust its own track").
+            self._tilt_envelope = max(
+                self._start_tilt,
+                self._tilt_peak,
+                *(self._track[k].tilt for k in range(oldest + 1, len(self._track))),
+            )
+            self._rise_since = None
             self._limit, self._terminal = float(limit), float(terminal)
             self._active = True
             return None
@@ -659,13 +753,6 @@ class TiltRetreat:
                 f"{math.degrees(self._terminal):.0f}° terminal limit",
                 tilt,
             )
-        if tilt > self._start_tilt + math.radians(TILT_RISE_ABORT_DEG):
-            return self._end(
-                "aborted",
-                f"tilt rose to {math.degrees(tilt):.0f}° from "
-                f"{math.degrees(self._start_tilt):.0f}°",
-                tilt,
-            )
         if contact:
             return self._end("aborted", "contact", tilt)
         if zones is None:
@@ -687,7 +774,7 @@ class TiltRetreat:
             and s >= self._success_s
             and (
                 self._clear_centre is None
-                or math.dist(here, self._clear_centre) >= self._zone_reach
+                or math.dist(here, self._clear_centre) >= self._clear_reach
             )
         ):
             return self._end(
@@ -736,6 +823,20 @@ class TiltRetreat:
                     f"a peer robot is within {PEER_CLEARANCE_M:.1f} m of its track",
                     tilt,
                 )
+        if tilt > self._tilt_envelope + math.radians(TILT_RISE_ABORT_DEG):
+            # Worsening, or a spike (rocking, a wheel over a stone): stand
+            # still; it aborts only if the tilt stays up for TILT_RISE_HOLD_S.
+            if self._rise_since is None:
+                self._rise_since = float(now)
+            if float(now) - self._rise_since >= TILT_RISE_HOLD_S - 1e-9:
+                return self._end(
+                    "aborted",
+                    f"tilt rose to {math.degrees(tilt):.0f}° from "
+                    f"{math.degrees(self._start_tilt):.0f}°",
+                    tilt,
+                )
+            return HOLD
+        self._rise_since = None
         command = self._steer(here, float(yaw), s)
         if command is None:
             return self._end("aborted", "its track is no longer behind it", tilt)
@@ -806,13 +907,9 @@ class TiltRetreat:
                 if a <= self._retraced + END_TOLERANCE_M
             ]
             if passed:
-                keep = passed[-1]
-                while len(self._track) > keep:
-                    self._track.pop()
-                self._track_length = sum(
-                    math.dist(a[:2], b[:2])
-                    for a, b in zip(self._track, list(self._track)[1:])
-                )
+                # Nothing the retreat itself drove is evidence: the next
+                # level sample restarts the connector's peak.
+                self._trimmed(passed[-1], 0.0)
         end = RetreatEnd(
             outcome,
             reason,

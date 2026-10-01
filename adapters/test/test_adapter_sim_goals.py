@@ -554,3 +554,34 @@ def test_sim_unknown_monitoring_records_the_affected_goal(
 
     assert bridge._nav_quiet_unknown is True
     assert getattr(bridge, "_nav_quiet_unknown_generation", None) == expected_generation
+
+
+def _goal_lock_held_elsewhere(bridge):
+    """Whether another thread holds ``bridge._goal_lock`` right now."""
+    free = []
+
+    def probe():
+        if bridge._goal_lock.acquire(blocking=False):
+            bridge._goal_lock.release()
+            free.append(True)
+        else:
+            free.append(False)
+
+    thread = threading.Thread(target=probe)
+    thread.start()
+    thread.join(timeout=2.0)
+    return free == [False]
+
+
+def test_stop_ends_exploration_under_the_goal_lock(sim_module):
+    """An internal bridge.stop() ends exploration in the same goal-lock
+    section as the cancel, so a zone-expiry restart (which starts under that
+    lock) can never interleave with it (ground-escape re-review)."""
+    bridge = _bridge(sim_module)
+    held = []
+    bridge.exploration = MagicMock()
+    bridge.exploration.stop.side_effect = lambda: held.append(
+        _goal_lock_held_elsewhere(bridge)
+    )
+    bridge.stop()
+    assert held == [True]
