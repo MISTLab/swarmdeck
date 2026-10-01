@@ -1972,3 +1972,38 @@ def test_holding_over_an_unsafe_pad_lands_nearby_once_the_grace_is_over():
     assert sup.state == LANDING and not sup.holding_home
     assert holds(actions) == [Hold(1.5, 0.0, 1.3, 0.2)]
     assert "trajectory planner down" in codes(sup)["landing_away"].message.lower()
+
+
+def test_a_generation_moved_between_two_ticks_drops_the_route_and_resumes_afresh():
+    """Review r3 #2: an outage and its recovery may both pass between two
+    flight ticks (ticks skipped while a worker held the goal lock). The
+    generation moved: the route goes and the objective resumes from a fresh
+    plan, as for any outage."""
+    sup = supervisor()
+    t = fly(sup)
+    sup.tick(inputs(t + 1, pose=FAR, armed=True, exploring=True, ego_generation=3))
+    actions = sup.tick(
+        inputs(t + 4, pose=FAR, armed=True, exploring=True, ego_generation=6)
+    )
+    assert actions[:2] == [CancelRoute(), StopExploration()]
+    assert actions[-1] == StartExploration()
+    assert "ego_recovered" in codes(sup) and "ego_down" not in codes(sup)
+    assert sup.tick(inputs(t + 4.2, pose=FAR, armed=True, ego_generation=6)) == []
+    sup.operator_return(inputs(t + 5, pose=FAR))
+    sup.tick(inputs(t + 5.2, pose=FAR, armed=True, ego_generation=6))
+    actions = sup.tick(inputs(t + 5.4, pose=FAR, armed=True, ego_generation=7))
+    assert CancelRoute() in actions and actions[-1] == FlyHome()
+
+
+def test_the_generation_seen_on_the_pad_is_no_change_in_flight():
+    sup = supervisor()
+    sup.tick(inputs(0.0, ego_generation=1))
+    sup.tick(inputs(0.2, ego_generation=4))  # landed: just noted
+    sup.takeoff(inputs(0.4, ego_generation=4), True)
+    t = 0.4
+    while sup.state == TAKING_OFF:
+        t += 0.2
+        sup.tick(
+            inputs(t, pose=(0.0, 0.0, GROUND + 1.2, 0.0), armed=True, ego_generation=4)
+        )
+    assert "ego_recovered" not in codes(sup)

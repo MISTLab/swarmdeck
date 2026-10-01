@@ -215,6 +215,10 @@ class FlightInputs:
     # Exploration stopped for the bridge's blocked-exploration retry (a hold
     # or a restart under way): scouting all the same.
     exploration_held: bool = False
+    # EGO's invalidation generation (adapters/ego_health.py), read with
+    # `ego_down`; None without a health monitor. Moved since the last tick,
+    # with EGO up, an outage or restart came and went between two ticks.
+    ego_generation: int | None = None
 
 
 class FlightSupervisor:
@@ -276,6 +280,8 @@ class FlightSupervisor:
         self._ego_resume: str | None = None
         self._ego_paused = ""
         self._ego_recovered_at: float | None = None
+        # The EGO generation at the last tick.
+        self._ego_generation_seen: int | None = None
 
     # ------------------------------------------------------------- queries
 
@@ -618,6 +624,10 @@ class FlightSupervisor:
             else None
         )
         if state == LANDED:
+            # On the pad nothing needs EGO: a generation moved here is no
+            # change once airborne.
+            if inputs.ego_generation is not None:
+                self._ego_generation_seen = inputs.ego_generation
             if self.battery.update_recharge(now):
                 self._clear("recharging")
                 self._relaunch_due = (
@@ -754,9 +764,25 @@ class FlightSupervisor:
         if recovered is not None and now - recovered >= EGO_STABLE_S:
             self._clear("ego_recovered")
             self._ego_recovered_at = None
+        generation, seen = inputs.ego_generation, self._ego_generation_seen
+        moved = generation is not None and seen is not None and generation != seen
+        if generation is not None:
+            self._ego_generation_seen = generation
         reason = inputs.ego_down
         if reason is None:
-            return [] if self._ego_down_since is None else self._ego_back(inputs)
+            if self._ego_down_since is not None:
+                return self._ego_back(inputs)
+            if not moved:
+                return []
+            # An outage or a restart, and EGO back, all between two ticks
+            # (review r3 #2: ticks skip while a worker holds the goal
+            # lock): consumed as any outage, its route dropped, and resumed
+            # only by a fresh submission. The worker's own route, planned
+            # before it, was refused at publication.
+            actions = self._ego_lost(
+                inputs, "an outage or a restart came and went between two ticks"
+            )
+            return actions + self._ego_back(inputs)
         if self._ego_down_since is None:
             return self._ego_lost(inputs, reason)
         if reason != self._ego_down_reason:
