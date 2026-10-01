@@ -2765,3 +2765,175 @@ def test_pad_reach_is_per_disc_and_inside_can_retreat_outward():
     assert _zone_violation([(1.1, 0), (1.0, 0)], pad, 1.0) == 1
     # Old two-coordinate terrain entries retain their global reach.
     assert _zone_violation([(3.0, 0), (2.3, 0)], [(0.0, 0.0)], 1.0) is None
+
+
+# ------------------- outward-only escape from its own zone (ground-escape ii)
+
+
+def _no_path_inside_a_zone(explorer, stamp_ns=3_000_000_000):
+    """MGG's PCI answers the replacement request with "no path; retrying"."""
+    import json
+
+    explorer.replan_client.call_async.return_value.set_result(
+        NS(success=True, message="")
+    )
+    explorer.terrain_exclusions.robot_inside_zone.return_value = True
+    explorer.on_status(
+        NS(
+            data=json.dumps(
+                {
+                    "stamp_ns": stamp_ns,
+                    "state": "waiting",
+                    "reason": "planner returned no path; retrying automatically "
+                    "in 8.0 s",
+                }
+            )
+        )
+    )
+
+
+def _drive_retreat(bridge, explorer, clock, generation, x, pitch_of):
+    """Follow the bridge's retreat commands along +x until it ends."""
+    xs = [x]
+    for _ in range(200):
+        clock[0] += 0.2
+        bridge.pub_cmd.publish.reset_mock()
+        bridge.session_state_tick()
+        explorer.tick()
+        if bridge.tilt_retreat_status(generation) != "active":
+            return x, xs
+        (command,) = _twists(bridge)
+        x += command.linear.x * 0.2
+        xs.append(x)
+        _tf(bridge, x, pitch_deg=pitch_of(x))
+    raise AssertionError("the retreat never ended")
+
+
+def test_robot_0_backs_out_of_its_own_zone_when_mgg_finds_no_path(sim_module, clock):
+    """drone-r3 robot_0 (S:427-575): its tilt retreat ended at once, MGG found
+    "no straight departure" from inside its own zone (M:200 on), and it waited
+    eight 15 s windows, blocked. Now, when a window ends with MGG still finding
+    no path, the robot backs out of its own zone along its own track,
+    outward only, before the next window."""
+    bridge, explorer = _exploring_with_retreat(sim_module)
+    _recorded_zone(explorer.terrain_exclusions, ())
+    generation = bridge._goal_generation
+    _climb(bridge, clock)
+    _controller_failure(sim_module, bridge, NS(error_code=105))
+    assert bridge.tilt_retreat_status(generation) == "active"
+    own = explorer.terrain_exclusions.last_trip_zone[:2]
+    explorer.tick()
+    # The tilt stays 5° past its track's for longer than the hold: aborted.
+    for _ in range(5):
+        clock[0] += 0.2
+        _tf(bridge, 2.5, pitch_deg=-16.0)
+        bridge.session_state_tick()
+    assert bridge.tilt_retreat_status(generation) == "aborted"
+    clock[0] += 0.2
+    _tf(bridge, 2.5, pitch_deg=-11.0)
+    explorer.tick()
+    explorer.replan_client.call_async.assert_called_once()
+    _no_path_inside_a_zone(explorer)
+
+    clock[0] += explorer.controller_replan_deadline_s + 0.1
+    _tf(bridge, 2.5, pitch_deg=-11.0)
+    explorer.tick()
+    assert bridge.tilt_retreat_status(generation) == "active"
+    assert explorer.active and explorer.no_go_retry_windows == 0
+    assert any(
+        "zone escape: backing out of its own no-go zone" in l for l in _logged(bridge)
+    )
+    x, xs = _drive_retreat(
+        bridge,
+        explorer,
+        clock,
+        generation,
+        2.5,
+        lambda x: -11.0 * min(1.0, max(0.0, x - 2.0) / 0.5),
+    )
+    assert bridge.tilt_retreat_status(generation) == "succeeded"
+    assert any("clear of its own no-go zone" in l for l in _logged(bridge))
+    assert math.dist((x, 0.0), own) > 2.2
+    distances = [math.dist((v, 0.0), own) for v in xs]
+    assert all(b >= a - 1e-9 for a, b in zip(distances, distances[1:])), "outward"
+    assert explorer.active and explorer.status == "waiting"
+    explorer.replan_client.call_async.assert_called_once()  # PCI retries itself
+
+
+def test_the_zone_escape_never_closes_on_its_own_zone(sim_module, clock):
+    """Its track leads back toward its own zone's centre: no escape, no
+    motion; the bounded wait for MGG goes on as before."""
+    from test_route_progress import _sim_tick
+
+    bridge, explorer = _exploring_with_retreat(sim_module)
+    generation = bridge._goal_generation
+    for i in range(41):  # driven along -x from 2.5 to 0.5 ...
+        clock[0] += 0.05
+        _tf(bridge, 2.5 - 0.05 * i, yaw=math.pi)
+        _sim_tick(bridge)
+    # ... with its own (wedge-like) zone behind it, at 2.0: reversing closes on it.
+    explorer.terrain_exclusions.last_trip_zone = (2.0, 0.0, 0.2)
+    _zone_source(explorer.terrain_exclusions, [(2.0, 0.0, 0.2)])
+    bridge._finish_goal("failed", generation, reason="error_code=104")
+    explorer.tick()
+    _no_path_inside_a_zone(explorer)
+    clock[0] += explorer.controller_replan_deadline_s + 0.1
+    _tf(bridge, 0.5, yaw=math.pi)
+    bridge.pub_cmd.publish.reset_mock()
+    explorer.tick()
+    assert bridge.tilt_retreat_status(generation) is None
+    assert any("no zone escape" in l for l in _logged(bridge))
+    assert explorer.no_go_retry_windows == 1
+    bridge.session_state_tick()
+    assert not [c for c in _twists(bridge) if c.linear.x or c.angular.z]
+
+
+def test_a_level_robot_backs_out_of_its_own_wedge_exclusion(sim_module, clock):
+    """ground-escape D3 + ii: a wedge exclusion is its own zone too. MGG
+    finds no path out of it: it backs out along its track, outward only."""
+    from adapters.scouting_exclusions import ScoutingExclusions
+    from test_route_progress import _sim_tick
+
+    bridge, explorer = _exploring_with_retreat(sim_module)
+    generation = bridge._goal_generation
+    for i in range(41):
+        clock[0] += 0.05
+        _tf(bridge, 0.5 + 0.05 * i)
+        _sim_tick(bridge)
+    import threading
+
+    exclusions = ScoutingExclusions.__new__(ScoutingExclusions)
+    exclusions.lock = threading.RLock()
+    exclusions.frame = "r0/odom"
+    exclusions.clock = lambda: clock[0]
+    exclusions.sites = (((3.0, 0.0, 0.2, 1.0), clock[0] + 300.0),)
+    explorer.scouting_exclusions = bridge._scouting_exclusions = exclusions
+    explorer.frame = "r0/odom"  # the planning frame, as in simulation
+    bridge._finish_goal("failed", generation, reason="error_code=104")
+    explorer.tick()
+    import json
+
+    explorer.replan_client.call_async.return_value.set_result(
+        NS(success=True, message="")
+    )
+    explorer.terrain_exclusions.robot_inside_zone.return_value = False
+    explorer.on_status(
+        NS(
+            data=json.dumps(
+                {
+                    "stamp_ns": 3_000_000_000,
+                    "state": "waiting",
+                    "reason": "planner returned no path; retrying automatically "
+                    "in 8.0 s",
+                }
+            )
+        )
+    )
+    clock[0] += explorer.controller_replan_deadline_s + 0.1
+    _tf(bridge, 2.5)
+    explorer.tick()
+    assert bridge.tilt_retreat_status(generation) == "active"
+    x, xs = _drive_retreat(bridge, explorer, clock, generation, 2.5, lambda x: 0.0)
+    assert bridge.tilt_retreat_status(generation) == "succeeded"
+    assert math.dist((x, 0.0), (3.0, 0.0)) >= 1.0
+    assert x > 1.5, "stops once clear of the 1.0 m disc, not at the 2 m bound"

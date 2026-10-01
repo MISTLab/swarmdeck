@@ -65,6 +65,12 @@ class ScoutingExclusions:
             self.tick()
         return True
 
+    def live_sites(self):
+        """The (x, y, z, reach) discs in force now, planning frame."""
+        with self.lock:
+            now = self.clock()
+            return tuple(d for d, until in self.sites if until > now)
+
     def clear_failed_sites(self):
         with self.lock:
             self.sites = ()

@@ -1185,6 +1185,14 @@ class MggExploration:
             self._stop_without_motion(status="blocked")
             return
         if now >= self.controller_replan_deadline and self._retrying_without_path():
+            if not self.controller_replan_peer_stop and self._begin_zone_escape():
+                # The bridge backs the robot out of its own zone along its
+                # own track (drone-r3 robot_0); MGG's retry plans from where
+                # that ends, in a fresh window.
+                self.controller_replan_deadline = (
+                    now + self.controller_replan_deadline_s
+                )
+                return
             # Run 9 (robot_0, 11:21): standing inside a tilt-trip zone on a
             # slope, MGG found no path and PCI retried after 1, 4 and 8 s;
             # this deadline stopped the session in between. So the recovery
@@ -1410,7 +1418,8 @@ class MggExploration:
         )
 
     def _retrying_without_path(self):
-        """MGG retries no path after a peer stop or inside a no-go zone."""
+        """MGG retries no path after a peer stop or inside a no-go zone
+        (a terrain zone, a pad, or one of this robot's wedge exclusions)."""
         return bool(
             self.awaiting_replan_path
             and self.status == "waiting"
@@ -1419,8 +1428,36 @@ class MggExploration:
             and (
                 self.controller_replan_peer_stop
                 or self.terrain_exclusions.robot_inside_zone() is True
+                or self._inside_own_exclusion()
             )
         )
+
+    def _inside_own_exclusion(self):
+        """Whether the robot stands inside one of its own wedge exclusions."""
+        live = getattr(getattr(self, "scouting_exclusions", None), "live_sites", None)
+        here = self._robot_xy()
+        if not callable(live) or here is None:
+            return False
+        try:
+            return any(
+                math.dist(here, (float(d[0]), float(d[1]))) <= float(d[3])
+                for d in live()
+            )
+        except (IndexError, TypeError, ValueError):
+            return False
+
+    def _begin_zone_escape(self):
+        """Ask the bridge to back the robot out of its own zone (outward
+        only, along its own track); True when that started."""
+        begin = getattr(self.bridge, "begin_zone_escape", None)
+        generation = self.controller_goal_generation
+        if (
+            not callable(begin)
+            or type(generation) is not int
+            or generation != self.bridge._goal_generation
+        ):
+            return False
+        return begin(generation) is True
 
     def _clear_controller_replan(self):
         self.controller_replan_generation = -1

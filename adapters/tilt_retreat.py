@@ -548,7 +548,9 @@ class TiltRetreat:
         far enough along its track to stand beyond ``zone_reach`` of it (a
         tilted controller failure; see ``clear_distance``) and its own pose
         does stand at least ``zone_reach`` from it; short of that it keeps
-        reversing within the usual bound, track end and stops.
+        reversing within the usual bound, track end and stops. A third
+        element of ``clear_of`` is that zone's own reach (a disc), used
+        instead of ``zone_reach`` for it.
         """
         with self._lock:
             if self._active:
@@ -615,8 +617,11 @@ class TiltRetreat:
             reach = float(zone_reach)
             success_s = SUCCESS_MIN_RETRACED_M
             clear_centre = None
+            clear_reach = reach
             if clear_of is not None:
-                clear_s = clear_distance(path, arc, clear_of, reach)
+                if len(clear_of) == 3 and _finite(clear_of[2]):
+                    clear_reach = float(clear_of[2])
+                clear_s = clear_distance(path, arc, clear_of, clear_reach)
                 # Never beyond the path: the stop there ends it as before
                 # (``bounded`` at the 2 m bound).
                 success_s = max(success_s, clear_s)
@@ -636,6 +641,7 @@ class TiltRetreat:
             # Where the robot itself must stand beyond ``reach`` of: the
             # track's projection allows MAX_TRACK_ERROR_M of slide (r0 P1).
             self._clear_centre = clear_centre
+            self._clear_reach = clear_reach
             self._stop_s, self._stop_kind = stop_s, stop_kind
             self._begun_epoch = self._track_epoch
             self._generation = generation
@@ -756,7 +762,7 @@ class TiltRetreat:
             and s >= self._success_s
             and (
                 self._clear_centre is None
-                or math.dist(here, self._clear_centre) >= self._zone_reach
+                or math.dist(here, self._clear_centre) >= self._clear_reach
             )
         ):
             return self._end(

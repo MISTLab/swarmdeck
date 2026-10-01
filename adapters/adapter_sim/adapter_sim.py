@@ -1320,6 +1320,8 @@ class RobotBridge(
         if retreat is None:
             return False
         self._tilt_trip_zone = None
+        # A trip's retreat exempts its own zone; a zone escape does not.
+        self._tilt_retreat_exempts_own = True
         if trip is not None:
             self._record_tilt_trip(trip)
             self._tilt_trip_zone = getattr(trip["zones"], "last_trip_zone", None)
@@ -1376,9 +1378,14 @@ class RobotBridge(
         added, or the single nearest zone that absorbed it. Every other zone
         is enforced, however near. None, which stops the retreat, when they
         cannot be read in the odometry frame the retreat steers in.
+
+        A zone escape (begin_zone_escape) exempts none: its own zone is
+        enforced too, so it may only leave it, and so are this robot's own
+        wedge exclusions, as (x, y, reach) discs.
         """
         zones = self._terrain_trip_recorder()
-        own = getattr(self, "_tilt_trip_zone", None)
+        exempts_own = getattr(self, "_tilt_retreat_exempts_own", True)
+        own = getattr(self, "_tilt_trip_zone", None) if exempts_own else None
         try:
             if str(zones.frame).lstrip("/") != f"{self.id}/odom":
                 return None
@@ -1398,11 +1405,106 @@ class RobotBridge(
         if exempt is not None:
             enforced.remove(exempt)
         pads = getattr(getattr(zones, "pads", None), "projection", ())
+        discs = () if exempts_own else self._own_wedge_discs()
+        if discs is None:
+            return None
         # Unlike this trip's own terrain zone, a pad is not wholly exempt:
         # retreat may move outward from it, never inward or back into it.
         return [(c[0], c[1]) for c in enforced] + [
-            (x, y, reach) for x, y, _z, reach in pads
+            (x, y, reach) for x, y, _z, reach in (*pads, *discs)
         ]
+
+    def _own_wedge_discs(self):
+        """This robot's own scouting exclusions (wedged sites), as
+        (x, y, z, reach) in odometry; None when not readable there."""
+        exclusions = getattr(self, "_scouting_exclusions", None)
+        live = getattr(exclusions, "live_sites", None)
+        if not callable(live):
+            return ()
+        try:
+            if str(exclusions.frame).lstrip("/") != f"{self.id}/odom":
+                return None
+            return tuple(tuple(float(v) for v in disc[:4]) for disc in live())
+        except (AttributeError, TypeError, ValueError):
+            return None
+
+    def begin_zone_escape(self, generation: int) -> bool:
+        """Back out of this robot's own no-go zone along its own track,
+        outward only; False, and no motion, when it cannot.
+
+        drone-r3 robot_0 (S:427-575): its retreat ended at once, MGG found
+        "no straight departure" from inside its own tilt-trip zone (M:200
+        on), and it waited eight 15 s windows for nothing. Exploration calls
+        this when a window ends with MGG still finding no path. The robot
+        must stand within reach of its own last trip zone, or of one of its
+        own wedge exclusions. It backs out as a tilt retreat does (operator
+        rulings "back out automatically" and "trust its own track"), but no
+        zone is exempt: it may only move away from its own zone's centre.
+        It succeeds once clear of that zone's reach, else ends at the 2 m
+        bound or the track's end. The per-spot cap of retreats applies.
+        """
+        retreat = getattr(self, "_tilt_retreat", None)
+        if retreat is None:
+            return False
+        with self._goal_lock:
+            if generation != self._goal_generation or retreat.active:
+                return False
+            sample = retreat.latest_sample()
+            if sample is None:
+                return False
+            own = self._zone_escape_own(sample)
+            if own is None:
+                return False
+            guard = bridge_tilt_guard(self)
+            if guard.terminal > 0 and sample.tilt >= guard.terminal:
+                return False
+            self._tilt_retreat_exempts_own = False
+            refusal = retreat.begin(
+                time.monotonic(),
+                sample,
+                generation,
+                limit=guard.limit,
+                terminal=guard.terminal,
+                zones=self._tilt_retreat_zones(),
+                zone_reach=self._tilt_retreat_zone_reach(),
+                clear_of=own,
+            )
+            if refusal is not None:
+                self.node.get_logger().warn(f"[{self.id}] no zone escape: {refusal}")
+                return False
+            self.node.get_logger().warn(
+                f"[{self.id}] zone escape: backing out of its own no-go zone at "
+                f"({own[0]:.2f}, {own[1]:.2f}) along its track "
+                f"({retreat.path_length():.2f} m of track)"
+            )
+            self._escape_from = None
+            self.mode = "recover"
+            return True
+
+    def _zone_escape_own(self, sample):
+        """(x, y, reach) of the own zone ``sample`` stands within reach of:
+        its last trip zone, else its nearest own wedge exclusion; or None."""
+        here = (float(sample.x), float(sample.y))
+        zones = self._terrain_trip_recorder()
+        try:
+            # The last trip this robot recorded, while its zone is in force.
+            recorded = zones.last_trip_zone
+            recorded = (float(recorded[0]), float(recorded[1]))
+            centres = [(float(c[0]), float(c[1])) for c in zones.last_projection or ()]
+            own = min(centres, key=lambda c: math.dist(c, recorded), default=None)
+            if own is not None and math.dist(own, recorded) > OWN_ZONE_MATCH_M:
+                own = None
+        except (AttributeError, IndexError, TypeError, ValueError):
+            own = None
+        reach = self._tilt_retreat_zone_reach()
+        if own is not None and math.dist(here, own) <= reach:
+            return (own[0], own[1], reach)
+        discs = [
+            (x, y, r)
+            for x, y, _z, r in self._own_wedge_discs() or ()
+            if math.dist(here, (x, y)) <= r
+        ]
+        return min(discs, key=lambda d: math.dist(here, d[:2]), default=None)
 
     def _tilt_retreat_own_zone(self) -> tuple[float, float] | None:
         """The (x, y) centre of this trip's own zone in the odometry frame.
