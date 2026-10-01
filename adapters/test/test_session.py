@@ -824,3 +824,128 @@ def test_a_flight_command_runs_in_the_map_epoch_it_was_checked_in():
     asyncio.run(run())
     advanced.wait(1.0)
     assert checks == [1, 1] and executed_in == [1]
+
+
+# ----------------------------------------------- the operator generation
+
+
+def _operator_bridge():
+    """A bridge whose every hook dispatch may call is a no-op."""
+    from unittest.mock import MagicMock
+
+    bridge = MagicMock()
+    bridge._goal_lock = threading.RLock()
+    bridge._mapping_authority = None
+    bridge.objective_planner = None
+    bridge.exploration = None
+    bridge.goal_exploration = None
+    bridge.operator_generation = 0
+    return bridge
+
+
+def _dispatch(bridge, msg):
+    async def run():
+        await dispatch_command(bridge, msg, asyncio.get_running_loop())
+
+    asyncio.run(run())
+
+
+def test_every_operator_command_type_bumps_the_operator_generation():
+    """Ground-escape re-review r3: one cancellation generation for every
+    operator command (OPERATOR_COMMAND_TYPES), bumped under the goal lock
+    first thing in dispatch, so a zone-expiry restart can tell."""
+    from adapters.session import OPERATOR_COMMAND_TYPES
+
+    for kind in sorted(OPERATOR_COMMAND_TYPES):
+        bridge = _operator_bridge()
+        _dispatch(bridge, {"type": kind})
+        assert bridge.operator_generation == 1, kind
+
+
+@pytest.mark.parametrize(
+    "msg",
+    [
+        {"type": "project_pixel", "request_id": "r", "u": 0.5, "v": 0.5},
+        {"type": "project_pixel_arm", "armed": True},
+        {"type": "pad_exclusions", "pads": []},
+        {"type": "hello_ack"},
+        {"type": "not_a_command"},
+    ],
+)
+def test_camera_queries_and_protocol_messages_do_not_bump_it(msg):
+    bridge = _operator_bridge()
+    _dispatch(bridge, msg)
+    assert bridge.operator_generation == 0
+
+
+def test_the_operator_generation_is_bumped_under_the_goal_lock():
+    class Bridge:
+        def __init__(self):
+            self._goal_lock = threading.RLock()
+            self._generation = 0
+            self.held = []
+            self.mode = "idle"
+
+        @property
+        def operator_generation(self):
+            return self._generation
+
+        @operator_generation.setter
+        def operator_generation(self, value):
+            # Probed from another thread: is the goal lock held right now?
+            free = []
+
+            def probe():
+                free.append(self._goal_lock.acquire(blocking=False))
+                if free[-1]:
+                    self._goal_lock.release()
+
+            thread = threading.Thread(target=probe)
+            thread.start()
+            thread.join(timeout=2.0)
+            self.held.append(free == [False])
+            self._generation = value
+
+    bridge = Bridge()
+    _dispatch(bridge, {"type": "set_mode", "mode": "teleop"})
+    assert bridge.operator_generation == 1 and bridge.held == [True]
+    assert bridge.mode == "teleop"
+
+
+@pytest.mark.parametrize(
+    "msg",
+    [
+        # Refused: the map epoch moved (rejected before any per-command step).
+        {
+            "type": "plan_objective",
+            "objective": "navigate",
+            "goal": {"x": 1.0, "y": 0.0},
+            "mission_id": "old",
+            "robot_map_epoch": 0,
+            "map_run_id": "old",
+        },
+        # Refused by the bridge.
+        {"type": "explore", "enabled": True},
+        # Malformed.
+        {"type": "drive", "linear": "fast"},
+    ],
+)
+def test_a_refused_or_malformed_operator_command_still_bumps_it(msg):
+    """It still expresses operator intent: a restart must yield to it."""
+    from unittest.mock import MagicMock
+
+    bridge = _operator_bridge()
+    bridge._mapping_authority = MagicMock()
+    bridge._mapping_authority.current.return_value = {
+        "mission_id": "new",
+        "robot_map_epoch": 1,
+        "run_id": "new",
+    }
+    bridge.exploration = MagicMock(active=False, coordinator=None)
+    bridge.exploration_refusal = lambda: "no map yet"
+    bridge.drive.side_effect = ValueError("could not convert string to float")
+    try:
+        _dispatch(bridge, msg)
+    except ValueError:
+        pass
+    assert bridge.operator_generation == 1

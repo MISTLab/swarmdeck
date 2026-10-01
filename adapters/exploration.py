@@ -840,11 +840,24 @@ class MggExploration:
         if (was_active or awaited) and status in ("locally_exhausted", "blocked"):
             # Snapshotted inside the transition: a later stop or start (an
             # operator takeover) moves the session generation, a later goal
-            # the bridge's.
-            return status, self.generation, self.bridge._goal_generation
+            # the bridge's, and any operator command at all the operator
+            # generation (session.note_operator_generation).
+            return (
+                status,
+                self.generation,
+                self.bridge._goal_generation,
+                self._operator_generation(),
+            )
         return None
 
-    def _schedule_zone_restart(self, status, ended_generation, goal_generation):
+    def _operator_generation(self):
+        """The bridge's operator-command count (session.note_operator_generation);
+        0 for a bridge no operator command has reached."""
+        return getattr(self.bridge, "operator_generation", 0)
+
+    def _schedule_zone_restart(
+        self, status, ended_generation, goal_generation, operator_generation
+    ):
         """Explore again when the robot's own zone it ended beside expires.
 
         drone-r3 robot_1 (M:1962): stopped 2.1 m from its own tilt-trip zone
@@ -857,11 +870,14 @@ class MggExploration:
         unless anything else (an operator command, a goal, a start or stop)
         happens first.
 
-        ``ended_generation`` and ``goal_generation`` are the session and goal
-        generations this end left behind. The restart is published, under
-        the goal lock operator commands take, only while both are still
-        current: an operator Stop or goal landing while the expiries are read
-        cancels it (ground-escape re-review), never becomes its owner.
+        ``ended_generation``, ``goal_generation`` and ``operator_generation``
+        are the session, goal and operator-command generations this end left
+        behind. The restart is published, under the goal lock operator
+        commands take, only while all three are still current, and starts
+        only while the goal and operator generations still are: any operator
+        command (set_mode and a refused Explore included) landing while the
+        expiries are read or before the expiry cancels it (ground-escape
+        re-reviews), never becomes its owner.
         """
         if getattr(self.bridge, "robot_type", None) in AERIAL_ROBOT_TYPES:
             return
@@ -887,9 +903,14 @@ class MggExploration:
                 self.active
                 or self.generation != ended_generation
                 or self.bridge._goal_generation != goal_generation
+                or self._operator_generation() != operator_generation
             ):
                 return  # Something else has the robot now.
-            self.zone_restart = (time.monotonic() + delay, goal_generation)
+            self.zone_restart = (
+                time.monotonic() + delay,
+                goal_generation,
+                operator_generation,
+            )
             self.bridge.node.get_logger().info(
                 f"[{self.bridge.id}] exploration: {status} within reach of its "
                 f"own no-go zone; exploring again when it expires, in {delay:.0f} s"
@@ -900,8 +921,11 @@ class MggExploration:
         restart = getattr(self, "zone_restart", None)
         if restart is None or self.active:
             return
-        due, generation = restart
-        if generation != self.bridge._goal_generation:
+        due, generation, operator_generation = restart
+        if (
+            generation != self.bridge._goal_generation
+            or operator_generation != self._operator_generation()
+        ):
             self.zone_restart = None  # Something else has the robot now.
             return
         if now < due or any(
@@ -917,6 +941,7 @@ class MggExploration:
                 self.zone_restart is not restart
                 or self.active
                 or generation != self.bridge._goal_generation
+                or operator_generation != self._operator_generation()
             ):
                 return
             self.zone_restart = None

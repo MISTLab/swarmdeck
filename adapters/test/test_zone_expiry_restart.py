@@ -335,6 +335,123 @@ def test_terminal_status_and_a_concurrent_operator_stop_both_complete(monkeypatc
         assert bridge._goal_generation == operator_goal[0]
 
 
+# ------------------------------------- every operator command, dispatched
+
+# One message of every operator command type (OPERATOR_COMMAND_TYPES), and
+# the explore variants: off, refused, and on with MGG's services unavailable
+# (start() returns early). Explore on with MGG ready is an operator start,
+# not a cancellation, so it is not here.
+OPERATOR_COMMANDS = {
+    "stop": {"type": "stop"},
+    "cancel_goal": {"type": "cancel_goal"},
+    "drive": {"type": "drive", "linear": 0.1, "angular": 0.0},
+    "explore off": {"type": "explore", "enabled": False},
+    "explore refused": {"type": "explore", "enabled": True},
+    "explore unavailable": {"type": "explore", "enabled": True},
+    "navigate": {
+        "type": "plan_objective",
+        "objective": "navigate",
+        "goal": {"x": 1.0, "y": 2.0, "yaw": 0.0},
+    },
+    "return_home": {"type": "plan_objective", "objective": "return_home"},
+    "flight_command": {"type": "flight_command", "action": "takeoff"},
+    "body_command": {"type": "body_command", "action": "stand"},
+    "set_mode": {"type": "set_mode", "mode": "teleop"},
+}
+
+
+def test_the_operator_commands_cover_every_operator_command_type():
+    from adapters.session import OPERATOR_COMMAND_TYPES
+
+    assert {m["type"] for m in OPERATOR_COMMANDS.values()} == OPERATOR_COMMAND_TYPES
+
+
+def _dispatch_rig(monkeypatch, now, command):
+    """The rig, its bridge dispatching operator commands to ``explorer``;
+    returns (bridge, explorer, dispatch)."""
+    import asyncio
+
+    from adapters.session import dispatch_command
+
+    bridge, explorer = _rig(monkeypatch, now)
+    bridge.exploration = explorer
+    bridge.goal_exploration = None
+    if command == "explore refused":
+        bridge.exploration_refusal = lambda: "no map yet"
+    else:
+        bridge.exploration_refusal = lambda: None
+
+    def dispatch():
+        if command == "explore unavailable":
+            explorer.start_client.service_is_ready.return_value = False
+
+        async def run():
+            await dispatch_command(
+                bridge, dict(OPERATOR_COMMANDS[command]), asyncio.get_running_loop()
+            )
+
+        asyncio.run(run())
+
+    return bridge, explorer, dispatch
+
+
+def _no_restart_at_expiry(explorer, now):
+    # Whatever the operator command left unavailable is back by the expiry.
+    explorer.start_client.service_is_ready.return_value = True
+    explorer.stop_client.service_is_ready.return_value = True
+    now[0] += 420.0 + ZONE_EXPIRY_RESTART_MARGIN_S + 1.0
+    explorer.tick()
+    now[0] += 60.0
+    explorer.tick()
+    explorer.start_client.call_async.assert_not_called()
+    assert not explorer.active and explorer.zone_restart is None
+
+
+@pytest.mark.parametrize("command", sorted(OPERATOR_COMMANDS))
+def test_any_operator_command_after_the_restart_is_scheduled_cancels_it(
+    monkeypatch, command
+):
+    """Re-review r3: set_mode and an Explore that returns early cancelled
+    nothing. Every operator command, through the real dispatch, cancels a
+    scheduled restart."""
+    now = [100.0]
+    bridge, explorer, dispatch = _dispatch_rig(monkeypatch, now, command)
+    _locally_exhausted(explorer)
+    assert explorer.zone_restart is not None
+    dispatch()
+    _no_restart_at_expiry(explorer, now)
+
+
+@pytest.mark.parametrize("command", sorted(OPERATOR_COMMANDS))
+def test_any_operator_command_while_the_restart_is_scheduled_cancels_it(
+    monkeypatch, command
+):
+    """The same, with the command dispatched (on another thread, through the
+    real dispatch) while the ending session reads its zones' expiries."""
+    now = [100.0]
+    bridge, explorer, dispatch = _dispatch_rig(monkeypatch, now, command)
+    issued = threading.Event()
+    threads = []
+
+    def run():
+        dispatch()
+        issued.set()
+
+    def own_zone_expiries(*_here):
+        if not threads:
+            threads.append(threading.Thread(target=run, daemon=True))
+            threads[0].start()
+            assert issued.wait(timeout=5.0), "the command did not complete"
+        return [420.0]
+
+    explorer.terrain_exclusions.own_zone_expiries.side_effect = own_zone_expiries
+    _locally_exhausted(explorer, expect=False)
+    assert threads, "scheduling never read its own zones' expiries"
+    threads[0].join(timeout=5.0)
+    assert not threads[0].is_alive()
+    _no_restart_at_expiry(explorer, now)
+
+
 @pytest.mark.parametrize("status", ["stopped", "complete"])
 def test_other_ends_schedule_nothing(monkeypatch, status):
     now = [100.0]
