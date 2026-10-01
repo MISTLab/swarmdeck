@@ -628,6 +628,8 @@ def test_a_good_run_raises_no_flags():
                 "arrival_0_5m",
                 "intermediate",
                 "ego_resends",
+                "ego_handshake_resends",
+                "ego_session_resends",
                 "scouting_exclusion_publications",
             )
         },
@@ -668,6 +670,8 @@ def test_settling_is_reported_but_not_flagged_as_waste():
         "arrival_0_5m",
         "intermediate",
         "ego_resends",
+        "ego_handshake_resends",
+        "ego_session_resends",
         "scouting_exclusion_publications",
     )
     run = [state(t, "robot_4", 5.0, flight("flying")) for t in (0, 10)]

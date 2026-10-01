@@ -289,11 +289,23 @@ def _clearances(points: np.ndarray, cells: np.ndarray, slab_m: float) -> np.ndar
     return out
 
 
-def clearance_at(point, cells: "ObstacleCells", slab_m: float = 0.5, reach=5.0):
+def clearance_details_at(point, cells: "ObstacleCells", slab_m: float = 0.5, reach=5.0):
+    """Nearest slab cell's (XY distance, signed cell-z minus goal-z).
+
+    The same cell defines clearance and its height evidence, so a low ceiling
+    can be distinguished from a wall. No cell in reach returns (inf, None).
+    """
     x, y, z = (float(v) for v in point)
     near = cells.near(x, y, z, reach, slab_m)
-    value = float(_clearances(np.array([[x, y, z]]), near, slab_m)[0])
-    return value if value <= reach else math.inf
+    if not len(near):
+        return math.inf, None
+    distances = np.hypot(near[:, 0] - x, near[:, 1] - y)
+    index = int(np.argmin(distances))
+    return float(distances[index]), float(near[index, 2] - z)
+
+
+def clearance_at(point, cells: "ObstacleCells", slab_m: float = 0.5, reach=5.0):
+    return clearance_details_at(point, cells, slab_m, reach)[0]
 
 
 def _arc_positions(points: np.ndarray, polyline: np.ndarray, arcs: np.ndarray):

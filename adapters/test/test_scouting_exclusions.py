@@ -38,6 +38,33 @@ def test_failed_sites_are_local_bounded_expiring_and_do_not_replace_pad(fleet):
     assert pads(sent)[-1] is pad
 
 
+def test_heartbeat_stays_within_one_second_between_timer_ticks(fleet):
+    from adapters.scouting_exclusions import ScoutingExclusions
+
+    now, (a, _) = fleet
+    zones, sent, _, _ = a
+    exclusions = ScoutingExclusions(zones.bridge)
+    zones.bridge.robot_type = "drone"
+    periods = []
+    zones.bridge.node.create_timer = (
+        lambda period, callback: periods.append(period) or object()
+    )
+    exclusions.clock = lambda: now[0]
+    exclusions.record_failed_site((1, 2, 3), 0.75, "r0/odom", 60.0)
+    assert len(periods) == 1
+    last = now[0]
+    # Publication can occur between timer ticks; the first check is nearly
+    # a full period later. Slight roundoff must not push it to 1.2 seconds.
+    for _ in range(50):
+        now[0] += periods[0] - 1e-9
+        before = exclusions.publications
+        exclusions.tick()
+        assert now[0] - last <= 1.0
+        if exclusions.publications > before:
+            last = now[0]
+    assert len(subscriber(sent)) >= 10
+
+
 def test_ground_and_wrong_frame_cannot_publish_failed_sites(fleet):
     from adapters.scouting_exclusions import ScoutingExclusions
 

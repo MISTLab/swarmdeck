@@ -27,6 +27,20 @@ def seen(*clouds, sensor=(0.0, 0.0, 1.3)):
     return cells
 
 
+@pytest.mark.parametrize("height,dz", [(1.7, 0.4), (0.9, -0.4)])
+def test_clearance_details_use_same_nearest_xy_cell_and_signed_height(height, dz):
+    from adapters.drone_clearance import clearance_details_at
+
+    point = (0.1, 0.1, 1.3)
+    # A closer XY return outside the slab must not replace the measured cell.
+    cells = seen([(0.11, 0.11, 2.11), (0.31, 0.11, height + 0.01)])
+    xy, observed_dz = clearance_details_at(point, cells)
+    assert xy == pytest.approx(clearance_at(point, cells))
+    assert xy == pytest.approx(0.2)
+    assert observed_dz == pytest.approx(dz)
+    assert clearance_details_at((10.0, 10.0, 1.3), cells) == (math.inf, None)
+
+
 def test_a_final_goal_near_a_wall_is_pulled_back_along_the_route():
     """The Step 9 case: MGG's route ended 0.7 m from the hangar wall."""
     cells = seen(wall(-5.5), floor())

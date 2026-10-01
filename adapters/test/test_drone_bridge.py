@@ -122,6 +122,8 @@ def make_bridge(drone_module, sim_module, state=FLYING):
         arrival_0_5m=0,
         intermediate=0,
         ego_resends=0,
+        ego_handshake_resends=0,
+        ego_session_resends=0,
     )
     bridge._last_ego_event = None
     # Every bridge that leaves the fleet or ticks the flight reaches MGG's
@@ -6356,3 +6358,104 @@ def test_first_sortie_planning_failures_feed_actual_ego_target_back(
     assert target != (9.0, 2.0, 1.3)  # failed intermediate, not original MGG endpoint
     bridge._finish_route("failed", generation, reason)
     pads.record_failed_site.assert_called_once_with(target, 0.75, "robot_4/odom", 60.0)
+
+
+def test_flight_counters_keep_one_route_snapshot_during_completion(
+    drone_module, sim_module
+):
+    bridge = make_bridge(drone_module, sim_module)
+
+    class CompletingRoute(EgoRoute):
+        def target(self):
+            bridge._goal_handle = None
+            return super().target()
+
+    bridge._goal_handle = CompletingRoute([(1.0, 2.0, 3.0)], "robot_4/odom", 0.0)
+    assert bridge.flight_counters()["ego_endpoint"] == {
+        "point": (1.0, 2.0, 3.0),
+        "frame_id": "robot_4/odom",
+        "final": True,
+    }
+
+
+@pytest.mark.parametrize("kind", ["normal", "handshake", "session"])
+def test_resend_counters_distinguish_budget_handshake_and_session(
+    drone_module, sim_module, monkeypatch, kind
+):
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.follow_path(plan())
+    if kind == "session":
+        bridge.ego_link = MagicMock()
+        bridge.ego_link.take_session_reset.return_value = True
+        bridge._ego_tick()
+    else:
+        bridge._ego_state = "SEQUENTIAL_START" if kind == "handshake" else "WAIT_TARGET"
+        bridge._ego_tick()
+        clock[0] += 3.1
+        bridge._ego_tick()
+    counters = bridge.flight_counters()
+    assert counters["ego_resends"] == int(kind == "normal")
+    assert counters["ego_handshake_resends"] == int(kind == "handshake")
+    assert counters["ego_session_resends"] == int(kind == "session")
+    warnings = " ".join(
+        str(c.args[0]) for c in bridge.node.get_logger().warn.call_args_list
+    )
+    assert "(0 of 3)" not in warnings
+    assert ("(1 of 3)" in warnings) == (kind == "normal")
+
+
+@pytest.mark.parametrize("objective", ["explore", "navigate", "return_home"])
+def test_last_ego_event_identifies_its_objective(drone_module, sim_module, objective):
+    bridge = make_bridge(drone_module, sim_module)
+    bridge._objectives[0] = objective
+    bridge.follow_path(plan(), 0)
+    bridge.map_pose = lambda: {"x": 4.0, "y": 2.0, "z": 1.3, "yaw": 0.0}
+    bridge._ego_tick()
+    assert bridge.flight_counters()["last_ego_event"]["objective"] == objective
+
+
+def test_clearance_refusal_records_adjusted_endpoint_disc_and_cell_height(
+    drone_module, sim_module, monkeypatch
+):
+    bridge = make_bridge(drone_module, sim_module)
+    exclusions = MagicMock()
+    monkeypatch.setattr(
+        drone_module, "shared_scouting_exclusions", lambda _: exclusions
+    )
+    # A low ceiling in the current slab, not a change to the admission rule.
+    bridge.obstacles.add_points(
+        [(x, 2.11, 1.71) for x in np.arange(0, 10, 0.1)], (1, 2, 1.3)
+    )
+    bridge.follow_path(plan(), 0)
+    assert bridge.nav_status == "failed"
+    exclusions.record_failed_site.assert_called_once_with(
+        (9.0, 2.0, 1.3), 0.75, "robot_4/odom", 60.0
+    )
+    assert "nearest_cell_xy_m=0.141" in bridge._nav_failure_reason
+    assert "nearest_cell_dz_m=+0.400" in bridge._nav_failure_reason
+
+
+def test_scouting_send_logs_the_nearest_slab_cells_xy_and_dz(drone_module, sim_module):
+    bridge = make_bridge(drone_module, sim_module)
+    legacy_link(bridge)
+    bridge.obstacles.add_points([(5.11, 3.11, 1.71)], (1, 2, 1.3))
+    bridge.follow_path(plan(), 0)
+    messages = " ".join(
+        str(c.args[0]) for c in bridge.node.get_logger().info.call_args_list
+    )
+    assert "nearest_cell_xy_m=1.105" in messages
+    assert "nearest_cell_dz_m=+0.400" in messages
+
+
+def test_scouting_success_clears_failed_site_discs_at_bridge(
+    drone_module, sim_module, monkeypatch
+):
+    bridge = make_bridge(drone_module, sim_module)
+    exclusions = MagicMock()
+    monkeypatch.setattr(
+        drone_module, "shared_scouting_exclusions", lambda _: exclusions
+    )
+    generation = bridge.follow_path(plan())
+    bridge._finish_route("succeeded", generation)
+    exclusions.clear_failed_sites.assert_called_once_with()

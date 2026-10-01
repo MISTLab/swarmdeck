@@ -17,7 +17,8 @@ from adapters.mapping_authority import planning_frame
 
 FAILED_SITE_MAX = 16
 FAILED_SITE_REACH_M = 0.75
-REFRESH_S = 1.0
+# Leave a timer period of headroom to meet the <=1 s publication cadence.
+REFRESH_S = 0.8
 
 
 def shared_scouting_exclusions(bridge):

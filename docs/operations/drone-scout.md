@@ -731,7 +731,8 @@ Failed sites are published only to the drone's own
 `/<drone>/mgg/scouting_exclusions` (PoseArray, planning frame). Each position's
 x/y is the centre and z is the centre-line reach, **not altitude**; orientation
 is unused. Messages replace the full set (empty clears), on changes and at least
-once per second. The producer keeps at most 16 discs, oldest evicted first:
+once per second (0.8 s refresh threshold on a 0.2 s timer). The producer
+keeps at most 16 discs, oldest evicted first:
 occupied start uses 1.5 m reach; clearance refusal or scouting planning-timeout/
 no-progress uses 0.75 m around the actual failed EGO target. They expire after
 60 s or a scouting success. Adapter restart publishes an empty set.
@@ -747,9 +748,16 @@ scouting discs conservatively exclude other levels and overflight for their TTL;
 none are shared with ground robots. Existing retry/return budgets are unchanged.
 
 Every EGO send logs the actual target, distance, final/intermediate status and
-seen-wall clearance. Flight telemetry records `ego_endpoint`, `last_ego_event`
-and cumulative `arrival_d2`, `arrival_0_5m`, `intermediate`, `ego_resends`,
-`clearance_refusals`, `failed_sites`, `scouting_exclusion_publications`.
+seen-wall clearance, including the nearest slab cell's XY distance and signed
+height difference (cell z minus goal z). Refusals include this evidence too;
+it distinguishes low-ceiling returns from wall hugging without changing the
+slab or admission rule. Flight telemetry records `ego_endpoint`,
+`last_ego_event` (including objective) and cumulative `arrival_d2`,
+`arrival_0_5m`, `intermediate`, `ego_resends`, `ego_handshake_resends`,
+`ego_session_resends`, `clearance_refusals`, `failed_sites`,
+`scouting_exclusion_publications`. `ego_resends` counts only the real 1-of-3
+retry budget; startup handshake and EGO session-reset sends are counted
+separately. Older adapters without the new counters report null in the judge.
 The judge reports counter gains (including restarts). `short_of_goal_s` now
 counts only stationary, current/taken WAIT_TARGET intervals short of arrival,
 with fresh speed at both ends. `settling_s` reports moving WAIT_TARGET intervals

@@ -371,6 +371,8 @@ def drone_flags(records, robot_id) -> dict:
             "arrival_0_5m",
             "intermediate",
             "ego_resends",
+            "ego_handshake_resends",
+            "ego_session_resends",
             "scouting_exclusion_publications",
         )
     }
@@ -604,6 +606,8 @@ def run_report(records, drone, ground, reserve_s, window=None, trajectory=None) 
         "arrival_0_5m",
         "intermediate",
         "ego_resends",
+        "ego_handshake_resends",
+        "ego_session_resends",
         "scouting_exclusion_publications",
     ):
         result[key] = flagged[key]
