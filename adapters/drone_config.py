@@ -16,6 +16,9 @@ config may adjust the mission under `fleet.drone`:
         # "ordered" (ordered commands, the default) or "legacy"
         # (goal/cancel topics, for tools that publish those themselves).
         ego_commands: ordered
+        # EGO-Planner down this long (adapters/ego_health.py): the drone
+        # lands at the nearest safe site (lane ego-health).
+        ego_down_land_s: 20
         battery:
           recharge_s: 300        # 0 = instant swap
           auto_relaunch: true
@@ -159,6 +162,11 @@ class DroneConfig:
     # §1.2). "legacy" is for sessions whose EGO takes goals from a tool
     # on those topics (configs/1drone_subt.yaml, drone_flight_check.py).
     ego_commands: str = "ordered"
+    # Operator policy after run drone-r5 (diag-drone7): EGO-Planner down
+    # (dead, stalled or restarted, adapters/ego_health.py) this long while
+    # flying or returning, the drone lands at the nearest safe site, which
+    # needs no planner. Back before that, the objective resumes.
+    ego_down_land_s: float = 20.0
     pad_exclusion_enabled: bool = True
     battery: BatteryConfig = field(default_factory=BatteryConfig)
 
@@ -197,6 +205,8 @@ class DroneConfig:
             raise ValueError("the drone's explore region needs a height range")
         if self.teleop_mps <= 0.0 or self.teleop_yaw_rate_rps <= 0.0:
             raise ValueError("drone teleop speeds must be > 0")
+        if not self.ego_down_land_s > 0.0:
+            raise ValueError("drone ego_down_land_s must be > 0")
         if self.ego_commands not in EGO_COMMANDS:
             raise ValueError(
                 f"drone ego_commands must be one of {EGO_COMMANDS}, "
@@ -251,6 +261,7 @@ class DroneConfig:
             "explore_below_m",
             "explore_above_m",
             "teleop_mps",
+            "ego_down_land_s",
         )
         allowed = {"height_band_m", "takeoff_height_m", "ego_commands", *numbers}
         unknown = set(block) - allowed

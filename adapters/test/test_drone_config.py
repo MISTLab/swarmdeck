@@ -260,3 +260,18 @@ def test_pad_switch_is_boolean_and_takeoff_config_still_parses():
         DroneConfig.from_session(
             {"drone": {"pad_exclusion_enabled": "false"}}, FLIGHT, 0.354, 0.125
         )
+
+
+def test_the_ego_down_landing_grace_defaults_to_20_s_and_can_be_set():
+    """Lane ego-health: EGO-Planner down this long, the drone lands."""
+    assert DroneConfig().ego_down_land_s == 20.0
+    fleet = {"drone": {"ego_down_land_s": 35}}
+    assert DroneConfig.from_session(fleet, FLIGHT, 0.354, 0.125).ego_down_land_s == 35.0
+
+
+@pytest.mark.parametrize("value", [0, -5, "soon", float("nan")])
+def test_a_meaningless_ego_down_landing_grace_is_refused(value):
+    with pytest.raises(ValueError, match="ego_down_land_s"):
+        DroneConfig.from_session(
+            {"drone": {"ego_down_land_s": value}}, FLIGHT, 0.354, 0.125
+        )
