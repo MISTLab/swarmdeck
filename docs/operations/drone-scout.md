@@ -288,7 +288,15 @@ before landing away. Three defences:
   (24.8 s replaying r3-r5 through this detector), and such a stall ends only with a new EGO
   session. EGO is back once heartbeats received span 2 s, none more than
   2.5 s apart; one beat then silence is no recovery. An outage within 30 s
-  of the last recovery keeps the landing grace of the first. A FSM that
+  of the last recovery keeps the landing grace of the first.
+  Every such event (a timeout found by anyone, telemetry included, a
+  stall, a restart, an outage's end) bumps an invalidation generation
+  under the monitor's lock; every route captures it when `follow_path`
+  is entered, and a goal is published only under that same lock while
+  EGO is up and the generation is still its route's. Recovery never
+  resets it: a route planned before an outage or restart is never sent,
+  even if EGO came back meanwhile, and the supervisor, seeing the
+  generation moved, drops the route and resumes with a fresh submission. A FSM that
   does not change state (idle in `WAIT_TARGET`) is no stall.
   While flying or returning (not holding over the pad) the critical alert
   `ego_down` is raised, the route dropped and
