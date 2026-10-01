@@ -786,6 +786,9 @@ class MggExploration:
                     self.end_fresh = True
             self.active = False
         self.generation += 1
+        # This end's own session token: any later stop or start (an operator
+        # takeover) moves it, so a restart scheduled below can tell.
+        ended_generation = self.generation
         self._log_timing(self.timing.finish(status))
         self.pending_plan = None
         self.pending_authority_replan = None
@@ -815,9 +818,11 @@ class MggExploration:
                 self.bridge.drive(0.0, 0.0)
         self.zone_restart = None
         if (was_active or awaited) and status in ("locally_exhausted", "blocked"):
-            self._schedule_zone_restart(status)
+            self._schedule_zone_restart(
+                status, ended_generation, self.bridge._goal_generation
+            )
 
-    def _schedule_zone_restart(self, status):
+    def _schedule_zone_restart(self, status, ended_generation, goal_generation):
         """Explore again when the robot's own zone it ended beside expires.
 
         drone-r3 robot_1 (M:1962): stopped 2.1 m from its own tilt-trip zone
@@ -829,6 +834,12 @@ class MggExploration:
         ZONE_EXPIRY_RESTART_MARGIN_S after the first of them expires, once,
         unless anything else (an operator command, a goal, a start or stop)
         happens first.
+
+        ``ended_generation`` and ``goal_generation`` are the session and goal
+        generations this end left behind. The restart is published, under
+        the goal lock operator commands take, only while both are still
+        current: an operator Stop or goal landing while the expiries are read
+        cancels it (ground-escape re-review), never becomes its owner.
         """
         if getattr(self.bridge, "robot_type", None) in AERIAL_ROBOT_TYPES:
             return
@@ -849,11 +860,18 @@ class MggExploration:
         if not expiries:
             return
         delay = min(expiries) + ZONE_EXPIRY_RESTART_MARGIN_S
-        self.zone_restart = (time.monotonic() + delay, self.bridge._goal_generation)
-        self.bridge.node.get_logger().info(
-            f"[{self.bridge.id}] exploration: {status} within reach of its own "
-            f"no-go zone; exploring again when it expires, in {delay:.0f} s"
-        )
+        with self.bridge._goal_lock:
+            if (
+                self.active
+                or self.generation != ended_generation
+                or self.bridge._goal_generation != goal_generation
+            ):
+                return  # Something else has the robot now.
+            self.zone_restart = (time.monotonic() + delay, goal_generation)
+            self.bridge.node.get_logger().info(
+                f"[{self.bridge.id}] exploration: {status} within reach of its "
+                f"own no-go zone; exploring again when it expires, in {delay:.0f} s"
+            )
 
     def _zone_restart_tick(self, now):
         """Start the restart _schedule_zone_restart scheduled, when due."""

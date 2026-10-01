@@ -40,7 +40,7 @@ def _rig(monkeypatch, now, robot_type="bunker", trip=(420.0,), wedge=()):
     return bridge, explorer
 
 
-def _locally_exhausted(explorer):
+def _locally_exhausted(explorer, *, expect=True):
     """MGG's "complete" with a peer coordinator: locally exhausted."""
     explorer.coordinator = Mock()
     explorer.executing_plan = None
@@ -57,7 +57,8 @@ def _locally_exhausted(explorer):
         )
     )
     explorer.coordinator = None
-    assert explorer.status == "locally_exhausted" and not explorer.active
+    if expect:
+        assert explorer.status == "locally_exhausted" and not explorer.active
 
 
 def test_robot_1_re_plans_when_its_own_zone_expires(monkeypatch):
@@ -163,6 +164,52 @@ def test_an_operator_command_between_the_restart_check_and_its_start_wins(
     now[0] += 1000.0
     explorer.tick()
     explorer.start_client.call_async.assert_not_called()
+
+
+@pytest.mark.parametrize("command", ["stop", "navigate"])
+def test_an_operator_command_while_the_restart_is_scheduled_wins(monkeypatch, command):
+    """Re-review finding: the ending session reads its own zones' expiries,
+    an operator Stop or new goal lands meanwhile (on another thread, under
+    the goal lock as the session dispatches it), then scheduling resumes. It
+    must not adopt the operator's goal generation: at expiry nothing
+    restarts and the operator's goal is not cancelled."""
+    from adapters.session import _take_exploration_over
+
+    now = [100.0]
+    bridge, explorer = _rig(monkeypatch, now)
+    issued = threading.Event()
+    operator_goal = []
+
+    def operator():
+        with bridge._goal_lock:
+            _take_exploration_over(bridge, explorer)
+            if command == "stop":
+                operator_goal.append(bridge.cancel_goal())
+            else:
+                operator_goal.append(bridge.follow_path(["operator route"]))
+        issued.set()
+
+    threads = []
+
+    def own_zone_expiries(*_here):
+        if not threads:
+            threads.append(threading.Thread(target=operator, daemon=True))
+            threads[0].start()
+            issued.wait(timeout=2.0)
+        return [420.0]
+
+    explorer.terrain_exclusions.own_zone_expiries.side_effect = own_zone_expiries
+    _locally_exhausted(explorer, expect=False)  # the operator's Stop: "stopped"
+    assert threads, "scheduling never read its own zones' expiries"
+    threads[0].join(timeout=5.0)
+    assert not threads[0].is_alive() and operator_goal
+    now[0] += 420.0 + ZONE_EXPIRY_RESTART_MARGIN_S + 1.0
+    explorer.tick()
+    assert not explorer.active and explorer.zone_restart is None
+    explorer.start_client.call_async.assert_not_called()
+    assert bridge._goal_generation == operator_goal[0]  # not cancelled since
+    if command == "navigate":
+        assert bridge.nav_status == "active"
 
 
 @pytest.mark.parametrize("status", ["stopped", "complete"])
