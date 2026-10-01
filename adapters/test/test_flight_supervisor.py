@@ -1905,3 +1905,70 @@ def test_the_recovery_notice_clears_after_a_while():
     assert "ego_recovered" in codes(sup)
     sup.tick(inputs(t + 40, pose=FAR, armed=True))
     assert "ego_recovered" not in codes(sup)
+
+
+def test_short_recoveries_do_not_reset_the_landing_grace():
+    """Review r1 #2: EGO back for a few seconds between outages is no fresh
+    start: the grace counts from the first outage until EGO has stayed
+    back EGO_STABLE_S."""
+    from adapters.flight_supervisor import EGO_STABLE_S
+
+    sup = supervisor()
+    t = fly(sup)
+    sup.tick(inputs(t + 1, pose=FAR, armed=True, exploring=True, ego_down=EGO_GONE))
+    sup.tick(inputs(t + 11, pose=FAR, armed=True))  # back
+    assert not sup.ego_down
+    sup.tick(inputs(t + 16, pose=FAR, armed=True, ego_down=EGO_GONE))  # down again
+    sup.tick(
+        inputs(t + 20.8, pose=FAR, armed=True, ego_down=EGO_GONE, away_site=SITE_FAR)
+    )
+    assert sup.state == FLYING
+    sup.tick(
+        inputs(t + 21.0, pose=FAR, armed=True, ego_down=EGO_GONE, away_site=SITE_FAR)
+    )
+    assert sup.state == LANDING
+    # Back for long enough, a later outage gets the whole grace.
+    other = supervisor()
+    t = fly(other)
+    other.tick(inputs(t + 1, pose=FAR, armed=True, ego_down=EGO_GONE))
+    other.tick(inputs(t + 11, pose=FAR, armed=True))
+    later = t + 11 + EGO_STABLE_S + 1
+    other.tick(inputs(later, pose=FAR, armed=True))
+    other.tick(inputs(later + 1, pose=FAR, armed=True, ego_down=EGO_GONE))
+    other.tick(
+        inputs(later + 15, pose=FAR, armed=True, ego_down=EGO_GONE, away_site=SITE_FAR)
+    )
+    assert other.state == FLYING
+
+
+def test_holding_over_an_unsafe_pad_lands_nearby_once_the_grace_is_over():
+    """Review r1 #3: the outage deadline applies over the pad too; a home
+    site still wins at once, and the critical level keeps its priority."""
+    sup = supervisor()
+    t = fly(sup)
+    here = returned(sup, t)
+    sup.route_finished(here, "return_home", True, UNSAFE_HOME)
+    assert sup.holding_home
+    nearby = LandingCheck(True, 1.5, 0.0, 0.0)
+    pad = (0.0, 0, 1.3, 0.2)
+
+    def tick(now, **fields):
+        return sup.tick(
+            inputs(
+                now,
+                pose=pad,
+                armed=True,
+                ego_down=EGO_GONE,
+                home_site=UNSAFE_HOME,
+                away_site=nearby,
+                **fields,
+            )
+        )
+
+    tick(t + 6)
+    tick(t + 25.8)
+    assert sup.holding_home and sup.state == RETURNING
+    actions = tick(t + 26.0)
+    assert sup.state == LANDING and not sup.holding_home
+    assert holds(actions) == [Hold(1.5, 0.0, 1.3, 0.2)]
+    assert "trajectory planner down" in codes(sup)["landing_away"].message.lower()

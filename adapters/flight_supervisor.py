@@ -114,8 +114,11 @@ RETURN_PROGRESS_M = 2.0
 COLLISION_CLEAR_S = 10.0
 # Every route is refused while EGO-Planner is down.
 EGO_DOWN_REASON = "the trajectory planner (EGO-Planner) is down"
-# The `ego_recovered` notice clears after this long.
-EGO_RECOVERED_NOTICE_S = 30.0
+# EGO back this long is stable: the `ego_recovered` notice clears, and a
+# later outage gets a whole landing grace of its own. An outage within this
+# of the last recovery keeps the grace of the first (review r1 #2: short
+# revivals must not keep postponing the landing).
+EGO_STABLE_S = 30.0
 
 
 @dataclass(frozen=True)
@@ -266,6 +269,9 @@ class FlightSupervisor:
         # resume when it is back ("explore", or None; a return resumes
         # whenever the drone is still returning).
         self._ego_down_since: float | None = None
+        # When the outage the landing grace counts from began: the first of
+        # outages less than EGO_STABLE_S apart.
+        self._ego_outage_start: float | None = None
         self._ego_down_reason: str | None = None
         self._ego_resume: str | None = None
         self._ego_paused = ""
@@ -745,7 +751,7 @@ class FlightSupervisor:
         return resumes that (see the module docstring)."""
         now = inputs.now
         recovered = self._ego_recovered_at
-        if recovered is not None and now - recovered >= EGO_RECOVERED_NOTICE_S:
+        if recovered is not None and now - recovered >= EGO_STABLE_S:
             self._clear("ego_recovered")
             self._ego_recovered_at = None
         reason = inputs.ego_down
@@ -759,6 +765,8 @@ class FlightSupervisor:
         return []
 
     def _ego_lost(self, inputs: FlightInputs, reason: str):
+        if self._ego_recovered_at is None or self._ego_outage_start is None:
+            self._ego_outage_start = inputs.now
         self._ego_down_since = inputs.now
         self._ego_down_reason = reason
         self._clear("ego_recovered")
@@ -780,6 +788,8 @@ class FlightSupervisor:
             self._return_retry_at = None
             self._ego_paused = "the return home paused"
             actions = [CancelRoute(), self._hold(*inputs.pose)]
+        elif state == RETURNING:
+            self._ego_paused = "holding over the pad for a home site"
         else:
             self._ego_paused = "not needed now"
         self._alert_ego_down()
@@ -836,8 +846,12 @@ class FlightSupervisor:
         return kept
 
     def _ego_landing_due(self, now: float) -> bool:
-        since = self._ego_down_since
-        return since is not None and now - since >= self.config.ego_down_land_s
+        since = self._ego_outage_start
+        return (
+            self._ego_down_since is not None
+            and since is not None
+            and now - since >= self.config.ego_down_land_s
+        )
 
     def _ego_land_if_due(self, inputs: FlightInputs):
         """Flying or returning with EGO-Planner down for `ego_down_land_s`:
@@ -847,7 +861,7 @@ class FlightSupervisor:
         paths go on."""
         if not self._ego_landing_due(inputs.now):
             return None
-        down_s = inputs.now - self._ego_down_since
+        down_s = inputs.now - self._ego_outage_start
         site = inputs.away_site
         if site is None or not site.safe:
             why = "not looked up yet" if site is None else site.reason or "unknown"
@@ -1061,7 +1075,9 @@ class FlightSupervisor:
             )
         if home_ok:
             return self._land_home(inputs, site)
-        return []
+        # EGO-Planner down past its grace (review r1 #3): no route home
+        # would come if the pad stays unusable; land at a safe site nearby.
+        return self._ego_land_if_due(inputs) or []
 
     def _hover(self, inputs: FlightInputs):
         """An automatic hover preserves the intent to resume after recharge."""
@@ -1236,6 +1252,7 @@ class FlightSupervisor:
         self.operator_task = None
         self._collision_at = None
         self._ego_down_since = None
+        self._ego_outage_start = None
         self._ego_down_reason = None
         self._ego_resume = None
         self._ego_recovered_at = None
