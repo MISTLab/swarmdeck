@@ -7107,3 +7107,109 @@ def test_a_planner_flying_its_route_is_never_stalled(
     bridge.map_pose = moving
     run_timers(clock, bridge, 2 * EGO_STALL_S, beat="REPLAN_TRAJ")
     assert "ego_down" not in alert_codes(bridge)
+
+
+# Review r2 #1: a restart recorded on the ROS thread and a goal published by
+# a planning worker are mutually exclusive (one fence), and the publish
+# checks EGO's health again inside it.
+
+
+def reset_on_another_thread(state):
+    """EGO's new session, delivered on a thread of its own (the ROS
+    executor's), to its end; whether it finished within 2 s."""
+    ros = threading.Thread(target=state, args=(0, "WAIT_TARGET"), daemon=True)
+    ros.start()
+    ros.join(timeout=2.0)
+    return not ros.is_alive()
+
+
+def test_a_restart_during_a_workers_submission_sends_no_goal(
+    drone_module, sim_module, monkeypatch
+):
+    """The worker passes follow_path's health check; the reset lands before
+    it publishes. The publish, inside the fence, sees EGO down."""
+    clock, bridge, state, goals = ordered_rig(drone_module, sim_module, monkeypatch)
+    state(5, "EXEC_TRAJ")
+    checks = []
+    check = bridge._ego_down
+
+    def down_then_reset(now):
+        reason = check(now)
+        if not checks:
+            checks.append(reset_on_another_thread(state))
+        return reason
+
+    bridge._ego_down = down_then_reset
+    worker = threading.Thread(target=bridge.follow_path, args=(plan(),), daemon=True)
+    worker.start()
+    worker.join(timeout=5.0)
+    assert checks == [True]
+    assert goals() == []
+    assert "restarted" in bridge.ego_health.down(clock[0])
+
+
+def test_the_recovery_threads_submission_never_reaches_a_restarted_ego(
+    drone_module, sim_module, monkeypatch
+):
+    """objective_planning's controller recovery submits from its own thread
+    with `pre_submit` (its epoch check, under the goal lock, after the
+    health check): a reset delivered right then sends nothing."""
+    clock, bridge, state, goals = ordered_rig(drone_module, sim_module, monkeypatch)
+    state(5, "EXEC_TRAJ")
+    generation = bridge._goal_generation
+    bridge._objectives[generation] = "explore"
+    delivered = []
+
+    def epoch_still_ours():
+        delivered.append(reset_on_another_thread(state))
+        return True
+
+    results = []
+    worker = threading.Thread(
+        target=lambda: results.append(
+            bridge.follow_path(
+                plan(), expected_generation=generation, pre_submit=epoch_still_ours
+            )
+        ),
+        daemon=True,
+    )
+    worker.start()
+    worker.join(timeout=5.0)
+    assert delivered == [True]
+    assert goals() == []
+    # Flown nowhere: the outage drops the route at the next flight tick.
+    bridge._flight_tick()
+    assert bridge._goal_handle is None
+    assert "ego_down" in alert_codes(bridge)
+
+
+def test_a_restart_waits_for_a_goal_being_published(
+    drone_module, sim_module, monkeypatch
+):
+    """The fence the other way: a reset arriving while a goal is being
+    published is recorded after it, never interleaved."""
+    clock, bridge, state, goals = ordered_rig(drone_module, sim_module, monkeypatch)
+    state(5, "EXEC_TRAJ")
+    publishing, release = threading.Event(), threading.Event()
+    send = bridge.ego_link.send_goal
+
+    def slow_send(pose):
+        publishing.set()
+        release.wait(timeout=5.0)
+        return send(pose)
+
+    bridge.ego_link.send_goal = slow_send
+    worker = threading.Thread(target=bridge.follow_path, args=(plan(),), daemon=True)
+    worker.start()
+    assert publishing.wait(timeout=5.0)
+    ros = threading.Thread(target=state, args=(0, "WAIT_TARGET"), daemon=True)
+    ros.start()
+    ros.join(timeout=0.3)
+    assert ros.is_alive(), "the reset was recorded during the publish"
+    assert bridge.ego_health.down(clock[0]) is None
+    release.set()
+    worker.join(timeout=5.0)
+    ros.join(timeout=5.0)
+    assert not ros.is_alive()
+    assert goals() == [10]
+    assert "restarted" in bridge.ego_health.down(clock[0])
