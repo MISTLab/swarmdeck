@@ -1,4 +1,11 @@
-"""Fleet-owned drone-pad exclusions, expressed in each ground robot's navigation frame.
+"""Fleet-owned drone-pad exclusions, expressed in each robot's navigation frame.
+
+A ground robot gets every drone's pad, for MGG to keep it off. A drone gets
+every other drone's pad, out to that drone's take-off clearance plus its own
+footprint (`landing_reach`): it never lands on another robot's pad, its owner
+there or not (return-persist, review r0 #2); its adapter keeps them for its
+landing sites only (adapters/pad_exclusions.py). Its own pad is never among
+them.
 
 Simulation placements are surveyed by construction. Hardware requires the same
 component/solution as the drone's Home, or an explicit operator mark in
@@ -77,6 +84,18 @@ def pad_reach(drone, ground, fleet=None):
         )
         / 2.0
     )
+
+
+def landing_reach(drone, lander, fleet=None):
+    """How far from `drone`'s pad `lander` (another drone) may not land:
+    the pad's take-off clearance, plus the lander's footprint."""
+    flight = DroneConfig.from_session(
+        fleet, drone.flight, drone.footprint_radius, drone.base_height
+    )
+    clearance = takeoff_clearance_radius(
+        flight.takeoff_height_m, drone.base_height + drone.lidar_z
+    )
+    return clearance + lander.footprint_radius
 
 
 def _placement(pose):
@@ -175,7 +194,6 @@ def pad_exclusions(config, robots, robot_id):
     fleet = config.get("fleet") or {}
     if (
         ground is None
-        or ground.flight
         or (fleet.get("drone") or {}).get("pad_exclusion_enabled") is False
     ):
         return message
@@ -184,7 +202,7 @@ def pad_exclusions(config, robots, robot_id):
     specs = _fleet_specs(fleet, robots)
     marks = (config.get("map") or {}).get("drone_pads") or []
     for drone_id, drone in specs.items():
-        if drone is None or drone.flight is None:
+        if drone is None or drone.flight is None or drone_id == robot_id:
             continue
         center = None
         # Known simulation world, independent of C-SLAM and drone connectivity.
@@ -242,7 +260,11 @@ def pad_exclusions(config, robots, robot_id):
                 {
                     "drone_id": drone_id,
                     "center": center.tolist(),
-                    "radius_m": pad_reach(drone, ground, fleet),
+                    "radius_m": (
+                        landing_reach(drone, ground, fleet)
+                        if ground.flight
+                        else pad_reach(drone, ground, fleet)
+                    ),
                 }
             )
     return message
@@ -277,16 +299,19 @@ async def sync_pad_exclusions(state=None):
             enabled = (fleet.get("drone") or {}).get(
                 "pad_exclusion_enabled"
             ) is not False
+            # Another robot's pad to send: any drone's for a ground robot,
+            # another drone's for a drone.
             has_drone = any(
                 spec and spec.flight
-                for spec in _fleet_specs(fleet, state.registry.robots).values()
+                for rid, spec in _fleet_specs(fleet, state.registry.robots).items()
+                if rid != robot_id
             )
             ground = platform_spec(robot.robot_type)
             previously_sent = bool(robot.pad_command and robot.pad_command["zones"])
             aid = f"drone_pad_{robot_id}"
             if (
                 "pad_exclusions" not in robot.capabilities
-                or ((ground is None or ground.flight) and not robot.pad_hello_pending)
+                or (ground is None and not robot.pad_hello_pending)
                 or not (
                     (enabled and has_drone)
                     or previously_sent

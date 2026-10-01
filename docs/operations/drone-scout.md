@@ -1402,6 +1402,34 @@ The peer clearance applies to the critical landing too. The judge's flags
 mark such a landing "landed away: the battery no longer covered the
 return" (`landed_away` under `landed_without_recharge`).
 
+Review r0 of return-persist added three things:
+- **The landing away is budgeted for its own site** (#3): its approach at
+  0.8 m/s (`SITE_MOVE_MPS`), braking and settling (`ARRIVAL_S`), and its
+  descent to the site's own ground at 0.7 × `descent_mps` with the touchdown
+  settle (`DroneConfig.landing_away_s`), plus the reserve. While the margin
+  warning is up the adapter looks for a site where the drone is, flying or
+  returning (`FlightSupervisor.away_site_wanted`). Flying, the low-battery
+  return also starts once the time left is within `return_slack_s` of that
+  landing ("… the landing at the nearest safe site needs N s, the trip home
+  M s, plus 25 s slack"). Returning, the drone lands there once the time
+  left no longer covers the costlier of the trip home and that landing, so
+  a site 10 m down a shaft is landed on while the battery still covers the
+  trip home, and the touchdown keeps the reserve.
+- **The site is checked all through the landing** (#1): aerial platforms
+  have no peer separation monitor, so every tick of a landing (not an
+  emergency landing) the adapter checks its site against fresh peers and
+  other robots' pads (`FlightInputs.landing_blocked`). Taken, the descent
+  stops where the drone is (it never climbs) with `landing_site_taken`
+  "Landing site no longer clear (…): stopped the descent; choosing another
+  site". A landing away goes back to `returning` (a new flight-state
+  transition, `landing` → `returning`), asks for its route home again and
+  lands at another site if one is still due; a landing at home holds for
+  another home site; an operator landing hovers.
+- **Other robots' pads** (#2) are never landing sites, their owner there or
+  not (docs/operations/drone-pad-exclusions.md). Peer and pad refusals now
+  apply to every landing site the adapter chooses: away, critical, home and
+  an operator Land.
+
 While it explores, EGO's rates in the drone container:
 
     docker exec swarmdeck-drone-1 bash -lc 'source /opt/ros/jazzy/setup.bash && source /opt/ego/install/setup.bash && timeout 60 ros2 topic hz /robot_4/flight/position_cmd | tail -n 4; timeout 60 ros2 topic hz /robot_4/ego/planning/bspline | tail -n 4'

@@ -97,6 +97,24 @@ def test_drone_adapter_defensively_refuses_pad_zones(fleet):
     assert pads(sent)[-1].poses == []
 
 
+def test_a_drone_keeps_other_robots_pads_for_its_landing_sites_only(fleet):
+    """Review r0 #2 (return-persist): the zones a drone receives (other
+    robots' pads) qualify its landing sites, in its navigation frame; MGG
+    still gets none, and the drone is never "inside a pad" (overflight and
+    exploration unchanged)."""
+    _, (a, _) = fleet
+    zones, sent, _, _ = a
+    zones.bridge.robot_type = "iridia_drone"
+    zones.receive_pads(message())
+    assert pads(sent)[-1].poses == []
+    assert zones.pads.landing_projection == ((1.0, 2.0, -4.0, 2.4),)
+    assert zones.robot_inside_pad() is False
+    ground = message()
+    zones.bridge.robot_type = "agilex_bunker"
+    zones.receive_pads(ground)
+    assert zones.pads.landing_projection == ()
+
+
 def test_malformed_pad_does_not_remove_existing_set(fleet):
     _, (a, _) = fleet
     zones, sent, _, _ = a

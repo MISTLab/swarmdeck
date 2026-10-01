@@ -913,7 +913,7 @@ def test_the_bridge_feeds_away_sites_once_the_battery_no_longer_covers_the_retur
     sup.tick = record
     bridge._flight_tick()
     assert seen[0].away_site is None
-    assert sup.state == RETURNING and sup.landing_away_due
+    assert sup.state == RETURNING and sup.away_site_wanted
     bridge._flight_tick()
     assert seen[1].away_site is not None and seen[1].away_site.safe
     assert sup.state == LANDING
@@ -937,6 +937,88 @@ def test_a_landing_away_never_picks_a_site_by_a_fresh_peer(
         assert distance > bridge.flight_config.footprint_radius_m + 1.0
     else:
         assert distance <= 0.2
+
+
+def test_a_peer_arriving_at_the_site_during_the_descent_stops_it_and_another_site_is_chosen(
+    drone_module, sim_module
+):
+    """Review r0 #1 (return-persist): aerial platforms have no peer
+    separation monitor, so the landing site is checked against fresh peers
+    every tick of a non-emergency approach and descent."""
+    bridge = land_away_rig(drone_module, sim_module)
+    landing_peers(bridge, 96.0, 5.0)  # stale: not there yet
+    bridge._flight_tick()
+    bridge._flight_tick()
+    sup = bridge.supervisor
+    assert sup.state == LANDING
+    assert math.hypot(sup._landing_site[0] - 5.0, sup._landing_site[1]) <= 0.2
+    bridge._flight_tick()
+    descending = bridge._publish_setpoint.call_args.args[0]
+    assert descending.z < 1.3
+    bridge.map_pose = lambda: {"x": 5.0, "y": 0.0, "z": 1.0, "yaw": 0.0}
+    landing_peers(bridge, 99.0, 5.0)  # the peer drives under the drone
+    bridge._flight_tick()
+    assert sup.state == RETURNING
+    held = bridge._publish_setpoint.call_args.args[0]
+    assert held.z == pytest.approx(1.0)
+    assert "landing_site_taken" in [a.code for a in sup.alerts()]
+    bridge._flight_tick()
+    assert sup.state == LANDING
+    x, y, _ground = sup._landing_site
+    assert math.hypot(x - 5.0, y) > bridge.flight_config.footprint_radius_m + 1.0
+
+
+def foreign_pads(bridge, *zones):
+    """Other robots' pads as PadExclusions projects them for a drone: (x, y,
+    z, reach) in its navigation frame, its own pad never among them."""
+    bridge._terrain_exclusions = SimpleNamespace(
+        pads=SimpleNamespace(landing_projection=tuple(zones))
+    )
+
+
+def test_a_landing_away_never_picks_another_robots_empty_pad(drone_module, sim_module):
+    """Review r0 #2: another drone's pad, its owner elsewhere (no peer
+    there), is no landing site; another site is chosen."""
+    bridge = land_away_rig(drone_module, sim_module)
+    foreign_pads(bridge, (5.0, 0.0, 0.0, 2.1))
+    bridge._flight_tick()
+    bridge._flight_tick()
+    sup = bridge.supervisor
+    assert sup.state == LANDING
+    x, y, _ground = sup._landing_site
+    assert math.hypot(x - 5.0, y) > 2.1
+
+
+def test_with_every_site_on_another_robots_pad_the_no_site_path_follows(
+    drone_module, sim_module
+):
+    bridge = land_away_rig(drone_module, sim_module)
+    foreign_pads(bridge, (5.0, 0.0, 0.0, 10.0))
+    bridge._flight_tick()
+    bridge._flight_tick()
+    sup = bridge.supervisor
+    assert sup.state == RETURNING
+    alert = next(a for a in sup.alerts() if a.code == "no_landing_site")
+    assert "another robot's pad" in alert.message
+
+
+def test_a_critical_landing_never_picks_another_robots_pad(drone_module, sim_module):
+    bridge = critical_hold_rig(drone_module, sim_module, barrier=False)
+    foreign_pads(bridge, (2.0, 0.0, 0.0, 2.1))
+    bridge._flight_tick()
+    sup = bridge.supervisor
+    assert sup.state == drone_module.EMERGENCY_LANDING
+    assert sup._landing_site[:2] == (0.0, 0.0)
+
+
+def test_the_drones_own_home_pad_stays_a_landing_site(drone_module, sim_module):
+    bridge = make_bridge(drone_module, sim_module)
+    see(bridge, hangar_corner())
+    foreign_pads(bridge, (4.5, 0.0, 0.0, 2.1))
+    site = bridge._home_landing_site()
+    assert site.safe and (site.x, site.y) == (0.0, 0.0)
+    foreign_pads(bridge, (0.5, 0.0, 0.0, 2.1))
+    assert not bridge._home_landing_site().safe
 
 
 def test_a_barrier_on_the_approach_makes_a_critical_landing_vertical(

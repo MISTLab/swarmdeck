@@ -108,6 +108,96 @@ def test_drone_never_gets_any_pad_and_switch_removes_ground_zones():
     assert policy(cfg, fleet, "ground")["zones"] == []
 
 
+def two_drones():
+    fleet = robots()
+    fleet["drone"].capabilities = ["pad_exclusions"]
+    fleet["drone_2"] = Robot(
+        "drone_2", robot_type="iridia_drone", capabilities=["pad_exclusions"]
+    )
+    fleet["ground"].live_mapping = live("ground")
+    fleet["drone"].live_mapping = live("drone")
+    fleet["drone_2"].live_mapping = live("drone_2", x=5.0)
+    return fleet
+
+
+def test_a_drone_gets_other_drones_pads_for_landing_but_never_its_own():
+    """Review r0 #2 (return-persist): a drone never lands on another
+    robot's pad, its owner there or not. Its zones are every other drone's
+    pad, in its own navigation frame, out to that drone's take-off clearance
+    plus this drone's footprint."""
+    from swarmdeck_server.fleet.drone_pads import platform_spec
+
+    fleet = two_drones()
+    message = policy({}, fleet, "drone")
+    assert [zone["drone_id"] for zone in message["zones"]] == ["drone_2"]
+    assert message["zones"][0]["center"] == pytest.approx([5, 0, 0])
+    footprint = platform_spec("iridia_drone").footprint_radius
+    assert message["zones"][0]["radius_m"] == pytest.approx(1.755 + footprint)
+    # Ground robots still get every drone's pad, at the ground reach.
+    ground = policy({}, fleet, "ground")
+    assert sorted(zone["drone_id"] for zone in ground["zones"]) == [
+        "drone",
+        "drone_2",
+    ]
+    assert ground["zones"][0]["radius_m"] > 2.4
+
+
+def test_a_drone_gets_another_drones_pad_from_the_known_simulation_world():
+    fleet = robots()
+    del fleet["drone"]
+    cfg = {
+        "fleet": {
+            "robot_count": 3,
+            "robot_prefix": "robot_",
+            "robot_type": "bunker",
+            "robot_types": {"robot_1": "drone", "robot_2": "drone"},
+        },
+        "map": {
+            "start_poses": {
+                "robot_1": {"x": 10, "y": 5, "yaw": math.pi / 2},
+                "robot_2": {"x": 12, "y": 5, "z": 0.05},
+            }
+        },
+    }
+    fleet["robot_1"] = Robot("robot_1", robot_type="iridia_drone")
+    message = policy(cfg, fleet, "robot_1")
+    assert [zone["drone_id"] for zone in message["zones"]] == ["robot_2"]
+    assert message["zones"][0]["center"] == pytest.approx([0, -2, 0.05])
+
+
+def test_the_state_loop_delivers_other_drones_pads_to_a_drone():
+    import asyncio
+    from unittest.mock import AsyncMock
+    from swarmdeck_server.fleet.drone_pads import sync_pad_exclusions
+    from swarmdeck_server.fleet.registry import Registry
+
+    reg = Registry()
+    reg.robots = two_drones()
+    reg.send = AsyncMock(return_value=True)
+    state = NS(registry=reg, CONFIG={}, _alerts={})
+    asyncio.run(sync_pad_exclusions(state))
+    sent = {call.args[0]: call.args[1] for call in reg.send.call_args_list}
+    assert [zone["drone_id"] for zone in sent["drone"]["zones"]] == ["drone_2"]
+    assert [zone["drone_id"] for zone in sent["drone_2"]["zones"]] == ["drone"]
+
+
+def test_a_lone_drone_is_sent_nothing():
+    import asyncio
+    from unittest.mock import AsyncMock
+    from swarmdeck_server.fleet.drone_pads import sync_pad_exclusions
+    from swarmdeck_server.fleet.registry import Registry
+
+    reg = Registry()
+    reg.robots = robots()
+    reg.robots["drone"].capabilities = ["pad_exclusions"]
+    for robot in reg.robots.values():
+        robot.live_mapping = live(robot.robot_id)
+    reg.send = AsyncMock(return_value=True)
+    state = NS(registry=reg, CONFIG={}, _alerts={})
+    asyncio.run(sync_pad_exclusions(state))
+    assert [call.args[0] for call in reg.send.call_args_list] == ["ground"]
+
+
 def test_operator_mark_works_without_a_merge_in_named_navigation_frame():
     fleet = robots()
     cfg = {
@@ -552,6 +642,9 @@ def test_unserved_robot_clears_pad_retry_alert(reason):
         ground.robot_type = (
             "unknown" if reason == "unknown_platform" else "iridia_drone"
         )
+        if reason == "drone":
+            # A lone drone: no other robot's pad to keep it off.
+            reg.remove("drone")
     state = NS(registry=reg, CONFIG=cfg, _alerts={"drone_pad_ground": {}})
     cleared = []
 

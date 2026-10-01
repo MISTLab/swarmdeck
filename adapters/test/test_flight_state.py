@@ -33,6 +33,15 @@ def test_emergency_landing_from_any_flying_state(state):
     assert machine.can(EMERGENCY_LANDING)
 
 
+def test_a_landing_whose_site_is_taken_goes_back_to_returning():
+    """return-persist review r0 #1: a return's landing whose site is taken
+    returns to the return, to choose another site."""
+    machine = FlightStateMachine()
+    machine.state = LANDING
+    machine.go(RETURNING, 1.0)
+    assert machine.state == RETURNING
+
+
 @pytest.mark.parametrize(
     "start, target",
     [
@@ -86,6 +95,7 @@ ALLOWED = {
     (RETURNING, EMERGENCY_LANDING),
     (LANDING, LANDED),
     (LANDING, FLYING),  # a landing called off: the ground is unsafe
+    (LANDING, RETURNING),  # a return's landing whose site is taken
     (LANDING, EMERGENCY_LANDING),
     (EMERGENCY_LANDING, LANDED),
 }

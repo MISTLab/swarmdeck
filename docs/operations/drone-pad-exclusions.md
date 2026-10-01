@@ -1,8 +1,19 @@
 # Drone-pad no-go zones
 
-`fleet.drone.pad_exclusion_enabled` defaults to `true`. It affects ground
-robots only; no drone receives any pad zone. Set it to `false` to withdraw the
-zones. `configs/5robot_subt_drone.yaml` enables it explicitly.
+`fleet.drone.pad_exclusion_enabled` defaults to `true`. Ground robots get
+every drone's pad as an MGG no-go zone. A drone gets every *other* drone's pad,
+never its own, for its landing sites only (return-persist, review r0 #2): it
+never lands on another robot's pad, its owner there or not. The drone's
+adapter keeps those zones out of MGG (`no_go_discs` stays empty, so its
+overflight and exploration are unchanged) and refuses any landing site within
+them (`DroneBridge._on_another_robots_pad`), for a landing away from home, a
+critical landing, a home site and an operator Land; a site taken during a
+landing stops its descent (`landing_site_taken`). A drone's reach is the other
+drone's take-off clearance plus its own footprint radius
+(`drone_pads.landing_reach`: 1.755 + 0.354 = 2.109 m for two SubT drones). A
+lone drone gets nothing. Set the switch to `false` to withdraw every zone,
+landing ones included. `configs/5robot_subt_drone.yaml` enables it
+explicitly.
 
 The fleet server owns pad placement. In simulation, configured drone start
 poses are known pads immediately, even before the drone connects or maps merge.

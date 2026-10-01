@@ -210,6 +210,17 @@ class DroneConfig:
             + TOUCHDOWN_SETTLE_S
         )
 
+    def landing_away_s(self, move_m: float, height_m: float) -> float:
+        """A landing away from home's time (return-persist, review r0 #3):
+        braking and settling, the level move over its site at SITE_MOVE_MPS,
+        and the descent of `height_m` to the site's ground with the
+        touchdown settle."""
+        return (
+            ARRIVAL_S
+            + max(0.0, float(move_m)) / SITE_MOVE_MPS
+            + self.landing_s(height_m)
+        )
+
     def return_overhead_s(self, height_m: float) -> float:
         """A return home's time beyond its route: its start, the arrival,
         the move to a site within home_tolerance_m and the landing."""
