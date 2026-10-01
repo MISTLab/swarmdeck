@@ -818,3 +818,50 @@ def test_each_ego_down_period_is_counted_and_flagged():
     assert "battery no longer covered" not in text
     result = report.run_report(run, "robot_4", [], 120.0)
     assert result["ego_down"] == flags["ego_down"]
+
+
+def test_a_landing_away_keeps_its_initiating_reason_through_a_recovery():
+    """Review r1 #5: EGO back during the landing it caused clears
+    `ego_down`; the landing stays one for a planner down."""
+    run = [
+        state(0, "robot_4", 0.0, flight("flying")),
+        state(10, "robot_4", 5.0, flight("flying", alerts=["ego_down"])),
+        state(
+            31,
+            "robot_4",
+            5.0,
+            flight("landing", 600.0, alerts=["ego_down", "landing_away"]),
+        ),
+        state(
+            33,
+            "robot_4",
+            5.0,
+            flight("landing", 598.0, alerts=["ego_recovered", "landing_away"]),
+        ),
+        state(40, "robot_4", 5.0, flight("landed", 590.0, alerts=["no_recharge"])),
+    ]
+    flags = report.drone_flags(run, "robot_4")
+    assert flags["landed_without_recharge"][0]["why"] == (
+        "the trajectory planner was down"
+    )
+
+
+def test_the_landing_away_reason_comes_from_its_message():
+    landing = flight("landing", 600.0)
+    landing["alerts"] = [
+        {
+            "code": "landing_away",
+            "level": "warn",
+            "message": "Trajectory planner down for 20 s: landing at a safe site "
+            "5.0 m from home; no recharge will follow",
+        }
+    ]
+    run = [
+        state(0, "robot_4", 0.0, flight("flying")),
+        state(10, "robot_4", 5.0, landing),
+        state(20, "robot_4", 5.0, flight("landed", 590.0)),
+    ]
+    flags = report.drone_flags(run, "robot_4")
+    assert flags["landed_without_recharge"][0]["why"] == (
+        "the trajectory planner was down"
+    )

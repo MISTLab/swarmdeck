@@ -287,6 +287,21 @@ def _recharged(flight, before_pct) -> bool:
     )
 
 
+def _landing_away_reason(flight) -> str:
+    """Why the supervisor's `landing_away` was made: its message says so
+    (flight_supervisor), else whether `ego_down` was raised with it."""
+    alerts = flight.get("alerts") or []
+    message = next(
+        (a.get("message") or "" for a in alerts if a.get("code") == "landing_away"),
+        "",
+    )
+    if "trajectory planner down" in message.lower():
+        return LANDED_AWAY_EGO_DOWN
+    if any(a.get("code") == "ego_down" for a in alerts):
+        return LANDED_AWAY_EGO_DOWN
+    return LANDED_AWAY_BATTERY
+
+
 def relaunched_after_recharge(records, robot_id) -> bool:
     """A take-off after a recharge (a countdown, or an instant swap).
     taking_off lasts at least the climb and the 2 s hold (3.5 s to 1.2 m),
@@ -364,10 +379,10 @@ def drone_flags(records, robot_id) -> dict:
             airborne_pct = flight.get("battery_pct", airborne_pct)
         if state in ("flying", "taking_off"):
             landing_away = False
-        elif "landing_away" in codes:
-            landing_away = (
-                LANDED_AWAY_EGO_DOWN if "ego_down" in codes else LANDED_AWAY_BATTERY
-            )
+        elif "landing_away" in codes and not landing_away:
+            # Its reason as it began (review r1 #5): EGO back during the
+            # landing clears `ego_down`, not the landing's cause.
+            landing_away = _landing_away_reason(flight)
         previous = state
         last = record
     if since is not None:
