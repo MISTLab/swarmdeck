@@ -139,8 +139,28 @@ MGG's collision checks (including peer bodies) and the adapter's peer reservatio
 and goal-ownership checks; the adapter never resubmits the failed path.
 Controller rejection/patience recovery also suppresses simulation's blind wedge
 reverse while exploration is active. Existing physical no-progress wedge escape
-and escape outside exploration are unchanged. Global-route peer-body validation
+and escape outside exploration are unchanged, except that a replacement route
+retires an armed escape: one `cmd_vel` owner (drone-r3 robot_2 reversed against
+its own replacement route for 8.7 s). Global-route peer-body validation
 belongs to MGG, not this retry policy.
+
+**Wedged sites** (`adapters/wedge_sites.py`, drone-r3 robot_2). A ground robot's
+second level physical no-progress failure (`Failed to make progress`, or the
+route-progress watchdog) within 1.0 m and 300 s of an earlier one excludes the
+site from that robot's own exploration. The exclusion goes on
+`/<robot>/mgg/scouting_exclusions` (`adapters/scouting_exclusions.py`): a disc
+of 1.0 m centre-line reach, 0.5 m ahead of the base, for 300 s, at most 3 per
+robot. It is never a fleet terrain zone and never shared with another robot.
+MGG applies it to exploration only, never to operator goals or RETURN_HOME.
+Tilted failures, peer stops, controller rejections and aerial robots record
+none. A robot inside one of its own exclusions with no path waits in the same
+bounded no-go windows as inside a terrain zone.
+
+**Parked beside its own zone** (drone-r3 robot_1). A ground robot's session that
+ends `locally_exhausted` or blocked within reach of one of its own zones in force
+(a trip zone or a wedge exclusion) explores again 1 s after the first of them
+expires. This happens once, and any operator command, goal, start or stop
+first cancels it.
 Each failed movement starts a new 15-second replacement-planning window; time
 spent executing a path does not consume the next window. Publishing or accepting
 a replacement path does not reset the attempt budget, nor does recovery progress
@@ -1235,7 +1255,12 @@ It still enforces these checks:
   robot's actual motion;
 - **staying on its track:** the trust covers only the track itself. More
   than 0.25 m from it, the retreat aborts;
-- **worsening tilt:** more than 2° above the tilt at the start;
+- **worsening tilt:** more than 2° above the worse of the tilt at the start
+  and the highest tilt its own track was driven at (each crumb keeps it). Above
+  that the robot holds still (zero velocity); the retreat aborts only once the
+  tilt has stayed up for 0.6 s, so a momentary spike or rocking passes.
+  drone-r3 robot_0's retreat aborted on a 10° to 13° rise in its first 3 cm,
+  over a track it had driven at up to 15.6°;
 - **the terminal tilt limit** (30° by default), which stays terminal;
 - **odometry freshness and continuity:** pose and attitude arrive together
   from each `odom -> base_link` TF as one timestamped sample. A sample older
@@ -1248,7 +1273,10 @@ It still enforces these checks:
   advances nothing, until fresh odometry arrives or the sample goes stale at
   0.5 s. With TF at 10 Hz or faster, each 5 Hz tick nominally has a new one;
 - **forward-driven track only:** it never follows a stretch the robot drove in
-  reverse.
+  reverse off its track. Reversing back over its own forward track (within
+  0.15 m of it) trims the track back to that point instead, so rocking in place
+  keeps the ground driven forward behind it. drone-r3 robot_0 rocked 0.15 m for
+  20 s and was left 0.18 m of track.
 
 Details:
 
@@ -1358,6 +1386,15 @@ Details:
   stopped, which counts as one movement attempt against the existing budget.
   A planner that ends first (exploration blocked or stopped, a navigate goal
   failed) stops the retreat with a zero Twist before reporting that outcome.
+- **Zone escape** (drone-r3 robot_0). Exploration may be waiting in the bounded
+  no-go windows with MGG still finding no path. When a window ends and the robot
+  stands within reach of its own zone in force (its last trip zone, or one of its
+  own wedge exclusions), the bridge backs it out along its track as above, with
+  no zone exempt. It may only move away from its own zone's centre. It succeeds
+  once clear of that zone's reach, otherwise it ends at the 2 m bound or the
+  track's end. It is logged `zone escape: …`, or `no zone escape: <why>` with no
+  motion. The per-spot cap of two retreats applies. MGG's next retry plans from
+  where it stopped, and a path arriving meanwhile supersedes it.
 - **Operator.** Any new command (stop, cancel, drive, a new goal) ends the
   retreat at once, logged as `tilt retreat stopped: superseded by a new
   command`, without an alert. The robot reports mode `recover` while backing
