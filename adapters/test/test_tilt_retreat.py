@@ -319,8 +319,14 @@ def test_a_track_driven_in_reverse_is_not_backed_along():
     assert retreat.status(7) is None
 
 
-def test_the_retreat_stops_where_the_forward_stretch_began():
-    """Forward 0-2 m, reversed to 1.5 m, forward again: only 3.05-1.5 m."""
+def test_backing_over_its_own_forward_track_keeps_the_ground_behind_it():
+    """Forward 0-2 m, reversed back over it to 1.5 m, forward again to 3 m.
+
+    The reverse retraced ground driven forward moments before, so the track
+    is trimmed back to 1.5 m rather than ended there (ground-escape D1,
+    drone-r3 robot_0): all of 0-3 m is forward-driven ground, and the
+    retreat runs to its 2 m bound.
+    """
     retreat = TiltRetreat()
     for i in range(41):
         record(retreat, 0.05 * i, 0.0, deg(2.0), yaw=0.0)
@@ -330,6 +336,40 @@ def test_the_retreat_stops_where_the_forward_stretch_began():
         record(retreat, 1.5 + 0.05 * i, 0.0, deg(2.0), yaw=0.0)
     assert begin(retreat) is None
     robot = Robot()
+    _commands, end = run(retreat, robot, lambda r: 20.0)
+    assert end.outcome == "bounded" and "2.0 m bound" in end.reason
+    assert robot.x == pytest.approx(3.05 - RETREAT_PATH_M, abs=0.08)
+
+
+def test_rocking_on_a_ledge_keeps_the_track_it_drove_forward():
+    """drone-r3 robot_0: rocking 0.15 m back and forth for 20 s laid
+    alternating forward and reversed crumbs, and the retreat found 0.18 m of
+    track (S:424). Backing over its own forward track trims it instead."""
+    retreat = TiltRetreat()
+    for i in range(31):
+        record(retreat, 0.05 * i, 0.0, deg(9.0), yaw=0.0)  # forward 0-1.5 m
+    for _ in range(6):
+        for x in (1.45, 1.4, 1.35):
+            record(retreat, x, 0.01, deg(12.0), yaw=0.05)
+        for x in (1.4, 1.45, 1.5):
+            record(retreat, x, -0.01, deg(9.0), yaw=-0.05)
+    assert all(x <= 1.5 + 1e-9 for x, _y in retreat.track())
+    assert begin(retreat, x=1.5, tilt_deg=10.0) is None
+    assert retreat.path_length() == pytest.approx(1.5, abs=0.02)
+
+
+def test_reversing_off_its_own_track_still_ends_the_track_there():
+    """Reversed 0.3 m beside its forward track: that is ground it never drove
+    forward, so the retreat stops where the reverse began, as before."""
+    retreat = TiltRetreat()
+    for i in range(41):
+        record(retreat, 0.05 * i, 0.0, deg(2.0), yaw=0.0)
+    for i in range(1, 11):
+        record(retreat, 2.0 - 0.05 * i, 0.3, deg(2.0), yaw=0.0)
+    for i in range(1, 31):
+        record(retreat, 1.5 + 0.05 * i, 0.3, deg(2.0), yaw=0.0)
+    assert begin(retreat, y=0.3) is None
+    robot = Robot(y=0.3)
     _commands, end = run(retreat, robot, lambda r: 20.0)
     assert end.outcome == "succeeded" and "end of" in end.reason
     assert robot.x == pytest.approx(1.5, abs=0.08)
@@ -357,6 +397,62 @@ def test_a_track_that_ends_up_ahead_of_the_robot_aborts():
 
 
 # ------------------------------------------------------------------ aborts
+
+
+def test_a_momentary_tilt_spike_holds_then_resumes():
+    """drone-r3 robot_0 rocked between 8° and 15.6°; a spike above its start
+    tilt stops the motion, and the retreat resumes once it passes."""
+    retreat = TiltRetreat()
+    straight_track(retreat)  # driven at 2°
+    assert begin(retreat, tilt_deg=10.0) is None
+    first = retreat.tick(0.2, PoseSample(3.05, 0.0, 0.0, deg(10.0), 0.2))
+    assert first.linear < 0
+    spike = retreat.tick(0.4, PoseSample(3.03, 0.0, 0.0, deg(13.0), 0.4))
+    assert (spike.linear, spike.angular) == (0.0, 0.0)
+    assert retreat.status(7) == "active"
+    still = retreat.tick(0.6, PoseSample(3.03, 0.0, 0.0, deg(13.0), 0.6))
+    assert (still.linear, still.angular) == (0.0, 0.0)
+    resumed = retreat.tick(0.8, PoseSample(3.03, 0.0, 0.0, deg(10.5), 0.8))
+    assert isinstance(resumed, RetreatCommand) and resumed.linear < 0
+
+
+def test_a_tilt_held_above_the_rise_threshold_aborts_after_the_hold():
+    retreat = TiltRetreat()
+    straight_track(retreat)
+    assert begin(retreat, tilt_deg=10.0) is None
+    assert retreat.tick(0.2, PoseSample(3.05, 0.0, 0.0, deg(10.0), 0.2)).linear < 0
+    steps = [
+        retreat.tick(t, PoseSample(3.03, 0.0, 0.0, deg(13.0), t))
+        for t in (0.4, 0.6, 0.8, 1.0, 1.2)
+    ]
+    ends = [s for s in steps if isinstance(s, RetreatEnd)]
+    assert ends and ends[0].outcome == "aborted"
+    assert "tilt rose to 13° from 10°" in ends[0].reason
+    held = steps[: steps.index(ends[0])]
+    assert held and all((s.linear, s.angular) == (0.0, 0.0) for s in held)
+    assert steps.index(ends[0]) == 3  # held 0.6 s, from 0.4 to 1.0
+
+
+def test_the_tilt_its_own_track_was_driven_at_is_not_worsening():
+    """Operator: "trust its own track". It drove these crumbs forward at 14°;
+    backing over them at 14° from a 10° start is not a worsening tilt."""
+    retreat = TiltRetreat()
+    for i in range(61):
+        record(retreat, 0.05 * i, 0.0, deg(14.0 if i < 50 else 9.0))
+    assert begin(retreat, tilt_deg=10.0) is None
+    # 13° for the first 0.2 m (1.3 s): past start + 2°, within the track's 14°.
+    _commands, end = run(retreat, Robot(), lambda r: 13.0 if r.x > 2.85 else 10.0)
+    assert end.outcome == "succeeded", end.reason
+    assert end.retraced_m >= 0.3
+
+
+def test_a_tilt_two_degrees_past_its_own_track_still_aborts():
+    retreat = TiltRetreat()
+    for i in range(61):
+        record(retreat, 0.05 * i, 0.0, deg(14.0 if i < 50 else 9.0))
+    assert begin(retreat, tilt_deg=10.0) is None
+    _commands, end = run(retreat, Robot(), lambda r: 16.4 if r.x < 2.9 else 10.0)
+    assert end.outcome == "aborted" and "tilt rose to 16°" in end.reason
 
 
 def test_a_tilt_rising_two_degrees_above_the_start_aborts():
