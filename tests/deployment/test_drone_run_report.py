@@ -642,6 +642,10 @@ def test_a_landing_away_because_the_battery_no_longer_covered_the_return_is_flag
 def test_a_good_run_raises_no_flags():
     flags = report.drone_flags(good_run(), "robot_4")
     assert flags == {
+        "no_plan": [],
+        "no_plan_periods": 0,
+        "no_plan_returns": 0,
+        "no_plan_landings": 0,
         "blocked_airborne": [],
         "landed_without_recharge": [],
         # Not recorded by this run's adapter.
@@ -891,3 +895,43 @@ def test_an_explicit_battery_landing_is_not_blamed_on_a_planner_down_too():
     assert flags["landed_without_recharge"][0]["why"] == (
         "the battery no longer covered the return"
     )
+
+
+def test_no_plan_period_counts_include_active_waiting_and_escalations():
+    run = []
+    for t, status, nav, name, alerts in [
+        (0, "waiting", "idle", "flying", []),
+        (30, "exploring", "active", "flying", []),
+        (40, "waiting", "succeeded", "flying", []),
+        (101, "stopped", "idle", "returning", ["no_plan"]),
+        (110, "stopped", "failed", "returning", ["no_plan", "return_retry"]),
+        (140, "stopped", "idle", "landing", ["no_plan", "landing_away"]),
+        (150, "stopped", "idle", "landed", []),
+    ]:
+        row = state(t, "robot_4", 8, flight(name, alerts=alerts))
+        row.update(exploration_status=status, nav_status=nav)
+        run.append(row)
+    flags = report.drone_flags(run, "robot_4")
+    assert flags["no_plan_periods"] == 2
+    assert flags["no_plan_returns"] == 1
+    assert flags["no_plan_landings"] == 1
+    assert flags["no_plan"][1]["duration_s"] == 61
+    assert flags["no_plan"][1]["escalations"] == ["return", "landing_away"]
+
+
+def test_no_plan_reporting_excludes_ego_down_and_executing_paths():
+    rows = [
+        state(0, "robot_4", 8, flight("flying", alerts=["ego_down"])),
+        state(100, "robot_4", 8, flight("flying")),
+    ]
+    for row in rows:
+        row.update(exploration_status="waiting", nav_status="active")
+    assert report.drone_flags(rows, "robot_4")["no_plan_periods"] == 0
+
+
+def test_no_plan_landing_reason_is_not_mislabelled_battery():
+    f = flight("landing", alerts=["landing_away", "no_plan"])
+    f["alerts"][0][
+        "message"
+    ] = "No plan and return refused for 30 s: landing at a safe site"
+    assert report._landing_away_reason(f) == "no plan and return refused"
