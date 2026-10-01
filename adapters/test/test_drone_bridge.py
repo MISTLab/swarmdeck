@@ -7377,3 +7377,51 @@ def test_randomized_threads_never_publish_across_an_invalidation(
     for generation, outage, captured in published:
         assert outage is None
         assert captured == generation
+
+
+def test_no_plan_active_waiting_drone_r6_replay(drone_module, sim_module, monkeypatch):
+    """Idle healthy EGO + endlessly active MGG waiting must not burn the sortie."""
+    clock, bridge = ego_rig(drone_module, sim_module, monkeypatch)
+    bridge.exploration = EgoPausedExploration()
+    bridge.exploration.status = "waiting"
+    bridge.exploration.reason = "planner returned no path; retrying in 10.0 s"
+    bridge.map_pose = lambda: {"x": 8.45, "y": 1.70, "z": 1.67, "yaw": 0.0}
+    site = LandingCheck(True, 7.5, 1.7, 0.0)
+    bridge._away_landing_site = MagicMock(return_value=site)
+    applied = []
+    apply = bridge._apply
+
+    def record(actions):
+        applied.extend(actions)
+        apply([a for a in actions if not isinstance(a, drone_module.FlyHome)])
+
+    bridge._apply = record
+    run_timers(clock, bridge, 59, beat="WAIT_TARGET")
+    assert bridge.supervisor.state == FLYING
+    assert "ego_down" not in alert_codes(bridge)
+    run_timers(clock, bridge, 2, beat="WAIT_TARGET")
+    assert bridge.supervisor.state == RETURNING
+    assert "no_plan" in alert_codes(bridge)
+    assert sum(isinstance(a, drone_module.FlyHome) for a in applied) == 1
+    # The existing asynchronous return-refusal seam used by MGG's no route.
+    bridge._return_generation = bridge._goal_generation
+    bridge.nav_status = "failed"
+    run_timers(clock, bridge, 1, beat="WAIT_TARGET")
+    assert "return_retry" in alert_codes(bridge)
+    run_timers(clock, bridge, 30, beat="WAIT_TARGET")
+    assert bridge.supervisor.state == LANDING
+    assert "no plan" in alert_codes(bridge)["landing_away"].message.lower()
+
+
+@pytest.mark.parametrize("where", ["live", "remembered"])
+def test_landing_approach_can_leave_start_margin_but_not_cross_wall(
+    drone_module, sim_module, where
+):
+    bridge = make_bridge(drone_module, sim_module)
+    point = (0.43, 0.0, 1.67)
+    if where == "live":
+        bridge._latest_points = np.array([point])
+    else:
+        bridge.obstacles.add_points([point], (0, 0, 1.67))
+    assert bridge._approach_clear((0, 0, 1.67), LandingCheck(True, -1, 0, 0))
+    assert not bridge._approach_clear((0, 0, 1.67), LandingCheck(True, 1, 0, 0))

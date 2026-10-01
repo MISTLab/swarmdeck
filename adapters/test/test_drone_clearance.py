@@ -502,3 +502,33 @@ def test_a_scan_landing_mid_evaluation_never_mixes_two_maps():
     assert len(snap.hits) == len(snap.spans) == len(snap.keys)
     with pytest.raises(ValueError):
         snap.hits[0, 0] = 1.0  # immutable
+
+
+@pytest.mark.parametrize(
+    "point, end, clear",
+    [
+        ((0.43, 0, 1.67), (-1, 0), True),  # r6: margin, not body
+        ((0.43, 0, 1.67), (1, 0), False),  # toward the wall
+        ((0.43, 0, 1.67), (0, 1), False),  # no strictly outward departure
+        ((0.30, 0, 1.67), (-1, 0), False),  # planning footprint not exempt
+        ((-0.8, 0, 1.67), (-1, 0), False),  # obstacle newly swept
+        ((0.43, 0, 1.67), (-0.01, 0), False),  # endpoint still in margin
+    ],
+)
+def test_level_approach_only_exempts_outward_departure_from_start_margin(
+    point, end, clear
+):
+    from adapters.drone_clearance import level_approach_clear
+
+    assert (
+        level_approach_clear(
+            [point],
+            (0, 0, 1.67),
+            end,
+            0.554,
+            0.325,
+            0.2,
+            footprint_radius_m=0.354,
+        )
+        is clear
+    )

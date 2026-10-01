@@ -219,6 +219,11 @@ class FlightInputs:
     # `ego_down`; None without a health monitor. Moved since the last tick,
     # with EGO up, an outage or restart came and went between two ticks.
     ego_generation: int | None = None
+    # Scouting (including blocked/restarting), without a route accepted by
+    # the flight controller. Planner "active" alone is not an executable path.
+    no_plan: bool = False
+    path_active: bool = False
+    operator_epoch: int = 0
 
 
 class FlightSupervisor:
@@ -262,6 +267,10 @@ class FlightSupervisor:
         # and the distance from home at the last failure.
         self._return_retry_at: float | None = None
         self._return_failed_m: float | None = None
+        self._no_plan_since: float | None = None
+        self._no_plan_epoch = 0
+        self._no_plan_return = False
+        self._no_plan_refused_since: float | None = None
         # Arrived home with no site to land on: holding over the pad.
         self._holding_home = False
         self._verdict = None
@@ -313,6 +322,7 @@ class FlightSupervisor:
                 or verdict.remaining_s
                 <= self._budget_s() + self.config.battery.return_slack_s
                 or self._ego_landing_due(self._last_now)
+                or self._no_plan_return
             )
         )
 
@@ -398,6 +408,11 @@ class FlightSupervisor:
                 self.config.battery.auto_relaunch and not self._relaunch_cancelled
             ),
             "operator_task": self.operator_task,
+            "no_plan_s": (
+                None
+                if self._no_plan_since is None
+                else round(max(0.0, now - self._no_plan_since), 1)
+            ),
             "height_m": (
                 round(z - self.config.base_height_m - self._ground_z, 2)
                 if z is not None and self._ground_z is not None
@@ -530,6 +545,10 @@ class FlightSupervisor:
         self._relaunch_due = False
         self._holding_home = False
         self._ego_resume = None
+        self._no_plan_since = None
+        self._no_plan_return = False
+        self._no_plan_refused_since = None
+        self._clear("no_plan")
         if state == LANDED:
             return notice
         self._resume_exploration = False
@@ -577,6 +596,8 @@ class FlightSupervisor:
             # The bridge's home site is checked from the drone's pose,
             # approach included (_home_landing_site(approach_from=...)).
             return self._land_home(inputs, site)
+        if self._no_plan_return and self._no_plan_refused_since is None:
+            self._no_plan_refused_since = inputs.now
         self._return_attempts += 1
         distance = self._home_distance(inputs)
         progressed = (
@@ -654,8 +675,56 @@ class FlightSupervisor:
         else:
             self._clear("setpoints_lost")
         actions = self._ego_watch(inputs)
+        if self.ego_down or inputs.path_active:
+            self._no_plan_refused_since = None
         actions += self._airborne_tick(inputs, dt)
+        actions += self._no_plan_watch(inputs)
         return self._ego_gate(actions)
+
+    def _no_plan_watch(self, inputs: FlightInputs):
+        """Bound airborne scouting without a usable path across MGG sessions.
+
+        Battery/emergency and EGO health run first. Automatic blocked holds
+        and restarts do not reset this clock; flight, an operator takeover,
+        or an EGO outage do. The return uses the existing persistent retry.
+        """
+        if self._no_plan_epoch != inputs.operator_epoch:
+            self._no_plan_since = None
+            self._no_plan_epoch = inputs.operator_epoch
+        if (
+            self.state != FLYING
+            or self.ego_down
+            or not inputs.no_plan
+            or inputs.path_active
+        ):
+            self._no_plan_since = None
+            return []
+        if self._no_plan_since is None:
+            # An already blocked session has the existing retry ladder.
+            # Start this clock only for active scouting, then keep it
+            # through subsequent blocked holds/restarts until flight resumes.
+            if not inputs.exploring:
+                return []
+            self._no_plan_since = inputs.now
+        elapsed = inputs.now - self._no_plan_since
+        if elapsed < self.config.no_plan_return_s:
+            return []
+        actions = self.blocked_return(inputs, "no executable exploration path")
+        self._no_plan_return = True
+        self._alert(
+            "no_plan",
+            "warn",
+            f"No executable exploration path for {elapsed:.0f} s: returning home",
+        )
+        return actions
+
+    def _no_plan_landing_due(self, now: float) -> bool:
+        return (
+            self._no_plan_return
+            and not self.ego_down
+            and self._no_plan_refused_since is not None
+            and now - self._no_plan_refused_since >= self.config.no_plan_land_s
+        )
 
     def _airborne_tick(self, inputs: FlightInputs, dt: float):
         """Every state but landed: landing, the battery, the return."""
@@ -925,6 +994,8 @@ class FlightSupervisor:
         self._alerts.pop(code, None)
 
     def _begin_return(self) -> None:
+        self._no_plan_return = False
+        self._no_plan_refused_since = None
         self._return_attempts = 0
         self._return_retry_at = None
         self._return_failed_m = None
@@ -948,10 +1019,21 @@ class FlightSupervisor:
         covered, it keeps returning, and the emergency landing at the
         critical level stays the last resort."""
         site = inputs.away_site
+        no_plan_due = self._no_plan_landing_due(inputs.now)
+        if no_plan_due and (site is None or not site.safe):
+            self._alert(
+                "no_landing_site",
+                "warn",
+                "No plan and return refused; no qualified landing site "
+                f"({site.reason if site is not None else 'no site observed'}): "
+                "holding between return retries; emergency policy unchanged",
+            )
         if site is not None and site.safe:
             away_s = self._away_needed_s(inputs, site)
-            if verdict.remaining_s < max(verdict.needed_s, away_s):
-                return self._land_away(inputs, verdict, site, away_s)
+            if no_plan_due or verdict.remaining_s < max(verdict.needed_s, away_s):
+                return self._land_away(
+                    inputs, verdict, site, away_s, no_plan=no_plan_due
+                )
             self._clear("no_landing_site")
         elif verdict.margin_s < 0.0 and site is not None:
             self._alert(
@@ -962,7 +1044,7 @@ class FlightSupervisor:
                 f"in reach ({site.reason or 'unknown'}): still returning; "
                 "emergency landing at the critical level",
             )
-        elif verdict.margin_s >= 0.0:
+        elif verdict.margin_s >= 0.0 and not no_plan_due:
             self._clear("no_landing_site")
         if self._return_retry_at is not None and inputs.now >= self._return_retry_at:
             self._return_retry_at = None
@@ -1026,7 +1108,13 @@ class FlightSupervisor:
         return [self._hold(x, y, z, yaw), FlyHome()]
 
     def _land_away(
-        self, inputs: FlightInputs, verdict, site: LandingCheck, away_s: float
+        self,
+        inputs: FlightInputs,
+        verdict,
+        site: LandingCheck,
+        away_s: float,
+        *,
+        no_plan: bool = False,
     ):
         """Give up the return for a safe `site` where the drone is, while
         the reserve is intact. The bridge checked the level approach to it
@@ -1044,11 +1132,14 @@ class FlightSupervisor:
         self._alert(
             "landing_away",
             "warn",
-            f"Battery no longer covers the return with a landing to spare "
-            f"({verdict.remaining_s:.0f} s left; home needs "
-            f"{verdict.needed_s:.0f} s, this site {away_s:.0f} s, reserve "
-            f"included): landing at a safe site {where}; no recharge will "
-            "follow",
+            (
+                f"No plan and return refused for {self.config.no_plan_land_s:.0f} s"
+                if no_plan
+                else f"Battery no longer covers the return with a landing to spare "
+                f"({verdict.remaining_s:.0f} s left; home needs "
+                f"{verdict.needed_s:.0f} s, this site {away_s:.0f} s, reserve included)"
+            )
+            + f": landing at a safe site {where}; no recharge will follow",
         )
         return actions
 
@@ -1282,7 +1373,11 @@ class FlightSupervisor:
         self._ego_down_reason = None
         self._ego_resume = None
         self._ego_recovered_at = None
+        self._no_plan_since = None
+        self._no_plan_return = False
+        self._no_plan_refused_since = None
         for code in (
+            "no_plan",
             "ego_down",
             "ego_recovered",
             "collision",

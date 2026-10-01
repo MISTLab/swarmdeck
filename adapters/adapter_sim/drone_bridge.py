@@ -1022,6 +1022,23 @@ class DroneBridge(RobotBridge):
         fresh = self._odom_at is not None and now - self._odom_at <= ODOMETRY_STALE_S
         exploration = getattr(self, "exploration", None)
         ego_down, ego_generation = self._ego_status(now)
+        path_active = self._goal_handle is not None and self.nav_status == "active"
+        exploration_held = (
+            getattr(self, "_blocked_epoch", None) is not None
+            or getattr(self, "_blocked_restart", None) is not None
+        )
+        no_plan = bool(
+            exploration is not None
+            and (
+                exploration.active
+                or exploration_held
+                or getattr(exploration, "status", None) == "blocked"
+            )
+            and not path_active
+            and not self._teleop_in_progress()
+            # A navigation objective being planned is not scouting.
+            and not (self.nav_status == "active" and self._route_objective != "explore")
+        )
         return FlightInputs(
             now=now,
             pose=(pose["x"], pose["y"], pose.get("z", 0.0), pose["yaw"]),
@@ -1035,10 +1052,10 @@ class DroneBridge(RobotBridge):
             setpoints_lost=self._setpoints_lost,
             ego_down=ego_down,
             ego_generation=ego_generation,
-            exploration_held=(
-                getattr(self, "_blocked_epoch", None) is not None
-                or getattr(self, "_blocked_restart", None) is not None
-            ),
+            exploration_held=exploration_held,
+            no_plan=no_plan,
+            path_active=path_active,
+            operator_epoch=self.operator_epoch,
         )
 
     def _space_above_clear(self, inputs: FlightInputs) -> bool:
@@ -1085,6 +1102,7 @@ class DroneBridge(RobotBridge):
                 config.footprint_radius_m + APPROACH_MARGIN_M,
                 config.base_height_m + APPROACH_MARGIN_M,
                 APPROACH_MARGIN_M,
+                footprint_radius_m=config.footprint_radius_m,
             ):
                 return False
         return True

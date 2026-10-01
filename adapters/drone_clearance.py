@@ -530,16 +530,32 @@ def takeoff_space_clear(
     return not bool(np.any(near))
 
 
-# A critical landing's level approach (review r0 C1) keeps the drone's body
-# (footprint_radius) this clear of every point, and its underside this much
-# above anything under it.
+# Extra clearance around the conservative planning footprint, not the
+# physical collision body's radius or an EGO/MGG voxel-inflation distance.
+# A landing approach also keeps the underside this far above obstacles.
 APPROACH_MARGIN_M = 0.2
 
 
-def level_approach_clear(points, start, end_xy, radius_m, below_m, above_m) -> bool:
+def level_approach_clear(
+    points,
+    start,
+    end_xy,
+    radius_m,
+    below_m,
+    above_m,
+    *,
+    footprint_radius_m: float | None = None,
+) -> bool:
     """No point within `radius_m` horizontally of the straight segment from
     `start` (x, y, z) to `end_xy`, between `below_m` under and `above_m`
-    over the start's height: the space a level flight there sweeps."""
+    over the start's height: the space a level flight there sweeps.
+
+    Only the extra start clearance margin may overlap a return: departure
+    must strictly increase its distance from the outset and end outside the
+    margin. The planning footprint itself is NEVER exempt (nor are unknown
+    voxels assumed free). This checks observed points, not inflated voxels
+    or the simulator's physical collision cylinder.
+    """
     if points is None:
         return True
     points = np.asarray(points, dtype=float).reshape(-1, 3)
@@ -559,4 +575,15 @@ def level_approach_clear(points, start, end_xy, radius_m, below_m, above_m) -> b
         else np.zeros(len(candidates))
     )
     distance = np.linalg.norm(candidates - (a + t[:, None] * ab), axis=1)
-    return not bool(np.any(distance <= radius_m))
+    blocked = distance <= radius_m
+    if footprint_radius_m is not None and 0 < footprint_radius_m <= radius_m:
+        start_distance = np.linalg.norm(candidates - a, axis=1)
+        end_distance = np.linalg.norm(candidates - (a + ab), axis=1)
+        outward_margin = (
+            (start_distance > footprint_radius_m)
+            & (start_distance <= radius_m)
+            & (((candidates - a) @ ab) < 0.0)
+            & (end_distance > radius_m)
+        )
+        blocked &= ~outward_margin
+    return not bool(np.any(blocked))

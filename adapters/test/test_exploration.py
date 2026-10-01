@@ -2822,3 +2822,53 @@ def test_pad_retry_never_restarts_after_unacknowledged_pause_or_new_goal():
         explorer._drive_controller_replan(now + 60)
         explorer.start_client.call_async.assert_not_called()
         assert not explorer.active
+
+
+def test_fresh_waiting_session_has_a_first_path_deadline(monkeypatch):
+    bridge, explorer = rig()
+    clock = [10.0]
+    monkeypatch.setattr("adapters.exploration.time.monotonic", lambda: clock[0])
+    explorer.start()
+    explorer.start_client.call_async.return_value.set_result(NS(success=True))
+    for now in (20, 40, 69):
+        clock[0] = now
+        explorer.on_status(
+            NS(
+                data=json.dumps(
+                    {
+                        "stamp_ns": 1000000001,
+                        "state": "waiting",
+                        "reason": "planner returned no path; retrying in 10.0 s",
+                    }
+                )
+            )
+        )
+        explorer.tick()
+        assert explorer.active
+    clock[0] = 70.1
+    explorer.tick()
+    assert not explorer.active and explorer.status == "blocked"
+    assert "first path" in explorer.reason
+
+
+def test_first_path_deadline_uses_drone_configuration_and_status_cannot_extend_it(
+    monkeypatch,
+):
+    from adapters.drone_config import DroneConfig
+
+    bridge, explorer = rig()
+    bridge.flight_config = DroneConfig(no_plan_return_s=75)
+    clock = [10.0]
+    monkeypatch.setattr("adapters.exploration.time.monotonic", lambda: clock[0])
+    explorer.start()
+    explorer.start_client.call_async.return_value.set_result(NS(success=True))
+    assert explorer.first_path_deadline == 85
+    clock[0] = 84
+    explorer.on_status(
+        NS(data=json.dumps({"stamp_ns": 1000000001, "state": "waiting"}))
+    )
+    explorer.tick()
+    assert explorer.active and explorer.first_path_deadline == 85
+    clock[0] = 85
+    explorer.tick()
+    assert not explorer.active
