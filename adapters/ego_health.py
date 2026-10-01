@@ -75,6 +75,24 @@ def ego_node_namespace(robot: str) -> str:
 
 
 class EgoHealth:
+    """EGO-Planner's health, and the fence its goals are published through.
+
+    The invalidation generation (review r3): `generation` counts every
+    event after which a goal planned before it must not reach EGO -- an
+    outage recorded (a heartbeat timeout, found by whoever asks, telemetry
+    included; a stall while commanded), a new session (restart, INIT), and
+    the end of an outage. It only ever grows: recovery bumps it, never
+    resets it. Every mutation of this monitor, and every bump, happens
+    under `fence`, a plain lock; the drone bridge publishes EGO goals under
+    the same lock (`admit_fenced`, then the publish), so a goal is published
+    wholly before or wholly after any of these events, and one published
+    after carries a generation that no longer matches. Holders of the fence
+    take no other lock and wait for nothing.
+
+    Public methods take the fence. The `*_fenced` ones are for a caller
+    already holding it (the bridge's EGO callbacks and its publication); a
+    plain `threading.Lock` is never taken twice."""
+
     def __init__(
         self,
         now: float,
@@ -83,7 +101,8 @@ class EgoHealth:
     ) -> None:
         self.timeout_s = float(timeout_s)
         self.recovered_s = float(recovered_s)
-        self._lock = threading.Lock()
+        self.fence = threading.Lock()
+        self.generation = 0
         self._started = float(now)
         self._last_beat: float | None = None
         # EGO's node in the ROS graph at the last look; None: not looked.
@@ -108,87 +127,132 @@ class EgoHealth:
         self._commanded_at: float | None = None
         self._previous: tuple[float, bool] | None = None
 
+    # ----------------------------------------------------------- the fence
+
     def beat(self, now: float, state: str | None = None) -> None:
         """A heartbeat: any `planning/fsm_state` or `planning/command_state`
         message; `state`, the String state if it is the former."""
-        with self._lock:
-            self._open_if_silent(now)
-            if state is not None:
-                self._state = state
-            if state == EGO_INIT and self._running:
-                self._restart(now)
-            elif state is not None:
-                self._running = state != EGO_INIT
-            if self._outage is not None:
-                last = self._last_beat
-                if (
-                    self._steady_since is None
-                    or last is None
-                    or now - last > EGO_BEAT_GAP_S
-                ):
-                    self._steady_since = now
-            self._last_beat = now
+        with self.fence:
+            self.beat_fenced(now, state)
 
     def restarted(self, now: float) -> None:
         """A new EGO session: the ordered link's command sequence fell."""
-        with self._lock:
-            self._restart(now)
+        with self.fence:
+            self.restarted_fenced(now)
 
     def observe_command(self, now: float, commanded: bool, position) -> None:
         """The bridge's EGO tick: whether a route is commanded (an EGO route
         under way, no retreat of the adapter's own), and where the drone is."""
-        with self._lock:
-            previous, self._previous = self._previous, (now, bool(commanded))
-            if not commanded:
-                last = self._commanded_at
-                if last is not None and now - last > EGO_STALL_GAP_S:
-                    self._reset_progress()
-                return
-            anchor = self._anchor
-            if anchor is None or math.dist(position, anchor) >= EGO_STALL_PROGRESS_M:
-                self._anchor = tuple(position)
-                self._stalled_s = 0.0
-            elif previous is not None and previous[1]:
-                self._stalled_s += min(max(0.0, now - previous[0]), 1.0)
-            self._commanded_at = now
-            if self._stalled_s >= EGO_STALL_S - 1e-6 and self._outage is None:
-                self.outages += 1
-                self._outage = (
-                    f"commanded for over {EGO_STALL_S:.0f} s without progress "
-                    f"(state {self._state or 'unknown'}): stalled"
-                )
-                self._steady_since = None
-                self._needs_restart = True
-                self._reset_progress()
+        with self.fence:
+            self._observe_command(now, commanded, position)
 
     def node_listed(self, listed: bool | None) -> None:
-        with self._lock:
+        with self.fence:
             self._listed = listed
 
     def silent_s(self, now: float) -> float:
-        with self._lock:
+        with self.fence:
             return now - self._last_heard()
 
     def down(self, now: float) -> str | None:
-        """Why EGO cannot plan now, or None while it runs."""
-        with self._lock:
-            self._open_if_silent(now)
-            if self._outage is None:
-                return None
-            steady, last = self._steady_since, self._last_beat
+        """Why EGO cannot plan now, or None while it runs. Records an
+        outage, or its end, when one is due (and bumps the generation)."""
+        with self.fence:
+            return self._down(now)
+
+    def status(self, now: float) -> tuple[str | None, int]:
+        """`down(now)` and the generation after it, read together."""
+        with self.fence:
+            return self._down(now), self.generation
+
+    def capture(self) -> int:
+        """The generation a route or submission is planned under."""
+        with self.fence:
+            return self.generation
+
+    def beat_fenced(self, now: float, state: str | None = None) -> None:
+        self._open_if_silent(now)
+        if state is not None:
+            self._state = state
+        if state == EGO_INIT and self._running:
+            self._restart(now)
+        elif state is not None:
+            self._running = state != EGO_INIT
+        if self._outage is not None:
+            last = self._last_beat
             if (
-                not self._needs_restart
-                and steady is not None
-                and last is not None
-                and now - last <= EGO_BEAT_GAP_S
-                and last - steady >= self.recovered_s - 1e-9
+                self._steady_since is None
+                or last is None
+                or now - last > EGO_BEAT_GAP_S
             ):
-                self._outage = None
-                self._steady_since = None
-                return None
-            return self._outage
+                self._steady_since = now
+        self._last_beat = now
+
+    def restarted_fenced(self, now: float) -> None:
+        self._restart(now)
+
+    def admit_fenced(self, now: float, captured: int | None) -> str | None:
+        """Under the fence, just before a publish: why a goal planned under
+        generation `captured` may not be published now, or None. Refused
+        while EGO is down, and whenever anything invalidating happened
+        since the capture, recovered from or not."""
+        down = self._down(now)
+        if down is not None:
+            return down
+        if captured is not None and captured != self.generation:
+            return (
+                "planned before an EGO-Planner outage or restart "
+                f"(generation {captured}, now {self.generation})"
+            )
+        return None
 
     # ------------------------------------------------------------ internals
+
+    def _bump(self) -> None:
+        self.generation += 1
+
+    def _down(self, now: float) -> str | None:
+        self._open_if_silent(now)
+        if self._outage is None:
+            return None
+        steady, last = self._steady_since, self._last_beat
+        if (
+            not self._needs_restart
+            and steady is not None
+            and last is not None
+            and now - last <= EGO_BEAT_GAP_S
+            and last - steady >= self.recovered_s - 1e-9
+        ):
+            self._outage = None
+            self._steady_since = None
+            self._bump()
+            return None
+        return self._outage
+
+    def _observe_command(self, now: float, commanded: bool, position) -> None:
+        previous, self._previous = self._previous, (now, bool(commanded))
+        if not commanded:
+            last = self._commanded_at
+            if last is not None and now - last > EGO_STALL_GAP_S:
+                self._reset_progress()
+            return
+        anchor = self._anchor
+        if anchor is None or math.dist(position, anchor) >= EGO_STALL_PROGRESS_M:
+            self._anchor = tuple(position)
+            self._stalled_s = 0.0
+        elif previous is not None and previous[1]:
+            self._stalled_s += min(max(0.0, now - previous[0]), 1.0)
+        self._commanded_at = now
+        if self._stalled_s >= EGO_STALL_S - 1e-6 and self._outage is None:
+            self.outages += 1
+            self._outage = (
+                f"commanded for over {EGO_STALL_S:.0f} s without progress "
+                f"(state {self._state or 'unknown'}): stalled"
+            )
+            self._steady_since = None
+            self._needs_restart = True
+            self._reset_progress()
+            self._bump()
 
     def _last_heard(self) -> float:
         return self._started if self._last_beat is None else self._last_beat
@@ -210,6 +274,7 @@ class EgoHealth:
             why = f"no heartbeat for over {self.timeout_s:.0f} s"
         if self._outage is None:
             self.outages += 1
+            self._bump()
         self._outage = why
         self._steady_since = None
 
@@ -223,6 +288,7 @@ class EgoHealth:
         self._running = False
         self._needs_restart = False
         self._reset_progress()
+        self._bump()
         if self._outage is None:
             self.outages += 1
             self._outage = "restarted: a new EGO-Planner session holds no goal"

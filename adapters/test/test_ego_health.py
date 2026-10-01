@@ -240,3 +240,100 @@ def test_a_stall_ends_only_with_a_new_session_and_its_steady_heartbeat():
     health.restarted(end + 1.0)
     beats(health, end + 1.0, end + 4.0)
     assert health.down(end + 4.0) is None
+
+
+# Review r3: the invalidation generation.
+
+
+def test_every_invalidating_event_bumps_the_generation_and_nothing_resets_it():
+    from adapters.ego_health import EGO_STALL_S
+
+    health = EgoHealth(0.0)
+    seen = [health.capture()]
+
+    def bumped():
+        seen.append(health.capture())
+        return seen[-1] > seen[-2]
+
+    beats(health, 0.0, 10.0)
+    assert health.down(10.0) is None and not bumped()  # steady: nothing
+    assert health.down(15.5) is not None and bumped()  # a timeout, found by a read
+    assert health.down(16.0) is not None and not bumped()
+    beats(health, 16.0, 19.0)
+    assert health.down(19.0) is None and bumped()  # recovered: bumped, not reset
+    health.restarted(20.0)
+    assert bumped()  # a new session
+    beats(health, 20.0, 23.0)
+    assert health.down(23.0) is None and bumped()
+    health.beat(24.0, "EXEC_TRAJ")
+    health.beat(24.5, "INIT")
+    assert bumped()  # an INIT restart
+    beats(health, 25.0, 28.0)
+    assert health.down(28.0) is None and bumped()
+    assert commanded(health, 28.0, 28.0 + EGO_STALL_S + 2.0) is not None
+    assert bumped()  # a stall
+    assert seen == sorted(seen)
+
+
+def test_a_capture_from_before_any_event_is_never_admitted_again():
+    health = EgoHealth(0.0)
+    beats(health, 0.0, 5.0)
+    captured = health.capture()
+    with health.fence:
+        assert health.admit_fenced(5.0, captured) is None
+    health.restarted(5.5)
+    beats(health, 5.5, 9.0)
+    assert health.down(9.0) is None  # back
+    with health.fence:
+        assert "generation" in health.admit_fenced(9.0, captured)
+        assert health.admit_fenced(9.0, health.generation) is None
+
+
+def test_randomized_events_admit_exactly_the_captures_nothing_invalidated():
+    """Property, over random interleavings: a capture is admitted if and
+    only if EGO is up and no invalidating event came after it, as an oracle
+    counting the events itself sees them (a restart, an INIT after another
+    state, an outage starting or ending)."""
+    import random
+
+    for seed in range(300):
+        rng = random.Random(seed)
+        health = EgoHealth(0.0)
+        t = 0.0
+        events = 0
+        running = False
+
+        def poll():
+            nonlocal events, was_down
+            down = health.down(t) is not None
+            if down != was_down:
+                events += 1
+            was_down = down
+            return down
+
+        was_down = False
+        poll()
+        captures = []
+        for _step in range(100):
+            t += rng.choice((0.1, 0.5, 1.0, 1.0, 2.0, 6.0))
+            kind = rng.random()
+            if kind < 0.5:
+                state = rng.choice(("WAIT_TARGET", "EXEC_TRAJ", "INIT"))
+                if state == "INIT" and running:
+                    events += 1
+                running = state != "INIT"
+                health.beat(t, state)
+            elif kind < 0.58:
+                events += 1
+                running = False
+                health.restarted(t)
+            elif kind < 0.75:
+                poll()
+                captures.append((health.capture(), events))
+            elif captures:
+                captured, at = rng.choice(captures)
+                down = poll()
+                with health.fence:
+                    admitted = health.admit_fenced(t, captured) is None
+                assert admitted == (not down and events == at), (seed, _step)
+            poll()
