@@ -1127,6 +1127,40 @@ class DroneBridge(RobotBridge):
             return "its ground is not below the drone"
         return None
 
+    def _vertical_landing_site(self, x: float, y: float, z: float):
+        """No-route/no-site fallback: observed flat ground directly below,
+        below the underside and clear of peers/foreign pads. No lateral
+        approach or home/relaunch clearance is needed. Log each refusal
+        with the measurements used; the supervisor includes it in its alert.
+        """
+        site = landing_check(self.ground, x, y, self.flight_config.footprint_radius_m)
+        if not site.safe:
+            tops = self.ground.disk(
+                x, y, self.flight_config.footprint_radius_m + self.ground.cell_m / 2
+            )
+            seen = [top for top in tops if top is not None]
+            unobserved = 1.0 - len(seen) / len(tops) if tops else 1.0
+            spread = f"{max(seen) - min(seen):.3f}" if seen else "unknown"
+            reason = (
+                f"landing_check: {site.reason}; unobserved_fraction={unobserved:.3f}; "
+                f"step_range_m={spread}"
+            )
+        else:
+            below = self._under_the_drone(site, x, y, z)
+            reason = (
+                f"_under_the_drone: {below}; ground_z_m={site.ground_z:.3f}; "
+                f"underside_z_m={z - self.flight_config.base_height_m:.3f}"
+                if below
+                else self._landing_refusal(site)
+            )
+        if reason is not None:
+            self.node.get_logger().warn(
+                f"[{self.id}] vertical landing refused at ({x:.3f}, {y:.3f}, {z:.3f}): "
+                f"{reason}"
+            )
+            return replace(site, safe=False, reason=reason)
+        return site
+
     def _away_landing_site(self, x: float, y: float, z: float):
         """A critical landing's, or a landing away from home's, nearest safe
         site that the drone can reach flying level from where it is (review
@@ -1157,8 +1191,13 @@ class DroneBridge(RobotBridge):
         them."""
         pads = getattr(getattr(self, "_terrain_exclusions", None), "pads", None)
         for pad_x, pad_y, _pad_z, reach in getattr(pads, "landing_projection", ()):
-            if math.hypot(site.x - pad_x, site.y - pad_y) <= reach:
-                return "another robot's pad"
+            distance = math.hypot(site.x - pad_x, site.y - pad_y)
+            if distance <= reach:
+                return (
+                    "_landing_refusal: another robot's pad; "
+                    f"pad_xy=({pad_x:.3f}, {pad_y:.3f}); "
+                    f"distance_m={distance:.3f}; exclusion_radius_m={reach:.3f}"
+                )
         return None
 
     def _by_a_peer(self, site) -> str | None:
@@ -1171,8 +1210,13 @@ class DroneBridge(RobotBridge):
             return None
         reach = self.flight_config.footprint_radius_m + PEER_LANDING_CLEARANCE_M
         for peer_x, peer_y in read():
-            if math.hypot(site.x - peer_x, site.y - peer_y) <= reach:
-                return "a peer robot is there"
+            distance = math.hypot(site.x - peer_x, site.y - peer_y)
+            if distance <= reach:
+                return (
+                    "_landing_refusal: a peer robot is there; "
+                    f"peer_xy=({peer_x:.3f}, {peer_y:.3f}); "
+                    f"distance_m={distance:.3f}; clearance_m={reach:.3f}"
+                )
         return None
 
     def _takeoff_radius_m(self) -> float:
@@ -1970,6 +2014,15 @@ class DroneBridge(RobotBridge):
                 # supervisor lands on before the reserve is used.
                 x, y, z, _yaw = inputs.pose
                 inputs = replace(inputs, away_site=self._away_landing_site(x, y, z))
+            if (
+                self.supervisor.state == RETURNING
+                and inputs.ego_down is None
+                and not inputs.path_active
+                and self.supervisor._no_plan_landing_due(now)
+                and (inputs.away_site is None or not inputs.away_site.safe)
+            ):
+                x, y, z, _yaw = inputs.pose
+                inputs = replace(inputs, here_site=self._vertical_landing_site(x, y, z))
             target = self.supervisor.landing_site
             if target is not None:
                 # Aerial platforms have no peer separation monitor: the site

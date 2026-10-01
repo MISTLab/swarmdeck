@@ -21,7 +21,7 @@ config may adjust the mission under `fleet.drone`:
         ego_down_land_s: 20
         # Monotonic seconds without an executable exploration path; then
         # seconds of refused return before trying a qualified landing away.
-        no_plan_return_s: 60
+        no_plan_return_s: 90
         no_plan_land_s: 30
         battery:
           recharge_s: 300        # 0 = instant swap
@@ -172,8 +172,9 @@ class DroneConfig:
     # needs no planner. Back before that, the objective resumes.
     ego_down_land_s: float = 20.0
     # r3–r6 recordings: longest waiting stretch that resumed exploration
-    # was 58.15 wall seconds (r4); 60 bounds the r6 endless MGG retry.
-    no_plan_return_s: float = 60.0
+    # was 58.15 wall seconds (r4), with up to 59.15 s between active-route
+    # samples. 90 gives at least 30 s headroom while bounding r6's retries.
+    no_plan_return_s: float = 90.0
     # Three of MGG's 10 s retry windows, after the first refused return.
     no_plan_land_s: float = 30.0
     pad_exclusion_enabled: bool = True

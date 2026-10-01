@@ -2009,6 +2009,12 @@ def test_the_generation_seen_on_the_pad_is_no_change_in_flight():
     assert "ego_recovered" not in codes(sup)
 
 
+def no_plan_supervisor():
+    """Keep the original 60 s replay as coverage of a configured threshold."""
+    config = DroneConfig(no_plan_return_s=60)
+    return FlightSupervisor(config, DroneBattery(config.battery, 3.0))
+
+
 def no_plan_inputs(now, **fields):
     fields.setdefault("exploring", True)
     fields.setdefault("no_plan", True)
@@ -2016,7 +2022,7 @@ def no_plan_inputs(now, **fields):
 
 
 def test_no_plan_drone_r6_wait_return_refused_then_qualified_landing():
-    sup = supervisor()
+    sup = no_plan_supervisor()
     fly(sup)
     sup.tick(no_plan_inputs(114))
     assert not sup.tick(no_plan_inputs(173.9))
@@ -2040,7 +2046,7 @@ def test_no_plan_drone_r6_wait_return_refused_then_qualified_landing():
 
 @pytest.mark.parametrize("wait", [20, 30, 58.2])
 def test_no_plan_brief_replanning_wait_does_not_return(wait):
-    sup = supervisor()
+    sup = no_plan_supervisor()
     fly(sup)
     sup.tick(no_plan_inputs(10))
     sup.tick(no_plan_inputs(10 + wait))
@@ -2051,7 +2057,7 @@ def test_no_plan_brief_replanning_wait_does_not_return(wait):
 
 
 def test_no_plan_ego_down_precedence_and_grace():
-    sup = supervisor()
+    sup = no_plan_supervisor()
     fly(sup)
     sup.tick(no_plan_inputs(10))
     actions = sup.tick(no_plan_inputs(70, ego_down="node gone"))
@@ -2063,7 +2069,7 @@ def test_no_plan_ego_down_precedence_and_grace():
 
 
 def test_no_plan_return_without_site_keeps_retrying_until_emergency():
-    sup = supervisor()
+    sup = no_plan_supervisor()
     fly(sup)
     sup.tick(no_plan_inputs(10))
     sup.tick(no_plan_inputs(70))
@@ -2079,7 +2085,7 @@ def test_no_plan_return_without_site_keeps_retrying_until_emergency():
 
 
 def test_no_plan_return_path_and_operator_stop_clear_deadlines():
-    sup = supervisor()
+    sup = no_plan_supervisor()
     fly(sup)
     sup.tick(no_plan_inputs(10))
     sup.tick(no_plan_inputs(70))
@@ -2094,7 +2100,7 @@ def test_no_plan_return_path_and_operator_stop_clear_deadlines():
 
 
 def test_no_plan_clock_survives_blocked_hold_and_restart_but_not_operator_takeover():
-    sup = supervisor()
+    sup = no_plan_supervisor()
     fly(sup)
     sup.tick(no_plan_inputs(10))
     sup.tick(no_plan_inputs(40, exploring=False, exploration_held=True))
@@ -2127,7 +2133,7 @@ def test_no_plan_custom_deadlines_and_ego_recovery_start_fresh():
 
 @pytest.mark.parametrize("state", [RETURNING, LANDING])
 def test_no_plan_does_not_take_over_existing_return_or_landing(state):
-    sup = supervisor()
+    sup = no_plan_supervisor()
     fly(sup)
     if state == RETURNING:
         sup.operator_return(no_plan_inputs(10))
@@ -2136,3 +2142,106 @@ def test_no_plan_does_not_take_over_existing_return_or_landing(state):
     sup.tick(no_plan_inputs(11))
     sup.tick(no_plan_inputs(80))
     assert "no_plan" not in {a.code for a in sup.alerts()}
+
+
+@pytest.mark.parametrize("between_ticks", [False, True])
+def test_no_plan_return_preserves_escalation_after_ego_recovery(between_ticks):
+    sup = supervisor()
+    fly(sup)
+    sup.tick(no_plan_inputs(10, ego_generation=1))
+    sup.tick(no_plan_inputs(100, ego_generation=1))
+    assert sup.state == RETURNING
+    sup.route_finished(no_plan_inputs(101), "return_home", False, None)
+    if not between_ticks:
+        sup.tick(no_plan_inputs(102, ego_down="restart", ego_generation=2))
+    actions = sup.tick(no_plan_inputs(107, ego_generation=2))
+    assert FlyHome() in actions
+    sup.route_finished(no_plan_inputs(108), "return_home", False, None)
+    sup.tick(no_plan_inputs(137.9, away_site=SAFE, ego_generation=2))
+    assert sup.state == RETURNING
+    sup.tick(no_plan_inputs(138, away_site=SAFE, ego_generation=2))
+    assert sup.state == LANDING
+    assert "no plan" in codes(sup)["landing_away"].message.lower()
+
+
+def test_no_plan_away_site_search_waits_for_refusal():
+    sup = supervisor()
+    fly(sup)
+    sup.tick(no_plan_inputs(10))
+    sup.tick(no_plan_inputs(100))
+    assert sup.state == RETURNING
+    assert not sup.away_site_wanted
+    sup.route_finished(no_plan_inputs(101), "return_home", False, None)
+    assert sup.away_site_wanted
+    sup.tick(no_plan_inputs(102, no_plan=False, path_active=True))
+    assert not sup.away_site_wanted
+
+
+@pytest.mark.parametrize("clear", [False, True])
+def test_no_route_and_no_site_vertical_landing_or_critical_hold(clear):
+    sup = supervisor()
+    fly(sup)
+    sup.tick(no_plan_inputs(10))
+    sup.tick(no_plan_inputs(100))
+    sup.route_finished(no_plan_inputs(101), "return_home", False, None)
+    here = LandingCheck(
+        clear,
+        8.45,
+        1.70,
+        0.0 if clear else None,
+        None if clear else "landing_check: unobserved_fraction=1.000",
+    )
+    actions = sup.tick(no_plan_inputs(131, here_site=here))
+    assert sup.battery.remaining_flight_s() > sup.config.battery.reserve_s
+    if clear:
+        assert sup.state == LANDING and CancelRoute() in actions
+        assert sup._landing_site == (8.45, 1.70, 0.0)
+        assert not sup._recharge_authorized
+        assert (
+            codes(sup)["landing_away"].message
+            == "no route and no site: vertical descent"
+        )
+        assert "emergency_landing" not in codes(sup)
+    else:
+        assert sup.state == RETURNING and holds(actions)
+        alert = codes(sup)["no_landing_site"]
+        assert alert.level == "critical" and "operator" in alert.message.lower()
+        assert "unobserved_fraction=1.000" in alert.message
+
+
+def test_no_route_vertical_fallback_does_not_override_ego_down():
+    sup = supervisor()
+    fly(sup)
+    sup.tick(no_plan_inputs(10))
+    sup.tick(no_plan_inputs(100))
+    sup.route_finished(no_plan_inputs(101), "return_home", False, None)
+    here = LandingCheck(True, 8.45, 1.70, 0.0)
+    sup.tick(no_plan_inputs(131, ego_down="node gone", here_site=here))
+    sup.tick(no_plan_inputs(151, ego_down="node gone", here_site=here))
+    assert sup.state == RETURNING
+    assert "landing_away" not in codes(sup)
+    assert codes(sup)["ego_down"].level == "critical"
+
+
+def test_no_route_vertical_descent_touches_down_without_recharging_or_using_reserve():
+    sup = supervisor()
+    fly(sup)
+    sup.tick(no_plan_inputs(10))
+    sup.tick(no_plan_inputs(100))
+    sup.route_finished(no_plan_inputs(101), "return_home", False, None)
+    here = LandingCheck(True, 8.45, 1.70, 0.0)
+    sup.tick(no_plan_inputs(131, here_site=here))
+    assert sup.state == LANDING
+    z = 1.67
+    for k in range(1, 100):
+        actions = sup.tick(
+            inputs(131 + k * 0.2, pose=(8.45, 1.70, z, 0), armed=True, here_site=here)
+        )
+        for hold in holds(actions):
+            assert (hold.x, hold.y) == (8.45, 1.70)
+            z = max(GROUND, hold.z)
+        if Arm(False) in actions:
+            break
+    assert sup.state == LANDED
+    assert "no_recharge" in codes(sup)
+    assert sup.battery.remaining_flight_s() > sup.config.battery.reserve_s

@@ -58,6 +58,14 @@ it was exploring (or held for a blocked-exploration retry), the return with
 a fresh route and count. An operator task is broken off, an operator goal
 dropped; neither resumes, nor does anything after an operator stop.
 
+No-plan scouting has a separate bounded escalation: after no_plan_return_s
+without an executable path it returns; after no_plan_land_s of refused return
+it lands away. With no qualified away site it may descend vertically onto
+observed flat ground directly below, checked below the underside and clear
+of peers/foreign pads by the bridge; otherwise it holds with a critical
+operator alert. EGO owns outages but recovery preserves this return reason.
+Battery emergencies still take precedence.
+
 The supervisor decides; the bridge carries out the actions it returns. No ROS.
 """
 
@@ -199,7 +207,9 @@ class FlightInputs:
     home_site: LandingCheck | None = None
     away_site: LandingCheck | None = None
     # While landing: the site under the drone, and whether it passes the
-    # home checks (an in-place descent's recharge, review r2 I3).
+    # home checks (an in-place descent's recharge, review r2 I3). Also, when
+    # a no-plan return is refused past its bound with no away site: the
+    # bridge's observed, flat, below-underside, peer/pad-clear vertical site.
     here_site: LandingCheck | None = None
     here_home: bool = False
     # While landing (not an emergency): why the site landed on is no longer
@@ -322,7 +332,7 @@ class FlightSupervisor:
                 or verdict.remaining_s
                 <= self._budget_s() + self.config.battery.return_slack_s
                 or self._ego_landing_due(self._last_now)
-                or self._no_plan_return
+                or self._no_plan_refused_since is not None
             )
         )
 
@@ -911,7 +921,12 @@ class FlightSupervisor:
         self._clear("ego_down")
         state = self.state
         if state == RETURNING and not self._holding_home:
+            # EGO owns the outage, not the reason we were returning. A
+            # recovered planner gets fresh attempts and a fresh refusal
+            # grace, but must not erase the bounded no-plan escalation.
+            no_plan_return = self._no_plan_return
             self._begin_return()
+            self._no_plan_return = no_plan_return
             then, actions = "resuming the return home with a fresh route", [FlyHome()]
         elif state == FLYING and resume == "explore":
             then, actions = "resuming exploration with a fresh plan", [
@@ -1017,17 +1032,50 @@ class FlightSupervisor:
         away keeps the reserve even when its site costs more than the
         return's landing at home. With no site, once the trip home is not
         covered, it keeps returning, and the emergency landing at the
-        critical level stays the last resort."""
+        critical level stays the last resort. A no-plan refusal deadline
+        additionally allows controlled vertical landing on checked ground
+        directly below, or a critical operator alert while holding.
+        """
         site = inputs.away_site
         no_plan_due = self._no_plan_landing_due(inputs.now)
         if no_plan_due and (site is None or not site.safe):
+            here = inputs.here_site
+            x, y, z, _yaw = inputs.pose
+            directly_below = (
+                here is not None
+                and here.safe
+                and here.ground_z is not None
+                and math.hypot(here.x - x, here.y - y) <= 1e-6
+                and here.ground_z < z - self.config.base_height_m
+            )
+            if directly_below:
+                _reason, actions = self.land(inputs, here)
+                self._landing_return = "away"
+                self._clear("return_retry")
+                self._clear("no_landing_site")
+                self._alert(
+                    "landing_away", "warn", "no route and no site: vertical descent"
+                )
+                return actions
+            why = (
+                here.reason or "site is not directly below the drone's underside"
+                if here is not None
+                else "directly-under ground was not checked"
+            )
             self._alert(
                 "no_landing_site",
-                "warn",
-                "No plan and return refused; no qualified landing site "
-                f"({site.reason if site is not None else 'no site observed'}): "
-                "holding between return retries; emergency policy unchanged",
+                "critical",
+                f"No plan, no route and no site; vertical descent refused: {why}; "
+                "holding between return retries; operator intervention required",
             )
+            actions = [self._hold(*inputs.pose)]
+            if (
+                self._return_retry_at is not None
+                and inputs.now >= self._return_retry_at
+            ):
+                self._return_retry_at = None
+                actions.append(FlyHome())
+            return actions
         if site is not None and site.safe:
             away_s = self._away_needed_s(inputs, site)
             if no_plan_due or verdict.remaining_s < max(verdict.needed_s, away_s):
