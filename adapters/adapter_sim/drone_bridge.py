@@ -128,6 +128,11 @@ from adapters.drone_blocked import (
     RETURN,
     BlockedExplorationRetry,
 )
+from adapters.ego_health import (
+    EGO_NODE_NAME as EGO_NODE_NAME,
+    EgoHealth,
+    ego_node_namespace,
+)
 from adapters.ego_link import LegacyEgoLink, OrderedEgoLink, SequenceStore
 from adapters.ego_route import ARRIVED, EGO_STARTING, FAILED, NEXT, EgoRoute
 from adapters.ego_route import EGO_NO_REPLAN_M, MAX_GOAL_RESENDS
@@ -143,6 +148,7 @@ from adapters.flight_state import (
 from adapters.planner_config import Reconciler, planner_config_for, same
 from adapters.drone_config import LANDING_SITE_BELOW_M
 from adapters.flight_supervisor import (
+    EGO_DOWN_REASON,
     LANDING_SITE_TOLERANCE_M,
     Arm,
     CancelRoute,
@@ -249,6 +255,11 @@ UNFLOWN_WALL_REASON = (
     "route refused before flight: its planned path runs into a wall the "
     "drone has seen {distance:.1f} m along it; replanning"
 )
+# EGO-Planner's node is looked up in the ROS graph (adapters/ego_health.py)
+# only once its heartbeat (at most 1.25 s apart) is this late, and at most
+# every EGO_GRAPH_PERIOD_S.
+EGO_GRAPH_LATE_S = 1.5
+EGO_GRAPH_PERIOD_S = 1.0
 # Camera goals back off on the approach ray before sampling the safe band.
 CAMERA_GOAL_CLEARANCE_M = 0.2
 CAMERA_TOP_TOLERANCE_M = 0.15
@@ -539,7 +550,6 @@ class DroneBridge(RobotBridge):
             intermediate=0,
             ego_resends=0,
             ego_handshake_resends=0,
-            ego_session_resends=0,
         )
         self._last_ego_event = None
         # (point, when) of the last occupied start, while scouting routes
@@ -595,6 +605,13 @@ class DroneBridge(RobotBridge):
         self._teleop_command = None
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.ego_link = self._create_ego_link(node, ns)
+        # EGO-Planner's heartbeat, sessions and node (lane ego-health); its
+        # restarts since the adapter started.
+        self.ego_health = EgoHealth(time.monotonic())
+        self._ego_graph_at: float | None = None
+        # The EGO generation the current route was planned under.
+        self._route_ego_generation: int | None = None
+        self._ego_restarts = 0
         # What the link returned for the goal last sent to EGO.
         self._ego_goal = None
         self.pub_source = node.create_publisher(
@@ -797,17 +814,102 @@ class DroneBridge(RobotBridge):
             # The pad is where the drone started: its odometry origin.
             self._pad = (p.x, p.y, p.z)
 
+    def _ego_fence(self):
+        """The publication fence: the EGO health monitor's own lock
+        (adapters/ego_health.EgoHealth.fence). The invariant (review r3):
+        every event that invalidates goals planned before it -- a heartbeat
+        timeout found by anyone (telemetry's state() included), a stall, a
+        session reset, an INIT restart, the end of an outage -- bumps the
+        monitor's generation under this fence; every route captures the
+        generation at follow_path's entry; a goal is published only inside
+        the fence, and only if EGO is up and the generation is still the
+        one its route captured (_send_ego_goal). Recovery never resets the
+        generation: the route goes, and the supervisor resumes by a fresh
+        submission. The fence is taken last (goal lock, then fence), held
+        only for in-memory updates and the publish, and its holder takes no
+        other lock: the ROS callbacks never wait on the goal lock. Inside
+        it, only the monitor's `*_fenced` methods are called (a plain lock
+        is never taken twice)."""
+        health = getattr(self, "ego_health", None)
+        if health is not None:
+            return health.fence
+        fence = getattr(self, "_ego_fence_lock", None)
+        if fence is None:
+            fence = self.__dict__.setdefault("_ego_fence_lock", threading.Lock())
+        return fence
+
     def _on_ego_state(self, msg) -> None:
-        link = getattr(self, "ego_link", None)
-        if link is None:
-            self._ego_state = str(msg.data)
-            return
-        link.on_fsm_state(msg.data)
-        self._ego_state = link.state
+        with self._ego_fence():
+            health = getattr(self, "ego_health", None)
+            if health is not None:
+                health.beat_fenced(time.monotonic(), str(msg.data))
+            link = getattr(self, "ego_link", None)
+            if link is None:
+                self._ego_state = str(msg.data)
+                return
+            link.on_fsm_state(msg.data)
+            self._ego_state = link.state
 
     def _on_command_state(self, msg) -> None:
-        self.ego_link.on_command_state(msg)
-        self._ego_state = self.ego_link.state
+        with self._ego_fence():
+            now = time.monotonic()
+            self.ego_link.on_command_state(msg)
+            self._ego_state = self.ego_link.state
+            health = getattr(self, "ego_health", None)
+            if health is not None:
+                health.beat_fenced(now)
+            restarted = self.ego_link.take_session_reset()
+            if restarted:
+                # A new EGO session holds none of this adapter's goals: no
+                # goal is sent to it again blindly. EGO counts as down until
+                # it has been back a moment, and the objective resumes from
+                # a fresh plan (flight_supervisor).
+                self._ego_restarts = getattr(self, "_ego_restarts", 0) + 1
+                if health is not None:
+                    health.restarted_fenced(now)
+        if restarted:
+            self.node.get_logger().warn(
+                f"[{self.id}] EGO-Planner restarted (a new session); its route "
+                "is dropped, and its objective resumes from a fresh plan"
+            )
+
+    def _ego_down(self, now: float) -> str | None:
+        """Why EGO-Planner cannot plan now, or None (adapters/ego_health.py;
+        never down without a health monitor). Takes the fence."""
+        return self._ego_status(now)[0]
+
+    def _ego_status(self, now: float) -> tuple[str | None, int | None]:
+        """(why EGO cannot plan, or None; its generation), read together
+        under the fence; (None, None) without a health monitor."""
+        health = getattr(self, "ego_health", None)
+        return (None, None) if health is None else health.status(now)
+
+    def _ego_capture(self) -> int | None:
+        health = getattr(self, "ego_health", None)
+        return None if health is None else health.capture()
+
+    def _look_up_ego_node(self, now: float) -> None:
+        """EGO's heartbeat late: is its node still in the ROS graph (a
+        stall), or gone (a dead process)? At most every EGO_GRAPH_PERIOD_S."""
+        health = getattr(self, "ego_health", None)
+        if health is None or health.silent_s(now) < EGO_GRAPH_LATE_S:
+            return
+        looked = getattr(self, "_ego_graph_at", None)
+        if looked is not None and now - looked < EGO_GRAPH_PERIOD_S:
+            return
+        self._ego_graph_at = now
+        node = (EGO_NODE_NAME, ego_node_namespace(self.id))
+        try:
+            listed = node in {
+                (name, namespace)
+                for name, namespace in self.node.get_node_names_and_namespaces()
+            }
+        except Exception as error:  # the graph unreadable: unknown
+            self.node.get_logger().warn(
+                f"[{self.id}] cannot read the ROS graph for EGO-Planner: {error}"
+            )
+            listed = None
+        health.node_listed(listed)
 
     def _on_setpoint_status(self, msg) -> None:
         self._setpoint_status = str(msg.data)
@@ -855,7 +957,12 @@ class DroneBridge(RobotBridge):
     def _publish_arm(self, armed: bool) -> None:
         self.pub_arm.publish(Bool(data=armed))
 
-    def _send_ego_goal(self, target) -> None:
+    def _send_ego_goal(self, target) -> bool:
+        """Publish `target` to EGO, unless EGO is down, or anything
+        invalidating happened since the route captured EGO's generation,
+        judged inside the fence (_ego_fence); whether it was sent. A route
+        whose goal was not sent is dropped at the next flight tick that sees
+        the outage or the generation moved."""
         pose = self.map_pose()
         distance = math.dist((pose["x"], pose["y"], pose.get("z", 0.0)), target)
         route = self._goal_handle
@@ -865,7 +972,27 @@ class DroneBridge(RobotBridge):
             f"final={isinstance(route, EgoRoute) and route.is_final()}, "
             f"objective={self._route_objective}, clearance={clearance:.3f} m; {evidence}"
         )
-        self._ego_goal = self.ego_link.send_goal(self._pose_msg(*target, 0.0))
+        # Its sequence taken outside the fence (the store may fsync); under
+        # the goal lock, as every caller holds it, so commands still go out
+        # in sequence order.
+        prepared = self.ego_link.prepare_goal(self._pose_msg(*target, 0.0))
+        captured = getattr(self, "_route_ego_generation", None)
+        health = getattr(self, "ego_health", None)
+        with self._ego_fence():
+            down = (
+                None
+                if health is None
+                else health.admit_fenced(time.monotonic(), captured)
+            )
+            if down is None:
+                self._ego_goal = self.ego_link.publish_goal(prepared)
+        if down is not None:
+            self.node.get_logger().warn(
+                f"[{self.id}] EGO goal not sent: the trajectory planner is down "
+                f"({down})"
+            )
+            return False
+        return True
 
     def _publish_ego_cancel(self) -> None:
         self.ego_link.cancel()
@@ -894,6 +1021,7 @@ class DroneBridge(RobotBridge):
         vx, vy, _vz = self._velocity
         fresh = self._odom_at is not None and now - self._odom_at <= ODOMETRY_STALE_S
         exploration = getattr(self, "exploration", None)
+        ego_down, ego_generation = self._ego_status(now)
         return FlightInputs(
             now=now,
             pose=(pose["x"], pose["y"], pose.get("z", 0.0), pose["yaw"]),
@@ -905,6 +1033,12 @@ class DroneBridge(RobotBridge):
             home=self._pad,
             home_route_m=self._home_route_m,
             setpoints_lost=self._setpoints_lost,
+            ego_down=ego_down,
+            ego_generation=ego_generation,
+            exploration_held=(
+                getattr(self, "_blocked_epoch", None) is not None
+                or getattr(self, "_blocked_restart", None) is not None
+            ),
         )
 
     def _space_above_clear(self, inputs: FlightInputs) -> bool:
@@ -1201,6 +1335,8 @@ class DroneBridge(RobotBridge):
             reason = "the drone is returning home"
         elif self.supervisor.state in (LANDING, EMERGENCY_LANDING):
             reason = "the drone is landing"
+        elif self.supervisor.ego_down:
+            reason = EGO_DOWN_REASON
         if reason is not None:
             self.supervisor._alert("exploration_refused", "warn", reason)
         else:
@@ -1717,7 +1853,7 @@ class DroneBridge(RobotBridge):
             return
         due, delay, *owner = retry
         automatic_epoch = owner[0] if owner else None
-        if now < due or self._start_held(now):
+        if now < due or self._start_held(now) or self.supervisor.ego_down:
             return
         restart = getattr(self, "_blocked_restart", None)
         if automatic_epoch is None and restart is not None:
@@ -1796,6 +1932,7 @@ class DroneBridge(RobotBridge):
         now = time.monotonic()
         for request in self._mgg_requests:
             request.tick(now)
+        self._look_up_ego_node(now)
         with goal_lock_if_free(self) as held:
             if not held:
                 return
@@ -1890,6 +2027,20 @@ class DroneBridge(RobotBridge):
         if exploration is None or policy is None:
             return []
         supervisor = self.supervisor
+        if supervisor.ego_down:
+            # No retry while EGO-Planner is down (lane ego-health): a hold or
+            # a restart under way is dropped, its block handled; exploration
+            # resumes from a fresh plan once EGO is back (flight_supervisor).
+            if (
+                getattr(self, "_blocked_epoch", None) is not None
+                or getattr(self, "_blocked_restart", None) is not None
+            ):
+                policy.taken_over()
+                self._blocked_epoch = None
+                self._blocked_restart = None
+                self._blocked_restart_failed = None
+                supervisor._clear("exploration_blocked")
+            return []
         # The operator-takeover epoch, read once, before anything is decided:
         # all of this step's work belongs to it, and is dropped if the live
         # epoch has moved on when it is published (review r5 I2).
@@ -2102,6 +2253,9 @@ class DroneBridge(RobotBridge):
         pre_submit=None,
     ):
         """Fly every MGG waypoint through EGO-Planner."""
+        # The EGO generation this submission is planned under, captured
+        # first (review r3): published only if still current (_ego_fence).
+        captured = self._ego_capture()
         if not plan.poses:
             return False
         objective = self._objectives.get(expected_generation, "explore")
@@ -2145,6 +2299,14 @@ class DroneBridge(RobotBridge):
                 return None
             if not_after is not None and time.monotonic() >= not_after:
                 return None
+            if refusal is None:
+                # Under the goal lock, as EGO's tick checks it (review r1
+                # #1): no route for a planner down, or changed since this
+                # submission began, even before the flight tick has told
+                # the supervisor. Publication checks again (_send_ego_goal).
+                down, now_generation = self._ego_status(time.monotonic())
+                if down is not None or now_generation != captured:
+                    refusal = EGO_DOWN_REASON
             if refusal is not None:
                 self.goal = None
                 self.planned_path = []
@@ -2198,6 +2360,7 @@ class DroneBridge(RobotBridge):
             )
             self._goal_handle = route
             self._route_objective = objective
+            self._route_ego_generation = captured
             final = plan.poses[-1]
             self.goal = {
                 "x": final.x,
@@ -2419,10 +2582,29 @@ class DroneBridge(RobotBridge):
         with goal_lock_if_free(self) as held:
             if not held:
                 return
-            route = self._goal_handle
-            if not isinstance(route, EgoRoute) or self.nav_status != "active":
-                return
             now = time.monotonic()
+            route = self._goal_handle
+            active = isinstance(route, EgoRoute) and self.nav_status == "active"
+            health = getattr(self, "ego_health", None)
+            if health is not None:
+                # Commanded progress (adapters/ego_health.py): a route of
+                # EGO's under way, not the adapter's own retreat.
+                pose = self.map_pose()
+                health.observe_command(
+                    now,
+                    active and not self._retreat.active,
+                    (pose["x"], pose["y"], pose.get("z", 0.0)),
+                )
+            if not active:
+                return
+            down, ego_generation = self._ego_status(now)
+            if down is not None or ego_generation != getattr(
+                self, "_route_ego_generation", None
+            ):
+                # EGO down, or anything invalidating since this route was
+                # planned (review r1 #1, r3): nothing of it is observed or
+                # sent again; the flight tick drops it.
+                return
             generation = self._goal_generation
             # A retreat under way (owned by its goal generation) goes on; a
             # new one starts only on an OCCUPIED_START that is this goal's
@@ -2439,15 +2621,6 @@ class DroneBridge(RobotBridge):
                 )
                 self._finish_route("failed", generation, reason)
                 return
-            link = getattr(self, "ego_link", None)
-            if link is not None and link.take_session_reset():
-                # A new EGO session (lane ego-exec): it holds no goal.
-                self.node.get_logger().warn(
-                    f"[{self.id}] EGO restarted; sending its goal again"
-                )
-                self._route_counters["ego_session_resends"] += 1
-                self._send_ego_goal(route.target())
-                route.goal_sent_again(now)
             pose = self.map_pose()
             index, resends = route.index, route.resends
             short_before = route.short_of_goal_s
@@ -3068,6 +3241,7 @@ class DroneBridge(RobotBridge):
                 getattr(self, "_scouting_exclusions", None), "publications", 0
             ),
             **self._route_counters,
+            "ego_restarts": getattr(self, "_ego_restarts", 0),
             "last_ego_event": self._last_ego_event,
             "ego_endpoint": (
                 {

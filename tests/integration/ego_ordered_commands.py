@@ -25,6 +25,13 @@ topics, QoS and SequenceStore in $SWARMDECK_ADAPTER_STATE_DIR) and
                        a sequence restarted from 1 would have been dropped.
                        --clock-rollback starts the store's clock at 1 ns, so
                        only the persisted watermark keeps it above.
+    --phase respawn    lane ego-health: with a goal under way, the runner
+                       kills EGO (SIGKILL, as the OOM killer does) once this
+                       prints KILL_EGO_NOW. The adapter's EgoHealth, fed as
+                       the bridge feeds it, must see EGO down, then the
+                       respawned EGO's new session (the link's session
+                       reset) and its steady heartbeat back; the new EGO
+                       holds no goal, and a fresh goal is applied and flown.
     --phase legacy     EGO launched from configs/1drone_subt.yaml (robot_0,
                        legacy): no ordered subscription; the adapter's
                        LegacyEgoLink goal is flown and its cancel stops EGO.
@@ -99,7 +106,9 @@ def wait_for(predicate, timeout: float) -> bool:
 class Drone:
     """The drone EGO plans for, and the adapter's link to that EGO."""
 
-    def __init__(self, ego_commands: str = "ordered", clock_rollback=False) -> None:
+    def __init__(
+        self, ego_commands: str = "ordered", clock_rollback=False, health=None
+    ) -> None:
         import rclpy
         from rclpy.qos import DurabilityPolicy, QoSProfile
         from geometry_msgs.msg import PointStamped
@@ -130,10 +139,19 @@ class Drone:
         self.fsm_states: list[tuple[float, str]] = []
         self.robot = ORDERED_ROBOT if ego_commands == "ordered" else LEGACY_ROBOT
         self.state_dir = Path(os.environ["SWARMDECK_ADAPTER_STATE_DIR"])
+        # Fed as DroneBridge feeds it (_on_command_state, _on_ego_state).
+        self.health = health
+        self.session_resets = 0
         holder = {}
 
         def on_command_state(msg):
             holder["link"].on_command_state(msg)
+            if self.health is not None:
+                now = time.monotonic()
+                self.health.beat(now)
+                if holder["link"].take_session_reset():
+                    self.session_resets += 1
+                    self.health.restarted(now)
             with self.lock:
                 self.states.append(
                     (
@@ -202,6 +220,8 @@ class Drone:
         self.thread.start()
 
     def on_fsm_state(self, msg) -> None:
+        if self.health is not None:
+            self.health.beat(time.monotonic(), str(msg.data))
         self.link.on_fsm_state(msg.data)
         with self.lock:
             self.fsm_states.append((time.monotonic(), str(msg.data)))
@@ -454,6 +474,65 @@ def restart(drone: Drone, c: Checks) -> None:
     c.note(f"after the restart: {drone.latest()[1:]}")
 
 
+def respawn(drone: Drone, c: Checks) -> None:
+    link, health = drone.link, drone.health
+    if not c.check(drone.ready(), "EGO's command topic or CommandState not seen"):
+        return
+    goal = link.send_goal(drone.pose(GOAL_C))
+    if not c.check(
+        wait_for(lambda: drone.applied(goal.sequence, goal.sequence, ACTIVE), 10),
+        "the goal before the kill was not taken",
+    ):
+        return
+    c.check(
+        wait_for(lambda: health.down(time.monotonic()) is None, 10),
+        "EGO down before the kill",
+    )
+    outages = health.outages
+    print("KILL_EGO_NOW", flush=True)
+    killed = time.monotonic()
+    down = wait_for(lambda: health.down(time.monotonic()) is not None, 30)
+    if not c.check(down, "EGO's death was not seen"):
+        return
+    c.note(
+        f"down {time.monotonic() - killed:.1f} s after the kill: "
+        f"{health.down(time.monotonic())}"
+    )
+    back = wait_for(
+        lambda: drone.session_resets >= 1 and health.down(time.monotonic()) is None,
+        60,
+    )
+    if not c.check(back, "the respawned EGO's session was not seen back"):
+        c.note(f"latest {drone.latest()}, resets {drone.session_resets}")
+        return
+    c.note(
+        f"back {time.monotonic() - killed:.1f} s after the kill; "
+        f"restarts {health.restarts}, outages {health.outages}"
+    )
+    c.check(
+        health.outages == outages + 1,
+        f"{health.outages - outages} outages for one kill",
+    )
+    latest = drone.latest()
+    c.check(
+        latest[1:3] == (0, 0),
+        f"the new session holds a goal it was never sent: {latest}",
+    )
+    c.check(not link.current(goal), "the dead EGO's goal reads as current")
+    since = time.monotonic()
+    fresh = link.send_goal(drone.pose(GOAL_D))
+    c.check(
+        wait_for(lambda: drone.applied(fresh.sequence, fresh.sequence, ACTIVE), 15),
+        "the respawned EGO did not apply a fresh goal",
+    )
+    c.check(
+        wait_for(lambda: drone.trajectory_to(GOAL_D, since), 15),
+        "the respawned EGO flew no trajectory to the fresh goal",
+    )
+    c.check(link.current(fresh), "the fresh goal's states are not attributed to it")
+    c.note(f"after the respawn: {drone.latest()[1:]}")
+
+
 def legacy(drone: Drone, c: Checks) -> None:
     """configs/1drone_subt.yaml: EGO on its goal and cancel topics, and the
     adapter's LegacyEgoLink, which still works for sessions that ask."""
@@ -513,18 +592,31 @@ def legacy(drone: Drone, c: Checks) -> None:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--phase", choices=("incident", "restart", "legacy"), required=True)
+    ap.add_argument(
+        "--phase", choices=("incident", "restart", "respawn", "legacy"), required=True
+    )
     ap.add_argument("--clock-rollback", action="store_true")
     args = ap.parse_args(argv)
     checks = Checks()
+    health = None
+    if args.phase == "respawn":
+        sys.path.insert(0, str(REPO))
+        from adapters.ego_health import EgoHealth
+
+        health = EgoHealth(time.monotonic())
     drone = Drone(
-        "legacy" if args.phase == "legacy" else "ordered", args.clock_rollback
+        "legacy" if args.phase == "legacy" else "ordered",
+        args.clock_rollback,
+        health=health,
     )
     name = args.phase + (" (clock rolled back)" if args.clock_rollback else "")
     try:
-        {"incident": incident, "restart": restart, "legacy": legacy}[args.phase](
-            drone, checks
-        )
+        {
+            "incident": incident,
+            "restart": restart,
+            "respawn": respawn,
+            "legacy": legacy,
+        }[args.phase](drone, checks)
     except Exception as error:  # a crash is a failure with its reason
         checks.check(False, f"{type(error).__name__}: {error}")
     finally:

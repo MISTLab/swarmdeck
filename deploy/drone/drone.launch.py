@@ -7,6 +7,13 @@ setpoint bridge. Drones share their trajectories on /ego/broadcast_bspline,
 and each drone flies its first goal once the previous one has announced itself
 on /ego/drone_<id>_planning/swarm_trajs, or after
 fsm/sequential_start_timeout_s (docs/operations/drone-scout.md).
+
+EGO and traj_server respawn EGO_RESPAWN_DELAY_S after they die (run drone-r5,
+diag-drone7: EGO was OOM-killed and nothing started it again). The adapter
+sees the new session, drops the dead planner's route and plans afresh
+(adapters/ego_health.py). The drone service's memory limit
+(deploy/compose/docker-compose.yml) makes a runaway EGO the one process
+killed, by its container's OOM killer, and this the way it comes back.
 """
 
 import json
@@ -20,6 +27,10 @@ from launch.actions import ExecuteProcess
 from launch_ros.actions import Node
 
 EGO_NAMESPACE_TEMPLATE = "/{robot}/ego"
+# Long enough for the kernel to reclaim a killed planner's memory, short
+# against the adapter's 20 s before it lands without one
+# (fleet.drone.ego_down_land_s).
+EGO_RESPAWN_DELAY_S = 2.0
 BROADCAST_TOPIC = "/ego/broadcast_bspline"
 SWARM_TRAJS_TEMPLATE = "drone_{drone_id}_planning/swarm_trajs"
 ROS_SRC = Path(os.environ.get("SWARMDECK_ROS_SRC", "/app/swarmdeck_ros/src"))
@@ -148,6 +159,8 @@ def ego_nodes(
             name="ego_planner",
             namespace=namespace,
             output="screen",
+            respawn=True,
+            respawn_delay=EGO_RESPAWN_DELAY_S,
             parameters=[
                 ego_parameters(
                     robot,
@@ -167,6 +180,8 @@ def ego_nodes(
             name="traj_server",
             namespace=namespace,
             output="screen",
+            respawn=True,
+            respawn_delay=EGO_RESPAWN_DELAY_S,
             parameters=[{"traj_server/time_forward": 1.0}],
             remappings=[
                 ("position_cmd", f"/{robot}/flight/position_cmd"),

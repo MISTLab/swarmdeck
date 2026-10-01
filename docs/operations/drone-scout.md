@@ -196,8 +196,10 @@ next two routes were failed on that and exploration was blocked. So:
   `state`). A state counts for a goal only when its goal sequence is the
   goal's, it is not `INIT`, and no cancel sent after the goal has been
   applied (`command_sequence` at or past it). A command sequence that falls
-  (EGO restarted) is a new session: the adapter sends the current goal
-  again with a new sequence. Launch sets `fsm/ordered_commands` then.
+  (EGO restarted) is a new session, which holds none of the adapter's
+  goals: the adapter drops the route and resumes its objective from a
+  fresh plan (EGO health, below); nothing is replayed to the new EGO.
+  Launch sets `fsm/ordered_commands` then.
   `ordered` is the default since `EGO_REV` `2f5afcc`, and
   `configs/5robot_subt_drone.yaml` names it. `legacy` stays for sessions
   whose EGO takes goals from a tool on the old topics:
@@ -236,6 +238,84 @@ adapter twice against the same EGO, once with its clock set back:
 
     EGO_IT_DRONE_IMAGE=swarmdeck-drone:<tag> EGO_IT_SIM_IMAGE=swarmdeck-sim:<tag> \
       tests/integration/ego_ordered_commands.sh
+
+Its `respawn` phase (lane ego-health) kills EGO with SIGKILL mid-goal: the
+launch must respawn it, and the adapter's `EgoHealth`, fed as the bridge
+feeds it, must see it down, the new session and its heartbeat back, after
+which a fresh goal is applied and flown.
+
+## EGO health (lane ego-health)
+
+Run drone-r5 (diag-drone7): EGO-Planner grew to 20.8 GB in a replan storm,
+the host's global OOM killer killed it, nothing restarted it, and the
+adapter retried exploration 3 times and the way home 40 times over 290 s
+before landing away. Three defences:
+
+- **Respawn.** `drone.launch.py` starts `ego_planner` and `traj_server`
+  with `respawn=True`, `respawn_delay` 2 s (`EGO_RESPAWN_DELAY_S`).
+- **The fix itself.** `EGO_REV` `7f89de2` (lane ego-oom) bounds one
+  replan's initial path and backs off a `REPLAN_TRAJ` that keeps failing
+  (20 ms doubling to 0.5 s) instead of replanning every 10 ms tick.
+- **Memory bound.** The compose `drone` service has `mem_limit` and
+  `memswap_limit` `${SWARMDECK_DRONE_MEM_LIMIT:-4g}`: a runaway EGO, the
+  container's largest process by far, is killed by the container's own
+  OOM killer, and the launch respawns it; the sim, MGG and the adapter's
+  websocket keep their memory. EGO runs at about 176 MB RSS and 1.0 GB VSZ
+  (tuf, the integration harness), traj_server 47 MB, the setpoint bridge
+  about 90 MB. A per-process `ulimit -v` was not used: EGO's normal
+  virtual size (1.0 GB, threads and DDS mappings) is unrelated to what it
+  uses and grows with threads, so a virtual-memory bound tight enough to
+  matter risks failing a healthy allocation. With several drones in one
+  container the 4 GB still leaves room (about 0.3 GB each); raise
+  `SWARMDECK_DRONE_MEM_LIMIT` for many. No hardware drone deploy exists
+  (setpoint interface only); one must bound EGO the same way (its own
+  cgroup, e.g. a container or a systemd `MemoryMax=` with `MemorySwapMax=0`)
+  and respawn it.
+- **The adapter's watch** (`adapters/ego_health.py`, the drone bridge and
+  `adapters/flight_supervisor.py`). EGO publishes its state at least once
+  a second from its planning thread, idle and while planning fails. No
+  heartbeat for 5 s is EGO down: its node gone from the ROS graph (read
+  only while a beat is late) is a dead process, its node still listed a
+  stall (a hung planning loop, drone-r5's replan 8399). A new session (the
+  command sequence falling, or the state back to `INIT`) is an outage too,
+  however fast the respawn; from then on no goal of the route is sent and
+  no route accepted, before the flight tick has acted. A route commanded
+  for 60 s (`EGO_STALL_S`) without the drone getting 1 m from where it
+  was, heartbeat alive (stuck in `REPLAN_TRAJ`, planning failing again and
+  again), is a stall too; breaks between routes up to 10 s are bridged, a
+  longer one resets it, and it never runs while EGO has no goal. 60 s is
+  above the longest such stretch of a healthy EGO in runs drone-r3 to r5
+  (24.8 s replaying r3-r5 through this detector), and such a stall ends only with a new EGO
+  session. EGO is back once heartbeats received span 2 s, none more than
+  2.5 s apart; one beat then silence is no recovery. An outage within 30 s
+  of the last recovery keeps the landing grace of the first.
+  Every such event (a timeout found by anyone, telemetry included, a
+  stall, a restart, an outage's end) bumps an invalidation generation
+  under the monitor's lock; every route captures it when `follow_path`
+  is entered, and a goal is published only under that same lock while
+  EGO is up and the generation is still its route's. Recovery never
+  resets it: a route planned before an outage or restart is never sent,
+  even if EGO came back meanwhile, and the supervisor, seeing the
+  generation moved, drops the route and resumes with a fresh submission. A FSM that
+  does not change state (idle in `WAIT_TARGET`) is no stall.
+  While flying or returning (not holding over the pad) the critical alert
+  `ego_down` is raised, the route dropped and
+  the drone held; every route is refused, exploration does not start, the
+  blocked-exploration retries and the route-home retries pause and a
+  failed route home is not counted. Still down after
+  `fleet.drone.ego_down_land_s` (default 20 s), the drone lands at the
+  nearest safe site (the land-away site with its peer and foreign-pad
+  checks), alerting `landing_away` ("trajectory planner down"); with no site
+  it holds and the battery paths and the emergency landing stay. Holding
+  over an unusable pad needs no planner and lands on a home site as soon as
+  one appears; past the grace it lands at the safe site nearby instead of
+  waiting for one. Back
+  before that (`ego_recovered`, info, 30 s), exploration resumes if it was
+  exploring (or held for a blocked retry), and a return resumes with a
+  fresh route and attempt count. An operator task is broken off and an
+  operator goal dropped; neither resumes, nor anything after an operator
+  stop. The judge (`scripts/drone_run_report.py`) reports each `ego_down`
+  period while airborne, its length and how it ended, and flags them.
 
 The fork's `src/planner/plan_manage/test/swarmdeck_fsm_check.py` checks all of
 this against real planner processes with perfect-tracker drones. Run it in an

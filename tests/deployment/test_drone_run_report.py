@@ -605,7 +605,13 @@ def test_a_landing_that_starts_no_recharge_is_flagged():
     ]
     flags = report.drone_flags(run, "robot_4")
     assert flags["landed_without_recharge"] == [
-        {"t": 20, "sim_s": 1020.0, "alert": "no_recharge", "landed_away": False}
+        {
+            "t": 20,
+            "sim_s": 1020.0,
+            "alert": "no_recharge",
+            "landed_away": False,
+            "why": None,
+        }
     ]
     assert "landed with no recharge" in " ".join(flags["flags"])
 
@@ -621,7 +627,13 @@ def test_a_landing_away_because_the_battery_no_longer_covered_the_return_is_flag
     ]
     flags = report.drone_flags(run, "robot_4")
     assert flags["landed_without_recharge"] == [
-        {"t": 20, "sim_s": 1020.0, "alert": "no_recharge", "landed_away": True}
+        {
+            "t": 20,
+            "sim_s": 1020.0,
+            "alert": "no_recharge",
+            "landed_away": True,
+            "why": "the battery no longer covered the return",
+        }
     ]
     text = " ".join(flags["flags"])
     assert "landed away: the battery no longer covered the return" in text
@@ -647,9 +659,11 @@ def test_a_good_run_raises_no_flags():
                 "ego_resends",
                 "ego_handshake_resends",
                 "ego_session_resends",
+                "ego_restarts",
                 "scouting_exclusion_publications",
             )
         },
+        "ego_down": [],
         "flags": [],
     }
 
@@ -689,6 +703,7 @@ def test_settling_is_reported_but_not_flagged_as_waste():
         "ego_resends",
         "ego_handshake_resends",
         "ego_session_resends",
+        "ego_restarts",
         "scouting_exclusion_publications",
     )
     run = [state(t, "robot_4", 5.0, flight("flying")) for t in (0, 10)]
@@ -773,3 +788,106 @@ def test_a_full_battery_that_never_drained_is_no_recharge():
         swapped(state(10, "robot_4", 0.0, flight("landed")), 100.0),
     ]
     assert report.drone_flags(run, "robot_4")["landed_without_recharge"]
+
+
+def test_each_ego_down_period_is_counted_and_flagged():
+    """Lane ego-health: EGO-Planner down while airborne (the supervisor's
+    `ego_down` alert), each period with its length and how it ended."""
+    run = [
+        state(0, "robot_4", 0.0, flight("flying")),
+        state(10, "robot_4", 5.0, flight("flying", alerts=["ego_down"])),
+        state(14, "robot_4", 5.0, flight("flying", alerts=["ego_down"])),
+        state(16, "robot_4", 5.0, flight("flying", alerts=["ego_recovered"])),
+        state(100, "robot_4", 8.0, flight("flying", alerts=["ego_down"])),
+        state(
+            121,
+            "robot_4",
+            8.0,
+            flight("landing", 600.0, alerts=["ego_down", "landing_away"]),
+        ),
+        state(130, "robot_4", 8.0, flight("landed", 590.0, alerts=["no_recharge"])),
+    ]
+    flags = report.drone_flags(run, "robot_4")
+    assert flags["ego_down"] == [
+        {"t": 10, "sim_s": 1010.0, "duration_s": 6, "ended": "recovered"},
+        {"t": 100, "sim_s": 1100.0, "duration_s": 30, "ended": "landed"},
+    ]
+    text = " ".join(flags["flags"])
+    assert "EGO-Planner down 2 time(s) while airborne" in text
+    assert "landed away: the trajectory planner was down" in text
+    assert "battery no longer covered" not in text
+    result = report.run_report(run, "robot_4", [], 120.0)
+    assert result["ego_down"] == flags["ego_down"]
+
+
+def test_a_landing_away_keeps_its_initiating_reason_through_a_recovery():
+    """Review r1 #5: EGO back during the landing it caused clears
+    `ego_down`; the landing stays one for a planner down."""
+    run = [
+        state(0, "robot_4", 0.0, flight("flying")),
+        state(10, "robot_4", 5.0, flight("flying", alerts=["ego_down"])),
+        state(
+            31,
+            "robot_4",
+            5.0,
+            flight("landing", 600.0, alerts=["ego_down", "landing_away"]),
+        ),
+        state(
+            33,
+            "robot_4",
+            5.0,
+            flight("landing", 598.0, alerts=["ego_recovered", "landing_away"]),
+        ),
+        state(40, "robot_4", 5.0, flight("landed", 590.0, alerts=["no_recharge"])),
+    ]
+    flags = report.drone_flags(run, "robot_4")
+    assert flags["landed_without_recharge"][0]["why"] == (
+        "the trajectory planner was down"
+    )
+
+
+def test_the_landing_away_reason_comes_from_its_message():
+    landing = flight("landing", 600.0)
+    landing["alerts"] = [
+        {
+            "code": "landing_away",
+            "level": "warn",
+            "message": "Trajectory planner down for 20 s: landing at a safe site "
+            "5.0 m from home; no recharge will follow",
+        }
+    ]
+    run = [
+        state(0, "robot_4", 0.0, flight("flying")),
+        state(10, "robot_4", 5.0, landing),
+        state(20, "robot_4", 5.0, flight("landed", 590.0)),
+    ]
+    flags = report.drone_flags(run, "robot_4")
+    assert flags["landed_without_recharge"][0]["why"] == (
+        "the trajectory planner was down"
+    )
+
+
+def test_an_explicit_battery_landing_is_not_blamed_on_a_planner_down_too():
+    """Review r2 #2: the battery landing began within the outage grace;
+    `ego_down` is raised with it, but the landing says why it was made."""
+    landing = flight("landing", 130.0, alerts=["ego_down"])
+    landing["alerts"].append(
+        {
+            "code": "landing_away",
+            "level": "warn",
+            "message": "Battery no longer covers the return with a landing to "
+            "spare (130 s left; home needs 140 s, this site 125 s, reserve "
+            "included): landing at a safe site 30.0 m from home; no recharge "
+            "will follow",
+        }
+    )
+    run = [
+        state(0, "robot_4", 0.0, flight("flying")),
+        state(5, "robot_4", 30.0, flight("returning", 140.0, alerts=["ego_down"])),
+        state(10, "robot_4", 30.0, landing),
+        state(20, "robot_4", 30.0, flight("landed", 125.0)),
+    ]
+    flags = report.drone_flags(run, "robot_4")
+    assert flags["landed_without_recharge"][0]["why"] == (
+        "the battery no longer covered the return"
+    )

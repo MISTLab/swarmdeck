@@ -41,6 +41,23 @@ site the bridge finds taken (`landing_blocked`: a fresh peer, another
 robot's pad) stops its descent where the drone is and chooses again
 (`landing_site_taken`).
 
+EGO-Planner down (operator policy after run drone-r5, diag-drone7: EGO was
+OOM-killed and the adapter retried exploration and the way home for 290 s
+with no planner running): the bridge says why (`FlightInputs.ego_down`,
+adapters/ego_health.py), and the supervisor alerts `ego_down` (critical).
+Flying or returning (not holding over the pad, which needs no planner), the
+route is dropped and the drone holds; exploration and the return are paused,
+not retried: no route is accepted (`route_refusal`), a failed route home is
+not counted, and no exploration start or route home is asked for. Still down
+after `ego_down_land_s`, the drone lands at the nearest safe site the bridge
+finds (`away_site`, with its peer and foreign-pad checks), alerting
+`landing_away`; with none it holds, and the low-battery paths and the
+emergency landing at the critical level stay as they are. Back before that
+(`ego_recovered`), the objective resumes from a fresh plan: exploration if
+it was exploring (or held for a blocked-exploration retry), the return with
+a fresh route and count. An operator task is broken off, an operator goal
+dropped; neither resumes, nor does anything after an operator stop.
+
 The supervisor decides; the bridge carries out the actions it returns. No ROS.
 """
 
@@ -95,6 +112,13 @@ RETURN_RETRY_BACKOFF_S = 3.0
 RETURN_PROGRESS_M = 2.0
 # The collision alert clears after this long with no contact, and at touchdown.
 COLLISION_CLEAR_S = 10.0
+# Every route is refused while EGO-Planner is down.
+EGO_DOWN_REASON = "the trajectory planner (EGO-Planner) is down"
+# EGO back this long is stable: the `ego_recovered` notice clears, and a
+# later outage gets a whole landing grace of its own. An outage within this
+# of the last recovery keeps the grace of the first (review r1 #2: short
+# revivals must not keep postponing the landing).
+EGO_STABLE_S = 30.0
 
 
 @dataclass(frozen=True)
@@ -185,6 +209,16 @@ class FlightInputs:
     # where the drone was (looked up every FALLBACK_SITE_PERIOD_S whatever
     # the battery), for the budget only; None when it has not found one.
     fallback_site: LandingCheck | None = None
+    # Why EGO-Planner cannot plan (adapters/ego_health.py), or None while
+    # its heartbeat lives.
+    ego_down: str | None = None
+    # Exploration stopped for the bridge's blocked-exploration retry (a hold
+    # or a restart under way): scouting all the same.
+    exploration_held: bool = False
+    # EGO's invalidation generation (adapters/ego_health.py), read with
+    # `ego_down`; None without a health monitor. Moved since the last tick,
+    # with EGO up, an outage or restart came and went between two ticks.
+    ego_generation: int | None = None
 
 
 class FlightSupervisor:
@@ -235,6 +269,19 @@ class FlightSupervisor:
         # included, at the last tick; None without a site (review r1).
         self._fallback_s: float | None = None
         self._collision_at: float | None = None
+        # EGO-Planner down: since when (while airborne), why, and what to
+        # resume when it is back ("explore", or None; a return resumes
+        # whenever the drone is still returning).
+        self._ego_down_since: float | None = None
+        # When the outage the landing grace counts from began: the first of
+        # outages less than EGO_STABLE_S apart.
+        self._ego_outage_start: float | None = None
+        self._ego_down_reason: str | None = None
+        self._ego_resume: str | None = None
+        self._ego_paused = ""
+        self._ego_recovered_at: float | None = None
+        # The EGO generation at the last tick.
+        self._ego_generation_seen: int | None = None
 
     # ------------------------------------------------------------- queries
 
@@ -265,8 +312,15 @@ class FlightSupervisor:
                 or verdict.action != NO_ACTION
                 or verdict.remaining_s
                 <= self._budget_s() + self.config.battery.return_slack_s
+                or self._ego_landing_due(self._last_now)
             )
         )
+
+    @property
+    def ego_down(self) -> bool:
+        """EGO-Planner is down while the drone is airborne: nothing may
+        plan a route or start exploring."""
+        return self._ego_down_since is not None
 
     @property
     def budget_basis(self) -> str | None:
@@ -308,6 +362,8 @@ class FlightSupervisor:
             return "the drone is landing"
         if state == RETURNING and objective != "return_home":
             return "the drone is returning home"
+        if self._ego_down_since is not None:
+            return EGO_DOWN_REASON
         return None
 
     def telemetry(
@@ -473,6 +529,7 @@ class FlightSupervisor:
         self._relaunch_cancelled = True
         self._relaunch_due = False
         self._holding_home = False
+        self._ego_resume = None
         if state == LANDED:
             return notice
         self._resume_exploration = False
@@ -508,6 +565,10 @@ class FlightSupervisor:
         if self.state != RETURNING or objective != "return_home":
             return []
         x, y, z, yaw = inputs.pose
+        if not succeeded and self._ego_down_since is not None:
+            # No planner ran it: no attempt; the return resumes when EGO
+            # is back.
+            return []
         if succeeded:
             self._begin_return()
             site = home_site or LandingCheck(False, x, y, None, "no check at home")
@@ -563,6 +624,10 @@ class FlightSupervisor:
             else None
         )
         if state == LANDED:
+            # On the pad nothing needs EGO: a generation moved here is no
+            # change once airborne.
+            if inputs.ego_generation is not None:
+                self._ego_generation_seen = inputs.ego_generation
             if self.battery.update_recharge(now):
                 self._clear("recharging")
                 self._relaunch_due = (
@@ -588,6 +653,14 @@ class FlightSupervisor:
             self._alert("setpoints_lost", "warn", "Trajectory setpoints lost; hovering")
         else:
             self._clear("setpoints_lost")
+        actions = self._ego_watch(inputs)
+        actions += self._airborne_tick(inputs, dt)
+        return self._ego_gate(actions)
+
+    def _airborne_tick(self, inputs: FlightInputs, dt: float):
+        """Every state but landed: landing, the battery, the return."""
+        now = inputs.now
+        state = self.state
         verdict = self._verdict
         if state == LANDING and inputs.landing_blocked:
             return self._landing_site_taken(inputs, inputs.landing_blocked)
@@ -633,6 +706,9 @@ class FlightSupervisor:
             )
         else:
             self._clear("battery_margin")
+        landing = self._ego_land_if_due(inputs)
+        if landing is not None:
+            return landing
         if state == RETURNING:
             return self._returning_tick(inputs, verdict)
         site = inputs.away_site
@@ -677,6 +753,168 @@ class FlightSupervisor:
             )
             return [StopExploration(), LeaveFleet(), FlyHome()]
         return []
+
+    # ------------------------------------------------------- EGO-Planner
+
+    def _ego_watch(self, inputs: FlightInputs):
+        """Airborne: EGO-Planner going down pauses what needs it, and its
+        return resumes that (see the module docstring)."""
+        now = inputs.now
+        recovered = self._ego_recovered_at
+        if recovered is not None and now - recovered >= EGO_STABLE_S:
+            self._clear("ego_recovered")
+            self._ego_recovered_at = None
+        generation, seen = inputs.ego_generation, self._ego_generation_seen
+        moved = generation is not None and seen is not None and generation != seen
+        if generation is not None:
+            self._ego_generation_seen = generation
+        reason = inputs.ego_down
+        if reason is None:
+            if self._ego_down_since is not None:
+                return self._ego_back(inputs)
+            if not moved:
+                return []
+            # An outage or a restart, and EGO back, all between two ticks
+            # (review r3 #2: ticks skip while a worker holds the goal
+            # lock): consumed as any outage, its route dropped, and resumed
+            # only by a fresh submission. The worker's own route, planned
+            # before it, was refused at publication.
+            actions = self._ego_lost(
+                inputs, "an outage or a restart came and went between two ticks"
+            )
+            return actions + self._ego_back(inputs)
+        if self._ego_down_since is None:
+            return self._ego_lost(inputs, reason)
+        if reason != self._ego_down_reason:
+            self._ego_down_reason = reason
+            self._alert_ego_down()
+        return []
+
+    def _ego_lost(self, inputs: FlightInputs, reason: str):
+        if self._ego_recovered_at is None or self._ego_outage_start is None:
+            self._ego_outage_start = inputs.now
+        self._ego_down_since = inputs.now
+        self._ego_down_reason = reason
+        self._clear("ego_recovered")
+        self._ego_recovered_at = None
+        state = self.state
+        actions = []
+        if state == FLYING:
+            if self.operator_task is not None:
+                self._ego_paused = f"operator task {self.operator_task} broken off"
+                self.operator_task = None
+            elif inputs.exploring or inputs.exploration_held:
+                self._ego_resume = "explore"
+                self._ego_paused = "exploration paused"
+            else:
+                self._ego_paused = "hovering"
+            actions = [CancelRoute(), StopExploration(), self._hold(*inputs.pose)]
+        elif state == RETURNING and not self._holding_home:
+            # The pending retry goes; the return resumes with a fresh route.
+            self._return_retry_at = None
+            self._ego_paused = "the return home paused"
+            actions = [CancelRoute(), self._hold(*inputs.pose)]
+        elif state == RETURNING:
+            self._ego_paused = "holding over the pad for a home site"
+        else:
+            self._ego_paused = "not needed now"
+        self._alert_ego_down()
+        return actions
+
+    def _alert_ego_down(self, then: str | None = None) -> None:
+        if then is None:
+            then = (
+                f"landing at a safe site if it is not back within "
+                f"{self.config.ego_down_land_s:.0f} s"
+            )
+        self._alert(
+            "ego_down",
+            "critical",
+            f"Trajectory planner (EGO-Planner) down: {self._ego_down_reason}; "
+            f"{self._ego_paused}; {then}",
+        )
+
+    def _ego_back(self, inputs: FlightInputs):
+        down_s = inputs.now - self._ego_down_since
+        self._ego_down_since = None
+        self._ego_down_reason = None
+        resume, self._ego_resume = self._ego_resume, None
+        self._clear("ego_down")
+        state = self.state
+        if state == RETURNING and not self._holding_home:
+            self._begin_return()
+            then, actions = "resuming the return home with a fresh route", [FlyHome()]
+        elif state == FLYING and resume == "explore":
+            then, actions = "resuming exploration with a fresh plan", [
+                StartExploration()
+            ]
+        else:
+            then, actions = "nothing to resume", []
+        self._alert(
+            "ego_recovered",
+            "info",
+            f"Trajectory planner (EGO-Planner) back after {down_s:.0f} s: {then}",
+        )
+        self._ego_recovered_at = inputs.now
+        return actions
+
+    def _ego_gate(self, actions):
+        """While EGO-Planner is down nothing is asked to plan: a route home
+        or an exploration start waits for it (a return resumes by itself)."""
+        if self._ego_down_since is None:
+            return actions
+        kept = []
+        for action in actions:
+            if isinstance(action, StartExploration):
+                self._ego_resume = "explore"
+            elif not isinstance(action, FlyHome):
+                kept.append(action)
+        return kept
+
+    def _ego_landing_due(self, now: float) -> bool:
+        since = self._ego_outage_start
+        return (
+            self._ego_down_since is not None
+            and since is not None
+            and now - since >= self.config.ego_down_land_s
+        )
+
+    def _ego_land_if_due(self, inputs: FlightInputs):
+        """Flying or returning with EGO-Planner down for `ego_down_land_s`:
+        land at the nearest safe site the bridge found where the drone is
+        (`away_site`), whose level approach it checked; no recharge follows.
+        None when not due, or with no site: the drone holds, and the battery
+        paths go on."""
+        if not self._ego_landing_due(inputs.now):
+            return None
+        down_s = inputs.now - self._ego_outage_start
+        site = inputs.away_site
+        if site is None or not site.safe:
+            why = "not looked up yet" if site is None else site.reason or "unknown"
+            self._alert_ego_down(
+                f"no safe landing site in reach ({why}): holding; emergency "
+                "landing at the critical level"
+            )
+            return None
+        home = inputs.home
+        where = (
+            f"{math.hypot(site.x - home[0], site.y - home[1]):.1f} m from home"
+            if home is not None
+            else "away from home"
+        )
+        _reason, actions = self.land(inputs, site, approach_checked=True)
+        self._landing_return = "away"
+        self._ego_resume = None
+        self._clear("no_landing_site")
+        self._clear("return_retry")
+        self._alert_ego_down("landing at a safe site")
+        self._alert(
+            "landing_away",
+            "warn",
+            f"Trajectory planner down for {down_s:.0f} s: landing at a safe site "
+            f"{where}; no recharge will follow",
+        )
+        return actions
 
     # ------------------------------------------------------------ internals
 
@@ -863,7 +1101,9 @@ class FlightSupervisor:
             )
         if home_ok:
             return self._land_home(inputs, site)
-        return []
+        # EGO-Planner down past its grace (review r1 #3): no route home
+        # would come if the pad stays unusable; land at a safe site nearby.
+        return self._ego_land_if_due(inputs) or []
 
     def _hover(self, inputs: FlightInputs):
         """An automatic hover preserves the intent to resume after recharge."""
@@ -1037,7 +1277,14 @@ class FlightSupervisor:
         self._landing_site = None
         self.operator_task = None
         self._collision_at = None
+        self._ego_down_since = None
+        self._ego_outage_start = None
+        self._ego_down_reason = None
+        self._ego_resume = None
+        self._ego_recovered_at = None
         for code in (
+            "ego_down",
+            "ego_recovered",
             "collision",
             "emergency_landing",
             "low_battery_return",

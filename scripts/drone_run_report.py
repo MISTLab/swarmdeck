@@ -259,6 +259,9 @@ def landings(records, robot_id) -> list[dict]:
     return out
 
 
+# Why a landing away from home (the supervisor's `landing_away`) was made.
+LANDED_AWAY_BATTERY = "the battery no longer covered the return"
+LANDED_AWAY_EGO_DOWN = "the trajectory planner was down"
 # Full charge as recorded (battery_pct, rounded to 0.1 %). A battery that
 # rises to it on the ground after a landing has been recharged: with
 # `recharge_s` 0 the swap is instant and no countdown is ever recorded
@@ -282,6 +285,26 @@ def _recharged(flight, before_pct) -> bool:
     return flight.get("recharge_remaining_s") is not None or _swapped(
         flight, before_pct
     )
+
+
+def _landing_away_reason(flight) -> str:
+    """Why the supervisor's `landing_away` was made: its message says so
+    (flight_supervisor: "Trajectory planner down ..." or "Battery no longer
+    covers the return ..."), whatever else is raised with it (review r2 #2:
+    a battery landing within an outage's grace). Only a message naming
+    neither (older records) falls back to whether `ego_down` was raised."""
+    alerts = flight.get("alerts") or []
+    message = next(
+        (a.get("message") or "" for a in alerts if a.get("code") == "landing_away"),
+        "",
+    ).lower()
+    if "trajectory planner down" in message:
+        return LANDED_AWAY_EGO_DOWN
+    if "battery no longer covers" in message:
+        return LANDED_AWAY_BATTERY
+    if any(a.get("code") == "ego_down" for a in alerts):
+        return LANDED_AWAY_EGO_DOWN
+    return LANDED_AWAY_BATTERY
 
 
 def relaunched_after_recharge(records, robot_id) -> bool:
@@ -310,11 +333,14 @@ def drone_flags(records, robot_id) -> dict:
     (no `recharge_remaining_s` while it stayed landed), with the
     `no_recharge` alert if raised and whether the supervisor landed away
     from home because the battery no longer covered the return
-    (`landing_away`, return-persist); and the occupied starts and seconds
+    (`landing_away`, return-persist), for the battery or because the
+    trajectory planner was down; each period EGO-Planner was down while the
+    drone was airborne (the supervisor's `ego_down` alert, lane ego-health),
+    with its length and how it ended; and the occupied starts and seconds
     short of EGO goals the adapter counted (diag-drone4 §5 G3). Reported,
     never failed: the criteria already fail the run these lead to."""
-    blocked, landed = [], []
-    since = previous = stretch = airborne_pct = None
+    blocked, landed, ego_down = [], [], []
+    since = previous = stretch = airborne_pct = ego_since = None
     landing_away = False
     for record in _of(records, robot_id):
         flight = record.get("flight")
@@ -330,6 +356,16 @@ def drone_flags(records, robot_id) -> dict:
         elif not hovering_blocked and since is not None:
             blocked.append(_blocked_stretch(since, record))
             since = None
+        if "ego_down" in codes and ego_since is None:
+            ego_since = record
+        elif "ego_down" not in codes and ego_since is not None:
+            ego_down.append(
+                {
+                    **_blocked_stretch(ego_since, record),
+                    "ended": "landed" if state == "landed" else "recovered",
+                }
+            )
+            ego_since = None
         if state == "landed" and previous not in (None, "landed"):
             stretch = {
                 "record": record,
@@ -348,18 +384,23 @@ def drone_flags(records, robot_id) -> dict:
             airborne_pct = flight.get("battery_pct", airborne_pct)
         if state in ("flying", "taking_off"):
             landing_away = False
-        elif "landing_away" in codes:
-            landing_away = True
+        elif "landing_away" in codes and not landing_away:
+            # Its reason as it began (review r1 #5): EGO back during the
+            # landing clears `ego_down`, not the landing's cause.
+            landing_away = _landing_away_reason(flight)
         previous = state
         last = record
     if since is not None:
         blocked.append(_blocked_stretch(since, last))
+    if ego_since is not None:
+        ego_down.append({**_blocked_stretch(ego_since, last), "ended": None})
     unrecharged = [
         {
             "t": item["record"].get("t"),
             "sim_s": item["record"].get("sim_s"),
             "alert": item["alert"],
-            "landed_away": item["landed_away"],
+            "landed_away": bool(item["landed_away"]),
+            "why": item["landed_away"] or None,
         }
         for item in landed
         if not item["recharged"]
@@ -370,15 +411,20 @@ def drone_flags(records, robot_id) -> dict:
         for item in blocked
     ] + [
         f"landed with no recharge (sim {item['sim_s']} s"
-        + (
-            "; landed away: the battery no longer covered the return"
-            if item["landed_away"]
-            else ""
-        )
+        + (f"; landed away: {item['why']}" if item["why"] else "")
         + (f"; {item['alert']}" if item["alert"] else "")
         + ")"
         for item in unrecharged
     ]
+    if ego_down:
+        flags.append(
+            f"EGO-Planner down {len(ego_down)} time(s) while airborne: "
+            + ", ".join(
+                f"{item['duration_s']:.0f} s from sim {item['sim_s']} s "
+                f"({item['ended'] or 'until the end'})"
+                for item in ego_down
+            )
+        )
     route_counters = {
         key: counter_gain(records, robot_id, key)
         for key in (
@@ -391,6 +437,7 @@ def drone_flags(records, robot_id) -> dict:
             "ego_resends",
             "ego_handshake_resends",
             "ego_session_resends",
+            "ego_restarts",
             "scouting_exclusion_publications",
         )
     }
@@ -406,6 +453,7 @@ def drone_flags(records, robot_id) -> dict:
         **route_counters,
         "occupied_starts": occupied,
         "short_of_goal_s": None if short is None else round(short, 1),
+        "ego_down": ego_down,
         "flags": flags,
     }
 
@@ -616,6 +664,7 @@ def run_report(records, drone, ground, reserve_s, window=None, trajectory=None) 
     result["landed_without_recharge"] = flagged["landed_without_recharge"]
     result["occupied_starts"] = flagged["occupied_starts"]
     result["short_of_goal_s"] = flagged["short_of_goal_s"]
+    result["ego_down"] = flagged["ego_down"]
     for key in (
         "settling_s",
         "clearance_refusals",
@@ -626,6 +675,7 @@ def run_report(records, drone, ground, reserve_s, window=None, trajectory=None) 
         "ego_resends",
         "ego_handshake_resends",
         "ego_session_resends",
+        "ego_restarts",
         "scouting_exclusion_publications",
     ):
         result[key] = flagged[key]

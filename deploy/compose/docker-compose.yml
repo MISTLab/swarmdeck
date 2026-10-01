@@ -433,6 +433,14 @@ services:
     image: swarmdeck-drone:local
     network_mode: service:sim
     ipc: service:sim
+    # A runaway EGO stops at this cgroup bound, killed by the container's
+    # own OOM killer (it is the largest process here by far), and the
+    # launch respawns it (deploy/drone/drone.launch.py). Run drone-r5:
+    # EGO reached 20.8 GB, the host's global OOM killer fired and the same
+    # pressure dropped the adapter's websocket. EGO runs at about 0.2 GB
+    # (docs/operations/drone-scout.md); no swap past the bound.
+    mem_limit: "${SWARMDECK_DRONE_MEM_LIMIT:-4g}"
+    memswap_limit: "${SWARMDECK_DRONE_MEM_LIMIT:-4g}"
     environment:
       ROS_DOMAIN_ID: "${SWARMDECK_TEST_DOMAIN:-173}"
       FASTRTPS_DEFAULT_PROFILES_FILE: /app/deploy/dds/fastdds_large_data.xml

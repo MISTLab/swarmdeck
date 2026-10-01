@@ -123,7 +123,6 @@ def make_bridge(drone_module, sim_module, state=FLYING):
         intermediate=0,
         ego_resends=0,
         ego_handshake_resends=0,
-        ego_session_resends=0,
     )
     bridge._last_ego_event = None
     # Every bridge that leaves the fleet or ticks the flight reaches MGG's
@@ -546,42 +545,6 @@ def test_an_operator_route_is_not_cut_at_a_wall(drone_module, sim_module):
     bridge._objectives[0] = "navigate"
     assert bridge.follow_path(beyond_the_wall(), expected_generation=0) == 0
     assert bridge._goal_handle.waypoints[-1] == (3.96, -4.0, 1.55)
-
-
-def test_an_ego_restart_re_sends_the_route_goal_with_a_fresh_sequence(
-    drone_module, sim_module, monkeypatch
-):
-    """Lane ego-exec: a command state reset to 0 is a new EGO session; the
-    current goal is sent again, at once, with a new sequence."""
-    from adapters.ego_link import OrderedEgoLink
-
-    clock = fake_clock(monkeypatch, drone_module)
-    bridge = make_bridge(drone_module, sim_module)
-    sent = []
-    command = type("Command", (), {"GOAL": 1, "CANCEL": 2})
-    from itertools import count
-
-    sequences = SimpleNamespace(take=count(10).__next__)
-    bridge.ego_link = OrderedEgoLink(sent.append, command, sequences)
-    del bridge._send_ego_goal
-    bridge._pose_msg = lambda x, y, z, yaw: (x, y, z)
-    bridge.follow_path(plan())
-    state = SimpleNamespace(command_sequence=10, goal_sequence=10, state="EXEC_TRAJ")
-    bridge._on_command_state(state)
-    clock[0] += 0.1
-    bridge._ego_tick()
-    assert [m.sequence for m in sent] == [10]
-    bridge._on_command_state(
-        SimpleNamespace(command_sequence=0, goal_sequence=0, state="WAIT_TARGET")
-    )
-    clock[0] += 0.1
-    bridge._ego_tick()
-    assert [(m.sequence, m.goal) for m in sent] == [
-        (10, (5.0, 2.0, 1.3)),
-        (11, (5.0, 2.0, 1.3)),
-    ]
-    assert bridge._goal_handle.resends == 0
-    assert not bridge._goal_handle._taken
 
 
 def test_the_relay_holds_before_ego_is_cancelled(drone_module, sim_module):
@@ -6671,26 +6634,23 @@ def test_flight_counters_keep_one_route_snapshot_during_completion(
     }
 
 
-@pytest.mark.parametrize("kind", ["normal", "handshake", "session"])
-def test_resend_counters_distinguish_budget_handshake_and_session(
+@pytest.mark.parametrize("kind", ["normal", "handshake"])
+def test_resend_counters_distinguish_budget_and_handshake(
     drone_module, sim_module, monkeypatch, kind
 ):
+    """A new EGO session resends nothing (lane ego-health): the route is
+    dropped and its objective planned afresh (ego_restarts counts it)."""
     clock = fake_clock(monkeypatch, drone_module)
     bridge = make_bridge(drone_module, sim_module)
     bridge.follow_path(plan())
-    if kind == "session":
-        bridge.ego_link = MagicMock()
-        bridge.ego_link.take_session_reset.return_value = True
-        bridge._ego_tick()
-    else:
-        bridge._ego_state = "SEQUENTIAL_START" if kind == "handshake" else "WAIT_TARGET"
-        bridge._ego_tick()
-        clock[0] += 3.1
-        bridge._ego_tick()
+    bridge._ego_state = "SEQUENTIAL_START" if kind == "handshake" else "WAIT_TARGET"
+    bridge._ego_tick()
+    clock[0] += 3.1
+    bridge._ego_tick()
     counters = bridge.flight_counters()
     assert counters["ego_resends"] == int(kind == "normal")
     assert counters["ego_handshake_resends"] == int(kind == "handshake")
-    assert counters["ego_session_resends"] == int(kind == "session")
+    assert "ego_session_resends" not in counters
     warnings = " ".join(
         str(c.args[0]) for c in bridge.node.get_logger().warn.call_args_list
     )
@@ -6752,3 +6712,668 @@ def test_scouting_success_clears_failed_site_discs_at_bridge(
     generation = bridge.follow_path(plan())
     bridge._finish_route("succeeded", generation)
     exclusions.clear_failed_sites.assert_called_once_with()
+
+
+# Lane ego-health (diag-drone7, run drone-r5): EGO-Planner was OOM-killed at
+# sim 264 and never came back; the adapter retried exploration 3 times and
+# the way home 40 times over 290 s, all for nothing. Operator policy: EGO is
+# respawned; while it is down the retries pause; if it is not back within
+# fleet.drone.ego_down_land_s (20 s) the drone lands at the nearest safe
+# site; back before that, the objective resumes from a fresh plan.
+
+
+class EgoPausedExploration:
+    """Exploration as the bridge reads and stops it."""
+
+    def __init__(self, active=True):
+        self.active = active
+        self.status = "exploring" if active else "idle"
+        self.reason = None
+        self.ended = 0
+        self.coordinator = None
+
+    def end_state(self):
+        from adapters.exploration import ExplorationEnds
+
+        return ExplorationEnds(self.active, False, self.ended, None)
+
+    def stop(self, status="stopped", **_kwargs):
+        if self.active:
+            self.active = False
+            self.ended += 1
+        self.status = status
+
+    def controller_accepted(self, _generation):
+        pass
+
+    def controller_finished(self):
+        pass
+
+
+EGO_LISTED = [("ego_planner", "/robot_4/ego"), ("traj_server", "/robot_4/ego")]
+
+
+def ego_rig(drone_module, sim_module, monkeypatch, state=FLYING, config=None):
+    """A drone bridge watching EGO's health on a fake clock, EGO's node in
+    the ROS graph."""
+    from adapters.ego_health import EgoHealth
+
+    clock = fake_clock(monkeypatch, drone_module)
+    bridge = make_bridge(drone_module, sim_module, state=state)
+    if config is not None:
+        battery = DroneBattery(config.battery, config.cruise_mps)
+        bridge.flight_config, bridge.battery_model = config, battery
+        bridge.supervisor = FlightSupervisor(config, battery, clock[0])
+        bridge.supervisor._machine.state = state
+    bridge.supervisor._last_now = clock[0]
+    bridge.ego_health = EgoHealth(clock[0])
+    bridge.node.get_node_names_and_namespaces.return_value = list(EGO_LISTED)
+    bridge._request_start = MagicMock()
+    return clock, bridge
+
+
+def run_timers(clock, bridge, seconds, beat=None, dt=0.2, period=1.0):
+    """The bridge's timers for `seconds`; EGO's state heartbeat `beat` on
+    `planning/fsm_state` every `period`, or none."""
+    end = clock[0] + seconds
+    next_beat = clock[0] + period
+    while clock[0] < end - 1e-9:
+        clock[0] += dt
+        bridge._odom_at = clock[0]
+        if beat is not None and clock[0] >= next_beat - 1e-9:
+            bridge._on_ego_state(SimpleNamespace(data=beat))
+            next_beat += period
+        bridge._ego_tick()
+        bridge._flight_tick()
+
+
+def alert_codes(bridge):
+    return {a.code: a for a in bridge.supervisor.alerts()}
+
+
+def test_ego_death_pauses_exploration_and_a_respawn_within_the_grace_resumes_it(
+    drone_module, sim_module, monkeypatch
+):
+    from adapters.ego_health import EGO_HEARTBEAT_TIMEOUT_S
+
+    clock, bridge = ego_rig(drone_module, sim_module, monkeypatch)
+    bridge.exploration = EgoPausedExploration()
+    run_timers(clock, bridge, 3.0, beat="EXEC_TRAJ")
+    bridge.follow_path(plan())
+    goals = bridge._send_ego_goal.call_count
+    run_timers(clock, bridge, 3.0, beat="EXEC_TRAJ")
+    assert "ego_down" not in alert_codes(bridge)
+    # Killed: the heartbeat stops and the node leaves the graph.
+    bridge.node.get_node_names_and_namespaces.return_value = [EGO_LISTED[1]]
+    run_timers(clock, bridge, EGO_HEARTBEAT_TIMEOUT_S + 0.4)
+    alert = alert_codes(bridge)["ego_down"]
+    assert alert.level == "critical" and "left the ROS graph" in alert.message
+    assert bridge._goal_handle is None and bridge.nav_status == "idle"
+    assert not bridge.exploration.active
+    bridge._publish_ego_cancel.assert_called()
+    assert bridge._publish_source.call_args.args[0] == drone_module.SOURCE_ADAPTER
+    assert "trajectory planner" in bridge.exploration_refusal()
+    run_timers(clock, bridge, 8.0)
+    bridge._request_start.assert_not_called()
+    assert bridge.supervisor.state == FLYING
+    # Respawned: a new process, in INIT, then waiting for a target.
+    bridge.node.get_node_names_and_namespaces.return_value = list(EGO_LISTED)
+    bridge._on_ego_state(SimpleNamespace(data="INIT"))
+    run_timers(clock, bridge, 3.0, beat="WAIT_TARGET")
+    bridge._request_start.assert_called_once()
+    codes = alert_codes(bridge)
+    assert "ego_down" not in codes and "resuming exploration" in (
+        codes["ego_recovered"].message
+    )
+    assert bridge.exploration_refusal() is None
+    # The dead EGO's goal is never sent again: exploration plans afresh.
+    assert bridge._send_ego_goal.call_count == goals
+
+
+def test_ego_never_back_lands_at_a_safe_site_after_the_grace_without_retrying_home(
+    drone_module, sim_module, monkeypatch
+):
+    from adapters.ego_health import EGO_HEARTBEAT_TIMEOUT_S
+
+    clock, bridge = ego_rig(drone_module, sim_module, monkeypatch, state=RETURNING)
+    see(bridge, hangar_corner())
+    bridge.map_pose = lambda: {"x": 5.0, "y": 0.0, "z": 1.3, "yaw": 0.0}
+    applied = []
+    apply = bridge._apply
+
+    def record(actions):
+        applied.extend(actions)
+        apply([a for a in actions if not isinstance(a, drone_module.FlyHome)])
+
+    bridge._apply = record
+    run_timers(clock, bridge, 2.0, beat="EXEC_TRAJ")
+    sup = bridge.supervisor
+    inputs = bridge._flight_inputs(clock[0])
+    sup.route_finished(inputs, "return_home", False, None)
+    sup.route_finished(inputs, "return_home", False, None)  # a retry pending
+    bridge.node.get_node_names_and_namespaces.return_value = []
+    run_timers(clock, bridge, EGO_HEARTBEAT_TIMEOUT_S + 0.2)
+    assert "ego_down" in alert_codes(bridge)
+    applied.clear()
+    run_timers(clock, bridge, sup.config.ego_down_land_s - 0.6)
+    assert sup.state == RETURNING
+    assert not [a for a in applied if isinstance(a, drone_module.FlyHome)]
+    run_timers(clock, bridge, 1.0)
+    assert sup.state == LANDING
+    assert math.hypot(sup._landing_site[0] - 5.0, sup._landing_site[1]) <= 0.2
+    alert = alert_codes(bridge)["landing_away"]
+    assert "trajectory planner down" in alert.message.lower()
+    assert not [a for a in applied if isinstance(a, drone_module.FlyHome)]
+
+
+def test_an_ego_down_landing_keeps_off_another_robots_pad(
+    drone_module, sim_module, monkeypatch
+):
+    clock, bridge = ego_rig(drone_module, sim_module, monkeypatch)
+    see(bridge, hangar_corner())
+    bridge.map_pose = lambda: {"x": 5.0, "y": 0.0, "z": 1.3, "yaw": 0.0}
+    foreign_pads(bridge, (5.0, 0.0, 0.0, 2.1))
+    bridge.node.get_node_names_and_namespaces.return_value = []
+    run_timers(clock, bridge, 26.0)
+    sup = bridge.supervisor
+    assert sup.state == LANDING
+    assert math.hypot(sup._landing_site[0] - 5.0, sup._landing_site[1]) > 2.1
+
+
+def test_a_stalled_ego_whose_node_stays_listed_pauses_until_its_heartbeat_returns(
+    drone_module, sim_module, monkeypatch
+):
+    """Run drone-r5's first 32 s: EGO hung in replan 8399, its node still
+    up. Its heartbeat comes from its planning thread: a stall is a silence
+    with the node listed; the same session's heartbeat back ends it."""
+    clock, bridge = ego_rig(drone_module, sim_module, monkeypatch)
+    bridge.exploration = EgoPausedExploration()
+    run_timers(clock, bridge, 3.0, beat="EXEC_TRAJ")
+    bridge.follow_path(plan())
+    run_timers(clock, bridge, 7.0)
+    alert = alert_codes(bridge)["ego_down"]
+    assert "stalled" in alert.message
+    assert bridge._goal_handle is None and not bridge.exploration.active
+    run_timers(clock, bridge, 3.0, beat="REPLAN_TRAJ")
+    bridge._request_start.assert_called_once()
+    assert "ego_down" not in alert_codes(bridge)
+    assert bridge.flight_counters()["ego_restarts"] == 0
+
+
+def test_an_idle_ego_waiting_for_a_target_raises_nothing(
+    drone_module, sim_module, monkeypatch
+):
+    """No false positive: hovering with no goal, EGO stays in WAIT_TARGET
+    and its state never changes; its heartbeat (at most 1.25 s apart) is
+    what says it is alive. Its node is not even looked up."""
+    clock, bridge = ego_rig(drone_module, sim_module, monkeypatch)
+    run_timers(clock, bridge, 120.0, beat="WAIT_TARGET", period=1.25)
+    assert not bridge.supervisor.ego_down
+    assert not {"ego_down", "ego_recovered"} & set(alert_codes(bridge))
+    bridge.node.get_node_names_and_namespaces.assert_not_called()
+
+
+def test_a_blocked_exploration_hold_is_paused_while_ego_is_down(
+    drone_module, sim_module, monkeypatch
+):
+    """The blocked-exploration retries do not run while EGO is down, and
+    a block met then is not one of them; back, exploration resumes."""
+    from adapters.drone_blocked import BLOCKED_HOLD_S
+
+    clock, bridge = ego_rig(
+        drone_module, sim_module, monkeypatch, config=DroneConfig(ego_down_land_s=120.0)
+    )
+    bridge.exploration = blocked_exploration()
+    run_timers(clock, bridge, 2.0, beat="WAIT_TARGET")
+    assert "exploration_blocked" in alert_codes(bridge)
+    run_timers(clock, bridge, BLOCKED_HOLD_S + 10.0)
+    assert "ego_down" in alert_codes(bridge)
+    assert "exploration_blocked" not in alert_codes(bridge)
+    bridge._request_start.assert_not_called()
+    assert bridge._blocked_retry.retries == 0
+    assert bridge.supervisor.state == FLYING
+    run_timers(clock, bridge, 3.0, beat="WAIT_TARGET")
+    bridge._request_start.assert_called_once()
+    assert bridge._blocked_retry.retries == 0
+
+
+def test_an_ego_restart_drops_the_route_goal_and_resumes_from_a_fresh_plan(
+    drone_module, sim_module, monkeypatch
+):
+    """Lane ego-exec's new session (the command sequence falls to 0) after a
+    respawn quicker than the heartbeat timeout: the new EGO holds no goal,
+    and the dead one's is not replayed blindly; the route is dropped and
+    exploration plans afresh once EGO has been back for a moment."""
+    from itertools import count
+
+    from adapters.ego_link import OrderedEgoLink
+
+    clock, bridge = ego_rig(drone_module, sim_module, monkeypatch)
+    bridge.exploration = EgoPausedExploration()
+    sent = []
+    command = type("Command", (), {"GOAL": 1, "CANCEL": 2})
+    bridge.ego_link = OrderedEgoLink(
+        sent.append, command, SimpleNamespace(take=count(10).__next__)
+    )
+    del bridge._send_ego_goal
+    bridge._pose_msg = lambda x, y, z, yaw: (x, y, z)
+
+    def state(sequence, text):
+        bridge._on_command_state(
+            SimpleNamespace(
+                command_sequence=sequence, goal_sequence=sequence, state=text
+            )
+        )
+
+    bridge.follow_path(plan())
+    state(10, "EXEC_TRAJ")
+    clock[0] += 0.2
+    bridge._ego_tick()
+    bridge._flight_tick()
+    state(0, "WAIT_TARGET")
+    clock[0] += 0.1
+    bridge._ego_tick()
+    bridge._flight_tick()
+    assert [m.sequence for m in sent if m.command == command.GOAL] == [10]
+    assert bridge._goal_handle is None
+    assert "restarted" in alert_codes(bridge)["ego_down"].message
+    for _ in range(3):
+        clock[0] += 1.0
+        state(0, "WAIT_TARGET")
+        bridge._ego_tick()
+        bridge._flight_tick()
+    bridge._request_start.assert_called_once()
+    assert [m.sequence for m in sent if m.command == command.GOAL] == [10]
+    assert bridge.flight_counters()["ego_restarts"] == 1
+
+
+def ordered_rig(drone_module, sim_module, monkeypatch):
+    """ego_rig with the adapter's ordered link to EGO, its goals recorded."""
+    from itertools import count
+
+    from adapters.ego_link import OrderedEgoLink
+
+    clock, bridge = ego_rig(drone_module, sim_module, monkeypatch)
+    bridge.exploration = EgoPausedExploration()
+    sent = []
+    command = type("Command", (), {"GOAL": 1, "CANCEL": 2})
+    bridge.ego_link = OrderedEgoLink(
+        sent.append, command, SimpleNamespace(take=count(10).__next__)
+    )
+    del bridge._send_ego_goal
+    bridge._pose_msg = lambda x, y, z, yaw: (x, y, z)
+
+    def state(sequence, text):
+        bridge._on_command_state(
+            SimpleNamespace(
+                command_sequence=sequence, goal_sequence=sequence, state=text
+            )
+        )
+
+    def goals():
+        return [m.sequence for m in sent if m.command == command.GOAL]
+
+    return clock, bridge, state, goals
+
+
+def test_a_restart_at_the_resend_deadline_sends_the_dead_goal_nowhere(
+    drone_module, sim_module, monkeypatch
+):
+    """Review r1 #1: the restart is seen on the command state; EGO's tick
+    may run before the flight tick drops the route. A goal whose resend is
+    due then is not sent to the new session, and no route is accepted."""
+    clock, bridge, state, goals = ordered_rig(drone_module, sim_module, monkeypatch)
+    state(5, "WAIT_TARGET")  # an older goal's state: ours not yet taken
+    bridge.follow_path(plan())
+    assert goals() == [10]
+    bridge._ego_tick()
+    clock[0] += 3.1  # the resend is due
+    state(0, "WAIT_TARGET")  # a new session
+    bridge._ego_tick()
+    assert goals() == [10]
+    bridge._objectives[bridge._goal_generation + 1] = "explore"
+    assert not bridge.follow_path(plan(), bridge._goal_generation)
+    assert goals() == [10]
+    assert "trajectory planner" in bridge._nav_failure_reason
+
+
+def test_repeated_short_lived_respawns_still_land_after_the_grace(
+    drone_module, sim_module, monkeypatch
+):
+    """Review r1 #2: a respawn that dies after a second never counts as EGO
+    back, so the landing grace runs from the first outage."""
+    clock, bridge, state, goals = ordered_rig(drone_module, sim_module, monkeypatch)
+    see(bridge, hangar_corner())
+    bridge.map_pose = lambda: {"x": 5.0, "y": 0.0, "z": 1.3, "yaw": 0.0}
+    state(5, "EXEC_TRAJ")
+    run_timers(clock, bridge, 1.0)
+    state(0, "INIT")  # the first respawn
+    start = clock[0]
+    sup = bridge.supervisor
+    while clock[0] - start < 30.0 and sup.state != LANDING:
+        for k in range(15):  # 3 s: beats for 1 s, then silence
+            clock[0] += 0.2
+            bridge._odom_at = clock[0]
+            if k in (0, 5):
+                state(0, "WAIT_TARGET")
+            bridge._ego_tick()
+            bridge._flight_tick()
+            assert "ego_recovered" not in alert_codes(bridge)
+            if sup.state == LANDING:
+                break
+        state(0, "INIT")
+        state(5, "EXEC_TRAJ")  # alive a moment
+        state(0, "INIT")  # and respawned again
+    assert sup.state == LANDING
+    assert clock[0] - start <= sup.config.ego_down_land_s + 0.5
+
+
+def test_a_planner_beating_but_never_moving_the_drone_is_stalled(
+    drone_module, sim_module, monkeypatch
+):
+    """Review r1 #4: heartbeat alive, REPLAN_TRAJ on every beat, a route
+    commanded, and the drone where it was: EGO is stalled after EGO_STALL_S;
+    the route is dropped and the landing grace starts."""
+    from adapters.ego_health import EGO_STALL_S
+
+    clock, bridge = ego_rig(drone_module, sim_module, monkeypatch)
+    bridge.exploration = EgoPausedExploration()
+    bridge.follow_path(plan())
+    route = bridge._goal_handle
+    route.observe = lambda *a, **k: __import__("adapters.ego_route").ego_route.CONTINUE
+    run_timers(clock, bridge, EGO_STALL_S - 1.0, beat="REPLAN_TRAJ")
+    assert "ego_down" not in alert_codes(bridge)
+    run_timers(clock, bridge, 1.5, beat="REPLAN_TRAJ")
+    alert = alert_codes(bridge)["ego_down"]
+    assert "without progress" in alert.message
+    assert bridge._goal_handle is None and not bridge.exploration.active
+
+
+def test_a_planner_flying_its_route_is_never_stalled(
+    drone_module, sim_module, monkeypatch
+):
+    from adapters.ego_health import EGO_STALL_S
+
+    clock, bridge = ego_rig(drone_module, sim_module, monkeypatch)
+    bridge.follow_path(plan())
+    route = bridge._goal_handle
+    route.observe = lambda *a, **k: __import__("adapters.ego_route").ego_route.CONTINUE
+    x = [1.0]
+
+    def moving():
+        x[0] += 0.04  # 0.2 m/s at the 5 Hz flight tick... and 10 Hz EGO tick
+        return {"x": x[0], "y": 2.0, "z": 1.3, "yaw": 0.0}
+
+    bridge.map_pose = moving
+    run_timers(clock, bridge, 2 * EGO_STALL_S, beat="REPLAN_TRAJ")
+    assert "ego_down" not in alert_codes(bridge)
+
+
+# Review r2 #1: a restart recorded on the ROS thread and a goal published by
+# a planning worker are mutually exclusive (one fence), and the publish
+# checks EGO's health again inside it.
+
+
+def reset_on_another_thread(state):
+    """EGO's new session, delivered on a thread of its own (the ROS
+    executor's), to its end; whether it finished within 2 s."""
+    ros = threading.Thread(target=state, args=(0, "WAIT_TARGET"), daemon=True)
+    ros.start()
+    ros.join(timeout=2.0)
+    return not ros.is_alive()
+
+
+def test_a_restart_during_a_workers_submission_sends_no_goal(
+    drone_module, sim_module, monkeypatch
+):
+    """The worker passes follow_path's health check; the reset lands before
+    it publishes. The publish, inside the fence, sees EGO down."""
+    clock, bridge, state, goals = ordered_rig(drone_module, sim_module, monkeypatch)
+    state(5, "EXEC_TRAJ")
+    checks = []
+    check = bridge._ego_status
+
+    def down_then_reset(now):
+        status = check(now)
+        if not checks:
+            checks.append(reset_on_another_thread(state))
+        return status
+
+    bridge._ego_status = down_then_reset
+    worker = threading.Thread(target=bridge.follow_path, args=(plan(),), daemon=True)
+    worker.start()
+    worker.join(timeout=5.0)
+    assert checks == [True]
+    assert goals() == []
+    assert "restarted" in bridge.ego_health.down(clock[0])
+
+
+def test_the_recovery_threads_submission_never_reaches_a_restarted_ego(
+    drone_module, sim_module, monkeypatch
+):
+    """objective_planning's controller recovery submits from its own thread
+    with `pre_submit` (its epoch check, under the goal lock, after the
+    health check): a reset delivered right then sends nothing."""
+    clock, bridge, state, goals = ordered_rig(drone_module, sim_module, monkeypatch)
+    state(5, "EXEC_TRAJ")
+    generation = bridge._goal_generation
+    bridge._objectives[generation] = "explore"
+    delivered = []
+
+    def epoch_still_ours():
+        delivered.append(reset_on_another_thread(state))
+        return True
+
+    results = []
+    worker = threading.Thread(
+        target=lambda: results.append(
+            bridge.follow_path(
+                plan(), expected_generation=generation, pre_submit=epoch_still_ours
+            )
+        ),
+        daemon=True,
+    )
+    worker.start()
+    worker.join(timeout=5.0)
+    assert delivered == [True]
+    assert goals() == []
+    # Flown nowhere: the outage drops the route at the next flight tick.
+    bridge._flight_tick()
+    assert bridge._goal_handle is None
+    assert "ego_down" in alert_codes(bridge)
+
+
+def test_a_restart_waits_for_a_goal_being_published(
+    drone_module, sim_module, monkeypatch
+):
+    """The fence the other way: a reset arriving while a goal is being
+    published is recorded after it, never interleaved."""
+    clock, bridge, state, goals = ordered_rig(drone_module, sim_module, monkeypatch)
+    state(5, "EXEC_TRAJ")
+    publishing, release = threading.Event(), threading.Event()
+    send = bridge.ego_link._publish
+
+    def slow_send(message):
+        publishing.set()
+        release.wait(timeout=5.0)
+        return send(message)
+
+    bridge.ego_link._publish = slow_send
+    worker = threading.Thread(target=bridge.follow_path, args=(plan(),), daemon=True)
+    worker.start()
+    assert publishing.wait(timeout=5.0)
+    ros = threading.Thread(target=state, args=(0, "WAIT_TARGET"), daemon=True)
+    ros.start()
+    ros.join(timeout=0.3)
+    assert ros.is_alive(), "the reset was recorded during the publish"
+    # Read without the fence (down() itself now waits for it).
+    assert bridge.ego_health.restarts == 0
+    release.set()
+    worker.join(timeout=5.0)
+    ros.join(timeout=5.0)
+    assert not ros.is_alive()
+    assert goals() == [10]
+    assert "restarted" in bridge.ego_health.down(clock[0])
+
+
+# Review r3: one invalidation generation, bumped under the publication fence
+# by every outage or restart, captured by every route at follow_path's entry.
+
+
+def test_a_telemetry_timeout_waits_for_a_paused_publish_and_stops_the_next(
+    drone_module, sim_module, monkeypatch
+):
+    """Review r3 #1: the last heartbeat at t = 0; a worker publishes at
+    4.99 s and pauses inside the publish; telemetry (state() reads the
+    flight inputs) at 5.01 s would record the timeout. It waits for the
+    publish to end, then records it; nothing is published after it."""
+    clock, bridge, state, goals = ordered_rig(drone_module, sim_module, monkeypatch)
+    state(5, "EXEC_TRAJ")
+    before = bridge.ego_health.capture()
+    clock[0] += 4.99
+    publishing, release = threading.Event(), threading.Event()
+    publish = bridge.ego_link._publish
+
+    def paused(message):
+        publishing.set()
+        release.wait(timeout=5.0)
+        publish(message)
+
+    bridge.ego_link._publish = paused
+    worker = threading.Thread(target=bridge.follow_path, args=(plan(),), daemon=True)
+    worker.start()
+    assert publishing.wait(timeout=5.0)
+    clock[0] += 0.02
+    telemetry = threading.Thread(
+        target=bridge._current_space_above_clear, args=(clock[0],), daemon=True
+    )
+    telemetry.start()
+    telemetry.join(timeout=0.3)
+    assert telemetry.is_alive(), "the timeout was recorded during the publish"
+    release.set()
+    worker.join(timeout=5.0)
+    telemetry.join(timeout=5.0)
+    assert goals() == [10]  # published before the timeout was recorded
+    assert bridge.ego_health.capture() > before
+    clock[0] += 3.1  # the route's resend would be due
+    bridge._ego_tick()
+    assert goals() == [10]
+
+
+def test_a_restart_and_its_recovery_while_a_worker_holds_the_goal_lock(
+    drone_module, sim_module, monkeypatch
+):
+    """Review r3 #2: the worker has passed its checks and holds the goal
+    lock; EGO restarts and is back 2 s later, steady, and the flight ticks
+    meanwhile cannot take the lock. EGO is up when the worker publishes,
+    but its route was planned before the restart: refused. The next
+    flight tick sees the generation moved and resumes from a fresh plan."""
+    clock, bridge, state, goals = ordered_rig(drone_module, sim_module, monkeypatch)
+    state(5, "EXEC_TRAJ")
+    bridge._flight_tick()  # the supervisor has seen EGO's generation
+    generation = bridge._goal_generation
+    meanwhile = []
+
+    def restart_and_recover():
+        def ros():
+            state(0, "WAIT_TARGET")
+            for _ in range(3):
+                clock[0] += 1.0
+                state(0, "WAIT_TARGET")
+            bridge._flight_tick()  # skipped: the goal lock is the worker's
+
+        thread = threading.Thread(target=ros, daemon=True)
+        thread.start()
+        thread.join(timeout=5.0)
+        meanwhile.append(bridge.ego_health.down(clock[0]))
+        return True
+
+    worker = threading.Thread(
+        target=bridge.follow_path,
+        args=(plan(),),
+        kwargs=dict(expected_generation=generation, pre_submit=restart_and_recover),
+        daemon=True,
+    )
+    worker.start()
+    worker.join(timeout=5.0)
+    assert meanwhile == [None]  # EGO was back before the publish
+    assert goals() == []
+    assert "ego_down" not in alert_codes(bridge)
+    bridge._flight_tick()
+    assert bridge._goal_handle is None
+    bridge._request_start.assert_called_once()
+    assert "ego_recovered" in alert_codes(bridge)
+    assert goals() == []
+
+
+def test_randomized_threads_never_publish_across_an_invalidation(
+    drone_module, sim_module, monkeypatch
+):
+    """Property, on real threads: a ROS thread delivering heartbeats and
+    restarts, a telemetry thread reading the flight inputs, a ticking
+    thread and a worker submitting routes, on a shared clock moved at
+    random. Every goal published carries the generation current when it
+    went out, which is the one its route captured, with EGO up."""
+    import random
+
+    clock, bridge, state, goals = ordered_rig(drone_module, sim_module, monkeypatch)
+    health = bridge.ego_health
+    published = []
+    publish = bridge.ego_link._publish
+
+    def record(message):
+        # Inside the fence: the generation and outage are the publish's own.
+        published.append(
+            (health.generation, health._outage, bridge._route_ego_generation)
+        )
+        publish(message)
+
+    bridge.ego_link._publish = record
+    stop = threading.Event()
+    rng = random.Random(7)
+    lock = threading.Lock()
+
+    def jitter():
+        with lock:
+            clock[0] += rng.choice((0.0, 0.05, 0.3, 1.0, 2.5))
+        time.sleep(rng.random() * 0.002)
+
+    def ros():
+        sequence = 5
+        while not stop.is_set():
+            jitter()
+            if rng.random() < 0.15:
+                sequence = 0  # a new session
+            else:
+                sequence += 1
+            state(sequence, rng.choice(("EXEC_TRAJ", "WAIT_TARGET")))
+
+    def telemetry():
+        while not stop.is_set():
+            jitter()
+            bridge._current_space_above_clear(clock[0])
+
+    def ticks():
+        while not stop.is_set():
+            jitter()
+            bridge._ego_tick()
+
+    def worker():
+        while not stop.is_set():
+            jitter()
+            bridge.follow_path(plan())
+
+    threads = [
+        threading.Thread(target=f, daemon=True) for f in (ros, telemetry, ticks, worker)
+    ]
+    for thread in threads:
+        thread.start()
+    time.sleep(1.5)
+    stop.set()
+    for thread in threads:
+        thread.join(timeout=5.0)
+    assert published, "nothing was published: the test exercised nothing"
+    assert health.generation >= 3, "no invalidations: the test exercised nothing"
+    for generation, outage, captured in published:
+        assert outage is None
+        assert captured == generation
