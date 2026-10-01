@@ -76,6 +76,18 @@ def test_verdicts():
     assert verdict.margin_s == pytest.approx(180.0)
 
 
+def test_the_return_is_due_within_the_slack_above_the_time_needed():
+    """diag-drone6 §5.2: a return at 0 s margin leaves no room for a hiccup."""
+    assert CONFIG.return_slack_s == 25.0
+    assert battery_verdict(CONFIG, 325.0, 300.0).action == RETURN
+    assert battery_verdict(CONFIG, 325.5, 300.0).action == NO_ACTION
+    no_slack = BatteryConfig(return_slack_s=0.0)
+    assert battery_verdict(no_slack, 300.0, 300.0).action == RETURN
+    assert battery_verdict(no_slack, 300.5, 300.0).action == NO_ACTION
+    # The margin stays the time left over the time needed.
+    assert battery_verdict(CONFIG, 320.0, 300.0).margin_s == pytest.approx(20.0)
+
+
 def test_a_margin_of_exactly_the_warning_margin_warns():
     verdict = battery_verdict(CONFIG, 500.0, 320.0)
     assert verdict.margin_s == CONFIG.warn_margin_s

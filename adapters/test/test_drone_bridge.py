@@ -846,6 +846,99 @@ def test_a_critical_landing_flies_to_a_site_it_can_reach_level(
     assert sup._landing_site[0] > 1.3
 
 
+def landing_peers(bridge, seen_at, x, y=0.0):
+    """A peer at (x, y) last heard at `seen_at` on a coordinator clock at
+    100 s; peer coordination keeps a peer for 3 s."""
+    from adapters.peer_coordination import PeerCoordinator, deployment_transform
+
+    coordinator = PeerCoordinator.__new__(PeerCoordinator)
+    coordinator.clock = lambda: 100.0
+    coordinator.deployment_from_map = deployment_transform(
+        {"x": 0.0, "y": 0.0, "yaw": 0.0}
+    )
+    coordinator.peer_positions = {"robot_1": (x, y, seen_at)}
+    exploration = MagicMock()
+    exploration.active = False
+    exploration.coordinator = SimpleNamespace(
+        peer_positions_in_map=coordinator.peer_positions_in_map,
+        release=lambda generation: None,
+    )
+    bridge.exploration = exploration
+    bridge._blocked_step = lambda inputs, now: []
+
+
+@pytest.mark.parametrize("seen_at, refused", [(99.0, True), (96.0, False)])
+def test_a_critical_landing_never_picks_a_site_by_a_fresh_peer(
+    drone_module, sim_module, seen_at, refused
+):
+    """Operator policy after drone-r4: never land on or by a peer. Every
+    safe site of the rig lies within 1.35 m of a peer at (1.8, 0); a peer
+    silent for 4 s no longer counts."""
+    bridge = critical_hold_rig(drone_module, sim_module, barrier=False)
+    landing_peers(bridge, seen_at, 1.8)
+    bridge._flight_tick()
+    sup = bridge.supervisor
+    assert sup.state == drone_module.EMERGENCY_LANDING
+    if refused:
+        assert sup._landing_site[:2] == (0.0, 0.0)
+    else:
+        assert sup._landing_site[0] > 1.3
+
+
+def land_away_rig(drone_module, sim_module):
+    """Returning at (5, 0, 1.3) over the hangar floor, with 5 s less
+    battery than the trip home and the reserve need."""
+    bridge = make_bridge(drone_module, sim_module, state=RETURNING)
+    see(bridge, hangar_corner())
+    bridge.map_pose = lambda: {"x": 5.0, "y": 0.0, "z": 1.3, "yaw": 0.0}
+    sup = bridge.supervisor
+    needed = sup._time_needed(bridge._flight_inputs(time.monotonic()))
+    full = DroneBattery(sup.config.battery, 3.0).remaining_flight_s()
+    sup.battery.charge = (needed - 5.0) / full
+    return bridge
+
+
+def test_the_bridge_feeds_away_sites_once_the_battery_no_longer_covers_the_return(
+    drone_module, sim_module
+):
+    bridge = land_away_rig(drone_module, sim_module)
+    sup = bridge.supervisor
+    seen = []
+    tick = sup.tick
+
+    def record(inputs, clear=False):
+        seen.append(inputs)
+        return tick(inputs, clear)
+
+    sup.tick = record
+    bridge._flight_tick()
+    assert seen[0].away_site is None
+    assert sup.state == RETURNING and sup.landing_away_due
+    bridge._flight_tick()
+    assert seen[1].away_site is not None and seen[1].away_site.safe
+    assert sup.state == LANDING
+    assert math.hypot(sup._landing_site[0] - 5.0, sup._landing_site[1]) <= 0.2
+    assert "landing_away" in [a.code for a in sup.alerts()]
+
+
+@pytest.mark.parametrize("seen_at, refused", [(99.0, True), (96.0, False)])
+def test_a_landing_away_never_picks_a_site_by_a_fresh_peer(
+    drone_module, sim_module, seen_at, refused
+):
+    bridge = land_away_rig(drone_module, sim_module)
+    landing_peers(bridge, seen_at, 5.0)
+    bridge._flight_tick()
+    bridge._flight_tick()
+    sup = bridge.supervisor
+    assert sup.state == LANDING
+    x, y, _ground = sup._landing_site
+    distance = math.hypot(x - 5.0, y)
+    if refused:
+        assert distance > bridge.flight_config.footprint_radius_m + 1.0
+    else:
+        assert distance <= 0.2
+
+
 def test_a_barrier_on_the_approach_makes_a_critical_landing_vertical(
     drone_module, sim_module
 ):

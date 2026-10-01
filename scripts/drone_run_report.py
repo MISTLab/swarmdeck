@@ -308,11 +308,14 @@ def drone_flags(records, robot_id) -> dict:
     exploration `blocked` while the drone hovered (`flying`), each stretch
     with its length; and each touchdown after which no recharge started
     (no `recharge_remaining_s` while it stayed landed), with the
-    `no_recharge` alert if raised; and the occupied starts and seconds
+    `no_recharge` alert if raised and whether the supervisor landed away
+    from home because the battery no longer covered the return
+    (`landing_away`, return-persist); and the occupied starts and seconds
     short of EGO goals the adapter counted (diag-drone4 §5 G3). Reported,
     never failed: the criteria already fail the run these lead to."""
     blocked, landed = [], []
     since = previous = stretch = airborne_pct = None
+    landing_away = False
     for record in _of(records, robot_id):
         flight = record.get("flight")
         if not isinstance(flight, dict):
@@ -328,7 +331,12 @@ def drone_flags(records, robot_id) -> dict:
             blocked.append(_blocked_stretch(since, record))
             since = None
         if state == "landed" and previous not in (None, "landed"):
-            stretch = {"record": record, "recharged": False, "alert": None}
+            stretch = {
+                "record": record,
+                "recharged": False,
+                "alert": None,
+                "landed_away": landing_away,
+            }
             landed.append(stretch)
         if state == "landed" and stretch is not None:
             if _recharged(flight, airborne_pct):
@@ -338,6 +346,10 @@ def drone_flags(records, robot_id) -> dict:
         elif state != "landed":
             stretch = None
             airborne_pct = flight.get("battery_pct", airborne_pct)
+        if state in ("flying", "taking_off"):
+            landing_away = False
+        elif "landing_away" in codes:
+            landing_away = True
         previous = state
         last = record
     if since is not None:
@@ -347,6 +359,7 @@ def drone_flags(records, robot_id) -> dict:
             "t": item["record"].get("t"),
             "sim_s": item["record"].get("sim_s"),
             "alert": item["alert"],
+            "landed_away": item["landed_away"],
         }
         for item in landed
         if not item["recharged"]
@@ -357,6 +370,11 @@ def drone_flags(records, robot_id) -> dict:
         for item in blocked
     ] + [
         f"landed with no recharge (sim {item['sim_s']} s"
+        + (
+            "; landed away: the battery no longer covered the return"
+            if item["landed_away"]
+            else ""
+        )
         + (f"; {item['alert']}" if item["alert"] else "")
         + ")"
         for item in unrecharged

@@ -1306,6 +1306,15 @@ counts, from that run:
 For the run's 4.73 m route at 1.18 m that is 2.05 + 11.46 = 13.5 s, against
 the 12.6 s measured. The reach MGG is given uses the same overhead.
 
+**The low-battery return** starts once the time left is within
+`fleet.drone.battery.return_slack_s` (25 s by default, `>= 0`) of the time
+needed home. In drone-r4 it fired at 0 s margin ("161 s left, 162 s
+needed"), so the failed route home that followed ate the reserve
+(diag-drone6 §5.2). The alert now reads "… N s needed plus 25 s slack". The
+reach MGG is given (`flight_reach_m`) does not subtract the slack yet: MGG
+may still plan a target the drone is recalled from 25 s early (a known
+follow-up).
+
 **Landing at home** (diag-drone3 §2). The recharge starts only on a
 touchdown within `home_tolerance_m` (1 m) of the pad. In run drone-3mps the
 drone landed on the first safe spot of a 3 m search, 1.2 m off the pad and
@@ -1362,6 +1371,36 @@ chosen; once it has left, ray clearing frees the pad.
   beside the pad: "… not on a qualified home site …: no recharge". More
   than 1 m from home it reads "Landed N m from home …: no recharge".
 - An operator stop ends the hold, as it ends a return.
+
+**A failed route home** (operator policy after diag-drone6 §5.1, run
+drone-r4: three attempts in 12 s, then 95 s hovering until an emergency
+landing 41 m from home with 52 s left) is asked for again, a fresh MGG
+route each time, for as long as the battery covers the trip home and the
+reserve (`margin_s` >= 0). There is no fixed attempt count. EGO's
+occupied-start retreat runs before a route fails. The first failure, and a
+failure 2 m or more closer to home than the last (`RETURN_PROGRESS_M`), are
+retried at once; any other after 3 s (`RETURN_RETRY_BACKOFF_S`). Each
+failure alerts `return_retry` "Route home failed (attempt N); retrying now
+| in 3 s; battery margin M s over the trip home". `return_failed` is no
+longer raised.
+
+Once the battery no longer covers the return (`margin_s` < 0, while
+returning and not holding over the pad), whether the route home is flying
+or failed, the adapter looks for a site where the drone is
+(`DroneBridge._away_landing_site`, as for a critical landing: safe observed
+ground, reachable flying level, ground at least 0.3 m under the drone, and
+no fresh peer within the footprint radius + 1.0 m,
+`PEER_LANDING_CLEARANCE_M`; a peer position counts while peer
+coordination holds it fresh, 3 s). The drone lands there before the reserve
+is used, alerting `landing_away` "Battery no longer covers the return (…):
+landing at a safe site N m from home; no recharge will follow"; the
+touchdown alerts `no_recharge`. With no such site it keeps returning
+(route, retries) and alerts `no_landing_site` (critical) "… no safe landing
+site in reach (…): still returning; emergency landing at the critical
+level". The emergency landing at the critical level stays the last resort.
+The peer clearance applies to the critical landing too. The judge's flags
+mark such a landing "landed away: the battery no longer covered the
+return" (`landed_away` under `landed_without_recharge`).
 
 While it explores, EGO's rates in the drone container:
 

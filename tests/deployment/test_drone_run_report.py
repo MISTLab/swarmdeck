@@ -605,9 +605,26 @@ def test_a_landing_that_starts_no_recharge_is_flagged():
     ]
     flags = report.drone_flags(run, "robot_4")
     assert flags["landed_without_recharge"] == [
-        {"t": 20, "sim_s": 1020.0, "alert": "no_recharge"}
+        {"t": 20, "sim_s": 1020.0, "alert": "no_recharge", "landed_away": False}
     ]
     assert "landed with no recharge" in " ".join(flags["flags"])
+
+
+def test_a_landing_away_because_the_battery_no_longer_covered_the_return_is_flagged():
+    """The supervisor's `landing_away` (return-persist): the return was given
+    up for a safe site wherever the drone was, before the reserve."""
+    run = [
+        state(0, "robot_4", 0.0, flight("flying")),
+        state(5, "robot_4", 40.0, flight("returning", 300.0, alerts=["return_retry"])),
+        state(10, "robot_4", 40.0, flight("landing", 140.0, alerts=["landing_away"])),
+        state(20, "robot_4", 40.0, flight("landed", 135.0, alerts=["no_recharge"])),
+    ]
+    flags = report.drone_flags(run, "robot_4")
+    assert flags["landed_without_recharge"] == [
+        {"t": 20, "sim_s": 1020.0, "alert": "no_recharge", "landed_away": True}
+    ]
+    text = " ".join(flags["flags"])
+    assert "landed away: the battery no longer covered the return" in text
 
 
 def test_a_good_run_raises_no_flags():

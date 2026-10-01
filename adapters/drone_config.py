@@ -20,6 +20,10 @@ config may adjust the mission under `fleet.drone`:
           recharge_s: 300        # 0 = instant swap
           auto_relaunch: true
           takeoff_min: 0.4
+          # The low-battery return starts this much before the time left
+          # reaches the time needed home (trip, landing and reserve), so a
+          # failed route home does not eat the reserve (diag-drone6 §5.2).
+          return_slack_s: 25
 
 Unknown keys are refused: a misspelt battery setting must not silently leave
 the default in force.
@@ -101,6 +105,7 @@ class BatteryConfig:
     route_factor: float = 1.3
     straight_factor: float = 1.5
     warn_margin_s: float = 180.0
+    return_slack_s: float = 25.0
 
     def __post_init__(self) -> None:
         if self.flight_time_s <= 0.0 or self.climb_ref_mps <= 0.0:
@@ -112,6 +117,7 @@ class BatteryConfig:
             "reserve_s",
             "critical_s",
             "warn_margin_s",
+            "return_slack_s",
         ):
             if getattr(self, name) < 0.0:
                 raise ValueError(f"battery.{name} must be >= 0")

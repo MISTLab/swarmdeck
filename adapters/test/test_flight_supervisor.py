@@ -2,7 +2,7 @@
 
 import pytest
 
-from adapters.drone_battery import DroneBattery
+from adapters.drone_battery import DroneBattery, drain_multiplier
 from adapters.drone_config import BatteryConfig, DroneConfig
 from adapters.flight_state import (
     EMERGENCY_LANDING,
@@ -352,16 +352,182 @@ def test_critical_battery_while_landing_keeps_landing():
     assert sup.state == LANDING
 
 
-def test_a_failed_route_home_is_retried_then_hovers():
+# --------------------- return persistence (diag-drone6 §5.1, operator policy)
+
+FAR = (40.0, 0.0, 1.3, 0.0)
+
+
+def leave(sup, remaining_s):
+    """Set the charge to leave `remaining_s` of flight at cruise."""
+    battery = sup.config.battery
+    full = battery.flight_time_s / drain_multiplier(battery, 3.0, 0.0, 3.0)
+    sup.battery.charge = remaining_s / full
+
+
+def codes(sup):
+    return {a.code: a for a in sup.alerts()}
+
+
+def test_route_home_failures_with_ample_battery_keep_retrying():
+    """drone-r4: the supervisor gave up after 3 attempts in 12 s with 161 s
+    of battery left and hovered into the reserve. The return is now asked
+    again for as long as the battery covers it."""
     sup = supervisor()
     t = fly(sup)
-    sup.operator_return(inputs(t, pose=(10, 0, 1.3, 0)))
-    here = inputs(t + 1, pose=(10, 0, 1.3, 0))
-    assert FlyHome() in sup.route_finished(here, "return_home", False, None)
-    assert FlyHome() in sup.route_finished(here, "return_home", False, None)
-    last = sup.route_finished(here, "return_home", False, None)
-    assert FlyHome() not in last and holds(last) == [Hold(10, 0, 1.3, 0)]
-    assert "return_failed" in [a.code for a in sup.alerts()]
+    sup.operator_return(inputs(t, pose=FAR))
+    now = t
+    for attempt in range(1, 21):
+        now += 1.0
+        actions = sup.route_finished(
+            inputs(now, pose=FAR, armed=True), "return_home", False, None
+        )
+        while FlyHome() not in actions:
+            now += 0.2
+            actions = sup.tick(inputs(now, pose=FAR, armed=True))
+            assert sup.state == RETURNING
+        alert = codes(sup)["return_retry"]
+        assert f"attempt {attempt}" in alert.message
+        assert "battery margin" in alert.message
+    assert sup.state == RETURNING
+    assert "return_failed" not in codes(sup)
+
+
+def test_a_route_home_failing_again_without_progress_waits_before_the_next_attempt():
+    sup = supervisor()
+    t = fly(sup)
+    sup.operator_return(inputs(t, pose=FAR))
+    first = sup.route_finished(inputs(t + 1, pose=FAR), "return_home", False, None)
+    assert FlyHome() in first
+    second = sup.route_finished(inputs(t + 5, pose=FAR), "return_home", False, None)
+    assert FlyHome() not in second
+    assert "retrying in 3 s" in codes(sup)["return_retry"].message
+    assert FlyHome() not in sup.tick(inputs(t + 7.8, pose=FAR, armed=True))
+    assert FlyHome() in sup.tick(inputs(t + 8.0, pose=FAR, armed=True))
+    assert FlyHome() not in sup.tick(inputs(t + 8.2, pose=FAR, armed=True))
+
+
+def test_a_route_home_failing_after_progress_is_retried_at_once():
+    sup = supervisor()
+    t = fly(sup)
+    sup.operator_return(inputs(t, pose=FAR))
+    sup.route_finished(inputs(t + 1, pose=FAR), "return_home", False, None)
+    closer = (37.5, 0.0, 1.3, 0.0)
+    actions = sup.route_finished(inputs(t + 9, pose=closer), "return_home", False, None)
+    assert FlyHome() in actions
+    assert "attempt 2" in codes(sup)["return_retry"].message
+
+
+def test_a_stop_during_the_retry_backoff_drops_the_pending_attempt():
+    sup = supervisor()
+    t = fly(sup)
+    sup.operator_return(inputs(t, pose=FAR))
+    sup.route_finished(inputs(t + 1, pose=FAR), "return_home", False, None)
+    sup.route_finished(inputs(t + 2, pose=FAR), "return_home", False, None)
+    sup.stop(inputs(t + 3, pose=FAR))
+    assert sup.state == FLYING
+    assert FlyHome() not in sup.tick(inputs(t + 10, pose=FAR, armed=True))
+
+
+@pytest.mark.parametrize("route", ["failed", "flying"])
+def test_once_the_battery_no_longer_covers_the_return_it_lands_at_a_safe_site_with_the_reserve_intact(
+    route,
+):
+    """Operator policy after drone-r4: keep returning while the battery
+    covers the trip home and the reserve; once it does not, land at the
+    nearest safe site wherever the drone is, before the reserve is used."""
+    sup = supervisor()
+    t = fly(sup)
+    sup.operator_return(inputs(t, pose=FAR))
+    if route == "failed":
+        sup.route_finished(inputs(t + 1, pose=FAR), "return_home", False, None)
+    here = inputs(t + 2, pose=FAR, armed=True)
+    leave(sup, sup._time_needed(here) - 5.0)
+    # The bridge looks for a site once the supervisor says one is due.
+    assert not sup.landing_away_due
+    assert sup.tick(here) == []
+    assert sup.state == RETURNING and sup.landing_away_due
+    site = LandingCheck(True, 41.0, 0.5, 0.0)
+    actions = sup.tick(inputs(t + 2.2, pose=FAR, armed=True, away_site=site))
+    assert sup.state == LANDING and not sup.landing_away_due
+    assert CancelRoute() in actions and LeaveFleet() in actions
+    assert holds(actions) == [Hold(41.0, 0.5, 1.3, 0.0)]
+    alert = codes(sup)["landing_away"]
+    assert "battery no longer covers the return" in alert.message.lower()
+    assert "41.0 m from home" in alert.message
+    assert "return_retry" not in codes(sup)
+    now, z = t + 2.2, 1.3
+    pose = (41.0, 0.5, z, 0.0)
+    for _ in range(200):
+        now += 0.2
+        actions = sup.tick(inputs(now, pose=pose, armed=True))
+        if Arm(False) in actions:
+            break
+        z = max(GROUND, holds(actions)[0].z)
+        pose = (41.0, 0.5, z, 0.0)
+    assert sup.state == LANDED
+    assert sup.battery.remaining_flight_s() > sup.config.battery.reserve_s
+    assert "no_recharge" in codes(sup) and "landing_away" not in codes(sup)
+
+
+def test_with_no_safe_site_once_the_battery_no_longer_covers_the_return_it_keeps_returning():
+    """No safe site in reach: the return goes on (the route home, or its
+    retries), a site is looked for every tick, and the emergency landing at
+    the critical level stays the last resort."""
+    sup = supervisor()
+    t = fly(sup)
+    sup.operator_return(inputs(t, pose=FAR))
+    sup.route_finished(inputs(t + 1, pose=FAR), "return_home", False, None)
+    here = inputs(t + 2, pose=FAR, armed=True)
+    leave(sup, sup._time_needed(here) - 5.0)
+    sup.tick(here)
+    none = LandingCheck(False, 40.0, 0.0, None, "no safe observed ground within 3 m")
+    sup.tick(inputs(t + 2.2, pose=FAR, armed=True, away_site=none))
+    assert sup.state == RETURNING
+    alert = codes(sup)["no_landing_site"]
+    assert alert.level == "critical"
+    assert "no safe observed ground within 3 m" in alert.message
+    retried = sup.route_finished(
+        inputs(t + 3, pose=(30.0, 0.0, 1.3, 0.0)), "return_home", False, None
+    )
+    assert FlyHome() in retried
+    sup.battery.charge = 0.02
+    actions = sup.tick(inputs(t + 3.2, pose=FAR, armed=True, away_site=none))
+    assert sup.state == EMERGENCY_LANDING
+    assert holds(actions) == [Hold(*FAR)]
+
+
+def test_a_safe_site_appearing_after_none_is_landed_on():
+    sup = supervisor()
+    t = fly(sup)
+    sup.operator_return(inputs(t, pose=FAR))
+    here = inputs(t + 2, pose=FAR, armed=True)
+    leave(sup, sup._time_needed(here) - 5.0)
+    sup.tick(here)
+    none = LandingCheck(False, 40.0, 0.0, None, "no safe observed ground within 3 m")
+    sup.tick(inputs(t + 2.2, pose=FAR, armed=True, away_site=none))
+    site = LandingCheck(True, 40.4, 0.0, 0.0)
+    sup.tick(inputs(t + 2.4, pose=FAR, armed=True, away_site=site))
+    assert sup.state == LANDING
+    assert "no_landing_site" not in codes(sup) and "landing_away" in codes(sup)
+
+
+def test_the_low_battery_return_leaves_slack_above_the_trip_home():
+    """drone-r4's return fired at 0 s margin (161 s left, 162 s needed):
+    any hiccup ate the reserve. It now fires `return_slack_s` earlier."""
+    for slack, margin, returns in (
+        (None, 20.0, True),
+        (None, 30.0, False),
+        (0.0, 20.0, False),
+        (40.0, 30.0, True),
+    ):
+        sup = supervisor() if slack is None else supervisor(return_slack_s=slack)
+        t = fly(sup)
+        here = inputs(t + 0.2, pose=FAR, armed=True)
+        leave(sup, sup._time_needed(here) + margin)
+        sup.tick(here)
+        assert (sup.state == RETURNING) is returns, (slack, margin)
+        if returns:
+            assert "slack" in codes(sup)["low_battery_return"].message
 
 
 def test_arriving_home_lands_there():

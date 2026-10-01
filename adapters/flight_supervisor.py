@@ -5,13 +5,13 @@ Take-off: arm, climb to `takeoff_height_m` above the ground it stood on, hold
 exploring when it last left. Landing: move over a safe observed spot, descend
 slowly, disarm on touchdown; at home the battery recharges, and with
 `battery.auto_relaunch` the drone takes off again. Every tick the battery
-drains and the return budget is checked: at or below the time needed to get
-home the drone stops exploring, leaves the fleet and flies home; at the
-critical level it lands where it is. An operator stop hovers in place; the
-motors are cut only on touchdown. Any stop but during an emergency landing
-also cancels the automatic relaunch: after a stop the drone takes off only
-on a new operator command, whose take-off re-enables it for later
-recharges. An operator task ("Explore here") takes
+drains and the return budget is checked: within `battery.return_slack_s` of
+the time needed to get home the drone stops exploring, leaves the fleet and
+flies home; at the critical level it lands where it is. An operator stop
+hovers in place; the motors are cut only on touchdown. Any stop but during
+an emergency landing also cancels the automatic relaunch: after a stop the
+drone takes off only on a new operator command, whose take-off re-enables
+it for later recharges. An operator task ("Explore here") takes
 the drone out of the fleet until it is done or ended; a stop, a landing or a
 return ends it.
 
@@ -22,6 +22,15 @@ holds over the pad, alerting "no safe landing site at home", until one
 appears; at the critical level it lands on the nearest safe site anywhere
 (`away_site`), alerting that no recharge will follow, or in place with none.
 A touchdown farther than `home_tolerance_m` from home alerts `no_recharge`.
+
+A failed route home (operator policy after diag-drone6 §5.1) is asked for
+again, a fresh MGG route each time, for as long as the battery covers the
+trip home and the reserve: at once after the first failure or after progress
+toward home, else after a short backoff (`return_retry`). Once the battery no
+longer covers it, the drone lands on the nearest safe site the bridge finds
+wherever it is (`landing_away`), before the reserve is used; with none it
+keeps returning, alerting `no_landing_site`, and the emergency landing at the
+critical level stays the last resort.
 
 The supervisor decides; the bridge carries out the actions it returns. No ROS.
 """
@@ -67,7 +76,13 @@ EMERGENCY_APPROACH_S = 10.0
 # A landing descends only once the drone has slowed to this over its site
 # (diag-drone3 §3: the return's landing began at about 2 m/s).
 LANDING_SETTLE_MPS = 0.2
-RETURN_ATTEMPTS = 3
+# A route home that failed again with no progress toward home is asked for
+# again after this (operator policy after diag-drone6 §5.1); the first
+# failure, and one after RETURN_PROGRESS_M closer to home (straight line)
+# than the last, are retried at once. EGO's occupied-start retreat runs
+# before a route fails.
+RETURN_RETRY_BACKOFF_S = 3.0
+RETURN_PROGRESS_M = 2.0
 # The collision alert clears after this long with no contact, and at touchdown.
 COLLISION_CLEAR_S = 10.0
 
@@ -188,6 +203,10 @@ class FlightSupervisor:
         # An operator stop: no automatic relaunch until the next take-off.
         self._relaunch_cancelled = False
         self._return_attempts = 0
+        # The pending retry of a failed route home (RETURN_RETRY_BACKOFF_S),
+        # and the distance from home at the last failure.
+        self._return_retry_at: float | None = None
+        self._return_failed_m: float | None = None
         # Arrived home with no site to land on: holding over the pad.
         self._holding_home = False
         self._verdict = None
@@ -203,6 +222,19 @@ class FlightSupervisor:
     def holding_home(self) -> bool:
         """Returning, arrived over the pad, waiting for a safe home site."""
         return self._holding_home and self.state == RETURNING
+
+    @property
+    def landing_away_due(self) -> bool:
+        """Returning, not holding over the pad, and the battery no longer
+        covers the trip home and the reserve: the bridge looks for a site to
+        land on where the drone is (FlightInputs.away_site)."""
+        verdict = self._verdict
+        return (
+            self.state == RETURNING
+            and not self._holding_home
+            and verdict is not None
+            and verdict.margin_s < 0.0
+        )
 
     @property
     def takeoff_ground_z(self) -> float | None:
@@ -340,7 +372,7 @@ class FlightSupervisor:
         if self.state == FLYING:
             self._resume_exploration = False
             self._holding_home = False
-            self._return_attempts = 0
+            self._begin_return()
             self.operator_task = None
             self._machine.go(RETURNING, inputs.now)
             return None, [StopExploration(), LeaveFleet()]
@@ -356,7 +388,7 @@ class FlightSupervisor:
             return []
         self._resume_exploration = True
         self._holding_home = False
-        self._return_attempts = 0
+        self._begin_return()
         self.operator_task = None
         self._machine.go(RETURNING, inputs.now)
         self._alert(
@@ -419,7 +451,7 @@ class FlightSupervisor:
             return []
         x, y, z, yaw = inputs.pose
         if succeeded:
-            self._return_attempts = 0
+            self._begin_return()
             site = home_site or LandingCheck(False, x, y, None, "no check at home")
             if not site.safe:
                 return self._hold_at_home(inputs, site.reason)
@@ -430,15 +462,31 @@ class FlightSupervisor:
             )
             return actions
         self._return_attempts += 1
-        if self._return_attempts < RETURN_ATTEMPTS:
-            self._alert("return_retry", "warn", "Route home failed; retrying")
-            return [FlyHome()]
-        self._alert(
-            "return_failed",
-            "critical",
-            "No route home; hovering until the battery forces a landing in place",
+        distance = self._home_distance(inputs)
+        progressed = (
+            distance is not None
+            and self._return_failed_m is not None
+            and self._return_failed_m - distance >= RETURN_PROGRESS_M
         )
-        return [self._hold(x, y, z, yaw)]
+        self._return_failed_m = distance
+        verdict = self._verdict
+        margin = (
+            f"; battery margin {verdict.margin_s:.0f} s over the trip home"
+            if verdict is not None
+            else ""
+        )
+        if self._return_attempts == 1 or progressed:
+            self._return_retry_at = None
+            when, actions = "retrying now", [FlyHome()]
+        else:
+            self._return_retry_at = inputs.now + RETURN_RETRY_BACKOFF_S
+            when, actions = f"retrying in {RETURN_RETRY_BACKOFF_S:.0f} s", []
+        self._alert(
+            "return_retry",
+            "warn",
+            f"Route home failed (attempt {self._return_attempts}); {when}{margin}",
+        )
+        return actions
 
     # ---------------------------------------------------------------- tick
 
@@ -522,9 +570,11 @@ class FlightSupervisor:
             )
         else:
             self._clear("battery_margin")
+        if state == RETURNING:
+            return self._returning_tick(inputs, verdict)
         if verdict.action == RETURN and state == FLYING:
             self._resume_exploration = self._resume_exploration or inputs.exploring
-            self._return_attempts = 0
+            self._begin_return()
             self._machine.go(RETURNING, now)
             abandoned = "; breaking off the operator task" if self.operator_task else ""
             self.operator_task = None
@@ -532,7 +582,8 @@ class FlightSupervisor:
                 "low_battery_return",
                 "warn",
                 f"Low battery: returning home ({verdict.remaining_s:.0f} s left, "
-                f"{verdict.needed_s:.0f} s needed){abandoned}",
+                f"{verdict.needed_s:.0f} s needed plus "
+                f"{self.config.battery.return_slack_s:.0f} s slack){abandoned}",
             )
             return [StopExploration(), LeaveFleet(), FlyHome()]
         return []
@@ -544,6 +595,66 @@ class FlightSupervisor:
 
     def _clear(self, code: str) -> None:
         self._alerts.pop(code, None)
+
+    def _begin_return(self) -> None:
+        self._return_attempts = 0
+        self._return_retry_at = None
+        self._return_failed_m = None
+
+    def _home_distance(self, inputs: FlightInputs) -> float | None:
+        if inputs.home is None:
+            return None
+        x, y, z, _yaw = inputs.pose
+        return math.dist((x, y, z), inputs.home)
+
+    def _returning_tick(self, inputs: FlightInputs, verdict):
+        """Returning, not holding over the pad (operator policy after
+        diag-drone6 §5.1). While the battery covers the trip home and the
+        reserve, a failed route home is asked for again once its backoff is
+        over. Once it does not, the drone lands on the nearest safe site the
+        bridge found where it is (`away_site`, given while
+        `landing_away_due`); with none it keeps returning, and the emergency
+        landing at the critical level stays the last resort."""
+        site = inputs.away_site
+        if verdict.margin_s < 0.0 and site is not None:
+            if site.safe:
+                return self._land_away(inputs, verdict, site)
+            self._alert(
+                "no_landing_site",
+                "critical",
+                f"Battery no longer covers the return ({verdict.remaining_s:.0f} s "
+                f"left, {verdict.needed_s:.0f} s needed) and no safe landing site "
+                f"in reach ({site.reason or 'unknown'}): still returning; "
+                "emergency landing at the critical level",
+            )
+        elif verdict.margin_s >= 0.0:
+            self._clear("no_landing_site")
+        if self._return_retry_at is not None and inputs.now >= self._return_retry_at:
+            self._return_retry_at = None
+            return [FlyHome()]
+        return []
+
+    def _land_away(self, inputs: FlightInputs, verdict, site: LandingCheck):
+        """Give up the return for a safe `site` where the drone is, while
+        the reserve is intact. The bridge checked the level approach to it
+        (_away_landing_site); no recharge follows."""
+        home = inputs.home
+        where = (
+            f"{math.hypot(site.x - home[0], site.y - home[1]):.1f} m from home"
+            if home is not None
+            else "away from home"
+        )
+        _reason, actions = self.land(inputs, site, approach_checked=True)
+        self._clear("no_landing_site")
+        self._clear("return_retry")
+        self._alert(
+            "landing_away",
+            "warn",
+            f"Battery no longer covers the return ({verdict.remaining_s:.0f} s "
+            f"left, {verdict.needed_s:.0f} s needed): landing at a safe site "
+            f"{where}; no recharge will follow",
+        )
+        return actions
 
     def _hold_at_home(self, inputs: FlightInputs, reason: str | None):
         """Arrived home with no site to land on: hold over the pad."""
@@ -780,7 +891,8 @@ class FlightSupervisor:
             "battery_margin",
             "setpoints_lost",
             "return_retry",
-            "return_failed",
+            "landing_away",
+            "no_landing_site",
             "retreat_stopped",
             "no_safe_ground",
             "no_home_site",
