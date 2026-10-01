@@ -72,6 +72,11 @@ def is_unflown_route_refusal(reason) -> bool:
 # returned no path; retrying automatically in 1.0 s".
 NO_PATH_REASON = re.compile(r"\bno path\b.*\bretrying\b", re.IGNORECASE)
 
+# A session that ends locally exhausted or blocked within reach of one of the
+# robot's own zones explores again this long after that zone expires, once
+# the zone set without it has reached MGG (drone-r3 robot_1), seconds.
+ZONE_EXPIRY_RESTART_MARGIN_S = 1.0
+
 # XY displacement driven on recovery replacement paths that counts as
 # progress: it resets the peer stops. Movement attempts reset only on a controller success, so this
 # can never re-admit a tilt retreat (recovery_remaining).
@@ -637,6 +642,7 @@ class MggExploration:
     def start(self):
         if self.active:
             return
+        self.zone_restart = None
         self.reason = None
         if any(
             future is not None and not future.done()
@@ -807,6 +813,68 @@ class MggExploration:
             if cancel_navigation:
                 self.bridge.cancel_goal()
                 self.bridge.drive(0.0, 0.0)
+        self.zone_restart = None
+        if (was_active or awaited) and status in ("locally_exhausted", "blocked"):
+            self._schedule_zone_restart(status)
+
+    def _schedule_zone_restart(self, status):
+        """Explore again when the robot's own zone it ended beside expires.
+
+        drone-r3 robot_1 (M:1962): stopped 2.1 m from its own tilt-trip zone
+        and facing it, MGG's grid kept 3 vertices and the session ended
+        locally exhausted; the zone expired 7 min later and nothing
+        re-planned. Supervisor ruling: a ground robot whose session ends
+        locally exhausted or blocked within reach of one of its own zones in
+        force (a trip zone or a wedge exclusion) starts exploring again
+        ZONE_EXPIRY_RESTART_MARGIN_S after the first of them expires, once,
+        unless anything else (an operator command, a goal, a start or stop)
+        happens first.
+        """
+        if getattr(self.bridge, "robot_type", None) in AERIAL_ROBOT_TYPES:
+            return
+        here = self._robot_xy()
+        if here is None:
+            return
+        expiries = []
+        for source, name in (
+            (self.terrain_exclusions, "own_zone_expiries"),
+            (getattr(self, "scouting_exclusions", None), "expiries_near"),
+        ):
+            read = getattr(source, name, None)
+            try:
+                values = [float(v) for v in read(*here)] if callable(read) else []
+            except (TypeError, ValueError):
+                continue
+            expiries.extend(v for v in values if math.isfinite(v) and v > 0.0)
+        if not expiries:
+            return
+        delay = min(expiries) + ZONE_EXPIRY_RESTART_MARGIN_S
+        self.zone_restart = (time.monotonic() + delay, self.bridge._goal_generation)
+        self.bridge.node.get_logger().info(
+            f"[{self.bridge.id}] exploration: {status} within reach of its own "
+            f"no-go zone; exploring again when it expires, in {delay:.0f} s"
+        )
+
+    def _zone_restart_tick(self, now):
+        """Start the restart _schedule_zone_restart scheduled, when due."""
+        restart = getattr(self, "zone_restart", None)
+        if restart is None or self.active:
+            return
+        due, generation = restart
+        if generation != self.bridge._goal_generation:
+            self.zone_restart = None  # Something else has the robot now.
+            return
+        if now < due or any(
+            future is not None and not future.done()
+            for future in (self.pending, self.pending_stop)
+        ):
+            return
+        self.zone_restart = None
+        self.bridge.node.get_logger().info(
+            f"[{self.bridge.id}] exploration: its own no-go zone expired; "
+            "exploring again"
+        )
+        self.start()
 
     def tick(self):
         # A planner restart can orphan a DDS request forever. Retire expired
@@ -950,6 +1018,7 @@ class MggExploration:
             future, self.pending_stop = self.pending_stop, None
             self.stop_client.remove_pending_request(future)
             future.cancel()
+        self._zone_restart_tick(now)
 
     def _check_controller_result(self, now):
         if not self.active or self.executing_plan is None:

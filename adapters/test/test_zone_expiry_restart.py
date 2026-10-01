@@ -1,0 +1,184 @@
+"""A ground robot parked by its own zone re-plans when that zone expires.
+
+drone-r3 robot_1 (M:1962, sim 691): stopped by a 105 in the lower corridor,
+2.1 m east of its own tilt-trip zone from sim 517 and facing it, its MGG grid
+kept 3 vertices: 4000 cells rejected because their edge out of the start
+failed (1022 occupied, 700 hanging, 315 steep, 2 ok). With 125 global
+frontiers none reachable, the session ended ``locally_exhausted``. The zone
+expired at 23:40:02 (M:3127), but nothing re-planned: the robot stayed parked
+for the rest of the run. Supervisor ruling: when a session ends
+locally_exhausted or blocked within reach of one of the robot's own zones in
+force (a trip zone, or a wedge exclusion), re-plan when that zone expires.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from types import SimpleNamespace as NS
+from unittest.mock import Mock
+
+import pytest
+
+from adapters.exploration import ZONE_EXPIRY_RESTART_MARGIN_S
+
+
+def _rig(monkeypatch, now, robot_type="bunker", trip=(420.0,), wedge=()):
+    from adapters.test.test_exploration import _start_with_path, rig
+
+    bridge, explorer = rig()
+    bridge.id = "robot_1"
+    bridge.robot_type = robot_type
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    bridge._route_progress_pose = lambda _frame: {"x": 22.9, "y": -40.4, "z": -4.8}
+    explorer.terrain_exclusions.own_zone_expiries.return_value = list(trip)
+    explorer.scouting_exclusions = Mock()
+    explorer.scouting_exclusions.expiries_near.return_value = list(wedge)
+    _start_with_path(explorer)
+    explorer.start_client.call_async.reset_mock()
+    return bridge, explorer
+
+
+def _locally_exhausted(explorer):
+    """MGG's "complete" with a peer coordinator: locally exhausted."""
+    explorer.coordinator = Mock()
+    explorer.executing_plan = None
+    explorer.on_status(
+        NS(
+            data=json.dumps(
+                {
+                    "stamp_ns": 3_000_000_000,
+                    "state": "complete",
+                    "reason": "exploration complete: 125 global frontier(s), "
+                    "none reachable with gain",
+                }
+            )
+        )
+    )
+    explorer.coordinator = None
+    assert explorer.status == "locally_exhausted" and not explorer.active
+
+
+def test_robot_1_re_plans_when_its_own_zone_expires(monkeypatch):
+    now = [691.0]
+    bridge, explorer = _rig(monkeypatch, now)
+    _locally_exhausted(explorer)
+    explorer.terrain_exclusions.own_zone_expiries.assert_called_with(22.9, -40.4)
+    now[0] += 420.0 - 0.1
+    explorer.tick()
+    explorer.start_client.call_async.assert_not_called()
+    now[0] += 0.1 + ZONE_EXPIRY_RESTART_MARGIN_S
+    explorer.tick()
+    explorer.start_client.call_async.assert_called_once()
+    assert explorer.active and explorer.status == "starting"
+    logged = [str(c.args[0]) for c in bridge.node.get_logger().info.call_args_list]
+    assert any("its own no-go zone expired; exploring again" in l for l in logged)
+    # Once: the restart is not repeated.
+    now[0] += 60.0
+    explorer.stop(status="stopped")
+    explorer.tick()
+    explorer.start_client.call_async.assert_called_once()
+
+
+def test_a_blocked_robot_inside_its_wedge_exclusion_re_plans_at_its_expiry(
+    monkeypatch,
+):
+    now = [100.0]
+    bridge, explorer = _rig(monkeypatch, now, trip=(), wedge=(250.0, 120.0))
+    explorer._stop_without_motion(status="blocked")
+    explorer.scouting_exclusions.expiries_near.assert_called_with(22.9, -40.4)
+    now[0] += 120.0 + ZONE_EXPIRY_RESTART_MARGIN_S
+    explorer.tick()
+    explorer.start_client.call_async.assert_called_once()  # the earliest
+
+
+def test_no_own_zone_within_reach_no_restart(monkeypatch):
+    now = [100.0]
+    bridge, explorer = _rig(monkeypatch, now, trip=(), wedge=())
+    _locally_exhausted(explorer)
+    now[0] += 10_000.0
+    explorer.tick()
+    explorer.start_client.call_async.assert_not_called()
+
+
+def test_an_operator_command_meanwhile_cancels_the_restart(monkeypatch):
+    now = [100.0]
+    bridge, explorer = _rig(monkeypatch, now)
+    _locally_exhausted(explorer)
+    bridge.cancel_goal()  # e.g. a navigate goal, teleop or cancel
+    now[0] += 1000.0
+    explorer.tick()
+    explorer.start_client.call_async.assert_not_called()
+
+
+@pytest.mark.parametrize("status", ["stopped", "complete"])
+def test_other_ends_schedule_nothing(monkeypatch, status):
+    now = [100.0]
+    bridge, explorer = _rig(monkeypatch, now)
+    explorer.stop(status=status)
+    now[0] += 1000.0
+    explorer.tick()
+    explorer.start_client.call_async.assert_not_called()
+
+
+@pytest.mark.parametrize("robot_type", ["drone", "iridia_drone"])
+def test_a_drone_keeps_its_own_blocked_policy(monkeypatch, robot_type):
+    now = [100.0]
+    bridge, explorer = _rig(monkeypatch, now, robot_type=robot_type)
+    explorer._stop_without_motion(status="blocked")
+    now[0] += 1000.0
+    explorer.tick()
+    explorer.start_client.call_async.assert_not_called()
+
+
+# ------------------------------------------------------ the zones' expiries
+
+
+def test_terrain_exclusions_report_only_its_own_zones_within_reach(fleet):
+    now, ((a, _sent, _w, _auth), _b) = fleet
+    a.bridge._route_progress_pose = lambda frame: {
+        "x": 1.0,
+        "y": 2.0,
+        "z": 0.0,
+        "yaw": 0.0,
+    }
+    assert a.record_trip()
+    centre = a.last_trip_zone
+    # Another robot's zone 1.5 m further on: in force, but not a's own.
+    a.receive(
+        NS(
+            data=json.dumps(
+                {
+                    "mission_id": "mission",
+                    "robot_id": "r1",
+                    "zones": [
+                        {
+                            "frame": "component:shared",
+                            "center": [centre[0] + 1.5, centre[1], 0.0],
+                            "expires": now[0] + 600.0,
+                        }
+                    ],
+                }
+            )
+        )
+    )
+    now[0] += 100.0
+    assert a.own_zone_expiries(centre[0] + 2.1, centre[1]) == [pytest.approx(500.0)]
+    assert a.own_zone_expiries(centre[0] + 2.3, centre[1]) == []
+    now[0] += 500.0
+    assert a.own_zone_expiries(centre[0], centre[1]) == []
+
+
+def test_scouting_exclusions_report_their_discs_expiries_within_reach(fleet):
+    from adapters.scouting_exclusions import ScoutingExclusions
+
+    now, ((zones, _sent, _w, _auth), _b) = fleet
+    exclusions = ScoutingExclusions(zones.bridge)
+    exclusions.clock = lambda: now[0]
+    exclusions.record_failed_site((10.0, 2.0, 0.0), 1.0, "r0/odom", 300.0)
+    now[0] += 50.0
+    assert exclusions.expiries_near(10.5, 2.0) == [pytest.approx(250.0)]
+    assert exclusions.expiries_near(11.5, 2.0) == []
+
+
+from adapters.test.test_terrain_exclusions import fleet  # noqa: E402,F401

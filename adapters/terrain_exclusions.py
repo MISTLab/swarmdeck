@@ -205,6 +205,23 @@ class TerrainExclusions:
             for cx, cy, _ in self.last_projection or ()
         )
 
+    def own_zone_expiries(self, x, y):
+        """Seconds left on each of this robot's own zones in force that
+        (x, y), planning frame, stands within ``no_go_reach_m`` of."""
+        context = self._transform()
+        if context is None:
+            return []
+        _raw, frame, transform = context
+        wall = self.wall_clock()
+        expiries = []
+        for zone in self.local:
+            if zone["frame"] != frame or zone["expires"] <= wall:
+                continue
+            centre = np.linalg.solve(transform, np.array([*zone["center"], 1.0]))
+            if math.hypot(x - centre[0], y - centre[1]) <= self.no_go_reach_m:
+                expiries.append(zone["expires"] - wall)
+        return expiries
+
     def _near_active_zone(self, frame, center):
         """Whether an active zone in ``frame``, from any robot, is that near."""
         return self._nearest_active_zone(frame, center) is not None

@@ -14,6 +14,7 @@ no_go_discs: that topic's pad exclusions intentionally apply to all routes.
 XY-only discs also exclude overflight/other levels until producer-owned expiry.
 """
 
+import math
 import threading
 import time
 
@@ -70,6 +71,16 @@ class ScoutingExclusions:
         with self.lock:
             now = self.clock()
             return tuple(d for d, until in self.sites if until > now)
+
+    def expiries_near(self, x, y):
+        """Seconds left on each disc in force that (x, y) stands within."""
+        with self.lock:
+            now = self.clock()
+            return [
+                until - now
+                for (cx, cy, _z, reach), until in self.sites
+                if until > now and math.hypot(x - cx, y - cy) <= reach
+            ]
 
     def clear_failed_sites(self):
         with self.lock:
