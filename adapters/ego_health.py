@@ -18,19 +18,29 @@ planning thread: EGO_REV 3e5a5e3, swarmdeck_fsm_check.py `heartbeat`, max gap
   (EGO is in INIT only before its first odometry). A respawn quicker than
   the timeout leaves no silence to see; the new process holds none of the
   adapter's goals, so it is an outage too.
-- **Back**: a steady heartbeat (no gap over EGO_BEAT_GAP_S) for
-  EGO_RECOVERED_S after the outage.
+- **Stalled while commanded** (review r1 #4): its heartbeat lives, but a
+  route has been commanded for EGO_STALL_S without the drone getting
+  EGO_STALL_PROGRESS_M from where it was (stuck in REPLAN_TRAJ, planning
+  failing again and again, goals not taken). Breaks between routes of up to
+  EGO_STALL_GAP_S (a failed route replanned) do not reset it; a longer one
+  (a blocked hold) does. Never while EGO has no goal: an idle EGO in
+  WAIT_TARGET is not commanded. Such a stall ends only with a new EGO
+  session: the same process gives no evidence it would do better.
+- **Back**: received heartbeats spanning EGO_RECOVERED_S, none more than
+  EGO_BEAT_GAP_S apart, the last one at most EGO_BEAT_GAP_S old (review r1
+  #2: one beat, then silence, is no recovery).
 
-A FSM that stays in one state is no stall: an idle EGO in WAIT_TARGET with
-no goal keeps its heartbeat. A route EGO does not take, or does not fly,
-while its heartbeat lives is the route's business (adapters/ego_route.py,
-the bridge's setpoint wait): it fails for a fresh plan.
+A single route EGO does not take, or does not fly, while its heartbeat lives
+is the route's business (adapters/ego_route.py, the bridge's setpoint
+wait): it fails for a fresh plan; only a run of them as long as
+EGO_STALL_S is EGO's.
 
 No ROS here: the bridge feeds the heartbeats, the restarts and the graph.
 """
 
 from __future__ import annotations
 
+import math
 import threading
 
 # Four missed beats of EGO's 1 Hz heartbeat (1.25 s apart at most).
@@ -39,6 +49,15 @@ EGO_HEARTBEAT_TIMEOUT_S = 5.0
 # EGO_BEAT_GAP_S: at least two beats of a running planning loop.
 EGO_RECOVERED_S = 2.0
 EGO_BEAT_GAP_S = 2.5
+# Commanded without progress this long is a stall. The longest commanded
+# stretch without 1 m of progress of a healthy EGO in runs drone-r3, r4 and
+# r5 (EGO alive) was 34 s with breaks up to 10 s bridged (26 s and 17 s with
+# 5 s breaks); 60 s leaves that margin, and with the 20 s landing grace a
+# stalled planner still lands the drone within 80 s
+# (/tmp/swarmdeck-lanes/ego-health/evidence/stall_analysis.py).
+EGO_STALL_S = 60.0
+EGO_STALL_GAP_S = 10.0
+EGO_STALL_PROGRESS_M = 1.0
 # EGO's node, as deploy/drone/drone.launch.py starts it
 # (tests/deployment/test_drone_launch.py keeps the two equal).
 EGO_NODE_NAME = "ego_planner"
@@ -73,12 +92,25 @@ class EgoHealth:
         self._steady_since: float | None = None
         self.outages = 0
         self.restarts = 0
+        # The last String state EGO reported.
+        self._state: str | None = None
+        # An outage only a new session ends (a stall while commanded).
+        self._needs_restart = False
+        # Commanded progress: where the drone was when progress was last
+        # seen, the commanded time since without progress, the last
+        # commanded observation, and the previous observation.
+        self._anchor: tuple | None = None
+        self._stalled_s = 0.0
+        self._commanded_at: float | None = None
+        self._previous: tuple[float, bool] | None = None
 
     def beat(self, now: float, state: str | None = None) -> None:
         """A heartbeat: any `planning/fsm_state` or `planning/command_state`
         message; `state`, the String state if it is the former."""
         with self._lock:
             self._open_if_silent(now)
+            if state is not None:
+                self._state = state
             if state == EGO_INIT and self._running:
                 self._restart(now)
             elif state is not None:
@@ -98,6 +130,33 @@ class EgoHealth:
         with self._lock:
             self._restart(now)
 
+    def observe_command(self, now: float, commanded: bool, position) -> None:
+        """The bridge's EGO tick: whether a route is commanded (an EGO route
+        under way, no retreat of the adapter's own), and where the drone is."""
+        with self._lock:
+            previous, self._previous = self._previous, (now, bool(commanded))
+            if not commanded:
+                last = self._commanded_at
+                if last is not None and now - last > EGO_STALL_GAP_S:
+                    self._reset_progress()
+                return
+            anchor = self._anchor
+            if anchor is None or math.dist(position, anchor) >= EGO_STALL_PROGRESS_M:
+                self._anchor = tuple(position)
+                self._stalled_s = 0.0
+            elif previous is not None and previous[1]:
+                self._stalled_s += min(max(0.0, now - previous[0]), 1.0)
+            self._commanded_at = now
+            if self._stalled_s >= EGO_STALL_S - 1e-6 and self._outage is None:
+                self.outages += 1
+                self._outage = (
+                    f"commanded for over {EGO_STALL_S:.0f} s without progress "
+                    f"(state {self._state or 'unknown'}): stalled"
+                )
+                self._steady_since = None
+                self._needs_restart = True
+                self._reset_progress()
+
     def node_listed(self, listed: bool | None) -> None:
         with self._lock:
             self._listed = listed
@@ -112,11 +171,13 @@ class EgoHealth:
             self._open_if_silent(now)
             if self._outage is None:
                 return None
-            steady = self._steady_since
+            steady, last = self._steady_since, self._last_beat
             if (
-                steady is not None
-                and now - self._last_heard() < self.timeout_s
-                and now - steady >= self.recovered_s
+                not self._needs_restart
+                and steady is not None
+                and last is not None
+                and now - last <= EGO_BEAT_GAP_S
+                and last - steady >= self.recovered_s - 1e-9
             ):
                 self._outage = None
                 self._steady_since = None
@@ -148,9 +209,16 @@ class EgoHealth:
         self._outage = why
         self._steady_since = None
 
+    def _reset_progress(self) -> None:
+        self._anchor = None
+        self._stalled_s = 0.0
+        self._commanded_at = None
+
     def _restart(self, now: float) -> None:
         self.restarts += 1
         self._running = False
+        self._needs_restart = False
+        self._reset_progress()
         if self._outage is None:
             self.outages += 1
             self._outage = "restarted: a new EGO-Planner session holds no goal"

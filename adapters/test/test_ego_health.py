@@ -115,3 +115,128 @@ def test_silence_is_measured_against_the_last_beat():
     health = EgoHealth(0.0)
     health.beat(3.0)
     assert health.silent_s(4.5) == 1.5
+
+
+# Review r1 #2: recovery is judged on the heartbeats received, not on the
+# time that passed since the first one.
+
+
+def test_a_single_beat_then_silence_is_no_recovery():
+    health = EgoHealth(0.0)
+    assert health.down(5.0) is not None
+    health.beat(6.0, "WAIT_TARGET")
+    assert health.down(8.0) is not None
+    assert health.down(8.5) is not None
+
+
+def test_short_lived_respawns_never_count_as_back():
+    """Each respawn beats for a second, then dies: never steady for 2 s."""
+    health = EgoHealth(0.0)
+    beats(health, 0.0, 10.0)
+    t = 13.0
+    while t < 60.0:
+        health.restarted(t)
+        health.beat(t, "WAIT_TARGET")
+        health.beat(t + 1.0, "WAIT_TARGET")
+        for poll in (t + 1.5, t + 2.0, t + 2.9):
+            assert health.down(poll) is not None
+        t += 3.0
+    assert health.outages == 1
+
+
+# Review r1 #4: commanded and not progressing, while the heartbeat lives.
+
+
+def commanded(health, start, end, position=(0.0, 0.0, 1.2), state="REPLAN_TRAJ"):
+    """EGO beating `state` once a second while a route is commanded and the
+    drone stays at `position`, polled at 10 Hz like the bridge's EGO tick;
+    the first reason seen, or None."""
+    t = start
+    next_beat = start
+    while t <= end + 1e-9:
+        if t >= next_beat - 1e-9:
+            health.beat(t, state)
+            next_beat += 1.0
+        health.observe_command(t, True, position)
+        reason = health.down(t)
+        if reason is not None:
+            return t, reason
+        t = round(t + 0.1, 6)
+    return None
+
+
+def test_a_commanded_planner_that_never_moves_the_drone_is_stalled():
+    """Heartbeat alive, stuck replanning with no motion: stalled after
+    EGO_STALL_S, longer than any commanded stretch without progress of a
+    healthy EGO in runs drone-r3 to r5 (34 s at most)."""
+    from adapters.ego_health import EGO_STALL_S
+
+    health = EgoHealth(0.0)
+    seen = commanded(health, 0.0, EGO_STALL_S + 5.0)
+    assert seen is not None
+    t, reason = seen
+    assert EGO_STALL_S - 0.2 <= t <= EGO_STALL_S + 0.2
+    assert "without progress" in reason and "REPLAN_TRAJ" in reason
+    assert EGO_STALL_S >= 45.0
+
+
+def test_motion_is_progress():
+    from adapters.ego_health import EGO_STALL_S
+
+    health = EgoHealth(0.0)
+    t = 0.0
+    x = 0.0
+    while t < 3 * EGO_STALL_S:
+        health.beat(t, "EXEC_TRAJ")
+        health.observe_command(t, True, (x, 0.0, 1.2))
+        assert health.down(t) is None
+        x += 0.5  # 0.5 m/s
+        t += 1.0
+
+
+def test_an_idle_planner_without_a_goal_is_never_stalled():
+    health = EgoHealth(0.0)
+    t = 0.0
+    while t < 600.0:
+        health.beat(t, "WAIT_TARGET")
+        health.observe_command(t, False, (0.0, 0.0, 1.2))
+        assert health.down(t) is None
+        t += 0.5
+
+
+def test_short_breaks_between_routes_do_not_reset_the_stall_but_long_ones_do():
+    from adapters.ego_health import EGO_STALL_GAP_S, EGO_STALL_S
+
+    health = EgoHealth(0.0)
+    half = EGO_STALL_S / 2
+    assert commanded(health, 0.0, half) is None
+    # A failed route replanned: a short break, not commanded.
+    t = half
+    while t < half + EGO_STALL_GAP_S - 1.0:
+        health.beat(t, "WAIT_TARGET")
+        health.observe_command(t, False, (0.0, 0.0, 1.2))
+        t += 0.5
+    assert commanded(health, t, t + half + 1.0) is not None
+    other = EgoHealth(0.0)
+    assert commanded(other, 0.0, half) is None
+    t = half
+    while t < half + EGO_STALL_GAP_S + 1.0:  # a blocked hold
+        other.beat(t, "WAIT_TARGET")
+        other.observe_command(t, False, (0.0, 0.0, 1.2))
+        t += 0.5
+    assert commanded(other, t, t + half + 1.0) is None
+
+
+def test_a_stall_ends_only_with_a_new_session_and_its_steady_heartbeat():
+    from adapters.ego_health import EGO_STALL_S
+
+    health = EgoHealth(0.0)
+    t, _reason = commanded(health, 0.0, EGO_STALL_S + 5.0)
+    # The route is dropped; the same session beats on, idle: still down.
+    end = beats(health, t, t + 10.0, state="WAIT_TARGET")
+    for _ in range(3):
+        health.observe_command(end, False, (0.0, 0.0, 1.2))
+    assert health.down(end) is not None
+    health.restarted(end + 1.0)
+    beats(health, end + 1.0, end + 4.0)
+    assert health.down(end + 4.0) is None
