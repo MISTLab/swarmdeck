@@ -1687,6 +1687,36 @@ def test_admitting_a_retreat_clears_an_outstanding_wedge_escape(sim_module, cloc
     assert _twists(bridge) == []
 
 
+def test_a_recovery_route_retires_the_wedge_escape(sim_module, clock):
+    """drone-r3 robot_2 (S:853-860): a level 105 armed the wedge escape, and
+    its -0.15 m/s kept going while the replacement FollowPath route drove
+    forward. The two fought for 8.7 s around the start pose, and the escape
+    then reported "no progress ... against real geometry". One motion owner:
+    the replacement route retires the escape, as it does a tilt retreat."""
+    from test_tilt_guard import _exploring, _sim_attitude
+
+    bridge, explorer, execute, new_handle = _exploring(sim_module)
+    bridge._clear_escape = sim_module.RobotBridge._clear_escape.__get__(bridge)
+    _sim_attitude(bridge)
+    bridge._finish_goal(
+        "failed",
+        bridge._goal_generation,
+        reason="Failed to make progress; error_code=105",
+    )
+    assert bridge._escape_from is not None
+    explorer.tick()
+    explorer.replan_client.call_async.return_value.set_result(
+        NS(success=True, message="")
+    )
+    bridge.pub_cmd.publish.reset_mock()
+    execute(3, new_handle())
+    assert bridge._escape_from is None
+    assert bridge.mode == "nav"
+    bridge.pub_cmd.publish.reset_mock()
+    bridge.escape_tick()
+    assert _twists(bridge) == []
+
+
 def test_terminal_status_is_never_seen_before_the_terminal_reason(sim_module, clock):
     """A planner reading 'terminal' must also read the terminal failure."""
     import threading

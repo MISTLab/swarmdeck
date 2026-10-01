@@ -769,6 +769,9 @@ class RobotBridge(
                 # A recovery route is planned from where a retreat ended;
                 # one arriving earlier must never share cmd_vel with it.
                 self._stop_tilt_retreat("superseded by a new route")
+                # Nor with a wedge escape: drone-r3 robot_2's reversed
+                # against its replacement route for 8.7 s (S:853-860).
+                self._clear_escape()
             generation = self._goal_generation
             self._hold_goal_motion()
             try:
