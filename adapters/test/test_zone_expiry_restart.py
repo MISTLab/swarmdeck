@@ -14,6 +14,7 @@ force (a trip zone, or a wedge exclusion), re-plan when that zone expires.
 from __future__ import annotations
 
 import json
+import threading
 import time
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
@@ -106,6 +107,59 @@ def test_an_operator_command_meanwhile_cancels_the_restart(monkeypatch):
     bridge, explorer = _rig(monkeypatch, now)
     _locally_exhausted(explorer)
     bridge.cancel_goal()  # e.g. a navigate goal, teleop or cancel
+    now[0] += 1000.0
+    explorer.tick()
+    explorer.start_client.call_async.assert_not_called()
+
+
+@pytest.mark.parametrize("command", ["stop", "navigate"])
+def test_an_operator_command_between_the_restart_check_and_its_start_wins(
+    monkeypatch, command
+):
+    """Review finding 1: the restart tick confirms the goal generation, an
+    operator Stop or new goal lands (on another thread, under the goal lock as
+    the session dispatches it), then the tick resumes. It must not start
+    exploring, nor cancel the operator's newer goal."""
+    from adapters.session import _take_exploration_over
+
+    now = [100.0]
+    bridge, explorer = _rig(monkeypatch, now)
+    _locally_exhausted(explorer)
+    now[0] += 420.0 + ZONE_EXPIRY_RESTART_MARGIN_S
+    issued = threading.Event()
+    operator_goal = []
+
+    def operator():
+        with bridge._goal_lock:
+            _take_exploration_over(bridge, explorer)
+            if command == "stop":
+                operator_goal.append(bridge.cancel_goal())
+            else:
+                operator_goal.append(bridge.follow_path(["operator route"]))
+        issued.set()
+
+    threads = []
+
+    def done():
+        # The tick's pending-request check, after its generation check: the
+        # operator's command lands here.
+        if not threads:
+            threads.append(threading.Thread(target=operator, daemon=True))
+            threads[0].start()
+            issued.wait(timeout=2.0)
+        return True
+
+    explorer.pending_stop = Mock(done=Mock(side_effect=done))
+    explorer.stop_deadline = now[0] + 30.0
+    explorer.tick()
+    assert threads, "the restart tick never reached its pending-request check"
+    threads[0].join(timeout=5.0)
+    assert not threads[0].is_alive() and operator_goal
+    assert not explorer.active and explorer.zone_restart is None
+    explorer.start_client.call_async.assert_not_called()
+    assert bridge._goal_generation == operator_goal[0]  # not cancelled since
+    if command == "navigate":
+        assert bridge.nav_status == "active"
     now[0] += 1000.0
     explorer.tick()
     explorer.start_client.call_async.assert_not_called()

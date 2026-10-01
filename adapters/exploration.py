@@ -869,12 +869,22 @@ class MggExploration:
             for future in (self.pending, self.pending_stop)
         ):
             return
-        self.zone_restart = None
-        self.bridge.node.get_logger().info(
-            f"[{self.bridge.id}] exploration: its own no-go zone expired; "
-            "exploring again"
-        )
-        self.start()
+        # An operator Stop or goal (dispatched under the goal lock) may have
+        # landed since the check above: revalidate the restart and start in
+        # one goal-lock critical section, so start() never cancels it.
+        with self.bridge._goal_lock:
+            if (
+                self.zone_restart is not restart
+                or self.active
+                or generation != self.bridge._goal_generation
+            ):
+                return
+            self.zone_restart = None
+            self.bridge.node.get_logger().info(
+                f"[{self.bridge.id}] exploration: its own no-go zone expired; "
+                "exploring again"
+            )
+            self.start()
 
     def tick(self):
         # A planner restart can orphan a DDS request forever. Retire expired
