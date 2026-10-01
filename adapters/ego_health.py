@@ -49,12 +49,16 @@ EGO_HEARTBEAT_TIMEOUT_S = 5.0
 # EGO_BEAT_GAP_S: at least two beats of a running planning loop.
 EGO_RECOVERED_S = 2.0
 EGO_BEAT_GAP_S = 2.5
-# Commanded without progress this long is a stall. The longest commanded
-# stretch without 1 m of progress of a healthy EGO in runs drone-r3, r4 and
-# r5 (EGO alive) was 34 s with breaks up to 10 s bridged (26 s and 17 s with
-# 5 s breaks); 60 s leaves that margin, and with the 20 s landing grace a
-# stalled planner still lands the drone within 80 s
-# (/tmp/swarmdeck-lanes/ego-health/evidence/stall_analysis.py).
+# Commanded without progress this long is a stall. Calibrated on this
+# detector itself (review r2 #3): runs drone-r3, r4 and r5 (to EGO's hang)
+# replayed through observe_command at 10 Hz on their wall clock, the
+# bridge's monotonic rate. The longest commanded time without 1 m of
+# progress a healthy EGO accumulated was 24.8 s (r3, every active
+# nav_status counted), 17.4 s (r4, the bridge's own routes) and 6.9 s (r5);
+# r5 replayed past its hang as if EGO had kept beating fires at 60 s
+# (/tmp/swarmdeck-lanes/ego-health/evidence/stall_replay.py). 60 s is 2.4
+# times the healthy maximum; with the 20 s landing grace a stalled planner
+# still lands the drone within 80 s.
 EGO_STALL_S = 60.0
 EGO_STALL_GAP_S = 10.0
 EGO_STALL_PROGRESS_M = 1.0

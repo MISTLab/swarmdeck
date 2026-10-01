@@ -285,7 +285,7 @@ before landing away. Three defences:
   again), is a stall too; breaks between routes up to 10 s are bridged, a
   longer one resets it, and it never runs while EGO has no goal. 60 s is
   above the longest such stretch of a healthy EGO in runs drone-r3 to r5
-  (34 s; 26 s with 5 s breaks), and such a stall ends only with a new EGO
+  (24.8 s replaying r3-r5 through this detector), and such a stall ends only with a new EGO
   session. EGO is back once heartbeats received span 2 s, none more than
   2.5 s apart; one beat then silence is no recovery. An outage within 30 s
   of the last recovery keeps the landing grace of the first. A FSM that
