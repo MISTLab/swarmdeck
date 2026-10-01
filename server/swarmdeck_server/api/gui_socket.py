@@ -10,6 +10,8 @@ from uuid import uuid4
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
+from adapters.flight_state import AIRBORNE
+
 from . import state
 
 router = APIRouter()
@@ -290,16 +292,40 @@ async def handle_gui_message(msg: dict[str, Any], source: Any = None) -> None:
 
             departure = (state.CONFIG.get("fleet") or {}).get("departure") or {}
             clearance_m = float(departure.get("clearance_m", 0.0))
+            airborne = []
+            queued = targets
+            departure_groups = {}
             if enabled and len(targets) > 1 and clearance_m > 0.0:
-                # Robots parked together are in nobody's map, so they leave
-                # one at a time, head of the group first. Stop, Stop All, a
-                # reset or another Explore ends the sequence.
+                for robot_id in targets:
+                    robot = state.registry.robots[robot_id]
+                    flight_state = (robot.flight or {}).get("state")
+                    # Use the flight supervisor's airborne states, not altitude
+                    # or merely a flight capability. Stale/unknown telemetry
+                    # must not let a parked robot bypass departure clearance.
+                    if (
+                        state.registry.can(robot_id, "flight")
+                        and robot.online
+                        and isinstance(flight_state, str)
+                        and flight_state in AIRBORNE
+                    ):
+                        airborne.append(robot_id)
+                queued = [robot_id for robot_id in targets if robot_id not in airborne]
+                if any(state.registry.can(robot_id, "flight") for robot_id in targets):
+                    departure_groups = {"airborne": airborne, "queued": queued}
+            immediate_undelivered = [
+                robot_id for robot_id in airborne if not await send_explore(robot_id)
+            ]
+            if enabled and len(queued) > 1 and clearance_m > 0.0:
+                # Robots still on the ground leave one at a time, head first.
+                # Stop, Stop All, a reset or another Explore ends the sequence.
                 order = state.departure_order(
                     {
                         robot_id: state.registry.robots[robot_id].pose
-                        for robot_id in targets
+                        for robot_id in queued
                     }
                 )
+                if departure_groups:
+                    departure_groups["queued"] = order
 
                 async def depart() -> None:
                     undelivered = await state.release_in_turn(
@@ -315,18 +341,27 @@ async def handle_gui_message(msg: dict[str, Any], source: Any = None) -> None:
                         interval_s=float(departure.get("interval_s", 0.0)),
                     )
                     state.events.log(
-                        kind, {"robots": order, "undelivered": sorted(undelivered)}
+                        kind,
+                        {
+                            "robots": airborne + order,
+                            **departure_groups,
+                            "undelivered": sorted(immediate_undelivered + undelivered),
+                        },
                     )
 
                 state._departure_task = asyncio.create_task(depart())
                 undelivered = []
             else:
-                undelivered = [
-                    robot_id for robot_id in targets if not await send_explore(robot_id)
+                undelivered = immediate_undelivered + [
+                    robot_id for robot_id in queued if not await send_explore(robot_id)
                 ]
                 state.events.log(
                     kind,
-                    {"robots": sorted(targets), "undelivered": sorted(undelivered)},
+                    {
+                        "robots": sorted(targets),
+                        **departure_groups,
+                        "undelivered": sorted(undelivered),
+                    },
                 )
             # Stop is the direction worth alerting on. A start that did not
             # arrive shows up immediately as robots that do not move; a stop

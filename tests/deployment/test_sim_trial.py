@@ -262,6 +262,25 @@ def test_no_map_refusals_and_departures_come_from_the_planner_log():
     }
 
 
+def test_departures_observe_drone_first_instead_of_inferred_fleet_order():
+    timed = [
+        (wall, f"[robot_{robot}.mgg.mggplanner_node]: plan request: grid graph: ...")
+        for wall, robot in [(100.1, 4), (100.2, 0), (130.2, 1), (160.2, 2), (190.2, 3)]
+    ]
+    timed.append(
+        (200.0, "[robot_4.mgg.mggplanner_node]: plan request: grid graph: ...")
+    )
+    assert metrics.departures(timed, lambda wall: wall - 100.0) == pytest.approx(
+        {
+            "robot_4": 0.1,
+            "robot_0": 0.2,
+            "robot_1": 30.2,
+            "robot_2": 60.2,
+            "robot_3": 90.2,
+        }
+    )
+
+
 def test_the_cslam_gate_counts_come_from_the_last_pre_solve():
     def gate(stamp, decisions):
         return (

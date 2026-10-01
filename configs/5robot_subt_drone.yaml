@@ -1,14 +1,14 @@
 # SwarmDeck session config: the SubT Finals fleet (two Bunkers, a Scout Mini,
 # a Spot) and the drone scout (docs/superpowers/specs/2026-09-25-drone-scout-design.md).
 # The ground fleet stands as in 4robot_subt_finals.yaml; the drone stands
-# behind it in the hangar, on its pad, facing the tunnel, so fleet-wide
-# Explore releases it last.
+# behind it in the hangar, on its pad, facing the tunnel. Fleet-wide Explore
+# releases it immediately if airborne; while landed it stays in the queue.
 name: 5robot_subt_drone
 seed: 20260801
 world: subt_finals
 
 fleet:
-  # As 4robot_subt_finals.yaml: one at a time through the 3.3 m gate.
+  # As 4robot_subt_finals.yaml: ground robots one at a time through the 3.3 m gate.
   departure: {clearance_m: 5.0, timeout_s: 30.0, interval_s: 30.0}
   robot_count: 5
   robot_prefix: robot_

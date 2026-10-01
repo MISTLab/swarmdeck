@@ -419,9 +419,10 @@ def no_map_refusals(timed_lines):
 def departures(timed_lines, to_sim):
     """Per robot, the simulated time of its first MGG plan request.
 
-    MGG plans only once the robot's exploration is started, so this is when
-    the fleet released it (``fleet.departure`` staggers the releases), refused
-    plan or not.
+    MGG plans only once the robot's exploration is started, so this is a
+    proxy for its release, refused plan or not (not an exact command time).
+    Use each robot's observed request, never its fleet index: airborne drones
+    bypass ``fleet.departure`` while the remaining robots are staggered.
     """
     first = {}
     for wall, line in timed_lines:
