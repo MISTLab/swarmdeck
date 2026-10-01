@@ -7131,15 +7131,15 @@ def test_a_restart_during_a_workers_submission_sends_no_goal(
     clock, bridge, state, goals = ordered_rig(drone_module, sim_module, monkeypatch)
     state(5, "EXEC_TRAJ")
     checks = []
-    check = bridge._ego_down
+    check = bridge._ego_status
 
     def down_then_reset(now):
-        reason = check(now)
+        status = check(now)
         if not checks:
             checks.append(reset_on_another_thread(state))
-        return reason
+        return status
 
-    bridge._ego_down = down_then_reset
+    bridge._ego_status = down_then_reset
     worker = threading.Thread(target=bridge.follow_path, args=(plan(),), daemon=True)
     worker.start()
     worker.join(timeout=5.0)
@@ -7191,14 +7191,14 @@ def test_a_restart_waits_for_a_goal_being_published(
     clock, bridge, state, goals = ordered_rig(drone_module, sim_module, monkeypatch)
     state(5, "EXEC_TRAJ")
     publishing, release = threading.Event(), threading.Event()
-    send = bridge.ego_link.send_goal
+    send = bridge.ego_link._publish
 
-    def slow_send(pose):
+    def slow_send(message):
         publishing.set()
         release.wait(timeout=5.0)
-        return send(pose)
+        return send(message)
 
-    bridge.ego_link.send_goal = slow_send
+    bridge.ego_link._publish = slow_send
     worker = threading.Thread(target=bridge.follow_path, args=(plan(),), daemon=True)
     worker.start()
     assert publishing.wait(timeout=5.0)
@@ -7206,10 +7206,174 @@ def test_a_restart_waits_for_a_goal_being_published(
     ros.start()
     ros.join(timeout=0.3)
     assert ros.is_alive(), "the reset was recorded during the publish"
-    assert bridge.ego_health.down(clock[0]) is None
+    # Read without the fence (down() itself now waits for it).
+    assert bridge.ego_health.restarts == 0
     release.set()
     worker.join(timeout=5.0)
     ros.join(timeout=5.0)
     assert not ros.is_alive()
     assert goals() == [10]
     assert "restarted" in bridge.ego_health.down(clock[0])
+
+
+# Review r3: one invalidation generation, bumped under the publication fence
+# by every outage or restart, captured by every route at follow_path's entry.
+
+
+def test_a_telemetry_timeout_waits_for_a_paused_publish_and_stops_the_next(
+    drone_module, sim_module, monkeypatch
+):
+    """Review r3 #1: the last heartbeat at t = 0; a worker publishes at
+    4.99 s and pauses inside the publish; telemetry (state() reads the
+    flight inputs) at 5.01 s would record the timeout. It waits for the
+    publish to end, then records it; nothing is published after it."""
+    clock, bridge, state, goals = ordered_rig(drone_module, sim_module, monkeypatch)
+    state(5, "EXEC_TRAJ")
+    before = bridge.ego_health.capture()
+    clock[0] += 4.99
+    publishing, release = threading.Event(), threading.Event()
+    publish = bridge.ego_link._publish
+
+    def paused(message):
+        publishing.set()
+        release.wait(timeout=5.0)
+        publish(message)
+
+    bridge.ego_link._publish = paused
+    worker = threading.Thread(target=bridge.follow_path, args=(plan(),), daemon=True)
+    worker.start()
+    assert publishing.wait(timeout=5.0)
+    clock[0] += 0.02
+    telemetry = threading.Thread(
+        target=bridge._current_space_above_clear, args=(clock[0],), daemon=True
+    )
+    telemetry.start()
+    telemetry.join(timeout=0.3)
+    assert telemetry.is_alive(), "the timeout was recorded during the publish"
+    release.set()
+    worker.join(timeout=5.0)
+    telemetry.join(timeout=5.0)
+    assert goals() == [10]  # published before the timeout was recorded
+    assert bridge.ego_health.capture() > before
+    clock[0] += 3.1  # the route's resend would be due
+    bridge._ego_tick()
+    assert goals() == [10]
+
+
+def test_a_restart_and_its_recovery_while_a_worker_holds_the_goal_lock(
+    drone_module, sim_module, monkeypatch
+):
+    """Review r3 #2: the worker has passed its checks and holds the goal
+    lock; EGO restarts and is back 2 s later, steady, and the flight ticks
+    meanwhile cannot take the lock. EGO is up when the worker publishes,
+    but its route was planned before the restart: refused. The next
+    flight tick sees the generation moved and resumes from a fresh plan."""
+    clock, bridge, state, goals = ordered_rig(drone_module, sim_module, monkeypatch)
+    state(5, "EXEC_TRAJ")
+    bridge._flight_tick()  # the supervisor has seen EGO's generation
+    generation = bridge._goal_generation
+    meanwhile = []
+
+    def restart_and_recover():
+        def ros():
+            state(0, "WAIT_TARGET")
+            for _ in range(3):
+                clock[0] += 1.0
+                state(0, "WAIT_TARGET")
+            bridge._flight_tick()  # skipped: the goal lock is the worker's
+
+        thread = threading.Thread(target=ros, daemon=True)
+        thread.start()
+        thread.join(timeout=5.0)
+        meanwhile.append(bridge.ego_health.down(clock[0]))
+        return True
+
+    worker = threading.Thread(
+        target=bridge.follow_path,
+        args=(plan(),),
+        kwargs=dict(expected_generation=generation, pre_submit=restart_and_recover),
+        daemon=True,
+    )
+    worker.start()
+    worker.join(timeout=5.0)
+    assert meanwhile == [None]  # EGO was back before the publish
+    assert goals() == []
+    assert "ego_down" not in alert_codes(bridge)
+    bridge._flight_tick()
+    assert bridge._goal_handle is None
+    bridge._request_start.assert_called_once()
+    assert "ego_recovered" in alert_codes(bridge)
+    assert goals() == []
+
+
+def test_randomized_threads_never_publish_across_an_invalidation(
+    drone_module, sim_module, monkeypatch
+):
+    """Property, on real threads: a ROS thread delivering heartbeats and
+    restarts, a telemetry thread reading the flight inputs, a ticking
+    thread and a worker submitting routes, on a shared clock moved at
+    random. Every goal published carries the generation current when it
+    went out, which is the one its route captured, with EGO up."""
+    import random
+
+    clock, bridge, state, goals = ordered_rig(drone_module, sim_module, monkeypatch)
+    health = bridge.ego_health
+    published = []
+    publish = bridge.ego_link._publish
+
+    def record(message):
+        # Inside the fence: the generation and outage are the publish's own.
+        published.append(
+            (health.generation, health._outage, bridge._route_ego_generation)
+        )
+        publish(message)
+
+    bridge.ego_link._publish = record
+    stop = threading.Event()
+    rng = random.Random(7)
+    lock = threading.Lock()
+
+    def jitter():
+        with lock:
+            clock[0] += rng.choice((0.0, 0.05, 0.3, 1.0, 2.5))
+        time.sleep(rng.random() * 0.002)
+
+    def ros():
+        sequence = 5
+        while not stop.is_set():
+            jitter()
+            if rng.random() < 0.15:
+                sequence = 0  # a new session
+            else:
+                sequence += 1
+            state(sequence, rng.choice(("EXEC_TRAJ", "WAIT_TARGET")))
+
+    def telemetry():
+        while not stop.is_set():
+            jitter()
+            bridge._current_space_above_clear(clock[0])
+
+    def ticks():
+        while not stop.is_set():
+            jitter()
+            bridge._ego_tick()
+
+    def worker():
+        while not stop.is_set():
+            jitter()
+            bridge.follow_path(plan())
+
+    threads = [
+        threading.Thread(target=f, daemon=True) for f in (ros, telemetry, ticks, worker)
+    ]
+    for thread in threads:
+        thread.start()
+    time.sleep(1.5)
+    stop.set()
+    for thread in threads:
+        thread.join(timeout=5.0)
+    assert published, "nothing was published: the test exercised nothing"
+    assert health.generation >= 3, "no invalidations: the test exercised nothing"
+    for generation, outage, captured in published:
+        assert outage is None
+        assert captured == generation

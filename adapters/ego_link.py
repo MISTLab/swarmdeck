@@ -67,8 +67,16 @@ class LegacyEgoLink:
         self.state = str(text)
 
     def send_goal(self, pose) -> LegacyGoal:
+        return self.publish_goal(self.prepare_goal(pose))
+
+    def prepare_goal(self, pose):
+        """A goal ready to publish (send_goal's first half; see
+        OrderedEgoLink.prepare_goal)."""
+        return pose
+
+    def publish_goal(self, prepared) -> LegacyGoal:
         goal = LegacyGoal(self.state, self.state not in _PLANNING)
-        self._publish_goal(pose)
+        self._publish_goal(prepared)
         return goal
 
     def cancel(self) -> None:
@@ -174,18 +182,34 @@ class OrderedEgoLink:
         reset, self._reset = self._reset, False
         return reset
 
-    def _command(self, kind, pose=None) -> int:
-        sequence = self._sequences.take()
+    def _message(self, kind, pose=None):
         msg = self._command_type()
-        msg.sequence = sequence
+        msg.sequence = self._sequences.take()
         msg.command = kind
         if pose is not None:
             msg.goal = pose
+        return msg
+
+    def _command(self, kind, pose=None) -> int:
+        msg = self._message(kind, pose)
         self._publish(msg)
-        return sequence
+        return msg.sequence
 
     def send_goal(self, pose) -> OrderedGoal:
-        return OrderedGoal(self._command(self._command_type.GOAL, pose))
+        return self.publish_goal(self.prepare_goal(pose))
+
+    def prepare_goal(self, pose):
+        """The goal's command with its sequence taken (which may write the
+        SequenceStore's watermark durably, fsync included), not published.
+        The drone bridge prepares outside its publication fence and
+        publishes inside it, both under its goal lock, so goals and cancels
+        still go out in sequence order; a prepared goal never published
+        leaves a gap, which EGO allows."""
+        return self._message(self._command_type.GOAL, pose)
+
+    def publish_goal(self, prepared) -> OrderedGoal:
+        self._publish(prepared)
+        return OrderedGoal(prepared.sequence)
 
     def cancel(self) -> int:
         self._last_cancel = self._command(self._command_type.CANCEL)
