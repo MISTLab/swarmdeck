@@ -160,9 +160,11 @@ bounded no-go windows as inside a terrain zone.
 ends `locally_exhausted` or blocked within reach of one of its own zones in force
 (a trip zone or a wedge exclusion) explores again 1 s after the first of them
 expires. This happens once, and any operator command, goal, start or stop
-first cancels it. The restart is published only while the ended session and
-its goal still own the robot, and revalidated and started, all under the goal
-lock, so a Stop or goal landing while it is scheduled or checked still wins.
+first cancels it. The session's whole ending transition runs under the goal
+lock, as an operator takeover does; the restart is published only while the
+ended session and its goal still own the robot, and revalidated and started,
+again under the goal lock. Only the zone-expiry lookup runs outside it, so a
+Stop or goal landing at any point after the session ended still wins.
 Each failed movement starts a new 15-second replacement-planning window; time
 spent executing a path does not consume the next window. Publishing or accepting
 a replacement path does not reset the attempt budget, nor does recovery progress
