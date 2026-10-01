@@ -1643,3 +1643,265 @@ def test_a_checked_unqualified_approach_promoted_at_critical_lands_without_recha
     assert sup.state == LANDED
     assert sup.battery.recharge_remaining_s(t) is None
     assert "no_recharge" in [a.code for a in sup.alerts()]
+
+
+# Lane ego-health (diag-drone7, run drone-r5): EGO-Planner was OOM-killed and
+# never came back; the adapter retried exploration and the return 43 times
+# for nothing. Operator policy: pause the retries while EGO is down; if it is
+# not back within `ego_down_land_s` (20 s), land at the nearest safe site;
+# back before that, resume the objective from a fresh plan.
+
+EGO_GONE = "no heartbeat for over 5 s and its node has left the ROS graph"
+
+
+def ego_down_flying(sup, t, **fields):
+    """EGO goes down while the drone explores at FAR; the actions."""
+    return sup.tick(
+        inputs(t, pose=FAR, armed=True, exploring=True, ego_down=EGO_GONE, **fields)
+    )
+
+
+def test_ego_down_while_exploring_pauses_it_and_alerts():
+    sup = supervisor()
+    t = fly(sup)
+    actions = ego_down_flying(sup, t + 1)
+    assert CancelRoute() in actions and StopExploration() in actions
+    assert holds(actions) == [Hold(*FAR)]
+    assert sup.state == FLYING and sup.ego_down
+    alert = codes(sup)["ego_down"]
+    assert alert.level == "critical"
+    assert EGO_GONE in alert.message
+    assert "trajectory planner" in sup.route_refusal("explore")
+    assert "trajectory planner" in sup.route_refusal("navigate")
+    # Nothing is retried while it is down.
+    for k in range(50):
+        actions = sup.tick(
+            inputs(t + 1.2 + 0.2 * k, pose=FAR, armed=True, ego_down=EGO_GONE)
+        )
+        assert StartExploration() not in actions and FlyHome() not in actions
+    assert sup.state == FLYING
+
+
+def test_ego_back_within_the_grace_resumes_exploration_from_a_fresh_plan():
+    sup = supervisor()
+    t = fly(sup)
+    ego_down_flying(sup, t + 1)
+    sup.tick(inputs(t + 5, pose=FAR, armed=True, ego_down=EGO_GONE))
+    actions = sup.tick(inputs(t + 9, pose=FAR, armed=True))
+    assert StartExploration() in actions
+    assert not sup.ego_down and sup.route_refusal("explore") is None
+    assert "ego_down" not in codes(sup)
+    recovered = codes(sup)["ego_recovered"]
+    assert recovered.level == "info" and "resuming exploration" in recovered.message
+    assert StartExploration() not in sup.tick(inputs(t + 9.2, pose=FAR, armed=True))
+
+
+def test_a_blocked_exploration_held_for_a_retry_resumes_too():
+    sup = supervisor()
+    t = fly(sup)
+    sup.tick(
+        inputs(t + 1, pose=FAR, armed=True, exploration_held=True, ego_down=EGO_GONE)
+    )
+    assert StartExploration() in sup.tick(inputs(t + 4, pose=FAR, armed=True))
+
+
+def test_a_hover_with_nothing_to_resume_stays_a_hover_after_recovery():
+    sup = supervisor()
+    t = fly(sup)
+    sup.tick(inputs(t + 1, pose=FAR, armed=True, ego_down=EGO_GONE))
+    actions = sup.tick(inputs(t + 4, pose=FAR, armed=True))
+    assert StartExploration() not in actions and FlyHome() not in actions
+    assert "nothing to resume" in codes(sup)["ego_recovered"].message
+
+
+def test_an_operator_stop_while_ego_is_down_resumes_nothing():
+    sup = supervisor()
+    t = fly(sup)
+    ego_down_flying(sup, t + 1)
+    sup.stop(inputs(t + 2, pose=FAR))
+    assert StartExploration() not in sup.tick(inputs(t + 4, pose=FAR, armed=True))
+
+
+def test_ego_down_breaks_off_an_operator_task_without_resuming_it():
+    sup = supervisor()
+    t = fly(sup)
+    sup.start_operator_task(inputs(t), "explore_region")
+    ego_down_flying(sup, t + 1)
+    assert sup.operator_task is None
+    assert "operator task" in codes(sup)["ego_down"].message
+    assert StartExploration() not in sup.tick(inputs(t + 4, pose=FAR, armed=True))
+
+
+def test_ego_down_while_returning_pauses_the_retries_without_counting_them():
+    """Run drone-r5: 40 route-home retries in 290 s, all for nothing with
+    no planner running. Paused, they are not failures; back, the return
+    is asked for again with a fresh route and a fresh count."""
+    sup = supervisor()
+    t = fly(sup)
+    sup.operator_return(inputs(t, pose=FAR))
+    sup.route_finished(inputs(t + 1, pose=FAR), "return_home", False, None)
+    sup.route_finished(inputs(t + 2, pose=FAR), "return_home", False, None)
+    assert "attempt 2" in codes(sup)["return_retry"].message
+    actions = sup.tick(inputs(t + 3, pose=FAR, armed=True, ego_down=EGO_GONE))
+    assert CancelRoute() in actions and holds(actions) == [Hold(*FAR)]
+    assert sup.state == RETURNING and sup.ego_down
+    assert sup.route_refusal("return_home") is not None
+    failed = sup.route_finished(
+        inputs(t + 4, pose=FAR, ego_down=EGO_GONE), "return_home", False, None
+    )
+    assert failed == []
+    for k in range(60):
+        actions = sup.tick(
+            inputs(t + 4 + 0.25 * k, pose=FAR, armed=True, ego_down=EGO_GONE)
+        )
+        assert FlyHome() not in actions
+    assert "attempt 2" in codes(sup)["return_retry"].message
+    actions = sup.tick(inputs(t + 19.5, pose=FAR, armed=True))
+    assert FlyHome() in actions
+    assert "resuming the return" in codes(sup)["ego_recovered"].message
+    retried = sup.route_finished(inputs(t + 21, pose=FAR), "return_home", False, None)
+    assert "attempt 1" in codes(sup)["return_retry"].message
+    assert FlyHome() in retried
+
+
+@pytest.mark.parametrize("state", ["flying", "returning"])
+def test_ego_still_down_after_the_grace_lands_at_the_nearest_safe_site(state):
+    sup = supervisor()
+    t = fly(sup)
+    if state == "returning":
+        sup.operator_return(inputs(t, pose=FAR))
+    sup.tick(inputs(t + 1, pose=FAR, armed=True, exploring=True, ego_down=EGO_GONE))
+    grace = sup.config.ego_down_land_s
+    assert grace == 20.0
+    sup.tick(inputs(t + 1 + grace - 0.2, pose=FAR, armed=True, ego_down=EGO_GONE))
+    assert not sup.away_site_wanted
+    sup.tick(inputs(t + 1 + grace, pose=FAR, armed=True, ego_down=EGO_GONE))
+    assert sup.away_site_wanted
+    actions = sup.tick(
+        inputs(
+            t + 1.2 + grace, pose=FAR, armed=True, ego_down=EGO_GONE, away_site=SITE_FAR
+        )
+    )
+    assert sup.state == LANDING
+    assert LeaveFleet() in actions and holds(actions) == [Hold(41.0, 0.5, 1.3, 0.0)]
+    alert = codes(sup)["landing_away"]
+    assert "trajectory planner down" in alert.message.lower()
+    assert "41.0 m from home" in alert.message
+    assert "ego_down" in codes(sup)
+    # Back during the landing: it goes on landing.
+    actions = sup.tick(inputs(t + 25, pose=(41.0, 0.5, 1.3, 0.0), armed=True))
+    assert sup.state == LANDING and FlyHome() not in actions
+    assert StartExploration() not in actions
+
+
+def test_the_ego_down_grace_is_the_sessions():
+    config = DroneConfig(ego_down_land_s=5.0)
+    sup = FlightSupervisor(config, DroneBattery(config.battery, 3.0), 0.0)
+    t = fly(sup)
+    sup.tick(inputs(t + 1, pose=FAR, armed=True, ego_down=EGO_GONE))
+    sup.tick(inputs(t + 6, pose=FAR, armed=True, ego_down=EGO_GONE, away_site=SITE_FAR))
+    assert sup.state == LANDING
+
+
+def test_with_no_site_after_the_grace_it_holds_and_the_emergency_stays_the_last_resort():
+    sup = supervisor()
+    t = fly(sup)
+    sup.tick(inputs(t + 1, pose=FAR, armed=True, ego_down=EGO_GONE))
+    none = LandingCheck(False, 40.0, 0.0, None, "no safe observed ground within 3 m")
+    actions = sup.tick(
+        inputs(t + 22, pose=FAR, armed=True, ego_down=EGO_GONE, away_site=none)
+    )
+    assert sup.state == FLYING and actions == []
+    message = codes(sup)["ego_down"].message
+    assert "no safe landing site" in message and "within 3 m" in message
+    sup.battery.charge = 0.02
+    sup.tick(inputs(t + 22.2, pose=FAR, armed=True, ego_down=EGO_GONE, away_site=none))
+    assert sup.state == EMERGENCY_LANDING
+
+
+def test_a_low_battery_return_while_ego_is_down_waits_for_it():
+    sup = supervisor()
+    t = fly(sup)
+    sup.tick(inputs(t + 1, pose=FAR, armed=True, exploring=True, ego_down=EGO_GONE))
+    here = inputs(t + 2, pose=FAR, armed=True, ego_down=EGO_GONE)
+    leave(sup, sup._time_needed(here) + sup.config.battery.return_slack_s - 5.0)
+    actions = sup.tick(here)
+    assert sup.state == RETURNING and FlyHome() not in actions
+    actions = sup.tick(inputs(t + 5, pose=FAR, armed=True))
+    assert FlyHome() in actions and StartExploration() not in actions
+
+
+def test_holding_over_the_pad_needs_no_planner():
+    sup = supervisor()
+    t = fly(sup)
+    here = returned(sup, t)
+    sup.route_finished(here, "return_home", True, UNSAFE_HOME)
+    assert sup.holding_home
+    for k in range(150):
+        actions = sup.tick(
+            inputs(
+                t + 6 + 0.2 * k,
+                pose=(0.0, 0, 1.3, 0.2),
+                armed=True,
+                ego_down=EGO_GONE,
+                home_site=UNSAFE_HOME,
+            )
+        )
+        assert CancelRoute() not in actions
+    assert sup.holding_home and not sup.away_site_wanted
+    sup.tick(
+        inputs(
+            t + 40,
+            pose=(0.0, 0, 1.3, 0.2),
+            armed=True,
+            ego_down=EGO_GONE,
+            home_site=SAFE,
+        )
+    )
+    assert sup.state == LANDING
+
+
+def test_ego_down_during_take_off_defers_exploring_until_it_is_back():
+    sup = supervisor()
+    sup._resume_exploration = True
+    sup.takeoff(inputs(0.0), True)
+    t, actions = 0.0, []
+    while sup.state == TAKING_OFF:
+        t += 0.2
+        actions = sup.tick(
+            inputs(t, pose=(0.0, 0.0, GROUND + 1.2, 0.0), armed=True, ego_down=EGO_GONE)
+        )
+    assert RejoinFleet() in actions and StartExploration() not in actions
+    assert StartExploration() in sup.tick(
+        inputs(t + 1, pose=(0.0, 0.0, GROUND + 1.2, 0.0), armed=True)
+    )
+
+
+def test_touchdown_clears_the_planner_alerts():
+    sup = supervisor()
+    t = fly(sup)
+    z = 1.3
+    sup.tick(inputs(t + 1, pose=(0, 0, z, 0), armed=True, ego_down=EGO_GONE))
+    sup.land(inputs(t + 2, pose=(0, 0, z, 0)), SAFE, qualified=True)
+    now = t + 2
+    for _ in range(300):
+        now += 0.2
+        actions = sup.tick(
+            inputs(now, pose=(0, 0, z, 0), armed=True, ego_down=EGO_GONE)
+        )
+        assert "ego_down" in codes(sup) or sup.state == LANDED
+        z = max(GROUND, holds(actions)[0].z) if holds(actions) else z
+        if Arm(False) in actions:
+            break
+    assert sup.state == LANDED
+    assert "ego_down" not in codes(sup) and not sup.ego_down
+
+
+def test_the_recovery_notice_clears_after_a_while():
+    sup = supervisor()
+    t = fly(sup)
+    sup.tick(inputs(t + 1, pose=FAR, armed=True, ego_down=EGO_GONE))
+    sup.tick(inputs(t + 3, pose=FAR, armed=True))
+    assert "ego_recovered" in codes(sup)
+    sup.tick(inputs(t + 40, pose=FAR, armed=True))
+    assert "ego_recovered" not in codes(sup)
