@@ -290,43 +290,92 @@ async def handle_gui_message(msg: dict[str, Any], source: Any = None) -> None:
 
             departure = (state.CONFIG.get("fleet") or {}).get("departure") or {}
             clearance_m = float(departure.get("clearance_m", 0.0))
+            airborne = []
+            queued = targets
+            departure_groups = {}
             if enabled and len(targets) > 1 and clearance_m > 0.0:
-                # Robots parked together are in nobody's map, so they leave
-                # one at a time, head of the group first. Stop, Stop All, a
-                # reset or another Explore ends the sequence.
-                order = state.departure_order(
-                    {
-                        robot_id: state.registry.robots[robot_id].pose
-                        for robot_id in targets
-                    }
+                for robot_id in targets:
+                    robot = state.registry.robots[robot_id]
+                    flight_state = (robot.flight or {}).get("state")
+                    # Only stable flight can accept exploration now. A climb,
+                    # return or landing keeps its later queued opportunity.
+                    # Liveness is robot-wide, not a flight-field timestamp.
+                    if (
+                        state.registry.can(robot_id, "flight")
+                        and robot.online
+                        and flight_state == "flying"
+                    ):
+                        airborne.append(robot_id)
+                queued = [robot_id for robot_id in targets if robot_id not in airborne]
+                if any(state.registry.can(robot_id, "flight") for robot_id in targets):
+                    departure_groups = {"airborne": airborne, "queued": queued}
+            stagger = enabled and len(queued) > 1 and clearance_m > 0.0
+            if stagger or airborne:
+                # Snapshot the order before any send can yield or remove a
+                # robot. Only the queued group's mean heading determines it.
+                order = (
+                    state.departure_order(
+                        {
+                            robot_id: state.registry.robots[robot_id].pose
+                            for robot_id in queued
+                        }
+                    )
+                    if stagger
+                    else queued
                 )
+                if departure_groups:
+                    departure_groups["queued"] = order
 
                 async def depart() -> None:
-                    undelivered = await state.release_in_turn(
-                        order,
-                        send_explore,
-                        lambda robot_id: (
-                            state.registry.robots[robot_id].pose
-                            if robot_id in state.registry.robots
-                            else None
-                        ),
-                        clearance_m=clearance_m,
-                        timeout_s=float(departure.get("timeout_s", 30.0)),
-                        interval_s=float(departure.get("interval_s", 0.0)),
-                    )
+                    immediate_undelivered = [
+                        robot_id
+                        for robot_id in airborne
+                        if not await send_explore(robot_id)
+                    ]
+                    if stagger:
+                        undelivered = await state.release_in_turn(
+                            order,
+                            send_explore,
+                            lambda robot_id: (
+                                state.registry.robots[robot_id].pose
+                                if robot_id in state.registry.robots
+                                else None
+                            ),
+                            clearance_m=clearance_m,
+                            timeout_s=float(departure.get("timeout_s", 30.0)),
+                            interval_s=float(departure.get("interval_s", 0.0)),
+                        )
+                    else:
+                        undelivered = [
+                            robot_id
+                            for robot_id in order
+                            if not await send_explore(robot_id)
+                        ]
                     state.events.log(
-                        kind, {"robots": order, "undelivered": sorted(undelivered)}
+                        kind,
+                        {
+                            "robots": airborne + order if stagger else sorted(targets),
+                            **departure_groups,
+                            "undelivered": sorted(immediate_undelivered + undelivered),
+                        },
                     )
 
+                # Register before the first await, including when zero/one
+                # robot remains queued: a blocked drone send must be cancelled
+                # by Stop All, reset or a superseding Explore, not outlive it.
                 state._departure_task = asyncio.create_task(depart())
                 undelivered = []
             else:
                 undelivered = [
-                    robot_id for robot_id in targets if not await send_explore(robot_id)
+                    robot_id for robot_id in queued if not await send_explore(robot_id)
                 ]
                 state.events.log(
                     kind,
-                    {"robots": sorted(targets), "undelivered": sorted(undelivered)},
+                    {
+                        "robots": sorted(targets),
+                        **departure_groups,
+                        "undelivered": sorted(undelivered),
+                    },
                 )
             # Stop is the direction worth alerting on. A start that did not
             # arrive shows up immediately as robots that do not move; a stop

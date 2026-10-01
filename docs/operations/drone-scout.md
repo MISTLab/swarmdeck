@@ -1149,7 +1149,8 @@ reserve left, recharges and relaunches; no collisions.
 peers, `peer0`–`peer4`). The ground fleet stands as in
 `4robot_subt_finals.yaml`; the drone (`robot_4`, drift odometry) stands on
 its pad behind it at (−18.0, −3.0), facing the gate at (−10.5, 0) (yaw
-0.3805 rad, 21.8°), so the fleet-wide Explore releases it last. The pad
+0.3805 rad, 21.8°). Fleet-wide Explore releases a drone in `flying` immediately,
+while the ground fleet keeps its 30 s departure stagger. The pad
 keeps the 1.755 m take-off radius clear of the back wall (2.0 m), the side
 wall (2.5 m) and every ground robot's body; it faces the gate because,
 facing +x, the drone's first scouting plan stopped it by the front wall
@@ -1157,10 +1158,53 @@ beside the gate (diag-drone3 §1.4). `fleet.drone.battery`: `flight_time_s` 900 
 default), `recharge_s` 300, `auto_relaunch` true, the reserve at its default
 120 s. The shorter battery is for the trial's 20 simulated minutes: the
 battery drains in wall time while the trial's deadline is simulated time,
-and at a real-time factor of 1 the drone, airborne from the start and
-released about 2 min later, turns home after about 11 min of flight, lands,
-recharges for 5 min and relaunches with about 3 min left. A slower real-time
-factor only leaves more simulated time.
+and the earlier runs (drone-r3/r4) released the drone about 2 min after
+take-off. Immediate airborne release removes that initial hover, not the
+battery limits; return timing and whether the 5 min recharge leaves time
+for another sortie still depend on its route, reserve and real-time factor.
+
+**Departure eligibility.** At fleet Explore, the server uses the registry's
+latest `flight.state` and requires the `flight` capability, an online robot
+(any registry message seen less than 4 s ago), and exactly `flying`. This is a
+release exemption, not permission to override the flight supervisor's command
+guards. `taking_off`, `returning`, `landing`, `emergency_landing`, `landed`,
+absent/unknown flight state or an offline robot stays in the departure queue;
+a later state change does not reclassify an already queued robot. With more
+than one queued robot and positive `clearance_m`, only that queue is ordered
+and staggered, using the queued group's mean heading (not the flying drone's
+yaw). Zero or one queued robot is sent Explore without staggering. All mixed
+release sends run inside a departure task registered before any send can
+block, so even a stalled drone link cannot outlive cancellation. Immediate
+means the next event-loop turn, with no departure-clearance delay.
+Mixed-fleet `start_explore` completion events record `airborne` (the immediate
+`flying` group) and `queued` (departure order), alongside
+all addressed `robots` and any `undelivered` IDs. Ground-only commands and
+events keep their previous behaviour. Stop, Stop All, reset and another
+Explore still cancel pending departures; a per-robot Explore is therefore
+not a safe way to release the drone during an existing ground stagger.
+
+**Release measurements.** `tools/sim_trial_metrics.py` uses each robot's first
+observed MGG plan request as a release-time proxy, not fleet index × 30 s;
+this remains valid when the drone starts first (planner latency still applies).
+`scripts/drone_run_report.py` judges timestamped state and trajectory samples,
+with no inferred stagger schedule. Its standalone recorder starts only the
+drone after observing `flying`; do not start it during a fleet departure
+sequence, because that per-robot Explore cancels the pending ground releases.
+Earlier run evidence below retains the old release timing.
+
+For drone-r5, `tools/sim_trial.py analyze RUN_DIR` also writes
+`metrics.json.drone_departure_separation`: minimum horizontal and 3-D
+robot-origin distances to each ground robot during the first **60 simulated
+seconds after fleet Explore**. The window uses the first recorded fleet
+`start_explore` in `commands.jsonl`, converted from wall time with the recorder
+clock, not `start.json` (which precedes take-off). Only identical simulation
+stamps in world-ground-truth `trajectory.csv` are paired; no stale pose is
+carried forward. Per-pair sample counts, first/last offsets and maximum gaps
+(including uncovered window edges) expose missing coverage. Missing commands
+or paired samples are unknown, not safe. These sampled origin distances are
+not swept-body clearances or a collision verdict. Inspect robot geometry,
+contact alerts, and the parked-group/gate passage before relying on the new
+release order; the drone shares the gate approach with the first ground robot.
 
 **Stack settings.** As the ground runs 13–15: `--odometry drift` (the drone
 is drift in any case), `--robot-poses ground_truth`, MGG's tour on and its

@@ -503,6 +503,39 @@ def drone_flags(run: Path, start: dict) -> dict:
     return {drone: judge.drone_flags(records, drone) for drone in drones}
 
 
+def drone_departure_separation(run: Path, start: dict, rows, to_sim) -> dict:
+    """First-minute ground-truth separation, anchored to recorded fleet Explore.
+
+    start.json precedes take-off, so it is not the departure clock. The GUI
+    command timestamp is a send-time proxy, converted with the recorder clock.
+    """
+    drones = start.get("drones") or []
+    if not drones:
+        return {}
+    command_path = run / "commands.jsonl"
+    explore_sim_s = None
+    if command_path.exists():
+        for line in command_path.read_text().splitlines():
+            if not line.strip():
+                continue
+            record = json.loads(line)
+            command = record.get("command") or {}
+            wall_s = record.get("wall_s")
+            if (
+                command.get("type") == "start_explore"
+                and not command.get("robot_id")
+                and isinstance(wall_s, (int, float))
+                and math.isfinite(wall_s)
+            ):
+                explore_sim_s = to_sim(wall_s)
+                break
+    ground = [robot for robot in start["robots"] if robot not in drones]
+    return {
+        drone: metrics.drone_departure_separation(rows, drone, ground, explore_sim_s)
+        for drone in drones
+    }
+
+
 def analyze(run: Path) -> dict:
     """Every metric of one saved run; writes ``metrics.json`` and returns it
     with the final floor columns (``_final_columns``) for paired analysis."""
@@ -630,6 +663,9 @@ def analyze(run: Path) -> dict:
         "plan_count": len(plans),
         "plan_time_median_ms": metrics.median(plans),
         "drone_flags": drone_flags(run, start),
+        "drone_departure_separation": drone_departure_separation(
+            run, start, rows, to_sim
+        ),
     }
     (run / "metrics.json").write_text(json.dumps(result, indent=2))
     result["_final_columns"] = final_columns
