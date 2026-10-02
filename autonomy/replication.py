@@ -1402,17 +1402,27 @@ class ReplicaStore:
         ]
 
     def observation_contracts(self, session_id: str) -> dict:
-        """Current-run capability advertisements; legacy publications mean zero."""
+        """Current-run capabilities from the existing revision-checked cache.
+
+        Do not JSON-scan every stored map on each capability poll. Publications
+        already populate this cache; old or reset runs still fail closed.
+        """
         with self.lock:
             rows = self.db.execute(
-                "SELECT m.robot, e.run, json_extract(m.body, '$.depth_observation_contract') "
-                "FROM manifests m JOIN map_epochs e USING(robot, session) WHERE m.session=?",
+                "SELECT robot FROM manifests WHERE session=? ORDER BY robot LIMIT 129",
                 (session_id,),
             ).fetchall()
-        return {
-            robot: {"run_id": run, "contract": contract}
-            for robot, run, contract in rows
-        }
+            if len(rows) > 128:
+                raise OverflowError("Capability catalogue exceeds its peer budget")
+            result = {}
+            for (robot,) in rows:
+                envelope = self._stored(robot, session_id)
+                if envelope is not None:
+                    result[robot] = {
+                        "run_id": envelope["run_id"],
+                        "contract": envelope.get("depth_observation_contract"),
+                    }
+            return result
 
     def snapshots(self, session_id: str | None = None):
         """Read a bounded, consistent set of replica manifests for display.

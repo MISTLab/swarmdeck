@@ -123,6 +123,31 @@ def project_frame(frame, config):
     )
 
 
+def submit_backpressure():
+    from threading import Event
+
+    release, started = Event(), Event()
+
+    def busy(_):
+        started.set()
+        release.wait(5)
+
+    worker = DepthWorker(busy, hz=2)
+    samples = []
+    try:
+        assert worker.submit(None) and started.wait(1)
+        for _ in range(1000):
+            begin = time.perf_counter()
+            assert not worker.submit(None)
+            samples.append((time.perf_counter() - begin) * 1000)
+    finally:
+        release.set()
+        worker.close()
+    return dict(
+        submit_wall=stats(samples), dropped_busy=worker.counters["dropped_busy"]
+    )
+
+
 def benchmark(fixture, output, repeat, importer, keyframes):
     frames = [
         load_frame(path)
@@ -186,6 +211,7 @@ def benchmark(fixture, output, repeat, importer, keyframes):
         depth_cpu=stats(cpu),
         depth_wall=stats(wall),
         frame_diagnostics=diagnostics,
+        busy_worker_callback=submit_backpressure(),
         yaw_span_deg=float(np.ptp(yaw) * 180 / np.pi),
         elapsed_capture_s=(int(frames[-1]["stamp_ns"]) - int(frames[0]["stamp_ns"]))
         / 1e9,
@@ -200,7 +226,7 @@ def benchmark(fixture, output, repeat, importer, keyframes):
             epoch = claim_map_epoch(maps, MISSION, "robot_0")
             write_peer_epochs(peer, MISSION, {"robot_0": epoch})
             mapper = CorrectionAwareMapper(SubmapStore(peer / "geometry"))
-            poses, store_ms = {}, []
+            poses, store_ms, store_cpu_ms = {}, [], []
             for seq in range(keyframes):
                 key = KeyframeId(
                     "robot_0", robot_run_id(MISSION, "robot_0", epoch), seq
@@ -238,18 +264,23 @@ def benchmark(fixture, output, repeat, importer, keyframes):
                 )
                 mapper.add_capture(capture, calibration, lidar - lidar_origin)
                 if enabled:
-                    t = time.perf_counter()
+                    t, c = time.perf_counter(), time.thread_time()
                     store_observation(mapper, key, local_pose, observation, "camera")
                     store_ms.append((time.perf_counter() - t) * 1000)
+                    store_cpu_ms.append((time.thread_time() - c) * 1000)
             anchor = next(iter(poses))
-            mapper.apply_solution(
-                GraphSolution(
-                    ComponentRevision(component_id_for_anchor(anchor), 0, 1),
-                    anchor,
-                    tuple(poses),
-                    poses,
+            graph_ms = []
+            for revision in range(1, 6):
+                t = time.perf_counter()
+                mapper.apply_solution(
+                    GraphSolution(
+                        ComponentRevision(component_id_for_anchor(anchor), 0, revision),
+                        anchor,
+                        tuple(poses),
+                        poses,
+                    )
                 )
-            )
+                graph_ms.append((time.perf_counter() - t) * 1000)
             source = {
                 **mapper.snapshot_dict(),
                 "mission_id": MISSION,
@@ -327,6 +358,8 @@ def benchmark(fixture, output, repeat, importer, keyframes):
                 source_counts={s: tags.count(s) for s in set(tags)},
                 product=str(product),
                 depth_persist_wall=stats(store_ms) if enabled else None,
+                depth_persist_cpu=stats(store_cpu_ms) if enabled else None,
+                graph_apply_wall=stats(graph_ms),
             )
             mapper.store.close()
     return result

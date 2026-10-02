@@ -345,9 +345,11 @@ def test_replica_capability_advertisement_is_scoped_to_current_run(tmp_path):
     assert store.observation_contracts(mission)["robot_0"]["contract"] is None
     new = {**envelope(mission, revision=2), "depth_observation_contract": 1}
     store.publish(new)
+    decoded = store.stats["stored_bodies_decoded"]
     assert store.observation_contracts(mission) == {
         "robot_0": {"run_id": new["run_id"], "contract": 1}
     }
+    assert store.stats["stored_bodies_decoded"] == decoded
     # Replacing the run with an older implementation removes its capability.
     replaced = envelope(mission, map_epoch=1)
     store.publish(replaced)
