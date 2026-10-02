@@ -1505,6 +1505,7 @@ class DroneBridge(RobotBridge):
 
     def prepare_operator_exploration(self) -> None:
         """An admitted hand-back starts a fresh recovery budget at this pose."""
+        self._operator_explore_epoch = self.operator_epoch
         self._blocked_retry.progressed()
         self._blocked_restarts_failed = 0
         self._blocked_restart_failed = None

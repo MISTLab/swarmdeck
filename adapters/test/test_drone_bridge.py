@@ -8025,6 +8025,13 @@ def test_takeover_then_operator_handback_starts_real_exploration(
     bridge._flight_tick()
     assert not exploration.active
     assert "exploration_blocked" not in [a.code for a in bridge.supervisor.alerts()]
+    # A late automatic-start marker must not stop the newly admitted goal's
+    # exploration merely because the operator used goal-with-explore.
+    bridge._blocked_restart = (
+        math.inf,
+        exploration.end_state().ended,
+        bridge.operator_epoch,
+    )
     pose_at(bridge, 1.0, 0.0, 1.3)
     command = (
         {
@@ -8045,6 +8052,7 @@ def test_takeover_then_operator_handback_starts_real_exploration(
             "map_run_id": "run-1",
         },
     )
+    bridge._flight_tick()
     assert exploration.active
     assert bridge._blocked_retry.retries == 0
     assert not bridge._teleop_in_progress()
