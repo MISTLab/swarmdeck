@@ -68,6 +68,10 @@ AERIAL_NEAREST_RANGE_Z_M = 100.0
 REVERSE_EXIT_MAX_LENGTH_M = 6.0
 
 
+GROUND_GAIN_ANGULAR_RESOLUTION_DEG = 7.5
+GROUND_GAIN_MAX_RANGE_M = 10.0
+
+
 def simulation_sensor_overrides(lidar):
     if lidar.rings <= 1 or not math.isfinite(lidar.vfov) or lidar.vfov <= 0.0:
         raise ValueError("MGG 3D exploration requires a qualified multi-ring lidar")
@@ -199,6 +203,13 @@ def generate_launch_description():
     params = "/opt/mgg/ros2/src/mgg_argos/config/bistro.yaml"
     names = [f"{prefix}{i}" for i in range(len(platforms))]
     robot_poses = simulation_robot_poses()
+    # Ground planners ignore frontiers owned by aerial peers (lane
+    # mgg-frontier): MGG's wire robot_id is the fleet index + 1.
+    aerial_ids = [
+        i + 1
+        for i, platform in enumerate(platforms)
+        if robot_spec(platform).flight is not None
+    ]
     for i, platform in enumerate(platforms):
         robot = names[i]
         selected = os.environ.get("SWARMDECK_MGG_ROBOT")
@@ -263,7 +274,15 @@ def generate_launch_description():
                 ],
                 "PlanningParams.reverse_exit_max_length": REVERSE_EXIT_MAX_LENGTH_M,
                 "PlanningParams.v_max": GROUND_CRUISE_MPS[platform],
+                # The sparse ground gain model qualified in lane mgg-frontier
+                # (7.5 degrees / 10 m); the real sensor geometry is unchanged.
+                "PlanningParams.ground_gain_angular_resolution_deg": (
+                    GROUND_GAIN_ANGULAR_RESOLUTION_DEG
+                ),
+                "PlanningParams.ground_gain_max_range": GROUND_GAIN_MAX_RANGE_M,
             }
+            if aerial_ids:
+                overrides["aerial_peer_robot_ids"] = aerial_ids
         # The peer clearance, on every planner: a drone's MGG keeps its routes
         # from the peer bodies it is handed as a ground robot's does. The
         # adapter's peer separation monitor derives a ground robot's stopping

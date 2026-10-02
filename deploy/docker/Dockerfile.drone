@@ -23,7 +23,7 @@ FROM deps AS build
 # Dockerfile.sim builds the adapter's traj_utils messages from the same
 # EGO_REPO and EGO_REV (tests/deployment/test_drone_image.py keeps them equal).
 ARG EGO_REPO=https://github.com/MISTLab/ego-planner-swarm.git
-ARG EGO_REV=98ce7ba66c0ba78eab176d517be5c0dc821a88aa
+ARG EGO_REV=d4d31d858da71a7c69eca506858c3aa5582160ab
 RUN git clone "${EGO_REPO}" /opt/ego \
     && git -C /opt/ego checkout "${EGO_REV}"
 WORKDIR /opt/ego

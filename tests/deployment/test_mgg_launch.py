@@ -373,6 +373,16 @@ def test_the_drone_scenario_plans_the_drone_aerial_and_the_rest_on_the_ground(
         4,
         5,
     ]
+    # Ground planners ignore the drone's frontiers (its wire id is 5) and use
+    # the sparse ground gain model; the drone's planner gets neither.
+    for ground in planners[:4]:
+        params = ground.parameters[-1]
+        assert params["aerial_peer_robot_ids"] == [5]
+        assert params["PlanningParams.ground_gain_angular_resolution_deg"] == 7.5
+        assert params["PlanningParams.ground_gain_max_range"] == 10.0
+    drone = planners[4].parameters[-1]
+    assert "aerial_peer_robot_ids" not in drone
+    assert "PlanningParams.ground_gain_angular_resolution_deg" not in drone
 
 
 def test_sim_robot_poses_source_is_selectable(launch_module, monkeypatch, tmp_path):
