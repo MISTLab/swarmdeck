@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -154,13 +155,52 @@ def test_the_adapters_short_stop_arrival_is_egos_no_replan_radius(drone_launch):
     assert params["fsm/thresh_no_replan_meter"] == EGO_NO_REPLAN_M
 
 
-def test_egos_inflation_is_the_one_mgg_keeps_over_ground_peers(drone_launch):
-    """MGG's aerial_peer_margin_m (deploy/mgg/fleet.launch.py) is EGO's
-    inflation plus its occupied-start tolerance while executing."""
-    from adapters.drone_config import EGO_OBSTACLES_INFLATION_M
+def test_egos_inflation_is_the_footprint_budget_on_its_grid(drone_launch):
+    """One clearance budget (adapters/drone_config.py, lane drone-door): EGO
+    plans a point, so its inflation is the drone's footprint radius rounded
+    down to EGO's grid: 0.3 m, three 0.1 m cells (0.354 m itself would be
+    four, ceil, and no 0.9 m door would be passable)."""
+    from adapters.drone_config import (
+        EGO_GRID_RESOLUTION_M,
+        EGO_OBSTACLES_INFLATION_M,
+        FOOTPRINT_RADIUS_M,
+        ego_obstacles_inflation_m,
+    )
 
     params = drone_launch.ego_parameters("robot_4", 0, 3.0, 3.0)
+    assert params["grid_map/resolution"] == EGO_GRID_RESOLUTION_M
     assert params["grid_map/obstacles_inflation"] == EGO_OBSTACLES_INFLATION_M
+    assert EGO_OBSTACLES_INFLATION_M == ego_obstacles_inflation_m(FOOTPRINT_RADIUS_M)
+    assert EGO_OBSTACLES_INFLATION_M == 0.3
+    cells = math.ceil(
+        params["grid_map/obstacles_inflation"] / params["grid_map/resolution"] - 1e-9
+    )
+    assert cells == 3
+    wider = drone_launch.ego_parameters("robot_4", 0, 3.0, 3.0, footprint_radius=0.45)
+    assert wider["grid_map/obstacles_inflation"] == 0.4
+
+
+def test_generate_launch_derives_egos_inflation_from_the_sessions_footprint(
+    drone_launch, tmp_path, monkeypatch
+):
+    import yaml
+    from adapters.drone_config import DroneConfig, ego_obstacles_inflation_m
+    from swarmdeck_sim.scenario import spawn_fleet
+
+    path = write_config(tmp_path, {"robot_1": "drone"})
+    monkeypatch.delenv("SWARMDECK_DRONE_ROBOTS", raising=False)
+    monkeypatch.setenv("SWARMDECK_CONFIG", str(path))
+    params = drone_launch.generate_launch_description()[0].parameters[0]
+    spec = spawn_fleet.robot_spec("drone")
+    resolved = DroneConfig.from_session(
+        yaml.safe_load(path.read_text())["fleet"],
+        spec.flight,
+        spec.footprint_radius,
+        spec.base_height,
+    )
+    assert params["grid_map/obstacles_inflation"] == ego_obstacles_inflation_m(
+        resolved.footprint_radius_m
+    )
 
 
 def test_ground_relative_band_is_opt_in_and_uses_the_drone_config(drone_launch):

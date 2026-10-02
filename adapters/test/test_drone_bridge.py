@@ -6546,22 +6546,16 @@ def test_an_operator_owned_retry_starts_despite_a_stale_marker(
 
 
 @pytest.mark.parametrize(
-    "clearance,refused", [(0.349, True), (0.35, False), (0.351, False)]
+    "clearance,refused", [(0.349, True), (0.353, True), (0.355, False), (0.36, False)]
 )
-def test_final_clearance_boundary_uses_ego_inflation_plus_tolerance(
+def test_final_clearance_boundary_is_the_footprint_budget(
     drone_module, sim_module, clearance, refused
 ):
-    from adapters.drone_config import (
-        AERIAL_PEER_MARGIN_M,
-        EGO_OBSTACLES_INFLATION_M,
-        EGO_OCCUPIED_START_TOLERANCE_M,
-    )
-
-    assert (
-        AERIAL_PEER_MARGIN_M
-        == EGO_OBSTACLES_INFLATION_M + EGO_OCCUPIED_START_TOLERANCE_M
-    )
+    """A scouting route's last goal, where the drone hovers, is refused
+    inside the footprint budget (lane drone-door; it was EGO's inflation
+    plus its executing tolerance, 0.35 m)."""
     bridge = make_bridge(drone_module, sim_module)
+    assert bridge.flight_config.footprint_radius_m == 0.354
     bridge.obstacles.add_points(
         [(x, 2.11, 1.31) for x in np.arange(0, 10, 0.1)], (1, 2, 1.3)
     )
@@ -7500,3 +7494,195 @@ def test_default_no_plan_deadline_has_headroom_for_healthy_r4_wait(
     bridge.follow_path(plan())
     bridge._flight_tick()
     assert bridge.supervisor.telemetry(clock[0])["no_plan_s"] is None
+
+
+# One clearance budget (lane drone-door, after run drone-r7).
+
+
+def door_face(y=2.0, left=-0.45, width=0.9, height=2.0, top=3.0, step=0.05):
+    """A wall's face at `y` with a door `width` wide from `left`, `height`
+    tall, its jambs 0.2 m deep, as the lidar sees it from y < `y`."""
+    right = left + width
+    xs, zs = np.meshgrid(np.arange(-5.0, 5.0, step), np.arange(0.0, top, step))
+    xs, zs = xs.ravel(), zs.ravel()
+    face = ~((xs > left) & (xs < right) & (zs < height))
+    ys, jz = np.meshgrid(np.arange(y, y + 0.2, step), np.arange(0.0, height, step))
+    jambs = [
+        np.column_stack([np.full(ys.size, x), ys.ravel(), jz.ravel()])
+        for x in (left, right)
+    ]
+    return np.vstack(
+        [np.column_stack([xs[face], np.full(face.sum(), y), zs[face]]), *jambs]
+    )
+
+
+@pytest.mark.parametrize("left", [-0.45, -0.35])
+def test_a_scouting_route_through_a_door_the_body_fits_is_flown_unchanged(
+    drone_module, sim_module, left
+):
+    """A 0.9 m door seen as 0.2 m cells: the route through it is not cut,
+    and its EGO goal in the doorway is kept (it used to be dropped below the
+    metre a dwell point keeps)."""
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.obstacles.add_points(door_face(left=left), (0.0, 0.0, 1.3))
+    x = left + 0.45
+    bridge.map_pose = lambda: {"x": x, "y": -2.0, "z": 1.3, "yaw": 0.0}
+    bridge._objectives[0] = "explore"
+    route = scouting_route((x, -2.0, 1.3), (x, 6.0, 1.3))
+    assert bridge.follow_path(route, expected_generation=0) == 0
+    assert bridge.nav_status == "active"
+    assert bridge._goal_handle.waypoints == ((x, 2.0, 1.3), (x, 6.0, 1.3))
+    bridge._send_ego_goal.assert_called_once_with((x, 2.0, 1.3))
+
+
+def test_a_scouting_route_that_clips_the_jamb_is_cut_before_it(
+    drone_module, sim_module
+):
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.obstacles.add_points(door_face(), (0.0, 0.0, 1.3))
+    bridge._objectives[0] = "explore"
+    route = scouting_route((0.4, -4.0, 1.3), (0.4, 6.0, 1.3))
+    assert bridge.follow_path(route, expected_generation=0) == 0
+    final = bridge._goal_handle.waypoints[-1]
+    # Its path meets the jamb's cells (0.2 m) at y 2.0; ended a metre before.
+    assert final == pytest.approx((0.4, 1.0, 1.3), abs=0.11)
+
+
+def beside_a_pillar(bridge, hover=(0.5, 0.95, 1.3)):
+    """A pillar's face 0.1 m from the drone (its cells' centres 0.15 m)."""
+    out = []
+    for x in np.arange(0.0, 1.0001, 0.05):
+        out += [(x, y, z) for y in (1.05, 1.55) for z in np.arange(0.0, 3.0, 0.05)]
+    for y in np.arange(1.05, 1.5501, 0.05):
+        out += [(x, y, z) for x in (0.0, 1.0) for z in np.arange(0.0, 3.0, 0.05)]
+    bridge.obstacles.add_points(np.asarray(out), (0.5, -1.0, 1.3))
+    bridge.map_pose = lambda: {"x": hover[0], "y": hover[1], "z": hover[2], "yaw": 0}
+    bridge._objectives[0] = "explore"
+    return hover
+
+
+@pytest.mark.parametrize(
+    "end, flown",
+    [
+        ((0.5, -5.0, 1.3), True),  # straight away
+        ((-3.0, -3.0, 1.3), True),  # away and aside
+        ((5.0, 0.95, 1.3), False),  # along the face
+        ((0.5, 3.0, 1.3), False),  # into the pillar
+    ],
+)
+def test_a_drone_inside_the_wall_budget_may_leave_but_not_follow_or_enter(
+    drone_module, sim_module, end, flown
+):
+    """The departure rule at the bridge: 0.1 m from a pillar, a route away
+    is flown; along it or into it the route is refused unflown, saying why
+    (drone-r7: every route was refused, '0.0 m along it')."""
+    from adapters.exploration import is_unflown_route_refusal
+
+    bridge = make_bridge(drone_module, sim_module)
+    hover = beside_a_pillar(bridge)
+    assert bridge.follow_path(scouting_route(hover, end), expected_generation=0) == 0
+    if flown:
+        assert bridge.nav_status == "active"
+        bridge._send_ego_goal.assert_called_once()
+    else:
+        assert bridge.nav_status == "failed"
+        assert is_unflown_route_refusal(bridge._nav_failure_reason)
+        assert "does not move away" in bridge._nav_failure_reason
+        bridge._send_ego_goal.assert_not_called()
+
+
+R7_NAV = dict(x=-18.0, y=-3.0, z=0.05, yaw=0.3805)  # robot_states, robot_4
+
+
+def r7_odom(points):
+    """World points (drone-r7) in robot_4/odom."""
+    c, s = math.cos(R7_NAV["yaw"]), math.sin(R7_NAV["yaw"])
+    d = np.asarray(points, dtype=float) - (R7_NAV["x"], R7_NAV["y"], R7_NAV["z"])
+    return np.column_stack(
+        [c * d[:, 0] + s * d[:, 1], -s * d[:, 0] + c * d[:, 1], d[:, 2]]
+    )
+
+
+def r7_gate(step=0.05):
+    """The SubT hangar gate as diag-drone8 sliced its collision mesh: the
+    pillars at x [-10.36, -9.34], |y| [1.25, 1.75] and the wall beyond, the
+    lintel from 2.45 m; their faces, in world coordinates."""
+    out = []
+    for y0, y1 in ((1.25, 4.0), (-4.0, -1.25)):
+        for x in np.arange(-10.36, -9.34 + 1e-9, step):
+            out += [(x, y, z) for y in (y0, y1) for z in np.arange(0.0, 3.0, step)]
+        for y in np.arange(y0, y1 + 1e-9, step):
+            out += [(x, y, z) for x in (-10.36, -9.34) for z in np.arange(0, 3.0, step)]
+    for x in np.arange(-10.36, -9.34, step):
+        out += [(x, y, 2.45) for y in np.arange(-1.25, 1.25, step)]
+    return np.asarray(out)
+
+
+@pytest.mark.parametrize(
+    "target, flown",
+    [
+        ((-11.5, 0.0, 1.8), True),  # back into the hangar, away from it
+        ((-8.0, 0.0, 1.8), True),  # out through the gate
+        ((-9.8, 1.5, 1.8), False),  # into the pillar
+    ],
+)
+def test_drone_r7_hover_beside_the_gate_pillar(drone_module, sim_module, target, flown):
+    """drone-r7's hover at world (-10.306, 0.945, 1.769), 0.31 m from the +y
+    pillar's mesh, in robot_4's odom frame: routes away from the pillar are
+    flown, into it refused. (The run's own refusals came from returns
+    smeared into the gateway round the hover; see
+    test_drone_clearance.test_drone_r7_carving_lifts_the_hover_out_of_the_budget.)"""
+    bridge = make_bridge(drone_module, sim_module)
+    hover = tuple(r7_odom([(-10.306, 0.945, 1.769)])[0])
+    bridge.obstacles.add_points(r7_odom(r7_gate()), hover)
+    bridge.map_pose = lambda: {"x": hover[0], "y": hover[1], "z": hover[2], "yaw": 0}
+    bridge._objectives[0] = "explore"
+    end = tuple(r7_odom([target])[0])
+    assert bridge.follow_path(scouting_route(hover, end), expected_generation=0) == 0
+    assert (bridge.nav_status == "active") == flown
+
+
+def test_the_drone_carves_only_space_its_own_body_flew_through(
+    drone_module, sim_module
+):
+    """Traversed space is free: odometry poses while airborne carve the
+    cells their physical body swept (0.22 m), counted; landed, in contact
+    or with the switch off, nothing is."""
+    from dataclasses import replace
+
+    smear = np.asarray([(x, 0.05, 1.3) for x in np.arange(0.0, 2.0, 0.05)])
+
+    def fly(bridge):
+        bridge.obstacles.add_points(smear, (0.0, -1.0, 1.3))
+        for x in np.arange(-0.5, 2.5, 0.1):
+            bridge._on_odom(odometry(float(x), 0.0, 1.3))
+        return bridge.flight_counters()["cells_carved"]
+
+    assert fly(make_bridge(drone_module, sim_module)) == 10
+    assert fly(make_bridge(drone_module, sim_module, state=LANDED)) == 0
+    contact = make_bridge(drone_module, sim_module)
+    contact._colliding = True
+    assert fly(contact) == 0
+    off = make_bridge(drone_module, sim_module)
+    off.flight_config = replace(off.flight_config, traversed_space_free=False)
+    assert fly(off) == 0
+    counters = make_bridge(drone_module, sim_module).flight_counters()
+    assert counters["cells_carved"] == counters["cells_readmitted"] == 0
+
+
+def test_the_nearest_seen_wall_is_tracked_while_airborne_only(
+    drone_module, sim_module, monkeypatch
+):
+    """The run report's min_wall_clearance_m (lane drone-door): each scan
+    while airborne measures the drone's wall clearance to the cells seen."""
+    wall = np.asarray(
+        [(x, 2.5, z) for x in np.arange(0.0, 3.0, 0.05) for z in np.arange(0, 3, 0.05)]
+    )
+    monkeypatch.setattr(drone_module, "cloud_xyz", lambda msg: wall)
+    landed = make_bridge(drone_module, sim_module, state=LANDED)
+    landed._on_points(SimpleNamespace())
+    assert landed.flight_counters()["min_wall_clearance_m"] is None
+    bridge = make_bridge(drone_module, sim_module)  # map_pose (1.0, 2.0, 1.3)
+    bridge._on_points(SimpleNamespace())
+    # Cell centres at y 2.5 (and x every 0.2 m from 0.1): 0.51 m.
+    assert bridge.flight_counters()["min_wall_clearance_m"] == pytest.approx(0.51)

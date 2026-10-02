@@ -50,15 +50,69 @@ SCOUT_BAND_MARGIN_M = 0.15
 # A landing site the drone has to fly to, level, has its ground at least this
 # far under the drone's underside (review r1 I2).
 LANDING_SITE_BELOW_M = 0.3
-# EGO's grid_map/obstacles_inflation (deploy/drone/drone.launch.py) and the
-# tolerance its occupied-start check allows while executing
-# (ego_replan_fsm.cpp). MGG keeps their sum around and over the ground peers
-# the drone's adapter hands it as aerial bodies (diag-drone4 §5 D3: MGG
-# planned 0.0 m over a parked Spot's top, EGO's inflation reached 0.35 m
-# above it, and three of four occupied starts followed).
-EGO_OBSTACLES_INFLATION_M = 0.25
+# The one clearance budget (operator policy after run drone-r7, lane
+# drone-door): the drone's footprint radius, DroneConfig.footprint_radius_m,
+# the half-diagonal of its 0.5 x 0.5 m spec (a 0.71 m disc round a 35 cm
+# drone), already holds the safety margin. No layer adds a margin on top of
+# it for flight that passes a wall; each derives its own value from it here,
+# rounded DOWN to that layer's grid, so a body that fits an opening is never
+# refused for quantisation alone:
+# - MGG's aerial body: the square the footprint circumscribes (side r*sqrt(2),
+#   0.5 m), no size extension, swept exactly on MGG's map grid;
+# - EGO's grid_map/obstacles_inflation: r on EGO's 0.1 m grid (0.3 m);
+# - the adapter's pass-through wall distance: r on its 0.2 m cells (0.2 m,
+#   to cell centres: WALL_TOUCH_M, intermediate EGO goals).
+# Points the drone dwells at (a scouting route's last goal, where it hovers;
+# landing and take-off sites) keep DWELL_CLEARANCE_M.
+FOOTPRINT_RADIUS_M = 0.354
+DWELL_CLEARANCE_M = 1.0
+EGO_GRID_RESOLUTION_M = 0.1
+ADAPTER_CELL_M = 0.2
+
+
+def round_down_to_grid(value_m: float, grid_m: float) -> float:
+    """`value_m` in whole cells of `grid_m`, rounded down."""
+    return round(math.floor(value_m / grid_m + 1e-9) * grid_m, 9)
+
+
+def ego_obstacles_inflation_m(
+    footprint_radius_m: float, resolution_m: float = EGO_GRID_RESOLUTION_M
+) -> float:
+    """EGO plans a point, so its inflation stands for the body: the budget
+    in whole EGO cells (EGO inflates ceil(inflation / resolution) cells)."""
+    return round_down_to_grid(footprint_radius_m, resolution_m)
+
+
+def adapter_pass_clearance_m(
+    footprint_radius_m: float, cell_m: float = ADAPTER_CELL_M
+) -> float:
+    """How near a seen cell's centre a point the drone passes may come."""
+    return round_down_to_grid(footprint_radius_m, cell_m)
+
+
+def mgg_aerial_box_side_m(footprint_radius_m: float) -> float:
+    """MGG's aerial body: the square whose circumscribed radius is the
+    footprint (half-size r / sqrt(2))."""
+    return 2.0 * footprint_radius_m / math.sqrt(2.0)
+
+
+# The drone's physical collision body (ARGoS Jolt): a vertical cylinder of
+# this radius, base_height_m above and below base_link. Space it flew through
+# is free (DroneConfig.traversed_space_free, drone_clearance.ObstacleCells.carve):
+# never more than this from where it flew.
+PHYSICAL_BODY_RADIUS_M = 0.22
+
+
+# The tolerance EGO's occupied-start check allows while executing
+# (ego_replan_fsm.cpp). MGG keeps AERIAL_PEER_MARGIN_M around and over the
+# ground peers the drone's adapter hands it as aerial bodies (diag-drone4 §5
+# D3: MGG planned 0.0 m over a parked Spot's top, EGO's inflation reached
+# 0.35 m above it, and three of four occupied starts followed). It was EGO's
+# former 0.25 m inflation plus that tolerance and stays 0.35 m: peer bodies
+# are not part of the wall budget (drone-door, operator rule 4).
 EGO_OCCUPIED_START_TOLERANCE_M = 0.1
-AERIAL_PEER_MARGIN_M = EGO_OBSTACLES_INFLATION_M + EGO_OCCUPIED_START_TOLERANCE_M
+AERIAL_PEER_MARGIN_M = 0.35
+EGO_OBSTACLES_INFLATION_M = ego_obstacles_inflation_m(FOOTPRINT_RADIUS_M)
 # EGO routes arrive within this of their goal (adapters/ego_route.EgoRoute):
 # a return may hold that far under the take-off height it flew home at.
 EGO_ARRIVAL_M = 0.5
@@ -150,7 +204,7 @@ class DroneConfig:
     # touched down.
     touchdown_speed_mps: float = 0.05
     home_tolerance_m: float = 1.0
-    footprint_radius_m: float = 0.354
+    footprint_radius_m: float = FOOTPRINT_RADIUS_M
     base_height_m: float = 0.125
     # "Explore here" (§3.5): the region explored around the clicked point,
     # +/- half extent horizontally, below and above it vertically.
@@ -178,6 +232,9 @@ class DroneConfig:
     # Three of MGG's 10 s retry windows, after the first refused return.
     no_plan_land_s: float = 30.0
     pad_exclusion_enabled: bool = True
+    # Traversed space is free (lane drone-door): the lidar cells the drone's
+    # physical body flew through are cleared until re-observed by two scans.
+    traversed_space_free: bool = True
     battery: BatteryConfig = field(default_factory=BatteryConfig)
 
     def __post_init__(self) -> None:
@@ -227,6 +284,19 @@ class DroneConfig:
                 f"got {self.ego_commands!r}"
             )
 
+    @property
+    def ego_obstacles_inflation_m(self) -> float:
+        return ego_obstacles_inflation_m(self.footprint_radius_m)
+
+    @property
+    def pass_clearance_m(self) -> float:
+        """The adapter's pass-through wall distance (to cell centres)."""
+        return adapter_pass_clearance_m(self.footprint_radius_m)
+
+    @property
+    def mgg_aerial_box_side_m(self) -> float:
+        return mgg_aerial_box_side_m(self.footprint_radius_m)
+
     def landing_s(self, height_m: float) -> float:
         """Time to descend `height_m`, as the descent is flown, and settle."""
         return (
@@ -268,6 +338,9 @@ class DroneConfig:
         pad_enabled = block.pop("pad_exclusion_enabled", True)
         if not isinstance(pad_enabled, bool):
             raise ValueError("fleet.drone.pad_exclusion_enabled must be true/false")
+        traversed_free = block.pop("traversed_space_free", True)
+        if not isinstance(traversed_free, bool):
+            raise ValueError("fleet.drone.traversed_space_free must be true/false")
         numbers = (
             "climb_mps",
             "descent_mps",
@@ -320,6 +393,7 @@ class DroneConfig:
             extra_text = {}
         return cls(
             pad_exclusion_enabled=pad_enabled,
+            traversed_space_free=traversed_free,
             cruise_mps=float(flight_spec.cruise_mps),
             max_mps=float(flight_spec.max_mps),
             height_band_m=band,

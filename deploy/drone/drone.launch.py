@@ -48,13 +48,24 @@ def ego_parameters(
     height_band=None,
     base_height=0.12,
     ordered_commands=False,
+    footprint_radius=None,
 ):
     """Upstream advanced_param.launch.py values, with SwarmDeck's frame,
     speed and goal source. `ordered_commands` (the session's
     `fleet.drone.ego_commands: ordered`, the default, adapters/ego_link.py)
     selects lane ego-exec's ordered command topic; EGO then ignores the
     legacy `goal` and `cancel` topics, which the probe path below and
-    `legacy` sessions still use."""
+    `legacy` sessions still use. `footprint_radius` (the session's
+    DroneConfig.footprint_radius_m) is the one clearance budget; EGO plans
+    a point, so its obstacle inflation stands for the body: the budget on
+    EGO's grid, rounded down (adapters/drone_config.py, lane drone-door)."""
+    from adapters.drone_config import (
+        EGO_GRID_RESOLUTION_M,
+        FOOTPRINT_RADIUS_M,
+        ego_obstacles_inflation_m,
+    )
+
+    radius = FOOTPRINT_RADIUS_M if footprint_radius is None else footprint_radius
     return {
         **({"fsm/ordered_commands": True} if ordered_commands else {}),
         "fsm/flight_type": 1,
@@ -76,12 +87,17 @@ def ego_parameters(
         "fsm/waypoint0_z": 1.0,
         # The rolling map (EGO fork, plan_env/rolling_window.h): a window
         # around the drone, 24 x 24 x 8 m at 0.1 m, whatever the mission size.
-        "grid_map/resolution": 0.1,
+        "grid_map/resolution": EGO_GRID_RESOLUTION_M,
         "grid_map/window_size_x": 24.0,
         "grid_map/window_size_y": 24.0,
         "grid_map/window_size_z": 8.0,
-        # Half the drone's 0.5 m footprint; optimization/dist0 adds clearance.
-        "grid_map/obstacles_inflation": 0.25,
+        # The footprint budget on this 0.1 m grid (0.3 m: three cells; EGO
+        # inflates ceil(inflation / resolution) cells, so 0.354 itself would
+        # be four and close every 0.9 m door). optimization/dist0 is the
+        # optimizer's soft push off a colliding control point, not a margin.
+        "grid_map/obstacles_inflation": ego_obstacles_inflation_m(
+            radius, EGO_GRID_RESOLUTION_M
+        ),
         "grid_map/p_hit": 0.65,
         "grid_map/p_miss": 0.35,
         "grid_map/p_min": 0.12,
@@ -150,6 +166,7 @@ def ego_nodes(
     height_band=None,
     base_height=0.12,
     ordered_commands=False,
+    footprint_radius=None,
 ):
     namespace = EGO_NAMESPACE_TEMPLATE.format(robot=robot)
     return [
@@ -170,6 +187,7 @@ def ego_nodes(
                     height_band=height_band,
                     base_height=base_height,
                     ordered_commands=ordered_commands,
+                    footprint_radius=footprint_radius,
                 )
             ],
             remappings=ego_remappings(robot, drone_id),
@@ -257,6 +275,7 @@ def generate_launch_description():
             height_band=drone.height_band_m,
             base_height=spec.base_height,
             ordered_commands=drone.ego_commands == "ordered",
+            footprint_radius=drone.footprint_radius_m,
         )
         nodes.append(setpoint_bridge_process(robot))
     return LaunchDescription(nodes)

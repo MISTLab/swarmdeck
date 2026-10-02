@@ -51,6 +51,12 @@ import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from adapters.drone_config import FOOTPRINT_RADIUS_M  # noqa: E402
+
+# The drone's one clearance budget (adapters/drone_config.py, lane
+# drone-door): coming nearer a seen wall's cells is flagged.
+FOOTPRINT_BUDGET_M = FOOTPRINT_RADIUS_M
 # "Ahead": the drone's farthest distance from the fleet's reference by some
 # time while it flies must exceed every ground robot's by then by more than
 # this. Its start behind the fleet
@@ -519,6 +525,12 @@ def drone_flags(records, robot_id) -> dict:
     }
     occupied = counter_gain(records, robot_id, "occupied_starts")
     short = counter_gain(records, robot_id, "short_of_goal_s")
+    nearest = min_wall_clearance(records, robot_id)
+    if nearest is not None and nearest < FOOTPRINT_BUDGET_M:
+        flags.append(
+            f"came within {nearest:.2f} m of a seen wall's cells (the footprint "
+            f"budget is {FOOTPRINT_BUDGET_M:.2f} m)"
+        )
     if occupied:
         flags.append(f"{occupied:.0f} occupied start(s)")
     if short is not None and short >= 1.0:
@@ -533,9 +545,24 @@ def drone_flags(records, robot_id) -> dict:
         **route_counters,
         "occupied_starts": occupied,
         "short_of_goal_s": None if short is None else round(short, 1),
+        "min_wall_clearance_m": nearest,
         "ego_down": ego_down,
         "flags": flags,
     }
+
+
+def min_wall_clearance(records, robot_id):
+    """The nearest the drone came, airborne, to the centres of the wall
+    cells its lidar had seen (the adapter's `min_wall_clearance_m`, lane
+    drone-door): the tracking margin left at the reduced pass-through
+    clearance. None when never recorded."""
+    values = [
+        r["flight"]["min_wall_clearance_m"]
+        for r in _of(records, robot_id)
+        if isinstance(r.get("flight"), dict)
+        and isinstance(r["flight"].get("min_wall_clearance_m"), (int, float))
+    ]
+    return round(min(values), 3) if values else None
 
 
 def counter_gain(records, robot_id, key):
@@ -744,6 +771,7 @@ def run_report(records, drone, ground, reserve_s, window=None, trajectory=None) 
     result["landed_without_recharge"] = flagged["landed_without_recharge"]
     result["occupied_starts"] = flagged["occupied_starts"]
     result["short_of_goal_s"] = flagged["short_of_goal_s"]
+    result["min_wall_clearance_m"] = flagged["min_wall_clearance_m"]
     result["ego_down"] = flagged["ego_down"]
     for key in (
         "settling_s",

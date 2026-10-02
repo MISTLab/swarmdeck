@@ -114,7 +114,8 @@ from adapter_sim import RobotBridge
 from adapters.drone_battery import NO_ACTION, DroneBattery, flight_reach_m
 from adapters.drone_config import (
     DroneConfig,
-    AERIAL_PEER_MARGIN_M,
+    DWELL_CLEARANCE_M,
+    PHYSICAL_BODY_RADIUS_M,
     MIN_SCOUT_BAND_WIDTH_M,
     SCOUT_BAND_MARGIN_M,
 )
@@ -170,6 +171,7 @@ from adapters.drone_clearance import (
     first_wall_crossing,
     level_approach_clear,
     takeoff_space_clear,
+    wall_clearance_at,
     APPROACH_MARGIN_M,
 )
 from adapters.landing_ground import (
@@ -235,8 +237,10 @@ OCCUPIED_START_PATH_REASON = (
     "route refused before flight: its planned path passes {distance:.1f} m from "
     "the occupied start {age:.0f} s ago at ({x:.1f}, {y:.1f}, {z:.1f}); replanning"
 )
-# EGO goals are moved at least this far from lidar-seen walls (drone_clearance).
-WALL_CLEARANCE_M = 1.0
+# A scouting route's last EGO goal, where the drone dwells, is moved at least
+# this far from lidar-seen walls (drone_clearance); the goals it passes keep
+# the footprint budget (DroneConfig.pass_clearance_m, lane drone-door).
+WALL_CLEARANCE_M = DWELL_CLEARANCE_M
 # A home landing site is on the pad's level: within the landing check's
 # flatness tolerance of the ground the drone took off from there.
 HOME_LEVEL_TOLERANCE_M = 0.1
@@ -254,6 +258,14 @@ MIN_CUT_ROUTE_M = 1.0
 UNFLOWN_WALL_REASON = (
     "route refused before flight: its planned path runs into a wall the "
     "drone has seen {distance:.1f} m along it; replanning"
+)
+# The departure rule (lane drone-door): a route starting inside the
+# pass-through budget of a seen wall must leave it, its clearance strictly
+# increasing; along or into the wall it is refused.
+UNFLOWN_DEPARTURE_REASON = (
+    "route refused before flight: it starts {clearance:.2f} m from a wall the "
+    "drone has seen (inside its {budget:.2f} m budget) and does not move away "
+    "from it; replanning"
 )
 # EGO-Planner's node is looked up in the ROS graph (adapters/ego_health.py)
 # only once its heartbeat (at most 1.25 s apart) is this late, and at most
@@ -419,6 +431,10 @@ def world_velocity(orientation, linear):
         + 2 * (qy * qz + qw * qx) * vy
         + (1 - 2 * (qx * qx + qy * qy)) * vz,
     )
+
+
+def _finite_or_none(value: float, digits: int = 3) -> float | None:
+    return round(float(value), digits) if math.isfinite(value) else None
 
 
 def _floor_height(points: np.ndarray) -> float | None:
@@ -809,10 +825,32 @@ class DroneBridge(RobotBridge):
         # part of the corridor back (diag-drone4 §2); a retreat under way
         # records nothing.
         self._retreat.record(now, (p.x, p.y, p.z), safe=not self._colliding)
+        self._carve_flown((p.x, p.y, p.z))
         if self._pad is None:
             p = msg.pose.pose.position
             # The pad is where the drone started: its odometry origin.
             self._pad = (p.x, p.y, p.z)
+
+    def _carve_flown(self, position) -> None:
+        """Traversed space is free (lane drone-door): the lidar cells the
+        drone's physical body swept since its last odometry pose are
+        cleared, from its own pose stream only, airborne and out of
+        contact (a contact means something real was there)."""
+        previous = getattr(self, "_carved_from", None)
+        self._carved_from = position
+        if (
+            previous is None
+            or not self.flight_config.traversed_space_free
+            or self._colliding
+            or self.supervisor.state not in AIRBORNE
+        ):
+            return
+        self.obstacles.carve(
+            previous,
+            position,
+            PHYSICAL_BODY_RADIUS_M,
+            self.flight_config.base_height_m,
+        )
 
     def _ego_fence(self):
         """The publication fence: the EGO health monitor's own lock
@@ -937,6 +975,16 @@ class DroneBridge(RobotBridge):
         if level is not None:
             self._level_ground = level
         self.obstacles.add_points(kept, sensor, rays)
+        if self.supervisor.state in AIRBORNE:
+            # How near the drone has come to the walls it has seen (to their
+            # cells' centres), for the run report (lane drone-door: tracking
+            # error at the reduced pass-through clearance).
+            clearance = wall_clearance_at(
+                (pose["x"], pose["y"], pose.get("z", 0.0)), self.obstacles
+            )
+            self._min_wall_clearance_m = min(
+                getattr(self, "_min_wall_clearance_m", math.inf), clearance
+            )
 
     # ---------------------------------------------------------- ROS output
 
@@ -1099,10 +1147,9 @@ class DroneBridge(RobotBridge):
                 points,
                 start,
                 (site.x, site.y),
-                config.footprint_radius_m + APPROACH_MARGIN_M,
+                config.footprint_radius_m,
                 config.base_height_m + APPROACH_MARGIN_M,
                 APPROACH_MARGIN_M,
-                footprint_radius_m=config.footprint_radius_m,
             ):
                 return False
         return True
@@ -2353,11 +2400,12 @@ class DroneBridge(RobotBridge):
         clearance_refused = False
         if objective == "explore" and refusal is None and unflown is None:
             clearance, evidence = self._clearance_evidence(waypoints[-1])
-            if clearance < AERIAL_PEER_MARGIN_M - 1e-9:
+            budget = self.flight_config.footprint_radius_m
+            if clearance < budget - 1e-9:
                 clearance_refused = True
                 unflown = (
                     f"route refused before flight: final EGO clearance {clearance:.2f} m "
-                    f"below {AERIAL_PEER_MARGIN_M:.2f} m (inflation plus executing tolerance); "
+                    f"below {budget:.2f} m (the drone's footprint budget); "
                     f"{evidence}; replanning"
                 )
             else:
@@ -2494,10 +2542,21 @@ class DroneBridge(RobotBridge):
         """(refusal or None, goals, path) of a scouting route whose planned
         path runs into a wall the drone has seen (diag-drone3 §1.1): ended
         WALL_CLEARANCE_M before it, or refused unflown if that leaves less
-        than MIN_CUT_ROUTE_M to fly."""
-        crossing = first_wall_crossing(path, self.obstacles)
+        than MIN_CUT_ROUTE_M to fly. A route starting inside the pass-through
+        budget of a wall is refused only if it does not leave it (the
+        departure rule, drone_clearance.first_wall_crossing)."""
+        budget = self.flight_config.pass_clearance_m
+        crossing = first_wall_crossing(path, self.obstacles, touch_m=budget)
         if crossing is None:
             return None, waypoints, path
+        if crossing <= 0.0:
+            start = wall_clearance_at(path[0], self.obstacles)
+            if start <= budget:
+                return (
+                    UNFLOWN_DEPARTURE_REASON.format(clearance=start, budget=budget),
+                    waypoints,
+                    path,
+                )
         end = crossing - WALL_CLEARANCE_M
         if end < MIN_CUT_ROUTE_M:
             return (
@@ -2535,6 +2594,7 @@ class DroneBridge(RobotBridge):
             waypoints,
             self.obstacles,
             WALL_CLEARANCE_M,
+            pass_m=self.flight_config.pass_clearance_m,
             route=path,
             keep_endpoint=endpoint,
             clamp=clamp,
@@ -3313,6 +3373,12 @@ class DroneBridge(RobotBridge):
             ),
             **self._route_counters,
             "ego_restarts": getattr(self, "_ego_restarts", 0),
+            # Traversed space is free (lane drone-door).
+            "cells_carved": getattr(self.obstacles, "cells_carved", 0),
+            "cells_readmitted": getattr(self.obstacles, "cells_readmitted", 0),
+            "min_wall_clearance_m": _finite_or_none(
+                getattr(self, "_min_wall_clearance_m", math.inf)
+            ),
             "last_ego_event": self._last_ego_event,
             "ego_endpoint": (
                 {

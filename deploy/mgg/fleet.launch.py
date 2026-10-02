@@ -208,6 +208,8 @@ def generate_launch_description():
         lidar = robot_lidar_spec(fleet, spec)
         sensor_overrides = simulation_sensor_overrides(lidar)
         bounds_min, bounds_max = global_bounds(config, robot)
+        size = [spec.length, spec.width, 2 * spec.base_height]
+        size_extension = MGG_SIZE_EXTENSION_M
         if spec.flight is not None:
             drone = DroneConfig.from_session(
                 fleet, spec.flight, spec.footprint_radius, spec.base_height
@@ -215,6 +217,12 @@ def generate_launch_description():
             overrides = aerial_overrides(
                 spec, drone, sensor_overrides, bounds_min, bounds_max
             )
+            # The one clearance budget (adapters/drone_config.py, lane
+            # drone-door): the square the footprint circumscribes, with no
+            # extension on top; MGG sweeps it exactly on its map's grid.
+            side = drone.mgg_aerial_box_side_m
+            size = [side, side, 2 * spec.base_height]
+            size_extension = 0.0
         else:
             initial_ground_reach = mola_initial_ground_reach(spec, lidar)
             terrain = TERRAIN_LIMITS[platform]
@@ -259,7 +267,7 @@ def generate_launch_description():
         # adapter's peer separation monitor derives a ground robot's stopping
         # gap from it (spawn_fleet.MGG_PEER_*).
         overrides["peer_body_radius_m"] = MGG_PEER_BODY_RADIUS_M
-        overrides["RobotParams.size_extension"] = [MGG_SIZE_EXTENSION_M] * 3
+        overrides["RobotParams.size_extension"] = [size_extension] * 3
         nodes += module.robot_nodes(
             robot,
             f"{robot}/odom",
@@ -269,7 +277,7 @@ def generate_launch_description():
             params,
             True,
             i + 1,
-            [spec.length, spec.width, 2 * spec.base_height],
+            size,
             overrides,
             peers=[name for name in names if name != robot],
             robot_poses=robot_poses,

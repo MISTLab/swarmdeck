@@ -875,9 +875,39 @@ def test_a_drones_planner_pins_the_same_peer_clearance_as_the_ground_ones(
     )
     for planner in (ground, drone):
         assert planner["peer_body_radius_m"] == spawn_fleet.MGG_PEER_BODY_RADIUS_M
-        assert planner["RobotParams.size_extension"] == pytest.approx(
-            [spawn_fleet.MGG_SIZE_EXTENSION_M] * 3
-        )
+    assert ground["RobotParams.size_extension"] == pytest.approx(
+        [spawn_fleet.MGG_SIZE_EXTENSION_M] * 3
+    )
+    # The drone's box is its footprint budget, with no extension on top
+    # (lane drone-door, test_a_drones_planning_box_is_its_footprint_budget).
+    assert drone["RobotParams.size_extension"] == [0.0] * 3
+
+
+def test_a_drones_planning_box_is_its_footprint_budget(
+    launch_module, monkeypatch, tmp_path
+):
+    """One clearance budget (adapters/drone_config.py, lane drone-door):
+    MGG's aerial body is the square the drone's footprint circumscribes
+    (half-size r / sqrt 2), as tall as the body, with no size extension; a
+    ground robot's box and extension are unchanged."""
+    from adapters.drone_config import DroneConfig, mgg_aerial_box_side_m
+    from swarmdeck_sim.scenario.spawn_fleet import robot_spec
+
+    _module, (ground, drone) = load_drone_fleet_launch(
+        monkeypatch, tmp_path, "mgg_drone_budget"
+    )
+    spec = robot_spec("drone")
+    resolved = DroneConfig.from_session(
+        {}, spec.flight, spec.footprint_radius, spec.base_height
+    )
+    side = mgg_aerial_box_side_m(resolved.footprint_radius_m)
+    assert side / 2 == pytest.approx(resolved.footprint_radius_m / math.sqrt(2))
+    assert drone["RobotParams.size"] == pytest.approx([0.5, 0.5, 0.25])
+    assert drone["RobotParams.size"] == pytest.approx([side, side, 0.25])
+    bunker = robot_spec("bunker")
+    assert ground["RobotParams.size"] == pytest.approx(
+        [bunker.length, bunker.width, 2 * bunker.base_height]
+    )
 
 
 def test_a_drones_roadmap_may_link_across_heights(launch_module, monkeypatch, tmp_path):
@@ -1087,17 +1117,61 @@ def test_a_drones_planner_keeps_egos_margin_over_ground_peers(
     required 0.25 m of inflation plus its 0.1 m start tolerance, and three
     of four occupied starts followed. The drone's planner keeps that margin
     around and over the aerial peer bodies its adapter publishes."""
-    from adapters.drone_config import (
-        AERIAL_PEER_MARGIN_M,
-        EGO_OBSTACLES_INFLATION_M,
-        EGO_OCCUPIED_START_TOLERANCE_M,
-    )
+    from adapters.drone_config import AERIAL_PEER_MARGIN_M
 
     _module, (ground, drone) = load_drone_fleet_launch(
         monkeypatch, tmp_path, "mgg_drone_aerial_peer_margin"
     )
+    # Peer bodies are not part of the wall budget: the margin stays 0.35 m
+    # (EGO's former 0.25 m inflation plus its 0.1 m executing tolerance),
+    # explicit, whatever EGO's inflation now derives to (lane drone-door).
     assert drone["aerial_peer_margin_m"] == pytest.approx(0.35)
-    assert AERIAL_PEER_MARGIN_M == pytest.approx(
-        EGO_OBSTACLES_INFLATION_M + EGO_OCCUPIED_START_TOLERANCE_M
-    )
+    assert AERIAL_PEER_MARGIN_M == 0.35
     assert "aerial_peer_margin_m" not in ground
+
+
+def test_the_one_clearance_budget_drives_every_layer(
+    launch_module, monkeypatch, tmp_path
+):
+    """Lane drone-door: the drone's footprint radius (DroneConfig, from the
+    platform spec) is the one clearance budget. Each layer's pass-through
+    value derives from it, rounded down to that layer's grid, so a body that
+    fits an opening is never refused for quantisation and no layer stacks a
+    margin: MGG's aerial box half-size r / sqrt 2 (deploy/mgg), EGO's
+    inflation floor(r / 0.1) * 0.1 (deploy/drone), the adapter's wall touch
+    floor(r / 0.2) * 0.2 (adapters/drone_clearance). Dwell points keep 1 m."""
+    from adapters import drone_clearance
+    from adapters.drone_config import (
+        DWELL_CLEARANCE_M,
+        DroneConfig,
+        adapter_pass_clearance_m,
+        ego_obstacles_inflation_m,
+    )
+
+    _module, (_ground, mgg_drone) = load_drone_fleet_launch(
+        monkeypatch, tmp_path, "mgg_one_budget"
+    )
+    from swarmdeck_sim.scenario.spawn_fleet import robot_spec
+
+    drone_spec = importlib.util.spec_from_file_location(
+        "drone_launch_one_budget",
+        Path(__file__).parents[2] / "deploy/drone/drone.launch.py",
+    )
+    drone_launch = importlib.util.module_from_spec(drone_spec)
+    drone_spec.loader.exec_module(drone_launch)
+    spec = robot_spec("drone")
+    r = DroneConfig.from_session(
+        {}, spec.flight, spec.footprint_radius, spec.base_height
+    ).footprint_radius_m
+    assert r == pytest.approx(math.hypot(spec.length, spec.width) / 2)
+    ego = drone_launch.ego_parameters("robot_1", 0, 3.0, 3.0, footprint_radius=r)
+    assert mgg_drone["RobotParams.size"][:2] == pytest.approx([r * math.sqrt(2)] * 2)
+    assert mgg_drone["RobotParams.size_extension"] == [0.0] * 3
+    assert ego["grid_map/obstacles_inflation"] == ego_obstacles_inflation_m(r)
+    assert ego["grid_map/obstacles_inflation"] == pytest.approx(
+        math.floor(r / ego["grid_map/resolution"]) * ego["grid_map/resolution"]
+    )
+    assert drone_clearance.WALL_TOUCH_M == adapter_pass_clearance_m(r)
+    assert drone_clearance.WALL_TOUCH_M == pytest.approx(math.floor(r / 0.2) * 0.2)
+    assert drone_clearance.ObstacleCells().cell_m == 0.2
+    assert DWELL_CLEARANCE_M == 1.0

@@ -14,8 +14,13 @@ clearance is its horizontal distance to the nearest cell centre within
 `slab_m` of its height: floors and ceilings outside the slab do not count;
 the height band sees to those.
 
+One clearance budget (lane drone-door, adapters/drone_config.py): a point
+the drone passes keeps the footprint radius rounded down to these 0.2 m
+cells (WALL_TOUCH_M, 0.2 m to cell centres); a point it dwells at, a
+scouting route's last goal, keeps `clearance_m` (DWELL_CLEARANCE_M, 1 m).
+
 `clear_route`, on the EGO goals of one route:
-- an intermediate goal closer than `clearance_m` is dropped: EGO plans
+- an intermediate goal closer than `pass_m` is dropped: EGO plans
   between the goals that remain;
 - the final goal, if closer, is pulled back along the route (the planned
   path, MGG's, from the drone to the goal), toward the previous goal, in
@@ -35,15 +40,29 @@ map did not hold yet. `first_wall_crossing` finds where the planned path
 itself (MGG's, not the chords between EGO goals, which cut corners EGO
 plans around) first meets a seen wall: cells within `touch_m` of it both
 at its height and above it; `cut_route` ends a route before that.
+
+The departure rule (operator policy after run drone-r7): a route that
+starts within `touch_m` of a wall (the drone already there) meets it only
+if it does not leave: its wall clearance must strictly increase, sample to
+sample, until it is out of `touch_m`; from there the ordinary rule applies.
+Along or into the wall it meets it at 0.0. The landing approach's sweep
+(`level_approach_clear`) lets a start inside its radius leave the same way.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import threading
 
 import numpy as np
 
+from adapters.drone_config import (
+    ADAPTER_CELL_M,
+    DWELL_CLEARANCE_M,
+    FOOTPRINT_RADIUS_M,
+    adapter_pass_clearance_m,
+)
 from adapters.ray_clearing import (
     MAX_CLEARING_RAYS as MAX_CLEARING_RAYS,
     MISS_WIDTH_M,
@@ -86,39 +105,69 @@ class CellSnapshot:
     """ObstacleCells' arrays at one instant, row-aligned and read-only:
     `keys` (sorted), `centres`, `misses`, `hits` (each cell's latest hit),
     `spans` (the lowest and highest hit heights each cell has held since it
-    was added: its conservative height evidence, review r1 M1)."""
+    was added: its conservative height evidence, review r1 M1), `extents`
+    (the horizontal box, x and y lowest then highest, of those hits: what a
+    carve must hold whole, lane drone-door)."""
 
     keys: np.ndarray
     centres: np.ndarray
     misses: np.ndarray
     hits: np.ndarray
     spans: np.ndarray
+    extents: np.ndarray
 
     @classmethod
-    def of(cls, keys, centres, misses, hits, spans) -> "CellSnapshot":
-        arrays = [np.array(a) for a in (keys, centres, misses, hits, spans)]
+    def of(cls, keys, centres, misses, hits, spans, extents) -> "CellSnapshot":
+        arrays = [np.array(a) for a in (keys, centres, misses, hits, spans, extents)]
         for array in arrays:
             array.setflags(write=False)
         return cls(*arrays)
 
 
+# A cell carved out of the space the drone's body flew through comes back
+# once this many separate scans have hit it again (lane drone-door).
+READMIT_SCANS = 2
+# A carve spans one odometry step at most this long: a longer one is a jump
+# (a reset), not a flight.
+MAX_CARVE_STEP_M = 1.0
+
+
 class ObstacleCells:
     """The lidar's hits as 0.2 m cells, cleared by the rays that pass
     through them (adapters/ray_clearing.py): a robot that parks and leaves
-    is not a wall for the rest of the flight."""
+    is not a wall for the rest of the flight.
+
+    Traversed space is free (operator ruling after run drone-r7): `carve`
+    removes the cells whose stored hit lies in the space the drone's
+    physical body swept between two of its own odometry poses, and hides
+    their key until READMIT_SCANS separate scans have hit it again, so a
+    real obstacle that moves in (a peer, a closing door) still appears. In
+    drone-r7 returns smeared into the free gateway during a high-attitude
+    pass wrapped the drone's later hover point."""
 
     def __init__(
-        self, cell_m: float = 0.2, radius_m: float = 20.0, height_m: float = 10.0
+        self,
+        cell_m: float = ADAPTER_CELL_M,
+        radius_m: float = 20.0,
+        height_m: float = 10.0,
     ) -> None:
         self.cell_m = cell_m
         self.radius_m = radius_m
         self.height_m = height_m
+        # Writers (scans, carves) may run on different threads.
+        self._write_lock = threading.Lock()
+        # Carved keys (sorted) and the scans that hit each since its carve.
+        self._carved = np.zeros(0, dtype=np.int64)
+        self._carved_hits = np.zeros(0, dtype=np.int64)
+        self.cells_carved = 0
+        self.cells_readmitted = 0
         self._state = CellSnapshot.of(
             np.zeros(0, dtype=np.int64),
             np.zeros((0, 3)),
             np.zeros(0, dtype=np.int64),
             np.zeros((0, 3)),
             np.zeros((0, 2)),
+            np.zeros((0, 4)),
         )
 
     def snapshot(self) -> "CellSnapshot":
@@ -147,18 +196,97 @@ class ObstacleCells:
     def _cells_of(self, points: np.ndarray) -> np.ndarray:
         return np.floor(points / self.cell_m).astype(np.int64)
 
+    def carve(self, start, end, radius_m: float, half_height_m: float) -> int:
+        """Remove the cells every hit of which lies within `radius_m`
+        horizontally of the drone's body flown from `start` to `end` (its
+        odometry positions, base_link at the body's centre) and within
+        `half_height_m` of the heights it flew at; hide their keys until
+        re-observed (READMIT_SCANS). A cell that also held a hit outside the
+        body keeps it all: nothing beyond the body is ever carved. Returns
+        how many it removed. A step longer than MAX_CARVE_STEP_M carves
+        nothing."""
+        a = np.asarray([float(v) for v in start], dtype=float)
+        b = np.asarray([float(v) for v in end], dtype=float)
+        if (
+            not (np.all(np.isfinite(a)) and np.all(np.isfinite(b)))
+            or float(np.linalg.norm(b - a)) > MAX_CARVE_STEP_M
+            or not radius_m > 0.0
+        ):
+            return 0
+        with self._write_lock:
+            state = self._state
+            hits = state.hits
+            if not len(hits):
+                return 0
+            low = np.minimum(a, b) - (radius_m, radius_m, half_height_m)
+            high = np.maximum(a, b) + (radius_m, radius_m, half_height_m)
+            box = state.extents
+            inside = (
+                (box[:, 0] >= low[0])
+                & (box[:, 1] >= low[1])
+                & (box[:, 2] <= high[0])
+                & (box[:, 3] <= high[1])
+                & (state.spans[:, 0] >= low[2])
+                & (state.spans[:, 1] <= high[2])
+            )
+            index = np.nonzero(inside)[0]
+            if not len(index):
+                return 0
+            ab = b[:2] - a[:2]
+            length2 = float(ab @ ab)
+            # The horizontal reach of the swept body is convex: a box whose
+            # four corners lie in it lies in it whole.
+            whole = np.ones(len(index), dtype=bool)
+            for cx, cy in ((0, 1), (0, 3), (2, 1), (2, 3)):
+                rel = np.column_stack([box[index, cx], box[index, cy]]) - a[:2]
+                t = np.clip(rel @ ab / length2, 0.0, 1.0) if length2 > 0.0 else 0.0
+                whole &= np.linalg.norm(rel - np.outer(t, ab), axis=1) <= radius_m
+            index = index[whole]
+            if not len(index):
+                return 0
+            keep = np.ones(len(state.keys), dtype=bool)
+            keep[index] = False
+            carved = state.keys[index]
+            self._carved, self._carved_hits = self._merge_carved(carved)
+            self._state = CellSnapshot.of(
+                state.keys[keep],
+                state.centres[keep],
+                state.misses[keep],
+                state.hits[keep],
+                state.spans[keep],
+                state.extents[keep],
+            )
+            self.cells_carved += len(carved)
+            return len(carved)
+
+    def _merge_carved(self, keys):
+        """The carved keys with `keys` added (or carved again: their count
+        of scans since restarts at zero)."""
+        old = ~_member(np.sort(keys), self._carved)
+        merged = np.concatenate([self._carved[old], keys])
+        counts = np.concatenate(
+            [self._carved_hits[old], np.zeros(len(keys), dtype=np.int64)]
+        )
+        order = np.argsort(merged, kind="stable")
+        return merged[order], counts[order]
+
     def add_points(self, points, sensor, rays=None) -> None:
         """Remember `points` (lidar hits, odometry frame) seen from
         `sensor`; count a miss for every remembered cell whose hit their
         rays pass (`rays`, cast_rays of the same points and sensor, cast
         here when not given), and clear those at RAY_MISSES_TO_CLEAR; forget
         cells more than radius_m from `sensor` horizontally or height_m
-        vertically."""
+        vertically. Hits in a carved cell count towards its re-admission
+        and are kept only once it is re-admitted."""
+        with self._write_lock:
+            self._add_points(points, sensor, rays)
+
+    def _add_points(self, points, sensor, rays) -> None:
         points = np.asarray(points, dtype=float).reshape(-1, 3)
         points = points[np.all(np.isfinite(points), axis=1)]
         state = self._state
         keys, misses, stored = state.keys, state.misses, state.hits
-        spans = state.spans
+        spans, extents = state.spans, state.extents
         if points.size:
             point_keys = self._encode(self._cells_of(points))
             order = np.argsort(point_keys, kind="stable")
@@ -168,13 +296,27 @@ class ObstacleCells:
             starts = np.nonzero(
                 np.concatenate([[True], sorted_keys[1:] != sorted_keys[:-1]])
             )[0]
-            heights = points[order][:, 2]
+            ordered = points[order]
+            heights = ordered[:, 2]
             hit_spans = np.column_stack(
                 [
                     np.minimum.reduceat(heights, starts),
                     np.maximum.reduceat(heights, starts),
                 ]
             )
+            hit_extents = np.column_stack(
+                [
+                    np.minimum.reduceat(ordered[:, 0], starts),
+                    np.minimum.reduceat(ordered[:, 1], starts),
+                    np.maximum.reduceat(ordered[:, 0], starts),
+                    np.maximum.reduceat(ordered[:, 1], starts),
+                ]
+            )
+            if len(self._carved):
+                hidden = self._readmit(hits)
+                hits, hit_points = hits[~hidden], hit_points[~hidden]
+                hit_spans = hit_spans[~hidden]
+                hit_extents = hit_extents[~hidden]
             # A cell hit now, or next to one hit now, takes no miss.
             hit_cells = (
                 np.column_stack(
@@ -216,27 +358,62 @@ class ObstacleCells:
             spans = spans.copy()
             spans[refreshed, 0] = np.minimum(spans[refreshed, 0], hit_spans[index, 0])
             spans[refreshed, 1] = np.maximum(spans[refreshed, 1], hit_spans[index, 1])
+            extents = extents.copy()
+            extents[refreshed, :2] = np.minimum(
+                extents[refreshed, :2], hit_extents[index, :2]
+            )
+            extents[refreshed, 2:] = np.maximum(
+                extents[refreshed, 2:], hit_extents[index, 2:]
+            )
             cleared = misses >= RAY_MISSES_TO_CLEAR
             keys, misses = keys[~cleared], misses[~cleared]
             stored, spans = stored[~cleared], spans[~cleared]
+            extents = extents[~cleared]
             new = ~_member(keys, hits)
             keys = np.concatenate([keys, hits[new]])
             misses = np.concatenate([misses, np.zeros(int(new.sum()), dtype=np.int64)])
             stored = np.vstack([stored, hit_points[new]])
             spans = np.vstack([spans, hit_spans[new]])
+            extents = np.vstack([extents, hit_extents[new]])
             order = np.argsort(keys)
             keys, misses = keys[order], misses[order]
-            stored, spans = stored[order], spans[order]
+            stored, spans, extents = stored[order], spans[order], extents[order]
         centres = self._decode(keys)
         sx, sy, sz = (float(v) for v in sensor)
         keep = (np.hypot(centres[:, 0] - sx, centres[:, 1] - sy) <= self.radius_m) & (
             np.abs(centres[:, 2] - sz) <= self.height_m
         )
+        if len(self._carved):
+            carved = self._decode(self._carved)
+            near = (np.hypot(carved[:, 0] - sx, carved[:, 1] - sy) <= self.radius_m) & (
+                np.abs(carved[:, 2] - sz) <= self.height_m
+            )
+            self._carved = self._carved[near]
+            self._carved_hits = self._carved_hits[near]
         # Published in one assignment: a reader sees the old or the new
         # snapshot, never a mix.
         self._state = CellSnapshot.of(
-            keys[keep], centres[keep], misses[keep], stored[keep], spans[keep]
+            keys[keep],
+            centres[keep],
+            misses[keep],
+            stored[keep],
+            spans[keep],
+            extents[keep],
         )
+
+    def _readmit(self, hits: np.ndarray) -> np.ndarray:
+        """Count this scan's hit keys (sorted, unique) against the carved
+        ones; re-admit those now hit READMIT_SCANS times. Returns which of
+        `hits` stay hidden."""
+        at = np.minimum(np.searchsorted(self._carved, hits), len(self._carved) - 1)
+        carved = self._carved[at] == hits
+        counts = self._carved_hits.copy()
+        counts[at[carved]] += 1
+        back = counts >= READMIT_SCANS
+        self.cells_readmitted += int(np.count_nonzero(back))
+        hidden = carved & ~back[at]
+        self._carved, self._carved_hits = self._carved[~back], counts[~back]
+        return hidden
 
     def near(self, x: float, y: float, z: float, radius_m: float, slab_m: float):
         """Cell centres within `radius_m` horizontally and `slab_m`
@@ -325,15 +502,18 @@ def _arc_positions(points: np.ndarray, polyline: np.ndarray, arcs: np.ndarray):
 def clear_route(
     waypoints,
     cells: "ObstacleCells",
-    clearance_m: float = 1.0,
+    clearance_m: float = DWELL_CLEARANCE_M,
     *,
+    pass_m: float | None = None,
     route=None,
     keep_endpoint: bool = False,
     clamp=None,
     step_m: float = 0.1,
     slab_m: float = 0.5,
 ) -> RouteClearance:
-    """`waypoints` (EGO goals) clear of `cells`, as described above. `route`
+    """`waypoints` (EGO goals) clear of `cells`, as described above:
+    `clearance_m` for the last goal (where the drone dwells), `pass_m`
+    (WALL_TOUCH_M by default) for the goals it passes. `route`
     is the planned path the goals lie on, from the drone to the last goal
     (MGG's path, as planned); without it, the goals themselves. `clamp`
     (a point -> point function, the scouting height band) is applied to a
@@ -365,6 +545,8 @@ def clear_route(
 
     def clear(values):
         return values >= clearance_m - _TOLERANCE_M
+
+    passing_m = WALL_TOUCH_M if pass_m is None else pass_m
 
     at_goals = _clearances(goals, near, slab_m)
     final_point = tuple(float(v) for v in goals[-1])
@@ -418,7 +600,7 @@ def clear_route(
     for index in range(len(goals) - 1):
         if math.isfinite(end_arc) and positions[index] >= end_arc - _TOLERANCE_M:
             cut += 1
-        elif not clear(at_goals[index]):
+        elif not at_goals[index] >= passing_m - _TOLERANCE_M:
             dropped += 1
         else:
             kept.append(tuple(float(v) for v in goals[index]))
@@ -430,9 +612,12 @@ def clear_route(
 
 
 # A path within this of a cell centre runs into what the cell holds: the
-# 0.2 m cells' own size, so one cell missing from a wall's lidar hits (their
+# footprint budget rounded down to the 0.2 m cells (adapters/drone_config),
+# the cells' own size, so one cell missing from a wall's lidar hits (their
 # spacing then 0.4 m) still meets the path within it.
-WALL_TOUCH_M = 0.2
+WALL_TOUCH_M = adapter_pass_clearance_m(FOOTPRINT_RADIUS_M)
+# A departure's wall clearance must grow by more than this per sample.
+_DEPARTURE_GROWTH_M = 1e-6
 # A wall is there both at the path's height (within WALL_LEVEL_M) and above
 # it (up to WALL_ABOVE_M): a ledge or floor under the path has no cell above
 # it, a ceiling over it none at its height. Both flown over or under.
@@ -453,6 +638,48 @@ def _resampled(polyline: np.ndarray, step_m: float):
     return np.asarray(points), np.asarray(arcs)
 
 
+def _wall_clearances(points: np.ndarray, centres: np.ndarray, reach_m: float):
+    """Per point, how far it is from a wall: the larger of its horizontal
+    distances to the nearest cell at its height (within WALL_LEVEL_M) and to
+    the nearest above it (up to WALL_ABOVE_M), cells gathered within
+    `reach_m` of the points; inf with none. A point is within `touch_m` of a
+    wall exactly when this is."""
+    low = points.min(axis=0) - (reach_m, reach_m, WALL_LEVEL_M)
+    high = points.max(axis=0) + (reach_m, reach_m, WALL_ABOVE_M)
+    near = centres[np.all((centres >= low) & (centres <= high), axis=1)]
+    level = _clearances(points, near, WALL_LEVEL_M)
+    half = (WALL_ABOVE_M - WALL_LEVEL_M) / 2.0
+    lifted = points + (0.0, 0.0, WALL_LEVEL_M + half)
+    above = _clearances(lifted, near, half)
+    return np.maximum(level, above)
+
+
+def _departs(start, direction, centres, touch_m) -> bool:
+    """Whether moving from `start` along `direction` strictly increases,
+    from the outset, the horizontal distance to every cell within `touch_m`
+    of it in the wall slabs: a point's distance is convex along a line, so
+    a positive initial derivative means it increases throughout (MGG's
+    aerial root recovery uses the same test on its voxels)."""
+    near = centres[
+        (centres[:, 2] >= start[2] - WALL_LEVEL_M)
+        & (centres[:, 2] <= start[2] + WALL_ABOVE_M)
+        & (np.hypot(centres[:, 0] - start[0], centres[:, 1] - start[1]) <= touch_m)
+    ]
+    away = (start[:2] - near[:, :2]) @ direction[:2]
+    return bool(np.all(away > _DEPARTURE_GROWTH_M))
+
+
+def wall_clearance_at(point, cells: "ObstacleCells", reach_m: float = 2.0) -> float:
+    """`point`'s wall clearance (_wall_clearances); inf beyond `reach_m`."""
+    centres = cells.snapshot().centres
+    if not len(centres):
+        return math.inf
+    value = _wall_clearances(
+        np.asarray([tuple(float(v) for v in point)], dtype=float), centres, reach_m
+    )[0]
+    return float(value) if value <= reach_m else math.inf
+
+
 def first_wall_crossing(
     route,
     cells: "ObstacleCells",
@@ -462,21 +689,31 @@ def first_wall_crossing(
 ) -> float | None:
     """The arc length along `route` (a polyline) of its first point within
     `touch_m` horizontally of seen cells both at its height and above it (a
-    wall, not a floor or ceiling); None if it meets none."""
+    wall, not a floor or ceiling); None if it meets none. A route starting
+    within `touch_m` of a wall is out of it only once its wall clearance has
+    strictly increased, sample to sample, to beyond `touch_m` (the departure
+    rule); one that does not leave so meets the wall at 0.0."""
     polyline = np.asarray([tuple(float(v) for v in p) for p in route], dtype=float)
     centres = cells.snapshot().centres  # one snapshot (review r2 M1)
     if len(polyline) < 2 or not len(centres):
         return None
     points, arcs = _resampled(polyline, step_m)
-    low = points.min(axis=0) - (touch_m, touch_m, WALL_LEVEL_M)
-    high = points.max(axis=0) + (touch_m, touch_m, WALL_ABOVE_M)
-    near = centres[np.all((centres >= low) & (centres <= high), axis=1)]
-    level = _clearances(points, near, WALL_LEVEL_M) <= touch_m
-    half = (WALL_ABOVE_M - WALL_LEVEL_M) / 2.0
-    lifted = points + (0.0, 0.0, WALL_LEVEL_M + half)
-    above = _clearances(lifted, near, half) <= touch_m
-    touching = np.nonzero(level & above)[0]
-    return float(arcs[touching[0]]) if len(touching) else None
+    # Clearances up to just past touch_m are needed: a departure is judged
+    # by how they grow inside it.
+    clearance = _wall_clearances(points, centres, touch_m + step_m)
+    touching = clearance <= touch_m
+    first = 0
+    if touching[0]:
+        outside = np.nonzero(~touching)[0]
+        if not len(outside):
+            return 0.0
+        first = int(outside[0])
+        if not _departs(points[0], points[1] - points[0], centres, touch_m):
+            return 0.0  # along or into the wall it starts beside
+        if not np.all(np.diff(clearance[: first + 1]) > _DEPARTURE_GROWTH_M):
+            return 0.0  # it meets another on its way out
+    later = np.nonzero(touching[first:])[0]
+    return float(arcs[first + later[0]]) if len(later) else None
 
 
 def cut_route(waypoints, route, end_arc: float):
@@ -530,9 +767,9 @@ def takeoff_space_clear(
     return not bool(np.any(near))
 
 
-# Extra clearance around the conservative planning footprint, not the
-# physical collision body's radius or an EGO/MGG voxel-inflation distance.
-# A landing approach also keeps the underside this far above obstacles.
+# A landing approach keeps the drone's underside this far above obstacles,
+# and its top this far below them (vertical only: horizontally it keeps the
+# footprint budget, adapters/drone_config, with no margin on top).
 APPROACH_MARGIN_M = 0.2
 
 
@@ -543,18 +780,17 @@ def level_approach_clear(
     radius_m,
     below_m,
     above_m,
-    *,
-    footprint_radius_m: float | None = None,
 ) -> bool:
     """No point within `radius_m` horizontally of the straight segment from
     `start` (x, y, z) to `end_xy`, between `below_m` under and `above_m`
     over the start's height: the space a level flight there sweeps.
 
-    Only the extra start clearance margin may overlap a return: departure
-    must strictly increase its distance from the outset and end outside the
-    margin. The planning footprint itself is NEVER exempt (nor are unknown
-    voxels assumed free). This checks observed points, not inflated voxels
-    or the simulator's physical collision cylinder.
+    The departure rule (lane drone-door): a return already within
+    `radius_m` of the start is passed if the flight strictly moves away
+    from it from the outset (its distance, convex along the segment, then
+    increases throughout) and ends outside `radius_m` of it. This checks
+    observed points, not inflated voxels or the simulator's physical
+    collision cylinder; nothing unobserved is assumed free.
     """
     if points is None:
         return True
@@ -576,14 +812,11 @@ def level_approach_clear(
     )
     distance = np.linalg.norm(candidates - (a + t[:, None] * ab), axis=1)
     blocked = distance <= radius_m
-    if footprint_radius_m is not None and 0 < footprint_radius_m <= radius_m:
-        start_distance = np.linalg.norm(candidates - a, axis=1)
-        end_distance = np.linalg.norm(candidates - (a + ab), axis=1)
-        outward_margin = (
-            (start_distance > footprint_radius_m)
-            & (start_distance <= radius_m)
-            & (((candidates - a) @ ab) < 0.0)
-            & (end_distance > radius_m)
-        )
-        blocked &= ~outward_margin
-    return not bool(np.any(blocked))
+    start_distance = np.linalg.norm(candidates - a, axis=1)
+    end_distance = np.linalg.norm(candidates - (a + ab), axis=1)
+    leaving = (
+        (start_distance <= radius_m)
+        & (((candidates - a) @ ab) < 0.0)
+        & (end_distance > radius_m)
+    )
+    return not bool(np.any(blocked & ~leaving))

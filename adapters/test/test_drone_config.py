@@ -286,3 +286,19 @@ def test_no_plan_deadlines_are_configurable_and_positive_finite():
         for value in (0, -1, float("inf"), float("nan")):
             with pytest.raises(ValueError, match=name):
                 DroneConfig(**{name: value})
+
+
+def test_traversed_space_free_is_one_switch_on_by_default():
+    """Lane drone-door: the carve of the space the drone's body flew
+    through (drone_clearance.ObstacleCells.carve) is on unless a session
+    turns it off."""
+    assert DroneConfig().traversed_space_free is True
+    for value in (True, False):
+        cfg = DroneConfig.from_session(
+            {"drone": {"traversed_space_free": value}}, FLIGHT, 0.354, 0.125
+        )
+        assert cfg.traversed_space_free is value
+    with pytest.raises(ValueError, match="traversed_space_free"):
+        DroneConfig.from_session(
+            {"drone": {"traversed_space_free": "no"}}, FLIGHT, 0.354, 0.125
+        )
