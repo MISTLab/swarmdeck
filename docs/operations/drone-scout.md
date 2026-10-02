@@ -954,7 +954,7 @@ starts, and the drone landed with its reserve used. Operator policy since:
 
   | Layer | Before | Now |
   |---|---|---|
-  | MGG aerial body | 0.5 x 0.5 box + 0.05 extension, its component-frame AABB (0.715 m at 0.38 rad) | the 0.5 x 0.5 square the footprint circumscribes (half-size r/sqrt 2), no extension, swept exactly on MGG's map grid |
+  | MGG aerial sweep | 0.5 x 0.5 box + 0.05 extension, its component-frame AABB (0.715 m at 0.38 rad) | budget square contained by a 0.600001 m run-policy sweep, no extension, swept exactly on MGG's map grid |
   | EGO `grid_map/obstacles_inflation` | 0.25 (three 0.1 m cells) | floor(r / 0.1) x 0.1 = 0.3 (three cells) |
   | Adapter wall touch (`WALL_TOUCH_M`), goals passed | 0.2 m; goals passed dropped under 1 m | floor(r / 0.2) x 0.2 = 0.2 m to cell centres, for both |
   | Adapter final-goal floor | 0.35 m (`AERIAL_PEER_MARGIN_M`) | r (0.354 m) |
@@ -970,12 +970,17 @@ starts, and the drone landed with its reserve used. Operator policy since:
   near-rotationally-symmetric physical body fits at any yaw. Occupied 0.2 m
   voxel cubes can still close an oblique 0.9 m door: no arbitrary-angle
   pass-through guarantee is claimed. The 1.2 m/30-degree fixture passes.
-  The approved box also admits an exactly aligned 0.6 m run (three fully
-  free voxels), about 0.05 m between box edge and voxel face; 0.6 m doors
-  at the three offset placements leave only two free voxels and are refused.
-  A 0.4 m free run cannot fit this body. Requiring four free voxels (0.8 m,
-  the full footprint diameter laterally) instead remains an operator policy
-  alternative: roughly half of 0.9 m grid placements would then be lost.
+  The physical square alone fits an exactly aligned 0.6 m run, but EGO's
+  three-cell inflation closes it. The shared system policy therefore requires
+  **four free 0.2 m voxels (0.8 m)**: `MIN_AERIAL_FREE_RUN_M` in drone_config,
+  checked against `2 * EGO inflation + 2 * EGO cells`. Configurations below
+  that capability are rejected. MGG's sweep width is just above 0.6 m
+  (0.600001 m, to exclude touching three-voxel runs), and the adapter checks
+  opposing wall faces as a backstop for exploration, navigation and return.
+  Single-wall departure remains at 0.2 m. Approximately half of grid-aligned
+  0.9 m door placements leave four free voxels and pass; the others leave
+  three and are refused. A future 0.1 m aerial grid could improve this, at
+  approximately 8x voxel storage for the same 3D extent; it is not implemented.
 - **Departure rule.** A drone inside the budget may leave it. A route that
   starts within the wall touch of seen cells is accepted only if it moves
   strictly away from every cell within it from the outset (a point's distance
@@ -990,14 +995,25 @@ starts, and the drone landed with its reserve used. Operator policy since:
   SDRGB1 decoding error (interleaved records instead of header, XYZ, RGBA).
   Correct returns show only the north pillar. Real hits are never erased
   merely because the drone flew nearby. Clearing rays use capture-stamped
-  `origin_odom`, paired by exact frame and stamp; absent origins keep hits
-  without clearing (`scan_clearing_skipped`). Stale capture poses (>0.1 s)
-  suppress odom-frame publication (`odom_cloud_skipped` in throttled logs),
-  not raw sensor-frame hits.
+  `origin_odom`, paired by exact frame and stamp. Each scan is fused once:
+  the bounded eight-entry/0.2 s reorder window waits for its origin; expiry
+  keeps obstacle hits without clearing or guessed-height ground fusion
+  (`scan_clearing_skipped`). Stale capture poses (>0.1 s) suppress only drone
+  odom-cloud publication (`odom_cloud_skipped` in throttled logs), not raw
+  sensor-frame hits or ground navigation/proximity scans.
 - **Run report.** `min_wall_clearance_m` (a flight counter: the nearest the
   drone came, airborne, to the centres of seen wall cells) is reported and
-  flagged under the budget: passing walls at the budget, the drone's
-  tracking error is what is left.
+  flagged below the matching **0.2 m centre-distance threshold**, not the
+  0.354 m physical footprint radius.
+- **Refusal evidence.** Sparse archived r7 keyframes have minimum clearance
+  0.259 m at sim 80.4; they do not reproduce the historical live 0.0 m
+  refusal. The regression's two-height noise column is explicitly synthetic.
+  Each wall refusal now logs offending cell centres, distances, hit-bearing
+  scan counts, consecutive misses, age since last fused hit and scan identity.
+  Four recent events retain up to 128 cells each inside a 2 m sphere. The
+  trial recorder deduplicates them into `obstacle_cells.jsonl`, capped at
+  4 MiB, and keeps only summaries in repeated robot-state records. Bursts
+  beyond the ring or the byte cap can lose evidence.
 
 ## Ray clearing in the drone's own maps
 
@@ -1075,7 +1091,12 @@ strictly outward trajectory bounded to inflation plus one cell (0.4 m).
 It stays inside the flight band, never intersects raw voxels, and retains
 peer collision checks. No map cells are erased. Its 3-second spline starts
 at actual odometry with zero velocity/acceleration, reports `EXEC_TRAJ`,
-and is rechecked by safety; untracked/blocked escapes yield after one attempt.
+and is rechecked by safety. Its endpoint is at least one full cell beyond
+its first safe sample, within the same 0.4 m total bound. There is at most
+one escape per accepted target, including after normal planning resumes;
+drifting back inside inflation yields rather than escaping again. Console
+logs say `INFLATED_ESCAPE`; only the external compatibility status remains
+`EXEC_TRAJ`. Untracked/blocked escapes also yield after one attempt.
 Otherwise an occupied actual odometry start publishes one hover and the
 latched FSM status `OCCUPIED_START`; no optimizer retries or nearest-free-cell
 teleportation follow. The adapter counts `occupied_starts`, cancels EGO and holds

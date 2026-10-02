@@ -16,3 +16,9 @@ then planar RGBA bytes, validating chunk hashes/counts/lengths. Each origin
 is transformed by the full capture pose, including the lidar mount. There
 is no traversed-space carve. These sparse archived keyframes are not a
 full-rate dump of the live adapter or EGO occupancy map.
+
+The minimum archived trajectory clearance near the pillar is 0.259 m at
+sim 80.4, outside the adapter's 0.2 m threshold: the exact live 0.0 m
+refusal cannot be reconstructed. `test_r7_pose_with_live_like_noise_cell`
+uses that real pose and cloud plus an explicitly synthetic two-height noise
+column. The fixture itself contains no synthetic noise.
