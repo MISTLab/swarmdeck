@@ -970,6 +970,12 @@ starts, and the drone landed with its reserve used. Operator policy since:
   near-rotationally-symmetric physical body fits at any yaw. Occupied 0.2 m
   voxel cubes can still close an oblique 0.9 m door: no arbitrary-angle
   pass-through guarantee is claimed. The 1.2 m/30-degree fixture passes.
+  The approved box also admits an exactly aligned 0.6 m run (three fully
+  free voxels), about 0.05 m between box edge and voxel face; 0.6 m doors
+  at the three offset placements leave only two free voxels and are refused.
+  A 0.4 m free run cannot fit this body. Requiring four free voxels (0.8 m,
+  the full footprint diameter laterally) instead remains an operator policy
+  alternative: roughly half of 0.9 m grid placements would then be lost.
 - **Departure rule.** A drone inside the budget may leave it. A route that
   starts within the wall touch of seen cells is accepted only if it moves
   strictly away from every cell within it from the outset (a point's distance
