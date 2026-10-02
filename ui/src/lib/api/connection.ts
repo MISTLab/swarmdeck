@@ -1,4 +1,5 @@
 import type { ClientMessage, ServerMessage, Point } from '$lib/types/protocol';
+import { commandOutcomeAlert } from './commandOutcome';
 import { fleet } from '$lib/stores/fleet.svelte';
 import { mapStore } from '$lib/stores/mapstore.svelte';
 import { session } from '$lib/stores/session.svelte';
@@ -24,6 +25,15 @@ const FORCE_MOCK = MOCK_PARAM !== null && MOCK_PARAM !== '0';
 const MOCK_ROBOTS = Number(new URLSearchParams(location.search).get('robots') ?? 4);
 
 let ws: WebSocket | null = null;
+let commandSequence = 0;
+const commandTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const observedCommands = new Set(['start_explore', 'stop_explore', 'drive', 'return_home', 'flight_command', 'stop_all', 'cancel_goal']);
+
+function localCommandOutcome(command: string, robotId: string, reason: string, commandId = 'local') {
+  session.addAlert(commandOutcomeAlert({ type: 'command_result', command_id: commandId,
+    command, robot_id: robotId, outcome: 'not_delivered', reason }));
+}
+
 let mock: MockFleet | null = null;
 let retry = 0;
 let retryTimer: number | null = null;
@@ -178,13 +188,9 @@ function dispatch(msg: ServerMessage) {
       session.addDetection(msg.detection);
       break;
     case 'command_result':
-      session.addAlert({
-        id: `command_${msg.robot_id}_${msg.command}`,
-        level: msg.outcome === 'accepted' ? 'info' : 'warn', kind: 'fault',
-        robot_id: msg.robot_id || null,
-        message: `${msg.command}: ${msg.outcome.replace('_', ' ')} — ${msg.reason}`,
-        t_wall: Date.now() / 1000, acknowledged: false
-      });
+      clearTimeout(commandTimers.get(msg.command_id));
+      commandTimers.delete(msg.command_id);
+      session.addAlert(commandOutcomeAlert(msg));
       break;
     case 'alert':
       session.addAlert(msg.alert);
@@ -296,12 +302,18 @@ function send(msg: ClientMessage) {
 
 /** THE chokepoint. Nothing else in the UI may talk to the backend. */
 export function sendAction(msg: ClientMessage) {
-  if (!mock && ws?.readyState !== WebSocket.OPEN &&
-      ['start_explore', 'stop_explore', 'drive', 'return_home', 'flight_command'].includes(msg.type)) {
-    session.addAlert({ id: 'command_not_delivered', level: 'warn', kind: 'fault',
-      robot_id: 'robot_id' in msg ? msg.robot_id : null,
-      message: `${msg.type}: not delivered — dashboard is disconnected`,
-      t_wall: Date.now() / 1000, acknowledged: false });
+  if (!mock && observedCommands.has(msg.type)) {
+    const robotId = 'robot_id' in msg ? msg.robot_id : '';
+    if (ws?.readyState !== WebSocket.OPEN) {
+      localCommandOutcome(msg.type, robotId, 'dashboard is disconnected');
+      return;
+    }
+    const commandId = `${Date.now()}-${++commandSequence}`;
+    commandTimers.set(commandId, setTimeout(() => {
+      commandTimers.delete(commandId);
+      localCommandOutcome(msg.type, robotId, 'no acknowledgement within 15 s; delivery unconfirmed', commandId);
+    }, 15_000));
+    send({ ...msg, command_id: commandId } as ClientMessage);
     return;
   }
   send(msg);
@@ -316,7 +328,10 @@ export const actions = {
   },
   /** Start or stop exploration on one robot; the rest of the fleet is untouched. */
   exploreRobot(robotId: string, enabled: boolean) {
-    if (!fleet.can(robotId, 'explore')) return;
+    if (!fleet.can(robotId, 'explore')) {
+      localCommandOutcome('start_explore', robotId, 'robot does not support exploration');
+      return;
+    }
     sendAction({ type: enabled ? 'start_explore' : 'stop_explore', robot_id: robotId });
   },
   cancelGoal(robotId: string) {
@@ -328,7 +343,10 @@ export const actions = {
   },
   /** `vertical` (m/s, up positive) is a drone's Move up / Move down; ground robots leave it out. */
   drive(robotId: string, linear: number, angular: number, vertical?: number) {
-    if (!fleet.isEnabled(robotId)) return;
+    if (!fleet.isEnabled(robotId)) {
+      localCommandOutcome('drive', robotId, 'robot is disabled');
+      return;
+    }
     const payload = vertical === undefined ? { linear, angular } : { linear, angular, vertical };
     sendAction({ type: 'drive', robot_id: robotId, payload });
   },

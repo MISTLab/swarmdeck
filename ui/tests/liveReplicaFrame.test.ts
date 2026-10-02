@@ -150,3 +150,16 @@ test('a live frame appearing or being dropped is reported', () => {
   assert.equal(liveRegistrationChanged(live, null), true);
   assert.equal(liveRegistrationChanged(null, null), false);
 });
+
+test('goal refusal displays the server reason, not a telemetry error code', async () => {
+  const previous = globalThis.fetch;
+  globalThis.fetch = async () => new Response(JSON.stringify({ detail: 'mapping authority missing or stale' }), { status: 409 });
+  try {
+    await assert.rejects(postLiveReplicaGoal(
+      { scope: 'robot', robotId: 'robot-a', sessionId: session, componentId: component },
+      'robot-a', [2, 7], { x: 1, y: 2, z: 1, yaw: 0 }, undefined, true
+    ), /mapping authority missing or stale/);
+  } finally {
+    globalThis.fetch = previous;
+  }
+});

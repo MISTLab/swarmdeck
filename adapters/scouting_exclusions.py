@@ -65,6 +65,9 @@ class ScoutingExclusions:
                 (d, until) for d, until in self.sites if until > now and d != disc
             )
             self.sites = (*live, (disc, now + ttl_s))[-max(1, int(limit)) :]
+            self.replan_until = (
+                max(until for _, until in self.sites) + SCOUTING_REPLAN_GRACE_S
+            )
             if self.timer is None:
                 self.timer = self.bridge.node.create_timer(0.2, self.tick)
             self.tick()

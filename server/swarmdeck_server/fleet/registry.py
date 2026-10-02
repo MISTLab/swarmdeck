@@ -518,6 +518,12 @@ class Registry:
                 # A newer operator motion command supersedes an earlier stop.
                 robot.stop_sent_at = None
             return True
+        except asyncio.CancelledError:
+            pending = self._command_acks.pop(key, None)
+            if pending:
+                pending[0].cancel()
+            await refused("command superseded; delivery unconfirmed")
+            raise
         except Exception as exc:
             pending = self._command_acks.pop(key, None)
             if pending:

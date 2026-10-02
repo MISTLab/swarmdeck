@@ -352,7 +352,13 @@ def test_robot_goal_sends_the_goal_as_given(fleet):
     assert command["objective"] == "navigate"
     assert command["goal"] == {"x": 2.0, "y": -3.0, "yaw": 0.5, "z": 1.25}
     assert command["explore_if_unknown"] is True
-    assert response.json() == {"ok": True, "robot_id": "r0", "goal": command["goal"]}
+    assert response.json() == {
+        "ok": True,
+        "robot_id": "r0",
+        "goal": command["goal"],
+        "command_id": command["command_id"],
+        "outcome": "sent",
+    }
     assert registry.robots["r0"].goal == command["goal"]
 
 

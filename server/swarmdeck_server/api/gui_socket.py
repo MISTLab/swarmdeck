@@ -200,6 +200,7 @@ async def _handle_gui_message(msg: dict[str, Any], source: Any = None) -> None:
 
     if kind == "return_home":
         if not state.registry.can(rid, "plan_objective"):
+            await refuse("Robot does not support plan_objective")
             await state.raise_alert(
                 f"objective_unavailable_{rid}",
                 "warn",
@@ -307,7 +308,10 @@ async def _handle_gui_message(msg: dict[str, Any], source: Any = None) -> None:
                 for robot_id in targets
             }
 
+            attempted = set()
+
             async def send_explore(robot_id: str) -> bool:
+                attempted.add(robot_id)
                 robot = state.registry.robots.get(robot_id)
                 if robot is None or robot.command_generation != generations[robot_id]:
                     await report(
@@ -412,6 +416,21 @@ async def _handle_gui_message(msg: dict[str, Any], source: Any = None) -> None:
                 # robot remains queued: a blocked drone send must be cancelled
                 # by Stop All, reset or a superseding Explore, not outlive it.
                 state._departure_task = asyncio.create_task(depart())
+                command_id = current_command.get()
+
+                def departure_done(task):
+                    if task.cancelled():
+                        reason = "queued exploration superseded before departure"
+                    elif task.exception() is not None:
+                        reason = f"departure failed: {task.exception()}"
+                    else:
+                        return
+                    for robot_id in set(targets) - attempted:
+                        asyncio.create_task(
+                            report(robot_id, command_id, kind, "not_delivered", reason)
+                        )
+
+                state._departure_task.add_done_callback(departure_done)
                 undelivered = []
             else:
                 undelivered = [

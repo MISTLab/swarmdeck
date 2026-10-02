@@ -953,16 +953,59 @@ def test_a_refused_or_malformed_operator_command_still_bumps_it(msg):
 
 def test_explore_refusal_has_correlated_terminal_outcome():
     bridge = SimpleNamespace(
-        id="drone", exploration=SimpleNamespace(active=False, start=lambda: "MGG unavailable"),
+        id="drone",
+        exploration=SimpleNamespace(active=False, start=lambda: "MGG unavailable"),
     )
     results = []
 
     async def run():
         async def send(msg):
             results.append(msg)
-        await dispatch_command(bridge, {"type": "explore", "enabled": True, "command_id": "click-1"}, asyncio.get_running_loop(), send)
+
+        await dispatch_command(
+            bridge,
+            {"type": "explore", "enabled": True, "command_id": "click-1"},
+            asyncio.get_running_loop(),
+            send,
+        )
 
     asyncio.run(run())
     assert results[-1]["command_id"] == "click-1"
     assert results[-1]["outcome"] == "refused"
     assert "MGG unavailable" in results[-1]["reason"]
+
+
+def test_map_epoch_recheck_is_a_visible_refusal():
+    from unittest.mock import Mock
+
+    current = {"mission_id": "m", "robot_map_epoch": 0, "run_id": "r"}
+    reader = Mock()
+    reader.current.side_effect = [current, None]
+    exploration = SimpleNamespace(active=False, start=Mock())
+    bridge = SimpleNamespace(
+        id="drone", exploration=exploration, _mapping_authority=reader
+    )
+    results = []
+
+    async def run():
+        async def send(result):
+            results.append(result)
+
+        await dispatch_command(
+            bridge,
+            {
+                "type": "explore",
+                "enabled": True,
+                "command_id": "race",
+                "mission_id": "m",
+                "robot_map_epoch": 0,
+                "map_run_id": "r",
+            },
+            asyncio.get_running_loop(),
+            send,
+        )
+
+    asyncio.run(run())
+    exploration.start.assert_not_called()
+    assert results[-1]["outcome"] == "refused"
+    assert "epoch changed during Explore" in results[-1]["reason"]

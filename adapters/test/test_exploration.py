@@ -2912,6 +2912,7 @@ def test_scouting_expiry_interrupts_no_path_backoff_and_extends_recovery(monkeyp
     explorer.controller_replan_deadline = 63.3
     explorer.controller_replan_due = math.inf
     explorer.awaiting_replan_path = True
+    bridge.robot_type = "drone"
     bridge._scouting_exclusions = NS(replan_state=lambda: (3, 75.0))
     monkeypatch.setattr("adapters.exploration.time.monotonic", lambda: 60.2)
     explorer._scouting_exclusions_tick()
@@ -2923,6 +2924,7 @@ def test_scouting_expiry_interrupts_no_path_backoff_and_extends_recovery(monkeyp
 
 def test_scouting_change_cannot_restart_an_operator_stopped_session():
     bridge, explorer = rig()
+    bridge.robot_type = "drone"
     bridge._scouting_exclusions = NS(replan_state=lambda: (3, 75.0))
     explorer._scouting_exclusions_tick()
     explorer.replan_client.call_async.assert_not_called()

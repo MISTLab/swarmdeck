@@ -7997,3 +7997,57 @@ def test_operator_takeover_keeps_battery_safety(
         a.code == alert for a in bridge.supervisor.alerts()
     )
     bridge._request_start.assert_not_called()
+
+
+@pytest.mark.parametrize("goal_with_explore", [False, True])
+def test_takeover_then_operator_handback_starts_real_exploration(
+    drone_module, sim_module, monkeypatch, goal_with_explore
+):
+    from adapters.test.test_objective_planning import Response, response_for
+
+    def unreachable(request, _count):
+        return response_for(
+            request,
+            status=Response.UNREACHABLE,
+            reason="goal cannot be linked to the global graph",
+        )
+
+    bridge, requests, current, _navigate = flying_drone_with_objective_planner(
+        drone_module, sim_module, monkeypatch, respond=unreachable
+    )
+    toward_goal = with_goal_exploration(bridge)
+    exploration = bridge.exploration
+    exploration.stop(status="blocked")
+    bridge._blocked_retry.retries = 2
+    bridge._flight_tick()
+    assert "exploration_blocked" in [a.code for a in bridge.supervisor.alerts()]
+    operator(bridge, {"type": "drive", "linear": 0, "angular": 0})
+    bridge._flight_tick()
+    assert not exploration.active
+    assert "exploration_blocked" not in [a.code for a in bridge.supervisor.alerts()]
+    pose_at(bridge, 1.0, 0.0, 1.3)
+    command = (
+        {
+            "type": "plan_objective",
+            "objective": "navigate",
+            "goal": {"x": 2.0, "y": 0.0, "z": 1.3},
+            "explore_if_unknown": True,
+        }
+        if goal_with_explore
+        else {"type": "explore", "enabled": True}
+    )
+    operator(
+        bridge,
+        {
+            **command,
+            "mission_id": current["mission_id"],
+            "robot_map_epoch": 0,
+            "map_run_id": "run-1",
+        },
+    )
+    assert exploration.active
+    assert bridge._blocked_retry.retries == 0
+    assert not bridge._teleop_in_progress()
+    assert toward_goal.active is goal_with_explore
+    assert bool(requests) is goal_with_explore
+    assert bridge.map_pose()["x"] == 1.0

@@ -1140,12 +1140,13 @@ class MggExploration:
         exclusion producer's lock. A set change never resumes a stopped
         session or replaces a controller-owned path.
         """
+        if getattr(self.bridge, "robot_type", None) not in ("drone", "iridia_drone"):
+            return
         exclusions = vars(self.bridge).get("_scouting_exclusions")
         if exclusions is None:
             return
         revision, until = exclusions.replan_state()
-        if revision == getattr(self, "_scouting_revision", None):
-            return
+        changed = revision != getattr(self, "_scouting_revision", None)
         self._scouting_revision = revision
         if not self.active or self.executing_plan is not None:
             return
@@ -1156,6 +1157,8 @@ class MggExploration:
             )
         elif getattr(self, "first_path_deadline", None) is not None:
             self.first_path_deadline = max(self.first_path_deadline, until)
+        if not changed:
+            return
         self.bridge.node.get_logger().info(
             f"[{self.bridge.id}] scouting exclusions revision {revision}: "
             f"requesting replacement now, recovery deadline {until:.3f}"

@@ -222,6 +222,11 @@ async def dispatch_command(bridge, msg, loop, send=None):
     token = _command_outcome.set(result)
     try:
         await _dispatch_command(bridge, msg, loop, send)
+    except asyncio.CancelledError:
+        result.update(
+            outcome="refused", reason="command cancelled before admission completed"
+        )
+        raise
     except Exception as exc:
         result.update(outcome="refused", reason=str(exc))
         raise
@@ -310,6 +315,13 @@ async def _dispatch_command(
         # Any operator command supersedes exploring toward a goal.
         goal_exploration.cancel()
     exploration = getattr(bridge, "exploration", None)
+    if exploration is None and kind == "explore":
+        _emit(
+            bridge,
+            "warning",
+            "Exploration refused: no exploration controller configured",
+        )
+        return
     if exploration is not None:
         if kind == "explore":
             if msg.get("enabled") is True:

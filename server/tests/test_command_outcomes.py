@@ -90,3 +90,39 @@ def test_explore_on_delivery_failure_alerts(outcomes, monkeypatch):
     assert any(
         "did not reach drone" in m.get("alert", {}).get("message", "") for m in outcomes
     )
+
+
+def test_unacknowledged_send_reports_delivery_uncertainty(outcomes):
+    registry = Registry()
+
+    async def send(msg):
+        pass
+
+    registry.hello({"robot_id": "drone"}, SimpleNamespace(send_json=send))
+
+    async def run():
+        await registry.send("drone", {"type": "explore", "enabled": True})
+        timer, _command = next(iter(registry._command_acks.values()))
+        expire = timer._callback
+        timer.cancel()
+        expire()  # deterministic expiry, without a 10 s sleep
+        await asyncio.sleep(0)
+
+    asyncio.run(run())
+    assert outcomes[-1]["outcome"] == "not_delivered"
+    assert "unconfirmed" in outcomes[-1]["reason"]
+    assert not registry._command_acks
+
+
+def test_cancelled_send_is_not_accepted(outcomes):
+    registry = Registry()
+
+    async def send(msg):
+        raise asyncio.CancelledError
+
+    registry.hello({"robot_id": "drone"}, SimpleNamespace(send_json=send))
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(registry.send("drone", {"type": "explore", "enabled": True}))
+    assert outcomes[-1]["outcome"] == "not_delivered"
+    assert "superseded" in outcomes[-1]["reason"]
+    assert not registry._command_acks

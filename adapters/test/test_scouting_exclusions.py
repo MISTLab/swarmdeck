@@ -150,3 +150,16 @@ def test_two_expiring_discs_publish_a_replan_revision_and_bounded_grace(fleet):
     now[0] += 1
     exclusions.tick()
     assert exclusions.replan_state() == (next_revision, deadline)
+
+
+def test_refreshing_same_disc_moves_expiry_budget_without_replanning_geometry(fleet):
+    from adapters.scouting_exclusions import ScoutingExclusions
+
+    now, (a, _) = fleet
+    exclusions = ScoutingExclusions(a[0].bridge)
+    exclusions.clock = lambda: now[0]
+    exclusions.record_failed_site((1, 2, 3), 1.5, "r0/odom", 60)
+    revision, deadline = exclusions.replan_state()
+    now[0] += 10
+    exclusions.record_failed_site((1, 2, 3), 1.5, "r0/odom", 60)
+    assert exclusions.replan_state() == (revision, deadline + 10)

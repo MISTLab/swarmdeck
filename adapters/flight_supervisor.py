@@ -71,7 +71,7 @@ The supervisor decides; the bridge carries out the actions it returns. No ROS.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 
 from adapters.drone_battery import (
@@ -156,7 +156,7 @@ class StartExploration:
 
 @dataclass(frozen=True)
 class FlyHome:
-    pass
+    reason: str = field(default="return route retry", compare=False)
 
 
 @dataclass(frozen=True)
@@ -536,7 +536,7 @@ class FlightSupervisor:
             "warn",
             f"Exploration blocked after its retries ({why}): returning home",
         )
-        return [StopExploration(), LeaveFleet(), FlyHome()]
+        return [StopExploration(), LeaveFleet(), FlyHome(f"blocked exploration: {why}")]
 
     def stop(self, inputs: FlightInputs):
         """Hover in place. Never cuts the motors. Ends an operator task.
@@ -625,7 +625,9 @@ class FlightSupervisor:
         )
         if self._return_attempts == 1 or progressed:
             self._return_retry_at = None
-            when, actions = "retrying now", [FlyHome()]
+            when, actions = "retrying now", [
+                FlyHome("route home failed; immediate retry")
+            ]
         else:
             self._return_retry_at = inputs.now + RETURN_RETRY_BACKOFF_S
             when, actions = f"retrying in {RETURN_RETRY_BACKOFF_S:.0f} s", []
@@ -840,7 +842,11 @@ class FlightSupervisor:
                 f"{needed}, plus {self.config.battery.return_slack_s:.0f} s "
                 f"slack){abandoned}",
             )
-            return [StopExploration(), LeaveFleet(), FlyHome()]
+            return [
+                StopExploration(),
+                LeaveFleet(),
+                FlyHome("low battery return budget"),
+            ]
         return []
 
     # ------------------------------------------------------- EGO-Planner
@@ -937,7 +943,9 @@ class FlightSupervisor:
             no_plan_return = self._no_plan_return
             self._begin_return()
             self._no_plan_return = no_plan_return
-            then, actions = "resuming the return home with a fresh route", [FlyHome()]
+            then, actions = "resuming the return home with a fresh route", [
+                FlyHome("EGO recovered; resume return")
+            ]
         elif state == FLYING and resume == "explore":
             then, actions = "resuming exploration with a fresh plan", [
                 StartExploration()
@@ -1084,7 +1092,7 @@ class FlightSupervisor:
                 and inputs.now >= self._return_retry_at
             ):
                 self._return_retry_at = None
-                actions.append(FlyHome())
+                actions.append(FlyHome("no safe landing site; return retry"))
             return actions
         if site is not None and site.safe:
             away_s = self._away_needed_s(inputs, site)
@@ -1106,7 +1114,7 @@ class FlightSupervisor:
             self._clear("no_landing_site")
         if self._return_retry_at is not None and inputs.now >= self._return_retry_at:
             self._return_retry_at = None
-            return [FlyHome()]
+            return [FlyHome("return retry backoff elapsed")]
         return []
 
     def _budget_s(self) -> float:
@@ -1163,7 +1171,7 @@ class FlightSupervisor:
         # Back to the return: its route home is asked for again, and the
         # next tick lands at another site if one is still due.
         self._return_retry_at = None
-        return [self._hold(x, y, z, yaw), FlyHome()]
+        return [self._hold(x, y, z, yaw), FlyHome(f"landing site taken: {why}")]
 
     def _land_away(
         self,

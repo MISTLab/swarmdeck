@@ -17,6 +17,7 @@ OPERATOR_COMMANDS = frozenset(
         "explore",
         "plan_objective",
         "stop",
+        "stop_all",
         "cancel_goal",
         "set_mode",
         "body_command",

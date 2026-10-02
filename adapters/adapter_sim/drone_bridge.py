@@ -1445,7 +1445,7 @@ class DroneBridge(RobotBridge):
                 self.nav_status, self.mode = "idle", "idle"
             elif isinstance(action, FlyHome):
                 self.node.get_logger().info(
-                    f"[{self.id}] return_home dispatch: operator_epoch={self.operator_epoch} "
+                    f"[{self.id}] return_home dispatch: reason={action.reason}; operator_epoch={self.operator_epoch} "
                     f"operator_task={self.supervisor.operator_task} "
                     f"alerts={[(a.code, a.message) for a in self.supervisor.alerts()]}"
                 )

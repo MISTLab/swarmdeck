@@ -205,6 +205,7 @@ def test_legacy_bridge_without_rclpy_ignores_pad_message_and_keeps_session(monke
         )
 
     asyncio.run(receive())
+    warnings = [entry for entry in warnings if entry[1] in ("warn", "warning")]
     assert len(warnings) == 1
     assert stops == [True]
 
