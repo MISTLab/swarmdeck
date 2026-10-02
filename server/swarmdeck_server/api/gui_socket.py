@@ -93,6 +93,35 @@ def gui_snapshot() -> list[dict[str, Any]]:
 
 
 async def handle_gui_message(msg: dict[str, Any], source: Any = None) -> None:
+    from .command_outcomes import OPERATOR_COMMANDS, begin, current_command, report
+
+    if msg.get("type") not in OPERATOR_COMMANDS:
+        return await _handle_gui_message(msg, source)
+    command_id = begin(msg)
+    token = current_command.set(command_id)
+    try:
+        await _handle_gui_message(msg, source)
+    except Exception as exc:
+        await report(
+            msg.get("robot_id", ""), command_id, msg["type"], "refused", str(exc)
+        )
+        raise
+    finally:
+        current_command.reset(token)
+
+
+async def _handle_gui_message(msg: dict[str, Any], source: Any = None) -> None:
+    from .command_outcomes import current_command, report
+
+    async def refuse(reason):
+        await report(
+            msg.get("robot_id", ""),
+            current_command.get(),
+            msg["type"],
+            "refused",
+            reason,
+        )
+
     kind = msg.get("type", "")
     rid = msg.get("robot_id", "")
 
@@ -110,6 +139,7 @@ async def handle_gui_message(msg: dict[str, Any], source: Any = None) -> None:
 
         error = robot_command_error(rid)
         if error:
+            await refuse(error)
             await state.raise_alert(f"map_reset_{rid}", "warn", "fault", error, rid)
             return
 
@@ -118,6 +148,7 @@ async def handle_gui_message(msg: dict[str, Any], source: Any = None) -> None:
         and kind in {"return_home", "drive", "body_command", "flight_command"}
         and not state.is_robot_enabled(state.settings_store.value, rid)
     ):
+        await refuse("robot is disabled")
         return
 
     if kind in {
@@ -193,9 +224,11 @@ async def handle_gui_message(msg: dict[str, Any], source: Any = None) -> None:
         if not (
             state.registry.can(rid, "navigate") or state.registry.can(rid, "estop")
         ):
+            await refuse("robot does not support takeover driving")
             return
         command = drive_message(msg, state.registry.can(rid, "flight"))
         if command is None:
+            await refuse("invalid drive values")
             return
         sent = await state.registry.send(rid, {**command, **state.stamps()})
         if sent:
@@ -260,6 +293,7 @@ async def handle_gui_message(msg: dict[str, Any], source: Any = None) -> None:
             if state.registry.can(robot_id, "explore") and (not rid or robot_id == rid)
         ]
         if not targets:
+            await refuse("No connected robot supports exploration")
             await state.raise_alert(
                 "explore_unsupported",
                 "warn",
@@ -276,6 +310,13 @@ async def handle_gui_message(msg: dict[str, Any], source: Any = None) -> None:
             async def send_explore(robot_id: str) -> bool:
                 robot = state.registry.robots.get(robot_id)
                 if robot is None or robot.command_generation != generations[robot_id]:
+                    await report(
+                        robot_id,
+                        current_command.get(),
+                        kind,
+                        "not_delivered",
+                        "robot generation changed before departure",
+                    )
                     return False
                 return await state.registry.send(
                     robot_id,
@@ -351,6 +392,13 @@ async def handle_gui_message(msg: dict[str, Any], source: Any = None) -> None:
                             for robot_id in order
                             if not await send_explore(robot_id)
                         ]
+                    if immediate_undelivered or undelivered:
+                        await state.raise_alert(
+                            "start_explore_undelivered",
+                            "warn",
+                            "fault",
+                            f"Start exploration did not reach {', '.join(sorted(immediate_undelivered + undelivered))}",
+                        )
                     state.events.log(
                         kind,
                         {
@@ -377,16 +425,12 @@ async def handle_gui_message(msg: dict[str, Any], source: Any = None) -> None:
                         "undelivered": sorted(undelivered),
                     },
                 )
-            # Stop is the direction worth alerting on. A start that did not
-            # arrive shows up immediately as robots that do not move; a stop
-            # that did not arrive leaves them driving, which is the same class
-            # of problem stop_all names its failures for.
-            if undelivered and not enabled:
+            if undelivered:
                 await state.raise_alert(
-                    "stop_explore_undelivered",
+                    f"{kind}_undelivered",
                     "warn",
                     "fault",
-                    f"Stop exploration did not reach {', '.join(sorted(undelivered))}",
+                    f"{'Start' if enabled else 'Stop'} exploration did not reach {', '.join(sorted(undelivered))}",
                 )
 
     elif kind == "reset_sim":

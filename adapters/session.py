@@ -14,6 +14,7 @@ import traceback
 from collections.abc import Callable
 from typing import Any
 from contextlib import nullcontext
+from contextvars import ContextVar
 
 from adapters.navigation_display import live_state
 
@@ -31,7 +32,15 @@ def _cfg(bridge: Any) -> dict[str, Any]:
     return getattr(bridge, "cfg", None) or TRANSPORT_DEFAULTS
 
 
+_command_outcome = ContextVar("command_outcome", default=None)
+
+
 def _emit(bridge: Any, level: str, message: str) -> None:
+    outcome = _command_outcome.get()
+    if outcome is not None and level in ("warning", "warn", "error"):
+        outcome.update(outcome="refused", reason=message)
+    if not message.startswith("["):
+        message = f"[{getattr(bridge, 'id', 'adapter')}] {message}"
     node = getattr(bridge, "node", None)
     if node is not None:
         try:
@@ -198,7 +207,34 @@ async def answer_pixel_projection(
         pass
 
 
-async def dispatch_command(
+async def dispatch_command(bridge, msg, loop, send=None):
+    """Acknowledge admission, not mission completion, for every operator command."""
+    if msg.get("type") not in OPERATOR_COMMAND_TYPES:
+        return await _dispatch_command(bridge, msg, loop, send)
+    result = {
+        "type": "command_result",
+        "robot_id": getattr(bridge, "id", ""),
+        "command_id": msg.get("command_id"),
+        "command": msg.get("type"),
+        "outcome": "accepted",
+        "reason": "accepted by adapter",
+    }
+    token = _command_outcome.set(result)
+    try:
+        await _dispatch_command(bridge, msg, loop, send)
+    except Exception as exc:
+        result.update(outcome="refused", reason=str(exc))
+        raise
+    finally:
+        result["operator_epoch"] = getattr(bridge, "operator_epoch", None)
+        result["operator_generation"] = getattr(bridge, "operator_generation", None)
+        _command_outcome.reset(token)
+        _emit(bridge, "info", f"Command outcome: {json.dumps(result, default=str)}")
+        if send is not None and msg.get("command_id"):
+            await send(result)
+
+
+async def _dispatch_command(
     bridge: Any,
     msg: dict[str, Any],
     loop: asyncio.AbstractEventLoop,
@@ -251,6 +287,11 @@ async def dispatch_command(
         # route and its generation as they were.
         with getattr(bridge, "_goal_lock", nullcontext()):
             if not command_matches_map_epoch(bridge, msg):
+                _emit(
+                    bridge,
+                    "warning",
+                    "Command rejected: robot map epoch changed during admission",
+                )
                 return
             reason = _objective_refusal(bridge, msg)
         if reason is not None:
@@ -294,7 +335,16 @@ async def dispatch_command(
                         if reason is not None:
                             _emit(bridge, "warning", f"Exploration refused: {reason}")
                             return
-                        exploration.start()
+                        _call(bridge, "prepare_operator_exploration")
+                        reason = exploration.start()
+                        if isinstance(reason, str):
+                            _emit(bridge, "warning", f"Exploration refused: {reason}")
+                    else:
+                        _emit(
+                            bridge,
+                            "warning",
+                            "Command rejected: robot map epoch changed during Explore admission",
+                        )
             else:
                 _take_exploration_over(bridge, exploration)
         if kind in (
@@ -318,6 +368,11 @@ async def dispatch_command(
             try:
                 with getattr(bridge, "_goal_lock", nullcontext()):
                     if not command_matches_map_epoch(bridge, msg):
+                        _emit(
+                            bridge,
+                            "warning",
+                            "Command rejected: robot map epoch changed during goal admission",
+                        )
                         return
                     # Checked again under the claim's own lock hold: the
                     # takeover above released it.
@@ -333,6 +388,8 @@ async def dispatch_command(
                         if msg.get("explore_if_unknown") is True
                         else {}
                     )
+                    if options:
+                        _call(bridge, "prepare_operator_exploration")
                     owned = claim(objective, goal, **options)
                     noted = getattr(bridge, "objective_claimed", None)
                     if callable(noted):
@@ -366,6 +423,11 @@ async def dispatch_command(
                 def run_if_current():
                     with getattr(bridge, "_goal_lock", nullcontext()):
                         if not command_matches_map_epoch(bridge, msg):
+                            _emit(
+                                bridge,
+                                "warning",
+                                "Command rejected: robot map epoch changed before execution",
+                            )
                             return None
                         if objective == "return_home":
                             return fn()
@@ -388,6 +450,11 @@ async def dispatch_command(
         )
         with getattr(bridge, "_goal_lock", nullcontext()):
             if not command_matches_map_epoch(bridge, msg):
+                _emit(
+                    bridge,
+                    "warning",
+                    "Command rejected: robot map epoch changed during admission",
+                )
                 return
             latch = getattr(bridge, "note_drive_command", None)
             if callable(latch):
@@ -411,6 +478,11 @@ async def dispatch_command(
                 # runs changes nothing it depends on.
                 with getattr(bridge, "_goal_lock", nullcontext()):
                     if not command_matches_map_epoch(bridge, msg):
+                        _emit(
+                            bridge,
+                            "warning",
+                            "Command rejected: robot map epoch changed during goal admission",
+                        )
                         return None
                 return fn(action, height=height) if height is not None else fn(action)
 
@@ -427,6 +499,11 @@ async def dispatch_command(
                 # command, a flight command waits on no ROS reply.
                 with getattr(bridge, "_goal_lock", nullcontext()):
                     if not command_matches_map_epoch(bridge, msg):
+                        _emit(
+                            bridge,
+                            "warning",
+                            "Command rejected: robot map epoch changed during goal admission",
+                        )
                         return None
                     return fn(action, goal=goal)
 

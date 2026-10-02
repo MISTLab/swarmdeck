@@ -367,6 +367,22 @@ def wait_settled(
             state, stable_since = current, clock()
 
 
+def archive_operator_commands(lines, sink):
+    """Preserve server-observed clicks and outcomes, not just trial commands."""
+    count = 0
+    for line in lines:
+        if "[operator-command] " not in line:
+            continue
+        try:
+            record = json.loads(line.split("[operator-command] ", 1)[1])
+        except (ValueError, TypeError):
+            continue
+        if isinstance(record, dict):
+            sink.write(json.dumps({**record, "source": "server"}) + "\n")
+            count += 1
+    return count
+
+
 def archive_published(robots, targets: dict, after: dict) -> dict:
     """Per expected robot, whether its archival product is current.
 
@@ -1389,6 +1405,8 @@ class Trial:
                 with path.open(errors="replace") as stream:
                     yield from stream
 
+        with (self.run / "commands.jsonl").open("a") as sink:
+            archive_operator_commands(evidence_lines(), sink)
         with (self.run / "obstacle_cells.jsonl").open("w") as sink:
             stats = extract_wall_refusals(evidence_lines(), sink)
         (self.run / "obstacle_cells_stats.json").write_text(json.dumps(stats, indent=2))

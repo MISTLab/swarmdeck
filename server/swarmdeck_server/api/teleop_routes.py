@@ -20,8 +20,10 @@ from fastapi.responses import JSONResponse
 
 
 from . import state
+from .command_outcomes import observe_http
 
 
+@observe_http("drive")
 async def post_robot_drive(robot_id: str, request: Request) -> Any:
     try:
         body = await request.json()
@@ -82,6 +84,7 @@ async def post_robot_drive(robot_id: str, request: Request) -> Any:
     }
 
 
+@observe_http("plan_objective")
 async def post_robot_goal(robot_id: str, request: Request) -> Any:
     try:
         body = await request.json()
@@ -169,6 +172,7 @@ WALL_CLEARANCE_M = 0.2
 WALL_GOAL_MIN_DISTANCE_M = 0.5
 
 
+@observe_http("plan_objective")
 async def post_robot_camera_goal(robot_id: str, request: Request) -> Any:
     """Send the robot to a goal under a click on its camera view.
 

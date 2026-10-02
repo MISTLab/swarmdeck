@@ -2289,3 +2289,24 @@ def test_extract_wall_refusal_info_events_caps_and_counts_drops():
     sink = io.StringIO()
     stats = sim_trial.extract_wall_refusals([line], sink, event_limit_bytes=10)
     assert stats["dropped"] == 1 and sink.getvalue() == ""
+
+
+def test_archive_operator_commands_keeps_clicks_and_refusals():
+    import io
+    from tools.sim_trial import archive_operator_commands
+
+    sink = io.StringIO()
+    records = [
+        {"kind": "operator_command", "type": "drive", "command_id": "teleop"},
+        {
+            "kind": "command_result",
+            "outcome": "refused",
+            "reason": "mapping authority stale",
+            "command_id": "explore",
+        },
+    ]
+    lines = ["timestamp [operator-command] " + json.dumps(r) for r in records]
+    assert archive_operator_commands(["other log", *lines], sink) == 2
+    saved = [json.loads(line) for line in sink.getvalue().splitlines()]
+    assert all(r["source"] == "server" for r in saved)
+    assert saved[1]["reason"] == "mapping authority stale"

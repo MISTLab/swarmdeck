@@ -1439,6 +1439,11 @@ class DroneBridge(RobotBridge):
                 self.planned_path = []
                 self.nav_status, self.mode = "idle", "idle"
             elif isinstance(action, FlyHome):
+                self.node.get_logger().info(
+                    f"[{self.id}] return_home dispatch: operator_epoch={self.operator_epoch} "
+                    f"operator_task={self.supervisor.operator_task} "
+                    f"alerts={[(a.code, a.message) for a in self.supervisor.alerts()]}"
+                )
                 # The worker may only claim while nothing has superseded
                 # this return: same goal generation, still RETURNING.
                 threading.Thread(
@@ -1492,6 +1497,14 @@ class DroneBridge(RobotBridge):
         self._objectives[generation] = objective
         while len(self._objectives) > OBJECTIVES_REMEMBERED:
             del self._objectives[next(iter(self._objectives))]
+
+    def prepare_operator_exploration(self) -> None:
+        """An admitted hand-back starts a fresh recovery budget at this pose."""
+        self._blocked_retry.progressed()
+        self._blocked_restarts_failed = 0
+        self._blocked_restart_failed = None
+        self.supervisor._clear("exploration_blocked")
+        self._end_teleop()
 
     def exploration_refusal(self) -> str | None:
         """Preserve a return or descent before an Explore-on can cancel it.
@@ -2305,6 +2318,7 @@ class DroneBridge(RobotBridge):
         outcome = policy.step(now, blocked=blocked, block=block, may_act=may_act)
         if not may_act:
             self._blocked_epoch = None  # the hold, if any, is over
+            supervisor._clear("exploration_blocked")
         reason = getattr(exploration, "reason", None) or "reason unavailable"
         if outcome is not None and self.operator_epoch != epoch:
             # An operator command came while this was decided: the decision

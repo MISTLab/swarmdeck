@@ -6,6 +6,7 @@ declared at `hello`.
 
 from __future__ import annotations
 
+import asyncio
 import math
 import os
 import time
@@ -204,6 +205,7 @@ class Registry:
         self._sinks: dict[str, Any] = {}  # robot_id -> adapter websocket
         self.epoch_store = epoch_store
         self.command_guard = command_guard
+        self._command_acks = {}
 
     def hello(self, msg: dict[str, Any], sink: Any, peer: str = "") -> Robot:
         rid = msg["robot_id"]
@@ -428,7 +430,44 @@ class Registry:
         self._sinks.pop(robot_id, None)
         return self.robots.pop(robot_id, None) is not None
 
+    async def command_result(self, robot_id, msg):
+        from ..api.command_outcomes import report
+
+        pending = self._command_acks.pop((robot_id, msg.get("command_id")), None)
+        if pending is None:
+            return
+        timer, command = pending
+        timer.cancel()
+        await report(
+            robot_id,
+            msg["command_id"],
+            command,
+            msg.get("outcome", "refused"),
+            msg.get("reason", "no reason supplied"),
+            operator_epoch=msg.get("operator_epoch"),
+            operator_generation=msg.get("operator_generation"),
+        )
+
     async def send(self, robot_id: str, msg: dict[str, Any]) -> bool:
+        from ..api.command_outcomes import (
+            OPERATOR_COMMANDS,
+            begin,
+            current_command,
+            report,
+        )
+
+        command = msg.get("type")
+        observed = command in OPERATOR_COMMANDS
+        command_id = msg.get("command_id") or current_command.get()
+        if observed:
+            command_id = command_id or begin({**msg, "robot_id": robot_id})
+            msg = {**msg, "command_id": command_id}
+
+        async def refused(reason, outcome="not_delivered"):
+            if observed:
+                await report(robot_id, command_id, command, outcome, reason)
+            return False
+
         moving = (
             msg.get("type") in {"plan_objective", "body_command", "flight_command"}
             or (
@@ -437,11 +476,12 @@ class Registry:
             )
             or (msg.get("type") == "explore" and msg.get("enabled"))
         )
-        if moving and self.command_guard and self.command_guard(robot_id):
-            return False
+        reason = self.command_guard(robot_id) if moving and self.command_guard else None
+        if reason:
+            return await refused(reason, "refused")
         sink = self._sinks.get(robot_id)
         if sink is None:
-            return False
+            return await refused("adapter is disconnected (no command sink)")
         robot = self.robots.get(robot_id)
         generation = robot.command_generation if robot else None
         if moving and robot and robot.live_mapping:
@@ -452,21 +492,42 @@ class Registry:
                 "robot_map_epoch": live["robot_map_epoch"],
                 "map_run_id": live["run_id"],
             }
+        key = (robot_id, command_id)
+        if observed:
+
+            async def unconfirmed():
+                if self._command_acks.pop(key, None) is not None:
+                    await refused(
+                        "adapter did not acknowledge within 10 s; delivery unconfirmed"
+                    )
+
+            timer = asyncio.get_running_loop().call_later(
+                10.0, lambda: asyncio.create_task(unconfirmed())
+            )
+            self._command_acks[key] = (timer, command)
         try:
             await sink.send_json(msg)
             if moving and robot and robot.command_generation != generation:
-                return False
+                pending = self._command_acks.pop(key, None)
+                if pending:
+                    pending[0].cancel()
+                return await refused(
+                    "robot connection or map generation changed during send"
+                )
             if robot and supersedes_stop(msg):
                 # A newer operator motion command supersedes an earlier stop.
                 robot.stop_sent_at = None
             return True
-        except Exception:
+        except Exception as exc:
+            pending = self._command_acks.pop(key, None)
+            if pending:
+                pending[0].cancel()
             # The adapter may have reconnected while this send was waiting.
             # Retire only the socket that actually failed; removing the
             # replacement would leave telemetry online while all controls
             # silently route nowhere.
             self.disconnect(robot_id, sink)
-            return False
+            return await refused(f"adapter send failed: {exc}")
 
 
 registry = Registry()

@@ -111,6 +111,12 @@ async def handle_adapter_message(msg: dict[str, Any], ws: WebSocket) -> bool:
             "adapter_connect", {"robot_id": robot_id, "adapter": r.adapter}
         )
 
+    elif kind == "command_result":
+        robot_id = msg.get("robot_id")
+        if state.registry._sinks.get(robot_id) is not ws:
+            return False
+        await state.registry.command_result(robot_id, msg)
+
     elif kind == "robot_state":
         if state.registry._sinks.get(msg.get("robot_id")) is not ws:
             return False

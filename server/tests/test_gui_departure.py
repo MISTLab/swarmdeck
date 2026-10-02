@@ -98,7 +98,9 @@ def test_flying_drone_leaves_immediately_ground_stays_in_order(fleet):
         }
         for _, _, message in sent
     )
-    assert events == [
+    assert events[0][0] == "operator_command"
+    assert events[0][1]["command_id"]
+    assert events[1:] == [
         ("start_explore", {}),
         (
             "start_explore",
@@ -150,7 +152,9 @@ def test_ground_only_fleet_keeps_original_commands_order_and_event(fleet):
     assert [(robot, at) for robot, at, _ in sent] == [
         (robot, i * 30.0) for i, robot in enumerate(robots)
     ]
-    assert events == [
+    assert events[0][0] == "operator_command"
+    assert events[0][1]["command_id"]
+    assert events[1:] == [
         ("start_explore", {}),
         ("start_explore", {"robots": robots, "undelivered": []}),
     ]

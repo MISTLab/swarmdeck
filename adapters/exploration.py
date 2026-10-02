@@ -645,7 +645,9 @@ class MggExploration:
             return awaited
 
     def start(self):
+        """None if admitted (including already active), otherwise a plain refusal."""
         if self.active:
+            self.bridge.node.get_logger().info("Explore accepted: already active")
             return
         self.zone_restart = None
         self.reason = None
@@ -653,15 +655,17 @@ class MggExploration:
             future is not None and not future.done()
             for future in (self.pending, self.pending_stop)
         ):
-            self.warn("previous MGG request is still finishing; retry Explore shortly")
-            return
+            reason = "previous MGG request is still finishing; retry Explore shortly"
+            self.warn(reason)
+            return reason
         if (
             not self.start_client.service_is_ready()
             or not self.stop_client.service_is_ready()
         ):
-            self.warn("MGG start/stop services are unavailable")
+            reason = "MGG start/stop services are unavailable"
+            self.warn(reason)
             self.status = "blocked"
-            return
+            return reason
         self.bridge.cancel_goal()
         self.generation += 1
         generation = self.generation
@@ -699,9 +703,10 @@ class MggExploration:
             self.pending_recovery = False
             self.timing.requested()
         except Exception as exc:
-            self.warn(f"start request failed: {exc}")
+            reason = f"start request failed: {exc}"
+            self.warn(reason)
             self.stop()
-            return
+            return reason
         self.pending.add_done_callback(
             lambda future: self.started(future, generation, "start", False)
         )

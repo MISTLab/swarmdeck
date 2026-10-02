@@ -177,6 +177,15 @@ function dispatch(msg: ServerMessage) {
     case 'detection':
       session.addDetection(msg.detection);
       break;
+    case 'command_result':
+      session.addAlert({
+        id: `command_${msg.robot_id}_${msg.command}`,
+        level: msg.outcome === 'accepted' ? 'info' : 'warn', kind: 'fault',
+        robot_id: msg.robot_id || null,
+        message: `${msg.command}: ${msg.outcome.replace('_', ' ')} — ${msg.reason}`,
+        t_wall: Date.now() / 1000, acknowledged: false
+      });
+      break;
     case 'alert':
       session.addAlert(msg.alert);
       break;
@@ -287,6 +296,14 @@ function send(msg: ClientMessage) {
 
 /** THE chokepoint. Nothing else in the UI may talk to the backend. */
 export function sendAction(msg: ClientMessage) {
+  if (!mock && ws?.readyState !== WebSocket.OPEN &&
+      ['start_explore', 'stop_explore', 'drive', 'return_home', 'flight_command'].includes(msg.type)) {
+    session.addAlert({ id: 'command_not_delivered', level: 'warn', kind: 'fault',
+      robot_id: 'robot_id' in msg ? msg.robot_id : null,
+      message: `${msg.type}: not delivered — dashboard is disconnected`,
+      t_wall: Date.now() / 1000, acknowledged: false });
+    return;
+  }
   send(msg);
 }
 

@@ -535,7 +535,13 @@ export interface SimResetSupervisorStatus {
 
 /* ---------- server → GUI ---------- */
 
+export type CommandResult = {
+  type: 'command_result'; command_id: string; robot_id: string; command: string;
+  outcome: 'accepted' | 'refused' | 'not_delivered'; reason: string;
+};
+
 export type ServerMessage =
+  | CommandResult
   | RobotState
   | NetworkPatch
   | { type: 'network_clear'; robot_id: string | null }

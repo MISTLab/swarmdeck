@@ -6336,8 +6336,10 @@ def camera_goal_through_the_adapter_session(
     sent = []
 
     async def to_server(message):
-        assert message["type"] == "pixel_projection"
-        pixel_projection.resolve_pixel_projection(message)
+        if message["type"] == "command_result":
+            await registry.command_result(bridge.id, message)
+        else:
+            pixel_projection.resolve_pixel_projection(message)
 
     class Socket:
         async def send_json(self, message):
@@ -7981,7 +7983,9 @@ def test_takeover_retires_block_alert_and_handback_restores_retry_budget(
     bridge.exploration.start.assert_called_once()
 
 
-@pytest.mark.parametrize("charge, alert", [(0.15, "low_battery_return"), (0.02, "critical_battery")])
+@pytest.mark.parametrize(
+    "charge, alert", [(0.15, "low_battery_return"), (0.02, "critical_battery")]
+)
 def test_operator_takeover_keeps_battery_safety(
     drone_module, sim_module, monkeypatch, charge, alert
 ):
