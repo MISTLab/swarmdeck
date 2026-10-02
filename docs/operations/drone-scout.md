@@ -980,10 +980,14 @@ starts, and the drone landed with its reserve used. Operator policy since:
   opposing wall faces as a backstop for exploration, navigation and return.
   The width derivation takes its voxel size from the fleet launch's
   `MOLA_MAP_RESOLUTION_M`, not the adapter grid. The backstop exempts an
-  initial narrow prefix only if wall clearance does not shrink at its
-  0.1 m samples and the route leaves that prefix; any later narrow entry
-  is refused. Row indexing bounds the cost on long return routes.
-  Single-wall departure remains at 0.2 m. Approximately half of grid-aligned
+  initial narrow prefix only if horizontal clearance to **cell cubes** does
+  not shrink at its 0.1 m samples and the route leaves that prefix; any later
+  narrow entry is refused. Cube distance is `norm(max(abs(delta_xy) - cell/2, 0))`,
+  constant along contiguous faces (centre distances oscillate across rows).
+  This relative comparison has no absolute clearance threshold. Row indexing
+  bounds the cost on long return routes. Single-wall departure, goal clearance
+  and run-report distances remain **centre-based**, with the unchanged 0.2 m
+  pass threshold; the cube metric is never compared with that threshold. Approximately half of grid-aligned
   0.9 m door placements leave four free voxels and pass; the others leave
   three and are refused. A future 0.1 m aerial grid could improve this, at
   approximately 8x voxel storage for the same 3D extent; it is not implemented.
@@ -1017,14 +1021,17 @@ starts, and the drone landed with its reserve used. Operator policy since:
   Each wall refusal now logs offending cell centres, distances, hit-bearing
   scan counts, consecutive misses, age since last fused hit and scan identity.
   The live flight poll holds four summaries, never cell arrays. Full evidence
-  (up to 128 cells within 2 m) uses single-line INFO events with prefix
-  `SWARMDECK_WALL_REFUSAL `: 64 KiB per event, 4 MiB per adapter lifetime,
+  (up to 48 cells plus four offenders within 2 m, centres rounded to four
+  decimal places) uses single-line INFO events with prefix
+  `SWARMDECK_WALL_REFUSAL `: **15 KiB minus one byte** per event including
+  prefix/newline, below Docker's 16 KiB log chunks; 4 MiB per adapter lifetime,
   with `wall_evidence_dropped` in flight counters. Repeated reason/location
   pairs are deduplicated for 5 s; warnings are globally throttled to 5 s.
   Routes merely cut before a wall do not produce refusal evidence or warnings.
   At log collection, sim_trial extracts these events into a deduplicated,
   4 MiB `obstacle_cells.jsonl` and writes dropped/duplicate/malformed counts
-  to `obstacle_cells_stats.json`. The run report reads the optional archive.
+  to `obstacle_cells_stats.json`. The run report reads the optional archive
+  and includes both `archive_dropped` and `malformed` counts.
   Byte caps or missing container logs can lose evidence.
 
 ## Ray clearing in the drone's own maps
