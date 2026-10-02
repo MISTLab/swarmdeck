@@ -19,7 +19,12 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "swarmdeck_ros/src/swarmdeck_peer")]
-from swarmdeck_peer.depth_capture import DepthConfig, project_depth, store_observation
+from swarmdeck_peer.depth_capture import (
+    DepthConfig,
+    DepthWorker,
+    project_depth,
+    store_observation,
+)
 from autonomy.contracts import (
     IDENTITY_SE3,
     Calibration,
@@ -349,6 +354,10 @@ def benchmark(fixture, output, repeat, importer, keyframes):
             result[mode] = dict(
                 build_wall=stats(build_ms),
                 sdpg_bytes=grid.stat().st_size,
+                geometry_chunk_bytes=sum(
+                    p.stat().st_size for p in mapper.store.chunks_dir.iterdir()
+                ),
+                snapshot_json_bytes=(peer / "snapshot.json").stat().st_size,
                 occupied=len(occupied),
                 free=metadata["free_count"],
                 surfaces=len(surfaces),

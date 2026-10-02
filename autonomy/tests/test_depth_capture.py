@@ -365,3 +365,14 @@ def test_depth_rate_and_pose_age_caps_are_not_overridable():
         DepthConfig(hz=2.01)
     with pytest.raises(ValueError, match="pose age"):
         DepthConfig(max_pose_age_s=0.1001)
+
+
+def test_offline_benchmark_labels_synthetic_and_measures_bounded_submit(tmp_path):
+    from tools.depth_capture_bench import benchmark, synthetic
+
+    fixture = tmp_path / "synthetic.npz"
+    synthetic(fixture)
+    result = benchmark(fixture, tmp_path, 2, None, 1)
+    assert "synthetic" in result["label"].lower()
+    assert result["busy_worker_callback"]["dropped_busy"] == 1000
+    assert result["retained_depth_points"][0] > 0
