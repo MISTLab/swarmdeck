@@ -107,16 +107,17 @@ def adapter_pass_clearance_m(
     return round_down_to_grid(footprint_radius_m, cell_m)
 
 
-def mgg_aerial_box_side_m(footprint_radius_m: float) -> float:
+def mgg_aerial_box_side_m(footprint_radius_m: float, voxel_m: float) -> float:
     """Grid-aligned sweep width: body or minimum eligible voxel run.
 
-    Just wider than the last refused 0.2 m run; the micrometre makes
+    The voxel size is supplied by the MGG launch (MOLA_MAP_RESOLUTION_M).
+    Just wider than the last refused voxel run; the micrometre makes
     touching refusal stable under grid/navigation roundoff.
     """
     validate_aerial_free_run(footprint_radius_m)
     return max(
         2.0 * footprint_radius_m / math.sqrt(2.0),
-        MIN_AERIAL_FREE_RUN_M - ADAPTER_CELL_M + 1e-6,
+        MIN_AERIAL_FREE_RUN_M - voxel_m + 1e-6,
     )
 
 
@@ -307,10 +308,6 @@ class DroneConfig:
     def pass_clearance_m(self) -> float:
         """The adapter's pass-through wall distance (to cell centres)."""
         return adapter_pass_clearance_m(self.footprint_radius_m)
-
-    @property
-    def mgg_aerial_box_side_m(self) -> float:
-        return mgg_aerial_box_side_m(self.footprint_radius_m)
 
     def landing_s(self, height_m: float) -> float:
         """Time to descend `height_m`, as the descent is flown, and settle."""

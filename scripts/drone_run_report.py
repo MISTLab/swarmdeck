@@ -843,6 +843,30 @@ def load_run(path):
     return load_records(path / "robot_states.jsonl"), window, trajectory
 
 
+def wall_refusal_evidence(run, robot_id):
+    """Summarize the optional on-refusal archive without bloating state polls."""
+    path = Path(run) / "obstacle_cells.jsonl"
+    if not path.is_file():
+        return None
+    events = [
+        event for event in load_records(path) if event.get("robot_id") == robot_id
+    ]
+    distances = [
+        cell["distance_m"]
+        for event in events
+        for cell in event.get("offenders", [])
+        if isinstance(cell.get("distance_m"), (int, float))
+    ]
+    stats_path = Path(run) / "obstacle_cells_stats.json"
+    stats = json.loads(stats_path.read_text()) if stats_path.exists() else {}
+    return dict(
+        events=len(events),
+        reasons=sorted({e.get("reason", "unknown") for e in events}),
+        min_offender_distance_m=min(distances) if distances else None,
+        archive_dropped=stats.get("dropped", 0),
+    )
+
+
 async def record(url, path, duration_s, drone) -> None:
     """Record every robot_state; launch the drone and start it exploring."""
     import websockets
@@ -923,6 +947,8 @@ def main(argv=None) -> int:
     result = run_report(
         records, args.drone, args.ground, args.reserve_s, window, trajectory
     )
+    if path.is_dir():
+        result["wall_refusal_evidence"] = wall_refusal_evidence(path, args.drone)
     result["failures"] = report_failures(result)
     print(json.dumps(result, indent=2))
     return 2 if result["failures"] else 0

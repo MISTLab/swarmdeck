@@ -900,7 +900,9 @@ def test_a_drones_planning_box_is_its_footprint_budget(
     resolved = DroneConfig.from_session(
         {}, spec.flight, spec.footprint_radius, spec.base_height
     )
-    side = mgg_aerial_box_side_m(resolved.footprint_radius_m)
+    side = mgg_aerial_box_side_m(
+        resolved.footprint_radius_m, _module.MOLA_MAP_RESOLUTION_M
+    )
     assert side == pytest.approx(
         0.600001
     )  # four-voxel run policy, not body enlargement
@@ -1170,7 +1172,7 @@ def test_the_one_clearance_budget_drives_every_layer(
     from adapters.drone_config import mgg_aerial_box_side_m
 
     assert mgg_drone["RobotParams.size"][:2] == pytest.approx(
-        [mgg_aerial_box_side_m(r)] * 2
+        [mgg_aerial_box_side_m(r, 0.2)] * 2
     )
     assert mgg_drone["RobotParams.size_extension"] == [0.0] * 3
     assert ego["grid_map/obstacles_inflation"] == ego_obstacles_inflation_m(r)
@@ -1189,12 +1191,26 @@ def test_minimum_free_run_rejects_policy_below_ego_capability(monkeypatch):
     assert config.MIN_AERIAL_FREE_RUN_M == pytest.approx(
         2 * config.EGO_OBSTACLES_INFLATION_M + 2 * config.EGO_GRID_RESOLUTION_M
     )
-    assert config.mgg_aerial_box_side_m(config.FOOTPRINT_RADIUS_M) == pytest.approx(
-        0.600001
-    )
+    assert config.mgg_aerial_box_side_m(
+        config.FOOTPRINT_RADIUS_M, 0.2
+    ) == pytest.approx(0.600001)
     config.DroneConfig()
     monkeypatch.setattr(config, "MIN_AERIAL_FREE_RUN_M", 0.6)
     with pytest.raises(ValueError, match="EGO"):
         config.DroneConfig()
     with pytest.raises(ValueError, match="EGO"):
-        config.mgg_aerial_box_side_m(config.FOOTPRINT_RADIUS_M)
+        config.mgg_aerial_box_side_m(config.FOOTPRINT_RADIUS_M, 0.2)
+
+
+def test_aerial_sweep_uses_mgg_voxel_not_adapter_cell(
+    launch_module, monkeypatch, tmp_path
+):
+    from adapters import drone_config
+
+    monkeypatch.setattr(drone_config, "ADAPTER_CELL_M", 0.3)
+    module, (_, drone) = load_drone_fleet_launch(
+        monkeypatch, tmp_path, "mgg_voxel_source"
+    )
+    assert drone["RobotParams.size"][0] == pytest.approx(
+        drone_config.MIN_AERIAL_FREE_RUN_M - module.MOLA_MAP_RESOLUTION_M + 1e-6
+    )

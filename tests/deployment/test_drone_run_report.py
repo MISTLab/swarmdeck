@@ -1008,3 +1008,22 @@ def test_no_plan_report_credits_explicit_vertical_descent():
     flags = report.drone_flags(rows, "robot_4")
     assert flags["no_plan_returns"] == flags["no_plan_landings"] == 1
     assert report._landing_away_reason(rows[2]["flight"]) == report.LANDED_AWAY_NO_PLAN
+
+
+def test_reads_archived_wall_refusal_evidence_when_present(tmp_path):
+    assert report.wall_refusal_evidence(tmp_path, "robot_4") is None
+    (tmp_path / "obstacle_cells.jsonl").write_text(
+        json.dumps(
+            dict(
+                robot_id="robot_4",
+                reason="narrow free run",
+                offenders=[dict(distance_m=0.18)],
+                cells=[],
+            )
+        )
+        + "\n"
+    )
+    (tmp_path / "obstacle_cells_stats.json").write_text(json.dumps(dict(dropped=3)))
+    result = report.wall_refusal_evidence(tmp_path, "robot_4")
+    assert result["events"] == 1 and result["archive_dropped"] == 3
+    assert result["min_offender_distance_m"] == 0.18

@@ -163,6 +163,12 @@ from adapters.flight_supervisor import (
     StartExploration,
     StopExploration,
 )
+from adapters.drone_diagnostics import (
+    WALL_REFUSAL_PREFIX,
+    WALL_REFUSAL_EVENT_BYTES,
+    WALL_REFUSAL_RUN_BYTES,
+    WALL_REFUSAL_PERIOD_S,
+)
 from adapters.drone_clearance import (
     ObstacleCells,
     clear_route,
@@ -2440,7 +2446,7 @@ class DroneBridge(RobotBridge):
             if crossing is not None:
                 # Operator endpoints are never silently moved. Refuse rather
                 # than hand EGO a corridor closed by its body inflation.
-                unflown = UNFLOWN_WALL_REASON.format(distance=crossing)
+                unflown = self._narrow_refusal_reason(crossing)
                 self._record_wall_refusal(
                     self._point_along(path, crossing), "narrow free run"
                 )
@@ -2609,10 +2615,32 @@ class DroneBridge(RobotBridge):
             distance -= length
         return path[-1]
 
+    @staticmethod
+    def _narrow_refusal_reason(crossing):
+        detail = (
+            "its initial narrow free run does not exit with non-shrinking clearance"
+            if crossing <= 0
+            else f"it enters a narrow free run {crossing:.1f} m along it"
+        )
+        return f"route refused before flight: {detail}; replanning"
+
     def _record_wall_refusal(self, point, reason):
-        pose = self.map_pose()
+        now = time.monotonic()
         events = getattr(self, "_wall_refusals", ())
+        signature = (reason, tuple(round(v / self.obstacles.cell_m) for v in point))
+        recent = getattr(self, "_wall_refusal_recent", {})
+        recent = {
+            key: at for key, at in recent.items() if now - at < WALL_REFUSAL_PERIOD_S
+        }
+        if signature in recent:
+            return
+        if len(recent) >= 128:
+            del recent[next(iter(recent))]
+        recent[signature] = now
+        self._wall_refusal_recent = recent
+        pose = self.map_pose()
         event = dict(
+            robot_id=self.id,
             sequence=(events[-1]["sequence"] + 1 if events else 1),
             at_s=time.time(),
             reason=reason,
@@ -2621,16 +2649,28 @@ class DroneBridge(RobotBridge):
             offenders=self.obstacles.diagnostics(point, limit=4, wall_only=True),
             pose=[pose["x"], pose["y"], pose.get("z", 0.0)],
             cells=self.obstacles.diagnostics(
-                (pose["x"], pose["y"], pose.get("z", 0.0)), limit=128
+                (pose["x"], pose["y"], pose.get("z", 0.0)), radius_m=2.0, limit=128
             ),
         )
-        self._wall_refusals = (*events[-3:], event)
-        self.node.get_logger().warn(
-            f"[{self.id}] wall refusal evidence: "
-            + json.dumps(
-                {k: v for k, v in event.items() if k != "cells"}, separators=(",", ":")
+        summary = {k: v for k, v in event.items() if k not in ("cells", "offenders")}
+        self._wall_refusals = (*events[-3:], summary)
+        payload = json.dumps(event, separators=(",", ":"))
+        size = len((WALL_REFUSAL_PREFIX + payload + "\n").encode("utf-8"))
+        used = getattr(self, "_wall_evidence_bytes", 0)
+        if size <= WALL_REFUSAL_EVENT_BYTES and used + size <= WALL_REFUSAL_RUN_BYTES:
+            self.node.get_logger().info(WALL_REFUSAL_PREFIX + payload)
+            self._wall_evidence_bytes = used + size
+        else:
+            self._wall_evidence_dropped = getattr(self, "_wall_evidence_dropped", 0) + 1
+        if (
+            now - getattr(self, "_wall_refusal_warned_at", -math.inf)
+            >= WALL_REFUSAL_PERIOD_S
+        ):
+            self._wall_refusal_warned_at = now
+            self.node.get_logger().warn(
+                f"[{self.id}] wall refusal evidence: "
+                + json.dumps(summary, separators=(",", ":"))
             )
-        )
 
     def _cut_before_wall(self, waypoints, path):
         """(refusal or None, goals, path) of a scouting route whose planned
@@ -2643,10 +2683,14 @@ class DroneBridge(RobotBridge):
         crossing = first_wall_crossing(path, self.obstacles, touch_m=budget)
         if crossing is None:
             return None, waypoints, path
-        self._record_wall_refusal(
-            self._point_along(path, crossing), f"crossing at {crossing:.3f} m"
-        )
+        end = crossing - WALL_CLEARANCE_M
+        if end < MIN_CUT_ROUTE_M:
+            self._record_wall_refusal(
+                self._point_along(path, crossing), f"crossing at {crossing:.3f} m"
+            )
         if crossing <= 0.0:
+            if first_narrow_run_crossing(path, self.obstacles) == 0.0:
+                return self._narrow_refusal_reason(crossing), waypoints, path
             start = wall_clearance_at(path[0], self.obstacles)
             if start <= budget:
                 return (
@@ -2654,7 +2698,6 @@ class DroneBridge(RobotBridge):
                     waypoints,
                     path,
                 )
-        end = crossing - WALL_CLEARANCE_M
         if end < MIN_CUT_ROUTE_M:
             return (
                 UNFLOWN_WALL_REASON.format(distance=crossing),
@@ -3475,6 +3518,7 @@ class DroneBridge(RobotBridge):
                 getattr(self, "_min_wall_clearance_m", math.inf)
             ),
             "wall_refusals": list(getattr(self, "_wall_refusals", ())),
+            "wall_evidence_dropped": getattr(self, "_wall_evidence_dropped", 0),
             "last_ego_event": self._last_ego_event,
             "ego_endpoint": (
                 {

@@ -7734,11 +7734,17 @@ def test_wall_refusal_logs_cell_and_keeps_bounded_archive_evidence(
     for _ in range(6):
         bridge._cut_before_wall(((0.5, 3.0, 1.3),), (start, (0.5, 3.0, 1.3)))
     events = bridge.flight_counters()["wall_refusals"]
-    assert len(events) == 4
-    assert events[-1]["sequence"] == 6
-    assert len(events[-1]["cells"]) <= 128
-    assert events[-1]["offenders"][0]["distance_m"] < 0.2
-    assert events[-1]["offenders"][0]["hit_count"] == 1
+    assert len(events) == 1
+    assert events[-1]["sequence"] == 1
+    assert "cells" not in events[-1]
+    import json
+    from adapters.drone_diagnostics import WALL_REFUSAL_PREFIX
+
+    line = bridge.node.get_logger().info.call_args.args[0]
+    event = json.loads(line.removeprefix(WALL_REFUSAL_PREFIX))
+    assert len(event["cells"]) <= 128
+    assert event["offenders"][0]["distance_m"] < 0.2
+    assert event["offenders"][0]["hit_count"] == 1
     assert "wall refusal evidence" in str(bridge.node.get_logger().warn.call_args)
 
 
@@ -7778,9 +7784,12 @@ def test_reordered_scan_is_fused_once_with_capture_provenance(
 
 
 @pytest.mark.parametrize("objective", ["explore", "navigate", "return_home"])
-@pytest.mark.parametrize("delta", [(-3, 0, 0), (-3, .05, 0)])
-def test_r7_opposing_noise_column_does_not_strand_any_objective(drone_module, sim_module, objective, delta):
+@pytest.mark.parametrize("delta", [(-3, 0, 0), (-3, 0.05, 0)])
+def test_r7_opposing_noise_column_does_not_strand_any_objective(
+    drone_module, sim_module, objective, delta
+):
     from test_drone_clearance import narrow_r7_columns
+
     start, cells = narrow_r7_columns()
     bridge = make_bridge(drone_module, sim_module)
     bridge.obstacles = cells
@@ -7791,11 +7800,13 @@ def test_r7_opposing_noise_column_does_not_strand_any_objective(drone_module, si
     bridge._send_ego_goal.assert_called_once()
 
 
-def test_wall_refusal_poll_has_no_cells_and_warnings_are_deduplicated(drone_module, sim_module):
+def test_wall_refusal_poll_has_no_cells_and_warnings_are_deduplicated(
+    drone_module, sim_module
+):
     bridge = make_bridge(drone_module, sim_module)
     start = beside_a_pillar(bridge)
     for _ in range(6):
-        bridge._cut_before_wall(((.5, 3, 1.3),), (start, (.5, 3, 1.3)))
+        bridge._cut_before_wall(((0.5, 3, 1.3),), (start, (0.5, 3, 1.3)))
     events = bridge.flight_counters()["wall_refusals"]
     assert len(events) == 1
     assert "cells" not in events[0] and "offenders" not in events[0]
@@ -7805,6 +7816,53 @@ def test_wall_refusal_poll_has_no_cells_and_warnings_are_deduplicated(drone_modu
 def test_cut_route_does_not_log_a_wall_refusal(drone_module, sim_module):
     bridge = make_bridge(drone_module, sim_module)
     bridge.obstacles.add_points(door_face(), (0, -4, 1.3))
-    refusal, _, _ = bridge._cut_before_wall(((.4, 6, 1.3),), ((.4, -4, 1.3), (.4, 6, 1.3)))
+    refusal, _, _ = bridge._cut_before_wall(
+        ((0.4, 6, 1.3),), ((0.4, -4, 1.3), (0.4, 6, 1.3))
+    )
     assert refusal is None
     bridge.node.get_logger().warn.assert_not_called()
+
+
+@pytest.mark.parametrize("objective", ["explore", "navigate", "return_home"])
+def test_departure_does_not_exempt_another_narrow_run_later(
+    drone_module, sim_module, objective
+):
+    from test_drone_clearance import narrow_r7_columns
+    from adapters.drone_clearance import first_narrow_run_crossing
+    from adapters.ray_clearing import cast_rays
+
+    start, cells = narrow_r7_columns()
+    cells.add_points(
+        [[start[0] - 1.4, y, z] for y in (0.5, 1.1) for z in (1.7, 1.9, 2.1)],
+        start,
+        rays=cast_rays([], start),
+    )
+    end = start + [-3, 0, 0]
+    assert 0.5 < first_narrow_run_crossing([start, end], cells) < 2
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.obstacles = cells
+    bridge._objectives[0] = objective
+    bridge.follow_path(scouting_route(start, end), expected_generation=0)
+    assert bridge.nav_status == "failed"
+    bridge._send_ego_goal.assert_not_called()
+
+
+def test_wall_evidence_caps_count_drops_and_warning_throttle(
+    drone_module, sim_module, monkeypatch
+):
+    bridge = make_bridge(drone_module, sim_module)
+    now = [10.0]
+    monkeypatch.setattr(drone_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(drone_module, "WALL_REFUSAL_EVENT_BYTES", 1)
+    bridge._record_wall_refusal((1, 2, 1.3), "one")
+    bridge._record_wall_refusal((1, 2, 1.3), "two")
+    assert bridge.flight_counters()["wall_evidence_dropped"] == 2
+    bridge.node.get_logger().info.assert_not_called()
+    assert bridge.node.get_logger().warn.call_count == 1
+    now[0] += 5
+    monkeypatch.setattr(drone_module, "WALL_REFUSAL_EVENT_BYTES", 64 * 1024)
+    monkeypatch.setattr(drone_module, "WALL_REFUSAL_RUN_BYTES", 1)
+    bridge._record_wall_refusal((1, 2, 1.3), "one")
+    assert bridge.flight_counters()["wall_evidence_dropped"] == 3
+    assert bridge.node.get_logger().warn.call_count == 2
+    bridge.node.get_logger().info.assert_not_called()

@@ -2271,21 +2271,21 @@ def test_drone_separation_without_fleet_explore_is_unknown(tmp_path, commands):
     assert result["robot_4"]["unavailable"] == "no recorded fleet Explore time"
 
 
-def test_wall_refusal_archive_is_deduplicated_bounded_and_strips_poll_repeats():
+def test_extract_wall_refusal_info_events_caps_and_counts_drops():
     import io
 
-    event = dict(sequence=1, at_s=12.0, cells=[dict(centre=[1.0, 2.0, 3.0])])
-    robots = [dict(robot_id="robot_4", flight=dict(wall_refusals=[event]))]
-    sink, seen = io.StringIO(), {}
-    for _ in range(2):
-        records = sim_trial.robot_state_records(robots, 0, 80.4)
-        sim_trial.archive_wall_refusals(records, sink, seen, limit_bytes=1024)
-        assert "cells" not in records[0]["flight"]["wall_refusals"][0]
-    assert len(sink.getvalue().splitlines()) == 1
-    assert json.loads(sink.getvalue())["cells"] == event["cells"]
-    event["sequence"] = 2
-    sim_trial.archive_wall_refusals(
-        sim_trial.robot_state_records(robots, 0, 80.4), sink, seen, limit_bytes=1
+    event = dict(
+        robot_id="robot_4", at_s=12, sequence=1, cells=[dict(centre=[1, 2, 3])]
+    )
+    line = "[INFO] [drone]: SWARMDECK_WALL_REFUSAL " + json.dumps(event)
+    second = line.replace('"sequence": 1', '"sequence": 2')
+    sink = io.StringIO()
+    stats = sim_trial.extract_wall_refusals(
+        [line, line, "unrelated", second], sink, limit_bytes=len(json.dumps(event)) + 2
     )
     assert len(sink.getvalue().splitlines()) == 1
-    assert "cells" in robots[0]["flight"]["wall_refusals"][0]
+    assert json.loads(sink.getvalue())["cells"] == event["cells"]
+    assert stats == dict(written=1, dropped=1, duplicates=1, malformed=0)
+    sink = io.StringIO()
+    stats = sim_trial.extract_wall_refusals([line], sink, event_limit_bytes=10)
+    assert stats["dropped"] == 1 and sink.getvalue() == ""

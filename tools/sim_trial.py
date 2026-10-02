@@ -57,6 +57,13 @@ except ModuleNotFoundError:  # Run as tools/sim_trial.py from a checkout.
     import sim_trial_metrics as metrics
 
 REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
+from adapters.drone_diagnostics import (  # noqa: E402
+    WALL_REFUSAL_PREFIX,
+    WALL_REFUSAL_EVENT_BYTES,
+    WALL_REFUSAL_RUN_BYTES,
+)
+
 TOOLS = Path(__file__).resolve().parent
 MGG_ENV = ("SWARMDECK_MGG_TOUR", "SWARMDECK_MGG_FLEET")
 MAPPING_IMAGE = "swarmdeck-mapping:mola-native"
@@ -185,31 +192,51 @@ def robot_state_records(robots: list[dict], t: float, sim_s) -> list[dict]:
     ]
 
 
-def archive_wall_refusals(records, sink, seen, *, limit_bytes=4 * 1024 * 1024):
-    """Archive each on-refusal cell dump once, at most 4 MiB per trial.
+def extract_wall_refusals(
+    lines,
+    sink,
+    *,
+    limit_bytes=WALL_REFUSAL_RUN_BYTES,
+    event_limit_bytes=WALL_REFUSAL_EVENT_BYTES,
+):
+    """Extract exact single-line INFO evidence, bounded per event and run.
 
-    State polls keep event summaries, not repeated 128-cell snapshots. The
-    bridge retains four recent events to tolerate polling/message ordering.
+    The cap applies to archived bytes, not poll frequency. Duplicates are
+    counted separately from dropped unique events; malformed JSON is ignored.
     """
-    for record in records:
-        flight = record.get("flight")
-        if not isinstance(flight, dict) or not flight.get("wall_refusals"):
+    stats = dict(written=0, dropped=0, duplicates=0, malformed=0)
+    seen = set()
+    for line in lines:
+        if WALL_REFUSAL_PREFIX not in line:
             continue
-        summaries = []
-        robot = record.get("robot_id")
-        for event in flight["wall_refusals"]:
-            key = (event.get("at_s", 0), event["sequence"])
-            if key > seen.get(robot, (-1, -1)):
-                line = (
-                    json.dumps(dict(robot_id=robot, sim_s=record.get("sim_s"), **event))
-                    + "\n"
-                )
-                if sink.tell() + len(line.encode("utf-8")) <= limit_bytes:
-                    sink.write(line)
-                seen[robot] = key
-            summaries.append({k: v for k, v in event.items() if k != "cells"})
-        record["flight"] = {**flight, "wall_refusals": summaries}
+        payload = line.split(WALL_REFUSAL_PREFIX, 1)[1].strip()
+        if (
+            len((WALL_REFUSAL_PREFIX + payload + "\n").encode("utf-8"))
+            > event_limit_bytes
+        ):
+            stats["dropped"] += 1
+            continue
+        try:
+            event = json.loads(payload)
+            key = (event["robot_id"], event["at_s"], event["sequence"])
+            if not isinstance(event["cells"], list):
+                raise ValueError("cells are not a list")
+            hash(key)
+        except (ValueError, KeyError, TypeError):
+            stats["malformed"] += 1
+            continue
+        if key in seen:
+            stats["duplicates"] += 1
+            continue
+        seen.add(key)
+        archived = json.dumps(event) + "\n"
+        if sink.tell() + len(archived.encode("utf-8")) > limit_bytes:
+            stats["dropped"] += 1
+        else:
+            sink.write(archived)
+            stats["written"] += 1
     sink.flush()
+    return stats
 
 
 def container_env(inspect_env: list[str]) -> dict[str, str]:
@@ -1011,11 +1038,7 @@ class Trial:
         until ``stop``. A failed read skips that period: the thread must not
         end before the trial does."""
         started = time.monotonic()
-        seen_refusals = {}
-        with (
-            (self.run / "robot_states.jsonl").open("a") as sink,
-            (self.run / "obstacle_cells.jsonl").open("a") as cell_sink,
-        ):
+        with (self.run / "robot_states.jsonl").open("a") as sink:
             while True:
                 try:
                     robots = self.fleet()
@@ -1025,7 +1048,6 @@ class Trial:
                         sim_s = None
                     t = round(time.monotonic() - started, 2)
                     records = robot_state_records(robots, t, sim_s)
-                    archive_wall_refusals(records, cell_sink, seen_refusals)
                     for record in records:
                         sink.write(json.dumps(record) + "\n")
                     sink.flush()
@@ -1361,6 +1383,15 @@ class Trial:
                     stderr=subprocess.STDOUT,
                     check=False,
                 )
+
+        def evidence_lines():
+            for path in sorted(logs.glob("*.log")):
+                with path.open(errors="replace") as stream:
+                    yield from stream
+
+        with (self.run / "obstacle_cells.jsonl").open("w") as sink:
+            stats = extract_wall_refusals(evidence_lines(), sink)
+        (self.run / "obstacle_cells_stats.json").write_text(json.dumps(stats, indent=2))
         mgg = logs / f"{self.container('mgg')}.log"
         if mgg.exists():
             shutil.copy2(mgg, self.run / "mgg.log")

@@ -51,6 +51,7 @@ Along or into the wall it meets it at 0.0. The landing approach's sweep
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 import math
 import time
@@ -597,57 +598,91 @@ def wall_clearance_at(point, cells: "ObstacleCells", reach_m: float = 2.0) -> fl
     return float(value) if value <= reach_m else math.inf
 
 
-def _narrow_opposing_run(point, centres, cell_m):
-    """Opposing occupied cube faces leave less than the shared free run.
+def _narrow_runs(points, centres, cell_m):
+    """Supported opposing columns, indexed once per vertical wall slab.
 
-    Single walls are deliberately not inflated by this policy: their .2 m
-    touch/departure rule is unchanged. Require wall evidence at flight height
-    and above, and test rows in this map's own voxel axes.
+    Row lookups replace a full-map scan at every route sample. Slab keys use
+    actual cell-centre heights, preserving the level/above boundary rules.
     """
-    centres = centres[
-        np.all(
-            np.abs(centres[:, :2] - point[:2]) <= MIN_AERIAL_FREE_RUN_M + cell_m, axis=1
+    columns = np.rint(centres[:, :2] / cell_m - 0.5).astype(int)
+    heights = np.unique(centres[:, 2])
+    cache = {}
+    result = np.zeros(len(points), dtype=bool)
+    for i, point in enumerate(points):
+        z = point[2]
+        key = tuple(
+            np.searchsorted(
+                heights,
+                [z - WALL_LEVEL_M, z + WALL_LEVEL_M, z + WALL_ABOVE_M],
+                side="right",
+            )
         )
-    ]
-    level = centres[np.abs(centres[:, 2] - point[2]) <= WALL_LEVEL_M]
-    above = centres[
-        (centres[:, 2] > point[2] + WALL_LEVEL_M)
-        & (centres[:, 2] <= point[2] + WALL_ABOVE_M)
-    ]
-    if not len(level) or not len(above):
-        return False
-    for axis in (0, 1):
-        other = 1 - axis
-        row = level[np.abs(level[:, other] - point[other]) <= cell_m / 2 + 1e-9]
-        supported = [
-            c
-            for c in row
-            if np.any(np.all(np.abs(above[:, :2] - c[:2]) < 1e-9, axis=1))
-        ]
-        if not supported:
-            continue
-        offsets = np.asarray(supported)[:, axis] - point[axis]
-        low, high = offsets[offsets < 0], offsets[offsets > 0]
-        if len(low) and len(high):
-            free_run = high.min() - low.max() - cell_m
-            # Adjacent cells in a single solid wall are not an opening.
-            # Ordinary wall crossings keep their existing objective policy.
-            if 1e-9 < free_run < MIN_AERIAL_FREE_RUN_M - 1e-9:
-                return True
-    return False
+        # The lower level boundary is inclusive.
+        key = (int(np.searchsorted(heights, z - WALL_LEVEL_M)), key[1], key[2])
+        if key not in cache:
+            level = (centres[:, 2] >= z - WALL_LEVEL_M) & (
+                centres[:, 2] <= z + WALL_LEVEL_M
+            )
+            above = (centres[:, 2] > z + WALL_LEVEL_M) & (
+                centres[:, 2] <= z + WALL_ABOVE_M
+            )
+            supported = set(map(tuple, columns[level])) & set(
+                map(tuple, columns[above])
+            )
+            rows = ({}, {})
+            for x, y in supported:
+                rows[0].setdefault(y, []).append((x + 0.5) * cell_m)
+                rows[1].setdefault(x, []).append((y + 0.5) * cell_m)
+            for table in rows:
+                for values in table.values():
+                    values.sort()
+            cache[key] = rows
+        for axis, table in enumerate(cache[key]):
+            other = 1 - axis
+            low_row = math.ceil((point[other] - cell_m / 2 - 1e-9) / cell_m - 0.5)
+            high_row = math.floor((point[other] + cell_m / 2 + 1e-9) / cell_m - 0.5)
+            for row in range(low_row, high_row + 1):
+                values = table.get(row, ())
+                j = bisect_left(values, point[axis])
+                k = bisect_right(values, point[axis])
+                if j == 0 or k == len(values):
+                    continue
+                free_run = values[k] - values[j - 1] - cell_m
+                if 1e-9 < free_run < MIN_AERIAL_FREE_RUN_M - 1e-9:
+                    result[i] = True
+                    break
+    return result
+
+
+def _narrow_run_crossing(points, arcs, centres, cell_m):
+    narrow = _narrow_runs(points, centres, cell_m)
+    first = 0
+    if narrow[0]:
+        outside = np.flatnonzero(~narrow)
+        if not len(outside):
+            return 0.0  # no exit from the initial narrow run
+        first = int(outside[0])
+        clearance = _wall_clearances(
+            points[: first + 1], centres, MIN_AERIAL_FREE_RUN_M + cell_m
+        )
+        if np.any(clearance[1:] < clearance[:-1] - 1e-9):
+            return 0.0  # cannot borrow the exemption to approach either wall
+    later = np.flatnonzero(narrow[first:])
+    return float(arcs[first + later[0]]) if len(later) else None
 
 
 def first_narrow_run_crossing(route, cells, *, step_m=0.1):
-    """Minimum-run backstop for all route objectives, including return home."""
+    """Refuse entry, but allow a non-shrinking initial narrow prefix to exit.
+
+    After the first outside sample, any narrow run (including re-entry into
+    the same run) is refused. Shared by scouting, navigate and return home.
+    """
     polyline = np.asarray(route, dtype=float)
     centres = cells.snapshot().centres
     if len(polyline) < 2 or not len(centres):
         return None
     points, arcs = _resampled(polyline, step_m)
-    for point, arc in zip(points, arcs):
-        if _narrow_opposing_run(point, centres, cells.cell_m):
-            return float(arc)
-    return None
+    return _narrow_run_crossing(points, arcs, centres, cells.cell_m)
 
 
 def first_wall_crossing(
@@ -682,11 +717,9 @@ def first_wall_crossing(
             return 0.0  # along or into the wall it starts beside
         if not np.all(np.diff(clearance[: first + 1]) > _DEPARTURE_GROWTH_M):
             return 0.0  # it meets another on its way out
-    # Opposing-wall backstop complements MGG's minimum-run sweep width.
-    # Do not exempt a narrow corridor merely because the start can depart.
-    narrow = np.array([_narrow_opposing_run(p, centres, cells.cell_m) for p in points])
+    narrow = _narrow_run_crossing(points, arcs, centres, cells.cell_m)
     later = np.nonzero(touching[first:])[0]
-    crossings = list(arcs[np.nonzero(narrow)[0]])
+    crossings = [] if narrow is None else [narrow]
     if len(later):
         crossings.append(arcs[first + later[0]])
     return float(min(crossings)) if crossings else None

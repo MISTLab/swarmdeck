@@ -180,7 +180,7 @@ def generate_launch_description():
     sys.path.insert(0, "/app/swarmdeck_ros/src")
     sys.path.insert(0, "/app/adapters/protocol")
     sys.path.insert(0, str(here.resolve().parents[1]))
-    from adapters.drone_config import DroneConfig
+    from adapters.drone_config import DroneConfig, mgg_aerial_box_side_m
     from swarmdeck_sim.scenario.spawn_fleet import (
         MGG_PEER_BODY_RADIUS_M,
         MGG_SIZE_EXTENSION_M,
@@ -220,7 +220,9 @@ def generate_launch_description():
             # The one clearance budget (adapters/drone_config.py, lane
             # drone-door): the square the footprint circumscribes, with no
             # extension on top; MGG sweeps it exactly on its map's grid.
-            side = drone.mgg_aerial_box_side_m
+            side = mgg_aerial_box_side_m(
+                drone.footprint_radius_m, MOLA_MAP_RESOLUTION_M
+            )
             size = [side, side, 2 * spec.base_height]
             size_extension = 0.0
         else:
