@@ -92,6 +92,16 @@ def generate_launch_description():
     peer_body_mask = (
         os.environ.get("SWARMDECK_PEER_BODY_MASK", "false").strip().lower() == "true"
     )
+    from swarmdeck_peer.depth_capture import depth_enabled
+
+    depth_platform = json.loads(os.environ.get("SWARMDECK_PEER_PLATFORMS") or "{}").get(
+        robot, os.environ.get("SWARMDECK_DEPTH_PLATFORM", "unknown")
+    )
+    depth_active = depth_enabled(
+        os.environ.get("SWARMDECK_DEPTH_ENABLED", "false").lower() == "true",
+        depth_platform,
+    )
+    depth_env = os.environ if depth_active else {}
     config = "/cslam_ws/install/swarmdeck_cslam/share/swarmdeck_cslam/config/cslam_lidar.yaml"
     # Inter-robot closures merge the fleet into one component. They were
     # switched off on 2026-09-16 over a suspected 0.3 m vertical bias between
@@ -199,11 +209,25 @@ def generate_launch_description():
                 or f"/{ns}/camera/depth_image",
                 "color_info_topic": os.environ.get("SWARMDECK_COLOR_INFO_TOPIC")
                 or f"/{ns}/camera/camera_info",
+                "depth_info_topic": os.environ.get("SWARMDECK_DEPTH_INFO_TOPIC", ""),
                 "color_frame": os.environ.get("SWARMDECK_COLOR_FRAME", ""),
                 "color_frame_convention": os.environ.get(
                     "SWARMDECK_COLOR_FRAME_CONVENTION"
                 )
                 or ("body" if capture_provider == "simulation" else "optical"),
+                "depth_enabled": os.environ.get(
+                    "SWARMDECK_DEPTH_ENABLED",
+                    "false",
+                ).lower()
+                == "true",
+                "depth_platform": os.environ.get("SWARMDECK_DEPTH_PLATFORM", "unknown"),
+                "depth_stride": int(depth_env.get("SWARMDECK_DEPTH_STRIDE", "8")),
+                "depth_min_m": float(depth_env.get("SWARMDECK_DEPTH_MIN_M", "0.15")),
+                "depth_range_m": float(depth_env.get("SWARMDECK_DEPTH_RANGE_M", "3.5")),
+                "depth_hz": float(depth_env.get("SWARMDECK_DEPTH_HZ", "2.0")),
+                "depth_max_pose_age_s": float(
+                    depth_env.get("SWARMDECK_DEPTH_MAX_POSE_AGE_S", "0.1")
+                ),
                 "max_stored_raw_capture_points": int(
                     os.environ.get("SWARMDECK_MAX_STORED_RAW_CAPTURE_POINTS", "4096")
                 ),

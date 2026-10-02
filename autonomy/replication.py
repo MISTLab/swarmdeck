@@ -24,6 +24,7 @@ from urllib import error, request
 from uuid import UUID
 
 from .map_epochs import robot_run_id
+from .contracts import SubmapId
 
 MAX_CHUNK_BYTES = 8 * 1024 * 1024
 MAX_CHUNK_REFS = 65_536
@@ -322,7 +323,7 @@ class ReplicaChange:
 
 def _stable_id(value) -> str:
     key = value["submap_id"]
-    return f"{key['robot_id']}/{key['session_id']}/submap/{key['seq']}"
+    return SubmapId.from_dict(key).stable_id
 
 
 _POSE_KEYS = ("T_component_submap", "pose_revision")
@@ -945,6 +946,7 @@ class ReplicaStore:
                 key["robot_id"],
                 key["session_id"],
                 key["seq"],
+                key.get("source", ""),
             )
         except KeyError as exc:
             raise ValueError("submap_id is incomplete") from exc
@@ -952,6 +954,7 @@ class ReplicaStore:
             not isinstance(result[0], str)
             or not isinstance(result[1], str)
             or type(result[2]) is not int
+            or result[3] not in ("", "depth")
         ):
             raise ValueError("submap_id is invalid")
         return result
@@ -1114,7 +1117,9 @@ class ReplicaStore:
             manifests[component_id] = manifest
 
             def stable(keys):
-                return frozenset(f"{r}/{s}/submap/{n}" for r, s, n in keys)
+                return frozenset(
+                    SubmapId(r, s, n, source).stable_id for r, s, n, source in keys
+                )
 
             component_changes[component_id] = ComponentChange(
                 stable(upserted_keys),
@@ -1395,6 +1400,29 @@ class ReplicaStore:
             }
             for r, s, v, e, run in rows
         ]
+
+    def observation_contracts(self, session_id: str) -> dict:
+        """Current-run capabilities from the existing revision-checked cache.
+
+        Do not JSON-scan every stored map on each capability poll. Publications
+        already populate this cache; old or reset runs still fail closed.
+        """
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT robot FROM manifests WHERE session=? ORDER BY robot LIMIT 129",
+                (session_id,),
+            ).fetchall()
+            if len(rows) > 128:
+                raise OverflowError("Capability catalogue exceeds its peer budget")
+            result = {}
+            for (robot,) in rows:
+                envelope = self._stored(robot, session_id)
+                if envelope is not None:
+                    result[robot] = {
+                        "run_id": envelope["run_id"],
+                        "contract": envelope.get("depth_observation_contract"),
+                    }
+            return result
 
     def snapshots(self, session_id: str | None = None):
         """Read a bounded, consistent set of replica manifests for display.

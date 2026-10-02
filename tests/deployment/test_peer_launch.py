@@ -273,3 +273,22 @@ def test_simulation_spacing_rejects_invalid_values(monkeypatch, value):
     with pytest.raises(ValueError, match="finite and positive"):
         module.simulation_keyframe_overrides("simulation")
     assert module.simulation_keyframe_overrides("fast_livo2") == {}
+
+
+@pytest.mark.parametrize("platform,requested", [("bunker", "false"), ("drone", "true")])
+def test_disabled_depth_launch_ignores_invalid_numeric_environment(
+    monkeypatch, tmp_path, platform, requested
+):
+    monkeypatch.setenv("SWARMDECK_MISSION_ID", "6f6afc5c-9a34-4eb4-8243-731629872d25")
+    monkeypatch.setenv("SWARMDECK_PEER_NAMES", '["alpha"]')
+    monkeypatch.setenv("SWARMDECK_PEER_INDEX", "0")
+    monkeypatch.setenv("ROS_DOMAIN_ID", "173")
+    monkeypatch.setenv("SWARMDECK_MAP_STORE", str(tmp_path))
+    monkeypatch.setenv("SWARMDECK_PEER_PLATFORMS", json.dumps({"alpha": platform}))
+    monkeypatch.setenv("SWARMDECK_DEPTH_ENABLED", requested)
+    monkeypatch.setenv("SWARMDECK_DEPTH_STRIDE", "invalid-but-disabled")
+    nodes = _load(monkeypatch).generate_launch_description()
+    bridge = next(
+        node for node in nodes if getattr(node, "name", "") == "onboard_mapper"
+    )
+    assert bridge.parameters[0]["depth_stride"] == 8

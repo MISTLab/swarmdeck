@@ -75,6 +75,7 @@ json ready(const swarmdeck_mapping::RuntimeLimits& limits)
   return {
       {"protocol", kProtocol},
       {"type", "ready"},
+      {"depth_observation_contract", 1},
       {"limits",
        {{"max_line_bytes", limits.max_line_bytes},
         {"max_snapshot_bytes", limits.max_snapshot_bytes},

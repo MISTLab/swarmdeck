@@ -472,6 +472,14 @@ class Bridge(Node):
             "color_info_topic": "",
             "color_frame": "",
             "color_frame_convention": "optical",
+            "depth_info_topic": "",
+            "depth_enabled": False,
+            "depth_platform": "unknown",
+            "depth_stride": 8,
+            "depth_min_m": 0.15,
+            "depth_range_m": 3.5,
+            "depth_hz": 2.0,
+            "depth_max_pose_age_s": 0.1,
             "max_stored_raw_capture_points": DEFAULT_STORED_RAW_CAPTURE_POINTS,
             # Peer-body masking. Off unless a profile turns it on; see the
             # block that reads these below for why hardware leaves it off.
@@ -596,6 +604,10 @@ class Bridge(Node):
         self.clouds, self.odoms, self.capture_calibrations = {}, {}, {}
         self.color_images, self.depth_images = {}, {}
         self.color_info = None
+        self.depth_info = None
+        self.separate_depth_info = bool(
+            p["depth_info_topic"] and p["depth_info_topic"] != p["color_info_topic"]
+        )
         self.color_images_received = self.depth_images_received = 0
         self.color_frames_rejected = 0
         self.color_capture_attempts = self.color_pairs_selected = 0
@@ -605,6 +617,9 @@ class Bridge(Node):
         self.color_frame_convention = str(p["color_frame_convention"])
         if self.color_frame_convention not in {"optical", "body"}:
             raise ValueError("color_frame_convention must be optical or body")
+        from swarmdeck_peer.depth_capture_ros import BridgeDepthCapture
+
+        self.depth_capture = BridgeDepthCapture(self, p)
         self.pending_capture_since = {}
         self.raw_captures, self.raw_capture_metadata = {}, {}
         self.raw_capture_collisions = {}
@@ -700,17 +715,26 @@ class Bridge(Node):
         self.sensor_node.create_subscription(
             PointCloud2, p["cloud_topic"], self.raw_cloud, qos_profile_sensor_data
         )
-        if p["color_topic"] and p["depth_topic"] and p["color_info_topic"]:
+        if p["color_topic"]:
             self.sensor_node.create_subscription(
                 Image, p["color_topic"], self._color_image, qos_profile_sensor_data
             )
+        if p["depth_topic"]:
             self.sensor_node.create_subscription(
                 Image, p["depth_topic"], self._depth_image, qos_profile_sensor_data
             )
+        if p["color_info_topic"]:
             self.sensor_node.create_subscription(
                 CameraInfo,
                 p["color_info_topic"],
                 self._color_info,
+                qos_profile_sensor_data,
+            )
+        if self.separate_depth_info and self.depth_capture.enabled:
+            self.sensor_node.create_subscription(
+                CameraInfo,
+                p["depth_info_topic"],
+                self._depth_camera_info,
                 qos_profile_sensor_data,
             )
         if self.raw_capture_enabled:
@@ -816,6 +840,10 @@ class Bridge(Node):
         with self._shared_lock:
             self.depth_images_received += 1
             self.color_frames_rejected += not accepted
+
+    def _depth_camera_info(self, message):
+        with self._shared_lock:
+            self.depth_info = message
 
     def _color_info(self, message):
         with self._shared_lock:
@@ -969,6 +997,7 @@ class Bridge(Node):
         with self._authority_send_lock:
             self._authority_closed = True
         self.closed.set()
+        self.depth_capture.close()
         self.authority_heartbeat_thread.join(timeout=AUTHORITY_HEARTBEAT_JOIN_TIMEOUT_S)
         if self.authority_heartbeat_thread.is_alive():
             self.get_logger().error(
@@ -1333,7 +1362,7 @@ class Bridge(Node):
                 # normalized scan timestamp used by calibration/raw joins.
                 lambda selected: self._capture_colors(selected, odom.header),
             )
-            accepted = self.core.capture(
+            accepted = self.depth_capture.capture_keyframe(
                 seq,
                 stamp,
                 pose_matrix(odom.pose.pose),
@@ -1344,6 +1373,14 @@ class Bridge(Node):
                 colors_rgba=colors,
             )
             if accepted:
+                self.depth_capture.set_anchor(
+                    self.core.key(seq),
+                    self.core.local_poses[self.core.key(seq)],
+                    stamp,
+                    observed_at_ns=(
+                        stamp if provenance is None else provenance.capture_end_ns
+                    ),
+                )
                 if provenance is not None:
                     self.qualified_capture_count += 1
                 keyframe = self.core.key(seq)
@@ -1601,6 +1638,7 @@ class Bridge(Node):
             self._authority_heartbeat.invalidate()
 
     def _snapshot(self):
+        self.depth_capture._publish_revision()
         with self._shared_lock:
             last_sensor_at = self.last_sensor_at
             normalized_count = self.normalized_count
@@ -1793,6 +1831,7 @@ class Bridge(Node):
             ),
             "color_images_received": self.color_images_received,
             "depth_images_received": self.depth_images_received,
+            "depth_capture": self.depth_capture.status(),
             "color_frames_rejected": self.color_frames_rejected,
             "color_capture_attempts": self.color_capture_attempts,
             "color_pairs_selected": self.color_pairs_selected,

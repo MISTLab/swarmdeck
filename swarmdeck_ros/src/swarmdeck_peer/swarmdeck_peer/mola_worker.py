@@ -1024,7 +1024,9 @@ class MolaWorker:
         return started, self._attempt(peer)
 
     @staticmethod
-    def _write_worker_status(peer: Path, source_sha: str, error: str) -> None:
+    def _write_worker_status(
+        peer: Path, source_sha: str, error: str, *, depth_contract=0, run_id=None
+    ) -> None:
         """Record the last attempt's outcome in ``<peer>/mola/worker.json``.
 
         The bridge reports ``error`` as ``product_error`` in the peer's
@@ -1041,6 +1043,8 @@ class MolaWorker:
             "source_sha256": source_sha,
             "error": error[:WORKER_STATUS_MAX_ERROR_CHARS],
         }
+        if depth_contract == 1 and run_id is not None and not error:
+            status.update(depth_observation_contract=1, run_id=run_id)
         try:
             mola_root.mkdir(parents=True, exist_ok=True)
             _atomic_json(mola_root / "worker.json", status)
@@ -1158,7 +1162,13 @@ class MolaWorker:
                     self._published_build_started[peer] = started
                     self._honoured_request[peer] = requests.get(peer)
                 self._write_worker_status(
-                    self._product_peer(peer), outcome.source_sha256, ""
+                    self._product_peer(peer),
+                    outcome.source_sha256,
+                    "",
+                    depth_contract=getattr(
+                        self._runtimes.get(peer), "depth_observation_contract", 0
+                    ),
+                    run_id=self._peer_runs.get(peer),
                 )
                 self._log_outcome(peer, None)
                 if (

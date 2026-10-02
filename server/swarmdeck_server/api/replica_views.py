@@ -766,7 +766,9 @@ def _submap_id(value: Any) -> str:
         robot = value.get("robot_id", "")
         session = value.get("session_id", "")
         seq = value.get("seq", "")
-        return f"{robot}/{session}/submap/{seq}"
+        return f"{robot}/{session}/submap/{seq}" + (
+            "/depth" if value.get("source") == "depth" else ""
+        )
     return str(value)
 
 
