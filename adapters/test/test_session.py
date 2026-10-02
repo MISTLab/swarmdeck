@@ -1072,7 +1072,9 @@ def test_fallback_planner_false_is_refused(sim_module, objective):
     bridge = SimpleNamespace(id="sim", objective_planner=None)
     for name in ("plan_objective", "return_home"):
         setattr(
-            bridge, name, types.MethodType(getattr(sim_module.RobotBridge, name), bridge)
+            bridge,
+            name,
+            types.MethodType(getattr(sim_module.RobotBridge, name), bridge),
         )
     results = []
 

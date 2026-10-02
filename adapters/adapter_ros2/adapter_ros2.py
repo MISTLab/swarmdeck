@@ -950,7 +950,7 @@ class HardwareBridge(
 
     def body_command(
         self, action: str, height: float | None = None, **kwargs: Any
-    ) -> None:
+    ) -> str | None:
         """Claim/release the body lease, sit/stand, or adjust stand height.
 
         `stand` powers the motors first when `services.power_on` is set —
@@ -959,34 +959,48 @@ class HardwareBridge(
         keepalive; without that, `/power_on` returns KeepaliveMotorsOffError
         and the GUI button looks like a no-op. Each call is a Trigger;
         failures are logged and not retried here.
+
+        Returns the refusal reason (unknown action, the action's own service
+        missing or not succeeding), or None; the session reports it.
         """
         action = str(action or "")
         if action == "set_height" or (action == "stand" and height is not None):
             if height is not None:
-                self.set_stand_height(float(height))
-                return
+                if not self.set_stand_height(height):
+                    return f"invalid stand height {height!r}"
+                return None
         if action not in BODY_ACTIONS:
-            return
+            return f"unknown body action {action!r}"
         pub = getattr(self, "pub_body_cmd", None)
         if pub is not None and String is not None:
             msg = String()
             msg.data = action
             pub.publish(msg)
-            return
+            return None
         if action == "claim":
-            self._call_trigger("claim")
+            ok = self._call_trigger("claim")
             self._call_trigger("estop_release")
             self._call_trigger("clear_keepalive")
-            return
+            return self._body_refusal("claim", ok)
         if action == "stand":
             self._call_trigger("estop_release")
             self._call_trigger("clear_keepalive")
             self._call_trigger("power_on")
-            self._call_trigger("stand")
+            ok = self._call_trigger("stand")
             if self._target_body_height != 0.0:
                 self.set_stand_height(self._target_body_height)
-            return
-        self._call_trigger(action)
+            return self._body_refusal("stand", ok)
+        return self._body_refusal(action, self._call_trigger(action))
+
+    def _body_refusal(self, name: str, ok: bool) -> str | None:
+        """The reason a body action's own Trigger did not succeed, or None.
+        Optional helper services (e-stop release, keepalive, power) stay
+        logged only, as before."""
+        if ok:
+            return None
+        if self._body_clients.get(name) is None or Trigger is None:
+            return f"body command {name!r} has no service configured"
+        return f"body service {name!r} did not succeed"
 
     def _call_trigger(self, name: str) -> bool:
         client = self._body_clients.get(name)

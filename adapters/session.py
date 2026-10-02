@@ -255,12 +255,15 @@ async def dispatch_command(bridge, msg, loop, send=None):
                 await send(result)
 
 
-async def _execute_admission(loop, bridge, fn):
+async def _execute_admission(loop, bridge, fn, false_reason=None):
     # Executor threads do not inherit ContextVars. Preserve both warning-based
-    # epoch refusals and the bridge's explicit refusal return value.
+    # epoch refusals and the bridge's explicit refusal return value: a reason
+    # string, or (where the bridge's API returns a bool) False.
     reason = await loop.run_in_executor(None, copy_context().run, fn)
     if isinstance(reason, str):
         _emit(bridge, "warning", reason)
+    elif reason is False and false_reason is not None:
+        _emit(bridge, "warning", false_reason)
 
 
 async def _dispatch_command(
@@ -470,7 +473,17 @@ async def _dispatch_command(
                             return fn()
                         return fn(objective, msg.get("goal", {}))
 
-                await _execute_admission(loop, bridge, run_if_current)
+                # The fallbacks return False with no objective planner or a
+                # failed plan; None is only the epoch refusal above.
+                await _execute_admission(
+                    loop,
+                    bridge,
+                    run_if_current,
+                    false_reason=(
+                        f"Objective {objective} refused: no objective planner, "
+                        "or planning failed"
+                    ),
+                )
     elif kind == "cancel_goal":
         operator_cancel = getattr(bridge, "operator_cancel_goal", None)
         if callable(operator_cancel):
@@ -493,7 +506,10 @@ async def _dispatch_command(
                     "Command rejected: robot map epoch changed during admission",
                 )
                 return
-            reason = _call(bridge, "drive_refusal")
+            # Only motion is refused: a zero packet (release, hardStop) hovers
+            # or ends teleop, and drive() already ignores it when not flying.
+            moving = any(float(v or 0.0) != 0.0 for v in (lin, ang, *extra))
+            reason = _call(bridge, "drive_refusal") if moving else None
             if isinstance(reason, str):
                 _emit(bridge, "warning", f"Takeover motion refused: {reason}")
                 return
