@@ -310,7 +310,7 @@ class ObstacleCells:
         point = np.asarray(point)
         distance = np.linalg.norm(snap.centres[:, :2] - point[:2], axis=1)
         dz = snap.centres[:, 2] - point[2]
-        mask = (distance <= radius_m) & (np.abs(dz) <= radius_m)
+        mask = np.linalg.norm(snap.centres - point, axis=1) <= radius_m
         if wall_only:
             mask &= (dz >= -WALL_LEVEL_M) & (dz <= WALL_ABOVE_M)
         candidates = np.nonzero(mask)[0]

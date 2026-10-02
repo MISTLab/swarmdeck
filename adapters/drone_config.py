@@ -58,7 +58,9 @@ LANDING_SITE_BELOW_M = 0.3
 # rounded DOWN to that layer's grid, without another body margin. Raw
 # occupied-voxel rasterization can still close an oblique narrow opening:
 # - MGG's aerial body: the square the footprint circumscribes (side r*sqrt(2),
-#   0.5 m), no size extension, swept exactly on MGG's map grid;
+#   0.5 m), no size extension, swept exactly on MGG's map grid. The r2
+#   free-run eligibility policy below raises the sweep width to .600001 m
+#   so it cannot offer EGO an unexecutable three-voxel opening;
 # - EGO's grid_map/obstacles_inflation: r on EGO's 0.1 m grid (0.3 m);
 # - the adapter's pass-through wall distance: r on its 0.2 m cells (0.2 m,
 #   to cell centres: WALL_TOUCH_M, intermediate EGO goals).

@@ -7701,6 +7701,7 @@ def test_missing_or_mismatched_origin_keeps_hits_but_never_clears(
     drone_module, sim_module, monkeypatch
 ):
     bridge = make_bridge(drone_module, sim_module)
+    bridge.ground.add_points = Mock(wraps=bridge.ground.add_points)
     now = [10.0]
     monkeypatch.setattr(drone_module.time, "monotonic", lambda: now[0])
     header = SimpleNamespace(
@@ -7720,6 +7721,7 @@ def test_missing_or_mismatched_origin_keeps_hits_but_never_clears(
     assert len(bridge.obstacles.snapshot().keys) == 0
     now[0] += 0.21
     bridge._expire_scan_origins()
+    bridge.ground.add_points.assert_not_called()
     assert bridge.flight_counters()["scan_clearing_skipped"] == 1
     assert len(bridge.obstacles.snapshot().keys) == 1
 
@@ -7753,3 +7755,23 @@ def test_narrow_run_backstop_also_refuses_operator_and_home_routes(
     assert bridge.nav_status == "failed"
     bridge._send_ego_goal.assert_not_called()
     assert bridge.flight_counters()["wall_refusals"][-1]["reason"] == "narrow free run"
+
+
+def test_reordered_scan_is_fused_once_with_capture_provenance(
+    drone_module, sim_module, monkeypatch
+):
+    bridge = make_bridge(drone_module, sim_module)
+    header = SimpleNamespace(
+        frame_id="robot_4/odom", stamp=SimpleNamespace(sec=3, nanosec=1)
+    )
+    monkeypatch.setattr(
+        drone_module, "cloud_xyz", lambda msg: np.array([[1.1, 2.1, 1.3]])
+    )
+    bridge._on_points(SimpleNamespace(header=header))
+    assert len(bridge.obstacles.snapshot().keys) == 0
+    bridge._on_scan_origin(
+        SimpleNamespace(header=header, point=SimpleNamespace(x=0.0, y=0.0, z=1.737))
+    )
+    row = bridge.obstacles.diagnostics((1.0, 2.0, 1.3))[0]
+    assert row["hit_count"] == 1
+    assert row["scan"] == "('robot_4/odom', 3, 1)"

@@ -887,9 +887,9 @@ def test_a_drones_planning_box_is_its_footprint_budget(
     launch_module, monkeypatch, tmp_path
 ):
     """One clearance budget (adapters/drone_config.py, lane drone-door):
-    MGG's aerial body is the square the drone's footprint circumscribes
-    (half-size r / sqrt 2), as tall as the body, with no size extension; a
-    ground robot's box and extension are unchanged."""
+    MGG's sweep contains the circumscribed physical square and enforces
+    the four-voxel minimum free run, with unchanged body height and zero
+    size extension. Ground robot geometry is unchanged."""
     from adapters.drone_config import DroneConfig, mgg_aerial_box_side_m
     from swarmdeck_sim.scenario.spawn_fleet import robot_spec
 
@@ -1138,8 +1138,8 @@ def test_the_one_clearance_budget_drives_every_layer(
     """Lane drone-door: the drone's footprint radius (DroneConfig, from the
     platform spec) is the one clearance budget. Each layer's pass-through
     value derives from it, rounded down to that layer's grid, so a body that
-    fits an opening is never refused for quantisation and no layer stacks a
-    margin: MGG's aerial box half-size r / sqrt 2 (deploy/mgg), EGO's
+    fits the shared minimum free run is not handed to a stricter consumer:
+    MGG's box contains half-size r / sqrt 2 plus run eligibility, EGO's
     inflation floor(r / 0.1) * 0.1 (deploy/drone), the adapter's wall touch
     floor(r / 0.2) * 0.2 (adapters/drone_clearance). Dwell points keep 1 m."""
     from adapters import drone_clearance
