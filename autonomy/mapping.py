@@ -318,7 +318,7 @@ class SubmapStore:
             )
 
     def record_capture(
-        self, capture: CalibratedCapture, calibration: Calibration
+        self, capture: CalibratedCapture, calibration: Calibration, *, source: str = ""
     ) -> bool:
         """Persist calibrated source evidence; return false for an exact replay."""
 
@@ -333,6 +333,8 @@ class SubmapStore:
         ).hexdigest()
         calibration_digest = hashlib.sha256(calibration_json.encode()).hexdigest()
         key = capture.keyframe_id
+        capture_id = key.stable_id + ("/" + source if source else "")
+        SubmapId(key.robot_id, key.session_id, key.seq, source)
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
             try:
@@ -361,7 +363,7 @@ class SubmapStore:
                 old_capture = self._db.execute(
                     """SELECT digest, capture_json, calibration_json
                        FROM captures WHERE keyframe_id=?""",
-                    (key.stable_id,),
+                    (capture_id,),
                 ).fetchone()
                 if old_capture is not None:
                     if old_capture["digest"] != capture_digest:
@@ -374,7 +376,7 @@ class SubmapStore:
                         ) != json.loads(calibration_json):
                             raise DuplicateConflictError(
                                 "keyframe capture was reused with other values: "
-                                f"{key.stable_id}"
+                                f"{capture_id}"
                             )
                         self._db.execute(
                             """UPDATE captures SET digest=?, capture_json=?, calibration_json=?
@@ -383,7 +385,7 @@ class SubmapStore:
                                 capture_digest,
                                 capture_json,
                                 calibration_json,
-                                key.stable_id,
+                                capture_id,
                             ),
                         )
                     self._db.execute("COMMIT")
@@ -391,7 +393,7 @@ class SubmapStore:
                 self._db.execute(
                     "INSERT INTO captures VALUES (?, ?, ?, ?, ?, ?, ?)",
                     (
-                        key.stable_id,
+                        capture_id,
                         key.robot_id,
                         key.session_id,
                         key.seq,
@@ -406,14 +408,16 @@ class SubmapStore:
                 self._db.execute("ROLLBACK")
                 raise
 
-    def get_capture(self, keyframe_id: KeyframeId) -> dict[str, object]:
+    def get_capture(
+        self, keyframe_id: KeyframeId, *, source: str = ""
+    ) -> dict[str, object]:
         """Return the canonical durable capture/calibration record."""
 
         with self._lock:
             row = self._db.execute(
                 """SELECT digest, capture_json, calibration_json FROM captures
                    WHERE keyframe_id=?""",
-                (keyframe_id.stable_id,),
+                (keyframe_id.stable_id + ("/" + source if source else ""),),
             ).fetchone()
         if row is None:
             raise KeyError(keyframe_id.stable_id)
@@ -581,7 +585,15 @@ class SubmapStore:
                     "qualified ray evidence requires one capture and one sensor origin"
                 )
             capture_key = next(iter(poses))
-            if SubmapId.from_keyframe(capture_key) != submap_id:
+            if (
+                SubmapId(
+                    capture_key.robot_id,
+                    capture_key.session_id,
+                    capture_key.seq,
+                    submap_id.source,
+                )
+                != submap_id
+            ):
                 raise ValueError(
                     "qualified ray evidence capture must identify the submap"
                 )
@@ -589,7 +601,10 @@ class SubmapStore:
                 capture_row = self._db.execute(
                     """SELECT capture_json, calibration_json FROM captures
                        WHERE keyframe_id=?""",
-                    (capture_key.stable_id,),
+                    (
+                        capture_key.stable_id
+                        + ("/" + submap_id.source if submap_id.source else ""),
+                    ),
                 ).fetchone()
             if capture_row is None:
                 raise ValueError(
@@ -956,7 +971,12 @@ class SubmapStore:
             else {}
         )
         return _StoredSubmap(
-            SubmapId(row["robot_id"], row["session_id"], row["submap_seq"]),
+            SubmapId(
+                row["robot_id"],
+                row["session_id"],
+                row["submap_seq"],
+                "depth" if row["submap_id"].endswith("/depth") else "",
+            ),
             row["geometry_revision"],
             keyframes,
             local_poses,
@@ -1083,6 +1103,7 @@ class CorrectionAwareMapper:
         *,
         replace: bool = False,
         colors_rgba: np.ndarray | None = None,
+        source: str = "",
     ) -> int:
         if capture.calibration_version != calibration.version:
             raise ValueError(
@@ -1091,11 +1112,16 @@ class CorrectionAwareMapper:
         if capture.sensor_frame != calibration.sensor_frame:
             raise ValueError("capture sensor frame does not match supplied calibration")
         source_points = _points(points_sensor)
-        self.store.record_capture(capture, calibration)
+        self.store.record_capture(capture, calibration, source=source)
         points_local = _transform(calibration.T_base_sensor, source_points)
         sensor_origin = tuple(row[3] for row in calibration.T_base_sensor[:3])
         return self.store.add_submap(
-            SubmapId.from_keyframe(capture.keyframe_id),
+            SubmapId(
+                capture.keyframe_id.robot_id,
+                capture.keyframe_id.session_id,
+                capture.keyframe_id.seq,
+                source,
+            ),
             points_local,
             keyframe_poses_local={capture.keyframe_id: IDENTITY_SE3},
             sensor_origins_local=(sensor_origin,),

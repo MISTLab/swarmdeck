@@ -298,6 +298,23 @@ int main()
     return buildNativePlannerGrid(*clearing_bridge.currentSnapshot(), limits);
   };
 
+  // A newer depth return may clear unknown space, never retire lidar endpoints.
+  const std::vector<SubmapInput> depth_captures{
+      capture("body", body_points, 100, true),
+      capture("a/depth", beyond_points, 200, true),
+      capture("b/depth", beyond_points, 300, true),
+      capture("c/depth", beyond_points, 400, true)};
+  const auto depth_grid = clearing_grid(depth_captures);
+  require(contains(depth_grid->occupied, body_voxel) && depth_grid->retired_count == 0,
+          "depth rays retired a lidar occupied voxel in full rebuild");
+  NativePlannerAccumulator depth_accumulator(PlannerGridLimits{});
+  for (const auto& frame : depth_captures) depth_accumulator.endpoints(frame);
+  for (const auto& frame : depth_captures) depth_accumulator.rays(frame, 10000);
+  const auto depth_incremental = depth_accumulator.snapshot(version(1, 'a'), identity('a'));
+  require(contains(depth_incremental->occupied, body_voxel) &&
+              depth_incremental->retired_count == 0 && !depth_incremental->free.empty(),
+          "depth rays retired lidar or failed to clear unknown space incrementally");
+
   const std::vector<SubmapInput> retiring_captures{
       capture("body", body_points, 100, true),
       capture("clear_a", beyond_points, 200, true),

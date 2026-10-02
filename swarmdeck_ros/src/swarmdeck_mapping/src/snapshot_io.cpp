@@ -89,7 +89,11 @@ std::string submapId(const json& value)
   const auto robot = boundedString(value.at("robot_id"), "robot_id", 128);
   const auto session = boundedString(value.at("session_id"), "session_id", 128);
   const auto seq = uintValue(value.at("seq"), "submap seq");
-  return robot + "/" + session + "/submap/" + std::to_string(seq);
+  const auto source = value.value("source", std::string{});
+  if (!source.empty() && source != "depth")
+    throw std::invalid_argument("unsupported submap observation source");
+  return robot + "/" + session + "/submap/" + std::to_string(seq) +
+         (source.empty() ? "" : "/" + source);
 }
 
 void validateFiniteTriples(const json& values, const char* field)

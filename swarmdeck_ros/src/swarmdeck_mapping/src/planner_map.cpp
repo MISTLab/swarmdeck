@@ -87,11 +87,19 @@ struct RayCandidate
   std::size_t additions{};
 };
 
+// Depth may clear previously unknown space, but may never retire an occupied
+// endpoint (including another depth endpoint). Lidar retirement is unchanged.
+bool isDepth(const std::string& id)
+{
+  return id.size() >= 6 && id.compare(id.size() - 6, 6, "/depth") == 0;
+}
+
 struct RayFrame
 {
   Point3d origin;
   std::uint64_t observed_at_ns{};
   std::vector<RayCandidate> candidates;
+  bool depth{};
 };
 
 /**
@@ -443,7 +451,7 @@ void NativePlannerAccumulator::rays(const SubmapInput& frame, std::size_t work_b
       if (found != state.occupied.end())
       {
         auto& evidence = found->second.visibility;
-        if (!counted && frame.observed_at_ns > evidence.newest_endpoint_ns &&
+        if (!isDepth(frame.external_id) && !counted && frame.observed_at_ns > evidence.newest_endpoint_ns &&
             sample.z <= evidence.highest_endpoint_z + state.limits.clearing_height_tolerance_m)
         {
           counted = true;
@@ -643,7 +651,7 @@ std::shared_ptr<const NativePlannerGrid> buildNativePlannerGrid(
       if ((index & 4095U) == 0) checkTime(started, limits);
     }
 
-    RayFrame frame{origin, keyframe.observed_at_ns, {}};
+    RayFrame frame{origin, keyframe.observed_at_ns, {}, isDepth(keyframe.external_id)};
     frame.candidates.reserve(representatives.size());
     for (const auto& item : representatives)
     {
@@ -746,7 +754,7 @@ std::shared_ptr<const NativePlannerGrid> buildNativePlannerGrid(
           // nothing either: it passed over them, not through them (the road
           // case in the retirement note below), so it neither counts nor
           // frees the voxel.
-          if (found != occupied.end() && !counted &&
+          if (!frame.depth && found != occupied.end() && !counted &&
               frame.observed_at_ns > found->second.newest_endpoint_ns &&
               sample.z <= found->second.highest_endpoint_z +
                               limits.clearing_height_tolerance_m)

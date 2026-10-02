@@ -472,6 +472,13 @@ class Bridge(Node):
             "color_info_topic": "",
             "color_frame": "",
             "color_frame_convention": "optical",
+            "depth_enabled": False,
+            "depth_platform": "unknown",
+            "depth_stride": 8,
+            "depth_min_m": 0.15,
+            "depth_range_m": 3.5,
+            "depth_hz": 2.0,
+            "depth_max_pose_age_s": 0.1,
             "max_stored_raw_capture_points": DEFAULT_STORED_RAW_CAPTURE_POINTS,
             # Peer-body masking. Off unless a profile turns it on; see the
             # block that reads these below for why hardware leaves it off.
@@ -605,6 +612,9 @@ class Bridge(Node):
         self.color_frame_convention = str(p["color_frame_convention"])
         if self.color_frame_convention not in {"optical", "body"}:
             raise ValueError("color_frame_convention must be optical or body")
+        from swarmdeck_peer.depth_capture_ros import BridgeDepthCapture
+
+        self.depth_capture = BridgeDepthCapture(self, p)
         self.pending_capture_since = {}
         self.raw_captures, self.raw_capture_metadata = {}, {}
         self.raw_capture_collisions = {}
@@ -816,6 +826,9 @@ class Bridge(Node):
         with self._shared_lock:
             self.depth_images_received += 1
             self.color_frames_rejected += not accepted
+            info = self.color_info
+        if accepted:
+            self.depth_capture.submit(message, info)
 
     def _color_info(self, message):
         with self._shared_lock:
@@ -969,6 +982,7 @@ class Bridge(Node):
         with self._authority_send_lock:
             self._authority_closed = True
         self.closed.set()
+        self.depth_capture.close()
         self.authority_heartbeat_thread.join(timeout=AUTHORITY_HEARTBEAT_JOIN_TIMEOUT_S)
         if self.authority_heartbeat_thread.is_alive():
             self.get_logger().error(
@@ -1344,6 +1358,10 @@ class Bridge(Node):
                 colors_rgba=colors,
             )
             if accepted:
+                self.depth_capture.anchor = (
+                    self.core.key(seq),
+                    np.asarray(self.core.local_poses[self.core.key(seq)]),
+                )
                 if provenance is not None:
                     self.qualified_capture_count += 1
                 keyframe = self.core.key(seq)
@@ -1793,6 +1811,7 @@ class Bridge(Node):
             ),
             "color_images_received": self.color_images_received,
             "depth_images_received": self.depth_images_received,
+            "depth_capture": self.depth_capture.status(),
             "color_frames_rejected": self.color_frames_rejected,
             "color_capture_attempts": self.color_capture_attempts,
             "color_pairs_selected": self.color_pairs_selected,

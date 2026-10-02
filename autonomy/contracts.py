@@ -148,13 +148,17 @@ class SubmapId:
     robot_id: str
     session_id: str
     seq: int
+    source: str = ""
 
     def __post_init__(self) -> None:
         KeyframeId(self.robot_id, self.session_id, self.seq)
+        if self.source not in ("", "depth"):
+            raise ValueError("unsupported observation source")
 
     @property
     def stable_id(self) -> str:
-        return f"{self.robot_id}/{self.session_id}/submap/{self.seq}"
+        base = f"{self.robot_id}/{self.session_id}/submap/{self.seq}"
+        return base + (f"/{self.source}" if self.source else "")
 
     @classmethod
     def from_keyframe(cls, keyframe_id: KeyframeId) -> "SubmapId":
@@ -162,7 +166,12 @@ class SubmapId:
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> "SubmapId":
-        return cls(value["robot_id"], value["session_id"], value["seq"])
+        return cls(
+            value["robot_id"],
+            value["session_id"],
+            value["seq"],
+            value.get("source", ""),
+        )
 
 
 def component_id_for_anchor(anchor: KeyframeId) -> str:

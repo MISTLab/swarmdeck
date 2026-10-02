@@ -204,6 +204,21 @@ def generate_launch_description():
                     "SWARMDECK_COLOR_FRAME_CONVENTION"
                 )
                 or ("body" if capture_provider == "simulation" else "optical"),
+                "depth_enabled": os.environ.get(
+                    "SWARMDECK_DEPTH_ENABLED",
+                    "true" if capture_provider == "simulation" else "false",
+                ).lower()
+                == "true",
+                "depth_platform": os.environ.get("SWARMDECK_DEPTH_PLATFORM", "unknown"),
+                "depth_stride": int(os.environ.get("SWARMDECK_DEPTH_STRIDE", "8")),
+                "depth_min_m": float(os.environ.get("SWARMDECK_DEPTH_MIN_M", "0.15")),
+                "depth_range_m": float(
+                    os.environ.get("SWARMDECK_DEPTH_RANGE_M", "3.5")
+                ),
+                "depth_hz": float(os.environ.get("SWARMDECK_DEPTH_HZ", "2.0")),
+                "depth_max_pose_age_s": float(
+                    os.environ.get("SWARMDECK_DEPTH_MAX_POSE_AGE_S", "0.1")
+                ),
                 "max_stored_raw_capture_points": int(
                     os.environ.get("SWARMDECK_MAX_STORED_RAW_CAPTURE_POINTS", "4096")
                 ),

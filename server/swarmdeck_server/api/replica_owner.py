@@ -95,7 +95,9 @@ def _without_pose(value: dict) -> dict:
 
 def _stable_id(raw: dict) -> str:
     key = raw["submap_id"]
-    return f"{key['robot_id']}/{key['session_id']}/submap/{key['seq']}"
+    return f"{key['robot_id']}/{key['session_id']}/submap/{key['seq']}" + (
+        "/depth" if key.get("source") == "depth" else ""
+    )
 
 
 _SCREEN_MARGIN = 1e-9
