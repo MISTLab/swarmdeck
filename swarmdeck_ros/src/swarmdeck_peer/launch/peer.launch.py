@@ -206,7 +206,7 @@ def generate_launch_description():
                 or ("body" if capture_provider == "simulation" else "optical"),
                 "depth_enabled": os.environ.get(
                     "SWARMDECK_DEPTH_ENABLED",
-                    "true" if capture_provider == "simulation" else "false",
+                    "false",
                 ).lower()
                 == "true",
                 "depth_platform": os.environ.get("SWARMDECK_DEPTH_PLATFORM", "unknown"),

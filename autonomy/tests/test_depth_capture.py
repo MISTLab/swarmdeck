@@ -95,7 +95,7 @@ def test_depth_origin_floor_patch_source_and_retraction(tmp_path):
     assert m.terrain_query(component, (0.5, 0, 0.1)).known
     m.apply_solution(solution(lidar.keyframe_id, 1, 1))
     submaps = m.snapshot_dict()["manifests"][0]["submaps"]
-    assert {s["submap_id"]["source"] for s in submaps} == {"", "depth"}
+    assert {s["submap_id"].get("source", "") for s in submaps} == {"", "depth"}
     assert len({_stable_id(s) for s in submaps}) == 2
     assert len({ReplicaStore._submap_key(s) for s in submaps}) == 2
     assert all(s["T_component_submap"][0][3] == 1 for s in submaps)
@@ -167,3 +167,165 @@ def test_invalid_pixels_produce_no_store_or_rays(tmp_path):
     assert not store_observation(m, capture().keyframe_id, pose(0), obs, "camera")
     assert not m.store.active_submaps()
     m.store.close()
+
+
+def test_range_boundary_and_voxel_filter_keep_real_returns():
+    config = DepthConfig(stride=1)
+    for value, count in ((0.15, 0), (0.1501, 1), (3.5, 1), (3.50001, 0)):
+        obs = project_depth(
+            np.array([[value]]),
+            np.eye(3),
+            100,
+            lambda stamp: (np.eye(4), stamp),
+            config,
+        )
+        assert len(obs.points) == count
+    mount = np.eye(4)
+    mount[0, 3] = 1.0
+    k = np.diag([1000.0, 1000.0, 1.0])
+    obs = project_depth(np.ones((2, 2)), k, 100, lambda stamp: (mount, stamp), config)
+    assert len(obs.points) == 1
+    np.testing.assert_array_equal(obs.points[0], [1, 0, 1])
+    np.testing.assert_array_equal(obs.origin, [1, 0, 0])
+
+
+def test_legacy_wire_bytes_and_depth_reader_roundtrip(tmp_path):
+    from autonomy.tests.test_mapping import mapper, capture, calibration, pose
+    from swarmdeck_peer.depth_capture import DepthObservation, store_observation
+    from swarmdeck_server.api.replica_components import _manifest, _tombstone
+    from swarmdeck_server.api.replica_views import _submap_id
+    from autonomy.contracts import _jsonable
+    from dataclasses import asdict
+
+    m = mapper(tmp_path)
+    cap = capture()
+    m.add_capture(cap, calibration(), [[3, 0, 0]])
+    before = m.snapshot_dict()["manifests"][0]
+    assert "source" not in before["submaps"][0]["submap_id"]
+    assert _jsonable(asdict(_manifest(before))) == before
+    obs = DepthObservation(np.array([[0.5, 0, 0]]), np.zeros(3), 200, np.eye(4))
+    store_observation(m, cap.keyframe_id, pose(0), obs, "camera")
+    after = m.snapshot_dict()["manifests"][0]
+    assert _jsonable(asdict(_manifest(after))) == after
+    ids = {_submap_id(s["submap_id"]) for s in after["submaps"]}
+    assert len(ids) == 2
+    depth_id = next(v for v in ids if v.endswith("/depth"))
+    assert _tombstone(depth_id + ":keyframe_retracted") == (depth_id, "r1")
+    # SQLite/WAL reopening must not conflate the two source identities.
+    m.store.close()
+    reopened = mapper(tmp_path)
+    assert {s.submap_id.stable_id for s in reopened.store.active_submaps()} == ids
+    reopened.store.close()
+
+
+def test_mission_gc_retains_and_removes_both_sources(tmp_path):
+    from autonomy.tests.test_mapping import mapper, capture, calibration, pose
+    from swarmdeck_peer.depth_capture import DepthObservation, store_observation
+    from autonomy.mission_gc import garbage_collect_missions
+
+    mission = "00000000-0000-0000-0000-000000000001"
+    current = "00000000-0000-0000-0000-000000000002"
+    m = mapper(tmp_path / mission / "r1" / "geometry")
+    cap = capture()
+    m.add_capture(cap, calibration(), [[3, 0, 0]])
+    store_observation(
+        m,
+        cap.keyframe_id,
+        pose(0),
+        DepthObservation(np.array([[0.5, 0, 0]]), np.zeros(3), 200, np.eye(4)),
+        "camera",
+    )
+    chunks = tuple(m.store.chunks_dir.iterdir())
+    assert len(chunks) == 2
+    m.store.close()
+    garbage_collect_missions(tmp_path, mission, keep_recent=0, log=lambda _: None)
+    assert all(p.exists() for p in chunks)
+    garbage_collect_missions(tmp_path, current, keep_recent=0, log=lambda _: None)
+    assert not (tmp_path / mission).exists()
+
+
+def test_worker_rate_limit_and_recovery(monkeypatch):
+    from threading import Event
+    import time
+    from swarmdeck_peer import depth_capture
+
+    clock = [1.0]
+    monkeypatch.setattr(depth_capture.time, "monotonic", lambda: clock[0])
+    calls = []
+    finished = Event()
+
+    def process(value):
+        calls.append(value)
+        finished.set()
+
+    worker = depth_capture.DepthWorker(process, hz=2)
+    try:
+        assert worker.submit(1)
+        assert finished.wait(1)
+        for _ in range(1000):
+            with worker.lock:
+                if not worker.busy:
+                    break
+            time.sleep(0.001)
+        assert not worker.submit(2)
+        assert worker.counters["dropped_rate"] == 1
+        clock[0] += 0.5
+        finished.clear()
+        assert worker.submit(3)
+        assert finished.wait(1)
+    finally:
+        worker.close()
+    assert calls == [1, 3]
+
+
+def test_capability_gate_blocks_old_native_server_peers_and_stale_runs():
+    from swarmdeck_peer.depth_capture import (
+        consumers_support_depth,
+        fleet_supports_depth,
+    )
+
+    status = dict(version=1, error="", run_id="current", depth_observation_contract=1)
+    assert consumers_support_depth(status, "current", 1)
+    for old in (
+        {},
+        {k: v for k, v in status.items() if k != "depth_observation_contract"},
+        {**status, "run_id": "old"},
+        {**status, "error": "native failed"},
+    ):
+        assert not consumers_support_depth(old, "current", 1)
+    assert not consumers_support_depth(status, "current", 0)
+    capability = dict(
+        depth_observation_contract=1, peers={"r1": {"run_id": "current", "contract": 1}}
+    )
+    assert fleet_supports_depth(capability, {"r1": "current"})
+    assert not fleet_supports_depth(capability, {"r1": "current", "r2": "unknown"})
+    assert not fleet_supports_depth(capability, {"r1": "new-run"})
+    assert not fleet_supports_depth(
+        {**capability, "peers": {"r1": {"run_id": "current", "contract": 0}}},
+        {"r1": "current"},
+    )
+
+
+def test_server_and_peer_capabilities_are_reported_without_enabling_depth(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from swarmdeck_server.api import autonomy_routes
+
+    peers = {"r1": {"run_id": "current", "contract": 1}}
+    monkeypatch.setattr(
+        autonomy_routes,
+        "store",
+        lambda: SimpleNamespace(observation_contracts=lambda mission: peers),
+    )
+    assert asyncio.run(autonomy_routes.capabilities("mission")) == {
+        "depth_observation_contract": 1,
+        "peers": peers,
+    }
+    root = Path(__file__).parents[2]
+    assert (
+        "SWARMDECK_DEPTH_ENABLED=false" in (root / "configs/depth_sim.env").read_text()
+    )
+    assert (
+        "SWARMDECK_DEPTH_ENABLED=false"
+        in (root / "configs/depth_botman.env").read_text()
+    )

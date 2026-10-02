@@ -954,6 +954,7 @@ def _running_bridge(tmp_path, bridge_module, monkeypatch, *, period_s=0.01):
     bridge.events = events
     bridge.core = NS(run_id=message["run_id"])
     bridge.closed = threading.Event()
+    bridge.depth_capture = NS(close=lambda: None)
     bridge._authority_send_lock = threading.Lock()
     bridge._authority_closed = False
     bridge.authority_pub = NS(publish=lambda payload: events.append("publish"))

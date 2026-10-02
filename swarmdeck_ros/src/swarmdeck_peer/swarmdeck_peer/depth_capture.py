@@ -57,6 +57,36 @@ def depth_enabled(requested, platform):
     }
 
 
+def fleet_supports_depth(capabilities, expected_runs):
+    """All replication consumers must advertise this contract in their current run."""
+    if (
+        not isinstance(capabilities, dict)
+        or capabilities.get("depth_observation_contract") != 1
+    ):
+        return False
+    peers = capabilities.get("peers")
+    return isinstance(peers, dict) and all(
+        peers.get(robot) == {"run_id": run, "contract": 1}
+        for robot, run in expected_runs.items()
+    )
+
+
+def consumers_support_depth(status, run_id, server_contract):
+    """Only an actual native build of this run plus a capable server can opt in.
+
+    Missing fields from old workers/servers fail closed; an enable flag alone
+    cannot inject unknown source identities into an older consumer.
+    """
+    return (
+        isinstance(status, dict)
+        and status.get("version") == 1
+        and status.get("depth_observation_contract") == 1
+        and status.get("run_id") == run_id
+        and status.get("error") == ""
+        and server_contract == 1
+    )
+
+
 @dataclass(frozen=True)
 class DepthObservation:
     points: np.ndarray  # keyframe/base coordinates

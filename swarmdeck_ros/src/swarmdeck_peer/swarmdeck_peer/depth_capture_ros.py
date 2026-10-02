@@ -1,14 +1,18 @@
 """Thin ROS adapter for the independently testable depth capture module."""
 
 import json
+import time
+from urllib.request import urlopen
 
 import numpy as np
 from rclpy.time import Time
 
 from adapters.perception.depth_projection import _depth_metres
 from autonomy.cslam import pose_matrix
-from autonomy.map_epochs import read_map_epoch
+from autonomy.map_epochs import read_map_epoch, robot_run_id
 from swarmdeck_peer.depth_capture import (
+    consumers_support_depth,
+    fleet_supports_depth,
     DepthConfig,
     DepthWorker,
     depth_enabled,
@@ -25,6 +29,12 @@ class BridgeDepthCapture:
             bridge.robot, p["depth_platform"]
         )
         self.enabled = depth_enabled(p["depth_enabled"], platform)
+        if self.enabled and (not p["depth_topic"] or not p["color_info_topic"]):
+            raise ValueError("enabled depth requires depth and camera-info topics")
+        self.capable = False
+        self.server_url = str(p["server_url"]).rstrip("/")
+        self.server_contract = 0 if self.server_url else 1
+        self.checked_server_at = -float("inf")
         self.anchor = None
         self.last_key = None
         self.config = DepthConfig(
@@ -41,7 +51,12 @@ class BridgeDepthCapture:
         )
 
     def submit(self, message, info):
-        if self.worker is not None and self.anchor is not None and info is not None:
+        if (
+            self.worker is not None
+            and self.anchor is not None
+            and info is not None
+            and self.anchor[0] != self.last_key
+        ):
             self.worker.submit((message, info, self.anchor))
 
     def _publish_revision(self):
@@ -52,6 +67,43 @@ class BridgeDepthCapture:
     def _process(self, item):
         from swarmdeck_peer.cslam_bridge import transform_pose
 
+        # Negotiation runs only on this worker, never the sensor executor.
+        # The native worker must first publish a lidar-only product of this run.
+        from swarmdeck_peer.cslam_bridge import planning_product_root
+
+        try:
+            status_path = planning_product_root(self.bridge.root) / "mola/worker.json"
+            with status_path.open("rb") as stream:
+                status = json.loads(stream.read(4096))
+            if self.server_url and time.monotonic() - self.checked_server_at >= 5.0:
+                self.server_contract = 0
+                self.checked_server_at = time.monotonic()
+                with urlopen(
+                    self.server_url
+                    + "/api/autonomy/capabilities?mission_id="
+                    + self.bridge.core.mission_id,
+                    timeout=0.5,
+                ) as response:
+                    capabilities = json.loads(response.read(65536))
+                core = self.bridge.core
+                expected_runs = {
+                    name: robot_run_id(
+                        core.mission_id, name, core.robot_map_epochs[index]
+                    )
+                    for index, name in core.robot_names.items()
+                }
+                self.server_contract = int(
+                    fleet_supports_depth(capabilities, expected_runs)
+                )
+            self.capable = consumers_support_depth(
+                status, self.bridge.core.run_id, self.server_contract
+            )
+        except (OSError, ValueError):
+            self.capable = False
+        if not self.capable:
+            raise ValueError(
+                "depth blocked: native/server observation contract not confirmed for this run"
+            )
         message, info, (key, local_pose) = item
         if key == self.last_key:
             return
@@ -101,7 +153,8 @@ class BridgeDepthCapture:
 
     def status(self):
         return {
-            "enabled": self.enabled,
+            "enabled": self.enabled and self.capable,
+            "requested": self.enabled,
             "source": "depth",
             **(dict(self.worker.counters) if self.worker else {}),
         }

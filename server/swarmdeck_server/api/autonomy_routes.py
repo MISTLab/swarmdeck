@@ -73,6 +73,17 @@ async def bounded_body(request, limit):
     return b"".join(chunks)
 
 
+@router.get("/capabilities")
+async def capabilities(mission_id: str = ""):
+    """Fail-closed negotiation before a peer emits source-qualified submaps."""
+    peers = (
+        await asyncio.to_thread(store().observation_contracts, mission_id)
+        if mission_id
+        else {}
+    )
+    return {"depth_observation_contract": 1, "peers": peers}
+
+
 @router.get("/replicas")
 async def replicas():
     return {"version": 1, "replicas": await asyncio.to_thread(store().index)}

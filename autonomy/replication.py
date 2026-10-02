@@ -1401,6 +1401,19 @@ class ReplicaStore:
             for r, s, v, e, run in rows
         ]
 
+    def observation_contracts(self, session_id: str) -> dict:
+        """Current-run capability advertisements; legacy publications mean zero."""
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT m.robot, e.run, json_extract(m.body, '$.depth_observation_contract') "
+                "FROM manifests m JOIN map_epochs e USING(robot, session) WHERE m.session=?",
+                (session_id,),
+            ).fetchall()
+        return {
+            robot: {"run_id": run, "contract": contract}
+            for robot, run, contract in rows
+        }
+
     def snapshots(self, session_id: str | None = None):
         """Read a bounded, consistent set of replica manifests for display.
 

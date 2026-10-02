@@ -581,6 +581,13 @@ def _jsonable(value: Any) -> Any:
     if isinstance(value, Enum):
         return value.value
     if isinstance(value, Mapping):
+        # Preserve the exact legacy wire bytes (and snapshot hashes) for lidar.
+        # Only additional observations introduce the optional source field.
+        if (
+            set(value) == {"robot_id", "session_id", "seq", "source"}
+            and value["source"] == ""
+        ):
+            value = {k: v for k, v in value.items() if k != "source"}
         return {str(k): _jsonable(v) for k, v in value.items()}
     if isinstance(value, (tuple, list)):
         return [_jsonable(v) for v in value]

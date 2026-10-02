@@ -710,10 +710,11 @@ class Bridge(Node):
         self.sensor_node.create_subscription(
             PointCloud2, p["cloud_topic"], self.raw_cloud, qos_profile_sensor_data
         )
-        if p["color_topic"] and p["depth_topic"] and p["color_info_topic"]:
+        if p["color_topic"]:
             self.sensor_node.create_subscription(
                 Image, p["color_topic"], self._color_image, qos_profile_sensor_data
             )
+        if p["depth_topic"] and p["color_info_topic"]:
             self.sensor_node.create_subscription(
                 Image, p["depth_topic"], self._depth_image, qos_profile_sensor_data
             )

@@ -641,6 +641,7 @@ class CslamMapper:
             chunk_declarations = list(chunks.values())
         self._envelope = {
             "version": 1,
+            "depth_observation_contract": 1,
             "robot_id": self.robot_id,
             "session_id": self.mission_id,
             "map_epoch": self.map_epoch,
