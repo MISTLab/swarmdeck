@@ -949,8 +949,7 @@ starts, and the drone landed with its reserve used. Operator policy since:
   of the 0.5 x 0.5 m spec: a 0.71 m disc round a 35 cm drone) already holds
   the safety margin. No layer adds a margin on top of it for flight that
   passes a wall. `adapters/drone_config.py` derives each layer's value from
-  it, rounded down to that layer's grid, so that a body that fits an opening
-  is never refused for quantisation; `tests/deployment` asserts the
+  it, rounded down to that layer's grid; `tests/deployment` asserts the
   derivations (`test_the_one_clearance_budget_drives_every_layer`):
 
   | Layer | Before | Now |
@@ -961,10 +960,16 @@ starts, and the drone landed with its reserve used. Operator policy since:
   | Adapter final-goal floor | 0.35 m (`AERIAL_PEER_MARGIN_M`) | r (0.354 m) |
   | Landing approach sweep | r + 0.2 m | r (vertical margins kept) |
 
-  Points the drone dwells at keep 1 m: a scouting route's last goal and the
-  cut point before a wall, landing and take-off sites. `AERIAL_PEER_MARGIN_M`
+  Scouting dwell goals prefer 1 m, as does the cut point before a wall.
+  Landing/take-off site qualification is unchanged: take-off's grounded-lidar
+  visibility radius is takeoff_height + 0.5 - lidar_height + 0.1, not a second
+  body margin. `AERIAL_PEER_MARGIN_M`
   (MGG's margin over ground peers) stays 0.35 m, explicit: peer bodies are
-  not part of this budget.
+  not part of this budget. The MGG grid-aligned box guarantees at least
+  0.25 m lateral reach in grid axes, with corners at radius 0.354 m; the
+  near-rotationally-symmetric physical body fits at any yaw. Occupied 0.2 m
+  voxel cubes can still close an oblique 0.9 m door: no arbitrary-angle
+  pass-through guarantee is claimed. The 1.2 m/30-degree fixture passes.
 - **Departure rule.** A drone inside the budget may leave it. A route that
   starts within the wall touch of seen cells is accepted only if it moves
   strictly away from every cell within it from the outset (a point's distance
@@ -1058,9 +1063,16 @@ linear lead is limited to 0.3 m and clamped to the current ground-relative band
 when fresh. EGO publishes that pair of base-link z limits in
 `ego/grid_map/flight_band` (`std_msgs/Float64MultiArray`, [min, max]).
 
-With `fsm/report_occupied_start`, an occupied actual odometry start publishes
-one hover and the latched FSM status `OCCUPIED_START`; no optimizer retries or
-nearest-free-cell teleportation follow. The adapter cancels EGO and holds
+With `fsm/report_occupied_start`, EGO first permits a stationary start
+(<0.1 m/s) that is inflated but not raw-occupied to escape on a straight,
+strictly outward trajectory bounded to inflation plus one cell (0.4 m).
+It stays inside the flight band, never intersects raw voxels, and retains
+peer collision checks. No map cells are erased. Its 3-second spline starts
+at actual odometry with zero velocity/acceleration, reports `EXEC_TRAJ`,
+and is rechecked by safety; untracked/blocked escapes yield after one attempt.
+Otherwise an occupied actual odometry start publishes one hover and the
+latched FSM status `OCCUPIED_START`; no optimizer retries or nearest-free-cell
+teleportation follow. The adapter counts `occupied_starts`, cancels EGO and holds
 where the occupied start was reported until the drone has stopped (slower
 than 0.2 m/s, or 2 s at most), recording the odometry it flies meanwhile: at
 1.2-2.4 m/s it overshoots by 0.3-0.5 m (diag-drone4 §2), and that overshoot
@@ -1161,7 +1173,7 @@ The drone adapter (`adapters/adapter_sim/drone_bridge.py`) and the MGG launch
   edge.
 - `aerial_home_height_m` = the session's take-off height (`DroneConfig`, the
   adapter's own; `adapters/drone_config.py` is in the MGG image for this).
-- `aerial_peer_margin_m` = EGO's inflation (0.25 m) plus its occupied-start
+- `aerial_peer_margin_m` stays EGO's former inflation (0.25 m) plus its occupied-start
   tolerance while executing (0.1 m): `AERIAL_PEER_MARGIN_M`, 0.35 m, in
   `adapters/drone_config.py`. MGG keeps it around and over the ground peers
   that the drone's adapter publishes on `/<drone>/mgg/aerial_peer_bodies`

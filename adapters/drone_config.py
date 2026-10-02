@@ -55,8 +55,8 @@ LANDING_SITE_BELOW_M = 0.3
 # the half-diagonal of its 0.5 x 0.5 m spec (a 0.71 m disc round a 35 cm
 # drone), already holds the safety margin. No layer adds a margin on top of
 # it for flight that passes a wall; each derives its own value from it here,
-# rounded DOWN to that layer's grid, so a body that fits an opening is never
-# refused for quantisation alone:
+# rounded DOWN to that layer's grid, without another body margin. Raw
+# occupied-voxel rasterization can still close an oblique narrow opening:
 # - MGG's aerial body: the square the footprint circumscribes (side r*sqrt(2),
 #   0.5 m), no size extension, swept exactly on MGG's map grid;
 # - EGO's grid_map/obstacles_inflation: r on EGO's 0.1 m grid (0.3 m);

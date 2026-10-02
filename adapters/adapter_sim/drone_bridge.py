@@ -1301,6 +1301,8 @@ class DroneBridge(RobotBridge):
         return None
 
     def _takeoff_radius_m(self) -> float:
+        # Unchanged dwell/sensing rule, NOT another body margin: the lidar
+        # must observe the cone under itself before climbing.
         # lidar_z is relative to base_link, not the ground; at rest
         # base_link is base_height_m above the landing pad.
         return takeoff_clearance_radius(

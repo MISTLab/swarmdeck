@@ -586,3 +586,41 @@ def test_nominal_capture_history_never_skips_pose():
         assert bridge._capture_pose(robot, tick, 100) == (tick, 0, 0)
         assert bridge._capture_pose(robot, tick + 1, 100) == (tick, 0, 0)
     assert getattr(robot, "odom_cloud_skipped", 0) == 0
+
+
+def test_nominal_r7_trajectory_captures_publish_without_skips(rig, monkeypatch):
+    import gzip
+    import math
+
+    node, robot = rig
+    monkeypatch.setattr(bridge, "PointStamped", message, raising=False)
+    robot.pub_points_odom = Mock()
+    robot.pub_points_odom.get_subscription_count.return_value = 1
+    robot.pub_origin_odom = Mock()
+    robot.lidar_z = -0.08
+    robot.lidar_min_range = 0.45
+    fixture = (
+        Path(__file__).resolve().parents[4] / "adapters/test/data/r7_gate_crop.json.gz"
+    )
+    with gzip.open(fixture, "rt") as stream:
+        trajectory = json.load(stream)["trajectory"]
+    raw = np.zeros(1, dtype=bridge.LIDAR_DTYPE)
+    raw["x"], raw["hit"] = 2.0, 1
+    pitch = 0.665
+    for stamp, x, y, z in trajectory:
+        tick = round(stamp * 100)
+        pose = (x, y, z, math.cos(pitch / 2), 0.0, math.sin(pitch / 2), 0.0)
+        robot.odom_pose_history = {
+            tick: pose,
+            tick + 10: (x + 0.36, y, z, 1.0, 0.0, 0.0, 0.0),  # receive-time at 3.6 m/s
+        }
+        node._publish_odom_cloud(
+            robot, raw.tobytes(), tick, bridge._stamp_of(tick, 100), 100
+        )
+        origin = robot.pub_origin_odom.publish.call_args.args[0]
+        assert (origin.point.x, origin.point.y, origin.point.z) == pytest.approx(
+            (x - 0.08 * math.sin(pitch), y, z - 0.08 * math.cos(pitch))
+        )
+        assert origin.header.stamp.sec == tick // 100
+    assert robot.pub_points_odom.publish.call_count == len(trajectory)
+    assert getattr(robot, "odom_cloud_skipped", 0) == 0
