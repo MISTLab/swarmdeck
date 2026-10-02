@@ -42,6 +42,8 @@ class DepthConfig:
         )
         if not all(math.isfinite(x) and x > 0 for x in values):
             raise ValueError("depth parameters must be finite and positive")
+        if self.hz > 2.0:
+            raise ValueError("depth processing is capped at 2 Hz")
         if self.min_m >= self.range_m or self.max_pose_age_s > 0.1:
             raise ValueError("invalid depth range or pose age (maximum 0.1 s)")
 

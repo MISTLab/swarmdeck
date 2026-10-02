@@ -329,3 +329,37 @@ def test_server_and_peer_capabilities_are_reported_without_enabling_depth(monkey
         "SWARMDECK_DEPTH_ENABLED=false"
         in (root / "configs/depth_botman.env").read_text()
     )
+
+
+def test_replica_capability_advertisement_is_scoped_to_current_run(tmp_path):
+    import hashlib
+    from autonomy.tests.test_replication import envelope
+    from autonomy.replication import ReplicaStore
+
+    mission = "00000000-0000-0000-0000-000000000001"
+    store = ReplicaStore(tmp_path)
+    data = b"points"
+    store.put_chunk(hashlib.sha256(data).hexdigest(), data)
+    old = envelope(mission)
+    store.publish(old)
+    assert store.observation_contracts(mission)["robot_0"]["contract"] is None
+    new = {**envelope(mission, revision=2), "depth_observation_contract": 1}
+    store.publish(new)
+    assert store.observation_contracts(mission) == {
+        "robot_0": {"run_id": new["run_id"], "contract": 1}
+    }
+    # Replacing the run with an older implementation removes its capability.
+    replaced = envelope(mission, map_epoch=1)
+    store.publish(replaced)
+    assert store.observation_contracts(mission)["robot_0"] == {
+        "run_id": replaced["run_id"],
+        "contract": None,
+    }
+    store.close()
+
+
+def test_depth_rate_and_pose_age_caps_are_not_overridable():
+    with pytest.raises(ValueError, match="2 Hz"):
+        DepthConfig(hz=2.01)
+    with pytest.raises(ValueError, match="pose age"):
+        DepthConfig(max_pose_age_s=0.1001)

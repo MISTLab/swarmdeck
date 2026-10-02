@@ -34,6 +34,7 @@ class BridgeDepthCapture:
         self.capable = False
         self.server_url = str(p["server_url"]).rstrip("/")
         self.server_contract = 0 if self.server_url else 1
+        self.server_capabilities = {}
         self.checked_server_at = -float("inf")
         self.anchor = None
         self.last_key = None
@@ -84,7 +85,8 @@ class BridgeDepthCapture:
                     + self.bridge.core.mission_id,
                     timeout=0.5,
                 ) as response:
-                    capabilities = json.loads(response.read(65536))
+                    self.server_capabilities = json.loads(response.read(65536))
+            if self.server_url:
                 core = self.bridge.core
                 expected_runs = {
                     name: robot_run_id(
@@ -93,7 +95,7 @@ class BridgeDepthCapture:
                     for index, name in core.robot_names.items()
                 }
                 self.server_contract = int(
-                    fleet_supports_depth(capabilities, expected_runs)
+                    fleet_supports_depth(self.server_capabilities, expected_runs)
                 )
             self.capable = consumers_support_depth(
                 status, self.bridge.core.run_id, self.server_contract

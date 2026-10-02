@@ -13,6 +13,7 @@ from swarmdeck_server.api.gui_socket import handle_gui_message
 
 EXPECTED_ROUTES = set("""
 DELETE /api/fleet/{robot_id}
+GET /api/autonomy/capabilities
 GET /api/autonomy/chunks/{digest}
 GET /api/autonomy/replicas
 GET /api/autonomy/replicas/components
