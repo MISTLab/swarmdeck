@@ -391,9 +391,9 @@ def test_depth_capture_preserves_rectified_calibration_provenance(tmp_path):
     )
     store_observation(m, cap.keyframe_id, pose(0), observation, "camera")
     stored = m.store.get_capture(cap.keyframe_id, source="depth")
-    stored_calibration = m.store.get_calibration(stored.calibration_version)
-    assert stored_calibration.intrinsics == tuple(k.ravel())
-    assert stored_calibration.sensor_frame == "camera"
-    assert stored_calibration.distortion_model == "none"
-    assert stored.depth_timestamp_ns == 200
+    stored_calibration = stored["calibration"]
+    assert stored_calibration["intrinsics"] == list(k.ravel())
+    assert stored_calibration["sensor_frame"] == "camera"
+    assert stored_calibration["distortion_model"] == "none"
+    assert stored["capture"]["depth_timestamp_ns"] == 200
     m.store.close()
