@@ -959,6 +959,7 @@ starts, and the drone landed with its reserve used. Operator policy since:
   | Adapter wall touch (`WALL_TOUCH_M`), goals passed | 0.2 m; goals passed dropped under 1 m | floor(r / 0.2) x 0.2 = 0.2 m to cell centres, for both |
   | Adapter final-goal floor | 0.35 m (`AERIAL_PEER_MARGIN_M`) | r (0.354 m) |
   | Landing approach sweep | r + 0.2 m | r (vertical margins kept) |
+  | MGG peer/no-go disc sweep radius | 0.275 m (half effective width) | 0.3000005 m (half run-policy width); explicit peer margin stays 0.35 m |
 
   Scouting dwell goals prefer 1 m, as does the cut point before a wall.
   Landing/take-off site qualification is unchanged: take-off's grounded-lidar
@@ -977,6 +978,11 @@ starts, and the drone landed with its reserve used. Operator policy since:
   that capability are rejected. MGG's sweep width is just above 0.6 m
   (0.600001 m, to exclude touching three-voxel runs), and the adapter checks
   opposing wall faces as a backstop for exploration, navigation and return.
+  The width derivation takes its voxel size from the fleet launch's
+  `MOLA_MAP_RESOLUTION_M`, not the adapter grid. The backstop exempts an
+  initial narrow prefix only if wall clearance does not shrink at its
+  0.1 m samples and the route leaves that prefix; any later narrow entry
+  is refused. Row indexing bounds the cost on long return routes.
   Single-wall departure remains at 0.2 m. Approximately half of grid-aligned
   0.9 m door placements leave four free voxels and pass; the others leave
   three and are refused. A future 0.1 m aerial grid could improve this, at
@@ -1010,10 +1016,16 @@ starts, and the drone landed with its reserve used. Operator policy since:
   refusal. The regression's two-height noise column is explicitly synthetic.
   Each wall refusal now logs offending cell centres, distances, hit-bearing
   scan counts, consecutive misses, age since last fused hit and scan identity.
-  Four recent events retain up to 128 cells each inside a 2 m sphere. The
-  trial recorder deduplicates them into `obstacle_cells.jsonl`, capped at
-  4 MiB, and keeps only summaries in repeated robot-state records. Bursts
-  beyond the ring or the byte cap can lose evidence.
+  The live flight poll holds four summaries, never cell arrays. Full evidence
+  (up to 128 cells within 2 m) uses single-line INFO events with prefix
+  `SWARMDECK_WALL_REFUSAL `: 64 KiB per event, 4 MiB per adapter lifetime,
+  with `wall_evidence_dropped` in flight counters. Repeated reason/location
+  pairs are deduplicated for 5 s; warnings are globally throttled to 5 s.
+  Routes merely cut before a wall do not produce refusal evidence or warnings.
+  At log collection, sim_trial extracts these events into a deduplicated,
+  4 MiB `obstacle_cells.jsonl` and writes dropped/duplicate/malformed counts
+  to `obstacle_cells_stats.json`. The run report reads the optional archive.
+  Byte caps or missing container logs can lose evidence.
 
 ## Ray clearing in the drone's own maps
 
@@ -1087,12 +1099,13 @@ when fresh. EGO publishes that pair of base-link z limits in
 
 With `fsm/report_occupied_start`, EGO first permits a stationary start
 (<0.1 m/s) that is inflated but not raw-occupied to escape on a straight,
-strictly outward trajectory bounded to inflation plus one cell (0.4 m).
+strictly outward trajectory bounded to inflation plus two cells (0.5 m).
 It stays inside the flight band, never intersects raw voxels, and retains
 peer collision checks. No map cells are erased. Its 3-second spline starts
 at actual odometry with zero velocity/acceleration, reports `EXEC_TRAJ`,
-and is rechecked by safety. Its endpoint is at least one full cell beyond
-its first safe sample, within the same 0.4 m total bound. There is at most
+and is rechecked by safety. Its endpoint is at least one full cell from
+all inflated voxel cubes, measured normal to the boundary (not along an
+oblique escape ray), within the 0.5 m total bound. There is at most
 one escape per accepted target, including after normal planning resumes;
 drifting back inside inflation yields rather than escaping again. Console
 logs say `INFLATED_ESCAPE`; only the external compatibility status remains
