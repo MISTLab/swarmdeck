@@ -163,3 +163,30 @@ def test_refreshing_same_disc_moves_expiry_budget_without_replanning_geometry(fl
     now[0] += 10
     exclusions.record_failed_site((1, 2, 3), 1.5, "r0/odom", 60)
     assert exclusions.replan_state() == (revision, deadline + 10)
+
+
+def test_two_overlapping_discs_expire_and_request_a_plan_within_one_second(
+    fleet, monkeypatch
+):
+    from adapters.scouting_exclusions import ScoutingExclusions
+    from adapters.test.test_exploration import rig
+
+    now, (a, _) = fleet
+    exclusions = ScoutingExclusions(a[0].bridge)
+    exclusions.clock = lambda: now[0]
+    exclusions.record_failed_site((1, 2, 3), 1.5, "r0/odom", 60)
+    exclusions.record_failed_site((2, 2, 3), 1.5, "r0/odom", 60)
+    bridge, explorer = rig()
+    bridge.robot_type = "drone"
+    bridge._scouting_exclusions = exclusions
+    explorer.active = True
+    explorer._scouting_revision = exclusions.revision
+    expires = now[0] + 60
+    # Worst relative phase of the two 0.2 s timers: producer then explorer.
+    now[0] = expires + 0.2
+    exclusions.tick()
+    now[0] += 0.2
+    monkeypatch.setattr("adapters.exploration.time.monotonic", lambda: now[0])
+    explorer.tick()
+    explorer.replan_client.call_async.assert_called_once()
+    assert now[0] - expires <= 1
