@@ -7775,3 +7775,36 @@ def test_reordered_scan_is_fused_once_with_capture_provenance(
     row = bridge.obstacles.diagnostics((1.0, 2.0, 1.3))[0]
     assert row["hit_count"] == 1
     assert row["scan"] == "('robot_4/odom', 3, 1)"
+
+
+@pytest.mark.parametrize("objective", ["explore", "navigate", "return_home"])
+@pytest.mark.parametrize("delta", [(-3, 0, 0), (-3, .05, 0)])
+def test_r7_opposing_noise_column_does_not_strand_any_objective(drone_module, sim_module, objective, delta):
+    from test_drone_clearance import narrow_r7_columns
+    start, cells = narrow_r7_columns()
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.obstacles = cells
+    bridge.map_pose = lambda: dict(x=start[0], y=start[1], z=start[2], yaw=0)
+    bridge._objectives[0] = objective
+    bridge.follow_path(scouting_route(start, start + delta), expected_generation=0)
+    assert bridge.nav_status == "active"
+    bridge._send_ego_goal.assert_called_once()
+
+
+def test_wall_refusal_poll_has_no_cells_and_warnings_are_deduplicated(drone_module, sim_module):
+    bridge = make_bridge(drone_module, sim_module)
+    start = beside_a_pillar(bridge)
+    for _ in range(6):
+        bridge._cut_before_wall(((.5, 3, 1.3),), (start, (.5, 3, 1.3)))
+    events = bridge.flight_counters()["wall_refusals"]
+    assert len(events) == 1
+    assert "cells" not in events[0] and "offenders" not in events[0]
+    assert bridge.node.get_logger().warn.call_count == 1
+
+
+def test_cut_route_does_not_log_a_wall_refusal(drone_module, sim_module):
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.obstacles.add_points(door_face(), (0, -4, 1.3))
+    refusal, _, _ = bridge._cut_before_wall(((.4, 6, 1.3),), ((.4, -4, 1.3), (.4, 6, 1.3)))
+    assert refusal is None
+    bridge.node.get_logger().warn.assert_not_called()

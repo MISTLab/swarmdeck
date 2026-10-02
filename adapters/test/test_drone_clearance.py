@@ -775,3 +775,60 @@ def test_obstacle_diagnostic_counts_age_scan_and_bounded_snapshot(monkeypatch):
     assert rows[0]["age_s"] == pytest.approx(0.4)
     assert rows[0]["scan"] == "r/odom:3:1"
     assert all(r["distance_m"] < 2 for r in rows)
+
+
+def narrow_r7_columns():
+    """Real r7 hover, synthetic pillar and opposite noise (not archived hits)."""
+    start = np.array([8.69382, .945, 1.769])
+    cells = ObstacleCells()
+    cells.add_points([[8.7, y, z] for y in (1.3, .5) for z in (1.7, 1.9, 2.1)], start)
+    return start, cells
+
+
+@pytest.mark.parametrize("delta", [(-3, 0, 0), (-3, .05, 0)])
+def test_initial_narrow_run_can_leave_without_shrinking_clearance(delta):
+    from adapters.drone_clearance import first_wall_crossing, first_narrow_run_crossing
+    start, cells = narrow_r7_columns()
+    route = [start, start + delta]
+    assert first_narrow_run_crossing(route, cells) is None
+    assert first_wall_crossing(route, cells) is None
+
+
+def test_initial_narrow_run_does_not_exempt_decreasing_or_later_runs():
+    from adapters.drone_clearance import first_narrow_run_crossing
+    start, cells = narrow_r7_columns()
+    assert first_narrow_run_crossing([start, start + [0, .2, 0]], cells) == 0
+    assert first_narrow_run_crossing([start, start + [.02, 0, 0]], cells) == 0
+    route = [start, start + [-1, 0, 0], start + [-1, -1, 0], start + [0, -1, 0], start]
+    crossing = first_narrow_run_crossing(route, cells)
+    assert crossing is not None and crossing > 3
+
+
+def test_rotated_map_door_agrees_with_mgg_four_voxel_opening():
+    from adapters.drone_clearance import first_wall_crossing, first_narrow_run_crossing
+    # MGG map door: four free .2m voxels, tested at .38 rad navigation frame.
+    yaw = .38
+    rotation = np.array([[math.cos(yaw), -math.sin(yaw), 0], [math.sin(yaw), math.cos(yaw), 0], [0, 0, 1]])
+    hits = door_wall(left=-.45) @ rotation.T
+    route = np.array([(0, -2, 1.3), (0, 2.1, 1.3), (0, 6, 1.3)]) @ rotation.T
+    cells = seen(hits, sensor=route[0])
+    assert first_narrow_run_crossing(route, cells) is None
+    assert first_wall_crossing(route, cells) is None
+    result = clear_route(route[1:], cells, route=route)
+    assert np.allclose(result.waypoints, route[1:])
+    assert result.cut == result.dropped == 0
+
+
+def test_long_return_home_narrow_backstop_cost_is_bounded():
+    from adapters.drone_clearance import first_narrow_run_crossing
+    rng = np.random.default_rng(31)
+    cells = ObstacleCells(radius_m=100)
+    # Dense observed walls outside a clear 1.8m aisle; 100m return-home route.
+    hits = rng.uniform((-50, 1, .1), (50, 10, 3), (60000, 3))
+    cells.add_points(np.vstack([hits, hits * [1, -1, 1]]), (0, 0, 1.3))
+    route = [(-50, 0, 1.3), (50, 0, 1.3)]
+    t0 = time.perf_counter()
+    assert first_narrow_run_crossing(route, cells) is None
+    elapsed = time.perf_counter() - t0
+    print(f"100m RETURN_HOME / {len(cells.snapshot().centres)} cells: {elapsed:.4f}s")
+    assert elapsed < .5
