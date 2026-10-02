@@ -2069,3 +2069,47 @@ def test_depth_camera_info_does_not_replace_color_calibration(bridge_module, sep
     bridge_module.Bridge._depth_image(bridge, image)
     assert bridge.color_info is rgb_info
     assert received == [(image, depth_info if separate else rgb_info)]
+
+
+def test_depth_failed_capability_refresh_does_not_reuse_old_permission(
+    tmp_path, bridge_module, monkeypatch
+):
+    from swarmdeck_peer import depth_capture_ros
+    from autonomy.map_epochs import robot_run_id
+
+    mission = str(uuid.uuid4())
+    run = robot_run_id(mission, "robot_0", 0)
+    (tmp_path / "mola").mkdir()
+    (tmp_path / "mola/worker.json").write_text(
+        json.dumps(dict(version=1, error="", run_id=run, depth_observation_contract=1))
+    )
+    monkeypatch.setattr(bridge_module, "planning_product_root", lambda root: root)
+    monkeypatch.setattr(depth_capture_ros.time, "monotonic", lambda: 100.0)
+
+    def old_server(*args, **kwargs):
+        raise OSError("old or unavailable server")
+
+    monkeypatch.setattr(depth_capture_ros, "urlopen", old_server)
+    capture = depth_capture_ros.BridgeDepthCapture.__new__(
+        depth_capture_ros.BridgeDepthCapture
+    )
+    capture.bridge = NS(
+        root=tmp_path,
+        core=NS(
+            mission_id=mission,
+            run_id=run,
+            robot_names={0: "robot_0"},
+            robot_map_epochs={0: 0},
+        ),
+    )
+    capture.server_url = "http://not-contacted.invalid"
+    capture.checked_server_at = 0.0
+    capture.server_contract = 1
+    capture.server_capabilities = {
+        "depth_observation_contract": 1,
+        "peers": {"robot_0": {"run_id": run, "contract": 1}},
+    }
+    for _ in range(2):
+        with pytest.raises(ValueError, match="contract not confirmed"):
+            capture._process(None)
+    assert not capture.capable

@@ -80,6 +80,7 @@ class BridgeDepthCapture:
                 status = json.loads(stream.read(4096))
             if self.server_url and time.monotonic() - self.checked_server_at >= 5.0:
                 self.server_contract = 0
+                self.server_capabilities = {}
                 self.checked_server_at = time.monotonic()
                 with urlopen(
                     self.server_url
