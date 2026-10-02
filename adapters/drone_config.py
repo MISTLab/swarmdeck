@@ -96,13 +96,6 @@ def mgg_aerial_box_side_m(footprint_radius_m: float) -> float:
     return 2.0 * footprint_radius_m / math.sqrt(2.0)
 
 
-# The drone's physical collision body (ARGoS Jolt): a vertical cylinder of
-# this radius, base_height_m above and below base_link. Space it flew through
-# is free (DroneConfig.traversed_space_free, drone_clearance.ObstacleCells.carve):
-# never more than this from where it flew.
-PHYSICAL_BODY_RADIUS_M = 0.22
-
-
 # The tolerance EGO's occupied-start check allows while executing
 # (ego_replan_fsm.cpp). MGG keeps AERIAL_PEER_MARGIN_M around and over the
 # ground peers the drone's adapter hands it as aerial bodies (diag-drone4 §5
@@ -232,9 +225,6 @@ class DroneConfig:
     # Three of MGG's 10 s retry windows, after the first refused return.
     no_plan_land_s: float = 30.0
     pad_exclusion_enabled: bool = True
-    # Traversed space is free (lane drone-door): the lidar cells the drone's
-    # physical body flew through are cleared until re-observed by two scans.
-    traversed_space_free: bool = True
     battery: BatteryConfig = field(default_factory=BatteryConfig)
 
     def __post_init__(self) -> None:
@@ -338,9 +328,6 @@ class DroneConfig:
         pad_enabled = block.pop("pad_exclusion_enabled", True)
         if not isinstance(pad_enabled, bool):
             raise ValueError("fleet.drone.pad_exclusion_enabled must be true/false")
-        traversed_free = block.pop("traversed_space_free", True)
-        if not isinstance(traversed_free, bool):
-            raise ValueError("fleet.drone.traversed_space_free must be true/false")
         numbers = (
             "climb_mps",
             "descent_mps",
@@ -393,7 +380,6 @@ class DroneConfig:
             extra_text = {}
         return cls(
             pad_exclusion_enabled=pad_enabled,
-            traversed_space_free=traversed_free,
             cruise_mps=float(flight_spec.cruise_mps),
             max_mps=float(flight_spec.max_mps),
             height_band_m=band,

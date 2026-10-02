@@ -756,7 +756,7 @@ class ScanProducts(NamedTuple):
     nav_pose_key: Optional[bytes]
 
 
-def _capture_pose(robot: "RobotInterface", scan_tick: int):
+def _capture_pose(robot: "RobotInterface", scan_tick: int, ticks_per_second: int = 100):
     """The newest estimator pose at or before the scan's capture tick."""
     nav_pose = robot.odom_pose_history.get(scan_tick)
     if nav_pose is None:
@@ -764,6 +764,8 @@ def _capture_pose(robot: "RobotInterface", scan_tick: int):
             (tick for tick in robot.odom_pose_history if tick <= scan_tick),
             default=-1,
         )
+        if ticks_per_second <= 0 or scan_tick - nav_pose_tick > 0.1 * ticks_per_second:
+            return None
         nav_pose = robot.odom_pose_history.get(nav_pose_tick)
     return nav_pose
 
@@ -774,6 +776,7 @@ def project_scan(
     max_range: float,
     scan_tick: int,
     demand: ScanDemand,
+    ticks_per_second: int = 100,
 ) -> ScanProducts:
     """Project one raw raycast into the products ``demand`` asks for.
 
@@ -781,7 +784,7 @@ def project_scan(
     products are reused where the rays and, for the flattened navigation
     scans, the capture-time pose are unchanged.
     """
-    nav_pose = _capture_pose(robot, scan_tick)
+    nav_pose = _capture_pose(robot, scan_tick, ticks_per_second)
     # The projection uses position and quaternion, not velocities. Compare
     # the seven pose components bit-for-bit: a tolerance could hide a change
     # at a scan bin/range boundary.
@@ -1396,19 +1399,30 @@ class ArgosBridge(Node):
         if duplicate or not usable_scan:
             return
         demand = ScanDemand.of(robot)
-        products = project_scan(robot, raw, max_range, scan_tick, demand)
+        products = project_scan(
+            robot, raw, max_range, scan_tick, demand, ticks_per_second
+        )
         robot.last_scan_raw = raw
         robot.last_scan_products = products
         self._publish_scan(robot, products, demand, scan_stamp, scan_tick_valid)
         if getattr(robot, "aerial", False) and scan_tick_valid:
-            self._publish_odom_cloud(robot, raw, scan_tick, scan_stamp)
+            self._publish_odom_cloud(
+                robot, raw, scan_tick, scan_stamp, ticks_per_second
+            )
 
-    def _publish_odom_cloud(self, robot: RobotInterface, raw, scan_tick, stamp) -> None:
+    def _publish_odom_cloud(
+        self, robot: RobotInterface, raw, scan_tick, stamp, ticks_per_second=100
+    ) -> None:
         """The scan in the odometry frame, with its origin, for EGO-Planner."""
         if robot.pub_points_odom.get_subscription_count() == 0:
             return
-        nav_pose = _capture_pose(robot, scan_tick)
+        nav_pose = _capture_pose(robot, scan_tick, ticks_per_second)
         if nav_pose is None:
+            robot.odom_cloud_skipped = getattr(robot, "odom_cloud_skipped", 0) + 1
+            self.get_logger().warning(
+                f"{robot.frame_odom}: odom_cloud_skipped={robot.odom_cloud_skipped}; no capture pose within 0.1 s",
+                throttle_duration_sec=5.0,
+            )
             return
         points, origin = odom_frame_hits(
             raw, nav_pose, robot.lidar_x, robot.lidar_z, robot.lidar_min_range

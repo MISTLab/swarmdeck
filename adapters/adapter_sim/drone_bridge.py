@@ -100,7 +100,7 @@ import time
 
 import numpy as np
 
-from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import PointStamped, PoseStamped
 from rclpy.qos import (
     DurabilityPolicy,
     QoSProfile,
@@ -115,7 +115,6 @@ from adapters.drone_battery import NO_ACTION, DroneBattery, flight_reach_m
 from adapters.drone_config import (
     DroneConfig,
     DWELL_CLEARANCE_M,
-    PHYSICAL_BODY_RADIUS_M,
     MIN_SCOUT_BAND_WIDTH_M,
     SCOUT_BAND_MARGIN_M,
 )
@@ -667,6 +666,11 @@ class DroneBridge(RobotBridge):
             self._on_points,
             qos_profile_sensor_data,
         )
+        node.create_subscription(
+            PointStamped, f"{ns}/scan/origin_odom", self._on_scan_origin, 10
+        )
+        self._scan_origins = {}
+        self._pending_scan_clearing = {}
         self._flight_timer = node.create_timer(0.2, self._flight_tick)
         self._ego_timer = node.create_timer(0.1, self._ego_tick)
 
@@ -825,32 +829,10 @@ class DroneBridge(RobotBridge):
         # part of the corridor back (diag-drone4 §2); a retreat under way
         # records nothing.
         self._retreat.record(now, (p.x, p.y, p.z), safe=not self._colliding)
-        self._carve_flown((p.x, p.y, p.z))
         if self._pad is None:
             p = msg.pose.pose.position
             # The pad is where the drone started: its odometry origin.
             self._pad = (p.x, p.y, p.z)
-
-    def _carve_flown(self, position) -> None:
-        """Traversed space is free (lane drone-door): the lidar cells the
-        drone's physical body swept since its last odometry pose are
-        cleared, from its own pose stream only, airborne and out of
-        contact (a contact means something real was there)."""
-        previous = getattr(self, "_carved_from", None)
-        self._carved_from = position
-        if (
-            previous is None
-            or not self.flight_config.traversed_space_free
-            or self._colliding
-            or self.supervisor.state not in AIRBORNE
-        ):
-            return
-        self.obstacles.carve(
-            previous,
-            position,
-            PHYSICAL_BODY_RADIUS_M,
-            self.flight_config.base_height_m,
-        )
 
     def _ego_fence(self):
         """The publication fence: the EGO health monitor's own lock
@@ -959,26 +941,78 @@ class DroneBridge(RobotBridge):
     def _on_armed(self, msg) -> None:
         self._armed = bool(msg.data)
 
+    @staticmethod
+    def _scan_key(msg):
+        header = getattr(msg, "header", None)
+        if header is None:
+            return None
+        return (header.frame_id, header.stamp.sec, header.stamp.nanosec)
+
+    def _expire_scan_origins(self):
+        now = time.monotonic()
+        pending = getattr(self, "_pending_scan_clearing", {})
+        for key, (at, _points) in list(pending.items()):
+            if now - at > 0.2 or len(pending) > 8:
+                del pending[key]
+                self._scan_clearing_skipped = (
+                    getattr(self, "_scan_clearing_skipped", 0) + 1
+                )
+        origins = getattr(self, "_scan_origins", {})
+        for key, (at, _sensor) in list(origins.items()):
+            if now - at > 0.2 or len(origins) > 8:
+                del origins[key]
+
+    def _on_scan_origin(self, msg):
+        self._expire_scan_origins()
+        key = self._scan_key(msg)
+        sensor = (msg.point.x, msg.point.y, msg.point.z)
+        if key is None or not all(math.isfinite(v) for v in sensor):
+            return
+        pending = getattr(self, "_pending_scan_clearing", {}).pop(key, None)
+        if pending is not None:
+            self._fuse_scan(pending[1], sensor, clearing=True)
+        else:
+            if not hasattr(self, "_scan_origins"):
+                self._scan_origins = {}
+            self._scan_origins[key] = (time.monotonic(), sensor)
+
+    def _fuse_scan(self, points, sensor, *, clearing):
+        kept = points[::4]
+        # Missing origins never synthesize rays from the receive-time pose.
+        rays = cast_rays(kept if clearing else [], sensor)
+        self.ground.add_points(kept, sensor, rays)
+        self.obstacles.add_points(kept, sensor, rays)
+
     def _on_points(self, msg) -> None:
         points = cloud_xyz(msg)
         if points.size == 0:
             return
+        self._expire_scan_origins()
         self._latest_points = points
         self._latest_points_at = time.monotonic()
         pose = self.map_pose()
-        sensor = (pose["x"], pose["y"], pose.get("z", 0.0) + self.lidar_z)
-        kept = points[::4]
-        # One set of clearing rays for both maps (adapters/ray_clearing.py).
-        rays = cast_rays(kept, sensor)
-        self.ground.add_points(kept, sensor, rays)
+        key = self._scan_key(msg)
+        origin = getattr(self, "_scan_origins", {}).pop(key, None)
+        if origin is not None:
+            self._fuse_scan(points, origin[1], clearing=True)
+        else:
+            # Keep registered hits immediately. The pose here bounds retention
+            # only; empty rays cannot clear. Allow cross-topic delivery reorder.
+            self._fuse_scan(
+                points, (pose["x"], pose["y"], pose.get("z", 0.0)), clearing=False
+            )
+            if key is not None:
+                if not hasattr(self, "_pending_scan_clearing"):
+                    self._pending_scan_clearing = {}
+                self._pending_scan_clearing[key] = (time.monotonic(), points)
+            else:
+                self._scan_clearing_skipped = (
+                    getattr(self, "_scan_clearing_skipped", 0) + 1
+                )
         level = self._level_from_scan(points, pose)
         if level is not None:
             self._level_ground = level
-        self.obstacles.add_points(kept, sensor, rays)
         if self.supervisor.state in AIRBORNE:
-            # How near the drone has come to the walls it has seen (to their
-            # cells' centres), for the run report (lane drone-door: tracking
-            # error at the reduced pass-through clearance).
             clearance = wall_clearance_at(
                 (pose["x"], pose["y"], pose.get("z", 0.0)), self.obstacles
             )
@@ -2038,6 +2072,7 @@ class DroneBridge(RobotBridge):
         )
 
     def _flight_tick(self) -> None:
+        self._expire_scan_origins()
         now = time.monotonic()
         for request in self._mgg_requests:
             request.tick(now)
@@ -3373,9 +3408,7 @@ class DroneBridge(RobotBridge):
             ),
             **self._route_counters,
             "ego_restarts": getattr(self, "_ego_restarts", 0),
-            # Traversed space is free (lane drone-door).
-            "cells_carved": getattr(self.obstacles, "cells_carved", 0),
-            "cells_readmitted": getattr(self.obstacles, "cells_readmitted", 0),
+            "scan_clearing_skipped": getattr(self, "_scan_clearing_skipped", 0),
             "min_wall_clearance_m": _finite_or_none(
                 getattr(self, "_min_wall_clearance_m", math.inf)
             ),

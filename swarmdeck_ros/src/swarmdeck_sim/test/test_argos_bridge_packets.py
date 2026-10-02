@@ -556,3 +556,33 @@ def test_full_observation_publishes_every_product(rig, monkeypatch):
     depth = published(robot.pub_depth)
     assert (depth.encoding, depth.step) == ("32FC1", 8)
     assert depth.data == struct.pack("<2f", 1.5, 2.5)
+
+
+def test_capture_pose_fallback_is_at_most_a_tenth_second_old():
+    robot = NS(odom_pose_history={100: (1, 2, 3), 120: (4, 5, 6)})
+    assert bridge._capture_pose(robot, 100, 100) == (1, 2, 3)
+    assert bridge._capture_pose(robot, 110, 100) == (1, 2, 3)
+    assert bridge._capture_pose(robot, 111, 100) is None
+    assert bridge._capture_pose(robot, 99, 100) is None
+    assert bridge._capture_pose(robot, 105, 50) == (1, 2, 3)
+    assert bridge._capture_pose(robot, 106, 50) is None
+
+
+def test_stale_capture_skips_odom_publication_and_counts_it():
+    robot = NS(
+        odom_pose_history={100: (1, 2, 3)}, pub_points_odom=Mock(), frame_odom="r/odom"
+    )
+    robot.pub_points_odom.get_subscription_count.return_value = 1
+    node = NS(get_logger=lambda: Mock())
+    bridge.ArgosBridge._publish_odom_cloud(node, robot, b"", 111, NS(), 100)
+    assert robot.odom_cloud_skipped == 1
+    robot.pub_points_odom.publish.assert_not_called()
+
+
+def test_nominal_capture_history_never_skips_pose():
+    robot = NS(odom_pose_history={})
+    for tick in range(10, 8301, 10):
+        robot.odom_pose_history[tick] = (tick, 0, 0)
+        assert bridge._capture_pose(robot, tick, 100) == (tick, 0, 0)
+        assert bridge._capture_pose(robot, tick + 1, 100) == (tick, 0, 0)
+    assert getattr(robot, "odom_cloud_skipped", 0) == 0

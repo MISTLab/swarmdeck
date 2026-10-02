@@ -7629,9 +7629,8 @@ def r7_gate(step=0.05):
 def test_drone_r7_hover_beside_the_gate_pillar(drone_module, sim_module, target, flown):
     """drone-r7's hover at world (-10.306, 0.945, 1.769), 0.31 m from the +y
     pillar's mesh, in robot_4's odom frame: routes away from the pillar are
-    flown, into it refused. (The run's own refusals came from returns
-    smeared into the gateway round the hover; see
-    test_drone_clearance.test_drone_r7_carving_lifts_the_hover_out_of_the_budget.)"""
+    flown, into it refused. This synthetic mesh fixture complements the
+    correctly decoded archived-keyframe replay in test_drone_clearance."""
     bridge = make_bridge(drone_module, sim_module)
     hover = tuple(r7_odom([(-10.306, 0.945, 1.769)])[0])
     bridge.obstacles.add_points(r7_odom(r7_gate()), hover)
@@ -7640,34 +7639,6 @@ def test_drone_r7_hover_beside_the_gate_pillar(drone_module, sim_module, target,
     end = tuple(r7_odom([target])[0])
     assert bridge.follow_path(scouting_route(hover, end), expected_generation=0) == 0
     assert (bridge.nav_status == "active") == flown
-
-
-def test_the_drone_carves_only_space_its_own_body_flew_through(
-    drone_module, sim_module
-):
-    """Traversed space is free: odometry poses while airborne carve the
-    cells their physical body swept (0.22 m), counted; landed, in contact
-    or with the switch off, nothing is."""
-    from dataclasses import replace
-
-    smear = np.asarray([(x, 0.05, 1.3) for x in np.arange(0.0, 2.0, 0.05)])
-
-    def fly(bridge):
-        bridge.obstacles.add_points(smear, (0.0, -1.0, 1.3))
-        for x in np.arange(-0.5, 2.5, 0.1):
-            bridge._on_odom(odometry(float(x), 0.0, 1.3))
-        return bridge.flight_counters()["cells_carved"]
-
-    assert fly(make_bridge(drone_module, sim_module)) == 10
-    assert fly(make_bridge(drone_module, sim_module, state=LANDED)) == 0
-    contact = make_bridge(drone_module, sim_module)
-    contact._colliding = True
-    assert fly(contact) == 0
-    off = make_bridge(drone_module, sim_module)
-    off.flight_config = replace(off.flight_config, traversed_space_free=False)
-    assert fly(off) == 0
-    counters = make_bridge(drone_module, sim_module).flight_counters()
-    assert counters["cells_carved"] == counters["cells_readmitted"] == 0
 
 
 def test_the_nearest_seen_wall_is_tracked_while_airborne_only(
@@ -7686,3 +7657,57 @@ def test_the_nearest_seen_wall_is_tracked_while_airborne_only(
     bridge._on_points(SimpleNamespace())
     # Cell centres at y 2.5 (and x every 0.2 m from 0.1): 0.51 m.
     assert bridge.flight_counters()["min_wall_clearance_m"] == pytest.approx(0.51)
+
+
+@pytest.mark.parametrize("origin_first", [True, False])
+def test_clearing_uses_capture_origin_even_when_messages_are_reordered(
+    drone_module, sim_module, monkeypatch, origin_first
+):
+    bridge = make_bridge(drone_module, sim_module)
+    header = SimpleNamespace(
+        frame_id="robot_4/odom", stamp=SimpleNamespace(sec=3, nanosec=1)
+    )
+    cloud = SimpleNamespace(header=header)
+    # Delayed pitched capture: deliberately different from receive-time pose.
+    origin = SimpleNamespace(
+        header=header, point=SimpleNamespace(x=-0.049, y=0.0, z=1.737)
+    )
+    points = np.array([[4.0, 0.0, 1.737]])
+    monkeypatch.setattr(drone_module, "cloud_xyz", lambda msg: points)
+    fused = []
+    bridge._fuse_scan = lambda p, s, clearing: fused.append((s, clearing))
+    if origin_first:
+        bridge._on_scan_origin(origin)
+        bridge._on_points(cloud)
+    else:
+        bridge._on_points(cloud)
+        bridge._on_scan_origin(origin)
+    assert [s for s, clearing in fused if clearing] == [(-0.049, 0.0, 1.737)]
+    assert bridge.flight_counters()["scan_clearing_skipped"] == 0
+
+
+def test_missing_or_mismatched_origin_keeps_hits_but_never_clears(
+    drone_module, sim_module, monkeypatch
+):
+    bridge = make_bridge(drone_module, sim_module)
+    now = [10.0]
+    monkeypatch.setattr(drone_module.time, "monotonic", lambda: now[0])
+    header = SimpleNamespace(
+        frame_id="robot_4/odom", stamp=SimpleNamespace(sec=3, nanosec=1)
+    )
+    wrong = SimpleNamespace(
+        frame_id="robot_4/odom", stamp=SimpleNamespace(sec=3, nanosec=2)
+    )
+    monkeypatch.setattr(
+        drone_module, "cloud_xyz", lambda msg: np.array([[4.0, 2.0, 1.3]])
+    )
+    bridge._on_scan_origin(
+        SimpleNamespace(header=wrong, point=SimpleNamespace(x=0.0, y=0.0, z=1.0))
+    )
+    bridge._on_points(SimpleNamespace(header=header))
+    assert len(bridge.obstacles.snapshot().keys) == 1
+    assert np.all(bridge.obstacles.snapshot().misses == 0)
+    now[0] += 0.21
+    bridge._expire_scan_origins()
+    assert bridge.flight_counters()["scan_clearing_skipped"] == 1
+    assert len(bridge.obstacles.snapshot().keys) == 1

@@ -105,45 +105,26 @@ class CellSnapshot:
     """ObstacleCells' arrays at one instant, row-aligned and read-only:
     `keys` (sorted), `centres`, `misses`, `hits` (each cell's latest hit),
     `spans` (the lowest and highest hit heights each cell has held since it
-    was added: its conservative height evidence, review r1 M1), `extents`
-    (the horizontal box, x and y lowest then highest, of those hits: what a
-    carve must hold whole, lane drone-door)."""
+    was added: its conservative height evidence, review r1 M1)."""
 
     keys: np.ndarray
     centres: np.ndarray
     misses: np.ndarray
     hits: np.ndarray
     spans: np.ndarray
-    extents: np.ndarray
 
     @classmethod
-    def of(cls, keys, centres, misses, hits, spans, extents) -> "CellSnapshot":
-        arrays = [np.array(a) for a in (keys, centres, misses, hits, spans, extents)]
+    def of(cls, keys, centres, misses, hits, spans) -> "CellSnapshot":
+        arrays = [np.array(a) for a in (keys, centres, misses, hits, spans)]
         for array in arrays:
             array.setflags(write=False)
         return cls(*arrays)
 
 
-# A cell carved out of the space the drone's body flew through comes back
-# once this many separate scans have hit it again (lane drone-door).
-READMIT_SCANS = 2
-# A carve spans one odometry step at most this long: a longer one is a jump
-# (a reset), not a flight.
-MAX_CARVE_STEP_M = 1.0
-
-
 class ObstacleCells:
     """The lidar's hits as 0.2 m cells, cleared by the rays that pass
     through them (adapters/ray_clearing.py): a robot that parks and leaves
-    is not a wall for the rest of the flight.
-
-    Traversed space is free (operator ruling after run drone-r7): `carve`
-    removes the cells whose stored hit lies in the space the drone's
-    physical body swept between two of its own odometry poses, and hides
-    their key until READMIT_SCANS separate scans have hit it again, so a
-    real obstacle that moves in (a peer, a closing door) still appears. In
-    drone-r7 returns smeared into the free gateway during a high-attitude
-    pass wrapped the drone's later hover point."""
+    is not a wall for the rest of the flight."""
 
     def __init__(
         self,
@@ -154,20 +135,12 @@ class ObstacleCells:
         self.cell_m = cell_m
         self.radius_m = radius_m
         self.height_m = height_m
-        # Writers (scans, carves) may run on different threads.
-        self._write_lock = threading.Lock()
-        # Carved keys (sorted) and the scans that hit each since its carve.
-        self._carved = np.zeros(0, dtype=np.int64)
-        self._carved_hits = np.zeros(0, dtype=np.int64)
-        self.cells_carved = 0
-        self.cells_readmitted = 0
         self._state = CellSnapshot.of(
             np.zeros(0, dtype=np.int64),
             np.zeros((0, 3)),
             np.zeros(0, dtype=np.int64),
             np.zeros((0, 3)),
             np.zeros((0, 2)),
-            np.zeros((0, 4)),
         )
 
     def snapshot(self) -> "CellSnapshot":
@@ -196,97 +169,18 @@ class ObstacleCells:
     def _cells_of(self, points: np.ndarray) -> np.ndarray:
         return np.floor(points / self.cell_m).astype(np.int64)
 
-    def carve(self, start, end, radius_m: float, half_height_m: float) -> int:
-        """Remove the cells every hit of which lies within `radius_m`
-        horizontally of the drone's body flown from `start` to `end` (its
-        odometry positions, base_link at the body's centre) and within
-        `half_height_m` of the heights it flew at; hide their keys until
-        re-observed (READMIT_SCANS). A cell that also held a hit outside the
-        body keeps it all: nothing beyond the body is ever carved. Returns
-        how many it removed. A step longer than MAX_CARVE_STEP_M carves
-        nothing."""
-        a = np.asarray([float(v) for v in start], dtype=float)
-        b = np.asarray([float(v) for v in end], dtype=float)
-        if (
-            not (np.all(np.isfinite(a)) and np.all(np.isfinite(b)))
-            or float(np.linalg.norm(b - a)) > MAX_CARVE_STEP_M
-            or not radius_m > 0.0
-        ):
-            return 0
-        with self._write_lock:
-            state = self._state
-            hits = state.hits
-            if not len(hits):
-                return 0
-            low = np.minimum(a, b) - (radius_m, radius_m, half_height_m)
-            high = np.maximum(a, b) + (radius_m, radius_m, half_height_m)
-            box = state.extents
-            inside = (
-                (box[:, 0] >= low[0])
-                & (box[:, 1] >= low[1])
-                & (box[:, 2] <= high[0])
-                & (box[:, 3] <= high[1])
-                & (state.spans[:, 0] >= low[2])
-                & (state.spans[:, 1] <= high[2])
-            )
-            index = np.nonzero(inside)[0]
-            if not len(index):
-                return 0
-            ab = b[:2] - a[:2]
-            length2 = float(ab @ ab)
-            # The horizontal reach of the swept body is convex: a box whose
-            # four corners lie in it lies in it whole.
-            whole = np.ones(len(index), dtype=bool)
-            for cx, cy in ((0, 1), (0, 3), (2, 1), (2, 3)):
-                rel = np.column_stack([box[index, cx], box[index, cy]]) - a[:2]
-                t = np.clip(rel @ ab / length2, 0.0, 1.0) if length2 > 0.0 else 0.0
-                whole &= np.linalg.norm(rel - np.outer(t, ab), axis=1) <= radius_m
-            index = index[whole]
-            if not len(index):
-                return 0
-            keep = np.ones(len(state.keys), dtype=bool)
-            keep[index] = False
-            carved = state.keys[index]
-            self._carved, self._carved_hits = self._merge_carved(carved)
-            self._state = CellSnapshot.of(
-                state.keys[keep],
-                state.centres[keep],
-                state.misses[keep],
-                state.hits[keep],
-                state.spans[keep],
-                state.extents[keep],
-            )
-            self.cells_carved += len(carved)
-            return len(carved)
-
-    def _merge_carved(self, keys):
-        """The carved keys with `keys` added (or carved again: their count
-        of scans since restarts at zero)."""
-        old = ~_member(np.sort(keys), self._carved)
-        merged = np.concatenate([self._carved[old], keys])
-        counts = np.concatenate(
-            [self._carved_hits[old], np.zeros(len(keys), dtype=np.int64)]
-        )
-        order = np.argsort(merged, kind="stable")
-        return merged[order], counts[order]
-
     def add_points(self, points, sensor, rays=None) -> None:
         """Remember `points` (lidar hits, odometry frame) seen from
         `sensor`; count a miss for every remembered cell whose hit their
         rays pass (`rays`, cast_rays of the same points and sensor, cast
         here when not given), and clear those at RAY_MISSES_TO_CLEAR; forget
         cells more than radius_m from `sensor` horizontally or height_m
-        vertically. Hits in a carved cell count towards its re-admission
-        and are kept only once it is re-admitted."""
-        with self._write_lock:
-            self._add_points(points, sensor, rays)
-
-    def _add_points(self, points, sensor, rays) -> None:
+        vertically."""
         points = np.asarray(points, dtype=float).reshape(-1, 3)
         points = points[np.all(np.isfinite(points), axis=1)]
         state = self._state
         keys, misses, stored = state.keys, state.misses, state.hits
-        spans, extents = state.spans, state.extents
+        spans = state.spans
         if points.size:
             point_keys = self._encode(self._cells_of(points))
             order = np.argsort(point_keys, kind="stable")
@@ -296,27 +190,13 @@ class ObstacleCells:
             starts = np.nonzero(
                 np.concatenate([[True], sorted_keys[1:] != sorted_keys[:-1]])
             )[0]
-            ordered = points[order]
-            heights = ordered[:, 2]
+            heights = points[order][:, 2]
             hit_spans = np.column_stack(
                 [
                     np.minimum.reduceat(heights, starts),
                     np.maximum.reduceat(heights, starts),
                 ]
             )
-            hit_extents = np.column_stack(
-                [
-                    np.minimum.reduceat(ordered[:, 0], starts),
-                    np.minimum.reduceat(ordered[:, 1], starts),
-                    np.maximum.reduceat(ordered[:, 0], starts),
-                    np.maximum.reduceat(ordered[:, 1], starts),
-                ]
-            )
-            if len(self._carved):
-                hidden = self._readmit(hits)
-                hits, hit_points = hits[~hidden], hit_points[~hidden]
-                hit_spans = hit_spans[~hidden]
-                hit_extents = hit_extents[~hidden]
             # A cell hit now, or next to one hit now, takes no miss.
             hit_cells = (
                 np.column_stack(
@@ -358,62 +238,27 @@ class ObstacleCells:
             spans = spans.copy()
             spans[refreshed, 0] = np.minimum(spans[refreshed, 0], hit_spans[index, 0])
             spans[refreshed, 1] = np.maximum(spans[refreshed, 1], hit_spans[index, 1])
-            extents = extents.copy()
-            extents[refreshed, :2] = np.minimum(
-                extents[refreshed, :2], hit_extents[index, :2]
-            )
-            extents[refreshed, 2:] = np.maximum(
-                extents[refreshed, 2:], hit_extents[index, 2:]
-            )
             cleared = misses >= RAY_MISSES_TO_CLEAR
             keys, misses = keys[~cleared], misses[~cleared]
             stored, spans = stored[~cleared], spans[~cleared]
-            extents = extents[~cleared]
             new = ~_member(keys, hits)
             keys = np.concatenate([keys, hits[new]])
             misses = np.concatenate([misses, np.zeros(int(new.sum()), dtype=np.int64)])
             stored = np.vstack([stored, hit_points[new]])
             spans = np.vstack([spans, hit_spans[new]])
-            extents = np.vstack([extents, hit_extents[new]])
             order = np.argsort(keys)
             keys, misses = keys[order], misses[order]
-            stored, spans, extents = stored[order], spans[order], extents[order]
+            stored, spans = stored[order], spans[order]
         centres = self._decode(keys)
         sx, sy, sz = (float(v) for v in sensor)
         keep = (np.hypot(centres[:, 0] - sx, centres[:, 1] - sy) <= self.radius_m) & (
             np.abs(centres[:, 2] - sz) <= self.height_m
         )
-        if len(self._carved):
-            carved = self._decode(self._carved)
-            near = (np.hypot(carved[:, 0] - sx, carved[:, 1] - sy) <= self.radius_m) & (
-                np.abs(carved[:, 2] - sz) <= self.height_m
-            )
-            self._carved = self._carved[near]
-            self._carved_hits = self._carved_hits[near]
         # Published in one assignment: a reader sees the old or the new
         # snapshot, never a mix.
         self._state = CellSnapshot.of(
-            keys[keep],
-            centres[keep],
-            misses[keep],
-            stored[keep],
-            spans[keep],
-            extents[keep],
+            keys[keep], centres[keep], misses[keep], stored[keep], spans[keep]
         )
-
-    def _readmit(self, hits: np.ndarray) -> np.ndarray:
-        """Count this scan's hit keys (sorted, unique) against the carved
-        ones; re-admit those now hit READMIT_SCANS times. Returns which of
-        `hits` stay hidden."""
-        at = np.minimum(np.searchsorted(self._carved, hits), len(self._carved) - 1)
-        carved = self._carved[at] == hits
-        counts = self._carved_hits.copy()
-        counts[at[carved]] += 1
-        back = counts >= READMIT_SCANS
-        self.cells_readmitted += int(np.count_nonzero(back))
-        hidden = carved & ~back[at]
-        self._carved, self._carved_hits = self._carved[~back], counts[~back]
-        return hidden
 
     def near(self, x: float, y: float, z: float, radius_m: float, slab_m: float):
         """Cell centres within `radius_m` horizontally and `slab_m`

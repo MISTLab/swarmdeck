@@ -975,21 +975,14 @@ starts, and the drone landed with its reserve used. Operator policy since:
   seen (inside its 0.20 m budget) and does not move away from it". The
   landing approach's sweep lets points within its radius be left the same
   way (`drone_clearance.level_approach_clear`).
-- **Traversed space is free.** The cells whose every hit lies in the space
-  the drone's physical body (a vertical cylinder of 0.22 m, 0.25 m tall)
-  swept between two of its own odometry poses, airborne and out of contact,
-  are removed (`ObstacleCells.carve`), and come back once two later scans
-  hit them again (a peer or a door moving in). Never from planned or
-  commanded poses, never beyond 0.22 m, nothing for a step longer than 1 m.
-  `fleet.drone.traversed_space_free` (default true) switches it;
-  `cells_carved` and `cells_readmitted` are flight counters. In drone-r7 the
-  hover was wrapped in returns smeared into the free gateway during the
-  high-attitude pass (sim 77.9-79.7): on the run's own archived returns the
-  carve lifts the hover's clearance from 0.14 to 0.31 m, out of the budget,
-  but sheets of smear 0.2-0.6 m out, beyond the body, still meet every
-  direction; ray clearing from the hover leaves those over and under it
-  (the lidar's ±45° blind cones) and those next to the pillar's cells
-  (neighbour protection). Their cause is diag-phantom's.
+- **No traversed-space carve.** The alleged r7 phantom cage was an offline
+  SDRGB1 decoding error (interleaved records instead of header, XYZ, RGBA).
+  Correct returns show only the north pillar. Real hits are never erased
+  merely because the drone flew nearby. Clearing rays use capture-stamped
+  `origin_odom`, paired by exact frame and stamp; absent origins keep hits
+  without clearing (`scan_clearing_skipped`). Stale capture poses (>0.1 s)
+  suppress odom-frame publication (`odom_cloud_skipped` in throttled logs),
+  not raw sensor-frame hits.
 - **Run report.** `min_wall_clearance_m` (a flight counter: the nearest the
   drone came, airborne, to the centres of seen wall cells) is reported and
   flagged under the budget: passing walls at the budget, the drone's

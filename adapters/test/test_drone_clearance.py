@@ -680,86 +680,6 @@ def test_a_landing_approach_may_leave_the_footprint_budget(point, end, clear):
     assert level_approach_clear([point], (0, 0, 1.67), end, 0.354, 0.325, 0.2) is clear
 
 
-# Traversed space is free (lane drone-door, after run drone-r7): the cells
-# the drone's physical body (r 0.22 m, 0.25 m tall) swept along its own
-# flown poses are cleared, and come back only once two later scans hit
-# them again.
-
-BODY_R, BODY_HALF_H = 0.22, 0.125
-
-
-def flown(cells, poses):
-    for a, b in zip(poses, poses[1:]):
-        cells.carve(a, b, BODY_R, BODY_HALF_H)
-
-
-def test_space_the_body_flew_through_is_cleared_of_earlier_returns():
-    phantoms = [(x, 0.05, 1.3) for x in np.arange(1.0, 3.0, 0.1)]
-    cells = seen(np.asarray(phantoms), wall(-0.5), sensor=(0.0, 0.0, 1.3))
-    before = len(cells.snapshot().keys)
-    flown(cells, [(x, 0.0, 1.3) for x in np.arange(0.0, 4.01, 0.1)])
-    left = cells.snapshot()
-    assert cells.cells_carved == before - len(left.keys) == 10
-    # The wall 0.5 m aside stays whole; nothing on the flown line is left.
-    assert np.all(np.abs(left.centres[:, 1] - (-0.5)) < 0.11)
-    assert clearance_at((2.0, 0.0, 1.3), cells) == pytest.approx(0.51, abs=0.01)
-
-
-def test_a_wall_the_drone_never_entered_is_never_carved():
-    cells = seen(wall(0.3), pillar(), sensor=(0.0, -1.0, 1.3))
-    keys = cells.snapshot().keys.copy()
-    # Along the wall 0.3 m from its cells' hits, beside the pillar 0.25 m
-    # from its face, and under and over hits beyond the body's height.
-    flown(cells, [(x, 0.0, 1.3) for x in np.arange(-5.0, 5.0, 0.1)])
-    flown(cells, [(0.5, 0.8, z) for z in (1.0, 1.1, 1.2)])
-    # A jump (an odometry reset) is not a flight.
-    cells.carve((-3.0, 0.3, 1.3), (3.0, 0.3, 1.3), BODY_R, BODY_HALF_H)
-    assert cells.cells_carved == 0
-    assert np.array_equal(cells.snapshot().keys, keys)
-
-
-def test_a_carved_cell_comes_back_once_two_scans_hit_it_again():
-    door = [(0.0, 0.1, z) for z in np.arange(1.2, 1.4, 0.05)]
-    cells = seen(np.asarray(door), sensor=(-2.0, 0.0, 1.3))
-    flown(cells, [(-1.0, 0.0, 1.3), (-0.5, 0.0, 1.3), (0.0, 0.0, 1.3)])
-    assert cells.cells_carved > 0 and not len(cells.snapshot().keys)
-    cells.add_points(door, (-2.0, 0.0, 1.3))  # a door closing in: one scan
-    assert not len(cells.snapshot().keys) and cells.cells_readmitted == 0
-    cells.add_points(door, (-2.0, 0.0, 1.3))  # and a second
-    assert len(cells.snapshot().keys) == cells.cells_readmitted > 0
-    assert clearance_at((0.0, 0.0, 1.3), cells) < 0.2
-
-
-def test_phantoms_inside_the_flown_body_no_longer_keep_the_drone_from_leaving():
-    """The synthetic drone-r7 case: returns smeared into the air where the
-    drone then hovers, 0.25 m from a pillar's cells. Before the carve every
-    route from the hover meets a wall at 0.0; after it the departure rule
-    lets routes away leave, and still refuses along and into the pillar."""
-    from adapters.drone_clearance import first_wall_crossing
-
-    from adapters.drone_clearance import wall_clearance_at
-
-    # The pillar's face 0.25 m from the hover: its cells' centres 0.16 m.
-    hover = (0.5, 0.94, 1.3)
-    face = pillar(y0=1.19, y1=1.69)
-    rng = np.random.default_rng(7)
-    smear = np.asarray(hover) + rng.uniform(
-        (-0.12, -0.12, -0.1), (0.12, 0.12, 0.45), (80, 3)
-    )
-    cells = seen(face, smear, sensor=(0.5, -1.0, 1.3))
-    away, along, into = (0.5, -3.0, 1.3), (4.0, 0.94, 1.3), (0.5, 1.3, 1.3)
-    for end in (away, along, into):
-        assert first_wall_crossing([hover, end], cells) == 0.0
-    # Flown in at 1.75 m, then down to the hover.
-    flown(cells, [(0.5, y, 1.75) for y in np.arange(-1.0, 0.95, 0.05)])
-    flown(cells, [(0.5, 0.94, z) for z in np.arange(1.75, 1.29, -0.05)])
-    assert cells.cells_carved > 0
-    assert wall_clearance_at(hover, cells) == pytest.approx(0.16)
-    assert first_wall_crossing([hover, away], cells) is None
-    assert first_wall_crossing([hover, along], cells) == 0.0
-    assert first_wall_crossing([hover, into], cells) == 0.0
-
-
 def r7_gate_crop():
     import gzip
     import json
@@ -770,48 +690,23 @@ def r7_gate_crop():
         return json.load(stream)
 
 
-def r7_cells(carve: bool):
-    """The drone's cells from its archived returns, in capture order, with
-    the carve along its flown trajectory interleaved by time."""
+def test_drone_r7_correctly_decoded_hover_can_leave_the_real_pillar():
+    from adapters.drone_clearance import first_wall_crossing
+
     fixture = r7_gate_crop()
+    assert fixture["source"]["encoding"] == "SDRGB1 planar XYZ then RGBA"
     cells = ObstacleCells()
-    events = [(k["stamp"], 1, k) for k in fixture["keyframes"]]
-    events += [(p[0], 0, p) for p in fixture["trajectory"]]
-    previous = None
-    for _stamp, kind, event in sorted(events, key=lambda e: (e[0], e[1])):
-        if kind:
-            cells.add_points(event["points"], tuple(event["sensor"]))
-        elif carve:
-            if previous is not None:
-                cells.carve(previous, tuple(event[1:]), BODY_R, BODY_HALF_H)
-            previous = tuple(event[1:])
-    return fixture, cells
+    for capture in fixture["keyframes"]:
+        cells.add_points(capture["points"], capture["sensor"])
+    hover = np.array(fixture["hover"])
+    points = np.vstack([k["points"] for k in fixture["keyframes"]])
+    near = points[np.abs(points[:, 2] - hover[2]) < 0.5]
+    assert np.linalg.norm(near[:, :2] - hover[:2], axis=1).min() > 0.24
 
+    def end(dx, dy):
+        c, s = math.cos(0.3805), math.sin(0.3805)
+        return hover + (c * dx + s * dy, -s * dx + c * dy, 0)
 
-def test_drone_r7_carving_lifts_the_hover_out_of_the_budget():
-    """drone-r7 at the gate hover, on its own archived returns. Without the
-    carve the hover is 0.14 m from cells all round and every route meets a
-    wall at 0.0 (the run's refusals). The carve along its flown trajectory
-    lifts the hover's clearance out of the 0.2 m budget, so the departure
-    rule no longer holds it; smeared returns beyond its body, 0.2-0.6 m
-    out, still meet every direction (left to the mis-registration lane)."""
-    from adapters.drone_clearance import WALL_TOUCH_M, first_wall_crossing
-    from adapters.drone_clearance import wall_clearance_at
-
-    def crossings(fixture, cells):
-        hover = tuple(fixture["hover"])
-        ends = [
-            (hover[0] + 3 * math.cos(a), hover[1] + 3 * math.sin(a), hover[2])
-            for a in np.radians(np.arange(0, 360, 30))
-        ]
-        return hover, [first_wall_crossing([hover, end], cells) for end in ends]
-
-    fixture, cells = r7_cells(carve=False)
-    hover, before = crossings(fixture, cells)
-    assert wall_clearance_at(hover, cells) < WALL_TOUCH_M
-    assert before == [0.0] * 12
-    fixture, carved = r7_cells(carve=True)
-    hover, after = crossings(fixture, carved)
-    assert carved.cells_carved > 0
-    assert wall_clearance_at(hover, carved) > WALL_TOUCH_M + 0.05
-    assert all(c is not None and 0.1 < c < 1.0 for c in after)
+    assert first_wall_crossing([hover, end(0, -1)], cells) is None
+    assert first_wall_crossing([hover, end(0, 1)], cells) is not None
+    assert first_wall_crossing([hover, end(1, 0)], cells) is not None
