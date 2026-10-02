@@ -8059,3 +8059,53 @@ def test_takeover_then_operator_handback_starts_real_exploration(
     assert toward_goal.active is goal_with_explore
     assert bool(requests) is goal_with_explore
     assert bridge.map_pose()["x"] == 1.0
+
+
+def _drive_results(bridge, packets):
+    import asyncio
+
+    from adapters.session import dispatch_command
+
+    results = []
+
+    async def run():
+        async def send(result):
+            results.append(result.copy())
+
+        for i, packet in enumerate(packets):
+            await dispatch_command(
+                bridge,
+                {"type": "drive", "command_id": f"d{i}", **packet},
+                asyncio.get_running_loop(),
+                send,
+            )
+
+    asyncio.run(run())
+    return results
+
+
+@pytest.mark.parametrize("state", [LANDED, RETURNING])
+def test_zero_drive_release_and_stop_are_never_refused_when_not_flying(
+    drone_module, sim_module, state
+):
+    """DrivePanel sends drive(0, 0, 0) on release and on hardStop: with the
+    drone landed or returning that is not a refused takeover (review-r1
+    P2-3). A packet that actually moves still is."""
+    bridge = make_bridge(drone_module, sim_module, state)
+    results = _drive_results(
+        bridge,
+        [
+            {"linear": 0.0, "angular": 0.0, "vertical": 0.0, "drive_stream": "stop"},
+            {"linear": 0.0, "angular": 0.0, "vertical": 0.0},
+        ],
+    )
+    assert results and all(r["outcome"] == "accepted" for r in results)
+    warnings = " ".join(str(c) for c in bridge.node.get_logger().warning.call_args_list)
+    assert "Takeover motion refused" not in warnings
+    assert bridge.supervisor.state == state
+    assert bridge._teleop_command is None
+
+    moving = _drive_results(bridge, [{"linear": 0.5, "angular": 0.0, "vertical": 0.0}])
+    assert moving[-1]["outcome"] == "refused"
+    assert "teleop requires stable flight" in moving[-1]["reason"]
+    assert bridge._teleop_command is None

@@ -1735,3 +1735,52 @@ def test_stop_ends_exploration_under_the_goal_lock(mod):
     )
     bridge.stop()
     assert held == [True]
+
+
+@pytest.mark.parametrize(
+    "action, clients, reason",
+    [
+        ("fly", {}, "unknown body action 'fly'"),
+        ("sit", {}, "body command 'sit' has no service configured"),
+        ("claim", {}, "body command 'claim' has no service configured"),
+        ("stand", {}, "body command 'stand' has no service configured"),
+        ("sit", {"sit": "down"}, "body service 'sit' did not succeed"),
+    ],
+)
+def test_body_command_returns_its_refusal_reason(mod, action, clients, reason):
+    """Real refusal returns, through the session, are reported as refused
+    with the reason, not accepted (review-r1 P2-4)."""
+    import asyncio
+
+    from adapters.session import dispatch_command
+
+    bridge = _bridge(mod)
+    for name in clients:
+        client = MagicMock()
+        client.wait_for_service.return_value = False
+        bridge._body_clients[name] = client
+    assert bridge.body_command(action) == reason
+    results = []
+
+    async def run():
+        async def send(result):
+            results.append(result)
+
+        await dispatch_command(
+            bridge,
+            {"type": "body_command", "action": action, "command_id": "body"},
+            asyncio.get_running_loop(),
+            send,
+        )
+
+    asyncio.run(run())
+    assert results[-1]["outcome"] == "refused"
+    assert reason in results[-1]["reason"]
+
+
+def test_body_command_success_returns_none(mod):
+    bridge = _bridge(mod)
+    order: list[str] = []
+    bridge._body_clients = {"sit": _trigger_client(order, "sit")}
+    assert bridge.body_command("sit") is None
+    assert order == ["sit"]

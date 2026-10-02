@@ -1019,7 +1019,16 @@ def test_executor_refusals_are_not_accepted(kind, epoch_race):
     current = {"mission_id": "m", "robot_map_epoch": 0, "run_id": "r"}
     reader = Mock()
     reader.current.side_effect = [current, None if epoch_race else current]
-    fn = Mock(return_value="controller unavailable")
+    # The epoch race refuses before the call; otherwise the bridges' real
+    # refusal returns: DroneBridge.flight_command's and HardwareBridge.
+    # body_command's reason strings, the fallback planner's False. The real
+    # implementations: test_fallback_planner_false_is_refused here,
+    # test_body_command_returns_its_refusal_reason in test_adapter_ros2.
+    real = {
+        "flight_command": "the drone is landed; take off first",
+        "body_command": "body command 'sit' has no service configured",
+    }
+    fn = Mock(return_value=real.get(kind, False))
     bridge = SimpleNamespace(id="drone", _mapping_authority=reader, **{kind: fn})
     results = []
 
@@ -1044,9 +1053,48 @@ def test_executor_refusals_are_not_accepted(kind, epoch_race):
 
     asyncio.run(run())
     assert results[-1]["outcome"] == "refused"
-    assert ("epoch changed" if epoch_race else "controller unavailable") in results[-1][
+    expected = {
+        "flight_command": "take off first",
+        "body_command": "no service configured",
+        "plan_objective": "planning failed",
+    }
+    assert ("epoch changed" if epoch_race else expected.get(kind, "")) in results[-1][
         "reason"
     ]
+
+
+@pytest.mark.parametrize("objective", ["navigate", "return_home"])
+def test_fallback_planner_false_is_refused(sim_module, objective):
+    """The real adapter_sim fallbacks return False with no objective planner
+    (or a failed plan): not accepted (review-r1 P2-4)."""
+    import types
+
+    bridge = SimpleNamespace(id="sim", objective_planner=None)
+    for name in ("plan_objective", "return_home"):
+        setattr(
+            bridge, name, types.MethodType(getattr(sim_module.RobotBridge, name), bridge)
+        )
+    results = []
+
+    async def run():
+        async def send(result):
+            results.append(result)
+
+        await dispatch_command(
+            bridge,
+            {
+                "type": "plan_objective",
+                "objective": objective,
+                "goal": {"x": 1.0, "y": 2.0},
+                "command_id": "fallback",
+            },
+            asyncio.get_running_loop(),
+            send,
+        )
+
+    asyncio.run(run())
+    assert results[-1]["outcome"] == "refused"
+    assert "planning failed" in results[-1]["reason"]
 
 
 def test_refused_explore_does_not_reset_handback():
