@@ -93,6 +93,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 import itertools
 import math
+import json
 import os
 from pathlib import Path
 import threading
@@ -168,6 +169,7 @@ from adapters.drone_clearance import (
     clearance_details_at,
     cut_route,
     first_wall_crossing,
+    first_narrow_run_crossing,
     level_approach_clear,
     takeoff_space_clear,
     wall_clearance_at,
@@ -951,9 +953,10 @@ class DroneBridge(RobotBridge):
     def _expire_scan_origins(self):
         now = time.monotonic()
         pending = getattr(self, "_pending_scan_clearing", {})
-        for key, (at, _points) in list(pending.items()):
+        for key, (at, points) in list(pending.items()):
             if now - at > 0.2 or len(pending) > 8:
                 del pending[key]
+                self._retain_scan_hits(points, scan_id=key)
                 self._scan_clearing_skipped = (
                     getattr(self, "_scan_clearing_skipped", 0) + 1
                 )
@@ -970,18 +973,32 @@ class DroneBridge(RobotBridge):
             return
         pending = getattr(self, "_pending_scan_clearing", {}).pop(key, None)
         if pending is not None:
-            self._fuse_scan(pending[1], sensor, clearing=True)
+            self._fuse_scan(pending[1], sensor, clearing=True, scan_id=key)
         else:
             if not hasattr(self, "_scan_origins"):
                 self._scan_origins = {}
             self._scan_origins[key] = (time.monotonic(), sensor)
 
-    def _fuse_scan(self, points, sensor, *, clearing):
+    def _retain_scan_hits(self, points, *, scan_id=None):
+        # No capture origin: preserve obstacle evidence, never clear and never
+        # classify ground using a guessed sensor height.
+        pose = self.map_pose()
+        sensor = (pose["x"], pose["y"], pose.get("z", 0.0))
+        self.obstacles.add_points(
+            points[::4],
+            sensor,
+            cast_rays([], sensor),
+            scan_id=str(scan_id) if scan_id is not None else None,
+        )
+
+    def _fuse_scan(self, points, sensor, *, clearing, scan_id=None):
         kept = points[::4]
         # Missing origins never synthesize rays from the receive-time pose.
         rays = cast_rays(kept if clearing else [], sensor)
         self.ground.add_points(kept, sensor, rays)
-        self.obstacles.add_points(kept, sensor, rays)
+        self.obstacles.add_points(
+            kept, sensor, rays, scan_id=str(scan_id) if scan_id is not None else None
+        )
 
     def _on_points(self, msg) -> None:
         points = cloud_xyz(msg)
@@ -994,18 +1011,16 @@ class DroneBridge(RobotBridge):
         key = self._scan_key(msg)
         origin = getattr(self, "_scan_origins", {}).pop(key, None)
         if origin is not None:
-            self._fuse_scan(points, origin[1], clearing=True)
+            self._fuse_scan(points, origin[1], clearing=True, scan_id=key)
         else:
-            # Keep registered hits immediately. The pose here bounds retention
-            # only; empty rays cannot clear. Allow cross-topic delivery reorder.
-            self._fuse_scan(
-                points, (pose["x"], pose["y"], pose.get("z", 0.0)), clearing=False
-            )
+            # Fuse exactly once after pairing, or retain obstacle-only hits
+            # when the bounded reorder window expires (normally next tick).
             if key is not None:
                 if not hasattr(self, "_pending_scan_clearing"):
                     self._pending_scan_clearing = {}
                 self._pending_scan_clearing[key] = (time.monotonic(), points)
             else:
+                self._retain_scan_hits(points, scan_id=key)
                 self._scan_clearing_skipped = (
                     getattr(self, "_scan_clearing_skipped", 0) + 1
                 )
@@ -2420,6 +2435,15 @@ class DroneBridge(RobotBridge):
         unflown = None
         if objective == "explore" and refusal is None:
             unflown, waypoints, path = self._cut_before_wall(waypoints, path)
+        elif refusal is None:
+            crossing = first_narrow_run_crossing(path, self.obstacles)
+            if crossing is not None:
+                # Operator endpoints are never silently moved. Refuse rather
+                # than hand EGO a corridor closed by its body inflation.
+                unflown = UNFLOWN_WALL_REASON.format(distance=crossing)
+                self._record_wall_refusal(
+                    self._point_along(path, crossing), "narrow free run"
+                )
         clamp = None
         if objective == "explore":
             # A scouting route's last goal keeps to the preferred height
@@ -2440,6 +2464,7 @@ class DroneBridge(RobotBridge):
             budget = self.flight_config.footprint_radius_m
             if clearance < budget - 1e-9:
                 clearance_refused = True
+                self._record_wall_refusal(waypoints[-1], "final goal clearance")
                 unflown = (
                     f"route refused before flight: final EGO clearance {clearance:.2f} m "
                     f"below {budget:.2f} m (the drone's footprint budget); "
@@ -2575,6 +2600,38 @@ class DroneBridge(RobotBridge):
             return OCCUPIED_START_PATH_REASON.format(distance=entered, **where)
         return None
 
+    @staticmethod
+    def _point_along(path, distance):
+        for a, b in zip(path[:-1], path[1:]):
+            length = math.dist(a, b)
+            if length >= distance and length > 0:
+                return tuple(x + (y - x) * distance / length for x, y in zip(a, b))
+            distance -= length
+        return path[-1]
+
+    def _record_wall_refusal(self, point, reason):
+        pose = self.map_pose()
+        events = getattr(self, "_wall_refusals", ())
+        event = dict(
+            sequence=(events[-1]["sequence"] + 1 if events else 1),
+            at_s=time.time(),
+            reason=reason,
+            point=list(point),
+            frame_id=f"{self.id}/odom",
+            offenders=self.obstacles.diagnostics(point, limit=4, wall_only=True),
+            pose=[pose["x"], pose["y"], pose.get("z", 0.0)],
+            cells=self.obstacles.diagnostics(
+                (pose["x"], pose["y"], pose.get("z", 0.0)), limit=128
+            ),
+        )
+        self._wall_refusals = (*events[-3:], event)
+        self.node.get_logger().warn(
+            f"[{self.id}] wall refusal evidence: "
+            + json.dumps(
+                {k: v for k, v in event.items() if k != "cells"}, separators=(",", ":")
+            )
+        )
+
     def _cut_before_wall(self, waypoints, path):
         """(refusal or None, goals, path) of a scouting route whose planned
         path runs into a wall the drone has seen (diag-drone3 §1.1): ended
@@ -2586,6 +2643,9 @@ class DroneBridge(RobotBridge):
         crossing = first_wall_crossing(path, self.obstacles, touch_m=budget)
         if crossing is None:
             return None, waypoints, path
+        self._record_wall_refusal(
+            self._point_along(path, crossing), f"crossing at {crossing:.3f} m"
+        )
         if crossing <= 0.0:
             start = wall_clearance_at(path[0], self.obstacles)
             if start <= budget:
@@ -3414,6 +3474,7 @@ class DroneBridge(RobotBridge):
             "min_wall_clearance_m": _finite_or_none(
                 getattr(self, "_min_wall_clearance_m", math.inf)
             ),
+            "wall_refusals": list(getattr(self, "_wall_refusals", ())),
             "last_ego_event": self._last_ego_event,
             "ego_endpoint": (
                 {

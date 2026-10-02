@@ -4060,7 +4060,15 @@ def scan(bridge, drone_module, monkeypatch, cloud, pose):
 
     bridge.map_pose = lambda: {"x": pose[0], "y": pose[1], "z": pose[2], "yaw": 0.0}
     monkeypatch.setattr(drone_module, "cloud_xyz", lambda msg: cloud)
-    bridge._on_points(SimpleNamespace())
+    header = SimpleNamespace(
+        frame_id="robot_4/odom", stamp=SimpleNamespace(sec=3, nanosec=0)
+    )
+    bridge._on_scan_origin(
+        SimpleNamespace(
+            header=header, point=SimpleNamespace(x=pose[0], y=pose[1], z=pose[2])
+        )
+    )
+    bridge._on_points(SimpleNamespace(header=header))
 
 
 def test_a_remembered_upper_floor_is_not_the_level_below_it(
@@ -7531,6 +7539,9 @@ def test_a_scouting_route_through_a_door_the_body_fits_is_flown_unchanged(
     route = scouting_route((x, -2.0, 1.3), (x, 6.0, 1.3))
     assert bridge.follow_path(route, expected_generation=0) == 0
     assert bridge.nav_status == "active"
+    if left == -0.35:  # rasterizes to .6m: cut before the ineligible run
+        assert bridge._goal_handle.waypoints[-1][1] < 2.0
+        return
     assert bridge._goal_handle.waypoints == ((x, 2.0, 1.3), (x, 6.0, 1.3))
     bridge._send_ego_goal.assert_called_once_with((x, 2.0, 1.3))
 
@@ -7675,7 +7686,7 @@ def test_clearing_uses_capture_origin_even_when_messages_are_reordered(
     points = np.array([[4.0, 0.0, 1.737]])
     monkeypatch.setattr(drone_module, "cloud_xyz", lambda msg: points)
     fused = []
-    bridge._fuse_scan = lambda p, s, clearing: fused.append((s, clearing))
+    bridge._fuse_scan = lambda p, s, clearing, **kwargs: fused.append((s, clearing))
     if origin_first:
         bridge._on_scan_origin(origin)
         bridge._on_points(cloud)
@@ -7711,3 +7722,34 @@ def test_missing_or_mismatched_origin_keeps_hits_but_never_clears(
     bridge._expire_scan_origins()
     assert bridge.flight_counters()["scan_clearing_skipped"] == 1
     assert len(bridge.obstacles.snapshot().keys) == 1
+
+
+def test_wall_refusal_logs_cell_and_keeps_bounded_archive_evidence(
+    drone_module, sim_module
+):
+    bridge = make_bridge(drone_module, sim_module)
+    start = beside_a_pillar(bridge)
+    for _ in range(6):
+        bridge._cut_before_wall(((0.5, 3.0, 1.3),), (start, (0.5, 3.0, 1.3)))
+    events = bridge.flight_counters()["wall_refusals"]
+    assert len(events) == 4
+    assert events[-1]["sequence"] == 6
+    assert len(events[-1]["cells"]) <= 128
+    assert events[-1]["offenders"][0]["distance_m"] < 0.2
+    assert events[-1]["offenders"][0]["hit_count"] == 1
+    assert "wall refusal evidence" in str(bridge.node.get_logger().warn.call_args)
+
+
+@pytest.mark.parametrize("objective", ["navigate", "return_home"])
+def test_narrow_run_backstop_also_refuses_operator_and_home_routes(
+    drone_module, sim_module, objective
+):
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.obstacles.add_points(door_face(left=-0.35), (0.0, 0.0, 1.3))
+    bridge._objectives[0] = objective
+    bridge.follow_path(
+        scouting_route((0.1, -2.0, 1.3), (0.1, 6.0, 1.3)), expected_generation=0
+    )
+    assert bridge.nav_status == "failed"
+    bridge._send_ego_goal.assert_not_called()
+    assert bridge.flight_counters()["wall_refusals"][-1]["reason"] == "narrow free run"

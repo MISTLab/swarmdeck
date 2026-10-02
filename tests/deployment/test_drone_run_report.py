@@ -677,17 +677,17 @@ def test_the_nearest_the_drone_came_to_seen_walls_is_reported_and_flagged():
     """Lane drone-door: passing walls at the footprint budget (no margin on
     top), the drone's tracking error is what is left; the adapter's
     `min_wall_clearance_m` is reported, flagged under the budget."""
-    from adapters.drone_config import FOOTPRINT_RADIUS_M
+    from adapters.drone_config import FOOTPRINT_RADIUS_M, adapter_pass_clearance_m
 
-    assert report.FOOTPRINT_BUDGET_M == FOOTPRINT_RADIUS_M
+    assert report.WALL_CELL_BUDGET_M == adapter_pass_clearance_m(FOOTPRINT_RADIUS_M)
     run = [state(t, "robot_4", 5.0, flight("flying")) for t in (0, 10, 20)]
-    for record, nearest in zip(run, (1.2, 0.31, None)):
+    for record, nearest in zip(run, (1.2, 0.19, None)):
         record["flight"]["min_wall_clearance_m"] = nearest
     flags = report.drone_flags(run, "robot_4")
-    assert flags["min_wall_clearance_m"] == 0.31
-    assert "came within 0.31 m of a seen wall's cells" in " ".join(flags["flags"])
-    assert report.run_report(run, "robot_4", [], 0.0)["min_wall_clearance_m"] == 0.31
-    run[1]["flight"]["min_wall_clearance_m"] = 0.6
+    assert flags["min_wall_clearance_m"] == 0.19
+    assert "came within 0.19 m of a seen wall's cells" in " ".join(flags["flags"])
+    assert report.run_report(run, "robot_4", [], 0.0)["min_wall_clearance_m"] == 0.19
+    run[1]["flight"]["min_wall_clearance_m"] = 0.31
     assert not any(
         "seen wall" in f for f in report.drone_flags(run, "robot_4")["flags"]
     )

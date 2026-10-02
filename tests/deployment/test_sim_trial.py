@@ -2269,3 +2269,23 @@ def test_drone_separation_without_fleet_explore_is_unknown(tmp_path, commands):
     assert result["robot_4"]["explore_sim_s"] is None
     assert result["robot_4"]["per_ground"] == {}
     assert result["robot_4"]["unavailable"] == "no recorded fleet Explore time"
+
+
+def test_wall_refusal_archive_is_deduplicated_bounded_and_strips_poll_repeats():
+    import io
+
+    event = dict(sequence=1, at_s=12.0, cells=[dict(centre=[1.0, 2.0, 3.0])])
+    robots = [dict(robot_id="robot_4", flight=dict(wall_refusals=[event]))]
+    sink, seen = io.StringIO(), {}
+    for _ in range(2):
+        records = sim_trial.robot_state_records(robots, 0, 80.4)
+        sim_trial.archive_wall_refusals(records, sink, seen, limit_bytes=1024)
+        assert "cells" not in records[0]["flight"]["wall_refusals"][0]
+    assert len(sink.getvalue().splitlines()) == 1
+    assert json.loads(sink.getvalue())["cells"] == event["cells"]
+    event["sequence"] = 2
+    sim_trial.archive_wall_refusals(
+        sim_trial.robot_state_records(robots, 0, 80.4), sink, seen, limit_bytes=1
+    )
+    assert len(sink.getvalue().splitlines()) == 1
+    assert "cells" in robots[0]["flight"]["wall_refusals"][0]

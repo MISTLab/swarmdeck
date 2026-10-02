@@ -53,6 +53,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import time
 
 import numpy as np
 
@@ -60,6 +61,7 @@ from adapters.drone_config import (
     ADAPTER_CELL_M,
     DWELL_CLEARANCE_M,
     FOOTPRINT_RADIUS_M,
+    MIN_AERIAL_FREE_RUN_M,
     adapter_pass_clearance_m,
 )
 from adapters.ray_clearing import (
@@ -111,10 +113,36 @@ class CellSnapshot:
     misses: np.ndarray
     hits: np.ndarray
     spans: np.ndarray
+    hit_counts: np.ndarray
+    observed_at: np.ndarray
+    scans: np.ndarray
 
     @classmethod
-    def of(cls, keys, centres, misses, hits, spans) -> "CellSnapshot":
-        arrays = [np.array(a) for a in (keys, centres, misses, hits, spans)]
+    def of(
+        cls,
+        keys,
+        centres,
+        misses,
+        hits,
+        spans,
+        hit_counts=None,
+        observed_at=None,
+        scans=None,
+    ) -> "CellSnapshot":
+        size = len(keys)
+        arrays = [
+            np.array(a)
+            for a in (
+                keys,
+                centres,
+                misses,
+                hits,
+                spans,
+                np.zeros(size, dtype=np.int64) if hit_counts is None else hit_counts,
+                np.full(size, np.nan) if observed_at is None else observed_at,
+                np.full(size, None, dtype=object) if scans is None else scans,
+            )
+        ]
         for array in arrays:
             array.setflags(write=False)
         return cls(*arrays)
@@ -168,7 +196,7 @@ class ObstacleCells:
     def _cells_of(self, points: np.ndarray) -> np.ndarray:
         return np.floor(points / self.cell_m).astype(np.int64)
 
-    def add_points(self, points, sensor, rays=None) -> None:
+    def add_points(self, points, sensor, rays=None, *, scan_id=None) -> None:
         """Remember `points` (lidar hits, odometry frame) seen from
         `sensor`; count a miss for every remembered cell whose hit their
         rays pass (`rays`, cast_rays of the same points and sensor, cast
@@ -255,9 +283,54 @@ class ObstacleCells:
         )
         # Published in one assignment: a reader sees the old or the new
         # snapshot, never a mix.
-        self._state = CellSnapshot.of(
-            keys[keep], centres[keep], misses[keep], stored[keep], spans[keep]
+        keys, centres, misses, stored, spans = (
+            a[keep] for a in (keys, centres, misses, stored, spans)
         )
+        counts = np.zeros(len(keys), dtype=np.int64)
+        observed_at = np.full(len(keys), np.nan)
+        scans = np.full(len(keys), None, dtype=object)
+        old = _member(state.keys, keys)
+        if np.any(old):
+            indices = np.searchsorted(state.keys, keys[old])
+            counts[old] = state.hit_counts[indices]
+            observed_at[old] = state.observed_at[indices]
+            scans[old] = state.scans[indices]
+        if points.size:
+            refreshed = _member(hits, keys)
+            counts[refreshed] += 1  # hit-bearing scans, not point density
+            observed_at[refreshed] = time.monotonic()
+            scans[refreshed] = scan_id
+        self._state = CellSnapshot.of(
+            keys, centres, misses, stored, spans, counts, observed_at, scans
+        )
+
+    def diagnostics(self, point, *, radius_m=2.0, limit=128, wall_only=False):
+        """Bounded, capture-attributed evidence from one immutable snapshot."""
+        snap = self.snapshot()
+        point = np.asarray(point)
+        distance = np.linalg.norm(snap.centres[:, :2] - point[:2], axis=1)
+        dz = snap.centres[:, 2] - point[2]
+        mask = (distance <= radius_m) & (np.abs(dz) <= radius_m)
+        if wall_only:
+            mask &= (dz >= -WALL_LEVEL_M) & (dz <= WALL_ABOVE_M)
+        candidates = np.nonzero(mask)[0]
+        indices = candidates[np.argsort(distance[candidates], kind="stable")[:limit]]
+        now = time.monotonic()
+        return [
+            dict(
+                centre=snap.centres[i].tolist(),
+                distance_m=round(float(distance[i]), 6),
+                hit_count=int(snap.hit_counts[i]),
+                miss_count=int(snap.misses[i]),
+                age_s=(
+                    round(max(0.0, now - snap.observed_at[i]), 3)
+                    if math.isfinite(snap.observed_at[i])
+                    else None
+                ),
+                scan=snap.scans[i],
+            )
+            for i in indices
+        ]
 
     def near(self, x: float, y: float, z: float, radius_m: float, slab_m: float):
         """Cell centres within `radius_m` horizontally and `slab_m`
@@ -524,6 +597,59 @@ def wall_clearance_at(point, cells: "ObstacleCells", reach_m: float = 2.0) -> fl
     return float(value) if value <= reach_m else math.inf
 
 
+def _narrow_opposing_run(point, centres, cell_m):
+    """Opposing occupied cube faces leave less than the shared free run.
+
+    Single walls are deliberately not inflated by this policy: their .2 m
+    touch/departure rule is unchanged. Require wall evidence at flight height
+    and above, and test rows in this map's own voxel axes.
+    """
+    centres = centres[
+        np.all(
+            np.abs(centres[:, :2] - point[:2]) <= MIN_AERIAL_FREE_RUN_M + cell_m, axis=1
+        )
+    ]
+    level = centres[np.abs(centres[:, 2] - point[2]) <= WALL_LEVEL_M]
+    above = centres[
+        (centres[:, 2] > point[2] + WALL_LEVEL_M)
+        & (centres[:, 2] <= point[2] + WALL_ABOVE_M)
+    ]
+    if not len(level) or not len(above):
+        return False
+    for axis in (0, 1):
+        other = 1 - axis
+        row = level[np.abs(level[:, other] - point[other]) <= cell_m / 2 + 1e-9]
+        supported = [
+            c
+            for c in row
+            if np.any(np.all(np.abs(above[:, :2] - c[:2]) < 1e-9, axis=1))
+        ]
+        if not supported:
+            continue
+        offsets = np.asarray(supported)[:, axis] - point[axis]
+        low, high = offsets[offsets < 0], offsets[offsets > 0]
+        if len(low) and len(high):
+            free_run = high.min() - low.max() - cell_m
+            # Adjacent cells in a single solid wall are not an opening.
+            # Ordinary wall crossings keep their existing objective policy.
+            if 1e-9 < free_run < MIN_AERIAL_FREE_RUN_M - 1e-9:
+                return True
+    return False
+
+
+def first_narrow_run_crossing(route, cells, *, step_m=0.1):
+    """Minimum-run backstop for all route objectives, including return home."""
+    polyline = np.asarray(route, dtype=float)
+    centres = cells.snapshot().centres
+    if len(polyline) < 2 or not len(centres):
+        return None
+    points, arcs = _resampled(polyline, step_m)
+    for point, arc in zip(points, arcs):
+        if _narrow_opposing_run(point, centres, cells.cell_m):
+            return float(arc)
+    return None
+
+
 def first_wall_crossing(
     route,
     cells: "ObstacleCells",
@@ -556,8 +682,14 @@ def first_wall_crossing(
             return 0.0  # along or into the wall it starts beside
         if not np.all(np.diff(clearance[: first + 1]) > _DEPARTURE_GROWTH_M):
             return 0.0  # it meets another on its way out
+    # Opposing-wall backstop complements MGG's minimum-run sweep width.
+    # Do not exempt a narrow corridor merely because the start can depart.
+    narrow = np.array([_narrow_opposing_run(p, centres, cells.cell_m) for p in points])
     later = np.nonzero(touching[first:])[0]
-    return float(arcs[first + later[0]]) if len(later) else None
+    crossings = list(arcs[np.nonzero(narrow)[0]])
+    if len(later):
+        crossings.append(arcs[first + later[0]])
+    return float(min(crossings)) if crossings else None
 
 
 def cut_route(waypoints, route, end_arc: float):

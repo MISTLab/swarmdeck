@@ -52,11 +52,14 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from adapters.drone_config import FOOTPRINT_RADIUS_M  # noqa: E402
+from adapters.drone_config import (
+    FOOTPRINT_RADIUS_M,
+    adapter_pass_clearance_m,
+)  # noqa: E402
 
 # The drone's one clearance budget (adapters/drone_config.py, lane
 # drone-door): coming nearer a seen wall's cells is flagged.
-FOOTPRINT_BUDGET_M = FOOTPRINT_RADIUS_M
+WALL_CELL_BUDGET_M = adapter_pass_clearance_m(FOOTPRINT_RADIUS_M)
 # "Ahead": the drone's farthest distance from the fleet's reference by some
 # time while it flies must exceed every ground robot's by then by more than
 # this. Its start behind the fleet
@@ -526,10 +529,10 @@ def drone_flags(records, robot_id) -> dict:
     occupied = counter_gain(records, robot_id, "occupied_starts")
     short = counter_gain(records, robot_id, "short_of_goal_s")
     nearest = min_wall_clearance(records, robot_id)
-    if nearest is not None and nearest < FOOTPRINT_BUDGET_M:
+    if nearest is not None and nearest < WALL_CELL_BUDGET_M:
         flags.append(
             f"came within {nearest:.2f} m of a seen wall's cells (the footprint "
-            f"budget is {FOOTPRINT_BUDGET_M:.2f} m)"
+            f"budget is {WALL_CELL_BUDGET_M:.2f} m)"
         )
     if occupied:
         flags.append(f"{occupied:.0f} occupied start(s)")

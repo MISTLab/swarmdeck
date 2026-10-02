@@ -756,7 +756,13 @@ class ScanProducts(NamedTuple):
     nav_pose_key: Optional[bytes]
 
 
-def _capture_pose(robot: "RobotInterface", scan_tick: int, ticks_per_second: int = 100):
+def _capture_pose(
+    robot: "RobotInterface",
+    scan_tick: int,
+    ticks_per_second: int = 100,
+    *,
+    max_age_s: float | None = None,
+):
     """The newest estimator pose at or before the scan's capture tick."""
     nav_pose = robot.odom_pose_history.get(scan_tick)
     if nav_pose is None:
@@ -764,7 +770,10 @@ def _capture_pose(robot: "RobotInterface", scan_tick: int, ticks_per_second: int
             (tick for tick in robot.odom_pose_history if tick <= scan_tick),
             default=-1,
         )
-        if ticks_per_second <= 0 or scan_tick - nav_pose_tick > 0.1 * ticks_per_second:
+        if max_age_s is not None and (
+            ticks_per_second <= 0
+            or scan_tick - nav_pose_tick > max_age_s * ticks_per_second
+        ):
             return None
         nav_pose = robot.odom_pose_history.get(nav_pose_tick)
     return nav_pose
@@ -1416,7 +1425,9 @@ class ArgosBridge(Node):
         """The scan in the odometry frame, with its origin, for EGO-Planner."""
         if robot.pub_points_odom.get_subscription_count() == 0:
             return
-        nav_pose = _capture_pose(robot, scan_tick, ticks_per_second)
+        # The age limit belongs only to the aerial odom cloud. Ground
+        # navigation/proximity (including cliffs) retains its preceding pose.
+        nav_pose = _capture_pose(robot, scan_tick, ticks_per_second, max_age_s=0.1)
         if nav_pose is None:
             robot.odom_cloud_skipped = getattr(robot, "odom_cloud_skipped", 0) + 1
             self.get_logger().warning(

@@ -185,6 +185,33 @@ def robot_state_records(robots: list[dict], t: float, sim_s) -> list[dict]:
     ]
 
 
+def archive_wall_refusals(records, sink, seen, *, limit_bytes=4 * 1024 * 1024):
+    """Archive each on-refusal cell dump once, at most 4 MiB per trial.
+
+    State polls keep event summaries, not repeated 128-cell snapshots. The
+    bridge retains four recent events to tolerate polling/message ordering.
+    """
+    for record in records:
+        flight = record.get("flight")
+        if not isinstance(flight, dict) or not flight.get("wall_refusals"):
+            continue
+        summaries = []
+        robot = record.get("robot_id")
+        for event in flight["wall_refusals"]:
+            key = (event.get("at_s", 0), event["sequence"])
+            if key > seen.get(robot, (-1, -1)):
+                line = (
+                    json.dumps(dict(robot_id=robot, sim_s=record.get("sim_s"), **event))
+                    + "\n"
+                )
+                if sink.tell() + len(line.encode("utf-8")) <= limit_bytes:
+                    sink.write(line)
+                seen[robot] = key
+            summaries.append({k: v for k, v in event.items() if k != "cells"})
+        record["flight"] = {**flight, "wall_refusals": summaries}
+    sink.flush()
+
+
 def container_env(inspect_env: list[str]) -> dict[str, str]:
     """``docker inspect`` ``Config.Env`` lines as a dictionary."""
     return dict(line.split("=", 1) for line in inspect_env if "=" in line)
@@ -984,7 +1011,11 @@ class Trial:
         until ``stop``. A failed read skips that period: the thread must not
         end before the trial does."""
         started = time.monotonic()
-        with (self.run / "robot_states.jsonl").open("a") as sink:
+        seen_refusals = {}
+        with (
+            (self.run / "robot_states.jsonl").open("a") as sink,
+            (self.run / "obstacle_cells.jsonl").open("a") as cell_sink,
+        ):
             while True:
                 try:
                     robots = self.fleet()
@@ -993,7 +1024,9 @@ class Trial:
                     except Exception:
                         sim_s = None
                     t = round(time.monotonic() - started, 2)
-                    for record in robot_state_records(robots, t, sim_s):
+                    records = robot_state_records(robots, t, sim_s)
+                    archive_wall_refusals(records, cell_sink, seen_refusals)
+                    for record in records:
                         sink.write(json.dumps(record) + "\n")
                     sink.flush()
                 except Exception:

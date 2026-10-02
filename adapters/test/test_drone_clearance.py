@@ -568,6 +568,9 @@ def test_a_route_through_a_door_the_body_fits_passes_unchanged(left):
     cells = seen(door_wall(left=left), sensor=(0.0, 0.0, 1.3))
     x = left + 0.45
     route = [(x, -2.0, 1.3), (x, 2.1, 1.3), (x, 6.0, 1.3)]
+    if left == -0.35:  # only three free cells: system policy B refuses
+        assert first_wall_crossing(route, cells) is not None
+        return
     assert first_wall_crossing(route, cells) is None
     result = clear_route(route[1:], cells, route=route)
     assert result.waypoints == tuple(route[1:])
@@ -655,7 +658,7 @@ def test_the_pass_and_dwell_clearances_derive_from_the_one_budget():
     assert drone_clearance.WALL_TOUCH_M == adapter_pass_clearance_m(FOOTPRINT_RADIUS_M)
     assert adapter_pass_clearance_m(FOOTPRINT_RADIUS_M) == pytest.approx(0.2)
     assert ego_obstacles_inflation_m(FOOTPRINT_RADIUS_M) == pytest.approx(0.3)
-    assert mgg_aerial_box_side_m(math.hypot(0.5, 0.5) / 2) == pytest.approx(0.5)
+    assert mgg_aerial_box_side_m(math.hypot(0.5, 0.5) / 2) == pytest.approx(0.600001)
     assert DWELL_CLEARANCE_M == 1.0
     # Rounded down, never up: EGO's 0.1 m grid would make 0.354 four cells
     # (0.4 m), and a 0.9 m door has 0.8 m of free cells.
@@ -710,3 +713,65 @@ def test_drone_r7_correctly_decoded_hover_can_leave_the_real_pillar():
     assert first_wall_crossing([hover, end(0, -1)], cells) is None
     assert first_wall_crossing([hover, end(0, 1)], cells) is not None
     assert first_wall_crossing([hover, end(1, 0)], cells) is not None
+
+
+def test_r7_pose_with_live_like_noise_cell():
+    # REAL: sim 80.4 trajectory pose and correctly decoded archived keyframes.
+    # SYNTHETIC: one vertical noise column at x=8.7,y=.9; its nearest
+    # cell is inside .2 m. The historical live adapter cells were not archived.
+    from adapters.drone_clearance import first_wall_crossing, wall_clearance_at
+    from adapters.ray_clearing import cast_rays
+
+    fixture = r7_gate_crop()
+    cells = ObstacleCells()
+    for capture in fixture["keyframes"]:
+        cells.add_points(capture["points"], capture["sensor"])
+    start = np.array(next(t[1:] for t in fixture["trajectory"] if t[0] == 80.4))
+    assert wall_clearance_at(start, cells) == pytest.approx(0.25891, abs=1e-5)
+    cells.add_points(
+        [[8.7, 0.9, 1.7], [8.7, 0.9, 1.9]], start, rays=cast_rays([], start)
+    )
+    assert wall_clearance_at(start, cells) == pytest.approx(0.1896169, abs=1e-5)
+    outward = start + np.array([-0.5, -0.8, 0])
+    assert first_wall_crossing([start, outward], cells) is None
+    assert first_wall_crossing([start, start + [0.3, 0, 0]], cells) == 0.0
+
+
+@pytest.mark.parametrize("run_m,passes", [(0.6, False), (0.8, True)])
+def test_opposing_wall_free_run_backstop(run_m, passes):
+    from adapters.drone_clearance import first_wall_crossing
+
+    cells = ObstacleCells()
+    # Occupied cube faces at y=0 and y=run_m; samples are cell centres.
+    hits = [
+        [x, y, z]
+        for x in np.arange(-0.9, 1, 0.2)
+        for y in (-0.1, run_m + 0.1)
+        for z in (1.1, 1.3, 1.5)
+    ]
+    cells.add_points(hits, [-2, run_m / 2, 1.1])
+    route = [(-2, run_m / 2, 1.1), (2, run_m / 2, 1.1)]
+    assert (first_wall_crossing(route, cells) is None) is passes
+
+
+def test_obstacle_diagnostic_counts_age_scan_and_bounded_snapshot(monkeypatch):
+    from adapters import drone_clearance as module
+    from adapters.ray_clearing import cast_rays
+
+    now = [10.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: now[0])
+    cells = ObstacleCells()
+    points = [[x, 0.1, 1.1] for x in np.arange(0.1, 5, 0.2)]
+    for _ in range(2):
+        cells.add_points(
+            points, (0, 0, 1), cast_rays([], (0, 0, 1)), scan_id="r/odom:3:1"
+        )
+    now[0] += 0.4
+    rows = cells.diagnostics((0, 0, 1.1), radius_m=2, limit=3)
+    assert len(rows) == 3
+    assert rows[0]["centre"] == pytest.approx([0.1, 0.1, 1.1])
+    assert rows[0]["hit_count"] == 2
+    assert rows[0]["miss_count"] == 0
+    assert rows[0]["age_s"] == pytest.approx(0.4)
+    assert rows[0]["scan"] == "r/odom:3:1"
+    assert all(r["distance_m"] < 2 for r in rows)

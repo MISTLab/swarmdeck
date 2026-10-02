@@ -68,6 +68,21 @@ FOOTPRINT_RADIUS_M = 0.354
 DWELL_CLEARANCE_M = 1.0
 EGO_GRID_RESOLUTION_M = 0.1
 ADAPTER_CELL_M = 0.2
+# EGO's binary inflation needs two free cells between inflated jambs.
+# Operator/supervisor r2: reject A (.6 m) until EGO can fly it; B is shared
+# by MGG sweeps and the adapter backstop. This is a run-eligibility policy,
+# not another physical body margin.
+MIN_AERIAL_FREE_RUN_M = 0.8
+
+
+def validate_aerial_free_run(footprint_radius_m: float) -> None:
+    supported = (
+        2 * ego_obstacles_inflation_m(footprint_radius_m) + 2 * EGO_GRID_RESOLUTION_M
+    )
+    if MIN_AERIAL_FREE_RUN_M + 1e-9 < supported:
+        raise ValueError(
+            "MIN_AERIAL_FREE_RUN_M is below EGO's inflated-grid capability"
+        )
 
 
 def round_down_to_grid(value_m: float, grid_m: float) -> float:
@@ -91,9 +106,16 @@ def adapter_pass_clearance_m(
 
 
 def mgg_aerial_box_side_m(footprint_radius_m: float) -> float:
-    """MGG's aerial body: the square whose circumscribed radius is the
-    footprint (half-size r / sqrt(2))."""
-    return 2.0 * footprint_radius_m / math.sqrt(2.0)
+    """Grid-aligned sweep width: body or minimum eligible voxel run.
+
+    Just wider than the last refused 0.2 m run; the micrometre makes
+    touching refusal stable under grid/navigation roundoff.
+    """
+    validate_aerial_free_run(footprint_radius_m)
+    return max(
+        2.0 * footprint_radius_m / math.sqrt(2.0),
+        MIN_AERIAL_FREE_RUN_M - ADAPTER_CELL_M + 1e-6,
+    )
 
 
 # The tolerance EGO's occupied-start check allows while executing
@@ -228,6 +250,7 @@ class DroneConfig:
     battery: BatteryConfig = field(default_factory=BatteryConfig)
 
     def __post_init__(self) -> None:
+        validate_aerial_free_run(self.footprint_radius_m)
         low, high = self.height_band_m
         if not 0.0 < low < high:
             raise ValueError("drone height_band_m must be 0 < low < high")

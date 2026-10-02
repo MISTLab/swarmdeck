@@ -901,8 +901,10 @@ def test_a_drones_planning_box_is_its_footprint_budget(
         {}, spec.flight, spec.footprint_radius, spec.base_height
     )
     side = mgg_aerial_box_side_m(resolved.footprint_radius_m)
-    assert side / 2 == pytest.approx(resolved.footprint_radius_m / math.sqrt(2))
-    assert drone["RobotParams.size"] == pytest.approx([0.5, 0.5, 0.25])
+    assert side == pytest.approx(
+        0.600001
+    )  # four-voxel run policy, not body enlargement
+    assert drone["RobotParams.size"] == pytest.approx([side, side, 0.25])
     assert drone["RobotParams.size"] == pytest.approx([side, side, 0.25])
     bunker = robot_spec("bunker")
     assert ground["RobotParams.size"] == pytest.approx(
@@ -1165,7 +1167,11 @@ def test_the_one_clearance_budget_drives_every_layer(
     ).footprint_radius_m
     assert r == pytest.approx(math.hypot(spec.length, spec.width) / 2)
     ego = drone_launch.ego_parameters("robot_1", 0, 3.0, 3.0, footprint_radius=r)
-    assert mgg_drone["RobotParams.size"][:2] == pytest.approx([r * math.sqrt(2)] * 2)
+    from adapters.drone_config import mgg_aerial_box_side_m
+
+    assert mgg_drone["RobotParams.size"][:2] == pytest.approx(
+        [mgg_aerial_box_side_m(r)] * 2
+    )
     assert mgg_drone["RobotParams.size_extension"] == [0.0] * 3
     assert ego["grid_map/obstacles_inflation"] == ego_obstacles_inflation_m(r)
     assert ego["grid_map/obstacles_inflation"] == pytest.approx(
@@ -1175,3 +1181,20 @@ def test_the_one_clearance_budget_drives_every_layer(
     assert drone_clearance.WALL_TOUCH_M == pytest.approx(math.floor(r / 0.2) * 0.2)
     assert drone_clearance.ObstacleCells().cell_m == 0.2
     assert DWELL_CLEARANCE_M == 1.0
+
+
+def test_minimum_free_run_rejects_policy_below_ego_capability(monkeypatch):
+    from adapters import drone_config as config
+
+    assert config.MIN_AERIAL_FREE_RUN_M == pytest.approx(
+        2 * config.EGO_OBSTACLES_INFLATION_M + 2 * config.EGO_GRID_RESOLUTION_M
+    )
+    assert config.mgg_aerial_box_side_m(config.FOOTPRINT_RADIUS_M) == pytest.approx(
+        0.600001
+    )
+    config.DroneConfig()
+    monkeypatch.setattr(config, "MIN_AERIAL_FREE_RUN_M", 0.6)
+    with pytest.raises(ValueError, match="EGO"):
+        config.DroneConfig()
+    with pytest.raises(ValueError, match="EGO"):
+        config.mgg_aerial_box_side_m(config.FOOTPRINT_RADIUS_M)
