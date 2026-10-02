@@ -7866,3 +7866,18 @@ def test_wall_evidence_caps_count_drops_and_warning_throttle(
     assert bridge.flight_counters()["wall_evidence_dropped"] == 3
     assert bridge.node.get_logger().warn.call_count == 2
     bridge.node.get_logger().info.assert_not_called()
+
+
+def test_wall_evidence_never_dumps_cells_beyond_two_metres_of_pose(
+    drone_module, sim_module
+):
+    import json
+    from adapters.drone_diagnostics import WALL_REFUSAL_PREFIX
+
+    bridge = make_bridge(drone_module, sim_module)
+    start = beside_a_pillar(bridge)
+    bridge.map_pose = lambda: dict(x=-10, y=0, z=1.3, yaw=0)
+    bridge._record_wall_refusal(start, "distant route crossing")
+    line = bridge.node.get_logger().info.call_args.args[0]
+    event = json.loads(line.removeprefix(WALL_REFUSAL_PREFIX))
+    assert event["cells"] == event["offenders"] == []

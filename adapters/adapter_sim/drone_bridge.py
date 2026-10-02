@@ -2646,7 +2646,12 @@ class DroneBridge(RobotBridge):
             reason=reason,
             point=list(point),
             frame_id=f"{self.id}/odom",
-            offenders=self.obstacles.diagnostics(point, limit=4, wall_only=True),
+            offenders=[
+                cell
+                for cell in self.obstacles.diagnostics(point, limit=4, wall_only=True)
+                if math.dist(cell["centre"], (pose["x"], pose["y"], pose.get("z", 0.0)))
+                <= 2.0
+            ],
             pose=[pose["x"], pose["y"], pose.get("z", 0.0)],
             cells=self.obstacles.diagnostics(
                 (pose["x"], pose["y"], pose.get("z", 0.0)), radius_m=2.0, limit=128
