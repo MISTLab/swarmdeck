@@ -1023,7 +1023,10 @@ def test_reads_archived_wall_refusal_evidence_when_present(tmp_path):
         )
         + "\n"
     )
-    (tmp_path / "obstacle_cells_stats.json").write_text(json.dumps(dict(dropped=3)))
+    (tmp_path / "obstacle_cells_stats.json").write_text(
+        json.dumps(dict(dropped=3, malformed=2))
+    )
     result = report.wall_refusal_evidence(tmp_path, "robot_4")
     assert result["events"] == 1 and result["archive_dropped"] == 3
+    assert result["malformed"] == 2
     assert result["min_offender_distance_m"] == 0.18

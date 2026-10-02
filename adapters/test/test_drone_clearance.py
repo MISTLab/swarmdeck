@@ -868,3 +868,36 @@ def test_narrow_index_combines_both_rows_at_cell_boundary():
     assert not _narrow_runs(
         np.array([[0, 0, 1.1]]), cells.snapshot().centres, cells.cell_m
     )[0]
+
+
+def multirow_narrow_run(rows):
+    """Two voxel-cube faces with a .6m free run, not archived r7 geometry."""
+    return seen(
+        [
+            [x, 0.1 + 0.2 * row, z]
+            for x in (-0.3, 0.5)
+            for row in range(rows)
+            for z in (1.3, 1.5)
+        ]
+    )
+
+
+@pytest.mark.parametrize("rows", [2, 3])
+@pytest.mark.parametrize("start_y", [0.2, 0.3])
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_multirow_narrow_exit_uses_cube_faces(rows, start_y, direction):
+    from adapters.drone_clearance import first_narrow_run_crossing, first_wall_crossing
+
+    cells = multirow_narrow_run(rows)
+    start = (0.1, start_y, 1.3)
+    route = [start, (0.1, start_y + direction * 3, 1.3)]
+    assert first_narrow_run_crossing(route, cells) is None
+    assert first_wall_crossing(route, cells) is None
+
+
+@pytest.mark.parametrize("rows", [2, 3])
+def test_multirow_narrow_exit_still_refuses_shrinking_clearance(rows):
+    from adapters.drone_clearance import first_narrow_run_crossing
+
+    cells = multirow_narrow_run(rows)
+    assert first_narrow_run_crossing([(0.1, 0.2, 1.3), (0.3, 3, 1.3)], cells) == 0

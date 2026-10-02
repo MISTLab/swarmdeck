@@ -7881,3 +7881,82 @@ def test_wall_evidence_never_dumps_cells_beyond_two_metres_of_pose(
     line = bridge.node.get_logger().info.call_args.args[0]
     event = json.loads(line.removeprefix(WALL_REFUSAL_PREFIX))
     assert event["cells"] == event["offenders"] == []
+
+
+@pytest.mark.parametrize("objective", ["explore", "navigate", "return_home"])
+@pytest.mark.parametrize("rows", [2, 3])
+@pytest.mark.parametrize("start_y", [0.2, 0.3])
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_multirow_narrow_exit_flies_for_every_objective(
+    drone_module, sim_module, objective, rows, start_y, direction
+):
+    from test_drone_clearance import multirow_narrow_run
+
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.obstacles = multirow_narrow_run(rows)
+    start = (0.1, start_y, 1.3)
+    bridge.map_pose = lambda: dict(x=start[0], y=start[1], z=start[2], yaw=0)
+    bridge._objectives[0] = objective
+    bridge.follow_path(
+        scouting_route(start, (0.1, start_y + direction * 3, 1.3)),
+        expected_generation=0,
+    )
+    assert bridge.nav_status == "active"
+    bridge._send_ego_goal.assert_called_once()
+
+
+@pytest.mark.parametrize("objective", ["explore", "navigate", "return_home"])
+@pytest.mark.parametrize("rows", [2, 3])
+@pytest.mark.parametrize("start_y", [0.2, 0.3])
+def test_multirow_departure_still_refuses_later_narrow_entry(
+    drone_module, sim_module, objective, rows, start_y
+):
+    from test_drone_clearance import multirow_narrow_run
+    from adapters.drone_clearance import first_narrow_run_crossing
+    from adapters.ray_clearing import cast_rays
+
+    cells = multirow_narrow_run(rows)
+    start, end = (0.1, start_y, 1.3), (0.1, 3, 1.3)
+    cells.add_points(
+        [[x, y, z] for x in (-0.3, 0.5) for y in (1.1, 1.3) for z in (1.3, 1.5)],
+        start,
+        rays=cast_rays([], start),
+    )
+    assert 0.5 < first_narrow_run_crossing([start, end], cells) < 1.2
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.obstacles = cells
+    bridge.map_pose = lambda: dict(x=start[0], y=start[1], z=start[2], yaw=0)
+    bridge._objectives[0] = objective
+    bridge.follow_path(scouting_route(start, end), expected_generation=0)
+    assert bridge.nav_status == "failed"
+    bridge._send_ego_goal.assert_not_called()
+
+
+def test_dense_wall_refusal_event_fits_below_fifteen_kib(drone_module, sim_module):
+    from adapters.drone_diagnostics import WALL_REFUSAL_PREFIX, WALL_REFUSAL_EVENT_BYTES
+
+    bridge = make_bridge(drone_module, sim_module)
+    pose = np.array([125.3123456789, -145.72123456789, 1.3])
+    bridge.map_pose = lambda: dict(x=pose[0], y=pose[1], z=pose[2], yaw=0)
+    hits = (
+        np.array(
+            [
+                [x, y, z]
+                for x in np.arange(-1.8, 1.9, 0.2)
+                for y in np.arange(-1.8, 1.9, 0.2)
+                for z in np.arange(-1, 1.1, 0.2)
+            ]
+        )
+        + pose
+    )
+    bridge.obstacles.add_points(
+        hits, pose, scan_id="('robot_4/odom', 2147483647, 999999999)"
+    )
+    bridge._record_wall_refusal(tuple(pose), "initial narrow free run")
+    line = bridge.node.get_logger().info.call_args.args[0]
+    event = json.loads(line.removeprefix(WALL_REFUSAL_PREFIX))
+    assert len(event["cells"]) == 48
+    assert len(event["offenders"]) == 4
+    assert all(v == round(v, 4) for cell in event["cells"] for v in cell["centre"])
+    assert len((line + "\n").encode()) <= WALL_REFUSAL_EVENT_BYTES < 15 * 1024
+    assert bridge.flight_counters()["wall_evidence_dropped"] == 0
