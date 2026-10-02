@@ -376,3 +376,24 @@ def test_offline_benchmark_labels_synthetic_and_measures_bounded_submit(tmp_path
     assert "synthetic" in result["label"].lower()
     assert result["busy_worker_callback"]["dropped_busy"] == 1000
     assert result["retained_depth_points"][0] > 0
+
+
+def test_depth_capture_preserves_rectified_calibration_provenance(tmp_path):
+    from autonomy.tests.test_mapping import mapper, capture, calibration, pose
+    from swarmdeck_peer.depth_capture import store_observation
+
+    m = mapper(tmp_path)
+    cap = capture()
+    m.add_capture(cap, calibration(), [[3, 0, 0]])
+    k = np.diag([200.0, 200.0, 1.0])
+    observation = project_depth(
+        np.ones((2, 2)), k, 200, lambda stamp: (np.eye(4), stamp), DepthConfig(stride=1)
+    )
+    store_observation(m, cap.keyframe_id, pose(0), observation, "camera")
+    stored = m.store.get_capture(cap.keyframe_id, source="depth")
+    stored_calibration = m.store.get_calibration(stored.calibration_version)
+    assert stored_calibration.intrinsics == tuple(k.ravel())
+    assert stored_calibration.sensor_frame == "camera"
+    assert stored_calibration.distortion_model == "none"
+    assert stored.depth_timestamp_ns == 200
+    m.store.close()

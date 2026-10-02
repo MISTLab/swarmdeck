@@ -95,6 +95,7 @@ class DepthObservation:
     origin: np.ndarray
     stamp_ns: int
     camera_pose: np.ndarray
+    intrinsics: tuple[float, ...] = ()
 
 
 def project_depth(depth_m, intrinsics, stamp_ns, lookup_pose, config):
@@ -141,7 +142,9 @@ def project_depth(depth_m, intrinsics, stamp_ns, lookup_pose, config):
             return_index=True,
         )
         points = points[np.sort(indices)]
-    return DepthObservation(points, pose[:3, 3].copy(), stamp_ns, pose)
+    return DepthObservation(
+        points, pose[:3, 3].copy(), stamp_ns, pose, tuple(k.ravel())
+    )
 
 
 def store_observation(mapper, keyframe, local_pose, observation, sensor_frame):
@@ -149,9 +152,22 @@ def store_observation(mapper, keyframe, local_pose, observation, sensor_frame):
     if not len(observation.points):
         return False
     mount = observation.camera_pose
-    version = "depth:" + hashlib.sha256(mount.astype("<f8").tobytes()).hexdigest()[:24]
+    version = (
+        "depth:"
+        + hashlib.sha256(
+            mount.astype("<f8").tobytes()
+            + np.asarray(observation.intrinsics, dtype="<f8").tobytes()
+            + sensor_frame.encode("utf-8")
+        ).hexdigest()[:24]
+    )
     calibration = Calibration(
-        version, sensor_frame, "x-right/y-down/z-forward", (), "none", (), mount
+        version,
+        sensor_frame,
+        "x-right/y-down/z-forward",
+        observation.intrinsics,
+        "none",
+        (),
+        mount,
     )
     capture = CalibratedCapture(
         keyframe,
