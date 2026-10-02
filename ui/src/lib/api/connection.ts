@@ -289,7 +289,7 @@ function connect() {
   ws.onerror = () => ws?.close();
 }
 
-function send(msg: ClientMessage) {
+function send(msg: ClientMessage & { command_id?: string }) {
   if (ws?.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(msg));
   } else if (mock) {
@@ -313,7 +313,7 @@ export function sendAction(msg: ClientMessage) {
       commandTimers.delete(commandId);
       localCommandOutcome(msg.type, robotId, 'no acknowledgement within 15 s; delivery unconfirmed', commandId);
     }, 15_000));
-    send({ ...msg, command_id: commandId } as ClientMessage);
+    send({ ...msg, command_id: commandId });
     return;
   }
   send(msg);
