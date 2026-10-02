@@ -397,3 +397,15 @@ def test_depth_capture_preserves_rectified_calibration_provenance(tmp_path):
     assert stored_calibration["distortion_model"] == "none"
     assert stored["capture"]["depth_timestamp_ns"] == 200
     m.store.close()
+
+
+def test_depth_profiles_pass_rectified_info_through_both_compose_overlays():
+    root = Path(__file__).parents[2]
+    profile = (root / "configs/depth_botman.env").read_text()
+    assert "SWARMDECK_DEPTH_INFO_TOPIC=/oak/stereo/camera_info" in profile
+    assert "SWARMDECK_COLOR_INFO_TOPIC=/oak/rgb/camera_info" in profile
+    for name in ("docker-compose.yml", "docker-compose.robot-peer.yml"):
+        assert (
+            'SWARMDECK_DEPTH_INFO_TOPIC: "${SWARMDECK_DEPTH_INFO_TOPIC:-}"'
+            in (root / "deploy/compose" / name).read_text()
+        )
