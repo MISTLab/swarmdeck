@@ -694,7 +694,6 @@ def test_drone_r7_correctly_decoded_hover_can_leave_the_real_pillar():
     from adapters.drone_clearance import first_wall_crossing
 
     fixture = r7_gate_crop()
-    assert fixture["source"]["encoding"] == "SDRGB1 planar XYZ then RGBA"
     cells = ObstacleCells()
     for capture in fixture["keyframes"]:
         cells.add_points(capture["points"], capture["sensor"])
@@ -702,6 +701,7 @@ def test_drone_r7_correctly_decoded_hover_can_leave_the_real_pillar():
     points = np.vstack([k["points"] for k in fixture["keyframes"]])
     near = points[np.abs(points[:, 2] - hover[2]) < 0.5]
     assert np.linalg.norm(near[:, :2] - hover[:2], axis=1).min() > 0.24
+    assert fixture["source"]["encoding"] == "SDRGB1 planar XYZ then RGBA"
 
     def end(dx, dy):
         c, s = math.cos(0.3805), math.sin(0.3805)
