@@ -558,14 +558,20 @@ def test_full_observation_publishes_every_product(rig, monkeypatch):
     assert depth.data == struct.pack("<2f", 1.5, 2.5)
 
 
+def test_ground_capture_pose_keeps_preceding_pose_without_drone_age_limit():
+    robot = NS(odom_pose_history={100: (1, 2, 3), 120: (4, 5, 6)})
+    assert bridge._capture_pose(robot, 111, 100) == (1, 2, 3)
+    assert bridge._capture_pose(robot, 99, 100) is None
+
+
 def test_capture_pose_fallback_is_at_most_a_tenth_second_old():
     robot = NS(odom_pose_history={100: (1, 2, 3), 120: (4, 5, 6)})
     assert bridge._capture_pose(robot, 100, 100) == (1, 2, 3)
     assert bridge._capture_pose(robot, 110, 100) == (1, 2, 3)
-    assert bridge._capture_pose(robot, 111, 100) is None
+    assert bridge._capture_pose(robot, 111, 100, max_age_s=0.1) is None
     assert bridge._capture_pose(robot, 99, 100) is None
     assert bridge._capture_pose(robot, 105, 50) == (1, 2, 3)
-    assert bridge._capture_pose(robot, 106, 50) is None
+    assert bridge._capture_pose(robot, 106, 50, max_age_s=0.1) is None
 
 
 def test_stale_capture_skips_odom_publication_and_counts_it():

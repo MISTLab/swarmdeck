@@ -7682,7 +7682,7 @@ def test_clearing_uses_capture_origin_even_when_messages_are_reordered(
     else:
         bridge._on_points(cloud)
         bridge._on_scan_origin(origin)
-    assert [s for s, clearing in fused if clearing] == [(-0.049, 0.0, 1.737)]
+    assert fused == [((-0.049, 0.0, 1.737), True)]
     assert bridge.flight_counters()["scan_clearing_skipped"] == 0
 
 
@@ -7705,8 +7705,8 @@ def test_missing_or_mismatched_origin_keeps_hits_but_never_clears(
         SimpleNamespace(header=wrong, point=SimpleNamespace(x=0.0, y=0.0, z=1.0))
     )
     bridge._on_points(SimpleNamespace(header=header))
-    assert len(bridge.obstacles.snapshot().keys) == 1
-    assert np.all(bridge.obstacles.snapshot().misses == 0)
+    # Await reordered origin before fusing; expiry retains obstacle hits only.
+    assert len(bridge.obstacles.snapshot().keys) == 0
     now[0] += 0.21
     bridge._expire_scan_origins()
     assert bridge.flight_counters()["scan_clearing_skipped"] == 1
