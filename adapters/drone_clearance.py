@@ -641,16 +641,19 @@ def _narrow_runs(points, centres, cell_m):
             other = 1 - axis
             low_row = math.ceil((point[other] - cell_m / 2 - 1e-9) / cell_m - 0.5)
             high_row = math.floor((point[other] + cell_m / 2 + 1e-9) / cell_m - 0.5)
-            for row in range(low_row, high_row + 1):
-                values = table.get(row, ())
-                j = bisect_left(values, point[axis])
-                k = bisect_right(values, point[axis])
-                if j == 0 or k == len(values):
-                    continue
-                free_run = values[k] - values[j - 1] - cell_m
-                if 1e-9 < free_run < MIN_AERIAL_FREE_RUN_M - 1e-9:
-                    result[i] = True
-                    break
+            values = table.get(low_row, ())
+            if high_row != low_row:
+                # At a row boundary both rows contribute to the nearest
+                # opposing faces, just as in the unindexed predicate.
+                values = sorted([*values, *table.get(high_row, ())])
+            j = bisect_left(values, point[axis])
+            k = bisect_right(values, point[axis])
+            if j == 0 or k == len(values):
+                continue
+            free_run = values[k] - values[j - 1] - cell_m
+            if 1e-9 < free_run < MIN_AERIAL_FREE_RUN_M - 1e-9:
+                result[i] = True
+                break
     return result
 
 

@@ -851,3 +851,20 @@ def test_long_return_home_narrow_backstop_cost_is_bounded():
     elapsed = time.perf_counter() - t0
     print(f"100m RETURN_HOME / {len(cells.snapshot().centres)} cells: {elapsed:.4f}s")
     assert elapsed < 0.5
+
+
+def test_narrow_index_combines_both_rows_at_cell_boundary():
+    from adapters.drone_clearance import _narrow_runs
+
+    cells = seen(
+        [
+            [x, y, z]
+            for x, y in [(-0.3, -0.1), (0.1, -0.1), (-0.1, 0.1), (0.3, 0.1)]
+            for z in (1.1, 1.3)
+        ]
+    )
+    # Each row separately resembles a .2m gap; together their nearest
+    # opposing faces touch, a solid wall (not a positive free run).
+    assert not _narrow_runs(
+        np.array([[0, 0, 1.1]]), cells.snapshot().centres, cells.cell_m
+    )[0]
