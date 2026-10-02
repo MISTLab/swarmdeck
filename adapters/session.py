@@ -14,7 +14,7 @@ import traceback
 from collections.abc import Callable
 from typing import Any
 from contextlib import nullcontext
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 
 from adapters.navigation_display import live_state
 
@@ -215,6 +215,7 @@ async def dispatch_command(bridge, msg, loop, send=None):
         "type": "command_result",
         "robot_id": getattr(bridge, "id", ""),
         "command_id": msg.get("command_id"),
+        "request_id": msg.get("request_id"),
         "command": msg.get("type"),
         "outcome": "accepted",
         "reason": "accepted by adapter",
@@ -234,9 +235,32 @@ async def dispatch_command(bridge, msg, loop, send=None):
         result["operator_epoch"] = getattr(bridge, "operator_epoch", None)
         result["operator_generation"] = getattr(bridge, "operator_generation", None)
         _command_outcome.reset(token)
-        _emit(bridge, "info", f"Command outcome: {json.dumps(result, default=str)}")
-        if send is not None and msg.get("command_id"):
-            await send(result)
+        publish = True
+        if msg.get("type") == "drive" and result["outcome"] == "accepted":
+            moving = bool(
+                msg.get("linear") or msg.get("angular") or msg.get("vertical")
+            )
+            previous = getattr(bridge, "_command_drive_active", False)
+            bridge._command_drive_active = moving
+            publish = moving != previous or msg.get("drive_stream") in ("start", "stop")
+            result["drive_stream"] = "start" if moving else "stop"
+        elif msg.get("type") == "drive":
+            bridge._command_drive_active = False
+        elif getattr(bridge, "_command_drive_active", False):
+            bridge._command_drive_active = False
+            result["drive_stream"] = "stop"
+        if publish:
+            _emit(bridge, "info", f"Command outcome: {json.dumps(result, default=str)}")
+            if send is not None and msg.get("command_id"):
+                await send(result)
+
+
+async def _execute_admission(loop, bridge, fn):
+    # Executor threads do not inherit ContextVars. Preserve both warning-based
+    # epoch refusals and the bridge's explicit refusal return value.
+    reason = await loop.run_in_executor(None, copy_context().run, fn)
+    if isinstance(reason, str):
+        _emit(bridge, "warning", reason)
 
 
 async def _dispatch_command(
@@ -347,10 +371,11 @@ async def _dispatch_command(
                         if reason is not None:
                             _emit(bridge, "warning", f"Exploration refused: {reason}")
                             return
-                        _call(bridge, "prepare_operator_exploration")
                         reason = exploration.start()
                         if isinstance(reason, str):
                             _emit(bridge, "warning", f"Exploration refused: {reason}")
+                        else:
+                            _call(bridge, "prepare_operator_exploration")
                     else:
                         _emit(
                             bridge,
@@ -400,9 +425,9 @@ async def _dispatch_command(
                         if msg.get("explore_if_unknown") is True
                         else {}
                     )
+                    owned = claim(objective, goal, **options)
                     if options:
                         _call(bridge, "prepare_operator_exploration")
-                    owned = claim(objective, goal, **options)
                     noted = getattr(bridge, "objective_claimed", None)
                     if callable(noted):
                         # A drone's adapter flies home differently (§4.2).
@@ -445,7 +470,7 @@ async def _dispatch_command(
                             return fn()
                         return fn(objective, msg.get("goal", {}))
 
-                await loop.run_in_executor(None, run_if_current)
+                await _execute_admission(loop, bridge, run_if_current)
     elif kind == "cancel_goal":
         operator_cancel = getattr(bridge, "operator_cancel_goal", None)
         if callable(operator_cancel):
@@ -502,7 +527,7 @@ async def _dispatch_command(
                         return None
                 return fn(action, height=height) if height is not None else fn(action)
 
-            await loop.run_in_executor(None, body_if_current)
+            await _execute_admission(loop, bridge, body_if_current)
     elif kind == "flight_command":
         fn = getattr(bridge, "flight_command", None)
         if callable(fn):
@@ -523,7 +548,7 @@ async def _dispatch_command(
                         return None
                     return fn(action, goal=goal)
 
-            await loop.run_in_executor(None, flight_if_current)
+            await _execute_admission(loop, bridge, flight_if_current)
 
 
 async def _rx(bridge: Any, ws: Any, send: Callable | None = None) -> None:
@@ -698,7 +723,12 @@ async def _connect_forever(
     while True:
         try:
             async with open_ws(ws_url, **websocket_connect_kwargs(cfg)) as ws:
-                await ws.send(json.dumps(bridge.hello()))
+                hello = bridge.hello()
+                hello["capabilities"] = list(
+                    dict.fromkeys([*hello.get("capabilities", []), "command_ack"])
+                )
+                bridge._command_drive_active = False
+                await ws.send(json.dumps(hello))
                 _emit(
                     bridge,
                     "info",

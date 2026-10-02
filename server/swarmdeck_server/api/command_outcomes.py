@@ -11,6 +11,20 @@ from uuid import uuid4
 from ..events.logger import events
 
 current_command = ContextVar("operator_command", default=None)
+reported_outcome = ContextVar("reported_outcome", default=None)
+
+
+def command_name(message):
+    kind = message.get("type")
+    if kind in ("start_explore", "stop_explore", "explore"):
+        return (
+            "explore"
+            if kind == "start_explore" or message.get("enabled")
+            else "stop_explore"
+        )
+    return kind
+
+
 OPERATOR_COMMANDS = frozenset(
     {
         "drive",
@@ -48,13 +62,17 @@ async def report(robot_id, command_id, command, outcome, reason, **extra):
         reason=reason,
         **extra,
     )
+    scope = reported_outcome.get()
+    if scope is not None and outcome in ("refused", "not_delivered"):
+        scope.append(command_id)
     record("command_result", result)
     await state.broadcast(result)
 
 
-def begin(message):
+def begin(message, *, record_drive=False):
     command_id = message.get("command_id") or str(uuid4())
-    record("operator_command", {**message, "command_id": command_id})
+    if message.get("type") != "drive" or record_drive:
+        record("operator_command", {**message, "command_id": command_id})
     return command_id
 
 
@@ -71,19 +89,25 @@ def observe_http(command):
                 body = {}
             command_id = begin({"type": command, "robot_id": robot_id, "payload": body})
             token = current_command.set(command_id)
+            outcome_token = reported_outcome.set([])
             try:
                 response = await handler(robot_id, request, *args, **kwargs)
-                if getattr(response, "status_code", 200) >= 400:
+                if (
+                    getattr(response, "status_code", 200) >= 400
+                    and not reported_outcome.get()
+                ):
                     reason = json.loads(response.body).get("error", "command refused")
                     await report(robot_id, command_id, command, "refused", reason)
                 elif isinstance(response, dict):
                     response.update(command_id=command_id, outcome="sent")
                 return response
             except Exception as exc:
-                await report(robot_id, command_id, command, "refused", str(exc))
+                if not reported_outcome.get():
+                    await report(robot_id, command_id, command, "refused", str(exc))
                 raise
             finally:
                 current_command.reset(token)
+                reported_outcome.reset(outcome_token)
 
         return observed
 

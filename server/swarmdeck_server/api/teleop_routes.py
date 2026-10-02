@@ -53,15 +53,6 @@ async def post_robot_drive(robot_id: str, request: Request) -> Any:
         )
 
     robot.goal = None
-    state.events.log(
-        "agent_drive",
-        {
-            "robot_id": robot_id,
-            "linear": linear,
-            "angular": angular,
-            "duration": duration,
-        },
-    )
 
     if duration > 0.0 and (linear != 0.0 or angular != 0.0):
 

@@ -1163,7 +1163,13 @@ class MggExploration:
             f"[{self.bridge.id}] scouting exclusions revision {revision}: "
             f"requesting replacement now, recovery deadline {until:.3f}"
         )
-        self._request_replan(self.generation, recovery=recovering)
+        if recovering:
+            self.awaiting_replan_path = False
+            self.controller_replan_due = time.monotonic()
+            self.controller_replan_uncounted = False
+            self._drive_controller_replan(time.monotonic())
+        elif getattr(self, "pad_retry_pause_until", None) is None:
+            self._request_replan(self.generation)
 
     def _check_controller_result(self, now):
         if not self.active or self.executing_plan is None:

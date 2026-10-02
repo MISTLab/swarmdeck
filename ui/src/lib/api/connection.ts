@@ -26,6 +26,7 @@ const MOCK_ROBOTS = Number(new URLSearchParams(location.search).get('robots') ??
 
 let ws: WebSocket | null = null;
 let commandSequence = 0;
+const driveStreams = new Set<string>();
 const commandTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const observedCommands = new Set(['start_explore', 'stop_explore', 'drive', 'return_home', 'flight_command', 'stop_all', 'cancel_goal']);
 
@@ -188,8 +189,9 @@ function dispatch(msg: ServerMessage) {
       session.addDetection(msg.detection);
       break;
     case 'command_result':
-      clearTimeout(commandTimers.get(msg.command_id));
-      commandTimers.delete(msg.command_id);
+      clearTimeout(commandTimers.get(msg.request_id || msg.command_id));
+      commandTimers.delete(msg.request_id || msg.command_id);
+      if (msg.command === 'drive' && ['refused', 'not_delivered'].includes(msg.outcome)) driveStreams.delete(msg.robot_id);
       session.addAlert(commandOutcomeAlert(msg));
       break;
     case 'alert':
@@ -279,6 +281,7 @@ function connect() {
   };
 
   ws.onclose = () => {
+    driveStreams.clear();
     ws = null;
     if (!started) return;
     session.setConnection('lost');
@@ -308,6 +311,14 @@ export function sendAction(msg: ClientMessage) {
       localCommandOutcome(msg.type, robotId, 'dashboard is disconnected');
       return;
     }
+    if (msg.type === 'drive') {
+      const moving = Boolean(msg.payload.linear || msg.payload.angular || msg.payload.vertical);
+      const boundary = moving !== driveStreams.has(robotId);
+      if (moving) driveStreams.add(robotId); else driveStreams.delete(robotId);
+      if (!boundary) { send(msg); return; }
+    } else {
+      driveStreams.delete(robotId);
+    }
     const commandId = `${Date.now()}-${++commandSequence}`;
     commandTimers.set(commandId, setTimeout(() => {
       commandTimers.delete(commandId);
@@ -329,7 +340,7 @@ export const actions = {
   /** Start or stop exploration on one robot; the rest of the fleet is untouched. */
   exploreRobot(robotId: string, enabled: boolean) {
     if (!fleet.can(robotId, 'explore')) {
-      localCommandOutcome('start_explore', robotId, 'robot does not support exploration');
+      localCommandOutcome(enabled ? 'start_explore' : 'stop_explore', robotId, 'robot does not support exploration');
       return;
     }
     sendAction({ type: enabled ? 'start_explore' : 'stop_explore', robot_id: robotId });

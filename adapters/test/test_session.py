@@ -1009,3 +1009,93 @@ def test_map_epoch_recheck_is_a_visible_refusal():
     exploration.start.assert_not_called()
     assert results[-1]["outcome"] == "refused"
     assert "epoch changed during Explore" in results[-1]["reason"]
+
+
+@pytest.mark.parametrize("kind", ["flight_command", "body_command", "plan_objective"])
+@pytest.mark.parametrize("epoch_race", [False, True])
+def test_executor_refusals_are_not_accepted(kind, epoch_race):
+    from unittest.mock import Mock
+
+    current = {"mission_id": "m", "robot_map_epoch": 0, "run_id": "r"}
+    reader = Mock()
+    reader.current.side_effect = [current, None if epoch_race else current]
+    fn = Mock(return_value="controller unavailable")
+    bridge = SimpleNamespace(id="drone", _mapping_authority=reader, **{kind: fn})
+    results = []
+
+    async def run():
+        async def send(result):
+            results.append(result)
+
+        await dispatch_command(
+            bridge,
+            {
+                "type": kind,
+                "action": "explore_region",
+                "objective": "navigate",
+                "command_id": "executor",
+                "mission_id": "m",
+                "robot_map_epoch": 0,
+                "map_run_id": "r",
+            },
+            asyncio.get_running_loop(),
+            send,
+        )
+
+    asyncio.run(run())
+    assert results[-1]["outcome"] == "refused"
+    assert ("epoch changed" if epoch_race else "controller unavailable") in results[-1][
+        "reason"
+    ]
+
+
+def test_refused_explore_does_not_reset_handback():
+    from unittest.mock import Mock
+
+    prepare = Mock()
+    bridge = SimpleNamespace(
+        exploration=SimpleNamespace(active=False, start=lambda: "pending stop"),
+        prepare_operator_exploration=prepare,
+    )
+    _dispatch(bridge, {"type": "explore", "enabled": True})
+    prepare.assert_not_called()
+
+
+def test_refused_claim_does_not_reset_handback():
+    from unittest.mock import Mock
+
+    prepare = Mock()
+    bridge = SimpleNamespace(
+        objective_planner=SimpleNamespace(
+            claim_objective=Mock(side_effect=ValueError("bad goal")),
+            execute_claimed=Mock(),
+        ),
+        prepare_operator_exploration=prepare,
+    )
+    _dispatch(
+        bridge,
+        {"type": "plan_objective", "objective": "navigate", "explore_if_unknown": True},
+    )
+    prepare.assert_not_called()
+
+
+def test_accepted_drive_packets_only_acknowledge_stream_boundaries(capsys):
+    bridge = SimpleNamespace(id="drone", drive=lambda *args: None)
+    results = []
+
+    async def run():
+        async def send(result):
+            results.append(result.copy())
+
+        for i, speed in enumerate([1, 1, 0.5, 0, 0]):
+            await dispatch_command(
+                bridge,
+                {"type": "drive", "linear": speed, "command_id": str(i)},
+                asyncio.get_running_loop(),
+                send,
+            )
+
+    asyncio.run(run())
+    assert len(results) == 2
+    assert [r["drive_stream"] for r in results] == ["start", "stop"]
+    assert capsys.readouterr().out.count("Command outcome:") == 2

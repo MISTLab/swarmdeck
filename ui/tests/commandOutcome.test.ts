@@ -20,3 +20,17 @@ test('success replaces a refusal on the same control without filling the alert l
     commandOutcomeAlert({ ...base, command_id: 'b', outcome: 'accepted' }).id
   );
 });
+
+test('start Explore and its adapter response replace the same toast', () => {
+  const base = { type: 'command_result' as const, robot_id: 'drone', command_id: 'click', reason: '' };
+  assert.equal(commandOutcomeAlert({ ...base, command: 'start_explore', outcome: 'not_delivered' }).id,
+    commandOutcomeAlert({ ...base, command: 'explore', outcome: 'accepted' }).id);
+});
+
+test('command success cannot displace live safety alerts', async () => {
+  const { prioritizeAlerts } = await import('../src/lib/api/commandOutcome.ts');
+  const base = { type: 'command_result' as const, robot_id: 'drone', command_id: 'click', reason: '' };
+  const alerts = ['explore', 'drive', 'goal', 'flight'].map(command => commandOutcomeAlert({ ...base, command, outcome: 'accepted' }));
+  const critical = { ...alerts[0], id: 'battery', level: 'critical' as const };
+  assert.equal(prioritizeAlerts([...alerts, critical])[0].id, 'battery');
+});

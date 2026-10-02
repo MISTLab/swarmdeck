@@ -537,7 +537,8 @@ export interface SimResetSupervisorStatus {
 
 export type CommandResult = {
   type: 'command_result'; command_id: string; robot_id: string; command: string;
-  outcome: 'accepted' | 'refused' | 'not_delivered'; reason: string;
+  request_id?: string | null;
+  outcome: 'accepted' | 'sent' | 'refused' | 'not_delivered'; reason: string;
 };
 
 export type ServerMessage =

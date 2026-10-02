@@ -375,7 +375,7 @@ async def live_component(session_id: str, component_id: str):
 
 @router.post("/components/live/{session_id}/goal")
 async def set_live_goal(session_id: str, command: LiveGoal):
-    from .command_outcomes import begin, current_command, report
+    from .command_outcomes import begin, current_command, report, reported_outcome
 
     command_id = begin(
         {
@@ -386,15 +386,22 @@ async def set_live_goal(session_id: str, command: LiveGoal):
         }
     )
     token = current_command.set(command_id)
+    outcome_token = reported_outcome.set([])
     try:
         return await _set_live_goal(session_id, command)
     except HTTPException as exc:
-        await report(
-            command.robot_id, command_id, "plan_objective", "refused", str(exc.detail)
-        )
+        if not reported_outcome.get():
+            await report(
+                command.robot_id,
+                command_id,
+                "plan_objective",
+                "refused",
+                str(exc.detail),
+            )
         raise
     finally:
         current_command.reset(token)
+        reported_outcome.reset(outcome_token)
 
 
 async def _set_live_goal(session_id: str, command: LiveGoal):

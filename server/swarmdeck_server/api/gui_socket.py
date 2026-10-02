@@ -93,21 +93,30 @@ def gui_snapshot() -> list[dict[str, Any]]:
 
 
 async def handle_gui_message(msg: dict[str, Any], source: Any = None) -> None:
-    from .command_outcomes import OPERATOR_COMMANDS, begin, current_command, report
+    from .command_outcomes import (
+        OPERATOR_COMMANDS,
+        begin,
+        current_command,
+        report,
+        reported_outcome,
+    )
 
     if msg.get("type") not in OPERATOR_COMMANDS:
         return await _handle_gui_message(msg, source)
     command_id = begin(msg)
     token = current_command.set(command_id)
+    outcome_token = reported_outcome.set([])
     try:
         await _handle_gui_message(msg, source)
     except Exception as exc:
-        await report(
-            msg.get("robot_id", ""), command_id, msg["type"], "refused", str(exc)
-        )
+        if not reported_outcome.get():
+            await report(
+                msg.get("robot_id", ""), command_id, msg["type"], "refused", str(exc)
+            )
         raise
     finally:
         current_command.reset(token)
+        reported_outcome.reset(outcome_token)
 
 
 async def _handle_gui_message(msg: dict[str, Any], source: Any = None) -> None:
@@ -126,7 +135,8 @@ async def _handle_gui_message(msg: dict[str, Any], source: Any = None) -> None:
     rid = msg.get("robot_id", "")
 
     # Every operator action is logged before it takes effect.
-    state.events.log(kind, {k: v for k, v in msg.items() if k != "type"})
+    if kind != "drive":
+        state.events.log(kind, {k: v for k, v in msg.items() if k != "type"})
     if rid:
         state.registry.attend(rid)
     if rid and kind in {
@@ -263,7 +273,11 @@ async def _handle_gui_message(msg: dict[str, Any], source: Any = None) -> None:
 
     elif kind == "flight_command":
         command = flight_command_message(msg)
-        if command is None or not state.registry.can(rid, "flight"):
+        if command is None:
+            await refuse("invalid flight command")
+            return
+        if not state.registry.can(rid, "flight"):
+            await refuse("robot does not support flight commands")
             return
         await state.registry.send(rid, command)
 

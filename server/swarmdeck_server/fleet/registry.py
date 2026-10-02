@@ -206,9 +206,11 @@ class Registry:
         self.epoch_store = epoch_store
         self.command_guard = command_guard
         self._command_acks = {}
+        self._drive_active = set()
 
     def hello(self, msg: dict[str, Any], sink: Any, peer: str = "") -> Robot:
         rid = msg["robot_id"]
+        self._drive_active.discard(rid)
         r = self.robots.get(rid) or Robot(robot_id=rid)
         r.robot_type = msg.get("robot_type", "unknown")
         r.adapter = msg.get("adapter", "")
@@ -433,39 +435,80 @@ class Registry:
     async def command_result(self, robot_id, msg):
         from ..api.command_outcomes import report
 
+        if msg.get("command") == "drive" and msg.get("outcome") == "refused":
+            self._drive_active.discard(robot_id)
         pending = self._command_acks.pop((robot_id, msg.get("command_id")), None)
         if pending is None:
+            # Steady teleop packets deliberately have no acknowledgement timer.
+            # Their failures must still be visible; the socket authenticates rid.
+            if msg.get("command") == "drive" and msg.get("outcome") == "refused":
+                await report(
+                    robot_id,
+                    msg["command_id"],
+                    "drive",
+                    "refused",
+                    msg.get("reason", "drive refused"),
+                    request_id=msg.get("request_id"),
+                )
             return
-        timer, command = pending
+        timer, metadata = pending
         timer.cancel()
         await report(
             robot_id,
             msg["command_id"],
-            command,
+            metadata["command"],
             msg.get("outcome", "refused"),
             msg.get("reason", "no reason supplied"),
+            request_id=metadata["request_id"],
+            drive_stream=metadata.get("drive_stream"),
             operator_epoch=msg.get("operator_epoch"),
             operator_generation=msg.get("operator_generation"),
         )
 
     async def send(self, robot_id: str, msg: dict[str, Any]) -> bool:
+        from uuid import uuid4
         from ..api.command_outcomes import (
             OPERATOR_COMMANDS,
             begin,
+            command_name,
             current_command,
             report,
         )
 
-        command = msg.get("type")
-        observed = command in OPERATOR_COMMANDS
-        command_id = msg.get("command_id") or current_command.get()
+        command = command_name(msg)
+        observed = msg.get("type") in OPERATOR_COMMANDS
+        request_id = msg.get("command_id") or current_command.get()
+        command_id = str(uuid4())
+        drive = msg.get("type") == "drive"
+        drive_moving = bool(
+            msg.get("linear") or msg.get("angular") or msg.get("vertical")
+        )
+        drive_boundary = drive and drive_moving != (robot_id in self._drive_active)
+        summary = observed and (not drive or drive_boundary)
+        metadata = {"command": command, "request_id": request_id}
+        if drive_boundary:
+            metadata["drive_stream"] = "start" if drive_moving else "stop"
+        elif not drive and robot_id in self._drive_active and observed:
+            metadata["drive_stream"] = "stop"
         if observed:
-            command_id = command_id or begin({**msg, "robot_id": robot_id})
-            msg = {**msg, "command_id": command_id}
+            msg = {**msg, "command_id": command_id, "request_id": request_id}
+            if drive_boundary:
+                msg["drive_stream"] = metadata["drive_stream"]
+            if summary:
+                begin({**msg, "robot_id": robot_id, **metadata}, record_drive=True)
 
         async def refused(reason, outcome="not_delivered"):
+            if drive:
+                self._drive_active.discard(robot_id)
             if observed:
-                await report(robot_id, command_id, command, outcome, reason)
+                await report(
+                    robot_id,
+                    command_id,
+                    command,
+                    outcome,
+                    reason,
+                    request_id=request_id,
+                )
             return False
 
         moving = (
@@ -493,7 +536,8 @@ class Registry:
                 "map_run_id": live["run_id"],
             }
         key = (robot_id, command_id)
-        if observed:
+        acknowledges = self.can(robot_id, "command_ack")
+        if summary and acknowledges:
 
             async def unconfirmed():
                 if self._command_acks.pop(key, None) is not None:
@@ -504,7 +548,12 @@ class Registry:
             timer = asyncio.get_running_loop().call_later(
                 10.0, lambda: asyncio.create_task(unconfirmed())
             )
-            self._command_acks[key] = (timer, command)
+            self._command_acks[key] = (timer, metadata)
+        if observed:
+            if drive and drive_moving:
+                self._drive_active.add(robot_id)
+            else:
+                self._drive_active.discard(robot_id)
         try:
             await sink.send_json(msg)
             if moving and robot and robot.command_generation != generation:
@@ -513,6 +562,16 @@ class Registry:
                     pending[0].cancel()
                 return await refused(
                     "robot connection or map generation changed during send"
+                )
+            if summary and not acknowledges:
+                await report(
+                    robot_id,
+                    command_id,
+                    command,
+                    "sent",
+                    "sent to adapter (admission acknowledgements unsupported)",
+                    request_id=request_id,
+                    drive_stream=metadata.get("drive_stream"),
                 )
             if robot and supersedes_stop(msg):
                 # A newer operator motion command supersedes an earlier stop.

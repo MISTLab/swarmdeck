@@ -356,7 +356,7 @@ def test_robot_goal_sends_the_goal_as_given(fleet):
         "ok": True,
         "robot_id": "r0",
         "goal": command["goal"],
-        "command_id": command["command_id"],
+        "command_id": command["request_id"],
         "outcome": "sent",
     }
     assert registry.robots["r0"].goal == command["goal"]

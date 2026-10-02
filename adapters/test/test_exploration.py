@@ -2928,3 +2928,23 @@ def test_scouting_change_cannot_restart_an_operator_stopped_session():
     bridge._scouting_exclusions = NS(replan_state=lambda: (3, 75.0))
     explorer._scouting_exclusions_tick()
     explorer.replan_client.call_async.assert_not_called()
+
+
+def test_scouting_change_respects_pad_pause_and_counts_after_resume(monkeypatch):
+    bridge, explorer = rig()
+    explorer.active = True
+    explorer.generation = explorer.controller_replan_generation = 7
+    explorer.controller_goal_generation = bridge._goal_generation
+    explorer.controller_replan_deadline = 75
+    explorer.controller_replan_due = math.inf
+    explorer.awaiting_replan_path = True
+    explorer.pad_retry_pause_until = 70
+    bridge.robot_type = "drone"
+    bridge._scouting_exclusions = NS(replan_state=lambda: (3, 75.0))
+    monkeypatch.setattr("adapters.exploration.time.monotonic", lambda: 60.2)
+    explorer._scouting_exclusions_tick()
+    explorer.replan_client.call_async.assert_not_called()
+    explorer.pad_retry_pause_until = None
+    explorer._drive_controller_replan(71)
+    explorer.replan_client.call_async.assert_called_once()
+    assert explorer.controller_replan_attempts == 1

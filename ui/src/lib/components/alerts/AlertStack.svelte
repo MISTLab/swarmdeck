@@ -2,6 +2,7 @@
   import { TriangleAlert, X, Info, OctagonAlert } from 'lucide-svelte';
   import { session } from '$lib/stores/session.svelte';
   import { fleet } from '$lib/stores/fleet.svelte';
+  import { prioritizeAlerts } from '$lib/api/commandOutcome';
   import { actions } from '$lib/api/connection';
   import { robotDisplayName } from '$lib/robotDisplayName';
   import { ALERT_TOAST_TONES, legibleOn, toastBackground } from './alertToast';
@@ -18,7 +19,7 @@
 </script>
 
 <div class="pointer-events-none absolute right-3 top-3 z-30 flex w-72 flex-col gap-2">
-  {#each session.alerts.slice(0, 4) as a (a.id)}
+  {#each prioritizeAlerts(session.alerts).slice(0, 4) as a (a.id)}
     {@const tone = ALERT_TOAST_TONES[a.level]}
     {@const background = toastBackground(tone)}
     <div
