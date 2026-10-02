@@ -7962,3 +7962,34 @@ def test_dense_wall_refusal_event_fits_below_fifteen_kib(drone_module, sim_modul
     assert all(v == round(v, 4) for cell in event["cells"] for v in cell["centre"])
     assert len((line + "\n").encode()) <= WALL_REFUSAL_EVENT_BYTES < 15 * 1024
     assert bridge.flight_counters()["wall_evidence_dropped"] == 0
+
+
+def test_takeover_retires_block_alert_and_handback_restores_retry_budget(
+    drone_module, sim_module, monkeypatch
+):
+    clock, bridge = blocked_rig(drone_module, sim_module, monkeypatch)
+    bridge._blocked_retry.retries = 2
+    bridge._flight_tick()
+    operator(bridge, {"type": "drive", "linear": 0.0, "angular": 0.0})
+    bridge._flight_tick()
+    assert "exploration_blocked" not in [a.code for a in bridge.supervisor.alerts()]
+    clock[0] += 46
+    bridge._flight_tick()
+    bridge._request_start.assert_not_called()
+    operator(bridge, {"type": "explore", "enabled": True})
+    assert bridge._blocked_retry.retries == 0
+    bridge.exploration.start.assert_called_once()
+
+
+@pytest.mark.parametrize("charge, alert", [(0.15, "low_battery_return"), (0.02, "critical_battery")])
+def test_operator_takeover_keeps_battery_safety(
+    drone_module, sim_module, monkeypatch, charge, alert
+):
+    _clock, bridge = blocked_rig(drone_module, sim_module, monkeypatch)
+    operator(bridge, {"type": "drive", "linear": 0.0, "angular": 0.0})
+    bridge.supervisor.battery.charge = charge
+    bridge._flight_tick()
+    assert bridge.supervisor.state != FLYING or any(
+        a.code == alert for a in bridge.supervisor.alerts()
+    )
+    bridge._request_start.assert_not_called()

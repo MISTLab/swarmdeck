@@ -949,3 +949,20 @@ def test_a_refused_or_malformed_operator_command_still_bumps_it(msg):
     except ValueError:
         pass
     assert bridge.operator_generation == 1
+
+
+def test_explore_refusal_has_correlated_terminal_outcome():
+    bridge = SimpleNamespace(
+        id="drone", exploration=SimpleNamespace(active=False, start=lambda: "MGG unavailable"),
+    )
+    results = []
+
+    async def run():
+        async def send(msg):
+            results.append(msg)
+        await dispatch_command(bridge, {"type": "explore", "enabled": True, "command_id": "click-1"}, asyncio.get_running_loop(), send)
+
+    asyncio.run(run())
+    assert results[-1]["command_id"] == "click-1"
+    assert results[-1]["outcome"] == "refused"
+    assert "MGG unavailable" in results[-1]["reason"]
