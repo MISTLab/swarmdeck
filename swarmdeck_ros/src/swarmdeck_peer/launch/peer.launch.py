@@ -199,6 +199,7 @@ def generate_launch_description():
                 or f"/{ns}/camera/depth_image",
                 "color_info_topic": os.environ.get("SWARMDECK_COLOR_INFO_TOPIC")
                 or f"/{ns}/camera/camera_info",
+                "depth_info_topic": os.environ.get("SWARMDECK_DEPTH_INFO_TOPIC", ""),
                 "color_frame": os.environ.get("SWARMDECK_COLOR_FRAME", ""),
                 "color_frame_convention": os.environ.get(
                     "SWARMDECK_COLOR_FRAME_CONVENTION"

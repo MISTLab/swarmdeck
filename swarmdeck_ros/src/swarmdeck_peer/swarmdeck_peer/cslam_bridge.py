@@ -472,6 +472,7 @@ class Bridge(Node):
             "color_info_topic": "",
             "color_frame": "",
             "color_frame_convention": "optical",
+            "depth_info_topic": "",
             "depth_enabled": False,
             "depth_platform": "unknown",
             "depth_stride": 8,
@@ -603,6 +604,10 @@ class Bridge(Node):
         self.clouds, self.odoms, self.capture_calibrations = {}, {}, {}
         self.color_images, self.depth_images = {}, {}
         self.color_info = None
+        self.depth_info = None
+        self.separate_depth_info = bool(
+            p["depth_info_topic"] and p["depth_info_topic"] != p["color_info_topic"]
+        )
         self.color_images_received = self.depth_images_received = 0
         self.color_frames_rejected = 0
         self.color_capture_attempts = self.color_pairs_selected = 0
@@ -714,14 +719,22 @@ class Bridge(Node):
             self.sensor_node.create_subscription(
                 Image, p["color_topic"], self._color_image, qos_profile_sensor_data
             )
-        if p["depth_topic"] and p["color_info_topic"]:
+        if p["depth_topic"]:
             self.sensor_node.create_subscription(
                 Image, p["depth_topic"], self._depth_image, qos_profile_sensor_data
             )
+        if p["color_info_topic"]:
             self.sensor_node.create_subscription(
                 CameraInfo,
                 p["color_info_topic"],
                 self._color_info,
+                qos_profile_sensor_data,
+            )
+        if self.separate_depth_info and self.depth_capture.enabled:
+            self.sensor_node.create_subscription(
+                CameraInfo,
+                p["depth_info_topic"],
+                self._depth_camera_info,
                 qos_profile_sensor_data,
             )
         if self.raw_capture_enabled:
@@ -827,9 +840,13 @@ class Bridge(Node):
         with self._shared_lock:
             self.depth_images_received += 1
             self.color_frames_rejected += not accepted
-            info = self.color_info
+            info = self.depth_info if self.separate_depth_info else self.color_info
         if accepted:
             self.depth_capture.submit(message, info)
+
+    def _depth_camera_info(self, message):
+        with self._shared_lock:
+            self.depth_info = message
 
     def _color_info(self, message):
         with self._shared_lock:

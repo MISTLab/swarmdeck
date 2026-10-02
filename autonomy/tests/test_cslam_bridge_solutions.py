@@ -2047,3 +2047,25 @@ def test_solution_diagnostics_nonfinite_values_become_null(tmp_path):
         "closures": [{"weight": None}],
         "values": [None, None],
     }
+
+
+@pytest.mark.parametrize("separate", [False, True])
+def test_depth_camera_info_does_not_replace_color_calibration(bridge_module, separate):
+    rgb_info, depth_info, image = object(), object(), object()
+    received = []
+    bridge = NS(
+        _shared_lock=threading.RLock(),
+        color_info=None,
+        depth_info=None,
+        separate_depth_info=separate,
+        depth_images={},
+        depth_images_received=0,
+        color_frames_rejected=0,
+        _remember_color_frame=lambda *args: True,
+        depth_capture=NS(submit=lambda message, info: received.append((message, info))),
+    )
+    bridge_module.Bridge._color_info(bridge, rgb_info)
+    bridge_module.Bridge._depth_camera_info(bridge, depth_info)
+    bridge_module.Bridge._depth_image(bridge, image)
+    assert bridge.color_info is rgb_info
+    assert received == [(image, depth_info if separate else rgb_info)]

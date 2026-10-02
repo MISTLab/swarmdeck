@@ -29,7 +29,9 @@ class BridgeDepthCapture:
             bridge.robot, p["depth_platform"]
         )
         self.enabled = depth_enabled(p["depth_enabled"], platform)
-        if self.enabled and (not p["depth_topic"] or not p["color_info_topic"]):
+        if self.enabled and (
+            not p["depth_topic"] or not (p["depth_info_topic"] or p["color_info_topic"])
+        ):
             raise ValueError("enabled depth requires depth and camera-info topics")
         self.capable = False
         self.server_url = str(p["server_url"]).rstrip("/")
