@@ -868,9 +868,11 @@ height (`min_slab_m`). 4,652 airborne scans were recorded over 465 s.
 
 ## Failed scouting endpoints and selection feedback
 
-The adapter still tries to pull goals back to 1 m wall clearance. If the final
-scouting endpoint remains below `AERIAL_PEER_MARGIN_M` (EGO inflation 0.25 m +
-executing tolerance 0.1 m), it refuses the route **before flight**, using D5's
+The adapter still tries to pull a route's last goal, where the drone dwells,
+back to 1 m wall clearance (`DWELL_CLEARANCE_M`). If the final scouting
+endpoint remains inside the drone's footprint budget (0.354 m, lane
+drone-door; it was `AERIAL_PEER_MARGIN_M`, EGO's former 0.25 m inflation plus
+its 0.1 m executing tolerance), it refuses the route **before flight**, using D5's
 unflown-refusal budget, not a movement attempt. Operator goals and RETURN_HOME
 retain their endpoints and warn instead. D2's ordered-scouting settled arrival
 stays at 1 m; D4's certified corridor stays at 0.06 m.
@@ -934,6 +936,64 @@ ceiling flown under is no wall (`drone_clearance.first_wall_crossing`).
   than 3 such refusals (`unflown_refusal_max`) since the last success block
   it.
 - Operator goals and the way home are never cut.
+- A route starting within 0.2 m of a seen wall (the drone already there) is
+  refused only if it does not leave: see the departure rule below.
+
+## One clearance budget (lane drone-door)
+
+Run drone-r7: beside the hangar gate's pillar every route was refused ("runs
+into a wall the drone has seen 0.0 m along it"), EGO reported 891 occupied
+starts, and the drone landed with its reserve used. Operator policy since:
+
+- **One budget.** `DroneConfig.footprint_radius_m` (0.354 m, the half-diagonal
+  of the 0.5 x 0.5 m spec: a 0.71 m disc round a 35 cm drone) already holds
+  the safety margin. No layer adds a margin on top of it for flight that
+  passes a wall. `adapters/drone_config.py` derives each layer's value from
+  it, rounded down to that layer's grid, so that a body that fits an opening
+  is never refused for quantisation; `tests/deployment` asserts the
+  derivations (`test_the_one_clearance_budget_drives_every_layer`):
+
+  | Layer | Before | Now |
+  |---|---|---|
+  | MGG aerial body | 0.5 x 0.5 box + 0.05 extension, its component-frame AABB (0.715 m at 0.38 rad) | the 0.5 x 0.5 square the footprint circumscribes (half-size r/sqrt 2), no extension, swept exactly on MGG's map grid |
+  | EGO `grid_map/obstacles_inflation` | 0.25 (three 0.1 m cells) | floor(r / 0.1) x 0.1 = 0.3 (three cells) |
+  | Adapter wall touch (`WALL_TOUCH_M`), goals passed | 0.2 m; goals passed dropped under 1 m | floor(r / 0.2) x 0.2 = 0.2 m to cell centres, for both |
+  | Adapter final-goal floor | 0.35 m (`AERIAL_PEER_MARGIN_M`) | r (0.354 m) |
+  | Landing approach sweep | r + 0.2 m | r (vertical margins kept) |
+
+  Points the drone dwells at keep 1 m: a scouting route's last goal and the
+  cut point before a wall, landing and take-off sites. `AERIAL_PEER_MARGIN_M`
+  (MGG's margin over ground peers) stays 0.35 m, explicit: peer bodies are
+  not part of this budget.
+- **Departure rule.** A drone inside the budget may leave it. A route that
+  starts within the wall touch of seen cells is accepted only if it moves
+  strictly away from every cell within it from the outset (a point's distance
+  is convex along a line, so it then grows throughout) and its wall
+  clearance strictly increases until it is out; from there the ordinary
+  crossing rule applies. Along or into the wall it is refused unflown:
+  "route refused before flight: it starts 0.15 m from a wall the drone has
+  seen (inside its 0.20 m budget) and does not move away from it". The
+  landing approach's sweep lets points within its radius be left the same
+  way (`drone_clearance.level_approach_clear`).
+- **Traversed space is free.** The cells whose every hit lies in the space
+  the drone's physical body (a vertical cylinder of 0.22 m, 0.25 m tall)
+  swept between two of its own odometry poses, airborne and out of contact,
+  are removed (`ObstacleCells.carve`), and come back once two later scans
+  hit them again (a peer or a door moving in). Never from planned or
+  commanded poses, never beyond 0.22 m, nothing for a step longer than 1 m.
+  `fleet.drone.traversed_space_free` (default true) switches it;
+  `cells_carved` and `cells_readmitted` are flight counters. In drone-r7 the
+  hover was wrapped in returns smeared into the free gateway during the
+  high-attitude pass (sim 77.9-79.7): on the run's own archived returns the
+  carve lifts the hover's clearance from 0.14 to 0.31 m, out of the budget,
+  but sheets of smear 0.2-0.6 m out, beyond the body, still meet every
+  direction; ray clearing from the hover leaves those over and under it
+  (the lidar's ±45° blind cones) and those next to the pillar's cells
+  (neighbour protection). Their cause is diag-phantom's.
+- **Run report.** `min_wall_clearance_m` (a flight counter: the nearest the
+  drone came, airborne, to the centres of seen wall cells) is reported and
+  flagged under the budget: passing walls at the budget, the drone's
+  tracking error is what is left.
 
 ## Ray clearing in the drone's own maps
 
@@ -1122,7 +1182,8 @@ The drone adapter (`adapters/adapter_sim/drone_bridge.py`) and the MGG launch
   source (`roadmap_rebuild.graph_solution` and `roadmap_rebuild.robot_id`,
   the drone's own), `PlanningParams.no_go_radius_m`, the peer clearance
   (`peer_body_radius_m` and `RobotParams.size_extension`, which
-  `fleet.launch.py` sets from `spawn_fleet.MGG_PEER_*`: MGG's peer bodies are unbounded-height discs in
+  `fleet.launch.py` sets from `spawn_fleet.MGG_PEER_*`; a drone's extension
+  is 0, its box being its footprint budget: MGG's peer bodies are unbounded-height discs in
   the aerial planner too, and the drone's adapter hands its planner the
   peers' positions as a ground robot's does), the fleet auction's shared
   topics (`tour_bid_out`/`tour_bid_in` on `/mgg/tour_bids`,
