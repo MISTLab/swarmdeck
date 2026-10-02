@@ -41,7 +41,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Declared just before its use so a pin change does not invalidate the apt
 # layers above.
-ARG MGG_REV=878d39d85c579d27a8275b54a2d1b7e90e09ad53
+ARG MGG_REV=65c72e01b88340bfcb869704e902d653dc6dd44d
 COPY deploy/docker/build-mgg-msgs.sh /tmp/build-mgg-msgs.sh
 RUN bash /tmp/build-mgg-msgs.sh "$MGG_REV"
 ENV AMENT_PREFIX_PATH="/opt/swarmdeck-mgg-msgs:${AMENT_PREFIX_PATH}" \
@@ -53,7 +53,7 @@ ENV AMENT_PREFIX_PATH="/opt/swarmdeck-mgg-msgs:${AMENT_PREFIX_PATH}" \
 # EGO_REV as Dockerfile.drone (tests/deployment/test_drone_image.py keeps them
 # equal), so both ends of /<robot>/ego/command have the same types.
 ARG EGO_REPO=https://github.com/MISTLab/ego-planner-swarm.git
-ARG EGO_REV=7f89de29ac432e47904fa07bbecba6ae6250f33e
+ARG EGO_REV=98ce7ba66c0ba78eab176d517be5c0dc821a88aa
 COPY deploy/docker/build-ego-msgs.sh /tmp/build-ego-msgs.sh
 RUN bash /tmp/build-ego-msgs.sh "$EGO_REV" "$EGO_REPO"
 ENV AMENT_PREFIX_PATH="/opt/swarmdeck-ego-msgs:${AMENT_PREFIX_PATH}" \
