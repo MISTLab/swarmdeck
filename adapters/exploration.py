@@ -981,6 +981,7 @@ class MggExploration:
         self.terrain_exclusions.tick()
         self._completed_goal_superseded()
         self._check_controller_result(now)
+        self._scouting_exclusions_tick()
         first_path_deadline = getattr(self, "first_path_deadline", None)
         if (
             self.active
@@ -1131,6 +1132,35 @@ class MggExploration:
             self.stop_client.remove_pending_request(future)
             future.cancel()
         self._zone_restart_tick(now)
+
+    def _scouting_exclusions_tick(self):
+        """Bypass PCI's no-path backoff when this robot's failed-site set changes.
+
+        Polled with the exploration tick (0.2 s), not called under the
+        exclusion producer's lock. A set change never resumes a stopped
+        session or replaces a controller-owned path.
+        """
+        exclusions = vars(self.bridge).get("_scouting_exclusions")
+        if exclusions is None:
+            return
+        revision, until = exclusions.replan_state()
+        if revision == getattr(self, "_scouting_revision", None):
+            return
+        self._scouting_revision = revision
+        if not self.active or self.executing_plan is not None:
+            return
+        recovering = self.controller_replan_generation == self.generation
+        if recovering:
+            self.controller_replan_deadline = max(
+                self.controller_replan_deadline, until
+            )
+        elif getattr(self, "first_path_deadline", None) is not None:
+            self.first_path_deadline = max(self.first_path_deadline, until)
+        self.bridge.node.get_logger().info(
+            f"[{self.bridge.id}] scouting exclusions revision {revision}: "
+            f"requesting replacement now, recovery deadline {until:.3f}"
+        )
+        self._request_replan(self.generation, recovery=recovering)
 
     def _check_controller_result(self, now):
         if not self.active or self.executing_plan is None:

@@ -24,6 +24,8 @@ FAILED_SITE_MAX = 16
 FAILED_SITE_REACH_M = 0.75
 # Leave a timer period of headroom to meet the <=1 s publication cadence.
 REFRESH_S = 0.8
+# Time to obtain and admit a replacement after the last local disc expires.
+SCOUTING_REPLAN_GRACE_S = 15.0
 
 
 def shared_scouting_exclusions(bridge):
@@ -45,6 +47,8 @@ class ScoutingExclusions:
         self.last_set = None
         self.last_at = 0.0
         self.publications = 0
+        self.revision = 0
+        self.replan_until = 0.0
         if getattr(bridge, "robot_type", None) in ("drone", "iridia_drone"):
             self.timer = bridge.node.create_timer(0.2, self.tick)
             self.tick()  # A restarted producer withdraws its old set immediately.
@@ -65,6 +69,11 @@ class ScoutingExclusions:
                 self.timer = self.bridge.node.create_timer(0.2, self.tick)
             self.tick()
         return True
+
+    def replan_state(self):
+        """Published set revision and its bounded replacement-path deadline."""
+        with self.lock:
+            return self.revision, self.replan_until
 
     def live_sites(self):
         """The (x, y, z, reach) discs in force now, planning frame."""
@@ -113,5 +122,14 @@ class ScoutingExclusions:
                 pose.orientation.w = 1.0
                 output.poses.append(pose)
             self.publisher.publish(output)
+            if current != self.last_set:
+                self.revision += 1
+                if self.last_set is not None:
+                    expiry = max((until for _, until in self.sites), default=now)
+                    self.replan_until = expiry + SCOUTING_REPLAN_GRACE_S
+                elif current:
+                    self.replan_until = (
+                        max(until for _, until in self.sites) + SCOUTING_REPLAN_GRACE_S
+                    )
             self.publications += 1
             self.last_set, self.last_at = current, now

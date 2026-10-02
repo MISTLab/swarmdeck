@@ -2901,3 +2901,28 @@ def test_first_path_deadline_yields_to_pad_recovery_through_tick(monkeypatch):
         assert explorer.active and explorer.pad_retry_pause_until is None
         explorer.pending.set_result(NS(success=True))
     assert now[0] > 600
+
+
+def test_scouting_expiry_interrupts_no_path_backoff_and_extends_recovery(monkeypatch):
+    bridge, explorer = rig()
+    explorer.active = True
+    explorer.generation = 7
+    explorer.controller_replan_generation = 7
+    explorer.controller_goal_generation = bridge._goal_generation
+    explorer.controller_replan_deadline = 63.3
+    explorer.controller_replan_due = math.inf
+    explorer.awaiting_replan_path = True
+    bridge._scouting_exclusions = NS(replan_state=lambda: (3, 75.0))
+    monkeypatch.setattr("adapters.exploration.time.monotonic", lambda: 60.2)
+    explorer._scouting_exclusions_tick()
+    explorer.replan_client.call_async.assert_called_once()
+    assert explorer.controller_replan_deadline == 75.0
+    explorer._scouting_exclusions_tick()
+    explorer.replan_client.call_async.assert_called_once()
+
+
+def test_scouting_change_cannot_restart_an_operator_stopped_session():
+    bridge, explorer = rig()
+    bridge._scouting_exclusions = NS(replan_state=lambda: (3, 75.0))
+    explorer._scouting_exclusions_tick()
+    explorer.replan_client.call_async.assert_not_called()

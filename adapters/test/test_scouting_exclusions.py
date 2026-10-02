@@ -129,3 +129,24 @@ def test_success_clears_failed_sites_but_not_pads(fleet):
     exclusions.clear_failed_sites()
     assert not subscriber(sent)[-1].poses
     assert pads(sent)[-1] is pad
+
+
+def test_two_expiring_discs_publish_a_replan_revision_and_bounded_grace(fleet):
+    from adapters.scouting_exclusions import ScoutingExclusions
+
+    now, (a, _) = fleet
+    exclusions = ScoutingExclusions(a[0].bridge)
+    exclusions.clock = lambda: now[0]
+    exclusions.record_failed_site((1, 2, 3), 1.5, "r0/odom", 60)
+    exclusions.record_failed_site((2, 2, 3), 1.5, "r0/odom", 60)
+    revision, deadline = exclusions.replan_state()
+    assert deadline == now[0] + 75
+    now[0] += 60.2
+    exclusions.tick()
+    next_revision, deadline = exclusions.replan_state()
+    assert next_revision > revision
+    assert 14.9 <= deadline - now[0] <= 15.1
+    assert not subscriber(a[1])[-1].poses
+    now[0] += 1
+    exclusions.tick()
+    assert exclusions.replan_state() == (next_revision, deadline)

@@ -456,6 +456,10 @@ async def _dispatch_command(
                     "Command rejected: robot map epoch changed during admission",
                 )
                 return
+            reason = _call(bridge, "drive_refusal")
+            if isinstance(reason, str):
+                _emit(bridge, "warning", f"Takeover motion refused: {reason}")
+                return
             latch = getattr(bridge, "note_drive_command", None)
             if callable(latch):
                 latch(lin, ang, *extra)

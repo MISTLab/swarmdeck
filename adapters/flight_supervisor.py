@@ -234,6 +234,7 @@ class FlightInputs:
     no_plan: bool = False
     path_active: bool = False
     operator_epoch: int = 0
+    scouting_replan_until: float = 0.0
 
 
 class FlightSupervisor:
@@ -717,7 +718,16 @@ class FlightSupervisor:
                 return []
             self._no_plan_since = inputs.now
         elapsed = inputs.now - self._no_plan_since
-        if elapsed < self.config.no_plan_return_s:
+        from adapters.scouting_exclusions import SCOUTING_REPLAN_GRACE_S
+
+        nominal = self._no_plan_since + self.config.no_plan_return_s
+        # Only one bounded grace beyond the watchdog, never an endlessly
+        # sliding deadline. Battery/emergency checks have already run.
+        deadline = max(
+            nominal,
+            min(inputs.scouting_replan_until, nominal + SCOUTING_REPLAN_GRACE_S),
+        )
+        if inputs.now < deadline:
             return []
         actions = self.blocked_return(inputs, "no executable exploration path")
         self._no_plan_return = True

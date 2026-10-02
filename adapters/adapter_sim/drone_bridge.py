@@ -1159,6 +1159,11 @@ class DroneBridge(RobotBridge):
             no_plan=no_plan,
             path_active=path_active,
             operator_epoch=self.operator_epoch,
+            scouting_replan_until=(
+                self._scouting_exclusions.replan_state()[1]
+                if getattr(self, "_scouting_exclusions", None) is not None
+                else 0.0
+            ),
         )
 
     def _space_above_clear(self, inputs: FlightInputs) -> bool:
@@ -3203,6 +3208,13 @@ class DroneBridge(RobotBridge):
             self.nav_status, self.mode = "idle", "estop"
 
     # ------------------------------------------------------------ teleop
+
+    def drive_refusal(self) -> str | None:
+        if self.supervisor.state != FLYING:
+            return (
+                f"the drone is {self.supervisor.state}; teleop requires stable flight"
+            )
+        return None
 
     def note_drive_command(
         self, linear: float, angular: float, vertical: float = 0.0

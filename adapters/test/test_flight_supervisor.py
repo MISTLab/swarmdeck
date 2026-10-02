@@ -2245,3 +2245,16 @@ def test_no_route_vertical_descent_touches_down_without_recharging_or_using_rese
     assert sup.state == LANDED
     assert "no_recharge" in codes(sup)
     assert sup.battery.remaining_flight_s() > sup.config.battery.reserve_s
+
+
+def test_no_plan_waits_for_exclusion_replan_grace_but_never_indefinitely():
+    sup = no_plan_supervisor()
+    fly(sup)
+    sup.tick(no_plan_inputs(10, scouting_replan_until=83))
+    sup.tick(no_plan_inputs(70, scouting_replan_until=83))
+    assert sup.state == FLYING
+    sup.tick(no_plan_inputs(82.9, scouting_replan_until=83))
+    assert sup.state == FLYING
+    # Repeated failures cannot extend the watchdog more than one 15 s grace.
+    sup.tick(no_plan_inputs(85, scouting_replan_until=1000))
+    assert sup.state == RETURNING

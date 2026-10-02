@@ -308,7 +308,12 @@ export async function postLiveReplicaGoal(
     }),
     signal
   });
-  if (!response.ok) throw new LiveReplicaHttpError(response.status);
+  if (!response.ok) {
+    const body = await response.json().catch(() => null) as { detail?: unknown; error?: unknown } | null;
+    const reason = body?.detail ?? body?.error;
+    if (typeof reason === 'string') throw new Error(reason);
+    throw new LiveReplicaHttpError(response.status);
+  }
   const result = await response.json().catch(() => null) as { ok?: unknown } | null;
   if (!result || result.ok !== true) throw new Error('Live replica goal was not accepted');
 }
