@@ -2654,7 +2654,7 @@ class DroneBridge(RobotBridge):
             ],
             pose=[pose["x"], pose["y"], pose.get("z", 0.0)],
             cells=self.obstacles.diagnostics(
-                (pose["x"], pose["y"], pose.get("z", 0.0)), radius_m=2.0, limit=128
+                (pose["x"], pose["y"], pose.get("z", 0.0)), radius_m=2.0, limit=48
             ),
         )
         summary = {k: v for k, v in event.items() if k not in ("cells", "offenders")}

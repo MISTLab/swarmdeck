@@ -319,7 +319,7 @@ class ObstacleCells:
         now = time.monotonic()
         return [
             dict(
-                centre=snap.centres[i].tolist(),
+                centre=np.round(snap.centres[i], 4).tolist(),
                 distance_m=round(float(distance[i]), 6),
                 hit_count=int(snap.hit_counts[i]),
                 miss_count=int(snap.misses[i]),
@@ -368,17 +368,21 @@ _TOLERANCE_M = 1e-9
 MAX_CLAMP_M = 0.5
 
 
-def _clearances(points: np.ndarray, cells: np.ndarray, slab_m: float) -> np.ndarray:
-    """Per point, the horizontal distance to the nearest cell within slab_m
-    of its height (inf when none). Chunked: memory stays bounded."""
+def _clearances(
+    points: np.ndarray, cells: np.ndarray, slab_m: float, *, half_cell_m: float = 0.0
+) -> np.ndarray:
+    """XY distance to slab cell centres, or cubes when half_cell_m is given.
+
+    Slab selection still uses centre heights. Chunked: memory stays bounded.
+    """
     out = np.full(len(points), math.inf)
     if not len(cells) or not len(points):
         return out
     for start in range(0, len(points), 128):
         chunk = points[start : start + 128]
-        d = np.hypot(
-            chunk[:, None, 0] - cells[None, :, 0], chunk[:, None, 1] - cells[None, :, 1]
-        )
+        dx = np.maximum(np.abs(chunk[:, None, 0] - cells[None, :, 0]) - half_cell_m, 0)
+        dy = np.maximum(np.abs(chunk[:, None, 1] - cells[None, :, 1]) - half_cell_m, 0)
+        d = np.hypot(dx, dy)
         d[np.abs(chunk[:, None, 2] - cells[None, :, 2]) > slab_m] = math.inf
         out[start : start + 128] = d.min(axis=1)
     return out
@@ -556,19 +560,24 @@ def _resampled(polyline: np.ndarray, step_m: float):
     return np.asarray(points), np.asarray(arcs)
 
 
-def _wall_clearances(points: np.ndarray, centres: np.ndarray, reach_m: float):
+def _wall_clearances(
+    points: np.ndarray, centres: np.ndarray, reach_m: float, *, half_cell_m: float = 0.0
+):
     """Per point, how far it is from a wall: the larger of its horizontal
     distances to the nearest cell at its height (within WALL_LEVEL_M) and to
     the nearest above it (up to WALL_ABOVE_M), cells gathered within
-    `reach_m` of the points; inf with none. A point is within `touch_m` of a
-    wall exactly when this is."""
+    `reach_m` of the points; inf with none. Defaults to centre distances for
+    the centre-derived touch threshold; half_cell_m selects cube distances
+    only for the narrow-prefix non-shrinking test (no absolute threshold).
+    """
+    reach_m += half_cell_m
     low = points.min(axis=0) - (reach_m, reach_m, WALL_LEVEL_M)
     high = points.max(axis=0) + (reach_m, reach_m, WALL_ABOVE_M)
     near = centres[np.all((centres >= low) & (centres <= high), axis=1)]
-    level = _clearances(points, near, WALL_LEVEL_M)
+    level = _clearances(points, near, WALL_LEVEL_M, half_cell_m=half_cell_m)
     half = (WALL_ABOVE_M - WALL_LEVEL_M) / 2.0
     lifted = points + (0.0, 0.0, WALL_LEVEL_M + half)
-    above = _clearances(lifted, near, half)
+    above = _clearances(lifted, near, half, half_cell_m=half_cell_m)
     return np.maximum(level, above)
 
 
@@ -665,8 +674,13 @@ def _narrow_run_crossing(points, arcs, centres, cell_m):
         if not len(outside):
             return 0.0  # no exit from the initial narrow run
         first = int(outside[0])
+        # Cube faces have constant clearance along contiguous rows; centre
+        # distances oscillate and would strand a start at a row boundary.
         clearance = _wall_clearances(
-            points[: first + 1], centres, MIN_AERIAL_FREE_RUN_M + cell_m
+            points[: first + 1],
+            centres,
+            MIN_AERIAL_FREE_RUN_M + cell_m,
+            half_cell_m=cell_m / 2,
         )
         if np.any(clearance[1:] < clearance[:-1] - 1e-9):
             return 0.0  # cannot borrow the exemption to approach either wall

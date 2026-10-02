@@ -864,6 +864,7 @@ def wall_refusal_evidence(run, robot_id):
         reasons=sorted({e.get("reason", "unknown") for e in events}),
         min_offender_distance_m=min(distances) if distances else None,
         archive_dropped=stats.get("dropped", 0),
+        malformed=stats.get("malformed", 0),
     )
 
 

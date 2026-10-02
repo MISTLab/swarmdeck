@@ -7933,6 +7933,8 @@ def test_multirow_departure_still_refuses_later_narrow_entry(
 
 
 def test_dense_wall_refusal_event_fits_below_fifteen_kib(drone_module, sim_module):
+    import json
+
     from adapters.drone_diagnostics import WALL_REFUSAL_PREFIX, WALL_REFUSAL_EVENT_BYTES
 
     bridge = make_bridge(drone_module, sim_module)
