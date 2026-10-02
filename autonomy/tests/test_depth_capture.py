@@ -323,7 +323,7 @@ def test_server_and_peer_capabilities_are_reported_without_enabling_depth(monkey
     }
     root = Path(__file__).parents[2]
     assert (
-        "SWARMDECK_DEPTH_ENABLED=false" in (root / "configs/depth_sim.env").read_text()
+        "SWARMDECK_DEPTH_ENABLED=true" in (root / "configs/depth_sim.env").read_text()
     )
     assert (
         "SWARMDECK_DEPTH_ENABLED=false"
@@ -409,3 +409,71 @@ def test_depth_profiles_pass_rectified_info_through_both_compose_overlays():
             'SWARMDECK_DEPTH_INFO_TOPIC: "${SWARMDECK_DEPTH_INFO_TOPIC:-}"'
             in (root / "deploy/compose" / name).read_text()
         )
+
+
+def test_depth_chunk_fsync_does_not_hold_capture_metadata_lock(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from autonomy.tests.test_mapping import mapper, capture, pose
+    from autonomy import mapping
+    from swarmdeck_peer.depth_capture import DepthObservation, prepare_observation
+
+    m = mapper(tmp_path)
+    original = mapping.os.fsync
+    acquired = []
+
+    def fsync(fd):
+        def probe():
+            held = m.store._lock.acquire(timeout=0.2)
+            if held:
+                m.store._lock.release()
+            return held
+
+        with ThreadPoolExecutor(1) as pool:
+            acquired.append(pool.submit(probe).result())
+        original(fd)
+
+    monkeypatch.setattr(mapping.os, "fsync", fsync)
+    commit = prepare_observation(
+        m,
+        capture().keyframe_id,
+        pose(0),
+        DepthObservation(np.array([[0.0, 0.0, 1.0]]), np.zeros(3), 100, np.eye(4)),
+        "camera",
+    )
+    assert acquired and all(acquired)
+    assert not m.store.active_submaps()
+    commit()
+    assert len(m.store.active_submaps()) == 1
+    # A duplicate immutable chunk must not acquire a new fsync cost.
+    acquired.clear()
+    commit = prepare_observation(
+        m,
+        capture().keyframe_id,
+        pose(0),
+        DepthObservation(np.array([[0.0, 0.0, 1.0]]), np.zeros(3), 100, np.eye(4)),
+        "camera",
+    )
+    assert acquired == []
+    commit()
+    m.store.close()
+
+
+def test_depth_worker_separates_capability_errors_and_keeps_rolling_stats():
+    from threading import Event
+    from swarmdeck_peer.depth_capture import DepthWorker, DepthRejected
+
+    entered = Event()
+
+    def reject(item):
+        entered.set()
+        raise DepthRejected("capability", "not negotiated")
+
+    worker = DepthWorker(reject)
+    assert worker.submit(None)
+    assert entered.wait(1)
+    worker.close()
+    status = worker.status()
+    assert status["rejected_capability"] == 1
+    assert status.get("rejected_frame", 0) == 0
+    assert status["rolling"]["count"] == 1
+    assert status["rolling"]["wall_ms_p95"] >= 0

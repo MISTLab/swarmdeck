@@ -312,8 +312,23 @@ int main()
   for (const auto& frame : depth_captures) depth_accumulator.rays(frame, 10000);
   const auto depth_incremental = depth_accumulator.snapshot(version(1, 'a'), identity('a'));
   require(contains(depth_incremental->occupied, body_voxel) &&
-              depth_incremental->retired_count == 0 && !depth_incremental->free.empty(),
+              depth_incremental->retired_count == 0 &&
+              contains(depth_incremental->free, PlannerVoxel{8, 0, 0}) &&
+              contains(depth_grid->free, PlannerVoxel{8, 0, 0}) &&
+              !contains(clearing_grid({depth_captures.front()})->free, PlannerVoxel{8, 0, 0}),
           "depth rays retired lidar or failed to clear unknown space incrementally");
+
+  auto mixed_captures = depth_captures;
+  mixed_captures.push_back(capture("lidar_a", beyond_points, 500, true));
+  mixed_captures.push_back(capture("lidar_b", beyond_points, 600, true));
+  const auto mixed_grid = clearing_grid(mixed_captures);
+  NativePlannerAccumulator mixed_accumulator(PlannerGridLimits{});
+  for (const auto& frame : mixed_captures) mixed_accumulator.endpoints(frame);
+  for (const auto& frame : mixed_captures) mixed_accumulator.rays(frame, 10000);
+  const auto mixed_incremental = mixed_accumulator.snapshot(version(1, 'b'), identity('b'));
+  require(contains(mixed_grid->occupied, body_voxel) && mixed_grid->retired_count == 0 &&
+              contains(mixed_incremental->occupied, body_voxel) && mixed_incremental->retired_count == 0,
+          "depth traversals counted toward lidar retirement in mixed captures");
 
   const std::vector<SubmapInput> retiring_captures{
       capture("body", body_points, 100, true),

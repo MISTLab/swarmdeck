@@ -15,11 +15,12 @@ import os
 import sqlite3
 import struct
 import threading
+import tempfile
 import time
 from dataclasses import asdict, dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Iterable, Mapping, Sequence
+from typing import Callable, Iterable, Mapping, Sequence
 
 import numpy as np
 
@@ -459,9 +460,23 @@ class SubmapStore:
         digest = hashlib.sha256(payload).hexdigest()
         result = ChunkRef(digest, encoding, len(payload), bounds, point_count)
         path = self.chunks_dir / digest
+        # File IO must not hold the capture metadata lock. The digest makes
+        # concurrent preparations identical; each writer owns its temporary.
+        temporary = None
+        if not path.exists():
+            with tempfile.NamedTemporaryFile(
+                dir=self.chunks_dir, prefix=".chunk-", delete=False
+            ) as stream:
+                temporary = Path(stream.name)
+                try:
+                    stream.write(payload)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                except BaseException:
+                    temporary.unlink(missing_ok=True)
+                    raise
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
-            temporary: Path | None = None
             try:
                 existing = self._db.execute(
                     "SELECT size_bytes, point_count, bounds_json FROM chunks WHERE sha256=?",
@@ -484,11 +499,10 @@ class SubmapStore:
                         ):
                             raise IOError(f"corrupt orphan map chunk {digest}")
                     else:
-                        temporary = self.chunks_dir / f".{digest}.{os.getpid()}.tmp"
-                        with temporary.open("xb") as stream:
-                            stream.write(payload)
-                            stream.flush()
-                            os.fsync(stream.fileno())
+                        if temporary is None:
+                            raise IOError(
+                                f"map chunk disappeared during preparation: {digest}"
+                            )
                         os.replace(temporary, path)
                         temporary = None
                     self._db.execute(
@@ -509,6 +523,8 @@ class SubmapStore:
                 ):
                     raise IOError(f"corrupt map chunk {digest}")
                 self._db.execute("COMMIT")
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
             except Exception:
                 self._db.execute("ROLLBACK")
                 if temporary is not None and temporary.exists():
@@ -553,6 +569,33 @@ class SubmapStore:
         ray_evidence: RayEvidence = RayEvidence(),
         colors_rgba: np.ndarray | None = None,
     ) -> int:
+        return self.prepare_submap(
+            submap_id,
+            points_local,
+            keyframe_poses_local=keyframe_poses_local,
+            sensor_origins_local=sensor_origins_local,
+            resolution_m=resolution_m,
+            observed_at_ns=observed_at_ns,
+            replace=replace,
+            initial_T_component_submap=initial_T_component_submap,
+            ray_evidence=ray_evidence,
+            colors_rgba=colors_rgba,
+        )()
+
+    def prepare_submap(
+        self,
+        submap_id: SubmapId,
+        points_local: Sequence[Sequence[float]] | np.ndarray,
+        *,
+        keyframe_poses_local: Mapping[KeyframeId, Matrix4],
+        sensor_origins_local: Iterable[Sequence[float]],
+        resolution_m: float,
+        observed_at_ns: int,
+        replace: bool = False,
+        initial_T_component_submap: Matrix4 = IDENTITY_SE3,
+        ray_evidence: RayEvidence = RayEvidence(),
+        colors_rgba: np.ndarray | None = None,
+    ) -> Callable[[], int]:
         cloud = _points(points_local)
         if len(cloud) == 0:
             raise ValueError("point cloud must not be empty")
@@ -662,106 +705,119 @@ class SubmapStore:
             for end in (min(len(cloud), start + chunk_points),)
             for part in (cloud[start:end],)
         )
-        # One origin applies to every chunk generated from this cloud. Multiple
-        # origins have no point/ray association in this API and therefore stay
-        # conservative (occupied endpoints only) in occupancy_query().
-        stored_origins = origins
-        stable_id = submap_id.stable_id
-        with self._lock:
-            self._db.execute("BEGIN IMMEDIATE")
-            try:
-                current = self._db.execute(
-                    "SELECT geometry_revision FROM active_submaps WHERE submap_id=?",
-                    (stable_id,),
-                ).fetchone()
-                if current is not None and not replace:
-                    existing = self._load_revision(
-                        stable_id, current["geometry_revision"]
-                    )
-                    same = (
-                        existing.chunks == chunks
-                        and existing.local_keyframe_poses == poses
-                        and existing.sensor_origins == stored_origins
-                        and existing.ray_evidence == ray_evidence
-                        and existing.resolution_m == resolution_m
-                        and existing.observed_at_ns == observed_at_ns
-                    )
-                    if same:
-                        self._db.execute("COMMIT")
-                        return int(current["geometry_revision"])
-                    raise DuplicateConflictError(
-                        f"submap identity already exists: {stable_id}"
-                    )
-                revision = (
-                    0 if current is None else int(current["geometry_revision"]) + 1
-                )
-                trajectory_anchor = KeyframeId(
-                    submap_id.robot_id, submap_id.session_id, 0
-                )
-                initial_component = component_id_for_anchor(trajectory_anchor)
-                initial_graph = ComponentRevision(initial_component, 0, 0)
-                if current is None:
-                    active_values = (
-                        initial_graph.component_id,
-                        initial_graph.epoch,
-                        initial_graph.revision,
-                        json.dumps(initial_pose),
-                    )
-                else:
-                    previous = self._db.execute(
-                        "SELECT component_id, epoch, solution_revision, pose_json FROM active_submaps WHERE submap_id=?",
+
+        def commit() -> int:
+            # One origin applies to every chunk generated from this cloud. Multiple
+            # origins have no point/ray association in this API and therefore stay
+            # conservative (occupied endpoints only) in occupancy_query().
+            stored_origins = origins
+            stable_id = submap_id.stable_id
+            with self._lock:
+                self._db.execute("BEGIN IMMEDIATE")
+                try:
+                    current = self._db.execute(
+                        "SELECT geometry_revision FROM active_submaps WHERE submap_id=?",
                         (stable_id,),
                     ).fetchone()
-                    active_values = (
-                        previous["component_id"],
-                        previous["epoch"],
-                        previous["solution_revision"],
-                        previous["pose_json"],
+                    if current is not None and not replace:
+                        existing = self._load_revision(
+                            stable_id, current["geometry_revision"]
+                        )
+                        same = (
+                            existing.chunks == chunks
+                            and existing.local_keyframe_poses == poses
+                            and existing.sensor_origins == stored_origins
+                            and existing.ray_evidence == ray_evidence
+                            and existing.resolution_m == resolution_m
+                            and existing.observed_at_ns == observed_at_ns
+                        )
+                        if same:
+                            self._db.execute("COMMIT")
+                            return int(current["geometry_revision"])
+                        raise DuplicateConflictError(
+                            f"submap identity already exists: {stable_id}"
+                        )
+                    revision = (
+                        0 if current is None else int(current["geometry_revision"]) + 1
                     )
-                self._db.execute(
-                    """INSERT INTO submap_revisions VALUES
-                       (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        stable_id,
-                        revision,
-                        submap_id.robot_id,
-                        submap_id.session_id,
-                        submap_id.seq,
-                        json.dumps(
-                            [_keyframe_dict(k) for k in sorted(poses)], sort_keys=True
+                    trajectory_anchor = KeyframeId(
+                        submap_id.robot_id, submap_id.session_id, 0
+                    )
+                    initial_component = component_id_for_anchor(trajectory_anchor)
+                    initial_graph = ComponentRevision(initial_component, 0, 0)
+                    if current is None:
+                        active_values = (
+                            initial_graph.component_id,
+                            initial_graph.epoch,
+                            initial_graph.revision,
+                            json.dumps(initial_pose),
+                        )
+                    else:
+                        previous = self._db.execute(
+                            "SELECT component_id, epoch, solution_revision, pose_json FROM active_submaps WHERE submap_id=?",
+                            (stable_id,),
+                        ).fetchone()
+                        active_values = (
+                            previous["component_id"],
+                            previous["epoch"],
+                            previous["solution_revision"],
+                            previous["pose_json"],
+                        )
+                    self._db.execute(
+                        """INSERT INTO submap_revisions VALUES
+                           (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            stable_id,
+                            revision,
+                            submap_id.robot_id,
+                            submap_id.session_id,
+                            submap_id.seq,
+                            json.dumps(
+                                [_keyframe_dict(k) for k in sorted(poses)],
+                                sort_keys=True,
+                            ),
+                            json.dumps(
+                                [
+                                    {"keyframe_id": _keyframe_dict(k), "pose": poses[k]}
+                                    for k in sorted(poses)
+                                ],
+                                sort_keys=True,
+                            ),
+                            json.dumps(
+                                [asdict(chunk) for chunk in chunks], sort_keys=True
+                            ),
+                            json.dumps(stored_origins),
+                            json.dumps(bounds),
+                            resolution_m,
+                            observed_at_ns,
+                            (
+                                None
+                                if current is None
+                                else int(current["geometry_revision"])
+                            ),
+                            json.dumps(
+                                asdict(ray_evidence),
+                                sort_keys=True,
+                                separators=(",", ":"),
+                            ),
                         ),
-                        json.dumps(
-                            [
-                                {"keyframe_id": _keyframe_dict(k), "pose": poses[k]}
-                                for k in sorted(poses)
-                            ],
-                            sort_keys=True,
-                        ),
-                        json.dumps([asdict(chunk) for chunk in chunks], sort_keys=True),
-                        json.dumps(stored_origins),
-                        json.dumps(bounds),
-                        resolution_m,
-                        observed_at_ns,
-                        None if current is None else int(current["geometry_revision"]),
-                        json.dumps(
-                            asdict(ray_evidence), sort_keys=True, separators=(",", ":")
-                        ),
-                    ),
-                )
-                self._db.execute(
-                    """INSERT INTO active_submaps VALUES (?, ?, ?, ?, ?, ?, 1, NULL)
-                       ON CONFLICT(submap_id) DO UPDATE SET
-                         geometry_revision=excluded.geometry_revision,
-                         component_id=excluded.component_id, epoch=excluded.epoch,
-                         solution_revision=excluded.solution_revision, pose_json=excluded.pose_json,
-                         active=1, tombstone_reason=NULL""",
-                    (stable_id, revision, *active_values),
-                )
-                self._db.execute("COMMIT")
-                return revision
-            except Exception:
-                self._db.execute("ROLLBACK")
-                raise
+                    )
+                    self._db.execute(
+                        """INSERT INTO active_submaps VALUES (?, ?, ?, ?, ?, ?, 1, NULL)
+                           ON CONFLICT(submap_id) DO UPDATE SET
+                             geometry_revision=excluded.geometry_revision,
+                             component_id=excluded.component_id, epoch=excluded.epoch,
+                             solution_revision=excluded.solution_revision, pose_json=excluded.pose_json,
+                             active=1, tombstone_reason=NULL""",
+                        (stable_id, revision, *active_values),
+                    )
+                    self._db.execute("COMMIT")
+                    return revision
+                except Exception:
+                    self._db.execute("ROLLBACK")
+                    raise
+
+        return commit
 
     def apply_solution(
         self,
@@ -1105,6 +1161,26 @@ class CorrectionAwareMapper:
         colors_rgba: np.ndarray | None = None,
         source: str = "",
     ) -> int:
+        return self.prepare_capture(
+            capture,
+            calibration,
+            points_sensor,
+            replace=replace,
+            colors_rgba=colors_rgba,
+            source=source,
+        )()
+
+    def prepare_capture(
+        self,
+        capture: CalibratedCapture,
+        calibration: Calibration,
+        points_sensor: Sequence[Sequence[float]] | np.ndarray,
+        *,
+        replace: bool = False,
+        colors_rgba: np.ndarray | None = None,
+        source: str = "",
+    ) -> Callable[[], int]:
+        """Persist immutable data without making a submap visible; commit on owner."""
         if capture.calibration_version != calibration.version:
             raise ValueError(
                 "capture calibration version does not match supplied calibration"
@@ -1115,7 +1191,7 @@ class CorrectionAwareMapper:
         self.store.record_capture(capture, calibration, source=source)
         points_local = _transform(calibration.T_base_sensor, source_points)
         sensor_origin = tuple(row[3] for row in calibration.T_base_sensor[:3])
-        return self.store.add_submap(
+        return self.store.prepare_submap(
             SubmapId(
                 capture.keyframe_id.robot_id,
                 capture.keyframe_id.session_id,

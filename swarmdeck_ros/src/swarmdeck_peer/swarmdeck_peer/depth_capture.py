@@ -4,6 +4,7 @@ One observation per lidar keyframe, never blended into its lidar endpoints.
 The source-qualified submap shares the graph anchor but has its own camera origin.
 """
 
+from collections import deque
 from dataclasses import dataclass
 import hashlib
 import math
@@ -148,9 +149,28 @@ def project_depth(depth_m, intrinsics, stamp_ns, lookup_pose, config):
 
 
 def store_observation(mapper, keyframe, local_pose, observation, sensor_frame):
-    """Durably add a separate camera capture anchored to the lidar keyframe."""
-    if not len(observation.points):
+    commit = prepare_observation(
+        mapper, keyframe, local_pose, observation, sensor_frame
+    )
+    if commit is None:
         return False
+    commit()
+    return True
+
+
+def prepare_observation(
+    mapper, keyframe, local_pose, observation, sensor_frame, *, capture_stamp_ns=None
+):
+    """Write immutable capture/chunks; commit makes geometry visible on its owner.
+
+    The anchor's acquisition stamp orders native incremental evidence, while
+    depth_timestamp_ns preserves the actual image/TF stamp (within 100 ms).
+    """
+    if not len(observation.points):
+        return None
+    capture_stamp_ns = (
+        observation.stamp_ns if capture_stamp_ns is None else capture_stamp_ns
+    )
     mount = observation.camera_pose
     version = (
         "depth:"
@@ -171,8 +191,8 @@ def store_observation(mapper, keyframe, local_pose, observation, sensor_frame):
     )
     capture = CalibratedCapture(
         keyframe,
-        observation.stamp_ns,
-        observation.stamp_ns,
+        capture_stamp_ns,
+        capture_stamp_ns,
         sensor_frame,
         version,
         local_pose,
@@ -182,8 +202,13 @@ def store_observation(mapper, keyframe, local_pose, observation, sensor_frame):
         ray_return_semantics=RayReturnSemantics.FIRST_RETURN,
     )
     points_camera = (observation.points - observation.origin) @ mount[:3, :3]
-    mapper.add_capture(capture, calibration, points_camera, source="depth")
-    return True
+    return mapper.prepare_capture(capture, calibration, points_camera, source="depth")
+
+
+class DepthRejected(ValueError):
+    def __init__(self, reason, message):
+        super().__init__(message)
+        self.reason = reason
 
 
 class DepthWorker:
@@ -212,6 +237,7 @@ class DepthWorker:
             wall_ms=0.0,
             last_error="",
         )
+        self.samples = deque(maxlen=128)
         self.thread = Thread(target=self._run, name="depth-capture", daemon=True)
         self.thread.start()
 
@@ -244,12 +270,34 @@ class DepthWorker:
                 self.counters["processed"] += 1
             except Exception as exc:
                 self.counters["rejected"] += 1
+                reason = "rejected_" + (
+                    exc.reason if isinstance(exc, DepthRejected) else "frame"
+                )
+                self.counters[reason] = self.counters.get(reason, 0) + 1
                 self.counters["last_error"] = f"{type(exc).__name__}: {exc}"[:300]
             finally:
                 with self.lock:
                     self.counters["cpu_ms"] = (time.thread_time() - cpu) * 1000
                     self.counters["wall_ms"] = (time.perf_counter() - wall) * 1000
+                    self.samples.append(
+                        (self.counters["cpu_ms"], self.counters["wall_ms"])
+                    )
                     self.busy = False
+
+    def status(self):
+        with self.lock:
+            result = dict(self.counters)
+            samples = np.asarray(self.samples)
+        if len(samples):
+            result["rolling"] = {
+                "count": len(samples),
+                "window": 128,
+                "cpu_ms_mean": float(samples[:, 0].mean()),
+                "cpu_ms_p95": float(np.percentile(samples[:, 0], 95)),
+                "wall_ms_mean": float(samples[:, 1].mean()),
+                "wall_ms_p95": float(np.percentile(samples[:, 1], 95)),
+            }
+        return result
 
     def close(self):
         with self.lock:

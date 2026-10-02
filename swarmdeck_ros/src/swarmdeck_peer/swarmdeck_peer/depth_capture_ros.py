@@ -1,6 +1,9 @@
 """Thin ROS adapter for the independently testable depth capture module."""
 
 import json
+from bisect import bisect_left
+from dataclasses import replace
+from threading import Lock
 import time
 from urllib.request import urlopen
 
@@ -17,7 +20,8 @@ from swarmdeck_peer.depth_capture import (
     DepthWorker,
     depth_enabled,
     project_depth,
-    store_observation,
+    prepare_observation,
+    DepthRejected,
 )
 
 
@@ -40,18 +44,100 @@ class BridgeDepthCapture:
         self.checked_server_at = -float("inf")
         self.anchor = None
         self.last_key = None
-        self.config = DepthConfig(
-            stride=int(p["depth_stride"]),
-            min_m=float(p["depth_min_m"]),
-            range_m=float(p["depth_range_m"]),
-            resolution_m=bridge.core.mapper.resolution_m,
-            max_pose_age_s=float(p["depth_max_pose_age_s"]),
-            hz=float(p["depth_hz"]),
+        self.pending = None
+        self.state_lock = Lock()
+        self.odom_stamps = []
+        self.counters = dict(
+            dropped_anchor=0,
+            dropped_sync=0,
+            empty=0,
+            published=0,
+            replaced_pending=0,
+            coalesced=0,
+            stationary_flushes=0,
         )
-        self.ready = bridge.create_guard_condition(self._publish_revision)
+        self.config = (
+            DepthConfig(
+                stride=int(p["depth_stride"]),
+                min_m=float(p["depth_min_m"]),
+                range_m=float(p["depth_range_m"]),
+                resolution_m=bridge.core.mapper.resolution_m,
+                max_pose_age_s=float(p["depth_max_pose_age_s"]),
+                hz=float(p["depth_hz"]),
+            )
+            if self.enabled
+            else None
+        )
         self.worker = (
             DepthWorker(self._process, self.config.hz) if self.enabled else None
         )
+        if self.enabled:
+            from tf2_msgs.msg import TFMessage
+
+            # Observe actual dynamic odometry sample times, not tf2's requested
+            # interpolation stamp. A missing direct odom->base edge fails closed.
+            self.tf_subscription = bridge.sensor_node.create_subscription(
+                TFMessage, "/tf", self._tf_samples, 100
+            )
+
+    def _tf_samples(self, message):
+        b = self.bridge
+        for transform in message.transforms:
+            if transform.header.frame_id.strip("/") == b.odom_frame.strip(
+                "/"
+            ) and transform.child_frame_id.strip("/") == b.base.strip("/"):
+                self.record_odometry_stamp(self._stamp(transform))
+
+    @staticmethod
+    def _stamp(message):
+        return message.header.stamp.sec * 1_000_000_000 + message.header.stamp.nanosec
+
+    def record_odometry_stamp(self, stamp):
+        with self.state_lock:
+            index = bisect_left(self.odom_stamps, stamp)
+            if index == len(self.odom_stamps) or self.odom_stamps[index] != stamp:
+                self.odom_stamps.insert(index, stamp)
+            self.odom_stamps = self.odom_stamps[-2048:]
+
+    def _check_odometry(self, stamp):
+        with self.state_lock:
+            stamps = self.odom_stamps
+            index = bisect_left(stamps, stamp)
+            if index < len(stamps) and stamps[index] == stamp:
+                return
+            limit = int(self.config.max_pose_age_s * 1e9)
+            if (
+                index == 0
+                or index == len(stamps)
+                or stamps[index] - stamps[index - 1] > limit
+            ):
+                raise DepthRejected("pose", "depth odometry gap exceeds pose age")
+
+    def set_anchor(self, key, local_pose, stamp_ns, *, observed_at_ns=None):
+        # Called only by the keyframe executor. Select once from the existing
+        # bounded cache; a later image never retargets an older keyframe.
+        self.anchor = (
+            key,
+            np.asarray(local_pose),
+            stamp_ns if observed_at_ns is None else observed_at_ns,
+        )
+        if self.worker is None:
+            return
+        b = self.bridge
+        with b._shared_lock:
+            images = tuple(b.depth_images.values())
+            info = b.depth_info if b.separate_depth_info else b.color_info
+        if not images or info is None:
+            self.counters["dropped_sync"] += 1
+            return
+        message = min(
+            images,
+            key=lambda image: (abs(self._stamp(image) - stamp_ns), self._stamp(image)),
+        )
+        if abs(self._stamp(message) - stamp_ns) > 100_000_000:
+            self.counters["dropped_sync"] += 1
+            return
+        self.submit(message, info)
 
     def submit(self, message, info):
         if (
@@ -62,10 +148,52 @@ class BridgeDepthCapture:
         ):
             self.worker.submit((message, info, self.anchor))
 
-    def _publish_revision(self):
+    def _commit_pending(self):
+        # Only the owning executor calls this, immediately followed by _apply
+        # (either the next lidar capture's, or the stationary snapshot flush).
+        with self.state_lock:
+            pending, self.pending = self.pending, None
+        if pending is None:
+            return False
+        key, commit = pending
         record = read_map_epoch(self.bridge.root)
-        if record and record["run_id"] == self.bridge.core.run_id:
+        if (
+            self.anchor is None
+            or key != self.anchor[0]
+            or key != max(self.bridge.core.local_poses)
+            or not record
+            or record["run_id"] != self.bridge.core.run_id
+        ):
+            self.counters["dropped_anchor"] += 1
+            return False
+        commit()
+        self.last_key = key
+        self.counters["published"] += 1
+        return True
+
+    def capture_keyframe(self, *args, **kwargs):
+        """Coalesce prepared depth and the next lidar into one executor revision.
+
+        Never wait for the worker. Commit while its anchor is still current,
+        before the new keyframe moves it on. Even a rejected/failed lidar call
+        must finish placing committed depth before an executor timer can run.
+        """
+        committed = self._commit_pending()
+        revision = self.bridge.core.revision
+        try:
+            return self.bridge.core.capture(*args, **kwargs)
+        finally:
+            if committed:
+                if self.bridge.core.revision == revision:
+                    self.bridge.core._apply()
+                else:
+                    self.counters["coalesced"] += 1
+
+    def _publish_revision(self):
+        """Snapshot tick flush: a stationary robot must not wait for motion."""
+        if self._commit_pending():
             self.bridge.core._apply()
+            self.counters["stationary_flushes"] += 1
 
     def _process(self, item):
         from swarmdeck_peer.cslam_bridge import transform_pose
@@ -106,11 +234,15 @@ class BridgeDepthCapture:
         except (OSError, ValueError):
             self.capable = False
         if not self.capable:
-            raise ValueError(
-                "depth blocked: native/server observation contract not confirmed for this run"
+            raise DepthRejected(
+                "capability",
+                "depth blocked: native/server observation contract not confirmed for this run",
             )
-        message, info, (key, local_pose) = item
+        message, info, (key, local_pose, anchor_stamp) = item
         if key == self.last_key:
+            return
+        if self.anchor is None or self.anchor[0] != key:
+            self.counters["dropped_anchor"] += 1
             return
         b = self.bridge
         stamp = message.header.stamp.sec * 1_000_000_000 + message.header.stamp.nanosec
@@ -123,6 +255,7 @@ class BridgeDepthCapture:
             raise ValueError("depth requires matching rectified CameraInfo frame")
         if (message.width, message.height) != (info.width, info.height):
             raise ValueError("depth/CameraInfo dimensions differ")
+        self._check_odometry(stamp)
         depth = _depth_metres(message)
         if depth is None:
             raise ValueError("unsupported depth encoding")
@@ -145,12 +278,39 @@ class BridgeDepthCapture:
         observation = project_depth(
             depth, np.asarray(info.k).reshape(3, 3), stamp, lookup, self.config
         )
-        record = read_map_epoch(b.root)
-        if not record or record["run_id"] != b.core.run_id:
+        if b.peer_mask is not None:
+            if not b.peer_mask.can_place_peers(stamp):
+                raise DepthRejected("peer_mask", "depth peers cannot be placed")
+            # PeerBodyMask's API takes this robot's BASE at image time (not
+            # odom). Pass through odom to that base, then back to the anchor.
+            base = b.tf.lookup_transform(b.odom_frame, b.base, Time(nanoseconds=stamp))
+            T_odom_base = np.asarray(pose_matrix(transform_pose(base.transform)))
+            T_base_key = np.linalg.inv(T_odom_base) @ local_pose
+            points_base = observation.points @ T_base_key[:3, :3].T + T_base_key[:3, 3]
+            points_base = b.peer_mask.apply(points_base, stamp)
+            T_key_base = np.linalg.inv(T_base_key)
+            observation = replace(
+                observation,
+                points=points_base @ T_key_base[:3, :3].T + T_key_base[:3, 3],
+            )
+        commit = prepare_observation(
+            b.core.mapper,
+            key,
+            local_pose,
+            observation,
+            frame,
+            capture_stamp_ns=anchor_stamp,
+        )
+        if commit is None:
+            self.counters["empty"] += 1
             return
-        if store_observation(b.core.mapper, key, local_pose, observation, frame):
-            self.last_key = key
-            self.ready.trigger()
+        with self.state_lock:
+            if self.anchor is None or self.anchor[0] != key:
+                self.counters["dropped_anchor"] += 1
+                return
+            if self.pending is not None:
+                self.counters["replaced_pending"] += 1
+            self.pending = (key, commit)
 
     def close(self):
         if self.worker:
@@ -161,5 +321,6 @@ class BridgeDepthCapture:
             "enabled": self.enabled and self.capable,
             "requested": self.enabled,
             "source": "depth",
-            **(dict(self.worker.counters) if self.worker else {}),
+            **(self.worker.status() if self.worker else {}),
+            **self.counters,
         }

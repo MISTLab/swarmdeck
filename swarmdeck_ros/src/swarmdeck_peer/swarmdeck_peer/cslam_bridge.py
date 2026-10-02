@@ -840,9 +840,6 @@ class Bridge(Node):
         with self._shared_lock:
             self.depth_images_received += 1
             self.color_frames_rejected += not accepted
-            info = self.depth_info if self.separate_depth_info else self.color_info
-        if accepted:
-            self.depth_capture.submit(message, info)
 
     def _depth_camera_info(self, message):
         with self._shared_lock:
@@ -1365,7 +1362,7 @@ class Bridge(Node):
                 # normalized scan timestamp used by calibration/raw joins.
                 lambda selected: self._capture_colors(selected, odom.header),
             )
-            accepted = self.core.capture(
+            accepted = self.depth_capture.capture_keyframe(
                 seq,
                 stamp,
                 pose_matrix(odom.pose.pose),
@@ -1376,9 +1373,13 @@ class Bridge(Node):
                 colors_rgba=colors,
             )
             if accepted:
-                self.depth_capture.anchor = (
+                self.depth_capture.set_anchor(
                     self.core.key(seq),
-                    np.asarray(self.core.local_poses[self.core.key(seq)]),
+                    self.core.local_poses[self.core.key(seq)],
+                    stamp,
+                    observed_at_ns=(
+                        stamp if provenance is None else provenance.capture_end_ns
+                    ),
                 )
                 if provenance is not None:
                     self.qualified_capture_count += 1
@@ -1637,6 +1638,7 @@ class Bridge(Node):
             self._authority_heartbeat.invalidate()
 
     def _snapshot(self):
+        self.depth_capture._publish_revision()
         with self._shared_lock:
             last_sensor_at = self.last_sensor_at
             normalized_count = self.normalized_count

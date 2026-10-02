@@ -746,6 +746,29 @@ int main()
                 std::filesystem::exists(root / "append-new.sdmgrid"),
             "append reread historical chunks or lost newly measured geometry");
 
+    // A depth publication uses its latest lidar anchor's acquisition stamp.
+    // Appending it must carve only its own rays, never the historical lidar.
+    (void)writeChunk(root / "chunks", 0.0F);
+    swarmdeck_mapping::PersistentMolaRuntime depth_runtime;
+    depth_runtime.apply(
+        {"depth-base", "peer/depth", swarmdeck_mapping::ApplyMode::Auto,
+         root / "snapshot2.json", source2, root / "chunks", {}, {}, root / "depth-base.sdpg"});
+    auto depth_manifest = manifestFrom(root / "snapshot2.json");
+    const auto base_steps = plannerMetadata(root / "depth-base.sdpg").at("ray_steps").get<std::size_t>();
+    require(base_steps > 0, "depth reuse fixture must carve rays");
+    auto depth_frame = depth_manifest["submaps"][0];
+    depth_frame["submap_id"]["source"] = "depth";
+    depth_manifest["submaps"].push_back(depth_frame);
+    depth_manifest["geometry_revision"] = sha256(json::array({
+        json::array({"robot/session/submap/0", 0, json::array({chunk1})}),
+        json::array({"robot/session/submap/0/depth", 0, json::array({chunk1})})}).dump());
+    const auto depth_sha = writePeerSnapshot(root / "depth-append.json", {depth_manifest}, 102);
+    depth_runtime.apply(
+        {"depth-append", "peer/depth", swarmdeck_mapping::ApplyMode::Auto,
+         root / "depth-append.json", depth_sha, root / "chunks", {}, {}, root / "depth-append.sdpg"});
+    require(plannerMetadata(root / "depth-append.sdpg").at("ray_steps").get<std::size_t>() == base_steps,
+            "depth caused a full historical re-carve instead of incremental reuse");
+
     // A pose revision keeps the previous carve while no keyframe moved more
     // than the carve reuse tolerance from the pose it was carved at; the
     // product's ray_steps count this build's rays only. Two 0.15 m

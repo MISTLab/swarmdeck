@@ -486,7 +486,7 @@ services:
       SWARMDECK_COLOR_FRAME_CONVENTION: body
       # Ground platforms only; BridgeDepthCapture force-disables the drone.
       # Override this environment block on any peerN to disable it per robot.
-      SWARMDECK_DEPTH_ENABLED: "${SWARMDECK_DEPTH_ENABLED:-false}"
+      SWARMDECK_DEPTH_ENABLED: "${SWARMDECK_DEPTH_ENABLED:-true}"
       SWARMDECK_DEPTH_INFO_TOPIC: "${SWARMDECK_DEPTH_INFO_TOPIC:-}"
       SWARMDECK_DEPTH_STRIDE: "${SWARMDECK_DEPTH_STRIDE:-8}"
       SWARMDECK_DEPTH_MIN_M: "${SWARMDECK_DEPTH_MIN_M:-0.15}"
