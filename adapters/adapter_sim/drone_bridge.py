@@ -1071,7 +1071,7 @@ class DroneBridge(RobotBridge):
     def _publish_arm(self, armed: bool) -> None:
         self.pub_arm.publish(Bool(data=armed))
 
-    def _send_ego_goal(self, target) -> bool:
+    def _send_ego_goal(self, target, *, continues=None) -> bool:
         """Publish `target` to EGO, unless EGO is down, or anything
         invalidating happened since the route captured EGO's generation,
         judged inside the fence (_ego_fence); whether it was sent. A route
@@ -1093,6 +1093,10 @@ class DroneBridge(RobotBridge):
         captured = getattr(self, "_route_ego_generation", None)
         health = getattr(self, "ego_health", None)
         with self._ego_fence():
+            # The state callback takes this same fence. Do not overwrite an
+            # occupied-start event between admission and ordered publication.
+            if continues is not None and self._pending_occupied_start():
+                return False
             down = (
                 None
                 if health is None
@@ -2535,6 +2539,9 @@ class DroneBridge(RobotBridge):
                 if down is not None or now_generation != captured:
                     refusal = EGO_DOWN_REASON
             if continues is not None:
+                if self._pending_occupied_start():
+                    self._occupied_start_tick(time.monotonic(), self._goal_generation)
+                    return None
                 if (
                     expected_generation is None
                     or self._goal_handle is not continues
@@ -2543,7 +2550,32 @@ class DroneBridge(RobotBridge):
                     or self._retreat.active
                 ):
                     return None
-                why, counter = refusal or unflown, "continuations_refused"
+                # Planning and reservation settle happen while the drone
+                # moves. Validate the connection to the first actual EGO
+                # waypoint after band/clearance adjustments, not just MGG's
+                # old planning start. The rest retains its validated polyline.
+                pose = self.map_pose()
+                connection = (
+                    (pose["x"], pose["y"], pose.get("z", 0.0)),
+                    waypoints[0],
+                )
+                connector_refusal = self._occupied_start_refusal(waypoints, connection)
+                crossing = first_wall_crossing(
+                    connection,
+                    self.obstacles,
+                    touch_m=self.flight_config.pass_clearance_m,
+                )
+                if crossing is not None:
+                    connector_refusal = (
+                        "handover connection violates departure/clearance budget"
+                    )
+                    self._record_wall_refusal(
+                        self._point_along(connection, crossing), "handover connection"
+                    )
+                why, counter = (
+                    refusal or unflown or connector_refusal,
+                    "continuations_refused",
+                )
                 if why is None and (
                     math.dist(waypoints[-1], continues.waypoints[-1]) <= EGO_NO_REPLAN_M
                 ):
@@ -2613,6 +2645,13 @@ class DroneBridge(RobotBridge):
                 scouting=scouting,
             )
             if continues is not None:
+                # Publish before replacing the route or clearing exclusions.
+                # On a racing occupied-start callback the old route remains
+                # installed so retreat and failed-site attribution stay intact.
+                if not self._send_ego_goal(route.target(), continues=continues):
+                    if self._pending_occupied_start():
+                        self._occupied_start_tick(time.monotonic(), generation)
+                    return None
                 pose = self.map_pose()
                 left = math.dist(
                     (pose["x"], pose["y"], pose.get("z", 0.0)),
@@ -2653,12 +2692,18 @@ class DroneBridge(RobotBridge):
             self._retire_teleop()
             # The relay follows trajectories newer than the switch: switch
             # first, so EGO's answer to this goal is not dropped (Task 7).
-            self._publish_source(SOURCE_EGO)
-            self._send_ego_goal(route.target())
+            # A continuation already owns EGO's source; do not reset its
+            # freshness fence after publishing the continuation above.
+            if continues is None:
+                self._publish_source(SOURCE_EGO)
+                self._send_ego_goal(route.target())
         exploration = getattr(self, "exploration", None)
         if exploration is not None:
             exploration.controller_accepted(generation)
         return generation
+
+    def _pending_occupied_start(self) -> bool:
+        return self._ego_state == "OCCUPIED_START" and self._ego_goal_current()
 
     def lookahead_route(self) -> EgoRoute | None:
         """The scouting route under way, when the next route is due now
@@ -3404,7 +3449,11 @@ class DroneBridge(RobotBridge):
         """Cancel the goal; navigation or exploration takes over from here
         (objective claims, exploration start), so teleop is retired too."""
         with self._goal_lock:
-            teleop = self._teleop_command is not None or self.teleop.active
+            teleop = (
+                self._teleop_command is not None
+                or self.teleop.active
+                or getattr(self, "_teleop_release_owned", False)
+            )
             self._retire_teleop()
             if teleop:
                 # Teleop's last target may lead the drone by up to leash_m
@@ -3421,6 +3470,7 @@ class DroneBridge(RobotBridge):
         self._end_teleop()
 
     def _end_teleop(self) -> None:
+        self._teleop_release_owned = False
         self._teleop_command = None
         self._last_drive_at = 0.0
         self.teleop.stop()
@@ -3446,6 +3496,7 @@ class DroneBridge(RobotBridge):
                 self.ground.top(pose[0], pose[1]),
             )
             self._end_teleop()
+            self._teleop_release_owned = True
             self.mode = "idle"
             self._publish_setpoint(hold)
             self._publish_source(SOURCE_ADAPTER)

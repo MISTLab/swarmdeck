@@ -47,6 +47,7 @@ def continuity_rig(drone_module, sim_module, monkeypatch):
     from adapters.ego_link import OrderedEgoLink
 
     clock, bridge = ego_rig(drone_module, sim_module, monkeypatch)
+    monkeypatch.setattr(drone_module.time, "time", time.time, raising=False)
     bridge.exploration = EgoPausedExploration()
     sent = []
     command = type("Command", (), {"GOAL": 1, "CANCEL": 2})
@@ -184,6 +185,7 @@ def test_a_continuation_takes_over_the_route_without_a_hold_or_a_cancel(
     assert [goal for _seq, goal in rig.goals()] == [(5.0, 2.0, 1.3), (7.5, 2.0, 1.3)]
     assert rig.cancels() == [] and not rig.held()
     assert bridge.flight_counters()["continuations"] == 1
+    assert bridge._publish_source.call_count == 1  # No post-goal freshness reset.
     # EGO takes the new goal from its trajectory: the route goes on.
     rig.ego(11, "REPLAN_TRAJ")
     rig.clock[0] += 0.1
@@ -396,6 +398,8 @@ def explore(rig, monkeypatch, coordinator=None):
 
     explorer.start_client.call_async.side_effect = answered
     explorer.stop_client.call_async.side_effect = answered
+    cancellation_fence(explorer)
+    explorer.cancel_planning_client.call_async.side_effect = answered
     explorer.replan_client.call_async.side_effect = replan
     explorer.start()
     assert explorer.active
@@ -478,6 +482,10 @@ def test_a_refused_or_invalid_next_plan_ends_the_route_normally(
     step(rig, explorer, 4.9, speed=0.2, state="WAIT_TARGET")
     assert rig.bridge.nav_status == "succeeded"
     assert explorer.active
+    # A refused request first fences and drains uncertain DDS deliveries.
+    if why == "failed reply":
+        rig.clock[0] += 1.1
+        explorer.tick()
     # And the next route is asked for as after any arrival.
     assert len(replans) == 2
     explorer.on_path(mgg_path(4, 4.9, 8.9))
@@ -618,3 +626,248 @@ def test_mgg_ending_exploration_during_the_lookahead_ends_it_after_the_route(
     assert not explorer.active and explorer.status == "complete"
     assert explorer.end[0] == "complete"
     assert len(replans) == 1
+
+
+@pytest.mark.parametrize("reply_first", [True, False])
+def test_retired_lookahead_waits_for_both_deliveries(
+    drone_module, sim_module, monkeypatch, reply_first
+):
+    rig = continuity_rig(drone_module, sim_module, monkeypatch)
+    explorer, replans = explore(rig, monkeypatch)
+    first_route(rig, explorer)
+    step(rig, explorer, 3.4)
+    step(rig, explorer, 4.9, speed=0.1, state="WAIT_TARGET")
+    if reply_first:
+        replans[0].set_result(SimpleNamespace(success=True, message=""))
+        assert len(replans) == 1
+    explorer.on_path(mgg_path(3, 3.4, 9.4))
+    assert len(rig.goals()) == 1
+    if not reply_first:
+        replans[0].set_result(SimpleNamespace(success=True, message=""))
+    assert len(replans) == 2
+    explorer.on_path(mgg_path(4, 4.9, 8.9))
+    assert len(rig.goals()) == 2
+
+
+def test_refusal_revokes_path_during_reservation_settle(
+    drone_module, sim_module, monkeypatch
+):
+    coordinator = SettlingCoordinator()
+    rig = continuity_rig(drone_module, sim_module, monkeypatch)
+    explorer, replans = explore(rig, monkeypatch, coordinator)
+    first_route(rig, explorer)
+    step(rig, explorer, 3.4)
+    explorer.on_path(mgg_path(3, 3.6, 9.6))
+    replans[0].set_result(SimpleNamespace(success=False, message="refused"))
+    coordinator.verdict = "granted"
+    step(rig, explorer, 3.7)
+    assert explorer.continuation is None
+    assert len(rig.goals()) == 1 and not rig.held()
+
+
+def cancellation_fence(explorer):
+    from unittest.mock import Mock
+
+    future = Future()
+    explorer.cancel_planning_client = Mock()
+    explorer.cancel_planning_client.service_is_ready.return_value = True
+    explorer.cancel_planning_client.call_async.return_value = future
+    explorer.lookahead_drain_s = 1.0
+    return future
+
+
+def wait_for_planner(rig, explorer, seconds):
+    # Keep EGO's independent heartbeat alive while MGG is unresponsive.
+    for _ in range(round(seconds * 10)):
+        rig.clock[0] += 0.1
+        rig.ego(10, "EXEC_TRAJ")
+        explorer.tick()
+
+
+def test_timeout_drains_late_path_then_allows_fresh_at_arrival_plan(
+    drone_module, sim_module, monkeypatch
+):
+    rig = continuity_rig(drone_module, sim_module, monkeypatch)
+    explorer, replans = explore(rig, monkeypatch)
+    cancel = cancellation_fence(explorer)
+    first_route(rig, explorer)
+    step(rig, explorer, 3.4)
+    wait_for_planner(rig, explorer, 11)
+    explorer.cancel_planning_client.call_async.assert_called_once()
+    cancel.set_result(SimpleNamespace(success=True, message="cancelled"))
+    step(rig, explorer, 4.9, speed=0.1, state="WAIT_TARGET")
+    explorer.on_path(mgg_path(3, 3.4, 9.4))
+    assert len(rig.goals()) == 1 and len(replans) == 1
+    rig.clock[0] += 1.1
+    explorer.tick()
+    assert len(replans) == 2 and explorer.active
+    explorer.on_path(mgg_path(4, 4.9, 8.9))
+    assert len(rig.goals()) == 2
+
+
+@pytest.mark.parametrize("failure", ["unavailable", "unanswered"])
+def test_cancel_fence_failure_blocks_after_arrival_with_alert(
+    drone_module, sim_module, monkeypatch, failure
+):
+    rig = continuity_rig(drone_module, sim_module, monkeypatch)
+    explorer, replans = explore(rig, monkeypatch)
+    cancellation_fence(explorer)
+    if failure == "unavailable":
+        explorer.cancel_planning_client.service_is_ready.return_value = False
+    first_route(rig, explorer)
+    step(rig, explorer, 3.4)
+    wait_for_planner(rig, explorer, 11)
+    if failure == "unanswered":
+        wait_for_planner(rig, explorer, 11)
+    explorer.on_path(mgg_path(3, 3.4, 9.4))
+    assert len(rig.goals()) == 1 and rig.bridge.nav_status == "active"
+    step(rig, explorer, 4.9, speed=0.1, state="WAIT_TARGET")
+    assert not explorer.active and explorer.status == "blocked"
+    assert "cancel_exploration_planning" in explorer.end[1]
+    assert "planning_cancel_failed" in {
+        alert.code for alert in rig.bridge.supervisor.alerts()
+    }
+    assert len(replans) == 1
+
+
+def test_handover_checks_actual_connector_against_occupied_start_ban(
+    drone_module, sim_module, monkeypatch
+):
+    rig = continuity_rig(drone_module, sim_module, monkeypatch)
+    bridge = rig.bridge
+    owner = bridge.follow_path(level_plan(1, 6, y=0))
+    rig.ego(10, "EXEC_TRAJ")
+    rig.fly(5, y=0)
+    route = bridge._goal_handle
+    bridge._occupied_start_ban = ((4.51, 2, 1.3), rig.clock[0])
+    plan = PlannerPath(
+        "robot_4/odom",
+        2,
+        tuple(PlannerPose(x, y, 1.3, 0, 0, 0, 1) for x, y in [(3, 0), (3, 4), (5, 4)]),
+    )
+    assert bridge.follow_path(plan, expected_generation=owner, continues=route) is False
+    assert bridge._goal_handle is route and len(rig.goals()) == 1
+    assert bridge._occupied_start_ban is not None
+
+
+@pytest.mark.parametrize("during_publish", [False, True])
+def test_occupied_start_is_processed_before_continuation(
+    drone_module, sim_module, monkeypatch, during_publish
+):
+    rig = continuity_rig(drone_module, sim_module, monkeypatch)
+    bridge = rig.bridge
+    owner = bridge.follow_path(level_plan(1, 5))
+    rig.ego(10, "EXEC_TRAJ")
+    rig.fly(3.5)
+    route = bridge._goal_handle
+    if during_publish:
+        prepare = bridge.ego_link.prepare_goal
+
+        def receive_before_publish(pose):
+            prepared = prepare(pose)
+            rig.ego(10, "OCCUPIED_START")
+            return prepared
+
+        monkeypatch.setattr(bridge.ego_link, "prepare_goal", receive_before_publish)
+    else:
+        rig.ego(10, "OCCUPIED_START")
+    assert (
+        bridge.follow_path(
+            level_plan(3.5, 9.5), expected_generation=owner, continues=route
+        )
+        is None
+    )
+    assert len(rig.goals()) == 1
+    assert bridge._retreat.active or bridge.nav_status == "failed"
+    assert bridge._occupied_start_ban is not None
+    assert bridge.flight_counters()["failed_sites"] >= 1
+
+
+@pytest.mark.parametrize("release", ["release", "deadman"])
+@pytest.mark.parametrize("cancel", ["operator_cancel_goal", "stop"])
+def test_cancel_replaces_soft_release_with_current_position_hold(
+    drone_module, sim_module, monkeypatch, release, cancel
+):
+    rig = continuity_rig(drone_module, sim_module, monkeypatch)
+    bridge = rig.bridge
+    rig.fly(3.5, speed=1)
+    bridge.drive(1, 0)
+    if release == "release":
+        bridge.drive(0, 0)
+    else:
+        rig.clock[0] += 0.5
+        rig.fly(3.5, speed=1)
+        bridge.drive_watchdog()
+    assert bridge._publish_setpoint.call_args.args[0].x > 3.5
+    getattr(bridge, cancel)()
+    assert bridge._publish_setpoint.call_args.args[0].x == 3.5
+
+
+@pytest.mark.parametrize("reply_first", [False, True])
+def test_handover_requires_successful_reply_and_path(
+    drone_module, sim_module, monkeypatch, reply_first
+):
+    rig = continuity_rig(drone_module, sim_module, monkeypatch)
+    explorer, replans = explore(rig, monkeypatch)
+    first_route(rig, explorer)
+    step(rig, explorer, 3.4)
+    if reply_first:
+        replans[0].set_result(SimpleNamespace(success=True, message=""))
+    else:
+        explorer.on_path(mgg_path(3, 3.6, 9.6))
+    assert len(rig.goals()) == 1
+    if reply_first:
+        explorer.on_path(mgg_path(3, 3.6, 9.6))
+    else:
+        replans[0].set_result(SimpleNamespace(success=True, message=""))
+    assert len(rig.goals()) == 2 and not rig.held()
+
+
+def test_retired_reply_cannot_revive_request_and_drain_requires_quiet(
+    drone_module, sim_module, monkeypatch
+):
+    rig = continuity_rig(drone_module, sim_module, monkeypatch)
+    explorer, replans = explore(rig, monkeypatch)
+    cancel = cancellation_fence(explorer)
+    first_route(rig, explorer)
+    step(rig, explorer, 3.4)
+    replans[0].set_running_or_notify_cancel()
+    wait_for_planner(rig, explorer, 11)
+    step(rig, explorer, 4.9, speed=0.1, state="WAIT_TARGET")
+    cancel.set_result(SimpleNamespace(success=True, message=""))
+    replans[0].set_result(SimpleNamespace(success=True, message=""))
+    rig.clock[0] += 0.9
+    explorer.on_path(mgg_path(3, 3.4, 9.4))
+    rig.clock[0] += 0.2
+    explorer.tick()
+    assert len(replans) == len(rig.goals()) == 1
+    rig.clock[0] += 0.9
+    explorer.tick()
+    assert len(replans) == 2 and len(rig.goals()) == 1
+
+
+@pytest.mark.parametrize("leaves_wall", [False, True])
+def test_handover_connector_obeys_departure_rule(
+    drone_module, sim_module, monkeypatch, leaves_wall
+):
+    from adapters.test.test_drone_bridge import beside_a_pillar, scouting_route
+
+    rig = continuity_rig(drone_module, sim_module, monkeypatch)
+    bridge = rig.bridge
+    owner = bridge.follow_path(level_plan(1, 6))
+    rig.ego(10, "EXEC_TRAJ")
+    route = bridge._goal_handle
+    beside_a_pillar(bridge)
+    # Both original plans are clear; only the live connector can violate
+    # departure from the pillar's face at (0.5, 0.95).
+    plan = (
+        scouting_route((0.5, -1, 1.3), (0.5, -5, 1.3))
+        if leaves_wall
+        else scouting_route((5, -3, 1.3), (5, 3, 1.3))
+    )
+    result = bridge.follow_path(plan, expected_generation=owner, continues=route)
+    if leaves_wall:
+        assert result == owner and len(rig.goals()) == 2
+    else:
+        assert result is False and len(rig.goals()) == 1
+        assert bridge._goal_handle is route

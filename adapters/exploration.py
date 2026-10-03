@@ -106,6 +106,11 @@ class Lookahead:
     route: object
     goal_generation: int
     stale: bool = False
+    future: object = None
+    deadline: float = 0.0
+    reply_ok: bool | None = None
+    path_received: bool = False
+    path_empty: bool = False
 
 
 @dataclass(frozen=True)
@@ -391,6 +396,10 @@ class MggExploration:
     planner_ended_ahead = False
     terminal_status_ahead = None
     lookahead_session = False
+    continuity_cancel = None
+    continuity_drain_until = None
+    continuity_fence_error = None
+    lookahead_drain_s = 1.0
 
     def __init__(self, bridge, config):
         from std_srvs.srv import Trigger
@@ -542,6 +551,10 @@ class MggExploration:
             Trigger, f"{namespace}/pci_replan"
         )
         self.stop_client = bridge.node.create_client(Trigger, f"{namespace}/pci_stop")
+        self.cancel_planning_client = bridge.node.create_client(
+            Trigger, f"{namespace}/cancel_exploration_planning"
+        )
+        self.lookahead_drain_s = max(1.0, float(config.get("lookahead_drain_s", 1.0)))
         qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.subscription = bridge.node.create_subscription(
             Path, f"{namespace}/command_path", self.on_path, qos
@@ -714,6 +727,9 @@ class MggExploration:
         self.replan_requested_generation = -1
         self.replan_requested_recovery = False
         self._clear_route_continuity()
+        supervisor = getattr(self.bridge, "supervisor", None)
+        if supervisor is not None:
+            supervisor._clear("planning_cancel_failed")
         self._clear_controller_replan()
         with self._end_lock:
             self.awaiting_terminal = False
@@ -1035,6 +1051,7 @@ class MggExploration:
         self.terrain_exclusions.tick()
         self._completed_goal_superseded()
         self._check_controller_result(now)
+        self._continuity_fence_tick(now)
         self._scouting_exclusions_tick()
         first_path_deadline = getattr(self, "first_path_deadline", None)
         if (
@@ -1175,12 +1192,10 @@ class MggExploration:
             request_kind, self.pending_kind = self.pending_kind or "start", None
             recovery, self.pending_recovery = self.pending_recovery, False
             if request_kind == "lookahead":
-                # Unanswered: no next route; the route under way ends
-                # normally and its arrival asks MGG as before.
-                self.lookahead = None
+                if self.active and self.lookahead is not None:
+                    self._fence_lookahead()
                 self.replan_client.remove_pending_request(future)
                 future.cancel()
-                self._issue_deferred_replan()
             elif self.active:
                 self.warn(f"MGG {request_kind} timed out")
                 timeout_status = (
@@ -1786,6 +1801,8 @@ class MggExploration:
         return True
 
     def on_status(self, message):
+        if self._continuity_fenced():
+            return
         if getattr(self, "pad_retry_pause_until", None) is not None:
             return
         if self._completed_goal_superseded():
@@ -1799,7 +1816,9 @@ class MggExploration:
         if stamp < self.started_ns or not self.started_ns:
             return
         if state in ("complete", "blocked"):
-            if self.executing_plan is not None and self.asked_ahead:
+            if self.lookahead is not None or (
+                self.executing_plan is not None and self.asked_ahead
+            ):
                 # An answer to the lookahead (lane drone-smooth): the route
                 # under way is flown to its end, then this status applies.
                 self.terminal_status_ahead = message
@@ -1849,6 +1868,21 @@ class MggExploration:
         if not self.active:
             return
         if self._completed_goal_superseded():
+            return
+        if self._continuity_fenced():
+            # Every delivery, including duplicates/malformed paths, restarts
+            # the quiet window. Consume valid revisions so a replay cannot
+            # become admissible once the drain ends.
+            if self.continuity_drain_until is not None:
+                self.continuity_drain_until = time.monotonic() + self.lookahead_drain_s
+            try:
+                sec, ns = int(path.header.stamp.sec), int(path.header.stamp.nanosec)
+                if sec >= 0 and 0 <= ns < 1_000_000_000:
+                    self.last_path_revision_ns = max(
+                        self.last_path_revision_ns, sec * 1_000_000_000 + ns
+                    )
+            except (AttributeError, TypeError, ValueError):
+                pass  # Nothing received while fenced is admissible.
             return
         sec = int(path.header.stamp.sec)
         nanosec = int(path.header.stamp.nanosec)
@@ -2026,7 +2060,11 @@ class MggExploration:
             self.warn("controller goal ownership changed before replan")
             self._stop_without_motion(status="stopped")
             return
-        if self.pending is not None:
+        if (
+            self.pending is not None
+            or self.lookahead is not None
+            or self._continuity_fenced()
+        ):
             self.replan_requested_generation = generation
             self.replan_requested_recovery = self.replan_requested_recovery or recovery
             return
@@ -2071,6 +2109,121 @@ class MggExploration:
         self.planner_ended_ahead = False
         self.terminal_status_ahead = None
         self.lookahead_session = False
+        future, self.continuity_cancel = self.continuity_cancel, None
+        if future is not None:
+            self.cancel_planning_client.remove_pending_request(future)
+            future.cancel()
+        self.continuity_drain_until = None
+        self.continuity_fence_error = None
+
+    def _complete_lookahead(self, lookahead):
+        """Retain identity until BOTH channels have delivered successfully."""
+        if lookahead.reply_ok is not True or not lookahead.path_received:
+            return
+        if self.lookahead is lookahead:
+            self.lookahead = None
+        if lookahead.path_empty:
+            self.planner_ended_ahead = True
+        if self.executing_plan is None and self._planner_ended_during_route(
+            self.completed_goal_generation
+        ):
+            return
+        if not lookahead.stale and self.continuation is not None:
+            self._reserve_continuation()
+        self._issue_deferred_replan()
+
+    def _continuity_fenced(self):
+        return (
+            self.continuity_cancel is not None
+            or self.continuity_drain_until is not None
+            or self.continuity_fence_error is not None
+        )
+
+    def _fence_lookahead(self):
+        """Trigger/Path have no shared wire ID. Cancel at the producer, then
+        drain previously published DDS traffic before issuing a fresh request.
+        Requires MGG's cancel_exploration_planning publication fence.
+        """
+        if self._continuity_fenced():
+            return
+        lookahead = self.lookahead
+        if lookahead is not None:
+            lookahead.stale = True
+        self.lookahead = None
+        if self.pending_kind == "lookahead":
+            future, self.pending = self.pending, None
+            self.pending_kind = None
+            self.replan_client.remove_pending_request(future)
+            future.cancel()
+        if self.continuation is not None:
+            self.continuation = None
+            self._drop_continuation(self.generation, "lookahead request retired")
+        self.planner_ended_ahead = False
+        self.terminal_status_ahead = None
+        client = getattr(self, "cancel_planning_client", None)
+        try:
+            if client is None or not client.service_is_ready():
+                raise RuntimeError("service unavailable")
+            future = client.call_async(self.request_type())
+            self.continuity_cancel = future
+            self.continuity_cancel_deadline = time.monotonic() + LOOKAHEAD_REPLY_S
+            generation = self.generation
+            future.add_done_callback(
+                lambda done: self._continuity_cancelled(done, generation)
+            )
+        except Exception as exc:
+            self._continuity_fence_failed(str(exc))
+
+    def _continuity_cancelled(self, future, generation):
+        if self.continuity_cancel is not future or generation != self.generation:
+            return
+        self.continuity_cancel = None
+        try:
+            response = future.result()
+            if response.success is not True:
+                raise RuntimeError(response.message or "cancel refused")
+        except Exception as exc:
+            self._continuity_fence_failed(str(exc))
+            return
+        self.continuity_drain_until = time.monotonic() + self.lookahead_drain_s
+
+    def _continuity_fence_failed(self, detail):
+        self.continuity_fence_error = (
+            "MGG cancel_exploration_planning failed (" + detail + "); "
+            "unsafe late paths rejected; exploration stops at this route's end. "
+            "Restart exploration after planner recovery."
+        )
+        self.warn(self.continuity_fence_error)
+        supervisor = getattr(self.bridge, "supervisor", None)
+        if supervisor is not None:
+            supervisor._alert(
+                "planning_cancel_failed", "warn", self.continuity_fence_error
+            )
+
+    def _continuity_fence_tick(self, now):
+        lookahead = self.lookahead
+        if lookahead is not None and now > lookahead.deadline:
+            self._fence_lookahead()
+        if self.continuity_cancel is not None and now > self.continuity_cancel_deadline:
+            future, self.continuity_cancel = self.continuity_cancel, None
+            self.cancel_planning_client.remove_pending_request(future)
+            future.cancel()
+            self._continuity_fence_failed("cancel timed out")
+        if self.continuity_fence_error is not None:
+            if self.active and self.executing_plan is None:
+                reason = self.continuity_fence_error
+                self.stop(
+                    status="blocked",
+                    cancel_navigation=False,
+                    end=("blocked", reason, False),
+                )
+            return
+        if (
+            self.continuity_drain_until is not None
+            and now >= self.continuity_drain_until
+        ):
+            self.continuity_drain_until = None
+            self._issue_deferred_replan()
 
     def _lookahead_tick(self):
         if (
@@ -2080,6 +2233,7 @@ class MggExploration:
             or self.continuation is not None
             or self.pending is not None
             or self.pending_plan is not None
+            or self._continuity_fenced()
             or self.controller_replan_generation == self.generation
             or getattr(self.bridge, "robot_type", None) not in AERIAL_ROBOT_TYPES
         ):
@@ -2095,7 +2249,12 @@ class MggExploration:
                 f"[{self.bridge.id}] exploration: next route not asked for: {exc}"
             )
             return
-        self.lookahead = Lookahead(route, self.executing_goal_generation)
+        self.lookahead = Lookahead(
+            route,
+            self.executing_goal_generation,
+            future=future,
+            deadline=time.monotonic() + LOOKAHEAD_REPLY_S,
+        )
         self.asked_ahead = self.lookahead_session = True
         self.pending, self.pending_kind, self.pending_recovery = (
             future,
@@ -2118,20 +2277,25 @@ class MggExploration:
         except Exception as exc:
             ok, message = False, str(exc) or type(exc).__name__
         lookahead = self.lookahead
-        if lookahead is not None and (lookahead.stale or not ok):
-            if not ok:
-                self.bridge.node.get_logger().info(
-                    f"[{self.bridge.id}] exploration: next route not planned "
-                    f"({message}); the route under way ends normally"
-                )
-            self.lookahead = None
-        self._issue_deferred_replan()
+        if lookahead is None or lookahead.future is not future:
+            return  # Retired requests can never revive their paths.
+        lookahead.reply_ok = ok
+        if not ok:
+            self.bridge.node.get_logger().info(
+                f"[{self.bridge.id}] exploration: next route not planned "
+                f"({message}); fencing its deliveries"
+            )
+            self._fence_lookahead()
+            return
+        self._complete_lookahead(lookahead)
 
     def _issue_deferred_replan(self):
         """The replan an arrival asked for while the lookahead was pending."""
         if (
             self.replan_requested_generation == self.generation
             and self.pending is None
+            and self.lookahead is None
+            and not self._continuity_fenced()
             and self.executing_plan is None
             and self.pending_plan is None
         ):
@@ -2146,15 +2310,15 @@ class MggExploration:
         self.executing_released = False
         lookahead = self.lookahead
         if lookahead is not None:
-            if self.pending is not None and self.pending_kind == "lookahead":
-                lookahead.stale = True
-            else:
-                self.lookahead = None
+            lookahead.stale = True
+            self._complete_lookahead(lookahead)
 
     def _planner_ended_during_route(self, goal_generation):
         """MGG ended exploration while the route that just ended was flown
         (its empty path, its terminal status, answering a lookahead): the
         session ends as MGG said, not by a replan MGG would refuse."""
+        if self.lookahead is not None:
+            return False  # Its terminal answer also needs both deliveries.
         asked, self.asked_ahead = self.asked_ahead, False
         ended, status = self.planner_ended_ahead, self.terminal_status_ahead
         self.planner_ended_ahead, self.terminal_status_ahead = False, None
@@ -2173,6 +2337,10 @@ class MggExploration:
 
     def _on_lookahead_path(self, lookahead, path, stamp):
         self.last_path_revision_ns = stamp
+        if lookahead.path_received:
+            return  # One request, one path; never substitute a later topic value.
+        lookahead.path_received = True
+        lookahead.path_empty = not path.poses
         log = self.bridge.node.get_logger()
         live = (
             not lookahead.stale
@@ -2181,25 +2349,15 @@ class MggExploration:
             and self.continuation is None
         )
         if not live:
-            if not path.poses and self.executing_plan is None:
-                # MGG ended exploration: no replan to ask for any more.
-                self.lookahead = None
-                self.replan_requested_generation = -1
-                self.replan_requested_recovery = False
-                self.stop(notify_planner=False, status="stopped", end=AWAIT_PLANNER_END)
-                return
             log.info(
                 f"[{self.bridge.id}] exploration: the next route came after the "
                 "route it was asked for had ended: not flown"
             )
-            if self.pending is None or self.pending_kind != "lookahead":
-                self.lookahead = None
-                self._issue_deferred_replan()
+            self._complete_lookahead(lookahead)
             return
-        self.lookahead = None
         if not path.poses:
-            # MGG ended exploration: the route under way first.
-            self.planner_ended_ahead = True
+            # MGG ended exploration: require its reply, then the route's end.
+            self._complete_lookahead(lookahead)
             return
         received_at = self.timing.clock()
         try:
@@ -2216,6 +2374,7 @@ class MggExploration:
                 f"[{self.bridge.id}] exploration: next route invalid ({exc}); "
                 "the route under way ends normally"
             )
+            self._complete_lookahead(lookahead)
             return
         self._log_timing(self.timing.received(plan.revision_ns, age_s, received_at))
         self.timing.mark("validated")
@@ -2227,14 +2386,19 @@ class MggExploration:
             if decision == "pending":
                 self.continuation = (plan, generation, lookahead)
                 self._wake_at_reservation_settle()
+                self._complete_lookahead(lookahead)
                 return
             if decision != "granted":
                 self._drop_continuation(generation)
+                self._complete_lookahead(lookahead)
                 return
-        self._hand_over(plan, generation, lookahead)
+        self.continuation = (plan, generation, lookahead)
+        self._complete_lookahead(lookahead)
 
     def _reserve_continuation(self):
         plan, generation, lookahead = self.continuation
+        if lookahead.reply_ok is not True or lookahead.stale:
+            return
         if (
             not self.active
             or generation != self.generation
@@ -2243,7 +2407,11 @@ class MggExploration:
         ):
             self.continuation = None
             return
-        decision = self.coordinator.reserve(plan, generation)
+        decision = (
+            self.coordinator.reserve(plan, generation)
+            if self.coordinator is not None
+            else "granted"
+        )
         if decision == "pending":
             self._wake_at_reservation_settle()
             return
