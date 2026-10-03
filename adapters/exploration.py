@@ -1931,6 +1931,15 @@ class MggExploration:
             self.warn(f"unsupported planner path: {exc}")
             self.stop()
             return
+        if (
+            self.controller_replan_generation == self.generation
+            and self._tilt_retreat_status() == "active"
+        ):
+            # PCI may finish an in-flight retry after the wait watchdog starts
+            # backing out. That path starts at the pre-retreat pose: consume it,
+            # then ask for a fresh route only after the guarded retreat ends.
+            self.last_path_revision_ns = stamp
+            return
         self._plan_wait_since = None
         self.last_path_revision_ns = plan.revision_ns
         self._log_timing(self.timing.received(plan.revision_ns, age_s, received_at))

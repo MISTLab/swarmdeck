@@ -3104,3 +3104,26 @@ def test_blocked_planner_recovery_is_movement_budget_bounded(monkeypatch):
     assert (
         bridge.begin_zone_escape.call_count == explorer.controller_replan_max_attempts
     )
+
+
+def test_path_racing_planner_backout_is_not_executed_from_stale_pose():
+    bridge, explorer = rig()
+    bridge._route_progress_pose.return_value = {"x": 1.0, "y": 2.0}
+    bridge.begin_zone_escape.return_value = True
+    explorer.start()
+    explorer.start_client.call_async.return_value.set_result(NS(success=True))
+    explorer.on_status(
+        NS(data=json.dumps({"stamp_ns": 2_000_000_000, "state": "planning_blocked"}))
+    )
+    bridge.tilt_retreat_status.return_value = "active"
+    explorer.on_path(path(stamp=2))
+    explorer.tick()
+    bridge.follow_path.assert_not_called()
+    explorer.replan_client.call_async.assert_not_called()
+    bridge.tilt_retreat_status.return_value = None
+    explorer.tick()
+    explorer.replan_client.call_async.assert_called_once()
+    explorer.on_path(path(stamp=2))
+    bridge.follow_path.assert_not_called()
+    explorer.on_path(path(stamp=3))
+    bridge.follow_path.assert_called_once()
