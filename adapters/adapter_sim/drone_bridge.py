@@ -119,6 +119,7 @@ from adapters.drone_config import (
     MIN_SCOUT_BAND_WIDTH_M,
     SCOUT_BAND_MARGIN_M,
 )
+from adapters.drone_teleop import TELEOP_RELEASE_S, TELEOP_STOP_S
 from adapters.drone_teleop import TeleopSetpoint, teleop_command
 from adapters.scouting_exclusions import FAILED_SITE_REACH_M, shared_scouting_exclusions
 from adapters.drone_retreat import VERTICAL, BreadcrumbRetreat
@@ -3344,11 +3345,21 @@ class DroneBridge(RobotBridge):
         self._pending_drive = (float(linear), float(angular), float(vertical))
         self._last_link_at = time.monotonic()
 
-    def drive(self, linear: float, angular: float, vertical: float = 0.0) -> None:
+    def drive(
+        self,
+        linear: float,
+        angular: float,
+        vertical: float = 0.0,
+        *,
+        stop_lead_s: float = TELEOP_RELEASE_S,
+    ) -> None:
         """Teleop while flying: along the heading, turning, climbing or
-        descending, within the drone's teleop limits. A zero command hovers.
-        Take-off, landing and the way home belong to the supervisor, so a
-        drive then does nothing; Stop (hover) interrupts them."""
+        descending, within the drone's teleop limits. A zero command hovers
+        at the stop point `stop_lead_s` of the drone's velocity ahead
+        (adapters/drone_teleop.py): where a moving drone decelerates to
+        without reversing, where it is when it does not move. Take-off,
+        landing and the way home belong to the supervisor, so a drive then
+        does nothing; Stop (hover) interrupts them."""
         with self._goal_lock:
             if self.supervisor.state != FLYING:
                 self._end_teleop()
@@ -3358,22 +3369,24 @@ class DroneBridge(RobotBridge):
             self.planned_path = []
             self.nav_status = "idle"
             command = teleop_command(linear, angular, vertical, self.flight_config)
-            if not command.moving:
-                self._end_teleop()
-                self.mode = "idle"
-                self._hold_here()
-                return
             now = time.monotonic()
+            if not command.moving:
+                self._release_teleop(now, stop_lead_s)
+                return
             previous = self._teleop_command
+            velocity = self._fresh_velocity(now)
             if not self.teleop.active:
-                self.teleop.start(self._pose_tuple(), now)
+                # From the drone's own speed: a drive resumed right after a
+                # release (a zero packet between two) carries on smoothly.
+                self.teleop.start(self._pose_tuple(), now, velocity)
             elif previous is not None:
-                # A released key stops that push at once: the setpoint may
-                # be leash_m ahead of a drone held back by a wall.
+                # A released key stops that push, at the axis's stop point:
+                # where the drone is when held back by a wall.
                 self.teleop.reanchor(
                     self._pose_tuple(),
                     horizontal=_released(previous.forward_mps, command.forward_mps),
                     vertical=_released(previous.climb_mps, command.climb_mps),
+                    velocity=velocity,
                 )
             self._teleop_command = command
             self._last_drive_at = now
@@ -3414,6 +3427,33 @@ class DroneBridge(RobotBridge):
         if self.mode == "teleop":
             self.mode = "idle"
 
+    def _fresh_velocity(self, now: float):
+        """The drone's world velocity from fresh odometry, None without it."""
+        if self._odom_at is None or now - self._odom_at > ODOMETRY_STALE_S:
+            return None
+        return self._velocity
+
+    def _release_teleop(self, now: float, stop_lead_s: float) -> None:
+        """End teleop holding the stop point of the drone's motion (lane
+        drone-smooth): not its pose, which a moving drone overshoots and
+        flies back to. Without teleop, a hover where the drone is."""
+        if self.teleop.active:
+            pose = self._pose_tuple()
+            hold = self.teleop.release(
+                pose,
+                self._fresh_velocity(now),
+                stop_lead_s,
+                self.ground.top(pose[0], pose[1]),
+            )
+            self._end_teleop()
+            self.mode = "idle"
+            self._publish_setpoint(hold)
+            self._publish_source(SOURCE_ADAPTER)
+            return
+        self._end_teleop()
+        self.mode = "idle"
+        self._hold_here()
+
     def _pose_tuple(self) -> tuple[float, float, float, float]:
         pose = self.map_pose()
         return (pose["x"], pose["y"], pose.get("z", 0.0), pose["yaw"])
@@ -3452,7 +3492,7 @@ class DroneBridge(RobotBridge):
             return
         with goal_lock_if_free(self) as held:
             if held and self._teleop_command is not None:
-                self.drive(0.0, 0.0)
+                self.drive(0.0, 0.0, stop_lead_s=TELEOP_STOP_S)
 
     # `link_watchdog` and `stop_teleop` are AdapterLinkMixin's: a lost link
     # stops teleop only, through `_stop_teleop` -> `drive(0, 0)`, which
@@ -3466,7 +3506,7 @@ class DroneBridge(RobotBridge):
         `mode` says."""
         self._pending_drive = None
         if self._teleop_command is not None or self.mode == "teleop":
-            self.drive(0.0, 0.0)
+            self.drive(0.0, 0.0, stop_lead_s=TELEOP_STOP_S)
 
     # ------------------------------------------------------------ status
 

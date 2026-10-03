@@ -949,6 +949,22 @@ transitions). A drone exploring with ordered EGO commands now:
   re-send. Operator goals and the way home keep the 0.5 m arrival and the
   re-sends.
 
+**Teleop without oscillation** (`adapters/drone_teleop.py`). The simulated
+drone's controller (ARGoS Jolt drone) flies a velocity of 1/s times its
+position error through a 3/s velocity loop. The old teleop setpoint jumped
+to full speed, ran a fixed 1 m leash ahead and snapped back to the drone on
+release: at 1 m/s the drone overshot the release point by 0.28 m and flew
+0.29 m back. Now a reference moves at a velocity ramped at 1.5 m/s²
+(starting from the drone's own velocity, so a drive resumed after a zero
+packet carries on), and the setpoint leads it by that velocity times 1 s.
+A release holds the stop point 0.7 s of the drone's velocity ahead (the
+deadman and a lost link 0.5 s), which it reaches with no reversal at about
+1.0-1.4 m/s²; a drone that does not move (held by a wall) holds where it
+is, as before. The 1 m leash, the ground clearance, the 0.45 s deadman and
+the link watchdog are unchanged; packet gaps under the deadman never acted.
+`adapters/test/test_drone_teleop_smoothness.py` flies the real bridge against
+the ARGoS controller's dynamics.
+
 Flight telemetry adds `lookahead_requests`, `continuations`,
 `continuations_refused`, `continuations_same_target` and
 `arrival_stopped_short`; the judge reports their gains and
