@@ -1003,6 +1003,7 @@ class MggExploration:
                 )
             self.bridge.cancel_goal()
             self._teleop_goal_generation = self.bridge._goal_generation
+            self._teleop_operator_generation = self._operator_generation()
             self.executing_plan = None
             self.executing_goal_generation = None
             self.completed_goal_generation = None
@@ -1026,10 +1027,11 @@ class MggExploration:
         if getattr(self, "teleop_paused", False):
             self._teleop_last_packet_at = time.monotonic()
             self._teleop_goal_generation = self.bridge._goal_generation
+            self._teleop_operator_generation = self._operator_generation()
 
     def _tick_teleop_pause(self, now):
         with self.bridge._goal_lock:
-            if not self.active:
+            if not self.active or not getattr(self, "teleop_paused", False):
                 return
             if self.coordinator is not None:
                 self.coordinator.tick()
@@ -1061,8 +1063,19 @@ class MggExploration:
                 self, "teleop_resume_quiet_s", 3.0
             ):
                 return
-            if self.bridge._goal_generation != self._teleop_goal_generation:
+            # A deadman drive(0) can advance goal generation without a new
+            # operator command. Permit that idle transition, never a new goal.
+            if self._operator_generation() != self._teleop_operator_generation or (
+                self.bridge._goal_generation != self._teleop_goal_generation
+                and self.bridge.nav_status not in ("idle", "cancelled")
+            ):
                 self._stop_without_motion(status="stopped")
+                return
+            refusal = getattr(self.bridge, "exploration_refusal", None)
+            reason = refusal() if callable(refusal) else None
+            if isinstance(reason, str):
+                self.warn(f"cannot resume exploration after teleop: {reason}")
+                self._stop_without_motion(status="blocked")
                 return
             paused_for = now - self._teleop_paused_at
             self.teleop_paused = False

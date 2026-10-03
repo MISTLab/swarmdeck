@@ -3303,3 +3303,41 @@ def test_teleop_pause_wins_path_admission_race():
     assert explorer.active and explorer.teleop_paused
     assert explorer.executing_plan is None
     assert explorer.controller_replan_attempts == 0
+
+
+def test_teleop_deadman_goal_generation_change_still_resumes(monkeypatch):
+    bridge, explorer = rig()
+    clock = [10.0]
+    monkeypatch.setattr("adapters.exploration.time.monotonic", lambda: clock[0])
+    bridge._teleop_in_progress.return_value = True
+    bridge.operator_generation = 1
+    _start_with_path(explorer)
+    explorer.pause_for_teleop()
+    explorer.note_teleop_packet()
+    explorer.stop_client.call_async.return_value.set_result(NS(success=True))
+    explorer.start_client.call_async.return_value = Future()
+    # Hardware/drone deadmen call drive(0), which cancels navigation again.
+    bridge._goal_generation += 1
+    bridge.nav_status = "idle"
+    bridge._teleop_in_progress.return_value = False
+    clock[0] = 13.1
+    explorer.tick()
+    assert explorer.active and not explorer.teleop_paused
+    assert explorer.start_client.call_async.call_count == 2
+    assert explorer.controller_replan_attempts == 0
+
+
+def test_queued_pause_tick_cannot_cancel_a_new_explicit_session():
+    bridge, explorer = rig()
+    _start_with_path(explorer)
+    explorer.pause_for_teleop()
+    explorer.stop_client.call_async.return_value.set_result(NS(success=True))
+    explorer.stop()
+    explorer.start_client.call_async.return_value = Future()
+    explorer.start()
+    generation = explorer.generation
+    # The old paused tick waited for the goal lock until after Stop/Explore.
+    explorer._tick_teleop_pause(time.monotonic() + 100)
+    assert explorer.active and not explorer.teleop_paused
+    assert explorer.generation == generation
+    assert not explorer.pending.done()
