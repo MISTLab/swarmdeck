@@ -122,14 +122,8 @@ def mgg_aerial_box_side_m(footprint_radius_m: float, voxel_m: float) -> float:
 
 
 # The tolerance EGO's occupied-start check allows while executing
-# (ego_replan_fsm.cpp). MGG keeps AERIAL_PEER_MARGIN_M around and over the
-# ground peers the drone's adapter hands it as aerial bodies (diag-drone4 §5
-# D3: MGG planned 0.0 m over a parked Spot's top, EGO's inflation reached
-# 0.35 m above it, and three of four occupied starts followed). It was EGO's
-# former 0.25 m inflation plus that tolerance and stays 0.35 m: peer bodies
-# are not part of the wall budget (drone-door, operator rule 4).
+# (ego_replan_fsm.cpp).
 EGO_OCCUPIED_START_TOLERANCE_M = 0.1
-AERIAL_PEER_MARGIN_M = 0.35
 EGO_OBSTACLES_INFLATION_M = ego_obstacles_inflation_m(FOOTPRINT_RADIUS_M)
 # EGO routes arrive within this of their goal (adapters/ego_route.EgoRoute):
 # a return may hold that far under the take-off height it flew home at.

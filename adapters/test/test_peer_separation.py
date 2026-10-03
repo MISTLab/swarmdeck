@@ -1909,17 +1909,6 @@ def test_fleet_aerial_ids_and_monitors_of_a_fleet_with_a_drone(sim_module, monke
         assert ground._peer_separation.robot_id == ground.id
     assert drone._peer_separation is None
     assert drone._tilt_retreat is None
-    # The drone's MGG gets the ground peers as bodies with a top
-    # (diag-drone4 §5 D3); a ground robot's needs none.
-    specs = drone.cfg["exploration"]["aerial_peer_specs"]
-    assert set(specs) == {"robot_0", "robot_2"}
-    spot_spec = sim_module.robot_spec("spot")
-    assert specs["robot_2"] == [
-        sim_module.body_top_above_base_m(spot_spec),
-        sim_module.mgg_planning_half_diagonal_m(spot_spec),
-    ]
-    assert specs["robot_2"] == pytest.approx([0.47, 0.637], abs=1e-3)
-    assert "aerial_peer_specs" not in scout.cfg["exploration"]
 
 
 def test_sim_scout_drives_under_a_hovering_drone_and_completes(sim_module, clock):

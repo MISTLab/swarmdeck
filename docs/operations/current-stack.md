@@ -56,17 +56,18 @@ independent raw-cloud/depth mapper path is disabled.
 Hardware MOLA use remains an overlay that requires qualified peer capture
 provenance, calibration, and frame ownership.
 
-The launcher also enables the simulation peer-body mask: it sets
-`SWARMDECK_PEER_BODY_MASK=true` and `SWARMDECK_PEER_PLATFORMS` (each robot's
-platform from the scenario's `fleet.robot_type` and `fleet.robot_types`) so
-each peer bridge drops returns inside another robot's body at the capture
-stamp. Peer poses come from `/robot_N/ground_truth` in the `world` frame
-(`SWARMDECK_PEER_POSE_TOPIC_TEMPLATE`, `SWARMDECK_PEER_POSE_FRAME`), joined
-within `SWARMDECK_PEER_MASK_POSE_TOLERANCE_S` (0.05 s) and inflated by
-`SWARMDECK_PEER_MASK_MARGIN_M` (0.15 m). Hardware profiles leave the mask
-unset. The bridge status reports `peer_body_mask_points_dropped`,
-`peer_body_mask_points_dropped_by_peer` and
-`peer_body_mask_peers_skipped_stale`.
+Peer-body masking is off in simulation and hardware: other robots enter the
+planning map as ordinary obstacles. The optional masking implementation remains
+available, default off (`SWARMDECK_PEER_BODY_MASK=false`). MGG receives no
+peer-body discs or cylinders; exploration reservations and frontier-ownership
+filters are unchanged. `/swarmdeck/peer_poses` still serves the separation monitor,
+tilt retreat and drone landing clearance. Nav2 consumes the live unmasked planar
+navigation scans, and EGO consumes the live unmasked odometry-frame lidar cloud.
+
+A moved robot's old voxels persist until three later qualified lidar rays traverse
+them at the measured surface height (or below the clearing tolerance). Retirement
+removes occupied cells and their terrain samples. There is no time-based bound:
+unobserved/occluded locations can remain occupied indefinitely.
 
 MGG's `MolaMap` is the only reader of the MOLA product. It verifies the
 `mola/source.json` and `mola/index.json` pair, keeps a compatible predecessor

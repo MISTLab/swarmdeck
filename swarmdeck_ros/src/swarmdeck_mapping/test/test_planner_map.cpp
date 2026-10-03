@@ -298,6 +298,52 @@ int main()
     return buildNativePlannerGrid(*clearing_bridge.currentSnapshot(), limits);
   };
 
+  // A parked 0.8 x 0.6 x 0.6 m robot is ordinary occupied geometry.
+  // It persists through two later lidar traversals, then all its cells and
+  // terrain extrema retire at the production threshold of three.
+  std::vector<PointXYZ> robot_points;
+  std::vector<PlannerVoxel> robot_voxels;
+  for (int x = 5; x < 9; ++x)
+    for (int y = 0; y < 3; ++y)
+      for (int z = 0; z < 3; ++z)
+      {
+        robot_points.push_back({0.2F * x + 0.1F, 0.2F * y + 0.1F, 0.2F * z + 0.1F});
+        robot_voxels.push_back({x, y, z});
+      }
+  std::vector<SubmapInput> robot_captures{capture("parked-robot", robot_points, 100, false)};
+  NativePlannerAccumulator robot_accumulator(PlannerGridLimits{});
+  robot_accumulator.endpoints(robot_captures.front());
+  for (int traversal = 0; traversal <= 3; ++traversal)
+  {
+    if (traversal > 0)
+      for (int y = 0; y < 3; ++y)
+        for (int z = 0; z < 3; ++z)
+        {
+          const float cy = 0.2F * y + 0.1F, cz = 0.2F * z + 0.1F;
+          SubmapInput through{
+              "through-" + std::to_string(traversal) + "-" + std::to_string(y) + "-" + std::to_string(z),
+              {{3.1F, cy, cz}}, pose(), {{0.1F, cy, cz}},
+              static_cast<std::uint64_t>(100 + traversal), true};
+          robot_captures.push_back(through);
+          robot_accumulator.endpoints(through);
+          robot_accumulator.rays(through, 1000);
+        }
+    const auto full = clearing_grid(robot_captures);
+    const auto incremental = robot_accumulator.snapshot(version(0, '5'), identity('5'));
+    for (const auto& grid : {full, incremental})
+      for (const auto& voxel : robot_voxels)
+      {
+        require(contains(grid->occupied, voxel) == (traversal < 3),
+                "robot blob occupancy did not follow three through-traversals");
+        require(contains(grid->free, voxel) == (traversal == 3),
+                "robot blob free space did not follow three through-traversals");
+      }
+    if (traversal == 3)
+      for (int x = 5; x < 9; ++x)
+        require(heightsAt(*full, x).empty() && heightsAt(*incremental, x).empty(),
+                "retired robot blob retained terrain extrema");
+  }
+
   // A newer depth return may clear unknown space, never retire lidar endpoints.
   const std::vector<SubmapInput> depth_captures{
       capture("body", body_points, 100, true),

@@ -141,27 +141,14 @@ class PeerCoordinator:
         self.authority_subscription = shared_subscription(
             bridge.node, String, f"/{bridge.id}/map_authority", self.on_authority, 5
         )
-        # Where the other robots stand. They are masked out of every map, so
-        # the planner learns about them here: each robot reports its position
-        # in the deployment frame and hands the others' to its own MGG, which
-        # keeps a disc around each clear of routes for as long as reports come.
+        # Peer poses serve the separation monitor, tilt retreat and landing safety.
         self.peer_positions = {}
         # Each peer's base_link height in the deployment frame, lifted by
         # its start pose's z (deployment_transform has none), when reported.
         self.peer_heights = {}
         self.deployment_z = deployment_z(config.get("deployment_start_pose"))
-        self.peer_bodies_at = 0.0
+        self.peer_pose_at = 0.0
         self.peer_pose_publisher = self.peer_pose_subscription = None
-        self.peer_bodies_publisher = None
-        # A drone's: each ground peer's [top above base_link, horizontal
-        # radius], m, by robot (adapter_sim.fleet_aerial_peer_specs). Its MGG
-        # gets them as bodies with a top on aerial_peer_bodies, and keeps
-        # aerial_peer_margin_m around and over them (diag-drone4 §5 D3).
-        self.aerial_peer_specs = {
-            str(robot): (float(top), float(radius))
-            for robot, (top, radius) in (config.get("aerial_peer_specs") or {}).items()
-        }
-        self.aerial_peer_bodies_publisher = None
         if self.deployment_from_map is not None:
             self.peer_pose_publisher = bridge.node.create_publisher(
                 String, "/swarmdeck/peer_poses", 20
@@ -169,13 +156,6 @@ class PeerCoordinator:
             self.peer_pose_subscription = shared_subscription(
                 bridge.node, String, "/swarmdeck/peer_poses", self.receive_peer_pose, 20
             )
-            self.peer_bodies_publisher = bridge.node.create_publisher(
-                PoseArray, f"/{bridge.id}/mgg/peer_bodies", 5
-            )
-            if self.aerial_peer_specs:
-                self.aerial_peer_bodies_publisher = bridge.node.create_publisher(
-                    PoseArray, f"/{bridge.id}/mgg/aerial_peer_bodies", 5
-                )
 
     def publish(self, intention):
         if intention is not None:
@@ -459,10 +439,10 @@ class PeerCoordinator:
             peers[robot] = (float(here[0]), float(here[1]), float(seen))
         return peers
 
-    def publish_peer_bodies(self):
-        """Report this robot's position and hand the peers' to the planner."""
-        self.peer_bodies_at = self.clock()
-        if self.peer_bodies_publisher is None or not self.authority:
+    def publish_peer_pose(self):
+        """Broadcast this robot's position for the fleet's safety consumers."""
+        self.peer_pose_at = self.clock()
+        if self.peer_pose_publisher is None or not self.authority:
             return
         fresh = self.clock() - self.received_at <= 3.0
         pose = getattr(self.bridge, "map_pose", None)
@@ -487,62 +467,12 @@ class PeerCoordinator:
                     )
         except (KeyError, TypeError, ValueError):
             pass
-        message = self.exclusions_type()
-        message.header.frame_id = self.frame
-        if fresh:
-            planning_from_deployment = np.linalg.inv(
-                self.authority["T_component_navigation"]
-            )
-            for robot, (x, y, seen) in self.peer_positions.items():
-                if self.clock() - seen > 3.0:
-                    continue
-                xyz = planning_from_deployment @ np.array([x, y, 0.0, 1.0])
-                body = self.pose_type()
-                body.position.x, body.position.y = float(xyz[0]), float(xyz[1])
-                body.position.z = 0.0
-                body.orientation.w = 1.0
-                message.poses.append(body)
-        self.peer_bodies_publisher.publish(message)
-        if self.aerial_peer_bodies_publisher is not None:
-            self.aerial_peer_bodies_publisher.publish(self.aerial_peer_bodies(fresh))
-
-    def aerial_peer_bodies(self, fresh):
-        """The ground peers as bodies with a top, in this robot's planning
-        frame, for a drone's MGG: position x/y a peer's centre, z its top
-        (its base_link height plus its platform's top above it),
-        orientation.x its horizontal radius, orientation.y/z 0 and
-        orientation.w 0 (not a quaternion). A peer without a reported
-        height, or without a spec (a drone), is left out."""
-        message = self.exclusions_type()
-        message.header.frame_id = self.frame
-        if not fresh:
-            return message
-        planning_from_deployment = np.linalg.inv(
-            self.authority["T_component_navigation"]
-        )
-        for robot, (x, y, seen) in self.peer_positions.items():
-            spec = self.aerial_peer_specs.get(robot)
-            z = self.peer_heights.get(robot)
-            if self.clock() - seen > 3.0 or spec is None or z is None:
-                continue
-            top, radius = spec
-            base = planning_from_deployment @ np.array(
-                [x, y, z - self.deployment_z, 1.0]
-            )
-            body = self.pose_type()
-            body.position.x, body.position.y = float(base[0]), float(base[1])
-            body.position.z = float(base[2]) + top
-            body.orientation.x = radius
-            body.orientation.y = body.orientation.z = 0.0
-            body.orientation.w = 0.0
-            message.poses.append(body)
-        return message
 
     def tick(self):
         if self.clock() - self.reported_at >= 1.0:
             self.report_progress()
-        if self.clock() - self.peer_bodies_at >= 0.5:
-            self.publish_peer_bodies()
+        if self.clock() - self.peer_pose_at >= 0.5:
+            self.publish_peer_pose()
         if self.clock() - self.exclusions_at >= 0.5:
             self.publish_exclusions()
         if self.arbiter is None or self.arbiter.local is None:
