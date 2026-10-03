@@ -120,9 +120,14 @@ def make_bridge(drone_module, sim_module, state=FLYING):
         failed_sites=0,
         arrival_d2=0,
         arrival_0_5m=0,
+        arrival_stopped_short=0,
         intermediate=0,
         ego_resends=0,
         ego_handshake_resends=0,
+        lookahead_requests=0,
+        continuations=0,
+        continuations_refused=0,
+        continuations_same_target=0,
     )
     bridge._last_ego_event = None
     # Every bridge that leaves the fleet or ticks the flight reaches MGG's

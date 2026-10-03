@@ -49,6 +49,17 @@ with `settled_arrival_m` (scouting: EGO_NO_REPLAN_M) arrives when EGO waits
 for its final goal (taken, and EGO's state is this goal's) within that
 distance and the drone has settled below EGO_SETTLED_MPS. Only arrival is
 judged differently; EGO's clearance is untouched.
+
+Continuity (lane drone-smooth, SubT session of 2026-10-02): a scouting
+route (`scouting=True`) is never braked by the adapter. Within `arrival_m`
+it arrives on EGO's own completion (WAIT_TARGET for this goal): EGO's
+trajectory already decelerates to the goal, where the adapter's hold at
+0.5 m stopped the drone mid-trajectory (44 of 92 such arrivals). EGO done
+within `arrival_m` + STOPPED_SHORT_MARGIN_M, the drone settled with no
+progress for STOPPED_SHORT_S, arrives too, without the 3 s re-send (34
+re-sends at a median 1.2 m). Operator goals keep both. The next route is
+asked for while this one is flown, `lookahead_distance_m` before its end
+(adapters/exploration.py), and handed to EGO before the drone has to brake.
 """
 
 from __future__ import annotations
@@ -77,6 +88,22 @@ EGO_WAITING = "WAIT_TARGET"
 EGO_NO_REPLAN_M = 1.0
 # The drone has stopped where EGO's trajectory ended: slower than this.
 EGO_SETTLED_MPS = 0.2
+# A scouting route arrives where EGO stopped (its trajectory done, the drone
+# settled) within arrival_m + this, once no progress has been made for
+# STOPPED_SHORT_S (supervisor ruling, lane drone-smooth); progress is coming
+# STOPPED_SHORT_PROGRESS_M closer.
+STOPPED_SHORT_MARGIN_M = 1.5
+STOPPED_SHORT_S = 0.5
+STOPPED_SHORT_PROGRESS_M = 0.05
+# The lookahead (lane drone-smooth): the next MGG route is asked for once the
+# drone is within lookahead_distance_m of its route's end. Braking from its
+# speed at the platform's acceleration limit (spawn_fleet FlightSpec
+# max_accel_mps2, EGO's max_acc), plus the next route's latency flown at that
+# speed: MGG's replan (p90 0.49 s in the SubT session), the reservation settle
+# (0.15 s), the hand-over to EGO and its replan, and the 0.1-0.2 s ticks.
+LOOKAHEAD_BRAKE_MPS2 = 3.0
+LOOKAHEAD_LATENCY_S = 0.8
+LOOKAHEAD_MARGIN_M = 0.5
 TRAJECTORY_FAILED_REASON = (
     "trajectory failed: EGO-Planner found no collision-free trajectory for "
     "{seconds:.0f} s; replanning"
@@ -97,6 +124,18 @@ FAILED = "failed"
 
 def _lerp(a, b, t):
     return tuple(a[i] + (b[i] - a[i]) * t for i in range(3))
+
+
+def lookahead_distance_m(speed_mps: float) -> float:
+    """How far from its route's end the drone flying at `speed_mps` asks
+    for the next route: braking distance plus the next route's latency at
+    that speed, plus LOOKAHEAD_MARGIN_M."""
+    speed = max(0.0, float(speed_mps))
+    return (
+        speed * speed / (2.0 * LOOKAHEAD_BRAKE_MPS2)
+        + speed * LOOKAHEAD_LATENCY_S
+        + LOOKAHEAD_MARGIN_M
+    )
 
 
 def ego_waypoints(plan, spacing_m: float = 4.0, max_vertical_m: float = 3.0):
@@ -210,6 +249,7 @@ class EgoRoute:
         stall_s: float = 20.0,
         progress_m: float = 0.5,
         settled_arrival_m: float | None = None,
+        scouting: bool = False,
     ) -> None:
         if not waypoints:
             raise ValueError("an EGO route needs at least one waypoint")
@@ -223,6 +263,15 @@ class EgoRoute:
         # EGO waiting for the final goal this close, the drone settled, is
         # arrival too (see the module docstring); None: arrival_m only.
         self.settled_arrival_m = settled_arrival_m
+        # A scouting route (see the module docstring): arrival on EGO's
+        # completion within arrival_m, and where EGO stopped short within
+        # arrival_m + STOPPED_SHORT_MARGIN_M.
+        self.scouting = scouting
+        self._stopped_since: float | None = None
+        self._stopped_best = math.inf
+        # The next route has been asked for while this one is flown
+        # (adapters/adapter_sim/drone_bridge.py lookahead_route): once.
+        self.lookahead_requested = False
         self.plan_timeout_s = plan_timeout_s
         self.stall_s = stall_s
         self.progress_m = progress_m
@@ -337,11 +386,15 @@ class EgoRoute:
         if self._best is None or distance <= self._best - self.progress_m:
             self._best, self._best_at = distance, now
         if self.is_final():
-            if distance <= self.arrival_m:
+            ego_done = state == EGO_WAITING and self._taken
+            if distance <= self.arrival_m and (ego_done or not self.scouting):
                 self._event("arrival_0_5m", distance)
                 return ARRIVED
             if self._stopped_short_within(distance, state, speed_mps):
                 self._event("arrival_d2", distance)
+                return ARRIVED
+            if self._stopped_short_for(now, distance, ego_done, speed_mps):
+                self._event("arrival_stopped_short", distance)
                 return ARRIVED
         else:
             following = self.waypoints[self.index + 1]
@@ -384,7 +437,28 @@ class EgoRoute:
             and speed_mps < EGO_SETTLED_MPS
         )
 
+    def _stopped_short_for(self, now, distance, ego_done, speed_mps) -> bool:
+        """A scouting route's EGO is done with its final goal within
+        arrival_m + STOPPED_SHORT_MARGIN_M, and the drone, settled, has come
+        no closer for STOPPED_SHORT_S."""
+        if not (
+            self.scouting
+            and ego_done
+            and distance <= self.arrival_m + STOPPED_SHORT_MARGIN_M
+            and speed_mps is not None
+            and speed_mps < EGO_SETTLED_MPS
+        ):
+            self._stopped_since = None
+            return False
+        if (
+            self._stopped_since is None
+            or distance < self._stopped_best - STOPPED_SHORT_PROGRESS_M
+        ):
+            self._stopped_since, self._stopped_best = now, distance
+        return now - self._stopped_since >= STOPPED_SHORT_S - 1e-9
+
     def _restart_goal(self, now: float) -> None:
+        self._stopped_since = None
         self._short_seen_at = None
         self._wait_kind = None
         self._goal_sent_at = now

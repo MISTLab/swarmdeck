@@ -488,3 +488,124 @@ def test_arrival_branch_and_actual_target_are_observable(distance, speed, branch
         "distance_m": pytest.approx(distance),
         "final": branch != "intermediate",
     }
+
+
+# Lane drone-smooth: a scouting route is never braked at 0.5 m mid-trajectory
+# (the adapter's hold was a hard stop, 44 of 92 such arrivals in the SubT
+# session), and EGO stopped short within 2 m arrives without the 3 s re-send
+# (34 re-sends at a median 1.2 m).
+
+
+def scouting_route(*points, **kwargs):
+    return EgoRoute(
+        points or ((5.0, 0.0, 1.0),),
+        "robot_4/odom",
+        0.0,
+        settled_arrival_m=EGO_NO_REPLAN_M,
+        scouting=True,
+        **kwargs,
+    )
+
+
+def test_a_scouting_route_lets_ego_finish_its_trajectory_within_half_a_metre():
+    r = scouting_route()
+    assert r.observe(0.2, (0.0, 0.0, 1.0), "EXEC_TRAJ", speed_mps=1.0) == CONTINUE
+    # Within 0.5 m and still executing: EGO decelerates to its goal itself.
+    assert r.observe(1.0, (4.7, 0.0, 1.0), "EXEC_TRAJ", speed_mps=0.8) == CONTINUE
+    assert r.observe(1.2, (4.8, 0.0, 1.0), "REPLAN_TRAJ", speed_mps=0.6) == CONTINUE
+    assert r.last_event is None
+    # EGO's own completion is the arrival, whatever the drone's speed.
+    assert r.observe(1.5, (4.9, 0.0, 1.0), "WAIT_TARGET", speed_mps=0.4) == ARRIVED
+    assert r.last_event["branch"] == "arrival_0_5m"
+
+
+def test_an_operator_route_still_arrives_at_half_a_metre_while_executing():
+    r = EgoRoute(((5.0, 0.0, 1.0),), "robot_4/odom", 0.0)
+    assert r.observe(0.2, (0.0, 0.0, 1.0), "EXEC_TRAJ") == CONTINUE
+    assert r.observe(1.0, (4.7, 0.0, 1.0), "EXEC_TRAJ") == ARRIVED
+
+
+def test_ego_stopped_short_within_two_metres_arrives_without_a_resend():
+    r = scouting_route()
+    assert r.observe(0.2, (0.0, 0.0, 1.0), "EXEC_TRAJ", speed_mps=1.0) == CONTINUE
+    # EGO's trajectory ended 1.4 m short; the drone is still settling.
+    assert r.observe(1.0, (3.6, 0.0, 1.0), "WAIT_TARGET", speed_mps=0.3) == CONTINUE
+    # Settled, no progress: the window starts.
+    assert r.observe(1.2, (3.6, 0.0, 1.0), "WAIT_TARGET", speed_mps=0.05) == CONTINUE
+    assert r.observe(1.6, (3.61, 0.0, 1.0), "WAIT_TARGET", speed_mps=0.05) == (CONTINUE)
+    assert r.observe(1.7, (3.61, 0.0, 1.0), "WAIT_TARGET", speed_mps=0.05) == ARRIVED
+    assert r.last_event["branch"] == "arrival_stopped_short"
+    assert r.last_event["distance_m"] == pytest.approx(1.39)
+    assert r.resends == 0
+
+
+def test_progress_restarts_the_stopped_short_window():
+    r = scouting_route()
+    r.observe(0.2, (0.0, 0.0, 1.0), "EXEC_TRAJ", speed_mps=1.0)
+    assert r.observe(1.0, (3.2, 0.0, 1.0), "WAIT_TARGET", speed_mps=0.1) == CONTINUE
+    # Creeping closer (0.1 m) restarts it.
+    assert r.observe(1.4, (3.3, 0.0, 1.0), "WAIT_TARGET", speed_mps=0.1) == CONTINUE
+    assert r.observe(1.8, (3.3, 0.0, 1.0), "WAIT_TARGET", speed_mps=0.1) == CONTINUE
+    assert r.observe(1.9, (3.3, 0.0, 1.0), "WAIT_TARGET", speed_mps=0.1) == ARRIVED
+
+
+@pytest.mark.parametrize(
+    "why, position, state, current, speed",
+    [
+        ("beyond 2 m", (2.9, 0.0, 1.0), "WAIT_TARGET", True, 0.0),
+        ("still executing", (3.6, 0.0, 1.0), "EXEC_TRAJ", True, 0.0),
+        ("another goal's state", (3.6, 0.0, 1.0), "WAIT_TARGET", False, 0.0),
+        ("speed unknown", (3.6, 0.0, 1.0), "WAIT_TARGET", True, None),
+        ("still moving", (3.6, 0.0, 1.0), "WAIT_TARGET", True, 0.3),
+    ],
+)
+def test_stopped_short_needs_ego_done_the_drone_settled_and_within_two_metres(
+    why, position, state, current, speed
+):
+    r = scouting_route()
+    r.observe(0.2, (0.0, 0.0, 1.0), "EXEC_TRAJ", speed_mps=1.0)
+    for now in (1.0, 1.5, 2.0, 2.5):
+        assert r.observe(now, position, state, current, speed) == CONTINUE, why
+
+
+def test_a_scouting_goal_beyond_two_metres_is_still_resent():
+    r = scouting_route()
+    r.observe(0.2, (0.0, 0.0, 1.0), "EXEC_TRAJ", speed_mps=1.0)
+    assert r.observe(1.0, (2.5, 0.0, 1.0), "WAIT_TARGET", speed_mps=0.0) == CONTINUE
+    assert r.observe(4.0, (2.5, 0.0, 1.0), "WAIT_TARGET", speed_mps=0.0) == NEXT
+    assert r.resends == 1
+
+
+def test_an_operator_goal_stopped_short_is_resent_not_arrived():
+    r = EgoRoute(((5.0, 0.0, 1.0),), "robot_4/odom", 0.0)
+    r.observe(0.2, (0.0, 0.0, 1.0), "EXEC_TRAJ", speed_mps=1.0)
+    assert r.observe(1.0, (3.6, 0.0, 1.0), "WAIT_TARGET", speed_mps=0.0) == CONTINUE
+    assert r.observe(4.0, (3.6, 0.0, 1.0), "WAIT_TARGET", speed_mps=0.0) == NEXT
+
+
+def test_stopped_short_applies_to_the_final_goal_only():
+    r = scouting_route((5.0, 0.0, 1.0), (9.0, 0.0, 1.0))
+    r.observe(0.2, (0.0, 0.0, 1.0), "EXEC_TRAJ", speed_mps=1.0)
+    for now in (1.0, 1.5, 2.0):
+        assert r.observe(now, (3.4, 0.0, 1.0), "WAIT_TARGET", speed_mps=0.0) == (
+            CONTINUE
+        )
+
+
+def test_the_lookahead_covers_braking_and_the_next_plans_latency():
+    """Lane drone-smooth: the next MGG route is asked for while the drone
+    can still receive it before it has to brake: braking from the current
+    speed at the platform's 3 m/s^2, plus the planning latency flown at that
+    speed (MGG's replan p90 0.49 s, the reservation settle 0.15 s, EGO's
+    replan and the ticks: 0.8 s), plus a margin."""
+    from adapters.ego_route import (
+        LOOKAHEAD_BRAKE_MPS2,
+        LOOKAHEAD_LATENCY_S,
+        LOOKAHEAD_MARGIN_M,
+        lookahead_distance_m,
+    )
+
+    assert LOOKAHEAD_BRAKE_MPS2 == 3.0 and LOOKAHEAD_LATENCY_S == 0.8
+    assert lookahead_distance_m(0.0) == pytest.approx(LOOKAHEAD_MARGIN_M)
+    assert lookahead_distance_m(1.5) == pytest.approx(0.375 + 1.2 + 0.5)
+    assert lookahead_distance_m(3.0) == pytest.approx(1.5 + 2.4 + 0.5)
