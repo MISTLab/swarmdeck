@@ -1061,6 +1061,7 @@ class MggExploration:
             if not self.active or getattr(self, "teleop_paused", False):
                 return
             self.teleop_paused = True
+            self._clear_route_continuity()
             self._plan_request_epoch = getattr(self, "_plan_request_epoch", 0) + 1
             self._teleop_paused_at = time.monotonic()
             self._teleop_last_packet_at = self._teleop_paused_at
@@ -2031,7 +2032,7 @@ class MggExploration:
         return True
 
     def on_status(self, message):
-        if self._continuity_fenced() or getattr(self, "teleop_paused", False):
+        if getattr(self, "teleop_paused", False):
             return
         if getattr(self, "pad_retry_pause_until", None) is not None:
             return
@@ -2044,6 +2045,12 @@ class MggExploration:
         except (ValueError, TypeError, KeyError):
             return
         if stamp < self.started_ns or not self.started_ns:
+            return
+        if self._continuity_fenced():
+            if state in ("complete", "blocked"):
+                # A cancellation fences paths, not PCI's terminal answer.
+                # Apply it after draining and after the current route ends.
+                self.terminal_status_ahead = message
             return
         if state == "planning_blocked":
             self._recover_blocked_planner(time.monotonic())
@@ -2421,8 +2428,6 @@ class MggExploration:
         if self.continuation is not None:
             self.continuation = None
             self._drop_continuation(self.generation, "lookahead request retired")
-        self.planner_ended_ahead = False
-        self.terminal_status_ahead = None
         client = getattr(self, "cancel_planning_client", None)
         try:
             if client is None or not client.service_is_ready():
@@ -2486,6 +2491,10 @@ class MggExploration:
             and now >= self.continuity_drain_until
         ):
             self.continuity_drain_until = None
+            if self.executing_plan is None and self._planner_ended_during_route(
+                self.completed_goal_generation
+            ):
+                return
             self._issue_deferred_replan()
 
     def _lookahead_tick(self):
@@ -2580,8 +2589,8 @@ class MggExploration:
         """MGG ended exploration while the route that just ended was flown
         (its empty path, its terminal status, answering a lookahead): the
         session ends as MGG said, not by a replan MGG would refuse."""
-        if self.lookahead is not None:
-            return False  # Its terminal answer also needs both deliveries.
+        if self._continuity_fenced() or self.lookahead is not None:
+            return False  # Wait for cancellation drain or both deliveries.
         asked, self.asked_ahead = self.asked_ahead, False
         ended, status = self.planner_ended_ahead, self.terminal_status_ahead
         self.planner_ended_ahead, self.terminal_status_ahead = False, None

@@ -2550,6 +2550,8 @@ class DroneBridge(RobotBridge):
                     or self._retreat.active
                 ):
                     return None
+            connector_refusal = None
+            if objective == "explore":
                 # Planning and reservation settle happen while the drone
                 # moves. Validate the connection to the first actual EGO
                 # waypoint after band/clearance adjustments, not just MGG's
@@ -2567,11 +2569,12 @@ class DroneBridge(RobotBridge):
                 )
                 if crossing is not None:
                     connector_refusal = (
-                        "handover connection violates departure/clearance budget"
+                        "live connection violates departure/clearance budget"
                     )
                     self._record_wall_refusal(
-                        self._point_along(connection, crossing), "handover connection"
+                        self._point_along(connection, crossing), "live connection"
                     )
+            if continues is not None:
                 why, counter = (
                     refusal or unflown or connector_refusal,
                     "continuations_refused",
@@ -2594,6 +2597,8 @@ class DroneBridge(RobotBridge):
                         "under way ends normally"
                     )
                     return False
+            if connector_refusal is not None and unflown is None:
+                unflown = "route refused before flight: " + connector_refusal
             if refusal is not None:
                 self.goal = None
                 self.planned_path = []
@@ -2978,15 +2983,20 @@ class DroneBridge(RobotBridge):
             ),
         )
 
-    def _ground_under(self, x: float, y: float, z: float) -> float | None:
+    def _ground_under(
+        self, x: float, y: float, z: float, *, local_only: bool = False
+    ) -> float | None:
         """The ground under a scouting goal at (x, y, z): the remembered
         top there if it lies below the goal's underside (a top above it is
         a floor the goal is under, not its ground); otherwise the level the
         drone is on (after flying down a shaft, not the take-off floor), and
-        before any level is known, the ground it took off from."""
+        before any level is known, the ground it took off from. NAVIGATE
+        uses local_only to forbid either remote-floor fallback."""
         top = self.ground.top(x, y)
         if top is not None and top <= z - self.flight_config.base_height_m:
             return top
+        if local_only:
+            return None
         if self._level_ground is not None:
             return self._level_ground
         return self.supervisor.takeoff_ground_z
@@ -3631,13 +3641,13 @@ class DroneBridge(RobotBridge):
         corners = [math.hypot(x, y) for x, y in self.cfg.get("footprint", ())]
         return max(corners) if corners else self.flight_config.footprint_radius_m
 
-    def _goal_height_band(self, x, y, z):
+    def _goal_height_band(self, x, y, z, *, local_only=False):
         """(low, high, beside_wall) for base_link at a goal at (x, y), about
         height z: the height band over the ground there, less the 0.15 m
         margins, and below any obstacle cell touching the footprint; None
         without ground. `beside_wall`: the cell capping `high` belongs to a
         wall standing on that floor, not to an overhead obstacle."""
-        ground = self._ground_under(x, y, z)
+        ground = self._ground_under(x, y, z, local_only=local_only)
         if ground is None:
             return None
         low, high = self._base_height_band()
@@ -3675,10 +3685,10 @@ class DroneBridge(RobotBridge):
         return low, high, beside_wall
 
     def _navigate_goal_z(self, goal) -> float:
-        """The height a navigate endpoint is flown at: its z (the drone's
-        own without one) held into the safe band at its xy, by the camera
-        goals' rules. ValueError when there is none, or when the goal is not
-        in the drone's navigation frame, where its maps are."""
+        """Clamp over mapped ground at the endpoint, never the drone's floor.
+        Without ground there, only an explicit 3-D altitude may go to MGG
+        for body certification. A 2-D click is refused, not guessed.
+        """
         frame = str(goal.get("frame_id") or self.navigation_frame).lstrip("/")
         if frame != str(self.navigation_frame).lstrip("/"):
             raise ValueError(f"drone goal in frame {frame!r}, not its navigation frame")
@@ -3686,8 +3696,17 @@ class DroneBridge(RobotBridge):
         z = float(goal["z"]) if "z" in goal else float(self.map_pose()["z"])
         if not all(math.isfinite(v) for v in (x, y, z)):
             raise ValueError(NO_SAFE_HEIGHT_AT_GOAL)
-        band = self._goal_height_band(x, y, z)
-        if band is None or not all(math.isfinite(v) for v in band[:2]):
+        band = self._goal_height_band(x, y, z, local_only=True)
+        if band is None:
+            # An explicit 3-D endpoint supplies its own altitude. MGG must
+            # certify the goal body; an unseen column is not a local floor.
+            if "z" in goal:
+                return z
+            raise ValueError(
+                "no mapped ground or free space at that point yet; "
+                "explore closer or pick a mapped point"
+            )
+        if not all(math.isfinite(v) for v in band[:2]):
             raise ValueError(NO_SAFE_HEIGHT_AT_GOAL)
         low, high, _beside_wall = band
         if low > high:
@@ -3721,7 +3740,7 @@ class DroneBridge(RobotBridge):
         except ValueError as exc:
             self.supervisor._alert("objective_refused", "warn", str(exc))
             raise
-        requested = float(goal["z"])
+        requested = float(goal.get("z", self.map_pose()["z"]))
         if abs(z - requested) > NAVIGATE_CLAMP_LOG_M:
             self.node.get_logger().info(
                 f"[{self.id}] navigate endpoint at ({goal['x']:.2f}, "

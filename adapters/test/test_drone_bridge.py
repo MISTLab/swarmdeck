@@ -2562,19 +2562,25 @@ def test_a_drone_navigate_endpoint_without_a_safe_height_is_refused_before_claim
     else:
         # Beyond the observed floor, and no level known: no ground there.
         bridge._level_ground = None
-        goal = {"x": 20.0, "y": 0.0, "z": 1.5, "yaw": 0.0}
+        goal = {"x": 20.0, "y": 0.0, "yaw": 0.0}
     navigate(goal)
     assert len(requests) == 1, "a refused goal must not reach MGG"
     assert bridge._goal_generation == generation and bridge._goal_handle is route
     assert bridge.nav_status == "active"
+    reason = (
+        "no safe height at the goal"
+        if cause == "low_ceiling"
+        else "no mapped ground or free space at that point yet; "
+        "explore closer or pick a mapped point"
+    )
     assert any(
-        "Objective refused: no safe height at the goal" in call.args[0]
+        f"Objective refused: {reason}" in call.args[0]
         for call in bridge.node.get_logger().warning.call_args_list
     )
     assert {
         "code": "objective_refused",
         "level": "warn",
-        "message": "no safe height at the goal",
+        "message": reason,
     } in bridge.state()["flight"]["alerts"]
 
 
@@ -8120,3 +8126,49 @@ def test_zero_drive_release_and_stop_are_never_refused_when_not_flying(
     assert moving[-1]["outcome"] == "refused"
     assert "teleop requires stable flight" in moving[-1]["reason"]
     assert bridge._teleop_command is None
+
+
+@pytest.mark.parametrize("explicit_z", [None, 8.0])
+def test_navigate_90m_away_never_borrows_ground_under_drone(
+    drone_module, sim_module, monkeypatch, explicit_z
+):
+    bridge, requests, _current, navigate = flying_drone_with_objective_planner(
+        drone_module, sim_module, monkeypatch
+    )
+    bridge.supervisor._ground_z = 0.0
+    goal = {"x": 90.0, "y": 0.0, "yaw": 0.0}
+    if explicit_z is not None:
+        goal["z"] = explicit_z
+    navigate(goal)
+    if explicit_z is None:
+        assert not requests
+        assert "no mapped ground or free space at that point yet" in str(
+            bridge.node.get_logger().warning.call_args_list
+        )
+    else:
+        assert len(requests) == 1
+        assert requests[0].goal.position.z == pytest.approx(explicit_z)
+
+
+def test_2d_navigate_replan_does_not_turn_current_altitude_into_explicit_height(
+    drone_module, sim_module, monkeypatch
+):
+    def respond(request, count):
+        if count == 1:
+            from adapters.landing_ground import GroundPatchMap
+            from adapters.test.test_objective_planning import Response, response_for
+
+            bridge.ground = GroundPatchMap()
+            stale = response_for(request)
+            stale.status = Response.STALE_REVISION
+            return stale
+        return None
+
+    bridge, requests, _current, navigate = flying_drone_with_objective_planner(
+        drone_module, sim_module, monkeypatch, respond
+    )
+    navigate({"x": 2.0, "y": 0.0, "yaw": 0.0})
+    assert len(requests) == 1
+    assert bridge.nav_status == "failed"
+    state = bridge.objective_planner.decorate_state({"nav_status": "failed"})
+    assert "no mapped ground or free space" in state["nav_failure_reason"]

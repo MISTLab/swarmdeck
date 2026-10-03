@@ -255,6 +255,7 @@ class MggObjectivePlanning:
             if transform is None:
                 raise ValueError("objective has no navigation transform")
             resolved.update(navigation_goal(component_goal, transform))
+        explicit_height = "z" in resolved and resolved.get("_height_explicit", True)
         if "z" not in resolved:
             # A 2-D goal has no absolute floor selection. Seed ground projection
             # from the robot's current altitude, not the odometry origin.
@@ -276,7 +277,13 @@ class MggObjectivePlanning:
         resolved["frame_id"] = self.frame
         hook = getattr(self.bridge, "flight_navigate_goal", None)
         if objective == "navigate" and callable(hook):
+            # Do not present a synthesized current altitude as a 3-D click.
+            if not explicit_height:
+                resolved.pop("z")
             resolved = hook(resolved)
+            # Requalification may receive this resolved goal again. Preserve
+            # whether its altitude came from the operator, not our clamp.
+            resolved["_height_explicit"] = explicit_height
         return resolved
 
     def _navigation_to_planning(self, current, authority):

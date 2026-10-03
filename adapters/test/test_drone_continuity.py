@@ -871,3 +871,73 @@ def test_handover_connector_obeys_departure_rule(
     else:
         assert result is False and len(rig.goals()) == 1
         assert bridge._goal_handle is route
+
+
+@pytest.mark.parametrize("leaves_wall", [False, True])
+def test_ordinary_route_checks_live_connector(
+    drone_module, sim_module, monkeypatch, leaves_wall
+):
+    from adapters.test.test_drone_bridge import beside_a_pillar, scouting_route
+
+    rig = continuity_rig(drone_module, sim_module, monkeypatch)
+    bridge = rig.bridge
+    beside_a_pillar(bridge)
+    plan = (
+        scouting_route((0.5, -1, 1.3), (0.5, -5, 1.3))
+        if leaves_wall
+        else scouting_route((5, -3, 1.3), (5, 3, 1.3))
+    )
+    bridge.follow_path(plan)
+    assert len(rig.goals()) == int(leaves_wall)
+    assert bridge.nav_status == ("active" if leaves_wall else "failed")
+    if not leaves_wall:
+        assert bridge._nav_failure_reason.startswith("route refused before flight")
+
+
+@pytest.mark.parametrize("state", ["complete", "blocked"])
+@pytest.mark.parametrize("delivery", ["before_fence", "during_fence", "after_arrival"])
+def test_terminal_answer_survives_lookahead_fence(
+    drone_module, sim_module, monkeypatch, state, delivery
+):
+    rig = continuity_rig(drone_module, sim_module, monkeypatch)
+    explorer, replans = explore(rig, monkeypatch)
+    first_route(rig, explorer)
+    step(rig, explorer, 3.4)
+    message = SimpleNamespace(
+        data=json.dumps(
+            {"stamp_ns": 3_000_000_000, "state": state, "reason": "MGG answer"}
+        )
+    )
+    if delivery == "before_fence":
+        explorer.on_status(message)
+    replans[0].set_result(SimpleNamespace(success=False, message="refused"))
+    if delivery == "during_fence":
+        explorer.on_path(mgg_path(3))
+        explorer.on_status(message)
+    assert explorer.active
+    step(rig, explorer, 4.9, speed=0.1, state="WAIT_TARGET")
+    if delivery == "after_arrival":
+        explorer.on_status(message)
+    rig.clock[0] += 1.1
+    explorer.tick()
+    assert not explorer.active and explorer.status == state
+    assert explorer.end[:2] == (state, "MGG answer")
+    assert len(replans) == 1
+
+
+def test_teleop_pause_retires_lookahead_before_fresh_resume(
+    drone_module, sim_module, monkeypatch
+):
+    rig = continuity_rig(drone_module, sim_module, monkeypatch)
+    explorer, replans = explore(rig, monkeypatch)
+    first_route(rig, explorer)
+    step(rig, explorer, 3.4)
+    explorer.pause_for_teleop()
+    replans[0].set_result(SimpleNamespace(success=True, message=""))
+    rig.clock[0] += 3.1
+    explorer.tick()
+    assert explorer.lookahead is None
+    assert not explorer.teleop_paused
+    assert explorer.start_client.call_async.call_count == 2
+    explorer.on_path(mgg_path(4, 3.4, 7.4))
+    assert len(rig.goals()) == 2
