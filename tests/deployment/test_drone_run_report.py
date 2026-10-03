@@ -659,12 +659,17 @@ def test_a_good_run_raises_no_flags():
                 "failed_sites",
                 "arrival_d2",
                 "arrival_0_5m",
+                "arrival_stopped_short",
                 "intermediate",
                 "ego_resends",
                 "ego_handshake_resends",
                 "ego_session_resends",
                 "ego_restarts",
                 "scouting_exclusion_publications",
+                "lookahead_requests",
+                "continuations",
+                "continuations_refused",
+                "continuations_same_target",
             )
         },
         "min_wall_clearance_m": None,
@@ -1030,3 +1035,67 @@ def test_reads_archived_wall_refusal_evidence_when_present(tmp_path):
     assert result["events"] == 1 and result["archive_dropped"] == 3
     assert result["malformed"] == 2
     assert result["min_offender_distance_m"] == 0.18
+
+
+# ------------------------------------------- lane drone-smooth: stop-and-go
+
+
+def scouting(t, x, status="exploring", state_name="flying", z=1.3):
+    record = state(t, "robot_4", x, flight(state_name))
+    record["exploration_status"] = status
+    record["pose"]["z"] = z
+    return record
+
+
+def test_time_below_0_2_mps_while_exploring_is_measured_per_stop():
+    """The stop-and-go between scouting routes (lane drone-smooth): each
+    stretch the drone, flying and exploring, moved slower than 0.2 m/s."""
+    run = [
+        scouting(0.0, 0.0),
+        scouting(1.0, 1.0),
+        scouting(2.0, 2.0),
+        # Stopped 1.5 s between two routes.
+        scouting(2.5, 2.02),
+        scouting(3.0, 2.03),
+        scouting(3.5, 2.04),
+        scouting(4.5, 3.0),
+        # A climb is motion too.
+        scouting(5.5, 3.0, z=2.3),
+        # Stopped again, 1 s.
+        scouting(6.0, 3.0, z=2.3),
+        scouting(6.5, 3.0, z=2.3),
+        scouting(7.5, 4.0, z=2.3),
+        # Hovering while exploration is blocked, then landed: not counted.
+        scouting(8.5, 4.0, status="blocked", z=2.3),
+        scouting(20.0, 4.0, status="blocked", z=2.3),
+        scouting(30.0, 4.0, state_name="landed", z=0.1),
+        scouting(40.0, 4.0, state_name="landed", z=0.1),
+    ]
+    stops = report.exploring_stops(run, "robot_4")
+    assert stops["below_0_2_mps_s"] == pytest.approx(2.5)
+    assert stops["stops"] == 2
+    assert stops["median_stop_s"] == pytest.approx(1.25)
+    assert stops["longest_stop_s"] == pytest.approx(1.5)
+    assert stops["exploring_s"] == pytest.approx(7.5)
+    assert judge(run)["exploring_stops"] == stops
+
+
+def test_route_continuity_counters_are_reported():
+    run = good_run()
+    run[3]["flight"].update(continuations=0, lookahead_requests=0)
+    run.append(
+        state(
+            600,
+            "robot_4",
+            40.0,
+            {
+                **flight("flying"),
+                "continuations": 7,
+                "lookahead_requests": 9,
+                "arrival_stopped_short": 2,
+            },
+        )
+    )
+    result = judge(run)
+    assert result["continuations"] == 7
+    assert result["lookahead_requests"] == 9
