@@ -7,13 +7,14 @@ This page describes the interfaces and commands that are current on
 root. They describe the checked-in launcher and Compose files; physical robot
 profiles have additional sensor, ROS-domain and calibration requirements.
 
-## Integration deployment hold (sd-integ2)
+## MGG terrain authority (sd-integ2)
 
-**MGG pin pending: mgg-integ2 is in a fix round after a BLOCK.** The adapter's
-terrain segment veto is removed by operator decision. This depends on the
-mgg-integ2 sent-path terrain certifier; **do not deploy this branch with the
-current MGG pin `0190f7b019f60b2220d1953c949d312ba7b479a0`**. Pin an approved
-fixed MGG before deploying. EGO remains at
+The adapter's terrain segment veto is removed by operator decision: MGG is the
+terrain authority for the paths it sends. This depends on MGG's sent-path
+terrain certifier (one sliding-window step-and-grade rule at native spacing,
+lane mgg-integ2), pinned here at MGG
+`9494a98c4e47bd341bb9859ab2d604c415aba1b8`. Never deploy this adapter with an
+MGG older than that. EGO remains at
 `d4d31d858da71a7c69eca506858c3aa5582160ab`.
 
 Drone NAVIGATE never borrows the floor under the drone for an unmapped endpoint.
