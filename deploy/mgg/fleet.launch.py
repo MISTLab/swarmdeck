@@ -87,11 +87,7 @@ def aerial_overrides(spec, drone, sensor_overrides, bounds_min, bounds_max):
     `drone` is the session's DroneConfig, as the adapter resolves it: MGG's
     home for a drone that starts landed is its take-off height over the
     pad, where the take-off climbs to and Return Home flies back to.
-    `aerial_peer_margin_m`: EGO's inflation plus its occupied-start
-    tolerance, kept around and over the ground peers the adapter publishes
-    on aerial_peer_bodies (adapters/peer_coordination.py)."""
-    from adapters.drone_config import AERIAL_PEER_MARGIN_M
-
+    """
     return {
         "RobotParams.type": "kAerialRobot",
         "PlanningParams.v_max": spec.flight.cruise_mps,
@@ -99,7 +95,6 @@ def aerial_overrides(spec, drone, sensor_overrides, bounds_min, bounds_max):
         "PlanningParams.yaw_rate_max": spec.flight.max_yaw_rate_rps,
         "PlanningParams.nearest_range_z": AERIAL_NEAREST_RANGE_Z_M,
         "aerial_home_height_m": drone.takeoff_height_m,
-        "aerial_peer_margin_m": AERIAL_PEER_MARGIN_M,
         "SensorParams.VLP16.center_offset": [spec.lidar_x, 0.0, spec.lidar_z],
         **sensor_overrides,
         "BoundedSpaceParams.Global.min_val": bounds_min,
@@ -186,7 +181,6 @@ def generate_launch_description():
     sys.path.insert(0, str(here.resolve().parents[1]))
     from adapters.drone_config import DroneConfig, mgg_aerial_box_side_m
     from swarmdeck_sim.scenario.spawn_fleet import (
-        MGG_PEER_BODY_RADIUS_M,
         MGG_SIZE_EXTENSION_M,
         robot_lidar_spec,
         robot_types,
@@ -287,7 +281,6 @@ def generate_launch_description():
         # from the peer bodies it is handed as a ground robot's does. The
         # adapter's peer separation monitor derives a ground robot's stopping
         # gap from it (spawn_fleet.MGG_PEER_*).
-        overrides["peer_body_radius_m"] = MGG_PEER_BODY_RADIUS_M
         overrides["RobotParams.size_extension"] = [size_extension] * 3
         nodes += module.robot_nodes(
             robot,

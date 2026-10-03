@@ -753,17 +753,14 @@ def test_adapter_reach_covers_mgg_radius_and_the_largest_footprint(launch_module
     assert terrain_exclusions.DEFAULT_NO_GO_REACH_M >= radius + half_diagonal
 
 
-def test_sim_planners_pin_the_peer_clearance_the_adapter_monitor_derives(
+def test_sim_planners_drop_peer_discs_but_keep_monitor_clearance(
     launch_module, monkeypatch, tmp_path
 ):
-    """MGG keeps a route peer_body_radius_m plus half the planning box from a
-    peer's centre. The adapter's peer separation monitor derives its gap
-    margin from that clearance (adapters/peer_separation.py), so both come
-    from one pair of constants in the platform table."""
+    """Dropping planner overlays does not retune the safety monitor's gap."""
     fleet_module = load_fleet_launch(monkeypatch, tmp_path, "mgg_peer_clearance")
     from swarmdeck_sim.scenario import spawn_fleet
 
-    assert spawn_fleet.MGG_PEER_BODY_RADIUS_M == 0.6  # planner_node.h default
+    assert spawn_fleet.MGG_PEER_BODY_RADIUS_M == 0.6  # retained monitor clearance
     assert spawn_fleet.MGG_SIZE_EXTENSION_M == MGG_SIM_SIZE_EXTENSION_M
     planners = [
         node.parameters[-1]
@@ -772,7 +769,7 @@ def test_sim_planners_pin_the_peer_clearance_the_adapter_monitor_derives(
     ]
     assert len(planners) == 2
     for overrides in planners:
-        assert overrides["peer_body_radius_m"] == spawn_fleet.MGG_PEER_BODY_RADIUS_M
+        assert "peer_body_radius_m" not in overrides
         assert overrides["RobotParams.size_extension"] == pytest.approx(
             [spawn_fleet.MGG_SIZE_EXTENSION_M] * 3
         )
@@ -884,7 +881,7 @@ def test_a_drones_planner_pins_the_same_peer_clearance_as_the_ground_ones(
         monkeypatch, tmp_path, "mgg_drone_peer_clearance"
     )
     for planner in (ground, drone):
-        assert planner["peer_body_radius_m"] == spawn_fleet.MGG_PEER_BODY_RADIUS_M
+        assert "peer_body_radius_m" not in planner
     assert ground["RobotParams.size_extension"] == pytest.approx(
         [spawn_fleet.MGG_SIZE_EXTENSION_M] * 3
     )
@@ -1124,24 +1121,15 @@ def test_sim_reverse_departures_match_the_controller(
             assert reach >= tolerance
 
 
-def test_a_drones_planner_keeps_egos_margin_over_ground_peers(
+def test_planners_do_not_configure_peer_collision_overlays(
     launch_module, monkeypatch, tmp_path
 ):
-    """diag-drone4 §5 D3: MGG planned the drone 0.0 m over a parked Spot, EGO
-    required 0.25 m of inflation plus its 0.1 m start tolerance, and three
-    of four occupied starts followed. The drone's planner keeps that margin
-    around and over the aerial peer bodies its adapter publishes."""
-    from adapters.drone_config import AERIAL_PEER_MARGIN_M
-
-    _module, (ground, drone) = load_drone_fleet_launch(
-        monkeypatch, tmp_path, "mgg_drone_aerial_peer_margin"
+    _module, planners = load_drone_fleet_launch(
+        monkeypatch, tmp_path, "mgg_no_peer_overlays"
     )
-    # Peer bodies are not part of the wall budget: the margin stays 0.35 m
-    # (EGO's former 0.25 m inflation plus its 0.1 m executing tolerance),
-    # explicit, whatever EGO's inflation now derives to (lane drone-door).
-    assert drone["aerial_peer_margin_m"] == pytest.approx(0.35)
-    assert AERIAL_PEER_MARGIN_M == 0.35
-    assert "aerial_peer_margin_m" not in ground
+    for planner in planners:
+        assert "peer_body_radius_m" not in planner
+        assert "aerial_peer_margin_m" not in planner
 
 
 def test_the_one_clearance_budget_drives_every_layer(

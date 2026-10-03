@@ -343,7 +343,7 @@ def process_environment(
         EXPLORE_SECONDS=str(spec["explore"]),
         SWARMDECK_ROBOT_COUNT=str(spec["robot_count"]),
         SWARMDECK_PEER_NAMES=json.dumps(spec["robot_names"], separators=(",", ":")),
-        SWARMDECK_PEER_BODY_MASK="true" if platforms else "false",
+        SWARMDECK_PEER_BODY_MASK="false",
         SWARMDECK_PEER_PLATFORMS=json.dumps(
             platforms, separators=(",", ":"), sort_keys=True
         ),
