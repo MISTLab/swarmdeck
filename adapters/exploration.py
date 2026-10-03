@@ -751,7 +751,13 @@ class MggExploration:
                 self.warn(response.message or f"MGG rejected {request_kind}")
                 self.stop(status="blocked" if request_kind == "replan" else "stopped")
                 return
-            if recovery and self.executing_plan is None:
+            if (
+                recovery
+                and self.executing_plan is None
+                and self.controller_replan_due == math.inf
+            ):
+                # A rejected segment or blocked status can precede this Trigger
+                # acknowledgement. Preserve its already-scheduled next attempt.
                 self.awaiting_replan_path = True
             if self.replan_requested_generation == generation:
                 requested_recovery = self.replan_requested_recovery

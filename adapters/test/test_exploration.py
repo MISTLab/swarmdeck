@@ -3127,3 +3127,31 @@ def test_path_racing_planner_backout_is_not_executed_from_stale_pose():
     bridge.follow_path.assert_not_called()
     explorer.on_path(path(stamp=3))
     bridge.follow_path.assert_called_once()
+
+
+@pytest.mark.parametrize("answer", ["segment", "planning_blocked"])
+def test_replan_answer_before_trigger_ack_preserves_scheduled_recovery(answer):
+    bridge, explorer = rig()
+    bridge._route_progress_pose.return_value = {"x": 1.0, "y": 2.0}
+    bridge.begin_zone_escape.return_value = False
+    _start_with_path(explorer)
+    bridge.nav_status = "failed"
+    explorer.tick()
+    first_request = explorer.replan_client.call_async.return_value
+    assert explorer.controller_replan_attempts == 1
+    if answer == "segment":
+        explorer.on_path(path(stamp=3, points=[(0, 0, 0), (0.1, 0, 0.2)]))
+    else:
+        explorer.on_status(
+            NS(
+                data=json.dumps(
+                    {"stamp_ns": 3_000_000_000, "state": "planning_blocked"}
+                )
+            )
+        )
+    first_request.set_result(NS(success=True))
+    assert not explorer.awaiting_replan_path
+    explorer.replan_client.call_async.return_value = Future()
+    explorer.tick()
+    assert explorer.controller_replan_attempts == 2
+    assert explorer.replan_client.call_async.call_count == 2
