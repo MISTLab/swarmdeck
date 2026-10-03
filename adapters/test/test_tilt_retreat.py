@@ -2359,7 +2359,7 @@ def test_tilted_controller_failure_replans_after_a_bounded_retreat(sim_module, c
     assert explorer.controller_replan_attempts == 1
 
 
-def test_a_refused_tilted_retreat_never_moves_and_the_no_go_retry_cap_blocks(
+def test_a_refused_tilted_retreat_never_moves_and_planner_watchdog_blocks(
     sim_module, clock
 ):
     """No breadcrumbs: no motion; MGG's endless "no path" ends in blocked."""
@@ -2409,13 +2409,16 @@ def test_a_refused_tilted_retreat_never_moves_and_the_no_go_retry_cap_blocks(
         bridge.session_state_tick()
         explorer.tick()
         assert not [c for c in _twists(bridge) if c.linear.x or c.angular.z]
-        if window < windows:
-            assert explorer.active and explorer.status == "waiting"
+        if not explorer.active:
+            break
+        assert explorer.status == "waiting"
     assert not explorer.active and explorer.status == "blocked"
-    assert "no replacement path inside a no-go zone after 8 planner retries" in (
-        explorer.reason
-    )
-    explorer.replan_client.call_async.assert_called_once()  # PCI retried itself
+    # The 60-second planner watchdog now tries the existing safe-track escape
+    # and explicitly replans once. No track still means no motion, and the
+    # unanswered replacement is bounded by the normal recovery deadline.
+    assert "replacement path" in explorer.reason
+    assert "Planner blocked" in bridge._nav_failure_reason
+    assert explorer.replan_client.call_async.call_count == 2
 
 
 def test_a_level_controller_failure_is_unchanged_by_the_retreat(sim_module, clock):

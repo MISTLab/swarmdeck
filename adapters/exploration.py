@@ -109,6 +109,10 @@ class PlannerPath:
     poses: tuple[PlannerPose, ...]
 
 
+class UnsupportedPathSegment(ValueError):
+    """Well-formed path with a segment the ground controller cannot traverse."""
+
+
 def planner_path(
     path,
     expected_frame: str,
@@ -178,7 +182,7 @@ def planner_path(
         # Subtracting two voxel heights can make a 0.10 m step slightly larger
         # than 0.10 in floating point even though the native route admitted it.
         if rise > tolerance + 1e-6 and inclination > max_inclination:
-            raise ValueError(
+            raise UnsupportedPathSegment(
                 f"path segment rises {rise:.3f} m at {inclination:.3f} rad; "
                 "the planar ground controller cannot traverse it"
             )
@@ -696,6 +700,7 @@ class MggExploration:
             if isinstance(flight_config, DroneConfig)
             else FIRST_PATH_WAIT_S
         )
+        self._start_plan_wait(now)
         self.first_path_deadline = now + first_path_s
         try:
             self.pending = self.start_client.call_async(self.request_type())
@@ -982,6 +987,7 @@ class MggExploration:
         self._completed_goal_superseded()
         self._check_controller_result(now)
         self._scouting_exclusions_tick()
+        self._plan_wait_watchdog(now)
         first_path_deadline = getattr(self, "first_path_deadline", None)
         if (
             self.active
@@ -1347,6 +1353,108 @@ class MggExploration:
         self.awaiting_replan_path = False
         self.controller_replan_due = now + hold
         self.wake(hold)
+
+    def _schedule_ground_replan(self, now, reason):
+        """A refused segment or stalled planner consumes the movement budget."""
+        if self.controller_replan_generation != self.generation:
+            if getattr(self, "_plan_wait_goal", None) != self.bridge._goal_generation:
+                self._stop_without_motion(status="stopped")
+                return False
+            self.controller_replan_generation = self.generation
+            self.controller_goal_generation = self.bridge._goal_generation
+            self.controller_replan_attempts = 0
+        if self.controller_goal_generation != self.bridge._goal_generation:
+            self._stop_without_motion(status="stopped")
+            return False
+        if self.controller_replan_attempts >= self.controller_replan_max_attempts:
+            self.warn(
+                f"controller recovery exhausted after "
+                f"{self.controller_replan_attempts + 1} failed movement attempts; "
+                f"exploration is blocked: {reason}"
+            )
+            self._stop_without_motion(status="blocked")
+            return False
+        self.warn(reason)
+        self.pending_plan = None
+        self.pending_authority_replan = None
+        if self.coordinator is not None:
+            self.coordinator.release(self.generation)
+        self.controller_replan_uncounted = False
+        self.controller_replan_peer_stop = False
+        self.controller_replan_deadline = now + self.controller_replan_deadline_s
+        self.controller_replan_due = now + self.controller_replan_backoff_s
+        self.awaiting_replan_path = False
+        self.status = "waiting"
+        self._plan_wait_since = None
+        self.wake(self.controller_replan_backoff_s)
+        return True
+
+    def _start_plan_wait(self, now):
+        self._plan_wait_since = now
+        self._plan_wait_xy = self._robot_xy()
+        self._plan_wait_goal = self.bridge._goal_generation
+
+    def _plan_wait_watchdog(self, now):
+        if (
+            not self.active
+            or self.executing_plan is not None
+            or self.pending_plan is not None
+            or getattr(self.bridge, "robot_type", None) in AERIAL_ROBOT_TYPES
+        ):
+            return
+        since = getattr(self, "_plan_wait_since", None)
+        if since is not None and self._plan_wait_goal != self.bridge._goal_generation:
+            self._stop_without_motion(status="stopped")
+            return
+        here = self._robot_xy()
+        previous = getattr(self, "_plan_wait_xy", None)
+        if since is None or here is None:
+            return
+        if previous is None or math.dist(here, previous) > 0.1:
+            self._plan_wait_since, self._plan_wait_xy = now, here
+            return
+        if now - since >= 60.0:
+            self._recover_blocked_planner(now)
+
+    def _recover_blocked_planner(self, now):
+        with self.bridge._goal_lock:
+            pose = self._robot_pose(PlannerPath(self.frame, 0, ()))
+            here = _planar_xy(pose)
+            if (
+                not self.active
+                or self.executing_plan is not None
+                or self.pending_plan is not None
+                or getattr(self.bridge, "robot_type", None) in AERIAL_ROBOT_TYPES
+                or getattr(self, "_plan_wait_since", None) is None
+                or getattr(self, "_plan_wait_goal", None)
+                != self.bridge._goal_generation
+                or here is None
+                or getattr(self, "_plan_wait_xy", None) is None
+                or math.dist(here, self._plan_wait_xy) > 0.1
+                or self._tilt_retreat_status() == "active"
+            ):
+                return
+            reason = (
+                "Planner blocked at the current frontier; backing out and replanning"
+            )
+            if not self._schedule_ground_replan(now, reason):
+                return
+            # Existing navigation-failure telemetry raises the operator alert.
+            self.bridge.nav_status = "failed"
+            self.bridge._nav_failure_reason = reason
+            exclusions = getattr(self, "scouting_exclusions", None)
+            centre = wedge_exclusion_centre(pose)
+            if exclusions is not None and centre is not None:
+                exclusions.record_failed_site(
+                    centre,
+                    WEDGE_EXCLUSION_REACH_M,
+                    self.frame,
+                    WEDGE_EXCLUSION_TTL_S,
+                    limit=WEDGE_EXCLUSION_MAX,
+                )
+            # Uses the existing bounded straight track/tilt retreat, with all its
+            # terrain/ownership guards. A missing safe track never invents motion.
+            self._begin_zone_escape()
 
     def _drive_controller_replan(self, now):
         if (
@@ -1722,6 +1830,9 @@ class MggExploration:
             return
         if stamp < self.started_ns or not self.started_ns:
             return
+        if state == "planning_blocked":
+            self._recover_blocked_planner(time.monotonic())
+            return
         if state in ("complete", "blocked"):
             if self.executing_plan is not None:
                 self.warn(
@@ -1810,10 +1921,17 @@ class MggExploration:
                 self.planar_tolerance_m,
                 self.max_inclination_rad,
             )
+        except UnsupportedPathSegment as exc:
+            self.last_path_revision_ns = stamp
+            self._schedule_ground_replan(
+                time.monotonic(), f"unsupported planner path: {exc}"
+            )
+            return
         except (AttributeError, TypeError, ValueError) as exc:
             self.warn(f"unsupported planner path: {exc}")
             self.stop()
             return
+        self._plan_wait_since = None
         self.last_path_revision_ns = plan.revision_ns
         self._log_timing(self.timing.received(plan.revision_ns, age_s, received_at))
         self.timing.mark("validated")
@@ -1950,6 +2068,7 @@ class MggExploration:
             self.pending_kind = "replan"
             self.pending_recovery = recovery
             self.timing.requested()
+            self._start_plan_wait(time.monotonic())
             request_deadline = time.monotonic() + 30.0
             self.deadline = (
                 min(request_deadline, self.controller_replan_deadline)
