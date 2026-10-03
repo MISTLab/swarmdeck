@@ -171,7 +171,7 @@ export interface RobotState extends Stamps {
   /** Bounded native planner rejection, when the latest goal failed. */
   nav_failure_reason?: string | null;
   goal: Point | null;
-  exploration_status?: "idle" | "starting" | "exploring" | "waiting" | "locally_exhausted" | "complete" | "blocked" | "stopped";
+  exploration_status?: "paused_teleop" | "idle" | "starting" | "exploring" | "waiting" | "locally_exhausted" | "complete" | "blocked" | "stopped";
   exploration_reason?: string | null;
   /** The waypoint being explored toward, while the planner can't route the robot there yet. */
   exploration_goal?: { x: number; y: number; z?: number } | null;

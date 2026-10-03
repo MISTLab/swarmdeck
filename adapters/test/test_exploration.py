@@ -49,6 +49,10 @@ def test_exploration_uses_configured_stable_planning_frame(monkeypatch):
 
     assert explorer.frame == "r0/odom"
     assert explorer.no_go_retry_max_windows == 8
+    assert explorer.teleop_resume_quiet_s == 3.0
+    assert (
+        MggExploration(bridge, {"teleop_resume_quiet_s": 7}).teleop_resume_quiet_s == 7
+    )
     assert explorer.peer_yield_max_consecutive == 6
     assert explorer.peer_yield_max_total == 18
     assert MggExploration(bridge, {"peer_yield_max_total": 4}).peer_yield_max_total == 4
@@ -277,12 +281,11 @@ def path(frame="map", stamp=2, empty=False, points=None):
 
 
 @pytest.mark.parametrize("cap", [0.10, 0.30])
-def test_native_step_cap_survives_voxel_height_roundoff(cap):
+def test_legacy_adapter_step_cap_does_not_veto_mgg_terrain(cap):
     source = path(points=[(0, 0, 0.2), (0.01, 0, 0.2 + cap + 1e-12)])
     assert len(planner_path(source, "map", cap).poses) == 2
     source.poses[1].pose.position.z = 0.2 + cap + 1e-4
-    with pytest.raises(ValueError, match="cannot traverse"):
-        planner_path(source, "map", cap)
+    assert len(planner_path(source, "map", cap).poses) == 2
 
 
 def test_start_stop_and_late_paths():
@@ -447,8 +450,8 @@ def test_post_submission_stop_cancels_only_the_accepted_ground_goal(replacement)
     follow = bridge.follow_path.side_effect
     accepted_goals = []
 
-    def stop_after_accept(plan):
-        accepted = follow(plan)
+    def stop_after_accept(plan, *, expected_generation=None):
+        accepted = follow(plan, expected_generation=expected_generation)
         accepted_goals.append(accepted)
         explorer.stop(cancel_navigation=False)
         if replacement:
@@ -635,12 +638,12 @@ def test_full_path_and_revision_are_preserved_without_ros():
     bridge.follow_path.assert_called_once()
 
 
-def test_nonplanar_paths_are_rejected_instead_of_flattened():
+def test_mgg_terrain_is_kept_but_nonplanar_orientation_is_rejected():
     bridge, explorer = rig()
     explorer.start()
     explorer.on_path(path(points=[(0.0, 0.0, 0.0), (0.1, 0.0, 0.2)]))
     assert explorer.active
-    bridge.follow_path.assert_not_called()
+    bridge.follow_path.assert_called_once()
     bridge.cancel_goal.assert_called_once()  # start owns the initial stop
 
     tilted = path()
@@ -2951,42 +2954,13 @@ def test_scouting_change_respects_pad_pause_and_counts_after_resume(monkeypatch)
 
 
 @pytest.mark.parametrize("rise,grade", [(0.215, 0.731), (0.169, 0.601)])
-def test_robot_0_logged_ramp_pair_retains_discontinuity_guard(rise, grade):
+def test_robot_0_logged_ramp_pair_is_left_to_mgg_terrain_authority(rise, grade):
     # diag-ground11 sim log 1680/2392: only rise and angle survived, not XYZ.
     run = rise / math.tan(grade)
     assert 0.239 < run < 0.247
-    with pytest.raises(ValueError, match="path segment rises"):
-        planner_path(path(points=[(0, 0, 0), (run, 0, rise)]), "map", 0.15)
+    assert planner_path(path(points=[(0, 0, 0), (run, 0, rise)]), "map", 0.15)
+
     assert rise > 0.15 and grade > math.radians(27)  # MGG also refuses it.
-
-
-def test_segment_rejection_replans_with_backoff_and_movement_budget(monkeypatch):
-    bridge, explorer = rig()
-    clock = [10.0]
-    monkeypatch.setattr("adapters.exploration.time.monotonic", lambda: clock[0])
-    explorer.controller_replan_backoff_s = 2.0
-    explorer.start()
-    explorer.start_client.call_async.return_value.set_result(NS(success=True))
-    for attempt in range(3):
-        bad = path(stamp=2 + attempt, points=[(0, 0, 0), (0.1, 0, 0.2)])
-        explorer.on_path(bad)
-        if attempt == 2:
-            assert not explorer.active and explorer.status == "blocked"
-            assert "exploration is blocked" in explorer.reason
-            break
-        assert explorer.active
-        assert explorer.controller_replan_attempts == attempt
-        explorer.tick()
-        assert explorer.replan_client.call_count == 0
-        clock[0] += 2.1
-        explorer.replan_client.call_async.return_value = Future()
-        explorer.tick()
-        assert explorer.controller_replan_attempts == attempt + 1
-        explorer.replan_client.call_async.return_value.set_result(NS(success=True))
-        assert explorer.awaiting_replan_path
-        explorer.on_path(bad)  # rejected revisions cannot spend budget twice
-        assert explorer.awaiting_replan_path
-    bridge.follow_path.assert_not_called()
 
 
 @pytest.mark.parametrize("trigger", ["timeout", "planning_blocked"])
@@ -3129,7 +3103,7 @@ def test_path_racing_planner_backout_is_not_executed_from_stale_pose():
     bridge.follow_path.assert_called_once()
 
 
-@pytest.mark.parametrize("answer", ["segment", "planning_blocked"])
+@pytest.mark.parametrize("answer", ["planning_blocked"])
 def test_replan_answer_before_trigger_ack_preserves_scheduled_recovery(answer):
     bridge, explorer = rig()
     bridge._route_progress_pose.return_value = {"x": 1.0, "y": 2.0}
@@ -3172,3 +3146,160 @@ def test_blocked_planner_alert_survives_exhausted_movement_budget():
     assert bridge.nav_status == "failed"
     assert "planner blocked" in bridge._nav_failure_reason.lower()
     bridge.begin_zone_escape.assert_not_called()
+
+
+@pytest.mark.parametrize("robot_type", ["bunker", "drone"])
+def test_teleop_nudge_pauses_session_then_replans_after_quiet(monkeypatch, robot_type):
+    bridge, explorer = rig()
+    clock = [10.0]
+    monkeypatch.setattr("adapters.exploration.time.monotonic", lambda: clock[0])
+    bridge.robot_type = robot_type
+    bridge.drives_vertically = robot_type == "drone"
+    bridge._teleop_in_progress.return_value = False
+    bridge.exploration = explorer
+    bridge.goal_exploration = None
+
+    def drive(*_args):
+        bridge._goal_generation += 1
+
+    bridge.drive.side_effect = drive
+    bridge.coordinator = None
+    explorer.coordinator = Coordinator()
+    _start_with_path(explorer)
+    explorer.stop_client.call_async.return_value.set_result(NS(success=True))
+
+    def send_drive(packet):
+        async def dispatch():
+            await dispatch_command(bridge, packet, asyncio.get_running_loop())
+
+        asyncio.run(dispatch())
+
+    generation = explorer.generation
+    attempts = explorer.controller_replan_attempts
+    send_drive({"type": "drive", "linear": 0.2})
+    assert explorer.active and explorer.status == "paused_teleop"
+    assert explorer.generation == generation
+    assert explorer.executing_plan is None
+    assert not explorer.coordinator.releases
+    explorer.on_path(path(stamp=4))
+    bridge.follow_path.assert_called_once()
+    bridge._teleop_in_progress.return_value = True
+    clock[0] = 100
+    explorer.tick()
+    assert explorer.controller_replan_attempts == attempts
+    explorer.replan_client.call_async.assert_not_called()
+    send_drive({"type": "drive", "linear": 0})
+    bridge._teleop_in_progress.return_value = False
+    clock[0] = 102.9
+    explorer.tick()
+    explorer.replan_client.call_async.assert_not_called()
+    explorer.start_client.call_async.return_value = Future()
+    clock[0] = 103.1
+    bridge.node.get_clock().now().nanoseconds = 5_000_000_000
+    explorer.tick()
+    assert explorer.active and explorer.status == "waiting"
+    assert explorer.start_client.call_async.call_count == 2
+    assert explorer.controller_replan_attempts == attempts
+    explorer.on_path(path(stamp=4))  # Before the resume request.
+    bridge.follow_path.assert_called_once()
+    explorer.on_path(path(stamp=6))
+    assert bridge.follow_path.call_count == 2
+
+
+@pytest.mark.parametrize("command", ["stop", "cancel_goal", "plan_objective"])
+def test_teleop_pause_followed_by_stop_never_resumes(monkeypatch, command):
+    bridge, explorer = rig()
+    bridge.exploration = explorer
+    bridge.goal_exploration = None
+    bridge._teleop_in_progress.return_value = False
+    _start_with_path(explorer)
+
+    async def commands():
+        loop = asyncio.get_running_loop()
+        await dispatch_command(bridge, {"type": "drive", "linear": 0.2}, loop)
+        assert explorer.active and explorer.status == "paused_teleop"
+        await dispatch_command(bridge, {"type": command}, loop)
+
+    asyncio.run(commands())
+    monkeypatch.setattr("adapters.exploration.time.monotonic", lambda: 10000)
+    explorer.tick()
+    assert not explorer.active
+    explorer.replan_client.call_async.assert_not_called()
+
+
+def test_mgg_terrain_authority_accepts_old_adapter_rejected_ramp():
+    bridge, explorer = rig()
+    explorer.start()
+    explorer.start_client.call_async.return_value.set_result(NS(success=True))
+    # Matches MGG's FifteenCentimeterCellRampCertifiesEverySentPair:
+    # each 0.15 m step meets MGG's 0.15 m cap. The old adapter's 0.10 m
+    # cap plus 30-degree inclination check rejected these same pairs.
+    explorer.planar_tolerance_m = 0.10
+    points = [(0.05 + 0.2 * i, 0.05, 0.5 + 0.15 * i) for i in range(6)]
+    explorer.on_path(path(stamp=3, points=points))
+    bridge.follow_path.assert_called_once()
+    sent = bridge.follow_path.call_args.args[0]
+    assert [(p.x, p.y, p.z) for p in sent.poses] == points
+    assert explorer.active and explorer.controller_replan_attempts == 0
+
+
+def test_teleop_pause_waits_for_planner_fence_and_configured_quiet(monkeypatch):
+    bridge, explorer = rig()
+    clock = [10.0]
+    monkeypatch.setattr("adapters.exploration.time.monotonic", lambda: clock[0])
+    bridge._teleop_in_progress.return_value = False
+    explorer.teleop_resume_quiet_s = 5
+    explorer.start()
+    old = explorer.pending
+    explorer.pause_for_teleop()
+    clock[0] = 15.1
+    explorer.tick()
+    assert explorer.teleop_paused
+    explorer.stop_client.call_async.return_value.set_result(NS(success=True))
+    old.set_result(NS(success=False, message="cancelled by pause"))
+    assert explorer.active
+    explorer.start_client.call_async.return_value = Future()
+    explorer.tick()
+    assert not explorer.teleop_paused and explorer.active
+    assert explorer.start_client.call_async.call_count == 2
+    assert explorer.controller_replan_attempts == 0
+
+
+@pytest.mark.parametrize(
+    "bad", ["frame", "stamp", "quaternion", "finite", "pose_frame"]
+)
+def test_mgg_terrain_authority_still_stops_malformed_paths(bad):
+    bridge, explorer = rig()
+    explorer.start()
+    msg = path()
+    if bad == "frame":
+        msg.header.frame_id = "other"
+    elif bad == "stamp":
+        msg.header.stamp.nanosec = 1_000_000_000
+    elif bad == "quaternion":
+        msg.poses[0].pose.orientation.w = 0
+    elif bad == "finite":
+        msg.poses[0].pose.position.z = math.nan
+    else:
+        msg.poses[0].header.frame_id = "other"
+    explorer.on_path(msg)
+    assert not explorer.active
+    bridge.follow_path.assert_not_called()
+
+
+def test_teleop_pause_wins_path_admission_race():
+    bridge, explorer = rig()
+    explorer.start()
+    original = bridge.follow_path.side_effect
+
+    def submit(plan, *, expected_generation=None):
+        explorer.pause_for_teleop()
+        bridge._goal_generation += 1  # teleop drive supersedes the old claim
+        explorer.note_teleop_packet()
+        return original(plan, expected_generation=expected_generation)
+
+    bridge.follow_path.side_effect = submit
+    explorer.on_path(path())
+    assert explorer.active and explorer.teleop_paused
+    assert explorer.executing_plan is None
+    assert explorer.controller_replan_attempts == 0

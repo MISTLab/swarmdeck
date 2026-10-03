@@ -300,7 +300,17 @@ async def _dispatch_command(
         # before anything else happens (review r4 I1 ruling). Protocol
         # messages (hello_ack on every reconnect) and unknown types are no
         # takeover (review r5 I1).
-        _call(bridge, "note_operator_command", kind, _starts_exploring(msg))
+        _call(
+            bridge,
+            "note_operator_command",
+            kind,
+            _starts_exploring(msg)
+            or (
+                kind == "drive"
+                and getattr(getattr(bridge, "exploration", None), "active", False)
+                is True
+            ),
+        )
         # Then, before any validation or early return: a refused or
         # malformed operator command still cancels what the robot does by
         # itself. After the drone's lock-free takeover note, which must not
@@ -334,7 +344,6 @@ async def _dispatch_command(
         "explore",
         "plan_objective",
         "cancel_goal",
-        "drive",
         "stop",
         "body_command",
         "flight_command",
@@ -349,6 +358,13 @@ async def _dispatch_command(
             "Exploration refused: no exploration controller configured",
         )
         return
+    if kind == "drive" and not getattr(exploration, "active", False):
+        # A drive outside a live exploration session remains an ordinary
+        # takeover (including a session awaiting its terminal status).
+        if goal_exploration is not None:
+            goal_exploration.cancel()
+        if exploration is not None:
+            _take_exploration_over(bridge, exploration)
     if exploration is not None:
         if kind == "explore":
             if msg.get("enabled") is True:
@@ -390,7 +406,6 @@ async def _dispatch_command(
         if kind in (
             "plan_objective",
             "cancel_goal",
-            "drive",
             "stop",
             "body_command",
         ):
@@ -513,10 +528,13 @@ async def _dispatch_command(
             if isinstance(reason, str):
                 _emit(bridge, "warning", f"Takeover motion refused: {reason}")
                 return
+            if moving:
+                _call(exploration, "pause_for_teleop")
             latch = getattr(bridge, "note_drive_command", None)
             if callable(latch):
                 latch(lin, ang, *extra)
             bridge.drive(lin, ang, *extra)
+            _call(exploration, "note_teleop_packet")
     elif kind == "stop":
         bridge.stop()
     elif kind == "set_mode":
