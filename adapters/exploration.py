@@ -1440,14 +1440,12 @@ class MggExploration:
                 or self._tilt_retreat_status() == "active"
             ):
                 return
-            reason = (
-                "Planner blocked at the current frontier; backing out and replanning"
-            )
-            if not self._schedule_ground_replan(now, reason):
-                return
-            # Existing navigation-failure telemetry raises the operator alert.
+            reason = "Planner blocked at the current frontier; recovery requested"
+            # Alert even when the movement budget refuses another recovery.
             self.bridge.nav_status = "failed"
             self.bridge._nav_failure_reason = reason
+            if not self._schedule_ground_replan(now, reason):
+                return
             exclusions = getattr(self, "scouting_exclusions", None)
             centre = wedge_exclusion_centre(pose)
             if exclusions is not None and centre is not None:

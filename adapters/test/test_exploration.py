@@ -3155,3 +3155,20 @@ def test_replan_answer_before_trigger_ack_preserves_scheduled_recovery(answer):
     explorer.tick()
     assert explorer.controller_replan_attempts == 2
     assert explorer.replan_client.call_async.call_count == 2
+
+
+def test_blocked_planner_alert_survives_exhausted_movement_budget():
+    bridge, explorer = rig()
+    bridge._route_progress_pose.return_value = {"x": 1.0, "y": 2.0}
+    explorer.start()
+    explorer.start_client.call_async.return_value.set_result(NS(success=True))
+    explorer.controller_replan_generation = explorer.generation
+    explorer.controller_goal_generation = bridge._goal_generation
+    explorer.controller_replan_attempts = explorer.controller_replan_max_attempts
+    explorer.on_status(
+        NS(data=json.dumps({"stamp_ns": 2_000_000_000, "state": "planning_blocked"}))
+    )
+    assert not explorer.active and explorer.status == "blocked"
+    assert bridge.nav_status == "failed"
+    assert "planner blocked" in bridge._nav_failure_reason.lower()
+    bridge.begin_zone_escape.assert_not_called()
