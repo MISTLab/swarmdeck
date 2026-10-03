@@ -790,3 +790,18 @@ def test_ready_probe_hands_off_without_waiting_for_another_tick(monkeypatch):
     assert not explorer.active
     assert bridge.nav_status == "active"
     assert client.call_async.call_count == 1
+
+
+def test_teleop_pause_keeps_target_and_prevents_a_late_probe_takeover(monkeypatch):
+    explorer, planner, exploration, targets = rig(monkeypatch)
+    explorer.active = True
+    exploration.active = True
+    exploration.teleop_paused = True
+    run = explorer._run
+    explorer.tick()
+    planner.probe_route.assert_not_called()
+    explorer._navigate(run, {"x": 2, "y": 0}, None)
+    explorer._fail_wedged(run, "blocked")
+    assert explorer.active and exploration.active
+    planner.claim_objective.assert_not_called()
+    assert exploration.stopped == 0

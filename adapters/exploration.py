@@ -138,15 +138,14 @@ class PlannerPath:
 def planner_path(
     path,
     expected_frame: str,
-    planar_tolerance_m: float,
+    planar_tolerance_m: float = 0.0,
     max_inclination_rad: float = math.radians(30.0),
 ) -> PlannerPath:
     """Validate a ROS-like MGG path without importing ROS.
 
-    Nav2's FollowPath controller is a planar backend. XYZ stays intact at this
-    boundary, but the controller does not itself establish 3D feasibility.
-    Accept only yaw orientations and terrain segments within the configured
-    ground robot step or grade capability.
+    MGG is the terrain authority. Preserve XYZ and validate only the message
+    contract here. Legacy tolerance arguments remain accepted for callers;
+    they never veto planner-certified terrain.
     """
     frame = str(path.header.frame_id).lstrip("/")
     if frame != str(expected_frame).lstrip("/"):
@@ -158,8 +157,6 @@ def planner_path(
     if sec < 0 or not 0 <= nanosec < 1_000_000_000:
         raise ValueError("path has an invalid timestamp")
     revision_ns = sec * 1_000_000_000 + nanosec
-    tolerance = max(0.0, float(planar_tolerance_m))
-    max_inclination = max(0.0, float(max_inclination_rad))
     poses: list[PlannerPose] = []
     for index, stamped in enumerate(path.poses):
         pose_frame = str(getattr(getattr(stamped, "header", None), "frame_id", ""))
@@ -194,20 +191,6 @@ def planner_path(
         poses.append(PlannerPose(*values[:3], qx, qy, qz, qw))
     if not poses:
         raise ValueError("path is empty")
-    for previous, current in zip(poses, poses[1:]):
-        rise = abs(current.z - previous.z)
-        run = math.hypot(current.x - previous.x, current.y - previous.y)
-        inclination = math.atan2(rise, run)
-        # Ground control supports bounded steps and continuous ramps. Total
-        # elevation is irrelevant; a long gentle ramp is still planar motion.
-        # Match native ground projection's numeric epsilon at the step cap.
-        # Subtracting two voxel heights can make a 0.10 m step slightly larger
-        # than 0.10 in floating point even though the native route admitted it.
-        if rise > tolerance + 1e-6 and inclination > max_inclination:
-            raise ValueError(
-                f"path segment rises {rise:.3f} m at {inclination:.3f} rad; "
-                "the planar ground controller cannot traverse it"
-            )
     return PlannerPath(frame, revision_ns, tuple(poses))
 
 
@@ -467,6 +450,10 @@ class MggExploration:
         self.planar_tolerance_m = max(
             0.0, float(config.get("planar_tolerance_m", 0.10))
         )
+        self.teleop_resume_quiet_s = max(
+            0.0, float(config.get("teleop_resume_quiet_s", 3.0))
+        )
+        self.teleop_paused = False
         self.max_inclination_rad = max(
             0.0, float(config.get("max_inclination_rad", math.radians(30.0)))
         )
@@ -697,6 +684,7 @@ class MggExploration:
         if self.active:
             self.bridge.node.get_logger().info("Explore accepted: already active")
             return
+        self.teleop_paused = False
         self.zone_restart = None
         self.reason = None
         if any(
@@ -748,6 +736,7 @@ class MggExploration:
             if isinstance(flight_config, DroneConfig)
             else FIRST_PATH_WAIT_S
         )
+        self._start_plan_wait(now)
         self.first_path_deadline = now + first_path_s
         try:
             self.pending = self.start_client.call_async(self.request_type())
@@ -759,16 +748,31 @@ class MggExploration:
             self.warn(reason)
             self.stop()
             return reason
+        epoch = getattr(self, "_plan_request_epoch", 0)
         self.pending.add_done_callback(
-            lambda future: self.started(future, generation, "start", False)
+            lambda future: self.started(future, generation, "start", False, epoch)
         )
 
-    def started(self, future, generation, request_kind="start", recovery=False):
+    def started(
+        self,
+        future,
+        generation,
+        request_kind="start",
+        recovery=False,
+        request_epoch=None,
+    ):
         if self.pending is future:
             self.pending = None
             self.pending_kind = None
             self.pending_recovery = False
-        if generation != self.generation:
+        if (
+            generation != self.generation
+            or getattr(self, "teleop_paused", False)
+            or (
+                request_epoch is not None
+                and request_epoch != getattr(self, "_plan_request_epoch", 0)
+            )
+        ):
             return
         if self._completed_goal_superseded():
             return
@@ -815,7 +819,13 @@ class MggExploration:
                 self.warn(response.message or f"MGG rejected {request_kind}")
                 self.stop(status="blocked" if request_kind == "replan" else "stopped")
                 return
-            if recovery and self.executing_plan is None:
+            if (
+                recovery
+                and self.executing_plan is None
+                and self.controller_replan_due == math.inf
+            ):
+                # A rejected segment or blocked status can precede this Trigger
+                # acknowledgement. Preserve its already-scheduled next attempt.
                 self.awaiting_replan_path = True
             if self.replan_requested_generation == generation:
                 requested_recovery = self.replan_requested_recovery
@@ -863,6 +873,7 @@ class MggExploration:
     def _end_session(self, *, notify_planner, status, cancel_navigation, end, fresh):
         """stop()'s transition, under the goal lock; returns the restart to
         schedule as (status, session generation, goal generation), or None."""
+        self.teleop_paused = False
         if self.active:
             # A tilt retreat serves this session's recovery; it stops, with
             # a zero Twist, before the session reports its outcome.
@@ -1044,7 +1055,117 @@ class MggExploration:
             )
             self.start()
 
+    def pause_for_teleop(self):
+        """Stop the controller, not the exploration session or its reservation."""
+        with self.bridge._goal_lock:
+            if not self.active or getattr(self, "teleop_paused", False):
+                return
+            self.teleop_paused = True
+            self._plan_request_epoch = getattr(self, "_plan_request_epoch", 0) + 1
+            self._teleop_paused_at = time.monotonic()
+            self._teleop_last_packet_at = self._teleop_paused_at
+            self.status = "paused_teleop"
+            self.reason = "exploration paused (teleop)"
+            stop_retreat = getattr(self.bridge, "stop_tilt_retreat", None)
+            if callable(stop_retreat):
+                stop_retreat(
+                    {self.bridge._goal_generation}, "exploration paused (teleop)"
+                )
+            self.bridge.cancel_goal()
+            self._teleop_goal_generation = self.bridge._goal_generation
+            self._teleop_operator_generation = self._operator_generation()
+            self.executing_plan = None
+            self.executing_goal_generation = None
+            self.completed_goal_generation = None
+            self.pending_plan = None
+            self.pending_authority_replan = None
+            self._plan_wait_since = None
+            self.replan_requested_generation = -1
+            self.replan_requested_recovery = False
+            # Quiesce PCI publication without ending our session/reservations.
+            # PCI's generation fence prevents a pre-nudge path arriving later.
+            try:
+                if not self.stop_client.service_is_ready():
+                    raise RuntimeError("MGG stop service unavailable")
+                self.pending_stop = self.stop_client.call_async(self.request_type())
+                self.stop_deadline = time.monotonic() + 30.0
+            except Exception as exc:
+                self.warn(f"cannot pause planner: {exc}")
+                self._stop_without_motion(status="blocked")
+
+    def note_teleop_packet(self):
+        if getattr(self, "teleop_paused", False):
+            self._teleop_last_packet_at = time.monotonic()
+            self._teleop_goal_generation = self.bridge._goal_generation
+            self._teleop_operator_generation = self._operator_generation()
+
+    def _tick_teleop_pause(self, now):
+        with self.bridge._goal_lock:
+            if not self.active or not getattr(self, "teleop_paused", False):
+                return
+            if self.coordinator is not None:
+                self.coordinator.tick()
+            if self.pending_stop is not None:
+                if not self.pending_stop.done():
+                    if now >= self.stop_deadline:
+                        self.warn("timed out pausing MGG")
+                        self._stop_without_motion(status="blocked")
+                    return
+                try:
+                    stopped = self.pending_stop.result().success is True
+                except Exception:
+                    stopped = False
+                self.pending_stop = None
+                if not stopped:
+                    self.warn("MGG refused teleop pause")
+                    self._stop_without_motion(status="blocked")
+                    return
+            # Planner callbacks clear completed requests but cannot end a pause.
+            if self.pending is not None:
+                if now < self.deadline:
+                    return
+                pending, self.pending = self.pending, None
+                pending.cancel()
+            teleop = getattr(self.bridge, "_teleop_in_progress", None)
+            if callable(teleop) and teleop() is True:
+                return
+            if now - self._teleop_last_packet_at < getattr(
+                self, "teleop_resume_quiet_s", 3.0
+            ):
+                return
+            # A deadman drive(0) can advance goal generation without a new
+            # operator command. Permit that idle transition, never a new goal.
+            if self._operator_generation() != self._teleop_operator_generation or (
+                self.bridge._goal_generation != self._teleop_goal_generation
+                and self.bridge.nav_status not in ("idle", "cancelled")
+            ):
+                self._stop_without_motion(status="stopped")
+                return
+            refusal = getattr(self.bridge, "exploration_refusal", None)
+            reason = refusal() if callable(refusal) else None
+            if isinstance(reason, str):
+                self.warn(f"cannot resume exploration after teleop: {reason}")
+                self._stop_without_motion(status="blocked")
+                return
+            paused_for = now - self._teleop_paused_at
+            self.teleop_paused = False
+            self.status = "waiting"
+            self.reason = "Teleop ended; requesting a fresh exploration plan"
+            self.started_ns = self.bridge.node.get_clock().now().nanoseconds
+            self.last_path_revision_ns = 0
+            self.first_path_deadline = now + FIRST_PATH_WAIT_S
+            if self.controller_replan_generation == self.generation:
+                self.controller_goal_generation = self.bridge._goal_generation
+                self.controller_replan_deadline += paused_for
+                self.controller_replan_due = math.inf
+                self.awaiting_replan_path = True
+            # An explicit fresh plan, not a failed-movement recovery attempt.
+            self._request_replan(self.generation, restart=True)
+
     def tick(self):
+        if getattr(self, "teleop_paused", False):
+            self._tick_teleop_pause(time.monotonic())
+            return
         # A planner restart can orphan a DDS request forever. Retire expired
         # futures even after Stop, so a later operator start can recover.
         now = time.monotonic()
@@ -1053,6 +1174,7 @@ class MggExploration:
         self._check_controller_result(now)
         self._continuity_fence_tick(now)
         self._scouting_exclusions_tick()
+        self._plan_wait_watchdog(now)
         first_path_deadline = getattr(self, "first_path_deadline", None)
         if (
             self.active
@@ -1222,6 +1344,8 @@ class MggExploration:
         self._zone_restart_tick(now)
 
     def _scouting_exclusions_tick(self):
+        if getattr(self, "teleop_paused", False):
+            return
         """Bypass PCI's no-path backoff when this robot's failed-site set changes.
 
         Polled with the exploration tick (0.2 s), not called under the
@@ -1260,6 +1384,8 @@ class MggExploration:
             self._request_replan(self.generation)
 
     def _check_controller_result(self, now):
+        if getattr(self, "teleop_paused", False):
+            return
         if not self.active or self.executing_plan is None:
             return
         session_generation = self.executing_plan[1]
@@ -1439,7 +1565,111 @@ class MggExploration:
         self.controller_replan_due = now + hold
         self.wake(hold)
 
+    def _schedule_ground_replan(self, now, reason):
+        """A refused segment or stalled planner consumes the movement budget."""
+        if self.controller_replan_generation != self.generation:
+            if getattr(self, "_plan_wait_goal", None) != self.bridge._goal_generation:
+                self._stop_without_motion(status="stopped")
+                return False
+            self.controller_replan_generation = self.generation
+            self.controller_goal_generation = self.bridge._goal_generation
+            self.controller_replan_attempts = 0
+        if self.controller_goal_generation != self.bridge._goal_generation:
+            self._stop_without_motion(status="stopped")
+            return False
+        if self.controller_replan_attempts >= self.controller_replan_max_attempts:
+            self.warn(
+                f"controller recovery exhausted after "
+                f"{self.controller_replan_attempts + 1} failed movement attempts; "
+                f"exploration is blocked: {reason}"
+            )
+            self._stop_without_motion(status="blocked")
+            return False
+        self.warn(reason)
+        self.pending_plan = None
+        self.pending_authority_replan = None
+        if self.coordinator is not None:
+            self.coordinator.release(self.generation)
+        self.controller_replan_uncounted = False
+        self.controller_replan_peer_stop = False
+        self.controller_replan_deadline = now + self.controller_replan_deadline_s
+        self.controller_replan_due = now + self.controller_replan_backoff_s
+        self.awaiting_replan_path = False
+        self.status = "waiting"
+        self._plan_wait_since = None
+        self.wake(self.controller_replan_backoff_s)
+        return True
+
+    def _start_plan_wait(self, now):
+        self._plan_wait_since = now
+        self._plan_wait_xy = self._robot_xy()
+        self._plan_wait_goal = self.bridge._goal_generation
+
+    def _plan_wait_watchdog(self, now):
+        if getattr(self, "teleop_paused", False):
+            return
+        if (
+            not self.active
+            or self.executing_plan is not None
+            or self.pending_plan is not None
+            or getattr(self.bridge, "robot_type", None) in AERIAL_ROBOT_TYPES
+        ):
+            return
+        since = getattr(self, "_plan_wait_since", None)
+        if since is not None and self._plan_wait_goal != self.bridge._goal_generation:
+            self._stop_without_motion(status="stopped")
+            return
+        here = self._robot_xy()
+        previous = getattr(self, "_plan_wait_xy", None)
+        if since is None or here is None:
+            return
+        if previous is None or math.dist(here, previous) > 0.1:
+            self._plan_wait_since, self._plan_wait_xy = now, here
+            return
+        if now - since >= 60.0:
+            self._recover_blocked_planner(now)
+
+    def _recover_blocked_planner(self, now):
+        with self.bridge._goal_lock:
+            pose = self._robot_pose(PlannerPath(self.frame, 0, ()))
+            here = _planar_xy(pose)
+            if (
+                not self.active
+                or self.executing_plan is not None
+                or self.pending_plan is not None
+                or getattr(self.bridge, "robot_type", None) in AERIAL_ROBOT_TYPES
+                or getattr(self, "_plan_wait_since", None) is None
+                or getattr(self, "_plan_wait_goal", None)
+                != self.bridge._goal_generation
+                or here is None
+                or getattr(self, "_plan_wait_xy", None) is None
+                or math.dist(here, self._plan_wait_xy) > 0.1
+                or self._tilt_retreat_status() == "active"
+            ):
+                return
+            reason = "Planner blocked at the current frontier; recovery requested"
+            # Alert even when the movement budget refuses another recovery.
+            self.bridge.nav_status = "failed"
+            self.bridge._nav_failure_reason = reason
+            if not self._schedule_ground_replan(now, reason):
+                return
+            exclusions = getattr(self, "scouting_exclusions", None)
+            centre = wedge_exclusion_centre(pose)
+            if exclusions is not None and centre is not None:
+                exclusions.record_failed_site(
+                    centre,
+                    WEDGE_EXCLUSION_REACH_M,
+                    self.frame,
+                    WEDGE_EXCLUSION_TTL_S,
+                    limit=WEDGE_EXCLUSION_MAX,
+                )
+            # Uses the existing bounded straight track/tilt retreat, with all its
+            # terrain/ownership guards. A missing safe track never invents motion.
+            self._begin_zone_escape()
+
     def _drive_controller_replan(self, now):
+        if getattr(self, "teleop_paused", False):
+            return
         if (
             not self.active
             or self.controller_replan_generation != self.generation
@@ -1801,7 +2031,7 @@ class MggExploration:
         return True
 
     def on_status(self, message):
-        if self._continuity_fenced():
+        if self._continuity_fenced() or getattr(self, "teleop_paused", False):
             return
         if getattr(self, "pad_retry_pause_until", None) is not None:
             return
@@ -1814,6 +2044,9 @@ class MggExploration:
         except (ValueError, TypeError, KeyError):
             return
         if stamp < self.started_ns or not self.started_ns:
+            return
+        if state == "planning_blocked":
+            self._recover_blocked_planner(time.monotonic())
             return
         if state in ("complete", "blocked"):
             if self.lookahead is not None or (
@@ -1863,6 +2096,8 @@ class MggExploration:
             )
 
     def on_path(self, path):
+        if getattr(self, "teleop_paused", False):
+            return
         if getattr(self, "pad_retry_pause_until", None) is not None:
             return
         if not self.active:
@@ -1938,6 +2173,16 @@ class MggExploration:
             self.warn(f"unsupported planner path: {exc}")
             self.stop()
             return
+        if (
+            self.controller_replan_generation == self.generation
+            and self._tilt_retreat_status() == "active"
+        ):
+            # PCI may finish an in-flight retry after the wait watchdog starts
+            # backing out. That path starts at the pre-retreat pose: consume it,
+            # then ask for a fresh route only after the guarded retreat ends.
+            self.last_path_revision_ns = stamp
+            return
+        self._plan_wait_since = None
         self.last_path_revision_ns = plan.revision_ns
         self._log_timing(self.timing.received(plan.revision_ns, age_s, received_at))
         self.timing.mark("validated")
@@ -2002,8 +2247,12 @@ class MggExploration:
         self._execute(plan, generation)
 
     def _execute(self, plan, generation):
-        if not self.active or generation != self.generation:
-            return
+        with self.bridge._goal_lock:
+            if getattr(self, "teleop_paused", False):
+                return
+            if not self.active or generation != self.generation:
+                return
+            admission_generation = self.bridge._goal_generation
         self.pending_authority_replan = None
         if self.coordinator is not None:
             self.timing.mark("granted")
@@ -2016,11 +2265,15 @@ class MggExploration:
                 if recovering
                 else self.completed_goal_generation
             )
+            if expected is None:
+                expected = admission_generation
             accepted = (
                 self.bridge.follow_path(plan, expected_generation=expected)
                 if expected is not None
                 else self.bridge.follow_path(plan)
             )
+            if getattr(self, "teleop_paused", False):
+                return
             if type(accepted) is not int:
                 self.warn("full-path controller unavailable")
                 if expected is not None and accepted is None:
@@ -2029,6 +2282,8 @@ class MggExploration:
                     self.stop(status="blocked" if recovering else "stopped")
                 return
         except Exception as exc:
+            if getattr(self, "teleop_paused", False):
+                return
             self.warn(f"path execution failed: {exc}")
             self.stop()
             return
@@ -2053,7 +2308,9 @@ class MggExploration:
         if self.controller_replan_generation == generation:
             self._begin_recovery_stint()
 
-    def _request_replan(self, generation, *, recovery=False):
+    def _request_replan(self, generation, *, recovery=False, restart=False):
+        if getattr(self, "teleop_paused", False):
+            return
         if not self.active or generation != self.generation:
             return
         if recovery and self.controller_goal_generation != self.bridge._goal_generation:
@@ -2069,15 +2326,18 @@ class MggExploration:
             self.replan_requested_recovery = self.replan_requested_recovery or recovery
             return
         self.replan_requested_generation = -1
-        if not self.replan_client.service_is_ready():
-            self.warn("MGG replan service is unavailable")
+        client = self.start_client if restart else self.replan_client
+        request_kind = "start" if restart else "replan"
+        if not client.service_is_ready():
+            self.warn(f"MGG {request_kind} service is unavailable")
             self.stop(status="blocked")
             return
         try:
-            self.pending = self.replan_client.call_async(self.request_type())
-            self.pending_kind = "replan"
+            self.pending = client.call_async(self.request_type())
+            self.pending_kind = request_kind
             self.pending_recovery = recovery
             self.timing.requested()
+            self._start_plan_wait(time.monotonic())
             request_deadline = time.monotonic() + 30.0
             self.deadline = (
                 min(request_deadline, self.controller_replan_deadline)
@@ -2088,8 +2348,11 @@ class MggExploration:
             self.warn(f"replan request failed: {exc}")
             self.stop(status="blocked")
             return
+        epoch = getattr(self, "_plan_request_epoch", 0)
         self.pending.add_done_callback(
-            lambda future: self.started(future, generation, "replan", recovery)
+            lambda future: self.started(
+                future, generation, request_kind, recovery, epoch
+            )
         )
 
     # ------------------------------------------------ drone route continuity

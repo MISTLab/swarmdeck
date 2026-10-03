@@ -189,6 +189,8 @@ class GoalExploration:
     def tick(self):
         # Replays the target to a restarted planner, and retries it.
         self.target.tick(time.monotonic())
+        if getattr(self.exploration, "teleop_paused", False) is True:
+            return
         with self._lock:
             if not self.active:
                 return
@@ -222,7 +224,11 @@ class GoalExploration:
             self._navigate(run, requested, probe)
             return
         with self._lock:
-            if not self.active or self._run != run:
+            if (
+                not self.active
+                or self._run != run
+                or getattr(self.exploration, "teleop_paused", False) is True
+            ):
                 return
             self.last_probe_reason = reason
             wedged = self._still_wedged(reason)
@@ -274,7 +280,11 @@ class GoalExploration:
     def _fail_wedged(self, run, reason):
         with getattr(self.bridge, "_goal_lock", nullcontext()):
             with self._lock:
-                if not self.active or self._run != run:
+                if (
+                    not self.active
+                    or self._run != run
+                    or getattr(self.exploration, "teleop_paused", False) is True
+                ):
                     return
                 self._end(run)
                 self.exploration.stop()
@@ -286,7 +296,11 @@ class GoalExploration:
     def _navigate(self, run, requested, probe):
         with getattr(self.bridge, "_goal_lock", nullcontext()):
             with self._lock:
-                if not self.active or self._run != run:
+                if (
+                    not self.active
+                    or self._run != run
+                    or getattr(self.exploration, "teleop_paused", False) is True
+                ):
                     return
                 self._end(run)
                 self.exploration.stop()

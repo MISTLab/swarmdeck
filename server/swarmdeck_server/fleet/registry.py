@@ -20,7 +20,7 @@ from ..bus import stamps
 
 OFFLINE_AFTER_S = 4.0
 # Explorer states in which a robot is still exploring, so not yet stopped.
-EXPLORING_STATUSES = frozenset({"starting", "exploring", "waiting"})
+EXPLORING_STATUSES = frozenset({"starting", "exploring", "waiting", "paused_teleop"})
 MAX_NAV_FAILURE_REASON_LENGTH = 512
 
 

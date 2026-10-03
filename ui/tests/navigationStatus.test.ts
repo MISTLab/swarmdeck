@@ -51,3 +51,12 @@ test('an idle robot offers Explore, disabled when offline or e-stopped', () => {
   assert.equal(robotExplorationControl({ online: false, mode: 'idle' }).disabled, true);
   assert.equal(robotExplorationControl({ online: true, mode: 'estop' }).disabled, true);
 });
+
+test('teleop pause is explicit in the exploration badge', () => {
+  assert.equal(explorationLabel('paused_teleop'), 'EXPLORATION PAUSED (TELEOP)');
+});
+
+test('a paused exploration still offers Stop, not a second session', () => {
+  const control = robotExplorationControl({ online: true, mode: 'teleop', exploration_status: 'paused_teleop' });
+  assert.deepEqual([control.label, control.start, control.disabled], ['Stop exploring', false, false]);
+});

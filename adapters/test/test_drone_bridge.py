@@ -5825,6 +5825,12 @@ def test_a_flight_tick_cannot_rejoin_between_the_takeover_and_the_stop(
 
     asyncio.run(run())
     bridge._flight_tick()
+    if kind == "drive":
+        # A release packet in a live session is not an explicit takeover.
+        assert bridge.supervisor.operator_task is not None
+        assert bridge.exploration.active
+        assert not bridge.in_fleet
+        return
     assert bridge.supervisor.operator_task is None
     assert not bridge.exploration.active
     assert not bridge.in_fleet and bridge.mgg.leave.state is True

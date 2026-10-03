@@ -113,5 +113,5 @@ def test_sim_controller_accepts_platform_steps_for_explore_and_navigation(
             )
             assert len(planner_path(route, "map", **limits).poses) == 2
             points[-1].pose.position.z = step + 0.01
-            with pytest.raises(ValueError, match="cannot traverse"):
-                planner_path(route, "map", **limits)
+            # Legacy adapter limits cannot veto the MGG terrain authority.
+            assert len(planner_path(route, "map", **limits).poses) == 2
