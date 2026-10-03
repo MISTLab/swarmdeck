@@ -68,6 +68,31 @@ AHEAD_MARGIN_M = 5.0
 # A ground robot never farther than this from its own start in the window
 # never left its start area (diag-drone4 §0: the Spot, 0.64 m). Flagged.
 START_AREA_M = 3.0
+# Lane drone-smooth: the drone counts as stopped below this speed (EGO's
+# settled speed, adapters/ego_route.EGO_SETTLED_MPS); samples further apart
+# than STOP_SAMPLE_GAP_S are a gap in the recording, not a stop.
+STOPPED_MPS = 0.2
+STOP_SAMPLE_GAP_S = 5.0
+EXPLORING_STATUSES = ("exploring", "waiting", "starting")
+# The adapter's cumulative route counters, reported as gained over the run.
+ROUTE_COUNTERS = (
+    "settling_s",
+    "clearance_refusals",
+    "failed_sites",
+    "arrival_d2",
+    "arrival_0_5m",
+    "arrival_stopped_short",
+    "intermediate",
+    "ego_resends",
+    "ego_handshake_resends",
+    "ego_session_resends",
+    "ego_restarts",
+    "scouting_exclusion_publications",
+    "lookahead_requests",
+    "continuations",
+    "continuations_refused",
+    "continuations_same_target",
+)
 # Checks of the run that cannot be made; reported, never failed.
 SKIPPED = {
     "fleet_award": (
@@ -338,6 +363,63 @@ def relaunched_after_recharge(records, robot_id) -> bool:
     return False
 
 
+def exploring_stops(records, robot_id) -> dict:
+    """The stop-and-go between scouting routes (lane drone-smooth): the
+    time the drone, flying and exploring at both ends of a sample interval,
+    moved slower than STOPPED_MPS (3D, from its recorded poses), and each
+    stretch of it (a stop). Measure it per run: with the next route handed
+    over before arrival, stops are left at the real ends of exploration
+    only. Recorded poses are sampled at the recording's rate, so a stop
+    shorter than a sample interval may be missed or rounded up."""
+    samples = []
+    for record in _of(records, robot_id):
+        pose, time_s = record.get("pose") or {}, _time(record)
+        flight = record.get("flight")
+        try:
+            xyz = tuple(float(pose[k]) for k in ("x", "y", "z"))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not isinstance(time_s, (int, float)) or not all(map(math.isfinite, xyz)):
+            continue
+        exploring = (
+            isinstance(flight, dict)
+            and flight.get("state") == "flying"
+            and record.get("exploration_status") in EXPLORING_STATUSES
+        )
+        samples.append((float(time_s), xyz, exploring))
+    samples.sort(key=lambda sample: sample[0])
+    exploring_s = 0.0
+    stops, current = [], 0.0
+    for (t0, a, e0), (t1, b, e1) in zip(samples, samples[1:]):
+        dt = t1 - t0
+        slow = False
+        if e0 and e1 and 0.0 < dt <= STOP_SAMPLE_GAP_S:
+            exploring_s += dt
+            slow = math.dist(a, b) / dt < STOPPED_MPS
+        if slow:
+            current += dt
+        elif current > 0.0:
+            stops.append(current)
+            current = 0.0
+    if current > 0.0:
+        stops.append(current)
+    ordered = sorted(stops)
+    return {
+        "exploring_s": round(exploring_s, 3),
+        "below_0_2_mps_s": round(sum(stops), 3),
+        "stops": len(stops),
+        "median_stop_s": (
+            None
+            if not stops
+            else round(
+                (ordered[(len(ordered) - 1) // 2] + ordered[len(ordered) // 2]) / 2,
+                3,
+            )
+        ),
+        "longest_stop_s": round(ordered[-1], 3) if stops else None,
+    }
+
+
 def no_plan_periods(records, robot_id) -> list[dict]:
     """Airborne pathless scouting, including PCI's active-but-waiting state.
 
@@ -511,20 +593,7 @@ def drone_flags(records, robot_id) -> dict:
             )
         )
     route_counters = {
-        key: counter_gain(records, robot_id, key)
-        for key in (
-            "settling_s",
-            "clearance_refusals",
-            "failed_sites",
-            "arrival_d2",
-            "arrival_0_5m",
-            "intermediate",
-            "ego_resends",
-            "ego_handshake_resends",
-            "ego_session_resends",
-            "ego_restarts",
-            "scouting_exclusion_publications",
-        )
+        key: counter_gain(records, robot_id, key) for key in ROUTE_COUNTERS
     }
     occupied = counter_gain(records, robot_id, "occupied_starts")
     short = counter_gain(records, robot_id, "short_of_goal_s")
@@ -776,20 +845,9 @@ def run_report(records, drone, ground, reserve_s, window=None, trajectory=None) 
     result["short_of_goal_s"] = flagged["short_of_goal_s"]
     result["min_wall_clearance_m"] = flagged["min_wall_clearance_m"]
     result["ego_down"] = flagged["ego_down"]
-    for key in (
-        "settling_s",
-        "clearance_refusals",
-        "failed_sites",
-        "arrival_d2",
-        "arrival_0_5m",
-        "intermediate",
-        "ego_resends",
-        "ego_handshake_resends",
-        "ego_session_resends",
-        "ego_restarts",
-        "scouting_exclusion_publications",
-    ):
+    for key in ROUTE_COUNTERS:
         result[key] = flagged[key]
+    result["exploring_stops"] = exploring_stops(judged, drone)
     result["stayed_at_start"] = stayed_at_start(judged, ground, track)
     result["flags"] = flagged["flags"] + [
         f"{item['robot']} never left its start area ({item['farthest_m']:.1f} m "

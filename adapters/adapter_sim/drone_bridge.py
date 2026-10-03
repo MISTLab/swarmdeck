@@ -137,6 +137,8 @@ from adapters.ego_health import (
 from adapters.ego_link import LegacyEgoLink, OrderedEgoLink, SequenceStore
 from adapters.ego_route import ARRIVED, EGO_STARTING, FAILED, NEXT, EgoRoute
 from adapters.ego_route import EGO_NO_REPLAN_M, MAX_GOAL_RESENDS
+from adapters.ego_route import EGO_EXECUTING, EGO_SETTLED_MPS, EGO_WAITING
+from adapters.ego_route import lookahead_distance_m
 from adapters.ego_route import ego_waypoints, plan_cruise_equivalent_m
 from adapters.flight_state import (
     AIRBORNE,
@@ -570,9 +572,17 @@ class DroneBridge(RobotBridge):
             failed_sites=0,
             arrival_d2=0,
             arrival_0_5m=0,
+            arrival_stopped_short=0,
             intermediate=0,
             ego_resends=0,
             ego_handshake_resends=0,
+            # Lane drone-smooth: next routes asked for while a route was
+            # flown, those that took over without a stop, those not flown
+            # (refused, EGO down) and those ending at the same target.
+            lookahead_requests=0,
+            continuations=0,
+            continuations_refused=0,
+            continuations_same_target=0,
         )
         self._last_ego_event = None
         # (point, when) of the last occupied start, while scouting routes
@@ -2447,8 +2457,17 @@ class DroneBridge(RobotBridge):
         expected_generation: int | None = None,
         not_after: float | None = None,
         pre_submit=None,
+        continues: EgoRoute | None = None,
     ):
-        """Fly every MGG waypoint through EGO-Planner."""
+        """Fly every MGG waypoint through EGO-Planner.
+
+        `continues` (lane drone-smooth): the scouting route under way this
+        plan was asked for by its lookahead (lookahead_route). Validated as
+        any route, it replaces that route under the goal lock without a
+        hold or a cancel: EGO, executing, replans from its trajectory. A
+        plan that may not be flown (refused, ending where that route ends,
+        EGO down) returns False and leaves that route to end normally; None
+        if that route has ended or been replaced (stale)."""
         # The EGO generation this submission is planned under, captured
         # first (review r3): published only if still current (_ego_fence).
         captured = self._ego_capture()
@@ -2514,6 +2533,34 @@ class DroneBridge(RobotBridge):
                 down, now_generation = self._ego_status(time.monotonic())
                 if down is not None or now_generation != captured:
                     refusal = EGO_DOWN_REASON
+            if continues is not None:
+                if (
+                    expected_generation is None
+                    or self._goal_handle is not continues
+                    or self.nav_status != "active"
+                    or self._route_objective != "explore"
+                    or self._retreat.active
+                ):
+                    return None
+                why, counter = refusal or unflown, "continuations_refused"
+                if why is None and (
+                    math.dist(waypoints[-1], continues.waypoints[-1]) <= EGO_NO_REPLAN_M
+                ):
+                    # MGG chose the viewpoint the drone is on its way to.
+                    why = "it ends where the route under way ends"
+                    counter = "continuations_same_target"
+                if why is not None:
+                    if clearance_refused:
+                        self._route_counters["clearance_refusals"] += 1
+                        self._record_failed_site(
+                            waypoints[-1], FAILED_SITE_REACH_M, plan.frame_id
+                        )
+                    self._route_counters[counter] += 1
+                    self.node.get_logger().info(
+                        f"[{self.id}] next route not flown ({why}); the route "
+                        "under way ends normally"
+                    )
+                    return False
             if refusal is not None:
                 self.goal = None
                 self.planned_path = []
@@ -2549,22 +2596,34 @@ class DroneBridge(RobotBridge):
                     exploration.controller_accepted(generation)
                     exploration.controller_finished()
                 return generation
+            # A scouting route arrives where EGO stops short within its
+            # no-replan radius (diag-drone4 §1.2), and on EGO's own
+            # completion rather than the adapter's brake (lane drone-smooth),
+            # with ordered commands only: legacy's attribution is a
+            # heuristic (review r0 #4). An operator's goal and the way home
+            # are judged against where they were asked for.
+            scouting = objective == "explore" and self._ego_attribution_ordered()
             route = EgoRoute(
                 waypoints,
                 plan.frame_id,
                 time.monotonic(),
                 start=self._route_start(plan.frame_id),
-                # A scouting route arrives where EGO stops short within its
-                # no-replan radius (diag-drone4 §1.2), with ordered commands
-                # only: legacy's attribution is a heuristic (review r0 #4).
-                # An operator's goal and the way home are judged against
-                # where they were asked for.
-                settled_arrival_m=(
-                    EGO_NO_REPLAN_M
-                    if objective == "explore" and self._ego_attribution_ordered()
-                    else None
-                ),
+                settled_arrival_m=EGO_NO_REPLAN_M if scouting else None,
+                scouting=scouting,
             )
+            if continues is not None:
+                pose = self.map_pose()
+                left = math.dist(
+                    (pose["x"], pose["y"], pose.get("z", 0.0)),
+                    continues.waypoints[-1],
+                )
+                self._route_counters["continuations"] += 1
+                self._scouting_progressed()
+                self.node.get_logger().info(
+                    f"[{self.id}] EGO route continued without a stop: the next "
+                    f"route takes over {left:.2f} m before the end of the one "
+                    "under way"
+                )
             self._goal_handle = route
             self._route_objective = objective
             self._route_ego_generation = captured
@@ -2599,6 +2658,51 @@ class DroneBridge(RobotBridge):
         if exploration is not None:
             exploration.controller_accepted(generation)
         return generation
+
+    def lookahead_route(self) -> EgoRoute | None:
+        """The scouting route under way, when the next route is due now
+        (lane drone-smooth); None otherwise. Due once per route: on its
+        final goal, EGO executing that goal (ordered commands), the drone
+        moving (fresh odometry, at least EGO_SETTLED_MPS) and within
+        lookahead_distance_m of the goal at its speed, no retreat under
+        way and EGO up under the route's generation. Exploration asks MGG
+        then and hands the answer back as follow_path(continues=)."""
+        with self._goal_lock:
+            route = self._goal_handle
+            if (
+                not isinstance(route, EgoRoute)
+                or not route.scouting
+                or route.lookahead_requested
+                or not route.is_final()
+                or self.nav_status != "active"
+                or self._route_objective != "explore"
+                or self._retreat.active
+                or not self._ego_attribution_ordered()
+                or self._ego_state not in (EGO_EXECUTING, "REPLAN_TRAJ")
+                or not self._ego_goal_current()
+            ):
+                return None
+            now = time.monotonic()
+            down, ego_generation = self._ego_status(now)
+            if down is not None or ego_generation != getattr(
+                self, "_route_ego_generation", None
+            ):
+                return None
+            speed = self._speed_mps(now)
+            if speed is None or speed < EGO_SETTLED_MPS:
+                return None
+            pose = self.map_pose()
+            left = math.dist((pose["x"], pose["y"], pose.get("z", 0.0)), route.target())
+            reach = lookahead_distance_m(speed)
+            if left > reach:
+                return None
+            route.lookahead_requested = True
+            self._route_counters["lookahead_requests"] += 1
+            self.node.get_logger().info(
+                f"[{self.id}] next route asked for {left:.2f} m before the end "
+                f"of this one at {speed:.2f} m/s (lookahead {reach:.2f} m)"
+            )
+            return route
 
     def _record_failed_site(self, point, reach, frame):
         if shared_scouting_exclusions(self).record_failed_site(
@@ -3116,6 +3220,17 @@ class DroneBridge(RobotBridge):
             self._record_failed_site(
                 route.target(), FAILED_SITE_REACH_M, route.frame_id
             )
+        # A scouting arrival on EGO's own completion (lane drone-smooth,
+        # supervisor ruling): EGO is hovering where its trajectory ended and
+        # holds no goal; the adapter neither takes the setpoints nor cancels.
+        ego_finished = (
+            status == "succeeded"
+            and objective == "explore"
+            and isinstance(route, EgoRoute)
+            and route.scouting
+            and self._ego_state == EGO_WAITING
+            and self._ego_goal_current()
+        )
         self._goal_handle = None
         self._route_objective = None
         self.goal = None
@@ -3123,18 +3238,15 @@ class DroneBridge(RobotBridge):
         self.nav_status, self.mode = status, "idle"
         self._nav_failure_reason = reason if status == "failed" else None
         self._reset_route_watchdog()
-        # The adapter's hold owns the setpoints before EGO stops.
-        self._hold_here()
-        self._publish_ego_cancel()
+        if not ego_finished:
+            # The adapter's hold owns the setpoints before EGO stops.
+            self._hold_here()
+            self._publish_ego_cancel()
         exploration = getattr(self, "exploration", None)
         if exploration is not None:
             exploration.controller_finished()
-        policy = getattr(self, "_blocked_retry", None)
-        if status == "succeeded" and objective == "explore" and policy is not None:
-            policy.progressed()
         if status == "succeeded" and objective == "explore":
-            self._occupied_start_ban = None
-            shared_scouting_exclusions(self).clear_failed_sites()
+            self._scouting_progressed()
         if objective == "return_home":
             self._return_generation = None
             inputs = self._flight_inputs(time.monotonic())
@@ -3149,6 +3261,15 @@ class DroneBridge(RobotBridge):
                     inputs, "return_home", status == "succeeded", home_site
                 )
             )
+
+    def _scouting_progressed(self) -> None:
+        """A scouting route reached its end, or came within its lookahead
+        and was continued (lane drone-smooth): what a success clears."""
+        policy = getattr(self, "_blocked_retry", None)
+        if policy is not None:
+            policy.progressed()
+        self._occupied_start_ban = None
+        shared_scouting_exclusions(self).clear_failed_sites()
 
     def _fail_route_progress(self, generation: int, reason: str) -> bool:
         with self._goal_lock:

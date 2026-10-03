@@ -915,6 +915,47 @@ separately and does not raise a waste flag. Unknown speed and transition
 intervals are conservatively uncharged. Historical runs' old short-of-goal
 counter included settling and is not directly comparable.
 
+## Continuous scouting: the next route before the drone brakes
+
+Lane drone-smooth (the SubT session of 2026-10-02: a median 1.28 s of zero
+commanded speed per transition between scouting routes, 202 s over 156
+transitions). A drone exploring with ordered EGO commands now:
+
+- **Asks MGG for its next route while it flies the current one.** On the
+  route's final goal, EGO executing it and the drone moving at v ≥ 0.2 m/s,
+  once it is within `lookahead_distance_m(v)` = v²/(2·3 m/s²) + 0.8 s·v +
+  0.5 m of the goal (`adapters/ego_route.py`), exploration sends one extra
+  `pci_replan` per route (`DroneBridge.lookahead_route`,
+  `MggExploration._lookahead_tick`). Its failure or timeout never stops the
+  session.
+- **Hands the answer to EGO without a stop**, only while that route is still
+  flown: validated as any route (`follow_path(continues=)`: the wall cut and
+  departure rule, the band, the dwell metre, the clearance budget, the
+  occupied-start ban, EGO's health and generation) and with its peer
+  reservation granted, it replaces the route under the goal lock with no
+  hold and no cancel; EGO, executing, replans from its current trajectory.
+  Proposing its reservation gives up the current route's (one claim at a
+  time); a rejected one leaves the current route to finish unreserved.
+- **Anything else ends the current route normally**: a refused or invalid
+  route, one ending within 1 m of the current end (MGG picked the same
+  viewpoint), a reservation refused, an answer after the route ended (stale,
+  never flown). MGG's empty path or terminal status answering a lookahead
+  ends the session after the route, as MGG said.
+- **Arrives without the adapter's brake.** A scouting route arrives within
+  0.5 m on EGO's own completion (WAIT_TARGET), not by holding the drone
+  mid-trajectory, and with no hold or cancel after it; EGO done within
+  2.0 m (0.5 + 1.5 m), the drone settled with no progress for 0.5 s,
+  arrives too (`arrival_stopped_short`) instead of waiting 3 s for a
+  re-send. Operator goals and the way home keep the 0.5 m arrival and the
+  re-sends.
+
+Flight telemetry adds `lookahead_requests`, `continuations`,
+`continuations_refused`, `continuations_same_target` and
+`arrival_stopped_short`; the judge reports their gains and
+`exploring_stops`: the time the drone, flying and exploring, moved slower
+than 0.2 m/s (`below_0_2_mps_s`), how many such stops, their median and the
+longest, from the recorded poses.
+
 ## Scouting routes through a seen wall
 
 The wall clearance keeps EGO goals a metre from the walls the drone has
