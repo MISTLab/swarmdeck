@@ -13,6 +13,18 @@ export function commandOutcomeAlert(result: CommandResult, now = Date.now() / 10
   };
 }
 
+/** Successful commands are silent: the robot's motion and state show them.
+ * Only refusals and undelivered commands raise a toast, and a later success
+ * on the same control clears that toast. */
+export function applyCommandOutcome(
+  sink: { addAlert(a: Alert): void; clearAlert(id: string): void },
+  result: CommandResult
+): void {
+  const alert = commandOutcomeAlert(result);
+  if (['accepted', 'sent'].includes(result.outcome)) sink.clearAlert(alert.id);
+  else sink.addAlert(alert);
+}
+
 /** Safety alerts always take the limited toast slots before command receipts. */
 export function prioritizeAlerts(alerts: Alert[]): Alert[] {
   const rank = (a: Alert) => ({ critical: 3, warn: 2, info: 1 }[a.level]) * 2

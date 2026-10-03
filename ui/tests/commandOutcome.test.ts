@@ -34,3 +34,16 @@ test('command success cannot displace live safety alerts', async () => {
   const critical = { ...alerts[0], id: 'battery', level: 'critical' as const };
   assert.equal(prioritizeAlerts([...alerts, critical])[0].id, 'battery');
 });
+
+test('a successful command raises no toast and clears an earlier refusal on the same control', async () => {
+  const { applyCommandOutcome } = await import('../src/lib/api/commandOutcome.ts');
+  const shown: string[] = [];
+  const cleared: string[] = [];
+  const sink = { addAlert: (a: { id: string }) => shown.push(a.id), clearAlert: (id: string) => cleared.push(id) };
+  const base = { type: 'command_result' as const, robot_id: 'drone', command: 'drive', reason: '' };
+  applyCommandOutcome(sink, { ...base, command_id: 'a', outcome: 'refused' });
+  applyCommandOutcome(sink, { ...base, command_id: 'b', outcome: 'accepted' });
+  applyCommandOutcome(sink, { ...base, command_id: 'c', outcome: 'sent' });
+  assert.deepEqual(shown, ['command_drone_drive']);
+  assert.deepEqual(cleared, ['command_drone_drive', 'command_drone_drive']);
+});

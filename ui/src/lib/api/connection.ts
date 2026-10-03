@@ -1,5 +1,5 @@
 import type { ClientMessage, ServerMessage, Point } from '$lib/types/protocol';
-import { commandOutcomeAlert } from './commandOutcome';
+import { applyCommandOutcome, commandOutcomeAlert } from './commandOutcome';
 import { fleet } from '$lib/stores/fleet.svelte';
 import { mapStore } from '$lib/stores/mapstore.svelte';
 import { session } from '$lib/stores/session.svelte';
@@ -192,7 +192,7 @@ function dispatch(msg: ServerMessage) {
       clearTimeout(commandTimers.get(msg.request_id || msg.command_id));
       commandTimers.delete(msg.request_id || msg.command_id);
       if (msg.command === 'drive' && ['refused', 'not_delivered'].includes(msg.outcome)) driveStreams.delete(msg.robot_id);
-      session.addAlert(commandOutcomeAlert(msg));
+      applyCommandOutcome(session, msg);
       break;
     case 'alert':
       session.addAlert(msg.alert);
