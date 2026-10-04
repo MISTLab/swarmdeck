@@ -28,6 +28,7 @@ from adapters.mesh_transport import (  # noqa: E402
     CONNECTIVITY_TOPIC,
     MESH_CHANNELS,
     MeshGate,
+    reject_json_constant,
     mesh_rx_topic,
     mesh_topics,
 )
@@ -60,10 +61,6 @@ def connectivity_qos():
         reliability=QoSReliabilityPolicy.RELIABLE,
         durability=QoSDurabilityPolicy.VOLATILE,
     )
-
-
-def _reject_constant(name):
-    raise ValueError(f"mesh snapshot contains {name}")
 
 
 class MeshRelay:
@@ -182,7 +179,7 @@ class MeshRelay:
 
     def on_connectivity(self, msg) -> None:
         try:
-            snapshot = json.loads(msg.data, parse_constant=_reject_constant)
+            snapshot = json.loads(msg.data, parse_constant=reject_json_constant)
             self.gate.update(snapshot, self.wall_clock())
         except (TypeError, ValueError) as exc:
             # Not adopted: the routes in force age out instead.

@@ -160,3 +160,46 @@ def test_sim_bridge_reports_mesh_network_in_v2_only(sim_module, monkeypatch):
     )
     assert legacy.cfg["network_iface"] == ""
     assert CONNECTIVITY_TOPIC not in legacy_node.subscriptions
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"epoch": -1},
+        {"tick": -1},
+        {"sim_s": -1},
+        {"unlimited": "false"},
+        {"cap_bandwidth": 1},
+        {"routes": [{"reachable": True, "rate_mbps": 0}]},
+        {"routes": [{"reachable": False, "rate_mbps": -1}]},
+        {"epoch": 2, "tick": 999},
+        {"tick": 50},
+        {"tick": 49},
+    ],
+)
+def test_bridge_and_gate_share_snapshot_validation(sim_module, monkeypatch, changes):
+    from adapters.mesh_transport import MeshGate
+
+    node = _ClockNode(sim_s=5.0)
+    (bridge,) = sim_module.build_bridges(
+        node, "http://backend", "robot_", ["bunker"], {}, {}, architecture="v2"
+    )
+    gate = MeshGate(["robot_0"])
+    initial = relayed_snapshot()
+    monkeypatch.setattr(sim_module.time, "monotonic", lambda: 100.0)
+    bridge._on_mesh_connectivity(NS(data=json.dumps(initial)))
+    gate.update(initial, 100.0)
+    changed = {**initial, "tick": 51, **changes}
+    monkeypatch.setattr(sim_module.time, "monotonic", lambda: 101.0)
+    bridge._on_mesh_connectivity(NS(data=json.dumps(changed)))
+    try:
+        gate.update(changed, 101.0)
+    except ValueError:
+        pass
+    assert gate.snapshot == initial
+    assert bridge._mesh_connectivity == (initial, 100.0)
+    assert gate.received_wall_s == 100.0
+    newer = {**initial, "epoch": 4, "tick": 0}
+    bridge._on_mesh_connectivity(NS(data=json.dumps(newer)))
+    gate.update(newer, 101.0)
+    assert bridge._mesh_connectivity == (gate.snapshot, gate.received_wall_s)

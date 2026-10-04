@@ -436,3 +436,9 @@ def test_runner_provenance_is_null_with_reasons(bundle, runner, orin, tmp_path):
     assert git["runner_versions"] == {"local": "fake/1"}
     assert git["runner_build_sha"] is None
     assert git["reasons"]["runner_build_sha"]
+
+
+def test_replay_harness_uses_bundle_hash_helper():
+    from tools import orin_replay, replay_bundle
+
+    assert orin_replay.sha256 is replay_bundle.sha256

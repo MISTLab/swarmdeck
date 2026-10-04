@@ -62,7 +62,12 @@ from adapters.runtime import (
 from adapters.session import run_adapter_session
 from adapters.exploration_architecture import exploration_architecture
 from adapters.exploration_telemetry import emit_event
-from adapters.mesh_transport import CONNECTIVITY_TOPIC, PeerTransport
+from adapters.mesh_transport import (
+    CONNECTIVITY_TOPIC,
+    PeerTransport,
+    reject_json_constant,
+    validate_new_snapshot,
+)
 from adapters.network_quality import mesh_network_quality
 from adapters.exploration import is_physical_no_progress_failure
 from adapters.navigation_result import (
@@ -179,10 +184,6 @@ def sim_exploration_architecture(
             path = REPO / path
         scenario = yaml.safe_load(path.read_text()) or {}
     return exploration_architecture(server_config, scenario)
-
-
-def _reject_json_constant(name):
-    raise ValueError(f"mesh snapshot contains {name}")
 
 
 def camera_point_to_map(
@@ -508,25 +509,12 @@ class RobotBridge(
         """Adopt a newer version 1 snapshot. A malformed one, an older epoch
         or a tick that does not advance is ignored, so the snapshot in force
         ages out instead of being refreshed."""
-        try:
-            snapshot = json.loads(msg.data, parse_constant=_reject_json_constant)
-        except (TypeError, ValueError):
-            return
-        if not (
-            isinstance(snapshot, dict)
-            and snapshot.get("version") == 1
-            and type(snapshot.get("epoch")) is int
-            and type(snapshot.get("tick")) is int
-            and type(snapshot.get("sim_s")) in (int, float)
-            and isinstance(snapshot.get("routes"), list)
-            and all(isinstance(route, dict) for route in snapshot["routes"])
-        ):
-            return
         current = self._mesh_connectivity
-        if current is not None and (snapshot["epoch"], snapshot["tick"]) <= (
-            current[0]["epoch"],
-            current[0]["tick"],
-        ):
+        try:
+            snapshot = json.loads(msg.data, parse_constant=reject_json_constant)
+            if not validate_new_snapshot(snapshot, current[0] if current else None):
+                return
+        except (TypeError, ValueError):
             return
         self._mesh_connectivity = (snapshot, time.monotonic())
 

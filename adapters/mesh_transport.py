@@ -109,13 +109,10 @@ class MeshGate:
         advance within the current epoch, is ignored: it adds no credit and
         does not refresh the wall-clock age. A malformed one raises
         ``ValueError`` and changes nothing."""
-        epoch, tick, sim_s = _validated(snapshot)
+        if not validate_new_snapshot(snapshot, self.snapshot):
+            return
+        epoch, sim_s = snapshot["epoch"], float(snapshot["sim_s"])
         current = self.snapshot
-        if current is not None:
-            if epoch < current["epoch"]:
-                return
-            if epoch == current["epoch"] and tick <= current["tick"]:
-                return
         restart = (
             current is None
             or epoch != current["epoch"]
@@ -296,6 +293,20 @@ def _is_current(snapshot, sim_s, wall_s, received_wall_s):
     except (KeyError, TypeError, ValueError):
         return False
     return abs(sim_age) <= SIM_STALE_S and 0.0 <= wall_age <= WALL_STALE_S
+
+
+def reject_json_constant(name):
+    raise ValueError(f"mesh snapshot contains {name}")
+
+
+def validate_new_snapshot(snapshot: dict, current: dict | None) -> bool:
+    """Validate a snapshot, then check its epoch/tick advances past current.
+
+    Malformed snapshots raise ValueError; old or duplicate ones return False
+    without refreshing the receive time in either the relay or heatmap.
+    """
+    epoch, tick, _ = _validated(snapshot)
+    return current is None or (epoch, tick) > (current["epoch"], current["tick"])
 
 
 def _validated(snapshot):

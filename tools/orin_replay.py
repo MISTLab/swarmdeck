@@ -18,7 +18,6 @@ repetitions of every scenario window. The legacy baseline never qualifies.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import math
 import platform
@@ -29,6 +28,10 @@ import sys
 from pathlib import Path, PurePosixPath
 
 REPO = Path(__file__).resolve().parents[1]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+from tools.replay_bundle import sha256  # noqa: E402
+
 MANIFEST_VERSION = 1
 REPORT_VERSION = 1
 REPETITIONS = 30
@@ -72,14 +75,6 @@ def _number(value) -> bool:
 
 def _count(value) -> bool:
     return type(value) is int and value >= 0
-
-
-def sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def load_manifest(path: Path) -> dict:
