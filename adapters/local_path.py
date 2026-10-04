@@ -10,6 +10,10 @@ from adapters.exploration import PlannerPath, PlannerPose, planner_path
 from adapters.route_progress import RouteProgress, advance_route_progress
 
 START, EXTEND, BREAK = 0, 1, 2
+# Paired with mgg_ros/local_planning_core.h kMaxRetained. Older ancestors
+# cannot be re-certified/invalidated by MGG; the current whole-path certificate
+# covers any geometry inherited from them.
+RETAINED_PATHS = 8
 
 
 @dataclass(frozen=True)
@@ -127,9 +131,9 @@ def local_path(msg, expected_frame: str) -> LocalPath:
 class LocalPathSplicer:
     """Offers do not change execution; accept only after the bridge's dispatch ack.
 
-    Keep every live ancestor, even after its geometry is retired. On clear or a
-    new root, only dead lineage is pruned, folding its tombstones into a session
-    watermark per epoch (map revisions restart with the planner process).
+    Keep ancestors within MGG's retention window, even after their geometry
+    is retired. Pruned tombstones fold into a session watermark per epoch
+    (map revisions restart with the planner process).
     """
 
     def __init__(self, session_id: str):
@@ -150,6 +154,9 @@ class LocalPathSplicer:
     def _key(path):
         return path.epoch, path.sequence_id
 
+    def _outside_retention(self, key):
+        return key[0] == self._epoch and key[1] < self._sequence - RETAINED_PATHS
+
     def _revision(self, key):
         revision = self._watermarks.get(key[0], 0)
         while key is not None:
@@ -167,6 +174,8 @@ class LocalPathSplicer:
             return
         key = (_uint(epoch, "epoch"), _uint(sequence_id, "sequence_id"))
         revision = _uint(map_revision, "map_revision")
+        if self._outside_retention(key):
+            return
         if key not in self._parents and (
             epoch < self._epoch
             or (epoch == self._epoch and sequence_id <= self._sequence)
@@ -257,7 +266,8 @@ class LocalPathSplicer:
         self._robot_xy = xy
         self.observe(xy)
         decision = self._decision(path)
-        self._offered = path if decision.accepted else None
+        if decision.accepted:
+            self._offered = path
         return decision
 
     def accept(self, path: LocalPath) -> None:
@@ -297,12 +307,19 @@ class LocalPathSplicer:
         key = self._key(self._executing) if self._executing is not None else None
         while key is not None:
             live.add(key)
-            key = self._parents.get(key)
+            parent = self._parents.get(key)
+            if parent is not None and self._outside_retention(parent):
+                self._parents[key] = None
+                break
+            key = parent
         for key in self._parents.keys() - live:
             del self._parents[key]
             self._watermarks[key[0]] = max(
                 self._watermarks.get(key[0], 0), self._invalidations.pop(key, 0)
             )
+        for key in list(self._invalidations):
+            if self._outside_retention(key):
+                del self._invalidations[key]
 
     def clear(self, reason: str) -> None:
         """Retire execution, not identity fences or invalidation tombstones."""

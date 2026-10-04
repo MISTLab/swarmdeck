@@ -5,7 +5,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from adapters.local_path import LocalPathSplicer, local_path
+from adapters.local_path import RETAINED_PATHS, LocalPathSplicer, local_path
 
 
 def message(
@@ -295,3 +295,55 @@ def test_spatial_commitment_on_sloped_path():
     assert splicer.offer(initial, (0, 0)).accepted
     splicer.accept(initial)
     assert splicer.observe((1, 0)) == pytest.approx(1.25**0.5)
+
+
+@pytest.mark.parametrize("rejected", [path(), path(7, kind=1, parent=4)])
+def test_rejected_offer_preserves_pending_dispatch_ack(rejected):
+    splicer, _ = executing()
+    pending = path(6, kind=1, parent=5)
+    assert splicer.offer(pending, (0, 0)).accepted
+    assert not splicer.offer(rejected, (0, 0)).accepted
+    splicer.accept(pending)
+    assert splicer.offer(path(7, kind=1, parent=6), (0, 0)).accepted
+
+
+def test_oldest_invalidation_after_ten_path_chain_is_retired():
+    splicer = LocalPathSplicer("session")
+    for sequence in range(1, 11):
+        candidate = path(sequence, kind=0 if sequence == 1 else 1, parent=sequence - 1)
+        assert splicer.offer(candidate, (0, 0)).accepted
+        splicer.accept(candidate)
+    splicer.note_invalidation("session", 1, 1, 12)
+    assert not splicer.executing_invalidated
+    # The retention-boundary ancestor still propagates genuine map events.
+    splicer.note_invalidation("session", 1, 10 - RETAINED_PATHS, 12)
+    assert splicer.executing_invalidated
+
+
+def test_long_splice_chain_has_bounded_ancestor_metadata():
+    splicer = LocalPathSplicer("session")
+    for sequence in range(1, 101):
+        candidate = path(sequence, kind=0 if sequence == 1 else 1, parent=sequence - 1)
+        assert splicer.offer(candidate, (0, 0)).accepted
+        splicer.accept(candidate)
+    assert len(splicer._parents) == RETAINED_PATHS + 1
+    assert min(sequence for _, sequence in splicer._parents) == 100 - RETAINED_PATHS
+
+
+def test_retention_bound_counts_sequences_not_only_accepted_paths():
+    splicer = LocalPathSplicer("session")
+    initial = path(1)
+    assert splicer.offer(initial, (0, 0)).accepted
+    splicer.accept(initial)
+    latest = path(RETAINED_PATHS + 2, kind=1, parent=1)
+    assert splicer.offer(latest, (0, 0)).accepted
+    splicer.accept(latest)
+    assert len(splicer._parents) == 1
+    splicer.note_invalidation("session", 1, 1, 12)
+    assert not splicer.executing_invalidated
+    # A never-accepted retired path must not poison the session watermark.
+    newest = path(RETAINED_PATHS + 3, kind=1, parent=latest.sequence_id)
+    assert splicer.offer(newest, (0, 0)).accepted
+    splicer.accept(newest)
+    splicer.note_invalidation("session", 1, 2, 12)
+    assert not splicer.executing_invalidated
