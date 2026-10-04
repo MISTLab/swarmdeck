@@ -25,8 +25,9 @@ void ExpectNear(double actual, double expected, double tolerance, const std::str
    Expect(std::isfinite(actual) && std::fabs(actual - expected) < tolerance, message.str());
 }
 
-const MeshRoute& Route(const std::vector<MeshRoute>& routes,
-                       const std::string& source, const std::string& destination) {
+/* By value: callers pass the temporary that compute_mesh_routes returns. */
+MeshRoute Route(const std::vector<MeshRoute>& routes,
+                const std::string& source, const std::string& destination) {
    for(const MeshRoute& route : routes) {
       if(route.source == source && route.destination == destination) return route;
    }
@@ -50,21 +51,21 @@ void MultiHop() {
       {"base_station", 0, 0, 0}, {"A", 40, 0, 0}, {"B", 80, 0, 0}};
    std::vector<MeshRoute> routes = compute_mesh_routes(nodes, 50, false);
    Expect(routes.size() == 9, "multi_hop: all ordered pairs, self included");
-   const MeshRoute& route = Route(routes, "base_station", "B");
+   const MeshRoute route = Route(routes, "base_station", "B");
    Expect(route.reachable, "multi_hop: base->B reachable");
    Expect(route.hops == 2, "multi_hop: base->B hops == 2");
    ExpectNear(route.rate_mbps, 30.8, 1e-9, "multi_hop: base->B rate");
-   const MeshRoute& self = Route(routes, "A", "A");
+   const MeshRoute self = Route(routes, "A", "A");
    Expect(self.reachable && self.hops == 0 && self.rate_mbps == 300,
           "multi_hop: self route is 0 hops at 300");
-   const MeshRoute& direct = Route(routes, "B", "A");
+   const MeshRoute direct = Route(routes, "B", "A");
    Expect(direct.hops == 1, "multi_hop: B->A is one hop");
    ExpectNear(direct.rate_mbps, 61.6, 1e-9, "multi_hop: B->A rate");
 }
 
 void VerticalRange() {
    std::vector<MeshNode> nodes = {{"low", 0, 0, 0}, {"high", 0, 0, 51}};
-   const MeshRoute& route = Route(compute_mesh_routes(nodes, 50, false), "low", "high");
+   const MeshRoute route = Route(compute_mesh_routes(nodes, 50, false), "low", "high");
    Expect(!route.reachable, "vertical_range: 51 m of z is unreachable");
    Expect(route.hops == 0 && route.rate_mbps == 0,
           "vertical_range: unreachable route has no hops and no rate");
@@ -92,7 +93,7 @@ void RouteTie() {
     * bottleneck through "b_near" must still win. */
    std::vector<MeshNode> nodes = {
       {"base_station", 0, 0, 0}, {"a_far", 40, 10, 0}, {"b_near", 40, 0, 0}, {"dst", 80, 0, 0}};
-   const MeshRoute& route = Route(compute_mesh_routes(nodes, 50, false), "base_station", "dst");
+   const MeshRoute route = Route(compute_mesh_routes(nodes, 50, false), "base_station", "dst");
    Expect(route.hops == 2, "route_tie: two hops");
    ExpectNear(route.rate_mbps, 30.8, 1e-9, "route_tie: greater bottleneck wins");
 
@@ -101,8 +102,8 @@ void RouteTie() {
       {"base_station", 0, 0, 0}, {"m", 40, 10, 0}, {"n", 40, -10, 0}, {"dst", 80, 0, 0}};
    std::vector<MeshNode> swapped = {
       {"base_station", 0, 0, 0}, {"n", 40, 10, 0}, {"m", 40, -10, 0}, {"dst", 80, 0, 0}};
-   const MeshRoute& first = Route(compute_mesh_routes(mirrored, 50, false), "base_station", "dst");
-   const MeshRoute& second = Route(compute_mesh_routes(swapped, 50, false), "base_station", "dst");
+   const MeshRoute first = Route(compute_mesh_routes(mirrored, 50, false), "base_station", "dst");
+   const MeshRoute second = Route(compute_mesh_routes(swapped, 50, false), "base_station", "dst");
    Expect(first == second, "route_tie: equal bottlenecks resolve the same either way");
    ExpectNear(first.rate_mbps, link_rate_mbps(std::sqrt(1700.0), 50) / 2, 1e-9,
               "route_tie: equal bottleneck rate");

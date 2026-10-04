@@ -180,6 +180,12 @@ def _fmt(value: float) -> str:
     return f"{value:.4f}".rstrip("0").rstrip(".") or "0"
 
 
+def _exact(value: float) -> str:
+    """Round-trip precision, for scalars a 4-decimal _fmt could zero or move."""
+    text = repr(float(value))
+    return text[:-2] if text.endswith(".0") else text
+
+
 def _vec(*values: float) -> str:
     return ",".join(_fmt(v) for v in values)
 
@@ -675,7 +681,7 @@ def generate_argos_xml(
             "         ARGoS ignores it on media; the controllers and the loop",
             "         function above load the module that registers it. -->",
             f'    <mesh_medium id="mesh" robots={_attr(",".join(robot_ids))}',
-            f"                 range_m={_attr(_fmt(mesh['range_m']))}"
+            f"                 range_m={_attr(_exact(mesh['range_m']))}"
             f" unlimited={_attr(str(mesh['unlimited']).lower())}"
             f" cap_bandwidth={_attr(str(mesh['cap_bandwidth']).lower())}",
             f"                 base_id={_attr(mesh['base_station']['id'])}"

@@ -1099,3 +1099,17 @@ def test_mesh_config_rejects_invalid_values(mesh, starts):
 
     with pytest.raises(ValueError):
         mesh_config({"simulation": {"mesh": mesh}}, starts)
+
+
+@pytest.mark.parametrize("range_m", [0.00001, 12.345678901])
+def test_mesh_range_survives_xml_serialization(tmp_path, cfg, range_m):
+    """range_m is written exactly, not with the 4-decimal coordinate format:
+    a small accepted range must not reach the medium as 0."""
+    config = yaml.safe_load(yaml.safe_dump(cfg))
+    config["simulation"] = {"mesh": {"range_m": range_m}}
+    path = tmp_path / "range.yaml"
+    path.write_text(yaml.safe_dump(config))
+    medium = ElementTree.fromstring(mas.generate_argos_xml(path)).find(
+        "media/mesh_medium"
+    )
+    assert float(medium.get("range_m")) == range_m

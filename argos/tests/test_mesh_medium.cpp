@@ -46,8 +46,9 @@ void Expect(bool condition, const std::string& what) {
    }
 }
 
-const MeshRoute& Route(const CSwarmdeckMeshMedium& medium,
-                       const std::string& source, const std::string& destination) {
+/* By value: Routes() is replaced on every medium update. */
+MeshRoute Route(const CSwarmdeckMeshMedium& medium,
+                const std::string& source, const std::string& destination) {
    for(const MeshRoute& route : medium.Routes()) {
       if(route.source == source && route.destination == destination) return route;
    }
@@ -115,7 +116,7 @@ int main(int argc, char** argv) {
       Expect(medium.Tick() == 0, "Tick() is 0 after load");
       Expect(medium.Routes().size() == 9, "three nodes give nine ordered pairs");
       Expect(Route(medium, "robot_0", "robot_1").reachable, "40 m apart: reachable");
-      const MeshRoute& viaRelay = Route(medium, "base_station", "robot_1");
+      const MeshRoute viaRelay = Route(medium, "base_station", "robot_1");
       Expect(viaRelay.reachable && viaRelay.hops == 2,
              "base -> robot_1 relays through robot_0");
       Expect(std::fabs(viaRelay.rate_mbps - 30.8) < 0.5, "base -> robot_1 rate is about 30.8");
