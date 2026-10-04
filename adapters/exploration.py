@@ -146,6 +146,10 @@ class PlannerPath:
     frame_id: str
     revision_ns: int
     poses: tuple[PlannerPose, ...]
+    # Atomic selector identity retained through reservation and lookahead waits.
+    goal_id: int | None = None
+    session_id: str = ""
+    request_id: str = ""
 
 
 def planner_path(
@@ -204,7 +208,14 @@ def planner_path(
         poses.append(PlannerPose(*values[:3], qx, qy, qz, qw))
     if not poses:
         raise ValueError("path is empty")
-    return PlannerPath(frame, revision_ns, tuple(poses))
+    return PlannerPath(
+        frame,
+        revision_ns,
+        tuple(poses),
+        getattr(path, "goal_id", None),
+        getattr(path, "session_id", ""),
+        getattr(path, "request_id", ""),
+    )
 
 
 def follow_path_goal(plan: PlannerPath):
@@ -2396,21 +2407,43 @@ class MggExploration:
         phase = {"controller succeeded": "reached", "controller failed": "failed"}.get(
             outcome, "cancelled"
         )
+        handover = getattr(self, "_event_handover", None)
+        self._event_handover = None
         emit_event(
-            "goal",
+            "handover" if handover is not None else "goal",
             self.bridge.id,
-            {"goal_id": goal_id, "phase": phase, "reason": outcome},
-            None,
+            {**(handover or {"goal_id": goal_id}), "phase": phase, "reason": outcome},
+            self._event_stamp() if handover is not None else None,
         )
 
-    def _start_goal_event(self, goal_id):
+    def _event_stamp(self):
+        return self.bridge.node.get_clock().now().nanoseconds / 1e9
+
+    def _start_goal_event(self, goal_id, plan):
         self._finish_goal_event("superseded")
+        handover = None
+        if getattr(self, "identified", False):
+            goal_id = plan.goal_id
+            handover = {
+                "goal_id": goal_id,
+                "session_id": plan.session_id,
+                "incoming_request_id": plan.request_id,
+                "route_length_m": sum(
+                    math.dist((a.x, a.y, a.z), (b.x, b.y, b.z))
+                    for a, b in zip(plan.poses, plan.poses[1:])
+                ),
+            }
         self._event_goal_id = goal_id
+        self._event_handover = handover
         emit_event(
-            "goal",
+            "handover" if handover is not None else "goal",
             self.bridge.id,
-            {"goal_id": goal_id, "phase": "started", "reason": "accepted"},
-            None,
+            {
+                **(handover or {"goal_id": goal_id}),
+                "phase": "started",
+                "reason": "accepted",
+            },
+            self._event_stamp() if handover is not None else None,
         )
 
     def _execute(self, plan, generation):
@@ -2469,7 +2502,7 @@ class MggExploration:
             return
         self.executing_plan = (plan, generation)
         self.executing_goal_generation = accepted
-        self._start_goal_event(accepted)
+        self._start_goal_event(accepted, plan)
         self.completed_goal_generation = None
         self.awaiting_replan_path = False
         self.timing.sent(self._robot_pose(plan))
@@ -2931,7 +2964,7 @@ class MggExploration:
         ):
             self.executing_plan = (plan, generation)
             self.executing_goal_generation = accepted
-            self._start_goal_event(accepted)
+            self._start_goal_event(accepted, plan)
             self.executing_released = False
             self.asked_ahead = False
             self.status = "exploring"
