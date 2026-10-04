@@ -2104,7 +2104,7 @@ def test_splice_preempted_result_before_acceptance(mod, monkeypatch, acceptance)
         _hardware_relay(bridge, 0.4)
         assert emitted[-1].linear.x == 0
     assert getattr(bridge, "_deferred_results", []) == []
-    assert getattr(bridge, "_pending_splices", {}) == {}
+    assert not getattr(bridge, "_pending_splices", ())
 
 
 def test_hardware_default_fence_halves_the_v2_controller_speed(mod):
@@ -2129,3 +2129,91 @@ def test_hardware_default_fence_halves_the_v2_controller_speed(mod):
     cap = fence.limit(twist(1.0), 0.0, 0.0, 0.0).linear.x
     assert fence.bounds.qualified is False
     assert 0 < cap <= vx_max / 2
+
+
+def _extension(sequence, start):
+    from adapters.local_path import EXTEND
+    from adapters.test.test_local_motion_fence import local_path_for, straight
+
+    return local_path_for(
+        straight(start=start, end=start + 10.0),
+        commit_m=8.0,
+        sequence=sequence,
+        parent=sequence - 1,
+        kind=EXTEND,
+    )
+
+
+def test_splice_overlapping_extensions_keep_preemption_results_pending(
+    mod, monkeypatch
+):
+    """A, then B and C sent before B's acceptance; B's result precedes C's."""
+    from action_msgs.msg import GoalStatus
+
+    bridge, emitted = _local_hardware(mod, monkeypatch)
+    bridge.exploration = MagicMock()
+    generation, first, _second = _hardware_executing(bridge)
+    _hardware_relay(bridge, 0.4)
+    _hardware_splice(bridge, _extension(2, 0.5))
+    b_response = bridge.path_client.send_goal_async.return_value
+    _hardware_splice(bridge, _extension(3, 0.75))
+    c_response = bridge.path_client.send_goal_async.return_value
+
+    b = _LocalHandle()
+    b_response.set_result(b)
+    assert bridge._goal_handle is b
+    preempted = SimpleNamespace(status=GoalStatus.STATUS_ABORTED, result=None)
+    first.result.set_result(preempted)
+    b.result.set_result(preempted)
+    assert bridge.nav_status == "active", "B's result waits for C"
+    bridge.exploration.controller_finished.assert_not_called()
+
+    c = _LocalHandle()
+    c_response.set_result(c)
+    assert bridge._goal_handle is c
+    assert bridge.nav_status == "active"
+    assert bridge._goal_generation == generation
+    assert bridge._nav_execution_enabled is True
+    bridge.exploration.controller_finished.assert_not_called()
+    _hardware_relay(bridge, 0.4)
+    assert emitted[-1].linear.x == pytest.approx(0.4)
+    assert first.cancel_calls == b.cancel_calls == c.cancel_calls == 0
+    assert getattr(bridge, "_deferred_results", []) == []
+    assert not getattr(bridge, "_pending_splices", ())
+
+
+@pytest.mark.parametrize("stale", ["STATUS_SUCCEEDED", "STATUS_ABORTED"])
+def test_splice_stale_result_after_many_replacements_is_ignored(
+    mod, monkeypatch, stale
+):
+    """More replacements than any bounded cache: old results still settle."""
+    from action_msgs.msg import GoalStatus
+
+    bridge, emitted = _local_hardware(mod, monkeypatch)
+    bridge.exploration = MagicMock()
+    generation, first, _second = _hardware_executing(bridge)
+    handles = [first]
+    for sequence in range(2, 12):  # ten replacements, results withheld
+        _hardware_splice(bridge, _extension(sequence, 0.05 * sequence))
+        handle = _LocalHandle()
+        bridge.path_client.send_goal_async.return_value.set_result(handle)
+        assert bridge._goal_handle is handle
+        handles.append(handle)
+
+    for old in handles[:-1]:
+        old.result.set_result(
+            SimpleNamespace(status=getattr(GoalStatus, stale), result=None)
+        )
+
+    assert bridge.nav_status == "active"
+    assert bridge._goal_handle is handles[-1]
+    assert bridge._goal_generation == generation
+    bridge.exploration.controller_finished.assert_not_called()
+    _hardware_relay(bridge, 0.4)
+    assert emitted[-1].linear.x == pytest.approx(0.4)
+    # The current goal's own result still ends it.
+    handles[-1].result.set_result(
+        SimpleNamespace(status=getattr(GoalStatus, stale), result=None)
+    )
+    assert bridge.nav_status != "active"
+    bridge.exploration.controller_finished.assert_called_once_with()

@@ -934,7 +934,6 @@ class RobotBridge(
         """Stop the executing path as well as the failed splice. Caller locks."""
         handle = self._goal_handle
         if handle is not None:
-            self._retire_route_handle(generation, handle)
             try:
                 handle.cancel_goal_async()
             except Exception:
@@ -942,43 +941,58 @@ class RobotBridge(
         self._finish_goal("failed", generation)
 
     def _note_pending_splice(self, serial: int) -> None:
-        """Remember which goal splice ``serial`` replaces. Caller locks."""
-        if self._goal_handle is not None:
-            pending = dict(getattr(self, "_pending_splices", {}))
-            pending[serial] = self._goal_handle
-            self._pending_splices = pending
+        """Remember that splice ``serial`` is in flight. Caller locks."""
+        pending = set(getattr(self, "_pending_splices", ()))
+        pending.add(serial)
+        self._pending_splices = pending
 
-    def _defer_superseded_result(self, future, generation, handle) -> bool:
-        """Hold the terminal of a goal a pending splice replaces. Caller locks.
+    def _splice_result(self, future, generation, handle, serial) -> None:
+        """The terminal of a goal ``splice_path`` sent as ``serial``.
 
-        Nav2 may deliver the preempted goal's result before the replacement's
-        acceptance; it is decided once the replacement is resolved.
+        Continuous splices keep the goal generation, so only the current goal
+        may end it: a replaced, fenced, failed or late goal settles silently,
+        however many replacements followed. Nav2 may also deliver the current
+        goal's preempted result before a newer splice's acceptance; that
+        result waits until no splice sent after it is pending.
         """
-        if handle is not self._goal_handle or generation != self._goal_generation:
-            return False
-        pending = getattr(self, "_pending_splices", {})
-        if not any(previous is handle for previous in pending.values()):
-            return False
-        deferred = list(getattr(self, "_deferred_results", []))
-        deferred.append((future, generation, handle))
-        self._deferred_results = deferred
-        return True
+        with self._goal_lock:
+            if handle is not self._goal_handle or generation != self._goal_generation:
+                # A watchdog may have retired it; its outcome is recorded.
+                self._settle_retired_route_handle(handle)
+                try:
+                    status = future.result().status
+                except Exception:
+                    self._mark_nav_quiet_unknown(generation)
+                    return
+                if status not in {
+                    GoalStatus.STATUS_SUCCEEDED,
+                    GoalStatus.STATUS_CANCELED,
+                    GoalStatus.STATUS_ABORTED,
+                }:
+                    self._mark_nav_quiet_unknown(generation)
+                return
+            if any(later > serial for later in getattr(self, "_pending_splices", ())):
+                deferred = list(getattr(self, "_deferred_results", []))
+                deferred.append((future, generation, handle, serial))
+                self._deferred_results = deferred
+                return
+            self._goal_result(future, generation, handle)
 
     def _resolve_pending_splice(self, serial: int) -> None:
-        """Release results no pending splice still holds back."""
+        """Release results no later pending splice holds back any more."""
         with self._goal_lock:
-            pending = dict(getattr(self, "_pending_splices", {}))
-            pending.pop(serial, None)
+            pending = set(getattr(self, "_pending_splices", ()))
+            pending.discard(serial)
             self._pending_splices = pending
             ready, waiting = [], []
             for entry in getattr(self, "_deferred_results", []):
-                held = any(previous is entry[2] for previous in pending.values())
+                held = any(later > entry[3] for later in pending)
                 (waiting if held else ready).append(entry)
             self._deferred_results = waiting
-            # A replaced goal is retired by now and settles silently; any
+            # A replaced goal is no longer current and settles silently; any
             # other outcome (rejection, Stop, fence) is decided as usual.
-            for future, generation, handle in ready:
-                self._goal_result(future, generation, handle)
+            for entry in ready:
+                self._splice_result(*entry)
 
     def _splice_response(self, future, generation, token, serial, plan) -> None:
         try:
@@ -1008,11 +1022,11 @@ class RobotBridge(
                         handle.cancel_goal_async()
                     except Exception:
                         self._mark_nav_quiet_unknown(generation)
-                    if generation == self._goal_generation:
-                        self._retire_route_handle(generation, handle)
                     try:
                         handle.get_result_async().add_done_callback(
-                            lambda done: self._goal_result(done, generation, handle)
+                            lambda done: self._splice_result(
+                                done, generation, handle, serial
+                            )
                         )
                     except Exception:
                         self._mark_nav_quiet_unknown(generation)
@@ -1022,10 +1036,14 @@ class RobotBridge(
                 self._fail_splice(generation)
                 return
             previous = self._goal_handle
-            if previous is not None and previous is not handle:
-                # Nav2 ends the preempted goal; its result settles silently.
+            if previous is not None and previous is not getattr(
+                self, "_splice_handle", None
+            ):
+                # A whole route preempted by a local path: its late result
+                # goes through _goal_result, which must not relabel this goal.
                 self._retire_route_handle(generation, previous)
             self._goal_handle = handle
+            self._splice_handle = handle
             self._splice_accepted = serial
             bridge_local_fence(self).arm(plan.session_id, plan)
             watchdog = bridge_route_watchdog(self)
@@ -1040,7 +1058,7 @@ class RobotBridge(
             try:
                 result = handle.get_result_async()
                 result.add_done_callback(
-                    lambda done: self._goal_result(done, generation, handle)
+                    lambda done: self._splice_result(done, generation, handle, serial)
                 )
             except Exception:
                 self._mark_nav_quiet_unknown(generation)
@@ -1069,12 +1087,12 @@ class RobotBridge(
             self._goal_handle = None
             self._reset_route_watchdog()
             if handle is not None:
-                generation = self._goal_generation
-                self._retire_route_handle(generation, handle)
+                # Its late result is no longer current: _splice_result
+                # settles it silently.
                 try:
                     handle.cancel_goal_async()
                 except Exception:
-                    self._mark_nav_quiet_unknown(generation)
+                    self._mark_nav_quiet_unknown(self._goal_generation)
             self.node.get_logger().warn(f"[{self.id}] local motion fenced: {reason}")
 
     def _on_nav_cmd_vel(self, msg) -> None:
@@ -1206,10 +1224,6 @@ class RobotBridge(
 
     def _goal_result(self, future, generation: int, handle=None) -> None:
         with self._goal_lock:
-            if handle is not None and self._defer_superseded_result(
-                future, generation, handle
-            ):
-                return
             if handle is not None and self._settle_retired_route_handle(handle):
                 # A watchdog already recorded this goal's failure and
                 # cancelled it. Its generation is still current, possibly

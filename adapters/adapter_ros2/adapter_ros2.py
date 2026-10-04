@@ -178,9 +178,9 @@ BODY_SERVICE_NAMES = (
 )
 # Missing these is normal on non-Spot robots; do not warn.
 OPTIONAL_BODY_SERVICES = frozenset({"power_on", "estop_release", "clear_keepalive"})
-# Spliced-away or fenced FollowPath handles whose result has not come back.
-# Nav2 ends a preempted goal at once, so a handful covers any backlog.
-MAX_RETIRED_SPLICE_HANDLES = 8
+# Whole-route FollowPath handles a local path preempted, whose result has not
+# come back. Nav2 ends a preempted goal at once, so a handful covers it.
+MAX_PREEMPTED_ROUTE_HANDLES = 8
 
 
 class HardwareBridge(
@@ -1302,17 +1302,10 @@ class HardwareBridge(
             and self.nav_status == "active"
         )
 
-    def _retire_splice_handle(self, handle) -> None:
-        """Settle ``handle``'s late result silently. Caller holds the lock."""
-        retired = list(getattr(self, "_retired_splice_handles", []))
-        retired.append(handle)
-        self._retired_splice_handles = retired[-MAX_RETIRED_SPLICE_HANDLES:]
-
     def _fail_splice(self) -> None:
         """Stop the executing path as well as the failed splice. Caller locks."""
         handle = self._goal_handle
         if handle is not None:
-            self._retire_splice_handle(handle)
             try:
                 handle.cancel_goal_async()
             except Exception:
@@ -1320,43 +1313,47 @@ class HardwareBridge(
         self._finish_goal("failed")
 
     def _note_pending_splice(self, serial: int) -> None:
-        """Remember which goal splice ``serial`` replaces. Caller locks."""
-        if self._goal_handle is not None:
-            pending = dict(getattr(self, "_pending_splices", {}))
-            pending[serial] = self._goal_handle
-            self._pending_splices = pending
+        """Remember that splice ``serial`` is in flight. Caller locks."""
+        pending = set(getattr(self, "_pending_splices", ()))
+        pending.add(serial)
+        self._pending_splices = pending
 
-    def _defer_superseded_result(self, future, generation, handle) -> bool:
-        """Hold the terminal of a goal a pending splice replaces. Caller locks.
+    def _on_splice_result(self, future, generation, handle, serial) -> None:
+        """The terminal of a goal ``splice_path`` sent as ``serial``.
 
-        Nav2 may deliver the preempted goal's result before the replacement's
-        acceptance; it is decided once the replacement is resolved.
+        Continuous splices keep the goal generation, so only the current goal
+        may end it: a replaced, fenced, failed or late goal settles silently,
+        however many replacements followed. Nav2 may also deliver the current
+        goal's preempted result before a newer splice's acceptance; that
+        result waits until no splice sent after it is pending.
         """
-        if handle is not self._goal_handle or generation != self._goal_generation:
-            return False
-        pending = getattr(self, "_pending_splices", {})
-        if not any(previous is handle for previous in pending.values()):
-            return False
-        deferred = list(getattr(self, "_deferred_results", []))
-        deferred.append((future, generation, handle))
-        self._deferred_results = deferred
-        return True
+        with self._goal_lock:
+            if handle is not self._goal_handle or generation != self._goal_generation:
+                if handle is getattr(self, "_route_stalled_handle", None):
+                    self._route_stalled_handle = None
+                return
+            if any(later > serial for later in getattr(self, "_pending_splices", ())):
+                deferred = list(getattr(self, "_deferred_results", []))
+                deferred.append((future, generation, handle, serial))
+                self._deferred_results = deferred
+                return
+            self._on_goal_result(future, generation, handle)
 
     def _resolve_pending_splice(self, serial: int) -> None:
-        """Release results no pending splice still holds back."""
+        """Release results no later pending splice holds back any more."""
         with self._goal_lock:
-            pending = dict(getattr(self, "_pending_splices", {}))
-            pending.pop(serial, None)
+            pending = set(getattr(self, "_pending_splices", ()))
+            pending.discard(serial)
             self._pending_splices = pending
             ready, waiting = [], []
             for entry in getattr(self, "_deferred_results", []):
-                held = any(previous is entry[2] for previous in pending.values())
+                held = any(later > entry[3] for later in pending)
                 (waiting if held else ready).append(entry)
             self._deferred_results = waiting
-            # A replaced goal is retired by now and settles silently; any
+            # A replaced goal is no longer current and settles silently; any
             # other outcome (rejection, Stop, fence) is decided as usual.
-            for future, generation, handle in ready:
-                self._on_goal_result(future, generation, handle)
+            for entry in ready:
+                self._on_splice_result(*entry)
 
     def _on_splice_response(self, future, generation, token, serial, plan) -> None:
         try:
@@ -1391,10 +1388,16 @@ class HardwareBridge(
                 self._fail_splice()
                 return
             previous = self._goal_handle
-            if previous is not None and previous is not handle:
-                # Nav2 ends the preempted goal; its result settles silently.
-                self._retire_splice_handle(previous)
+            if previous is not None and previous is not getattr(
+                self, "_splice_handle", None
+            ):
+                # A whole route preempted by a local path: its late result
+                # goes through _on_goal_result, which must not end this goal.
+                preempted = list(getattr(self, "_preempted_route_handles", []))
+                preempted.append(previous)
+                self._preempted_route_handles = preempted[-MAX_PREEMPTED_ROUTE_HANDLES:]
             self._goal_handle = handle
+            self._splice_handle = handle
             self._splice_accepted = serial
             bridge_local_fence(self).arm(plan.session_id, plan)
             watchdog = bridge_route_watchdog(self)
@@ -1410,7 +1413,9 @@ class HardwareBridge(
             try:
                 result = handle.get_result_async()
                 result.add_done_callback(
-                    lambda f, g=generation, h=handle: self._on_goal_result(f, g, h)
+                    lambda f, g=generation, h=handle, n=serial: (
+                        self._on_splice_result(f, g, h, n)
+                    )
                 )
             except Exception as exc:
                 self.node.get_logger().warn(
@@ -1446,7 +1451,8 @@ class HardwareBridge(
             self._goal_handle = None
             self._reset_route_watchdog()
             if handle is not None:
-                self._retire_splice_handle(handle)
+                # Its late result is no longer current: _on_splice_result
+                # settles it silently.
                 try:
                     handle.cancel_goal_async()
                 except Exception:
@@ -1901,16 +1907,11 @@ class HardwareBridge(
 
     def _on_goal_result(self, future, generation: int, handle=None) -> None:
         with self._goal_lock:
-            if handle is not None and self._defer_superseded_result(
-                future, generation, handle
-            ):
-                return
-            retired = getattr(self, "_retired_splice_handles", [])
-            if handle is not None and any(entry is handle for entry in retired):
-                # A spliced-away, fenced or late local path: its owner has
-                # already moved on, so its terminal changes nothing.
-                self._retired_splice_handles = [
-                    entry for entry in retired if entry is not handle
+            preempted = getattr(self, "_preempted_route_handles", [])
+            if handle is not None and any(entry is handle for entry in preempted):
+                # A whole route a local path replaced: its owner has moved on.
+                self._preempted_route_handles = [
+                    entry for entry in preempted if entry is not handle
                 ]
                 return
             if handle is not None and handle is getattr(
