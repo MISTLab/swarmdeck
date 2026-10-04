@@ -8,8 +8,12 @@ from uuid import uuid4
 
 from adapters.exploration import MggExploration, is_physical_no_progress_failure
 from adapters.exploration_architecture import exploration_architecture
-from adapters.exploration_telemetry import emit_event
-from adapters.local_events import local_exec_payload, route_length_m, splice_payload
+from adapters.local_events import (
+    WRITER,
+    local_exec_payload,
+    route_length_m,
+    splice_payload,
+)
 from adapters.peer_separation import (
     DEFAULT_PRIORITY_WAIT_MAX_S,
     DEFAULT_YIELD_HOLD_S,
@@ -79,7 +83,8 @@ class LocalPathExecutor:
     Native events (C4a): ``splice`` for each current-session path decision,
     invalidation break and missed braking deadline; ``local_exec`` once when a
     route starts (an objective, or an EXPLORE guidance target) and once when it
-    ends, never per extension.
+    ends, never per extension. Fencing and identity changes come first; events
+    are only queued to ``events`` (never blocking, never raising).
     """
 
     def __init__(self, bridge):
@@ -138,6 +143,7 @@ class LocalPathExecutor:
         self.misses = self.breaks = 0
         # (session_id, route_id, route_length_m) of the started, unended route.
         self._open_route = None
+        self.events = WRITER
         self.timer = bridge.node.create_timer(0.2, lambda: self.tick(time.monotonic()))
 
     @property
@@ -275,11 +281,16 @@ class LocalPathExecutor:
                 self._fail(f"mode rejected: {exc}")
 
     def _emit(self, kind, payload):
+        # Stamped now (sim time in simulation), so the writer's delay cannot
+        # reorder it; an unset clock leaves the wall time to place it.
         try:
-            emit_event(kind, self.bridge.id, payload, None)
-        except ValueError as exc:
-            # Telemetry never decides execution.
-            self.bridge.node.get_logger().warning(f"dropped {kind} event: {exc}")
+            nanoseconds = self.bridge.node.get_clock().now().nanoseconds
+        except Exception:
+            nanoseconds = None
+        stamp = (
+            nanoseconds / 1e9 if type(nanoseconds) is int and nanoseconds > 0 else None
+        )
+        self.events.submit(kind, self.bridge.id, payload, stamp)
 
     def _splice(self, outcome, path=None, reason=None):
         self._emit(
@@ -330,22 +341,20 @@ class LocalPathExecutor:
         )
 
     def _fail(self, reason):
-        self._end_route("failed", reason)
         if self._owns():
             stop_retreat = getattr(self.bridge, "stop_tilt_retreat", None)
             if callable(stop_retreat):
                 stop_retreat({self.generation}, reason)
             self.bridge.set_nav_status_if_current(self.generation, "failed")
             self.bridge._nav_failure_reason = reason
-        self.end(reason)
+        self.end(reason, route_phase="failed")
 
-    def end(self, reason):
+    def end(self, reason, *, route_phase="cancelled"):
         with self.bridge._goal_lock:
             if not self.active:
                 return
             session = self.session_id
             owned = self._owns()
-            self._end_route("cancelled", reason)
             self.active, self._ready, self.session_id = False, False, None
             self.reason = reason
             self.path = None
@@ -359,6 +368,7 @@ class LocalPathExecutor:
                     client.call_async(self._request(session, request_id, "IDLE"))
                 except Exception as exc:
                     self.bridge.node.get_logger().warning(f"local IDLE failed: {exc}")
+            self._end_route(route_phase, reason)
             if self.on_end is not None:
                 self.on_end(reason)
 
@@ -472,8 +482,8 @@ class LocalPathExecutor:
                 return
             self._broken.add(key)
             self.breaks += 1
-            self._splice("broken", self.path, msg.reason)
             self.bridge.fence_local_motion(msg.reason)
+            self._splice("broken", self.path, msg.reason)
             # MGG has already scheduled an immediate BREAK for this request.
             # Keep its request and the invalidated lineage so that BREAK can
             # name its parent; no new handshake may discard that replacement.
@@ -567,10 +577,10 @@ class LocalPathExecutor:
         return True
 
     def _reached(self):
-        self._end_route("reached", "route reached")
         self.bridge.fence_local_motion("route reached")
         self.path = None
         self.splicer.clear("route reached")
+        self._end_route("reached", "route reached")
         if self.mode == "FOLLOW_ROUTE":
             self.bridge.set_nav_status_if_current(self.generation, "succeeded")
             self.end("reached")

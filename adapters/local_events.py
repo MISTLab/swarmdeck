@@ -3,11 +3,97 @@
 The local planner node emits ``local_plan``, ``local_status`` and
 ``local_request`` itself (MGG ``mgg_ros/local_events.h``). Every payload carries
 ``session_id``; fields after p0's required ones are optional extras.
+
+The executor never writes events itself: ``WRITER`` does, on its own thread,
+so a slow or broken stdout can neither block nor fail a caller holding the
+goal lock.
 """
 
 from __future__ import annotations
 
+import logging
 import math
+import queue
+import threading
+import time
+
+from adapters.exploration_telemetry import emit_event
+
+_LOG = logging.getLogger(__name__)
+
+
+class EventWriter:
+    """Writes events with p0's ``emit_event`` on one daemon thread, in order.
+
+    ``submit`` never blocks and never raises. A full queue drops the newest
+    event; an event the transport or envelope refuses is dropped too. Either
+    way the loss is counted and the next event written carries the count as
+    the optional extra ``telemetry_dropped``.
+    """
+
+    def __init__(self, capacity: int = 1024):
+        self._queue = queue.Queue(capacity)
+        self._lock = threading.Lock()
+        self._thread = None
+        self._unreported = 0
+        self.dropped = 0  # Events lost so far, full queue or transport.
+        self.failed = 0  # Of those, refused by the transport or envelope.
+
+    def _lost(self, count, *, failed=False):
+        with self._lock:
+            self._unreported += count
+            self.dropped += count
+            self.failed += failed
+            total = self.dropped
+        if total == count or total % 100 == 0:
+            _LOG.warning("native telemetry dropped %d event(s) in total", total)
+
+    def submit(self, kind: str, robot_id: str, payload: dict, stamp) -> bool:
+        try:
+            self._queue.put_nowait((kind, robot_id, payload, stamp))
+            with self._lock:
+                if self._thread is None:
+                    self._thread = threading.Thread(
+                        target=self._run, name="local-events", daemon=True
+                    )
+                    self._thread.start()
+            return True
+        except queue.Full:
+            self._lost(1)
+        except Exception:  # Thread start failure: telemetry, not execution.
+            _LOG.exception("native telemetry writer unavailable")
+            self._lost(1)
+        return False
+
+    def _run(self):
+        while True:
+            kind, robot_id, payload, stamp = self._queue.get()
+            try:
+                with self._lock:
+                    reported, self._unreported = self._unreported, 0
+                if reported:
+                    payload = {**payload, "telemetry_dropped": reported}
+                try:
+                    emit_event(kind, robot_id, payload, stamp)
+                except Exception as exc:
+                    with self._lock:
+                        self._unreported += reported
+                    _LOG.warning("native %s event not written: %s", kind, exc)
+                    self._lost(1, failed=True)
+            finally:
+                self._queue.task_done()
+
+    def flush(self, timeout_s: float = 5.0) -> bool:
+        """True once every submitted event was written or counted as lost."""
+        deadline = time.monotonic() + timeout_s
+        while self._queue.unfinished_tasks:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.001)
+        return True
+
+
+WRITER = EventWriter()
 
 
 def _xy(point) -> tuple[float, float]:

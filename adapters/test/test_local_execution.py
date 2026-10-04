@@ -9,6 +9,7 @@ from unittest.mock import Mock
 import pytest
 
 from adapters.test.test_local_path import message
+from adapters.local_events import EventWriter
 from adapters.local_execution import LocalPathExecutor
 
 
@@ -110,6 +111,8 @@ def local_rig(monkeypatch):
 
     bridge.node.create_client.side_effect = client
     executor = LocalPathExecutor(bridge)
+    # Its own writer: no other test's queued events reach this test's capture.
+    executor.events = EventWriter()
     bridge.local_executor = executor
     return bridge, executor, clients
 
@@ -777,6 +780,7 @@ def test_explore_route_events_once_per_guidance_target(local_rig):
         executor.on_guidance(guidance(3, x=20.0))  # A new target supersedes it.
         executor.on_guidance(guidance(4, kind=2))  # COMPLETE ends it.
         executor.end("stop")
+        assert executor.events.flush()
     routes = [
         (
             e["payload"]["route_id"],
