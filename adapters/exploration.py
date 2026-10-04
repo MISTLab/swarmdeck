@@ -2747,4 +2747,11 @@ def configure_exploration(bridge):
             f"[{bridge.id}] exploration disabled: no full-path controller configured"
         )
         enabled = False
-    bridge.exploration = MggExploration(bridge, config) if enabled else None
+    from adapters.local_execution import ground_v2
+
+    if enabled and ground_v2(bridge):
+        from adapters.continuous_exploration import ContinuousExploration
+
+        bridge.exploration = ContinuousExploration(bridge, config)
+    else:
+        bridge.exploration = MggExploration(bridge, config) if enabled else None

@@ -1456,3 +1456,20 @@ def test_an_exploration_handoff_cannot_erase_a_replacement_claim(monkeypatch):
         claim_b.generation
     )
     assert planner._active_route[0] == claim_b.generation
+
+
+def test_v2_objective_uses_follow_route_not_legacy_departure(monkeypatch):
+    bridge, planner, client = rig(monkeypatch, lambda req: response_for(req))
+    bridge.cfg = {"exploration_architecture": "v2"}
+    bridge.robot_type = "bunker"
+    executor = Mock()
+    executor.begin.return_value = "fresh-session"
+    monkeypatch.setattr("adapters.local_execution.local_executor", lambda b: executor)
+    claim = planner.claim_objective("navigate", {"x": 12.0, "y": 0.0})
+    assert planner.execute_claimed(claim)
+    client.call_async.assert_not_called()
+    bridge.follow_path.assert_not_called()
+    assert executor.begin.call_args.args == ("FOLLOW_ROUTE", claim.generation)
+    assert executor.begin.call_args.kwargs["goal"]["frame_id"] == planner.frame
+    assert executor.begin.call_args.kwargs["tolerance_m"] > 0
+    assert not planner.execute_claimed(claim)

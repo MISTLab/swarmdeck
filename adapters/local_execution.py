@@ -1,0 +1,424 @@
+"""Session-fenced ground local execution; ROS transport, no global cell policy."""
+
+from __future__ import annotations
+
+import math
+import time
+from uuid import uuid4
+
+from adapters.exploration_architecture import exploration_architecture
+from adapters.local_motion_fence import bridge_local_fence
+from adapters.local_path import BREAK, START, LocalPathSplicer, local_path
+
+
+def ground_v2(bridge):
+    cfg = bridge.cfg or {}
+    architecture = exploration_architecture(
+        cfg, cfg.get("exploration"), cfg.get("planning")
+    )
+    return architecture == "v2" and getattr(bridge, "robot_type", None) not in (
+        "drone",
+        "iridia_drone",
+    )
+
+
+def local_executor(bridge):
+    executor = getattr(bridge, "local_executor", None)
+    if not isinstance(executor, LocalPathExecutor):
+        executor = bridge.local_executor = LocalPathExecutor(bridge)
+    return executor
+
+
+def local_controller_result(bridge, future):
+    """Consume a current splice result; the bridge already checked handle identity.
+
+    Dispatch may be newer than Nav2's accepted handle. Such an older result
+    cannot complete the executor's new sequence, even within the same session.
+    """
+    executor = getattr(bridge, "local_executor", None)
+    if not isinstance(executor, LocalPathExecutor):
+        return False
+    fence = getattr(bridge, "_local_fence", None)
+    path = getattr(fence, "path", None)
+    if not executor._owns() or path is None:
+        return True
+    try:
+        outcome = future.result()
+        status = {4: "succeeded", 5: "cancelled", 6: "failed"}.get(
+            outcome.status, "failed"
+        )
+        reason = str(getattr(getattr(outcome, "result", None), "error_msg", ""))
+    except Exception as exc:
+        status, reason = "failed", str(exc)
+    if path == getattr(executor, "_dispatching", None):
+        executor._early_result = (status, reason)
+    elif path == executor.path:
+        executor.controller_finished(status, reason)
+    return True
+
+
+class LocalPathExecutor:
+    """Both mode acknowledgements precede dispatch. The bridge owns braking.
+
+    Every callback uses the bridge goal lock, also used by Stop/teleop and
+    action acceptance. Lineage and feedback advance on acknowledged dispatch;
+    the bridge independently retains the old physical fence until Nav2 accepts.
+    """
+
+    def __init__(self, bridge):
+        from mgg_msgs.srv import SetLocalPlannerMode
+        from mgg_msgs.msg import (
+            LocalPath,
+            LocalPathFeedback,
+            LocalPathInvalidation,
+            LocalPlannerStatus,
+            GlobalGuidance,
+        )
+        from rclpy.qos import QoSProfile, DurabilityPolicy
+
+        self.bridge = bridge
+        self.request_type = SetLocalPlannerMode.Request
+        self.feedback_type = LocalPathFeedback
+        cfg = bridge.cfg or {}
+        config = cfg.get("planning") or cfg.get("exploration") or {}
+        namespace = str(config.get("namespace") or f"/{bridge.id}/mgg").rstrip("/")
+        self.clients = [
+            bridge.node.create_client(
+                SetLocalPlannerMode, f"{namespace}/{suffix}/set_mode"
+            )
+            for suffix in ("local_planner", "guidance")
+        ]
+        self.feedback_publisher = bridge.node.create_publisher(
+            LocalPathFeedback, f"{namespace}/local_planner/local_path_feedback", 10
+        )
+        latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.subscriptions = [
+            bridge.node.create_subscription(msg, f"{namespace}/{topic}", callback, qos)
+            for msg, topic, callback, qos in (
+                (LocalPath, "local_planner/local_path", self.on_local_path, 10),
+                (LocalPlannerStatus, "local_planner/status", self.on_status, latched),
+                (
+                    LocalPathInvalidation,
+                    "local_planner/local_path_invalidation",
+                    self.on_invalidation,
+                    10,
+                ),
+                (GlobalGuidance, "global_guidance", self.on_guidance, latched),
+            )
+        ]
+        self.active = False
+        self.session_id = None
+        self.request_id = None
+        self.last_status = None
+        self.route_id = None
+        self.path = None
+        self.mode = None
+        self.reason = ""
+        self.on_route_reached = None
+        self.on_status_changed = None
+        self.on_guidance_changed = None
+        self.on_end = None
+        self.misses = self.breaks = 0
+        self.timer = bridge.node.create_timer(0.2, lambda: self.tick(time.monotonic()))
+
+    @property
+    def frame(self):
+        odom = getattr(self.bridge, "_odom_frame", None)
+        return odom if isinstance(odom, str) and odom else self.bridge.navigation_frame
+
+    def _owns(self):
+        return self.active and self.generation == self.bridge._goal_generation
+
+    def _matches(self, msg, *, request=True):
+        return (
+            self._owns()
+            and self._ready
+            and msg.session_id == self.session_id
+            and (not request or msg.request_id == self.request_id)
+        )
+
+    def begin(self, mode, generation, goal=None, tolerance_m=0.0, route=()):
+        with self.bridge._goal_lock:
+            if generation != self.bridge._goal_generation:
+                return None
+            if mode not in ("EXPLORE", "FOLLOW_ROUTE"):
+                raise ValueError("local execution requires EXPLORE or FOLLOW_ROUTE")
+            if not math.isfinite(tolerance_m) or tolerance_m < 0:
+                raise ValueError("invalid goal tolerance")
+            if self.active:
+                self.end("superseded")
+            self.mode, self.generation = mode, generation
+            self.goal = dict(goal) if goal else None
+            self.tolerance_m, self.route = tolerance_m, tuple(route)
+            self.session_id = str(uuid4())
+            self.route_id = str(uuid4())
+            self.splicer = LocalPathSplicer(self.session_id)
+            self.path = self.last_status = None
+            self.reason = ""
+            self._status_stamp = None
+            self._guidance_sequence = -1
+            self._guidance_target = None
+            self._broken = set()
+            self._epoch = 0
+            self.last_activity = time.monotonic()
+            self._last_xy = None
+            self._feedback_at = -math.inf
+            self.active = True
+            self._missed_seen = bridge_local_fence(self.bridge).missed_count
+            self._request_mode()
+            return self.session_id if self.active else None
+
+    def _request(self, session, request_id, mode):
+        from geometry_msgs.msg import Point
+
+        request = self.request_type()
+        request.session_id, request.request_id = session, request_id
+        request.mode = getattr(self.request_type, mode)
+        goal = self.goal or {}
+        request.frame_id = str(goal.get("frame_id") or self.bridge.navigation_frame)
+        request.goal.x, request.goal.y, request.goal.z = (
+            float(goal.get(axis, 0.0)) for axis in ("x", "y", "z")
+        )
+        request.tolerance_m = self.tolerance_m
+        request.route = [
+            Point(x=float(p.x), y=float(p.y), z=float(p.z)) for p in self.route
+        ]
+        return request
+
+    def _request_mode(self):
+        self.request_id = str(uuid4())
+        self._ready = False
+        self._accepted = set()
+        session, request_id = self.session_id, self.request_id
+        try:
+            for index, client in enumerate(self.clients):
+                if not client.service_is_ready():
+                    raise RuntimeError("local/guidance mode service unavailable")
+                future = client.call_async(
+                    self._request(session, request_id, self.mode)
+                )
+                future.add_done_callback(
+                    lambda done, i=index: self._mode_answer(
+                        done, session, request_id, i
+                    )
+                )
+                if not self.active:
+                    break
+        except Exception as exc:
+            self._fail(f"mode request failed: {exc}")
+
+    def _mode_answer(self, future, session, request_id, index):
+        with self.bridge._goal_lock:
+            if not self._owns() or (session, request_id) != (
+                self.session_id,
+                self.request_id,
+            ):
+                return
+            try:
+                response = future.result()
+                if not response.accepted:
+                    raise RuntimeError(response.reason)
+                if index == 0:
+                    self._epoch = response.epoch
+                self._accepted.add(index)
+                self._ready = len(self._accepted) == 2
+            except Exception as exc:
+                self._fail(f"mode rejected: {exc}")
+
+    def _fail(self, reason):
+        if self._owns():
+            self.bridge.set_nav_status_if_current(self.generation, "failed")
+            self.bridge._nav_failure_reason = reason
+        self.end(reason)
+
+    def end(self, reason):
+        with self.bridge._goal_lock:
+            if not self.active:
+                return
+            session = self.session_id
+            owned = self._owns()
+            self.active, self._ready, self.session_id = False, False, None
+            self.reason = reason
+            self.path = None
+            self.splicer.clear(reason)
+            # Identity is retired BEFORE either physical cancellation or IDLE.
+            if owned:
+                self.bridge.fence_local_motion(reason)
+            request_id = str(uuid4())
+            for client in self.clients:
+                try:
+                    client.call_async(self._request(session, request_id, "IDLE"))
+                except Exception as exc:
+                    self.bridge.node.get_logger().warning(f"local IDLE failed: {exc}")
+            if self.on_end is not None:
+                self.on_end(reason)
+
+    def on_local_path(self, msg):
+        with self.bridge._goal_lock:
+            if not self._matches(msg):
+                return
+            try:
+                path = local_path(msg, self.frame)
+            except ValueError:
+                return
+            if path.epoch < self._epoch:
+                return
+            sample = self.bridge._local_motion_sample(path.plan.frame_id)
+            if sample is None:
+                return
+            decision = self.splicer.offer(path, sample[0])
+            if not decision.accepted:
+                return
+            start = path.poses[0]
+            stationary = all(
+                (p.x, p.y, p.z) == (start.x, start.y, start.z) for p in path.poses
+            )
+            if stationary:
+                if (
+                    not path.reaches_goal
+                    or math.dist(sample[0], (path.poses[-1].x, path.poses[-1].y))
+                    > self.tolerance_m
+                ):
+                    return
+                self.splicer.accept(path)
+                self.path = path
+                self._reached()
+                return
+            if path.kind == BREAK or (path.kind == START and self.path is not None):
+                self.bridge.fence_local_motion("local path break/restart")
+            self._dispatching, self._early_result = path, None
+            try:
+                sent = self.bridge.splice_path(path, self.generation)
+            finally:
+                self._dispatching = None
+            if type(sent) is not int or sent != self.generation:
+                return
+            self.splicer.accept(path)
+            self.path = path
+            self._epoch = path.epoch
+            if self._early_result is not None:
+                self.controller_finished(*self._early_result)
+
+    def on_status(self, msg):
+        with self.bridge._goal_lock:
+            if not self._matches(msg):
+                return
+            stamp = (msg.stamp.sec, msg.stamp.nanosec)
+            if self._status_stamp is not None and stamp <= self._status_stamp:
+                return
+            self._status_stamp = stamp
+            self.last_status = msg
+            if self.on_status_changed is not None:
+                self.on_status_changed(msg)
+
+    def on_guidance(self, msg):
+        with self.bridge._goal_lock:
+            if (
+                not self._matches(msg, request=False)
+                or msg.sequence_id <= self._guidance_sequence
+            ):
+                return
+            self._guidance_sequence = msg.sequence_id
+            if msg.kind == 1 and self.mode == "EXPLORE":
+                target = (msg.header.frame_id, msg.target.x, msg.target.y, msg.target.z)
+                if target != self._guidance_target:
+                    self.route_id = str(uuid4())
+                    self._guidance_target = target
+            if self.on_guidance_changed is not None:
+                self.on_guidance_changed(msg)
+
+    def on_invalidation(self, msg):
+        with self.bridge._goal_lock:
+            # Invalidations remain safety-relevant while a replan awaits its ack.
+            if not self._owns() or msg.session_id != self.session_id:
+                return
+            self.splicer.note_invalidation(
+                msg.session_id, msg.epoch, msg.sequence_id, msg.map_revision
+            )
+            if not self.splicer.executing_invalidated or self.path is None:
+                return
+            key = (self.path.epoch, self.path.sequence_id)
+            if key in self._broken:
+                return
+            self._broken.add(key)
+            self.breaks += 1
+            self.bridge.fence_local_motion(msg.reason)
+            self._request_mode()
+
+    def controller_finished(self, status, reason):
+        with self.bridge._goal_lock:
+            if not self._owns() or self.path is None:
+                return
+            if status == "succeeded" and self.path.reaches_goal:
+                self._reached()
+                return
+            self.bridge.fence_local_motion(reason or "local segment finished")
+            self.path = None
+            self.splicer.clear("segment finished")
+            self._feedback(time.monotonic())
+            self._request_mode()
+
+    def _reached(self):
+        self.bridge.fence_local_motion("route reached")
+        self.path = None
+        self.splicer.clear("route reached")
+        if self.mode == "FOLLOW_ROUTE":
+            self.bridge.set_nav_status_if_current(self.generation, "succeeded")
+            self.end("reached")
+        else:
+            self._feedback(time.monotonic())
+        if self.on_route_reached is not None:
+            self.on_route_reached()
+
+    def _feedback(self, now):
+        fence = bridge_local_fence(self.bridge)
+        msg = self.feedback_type()
+        msg.header.frame_id = self.frame
+        msg.header.stamp = self.bridge.node.get_clock().now().to_msg()
+        msg.session_id, msg.epoch = self.session_id, self._epoch
+        msg.sequence_id, msg.progress_m, msg.speed_mps = 0, 0.0, 0.0
+        msg.state = "idle"
+        # Task 8 advances lineage on dispatch. Reporting the older armed path
+        # here would make MGG extend a parent the splicer has already retired.
+        # The bridge still brakes within that older prefix until Nav2 accepts.
+        path = self.path
+        if path is not None and path.session_id == self.session_id:
+            msg.sequence_id, msg.epoch, msg.state = (
+                path.sequence_id,
+                path.epoch,
+                "executing",
+            )
+            sample = self.bridge._local_motion_sample(path.plan.frame_id)
+            if sample is not None:
+                msg.progress_m = self.splicer.observe(sample[0])
+                msg.speed_mps = float(sample[1] or 0.0)
+        msg.deceleration_mps2 = fence.bounds.deceleration_mps2
+        msg.latency_s = fence.bounds.latency_s
+        msg.speed_cap_mps = fence.speed_cap_mps
+        self.feedback_publisher.publish(msg)
+        self._feedback_at = now
+
+    def tick(self, now):
+        with self.bridge._goal_lock:
+            if not self.active:
+                return
+            if not self._owns():
+                # Operator cancellation already fenced motion under this lock.
+                self.end("superseded")
+                return
+            fence = bridge_local_fence(self.bridge)
+            self.misses += max(0, fence.missed_count - self._missed_seen)
+            self._missed_seen = fence.missed_count
+            sample = self.bridge._local_motion_sample(self.frame)
+            if sample is not None:
+                xy = sample[0]
+                if self._last_xy is not None and math.dist(xy, self._last_xy) >= 0.05:
+                    self.last_activity = now
+                    self._last_xy = xy
+                elif self._last_xy is None:
+                    self._last_xy = xy
+            if now - self.last_activity >= 120.0:
+                self._fail("local execution idle for 120 s")
+                return
+            if self._ready and now - self._feedback_at >= 0.2 - 1e-9:
+                self._feedback(now)

@@ -1337,6 +1337,10 @@ class HardwareBridge(
                 deferred.append((future, generation, handle, serial))
                 self._deferred_results = deferred
                 return
+            from adapters.local_execution import local_controller_result
+
+            if local_controller_result(self, future):
+                return
             self._on_goal_result(future, generation, handle)
 
     def _resolve_pending_splice(self, serial: int) -> None:
@@ -2113,6 +2117,11 @@ class HardwareBridge(
 
     def cancel_goal(self) -> int:
         with self._goal_lock:
+            from adapters.local_execution import LocalPathExecutor
+
+            executor = getattr(self, "local_executor", None)
+            if isinstance(executor, LocalPathExecutor):
+                executor.end("cancelled")
             # A latched drive must not re-apply after a cancel or stop.
             self._pending_drive = None
             fence = getattr(self, "_local_fence", None)

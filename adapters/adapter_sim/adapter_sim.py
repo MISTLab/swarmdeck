@@ -976,6 +976,10 @@ class RobotBridge(
                 deferred.append((future, generation, handle, serial))
                 self._deferred_results = deferred
                 return
+            from adapters.local_execution import local_controller_result
+
+            if local_controller_result(self, future):
+                return
             self._goal_result(future, generation, handle)
 
     def _resolve_pending_splice(self, serial: int) -> None:
@@ -2083,6 +2087,11 @@ class RobotBridge(
 
     def _cancel_nav(self) -> int:
         with self._goal_lock:
+            from adapters.local_execution import LocalPathExecutor
+
+            executor = getattr(self, "local_executor", None)
+            if isinstance(executor, LocalPathExecutor):
+                executor.end("cancelled")
             fence = getattr(self, "_local_fence", None)
             if fence is not None:
                 fence.invalidate()
@@ -2424,8 +2433,14 @@ def build_bridges(
     platforms: list[str],
     fleet_cfg: dict,
     start_poses: dict,
+    architecture: str | None = None,
 ) -> list[RobotBridge]:
     """One RobotBridge per simulated robot, configured from the session config."""
+    from adapters.exploration_architecture import exploration_architecture
+
+    architecture = exploration_architecture(
+        fleet_cfg, {"exploration_architecture": architecture}
+    )
     thresholds = sim_tilt_thresholds(fleet_cfg)
     from drone_bridge import DroneBridge
 
@@ -2442,6 +2457,7 @@ def build_bridges(
                 platform,
                 **({"fleet_cfg": fleet_cfg} if drone else {}),
                 exploration_config={
+                    "exploration_architecture": architecture,
                     "enabled": os.environ.get("SWARMDECK_MGG_ENABLED", "0").lower()
                     in ("1", "true", "yes"),
                     "peer_coordination": os.environ.get(
@@ -2463,6 +2479,7 @@ def build_bridges(
                     ),
                 },
                 planning_config={
+                    "exploration_architecture": architecture,
                     "backend": os.environ.get("SWARMDECK_PLANNING_BACKEND", ""),
                     **planning_limits(platform),
                 },
@@ -2499,6 +2516,7 @@ def main() -> None:
     node = create_adapter_node()
     http_url = f"http://{args.host}:{args.port}"
     fleet_cfg: dict = {}
+    deployment_cfg: dict = {}
     start_poses: dict = {}
     try:
         with urllib.request.urlopen(f"{http_url}/api/config", timeout=5) as response:
@@ -2526,8 +2544,16 @@ def main() -> None:
         print(f"[adapter_sim] assuming every robot is a {DEFAULT_ROBOT_PROFILE}")
         platforms = [DEFAULT_ROBOT_PROFILE] * robot_count
 
+    from adapters.exploration_architecture import exploration_architecture
+
     bridges = build_bridges(
-        node, http_url, args.prefix, platforms[:robot_count], fleet_cfg, start_poses
+        node,
+        http_url,
+        args.prefix,
+        platforms[:robot_count],
+        fleet_cfg,
+        start_poses,
+        architecture=exploration_architecture(deployment_cfg, fleet_cfg),
     )
     for bridge in bridges:
         print(

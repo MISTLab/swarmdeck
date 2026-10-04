@@ -1,0 +1,382 @@
+"""Session, request and terminal boundaries of the production local executor."""
+
+from concurrent.futures import Future
+from types import ModuleType, SimpleNamespace as NS
+import sys
+import threading
+from unittest.mock import Mock
+
+import pytest
+
+from adapters.test.test_local_path import message
+from adapters.local_execution import LocalPathExecutor
+
+
+class Request:
+    IDLE, EXPLORE, FOLLOW_ROUTE = range(3)
+
+    def __init__(self):
+        self.goal = NS(x=0.0, y=0.0, z=0.0)
+        self.route = []
+
+
+class Feedback:
+    def __init__(self):
+        self.header = NS(frame_id="", stamp=None)
+
+
+@pytest.fixture
+def local_rig(monkeypatch):
+    for name in (
+        "mgg_msgs",
+        "mgg_msgs.srv",
+        "mgg_msgs.msg",
+        "rclpy",
+        "rclpy.qos",
+        "geometry_msgs",
+        "geometry_msgs.msg",
+    ):
+        monkeypatch.setitem(sys.modules, name, ModuleType(name))
+    sys.modules["mgg_msgs.srv"].SetLocalPlannerMode = NS(Request=Request)
+    msgs = sys.modules["mgg_msgs.msg"]
+    for name in (
+        "LocalPath",
+        "LocalPlannerStatus",
+        "LocalPathInvalidation",
+        "GlobalGuidance",
+    ):
+        setattr(msgs, name, type(name, (), {}))
+    msgs.LocalPathFeedback = Feedback
+    sys.modules["geometry_msgs.msg"].Point = lambda **kw: NS(**kw)
+    sys.modules["rclpy.qos"].QoSProfile = lambda **kw: NS(**kw)
+    sys.modules["rclpy.qos"].DurabilityPolicy = NS(TRANSIENT_LOCAL=1)
+    bridge = NS(
+        id="robot_0",
+        cfg={},
+        navigation_frame="odom",
+        robot_type="bunker",
+        _goal_lock=threading.RLock(),
+        _goal_generation=3,
+        node=Mock(),
+        nav_status="active",
+        _local_fence=None,
+        local_motion_fence_watchdog=Mock(),
+        splice_path=Mock(return_value=3),
+        fence_local_motion=Mock(),
+        cancel_goal=Mock(return_value=3),
+        _local_motion_sample=Mock(return_value=((0.0, 0.0), 0.0, 0.0)),
+        set_nav_status_if_current=Mock(return_value=True),
+        set_goal_pending_if_current=Mock(return_value=True),
+    )
+    bridge.splice_path.side_effect = lambda path, generation: generation
+    clients = []
+
+    def client(*args):
+        c = Mock()
+        c.service_is_ready.return_value = True
+        c.requests, c.futures = [], []
+
+        def call(req):
+            f = Future()
+            c.requests.append(req)
+            c.futures.append(f)
+            return f
+
+        c.call_async.side_effect = call
+        clients.append(c)
+        return c
+
+    bridge.node.create_client.side_effect = client
+    executor = LocalPathExecutor(bridge)
+    bridge.local_executor = executor
+    return bridge, executor, clients
+
+
+def accept(clients):
+    for c in clients:
+        if not c.futures[-1].done():
+            c.futures[-1].set_result(NS(accepted=True, epoch=1, reason="accepted"))
+
+
+def begin(rig, mode="FOLLOW_ROUTE", goal=None):
+    bridge, executor, clients = rig
+    session = executor.begin(
+        mode, 3, goal=goal or {"x": 8.0, "y": 0.0, "frame_id": "map"}, tolerance_m=0.3
+    )
+    accept(clients)
+    return session
+
+
+def wire(executor, **kwargs):
+    msg = message(session=executor.session_id, **kwargs)
+    msg.request_id = executor.request_id
+    return msg
+
+
+def status(executor, cycle, value="no_local_target"):
+    return NS(
+        session_id=executor.session_id,
+        request_id=executor.request_id,
+        status=value,
+        reason="checked",
+        map_revision=11,
+        stamp=NS(sec=cycle, nanosec=0),
+    )
+
+
+def test_request_ids_fresh_and_shared(local_rig):
+    _, executor, clients = local_rig
+    begin(local_rig)
+    first = clients[0].requests[-1]
+    assert first.request_id == clients[1].requests[-1].request_id
+    assert first.session_id == clients[1].requests[-1].session_id
+    assert first.frame_id == "map"
+    begin(local_rig)
+    second = clients[0].requests[-1]
+    assert second.request_id != first.request_id
+    assert second.session_id != first.session_id
+
+
+def test_stop_restart_objective_delayed_outputs(local_rig):
+    bridge, executor, clients = local_rig
+    begin(local_rig, "EXPLORE")
+    old_path, old_status = wire(executor), status(executor, 1)
+    executor.end("stop")
+    new_session = begin(local_rig)
+    executor.on_local_path(old_path)
+    executor.on_status(old_status)
+    assert clients[0].requests[-1].session_id == new_session
+    assert bridge.splice_path.call_count == 0
+    assert executor.last_status is None
+    executor.on_local_path(wire(executor))
+    assert bridge.splice_path.call_count == 1
+
+
+def test_outputs_wait_for_both_acceptances(local_rig):
+    bridge, executor, clients = local_rig
+    executor.begin("EXPLORE", 3)
+    msg = wire(executor)
+    clients[0].futures[-1].set_result(NS(accepted=True, epoch=1))
+    executor.on_local_path(msg)
+    executor.on_status(status(executor, 1))
+    assert not bridge.splice_path.called and executor.last_status is None
+    clients[1].futures[-1].set_result(NS(accepted=True, epoch=1))
+    executor.on_local_path(msg)
+    assert bridge.splice_path.called
+
+
+def test_mode_rejection_and_delayed_acceptance_cannot_restart(local_rig):
+    bridge, executor, clients = local_rig
+    executor.begin("EXPLORE", 3)
+    old = [c.futures[-1] for c in clients]
+    old[0].set_result(NS(accepted=False, reason="unavailable"))
+    assert not executor.active
+    old[1].set_result(NS(accepted=True, epoch=1))
+    assert not executor.active
+    assert bridge.fence_local_motion.called
+    bridge.set_nav_status_if_current.assert_called_with(3, "failed")
+    assert "unavailable" in bridge._nav_failure_reason
+
+
+def test_ordinary_objective_completion(local_rig):
+    bridge, executor, clients = local_rig
+    begin(local_rig)
+    reached = Mock()
+    executor.on_route_reached = reached
+    executor.on_local_path(wire(executor))
+    executor.controller_finished("succeeded", "")
+    assert not reached.called and executor.active
+    accept(clients)
+    terminal = wire(executor, sequence=6)
+    terminal.reaches_goal = True
+    executor.on_local_path(terminal)
+    executor.controller_finished("succeeded", "")
+    assert reached.call_count == 1 and not executor.active
+    begin(local_rig, goal={"x": 0.0, "y": 0.0, "frame_id": "odom"})
+    stationary = wire(executor, points=[0], prefix=1, commit=0.0)
+    stationary.reaches_goal = True
+    executor.on_local_path(stationary)
+    assert reached.call_count == 2 and not executor.active
+
+
+def test_stationary_terminal_rechecks_tolerance(local_rig):
+    bridge, executor, _ = local_rig
+    begin(local_rig)
+    msg = wire(executor, points=[8], prefix=1, commit=0.0)
+    msg.reaches_goal = True
+    executor.on_route_reached = Mock()
+    executor.on_local_path(msg)
+    assert not executor.on_route_reached.called
+    assert not bridge.splice_path.called
+    assert executor.active
+
+
+def test_deadline_and_invalidation_are_counted_once(local_rig):
+    bridge, executor, clients = local_rig
+    begin(local_rig)
+    executor.on_local_path(wire(executor))
+    fence = bridge._local_fence
+    fence.missed_count += 1
+    executor.tick(executor.last_activity + 1)
+    executor.tick(executor.last_activity + 2)
+    invalid = NS(
+        session_id=executor.session_id,
+        epoch=1,
+        sequence_id=5,
+        map_revision=12,
+        reason="obstacle",
+    )
+    executor.on_invalidation(invalid)
+    executor.on_invalidation(invalid)
+    assert executor.misses == executor.breaks == 1
+    assert clients[0].requests[-1].request_id == clients[1].requests[-1].request_id
+    assert bridge.fence_local_motion.called
+
+
+def test_feedback_bounds_and_idle_timeout(local_rig):
+    bridge, executor, _ = local_rig
+    begin(local_rig)
+    msg = wire(executor)
+    executor.on_local_path(msg)
+    bridge._local_fence.arm(executor.session_id, executor.path)
+    now = executor.last_activity
+    executor.tick(now + 0.2)
+    feedback = executor.feedback_publisher.publish.call_args.args[0]
+    assert feedback.session_id == executor.session_id and feedback.sequence_id == 5
+    assert feedback.deceleration_mps2 > 0 and feedback.latency_s >= 0.2
+    executor.tick(now + 121)
+    assert not executor.active and "120" in executor.reason
+
+
+def test_generation_loss_drops_path_synchronously(local_rig):
+    bridge, executor, _ = local_rig
+    begin(local_rig)
+    bridge._goal_generation += 1
+    executor.on_local_path(wire(executor))
+    assert not bridge.splice_path.called
+
+
+def test_only_current_controller_sequence_can_complete(local_rig):
+    from adapters.local_execution import local_controller_result
+
+    bridge, executor, _ = local_rig
+    begin(local_rig)
+    msg = wire(executor)
+    executor.on_local_path(msg)
+    old = executor.path
+    bridge._local_fence.arm(executor.session_id, old)
+    terminal = wire(executor, sequence=6, kind=1, parent=5)
+    terminal.reaches_goal = True
+    executor.on_local_path(terminal)
+    executor.on_route_reached = Mock()
+    result = Future()
+    result.set_result(NS(status=4))
+    assert local_controller_result(bridge, result)
+    assert not executor.on_route_reached.called
+    bridge._local_fence.arm(executor.session_id, executor.path)
+    assert local_controller_result(bridge, result)
+    assert executor.on_route_reached.call_count == 1
+
+
+def test_old_mode_responses_and_request_status_are_ignored(local_rig):
+    bridge, executor, clients = local_rig
+    executor.begin("EXPLORE", 3)
+    old_futures = [c.futures[-1] for c in clients]
+    old_status = status(executor, 99)
+    begin(local_rig)
+    for future in old_futures:
+        future.set_result(NS(accepted=False, reason="old refusal"))
+    executor.on_status(old_status)
+    assert executor.active and executor.last_status is None
+    executor.on_local_path(wire(executor))
+    assert bridge.splice_path.called
+
+
+def test_end_retires_identity_before_physical_cancel(local_rig):
+    bridge, executor, _ = local_rig
+    begin(local_rig)
+
+    def check(reason):
+        assert not executor.active and executor.session_id is None
+
+    bridge.fence_local_motion.side_effect = check
+    executor.end("teleop")
+
+
+def test_local_status_does_not_extend_idle_deadline(local_rig):
+    _, executor, _ = local_rig
+    begin(local_rig)
+    initial = executor.last_activity
+    for i in range(1, 121):
+        executor.on_status(status(executor, i, "waiting_for_map"))
+        executor.tick(initial + i)
+    assert not executor.active
+
+
+# Exercise the two real action callback seams as well as the ROS-free boundary.
+from adapters.test.test_adapter_ros2 import mod as hardware_module
+
+
+@pytest.mark.parametrize("hardware", [False, True])
+def test_real_bridge_splice_results_and_stop_identity(
+    local_rig, sim_module, hardware_module, monkeypatch, hardware
+):
+    from unittest.mock import patch
+
+    if hardware:
+        from adapters.test.test_adapter_ros2 import _local_hardware, _LocalHandle
+
+        bridge, _ = _local_hardware(hardware_module, monkeypatch)
+    else:
+        from adapters.test.test_adapter_sim_goals import _local_bridge, _LocalHandle
+
+        bridge, _ = _local_bridge(sim_module, monkeypatch)
+    _, executor, clients = local_rig
+    executor.bridge = bridge
+    bridge.local_executor = executor
+    bridge._local_motion_sample = Mock(return_value=((0.0, 0.0), 0.0, 0.0))
+    bridge.navigation_frame = "odom"
+    if hardware:
+        bridge._odom_frame = "odom"
+    executor.begin(
+        "FOLLOW_ROUTE", 4, goal={"x": 8.0, "frame_id": "odom"}, tolerance_m=0.3
+    )
+    accept(clients)
+    msg = wire(executor)
+    msg.reaches_goal = True
+    response = Future()
+    bridge.path_client.send_goal_async.return_value = response
+    with patch("adapters.exploration.follow_path_goal", return_value=Mock()):
+        executor.on_local_path(msg)
+    handle = _LocalHandle()
+    response.set_result(handle)
+    executor.on_route_reached = Mock()
+    handle.result.set_result(NS(status=4))
+    assert executor.on_route_reached.call_count == 1
+    assert bridge.nav_status == "succeeded"
+    executor.begin("EXPLORE", bridge._goal_generation)
+    accept(clients)
+    bridge.cancel_goal()
+    assert executor.session_id is None and not executor.active
+
+
+def test_local_path_uses_measured_odometry_frame_not_goal_frame(local_rig):
+    bridge, executor, _ = local_rig
+    bridge.navigation_frame = "map"
+    bridge._odom_frame = "odom"
+    begin(local_rig)
+    executor.on_local_path(wire(executor))
+    assert bridge.splice_path.called
+
+
+def test_feedback_lineage_tracks_dispatch_while_physical_fence_waits(local_rig):
+    bridge, executor, _ = local_rig
+    begin(local_rig)
+    executor.on_local_path(wire(executor))
+    first = executor.path
+    bridge._local_fence.arm(executor.session_id, first)
+    executor.on_local_path(wire(executor, sequence=6, kind=1, parent=5))
+    executor.tick(executor.last_activity + 0.2)
+    feedback = executor.feedback_publisher.publish.call_args.args[0]
+    assert feedback.sequence_id == 6
+    assert bridge._local_fence.path.sequence_id == 5
