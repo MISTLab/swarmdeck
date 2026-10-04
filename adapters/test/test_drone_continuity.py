@@ -229,13 +229,19 @@ def test_a_refused_continuation_leaves_the_current_route_to_end_normally(
     assert bridge.nav_status == "succeeded"
 
 
+@pytest.mark.parametrize("identified", [False, True])
 def test_a_continuation_ending_where_the_route_ends_is_not_flown(
-    drone_module, sim_module, monkeypatch
+    drone_module, sim_module, monkeypatch, identified
 ):
     """MGG may pick the same viewpoint again while the drone is still on its
     way: nothing to continue to."""
     rig = continuity_rig(drone_module, sim_module, monkeypatch)
     bridge = rig.bridge
+    bridge.exploration.identified = identified
+    failed_sites = []
+    monkeypatch.setattr(
+        bridge, "_record_failed_site", lambda *args: failed_sites.append(args)
+    )
     generation = bridge.follow_path(level_plan(1.0, 5.0))
     route = bridge._goal_handle
     rig.ego(10, "EXEC_TRAJ")
@@ -252,6 +258,7 @@ def test_a_continuation_ending_where_the_route_ends_is_not_flown(
     )
     assert bridge._goal_handle is route and len(rig.goals()) == 1
     assert bridge.flight_counters()["continuations_same_target"] == 1
+    assert failed_sites == []
 
 
 def test_a_continuation_of_a_route_that_has_ended_is_stale(

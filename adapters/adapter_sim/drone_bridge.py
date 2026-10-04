@@ -2482,6 +2482,7 @@ class DroneBridge(RobotBridge):
         refusal = self.supervisor.route_refusal(objective)
         waypoints = ego_waypoints(plan)
         path = tuple((p.x, p.y, p.z) for p in plan.poses)
+        original_endpoint = path[-1]
         unflown = None
         if objective == "explore" and refusal is None:
             unflown, waypoints, path = self._cut_before_wall(waypoints, path)
@@ -2494,6 +2495,12 @@ class DroneBridge(RobotBridge):
                 self._record_wall_refusal(
                     self._point_along(path, crossing), "narrow free run"
                 )
+        selector_wall_refused = (
+            objective == "explore"
+            and getattr(getattr(self, "exploration", None), "identified", False)
+            and unflown is not None
+            and unflown.startswith(UNFLOWN_WALL_REASON.split("{", 1)[0])
+        )
         clamp = None
         if objective == "explore":
             # A scouting route's last goal keeps to the preferred height
@@ -2586,6 +2593,10 @@ class DroneBridge(RobotBridge):
                     why = "it ends where the route under way ends"
                     counter = "continuations_same_target"
                 if why is not None:
+                    if selector_wall_refused and why == unflown:
+                        self._record_failed_site(
+                            original_endpoint, FAILED_SITE_REACH_M, plan.frame_id
+                        )
                     if clearance_refused:
                         self._route_counters["clearance_refusals"] += 1
                         self._record_failed_site(
@@ -2611,6 +2622,10 @@ class DroneBridge(RobotBridge):
                 self._cancel_nav()
             generation = self._goal_generation
             if unflown is not None:
+                if selector_wall_refused:
+                    self._record_failed_site(
+                        original_endpoint, FAILED_SITE_REACH_M, plan.frame_id
+                    )
                 if clearance_refused:
                     self._route_counters["clearance_refusals"] += 1
                     self._record_failed_site(

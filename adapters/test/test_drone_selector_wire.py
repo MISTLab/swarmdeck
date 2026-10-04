@@ -216,3 +216,89 @@ def test_selector_current_session_status_is_accepted(selector_rig):
         )
     )
     assert not explorer.active and explorer.status == "complete"
+
+
+def test_selector_wall_refusal_continuity(selector_rig, monkeypatch):
+    """Real refusal/exclusion/adapter wire; MGG is the continuity rig's peer.
+
+    DroneSelectorDriver.WallRefusalExclusionSelectsDifferentGoal covers the
+    peer's real onScoutingExclusions -> invalidation -> selection half.
+    """
+    from adapters.scouting_exclusions import shared_scouting_exclusions
+    from adapters.test.test_drone_bridge import l_corner_walls, scouting_route
+    from adapters.test.test_drone_continuity import selector_status
+    from adapters.test.test_exploration import path
+
+    rig = selector_rig
+    explorer = rig.make()
+    bridge = rig.bridge
+    # Minimal ROS message constructors for the actual exclusion publisher.
+    monkeypatch.setitem(
+        sys.modules,
+        "geometry_msgs.msg",
+        NS(
+            Pose=lambda: NS(position=NS(x=0.0, y=0.0, z=0.0), orientation=NS(w=1.0)),
+            PoseArray=lambda: NS(header=NS(frame_id=""), poses=[]),
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "rclpy.qos",
+        NS(
+            QoSProfile=lambda **kw: NS(**kw),
+            DurabilityPolicy=NS(TRANSIENT_LOCAL=7),
+        ),
+    )
+    exclusions = shared_scouting_exclusions(bridge)
+    exclusions.clock = lambda: rig.clock[0]
+    explorer.start()
+    rig.fly(6.0, y=0.0)
+    bridge.obstacles.add_points(l_corner_walls(), (6.0, 0.0, 1.3))
+    first = rig.clients["pci_trigger_identified"].call_async.call_args.args[0]
+    message = path(
+        frame="robot_4/odom", stamp=2, points=[(6.0, 0.0, 1.3), (10.0, 8.0, 1.3)]
+    )
+    message.session_id, message.request_id, message.goal_id = (
+        explorer.session_id,
+        first.request_id,
+        1,
+    )
+    message.continuation = False
+    explorer.on_identified_path(message)
+    outgoing = bridge._goal_handle
+    assert outgoing is not None
+    rig.ego(10, "EXEC_TRAJ")
+    rig.fly(6.5, speed=0.1, y=1.3)
+    assert (
+        bridge.follow_path(
+            scouting_route((6.5, 1.3, 1.3), (10.0, 8.0, 1.3)),
+            expected_generation=bridge._goal_generation,
+            continues=outgoing,
+        )
+        is False
+    )
+    assert exclusions.live_sites() == ((10.0, 8.0, 1.3, 0.75),)
+    published = exclusions.publisher.publish.call_args.args[0]
+    assert published.header.frame_id == "robot_4/odom"
+    assert [(p.position.x, p.position.y, p.position.z) for p in published.poses] == [
+        (10.0, 8.0, 0.75)
+    ]
+    # MGG's receipt invalidates the commitment (real callback covered in C++).
+    explorer.on_selector_status(selector_status(explorer, 5))
+    request = rig.clients["pci_replan_identified"].call_async.call_args.args[0]
+    assert request.continuation
+    replacement = path(
+        frame="robot_4/odom", stamp=3, points=[(6.5, 1.3, 1.3), (3.0, 0.0, 1.3)]
+    )
+    replacement.session_id, replacement.request_id, replacement.goal_id = (
+        explorer.session_id,
+        request.request_id,
+        2,
+    )
+    replacement.continuation = True
+    explorer.on_identified_path(replacement)
+    # The service response and path may arrive in either order.
+    explorer.lookahead.future.set_result(NS(success=True, message=""))
+    assert bridge._goal_handle is not outgoing
+    assert rig.goals()[-1][1] == (3.0, 0.0, 1.3)
+    assert not rig.cancels() and not rig.held()
