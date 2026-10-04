@@ -46,6 +46,7 @@ from cslam_common_interfaces.msg import (
     OptimizationResult,
     RobotHeartbeat,
 )
+from cslam.mesh_topics import mesh_receive_topic, mesh_sources
 
 from autonomy.contracts import (
     ComponentRevision,
@@ -436,6 +437,37 @@ def backend_counter_status(core, snapshot):
     return counters
 
 
+def peer_cslam_topics(robot_index, robot_count, mesh_topics):
+    """The C-SLAM peer topics the bridge observes, by stream.
+
+    Without the simulated mesh these are the legacy shared topics. With it
+    (``swarmdeck.mesh_topics``, deploy/cslam/mesh_endpoints.json) the bridge
+    hears each source robot on its own mesh receive topic, as the C-SLAM
+    nodes do, so it sees only what the mesh delivered to this robot.
+    """
+    sources = mesh_sources(robot_index, robot_count, mesh_topics)
+    return {
+        "optimized_estimates": [
+            mesh_receive_topic(
+                robot_index, source, "cslam/optimized_estimates", mesh_topics
+            )
+            for source in sources
+        ],
+        "heartbeat": [
+            mesh_receive_topic(
+                robot_index, peer, f"/r{peer}/cslam/heartbeat", mesh_topics
+            )
+            for peer in range(robot_count)
+        ],
+        "inter_robot_loop_closure": [
+            mesh_receive_topic(
+                robot_index, source, "/cslam/inter_robot_loop_closure", mesh_topics
+            )
+            for source in sources
+        ],
+    }
+
+
 def planning_product_root(peer_root):
     """Storage selection only: epoch fencing always uses the real peer root."""
     enabled = os.environ.get("SWARMDECK_MOLA_PLANNER_MAPS", "true").lower() == "true"
@@ -455,6 +487,7 @@ class Bridge(Node):
             "mission_id": "",
             "map_epoch": 0,
             "run_id": "",
+            "swarmdeck.mesh_topics": False,
             "sensor_namespace": "robot_0",
             "base_frame": "robot_0/base_link",
             "odom_frame": "robot_0/odom",
@@ -750,23 +783,21 @@ class Bridge(Node):
         self.create_subscription(
             KeyframeOdom, "cslam/keyframe_odom", self.key_odom, 100
         )
-        self.create_subscription(
-            OptimizationResult, "cslam/optimized_estimates", self.optimized, 100
+        peer_topics = peer_cslam_topics(
+            p["robot_index"], len(names), bool(p["swarmdeck.mesh_topics"])
         )
-        for index in names:
-            self.create_subscription(
-                RobotHeartbeat, f"/r{index}/cslam/heartbeat", self.peer_heartbeat, 10
-            )
+        for topic in peer_topics["optimized_estimates"]:
+            self.create_subscription(OptimizationResult, topic, self.optimized, 100)
+        for topic in peer_topics["heartbeat"]:
+            self.create_subscription(RobotHeartbeat, topic, self.peer_heartbeat, 10)
         # Verification outcomes are published on a fleet-global topic. Keep
         # bounded counters in the local status file so an absent descriptor
         # exchange can be distinguished from geometric rejection and from a
         # later optimizer/replication failure without recording sensor data.
-        self.create_subscription(
-            InterRobotLoopClosure,
-            "/cslam/inter_robot_loop_closure",
-            self.inter_robot_closure,
-            100,
-        )
+        for topic in peer_topics["inter_robot_loop_closure"]:
+            self.create_subscription(
+                InterRobotLoopClosure, topic, self.inter_robot_closure, 100
+            )
         if self.sensor_context is not None:
             self._configure_coordination_relays()
             self.sensor_executor = SingleThreadedExecutor(context=self.sensor_context)

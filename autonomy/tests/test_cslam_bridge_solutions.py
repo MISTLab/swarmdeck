@@ -10,6 +10,7 @@ acceptance by the adopted order after the core moved acceptance to
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import json
 import sys
 import threading
@@ -28,6 +29,8 @@ from autonomy.mapping import CorrectionAwareMapper, SubmapStore
 
 REPO = Path(__file__).resolve().parents[2]
 BRIDGE_SOURCE = REPO / "swarmdeck_ros/src/swarmdeck_peer/swarmdeck_peer/cslam_bridge.py"
+# Installed as cslam.mesh_topics in the C-SLAM image; loaded from source here.
+MESH_TOPICS_SOURCE = REPO / "deploy/cslam/mesh_topics.py"
 
 STUBBED_ROS_MODULES = [
     "rclpy",
@@ -50,15 +53,23 @@ STUBBED_ROS_MODULES = [
     "cslam_common_interfaces",
     "cslam_common_interfaces.msg",
 ]
+MESH_MODULES = ["cslam", "cslam.mesh_topics"]
 
 
 @pytest.fixture(scope="module")
 def bridge_module():
     """The imported bridge module, with its ROS imports stubbed."""
 
-    saved = {name: sys.modules.get(name) for name in STUBBED_ROS_MODULES}
+    saved = {name: sys.modules.get(name) for name in STUBBED_ROS_MODULES + MESH_MODULES}
     for name in STUBBED_ROS_MODULES:
         sys.modules[name] = MagicMock()
+    sys.modules["cslam"] = types.ModuleType("cslam")
+    spec = importlib.util.spec_from_file_location(
+        "cslam.mesh_topics", MESH_TOPICS_SOURCE
+    )
+    mesh_topics = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mesh_topics)
+    sys.modules["cslam.mesh_topics"] = mesh_topics
     # `class Bridge(Node)` needs a real base class, and `except
     # TransformException` a real exception class.
     node = types.ModuleType("rclpy.node")
@@ -2399,3 +2410,30 @@ def test_depth_peer_mask_uses_image_time_base_not_keyframe_base(live_depth):
     np.testing.assert_allclose(masked[0], [[0.0, 0.0, 1.0]])
     assert calls == [("odom", "camera", 1_010_000_000), ("odom", "base", 1_010_000_000)]
     assert len(b.core.mapper.store.active_submaps()) == 1
+
+
+def test_peer_cslam_topics_keep_legacy_names_without_the_mesh(bridge_module):
+    assert bridge_module.peer_cslam_topics(1, 3, False) == {
+        "optimized_estimates": ["cslam/optimized_estimates"],
+        "heartbeat": [
+            "/r0/cslam/heartbeat",
+            "/r1/cslam/heartbeat",
+            "/r2/cslam/heartbeat",
+        ],
+        "inter_robot_loop_closure": ["/cslam/inter_robot_loop_closure"],
+    }
+
+
+def test_peer_cslam_topics_hear_each_source_through_the_mesh(bridge_module):
+    rx = "/swarmdeck/mesh/rx/robot_1"
+    assert bridge_module.peer_cslam_topics(1, 3, True) == {
+        "optimized_estimates": [
+            f"{rx}/robot_{source}/r1_cslam_optimized_estimates" for source in range(3)
+        ],
+        "heartbeat": [
+            f"{rx}/robot_{peer}/r{peer}_cslam_heartbeat" for peer in range(3)
+        ],
+        "inter_robot_loop_closure": [
+            f"{rx}/robot_{source}/cslam_inter_robot_loop_closure" for source in range(3)
+        ],
+    }

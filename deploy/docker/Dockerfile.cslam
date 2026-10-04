@@ -166,6 +166,14 @@ COPY deploy/patches/cslam-inter-robot-gate.patch /tmp/cslam-inter-robot-gate.pat
 COPY deploy/patches/cslam-backend-noise.patch /tmp/cslam-backend-noise.patch
 COPY deploy/patches/cslam-review-r1.patch /tmp/cslam-review-r1.patch
 COPY deploy/patches/cslam-tune-intra.patch /tmp/cslam-tune-intra.patch
+# Simulated mesh (exploration v2): every peer publisher and subscription goes
+# through cslam/mesh_topics, which keeps the legacy topics and QoS unless
+# swarmdeck.mesh_topics is set. It touches endpoints added by earlier patches,
+# so it applies last; the audit below fails the build on any unlisted endpoint.
+COPY deploy/cslam/mesh_topics.py /cslam_ws/src/cslam/cslam/mesh_topics.py
+COPY deploy/patches/cslam-mesh-endpoints.patch /tmp/cslam-mesh-endpoints.patch
+COPY deploy/cslam/mesh_endpoints.json /tmp/mesh_endpoints.json
+COPY deploy/cslam/tests/check_mesh_endpoints.py /tmp/check_mesh_endpoints.py
 RUN cd src && git apply --check /tmp/cslam-solution-version.patch \
     && git apply /tmp/cslam-solution-version.patch \
     && git apply /tmp/cslam-keyframe-readiness.patch \
@@ -190,7 +198,9 @@ RUN cd src && git apply --check /tmp/cslam-solution-version.patch \
     && git apply /tmp/cslam-inter-robot-gate.patch \
     && git apply /tmp/cslam-backend-noise.patch \
     && git apply /tmp/cslam-review-r1.patch \
-    && git apply /tmp/cslam-tune-intra.patch
+    && git apply /tmp/cslam-tune-intra.patch \
+    && git apply /tmp/cslam-mesh-endpoints.patch \
+    && python3 /tmp/check_mesh_endpoints.py --source /cslam_ws/src/cslam --manifest /tmp/mesh_endpoints.json
 
 # Native compilation verifies the versioned peer message contract.
 RUN . /opt/ros/jazzy/setup.sh \

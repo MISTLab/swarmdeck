@@ -373,3 +373,74 @@ spacings, but a 4–5 degree residual remains: this tests retention, not perfect
 correction of the two chains' opposite yaw drift. The turn-in-place rotation
 floor, late-earlier-stamp first-link replacement and mixed-image detection remain
 qualification/procedural notes, not fixes in this round.
+
+## Directional mesh topics for peer traffic (exploration v2)
+
+`cslam-mesh-endpoints.patch` is applied last. It routes every robot-to-robot
+C-SLAM endpoint through `cslam/mesh_topics.h` (C++) or `cslam/mesh_topics.py`
+(Python), which the image copies from `deploy/cslam/include/cslam/` and
+`deploy/cslam/`. `swarmdeck_peer/cslam_bridge.py` observes its peer streams
+through the same Python helper.
+
+- **Switch.** `peer.launch.py` sets the ROS parameter `swarmdeck.mesh_topics` on
+  the three C-SLAM nodes and the bridge. It is true only when the C3 resolver
+  returns `v2` for `SWARMDECK_EXPLORATION_ARCHITECTURE`; unset means `legacy`.
+  Under `v2` the peer names must be `robot_<index>`, because the relay
+  addresses C-SLAM index N as `robot_N`. Exploration v2 Task 4c sets the
+  environment variable from the scenario.
+- **Disabled (default, and every hardware deployment).** The helpers return the
+  legacy topic and QoS unchanged, and each peer subscription stays a single
+  subscription. `tests/mesh_legacy_graph.json` is the ROS graph of an unpatched
+  peer. The live check compares the disabled graph with it, topic for topic
+  and QoS for QoS.
+- **Enabled.** A peer publishes on `/swarmdeck/mesh/tx/robot_<local>/<channel>`.
+  It hears each source robot on
+  `/swarmdeck/mesh/rx/robot_<local>/robot_<source>/<channel>`, with one
+  subscription per source. Every robot is a source, including itself, because
+  the relay returns a robot's own messages.
+  - `<channel>` is the legacy topic resolved in the `/r<local>` namespace, with
+    the leading `/` dropped and every `/` replaced by `_`. For example,
+    `/cslam/inter_robot_loop_closure` becomes `cslam_inter_robot_loop_closure`,
+    and `cslam/get_pose_graph` on robot 1 becomes `r1_cslam_get_pose_graph`.
+  - Mesh endpoints are volatile, including the formerly transient-local
+    inter-robot closures (`mesh_qos`). A late subscriber therefore never
+    receives history that the mesh did not deliver.
+  - Nothing reaches a peer unless the mesh relay (`swarmdeck_mesh_relay.py`,
+    Task 4c) copies it from the tx topic to the rx topic.
+- **Manifest.** `mesh_endpoints.json` lists every C-SLAM publisher and
+  subscription with its message type, logical topic, channel, owners, legacy
+  QoS and scope.
+  - **Peer** endpoints are the ones the relay routes:
+    - heartbeats, which also feed the epoch fence;
+    - global and local descriptors (point cloud and image), with their
+      requests and the broker's matches;
+    - inter-robot loop closures;
+    - pose-graph requests and pose graphs;
+    - optimization results.
+  - **Owners** tell the relay where a message goes: `subscriber_owners:
+    ["robot_N"]` delivers to the robot that `{N}` names, and `["any"]`
+    broadcasts.
+  - **Neighbour management** (`get_current_neighbors`/`current_neighbors`) is
+    local. Election and rendezvous ride on the heartbeats and pose-graph
+    requests. The simulated rendezvous schedule opens no endpoint.
+  - **Operator scope** covers the visualization topics, which are never gated.
+  - The global-descriptor and match topics come from the
+    `frontend.*_topic` parameters. The manifest records their values in the
+    shipped `cslam_lidar.yaml`.
+- **Audit.** `tests/check_mesh_endpoints.py --source /cslam_ws/src/cslam
+  --manifest /tmp/mesh_endpoints.json` runs in the image build. It fails, with
+  `file:line`, on any of these:
+  - an unlisted endpoint;
+  - a peer endpoint that does not call the mesh helper inline;
+  - a transient-local peer endpoint without `mesh_qos`;
+  - a local endpoint that uses the helper;
+  - a legacy QoS that differs from the manifest;
+  - a manifest entry that no endpoint matches.
+
+  The audit covers `create_publisher`/`create_subscription` only. The
+  `message_filters` sensor subscriptions are robot-local inputs.
+- **Live check.** `tests/check_mesh_endpoints.py --graph --robots 2 --robot 0
+  --mesh-topics true|false` starts one peer's three C-SLAM nodes and prints the
+  graph they open. `tests/deployment/test_cslam_mesh_endpoints.py` runs it with
+  `--network none`, and also checks the helpers in the image against
+  `tests/mesh_topic_cases.json`.
