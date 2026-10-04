@@ -1,5 +1,7 @@
 """The C3 architecture switch: one resolver for every SwarmDeck consumer."""
 
+from pathlib import Path
+
 import pytest
 
 from adapters.exploration_architecture import exploration_architecture
@@ -46,3 +48,11 @@ def test_key_is_read_from_every_mapping_given():
         exploration_architecture({}, {"exploration_architecture": "v3"})
     with pytest.raises(ValueError):
         exploration_architecture({}, "v2")
+
+
+def test_no_adapters_init():
+    # C7a: `adapters` is a namespace package. The Nav2 image ships only this
+    # resolver under /opt/swarmdeck_shared/adapters, which an __init__.py in
+    # the repository would shadow or contradict.
+    repo = Path(__file__).resolve().parents[2]
+    assert not (repo / "adapters/__init__.py").exists()

@@ -4,12 +4,20 @@ from pathlib import Path
 import json
 import os
 import re
+import sys
 import uuid
 
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, ExecuteProcess, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+
+# The repository (or image) root holding the shared `adapters` namespace
+# package: /app in the MGG image, the mounted checkout on a robot.
+_ROOT = str(Path(__file__).resolve().parents[2])
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+from adapters.exploration_architecture import exploration_architecture  # noqa: E402
 
 # Every planner publishes its global roadmap to one shared topic and reads the
 # others' from it, dropping its own (upstream's mgg_argos swarm launch).
@@ -34,6 +42,10 @@ TOUR_REMAPS = [
 # terrain_exclusions.DEFAULT_NO_GO_REACH_M must cover it plus the largest
 # planning footprint's half-diagonal (tests/deployment/test_mgg_launch.py).
 NO_GO_RADIUS_M = 1.5
+# Where the v2 local planner (mgg_local_planner_node) runs, under <robot>/mgg:
+# the planner reads its status at local_planner/status. Its guidance and
+# no-go inputs are remapped up to the planner's <robot>/mgg topics.
+LOCAL_PLANNER_NAMESPACE = "local_planner"
 
 
 def map_backend_parameters(robot):
@@ -86,10 +98,17 @@ def robot_nodes(
     planner_overrides=None,
     peers=(),
     robot_poses="cslam",
+    architecture="legacy",
+    cloud_topic=None,
 ):
     """One robot's MGG planner and PCI. With `peers`, the planner shares its
     roadmap with theirs on ROADMAP_TOPIC, placed by robot_poses.py from the
-    `robot_poses` source (robot_poses.SOURCES)."""
+    `robot_poses` source (robot_poses.SOURCES).
+
+    `architecture` is the exploration architecture (C3). Under "v2" a ground
+    robot also runs MGG's local planner on its raw scan, `cloud_topic` or
+    /<robot>/scan/points; phase 1a keeps an aerial planner on "legacy"."""
+    architecture = exploration_architecture({"exploration_architecture": architecture})
     template = os.environ.get("SWARMDECK_PLANNING_FRAME_TEMPLATE")
     if template is not None:
         if template.count("{robot}") != 1:
@@ -131,6 +150,9 @@ def robot_nodes(
     overrides.update(map_backend_parameters(robot))
     if size:
         overrides["RobotParams.size"] = size
+    if overrides.get("RobotParams.type") == "kAerialRobot":
+        architecture = "legacy"
+    overrides["exploration_architecture"] = architecture
     nodes = [
         Node(
             package="mgg_ros",
@@ -154,6 +176,25 @@ def robot_nodes(
             remappings=tf_remaps + [("odometry", odom)],
         ),
     ]
+    if architecture == "v2":
+        nodes.append(
+            Node(
+                package="mgg_ros",
+                executable="mgg_local_planner_node",
+                # Its node name is the planner's, so it reads the same
+                # /**/mggplanner_node parameter file; the namespace keeps
+                # the two apart.
+                namespace=f"{ns}/{LOCAL_PLANNER_NAMESPACE}",
+                parameters=[params, common, overrides],
+                remappings=tf_remaps
+                + [
+                    ("pointcloud", cloud_topic or f"/{robot}/scan/points"),
+                    ("odometry", odom),
+                    ("global_guidance", f"/{ns}/global_guidance"),
+                    ("no_go_zones", f"/{ns}/no_go_zones"),
+                ],
+            )
+        )
     if peers:
         nodes.append(
             ExecuteProcess(

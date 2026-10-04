@@ -180,6 +180,7 @@ def generate_launch_description():
     sys.path.insert(0, "/app/adapters/protocol")
     sys.path.insert(0, str(here.resolve().parents[1]))
     from adapters.drone_config import DroneConfig, mgg_aerial_box_side_m
+    from adapters.exploration_architecture import exploration_architecture
     from swarmdeck_sim.scenario.spawn_fleet import (
         MGG_SIZE_EXTENSION_M,
         robot_lidar_spec,
@@ -190,6 +191,7 @@ def generate_launch_description():
     with open(os.environ.get("SWARMDECK_CONFIG", "/app/configs/4robot.yaml")) as stream:
         config = yaml.safe_load(stream)
     fleet = config["fleet"]
+    architecture = exploration_architecture(config)
     count = int(os.environ.get("SWARMDECK_ROBOT_COUNT") or fleet.get("robot_count", 4))
     prefix = simulation_robot_prefix(fleet)
     platforms = robot_types(fleet, count, prefix)
@@ -295,6 +297,7 @@ def generate_launch_description():
             overrides,
             peers=[name for name in names if name != robot],
             robot_poses=robot_poses,
+            architecture=architecture,
         )
     if not nodes:
         raise ValueError("SWARMDECK_MGG_ROBOT is not in the simulation fleet")
