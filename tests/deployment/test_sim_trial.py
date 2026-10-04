@@ -2035,14 +2035,15 @@ def test_the_state_recorder_writes_robot_states_until_stopped(tmp_path):
     assert records[-1]["flight"]["state"] == "landed"
 
 
+@pytest.mark.parametrize("architecture", ["legacy", "v2"])
 def test_run_trial_records_states_and_launches_drones_before_explore(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, architecture
 ):
     trial = sim_trial.Trial(run_args(tmp_path))
     trial.run.mkdir(parents=True)
     calls = []
     trial.launch = lambda: calls.append("launch")
-    trial.describe_stack = lambda: {}
+    trial.describe_stack = lambda: {"exploration_architecture": architecture}
     trial.robots = ["robot_0", "robot_4"]
     trial.mission = "m"
     trial.start_recorder = lambda: calls.append("recorder")
@@ -2075,6 +2076,7 @@ def test_run_trial_records_states_and_launches_drones_before_explore(
     assert calls.index("states") < calls.index(takeoff) < calls.index("gui:start")
     start = json.loads((trial.run / "start.json").read_text())
     assert start["drones"] == ["robot_4"]
+    assert start["exploration_architecture"] == architecture
     # The drones come from the parked fleet state it read for calibration.
     assert len(polls) == 1
 
@@ -2083,7 +2085,7 @@ def test_a_ground_only_run_asks_the_fleet_once(tmp_path, monkeypatch):
     trial = sim_trial.Trial(run_args(tmp_path))
     trial.run.mkdir(parents=True)
     trial.launch = lambda: None
-    trial.describe_stack = lambda: {}
+    trial.describe_stack = lambda: {"exploration_architecture": "legacy"}
     trial.robots = ["robot_0"]
     trial.mission = "m"
     trial.start_recorder = trial.wait_ready = trial.start_state_recorder = lambda: None

@@ -37,6 +37,7 @@ import argparse
 import bisect
 import hashlib
 import json
+import math
 import shutil
 import sys
 from collections import defaultdict
@@ -194,6 +195,24 @@ def export_replay_bundle(run: Path, robot: str, output: Path) -> Path:
     if not any(path.suffix == ".mcap" for path in files):
         raise FileNotFoundError(f"no MCAP file in the replay bag {bag}")
     archived = load_events(run, robot)
+    start = (
+        json.loads((run / "start.json").read_text())
+        if (run / "start.json").exists()
+        else {}
+    )
+    end = (
+        json.loads((run / "end.json").read_text())
+        if (run / "end.json").exists()
+        else {}
+    )
+    # Match scoring: only null-stamped events outside the trial wall window
+    # are discarded; an unmappable clock inside the window still fails closed.
+    wall_lower, wall_upper = start.get("wall_s", -math.inf), end.get("wall_s", math.inf)
+    archived = [
+        e
+        for e in archived
+        if e["stamp"] is not None or wall_lower <= e["wall"] <= wall_upper
+    ]
     pairs = []
     if (run / "trajectory.csv").exists():
         _, pairs = read_trajectory(run / "trajectory.csv")

@@ -1027,9 +1027,9 @@ def score_run(run: Path, *, evidence_mode: Literal["trial", "il3"] = "trial") ->
     aggregate["drone_lead"] = _lead(rows, drones)
     architecture = start.get(
         "exploration_architecture",
-        start.get("parameters", {}).get("exploration_architecture", "legacy"),
+        start.get("parameters", {}).get("exploration_architecture"),
     )
-    if architecture == "legacy" and not events:
+    if architecture == "legacy":
         log_dir = run / "logs" if (run / "logs").exists() else run
         legacy = [
             e

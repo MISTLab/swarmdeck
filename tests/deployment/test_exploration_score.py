@@ -688,10 +688,20 @@ def test_fused_map_does_not_count_as_an_independent_observer(tmp_path):
     assert maps["ground"]["cell_overlap"]["value"] == 0
 
 
-def test_legacy_trials_use_recorded_robot_types(tmp_path):
-    write_run(tmp_path, drones=("robot_0",))
+@pytest.mark.parametrize("architecture", ["legacy", "v2", None])
+@pytest.mark.parametrize("native_events", [False, True])
+def test_legacy_trials_use_recorded_robot_types(tmp_path, architecture, native_events):
+    events = (
+        [event("goal", 1.0, {"goal_id": 1, "phase": "started", "reason": ""})]
+        if native_events
+        else []
+    )
+    write_run(tmp_path, events=events, drones=("robot_0",))
     start = json.loads((tmp_path / "start.json").read_text())
-    start["exploration_architecture"] = "legacy"
+    if architecture is None:
+        start.pop("exploration_architecture")
+    else:
+        start["exploration_architecture"] = architecture
     (tmp_path / "start.json").write_text(json.dumps(start))
     source = Path(__file__).parent / "fixtures/exploration_il3_excerpt.log"
     (tmp_path / "mgg.log").write_text(
@@ -701,8 +711,12 @@ def test_legacy_trials_use_recorded_robot_types(tmp_path):
         )
     )
     score = score_run(tmp_path)["metrics"]
-    assert score["ground_requests"]["value"] == 2
-    assert score["drone_requests"]["value"] == 1
+    if architecture == "legacy":
+        assert score["ground_requests"]["value"] == 2
+        assert score["drone_requests"]["value"] == 1
+    else:
+        assert "ground_requests" not in score
+        assert "drone_requests" not in score
     for name in ("revisit_fraction", "false_done"):
         assert score[name]["value"] is None
         assert score[name]["reason"] == "requires_phase2_coverage"

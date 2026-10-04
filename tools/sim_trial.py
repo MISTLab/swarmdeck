@@ -60,6 +60,7 @@ except ModuleNotFoundError:  # Run as tools/sim_trial.py from a checkout.
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 from adapters.exploration_telemetry import EVENT_PREFIX, parse_event_line
+from adapters.exploration_architecture import exploration_architecture
 from adapters.drone_diagnostics import (  # noqa: E402
     WALL_REFUSAL_PREFIX,
     WALL_REFUSAL_EVENT_BYTES,
@@ -908,6 +909,7 @@ class Trial:
         self.recorder_container_dir = ""
         self.robots: list[str] = []
         self.mission = ""
+        self.architecture = exploration_architecture()
         self.phases: dict[str, str] = {}
         self.exploring = False
         self.maps_report: dict = {}
@@ -1011,6 +1013,23 @@ class Trial:
     def describe_stack(self):
         sim_env = self.inspect_env("sim")
         mgg_env = self.inspect_env("mgg")
+        # Read the scenario used by the running container, including --attach;
+        # the host's --scenario default may name a different configuration.
+        scenario = None
+        if sim_env.get("SWARMDECK_CONFIG"):
+            import yaml
+
+            scenario = yaml.safe_load(
+                self.docker(
+                    "exec",
+                    self.container("sim"),
+                    "cat",
+                    "--",
+                    sim_env["SWARMDECK_CONFIG"],
+                    capture=True,
+                )
+            )
+        self.architecture = exploration_architecture(scenario)
         self.mission = sim_env["SWARMDECK_MISSION_ID"]
         count = int(sim_env.get("SWARMDECK_ROBOT_COUNT") or 4)
         names = mgg_env.get("SWARMDECK_PEER_NAMES")
@@ -1026,6 +1045,7 @@ class Trial:
                 )
         return {
             **effective,
+            "exploration_architecture": self.architecture,
             "SWARMDECK_ODOMETRY": sim_env.get("SWARMDECK_ODOMETRY"),
             "SWARMDECK_CONFIG": sim_env.get("SWARMDECK_CONFIG"),
             "SWARMDECK_ROBOT_POSES": mgg_env.get("SWARMDECK_ROBOT_POSES"),
@@ -1056,10 +1076,14 @@ class Trial:
             check=False,
         )
         revision = described.stdout.strip() if described.returncode == 0 else ""
+        record_replay = self.args.record_replay
+        if record_replay is None:
+            record_replay = self.architecture == "v2"
         script = (
             "source /opt/ros/jazzy/setup.bash && exec python3 "
             f"{RECORDER_CONTAINER_PATH} {self.recorder_container_dir} "
-            f"--robots {' '.join(self.robots)} --replay"
+            f"--robots {' '.join(self.robots)}"
+            + (" --replay" if record_replay else "")
             + (f" --swarmdeck-revision {shlex.quote(revision)}" if revision else "")
         )
         self.docker(
@@ -1580,6 +1604,7 @@ class Trial:
             "mission": self.mission,
             "robots": self.robots,
             "parameters": parameters,
+            "exploration_architecture": parameters["exploration_architecture"],
             "world_from_navigation": {
                 robot: calibrate_world_from_navigation(
                     clock["robots"][robot], parked[robot]
@@ -1689,6 +1714,12 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("--odometry", default="fast_livo2")
     run.add_argument("--robot-poses", default="cslam")
     run.add_argument("--build", action="store_true", help="let sim-up build images")
+    run.add_argument(
+        "--record-replay",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="record replay bags (default: on for v2 scenarios, off for legacy)",
+    )
     run.add_argument(
         "--mgg-tour",
         choices=("0", "1"),

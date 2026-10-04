@@ -445,10 +445,24 @@ def test_recorder_robots_json_types_and_architecture(tmp_path):
     assert (manifest["robot_type"], manifest["architecture"]) == ("aerial", "v2")
 
 
-def test_start_recorder_enables_replay(monkeypatch, tmp_path):
+@pytest.mark.parametrize("architecture", ["legacy", "v2"])
+@pytest.mark.parametrize("flag", [None, "--record-replay", "--no-record-replay"])
+def test_start_recorder_replay_policy(monkeypatch, tmp_path, architecture, flag):
     trial = sim_trial.Trial(
-        sim_trial.parser().parse_args(["run", "--run-dir", str(tmp_path / "run")])
+        sim_trial.parser().parse_args(
+            ["run", "--run-dir", str(tmp_path / "run")] + ([flag] if flag else [])
+        )
     )
+    trial.inspect_env = lambda service: (
+        {"SWARMDECK_MISSION_ID": "m", "SWARMDECK_CONFIG": "/app/configs/scenario.yaml"}
+        if service == "sim"
+        else {}
+    )
+    trial.docker = lambda *args, **kw: (
+        "exploration_architecture: v2\n" if architecture == "v2" else "{}\n"
+    )
+    parameters = trial.describe_stack()
+    assert parameters["exploration_architecture"] == architecture
     trial.robots = ["robot_0", "robot_4"]
     trial.sessions_mount = lambda: tmp_path / "sessions"
     calls = []
@@ -461,7 +475,9 @@ def test_start_recorder_enables_replay(monkeypatch, tmp_path):
     trial.start_recorder()
     script = calls[-1][-1]
     assert "--robots robot_0 robot_4" in script
-    assert "--replay" in script
+    assert ("--replay" in script) == (
+        flag == "--record-replay" or (flag is None and architecture == "v2")
+    )
     assert f"--swarmdeck-revision {'b' * 40}" in script
 
 
@@ -538,3 +554,32 @@ def test_recorder_rediscovers_replay_topics_every_second(monkeypatch, tmp_path):
     # At most one spin (0.1 s) past each second.
     assert all(b - a <= 1.15 for a, b in zip(discoveries, discoveries[1:]))
     assert closed == [True]
+
+
+@pytest.mark.parametrize("inside_gap", [False, True])
+def test_export_filters_null_stamps_outside_trial_wall_window(tmp_path, inside_gap):
+    walls = [999.0, 1001.0, 1002.0, 1003.0, 1005.0]
+    if inside_gap:
+        walls.append(1003.5)
+    records = [
+        event(
+            "safety",
+            BOOT_ADAPTER,
+            i,
+            None,
+            {"type": "tilt", "cause": "unknown"},
+            wall=wall,
+        )
+        for i, wall in enumerate(walls)
+    ]
+    run = make_run(
+        tmp_path, records, clock=((1001.0, 1.0), (1002.0, 2.0), (1003.0, 3.0))
+    )
+    (run / "start.json").write_text(json.dumps({"wall_s": 1001.0}))
+    (run / "end.json").write_text(json.dumps({"wall_s": 1004.0}))
+    if inside_gap:
+        with pytest.raises(ValueError, match="outside the recorder clock"):
+            exported(tmp_path, run)
+    else:
+        _, events = exported(tmp_path, run)
+        assert [e["sim_s"] for e in events] == [1.0, 2.0, 3.0]
