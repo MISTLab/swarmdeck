@@ -454,6 +454,9 @@ class LocalPathExecutor:
         Poll under the goal lock before every path as well as on the timer:
         a late EXTEND must never undo a peer hold or a physical tilt retreat.
         """
+        if not self._recovering and self.bridge.nav_status == "cancelled":
+            self.end("controller cancelled")
+            return False
         if not self._recovering and self.bridge.nav_status == "failed":
             self.controller_finished(
                 "failed", getattr(self.bridge, "_nav_failure_reason", None)

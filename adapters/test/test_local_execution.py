@@ -633,6 +633,17 @@ def test_non_success_local_result_delegates_to_bridge(local_rig, result_status):
         result.set_result(NS(status=result_status, result=NS(error_msg="")))
     assert local_controller_result(bridge, result) is False
     assert executor.active  # The bridge must first record and classify the failure.
+    if result_status == 5:
+        delayed_extension = wire(executor, sequence=6, kind=1, parent=5)
+        # The bridge records an external CANCELED without changing generation.
+        bridge.nav_status = "cancelled"
+        bridge.splice_path.reset_mock()
+        executor.tick(executor.last_activity + 0.2)
+        assert not executor.active
+        assert executor.session_id is None and executor.path is None
+        assert executor.reason == "controller cancelled"
+        executor.on_local_path(delayed_extension)
+        bridge.splice_path.assert_not_called()
 
 
 @pytest.mark.parametrize(
