@@ -86,9 +86,12 @@ report's planar, same-time and flight-specific metrics remain unchanged.
   handover acceptance is not a terminal success. Repeated terminals of the same
   route within a session count once. `long_route_success` is reached / terminal
   routes strictly longer than 10 m; no terminal long routes means null.
-- `no_path_ratio` is no_path cycles / local_plan cycles. Median path length
-  excludes non-path outcomes. Statuses are counted verbatim: neither blocked
-  nor waiting_for_map nor no_local_target is rewritten to exhaustion.
+- `no_path_ratio` is local_plan cycles without a path (no_path, which includes
+  the native no-local-target, blocked and waiting_for_map) / local_plan cycles.
+  `waiting_for_map_ratio` reports the waiting_for_map share on its own; it stays
+  in `no_path_ratio`. Median path length excludes non-path outcomes. Statuses
+  are counted verbatim: neither blocked nor waiting_for_map nor no_local_target
+  is rewritten to exhaustion.
 - `idle_s` is requested exploration without execution. `stopped_s` counts
   execution below 0.05 m/s in bouts of at least 1 s. Motion intervals longer
   than 2 s are unknown, not idle/stopped. `stops_per_100m` divides stop bouts by

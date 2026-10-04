@@ -513,6 +513,45 @@ def test_native_execution_status_timing_mesh_and_safety(tmp_path):
     assert delivered["rate_per_s"] == 12
 
 
+def native_local_plan(stamp, outcome, reason, length=None):
+    """A local_plan payload as mgg_ros::localPlanPayload writes it."""
+    payload = dict(
+        request_id="q",
+        duration_ms=12.5,
+        map_revision=stamp,
+        checks_complete=True,
+        reason=reason,
+        outcome=outcome,
+        path_length_m=length,
+    )
+    if outcome == "path":
+        payload.update(epoch=7, sequence_id=stamp, extension_m=length, reverse_m=0)
+    return event("local_plan", stamp, payload)
+
+
+def test_no_path_ratio_counts_every_native_cycle_without_a_path(tmp_path):
+    events = [
+        event(
+            "local_request",
+            0,
+            dict(request_id="q", continuation=False, pose=[0, 0, 0], stamp=0),
+        ),
+        native_local_plan(1, "path", "certified local path", 7.5),
+        native_local_plan(2, "blocked", "target has no certified local route"),
+        native_local_plan(3, "blocked", "no_transform:map"),
+        native_local_plan(4, "waiting_for_map", "goal_ground_unknown"),
+        # The native producer reports NO_LOCAL_TARGET as outcome no_path.
+        native_local_plan(5, "no_path", "observed local window has no gain"),
+    ]
+    write_run(tmp_path, events, [(t, "robot_0", t, 0, 0) for t in range(6)])
+    score = metrics(tmp_path)
+    assert score["no_path_ratio"]["value"] == pytest.approx(4 / 5)
+    assert score["no_path_ratio"]["sample_count"] == 5
+    assert score["waiting_for_map_ratio"]["value"] == pytest.approx(1 / 5)
+    assert score["waiting_for_map_ratio"]["sample_count"] == 5
+    assert score["median_path_length_m"]["value"] == 7.5
+
+
 def test_extraction_warning_is_unknown_not_zero(tmp_path):
     write_run(
         tmp_path,

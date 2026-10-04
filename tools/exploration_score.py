@@ -82,6 +82,7 @@ def _empty_metrics():
         goals_failed="count",
         goals_cancelled="count",
         no_path_ratio="fraction",
+        waiting_for_map_ratio="fraction",
         median_path_length_m="m",
         long_route_success="fraction",
         stops_per_100m="stops/100m",
@@ -411,8 +412,20 @@ def _session_metrics(events, rows, all_rows, drones, maps, robot, *, legacy=Fals
     result["mesh"] = _mesh(events)
     plans = [e["payload"] for e in events if e["kind"] == "local_plan"]
     lengths = [p["path_length_m"] for p in plans if p["outcome"] == "path"]
+    # Every cycle that produced no path counts: no_path (the native producer's
+    # no-local-target too), blocked and waiting_for_map. Waiting stays in the
+    # acceptance ratio and is also reported on its own.
     result["no_path_ratio"] = metric(
-        sum(p["outcome"] == "no_path" for p in plans) / len(plans) if plans else None,
+        sum(p["outcome"] != "path" for p in plans) / len(plans) if plans else None,
+        "fraction",
+        sample_count=len(plans),
+    )
+    result["waiting_for_map_ratio"] = metric(
+        (
+            sum(p["outcome"] == "waiting_for_map" for p in plans) / len(plans)
+            if plans
+            else None
+        ),
         "fraction",
         sample_count=len(plans),
     )
