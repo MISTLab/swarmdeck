@@ -371,3 +371,68 @@ def test_cli_passes_argv_lists_without_a_shell(bundle, runner, orin, tmp_path):
         "legacy",
         ["/opt/x y/runner"],
     )
+
+
+def test_symlinked_directory_cannot_escape_the_bundle(bundle, runner, orin, tmp_path):
+    manifest = bundle()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    data = json.loads(manifest.read_text())
+    digest = write(outside / "bag_0.mcap", b"mcap")
+    (manifest.parent / "linked").symlink_to(outside, target_is_directory=True)
+    data["inputs"][0] = {"path": "linked/bag_0.mcap", "sha256": digest, "kind": "bag"}
+    manifest.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="symlink"):
+        run_replay(manifest, {"local": runner()}, tmp_path / "s.json", True)
+
+
+def test_component_never_qualifies_off_an_orin(bundle, runner, x86, tmp_path):
+    report = run_replay(
+        bundle(), {"local": runner()}, tmp_path / "x86.json", require_orin=False
+    )
+    local = report["components"]["local"]
+    assert local["status"] == "measured" and local["within_budget"] is True
+    assert report["qualified"] is False
+    assert local["qualified"] is False
+    assert any("Orin" in reason for reason in local["reasons"])
+
+
+def test_medians_average_the_middle_pair(bundle, runner, orin, tmp_path):
+    report = run_replay(
+        bundle(),
+        {"local": runner("--durations", "10,20")},
+        tmp_path / "median.json",
+        True,
+        repetitions=1,
+    )
+    local = report["components"]["local"]
+    assert local["median_ms"] == 15
+    assert local["p95_ms"] == 20
+    assert local["scenarios"][0]["median_ms"] == 15
+    assert orin_replay.timing([])["median_ms"] is None
+
+
+def test_unreadable_governor_leaves_the_report_incomplete(
+    bundle, runner, orin, tmp_path
+):
+    governor = orin / "sys/devices/system/cpu/cpu1/cpufreq/scaling_governor"
+    governor.unlink()
+    governor.mkdir()  # reading a directory fails like an unreadable file
+    report = run_replay(bundle(), {"local": runner()}, tmp_path / "g.json", True)
+    assert report["host"]["governor"] is None
+    assert report["host"]["reasons"]["governor"]
+    assert report["qualified"] is False
+
+
+def test_runner_provenance_is_null_with_reasons(bundle, runner, orin, tmp_path):
+    manifest = bundle()
+    data = json.loads(manifest.read_text())
+    data["git_reasons"] = {"mgg": "the simulation run does not record its MGG revision"}
+    manifest.write_text(json.dumps(data))
+    report = run_replay(manifest, {"local": runner()}, tmp_path / "p.json", True)
+    git = report["git"]
+    assert git["bundle"] == data["git"]
+    assert git["bundle_reasons"] == data["git_reasons"]
+    assert git["runner_versions"] == {"local": "fake/1"}
+    assert git["runner_build_sha"] is None
+    assert git["reasons"]["runner_build_sha"]

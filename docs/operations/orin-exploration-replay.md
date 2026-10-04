@@ -25,9 +25,10 @@ qualify.
 `{version: 1, run, robot, robot_type, architecture, session_id, inputs: [{path,
 sha256, kind: "bag"|"events"|"map_product"}], config, scenarios: [{tag,
 start_s, end_s, session_id}], git: {swarmdeck, mgg}}`. Input paths are
-relative to the manifest's directory and must stay inside it. Each input must
-be a regular file whose SHA-256 matches. The orchestrator and the runners
-refuse a bundle whose inputs escape, are missing, or were altered.
+relative to the manifest's directory and must stay inside it: no absolute
+path, no `..`, and no symlink on the way, a symlinked directory included. Each
+input must be a regular file whose SHA-256 matches. The orchestrator and the
+runners refuse a bundle whose inputs escape, are missing, or were altered.
 
 **Runner CLI:** `<runner> --manifest FILE --component <name> --output FILE`,
 exit 0 on success. A missing input exits non-zero with a message naming it.
@@ -65,14 +66,18 @@ The report has one entry per component in `components`:
   - `unavailable`: no runner was given;
   - `failed`: the runner did not start, exited non-zero or wrote no output;
   - `not_run`: `--require-orin` on another host.
-- `count`, `median_ms`, `p95_ms` (nearest rank) and `max_ms`, over every cycle
-  of every repetition. These are null when nothing was measured.
+- `count`, `median_ms` (the middle value, or the mean of the middle two),
+  `p95_ms` (nearest rank) and `max_ms`, over every cycle of every repetition.
+  These are null when nothing was measured.
 - `load_ms`, given separately from the cycle timing.
 - `scenarios`: the same statistics per manifest window. A cycle belongs to a
   window when its `sim_s` lies in `[start_s, end_s]` and its `session_id`
   matches the window's. Cold and steady windows are therefore reported
   separately. `repetitions` counts the repetitions that had a cycle in the
   window.
+- `qualified` and `reasons`: the component's own verdict. A host that does
+  not qualify is a reason for every component, so no component qualifies off
+  an Orin.
 - `measured_scope`, `runner_version`, `outputs` (the raw JSONL of each
   repetition, under `<output stem>-runs/`) and `build`. `build` holds the
   runner's `CMakeCache.txt` flags, or null with a reason.
@@ -91,8 +96,15 @@ the robot type requires (`component`).
 
 An unreadable board, kernel, governor or power mode is null, with a reason in
 `host.reasons`, and leaves the report unqualified. `inputs` lists the verified
-input hashes. `git` holds the bundle's SHAs, the orchestrator's SwarmDeck
-revision and each runner's version.
+input hashes. `git` holds:
+
+- `bundle` and `bundle_reasons`: the manifest's `git` and the exporter's
+  `git_reasons` for any null in it;
+- `orchestrator_swarmdeck`: this checkout's revision, or null;
+- `runner_versions`: each runner's protocol version (`runner_version`);
+- `runner_build_sha`: null, with the reason in `reasons`, because runners do
+  not report the revision they were built from. Record the MGG checkout of
+  `$MGG_WS` alongside the report.
 
 ## Qualification
 
@@ -144,24 +156,34 @@ python3 tools/orin_replay.py --manifest "$REPLAY/manifest.json" \
 For each `local_request` of the manifest's robot, in its recorded line order,
 the runner plans today's exploration lattice at the request's `pose`
 `{x, y, z, yaw}`. It uses `nav_bench::run` on a MOLA planning product, and
-replays ground robots only. A new `session_id` first invalidates the whole
-window, which is the lattice edges validated in that session.
+replays ground robots only. Like the planner node for every exploration
+request, it plans each lattice from scratch, so nothing survives a new
+session or a map change. `ExplorationReplay.ColdResetAndWholeWindowInvalidation`
+checks this: after a wall goes up inside the window, a runner that planned on
+the old map gives exactly the cold lattices, with none of the edges the wall
+invalidated.
 
 Each record has:
 
 - `measured_scope: "legacy_lattice"`;
 - `complete: false`;
-- `status`: `lattice`, `deadline`, `no_lattice`, `interrupted` or `error: …`;
+- `status`: `lattice`, `deadline`, `no_lattice` or `interrupted`;
 - `output_digest`: the SHA-256 of the lattice's sorted edge endpoints, in
   millimetres;
 - `map_revision`: the product's graph revision.
 
 `load_ms` covers manifest verification, event parsing and the product load.
+The output is written only when every request was planned. A request that
+throws fails the run, naming the request, instead of recording a timing it
+does not have.
 
 The runner needs two inputs that `tools/replay_bundle.py` does not export:
 
 - **The map:** either `map_product` inputs (files under `<root>/mola/` in the
-  bundle) or `--map-product DIR`, a peer root holding `mola/`.
+  bundle) or `--map-product DIR`, a peer root holding `mola/`. The inputs must
+  include every file the load reads: `mola/source.json`, `mola/index.json`
+  and each planner grid the index names. They are hashed again after the
+  load, so a file that changed in between fails the run.
 - **The parameters:** either the manifest's `config.legacy` or
   `--legacy-config FILE`. Both have the same JSON shape.
 

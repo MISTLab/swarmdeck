@@ -23,6 +23,7 @@ import json
 import math
 import platform
 import re
+import statistics
 import subprocess
 import sys
 from pathlib import Path, PurePosixPath
@@ -49,6 +50,10 @@ CYCLE_FIELDS = (
     "complete",
     "status",
     "output_digest",
+)
+RUNNER_BUILD_UNKNOWN = (
+    "runners report their protocol version (runner_version), not the revision "
+    "they were built from"
 )
 SUMMARY_FIELDS = ("summary", "component", "load_ms", "cycles", "failures")
 # The host's filesystem root, a test seam.
@@ -129,10 +134,16 @@ def load_manifest(path: Path) -> dict:
             f"invalid sha256 for {name}",
         )
         file = root / relative
+        for depth in range(1, len(relative.parts) + 1):
+            _require(
+                not (root / PurePosixPath(*relative.parts[:depth])).is_symlink(),
+                f"input path escapes the bundle through a symlink: {name}",
+            )
         _require(
-            not file.is_symlink() and file.is_file(),
-            f"input is not a regular file: {name}",
+            file.resolve().is_relative_to(root),
+            f"input path escapes the bundle: {name}",
         )
+        _require(file.is_file(), f"input is not a regular file: {name}")
         _require(sha256(file) == entry["sha256"], f"sha256 mismatch for {name}")
     _require(isinstance(manifest["scenarios"], list), "scenarios must be a list")
     for window in manifest["scenarios"]:
@@ -223,10 +234,14 @@ def nearest_rank(values, percentile: float):
     return ordered[max(0, math.ceil(percentile / 100 * len(ordered)) - 1)]
 
 
+def median(values):
+    return statistics.median(values) if values else None
+
+
 def timing(values) -> dict:
     return {
         "count": len(values),
-        "median_ms": nearest_rank(values, 50),
+        "median_ms": median(values),
         "p95_ms": nearest_rank(values, 95),
         "max_ms": max(values) if values else None,
     }
@@ -255,14 +270,17 @@ def temperatures() -> dict | None:
 def host_info() -> dict:
     """Board, kernel, governor and power mode; null with a reason when
     unreadable, which leaves the report incomplete."""
-    governors = {
-        path.parent.parent.name: path.read_text().strip()
-        for path in sorted(
-            (HOST_ROOT / "sys/devices/system/cpu").glob(
-                "cpu[0-9]*/cpufreq/scaling_governor"
-            )
+    paths = sorted(
+        (HOST_ROOT / "sys/devices/system/cpu").glob(
+            "cpu[0-9]*/cpufreq/scaling_governor"
         )
+    )
+    governors = {
+        path.parent.parent.name: _read(str(path.relative_to(HOST_ROOT))) or None
+        for path in paths
     }
+    if not governors or None in governors.values():
+        governors = {}  # one unreadable CPU leaves the governor unknown
     status = _read("var/lib/nvpmodel/status")
     mode = re.search(r"pmode:(\S+)", status or "")
     info = {
@@ -284,7 +302,7 @@ def host_info() -> dict:
     reasons = {
         "board": "/proc/device-tree/model is unreadable",
         "kernel": "/proc/sys/kernel/osrelease is unreadable",
-        "governor": "no readable cpufreq scaling_governor",
+        "governor": "a cpufreq scaling_governor is missing or unreadable",
         "power_mode": "/var/lib/nvpmodel/status has no pmode",
         "temperature_c": "no readable thermal zone",
     }
@@ -446,7 +464,7 @@ def _component(name, argv, manifest_path, manifest, output, repetitions, run):
         and all(cycle["complete"] for cycle in cycles),
         load_ms={
             "count": len(loads),
-            "median": nearest_rank(loads, 50),
+            "median": median(loads),
             "max": max(loads),
         },
         **timing(durations),
@@ -469,10 +487,21 @@ def _component(name, argv, manifest_path, manifest, output, repetitions, run):
     return result
 
 
-def _component_reasons(name, result, manifest, repetitions) -> list[str]:
-    if result["status"] != "measured":
-        return [f"{name}: {result['status']}: {result['reason']}"]
+def _host_reasons(host) -> list[str]:
     reasons = []
+    if not host["orin"]:
+        reasons.append("host: not an Orin; x86 or other timing never qualifies")
+    if not host["complete"]:
+        reasons.append(f"host: unreadable {sorted(host['reasons'])}")
+    return reasons
+
+
+def _component_reasons(name, result, manifest, repetitions, host) -> list[str]:
+    """Why ``name`` does not qualify; a host that does not qualify is a
+    reason for every component."""
+    reasons = _host_reasons(host)
+    if result["status"] != "measured":
+        return [*reasons, f"{name}: {result['status']}: {result['reason']}"]
     if result["baseline"]:
         reasons.append(f"{name}: a baseline component never qualifies")
     if not result["complete"]:
@@ -514,20 +543,17 @@ def run_replay(
     run = host["orin"] or not require_orin
     required = REQUIRED_COMPONENTS[data["robot_type"]]
     names = list(dict.fromkeys([*required, *runners]))
-    components, reasons = {}, []
-    if not host["orin"]:
-        reasons.append("host: not an Orin; x86 or other timing never qualifies")
-    if not host["complete"]:
-        reasons.append(f"host: unreadable {sorted(host['reasons'])}")
+    components, reasons = {}, _host_reasons(host)
     for name in names:
         components[name] = _component(
             name, runners.get(name), manifest_path, data, output, repetitions, run
         )
-        problems = _component_reasons(name, components[name], data, repetitions)
+        problems = _component_reasons(name, components[name], data, repetitions, host)
         components[name]["required"] = name in required
         components[name]["qualified"] = not problems
+        components[name]["reasons"] = problems
         if name in required:
-            reasons.extend(problems)
+            reasons.extend(p for p in problems if p not in reasons)
     primary = components[required[0]]
     host["temperature_end_c"] = temperatures()
     report = {
@@ -547,10 +573,15 @@ def run_replay(
         "host": host,
         "git": {
             "bundle": data["git"],
+            "bundle_reasons": data.get("git_reasons", {}),
             "orchestrator_swarmdeck": swarmdeck_revision(),
-            "runners": {
-                name: result["runner_version"] for name, result in components.items()
+            "runner_versions": {
+                name: result["runner_version"]
+                for name, result in components.items()
+                if result["runner_version"] is not None
             },
+            "runner_build_sha": None,
+            "reasons": {"runner_build_sha": RUNNER_BUILD_UNKNOWN},
         },
         "repetitions": repetitions,
         "required_components": list(required),
