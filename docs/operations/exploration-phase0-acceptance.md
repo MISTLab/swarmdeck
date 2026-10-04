@@ -73,8 +73,14 @@ closure that was already inserted):
 Use the entire fleet's epoch vector, not only the example's two entries. The
 baseline remains unchanged; endpoints/epochs remain unchanged on the injected
 wire. Translation is added in the measurement frame; yaw is pre-multiplied.
-`stamp_ns` is a fresh immutable registration identity (wall nanoseconds, greater
-than the baseline), **not** the simulation delivery time.
+`stamp_ns` is an immutable registration identity sampled from the peer's ROS
+**simulation clock** immediately before claiming the injection, like ordinary
+C-SLAM registrations. The builder takes keyword-only `registration_ns`; missing,
+non-positive or non-integer values fail closed without a claim or publication.
+There is no wall-clock fallback. For a valid supplied clock, the stamp is
+`max(registration_ns, baseline.stamp_ns + 1)`, keeping it newer than the baseline
+without placing it after all future simulated registrations. Registration time
+is distinct from the separately observed simulation delivery time.
 
 The CLI checks all of:
 
@@ -120,7 +126,9 @@ publication was attempted but no receipt was observed within five wall seconds.
 
 The CLI listens to its own directional mesh **rx** before injecting. It writes
 `injection_receipts/<claim-hash>.json` only after receiving that registration back
-through the relay. This establishes delivery to that peer's receive channel, not
+through the relay, matching both the stamp and original endpoint pair (multiple
+pairs can share one simulation-clock tick). This establishes delivery to that
+peer's receive channel, not
 solver adoption or delivery to every fleet member. Receipt schema:
 
 ```json
@@ -128,7 +136,7 @@ solver adoption or delivery to every fleet member. Receipt schema:
   "experiment_id": "phase0-1",
   "mission_id": "12345678-1234-4234-8234-567812345678",
   "robot_map_epochs": [2, 3],
-  "stamp_ns": 1234567890123456789,
+  "stamp_ns": 10000000000,
   "sim_s": 10.0,
   "solution_order": null,
   "recipient": "robot_0",
@@ -154,7 +162,9 @@ never manufacture a zero clock.
   times, independent adoption outcome, completeness and unknown reasons.
 
 A record matches only through Task-10's ID (mission, endpoints, **injected**
-registration stamp and solve order), with the exact mission/epoch vector.
+registration stamp and solve order), with the exact mission/epoch vector. The
+scorer orders endpoints as the gate does (lower robot first), including when the
+injecting peer's robot index is higher than its partner's.
 Gate rejection has no final GNC weight. Adoption remains independent. Records
 from another lifetime, a different registration, or beyond the 60 s observation
 window cannot claim a timely rejection. With no rejection, `rejected` and
@@ -199,7 +209,9 @@ The three MGG consumers (`Dockerfile.mgg`, `.sim`, `.robot-ros2`) use temporary
 p0 lane SHA `aef11c9f8407337f790ae083c57111fbc685e619`, containing Tasks 6a and 8.
 It is not the merged release pin and is not yet on GitHub. No image requiring
 that unpushed SHA was built. At integration replace all three pins (and the
-pin-coherence test) with the merged SHA. Merge the sibling C7a MGG image packaging
+pin-coherence test) with the merged SHA, and update the historical MGG pin in
+`docs/operations/current-stack.md` at that point. That file intentionally remains
+outside Task 11's temporary-pin change. Merge the sibling C7a MGG image packaging
 first: this p0 image currently copies `drone_config` but not `peer_coordination`
 or the architecture resolver, so the namespace import smoke remains an explicit
 integration dependency. Then rebuild:

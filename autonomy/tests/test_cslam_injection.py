@@ -47,6 +47,7 @@ def runtime():
         robot_map_epochs=[2, 3],
         publisher_robot_id=0,
         existing_closures=[],
+        registration_ns=10_000_000_000,
     )
 
 
@@ -92,7 +93,7 @@ def test_injection_uses_mesh_and_is_idempotent(tmp_path):
     assert len(published) == 1
     topic, message = published[0]
     assert topic == "/swarmdeck/mesh/tx/robot_0/cslam_inter_robot_loop_closure"
-    assert message["stamp_ns"] != 100
+    assert message["stamp_ns"] == runtime()["registration_ns"]
     assert message["robot0_keyframe_id"] == 10
     assert message["transform"]["translation"] == dict(x=11, y=2, z=3)
     assert message["transform"]["rotation"]["z"] == pytest.approx(
@@ -103,8 +104,12 @@ def test_injection_uses_mesh_and_is_idempotent(tmp_path):
 def test_build_is_pure_and_fresh():
     baseline = manifest()["baseline"]
     original = copy.deepcopy(baseline)
-    a = build_injected_closure(baseline, (10, 0, 0), math.pi / 9, "a")
-    b = build_injected_closure(baseline, (10, 0, 0), math.pi / 9, "b")
+    a = build_injected_closure(
+        baseline, (10, 0, 0), math.pi / 9, "a", registration_ns=10_000_000_000
+    )
+    b = build_injected_closure(
+        baseline, (10, 0, 0), math.pi / 9, "b", registration_ns=10_000_000_001
+    )
     assert a["stamp_ns"] != b["stamp_ns"]
     assert baseline == original
 
@@ -497,6 +502,7 @@ def test_live_runtime_checks_running_peer_not_manifest(monkeypatch, tmp_path):
     )
     expected = runtime()
     del expected["existing_closures"]
+    del expected["registration_ns"]
     assert _live_runtime(node, env) == (expected, root)
     params[0] = "hardware"
     state, _ = _live_runtime(node, env)
@@ -672,3 +678,88 @@ def test_same_pair_receipt_without_injected_decision_is_unknown(tmp_path):
     assert score["delivered_sim_s"] == 10
     assert score["decision_sim_s"] is None
     assert score["rejected"] is None
+
+
+def test_closure_experiment_normalizes_higher_index_sender(tmp_path):
+    m = evidence(tmp_path)
+    m["baseline"].update(
+        robot0_id=1,
+        robot0_keyframe_id=20,
+        robot1_id=0,
+        robot1_keyframe_id=10,
+        publisher_robot_id=1,
+        map_epoch=3,
+    )
+    (tmp_path / "injection.json").write_text(json.dumps(m))
+    receipt_path = tmp_path / "injection-receipt.json"
+    receipt = json.loads(receipt_path.read_text())
+    receipt["recipient"] = "robot_1"
+    receipt_path.write_text(json.dumps(receipt))
+    records = tmp_path / "closure_records"
+    (records / "robot_1").mkdir()
+    (records / "solve.json").replace(records / "robot_1" / "solve.json")
+    score = closure_experiment(tmp_path)
+    assert score["rejected"] is True
+    assert score["latency_s"] == 2.0
+    assert score["decision_sim_s"] == 12.0
+    assert score["robots"]["robot_1"]["adoption"] == "rejected"
+
+
+def test_build_uses_supplied_simulation_registration_time():
+    result = build_injected_closure(
+        manifest()["baseline"],
+        (10, 0, 0),
+        0,
+        "sim-clock",
+        registration_ns=10_000_000_000,
+    )
+    assert result["stamp_ns"] == 10_000_000_000
+    # A genuinely later simulated registration must still sort later in the gate.
+    assert result["stamp_ns"] < 11_000_000_000
+
+
+def test_build_requires_registration_time():
+    with pytest.raises(ValueError, match="registration_ns"):
+        build_injected_closure(manifest()["baseline"], (10, 0, 0), 0, "missing-clock")
+
+
+@pytest.mark.parametrize("registration_ns", [None, 0, -1, True, 10.5, "10"])
+def test_injection_refuses_invalid_registration_clock_before_claim(
+    tmp_path, registration_ns
+):
+    state = {**runtime(), "registration_ns": registration_ns}
+    with pytest.raises(ValueError, match="registration_ns"):
+        inject_once(
+            manifest(),
+            state,
+            lambda *a: pytest.fail("published without sim clock"),
+            tmp_path,
+            simulation=True,
+            confirmation="phase0-1",
+        )
+    assert not list(tmp_path.iterdir())
+
+
+def test_build_keeps_registration_newer_than_baseline():
+    result = build_injected_closure(
+        manifest()["baseline"], (0, 0, 0), 0, "same-tick", registration_ns=100
+    )
+    assert result["stamp_ns"] == 101
+
+
+def test_receipt_matches_endpoints_as_well_as_simulation_stamp():
+    from types import SimpleNamespace
+    from autonomy.cslam_injection import matches_injected_closure
+
+    wire = {**manifest()["baseline"], "stamp_ns": 10_000_000_000}
+    assert matches_injected_closure(SimpleNamespace(**wire), wire)
+    for field in (
+        "robot0_id",
+        "robot0_keyframe_id",
+        "robot1_id",
+        "robot1_keyframe_id",
+        "stamp_ns",
+    ):
+        other = SimpleNamespace(**{**wire, field: wire[field] + 1})
+        assert not matches_injected_closure(other, wire)
+    assert not matches_injected_closure(SimpleNamespace(**wire), None)

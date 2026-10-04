@@ -23,12 +23,20 @@ def build_injected_closure(
     translation_error_m: tuple[float, float, float],
     yaw_error_rad: float,
     experiment_id: str,
+    *,
+    registration_ns: int | None = None,
 ) -> dict:
     """Add translation in the measurement frame and pre-multiply its yaw.
 
-    stamp_ns is the backend's immutable registration identity, not delivery time.
-    A new wall-nanosecond identity preserves the gate's registration ordering.
+    stamp_ns uses the simulated node clock, like real C-SLAM registrations,
+    so later real closures do not sort before the injected edge merely because
+    it used wall time. A missing or invalid clock fails closed; the baseline
+    increment guard only applies after a positive integer clock is supplied.
     """
+    if type(registration_ns) is not int or registration_ns <= 0:
+        raise ValueError(
+            "registration_ns must be a positive simulated nanosecond integer"
+        )
     if not isinstance(experiment_id, str) or not experiment_id.strip():
         raise ValueError("experiment_id is required")
     if len(translation_error_m) != 3 or not all(
@@ -52,7 +60,7 @@ def build_injected_closure(
         if not math.isfinite(value):
             raise ValueError("nonfinite baseline translation")
         transform["translation"][k] = float(value)
-    result["stamp_ns"] = max(time.time_ns(), baseline["stamp_ns"] + 1)
+    result["stamp_ns"] = max(registration_ns, baseline["stamp_ns"] + 1)
     if not 0 < result["stamp_ns"] < 2**64:
         raise ValueError("registration identity overflow")
     return result
@@ -145,6 +153,7 @@ def inject_once(manifest, runtime, publish, directory, *, simulation, confirmati
         manifest["translation_error_m"],
         manifest["yaw_error_rad"],
         manifest["experiment_id"],
+        registration_ns=runtime.get("registration_ns"),
     )
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
@@ -172,6 +181,20 @@ def inject_once(manifest, runtime, publish, directory, *, simulation, confirmati
     )
     publish(topic, message)
     return message
+
+
+def matches_injected_closure(message, wire):
+    """A sim-clock tick can identify different endpoint pairs; do not borrow rx."""
+    return wire is not None and all(
+        getattr(message, field) == wire[field]
+        for field in (
+            "stamp_ns",
+            "robot0_id",
+            "robot0_keyframe_id",
+            "robot1_id",
+            "robot1_keyframe_id",
+        )
+    )
 
 
 def _live_runtime(node, environment):
@@ -292,11 +315,7 @@ def main(argv=None):
                     )
                 )
             # Own rx is relay-delivered too; tx alone never reaches this callback.
-            if (
-                wire is None
-                or receipt is not None
-                or message.stamp_ns != wire["stamp_ns"]
-            ):
+            if receipt is not None or not matches_injected_closure(message, wire):
                 return
             now = node.get_clock().now().nanoseconds / 1e9
             receipt = dict(
@@ -341,6 +360,7 @@ def main(argv=None):
             set_message_fields(msg, payload)
             publisher.publish(msg)
 
+        runtime["registration_ns"] = node.get_clock().now().nanoseconds
         result = inject_once(
             manifest,
             runtime,

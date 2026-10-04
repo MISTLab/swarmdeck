@@ -765,10 +765,13 @@ def closure_experiment(run: Path) -> dict:
         return result
     result["delivered_sim_s"] = delivered
     baseline = manifest["baseline"]
-    endpoints = [baseline["robot0_id"], baseline["robot0_keyframe_id"]], [
-        baseline["robot1_id"],
-        baseline["robot1_keyframe_id"],
-    ]
+    # The gate canonicalizes key order, independently of the wire's sender.
+    endpoints = sorted(
+        [
+            [baseline["robot0_id"], baseline["robot0_keyframe_id"]],
+            [baseline["robot1_id"], baseline["robot1_keyframe_id"]],
+        ]
+    )
     records, orders, previous_orders = [], set(), set()
     for name, archive in archives:
         if (
@@ -789,7 +792,7 @@ def closure_experiment(run: Path) -> dict:
             expected = closure_id(
                 manifest["mission_id"], *endpoints, receipt["stamp_ns"], order
             )
-            if record["id"] == expected and (record["from"], record["to"]) == endpoints:
+            if record["id"] == expected and [record["from"], record["to"]] == endpoints:
                 records.append((t, order, name, record))
     records.sort(key=lambda row: (row[0], row[1], row[2]))
     rejections = [
