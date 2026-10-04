@@ -60,6 +60,8 @@ from adapters.runtime import (
     yaw_of,
 )
 from adapters.session import run_adapter_session
+from adapters.exploration_architecture import exploration_architecture
+from adapters.mesh_transport import PeerTransport
 from adapters.exploration import is_physical_no_progress_failure
 from adapters.navigation_result import (
     is_recoverable_controller_failure,
@@ -154,6 +156,27 @@ def resolve_sim_robot_count(
         else:
             count = int(default)
     return max(1, min(count, 5))
+
+
+def sim_exploration_architecture(
+    server_config: dict | None, scenario_path: str | None
+) -> str:
+    """The fleet's C3 exploration architecture, from the backend's deployment
+    config and the scenario YAML this container launched (``SWARMDECK_CONFIG``).
+
+    The scenario keeps a v2 fleet on the mesh when the backend cannot be
+    reached; a backend that disagrees with it raises rather than picking one.
+    An unreadable scenario path raises too.
+    """
+    scenario = None
+    if scenario_path:
+        import yaml
+
+        path = Path(scenario_path)
+        if not path.is_absolute():
+            path = REPO / path
+        scenario = yaml.safe_load(path.read_text()) or {}
+    return exploration_architecture(server_config, scenario)
 
 
 def camera_point_to_map(
@@ -295,9 +318,17 @@ class RobotBridge(
         tilt_terminal_deg: float | None = None,
         fleet_half_lengths_m: dict | None = None,
         fleet_aerial_ids: frozenset | None = None,
+        exploration_architecture: str = "legacy",
+        fleet_robot_ids: tuple[str, ...] = (),
     ) -> None:
         self.node = node
         self.id = robot_id
+        # Where this robot's peer channels travel: the shared topics, or in
+        # v2 the mesh relay's directional topics (adapters/mesh_transport.py).
+        # One fleet, one transport: every bridge is given the same pair.
+        self.peer_transport = PeerTransport(
+            node, robot_id, exploration_architecture, fleet_robot_ids
+        )
         self.navigation_frame = f"{robot_id}/odom"
         self.http_url = http_url
         self.t0 = time.monotonic()
@@ -2083,9 +2114,14 @@ def build_bridges(
     platforms: list[str],
     fleet_cfg: dict,
     start_poses: dict,
+    architecture: str = "legacy",
 ) -> list[RobotBridge]:
-    """One RobotBridge per simulated robot, configured from the session config."""
+    """One RobotBridge per simulated robot, configured from the session config.
+
+    ``architecture`` is the fleet's ``sim_exploration_architecture``.
+    """
     thresholds = sim_tilt_thresholds(fleet_cfg)
+    fleet_ids = tuple(f"{prefix}{i}" for i in range(len(platforms)))
     from drone_bridge import DroneBridge
 
     half_lengths = fleet_half_lengths(prefix, platforms)
@@ -2127,6 +2163,8 @@ def build_bridges(
                 },
                 fleet_half_lengths_m=half_lengths,
                 fleet_aerial_ids=aerial_ids,
+                exploration_architecture=architecture,
+                fleet_robot_ids=fleet_ids,
                 **thresholds[platform],
             )
         )
@@ -2159,6 +2197,7 @@ def main() -> None:
     http_url = f"http://{args.host}:{args.port}"
     fleet_cfg: dict = {}
     start_poses: dict = {}
+    deployment_cfg = None
     try:
         with urllib.request.urlopen(f"{http_url}/api/config", timeout=5) as response:
             deployment_cfg = json.loads(response.read()).get("config") or {}
@@ -2166,6 +2205,10 @@ def main() -> None:
         start_poses = (deployment_cfg.get("map") or {}).get("start_poses") or {}
     except Exception as exc:
         print(f"[adapter_sim] fleet config unavailable ({exc})")
+    architecture = sim_exploration_architecture(
+        deployment_cfg, os.environ.get("SWARMDECK_CONFIG")
+    )
+    print(f"[adapter_sim] exploration architecture: {architecture}")
     config_count = fleet_cfg.get("robot_count")
     try:
         config_count_int = int(config_count) if config_count is not None else None
@@ -2186,7 +2229,13 @@ def main() -> None:
         platforms = [DEFAULT_ROBOT_PROFILE] * robot_count
 
     bridges = build_bridges(
-        node, http_url, args.prefix, platforms[:robot_count], fleet_cfg, start_poses
+        node,
+        http_url,
+        args.prefix,
+        platforms[:robot_count],
+        fleet_cfg,
+        start_poses,
+        architecture,
     )
     for bridge in bridges:
         print(

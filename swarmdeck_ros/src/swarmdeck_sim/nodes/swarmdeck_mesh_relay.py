@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Deliver simulated robot-to-robot traffic over mesh routes only (spec §9.2).
+
+In the v2 exploration architecture each robot publishes its peer channels on
+``/swarmdeck/mesh/tx/<robot>/<channel>`` and hears each source on
+``/swarmdeck/mesh/rx/<robot>/<source>/<channel>`` (adapters/mesh_transport.py).
+This node is the only publisher of the ``rx`` topics: it copies a message to a
+recipient when one MeshGate, fed by the bridge's ``/swarmdeck/mesh_connectivity``
+snapshots, allows it. Messages are counted in serialized ROS bytes and passed on
+undecoded; nothing is queued. Until the first fresh snapshot nothing passes.
+
+    swarmdeck_mesh_relay.py --robots robot_0,robot_1 --ros-args -p use_sim_time:=true
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+# The adapters package sits at the repository root in the source tree, and at
+# /app (already on the path) in the sim image.
+sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
+from adapters.mesh_transport import (  # noqa: E402
+    CONNECTIVITY_TOPIC,
+    MESH_CHANNELS,
+    MeshGate,
+    mesh_rx_topic,
+    mesh_topics,
+)
+
+try:
+    import rclpy
+    from rclpy.qos import (
+        QoSDurabilityPolicy,
+        QoSHistoryPolicy,
+        QoSProfile,
+        QoSReliabilityPolicy,
+    )
+    from rclpy.serialization import serialize_message
+    from std_msgs.msg import String
+except ImportError:  # Unit tests drive the relay through a fake node.
+    rclpy = None
+    serialize_message = None
+    String = None
+
+PEER_DEPTH = 20
+
+
+def connectivity_qos():
+    """The bridge's publisher QoS: reliable, volatile, depth 1."""
+    if rclpy is None:
+        return 1
+    return QoSProfile(
+        history=QoSHistoryPolicy.KEEP_LAST,
+        depth=1,
+        reliability=QoSReliabilityPolicy.RELIABLE,
+        durability=QoSDurabilityPolicy.VOLATILE,
+    )
+
+
+def _reject_constant(name):
+    raise ValueError(f"mesh snapshot contains {name}")
+
+
+class MeshRelay:
+    """One MeshGate for every peer channel of the fleet, wired onto ``node``."""
+
+    def __init__(
+        self,
+        node,
+        robot_ids: list[str],
+        *,
+        serialize=None,
+        wall_clock=time.monotonic,
+    ) -> None:
+        self.node = node
+        self.robot_ids = list(robot_ids)
+        self.gate = MeshGate(self.robot_ids)
+        self.serialize = serialize or serialize_message
+        self.wall_clock = wall_clock
+        node.create_subscription(
+            String, CONNECTIVITY_TOPIC, self.on_connectivity, connectivity_qos()
+        )
+        # (source, channel) -> [(destination, rx publisher)]
+        self.recipients: dict[tuple[str, str], list] = {}
+        for channel in MESH_CHANNELS:
+            for source in self.robot_ids:
+                self.recipients[(source, channel)] = [
+                    (
+                        destination,
+                        node.create_publisher(
+                            String,
+                            mesh_rx_topic(destination, source, channel),
+                            PEER_DEPTH,
+                        ),
+                    )
+                    for destination in self.robot_ids
+                ]
+                tx, _ = mesh_topics(source, self.robot_ids, channel)
+                node.create_subscription(
+                    String,
+                    tx,
+                    lambda msg, source=source, channel=channel: self.relay(
+                        source, channel, msg
+                    ),
+                    PEER_DEPTH,
+                )
+
+    def sim_s(self) -> float:
+        return self.node.get_clock().now().nanoseconds / 1e9
+
+    def on_connectivity(self, msg) -> None:
+        try:
+            snapshot = json.loads(msg.data, parse_constant=_reject_constant)
+            self.gate.update(snapshot, self.wall_clock())
+        except (TypeError, ValueError) as exc:
+            # Not adopted: the routes in force age out instead.
+            self.node.get_logger().warning(f"mesh snapshot rejected: {exc}")
+
+    def relay(self, source: str, channel: str, msg) -> None:
+        nbytes = len(self.serialize(msg))
+        sim_s, wall_s = self.sim_s(), self.wall_clock()
+        for destination, publisher in self.recipients[(source, channel)]:
+            if self.gate.allow(source, destination, nbytes, channel, sim_s, wall_s):
+                publisher.publish(msg)
+
+
+def main(argv=None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--robots", required=True, help="comma-separated fleet robot IDs"
+    )
+    args, ros_args = parser.parse_known_args(argv if argv is not None else sys.argv[1:])
+    robot_ids = [robot for robot in args.robots.split(",") if robot]
+    rclpy.init(args=ros_args)
+    node = rclpy.create_node("swarmdeck_mesh_relay")
+    try:
+        MeshRelay(node, robot_ids)
+        node.get_logger().info(f"relaying peer channels for {', '.join(robot_ids)}")
+        rclpy.spin(node)
+    except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == "__main__":
+    main()
