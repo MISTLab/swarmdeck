@@ -61,6 +61,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 from adapters.exploration_telemetry import EVENT_PREFIX, parse_event_line
 from adapters.exploration_architecture import exploration_architecture
+from deploy.simulation_launch import architecture_from_text
 from adapters.drone_diagnostics import (  # noqa: E402
     WALL_REFUSAL_PREFIX,
     WALL_REFUSAL_EVENT_BYTES,
@@ -1015,21 +1016,17 @@ class Trial:
         mgg_env = self.inspect_env("mgg")
         # Read the scenario used by the running container, including --attach;
         # the host's --scenario default may name a different configuration.
-        scenario = None
+        scenario = ""
         if sim_env.get("SWARMDECK_CONFIG"):
-            import yaml
-
-            scenario = yaml.safe_load(
-                self.docker(
-                    "exec",
-                    self.container("sim"),
-                    "cat",
-                    "--",
-                    sim_env["SWARMDECK_CONFIG"],
-                    capture=True,
-                )
+            scenario = self.docker(
+                "exec",
+                self.container("sim"),
+                "cat",
+                "--",
+                sim_env["SWARMDECK_CONFIG"],
+                capture=True,
             )
-        self.architecture = exploration_architecture(scenario)
+        self.architecture = architecture_from_text(scenario)
         self.mission = sim_env["SWARMDECK_MISSION_ID"]
         count = int(sim_env.get("SWARMDECK_ROBOT_COUNT") or 4)
         names = mgg_env.get("SWARMDECK_PEER_NAMES")

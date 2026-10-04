@@ -173,11 +173,16 @@ def scalar(value: str) -> str:
 
 def architecture_from_config(path: Path) -> str:
     """Read the top-level switch without requiring PyYAML on the host."""
+    return architecture_from_text(path.read_text())
+
+
+def architecture_from_text(text: str) -> str:
+    """Resolve the literal top-level switch in scenario text through C3."""
     sys.path.insert(0, str(REPO))
     from adapters.exploration_architecture import exploration_architecture
 
     values = []
-    for line in path.read_text().splitlines():
+    for line in text.splitlines():
         match = re.fullmatch(r"exploration_architecture\s*:\s*(.*?)\s*", line)
         if match:
             raw = match.group(1).split("#", 1)[0].strip()
