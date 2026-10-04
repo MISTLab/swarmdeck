@@ -124,10 +124,26 @@ def test_replay_topics_per_robot_type():
         "/robot_4/scan/points_odom",
         "/robot_4/scan/origin_odom",
         "/robot_4/odom",
+        "/robot_4/mgg/scouting_exclusions",
+        "/robot_4/mgg/no_go_zones",
+        "/robot_4/mgg/no_go_discs",
     ]
     assert ground == expected_ground
     assert aerial == expected_aerial
     assert "/robot_0/scan/points_odom" not in ground
+
+
+def test_replay_topics_aerial_selector_inputs():
+    # p1b Task 11: the selector replay rebuilds the live exclusions from the
+    # planner's own latched inputs.
+    assert {
+        "/robot_4/scan/points_odom",
+        "/robot_4/scan/origin_odom",
+        "/robot_4/odom",
+        "/robot_4/mgg/scouting_exclusions",
+        "/robot_4/mgg/no_go_zones",
+        "/robot_4/mgg/no_go_discs",
+    } <= set(replay_topics("robot_4", aerial=True))
 
 
 def test_export_interleaved_processes_and_restarts(tmp_path):

@@ -46,9 +46,18 @@ SIM_APP = Path("/app")
 REPLAY_STORAGE_ID = "mcap"
 REPLAY_QUEUE_DEPTH = 100
 # C4b/C5a: ground robots replay the sensor-frame scan with stamped TF; only
-# aerial robots have the odom-frame scan and its origin.
+# aerial robots have the odom-frame scan and its origin. The selector replay
+# (p1b Task 11) also rebuilds the planner's live exclusions from its latched
+# inputs.
 GROUND_REPLAY_TOPICS = ("scan/points", "tf", "tf_static", "odom")
-AERIAL_REPLAY_TOPICS = ("scan/points_odom", "scan/origin_odom", "odom")
+AERIAL_REPLAY_TOPICS = (
+    "scan/points_odom",
+    "scan/origin_odom",
+    "odom",
+    "mgg/scouting_exclusions",
+    "mgg/no_go_zones",
+    "mgg/no_go_discs",
+)
 
 
 def replay_topics(robot: str, aerial: bool) -> list[str]:
