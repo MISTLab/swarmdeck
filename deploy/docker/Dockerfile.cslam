@@ -166,6 +166,8 @@ COPY deploy/patches/cslam-inter-robot-gate.patch /tmp/cslam-inter-robot-gate.pat
 COPY deploy/patches/cslam-backend-noise.patch /tmp/cslam-backend-noise.patch
 COPY deploy/patches/cslam-review-r1.patch /tmp/cslam-review-r1.patch
 COPY deploy/patches/cslam-tune-intra.patch /tmp/cslam-tune-intra.patch
+# Read live GNC configuration/weights in both solves; never change the solver.
+COPY deploy/patches/cslam-gnc-configuration-evidence.patch /tmp/cslam-gnc-configuration-evidence.patch
 # Simulated mesh (exploration v2): every peer publisher and subscription goes
 # through cslam/mesh_topics, which keeps the legacy topics and QoS unless
 # swarmdeck.mesh_topics is set. It touches endpoints added by earlier patches,
@@ -199,6 +201,7 @@ RUN cd src && git apply --check /tmp/cslam-solution-version.patch \
     && git apply /tmp/cslam-backend-noise.patch \
     && git apply /tmp/cslam-review-r1.patch \
     && git apply /tmp/cslam-tune-intra.patch \
+    && git apply /tmp/cslam-gnc-configuration-evidence.patch \
     && git apply /tmp/cslam-mesh-endpoints.patch \
     && python3 /tmp/check_mesh_endpoints.py --source /cslam_ws/src/cslam --manifest /tmp/mesh_endpoints.json
 

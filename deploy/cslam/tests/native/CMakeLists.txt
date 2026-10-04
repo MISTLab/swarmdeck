@@ -9,7 +9,7 @@ find_package(GTSAM REQUIRED)
 if(NOT CSLAM_SOURCE)
   set(CSLAM_SOURCE /cslam_ws/src/cslam)
 endif()
-foreach(test pose_graph_rounds pose_graph_inliers pose_graph_election pose_graph_gate pose_graph_noise pose_graph_simulation)
+foreach(test pose_graph_gnc_configuration pose_graph_rounds pose_graph_inliers pose_graph_election pose_graph_gate pose_graph_noise pose_graph_simulation)
 add_executable(${test}
   ${test}.cpp
   ${CSLAM_SOURCE}/src/back_end/decentralized_pgo.cpp
@@ -43,3 +43,7 @@ endforeach()
 add_test(NAME pose_graph_rounds_residual COMMAND pose_graph_rounds residual)
 add_test(NAME pose_graph_rounds_residual_simulation COMMAND ${CMAKE_COMMAND} -E env
   CSLAM_TEST_SIMULATION=1 $<TARGET_FILE:pose_graph_rounds> residual)
+
+foreach(case BothSolvesProtectOdometryAndPriors InterClosuresRemainRejectable FirstLinkIsNotIndependentEvidence)
+  add_test(NAME GncConfiguration.${case} COMMAND pose_graph_gnc_configuration ${case})
+endforeach()
