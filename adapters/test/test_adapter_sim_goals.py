@@ -585,3 +585,216 @@ def test_stop_ends_exploration_under_the_goal_lock(sim_module):
     )
     bridge.stop()
     assert held == [True]
+
+
+# ------------------------------------------------- spliced local paths (v2)
+
+
+class _LocalHandle:
+    """A FollowPath goal handle that counts cancellations."""
+
+    def __init__(self, cancel_future=None):
+        from concurrent.futures import Future
+
+        self.accepted = True
+        self.cancel_calls = 0
+        self.result = Future()
+        self._cancel_future = cancel_future if cancel_future is not None else Future()
+
+    def cancel_goal_async(self):
+        self.cancel_calls += 1
+        return self._cancel_future
+
+    def get_result_async(self):
+        return self.result
+
+
+def _local_bridge(sim_module, monkeypatch):
+    from adapters.test.test_local_motion_fence import Twist
+
+    monkeypatch.setattr(sim_module, "Twist", Twist)
+    bridge = _bridge(sim_module)
+    emitted = []
+    bridge.pub_cmd = SimpleNamespace(publish=emitted.append)
+    bridge.cfg["local_motion_fence"] = {
+        "qualified": True,
+        "max_speed_mps": 1.0,
+        "deceleration_mps2": 1.0,
+        "latency_s": 0.1,
+    }
+    bridge._pending_drive = None
+    bridge._goal_generation = 4
+    bridge.nav_status = "active"  # the executor reserved the generation
+    bridge.mode = "nav"
+    return bridge, emitted
+
+
+def _local_splice(bridge, path):
+    from concurrent.futures import Future
+
+    response = Future()
+    bridge.path_client.send_goal_async.return_value = response
+    with patch("adapters.exploration.follow_path_goal", return_value=MagicMock()):
+        generation = bridge.splice_path(path, bridge._goal_generation)
+    return generation, response
+
+
+def _relay(bridge, linear):
+    from adapters.test.test_local_motion_fence import twist
+
+    bridge._odom_to_base = {"x": 1.0, "y": 0.0, "yaw": 0.0}
+    bridge._odom_to_base_at = time.monotonic()
+    bridge._on_nav_cmd_vel(twist(linear))
+    bridge.local_motion_fence_watchdog()
+
+
+def _local_paths():
+    from adapters.local_path import EXTEND
+    from adapters.test.test_local_motion_fence import local_path_for, straight
+
+    first = local_path_for(straight(end=10.0), commit_m=8.0)
+    second = local_path_for(
+        straight(start=0.75, end=10.0),
+        commit_m=8.0,
+        sequence=2,
+        parent=1,
+        kind=EXTEND,
+    )
+    return first, second
+
+
+def _local_executing(bridge, cancel_future=None):
+    first, second = _local_paths()
+    handle = _LocalHandle(cancel_future)
+    generation, response = _local_splice(bridge, first)
+    assert generation == 4
+    response.set_result(handle)
+    assert bridge._goal_handle is handle
+    return generation, handle, second
+
+
+@pytest.mark.parametrize("trigger", ["stop", "teleop", "fence"])
+def test_late_acceptance_cannot_reopen_relay(sim_module, monkeypatch, trigger):
+    """Stop, teleop or an invalidation racing a splice's acceptance."""
+    bridge, emitted = _local_bridge(sim_module, monkeypatch)
+    generation, first, second = _local_executing(bridge)
+    _relay(bridge, 0.4)
+    assert emitted[-1].linear.x == pytest.approx(0.4)
+    assert _local_splice(bridge, second)[0] == generation
+    in_flight = bridge.path_client.send_goal_async.return_value
+    # The relay stays open while the extension is in flight.
+    count = len(emitted)
+    _relay(bridge, 0.35)
+    assert len(emitted) == count + 1
+    assert emitted[-1].linear.x == pytest.approx(0.35)
+
+    mark = len(emitted)
+    if trigger == "stop":
+        bridge.stop()
+    elif trigger == "teleop":
+        bridge.drive(0.3, 0.0)
+        mark = len(emitted)  # the operator's own command
+    else:
+        bridge.fence_local_motion("prefix invalidated")
+    late_handle = _LocalHandle()
+    in_flight.set_result(late_handle)
+    for _ in range(5):
+        _relay(bridge, 0.4)
+    late_handle.result.set_result(
+        SimpleNamespace(status=sim_module.GoalStatus.STATUS_CANCELED, result=None)
+    )
+    _relay(bridge, 0.4)
+
+    emitted_after_stop = [
+        value
+        for command in emitted[mark:]
+        for value in (command.linear.x, command.linear.y, command.angular.z)
+    ]
+    assert all(v == 0 for v in emitted_after_stop)
+    assert late_handle.cancel_calls == 1
+    assert first.cancel_calls == 1
+    assert bridge._nav_execution_enabled is False
+    assert bridge._goal_handle is not late_handle
+
+
+def test_invalid_prefix_zeroes_before_cancel_ack(sim_module, monkeypatch):
+    from concurrent.futures import Future
+
+    from adapters.local_path import BREAK
+    from adapters.test.test_local_motion_fence import ZERO, local_path_for, straight
+
+    bridge, emitted = _local_bridge(sim_module, monkeypatch)
+    cancel_future = Future()
+    generation, first, _second = _local_executing(bridge, cancel_future)
+    _relay(bridge, 0.4)
+    assert emitted[-1].linear.x == pytest.approx(0.4)
+
+    bridge.fence_local_motion("prefix invalidated at revision 12")
+
+    zero_twist = ZERO
+    assert emitted[-1] == zero_twist
+    assert cancel_future.done() is False
+    assert first.cancel_calls == 1
+    count = len(emitted)
+    for _ in range(3):
+        _relay(bridge, 0.4)  # the controller has not heard the cancel yet
+    assert len(emitted) == count
+    # Ownership is kept for the replacement; the late result changes nothing.
+    first.result.set_result(
+        SimpleNamespace(status=sim_module.GoalStatus.STATUS_CANCELED, result=None)
+    )
+    assert bridge._goal_generation == generation
+    assert bridge.nav_status == "active"
+    assert getattr(bridge, "_nav_failure_reason", None) is None
+
+    # A BREAK path from the current pose reopens the relay only on acceptance.
+    replacement = local_path_for(
+        straight(start=1.0, end=8.0), commit_m=4.0, sequence=3, parent=1, kind=BREAK
+    )
+    assert _local_splice(bridge, replacement)[0] == generation
+    _relay(bridge, 0.4)
+    assert len(emitted) == count
+    bridge.path_client.send_goal_async.return_value.set_result(_LocalHandle())
+    _relay(bridge, 0.4)
+    assert emitted[-1].linear.x == pytest.approx(0.4)
+
+
+def test_splice_rejection_fails_the_goal_and_stops_the_executing_path(
+    sim_module, monkeypatch
+):
+    bridge, emitted = _local_bridge(sim_module, monkeypatch)
+    bridge._arm_escape = MagicMock()
+    generation, first, second = _local_executing(bridge)
+    _relay(bridge, 0.4)
+    _local_splice(bridge, second)
+    rejected = _LocalHandle()
+    rejected.accepted = False
+    bridge.path_client.send_goal_async.return_value.set_result(rejected)
+
+    assert bridge.nav_status == "failed"
+    assert first.cancel_calls == 1
+    assert emitted[-1].linear.x == 0
+    _relay(bridge, 0.4)
+    assert emitted[-1].linear.x == 0
+
+
+def test_sim_relay_brakes_before_prefix_boundary(sim_module, monkeypatch):
+    from adapters.test.test_local_motion_fence import ZERO, twist
+
+    bridge, emitted = _local_bridge(sim_module, monkeypatch)
+    _local_executing(bridge)
+    now = time.monotonic()
+    for x, expected in ((7.0, 0.4), (7.85, None), (7.97, 0.0)):
+        bridge._odom_to_base = {"x": x, "y": 0.0, "yaw": 0.0}
+        bridge._odom_to_base_at = now
+        bridge._on_nav_cmd_vel(twist(0.4, 0.2))
+        if expected is None:
+            assert 0 < emitted[-1].linear.x < 0.4
+        else:
+            assert emitted[-1].linear.x == pytest.approx(expected)
+    assert emitted[-1] == ZERO, "angular motion stops at the boundary too"
+    # A stale pose holds the relay at zero until a fresh one arrives.
+    bridge._odom_to_base = {"x": 1.0, "y": 0.0, "yaw": 0.0}
+    bridge._odom_to_base_at = time.monotonic() - 1.0
+    bridge._on_nav_cmd_vel(twist(0.4))
+    assert emitted[-1] == ZERO

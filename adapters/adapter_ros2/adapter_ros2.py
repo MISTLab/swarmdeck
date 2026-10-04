@@ -94,9 +94,18 @@ from adapters.runtime import (
     AdapterSensorMixin,
     AdapterTelemetryMixin,
     deep_merge,
+    goal_lock_if_free,
     load_yaml_profile,
     yaw_of,
 )
+from adapters.local_motion_fence import (
+    POSE_STALE_S,
+    bridge_local_fence,
+    local_fence_command,
+    local_fence_tick,
+    odometry_speed,
+)
+from adapters.route_progress import bridge_route_watchdog
 from adapters.session import run_adapter_session
 from adapters.navigation_result import navigation_failure_reason
 from adapters.tilt_guard import AttitudeSample, roll_pitch_of
@@ -166,6 +175,9 @@ BODY_SERVICE_NAMES = (
 )
 # Missing these is normal on non-Spot robots; do not warn.
 OPTIONAL_BODY_SERVICES = frozenset({"power_on", "estop_release", "clear_keepalive"})
+# Spliced-away or fenced FollowPath handles whose result has not come back.
+# Nav2 ends a preempted goal at once, so a handful covers any backlog.
+MAX_RETIRED_SPLICE_HANDLES = 8
 
 
 class HardwareBridge(
@@ -1156,6 +1168,8 @@ class HardwareBridge(
             if expected_generation is None:
                 self.cancel_goal()
             generation = self._goal_generation
+            # A whole route is not a spliced local path: no prefix fence.
+            self._local_fence = None
             self._trajectory_target = None
             self._arm_goal({"x": final.x, "y": final.y}, relay_nav=True)
             self.goal.update(z=final.z, frame_id=plan.frame_id)
@@ -1180,6 +1194,260 @@ class HardwareBridge(
                 lambda f, g=generation: self._on_goal_response(f, g)
             )
             return generation
+
+    # -- spliced local paths (exploration v2) ------------------------------
+    #
+    # The local planner extends the executing path every cycle. Each extension
+    # is a new FollowPath goal that preempts the running one inside Nav2's
+    # controller, so the robot never stops between plans; the relay stays
+    # open and the replaced handle retires silently. The local motion fence
+    # (adapters/local_motion_fence.py) caps every relayed command so the robot
+    # can stop within the committed prefix of the accepted path.
+
+    def splice_path(self, plan, expected_generation: int) -> int | bool | None:
+        """Hand a validated ``LocalPath`` to the controller without stopping.
+
+        Returns the goal generation once the goal is sent (the dispatch the
+        splicer may accept on), None when ``expected_generation`` lost
+        ownership, and False when nothing was sent. While a path of the same
+        session executes behind an open relay, the relay stays open;
+        otherwise it opens only when Nav2 accepts. The fence is armed with
+        ``plan`` only on acceptance, and never after a Stop, cancel, teleop
+        or ``fence_local_motion`` that came first. Never waits for the
+        action server: a local path is due within a planning cycle.
+        """
+        route = plan.plan
+        if not route.poses:
+            return False
+        with self._goal_lock:
+            if expected_generation != self._goal_generation:
+                return None
+        if self.path_client is None or not self.path_client.server_is_ready():
+            self.node.get_logger().warn(
+                f"[{self.id}] FollowPath action server not available; "
+                "local path dropped"
+            )
+            return False
+
+        from adapters.exploration import follow_path_goal
+
+        msg = follow_path_goal(route)
+        fence = bridge_local_fence(self)
+        with self._goal_lock:
+            if expected_generation != self._goal_generation:
+                return None
+            self._local_fence = fence  # a whole route may have dropped it
+            continuous = (
+                self._goal_handle is not None
+                and self._nav_execution_enabled
+                and fence.armed
+                and fence.session_id == plan.session_id
+            )
+            if not continuous:
+                fence.invalidate()
+                self._trajectory_target = None
+                final = route.poses[-1]
+                self._arm_goal({"x": final.x, "y": final.y}, relay_nav=False)
+                self._show_route(route)
+            generation = self._goal_generation
+            token = getattr(self, "_local_fence_token", 0)
+            serial = getattr(self, "_splice_serial", 0) + 1
+            self._splice_serial = serial
+            try:
+                future = self.path_client.send_goal_async(msg)
+            except Exception as exc:
+                self.node.get_logger().warn(
+                    f"[{self.id}] local path submission failed: {exc}"
+                )
+                if not continuous:
+                    self._nav_execution_enabled = False
+                    self.goal = None
+                    self.planned_path = []
+                    self.nav_status, self.mode = "active", "idle"
+                return False
+            if not continuous:
+                self._follow_path_display = (generation, route)
+                self._reset_route_watchdog()
+            future.add_done_callback(
+                lambda f: self._on_splice_response(f, generation, token, serial, plan)
+            )
+            return generation
+
+    def _show_route(self, route) -> None:
+        final = route.poses[-1]
+        self.goal = {
+            "x": float(final.x),
+            "y": float(final.y),
+            "z": float(final.z),
+            "frame_id": route.frame_id,
+        }
+        self.planned_path = [{"x": pose.x, "y": pose.y} for pose in route.poses]
+
+    def _splice_current(self, generation: int, token: int, serial: int) -> bool:
+        """Whether a splice sent as ``serial`` may still execute. Caller locks."""
+        return (
+            generation == self._goal_generation
+            and token == getattr(self, "_local_fence_token", 0)
+            and serial > getattr(self, "_splice_accepted", 0)
+            and self.nav_status == "active"
+        )
+
+    def _retire_splice_handle(self, handle) -> None:
+        """Settle ``handle``'s late result silently. Caller holds the lock."""
+        retired = list(getattr(self, "_retired_splice_handles", []))
+        retired.append(handle)
+        self._retired_splice_handles = retired[-MAX_RETIRED_SPLICE_HANDLES:]
+
+    def _fail_splice(self) -> None:
+        """Stop the executing path as well as the failed splice. Caller locks."""
+        handle = self._goal_handle
+        if handle is not None:
+            self._retire_splice_handle(handle)
+            try:
+                handle.cancel_goal_async()
+            except Exception:
+                pass
+        self._finish_goal("failed")
+
+    def _on_splice_response(self, future, generation, token, serial, plan) -> None:
+        try:
+            handle = future.result()
+        except Exception as exc:
+            with self._goal_lock:
+                if not self._splice_current(generation, token, serial):
+                    return
+                self.node.get_logger().warn(
+                    f"[{self.id}] local path request failed: {exc}"
+                )
+                self._fail_splice()
+            return
+        with self._goal_lock:
+            if not self._splice_current(generation, token, serial):
+                # Stop, teleop, a fence or a newer splice won the race. The
+                # late goal is cancelled once and never reopens the relay.
+                if handle.accepted:
+                    try:
+                        handle.cancel_goal_async()
+                    except Exception:
+                        pass
+                return
+            if not handle.accepted:
+                self.node.get_logger().warn(f"[{self.id}] local path rejected")
+                self._fail_splice()
+                return
+            previous = self._goal_handle
+            if previous is not None and previous is not handle:
+                # Nav2 ends the preempted goal; its result settles silently.
+                self._retire_splice_handle(previous)
+            self._goal_handle = handle
+            self._splice_accepted = serial
+            bridge_local_fence(self).arm(plan.session_id, plan)
+            watchdog = bridge_route_watchdog(self)
+            if previous is not None:
+                watchdog.splice(plan.plan)
+            else:
+                watchdog.reset()
+            self._show_route(plan.plan)
+            self._follow_path_display = (generation, plan.plan)
+            exploration = getattr(self, "exploration", None)
+            if exploration is not None:
+                exploration.controller_accepted(generation)
+            try:
+                result = handle.get_result_async()
+                result.add_done_callback(
+                    lambda f, g=generation, h=handle: self._on_goal_result(f, g, h)
+                )
+            except Exception as exc:
+                self.node.get_logger().warn(
+                    f"[{self.id}] navigation result monitor failed: {exc}"
+                )
+                self._fail_splice()
+                return
+            self._nav_execution_enabled = True
+
+    def fence_local_motion(self, reason: str) -> None:
+        """Stop local-path motion now, whatever the cancel latency.
+
+        For an invalidated prefix, Stop or the end of a session: the relay
+        closes and a zero command goes out before the controller goal is
+        cancelled. The goal generation and an active status are kept, so the
+        owner can splice a replacement path; any splice already in flight is
+        cancelled on acceptance instead of executing.
+        """
+        with self._goal_lock:
+            self._local_fence_token = getattr(self, "_local_fence_token", 0) + 1
+            fence = getattr(self, "_local_fence", None)
+            if fence is not None:
+                fence.invalidate()
+            self._nav_execution_enabled = False
+            self._nav_enable_on_accept = False
+            if self.pub_cmd is not None:
+                zero = Twist()
+                zero.linear.x = 0.0
+                zero.linear.y = 0.0
+                zero.angular.z = 0.0
+                self.pub_cmd.publish(zero)
+            handle = self._goal_handle
+            self._goal_handle = None
+            self._reset_route_watchdog()
+            if handle is not None:
+                self._retire_splice_handle(handle)
+                try:
+                    handle.cancel_goal_async()
+                except Exception:
+                    pass
+            self.node.get_logger().warn(f"[{self.id}] local motion fenced: {reason}")
+
+    def _on_nav_cmd_vel(self, msg) -> None:
+        """Relay Nav2's smoothed command, capped by the local motion fence."""
+        if not self._nav_execution_enabled:
+            return
+        with goal_lock_if_free(self) as held:
+            if not held or not self._nav_execution_enabled:
+                return
+            super()._on_nav_cmd_vel(local_fence_command(self, msg))
+
+    def _on_odom(self, msg) -> None:
+        super()._on_odom(msg)
+        # When and how fast, for the local motion fence.
+        self._odom_received_at = time.monotonic()
+        self._odom_speed = odometry_speed(msg)
+
+    def _local_motion_sample(self, frame):
+        """The odometry position in ``frame``, its speed and age; None if stale.
+
+        Local paths are planned in the odometry frame, so the odometry topic
+        is the pose; a path in any other frame is held at zero.
+        """
+        target = str(frame or "").lstrip("/")
+        odom_frame = str(getattr(self, "_odom_frame", "") or "").lstrip("/")
+        pose = getattr(self, "_odom_pose", None)
+        at = getattr(self, "_odom_received_at", None)
+        if not target or target != odom_frame:
+            if getattr(self, "_local_frame_warned", None) != target:
+                self._local_frame_warned = target
+                self.node.get_logger().warn(
+                    f"[{self.id}] local path frame {target!r} is not the "
+                    f"odometry frame {odom_frame!r}; local motion held"
+                )
+            return None
+        if pose is None or at is None:
+            return None
+        age = time.monotonic() - at
+        if age > POSE_STALE_S:
+            return None
+        return (pose["x"], pose["y"]), getattr(self, "_odom_speed", None), age
+
+    def local_motion_fence_watchdog(self) -> None:
+        """50 Hz: re-cap the relayed command as the robot nears the boundary."""
+        try:
+            with goal_lock_if_free(self) as held:
+                if held:
+                    local_fence_tick(self)
+        except Exception as exc:
+            self.node.get_logger().warn(
+                f"[{self.id}] local motion fence watchdog failed: {exc}"
+            )
 
     def _navigate_trajectory(self, goal: dict[str, float]) -> None:
         """Spot click-to-pose: map-frame goal -> body-frame Trajectory.
@@ -1571,6 +1839,14 @@ class HardwareBridge(
 
     def _on_goal_result(self, future, generation: int, handle=None) -> None:
         with self._goal_lock:
+            retired = getattr(self, "_retired_splice_handles", [])
+            if handle is not None and any(entry is handle for entry in retired):
+                # A spliced-away, fenced or late local path: its owner has
+                # already moved on, so its terminal changes nothing.
+                self._retired_splice_handles = [
+                    entry for entry in retired if entry is not handle
+                ]
+                return
             if handle is not None and handle is getattr(
                 self, "_route_stalled_handle", None
             ):
@@ -1772,6 +2048,9 @@ class HardwareBridge(
         with self._goal_lock:
             # A latched drive must not re-apply after a cancel or stop.
             self._pending_drive = None
+            fence = getattr(self, "_local_fence", None)
+            if fence is not None:
+                fence.invalidate()
             self._goal_generation += 1
             generation = self._goal_generation
             self._nav_execution_enabled = False
