@@ -189,8 +189,15 @@ manifest and set `TRIAL` to that archive and `PEER_CONTAINER` to its source peer
 Ensure a coherent pre-injection snapshot exists and leave **at least 60 simulated
 seconds plus a post-injection snapshot** before capture ends.
 
+Capture **requires `SWARMDECK_INTER_ROBOT_CLOSURES=true`** (compose defaults it
+to false). This enables real successful baseline registrations and current-epoch
+closure evidence. For a rejection experiment the robots must already be connected
+through a different endpoint pair; an isolated first link cannot demonstrate
+rejection. Replay recording defaults on for a C3 v2 scenario and off for legacy;
+`sim_trial.py run --record-replay` / `--no-record-replay` explicitly override it.
+
 ```sh
-python3 tools/sim_trial.py run --scenario configs/5robot_subt_drone_v2.yaml --build --minutes 15 --label p0-acc-1
+SWARMDECK_INTER_ROBOT_CLOSURES=true python3 tools/sim_trial.py run --scenario configs/5robot_subt_drone_v2.yaml --build --minutes 15 --label p0-acc-1
 # During capture:
 docker exec -i "$PEER_CONTAINER" bash -lc 'source /opt/ros/jazzy/setup.bash; source /cslam_ws/install/setup.bash; cd /app; python3 -m autonomy.cslam_injection --manifest - --simulation --confirm-injection phase0-1' < "$TRIAL/injection.json"
 # After capture and at least 60 simulated seconds:
@@ -205,30 +212,22 @@ ambiguity must be reported as retained/quantified, not labelled rejected.
 
 ## Deferred to integration: MGG image pins
 
-The three MGG consumers (`Dockerfile.mgg`, `.sim`, `.robot-ros2`) use temporary
-p0 lane SHA `aef11c9f8407337f790ae083c57111fbc685e619`, containing Tasks 6a and 8.
-It is not the merged release pin and is not yet on GitHub. No image requiring
-that unpushed SHA was built. At integration replace all three pins (and the
-pin-coherence test) with the merged SHA, and update the historical MGG pin in
-`docs/operations/current-stack.md` at that point. That file intentionally remains
-outside Task 11's temporary-pin change. Merge the sibling C7a MGG image packaging
-first: this p0 image currently copies `drone_config` but not `peer_coordination`
-or the architecture resolver, so the namespace import smoke remains an explicit
-integration dependency. Then rebuild:
+The three MGG consumers (`Dockerfile.mgg`, `.sim`, `.robot-ros2`) retain published
+SHA `9494a98c4e47bd341bb9859ab2d604c415aba1b8`. The p0 MGG commits change no
+messages, so an unpublished lane pin is unnecessary. At integration the supervisor
+replaces all three pins (and the pin-coherence test) with the merged, published
+SHA and updates `docs/operations/current-stack.md` before acceptance builds.
+Merge sibling C7a MGG image packaging first: p0 currently copies `drone_config`
+but not the architecture resolver. MGG's smoke imports only those two adapter
+modules; sim and robot-ros2 also import `peer_coordination`. Then rebuild:
 
 ```sh
 docker build -f deploy/docker/Dockerfile.mgg -t swarmdeck-mgg-phase0 .
 docker build -f deploy/docker/Dockerfile.sim -t swarmdeck-sim-phase0 .
 docker build -f deploy/docker/Dockerfile.robot-ros2 -t swarmdeck-robot-ros2-phase0 .
-for image in swarmdeck-mgg-phase0 swarmdeck-sim-phase0 swarmdeck-robot-ros2-phase0; do
-  docker run --rm --network none --entrypoint bash "$image" -lc 'source /opt/ros/$ROS_DISTRO/setup.bash; for setup in /opt/mgg/ros2/install/setup.bash /app/swarmdeck_ros/install/setup.bash /opt/swarmdeck-mgg-msgs/setup.bash; do if test -f "$setup"; then source "$setup"; fi; done; PYTHONPATH=/app:$PYTHONPATH python3 -c "import adapters.drone_config, adapters.peer_coordination, adapters.exploration_architecture; from mgg_msgs.msg import ExecutionPathMode"'
-done
-```
-
-The same three smoke commands are automated (and otherwise explicitly skipped) by:
-
-```sh
 PHASE0_PINNED_IMAGE_SMOKE=1 "$PY" -m pytest -q autonomy/tests/test_cslam_injection.py -k pinned_image_smoke
 ```
 
-C-SLAM is built separately and does not need that unpushed MGG revision.
+The per-image smoke test uses sourced setup files, explicit `PYTHONPATH=/app`,
+`--entrypoint bash` and `--network none`. It is otherwise explicitly skipped
+until integration. C-SLAM is built separately and does not need the MGG revision.

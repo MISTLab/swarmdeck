@@ -426,7 +426,7 @@ def test_phase0_image_pins_agree():
         )[1]
         for image in ("mgg", "sim", "robot-ros2")
     ]
-    assert pins == ["aef11c9f8407337f790ae083c57111fbc685e619"] * 3
+    assert pins == ["9494a98c4e47bd341bb9859ab2d604c415aba1b8"] * 3
 
 
 def test_receipt_and_decisions_loaded_from_peer_archive(tmp_path):
@@ -530,21 +530,22 @@ def test_live_runtime_checks_running_peer_not_manifest(monkeypatch, tmp_path):
     ["swarmdeck-mgg-phase0", "swarmdeck-sim-phase0", "swarmdeck-robot-ros2-phase0"],
 )
 def test_phase0_pinned_image_smoke(image):
-    """Deferred until the lane SHA and sibling C7a packaging are integrated."""
+    """Deferred until the merged MGG pin and sibling C7a packaging are integrated."""
     import os
     import subprocess
 
     if os.environ.get("PHASE0_PINNED_IMAGE_SMOKE") != "1":
-        pytest.skip(
-            "deferred to integration: unpushed MGG pin and sibling C7a packaging"
-        )
+        pytest.skip("deferred to integration: merged MGG pin and sibling C7a packaging")
+    imports = ["adapters.drone_config", "adapters.exploration_architecture"]
+    if image != "swarmdeck-mgg-phase0":
+        imports.append("adapters.peer_coordination")
     script = (
         "set -e; source /opt/ros/$ROS_DISTRO/setup.bash; "
         "for setup in /opt/mgg/ros2/install/setup.bash "
         "/app/swarmdeck_ros/install/setup.bash /opt/swarmdeck-mgg-msgs/setup.bash; "
         'do if test -f "$setup"; then source "$setup"; fi; done; '
         'PYTHONPATH=/app:$PYTHONPATH python3 -c "'
-        "import adapters.drone_config, adapters.peer_coordination, adapters.exploration_architecture; "
+        f"import {', '.join(imports)}; "
         'from mgg_msgs.msg import ExecutionPathMode"'
     )
     subprocess.run(
@@ -763,3 +764,25 @@ def test_receipt_matches_endpoints_as_well_as_simulation_stamp():
         other = SimpleNamespace(**{**wire, field: wire[field] + 1})
         assert not matches_injected_closure(other, wire)
     assert not matches_injected_closure(SimpleNamespace(**wire), None)
+
+
+@pytest.mark.parametrize(
+    "image",
+    ["swarmdeck-mgg-phase0", "swarmdeck-sim-phase0", "swarmdeck-robot-ros2-phase0"],
+)
+def test_pinned_smoke_imports_only_image_modules(monkeypatch, image):
+    import subprocess
+
+    monkeypatch.setenv("PHASE0_PINNED_IMAGE_SMOKE", "1")
+    commands = []
+    monkeypatch.setattr(
+        subprocess, "run", lambda command, **kw: commands.append(command)
+    )
+    test_phase0_pinned_image_smoke(image)
+    (command,) = commands
+    assert command[command.index("--network") + 1] == "none"
+    assert "adapters.drone_config" in command[-1]
+    assert "adapters.exploration_architecture" in command[-1]
+    assert ("adapters.peer_coordination" in command[-1]) == (
+        image != "swarmdeck-mgg-phase0"
+    )

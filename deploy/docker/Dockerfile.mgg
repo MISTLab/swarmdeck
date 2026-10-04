@@ -6,7 +6,7 @@ RUN bash /tmp/use-ros-snapshot.sh
 # Pin the planner: the ros2 branch of MGGPlanner. SwarmDeck plans on the MOLA
 # grid only, so MGG is built without OctoMap (MGG_WITH_OCTOMAP=OFF).
 # Temporary ev2-p0 lane SHA (Tasks 6a/8); replace with merged SHA at integration.
-ARG MGG_REV=aef11c9f8407337f790ae083c57111fbc685e619
+ARG MGG_REV=9494a98c4e47bd341bb9859ab2d604c415aba1b8
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential git python3-colcon-common-extensions python3-yaml \
     libeigen3-dev libboost-dev libyaml-cpp-dev libssl-dev nlohmann-json3-dev \
