@@ -42,12 +42,9 @@ class ContinuousExploration:
         with self.bridge._goal_lock:
             if self.active:
                 return None
-            # Fence prior navigation, without a reservation or lease cancellation.
-            self.executor.end("superseded")
-            self.bridge.fence_local_motion("exploration start")
-            # Retire any ordinary objective and its late controller callbacks,
-            # without introducing a reservation-driven cancel_goal cycle.
-            self.bridge._goal_generation += 1
+            # This is an operator takeover, not a lease stop. Use the bridge's
+            # full cleanup (latched drive, escape, retreat and route display).
+            self.bridge.cancel_goal()
             self.bridge.set_goal_pending_if_current(self.bridge._goal_generation)
             self._complete, self._empty_cycles = False, 0
             self.active, self.status, self.reason = True, "starting", None
@@ -78,11 +75,19 @@ class ContinuousExploration:
             self.end = end or (status, self.reason, False)
             self.end_fresh = fresh
             self.executor.end(self.reason)
+            if (
+                cancel_navigation
+                and self.bridge._goal_generation == self.executor.generation
+            ):
+                self.bridge.cancel_goal()
 
     def _executor_ended(self, reason):
         if self.active and self.executor.mode == "EXPLORE":
             self.active = False
-            self.status, self.reason = "blocked", reason
+            self.status = (
+                "stopped" if reason in ("cancelled", "superseded") else "blocked"
+            )
+            self.reason = reason
             self.ended += 1
             self.end = (self.status, reason, False)
 
@@ -98,11 +103,8 @@ class ContinuousExploration:
         if not self.active:
             return
         self.status, self.reason = msg.status, msg.reason
-        if (
-            self._complete
-            and msg.status == "no_local_target"
-            and getattr(msg, "checks_complete", True)
-        ):
+        # C2/C10 define no_local_target as complete checks at this revision.
+        if self._complete and msg.status == "no_local_target":
             self._empty_cycles += 1
         else:
             self._empty_cycles = 0
@@ -150,7 +152,9 @@ class ContinuousExploration:
         pass  # Local splice results carry identity through the bridge instead.
 
     def recovery_remaining(self, goal_generation):
-        return self.active and self.executor.generation == goal_generation
+        if self.active:
+            return self.executor.recovery_remaining(goal_generation)
+        return None
 
     def wake(self, delay_s=0.0):
         self.tick()

@@ -1897,6 +1897,7 @@ class RobotBridge(
         otherwise whether it has a movement attempt left.
         """
         for owner in (
+            getattr(self, "local_executor", None),
             getattr(self, "exploration", None),
             getattr(self, "objective_planner", None),
         ):

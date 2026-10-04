@@ -6,7 +6,16 @@ import math
 import time
 from uuid import uuid4
 
+from adapters.exploration import MggExploration, is_physical_no_progress_failure
 from adapters.exploration_architecture import exploration_architecture
+from adapters.peer_separation import (
+    DEFAULT_PRIORITY_WAIT_MAX_S,
+    DEFAULT_YIELD_HOLD_S,
+    is_peer_stop,
+    peer_yield_hold_s,
+    yielded_peer,
+)
+from adapters.wedge_sites import AERIAL_ROBOT_TYPES
 from adapters.local_motion_fence import bridge_local_fence
 from adapters.local_path import BREAK, START, LocalPathSplicer, local_path
 
@@ -16,9 +25,9 @@ def ground_v2(bridge):
     architecture = exploration_architecture(
         cfg, cfg.get("exploration"), cfg.get("planning")
     )
-    return architecture == "v2" and getattr(bridge, "robot_type", None) not in (
-        "drone",
-        "iridia_drone",
+    return (
+        architecture == "v2"
+        and getattr(bridge, "robot_type", None) not in AERIAL_ROBOT_TYPES
     )
 
 
@@ -148,6 +157,34 @@ class LocalPathExecutor:
             if self.active:
                 self.end("superseded")
             self.mode, self.generation = mode, generation
+            config = (self.bridge.cfg or {}).get(
+                "planning" if mode == "FOLLOW_ROUTE" else "exploration"
+            ) or {}
+            bounded = MggExploration._bounded_float
+            self._retry_limit = MggExploration._bounded_int(
+                config.get("controller_replan_max_attempts", 2), 0, 20, 2
+            )
+            self._retry_backoff_s = bounded(
+                config.get("controller_replan_backoff_s", 0.25), 0.0, 10.0, 0.25
+            )
+            self._retry_deadline_s = bounded(
+                config.get("controller_replan_deadline_s", 15.0), 0.1, 300.0, 15.0
+            )
+            self._peer_hold_s = bounded(
+                config.get("peer_yield_hold_s", DEFAULT_YIELD_HOLD_S),
+                0.0,
+                10.0,
+                DEFAULT_YIELD_HOLD_S,
+            )
+            self._peer_wait_max_s = bounded(
+                config.get("peer_priority_wait_max_s", DEFAULT_PRIORITY_WAIT_MAX_S),
+                0.0,
+                600.0,
+                DEFAULT_PRIORITY_WAIT_MAX_S,
+            )
+            self._retry_count = 0
+            self._peer_waited_s = 0.0
+            self._recovering = False
             self.goal = dict(goal) if goal else None
             self.tolerance_m, self.route = tolerance_m, tuple(route)
             self.session_id = str(uuid4())
@@ -227,6 +264,9 @@ class LocalPathExecutor:
 
     def _fail(self, reason):
         if self._owns():
+            stop_retreat = getattr(self.bridge, "stop_tilt_retreat", None)
+            if callable(stop_retreat):
+                stop_retreat({self.generation}, reason)
             self.bridge.set_nav_status_if_current(self.generation, "failed")
             self.bridge._nav_failure_reason = reason
         self.end(reason)
@@ -255,7 +295,9 @@ class LocalPathExecutor:
 
     def on_local_path(self, msg):
         with self.bridge._goal_lock:
-            if not self._matches(msg):
+            if not self._matches(msg) or not self._execution_available(
+                time.monotonic()
+            ):
                 return
             try:
                 path = local_path(msg, self.frame)
@@ -343,20 +385,90 @@ class LocalPathExecutor:
             self._broken.add(key)
             self.breaks += 1
             self.bridge.fence_local_motion(msg.reason)
-            self._request_mode()
+            # MGG has already scheduled an immediate BREAK for this request.
+            # Keep its request and the invalidated lineage so that BREAK can
+            # name its parent; no new handshake may discard that replacement.
 
     def controller_finished(self, status, reason):
         with self.bridge._goal_lock:
-            if not self._owns() or self.path is None:
+            if not self._owns() or self._recovering:
                 return
-            if status == "succeeded" and self.path.reaches_goal:
+            if (
+                self.path is not None
+                and status == "succeeded"
+                and self.path.reaches_goal
+            ):
                 self._reached()
                 return
             self.bridge.fence_local_motion(reason or "local segment finished")
             self.path = None
             self.splicer.clear("segment finished")
-            self._feedback(time.monotonic())
-            self._request_mode()
+            now = time.monotonic()
+            self._feedback(now)
+            if status != "succeeded":
+                self._start_recovery(reason or "controller failed", now)
+            # IDLE feedback retires the segment in MGG. Its next START uses the
+            # existing request, rather than losing a plan inside a mode callback.
+
+    def recovery_remaining(self, generation):
+        if not self._owns() or generation != self.generation:
+            return None
+        return self._retry_count < self._retry_limit
+
+    def _start_recovery(self, reason, now):
+        peer = is_peer_stop(reason)
+        if not peer and not is_physical_no_progress_failure(reason):
+            self._fail(reason)
+            return
+        hold = max(
+            self._retry_backoff_s,
+            (
+                peer_yield_hold_s(
+                    self.bridge.id, yielded_peer(reason), self._peer_hold_s
+                )
+                if peer
+                else 0.0
+            ),
+        )
+        if peer and hold > 0 and self._peer_waited_s < self._peer_wait_max_s:
+            self._peer_waited_s += hold
+        elif self._retry_count >= self._retry_limit:
+            self._fail(f"controller recovery exhausted: {reason}")
+            return
+        else:
+            self._retry_count += 1
+        self.bridge.set_nav_status_if_current(self.generation, "failed")
+        self.bridge._nav_failure_reason = reason
+        self._recovering = True
+        self._recover_at = now + hold
+        self._recover_deadline = self._recover_at + self._retry_deadline_s
+
+    def _execution_available(self, now):
+        """Bridge watchdog failures keep their generation, but forbid dispatch.
+
+        Poll under the goal lock before every path as well as on the timer:
+        a late EXTEND must never undo a peer hold or a physical tilt retreat.
+        """
+        if not self._recovering and self.bridge.nav_status == "failed":
+            self.controller_finished(
+                "failed", getattr(self.bridge, "_nav_failure_reason", None)
+            )
+            return False
+        if not self._recovering:
+            return True
+        read = getattr(self.bridge, "tilt_retreat_status", None)
+        retreat = read(self.generation) if callable(read) else None
+        if retreat == "terminal":
+            self._fail("terminal tilt during local controller recovery")
+            return False
+        if now >= self._recover_deadline:
+            self._fail("local controller recovery timed out")
+            return False
+        if retreat == "active" or now < self._recover_at:
+            return False
+        self._recovering = False
+        self.bridge.set_goal_pending_if_current(self.generation)
+        return True
 
     def _reached(self):
         self.bridge.fence_local_motion("route reached")
@@ -405,6 +517,9 @@ class LocalPathExecutor:
             if not self._owns():
                 # Operator cancellation already fenced motion under this lock.
                 self.end("superseded")
+                return
+            self._execution_available(now)
+            if not self.active:
                 return
             fence = bridge_local_fence(self.bridge)
             self.misses += max(0, fence.missed_count - self._missed_seen)

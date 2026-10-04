@@ -23,6 +23,7 @@ def test_no_reservation_or_lease_stop(local_rig):
     explorer = ContinuousExploration(bridge, {})
     explorer.coordinator = Mock()
     explorer.start()
+    bridge.cancel_goal.reset_mock()  # Operator start is not a lease-driven stop.
     accept(clients)
     executor.on_local_path(wire(executor))
     explorer.tick()
@@ -122,3 +123,58 @@ def test_repeated_complete_guidance_does_not_starve_three_cycles(local_rig):
         executor.on_guidance(guidance(executor, cycle))
         executor.on_status(status(executor, cycle))
     assert explorer.end[0] == "locally_exhausted"
+
+
+def test_start_uses_operator_cancel_path_and_stop_clears_navigation(local_rig):
+    bridge, executor, clients = local_rig
+    explorer = ContinuousExploration(bridge, {})
+    explorer.start()
+    bridge.cancel_goal.assert_called_once()
+    accept(clients)
+    executor.on_local_path(wire(executor))
+    bridge.goal, bridge.planned_path = {"x": 8.0}, [{"x": 8.0}]
+    explorer.stop()
+    assert bridge.nav_status != "active"
+    assert bridge.goal is None and bridge.planned_path == []
+    assert bridge.cancel_goal.call_count == 2
+
+
+def test_stop_honours_no_cancel_and_does_not_cancel_a_newer_goal(local_rig):
+    bridge, executor, clients = local_rig
+    explorer = ContinuousExploration(bridge, {})
+    explorer.start()
+    accept(clients)
+    bridge.cancel_goal.reset_mock()
+    explorer.stop(cancel_navigation=False)
+    bridge.cancel_goal.assert_not_called()
+    explorer.start()
+    accept(clients)
+    bridge.cancel_goal.reset_mock()
+    bridge._goal_generation += 1
+    explorer.stop()
+    bridge.cancel_goal.assert_not_called()
+
+
+def test_external_cancel_is_stopped_not_blocked(local_rig):
+    bridge, executor, clients = local_rig
+    explorer = ContinuousExploration(bridge, {})
+    explorer.start()
+    accept(clients)
+    bridge.cancel_goal()
+    assert not explorer.active
+    assert explorer.end == ("stopped", "cancelled", False)
+
+
+def test_teleop_requires_explicit_fresh_exploration_start(local_rig):
+    bridge, executor, clients = local_rig
+    explorer = ContinuousExploration(bridge, {})
+    explorer.start()
+    accept(clients)
+    old_session = executor.session_id
+    explorer.pause_for_teleop()
+    explorer.note_teleop_packet()
+    explorer.tick()
+    assert not explorer.active and executor.session_id is None
+    explorer.start()
+    accept(clients)
+    assert executor.session_id != old_session

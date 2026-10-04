@@ -28,6 +28,8 @@ MAX_NAV_FAILURE_REASON_LENGTH = 512
 # How often controller recovery checks whether a tilt retreat has ended, s.
 TILT_RETREAT_POLL_S = 0.1
 FULL_ROUTE_ENDPOINT_TOLERANCE_M = 0.001
+# Matches MGG's default reach distance; planning.goal_tolerance_m overrides it.
+DEFAULT_GOAL_TOLERANCE_M = 0.3
 # PlanObjective.Response.DEPARTURE_FIRST: a validated departure leg to a
 # refuge where the robot can turn, not the objective's route. MGG's stored
 # reverse exit or an ordinary departure, forward or reverse. Read from the
@@ -86,6 +88,7 @@ class MggObjectivePlanning:
             )
         self.component_id = str(config.get("component_id") or self.frame)
         self.timeout_s = max(0.1, float(config.get("objective_timeout_s", 30.0)))
+        self.goal_tolerance_m = config.get("goal_tolerance_m", DEFAULT_GOAL_TOLERANCE_M)
         self.planar_tolerance_m = max(
             0.0, float(config.get("planar_tolerance_m", 0.10))
         )
@@ -636,6 +639,13 @@ class MggObjectivePlanning:
         from adapters.local_execution import ground_v2, local_executor
 
         if ground_v2(self.bridge):
+            try:
+                tolerance_m = float(goal.get("tolerance_m", self.goal_tolerance_m))
+                if not math.isfinite(tolerance_m) or tolerance_m < 0:
+                    raise ValueError
+            except (TypeError, ValueError, OverflowError):
+                self._fail_if_current("invalid goal tolerance", claim.generation)
+                return False
             # The local planner requests global guidance itself. Never execute
             # PlanObjective's whole route or a legacy DEPARTURE_FIRST leg.
             with self.bridge._goal_lock:
@@ -646,7 +656,7 @@ class MggObjectivePlanning:
                     "FOLLOW_ROUTE",
                     claim.generation,
                     goal=goal,
-                    tolerance_m=float(goal.get("tolerance_m", 0.3)),
+                    tolerance_m=tolerance_m,
                     route=probe.plan.poses if probe is not None else (),
                 )
                 if session is None:

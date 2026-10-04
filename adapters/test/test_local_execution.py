@@ -47,7 +47,10 @@ def local_rig(monkeypatch):
     ):
         setattr(msgs, name, type(name, (), {}))
     msgs.LocalPathFeedback = Feedback
+    from adapters.test.test_local_motion_fence import Twist
+
     sys.modules["geometry_msgs.msg"].Point = lambda **kw: NS(**kw)
+    sys.modules["geometry_msgs.msg"].Twist = Twist
     sys.modules["rclpy.qos"].QoSProfile = lambda **kw: NS(**kw)
     sys.modules["rclpy.qos"].DurabilityPolicy = NS(TRANSIENT_LOCAL=1)
     bridge = NS(
@@ -68,6 +71,25 @@ def local_rig(monkeypatch):
         set_nav_status_if_current=Mock(return_value=True),
         set_goal_pending_if_current=Mock(return_value=True),
     )
+
+    def set_status(generation, status):
+        if generation != bridge._goal_generation:
+            return False
+        bridge.nav_status = status
+        return True
+
+    def cancel():
+        executor = getattr(bridge, "local_executor", None)
+        if executor is not None:
+            executor.end("cancelled")
+        bridge._goal_generation += 1
+        bridge.nav_status = "cancelled"
+        bridge.goal, bridge.planned_path = None, []
+        return bridge._goal_generation
+
+    bridge.set_nav_status_if_current.side_effect = set_status
+    bridge.set_goal_pending_if_current.side_effect = lambda g: set_status(g, "active")
+    bridge.cancel_goal.side_effect = cancel
     bridge.splice_path.side_effect = lambda path, generation: generation
     clients = []
 
@@ -142,9 +164,14 @@ def test_stop_restart_objective_delayed_outputs(local_rig):
     begin(local_rig, "EXPLORE")
     old_path, old_status = wire(executor), status(executor, 1)
     executor.end("stop")
+    begin(local_rig, "EXPLORE")
+    restarted_path, restarted_status = wire(executor), status(executor, 2)
+    executor.end("new objective")
     new_session = begin(local_rig)
-    executor.on_local_path(old_path)
-    executor.on_status(old_status)
+    for delayed in (old_path, restarted_path):
+        executor.on_local_path(delayed)
+    for delayed in (old_status, restarted_status):
+        executor.on_status(delayed)
     assert clients[0].requests[-1].session_id == new_session
     assert bridge.splice_path.call_count == 0
     assert executor.last_status is None
@@ -380,3 +407,210 @@ def test_feedback_lineage_tracks_dispatch_while_physical_fence_waits(local_rig):
     feedback = executor.feedback_publisher.publish.call_args.args[0]
     assert feedback.sequence_id == 6
     assert bridge._local_fence.path.sequence_id == 5
+
+
+def test_invalidation_accepts_immediate_break_without_mode_handshake(local_rig):
+    bridge, executor, clients = local_rig
+    begin(local_rig)
+    executor.on_local_path(wire(executor))
+    old_request = executor.request_id
+    invalid = NS(
+        session_id=executor.session_id,
+        epoch=1,
+        sequence_id=5,
+        map_revision=12,
+        reason="obstacle",
+    )
+    executor.on_invalidation(invalid)
+    assert executor.request_id == old_request
+    assert all(len(c.requests) == 1 for c in clients)
+    replacement = wire(executor, sequence=6, kind=2, parent=5, revision=12)
+    executor.on_local_path(replacement)
+    assert bridge.splice_path.call_count == 2
+    assert executor.path.sequence_id == 6
+
+
+def test_segment_end_keeps_request_and_accepts_next_start(local_rig):
+    bridge, executor, clients = local_rig
+    begin(local_rig)
+    executor.on_local_path(wire(executor))
+    old_request = executor.request_id
+    executor.controller_finished("succeeded", "")
+    assert executor.request_id == old_request
+    assert all(len(c.requests) == 1 for c in clients)
+    assert executor.feedback_publisher.publish.call_args.args[0].state == "idle"
+    executor.on_local_path(wire(executor, sequence=6))
+    assert executor.path.sequence_id == 6
+
+
+@pytest.mark.parametrize(
+    "reason", ["yielding to peer robot_1", "waiting for peer robot_1 to depart first"]
+)
+def test_real_sim_bridge_failure_holds_delayed_extension(
+    local_rig, sim_module, monkeypatch, reason
+):
+    from unittest.mock import patch
+    from adapters.test.test_adapter_sim_goals import _local_bridge, _LocalHandle
+    from adapters.peer_separation import is_peer_stop
+
+    assert is_peer_stop(reason)
+    bridge, _ = _local_bridge(sim_module, monkeypatch)
+    _, executor, clients = local_rig
+    executor.bridge = bridge
+    bridge.local_executor = executor
+    bridge._local_motion_sample = Mock(return_value=((0.0, 0.0), 0.0, 0.0))
+    bridge.navigation_frame = "odom"
+    bridge._terrain_trip_recorder = Mock(return_value=None)
+    bridge._attitude_sample = Mock(return_value=None)
+    bridge._arm_escape = Mock()
+    executor.begin("FOLLOW_ROUTE", 4, goal={"x": 8.0}, tolerance_m=0.3)
+    accept(clients)
+    response = Future()
+    bridge.path_client.send_goal_async.return_value = response
+    with patch("adapters.exploration.follow_path_goal", return_value=Mock()):
+        executor.on_local_path(wire(executor))
+    response.set_result(_LocalHandle())
+    assert bridge._cancel_route(4, reason, "peer stop")
+    with patch.object(bridge, "splice_path", return_value=4) as splice:
+        executor.on_local_path(wire(executor, sequence=6, kind=1, parent=5))
+        splice.assert_not_called()
+    assert bridge.nav_status == "failed"
+    assert executor.path is None
+    assert executor.feedback_publisher.publish.call_args.args[0].state == "idle"
+
+
+def test_bridge_failure_recovery_waits_for_tilt_and_bounds_stalls(
+    local_rig, monkeypatch
+):
+    bridge, executor, clients = local_rig
+    clock = [100.0]
+    monkeypatch.setattr("adapters.local_execution.time.monotonic", lambda: clock[0])
+    bridge.cfg["planning"] = {
+        "controller_replan_max_attempts": 1,
+        "controller_replan_backoff_s": 0.25,
+    }
+    bridge.tilt_retreat_status = Mock(return_value="active")
+    bridge.stop_tilt_retreat = Mock()
+    begin(local_rig)
+    executor.on_local_path(wire(executor))
+    bridge.nav_status = "failed"
+    bridge._nav_failure_reason = "no progress along the route"
+    executor.on_local_path(wire(executor, sequence=6, kind=1, parent=5))
+    assert bridge.splice_path.call_count == 1
+    clock[0] += 2
+    executor.on_local_path(wire(executor, sequence=7))
+    assert bridge.splice_path.call_count == 1
+    bridge.stop_tilt_retreat.assert_not_called()
+    bridge.tilt_retreat_status.return_value = "finished"
+    executor.tick(clock[0])
+    executor.on_local_path(wire(executor, sequence=8))
+    assert bridge.splice_path.call_count == 2
+    # A second failure exhausts the one retry, even while the pose rocks >5 cm.
+    bridge.nav_status = "failed"
+    bridge._local_motion_sample.return_value = ((0.2, 0.0), 0.0, 0.0)
+    executor.tick(clock[0] + 1)
+    assert not executor.active and bridge.nav_status == "failed"
+    assert "exhausted" in executor.reason
+
+
+def test_peer_hold_ends_but_cannot_repeat_without_bound(local_rig, monkeypatch):
+    bridge, executor, _ = local_rig
+    clock = [100.0]
+    monkeypatch.setattr("adapters.local_execution.time.monotonic", lambda: clock[0])
+    bridge.cfg["planning"] = {
+        "controller_replan_max_attempts": 0,
+        "peer_priority_wait_max_s": 1.0,
+        "peer_yield_hold_s": 0.5,
+    }
+    begin(local_rig)
+    executor.on_local_path(wire(executor))
+    bridge.nav_status = "failed"
+    bridge._nav_failure_reason = "yielding to peer robot_1"
+    executor.tick(clock[0])
+    assert executor.active
+    executor.on_local_path(wire(executor, sequence=6))
+    assert bridge.splice_path.call_count == 1
+    clock[0] += 1.1
+    executor.tick(clock[0])
+    executor.on_local_path(wire(executor, sequence=7))
+    assert bridge.splice_path.call_count == 2
+    bridge.nav_status = "failed"
+    executor.tick(clock[0])
+    assert not executor.active
+
+
+@pytest.mark.parametrize("hardware", [False, True])
+def test_real_exploration_operator_start_and_stop_cleanup(
+    local_rig, sim_module, hardware_module, monkeypatch, hardware
+):
+    from adapters.continuous_exploration import ContinuousExploration
+
+    if hardware:
+        from adapters.test.test_adapter_ros2 import _local_hardware
+
+        bridge, _ = _local_hardware(hardware_module, monkeypatch)
+    else:
+        from adapters.test.test_adapter_sim_goals import _local_bridge
+
+        bridge, _ = _local_bridge(sim_module, monkeypatch)
+        bridge._stop_tilt_retreat = Mock()
+    _, executor, clients = local_rig
+    bridge.local_executor = executor
+    executor.bridge = bridge
+    explorer = ContinuousExploration(bridge, {})
+    bridge.exploration = explorer
+    bridge._pending_drive = (0.2, 0.1)
+    bridge.goal, bridge.planned_path = {"x": 8.0}, [{"x": 8.0}]
+    old_generation = bridge._goal_generation
+    explorer.start()
+    assert bridge._goal_generation > old_generation
+    assert bridge._pending_drive is None
+    assert bridge.goal is None and bridge.planned_path == []
+    if not hardware:
+        bridge._stop_tilt_retreat.assert_called()
+        bridge._clear_escape.assert_called()
+    accept(clients)
+    bridge.goal, bridge.planned_path = {"x": 8.0}, [{"x": 8.0}]
+    explorer.stop()
+    assert bridge.nav_status != "active"
+    assert bridge.goal is None and bridge.planned_path == []
+    assert executor.session_id is None
+
+
+@pytest.mark.parametrize("retreat", ["active", "terminal"])
+def test_recovery_cannot_outlive_deadline_or_terminal_tilt(
+    local_rig, monkeypatch, retreat
+):
+    bridge, executor, _ = local_rig
+    clock = [100.0]
+    monkeypatch.setattr("adapters.local_execution.time.monotonic", lambda: clock[0])
+    bridge.cfg["planning"] = {"controller_replan_deadline_s": 1.0}
+    bridge.tilt_retreat_status = Mock(return_value=retreat)
+    bridge.stop_tilt_retreat = Mock()
+    begin(local_rig)
+    executor.on_local_path(wire(executor))
+    bridge.nav_status = "failed"
+    bridge._nav_failure_reason = "no progress along the route"
+    executor.tick(clock[0])
+    clock[0] += 2.0
+    executor.tick(clock[0])
+    assert not executor.active
+    bridge.stop_tilt_retreat.assert_called_once()
+    assert bridge.nav_status == "failed"
+
+
+def test_sim_tilt_recovery_budget_uses_local_objective_owner(
+    local_rig, sim_module, monkeypatch
+):
+    from adapters.test.test_adapter_sim_goals import _local_bridge
+
+    bridge, _ = _local_bridge(sim_module, monkeypatch)
+    _, executor, clients = local_rig
+    bridge.local_executor = executor
+    executor.bridge = bridge
+    executor.begin("FOLLOW_ROUTE", 4, goal={"x": 8.0})
+    accept(clients)
+    assert bridge._tilt_retreat_recovery(4) is True
+    executor._retry_count = executor._retry_limit
+    assert bridge._tilt_retreat_recovery(4) is False
+    assert bridge._tilt_retreat_recovery(3) is None
