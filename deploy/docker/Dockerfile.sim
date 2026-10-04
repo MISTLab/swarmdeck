@@ -42,11 +42,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Declared just before its use so a pin change does not invalidate the apt
 # layers above.
-# TEMPORARY pin (exploration v2 phase 1a, Task 7): the MGG lane branch
-# ev2-p1a with the local planner and guidance (Tasks 5-6), so the image has
-# mgg_local_planner_node and the LocalPlannerStatus/GlobalGuidance messages.
-# Phase 1a Task 13 replaces it with the merged ros2 SHA.
-ARG MGG_REV=e4903d3c23f97634c585b91ee961b2a7a5b32c1b
+# TEMPORARY pin (exploration v2 phase 1b, Task 7): the MGG lane branch
+# ev2-p1b, phase 1a's local planner and guidance plus phase 1b's drone
+# viewpoint selector and identified request wire (Tasks 4-6), so the image
+# has mgg_local_planner_node and the LocalPlannerStatus, GlobalGuidance,
+# IdentifiedPath and PciIdentifiedTrigger interfaces. Phase 1b Task 12
+# replaces it with the merged ros2 SHA.
+ARG MGG_REV=2ec713e419ea33828fa49164c2f759c582e9e800
 COPY deploy/docker/build-mgg-msgs.sh /tmp/build-mgg-msgs.sh
 RUN bash /tmp/build-mgg-msgs.sh "$MGG_REV"
 ENV AMENT_PREFIX_PATH="/opt/swarmdeck-mgg-msgs:${AMENT_PREFIX_PATH}" \

@@ -415,6 +415,7 @@ services:
       - ../../configs:/app/configs:ro
       - ../mgg:/app/deploy/mgg:ro
       - ../../adapters/drone_config.py:/app/adapters/drone_config.py:ro
+      - ../../adapters/ego_route.py:/app/adapters/ego_route.py:ro
       - ../dds:/app/deploy/dds:ro
       - ../../sessions/simulation-reset:/run/swarmdeck-reset
       - peer_maps:/maps:ro

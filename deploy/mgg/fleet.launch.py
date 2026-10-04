@@ -66,6 +66,13 @@ GROUND_CRUISE_MPS = {"scout_mini": 0.6, "bunker": 0.6, "spot": 0.6}
 AERIAL_NEAREST_RANGE_Z_M = 100.0
 # Longest validated reverse exit to turning room, m: MGG's default.
 REVERSE_EXIT_MAX_LENGTH_M = 6.0
+# The v2 drone's viewpoint selector (exploration v2 phase 1b): its rolling
+# window, x/y/z in m, on 0.2 m voxels, recentred vertically on the drone.
+SELECTOR_WINDOW_SIZE_M = [20.0, 20.0, 8.0]
+SELECTOR_RESOLUTION_M = 0.2
+# The selector retires a goal for a continuation only within this much
+# beyond the adapter's lookahead, where the adapter asks for it.
+SELECTOR_HANDOVER_MARGIN_M = 0.5
 
 
 GROUND_GAIN_ANGULAR_RESOLUTION_DEG = 7.5
@@ -99,6 +106,31 @@ def aerial_overrides(spec, drone, sensor_overrides, bounds_min, bounds_max):
         **sensor_overrides,
         "BoundedSpaceParams.Global.min_val": bounds_min,
         "BoundedSpaceParams.Global.max_val": bounds_max,
+    }
+
+
+def viewpoint_selector_overrides(drone, max_yaw_rate_rps):
+    """The v2 drone planner's viewpoint_selector.* parameters for `drone`,
+    the session's DroneConfig. Goals keep base_link inside the height band
+    over the ground, less the scouting margins (the adapter's band clamp),
+    and DWELL_CLEARANCE_M from walls. Flight time is scored at the cruise
+    speed and `max_yaw_rate_rps`, the platform's yaw-rate limit."""
+    from adapters.drone_config import DWELL_CLEARANCE_M, SCOUT_BAND_MARGIN_M
+    from adapters.ego_route import lookahead_distance_m
+
+    low, high = drone.height_band_m
+    base = drone.base_height_m
+    handover = lookahead_distance_m(drone.cruise_mps) + SELECTOR_HANDOVER_MARGIN_M
+    return {
+        "viewpoint_selector.window_size_m": list(SELECTOR_WINDOW_SIZE_M),
+        "viewpoint_selector.resolution": SELECTOR_RESOLUTION_M,
+        "viewpoint_selector.follow_vertical": True,
+        "viewpoint_selector.band_low_m": low + base + SCOUT_BAND_MARGIN_M,
+        "viewpoint_selector.band_high_m": high + base - SCOUT_BAND_MARGIN_M,
+        "viewpoint_selector.dwell_clearance_m": DWELL_CLEARANCE_M,
+        "viewpoint_selector.handover_distance_m": handover,
+        "viewpoint_selector.v_max_mps": drone.cruise_mps,
+        "viewpoint_selector.yaw_rate_max_rps": max_yaw_rate_rps,
     }
 
 
@@ -224,6 +256,10 @@ def generate_launch_description():
             overrides = aerial_overrides(
                 spec, drone, sensor_overrides, bounds_min, bounds_max
             )
+            if architecture == "v2":
+                overrides.update(
+                    viewpoint_selector_overrides(drone, spec.flight.max_yaw_rate_rps)
+                )
             # The one clearance budget (adapters/drone_config.py, lane
             # drone-door): the square the footprint circumscribes, with no
             # extension on top; MGG sweeps it exactly on its map's grid.

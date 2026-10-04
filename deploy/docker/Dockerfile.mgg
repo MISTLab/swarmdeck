@@ -5,11 +5,13 @@ COPY deploy/docker/use-ros-snapshot.sh deploy/docker/ros-snapshot-key.asc /tmp/
 RUN bash /tmp/use-ros-snapshot.sh
 # Pin the planner: the ros2 branch of MGGPlanner. SwarmDeck plans on the MOLA
 # grid only, so MGG is built without OctoMap (MGG_WITH_OCTOMAP=OFF).
-# TEMPORARY pin (exploration v2 phase 1a, Task 7): the MGG lane branch
-# ev2-p1a with the local planner and guidance (Tasks 5-6), so the image has
-# mgg_local_planner_node and the LocalPlannerStatus/GlobalGuidance messages.
-# Phase 1a Task 13 replaces it with the merged ros2 SHA.
-ARG MGG_REV=e4903d3c23f97634c585b91ee961b2a7a5b32c1b
+# TEMPORARY pin (exploration v2 phase 1b, Task 7): the MGG lane branch
+# ev2-p1b, phase 1a's local planner and guidance plus phase 1b's drone
+# viewpoint selector and identified request wire (Tasks 4-6), so the image
+# has mgg_local_planner_node and the LocalPlannerStatus, GlobalGuidance,
+# IdentifiedPath and PciIdentifiedTrigger interfaces. Phase 1b Task 12
+# replaces it with the merged ros2 SHA.
+ARG MGG_REV=2ec713e419ea33828fa49164c2f759c582e9e800
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential git python3-colcon-common-extensions python3-yaml \
     libeigen3-dev libboost-dev libyaml-cpp-dev libssl-dev nlohmann-json3-dev \
@@ -27,6 +29,7 @@ COPY deploy/mgg /app/deploy/mgg
 COPY adapters/protocol /app/adapters/protocol
 COPY adapters/drone_config.py /app/adapters/drone_config.py
 COPY adapters/exploration_architecture.py /app/adapters/exploration_architecture.py
+COPY adapters/ego_route.py /app/adapters/ego_route.py
 COPY swarmdeck_ros/src/swarmdeck_sim /app/swarmdeck_ros/src/swarmdeck_sim
 COPY configs /app/configs
 CMD ["bash", "-lc", "source /opt/ros/jazzy/setup.bash && source /opt/mgg/ros2/install/setup.bash && exec python3 /app/deploy/mgg/supervisor.py"]

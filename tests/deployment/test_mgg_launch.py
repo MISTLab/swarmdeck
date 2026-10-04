@@ -1,6 +1,7 @@
 """Exercise deployment map selection without requiring a ROS installation."""
 
 import math
+import re
 import importlib.util
 import runpy
 import sys
@@ -1232,8 +1233,9 @@ def _executables(nodes, executable):
 
 
 def test_switch_ground_only(launch_module, monkeypatch):
-    """C3, phase 1a: the v2 scenario runs v2 on its four ground robots, each
-    beside its own local planner; the drone's planner stays legacy."""
+    """C3: the v2 scenario runs v2 on all five planners; only the four
+    ground robots run a local planner beside theirs (the drone's v2 is its
+    planner's viewpoint selector, phase 1b)."""
     repo = Path(__file__).parents[2]
     nodes = load_scenario_fleet_launch(
         monkeypatch, repo / "configs/5robot_subt_drone_v2.yaml", "mgg_v2_switch"
@@ -1242,7 +1244,7 @@ def test_switch_ground_only(launch_module, monkeypatch):
     architectures = [p.parameters[-1]["exploration_architecture"] for p in planners]
     local = _executables(nodes, "mgg_local_planner_node")
     local_count = len(local)
-    assert architectures == ["v2"] * 4 + ["legacy"]
+    assert architectures == ["v2"] * 5
     assert local_count == 4
     assert [node.namespace for node in local] == [
         f"robot_{i}/mgg/local_planner" for i in range(4)
@@ -1280,7 +1282,9 @@ def test_robot_nodes_reject_unknown_architecture(launch_module):
         )
 
 
-def test_aerial_planner_is_forced_to_legacy(launch_module):
+def test_aerial_v2_planner_runs_no_local_planner(launch_module):
+    """C3, phase 1b: an aerial planner keeps the configured architecture;
+    under v2 it runs the viewpoint selector itself, not a local planner."""
     nodes = launch_module.robot_nodes(
         "robot_4",
         "robot_4/odom",
@@ -1293,7 +1297,7 @@ def test_aerial_planner_is_forced_to_legacy(launch_module):
         architecture="v2",
     )
     planner = _executables(nodes, "mggplanner_node")[0]
-    assert planner.parameters[-1]["exploration_architecture"] == "legacy"
+    assert planner.parameters[-1]["exploration_architecture"] == "v2"
     assert _executables(nodes, "mgg_local_planner_node") == []
 
 
@@ -1374,3 +1378,97 @@ def test_v2_acceptance_config():
             k: v for k, v in scenario["simulation"].items() if k != "mesh"
         }
     assert rest == expected
+
+
+# The plan's base MGG SHA and phase 1a's temporary lane pin: phase 1b's
+# temporary pin (C7a) must be neither, since both lack the drone wire.
+PLAN_BASE_MGG_REV = "9494a98c4e47bd341bb9859ab2d604c415aba1b8"
+P1A_LANE_MGG_REV = "e4903d3c23f97634c585b91ee961b2a7a5b32c1b"
+
+
+def _scenario_planners(monkeypatch, name, module_name):
+    repo = Path(__file__).parents[2]
+    nodes = load_scenario_fleet_launch(
+        monkeypatch, repo / "configs" / name, module_name
+    )
+    return _executables(nodes, "mggplanner_node")
+
+
+@pytest.mark.parametrize(
+    "scenario, configured",
+    [("5robot_subt_drone.yaml", "legacy"), ("5robot_subt_drone_v2.yaml", "v2")],
+)
+def test_selector_merged_activation(launch_module, monkeypatch, scenario, configured):
+    """C3, phase 1b: the merged launch gives the drone's planner the
+    configured architecture, as it gives the ground robots'."""
+    planners = _scenario_planners(monkeypatch, scenario, f"mgg_selector_{configured}")
+    drone = planners[4].parameters[-1]
+    ground = planners[0].parameters[-1]
+    assert drone["RobotParams.type"] == "kAerialRobot"
+    assert drone["exploration_architecture"] == configured
+    assert ground["exploration_architecture"] == configured
+    selector = [k for k in drone if k.startswith("viewpoint_selector.")]
+    scans = [
+        r for r in planners[4].remappings if r[0] in ("scan_points", "scan_origin")
+    ]
+    if configured == "legacy":
+        # The legacy drone planner is launched exactly as before.
+        assert selector == [] and scans == []
+    else:
+        assert selector and len(scans) == 2
+
+
+def test_selector_parameters(launch_module, monkeypatch):
+    from adapters.drone_config import DWELL_CLEARANCE_M, SCOUT_BAND_MARGIN_M
+    from adapters.ego_route import lookahead_distance_m
+
+    (planner,) = [
+        p
+        for p in _scenario_planners(
+            monkeypatch, "5robot_subt_drone_v2.yaml", "mgg_selector_params"
+        )
+        if p.namespace == "robot_4/mgg"
+    ]
+    drone = planner.parameters[-1]
+    remaps = planner.remappings
+    cruise = drone["PlanningParams.v_max"]
+    assert cruise == 3.0
+    assert drone["viewpoint_selector.dwell_clearance_m"] == 1.0 == DWELL_CLEARANCE_M
+    assert SCOUT_BAND_MARGIN_M == 0.15
+    assert drone["viewpoint_selector.band_low_m"] == pytest.approx(0.8 + 0.125 + 0.15)
+    assert drone["viewpoint_selector.band_high_m"] == pytest.approx(2.5 + 0.125 - 0.15)
+    assert drone["viewpoint_selector.handover_distance_m"] == (
+        lookahead_distance_m(cruise) + 0.5
+    )
+    assert drone["viewpoint_selector.v_max_mps"] == cruise
+    assert drone["viewpoint_selector.yaw_rate_max_rps"] == (
+        drone["PlanningParams.yaw_rate_max"]
+    )
+    assert drone["viewpoint_selector.window_size_m"] == [20.0, 20.0, 8.0]
+    assert drone["viewpoint_selector.resolution"] == 0.2
+    assert drone["viewpoint_selector.follow_vertical"] is True
+    assert ("scan_points", "/robot_4/scan/points_odom") in remaps
+    assert ("scan_origin", "/robot_4/scan/origin_odom") in remaps
+    assert ("odometry", "/robot_4/odom") in remaps
+
+
+def test_selector_image_pins_match():
+    repo = Path(__file__).parents[2]
+    mgg_revs = []
+    for name in ("mgg", "sim", "robot-ros2"):
+        text = (repo / f"deploy/docker/Dockerfile.{name}").read_text()
+        mgg_revs += re.findall(r"^ARG MGG_REV=([0-9a-f]{40})$", text, re.M)
+    assert len(mgg_revs) == 3
+    assert len(set(mgg_revs)) == 1 and mgg_revs[0] != PLAN_BASE_MGG_REV
+    assert mgg_revs[0] != P1A_LANE_MGG_REV
+
+
+def test_selector_mgg_image_packages_ego_route():
+    """C7a: the MGG image and its compose service carry adapters/ego_route.py,
+    which fleet.launch.py reads the drone's lookahead from."""
+    repo = Path(__file__).parents[2]
+    dockerfile = (repo / "deploy/docker/Dockerfile.mgg").read_text()
+    assert "COPY adapters/ego_route.py /app/adapters/ego_route.py" in dockerfile
+    compose = (repo / "deploy/compose/docker-compose.yml").read_text()
+    mgg = compose.split("\n  mgg:\n", 1)[1].split("\n  drone:\n", 1)[0]
+    assert "../../adapters/ego_route.py:/app/adapters/ego_route.py:ro" in mgg

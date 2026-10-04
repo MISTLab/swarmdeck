@@ -107,7 +107,9 @@ def robot_nodes(
 
     `architecture` is the exploration architecture (C3). Under "v2" a ground
     robot also runs MGG's local planner on its raw scan, `cloud_topic` or
-    /<robot>/scan/points; phase 1a keeps an aerial planner on "legacy"."""
+    /<robot>/scan/points; an aerial planner runs its own viewpoint selector
+    on the drone's odometry-frame scan, /<robot>/scan/points_odom and
+    /<robot>/scan/origin_odom (phase 1b)."""
     architecture = exploration_architecture({"exploration_architecture": architecture})
     template = os.environ.get("SWARMDECK_PLANNING_FRAME_TEMPLATE")
     if template is not None:
@@ -150,16 +152,25 @@ def robot_nodes(
     overrides.update(map_backend_parameters(robot))
     if size:
         overrides["RobotParams.size"] = size
-    if overrides.get("RobotParams.type") == "kAerialRobot":
-        architecture = "legacy"
     overrides["exploration_architecture"] = architecture
+    aerial = overrides.get("RobotParams.type") == "kAerialRobot"
+    selector_remaps = []
+    if aerial and architecture == "v2":
+        selector_remaps = [
+            ("scan_points", f"/{robot}/scan/points_odom"),
+            ("scan_origin", f"/{robot}/scan/origin_odom"),
+        ]
     nodes = [
         Node(
             package="mgg_ros",
             executable="mggplanner_node",
             namespace=ns,
             parameters=[params, common, overrides],
-            remappings=tf_remaps + [("odometry", odom)] + ROADMAP_REMAPS + TOUR_REMAPS,
+            remappings=tf_remaps
+            + [("odometry", odom)]
+            + ROADMAP_REMAPS
+            + TOUR_REMAPS
+            + selector_remaps,
         ),
         Node(
             package="mgg_pci",
@@ -176,7 +187,7 @@ def robot_nodes(
             remappings=tf_remaps + [("odometry", odom)],
         ),
     ]
-    if architecture == "v2":
+    if architecture == "v2" and not aerial:
         nodes.append(
             Node(
                 package="mgg_ros",
