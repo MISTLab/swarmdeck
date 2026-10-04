@@ -77,6 +77,15 @@ RUN bash /tmp/build-cslam-msgs.sh "$CSLAM_INTERFACES_REV" "$CSLAM_INTERFACES_REP
 # same way).
 RUN pip3 install --break-system-packages --no-cache-dir websockets
 
+# Replay recording (tools/sim_trial_recorder.py --replay): rosbag2's Python
+# API and its MCAP storage. ros-base ships both today; declared here so the
+# recorder never depends on that. A separate layer keeps the message builds
+# above cached.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ros-jazzy-rosbag2-py \
+      ros-jazzy-rosbag2-storage-mcap \
+    && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
 COPY swarmdeck_ros /app/swarmdeck_ros
 COPY adapters /app/adapters

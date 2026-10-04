@@ -1043,10 +1043,21 @@ class Trial:
             f"{self.container('sim')}:{RECORDER_CONTAINER_PATH}",
             log="recorder.log",
         )
+        # The replay bundle's SwarmDeck revision (tools/replay_bundle.py):
+        # the full commit, "-dirty" with local changes, never a tag name.
+        described = subprocess.run(
+            ["git", "-C", str(REPO), "describe", "--always", "--dirty"]
+            + ["--abbrev=40", "--exclude=*"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        revision = described.stdout.strip() if described.returncode == 0 else ""
         script = (
             "source /opt/ros/jazzy/setup.bash && exec python3 "
             f"{RECORDER_CONTAINER_PATH} {self.recorder_container_dir} "
-            f"--robots {' '.join(self.robots)}"
+            f"--robots {' '.join(self.robots)} --replay"
+            + (f" --swarmdeck-revision {shlex.quote(revision)}" if revision else "")
         )
         self.docker(
             "exec",
@@ -1543,6 +1554,12 @@ class Trial:
     def copy_trajectory(self):
         if (self.recorder_dir / "trajectory.csv").exists():
             shutil.copy2(self.recorder_dir / "trajectory.csv", self.run)
+        # The default run directory is the recorder's parent; any other gets
+        # a copy of the replay recording at the same relative path.
+        replay = self.recorder_dir / "replay"
+        target = self.run / "recorder" / "replay"
+        if replay.is_dir() and replay.resolve() != target.resolve():
+            shutil.copytree(replay, target, dirs_exist_ok=True)
 
     def run_trial(self):
         """Launch, wait, explore and take the final snapshot."""
