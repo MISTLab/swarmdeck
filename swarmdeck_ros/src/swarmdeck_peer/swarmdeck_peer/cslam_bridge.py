@@ -77,7 +77,18 @@ from autonomy.cslam import (
     remove_stale_unique_temporaries,
     write_unique_temporary,
 )
-from autonomy.cslam_diagnostics import persist_solution_diagnostics
+from autonomy.cslam_closures import (
+    ClosureHistory,
+    authority_json,
+    closure_records,
+    fenced_closure_epochs,
+    fit_closure_panel,
+)
+from autonomy.cslam_diagnostics import (
+    parse_solution_diagnostics,
+    persist_closure_records,
+    persist_solution_diagnostics,
+)
 from autonomy.mapping import CorrectionAwareMapper, SubmapStore
 from autonomy.map_epochs import (
     GRAPH_SOLUTION_FILE,
@@ -738,6 +749,8 @@ class Bridge(Node):
         )
         self.closure_rejection_counts = None
         self._last_solution_diagnostics = {}
+        self.closure_history = ClosureHistory()
+        self._closure_sim_time = use_sim_time
         self.create_subscription(
             String,
             "cslam/closure_rejections",
@@ -1455,10 +1468,8 @@ class Bridge(Node):
         """
 
         self.solution_results_received += 1
-        if (
-            getattr(msg, "closure_diagnostics_json", "")
-            and msg.mission_id == self.core.mission_id
-        ):
+        diagnostics = getattr(msg, "closure_diagnostics_json", "")
+        if diagnostics and msg.mission_id == self.core.mission_id:
             try:
                 persist_solution_diagnostics(
                     self.root,
@@ -1479,18 +1490,65 @@ class Bridge(Node):
             self._persist_peer_epochs()
         # Epoch retirement can reset solver_order even when the report fails
         # the consistency guard. Persist the epoch, but do not count acceptance.
-        if (
-            self.core.solution_results_rejected_inconsistent > previous_rejected
-            or self.core.solver_order == previous_order
-        ):
+        if self.core.solution_results_rejected_inconsistent > previous_rejected:
+            adoption_status = "rejected"
+        elif self.core.solver_order == previous_order:
+            adoption_status = "ignored"
+        elif adopted:
+            adoption_status = "adopted"
+        elif self.core.deferred_solution is not None:
+            adoption_status = "deferred"
+        else:
+            adoption_status = "unchanged"
+        # Every solve's closure decisions are logged, adopted or not.
+        if diagnostics:
+            self._record_closures(msg, diagnostics, adoption_status)
+        if adoption_status in ("rejected", "ignored"):
             return
         self.solution_results_accepted += 1
-        if adopted:
+        if adoption_status == "adopted":
             self.solution_count += 1
-        elif self.core.deferred_solution is not None:
+        elif adoption_status == "deferred":
             self.solution_results_deferred += 1
         else:
             self.solution_results_unchanged += 1
+
+    def _closure_sim_s(self):
+        """Simulated seconds now, or None off simulation time (unknown)."""
+
+        if not self._closure_sim_time:
+            return None
+        return round(self.get_clock().now().nanoseconds / 1e9, 3)
+
+    def _record_closures(self, msg, diagnostics, adoption_status):
+        # After `core.solution` has observed the vector: a stale peer
+        # lifetime, this robot's retired one or another mission is no
+        # current decision.
+        epochs = fenced_closure_epochs(self.core, msg)
+        if epochs is None:
+            return
+        solution_order = [int(msg.solution_clock), int(msg.optimizer_robot_id)]
+        try:
+            records = closure_records(
+                parse_solution_diagnostics(diagnostics),
+                {
+                    "mission_id": msg.mission_id,
+                    "solution_order": solution_order,
+                    "adoption_status": adoption_status,
+                    "sim_s": self._closure_sim_s(),
+                },
+            )
+        except (ValueError, AttributeError) as error:
+            self.get_logger().warning(f"Could not read closure decisions: {error}")
+            return
+        if not self.closure_history.add(epochs, solution_order, records):
+            return
+        try:
+            persist_closure_records(
+                self.root, self.core.run_id, msg, records, self._replace_if_current
+            )
+        except (ValueError, OSError, MapEpochRetired) as error:
+            self.get_logger().warning(f"Could not persist closure decisions: {error}")
 
     def _persist_peer_epochs(self):
         with map_epoch_lock(self.root):
@@ -1613,7 +1671,7 @@ class Bridge(Node):
         a failed send (fail closed).
         """
 
-        data = json.dumps(message, allow_nan=False)
+        data = authority_json(message)
         with map_epoch_lock(self.root, timeout=AUTHORITY_EPOCH_LOCK_WAIT_S) as locked:
             if not locked:
                 return "epoch lock busy"
@@ -1828,6 +1886,13 @@ class Bridge(Node):
                     ),
                 },
             }
+            closure_history = getattr(self, "closure_history", None)
+            if closure_history is not None:
+                message = fit_closure_panel(
+                    message,
+                    closure_history.panel(self.core.robot_map_epochs),
+                    closure_history.total,
+                )
         self._authority_heartbeat.update(message, fresh_at=self.authority_fresh_at)
         status = {
             "robot_id": self.robot,
