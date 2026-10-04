@@ -13,7 +13,10 @@ import math
 import re
 import threading
 import time
+from typing import TYPE_CHECKING
+import uuid
 
+from adapters.exploration_architecture import exploration_architecture
 from adapters.exploration_telemetry import emit_event
 from adapters.navigation_result import is_recoverable_controller_failure
 from adapters.wedge_sites import (
@@ -32,6 +35,9 @@ from adapters.peer_separation import (
     peer_yield_hold_s,
     yielded_peer,
 )
+
+if TYPE_CHECKING:
+    from mgg_msgs.srv import PciIdentifiedTrigger
 
 # Ordinary ground sessions only; controller recovery and pad retry batches
 # own their separate deadlines. Drones use fleet.drone.no_plan_return_s.
@@ -393,6 +399,14 @@ class MggExploration:
         from adapters.mapping_authority import planning_frame
 
         self.bridge = bridge
+        cfg = getattr(bridge, "cfg", None) or {}
+        self.identified = (
+            getattr(bridge, "robot_type", None) in AERIAL_ROBOT_TYPES
+            and exploration_architecture(cfg, config, cfg.get("planning")) == "v2"
+        )
+        self.session_id = ""
+        self._request_counter = 0
+        self._issued_requests = set()
         self.awaiting_terminal = False
         # How sessions end, recorded as they do: `ended` counts the ends,
         # `end` is the latest (status, the planner's reason, reported by the
@@ -532,11 +546,19 @@ class MggExploration:
 
             self.coordinator = PeerCoordinator(bridge, config)
         namespace = str(config.get("namespace") or f"/{bridge.id}/mgg").rstrip("/")
+        plan_service, path_type = Trigger, Path
+        suffix = ""
+        if self.identified:
+            from mgg_msgs.msg import IdentifiedPath
+            from mgg_msgs.srv import PciIdentifiedTrigger
+
+            plan_service, path_type = PciIdentifiedTrigger, IdentifiedPath
+            suffix = "_identified"
         self.start_client = bridge.node.create_client(
-            Trigger, f"{namespace}/pci_trigger"
+            plan_service, f"{namespace}/pci_trigger{suffix}"
         )
         self.replan_client = bridge.node.create_client(
-            Trigger, f"{namespace}/pci_replan"
+            plan_service, f"{namespace}/pci_replan{suffix}"
         )
         self.stop_client = bridge.node.create_client(Trigger, f"{namespace}/pci_stop")
         self.cancel_planning_client = bridge.node.create_client(
@@ -545,7 +567,10 @@ class MggExploration:
         self.lookahead_drain_s = max(1.0, float(config.get("lookahead_drain_s", 1.0)))
         qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.subscription = bridge.node.create_subscription(
-            Path, f"{namespace}/command_path", self.on_path, qos
+            path_type,
+            f"{namespace}/command_path{suffix}",
+            self.on_identified_path if self.identified else self.on_path,
+            qos,
         )
         self.status_subscription = bridge.node.create_subscription(
             String, f"{namespace}/status", self.on_status, qos
@@ -706,6 +731,9 @@ class MggExploration:
         self.bridge.cancel_goal()
         self.generation += 1
         generation = self.generation
+        self.session_id = uuid.uuid4().hex
+        self._request_counter = 0
+        self._issued_requests = set()
         self.started_ns = self.bridge.node.get_clock().now().nanoseconds
         self.last_path_revision_ns = 0
         self.pending_plan = None
@@ -740,7 +768,7 @@ class MggExploration:
         self._start_plan_wait(now)
         self.first_path_deadline = now + first_path_s
         try:
-            self.pending = self.start_client.call_async(self.request_type())
+            self.pending = self.start_client.call_async(self._plan_request())
             self.pending_kind = "start"
             self.pending_recovery = False
             self.timing.requested()
@@ -1707,7 +1735,7 @@ class MggExploration:
             self.started_ns = self.bridge.node.get_clock().now().nanoseconds
             self.controller_replan_deadline = now + self.controller_replan_deadline_s
             self.deadline = now + 30.0
-            self.pending = self.start_client.call_async(self.request_type())
+            self.pending = self.start_client.call_async(self._plan_request())
             self.pending_kind, self.pending_recovery = "start", True
             generation = self.generation
             self.pending.add_done_callback(
@@ -2034,6 +2062,30 @@ class MggExploration:
         self._stop_without_motion(status="stopped")
         return True
 
+    def _identified_request(self, continuation: bool) -> PciIdentifiedTrigger.Request:
+        from mgg_msgs.srv import PciIdentifiedTrigger
+
+        request = PciIdentifiedTrigger.Request()
+        request.session_id = self.session_id
+        self._request_counter += 1
+        request.request_id = str(self._request_counter)
+        request.continuation = continuation
+        self._issued_requests.add(request.request_id)
+        return request
+
+    def _plan_request(self, continuation=False):
+        if getattr(self, "identified", False):
+            return self._identified_request(continuation)
+        return self.request_type()
+
+    def on_identified_path(self, msg) -> None:
+        if (
+            msg.session_id != self.session_id
+            or msg.request_id not in self._issued_requests
+        ):
+            return
+        self.on_path(msg)
+
     def on_status(self, message):
         if getattr(self, "teleop_paused", False):
             return
@@ -2046,6 +2098,10 @@ class MggExploration:
             stamp = int(report["stamp_ns"])
             state = report["state"]
         except (ValueError, TypeError, KeyError):
+            return
+        if report.get("session_id") and report["session_id"] != getattr(
+            self, "session_id", ""
+        ):
             return
         if stamp < self.started_ns or not self.started_ns:
             return
@@ -2381,7 +2437,7 @@ class MggExploration:
             self.stop(status="blocked")
             return
         try:
-            self.pending = client.call_async(self.request_type())
+            self.pending = client.call_async(self._plan_request())
             self.pending_kind = request_kind
             self.pending_recovery = recovery
             self.timing.requested()
@@ -2451,9 +2507,10 @@ class MggExploration:
         )
 
     def _fence_lookahead(self):
-        """Trigger/Path have no shared wire ID. Cancel at the producer, then
-        drain previously published DDS traffic before issuing a fresh request.
-        Requires MGG's cancel_exploration_planning publication fence.
+        """Identified requests carry session/request identity on the wire.
+        Still cancel at the producer to stop stale planning work, then drain
+        previously published DDS traffic before issuing a fresh request.
+        Legacy Trigger/Path callers also require this publication fence.
         """
         if self._continuity_fenced():
             return
@@ -2556,7 +2613,9 @@ class MggExploration:
         if route is None or not self.replan_client.service_is_ready():
             return
         try:
-            future = self.replan_client.call_async(self.request_type())
+            future = self.replan_client.call_async(
+                self._plan_request(continuation=True)
+            )
         except Exception as exc:
             self.bridge.node.get_logger().warning(
                 f"[{self.bridge.id}] exploration: next route not asked for: {exc}"
