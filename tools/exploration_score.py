@@ -306,7 +306,8 @@ def _mesh(events):
 
 def _execution(events, rows):
     result = {}
-    terminals, active, intervals = {}, {}, []
+    terminals, active, intervals = [], {}, []
+    unpaired_terminal = 0
     last = max([e["sim_s"] for e in events] + [r[0] for r in rows] + [0])
     for e in events:
         kind, p, t = e["kind"], e["payload"], e["sim_s"]
@@ -314,24 +315,33 @@ def _execution(events, rows):
             continue
         key = kind, p.get("route_id", p.get("goal_id"))
         if p["phase"] == "started":
-            active.setdefault(key, t)
+            active[key] = t
         elif p["phase"] in ("reached", "failed", "cancelled"):
-            terminals.setdefault(key, p)
+            # A held selector commitment can be retried with the same goal ID.
+            # Count completed attempts, not unique commitment identities.
             if key in active:
                 intervals.append((active.pop(key), t))
+                terminals.append(p)
+            else:
+                unpaired_terminal += 1
     intervals.extend((t, last) for t in active.values())
     available = any(
         e["kind"]
         in ("local_exec", "handover", "goal", "local_request", "selector_request")
         for e in events
     )
+    result["unpaired_terminal"] = metric(
+        unpaired_terminal if available else None,
+        "count",
+        sample_count=len(terminals) + unpaired_terminal,
+    )
     for phase in ("reached", "failed", "cancelled"):
         result[f"goals_{phase}"] = metric(
-            sum(p["phase"] == phase for p in terminals.values()) if available else None,
+            sum(p["phase"] == phase for p in terminals) if available else None,
             "count",
             sample_count=len(terminals),
         )
-    long = [p for p in terminals.values() if p.get("route_length_m", 0) > 10]
+    long = [p for p in terminals if p.get("route_length_m", 0) > 10]
     result["long_route_success"] = metric(
         sum(p["phase"] == "reached" for p in long) / len(long) if long else None,
         "fraction",
