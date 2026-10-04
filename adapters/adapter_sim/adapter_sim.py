@@ -61,7 +61,8 @@ from adapters.runtime import (
 )
 from adapters.session import run_adapter_session
 from adapters.exploration_architecture import exploration_architecture
-from adapters.mesh_transport import PeerTransport
+from adapters.mesh_transport import CONNECTIVITY_TOPIC, PeerTransport
+from adapters.network_quality import mesh_network_quality
 from adapters.exploration import is_physical_no_progress_failure
 from adapters.navigation_result import (
     is_recoverable_controller_failure,
@@ -177,6 +178,10 @@ def sim_exploration_architecture(
             path = REPO / path
         scenario = yaml.safe_load(path.read_text()) or {}
     return exploration_architecture(server_config, scenario)
+
+
+def _reject_json_constant(name):
+    raise ValueError(f"mesh snapshot contains {name}")
 
 
 def camera_point_to_map(
@@ -329,6 +334,14 @@ class RobotBridge(
         self.peer_transport = PeerTransport(
             node, robot_id, exploration_architecture, fleet_robot_ids
         )
+        # (snapshot, wall time received) of the newest mesh connectivity
+        # snapshot. In v2 the robot's network state is its mesh route to the
+        # base station (_network_quality), not a ping.
+        self._mesh_connectivity: tuple[dict, float] | None = None
+        if exploration_architecture == "v2":
+            node.create_subscription(
+                String, CONNECTIVITY_TOPIC, self._on_mesh_connectivity, 1
+            )
         self.navigation_frame = f"{robot_id}/odom"
         self.http_url = http_url
         self.t0 = time.monotonic()
@@ -345,7 +358,7 @@ class RobotBridge(
                 "ros_distro": "jazzy",
                 "footprint_radius": round(spec.footprint_radius, 3),
                 "footprint": json.loads(spec.footprint),
-                "network_iface": "",
+                "network_iface": "mesh" if exploration_architecture == "v2" else "",
                 "exploration": exploration_config or {},
                 "planning": planning_config or {},
             },
@@ -489,6 +502,44 @@ class RobotBridge(
         # Keep the teleop deadman and link watchdog independent of the
         # websocket state loop, using the same 20 Hz ROS watchdog as hardware.
         self._watchdog_timer = node.create_timer(0.05, self._watchdogs)
+
+    def _on_mesh_connectivity(self, msg) -> None:
+        """Adopt a newer version 1 snapshot. A malformed one, an older epoch
+        or a tick that does not advance is ignored, so the snapshot in force
+        ages out instead of being refreshed."""
+        try:
+            snapshot = json.loads(msg.data, parse_constant=_reject_json_constant)
+        except (TypeError, ValueError):
+            return
+        if not (
+            isinstance(snapshot, dict)
+            and snapshot.get("version") == 1
+            and type(snapshot.get("epoch")) is int
+            and type(snapshot.get("tick")) is int
+            and type(snapshot.get("sim_s")) in (int, float)
+            and isinstance(snapshot.get("routes"), list)
+            and all(isinstance(route, dict) for route in snapshot["routes"])
+        ):
+            return
+        current = self._mesh_connectivity
+        if current is not None and (snapshot["epoch"], snapshot["tick"]) <= (
+            current[0]["epoch"],
+            current[0]["tick"],
+        ):
+            return
+        self._mesh_connectivity = (snapshot, time.monotonic())
+
+    def _network_quality(self, iface: str):
+        if iface != "mesh" or self.peer_transport.architecture != "v2":
+            return super()._network_quality(iface)
+        snapshot, received_wall_s = self._mesh_connectivity or (None, None)
+        return mesh_network_quality(
+            snapshot,
+            self.id,
+            self.node.get_clock().now().nanoseconds / 1e9,
+            time.monotonic(),
+            received_wall_s,
+        )
 
     def _on_odom(self, msg: Odometry) -> None:
         """Wheel odometry — a FALLBACK only. See map_pose() for why."""
