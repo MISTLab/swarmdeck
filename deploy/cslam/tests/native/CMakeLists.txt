@@ -45,5 +45,10 @@ add_test(NAME pose_graph_rounds_residual_simulation COMMAND ${CMAKE_COMMAND} -E 
   CSLAM_TEST_SIMULATION=1 $<TARGET_FILE:pose_graph_rounds> residual)
 
 foreach(case BothSolvesProtectOdometryAndPriors InterClosuresRemainRejectable FirstLinkIsNotIndependentEvidence)
+  add_test(NAME GncConfiguration.${case} COMMAND pose_graph_gnc_configuration ${case}
+    --ros-args --params-file /cslam_ws/install/swarmdeck_cslam/share/swarmdeck_cslam/config/cslam_lidar.yaml)
+endforeach()
+
+foreach(case CompactEvidenceFor1000Poses ExceptionsRetainIndices)
   add_test(NAME GncConfiguration.${case} COMMAND pose_graph_gnc_configuration ${case})
 endforeach()

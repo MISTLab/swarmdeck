@@ -49,16 +49,21 @@ void BothSolvesProtectOdometryAndPriors(const ptree& evidence) {
     assert(config.get<size_t>("factor_counts.odometry") == 2);
     assert(config.get<size_t>("factor_counts.pose_prior") == 1);
     assert(config.get<size_t>("factor_counts.attitude_prior") == 4);
-    assert(config.get_child("threshold_values").size() == config.get<size_t>("factor_counts.total"));
+    size_t threshold_count = 0;
+    for (const auto& entry : config.get_child("threshold_values"))
+      threshold_count += entry.second.get<size_t>("count");
+    assert(threshold_count == config.get<size_t>("factor_counts.total"));
     size_t odometry = 0, priors = 0;
     for (const auto& entry : config.get_child("known_inliers")) {
       const auto& inlier = entry.second;
-      assert(inlier.get<double>("weight") == 1.0);
-      auto kind = inlier.get<std::string>("kind");
+      assert(inlier.get<double>("min_weight") == 1.0);
+      assert(inlier.get<double>("max_weight") == 1.0);
+      const auto& kind = entry.first;
       assert(kind != "inter_closure");
-      if (kind == "odometry") ++odometry;
-      if (kind == "pose_prior" || kind == "attitude_prior") ++priors;
+      if (kind == "odometry") odometry += inlier.get<size_t>("count");
+      if (kind == "pose_prior" || kind == "attitude_prior") priors += inlier.get<size_t>("count");
     }
+    assert(config.get_child("known_inlier_exceptions").empty());
     assert(odometry == 2 && priors == 5);
   }
 }
@@ -88,10 +93,82 @@ void FirstLinkIsNotIndependentEvidence(const ptree& evidence) {
   assert(found);
 }
 
+// No solve is needed for the size test: GNC initializes protected weights to 1.
+// Use the same odometry + per-pose attitude priors as a deployed graph.
+std::string sized_configuration(size_t poses, bool inject_exceptions = false) {
+  gtsam::NonlinearFactorGraph graph;
+  gtsam::Values seed;
+  auto key = [](size_t i) { return gtsam::LabeledSymbol('x', 'A', i); };
+  const auto noise = gtsam::noiseModel::Isotropic::Sigma(6, 0.1);
+  graph.addPrior(key(0), gtsam::Pose3(), noise);
+  for (size_t i = 0; i < poses; ++i) {
+    seed.insert(key(i), gtsam::Pose3());
+    graph.emplace_shared<gtsam::Pose3AttitudeFactor>(key(i), gtsam::Unit3(0,0,1),
+        gtsam::noiseModel::Isotropic::Sigma(2,0.01), gtsam::Unit3(0,0,1));
+    if (i) graph.emplace_shared<gtsam::BetweenFactor<gtsam::Pose3>>(
+        key(i-1), key(i), gtsam::Pose3(), noise);
+  }
+  if (inject_exceptions) graph.emplace_shared<gtsam::BetweenFactor<gtsam::Pose3>>(
+      key(0), key(poses-1), gtsam::Pose3(), noise);
+  DiagnosticGncParams params;
+  DiagnosticGncParams::IndexVector known;
+  for (size_t i = 0; i < graph.size(); ++i) known.push_back(i);
+  params.setKnownInliers(known);
+  gtsam::GncOptimizer<DiagnosticGncParams> optimizer(graph, seed, params);
+  if (inject_exceptions) {
+    auto weights = optimizer.getWeights();
+    weights(3) = 0.25;  // Odometry 0 -> 1, normally protected at exactly 1.
+    optimizer.setWeights(weights);
+  }
+  return gnc_configuration(graph, optimizer);
+}
+
+void CompactEvidenceFor1000Poses() {
+  const auto small = sized_configuration(10);
+  const auto large = sized_configuration(1000);
+  assert(large.size() < 2048);
+  assert(large.size() <= small.size() + 64);  // Only count digit widths grow.
+  const auto config = parse(large);
+  assert(config.get<size_t>("factor_counts.total") == 2000);
+  assert(config.get<size_t>("known_inliers.odometry.count") == 999);
+  assert(config.get<size_t>("known_inliers.attitude_prior.count") == 1000);
+  assert(config.get<size_t>("known_inliers.pose_prior.count") == 1);
+  assert(config.get_child("known_inlier_exceptions").empty());
+  assert(config.get_child("threshold_values").size() == 2);
+  for (const auto& entry : config.get_child("threshold_values"))
+    assert(entry.second.get<size_t>("count") == 1000);
+  std::cout << "GNC_SIZE poses=1000 bytes=" << large.size() << '\n';
+}
+
+void ExceptionsRetainIndices() {
+  const auto config = parse(sized_configuration(1000, true));
+  assert(config.get<double>("known_inliers.odometry.min_weight") == 0.25);
+  assert(config.get<double>("known_inliers.odometry.max_weight") == 1.0);
+  const auto& exceptions = config.get_child("known_inlier_exceptions");
+  assert(exceptions.size() == 2);
+  const auto& anomaly = exceptions.front().second;
+  assert(anomaly.get<size_t>("index") == 3);
+  assert(anomaly.get<std::string>("kind") == "odometry");
+  assert(anomaly.get<double>("weight") == 0.25);
+  const auto& closure = exceptions.back().second;
+  assert(closure.get<size_t>("index") == 2000);
+  assert(closure.get<std::string>("kind") == "intra_closure");
+  assert(closure.get<double>("weight") == 1.0);
+}
+
 int main(int argc, char** argv) {
   rclcpp::init(argc, argv);
+  const auto arguments = rclcpp::remove_ros_arguments(argc, argv);
+  const std::string test = arguments.size() > 1 ? arguments[1] : "all";
+  if (test == "CompactEvidenceFor1000Poses" || test == "ExceptionsRetainIndices") {
+    if (test == "CompactEvidenceFor1000Poses") CompactEvidenceFor1000Poses();
+    else ExceptionsRetainIndices();
+    rclcpp::shutdown();
+    return 0;
+  }
   auto node = make_node("gnc_configuration_test");
-  node->declare_parameter<int>("frontend.registration_min_inliers", 18);
+  // Production must declare the frontend parameter and consume the YAML override.
+  assert(!node->has_parameter("frontend.registration_min_inliers"));
   DecentralizedPGO manager(node);
   auto key=[](int r,int i){return gtsam::LabeledSymbol(GRAPH_LABEL, ROBOT_LABEL(r),i);};
   auto pose=[](double x){return gtsam::Pose3(gtsam::Rot3(),gtsam::Point3(x,0,0));};
@@ -112,7 +189,6 @@ int main(int argc, char** argv) {
   manager.optimize(graph,initial);
   assert(manager.optimization_succeeded_);
   const auto evidence=parse(manager.closure_diagnostics_json_);
-  const std::string test=argc>1 ? argv[1] : "all";
   if(test=="all" || test=="BothSolvesProtectOdometryAndPriors") BothSolvesProtectOdometryAndPriors(evidence);
   if(test=="all" || test=="InterClosuresRemainRejectable") InterClosuresRemainRejectable(evidence);
   if(test=="all" || test=="FirstLinkIsNotIndependentEvidence") FirstLinkIsNotIndependentEvidence(evidence);

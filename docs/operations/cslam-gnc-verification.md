@@ -12,11 +12,13 @@ and noise patches in `deploy/docker/Dockerfile.cslam`; the mesh patch stays last
 `trusted_pre_solve.gnc_configuration`. Each records:
 
 - `solver` (LM, from the GNC base optimizer type) and `loss_family`;
-- `threshold_mode: per_factor_whitened_cost` and `threshold_values`, ordered by
-  that solve's factor indices;
+- `threshold_mode: per_factor_whitened_cost` and `threshold_values`: distinct
+  actual threshold values with factor counts, as `[{value, count}, ...]`;
 - `convergence`: GNC maximum iterations, mu step, relative cost tolerance,
   binary-weight tolerance, and LM iteration/error tolerances;
-- `known_inliers`: factor index, kind and actual resulting weight;
+- `known_inliers`: per-kind `{count, min_weight, max_weight}` summaries;
+- `known_inlier_exceptions`: explicit `{index, kind, weight}` entries only for
+  weights other than 1 or kinds other than odometry, pose prior or attitude prior;
 - `factor_counts`: total, odometry, pose prior, attitude prior, intra-closure,
   inter-closure and other factors;
 - `frontend_min_inliers`: the runtime ROS parameter
@@ -36,6 +38,27 @@ records the actual cost thresholds, not a guessed common scalar. Factor error
 is the half squared whitened residual. Default GNC uses TLS, 100 iterations,
 mu step 1.4, relative cost tolerance 1e-5 and weight tolerance 1e-4; the runtime
 record, rather than these documented defaults, is authoritative.
+
+### Compact peer evidence (approved plan deviation)
+
+The supervisor approved replacing the plan's full per-factor known-inlier
+indices with the summaries and exception indices above; no separate debug topic
+is added. The same compact representation is used for trusted and final solves.
+Every peer receives the joint-graph diagnostics with its optimized estimates,
+so enumerating ordinary odometry and per-pose attitude priors twice can exceed
+the mesh's one-second byte budget and drop the entire message as `oversize`.
+Distinct thresholds and normal known-inlier summaries grow only in their count
+digit widths, not by one record per pose. Exact anomalous weights and unexpected
+protected kinds retain their indices rather than silently disappearing.
+
+`GncConfiguration.CompactEvidenceFor1000Poses` checks a 1000-pose graph with
+999 odometry factors, 1000 attitude priors and one pose prior. Its configuration
+block is 907 bytes, below a fixed 2048-byte limit, and grows by at most 64 bytes
+relative to 10 poses. `GncConfiguration.ExceptionsRetainIndices` injects a 0.25
+odometry weight and an unexpectedly protected intra-closure; both retain their
+indices. These checks bound normal added configuration evidence, not the
+complete `OptimizationResult`: existing closure records, exceptional weights
+and distinct custom thresholds can still grow with their respective counts.
 
 ## Decision path
 
@@ -68,8 +91,8 @@ record, rather than these documented defaults, is authoritative.
    truth: correlated aliases can still agree.
 6. **Final GNC**, `DecentralizedPGO::optimize`: uses the gated graph and trusted
    reference, protects odometry/pose/attitude priors, and can downweight the
-   admitted inter- and intra-robot closures. The two sets of factor indices
-   refer to different graphs; never join weights by index across solves.
+   admitted inter- and intra-robot closures. Exception indices refer to each
+   solve's own graph; never join weights by index across solves.
 7. **Adoption guard**, `autonomy/cslam.py::CslamMapper.solution`: mission, epoch, participant and solution-order checks precede
    adoption. Adjacent optimized relative poses are checked against odometry;
    simulation also checks cumulative deformation in the robot's own key-0
@@ -116,7 +139,10 @@ The native suite includes `GncConfiguration.BothSolvesProtectOdometryAndPriors`,
 `GncConfiguration.InterClosuresRemainRejectable`, and
 `GncConfiguration.FirstLinkIsNotIndependentEvidence`, exercising the actual
 patched backend. The serializer regression also changes runtime GNC settings
-and thresholds to prove evidence is not hardcoded. Existing native assertions
-remain intact. The pytest invokes the built image without network access and
-checks the live diagnostics independently of the YAML's TEASER setting; a
-missing/stale image is a failure, not a passing skip.
+and thresholds to prove evidence is not hardcoded. The original pre-Task-9
+native assertions remain intact. The backend tests pass the installed
+`cslam_lidar.yaml` through `--ros-args --params-file`, leaving declaration of
+`frontend.registration_min_inliers` to the production constructor. The pytest
+invokes the built image without network access and checks both live blocks:
+after removing `frontend_min_inliers`, no numeric field anywhere equals 18.
+A missing/stale image or missing YAML parameter is a failure, not a passing skip.

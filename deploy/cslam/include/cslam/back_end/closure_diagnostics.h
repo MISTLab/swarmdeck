@@ -6,6 +6,7 @@
 #include <gtsam/nonlinear/GncOptimizer.h>
 #include <gtsam/slam/PriorFactor.h>
 #include <gtsam/navigation/AttitudeFactor.h>
+#include <algorithm>
 #include <map>
 #include <type_traits>
 #include <iomanip>
@@ -66,9 +67,15 @@ inline std::string gnc_configuration(const gtsam::NonlinearFactorGraph& graph,
                       gtsam::LevenbergMarquardtOptimizer>::value ? "LM" : "unknown")
       << "\",\"loss_family\":\"" << (params.lossType == gtsam::TLS ? "TLS" : "GM")
       << "\",\"threshold_mode\":\"per_factor_whitened_cost\",\"threshold_values\":[";
-  for (Eigen::Index i = 0; i < thresholds.size(); ++i) {
-    if (i) out << ',';
-    out << thresholds(i);
+  // Normal odometry/prior evidence must not grow per pose: this block is
+  // repeated in both solves and sent with each peer OptimizationResult.
+  std::map<double, size_t> threshold_counts;
+  for (Eigen::Index i = 0; i < thresholds.size(); ++i) ++threshold_counts[thresholds(i)];
+  bool first = true;
+  for (const auto& entry : threshold_counts) {
+    if (!first) out << ',';
+    first = false;
+    out << "{\"value\":" << entry.first << ",\"count\":" << entry.second << '}';
   }
   out << "],\"convergence\":{\"max_iterations\":" << params.maxIterations
       << ",\"mu_step\":" << params.muStep
@@ -78,14 +85,41 @@ inline std::string gnc_configuration(const gtsam::NonlinearFactorGraph& graph,
       << ",\"lm_relative_error_tolerance\":" << lm.relativeErrorTol
       << ",\"lm_absolute_error_tolerance\":" << lm.absoluteErrorTol
       << ",\"lm_error_tolerance\":" << lm.errorTol
-      << "},\"known_inliers\":[";
-  bool first = true;
+      << "},\"known_inliers\":{";
+  struct WeightSummary {
+    size_t count = 0;
+    double min = 1.0, max = 1.0;
+  };
+  std::map<std::string, WeightSummary> known_inliers;
   for (const auto index : params.knownInliers) {
+    auto& summary = known_inliers[diagnostic_factor_kind(*graph.at(index))];
+    const double weight = weights(index);
+    if (summary.count++ == 0) summary.min = summary.max = weight;
+    else {
+      summary.min = std::min(summary.min, weight);
+      summary.max = std::max(summary.max, weight);
+    }
+  }
+  first = true;
+  for (const auto& entry : known_inliers) {
     if (!first) out << ',';
     first = false;
-    out << "{\"index\":" << index << ",\"kind\":\""
-        << diagnostic_factor_kind(*graph.at(index)) << "\",\"weight\":"
-        << weights(index) << '}';
+    out << '\"' << entry.first << "\":{\"count\":" << entry.second.count
+        << ",\"min_weight\":" << entry.second.min
+        << ",\"max_weight\":" << entry.second.max << '}';
+  }
+  out << "},\"known_inlier_exceptions\":[";
+  first = true;
+  for (const auto index : params.knownInliers) {
+    const std::string kind = diagnostic_factor_kind(*graph.at(index));
+    // Preserve exact indices for anomalies and unexpected protected kinds,
+    // rather than enumerating every ordinary odometry/attitude/pose prior.
+    if (weights(index) == 1.0 &&
+        (kind == "odometry" || kind == "pose_prior" || kind == "attitude_prior")) continue;
+    if (!first) out << ',';
+    first = false;
+    out << "{\"index\":" << index << ",\"kind\":\"" << kind
+        << "\",\"weight\":" << weights(index) << '}';
   }
   std::map<std::string, size_t> counts{{"odometry",0}, {"pose_prior",0},
       {"attitude_prior",0}, {"intra_closure",0}, {"inter_closure",0}, {"other",0}};

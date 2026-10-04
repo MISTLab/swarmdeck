@@ -38,9 +38,9 @@ int main() {
   assert(evidence.find("\"loss_family\":\"GM\"") != std::string::npos);
   assert(evidence.find("\"max_iterations\":23") != std::string::npos);
   assert(evidence.find("\"lm_max_iterations\":17") != std::string::npos);
-  assert(evidence.find("\"threshold_values\":[7.5]") != std::string::npos);
+  assert(evidence.find("\"threshold_values\":[{\"value\":7.5,\"count\":1}]") != std::string::npos);
   assert(evidence.find("\"frontend_min_inliers\":null") != std::string::npos);
   assert(evidence.find("\"frontend_min_inliers_reason\":\"parameter_unavailable\"") != std::string::npos);
-  assert(evidence.find("\"index\":0,\"kind\":\"pose_prior\",\"weight\":1") != std::string::npos);
+  assert(evidence.find("\"pose_prior\":{\"count\":1,\"min_weight\":1,\"max_weight\":1}") != std::string::npos);
   std::cout << json << std::endl;
 }

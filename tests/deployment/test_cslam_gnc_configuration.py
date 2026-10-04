@@ -10,6 +10,17 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def numeric_values(value):
+    if isinstance(value, dict):
+        for item in value.values():
+            yield from numeric_values(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from numeric_values(item)
+    elif isinstance(value, (int, float)):
+        yield value
+
+
 def test_gnc_configuration_not_confused_with_teaser():
     config = yaml.safe_load(
         (ROOT / "swarmdeck_ros/src/swarmdeck_cslam/config/cslam_lidar.yaml").read_text()
@@ -35,7 +46,8 @@ def test_gnc_configuration_not_confused_with_teaser():
             "source /cslam_ws/install/setup.bash; "
             "cmake -S /tests/native -B /tmp/t && "
             "cmake --build /tmp/t -j3 --target pose_graph_gnc_configuration && "
-            "/tmp/t/pose_graph_gnc_configuration",
+            "/tmp/t/pose_graph_gnc_configuration all --ros-args --params-file "
+            "/cslam_ws/install/swarmdeck_cslam/share/swarmdeck_cslam/config/cslam_lidar.yaml",
         ],
         text=True,
         capture_output=True,
@@ -54,9 +66,8 @@ def test_gnc_configuration_not_confused_with_teaser():
         assert gnc.pop("frontend_min_inliers") == 18
         assert gnc["solver"] == "LM"
         assert gnc["threshold_mode"] == "per_factor_whitened_cost"
-        assert all(value != 18 for value in gnc["threshold_values"])
-        assert len(gnc["known_inliers"]) == 7
-        assert 18 not in [entry["index"] for entry in gnc["known_inliers"]]
+        assert all(value != 18 for value in numeric_values(gnc))
+        assert sum(entry["count"] for entry in gnc["known_inliers"].values()) == 7
         assert '"registration_min_inliers"' not in json.dumps(gnc)
 
 
