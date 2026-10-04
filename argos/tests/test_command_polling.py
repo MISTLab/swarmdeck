@@ -1,5 +1,6 @@
 """A streaming command arriving between observations must reach the next tick."""
 
+import json
 import os
 from pathlib import Path
 import socket
@@ -28,8 +29,25 @@ def check(argos, library):
     <flight_system armed="false"/>
   </drone></arena>
   <physics_engines><jolt id="jolt" iterations="10"><floor/><gravity g="9.81"/></jolt></physics_engines>
-  <media/>
+  <media><mesh_medium id="mesh" robots="robot_0" base_position="0,0,0"/></media>
 </argos-configuration>""")
+        # Missing medium must fail during Init, not wait for a socket peer.
+        missing = root / "missing-mesh.argos"
+        missing.write_text(
+            config.read_text()
+            .replace(
+                '<media><mesh_medium id="mesh" robots="robot_0" base_position="0,0,0"/></media>',
+                "<media/>",
+            )
+            .replace(
+                'realtime_factor="1"', 'realtime_factor="1" connect_timeout="0.01"'
+            )
+        )
+        failed = subprocess.run(
+            [argos, "-zc", str(missing)], capture_output=True, text=True, timeout=10
+        )
+        assert failed.returncode != 0
+        assert "[swarmdeck_bridge] required mesh medium" in failed.stderr, failed.stderr
         with socket.socket(socket.AF_UNIX) as server, (root / "log").open("w+") as log:
             server.bind(path)
             server.listen(1)
@@ -44,13 +62,34 @@ def check(argos, library):
                 connection, _ = server.accept()
                 with connection:
                     connection.settimeout(10)
-                    data = bytearray()
-                    while len(data) < 8:
-                        chunk = connection.recv(8 - len(data))
-                        assert chunk, "ARGoS disconnected before its first observation"
-                        data.extend(chunk)
-                    magic, tick = struct.unpack_from("<4sI", data)
-                    assert magic == b"SDB3", data
+
+                    def read(count):
+                        data = bytearray()
+                        while len(data) < count:
+                            chunk = connection.recv(count - len(data))
+                            assert chunk, "ARGoS disconnected during observation"
+                            data.extend(chunk)
+                        return data
+
+                    magic, tick, tps, count = struct.unpack("<4sIII", read(16))
+                    assert magic == b"SDB4", magic
+                    assert tps == 100 and count == 1
+                    assert read(read(1)[0]) == b"robot_0"
+                    read(13 * 8)  # Ground truth; this fixture has no sensors.
+                    assert read(5) == bytes(5)
+                    assert read(1) == b"\x01"  # Flight state.
+                    read(2)
+                    mesh_tick, length = struct.unpack("<II", read(8))
+                    assert mesh_tick == tick
+                    assert 0 < length <= 1024 * 1024
+                    mesh = json.loads(read(length))
+                    assert mesh["version"] == 1
+                    assert mesh["range_m"] == 50
+                    assert mesh["unlimited"] is False
+                    assert mesh["cap_bandwidth"] is True
+                    assert mesh["base_station"] == "base_station", mesh
+                    assert len(mesh["routes"]) == 4
+                    assert all(route["reachable"] for route in mesh["routes"])
                     # Wait past the observation tick. No next observation for 100 ms.
                     time.sleep(0.025)
                     command = b"SDCM2" + struct.pack("<II", tick, 1)

@@ -5,8 +5,8 @@ Binds the Unix socket that `argos/loop_functions/swarmdeck_bridge_loop_functions
 dials, turns each observation into ROS messages, and sends back the commands
 collected from `cmd_vel` and the reset services. The wire format is documented
 at the top of that file; this module and it must be changed together, which is
-what the magic is for (`SDB3`/`SDCM2` — the flight block was added after
-`SDB2`; see the loop function).
+what the magic is for (`SDB4`/`SDCM2` — the mesh trailer was added after
+`SDB3`; see the loop function).
 
     ros2 run swarmdeck_sim swarmdeck_argos_bridge.py --socket /run/swarmdeck/argos.sock
 
@@ -59,6 +59,9 @@ from pathlib import Path
 from typing import NamedTuple, Optional
 
 import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
+from adapters.exploration_telemetry import emit_event
 
 try:
     import rclpy
@@ -124,8 +127,9 @@ except ImportError:  # Direct source-tree execution and ament's installed layout
 # ~0.05 s, and this leaves it ten missed control cycles before intervening.
 CMD_VEL_TIMEOUT_SIM_S = 0.5
 
-OBSERVATION_MAGIC = b"SDB3"
+OBSERVATION_MAGIC = b"SDB4"
 COMMAND_MAGIC = b"SDCM2"
+MAX_MESH_JSON_BYTES = 1024 * 1024
 
 # range f32, x f32, y f32, z f32, ring u16, hit u8. Written field by field on
 # the C++ side, so there is no padding and '<' formats line up exactly.
@@ -1176,6 +1180,16 @@ class ArgosBridge(Node):
         self.sensor_epoch = 0
 
         self.pub_clock = self.create_publisher(Clock, "/clock", 10)
+        self.pub_mesh = self.create_publisher(
+            String,
+            "/swarmdeck/mesh_connectivity",
+            QoSProfile(
+                history=QoSHistoryPolicy.KEEP_LAST,
+                depth=1,
+                reliability=QoSReliabilityPolicy.RELIABLE,
+                durability=QoSDurabilityPolicy.VOLATILE,
+            ),
+        )
         self.create_service(Trigger, "/swarmdeck_sim/reset_world", self._on_reset_world)
 
         parent = os.path.dirname(socket_path)
@@ -1243,6 +1257,9 @@ class ArgosBridge(Node):
                     f"protocol versions"
                 )
 
+            if ticks_per_second == 0:
+                raise ValueError("observation ticks_per_second must be positive")
+
             # A reconnect or clock rewind starts a new sensor epoch.
             if previous_tick is None or tick < previous_tick:
                 self.sensor_epoch += 1
@@ -1264,7 +1281,120 @@ class ArgosBridge(Node):
                 ids.append(
                     self._read_robot(sock, stamp, ticks_per_second, seconds, tick)
                 )
+            mesh = self._read_mesh(sock, tick, ticks_per_second)
+            nodes = {r["source"] for r in mesh["routes"]}
+            if (
+                len(set(ids)) != len(ids)
+                or "base_station" in ids
+                or nodes != set(ids) | {"base_station"}
+            ):
+                raise ValueError("mesh nodes do not match observation robots")
+            msg = String()
+            msg.data = json.dumps(mesh, separators=(",", ":"), allow_nan=False)
+            self.pub_mesh.publish(msg)
             self._send_commands(sock, tick, ids, seconds)
+
+    def _read_mesh(self, sock, tick: int, ticks_per_second: int) -> dict:
+        """Read one bounded SDB4 trailer; invalid snapshots never reach ROS.
+
+        Epoch and time come from the socket fence, never from JSON supplied by
+        the simulator. There is deliberately no last-good route cache.
+        """
+        mesh_tick, length = struct.unpack("<II", recv_exact(sock, 8))
+        if not 0 < length <= MAX_MESH_JSON_BYTES:
+            raise ValueError("mesh JSON length must be 1..1048576 bytes")
+        if ticks_per_second <= 0 or not 0 <= tick - mesh_tick <= ticks_per_second:
+            raise ValueError("mesh tick is future or stale")
+
+        def finite_float(value):
+            number = float(value)
+            if not math.isfinite(number):
+                raise ValueError("mesh JSON contains a nonfinite number")
+            return number
+
+        mesh = json.loads(
+            recv_exact(sock, length).decode("utf-8"),
+            parse_float=finite_float,
+            parse_constant=finite_float,
+        )
+        if (
+            not isinstance(mesh, dict)
+            or type(mesh.get("version")) is not int
+            or mesh["version"] != 1
+        ):
+            raise ValueError("unsupported mesh version")
+        range_m = mesh.get("range_m")
+        if type(range_m) not in (int, float) or not 0 < range_m < float("inf"):
+            raise ValueError("mesh range_m must be finite and positive")
+        if (
+            type(mesh.get("unlimited")) is not bool
+            or type(mesh.get("cap_bandwidth")) is not bool
+            or (not mesh["cap_bandwidth"] and not mesh["unlimited"])
+            or mesh.get("base_station") != "base_station"
+        ):
+            raise ValueError("invalid mesh configuration")
+        routes = mesh.get("routes")
+        if not isinstance(routes, list) or not routes:
+            raise ValueError("mesh routes must contain every ordered pair")
+        pairs = set()
+        nodes = set()
+        for route in routes:
+            if not isinstance(route, dict) or not {
+                "source",
+                "destination",
+                "reachable",
+                "hops",
+                "rate_mbps",
+            }.issubset(route):
+                raise ValueError("invalid mesh route")
+            source, destination = route.get("source"), route.get("destination")
+            if (
+                not isinstance(source, str)
+                or not source
+                or not isinstance(destination, str)
+                or not destination
+            ):
+                raise ValueError("invalid mesh node ID")
+            pair = (source, destination)
+            if pair in pairs:
+                raise ValueError("duplicate mesh route")
+            pairs.add(pair)
+            nodes.update(pair)
+            reachable, hops, rate = (
+                route.get("reachable"),
+                route.get("hops"),
+                route.get("rate_mbps"),
+            )
+            if (
+                type(reachable) is not bool
+                or type(rate) not in (int, float)
+                or not 0 <= rate <= 300
+            ):
+                raise ValueError("invalid mesh reachability or rate")
+            if reachable:
+                if type(hops) is not int or hops < 0 or rate <= 0:
+                    raise ValueError("invalid reachable mesh route")
+                if (source == destination and (hops != 0 or rate != 300)) or (
+                    source != destination and hops == 0
+                ):
+                    raise ValueError("invalid mesh hop count")
+            elif source == destination or hops is not None or rate != 0:
+                raise ValueError("invalid disconnected mesh route")
+        if "base_station" not in nodes or len(pairs) != len(nodes) ** 2:
+            raise ValueError("mesh routes must contain every ordered pair")
+        if any(r["reachable"] and r["hops"] >= len(nodes) for r in routes):
+            raise ValueError("mesh hop count exceeds node count")
+        return {
+            "version": 1,
+            "epoch": self.sensor_epoch,
+            "tick": mesh_tick,
+            "sim_s": mesh_tick / float(ticks_per_second),
+            "range_m": range_m,
+            "unlimited": mesh["unlimited"],
+            "cap_bandwidth": mesh["cap_bandwidth"],
+            "base_station": "base_station",
+            "routes": routes,
+        }
 
     def _warn_scan_tick(self, scan_tick: int, tick: int) -> None:
         """Say once that the lidar tick is unusable and the exchange one is in use."""
@@ -1305,7 +1435,7 @@ class ArgosBridge(Node):
         if _read_flag(sock):
             self._read_camera(sock, robot, ticks_per_second, tick)
         if _read_flag(sock):
-            self._read_flight(sock, robot)
+            self._read_flight(sock, robot, seconds)
         return robot_id
 
     def _read_ground_truth(self, sock, robot: RobotInterface, stamp) -> None:
@@ -1363,8 +1493,16 @@ class ArgosBridge(Node):
         imu.orientation_covariance[0] = -1.0
         robot.pub_imu.publish(imu)
 
-    def _read_flight(self, sock, robot: RobotInterface) -> None:
+    def _read_flight(self, sock, robot: RobotInterface, seconds: float) -> None:
         colliding, armed = struct.unpack("<BB", recv_exact(sock, 2))
+        if colliding and not getattr(robot, "_event_colliding", False):
+            emit_event(
+                "safety",
+                robot.id,
+                {"type": "collision", "cause": "unknown"},
+                seconds,
+            )
+        robot._event_colliding = bool(colliding)
         robot.pub_collision.publish(Bool(data=bool(colliding)))
         robot.pub_armed.publish(Bool(data=bool(armed)))
 

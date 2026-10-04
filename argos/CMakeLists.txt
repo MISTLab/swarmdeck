@@ -45,12 +45,18 @@ link_libraries(${ARGOS_LDFLAGS})
 # and dropping the cast means the bridge cannot reach the sensors at all.
 #
 # Both <controllers library="..."> and <loop_functions library="..."> in the
-# generated experiment therefore name this one library.
+# generated experiment therefore name this one library. The mesh medium lives
+# here too: ARGoS ignores `library` on media, so <mesh_medium> registers only
+# because those two attributes load this module before the media are created.
 add_library(swarmdeck_argos MODULE
   controllers/swarmdeck_robot_controller.h
   controllers/swarmdeck_robot_controller.cpp
   loop_functions/swarmdeck_bridge_loop_functions.h
-  loop_functions/swarmdeck_bridge_loop_functions.cpp)
+  loop_functions/swarmdeck_bridge_loop_functions.cpp
+  media/mesh_graph.h
+  media/mesh_graph.cpp
+  media/mesh_medium.h
+  media/mesh_medium.cpp)
 
 target_include_directories(swarmdeck_argos PRIVATE
   ${CMAKE_SOURCE_DIR}/controllers)
@@ -66,11 +72,25 @@ if(BUILD_TESTING)
   add_executable(test_ground_truth_twist tests/test_ground_truth_twist.cpp)
   target_link_libraries(test_ground_truth_twist argos3core_${ARGOS_BUILD_FOR})
   add_test(NAME ground_truth_twist COMMAND test_ground_truth_twist)
+  add_executable(test_mesh_graph tests/test_mesh_graph.cpp media/mesh_graph.cpp)
+  add_test(NAME mesh_graph COMMAND test_mesh_graph)
+  # Runs a real experiment that loads the module through <loop_functions>.
+  # ARGoS's libraries are not on the loader path of the build stage, which
+  # has no ld.so.conf entry for them (the runtime image adds one).
+  add_executable(test_mesh_medium tests/test_mesh_medium.cpp)
+  target_link_libraries(test_mesh_medium argos3core_${ARGOS_BUILD_FOR})
+  add_test(NAME mesh_medium
+    COMMAND test_mesh_medium $<TARGET_FILE:swarmdeck_argos>
+            ${CMAKE_SOURCE_DIR}/tests/mesh_medium_test.argos)
+  set_tests_properties(mesh_medium PROPERTIES
+    ENVIRONMENT "LD_LIBRARY_PATH=${ARGOS_LIBRARY_DIR}")
   find_package(Python3 COMPONENTS Interpreter)
   find_program(ARGOS_EXECUTABLE argos3)
   if(Python3_FOUND AND ARGOS_EXECUTABLE)
     add_test(NAME command_polling
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_command_polling.py
               ${ARGOS_EXECUTABLE} $<TARGET_FILE:swarmdeck_argos>)
+    set_tests_properties(command_polling PROPERTIES
+      ENVIRONMENT "LD_LIBRARY_PATH=${ARGOS_LIBRARY_DIR}")
   endif()
 endif()

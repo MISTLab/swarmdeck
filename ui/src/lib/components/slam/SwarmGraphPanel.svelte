@@ -3,6 +3,7 @@
   import { fleet } from '$lib/stores/fleet.svelte';
   import { robotDisplayName } from '$lib/robotDisplayName';
   import { peerMergeComponent, summarizePeerSlam } from './peerStatus';
+  import { closureEndpoints, closureLabel, latestClosures } from './closureStatus';
   import { replicaCatalogue } from '$lib/stores/replicaCatalogue.svelte';
 
   let { open = false, onclose = () => {} }: { open?: boolean; onclose?: () => void } = $props();
@@ -24,6 +25,9 @@
   const coordinationFrame = $derived(rows.map((robot) => robot.exploration_coordination?.frame).find(Boolean) ?? null);
   function decisionTone(decision: string | undefined) {
     return decision === 'granted' ? 'text-ok' : decision === 'conflict' ? 'text-warn' : 'text-fg-dim';
+  }
+  function closureTone(label: string) {
+    return label === 'accepted' ? 'text-ok' : label === 'unavailable' ? 'text-fg-dim' : 'text-warn';
   }
 
   function closeModal() { onclose(); }
@@ -71,6 +75,7 @@
             {#each rows as robot (robot.robot_id)}
               {@const status = robot.peer_slam}
               {@const links = Object.entries(status?.by_peer ?? {}).filter(([, count]) => count > 0)}
+              {@const closures = latestClosures(status)}
               <article class="rounded-[--radius-card] border border-transparent bg-surface-2 p-4">
                 <div class="flex items-start justify-between gap-4">
                   <span class="flex min-w-24 items-center gap-2 text-xs font-semibold text-fg"><i class="h-2.5 w-2.5 rounded-full" style="background:{fleet.colorOf(robot.robot_id)}"></i>{robotDisplayName(robot.robot_id)}</span>
@@ -79,6 +84,24 @@
                     {#if status}<div class="mt-1 text-fg-dim">{status.keyframes} keyframes · {status.verified} verified · {status.rejected} rejected closures</div>{/if}
                   </div>
                 </div>
+                {#if status}
+                  <div class="mt-2 border-t border-border/70 pt-2 text-[11px]">
+                    {#if closures === null}
+                      <div class="text-fg-dim">Closure decisions: {closureLabel(null)}</div>
+                    {:else if closures.length === 0}
+                      <div class="text-fg-dim">No closure decisions in the current solve history</div>
+                    {:else}
+                      <div class="mb-1 text-fg-dim">Latest closure decisions ({closures.length} of {status.closure_total ?? closures.length})</div>
+                      {#each closures as closure (closure.id)}
+                        {@const label = closureLabel(closure)}
+                        <div class="flex justify-between gap-3">
+                          <span class="tabular text-fg-muted">{closureEndpoints(closure)}{#if closure.first_link} · first link{/if}</span>
+                          <span class="text-right {closureTone(label)}">{label}{#if closure.gnc_weight !== null} · w {closure.gnc_weight.toFixed(2)}{/if} · {closure.adoption_status}</span>
+                        </div>
+                      {/each}
+                    {/if}
+                  </div>
+                {/if}
               </article>
             {/each}
           </div>

@@ -70,10 +70,10 @@ class Socket:
 
 
 def test_flight_observation_reports_collision_and_arming(monkeypatch):
-    robot = NS(pub_collision=Mock(), pub_armed=Mock())
+    robot = NS(id="robot_4", pub_collision=Mock(), pub_armed=Mock())
     node = bridge.ArgosBridge.__new__(bridge.ArgosBridge)
     monkeypatch.setattr(bridge, "Bool", lambda data: NS(data=data), raising=False)
-    node._read_flight(Socket(struct.pack("<BB", 1, 0)), robot)
+    node._read_flight(Socket(struct.pack("<BB", 1, 0)), robot, seconds=12.5)
     assert robot.pub_collision.publish.call_args.args[0].data is True
     assert robot.pub_armed.publish.call_args.args[0].data is False
 

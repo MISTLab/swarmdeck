@@ -165,6 +165,36 @@ def argos_actions(
     return actions
 
 
+def mesh_relay_actions(cfg, prefix, count):
+    """The mesh relay, in the v2 exploration architecture only.
+
+    It is the one publisher of the robots' mesh receive topics, so a v2 fleet
+    hears no peer until it runs (adapters/mesh_transport.py); legacy keeps the
+    shared peer topics and needs none. The fleet is the one ARGoS spawns.
+    """
+    sys.path.insert(0, str(REPO))
+    from adapters.exploration_architecture import exploration_architecture
+
+    architecture = exploration_architecture(cfg)
+    if architecture != "v2":
+        return []
+    nodes_dir = REPO / "swarmdeck_ros" / "src" / "swarmdeck_sim" / "nodes"
+    return [
+        ExecuteProcess(
+            cmd=[
+                "python3",
+                str(nodes_dir / "swarmdeck_mesh_relay.py"),
+                "--robots",
+                ",".join(f"{prefix}{i}" for i in range(count)),
+                "--ros-args",
+                "-p",
+                "use_sim_time:=true",
+            ],
+            output="screen",
+        )
+    ]
+
+
 def sensor_mount_transforms(ns: str, robot) -> list[dict]:
     """Static ``base_link -> sensor`` edges for one simulated robot.
 
@@ -246,6 +276,7 @@ def setup(context, *args, **kwargs):
         targets,
         odometry,
     )
+    actions += mesh_relay_actions(cfg, prefix, count)
 
     mounts = {
         f"{prefix}{i}": sensor_mount_transforms(f"{prefix}{i}", robot_spec(types[i]))

@@ -48,6 +48,7 @@ import sys
 import threading
 import time
 import urllib.request
+import warnings
 from pathlib import Path
 
 try:
@@ -58,6 +59,9 @@ except ModuleNotFoundError:  # Run as tools/sim_trial.py from a checkout.
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
+from adapters.exploration_telemetry import EVENT_PREFIX, parse_event_line
+from adapters.exploration_architecture import exploration_architecture
+from deploy.simulation_launch import architecture_from_text
 from adapters.drone_diagnostics import (  # noqa: E402
     WALL_REFUSAL_PREFIX,
     WALL_REFUSAL_EVENT_BYTES,
@@ -606,9 +610,103 @@ def drone_departure_separation(run: Path, start: dict, rows, to_sim) -> dict:
     }
 
 
+def extract_exploration_events(run: Path) -> dict:
+    """Archive native events once per identity; fail closed on corrupt evidence.
+
+    Only an incomplete final event-bearing line may be a truncated tail.
+    Docker may append a newline and shutdown logs after that partial record.
+    A schema-invalid record, conflicting duplicate or corrupt middle always fails.
+    """
+    output = run / "exploration_events.jsonl"
+    stats_path = run / "exploration_events_stats.json"
+    output.unlink(missing_ok=True)
+    stats_path.unlink(missing_ok=True)
+    events = {}
+    canonical = {}
+    warning_count = 0
+
+    def truncated(path):
+        nonlocal warning_count
+        warning_count += 1
+        warnings.warn(f"truncated exploration event tail in {path.name}", stacklevel=3)
+
+    def event_lines(stream):
+        # One-record lookahead identifies the final event even if ordinary
+        # shutdown messages follow it. Do not retain the whole container log.
+        pending = None
+        for raw_line in stream:
+            offset = raw_line.find(EVENT_PREFIX.encode())
+            if offset >= 0:
+                if pending is not None:
+                    yield pending, False
+                pending = raw_line[offset:].rstrip(b"\r\n")
+        if pending is not None:
+            yield pending, True
+
+    for path in sorted((run / "logs").glob("*.log")):
+        if not path.resolve().is_relative_to(run.resolve()):
+            raise ValueError(f"exploration log escapes run: {path}")
+        with path.open("rb") as stream:
+            for raw_line, is_last_event in event_lines(stream):
+                try:
+                    line = raw_line.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    if is_last_event and exc.reason == "unexpected end of data":
+                        truncated(path)
+                        continue
+                    raise ValueError(
+                        f"corrupt exploration event in {path.name}"
+                    ) from exc
+                try:
+                    event = parse_event_line(line)
+                except json.JSONDecodeError as exc:
+                    body = line.split(EVENT_PREFIX, 1)[1].rstrip()
+                    suffix = body[exc.pos :]
+                    incomplete = (
+                        exc.pos >= len(body)
+                        or exc.msg.startswith("Unterminated string")
+                        or (
+                            exc.msg == "Expecting value"
+                            and any(
+                                token.startswith(suffix)
+                                for token in ("true", "false", "null", "-0")
+                            )
+                        )
+                        or (
+                            exc.msg == "Expecting ',' delimiter"
+                            and exc.pos > 0
+                            and body[exc.pos - 1].isdigit()
+                            and suffix in (".", "e", "E", "e+", "e-", "E+", "E-")
+                        )
+                    )
+                    if is_last_event and incomplete:
+                        truncated(path)
+                        continue
+                    raise ValueError(
+                        f"corrupt exploration event in {path.name}"
+                    ) from exc
+                if event is None:
+                    continue
+                identity = (event["robot_id"], event["boot"], event["seq"])
+                serialized = json.dumps(
+                    event, sort_keys=True, separators=(",", ":"), allow_nan=False
+                )
+                if identity in canonical and canonical[identity] != serialized:
+                    raise ValueError(f"conflicting exploration event {identity}")
+                canonical[identity] = serialized
+                events[identity] = event
+    with output.open("w", encoding="utf-8") as sink:
+        for event in events.values():
+            sink.write(json.dumps(event, separators=(",", ":"), allow_nan=False) + "\n")
+    stats = {"event_count": len(events), "warning_count": warning_count}
+    stats_path.write_text(json.dumps(stats, indent=2))
+    return stats
+
+
 def analyze(run: Path) -> dict:
     """Every metric of one saved run; writes ``metrics.json`` and returns it
     with the final floor columns (``_final_columns``) for paired analysis."""
+    extract_exploration_events(run)
     start = json.loads((run / "start.json").read_text())
     end = json.loads((run / "end.json").read_text())
     rows, pairs = read_trajectory(run / "trajectory.csv")
@@ -737,6 +835,9 @@ def analyze(run: Path) -> dict:
             run, start, rows, to_sim
         ),
     }
+    from tools.exploration_score import score_run
+
+    result["exploration_v2"] = score_run(run)
     (run / "metrics.json").write_text(json.dumps(result, indent=2))
     result["_final_columns"] = final_columns
     result["_coverage_columns"] = [sample["columns"] for sample in coverage]
@@ -809,6 +910,7 @@ class Trial:
         self.recorder_container_dir = ""
         self.robots: list[str] = []
         self.mission = ""
+        self.architecture = exploration_architecture()
         self.phases: dict[str, str] = {}
         self.exploring = False
         self.maps_report: dict = {}
@@ -912,6 +1014,19 @@ class Trial:
     def describe_stack(self):
         sim_env = self.inspect_env("sim")
         mgg_env = self.inspect_env("mgg")
+        # Read the scenario used by the running container, including --attach;
+        # the host's --scenario default may name a different configuration.
+        scenario = ""
+        if sim_env.get("SWARMDECK_CONFIG"):
+            scenario = self.docker(
+                "exec",
+                self.container("sim"),
+                "cat",
+                "--",
+                sim_env["SWARMDECK_CONFIG"],
+                capture=True,
+            )
+        self.architecture = architecture_from_text(scenario)
         self.mission = sim_env["SWARMDECK_MISSION_ID"]
         count = int(sim_env.get("SWARMDECK_ROBOT_COUNT") or 4)
         names = mgg_env.get("SWARMDECK_PEER_NAMES")
@@ -927,6 +1042,7 @@ class Trial:
                 )
         return {
             **effective,
+            "exploration_architecture": self.architecture,
             "SWARMDECK_ODOMETRY": sim_env.get("SWARMDECK_ODOMETRY"),
             "SWARMDECK_CONFIG": sim_env.get("SWARMDECK_CONFIG"),
             "SWARMDECK_ROBOT_POSES": mgg_env.get("SWARMDECK_ROBOT_POSES"),
@@ -947,10 +1063,25 @@ class Trial:
             f"{self.container('sim')}:{RECORDER_CONTAINER_PATH}",
             log="recorder.log",
         )
+        # The replay bundle's SwarmDeck revision (tools/replay_bundle.py):
+        # the full commit, "-dirty" with local changes, never a tag name.
+        described = subprocess.run(
+            ["git", "-C", str(REPO), "describe", "--always", "--dirty"]
+            + ["--abbrev=40", "--exclude=*"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        revision = described.stdout.strip() if described.returncode == 0 else ""
+        record_replay = self.args.record_replay
+        if record_replay is None:
+            record_replay = self.architecture == "v2"
         script = (
             "source /opt/ros/jazzy/setup.bash && exec python3 "
             f"{RECORDER_CONTAINER_PATH} {self.recorder_container_dir} "
             f"--robots {' '.join(self.robots)}"
+            + (" --replay" if record_replay else "")
+            + (f" --swarmdeck-revision {shlex.quote(revision)}" if revision else "")
         )
         self.docker(
             "exec",
@@ -1413,6 +1544,8 @@ class Trial:
         mgg = logs / f"{self.container('mgg')}.log"
         if mgg.exists():
             shutil.copy2(mgg, self.run / "mgg.log")
+        # Fail loudly only after preserving the independent run evidence.
+        extract_exploration_events(self.run)
 
     def teardown(self):
         if self.args.keep_stack and self.teardown_reason is None:
@@ -1445,6 +1578,12 @@ class Trial:
     def copy_trajectory(self):
         if (self.recorder_dir / "trajectory.csv").exists():
             shutil.copy2(self.recorder_dir / "trajectory.csv", self.run)
+        # The default run directory is the recorder's parent; any other gets
+        # a copy of the replay recording at the same relative path.
+        replay = self.recorder_dir / "replay"
+        target = self.run / "recorder" / "replay"
+        if replay.is_dir() and replay.resolve() != target.resolve():
+            shutil.copytree(replay, target, dirs_exist_ok=True)
 
     def run_trial(self):
         """Launch, wait, explore and take the final snapshot."""
@@ -1462,6 +1601,7 @@ class Trial:
             "mission": self.mission,
             "robots": self.robots,
             "parameters": parameters,
+            "exploration_architecture": parameters["exploration_architecture"],
             "world_from_navigation": {
                 robot: calibrate_world_from_navigation(
                     clock["robots"][robot], parked[robot]
@@ -1571,6 +1711,12 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("--odometry", default="fast_livo2")
     run.add_argument("--robot-poses", default="cslam")
     run.add_argument("--build", action="store_true", help="let sim-up build images")
+    run.add_argument(
+        "--record-replay",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="record replay bags (default: on for v2 scenarios, off for legacy)",
+    )
     run.add_argument(
         "--mgg-tour",
         choices=("0", "1"),

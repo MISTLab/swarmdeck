@@ -22,6 +22,7 @@ from adapters.mapping_authority import (
     shared_subscription,
     transform_change_squared,
 )
+from adapters.mesh_transport import PeerTransport
 
 
 def deployment_transform(pose):
@@ -118,25 +119,24 @@ class PeerCoordinator:
         self.exhaustion_signature = None
         self.report_sequence, self.reported_at = 0, 0.0
         self.report_heads, self.report_components = {}, {}
-        self.report_publisher = bridge.node.create_publisher(
-            String, "/swarmdeck/exploration_reports", 20
+        # Peer channels go through the fleet's transport: shared topics, or
+        # the simulated mesh in the v2 architecture (adapters/mesh_transport.py).
+        transport = getattr(bridge, "peer_transport", None)
+        if not isinstance(transport, PeerTransport):
+            transport = PeerTransport(bridge.node, bridge.id)
+        self.report_publisher = transport.create_publisher(
+            String, "exploration_reports", 20
         )
-        self.report_subscription = shared_subscription(
-            bridge.node,
-            String,
-            "/swarmdeck/exploration_reports",
-            self.receive_report,
-            20,
+        self.report_subscription = transport.create_subscription(
+            String, "exploration_reports", self.receive_report, 20
         )
         self.exclusions_publisher = bridge.node.create_publisher(
             PoseArray, f"/{bridge.id}/mgg/coordination_exclusions", 5
         )
         self.exclusions_at = 0.0
-        self.publisher = bridge.node.create_publisher(
-            String, "/swarmdeck/intentions", 20
-        )
-        self.subscription = shared_subscription(
-            bridge.node, String, "/swarmdeck/intentions", self.receive, 20
+        self.publisher = transport.create_publisher(String, "intentions", 20)
+        self.subscription = transport.create_subscription(
+            String, "intentions", self.receive, 20
         )
         self.authority_subscription = shared_subscription(
             bridge.node, String, f"/{bridge.id}/map_authority", self.on_authority, 5
@@ -150,11 +150,11 @@ class PeerCoordinator:
         self.peer_pose_at = 0.0
         self.peer_pose_publisher = self.peer_pose_subscription = None
         if self.deployment_from_map is not None:
-            self.peer_pose_publisher = bridge.node.create_publisher(
-                String, "/swarmdeck/peer_poses", 20
+            self.peer_pose_publisher = transport.create_publisher(
+                String, "peer_poses", 20
             )
-            self.peer_pose_subscription = shared_subscription(
-                bridge.node, String, "/swarmdeck/peer_poses", self.receive_peer_pose, 20
+            self.peer_pose_subscription = transport.create_subscription(
+                String, "peer_poses", self.receive_peer_pose, 20
             )
 
     def publish(self, intention):

@@ -146,6 +146,29 @@ export interface ExplorationCoordination {
   completion: 'unknown' | 'incomplete' | 'complete';
 }
 
+/**
+ * One inter-robot closure decision of one Swarm-SLAM solve
+ * (`autonomy/cslam_closures.py`). `gnc_weight` is null when the gate refused
+ * the closure, so GNC never weighed it; `status` classifies the final weight
+ * for display and is independent of `adoption_status`.
+ */
+export interface ClosureRecord {
+  id: string;
+  /** [robot index, keyframe] endpoints. */
+  from: [number, number];
+  to: [number, number];
+  /** [solver clock, optimizer robot index]. */
+  solution_order: [number, number];
+  gate_decision: string | null;
+  gnc_weight: number | null;
+  trusted_weight: number | null;
+  status: 'accepted' | 'rejected_gnc' | 'rejected_gate' | 'unknown';
+  adoption_status: 'adopted' | 'deferred' | 'unchanged' | 'rejected' | 'ignored';
+  /** Joined two components: a fit, not independent verification. */
+  first_link: boolean;
+  sim_s: number | null;
+}
+
 export interface PadExclusion extends Point {
   drone_id: string;
   /** Already body-inflated centre-line reach, metres. */
@@ -182,6 +205,10 @@ export interface RobotState extends Stamps {
     verified: number;
     rejected: number;
     by_peer: Record<string, number>;
+    /** Latest closure decisions (at most 100); absent from older peers. */
+    closures?: ClosureRecord[];
+    /** Every decision this run recorded, archived ones included. */
+    closure_total?: number;
   } | null;
   fleet_exploration_status?: "unknown" | "incomplete" | "complete";
   /** Frontier reservation arbitration as the robot's own coordinator sees it. */

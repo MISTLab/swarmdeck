@@ -56,6 +56,13 @@ map:
     # wall beside the gate (diag-drone3 §1.4).
     robot_4: {x: -18.0, y: -3.0, z: 0.05, yaw: 0.3805}
 
+simulation:
+  # The simulated robot mesh (argos/media/mesh_medium.h): default 50 m range,
+  # with the base station at the back of the hangar, on the centreline behind
+  # the fleet, rather than on robot_0's start.
+  mesh:
+    base_station: {position: [-18.0, 0.0, 0.15]}
+
 alerts:
   unattended_threshold_s: 45
   nav_failure: true

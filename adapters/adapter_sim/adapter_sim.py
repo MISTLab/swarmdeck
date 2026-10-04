@@ -60,6 +60,15 @@ from adapters.runtime import (
     yaw_of,
 )
 from adapters.session import run_adapter_session
+from adapters.exploration_architecture import exploration_architecture
+from adapters.exploration_telemetry import emit_event
+from adapters.mesh_transport import (
+    CONNECTIVITY_TOPIC,
+    PeerTransport,
+    reject_json_constant,
+    validate_new_snapshot,
+)
+from adapters.network_quality import mesh_network_quality
 from adapters.exploration import is_physical_no_progress_failure
 from adapters.navigation_result import (
     is_recoverable_controller_failure,
@@ -163,6 +172,27 @@ def resolve_sim_robot_count(
         else:
             count = int(default)
     return max(1, min(count, 5))
+
+
+def sim_exploration_architecture(
+    server_config: dict | None, scenario_path: str | None
+) -> str:
+    """The fleet's C3 exploration architecture, from the backend's deployment
+    config and the scenario YAML this container launched (``SWARMDECK_CONFIG``).
+
+    The scenario keeps a v2 fleet on the mesh when the backend cannot be
+    reached; a backend that disagrees with it raises rather than picking one.
+    An unreadable scenario path raises too.
+    """
+    scenario = None
+    if scenario_path:
+        import yaml
+
+        path = Path(scenario_path)
+        if not path.is_absolute():
+            path = REPO / path
+        scenario = yaml.safe_load(path.read_text()) or {}
+    return exploration_architecture(server_config, scenario)
 
 
 def camera_point_to_map(
@@ -304,9 +334,25 @@ class RobotBridge(
         tilt_terminal_deg: float | None = None,
         fleet_half_lengths_m: dict | None = None,
         fleet_aerial_ids: frozenset | None = None,
+        exploration_architecture: str = "legacy",
+        fleet_robot_ids: tuple[str, ...] = (),
     ) -> None:
         self.node = node
         self.id = robot_id
+        # Where this robot's peer channels travel: the shared topics, or in
+        # v2 the mesh relay's directional topics (adapters/mesh_transport.py).
+        # One fleet, one transport: every bridge is given the same pair.
+        self.peer_transport = PeerTransport(
+            node, robot_id, exploration_architecture, fleet_robot_ids
+        )
+        # (snapshot, wall time received) of the newest mesh connectivity
+        # snapshot. In v2 the robot's network state is its mesh route to the
+        # base station (_network_quality), not a ping.
+        self._mesh_connectivity: tuple[dict, float] | None = None
+        if exploration_architecture == "v2":
+            node.create_subscription(
+                String, CONNECTIVITY_TOPIC, self._on_mesh_connectivity, 1
+            )
         self.navigation_frame = f"{robot_id}/odom"
         self.http_url = http_url
         self.t0 = time.monotonic()
@@ -323,7 +369,7 @@ class RobotBridge(
                 "ros_distro": "jazzy",
                 "footprint_radius": round(spec.footprint_radius, 3),
                 "footprint": json.loads(spec.footprint),
-                "network_iface": "",
+                "network_iface": "mesh" if exploration_architecture == "v2" else "",
                 "exploration": exploration_config or {},
                 "planning": planning_config or {},
             },
@@ -467,6 +513,31 @@ class RobotBridge(
         # Keep the teleop deadman and link watchdog independent of the
         # websocket state loop, using the same 20 Hz ROS watchdog as hardware.
         self._watchdog_timer = node.create_timer(0.05, self._watchdogs)
+
+    def _on_mesh_connectivity(self, msg) -> None:
+        """Adopt a newer version 1 snapshot. A malformed one, an older epoch
+        or a tick that does not advance is ignored, so the snapshot in force
+        ages out instead of being refreshed."""
+        current = self._mesh_connectivity
+        try:
+            snapshot = json.loads(msg.data, parse_constant=reject_json_constant)
+            if not validate_new_snapshot(snapshot, current[0] if current else None):
+                return
+        except (TypeError, ValueError):
+            return
+        self._mesh_connectivity = (snapshot, time.monotonic())
+
+    def _network_quality(self, iface: str):
+        if iface != "mesh" or self.peer_transport.architecture != "v2":
+            return super()._network_quality(iface)
+        snapshot, received_wall_s = self._mesh_connectivity or (None, None)
+        return mesh_network_quality(
+            snapshot,
+            self.id,
+            self.node.get_clock().now().nanoseconds / 1e9,
+            time.monotonic(),
+            received_wall_s,
+        )
 
     def _on_odom(self, msg: Odometry) -> None:
         """Wheel odometry — a FALLBACK only. See map_pose() for why."""
@@ -1656,6 +1727,7 @@ class RobotBridge(
         after 0.3 m) left it where MGG finds no admissible end. False leaves
         the existing behaviour: stopped, recovery left to the planner.
         """
+        emit_event("safety", self.id, {"type": "tilt", "cause": "unknown"}, None)
         retreat = getattr(self, "_tilt_retreat", None)
         if retreat is None:
             return False
@@ -2436,13 +2508,18 @@ def build_bridges(
     start_poses: dict,
     architecture: str | None = None,
 ) -> list[RobotBridge]:
-    """One RobotBridge per simulated robot, configured from the session config."""
+    """One RobotBridge per simulated robot, configured from the session config.
+
+    ``architecture`` is the fleet's ``sim_exploration_architecture``; it must
+    agree with any ``exploration_architecture`` in ``fleet_cfg`` (C3).
+    """
     from adapters.exploration_architecture import exploration_architecture
 
     architecture = exploration_architecture(
         fleet_cfg, {"exploration_architecture": architecture}
     )
     thresholds = sim_tilt_thresholds(fleet_cfg)
+    fleet_ids = tuple(f"{prefix}{i}" for i in range(len(platforms)))
     from drone_bridge import DroneBridge
 
     half_lengths = fleet_half_lengths(prefix, platforms)
@@ -2486,6 +2563,8 @@ def build_bridges(
                 },
                 fleet_half_lengths_m=half_lengths,
                 fleet_aerial_ids=aerial_ids,
+                exploration_architecture=architecture,
+                fleet_robot_ids=fleet_ids,
                 **thresholds[platform],
             )
         )
@@ -2519,6 +2598,7 @@ def main() -> None:
     fleet_cfg: dict = {}
     deployment_cfg: dict = {}
     start_poses: dict = {}
+    deployment_cfg = None
     try:
         with urllib.request.urlopen(f"{http_url}/api/config", timeout=5) as response:
             deployment_cfg = json.loads(response.read()).get("config") or {}
@@ -2526,6 +2606,10 @@ def main() -> None:
         start_poses = (deployment_cfg.get("map") or {}).get("start_poses") or {}
     except Exception as exc:
         print(f"[adapter_sim] fleet config unavailable ({exc})")
+    architecture = sim_exploration_architecture(
+        deployment_cfg, os.environ.get("SWARMDECK_CONFIG")
+    )
+    print(f"[adapter_sim] exploration architecture: {architecture}")
     config_count = fleet_cfg.get("robot_count")
     try:
         config_count_int = int(config_count) if config_count is not None else None
@@ -2545,8 +2629,6 @@ def main() -> None:
         print(f"[adapter_sim] assuming every robot is a {DEFAULT_ROBOT_PROFILE}")
         platforms = [DEFAULT_ROBOT_PROFILE] * robot_count
 
-    from adapters.exploration_architecture import exploration_architecture
-
     bridges = build_bridges(
         node,
         http_url,
@@ -2554,7 +2636,7 @@ def main() -> None:
         platforms[:robot_count],
         fleet_cfg,
         start_poses,
-        architecture=exploration_architecture(deployment_cfg, fleet_cfg),
+        architecture=architecture,
     )
     for bridge in bridges:
         print(
