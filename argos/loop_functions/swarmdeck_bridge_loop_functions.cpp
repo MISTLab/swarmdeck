@@ -5,8 +5,8 @@
  * one at a time, so the C++ side never inserts any and the Python side
  * unpacks with '<' formats):
  *
- *   observation := "SDB3" tick:u32 ticks_per_second:u32 robot_count:u32
- *                  robot*
+ *   observation := "SDB4" tick:u32 ticks_per_second:u32 robot_count:u32
+ *                  robot* mesh_tick:u32 mesh_json_len:u32 mesh_json:utf8
  *   robot       := id_len:u8 id:bytes
  *                  gt_pos:3f64 gt_quat:4f64(wxyz) gt_lin:3f64 gt_ang:3f64
  *                  has_odometry:u8 [ valid:u8 pos:3f64 quat:4f64
@@ -26,8 +26,9 @@
  *                  teleport:u8 [ pos:3f64 quat:4f64 ]
  *                  has_flight:u8 [ target:4f64(x,y,z,yaw world) armed:u8 ]
  *
- * The magics are "SDB3" and "SDCM2": the odometry block was added after the
- * first version ("SDBR"), and the flight block after "SDB2"/"SDCMD". A
+ * The magics are "SDB4" and "SDCM2": the odometry block was added after the
+ * first version ("SDBR"), the flight block after "SDB2"/"SDCMD", and the
+ * mesh trailer after "SDB3". A
  * length-prefixed stream that is misparsed by one byte does not fail, it
  * silently reports garbage poses. A changed magic makes a version mismatch
  * loud on the first packet.
@@ -37,6 +38,7 @@
 #include "swarmdeck_robot_controller.h"
 #include "flight_trace.h"
 #include "ground_truth_twist.h"
+#include "media/mesh_medium.h"
 
 #include <argos3/core/simulator/simulator.h>
 #include <argos3/core/simulator/space/space.h>
@@ -59,10 +61,13 @@
 #include <cmath>
 #include <cstring>
 #include <iostream>
+#include <iomanip>
+#include <limits>
+#include <locale>
 #include <sstream>
 #include <thread>
 
-static const UInt8 kObservationMagic[4] = {'S', 'D', 'B', '3'};
+static const UInt8 kObservationMagic[4] = {'S', 'D', 'B', '4'};
 static const UInt8 kCommandMagic[5]     = {'S', 'D', 'C', 'M', '2'};
 
 #pragma pack(push, 1)
@@ -78,6 +83,23 @@ struct SLidarReadingWire {
 static_assert(sizeof(SLidarReadingWire) == 19, "SLidarReadingWire must be 19 bytes matching wire format");
 
 namespace {
+   /* JSON strings must escape control bytes as well as quotes and backslashes.
+    * IDs otherwise keep their UTF-8 encoding unchanged. */
+   std::string JsonString(const std::string& str_value) {
+      std::ostringstream cOut;
+      cOut << '"';
+      for(unsigned char c : str_value) {
+         if(c == '"' || c == '\\') cOut << '\\' << static_cast<char>(c);
+         else if(c < 0x20) {
+            cOut << "\\u" << std::hex << std::setw(4) << std::setfill('0')
+                 << static_cast<unsigned int>(c);
+         }
+         else cOut << static_cast<char>(c);
+      }
+      cOut << '"';
+      return cOut.str();
+   }
+
    /* The drone's flight system works in its home frame, its pose when it was
     * created or last moved. Its readings give the drone in that frame and the
     * body gives it in the world; together they give the home pose, and with
@@ -136,6 +158,13 @@ void CSwarmdeckBridgeLoopFunctions::Init(TConfigurationNode& t_tree) {
    }
    if(m_vecRobotIds.empty()) {
       THROW_ARGOSEXCEPTION("[swarmdeck_bridge] no robots listed; set robots=\"id,id,...\"");
+   }
+
+   try {
+      m_pcMesh = &CSimulator::GetInstance().GetMedium<CSwarmdeckMeshMedium>("mesh");
+   }
+   catch(CARGoSException& ex) {
+      THROW_ARGOSEXCEPTION_NESTED("[swarmdeck_bridge] required mesh medium id=mesh is missing or invalid", ex);
    }
 
    m_vecControllers.clear();
@@ -539,6 +568,8 @@ void CSwarmdeckBridgeLoopFunctions::PostStep() {
       }
    }
 
+   AppendMesh();
+
    m_bHavePrevPose = true;
    m_unPrevTick = unTick;
 
@@ -554,6 +585,43 @@ void CSwarmdeckBridgeLoopFunctions::PostStep() {
    else {
       HandleCommands(unTick);
    }
+}
+
+void CSwarmdeckBridgeLoopFunctions::AppendMesh() {
+   /* Forward the medium's sampled graph. Never recompute routes here. */
+   std::ostringstream cJson;
+   cJson.imbue(std::locale::classic());
+   cJson << std::setprecision(std::numeric_limits<double>::max_digits10)
+         << "{\"version\":1,\"range_m\":" << m_pcMesh->RangeM()
+         << ",\"unlimited\":" << (m_pcMesh->Unlimited() ? "true" : "false")
+         << ",\"cap_bandwidth\":" << (m_pcMesh->CapBandwidth() ? "true" : "false")
+         << ",\"base_station\":" << JsonString(m_pcMesh->BaseId())
+         << ",\"routes\":[";
+   bool bFirst = true;
+   for(const MeshRoute& sRoute : m_pcMesh->Routes()) {
+      if(!std::isfinite(sRoute.rate_mbps)) {
+         THROW_ARGOSEXCEPTION("[swarmdeck_bridge] nonfinite mesh rate");
+      }
+      if(!bFirst) cJson << ',';
+      bFirst = false;
+      cJson << "{\"source\":" << JsonString(sRoute.source)
+            << ",\"destination\":" << JsonString(sRoute.destination)
+            << ",\"reachable\":" << (sRoute.reachable ? "true" : "false")
+            << ",\"hops\":";
+      if(sRoute.reachable) cJson << sRoute.hops;
+      else cJson << "null";
+      cJson << ",\"rate_mbps\":" << sRoute.rate_mbps << '}';
+   }
+   cJson << "]}";
+   const std::string strJson = cJson.str();
+   if(strJson.size() > 1024 * 1024) {
+      THROW_ARGOSEXCEPTION("[swarmdeck_bridge] mesh JSON exceeds 1 MiB");
+   }
+   const UInt32 unMeshTick = m_pcMesh->Tick();
+   const UInt32 unJsonLength = static_cast<UInt32>(strJson.size());
+   Append(&unMeshTick, sizeof(unMeshTick));
+   Append(&unJsonLength, sizeof(unJsonLength));
+   Append(strJson.data(), strJson.size());
 }
 
 void CSwarmdeckBridgeLoopFunctions::HandleCommands(UInt32) {

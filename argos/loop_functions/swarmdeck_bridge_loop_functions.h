@@ -30,6 +30,7 @@
 #include <vector>
 
 class CSwarmdeckRobotController;
+class CSwarmdeckMeshMedium;
 
 namespace argos {
    class CComposableEntity;
@@ -57,6 +58,7 @@ private:
    void SendAll(const void* pt_data, size_t un_size);
    void RecvAll(void* pt_data, size_t un_size);
    void Append(const void* pt_data, size_t un_size);
+   void AppendMesh();
    bool HasDataToRead();
 
    void HandleCommands(UInt32 un_tick);
@@ -100,6 +102,7 @@ private:
    bool m_bHavePrevPose = false;
    UInt32 m_unPrevTick = 0;
 
+   CSwarmdeckMeshMedium* m_pcMesh = nullptr;
    std::vector<UInt8> m_vecSendBuffer;
 };
 

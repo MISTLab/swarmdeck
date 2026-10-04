@@ -378,10 +378,34 @@ def test_reconnect_and_clock_rewind_clear_sensor_epoch(rig):
     node.robots = {"r": robot}
     node.running = True
     node.pub_clock = Mock()
+    node.pub_mesh = Mock()
     node._send_commands = Mock()
+    mesh = json.dumps(
+        dict(
+            version=1,
+            range_m=50.0,
+            unlimited=False,
+            cap_bandwidth=True,
+            base_station="base_station",
+            routes=[
+                dict(
+                    source=s,
+                    destination=d,
+                    reachable=True,
+                    hops=0 if s == d else 1,
+                    rate_mbps=300.0,
+                )
+                for s in ("base_station", "r")
+                for d in ("base_station", "r")
+            ],
+        )
+    ).encode()
     sock = Socket(
         b"".join(
-            struct.pack("<4sIII", bridge.OBSERVATION_MAGIC, tick, 100, 1) + packet(tick)
+            struct.pack("<4sIII", b"SDB4", tick, 100, 1)
+            + packet(tick)
+            + struct.pack("<II", tick, len(mesh))
+            + mesh
             for tick in (100, 10)
         )
     )
