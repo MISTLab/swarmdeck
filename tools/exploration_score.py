@@ -81,6 +81,7 @@ def _empty_metrics():
         goals_reached="count",
         goals_failed="count",
         goals_cancelled="count",
+        unpaired_terminal="count",
         no_path_ratio="fraction",
         median_path_length_m="m",
         long_route_success="fraction",

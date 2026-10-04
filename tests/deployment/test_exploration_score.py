@@ -423,6 +423,24 @@ def test_il3_excerpt_counts_are_exact(tmp_path):
     assert score["zero_pose_requests"]["value"] == 1
 
 
+@pytest.mark.parametrize("evidence_mode", ["trial", "il3"])
+def test_unpaired_terminal_schema_without_native_evidence(tmp_path, evidence_mode):
+    write_run(tmp_path)
+    shutil.copy(
+        Path(__file__).parent / "fixtures/exploration_il3_excerpt.log",
+        tmp_path / "mgg.log",
+    )
+    report = score_run(tmp_path, evidence_mode=evidence_mode)
+    empty = report["metrics"]["unpaired_terminal"]
+    assert empty["value"] is None
+    assert empty["unit"] == "count"
+    assert empty["reason"]
+    if evidence_mode == "il3":
+        assert report["robots"]
+        for robot in report["robots"].values():
+            assert robot["sessions"]["il3"]["unpaired_terminal"] == empty
+
+
 def test_il3_full_evidence_regression():
     path = os.environ.get("IL3_EVIDENCE")
     if not path:

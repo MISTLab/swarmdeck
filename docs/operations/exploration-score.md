@@ -83,9 +83,12 @@ report's planar, same-time and flight-specific metrics remain unchanged.
 ## Native event measurements
 
 - Goal/local execution/handover terminal phases count reached/failed/cancelled;
-  handover acceptance is not a terminal success. Repeated terminals of the same
-  route within a session count once. `long_route_success` is reached / terminal
-  routes strictly longer than 10 m; no terminal long routes means null.
+  handover acceptance is not a terminal success. Within a session, each `started`
+  pairs with the next terminal of the same route/goal identity; a retry of the
+  same identity counts as a new attempt. Terminals without an open start are not
+  credited and are counted in `unpaired_terminal`. `long_route_success` is reached
+  / terminal attempts on routes strictly longer than 10 m; no terminal long-route
+  attempts means null.
 - `no_path_ratio` is no_path cycles / local_plan cycles. Median path length
   excludes non-path outcomes. Statuses are counted verbatim: neither blocked
   nor waiting_for_map nor no_local_target is rewritten to exhaustion.
