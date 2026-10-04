@@ -48,18 +48,28 @@ class EventWriter:
             self.failed += failed
 
     def submit(self, kind: str, robot_id: str, payload: dict, stamp) -> bool:
+        # Start the writer before queuing: a failed start keeps no thread and
+        # no queued event, counts this event as lost, and the next submission
+        # retries the start.
+        with self._lock:
+            started = self._thread is not None
+            if not started:
+                thread = threading.Thread(
+                    target=self._run, name="local-events", daemon=True
+                )
+                try:
+                    thread.start()
+                except Exception:  # Telemetry, not execution.
+                    pass
+                else:
+                    self._thread, started = thread, True
+        if not started:
+            self._lost(1)
+            return False
         try:
             self._queue.put_nowait((kind, robot_id, payload, stamp))
-            with self._lock:
-                if self._thread is None:
-                    self._thread = threading.Thread(
-                        target=self._run, name="local-events", daemon=True
-                    )
-                    self._thread.start()
             return True
         except queue.Full:
-            self._lost(1)
-        except Exception:  # Thread start failure: telemetry, not execution.
             self._lost(1)
         return False
 

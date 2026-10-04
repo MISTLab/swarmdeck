@@ -313,3 +313,32 @@ def test_chunked_request_scores_like_one(tmp_path):
         scores.append(score_run(run)["robots"]["robot_0"]["sessions"]["s"])
     assert scores[0] == scores[1]
     assert scores[0]["long_route_success"]["value"] == 1.0
+
+
+def test_writer_startup_failure_is_counted_and_retried(monkeypatch):
+    real_thread = threading.Thread
+    failures = [1]
+
+    class FlakyThread(real_thread):
+        def start(self):
+            if failures[0]:
+                failures[0] -= 1
+                raise RuntimeError("can't start new thread")
+            super().start()
+
+    monkeypatch.setattr("adapters.local_events.threading.Thread", FlakyThread)
+    writer = EventWriter()
+    with capture_events() as events:
+        assert not writer.submit(
+            "splice", "robot_0", splice_payload("s", "r", "accepted"), None
+        )
+        assert writer.dropped == 1 and writer.failed == 0
+        # The next submission starts the writer and reports the loss in-band.
+        assert writer.submit(
+            "splice", "robot_0", splice_payload("s", "r", "rejected"), None
+        )
+        assert writer.flush(1.0)
+    assert [
+        (e["payload"]["outcome"], e["payload"].get("telemetry_dropped")) for e in events
+    ] == [("rejected", 1)]
+    assert writer.dropped == 1 and writer.failed == 0
