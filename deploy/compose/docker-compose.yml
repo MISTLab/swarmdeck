@@ -472,6 +472,7 @@ services:
     network_mode: service:sim
     ipc: service:sim
     environment: &peer-env
+      SWARMDECK_EXPLORATION_ARCHITECTURE: "${SWARMDECK_EXPLORATION_ARCHITECTURE:-legacy}"
       SWARMDECK_MOLA_PLANNER_MAPS: "${SWARMDECK_MOLA_PLANNER_MAPS:-true}"
       SWARMDECK_PLANNING_PRODUCT_ROOT: "${SWARMDECK_PLANNING_PRODUCT_ROOT:-}"
       PYTHONPATH: /app

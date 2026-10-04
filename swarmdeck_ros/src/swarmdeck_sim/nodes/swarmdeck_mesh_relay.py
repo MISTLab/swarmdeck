@@ -109,6 +109,72 @@ class MeshRelay:
                     PEER_DEPTH,
                 )
 
+    def add_cslam_routes(self, sensor_type="lidar", *, message_loader=None) -> None:
+        """Wire only the manifest's peer endpoints, with their generated types.
+
+        Depths match C-SLAM, but both sides are volatile: reconnecting or late
+        subscribers must never replay DDS history around the gate. C-SLAM's
+        local-descriptor types share a topic and cannot coexist in FastDDS.
+        The lidar default matches peer.launch.py's hardcoded lidar handler;
+        change both together when deploying a camera-based fleet.
+        """
+        if sensor_type not in ("lidar", "stereo", "rgbd"):
+            raise ValueError(f"unknown C-SLAM sensor type {sensor_type!r}")
+        unused_type = (
+            "cslam_common_interfaces/msg/LocalImageDescriptors"
+            if sensor_type == "lidar"
+            else "cslam_common_interfaces/msg/LocalPointCloudDescriptors"
+        )
+        if self.robot_ids != [f"robot_{i}" for i in range(len(self.robot_ids))]:
+            raise ValueError("C-SLAM mesh peers must be named robot_<index> in order")
+        if message_loader is None:
+            from rosidl_runtime_py.utilities import get_message
+
+            message_loader = get_message
+        manifest = (
+            Path(__file__).resolve().parents[4] / "deploy/cslam/mesh_endpoints.json"
+        )
+        entries = json.loads(manifest.read_text())["endpoints"]
+        for entry in entries:
+            if entry["scope"] != "peer" or entry["message_type"] == unused_type:
+                continue
+            message_type = message_loader(entry["message_type"])
+            indices = (
+                range(len(self.robot_ids)) if "{N}" in entry["channel"] else [None]
+            )
+            for index in indices:
+                channel = entry["channel"].format(N=index)
+                owner = self.robot_ids[index] if index is not None else None
+                sources = (
+                    [owner] if entry["publisher_owner"] == "robot_N" else self.robot_ids
+                )
+                destinations = (
+                    [owner]
+                    if entry["subscriber_owners"] == ["robot_N"]
+                    else self.robot_ids
+                )
+                for source in sources:
+                    recipients = [
+                        (
+                            destination,
+                            self.node.create_publisher(
+                                message_type,
+                                f"/swarmdeck/mesh/rx/{destination}/{source}/{channel}",
+                                entry["qos"]["depth"],
+                            ),
+                        )
+                        for destination in destinations
+                    ]
+                    tx = f"/swarmdeck/mesh/tx/{source}/{channel}"
+                    self.node.create_subscription(
+                        message_type,
+                        tx,
+                        lambda msg, source=source, channel=channel, recipients=recipients: self._relay_to(
+                            source, channel, msg, recipients
+                        ),
+                        entry["qos"]["depth"],
+                    )
+
     def sim_s(self) -> float:
         return self.node.get_clock().now().nanoseconds / 1e9
 
@@ -121,9 +187,12 @@ class MeshRelay:
             self.node.get_logger().warning(f"mesh snapshot rejected: {exc}")
 
     def relay(self, source: str, channel: str, msg) -> None:
+        self._relay_to(source, channel, msg, self.recipients[(source, channel)])
+
+    def _relay_to(self, source: str, channel: str, msg, recipients) -> None:
         nbytes = len(self.serialize(msg))
         sim_s, wall_s = self.sim_s(), self.wall_clock()
-        for destination, publisher in self.recipients[(source, channel)]:
+        for destination, publisher in recipients:
             if self.gate.allow(source, destination, nbytes, channel, sim_s, wall_s):
                 publisher.publish(msg)
 
@@ -133,12 +202,16 @@ def main(argv=None) -> None:
     parser.add_argument(
         "--robots", required=True, help="comma-separated fleet robot IDs"
     )
+    parser.add_argument(
+        "--cslam-sensor-type", choices=("lidar", "stereo", "rgbd"), default="lidar"
+    )
     args, ros_args = parser.parse_known_args(argv if argv is not None else sys.argv[1:])
     robot_ids = [robot for robot in args.robots.split(",") if robot]
     rclpy.init(args=ros_args)
     node = rclpy.create_node("swarmdeck_mesh_relay")
     try:
-        MeshRelay(node, robot_ids)
+        relay = MeshRelay(node, robot_ids)
+        relay.add_cslam_routes(args.cslam_sensor_type)
         node.get_logger().info(f"relaying peer channels for {', '.join(robot_ids)}")
         rclpy.spin(node)
     except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
