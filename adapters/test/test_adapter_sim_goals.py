@@ -639,11 +639,18 @@ def _local_splice(bridge, path):
     return generation, response
 
 
+def _sim_pose(bridge, x, *, delay_s=0.0, clock_s=100.0):
+    """Deliver the odom -> base_link TF, stamped ``delay_s`` before now."""
+    from adapters.test.test_local_motion_fence import odom_tf, set_ros_clock
+
+    set_ros_clock(bridge.node, clock_s)
+    bridge._on_tf(odom_tf("r0", x, clock_s - delay_s))
+
+
 def _relay(bridge, linear):
     from adapters.test.test_local_motion_fence import twist
 
-    bridge._odom_to_base = {"x": 1.0, "y": 0.0, "yaw": 0.0}
-    bridge._odom_to_base_at = time.monotonic()
+    _sim_pose(bridge, 1.0)
     bridge._on_nav_cmd_vel(twist(linear))
     bridge.local_motion_fence_watchdog()
 
@@ -783,18 +790,93 @@ def test_sim_relay_brakes_before_prefix_boundary(sim_module, monkeypatch):
 
     bridge, emitted = _local_bridge(sim_module, monkeypatch)
     _local_executing(bridge)
-    now = time.monotonic()
-    for x, expected in ((7.0, 0.4), (7.85, None), (7.97, 0.0)):
-        bridge._odom_to_base = {"x": x, "y": 0.0, "yaw": 0.0}
-        bridge._odom_to_base_at = now
+    for step, (x, expected) in enumerate(((7.0, 0.4), (7.85, None), (7.97, 0.0))):
+        _sim_pose(bridge, x, clock_s=100.0 + step)
         bridge._on_nav_cmd_vel(twist(0.4, 0.2))
         if expected is None:
             assert 0 < emitted[-1].linear.x < 0.4
         else:
             assert emitted[-1].linear.x == pytest.approx(expected)
     assert emitted[-1] == ZERO, "angular motion stops at the boundary too"
-    # A stale pose holds the relay at zero until a fresh one arrives.
-    bridge._odom_to_base = {"x": 1.0, "y": 0.0, "yaw": 0.0}
-    bridge._odom_to_base_at = time.monotonic() - 1.0
+
+
+def test_sim_fence_treats_a_late_delivered_pose_as_stale(sim_module, monkeypatch):
+    """Age counts from the TF stamp, not from when the callback ran."""
+    from adapters.test.test_local_motion_fence import ZERO, odom_tf, twist
+
+    bridge, emitted = _local_bridge(sim_module, monkeypatch)
+    _local_executing(bridge)
+    _sim_pose(bridge, 1.0, delay_s=0.8, clock_s=100.0)
     bridge._on_nav_cmd_vel(twist(0.4))
     assert emitted[-1] == ZERO
+    _sim_pose(bridge, 1.0, delay_s=0.0, clock_s=100.1)
+    bridge._on_nav_cmd_vel(twist(0.4))
+    assert emitted[-1].linear.x == pytest.approx(0.4)
+    # The transport delay is part of the sample's age.
+    assert bridge._local_motion_sample("r0/odom")[2] < 0.05
+    _sim_pose(bridge, 1.0, delay_s=0.3, clock_s=100.5)
+    assert bridge._local_motion_sample("r0/odom")[2] == pytest.approx(0.3, abs=0.05)
+    # An out-of-order transform stamped before the last one is ignored.
+    bridge._on_tf(odom_tf("r0", 5.0, 100.0))
+    assert bridge._local_pose.value == (1.0, 0.0)
+
+
+@pytest.mark.parametrize("acceptance", ["accepted", "rejected"])
+def test_splice_preempted_result_before_acceptance(sim_module, monkeypatch, acceptance):
+    """Nav2 may deliver the replaced goal's result before the new acceptance."""
+    bridge, emitted = _local_bridge(sim_module, monkeypatch)
+    bridge._arm_escape = MagicMock()
+    bridge.exploration = MagicMock()
+    generation, first, second = _local_executing(bridge)
+    _relay(bridge, 0.4)
+    _local_splice(bridge, second)
+    in_flight = bridge.path_client.send_goal_async.return_value
+
+    first.result.set_result(
+        SimpleNamespace(status=sim_module.GoalStatus.STATUS_ABORTED, result=None)
+    )
+    assert bridge.nav_status == "active", "held until the splice resolves"
+    bridge.exploration.controller_finished.assert_not_called()
+
+    replacement = _LocalHandle()
+    replacement.accepted = acceptance == "accepted"
+    in_flight.set_result(replacement)
+    if acceptance == "accepted":
+        assert bridge.nav_status == "active"
+        assert bridge._goal_handle is replacement
+        assert bridge._nav_execution_enabled is True
+        bridge.exploration.controller_finished.assert_not_called()
+        _relay(bridge, 0.4)
+        assert emitted[-1].linear.x == pytest.approx(0.4)
+        assert first.cancel_calls == 0
+        assert bridge._goal_generation == generation
+    else:
+        assert bridge.nav_status == "failed"
+        bridge.exploration.controller_finished.assert_called_once_with()
+        assert first.cancel_calls == 1
+        _relay(bridge, 0.4)
+        assert emitted[-1].linear.x == 0
+    assert getattr(bridge, "_deferred_results", []) == []
+    assert getattr(bridge, "_pending_splices", {}) == {}
+
+
+def test_sim_route_hold_blocks_the_fence_watchdog(sim_module, monkeypatch):
+    """A held route publishes nothing, not even a re-capped command."""
+    from adapters.test.test_local_motion_fence import twist
+
+    bridge, emitted = _local_bridge(sim_module, monkeypatch)
+    _local_executing(bridge)
+    _sim_pose(bridge, 7.0, clock_s=100.0)
+    bridge._on_nav_cmd_vel(twist(0.4))
+    count = len(emitted)
+    bridge._nav_route_blocked = True
+    bridge._on_nav_cmd_vel(twist(0.4))
+    _sim_pose(bridge, 7.85, clock_s=100.1)
+    bridge.local_motion_fence_watchdog()
+    assert len(emitted) == count
+    # Lifted, the watchdog waits for a fresh controller command.
+    bridge._nav_route_blocked = False
+    bridge.local_motion_fence_watchdog()
+    assert len(emitted) == count
+    bridge._on_nav_cmd_vel(twist(0.4))
+    assert 0 < emitted[-1].linear.x < 0.4

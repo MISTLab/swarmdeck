@@ -80,6 +80,46 @@ def straight(start=0.0, end=6.0, step=0.25):
     return [(start + i * step, 0.0) for i in range(count)]
 
 
+def set_ros_clock(node, seconds: float) -> None:
+    """Make a MagicMock node's clock read ``seconds``."""
+    node.get_clock.return_value.now.return_value.nanoseconds = int(round(seconds * 1e9))
+
+
+def _stamp(seconds: float):
+    sec = int(seconds // 1)
+    return NS(sec=sec, nanosec=int(round((seconds - sec) * 1e9)))
+
+
+def odom_tf(robot: str, x: float, stamp_s: float, y: float = 0.0):
+    """A TFMessage carrying one stamped odom -> base_link transform."""
+    return NS(
+        transforms=[
+            NS(
+                header=NS(frame_id=f"{robot}/odom", stamp=_stamp(stamp_s)),
+                child_frame_id=f"{robot}/base_link",
+                transform=NS(
+                    translation=NS(x=x, y=y, z=0.0),
+                    rotation=NS(x=0.0, y=0.0, z=0.0, w=1.0),
+                ),
+            )
+        ]
+    )
+
+
+def odometry(frame: str, x: float, stamp_s: float, speed: float = 0.0):
+    """A stamped nav_msgs/Odometry with a forward twist."""
+    return NS(
+        header=NS(frame_id=frame, stamp=_stamp(stamp_s)),
+        pose=NS(
+            pose=NS(
+                position=NS(x=x, y=0.0, z=0.0),
+                orientation=NS(x=0.0, y=0.0, z=0.0, w=1.0),
+            )
+        ),
+        twist=NS(twist=NS(linear=NS(x=speed, y=0.0, z=0.0))),
+    )
+
+
 QUALIFIED = FenceBounds(
     deceleration_mps2=1.0, latency_s=0.15, max_speed_mps=1.0, qualified=True
 )
@@ -303,3 +343,20 @@ def test_relay_passes_commands_without_a_fence():
     command = twist(0.7)
     assert local_fence_command(bridge, command) is command
     assert local_fence_tick(bridge) is False
+
+
+def test_route_hold_keeps_blocked_commands_from_the_watchdog():
+    fence = LocalMotionFence(QUALIFIED)
+    fence.arm("s1", local_path_for(straight(end=6.0), commit_m=2.0))
+    bridge = _FenceBridge(fence)
+    bridge._nav_route_blocked = True
+    local_fence_command(bridge, twist(0.5), now=0.0)
+    assert fence.last_output is None, "the relay did not publish it"
+    bridge._nav_route_blocked = False
+    local_fence_command(bridge, twist(0.5), now=0.0)
+    bridge._nav_route_blocked = True
+    bridge.sample = ((1.8, 0.0), 0.0, 0.0)
+    assert local_fence_tick(bridge, now=0.02) is False
+    assert bridge.published == []
+    bridge._nav_route_blocked = False
+    assert local_fence_tick(bridge, now=0.04) is False, "waits for a new command"

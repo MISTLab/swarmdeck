@@ -96,6 +96,7 @@ from adapters.runtime import (
     deep_merge,
     goal_lock_if_free,
     load_yaml_profile,
+    stamp_seconds,
     yaw_of,
 )
 from adapters.local_motion_fence import (
@@ -103,7 +104,9 @@ from adapters.local_motion_fence import (
     bridge_local_fence,
     local_fence_command,
     local_fence_tick,
+    newer_sample,
     odometry_speed,
+    ros_clock_seconds,
 )
 from adapters.route_progress import bridge_route_watchdog
 from adapters.session import run_adapter_session
@@ -193,6 +196,12 @@ class HardwareBridge(
 
     adapter_name = "adapter_ros2/0.1.0"
     coordinate_frame = "local"
+    # The configured speed of the hardware v2 ground controller: every v2
+    # hardware platform (botman, aslan) runs
+    # swarmdeck_nav/config/botman_nav2_params_v2.yaml, vx_max 0.4 m/s. An
+    # unqualified fence halves it. A robot config's `local_motion_fence`
+    # overrides it.
+    LOCAL_FENCE_LIMITS = {"max_speed_mps": 0.4}
 
     _TRACK_IDS = staticmethod(track_ids) if track_ids is not None else None
 
@@ -1268,6 +1277,7 @@ class HardwareBridge(
             if not continuous:
                 self._follow_path_display = (generation, route)
                 self._reset_route_watchdog()
+            self._note_pending_splice(serial)
             future.add_done_callback(
                 lambda f: self._on_splice_response(f, generation, token, serial, plan)
             )
@@ -1309,7 +1319,52 @@ class HardwareBridge(
                 pass
         self._finish_goal("failed")
 
+    def _note_pending_splice(self, serial: int) -> None:
+        """Remember which goal splice ``serial`` replaces. Caller locks."""
+        if self._goal_handle is not None:
+            pending = dict(getattr(self, "_pending_splices", {}))
+            pending[serial] = self._goal_handle
+            self._pending_splices = pending
+
+    def _defer_superseded_result(self, future, generation, handle) -> bool:
+        """Hold the terminal of a goal a pending splice replaces. Caller locks.
+
+        Nav2 may deliver the preempted goal's result before the replacement's
+        acceptance; it is decided once the replacement is resolved.
+        """
+        if handle is not self._goal_handle or generation != self._goal_generation:
+            return False
+        pending = getattr(self, "_pending_splices", {})
+        if not any(previous is handle for previous in pending.values()):
+            return False
+        deferred = list(getattr(self, "_deferred_results", []))
+        deferred.append((future, generation, handle))
+        self._deferred_results = deferred
+        return True
+
+    def _resolve_pending_splice(self, serial: int) -> None:
+        """Release results no pending splice still holds back."""
+        with self._goal_lock:
+            pending = dict(getattr(self, "_pending_splices", {}))
+            pending.pop(serial, None)
+            self._pending_splices = pending
+            ready, waiting = [], []
+            for entry in getattr(self, "_deferred_results", []):
+                held = any(previous is entry[2] for previous in pending.values())
+                (waiting if held else ready).append(entry)
+            self._deferred_results = waiting
+            # A replaced goal is retired by now and settles silently; any
+            # other outcome (rejection, Stop, fence) is decided as usual.
+            for future, generation, handle in ready:
+                self._on_goal_result(future, generation, handle)
+
     def _on_splice_response(self, future, generation, token, serial, plan) -> None:
+        try:
+            self._settle_splice(future, generation, token, serial, plan)
+        finally:
+            self._resolve_pending_splice(serial)
+
+    def _settle_splice(self, future, generation, token, serial, plan) -> None:
         try:
             handle = future.result()
         except Exception as exc:
@@ -1409,20 +1464,26 @@ class HardwareBridge(
 
     def _on_odom(self, msg) -> None:
         super()._on_odom(msg)
-        # When and how fast, for the local motion fence.
-        self._odom_received_at = time.monotonic()
-        self._odom_speed = odometry_speed(msg)
+        # Where, how fast and when it was measured, for the local motion fence.
+        p = msg.pose.pose.position
+        self._local_pose = newer_sample(
+            getattr(self, "_local_pose", None),
+            (p.x, p.y, odometry_speed(msg)),
+            stamp_seconds(getattr(msg, "header", None)),
+            ros_clock_seconds(self.node),
+            time.monotonic(),
+        )
 
     def _local_motion_sample(self, frame):
         """The odometry position in ``frame``, its speed and age; None if stale.
 
         Local paths are planned in the odometry frame, so the odometry topic
-        is the pose; a path in any other frame is held at zero.
+        is the pose; a path in any other frame is held at zero. The age counts
+        from the message stamp, so a late delivery is stale.
         """
         target = str(frame or "").lstrip("/")
         odom_frame = str(getattr(self, "_odom_frame", "") or "").lstrip("/")
-        pose = getattr(self, "_odom_pose", None)
-        at = getattr(self, "_odom_received_at", None)
+        pose = getattr(self, "_local_pose", None)
         if not target or target != odom_frame:
             if getattr(self, "_local_frame_warned", None) != target:
                 self._local_frame_warned = target
@@ -1431,12 +1492,13 @@ class HardwareBridge(
                     f"odometry frame {odom_frame!r}; local motion held"
                 )
             return None
-        if pose is None or at is None:
+        if pose is None:
             return None
-        age = time.monotonic() - at
+        age = time.monotonic() - pose.measured_at
         if age > POSE_STALE_S:
             return None
-        return (pose["x"], pose["y"]), getattr(self, "_odom_speed", None), age
+        x, y, speed = pose.value
+        return (x, y), speed, age
 
     def local_motion_fence_watchdog(self) -> None:
         """50 Hz: re-cap the relayed command as the robot nears the boundary."""
@@ -1839,6 +1901,10 @@ class HardwareBridge(
 
     def _on_goal_result(self, future, generation: int, handle=None) -> None:
         with self._goal_lock:
+            if handle is not None and self._defer_superseded_result(
+                future, generation, handle
+            ):
+                return
             retired = getattr(self, "_retired_splice_handles", [])
             if handle is not None and any(entry is handle for entry in retired):
                 # A spliced-away, fenced or late local path: its owner has

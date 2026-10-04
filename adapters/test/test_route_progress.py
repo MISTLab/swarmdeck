@@ -605,9 +605,11 @@ def test_splice_preserves_motion_and_stall_clock(sim_module, clock, monkeypatch)
     bridge.nav_status = "active"  # the executor reserved the generation
     old_generation = bridge._goal_generation
 
+    from adapters.test.test_local_motion_fence import odom_tf, set_ros_clock
+
     def at(x):
-        bridge._odom_to_base = {"x": x, "y": 0.0, "yaw": 0.0}
-        bridge._odom_to_base_at = clock[0]
+        set_ros_clock(bridge.node, clock[0])
+        bridge._on_tf(odom_tf("r0", x, clock[0]))
 
     def splice(path):
         handle = _accepted_handle()

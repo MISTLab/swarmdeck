@@ -22,8 +22,9 @@ Nothing here imports ROS. Each bridge supplies:
 
 ``_local_motion_sample(frame)``
     ``((x, y), speed_mps | None, age_s)`` of the robot in ``frame``, or
-    ``None`` when the pose is unavailable or stale. A stale pose holds the
-    relay at zero until a fresh one arrives.
+    ``None`` when the pose is unavailable or stale. The age counts from the
+    measurement, not its arrival (:func:`newer_sample`). A stale pose holds
+    the relay at zero until a fresh one arrives.
 ``local_motion_fence_watchdog()``
     The 50 Hz timer callback, calling :func:`local_fence_tick` under the goal
     lock.
@@ -55,6 +56,44 @@ DEFAULT_LATENCY_S = 0.2
 # A pose older than this closes the relay (zero) until a fresh one arrives.
 POSE_STALE_S = 0.5
 WATCHDOG_PERIOD_S = 0.02
+
+
+@dataclass(frozen=True)
+class StampedSample:
+    """A measurement and the monotonic time it was taken at."""
+
+    value: tuple
+    stamp_s: float
+    measured_at: float
+
+
+def newer_sample(previous, value, stamp_s, clock_now_s, received_at):
+    """``value`` as a :class:`StampedSample`, or ``previous`` if unusable.
+
+    The measurement time is the arrival time less the transport delay read
+    on the ROS clock (``clock_now_s - stamp_s``, never negative), so a sample
+    delivered late is as old as it really is. A sample without a readable
+    stamp or clock, or stamped before ``previous``, is dropped.
+    """
+    if type(stamp_s) is not float or type(clock_now_s) is not float:
+        return previous
+    if not (math.isfinite(stamp_s) and math.isfinite(clock_now_s)):
+        return previous
+    if previous is not None and stamp_s < previous.stamp_s:
+        return previous
+    delay = max(0.0, clock_now_s - stamp_s)
+    return StampedSample(tuple(value), stamp_s, received_at - delay)
+
+
+def ros_clock_seconds(node) -> float | None:
+    """The node clock now (simulation time under use_sim_time), or None."""
+    try:
+        nanoseconds = node.get_clock().now().nanoseconds
+    except Exception:
+        return None
+    if type(nanoseconds) is not int:
+        return None
+    return nanoseconds * 1e-9
 
 
 def _positive(value, default):
@@ -274,11 +313,17 @@ class LocalMotionFence:
 def bridge_local_fence(bridge) -> LocalMotionFence:
     """The bridge's fence, built from ``cfg["local_motion_fence"]`` on first use.
 
+    Keys missing there come from the bridge class's ``LOCAL_FENCE_LIMITS``
+    (its platforms' configured controller limits), then the module defaults.
+
     The first call also starts the bridge's 50 Hz fence watchdog.
     """
     fence = getattr(bridge, "_local_fence", None)
     if fence is None:
-        cfg = (getattr(bridge, "cfg", None) or {}).get("local_motion_fence") or {}
+        cfg = {
+            **(getattr(bridge, "LOCAL_FENCE_LIMITS", None) or {}),
+            **((getattr(bridge, "cfg", None) or {}).get("local_motion_fence") or {}),
+        }
         bounds = fence_bounds(
             cfg.get("max_speed_mps", DEFAULT_MAX_SPEED_MPS),
             cfg.get("deceleration_mps2", DEFAULT_DECELERATION_MPS2),
@@ -344,8 +389,19 @@ def local_fence_command(bridge, cmd, now: float | None = None):
     if now is None:
         now = time.monotonic()
     out = fence.limit(cmd, *_fence_inputs(bridge, fence), now)
-    fence.last_output = out
+    # Only a command the shared relay will publish may be re-capped later.
+    fence.last_output = out if _relay_open(bridge) else None
     return out
+
+
+def _relay_open(bridge) -> bool:
+    """The shared relay's own publication checks (adapters/runtime.py)."""
+    return (
+        bool(getattr(bridge, "_nav_execution_enabled", False))
+        and getattr(bridge, "nav_status", None) == "active"
+        and getattr(bridge, "pub_cmd", None) is not None
+        and not getattr(bridge, "_nav_route_blocked", False)
+    )
 
 
 def local_fence_tick(bridge, now: float | None = None) -> bool:
@@ -357,13 +413,11 @@ def local_fence_tick(bridge, now: float | None = None) -> bool:
     """
     fence = getattr(bridge, "_local_fence", None)
     last = getattr(fence, "last_output", None)
-    if (
-        last is None
-        or fence.path is None
-        or not getattr(bridge, "_nav_execution_enabled", False)
-        or getattr(bridge, "nav_status", None) != "active"
-        or getattr(bridge, "pub_cmd", None) is None
-    ):
+    if last is None or fence.path is None:
+        return False
+    if not _relay_open(bridge):
+        # A held or closed relay waits for a fresh controller command.
+        fence.last_output = None
         return False
     if now is None:
         now = time.monotonic()

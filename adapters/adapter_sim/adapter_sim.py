@@ -78,7 +78,9 @@ from adapters.local_motion_fence import (
     bridge_local_fence,
     local_fence_command,
     local_fence_tick,
+    newer_sample,
     odometry_speed,
+    ros_clock_seconds,
 )
 from adapters.route_progress import bridge_route_watchdog, route_progress_tick
 from adapters.tilt_guard import AttitudeSample, bridge_tilt_guard, roll_pitch_of
@@ -476,8 +478,15 @@ class RobotBridge(
             "yaw": yaw_of(p.orientation),
         }
         # The measured speed, for the local motion fence.
-        self._odom_speed = odometry_speed(msg)
-        self._odom_speed_at = time.monotonic()
+        speed = odometry_speed(msg)
+        if speed is not None:
+            self._local_speed = newer_sample(
+                getattr(self, "_local_speed", None),
+                (speed,),
+                stamp_seconds(getattr(msg, "header", None)),
+                ros_clock_seconds(self.node),
+                time.monotonic(),
+            )
 
     def _on_tf(self, msg: TFMessage) -> None:
         """Track only the continuous odometry-to-base transform."""
@@ -496,7 +505,14 @@ class RobotBridge(
                 "z": t.translation.z,
                 "yaw": yaw_of(t.rotation),
             }
-            self._odom_to_base_at = time.monotonic()
+            # Timed from its stamp, for the local motion fence.
+            self._local_pose = newer_sample(
+                getattr(self, "_local_pose", None),
+                (t.translation.x, t.translation.y),
+                stamp_seconds(stamped.header),
+                ros_clock_seconds(self.node),
+                time.monotonic(),
+            )
             # Kept apart from the pose, which robot_state reports as it is.
             self._odom_roll_pitch = roll_pitch_of(t.rotation)
             sample = PoseSample(
@@ -882,6 +898,7 @@ class RobotBridge(
                 self._show_route(generation, route)
                 self._reset_route_watchdog()
                 self.nav_status, self.mode = "active", "nav"
+            self._note_pending_splice(serial)
             future.add_done_callback(
                 lambda done: self._splice_response(
                     done, generation, token, serial, plan
@@ -924,7 +941,52 @@ class RobotBridge(
                 self._mark_nav_quiet_unknown(generation)
         self._finish_goal("failed", generation)
 
+    def _note_pending_splice(self, serial: int) -> None:
+        """Remember which goal splice ``serial`` replaces. Caller locks."""
+        if self._goal_handle is not None:
+            pending = dict(getattr(self, "_pending_splices", {}))
+            pending[serial] = self._goal_handle
+            self._pending_splices = pending
+
+    def _defer_superseded_result(self, future, generation, handle) -> bool:
+        """Hold the terminal of a goal a pending splice replaces. Caller locks.
+
+        Nav2 may deliver the preempted goal's result before the replacement's
+        acceptance; it is decided once the replacement is resolved.
+        """
+        if handle is not self._goal_handle or generation != self._goal_generation:
+            return False
+        pending = getattr(self, "_pending_splices", {})
+        if not any(previous is handle for previous in pending.values()):
+            return False
+        deferred = list(getattr(self, "_deferred_results", []))
+        deferred.append((future, generation, handle))
+        self._deferred_results = deferred
+        return True
+
+    def _resolve_pending_splice(self, serial: int) -> None:
+        """Release results no pending splice still holds back."""
+        with self._goal_lock:
+            pending = dict(getattr(self, "_pending_splices", {}))
+            pending.pop(serial, None)
+            self._pending_splices = pending
+            ready, waiting = [], []
+            for entry in getattr(self, "_deferred_results", []):
+                held = any(previous is entry[2] for previous in pending.values())
+                (waiting if held else ready).append(entry)
+            self._deferred_results = waiting
+            # A replaced goal is retired by now and settles silently; any
+            # other outcome (rejection, Stop, fence) is decided as usual.
+            for future, generation, handle in ready:
+                self._goal_result(future, generation, handle)
+
     def _splice_response(self, future, generation, token, serial, plan) -> None:
+        try:
+            self._settle_splice(future, generation, token, serial, plan)
+        finally:
+            self._resolve_pending_splice(serial)
+
+    def _settle_splice(self, future, generation, token, serial, plan) -> None:
         try:
             handle = future.result()
         except Exception as exc:
@@ -1025,23 +1087,26 @@ class RobotBridge(
             super()._on_nav_cmd_vel(local_fence_command(self, msg))
 
     def _local_motion_sample(self, frame):
-        """The odom -> base_link position, its speed and age; None if stale."""
+        """The odom -> base_link position, its speed and age; None if stale.
+
+        Ages count from each sample's stamp, so a late delivery is stale.
+        """
         name = str(frame or "").lstrip("/")
         if name not in {f"{self.id}/odom", str(self.navigation_frame).lstrip("/")}:
             return None
-        base = getattr(self, "_odom_to_base", None)
-        at = getattr(self, "_odom_to_base_at", None)
-        if base is None or at is None:
+        pose = getattr(self, "_local_pose", None)
+        if pose is None:
             return None
         now = time.monotonic()
-        age = now - at
+        age = now - pose.measured_at
         if age > POSE_STALE_S:
             return None
-        speed = getattr(self, "_odom_speed", None)
-        speed_at = getattr(self, "_odom_speed_at", None)
-        if speed_at is None or now - speed_at > POSE_STALE_S:
+        speed = getattr(self, "_local_speed", None)
+        if speed is not None and now - speed.measured_at <= POSE_STALE_S:
+            speed = speed.value[0]
+        else:
             speed = None
-        return (base["x"], base["y"]), speed, age
+        return pose.value, speed, age
 
     def local_motion_fence_watchdog(self) -> None:
         """50 Hz: re-cap the relayed command as the robot nears the boundary."""
@@ -1141,6 +1206,10 @@ class RobotBridge(
 
     def _goal_result(self, future, generation: int, handle=None) -> None:
         with self._goal_lock:
+            if handle is not None and self._defer_superseded_result(
+                future, generation, handle
+            ):
+                return
             if handle is not None and self._settle_retired_route_handle(handle):
                 # A watchdog already recorded this goal's failure and
                 # cancelled it. Its generation is still current, possibly
