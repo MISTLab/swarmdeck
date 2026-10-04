@@ -1435,7 +1435,7 @@ class ArgosBridge(Node):
         if _read_flag(sock):
             self._read_camera(sock, robot, ticks_per_second, tick)
         if _read_flag(sock):
-            self._read_flight(sock, robot)
+            self._read_flight(sock, robot, seconds)
         return robot_id
 
     def _read_ground_truth(self, sock, robot: RobotInterface, stamp) -> None:
@@ -1493,14 +1493,14 @@ class ArgosBridge(Node):
         imu.orientation_covariance[0] = -1.0
         robot.pub_imu.publish(imu)
 
-    def _read_flight(self, sock, robot: RobotInterface) -> None:
+    def _read_flight(self, sock, robot: RobotInterface, seconds: float) -> None:
         colliding, armed = struct.unpack("<BB", recv_exact(sock, 2))
         if colliding and not getattr(robot, "_event_colliding", False):
             emit_event(
                 "safety",
                 robot.id,
                 {"type": "collision", "cause": "unknown"},
-                self.get_clock().now().nanoseconds / 1e9,
+                seconds,
             )
         robot._event_colliding = bool(colliding)
         robot.pub_collision.publish(Bool(data=bool(colliding)))

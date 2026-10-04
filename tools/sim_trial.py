@@ -611,7 +611,8 @@ def drone_departure_separation(run: Path, start: dict, rows, to_sim) -> dict:
 def extract_exploration_events(run: Path) -> dict:
     """Archive native events once per identity; fail closed on corrupt evidence.
 
-    Only an unterminated JSON record at physical EOF may be a truncated tail.
+    Only an incomplete final event-bearing line may be a truncated tail.
+    Docker may append a newline and shutdown logs after that partial record.
     A schema-invalid record, conflicting duplicate or corrupt middle always fails.
     """
     output = run / "exploration_events.jsonl"
@@ -627,21 +628,28 @@ def extract_exploration_events(run: Path) -> dict:
         warning_count += 1
         warnings.warn(f"truncated exploration event tail in {path.name}", stacklevel=3)
 
+    def event_lines(stream):
+        # One-record lookahead identifies the final event even if ordinary
+        # shutdown messages follow it. Do not retain the whole container log.
+        pending = None
+        for raw_line in stream:
+            offset = raw_line.find(EVENT_PREFIX.encode())
+            if offset >= 0:
+                if pending is not None:
+                    yield pending, False
+                pending = raw_line[offset:].rstrip(b"\r\n")
+        if pending is not None:
+            yield pending, True
+
     for path in sorted((run / "logs").glob("*.log")):
         if not path.resolve().is_relative_to(run.resolve()):
             raise ValueError(f"exploration log escapes run: {path}")
         with path.open("rb") as stream:
-            for raw_line in stream:
-                offset = raw_line.find(EVENT_PREFIX.encode())
-                if offset < 0:
-                    continue
+            for raw_line, is_last_event in event_lines(stream):
                 try:
-                    line = raw_line[offset:].decode("utf-8")
+                    line = raw_line.decode("utf-8")
                 except UnicodeDecodeError as exc:
-                    if (
-                        not raw_line.endswith(b"\n")
-                        and exc.reason == "unexpected end of data"
-                    ):
+                    if is_last_event and exc.reason == "unexpected end of data":
                         truncated(path)
                         continue
                     raise ValueError(
@@ -669,7 +677,7 @@ def extract_exploration_events(run: Path) -> dict:
                             and suffix in (".", "e", "E", "e+", "e-", "E+", "E-")
                         )
                     )
-                    if not line.endswith("\n") and incomplete:
+                    if is_last_event and incomplete:
                         truncated(path)
                         continue
                     raise ValueError(
@@ -1488,8 +1496,6 @@ class Trial:
                     check=False,
                 )
 
-        extract_exploration_events(self.run)
-
         def evidence_lines():
             for path in sorted(logs.glob("*.log")):
                 with path.open(errors="replace") as stream:
@@ -1503,6 +1509,8 @@ class Trial:
         mgg = logs / f"{self.container('mgg')}.log"
         if mgg.exists():
             shutil.copy2(mgg, self.run / "mgg.log")
+        # Fail loudly only after preserving the independent run evidence.
+        extract_exploration_events(self.run)
 
     def teardown(self):
         if self.args.keep_stack and self.teardown_reason is None:

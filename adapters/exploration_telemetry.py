@@ -15,6 +15,8 @@ import uuid
 
 EVENT_PREFIX = "SDEVT1 "
 MAX_EVENT_BYTES = 16 * 1024
+# Leave room for ROS/launch prefixes and the newline before Docker chunks logs.
+MAX_TRANSPORT_EVENT_BYTES = MAX_EVENT_BYTES - 1024
 _LOCK = threading.RLock()
 _BOOT = uuid.uuid4().hex
 _PID = os.getpid()
@@ -220,7 +222,12 @@ def emit_event(kind: str, robot_id: str, payload: dict, stamp: float | None) -> 
                 payload=payload,
             )
         )
-        sys.stdout.write(EVENT_PREFIX + _json(event) + "\n")
+        line = EVENT_PREFIX + _json(event)
+        _require(
+            len(line.encode("utf-8")) <= MAX_TRANSPORT_EVENT_BYTES,
+            "event exceeds 15360-byte log transport budget",
+        )
+        sys.stdout.write(line + "\n")
         sys.stdout.flush()
         _SEQ += 1
         for capture in _CAPTURES:

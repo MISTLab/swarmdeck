@@ -2378,10 +2378,11 @@ def test_archive_extracts_events_and_reports_truncated_tail(tmp_path):
         'SDEVT1 {"extra":"'.encode() + b"\xf0\x9f",
     ],
 )
-def test_archive_counts_incomplete_json_and_utf8_tail(tmp_path, tail):
+@pytest.mark.parametrize("ending", [b"", b"\n", b"\nordinary shutdown log\n"])
+def test_archive_counts_incomplete_json_and_utf8_tail(tmp_path, tail, ending):
     logs = tmp_path / "logs"
     logs.mkdir()
-    (logs / "a.log").write_bytes(_event_line().encode() + tail)
+    (logs / "a.log").write_bytes(_event_line().encode() + tail + ending)
     with pytest.warns(UserWarning, match="truncated"):
         stats = sim_trial.extract_exploration_events(tmp_path)
     assert stats == {"event_count": 1, "warning_count": 1}
@@ -2408,3 +2409,30 @@ def test_archive_rejects_escaping_log_symlink(tmp_path):
     (logs / "escape.log").symlink_to(outside)
     with pytest.raises(ValueError, match="escapes"):
         sim_trial.extract_exploration_events(run)
+
+
+def test_save_logs_preserves_other_evidence_when_event_extraction_fails(
+    tmp_path, monkeypatch
+):
+    trial = sim_trial.Trial.__new__(sim_trial.Trial)
+    trial.run = tmp_path
+    trial.project = "test"
+    trial.docker = lambda *args, **kwargs: "test-mgg-1"
+    trial.container = lambda role: "test-mgg-1"
+    command = {"kind": "operator_command", "type": "drive", "command_id": "teleop"}
+    log = "[operator-command] " + json.dumps(command) + "\nSDEVT1 invalid\n"
+
+    def save_fake_logs(args, *, stdout, **kwargs):
+        assert args == ["docker", "logs", "--timestamps", "test-mgg-1"]
+        stdout.write(log)
+
+    monkeypatch.setattr(sim_trial.subprocess, "run", save_fake_logs)
+    with pytest.raises(ValueError):
+        trial.save_logs()
+    assert (
+        json.loads((tmp_path / "commands.jsonl").read_text())["command_id"] == "teleop"
+    )
+    assert (tmp_path / "obstacle_cells.jsonl").exists()
+    assert json.loads((tmp_path / "obstacle_cells_stats.json").read_text())
+    assert (tmp_path / "mgg.log").read_text() == log
+    assert not (tmp_path / "exploration_events.jsonl").exists()

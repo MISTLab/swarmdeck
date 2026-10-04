@@ -162,14 +162,21 @@ def test_tilt_and_collision_emit_safety(sim_module, monkeypatch):
     monkeypatch.setattr(bridge_module, "Bool", lambda **kw: NS(**kw), raising=False)
     robot = NS(id="r", pub_collision=Mock(), pub_armed=Mock())
     node = bridge_module.ArgosBridge.__new__(bridge_module.ArgosBridge)
-    node.get_clock = lambda: NS(now=lambda: NS(nanoseconds=1_000_000_000))
+    node.get_clock = lambda: NS(now=lambda: NS(nanoseconds=1_790_000_000_000_000_000))
+    node._robot = lambda robot_id: robot
+    node._read_ground_truth = lambda *args: None
     ground = NS(id="ground", _tilt_retreat=None)
     with capture_events() as captured:
         sim_module.RobotBridge._begin_tilt_retreat(ground, 1)
-        node._read_flight(NS(recv=io.BytesIO(b"\x01\x01").read), robot)
-        node._read_flight(NS(recv=io.BytesIO(b"\x01\x01").read), robot)
+        # Robot ID, five absent sensor blocks, then the flight block.
+        packet = b"\x01r" + b"\x00" * 5 + b"\x01\x01\x01"
+        node._read_robot(
+            NS(recv=io.BytesIO(packet).read), None, 100, seconds=12.5, tick=1250
+        )
+        node._read_flight(NS(recv=io.BytesIO(b"\x01\x01").read), robot, seconds=12.5)
     assert [e["payload"]["type"] for e in captured] == ["tilt", "collision"]
     assert all(e["payload"]["cause"] == "unknown" for e in captured)
+    assert captured[1]["stamp"] == 12.5
 
 
 def test_speculative_finish_does_not_end_flown_goal():
@@ -267,7 +274,7 @@ def test_mesh_full_fleet_is_bounded_and_preserves_all_counters(capsys):
     with capture_events() as captured:
         relay._emit_counters(1.0)
     lines = capsys.readouterr().out.splitlines()
-    assert lines and all(len(line.encode()) <= 16384 for line in lines)
+    assert lines and all(len(line.encode()) <= 15360 for line in lines)
     restored = {}
     for event in captured:
         src = event["robot_id"]
@@ -340,3 +347,47 @@ def test_c4a_rejects_invalid_canonical_values(kind, field, value):
     event["payload"][field] = value
     with pytest.raises(ValueError):
         validate_event(event)
+
+
+def test_emit_reserves_transport_headroom_but_parser_accepts_contract_limit(capsys):
+    event = envelope()
+    event["payload"]["reason"] = "x" * 15400
+    line = EVENT_PREFIX + json.dumps(event, separators=(",", ":"))
+    assert 15360 < len(line.encode()) <= 16384
+    assert parse_event_line(line) == event
+    with pytest.raises(ValueError, match="transport"):
+        emit_event("goal", "r", event["payload"], 1.0)
+    assert capsys.readouterr().out == ""
+    event["payload"]["reason"] = "x" * 15000
+    emit_event("goal", "r", event["payload"], 1.0)
+    emitted = capsys.readouterr().out
+    assert len(emitted.encode()) + 1023 <= 16384
+    assert parse_event_line(emitted)["payload"] == event["payload"]
+
+
+def test_mesh_fragments_at_transport_budget_not_consumer_limit(capsys):
+    module = _relay_module()
+    relay = module.MeshRelay.__new__(module.MeshRelay)
+    relay.robot_ids = ["r"]
+    counters = {
+        "r": {
+            "peer": {
+                channel: {"offered_bytes": 1, "extra": "x" * 7600}
+                for channel in ("a", "b")
+            }
+        }
+    }
+    relay.gate = NS(counters=lambda: counters)
+    event = envelope("mesh", counters)
+    assert (
+        15360
+        < len((EVENT_PREFIX + json.dumps(event, separators=(",", ":"))).encode())
+        < 16384
+    )
+    with capture_events() as captured:
+        relay._emit_counters(1.0)
+    assert len(captured) == 2
+    assert [list(e["payload"]["r"]["peer"]) for e in captured] == [["a"], ["b"]]
+    assert all(
+        len(line.encode()) <= 15360 for line in capsys.readouterr().out.splitlines()
+    )

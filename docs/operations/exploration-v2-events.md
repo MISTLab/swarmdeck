@@ -3,7 +3,10 @@
 Native telemetry is a stdout log line: `SDEVT1 ` followed by compact JSON.
 ROS and Docker prefixes may precede it. The prefix plus JSON is at most
 16,384 UTF-8 bytes (excluding the newline). Oversize and nonfinite events
-are errors; nothing is truncated. No free-text planner log scraping is used.
+are errors; nothing is truncated. Python and C++ producers use a stricter
+15,360-byte transport budget, reserving 1,024 bytes for ROS/launch prefixes
+and the newline before Docker's 16 KiB log splitting. Consumers still accept
+16,384-byte events. No free-text planner log scraping is used.
 
 ```json
 {"v":1,"kind":"goal","robot_id":"robot_0","stamp":null,"wall":1791028800.0,"boot":"123456781234423482341234567890ab","seq":0,"payload":{"goal_id":7,"phase":"started","reason":"accepted"}}
@@ -35,7 +38,8 @@ are errors; nothing is truncated. No free-text planner log scraping is used.
 | `mesh` | Cumulative `MeshGate.counters()` nesting: `{source:{destination:{channel:stats}}}`. Once per simulated second per source, with `robot_id=source`. |
 
 Adapter events use a null stamp rather than mistaking a hardware ROS clock
-for simulation time. The simulated collision and mesh producers use sim time.
+for simulation time. Collision events use the decoded ARGoS tick time, not
+the bridge node's system clock; mesh events use snapshot sim time.
 Goal events are not coupled to rate-limited timing text. A speculative route
 that never flew does not terminate the active goal. Handover admission closes
 its superseded legacy goal and starts the newly accepted generation.
@@ -43,7 +47,7 @@ its superseded legacy goal and starts the newly accepted generation.
 Mesh counters contain `offered_bytes`, `delivered_bytes`, `offered_msgs`,
 `delivered_msgs`, and `drops` (`disconnected`, `stale`, `budget`, `oversize`).
 Per-source events split further by destination, then channel, only when needed
-to fit the hard byte limit. Every fragment keeps the same nesting and stamp;
+to fit the producer transport budget. Every fragment keeps the same nesting and stamp;
 merge disjoint branches at that stamp. A single oversize unit raises, never
 silently disappears. Counters are cumulative, not deltas. A new accepted epoch
 allows a new emission even after simulation rewind; ignored snapshots do not.
@@ -75,10 +79,13 @@ integers, and map revisions are nonnegative integers.
 Both it and `tools/sim_trial.py analyze RUN` extract `logs/*.log` into
 `exploration_events.jsonl`, deduplicating identical identities. A conflicting
 duplicate, schema failure, nonfinite value, oversize record, or corrupt middle
-record fails extraction. An incomplete JSON record at physical EOF without a
-newline is counted and warned; `exploration_events_stats.json` records
+record fails extraction. An incomplete JSON/UTF-8 record on the final
+event-bearing line of each file is counted and warned, even when Docker adds
+a newline or ordinary shutdown logs follow; `exploration_events_stats.json` records
 `event_count` and `warning_count`. Consumers must not treat incomplete evidence
 as passing metrics. Corruption does not leave a previous extraction in place.
+`save_logs` preserves commands, obstacle evidence, and the MGG log copy before
+extracting events, so an extraction error does not discard that evidence.
 
 Replay export, chronological merging (including wall-to-sim conversion), and
 scoring belong to Tasks 6b and 7, not this module. Canonical exporter module:
