@@ -441,6 +441,66 @@ def test_a_scouting_route_into_a_wall_at_hand_is_refused_unflown(
     assert ("ego",) not in [c.args for c in bridge._publish_source.call_args_list]
 
 
+def l_corner_walls():
+    """An L corridor's inner corner: its wall along +x at y 3 up to x 8.5,
+    then along +y at x 8.5, both seen floor to ceiling."""
+    zs = np.arange(0.0, 3.5, 0.1)
+    xs, z1 = np.meshgrid(np.arange(-2.0, 8.5, 0.1), zs)
+    ys, z2 = np.meshgrid(np.arange(3.0, 12.0, 0.1), zs)
+    return np.vstack(
+        [
+            np.column_stack([xs.ravel(), np.full(xs.size, 3.0), z1.ravel()]),
+            np.column_stack([np.full(ys.size, 8.5), ys.ravel(), z2.ravel()]),
+        ]
+    )
+
+
+def test_selector_l_corner(drone_module, sim_module, monkeypatch):
+    """Exploration v2 answers a viewpoint as [pose, viewpoint]. Round an L
+    corner that chord runs through the inner corner's wall: it is cut a
+    metre before the wall, or refused unflown when that leaves under a
+    metre, never assumed reachable; an early handover is checked the same
+    and a refused one leaves the route under way to fly on."""
+    from adapters.drone_clearance import first_wall_crossing
+    from adapters.test.test_drone_continuity import continuity_rig
+
+    rig = continuity_rig(drone_module, sim_module, monkeypatch)
+    bridge = rig.bridge
+    bridge.obstacles.add_points(l_corner_walls(), (6.0, 0.0, 1.3))
+    rig.fly(6.0, y=0.0)
+    start, viewpoint = (6.0, 0.0, 1.3), (10.0, 8.0, 1.3)
+    generation = bridge.follow_path(scouting_route(start, viewpoint))
+    assert bridge.nav_status == "active"
+    route = bridge._goal_handle
+    final = route.waypoints[-1]
+    wall = first_wall_crossing(
+        (start, viewpoint),
+        bridge.obstacles,
+        touch_m=bridge.flight_config.pass_clearance_m,
+    )
+    cut_distance_before_wall = wall - math.dist(start, final)
+    assert cut_distance_before_wall == pytest.approx(1.0, abs=0.1)
+    # The selector invalidated the goal while the drone slowed for the
+    # corner: the next one, from beside the inner wall, is asked for early
+    # and leaves under a metre once cut.
+    rig.ego(10, "EXEC_TRAJ")
+    rig.fly(6.5, speed=0.1, y=1.3)
+    assert bridge.lookahead_route() is None
+    assert bridge.lookahead_route(early=True) is route
+    goals = len(rig.goals())
+    short_route_refused = (
+        bridge.follow_path(
+            scouting_route((6.5, 1.3, 1.3), viewpoint),
+            expected_generation=generation,
+            continues=route,
+        )
+        is False
+    )
+    short_route_flown = len(rig.goals()) > goals or bridge._goal_handle is not route
+    assert short_route_refused and not short_route_flown
+    assert bridge.nav_status == "active" and rig.cancels() == [] and not rig.held()
+
+
 def banned_at(bridge, point, age_s=1.0):
     """An occupied start `age_s` ago at `point` (diag-drone4 §5 D5)."""
     bridge._occupied_start_ban = (point, time.monotonic() - age_s)

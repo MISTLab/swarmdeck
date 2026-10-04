@@ -2710,21 +2710,25 @@ class DroneBridge(RobotBridge):
     def _pending_occupied_start(self) -> bool:
         return self._ego_state == "OCCUPIED_START" and self._ego_goal_current()
 
-    def lookahead_route(self) -> EgoRoute | None:
+    def lookahead_route(self, early: bool = False) -> EgoRoute | None:
         """The scouting route under way, when the next route is due now
         (lane drone-smooth); None otherwise. Due once per route: on its
         final goal, EGO executing that goal (ordered commands), the drone
         moving (fresh odometry, at least EGO_SETTLED_MPS) and within
         lookahead_distance_m of the goal at its speed, no retreat under
         way and EGO up under the route's generation. Exploration asks MGG
-        then and hands the answer back as follow_path(continues=)."""
+        then and hands the answer back as follow_path(continues=).
+
+        `early` (exploration v2: the viewpoint selector invalidated the
+        goal under way) skips only the final-goal, minimum-speed and
+        distance triggers; without fresh odometry it is still not due."""
         with self._goal_lock:
             route = self._goal_handle
             if (
                 not isinstance(route, EgoRoute)
                 or not route.scouting
                 or route.lookahead_requested
-                or not route.is_final()
+                or (not early and not route.is_final())
                 or self.nav_status != "active"
                 or self._route_objective != "explore"
                 or self._retreat.active
@@ -2740,18 +2744,23 @@ class DroneBridge(RobotBridge):
             ):
                 return None
             speed = self._speed_mps(now)
-            if speed is None or speed < EGO_SETTLED_MPS:
+            if speed is None or (not early and speed < EGO_SETTLED_MPS):
                 return None
             pose = self.map_pose()
             left = math.dist((pose["x"], pose["y"], pose.get("z", 0.0)), route.target())
             reach = lookahead_distance_m(speed)
-            if left > reach:
+            if not early and left > reach:
                 return None
             route.lookahead_requested = True
             self._route_counters["lookahead_requests"] += 1
             self.node.get_logger().info(
                 f"[{self.id}] next route asked for {left:.2f} m before the end "
-                f"of this one at {speed:.2f} m/s (lookahead {reach:.2f} m)"
+                f"of this one at {speed:.2f} m/s "
+                + (
+                    "(early: the selector invalidated its goal)"
+                    if early
+                    else f"(lookahead {reach:.2f} m)"
+                )
             )
             return route
 

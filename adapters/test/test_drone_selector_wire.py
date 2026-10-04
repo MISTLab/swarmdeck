@@ -35,6 +35,10 @@ class IdentifiedPath:
     pass
 
 
+class LocalPlannerStatus:
+    pass
+
+
 @pytest.fixture
 def selector_rig(drone_module, sim_module, monkeypatch):
     rig = continuity_rig(drone_module, sim_module, monkeypatch)
@@ -42,7 +46,11 @@ def selector_rig(drone_module, sim_module, monkeypatch):
     monkeypatch.setitem(
         sys.modules, "mgg_msgs.srv", NS(PciIdentifiedTrigger=PciIdentifiedTrigger)
     )
-    monkeypatch.setitem(sys.modules, "mgg_msgs.msg", NS(IdentifiedPath=IdentifiedPath))
+    monkeypatch.setitem(
+        sys.modules,
+        "mgg_msgs.msg",
+        NS(IdentifiedPath=IdentifiedPath, LocalPlannerStatus=LocalPlannerStatus),
+    )
     clients, types, subscriptions = {}, {}, {}
 
     def client(kind, name):
