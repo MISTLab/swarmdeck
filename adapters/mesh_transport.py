@@ -80,8 +80,12 @@ class MeshGate:
     """Per directional pair byte budgets shared by every channel.
 
     A pair's credit starts at 0 and accrues ``rate_mbps * 125000`` bytes per
-    simulated second between consecutive snapshots of one epoch, capped at
-    one second of the current rate. A new epoch or a disconnect clears it.
+    simulated second between consecutive fresh snapshots of one epoch,
+    capped at one second of the current rate. A new epoch, a disconnect or
+    stale connectivity clears it: after a stale interval (a delivery refused
+    as ``stale``, or snapshots more than :data:`SIM_STALE_S` simulated or
+    :data:`WALL_STALE_S` wall seconds apart) the first fresh snapshot starts
+    every pair at 0 again.
     A message is delivered whole or dropped with one of
     :data:`DROP_REASONS`; nothing is queued. Unknown robot IDs are rejected
     and not counted. Self delivery is always allowed, uncharged and
@@ -95,6 +99,9 @@ class MeshGate:
         self.snapshot: dict | None = None
         self.received_wall_s: float | None = None
         self._credit: dict[tuple[str, str], float] = {}
+        # Set when connectivity went stale: the next snapshot is no accrual
+        # baseline for the one before it.
+        self._stale = False
         self._counters: dict = {}
 
     def update(self, snapshot: dict, wall_s: float) -> None:
@@ -109,9 +116,15 @@ class MeshGate:
                 return
             if epoch == current["epoch"] and tick <= current["tick"]:
                 return
-        new_epoch = current is None or epoch != current["epoch"]
+        restart = (
+            current is None
+            or epoch != current["epoch"]
+            or self._stale
+            or sim_s - float(current["sim_s"]) > SIM_STALE_S
+            or not 0.0 <= float(wall_s) - self.received_wall_s <= WALL_STALE_S
+        )
         routes = _route_table(snapshot)
-        previous = {} if new_epoch else _route_table(current)
+        previous = {} if restart else _route_table(current)
         credit = {}
         for source in self.robot_ids:
             for destination in self.robot_ids:
@@ -131,6 +144,7 @@ class MeshGate:
                     )
                 credit[pair] = min(value, rate * BYTES_PER_MBPS_S)
         self._credit = credit
+        self._stale = False
         self.snapshot = snapshot
         self.received_wall_s = float(wall_s)
 
@@ -177,6 +191,8 @@ class MeshGate:
     def _drop_reason(self, source, destination, nbytes, sim_s, wall_s):
         pair = (source, destination)
         if not _is_current(self.snapshot, sim_s, wall_s, self.received_wall_s):
+            self._credit.clear()
+            self._stale = True
             return "stale"
         route = fresh_route(
             self.snapshot, source, destination, sim_s, wall_s, self.received_wall_s

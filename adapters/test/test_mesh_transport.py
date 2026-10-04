@@ -146,7 +146,9 @@ def test_stale_rewind_and_duplicate_tick():
     assert not gate.allow("A", "B", 1, "peer_poses", 2.001, 1)
     assert not gate.allow("A", "B", 1, "peer_poses", 1, 3.001)
     assert stats(gate)["drops"] == {"stale": 2}
-    assert gate.allow("A", "B", 250000, "peer_poses", 2.0, 3.0)
+    # Stale connectivity keeps no credit, even if the clocks look fresh again.
+    assert not gate.allow("A", "B", 1, "peer_poses", 2.0, 3.0)
+    assert stats(gate)["drops"] == {"stale": 2, "budget": 1}
 
     # A clock rewound behind the snapshot is stale too.
     assert not gate.allow("A", "B", 1, "peer_poses", -0.001, 1)
@@ -162,6 +164,43 @@ def test_stale_rewind_and_duplicate_tick():
     gate = MeshGate(["A", "B"])
     assert not gate.allow("A", "B", 0, "peer_poses", 0, 0)
     assert stats(gate)["drops"] == {"stale": 1}
+
+
+@pytest.mark.parametrize(
+    "stale_at", [(1.0, 3.001), (2.001, 1.0)], ids=["wall_age", "sim_age"]
+)
+def test_stale_rejection_drops_credit_and_recovery_starts_at_zero(stale_at):
+    gate = two_mbps_gate()
+    assert not gate.allow("A", "B", 1, "peer_poses", *stale_at)
+    assert stats(gate)["drops"] == {"stale": 1}
+
+    # The first fresh snapshot after the stale rejection brings no credit,
+    # neither what was held nor any accrued across the stale interval.
+    gate.update(snapshot(tick=101, sim_s=1.01), 3.01)
+    assert not gate.allow("A", "B", 1, "peer_poses", 1.01, 3.01)
+    assert stats(gate)["drops"] == {"stale": 1, "budget": 1}
+
+    # Only the next fresh interval accrues: 0.5 s at 2 Mbps.
+    gate.update(snapshot(tick=151, sim_s=1.51), 3.51)
+    assert gate.allow("A", "B", 125000, "peer_poses", 1.51, 3.51)
+    assert not gate.allow("A", "B", 1, "peer_poses", 1.51, 3.51)
+
+
+@pytest.mark.parametrize(
+    "late", [(101, 1.01, 3.01), (250, 2.5, 1.5)], ids=["wall_gap", "sim_gap"]
+)
+def test_stale_gap_between_snapshots_drops_credit_without_a_delivery(late):
+    """Snapshots more than 2 s of wall time, or 1 simulated second, apart
+    are a stale interval even when nothing was sent during it."""
+    tick, sim_s, wall_s = late
+    gate = two_mbps_gate()
+    gate.update(snapshot(tick=tick, sim_s=sim_s), wall_s)
+    assert not gate.allow("A", "B", 1, "peer_poses", sim_s, wall_s)
+    assert stats(gate)["drops"] == {"budget": 1}
+
+    gate.update(snapshot(tick=tick + 50, sim_s=sim_s + 0.5), wall_s + 0.5)
+    assert gate.allow("A", "B", 125000, "peer_poses", sim_s + 0.5, wall_s + 0.5)
+    assert not gate.allow("A", "B", 1, "peer_poses", sim_s + 0.5, wall_s + 0.5)
 
 
 def test_rate_drop_clamps_credit_to_one_second():

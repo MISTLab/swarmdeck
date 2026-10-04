@@ -208,6 +208,17 @@ def test_relay_fails_closed_without_fresh_connectivity_and_keeps_no_queue(mesh):
     drops = mesh.relay.gate.counters()["robot_0"]["robot_1"]["peer_poses"]["drops"]
     assert drops == {"stale": 2, "disconnected": 1}
 
+    # Fresh routes again: no credit survives the stale interval, so the
+    # first message after recovery is dropped, and the next interval pays.
+    mesh.advance(4.7, connectivity(1, 470, link))
+    mesh.send("robot_0", "peer_poses", "right after recovery")
+    assert mesh.received[("robot_1", "peer_poses")] == [sent]
+    mesh.advance(5.2, connectivity(1, 520, link))
+    later = mesh.send("robot_0", "peer_poses", "after a fresh interval")
+    assert mesh.received[("robot_1", "peer_poses")] == [sent, later]
+    drops = mesh.relay.gate.counters()["robot_0"]["robot_1"]["peer_poses"]["drops"]
+    assert drops == {"stale": 2, "disconnected": 1, "budget": 1}
+
 
 def _mesh_relay_actions():
     """session.launch.py's mesh_relay_actions, without the launch package."""
