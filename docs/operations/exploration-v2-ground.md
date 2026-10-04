@@ -95,13 +95,11 @@ behavior tree or recovery server.
 - `adapters` stays a namespace package everywhere: never add
   `adapters/__init__.py`.
 
-**Temporary MGG pin.** `Dockerfile.mgg`, `Dockerfile.sim` and
+**Acceptance MGG pin.** `Dockerfile.mgg`, `Dockerfile.sim` and
 `Dockerfile.robot-ros2` pin `MGG_REV` to
-`e4903d3c23f97634c585b91ee961b2a7a5b32c1b`. That SHA is on the MGG lane
-branch `ev2-p1a` and includes the local planner, its messages and the
-guidance (phase 1a Tasks 5 and 6). The pin is temporary: phase 1a Task 13
-replaces it with the merged `ros2` SHA before acceptance. The images build
-only once that lane SHA is on GitHub.
+`cc5bbc99386c3bda9da516afa8aa9c3e9a0eef8e`, the head of the MISTLab/MGGPlanner
+branch `exploration-v2` (phases 0 and 1a, including the whole-branch fixes).
+Phase 1a Task 13 moves it to the merged `ros2` SHA once acceptance passes.
 
 ### Image smoke test
 
