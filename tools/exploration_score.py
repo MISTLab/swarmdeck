@@ -642,6 +642,16 @@ def score_run(run: Path, *, evidence_mode: Literal["trial", "il3"] = "trial") ->
             robots={},
             maps=maps,
         )
+    # Logs continue before/after the recorder's trial window. Discard those
+    # null-stamped events before strict clock conversion; an unmappable event
+    # inside the window still fails rather than certifying partial metrics.
+    wall_lower = start.get("wall_s", -math.inf)
+    wall_upper = end.get("wall_s", math.inf)
+    events = [
+        e
+        for e in events
+        if e["stamp"] is not None or wall_lower <= e["wall"] <= wall_upper
+    ]
     events = [
         e
         for e in replay_order(events, wall_to_sim_strict(pairs))

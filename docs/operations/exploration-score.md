@@ -21,8 +21,10 @@ a complete capture does not mean every metric is available.
 ## Evidence and identities
 
 Native C4 events come from `exploration_events.jsonl`, ordered using the replay
-exporter's simulated-time ordering and wall→sim interpolation. Malformed,
-duplicate, unplaceable or truncated input cannot certify metrics. Extraction
+exporter's simulated-time ordering and wall→sim interpolation. Null-stamped
+events outside the recorded trial wall-time window are ignored before clock
+conversion. In-window unplaceable events still fail closed. Malformed,
+duplicate or truncated input cannot certify metrics. Extraction
 warnings invalidate the native score. Native plan/selector/status payloads are
 validated; optional fields are not required. Request boundaries delimit motion
 windows. Delayed events retain their original session and cannot complete a new
@@ -45,9 +47,13 @@ report's planar, same-time and flight-specific metrics remain unchanged.
   IDs, geometry chunks, SDPG products, and recorder snapshots. All product/chunk
   hashes are checked. Source poses place chunks into their component; recorded
   world calibration and `T_component_navigation` place that component in world.
-  Missing source provenance, matching planner grid, or placement gives null.
-  Archived grids reuse `parse_sdpg` and its floor/free-space test. A snapshot
-  grid of another revision is never substituted. Gain across multiple planner
+  Missing source provenance, floor reference, or placement gives null.
+  Archived grids reuse `parse_sdpg` and its floor/free-space test. When a
+  snapshot's matching grid was not retained (the normal baseline capture),
+  its component-digest `.npy` floor points supply the 20 cm floor-height
+  reference: the recorder generated these from that snapshot's index-coherent
+  grid. Arrays must be finite Nx3 data and are loaded without pickle. A grid
+  of another revision is never substituted. Gain across multiple planner
   sessions is deliberately not assigned to individual sessions.
 - Aerial `aerial_footprint_m2` and `aerial_volume_m3` count attributed observed
   endpoint columns/voxels at 20 cm, not certified traversable ground or carved
@@ -57,10 +63,14 @@ report's planar, same-time and flight-specific metrics remain unchanged.
   no new certificate input schema is defined here.
 - `revisit_first_visit_60s` is always a proxy: fraction of position samples in a
   4 m XY cell first visited strictly more than 60 s earlier. No coverage claim.
-- `start_departure_s`: first sample of a run continuously **more than 4 m planar**
-  from the first sample for at least 60 s, relative to the first sample. A cell
-  crossing or brief exit is not departure. Gaps over 2 s break trial persistence.
-  `first_exit_s` is only a diagnostic and must not be used for acceptance.
+- `start_departure_s`: first sample of a persistent exit continuously **more
+  than 4 m planar** from the scored window's first sample for at least 60 s,
+  relative to that first sample. Single-session runs use the trial window.
+  With multiple identified sessions, each window begins at its first request
+  (or first event if no request was captured) and ends before the next session;
+  both the origin and elapsed time reset to that session's first position sample.
+  A cell crossing or brief exit is not departure. Gaps over 2 s break trial
+  persistence. `first_exit_s` is only a diagnostic, not an acceptance metric.
 - `drone_lead`: largest drone 3-D displacement from its own start / best ground
   displacement from its own start, over the session window. `drone_lead_600s`
   uses its first 600 simulated seconds and is unknown on shorter recordings.

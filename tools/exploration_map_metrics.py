@@ -116,7 +116,7 @@ def archive_files(run):
                                 if (
                                     len(parts) < 3
                                     or PurePosixPath(target).is_absolute()
-                                    or "\\\\" in target
+                                    or "\\" in target
                                 ):
                                     raise ValueError(f"unsafe archive link: {name}")
                                 target = posixpath.normpath(
@@ -210,6 +210,30 @@ def _own_points(source, robot, peer, files, component):
     return np.concatenate(points) if points else np.empty((0, 3))
 
 
+def _floor_height_mask(points, floor, resolution):
+    """Match XY columns and heights in arrays, without a per-endpoint loop."""
+    import numpy as np
+
+    if not len(floor):
+        return np.zeros(len(points), dtype=bool)
+    key_type = np.dtype([("x", np.int64), ("y", np.int64)])
+
+    def keys(cloud):
+        xy = np.ascontiguousarray(np.floor(cloud[:, :2] / resolution), dtype=np.int64)
+        return xy.view(key_type).reshape(-1)
+
+    floor_keys, point_keys = keys(floor), keys(points)
+    order = np.argsort(floor_keys, kind="stable")
+    sorted_keys = floor_keys[order]
+    positions = np.searchsorted(sorted_keys, point_keys, side="right") - 1
+    indices = positions.clip(0)
+    return (
+        (positions >= 0)
+        & (sorted_keys[indices] == point_keys)
+        & (np.abs(points[:, 2] - floor[order[indices], 2]) <= resolution)
+    )
+
+
 def _snapshot_cells(directory, start, robot, peer, files, planner):
     from tools.sim_trial import world_from_component
     import numpy as np
@@ -252,33 +276,31 @@ def _snapshot_cells(directory, start, robot, peer, files, planner):
         wanted = artifact["planner"]["sha256"]
         archived_grid = planner.get(wanted)
         raw_grid = checked_bytes(archived_grid, wanted) if archived_grid else None
-        if raw_grid is None:
-            # --keep-grids snapshots name SDPGs by component digest.
-            digest = hashlib.sha256(component.encode()).hexdigest()[:16]
-            saved = root / f"{digest}.sdpg.gz"
-            if not saved.exists():
-                return None
+        digest = hashlib.sha256(component.encode()).hexdigest()[:16]
+        saved = root / f"{digest}.sdpg.gz"
+        if raw_grid is None and saved.exists():
             with gzip.open(saved, "rb") as stream:
                 raw_grid = stream.read()
-        if hashlib.sha256(raw_grid).hexdigest() != wanted:
-            raise ValueError("snapshot planner hash mismatch")
-        metadata, _, free, surfaces = grids.parse_sdpg(raw_grid)
-        resolution = float(metadata["resolution_m"])
-        floor = grids.floor_points(surfaces, free, resolution)
+        if raw_grid is not None:
+            if hashlib.sha256(raw_grid).hexdigest() != wanted:
+                raise ValueError("snapshot planner hash mismatch")
+            metadata, _, free, surfaces = grids.parse_sdpg(raw_grid)
+            resolution = float(metadata["resolution_m"])
+            floor = grids.floor_points(surfaces, free, resolution)
+        else:
+            # Ordinary recorder snapshots retain the index-coherent floor
+            # points, but only --keep-grids snapshots retain the SDPG itself.
+            # Their XY columns use the recorder's 20 cm measurement resolution.
+            saved_floor = root / f"{digest}.npy"
+            if not saved_floor.exists():
+                return None
+            floor = np.load(saved_floor, allow_pickle=False)
+            if floor.ndim != 2 or floor.shape[1] != 3 or not np.isfinite(floor).all():
+                raise ValueError("invalid snapshot floor points")
+            resolution = grids.RESOLUTION_M
         # Height matching prevents a wall return in a floor XY column from
         # falsely attributing that floor to the wall's observer.
-        heights = {tuple(np.floor(p[:2] / resolution).astype(int)): p[2] for p in floor}
-        keep = [
-            abs(
-                p[2]
-                - heights.get(
-                    tuple(np.floor(p[:2] / resolution).astype(int)), float("inf")
-                )
-            )
-            <= resolution
-            for p in points
-        ]
-        points = points[keep]
+        points = points[_floor_height_mask(points, floor, resolution)]
     world = _placed_points(points, transform)
     return {
         "fine": _cells(world, 0.2),
@@ -291,7 +313,7 @@ def map_metrics(run: Path) -> dict:
     """Per-robot attributed area gain/min and separate ground/aerial overlap.
 
     Baseline and final coherent recorder snapshots are required for gain. No
-    source provenance, absent calibration or absent matching grid yields null.
+    source provenance, absent calibration or absent floor reference yields null.
     Aerial footprint/volume describe observed endpoint cells, not ground area.
     """
     run = Path(run)

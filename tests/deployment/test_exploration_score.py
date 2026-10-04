@@ -261,6 +261,13 @@ def test_score_exact_synthetic_metrics(tmp_path):
 
 def test_unknown_metrics_are_null(tmp_path):
     write_run(tmp_path)
+    start = json.loads((tmp_path / "start.json").read_text())
+    start["exploration_architecture"] = "legacy"
+    (tmp_path / "start.json").write_text(json.dumps(start))
+    shutil.copy(
+        Path(__file__).parent / "fixtures/exploration_il3_excerpt.log",
+        tmp_path / "mgg.log",
+    )
     score = score_run(tmp_path)["metrics"]
     for name in (
         "revisit_fraction",
@@ -696,3 +703,143 @@ def test_legacy_trials_use_recorded_robot_types(tmp_path):
     score = score_run(tmp_path)["metrics"]
     assert score["ground_requests"]["value"] == 2
     assert score["drone_requests"]["value"] == 1
+    for name in ("revisit_fraction", "false_done"):
+        assert score[name]["value"] is None
+        assert score[name]["reason"] == "requires_phase2_coverage"
+
+
+def nonempty_baseline_without_grid(run):
+    """Recorder-style baseline: own geometry and floor NPY, no retained SDPG."""
+    import numpy as np
+    from tools import sim_trial_metrics
+
+    baseline = run / "snapshots/0000/robot_0"
+    final = run / "snapshots/0001/robot_0"
+    shutil.copyfile(final / "source.json.gz", baseline / "source.json.gz")
+    index = json.loads((final / "index.json").read_text())
+    points = [
+        (x * 0.2 + 0.1, y * 0.2 + 0.1, 0.01) for x in range(20) for y in range(20)
+    ]
+    raw = grid(points)
+    index["artifacts"][0]["revision"] = 0
+    index["artifacts"][0]["planner"]["sha256"] = hashlib.sha256(raw).hexdigest()
+    (baseline / "index.json").write_text(json.dumps(index))
+    meta, _, free, surfaces = sim_trial_metrics.parse_sdpg(raw)
+    floor = sim_trial_metrics.floor_points(surfaces, free, meta["resolution_m"])
+    path = baseline / (hashlib.sha256(b"c").hexdigest()[:16] + ".npy")
+    np.save(path, floor.astype(np.float32))
+    return path
+
+
+def test_nonempty_baseline_uses_recorder_floor_without_archived_grid(tmp_path):
+    write_run(tmp_path)
+    map_archive(tmp_path)
+    nonempty_baseline_without_grid(tmp_path)
+    score = map_metrics(tmp_path)["robots"]["robot_0"]["area_m2_per_min"]
+    assert score["value"] == 8
+    assert score["complete"] is True
+
+
+@pytest.mark.parametrize("floor", [[[0, 0]], [[0, 0, float("nan")]]])
+def test_invalid_snapshot_floor_rejected(tmp_path, floor):
+    import numpy as np
+
+    write_run(tmp_path)
+    map_archive(tmp_path)
+    path = nonempty_baseline_without_grid(tmp_path)
+    np.save(path, np.array(floor))
+    with pytest.raises(ValueError, match="floor"):
+        map_metrics(tmp_path)
+
+
+def test_analyze_ignores_null_stamped_events_outside_wall_window(tmp_path):
+    from tools.sim_trial import analyze
+
+    write_run(tmp_path, rows=[(t, "robot_0", t, 0, 0) for t in range(121)])
+    events = []
+    for seq, wall in enumerate((-1, 60, 121)):
+        e = event("safety", wall, dict(type="collision", cause="unknown"), seq=seq)
+        e["stamp"] = None
+        events.append(e)
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs/events.log").write_text(
+        "".join("SDEVT1 " + json.dumps(e) + "\n" for e in events)
+    )
+    result = analyze(tmp_path)
+    assert result["distance_m"] == 120
+    assert (tmp_path / "metrics.json").exists()
+    assert (
+        result["exploration_v2"]["robots"]["robot_0"]["sessions"]["s"][
+            "collision_count"
+        ]["value"]
+        == 1
+    )
+
+
+def test_in_window_unmappable_event_stays_fatal(tmp_path):
+    e = event("safety", 60, dict(type="collision", cause="unknown"))
+    e["stamp"] = None
+    write_run(tmp_path, [e], rows=[(0, "robot_0", 0, 0, 0), (120, "robot_0", 0, 0, 0)])
+    with pytest.raises(ValueError, match="clock gap"):
+        score_run(tmp_path)
+
+
+def test_floor_height_mask_vectorized_matches_scalar_reference():
+    import numpy as np
+    from tools.exploration_map_metrics import _floor_height_mask
+
+    rng = np.random.default_rng(7)
+    cells = rng.integers(-100, 100, size=(200, 2))
+    cells = np.unique(cells, axis=0)
+    floor = np.column_stack(((cells + 0.5) * 0.2, rng.random(len(cells))))
+    points = np.vstack(
+        (floor, floor + [0, 0, 0.19], floor + [0, 0, 0.21], floor + [100, 100, 0])
+    )
+    rng.shuffle(points)
+    heights = {tuple(np.floor(p[:2] / 0.2).astype(int)): p[2] for p in floor}
+    expected = np.array(
+        [
+            abs(
+                p[2]
+                - heights.get(tuple(np.floor(p[:2] / 0.2).astype(int)), float("inf"))
+            )
+            <= 0.2
+            for p in points
+        ]
+    )
+    # A large input exercises the array path without a brittle elapsed-time gate.
+    np.testing.assert_array_equal(
+        _floor_height_mask(np.tile(points, (300, 1)), floor, 0.2),
+        np.tile(expected, 300),
+    )
+    assert not _floor_height_mask(points, np.empty((0, 3)), 0.2).any()
+
+
+def test_epoch_link_with_one_backslash_rejected_explicitly(tmp_path):
+    write_run(tmp_path)
+    with tarfile.open(tmp_path / "peer_maps-m.tgz", "w:gz") as tar:
+        link = tarfile.TarInfo("m/robot_0/geometry")
+        link.type = tarfile.SYMTYPE
+        link.linkname = "runs\\geometry"
+        tar.addfile(link)
+    with pytest.raises(ValueError, match="unsafe archive link"):
+        score_run(tmp_path)
+
+
+def test_departure_origin_and_time_reset_for_multiple_sessions(tmp_path):
+    requests = [
+        event(
+            "local_request",
+            t,
+            dict(request_id=session, continuation=False, pose=[0, 0, 0], stamp=t),
+            session=session,
+        )
+        for session, t in (("old", 10), ("new", 50))
+    ]
+    rows = [
+        (t, "robot_0", 0 if t < 20 else (10 if t < 60 else 15), 0, 0)
+        for t in range(121)
+    ]
+    write_run(tmp_path, requests, rows)
+    assert metrics(tmp_path, session="old")["start_departure_s"]["value"] is None
+    assert metrics(tmp_path, session="new")["start_departure_s"]["value"] == 10
