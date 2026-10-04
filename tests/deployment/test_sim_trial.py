@@ -2310,3 +2310,101 @@ def test_archive_operator_commands_keeps_clicks_and_refusals():
     saved = [json.loads(line) for line in sink.getvalue().splitlines()]
     assert all(r["source"] == "server" for r in saved)
     assert saved[1]["reason"] == "mapping authority stale"
+
+
+def _event_line(seq=0):
+    from adapters.exploration_telemetry import EVENT_PREFIX
+
+    return (
+        EVENT_PREFIX
+        + json.dumps(
+            dict(
+                v=1,
+                kind="goal",
+                robot_id="r",
+                stamp=1.0,
+                wall=2.0,
+                boot="123456781234423482341234567890ab",
+                seq=seq,
+                payload=dict(goal_id=1, phase="started", reason="accepted"),
+            )
+        )
+        + "\n"
+    )
+
+
+def test_event_identity_and_conflicts(tmp_path):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    (logs / "a.log").write_text(_event_line())
+    (logs / "b.log").write_text("[INFO] " + _event_line())
+    sim_trial.extract_exploration_events(tmp_path)
+    assert len((tmp_path / "exploration_events.jsonl").read_text().splitlines()) == 1
+    (logs / "b.log").write_text(_event_line().replace('"started"', '"reached"'))
+    with pytest.raises(ValueError, match="conflicting"):
+        sim_trial.extract_exploration_events(tmp_path)
+
+
+def test_archive_extracts_events_and_reports_truncated_tail(tmp_path):
+    _write_run(tmp_path, floor_x=0)
+    logs = tmp_path / "logs"
+    logs.mkdir(exist_ok=True)
+    path = logs / "events.log"
+    path.write_text(_event_line(0) + _event_line(1) + 'SDEVT1 {"v":')
+    with pytest.warns(UserWarning, match="truncated") as warnings:
+        sim_trial.analyze(tmp_path)
+    assert len(warnings) == 1
+    events = [
+        json.loads(line)
+        for line in (tmp_path / "exploration_events.jsonl").read_text().splitlines()
+    ]
+    assert len(events) == 2
+    assert (
+        json.loads((tmp_path / "exploration_events_stats.json").read_text())[
+            "warning_count"
+        ]
+        == 1
+    )
+    path.write_text(_event_line(0) + 'SDEVT1 {"v":\n' + _event_line(1))
+    with pytest.raises(ValueError):
+        sim_trial.analyze(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        b'SDEVT1 {"v":1,"stamp":nu',
+        b'SDEVT1 {"v":1,"wall":1e+',
+        'SDEVT1 {"extra":"'.encode() + b"\xf0\x9f",
+    ],
+)
+def test_archive_counts_incomplete_json_and_utf8_tail(tmp_path, tail):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    (logs / "a.log").write_bytes(_event_line().encode() + tail)
+    with pytest.warns(UserWarning, match="truncated"):
+        stats = sim_trial.extract_exploration_events(tmp_path)
+    assert stats == {"event_count": 1, "warning_count": 1}
+
+
+def test_event_identity_conflicts_do_not_equate_boolean_and_number(tmp_path):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    line = _event_line().replace(
+        '"reason": "accepted"', '"reason": "accepted", "extra": true'
+    )
+    (logs / "a.log").write_text(line + line.replace('"extra": true', '"extra": 1'))
+    with pytest.raises(ValueError, match="conflicting"):
+        sim_trial.extract_exploration_events(tmp_path)
+    assert not (tmp_path / "exploration_events.jsonl").exists()
+
+
+def test_archive_rejects_escaping_log_symlink(tmp_path):
+    run = tmp_path / "run"
+    logs = run / "logs"
+    logs.mkdir(parents=True)
+    outside = tmp_path / "outside.log"
+    outside.write_text(_event_line())
+    (logs / "escape.log").symlink_to(outside)
+    with pytest.raises(ValueError, match="escapes"):
+        sim_trial.extract_exploration_events(run)

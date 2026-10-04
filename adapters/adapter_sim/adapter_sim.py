@@ -61,6 +61,7 @@ from adapters.runtime import (
 )
 from adapters.session import run_adapter_session
 from adapters.exploration_architecture import exploration_architecture
+from adapters.exploration_telemetry import emit_event
 from adapters.mesh_transport import CONNECTIVITY_TOPIC, PeerTransport
 from adapters.network_quality import mesh_network_quality
 from adapters.exploration import is_physical_no_progress_failure
@@ -1396,6 +1397,7 @@ class RobotBridge(
         after 0.3 m) left it where MGG finds no admissible end. False leaves
         the existing behaviour: stopped, recovery left to the planner.
         """
+        emit_event("safety", self.id, {"type": "tilt", "cause": "unknown"}, None)
         retreat = getattr(self, "_tilt_retreat", None)
         if retreat is None:
             return False

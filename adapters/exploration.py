@@ -14,6 +14,7 @@ import re
 import threading
 import time
 
+from adapters.exploration_telemetry import emit_event
 from adapters.navigation_result import is_recoverable_controller_failure
 from adapters.wedge_sites import (
     AERIAL_ROBOT_TYPES,
@@ -912,7 +913,7 @@ class MggExploration:
                     self.end_fresh = True
             self.active = False
         self.generation += 1
-        self._log_timing(self.timing.finish(status))
+        self._finish_event_timing(status)
         self.pending_plan = None
         self.pending_authority_replan = None
         self.executing_plan = None
@@ -1073,6 +1074,7 @@ class MggExploration:
                     {self.bridge._goal_generation}, "exploration paused (teleop)"
                 )
             self.bridge.cancel_goal()
+            self._finish_goal_event("exploration paused (teleop)")
             self._teleop_goal_generation = self.bridge._goal_generation
             self._teleop_operator_generation = self._operator_generation()
             self.executing_plan = None
@@ -1244,7 +1246,7 @@ class MggExploration:
                 elif decision == "rejected" and self.pending_plan == candidate:
                     self.pending_plan = None
                     self.pending_authority_replan = None
-                    self._log_timing(self.timing.finish("reservation rejected"))
+                    self._finish_event_timing("reservation rejected")
                     self.status = "waiting"
                     self.reason = getattr(
                         self.coordinator,
@@ -1284,6 +1286,7 @@ class MggExploration:
                     # Retain the generation created by this cancellation so a
                     # later reservation grant cannot overwrite an operator
                     # command issued while peer authority was pending.
+                    self._finish_goal_event("peer reservation lost")
                     self.completed_goal_generation = cancelled_generation
                     self.executing_plan = None
                     self.executing_goal_generation = None
@@ -1402,7 +1405,7 @@ class MggExploration:
             return
         nav_status = self.bridge.nav_status
         if nav_status in ("succeeded", "failed"):
-            self._log_timing(self.timing.finish(f"controller {nav_status}"))
+            self._finish_event_timing(f"controller {nav_status}")
             self._end_lookahead()
             if self._planner_ended_during_route(goal_generation):
                 return
@@ -2072,6 +2075,13 @@ class MggExploration:
             # Empty path and status are separate DDS topics and may arrive in
             # either order. A manual stop increments generation and must win.
             if self.active or getattr(self, "awaiting_terminal", False):
+                if state == "complete":
+                    emit_event(
+                        "done",
+                        self.bridge.id,
+                        {"declared": True, "state": "complete"},
+                        None,
+                    )
                 terminal = (
                     "locally_exhausted"
                     if state == "complete" and self.coordinator is not None
@@ -2226,6 +2236,7 @@ class MggExploration:
                     )
                     self._stop_without_motion(status="stopped")
                     return
+                self._finish_goal_event("path superseded before reservation")
                 self.completed_goal_generation = cancelled_generation
                 self.executing_plan = None
                 self.executing_goal_generation = None
@@ -2243,7 +2254,7 @@ class MggExploration:
             if decision == "rejected":
                 # Any previous executing path was cancelled above. Cancelling
                 # again also changes ownership of an already-completed goal.
-                self._log_timing(self.timing.finish("reservation rejected"))
+                self._finish_event_timing("reservation rejected")
                 self.status = "waiting"
                 self.coordinator.release(generation)
                 self._request_replan(
@@ -2252,6 +2263,35 @@ class MggExploration:
                 )
                 return
         self._execute(plan, generation)
+
+    def _finish_event_timing(self, outcome):
+        self._log_timing(self.timing.finish(outcome))
+        self._finish_goal_event(outcome)
+
+    def _finish_goal_event(self, outcome):
+        goal_id = getattr(self, "_event_goal_id", None)
+        if goal_id is None:
+            return
+        self._event_goal_id = None
+        phase = {"controller succeeded": "reached", "controller failed": "failed"}.get(
+            outcome, "cancelled"
+        )
+        emit_event(
+            "goal",
+            self.bridge.id,
+            {"goal_id": goal_id, "phase": phase, "reason": outcome},
+            None,
+        )
+
+    def _start_goal_event(self, goal_id):
+        self._finish_goal_event("superseded")
+        self._event_goal_id = goal_id
+        emit_event(
+            "goal",
+            self.bridge.id,
+            {"goal_id": goal_id, "phase": "started", "reason": "accepted"},
+            None,
+        )
 
     def _execute(self, plan, generation):
         with self.bridge._goal_lock:
@@ -2309,6 +2349,7 @@ class MggExploration:
             return
         self.executing_plan = (plan, generation)
         self.executing_goal_generation = accepted
+        self._start_goal_event(accepted)
         self.completed_goal_generation = None
         self.awaiting_replan_path = False
         self.timing.sent(self._robot_pose(plan))
@@ -2727,6 +2768,7 @@ class MggExploration:
         ):
             self.executing_plan = (plan, generation)
             self.executing_goal_generation = accepted
+            self._start_goal_event(accepted)
             self.executing_released = False
             self.asked_ahead = False
             self.status = "exploring"

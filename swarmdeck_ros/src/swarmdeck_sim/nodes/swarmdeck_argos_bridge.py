@@ -60,6 +60,9 @@ from typing import NamedTuple, Optional
 
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
+from adapters.exploration_telemetry import emit_event
+
 try:
     import rclpy
     from geometry_msgs.msg import (
@@ -1492,6 +1495,14 @@ class ArgosBridge(Node):
 
     def _read_flight(self, sock, robot: RobotInterface) -> None:
         colliding, armed = struct.unpack("<BB", recv_exact(sock, 2))
+        if colliding and not getattr(robot, "_event_colliding", False):
+            emit_event(
+                "safety",
+                robot.id,
+                {"type": "collision", "cause": "unknown"},
+                self.get_clock().now().nanoseconds / 1e9,
+            )
+        robot._event_colliding = bool(colliding)
         robot.pub_collision.publish(Bool(data=bool(colliding)))
         robot.pub_armed.publish(Bool(data=bool(armed)))
 

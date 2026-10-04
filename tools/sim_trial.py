@@ -48,6 +48,7 @@ import sys
 import threading
 import time
 import urllib.request
+import warnings
 from pathlib import Path
 
 try:
@@ -58,6 +59,7 @@ except ModuleNotFoundError:  # Run as tools/sim_trial.py from a checkout.
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
+from adapters.exploration_telemetry import EVENT_PREFIX, parse_event_line
 from adapters.drone_diagnostics import (  # noqa: E402
     WALL_REFUSAL_PREFIX,
     WALL_REFUSAL_EVENT_BYTES,
@@ -606,9 +608,95 @@ def drone_departure_separation(run: Path, start: dict, rows, to_sim) -> dict:
     }
 
 
+def extract_exploration_events(run: Path) -> dict:
+    """Archive native events once per identity; fail closed on corrupt evidence.
+
+    Only an unterminated JSON record at physical EOF may be a truncated tail.
+    A schema-invalid record, conflicting duplicate or corrupt middle always fails.
+    """
+    output = run / "exploration_events.jsonl"
+    stats_path = run / "exploration_events_stats.json"
+    output.unlink(missing_ok=True)
+    stats_path.unlink(missing_ok=True)
+    events = {}
+    canonical = {}
+    warning_count = 0
+
+    def truncated(path):
+        nonlocal warning_count
+        warning_count += 1
+        warnings.warn(f"truncated exploration event tail in {path.name}", stacklevel=3)
+
+    for path in sorted((run / "logs").glob("*.log")):
+        if not path.resolve().is_relative_to(run.resolve()):
+            raise ValueError(f"exploration log escapes run: {path}")
+        with path.open("rb") as stream:
+            for raw_line in stream:
+                offset = raw_line.find(EVENT_PREFIX.encode())
+                if offset < 0:
+                    continue
+                try:
+                    line = raw_line[offset:].decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    if (
+                        not raw_line.endswith(b"\n")
+                        and exc.reason == "unexpected end of data"
+                    ):
+                        truncated(path)
+                        continue
+                    raise ValueError(
+                        f"corrupt exploration event in {path.name}"
+                    ) from exc
+                try:
+                    event = parse_event_line(line)
+                except json.JSONDecodeError as exc:
+                    body = line.split(EVENT_PREFIX, 1)[1].rstrip()
+                    suffix = body[exc.pos :]
+                    incomplete = (
+                        exc.pos >= len(body)
+                        or exc.msg.startswith("Unterminated string")
+                        or (
+                            exc.msg == "Expecting value"
+                            and any(
+                                token.startswith(suffix)
+                                for token in ("true", "false", "null", "-0")
+                            )
+                        )
+                        or (
+                            exc.msg == "Expecting ',' delimiter"
+                            and exc.pos > 0
+                            and body[exc.pos - 1].isdigit()
+                            and suffix in (".", "e", "E", "e+", "e-", "E+", "E-")
+                        )
+                    )
+                    if not line.endswith("\n") and incomplete:
+                        truncated(path)
+                        continue
+                    raise ValueError(
+                        f"corrupt exploration event in {path.name}"
+                    ) from exc
+                if event is None:
+                    continue
+                identity = (event["robot_id"], event["boot"], event["seq"])
+                serialized = json.dumps(
+                    event, sort_keys=True, separators=(",", ":"), allow_nan=False
+                )
+                if identity in canonical and canonical[identity] != serialized:
+                    raise ValueError(f"conflicting exploration event {identity}")
+                canonical[identity] = serialized
+                events[identity] = event
+    with output.open("w", encoding="utf-8") as sink:
+        for event in events.values():
+            sink.write(json.dumps(event, separators=(",", ":"), allow_nan=False) + "\n")
+    stats = {"event_count": len(events), "warning_count": warning_count}
+    stats_path.write_text(json.dumps(stats, indent=2))
+    return stats
+
+
 def analyze(run: Path) -> dict:
     """Every metric of one saved run; writes ``metrics.json`` and returns it
     with the final floor columns (``_final_columns``) for paired analysis."""
+    extract_exploration_events(run)
     start = json.loads((run / "start.json").read_text())
     end = json.loads((run / "end.json").read_text())
     rows, pairs = read_trajectory(run / "trajectory.csv")
@@ -1399,6 +1487,8 @@ class Trial:
                     stderr=subprocess.STDOUT,
                     check=False,
                 )
+
+        extract_exploration_events(self.run)
 
         def evidence_lines():
             for path in sorted(logs.glob("*.log")):

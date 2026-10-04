@@ -23,6 +23,7 @@ from pathlib import Path
 # The adapters package sits at the repository root in the source tree, and at
 # /app (already on the path) in the sim image.
 sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
+from adapters.exploration_telemetry import emit_event
 from adapters.mesh_transport import (  # noqa: E402
     CONNECTIVITY_TOPIC,
     MESH_CHANNELS,
@@ -81,6 +82,7 @@ class MeshRelay:
         self.gate = MeshGate(self.robot_ids)
         self.serialize = serialize or serialize_message
         self.wall_clock = wall_clock
+        self._event_second = None
         node.create_subscription(
             String, CONNECTIVITY_TOPIC, self.on_connectivity, connectivity_qos()
         )
@@ -185,6 +187,37 @@ class MeshRelay:
         except (TypeError, ValueError) as exc:
             # Not adopted: the routes in force age out instead.
             self.node.get_logger().warning(f"mesh snapshot rejected: {exc}")
+            return
+        if self.gate.snapshot is not snapshot:
+            return
+        second = (snapshot["epoch"], int(snapshot["sim_s"]))
+        if second != self._event_second:
+            self._emit_counters(snapshot["sim_s"])
+            self._event_second = second
+
+    def _emit_counters(self, stamp):
+        # Retain counters() nesting in every fragment, never truncate counters.
+        counters = self.gate.counters()
+        for source in self.robot_ids:
+            destinations = counters.get(source, {})
+            try:
+                emit_event("mesh", source, {source: destinations}, stamp)
+                continue
+            except ValueError:
+                if not destinations:
+                    raise
+            for destination, channels in destinations.items():
+                try:
+                    emit_event("mesh", source, {source: {destination: channels}}, stamp)
+                    continue
+                except ValueError:
+                    if not channels:
+                        raise
+                for channel, stats in channels.items():
+                    # A single oversize unit is an error, not missing evidence.
+                    emit_event(
+                        "mesh", source, {source: {destination: {channel: stats}}}, stamp
+                    )
 
     def relay(self, source: str, channel: str, msg) -> None:
         self._relay_to(source, channel, msg, self.recipients[(source, channel)])
