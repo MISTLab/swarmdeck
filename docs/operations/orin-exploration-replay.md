@@ -46,7 +46,9 @@ duration_ms, complete, status, output_digest}`.
 - `map_revision` is an integer, or null.
 - `duration_ms` is the cycle only. Loading and deserialization never count.
 - `complete` is false when the cycle did not do the full measured work. A
-  baseline cycle is always false.
+  baseline cycle is always false. For the interruptible selector this reports
+  pending work, not a qualification failure: budget-limited cycles still count
+  toward timing, including `max_ms`.
 - `output_digest` is a hex digest of the cycle's output, or null.
 
 **Summary** (the last line):
@@ -68,7 +70,8 @@ The report has one entry per component in `components`:
   - `not_run`: `--require-orin` on another host.
 - `count`, `median_ms` (the middle value, or the mean of the middle two),
   `p95_ms` (nearest rank) and `max_ms`, over every cycle of every repetition.
-  These are null when nothing was measured.
+  Selector bookends (`pre_session` and `unfinished`) are excluded. These
+  statistics are null when nothing was measured.
 - `load_ms`, given separately from the cycle timing.
 - `scenarios`: the same statistics per manifest window. A cycle belongs to a
   window when its `sim_s` lies in `[start_s, end_s]` and its `session_id`
@@ -125,11 +128,22 @@ The required components are:
 Each required component must:
 
 - be `measured`, over at least 30 repetitions;
-- have no runner failures and only `complete` cycles;
+- have no runner failures and at least one measured cycle;
+- for components other than `selector`, have only `complete` cycles;
+- for `selector`, include **every measured cycle**, budget-limited ones included,
+  in `max_ms ≤ 100`. Report `incomplete_cycles` (measured cycles with
+  `complete=false`) and `incomplete_share` (their fraction of measured cycles,
+  or null with no measured cycles). These are an **upper bound** on
+  budget-limited cycles: readiness waits for odometry or scans also report
+  incomplete work. They do not disqualify the interruptible selector;
+- exclude selector records marked `pre_session: true` or `unfinished: true`
+  from both the completeness gate and all timing/window statistics. They are
+  bag-accounting bookends, not selector cycles. Report their counts separately
+  in `excluded_records`. They cannot supply a missing window's evidence;
 - meet its budget over all cycles, and in every window;
 - have cycles in every window in at least 30 repetitions.
 
-Budgets are inclusive. A missing runner, a failed runner, an incomplete cycle,
+Budgets are inclusive. A missing runner, a failed runner, a non-selector incomplete cycle,
 an uncovered window or an x86 host leaves `qualified` false, and `reasons`
 says why. `legacy` is a baseline and never qualifies. Phase 2's `global` has
 no budget yet. With `--require-orin`, a non-Orin host runs no runner, and the
