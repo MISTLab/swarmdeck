@@ -205,6 +205,37 @@ def test_closure_history_bounded_without_losing_archive(tmp_path):
     assert {r["id"] for r in archived} == {f"r{i}" for i in range(101)}
 
 
+def test_closure_history_records_each_solve_once_even_when_interleaved():
+    history = ClosureHistory()
+    first, second = numbered(0, 1, (1, 0)), numbered(1, 1, (1, 1))
+    assert history.add((0, 0), (1, 0), first)
+    assert history.add((0, 0), (1, 1), second)
+    # A cached republish of the first solve after another optimizer's solve.
+    assert not history.add((0, 0), (1, 0), numbered(0, 1, (1, 0)))
+    assert history.total == 2
+    assert [r["id"] for r in history.panel({0: 0, 1: 0})] == ["r0", "r1"]
+    # The same solve order under a new peer lifetime is a different solve.
+    assert history.add((0, 1), (1, 0), numbered(2, 1, (1, 0)))
+    assert history.total == 3
+
+
+def test_closure_archive_never_replaces_a_recorded_solve(tmp_path):
+    message = NS(
+        mission_id=MISSION,
+        solution_clock=1,
+        optimizer_robot_id=0,
+        robot_map_epochs=[0, 0],
+    )
+    path = persist_closure_records(tmp_path, "run", message, numbered(0, 1, (1, 0)))
+    original = path.read_bytes()
+    assert (
+        persist_closure_records(tmp_path, "run", message, numbered(9, 1, (1, 0)))
+        is None
+    )
+    assert path.read_bytes() == original
+    assert len(list(path.parent.iterdir())) == 1
+
+
 def test_closure_history_drops_records_of_retired_peer_epochs():
     history = ClosureHistory()
     history.add((0, 0), (1, 0), numbered(0, 2, (1, 0)))
@@ -396,6 +427,35 @@ def test_bridge_records_closures_before_adoption_early_returns(tmp_path, bridge_
     )
 
 
+def test_bridge_records_an_interleaved_repeated_solve_once(tmp_path, bridge_module):
+    bridge = bridge_for(tmp_path, bridge_module, {0: "robot_0", 1: "robot_1"})
+    optimized = bridge_module.Bridge.optimized
+
+    def solve(optimizer):
+        msg = result(MISSION, 1, 0.0)
+        msg.robot_map_epochs = [0, 0]
+        msg.participant_robot_ids = [0, 1]
+        msg.optimizer_robot_id = optimizer
+        msg.estimates.append(value(0, 1, 1.0))
+        msg.closure_diagnostics_json = json.dumps(diagnostics())
+        return msg
+
+    optimized(bridge, solve(0))
+    archive = tmp_path / MISSION / "robot_0" / "closure_records" / bridge.core.run_id
+    (first,) = archive.iterdir()
+    original = first.read_bytes()
+    optimized(bridge, solve(1))
+    # Robot 0's cached result again, now stale for the core.
+    optimized(bridge, solve(0))
+    assert bridge.closure_history.total == 8
+    panel = bridge.closure_history.panel(bridge.core.robot_map_epochs)
+    assert len(panel) == 8 and len({r["id"] for r in panel}) == 8
+    assert {r["adoption_status"] for r in panel[:4]} == {"adopted"}
+    assert first.read_bytes() == original
+    assert json.loads(original)["records"][0]["adoption_status"] == "adopted"
+    assert len(list(archive.iterdir())) == 2
+
+
 def test_bridge_does_not_record_closures_across_epoch_fences(tmp_path, bridge_module):
     bridge = bridge_for(tmp_path, bridge_module, {0: "robot_0", 1: "robot_1"})
     optimized = bridge_module.Bridge.optimized
@@ -441,6 +501,22 @@ def mutated(**changes):
     [
         {"closures": [mutated()] * 101, "closure_total": 101},
         {"closures": [mutated(status="maybe")], "closure_total": 1},
+        {
+            "closures": [mutated(gate_decision="refused", gnc_weight=0.9)],
+            "closure_total": 1,
+        },
+        {
+            "closures": [
+                mutated(gate_decision="refused", gnc_weight=None, status="unknown")
+            ],
+            "closure_total": 1,
+        },
+        {
+            "closures": [
+                mutated(gate_decision="refused", gnc_weight=0.1, status="rejected_gnc")
+            ],
+            "closure_total": 1,
+        },
         {"closures": [mutated(status="accepted", gnc_weight=0.3)], "closure_total": 1},
         {
             "closures": [mutated(status="rejected_gnc", gnc_weight=0.5)],

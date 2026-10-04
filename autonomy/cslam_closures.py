@@ -168,16 +168,20 @@ class ClosureHistory:
 
     def __init__(self, limit=CLOSURE_PANEL_LIMIT):
         self._entries = deque(maxlen=limit)
-        self._last_solution = None
+        # Every solve recorded under a still-current epoch vector. Optimizers
+        # republish their cached result with its solve order, interleaved with
+        # other optimizers' solves; each solve is still one set of decisions.
+        self._solutions = set()
+        self._pruned_for = None
         self.total = 0
 
     def add(self, epochs, solution_order, records):
-        """Record one solve once; False for a repeat of the latest solve."""
+        """Record one solve once; False when this solve was already recorded."""
 
-        solution = (tuple(epochs), tuple(solution_order))
-        if solution == self._last_solution:
+        solution = (*epochs, *solution_order)
+        if solution in self._solutions:
             return False
-        self._last_solution = solution
+        self._solutions.add(solution)
         for record in records:
             self._entries.append((tuple(epochs), record))
         self.total += len(records)
@@ -186,17 +190,25 @@ class ClosureHistory:
     def panel(self, robot_map_epochs):
         """Records still valid for the current peer lifetimes, oldest first."""
 
-        current = [
-            entry
-            for entry in self._entries
-            if all(
+        def current(epochs):
+            return all(
                 epoch >= robot_map_epochs.get(index, 0)
-                for index, epoch in enumerate(entry[0])
+                for index, epoch in enumerate(epochs)
             )
-        ]
-        if len(current) != len(self._entries):
-            self._entries = deque(current, maxlen=self._entries.maxlen)
-        return [record for _, record in current]
+
+        if robot_map_epochs != self._pruned_for:
+            self._pruned_for = dict(robot_map_epochs)
+            self._entries = deque(
+                (entry for entry in self._entries if current(entry[0])),
+                maxlen=self._entries.maxlen,
+            )
+            # A retired vector can never pass the fence again.
+            width = len(robot_map_epochs)
+            self._solutions = {
+                solution for solution in self._solutions if current(solution[:width])
+            }
+        entries = [entry for entry in self._entries if current(entry[0])]
+        return [record for _, record in entries]
 
 
 def authority_json(message):
@@ -254,15 +266,11 @@ def validate_closure_record(record):
     status = record["status"]
     if status not in CLOSURE_STATUSES:
         raise ValueError("invalid closure status")
-    if status == "rejected_gate":
-        consistent = gate_decision == "refused" and gnc_weight is None
-    elif status == "unknown":
-        consistent = gnc_weight is None
-    else:
-        consistent = gnc_weight is not None and (
-            gnc_weight >= CLOSURE_ACCEPTED_WEIGHT
-        ) == (status == "accepted")
-    if not consistent:
+    # A refused closure never reached the final solve: no weight, and only
+    # the gate's verdict. Every other status is the weight's classification.
+    if (gate_decision == "refused" and gnc_weight is not None) or status != (
+        closure_status(gate_decision, gnc_weight)
+    ):
         raise ValueError("invalid closure status")
     if record["adoption_status"] not in CLOSURE_ADOPTION_STATUSES:
         raise ValueError("invalid closure adoption status")

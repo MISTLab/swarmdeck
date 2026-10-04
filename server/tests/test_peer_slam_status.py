@@ -96,6 +96,16 @@ def test_closures_roundtrip_through_fleet(monkeypatch):
         {"closures": [closure()] * 101, "closure_total": 101},
         {"closures": [closure(status="pending")], "closure_total": 1},
         {
+            "closures": [closure(gate_decision="refused", gnc_weight=0.9)],
+            "closure_total": 1,
+        },
+        {
+            "closures": [
+                closure(gate_decision="refused", gnc_weight=None, status="unknown")
+            ],
+            "closure_total": 1,
+        },
+        {
             "closures": [closure(status="rejected_gate", gnc_weight=0.0)],
             "closure_total": 1,
         },

@@ -70,7 +70,10 @@ def persist_solution_diagnostics(
 
 
 def persist_closure_records(root, run_id, message, records, replace=None):
-    """Archive one solve's closure records; the live panel keeps only the latest."""
+    """Archive one solve's closure records once; None when already archived.
+
+    The live panel keeps only the latest records.
+    """
 
     directory = Path(root) / "closure_records" / run_id
     directory.mkdir(parents=True, exist_ok=True)
@@ -79,6 +82,9 @@ def persist_closure_records(root, run_id, message, records, replace=None):
         f"{int(message.solution_clock)}_{int(message.optimizer_robot_id)}"
         f"_{epochs}.json"
     )
+    if path.exists():
+        # The first record of a solve keeps its original adoption outcome.
+        return None
     temporary = write_unique_temporary(
         path,
         json.dumps(

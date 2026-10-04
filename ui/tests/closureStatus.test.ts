@@ -38,6 +38,11 @@ test('a gate rejection is not presented as a GNC decision', () => {
 test('missing weights and inconsistent records show unavailable', () => {
   assert.equal(closureLabel(record({ gnc_weight: null, status: 'unknown' })), 'unavailable');
   assert.equal(closureLabel(record({ gnc_weight: 0, status: 'rejected_gate' })), 'unavailable');
+  assert.equal(closureLabel(record({ gate_decision: 'refused', gnc_weight: 0.9 })), 'unavailable');
+  assert.equal(
+    closureLabel(record({ gate_decision: 'refused', gnc_weight: null, status: 'unknown' })),
+    'unavailable'
+  );
   assert.equal(closureLabel(undefined), 'unavailable');
 });
 

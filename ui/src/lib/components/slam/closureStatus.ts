@@ -16,8 +16,11 @@ export type ClosureLabel =
  */
 export function closureLabel(r: ClosureRecord | null | undefined): ClosureLabel {
   if (!r) return 'unavailable';
-  if (r.status === 'rejected_gate') {
-    return r.gnc_weight === null ? 'rejected by gate — not evaluated by GNC' : 'unavailable';
+  if (r.status === 'rejected_gate' || r.gate_decision === 'refused') {
+    // Only a consistent gate rejection names the gate; never a GNC verdict.
+    return r.status === 'rejected_gate' && r.gate_decision === 'refused' && r.gnc_weight === null
+      ? 'rejected by gate — not evaluated by GNC'
+      : 'unavailable';
   }
   if (r.status === 'unknown' || typeof r.gnc_weight !== 'number' || !Number.isFinite(r.gnc_weight)) {
     return 'unavailable';
