@@ -111,10 +111,16 @@ def local_rig(monkeypatch):
 
     bridge.node.create_client.side_effect = client
     executor = LocalPathExecutor(bridge)
-    # Its own writer: no other test's queued events reach this test's capture.
-    executor.events = EventWriter()
+    # Its own writer, drained at teardown: emissions capture from every
+    # thread, so no queued event may outlive the test that queued it.
+    writers = [EventWriter()]
+    executor.events = writers[0]
     bridge.local_executor = executor
-    return bridge, executor, clients
+    yield bridge, executor, clients
+    if executor.events not in writers:  # A test installed its own.
+        writers.append(executor.events)
+    for writer in writers:
+        assert writer.flush(), "local events still queued at teardown"
 
 
 def accept(clients):

@@ -2,8 +2,10 @@
 
 import csv
 import json
+import logging
 import math
 import threading
+import time
 from types import SimpleNamespace as NS
 
 from adapters.exploration_telemetry import (
@@ -170,10 +172,36 @@ def test_transport_error_cannot_skip_fencing_or_stop(local_rig, monkeypatch):
     assert [e["payload"].get("telemetry_dropped") for e in events] == [4]
 
 
+class BlockedLogHandler(logging.Handler):
+    """A warning sink that hangs (a stalled stderr) until released."""
+
+    def __init__(self):
+        super().__init__(logging.WARNING)
+        self.entered, self.release = threading.Event(), threading.Event()
+
+    def emit(self, record):
+        self.entered.set()
+        self.release.wait(5)
+
+
+def within(seconds, action):
+    """Runs ``action`` on another thread; True when it returned in time."""
+    done = threading.Event()
+
+    def run():
+        action()
+        done.set()
+
+    threading.Thread(target=run, daemon=True).start()
+    return done.wait(seconds)
+
+
 def test_full_queue_never_blocks_executor_and_reports_loss(local_rig, monkeypatch):
     bridge, executor, clients = local_rig
     writer = executor.events = EventWriter(capacity=1)
     entered, release = threading.Event(), threading.Event()
+    blocked_log = BlockedLogHandler()
+    logger = logging.getLogger("adapters.local_events")
 
     def stalled(*args):
         entered.set()
@@ -181,32 +209,56 @@ def test_full_queue_never_blocks_executor_and_reports_loss(local_rig, monkeypatc
         emit_event(*args)
 
     monkeypatch.setattr("adapters.local_events.emit_event", stalled)
-    with capture_events() as events:
-        objective(executor, clients)  # The writer stalls writing "started".
-        assert entered.wait(2)
-        executor.on_local_path(wire(executor))  # "accepted" fills the queue.
-        executor.on_invalidation(invalidation(executor))  # Dropped.
-        executor.end("stop")  # Dropped.
-        bridge.fence_local_motion.assert_called_with("stop")
-        assert executor.breaks == 1 and not executor.active
-        free = []
+    logger.addHandler(blocked_log)
+    try:
+        with capture_events() as events:
+            objective(executor, clients)  # The writer stalls writing "started".
+            assert entered.wait(2)
 
-        def contend():
-            # Another thread (e.g. the 50 Hz fence watchdog) gets the lock.
-            free.append(bridge._goal_lock.acquire(timeout=1))
-            if free[-1]:
-                bridge._goal_lock.release()
+            def overflow():
+                executor.on_local_path(wire(executor))  # Fills the queue.
+                executor.on_invalidation(invalidation(executor))  # Dropped.
 
-        worker = threading.Thread(target=contend)
-        worker.start()
-        worker.join(2)
-        assert free == [True]
-        assert writer.dropped == 2 and writer.failed == 0
+            # Overflow under the goal lock, with warning output hung too.
+            assert within(2, overflow)
+            assert executor.breaks == 1
+            bridge.fence_local_motion.assert_called_with("obstacle")
+            # Another thread (an operator Stop) takes the lock and stops.
+            assert within(2, lambda: executor.end("stop"))  # Dropped.
+            bridge.fence_local_motion.assert_called_with("stop")
+            assert not executor.active and executor.session_id is None
+            assert writer.dropped == 2 and writer.failed == 0
+            assert not blocked_log.entered.is_set()  # Submitters never log.
+            blocked_log.release.set()
+            release.set()
+            assert writer.flush()
+    finally:
+        blocked_log.release.set()
         release.set()
-        assert writer.flush()
+        logger.removeHandler(blocked_log)
     kinds = [(e["kind"], e["payload"].get("telemetry_dropped")) for e in events]
     # The next event through reports both losses; nothing vanishes silently.
     assert kinds == [("local_exec", None), ("splice", 2)]
+    assert blocked_log.entered.is_set()  # The writer thread warned instead.
+
+
+def test_fixture_drains_delayed_events_a(local_rig, monkeypatch):
+    """Leaves an event that the writer emits 0.2 s after the test body ends."""
+    _, executor, clients = local_rig
+
+    def slow(*args):
+        time.sleep(0.2)
+        emit_event(*args)
+
+    monkeypatch.setattr("adapters.local_events.emit_event", slow)
+    objective(executor, clients)
+
+
+def test_fixture_drains_delayed_events_b(local_rig):
+    # Runs right after part a: its delayed "started" must not land here.
+    with capture_events() as events:
+        time.sleep(0.4)
+    assert events == []
 
 
 def test_chunked_request_scores_like_one(tmp_path):

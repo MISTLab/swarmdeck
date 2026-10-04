@@ -25,15 +25,17 @@ _LOG = logging.getLogger(__name__)
 class EventWriter:
     """Writes events with p0's ``emit_event`` on one daemon thread, in order.
 
-    ``submit`` never blocks and never raises. A full queue drops the newest
+    ``submit`` never blocks, never raises and never logs: its callers hold the
+    goal lock, so it only queues or counts. A full queue drops the newest
     event; an event the transport or envelope refuses is dropped too. Either
-    way the loss is counted and the next event written carries the count as
-    the optional extra ``telemetry_dropped``.
+    way the loss is counted, the next event written carries the count as the
+    optional extra ``telemetry_dropped``, and the writer thread (holding no
+    lock a submitter needs) logs the warning.
     """
 
     def __init__(self, capacity: int = 1024):
         self._queue = queue.Queue(capacity)
-        self._lock = threading.Lock()
+        self._lock = threading.Lock()  # Counters only; never held while logging.
         self._thread = None
         self._unreported = 0
         self.dropped = 0  # Events lost so far, full queue or transport.
@@ -44,9 +46,6 @@ class EventWriter:
             self._unreported += count
             self.dropped += count
             self.failed += failed
-            total = self.dropped
-        if total == count or total % 100 == 0:
-            _LOG.warning("native telemetry dropped %d event(s) in total", total)
 
     def submit(self, kind: str, robot_id: str, payload: dict, stamp) -> bool:
         try:
@@ -61,7 +60,6 @@ class EventWriter:
         except queue.Full:
             self._lost(1)
         except Exception:  # Thread start failure: telemetry, not execution.
-            _LOG.exception("native telemetry writer unavailable")
             self._lost(1)
         return False
 
@@ -71,15 +69,21 @@ class EventWriter:
             try:
                 with self._lock:
                     reported, self._unreported = self._unreported, 0
+                    total = self.dropped
                 if reported:
                     payload = {**payload, "telemetry_dropped": reported}
+                    _LOG.warning(
+                        "native telemetry dropped %d event(s), %d in total",
+                        reported,
+                        total,
+                    )
                 try:
                     emit_event(kind, robot_id, payload, stamp)
                 except Exception as exc:
                     with self._lock:
                         self._unreported += reported
-                    _LOG.warning("native %s event not written: %s", kind, exc)
                     self._lost(1, failed=True)
+                    _LOG.warning("native %s event not written: %s", kind, exc)
             finally:
                 self._queue.task_done()
 
