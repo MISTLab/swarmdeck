@@ -119,6 +119,9 @@ def test_replay_topics_per_robot_type():
         "/robot_0/tf",
         "/robot_0/tf_static",
         "/robot_0/odom",
+        "/robot_0/mgg/global_guidance",
+        "/robot_0/mgg/no_go_zones",
+        "/robot_0/mgg/local_planner/local_path_feedback",
     ]
     expected_aerial = [
         "/robot_4/scan/points_odom",
@@ -128,6 +131,24 @@ def test_replay_topics_per_robot_type():
     assert ground == expected_ground
     assert aerial == expected_aerial
     assert "/robot_0/scan/points_odom" not in ground
+
+
+def test_replay_topics_ground_v2():
+    # C4b: the local replay's topic inputs; the guidance and no-go topics are
+    # the local planner's remap targets (Task 7), feedback drives splicing.
+    expected_ground = {
+        "/robot_0/scan/points",
+        "/robot_0/tf",
+        "/robot_0/tf_static",
+        "/robot_0/odom",
+        "/robot_0/mgg/global_guidance",
+        "/robot_0/mgg/no_go_zones",
+    }
+    topics = replay_topics("robot_0", aerial=False)
+    assert expected_ground <= set(topics)
+    assert "/robot_0/mgg/local_planner/local_path_feedback" in topics
+    assert "/robot_0/scan/points_odom" not in topics
+    assert len(topics) == len(set(topics))
 
 
 def test_export_interleaved_processes_and_restarts(tmp_path):

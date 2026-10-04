@@ -8,6 +8,8 @@ from uuid import uuid4
 
 from adapters.exploration import MggExploration, is_physical_no_progress_failure
 from adapters.exploration_architecture import exploration_architecture
+from adapters.exploration_telemetry import emit_event
+from adapters.local_events import local_exec_payload, route_length_m, splice_payload
 from adapters.peer_separation import (
     DEFAULT_PRIORITY_WAIT_MAX_S,
     DEFAULT_YIELD_HOLD_S,
@@ -73,6 +75,11 @@ class LocalPathExecutor:
     Every callback uses the bridge goal lock, also used by Stop/teleop and
     action acceptance. Lineage and feedback advance on acknowledged dispatch;
     the bridge independently retains the old physical fence until Nav2 accepts.
+
+    Native events (C4a): ``splice`` for each current-session path decision,
+    invalidation break and missed braking deadline; ``local_exec`` once when a
+    route starts (an objective, or an EXPLORE guidance target) and once when it
+    ends, never per extension.
     """
 
     def __init__(self, bridge):
@@ -129,6 +136,8 @@ class LocalPathExecutor:
         self.on_guidance_changed = None
         self.on_end = None
         self.misses = self.breaks = 0
+        # (session_id, route_id, route_length_m) of the started, unended route.
+        self._open_route = None
         self.timer = bridge.node.create_timer(0.2, lambda: self.tick(time.monotonic()))
 
     @property
@@ -203,6 +212,8 @@ class LocalPathExecutor:
             self._feedback_at = -math.inf
             self.active = True
             self._missed_seen = bridge_local_fence(self.bridge).missed_count
+            if mode == "FOLLOW_ROUTE":
+                self._start_route(self._objective_length())
             self._request_mode()
             return self.session_id if self.active else None
 
@@ -263,7 +274,63 @@ class LocalPathExecutor:
             except Exception as exc:
                 self._fail(f"mode rejected: {exc}")
 
+    def _emit(self, kind, payload):
+        try:
+            emit_event(kind, self.bridge.id, payload, None)
+        except ValueError as exc:
+            # Telemetry never decides execution.
+            self.bridge.node.get_logger().warning(f"dropped {kind} event: {exc}")
+
+    def _splice(self, outcome, path=None, reason=None):
+        self._emit(
+            "splice",
+            splice_payload(
+                self.session_id,
+                self.route_id,
+                outcome,
+                sequence_id=path.sequence_id if path is not None else None,
+                reason=reason,
+            ),
+        )
+
+    def _objective_length(self):
+        """The objective route's planar length: its route, then the goal.
+
+        Without a route, the straight line from the robot when its pose is
+        known in the goal frame, else 0.
+        """
+        goal = self.goal or {}
+        points = list(self.route) + [goal]
+        if not self.route:
+            sample = self.bridge._local_motion_sample(
+                goal.get("frame_id") or self.bridge.navigation_frame
+            )
+            if sample is None:
+                return 0.0
+            points.insert(0, {"x": sample[0][0], "y": sample[0][1]})
+        length = route_length_m(points)
+        return length if math.isfinite(length) else 0.0
+
+    def _start_route(self, length):
+        self._end_route("cancelled", "superseded")
+        self._open_route = (self.session_id, self.route_id, length)
+        self._emit(
+            "local_exec",
+            local_exec_payload(self.session_id, self.route_id, "started", length),
+        )
+
+    def _end_route(self, phase, reason):
+        if self._open_route is None:
+            return
+        session, route, length = self._open_route
+        self._open_route = None
+        self._emit(
+            "local_exec",
+            local_exec_payload(session, route, phase, length, reason=reason),
+        )
+
     def _fail(self, reason):
+        self._end_route("failed", reason)
         if self._owns():
             stop_retreat = getattr(self.bridge, "stop_tilt_retreat", None)
             if callable(stop_retreat):
@@ -278,6 +345,7 @@ class LocalPathExecutor:
                 return
             session = self.session_id
             owned = self._owns()
+            self._end_route("cancelled", reason)
             self.active, self._ready, self.session_id = False, False, None
             self.reason = reason
             self.path = None
@@ -302,15 +370,19 @@ class LocalPathExecutor:
                 return
             try:
                 path = local_path(msg, self.frame)
-            except ValueError:
+            except ValueError as exc:
+                self._splice("rejected", reason=f"malformed: {exc}")
                 return
             if path.epoch < self._epoch:
+                self._splice("rejected", path, "stale epoch")
                 return
             sample = self.bridge._local_motion_sample(path.plan.frame_id)
             if sample is None:
+                self._splice("rejected", path, "no local pose")
                 return
             decision = self.splicer.offer(path, sample[0])
             if not decision.accepted:
+                self._splice("rejected", path, decision.reason)
                 return
             start = path.poses[0]
             stationary = all(
@@ -322,9 +394,13 @@ class LocalPathExecutor:
                     or math.dist(sample[0], (path.poses[-1].x, path.poses[-1].y))
                     > self.tolerance_m
                 ):
+                    self._splice(
+                        "rejected", path, "stationary terminal outside tolerance"
+                    )
                     return
                 self.splicer.accept(path)
                 self.path = path
+                self._splice("accepted", path)
                 self._reached()
                 return
             if path.kind == BREAK or (path.kind == START and self.path is not None):
@@ -335,10 +411,12 @@ class LocalPathExecutor:
             finally:
                 self._dispatching = None
             if type(sent) is not int or sent != self.generation:
+                self._splice("rejected", path, "dispatch refused")
                 return
             self.splicer.accept(path)
             self.path = path
             self._epoch = path.epoch
+            self._splice("accepted", path)
             if self._early_result is not None:
                 self.controller_finished(*self._early_result)
 
@@ -367,6 +445,15 @@ class LocalPathExecutor:
                 if target != self._guidance_target:
                     self.route_id = str(uuid4())
                     self._guidance_target = target
+                    length = route_length_m(list(msg.route) + [msg.target])
+                    self._start_route(length if math.isfinite(length) else 0.0)
+            elif self.mode == "EXPLORE":
+                # No target any more (NONE or COMPLETE): its route is over.
+                self._guidance_target = None
+                self._end_route(
+                    "cancelled",
+                    "guidance complete" if msg.kind == 2 else "guidance without target",
+                )
             if self.on_guidance_changed is not None:
                 self.on_guidance_changed(msg)
 
@@ -385,6 +472,7 @@ class LocalPathExecutor:
                 return
             self._broken.add(key)
             self.breaks += 1
+            self._splice("broken", self.path, msg.reason)
             self.bridge.fence_local_motion(msg.reason)
             # MGG has already scheduled an immediate BREAK for this request.
             # Keep its request and the invalidated lineage so that BREAK can
@@ -479,6 +567,7 @@ class LocalPathExecutor:
         return True
 
     def _reached(self):
+        self._end_route("reached", "route reached")
         self.bridge.fence_local_motion("route reached")
         self.path = None
         self.splicer.clear("route reached")
@@ -530,8 +619,11 @@ class LocalPathExecutor:
             if not self.active:
                 return
             fence = bridge_local_fence(self.bridge)
-            self.misses += max(0, fence.missed_count - self._missed_seen)
+            missed = max(0, fence.missed_count - self._missed_seen)
+            self.misses += missed
             self._missed_seen = fence.missed_count
+            for _ in range(missed):
+                self._splice("deadline_missed", fence.path, "braking deadline missed")
             sample = self.bridge._local_motion_sample(self.frame)
             if sample is not None:
                 xy = sample[0]

@@ -751,3 +751,51 @@ def test_peer_yield_holds_and_counts_an_available_movement_retry(
     assert executor._retry_count == 1 and executor._peer_waited_s == 0.0
     executor.on_local_path(wire(executor, sequence=6))
     assert bridge.splice_path.call_count == 1
+
+
+def test_explore_route_events_once_per_guidance_target(local_rig):
+    from adapters.exploration_telemetry import capture_events
+
+    _, executor, _ = local_rig
+
+    def guidance(sequence, kind=1, x=12.0):
+        return NS(
+            session_id=executor.session_id,
+            sequence_id=sequence,
+            kind=kind,
+            header=NS(frame_id="map"),
+            target=NS(x=x, y=0.0, z=0.0),
+            route=[NS(x=0.0, y=0.0, z=0.0), NS(x=6.0, y=0.0, z=0.0)],
+        )
+
+    with capture_events() as events:
+        begin(local_rig, "EXPLORE")
+        executor.on_guidance(guidance(1))
+        executor.on_local_path(wire(executor))
+        executor.on_local_path(wire(executor, sequence=6, kind=1, parent=5))
+        executor.on_guidance(guidance(2))  # The same target: the same route.
+        executor.on_guidance(guidance(3, x=20.0))  # A new target supersedes it.
+        executor.on_guidance(guidance(4, kind=2))  # COMPLETE ends it.
+        executor.end("stop")
+    routes = [
+        (
+            e["payload"]["route_id"],
+            e["payload"]["phase"],
+            e["payload"]["route_length_m"],
+        )
+        for e in events
+        if e["kind"] == "local_exec"
+    ]
+    assert [phase for _, phase, _ in routes] == [
+        "started",
+        "cancelled",
+        "started",
+        "cancelled",
+    ]
+    assert routes[0][0] == routes[1][0] != routes[2][0] == routes[3][0]
+    assert [length for *_, length in routes] == [12.0, 12.0, 20.0, 20.0]
+    splices = [e["payload"] for e in events if e["kind"] == "splice"]
+    assert [(p["route_id"], p["outcome"]) for p in splices] == [
+        (routes[0][0], "accepted"),
+        (routes[0][0], "accepted"),
+    ]
