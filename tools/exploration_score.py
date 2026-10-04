@@ -588,6 +588,276 @@ def _validate_run_paths(run):
             raise ValueError(f"linked evidence path: {path}")
 
 
+def _closure_landmarks(directory, start, robot, manifest):
+    """Stable own-submap origins in surveyed world coordinates, not fused cells."""
+    from autonomy.map_epochs import robot_run_id
+    import gzip
+    import hashlib
+    import numpy as np
+    from tools.sim_trial import world_from_component
+
+    root = directory / robot
+    if not all(
+        p.exists()
+        for p in (
+            root / "source.json.gz",
+            root / "index.json",
+            directory / "fleet.json",
+        )
+    ):
+        return None
+    index = json.loads((root / "index.json").read_text())
+    raw = gzip.decompress((root / "source.json.gz").read_bytes())
+    if hashlib.sha256(raw).hexdigest() != index["source_sha256"]:
+        raise ValueError("snapshot source hash mismatch")
+    source = json.loads(raw)
+    if source["snapshot_id"] != index["source_snapshot_id"]:
+        raise ValueError("snapshot identity mismatch")
+    fleet = json.loads((directory / "fleet.json").read_text())
+    state = next((r for r in fleet.get("robots", []) if r["robot_id"] == robot), {})
+    live = state.get("live_mapping") or {}
+    calibration = start.get("world_from_navigation", {}).get(robot)
+    if calibration is None or live.get("T_component_navigation") is None:
+        return None
+    transform = trial_metrics.se2_matrix(
+        *world_from_component(calibration, live["T_component_navigation"])
+    )
+    points = {}
+    epoch = manifest["robot_map_epochs"][int(robot.removeprefix("robot_"))]
+    session = robot_run_id(manifest["mission_id"], robot, epoch)
+    for source_manifest in source.get("manifests", []):
+        if source_manifest["graph_revision"]["component_id"] != live.get(
+            "component_id"
+        ):
+            continue
+        for submap in source_manifest.get("submaps", []):
+            identity = submap["submap_id"]
+            if (
+                identity.get("robot_id") != robot
+                or identity.get("session_id") != session
+            ):
+                continue
+            placement = np.asarray(submap["T_component_submap"], dtype=float)
+            if placement.shape != (4, 4) or not np.isfinite(placement).all():
+                raise ValueError("invalid landmark transform")
+            key = json.dumps(identity, sort_keys=True)
+            if key in points:
+                raise ValueError("duplicate stable landmark")
+            points[key] = (transform @ placement)[:3, 3].tolist()
+    return points or None
+
+
+def _closure_map_effect(run, manifest, delivered, until):
+    start_path = run / "start.json"
+    start = json.loads(start_path.read_text()) if start_path.exists() else {}
+    robots = start.get("robots") or [
+        f"robot_{i}" for i in range(len(manifest["robot_map_epochs"]))
+    ]
+    snapshots = []
+    for directory in (run / "snapshots").glob("[0-9]*"):
+        path = directory / "clock.json"
+        if path.exists():
+            t = json.loads(path.read_text()).get("sim_s")
+            if type(t) in (int, float) and math.isfinite(t):
+                snapshots.append((t, directory))
+    before = sorted((p for p in snapshots if p[0] < delivered), reverse=True)
+    after = sorted(p for p in snapshots if p[0] >= until)
+    result = {}
+    for robot in robots:
+        item = dict(
+            rms_displacement_m=None,
+            max_displacement_m=None,
+            landmark_count=None,
+            before_sim_s=None,
+            after_sim_s=None,
+            complete=False,
+            reason="missing_pre_or_post_injection_map",
+            adoption=None,
+        )
+        result[robot] = item
+        if not before or not after:
+            continue
+        a = _closure_landmarks(before[0][1], start, robot, manifest)
+        b = _closure_landmarks(after[0][1], start, robot, manifest)
+        common = set(a or {}) & set(b or {})
+        if not common:
+            item["reason"] = "missing_stable_landmarks_or_placement"
+            continue
+        distances = [math.dist(a[k], b[k]) for k in common]
+        item.update(
+            rms_displacement_m=math.sqrt(
+                sum(d * d for d in distances) / len(distances)
+            ),
+            max_displacement_m=max(distances),
+            landmark_count=len(distances),
+            before_sim_s=before[0][0],
+            after_sim_s=after[0][0],
+            complete=True,
+            reason=None,
+        )
+    return result
+
+
+def closure_experiment(run: Path) -> dict:
+    """Join a received registration to immutable Task-10 decisions and maps.
+
+    No rejection after 60 simulated seconds remains unknown, not an acceptance.
+    Landmark changes are observed map effects, not a claim of causal isolation.
+    """
+    from autonomy.cslam_closures import closure_id
+    from tools.exploration_map_metrics import archive_files
+
+    run = Path(run)
+    _validate_run_paths(run)
+    result = dict(
+        experiment_id=None,
+        delivered_sim_s=None,
+        decision_sim_s=None,
+        gate_decision=None,
+        gnc_weight=None,
+        trusted_weight=None,
+        latency_s=None,
+        latency_solver_rounds=None,
+        rejected=None,
+        robots={},
+        complete=False,
+        reason="missing_injection_manifest",
+        reasons={},
+    )
+    path = run / "injection.json"
+    if not path.exists():
+        return result
+    manifest = json.loads(path.read_text())
+    result["experiment_id"] = manifest["experiment_id"]
+    receipts, archives = [], []
+    path = run / "injection-receipt.json"
+    if path.exists():
+        receipts.append(json.loads(path.read_text()))
+    archives.extend(
+        (str(p), json.loads(p.read_text()))
+        for p in (run / "closure_records").rglob("*.json")
+    )
+    with archive_files(run) as files:
+        for name, path in files.items():
+            if "/injection_receipts/" in name and name.endswith(".json"):
+                receipts.append(json.loads(path.read_text()))
+            elif "/closure_records/" in name and name.endswith(".json"):
+                archives.append((name, json.loads(path.read_text())))
+    receipts = [
+        r
+        for r in receipts
+        if r.get("evidence") == "mesh_rx"
+        and r.get("experiment_id") == manifest["experiment_id"]
+        and r.get("mission_id") == manifest["mission_id"]
+        and r.get("robot_map_epochs") == manifest["robot_map_epochs"]
+    ]
+    unique = {json.dumps(r, sort_keys=True): r for r in receipts}
+    if len(unique) > 1:
+        raise ValueError("conflicting injection receipts")
+    receipt = next(iter(unique.values()), None)
+    delivered = receipt.get("sim_s") if receipt else None
+    if type(delivered) not in (int, float) or not math.isfinite(delivered):
+        result["reason"] = (
+            "missing_delivery_receipt"
+            if receipt is None
+            else "missing_delivery_sim_time"
+        )
+        return result
+    result["delivered_sim_s"] = delivered
+    baseline = manifest["baseline"]
+    endpoints = [baseline["robot0_id"], baseline["robot0_keyframe_id"]], [
+        baseline["robot1_id"],
+        baseline["robot1_keyframe_id"],
+    ]
+    records, orders, previous_orders = [], set(), set()
+    for name, archive in archives:
+        if (
+            archive.get("mission_id") != manifest["mission_id"]
+            or archive.get("robot_map_epochs") != manifest["robot_map_epochs"]
+        ):
+            continue
+        for record in archive["records"]:
+            t = record.get("sim_s")
+            if type(t) not in (int, float) or not math.isfinite(t):
+                continue
+            order = record["solution_order"]
+            if t < delivered:
+                previous_orders.add(tuple(order))
+            if not delivered <= t <= delivered + 60:
+                continue
+            orders.add(tuple(order))
+            expected = closure_id(
+                manifest["mission_id"], *endpoints, receipt["stamp_ns"], order
+            )
+            if record["id"] == expected and (record["from"], record["to"]) == endpoints:
+                records.append((t, order, name, record))
+    records.sort(key=lambda row: (row[0], row[1], row[2]))
+    rejections = [
+        row for row in records if row[3]["status"] in ("rejected_gate", "rejected_gnc")
+    ]
+    selected = rejections[0] if rejections else (records[-1] if records else None)
+    result["reason"] = None if rejections else "no_rejection_within_60s"
+    until = rejections[0][0] if rejections else delivered + 60
+    result["robots"] = _closure_map_effect(run, manifest, delivered, until)
+    if selected:
+        t, order, _, record = selected
+        result.update(
+            decision_sim_s=t,
+            gate_decision=record["gate_decision"],
+            gnc_weight=(
+                None if record["status"] == "rejected_gate" else record["gnc_weight"]
+            ),
+            trusted_weight=record["trusted_weight"],
+            closure_id=record["id"],
+            rejected=True if rejections else None,
+        )
+        if rejections:
+            result["latency_s"] = t - delivered
+            prior = receipt.get("solution_order")
+            if prior is None:
+                prior = max(
+                    (p for p in previous_orders if p[1] == order[1]), default=None
+                )
+            # Lamport clocks are not round counters: certify only contiguous
+            # recorded solves from the same optimizer; gaps remain unknown.
+            if prior and prior[1] == order[1] and order[0] > prior[0]:
+                expected = {(i, order[1]) for i in range(prior[0] + 1, order[0] + 1)}
+                if expected <= orders:
+                    result["latency_solver_rounds"] = len(expected)
+        for robot, item in result["robots"].items():
+            own = [row for row in records if f"/{robot}/" in row[2] and row[1] == order]
+            if own:
+                item["adoption"] = own[0][3]["adoption_status"]
+    for field in (
+        "delivered_sim_s",
+        "decision_sim_s",
+        "latency_s",
+        "latency_solver_rounds",
+        "gate_decision",
+        "gnc_weight",
+        "trusted_weight",
+        "rejected",
+    ):
+        if result[field] is None:
+            result["reasons"][field] = (
+                "not_evaluated_by_gnc"
+                if field == "gnc_weight" and result["gate_decision"] == "refused"
+                else (
+                    "missing_evidence" if result["reason"] is None else result["reason"]
+                )
+            )
+    for item in result["robots"].values():
+        if item["adoption"] is None:
+            item["adoption_reason"] = "missing_per_robot_adoption"
+    result["complete"] = bool(result["robots"]) and all(
+        item["complete"] and item["adoption"] is not None
+        for item in result["robots"].values()
+    )
+    if not result["complete"] and result["reason"] is None:
+        result["reason"] = "missing_map_or_adoption_evidence"
+    return result
+
+
 def score_run(run: Path, *, evidence_mode: Literal["trial", "il3"] = "trial") -> dict:
     run = Path(run)
     if evidence_mode not in ("trial", "il3"):
@@ -641,6 +911,7 @@ def score_run(run: Path, *, evidence_mode: Literal["trial", "il3"] = "trial") ->
             metrics=unknown,
             robots={},
             maps=maps,
+            closure_experiment=closure_experiment(run),
         )
     # Logs continue before/after the recorder's trial window. Discard those
     # null-stamped events before strict clock conversion; an unmappable event
@@ -777,6 +1048,7 @@ def score_run(run: Path, *, evidence_mode: Literal["trial", "il3"] = "trial") ->
         metrics=aggregate,
         robots=robots,
         maps=maps,
+        closure_experiment=closure_experiment(run),
     )
 
 

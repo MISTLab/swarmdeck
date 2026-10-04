@@ -33,7 +33,8 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
 
 # Declared just before its use so a pin change does not invalidate the apt
 # layers above.
-ARG MGG_REV=9494a98c4e47bd341bb9859ab2d604c415aba1b8
+# Temporary ev2-p0 lane SHA (Tasks 6a/8); replace with merged SHA at integration.
+ARG MGG_REV=aef11c9f8407337f790ae083c57111fbc685e619
 COPY deploy/docker/build-mgg-msgs.sh /tmp/build-mgg-msgs.sh
 RUN bash /tmp/build-mgg-msgs.sh "$MGG_REV"
 ENV AMENT_PREFIX_PATH="/opt/swarmdeck-mgg-msgs:${AMENT_PREFIX_PATH}" \

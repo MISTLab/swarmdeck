@@ -9,7 +9,7 @@ find_package(GTSAM REQUIRED)
 if(NOT CSLAM_SOURCE)
   set(CSLAM_SOURCE /cslam_ws/src/cslam)
 endif()
-foreach(test pose_graph_gnc_configuration pose_graph_rounds pose_graph_inliers pose_graph_election pose_graph_gate pose_graph_noise pose_graph_simulation)
+foreach(test pose_graph_false_closure pose_graph_gnc_configuration pose_graph_rounds pose_graph_inliers pose_graph_election pose_graph_gate pose_graph_noise pose_graph_simulation)
 add_executable(${test}
   ${test}.cpp
   ${CSLAM_SOURCE}/src/back_end/decentralized_pgo.cpp
@@ -51,4 +51,9 @@ endforeach()
 
 foreach(case CompactEvidenceFor1000Poses ExceptionsRetainIndices)
   add_test(NAME GncConfiguration.${case} COMMAND pose_graph_gnc_configuration ${case})
+endforeach()
+
+foreach(case RedundantWrongMeasurementRejectedOrQuantified FirstLinkAmbiguityQuantifiesMapDisplacement)
+  add_test(NAME FalseClosure.${case} COMMAND pose_graph_false_closure ${case}
+    --ros-args --params-file /cslam_ws/install/swarmdeck_cslam/share/swarmdeck_cslam/config/cslam_lidar.yaml)
 endforeach()
