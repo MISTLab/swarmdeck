@@ -1360,13 +1360,17 @@ def test_v2_acceptance_config():
     cfg = yaml.safe_load((repo / "configs/5robot_subt_drone_v2.yaml").read_text())
     base = yaml.safe_load((repo / "configs/5robot_subt_drone.yaml").read_text())
     assert cfg["exploration_architecture"] == "v2"
-    assert cfg["simulation"]["mesh"] == {"range": "unlimited", "cap_bandwidth": False}
+    assert cfg["simulation"]["mesh"] == {
+        **base["simulation"]["mesh"],
+        "range": "unlimited",
+        "cap_bandwidth": False,
+    }
     rest = {
         k: v for k, v in cfg.items() if k not in ("exploration_architecture", "name")
     }
-    rest["simulation"] = {
-        k: v for k, v in rest["simulation"].items() if k != "mesh"
-    } or None
-    if rest["simulation"] is None:
-        del rest["simulation"]
-    assert rest == {k: v for k, v in base.items() if k != "name"}
+    expected = {k: v for k, v in base.items() if k != "name"}
+    for scenario in (rest, expected):
+        scenario["simulation"] = {
+            k: v for k, v in scenario["simulation"].items() if k != "mesh"
+        }
+    assert rest == expected

@@ -79,4 +79,7 @@ recording:
 
 simulation:
   # C8 spelling; the mesh medium reads it as unlimited range, no bandwidth cap.
-  mesh: {range: unlimited, cap_bandwidth: false}
+  mesh:
+    range: unlimited
+    cap_bandwidth: false
+    base_station: {position: [-18.0, 0.0, 0.15]}

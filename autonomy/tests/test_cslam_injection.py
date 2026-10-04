@@ -426,7 +426,9 @@ def test_phase0_image_pins_agree():
         )[1]
         for image in ("mgg", "sim", "robot-ros2")
     ]
-    assert pins == ["9494a98c4e47bd341bb9859ab2d604c415aba1b8"] * 3
+    # One MGG revision for the three images that build its messages; the
+    # value itself is the integration pin (docs/operations/current-stack.md).
+    assert len(set(pins)) == 1
 
 
 def test_receipt_and_decisions_loaded_from_peer_archive(tmp_path):
