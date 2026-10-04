@@ -833,6 +833,9 @@ def analyze(run: Path) -> dict:
             run, start, rows, to_sim
         ),
     }
+    from tools.exploration_score import score_run
+
+    result["exploration_v2"] = score_run(run)
     (run / "metrics.json").write_text(json.dumps(result, indent=2))
     result["_final_columns"] = final_columns
     result["_coverage_columns"] = [sample["columns"] for sample in coverage]

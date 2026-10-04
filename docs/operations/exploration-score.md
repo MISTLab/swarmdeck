@@ -1,0 +1,117 @@
+# Exploration archive scorer
+
+Offline only; no stack, networking, or timing extrapolation:
+
+```bash
+python3 tools/exploration_score.py RUN --output RUN/exploration-score.json
+python3 tools/exploration_score.py /tmp/swarmdeck-lanes/explore-arch/evidence/il3 \
+  --evidence-mode il3 --output /tmp/il3-score.json
+IL3_EVIDENCE=/tmp/swarmdeck-lanes/explore-arch/evidence/il3 \
+  python3 -m pytest -q tests/deployment/test_exploration_score.py
+```
+
+`tools.sim_trial.analyze` retains its previous fields and adds `exploration_v2`.
+The report's `robots[robot].sessions[session]` contains session-specific metrics;
+`metrics` holds fleet diagnostics, not a merger of session goal identities.
+`maps` holds archive-level per-robot attribution. Every metric has `value`,
+`unit`, `source` (`measured` or `proxy`), `complete`, `reason`, `sample_count`.
+Unknown values are null, never passing zeroes. Check each metric's completeness;
+a complete capture does not mean every metric is available.
+
+## Evidence and identities
+
+Native C4 events come from `exploration_events.jsonl`, ordered using the replay
+exporter's simulated-time ordering and wall→sim interpolation. Malformed,
+duplicate, unplaceable or truncated input cannot certify metrics. Extraction
+warnings invalidate the native score. Native plan/selector/status payloads are
+validated; optional fields are not required. Request boundaries delimit motion
+windows. Delayed events retain their original session and cannot complete a new
+session's route. Request IDs remain distinct from session IDs. Unidentified
+legacy adapter goal events stay `unattributed`, not guessed into native sessions.
+
+`trajectory.csv` is preferred (world ground truth); the existing drone report
+loader supplies recorder-state poses only if no trajectory exists. That existing
+report's planar, same-time and flight-specific metrics remain unchanged.
+
+## Geometry and time
+
+- `area_m2_per_min`: new attributed ground XY 20 cm columns between coherent
+  baseline and final snapshots, divided by elapsed simulated minutes. Each own
+  chunk endpoint must match a certified planner floor column and height. No
+  baseline means unknown, not an assumed initially empty map.
+- `cell_overlap`: 4 m world XY cells observed by at least two robots / union.
+  Ground and aerial sets are separate. Fused grids alone are not independent.
+- Attribution uses the existing `peer_maps-*.tgz` source manifests, submap robot
+  IDs, geometry chunks, SDPG products, and recorder snapshots. All product/chunk
+  hashes are checked. Source poses place chunks into their component; recorded
+  world calibration and `T_component_navigation` place that component in world.
+  Missing source provenance, matching planner grid, or placement gives null.
+  Archived grids reuse `parse_sdpg` and its floor/free-space test. A snapshot
+  grid of another revision is never substituted. Gain across multiple planner
+  sessions is deliberately not assigned to individual sessions.
+- Aerial `aerial_footprint_m2` and `aerial_volume_m3` count attributed observed
+  endpoint columns/voxels at 20 cm, not certified traversable ground or carved
+  free volume. They are reported separately from ground area.
+- `revisit_fraction` and `false_done` are null with
+  `requires_phase2_coverage`. Phase 2 owns coverage/reachability certificates;
+  no new certificate input schema is defined here.
+- `revisit_first_visit_60s` is always a proxy: fraction of position samples in a
+  4 m XY cell first visited strictly more than 60 s earlier. No coverage claim.
+- `start_departure_s`: first sample of a run continuously **more than 4 m planar**
+  from the first sample for at least 60 s, relative to the first sample. A cell
+  crossing or brief exit is not departure. Gaps over 2 s break trial persistence.
+  `first_exit_s` is only a diagnostic and must not be used for acceptance.
+- `drone_lead`: largest drone 3-D displacement from its own start / best ground
+  displacement from its own start, over the session window. `drone_lead_600s`
+  uses its first 600 simulated seconds and is unknown on shorter recordings.
+  Zero ground progress gives null.
+- `following_fraction`: 1 Hz samples, moving at least 0.05 m/s within 3 m behind
+  a moving peer, headings within 30°, for at least 5 consecutive samples.
+  Behind means `(follower_position - peer_position) dot peer_velocity < 0`.
+  Qualifying time is a union across peers, divided by moving samples.
+
+## Native event measurements
+
+- Goal/local execution/handover terminal phases count reached/failed/cancelled;
+  handover acceptance is not a terminal success. Repeated terminals of the same
+  route within a session count once. `long_route_success` is reached / terminal
+  routes strictly longer than 10 m; no terminal long routes means null.
+- `no_path_ratio` is no_path cycles / local_plan cycles. Median path length
+  excludes non-path outcomes. Statuses are counted verbatim: neither blocked
+  nor waiting_for_map nor no_local_target is rewritten to exhaustion.
+- `idle_s` is requested exploration without execution. `stopped_s` counts
+  execution below 0.05 m/s in bouts of at least 1 s. Motion intervals longer
+  than 2 s are unknown, not idle/stopped. `stops_per_100m` divides stop bouts by
+  executing distance; zero distance gives null. Gap-limited values are partial
+  and have `complete=false`.
+- `timing` has count, median, nearest-rank p95 and maximum per native component.
+  These are observed event durations, **not Orin qualification**. Missing native
+  global timing remains unavailable; free-text timing never substitutes for it.
+- `mesh` reports directional pair/channel/counter deltas and per-sim-second
+  rates, with drop reasons preserved. A decrease or process restart resets the
+  baseline to zero; the first observed snapshot is only a baseline.
+- Safety counts consume native safety events. Tilt during identified v2
+  execution counts as planner-caused. No instrumented evidence means unknown.
+
+## Archive handling and il3
+
+Tar members are streamed into private numbered temporary spool files, never
+extracted under member paths. Epoch geometry symlinks (for example
+`geometry -> runs/<run_id>/geometry`) resolve **only in memory**: the target
+must be relative, exist in the archive, and normalize inside the same peer's
+directory. Absolute/escaping/cross-peer/dangling/cyclic links, hardlinks,
+devices, absolute or `..` member paths, duplicate names, missing referenced
+members, corrupt gzip/tar, and hash mismatches raise `ValueError`. Disk space
+proportional to the archive is required. Loose evidence symlinks are rejected
+before trial loaders run.
+
+`--evidence-mode il3` alone enables the historical regression window, inclusive
+of seconds 14:20:50 through 14:39:09 UTC on 2026-10-03. Legacy summaries are
+normalized to `legacy_plan`, never native events. Pose-count mode excludes zero
+poses (which have their own counter). Position logs are sparse (~5 s); the
+10 s maximum gap and wall-time persistence are explicitly proxy evidence, not
+simulated-time acceptance. It pins 566 ground requests, 222 zero-pose requests,
+mode 13 (59), 162 in 11–14, **16** at least 25, 442 drone requests, 332 home
+unreachable, largest done frontier count 175, and revisit proxy 69/213 over 70
+cells. Drone persistent departure is 66.902 s, versus first exit 25.901 s.
+Missing `IL3_EVIDENCE` skips the opt-in test and is not an acceptance pass.
