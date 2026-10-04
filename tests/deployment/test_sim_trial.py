@@ -2035,14 +2035,15 @@ def test_the_state_recorder_writes_robot_states_until_stopped(tmp_path):
     assert records[-1]["flight"]["state"] == "landed"
 
 
+@pytest.mark.parametrize("architecture", ["legacy", "v2"])
 def test_run_trial_records_states_and_launches_drones_before_explore(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, architecture
 ):
     trial = sim_trial.Trial(run_args(tmp_path))
     trial.run.mkdir(parents=True)
     calls = []
     trial.launch = lambda: calls.append("launch")
-    trial.describe_stack = lambda: {}
+    trial.describe_stack = lambda: {"exploration_architecture": architecture}
     trial.robots = ["robot_0", "robot_4"]
     trial.mission = "m"
     trial.start_recorder = lambda: calls.append("recorder")
@@ -2075,6 +2076,7 @@ def test_run_trial_records_states_and_launches_drones_before_explore(
     assert calls.index("states") < calls.index(takeoff) < calls.index("gui:start")
     start = json.loads((trial.run / "start.json").read_text())
     assert start["drones"] == ["robot_4"]
+    assert start["exploration_architecture"] == architecture
     # The drones come from the parked fleet state it read for calibration.
     assert len(polls) == 1
 
@@ -2083,7 +2085,7 @@ def test_a_ground_only_run_asks_the_fleet_once(tmp_path, monkeypatch):
     trial = sim_trial.Trial(run_args(tmp_path))
     trial.run.mkdir(parents=True)
     trial.launch = lambda: None
-    trial.describe_stack = lambda: {}
+    trial.describe_stack = lambda: {"exploration_architecture": "legacy"}
     trial.robots = ["robot_0"]
     trial.mission = "m"
     trial.start_recorder = trial.wait_ready = trial.start_state_recorder = lambda: None
@@ -2310,3 +2312,184 @@ def test_archive_operator_commands_keeps_clicks_and_refusals():
     saved = [json.loads(line) for line in sink.getvalue().splitlines()]
     assert all(r["source"] == "server" for r in saved)
     assert saved[1]["reason"] == "mapping authority stale"
+
+
+def _event_line(seq=0):
+    from adapters.exploration_telemetry import EVENT_PREFIX
+
+    return (
+        EVENT_PREFIX
+        + json.dumps(
+            dict(
+                v=1,
+                kind="goal",
+                robot_id="r",
+                stamp=1.0,
+                wall=2.0,
+                boot="123456781234423482341234567890ab",
+                seq=seq,
+                payload=dict(goal_id=1, phase="started", reason="accepted"),
+            )
+        )
+        + "\n"
+    )
+
+
+def test_event_identity_and_conflicts(tmp_path):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    (logs / "a.log").write_text(_event_line())
+    (logs / "b.log").write_text("[INFO] " + _event_line())
+    sim_trial.extract_exploration_events(tmp_path)
+    assert len((tmp_path / "exploration_events.jsonl").read_text().splitlines()) == 1
+    (logs / "b.log").write_text(_event_line().replace('"started"', '"reached"'))
+    with pytest.raises(ValueError, match="conflicting"):
+        sim_trial.extract_exploration_events(tmp_path)
+
+
+def test_archive_extracts_events_and_reports_truncated_tail(tmp_path):
+    _write_run(tmp_path, floor_x=0)
+    logs = tmp_path / "logs"
+    logs.mkdir(exist_ok=True)
+    path = logs / "events.log"
+    path.write_text(_event_line(0) + _event_line(1) + 'SDEVT1 {"v":')
+    with pytest.warns(UserWarning, match="truncated") as warnings:
+        sim_trial.analyze(tmp_path)
+    assert len(warnings) == 1
+    events = [
+        json.loads(line)
+        for line in (tmp_path / "exploration_events.jsonl").read_text().splitlines()
+    ]
+    assert len(events) == 2
+    assert (
+        json.loads((tmp_path / "exploration_events_stats.json").read_text())[
+            "warning_count"
+        ]
+        == 1
+    )
+    path.write_text(_event_line(0) + 'SDEVT1 {"v":\n' + _event_line(1))
+    with pytest.raises(ValueError):
+        sim_trial.analyze(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        b'SDEVT1 {"v":1,"stamp":nu',
+        b'SDEVT1 {"v":1,"wall":1e+',
+        'SDEVT1 {"extra":"'.encode() + b"\xf0\x9f",
+    ],
+)
+@pytest.mark.parametrize("ending", [b"", b"\n", b"\nordinary shutdown log\n"])
+def test_archive_counts_incomplete_json_and_utf8_tail(tmp_path, tail, ending):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    (logs / "a.log").write_bytes(_event_line().encode() + tail + ending)
+    with pytest.warns(UserWarning, match="truncated"):
+        stats = sim_trial.extract_exploration_events(tmp_path)
+    assert stats == {"event_count": 1, "warning_count": 1}
+
+
+def test_event_identity_conflicts_do_not_equate_boolean_and_number(tmp_path):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    line = _event_line().replace(
+        '"reason": "accepted"', '"reason": "accepted", "extra": true'
+    )
+    (logs / "a.log").write_text(line + line.replace('"extra": true', '"extra": 1'))
+    with pytest.raises(ValueError, match="conflicting"):
+        sim_trial.extract_exploration_events(tmp_path)
+    assert not (tmp_path / "exploration_events.jsonl").exists()
+
+
+def test_archive_rejects_escaping_log_symlink(tmp_path):
+    run = tmp_path / "run"
+    logs = run / "logs"
+    logs.mkdir(parents=True)
+    outside = tmp_path / "outside.log"
+    outside.write_text(_event_line())
+    (logs / "escape.log").symlink_to(outside)
+    with pytest.raises(ValueError, match="escapes"):
+        sim_trial.extract_exploration_events(run)
+
+
+def test_save_logs_preserves_other_evidence_when_event_extraction_fails(
+    tmp_path, monkeypatch
+):
+    trial = sim_trial.Trial.__new__(sim_trial.Trial)
+    trial.run = tmp_path
+    trial.project = "test"
+    trial.docker = lambda *args, **kwargs: "test-mgg-1"
+    trial.container = lambda role: "test-mgg-1"
+    command = {"kind": "operator_command", "type": "drive", "command_id": "teleop"}
+    log = "[operator-command] " + json.dumps(command) + "\nSDEVT1 invalid\n"
+
+    def save_fake_logs(args, *, stdout, **kwargs):
+        assert args == ["docker", "logs", "--timestamps", "test-mgg-1"]
+        stdout.write(log)
+
+    monkeypatch.setattr(sim_trial.subprocess, "run", save_fake_logs)
+    with pytest.raises(ValueError):
+        trial.save_logs()
+    assert (
+        json.loads((tmp_path / "commands.jsonl").read_text())["command_id"] == "teleop"
+    )
+    assert (tmp_path / "obstacle_cells.jsonl").exists()
+    assert json.loads((tmp_path / "obstacle_cells_stats.json").read_text())
+    assert (tmp_path / "mgg.log").read_text() == log
+    assert not (tmp_path / "exploration_events.jsonl").exists()
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("fleet:\n  robot_count: 4\n", "legacy"),
+        ("exploration_architecture: legacy\n", "legacy"),
+        ("exploration_architecture: v2\n", "v2"),
+        ('exploration_architecture: "v2" # comment\n', "v2"),
+        ("exploration_architecture: null\n", "legacy"),
+        ("nested:\n  exploration_architecture: v2\n", "legacy"),
+        ("exploration_architecture: unknown\n", None),
+        ("exploration_architecture: legacy\nexploration_architecture: v2\n", None),
+    ],
+)
+def test_describe_stack_resolves_scenario_without_host_yaml(
+    monkeypatch, tmp_path, text, expected
+):
+    import sys
+
+    from deploy.simulation_launch import architecture_from_config
+
+    monkeypatch.setitem(sys.modules, "yaml", None)
+    trial = sim_trial.Trial(
+        sim_trial.parser().parse_args(["run", "--attach", "--scenario", "ignored"])
+    )
+    trial.inspect_env = lambda service: (
+        {"SWARMDECK_MISSION_ID": "m", "SWARMDECK_CONFIG": "/app/configs/actual.yaml"}
+        if service == "sim"
+        else {}
+    )
+
+    def read_config(*args, **kwargs):
+        assert args == (
+            "exec",
+            trial.container("sim"),
+            "cat",
+            "--",
+            "/app/configs/actual.yaml",
+        )
+        assert kwargs == {"capture": True}
+        return text
+
+    trial.docker = read_config
+    config = tmp_path / "scenario.yaml"
+    config.write_text(text)
+    if expected is None:
+        with pytest.raises(ValueError, match="exploration_architecture"):
+            trial.describe_stack()
+        with pytest.raises(ValueError, match="exploration_architecture"):
+            architecture_from_config(config)
+    else:
+        parameters = trial.describe_stack()
+        assert parameters["exploration_architecture"] == expected
+        assert trial.architecture == architecture_from_config(config) == expected

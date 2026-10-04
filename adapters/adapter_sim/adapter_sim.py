@@ -60,6 +60,15 @@ from adapters.runtime import (
     yaw_of,
 )
 from adapters.session import run_adapter_session
+from adapters.exploration_architecture import exploration_architecture
+from adapters.exploration_telemetry import emit_event
+from adapters.mesh_transport import (
+    CONNECTIVITY_TOPIC,
+    PeerTransport,
+    reject_json_constant,
+    validate_new_snapshot,
+)
+from adapters.network_quality import mesh_network_quality
 from adapters.exploration import is_physical_no_progress_failure
 from adapters.navigation_result import (
     is_recoverable_controller_failure,
@@ -73,7 +82,16 @@ from adapters.peer_separation import (
     is_peer_stop,
     is_priority_wait,
 )
-from adapters.route_progress import route_progress_tick
+from adapters.local_motion_fence import (
+    POSE_STALE_S,
+    bridge_local_fence,
+    local_fence_command,
+    local_fence_tick,
+    newer_sample,
+    odometry_speed,
+    ros_clock_seconds,
+)
+from adapters.route_progress import bridge_route_watchdog, route_progress_tick
 from adapters.tilt_guard import AttitudeSample, bridge_tilt_guard, roll_pitch_of
 from adapters.tilt_retreat import (
     PoseSample,
@@ -154,6 +172,27 @@ def resolve_sim_robot_count(
         else:
             count = int(default)
     return max(1, min(count, 5))
+
+
+def sim_exploration_architecture(
+    server_config: dict | None, scenario_path: str | None
+) -> str:
+    """The fleet's C3 exploration architecture, from the backend's deployment
+    config and the scenario YAML this container launched (``SWARMDECK_CONFIG``).
+
+    The scenario keeps a v2 fleet on the mesh when the backend cannot be
+    reached; a backend that disagrees with it raises rather than picking one.
+    An unreadable scenario path raises too.
+    """
+    scenario = None
+    if scenario_path:
+        import yaml
+
+        path = Path(scenario_path)
+        if not path.is_absolute():
+            path = REPO / path
+        scenario = yaml.safe_load(path.read_text()) or {}
+    return exploration_architecture(server_config, scenario)
 
 
 def camera_point_to_map(
@@ -295,9 +334,25 @@ class RobotBridge(
         tilt_terminal_deg: float | None = None,
         fleet_half_lengths_m: dict | None = None,
         fleet_aerial_ids: frozenset | None = None,
+        exploration_architecture: str = "legacy",
+        fleet_robot_ids: tuple[str, ...] = (),
     ) -> None:
         self.node = node
         self.id = robot_id
+        # Where this robot's peer channels travel: the shared topics, or in
+        # v2 the mesh relay's directional topics (adapters/mesh_transport.py).
+        # One fleet, one transport: every bridge is given the same pair.
+        self.peer_transport = PeerTransport(
+            node, robot_id, exploration_architecture, fleet_robot_ids
+        )
+        # (snapshot, wall time received) of the newest mesh connectivity
+        # snapshot. In v2 the robot's network state is its mesh route to the
+        # base station (_network_quality), not a ping.
+        self._mesh_connectivity: tuple[dict, float] | None = None
+        if exploration_architecture == "v2":
+            node.create_subscription(
+                String, CONNECTIVITY_TOPIC, self._on_mesh_connectivity, 1
+            )
         self.navigation_frame = f"{robot_id}/odom"
         self.http_url = http_url
         self.t0 = time.monotonic()
@@ -314,7 +369,7 @@ class RobotBridge(
                 "ros_distro": "jazzy",
                 "footprint_radius": round(spec.footprint_radius, 3),
                 "footprint": json.loads(spec.footprint),
-                "network_iface": "",
+                "network_iface": "mesh" if exploration_architecture == "v2" else "",
                 "exploration": exploration_config or {},
                 "planning": planning_config or {},
             },
@@ -459,6 +514,31 @@ class RobotBridge(
         # websocket state loop, using the same 20 Hz ROS watchdog as hardware.
         self._watchdog_timer = node.create_timer(0.05, self._watchdogs)
 
+    def _on_mesh_connectivity(self, msg) -> None:
+        """Adopt a newer version 1 snapshot. A malformed one, an older epoch
+        or a tick that does not advance is ignored, so the snapshot in force
+        ages out instead of being refreshed."""
+        current = self._mesh_connectivity
+        try:
+            snapshot = json.loads(msg.data, parse_constant=reject_json_constant)
+            if not validate_new_snapshot(snapshot, current[0] if current else None):
+                return
+        except (TypeError, ValueError):
+            return
+        self._mesh_connectivity = (snapshot, time.monotonic())
+
+    def _network_quality(self, iface: str):
+        if iface != "mesh" or self.peer_transport.architecture != "v2":
+            return super()._network_quality(iface)
+        snapshot, received_wall_s = self._mesh_connectivity or (None, None)
+        return mesh_network_quality(
+            snapshot,
+            self.id,
+            self.node.get_clock().now().nanoseconds / 1e9,
+            time.monotonic(),
+            received_wall_s,
+        )
+
     def _on_odom(self, msg: Odometry) -> None:
         """Wheel odometry — a FALLBACK only. See map_pose() for why."""
         p = msg.pose.pose
@@ -468,6 +548,16 @@ class RobotBridge(
             "z": p.position.z,
             "yaw": yaw_of(p.orientation),
         }
+        # The measured speed, for the local motion fence.
+        speed = odometry_speed(msg)
+        if speed is not None:
+            self._local_speed = newer_sample(
+                getattr(self, "_local_speed", None),
+                (speed,),
+                stamp_seconds(getattr(msg, "header", None)),
+                ros_clock_seconds(self.node),
+                time.monotonic(),
+            )
 
     def _on_tf(self, msg: TFMessage) -> None:
         """Track only the continuous odometry-to-base transform."""
@@ -486,6 +576,14 @@ class RobotBridge(
                 "z": t.translation.z,
                 "yaw": yaw_of(t.rotation),
             }
+            # Timed from its stamp, for the local motion fence.
+            self._local_pose = newer_sample(
+                getattr(self, "_local_pose", None),
+                (t.translation.x, t.translation.y),
+                stamp_seconds(stamped.header),
+                ros_clock_seconds(self.node),
+                time.monotonic(),
+            )
             # Kept apart from the pose, which robot_state reports as it is.
             self._odom_roll_pitch = roll_pitch_of(t.rotation)
             sample = PoseSample(
@@ -771,6 +869,8 @@ class RobotBridge(
                 # against its replacement route for 8.7 s (S:853-860).
                 self._clear_escape()
             generation = self._goal_generation
+            # A whole route is not a spliced local path: no prefix fence.
+            self._local_fence = None
             self._hold_goal_motion()
             try:
                 future = self.path_client.send_goal_async(request)
@@ -798,6 +898,319 @@ class RobotBridge(
             self.nav_status, self.mode = "active", "nav"
             future.add_done_callback(lambda done: self._goal_response(done, generation))
             return generation
+
+    # -- spliced local paths (exploration v2) ------------------------------
+    #
+    # The local planner extends the executing path every cycle. Each extension
+    # is a new FollowPath goal that preempts the running one inside Nav2's
+    # controller, so the robot never stops between plans; the relay stays
+    # open and the replaced handle retires silently. The local motion fence
+    # (adapters/local_motion_fence.py) caps every relayed command so the robot
+    # can stop within the committed prefix of the accepted path.
+
+    def splice_path(self, plan, expected_generation: int) -> int | bool | None:
+        """Hand a validated ``LocalPath`` to the controller without stopping.
+
+        Returns the goal generation once the goal is sent (the dispatch the
+        splicer may accept on), None when ``expected_generation`` lost
+        ownership, and False when nothing was sent. While a path of the same
+        session executes behind an open relay, the relay stays open;
+        otherwise it opens only when Nav2 accepts. The fence is armed with
+        ``plan`` only on acceptance, and never after a Stop, cancel, teleop
+        or ``fence_local_motion`` that came first.
+        """
+        route = plan.plan
+        if not route.poses:
+            return False
+        with self._goal_lock:
+            if expected_generation != self._goal_generation:
+                return None
+        if not self.path_client.server_is_ready():
+            self.node.get_logger().error(
+                f"[{self.id}] Nav2 FollowPath action server is not ready"
+            )
+            return False
+
+        from adapters.exploration import follow_path_goal
+
+        request = follow_path_goal(route)
+        fence = bridge_local_fence(self)
+        with self._goal_lock:
+            if expected_generation != self._goal_generation:
+                return None
+            self._local_fence = fence  # a whole route may have dropped it
+            continuous = (
+                self._goal_handle is not None
+                and self._nav_execution_enabled
+                and fence.armed
+                and fence.session_id == plan.session_id
+            )
+            if not continuous:
+                self._stop_tilt_retreat("superseded by a new route")
+                self._clear_escape()
+                fence.invalidate()
+                self._hold_goal_motion()
+            generation = self._goal_generation
+            token = getattr(self, "_local_fence_token", 0)
+            serial = getattr(self, "_splice_serial", 0) + 1
+            self._splice_serial = serial
+            try:
+                future = self.path_client.send_goal_async(request)
+            except Exception as exc:
+                self.node.get_logger().error(
+                    f"[{self.id}] local path submission failed: {exc}"
+                )
+                if not continuous:
+                    self.goal = None
+                    self.planned_path = []
+                    self.nav_status, self.mode = "idle", "idle"
+                return False
+            if not continuous:
+                self._show_route(generation, route)
+                self._reset_route_watchdog()
+                self.nav_status, self.mode = "active", "nav"
+            self._note_pending_splice(serial)
+            future.add_done_callback(
+                lambda done: self._splice_response(
+                    done, generation, token, serial, plan
+                )
+            )
+            return generation
+
+    def _show_route(self, generation: int, route) -> None:
+        final = route.poses[-1]
+        self.goal = {
+            "x": final.x,
+            "y": final.y,
+            "z": final.z,
+            "yaw": math.atan2(
+                2.0 * (final.qw * final.qz + final.qx * final.qy),
+                1.0 - 2.0 * (final.qy * final.qy + final.qz * final.qz),
+            ),
+            "frame_id": route.frame_id,
+        }
+        self.planned_path = [{"x": pose.x, "y": pose.y} for pose in route.poses]
+        self._follow_path_display = (generation, route)
+
+    def _splice_current(self, generation: int, token: int, serial: int) -> bool:
+        """Whether a splice sent as ``serial`` may still execute. Caller locks."""
+        return (
+            generation == self._goal_generation
+            and token == getattr(self, "_local_fence_token", 0)
+            and serial > getattr(self, "_splice_accepted", 0)
+            and self.nav_status == "active"
+        )
+
+    def _fail_splice(self, generation: int) -> None:
+        """Stop the executing path as well as the failed splice. Caller locks."""
+        handle = self._goal_handle
+        if handle is not None:
+            try:
+                handle.cancel_goal_async()
+            except Exception:
+                self._mark_nav_quiet_unknown(generation)
+        self._finish_goal("failed", generation)
+
+    def _note_pending_splice(self, serial: int) -> None:
+        """Remember that splice ``serial`` is in flight. Caller locks."""
+        pending = set(getattr(self, "_pending_splices", ()))
+        pending.add(serial)
+        self._pending_splices = pending
+
+    def _splice_result(self, future, generation, handle, serial) -> None:
+        """The terminal of a goal ``splice_path`` sent as ``serial``.
+
+        Continuous splices keep the goal generation, so only the current goal
+        may end it: a replaced, fenced, failed or late goal settles silently,
+        however many replacements followed. Nav2 may also deliver the current
+        goal's preempted result before a newer splice's acceptance; that
+        result waits until no splice sent after it is pending.
+        """
+        with self._goal_lock:
+            if handle is not self._goal_handle or generation != self._goal_generation:
+                # A watchdog may have retired it; its outcome is recorded.
+                self._settle_retired_route_handle(handle)
+                try:
+                    status = future.result().status
+                except Exception:
+                    self._mark_nav_quiet_unknown(generation)
+                    return
+                if status not in {
+                    GoalStatus.STATUS_SUCCEEDED,
+                    GoalStatus.STATUS_CANCELED,
+                    GoalStatus.STATUS_ABORTED,
+                }:
+                    self._mark_nav_quiet_unknown(generation)
+                return
+            if any(later > serial for later in getattr(self, "_pending_splices", ())):
+                deferred = list(getattr(self, "_deferred_results", []))
+                deferred.append((future, generation, handle, serial))
+                self._deferred_results = deferred
+                return
+            from adapters.local_execution import local_controller_result
+
+            if local_controller_result(self, future):
+                return
+            self._goal_result(future, generation, handle)
+
+    def _resolve_pending_splice(self, serial: int) -> None:
+        """Release results no later pending splice holds back any more."""
+        with self._goal_lock:
+            pending = set(getattr(self, "_pending_splices", ()))
+            pending.discard(serial)
+            self._pending_splices = pending
+            ready, waiting = [], []
+            for entry in getattr(self, "_deferred_results", []):
+                held = any(later > entry[3] for later in pending)
+                (waiting if held else ready).append(entry)
+            self._deferred_results = waiting
+            # A replaced goal is no longer current and settles silently; any
+            # other outcome (rejection, Stop, fence) is decided as usual.
+            for entry in ready:
+                self._splice_result(*entry)
+
+    def _splice_response(self, future, generation, token, serial, plan) -> None:
+        try:
+            self._settle_splice(future, generation, token, serial, plan)
+        finally:
+            self._resolve_pending_splice(serial)
+
+    def _settle_splice(self, future, generation, token, serial, plan) -> None:
+        try:
+            handle = future.result()
+        except Exception as exc:
+            with self._goal_lock:
+                self._mark_nav_quiet_unknown(generation)
+                if not self._splice_current(generation, token, serial):
+                    return
+                self.node.get_logger().error(
+                    f"[{self.id}] local path request failed: {exc}"
+                )
+                self._fail_splice(generation)
+            return
+        with self._goal_lock:
+            if not self._splice_current(generation, token, serial):
+                # Stop, teleop, a fence or a newer splice won the race. The
+                # late goal is cancelled once and never reopens the relay.
+                if handle.accepted:
+                    try:
+                        handle.cancel_goal_async()
+                    except Exception:
+                        self._mark_nav_quiet_unknown(generation)
+                    try:
+                        handle.get_result_async().add_done_callback(
+                            lambda done: self._splice_result(
+                                done, generation, handle, serial
+                            )
+                        )
+                    except Exception:
+                        self._mark_nav_quiet_unknown(generation)
+                return
+            if not handle.accepted:
+                self.node.get_logger().warn(f"[{self.id}] local path rejected")
+                self._fail_splice(generation)
+                return
+            previous = self._goal_handle
+            if previous is not None and previous is not getattr(
+                self, "_splice_handle", None
+            ):
+                # A whole route preempted by a local path: its late result
+                # goes through _goal_result, which must not relabel this goal.
+                self._retire_route_handle(generation, previous)
+            self._goal_handle = handle
+            self._splice_handle = handle
+            self._splice_accepted = serial
+            bridge_local_fence(self).arm(plan.session_id, plan)
+            watchdog = bridge_route_watchdog(self)
+            if previous is not None:
+                watchdog.splice(plan.plan)
+            else:
+                watchdog.reset()
+            self._show_route(generation, plan.plan)
+            exploration = getattr(self, "exploration", None)
+            if exploration is not None:
+                exploration.controller_accepted(generation)
+            try:
+                result = handle.get_result_async()
+                result.add_done_callback(
+                    lambda done: self._splice_result(done, generation, handle, serial)
+                )
+            except Exception:
+                self._mark_nav_quiet_unknown(generation)
+                self._fail_splice(generation)
+                return
+            if self._goal_handle is handle:
+                self._nav_execution_enabled = True
+
+    def fence_local_motion(self, reason: str) -> None:
+        """Stop local-path motion now, whatever the cancel latency.
+
+        For an invalidated prefix, Stop or the end of a session: the relay
+        closes and a zero command goes out before the controller goal is
+        cancelled. The goal generation and an active status are kept, so the
+        owner can splice a replacement path; any splice already in flight is
+        cancelled on acceptance instead of executing.
+        """
+        with self._goal_lock:
+            self._local_fence_token = getattr(self, "_local_fence_token", 0) + 1
+            fence = getattr(self, "_local_fence", None)
+            if fence is not None:
+                fence.invalidate()
+            self._hold_goal_motion()
+            self.pub_cmd.publish(Twist())
+            handle = self._goal_handle
+            self._goal_handle = None
+            self._reset_route_watchdog()
+            if handle is not None:
+                # Its late result is no longer current: _splice_result
+                # settles it silently.
+                try:
+                    handle.cancel_goal_async()
+                except Exception:
+                    self._mark_nav_quiet_unknown(self._goal_generation)
+            self.node.get_logger().warn(f"[{self.id}] local motion fenced: {reason}")
+
+    def _on_nav_cmd_vel(self, msg) -> None:
+        """Relay Nav2's smoothed command, capped by the local motion fence."""
+        if not self._nav_execution_enabled:
+            return
+        with goal_lock_if_free(self) as held:
+            if not held or not self._nav_execution_enabled:
+                return
+            super()._on_nav_cmd_vel(local_fence_command(self, msg))
+
+    def _local_motion_sample(self, frame):
+        """The odom -> base_link position, its speed and age; None if stale.
+
+        Ages count from each sample's stamp, so a late delivery is stale.
+        """
+        name = str(frame or "").lstrip("/")
+        if name not in {f"{self.id}/odom", str(self.navigation_frame).lstrip("/")}:
+            return None
+        pose = getattr(self, "_local_pose", None)
+        if pose is None:
+            return None
+        now = time.monotonic()
+        age = now - pose.measured_at
+        if age > POSE_STALE_S:
+            return None
+        speed = getattr(self, "_local_speed", None)
+        if speed is not None and now - speed.measured_at <= POSE_STALE_S:
+            speed = speed.value[0]
+        else:
+            speed = None
+        return pose.value, speed, age
+
+    def local_motion_fence_watchdog(self) -> None:
+        """50 Hz: re-cap the relayed command as the robot nears the boundary."""
+        try:
+            with goal_lock_if_free(self) as held:
+                if held:
+                    local_fence_tick(self)
+        except Exception as exc:
+            self.node.get_logger().warn(
+                f"[{self.id}] local motion fence watchdog failed: {exc}"
+            )
 
     def _mark_nav_quiet_unknown(self, generation: int) -> None:
         self._nav_quiet_unknown = True
@@ -1314,6 +1727,7 @@ class RobotBridge(
         after 0.3 m) left it where MGG finds no admissible end. False leaves
         the existing behaviour: stopped, recovery left to the planner.
         """
+        emit_event("safety", self.id, {"type": "tilt", "cause": "unknown"}, None)
         retreat = getattr(self, "_tilt_retreat", None)
         if retreat is None:
             return False
@@ -1555,6 +1969,7 @@ class RobotBridge(
         otherwise whether it has a movement attempt left.
         """
         for owner in (
+            getattr(self, "local_executor", None),
             getattr(self, "exploration", None),
             getattr(self, "objective_planner", None),
         ):
@@ -1745,6 +2160,14 @@ class RobotBridge(
 
     def _cancel_nav(self) -> int:
         with self._goal_lock:
+            from adapters.local_execution import LocalPathExecutor
+
+            executor = getattr(self, "local_executor", None)
+            if isinstance(executor, LocalPathExecutor):
+                executor.end("cancelled")
+            fence = getattr(self, "_local_fence", None)
+            if fence is not None:
+                fence.invalidate()
             self._hold_goal_motion()
             cancelled_generation = self._goal_generation
             self._goal_generation += 1  # Ignore callbacks from superseded goals.
@@ -2083,9 +2506,20 @@ def build_bridges(
     platforms: list[str],
     fleet_cfg: dict,
     start_poses: dict,
+    architecture: str | None = None,
 ) -> list[RobotBridge]:
-    """One RobotBridge per simulated robot, configured from the session config."""
+    """One RobotBridge per simulated robot, configured from the session config.
+
+    ``architecture`` is the fleet's ``sim_exploration_architecture``; it must
+    agree with any ``exploration_architecture`` in ``fleet_cfg`` (C3).
+    """
+    from adapters.exploration_architecture import exploration_architecture
+
+    architecture = exploration_architecture(
+        fleet_cfg, {"exploration_architecture": architecture}
+    )
     thresholds = sim_tilt_thresholds(fleet_cfg)
+    fleet_ids = tuple(f"{prefix}{i}" for i in range(len(platforms)))
     from drone_bridge import DroneBridge
 
     half_lengths = fleet_half_lengths(prefix, platforms)
@@ -2101,6 +2535,7 @@ def build_bridges(
                 platform,
                 **({"fleet_cfg": fleet_cfg} if drone else {}),
                 exploration_config={
+                    "exploration_architecture": architecture,
                     "enabled": os.environ.get("SWARMDECK_MGG_ENABLED", "0").lower()
                     in ("1", "true", "yes"),
                     "peer_coordination": os.environ.get(
@@ -2122,11 +2557,14 @@ def build_bridges(
                     ),
                 },
                 planning_config={
+                    "exploration_architecture": architecture,
                     "backend": os.environ.get("SWARMDECK_PLANNING_BACKEND", ""),
                     **planning_limits(platform),
                 },
                 fleet_half_lengths_m=half_lengths,
                 fleet_aerial_ids=aerial_ids,
+                exploration_architecture=architecture,
+                fleet_robot_ids=fleet_ids,
                 **thresholds[platform],
             )
         )
@@ -2158,7 +2596,9 @@ def main() -> None:
     node = create_adapter_node()
     http_url = f"http://{args.host}:{args.port}"
     fleet_cfg: dict = {}
+    deployment_cfg: dict = {}
     start_poses: dict = {}
+    deployment_cfg = None
     try:
         with urllib.request.urlopen(f"{http_url}/api/config", timeout=5) as response:
             deployment_cfg = json.loads(response.read()).get("config") or {}
@@ -2166,6 +2606,10 @@ def main() -> None:
         start_poses = (deployment_cfg.get("map") or {}).get("start_poses") or {}
     except Exception as exc:
         print(f"[adapter_sim] fleet config unavailable ({exc})")
+    architecture = sim_exploration_architecture(
+        deployment_cfg, os.environ.get("SWARMDECK_CONFIG")
+    )
+    print(f"[adapter_sim] exploration architecture: {architecture}")
     config_count = fleet_cfg.get("robot_count")
     try:
         config_count_int = int(config_count) if config_count is not None else None
@@ -2186,7 +2630,13 @@ def main() -> None:
         platforms = [DEFAULT_ROBOT_PROFILE] * robot_count
 
     bridges = build_bridges(
-        node, http_url, args.prefix, platforms[:robot_count], fleet_cfg, start_poses
+        node,
+        http_url,
+        args.prefix,
+        platforms[:robot_count],
+        fleet_cfg,
+        start_poses,
+        architecture=architecture,
     )
     for bridge in bridges:
         print(

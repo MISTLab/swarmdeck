@@ -1212,3 +1212,165 @@ def test_aerial_sweep_uses_mgg_voxel_not_adapter_cell(
     assert drone["RobotParams.size"][0] == pytest.approx(
         drone_config.MIN_AERIAL_FREE_RUN_M - module.MOLA_MAP_RESOLUTION_M + 1e-6
     )
+
+
+def load_scenario_fleet_launch(monkeypatch, config, name):
+    repo = Path(__file__).parents[2]
+    monkeypatch.syspath_prepend(str(repo / "adapters/protocol"))
+    monkeypatch.syspath_prepend(str(repo / "swarmdeck_ros/src"))
+    monkeypatch.setenv("SWARMDECK_CONFIG", str(config))
+    spec = importlib.util.spec_from_file_location(
+        name, repo / "deploy/mgg/fleet.launch.py"
+    )
+    fleet_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fleet_module)
+    return fleet_module.generate_launch_description()
+
+
+def _executables(nodes, executable):
+    return [node for node in nodes if getattr(node, "executable", "") == executable]
+
+
+def test_switch_ground_only(launch_module, monkeypatch):
+    """C3, phase 1a: the v2 scenario runs v2 on its four ground robots, each
+    beside its own local planner; the drone's planner stays legacy."""
+    repo = Path(__file__).parents[2]
+    nodes = load_scenario_fleet_launch(
+        monkeypatch, repo / "configs/5robot_subt_drone_v2.yaml", "mgg_v2_switch"
+    )
+    planners = _executables(nodes, "mggplanner_node")
+    architectures = [p.parameters[-1]["exploration_architecture"] for p in planners]
+    local = _executables(nodes, "mgg_local_planner_node")
+    local_count = len(local)
+    assert architectures == ["v2"] * 4 + ["legacy"]
+    assert local_count == 4
+    assert [node.namespace for node in local] == [
+        f"robot_{i}/mgg/local_planner" for i in range(4)
+    ]
+    assert all(node.package == "mgg_ros" for node in local)
+    # A local planner that exits shuts the fleet down, as a planner does.
+    exits = [
+        node.args[0].target_action
+        for node in nodes
+        if node.args and hasattr(node.args[0], "target_action")
+    ]
+    assert all(any(e is node for e in exits) for node in local)
+
+    legacy = load_scenario_fleet_launch(
+        monkeypatch, repo / "configs/5robot_subt_drone.yaml", "mgg_legacy_switch"
+    )
+    assert [
+        p.parameters[-1]["exploration_architecture"]
+        for p in _executables(legacy, "mggplanner_node")
+    ] == ["legacy"] * 5
+    assert _executables(legacy, "mgg_local_planner_node") == []
+
+
+def test_robot_nodes_reject_unknown_architecture(launch_module):
+    with pytest.raises(ValueError, match="exploration_architecture"):
+        launch_module.robot_nodes(
+            "robot_0",
+            "robot_0/odom",
+            "/robot_0/odom",
+            "/robot_0/tf",
+            "/robot_0/tf_static",
+            "params.yaml",
+            True,
+            architecture="v3",
+        )
+
+
+def test_aerial_planner_is_forced_to_legacy(launch_module):
+    nodes = launch_module.robot_nodes(
+        "robot_4",
+        "robot_4/odom",
+        "/robot_4/odom",
+        "/robot_4/tf",
+        "/robot_4/tf_static",
+        "params.yaml",
+        True,
+        planner_overrides={"RobotParams.type": "kAerialRobot"},
+        architecture="v2",
+    )
+    planner = _executables(nodes, "mggplanner_node")[0]
+    assert planner.parameters[-1]["exploration_architecture"] == "legacy"
+    assert _executables(nodes, "mgg_local_planner_node") == []
+
+
+def test_v2_local_remaps(launch_module, monkeypatch, tmp_path):
+    nodes = launch_module.robot_nodes(
+        "robot_0",
+        "robot_0/odom",
+        "/robot_0/odom",
+        "/robot_0/tf",
+        "/robot_0/tf_static",
+        "params.yaml",
+        True,
+        architecture="v2",
+    )
+    planner = _executables(nodes, "mggplanner_node")[0]
+    (local,) = _executables(nodes, "mgg_local_planner_node")
+    remaps = local.remappings
+    assert ("pointcloud", "/robot_0/scan/points") in remaps
+    assert ("global_guidance", "/robot_0/mgg/global_guidance") in remaps
+    assert ("no_go_zones", "/robot_0/mgg/no_go_zones") in remaps
+    assert ("odometry", "/robot_0/odom") in remaps
+    assert ("/tf", "/robot_0/tf") in remaps
+    assert ("/tf_static", "/robot_0/tf_static") in remaps
+    # The local planner reads the planner's own robot, planning and sensor
+    # parameters, so both plan for the same body.
+    assert local.parameters == planner.parameters
+
+    repo = Path(__file__).parents[2]
+    import yaml
+
+    config = yaml.safe_load(
+        (repo / "adapters/adapter_ros2/config/bunker.yaml").read_text()
+    )
+    config["exploration_architecture"] = "v2"
+    robot_config = tmp_path / "bunker_v2.yaml"
+    robot_config.write_text(yaml.safe_dump(config))
+    spec = importlib.util.spec_from_file_location(
+        "mgg_hardware_v2", repo / "deploy/mgg/hardware.launch.py"
+    )
+    hardware = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hardware)
+    monkeypatch.setenv("SWARMDECK_ROBOT_CONFIG", str(robot_config))
+    monkeypatch.setenv("SWARMDECK_ROBOT_ID", "botman_0")
+    monkeypatch.setenv("SWARMDECK_PEER_NAMES", '["botman_0"]')
+    description = hardware.generate_launch_description()
+    (hw_local,) = _executables(description, "mgg_local_planner_node")
+    hw_cloud = dict(hw_local.remappings)["pointcloud"]
+    assert hw_cloud == "/ouster/points"
+    assert hw_local.namespace == "botman_0/mgg/local_planner"
+    assert (
+        _executables(description, "mggplanner_node")[0].parameters[-1][
+            "exploration_architecture"
+        ]
+        == "v2"
+    )
+
+
+def test_v2_acceptance_config():
+    """C8: the phase-1 acceptance scenario is the drone scenario on v2 with an
+    unlimited, uncapped mesh, and nothing else changed."""
+    import yaml
+
+    repo = Path(__file__).parents[2]
+    cfg = yaml.safe_load((repo / "configs/5robot_subt_drone_v2.yaml").read_text())
+    base = yaml.safe_load((repo / "configs/5robot_subt_drone.yaml").read_text())
+    assert cfg["exploration_architecture"] == "v2"
+    assert cfg["simulation"]["mesh"] == {
+        **base["simulation"]["mesh"],
+        "range": "unlimited",
+        "cap_bandwidth": False,
+    }
+    rest = {
+        k: v for k, v in cfg.items() if k not in ("exploration_architecture", "name")
+    }
+    expected = {k: v for k, v in base.items() if k != "name"}
+    for scenario in (rest, expected):
+        scenario["simulation"] = {
+            k: v for k, v in scenario["simulation"].items() if k != "mesh"
+        }
+    assert rest == expected

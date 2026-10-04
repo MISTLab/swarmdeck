@@ -1,5 +1,6 @@
 """Small peer SLAM diagnostics, independent of map geometry and solver authority."""
 
+from .cslam_closures import validate_closure_panel
 from .replication import identity
 from .map_epochs import robot_run_id
 
@@ -36,4 +37,10 @@ def peer_status(value, robot_id, mission_id=None):
         if error is not None and (not isinstance(error, str) or len(error) > 2000):
             raise ValueError("invalid peer product error")
         result["product_error"] = error
+    # Optional: older peers report no per-closure decisions.
+    if "closures" in value or "closure_total" in value:
+        result["closures"] = validate_closure_panel(
+            value.get("closures"), value.get("closure_total")
+        )
+        result["closure_total"] = value["closure_total"]
     return result

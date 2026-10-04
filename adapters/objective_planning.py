@@ -28,6 +28,8 @@ MAX_NAV_FAILURE_REASON_LENGTH = 512
 # How often controller recovery checks whether a tilt retreat has ended, s.
 TILT_RETREAT_POLL_S = 0.1
 FULL_ROUTE_ENDPOINT_TOLERANCE_M = 0.001
+# Matches MGG's default reach distance; planning.goal_tolerance_m overrides it.
+DEFAULT_GOAL_TOLERANCE_M = 0.3
 # PlanObjective.Response.DEPARTURE_FIRST: a validated departure leg to a
 # refuge where the robot can turn, not the objective's route. MGG's stored
 # reverse exit or an ordinary departure, forward or reverse. Read from the
@@ -86,6 +88,7 @@ class MggObjectivePlanning:
             )
         self.component_id = str(config.get("component_id") or self.frame)
         self.timeout_s = max(0.1, float(config.get("objective_timeout_s", 30.0)))
+        self.goal_tolerance_m = config.get("goal_tolerance_m", DEFAULT_GOAL_TOLERANCE_M)
         self.planar_tolerance_m = max(
             0.0, float(config.get("planar_tolerance_m", 0.10))
         )
@@ -633,6 +636,35 @@ class MggObjectivePlanning:
             except ValueError as exc:
                 self._fail_if_current(str(exc), claim.generation)
                 return False
+        from adapters.local_execution import ground_v2, local_executor
+
+        if ground_v2(self.bridge):
+            try:
+                tolerance_m = float(goal.get("tolerance_m", self.goal_tolerance_m))
+                if not math.isfinite(tolerance_m) or tolerance_m < 0:
+                    raise ValueError
+            except (TypeError, ValueError, OverflowError):
+                self._fail_if_current("invalid goal tolerance", claim.generation)
+                return False
+            # The local planner requests global guidance itself. Never execute
+            # PlanObjective's whole route or a legacy DEPARTURE_FIRST leg.
+            with self.bridge._goal_lock:
+                if not self._owns(claim.generation):
+                    return False
+                executor = local_executor(self.bridge)
+                session = executor.begin(
+                    "FOLLOW_ROUTE",
+                    claim.generation,
+                    goal=goal,
+                    tolerance_m=tolerance_m,
+                    route=probe.plan.poses if probe is not None else (),
+                )
+                if session is None:
+                    self._fail_if_current(executor.reason, claim.generation)
+                    return False
+                with self._lock:
+                    self._objective_goal = deepcopy(goal)
+                return True
         deadline = time.monotonic() + self.timeout_s
         for attempt in range(self.authority_replan_max_attempts + 1):
             if not self._owns(claim.generation):
@@ -1062,7 +1094,13 @@ def configure_objective_planning(bridge):
         bridge.objective_planner.terrain_exclusions = shared_terrain_exclusions(bridge)
     bridge.goal_exploration = None
     exploration = getattr(bridge, "exploration", None)
-    if bridge.objective_planner is not None and exploration is not None:
+    from adapters.local_execution import ground_v2
+
+    if (
+        bridge.objective_planner is not None
+        and exploration is not None
+        and not ground_v2(bridge)
+    ):
         from adapters.goal_exploration import GoalExploration
 
         try:

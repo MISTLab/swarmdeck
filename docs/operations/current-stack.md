@@ -14,7 +14,11 @@ terrain authority for the paths it sends. This depends on MGG's sent-path
 terrain certifier (one sliding-window step-and-grade rule at native spacing,
 lane mgg-integ2), pinned here at MGG
 `9494a98c4e47bd341bb9859ab2d604c415aba1b8`. Never deploy this adapter with an
-MGG older than that. EGO remains at
+MGG older than that. The phase-0 images retain this published pin: p0's MGG
+changes add telemetry/replay helpers and tests, not messages. The supervisor
+will pin the merged, published MGG SHA in all three consumers (`Dockerfile.mgg`,
+`.sim`, `.robot-ros2`) and the pin-coherence test at integration, before v2
+acceptance builds. EGO remains at
 `d4d31d858da71a7c69eca506858c3aa5582160ab`.
 
 Drone NAVIGATE never borrows the floor under the drone for an unmapped endpoint.

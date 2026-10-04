@@ -3,12 +3,18 @@
 import math
 
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.actions import (
+    DeclareLaunchArgument,
+    IncludeLaunchDescription,
+    OpaqueFunction,
+)
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
+
+from adapters.exploration_architecture import exploration_architecture
 
 _BASE_FRAME = "aslan_base_link"
 _SCAN_FRAME = "aslan_lidar_scan"
@@ -48,10 +54,48 @@ _OBSTACLE_MAX_HEIGHT = 1.800 - _LIDAR_HEIGHT
 _SELF_FILTER_PADDING = 0.050
 
 
+def nav2_params_file(architecture: str) -> str:
+    """The Bunker's Nav2 parameters for an exploration architecture (C3):
+    legacy DWB, or v2's controller-only MPPI over MGG's terrain layer."""
+    if exploration_architecture({"exploration_architecture": architecture}) == "v2":
+        return "botman_nav2_params_v2.yaml"
+    return "botman_nav2_params.yaml"
+
+
+def nav2_include(context):
+    use_sim_time = LaunchConfiguration("use_sim_time")
+    package_share = FindPackageShare("swarmdeck_nav")
+    params_file = nav2_params_file(
+        LaunchConfiguration("exploration_architecture").perform(context)
+    )
+    nav2 = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(
+            PathJoinSubstitution([package_share, "launch", "nav.launch.py"])
+        ),
+        launch_arguments={
+            "namespace": "aslan_0",
+            "use_sim_time": use_sim_time,
+            # The two Bunkers expose the same SuperOdometry/Ouster interfaces
+            # and share the same physical footprint and navigation limits.
+            "params_file": PathJoinSubstitution([package_share, "config", params_file]),
+            "tf_topic": "/tf",
+            "tf_static_topic": "/tf_static",
+            "robot_base_frame": _BASE_FRAME,
+            "obstacle_scan_topic": _SCAN_TOPIC,
+            "obstacle_sensor_frame": _SCAN_FRAME,
+            "robot_radius": _BUNKER_RADIUS,
+            "inflation_radius": "0.50",
+            "footprint": _BUNKER_FOOTPRINT,
+            "controller_cmd_vel_topic": "cmd_vel_nav_raw",
+            "output_cmd_vel_topic": "cmd_vel_nav",
+        }.items(),
+    )
+    return [nav2]
+
+
 def generate_launch_description() -> LaunchDescription:
     use_sim_time = LaunchConfiguration("use_sim_time")
     publish_odom_tf = LaunchConfiguration("publish_odom_tf")
-    package_share = FindPackageShare("swarmdeck_nav")
 
     odometry_tf = Node(
         package="swarmdeck_nav",
@@ -126,31 +170,6 @@ def generate_launch_description() -> LaunchDescription:
         ],
     )
 
-    nav2 = IncludeLaunchDescription(
-        PythonLaunchDescriptionSource(
-            PathJoinSubstitution([package_share, "launch", "nav.launch.py"])
-        ),
-        launch_arguments={
-            "namespace": "aslan_0",
-            "use_sim_time": use_sim_time,
-            # The two Bunkers expose the same SuperOdometry/Ouster interfaces
-            # and share the same physical footprint and navigation limits.
-            "params_file": PathJoinSubstitution(
-                [package_share, "config", "botman_nav2_params.yaml"]
-            ),
-            "tf_topic": "/tf",
-            "tf_static_topic": "/tf_static",
-            "robot_base_frame": _BASE_FRAME,
-            "obstacle_scan_topic": _SCAN_TOPIC,
-            "obstacle_sensor_frame": _SCAN_FRAME,
-            "robot_radius": _BUNKER_RADIUS,
-            "inflation_radius": "0.50",
-            "footprint": _BUNKER_FOOTPRINT,
-            "controller_cmd_vel_topic": "cmd_vel_nav_raw",
-            "output_cmd_vel_topic": "cmd_vel_nav",
-        }.items(),
-    )
-
     return LaunchDescription(
         [
             DeclareLaunchArgument("use_sim_time", default_value="false"),
@@ -167,9 +186,12 @@ def generate_launch_description() -> LaunchDescription:
             # standstill testing while every lookup made in motion
             # interpolated across an inverted pair.
             DeclareLaunchArgument("publish_odom_tf", default_value="true"),
+            # legacy or v2 (adapters/exploration_architecture.py); v2 needs
+            # MGG's local planner publishing its terrain layer.
+            DeclareLaunchArgument("exploration_architecture", default_value="legacy"),
             odometry_tf,
             lidar_frame,
             obstacle_scan,
-            nav2,
+            OpaqueFunction(function=nav2_include),
         ]
     )

@@ -50,3 +50,79 @@ def test_invalid_identity_or_counter_rejected(update):
 def test_old_mission_rejected():
     with pytest.raises(ValueError, match="mission"):
         peer_status(report(), "r0", "92345678-1234-4234-8234-567812345678")
+
+
+def closure(**changes):
+    record = dict(
+        id="a" * 20,
+        **{"from": [0, 10]},
+        to=[1, 20],
+        solution_order=[27, 0],
+        gate_decision="admitted",
+        gnc_weight=0.9,
+        trusted_weight=None,
+        status="accepted",
+        adoption_status="rejected",
+        first_link=False,
+        sim_s=12.5,
+    )
+    return {**record, **changes}
+
+
+def test_peer_status_passes_closures():
+    input_records = [
+        closure(),
+        closure(gate_decision="refused", gnc_weight=None, status="rejected_gate"),
+    ]
+    validated = peer_status(
+        {**report(), "closures": input_records, "closure_total": 2}, "r0", MISSION
+    )
+    assert validated["closures"] == input_records
+    assert validated["closure_total"] == 2
+
+
+def test_closures_roundtrip_through_fleet(monkeypatch):
+    monkeypatch.setenv("SWARMDECK_MISSION_ID", MISSION)
+    registry = Registry()
+    robot = registry.hello({"robot_id": "r0"}, None)
+    status = {**report(), "closures": [closure()], "closure_total": 7}
+    registry.update_state({"robot_id": "r0", "peer_slam": status})
+    assert robot.to_state()["peer_slam"] == status
+
+
+@pytest.mark.parametrize(
+    "update",
+    [
+        {"closures": [closure()] * 101, "closure_total": 101},
+        {"closures": [closure(status="pending")], "closure_total": 1},
+        {
+            "closures": [closure(gate_decision="refused", gnc_weight=0.9)],
+            "closure_total": 1,
+        },
+        {
+            "closures": [
+                closure(gate_decision="refused", gnc_weight=None, status="unknown")
+            ],
+            "closure_total": 1,
+        },
+        {
+            "closures": [closure(status="rejected_gate", gnc_weight=0.0)],
+            "closure_total": 1,
+        },
+        {"closures": [closure()], "closure_total": -1},
+    ],
+)
+def test_peer_status_rejects_101_closures_or_bad_status(update, monkeypatch):
+    with pytest.raises(ValueError):
+        peer_status({**report(), **update}, "r0", MISSION)
+    # The fleet drops the invalid report rather than the robot.
+    monkeypatch.setenv("SWARMDECK_MISSION_ID", MISSION)
+    registry = Registry()
+    robot = registry.hello({"robot_id": "r0"}, None)
+    registry.update_state({"robot_id": "r0", "peer_slam": {**report(), **update}})
+    assert robot.to_state()["peer_slam"] is None
+
+
+def test_old_peer_without_closures_remains_valid():
+    validated = peer_status(report(), "r0", MISSION)
+    assert "closures" not in validated and "closure_total" not in validated

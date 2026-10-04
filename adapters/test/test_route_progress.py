@@ -251,6 +251,32 @@ def test_watchdog_is_disabled_by_a_zero_timeout():
         assert not watchdog.observe(tick * 0.2, next(poses), path, True)
 
 
+def test_watchdog_splice_keeps_the_stall_clock():
+    """A spliced local path replaces the route but not the stall clock."""
+    watchdog = RouteProgressWatchdog(timeout_s=30.0, min_progress_m=0.5)
+    first, second = straight(), tuple((2.0 + p[0], 0.0) for p in straight())
+    poses = rocking(amplitude=0.45)
+    fired = []
+    for tick in range(100):  # 20 s rocking on the first path
+        assert not watchdog.observe(tick * 0.2, next(poses), first, True)
+    watchdog.splice(second)
+    for tick in range(100, 200):
+        if watchdog.observe(tick * 0.2, next(poses), second, True):
+            fired.append(round(tick * 0.2, 6))
+    assert fired == [30.0], "a reset clock would fire at 40 s"
+
+
+def test_watchdog_splice_carries_progress_made_before_it():
+    watchdog = RouteProgressWatchdog(timeout_s=30.0, min_progress_m=0.5)
+    first, second = straight(), tuple((2.0 + p[0], 0.0) for p in straight())
+    watchdog.observe(0.0, (2.0, 0.0), first, True)
+    watchdog.observe(25.0, (2.3, 0.0), first, True)  # 0.3 m since the anchor
+    watchdog.splice(second)
+    watchdog.observe(26.0, (2.55, 0.0), second, True)  # 0.25 m more: re-anchored
+    assert not watchdog.observe(50.0, (2.55, 0.0), second, True)
+    assert watchdog.observe(56.0, (2.55, 0.0), second, True)
+
+
 def test_watchdog_without_a_pose_gathers_no_evidence():
     watchdog = RouteProgressWatchdog(timeout_s=30.0)
     path = straight()
@@ -557,3 +583,87 @@ def test_sim_watchdog_failure_reaches_exploration_recovery(sim_module, clock):
     assert bridge._goal_handle is replacement
     explorer.tick()
     assert explorer.active and explorer.status == "exploring"
+
+
+# ------------------------------------------------- spliced local paths (v2)
+
+
+def test_splice_preserves_motion_and_stall_clock(sim_module, clock, monkeypatch):
+    """Extensions keep the robot moving and keep the 30 s stall verdict."""
+    from adapters.local_path import EXTEND
+    from adapters.test.test_local_motion_fence import (
+        Twist,
+        local_path_for,
+        straight as local_straight,
+        twist,
+    )
+
+    monkeypatch.setattr(sim_module, "Twist", Twist)
+    bridge = _sim_bridge(sim_module, route_progress_timeout_s=30.0)
+    emitted = []
+    bridge.pub_cmd = NS(publish=emitted.append)
+    bridge.nav_status = "active"  # the executor reserved the generation
+    old_generation = bridge._goal_generation
+
+    from adapters.test.test_local_motion_fence import odom_tf, set_ros_clock
+
+    def at(x):
+        set_ros_clock(bridge.node, clock[0])
+        bridge._on_tf(odom_tf("r0", x, clock[0]))
+
+    def splice(path):
+        handle = _accepted_handle()
+        bridge.path_client.send_goal_async.return_value = _ImmediateFuture(handle)
+        with patch("adapters.exploration.follow_path_goal", return_value=MagicMock()):
+            return bridge.splice_path(path, old_generation), handle
+
+    started = []
+
+    def rock(seconds):
+        for tick in range(int(round(seconds / 0.2))):
+            clock[0] += 0.2
+            at(2.5 - (0.3 if tick % 2 else 0.0))
+            _sim_tick(bridge)
+            bridge.local_motion_fence_watchdog()
+            bridge._on_nav_cmd_vel(twist(0.3))
+            started.append(clock[0])
+            if bridge.nav_status != "active":
+                return
+
+    at(2.5)
+    generation, first_handle = splice(
+        local_path_for(local_straight(end=10.0), commit_m=8.0)
+    )
+    assert generation == old_generation
+    bridge._on_nav_cmd_vel(twist(0.3))
+    assert emitted[-1].linear.x == pytest.approx(0.3)
+    rock(20.0)
+
+    generation, second_handle = splice(
+        local_path_for(
+            local_straight(start=2.0, end=12.0),
+            commit_m=8.0,
+            sequence=2,
+            parent=1,
+            kind=EXTEND,
+        )
+    )
+    bridge._on_nav_cmd_vel(twist(0.3))
+    emitted_v = emitted[-1].linear.x
+    assert emitted_v > 0
+    assert generation == old_generation
+    assert all(command.linear.x > 0 for command in emitted), "never stopped"
+    first_handle.cancel_goal_async.assert_not_called()
+    assert bridge._goal_handle is second_handle
+    # Nav2 ends the preempted goal; its result changes nothing.
+    first_handle.get_result_async.return_value.set_result(
+        NS(status=sim_module.GoalStatus.STATUS_ABORTED, result=None)
+    )
+    assert bridge.nav_status == "active"
+
+    rock(20.0)
+    stall_at_s = round(clock[0] - started[0], 6)
+    assert bridge.nav_status == "failed"
+    assert is_physical_no_progress_failure(bridge._nav_failure_reason)
+    assert stall_at_s == 30
+    second_handle.cancel_goal_async.assert_called_once()

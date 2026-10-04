@@ -58,6 +58,7 @@ sys.path.insert(0, str(HERE))
 
 from indoor_geometry import place_targets  # noqa: E402
 from make_argos_world import collision_path, target_classes  # noqa: E402
+from mesh_config import mesh_config  # noqa: E402
 from spawn_fleet import (  # noqa: E402
     lidar_spec,
     odometry_spec,
@@ -177,6 +178,12 @@ def _attr(value) -> str:
 def _fmt(value: float) -> str:
     """Fixed precision, so the same config always renders the same bytes."""
     return f"{value:.4f}".rstrip("0").rstrip(".") or "0"
+
+
+def _exact(value: float) -> str:
+    """Round-trip precision, for scalars a 4-decimal _fmt could zero or move."""
+    text = repr(float(value))
+    return text[:-2] if text.endswith(".0") else text
 
 
 def _vec(*values: float) -> str:
@@ -400,7 +407,7 @@ def generate_argos_xml(
     simulation = cfg.get("simulation", {})
     if not isinstance(simulation, Mapping):
         raise ValueError("simulation must be a mapping")
-    unknown = set(simulation) - {"realtime_factor", "parked_lidar_rate"}
+    unknown = set(simulation) - {"realtime_factor", "parked_lidar_rate", "mesh"}
     if unknown:
         raise ValueError(f"unknown simulation keys: {sorted(map(str, unknown))}")
     realtime_factor = simulation.get("realtime_factor", 1)
@@ -611,6 +618,7 @@ def generate_argos_xml(
             )
 
     lines.append("")
+    spawn_positions: dict[str, dict] = {}
     for i, (rid, profile) in enumerate(zip(robot_ids, types)):
         entity = profile
         pose = starts.get(rid)
@@ -626,6 +634,7 @@ def generate_argos_xml(
             yaw_deg = math.degrees(float(pose.get("yaw", 0.0)))
         # Mesh worlds have uneven ground. Honour explicit spawn clearance.
         z = float((pose or {}).get("z", 0.15 if world is not None else 0.02))
+        spawn_positions[rid] = {"x": x, "y": y, "z": z}
         flight = robot_spec(profile).flight
         lines.extend(
             [
@@ -661,6 +670,23 @@ def generate_argos_xml(
             "  </physics_engines>",
             "",
             "  <media>",
+        ]
+    )
+
+    mesh = mesh_config(cfg, spawn_positions)
+    lines.extend(
+        [
+            "    <!-- The robot mesh (design spec 9.1): routes between every pair of robots",
+            "         and the base station, recomputed every tick. No `library`:",
+            "         ARGoS ignores it on media; the controllers and the loop",
+            "         function above load the module that registers it. -->",
+            f'    <mesh_medium id="mesh" robots={_attr(",".join(robot_ids))}',
+            f"                 range_m={_attr(_exact(mesh['range_m']))}"
+            f" unlimited={_attr(str(mesh['unlimited']).lower())}"
+            f" cap_bandwidth={_attr(str(mesh['cap_bandwidth']).lower())}",
+            f"                 base_id={_attr(mesh['base_station']['id'])}"
+            f" base_position={_attr(_vec(*mesh['base_station']['position']))} />",
+            "",
         ]
     )
 

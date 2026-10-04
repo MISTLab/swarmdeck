@@ -1,0 +1,431 @@
+{
+ "provenance": "ROS graph of one unpatched C-SLAM peer (robot 0 of 2), recorded with 'check_mesh_endpoints.py --graph --robots 2 --robot 0 --mesh-topics false' in an image built from deploy/docker/Dockerfile.cslam at SwarmDeck 570058a2, before cslam-mesh-endpoints.patch (image sha256:85b046f92ca8f88ee08e987649358cc6bd2e220e755f0a88b43e120fbfcfdb12).",
+ "robot": 0,
+ "robots": 2,
+ "endpoints": [
+  {
+   "node": "loop_closure_detection",
+   "kind": "publisher",
+   "topic": "/cslam/global_descriptors",
+   "type": "cslam_common_interfaces/msg/GlobalDescriptors",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "loop_closure_detection",
+   "kind": "publisher",
+   "topic": "/cslam/inter_robot_matches",
+   "type": "cslam_common_interfaces/msg/InterRobotMatches",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "loop_closure_detection",
+   "kind": "publisher",
+   "topic": "/r0/cslam/current_neighbors",
+   "type": "cslam_common_interfaces/msg/RobotIdsAndOrigin",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "loop_closure_detection",
+   "kind": "publisher",
+   "topic": "/r0/cslam/local_descriptors_request",
+   "type": "cslam_common_interfaces/msg/LocalDescriptorsRequest",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "loop_closure_detection",
+   "kind": "publisher",
+   "topic": "/r0/cslam/local_keyframe_match",
+   "type": "cslam_common_interfaces/msg/LocalKeyframeMatch",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "loop_closure_detection",
+   "kind": "publisher",
+   "topic": "/r1/cslam/local_descriptors_request",
+   "type": "cslam_common_interfaces/msg/LocalDescriptorsRequest",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "loop_closure_detection",
+   "kind": "subscription",
+   "topic": "/cslam/global_descriptors",
+   "type": "cslam_common_interfaces/msg/GlobalDescriptors",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "loop_closure_detection",
+   "kind": "subscription",
+   "topic": "/cslam/inter_robot_loop_closure",
+   "type": "cslam_common_interfaces/msg/InterRobotLoopClosure",
+   "durability": "transient_local",
+   "reliability": "reliable"
+  },
+  {
+   "node": "loop_closure_detection",
+   "kind": "subscription",
+   "topic": "/cslam/inter_robot_matches",
+   "type": "cslam_common_interfaces/msg/InterRobotMatches",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "loop_closure_detection",
+   "kind": "subscription",
+   "topic": "/r0/cslam/get_current_neighbors",
+   "type": "cslam_common_interfaces/msg/RobotIds",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "loop_closure_detection",
+   "kind": "subscription",
+   "topic": "/r0/cslam/heartbeat",
+   "type": "cslam_common_interfaces/msg/RobotHeartbeat",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "loop_closure_detection",
+   "kind": "subscription",
+   "topic": "/r0/cslam/keyframe_data",
+   "type": "cslam_common_interfaces/msg/KeyframePointCloud",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "loop_closure_detection",
+   "kind": "subscription",
+   "topic": "/r0/cslam/keyframe_odom",
+   "type": "cslam_common_interfaces/msg/KeyframeOdom",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "loop_closure_detection",
+   "kind": "subscription",
+   "topic": "/r1/cslam/heartbeat",
+   "type": "cslam_common_interfaces/msg/RobotHeartbeat",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "loop_closure_detection",
+   "kind": "subscription",
+   "topic": "/r1/cslam/heartbeat",
+   "type": "cslam_common_interfaces/msg/RobotHeartbeat",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "map_manager",
+   "kind": "publisher",
+   "topic": "/cslam/inter_robot_loop_closure",
+   "type": "cslam_common_interfaces/msg/InterRobotLoopClosure",
+   "durability": "transient_local",
+   "reliability": "reliable"
+  },
+  {
+   "node": "map_manager",
+   "kind": "publisher",
+   "topic": "/cslam/local_descriptors",
+   "type": "cslam_common_interfaces/msg/LocalPointCloudDescriptors",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "map_manager",
+   "kind": "publisher",
+   "topic": "/cslam/viz/keyframe_pointcloud",
+   "type": "cslam_common_interfaces/msg/VizPointCloud",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "map_manager",
+   "kind": "publisher",
+   "topic": "/r0/cslam/closure_rejections",
+   "type": "std_msgs/msg/String",
+   "durability": "transient_local",
+   "reliability": "reliable"
+  },
+  {
+   "node": "map_manager",
+   "kind": "publisher",
+   "topic": "/r0/cslam/intra_robot_loop_closure",
+   "type": "cslam_common_interfaces/msg/IntraRobotLoopClosure",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "map_manager",
+   "kind": "publisher",
+   "topic": "/r0/cslam/keyframe_data",
+   "type": "cslam_common_interfaces/msg/KeyframePointCloud",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "map_manager",
+   "kind": "publisher",
+   "topic": "/r0/cslam/keyframe_odom",
+   "type": "cslam_common_interfaces/msg/KeyframeOdom",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "map_manager",
+   "kind": "subscription",
+   "topic": "/cslam/local_descriptors",
+   "type": "cslam_common_interfaces/msg/LocalPointCloudDescriptors",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "map_manager",
+   "kind": "subscription",
+   "topic": "/r0/cslam/heartbeat",
+   "type": "cslam_common_interfaces/msg/RobotHeartbeat",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "map_manager",
+   "kind": "subscription",
+   "topic": "/r0/cslam/local_descriptors_request",
+   "type": "cslam_common_interfaces/msg/LocalDescriptorsRequest",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "map_manager",
+   "kind": "subscription",
+   "topic": "/r0/cslam/local_keyframe_match",
+   "type": "cslam_common_interfaces/msg/LocalKeyframeMatch",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "map_manager",
+   "kind": "subscription",
+   "topic": "/r0/normalized_cloud",
+   "type": "sensor_msgs/msg/PointCloud2",
+   "durability": "volatile",
+   "reliability": "best_effort"
+  },
+  {
+   "node": "map_manager",
+   "kind": "subscription",
+   "topic": "/r0/normalized_odom",
+   "type": "nav_msgs/msg/Odometry",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "map_manager",
+   "kind": "subscription",
+   "topic": "/r1/cslam/heartbeat",
+   "type": "cslam_common_interfaces/msg/RobotHeartbeat",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "pose_graph_manager",
+   "kind": "publisher",
+   "topic": "/cslam/pose_graph",
+   "type": "cslam_common_interfaces/msg/PoseGraph",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "pose_graph_manager",
+   "kind": "publisher",
+   "topic": "/cslam/viz/pose_graph",
+   "type": "cslam_common_interfaces/msg/PoseGraph",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "pose_graph_manager",
+   "kind": "publisher",
+   "topic": "/r0/cslam/backend_status",
+   "type": "std_msgs/msg/String",
+   "durability": "transient_local",
+   "reliability": "reliable"
+  },
+  {
+   "node": "pose_graph_manager",
+   "kind": "publisher",
+   "topic": "/r0/cslam/current_pose_estimate",
+   "type": "geometry_msgs/msg/PoseStamped",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "pose_graph_manager",
+   "kind": "publisher",
+   "topic": "/r0/cslam/debug_optimization_result",
+   "type": "cslam_common_interfaces/msg/OptimizationResult",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "pose_graph_manager",
+   "kind": "publisher",
+   "topic": "/r0/cslam/get_current_neighbors",
+   "type": "cslam_common_interfaces/msg/RobotIds",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "pose_graph_manager",
+   "kind": "publisher",
+   "topic": "/r0/cslam/get_pose_graph",
+   "type": "cslam_common_interfaces/msg/RobotIds",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "pose_graph_manager",
+   "kind": "publisher",
+   "topic": "/r0/cslam/heartbeat",
+   "type": "cslam_common_interfaces/msg/RobotHeartbeat",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "pose_graph_manager",
+   "kind": "publisher",
+   "topic": "/r0/cslam/optimized_estimates",
+   "type": "cslam_common_interfaces/msg/OptimizationResult",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "pose_graph_manager",
+   "kind": "publisher",
+   "topic": "/r0/cslam/optimizer_state",
+   "type": "cslam_common_interfaces/msg/OptimizerState",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "pose_graph_manager",
+   "kind": "publisher",
+   "topic": "/r0/cslam/reference_frames",
+   "type": "cslam_common_interfaces/msg/ReferenceFrames",
+   "durability": "transient_local",
+   "reliability": "reliable"
+  },
+  {
+   "node": "pose_graph_manager",
+   "kind": "publisher",
+   "topic": "/r1/cslam/get_pose_graph",
+   "type": "cslam_common_interfaces/msg/RobotIds",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "pose_graph_manager",
+   "kind": "publisher",
+   "topic": "/r1/cslam/optimized_estimates",
+   "type": "cslam_common_interfaces/msg/OptimizationResult",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "pose_graph_manager",
+   "kind": "publisher",
+   "topic": "/tf",
+   "type": "tf2_msgs/msg/TFMessage",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "pose_graph_manager",
+   "kind": "subscription",
+   "topic": "/cslam/inter_robot_loop_closure",
+   "type": "cslam_common_interfaces/msg/InterRobotLoopClosure",
+   "durability": "transient_local",
+   "reliability": "reliable"
+  },
+  {
+   "node": "pose_graph_manager",
+   "kind": "subscription",
+   "topic": "/cslam/pose_graph",
+   "type": "cslam_common_interfaces/msg/PoseGraph",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "pose_graph_manager",
+   "kind": "subscription",
+   "topic": "/r0/cslam/current_neighbors",
+   "type": "cslam_common_interfaces/msg/RobotIdsAndOrigin",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "pose_graph_manager",
+   "kind": "subscription",
+   "topic": "/r0/cslam/get_pose_graph",
+   "type": "cslam_common_interfaces/msg/RobotIds",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "pose_graph_manager",
+   "kind": "subscription",
+   "topic": "/r0/cslam/heartbeat",
+   "type": "cslam_common_interfaces/msg/RobotHeartbeat",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "pose_graph_manager",
+   "kind": "subscription",
+   "topic": "/r0/cslam/intra_robot_loop_closure",
+   "type": "cslam_common_interfaces/msg/IntraRobotLoopClosure",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "pose_graph_manager",
+   "kind": "subscription",
+   "topic": "/r0/cslam/keyframe_odom",
+   "type": "cslam_common_interfaces/msg/KeyframeOdom",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "pose_graph_manager",
+   "kind": "subscription",
+   "topic": "/r0/cslam/optimized_estimates",
+   "type": "cslam_common_interfaces/msg/OptimizationResult",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "pose_graph_manager",
+   "kind": "subscription",
+   "topic": "/r0/cslam/print_current_estimates",
+   "type": "std_msgs/msg/String",
+   "durability": "volatile",
+   "reliability": "reliable"
+  },
+  {
+   "node": "pose_graph_manager",
+   "kind": "subscription",
+   "topic": "/r1/cslam/heartbeat",
+   "type": "cslam_common_interfaces/msg/RobotHeartbeat",
+   "durability": "volatile",
+   "reliability": "reliable"
+  }
+ ]
+}

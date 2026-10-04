@@ -1016,3 +1016,100 @@ def test_drone_entity_starts_disarmed_with_the_profile_limits(tmp_path):
 def test_a_drone_on_any_estimator_but_drift_is_refused(tmp_path, odometry):
     with pytest.raises(ValueError, match="drift"):
         mas.generate_argos_xml(drone_config(tmp_path, odometry=odometry))
+
+
+# ------------------------------------------------------------------ the mesh
+
+MESH_STARTS = {
+    "robot_0": {"x": -14.5, "y": 1.0, "z": 0.15},
+    "robot_1": {"x": -14.5, "y": -1.0, "z": 0.15},
+}
+
+
+def test_mesh_config_defaults_to_first_start(tree):
+    from mesh_config import mesh_config
+
+    result = mesh_config({}, MESH_STARTS)
+    first_start_xyz = [-14.5, 1.0, 0.15]
+    assert result["base_station"]["position"] == first_start_xyz
+    assert result == {
+        "range_m": 50.0,
+        "unlimited": False,
+        "cap_bandwidth": True,
+        "base_station": {"id": "base_station", "position": first_start_xyz},
+    }
+    # The generated experiment puts the base on the first robot's spawn.
+    medium = tree.find("media/mesh_medium")
+    body = tree.find("arena/*[@id='robot_0']/body")
+    assert medium.get("base_position") == body.get("position")
+    assert medium.get("robots") == "robot_0,robot_1,robot_2,robot_3"
+    assert medium.get("range_m") == "50"
+    assert medium.get("unlimited") == "false"
+    assert medium.get("cap_bandwidth") == "true"
+    assert medium.get("base_id") == "base_station"
+
+
+def test_mesh_config_c8_unlimited(tmp_path, cfg):
+    from mesh_config import mesh_config
+
+    c8 = {"simulation": {"mesh": {"range": "unlimited", "cap_bandwidth": False}}}
+    result = mesh_config(c8, MESH_STARTS)
+    assert result["unlimited"] is True
+    assert result["cap_bandwidth"] is False
+    assert result["range_m"] == 50.0
+    with pytest.raises(ValueError, match="unlimited"):
+        mesh_config(
+            {"simulation": {"mesh": {"range": "unlimited", "unlimited": False}}},
+            MESH_STARTS,
+        )
+    config = yaml.safe_load(yaml.safe_dump(cfg))
+    config["simulation"] = c8["simulation"]
+    path = tmp_path / "c8.yaml"
+    path.write_text(yaml.safe_dump(config))
+    medium = ElementTree.fromstring(mas.generate_argos_xml(path)).find(
+        "media/mesh_medium"
+    )
+    assert medium.get("unlimited") == "true"
+    assert medium.get("cap_bandwidth") == "false"
+
+
+def test_mesh_config_subt_base_in_xml():
+    text = mas.generate_argos_xml(REPO / "configs" / "5robot_subt_drone.yaml")
+    assert 'base_position="-18,0,0.15"' in text
+    medium = ElementTree.fromstring(text).find("media/mesh_medium")
+    assert medium.get("library") is None
+    assert medium.get("base_position") == "-18,0,0.15"
+    assert medium.get("robots") == "robot_0,robot_1,robot_2,robot_3,robot_4"
+
+
+@pytest.mark.parametrize(
+    "mesh, starts",
+    [
+        ({"range_m": -1}, MESH_STARTS),
+        ({"range_m": float("nan")}, MESH_STARTS),
+        ({"cap_bandwidth": False}, MESH_STARTS),
+        ({}, {"base_station": {"x": 0.0, "y": 0.0, "z": 0.0}, **MESH_STARTS}),
+        ({"base_station": {"position": [1.0, 2.0]}}, MESH_STARTS),
+        ({"base_station": {"position": [1.0, "y", 0.0]}}, MESH_STARTS),
+    ],
+    ids=["negative", "nan", "cap_alone", "base_station_robot", "short", "text"],
+)
+def test_mesh_config_rejects_invalid_values(mesh, starts):
+    from mesh_config import mesh_config
+
+    with pytest.raises(ValueError):
+        mesh_config({"simulation": {"mesh": mesh}}, starts)
+
+
+@pytest.mark.parametrize("range_m", [0.00001, 12.345678901])
+def test_mesh_range_survives_xml_serialization(tmp_path, cfg, range_m):
+    """range_m is written exactly, not with the 4-decimal coordinate format:
+    a small accepted range must not reach the medium as 0."""
+    config = yaml.safe_load(yaml.safe_dump(cfg))
+    config["simulation"] = {"mesh": {"range_m": range_m}}
+    path = tmp_path / "range.yaml"
+    path.write_text(yaml.safe_dump(config))
+    medium = ElementTree.fromstring(mas.generate_argos_xml(path)).find(
+        "media/mesh_medium"
+    )
+    assert float(medium.get("range_m")) == range_m

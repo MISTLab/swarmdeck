@@ -146,6 +146,19 @@ def advance_route_progress(
     return RouteProgress(index=index, distance_m=max(floor, arc), offset_m=offset)
 
 
+def _point_at(points, progress: RouteProgress) -> tuple[float, float] | None:
+    """The route point ``progress`` reached."""
+    index = progress.index
+    if not 0 <= index < len(points) - 1:
+        return None
+    start = sum(math.dist(a, b) for a, b in zip(points[:index], points[1 : index + 1]))
+    (ax, ay), (bx, by) = points[index], points[index + 1]
+    length = math.dist(points[index], points[index + 1])
+    fraction = (progress.distance_m - start) / length if length > 0.0 else 0.0
+    fraction = min(1.0, max(0.0, fraction))
+    return ax + fraction * (bx - ax), ay + fraction * (by - ay)
+
+
 def _bounded(value, default, *, minimum=0.0):
     try:
         parsed = float(value)
@@ -161,7 +174,8 @@ class RouteProgressWatchdog:
 
     ``observe`` must be called periodically. It resets on every new path
     object, whenever the goal is not active, and on ``reset``, so a stall can
-    never be inherited by a later goal. A timeout of zero disables it.
+    never be inherited by a later goal; ``splice`` changes the path within
+    the same goal and keeps the clock. A timeout of zero disables it.
     """
 
     def __init__(
@@ -190,6 +204,38 @@ class RouteProgressWatchdog:
         self._anchor_distance = 0.0
         self._anchor_time: float | None = None
         self._fired = False
+        # Progress since the anchor, carried across a splice onto a new path.
+        self._carried_m: float | None = None
+
+    def splice(self, path) -> None:
+        """Follow ``path`` from now on without restarting the stall clock.
+
+        A spliced local path replaces the executing one under the same goal:
+        the progress made since the anchor carries over, and the anchor time
+        is kept, so frequent splices cannot hide a stall.
+        """
+        if self._path is None or self._anchor_time is None:
+            self.reset()
+            self._path = path
+            self._points = route_points(path)
+            return
+        carried = self._carried_m
+        reached = None
+        if self.progress is not None:
+            carried = self.progress.distance_m - self._anchor_distance
+            reached = _point_at(self._points, self.progress)
+        self._path = path
+        self._points = route_points(path)
+        # The furthest point reached, not the robot now: rocking back across
+        # a splice must not be earned again as progress.
+        self.progress = advance_route_progress(
+            self._points, reached, None, self.window_m
+        )
+        if self.progress is None:
+            self._carried_m = carried or 0.0
+        else:
+            self._anchor_distance = self.progress.distance_m - (carried or 0.0)
+            self._carried_m = None
 
     def observe(self, now: float, pose, path, active: bool) -> bool:
         """Record one observation; return True once when the route stalled.
@@ -214,6 +260,9 @@ class RouteProgressWatchdog:
         if progress is None:
             return False
         self.progress = progress
+        if self._carried_m is not None:
+            self._anchor_distance = progress.distance_m - self._carried_m
+            self._carried_m = None
         if (
             self._anchor_time is None
             or progress.distance_m - self._anchor_distance >= self.min_progress_m

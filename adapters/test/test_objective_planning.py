@@ -1456,3 +1456,52 @@ def test_an_exploration_handoff_cannot_erase_a_replacement_claim(monkeypatch):
         claim_b.generation
     )
     assert planner._active_route[0] == claim_b.generation
+
+
+def test_v2_objective_uses_follow_route_not_legacy_departure(monkeypatch):
+    bridge, planner, client = rig(monkeypatch, lambda req: response_for(req))
+    bridge.cfg = {"exploration_architecture": "v2"}
+    bridge.robot_type = "bunker"
+    executor = Mock()
+    executor.begin.return_value = "fresh-session"
+    monkeypatch.setattr("adapters.local_execution.local_executor", lambda b: executor)
+    claim = planner.claim_objective("navigate", {"x": 12.0, "y": 0.0})
+    assert planner.execute_claimed(claim)
+    client.call_async.assert_not_called()
+    bridge.follow_path.assert_not_called()
+    assert executor.begin.call_args.args == ("FOLLOW_ROUTE", claim.generation)
+    assert executor.begin.call_args.kwargs["goal"]["frame_id"] == planner.frame
+    assert executor.begin.call_args.kwargs["tolerance_m"] > 0
+    assert not planner.execute_claimed(claim)
+
+
+@pytest.mark.parametrize("tolerance", [float("nan"), float("inf"), -1, "bad"])
+def test_v2_invalid_tolerance_fails_claim_without_raising(monkeypatch, tolerance):
+    bridge, planner, _ = rig(monkeypatch, lambda req: response_for(req))
+    bridge.cfg = {"exploration_architecture": "v2"}
+    bridge.robot_type = "bunker"
+    executor = Mock()
+    # Use the real begin's validation, not Mock's acceptance of NaN.
+    executor.begin.side_effect = ValueError("invalid goal tolerance")
+    monkeypatch.setattr("adapters.local_execution.local_executor", lambda b: executor)
+    claim = planner.claim_objective(
+        "navigate", {"x": 12.0, "y": 0.0, "tolerance_m": tolerance}
+    )
+    assert not planner.execute_claimed(claim)
+    assert bridge.nav_status == "failed"
+    assert "tolerance" in planner._nav_failure_reason
+    executor.begin.assert_not_called()
+
+
+def test_v2_goal_tolerance_comes_from_planning_config(monkeypatch):
+    bridge, _, _ = rig(monkeypatch, lambda req: response_for(req))
+    bridge.cfg = {"exploration_architecture": "v2"}
+    bridge.robot_type = "bunker"
+    planner = MggObjectivePlanning(bridge, {"goal_tolerance_m": 0.15})
+    executor = Mock()
+    executor.begin.return_value = "session"
+    monkeypatch.setattr("adapters.local_execution.local_executor", lambda b: executor)
+    assert planner.execute_claimed(
+        planner.claim_objective("navigate", {"x": 12.0, "y": 0.0})
+    )
+    assert executor.begin.call_args.kwargs["tolerance_m"] == 0.15
