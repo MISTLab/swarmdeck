@@ -102,7 +102,10 @@ class ContinuousExploration:
     def on_status(self, msg):
         if not self.active:
             return
-        self.status, self.reason = msg.status, msg.reason
+        # Local planner states are not the adapter's exploration-status wire.
+        # A blocked local cycle is a wait, not a terminal exploration failure.
+        self.status = "exploring" if msg.status == "moving" else "waiting"
+        self.reason = msg.reason
         # C2/C10 define no_local_target as complete checks at this revision.
         if self._complete and msg.status == "no_local_target":
             self._empty_cycles += 1
@@ -137,7 +140,7 @@ class ContinuousExploration:
         return False
 
     def pause_for_teleop(self):
-        self.stop(status="teleop")
+        self.stop(status="stopped", end=("stopped", "teleop", False))
         self.teleop_paused = True
 
     def note_teleop_packet(self):

@@ -178,3 +178,58 @@ def test_teleop_requires_explicit_fresh_exploration_start(local_rig):
     explorer.start()
     accept(clients)
     assert executor.session_id != old_session
+
+
+def test_status_protocol_and_stop_confirmation_after_teleop(local_rig):
+    from swarmdeck_server.fleet.registry import Registry
+
+    bridge, executor, clients = local_rig
+    explorer = ContinuousExploration(bridge, {})
+    registry = Registry()
+    robot = registry.hello({"robot_id": bridge.id}, None)
+    accepted = {
+        "idle",
+        "starting",
+        "exploring",
+        "waiting",
+        "locally_exhausted",
+        "complete",
+        "blocked",
+        "stopped",
+    }
+
+    def report(mode="nav"):
+        assert explorer.status in accepted
+        registry.update_state(
+            {
+                "robot_id": bridge.id,
+                "mode": mode,
+                "nav_status": bridge.nav_status,
+                "exploration_status": explorer.status,
+                "exploration_reason": explorer.reason,
+            }
+        )
+        assert robot.exploration_status == explorer.status
+
+    report("idle")
+    explorer.start()
+    accept(clients)
+    report()
+    assert robot.exploration_status == "starting"
+    for cycle, local_status in enumerate(
+        ("moving", "waiting_for_map", "no_local_target", "blocked"), 1
+    ):
+        executor.on_status(status(executor, cycle, local_status))
+        report()
+        assert robot.exploration_status == (
+            "exploring" if local_status == "moving" else "waiting"
+        )
+        assert explorer.reason == "checked" and explorer.active
+    explorer.pause_for_teleop()
+    report("teleop")
+    assert (
+        robot.exploration_status == "stopped" and robot.exploration_reason == "teleop"
+    )
+    explorer.stop()  # Already inactive: the earlier terminal state must still confirm Stop.
+    report("estop")
+    assert robot.reports_stopped

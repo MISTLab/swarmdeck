@@ -513,7 +513,9 @@ def test_bridge_failure_recovery_waits_for_tilt_and_bounds_stalls(
     assert "exhausted" in executor.reason
 
 
-def test_peer_hold_ends_but_cannot_repeat_without_bound(local_rig, monkeypatch):
+def test_priority_wait_hold_ends_but_cannot_repeat_without_bound(
+    local_rig, monkeypatch
+):
     bridge, executor, _ = local_rig
     clock = [100.0]
     monkeypatch.setattr("adapters.local_execution.time.monotonic", lambda: clock[0])
@@ -525,7 +527,7 @@ def test_peer_hold_ends_but_cannot_repeat_without_bound(local_rig, monkeypatch):
     begin(local_rig)
     executor.on_local_path(wire(executor))
     bridge.nav_status = "failed"
-    bridge._nav_failure_reason = "yielding to peer robot_1"
+    bridge._nav_failure_reason = "waiting for peer robot_1 to depart first"
     executor.tick(clock[0])
     assert executor.active
     executor.on_local_path(wire(executor, sequence=6))
@@ -614,3 +616,127 @@ def test_sim_tilt_recovery_budget_uses_local_objective_owner(
     executor._retry_count = executor._retry_limit
     assert bridge._tilt_retreat_recovery(4) is False
     assert bridge._tilt_retreat_recovery(3) is None
+
+
+@pytest.mark.parametrize("result_status", [5, 6, 99, None])
+def test_non_success_local_result_delegates_to_bridge(local_rig, result_status):
+    from adapters.local_execution import local_controller_result
+
+    bridge, executor, _ = local_rig
+    begin(local_rig)
+    executor.on_local_path(wire(executor))
+    bridge._local_fence.arm(executor.session_id, executor.path)
+    result = Future()
+    if result_status is None:
+        result.set_exception(RuntimeError("result unavailable"))
+    else:
+        result.set_result(NS(status=result_status, result=NS(error_msg="")))
+    assert local_controller_result(bridge, result) is False
+    assert executor.active  # The bridge must first record and classify the failure.
+
+
+@pytest.mark.parametrize(
+    "hardware, tilt_deg", [(False, 0), (False, 10), (False, 35), (True, 0)]
+)
+def test_real_splice_typed_abort_preserves_bridge_failure_handling(
+    local_rig, sim_module, hardware_module, monkeypatch, hardware, tilt_deg
+):
+    import math
+    from unittest.mock import patch
+
+    goal_status = NS(STATUS_SUCCEEDED=4, STATUS_CANCELED=5, STATUS_ABORTED=6)
+    monkeypatch.setattr(sim_module, "GoalStatus", goal_status)
+    monkeypatch.setattr(sys.modules["action_msgs.msg"], "GoalStatus", goal_status)
+    if hardware:
+        from adapters.test.test_adapter_ros2 import _local_hardware, _LocalHandle
+
+        bridge, _ = _local_hardware(hardware_module, monkeypatch)
+        bridge._odom_frame = "odom"
+    else:
+        from adapters.test.test_adapter_sim_goals import _local_bridge, _LocalHandle
+
+        bridge, _ = _local_bridge(sim_module, monkeypatch)
+        bridge.cfg.update(tilt_limit_deg=25, tilt_terminal_deg=30)
+        zones = Mock(frame="odom")
+        bridge._terrain_trip_recorder = Mock(return_value=zones)
+        bridge._route_progress_pose = Mock(return_value={"x": 0.0, "y": 0.0})
+        bridge._attitude_sample = Mock(
+            return_value=NS(
+                x=0.0,
+                y=0.0,
+                roll=math.radians(tilt_deg),
+                pitch=0.0,
+                tilt=math.radians(tilt_deg),
+            )
+        )
+        bridge._arm_escape = Mock()
+        bridge._begin_tilt_retreat = Mock(return_value=True)
+    _, executor, clients = local_rig
+    bridge.local_executor = executor
+    executor.bridge = bridge
+    bridge.navigation_frame = "odom"
+    bridge._local_motion_sample = Mock(return_value=((0.0, 0.0), 0.0, 0.0))
+    executor.begin("FOLLOW_ROUTE", 4, goal={"x": 8.0}, tolerance_m=0.3)
+    accept(clients)
+    response = Future()
+    bridge.path_client.send_goal_async.return_value = response
+    with patch("adapters.exploration.follow_path_goal", return_value=Mock()):
+        executor.on_local_path(wire(executor))
+    handle = _LocalHandle()
+    response.set_result(handle)
+    handle.result.set_result(
+        NS(
+            status=6,
+            result=NS(error_code=105, FAILED_TO_MAKE_PROGRESS=105, error_msg=""),
+        )
+    )
+    assert bridge.nav_status == "failed"
+    assert executor.active  # Bridge owns classification before the executor polls.
+    if tilt_deg == 35:
+        assert "terminal limit" in bridge._nav_failure_reason
+        bridge._begin_tilt_retreat.assert_not_called()
+    else:
+        assert "Failed to make progress" in bridge._nav_failure_reason
+        assert "error_code=105" in bridge._nav_failure_reason
+    if tilt_deg:
+        zones.record_trip.assert_called_once()
+    if tilt_deg == 10:
+        bridge._begin_tilt_retreat.assert_called_once()
+        assert any(
+            "tilted recovery (roll" in call.args[0]
+            for call in bridge.node.get_logger().warn.call_args_list
+        )
+    executor.tick(executor.last_activity + 0.2)
+    if tilt_deg == 35:
+        assert not executor.active
+    else:
+        assert executor.active and executor._recovering
+        assert executor._retry_count == 1
+
+
+def test_peer_yield_spends_retry_budget_not_priority_wait_allowance(local_rig):
+    bridge, executor, _ = local_rig
+    bridge.cfg["planning"] = {"controller_replan_max_attempts": 0}
+    begin(local_rig)
+    executor.on_local_path(wire(executor))
+    bridge.nav_status = "failed"
+    bridge._nav_failure_reason = "yielding to peer robot_1"
+    executor.tick(executor.last_activity + 0.2)
+    assert not executor.active and "exhausted" in executor.reason
+    assert executor._peer_waited_s == 0.0
+
+
+def test_peer_yield_holds_and_counts_an_available_movement_retry(
+    local_rig, monkeypatch
+):
+    bridge, executor, _ = local_rig
+    monkeypatch.setattr("adapters.local_execution.time.monotonic", lambda: 100.0)
+    begin(local_rig)
+    executor.on_local_path(wire(executor))
+    bridge.nav_status = "failed"
+    bridge._nav_failure_reason = "yielding to peer robot_1"
+    executor.tick(100.0)
+    assert executor.active and executor._recovering
+    assert executor._retry_count == 1 and executor._peer_waited_s == 0.0
+    executor.on_local_path(wire(executor, sequence=6))
+    assert bridge.splice_path.call_count == 1

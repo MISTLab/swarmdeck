@@ -12,6 +12,7 @@ from adapters.peer_separation import (
     DEFAULT_PRIORITY_WAIT_MAX_S,
     DEFAULT_YIELD_HOLD_S,
     is_peer_stop,
+    is_priority_wait,
     peer_yield_hold_s,
     yielded_peer,
 )
@@ -39,10 +40,12 @@ def local_executor(bridge):
 
 
 def local_controller_result(bridge, future):
-    """Consume a current splice result; the bridge already checked handle identity.
+    """Consume success only; the bridge already checked handle identity.
 
-    Dispatch may be newer than Nav2's accepted handle. Such an older result
+    Dispatch may be newer than Nav2's accepted handle. Such an older success
     cannot complete the executor's new sequence, even within the same session.
+    Other outcomes use the bridge's typed failure decoding and tilt/trip handling;
+    the executor then observes bridge failures through _execution_available.
     """
     executor = getattr(bridge, "local_executor", None)
     if not isinstance(executor, LocalPathExecutor):
@@ -53,16 +56,14 @@ def local_controller_result(bridge, future):
         return True
     try:
         outcome = future.result()
-        status = {4: "succeeded", 5: "cancelled", 6: "failed"}.get(
-            outcome.status, "failed"
-        )
-        reason = str(getattr(getattr(outcome, "result", None), "error_msg", ""))
-    except Exception as exc:
-        status, reason = "failed", str(exc)
+        if outcome.status != 4:  # action_msgs/GoalStatus.STATUS_SUCCEEDED
+            return False
+    except Exception:
+        return False  # The bridge owns result-monitoring failures too.
     if path == getattr(executor, "_dispatching", None):
-        executor._early_result = (status, reason)
+        executor._early_result = ("succeeded", "")
     elif path == executor.path:
-        executor.controller_finished(status, reason)
+        executor.controller_finished("succeeded", "")
     return True
 
 
@@ -430,7 +431,11 @@ class LocalPathExecutor:
                 else 0.0
             ),
         )
-        if peer and hold > 0 and self._peer_waited_s < self._peer_wait_max_s:
+        if (
+            is_priority_wait(reason)
+            and hold > 0
+            and self._peer_waited_s < self._peer_wait_max_s
+        ):
             self._peer_waited_s += hold
         elif self._retry_count >= self._retry_limit:
             self._fail(f"controller recovery exhausted: {reason}")
