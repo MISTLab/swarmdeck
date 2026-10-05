@@ -35,7 +35,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
 # layers above.
 # Exploration v2 acceptance pin: MISTLab/MGGPlanner branch exploration-v2
 # (phases 0 and 1a). Moves to ros2 once phase 1a acceptance passes.
-ARG MGG_REV=be9d8ec9b420f17cc255932732bab50bddcbb199
+ARG MGG_REV=6b34222fd51eb1f1b0639f621722da3cf62cd6f7
 COPY deploy/docker/build-mgg-msgs.sh /tmp/build-mgg-msgs.sh
 RUN bash /tmp/build-mgg-msgs.sh "$MGG_REV"
 ENV AMENT_PREFIX_PATH="/opt/swarmdeck-mgg-msgs:${AMENT_PREFIX_PATH}" \
