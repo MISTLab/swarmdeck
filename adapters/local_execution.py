@@ -387,35 +387,53 @@ class LocalPathExecutor:
 
     def on_local_path(self, msg):
         with self.bridge._goal_lock:
-            if not self._matches(msg) or not self._execution_available(
-                time.monotonic()
-            ):
+            if not self._matches(msg):
                 return
-            self._offer(msg)
-            # The decision at once, not at the next 0.2 s report: MGG takes
-            # one report naming the older path as possibly sent before this
-            # one arrived, and the next as a refusal (local_planning_core).
-            if self._owns() and self._ready:
+            # Every decision is reported at once and explicitly: MGG's next
+            # plan extends its newest publication until this executor names
+            # it EXECUTING or REFUSED (local_planning_core onFeedback).
+            accepted = self._execution_available(time.monotonic()) and self._offer(msg)
+            if not (self._owns() and self._ready):
+                return
+            if accepted:
                 self._feedback(time.monotonic())
+            else:
+                self._refuse(msg)
+
+    def _refuse(self, msg):
+        """Report a LocalPath this executor will not drive. Caller locks."""
+        report = self.feedback_type()
+        report.header.frame_id = self.frame
+        report.header.stamp = self.bridge.node.get_clock().now().to_msg()
+        report.session_id = self.session_id
+        report.epoch, report.sequence_id = msg.epoch, msg.sequence_id
+        report.state = getattr(self.feedback_type, "REFUSED", "refused")
+        report.progress_m, report.speed_mps = 0.0, 0.0
+        fence = bridge_local_fence(self.bridge)
+        report.deceleration_mps2 = fence.bounds.deceleration_mps2
+        report.latency_s = fence.bounds.latency_s
+        report.speed_cap_mps = fence.speed_cap_mps
+        self.feedback_publisher.publish(report)
 
     def _offer(self, msg):
-        """Validate, dispatch and accept one LocalPath. Caller locks."""
+        """Validate, dispatch and accept one LocalPath; whether it was
+        accepted. Caller locks."""
         try:
             path = local_path(msg, self.frame)
         except ValueError as exc:
             self._splice("rejected", reason=f"malformed: {exc}")
-            return
+            return False
         if path.epoch < self._epoch:
             self._splice("rejected", path, "stale epoch")
-            return
+            return False
         sample = self.bridge._local_motion_sample(path.plan.frame_id)
         if sample is None:
             self._splice("rejected", path, "no local pose")
-            return
+            return False
         decision = self.splicer.offer(path, sample[0])
         if not decision.accepted:
             self._splice("rejected", path, decision.reason)
-            return
+            return False
         start = path.poses[0]
         stationary = all(
             (p.x, p.y, p.z) == (start.x, start.y, start.z) for p in path.poses
@@ -427,12 +445,12 @@ class LocalPathExecutor:
                 > self.tolerance_m
             ):
                 self._splice("rejected", path, "stationary terminal outside tolerance")
-                return
+                return False
             self.splicer.accept(path)
             self.path = path
             self._splice("accepted", path)
             self._reached()
-            return
+            return True
         if path.kind == BREAK or (path.kind == START and self.path is not None):
             self.bridge.fence_local_motion("local path break/restart")
         self._dispatching, self._early_result = path, None
@@ -442,13 +460,14 @@ class LocalPathExecutor:
             self._dispatching = None
         if type(sent) is not int or sent != self.generation:
             self._splice("rejected", path, "dispatch refused")
-            return
+            return False
         self.splicer.accept(path)
         self.path = path
         self._epoch = path.epoch
         self._splice("accepted", path)
         if self._early_result is not None:
             self.controller_finished(*self._early_result)
+        return True
 
     def on_status(self, msg):
         with self.bridge._goal_lock:

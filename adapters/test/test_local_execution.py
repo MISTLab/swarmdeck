@@ -419,8 +419,9 @@ def test_feedback_lineage_tracks_dispatch_while_physical_fence_waits(local_rig):
 
 
 def test_splice_decisions_are_reported_at_once(local_rig):
-    """MGG's acknowledged tip moves on the executor's report: it should not
-    wait for the 0.2 s timer, after an acceptance nor after a refusal."""
+    """MGG's next plan extends its newest publication until the executor
+    names it: EXECUTING once accepted, REFUSED otherwise, at once (review-r0
+    finding 1), including a path it cannot drive now."""
     bridge, executor, _ = local_rig
     begin(local_rig)
     publish = executor.feedback_publisher.publish
@@ -431,7 +432,17 @@ def test_splice_decisions_are_reported_at_once(local_rig):
     executor.on_local_path(wire(executor, sequence=7, kind=1, parent=6))
     assert executor.path.sequence_id == 5  # wrong parent: refused
     assert publish.call_count == reports + 1
-    assert publish.call_args.args[0].sequence_id == 5
+    refused = publish.call_args.args[0]
+    assert (refused.sequence_id, refused.state) == (7, "refused")
+    assert refused.session_id == executor.session_id and refused.epoch == 1
+    bridge.nav_status = "failed"
+    bridge._nav_failure_reason = "no progress along the route"
+    executor.on_local_path(wire(executor, sequence=8, kind=1, parent=5))
+    assert bridge.splice_path.call_count == 1
+    assert (publish.call_args.args[0].sequence_id, publish.call_args.args[0].state) == (
+        8,
+        "refused",
+    )
 
 
 def test_invalidation_accepts_immediate_break_without_mode_handshake(local_rig):
@@ -501,7 +512,9 @@ def test_real_sim_bridge_failure_holds_delayed_extension(
         splice.assert_not_called()
     assert bridge.nav_status == "failed"
     assert executor.path is None
-    assert executor.feedback_publisher.publish.call_args.args[0].state == "idle"
+    # Retired at once (IDLE), and the delayed extension refused explicitly.
+    last = [c.args[0] for c in executor.feedback_publisher.publish.call_args_list[-2:]]
+    assert [(r.state, r.sequence_id) for r in last] == [("idle", 0), ("refused", 6)]
 
 
 def test_bridge_failure_recovery_waits_for_tilt_and_bounds_stalls(

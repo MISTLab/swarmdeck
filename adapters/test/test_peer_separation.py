@@ -195,6 +195,32 @@ def test_a_certified_route_passes_a_parked_bunker_inside_the_half_length_gap(
         assert verdict is not None and verdict.peer_id == "robot_1"
 
 
+@pytest.mark.parametrize("third_parked", [False, True])
+@pytest.mark.parametrize("certified", [False, True])
+def test_a_certified_route_departs_past_a_parked_higher_id(certified, third_parked):
+    """review-r0 finding 2: departure priority held a lower id at rest beside
+    a parked higher id, for good while a third parked robot near that one
+    kept refreshing its gating. A certified route waits for neither."""
+    bunker = PeerSeparationMonitor(BUNKER_HALF_M, P1A_HALVES, robot_id="robot_1")
+    peers = {"robot_3": _parked(0.0, 1.3)}
+    if third_parked:
+        peers["robot_5"] = _parked(0.0, 2.4)
+    verdict, _t, here = _run(
+        bunker,
+        (0.0, 0.0),
+        (0.3, 0.0),
+        peers,
+        path=_path((0.0, 0.0), (4.0, 0.0)),
+        seconds=12.0,
+        history_s=1.5,
+        certified_route=certified,
+    )
+    if certified:
+        assert verdict is None and here["x"] > 3.0
+    else:  # Legacy: the lower id waits its turn.
+        assert verdict is not None and verdict.priority_wait_s is not None
+
+
 def test_a_certified_route_still_yields_to_a_moving_or_unknown_peer():
     path = _path((-3.0, 0.0), (3.0, 0.0))
     approaching, _t, _here = _run(

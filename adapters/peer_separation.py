@@ -64,9 +64,11 @@ two poses, below ``STATIONARY_SPEED_MPS``, its newest pose at most one
 publication period old. MGG's body sweep already keeps the route off that
 peer, and the half-length sum, conservative across the width, refused
 routes MGG had certified 1.06-1.16 m from a parked Bunker (p1a-acc-2
-robot_3, until its recovery ran out). A moving or approaching peer, or one
-whose velocity is not known, still stops it as above, and departure
-priority still applies.
+robot_3, until its recovery ran out), nor held by departure priority for
+it: a parked higher id would otherwise hold a lower id for as long as
+another parked peer keeps refreshing its gating. A moving or approaching
+peer, or one whose velocity is not known, still stops it, and departure
+priority still applies to it.
 
 Aerial peers (``aerial_peer_ids``) are not watched at all: they neither
 stop the route nor take part in departure priority. Peer poses are 2-D and
@@ -378,10 +380,11 @@ class PeerSeparationMonitor:
                 and age <= self.publication_period_s + 1e-6
                 and math.hypot(vx, vy) < STATIONARY_SPEED_MPS
             )
-            # MGG certified the route around this peer's observed body.
-            stop = not (certified_route and still) and (
-                (predicted < required and closing) or into_contact
-            )
+            if certified_route and still:
+                # MGG certified the route around this peer's observed body:
+                # neither a yield nor a departure-priority wait.
+                continue
+            stop = (predicted < required and closing) or into_contact
             wait = None
             if current < required + self.close_band_m:
                 intent = self._intent_since.setdefault(robot, now)
