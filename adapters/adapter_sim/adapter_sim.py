@@ -2079,12 +2079,15 @@ class RobotBridge(
                 plan = retained[1] if active else None
                 frame = str(getattr(plan, "frame_id", "")).lstrip("/")
                 odometry = (f"{self.id}/odom", self.navigation_frame.lstrip("/"))
+                # A v2 local path, which MGG certified around observed peers.
+                local_fence = getattr(self, "_local_fence", None)
                 verdict = monitor.observe(
                     time.monotonic(),
                     self.map_pose(),
                     peers,
                     path=plan if frame in odometry else None,
                     active=active,
+                    certified_route=bool(local_fence is not None and local_fence.armed),
                 )
                 if verdict is not None:
                     reason = verdict.reason()

@@ -76,11 +76,12 @@ def _run(
     seconds=8.0,
     period=0.6,
     history_s=0.0,
+    certified_route=False,
 ):
     """Drive the monitor at 20 Hz: the robot from ``own`` at ``velocity``, each
     peer ``id -> t -> (x, y)`` published every ``period`` seconds. With
     ``history_s``, the robot first stands that long without a route while
-    the peers publish.
+    the peers publish. ``certified_route`` is passed on to every observe.
 
     Returns (first verdict or None, time of it, robot position then).
     """
@@ -104,7 +105,9 @@ def _run(
             "y": own[1] + velocity[1] * t,
             "yaw": math.atan2(velocity[1], velocity[0]),
         }
-        verdict = monitor.observe(t, here, dict(published), path=path)
+        verdict = monitor.observe(
+            t, here, dict(published), path=path, certified_route=certified_route
+        )
         if verdict is not None:
             return verdict, t, here
     return None, t, here
@@ -160,6 +163,72 @@ def test_a_parked_peer_abeam_of_the_route_does_not_stop_it(lateral):
     )
     assert verdict is None
     assert here["x"] > 3.5
+
+
+P1A_HALVES = {"robot_1": BUNKER_HALF_M, "robot_3": SPOT_HALF_M}
+
+
+@pytest.mark.parametrize("certified", [False, True])
+def test_a_certified_route_passes_a_parked_bunker_inside_the_half_length_gap(
+    certified,
+):
+    """p1a-acc-2 robot_3 (Spot) yielded three times to robot_1 (Bunker),
+    parked: predicted gap 1.14 m < 1.16 m required, 1.83 m now, until its
+    recovery ran out. MGG had certified that route around robot_1's
+    observed body: v2 has no peer disc, so a parked peer is an obstacle."""
+    spot = PeerSeparationMonitor(SPOT_HALF_M, P1A_HALVES, robot_id="robot_3")
+    assert spot.required_gap_m("robot_1") == pytest.approx(1.1615)
+    path = _path((-3.0, 0.0), (3.0, 0.0))
+    verdict, _t, here = _run(
+        spot,
+        (-3.0, 0.0),
+        (0.3, 0.0),
+        {"robot_1": _parked(0.0, 1.12)},
+        path=path,
+        seconds=18.0,
+        history_s=1.5,
+        certified_route=certified,
+    )
+    if certified:
+        assert verdict is None and here["x"] > 2.0
+    else:  # Legacy, without a certificate around the peer: unchanged.
+        assert verdict is not None and verdict.peer_id == "robot_1"
+
+
+def test_a_certified_route_still_yields_to_a_moving_or_unknown_peer():
+    path = _path((-3.0, 0.0), (3.0, 0.0))
+    approaching, _t, _here = _run(
+        PeerSeparationMonitor(SPOT_HALF_M, P1A_HALVES, robot_id="robot_3"),
+        (-3.0, 0.0),
+        (0.3, 0.0),
+        {"robot_1": lambda t: (0.0, max(1.12, 4.0 - 0.3 * t))},
+        path=path,
+        seconds=18.0,
+        history_s=1.5,
+        certified_route=True,
+    )
+    assert approaching is not None and approaching.peer_id == "robot_1"
+    head_on, _t, _here = _run(
+        PeerSeparationMonitor(SPOT_HALF_M, P1A_HALVES, robot_id="robot_3"),
+        (-3.0, 0.0),
+        (0.3, 0.0),
+        {"robot_1": lambda t: (3.0 - 0.3 * t, 0.0)},
+        path=path,
+        history_s=1.5,
+        certified_route=True,
+    )
+    assert head_on is not None and head_on.peer_id == "robot_1"
+    # A single pose: its velocity is unknown, so it is no parked peer.
+    unknown, _t, _here = _run(
+        PeerSeparationMonitor(SPOT_HALF_M, P1A_HALVES, robot_id="robot_3"),
+        (-3.0, 0.0),
+        (0.3, 0.0),
+        {"robot_1": _parked(1.0, 0.0)},
+        path=path,
+        period=100.0,
+        certified_route=True,
+    )
+    assert unknown is not None and unknown.peer_id == "robot_1"
 
 
 def test_a_peer_of_unknown_velocity_widens_the_gap_by_its_age_at_top_speed():
@@ -636,6 +705,25 @@ def test_sim_watchdog_ignores_peers_without_an_active_route(sim_module, clock):
     bridge._watchdogs()
     handle.cancel_goal_async.assert_called_once()  # by cancel(), not a yield
     assert bridge.nav_status == "cancelled"
+
+
+@pytest.mark.parametrize("armed", [None, False, True])
+def test_sim_watchdog_certifies_only_an_armed_local_path(sim_module, clock, armed):
+    feed = _PeerFeed(clock)
+    bridge, _generation, _handle = _bridge_for(
+        sim_module,
+        "robot_2",
+        SCOUT_HALF_M,
+        {"x": 0.0, "y": 0.0, "yaw": 0.0},
+        _path((0.0, 0.0), (5.0, 0.0), frame="robot_2/odom"),
+        feed,
+    )
+    bridge._local_fence = None if armed is None else NS(armed=armed)
+    bridge._peer_separation = MagicMock()
+    bridge._peer_separation.observe.return_value = None
+    bridge.peer_separation_watchdog()
+    kwargs = bridge._peer_separation.observe.call_args.kwargs
+    assert kwargs["certified_route"] is bool(armed)
 
 
 def test_sim_watchdog_without_a_monitor_or_coordinator_is_inert(sim_module, clock):

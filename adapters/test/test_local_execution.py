@@ -418,6 +418,22 @@ def test_feedback_lineage_tracks_dispatch_while_physical_fence_waits(local_rig):
     assert bridge._local_fence.path.sequence_id == 5
 
 
+def test_splice_decisions_are_reported_at_once(local_rig):
+    """MGG's acknowledged tip moves on the executor's report: it should not
+    wait for the 0.2 s timer, after an acceptance nor after a refusal."""
+    bridge, executor, _ = local_rig
+    begin(local_rig)
+    publish = executor.feedback_publisher.publish
+    executor.on_local_path(wire(executor))
+    accepted = publish.call_args.args[0]
+    assert (accepted.sequence_id, accepted.state) == (5, "executing")
+    reports = publish.call_count
+    executor.on_local_path(wire(executor, sequence=7, kind=1, parent=6))
+    assert executor.path.sequence_id == 5  # wrong parent: refused
+    assert publish.call_count == reports + 1
+    assert publish.call_args.args[0].sequence_id == 5
+
+
 def test_invalidation_accepts_immediate_break_without_mode_handshake(local_rig):
     bridge, executor, clients = local_rig
     begin(local_rig)
@@ -532,6 +548,7 @@ def test_priority_wait_hold_ends_but_cannot_repeat_without_bound(
         "controller_replan_max_attempts": 0,
         "peer_priority_wait_max_s": 1.0,
         "peer_yield_hold_s": 0.5,
+        "peer_yield_max_consecutive": 0,
     }
     begin(local_rig)
     executor.on_local_path(wire(executor))
@@ -547,7 +564,11 @@ def test_priority_wait_hold_ends_but_cannot_repeat_without_bound(
     assert bridge.splice_path.call_count == 2
     bridge.nav_status = "failed"
     executor.tick(clock[0])
+    # Beyond its allowance a wait is an ordinary peer stop, bounded by the
+    # peer stops, never by the movement retries.
     assert not executor.active
+    assert "peer stops without progress" in executor.reason
+    assert executor._retry_count == 0
 
 
 @pytest.mark.parametrize("hardware", [False, True])
@@ -734,21 +755,42 @@ def test_real_splice_typed_abort_preserves_bridge_failure_handling(
         assert executor._retry_count == 1
 
 
-def test_peer_yield_spends_retry_budget_not_priority_wait_allowance(local_rig):
+def fail_and_recover(rig, clock, reason, *, x=0.0):
+    """One controller failure with ``reason`` at ``x``; True while the
+    executor recovers, after which a replacement path is dispatched."""
+    bridge, executor, _ = rig
+    bridge._local_motion_sample.return_value = ((x, 0.0), 0.0, 0.0)
+    bridge.nav_status = "failed"
+    bridge._nav_failure_reason = reason
+    executor.tick(clock[0])
+    if not executor.active:
+        return False
+    assert executor._recovering
+    clock[0] += 10.0  # past every hold
+    executor.tick(clock[0])
+    assert not executor._recovering
+    executor.on_local_path(wire(executor, sequence=executor.splicer._sequence + 1))
+    return True
+
+
+def test_peer_yield_spends_peer_bounds_not_movement_retries(local_rig, monkeypatch):
     bridge, executor, _ = local_rig
-    bridge.cfg["planning"] = {"controller_replan_max_attempts": 0}
+    clock = [100.0]
+    monkeypatch.setattr("adapters.local_execution.time.monotonic", lambda: clock[0])
+    bridge.cfg["planning"] = {
+        "controller_replan_max_attempts": 0,
+        "peer_yield_max_consecutive": 1,
+    }
     begin(local_rig)
     executor.on_local_path(wire(executor))
-    bridge.nav_status = "failed"
-    bridge._nav_failure_reason = "yielding to peer robot_1"
-    executor.tick(executor.last_activity + 0.2)
-    assert not executor.active and "exhausted" in executor.reason
-    assert executor._peer_waited_s == 0.0
+    assert fail_and_recover(local_rig, clock, "yielding to peer robot_1")
+    assert executor._retry_count == 0 and executor._peer_waited_s == 0.0
+    assert executor._peer_consecutive == executor._peer_total == 1
+    assert not fail_and_recover(local_rig, clock, "yielding to peer robot_1")
+    assert "2 peer stops without progress" in executor.reason
 
 
-def test_peer_yield_holds_and_counts_an_available_movement_retry(
-    local_rig, monkeypatch
-):
+def test_peer_yield_holds_without_a_movement_retry(local_rig, monkeypatch):
     bridge, executor, _ = local_rig
     monkeypatch.setattr("adapters.local_execution.time.monotonic", lambda: 100.0)
     begin(local_rig)
@@ -757,9 +799,95 @@ def test_peer_yield_holds_and_counts_an_available_movement_retry(
     bridge._nav_failure_reason = "yielding to peer robot_1"
     executor.tick(100.0)
     assert executor.active and executor._recovering
-    assert executor._retry_count == 1 and executor._peer_waited_s == 0.0
+    assert executor._retry_count == 0 and executor._peer_consecutive == 1
     executor.on_local_path(wire(executor, sequence=6))
     assert bridge.splice_path.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "Controller patience exceeded; error_code=104",
+        "error_code=104",
+        "No valid control",
+        "Failed to make progress; error_code=105",
+    ],
+)
+def test_recoverable_controller_failure_is_retried(local_rig, monkeypatch, reason):
+    """p1a-acc-2 robot_1: MPPI's patience (104) ended the session at once."""
+    bridge, executor, _ = local_rig
+    clock = [100.0]
+    monkeypatch.setattr("adapters.local_execution.time.monotonic", lambda: clock[0])
+    begin(local_rig)
+    executor.on_local_path(wire(executor))
+    assert fail_and_recover(local_rig, clock, reason)
+    assert executor.active and executor._retry_count == 1
+    assert bridge.splice_path.call_count == 2
+
+
+def test_unrecoverable_controller_failure_still_ends_the_session(local_rig):
+    bridge, executor, _ = local_rig
+    begin(local_rig)
+    executor.on_local_path(wire(executor))
+    bridge.nav_status = "failed"
+    bridge._nav_failure_reason = "terrain tilt 35° past the 30° terminal limit"
+    executor.tick(executor.last_activity + 0.2)
+    assert not executor.active
+    assert executor.reason == bridge._nav_failure_reason
+
+
+def test_retry_budget_resets_on_progress_and_per_guidance_target(
+    local_rig, monkeypatch
+):
+    bridge, executor, _ = local_rig
+    clock = [100.0]
+    monkeypatch.setattr("adapters.local_execution.time.monotonic", lambda: clock[0])
+    bridge.cfg["exploration"] = {
+        "controller_replan_max_attempts": 1,
+        "peer_yield_max_consecutive": 1,
+        "peer_yield_max_total": 2,
+    }
+    begin(local_rig, "EXPLORE")
+    executor.on_local_path(wire(executor))
+    patience = "Controller patience exceeded; error_code=104"
+    assert fail_and_recover(local_rig, clock, patience)
+    assert executor._retry_count == 1
+    # Driving RECOVERY_PROGRESS_M from where recovery began restores it.
+    bridge._local_motion_sample.return_value = ((1.0, 0.0), 0.0, 0.0)
+    executor.tick(clock[0])
+    assert executor._retry_count == 0
+    assert fail_and_recover(local_rig, clock, patience, x=1.0)
+    # Progress resets the consecutive peer stops, not their total.
+    assert fail_and_recover(local_rig, clock, "yielding to peer robot_1", x=1.0)
+    bridge._local_motion_sample.return_value = ((2.0, 0.0), 0.0, 0.0)
+    executor.tick(clock[0])
+    assert executor._peer_consecutive == 0 and executor._peer_total == 1
+    assert fail_and_recover(local_rig, clock, "yielding to peer robot_1", x=2.0)
+    bridge._local_motion_sample.return_value = ((3.0, 0.0), 0.0, 0.0)
+    executor.tick(clock[0])
+    assert not fail_and_recover(local_rig, clock, "yielding to peer robot_1", x=3.0)
+    assert "3 peer stops for this route" in executor.reason
+
+    # A new guidance target is a new route with a fresh budget.
+    bridge.nav_status = "active"  # the bridge's next goal
+    begin(local_rig, "EXPLORE")
+    executor.on_local_path(wire(executor))
+    assert fail_and_recover(local_rig, clock, patience)
+    assert fail_and_recover(local_rig, clock, "yielding to peer robot_1")
+    assert executor._retry_count == 1 and executor._peer_total == 1
+    executor.on_guidance(
+        NS(
+            session_id=executor.session_id,
+            sequence_id=1,
+            kind=1,
+            header=NS(frame_id="map"),
+            target=NS(x=12.0, y=0.0, z=0.0),
+            route=[],
+        )
+    )
+    assert executor._retry_count == 0
+    assert executor._peer_consecutive == executor._peer_total == 0
+    assert fail_and_recover(local_rig, clock, patience)
 
 
 def test_explore_route_events_once_per_guidance_target(local_rig):

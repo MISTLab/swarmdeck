@@ -54,7 +54,19 @@ speed below ``STATIONARY_SPEED_MPS``) with a peer in that zone:
   movement budget, up to their ``peer_priority_wait_max_s``.
 
 A robot already moving is not held; the prediction applies as above. The
-physical floor (never closer below both half-lengths) is absolute.
+physical floor (never closer below both half-lengths) is absolute, except
+on a certified route.
+
+A certified route (exploration v2: a local path MGG certified against this
+robot's own map, where a peer's observed body is an ordinary obstacle, with
+no peer disc) is not stopped for a peer standing still: velocity known from
+two poses, below ``STATIONARY_SPEED_MPS``, its newest pose at most one
+publication period old. MGG's body sweep already keeps the route off that
+peer, and the half-length sum, conservative across the width, refused
+routes MGG had certified 1.06-1.16 m from a parked Bunker (p1a-acc-2
+robot_3, until its recovery ran out). A moving or approaching peer, or one
+whose velocity is not known, still stops it as above, and departure
+priority still applies.
 
 Aerial peers (``aerial_peer_ids``) are not watched at all: they neither
 stop the route nor take part in departure priority. Peer poses are 2-D and
@@ -67,7 +79,9 @@ Planners treat that reason as a recoverable wait: they hold the robot for
 ``peer_yield_hold_s`` and then request a fresh plan, which MGG routes around
 the peer's pinned body or answers blocked. When two robots yield to each
 other, the one with the lower robot id holds twice as long, so the other
-replans first. Every yield counts against the planner's movement budget.
+replans first. A yield is no movement attempt: it counts against the
+planner's own peer-stop bounds (``peer_yield_max_consecutive``,
+``peer_yield_max_total``).
 """
 
 from __future__ import annotations
@@ -305,13 +319,17 @@ class PeerSeparationMonitor:
             margin = min(margin, max(0.0, available))
         return contact + margin
 
-    def observe(self, now, pose, peers, *, path=None, active=True):
+    def observe(
+        self, now, pose, peers, *, path=None, active=True, certified_route=False
+    ):
         """A ``PeerYield`` for the peer predicted to come closest, or None.
 
         ``pose`` is the robot's odometry pose ({x, y[, yaw]}) in the frame of
         the ``peers`` mapping (peer id -> (x, y, received_at)); ``path``, if
         given, is the executing route in that same frame. Peers received more
-        than ``PEER_FRESH_S`` before ``now`` are ignored.
+        than ``PEER_FRESH_S`` before ``now`` are ignored. With
+        ``certified_route``, a peer standing still stops nothing (see the
+        module docstring).
         """
         here = _xy(pose)
         if here is None:
@@ -355,16 +373,19 @@ class PeerSeparationMonitor:
                 )
             closing = predicted < current - CLOSING_TOLERANCE_M
             into_contact = predicted < contact and predicted < current - 1e-9
-            stop = (predicted < required and closing) or into_contact
+            still = (
+                _velocity(samples) is not None
+                and age <= self.publication_period_s + 1e-6
+                and math.hypot(vx, vy) < STATIONARY_SPEED_MPS
+            )
+            # MGG certified the route around this peer's observed body.
+            stop = not (certified_route and still) and (
+                (predicted < required and closing) or into_contact
+            )
             wait = None
             if current < required + self.close_band_m:
                 intent = self._intent_since.setdefault(robot, now)
                 if at_rest:
-                    still = (
-                        _velocity(samples) is not None
-                        and age <= self.publication_period_s + 1e-6
-                        and math.hypot(vx, vy) < STATIONARY_SPEED_MPS
-                    )
                     if not self._outranks(robot):
                         since = self._stationary_since.get(robot)
                         settled = (

@@ -6,7 +6,11 @@ import math
 import time
 from uuid import uuid4
 
-from adapters.exploration import MggExploration, is_physical_no_progress_failure
+from adapters.exploration import (
+    RECOVERY_PROGRESS_M,
+    MggExploration,
+    is_physical_no_progress_failure,
+)
 from adapters.exploration_architecture import exploration_architecture
 from adapters.local_events import (
     WRITER,
@@ -22,6 +26,7 @@ from adapters.peer_separation import (
     peer_yield_hold_s,
     yielded_peer,
 )
+from adapters.navigation_result import is_recoverable_controller_failure
 from adapters.wedge_sites import AERIAL_ROBOT_TYPES
 from adapters.local_motion_fence import bridge_local_fence
 from adapters.local_path import BREAK, START, LocalPathSplicer, local_path
@@ -198,8 +203,16 @@ class LocalPathExecutor:
                 600.0,
                 DEFAULT_PRIORITY_WAIT_MAX_S,
             )
-            self._retry_count = 0
-            self._peer_waited_s = 0.0
+            # As v1 (MggExploration): a stop for a peer is no movement
+            # attempt. Its own bounds: consecutive stops without progress,
+            # and all stops of one guidance target or objective.
+            self._peer_max_consecutive = MggExploration._bounded_int(
+                config.get("peer_yield_max_consecutive", 6), 0, 100, 6
+            )
+            self._peer_max_total = MggExploration._bounded_int(
+                config.get("peer_yield_max_total", 18), 0, 1000, 18
+            )
+            self._reset_recovery_budget()
             self._recovering = False
             self.goal = dict(goal) if goal else None
             self.tolerance_m, self.route = tolerance_m, tuple(route)
@@ -378,57 +391,64 @@ class LocalPathExecutor:
                 time.monotonic()
             ):
                 return
-            try:
-                path = local_path(msg, self.frame)
-            except ValueError as exc:
-                self._splice("rejected", reason=f"malformed: {exc}")
-                return
-            if path.epoch < self._epoch:
-                self._splice("rejected", path, "stale epoch")
-                return
-            sample = self.bridge._local_motion_sample(path.plan.frame_id)
-            if sample is None:
-                self._splice("rejected", path, "no local pose")
-                return
-            decision = self.splicer.offer(path, sample[0])
-            if not decision.accepted:
-                self._splice("rejected", path, decision.reason)
-                return
-            start = path.poses[0]
-            stationary = all(
-                (p.x, p.y, p.z) == (start.x, start.y, start.z) for p in path.poses
-            )
-            if stationary:
-                if (
-                    not path.reaches_goal
-                    or math.dist(sample[0], (path.poses[-1].x, path.poses[-1].y))
-                    > self.tolerance_m
-                ):
-                    self._splice(
-                        "rejected", path, "stationary terminal outside tolerance"
-                    )
-                    return
-                self.splicer.accept(path)
-                self.path = path
-                self._splice("accepted", path)
-                self._reached()
-                return
-            if path.kind == BREAK or (path.kind == START and self.path is not None):
-                self.bridge.fence_local_motion("local path break/restart")
-            self._dispatching, self._early_result = path, None
-            try:
-                sent = self.bridge.splice_path(path, self.generation)
-            finally:
-                self._dispatching = None
-            if type(sent) is not int or sent != self.generation:
-                self._splice("rejected", path, "dispatch refused")
+            self._offer(msg)
+            # The decision at once, not at the next 0.2 s report: MGG takes
+            # one report naming the older path as possibly sent before this
+            # one arrived, and the next as a refusal (local_planning_core).
+            if self._owns() and self._ready:
+                self._feedback(time.monotonic())
+
+    def _offer(self, msg):
+        """Validate, dispatch and accept one LocalPath. Caller locks."""
+        try:
+            path = local_path(msg, self.frame)
+        except ValueError as exc:
+            self._splice("rejected", reason=f"malformed: {exc}")
+            return
+        if path.epoch < self._epoch:
+            self._splice("rejected", path, "stale epoch")
+            return
+        sample = self.bridge._local_motion_sample(path.plan.frame_id)
+        if sample is None:
+            self._splice("rejected", path, "no local pose")
+            return
+        decision = self.splicer.offer(path, sample[0])
+        if not decision.accepted:
+            self._splice("rejected", path, decision.reason)
+            return
+        start = path.poses[0]
+        stationary = all(
+            (p.x, p.y, p.z) == (start.x, start.y, start.z) for p in path.poses
+        )
+        if stationary:
+            if (
+                not path.reaches_goal
+                or math.dist(sample[0], (path.poses[-1].x, path.poses[-1].y))
+                > self.tolerance_m
+            ):
+                self._splice("rejected", path, "stationary terminal outside tolerance")
                 return
             self.splicer.accept(path)
             self.path = path
-            self._epoch = path.epoch
             self._splice("accepted", path)
-            if self._early_result is not None:
-                self.controller_finished(*self._early_result)
+            self._reached()
+            return
+        if path.kind == BREAK or (path.kind == START and self.path is not None):
+            self.bridge.fence_local_motion("local path break/restart")
+        self._dispatching, self._early_result = path, None
+        try:
+            sent = self.bridge.splice_path(path, self.generation)
+        finally:
+            self._dispatching = None
+        if type(sent) is not int or sent != self.generation:
+            self._splice("rejected", path, "dispatch refused")
+            return
+        self.splicer.accept(path)
+        self.path = path
+        self._epoch = path.epoch
+        self._splice("accepted", path)
+        if self._early_result is not None:
+            self.controller_finished(*self._early_result)
 
     def on_status(self, msg):
         with self.bridge._goal_lock:
@@ -455,6 +475,7 @@ class LocalPathExecutor:
                 if target != self._guidance_target:
                     self.route_id = str(uuid4())
                     self._guidance_target = target
+                    self._reset_recovery_budget()
                     length = route_length_m(list(msg.route) + [msg.target])
                     self._start_route(length if math.isfinite(length) else 0.0)
             elif self.mode == "EXPLORE":
@@ -514,9 +535,30 @@ class LocalPathExecutor:
             return None
         return self._retry_count < self._retry_limit
 
+    def _reset_recovery_budget(self):
+        """A fresh budget: per objective, per guidance target, on arrival."""
+        self._retry_count = 0
+        self._peer_waited_s = 0.0
+        self._peer_consecutive = self._peer_total = 0
+        self._recovery_from = None
+
+    def _note_recovery_progress(self, xy):
+        """RECOVERY_PROGRESS_M from where the first recovery since the last
+        reset started resets the movement retries and the consecutive peer
+        stops, not their total (v1's recovery progress)."""
+        start = self._recovery_from
+        if start is None or math.dist(xy, start) < RECOVERY_PROGRESS_M:
+            return
+        self._retry_count = self._peer_consecutive = 0
+        self._recovery_from = None
+
     def _start_recovery(self, reason, now):
         peer = is_peer_stop(reason)
-        if not peer and not is_physical_no_progress_failure(reason):
+        if not (
+            peer
+            or is_physical_no_progress_failure(reason)
+            or is_recoverable_controller_failure(reason)
+        ):
             self._fail(reason)
             return
         hold = max(
@@ -535,11 +577,31 @@ class LocalPathExecutor:
             and self._peer_waited_s < self._peer_wait_max_s
         ):
             self._peer_waited_s += hold
+        elif peer:
+            # Every other peer stop counts against the peer bounds only.
+            if self._peer_consecutive >= self._peer_max_consecutive:
+                self._fail(
+                    f"controller recovery blocked after "
+                    f"{self._peer_consecutive + 1} peer stops without progress: "
+                    f"{reason}"
+                )
+                return
+            if self._peer_total >= self._peer_max_total:
+                self._fail(
+                    f"controller recovery blocked after {self._peer_total + 1} "
+                    f"peer stops for this route: {reason}"
+                )
+                return
+            self._peer_consecutive += 1
+            self._peer_total += 1
         elif self._retry_count >= self._retry_limit:
             self._fail(f"controller recovery exhausted: {reason}")
             return
         else:
             self._retry_count += 1
+        sample = self.bridge._local_motion_sample(self.frame)
+        if sample is not None and self._recovery_from is None:
+            self._recovery_from = sample[0]
         self.bridge.set_nav_status_if_current(self.generation, "failed")
         self.bridge._nav_failure_reason = reason
         self._recovering = True
@@ -580,6 +642,7 @@ class LocalPathExecutor:
         self.bridge.fence_local_motion("route reached")
         self.path = None
         self.splicer.clear("route reached")
+        self._reset_recovery_budget()
         self._end_route("reached", "route reached")
         if self.mode == "FOLLOW_ROUTE":
             self.bridge.set_nav_status_if_current(self.generation, "succeeded")
@@ -637,6 +700,7 @@ class LocalPathExecutor:
             sample = self.bridge._local_motion_sample(self.frame)
             if sample is not None:
                 xy = sample[0]
+                self._note_recovery_progress(xy)
                 if self._last_xy is not None and math.dist(xy, self._last_xy) >= 0.05:
                     self.last_activity = now
                     self._last_xy = xy

@@ -12,7 +12,9 @@ still stops in the remaining committed distance:
 with ``a`` the deceleration the platform is trusted to reach, ``tau`` the
 end-to-end latency from a pose to the driver and a .05 m margin. Angular
 motion is scaled with linear motion and zeroed at the boundary. A path that
-reaches the final goal is bounded by its end instead, and stopping there is no
+reaches the final goal is bounded by its commitment too: the planner
+re-certifies only that, so the rest of the path may already be withdrawn
+(v2-motionfix). Once its commitment reaches its end, stopping there is no
 missed deadline.
 
 Platforms without measured bounds are unqualified: half their configured
@@ -206,6 +208,7 @@ class LocalMotionFence:
         # The last command this fence let through, re-capped by the watchdog.
         self.last_output = None
         self._missed_counted = False
+        self._arrival = False
         self._progress: RouteProgress | None = None
         self._points: tuple[tuple[float, float], ...] = ()
         self._planar: list[float] = [0.0]
@@ -227,9 +230,13 @@ class LocalMotionFence:
         self._points = tuple((p.x, p.y) for p in poses)
         self._planar = _arcs(poses, planar=True)
         self._spatial = _arcs(poses, planar=False)
-        self.boundary_m = (
-            self._spatial[-1] if path.reaches_goal else float(path.commit_length_m)
+        self.boundary_m = float(path.commit_length_m)
+        # Stopping at the final goal is arrival, not a missed extension.
+        self._arrival = (
+            path.reaches_goal and self.boundary_m >= self._spatial[-1] - 1e-9
         )
+        if path.reaches_goal:
+            self.boundary_m = min(self.boundary_m, self._spatial[-1])
         self.invalidated = False
         self._missed_counted = False
         self._progress = None
@@ -289,7 +296,7 @@ class LocalMotionFence:
         overrun = root <= 0.0 or self.bounds.stopping_distance(speed) > remaining
         if (
             (overrun or commanded > root)
-            and not self.path.reaches_goal
+            and not self._arrival
             and not self._missed_counted
         ):
             self._missed_counted = True

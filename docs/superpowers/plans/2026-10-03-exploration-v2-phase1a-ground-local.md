@@ -14,7 +14,7 @@
 
 - “a rolling window of about 16 × 16 m, centred on the robot, in its odometry frame. Cells that scroll out of the window are forgotten.”
 - “Admission bits on an invalidated result are withdrawn immediately.” Nothing withdrawn is usable before re-check.
-- “every 0.5–1 s, and immediately when the committed prefix becomes invalid”; output “a path of 6–10 m”; commitment “about 1.5–2 s of driving.”
+- “every 0.5–1 s, and immediately when the committed prefix becomes invalid”; output “a path of 6–10 m” (preferred; spec §4.3 as amended after p1a-acc-2: without a certified 6 m path, the best-ranked certified path at least one commitment long); commitment “about 1.5–2 s of driving.”
 - Keep `findTurnCompliantRoutes`, `PathTurnCheck`, certified native-spacing step/grade and body checks; bounded search failure never proves physical unreachability.
 - Reverse only without turning room, along own recent track, bounded to three robot lengths.
 - “Commitment never overrides safety.” No endpoint reservations, peer discs, third-party planner code, Nav2 planner/BT/recovery servers, or unrelated refactoring.
@@ -134,7 +134,7 @@ Halos: edge XY = half planning-box diagonal + `(kGroundBridgeCells+1)*resolution
 | `LocalPath.BrakingCouplesCommitment` | `EXPECT_GE(commit_m, v*v/(2*a) + v*(tau + planning_latency) + margin); EXPECT_GE(commit_m, 1.5*v);` |
 
 - [ ] **Step 2 — red:** `mtest mgg_core test_local_planner 'LocalPlanner.*'; mtest mgg_core test_recent_track 'RecentTrack.*'; mtest mgg_core test_local_path 'LocalPath.*'`.
-- [ ] **Step 3 — implement:** Period .5 s, search budget .3 s, lattice .4 m, resampling .25 m. Search from the end of the retained two-second prefix with `buildGridGraph`, `findTurnCompliantRoutes`, `PathTurnCheck`; revalidate the whole concatenation. Aim at the target or last coarse-route point inside the 8 m half-window minus .6 m; otherwise best local gain (uncached, boundary excluded). No sharp fallback. Pending regions disqualify only candidates whose own dependencies are pending; `kWaitingForMap` only when every candidate is pending. Reverse only after forward failure without turning room, via `reverseExitEdgeAdmissible` along a 10 m track, to the first refuge within three robot lengths. Final-goal endpoint within tolerance sets `reaches_goal`; terminal paths may be under 6 m; already within tolerance returns a stationary terminal path. If the stopping envelope exceeds the two-second commitment, cap speed through feedback, never shrink the envelope. Invalid prefix gives BREAK from the current pose.
+- [ ] **Step 3 — implement:** Period .5 s, search budget .3 s, lattice .4 m, resampling .25 m. Search from the end of the retained two-second prefix with `buildGridGraph`, `findTurnCompliantRoutes`, `PathTurnCheck`; revalidate the whole concatenation. Aim at the target or last coarse-route point inside the 8 m half-window minus .6 m; otherwise best local gain (uncached, boundary excluded). No sharp fallback. Pending regions disqualify only candidates whose own dependencies are pending; `kWaitingForMap` only when every candidate is pending. Reverse only after forward failure without turning room, via `reverseExitEdgeAdmissible` along a 10 m track, to the first refuge within three robot lengths. Final-goal endpoint within tolerance sets `reaches_goal`; terminal paths may be under 6 m; already within tolerance returns a stationary terminal path. *Amendment (v2-motionfix, operator-approved):* 6 m is a preference, not a minimum: when no candidate gives a certified 6 m path, publish the best-ranked certified one at least one commitment long, and report refusals by category (unrouted, too short, uncertified). If the stopping envelope exceeds the two-second commitment, cap speed through feedback, never shrink the envelope. Invalid prefix gives BREAK from the current pose.
 - [ ] **Step 4 — green:** Repeat Step 2; `mfull`.
 - [ ] **Step 5 — commit:** `git commit -m "MGG: certified receding local paths and short reverse"`.
 
@@ -321,3 +321,7 @@ Cross-plan consistency fixes only:
 - **`session_id`:** listed in p0's per-kind required fields for every planner event.
 - **p1b Task 13:** its red step also runs the identified-wire test.
 - **p1a replay package:** declares `rosbag2_storage_mcap`.
+
+## Amendment after p1a-acc-2 (v2-motionfix, operator-approved)
+- **Spec §4.3 output:** 6–10 m is preferred. Without a certified 6 m path, the best-ranked certified path at least one commitment long is published (Task 4). The spec records the same amendment.
+- **Commitment, not suffix (§4.4, Tasks 4–5, 9):** a retained path's live recheck breaks it only when its commitment is no longer certified; a failure beyond it withdraws the suffix and replans at once from the rest of the commitment. The adapter's fence holds goal paths to their commitment too.

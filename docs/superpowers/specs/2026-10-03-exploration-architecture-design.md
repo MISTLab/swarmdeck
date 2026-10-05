@@ -125,7 +125,7 @@ own scans ─► MGG LocalMap (rolling, 2.5D+voxels)     own scans ─► MGG ro
 - **When it runs:** every 0.5–1 s, and immediately when the committed prefix becomes invalid.
 - **Where it aims:** toward the global planner's target cell, or the best local frontier viewpoint inside the window.
 - **Search:** the existing turn-aware search (`findTurnCompliantRoutes`) and the certified turn and footprint validator (`PathTurnCheck`) are kept until a replacement is shown to be equivalent. A bounded discretised search failing is never treated as proof that the place is physically unreachable.
-- **Output:** a path of 6–10 m.
+- **Output:** a path of 6–10 m is preferred. When no certified 6 m path exists, the best-ranked certified path at least one commitment long is published instead: never a margin-only escape, and with braking distance, the committed prefix and the standing-start arrival rule unchanged. Final-goal paths may be shorter. *(Amended after the p1a-acc-2 trial, operator-approved, v2-motionfix: a 6 m minimum discarded every route of a robot whose certified ground reached about 5 m, and it stood still.)*
 - **Reversing:** only when the robot can't turn on the spot, for at most a few robot lengths, along its own recent track.
 
 ### 4.4 Splicing contract

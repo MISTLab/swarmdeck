@@ -252,10 +252,21 @@ def test_fence_zeroes_when_the_measured_speed_cannot_stop_in_time():
 
 def test_terminal_path_stops_at_its_end_without_a_missed_deadline():
     fence = LocalMotionFence(QUALIFIED)
-    fence.arm("s1", local_path_for(straight(end=3.0), commit_m=1.0, reaches_goal=True))
+    fence.arm("s1", local_path_for(straight(end=3.0), commit_m=3.0, reaches_goal=True))
     assert fence.limit(twist(0.5), 1.5, 0.5, 0.0) == twist(0.5)
     assert fence.limit(twist(0.5), 2.97, 0.0, 0.0) == ZERO
     assert fence.missed_count == 0
+
+
+def test_goal_path_is_held_to_its_commitment_like_any_other():
+    """MGG re-certifies only the commitment; beyond it the suffix of a goal
+    path may already be withdrawn (v2-motionfix: no full-length bypass)."""
+    fence = LocalMotionFence(QUALIFIED)
+    fence.arm("s1", local_path_for(straight(end=3.0), commit_m=1.0, reaches_goal=True))
+    assert fence.boundary_m == pytest.approx(1.0)
+    assert fence.limit(twist(0.5), 0.2, 0.0, 0.0) != ZERO
+    assert fence.limit(twist(0.5), 1.5, 0.5, 0.0) == ZERO
+    assert fence.missed_count == 1
 
 
 def test_observed_progress_follows_the_armed_path_in_spatial_arc_length():
