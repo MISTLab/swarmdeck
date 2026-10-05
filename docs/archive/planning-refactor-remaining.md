@@ -14,7 +14,7 @@ contains measured results and known failures.
 | Priority | Deliverable | Acceptance before enabling |
 | --- | --- | --- |
 | 1 | Persistent native MOLA map ownership and a loadable MOLA framework module. Reuse keyframe geometry for pose corrections; replace/retract geometry coherently. | Native insertion/correction/replacement tests, bounded process failure recovery, real MOLA module loading and map callbacks, same-process multi-revision replay. |
-| 2 | MOLA map products behind the planner's map-provider interface, with observation provenance and explicit free/occupied/unknown terrain semantics. | Corrected geometry and sensor origins agree; old walls disappear; floor, curb, step, drop and stacked-surface tests pass; measured query/build budgets. The native grid replaces the internal the retired occupancy-tree backend conversion; motion qualification remains required. |
+| 2 | MOLA map products behind the planner's map-provider interface, with observation provenance and explicit free/occupied/unknown terrain semantics. | Corrected geometry and sensor origins agree; old walls disappear; floor, curb, step, drop and stacked-surface tests pass; measured query/build budgets. The native grid replaces the former internal occupancy-tree conversion; motion qualification remains required. |
 | 3 | Selectable calibrated odometry/capture providers for simulation, SuperOdometry and FAST-LIVO2; MOLA-native odometry can use the same boundary. | Capture-time transforms, estimator resets, clock domains and covariance provenance verified against recorded data. Only one provider publishes local odometry; Swarm-SLAM remains the corrected-pose authority. |
 | 4 | Finish shared graph → grid → local-control planning for Explore, Navigate and Home. Add blocked-corridor topological replanning and speed limits. | Four-robot startup and Home success against independent simulation truth; cancellation and map corrections stop/replan correctly; moving-obstacle and blind-corner trials. |
 | 5 | Qualify peer SLAM and exploration coordination on Bistro and separate hosts. | Accurate inter-robot closures, reduced duplicate coverage, no starvation or false completion, partition/rejoin and optimizer-loss tests. Frontend restart must have an explicit persistence/epoch solution. |
@@ -121,7 +121,7 @@ image identities, timings and failed motion cases.
 ## Remaining qualification
 
 The direct `mola_snapshot` MGG backend connects the qualified native planner grid
-to graph construction through `MapInterface`, without an the retired occupancy-tree backend conversion.
+to graph construction through `MapInterface`, without an occupancy-tree conversion.
 MOLA owns the geometry and explicit free/occupied cells. This is the normal
 simulation backend; physical robot use still requires qualification. Remaining
 work includes fleet motion acceptance, shared exploration routing and blocked

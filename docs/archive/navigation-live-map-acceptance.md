@@ -461,8 +461,8 @@ These failures precede A* and cannot be fixed by raising its search budget.
 
 The simulation camera publishes valid finite depth up to its 40 m far plane,
 including clear-to-range background readings. The relay discarded all depths
-at or beyond 20 m, although the retired occupancy-tree backend can truncate those observed rays at its
-20 m integration range without marking their endpoints occupied. One live R0
+at or beyond 20 m, although the now-retired occupancy-tree backend could truncate
+those rays at its 20 m integration range without marking their endpoints occupied. One live R0
 frame lost 545 of 4,800 sampled rays this way. Sampling every fourth pixel also
 leaves gaps in forward support and clearance evidence. The original native
 30 m fixture pre-cleared a free prism; it cannot qualify this sensor pipeline.
