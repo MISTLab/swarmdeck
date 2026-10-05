@@ -7,7 +7,7 @@ RUN bash /tmp/use-ros-snapshot.sh
 # grid only. Keep the compatibility build argument until MGG_REV is repinned.
 # Exploration v2 acceptance pin: MISTLab/MGGPlanner branch exploration-v2
 # (phases 0 and 1a). Moves to ros2 once phase 1a acceptance passes.
-ARG MGG_REV=6b34222fd51eb1f1b0639f621722da3cf62cd6f7
+ARG MGG_REV=8ef5e6491a154dfb0a5c344d3c9867b59ac979ea
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential git python3-colcon-common-extensions python3-yaml \
     libeigen3-dev libboost-dev libyaml-cpp-dev libssl-dev nlohmann-json3-dev \
@@ -20,7 +20,7 @@ RUN git clone --branch ros2 https://github.com/MISTLab/MGGPlanner.git /opt/mgg \
 WORKDIR /opt/mgg/ros2
 RUN source /opt/ros/jazzy/setup.bash && \
     CMAKE_BUILD_PARALLEL_LEVEL=2 colcon build --packages-up-to mgg_ros mgg_pci \
-    --executor sequential --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DMGG_WITH_OCTOMAP=OFF
+    --executor sequential --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
 COPY deploy/mgg /app/deploy/mgg
 COPY adapters/protocol /app/adapters/protocol
 COPY adapters/drone_config.py /app/adapters/drone_config.py
