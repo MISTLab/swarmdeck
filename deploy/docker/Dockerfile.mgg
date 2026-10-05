@@ -7,7 +7,7 @@ RUN bash /tmp/use-ros-snapshot.sh
 # grid only, so MGG is built without OctoMap (MGG_WITH_OCTOMAP=OFF).
 # Exploration v2 acceptance pin: MISTLab/MGGPlanner branch exploration-v2
 # (phases 0 and 1a). Moves to ros2 once phase 1a acceptance passes.
-ARG MGG_REV=cc5bbc99386c3bda9da516afa8aa9c3e9a0eef8e
+ARG MGG_REV=be9d8ec9b420f17cc255932732bab50bddcbb199
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential git python3-colcon-common-extensions python3-yaml \
     libeigen3-dev libboost-dev libyaml-cpp-dev libssl-dev nlohmann-json3-dev \

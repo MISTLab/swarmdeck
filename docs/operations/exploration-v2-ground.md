@@ -97,7 +97,7 @@ behavior tree or recovery server.
 
 **Acceptance MGG pin.** `Dockerfile.mgg`, `Dockerfile.sim` and
 `Dockerfile.robot-ros2` pin `MGG_REV` to
-`cc5bbc99386c3bda9da516afa8aa9c3e9a0eef8e`, the head of the MISTLab/MGGPlanner
+`be9d8ec9b420f17cc255932732bab50bddcbb199`, the head of the MISTLab/MGGPlanner
 branch `exploration-v2` (phases 0 and 1a, including the whole-branch fixes).
 Phase 1a Task 13 moves it to the merged `ros2` SHA once acceptance passes.
 
