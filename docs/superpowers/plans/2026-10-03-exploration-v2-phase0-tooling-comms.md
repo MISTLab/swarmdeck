@@ -758,13 +758,13 @@ Cross-plan consistency fixes only:
 - **Config spelling:** C8 is `simulation.mesh: {range: unlimited, cap_bandwidth: false}`.
 - **Test commands:**
   - p0's event gtest command now has its filter;
-  - p1a's `test_planner_node` runs with OctoMap on (`mtest_on`).
+  - p1a's `test_planner_node` runs in the sole `off` build (`mtest`).
 - **Image smoke tests:** every image runs a sourced `--entrypoint bash -lc` with an explicit `PYTHONPATH`.
 - **p1b Task 13:** deletes the aerial legacy wire too.
 - **Stale field and ordering:** the leftover `dirty_halo_m` is removed. Replay consumes the exporter's order as is.
 
 ## Changes in r3b (supervisor, after `plan-contracts/crosscheck-r3.md`)
-- **p1b `test_drone_plan_request`:** it is registered inside the OctoMap conditional and runs with `mt on`.
+- **p1b `test_drone_plan_request`:** it is registered unconditionally and runs with `mt off`.
 - **p1a `LocalPlanningCore`:**
   - adds `setNoGoZones` and `onFeedback`, which ignores feedback from another session;
   - local replay feeds back recorded guidance, no-go zones and feedback;

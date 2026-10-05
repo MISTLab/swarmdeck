@@ -44,7 +44,7 @@ topics:
   # scout_base_node's raw `odom` wheel odometry.
   odom: /odometry/filtered
   # No OccupancyGrid publisher exists in rover_agx.launch. LVI-SAM produces a 3D point
-  # cloud map, not a 2D grid; voxblox/octomap nodes exist elsewhere in mist_ws but are
+  # cloud map, not a 2D grid; legacy mapping nodes exist elsewhere in mist_ws but are
   # not wired into this launch file. Left empty per protocol rule 4 (never advertise a
   # capability that times out) until something actually publishes nav_msgs/OccupancyGrid.
   plan: ""

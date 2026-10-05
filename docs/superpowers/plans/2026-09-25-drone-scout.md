@@ -9608,7 +9608,7 @@ Save this as `/tmp/mgg-drone/tuf-run.sh` and `chmod +x` it (the tour plan's lane
 
 ```bash
 #!/bin/bash
-# usage: tuf-run.sh on|off test|quick [PKG BIN FILTER]
+# usage: tuf-run.sh off test|quick [PKG BIN FILTER]
 # Syncs this lane's MGG sources to tuf:/tmp/mgg-drone/ws-<variant>/src and
 # builds/tests there with docker run --rm --cpus 8, MAKEFLAGS=-j3, one colcon worker.
 set -e
@@ -9617,16 +9617,17 @@ src=$(git rev-parse --show-toplevel)/ros2/src
 ws=/tmp/mgg-drone/ws-$variant
 ssh -o BatchMode=yes tuf "mkdir -p $ws/src"
 rsync -rlpD --checksum --delete -e "ssh -o BatchMode=yes" $src/ tuf:$ws/src/
-if [ "$variant" = on ]; then opt=-DMGG_WITH_OCTOMAP=ON; img=swarmdeck-mgg:voxel-bb45403; else opt=-DMGG_WITH_OCTOMAP=OFF; img=swarmdeck-mgg:latest; fi
-build="MAKEFLAGS=-j3 colcon build --parallel-workers 1 --event-handlers console_direct- --cmake-args -DCMAKE_BUILD_TYPE=Release $opt"
+[ "$variant" = off ] || { echo "only off is supported" >&2; exit 2; }
+img=swarmdeck-mgg:latest
+build="MAKEFLAGS=-j3 colcon build --parallel-workers 1 --event-handlers console_direct- --cmake-args -DCMAKE_BUILD_TYPE=Release"
 case $mode in
   test) cmd="$build > build.log 2>&1 || { grep -B2 -A8 'error' build.log | head -80; exit 1; }; tail -n 2 build.log; rm -rf build/*/test_results; colcon test --parallel-workers 1 --event-handlers console_direct- > test.log 2>&1; colcon test-result --verbose > results.log 2>&1; tail -n 40 results.log" ;;
-  quick) cmd="MAKEFLAGS=-j3 colcon build --packages-up-to $pkg --parallel-workers 1 --event-handlers console_direct- --cmake-args -DCMAKE_BUILD_TYPE=Release $opt > quick.log 2>&1 || { grep -B2 -A8 'error' quick.log | head -80; exit 1; }; source install/setup.bash; cd build/$pkg && ./$bin --gtest_filter='$filt' 2>&1 | grep -E '^\[ *(OK|FAILED|PASSED) *\]|Failure|Expected|Which is|Value of|Actual|error|rror:' | head -80" ;;
+  quick) cmd="MAKEFLAGS=-j3 colcon build --packages-up-to $pkg --parallel-workers 1 --event-handlers console_direct- --cmake-args -DCMAKE_BUILD_TYPE=Release > quick.log 2>&1 || { grep -B2 -A8 'error' quick.log | head -80; exit 1; }; source install/setup.bash; cd build/$pkg && ./$bin --gtest_filter='$filt' 2>&1 | grep -E '^\[ *(OK|FAILED|PASSED) *\]|Failure|Expected|Which is|Value of|Actual|error|rror:' | head -80" ;;
 esac
 ssh -o BatchMode=yes tuf "docker run --rm --cpus 8 -u \$(id -u):\$(id -g) -e HOME=/tmp -v $ws:/work -w /work $img bash -c \"source /opt/ros/jazzy/setup.bash; $cmd\""
 ```
 
-The gates of every MGG task: `/tmp/mgg-drone/tuf-run.sh off test` and `/tmp/mgg-drone/tuf-run.sh on test`, each ending with `0 errors, 0 failures`.
+The gates of every MGG task: `/tmp/mgg-drone/tuf-run.sh off test`, ending with `0 errors, 0 failures`.
 
 ### Task 16: An exploration region for "Explore here"
 

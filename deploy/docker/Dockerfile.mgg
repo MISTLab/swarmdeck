@@ -4,7 +4,7 @@ SHELL ["/bin/bash", "-c"]
 COPY deploy/docker/use-ros-snapshot.sh deploy/docker/ros-snapshot-key.asc /tmp/
 RUN bash /tmp/use-ros-snapshot.sh
 # Pin the planner: the ros2 branch of MGGPlanner. SwarmDeck plans on the MOLA
-# grid only, so MGG is built without OctoMap (MGG_WITH_OCTOMAP=OFF).
+# grid only. Keep the compatibility build argument until MGG_REV is repinned.
 # Exploration v2 acceptance pin: MISTLab/MGGPlanner branch exploration-v2
 # (phases 0 and 1a). Moves to ros2 once phase 1a acceptance passes.
 ARG MGG_REV=6b34222fd51eb1f1b0639f621722da3cf62cd6f7

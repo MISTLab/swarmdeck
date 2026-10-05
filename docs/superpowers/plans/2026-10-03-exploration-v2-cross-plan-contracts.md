@@ -73,7 +73,7 @@ These contracts resolve the cross-plan conflicts found in review-r0 of plan-p0, 
 ## C1a. Shared map API (owner: p1a Task 1)
 - `MapChange` and the dirty-region helpers live in `mgg_core/include/mgg_core/dirty_region.h`.
 - `GroundLayer`, `LocalPlanner` and p1b's drone classes take `const MapInterface&` plus `const MapChange&`, never `RollingVoxelMap&`. That avoids an `mgg_core` ↔ `mgg_map_octomap` cycle.
-- `RollingVoxelMap` is built outside the `MGG_WITH_OCTOMAP` conditionals.
+- `RollingVoxelMap` is built unconditionally.
 - It also provides stable integer voxel keys, `keyOf(Eigen::Vector3d) -> VoxelKey` and `centerOf(VoxelKey) -> Eigen::Vector3d`, with inclusive window bounds.
 - `insertScan` returns a `MapChange` that includes the slab entering the window on recenter.
 - **No per-consumer cursors.** Consumers take the `MapChange` returned by the call that the driver makes. p1b's `DroneFrontiers::update(const MapInterface&, const MapChange&, double, std::function<bool()>)`.

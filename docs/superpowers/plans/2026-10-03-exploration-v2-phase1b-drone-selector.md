@@ -43,7 +43,7 @@
 
 Exact contract names are used throughout. Each dependency blocks only the tasks that name it.
 
-- **C1/C1a (p1a Task 1):** `mgg::RollingVoxelMap` in `mgg_map_octomap`, built outside `MGG_WITH_OCTOMAP`; `RollingWindowParams{window_size_m, follow_vertical, resolution}` (halo is the `dirtyRegions(change, halo_m)` argument); `insertScan(points, origin, robot) -> MapChange`, which includes the slab entering on recenter; `MapChange{revision, boxes, everything}` in `mgg_core/include/mgg_core/dirty_region.h`; `keyOf(Eigen::Vector3d) -> VoxelKey`, `centerOf(VoxelKey) -> Eigen::Vector3d`, inclusive window bounds. No cursors. Drone parameters: 20 × 20 × 8 m, 0.2 m voxels, `follow_vertical=true`. **Requirement on p1a:** `keyOf` is world-anchored (`keyOf(p) == floor(p / resolution)` per axis), so p1b units that see only `MapInterface` derive identical keys. Task 1's `DroneFrontiers.KeysMatchRollingMap` pins this.
+- **C1/C1a (p1a Task 1):** `mgg::RollingVoxelMap` in `mgg_map_octomap`, built unconditionally; `RollingWindowParams{window_size_m, follow_vertical, resolution}` (halo is the `dirtyRegions(change, halo_m)` argument); `insertScan(points, origin, robot) -> MapChange`, which includes the slab entering on recenter; `MapChange{revision, boxes, everything}` in `mgg_core/include/mgg_core/dirty_region.h`; `keyOf(Eigen::Vector3d) -> VoxelKey`, `centerOf(VoxelKey) -> Eigen::Vector3d`, inclusive window bounds. No cursors. Drone parameters: 20 × 20 × 8 m, 0.2 m voxels, `follow_vertical=true`. **Requirement on p1a:** `keyOf` is world-anchored (`keyOf(p) == floor(p / resolution)` per axis), so p1b units that see only `MapInterface` derive identical keys. Task 1's `DroneFrontiers.KeysMatchRollingMap` pins this.
 - **C2/C2a (p1a):** `mgg::LocalStatus` in `mgg_core/include/mgg_core/local_planner_status.h`; `mgg_msgs/LocalPlannerStatus` with `status`, `reason`, `map_revision`, `session_id`, `request_id`, `stamp`. p1b publishes it on `/<robot>/mgg/viewpoint_selector/status` and adds no required fields.
 - **C3 (p1a):** `adapters/exploration_architecture.py::exploration_architecture(*configs)` and MGG param `exploration_architecture`. Task 7 lifts p1a's aerial-to-legacy restriction.
 - **C4/C4a (p0 Tasks 6a/6b/7):** `adapters/exploration_telemetry.py::emit_event(kind, robot_id, payload, stamp)`, `capture_events()`, `validate_event`; C++ `mgg_ros::explorationEventLine(kind, robot_id, payload, stamp_s)` in `mgg_ros/include/mgg_ros/exploration_event.h`; `tools/replay_bundle.py::export_replay_bundle`. p1b produces `selector_cycle`, `selector_status`, `handover` and `selector_request` (Task 10). **Requirement on p0:** the drone's goal phases come from `handover`; Task 10 stops the legacy `goal` kind for aerial v2 so the scorer never double counts.
@@ -63,7 +63,7 @@ The layout is:
 - Tasks 7–9: SwarmDeck deployment and adapter.
 - Tasks 10–11: evidence. Tasks 12–13: acceptance and deletion.
 
-Register every new C++ source and test in its package `CMakeLists.txt`, outside `MGG_WITH_OCTOMAP`, except `test_drone_plan_request`, which uses the `PlannerNodeTest` OctoMap fixture: register it inside the OctoMap conditional next to `test_planner_node` and run it with `mt on`. Each task runs red → implement → green → cross-family review → gates → commit. To commit, `git add --` that task's Files only, run `git diff --cached --check`, commit, then confirm `git diff --cached --name-only` is empty.
+Register every new C++ source and test in its package `CMakeLists.txt`, unconditionally, including `test_drone_plan_request` alongside the non-ROS-map `PlannerNodeTest` fixture; run it with `mt off`. Each task runs red → implement → green → cross-family review → gates → commit. To commit, `git add --` that task's Files only, run `git diff --cached --check`, commit, then confirm `git diff --cached --name-only` is empty.
 
 ### Verification commands
 
@@ -323,7 +323,7 @@ EXPECT_FALSE(after_s2.report.commitment); EXPECT_EQ(status.session_id, "s2");
   - `PlannerNode::exportSelectorFrontiersTick() -> void`.
 - Every response echoes `session_id`/`request_id`. `goal_id` comes from the driver's one counter, used for both local and far answers.
 
-- [ ] **Red tests.** Use the existing `PlannerNodeTest` octomap fixture and a MOLA fixture with no snapshot.
+- [ ] **Red tests.** Use the existing non-ROS-map `PlannerNodeTest` fixture and a MOLA fixture with no snapshot.
 
 ```cpp
 // DronePlanRequest.LocalWithoutGlobalMap
@@ -660,13 +660,13 @@ Cross-plan consistency fixes only:
 - **Config spelling:** C8 is `simulation.mesh: {range: unlimited, cap_bandwidth: false}`.
 - **Test commands:**
   - p0's event gtest command now has its filter;
-  - p1a's `test_planner_node` runs with OctoMap on (`mtest_on`).
+  - p1a's `test_planner_node` runs in the sole `off` build (`mtest`).
 - **Image smoke tests:** every image runs a sourced `--entrypoint bash -lc` with an explicit `PYTHONPATH`.
 - **p1b Task 13:** deletes the aerial legacy wire too.
 - **Stale field and ordering:** the leftover `dirty_halo_m` is removed. Replay consumes the exporter's order as is.
 
 ## Changes in r3b (supervisor, after `plan-contracts/crosscheck-r3.md`)
-- **p1b `test_drone_plan_request`:** it is registered inside the OctoMap conditional and runs with `mt on`.
+- **p1b `test_drone_plan_request`:** it is registered unconditionally and runs with `mt off`.
 - **p1a `LocalPlanningCore`:**
   - adds `setNoGoZones` and `onFeedback`, which ignores feedback from another session;
   - local replay feeds back recorded guidance, no-go zones and feedback;

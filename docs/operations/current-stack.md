@@ -68,7 +68,7 @@ A sparse cold-start scan cannot certify the whole robot body volume, and
 unknown or stale terrain remains subject to the planner's safety gates.
 
 In MOLA mode, MGG reads the coherent native planner grid directly through
-`MapInterface`; no OctoMap tree is constructed. Occupied-only collision queries
+`MapInterface`. Occupied-only collision queries
 use measured surface heights, with full voxel bounds when measurements are
 missing. Strict queries retain full voxel bounds and unknown occupancy. The
 independent raw-cloud/depth mapper path is disabled.
@@ -155,9 +155,8 @@ calibration, and capture-time poses; RGB-D depth is useful for correspondence
 and occlusion handling but is not required for every colorized capture.
 Gaussian splatting is an optional fixed-pose reconstruction workflow and is not
 launched merely by selecting a UI layer. MGG reads MOLA's immutable native
-planner grid directly, without constructing an OctoMap tree. Independent
-raw-cloud mapping is disabled in MOLA mode; OctoMap belongs to the explicit
-legacy cloud backend.
+planner grid directly. Independent raw-cloud mapping is disabled;
+`mola_snapshot` is the only persistent planner backend.
 
 ## Dashboard map membership
 

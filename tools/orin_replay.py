@@ -326,7 +326,6 @@ def build_flags(argv: list[str]) -> dict:
         "CMAKE_BUILD_TYPE",
         "CMAKE_CXX_FLAGS",
         "CMAKE_CXX_FLAGS_RELEASE",
-        "MGG_WITH_OCTOMAP",
     )
     for cache in candidates:
         if cache.is_file():

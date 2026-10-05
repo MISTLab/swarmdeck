@@ -63,8 +63,7 @@ mount height and paths prefer its current heading, see "Slopes and
 turns" below; merged peers' frontiers are re-checked only near the robot, see
 "Roadmap sharing" below; the global graph is
 rebuilt from the robot's own trajectory when it cannot reach the robot, see
-"Roadmap rebuild" below; the SwarmDeck image builds it with
-`-DMGG_WITH_OCTOMAP=OFF`, so OctoMap is neither built nor installed), selected by `MGG_REV` in
+"Roadmap rebuild" below), selected by `MGG_REV` in
 `deploy/docker/Dockerfile.mgg`, `Dockerfile.sim` and `Dockerfile.robot-ros2`. Planner
 changes are made in that repository and the pin is advanced.
 `deploy/docker/build-mgg-msgs.sh` builds only `mgg_msgs` from the same pin, so
@@ -935,8 +934,7 @@ docker build -f deploy/docker/Dockerfile.mgg -t swarmdeck-mgg:local .
 ```
 
 The Dockerfile checks out `MGG_REV` from that branch and builds `mgg_ros` and
-`mgg_pci` with `-DMGG_WITH_OCTOMAP=OFF`: the image has no OctoMap, and the
-planner offers only the `mola_snapshot` map backend. For development outside
+`mgg_pci`; the planner offers only the `mola_snapshot` map backend. For development outside
 the image, build the same pinned source; do not launch an upstream workspace. Exploration uses standard Trigger and Path
 messages in the adapter. The opt-in `planning.backend: mgg` objective interface
 also requires matching generated `mgg_msgs` in the adapter, including

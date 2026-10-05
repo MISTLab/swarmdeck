@@ -51,8 +51,7 @@ export PYTHONPATH="$PWD/server:$PWD/adapters:$PWD"
 PY=/home/beltrame/Projects/swarmdeck/server/.venv/bin/python
 BB=/home/beltrame/Projects/swarmdeck-lanes/_lanes/benchbot/bb-run.sh
 mtest() { flock /tmp/bb-mgg-gate.lock bash "$BB" "$PWD" off quick "$@"; }
-mtest_on() { flock /tmp/bb-mgg-gate.lock bash "$BB" "$PWD" on quick "$@"; }  # test_planner_node only exists with OctoMap on
-mfull() { flock /tmp/bb-mgg-gate.lock bash "$BB" "$PWD" off test && flock /tmp/bb-mgg-gate.lock bash "$BB" "$PWD" on test; }
+mfull() { flock /tmp/bb-mgg-gate.lock bash "$BB" "$PWD" off test; }
 sfull() {
   "$PY" -m pytest -q && "$PY" -m pytest -q tests/deployment autonomy/tests &&
   "$PY" -m pytest -q -W error::pytest.PytestUnhandledThreadExceptionWarning adapters/test &&
@@ -85,7 +84,7 @@ Red must fail the new assertion (missing symbols are initial red only); green me
 | `DirtyRegion.TouchAndOutside` | 0.2 m cube centred boundary+0.1 m touches, boundary+0.2 m does not: `EXPECT_TRUE(changeReaches(touch, dep)); EXPECT_FALSE(changeReaches(outside, dep));` |
 
 - [ ] **Step 2 — red:** `mtest mgg_map_octomap test_rolling_voxel_map 'RollingVoxelMap.*'; mtest mgg_core test_dirty_region 'DirtyRegion.*'`.
-- [ ] **Step 3 — implement:** Dense ring buffer; hit/miss .7/.4, clamp .12/.97, occupied threshold .5, max range 20 m; origin-to-point ray carving with the existing `voxel_walk.h`. Revisions change only on ternary changes and evictions/entries. Build the library and test outside every `if(MGG_WITH_OCTOMAP)` block (no octomap dependency).
+- [ ] **Step 3 — implement:** Dense ring buffer; hit/miss .7/.4, clamp .12/.97, occupied threshold .5, max range 20 m; origin-to-point ray carving with the existing `voxel_walk.h`. Revisions change only on ternary changes and evictions/entries. Build the library and test unconditionally.
 - [ ] **Step 4 — green:** Repeat Step 2; `git diff -- ros2/src/mgg_map_octomap/CMakeLists.txt` shows the target outside the conditionals; `mfull`.
 - [ ] **Step 5 — commit:** `git commit -m "MGG: shared rolling voxels and dirty regions"`.
 
@@ -165,7 +164,7 @@ Halos: edge XY = half planning-box diagonal + `(kGroundBridgeCells+1)*resolution
 **Interfaces:** C3: `PlannerNode` declares string parameter `exploration_architecture`, default `"legacy"`; any value other than `"legacy"`/`"v2"` throws `std::invalid_argument` at construction. v2 calls `setupGuidance()->void`; also `guidanceTick()->void`, `objectiveRouteIsGuidance()->bool`, `onLocalPlannerStatus(mgg_msgs::msg::LocalPlannerStatus::ConstSharedPtr)->void`, all in `planner_guidance.cpp`. Publishes relative `global_guidance` (→ `/<robot>/mgg/global_guidance`); service `guidance/set_mode` of type `SetLocalPlannerMode` (→ `/<robot>/mgg/guidance/set_mode`), called by the adapter with the same session/request ids as the local node. Cycle ≤1 Hz plus events. Aerial planners stay legacy (C3; p1b lifts it).
 
 - [ ] **Step 1 — tests:** `PlannerNodeTest.ArchitectureParameter`: `EXPECT_EQ(default_node.get_parameter("exploration_architecture").as_string(), "legacy"); EXPECT_THROW(makeNode("v3"), std::invalid_argument);`. `GlobalGuidance.TargetAndComplete`: `EXPECT_EQ(target.route, global_route); EXPECT_EQ(done.kind, GlobalGuidance::COMPLETE); EXPECT_EQ(target.session_id, mode_session);`. `PlannerNodeTest.V2OffsetNarrowStartIsGuidance`: hardware Bunker, nonzero reference offset, no turn room, `EXPECT_EQ(response.status, SUCCEEDED); EXPECT_FALSE(response.path.empty());`. `PlannerNodeTest.LegacyStillRequiresSafeSpin`: `EXPECT_NE(response.status, SUCCEEDED);`. `PlannerNodeTest.StaleStatusCannotBlockTarget`: `EXPECT_FALSE(target_set_aside);`.
-- [ ] **Step 2 — red:** `mtest mgg_ros test_global_guidance 'GlobalGuidance.*'; mtest_on mgg_ros test_planner_node 'PlannerNodeTest.Architecture*:PlannerNodeTest.V2Offset*:PlannerNodeTest.LegacyStill*:PlannerNodeTest.StaleStatus*'`.
+- [ ] **Step 2 — red:** `mtest mgg_ros test_global_guidance 'GlobalGuidance.*'; mtest mgg_ros test_planner_node 'PlannerNodeTest.Architecture*:PlannerNodeTest.V2Offset*:PlannerNodeTest.LegacyStill*:PlannerNodeTest.StaleStatus*'`.
 - [ ] **Step 3 — implement:** In v2, guard both `routeStartsWithTurnWithoutRoom` and `startPathAfterChassisSpin` for guidance; keep terrain, body and no-go validation; no initial spin/departure execution. Only a matching-session status may set the tour target aside, with retry; never mark it physically unreachable.
 - [ ] **Step 4 — green:** Repeat Step 2; `mfull`; `git diff -- ros2/src/mgg_ros/src/planner_node.cpp` is wiring and guards only.
 - [ ] **Step 5 — commit:** `git commit -m "MGG: architecture switch and temporary global guidance"`.
@@ -283,7 +282,7 @@ Coverage: §4.1 Tasks 1–3, 5; §4.2 Tasks 2, 5, 7; §4.3 Task 4; §4.4 Tasks 4
 - **#2 / C7a:** Task 7 copies the resolver into `/app/adapters/` (MGG), leaves sim/robot-ros2 unchanged, uses a namespace directory on the Nav2 image, adds `test_no_adapters_init`, imports `drone_config`/`peer_coordination`, and runs the sim smoke with `--entrypoint bash`.
 - **#3 / C1a, C2a, C6a:** Task 1 adds `VoxelKey`, `keyOf`/`centerOf`, inclusive bounds, entering-slab changes, no cursors. Task 5 adds `request_id` to status, path and `SetLocalPlannerMode`; `guidance_sequence_id` is an optional extra. Ground identity needs no PCI or `PlanObjective` change (C6a); drone wire is p1b's.
 - **#4 / C5a, C4b:** Task 5 adds `scanInOdom` (TF at stamp, sensor origin) used in sim and hardware; Task 7 remaps `pointcloud`; Task 11 extends `replay_topics` with `tf_static`, guidance and no-go; ground never uses `scan/points_odom`.
-- **#5 / C1a:** all `mgg_core` consumers take `const MapInterface&` and `const MapChange&`; `RollingVoxelMap` built outside `MGG_WITH_OCTOMAP`.
+- **#5 / C1a:** all `mgg_core` consumers take `const MapInterface&` and `const MapChange&`; `RollingVoxelMap` built unconditionally.
 - **#6:** Task 6 owns the MGG `exploration_architecture` parameter and test; Tasks 6–7 fix the guidance topic and remap.
 - **#7 / C7a:** Task 7 pins a temporary MGG lane SHA; Task 13 pins the merged SHA.
 - **#8:** r2 sets about 300 words per task; replay runner split out (Task 12) to keep tasks proportional.
@@ -304,13 +303,13 @@ Cross-plan consistency fixes only:
 - **Config spelling:** C8 is `simulation.mesh: {range: unlimited, cap_bandwidth: false}`.
 - **Test commands:**
   - p0's event gtest command now has its filter;
-  - p1a's `test_planner_node` runs with OctoMap on (`mtest_on`).
+  - p1a's `test_planner_node` runs in the sole `off` build (`mtest`).
 - **Image smoke tests:** every image runs a sourced `--entrypoint bash -lc` with an explicit `PYTHONPATH`.
 - **p1b Task 13:** deletes the aerial legacy wire too.
 - **Stale field and ordering:** the leftover `dirty_halo_m` is removed. Replay consumes the exporter's order as is.
 
 ## Changes in r3b (supervisor, after `plan-contracts/crosscheck-r3.md`)
-- **p1b `test_drone_plan_request`:** it is registered inside the OctoMap conditional and runs with `mt on`.
+- **p1b `test_drone_plan_request`:** it is registered unconditionally and runs with `mt off`.
 - **p1a `LocalPlanningCore`:**
   - adds `setNoGoZones` and `onFeedback`, which ignores feedback from another session;
   - local replay feeds back recorded guidance, no-go zones and feedback;
