@@ -7,7 +7,7 @@ RUN bash /tmp/use-ros-snapshot.sh
 # grid only. Keep the compatibility build argument until MGG_REV is repinned.
 # Exploration v2 acceptance pin: MISTLab/MGGPlanner branch exploration-v2
 # (phases 0 and 1a). Moves to ros2 once phase 1a acceptance passes.
-ARG MGG_REV=8ef5e6491a154dfb0a5c344d3c9867b59ac979ea
+ARG MGG_REV=7376f5c2f7662354580069dfcd1efa2457b2d32e
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential git python3-colcon-common-extensions python3-yaml \
     libeigen3-dev libboost-dev libyaml-cpp-dev libssl-dev nlohmann-json3-dev \
