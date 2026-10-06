@@ -1319,7 +1319,10 @@ def test_v2_local_remaps(launch_module, monkeypatch, tmp_path):
     assert ("/tf_static", "/robot_0/tf_static") in remaps
     # The local planner reads the planner's own robot, planning and sensor
     # parameters, so both plan for the same body.
-    assert local.parameters == planner.parameters
+    assert local.parameters[:-1] == planner.parameters
+    assert local.parameters[-1] == {"depth.enabled": True, "depth.frame_convention": "body"}
+    assert ("depth_image", "/robot_0/camera/depth_image") in remaps
+    assert ("camera_info", "/robot_0/camera/camera_info") in remaps
 
     repo = Path(__file__).parents[2]
     import yaml
@@ -1342,6 +1345,7 @@ def test_v2_local_remaps(launch_module, monkeypatch, tmp_path):
     (hw_local,) = _executables(description, "mgg_local_planner_node")
     hw_cloud = dict(hw_local.remappings)["pointcloud"]
     assert hw_cloud == "/ouster/points"
+    assert hw_local.parameters[-1]["depth.enabled"] is False
     assert hw_local.namespace == "botman_0/mgg/local_planner"
     assert (
         _executables(description, "mggplanner_node")[0].parameters[-1][

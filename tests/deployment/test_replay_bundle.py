@@ -116,6 +116,8 @@ def test_replay_topics_per_robot_type():
     aerial = replay_topics("robot_4", aerial=True)
     expected_ground = [
         "/robot_0/scan/points",
+        "/robot_0/mgg/local_planner/depth_image_used",
+        "/robot_0/camera/camera_info",
         "/robot_0/tf",
         "/robot_0/tf_static",
         "/robot_0/odom",
@@ -138,6 +140,8 @@ def test_replay_topics_ground_v2():
     # the local planner's remap targets (Task 7), feedback drives splicing.
     expected_ground = {
         "/robot_0/scan/points",
+        "/robot_0/mgg/local_planner/depth_image_used",
+        "/robot_0/camera/camera_info",
         "/robot_0/tf",
         "/robot_0/tf_static",
         "/robot_0/odom",
@@ -604,3 +608,25 @@ def test_export_filters_null_stamps_outside_trial_wall_window(tmp_path, inside_g
     else:
         _, events = exported(tmp_path, run)
         assert [e["sim_s"] for e in events] == [1.0, 2.0, 3.0]
+
+
+
+def test_replay_records_accepted_depth_without_resampling():
+    graph, writer = FakeGraph(), FakeWriter()
+    depth = "/robot_0/mgg/local_planner/depth_image_used"
+    raw = "/robot_0/camera/depth_image"
+    graph.advertise(depth, "sensor_msgs/msg/Image", Durability.VOLATILE)
+    graph.advertise(raw, "sensor_msgs/msg/Image", Durability.VOLATILE)
+    recorder = ReplayRecorder(
+        graph, {"robot_0": writer},
+        {"robot_0": replay_topics("robot_0", aerial=False)},
+        message_type=lambda name: ("class", name),
+        qos=lambda reliable, transient_local: {"transient_local": transient_local},
+        topic_metadata=lambda *args: args, now_ns=lambda: 99,
+    )
+    recorder.discover()
+    graph.publish(raw, b"unused")
+    graph.publish(depth, b"accepted-1")
+    graph.publish(depth, b"accepted-2")
+    assert [m[1] for m in writer.messages] == [b"accepted-1", b"accepted-2"]
+    assert raw not in graph.subscriptions

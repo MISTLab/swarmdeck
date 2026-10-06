@@ -21,8 +21,6 @@ class ContinuousExploration:
         self.status = "idle"
         self.reason = None
         self.teleop_paused = False
-        self._complete = False
-        self._empty_cycles = 0
         self.coordinator = None
         if config.get("peer_coordination", False):
             from adapters.peer_coordination import PeerCoordinator
@@ -46,7 +44,6 @@ class ContinuousExploration:
             # full cleanup (latched drive, escape, retreat and route display).
             self.bridge.cancel_goal()
             self.bridge.set_goal_pending_if_current(self.bridge._goal_generation)
-            self._complete, self._empty_cycles = False, 0
             self.active, self.status, self.reason = True, "starting", None
             self.teleop_paused = False
             session = self.executor.begin("EXPLORE", self.bridge._goal_generation)
@@ -94,10 +91,15 @@ class ContinuousExploration:
     def on_guidance(self, msg):
         if not self.active:
             return
-        complete = msg.kind == 2
-        if not complete or not self._complete:
-            self._empty_cycles = 0
-        self._complete = complete
+        # The executor has already fenced session identity and sequence.
+        # Global guidance alone owns exploration exhaustion; the local grid
+        # only routes toward its target and cannot prove exhaustion itself.
+        if msg.kind == 2:
+            terminal = "locally_exhausted" if self.coordinator is not None else "complete"
+            self.stop(
+                status=terminal,
+                end=(terminal, "global exploration complete", True),
+            )
 
     def on_status(self, msg):
         if not self.active:
@@ -106,20 +108,6 @@ class ContinuousExploration:
         # A blocked local cycle is a wait, not a terminal exploration failure.
         self.status = "exploring" if msg.status == "moving" else "waiting"
         self.reason = msg.reason
-        # C2/C10 define no_local_target as complete checks at this revision.
-        if self._complete and msg.status == "no_local_target":
-            self._empty_cycles += 1
-        else:
-            self._empty_cycles = 0
-        if self._empty_cycles >= 3:
-            self.stop(
-                status="locally_exhausted",
-                end=(
-                    "locally_exhausted",
-                    "global complete and three complete local cycles",
-                    True,
-                ),
-            )
 
     def tick(self):
         # The executor owns the feedback timer, including ordinary objectives.

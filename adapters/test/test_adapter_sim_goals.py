@@ -821,6 +821,65 @@ def test_sim_fence_treats_a_late_delivered_pose_as_stale(sim_module, monkeypatch
     assert bridge._local_pose.value == (1.0, 0.0)
 
 
+def test_sim_pose_freshness_uses_simulated_elapsed_time(sim_module, monkeypatch):
+    from adapters.test.test_local_motion_fence import set_ros_clock, ZERO, twist
+
+    bridge, emitted = _local_bridge(sim_module, monkeypatch)
+    _local_executing(bridge)
+    wall = [1000.0]
+    monkeypatch.setattr(sim_module.time, "monotonic", lambda: wall[0])
+    _sim_pose(bridge, 1.0, clock_s=100.0)
+    wall[0] += 120.0  # A slow or paused simulator, not stale physics.
+    set_ros_clock(bridge.node, 100.2)
+    assert bridge._local_motion_sample("r0/odom")[2] == pytest.approx(.2)
+    bridge._on_nav_cmd_vel(twist(.4))
+    assert emitted[-1].linear.x > 0
+    set_ros_clock(bridge.node, 100.6)
+    bridge._on_nav_cmd_vel(twist(.4))
+    assert emitted[-1] == ZERO
+    set_ros_clock(bridge.node, 99.0)  # A reset cannot reuse future-stamped data.
+    assert bridge._local_motion_sample("r0/odom") is None
+
+
+def test_sim_route_progress_deadline_uses_simulated_elapsed_time(sim_module, monkeypatch):
+    from adapters.test.test_local_motion_fence import set_ros_clock
+
+    bridge, _ = _local_bridge(sim_module, monkeypatch)
+    _local_executing(bridge)
+    bridge._route_progress_pose = MagicMock(return_value={"x": 0.0, "y": 0.0})
+    bridge._fail_route_progress = MagicMock(return_value=True)
+    wall = [1000.0]
+    monkeypatch.setattr(sim_module.time, "monotonic", lambda: wall[0])
+    set_ros_clock(bridge.node, 100.0)
+    assert not bridge.route_progress_watchdog()
+    wall[0] += 120.0
+    set_ros_clock(bridge.node, 110.0)
+    assert not bridge.route_progress_watchdog()
+    bridge._fail_route_progress.assert_not_called()
+    set_ros_clock(bridge.node, 130.0)
+    assert bridge.route_progress_watchdog()
+    bridge._fail_route_progress.assert_called_once()
+
+
+
+def test_sim_route_progress_reanchors_after_clock_rewind(sim_module, monkeypatch):
+    from adapters.test.test_local_motion_fence import set_ros_clock
+
+    bridge, _ = _local_bridge(sim_module, monkeypatch)
+    _local_executing(bridge)
+    bridge._route_progress_pose = MagicMock(return_value={"x": 0.0, "y": 0.0})
+    bridge._fail_route_progress = MagicMock(return_value=True)
+    set_ros_clock(bridge.node, 100.0)
+    assert not bridge.route_progress_watchdog()
+    set_ros_clock(bridge.node, 10.0)
+    assert not bridge.route_progress_watchdog()
+    set_ros_clock(bridge.node, 39.0)
+    assert not bridge.route_progress_watchdog()
+    bridge._fail_route_progress.assert_not_called()
+    set_ros_clock(bridge.node, 40.0)
+    assert bridge.route_progress_watchdog()
+    bridge._fail_route_progress.assert_called_once()
+
 @pytest.mark.parametrize("acceptance", ["accepted", "rejected"])
 def test_splice_preempted_result_before_acceptance(sim_module, monkeypatch, acceptance):
     """Nav2 may deliver the replaced goal's result before the new acceptance."""

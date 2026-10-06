@@ -328,6 +328,11 @@ def _sim_bridge(sim_module, **cfg):
     from test_adapter_sim_goals import _bridge
 
     bridge = _bridge(sim_module)
+    # This fixture advances wall and simulation clocks together; dedicated
+    # adapter tests cover pauses and rewinds independently.
+    bridge.node.get_clock.return_value.now.side_effect = lambda: NS(
+        nanoseconds=int(sim_module.time.monotonic() * 1_000_000_000)
+    )
     bridge.cfg = sim_module.deep_merge(sim_module.TRANSPORT_DEFAULTS, cfg)
     bridge.pose = {"x": 0.0, "y": 0.0, "yaw": 0.0}
     bridge.map_pose = lambda: dict(bridge.pose)
@@ -520,7 +525,7 @@ def test_sim_watchdog_failure_reaches_exploration_recovery(sim_module, clock):
     from adapters.test.test_exploration import path as planner_msg, rig
 
     bridge = _sim_bridge(sim_module, route_progress_timeout_s=30.0)
-    bridge.node.get_clock().now().nanoseconds = 1_000_000_000
+    clock[0] = 1.0  # The incoming planner path is stamped at 2 s.
     _mock_bridge, explorer = rig()
     explorer.bridge = bridge
     explorer.frame = "r0/navigation_frame"

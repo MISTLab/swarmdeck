@@ -1179,6 +1179,11 @@ class RobotBridge(
                 return
             super()._on_nav_cmd_vel(local_fence_command(self, msg))
 
+    def _local_motion_clock(self):
+        # Motion advances on /clock. A paused/unstarted simulator has no
+        # physical elapsed time, regardless of host load or wall-clock delay.
+        return ros_clock_seconds(self.node) or 0.0
+
     def _local_motion_sample(self, frame):
         """The odom -> base_link position, its speed and age; None if stale.
 
@@ -1190,12 +1195,14 @@ class RobotBridge(
         pose = getattr(self, "_local_pose", None)
         if pose is None:
             return None
-        now = time.monotonic()
-        age = now - pose.measured_at
-        if age > POSE_STALE_S:
+        now = ros_clock_seconds(self.node)
+        if now is None:
+            return None
+        age = now - pose.stamp_s
+        if not 0.0 <= age <= POSE_STALE_S:
             return None
         speed = getattr(self, "_local_speed", None)
-        if speed is not None and now - speed.measured_at <= POSE_STALE_S:
+        if speed is not None and 0.0 <= now - speed.stamp_s <= POSE_STALE_S:
             speed = speed.value[0]
         else:
             speed = None
@@ -2287,7 +2294,7 @@ class RobotBridge(
         """Cancel a FollowPath goal whose progress along the route stalled."""
         try:
             with goal_lock_if_free(self) as held:
-                return held and route_progress_tick(self)
+                return held and route_progress_tick(self, self._local_motion_clock())
         except Exception as exc:
             # A supervisor must never take the state loop, and with it the
             # operator link, down with it.

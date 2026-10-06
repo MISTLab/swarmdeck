@@ -226,7 +226,7 @@ class LocalPathExecutor:
             self._guidance_target = None
             self._broken = set()
             self._epoch = 0
-            self.last_activity = time.monotonic()
+            self.last_activity = self._activity_time(time.monotonic())
             self._last_xy = None
             self._feedback_at = -math.inf
             self.active = True
@@ -699,6 +699,12 @@ class LocalPathExecutor:
         self.feedback_publisher.publish(msg)
         self._feedback_at = now
 
+    def _activity_time(self, now):
+        # Simulation motion uses /clock; hardware and transport/recovery
+        # deadlines retain their monotonic clock.
+        clock = getattr(self.bridge, "_local_motion_clock", None)
+        return clock() if callable(clock) else now
+
     def tick(self, now):
         with self.bridge._goal_lock:
             if not self.active:
@@ -716,16 +722,19 @@ class LocalPathExecutor:
             self._missed_seen = fence.missed_count
             for _ in range(missed):
                 self._splice("deadline_missed", fence.path, "braking deadline missed")
+            activity_now = self._activity_time(now)
+            if activity_now < self.last_activity:
+                self.last_activity = activity_now  # Simulation clock reset.
             sample = self.bridge._local_motion_sample(self.frame)
             if sample is not None:
                 xy = sample[0]
                 self._note_recovery_progress(xy)
                 if self._last_xy is not None and math.dist(xy, self._last_xy) >= 0.05:
-                    self.last_activity = now
+                    self.last_activity = activity_now
                     self._last_xy = xy
                 elif self._last_xy is None:
                     self._last_xy = xy
-            if now - self.last_activity >= 120.0:
+            if activity_now - self.last_activity >= 120.0:
                 self._fail("local execution idle for 120 s")
                 return
             if self._ready and now - self._feedback_at >= 0.2 - 1e-9:

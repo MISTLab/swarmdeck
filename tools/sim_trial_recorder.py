@@ -51,6 +51,8 @@ REPLAY_QUEUE_DEPTH = 100
 # targets) and the executor's feedback, which drives splicing.
 GROUND_REPLAY_TOPICS = (
     "scan/points",
+    "mgg/local_planner/depth_image_used",
+    "camera/camera_info",
     "tf",
     "tf_static",
     "odom",

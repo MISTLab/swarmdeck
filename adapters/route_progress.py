@@ -265,6 +265,7 @@ class RouteProgressWatchdog:
             self._carried_m = None
         if (
             self._anchor_time is None
+            or now < self._anchor_time  # Simulation clock rewound.
             or progress.distance_m - self._anchor_distance >= self.min_progress_m
         ):
             self._anchor_time = now

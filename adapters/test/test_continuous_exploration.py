@@ -31,35 +31,49 @@ def test_no_reservation_or_lease_stop(local_rig):
     bridge.cancel_goal.assert_not_called()
 
 
-def test_exploration_done_requires_complete_and_three_cycles(local_rig):
+def test_global_complete_stops_motion_without_local_exhaustion(local_rig):
     bridge, executor, clients = local_rig
     explorer = ContinuousExploration(bridge, {})
     explorer.start()
     accept(clients)
-    for i in range(1, 5):
-        executor.on_status(status(executor, i))
-    assert explorer.active
+    executor.on_local_path(wire(executor))
+    assert executor.path is not None
+    bridge.fence_local_motion.reset_mock()
     executor.on_guidance(guidance(executor))
-    for i in (5, 6):
-        executor.on_status(status(executor, i))
-    assert explorer.active
-    executor.on_status(status(executor, 6))  # latched duplicate is not a cycle
-    assert explorer.active
-    executor.on_status(status(executor, 7))
-    assert not explorer.active and explorer.end[0] == "locally_exhausted"
+    assert not explorer.active and not executor.active
+    assert explorer.end == ("complete", "global exploration complete", True)
+    assert executor.path is None and executor.session_id is None
+    bridge.fence_local_motion.assert_called_once_with("global exploration complete")
+    assert bridge.nav_status == "cancelled"
+    assert all(client.requests[-1].mode == 0 for client in clients)
 
 
-def test_pending_cycle_and_new_target_reset_exhaustion(local_rig):
+def test_coordinated_completion_reports_local_exhaustion(local_rig):
+    bridge, executor, clients = local_rig
+    explorer = ContinuousExploration(bridge, {})
+    explorer.coordinator = Mock()
+    explorer.start()
+    accept(clients)
+    executor.on_guidance(guidance(executor))
+    assert not explorer.active
+    assert explorer.end == (
+        "locally_exhausted", "global exploration complete", True
+    )
+    explorer.tick()
+    explorer.coordinator.tick.assert_called_once()
+
+
+def test_none_and_local_status_never_claim_completion(local_rig):
     bridge, executor, clients = local_rig
     explorer = ContinuousExploration(bridge, {})
     explorer.start()
     accept(clients)
-    executor.on_guidance(guidance(executor))
-    executor.on_status(status(executor, 1))
-    executor.on_status(status(executor, 2, "waiting_for_map"))
-    executor.on_status(status(executor, 3))
-    executor.on_status(status(executor, 4))
-    assert explorer.active
+    executor.on_guidance(guidance(executor, kind=0))
+    for cycle, value in enumerate(
+        ("no_local_target", "blocked", "waiting_for_map") * 3, 1
+    ):
+        executor.on_status(status(executor, cycle, value))
+    assert explorer.active and explorer.end is None
     executor.on_guidance(guidance(executor, 2, 1))
     old_route = executor.route_id
     executor.on_guidance(guidance(executor, 3, 1))
@@ -67,9 +81,28 @@ def test_pending_cycle_and_new_target_reset_exhaustion(local_rig):
     changed = guidance(executor, 4, 1)
     changed.target.x = 9.0
     executor.on_guidance(changed)
-    assert executor.route_id != old_route
-    executor.on_status(status(executor, 5))
+    assert executor.route_id != old_route and explorer.active
+
+
+def test_complete_requires_current_session_sequence_and_mode_ack(local_rig):
+    bridge, executor, clients = local_rig
+    explorer = ContinuousExploration(bridge, {})
+    explorer.start()
+    old_complete = guidance(executor, 99)
+    executor.on_guidance(old_complete)  # Before both mode acknowledgements.
     assert explorer.active
+    accept(clients)
+    executor.on_guidance(guidance(executor, 2, 1))
+    executor.on_guidance(guidance(executor, 1))  # Reordered COMPLETE.
+    executor.on_guidance(guidance(executor, 2))  # Duplicate sequence.
+    assert explorer.active
+    explorer.stop()
+    explorer.start()
+    accept(clients)
+    executor.on_guidance(old_complete)  # Previous session.
+    assert explorer.active
+    executor.on_guidance(guidance(executor))
+    assert explorer.status == "complete" and explorer.ended == 2
 
 
 def test_configure_ground_only(monkeypatch):
@@ -112,17 +145,17 @@ def test_sim_fleet_passes_architecture_to_both_adapter_consumers(
     assert kwargs["planning_config"]["exploration_architecture"] == "v2"
 
 
-def test_repeated_complete_guidance_does_not_starve_three_cycles(local_rig):
+def test_repeated_complete_guidance_finishes_only_once(local_rig):
     bridge, executor, clients = local_rig
     explorer = ContinuousExploration(bridge, {})
-    old_generation = bridge._goal_generation
     explorer.start()
-    assert bridge._goal_generation > old_generation
     accept(clients)
-    for cycle in range(1, 4):
-        executor.on_guidance(guidance(executor, cycle))
-        executor.on_status(status(executor, cycle))
-    assert explorer.end[0] == "locally_exhausted"
+    complete = guidance(executor)
+    executor.on_guidance(complete)
+    executor.on_guidance(complete)
+    complete.sequence_id += 1
+    executor.on_guidance(complete)
+    assert explorer.status == "complete" and explorer.ended == 1
 
 
 def test_start_uses_operator_cancel_path_and_stop_clears_navigation(local_rig):

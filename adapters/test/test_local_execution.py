@@ -349,6 +349,42 @@ def test_local_status_does_not_extend_idle_deadline(local_rig):
     assert not executor.active
 
 
+def test_simulated_motion_clock_controls_only_inactivity(local_rig):
+    bridge, executor, _ = local_rig
+    logical = [100.0]
+    bridge._local_motion_clock = lambda: logical[0]
+    begin(local_rig)
+    wall = 1000.0
+    executor.tick(wall + 1000.0)
+    assert executor.active
+    logical[0] = 219.0
+    executor.tick(wall + 1001.0)
+    assert executor.active
+    bridge._local_motion_sample.return_value = ((1.0, 0.0), 0.0, 0.0)
+    executor.tick(wall + 1002.0)
+    logical[0] = 338.0
+    executor.tick(wall + 1003.0)
+    assert executor.active
+    logical[0] = 339.0
+    executor.tick(wall + 1004.0)
+    assert not executor.active and executor.reason == "local execution idle for 120 s"
+
+
+def test_simulated_clock_reset_reanchors_inactivity(local_rig):
+    bridge, executor, _ = local_rig
+    logical = [100.0]
+    bridge._local_motion_clock = lambda: logical[0]
+    begin(local_rig)
+    logical[0] = 0.0
+    executor.tick(1000.0)
+    logical[0] = 119.0
+    executor.tick(2000.0)
+    assert executor.active
+    logical[0] = 120.0
+    executor.tick(2001.0)
+    assert not executor.active
+
+
 # Exercise the two real action callback seams as well as the ROS-free boundary.
 from adapters.test.test_adapter_ros2 import mod as hardware_module
 
