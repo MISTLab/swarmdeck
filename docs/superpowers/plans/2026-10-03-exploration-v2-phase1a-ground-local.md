@@ -101,9 +101,9 @@ validated by session and sequence before cancelling local execution.
 Remaining usability issue: robot 1 repeatedly receives a target 0.566 m away
 inside the camera blind region, while the nearest inspected depth return is
 1.05 m forward. Improving endpoint distance excludes that observed ground.
-Improve global target usefulness before longer acceptance trials; do not waive
-local certification or the progress test merely because the moving standing
-disk covers the root. The evidence checker is implemented, but three full
+Track global target usefulness under P2; it is not a new P1a redesign task.
+Do not waive local certification or the progress test merely because the moving
+standing disk covers the root. The evidence checker is implemented, but three full
 trials, native Orin qualification, controller/braking measurements, merged
 image pins and acceptance-gated legacy removal remain outstanding.
 
@@ -139,6 +139,48 @@ is not measured, so attributing the full 359 ms to any one phase would be
 speculation. Profile callback/map work, ground rechecks, lattice construction
 and Dijkstra/certification separately. Moving-but-incomplete cycles also hit
 the 170 ms lattice cap; reducing the total timeout alone is not a speed fix.
+
+### Scope correction and profiling — 2026-10-06
+
+P1a remains the local rolling-map planner and its execution boundary. P2 owns
+replacement of legacy global frontier selection and tour guidance. The operator
+requested local profiling before further optimization: the 300 ms gate is not
+a desired local-planner latency. Separate input/map callbacks, ground rechecks,
+lattice construction, Dijkstra and certification rather than reporting their
+sum as Dijkstra time. Global exploration search is outside this local replay.
+
+The operator explicitly authorized teardown of Botman's running stack for this
+measurement. All 16 SwarmDeck containers were stopped and removed; data volumes
+were retained. CPU governor and power mode are unchanged. Repeat the historical
+baseline without a CPU quota, then profile the current local implementation on
+the same input. These short reduced-rate recordings diagnose bottlenecks; they
+do not replace full-rate qualification.
+
+The first profile of `e96f374` measured 255 cycles across three identical
+recorded-input replays. Mean measured cycle time was 220.86 ms and p95
+348.37 ms. Mean exclusive costs were: lattice construction/goal linking
+117.71 ms (53.29%), input callbacks 73.95 ms (33.48%), certification 12.71 ms
+(5.75%), in-plan ground repair 11.29 ms (5.11%), other plan work 5.06 ms
+(2.29%), and Dijkstra 0.136 ms (0.06%). Dijkstra p95 was 0.258 ms; core plan
+p95 was 227.49 ms. Stage percentiles are independent, not additive. Only
+75/255 cycles completed all checks; do not use completed-only timings to claim
+qualification. Mean graph size was 149 vertices and 375 edges.
+
+This identifies repeated lattice construction and input/map work as the P1a
+optimization targets, not Dijkstra and not P2 global exploration. First reduce
+reconstruction/revalidation of unchanged local geometry; separately break down
+input callbacks before optimizing their map/ground/retained-path work. The
+callback bucket is not yet split by input kind. Keep safety certification and
+budgets unchanged while establishing these costs. The instrumentation gate
+passed 1,263 native tests with zero failures and four skipped.
+
+Raw evidence and source/host metadata are preserved under
+`_lanes/p1a-profile-20261006/`, with the instrumented results in
+`profile-20261006/summary.json`. Runs had no CPU quota or throttling, and no
+running stack containers. Inputs remain the historical 90-second, 2 Hz lidar
+slice without depth, so these measurements identify bottlenecks rather than
+qualifying production input rates. The reset supervisor remained running because
+administrator authentication was unavailable; its residual load is recorded.
 
 ## Global Constraints
 

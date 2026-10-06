@@ -49,6 +49,22 @@ duration_ms, complete, status, output_digest}`.
   baseline cycle is always false.
 - `output_digest` is a hex digest of the cycle's output, or null.
 
+The local runner additionally emits diagnostic timing fields (milliseconds):
+`input_callbacks_ms`, `core_plan_ms`, and `replay_overhead_ms` sum to
+`duration_ms`. Input callbacks include active scan/map updates, odometry,
+guidance and feedback processing since the preceding recorded cycle; global
+exploration target search does not run in this replay.
+
+Within `core_plan_ms`, `phase_ms` partitions `ground`, `lattice`, `dijkstra`,
+`certification`, and `other`. Lattice includes exact-goal linking;
+certification includes retained-prefix and candidate certificates. Other
+includes setup, routing/turn checks and bookkeeping. Ground rechecks performed
+inside input callbacks remain in `input_callbacks_ms`, not `phase_ms.ground`.
+`counts` reports lattice vertices/edges and certificate calls/poses. Deadline
+interruption retains time already spent. These fields do not change the
+qualification total or deterministic output digest. Stage percentiles are
+independent and must not be added; use sums of stage durations for time shares.
+
 **Summary** (the last line):
 `{summary: true, component, load_ms, cycles, failures, runner_version}`.
 `load_ms` covers loading and deserialization. `cycles` must equal the number

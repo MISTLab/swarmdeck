@@ -112,3 +112,57 @@ source hashes, and host conditions are retained on Botman under
 `/ssd/p1a-offline-bench-20261005/`; `diagnostic-summary.json` records the failed
 performance gates explicitly. The later blind-start correction is not part
 of this baseline.
+
+
+### Repeat without the robot stack — 2026-10-06
+
+After the operator-authorized teardown, three repeats of the same `b2a6730`
+baseline and diagnostic slice had p95 **351.52, 350.34, and 351.54 ms**;
+26, 27, and 27 of 85 cycles completed all checks. No CPU quota or affinity
+limit was set, and every run recorded zero throttled periods/time. The
+combined p95 was 351.54 ms, versus 359.48 ms with the stack running.
+Removing competing containers therefore did not resolve the timing failure.
+
+Before/after snapshots showed no running containers. Measured idle host CPU
+was 0.75% across 12 cores over two seconds; during the replays it averaged
+9.75%. The low-load `robot_reset_supervisor` system service remained because
+stopping it required administrator credentials. Power/governor settings were
+unchanged; CPU temperature was 46.47–46.75 °C. Native records, per-run cgroup
+counters and interval host CPU measurements are in
+`/ssd/p1a-offline-bench-20261005/cleanhost-20261006/summary.json` and its sibling
+files. These remain diagnostic runs, not acceptance qualification.
+
+
+### Stage profile — 2026-10-06
+
+Three instrumented repeats of `e96f374` produced 255 cycles: median 202.88 ms,
+p95 348.37 ms, maximum 353.85 ms. There were 75 complete cycles, 177 with
+budget-limited or partial lattice work, and three waiting for guidance.
+CPU quota was unlimited, throttled time was zero, and before/after container
+inventories were empty. The build and replays ran sequentially.
+
+| Stage | Mean per cycle | Share of total time | Independent stage p95 |
+| --- | ---: | ---: | ---: |
+| Grid construction and goal connection | 117.708 ms | 53.29% | 171.541 ms |
+| Input callbacks | 73.950 ms | 33.48% | 134.407 ms |
+| Path certification | 12.708 ms | 5.75% | 38.445 ms |
+| Ground recheck | 11.286 ms | 5.11% | 20.347 ms |
+| Other core work | 5.062 ms | 2.29% | 9.576 ms |
+| Dijkstra | 0.136 ms | 0.06% | 0.258 ms |
+| Replay overhead | 0.010 ms | <0.01% | 0.032 ms |
+
+Means and shares include all 255 cycles, with exclusive stage times checked
+against each cycle's total. Stage percentiles are separate distributions;
+they must not be added. Grid construction and callbacks account for 86.77%
+of measured time. The callback bucket is not yet split by sensor, odometry,
+guidance, feedback, or internal work type. Dijkstra is not the bottleneck.
+
+The same diagnostic input and parameters were used. This source also includes
+the blind-start correction missing from `b2a6730`, so the timing difference
+is not an isolated measure of instrumentation overhead or an optimization
+speedup. Qualification still fails timing and completeness. Source/input
+hashes, raw per-cycle records, complete/incomplete breakdowns, work counts,
+and CPU counters are retained under
+`/ssd/p1a-offline-bench-20261005/profile-20261006/summary.json` and its sibling
+files. The original source, build, and install artifacts remain separately
+preserved under `baseline-mgg`.
