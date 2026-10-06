@@ -299,3 +299,57 @@ measurements and summaries are preserved locally under
 `/ssd/p1a-offline-bench-20261005/`. `optimization-comparison.json` links the
 headline and detailed comparisons. The preserved `b219f98` source/build is
 `grid-profile-mgg-b219f98`. No robot stack was restarted.
+
+
+### Clean-ground early exit: final matched comparison — 2026-10-06
+
+Commit `510b0bd` maintains an exact pending-ground count and skips ground
+rechecking, including commitment preparation, when that count is zero.
+Dirty-ground behavior remains covered by the native suite: 1,274 tests,
+zero failures, four skipped. The ARM build passed.
+
+**Background-load correction:** the reset supervisor spawned short-lived
+`robot_reset.py claim` containers approximately every 30 seconds. Empty
+before/after inventories in earlier measurements did not exclude these
+probes. Earlier probe-background comparisons remain exploratory and are
+superseded by the final matched measurements below; they are not evidence
+for this change's speedup. After the operator stopped the service, it was
+verified inactive before and after the complete 187-second measurement
+window. Docker events recorded no supervisor probes or other competing
+container starts.
+
+Three baseline (`0a8b003`) and three candidate (`510b0bd`) headline replays
+used the same input, parameters and budgets, with detailed profiling disabled.
+The preserved baseline was mounted read-only. No CPU quota was imposed;
+all runs exited successfully with zero throttling. Each version contributed
+255 validated cycles.
+
+| Measure | Baseline | Clean-ground early exit |
+| --- | ---: | ---: |
+| Median cycle | 191.57 ms | 184.44 ms |
+| Mean cycle | 206.63 ms | 197.95 ms |
+| p95 cycle | 335.20 ms | 320.34 ms |
+| Mean input callbacks | 74.823 ms | 71.183 ms |
+| Mean core planning | 131.799 ms | 126.758 ms |
+| Complete cycles | 197 / 255 | 198 / 255 |
+| Mean lattice vertices | 151.69 | 151.19 |
+
+Candidate per-run p95 values were 320.32, 320.11 and 320.44 ms, with 66
+complete cycles each. Vertex counts were nearly unchanged (−0.33%). The
+300 ms timing gate and full-completeness requirement still fail.
+
+A separate paired stationary diagnostic measured only unchanged
+`LocalPlanningCore::onOdometry` calls after synthetic corridor scans settled
+the ground. Setup and pending/map checks were outside timing. Across three
+pairs of 1,000 calls, baseline means were 846–876 μs versus 0.176–0.180 μs
+for the candidate, near clock granularity. This demonstrates removal of
+roughly 0.85 ms of clean-callback overhead, not a comparable whole-planner
+speedup. Docker events confirmed no probe overlap.
+
+Final raw rows, hashes, native test output, microbenchmark source/binary
+hashes and the full event audit are in `_lanes/p1a-clean-ground-20261006/`;
+`clean-final-comparison.json` is the combined summary. Copies remain under
+Botman's `/ssd/p1a-offline-bench-20261005/`. Earlier probe-background data
+is retained separately. The historical 90-second, 2 Hz LiDAR-only input
+remains diagnostic; no depth or full exploration qualification is claimed.
+At completion the supervisor was inactive and no containers were running.
