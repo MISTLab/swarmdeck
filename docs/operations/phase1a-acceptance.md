@@ -243,3 +243,59 @@ Concrete follow-up from the measured grid drilldown:
 
 These are follow-up changes, not optimizations already implemented. The
 instrumentation commit is `b219f98`; all 1,263 native tests pass (four skipped).
+
+
+### Pending-query and duplicate-edge optimization — 2026-10-06
+
+Commit `0a8b003` bounds pending-ground lookup to relevant grid cells and avoids
+revalidating/reinserting the selected parent edge when the grid-owned edge
+cost is symmetric. Custom directional callbacks retain their original path.
+The native suite reported 1,271 tests, zero failures and four skipped. The isolated ARM build
+passed; all six optimized replays exited successfully. No planner budget,
+input, parameter, CPU quota, governor or power setting changed.
+
+For the headline comparison, three new `b219f98` baseline repeats and three
+optimized repeats both disabled detailed grid profiling (255 cycles each).
+
+| Measure | Baseline | Optimized |
+| --- | ---: | ---: |
+| Median cycle | 209.00 ms | 195.31 ms |
+| Mean cycle | 228.05 ms | 214.88 ms |
+| p95 cycle | 355.24 ms | 350.70 ms |
+| Complete cycles | 76 / 255 | 162 / 255 |
+| Mean lattice vertices | 149.05 | 154.54 |
+| Mean reported lattice edges | 376.24 | 387.48 |
+
+Mean time fell 5.78% while mean vertex count rose 3.69%. The parent-edge fix
+also removes duplicate adjacency and edge accounting, so raw edge count alone
+is not a valid measure of explored work. Optimized per-run p95 values were
+335.16, 352.00 and 353.14 ms, with 66, 46 and 50 complete cycles. Tail latency
+remains variable and above 300 ms; incomplete cycles remain.
+
+The separate matched comparison with detailed profiling enabled identifies
+where work changed (255 cycles per version):
+
+| Inclusive bucket | Mean ms/cycle, before → after | Calls/cycle, before → after | Pooled μs/call, before → after |
+| --- | ---: | ---: | ---: |
+| Pending-ground queries | 16.574 → 3.077 | 731.48 → 646.75 | 22.659 → 4.758 |
+| Edge checks | 59.633 → 62.787 | 739.86 → 698.46 | 80.600 → 89.893 |
+| Clearance | 23.919 → 19.535 | 519.68 → 384.28 | 46.027 → 50.835 |
+
+These buckets overlap and must not be summed. Pooled cost divides total time
+by total calls; changed query locations and more completed work affect that
+cost. Pending lookup became cheaper per call. Clearance consumed less time
+through fewer calls, without demonstrating a cheaper individual call. Grid
+build mean fell from 119.361 to 108.681 ms; complete cycles rose from 79 to
+171 and exhausted grid budgets fell from 126 to 33. Input callbacks still
+consume 75.131 ms per cycle (35.22% of total) in the detailed run; this bucket
+has not been separated into map, sensor, odometry and other callback work.
+
+Every run recorded zero CPU throttling. Before/after container inventories
+were empty; the low-load reset supervisor remained. The same historical
+90-second, 2 Hz LiDAR-only slice remains diagnostic, not qualification.
+Matched raw records, source/input hashes, native test output, host/cgroup
+measurements and summaries are preserved locally under
+`_lanes/p1a-optimization-20261006/` and on Botman under
+`/ssd/p1a-offline-bench-20261005/`. `optimization-comparison.json` links the
+headline and detailed comparisons. The preserved `b219f98` source/build is
+`grid-profile-mgg-b219f98`. No robot stack was restarted.
