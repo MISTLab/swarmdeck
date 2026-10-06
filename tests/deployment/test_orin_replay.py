@@ -442,3 +442,11 @@ def test_replay_harness_uses_bundle_hash_helper():
     from tools import orin_replay, replay_bundle
 
     assert orin_replay.sha256 is replay_bundle.sha256
+
+
+def test_unavailable_jetson_thermal_read_is_unknown(monkeypatch):
+    def unavailable(self, *args, **kwargs):
+        raise TypeError("can't concat NoneType to bytes")
+
+    monkeypatch.setattr(Path, "read_text", unavailable)
+    assert orin_replay._read("sys/class/thermal/thermal_zone0/temp") is None

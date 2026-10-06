@@ -245,7 +245,9 @@ def timing(values) -> dict:
 def _read(relative: str) -> str | None:
     try:
         return (HOST_ROOT / relative).read_text().strip("\0\n ")
-    except OSError:
+    except (OSError, TypeError):
+        # Some Jetson sysfs thermal files return no bytes while unavailable;
+        # Python 3.10 TextIOWrapper surfaces that as TypeError.
         return None
 
 
