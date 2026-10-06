@@ -65,6 +65,23 @@ interruption retains time already spent. These fields do not change the
 qualification total or deterministic output digest. Stage percentiles are
 independent and must not be added; use sums of stage durations for time shares.
 
+For grid-construction diagnosis, append `--profile-grid` to the local runner
+command (or its JSON argv in `--runner`). This is off by default, including in
+live planning. `grid_work_inclusive.enabled` distinguishes disabled counters
+from a measured zero. When enabled, the object records calls/time for ground
+projection, edge/body/footprint checks, ground-ahead checks, clearance, cell
+prechecks, and the local edge-admission callback, plus cache hits and retry/nudge
+counts. The callback's pending-map and refused-terrain checks are nested within
+its total. Ground rays, projection and edge-check subphases also overlap: these
+are **inclusive, nonadditive** diagnostics, unlike `phase_ms`.
+
+`build_total` includes setup/sorting; `build_after_column_sort` is the existing
+inner lattice timer. `goal_link_total` measures the separate exact-goal connector.
+Detailed profiling ends before Dijkstra and path certification, and records
+partial work on cancellation. Extra clock reads can affect deadline-limited
+work, so use the ordinary replay for headline timing and detailed mode to locate
+costs. Neither mode changes the search policy or safety checks.
+
 **Summary** (the last line):
 `{summary: true, component, load_ms, cycles, failures, runner_version}`.
 `load_ms` covers loading and deserialization. `cycles` must equal the number

@@ -166,3 +166,80 @@ and CPU counters are retained under
 `/ssd/p1a-offline-bench-20261005/profile-20261006/summary.json` and its sibling
 files. The original source, build, and install artifacts remain separately
 preserved under `baseline-mgg`.
+
+
+### Grid construction drilldown — 2026-10-06
+
+Three repeats of `b219f98` with native `--profile-grid` produced 255 cycles:
+median 207.88 ms, p95 352.71 ms, maximum 358.12 ms; 79 complete, 173 with
+budget-limited or partial lattice work, and three waiting for guidance.
+The same input, parameters, unlimited CPU quota, 8 GiB memory limit and
+network isolation were used. Native row validation and timing containment
+checks passed. All runs exited successfully with zero CPU throttling;
+container inventories were empty before and after. Idle host CPU was 0.50%
+over two seconds, and CPU temperature was 44.97–45.28 °C. The reset supervisor
+remained; power and governor settings were unchanged.
+
+These detailed buckets are **inclusive and overlapping**. Do not add their
+times or percentages. Means and call counts below include all 255 cycles.
+
+| Detailed grid work | Mean time per cycle | Mean calls per cycle |
+| --- | ---: | ---: |
+| Grid build, including setup | 119.361 ms | 0.99 |
+| Build after column sorting | 119.253 ms | 0.99 |
+| Goal connection | 0.496 ms | 0.99 |
+| Edge checks | 59.633 ms | 739.86 |
+| Clearance | 23.919 ms | 519.68 |
+| Body sweeps | 20.870 ms | 743.20 |
+| Ground ahead | 19.039 ms | 633.00 |
+| Edge admissibility callbacks | 18.145 ms | 731.44 |
+| Pending-ground queries within admissibility | 16.574 ms | 731.48 |
+| Ground rays | 13.955 ms | 13,121.74 |
+| Footprint groups | 12.476 ms | 669.58 |
+| Ground projection | 7.754 ms | 6,490.34 |
+| Cell prechecks | 3.653 ms | 985.05 |
+| Cross slope | 2.397 ms | 669.58 |
+| Refused-footprint queries within admissibility | 1.242 ms | 2,166.69 |
+
+Post-sort work accounts for 99.91% of grid build time; setup and sorting are
+small. Pending-ground queries account for 91.34% of admissibility callback
+time. Edge checks occupy 49.75% of the lattice phase, with overlapping
+geometry checks inside them. Dijkstra remains small at 0.137 ms mean and
+0.258 ms p95. These measurements point to repeated geometry and ground
+queries as optimization candidates; no optimization was applied here.
+
+Mean cache-hit counts per cycle were 4,142 projection, 203 edge, 809
+footprint, 1,260 ground-ahead and 354 precheck hits. These are raw counts,
+not cache-hit rates: footprint and ground-ahead calls group several queries,
+and edge calls include cases ineligible for caching. There were also 201
+nudges, 156 alternate parents and 3.72 retries per cycle; 126 cycles recorded
+an exhausted grid budget.
+
+Detailed clock sampling can change deadline outcomes. The top-level-only
+`e96f374` profile had median 202.88 ms, p95 348.37 ms and 75 complete cycles;
+the drilldown should therefore guide hotspot selection, not be treated as
+an exact estimate of uninstrumented component cost. Timing and completeness
+still fail qualification, and the historical decimated LiDAR-only workload
+remains diagnostic. Source/input hashes, raw rows, independent component
+percentiles, complete/incomplete breakdowns and host/cgroup evidence are in
+`/ssd/p1a-offline-bench-20261005/grid-profile-20261006/summary.json` and its
+sibling files. The earlier top-level-only source/build remains preserved in
+`stage-profile-mgg-e96f374`.
+
+Concrete follow-up from the measured grid drilldown:
+
+- `GroundLayer::pending(region)` scans the column vector for each query. Use
+  spatially bounded dependency lookup while preserving the same withdrawal
+  semantics; the 731 queries per cycle cost 16.57 ms in this recording.
+- `GroundProjection::clearanceCost` scans nearby cells to assign a soft edge
+  preference, separate from hard collision/support checks. Cache or precompute
+  this preference (or explicitly simplify local edge weighting); it costs
+  23.92 ms per cycle.
+- Reuse unchanged certified local geometry across builds. About 740 full edge
+  checks and 13,122 ground rays per cycle remain despite existing caches. Edge
+  validation includes body sweeps, forward support and footprint-plane checks;
+  retain their safety rules while avoiding repeated queries. Cache invalidation
+  and root exceptions need separate validation before changing reuse policy.
+
+These are follow-up changes, not optimizations already implemented. The
+instrumentation commit is `b219f98`; all 1,263 native tests pass (four skipped).
