@@ -353,3 +353,64 @@ Botman's `/ssd/p1a-offline-bench-20261005/`. Earlier probe-background data
 is retained separately. The historical 90-second, 2 Hz LiDAR-only input
 remains diagnostic; no depth or full exploration qualification is claimed.
 At completion the supervisor was inactive and no containers were running.
+
+
+### Callback profile and measured arithmetic optimizations — 2026-10-06
+
+Opt-in profiler `47d193c` separated callback work across 255 replay cycles.
+Scan insertion averaged 41.585 ms per cycle (58.93% of callback time), and
+ground repair 24.068 ms (34.11%). Withdrawal and retained-path checks were
+2.279 and 2.087 ms; preparation and decoding were each below 0.3 ms. These
+phases are disjoint. Callback-type timings are an alternative inclusive
+breakdown and must not be added to them.
+
+A repair-cache/ray-stop trial was rejected: repair rose to 34.846 ms per
+cycle, while insertion remained 41.666 ms. Both changes were removed.
+The accepted ring-index change `d624002` instead avoids repeated modulo
+operations when marking scan cells. Its matched headline p95 fell from
+319.09 to 314.92 ms, with 198 complete cycles in both versions and nearly
+identical vertex counts. Detailed insertion time fell about 5%; overall
+detailed timings varied, so headline measurements were used for acceptance
+of this small optimization.
+
+The subsequent `e8b03c7` replaces the voxel walker's long-double work-limit
+precheck with an exact integer check, preserving traversal and rejection
+behavior. The final native suite passed **1,281 tests**, zero failures and
+four skipped. No repair budget, sensor rate or planning policy changed.
+
+The final headline comparison alternated three preserved `d624002` baseline
+runs with three `e8b03c7` runs, with detailed profiling disabled (255 cycles
+per version). The supervisor was inactive throughout the audited 327-second
+window; Docker events showed no probes or competing container starts. Every
+run exited successfully with zero CPU throttling.
+
+| Measure | Ring-index baseline | Integer-check candidate |
+| --- | ---: | ---: |
+| Median cycle | 183.88 ms | 177.16 ms |
+| Mean cycle | 200.83 ms | 186.03 ms |
+| p95 cycle | 330.08 ms | 288.24 ms |
+| Maximum cycle | 340.37 ms | 298.01 ms |
+| Mean input callbacks | 68.628 ms | 58.282 ms |
+| Mean core planning | 132.193 ms | 127.735 ms |
+| Complete cycles | 201 / 255 | 237 / 255 |
+| Mean lattice vertices | 154.48 | 178.30 |
+
+Candidate p95 values were 288.77, 288.11 and 288.01 ms, with 79 complete
+cycles each. Mean time fell 7.37%, p95 fell 12.68%, and mean vertices rose
+15.42%. Grid construction remains the largest stage at 107.332 ms mean,
+followed by callbacks at 58.282 ms; Dijkstra averages 0.157 ms. The separate
+detailed candidate profile measured insertion at 34.153 ms and ground repair
+at 20.234 ms. Its nested clocks affect deadline outcomes, so it explains
+costs rather than replacing the headline comparison.
+
+This slice now meets the 300 ms timing threshold, but 18 cycles still lack
+complete checks. It remains a historical 90-second, 2 Hz LiDAR-only diagnostic:
+no depth, full exploration-run, controller or braking qualification is
+established. Raw records, source/input hashes, native validation and complete
+container-event evidence are under `_lanes/p1a-integer-guard-20261006/`, with
+`integer-guard-comparison.json` as the final summary. Earlier profile, ring
+and rejected-trial evidence remains separately preserved under the matching
+`p1a-callback-profile`, `p1a-ring-index` and `p1a-callback-optimization` lane
+artifact directories. Copies remain on Botman under
+`/ssd/p1a-offline-bench-20261005/`. The supervisor remains inactive and no
+benchmark or robot-stack containers are running.
