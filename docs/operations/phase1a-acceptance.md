@@ -414,3 +414,96 @@ and rejected-trial evidence remains separately preserved under the matching
 artifact directories. Copies remain on Botman under
 `/ssd/p1a-offline-bench-20261005/`. The supervisor remains inactive and no
 benchmark or robot-stack containers are running.
+
+
+### Persistent rolling-grid trial: path regression under diagnosis
+
+Candidate `c3aa50e` searches the persistent GroundLayer directly with implicit
+8-neighbor Dijkstra connections and one observed floor per column. Only the
+robot root and exact target need transient connections. Existing spatial edge
+certificates still check admissibility; global navigation is unchanged.
+
+Native moving-obstacle validation exposed a map evidence problem: a current
+obstacle hit could leave a voxel free after accumulated free-space evidence.
+Fix `cfbddb0` makes a current hit occupied immediately while retaining miss
+hysteresis. Both the control and candidate include this fix. The full native
+suite passed 1,294 tests, zero failures and four skipped.
+
+Three alternating control/candidate Orin pairs used identical input and
+parameters, detailed profiling off (255 cycles per version). Supervisor state
+and Docker events confirm no probes or competing container starts during the
+141-second window; every run exited successfully with zero CPU throttling.
+
+| Measure | Safe control `cfbddb0` | Rolling-grid trial `c3aa50e` |
+| --- | ---: | ---: |
+| Mean cycle | 183.60 ms | 131.58 ms |
+| p95 cycle | 287.82 ms | 218.58 ms |
+| Complete cycles | 217 / 255 | 220 / 255 |
+| Published moving paths | 225 / 255 | 202 / 255 |
+| Paths reaching target | 41 | 68 |
+| Mean grid stage | 104.99 ms | 51.54 ms |
+| Mean input callbacks | 60.62 ms | 60.49 ms |
+
+The trial is faster but is **not accepted**: it loses published paths on
+matched inputs. The comparison retains every cycle and 31 paired path
+presence disagreements, including each path's geometry and refusal reason.
+The replay `progress_m` field is controller feedback captured before planning,
+not geometric progress of the newly published path; it must not be used to
+classify those missing paths as stationary. Separate certificate traces
+diagnosed root-connector sampling disagreement; their timing is not performance
+evidence. The corrected comparison follows.
+
+New `lattice_vertices` counts settled states and `lattice_edges` counts
+admitted connections; neither is comparable to the old constructed-graph
+counts. Safe raw runs, source hashes, native validation and full event audit
+are in `_lanes/p1a-persistent-grid-20261006/safe-comparison/`, summarized by
+`persistent-grid-comparison.json`. The earlier unsafe attempt remains under
+`first-diagnostic/`. These historical 90-second, 2 Hz LiDAR-only replays do not
+establish full exploration, depth, controller or braking qualification.
+
+
+### Corrected rolling-grid comparison: availability regression remains open
+
+Correction `d8b74cb` checks root-connector segments with the same sampling used
+by the final certificate, avoiding repeated routes through a connector whose
+whole-edge check passed but sampled segments failed. No safety check was
+relaxed. The full native suite passed 1,294 tests, zero failures and four
+skipped; the subsequently added connector regression also passed separately.
+
+Three final alternating pairs compared safe control `cfbddb0` with `d8b74cb`
+on the same inputs and settings, detailed profiling off (255 cycles each).
+
+| Measure | Safe control | Corrected rolling grid |
+| --- | ---: | ---: |
+| Median cycle | 170.68 ms | 127.77 ms |
+| Mean cycle | 183.34 ms | 141.41 ms |
+| p95 cycle | 287.75 ms | 230.00 ms |
+| Maximum cycle | 302.66 ms | 248.78 ms |
+| Mean grid stage | 104.87 ms | 63.59 ms |
+| Mean input callbacks | 60.53 ms | 61.25 ms |
+| Mean core planning | 122.79 ms | 80.14 ms |
+| Complete cycles | 216 / 255 | 222 / 255 |
+| Published moving paths | 224 / 255 | 216 / 255 |
+| Paths reaching target | 41 | 76 |
+
+The performance improvement is measured, but the path-availability regression
+remains open: the candidate is not accepted as behavior-equivalent or robot
+qualified. Across the paired rows, 12 paths appear only in the control and
+four only in the candidate. All three runs lose control paths at 78.9, 79.3
+and 79.4 seconds and gain a path at 77.2 seconds. The repeated gap follows a
+southward target change while the retained prefix points north; grid revisions
+164–165 are temporarily disconnected, recovering at 79.7 seconds. The control
+retains different root geometry and topology. Additional control-only paths
+at 65.8, 81.3 and 89.4 seconds in run three report incomplete checks; the same
+cause has not been established. At 81.3 seconds the first pair instead favors
+the candidate. These are actual path losses, not merely stationary outputs.
+
+Candidate per-run p95 was 226.76, 230.00 and 229.76 ms, with 74, 71 and 71
+published paths. The supervisor remained inactive throughout the 144-second
+event audit, with no probes or competing container starts. All six runs exited
+successfully with zero throttling. Source hashes, raw rows, both native test
+logs, all paired path geometry/reasons, and audit evidence are preserved in
+`_lanes/p1a-persistent-grid-20261006/connector-final/`, summarized by
+`connector-final-comparison.json`. Earlier uncorrected trials and temporary
+traces remain separate. Full exploration, depth, controller and braking
+qualification remains outstanding.
