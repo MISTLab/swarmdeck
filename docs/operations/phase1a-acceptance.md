@@ -91,3 +91,24 @@ For Python callers, `load_score(path)` adds the native archive context under
 `_run`; pass those scores, native replay dictionaries and the qualification
 dictionary to `check_phase1a`. `load_qualification(path)` also validates the
 referenced artifact files. The dictionary-only check does not access files.
+
+
+## Botman diagnostic — 2026-10-05
+
+The offline ARM build and one replay of production snapshot `b2a6730` completed
+on Botman's AGX Orin. A historical LiDAR-only recording was truncated to
+90 simulated seconds and its clouds reduced to 2 Hz; this is **diagnostic,
+not qualification**. The isolated replay used two CPUs and 8 GiB, with the
+existing robot stack unchanged. Across 85 cycles: median 221.5 ms, p95
+359.5 ms, maximum 363.4 ms; only 21 cycles reported complete checks. This
+fails the 300 ms timing and completeness gates. No hardware motion was issued.
+
+The 300 ms search allowance is separate from up to two 20 ms ground-recheck
+slices; replay also counts preceding input callbacks. Lattice construction
+has a 170 ms cap, and 47 returned paths still had incomplete lattice work.
+Profile callback/map work, ground checks, lattice construction, and
+Dijkstra/certification separately before changing budgets. Full native records,
+source hashes, and host conditions are retained on Botman under
+`/ssd/p1a-offline-bench-20261005/`; `diagnostic-summary.json` records the failed
+performance gates explicitly. The later blind-start correction is not part
+of this baseline.

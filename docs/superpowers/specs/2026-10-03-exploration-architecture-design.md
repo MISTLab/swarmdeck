@@ -122,11 +122,28 @@ own scans ─► MGG LocalMap (rolling, 2.5D+voxels)     own scans ─► MGG ro
 - Nav2 adds live obstacle marking and clearing from raw sensor data, so other robots and people are still avoided. It never overrides MGG's terrain verdict.
 
 ### 4.3 Planning loop
-- **When it runs:** every 0.5–1 s, and immediately when the committed prefix becomes invalid.
-- **Where it aims:** toward the global planner's target cell, or the best local frontier viewpoint inside the window.
-- **Search:** the existing turn-aware search (`findTurnCompliantRoutes`) and the certified turn and footprint validator (`PathTurnCheck`) are kept until a replacement is shown to be equivalent. A bounded discretised search failing is never treated as proof that the place is physically unreachable.
-- **Output:** a path of 6–10 m is preferred. When no certified 6 m path exists, the best-ranked certified path at least one commitment long is published instead: never a margin-only escape, and with braking distance, the committed prefix and the standing-start arrival rule unchanged. Final-goal paths may be shorter. *(Amended after the p1a-acc-2 trial, operator-approved, v2-motionfix: a 6 m minimum discarded every route of a robot whose certified ground reached about 5 m, and it stood still.)*
-- **Reversing:** only when the robot can't turn on the spot, for at most a few robot lengths, along its own recent track.
+- **When:** every 0.5–1 s and when the committed prefix becomes invalid.
+- **Aim:** the global target, or the last useful coarse-route waypoint inside
+  the rolling window for a distant target. Without guidance, wait; the local
+  planner does not select frontiers or declare exploration complete.
+- **Search:** one Dijkstra search on the world-aligned local grid. Rank reached
+  cells by XY distance to the aim, then path cost and vertex id. Keep the first
+  shortest path that passes `PathTurnCheck` and all footprint, terrain, no-go,
+  standing-arrival and braking checks. No local gain scoring, turn-state detour
+  search or shortcut search. Failure does not prove physical unreachability;
+  a longer turn-compliant route may exist.
+- **Output:** closest useful certified progress, capped at 10 m and at least
+  one commitment unless terminal. No 6 m preference. A nearby observed exact
+  goal may join the grid. A blocked or unknown goal may yield a safe partial
+  path; only reaching the original goal on observed ground marks arrival. If
+  both root and nearby aim are unobserved inside the standing disk, permit
+  departure to a certified observed endpoint before requiring closer progress.
+  An observed splice root and distant blocked goals keep the progress rule.
+- **Reversing:** only without turning room, along the robot's recent track,
+  bounded to three robot lengths and fully revalidated.
+
+This policy was simplified at the operator's request on 2026-10-05. Path length
+remains a reported metric, not a 6 m minimum acceptance threshold.
 
 ### 4.4 Splicing contract
 - **Two parts.** Every LocalPath has a committed prefix (the part already handed to Nav2, about 1.5–2 s of driving) and an extension that starts exactly at the prefix's end.
@@ -143,7 +160,7 @@ The local planner reports one of four statuses:
 |---|---|
 | `moving` | executing a path |
 | `waiting_for_map` | required checks are still pending |
-| `no_local_target` | nothing worth visiting in the window, with every required check complete at a stated map revision |
+| `no_local_target` | retained for idle/wire compatibility; ground routing does not use it to declare exploration exhausted |
 | `blocked` | the target can't be reached from here; carries the reason |
 
 Only the global planner turns these into cell states.
@@ -216,9 +233,7 @@ The robot's own driven or flown trail, anchored to keyframes. Home is therefore 
 - **Battery** is decided only in the flight supervisor. The tour never discards targets because of distance home.
 
 ### 6.5 Done criterion
-A robot is done only when both hold:
-- no exploring or blocked cell remains that it owns or could take over;
-- its local planner or selector has reported `no_local_target` for several consecutive cycles.
+A robot is done only when no exploring or blocked cell remains that it owns or could take over. Ground global guidance owns that decision and emits COMPLETE; the session-fenced adapter stops motion immediately. It reports `locally_exhausted` to fleet coordination, or `complete` without a coordinator. Ground local routing does not prove exhaustion. The drone selector additionally requires `no_local_target` for several consecutive cycles.
 
 Blocked cells are offered to other eligible robot types (§7.3) before they can become unreachable.
 
@@ -347,7 +362,7 @@ Every phase runs behind `exploration_architecture: v2 | legacy` until it passes 
 | Phase | Scope | Rough effort | Acceptance |
 |---|---|---|---|
 | **0. Tooling and comms** (in parallel with 1) | Run scorer; Orin replay benchmark; `mesh_medium` with robot-to-robot gating and the heatmap feed; the Swarm-SLAM verification task (§8.4) | 2–3 wk | The scorer reproduces the il3 numbers. Medium connectivity matches geometry in tests. An injected false closure is rejected, or its effect is quantified. |
-| **1a. Ground local/global split** | §4 in full; Nav2 cut down to the controller plus the traversability costmap; continuous execution in the adapter; reservations no longer stop paths; today's global graph as temporary guidance | 4–5 wk | No-path ≤ 5 % of plans. Median path ≥ 6 m. Routes > 10 m reaching their end ≥ 80 %. ≤ 2 stops per 100 m. 0 planner-caused tilt trips. Orin p95 ≤ 300 ms. |
+| **1a. Ground local/global split** | §4 in full; Nav2 cut down to the controller plus the traversability costmap; continuous execution in the adapter; reservations no longer stop paths; today's global graph as temporary guidance | 4–5 wk | No-path ≤ 5 % of plans. Routes > 10 m reaching their end ≥ 80 %. ≤ 2 stops per 100 m. 0 planner-caused tilt trips. Orin p95 ≤ 300 ms. |
 | **1b. Drone selector + EGO** | §5 in full; the aerial MGG code removed | 3 wk | The drone leaves the start area within 30 s. Revisit fraction ≤ 15 %. Selector ≤ 100 ms on an Orin. 0 collisions. |
 | **2. Global planner v2** | §6 in full; battery decisions only in the flight supervisor | 3–4 wk | 0 false "done". Revisit fraction ≤ 10 % for the drone, ≤ 15 % for ground robots. Area per robot per minute +50 % over phase 1. |
 | **3. Fleet** | §7 in full; the replaced coordination code removed | 4–5 wk | ≤ 1 KB/s per robot. Cell overlap ≤ 20 %. Following time ≤ 5 %. Drone lead ≥ 1.5 at 10 min. With the mesh on: ≥ 75 % of the unlimited-range area per minute, and every disconnected robot's data reaches the operator. |

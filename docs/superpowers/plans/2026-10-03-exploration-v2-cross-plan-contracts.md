@@ -149,3 +149,20 @@ p0's field names are canonical, and producers may add optional fields.
   - candidates or paths whose own dependency regions are pending.
 - It never blocks goal or path selection elsewhere.
 - Test, for both ground and drone: an unobservable pending region plus a valid candidate elsewhere gives a goal or path with status `moving`, never `no_local_target`.
+
+## C11. Ground local target policy (2026-10-05)
+
+The operator's P1a simplification replaces local gain and turn-state routing
+with one Dijkstra search and nearest-reachable-to-guidance ranking. The detailed
+policy is the ground plan's 2026-10-05 amendment and spec §4.3. No global target or useful route
+means waiting (`blocked`), not local exhaustion. Unknown or disconnected goals
+can produce certified partial progress, which never claims final arrival.
+The standing-disk exception for an unobserved root and nearby unobserved aim
+allows departure only to observed, fully certified support; observed roots
+and distant goals retain the progress rule.
+Ground gain-viewpoint telemetry is unset. C1–C10 map, execution and safety
+contracts remain in force; P1b's viewpoint selector remains independent.
+
+Ground execution ends on current-session, sequence-validated global COMPLETE,
+with immediate motion fencing. It does not wait for local-exhaustion cycles.
+Coordinated robots report `locally_exhausted`; fleet completion remains separate.

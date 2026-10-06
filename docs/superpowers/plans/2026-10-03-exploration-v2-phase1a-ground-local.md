@@ -10,16 +10,146 @@
 
 **Spec:** `docs/superpowers/specs/2026-10-03-exploration-architecture-design.md`. Binding cross-plan contracts: `docs/superpowers/plans/2026-10-03-exploration-v2-cross-plan-contracts.md` (C1–C7 as amended by C1a–C10).
 
+## Ground local policy amendment — 2026-10-05
+
+The operator requested a simple rolling grid with Dijkstra toward a global
+navigation target. This replaces P1a's local gain selection, turn-aware
+multi-destination search and preferred-length candidate ranking. The rolling
+map, ground layer, certification cache, execution lineage and braking fence stay.
+
+1. Global guidance supplies the target. For a target outside the window, use
+   the last nontrivial coarse-route waypoint inside it when available; otherwise
+   use the distant target directly. Without a target or useful route, return `blocked` with
+   `waiting for global target`, never local or fleet exhaustion.
+2. Build the world-aligned 0.4 m local lattice on the rolling map. A locally
+   observed exact endpoint may join it so final arrival does not depend on
+   lattice spacing. Unknown or disconnected target ground does not prevent
+   partial progress on other observed ground.
+3. Run one Dijkstra search from the current pose, or the retained commitment's
+   end. Rank reachable cells by XY distance to the aim, then Dijkstra path cost,
+   then vertex id. Endpoint progress toward that aim is required; individual
+   edges may move away while going around obstacles. One narrow exception:
+   if both the root and nearby aim lack observed support inside the standing
+   disk, the virtual root may depart to the closest certified observed grid
+   endpoint even when farther from the aim. An observed root (including a
+   retained commitment endpoint) must again make progress. All certification
+   and arrival checks still apply; no exception for a distant blocked goal.
+4. Reconstruct each candidate's shortest path in rank order. Keep turn,
+   footprint, terrain, no-go, standing-arrival and braking checks. Reject unsafe
+   paths; do not run a second heading-state search. Resample checked edges for
+   the controller; do not run shortcut searches. This conservative policy can
+   decline a destination whose longer turn-compliant route exists.
+5. Publish the first certified useful path, capped at 10 m, without a 6 m
+   preference. Nonterminal paths must cover one commitment; terminal paths can
+   be shorter. Only proximity to the original goal on observed local ground
+   sets `reaches_goal`. A closest local endpoint is partial progress.
+
+The global planner still owns exploration targets and completion. A current-session, sequence-validated COMPLETE stops and fences local execution; the adapter no longer waits for local-exhaustion cycles. Coordinated robots retain the `locally_exhausted` report so fleet completion remains separate. Replacing its
+legacy frontier discovery and tour remains phase 2. Ground local telemetry no
+longer populates gain-viewpoint counters. Map, identity and execution wire
+contracts are unchanged. The drone selector is unaffected.
+
+Validation must cover distant targets without a route, blocked/unknown goals,
+no movement without guidance, safe partial progress, no-progress refusal,
+route guidance that initially moves away from the final goal, final arrival,
+cancellation, and retained-prefix/safety regressions. Report path length as a
+diagnostic; a median of 6 m is no longer an acceptance threshold. Keep the other
+motion, safety, route-success and Orin acceptance gates.
+
+### Implementation and validation — 2026-10-05
+
+Implemented in the P1a worktrees based on MGG `7376f5c` and SwarmDeck
+`5adb4de7`. The planner simplification is committed locally as `e944394`; image pins are unchanged.
+The original implementation failed three of the four initial policy regressions
+(distant target without a route, closest progress before a wall, and waiting
+without local gain selection). The final MGG gate, including the additional
+cost-tie and certified obstacle-progress regressions, reports **1,254 tests,
+0 errors, 0 failures, 4 skipped**:
+
+```bash
+flock /tmp/bb-mgg-gate.lock bash \
+  /home/beltrame/Projects/swarmdeck-lanes/_lanes/benchbot/bb-run.sh \
+  /home/beltrame/Projects/swarmdeck-lanes/mgg-ev2-p1a off test
+```
+
+That gate covers the initial local-policy commit only. Subsequent integration
+adds global target fallback, current-session global completion, optional local
+depth observations and an acceptance-evidence checker. The diagnostic smoke
+`p1a-simple-smoke-20261005` exposed target starvation and simulation-clock
+freshness issues; it is not acceptance evidence. The combined native gate reports **1,261 tests, zero failures, four skipped**;
+the integrated Python gate reports **303 passed**. Integration is committed
+locally as MGG `b2a6730`, SwarmDeck runtime `26151fa1` and acceptance tools
+`5e196b92`. The isolated Botman Orin baseline replay completed (details below). Image pins remain unchanged;
+legacy removal and hardware motion qualification are still pending.
+The obstacle regression intentionally records the conservative turn limitation:
+a safe path can pass the obstacle while remaining a partial route to the goal.
+
+The follow-up `p1a-integrated-smoke-20261005` used drift odometry and the local
+image `swarmdeck-mgg:p1a-integrated` (image SHA `b739a9340275`). It completed
+132 simulated seconds in 135 wall seconds. Ground travel was approximately
+2.19/0/2.70/0 m; all 216 offered paths were accepted, with no stale-pose
+refusals and no recorded tilt trips. Local-cycle p95 was 60.25 ms for
+robot 0 and 67.89 ms for robot 2 (host diagnostics, not Orin qualification).
+Robot 1 received short-frontier targets
+but found no improving reachable grid point; robot 3 had a bounded incomplete
+search before retry. Its depth input was live (337 accepted images recorded
+for robot 1). This short diagnostic does **not** pass fleet acceptance.
+The simulation adapter now uses ROS time for pose age and motion inactivity,
+while transport and hardware clocks remain monotonic. Global completion is
+validated by session and sequence before cancelling local execution.
+
+Remaining usability issue: robot 1 repeatedly receives a target 0.566 m away
+inside the camera blind region, while the nearest inspected depth return is
+1.05 m forward. Improving endpoint distance excludes that observed ground.
+Improve global target usefulness before longer acceptance trials; do not waive
+local certification or the progress test merely because the moving standing
+disk covers the root. The evidence checker is implemented, but three full
+trials, native Orin qualification, controller/braking measurements, merged
+image pins and acceptance-gated legacy removal remain outstanding.
+
+### Botman diagnostic and blind-start correction
+
+The isolated AGX Orin replay of `b2a6730` completed 85 cycles in one historical
+90-second slice with clouds reduced from 10 Hz to 2 Hz, no depth, one repetition,
+a two-core container limit and the existing robot stack running. Median was
+221.46 ms, p95 **359.48 ms**, maximum 363.40 ms; only 21/85 checks completed.
+There were no runner failures, but 19 historical feedback entries could not be
+reproduced. This exceeds the 300 ms target and **does not qualify**. Evidence is
+in `_lanes/p1a-orin-20261005/diagnostic-summary.json` and its companion raw files;
+Botman's isolated copy is `/ssd/p1a-offline-bench-20261005`. No robot motion,
+controller, power mode or live stack configuration was changed.
+
+Commit `2bc5d36` narrowly addresses the blind-start geometry described above:
+both root and nearby aim must lack observed support inside the standing disk;
+then only observed, certified endpoints may be considered farther from the aim.
+The regression failed before the change and passes afterward, including
+observed roots, retained commitment, support withdrawal and occupied endpoints.
+The full gate reports **1,262 tests, zero failures, four skipped**. The Orin
+measurement predates this correction. In repeat smoke
+`p1a-supported-start-smoke-20261005`, robot 1's first target cycle found 166
+candidates and certified a 2.4 m departure; it began moving instead of remaining
+stationary. By simulation time 183 s, ground travel was approximately 5.78/3.42/3.02/0 m,
+but net displacement only 0.65/0.74/0.59/0 m. Robot 3 waited for global
+guidance in all 40 recorded local cycles. The departure deadlock is improved;
+target usefulness and oscillation remain, so this is not sustained acceptance.
+
+Performance follow-up: default core allowance is 300 ms plus two 20 ms ground
+rechecks; replay also includes accumulated input-callback time. The phase split
+is not measured, so attributing the full 359 ms to any one phase would be
+speculation. Profile callback/map work, ground rechecks, lattice construction
+and Dijkstra/certification separately. Moving-but-incomplete cycles also hit
+the 170 ms lattice cap; reducing the total timeout alone is not a speed fix.
+
 ## Global Constraints
 
 - “a rolling window of about 16 × 16 m, centred on the robot, in its odometry frame. Cells that scroll out of the window are forgotten.”
 - “Admission bits on an invalidated result are withdrawn immediately.” Nothing withdrawn is usable before re-check.
-- “every 0.5–1 s, and immediately when the committed prefix becomes invalid”; output “a path of 6–10 m” (preferred; spec §4.3 as amended after p1a-acc-2: without a certified 6 m path, the best-ranked certified path at least one commitment long); commitment “about 1.5–2 s of driving.”
-- Keep `findTurnCompliantRoutes`, `PathTurnCheck`, certified native-spacing step/grade and body checks; bounded search failure never proves physical unreachability.
+- Run every 0.5–1 s and when the commitment becomes invalid. Output the closest certified progress, at most 10 m and at least one commitment unless terminal; commitment is about 1.5–2 s of driving.
+- Use one Dijkstra search with `PathTurnCheck`, certified native-spacing step/grade and body checks. Failed or bounded search never proves physical unreachability.
 - Reverse only without turning room, along own recent track, bounded to three robot lengths.
 - “Commitment never overrides safety.” No endpoint reservations, peer discs, third-party planner code, Nav2 planner/BT/recovery servers, or unrelated refactoring.
 - `exploration_architecture: v2 | legacy`, default legacy until acceptance; ground-only in 1a (C3). Delete replaced ground legacy only after acceptance.
-- Acceptance: three 15-minute 5-robot SubT runs without teleop; no-path ≤5%, median path ≥6 m, >10 m route success ≥80%, ≤2 stops/100 m, zero planner-caused tilt trips; Orin p95 ≤300 ms.
+- Acceptance: three 15-minute 5-robot SubT runs without teleop; no-path ≤5%, >10 m route success ≥80%, ≤2 stops/100 m, zero planner-caused tilt trips; Orin p95 ≤300 ms.
 - Pending map work blocks only done/exhaustion and candidates whose own dependency regions are pending (C10).
 - `adapters` stays a namespace package: never add `adapters/__init__.py` (C7a).
 - Planning is read-only in all repositories; write only this lane. Execution/hardware commands below require later authorization.
@@ -116,6 +246,8 @@ Halos: edge XY = half planning-box diagonal + `(kGroundBridgeCells+1)*resolution
 
 ### Task 4: Path, receding search and bounded reverse (C2, C10)
 
+**Policy updated by the 2026-10-05 amendment above.** Local gain, turn-state routing and preferred-length requirements are removed.
+
 **Files:** Create `core(local_path)`, `core(local_planner)`, `core(recent_track)`, M `ros2/src/mgg_core/include/mgg_core/local_planner_status.h`.
 
 **Interfaces:** C2: `enum class LocalStatus {kMoving, kWaitingForMap, kNoLocalTarget, kBlocked}` only in `local_planner_status.h`. `enum class LocalPathKind {kStart, kExtend, kBreak}`; `LocalPathPlan` = Task 5 path wire fields plus edge dependency boxes. Produces `committedPrefix(const LocalPathPlan&, double progress_m, double length_m)->LocalPathPlan`; `splicePath(const LocalPathPlan& prefix, const LocalPathPlan& extension)->LocalPathPlan`; `LocalPlanner(const MapInterface&, const GroundLayer&, CertificationCache&, const PlanningParams&, const RobotParams&, const SensorParams&)` with `plan(const LocalPlanInputs&, const MapChange&)->LocalPlanResult` and `pathStillCertified(const LocalPathPlan&, double progress_m)->bool`; `RecentTrack::add(const StateVec&)`, `backFrom(const StateVec&, double max_m)->std::vector<StateVec>`. `LocalPlanInputs`: pose, speed, session_id, request_id, map revision, executing path and progress, invalid flag, target and coarse route, goal tolerance, no-go zones, braking bounds. `LocalPlanResult`: `std::optional<LocalPathPlan> path`, `LocalStatus status`, `std::string reason`, `bool checks_complete`, `double cycle_ms`.
@@ -125,7 +257,12 @@ Halos: edge XY = half planning-box diagonal + `(kGroundBridgeCells+1)*resolution
 | Test | Assertions |
 |---|---|
 | `LocalPlanner.CorridorAndSplice` | `EXPECT_GE(length, 6); EXPECT_LE(length, 10); EXPECT_EQ(prefix, old_remaining_prefix); EXPECT_EQ(extension.front(), prefix.back());` |
-| `LocalPlanner.StatusCompleteness` | `EXPECT_EQ(all_pending, kWaitingForMap); EXPECT_EQ(observed_empty, kNoLocalTarget); EXPECT_EQ(wall_target, kBlocked); EXPECT_FALSE(reason.empty());` |
+| `LocalPlanner.StatusCompleteness` | `EXPECT_EQ(all_pending, kWaitingForMap); EXPECT_EQ(no_guidance, kBlocked); EXPECT_FALSE(no_guidance.checks_complete); EXPECT_FALSE(reason.empty());` |
+| `LocalPlanner.DijkstraDistantTargetNeedsNoRouteOrGainSensor` | nearest certified progress toward an out-of-window goal; not terminal; no gain scoring |
+| `LocalPlanner.DijkstraStopsAtClosestReachableCellBeforeWall` | stop on observed ground before the wall; repeated planning at that endpoint yields no false arrival or sideways motion |
+| `LocalPlanner.DijkstraUsesGlobalRouteToGoAwayFromFinalGoal` | route waypoint may direct motion away from the final destination |
+| `LocalPlanner.DijkstraEqualTargetDistancePrefersShorterPath` | equally close grid cells are ranked by Dijkstra cost |
+| `LocalPlanner.DijkstraMakesCertifiedProgressAroundObstacle` | certified progress past an obstacle; a refused shortest-path turn does not produce false arrival |
 | `LocalPlanner.PendingElsewhereStillMoves` (C10) | unobservable pending region plus a valid candidate elsewhere: `ASSERT_TRUE(result.path); EXPECT_EQ(result.status, kMoving);` |
 | `LocalPlanner.CertificationNotFallback` | `EXPECT_FALSE(sharp_fallback.path); EXPECT_FALSE(no_go.path); EXPECT_FALSE(window_boundary_only.path);` |
 | `LocalPlanner.FinalNotIntermediateGoal` | `EXPECT_TRUE(short_terminal.reaches_goal); EXPECT_FALSE(window_exit.reaches_goal); EXPECT_TRUE(at_tolerance.reaches_goal); EXPECT_FALSE(beyond_tolerance.reaches_goal);` |
@@ -133,7 +270,7 @@ Halos: edge XY = half planning-box diagonal + `(kGroundBridgeCells+1)*resolution
 | `LocalPath.BrakingCouplesCommitment` | `EXPECT_GE(commit_m, v*v/(2*a) + v*(tau + planning_latency) + margin); EXPECT_GE(commit_m, 1.5*v);` |
 
 - [ ] **Step 2 — red:** `mtest mgg_core test_local_planner 'LocalPlanner.*'; mtest mgg_core test_recent_track 'RecentTrack.*'; mtest mgg_core test_local_path 'LocalPath.*'`.
-- [ ] **Step 3 — implement:** Period .5 s, search budget .3 s, lattice .4 m, resampling .25 m. Search from the end of the retained two-second prefix with `buildGridGraph`, `findTurnCompliantRoutes`, `PathTurnCheck`; revalidate the whole concatenation. Aim at the target or last coarse-route point inside the 8 m half-window minus .6 m; otherwise best local gain (uncached, boundary excluded). No sharp fallback. Pending regions disqualify only candidates whose own dependencies are pending; `kWaitingForMap` only when every candidate is pending. Reverse only after forward failure without turning room, via `reverseExitEdgeAdmissible` along a 10 m track, to the first refuge within three robot lengths. Final-goal endpoint within tolerance sets `reaches_goal`; terminal paths may be under 6 m; already within tolerance returns a stationary terminal path. *Amendment (v2-motionfix, operator-approved):* 6 m is a preference, not a minimum: when no candidate gives a certified 6 m path, publish the best-ranked certified one at least one commitment long, and report refusals by category (unrouted, too short, uncertified). If the stopping envelope exceeds the two-second commitment, cap speed through feedback, never shrink the envelope. Invalid prefix gives BREAK from the current pose.
+- [ ] **Step 3 — implement:** Period .5 s, search budget .3 s, world-aligned lattice .4 m, resampling .25 m. Use `buildGridGraph`, one `GraphManager::findShortestPaths` Dijkstra call, then rank reached cells by target distance, path cost and vertex id. Use a useful in-window coarse-route waypoint for a distant goal, otherwise the target itself. Connect an observed exact endpoint when possible. Without a target or useful route, wait for guidance. Reconstruct shortest paths in rank order and check turns, terrain, footprint, no-go zones, pending dependencies and standing arrival. Resample without shortcut searches; revalidate the concatenated retained commitment and extension. Publish the first certified path covering one commitment (shorter terminal paths allowed), capped at 10 m. No gain or preferred-length ranking. Reverse only without turning room, along recent track to the first refuge within three robot lengths. Preserve braking speed caps, original-goal arrival semantics, and BREAK for an invalid prefix.
 - [ ] **Step 4 — green:** Repeat Step 2; `mfull`.
 - [ ] **Step 5 — commit:** `git commit -m "MGG: certified receding local paths and short reverse"`.
 
@@ -215,9 +352,9 @@ Halos: edge XY = half planning-box diagonal + `(kGroundBridgeCells+1)*resolution
 
 **Interfaces:** `LocalPathExecutor(bridge)`: `begin(mode, generation, goal=None, tolerance_m=0.0, route=()) -> str | None` (returns the new `session_id`, a fresh UUID per begin/objective; every mode call gets a fresh `request_id`), `end(reason) -> None`, `tick(now) -> None`, `on_local_path(msg)`, `on_status(msg)`, `on_invalidation(msg)`, `controller_finished(status, reason) -> None`; attributes `active`, `last_status`, `route_id`, `on_route_reached`. `begin` calls the local `set_mode` and `guidance/set_mode` with identical ids; outputs ignored until both accept. `route_id` is a fresh UUID per guidance target or objective. `ContinuousExploration(bridge, config)` implements `MggExploration`'s public protocol; `configure_exploration` selects it only for v2 ground. `execute_claimed` uses FOLLOW_ROUTE instead of FollowPath or DEPARTURE_FIRST.
 
-- [ ] **Step 1 — tests:** `test_no_reservation_or_lease_stop`: `coordinator.reserve.assert_not_called(); bridge.cancel_goal.assert_not_called()`. `test_stop_restart_objective_delayed_outputs`: `assert sent_session == new_session; assert stale_path_calls == stale_status_changes == 0`. `test_request_ids_fresh_and_shared`: `assert local_req.request_id == guidance_req.request_id; assert second.request_id != first.request_id`. `test_ordinary_objective_completion`: `assert intermediate.success is False; assert terminal.success is True; assert within_tolerance.success is True`. `test_exploration_done_requires_complete_and_three_cycles`: `assert after_two.active; assert after_three.end == "locally_exhausted"`. `test_deadline_and_invalidation_are_counted_once`: `assert misses == breaks == 1`.
+- [ ] **Step 1 — tests:** `test_no_reservation_or_lease_stop`: `coordinator.reserve.assert_not_called(); bridge.cancel_goal.assert_not_called()`. `test_stop_restart_objective_delayed_outputs`: `assert sent_session == new_session; assert stale_path_calls == stale_status_changes == 0`. `test_request_ids_fresh_and_shared`: `assert local_req.request_id == guidance_req.request_id; assert second.request_id != first.request_id`. `test_ordinary_objective_completion`: `assert intermediate.success is False; assert terminal.success is True; assert within_tolerance.success is True`. `test_global_complete_stops_motion_without_local_exhaustion`: current-session global COMPLETE stops and fences motion; NONE, blocked, duplicates and stale sessions never complete. `test_deadline_and_invalidation_are_counted_once`: `assert misses == breaks == 1`.
 - [ ] **Step 2 — red:** `"$PY" -m pytest -q adapters/test/test_local_execution.py adapters/test/test_continuous_exploration.py adapters/test/test_objective_planning.py`.
-- [ ] **Step 3 — implement:** Feedback every .2 s; physical deadline safety stays in Task 9. Invalidation fences immediately and requests replanning. Only terminal success for the matching session and sequence completes; stationary terminals recheck tolerance. No reservations; coordinator kept for peer poses and completion. Teleop/end invalidates the session before cancelling. Local statuses never create global cell states. End after COMPLETE plus three complete `no_local_target` cycles; idle sessions fail after 120 s with reason. Legacy and aerial dispatch unchanged.
+- [ ] **Step 3 — implement:** Feedback every .2 s; physical deadline safety stays in Task 9. Invalidation fences immediately and requests replanning. Only terminal success for the matching session and sequence completes; stationary terminals recheck tolerance. No reservations; coordinator kept for peer poses and completion. Teleop/end invalidates the session before cancelling. Local statuses never create global cell states. End on current-session, sequence-validated global COMPLETE; report `locally_exhausted` when coordinated, otherwise `complete`; do not wait for local-exhaustion cycles; idle sessions fail after 120 s with reason. Legacy and aerial dispatch unchanged.
 - [ ] **Step 4 — green:** Repeat Step 2; `sfull`.
 - [ ] **Step 5 — commit:** `git commit -m "Execute v2 exploration and objectives through local paths"`.
 
@@ -322,5 +459,5 @@ Cross-plan consistency fixes only:
 - **p1a replay package:** declares `rosbag2_storage_mcap`.
 
 ## Amendment after p1a-acc-2 (v2-motionfix, operator-approved)
-- **Spec §4.3 output:** 6–10 m is preferred. Without a certified 6 m path, the best-ranked certified path at least one commitment long is published (Task 4). The spec records the same amendment.
+- **Spec §4.3 output:** nearest certified progress toward global guidance, capped at 10 m and at least one commitment unless terminal (2026-10-05 amendment).
 - **Commitment, not suffix (§4.4, Tasks 4–5, 9):** a retained path's live recheck breaks it only when its commitment is no longer certified; a failure beyond it withdraws the suffix and replans at once from the rest of the commitment. The adapter's fence holds goal paths to their commitment too.
