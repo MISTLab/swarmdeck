@@ -196,10 +196,15 @@ def robot_nodes(
                 # /**/mggplanner_node parameter file; the namespace keeps
                 # the two apart.
                 namespace=f"{ns}/{LOCAL_PLANNER_NAMESPACE}",
-                parameters=[params, common, overrides, {
-                    "depth.enabled": sim_time,
-                    "depth.frame_convention": "body",
-                }],
+                parameters=[
+                    params,
+                    common,
+                    overrides,
+                    {
+                        "depth.enabled": sim_time,
+                        "depth.frame_convention": "body",
+                    },
+                ],
                 remappings=tf_remaps
                 + [
                     ("pointcloud", cloud_topic or f"/{robot}/scan/points"),

@@ -1324,7 +1324,10 @@ def test_v2_local_remaps(launch_module, monkeypatch, tmp_path):
     # The local planner reads the planner's own robot, planning and sensor
     # parameters, so both plan for the same body.
     assert local.parameters[:-1] == planner.parameters
-    assert local.parameters[-1] == {"depth.enabled": True, "depth.frame_convention": "body"}
+    assert local.parameters[-1] == {
+        "depth.enabled": True,
+        "depth.frame_convention": "body",
+    }
     assert ("depth_image", "/robot_0/camera/depth_image") in remaps
     assert ("camera_info", "/robot_0/camera/camera_info") in remaps
 

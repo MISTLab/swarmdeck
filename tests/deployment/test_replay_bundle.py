@@ -626,7 +626,6 @@ def test_export_filters_null_stamps_outside_trial_wall_window(tmp_path, inside_g
         assert [e["sim_s"] for e in events] == [1.0, 2.0, 3.0]
 
 
-
 def test_replay_records_accepted_depth_without_resampling():
     graph, writer = FakeGraph(), FakeWriter()
     depth = "/robot_0/mgg/local_planner/depth_image_used"
@@ -634,11 +633,13 @@ def test_replay_records_accepted_depth_without_resampling():
     graph.advertise(depth, "sensor_msgs/msg/Image", Durability.VOLATILE)
     graph.advertise(raw, "sensor_msgs/msg/Image", Durability.VOLATILE)
     recorder = ReplayRecorder(
-        graph, {"robot_0": writer},
+        graph,
+        {"robot_0": writer},
         {"robot_0": replay_topics("robot_0", aerial=False)},
         message_type=lambda name: ("class", name),
         qos=lambda reliable, transient_local: {"transient_local": transient_local},
-        topic_metadata=lambda *args: args, now_ns=lambda: 99,
+        topic_metadata=lambda *args: args,
+        now_ns=lambda: 99,
     )
     recorder.discover()
     graph.publish(raw, b"unused")

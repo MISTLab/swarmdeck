@@ -95,7 +95,9 @@ class ContinuousExploration:
         # Global guidance alone owns exploration exhaustion; the local grid
         # only routes toward its target and cannot prove exhaustion itself.
         if msg.kind == 2:
-            terminal = "locally_exhausted" if self.coordinator is not None else "complete"
+            terminal = (
+                "locally_exhausted" if self.coordinator is not None else "complete"
+            )
             self.stop(
                 status=terminal,
                 end=(terminal, "global exploration complete", True),

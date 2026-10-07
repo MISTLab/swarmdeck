@@ -56,9 +56,7 @@ def test_coordinated_completion_reports_local_exhaustion(local_rig):
     accept(clients)
     executor.on_guidance(guidance(executor))
     assert not explorer.active
-    assert explorer.end == (
-        "locally_exhausted", "global exploration complete", True
-    )
+    assert explorer.end == ("locally_exhausted", "global exploration complete", True)
     explorer.tick()
     explorer.coordinator.tick.assert_called_once()
 
