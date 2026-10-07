@@ -229,13 +229,19 @@ def test_a_refused_continuation_leaves_the_current_route_to_end_normally(
     assert bridge.nav_status == "succeeded"
 
 
+@pytest.mark.parametrize("identified", [False, True])
 def test_a_continuation_ending_where_the_route_ends_is_not_flown(
-    drone_module, sim_module, monkeypatch
+    drone_module, sim_module, monkeypatch, identified
 ):
     """MGG may pick the same viewpoint again while the drone is still on its
     way: nothing to continue to."""
     rig = continuity_rig(drone_module, sim_module, monkeypatch)
     bridge = rig.bridge
+    bridge.exploration.identified = identified
+    failed_sites = []
+    monkeypatch.setattr(
+        bridge, "_record_failed_site", lambda *args: failed_sites.append(args)
+    )
     generation = bridge.follow_path(level_plan(1.0, 5.0))
     route = bridge._goal_handle
     rig.ego(10, "EXEC_TRAJ")
@@ -252,6 +258,7 @@ def test_a_continuation_ending_where_the_route_ends_is_not_flown(
     )
     assert bridge._goal_handle is route and len(rig.goals()) == 1
     assert bridge.flight_counters()["continuations_same_target"] == 1
+    assert failed_sites == []
 
 
 def test_a_continuation_of_a_route_that_has_ended_is_stale(
@@ -941,3 +948,231 @@ def test_teleop_pause_retires_lookahead_before_fresh_resume(
     assert explorer.start_client.call_async.call_count == 2
     explorer.on_path(mgg_path(4, 3.4, 7.4))
     assert len(rig.goals()) == 2
+
+
+# ------------------- the selector's early handover (exploration v2, p1b)
+
+
+def selector_status(explorer, stamp_s, reason="commitment_invalidated", session=None):
+    """The viewpoint selector's C2a status (mgg_msgs/LocalPlannerStatus)."""
+    return SimpleNamespace(
+        status="moving",
+        reason=reason,
+        map_revision=7,
+        session_id=explorer.session_id if session is None else session,
+        request_id="1",
+        stamp=SimpleNamespace(sec=int(stamp_s), nanosec=0),
+    )
+
+
+@pytest.mark.parametrize(
+    "why",
+    [
+        "far from the end",
+        "intermediate goal",
+        "settled",
+        "speed unknown",
+        "ego waiting",
+        "operator goal",
+        "retreating",
+    ],
+)
+def test_selector_early_lookahead_bypasses_only_the_triggers(
+    drone_module, sim_module, monkeypatch, why
+):
+    """early=True skips the final-leg, minimum-speed and distance triggers,
+    nothing else: unknown speed, EGO not executing, an operator goal or a
+    retreat still refuse it."""
+    rig = continuity_rig(drone_module, sim_module, monkeypatch)
+    bridge = rig.bridge
+    if why == "operator goal":
+        bridge._objectives[1] = "navigate"
+        bridge._goal_generation = 1
+        bridge.follow_path(level_plan(1.0, 5.0), expected_generation=1)
+    elif why == "intermediate goal":
+        bridge.follow_path(level_plan(1.0, 11.0))
+    else:
+        bridge.follow_path(level_plan(1.0, 5.0))
+    route = bridge._goal_handle
+    rig.ego(10, "WAIT_TARGET" if why == "ego waiting" else "EXEC_TRAJ")
+    rig.fly(2.0, speed=0.1 if why == "settled" else 1.5)
+    if why == "speed unknown":
+        bridge._odom_at = rig.clock[0] - 10.0
+    if why == "retreating":
+        bridge._retreat.brake(rig.clock[0], (2.0, 2.0, 1.3), bridge._goal_generation)
+    assert bridge.lookahead_route() is None
+    early = bridge.lookahead_route(early=True)
+    if why in ("far from the end", "intermediate goal", "settled"):
+        assert early is route
+        assert bridge.lookahead_route(early=True) is None  # Once per route.
+        assert bridge.flight_counters()["lookahead_requests"] == 1
+    else:
+        assert early is None and not route.lookahead_requested
+
+
+def test_selector_retry_preserves_freshness(drone_module, sim_module, monkeypatch):
+    """An invalidation is kept through stale odometry and a service outage,
+    asked for once on recovery, and its heartbeat never asks again."""
+    rig = continuity_rig(drone_module, sim_module, monkeypatch)
+    explorer, replans = explore(rig, monkeypatch)
+    first_route(rig, explorer)  # 3 m left: no ordinary lookahead
+    route = rig.bridge._goal_handle
+    rig.bridge._odom_at = rig.clock[0] - 10.0
+    explorer.on_selector_status(selector_status(explorer, 5))
+    rig.clock[0] += 0.1
+    rig.ego(10, "EXEC_TRAJ")
+    explorer.tick()
+    stale_requests = len(replans)
+    explorer.replan_client.service_is_ready.return_value = False
+    step(rig, explorer, 2.2)
+    unavailable_requests = len(replans) - stale_requests
+    pending_invalidation = explorer.pending_invalidation
+    assert stale_requests == unavailable_requests == 0
+    assert pending_invalidation is not None
+    assert not route.lookahead_requested  # Eligibility not consumed.
+    explorer.replan_client.service_is_ready.return_value = True
+    step(rig, explorer, 2.4)
+    recovered_requests = len(replans)
+    assert explorer.lookahead is not None and explorer.lookahead.route is route
+    explorer.on_path(mgg_path(3, 2.4, 9.0))
+    replans[0].set_result(SimpleNamespace(success=True, message=""))
+    assert rig.bridge.flight_counters()["continuations"] == 1
+    # The selector's heartbeat repeats the invalidation's original stamp.
+    explorer.on_selector_status(selector_status(explorer, 5))
+    step(rig, explorer, 2.6, sequence=11)
+    repeated_status_requests = len(replans) - recovered_requests
+    assert recovered_requests == 1 and repeated_status_requests == 0
+    assert explorer.pending_invalidation is None
+
+
+@pytest.mark.parametrize("outage", ["service exception", "ego not ready"])
+def test_selector_retry_survives_an_outage(
+    drone_module, sim_module, monkeypatch, outage
+):
+    rig = continuity_rig(drone_module, sim_module, monkeypatch)
+    explorer, replans = explore(rig, monkeypatch)
+    first_route(rig, explorer)
+    route = rig.bridge._goal_handle
+    if outage == "service exception":
+        send = explorer.replan_client.call_async.side_effect
+
+        def broken(request):
+            explorer.replan_client.call_async.side_effect = send
+            raise RuntimeError("client is shutting down")
+
+        explorer.replan_client.call_async.side_effect = broken
+        explorer.on_selector_status(selector_status(explorer, 5))
+        # The call was made and failed: eligibility restored, kept pending.
+        assert explorer.replan_client.call_async.call_count == 1
+    else:
+        rig.ego(10, "WAIT_TARGET")
+        explorer.on_selector_status(selector_status(explorer, 5))
+        rig.clock[0] += 0.1
+        rig.ego(10, "WAIT_TARGET")
+        explorer.tick()
+    assert replans == [] and explorer.lookahead is None
+    assert explorer.pending_invalidation is not None
+    assert not route.lookahead_requested
+    step(rig, explorer, 2.2)
+    assert len(replans) == 1 and explorer.lookahead.route is route
+    assert explorer.pending_invalidation is None
+
+
+def test_selector_failed_reply_retries_after_the_fence(
+    drone_module, sim_module, monkeypatch
+):
+    rig = continuity_rig(drone_module, sim_module, monkeypatch)
+    explorer, replans = explore(rig, monkeypatch)
+    first_route(rig, explorer)
+    route = rig.bridge._goal_handle
+    explorer.on_selector_status(selector_status(explorer, 5))
+    assert len(replans) == 1
+    replans[0].set_result(SimpleNamespace(success=False, message="no viewpoint"))
+    assert explorer.continuity_drain_until is not None
+    # Fenced: neither the tick nor the heartbeat asks while it drains.
+    explorer.on_selector_status(selector_status(explorer, 5))
+    step(rig, explorer, 2.2)
+    step(rig, explorer, 2.4)
+    assert len(replans) == 1
+    rig.clock[0] += 1.0
+    step(rig, explorer, 2.6)
+    assert len(replans) == 2 and explorer.lookahead.route is route
+    assert rig.bridge.nav_status == "active" and not rig.held()
+    assert rig.cancels() == []
+
+
+def test_selector_invalidation_is_superseded(drone_module, sim_module, monkeypatch):
+    """Another session's status, an older stamp, or a later status of this
+    session that is no longer invalidated (a request answered it) ask for
+    nothing."""
+    rig = continuity_rig(drone_module, sim_module, monkeypatch)
+    explorer, replans = explore(rig, monkeypatch)
+    first_route(rig, explorer)
+    explorer.replan_client.service_is_ready.return_value = False
+    explorer.on_selector_status(selector_status(explorer, 5, session="old"))
+    assert explorer.pending_invalidation is None
+    explorer.on_selector_status(selector_status(explorer, 5))
+    assert explorer.pending_invalidation is not None
+    explorer.on_selector_status(selector_status(explorer, 4))
+    assert explorer.pending_invalidation[1] == 5_000_000_000
+    explorer.on_selector_status(selector_status(explorer, 6, reason="moving"))
+    assert explorer.pending_invalidation is None
+    explorer.replan_client.service_is_ready.return_value = True
+    step(rig, explorer, 2.2)
+    assert replans == []
+
+
+def test_selector_early_handover(drone_module, sim_module, monkeypatch):
+    """The selector invalidated the goal 3 m before its end: the next route
+    is asked for at once and continues the route, no hold and no cancel."""
+    rig = continuity_rig(drone_module, sim_module, monkeypatch)
+    explorer, replans = explore(rig, monkeypatch)
+    first_route(rig, explorer)
+    explorer.on_selector_status(selector_status(explorer, 5))
+    assert len(replans) == 1
+    explorer.on_path(mgg_path(3, 2.2, 8.5))
+    replans[0].set_result(SimpleNamespace(success=True, message=""))
+    continuations = rig.bridge.flight_counters()["continuations"]
+    cancels, held = rig.cancels(), rig.held()
+    assert continuations == 1 and cancels == [] and not held
+    assert explorer.executing_plan[0].revision_ns == 3_000_000_000
+    assert rig.bridge.nav_status == "active" and explorer.active
+
+
+@pytest.mark.parametrize("architecture", ["v2", "legacy"])
+def test_selector_status_is_subscribed_by_identified_drones_only(
+    drone_module, sim_module, monkeypatch, architecture
+):
+    import sys
+
+    from adapters.exploration import MggExploration
+
+    rig = continuity_rig(drone_module, sim_module, monkeypatch)
+    LocalPlannerStatus = type("LocalPlannerStatus", (), {})
+    trigger = type("Trigger", (), {"Request": object})
+    monkeypatch.setitem(sys.modules, "std_srvs.srv", SimpleNamespace(Trigger=trigger))
+    monkeypatch.setitem(
+        sys.modules, "mgg_msgs.srv", SimpleNamespace(PciIdentifiedTrigger=trigger)
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "mgg_msgs.msg",
+        SimpleNamespace(IdentifiedPath=object, LocalPlannerStatus=LocalPlannerStatus),
+    )
+    subscriptions = {}
+
+    def subscribe(kind, name, callback, qos):
+        subscriptions[name] = (kind, callback)
+
+    rig.bridge.node.create_subscription.side_effect = subscribe
+    rig.bridge.cfg = {"exploration_architecture": architecture}
+    explorer = MggExploration(rig.bridge, {})
+    topic = "/robot_4/mgg/viewpoint_selector/status"
+    if architecture == "v2":
+        assert explorer.identified
+        assert subscriptions[topic] == (
+            LocalPlannerStatus,
+            explorer.on_selector_status,
+        )
+    else:
+        assert not explorer.identified and topic not in subscriptions

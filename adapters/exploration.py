@@ -13,7 +13,10 @@ import math
 import re
 import threading
 import time
+from typing import TYPE_CHECKING
+import uuid
 
+from adapters.exploration_architecture import exploration_architecture
 from adapters.exploration_telemetry import emit_event
 from adapters.navigation_result import is_recoverable_controller_failure
 from adapters.wedge_sites import (
@@ -32,6 +35,9 @@ from adapters.peer_separation import (
     peer_yield_hold_s,
     yielded_peer,
 )
+
+if TYPE_CHECKING:
+    from mgg_msgs.srv import PciIdentifiedTrigger
 
 # Ordinary ground sessions only; controller recovery and pad retry batches
 # own their separate deadlines. Drones use fleet.drone.no_plan_return_s.
@@ -94,6 +100,10 @@ LOOKAHEAD_REPLY_S = 10.0
 # that found no path leaves PCI retrying by itself): that cycle's path or
 # status is awaited rather than the session blocked.
 PLANNING_ALREADY_RUNNING = "a planning cycle is already running"
+# The viewpoint selector's status reason (C2a, exploration v2) while the goal
+# it handed out is invalid; repeated with the invalidation's own stamp until
+# a plan request answers it.
+SELECTOR_INVALIDATED = "commitment_invalidated"
 
 
 @dataclass
@@ -112,6 +122,8 @@ class Lookahead:
     reply_ok: bool | None = None
     path_received: bool = False
     path_empty: bool = False
+    # The selector invalidation (session_id, stamp_ns) this request answers.
+    invalidation: tuple | None = None
 
 
 @dataclass(frozen=True)
@@ -134,6 +146,10 @@ class PlannerPath:
     frame_id: str
     revision_ns: int
     poses: tuple[PlannerPose, ...]
+    # Atomic selector identity retained through reservation and lookahead waits.
+    goal_id: int | None = None
+    session_id: str = ""
+    request_id: str = ""
 
 
 def planner_path(
@@ -192,7 +208,14 @@ def planner_path(
         poses.append(PlannerPose(*values[:3], qx, qy, qz, qw))
     if not poses:
         raise ValueError("path is empty")
-    return PlannerPath(frame, revision_ns, tuple(poses))
+    return PlannerPath(
+        frame,
+        revision_ns,
+        tuple(poses),
+        getattr(path, "goal_id", None),
+        getattr(path, "session_id", ""),
+        getattr(path, "request_id", ""),
+    )
 
 
 def follow_path_goal(plan: PlannerPath):
@@ -384,6 +407,16 @@ class MggExploration:
     continuity_drain_until = None
     continuity_fence_error = None
     lookahead_drain_s = 1.0
+    # Exploration v2 (on_selector_status): the latest selector invalidation
+    # accepted, (session_id, stamp_ns), retained to drop its heartbeats; the
+    # same while the selector still reports it (open_invalidation); while
+    # no plan request has been sent since (pending_invalidation); and the
+    # early request MGG refused, (route, invalidation), asked again once the
+    # cancel/drain fence is done (invalidation_retry).
+    invalidation_key = None
+    open_invalidation = None
+    pending_invalidation = None
+    invalidation_retry = None
 
     def __init__(self, bridge, config):
         from std_srvs.srv import Trigger
@@ -393,6 +426,14 @@ class MggExploration:
         from adapters.mapping_authority import planning_frame
 
         self.bridge = bridge
+        cfg = getattr(bridge, "cfg", None) or {}
+        self.identified = (
+            getattr(bridge, "robot_type", None) in AERIAL_ROBOT_TYPES
+            and exploration_architecture(cfg, config, cfg.get("planning")) == "v2"
+        )
+        self.session_id = ""
+        self._request_counter = 0
+        self._issued_requests = set()
         self.awaiting_terminal = False
         # How sessions end, recorded as they do: `ended` counts the ends,
         # `end` is the latest (status, the planner's reason, reported by the
@@ -532,11 +573,19 @@ class MggExploration:
 
             self.coordinator = PeerCoordinator(bridge, config)
         namespace = str(config.get("namespace") or f"/{bridge.id}/mgg").rstrip("/")
+        plan_service, path_type = Trigger, Path
+        suffix = ""
+        if self.identified:
+            from mgg_msgs.msg import IdentifiedPath
+            from mgg_msgs.srv import PciIdentifiedTrigger
+
+            plan_service, path_type = PciIdentifiedTrigger, IdentifiedPath
+            suffix = "_identified"
         self.start_client = bridge.node.create_client(
-            Trigger, f"{namespace}/pci_trigger"
+            plan_service, f"{namespace}/pci_trigger{suffix}"
         )
         self.replan_client = bridge.node.create_client(
-            Trigger, f"{namespace}/pci_replan"
+            plan_service, f"{namespace}/pci_replan{suffix}"
         )
         self.stop_client = bridge.node.create_client(Trigger, f"{namespace}/pci_stop")
         self.cancel_planning_client = bridge.node.create_client(
@@ -545,11 +594,24 @@ class MggExploration:
         self.lookahead_drain_s = max(1.0, float(config.get("lookahead_drain_s", 1.0)))
         qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.subscription = bridge.node.create_subscription(
-            Path, f"{namespace}/command_path", self.on_path, qos
+            path_type,
+            f"{namespace}/command_path{suffix}",
+            self.on_identified_path if self.identified else self.on_path,
+            qos,
         )
         self.status_subscription = bridge.node.create_subscription(
             String, f"{namespace}/status", self.on_status, qos
         )
+        self.selector_status_subscription = None
+        if self.identified:
+            from mgg_msgs.msg import LocalPlannerStatus
+
+            self.selector_status_subscription = bridge.node.create_subscription(
+                LocalPlannerStatus,
+                f"{namespace}/viewpoint_selector/status",
+                self.on_selector_status,
+                qos,
+            )
         self.timer = bridge.node.create_timer(0.2, self.tick)
         # Events that should not wait for the next 0.2 s tick (a reservation
         # settling) arm this one-shot timer instead; see wake().
@@ -706,6 +768,11 @@ class MggExploration:
         self.bridge.cancel_goal()
         self.generation += 1
         generation = self.generation
+        self.session_id = uuid.uuid4().hex
+        self._request_counter = 0
+        self._issued_requests = set()
+        self.invalidation_key = self.open_invalidation = None
+        self.pending_invalidation = self.invalidation_retry = None
         self.started_ns = self.bridge.node.get_clock().now().nanoseconds
         self.last_path_revision_ns = 0
         self.pending_plan = None
@@ -740,7 +807,7 @@ class MggExploration:
         self._start_plan_wait(now)
         self.first_path_deadline = now + first_path_s
         try:
-            self.pending = self.start_client.call_async(self.request_type())
+            self.pending = self._send_plan_request(self.start_client)
             self.pending_kind = "start"
             self.pending_recovery = False
             self.timing.requested()
@@ -1312,7 +1379,7 @@ class MggExploration:
                     else:
                         self.coordinator.release(generation)
                         self._request_replan(generation, recovery=recovering)
-        self._lookahead_tick()
+        self._lookahead_tick(early=self.pending_invalidation is not None)
         if self.pending is not None and now > self.deadline:
             future, self.pending = self.pending, None
             request_kind, self.pending_kind = self.pending_kind or "start", None
@@ -1707,7 +1774,7 @@ class MggExploration:
             self.started_ns = self.bridge.node.get_clock().now().nanoseconds
             self.controller_replan_deadline = now + self.controller_replan_deadline_s
             self.deadline = now + 30.0
-            self.pending = self.start_client.call_async(self.request_type())
+            self.pending = self._send_plan_request(self.start_client)
             self.pending_kind, self.pending_recovery = "start", True
             generation = self.generation
             self.pending.add_done_callback(
@@ -2034,6 +2101,66 @@ class MggExploration:
         self._stop_without_motion(status="stopped")
         return True
 
+    def _identified_request(self, continuation: bool) -> PciIdentifiedTrigger.Request:
+        from mgg_msgs.srv import PciIdentifiedTrigger
+
+        request = PciIdentifiedTrigger.Request()
+        request.session_id = self.session_id
+        self._request_counter += 1
+        request.request_id = str(self._request_counter)
+        request.continuation = continuation
+        self._issued_requests.add(request.request_id)
+        return request
+
+    def _plan_request(self, continuation=False):
+        if getattr(self, "identified", False):
+            return self._identified_request(continuation)
+        return self.request_type()
+
+    def _send_plan_request(self, client, continuation=False):
+        """A plan request (start, replan or lookahead), sent. The selector
+        answers every invalidation it reported before a request, so the
+        pending one is cleared, and only once the call has been made."""
+        future = client.call_async(self._plan_request(continuation))
+        self.pending_invalidation = None
+        return future
+
+    def on_identified_path(self, msg) -> None:
+        if (
+            msg.session_id != self.session_id
+            or msg.request_id not in self._issued_requests
+        ):
+            return
+        self.on_path(msg)
+
+    def on_selector_status(self, message) -> None:
+        """The viewpoint selector's status (mgg_msgs/LocalPlannerStatus,
+        exploration v2). A goal it invalidated asks for the next route at
+        once (an early handover, _lookahead_tick(early=True)). The
+        invalidation is keyed (session_id, stamp): its heartbeats repeat
+        the original stamp and ask nothing more. It stays pending through
+        stale odometry, EGO not executing and a service outage, and is
+        cleared only by a plan request sent or by a later status of the
+        session that is no longer invalidated (a request answered it)."""
+        if not self.active or getattr(self, "teleop_paused", False):
+            return
+        session = getattr(self, "session_id", "")
+        if not session or message.session_id != session:
+            return
+        if message.reason != SELECTOR_INVALIDATED:
+            self.open_invalidation = self.pending_invalidation = None
+            self.invalidation_retry = None
+            return
+        stamp_ns = int(message.stamp.sec) * 1_000_000_000 + int(message.stamp.nanosec)
+        retained = self.invalidation_key
+        if retained is not None and retained[0] == session and stamp_ns <= retained[1]:
+            return  # Its heartbeat, or an older one.
+        key = (session, stamp_ns)
+        self.invalidation_key = self.open_invalidation = key
+        self.pending_invalidation = key
+        self.invalidation_retry = None
+        self._lookahead_tick(early=True)
+
     def on_status(self, message):
         if getattr(self, "teleop_paused", False):
             return
@@ -2046,6 +2173,10 @@ class MggExploration:
             stamp = int(report["stamp_ns"])
             state = report["state"]
         except (ValueError, TypeError, KeyError):
+            return
+        if report.get("session_id") and report["session_id"] != getattr(
+            self, "session_id", ""
+        ):
             return
         if stamp < self.started_ns or not self.started_ns:
             return
@@ -2276,21 +2407,43 @@ class MggExploration:
         phase = {"controller succeeded": "reached", "controller failed": "failed"}.get(
             outcome, "cancelled"
         )
+        handover = getattr(self, "_event_handover", None)
+        self._event_handover = None
         emit_event(
-            "goal",
+            "handover" if handover is not None else "goal",
             self.bridge.id,
-            {"goal_id": goal_id, "phase": phase, "reason": outcome},
-            None,
+            {**(handover or {"goal_id": goal_id}), "phase": phase, "reason": outcome},
+            self._event_stamp() if handover is not None else None,
         )
 
-    def _start_goal_event(self, goal_id):
+    def _event_stamp(self):
+        return self.bridge.node.get_clock().now().nanoseconds / 1e9
+
+    def _start_goal_event(self, goal_id, plan):
         self._finish_goal_event("superseded")
+        handover = None
+        if getattr(self, "identified", False):
+            goal_id = plan.goal_id
+            handover = {
+                "goal_id": goal_id,
+                "session_id": plan.session_id,
+                "incoming_request_id": plan.request_id,
+                "route_length_m": sum(
+                    math.dist((a.x, a.y, a.z), (b.x, b.y, b.z))
+                    for a, b in zip(plan.poses, plan.poses[1:])
+                ),
+            }
         self._event_goal_id = goal_id
+        self._event_handover = handover
         emit_event(
-            "goal",
+            "handover" if handover is not None else "goal",
             self.bridge.id,
-            {"goal_id": goal_id, "phase": "started", "reason": "accepted"},
-            None,
+            {
+                **(handover or {"goal_id": goal_id}),
+                "phase": "started",
+                "reason": "accepted",
+            },
+            self._event_stamp() if handover is not None else None,
         )
 
     def _execute(self, plan, generation):
@@ -2349,7 +2502,7 @@ class MggExploration:
             return
         self.executing_plan = (plan, generation)
         self.executing_goal_generation = accepted
-        self._start_goal_event(accepted)
+        self._start_goal_event(accepted, plan)
         self.completed_goal_generation = None
         self.awaiting_replan_path = False
         self.timing.sent(self._robot_pose(plan))
@@ -2381,7 +2534,7 @@ class MggExploration:
             self.stop(status="blocked")
             return
         try:
-            self.pending = client.call_async(self.request_type())
+            self.pending = self._send_plan_request(client)
             self.pending_kind = request_kind
             self.pending_recovery = recovery
             self.timing.requested()
@@ -2426,6 +2579,7 @@ class MggExploration:
             future.cancel()
         self.continuity_drain_until = None
         self.continuity_fence_error = None
+        self.invalidation_retry = None
 
     def _complete_lookahead(self, lookahead):
         """Retain identity until BOTH channels have delivered successfully."""
@@ -2451,9 +2605,10 @@ class MggExploration:
         )
 
     def _fence_lookahead(self):
-        """Trigger/Path have no shared wire ID. Cancel at the producer, then
-        drain previously published DDS traffic before issuing a fresh request.
-        Requires MGG's cancel_exploration_planning publication fence.
+        """Identified requests carry session/request identity on the wire.
+        Still cancel at the producer to stop stale planning work, then drain
+        previously published DDS traffic before issuing a fresh request.
+        Legacy Trigger/Path callers also require this publication fence.
         """
         if self._continuity_fenced():
             return
@@ -2497,6 +2652,7 @@ class MggExploration:
         self.continuity_drain_until = time.monotonic() + self.lookahead_drain_s
 
     def _continuity_fence_failed(self, detail):
+        self.invalidation_retry = None
         self.continuity_fence_error = (
             "MGG cancel_exploration_planning failed (" + detail + "); "
             "unsafe late paths rejected; exploration stops at this route's end. "
@@ -2532,13 +2688,17 @@ class MggExploration:
             and now >= self.continuity_drain_until
         ):
             self.continuity_drain_until = None
+            self._rearm_invalidation()
             if self.executing_plan is None and self._planner_ended_during_route(
                 self.completed_goal_generation
             ):
                 return
             self._issue_deferred_replan()
 
-    def _lookahead_tick(self):
+    def _lookahead_tick(self, early=False):
+        """Ask for the next route while this one is flown: when the bridge
+        has it due (lookahead_route), or `early`, for a selector
+        invalidation still pending, as soon as it may be asked at all."""
         if (
             not self.active
             or self.executing_plan is None
@@ -2551,13 +2711,24 @@ class MggExploration:
             or getattr(self.bridge, "robot_type", None) not in AERIAL_ROBOT_TYPES
         ):
             return
+        invalidation = self.pending_invalidation if early else None
+        # The service first: a route's one lookahead is not spent on an
+        # outage.
+        if not self.replan_client.service_is_ready():
+            return
         due = getattr(self.bridge, "lookahead_route", None)
-        route = due() if callable(due) else None
-        if route is None or not self.replan_client.service_is_ready():
+        route = (
+            (due(early=True) if invalidation is not None else due())
+            if callable(due)
+            else None
+        )
+        if route is None:
             return
         try:
-            future = self.replan_client.call_async(self.request_type())
+            future = self._send_plan_request(self.replan_client, continuation=True)
         except Exception as exc:
+            # Not asked: the route may ask again, the invalidation still pends.
+            route.lookahead_requested = False
             self.bridge.node.get_logger().warning(
                 f"[{self.bridge.id}] exploration: next route not asked for: {exc}"
             )
@@ -2567,6 +2738,7 @@ class MggExploration:
             self.executing_goal_generation,
             future=future,
             deadline=time.monotonic() + LOOKAHEAD_REPLY_S,
+            invalidation=invalidation,
         )
         self.asked_ahead = self.lookahead_session = True
         self.pending, self.pending_kind, self.pending_recovery = (
@@ -2599,8 +2771,32 @@ class MggExploration:
                 f"({message}); fencing its deliveries"
             )
             self._fence_lookahead()
+            if (
+                lookahead.invalidation is not None
+                and lookahead.invalidation == self.open_invalidation
+                and self.pending_invalidation is None
+                and self.continuity_fence_error is None
+            ):
+                # Asked again once the fence is done (_rearm_invalidation).
+                self.invalidation_retry = (lookahead.route, lookahead.invalidation)
             return
         self._complete_lookahead(lookahead)
+
+    def _rearm_invalidation(self):
+        """The cancel/drain fence after MGG refused an early request is done:
+        unless superseded meanwhile, its invalidation pends again and its
+        route, still flown, may ask once more."""
+        retry, self.invalidation_retry = self.invalidation_retry, None
+        if retry is None:
+            return
+        route, invalidation = retry
+        if (
+            invalidation != self.open_invalidation
+            or self.pending_invalidation is not None
+        ):
+            return
+        route.lookahead_requested = False
+        self.pending_invalidation = invalidation
 
     def _issue_deferred_replan(self):
         """The replan an arrival asked for while the lookahead was pending."""
@@ -2768,7 +2964,7 @@ class MggExploration:
         ):
             self.executing_plan = (plan, generation)
             self.executing_goal_generation = accepted
-            self._start_goal_event(accepted)
+            self._start_goal_event(accepted, plan)
             self.executing_released = False
             self.asked_ahead = False
             self.status = "exploring"

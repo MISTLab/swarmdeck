@@ -1013,6 +1013,49 @@ ceiling flown under is no wall (`drone_clearance.first_wall_crossing`).
 - A route starting within 0.2 m of a seen wall (the drone already there) is
   refused only if it does not leave: see the departure rule below.
 
+## Early handover from the viewpoint selector (exploration v2)
+
+With `exploration_architecture: v2` an aerial robot also subscribes to
+`/<robot>/mgg/viewpoint_selector/status` (`mgg_msgs/LocalPlannerStatus`,
+C2a; `MggExploration.on_selector_status`). When the selector drops the goal
+the drone is flying to (a live scouting or no-go exclusion, its cluster
+gone), it reports reason `commitment_invalidated`, stamped when it happened,
+and repeats that stamp in its 1 Hz heartbeat until a plan request answers
+it. The adapter then:
+
+- **Asks for the next route at once**, not at the lookahead distance:
+  `DroneBridge.lookahead_route(early=True)` skips only the final-goal,
+  minimum-speed and distance triggers. Everything else still applies: a
+  scouting route, once per route, EGO executing its current goal and up
+  under the route's generation, no retreat, fresh odometry. The answer is
+  handed over as any lookahead: `follow_path(continues=)`, no hold, no
+  cancel, with all its checks.
+- **Keeps the invalidation until it is asked for.** It is keyed
+  `(session_id, stamp)`: another session's status is ignored, and a
+  heartbeat or an older stamp asks nothing more. Stale odometry, EGO not
+  executing or `pci_replan_identified` unavailable leave it pending and the
+  route's one lookahead unspent (the service is checked before the route is
+  claimed); each tick tries again. It is cleared only once a plan request is
+  actually sent (`call_async` returned), or when a later status of the
+  session is no longer invalidated (a request answered it).
+- **Retries a failure safely.** A `call_async` exception restores the
+  route's eligibility. A failed reply first fences its deliveries
+  (`cancel_exploration_planning`, then the drain window); only then is the
+  invalidation pending again and the route, still flown, asks once more.
+  If the cancel fence fails, the route ends normally and exploration ends
+  blocked, as for any lookahead.
+
+**L corners.** The selector answers a viewpoint as a chord, `[pose,
+viewpoint]`, with no path search. Round an L corner that chord runs through
+the inner corner's wall. The wall cut above applies to it unchanged, early
+handover included: the route ends 1 m (`WALL_CLEARANCE_M`) before the point
+where the chord meets the seen wall, or is refused unflown when that leaves
+less than 1 m (`MIN_CUT_ROUTE_M`). A refused handover leaves the route under
+way to fly on; a refused route is asked for again without spending a
+movement attempt. A goal round a corner is never assumed reachable: the
+drone flies to the cut point, sees round the corner from there, and the
+selector picks again (`test_selector_l_corner`).
+
 ## One clearance budget (lane drone-door)
 
 Run drone-r7: beside the hangar gate's pillar every route was refused ("runs

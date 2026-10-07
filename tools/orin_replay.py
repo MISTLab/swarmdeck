@@ -449,6 +449,24 @@ def _component(name, argv, manifest_path, manifest, output, repetitions, run):
             result["measured_scope"] = scope
         per_run.append(cycles)
     cycles = [cycle for run_cycles in per_run for cycle in run_cycles]
+    if name == "selector":
+        # These bookend records account for bag inputs, not selector cycles.
+        result["excluded_records"] = {
+            flag: sum(c.get(flag) is True for c in cycles)
+            for flag in ("pre_session", "unfinished")
+        }
+        per_run = [
+            [
+                c
+                for c in rc
+                if not (c.get("pre_session") is True or c.get("unfinished") is True)
+            ]
+            for rc in per_run
+        ]
+        cycles = [c for rc in per_run for c in rc]
+        incomplete = sum(not c["complete"] for c in cycles)
+        result["incomplete_cycles"] = incomplete
+        result["incomplete_share"] = incomplete / len(cycles) if cycles else None
     durations = [cycle["duration_ms"] for cycle in cycles]
     result.update(
         status="measured",
@@ -457,7 +475,7 @@ def _component(name, argv, manifest_path, manifest, output, repetitions, run):
         runner_version=sorted(versions)[0] if len(versions) == 1 else sorted(versions),
         complete=bool(cycles)
         and result["failures"] == 0
-        and all(cycle["complete"] for cycle in cycles),
+        and (name == "selector" or all(cycle["complete"] for cycle in cycles)),
         load_ms={
             "count": len(loads),
             "median": median(loads),

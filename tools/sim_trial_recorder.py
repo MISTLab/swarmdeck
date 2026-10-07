@@ -60,7 +60,14 @@ GROUND_REPLAY_TOPICS = (
     "mgg/no_go_zones",
     "mgg/local_planner/local_path_feedback",
 )
-AERIAL_REPLAY_TOPICS = ("scan/points_odom", "scan/origin_odom", "odom")
+AERIAL_REPLAY_TOPICS = (
+    "scan/points_odom",
+    "scan/origin_odom",
+    "odom",
+    "mgg/scouting_exclusions",
+    "mgg/no_go_zones",
+    "mgg/no_go_discs",
+)
 
 
 def replay_topics(robot: str, aerial: bool) -> list[str]:

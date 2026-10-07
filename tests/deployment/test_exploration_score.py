@@ -348,6 +348,46 @@ def test_handover_acceptance_is_not_completion(tmp_path):
     assert metrics(tmp_path)["goals_reached"]["value"] == 1
 
 
+@pytest.mark.parametrize("kind", ["handover", "goal", "local_exec"])
+def test_execution_retry_counts_each_attempt(tmp_path, kind):
+    identity = {"route_id" if kind == "local_exec" else "goal_id": 7}
+    write_run(
+        tmp_path,
+        [
+            event(
+                kind, t, dict(**identity, phase=phase, route_length_m=15, reason="test")
+            )
+            for t, phase in enumerate(("started", "failed", "started", "reached"))
+        ],
+    )
+    score = metrics(tmp_path)
+    assert score["goals_failed"]["value"] == 1
+    assert score["goals_reached"]["value"] == 1
+    assert score["goals_reached"]["sample_count"] == 2
+    assert score["long_route_success"]["value"] == 0.5
+    assert score["unpaired_terminal"]["value"] == 0
+
+
+@pytest.mark.parametrize("kind", ["handover", "goal", "local_exec"])
+def test_execution_unpaired_terminal_is_reported(tmp_path, kind):
+    identity = {"route_id" if kind == "local_exec" else "goal_id": 7}
+    write_run(
+        tmp_path,
+        [
+            event(
+                kind, t, dict(**identity, phase=phase, route_length_m=15, reason="test")
+            )
+            for t, phase in enumerate(("failed", "started", "reached", "reached"))
+        ],
+    )
+    score = metrics(tmp_path)
+    assert score["unpaired_terminal"]["value"] == 2
+    assert score["goals_failed"]["value"] == 0
+    assert score["goals_reached"]["value"] == 1
+    assert score["goals_reached"]["sample_count"] == 1
+    assert score["long_route_success"]["value"] == 1
+
+
 @pytest.mark.parametrize(
     "name,link", [("../escape", False), ("/absolute", False), ("safe/link", True)]
 )
@@ -381,6 +421,24 @@ def test_il3_excerpt_counts_are_exact(tmp_path):
     score = score_run(tmp_path, evidence_mode="il3")["metrics"]
     assert score["ground_requests"]["value"] == 3
     assert score["zero_pose_requests"]["value"] == 1
+
+
+@pytest.mark.parametrize("evidence_mode", ["trial", "il3"])
+def test_unpaired_terminal_schema_without_native_evidence(tmp_path, evidence_mode):
+    write_run(tmp_path)
+    shutil.copy(
+        Path(__file__).parent / "fixtures/exploration_il3_excerpt.log",
+        tmp_path / "mgg.log",
+    )
+    report = score_run(tmp_path, evidence_mode=evidence_mode)
+    empty = report["metrics"]["unpaired_terminal"]
+    assert empty["value"] is None
+    assert empty["unit"] == "count"
+    assert empty["reason"]
+    if evidence_mode == "il3":
+        assert report["robots"]
+        for robot in report["robots"].values():
+            assert robot["sessions"]["il3"]["unpaired_terminal"] == empty
 
 
 def test_il3_full_evidence_regression():

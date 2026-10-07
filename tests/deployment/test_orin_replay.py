@@ -25,6 +25,9 @@ p.add_argument("--drop", default="")
 p.add_argument("--marker")
 p.add_argument("--skip-tag", default="")
 p.add_argument("--session", default="")
+p.add_argument("--sentinel", default="")
+p.add_argument("--only-sentinel", action="store_true")
+p.add_argument("--failures", type=int, default=0)
 a = p.parse_args()
 if a.marker:
     open(a.marker, "a").write("ran\n")
@@ -46,11 +49,14 @@ for window in manifest["scenarios"]:
             "status": "goal",
             "output_digest": "ab" * 32,
         })
+if a.sentinel:
+    sentinels = [dict(r, **{a.sentinel: True, "complete": False, "duration_ms": 1000}) for r in records]
+    records = sentinels if a.only_sentinel else records + sentinels
 for record in records:
     if a.drop:
         record.pop(a.drop)
 summary = {"summary": True, "component": a.component, "load_ms": a.load_ms,
-           "cycles": len(records), "failures": 0, "runner_version": "fake/1"}
+           "cycles": len(records), "failures": a.failures, "runner_version": "fake/1"}
 with open(a.output, "w") as out:
     for line in [*records, summary]:
         out.write(json.dumps(line) + "\n")
@@ -450,3 +456,61 @@ def test_unavailable_jetson_thermal_read_is_unknown(monkeypatch):
 
     monkeypatch.setattr(Path, "read_text", unavailable)
     assert orin_replay._read("sys/class/thermal/thermal_zone0/temp") is None
+
+
+@pytest.mark.parametrize("duration,qualified", [(100, True), (100.001, False)])
+def test_selector_incomplete_cycles_are_measured(
+    bundle, runner, orin, tmp_path, duration, qualified
+):
+    report = run_replay(
+        bundle("aerial"),
+        {"selector": runner("--incomplete", "--durations", str(duration))},
+        tmp_path / "selector.json",
+        True,
+    )
+    selector = report["components"]["selector"]
+    assert report["qualified"] is qualified
+    assert selector["max_ms"] == duration
+    assert selector["incomplete_cycles"] == 60
+    assert selector["incomplete_share"] == 1.0
+    assert all(w["max_ms"] == duration for w in selector["scenarios"])
+
+
+@pytest.mark.parametrize("sentinel", ["pre_session", "unfinished"])
+@pytest.mark.parametrize("component", ["selector", "local"])
+def test_selector_non_cycles_excluded_only_for_selector(
+    bundle, runner, orin, tmp_path, sentinel, component
+):
+    report = run_replay(
+        bundle("aerial" if component == "selector" else "ground"),
+        {component: runner("--sentinel", sentinel)},
+        tmp_path / "sentinel.json",
+        True,
+    )
+    result = report["components"][component]
+    assert report["qualified"] is (component == "selector")
+    assert result["max_ms"] == (10 if component == "selector" else 1000)
+    if component == "selector":
+        assert result["excluded_records"][sentinel] == 60
+        assert result["count"] == 60
+        assert result["incomplete_cycles"] == 0
+        assert result["incomplete_share"] == 0.0
+        assert all(w["max_ms"] == 10 and w["count"] == 30 for w in result["scenarios"])
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("--sentinel", "pre_session", "--only-sentinel"),
+        ("--sentinel", "unfinished", "--only-sentinel"),
+        ("--failures", "1"),
+        ("--incomplete", "--skip-tag", "steady"),
+    ],
+)
+def test_selector_still_requires_cycles_coverage_and_no_failures(
+    bundle, runner, orin, tmp_path, args
+):
+    report = run_replay(
+        bundle("aerial"), {"selector": runner(*args)}, tmp_path / "missing.json", True
+    )
+    assert not report["qualified"]

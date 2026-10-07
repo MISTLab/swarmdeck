@@ -97,9 +97,12 @@ behavior tree or recovery server.
 
 **Acceptance MGG pin.** `Dockerfile.mgg`, `Dockerfile.sim` and
 `Dockerfile.robot-ros2` pin `MGG_REV` to
-`7376f5c2f7662354580069dfcd1efa2457b2d32e`, the head of the MISTLab/MGGPlanner
-branch `exploration-v2` (phases 0 and 1a, including the whole-branch fixes).
-Phase 1a Task 13 moves it to the merged `ros2` SHA once acceptance passes.
+`2ec713e419ea33828fa49164c2f759c582e9e800`. That SHA is on the MGG lane
+branch `ev2-p1b` and includes the local planner, its messages and the
+guidance (phase 1a Tasks 5 and 6), plus the drone viewpoint selector and
+its identified request wire (phase 1b Tasks 4 to 6). The pin is temporary:
+phase 1b Task 12 replaces it with the merged `ros2` SHA before acceptance.
+The images build only once that lane SHA is on GitHub.
 
 ### Image smoke test
 

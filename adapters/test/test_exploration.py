@@ -3341,3 +3341,121 @@ def test_queued_pause_tick_cannot_cancel_a_new_explicit_session():
     assert explorer.active and not explorer.teleop_paused
     assert explorer.generation == generation
     assert not explorer.pending.done()
+
+
+SELECTOR_KINDS = {"selector_cycle", "selector_status", "selector_request", "handover"}
+
+
+def selector_event_rig(monkeypatch):
+    bridge, explorer = rig()
+    explorer.identified = True
+    monkeypatch.setitem(
+        sys.modules, "mgg_msgs.srv", NS(PciIdentifiedTrigger=NS(Request=NS))
+    )
+    explorer.start()
+    message = path(points=[(0, 0, 1), (3, 0, 2), (3, 4, 2)])
+    message.session_id = explorer.session_id
+    message.request_id = next(iter(explorer._issued_requests))
+    message.goal_id = 712
+    return bridge, explorer, message
+
+
+def test_selector_native_evidence(monkeypatch):
+    from adapters.exploration_telemetry import capture_events, validate_event
+
+    bridge, explorer, message = selector_event_rig(monkeypatch)
+    length = sum(
+        math.dist(
+            (a.pose.position.x, a.pose.position.y, a.pose.position.z),
+            (b.pose.position.x, b.pose.position.y, b.pose.position.z),
+        )
+        for a, b in zip(message.poses, message.poses[1:])
+    )
+    with capture_events() as events:
+        explorer.on_identified_path(message)
+        bridge.nav_status = "succeeded"
+        explorer.tick()
+    assert {e["kind"] for e in events} >= {"handover"}
+    assert all(validate_event(e) for e in events)
+    handovers = [e["payload"] for e in events if e["kind"] == "handover"]
+    assert [h["phase"] for h in handovers] == ["started", "reached"]
+    assert all(h["goal_id"] == message.goal_id for h in handovers)
+    assert all(h["session_id"] == message.session_id for h in handovers)
+    assert all(h["route_length_m"] == pytest.approx(length) for h in handovers)
+
+
+def test_selector_v2_drone_has_no_goal_kind(monkeypatch):
+    from adapters.exploration_telemetry import capture_events
+
+    _, explorer, message = selector_event_rig(monkeypatch)
+    with capture_events() as events:
+        explorer.on_identified_path(message)
+        explorer.stop()
+    assert events
+    assert not [e for e in events if e["kind"] == "goal"]
+    assert [e["payload"]["phase"] for e in events] == ["started", "cancelled"]
+
+
+def test_selector_legacy_no_native_events():
+    from adapters.exploration_telemetry import capture_events
+
+    bridge, explorer = rig()
+    explorer.start()
+    with capture_events() as events:
+        explorer.on_path(path())
+        bridge.nav_status = "succeeded"
+        explorer.tick()
+    assert [e["payload"]["phase"] for e in events] == ["started", "reached"]
+    assert not [e for e in events if e["kind"] in SELECTOR_KINDS]
+
+
+def test_selector_native_failure_preserves_accepted_identity(monkeypatch):
+    from adapters.exploration_telemetry import capture_events, validate_event
+
+    bridge, explorer, message = selector_event_rig(monkeypatch)
+    with capture_events() as events:
+        explorer.on_identified_path(message)
+        # Neither an old session nor an unsolicited newer path may relabel
+        # the executing route's terminal evidence.
+        ignored = path(stamp=3)
+        ignored.session_id = message.session_id
+        ignored.request_id = message.request_id
+        ignored.goal_id = 999
+        explorer.on_identified_path(ignored)
+        ignored.session_id = "old-session"
+        explorer.on_identified_path(ignored)
+        bridge.nav_status = "failed"
+        explorer.tick()
+    assert all(validate_event(e) for e in events)
+    assert [e["payload"]["phase"] for e in events] == ["started", "failed"]
+    assert all(e["payload"]["goal_id"] == message.goal_id for e in events)
+
+
+def test_selector_native_continuation_identity(monkeypatch):
+    from adapters.exploration import Lookahead
+    from adapters.exploration_telemetry import capture_events, validate_event
+
+    bridge, explorer, message = selector_event_rig(monkeypatch)
+    with capture_events() as events:
+        explorer.on_identified_path(message)
+        next_message = path(stamp=3)
+        next_message.session_id = message.session_id
+        next_message.request_id = "2"
+        next_message.goal_id = 713
+        plan = planner_path(next_message, explorer.frame)
+        lookahead = Lookahead(object(), explorer.executing_goal_generation)
+        # Refusal leaves the outgoing route's evidence untouched.
+        bridge.follow_path.side_effect = lambda *args, **kwargs: False
+        explorer._hand_over(plan, explorer.generation, lookahead)
+        assert len(events) == 1
+        bridge.follow_path.side_effect = lambda *args, **kwargs: bridge._goal_generation
+        explorer._hand_over(plan, explorer.generation, lookahead)
+        bridge.nav_status = "succeeded"
+        explorer.tick()
+    assert all(validate_event(e) for e in events)
+    assert [(e["payload"]["goal_id"], e["payload"]["phase"]) for e in events] == [
+        (712, "started"),
+        (712, "cancelled"),
+        (713, "started"),
+        (713, "reached"),
+    ]
