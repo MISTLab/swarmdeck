@@ -486,16 +486,17 @@ on the same inputs and settings, detailed profiling off (255 cycles each).
 | Published moving paths | 224 / 255 | 216 / 255 |
 | Paths reaching target | 41 | 76 |
 
-The performance improvement is measured, but the path-availability regression
-remains open: the candidate is not accepted as behavior-equivalent or robot
-qualified. Across the paired rows, 12 paths appear only in the control and
+At this stage the performance improvement was measured, but the path-availability
+regression remained open: the candidate was not accepted as behavior-equivalent
+or robot qualified. Across the paired rows, 12 paths appear only in the control and
 four only in the candidate. All three runs lose control paths at 78.9, 79.3
 and 79.4 seconds and gain a path at 77.2 seconds. The repeated gap follows a
 southward target change while the retained prefix points north; grid revisions
 164–165 are temporarily disconnected, recovering at 79.7 seconds. The control
 retains different root geometry and topology. Additional control-only paths
-at 65.8, 81.3 and 89.4 seconds in run three report incomplete checks; the same
-cause has not been established. At 81.3 seconds the first pair instead favors
+at 65.8, 81.3 and 89.4 seconds in run three reported incomplete checks. The
+following ground-retry investigation diagnoses and addresses those intermittent
+misses; the target-switch gap remains unresolved. At 81.3 seconds the first pair instead favors
 the candidate. These are actual path losses, not merely stationary outputs.
 
 Candidate per-run p95 was 226.76, 230.00 and 229.76 ms, with 74, 71 and 71
@@ -507,3 +508,85 @@ logs, all paired path geometry/reasons, and audit evidence are preserved in
 `connector-final-comparison.json`. Earlier uncorrected trials and temporary
 traces remain separate. Full exploration, depth, controller and braking
 qualification remains outstanding.
+
+
+### SIMD scan traversal trial: rejected
+
+The backend remains `RollingVoxelMap`; the package name `mgg_map_octomap`
+is historical. A two-ray, double-precision NEON trial vectorized ordinary
+crossing arithmetic while keeping voxel writes scalar. Boundary and tie cases
+fell back to the existing closed-cell walker. No threads or GPU were used.
+
+The Orin insertion microbenchmark compared the existing `d8b74cb` walker,
+the same packet algorithm with explicit SIMD disabled, and explicit NEON.
+Each scan contained 8,192 points; map-state, canonical MapChange and revision
+digests matched in every workload. Reversed-order repeat means were:
+
+| Workload | Existing walker | Scalar packets | NEON packets |
+| --- | ---: | ---: | ---: |
+| Ordinary rays | 15.717 ms | 13.059 ms | 14.680 ms |
+| Long, range-clipped rays | 40.220 ms | 28.973 ms | 37.331 ms |
+| Axis/tie-heavy rays | 8.669 ms | 9.592 ms | 10.478 ms |
+
+Explicit NEON lost to scalar packets by 9–29% in both run orders, and the
+packet algorithm regressed the tie-heavy workload against production.
+Disassembly confirms additional explicit vector double minima/adds; the
+scalar build also contains compiler-generated SIMD elsewhere. Thus packet
+algorithm gains must not be attributed to explicit SIMD. The trial was
+removed from production without a whole-planner replay or performance claim.
+
+The native trial suite passed 1,302 tests with zero errors/failures and four
+skips; all six ARM differential walker tests passed. The patch, new files,
+source hashes, binaries, disassembly, test logs and measurements are preserved
+under `_lanes/p1a-simd-20261006/`, summarized by `simd-comparison.json`.
+
+
+### Bounded ground repair retry: intermittent misses recovered
+
+Ground traces separated two causes. In the diagnostic retry experiment, ten
+additional repair slices reduced pending ground to zero; eight immediately
+recovered a path. The other two attempts remained blocked despite clean
+ground, confirming that the target-switch gap is separate. Diagnostic traces
+and their altered timing partitions are not headline performance evidence.
+
+Production `975701f` makes at most one additional repair/replan attempt when
+the first plan has no path, ground remains pending, and repair reduces that
+pending work. Both attempts share the original absolute deadline and respect
+cancellation; input rate and configured budgets are unchanged. Profiling
+accumulates work across attempts. Native validation passed 1,298 tests with
+zero errors/failures and four skipped, including deterministic interrupted
+repair recovery and cancellation/deadline guards.
+
+Three final alternating Orin pairs compared preserved `d8b74cb` against
+`975701f`, with detailed profiling disabled and identical inputs (255 cycles each).
+
+| Measure | Before retry | Bounded retry |
+| --- | ---: | ---: |
+| Median cycle | 128.01 ms | 159.73 ms |
+| Mean cycle | 139.72 ms | 152.92 ms |
+| p95 cycle | 229.96 ms | 234.98 ms |
+| Maximum cycle | 248.47 ms | 280.08 ms |
+| Mean grid stage | 62.98 ms | 72.94 ms |
+| Mean ground stage | 10.16 ms | 10.84 ms |
+| Mean input callbacks | 60.36 ms | 61.92 ms |
+| Mean core planning | 79.34 ms | 90.99 ms |
+| Complete cycles | 224 / 255 | 252 / 255 |
+| Published moving paths | 218 / 255 | 240 / 255 |
+| Paths reaching target | 77 | 90 |
+
+The additional work recovers 22 matched paths with **zero control-only paths**.
+Each candidate run has 80 paths, 84 complete cycles and 30 target-reaching
+paths; p95 is 234.98, 234.80 and 234.86 ms. No intermittent incomplete-search
+path losses remain in this slice. All runs still wait for a target at 64.0
+seconds and correctly report fully checked no-progress at 78.9, 79.2, 79.3
+and 79.4 seconds. The latter is the previously diagnosed transient
+connectivity/retained-prefix gap, not pending-ground starvation; this change
+does not claim to resolve it or establish equivalence with the older lattice.
+
+The 142-second event audit found the supervisor inactive and no probes or
+competing container starts. All six runs exited successfully with zero CPU
+throttling. Exact source hashes, raw rows, phase validation, matched geometry,
+native log and audit are under `_lanes/p1a-ground-retry-20261006/production-final/`,
+summarized by `ground-repair-final-comparison.json`; temporary causal traces
+remain separate. Full exploration, depth, controller and braking qualification
+is still outstanding.
