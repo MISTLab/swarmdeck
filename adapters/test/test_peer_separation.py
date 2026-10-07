@@ -985,7 +985,11 @@ class _FakeMgg:
         if pending is None or pending.done():
             return
         pending.set_result(NS(success=True, message=""))
-        self.stamp += 1
+        # Planner captures use the live simulation clock, including warmup.
+        self.stamp = max(
+            self.stamp + 1,
+            math.ceil(self.bridge.node.get_clock().now().nanoseconds / 1e9),
+        )
         here = (self.bridge.pose["x"], self.bridge.pose["y"])
         count = max(2, int(math.dist(here, self.goal) / 0.25) + 1)
         points = [
@@ -1405,7 +1409,11 @@ class _ViaMgg(_FakeMgg):
         if route is None:
             return
         pending.set_result(NS(success=True, message=""))
-        self.stamp += 1
+        # Planner captures use the live simulation clock, including warmup.
+        self.stamp = max(
+            self.stamp + 1,
+            math.ceil(self.bridge.node.get_clock().now().nanoseconds / 1e9),
+        )
         points = _densify(route)
         with patch("adapters.exploration.follow_path_goal", return_value=MagicMock()):
             self.explorer.on_path(
