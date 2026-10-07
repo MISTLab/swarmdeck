@@ -399,10 +399,14 @@ def test_separate_cli_cancel_and_restart_do_not_reset_live_worker(tmp_path):
     job = runner.submit(capture, backend=backend.name, artifact_target=target)
     thread = runner.run_async(job.job_id)
     deadline = time.monotonic() + 5
+    journal = tmp_path / "jobs" / "jobs" / f"{job.job_id}.json"
     while time.monotonic() < deadline:
-        if runner.status(job.job_id)["state"] == JobState.TRAINING.value:
+        # The in-memory state changes before the atomic journal write. Wait
+        # for the persisted state that a separate runner actually observes.
+        if json.loads(journal.read_text())["state"] == JobState.TRAINING.value:
             break
         time.sleep(0.02)
+    assert json.loads(journal.read_text())["state"] == JobState.TRAINING.value
     restarted = DurableJobRunner(tmp_path / "jobs", [backend])
     assert restarted.status(job.job_id)["state"] == JobState.TRAINING.value
 
