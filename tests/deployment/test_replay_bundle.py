@@ -91,7 +91,11 @@ def make_run(
     )
     if bag:
         (replay / robot).mkdir()
-        (replay / robot / "metadata.yaml").write_text("rosbag2_bagfile_information:\n")
+        (replay / robot / "metadata.yaml").write_text(
+            "rosbag2_bagfile_information:\n  starting_time:\n"
+            "    nanoseconds_since_epoch: 0\n  duration:\n"
+            "    nanoseconds: 100000000000\n"
+        )
         (replay / robot / f"{robot}_0.mcap").write_bytes(b"\x89MCAP0\r\n" + b"x" * 64)
     with (run / "trajectory.csv").open("w", newline="") as stream:
         writer = csv.writer(stream)
@@ -101,6 +105,7 @@ def make_run(
     with (run / "exploration_events.jsonl").open("w") as stream:
         for record in events:
             stream.write(json.dumps(record) + "\n")
+    (run / "end.json").write_text(json.dumps({"sim_s": 100.0}))
     return run
 
 
@@ -133,8 +138,19 @@ def test_replay_topics_per_robot_type():
         "/robot_4/mgg/no_go_zones",
         "/robot_4/mgg/no_go_discs",
     ]
-    assert ground == expected_ground
-    assert aerial == expected_aerial
+    assert set(expected_ground) <= set(ground)
+    assert set(expected_aerial) <= set(aerial)
+    for robot, topics in (("robot_0", ground), ("robot_4", aerial)):
+        assert len(topics) == len(set(topics))
+        assert {
+            f"/{robot}/mgg/mapping_snapshot",
+            f"/{robot}/mgg/coverage_attempts",
+            f"/{robot}/mgg/coverage_failures",
+            f"/{robot}/mgg/home_connectivity",
+        } <= set(topics)
+    assert "/robot_0/mgg/local_planner/local_path" in ground
+    assert "/robot_4/ego/planning/attempt_outcome" in aerial
+    assert "/robot_4/mgg/command_path_identified" in aerial
     assert "/robot_0/scan/points_odom" not in ground
 
 
@@ -617,7 +633,7 @@ def test_export_filters_null_stamps_outside_trial_wall_window(tmp_path, inside_g
         tmp_path, records, clock=((1001.0, 1.0), (1002.0, 2.0), (1003.0, 3.0))
     )
     (run / "start.json").write_text(json.dumps({"wall_s": 1001.0}))
-    (run / "end.json").write_text(json.dumps({"wall_s": 1004.0}))
+    (run / "end.json").write_text(json.dumps({"wall_s": 1004.0, "sim_s": 4.0}))
     if inside_gap:
         with pytest.raises(ValueError, match="outside the recorder clock"):
             exported(tmp_path, run)
@@ -647,3 +663,103 @@ def test_replay_records_accepted_depth_without_resampling():
     graph.publish(depth, b"accepted-2")
     assert [m[1] for m in writer.messages] == [b"accepted-1", b"accepted-2"]
     assert raw not in graph.subscriptions
+
+
+def test_export_scopes_archival_tail_before_scenario_selection(tmp_path):
+    cycle = {
+        "session_id": "s1",
+        "request_id": "r1",
+        "duration_ms": 200.0,
+        "outcome": "waiting_for_map",
+        "goal_id": None,
+        "map_revision": 1,
+    }
+    records = [
+        event(
+            "selector_request",
+            BOOT_OLD,
+            0,
+            1.0,
+            request("s1", "r1", False, 1.0),
+            robot="robot_4",
+        )
+    ]
+    records += [
+        event("selector_cycle", BOOT_OLD, i, stamp, cycle, robot="robot_4")
+        for i, stamp in enumerate([1.1, 2.0, 10.0, 11.0], 1)
+    ]
+    run = make_run(tmp_path, records, robot="robot_4", aerial=True)
+    (run / "end.json").write_text(json.dumps({"sim_s": 10.0, "wall_s": 1010.0}))
+    original = (run / "recorder/replay/robot_4/robot_4_0.mcap").read_bytes()
+    manifest, rows = exported(tmp_path, run, "robot_4")
+    assert [e["sim_s"] for e in rows] == [1.0, 1.1, 2.0, 10.0]
+    assert all(e["payload"]["duration_ms"] == 200.0 for e in rows[1:])
+    assert max(w["end_s"] for w in manifest["scenarios"]) == 10.0
+    interval = manifest["recording_interval"]
+    assert interval["end_s"] == 10.0
+    excluded = interval["excluded_events"]
+    tail = (tmp_path / "bundle" / excluded["path"]).read_bytes()
+    assert hashlib.sha256(tail).hexdigest() == excluded["sha256"]
+    assert excluded["count"] == 1
+    assert json.loads(tail)["event"]["sim_s"] == 11.0
+    assert json.loads(tail)["reason"] == "after_common_recording_cutoff"
+    assert (tmp_path / "bundle/bag/robot_4_0.mcap").read_bytes() == original
+
+
+def test_export_uses_earliest_bag_end_for_the_whole_fleet(tmp_path):
+    records = [
+        event("local_plan", BOOT_OLD, i, t, plan("s1"))
+        for i, t in enumerate([1.0, 8.0, 9.0])
+    ]
+    run = make_run(tmp_path, records)
+    metadata = run / "recorder/replay/robots.json"
+    robots = json.loads(metadata.read_text())
+    robots["robots"]["robot_1"] = robots["robots"]["robot_0"]
+    metadata.write_text(json.dumps(robots))
+    peer = run / "recorder/replay/robot_1"
+    peer.mkdir()
+    (peer / "metadata.yaml").write_text(
+        "rosbag2_bagfile_information:\n  starting_time:\n"
+        "    nanoseconds_since_epoch: 0\n  duration:\n"
+        "    nanoseconds: 8000000000\n"
+    )
+    manifest, rows = exported(tmp_path, run)
+    assert [e["sim_s"] for e in rows] == [1.0, 8.0]
+    assert manifest["recording_interval"]["end_s"] == 8.0
+    assert manifest["recording_interval"]["bag_ends_s"] == {
+        "robot_0": 100.0,
+        "robot_1": 8.0,
+    }
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing_end",
+        "missing_sim",
+        "nan_end",
+        "missing_bag_metadata",
+        "negative_duration",
+    ],
+)
+def test_export_rejects_unverifiable_recording_cutoff(tmp_path, fault):
+    run = make_run(tmp_path, [])
+    end = run / "end.json"
+    metadata = run / "recorder/replay/robot_0/metadata.yaml"
+    if fault == "missing_end":
+        end.unlink()
+    elif fault == "missing_sim":
+        end.write_text(json.dumps({"wall_s": 1100.0}))
+    elif fault == "nan_end":
+        end.write_text(json.dumps({"sim_s": float("nan")}))
+    elif fault == "missing_bag_metadata":
+        metadata.unlink()
+    else:
+        metadata.write_text(
+            "rosbag2_bagfile_information:\n  starting_time:\n"
+            "    nanoseconds_since_epoch: 0\n  duration:\n"
+            "    nanoseconds: -1\n"
+        )
+    with pytest.raises(ValueError, match="recording cutoff"):
+        export_replay_bundle(run, "robot_0", tmp_path / "bundle")
+    assert not (tmp_path / "bundle").exists()

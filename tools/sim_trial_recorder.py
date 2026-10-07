@@ -59,8 +59,22 @@ GROUND_REPLAY_TOPICS = (
     "mgg/global_guidance",
     "mgg/no_go_zones",
     "mgg/local_planner/local_path_feedback",
+    "mgg/local_planner/local_path",
+    "mgg/local_planner/local_path_invalidation",
+    "mgg/local_planner/status",
+    "cmd_vel_adapter",
+    "cmd_vel",
+    "transformed_global_plan",
+    "optimal_trajectory",
 )
 AERIAL_REPLAY_TOPICS = (
+    "ego/command",
+    "ego/planning/command_state",
+    "ego/planning/attempt_outcome",
+    "ego/grid_map/flight_band",
+    "mgg/command_path_identified",
+    "mgg/status",
+    "mgg/viewpoint_selector/status",
     "scan/points_odom",
     "scan/origin_odom",
     "odom",
@@ -69,11 +83,23 @@ AERIAL_REPLAY_TOPICS = (
     "mgg/no_go_discs",
 )
 
+# Authority and outcomes explain decisions in both robot families. Preserve
+# them alongside raw replay inputs; native runners consume only their inputs.
+PLANNING_EVIDENCE_TOPICS = (
+    "mgg/mapping_snapshot",
+    "mgg/planning_status",
+    "mgg/coverage_attempts",
+    "mgg/coverage_failures",
+    "mgg/coverage_peer_state",
+    "mgg/coverage_drone_attempt",
+    "mgg/home_connectivity",
+)
+
 
 def replay_topics(robot: str, aerial: bool) -> list[str]:
     """The absolute topics recorded for replaying ``robot``'s planners."""
     topics = AERIAL_REPLAY_TOPICS if aerial else GROUND_REPLAY_TOPICS
-    return [f"/{robot}/{topic}" for topic in topics]
+    return [f"/{robot}/{topic}" for topic in (*topics, *PLANNING_EVIDENCE_TOPICS)]
 
 
 def replay_robots(robots: list[str], config_path: Path, *, app: Path = SIM_APP):

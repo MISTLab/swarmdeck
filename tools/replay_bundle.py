@@ -7,7 +7,14 @@
 - ``bag/``: a copy of the recorder's bag of R (``recorder/replay/R/``);
 - ``events.jsonl``: R's C4a events from ``exploration_events.jsonl``, each
   with its simulated time ``sim_s``, in the replay order;
-- ``manifest.json``: C5 manifest v1 with the SHA-256 of every input.
+- ``manifest.json``: C5 manifest v1 with the SHA-256 of every input;
+- ``events-outside-recording.jsonl``: preserved events outside the declared scope.
+
+The common recording cutoff is the minimum of ``end.json.sim_s`` and every
+recorded robot bag's end time. Missing/invalid clock metadata fails export.
+Warmup and every event at or before that cutoff remain, regardless of outcome;
+scenarios are derived only after this fixed scope is applied. Raw bags are
+copied intact. Later log archival cannot extend timing beyond recorded inputs.
 
 Replay order is chronological by ``sim_s``: an event's ``stamp``, or for a
 null stamp its ``wall`` placed through the recorder's wall/sim pairs
@@ -40,8 +47,10 @@ import json
 import math
 import shutil
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
+
+import yaml
 
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
@@ -176,6 +185,43 @@ def scenario_windows(events: list[dict]) -> list[dict]:
     return sorted(windows, key=lambda w: (w["start_s"], w["tag"]))
 
 
+def recording_cutoff(run: Path, replay: Path, robots: dict) -> dict:
+    """A common, outcome-independent end before log/map archival outlives bags."""
+    try:
+        end = json.loads((run / "end.json").read_text())["sim_s"]
+        if type(end) not in (int, float) or not math.isfinite(end) or end < 0:
+            raise ValueError("invalid end.json sim_s")
+        bag_ends = {}
+        for robot in robots:
+            path = replay / robot / "metadata.yaml"
+            metadata = yaml.safe_load(path.read_text())["rosbag2_bagfile_information"]
+            start = metadata["starting_time"]["nanoseconds_since_epoch"]
+            duration = metadata["duration"]["nanoseconds"]
+            if type(start) is not int or type(duration) is not int or duration < 0:
+                raise ValueError(f"invalid bag clock: {path}")
+            stop = (start + duration) * 1e-9
+            if not math.isfinite(stop) or stop < 0:
+                raise ValueError(f"invalid bag end: {path}")
+            bag_ends[robot] = stop
+        if not bag_ends:
+            raise ValueError("no recorded robots")
+    except (
+        OSError,
+        KeyError,
+        TypeError,
+        ValueError,
+        OverflowError,
+        yaml.YAMLError,
+    ) as exc:
+        raise ValueError(f"recording cutoff unavailable: {exc}") from exc
+    return {
+        "policy": "min_declared_trial_end_and_all_bag_ends",
+        "trial_end_s": end,
+        "bag_ends_s": bag_ends,
+        "end_s": min(end, *bag_ends.values()),
+    }
+
+
 def export_replay_bundle(run: Path, robot: str, output: Path) -> Path:
     """Write ``robot``'s replay bundle of ``run`` to ``output``; returns the
     path of its ``manifest.json``."""
@@ -194,6 +240,7 @@ def export_replay_bundle(run: Path, robot: str, output: Path) -> Path:
             raise ValueError(f"replay bag entry is not a regular file: {path}")
     if not any(path.suffix == ".mcap" for path in files):
         raise FileNotFoundError(f"no MCAP file in the replay bag {bag}")
+    interval = recording_cutoff(run, replay, recorded["robots"])
     archived = load_events(run, robot)
     start = (
         json.loads((run / "start.json").read_text())
@@ -208,6 +255,11 @@ def export_replay_bundle(run: Path, robot: str, output: Path) -> Path:
     # Match scoring: only null-stamped events outside the trial wall window
     # are discarded; an unmappable clock inside the window still fails closed.
     wall_lower, wall_upper = start.get("wall_s", -math.inf), end.get("wall_s", math.inf)
+    excluded = [
+        {"reason": "outside_trial_wall_window", "event": e}
+        for e in archived
+        if e["stamp"] is None and not wall_lower <= e["wall"] <= wall_upper
+    ]
     archived = [
         e
         for e in archived
@@ -216,7 +268,13 @@ def export_replay_bundle(run: Path, robot: str, output: Path) -> Path:
     pairs = []
     if (run / "trajectory.csv").exists():
         _, pairs = read_trajectory(run / "trajectory.csv")
-    events = replay_order(archived, wall_to_sim_strict(pairs))
+    ordered = replay_order(archived, wall_to_sim_strict(pairs))
+    excluded.extend(
+        {"reason": "after_common_recording_cutoff", "event": e}
+        for e in ordered
+        if e["sim_s"] > interval["end_s"]
+    )
+    events = [e for e in ordered if e["sim_s"] <= interval["end_s"]]
     scenarios = scenario_windows(events)
     sessions = list(
         dict.fromkeys(
@@ -245,6 +303,17 @@ def export_replay_bundle(run: Path, robot: str, output: Path) -> Path:
             "kind": "events",
         }
     )
+    tail = output / "events-outside-recording.jsonl"
+    with tail.open("w", encoding="utf-8") as sink:
+        for item in excluded:
+            sink.write(json.dumps(item, separators=(",", ":"), allow_nan=False) + "\n")
+    interval["excluded_events"] = {
+        "path": tail.name,
+        "sha256": sha256(tail),
+        "count": len(excluded),
+        "counts_by_reason": dict(Counter(item["reason"] for item in excluded)),
+        "counts_by_kind": dict(Counter(item["event"]["kind"] for item in excluded)),
+    }
     manifest = {
         "version": MANIFEST_VERSION,
         "run": run.resolve().name,
@@ -260,6 +329,7 @@ def export_replay_bundle(run: Path, robot: str, output: Path) -> Path:
             "topics": entry["topics"],
         },
         "scenarios": scenarios,
+        "recording_interval": interval,
         "git": {"swarmdeck": recorded.get("swarmdeck"), "mgg": None},
         "git_reasons": {
             "mgg": MGG_UNKNOWN,
