@@ -967,3 +967,58 @@ def test_peer_poses_keep_safety_reports_without_planner_body_publishers(
     assert drone.peer_heights["r0"] == pytest.approx(0.49)
     now[0] = 4.0
     assert drone.peer_poses_in_map() == {}
+
+
+def test_pose_publication_keeps_parked_peer_fresh_despite_transport_jitter():
+    """Exercise the real publication timer against the peer safety consumer."""
+    from adapters.peer_separation import PeerSeparationMonitor
+
+    now = [0.0]
+    queued, received, verdicts = [], {}, []
+    sent = [0]
+    peer = NS(
+        clock=lambda: now[0],
+        reported_at=math.inf,
+        exclusions_at=math.inf,
+        peer_pose_at=-math.inf,
+        arbiter=None,
+    )
+
+    def publish():
+        peer.peer_pose_at = now[0]
+        # Alternating transport delays reproduce gaps beyond a 0.6 s
+        # publication cycle without altering the monitor's freshness limit.
+        delay = 0.12 if sent[0] % 2 else 0.04
+        queued.append(now[0] + delay)
+        sent[0] += 1
+
+    peer.publish_peer_pose = publish
+    monitor = PeerSeparationMonitor(0.45, {"robot_3": 0.45}, robot_id="robot_2")
+    for step in range(501):
+        now[0] = step / 100
+        if step % 20 == 0:
+            PeerCoordinator.tick(peer)
+        while queued and queued[0] <= now[0] + 1e-9:
+            arrival = queued.pop(0)
+            received["robot_3"] = (0.0, 1.34, arrival)
+        if step % 5 == 0:
+            verdict = monitor.observe(
+                now[0],
+                {"x": 0.0, "y": 0.0},
+                received,
+                path=[(0.0, 0.0), (5.0, 0.0)],
+                certified_route=True,
+            )
+            if now[0] >= 1.0:
+                verdicts.append(verdict)
+    assert verdicts and all(verdict is None for verdict in verdicts)
+    # Losing fresh reports must still fence a departure beside a peer.
+    verdict = monitor.observe(
+        5.9,
+        {"x": 0.0, "y": 0.0},
+        received,
+        path=[(0.0, 0.0), (5.0, 0.0)],
+        certified_route=True,
+    )
+    assert verdict is not None
+    assert verdict.priority_wait_s is not None

@@ -471,7 +471,10 @@ class PeerCoordinator:
     def tick(self):
         if self.clock() - self.reported_at >= 1.0:
             self.report_progress()
-        if self.clock() - self.peer_pose_at >= 0.5:
+        # The exploration timer runs every 0.2 s. A 0.5 s period rounds
+        # up to 0.6 s before transport jitter, exhausting the safety
+        # monitor's 0.6 s freshness window even for a parked peer.
+        if self.clock() - self.peer_pose_at >= 0.2:
             self.publish_peer_pose()
         if self.clock() - self.exclusions_at >= 0.5:
             self.publish_exclusions()
