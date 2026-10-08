@@ -25,6 +25,7 @@ if str(REPO) not in sys.path:
 
 from adapters.exploration_telemetry import validate_event
 from tools.exploration_map_metrics import map_metrics, metric
+from tools.coverage_metrics import coverage_metrics, ground_area_per_robot_min
 from tools import sim_trial_metrics as trial_metrics
 
 IL3_WINDOW = tuple(
@@ -419,6 +420,7 @@ def _session_metrics(events, rows, all_rows, drones, maps, robot, *, legacy=Fals
     result = _empty_metrics()
     result.update(_trajectory_metrics(rows, max_gap=10 if legacy else 2, legacy=legacy))
     result.update(_execution(events, rows)[0])
+    result.update(coverage_metrics(events))
     result["timing"] = _timing(events)
     result["mesh"] = _mesh(events)
     plans = [e["payload"] for e in events if e["kind"] == "local_plan"]
@@ -1049,6 +1051,9 @@ def score_run(run: Path, *, evidence_mode: Literal["trial", "il3"] = "trial") ->
     aggregate = _empty_metrics()
     aggregate["timing"], aggregate["mesh"] = _timing(events), _mesh(events)
     aggregate["drone_lead"] = _lead(rows, drones)
+    aggregate["ground_area_m2_per_robot_min"] = ground_area_per_robot_min(
+        maps, [robot for robot in start.get("robots", []) if robot not in drones]
+    )
     architecture = start.get(
         "exploration_architecture",
         start.get("parameters", {}).get("exploration_architecture"),

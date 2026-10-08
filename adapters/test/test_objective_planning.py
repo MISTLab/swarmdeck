@@ -67,7 +67,10 @@ def authority(revision=3, component="component-a"):
 
 
 def response_for(request, path=None, status=Response.SUCCEEDED, reason=""):
-    path = path or [pose(0, 0), pose(request.goal.position.x, request.goal.position.y)]
+    path = path or [
+        pose(0, 0, request.goal.position.z),
+        pose(request.goal.position.x, request.goal.position.y, request.goal.position.z),
+    ]
     return NS(
         status=status,
         component_id=request.component_id,
@@ -1505,3 +1508,148 @@ def test_v2_goal_tolerance_comes_from_planning_config(monkeypatch):
         planner.claim_objective("navigate", {"x": 12.0, "y": 0.0})
     )
     assert executor.begin.call_args.kwargs["tolerance_m"] == 0.15
+
+
+def test_aerial_home_continues_more_than_two_legs_without_false_arrival(monkeypatch):
+    calls = []
+
+    def answer(request):
+        calls.append(request)
+        step = len(calls)
+        return response_for(
+            request,
+            [pose(step - 1, 0, 2), pose(step, 0, 2)],
+            status=6 if step < 4 else Response.SUCCEEDED,
+        )
+
+    bridge, planner, _ = rig(monkeypatch, answer)
+    bridge.flight_home_goal = lambda goal: goal
+    bridge.map_pose.return_value = dict(x=0, y=0, z=2)
+    assert planner.return_home(dict(x=4, y=0, z=2))
+    generation = bridge._goal_generation
+    for step in range(1, 4):
+        bridge.map_pose.return_value = dict(x=step, y=0, z=2)
+        bridge.nav_status = "succeeded"
+        assert (
+            planner.decorate_state(dict(nav_status="succeeded"))["nav_status"]
+            == "active"
+        )
+        planner.tick()
+        join_recovery(planner)
+        assert bridge._goal_generation == generation
+    assert len(calls) == 4
+    assert planner._departure_legs == 0
+    bridge.nav_status = "succeeded"
+    planner.tick()
+    assert (
+        planner.decorate_state(dict(nav_status="succeeded"))["nav_status"]
+        == "succeeded"
+    )
+    planner._continuation_deadline = 0
+    planner.tick()
+    assert bridge.nav_status == "succeeded"
+
+
+@pytest.mark.parametrize("problem", ["ground", "altitude", "unchanged", "deadline"])
+def test_aerial_home_continuation_rejects_invalid_execution_evidence(
+    monkeypatch, problem
+):
+    bridge, planner, _ = rig(
+        monkeypatch,
+        lambda request: response_for(request, [pose(0, 0, 2), pose(1, 0, 2)], status=6),
+    )
+    bridge.flight_home_goal = None if problem == "ground" else lambda goal: goal
+    bridge.map_pose.return_value = dict(x=0, y=0, z=2 if problem != "altitude" else 3)
+    accepted = planner.return_home(dict(x=4, y=0, z=2))
+    if problem in {"ground", "altitude"}:
+        assert not accepted
+        bridge.follow_path.assert_not_called()
+        return
+    assert accepted
+    if problem == "deadline":
+        planner._continuation_deadline = 0
+        planner.tick()
+        assert bridge.nav_status == "failed"
+        assert (
+            "deadline"
+            in planner.decorate_state(dict(nav_status="failed"))["nav_failure_reason"]
+        )
+    else:
+        planner._last_continuation_endpoint = (1, 0, 2)
+        outcome, reason, _ = planner._call_once(
+            "return_home", dict(x=4, y=0, z=2), bridge._goal_generation
+        )
+        assert outcome == "failed" and "repeats" in reason
+
+
+def test_aerial_home_final_route_cannot_finish_at_ground_level(monkeypatch):
+    bridge, planner, _ = rig(
+        monkeypatch,
+        lambda request: response_for(request, [pose(0, 0, 2), pose(4, 0, 0)]),
+    )
+    bridge.flight_home_goal = lambda goal: goal
+    assert not planner.return_home(dict(x=4, y=0, z=2))
+    bridge.follow_path.assert_not_called()
+
+
+def test_aerial_home_continuation_keeps_authority_and_cancel_fences(monkeypatch):
+    bridge, planner, client = rig(
+        monkeypatch,
+        lambda request: response_for(request, [pose(0, 0, 2), pose(1, 0, 2)], status=6),
+    )
+    bridge.flight_home_goal = lambda goal: goal
+    bridge.map_pose.return_value = dict(x=0, y=0, z=2)
+    assert planner.return_home(dict(x=4, y=0, z=2))
+    generation = bridge._goal_generation
+
+    def stale(request):
+        result = response_for(request, [pose(0, 0, 2), pose(1, 0, 2)], status=6)
+        result.geometry_revision = "b" * 64
+        return result
+
+    client.call_async.side_effect = lambda request: completed(stale(request))
+    outcome, _, _ = planner._call_once("return_home", dict(x=4, y=0, z=2), generation)
+    assert outcome == "stale"
+    bridge.cancel_goal()
+    bridge.nav_status = "succeeded"
+    before = bridge.follow_path.call_count
+    planner.tick()
+    assert bridge.follow_path.call_count == before
+
+
+@pytest.mark.parametrize("estimate", [float("nan"), float("inf"), -1, 0.5, True])
+def test_home_continuation_rejects_invalid_or_short_energy_estimate(
+    monkeypatch, estimate
+):
+    def answer(request):
+        response = response_for(request, [pose(0, 0, 2), pose(1, 0, 2)], status=6)
+        response.home_route_length_available = True
+        response.estimated_home_route_length_m = estimate
+        return response
+
+    bridge, planner, _ = rig(monkeypatch, answer)
+    bridge.flight_home_goal = lambda goal: goal
+    bridge.map_pose.return_value = dict(x=0, y=0, z=2)
+    assert not planner.return_home(dict(x=4, y=0, z=2))
+    bridge.follow_path.assert_not_called()
+
+
+def test_home_probe_keeps_full_energy_estimate_distinct_from_executable_prefix(
+    monkeypatch,
+):
+    def answer(request):
+        response = response_for(request, [pose(0, 0, 2), pose(1, 0, 2)], status=6)
+        response.home_route_length_available = True
+        response.estimated_home_route_length_m = 40.0
+        return response
+
+    bridge, planner, _ = rig(monkeypatch, answer)
+    bridge.flight_home_goal = lambda goal: goal
+    bridge.map_pose.return_value = dict(x=0, y=0, z=2)
+    planner.home = dict(x=4, y=0, z=2)
+    outcome, _, plan = planner.probe_home_route()
+    assert outcome == "continuation"
+    assert plan.objective_continuation
+    assert plan.poses[-1].x == 1
+    assert plan.estimated_home_route_length_m == 40
+    bridge.follow_path.assert_not_called()

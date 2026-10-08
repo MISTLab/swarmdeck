@@ -277,9 +277,11 @@ class RobotSpec:
     camera_x: float
     camera_z: float
     prox_x: float  # bumper scan, forward of base_link
-    # Highest vertical discontinuity the platform can intentionally traverse.
-    # Both simulator contact assistance and planners must use the same limit.
-    max_step_height: float = 0.15
+    # Highest vertical step the platform climbs in the simulator; planners
+    # must not exceed it. Bunker and Scout Mini take the default: their native
+    # Jolt bodies climb 0.05 m and stop at 0.06 m, at 0.3 and 0.6 m/s (the
+    # pose-changing step helper that lifted them over 0.15 m is gone).
+    max_step_height: float = 0.05
     # The highest thing on the robot's own back that the mapping lidar has to
     # see OVER, and how far it reaches from base_link. A multi-ring lidar sweeps
     # downwards as well as outwards, so a mount that clears the deck at zero

@@ -1068,11 +1068,10 @@ height before local sections are clipped. This avoids interpolating between
 different height conventions and inventing a step. Local terrain projection
 still resolves the floor as the robot approaches the destination.
 
-The ARGoS Jolt stand-ins are upright rigid bodies. SwarmDeck adds collision-checked
-step assistance for 0.15 m steps on Bunker/Scout and 0.30 m steps on Spot. It
-sweeps the complete body upward, forward, and down to supported static ground;
-ceilings, taller walls, other dynamic robots, and unsupported climbs are refused.
-This approximates step traversal, not wheel suspension or articulated leg dynamics.
+The ARGoS Jolt stand-ins are rigid bodies. Bunker and Scout climb what their
+native bodies climb, 0.05 m; the pose-changing step helper that lifted them over
+0.15 m was removed on 2026-10-07. Spot keeps its native bounded lift, planned to
+0.30 m. This is not wheel suspension or articulated leg dynamics.
 The low proximity obstacle band remains conservative so Spot can see Scout;
 automatic navigation may avoid some physically traversable low obstacles.
 
@@ -1150,8 +1149,7 @@ reverse exit capped at `reverse_exit_max_length` 6 m. MGG's `reach_distance`
 controller calls reached is one MGG takes as reached. `tests/deployment/test_mgg_launch.py`
 checks both.
 
-Regression checks include adapter/backend tests, `deploy/patches/argos/test_steps.cpp`
-against Jolt, and `adapters/test/ros/mgg_contract_smoke.py` against native PCI
+Regression checks include adapter/backend tests and `adapters/test/ros/mgg_contract_smoke.py` against native PCI
 in an isolated ROS domain with an inert navigation sink.
 
 Run the native PCI test without robot access:

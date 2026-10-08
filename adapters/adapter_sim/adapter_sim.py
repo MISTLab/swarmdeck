@@ -501,6 +501,9 @@ class RobotBridge(
             )
 
         self.path_client = ActionClient(node, FollowPath, f"/{robot_id}/follow_path")
+        from adapters.controller_goal_evidence import make_controller_goal_evidence
+
+        self._controller_goal_evidence = make_controller_goal_evidence(node, robot_id)
         self.pub_cmd = node.create_publisher(Twist, f"/{robot_id}/cmd_vel", 10)
         node.create_subscription(
             Twist, f"/{robot_id}/cmd_vel_adapter", self._on_nav_cmd_vel, 10
@@ -872,9 +875,13 @@ class RobotBridge(
             # A whole route is not a spliced local path: no prefix fence.
             self._local_fence = None
             self._hold_goal_motion()
+            from adapters.controller_goal_evidence import record_controller_goal
+
             try:
                 future = self.path_client.send_goal_async(request)
+                record_controller_goal(self, request, future, generation)
             except Exception as exc:
+                record_controller_goal(self, request, None, generation, error=exc)
                 self.node.get_logger().error(
                     f"[{self.id}] path submission failed: {exc}"
                 )
@@ -954,9 +961,13 @@ class RobotBridge(
             token = getattr(self, "_local_fence_token", 0)
             serial = getattr(self, "_splice_serial", 0) + 1
             self._splice_serial = serial
+            from adapters.controller_goal_evidence import record_controller_goal
+
             try:
                 future = self.path_client.send_goal_async(request)
+                record_controller_goal(self, request, future, generation, plan)
             except Exception as exc:
+                record_controller_goal(self, request, None, generation, plan, error=exc)
                 self.node.get_logger().error(
                     f"[{self.id}] local path submission failed: {exc}"
                 )
@@ -1184,7 +1195,7 @@ class RobotBridge(
         # physical elapsed time, regardless of host load or wall-clock delay.
         return ros_clock_seconds(self.node) or 0.0
 
-    def _local_motion_sample(self, frame):
+    def _local_motion_sample(self, frame, *, after=None):
         """The odom -> base_link position, its speed and age; None if stale.
 
         Ages count from each sample's stamp, so a late delivery is stale.
@@ -1201,7 +1212,11 @@ class RobotBridge(
         age = now - pose.stamp_s
         if not 0.0 <= age <= POSE_STALE_S:
             return None
+        if after is not None and pose.stamp_s <= after:
+            return None
         speed = getattr(self, "_local_speed", None)
+        if after is not None and (speed is None or speed.stamp_s <= after):
+            return None
         if speed is not None and 0.0 <= now - speed.stamp_s <= POSE_STALE_S:
             speed = speed.value[0]
         else:

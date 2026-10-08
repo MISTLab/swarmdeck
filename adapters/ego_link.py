@@ -40,6 +40,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import os
+import json
 from pathlib import Path
 import time
 
@@ -165,6 +166,8 @@ class OrderedEgoLink:
         self._sequences = sequences
         self._last_cancel = 0
         self._reset = False
+        self._attempt_outcome = None
+        self._consumed_attempt = None
         self.state: str | None = None
         self.command_sequence: int | None = None
         self.goal_sequence: int | None = None
@@ -176,6 +179,7 @@ class OrderedEgoLink:
         command, goal, state = command_state_fields(msg)
         if self.command_sequence is not None and command < self.command_sequence:
             self._reset = True
+            self._attempt_outcome = None
         self.command_sequence, self.goal_sequence, self.state = command, goal, state
 
     def take_session_reset(self) -> bool:
@@ -208,6 +212,7 @@ class OrderedEgoLink:
         return self._message(self._command_type.GOAL, pose)
 
     def publish_goal(self, prepared) -> OrderedGoal:
+        self._attempt_outcome = None
         self._publish(prepared)
         return OrderedGoal(prepared.sequence)
 
@@ -226,3 +231,54 @@ class OrderedEgoLink:
         return not (
             self._last_cancel > goal.sequence and self.cancel_applied(self._last_cancel)
         )
+
+    def on_attempt_outcome(self, msg) -> None:
+        """Store one explicit exhausted initial batch; state and event may arrive in either order."""
+        try:
+            event = json.loads(msg.data)
+        except (ValueError, TypeError, AttributeError):
+            return
+        if not isinstance(event, dict) or event.get("terminal") is not True:
+            return
+        if (
+            event.get("outcome") != "geometric_failure"
+            or event.get("reason") != "ego_initial_geometric_exhaustion"
+        ):
+            return
+        fields = (
+            "planner_epoch",
+            "attempt_sequence",
+            "command_sequence",
+            "goal_sequence",
+        )
+        if any(type(event.get(key)) is not int or event[key] <= 0 for key in fields):
+            return
+        if event["command_sequence"] != event["goal_sequence"]:
+            return
+        key = tuple(event[name] for name in fields)
+        if key != self._consumed_attempt:
+            self._attempt_outcome = event
+
+    def take_attempt_outcome(self, goal: OrderedGoal | None):
+        event = self._attempt_outcome
+        if event is None or goal is None:
+            return None
+        if event["goal_sequence"] != goal.sequence:
+            if event["goal_sequence"] < goal.sequence:
+                self._attempt_outcome = None
+            return None
+        if self.state != "PLANNING_FAILED" or not self.current(goal):
+            return None
+        if self.command_sequence != goal.sequence or self._last_cancel > goal.sequence:
+            return None
+        self._attempt_outcome = None
+        self._consumed_attempt = tuple(
+            event[name]
+            for name in (
+                "planner_epoch",
+                "attempt_sequence",
+                "command_sequence",
+                "goal_sequence",
+            )
+        )
+        return event

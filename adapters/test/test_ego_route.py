@@ -609,3 +609,10 @@ def test_the_lookahead_covers_braking_and_the_next_plans_latency():
     assert lookahead_distance_m(0.0) == pytest.approx(LOOKAHEAD_MARGIN_M)
     assert lookahead_distance_m(1.5) == pytest.approx(0.375 + 1.2 + 0.5)
     assert lookahead_distance_m(3.0) == pytest.approx(1.5 + 2.4 + 0.5)
+
+
+def test_failed_planning_state_near_goal_never_credits_arrival_or_next():
+    r = EgoRoute(((1.0, 0.0, 1.0),), "odom", 0.0)
+    r.observe(1.0, (0.0, 0.0, 1.0), "GEN_NEW_TRAJ")
+    assert r.observe(2.0, (1.0, 0.0, 1.0), "PLANNING_FAILED") == CONTINUE
+    assert r.observe(100.0, (1.0, 0.0, 1.0), "PLANNING_FAILED") == CONTINUE

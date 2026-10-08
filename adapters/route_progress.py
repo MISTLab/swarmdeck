@@ -93,11 +93,17 @@ def route_points(path) -> tuple[tuple[float, float], ...]:
     return tuple(points)
 
 
+class AmbiguousRouteProgress(RuntimeError):
+    """The nearest projection would leave the established local branch."""
+
+
 def advance_route_progress(
     points,
     pose,
     previous: RouteProgress | None = None,
     window_m: float = SEARCH_WINDOW_M,
+    *,
+    reject_ambiguous: bool = False,
 ) -> RouteProgress | None:
     """Monotone progress of ``pose`` along ``points``.
 
@@ -107,7 +113,10 @@ def advance_route_progress(
     length it reached, and a route that starts behind the robot is joined at
     the robot's actual position rather than at the route's first pose. Ties
     prefer the earlier segment. Returns ``None`` for a route with fewer than
-    two distinct points or an unusable pose.
+    two distinct points or an unusable pose. With reject_ambiguous enabled,
+    a nearest point beyond the first local distance minimum raises
+    AmbiguousRouteProgress: geometry cannot distinguish a return near the
+    previous branch from genuine sparse travel around the bend.
     """
     position = _xy(pose)
     count = len(points)
@@ -123,6 +132,7 @@ def advance_route_progress(
     floor = min(max(0.0, floor), cumulative[-1])
     ceiling = floor + max(0.0, float(window_m))
     best: tuple[float, float, int] | None = None
+    first_branch_end = None
     for index in range(previous.index if previous is not None else 0, count - 1):
         start = cumulative[index]
         if start > ceiling:
@@ -138,11 +148,21 @@ def advance_route_progress(
         fraction = (arc - start) / length
         px, py = ax + fraction * (bx - ax), ay + fraction * (by - ay)
         offset = math.hypot(x - px, y - py)
+        if (
+            reject_ambiguous
+            and previous is not None
+            and best is not None
+            and first_branch_end is None
+            and offset > best[0] + 1e-9
+        ):
+            first_branch_end = best[2]
         if best is None or offset < best[0] - 1e-9:
             best = (offset, arc, index)
     if best is None:
         return previous
     offset, arc, index = best
+    if reject_ambiguous and first_branch_end is not None and index > first_branch_end:
+        raise AmbiguousRouteProgress("ambiguous route progress")
     return RouteProgress(index=index, distance_m=max(floor, arc), offset_m=offset)
 
 

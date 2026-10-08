@@ -21,7 +21,9 @@ def make_mission(root, age_s, robot="robot_0"):
     marker = peer / "status.json"
     marker.write_text("{}")
     stamp = time.time() - age_s
-    os.utime(marker, (stamp, stamp))
+    # Recency includes directories, so age the entire fixture consistently.
+    for path in (marker, peer, peer.parent):
+        os.utime(path, (stamp, stamp))
     return mission
 
 

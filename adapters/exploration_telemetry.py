@@ -151,6 +151,10 @@ def validate_event(event: dict) -> dict:
                 isinstance(payload["pose"], (dict, list)) and bool(payload["pose"]),
                 "invalid pose",
             )
+    elif kind == "coverage_progress":
+        from adapters.coverage_events import validate_coverage_payload
+
+        validate_coverage_payload(payload)
     elif kind == "goal":
         _require(
             {"goal_id", "phase", "reason"} <= payload.keys(), "missing goal fields"

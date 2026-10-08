@@ -3,7 +3,6 @@
 import math
 import re
 import importlib.util
-import runpy
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -183,14 +182,22 @@ def test_sim_fleet_models_the_selected_lidar_fov(launch_module, monkeypatch, tmp
         2.0,
         4.0,
     ]
-    physics = runpy.run_path(str(repo / "deploy/patches/argos/apply_steps.py"))[
-        "STEP_LIMITS"
-    ]
+    # The native Jolt Bunker and Scout Mini climb 0.05 m and stop at 0.06 m
+    # (_lanes/p1-qualification-20261007/native-step-limit); the pose-changing
+    # step helper is gone. MGG's 0.2 m voxels cannot resolve that, so its step
+    # tolerance and its collision sweep stay where the map puts them.
+    from swarmdeck_sim.scenario.spawn_fleet import robot_spec
+
+    assert robot_spec("bunker").max_step_height == 0.05
+    assert robot_spec("scout_mini").max_step_height == 0.05
     assert [params["PlanningParams.max_step_height"] for params in overrides[:2]] == [
-        physics[platform] for platform in ("bunker", "scout-mini")
+        0.15,
+        0.15,
     ]
-    # Native CJoltSpotModel::MAX_STEP_HEIGHT is 0.35 m; Spot no longer uses
-    # the pose-changing deployment helper. Planning must not exceed physics.
+    assert [params["PlanningParams.max_ground_height"] for params in overrides] == (
+        pytest.approx([0.2 + 0.15 + 0.175, 0.1225 + 0.15 + 0.175, 0.5 + 0.30 + 0.175])
+    )
+    # Native CJoltSpotModel::MAX_STEP_HEIGHT is 0.35 m.
     native_spot_step_limit = 0.35
     assert overrides[2]["PlanningParams.max_step_height"] <= native_spot_step_limit
 
@@ -1479,3 +1486,91 @@ def test_selector_mgg_image_packages_ego_route():
     compose = (repo / "deploy/compose/docker-compose.yml").read_text()
     mgg = compose.split("\n  mgg:\n", 1)[1].split("\n  drone:\n", 1)[0]
     assert "../../adapters/ego_route.py:/app/adapters/ego_route.py:ro" in mgg
+
+
+@pytest.mark.parametrize(
+    "platform,expected",
+    [
+        ("bunker", 0),
+        ("agilex_bunker", 0),
+        ("botman", 0),
+        ("aslan", 0),
+        ("scout_mini", 1),
+        ("spot", 2),
+        ("boston_dynamics_spot", 2),
+        ("drone", 3),
+    ],
+)
+def test_coverage_type_uses_actual_platform_not_ground_category(
+    launch_module, platform, expected
+):
+    assert launch_module.coverage_type_for_platform(platform) == expected
+
+
+def test_unknown_coverage_platform_is_not_silently_bunker(launch_module):
+    for platform in (None, "", "ground", "generic", "unknown"):
+        with pytest.raises(ValueError, match="Unsupported coverage robot platform"):
+            launch_module.coverage_type_for_platform(platform)
+    assert "RobotParams.coverage_type" not in _planner_overrides(launch_module)
+
+
+def test_mixed_fleet_wires_distinct_coverage_types(
+    launch_module, monkeypatch, tmp_path
+):
+    repo = Path(__file__).parents[2]
+    monkeypatch.syspath_prepend(str(repo / "adapters/protocol"))
+    monkeypatch.syspath_prepend(str(repo / "swarmdeck_ros/src"))
+    config = tmp_path / "coverage_fleet.yaml"
+    config.write_text("""exploration_architecture: v2
+fleet:
+  robot_count: 4
+  robot_type: bunker
+  robot_types:
+    robot_1: scout_mini
+    robot_2: spot
+    robot_3: drone
+  lidar:
+    profile: vlp16
+""")
+    monkeypatch.setenv("SWARMDECK_CONFIG", str(config))
+    spec = importlib.util.spec_from_file_location(
+        "coverage_fleet", repo / "deploy/mgg/fleet.launch.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    nodes = module.generate_launch_description()
+    planners = _executables(nodes, "mggplanner_node")
+    assert [p.parameters[-1]["RobotParams.coverage_type"] for p in planners] == [
+        0,
+        1,
+        2,
+        3,
+    ]
+    locals_ = _executables(nodes, "mgg_local_planner_node")
+    assert [p.parameters[-2]["RobotParams.coverage_type"] for p in locals_] == [0, 1, 2]
+
+
+@pytest.mark.parametrize(
+    "config_name,expected", [("bunker", 0), ("aslan_bunker", 0), ("spot", 2)]
+)
+def test_hardware_launch_wires_coverage_type_from_real_config(
+    launch_module, monkeypatch, config_name, expected
+):
+    repo = Path(__file__).parents[2]
+    spec = importlib.util.spec_from_file_location(
+        "coverage_hardware", repo / "deploy/mgg/hardware.launch.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setenv(
+        "SWARMDECK_ROBOT_CONFIG",
+        str(repo / f"adapters/adapter_ros2/config/{config_name}.yaml"),
+    )
+    monkeypatch.setenv("SWARMDECK_ROBOT_ID", "platform_0")
+    nodes = module.generate_launch_description()
+    assert (
+        _executables(nodes, "mggplanner_node")[0].parameters[-1][
+            "RobotParams.coverage_type"
+        ]
+        == expected
+    )

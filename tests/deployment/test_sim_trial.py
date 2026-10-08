@@ -2055,7 +2055,7 @@ def test_run_trial_records_states_and_launches_drones_before_explore(
         fleet_robot("robot_4", "landed"),
     ]
     trial.clock = lambda: {
-        "sim_s": 10.0,
+        "sim_s": 310.0 if "gui:start" in calls else 10.0,
         "robots": {r: [10.0, r, 0.0, 0.0, 0.0, 0.0] for r in trial.robots},
     }
     trial.snapshot = lambda name, keep_grids=False: calls.append(f"snapshot:{name}")
@@ -2063,6 +2063,9 @@ def test_run_trial_records_states_and_launches_drones_before_explore(
     trial.gui = lambda action, log, robots=None: calls.append(f"gui:{action}")
 
     def explore(start_sim):
+        # Five minutes of simulated preparation/takeoff do not consume
+        # any of the requested exploration duration.
+        assert start_sim == 310.0
         calls.append("explore")
         (trial.run / "end.json").write_text(json.dumps({"sim_s": 1210.0}))
 
@@ -2075,6 +2078,8 @@ def test_run_trial_records_states_and_launches_drones_before_explore(
     takeoff = ("takeoff", ["robot_4"])
     assert calls.index("states") < calls.index(takeoff) < calls.index("gui:start")
     start = json.loads((trial.run / "start.json").read_text())
+    assert start["sim_s"] == 10.0  # parked calibration stays immutable
+    assert start["exploration_start_sim_s"] == 310.0
     assert start["drones"] == ["robot_4"]
     assert start["exploration_architecture"] == architecture
     # The drones come from the parked fleet state it read for calibration.
@@ -2493,3 +2498,18 @@ def test_describe_stack_resolves_scenario_without_host_yaml(
         parameters = trial.describe_stack()
         assert parameters["exploration_architecture"] == expected
         assert trial.architecture == architecture_from_config(config) == expected
+
+
+@pytest.mark.parametrize(
+    "explicit,architecture,enabled",
+    [
+        (None, "v2", True),
+        (None, "legacy", False),
+        (False, "v2", False),
+        (True, "legacy", True),
+    ],
+)
+def test_controller_capture_and_raw_replay_share_explicit_recording_policy(
+    explicit, architecture, enabled
+):
+    assert sim_trial.replay_recording_enabled(explicit, architecture) is enabled

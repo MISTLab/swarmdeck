@@ -8,7 +8,7 @@ def test_drone_paths_may_climb_and_descend_freely(sim_module):
     assert limits["max_inclination_rad"] == math.pi / 2.0
     ground = sim_module.planning_limits("scout_mini")
     assert ground["max_inclination_rad"] == math.radians(30.0)
-    assert ground["planar_tolerance_m"] == 0.15
+    assert ground["planar_tolerance_m"] == 0.05
 
 
 def test_the_tilt_guard_is_off_for_the_drone(sim_module):

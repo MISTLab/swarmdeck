@@ -40,6 +40,7 @@ import time
 
 from adapters.route_progress import (
     SEARCH_WINDOW_M,
+    AmbiguousRouteProgress,
     RouteProgress,
     advance_route_progress,
 )
@@ -218,10 +219,48 @@ class LocalMotionFence:
     def armed(self) -> bool:
         return self.path is not None and not self.invalidated
 
+    def _extension_progress(self, session_id, path):
+        """Translate only the currently armed parent's exact retained branch."""
+        from adapters.local_path import EXTEND
+
+        old, progress = self.path, self._progress
+        if (
+            old is None
+            or progress is None
+            or self.invalidated
+            or path.kind != EXTEND
+            or session_id != self.session_id
+            or path.session_id != old.session_id
+            or path.epoch != old.epoch
+            or path.extends_sequence_id != old.sequence_id
+            or path.sequence_id <= old.sequence_id
+            or path.plan.frame_id != old.plan.frame_id
+        ):
+            return None
+        size = path.prefix_length
+        matches = []
+        for start in range(len(old.poses) - size + 1):
+            end = start + size
+            if (
+                start <= progress.index < end - 1
+                and old.poses[start:end] == path.poses[:size]
+                and old.reverse[start:end] == path.reverse[:size]
+                and self._spatial[end - 1] + 1e-9 >= self.boundary_m
+            ):
+                matches.append(
+                    RouteProgress(
+                        progress.index - start,
+                        progress.distance_m - self._planar[start],
+                        progress.offset_m,
+                    )
+                )
+        return matches[0] if len(matches) == 1 else None
+
     def arm(self, session_id: str, path) -> None:
         """Bound motion by ``path``, the one the controller now executes."""
         if not session_id or getattr(path, "session_id", None) != session_id:
             raise ValueError("the path belongs to another session")
+        transferred = self._extension_progress(session_id, path)
         if not self.armed or session_id != self.session_id:
             self.last_output = None
         poses = tuple(path.poses)
@@ -239,7 +278,7 @@ class LocalMotionFence:
             self.boundary_m = min(self.boundary_m, self._spatial[-1])
         self.invalidated = False
         self._missed_counted = False
-        self._progress = None
+        self._progress = transferred
 
     def invalidate(self) -> None:
         self.invalidated = True
@@ -255,7 +294,7 @@ class LocalMotionFence:
         if self._progress is None:
             window = max(window, self._planar[-1])
         progress = advance_route_progress(
-            self._points, robot_xy, self._progress, window
+            self._points, robot_xy, self._progress, window, reject_ambiguous=True
         )
         if progress is None:
             return None
@@ -372,11 +411,23 @@ def _warn(bridge, message: str) -> None:
 
 
 def _fence_inputs(bridge, fence):
+    if not fence.armed:
+        return None, None
     sample = bridge._local_motion_sample(fence.path.plan.frame_id)
     if sample is None:
         return None, None
     xy, speed, age = sample
-    progress = fence.observe(xy)
+    try:
+        progress = fence.observe(xy)
+    except AmbiguousRouteProgress:
+        # The caller owns the goal lock; cancel before any relay publication.
+        fence.invalidate()
+        executor = getattr(bridge, "local_executor", None)
+        if executor is not None and executor.session_id == fence.session_id:
+            executor.progress_ambiguous()
+        elif executor is None:
+            bridge.fence_local_motion("ambiguous route progress")
+        return None, speed
     if progress is None:
         return None, speed
     if speed is not None:

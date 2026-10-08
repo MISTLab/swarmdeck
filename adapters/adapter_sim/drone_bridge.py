@@ -731,6 +731,19 @@ class DroneBridge(RobotBridge):
                     reliability=ReliabilityPolicy.RELIABLE,
                 ),
             )
+            node.create_subscription(
+                String,
+                f"{ns}/ego/planning/attempt_outcome",
+                self._on_ego_attempt_outcome,
+                QoSProfile(
+                    depth=10,
+                    durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                    reliability=ReliabilityPolicy.RELIABLE,
+                ),
+            )
+            self._coverage_drone_attempt_pub = node.create_publisher(
+                String, f"{ns}/mgg/coverage_drone_attempt", 10
+            )
             return link
         goal = node.create_publisher(PoseStamped, f"{ns}/ego/goal", 10)
         cancel = node.create_publisher(Empty, f"{ns}/ego/cancel", 10)
@@ -888,6 +901,10 @@ class DroneBridge(RobotBridge):
                 return
             link.on_fsm_state(msg.data)
             self._ego_state = link.state
+
+    def _on_ego_attempt_outcome(self, msg) -> None:
+        with self._ego_fence():
+            self.ego_link.on_attempt_outcome(msg)
 
     def _on_command_state(self, msg) -> None:
         with self._ego_fence():
@@ -2450,11 +2467,57 @@ class DroneBridge(RobotBridge):
                 if outcome == "ready"
                 else None
             )
+            if outcome == "continuation":
+                estimate = getattr(route, "estimated_home_route_length_m", None)
+                if (
+                    type(estimate) in (int, float)
+                    and math.isfinite(estimate)
+                    and estimate >= 0
+                ):
+                    # Only length is known for the unflown trail. Price all
+                    # of it at the slowest flight speed, rather than inventing
+                    # a cruise-only certificate or underpricing a vertical shaft.
+                    self._home_route_m = (
+                        estimate
+                        * config.cruise_mps
+                        / min(config.cruise_mps, config.climb_mps, config.descent_mps)
+                    )
 
         self._home_probe = threading.Thread(target=run, daemon=True)
         self._home_probe.start()
 
     # ---------------------------------------------------- route execution
+
+    def _report_coverage_wall_refusal(self, plan, captured):
+        """Report only a current, identified proposal refused by known walls.
+
+        This is a temporary coverage cooldown, never an EGO planning attempt.
+        The caller holds the goal lock and has checked all submission fences.
+        """
+        identity = tuple(
+            getattr(plan, key, "") for key in ("session_id", "request_id", "goal_id")
+        )
+        publisher = getattr(self, "_coverage_drone_attempt_pub", None)
+        if self._pending_occupied_start():
+            return
+        if (
+            not getattr(getattr(self, "exploration", None), "identified", False)
+            or not all(identity)
+            or publisher is None
+        ):
+            return
+        with self._ego_fence():
+            health = getattr(self, "ego_health", None)
+            if health is not None and (
+                health._down(time.monotonic()) is not None
+                or health.generation != captured
+            ):
+                return
+            event = dict(zip(("session_id", "request_id", "goal_id"), identity))
+            event.update(terminal=False, reason="adapter_preflight_wall_refusal")
+            message = String()
+            message.data = json.dumps(event, separators=(",", ":"))
+            publisher.publish(message)
 
     def follow_path(
         self,
@@ -2495,6 +2558,7 @@ class DroneBridge(RobotBridge):
                 self._record_wall_refusal(
                     self._point_along(path, crossing), "narrow free run"
                 )
+        known_wall_refusal = objective == "explore" and unflown is not None
         selector_wall_refused = (
             objective == "explore"
             and getattr(getattr(self, "exploration", None), "identified", False)
@@ -2510,7 +2574,11 @@ class DroneBridge(RobotBridge):
             low, high = self.flight_config.height_band_m
             if refusal is None and high - low < MIN_SCOUT_BAND_WIDTH_M - 1e-9:
                 refusal = "insufficient band margin for scouting"
-            else:
+            elif not getattr(getattr(self, "exploration", None), "identified", False):
+                # Legacy routes need adapter altitude placement. Identified v2
+                # endpoints already carry observed-ground band/dwell admission;
+                # changing their height would discard that geometry certificate.
+                # EGO still checks its own map and flight band before flight.
                 clamp = self._band_clamp
                 waypoints = (*waypoints[:-1], clamp(waypoints[-1]))
         # Every goal a metre from the walls seen (Step 9: 0.7 m hit the wall).
@@ -2558,6 +2626,7 @@ class DroneBridge(RobotBridge):
                 ):
                     return None
             connector_refusal = None
+            connection_wall_refused = False
             if objective == "explore":
                 # Planning and reservation settle happen while the drone
                 # moves. Validate the connection to the first actual EGO
@@ -2575,6 +2644,7 @@ class DroneBridge(RobotBridge):
                     touch_m=self.flight_config.pass_clearance_m,
                 )
                 if crossing is not None:
+                    connection_wall_refused = True
                     connector_refusal = (
                         "live connection violates departure/clearance budget"
                     )
@@ -2593,6 +2663,19 @@ class DroneBridge(RobotBridge):
                     why = "it ends where the route under way ends"
                     counter = "continuations_same_target"
                 if why is not None:
+                    # A refused continuation is not dispatched: never invoke a
+                    # dispatch callback only to report feedback. The normal
+                    # lookahead caller supplies no such callback.
+                    if (
+                        refusal is None
+                        and pre_submit is None
+                        and (
+                            known_wall_refusal
+                            or clearance_refused
+                            or (unflown is None and connection_wall_refused)
+                        )
+                    ):
+                        self._report_coverage_wall_refusal(plan, captured)
                     if selector_wall_refused and why == unflown:
                         self._record_failed_site(
                             original_endpoint, FAILED_SITE_REACH_M, plan.frame_id
@@ -2609,6 +2692,7 @@ class DroneBridge(RobotBridge):
                     )
                     return False
             if connector_refusal is not None and unflown is None:
+                known_wall_refusal = connection_wall_refused
                 unflown = "route refused before flight: " + connector_refusal
             if refusal is not None:
                 self.goal = None
@@ -2622,6 +2706,10 @@ class DroneBridge(RobotBridge):
                 self._cancel_nav()
             generation = self._goal_generation
             if unflown is not None:
+                if expected_generation is not None and (
+                    known_wall_refusal or clearance_refused
+                ):
+                    self._report_coverage_wall_refusal(plan, captured)
                 if selector_wall_refused:
                     self._record_failed_site(
                         original_endpoint, FAILED_SITE_REACH_M, plan.frame_id
@@ -2687,6 +2775,13 @@ class DroneBridge(RobotBridge):
             self._goal_handle = route
             self._route_objective = objective
             self._route_ego_generation = captured
+            identity = tuple(
+                getattr(plan, key, "")
+                for key in ("session_id", "request_id", "goal_id")
+            )
+            self._route_coverage_identity = (
+                identity if objective == "explore" and all(identity) else None
+            )
             final = plan.poses[-1]
             self.goal = {
                 "x": final.x,
@@ -2784,6 +2879,17 @@ class DroneBridge(RobotBridge):
             point, reach, frame, OCCUPIED_START_BAN_S
         ):
             self._route_counters["failed_sites"] += 1
+            self._failed_site_progress_origin = self._scouting_progress_pose()
+
+    def _scouting_progress_pose(self):
+        now = time.monotonic()
+        if self._odom_at is None or not 0.0 <= now - self._odom_at <= ODOMETRY_STALE_S:
+            return None
+        pose = self.map_pose()
+        x, y = pose.get("x"), pose.get("y")
+        if x is None or y is None or not math.isfinite(x) or not math.isfinite(y):
+            return None
+        return self.navigation_frame.lstrip("/"), x, y
 
     def _occupied_start_refusal(self, waypoints, path) -> str | None:
         """Why a scouting route may not be flown so soon after an occupied
@@ -3086,6 +3192,43 @@ class DroneBridge(RobotBridge):
                 # sent again; the flight tick drops it.
                 return
             generation = self._goal_generation
+            terminal = None
+            if isinstance(getattr(self, "ego_link", None), OrderedEgoLink):
+                with self._ego_fence():
+                    valid = health is None or (
+                        health._down(now) is None
+                        and health.generation
+                        == getattr(self, "_route_ego_generation", None)
+                    )
+                    take = getattr(
+                        getattr(self, "ego_link", None), "take_attempt_outcome", None
+                    )
+                    if valid and take is not None:
+                        terminal = take(getattr(self, "_ego_goal", None))
+                    identity = getattr(self, "_route_coverage_identity", None)
+                    publisher = getattr(self, "_coverage_drone_attempt_pub", None)
+                    if (
+                        terminal is not None
+                        and identity is not None
+                        and publisher is not None
+                    ):
+                        event = dict(
+                            zip(("session_id", "request_id", "goal_id"), identity)
+                        )
+                        event.update(
+                            terminal=True,
+                            reason=terminal["reason"],
+                            planner_epoch=terminal["planner_epoch"],
+                            attempt_sequence=terminal["attempt_sequence"],
+                            ego_command_sequence=terminal["command_sequence"],
+                            ego_goal_sequence=terminal["goal_sequence"],
+                        )
+                        message = String()
+                        message.data = json.dumps(event, separators=(",", ":"))
+                        publisher.publish(message)
+            if terminal is not None:
+                self._finish_route("failed", generation, terminal["reason"])
+                return
             # A retreat under way (owned by its goal generation) goes on; a
             # new one starts only on an OCCUPIED_START that is this goal's
             # (review r0 I5: a stale one for the previous goal cancelled
@@ -3285,6 +3428,13 @@ class DroneBridge(RobotBridge):
             return
         objective = self._route_objective
         route = self._goal_handle
+        displayed = getattr(self, "_follow_path_display", None)
+        home_continuation = (
+            objective == "return_home"
+            and displayed is not None
+            and displayed[0] == generation
+            and getattr(displayed[1], "objective_continuation", False) is True
+        )
         if (
             status == "failed"
             and objective == "explore"
@@ -3313,6 +3463,7 @@ class DroneBridge(RobotBridge):
         )
         self._goal_handle = None
         self._route_objective = None
+        self._route_coverage_identity = None
         self.goal = None
         self.planned_path = []
         self.nav_status, self.mode = status, "idle"
@@ -3327,7 +3478,9 @@ class DroneBridge(RobotBridge):
             exploration.controller_finished()
         if status == "succeeded" and objective == "explore":
             self._scouting_progressed()
-        if objective == "return_home":
+        if objective == "return_home" and not (
+            status == "succeeded" and home_continuation
+        ):
             self._return_generation = None
             inputs = self._flight_inputs(time.monotonic())
             x, y, z, _yaw = inputs.pose
@@ -3349,7 +3502,20 @@ class DroneBridge(RobotBridge):
         if policy is not None:
             policy.progressed()
         self._occupied_start_ban = None
-        shared_scouting_exclusions(self).clear_failed_sites()
+        # Arrival tolerance and lookahead can report success without moving.
+        # Retire refusal memory only after observed XY progress from the latest
+        # refusal; otherwise its existing bounded TTL remains in force.
+        origin = getattr(self, "_failed_site_progress_origin", None)
+        current = self._scouting_progress_pose()
+        if (
+            origin is not None
+            and current is not None
+            and origin[0] == current[0]
+            and math.hypot(current[1] - origin[1], current[2] - origin[2])
+            >= FAILED_SITE_REACH_M
+        ):
+            shared_scouting_exclusions(self).clear_failed_sites()
+            self._failed_site_progress_origin = None
 
     def _fail_route_progress(self, generation: int, reason: str) -> bool:
         with self._goal_lock:

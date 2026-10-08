@@ -763,3 +763,28 @@ def test_export_rejects_unverifiable_recording_cutoff(tmp_path, fault):
     with pytest.raises(ValueError, match="recording cutoff"):
         export_replay_bundle(run, "robot_0", tmp_path / "bundle")
     assert not (tmp_path / "bundle").exists()
+
+
+def test_ground_controller_workload_topics_are_recorded_without_aerial_pollution():
+    required = {
+        "cmd_vel_nav",
+        "cmd_vel_adapter",
+        "cmd_vel",
+        "nav_scan",
+        "nav_proximity_scan",
+        "mgg/local_planner/traversability",
+        "local_costmap/costmap",
+        "local_costmap/costmap_updates",
+        "local_costmap/costmap_raw",
+        "local_costmap/costmap_raw_updates",
+        "local_costmap/published_footprint",
+        "follow_path/_action/status",
+        "follow_path/_action/feedback",
+        "plan",
+    }
+    ground = set(replay_topics("robot_0", False))
+    aerial = set(replay_topics("robot_4", True))
+    assert {"/robot_0/" + name for name in required} <= ground
+    assert not {"/robot_4/" + name for name in required} & aerial
+    # The unsmoothed topic is the launch's real remap, not an invented alias.
+    assert "/robot_0/cmd_vel_nav2" not in ground

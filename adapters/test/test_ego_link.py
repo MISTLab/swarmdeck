@@ -247,3 +247,66 @@ def test_a_failed_watermark_write_reserves_nothing(tmp_path, monkeypatch):
     assert not path.exists()
     assert store.take() == 100  # reserved now, by a write that succeeded
     assert calls == ["110", "110"] and path.read_text() == "110"
+
+
+@pytest.mark.parametrize("event_first", [False, True])
+def test_explicit_terminal_attempt_requires_failed_state_and_exact_goal(event_first):
+    import json
+
+    link, _ = ordered()
+    goal = link.send_goal("admitted")
+    event = dict(
+        planner_epoch=9,
+        attempt_sequence=1,
+        command_sequence=goal.sequence,
+        goal_sequence=goal.sequence,
+        terminal=True,
+        outcome="geometric_failure",
+        reason="ego_initial_geometric_exhaustion",
+    )
+    if event_first:
+        link.on_attempt_outcome(NS(data=json.dumps(event)))
+        assert link.take_attempt_outcome(goal) is None
+    link.on_command_state(state(goal.sequence, goal.sequence, "PLANNING_FAILED"))
+    if not event_first:
+        assert link.take_attempt_outcome(goal) is None
+        link.on_attempt_outcome(NS(data=json.dumps(event)))
+    assert link.take_attempt_outcome(goal) == event
+    link.on_attempt_outcome(NS(data=json.dumps(event)))
+    assert link.take_attempt_outcome(goal) is None
+    newer = link.send_goal("new admission")
+    link.on_attempt_outcome(NS(data=json.dumps(event)))
+    link.on_command_state(state(newer.sequence, newer.sequence, "PLANNING_FAILED"))
+    assert link.take_attempt_outcome(newer) is None
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(terminal=False),
+        dict(outcome="budget"),
+        dict(outcome="unknown"),
+        dict(planner_epoch=True),
+        dict(attempt_sequence=0),
+        dict(command_sequence=99),
+        dict(reason="timeout"),
+    ],
+)
+def test_incomplete_or_malformed_outcome_never_retires_goal(change):
+    import json
+
+    link, _ = ordered()
+    goal = link.send_goal("admitted")
+    event = dict(
+        planner_epoch=9,
+        attempt_sequence=1,
+        command_sequence=goal.sequence,
+        goal_sequence=goal.sequence,
+        terminal=True,
+        outcome="geometric_failure",
+        reason="ego_initial_geometric_exhaustion",
+    )
+    event.update(change)
+    link.on_command_state(state(goal.sequence, goal.sequence, "PLANNING_FAILED"))
+    link.on_attempt_outcome(NS(data=json.dumps(event)))
+    assert link.take_attempt_outcome(goal) is None

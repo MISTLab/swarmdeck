@@ -1484,7 +1484,7 @@ class HardwareBridge(
             time.monotonic(),
         )
 
-    def _local_motion_sample(self, frame):
+    def _local_motion_sample(self, frame, *, after=None):
         """The odometry position in ``frame``, its speed and age; None if stale.
 
         Local paths are planned in the odometry frame, so the odometry topic
@@ -1505,6 +1505,8 @@ class HardwareBridge(
         if pose is None:
             return None
         age = time.monotonic() - pose.measured_at
+        if after is not None and pose.measured_at <= after:
+            return None
         if age > POSE_STALE_S:
             return None
         x, y, speed = pose.value

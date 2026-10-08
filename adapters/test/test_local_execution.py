@@ -986,3 +986,109 @@ def test_explore_route_events_once_per_guidance_target(local_rig):
         (routes[0][0], "accepted"),
         (routes[0][0], "accepted"),
     ]
+
+
+@pytest.mark.parametrize(
+    "robot_type, old, new",
+    [
+        ("bunker", (-5.5, -1.5, 1.1), (-5.5, -1.5, 1.7)),
+        ("spot", (0.5, 5.1, 0.9), (0.5, 5.1, 1.3)),
+    ],
+)
+def test_ground_guidance_height_hint_keeps_route_and_recovery_budget(
+    local_rig, robot_type, old, new
+):
+    # Closed runtime23 robot0@105s and robot3@177s: only the global free
+    # representative's height changed. Native LocalPlanner reprojects the
+    # target at the same XY onto its current observed ground.
+    from adapters.exploration_telemetry import capture_events
+
+    bridge, executor, _ = local_rig
+    bridge.robot_type = robot_type
+    received = []
+    executor.on_guidance_changed = received.append
+
+    def guidance(sequence, point):
+        return NS(
+            session_id=executor.session_id,
+            sequence_id=sequence,
+            kind=1,
+            header=NS(frame_id="map"),
+            target=NS(x=point[0], y=point[1], z=point[2]),
+            route=[NS(x=point[0], y=point[1], z=point[2])],
+        )
+
+    with capture_events() as events:
+        begin(local_rig, "EXPLORE")
+        first = guidance(1, old)
+        executor.on_guidance(first)
+        route_id = executor.route_id
+        executor._retry_count = 2
+        executor._peer_consecutive = 1
+        executor._peer_total = 3
+        successor = guidance(2, new)
+        executor.on_guidance(successor)
+        assert executor.route_id == route_id
+        assert executor._retry_count == 2
+        assert (executor._peer_consecutive, executor._peer_total) == (1, 3)
+        # The original XYZ guidance is delivered intact; no geometric rewrite.
+        assert received == [first, successor]
+        assert successor.target.z == new[2]
+        assert successor.route[0].z == new[2]
+        assert executor.events.flush()
+        phases = [e["payload"]["phase"] for e in events if e["kind"] == "local_exec"]
+        assert phases == ["started"]
+        moved = guidance(3, (new[0] + 0.2, new[1], new[2]))
+        executor.on_guidance(moved)
+        assert executor.route_id != route_id
+        assert executor._retry_count == executor._peer_total == 0
+        executor.end("stop")
+        assert executor.events.flush()
+    assert [e["payload"]["phase"] for e in events if e["kind"] == "local_exec"] == [
+        "started",
+        "cancelled",
+        "started",
+        "cancelled",
+    ]
+
+
+@pytest.mark.parametrize("robot_type", ["drone", "iridia_drone"])
+def test_aerial_guidance_height_change_is_still_a_new_target(local_rig, robot_type):
+    bridge, executor, _ = local_rig
+    bridge.robot_type = robot_type
+    begin(local_rig, "EXPLORE")
+    for sequence, height in [(1, 1.1), (2, 1.7)]:
+        executor.on_guidance(
+            NS(
+                session_id=executor.session_id,
+                sequence_id=sequence,
+                kind=1,
+                header=NS(frame_id="map"),
+                target=NS(x=1.0, y=2.0, z=height),
+                route=[],
+            )
+        )
+        if sequence == 1:
+            first_route = executor.route_id
+            executor._retry_count = 2
+    assert executor.route_id != first_route
+    assert executor._retry_count == 0
+
+
+def test_ground_guidance_frame_change_still_starts_a_new_route(local_rig):
+    _, executor, _ = local_rig
+    begin(local_rig, "EXPLORE")
+    for sequence, frame in [(1, "map"), (2, "corrected_map")]:
+        executor.on_guidance(
+            NS(
+                session_id=executor.session_id,
+                sequence_id=sequence,
+                kind=1,
+                header=NS(frame_id=frame),
+                target=NS(x=1.0, y=2.0, z=0.1),
+                route=[],
+            )
+        )
+        if sequence == 1:
+            first_route = executor.route_id
+    assert executor.route_id != first_route

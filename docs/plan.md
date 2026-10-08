@@ -179,10 +179,10 @@ These rules are non-negotiable. A failing trial is not a reason to weaken one.
 16. A coarse voxel index cannot enforce a fine step limit. The product's
     surface records, read by MGG's `MolaMap`, are the safety gate; 20 cm voxel
     centres alone cannot enforce a 10 cm platform step limit.
-17. Simulation terrain step settings are 0.15 m for Bunker and Scout and 0.30 m
-    for Spot, with a 0.25 m drop limit for Bunker and Scout (a platform drives
-    down a kerb it could not climb). These are simulator parameters, not
-    hardware guarantees.
+17. Simulation terrain step settings are 0.05 m for Bunker and Scout (what
+    their native simulated bodies climb) and 0.30 m for Spot, with a 0.25 m
+    drop limit for Bunker and Scout (a platform drives down a kerb it could
+    not climb). These are simulator parameters, not hardware guarantees.
 18. Simulation ground truth is used only for scoring, never as an inter-robot
     alignment source or a planner input. The one exception is the
     simulation-only peer-body mask, which reads every robot's ground-truth pose

@@ -268,9 +268,12 @@ SCAN_TIME = 0.1
 PROX_MAX_HEIGHT = 1.80
 PROX_HEIGHT_EPSILON = 1e-6
 PROX_GROUND_FILTER_CAP = 0.15
+# A drop a ground platform drives down whatever it can climb: descent is
+# gravity and contact, and no platform's climb limit bounds it from below.
+CLIFF_MIN_DROP = 0.15
 # Cliff input for Nav2 (diag-nav: robot_2 drove off a 5 m ledge, because the
 # navigation proximity projection discarded every return below the support
-# plane). A return deeper than max(max_step_height, r * tan(max_slope)) below
+# plane). A return deeper than max(cliff_min_drop, r * tan(max_slope)) below
 # it marks an obstacle where its ray crosses that plane; the slope term keeps
 # a down-ramp up to max_slope drivable. Only rays steeper than max_slope can
 # ever qualify, and os1_32's steepest ring is 22.5 deg, so this must stay
@@ -312,24 +315,27 @@ def proximity_spec(
 ) -> dict[str, float]:
     """Canonical mount geometry used to flatten lidar hits for Nav2.
 
-    Height alone cannot prove that a low obstacle has a supported landing,
-    static contact, and overhead clearance.  Keep the ground-return filter no
-    higher than the fleet's established 0.15 m proximity slice so a platform
-    with a larger step capability still sees shorter robots and low hazards.
+    The ground-return filter is the fleet's established 0.15 m proximity
+    slice for every ground platform, whatever it can climb: it is what keeps
+    an up-ramp seen from level ground clear until the robot pitches onto it.
+    Low risers a platform cannot climb are the rise rule's (RISE_MIN_HEIGHT).
     """
     spec = robot_spec(platform)
+    aerial = spec.flight is not None
     return {
         "lidar_x": spec.lidar_x,
         "lidar_z": spec.lidar_z,
         "base_height": spec.base_height,
-        "prox_min_height": min(spec.max_step_height, PROX_GROUND_FILTER_CAP)
+        "prox_min_height": (0.0 if aerial else PROX_GROUND_FILTER_CAP)
         + PROX_HEIGHT_EPSILON,
         "prox_range_max": spec.prox_range_max,
-        "cliff_min_drop": spec.max_step_height,
+        "cliff_min_drop": (
+            0.0 if aerial else max(spec.max_step_height, CLIFF_MIN_DROP)
+        ),
         "cliff_max_slope": math.radians(cliff_max_slope_deg),
         "footprint_half_length": spec.length / 2.0,
         "footprint_half_width": spec.width / 2.0,
-        "aerial": spec.flight is not None,
+        "aerial": aerial,
         "lidar_min_range": spec.lidar_min_range,
     }
 

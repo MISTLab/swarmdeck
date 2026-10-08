@@ -302,3 +302,69 @@ def test_selector_wall_refusal_continuity(selector_rig, monkeypatch):
     assert bridge._goal_handle is not outgoing
     assert rig.goals()[-1][1] == (3.0, 0.0, 1.3)
     assert not rig.cancels() and not rig.held()
+
+
+def test_fresh_identified_reply_same_tick_as_discarded_lookahead(selector_rig):
+    rig = selector_rig
+    explorer = rig.make()
+    explorer.start()
+    first = rig.clients["pci_trigger_identified"].call_async.call_args.args[0]
+    explorer.on_identified_path(identified_path(explorer, first.request_id))
+    step(rig, explorer, 2.0)
+    step(rig, explorer, 3.4)
+    late_request = rig.clients["pci_replan_identified"].call_async.call_args.args[0]
+    late_future = explorer.pending
+    step(rig, explorer, 4.9, speed=0.1, state="WAIT_TARGET")
+    assert rig.bridge.nav_status == "succeeded"
+    explorer.on_identified_path(
+        identified_path(explorer, late_request.request_id, stamp=3)
+    )
+    assert len(rig.goals()) == 1
+    late_future.set_result(NS(success=True, message=""))
+    fresh = rig.clients["pci_replan_identified"].call_async.call_args.args[0]
+    assert fresh.request_id != late_request.request_id
+    path = mgg_path(3, 4.9, 8.9)
+    path.session_id, path.request_id = explorer.session_id, fresh.request_id
+    path.goal_id, path.continuation = 2, False
+    explorer.on_identified_path(path)
+    assert [goal for _seq, goal in rig.goals()][-1] == (8.9, 2.0, 1.3)
+    assert len(rig.goals()) == 2
+    explorer.on_identified_path(path)
+    explorer.on_identified_path(
+        identified_path(explorer, late_request.request_id, stamp=3)
+    )
+    assert len(rig.goals()) == 2
+
+
+@pytest.mark.parametrize("reply_kind", ["older_stamp", "old_request", "untagged"])
+def test_same_tick_exception_keeps_stale_and_legacy_fences(selector_rig, reply_kind):
+    explorer = selector_rig.make()
+    explorer.start()
+    first = explorer._request_counter
+    explorer.last_path_revision_ns = 3_000_000_000
+    explorer._plan_request()  # A newer, explicitly issued request.
+    current = str(explorer._request_counter)
+    explorer.lookahead = NS()
+    explorer._on_lookahead_path = Mock()
+    if reply_kind == "untagged":
+        explorer.on_path(mgg_path(3, 1.0, 5.0))
+    else:
+        request = str(first) if reply_kind == "old_request" else current
+        stamp = 2 if reply_kind == "older_stamp" else 3
+        explorer.on_identified_path(identified_path(explorer, request, stamp=stamp))
+    explorer._on_lookahead_path.assert_not_called()
+
+
+def test_identified_reply_consumed_during_cancel_drain_stays_consumed(selector_rig):
+    explorer = selector_rig.make()
+    explorer.start()
+    request = str(explorer._request_counter)
+    path = identified_path(explorer, request, stamp=3)
+    explorer.continuity_drain_until = 1001.0
+    explorer.on_identified_path(path)
+    assert explorer.last_path_revision_ns == 3_000_000_000
+    explorer.continuity_drain_until = None
+    explorer.lookahead = NS()
+    explorer._on_lookahead_path = Mock()
+    explorer.on_identified_path(path)
+    explorer._on_lookahead_path.assert_not_called()

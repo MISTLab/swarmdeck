@@ -18,10 +18,16 @@ Supervisor acceptance remains separate.
 Scores retain their existing schema. The CLI also reads sibling `start.json`,
 `end.json` and `commands.jsonl`: three distinct archive directory names, the v2
 scenario, four ground robots plus one drone, at least 900 simulated seconds
-between the recorded trial boundaries, and no recorded teleoperation. Both
-start/stop exploration audit entries are required. Preserve the full native
-command audit, including server-observed drive stream boundaries. Run duration
-uses the harness boundaries, which include initial drone takeoff preparation.
+between the actual `start_explore` and `stop_explore` command boundaries, and no
+recorded teleoperation. Both exploration audit entries are required and their
+wall timestamps must map to the recorded simulator clock. Preparation and drone
+takeoff do not count. For example, a trial parked at simulation time 10 s,
+starting exploration at 310 s, must stop exploration at or after 1210 s;
+stopping at 910 s supplies only 600 s and fails. Preserve the full native
+command audit, including server-observed drive stream boundaries. The runner
+records `exploration_start_sim_s` separately from the initial parked timestamp.
+Each robot's actual active duration is reported separately; the departure queue
+does not imply that all robots were active for the full 900 s.
 
 Every ground robot's identified session in every run must have complete,
 measured metrics: no-path ratio ≤0.05, long-route success ≥0.8, stops/100 m ≤2,

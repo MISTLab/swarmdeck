@@ -84,12 +84,26 @@ black --check .
 (cd ui && test "$(node -p 'process.versions.node.split(".")[0]')" = 22 && npm test && npm run check)
 ```
 
-**M gates:**
+**M gates (current single native backend):**
+
+The original `off`/`on` backend matrix is superseded by the approved native
+MOLA plus rolling-voxel implementation. The historical `mgg_map_octomap`
+package name remains, but it has no OctoMap backend option or dependency;
+`bb-run.sh` accepts only `off`. Do not restore an obsolete backend to satisfy
+this old matrix. Run every current package and test once against an immutable
+source snapshot in the dependency image. The local native gate is:
 
 ```bash
-flock /tmp/bb-mgg-gate.lock bash "$BB" "$PWD" off test
-flock /tmp/bb-mgg-gate.lock bash "$BB" "$PWD" on test
+source /opt/ros/jazzy/setup.bash
+cd /opt/mgg/ros2
+CMAKE_BUILD_PARALLEL_LEVEL=3 MAKEFLAGS=-j3 colcon build --parallel-workers 2 --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+colcon test --parallel-workers 2 --event-handlers console_direct-
+colcon test-result --verbose
 ```
+
+Retain the complete build/test/result logs and source/image identities. This
+changes the obsolete backend matrix, not the requirement that all native tests
+pass.
 
 **E gate (regression only; EGO is unchanged):**
 

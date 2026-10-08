@@ -211,6 +211,7 @@ services:
       sim:
         condition: service_started
     environment:
+      SWARMDECK_RECORD_CONTROLLER_GOALS: "${SWARMDECK_RECORD_CONTROLLER_GOALS:-0}"
       RUNTIME_DIR: /run/swarmdeck
       # The portable default. `make up-argos-gpu` turns it off and hands the
       # container a real device; measured at 0.93x real time on lavapipe with

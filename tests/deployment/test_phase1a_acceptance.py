@@ -32,8 +32,8 @@ def evidence():
                     },
                     "end": {"sim_s": 910},
                     "commands": [
-                        {"command": {"type": "start_explore"}},
-                        {"command": {"type": "stop_explore"}},
+                        {"sim_s": 10, "command": {"type": "start_explore"}},
+                        {"sim_s": 910, "command": {"type": "stop_explore"}},
                     ],
                 },
                 "robots": {
@@ -326,3 +326,9 @@ def test_cli_missing_raw_qualification_fails(tmp_path, evidence):
     assert (
         "missing or empty measurements" in json.loads(output.read_text())["reasons"][0]
     )
+
+
+def test_preparation_does_not_count_as_exploration(evidence):
+    scores, replays, qualification = evidence
+    scores[0]["_run"]["commands"][0]["sim_s"] = 110
+    assert not check_phase1a(scores, replays, qualification)["accepted"]

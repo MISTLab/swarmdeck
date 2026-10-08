@@ -10,6 +10,7 @@ def test_peer_coordinators_share_fleet_subscriptions_and_authority_reader(monkey
 
     monkeypatch.setitem(sys.modules, "std_msgs.msg", NS(String=lambda **kw: NS(**kw)))
     monkeypatch.setitem(sys.modules, "geometry_msgs.msg", NS(Pose=NS, PoseArray=NS))
+    monkeypatch.setitem(sys.modules, "mgg_msgs.msg", None)
     subscriptions = {}
 
     def subscribe(_type, topic, callback, _depth):
@@ -24,9 +25,12 @@ def test_peer_coordinators_share_fleet_subscriptions_and_authority_reader(monkey
         NS(node=node, id=f"r{i}", navigation_frame=f"r{i}/odom") for i in range(4)
     ]
     coordinators = [PeerCoordinator(bridge, {}) for bridge in bridges]
-    assert (
-        len(subscriptions) == 2 + 4
-    )  # Two fleet topics and four distinct authority topics.
+    assert set(subscriptions) == {
+        "/swarmdeck/intentions",
+        "/swarmdeck/exploration_reports",
+        *(f"/r{i}/map_authority" for i in range(4)),
+        *(f"/r{i}/mgg/home_connectivity" for i in range(4)),
+    }
     for topic in ("/swarmdeck/intentions", "/swarmdeck/exploration_reports"):
         assert (
             sum(

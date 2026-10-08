@@ -48,6 +48,28 @@ NO_GO_RADIUS_M = 1.5
 LOCAL_PLANNER_NAMESPACE = "local_planner"
 
 
+# Stable P2 eligibility bits, distinct from the local planner's ground/air
+# motion model. Hardware product names share their physical platform's bit.
+COVERAGE_TYPES = {
+    "bunker": 0,
+    "agilex_bunker": 0,
+    "botman": 0,
+    "aslan": 0,
+    "scout_mini": 1,
+    "scout-mini": 1,
+    "spot": 2,
+    "boston_dynamics_spot": 2,
+    "drone": 3,
+}
+
+
+def coverage_type_for_platform(platform):
+    try:
+        return COVERAGE_TYPES[platform]
+    except (KeyError, TypeError):
+        raise ValueError(f"Unsupported coverage robot platform: {platform!r}") from None
+
+
 def map_backend_parameters(robot):
     backend = os.environ.get("SWARMDECK_MGG_MAP_BACKEND", "mola_snapshot")
     if backend != "mola_snapshot":
@@ -238,6 +260,19 @@ def robot_nodes(
 
 def setup(context):
     get = lambda name: LaunchConfiguration(name).perform(context)
+    platform = get("robot_type")
+    coverage = (
+        {}
+        if not platform
+        else {
+            "RobotParams.coverage_type": coverage_type_for_platform(platform),
+            "RobotParams.type": (
+                "kAerialRobot"
+                if coverage_type_for_platform(platform) == 3
+                else "kGroundRobot"
+            ),
+        }
+    )
     return robot_nodes(
         get("robot"),
         get("navigation_frame"),
@@ -246,12 +281,14 @@ def setup(context):
         get("tf_static"),
         get("params"),
         get("use_sim_time") == "true",
+        planner_overrides=coverage,
     )
 
 
 def generate_launch_description():
     defaults = {
         "robot": "robot_0",
+        "robot_type": "",  # Unspecified legacy direct launch is not P2 eligible.
         "navigation_frame": "odom",
         "odom": "/odom",
         "tf": "/tf",

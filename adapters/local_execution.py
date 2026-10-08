@@ -12,6 +12,8 @@ from adapters.exploration import (
     is_physical_no_progress_failure,
 )
 from adapters.exploration_architecture import exploration_architecture
+from adapters.route_progress import AmbiguousRouteProgress
+
 from adapters.local_events import (
     WRITER,
     local_exec_payload,
@@ -134,6 +136,7 @@ class LocalPathExecutor:
             )
         ]
         self.active = False
+        self._ambiguity_stop_after = None
         self.session_id = None
         self.request_id = None
         self.last_status = None
@@ -214,6 +217,7 @@ class LocalPathExecutor:
             )
             self._reset_recovery_budget()
             self._recovering = False
+            self._ambiguity_stop_after = None
             self.goal = dict(goal) if goal else None
             self.tolerance_m, self.route = tolerance_m, tuple(route)
             self.session_id = str(uuid4())
@@ -392,7 +396,13 @@ class LocalPathExecutor:
             # Every decision is reported at once and explicitly: MGG's next
             # plan extends its newest publication until this executor names
             # it EXECUTING or REFUSED (local_planning_core onFeedback).
-            accepted = self._execution_available(time.monotonic()) and self._offer(msg)
+            try:
+                accepted = self._execution_available(time.monotonic()) and self._offer(
+                    msg
+                )
+            except AmbiguousRouteProgress:
+                self.progress_ambiguous()
+                accepted = False
             if not (self._owns() and self._ready):
                 return
             if accepted:
@@ -491,6 +501,11 @@ class LocalPathExecutor:
             self._guidance_sequence = msg.sequence_id
             if msg.kind == 1 and self.mode == "EXPLORE":
                 target = (msg.header.frame_id, msg.target.x, msg.target.y, msg.target.z)
+                if self.bridge.robot_type not in AERIAL_ROBOT_TYPES:
+                    # Ground planning reprojects this XY onto observed support;
+                    # a changed global height hint is not a new recovery route.
+                    # Keep the original XYZ message intact for its consumers.
+                    target = target[:3]
                 if target != self._guidance_target:
                     self.route_id = str(uuid4())
                     self._guidance_target = target
@@ -527,6 +542,14 @@ class LocalPathExecutor:
             # MGG has already scheduled an immediate BREAK for this request.
             # Keep its request and the invalidated lineage so that BREAK can
             # name its parent; no new handshake may discard that replacement.
+
+    def progress_ambiguous(self):
+        """Unknown local arc: stop now, then use ordinary bounded replanning."""
+        with self.bridge._goal_lock:
+            if not self._owns() or self._recovering:
+                return
+            self._ambiguity_stop_after = self._activity_time(time.monotonic())
+            self.controller_finished("failed", "invalid path: ambiguous route progress")
 
     def controller_finished(self, status, reason):
         with self.bridge._goal_lock:
@@ -653,6 +676,23 @@ class LocalPathExecutor:
             return False
         if retreat == "active" or now < self._recover_at:
             return False
+        if self._ambiguity_stop_after is not None:
+            sample = self.bridge._local_motion_sample(
+                self.frame, after=self._ambiguity_stop_after
+            )
+            if sample is None:
+                return False
+            _, speed, age = sample
+            if (
+                speed is None
+                or not math.isfinite(speed)
+                or abs(speed) >= 0.05
+                or not math.isfinite(age)
+                or age < 0
+                or self._activity_time(now) - age <= self._ambiguity_stop_after
+            ):
+                return False
+            self._ambiguity_stop_after = None
         self._recovering = False
         self.bridge.set_goal_pending_if_current(self.generation)
         return True
@@ -691,7 +731,11 @@ class LocalPathExecutor:
             )
             sample = self.bridge._local_motion_sample(path.plan.frame_id)
             if sample is not None:
-                msg.progress_m = self.splicer.observe(sample[0])
+                try:
+                    msg.progress_m = self.splicer.observe(sample[0])
+                except AmbiguousRouteProgress:
+                    self.progress_ambiguous()
+                    return
                 msg.speed_mps = float(sample[1] or 0.0)
         msg.deceleration_mps2 = fence.bounds.deceleration_mps2
         msg.latency_s = fence.bounds.latency_s

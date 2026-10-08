@@ -93,7 +93,12 @@ def generate_launch_description():
             os.environ.get("MGG_PARAMS_FILE", str(here / "config/hardware.yaml")),
             False,
             robot_index=robot_index,
-            planner_overrides=hardware_settings(config),
+            planner_overrides={
+                **hardware_settings(config),
+                "RobotParams.coverage_type": module.coverage_type_for_platform(
+                    config["robot_type"]
+                ),
+            },
             peers=peers,
             robot_poses="cslam",
             architecture=exploration_architecture(config),

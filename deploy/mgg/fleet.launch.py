@@ -45,6 +45,14 @@ TERRAIN_LIMITS = {
 # ramps' edges for a Bunker at 0.12 m, and far fewer for a Scout at 0.075 m.
 # Both rely on the clearance preference at narrow passages instead.
 MAX_FOOTPRINT_CELL_RISE_M = {"scout_mini": 0.0, "bunker": 0.0, "spot": 0.25}
+# MGG reads ground from 0.2 m voxels, so a rise under this is the map's own
+# quantisation: its step tolerance, and the lift of its collision sweep over
+# the floor (bistro.yaml, max_ground_height), follow the map and not what a
+# platform climbs. MGG cannot tell a 0.05 m riser from a 0.15 m one on this
+# map; a Bunker's or a Scout's 0.05 m climb limit (RobotSpec.max_step_height)
+# is held by Nav2's rise rule (swarmdeck_argos_bridge.RISE_MIN_HEIGHT).
+# Spot's step is higher than the tolerance, and is what it plans with.
+MAP_STEP_TOLERANCE_M = 0.15
 # Extra room a path end keeps from any wall. MGG already keeps a ground
 # robot's path end its turning radius 0.5*hypot(L, W) plus 0.05 m from walls,
 # and adds this margin on top. Every platform takes MGG's default.
@@ -278,9 +286,11 @@ def generate_launch_description():
                 "SensorParams.VLP16.mount_height": spec.base_height + spec.lidar_z,
                 **sensor_overrides,
                 "PlanningParams.max_ground_height": spec.base_height
-                + spec.max_step_height
+                + max(spec.max_step_height, MAP_STEP_TOLERANCE_M)
                 + 0.175,
-                "PlanningParams.max_step_height": spec.max_step_height,
+                "PlanningParams.max_step_height": max(
+                    spec.max_step_height, MAP_STEP_TOLERANCE_M
+                ),
                 "PlanningParams.edge_length_max": initial_ground_reach,
                 # The lidar's ground blind radius: the root may hang that far
                 # from the first supported vertex at a standing start.
@@ -319,6 +329,9 @@ def generate_launch_description():
         # from the peer bodies it is handed as a ground robot's does. The
         # adapter's peer separation monitor derives a ground robot's stopping
         # gap from it (spawn_fleet.MGG_PEER_*).
+        overrides["RobotParams.coverage_type"] = module.coverage_type_for_platform(
+            platform
+        )
         overrides["RobotParams.size_extension"] = [size_extension] * 3
         nodes += module.robot_nodes(
             robot,

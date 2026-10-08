@@ -195,10 +195,12 @@ class LocalPathSplicer:
         fraction = (self._progress.distance_m - planar[index]) / length if length else 0
         return spatial[index] + fraction * (spatial[index + 1] - spatial[index])
 
-    def observe(self, robot_xy) -> float:
+    def observe(self, robot_xy, *, reject_ambiguous=True) -> float:
         if self._executing is not None:
             points = tuple((p.x, p.y) for p in self._executing.poses)
-            progress = advance_route_progress(points, robot_xy, self._progress)
+            progress = advance_route_progress(
+                points, robot_xy, self._progress, reject_ambiguous=reject_ambiguous
+            )
             if progress is not None:
                 self._progress = progress
         return self._distance()
@@ -299,7 +301,7 @@ class LocalPathSplicer:
                     0.0,
                 )
                 break
-        self.observe(self._robot_xy)
+        self.observe(self._robot_xy, reject_ambiguous=path.kind != START)
         self._prune()
 
     def _prune(self):

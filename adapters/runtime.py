@@ -809,6 +809,20 @@ class AdapterTelemetryMixin:
             "t_mono": round(time.monotonic() - self.t0, 4),
             "pose": self.map_pose(),
             "home_pose": getattr(self, "_home_pose", None),
+            "home_connectivity": (
+                self._mapping_authority.home_connectivity.status()
+                if getattr(
+                    getattr(self, "_mapping_authority", None), "home_connectivity", None
+                )
+                else None
+            ),
+            "coverage_attempts": (
+                self._mapping_authority.coverage_exchange.status()
+                if getattr(
+                    getattr(self, "_mapping_authority", None), "coverage_exchange", None
+                )
+                else None
+            ),
             "battery": self.battery,
             "mode": (
                 "explore"

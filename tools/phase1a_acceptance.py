@@ -5,6 +5,11 @@ import argparse
 import json
 import math
 from pathlib import Path
+from tools.trial_duration import (
+    exploration_duration,
+    map_command_times,
+    robot_active_durations,
+)
 
 GROUND = tuple(f"robot_{i}" for i in range(4))
 PLATFORMS = {
@@ -45,7 +50,7 @@ def check_phase1a(scores: list[dict], replays: list[dict], qualification: dict) 
     cannot hide a failed robot or run. Replay evidence may come from any of the
     three scored runs, but all four ground robots must qualify.
     """
-    reasons, runs, diagnostics = [], set(), []
+    reasons, runs, diagnostics, durations = [], set(), [], []
 
     def require(ok, reason):
         if not ok:
@@ -91,6 +96,18 @@ def check_phase1a(scores: list[dict], replays: list[dict], qualification: dict) 
             and number(end.get("sim_s"))
             and end["sim_s"] - start["sim_s"] >= 900,
             f"{label}: less than 900 simulated seconds or missing duration",
+        )
+        interval = exploration_duration(context)
+        require(
+            interval is not None and interval["duration_s"] >= 900,
+            f"{label}: less than 900 simulated seconds between exploration commands or missing clock evidence",
+        )
+        durations.append(
+            {
+                "run": name,
+                "exploration_interval": interval,
+                "robot_active_durations_s": robot_active_durations(score),
+            }
         )
         commands = seq(context.get("commands"))
         require(bool(commands), f"{label}: missing operator command audit")
@@ -247,6 +264,7 @@ def check_phase1a(scores: list[dict], replays: list[dict], qualification: dict) 
         "accepted": not reasons,
         "reasons": reasons,
         "path_length_diagnostics": diagnostics,
+        "durations": durations,
     }
 
 
@@ -273,6 +291,9 @@ def load_score(path):
             if line.strip()
         ],
     }
+    score["_run"]["commands"] = map_command_times(
+        score["_run"]["commands"], path.parent
+    )
     return score
 
 

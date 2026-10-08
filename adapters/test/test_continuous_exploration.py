@@ -103,6 +103,78 @@ def test_complete_requires_current_session_sequence_and_mode_ack(local_rig):
     assert explorer.status == "complete" and explorer.ended == 2
 
 
+def test_local_failure_resumes_exploration_with_a_fresh_session(local_rig, monkeypatch):
+    import adapters.continuous_exploration as module
+
+    clock = [100.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    bridge, executor, clients = local_rig
+    explorer = ContinuousExploration(bridge, {})
+    explorer.start()
+    accept(clients)
+    failed = executor.session_id
+    executor._fail("local execution idle for 120 s")
+    # Only global guidance ends exploration: a local failure is a wait.
+    assert explorer.active and explorer.end is None and explorer.ended == 0
+    assert explorer.status == "waiting"
+    assert explorer.reason == "local execution idle for 120 s"
+    assert not executor.active
+    clock[0] += module.RESUME_DELAY_S - 0.1
+    explorer.tick()
+    assert not executor.active
+    clock[0] += 0.2
+    explorer.tick()
+    assert executor.active and executor.mode == "EXPLORE"
+    assert executor.session_id not in (None, failed)
+    assert executor.generation == bridge._goal_generation
+    accept(clients)
+    executor.on_guidance(guidance(executor))
+    assert explorer.end == ("complete", "global exploration complete", True)
+
+
+def test_no_resume_once_anything_else_has_taken_the_robot(local_rig, monkeypatch):
+    import adapters.continuous_exploration as module
+
+    clock = [100.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    bridge, executor, clients = local_rig
+    explorer = ContinuousExploration(bridge, {})
+    explorer.start()
+    accept(clients)
+    executor._fail("controller recovery exhausted: Failed to make progress")
+    bridge.cancel_goal()  # An operator command, without exploration.stop().
+    clock[0] += module.RESUME_DELAY_S
+    explorer.tick()
+    assert not explorer.active and not executor.active
+    assert explorer.end == ("stopped", "superseded", False) and explorer.ended == 1
+
+
+def test_no_resume_after_stop_teleop_or_a_terminal_tilt(local_rig, monkeypatch):
+    import adapters.continuous_exploration as module
+
+    clock = [100.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    bridge, executor, clients = local_rig
+    for end in ("stop", "teleop", "tilt"):
+        explorer = ContinuousExploration(bridge, {})
+        explorer.start()
+        accept(clients)
+        if end == "tilt":
+            executor._fail("terminal tilt during local controller recovery")
+            assert explorer.end == (
+                "blocked",
+                "terminal tilt during local controller recovery",
+                False,
+            )
+        else:
+            executor._fail("local execution idle for 120 s")
+            explorer.stop() if end == "stop" else explorer.pause_for_teleop()
+        assert not explorer.active
+        clock[0] += module.RESUME_DELAY_S
+        explorer.tick()
+        assert not explorer.active and not executor.active
+
+
 def test_configure_ground_only(monkeypatch):
     from adapters.exploration import configure_exploration
     import adapters.exploration as module

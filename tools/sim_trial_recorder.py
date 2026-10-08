@@ -62,12 +62,41 @@ GROUND_REPLAY_TOPICS = (
     "mgg/local_planner/local_path",
     "mgg/local_planner/local_path_invalidation",
     "mgg/local_planner/status",
+    # Preserve the real controller workload, not only planner inputs or
+    # smoothed commands. These are the production Nav2 source/remap topics.
+    "controller_goal_evidence",
+    "cmd_vel_nav",
+    "nav_scan",
+    "nav_proximity_scan",
+    "mgg/local_planner/traversability",
+    "local_costmap/costmap",
+    "local_costmap/costmap_updates",
+    "local_costmap/costmap_raw",
+    "local_costmap/costmap_raw_updates",
+    "local_costmap/published_footprint",
+    "follow_path/_action/status",
+    "follow_path/_action/feedback",
+    "plan",
     "cmd_vel_adapter",
     "cmd_vel",
     "transformed_global_plan",
     "optimal_trajectory",
 )
 AERIAL_REPLAY_TOPICS = (
+    # Keep raw landing/contact state alongside planning outcomes. A collision
+    # boolean alone cannot identify the contacted surface.
+    "flight/collision",
+    "flight/armed",
+    "mgg/flight_state",
+    "ground_truth",
+    # Separate the planned spline, EGO setpoint, and adapter-owned recovery
+    # from the relay's actual target; these are passive diagnostic inputs.
+    "ego/planning/bspline",
+    "flight/position_cmd",
+    "flight/adapter_setpoint",
+    "flight/setpoint_source",
+    "flight/setpoint_status",
+    "flight/target_pose",
     "ego/command",
     "ego/planning/command_state",
     "ego/planning/attempt_outcome",

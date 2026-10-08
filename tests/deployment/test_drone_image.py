@@ -54,7 +54,10 @@ def test_the_sim_image_builds_only_egos_messages():
     assert "/opt/swarmdeck-ego-msgs/lib/python3.12/site-packages" in text
     script = EGO_MSGS_SCRIPT.read_text()
     assert "src/planner/traj_utils/msg" in script
-    assert "--packages-select traj_utils" in script
+    assert "--packages-select traj_utils quadrotor_msgs" in script
+    assert "src/uav_simulator/Utils/quadrotor_msgs" in script
+    assert 'cp -a "$quadrotor_package" /tmp/ego-msgs-package/quadrotor_msgs' in script
+    assert '$quadrotor_package/msg/PositionCommand.msg' in script
     # Not the planner, and not traj_utils' PCL-bound library.
     assert "ego_planner" not in script and "find_package(PCL" not in script
     for message in ("PlannerCommand", "CommandState"):

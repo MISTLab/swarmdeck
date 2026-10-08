@@ -1,5 +1,4 @@
 // Reproduce the invisible manhole contact using triangles from the real asset.
-#include "swarmdeck_step.h"
 #include "test_layers.h"
 #include <Jolt/RegisterTypes.h>
 #include <Jolt/Core/Factory.h>
@@ -66,7 +65,6 @@ int traverse(const char* path, bool corrected, bool wall) {
   for (int i = 0; i < 900; ++i) {
     bodies.GetPositionAndRotation(id, position, rotation);
     auto forward = rotation * Vec3::sAxisX();
-    argos::SwarmDeckStep(system, id, position, rotation, forward * .10f, .10f);
     bodies.SetLinearAndAngularVelocity(
         id, Vec3(forward.GetX() * .25f, forward.GetY() * .25f,
                  bodies.GetLinearVelocity(id).GetZ()), Vec3::sZero());

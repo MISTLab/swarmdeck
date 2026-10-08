@@ -79,6 +79,8 @@ class Robot:
     pad_retrying: bool = False
     battery: float | None = None
     flight: dict[str, Any] | None = None
+    home_connectivity: dict[str, Any] | None = None
+    coverage_attempts: dict[str, Any] | None = None
     mode: str = "idle"
     nav_status: str = "idle"
     nav_failure_reason: str | None = None
@@ -160,6 +162,8 @@ class Robot:
             ),
             "battery": self.battery,
             "flight": self.flight if self.online else None,
+            "home_connectivity": self.home_connectivity if self.online else None,
+            "coverage_attempts": self.coverage_attempts if self.online else None,
             "mode": self.mode,
             "nav_status": self.nav_status,
             "nav_failure_reason": self.nav_failure_reason,
@@ -302,6 +306,18 @@ class Registry:
                 }
         if "battery" in msg:
             r.battery = msg["battery"]
+        if "home_connectivity" in msg:
+            r.home_connectivity = (
+                msg["home_connectivity"]
+                if isinstance(msg["home_connectivity"], dict)
+                else None
+            )
+        if "coverage_attempts" in msg:
+            r.coverage_attempts = (
+                msg["coverage_attempts"]
+                if isinstance(msg["coverage_attempts"], dict)
+                else None
+            )
         if "flight" in msg:
             r.flight = msg["flight"] if isinstance(msg["flight"], dict) else None
         if "mode" in msg:

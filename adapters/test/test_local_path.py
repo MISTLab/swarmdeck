@@ -347,3 +347,50 @@ def test_retention_bound_counts_sequences_not_only_accepted_paths():
     splicer.accept(newest)
     splicer.note_invalidation("session", 1, 2, 12)
     assert not splicer.executing_invalidated
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_follow_path_preserves_body_heading_for_forward_and_reverse(
+    monkeypatch, reverse
+):
+    import math
+    import sys
+    from adapters.exploration import follow_path_goal
+
+    # A recorded body heading remains unchanged when retracing the breadcrumb
+    # backwards. FollowPath has no reverse flag: its quaternion must carry this
+    # distinction to MPPI's feasible-path-orientation mode.
+    msg = message(points=(0, 1, 2))
+    heading = 0.7
+    direction = -1 if reverse else 1
+    msg.reverse = [reverse] * len(msg.poses)
+    for index, pose in enumerate(msg.poses):
+        pose.position.x = direction * index * math.cos(heading)
+        pose.position.y = direction * index * math.sin(heading)
+        pose.orientation.z = math.sin(heading / 2)
+        pose.orientation.w = math.cos(heading / 2)
+    parsed = local_path(msg, "odom")
+    monkeypatch.setitem(
+        sys.modules,
+        "geometry_msgs.msg",
+        NS(
+            PoseStamped=lambda: NS(
+                header=None, pose=NS(position=NS(), orientation=NS())
+            )
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "nav_msgs.msg",
+        NS(Path=lambda: NS(header=NS(stamp=NS()), poses=[])),
+    )
+    monkeypatch.setitem(sys.modules, "nav2_msgs.action", NS(FollowPath=NS(Goal=NS)))
+    goal = follow_path_goal(parsed.plan)
+    assert goal.path.header.frame_id == "odom"
+    assert parsed.reverse == tuple(msg.reverse)
+    for source, sent in zip(msg.poses, goal.path.poses):
+        assert vars(sent.pose.position) == vars(source.position)
+        assert vars(sent.pose.orientation) == vars(source.orientation)
+    travel = math.atan2(msg.poses[1].position.y, msg.poses[1].position.x)
+    # Body heading is tangent on forward paths and opposite on reverse paths.
+    assert (math.cos(travel - heading) < 0) is reverse

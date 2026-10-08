@@ -122,14 +122,14 @@ DEFAULT_PRIORITY_WAIT_MAX_S = 30.0
 # Peer coordination drops a peer's pose after the same interval.
 PEER_FRESH_S = 3.0
 # Velocities come from two samples at least this far apart, within the
-# history kept. Peer poses arrive about every 0.5 s, odometry at 10 Hz.
+# history kept. Peer poses use the 0.2 s exploration timer, odometry 10 Hz.
 VELOCITY_MIN_DT_S = 0.2
 HISTORY_S = 1.5
 PREDICTION_STEP_S = 0.05
 # Below this a robot or peer counts as standing still.
 STATIONARY_SPEED_MPS = 0.05
-# How often a peer's pose arrives: coordination publishes every 0.5 s from
-# the 0.2 s exploration tick.
+# Conservative report-age budget for prediction and stationary admission.
+# The 0.2 s publisher leaves room for scheduling and transport jitter.
 DEFAULT_PUBLICATION_PERIOD_S = 0.6
 # The lower id's wait for a peer to stay put, matching its 4 s yield hold.
 DEFAULT_CLOSE_SETTLE_S = 4.0

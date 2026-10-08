@@ -140,10 +140,26 @@ def lookahead_distance_m(speed_mps: float) -> float:
 
 def ego_waypoints(plan, spacing_m: float = 4.0, max_vertical_m: float = 3.0):
     """Goals along the plan: one whenever `spacing_m` of horizontal travel or
-    `max_vertical_m` of height change has accumulated, and the final pose."""
+    `max_vertical_m` of height change has accumulated, every direction-change
+    turn, and the exact final pose. Collinear samples do not add goals."""
     points = [(float(p.x), float(p.y), float(p.z)) for p in plan.poses]
     if len(points) == 1:
         return (points[0],)
+    # Repeated poses do not define a turn. Preserve direction changes in 3D,
+    # including reversals and vertical corners, as explicit handoff goals.
+    points = [p for i, p in enumerate(points) if i == 0 or p != points[i - 1]]
+    turns = set()
+    for a, b, c in zip(points, points[1:], points[2:]):
+        u = tuple(b[i] - a[i] for i in range(3))
+        v = tuple(c[i] - b[i] for i in range(3))
+        scale = math.dist(a, b) * math.dist(b, c)
+        cross = (
+            u[1] * v[2] - u[2] * v[1],
+            u[2] * v[0] - u[0] * v[2],
+            u[0] * v[1] - u[1] * v[0],
+        )
+        if sum(u[i] * v[i] for i in range(3)) <= 0 or math.hypot(*cross) > 1e-9 * scale:
+            turns.add(b)
     out = []
     progress = 0.0
     for a, b in zip(points, points[1:]):
@@ -158,6 +174,12 @@ def ego_waypoints(plan, spacing_m: float = 4.0, max_vertical_m: float = 3.0):
             out.append(_lerp(a, b, min(1.0, t)))
             progress = 0.0
         progress += cost * (1.0 - t)
+        if b in turns:
+            if not out or math.dist(out[-1], b) >= 1e-6:
+                out.append(b)
+            else:
+                out[-1] = b
+            progress = 0.0
     final = points[-1]
     if out and math.dist(out[-1], final) < 1e-6:
         out[-1] = final
@@ -168,6 +190,7 @@ def ego_waypoints(plan, spacing_m: float = 4.0, max_vertical_m: float = 3.0):
     before = out[-3] if len(out) >= 3 else points[0]
     if (
         len(out) >= 2
+        and out[-2] not in turns
         and math.dist(out[-2], out[-1]) < 1.0
         and abs(final[2] - before[2]) <= max_vertical_m + 1e-9
     ):
@@ -327,6 +350,9 @@ class EgoRoute:
             return outcome
         self._starting_since = None
         state = fsm_state if current else None
+        if state == "PLANNING_FAILED":
+            # Only the matching explicit outcome may retire this route.
+            return CONTINUE
         if state == EGO_EXECUTING:
             self._taken = True
             self._planning_since = None

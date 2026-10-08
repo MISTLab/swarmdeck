@@ -72,12 +72,17 @@ controller_server:
         threshold_to_consider: 1.4
       PathAlignCritic:
         enabled: true
+        # Humble has no PathAngle mode 2. Its supported alignment critic
+        # can score the certified body yaw for forward and bounded reverse.
+        use_path_orientations: true
         cost_power: 1
         cost_weight: 14.0
         max_path_occupancy_ratio: 0.05
         trajectory_point_step: 4
         threshold_to_consider: 0.5
-        offset_from_furthest: 20
+        # Local paths sample at <=0.25 m; 20 points exceed the 1.7 m
+        # pruned horizon and disable MPPI alignment. Three need <=0.75 m.
+        offset_from_furthest: 3
       PathFollowCritic:
         enabled: true
         cost_power: 1

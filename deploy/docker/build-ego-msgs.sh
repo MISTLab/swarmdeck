@@ -61,8 +61,18 @@ ament_export_dependencies(rosidl_default_runtime)
 ament_package()
 CMAKE
 
+# The flight recorder consumes EGO's actual PositionCommand message too.
+# Build the pinned ROS 2 package unchanged; its dependencies are already in
+# the adapter image, and it does not pull in the planner or its simulator.
+quadrotor_package="$source_dir/src/uav_simulator/Utils/quadrotor_msgs"
+if [ ! -f "$quadrotor_package/msg/PositionCommand.msg" ]; then
+  echo "EGO revision $revision has no quadrotor_msgs/PositionCommand" >&2
+  exit 1
+fi
+cp -a "$quadrotor_package" /tmp/ego-msgs-package/quadrotor_msgs
+
 cd /tmp/ego-msgs-package
-colcon build --packages-select traj_utils --merge-install \
+colcon build --packages-select traj_utils quadrotor_msgs --merge-install \
   --executor sequential \
   --install-base /opt/swarmdeck-ego-msgs \
   --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF

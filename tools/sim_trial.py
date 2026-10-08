@@ -142,6 +142,10 @@ def mgg_environment(tour: str | None, fleet: str | None, base=None) -> dict:
     return environment
 
 
+def replay_recording_enabled(explicit, architecture):
+    return architecture == "v2" if explicit is None else bool(explicit)
+
+
 def gui_commands(action: str, robots: list[str]) -> list[dict]:
     """The dashboard's messages for ``action``: ``start`` / ``stop`` explore
     (no robot: the fleet-wide Explore, which releases parked robots in turn),
@@ -989,6 +993,8 @@ class Trial:
         if self.args.attach:
             return
         environment = mgg_environment(self.args.mgg_tour, self.args.mgg_fleet)
+        if replay_recording_enabled(self.args.record_replay, self.architecture):
+            environment["SWARMDECK_RECORD_CONTROLLER_GOALS"] = "1"
         command = [
             str(REPO / "scripts" / "sim-up"),
             "--scenario",
@@ -1073,9 +1079,9 @@ class Trial:
             check=False,
         )
         revision = described.stdout.strip() if described.returncode == 0 else ""
-        record_replay = self.args.record_replay
-        if record_replay is None:
-            record_replay = self.architecture == "v2"
+        record_replay = replay_recording_enabled(
+            self.args.record_replay, self.architecture
+        )
         script = (
             "source /opt/ros/jazzy/setup.bash && exec python3 "
             f"{RECORDER_CONTAINER_PATH} {self.recorder_container_dir} "
@@ -1616,8 +1622,14 @@ class Trial:
         # From here until the stop, an exceptional exit must stop the fleet.
         self.exploring = True
         self.gui("start", "commands.jsonl")
-        print(f"{self.label}: exploring from sim {start['sim_s']:.0f} s")
-        self.explore(start["sim_s"])
+        # The parked snapshot remains the map/calibration baseline. Takeoff
+        # and preparation must not consume the requested exploration time.
+        exploration_start = self.clock()["sim_s"]
+        start["exploration_start_sim_s"] = exploration_start
+        start["exploration_start_wall_s"] = time.time()
+        (self.run / "start.json").write_text(json.dumps(start, indent=2))
+        print(f"{self.label}: exploring from sim {exploration_start:.0f} s")
+        self.explore(exploration_start)
         self.wait_for_snapshot()
         self.settle_products()
         duration = self.args.minutes * 60.0

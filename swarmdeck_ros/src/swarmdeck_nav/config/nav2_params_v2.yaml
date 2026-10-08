@@ -75,7 +75,9 @@ controller_server:
         max_path_occupancy_ratio: 0.05
         trajectory_point_step: 4
         threshold_to_consider: 0.5
-        offset_from_furthest: 20
+        # Local paths sample at <=0.25 m; 20 points exceed the 1.7 m
+        # pruned horizon and disable MPPI alignment. Three need <=0.75 m.
+        offset_from_furthest: 3
       PathFollowCritic:
         enabled: true
         cost_power: 1
@@ -89,9 +91,9 @@ controller_server:
         offset_from_furthest: 4
         threshold_to_consider: 0.5
         max_angle_to_furthest: 1.0
-        # Jazzy: no directional preference, so a reverse segment is not
-        # turned around.
-        mode: 1
+        # Honor the certified body heading for both forward travel and
+        # bounded reverse along the robot's recorded track.
+        mode: 2
       PreferForwardCritic:
         enabled: true
         cost_power: 1

@@ -207,6 +207,25 @@ def test_scouting_flies_within_the_height_band(drone_module, sim_module):
     assert bridge._goal_handle.waypoints[-1] == (9.0, 2.0, 2.475)
 
 
+@pytest.mark.parametrize("objective", ["explore", "navigate", "return_home"])
+def test_identified_geometry_keeps_altitude_despite_false_wall_floor(
+    drone_module, sim_module, objective
+):
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.exploration = SimpleNamespace(
+        identified=True, controller_accepted=MagicMock()
+    )
+    # The recorded wall-ring estimator rose with the hovering drone. It must
+    # not manufacture a climb from an already admitted v2 endpoint.
+    bridge._level_ground = 1.87
+    bridge._objectives[0] = objective
+    bridge._goal_generation = 0
+    generation = bridge.follow_path(plan(), expected_generation=0)
+    assert generation is not None and generation is not False
+    assert bridge._goal_handle.waypoints[-1] == (9.0, 2.0, 1.3)
+    bridge._send_ego_goal.assert_called_once_with((5.0, 2.0, 1.3))
+
+
 def test_goal_while_landed_is_refused_with_take_off_first(drone_module, sim_module):
     bridge = make_bridge(drone_module, sim_module, state=LANDED)
     bridge._objectives[0] = "navigate"
@@ -375,11 +394,11 @@ def test_the_session_picks_the_link_to_ego(
     link.send_goal("pose")
     assert (tmp_path / "robot_4-ego-sequence").exists()
     assert isinstance(link, OrderedEgoLink)
-    assert node.create_publisher.call_args.args[:2] == (
+    assert node.create_publisher.call_args_list[0].args[:2] == (
         messages.PlannerCommand,
         "/robot_4/ego/command",
     )
-    subscription = node.create_subscription.call_args.args
+    subscription = node.create_subscription.call_args_list[0].args
     assert subscription[:3] == (
         object,
         "/robot_4/ego/planning/command_state",
@@ -6790,7 +6809,10 @@ def test_scouting_success_clears_failed_site_discs_at_bridge(
     monkeypatch.setattr(
         drone_module, "shared_scouting_exclusions", lambda _: exclusions
     )
+    bridge._record_failed_site((9.0, 2.0, 1.3), 0.75, "robot_4/odom")
     generation = bridge.follow_path(plan())
+    bridge.map_pose = lambda: {"x": 2.0, "y": 2.0, "z": 1.3, "yaw": 0.0}
+    bridge._odom_at = time.monotonic()
     bridge._finish_route("succeeded", generation)
     exclusions.clear_failed_sites.assert_called_once_with()
 
@@ -8269,3 +8291,355 @@ def test_selector_wall_refusal_excludes_original_endpoint(
         )
     else:
         exclusions.record_failed_site.assert_not_called()
+
+
+def test_home_continuation_arrival_never_starts_landing(drone_module, sim_module):
+    from dataclasses import replace
+
+    bridge = make_bridge(drone_module, sim_module, state=RETURNING)
+    generation = bridge._goal_generation
+    bridge._route_objective = "return_home"
+    bridge._return_generation = generation
+    bridge._follow_path_display = (
+        generation,
+        replace(shaft_home(), objective_continuation=True),
+    )
+    bridge.supervisor.route_finished = Mock(return_value=[])
+    bridge._finish_route("succeeded", generation)
+    bridge.supervisor.route_finished.assert_not_called()
+    assert bridge.supervisor.state == RETURNING
+    assert bridge._return_generation == generation
+    bridge._route_objective = "return_home"
+    bridge._follow_path_display = (generation, shaft_home())
+    bridge._finish_route("succeeded", generation)
+    bridge.supervisor.route_finished.assert_called_once()
+
+
+def test_home_prefix_energy_estimate_prices_unobserved_full_trail_conservatively(
+    drone_module, sim_module
+):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    bridge = make_bridge(drone_module, sim_module)
+    prefix = replace(
+        shaft_home(), objective_continuation=True, estimated_home_route_length_m=40
+    )
+    bridge.objective_planner = SimpleNamespace(
+        probe_home_route=lambda: ("continuation", "", prefix)
+    )
+    bridge._probe_home_route(time.monotonic())
+    bridge._home_probe.join(timeout=5)
+    config = bridge.flight_config
+    assert bridge._home_route_m == pytest.approx(
+        40
+        * config.cruise_mps
+        / min(config.cruise_mps, config.climb_mps, config.descent_mps)
+    )
+
+
+def test_terminal_attempt_state_cannot_arrive_and_event_retires_exact_route(
+    drone_module, sim_module
+):
+    import json
+    from types import SimpleNamespace as NS
+    from adapters.test.test_ego_link import ordered, state
+
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.follow_path(plan())
+    link, _ = ordered()
+    bridge.ego_link = link
+    bridge._ego_goal = link.send_goal("admitted endpoint")
+    seq = bridge._ego_goal.sequence
+    bridge._route_coverage_identity = ("session-a", "request-a", "goal-a")
+    bridge._coverage_drone_attempt_pub = MagicMock()
+    bridge._goal_handle.index = len(bridge._goal_handle.waypoints) - 1
+    bridge.map_pose = lambda: {"x": 9.0, "y": 2.0, "z": 1.3, "yaw": 0.0}
+    bridge._ego_state = "PLANNING_FAILED"
+    link.on_command_state(state(seq, seq, "PLANNING_FAILED"))
+    bridge._ego_tick()
+    assert bridge.nav_status == "active"
+    bridge._coverage_drone_attempt_pub.publish.assert_not_called()
+    event = dict(
+        planner_epoch=9,
+        attempt_sequence=1,
+        command_sequence=seq,
+        goal_sequence=seq,
+        terminal=True,
+        outcome="geometric_failure",
+        reason="ego_initial_geometric_exhaustion",
+    )
+    bridge._on_ego_attempt_outcome(NS(data=json.dumps(event)))
+    bridge._ego_tick()
+    assert bridge.nav_status == "failed"
+    assert bridge._goal_handle is None
+    message = bridge._coverage_drone_attempt_pub.publish.call_args.args[0]
+    payload = json.loads(message.data)
+    assert (payload["session_id"], payload["request_id"], payload["goal_id"]) == (
+        "session-a",
+        "request-a",
+        "goal-a",
+    )
+    assert payload["ego_command_sequence"] == payload["ego_goal_sequence"] == seq
+    bridge._on_ego_attempt_outcome(NS(data=json.dumps(event)))
+    bridge._ego_tick()
+    assert bridge._coverage_drone_attempt_pub.publish.call_count == 1
+
+
+def test_late_terminal_event_cannot_finish_a_newer_route(drone_module, sim_module):
+    import json
+    from types import SimpleNamespace as NS
+    from adapters.test.test_ego_link import ordered, state
+
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.follow_path(plan())
+    link, _ = ordered()
+    bridge.ego_link = link
+    old = link.send_goal("old admission")
+    bridge._ego_goal = link.send_goal("new admission")
+    current = bridge._ego_goal.sequence
+    bridge._route_coverage_identity = ("session", "new-request", "new-goal")
+    bridge._coverage_drone_attempt_pub = MagicMock()
+    route = bridge._goal_handle
+    generation = bridge._goal_generation
+    bridge._ego_state = "PLANNING_FAILED"
+    link.on_command_state(state(current, current, "PLANNING_FAILED"))
+    bridge._on_ego_attempt_outcome(
+        NS(
+            data=json.dumps(
+                dict(
+                    planner_epoch=9,
+                    attempt_sequence=1,
+                    command_sequence=old.sequence,
+                    goal_sequence=old.sequence,
+                    terminal=True,
+                    outcome="geometric_failure",
+                    reason="ego_initial_geometric_exhaustion",
+                )
+            )
+        )
+    )
+    bridge._ego_tick()
+    assert bridge._goal_handle is route
+    assert bridge._goal_generation == generation
+    assert bridge.nav_status == "active"
+    bridge._coverage_drone_attempt_pub.publish.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "dx,dz,stale,wrong_frame",
+    [
+        (0.0, 0.0, False, False),
+        (0.4, 0.0, False, False),
+        (0.0, 2.0, False, False),
+        (1.0, 0.0, True, False),
+        (1.0, 0.0, False, True),
+    ],
+)
+def test_scouting_arrival_without_fresh_xy_progress_retains_failed_sites(
+    drone_module, sim_module, monkeypatch, dx, dz, stale, wrong_frame
+):
+    bridge = make_bridge(drone_module, sim_module)
+    exclusions = MagicMock()
+    monkeypatch.setattr(
+        drone_module, "shared_scouting_exclusions", lambda _: exclusions
+    )
+    bridge._record_failed_site((9.0, 2.0, 1.3), 0.75, "robot_4/odom")
+    # A successful route can finish inside arrival tolerance without translating.
+    generation = bridge.follow_path(plan())
+    bridge.map_pose = lambda: {"x": 1.0 + dx, "y": 2.0, "z": 1.3 + dz, "yaw": 0.0}
+    bridge._odom_at = time.monotonic() - (1.0 if stale else 0.0)
+    if wrong_frame:
+        bridge.navigation_frame = "replacement/odom"
+    bridge._finish_route("succeeded", generation)
+    assert bridge.nav_status == "succeeded"
+    exclusions.clear_failed_sites.assert_not_called()
+
+
+def test_scouting_progress_is_measured_from_latest_refusal(
+    drone_module, sim_module, monkeypatch
+):
+    bridge = make_bridge(drone_module, sim_module)
+    exclusions = MagicMock()
+    monkeypatch.setattr(
+        drone_module, "shared_scouting_exclusions", lambda _: exclusions
+    )
+    bridge._record_failed_site((9.0, 2.0, 1.3), 0.75, "robot_4/odom")
+    bridge.map_pose = lambda: {"x": 2.0, "y": 2.0, "z": 1.3, "yaw": 0.0}
+    bridge._record_failed_site((10.0, 2.0, 1.3), 0.75, "robot_4/odom")
+    # The same progress hook handles an accepted lookahead continuation.
+    bridge._scouting_progressed()
+    exclusions.clear_failed_sites.assert_not_called()
+    bridge.map_pose = lambda: {"x": 2.75, "y": 2.0, "z": 1.3, "yaw": 0.0}
+    bridge._odom_at = time.monotonic()
+    bridge._scouting_progressed()
+    exclusions.clear_failed_sites.assert_called_once_with()
+
+
+def test_scouting_unknown_refusal_pose_never_establishes_progress(
+    drone_module, sim_module, monkeypatch
+):
+    bridge = make_bridge(drone_module, sim_module)
+    exclusions = MagicMock()
+    monkeypatch.setattr(
+        drone_module, "shared_scouting_exclusions", lambda _: exclusions
+    )
+    bridge._odom_at = None
+    bridge._record_failed_site((9.0, 2.0, 1.3), 0.75, "robot_4/odom")
+    bridge.map_pose = lambda: {"x": 4.0, "y": 2.0, "z": 1.3, "yaw": 0.0}
+    bridge._odom_at = time.monotonic()
+    bridge._scouting_progressed()
+    exclusions.clear_failed_sites.assert_not_called()
+
+
+def test_scouting_lookahead_does_not_erase_a_new_wall_refusal(
+    drone_module, sim_module, monkeypatch
+):
+    from adapters.test.test_drone_continuity import continuity_rig, level_plan
+
+    rig = continuity_rig(drone_module, sim_module, monkeypatch)
+    bridge = rig.bridge
+    generation = bridge.follow_path(level_plan(1.0, 5.0))
+    rig.ego(10, "EXEC_TRAJ")
+    bridge._ego_tick()
+    rig.fly(3.5)
+    route = bridge.lookahead_route()
+    exclusions = MagicMock()
+    monkeypatch.setattr(
+        drone_module, "shared_scouting_exclusions", lambda _: exclusions
+    )
+    bridge._record_failed_site((12.0, -1.0, 1.3), 0.75, "robot_4/odom")
+    assert (
+        bridge.follow_path(
+            level_plan(3.5, 9.5, revision=2),
+            expected_generation=generation,
+            continues=route,
+        )
+        == generation
+    )
+    assert bridge._goal_handle is not route
+    assert bridge.flight_counters()["continuations"] == 1
+    exclusions.clear_failed_sites.assert_not_called()
+
+
+def wall_feedback_rig(drone_module, sim_module):
+    from dataclasses import replace
+
+    bridge = make_bridge(drone_module, sim_module)
+    bridge.obstacles.add_points(side_wall(), (4.76, -1.0, 1.3))
+    bridge.map_pose = lambda: {"x": 4.76, "y": -1.0, "z": 1.3, "yaw": 0.0}
+    bridge._objectives[0] = "explore"
+    bridge.exploration = MagicMock(identified=True)
+    bridge._coverage_drone_attempt_pub = MagicMock()
+    path = replace(
+        beyond_the_wall(-1.0),
+        session_id="flight",
+        request_id="wall-request",
+        goal_id=101,
+    )
+    return bridge, path
+
+
+def test_wall_feedback_precedes_retry_and_preserves_unflown_guard(
+    drone_module, sim_module
+):
+    import json
+
+    bridge, path = wall_feedback_rig(drone_module, sim_module)
+    order = []
+    bridge._coverage_drone_attempt_pub.publish.side_effect = lambda _: order.append(
+        "feedback"
+    )
+    bridge.exploration.controller_finished.side_effect = lambda: order.append(
+        "finished"
+    )
+    assert bridge.follow_path(path, expected_generation=0) == 0
+    assert order == ["feedback", "finished"]
+    message = bridge._coverage_drone_attempt_pub.publish.call_args.args[0]
+    assert json.loads(message.data) == dict(
+        session_id="flight",
+        request_id="wall-request",
+        goal_id=101,
+        terminal=False,
+        reason="adapter_preflight_wall_refusal",
+    )
+    assert bridge.nav_status == "failed" and bridge._goal_handle is None
+    assert bridge._nav_failure_reason.startswith("route refused before flight")
+    bridge._send_ego_goal.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "rejection",
+    [
+        "generation",
+        "expired",
+        "pre_submit",
+        "identity",
+        "legacy",
+        "unscoped",
+        "stale_continuation",
+        "health",
+        "pending",
+        "band",
+    ],
+)
+def test_wall_feedback_requires_current_identified_submission(
+    drone_module, sim_module, rejection
+):
+    from dataclasses import replace
+
+    bridge, path = wall_feedback_rig(drone_module, sim_module)
+    kwargs = dict(expected_generation=0)
+    if rejection == "generation":
+        kwargs["expected_generation"] = 7
+    elif rejection == "expired":
+        kwargs["not_after"] = -1
+    elif rejection == "pre_submit":
+        kwargs["pre_submit"] = lambda: False
+    elif rejection == "identity":
+        path = replace(path, request_id="")
+    elif rejection == "legacy":
+        bridge.exploration.identified = False
+    elif rejection == "unscoped":
+        kwargs.clear()
+    elif rejection == "health":
+        bridge._ego_status = lambda _: ("planner down", 0)
+    elif rejection == "pending":
+        bridge._pending_occupied_start = lambda: True
+    elif rejection == "band":
+        object.__setattr__(bridge.flight_config, "height_band_m", (1.2, 1.3))
+    elif rejection == "stale_continuation":
+        kwargs["continues"] = object()
+    bridge.follow_path(path, **kwargs)
+    bridge._coverage_drone_attempt_pub.publish.assert_not_called()
+    bridge._send_ego_goal.assert_not_called()
+
+
+@pytest.mark.parametrize("callback_result", [None, True, False])
+def test_wall_feedback_for_current_continuation_preserves_dispatch_callback(
+    drone_module, sim_module, callback_result
+):
+    from types import SimpleNamespace
+
+    bridge, path = wall_feedback_rig(drone_module, sim_module)
+    route = SimpleNamespace(waypoints=((4.76, -0.5, 1.3),))
+    bridge._goal_handle = route
+    bridge.nav_status = "active"
+    bridge._route_objective = "explore"
+    callback = (
+        None if callback_result is None else MagicMock(return_value=callback_result)
+    )
+    assert (
+        bridge.follow_path(
+            path, expected_generation=0, continues=route, pre_submit=callback
+        )
+        is False
+    )
+    assert bridge._goal_handle is route and bridge.nav_status == "active"
+    bridge._send_ego_goal.assert_not_called()
+    bridge.exploration.controller_finished.assert_not_called()
+    if callback is None:
+        bridge._coverage_drone_attempt_pub.publish.assert_called_once()
+    else:
+        callback.assert_not_called()
+        bridge._coverage_drone_attempt_pub.publish.assert_not_called()

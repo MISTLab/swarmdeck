@@ -46,7 +46,7 @@ RUN mkdir -p /opt/filament-sdk \
 # robot plugins. Pinned, because a moving simulator is not a baseline.
 ARG ARGOS_REPO=https://github.com/beltrame/argos3.git
 # Pinned to the 64 MiB Filament handle-arena commit, on top of contact-driven
-# ground-robot traction (the anchor apply_steps.py patches) and robot-mounted
+# ground-robot traction and robot-mounted
 # headlights (the `<spot entity=...>` floodlights make_argos_session.py
 # writes). Its ancestor c236a40f made drift odometry start-relative, matching
 # the external estimator.
@@ -94,9 +94,8 @@ RUN cmake -S /src/argos3/src -B /src/argos3/build \
     && cmake --install /src/argos3/build
 
 # Incremental rebuild preserves the expensive upstream/Filament build cache.
-COPY deploy/patches/argos /tmp/swarmdeck-steps
-RUN python3 /tmp/swarmdeck-steps/apply_steps.py /src/argos3 \
-    && python3 /tmp/swarmdeck-steps/apply_parked_lidar.py /src/argos3 \
+COPY deploy/patches/argos /tmp/swarmdeck-patches
+RUN python3 /tmp/swarmdeck-patches/apply_parked_lidar.py /src/argos3 \
     && cmake --build /src/argos3/build -j4 \
     && cmake --install /src/argos3/build
 

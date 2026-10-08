@@ -150,6 +150,9 @@ class PlannerPath:
     goal_id: int | None = None
     session_id: str = ""
     request_id: str = ""
+    # Explicit objective leg semantics; an energy estimate is never a motion certificate.
+    objective_continuation: bool = False
+    estimated_home_route_length_m: float | None = None
 
 
 def planner_path(
@@ -434,6 +437,7 @@ class MggExploration:
         self.session_id = ""
         self._request_counter = 0
         self._issued_requests = set()
+        self._last_path_identity = None
         self.awaiting_terminal = False
         # How sessions end, recorded as they do: `ended` counts the ends,
         # `end` is the latest (status, the planner's reason, reported by the
@@ -771,6 +775,7 @@ class MggExploration:
         self.session_id = uuid.uuid4().hex
         self._request_counter = 0
         self._issued_requests = set()
+        self._last_path_identity = None
         self.invalidation_key = self.open_invalidation = None
         self.pending_invalidation = self.invalidation_retry = None
         self.started_ns = self.bridge.node.get_clock().now().nanoseconds
@@ -2261,8 +2266,14 @@ class MggExploration:
             try:
                 sec, ns = int(path.header.stamp.sec), int(path.header.stamp.nanosec)
                 if sec >= 0 and 0 <= ns < 1_000_000_000:
+                    received_stamp = sec * 1_000_000_000 + ns
+                    if received_stamp >= self.last_path_revision_ns:
+                        self._last_path_identity = (
+                            getattr(path, "session_id", None),
+                            getattr(path, "request_id", None),
+                        )
                     self.last_path_revision_ns = max(
-                        self.last_path_revision_ns, sec * 1_000_000_000 + ns
+                        self.last_path_revision_ns, received_stamp
                     )
             except (AttributeError, TypeError, ValueError):
                 pass  # Nothing received while fenced is admissible.
@@ -2276,8 +2287,25 @@ class MggExploration:
         stamp = sec * 1_000_000_000 + nanosec
         if stamp < self.started_ns:
             return  # Discard the latched path from a previous session.
-        if stamp <= self.last_path_revision_ns:
+        identity = (
+            getattr(path, "session_id", None),
+            getattr(path, "request_id", None),
+        )
+        # A discarded lookahead can trigger a fresh request within one ROS
+        # clock tick. Its identified answer is new despite an equal stamp.
+        # Only the current issued request gets this exception; duplicates,
+        # older stamps, untagged paths and cancellation drains stay fenced.
+        fresh_current_reply = (
+            getattr(self, "identified", False)
+            and identity == (self.session_id, str(self._request_counter))
+            and identity[1] in self._issued_requests
+            and identity != getattr(self, "_last_path_identity", None)
+        )
+        if stamp < self.last_path_revision_ns or (
+            stamp == self.last_path_revision_ns and not fresh_current_reply
+        ):
             return  # Duplicate or reordered path within this operator session.
+        self._last_path_identity = identity
         if self.lookahead is not None:
             self._on_lookahead_path(self.lookahead, path, stamp)
             return

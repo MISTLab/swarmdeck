@@ -505,3 +505,193 @@ def test_an_epoch_advance_tells_the_bridge_after_cancelling_its_goal(monkeypatch
     calls.clear()
     MappingAuthority._advance_lifetime(reader, 1)  # not an advance
     assert calls == []
+
+
+def _deployment_reader(monkeypatch, start):
+    published = []
+
+    def transform():
+        return NS(translation=NS(x=0, y=0, z=0), rotation=NS(x=0, y=0, z=0, w=1))
+
+    def message():
+        return NS(
+            source_stamp=NS(sec=0, nanosec=0),
+            component_from_navigation=transform(),
+            deployment_from_component=transform(),
+            deployment_transform_available=False,
+            deployment_frame="",
+            solution_available=False,
+            solution_clock=0,
+            solution_optimizer=-1,
+            solution_origin=-1,
+        )
+
+    monkeypatch.delenv("SWARMDECK_MISSION_ID", raising=False)
+    monkeypatch.setenv("SWARMDECK_PLANNING_FRAME_TEMPLATE", "{robot}/odom")
+    monkeypatch.setitem(sys.modules, "std_msgs.msg", NS(String=object))
+    monkeypatch.setitem(sys.modules, "mgg_msgs.msg", NS(MappingSnapshot=message))
+    monkeypatch.setitem(
+        sys.modules,
+        "rclpy.qos",
+        NS(QoSProfile=lambda **kw: kw, DurabilityPolicy=NS(TRANSIENT_LOCAL=1)),
+    )
+    node = NS(
+        create_subscription=lambda *args: None,
+        create_publisher=lambda *args: NS(publish=published.append),
+    )
+    reader = MappingAuthority(
+        NS(
+            node=node,
+            id="r0",
+            navigation_frame="map",
+            cfg={"exploration": {"deployment_start_pose": start}},
+        )
+    )
+    value = authority()
+    value.update(planning_frame="r0/odom", T_component_planning=np.eye(4).tolist())
+    return reader, published, value
+
+
+def _transform_matrix(transform):
+    return pose_matrix(
+        NS(position=transform.translation, orientation=transform.rotation)
+    )
+
+
+@pytest.mark.parametrize(
+    "start", [None, {}, {"x": 1, "y": 2}, {"x": 1, "y": 2, "z": float("nan")}]
+)
+def test_snapshot_missing_xyz_anchor_never_claims_deployment_placement(
+    monkeypatch, start
+):
+    reader, published, value = _deployment_reader(monkeypatch, start)
+    reader.receive(NS(data=json.dumps(value)))
+    assert len(published) == 1
+    assert not published[0].deployment_transform_available
+    assert published[0].deployment_frame == ""
+    assert not published[0].solution_available
+    assert published[0].solution_optimizer == published[0].solution_origin == -1
+
+
+def test_snapshot_deployment_tracks_pgo_in_raw_frame_and_preserves_spawn_altitude(
+    monkeypatch,
+):
+    reader, published, value = _deployment_reader(
+        monkeypatch, {"x": 10, "y": -4, "z": 2.5, "yaw": np.pi / 2}
+    )
+    # Planning odometry is deliberately different from the raw navigation frame.
+    planning = np.eye(4)
+    planning[:3, 3] = [20, 30, 40]
+    value["T_component_planning"] = planning.tolist()
+    value.update(solution_order=[7, 3], solution_origin=1)
+    physical_point = np.array([1, 2, 0.4, 1])  # .4 m local base height
+    for correction in ([3, 4, 5], [-2, 8, 9]):
+        raw = np.eye(4)
+        raw[:3, :3] = [[0, -1, 0], [1, 0, 0], [0, 0, 1]]
+        raw[:3, 3] = correction
+        value["T_component_navigation"] = raw.tolist()
+        reader.receive(NS(data=json.dumps(value)))
+        out = published[-1]
+        assert out.deployment_transform_available
+        assert out.deployment_frame == "deployment:" + value["mission_id"]
+        np.testing.assert_allclose(
+            _transform_matrix(out.component_from_navigation), planning
+        )
+        # Spawn altitude is added once; the local base height is retained once.
+        np.testing.assert_allclose(
+            _transform_matrix(out.deployment_from_component) @ raw @ physical_point,
+            [8, -3, 2.9, 1],
+            atol=1e-12,
+        )
+        assert (out.solution_clock, out.solution_optimizer, out.solution_origin) == (
+            7,
+            3,
+            1,
+        )
+        assert out.solution_available
+    assert len(published) == 2
+    assert (
+        published[0].deployment_from_component != published[1].deployment_from_component
+    )
+
+
+def test_snapshot_equal_clock_optimizer_handover_preserves_full_identity(monkeypatch):
+    reader, published, value = _deployment_reader(monkeypatch, {"x": 0, "y": 0, "z": 0})
+    value.update(solution_order=[8, 0], solution_origin=2)
+    reader.receive(NS(data=json.dumps(value)))
+    preferred = {**value, "solution_order": [8, 9], "solution_origin": 1}
+    reader.receive(NS(data=json.dumps(preferred)))
+    reader.receive(NS(data=json.dumps(value)))  # old election cannot roll back
+    assert len(published) == 2
+    assert (
+        published[-1].solution_clock,
+        published[-1].solution_optimizer,
+        published[-1].solution_origin,
+    ) == (8, 9, 1)
+    assert reader.current() == preferred
+
+
+@pytest.mark.parametrize(
+    "identity",
+    [
+        {"solution_order": [0, -1]},
+        {"solution_order": [7, 3]},
+    ],
+)
+def test_snapshot_does_not_infer_missing_solution_origin(monkeypatch, identity):
+    reader, published, value = _deployment_reader(monkeypatch, {"x": 0, "y": 0, "z": 0})
+    value.update(identity)
+    reader.receive(NS(data=json.dumps(value)))
+    assert len(published) == 1
+    assert published[0].deployment_transform_available
+    assert not published[0].solution_available
+    assert published[0].solution_optimizer == published[0].solution_origin == -1
+
+
+@pytest.mark.parametrize(
+    "identity",
+    [
+        {"solution_order": [2**64, 3], "solution_origin": 1},
+        {"solution_order": [7, 2**63], "solution_origin": 1},
+        {"solution_order": [7, 3], "solution_origin": 2**63},
+    ],
+)
+def test_snapshot_rejects_unrepresentable_solution_identity(monkeypatch, identity):
+    reader, published, value = _deployment_reader(monkeypatch, {"x": 0, "y": 0, "z": 0})
+    value.update(identity)
+    reader.receive(NS(data=json.dumps(value)))
+    assert not published
+    assert reader.current() is None
+
+
+def test_authority_publishes_common_slotted_snapshot(monkeypatch):
+    reader, published, value = _deployment_reader(monkeypatch, {"x": 1, "y": 2, "z": 3})
+
+    class CommonSnapshot:
+        __slots__ = (
+            "component_id",
+            "epoch",
+            "graph_revision",
+            "geometry_revision",
+            "source_stamp",
+            "component_from_navigation",
+        )
+
+        def __init__(self):
+            self.source_stamp = NS(sec=0, nanosec=0)
+            self.component_from_navigation = NS(
+                translation=NS(x=0, y=0, z=0),
+                rotation=NS(x=0, y=0, z=0, w=1),
+            )
+
+    reader.message_type = CommonSnapshot
+    reader.receive(NS(data=json.dumps(value)))
+    assert len(published) == 1
+    out = published[0]
+    assert out.component_id == value["component_id"]
+    assert (out.epoch, out.graph_revision, out.geometry_revision) == (1, 2, "a" * 64)
+    assert (out.source_stamp.sec, out.source_stamp.nanosec) == (3, 4)
+    np.testing.assert_allclose(
+        _transform_matrix(out.component_from_navigation), np.eye(4)
+    )
+    assert reader.current() == value

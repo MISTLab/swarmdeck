@@ -680,3 +680,71 @@ def goal_taken(goal: dict[str, float], exclude: str, tol: float = 0.5) -> str | 
         if abs(current["x"] - goal["x"]) < tol and abs(current["y"] - goal["y"]) < tol:
             return rid
     return None
+
+
+async def sync_home_connectivity_alert(robot) -> None:
+    """A lost recorded home is an operator warning, never an exploration stop."""
+    value = getattr(robot, "home_connectivity", None)
+    alert_id = f"home_route_{robot.robot_id}"
+    if not isinstance(value, dict) or value.get("status") != "lost":
+        await clear_alert(alert_id)
+        return
+    reasons = {
+        "odometry_gap": "The recorded home trail has an odometry gap.",
+        "restarted_away_from_home": "The planner restarted away from recorded home.",
+        "home_anchor_unavailable": "A home-trail keyframe or connection is unavailable.",
+    }
+    reason = reasons.get(value.get("reason"))
+    if reason is None:
+        return
+    await raise_alert(
+        alert_id,
+        "warn",
+        "navigation",
+        "Recorded route home unavailable. " + reason + " Exploration remains enabled.",
+        robot.robot_id,
+        detail=value["reason"],
+    )
+
+
+async def sync_coverage_attempt_alert(robot) -> None:
+    """List unreachable cells and actual per-type reasons for the operator."""
+    value = getattr(robot, "coverage_attempts", None)
+    alert_id = f"unreachable_cells_{robot.robot_id}"
+    if value is None:
+        # Withdraw an outdated claim; this does not declare the cell reachable.
+        await clear_alert(alert_id)
+        return
+    entries = value.get("cells", [])
+    if not isinstance(entries, list) or any(
+        not isinstance(entry, dict) for entry in entries
+    ):
+        return
+    unreachable = [entry for entry in entries if entry.get("state") == "unreachable"]
+    if not unreachable:
+        await clear_alert(alert_id)
+        return
+    descriptions = []
+    names = {0: "Bunker", 1: "Scout", 2: "Spot", 3: "drone"}
+    try:
+        for entry in unreachable:
+            cell = entry["cell"]
+            reasons = "; ".join(
+                f"{names.get(failure['robot_type'], 'unknown')}: {failure['reason']}"
+                for failure in entry["failures"]
+                if failure.get("terminal")
+            )
+            descriptions.append(
+                f"{cell['layer']} ({cell['x']}, {cell['y']}, {cell['z']}): {reasons}"
+            )
+    except (KeyError, TypeError, AttributeError):
+        return
+    await raise_alert(
+        alert_id,
+        "warn",
+        "navigation",
+        f"{len(unreachable)} unreachable exploration cells. "
+        + " | ".join(descriptions),
+        robot.robot_id,
+        detail=json.dumps(unreachable, sort_keys=True),
+    )

@@ -2437,3 +2437,85 @@ def test_peer_cslam_topics_hear_each_source_through_the_mesh(bridge_module):
             f"{rx}/robot_{source}/cslam_inter_robot_loop_closure" for source in range(3)
         ],
     }
+
+
+@pytest.mark.parametrize("order,origin", [((7, 3), 1), ((7, 9), 1), ((0, 0), None)])
+def test_graph_pose_snapshot_carries_explicit_full_solution_identity(
+    tmp_path, bridge_module, order, origin
+):
+    core = CslamMapper(
+        CorrectionAwareMapper(SubmapStore(tmp_path / "maps")),
+        "robot_0",
+        0,
+        str(uuid.uuid4()),
+        {0: "robot_0"},
+    )
+    core.capture(0, 1, IDENTITY_SE3, [[1.0, 0.0, 0.0]])
+    core.solution_order = order
+    core.solution_origin = origin
+    documents = []
+
+    class Captured(Exception):
+        pass
+
+    def capture(temporary, destination):
+        documents.append(json.loads(temporary.read_text()))
+        temporary.unlink()
+        raise Captured
+
+    bridge = NS(
+        core=core,
+        depth_capture=NS(_publish_revision=lambda: None),
+        _shared_lock=threading.Lock(),
+        last_sensor_at=None,
+        normalized_count=0,
+        capture_tf_lookup_misses=0,
+        graph_solution_revision=-1,
+        graph_solution_file=tmp_path / "graph_solution.json",
+        _replace_if_current=capture,
+    )
+    with pytest.raises(Captured):
+        bridge_module.Bridge._snapshot(bridge)
+    document = documents[0]
+    assert document["solution"]
+    if origin is None:
+        assert "solution_order" not in document
+        assert "solution_origin" not in document
+    else:
+        assert document["solution_order"] == list(order)
+        assert document["solution_origin"] == origin
+
+
+def test_fresh_authority_wakes_sender_before_next_heartbeat(bridge_module):
+    """The map file can turn over again before a periodic send; send updates
+    promptly on the existing sender thread, without blocking the producer.
+    """
+    delivered = threading.Event()
+    sent = []
+    producer_thread = threading.get_ident()
+
+    def send(message):
+        sent.append((message, threading.get_ident()))
+        delivered.set()
+
+    publisher = bridge_module.AuthorityHeartbeatPublisher(
+        send, period_s=2.0, log=lambda message: None
+    )
+    closed = threading.Event()
+    worker = threading.Thread(target=publisher.run, args=(closed,), daemon=True)
+    worker.start()
+    try:
+        publisher.update("first-product")
+        assert delivered.wait(
+            timeout=0.5
+        ), "fresh product waited for periodic heartbeat"
+        delivered.clear()
+        publisher.update("next-product")
+        assert delivered.wait(timeout=0.5), "successor waited for periodic heartbeat"
+        assert [message for message, _ in sent] == ["first-product", "next-product"]
+        assert all(sender != producer_thread for _, sender in sent)
+    finally:
+        closed.set()
+        publisher.invalidate()
+        worker.join(timeout=3)
+    assert not worker.is_alive()

@@ -1,7 +1,16 @@
 """Continuous v2 ground exploration, without reservation-driven stops."""
 
+import time
+
 from adapters.exploration import ExplorationEnds
 from adapters.local_execution import local_executor
+
+# A failed local session (120 s without motion, an exhausted controller
+# recovery budget) is not exploration's end: only global guidance declares
+# that. Exploration begins a fresh local session this long after one fails.
+RESUME_DELAY_S = 5.0
+# Except after this: the robot is still tilted once its retreat is over.
+TERMINAL_TILT = "terminal tilt during local controller recovery"
 
 
 class ContinuousExploration:
@@ -21,6 +30,8 @@ class ContinuousExploration:
         self.status = "idle"
         self.reason = None
         self.teleop_paused = False
+        # (monotonic time, goal generation) of a pending resume, else None.
+        self._resume = None
         self.coordinator = None
         if config.get("peer_coordination", False):
             from adapters.peer_coordination import PeerCoordinator
@@ -46,6 +57,7 @@ class ContinuousExploration:
             self.bridge.set_goal_pending_if_current(self.bridge._goal_generation)
             self.active, self.status, self.reason = True, "starting", None
             self.teleop_paused = False
+            self._resume = None
             session = self.executor.begin("EXPLORE", self.bridge._goal_generation)
             if session is None:
                 self.active = False
@@ -66,6 +78,7 @@ class ContinuousExploration:
             if not self.active:
                 return
             self.active = False
+            self._resume = None
             self.status = status
             self.reason = end[1] if end is not None else status
             self.ended += 1
@@ -79,14 +92,47 @@ class ContinuousExploration:
                 self.bridge.cancel_goal()
 
     def _executor_ended(self, reason):
-        if self.active and self.executor.mode == "EXPLORE":
-            self.active = False
-            self.status = (
-                "stopped" if reason in ("cancelled", "superseded") else "blocked"
+        if not (self.active and self.executor.mode == "EXPLORE"):
+            return
+        if reason not in ("cancelled", "superseded", TERMINAL_TILT):
+            # A local failure: wait, then resume, unless anything else takes
+            # the robot meanwhile (every such command moves the generation).
+            self.status, self.reason = "waiting", reason
+            self._resume = (
+                time.monotonic() + RESUME_DELAY_S,
+                self.bridge._goal_generation,
             )
-            self.reason = reason
-            self.ended += 1
-            self.end = (self.status, reason, False)
+            return
+        self._ended("blocked" if reason == TERMINAL_TILT else "stopped", reason)
+
+    def _ended(self, status, reason):
+        self.active, self._resume = False, None
+        self.status, self.reason = status, reason
+        self.ended += 1
+        self.end = (status, reason, False)
+
+    def _resume_due(self):
+        with self.bridge._goal_lock:
+            if not self.active or self._resume is None:
+                return
+            due, generation = self._resume
+            if generation != self.bridge._goal_generation:
+                self._ended("stopped", "superseded")
+                return
+            if time.monotonic() < due:
+                return
+            # As an operator's Explore: the bridge's full cleanup, then a
+            # fresh session with its own recovery budgets.
+            self._resume = None
+            self.bridge.cancel_goal()
+            self.bridge.set_goal_pending_if_current(self.bridge._goal_generation)
+            if self.executor.begin("EXPLORE", self.bridge._goal_generation) is None:
+                self.status = "waiting"
+                self.reason = self.executor.reason or "local execution unavailable"
+                self._resume = (
+                    time.monotonic() + RESUME_DELAY_S,
+                    self.bridge._goal_generation,
+                )
 
     def on_guidance(self, msg):
         if not self.active:
@@ -113,6 +159,7 @@ class ContinuousExploration:
 
     def tick(self):
         # The executor owns the feedback timer, including ordinary objectives.
+        self._resume_due()
         if self.coordinator is not None:
             self.coordinator.tick()
 

@@ -114,6 +114,15 @@ def test_v2_controller_contract(target):
     assert follow["vy_max"] == 0.0
     # Reverse segments of a path are driven as reverse, not turned around.
     assert follow["enforce_path_inversion"] is True
+    # LocalPath quaternions are body headings, including bounded reverse.
+    # Mode 1 discards that distinction and can drive forward paths backward.
+    if target == "simulation":  # Jazzy supports feasible path orientations.
+        assert follow["PathAngleCritic"]["mode"] == 2
+    else:  # Humble supports body-yaw scoring in PathAlign, not PathAngle.
+        assert "mode" not in follow["PathAngleCritic"]
+        assert follow["PathAlignCritic"]["use_path_orientations"] is True
+        assert follow["PathAngleCritic"]["forward_preference"] is False
+    assert follow["vx_min"] < 0  # Explicit certified reverse remains possible.
     assert "CostCritic" in follow["critics"]
     assert follow["CostCritic"]["consider_footprint"] is True
     # The smoother after the controller never clips its envelope.
@@ -121,6 +130,24 @@ def test_v2_controller_contract(target):
     assert smoother["max_velocity"][0] >= vx_max
     assert smoother["min_velocity"][0] <= vx_min
     assert smoother["max_velocity"][2] >= wz_max
+
+
+@pytest.mark.parametrize("target", V2_PARAMS)
+def test_path_alignment_can_activate_with_local_planner_sampling(target):
+    follow = _document(V2_PARAMS[target][0])["controller_server"]["ros__parameters"][
+        "FollowPath"
+    ]
+    # MGG appendDrivingSegment emits at most 0.25 m between poses. MPPI
+    # 1.3.x trims at prune_distance and skips PathAlign entirely until the
+    # furthest sampled rollout reaches offset_from_furthest path points.
+    # Leave half the retained horizon to score alignment, rather than using
+    # the dense-global-plan default (20 points), which never activates here.
+    max_pose_spacing_m = 0.25
+    alignment_distance = (
+        follow["PathAlignCritic"]["offset_from_furthest"] * max_pose_spacing_m
+    )
+    assert follow["PathAlignCritic"]["enabled"] is True
+    assert 0 < alignment_distance <= follow["prune_distance"] / 2
 
 
 @pytest.mark.parametrize("target", V2_PARAMS)

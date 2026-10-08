@@ -120,7 +120,7 @@ AUTHORITY_SENSOR_TTL_S = 3.0
 # a start deletes their temporaries that a crashed bridge left behind.
 BRIDGE_WRITTEN_FILES = ("snapshot.json", "status.json", GRAPH_SOLUTION_FILE)
 # The wire cadence of the map authority heartbeat, independent of
-# `_snapshot`'s own 1 Hz timer: `AuthorityHeartbeatPublisher.run` publishes
+# `_snapshot`'s timer: `AuthorityHeartbeatPublisher.run` publishes
 # on this period from its own thread, so a snapshot tick that never runs at
 # all (an executor starved by other callbacks) never silences the topic.
 # Two independent 1 Hz gates used to add up to 2 s after a product was ready.
@@ -274,7 +274,7 @@ class AuthorityHeartbeatPublisher:
     """Send the cached map authority on its own schedule and thread.
 
     `update` (called from `Bridge._snapshot`, on the busy main executor)
-    only replaces the cached message; it never sends. `tick` (called from
+    replaces the cached message and wakes the sender; it never sends. `tick` (called from
     `run`, on a dedicated thread that never touches the executor) sends
     whatever is cached. A `_snapshot` tick that takes arbitrarily long, or
     does not run at all for a while, delays only the next *fresh* authority;
@@ -295,9 +295,8 @@ class AuthorityHeartbeatPublisher:
 
     `log(reason)` is called whenever the interval between two completed
     sends exceeds 1.5 × `period_s`; that interruption of the wire heartbeat
-    is what MGG observes as a gap. (`run` waits a full period after each
-    send, so every interval is a little over one period; only the excess
-    beyond half a period is a real delay.) A completed send is stamped only
+    is what MGG observes as a gap. Without updates, `run` waits a full
+    period after each send; ordinary scheduling jitter is not a gap. A completed send is stamped only
     after `send` returns, so a send that blocks shows up as its own gap,
     and the reason says whether the send blocked or the tick started late. A
     `_snapshot` build failure that still leaves a valid cached message to
@@ -314,6 +313,7 @@ class AuthorityHeartbeatPublisher:
         # Guards the cached message against `update`/`invalidate` from the
         # main executor.
         self._lock = Lock()
+        self._wake = Event()
         self._message = None
         self._fresh_at = None
         self._no_message_reason = "no authority yet"
@@ -325,7 +325,7 @@ class AuthorityHeartbeatPublisher:
         self._started_at = clock()
 
     def update(self, message, fresh_at=None):
-        """Replace the message the next tick(s) send; never sends.
+        """Replace the message and wake its sender thread; never sends here.
 
         ``fresh_at`` bounds how long ``message`` is re-sent (see the class
         docstring); None sends it until the next update.
@@ -335,6 +335,7 @@ class AuthorityHeartbeatPublisher:
             self._message = message
             self._fresh_at = fresh_at
             self._no_message_reason = "no authority yet"
+        self._wake.set()
 
     def invalidate(self):
         """Discard the cached message: a durable epoch change retired it.
@@ -346,6 +347,7 @@ class AuthorityHeartbeatPublisher:
         with self._lock:
             self._message = None
             self._no_message_reason = "map epoch retired"
+        self._wake.set()
 
     def tick(self):
         """Send the cached message, if any, and log an actual send gap."""
@@ -387,9 +389,13 @@ class AuthorityHeartbeatPublisher:
             self._log(f"{now - last:.1f}s between sends: {reason}")
 
     def run(self, closed):
-        """Tick every `period_s` until `closed` is set (a `threading.Event`)."""
+        """Send updates promptly; keep periodic heartbeats when none arrive."""
 
-        while not closed.wait(self._period_s):
+        while not closed.is_set():
+            self._wake.wait(self._period_s)
+            self._wake.clear()
+            if closed.is_set():
+                break
             self.tick()
 
 
@@ -1750,6 +1756,14 @@ class Bridge(Node):
                     {
                         "schema": "swarmdeck.pose-snapshot.v1",
                         "solution": solution.canonical_dict(),
+                        **(
+                            {
+                                "solution_order": list(self.core.solution_order),
+                                "solution_origin": int(self.core.solution_origin),
+                            }
+                            if self.core.solution_origin is not None
+                            else {}
+                        ),
                     },
                     allow_nan=False,
                 ),
@@ -1868,8 +1882,8 @@ class Bridge(Node):
         if gap_reason is not None:
             self.authority_gap_ticks += 1
         # Only the cached message changes here; `authority_heartbeat_thread`
-        # sends it on its own schedule, off this (possibly busy) main
-        # executor, re-validating the durable epoch before every send
+        # wakes on update and retains periodic heartbeats, off this (possibly
+        # busy) main executor, re-validating the durable epoch before every send
         # (`_send_authority`). `authority_gap_reason`/`authority_gap_ticks`
         # above are this tick's own build-failure diagnostic; the heartbeat
         # logs an *actual* send gap on its own terms.

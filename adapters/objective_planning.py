@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 import threading
 import time
@@ -35,6 +35,7 @@ DEFAULT_GOAL_TOLERANCE_M = 0.3
 # reverse exit or an ordinary departure, forward or reverse. Read from the
 # message when installed; mgg_msgs before the constant lacks it.
 DEPARTURE_FIRST_STATUS = 5
+CONTINUE_ROUTE_STATUS = 6
 # Departure legs one objective may take; MGG asking for another fails it.
 MAX_DEPARTURE_LEGS = 2
 # MGG applies a stored reverse exit while the robot is within its
@@ -140,6 +141,13 @@ class MggObjectivePlanning:
             600.0,
             DEFAULT_PRIORITY_WAIT_MAX_S,
         )
+        self.objective_execution_deadline_s = self._bounded_float(
+            config.get("objective_execution_deadline_s", 600.0), 1.0, 3600.0, 600.0
+        )
+        self._continuation_route = None
+        self._continuation_seen = False
+        self._last_continuation_endpoint = None
+        self._continuation_deadline = 0.0
         self.home = config.get("home")
         self._lock = threading.RLock()
         self._objective_kind = None
@@ -485,7 +493,23 @@ class MggObjectivePlanning:
         departure = response.status == getattr(
             self.service_type.Response, "DEPARTURE_FIRST", DEPARTURE_FIRST_STATUS
         )
-        if not departure and response.status != self.service_type.Response.SUCCEEDED:
+        continuation = response.status == getattr(
+            self.service_type.Response, "CONTINUE_ROUTE", CONTINUE_ROUTE_STATUS
+        )
+        if continuation and (
+            objective != "return_home"
+            or not callable(getattr(self.bridge, "flight_home_goal", None))
+        ):
+            return (
+                "failed",
+                "route continuation is only supported for aerial return home",
+                None,
+            )
+        if (
+            not departure
+            and not continuation
+            and response.status != self.service_type.Response.SUCCEEDED
+        ):
             reason = str(
                 getattr(response, "reason", "") or "MGG objective was rejected"
             )
@@ -504,6 +528,58 @@ class MggObjectivePlanning:
             )
         except (AttributeError, TypeError, ValueError) as exc:
             return "failed", f"MGG returned an unsupported path: {exc}", None
+        if continuation:
+            try:
+                current = self.bridge.map_pose()
+                xyz = tuple(float(current[k]) for k in ("x", "y", "z"))
+                if self.frame != self.bridge.navigation_frame.lstrip("/"):
+                    xyz = self._navigation_to_planning(
+                        dict(zip(("x", "y", "z"), xyz)), authority
+                    )
+                if not all(math.isfinite(v) for v in xyz):
+                    raise ValueError
+            except (AttributeError, KeyError, TypeError, ValueError):
+                return "failed", "no current 3D pose for route continuation", None
+            start, end = plan.poses[0], plan.poses[-1]
+            if (
+                math.dist((start.x, start.y, start.z), xyz)
+                > self.departure_start_tolerance_m
+            ):
+                return "failed", "route continuation does not start at the robot", None
+            if math.dist((start.x, start.y, start.z), (end.x, end.y, end.z)) < 0.05:
+                return "failed", "route continuation makes no endpoint progress", None
+            with self._lock:
+                previous = (
+                    self._last_continuation_endpoint if generation is not None else None
+                )
+            if (
+                previous is not None
+                and math.dist(previous, (end.x, end.y, end.z)) < 0.05
+            ):
+                return "failed", "route continuation repeats the reached endpoint", None
+            available = getattr(response, "home_route_length_available", False)
+            if type(available) is not bool:
+                return "failed", "invalid home route estimate availability", None
+            estimate = None
+            if available:
+                estimate = getattr(response, "estimated_home_route_length_m", None)
+                prefix_length = sum(
+                    math.dist((a.x, a.y, a.z), (b.x, b.y, b.z))
+                    for a, b in zip(plan.poses, plan.poses[1:])
+                )
+                if (
+                    type(estimate) not in (int, float)
+                    or not math.isfinite(estimate)
+                    or estimate < 0
+                    or estimate + 1e-8 < prefix_length
+                ):
+                    return "failed", "invalid estimated home route length", None
+            plan = replace(
+                plan,
+                objective_continuation=True,
+                estimated_home_route_length_m=estimate,
+            )
+            return "continuation", str(getattr(response, "reason", "")), plan
         if departure:
             # Only the leg to the refuge: it ends there, not at the goal.
             refused = self._departure_start_error(plan, authority)
@@ -512,7 +588,13 @@ class MggObjectivePlanning:
             reason = str(getattr(response, "reason", "") or "").strip()
             return "departure", reason or "MGG asked for a departure leg first", plan
         endpoint = plan.poses[-1]
-        distance = math.hypot(endpoint.x - goal["x"], endpoint.y - goal["y"])
+        distance = (
+            math.dist(
+                (endpoint.x, endpoint.y, endpoint.z), (goal["x"], goal["y"], goal["z"])
+            )
+            if callable(getattr(self.bridge, "flight_home_goal", None))
+            else math.hypot(endpoint.x - goal["x"], endpoint.y - goal["y"])
+        )
         if distance > FULL_ROUTE_ENDPOINT_TOLERANCE_M:
             return "failed", "MGG whole route endpoint differs from objective", None
         return "ready", "", plan
@@ -594,6 +676,12 @@ class MggObjectivePlanning:
             self._controller_attempts = 0
             self._priority_waited_s = 0.0
             self._departure_legs = 0
+            self._continuation_route = None
+            self._continuation_seen = False
+            self._last_continuation_endpoint = None
+            self._continuation_deadline = (
+                time.monotonic() + self.objective_execution_deadline_s
+            )
             self._departure_route = None
             self._completed_route = None
             self._arrived_leg = None
@@ -696,7 +784,7 @@ class MggObjectivePlanning:
                 outcome = "failed"
             if outcome == "departure":
                 outcome, reason = self._admit_departure(reason, claim.generation, epoch)
-            if outcome not in ("ready", "departure"):
+            if outcome not in ("ready", "departure", "continuation"):
                 if outcome != "superseded" and not self._explore_instead(
                     claim, goal, reason
                 ):
@@ -720,6 +808,8 @@ class MggObjectivePlanning:
                 self._objective_goal = deepcopy(goal)
                 self._active_route = (accepted, plan)
                 self._departure_route = plan if outcome == "departure" else None
+                self._continuation_route = plan if outcome == "continuation" else None
+                self._continuation_seen |= outcome == "continuation"
             return True
         return False
 
@@ -757,8 +847,9 @@ class MggObjectivePlanning:
             self._controller_departed = departed
             if uncounted:
                 self._priority_waited_s += charge_s
-            self._controller_deadline = (
-                time.monotonic() + self.controller_replan_deadline_s
+            self._controller_deadline = min(
+                time.monotonic() + self.controller_replan_deadline_s,
+                self._continuation_deadline if self._continuation_seen else math.inf,
             )
             worker = threading.Thread(
                 target=self._controller_recovery_worker,
@@ -868,7 +959,7 @@ class MggObjectivePlanning:
                     outcome, reason = self._admit_departure(reason, generation, epoch)
                 if outcome == "superseded":
                     return
-                if outcome not in ("ready", "departure"):
+                if outcome not in ("ready", "departure", "continuation"):
                     self._fail_if_current(reason, generation)
                     return
                 # Checked again under the bridge's goal lock, where a terminal
@@ -877,7 +968,8 @@ class MggObjectivePlanning:
                 accepted = self.bridge.follow_path(
                     plan,
                     expected_generation=generation,
-                    pre_submit=lambda: self._recovery_epoch == epoch,
+                    pre_submit=lambda: self._recovery_epoch == epoch
+                    and self._remaining(deadline) > 0,
                 )
                 if (
                     after_leg
@@ -898,6 +990,10 @@ class MggObjectivePlanning:
                     self._objective_goal = deepcopy(goal)
                     self._active_route = (accepted, plan)
                     self._departure_route = plan if outcome == "departure" else None
+                    self._continuation_route = (
+                        plan if outcome == "continuation" else None
+                    )
+                    self._continuation_seen |= outcome == "continuation"
                 return
         finally:
             with self._lock:
@@ -909,7 +1005,10 @@ class MggObjectivePlanning:
         # that route's, or an earlier one's, never a later route's.
         with self._lock:
             active = self._active_route
-            departed = active is not None and active[1] is self._departure_route
+            departed = active is not None and (
+                active[1] is self._departure_route
+                or active[1] is self._continuation_route
+            )
         if active is None or active[0] != self.bridge._goal_generation:
             return
         if self.bridge.nav_status == "succeeded":
@@ -919,6 +1018,14 @@ class MggObjectivePlanning:
                 if not departed:
                     self._completed_route = active[1]
             if departed:
+                if active[1] is self._continuation_route:
+                    endpoint = active[1].poses[-1]
+                    with self._lock:
+                        self._last_continuation_endpoint = (
+                            endpoint.x,
+                            endpoint.y,
+                            endpoint.z,
+                        )
                 # At the refuge: the objective itself is still to come.
                 with self._lock:
                     if self._arrived_leg is not active[1] and (
@@ -973,6 +1080,17 @@ class MggObjectivePlanning:
         zones = getattr(self, "terrain_exclusions", None)
         if zones is not None:
             zones.tick()  # Zone expiry, also without an Explore session.
+        with self._lock:
+            active = self._active_route
+            expired = (
+                self._continuation_seen
+                and active is not None
+                and active[1] is not self._completed_route
+                and time.monotonic() >= self._continuation_deadline
+            )
+        if expired and active is not None and self._owns(active[0]):
+            self._fail_if_current("aerial home objective deadline expired", active[0])
+            return
         self._check_controller_result()
 
     def decorate_state(self, state):
@@ -992,7 +1110,7 @@ class MggObjectivePlanning:
             # After a departure leg, a success in this state may be the leg's,
             # captured before the route that followed it: only the route's
             # own success, as the planner saw it, completes the objective.
-            completion_seen = not self._departure_legs or (
+            completion_seen = not (self._departure_legs or self._continuation_seen) or (
                 active is not None and active[1] is self._completed_route
             )
         active_owned = active is not None and active[0] == generation

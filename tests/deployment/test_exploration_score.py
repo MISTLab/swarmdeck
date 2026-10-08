@@ -954,3 +954,51 @@ def test_departure_origin_and_time_reset_for_multiple_sessions(tmp_path):
     write_run(tmp_path, requests, rows)
     assert metrics(tmp_path, session="old")["start_departure_s"]["value"] is None
     assert metrics(tmp_path, session="new")["start_departure_s"]["value"] == 10
+
+
+def test_native_scorer_attributes_coverage_to_session(tmp_path):
+    def coverage(t, state="exploring", active=True):
+        return event(
+            "coverage_progress",
+            t,
+            dict(
+                active=active,
+                coverage_type=0,
+                authoritative=True,
+                pending=False,
+                completion_declared=False,
+                revision=dict(
+                    deployment_frame="deployment",
+                    map_epoch=1,
+                    solution_revision=1,
+                    map_revision=1,
+                    solution_optimizer=0,
+                    solution_origin=0,
+                ),
+                pose=dict(x=0, y=0, z=0),
+                cell=dict(
+                    x=0, y=0, z=0, layer="ground", state=state, work_complete=True
+                ),
+                counts=dict(
+                    unseen=0,
+                    exploring=1,
+                    covered=0,
+                    blocked=0,
+                    unreachable=0,
+                    pending=0,
+                    eligible_work=1,
+                    observed=1,
+                ),
+            ),
+        )
+
+    write_run(
+        tmp_path,
+        [coverage(0), coverage(1, "covered"), coverage(2, active=False)],
+        rows=[(0, "robot_0", 0, 0, 0), (2, "robot_0", 0, 0, 0)],
+    )
+    result = score_run(tmp_path)
+    assert result["complete"]
+    assert (
+        result["robots"]["robot_0"]["sessions"]["s"]["revisit_fraction"]["value"] == 0.5
+    )

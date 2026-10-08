@@ -271,7 +271,7 @@ discards valid obstacle returns. These projections do not invent ground in
 the lidar's blind region; the planner still requires measured terrain support.
 
 `<ns>/nav_proximity_scan` also carries drop-offs. A return deeper below the
-support plane than `max(max_step_height, r * tan(max_slope))`, with `r` its
+support plane than `max(cliff_min_drop, r * tan(max_slope))`, with `r` its
 horizontal distance from `base_link`, becomes an obstacle at the range where
 its ray crosses that plane, so the costmap shows the edge rather than
 nothing (robot_2 drove off a 5 m ledge in the SubT finals world without
