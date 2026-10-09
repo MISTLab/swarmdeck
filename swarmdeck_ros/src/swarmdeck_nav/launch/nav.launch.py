@@ -14,7 +14,7 @@ def generate_launch_description() -> LaunchDescription:
     namespace = LaunchConfiguration("namespace")
     use_sim_time = LaunchConfiguration("use_sim_time")
     default_params = PathJoinSubstitution(
-        [FindPackageShare("swarmdeck_nav"), "config", "nav2_params.yaml"]
+        [FindPackageShare("swarmdeck_nav"), "config", "nav2_params_v2.yaml"]
     )
     source_params = LaunchConfiguration("params_file")
     tf_topic = LaunchConfiguration("tf_topic")

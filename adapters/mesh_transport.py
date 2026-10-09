@@ -1,19 +1,17 @@
 """Simulated mesh delivery of robot-to-robot traffic (spec §9.2).
 
 The ARGoS mesh medium publishes route snapshots on
-``/swarmdeck/mesh_connectivity`` (``swarmdeck_argos_bridge``). In the ``v2``
-exploration architecture every robot publishes its peer channels on its own
-``tx`` topic and hears each source on a directional ``rx`` topic; the central
-relay (``swarmdeck_mesh_relay``) copies a message onto a recipient's ``rx``
-topic only when :class:`MeshGate` allows it. ``legacy`` keeps the shared
+``/swarmdeck/mesh_connectivity`` (``swarmdeck_argos_bridge``). Every
+simulated robot publishes its peer channels on its own ``tx`` topic and hears
+each source on a directional ``rx`` topic; the central relay
+(``swarmdeck_mesh_relay``) copies a message onto a recipient's ``rx`` topic
+only when :class:`MeshGate` allows it. Hardware robots use the shared
 ``/swarmdeck/<channel>`` topics. Operator traffic is never gated here.
 """
 
 from __future__ import annotations
 
 import math
-
-from adapters.exploration_architecture import ARCHITECTURES
 
 # The robot-to-robot channels carried by std_msgs/String. coverage_link is an
 # opaque phase-3 payload: nothing on the delivery path decodes it.
@@ -29,22 +27,22 @@ WALL_STALE_S = 2.0
 BYTES_PER_MBPS_S = 125_000
 
 
-def legacy_topic(channel: str) -> str:
+def shared_topic(channel: str) -> str:
     return f"/swarmdeck/{_channel(channel)}"
 
 
 def mesh_rx_topic(self_id: str, source: str, channel: str) -> str:
-    """Where ``self_id`` hears ``source`` on ``channel`` in v2."""
+    """Where ``self_id`` hears ``source`` on ``channel`` on the mesh."""
     return f"/swarmdeck/mesh/rx/{self_id}/{source}/{_channel(channel)}"
 
 
 def mesh_topics(
     self_id: str, robot_ids: list[str], channel: str
 ) -> tuple[str, list[str]]:
-    """``self_id``'s v2 transmit topic and its receive topics, one per source
+    """``self_id``'s mesh transmit topic and its receive topics, one per source
     in ``robot_ids`` order. ``self_id`` is one of the sources: its own
     messages come back through the relay, uncharged, as they do on a shared
-    legacy topic."""
+    topic."""
     ids = _robot_ids(robot_ids)
     if self_id not in ids:
         raise ValueError(f"{self_id!r} is not in the mesh fleet")
@@ -224,39 +222,38 @@ class MeshGate:
 class PeerTransport:
     """Where one robot publishes and hears its peer channels.
 
-    ``legacy`` is the shared ``/swarmdeck/<channel>`` topic, subscribed once
-    per node (``shared_subscription``). ``v2`` publishes on the robot's
-    ``tx`` topic and subscribes to one ``rx`` topic per fleet member, which
-    only the mesh relay publishes.
+    Without ``mesh`` it is the shared ``/swarmdeck/<channel>`` topic,
+    subscribed once per node (``shared_subscription``): the hardware fleet's
+    own network. With it (the simulator) the robot publishes on its ``tx``
+    topic and subscribes to one ``rx`` topic per fleet member, which only
+    the mesh relay publishes.
     """
 
     def __init__(
         self,
         node,
         self_id: str,
-        architecture: str = "legacy",
         robot_ids: list[str] | tuple[str, ...] = (),
+        mesh: bool = False,
     ) -> None:
-        if architecture not in ARCHITECTURES:
-            raise ValueError(f"unknown exploration architecture {architecture!r}")
-        self.node, self.self_id, self.architecture = node, self_id, architecture
+        self.node, self.self_id, self.mesh = node, self_id, mesh
         self.robot_ids = tuple(robot_ids)
-        if architecture == "v2":
+        if mesh:
             mesh_topics(self_id, list(self.robot_ids), MESH_CHANNELS[0])
 
     def create_publisher(self, message_type, channel: str, depth: int):
-        if self.architecture == "legacy":
-            topic = legacy_topic(channel)
+        if not self.mesh:
+            topic = shared_topic(channel)
         else:
             topic, _ = mesh_topics(self.self_id, list(self.robot_ids), channel)
         return self.node.create_publisher(message_type, topic, depth)
 
     def create_subscription(self, message_type, channel: str, callback, depth: int):
-        if self.architecture == "legacy":
+        if not self.mesh:
             from adapters.mapping_authority import shared_subscription
 
             return shared_subscription(
-                self.node, message_type, legacy_topic(channel), callback, depth
+                self.node, message_type, shared_topic(channel), callback, depth
             )
         _, topics = mesh_topics(self.self_id, list(self.robot_ids), channel)
         return [

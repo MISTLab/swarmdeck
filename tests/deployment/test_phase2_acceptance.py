@@ -12,7 +12,6 @@ def run(name, area):
             name=name,
             start=dict(
                 sim_s=0,
-                exploration_architecture="v2",
                 robots=list(ROBOTS),
                 drones=["robot_4"],
                 parameters=dict(SWARMDECK_CONFIG="5robot_subt_drone_v2.yaml"),

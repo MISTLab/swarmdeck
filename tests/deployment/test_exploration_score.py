@@ -42,7 +42,6 @@ def write_run(run, events=(), rows=(), drones=("robot_4",)):
                 robots=["robot_0", "robot_1", "robot_4"],
                 drones=list(drones),
                 parameters={"minutes": 2},
-                exploration_architecture="v2",
                 world_from_navigation={
                     r: [0, 0, 0, 0] for r in ("robot_0", "robot_1", "robot_4")
                 },
@@ -261,13 +260,6 @@ def test_score_exact_synthetic_metrics(tmp_path):
 
 def test_unknown_metrics_are_null(tmp_path):
     write_run(tmp_path)
-    start = json.loads((tmp_path / "start.json").read_text())
-    start["exploration_architecture"] = "legacy"
-    (tmp_path / "start.json").write_text(json.dumps(start))
-    shutil.copy(
-        Path(__file__).parent / "fixtures/exploration_il3_excerpt.log",
-        tmp_path / "mgg.log",
-    )
     score = score_run(tmp_path)["metrics"]
     for name in (
         "revisit_fraction",
@@ -783,40 +775,6 @@ def test_fused_map_does_not_count_as_an_independent_observer(tmp_path):
     assert maps["robots"]["robot_0"]["area_m2_per_min"]["value"] == 0
     assert maps["robots"]["robot_1"]["area_m2_per_min"]["value"] == 16
     assert maps["ground"]["cell_overlap"]["value"] == 0
-
-
-@pytest.mark.parametrize("architecture", ["legacy", "v2", None])
-@pytest.mark.parametrize("native_events", [False, True])
-def test_legacy_trials_use_recorded_robot_types(tmp_path, architecture, native_events):
-    events = (
-        [event("goal", 1.0, {"goal_id": 1, "phase": "started", "reason": ""})]
-        if native_events
-        else []
-    )
-    write_run(tmp_path, events=events, drones=("robot_0",))
-    start = json.loads((tmp_path / "start.json").read_text())
-    if architecture is None:
-        start.pop("exploration_architecture")
-    else:
-        start["exploration_architecture"] = architecture
-    (tmp_path / "start.json").write_text(json.dumps(start))
-    source = Path(__file__).parent / "fixtures/exploration_il3_excerpt.log"
-    (tmp_path / "mgg.log").write_text(
-        "".join(
-            "1970-01-01T00:00:01Z " + line.split(" ", 1)[1]
-            for line in source.read_text().splitlines(keepends=True)
-        )
-    )
-    score = score_run(tmp_path)["metrics"]
-    if architecture == "legacy":
-        assert score["ground_requests"]["value"] == 2
-        assert score["drone_requests"]["value"] == 1
-    else:
-        assert "ground_requests" not in score
-        assert "drone_requests" not in score
-    for name in ("revisit_fraction", "false_done"):
-        assert score[name]["value"] is None
-        assert score[name]["reason"] == "requires_phase2_coverage"
 
 
 def nonempty_baseline_without_grid(run):

@@ -76,10 +76,6 @@ def check_phase1a(scores: list[dict], replays: list[dict], qualification: dict) 
             score.get("complete") is True and score.get("evidence_mode") == "trial",
             f"{label}: incomplete or non-trial score",
         )
-        require(
-            start.get("exploration_architecture") == "v2",
-            f"{label}: architecture must be v2",
-        )
         params = obj(start.get("parameters"))
         require(
             Path(str(params.get("SWARMDECK_CONFIG", ""))).name
@@ -175,9 +171,8 @@ def check_phase1a(scores: list[dict], replays: list[dict], qualification: dict) 
         require(
             robot in GROUND
             and manifest.get("run") in runs
-            and manifest.get("robot_type") == "ground"
-            and manifest.get("architecture") == "v2",
-            f"{tag}: not a ground v2 replay from a scored run",
+            and manifest.get("robot_type") == "ground",
+            f"{tag}: not a ground replay from a scored run",
         )
         require(
             replay.get("qualified") is True and local.get("qualified") is True,

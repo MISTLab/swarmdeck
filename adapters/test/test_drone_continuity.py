@@ -1139,10 +1139,7 @@ def test_selector_early_handover(drone_module, sim_module, monkeypatch):
     assert rig.bridge.nav_status == "active" and explorer.active
 
 
-@pytest.mark.parametrize("architecture", ["v2", "legacy"])
-def test_selector_status_is_subscribed_by_identified_drones_only(
-    drone_module, sim_module, monkeypatch, architecture
-):
+def test_selector_status_is_subscribed_by_drones(drone_module, sim_module, monkeypatch):
     import sys
 
     from adapters.exploration import MggExploration
@@ -1165,14 +1162,11 @@ def test_selector_status_is_subscribed_by_identified_drones_only(
         subscriptions[name] = (kind, callback)
 
     rig.bridge.node.create_subscription.side_effect = subscribe
-    rig.bridge.cfg = {"exploration_architecture": architecture}
+    rig.bridge.cfg = {}
     explorer = MggExploration(rig.bridge, {})
     topic = "/robot_4/mgg/viewpoint_selector/status"
-    if architecture == "v2":
-        assert explorer.identified
-        assert subscriptions[topic] == (
-            LocalPlannerStatus,
-            explorer.on_selector_status,
-        )
-    else:
-        assert not explorer.identified and topic not in subscriptions
+    assert explorer.identified
+    assert subscriptions[topic] == (
+        LocalPlannerStatus,
+        explorer.on_selector_status,
+    )

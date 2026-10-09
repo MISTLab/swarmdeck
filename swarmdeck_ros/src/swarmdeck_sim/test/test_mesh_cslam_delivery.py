@@ -376,43 +376,24 @@ for _entry in PEERS:
 
 
 class MeshCslamDeployment(unittest.TestCase):
-    def test_scenario_sets_peer_architecture(self):
+    def test_simulation_puts_peers_on_the_mesh(self):
         from deploy import simulation_launch as launch
 
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             config = root / "scenario.yaml"
-            for value, expected in (("", "legacy"), ("legacy", "legacy"), ("v2", "v2")):
-                config.write_text(
-                    "fleet:\n  robot_count: 3\n  robot_prefix: robot_\n"
-                    + (f"exploration_architecture: {value}\n" if value else "")
-                )
-                args = launch.parser().parse_args(["--scenario", str(config)])
-                with (
-                    patch.object(launch, "STATE_ROOT", root),
-                    patch.dict(
-                        os.environ, {"SWARMDECK_EXPLORATION_ARCHITECTURE": "v2"}
-                    ),
-                ):
-                    spec = launch.build_spec(args, "mesh-test")
-                    environment = launch.process_environment(spec)
-                self.assertEqual(
-                    environment["SWARMDECK_EXPLORATION_ARCHITECTURE"], expected
-                )
-            config.write_text(
-                "fleet:\n  robot_count: 3\n  robot_prefix: robot_\nexploration_architecture: v3\n"
-            )
-            with (
-                patch.object(launch, "STATE_ROOT", root),
-                self.assertRaises(ValueError),
-            ):
-                launch.build_spec(args, "mesh-test")
+            config.write_text("fleet:\n  robot_count: 3\n  robot_prefix: robot_\n")
+            args = launch.parser().parse_args(["--scenario", str(config)])
+            with patch.object(launch, "STATE_ROOT", root):
+                spec = launch.build_spec(args, "mesh-test")
+                environment = launch.process_environment(spec)
+            self.assertEqual(environment["SWARMDECK_MESH"], "1")
 
-    def test_compose_passes_peer_architecture_and_sim_packages_manifest(self):
+    def test_compose_passes_peer_mesh_and_sim_packages_manifest(self):
         compose = (REPO / "deploy/compose/docker-compose.yml").read_text()
         peer_env = compose.split("environment: &peer-env", 1)[1].split("volumes:", 1)[0]
         self.assertIn(
-            'SWARMDECK_EXPLORATION_ARCHITECTURE: "${SWARMDECK_EXPLORATION_ARCHITECTURE:-legacy}"',
+            'SWARMDECK_MESH: "${SWARMDECK_MESH:-0}"',
             peer_env,
         )
         dockerfile = (REPO / "deploy/docker/Dockerfile.sim").read_text()

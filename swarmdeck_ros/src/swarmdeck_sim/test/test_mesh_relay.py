@@ -105,7 +105,7 @@ def mesh():
     received = defaultdict(list)
     transports = {}
     for robot in ROBOTS:
-        transport = PeerTransport(graph.node(), robot, "v2", ROBOTS)
+        transport = PeerTransport(graph.node(), robot, ROBOTS, mesh=True)
         transports[robot] = transport
         for channel in relay_module.MESH_CHANNELS:
             transport.create_subscription(
@@ -148,11 +148,11 @@ def test_relay_routes_real_publish_receive(mesh):
     assert counters["robot_0"]["robot_2"]["peer_poses"]["drops"] == {"disconnected": 1}
 
 
-def test_legacy_keeps_topics_and_v2_isolates_recipients(mesh):
+def test_shared_keeps_topics_and_the_mesh_isolates_recipients(mesh):
     graph = Graph()
-    legacy = PeerTransport(graph.node(), "robot_0")
-    legacy.create_publisher(str, "intentions", 20)
-    legacy.create_subscription(str, "intentions", lambda _msg: None, 20)
+    shared = PeerTransport(graph.node(), "robot_0")
+    shared.create_publisher(str, "intentions", 20)
+    shared.create_subscription(str, "intentions", lambda _msg: None, 20)
     assert graph.publishers == ["/swarmdeck/intentions"]
     assert list(graph.subscribers) == ["/swarmdeck/intentions"]
 
@@ -234,16 +234,12 @@ def _mesh_relay_actions():
     return namespace["mesh_relay_actions"]
 
 
-def test_session_starts_the_relay_only_for_v2():
+def test_session_starts_the_relay():
     actions = _mesh_relay_actions()
-    assert actions({}, "robot_", 3) == []
-    assert actions({"exploration_architecture": "legacy"}, "robot_", 3) == []
-    (relay,) = actions({"exploration_architecture": "v2"}, "robot_", 3)
+    (relay,) = actions({}, "robot_", 3)
     cmd = relay["cmd"]
     assert Path(cmd[1]) == Path(relay_module.__file__).resolve()
     assert cmd[2:4] == ["--robots", "robot_0,robot_1,robot_2"]
     assert cmd[-1] == "use_sim_time:=true"
-    with pytest.raises(ValueError):
-        actions({"exploration_architecture": "v3"}, "robot_", 3)
     cmake = (REPO / "swarmdeck_ros/src/swarmdeck_sim/CMakeLists.txt").read_text()
     assert "nodes/swarmdeck_mesh_relay.py" in cmake

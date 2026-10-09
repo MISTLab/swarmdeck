@@ -1,16 +1,12 @@
-# SwarmDeck session config: phase-1 acceptance of exploration v2 (C8,
-# docs/operations/exploration-v2-ground.md). It is 5robot_subt_drone.yaml with
-# two changes only (tests/deployment/test_mgg_launch.py checks that):
-# exploration_architecture v2, which phase 1a applies to the four ground
-# robots while the drone stays legacy (C3), and an unlimited, uncapped mesh,
-# because phase 1 qualifies planning, not comms.
+# SwarmDeck session config for exploration trials. It is
+# 5robot_subt_drone.yaml with one change (tests/deployment/test_mgg_launch.py
+# checks that): an unlimited, uncapped mesh, to qualify planning, not comms.
 #
 # The base scenario: the SubT Finals fleet (two Bunkers, a Scout Mini, a Spot) and the drone scout (docs/superpowers/specs/2026-09-25-drone-scout-design.md).
 # The ground fleet stands as in 4robot_subt_finals.yaml; the drone stands
 # behind it in the hangar, on its pad, facing the tunnel. Fleet-wide Explore
 # releases it immediately only in flight state 'flying'; otherwise it stays queued.
 name: 5robot_subt_drone_v2
-exploration_architecture: v2
 seed: 20260801
 world: subt_finals
 

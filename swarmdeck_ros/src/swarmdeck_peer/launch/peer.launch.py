@@ -5,10 +5,10 @@ peer domain), SWARMDECK_PEER_NAMES (JSON array), SWARMDECK_PEER_INDEX.
 SWARMDECK_SENSOR_DOMAIN_ID may select a separate robot-local sensor domain.
 Robot-specific sensor topics and frames are explicit overrides for hardware.
 
-SWARMDECK_EXPLORATION_ARCHITECTURE ("legacy" or "v2", default legacy; contract
-C3) selects the simulated mesh's directional C-SLAM peer topics under v2
-(swarmdeck.mesh_topics, deploy/cslam/mesh_endpoints.json). The mesh relay
-names robots robot_<index>, so a v2 fleet's peer names must match.
+SWARMDECK_MESH ("1" in the simulator, default off) selects the simulated
+mesh's directional C-SLAM peer topics (swarmdeck.mesh_topics,
+deploy/cslam/mesh_endpoints.json). The mesh relay names robots
+robot_<index>, so a mesh fleet's peer names must match.
 
 SWARMDECK_PEER_BODY_MASK ("true" to enable, default off) drops lidar returns
 that fall inside another robot at the capture stamp. It requires
@@ -29,7 +29,6 @@ from launch.event_handlers import OnProcessExit
 from launch.events import Shutdown
 from launch_ros.actions import Node
 
-from adapters.exploration_architecture import exploration_architecture
 from autonomy.map_epochs import claim_map_epoch, robot_run_id
 from autonomy.mission_gc import (
     DEFAULT_KEEP_RECENT,
@@ -71,23 +70,16 @@ def simulation_keyframe_overrides(capture_provider):
 
 
 def mesh_topics_enabled(names):
-    """Directional mesh topics for C-SLAM peer traffic iff the C3 resolver
-    says v2. The relay addresses C-SLAM robot index N as ``robot_N``."""
-    architecture = exploration_architecture(
-        {
-            "exploration_architecture": os.environ.get(
-                "SWARMDECK_EXPLORATION_ARCHITECTURE"
-            )
-            or None
-        }
-    )
-    if architecture != "v2":
+    """Directional mesh topics for C-SLAM peer traffic iff SWARMDECK_MESH is
+    1 (the simulator; hardware has no relay). The relay addresses C-SLAM
+    robot index N as ``robot_N``."""
+    if os.environ.get("SWARMDECK_MESH") != "1":
         return False
     for index, name in enumerate(names):
         if name != f"robot_{index}":
             raise ValueError(
                 f"mesh peer {index} is named {name!r}, not 'robot_{index}'; "
-                "the v2 mesh relay addresses C-SLAM peers by index"
+                "the mesh relay addresses C-SLAM peers by index"
             )
     return True
 

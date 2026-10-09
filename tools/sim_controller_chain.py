@@ -63,7 +63,6 @@ def isolate(model, output, platform, trace_image):
             BACKEND_HOST="127.0.0.1",
             MEDIA_HOST="127.0.0.1",
             SWARMDECK_SERVER_URL="http://127.0.0.1:8080",
-            SWARMDECK_EXPLORATION_ARCHITECTURE="v2",
             SWARMDECK_ROBOT_POSES="ground_truth",
             SWARMDECK_SOFTWARE_RENDER="true",
             ADAPTER_DELAY="5",
@@ -327,7 +326,6 @@ def main():
     (a.output / "make_argos_world.py").write_text(s)
     config = {
         "name": a.output.name,
-        "exploration_architecture": "v2",
         "seed": 20261008,
         "fleet": {
             "robot_count": 1,

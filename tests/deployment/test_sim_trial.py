@@ -2035,15 +2035,14 @@ def test_the_state_recorder_writes_robot_states_until_stopped(tmp_path):
     assert records[-1]["flight"]["state"] == "landed"
 
 
-@pytest.mark.parametrize("architecture", ["legacy", "v2"])
 def test_run_trial_records_states_and_launches_drones_before_explore(
-    tmp_path, monkeypatch, architecture
+    tmp_path, monkeypatch
 ):
     trial = sim_trial.Trial(run_args(tmp_path))
     trial.run.mkdir(parents=True)
     calls = []
     trial.launch = lambda: calls.append("launch")
-    trial.describe_stack = lambda: {"exploration_architecture": architecture}
+    trial.describe_stack = lambda: {}
     trial.robots = ["robot_0", "robot_4"]
     trial.mission = "m"
     trial.start_recorder = lambda: calls.append("recorder")
@@ -2081,7 +2080,6 @@ def test_run_trial_records_states_and_launches_drones_before_explore(
     assert start["sim_s"] == 10.0  # parked calibration stays immutable
     assert start["exploration_start_sim_s"] == 310.0
     assert start["drones"] == ["robot_4"]
-    assert start["exploration_architecture"] == architecture
     # The drones come from the parked fleet state it read for calibration.
     assert len(polls) == 1
 
@@ -2090,7 +2088,7 @@ def test_a_ground_only_run_asks_the_fleet_once(tmp_path, monkeypatch):
     trial = sim_trial.Trial(run_args(tmp_path))
     trial.run.mkdir(parents=True)
     trial.launch = lambda: None
-    trial.describe_stack = lambda: {"exploration_architecture": "legacy"}
+    trial.describe_stack = lambda: {}
     trial.robots = ["robot_0"]
     trial.mission = "m"
     trial.start_recorder = trial.wait_ready = trial.start_state_recorder = lambda: None
@@ -2446,70 +2444,9 @@ def test_save_logs_preserves_other_evidence_when_event_extraction_fails(
 
 
 @pytest.mark.parametrize(
-    "text, expected",
-    [
-        ("fleet:\n  robot_count: 4\n", "legacy"),
-        ("exploration_architecture: legacy\n", "legacy"),
-        ("exploration_architecture: v2\n", "v2"),
-        ('exploration_architecture: "v2" # comment\n', "v2"),
-        ("exploration_architecture: null\n", "legacy"),
-        ("nested:\n  exploration_architecture: v2\n", "legacy"),
-        ("exploration_architecture: unknown\n", None),
-        ("exploration_architecture: legacy\nexploration_architecture: v2\n", None),
-    ],
-)
-def test_describe_stack_resolves_scenario_without_host_yaml(
-    monkeypatch, tmp_path, text, expected
-):
-    import sys
-
-    from deploy.simulation_launch import architecture_from_config
-
-    monkeypatch.setitem(sys.modules, "yaml", None)
-    trial = sim_trial.Trial(
-        sim_trial.parser().parse_args(["run", "--attach", "--scenario", "ignored"])
-    )
-    trial.inspect_env = lambda service: (
-        {"SWARMDECK_MISSION_ID": "m", "SWARMDECK_CONFIG": "/app/configs/actual.yaml"}
-        if service == "sim"
-        else {}
-    )
-
-    def read_config(*args, **kwargs):
-        assert args == (
-            "exec",
-            trial.container("sim"),
-            "cat",
-            "--",
-            "/app/configs/actual.yaml",
-        )
-        assert kwargs == {"capture": True}
-        return text
-
-    trial.docker = read_config
-    config = tmp_path / "scenario.yaml"
-    config.write_text(text)
-    if expected is None:
-        with pytest.raises(ValueError, match="exploration_architecture"):
-            trial.describe_stack()
-        with pytest.raises(ValueError, match="exploration_architecture"):
-            architecture_from_config(config)
-    else:
-        parameters = trial.describe_stack()
-        assert parameters["exploration_architecture"] == expected
-        assert trial.architecture == architecture_from_config(config) == expected
-
-
-@pytest.mark.parametrize(
-    "explicit,architecture,enabled",
-    [
-        (None, "v2", True),
-        (None, "legacy", False),
-        (False, "v2", False),
-        (True, "legacy", True),
-    ],
+    "explicit,enabled", [(None, True), (False, False), (True, True)]
 )
 def test_controller_capture_and_raw_replay_share_explicit_recording_policy(
-    explicit, architecture, enabled
+    explicit, enabled
 ):
-    assert sim_trial.replay_recording_enabled(explicit, architecture) is enabled
+    assert sim_trial.replay_recording_enabled(explicit) is enabled

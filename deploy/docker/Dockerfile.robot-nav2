@@ -29,13 +29,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       ros-humble-robot-localization \
     && rm -rf /var/lib/apt/lists/*
 
-# The exploration architecture switch (contract C3) that botman.launch.py and
-# aslan.launch.py resolve their exploration_architecture argument with. As in
-# the repository, `adapters` is a namespace package: no __init__.py (C7a).
-COPY adapters/exploration_architecture.py /opt/swarmdeck_shared/adapters/exploration_architecture.py
-# The base image sets no PYTHONPATH; sourcing ROS prepends its own to this.
-ENV PYTHONPATH=/opt/swarmdeck_shared
-
 COPY deploy/docker/robot-nav2-entrypoint.sh /usr/local/bin/robot-nav2-entrypoint.sh
 RUN chmod +x /usr/local/bin/robot-nav2-entrypoint.sh
 

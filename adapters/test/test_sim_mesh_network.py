@@ -127,13 +127,13 @@ class _ClockNode:
         return MagicMock()
 
 
-def test_sim_bridge_reports_mesh_network_in_v2_only(sim_module, monkeypatch):
+def test_sim_bridge_reports_mesh_network(sim_module, monkeypatch):
     def no_ping(*args, **kwargs):
-        raise AssertionError("v2 sim network state must not probe the network")
+        raise AssertionError("sim network state must not probe the network")
 
     node = _ClockNode(sim_s=5.0)
     (v2,) = sim_module.build_bridges(
-        node, "http://backend", "robot_", ["bunker"], {}, {}, architecture="v2"
+        node, "http://backend", "robot_", ["bunker"], {}, {}
     )
     assert v2.cfg["network_iface"] == "mesh"
     assert v2._network_quality("mesh")["reason"] == "stale"
@@ -153,13 +153,6 @@ def test_sim_bridge_reports_mesh_network_in_v2_only(sim_module, monkeypatch):
     assert v2._network_quality("mesh")["tick"] == 50
     monkeypatch.setattr(sim_module.time, "monotonic", lambda: 102.5)
     assert v2._network_quality("mesh")["reason"] == "stale"
-
-    legacy_node = _ClockNode(sim_s=5.0)
-    (legacy,) = sim_module.build_bridges(
-        legacy_node, "http://backend", "robot_", ["bunker"], {}, {}
-    )
-    assert legacy.cfg["network_iface"] == ""
-    assert CONNECTIVITY_TOPIC not in legacy_node.subscriptions
 
 
 @pytest.mark.parametrize(
@@ -182,7 +175,7 @@ def test_bridge_and_gate_share_snapshot_validation(sim_module, monkeypatch, chan
 
     node = _ClockNode(sim_s=5.0)
     (bridge,) = sim_module.build_bridges(
-        node, "http://backend", "robot_", ["bunker"], {}, {}, architecture="v2"
+        node, "http://backend", "robot_", ["bunker"], {}, {}
     )
     gate = MeshGate(["robot_0"])
     initial = relayed_snapshot()

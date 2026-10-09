@@ -44,7 +44,7 @@ def snapshot(source=1):
 def exchange(monkeypatch):
     monkeypatch.setitem(sys.modules, "std_msgs.msg", NS(String=NS))
     node = Node()
-    transport = PeerTransport(node, "robot_0", "v2", ["robot_0", "robot_1"])
+    transport = PeerTransport(node, "robot_0", ["robot_0", "robot_1"], mesh=True)
     bridge = NS(id="robot_0", node=node, peer_transport=transport)
     current = dict(
         mission_id="run",

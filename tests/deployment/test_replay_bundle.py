@@ -65,7 +65,6 @@ def make_run(
     *,
     robot="robot_0",
     aerial=False,
-    architecture="v2",
     clock=tuple((1000.0 + s, float(s)) for s in range(101)),
     bag=True,
 ):
@@ -77,7 +76,6 @@ def make_run(
             {
                 "version": 1,
                 "config": "/app/configs/5robot_subt_drone_v2.yaml",
-                "architecture": architecture,
                 "swarmdeck": "a" * 40,
                 "robots": {
                     robot: {
@@ -257,7 +255,6 @@ def test_export_bundle_hashes_and_event_order(tmp_path):
     assert manifest["robot"] == "robot_0"
     assert manifest["run"] == "run"
     assert manifest["robot_type"] == "ground"
-    assert manifest["architecture"] == "v2"
     assert manifest["config"]["platform"] == "bunker"
     assert manifest["git"] == {"swarmdeck": "a" * 40, "mgg": None}
     assert manifest["git_reasons"]["mgg"]
@@ -467,27 +464,24 @@ def test_replay_latched_tf_and_missing_clock(tmp_path):
             export_replay_bundle(run, "robot_0", tmp_path / f"{name}-bundle")
 
 
-def test_recorder_robots_json_types_and_architecture(tmp_path):
+def test_recorder_robots_json_types(tmp_path):
     robots = [f"robot_{i}" for i in range(5)]
-    legacy = replay_robots(
+    recorded = replay_robots(
         robots, REPO / "configs" / "5robot_subt_drone.yaml", app=REPO
     )
-    assert legacy["architecture"] == "legacy"
-    assert legacy["robots"]["robot_4"] == {
+    assert recorded["robots"]["robot_4"] == {
         "robot_type": "aerial",
         "platform": "drone",
         "topics": replay_topics("robot_4", aerial=True),
     }
-    assert legacy["robots"]["robot_0"]["robot_type"] == "ground"
-    assert legacy["robots"]["robot_0"]["topics"] == replay_topics("robot_0", False)
+    assert recorded["robots"]["robot_0"]["robot_type"] == "ground"
+    assert recorded["robots"]["robot_0"]["topics"] == replay_topics("robot_0", False)
     v2 = tmp_path / "v2.yaml"
     v2.write_text(
-        "exploration_architecture: v2\n"
         "fleet:\n  robot_count: 2\n  robot_type: bunker\n"
         "  robot_types:\n    robot_1: drone\n"
     )
     resolved = replay_robots(["robot_0", "robot_1"], v2, app=REPO)
-    assert resolved["architecture"] == "v2"
     assert resolved["config"] == str(v2)
     assert [r["robot_type"] for r in resolved["robots"].values()] == [
         "ground",
@@ -496,30 +490,19 @@ def test_recorder_robots_json_types_and_architecture(tmp_path):
     with pytest.raises(ValueError):
         replay_robots(["drone_0", "drone_1"], v2, app=REPO)
 
-    # The exporter takes the robot type and architecture from robots.json.
+    # The exporter takes the robot type from robots.json.
     run = make_run(tmp_path / "aerial", [], robot="robot_4", aerial=True)
     manifest, _ = exported(tmp_path / "aerial", run, robot="robot_4")
-    assert (manifest["robot_type"], manifest["architecture"]) == ("aerial", "v2")
+    assert manifest["robot_type"] == "aerial"
 
 
-@pytest.mark.parametrize("architecture", ["legacy", "v2"])
 @pytest.mark.parametrize("flag", [None, "--record-replay", "--no-record-replay"])
-def test_start_recorder_replay_policy(monkeypatch, tmp_path, architecture, flag):
+def test_start_recorder_replay_policy(monkeypatch, tmp_path, flag):
     trial = sim_trial.Trial(
         sim_trial.parser().parse_args(
             ["run", "--run-dir", str(tmp_path / "run")] + ([flag] if flag else [])
         )
     )
-    trial.inspect_env = lambda service: (
-        {"SWARMDECK_MISSION_ID": "m", "SWARMDECK_CONFIG": "/app/configs/scenario.yaml"}
-        if service == "sim"
-        else {}
-    )
-    trial.docker = lambda *args, **kw: (
-        "exploration_architecture: v2\n" if architecture == "v2" else "{}\n"
-    )
-    parameters = trial.describe_stack()
-    assert parameters["exploration_architecture"] == architecture
     trial.robots = ["robot_0", "robot_4"]
     trial.sessions_mount = lambda: tmp_path / "sessions"
     calls = []
@@ -532,9 +515,7 @@ def test_start_recorder_replay_policy(monkeypatch, tmp_path, architecture, flag)
     trial.start_recorder()
     script = calls[-1][-1]
     assert "--robots robot_0 robot_4" in script
-    assert ("--replay" in script) == (
-        flag == "--record-replay" or (flag is None and architecture == "v2")
-    )
+    assert ("--replay" in script) == (flag != "--no-record-replay")
     assert f"--swarmdeck-revision {'b' * 40}" in script
 
 

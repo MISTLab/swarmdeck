@@ -11,7 +11,6 @@ from adapters.exploration import (
     MggExploration,
     is_physical_no_progress_failure,
 )
-from adapters.exploration_architecture import exploration_architecture
 from adapters.route_progress import AmbiguousRouteProgress
 
 from adapters.local_events import (
@@ -34,15 +33,8 @@ from adapters.local_motion_fence import bridge_local_fence
 from adapters.local_path import BREAK, START, LocalPathSplicer, local_path
 
 
-def ground_v2(bridge):
-    cfg = bridge.cfg or {}
-    architecture = exploration_architecture(
-        cfg, cfg.get("exploration"), cfg.get("planning")
-    )
-    return (
-        architecture == "v2"
-        and getattr(bridge, "robot_type", None) not in AERIAL_ROBOT_TYPES
-    )
+def ground_robot(bridge):
+    return getattr(bridge, "robot_type", None) not in AERIAL_ROBOT_TYPES
 
 
 def local_executor(bridge):
@@ -509,12 +501,17 @@ class LocalPathExecutor:
                 if target != self._guidance_target:
                     self.route_id = str(uuid4())
                     self._guidance_target = target
+                    # The dashboard draws the robot's goal; show the held target.
+                    self.bridge.goal = {
+                        "x": msg.target.x, "y": msg.target.y, "z": msg.target.z, "yaw": 0.0,
+                    }
                     self._reset_recovery_budget()
                     length = route_length_m(list(msg.route) + [msg.target])
                     self._start_route(length if math.isfinite(length) else 0.0)
             elif self.mode == "EXPLORE":
                 # No target any more (NONE or COMPLETE): its route is over.
                 self._guidance_target = None
+                self.bridge.goal = None
                 self._end_route(
                     "cancelled",
                     "guidance complete" if msg.kind == 2 else "guidance without target",

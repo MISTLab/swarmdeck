@@ -86,7 +86,6 @@ def load_manifest(path: Path) -> dict:
         "run",
         "robot",
         "robot_type",
-        "architecture",
         "session_id",
         "inputs",
         "config",
@@ -575,10 +574,7 @@ def run_replay(
         "manifest": {
             "path": str(manifest_path),
             "sha256": sha256(manifest_path),
-            **{
-                key: data[key]
-                for key in ("run", "robot", "robot_type", "architecture", "session_id")
-            },
+            **{key: data[key] for key in ("run", "robot", "robot_type", "session_id")},
         },
         "inputs": [
             {key: entry[key] for key in ("path", "sha256", "kind")} | {"verified": True}

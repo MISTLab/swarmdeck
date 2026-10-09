@@ -132,7 +132,7 @@ def test_native_offer_result_wire_through_mesh_and_operator(monkeypatch):
             cfg={},
             exploration=NS(active=True, status="exploring"),
         )
-        bridge.peer_transport = PeerTransport(node, name, "v2", names)
+        bridge.peer_transport = PeerTransport(node, name, names, mesh=True)
         current = dict(
             mission_id=native["deployment_frame"].removeprefix("deployment:"),
             component_id=native["component_id"],

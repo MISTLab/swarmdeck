@@ -110,7 +110,8 @@ def rig(monkeypatch, responder):
     bridge.node.create_client.return_value = client
     bridge.node.get_clock().now().to_msg.return_value = NS(sec=12, nanosec=34)
     bridge.node.create_timer.return_value = Mock()
-    # A ground robot: no flight hook for its home goal.
+    # The whole-route path is the drone's; these cases give it no flight hooks.
+    bridge.robot_type = "iridia_drone"
     bridge.flight_home_goal = None
     bridge.flight_navigate_goal = None
     bridge.exploration_refusal = None
@@ -1463,7 +1464,7 @@ def test_an_exploration_handoff_cannot_erase_a_replacement_claim(monkeypatch):
 
 def test_v2_objective_uses_follow_route_not_legacy_departure(monkeypatch):
     bridge, planner, client = rig(monkeypatch, lambda req: response_for(req))
-    bridge.cfg = {"exploration_architecture": "v2"}
+    bridge.cfg = {}
     bridge.robot_type = "bunker"
     executor = Mock()
     executor.begin.return_value = "fresh-session"
@@ -1481,7 +1482,7 @@ def test_v2_objective_uses_follow_route_not_legacy_departure(monkeypatch):
 @pytest.mark.parametrize("tolerance", [float("nan"), float("inf"), -1, "bad"])
 def test_v2_invalid_tolerance_fails_claim_without_raising(monkeypatch, tolerance):
     bridge, planner, _ = rig(monkeypatch, lambda req: response_for(req))
-    bridge.cfg = {"exploration_architecture": "v2"}
+    bridge.cfg = {}
     bridge.robot_type = "bunker"
     executor = Mock()
     # Use the real begin's validation, not Mock's acceptance of NaN.
@@ -1498,7 +1499,7 @@ def test_v2_invalid_tolerance_fails_claim_without_raising(monkeypatch, tolerance
 
 def test_v2_goal_tolerance_comes_from_planning_config(monkeypatch):
     bridge, _, _ = rig(monkeypatch, lambda req: response_for(req))
-    bridge.cfg = {"exploration_architecture": "v2"}
+    bridge.cfg = {}
     bridge.robot_type = "bunker"
     planner = MggObjectivePlanning(bridge, {"goal_tolerance_m": 0.15})
     executor = Mock()

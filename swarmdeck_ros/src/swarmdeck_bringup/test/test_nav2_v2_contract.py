@@ -1,6 +1,6 @@
 """Static contract for the controller-only ground v2 Nav2 stack (C3).
 
-Under ``exploration_architecture: v2`` MGG's local planner owns the route and
+MGG's local planner owns the route and
 the ground admission; Nav2 only tracks the spliced path (MPPI, which may turn
 in place and reverse) and keeps live collision data. The terrain MGG refused
 reaches the costmap as a static layer that no live sensor may clear.
@@ -21,18 +21,10 @@ CONFIG_DIR = NAV / "config"
 NAV_LAUNCH = NAV / "launch/nav.launch.py"
 SESSION = REPO / "swarmdeck_ros/src/swarmdeck_bringup/launch/session.launch.py"
 
-# (v2 params, legacy params it replaces, (vx max, vx min, yaw rate max)).
+# (params, (vx max, vx min, yaw rate max)).
 V2_PARAMS = {
-    "simulation": (
-        CONFIG_DIR / "nav2_params_v2.yaml",
-        CONFIG_DIR / "nav2_params.yaml",
-        (0.6, -0.15, 1.2),
-    ),
-    "hardware": (
-        CONFIG_DIR / "botman_nav2_params_v2.yaml",
-        CONFIG_DIR / "botman_nav2_params.yaml",
-        (0.4, -0.2, 0.45),
-    ),
+    "simulation": (CONFIG_DIR / "nav2_params_v2.yaml", (0.6, -0.15, 1.2)),
+    "hardware": (CONFIG_DIR / "botman_nav2_params_v2.yaml", (0.4, -0.2, 0.45)),
 }
 
 # nav2_costmap_2d cost values.
@@ -94,7 +86,7 @@ def combine(combination_method: int, master: int, cost: int) -> int:
 
 @pytest.mark.parametrize("target", V2_PARAMS)
 def test_v2_controller_contract(target):
-    path, _, (vx_max, vx_min, wz_max) = V2_PARAMS[target]
+    path, (vx_max, vx_min, wz_max) = V2_PARAMS[target]
     document = _document(path)
     # Controller-only: no planner, behavior tree or recovery server config.
     assert set(document) == {"controller_server", "local_costmap", "velocity_smoother"}
@@ -152,7 +144,7 @@ def test_path_alignment_can_activate_with_local_planner_sampling(target):
 
 @pytest.mark.parametrize("target", V2_PARAMS)
 def test_terrain_cannot_be_cleared_by_live_obstacle(target):
-    path, legacy_path, _ = V2_PARAMS[target]
+    path, _ = V2_PARAMS[target]
     costmap = _costmap(path)
     assert costmap["rolling_window"] is True
     assert costmap["plugins"] == ["terrain_layer", "obstacle_layer", "inflation_layer"]
@@ -167,9 +159,6 @@ def test_terrain_cannot_be_cleared_by_live_obstacle(target):
     obstacle = costmap["obstacle_layer"]
     assert obstacle["plugin"] == "nav2_costmap_2d::ObstacleLayer"
     assert costmap["inflation_layer"]["plugin"] == "nav2_costmap_2d::InflationLayer"
-    # The live sources are exactly the legacy stack's.
-    legacy = _costmap(legacy_path)["obstacle_layer"]
-    assert {k: v for k, v in obstacle.items() if k != "combination_method"} == legacy
 
     refused = static_layer_cost(costmap, GRID_REFUSED)
     merged_cost = combine(obstacle["combination_method"], refused, FREE_SPACE)
@@ -226,23 +215,10 @@ def _load(path: Path, name: str):
 
 
 @pytest.mark.parametrize("robot", ["botman", "aslan"])
-def test_hardware_launch_selects_params_by_architecture(monkeypatch, robot):
+def test_hardware_launch_uses_the_controller_only_params(monkeypatch, robot):
     _stub_launch(monkeypatch)
     module = _load(NAV / f"launch/{robot}.launch.py", f"{robot}_v2_launch")
-    assert module.nav2_params_file("v2") == "botman_nav2_params_v2.yaml"
-    assert module.nav2_params_file("legacy") == "botman_nav2_params.yaml"
-    for value in ("v3", ""):
-        with pytest.raises(ValueError, match="exploration_architecture"):
-            module.nav2_params_file(value)
-    arguments = {
-        action.args[0]: action.default_value
-        for action in module.generate_launch_description()
-        if getattr(action, "args", None) and isinstance(action.args[0], str)
-    }
-    assert arguments["exploration_architecture"] == "legacy"
-    (include,) = module.nav2_include(
-        {"exploration_architecture": "v2", "use_sim_time": "false"}
-    )
+    (include,) = module.nav2_include({"use_sim_time": "false"})
     params = dict(include.launch_arguments)["params_file"]
     assert params[-1] == "botman_nav2_params_v2.yaml"
     assert (CONFIG_DIR / params[-1]).is_file()
@@ -270,7 +246,7 @@ def _sim_nav_includes(monkeypatch, tmp_path, config):
     return includes
 
 
-def test_simulation_selects_v2_params_from_the_scenario(monkeypatch, tmp_path):
+def test_simulation_uses_the_controller_only_params(monkeypatch, tmp_path):
     v2 = _sim_nav_includes(
         monkeypatch, tmp_path, REPO / "configs/5robot_subt_drone_v2.yaml"
     )
@@ -279,9 +255,3 @@ def test_simulation_selects_v2_params_from_the_scenario(monkeypatch, tmp_path):
     for arguments in v2.values():
         assert arguments["params_file"][-1] == "/config/nav2_params_v2.yaml"
     assert (CONFIG_DIR / "nav2_params_v2.yaml").is_file()
-
-    legacy = _sim_nav_includes(
-        monkeypatch, tmp_path, REPO / "configs/5robot_subt_drone.yaml"
-    )
-    assert sorted(legacy) == sorted(v2)
-    assert all("params_file" not in arguments for arguments in legacy.values())

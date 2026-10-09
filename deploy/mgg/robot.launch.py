@@ -17,7 +17,6 @@ from launch_ros.actions import Node
 _ROOT = str(Path(__file__).resolve().parents[2])
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
-from adapters.exploration_architecture import exploration_architecture  # noqa: E402
 
 # Every planner publishes its global roadmap to one shared topic and reads the
 # others' from it, dropping its own (upstream's mgg_argos swarm launch).
@@ -120,19 +119,16 @@ def robot_nodes(
     planner_overrides=None,
     peers=(),
     robot_poses="cslam",
-    architecture="legacy",
     cloud_topic=None,
 ):
     """One robot's MGG planner and PCI. With `peers`, the planner shares its
     roadmap with theirs on ROADMAP_TOPIC, placed by robot_poses.py from the
     `robot_poses` source (robot_poses.SOURCES).
 
-    `architecture` is the exploration architecture (C3). Under "v2" a ground
-    robot also runs MGG's local planner on its raw scan, `cloud_topic` or
-    /<robot>/scan/points; an aerial planner runs its own viewpoint selector
-    on the drone's odometry-frame scan, /<robot>/scan/points_odom and
-    /<robot>/scan/origin_odom (phase 1b)."""
-    architecture = exploration_architecture({"exploration_architecture": architecture})
+    A ground robot also runs MGG's local planner on its raw scan,
+    `cloud_topic` or /<robot>/scan/points; an aerial planner runs its own
+    viewpoint selector on the drone's odometry-frame scan,
+    /<robot>/scan/points_odom and /<robot>/scan/origin_odom."""
     template = os.environ.get("SWARMDECK_PLANNING_FRAME_TEMPLATE")
     if template is not None:
         if template.count("{robot}") != 1:
@@ -146,11 +142,6 @@ def robot_nodes(
     overrides = {
         "PlanningParams.global_frame_id": frame,
         "PlanningParams.robot_id": robot_index,
-        # Upstream waits 15 cycles without a frontier before it repositions
-        # over the global graph, replanning at 10 Hz. PCI's external mode
-        # retries an empty cycle with a backoff, so three cycles reach the
-        # same decision in seconds instead of a minute of standing still.
-        "auto_global_planner_low_gain_rounds": 3,
         # The keyframe map carves free space at keyframes only, so a parked
         # robot's body volume is mostly unobserved until it moves; admit
         # lattice cells over mapped ground whose body volume is partly
@@ -174,10 +165,9 @@ def robot_nodes(
     overrides.update(map_backend_parameters(robot))
     if size:
         overrides["RobotParams.size"] = size
-    overrides["exploration_architecture"] = architecture
     aerial = overrides.get("RobotParams.type") == "kAerialRobot"
     selector_remaps = []
-    if aerial and architecture == "v2":
+    if aerial:
         selector_remaps = [
             ("scan_points", f"/{robot}/scan/points_odom"),
             ("scan_origin", f"/{robot}/scan/origin_odom"),
@@ -209,7 +199,7 @@ def robot_nodes(
             remappings=tf_remaps + [("odometry", odom)],
         ),
     ]
-    if architecture == "v2" and not aerial:
+    if not aerial:
         nodes.append(
             Node(
                 package="mgg_ros",

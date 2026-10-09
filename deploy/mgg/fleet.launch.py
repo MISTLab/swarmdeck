@@ -57,23 +57,19 @@ MAP_STEP_TOLERANCE_M = 0.15
 # robot's path end its turning radius 0.5*hypot(L, W) plus 0.05 m from walls,
 # and adds this margin on top. Every platform takes MGG's default.
 VIEWPOINT_CLEARANCE_MARGIN_M = {"scout_mini": 0.1, "bunker": 0.1, "spot": 0.1}
-# A boxed-in robot may back straight out, and back out of a narrow endpoint
-# to a refuge (MGG's reverse exit, and objective DEPARTURE_FIRST legs). The
+# MGG's local planner may back a boxed-in robot out to turning room. The
 # operator approved Spot, Bunker and Scout; each reverses through the sim
-# Nav2 DWB (min_vel_x -0.15 in swarmdeck_nav nav2_params.yaml). A leg ends
-# within its xy_goal_tolerance (0.25 m), inside MGG's reach_distance (0.3 m).
+# Nav2 MPPI (vx_min -0.15 in swarmdeck_nav nav2_params_v2.yaml).
 DEPARTURE_REVERSE_ALLOWED = {"scout_mini": True, "bunker": True, "spot": True}
 # The speed MGG costs a robot's fleet bids at (PlanningParams.v_max; bids are
 # time since drone scout Task 17, and MGG refuses a planner without one). Only
 # bids read it. Every simulated ground platform follows MGG's paths through the
-# sim Nav2 DWB, max_vel_x 0.6 m/s (swarmdeck_nav nav2_params.yaml).
+# sim Nav2 MPPI, vx_max 0.6 m/s (swarmdeck_nav nav2_params_v2.yaml).
 GROUND_CRUISE_MPS = {"scout_mini": 0.6, "bunker": 0.6, "spot": 0.6}
 # bistro.yaml's vertical link window (0.15 m beyond 1 m of home) is a ground
 # robot's "another floor" rule: it refuses a drone's every climb (drone scout
 # Task 17 C). Past edge_length_max it is inert; collision checks remain.
 AERIAL_NEAREST_RANGE_Z_M = 100.0
-# Longest validated reverse exit to turning room, m: MGG's default.
-REVERSE_EXIT_MAX_LENGTH_M = 6.0
 # The v2 drone's viewpoint selector (exploration v2 phase 1b): its rolling
 # window, x/y/z in m, on 0.2 m voxels, recentred vertically on the drone.
 SELECTOR_WINDOW_SIZE_M = [20.0, 20.0, 8.0]
@@ -220,7 +216,6 @@ def generate_launch_description():
     sys.path.insert(0, "/app/adapters/protocol")
     sys.path.insert(0, str(here.resolve().parents[1]))
     from adapters.drone_config import DroneConfig, mgg_aerial_box_side_m
-    from adapters.exploration_architecture import exploration_architecture
     from swarmdeck_sim.scenario.spawn_fleet import (
         MGG_SIZE_EXTENSION_M,
         robot_lidar_spec,
@@ -231,7 +226,6 @@ def generate_launch_description():
     with open(os.environ.get("SWARMDECK_CONFIG", "/app/configs/4robot.yaml")) as stream:
         config = yaml.safe_load(stream)
     fleet = config["fleet"]
-    architecture = exploration_architecture(config)
     count = int(os.environ.get("SWARMDECK_ROBOT_COUNT") or fleet.get("robot_count", 4))
     prefix = simulation_robot_prefix(fleet)
     platforms = robot_types(fleet, count, prefix)
@@ -264,10 +258,9 @@ def generate_launch_description():
             overrides = aerial_overrides(
                 spec, drone, sensor_overrides, bounds_min, bounds_max
             )
-            if architecture == "v2":
-                overrides.update(
-                    viewpoint_selector_overrides(drone, spec.flight.max_yaw_rate_rps)
-                )
+            overrides.update(
+                viewpoint_selector_overrides(drone, spec.flight.max_yaw_rate_rps)
+            )
             # The one clearance budget (adapters/drone_config.py, lane
             # drone-door): the square the footprint circumscribes, with no
             # extension on top; MGG sweeps it exactly on its map's grid.
@@ -314,7 +307,6 @@ def generate_launch_description():
                 "PlanningParams.departure_reverse_allowed": DEPARTURE_REVERSE_ALLOWED[
                     platform
                 ],
-                "PlanningParams.reverse_exit_max_length": REVERSE_EXIT_MAX_LENGTH_M,
                 "PlanningParams.v_max": GROUND_CRUISE_MPS[platform],
                 # The sparse ground gain model qualified in lane mgg-frontier
                 # (7.5 degrees / 10 m); the real sensor geometry is unchanged.
@@ -346,7 +338,6 @@ def generate_launch_description():
             overrides,
             peers=[name for name in names if name != robot],
             robot_poses=robot_poses,
-            architecture=architecture,
         )
     if not nodes:
         raise ValueError("SWARMDECK_MGG_ROBOT is not in the simulation fleet")

@@ -319,7 +319,6 @@ def export_replay_bundle(run: Path, robot: str, output: Path) -> Path:
         "run": run.resolve().name,
         "robot": robot,
         "robot_type": entry["robot_type"],
-        "architecture": recorded["architecture"],
         "session_id": sessions[0] if len(sessions) == 1 else None,
         "sessions": sessions,
         "inputs": inputs,

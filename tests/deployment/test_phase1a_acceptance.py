@@ -23,7 +23,6 @@ def evidence():
                     "name": f"run-{i}",
                     "start": {
                         "sim_s": 10,
-                        "exploration_architecture": "v2",
                         "robots": [*GROUND, "robot_4"],
                         "drones": ["robot_4"],
                         "parameters": {
@@ -61,7 +60,6 @@ def evidence():
                 "run": "run-0",
                 "robot": r,
                 "robot_type": "ground",
-                "architecture": "v2",
             },
             "host": host.copy(),
             "qualified": True,
@@ -164,7 +162,6 @@ def test_no_median_length_threshold(evidence):
         "short",
         "teleop",
         "missing_audit",
-        "legacy",
         "missing_robot",
         "missing_session",
     ],
@@ -182,8 +179,6 @@ def test_run_context_is_required(evidence, change):
         )
     elif change == "missing_audit":
         context.pop("commands")
-    elif change == "legacy":
-        context["start"]["exploration_architecture"] = "legacy"
     elif change == "missing_robot":
         score["robots"].pop("robot_3")
     else:

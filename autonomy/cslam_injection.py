@@ -232,7 +232,7 @@ def _live_runtime(node, environment):
     if (
         environment.get("SWARMDECK_CAPTURE_PROVIDER") != "simulation"
         or environment.get("SWARMDECK_USE_SIM_TIME") != "true"
-        or environment.get("SWARMDECK_EXPLORATION_ARCHITECTURE") != "v2"
+        or environment.get("SWARMDECK_MESH") != "1"
         or environment["SWARMDECK_MISSION_ID"] != params["mission_id"]
     ):
         raise ValueError("peer environment/config mismatch")

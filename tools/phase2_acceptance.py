@@ -33,10 +33,6 @@ def check_phase2(scores, baselines):
             label + ": incomplete native trial score",
         )
         require(
-            start.get("exploration_architecture") == "v2",
-            label + ": expected v2 architecture",
-        )
-        require(
             Path(str(obj(start.get("parameters")).get("SWARMDECK_CONFIG", ""))).name
             == "5robot_subt_drone_v2.yaml",
             label + ": wrong scenario",

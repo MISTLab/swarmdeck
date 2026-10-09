@@ -60,8 +60,6 @@ except ModuleNotFoundError:  # Run as tools/sim_trial.py from a checkout.
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 from adapters.exploration_telemetry import EVENT_PREFIX, parse_event_line
-from adapters.exploration_architecture import exploration_architecture
-from deploy.simulation_launch import architecture_from_text
 from adapters.drone_diagnostics import (  # noqa: E402
     WALL_REFUSAL_PREFIX,
     WALL_REFUSAL_EVENT_BYTES,
@@ -142,8 +140,8 @@ def mgg_environment(tour: str | None, fleet: str | None, base=None) -> dict:
     return environment
 
 
-def replay_recording_enabled(explicit, architecture):
-    return architecture == "v2" if explicit is None else bool(explicit)
+def replay_recording_enabled(explicit):
+    return explicit is None or bool(explicit)
 
 
 def gui_commands(action: str, robots: list[str]) -> list[dict]:
@@ -914,7 +912,6 @@ class Trial:
         self.recorder_container_dir = ""
         self.robots: list[str] = []
         self.mission = ""
-        self.architecture = exploration_architecture()
         self.phases: dict[str, str] = {}
         self.exploring = False
         self.maps_report: dict = {}
@@ -993,7 +990,7 @@ class Trial:
         if self.args.attach:
             return
         environment = mgg_environment(self.args.mgg_tour, self.args.mgg_fleet)
-        if replay_recording_enabled(self.args.record_replay, self.architecture):
+        if replay_recording_enabled(self.args.record_replay):
             environment["SWARMDECK_RECORD_CONTROLLER_GOALS"] = "1"
         command = [
             str(REPO / "scripts" / "sim-up"),
@@ -1020,19 +1017,6 @@ class Trial:
     def describe_stack(self):
         sim_env = self.inspect_env("sim")
         mgg_env = self.inspect_env("mgg")
-        # Read the scenario used by the running container, including --attach;
-        # the host's --scenario default may name a different configuration.
-        scenario = ""
-        if sim_env.get("SWARMDECK_CONFIG"):
-            scenario = self.docker(
-                "exec",
-                self.container("sim"),
-                "cat",
-                "--",
-                sim_env["SWARMDECK_CONFIG"],
-                capture=True,
-            )
-        self.architecture = architecture_from_text(scenario)
         self.mission = sim_env["SWARMDECK_MISSION_ID"]
         count = int(sim_env.get("SWARMDECK_ROBOT_COUNT") or 4)
         names = mgg_env.get("SWARMDECK_PEER_NAMES")
@@ -1048,7 +1032,6 @@ class Trial:
                 )
         return {
             **effective,
-            "exploration_architecture": self.architecture,
             "SWARMDECK_ODOMETRY": sim_env.get("SWARMDECK_ODOMETRY"),
             "SWARMDECK_CONFIG": sim_env.get("SWARMDECK_CONFIG"),
             "SWARMDECK_ROBOT_POSES": mgg_env.get("SWARMDECK_ROBOT_POSES"),
@@ -1079,9 +1062,7 @@ class Trial:
             check=False,
         )
         revision = described.stdout.strip() if described.returncode == 0 else ""
-        record_replay = replay_recording_enabled(
-            self.args.record_replay, self.architecture
-        )
+        record_replay = replay_recording_enabled(self.args.record_replay)
         script = (
             "source /opt/ros/jazzy/setup.bash && exec python3 "
             f"{RECORDER_CONTAINER_PATH} {self.recorder_container_dir} "
@@ -1607,7 +1588,6 @@ class Trial:
             "mission": self.mission,
             "robots": self.robots,
             "parameters": parameters,
-            "exploration_architecture": parameters["exploration_architecture"],
             "world_from_navigation": {
                 robot: calibrate_world_from_navigation(
                     clock["robots"][robot], parked[robot]
@@ -1727,7 +1707,7 @@ def parser() -> argparse.ArgumentParser:
         "--record-replay",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="record replay bags (default: on for v2 scenarios, off for legacy)",
+        help="record replay bags (default: on)",
     )
     run.add_argument(
         "--mgg-tour",

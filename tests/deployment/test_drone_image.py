@@ -57,7 +57,7 @@ def test_the_sim_image_builds_only_egos_messages():
     assert "--packages-select traj_utils quadrotor_msgs" in script
     assert "src/uav_simulator/Utils/quadrotor_msgs" in script
     assert 'cp -a "$quadrotor_package" /tmp/ego-msgs-package/quadrotor_msgs' in script
-    assert '$quadrotor_package/msg/PositionCommand.msg' in script
+    assert "$quadrotor_package/msg/PositionCommand.msg" in script
     # Not the planner, and not traj_utils' PCL-bound library.
     assert "ego_planner" not in script and "find_package(PCL" not in script
     for message in ("PlannerCommand", "CommandState"):

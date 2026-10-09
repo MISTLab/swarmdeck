@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Deliver simulated robot-to-robot traffic over mesh routes only (spec §9.2).
 
-In the v2 exploration architecture each robot publishes its peer channels on
+In the simulator each robot publishes its peer channels on
 ``/swarmdeck/mesh/tx/<robot>/<channel>`` and hears each source on
 ``/swarmdeck/mesh/rx/<robot>/<source>/<channel>`` (adapters/mesh_transport.py).
 This node is the only publisher of the ``rx`` topics: it copies a message to a

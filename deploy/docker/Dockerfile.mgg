@@ -28,7 +28,6 @@ RUN source /opt/ros/jazzy/setup.bash && \
 COPY deploy/mgg /app/deploy/mgg
 COPY adapters/protocol /app/adapters/protocol
 COPY adapters/drone_config.py /app/adapters/drone_config.py
-COPY adapters/exploration_architecture.py /app/adapters/exploration_architecture.py
 COPY adapters/ego_route.py /app/adapters/ego_route.py
 COPY swarmdeck_ros/src/swarmdeck_sim /app/swarmdeck_ros/src/swarmdeck_sim
 COPY configs /app/configs

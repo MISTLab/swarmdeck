@@ -416,9 +416,9 @@ def _execution(events, rows):
     return result, intervals
 
 
-def _session_metrics(events, rows, all_rows, drones, maps, robot, *, legacy=False):
+def _session_metrics(events, rows, all_rows, drones, maps, robot):
     result = _empty_metrics()
-    result.update(_trajectory_metrics(rows, max_gap=10 if legacy else 2, legacy=legacy))
+    result.update(_trajectory_metrics(rows))
     result.update(_execution(events, rows)[0])
     result.update(coverage_metrics(events))
     result["timing"] = _timing(events)
@@ -1054,20 +1054,6 @@ def score_run(run: Path, *, evidence_mode: Literal["trial", "il3"] = "trial") ->
     aggregate["ground_area_m2_per_robot_min"] = ground_area_per_robot_min(
         maps, [robot for robot in start.get("robots", []) if robot not in drones]
     )
-    architecture = start.get(
-        "exploration_architecture",
-        start.get("parameters", {}).get("exploration_architecture"),
-    )
-    if architecture == "legacy":
-        log_dir = run / "logs" if (run / "logs").exists() else run
-        legacy = [
-            e
-            for e in normalize_legacy_logs(log_dir)
-            if start.get("wall_s", -math.inf)
-            <= e["wall"]
-            <= end.get("wall_s", math.inf)
-        ]
-        aggregate.update(_legacy_counts(legacy, drones))
     return dict(
         version=1,
         evidence_mode="trial",

@@ -135,7 +135,7 @@ class CoverageExchange:
             self.receive_operator,
             operator_qos,
         )
-        if transport.architecture == "v2":
+        if transport.mesh:
             self.peers = [
                 bridge.node.create_subscription(
                     String,

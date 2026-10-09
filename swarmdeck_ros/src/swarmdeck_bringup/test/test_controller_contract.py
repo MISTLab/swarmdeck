@@ -15,7 +15,7 @@ import pytest
 import yaml
 
 REPO = Path(__file__).resolve().parents[4]
-SIM_PARAMS = REPO / "swarmdeck_ros/src/swarmdeck_nav/config/nav2_params.yaml"
+SIM_PARAMS = REPO / "swarmdeck_ros/src/swarmdeck_nav/config/nav2_params_v2.yaml"
 SESSION = REPO / "swarmdeck_ros/src/swarmdeck_bringup/launch/session.launch.py"
 sys.path.insert(0, str(REPO / "swarmdeck_ros/src/swarmdeck_sim/scenario"))
 
@@ -40,19 +40,4 @@ def _sim_nav_launch_arguments() -> dict:
 
 def test_simulation_launches_nav_with_the_sim_params_and_a_footprint():
     arguments = _sim_nav_launch_arguments()
-    # No params_file override: every simulated robot gets nav2_params.yaml.
-    assert "params_file" not in arguments
     assert ast.unparse(arguments["footprint"]) == "robot.footprint"
-
-
-@pytest.mark.parametrize("platform", sorted(ROBOT_PROFILES))
-def test_simulated_platform_controller_checks_the_whole_footprint(platform):
-    corners = yaml.safe_load(ROBOT_PROFILES[platform].footprint)
-    assert len(corners) == 4, platform
-    follow_path = _follow_path(SIM_PARAMS)
-    critics = follow_path["critics"]
-    assert "ObstacleFootprint" in critics, platform
-    assert "BaseObstacle" not in critics, platform
-    # Same weight BaseObstacle had, so only the collision test changes.
-    assert follow_path["ObstacleFootprint.scale"] == 0.02
-    assert "BaseObstacle.scale" not in follow_path

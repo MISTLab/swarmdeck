@@ -296,9 +296,7 @@ def test_dockerfile_applies_mesh_patch_last_and_audits():
 # ------------------------------------------------------------- launch wiring
 
 
-def load_peer_launch(
-    monkeypatch, tmp_path, architecture, names='["robot_0","robot_1"]'
-):
+def load_peer_launch(monkeypatch, tmp_path, mesh, names='["robot_0","robot_1"]'):
     _load = load(
         "peer_launch_loader", ROOT / "tests/deployment/test_peer_launch.py"
     )._load
@@ -308,10 +306,10 @@ def load_peer_launch(
     monkeypatch.setenv("ROS_DOMAIN_ID", "173")
     monkeypatch.setenv("SWARMDECK_MAP_STORE", str(tmp_path))
     monkeypatch.delenv("SWARMDECK_SIM_RESET_DIR", raising=False)
-    if architecture is None:
-        monkeypatch.delenv("SWARMDECK_EXPLORATION_ARCHITECTURE", raising=False)
+    if mesh is None:
+        monkeypatch.delenv("SWARMDECK_MESH", raising=False)
     else:
-        monkeypatch.setenv("SWARMDECK_EXPLORATION_ARCHITECTURE", architecture)
+        monkeypatch.setenv("SWARMDECK_MESH", mesh)
     return _load(monkeypatch).generate_launch_description()
 
 
@@ -331,29 +329,21 @@ def mesh_parameters(nodes):
     return values
 
 
-@pytest.mark.parametrize(
-    "architecture,expected", [(None, False), ("legacy", False), ("v2", True)]
-)
-def test_peer_launch_mesh_topics_follow_exploration_architecture(
-    monkeypatch, tmp_path, architecture, expected
+@pytest.mark.parametrize("mesh,expected", [(None, False), ("0", False), ("1", True)])
+def test_peer_launch_mesh_topics_follow_the_mesh_setting(
+    monkeypatch, tmp_path, mesh, expected
 ):
-    nodes = load_peer_launch(monkeypatch, tmp_path, architecture)
+    nodes = load_peer_launch(monkeypatch, tmp_path, mesh)
     assert mesh_parameters(nodes) == [expected] * 4
 
 
-def test_peer_launch_rejects_unknown_architecture_and_unmapped_names(
-    monkeypatch, tmp_path
-):
-    with pytest.raises(ValueError, match="exploration_architecture"):
-        load_peer_launch(monkeypatch, tmp_path, "v3")
-    # The relay names mesh robots robot_<index>; a v2 fleet must match them.
+def test_peer_launch_rejects_unmapped_mesh_names(monkeypatch, tmp_path):
+    # The relay names mesh robots robot_<index>; a mesh fleet must match them.
     with pytest.raises(ValueError, match="robot_1"):
-        load_peer_launch(monkeypatch, tmp_path, "v2", names='["robot_0","alpha"]')
+        load_peer_launch(monkeypatch, tmp_path, "1", names='["robot_0","alpha"]')
     assert (
         mesh_parameters(
-            load_peer_launch(
-                monkeypatch, tmp_path, "legacy", names='["robot_0","alpha"]'
-            )
+            load_peer_launch(monkeypatch, tmp_path, "0", names='["robot_0","alpha"]')
         )
         == [False] * 4
     )

@@ -171,26 +171,6 @@ def scalar(value: str) -> str:
     return value
 
 
-def architecture_from_config(path: Path) -> str:
-    """Read the top-level switch without requiring PyYAML on the host."""
-    return architecture_from_text(path.read_text())
-
-
-def architecture_from_text(text: str) -> str:
-    """Resolve the literal top-level switch in scenario text through C3."""
-    sys.path.insert(0, str(REPO))
-    from adapters.exploration_architecture import exploration_architecture
-
-    values = []
-    for line in text.splitlines():
-        match = re.fullmatch(r"exploration_architecture\s*:\s*(.*?)\s*", line)
-        if match:
-            raw = match.group(1).split("#", 1)[0].strip()
-            value = None if raw in {"", "null", "Null", "NULL", "~"} else scalar(raw)
-            values.append({"exploration_architecture": value})
-    return exploration_architecture(*values)
-
-
 def platforms_from_config(path: Path, names: list[str]) -> dict[str, str]:
     """Resolve each robot's platform, the way the ARGoS session generator does.
 
@@ -357,9 +337,8 @@ def process_environment(
     environment.update(
         COMPOSE_PROFILES="argos",
         SWARMDECK_CONFIG=spec["container_config"],
-        SWARMDECK_EXPLORATION_ARCHITECTURE=spec.get(
-            "exploration_architecture", "legacy"
-        ),
+        # Peer traffic goes through the simulated mesh relay.
+        SWARMDECK_MESH="1",
         SWARMDECK_ODOMETRY=spec["odometry"],
         SWARMDECK_ROBOT_POSES=spec.get("robot_poses", "cslam"),
         SWARMDECK_TARGETS=str(spec["targets"]),
@@ -677,7 +656,6 @@ def build_spec(args: argparse.Namespace, project: str) -> dict:
         "version": 2,
         "project": project,
         "scenario": str(source),
-        "exploration_architecture": architecture_from_config(source),
         "container_config": container_config,
         "robot_count": count,
         "robot_names": names,

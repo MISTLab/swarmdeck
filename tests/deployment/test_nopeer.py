@@ -26,7 +26,7 @@ def test_simulation_disables_peer_mask_even_with_platforms(monkeypatch):
 
 def test_nav2_live_obstacle_sources_are_unmasked_planar_scans():
     config = yaml.safe_load(
-        (ROOT / "swarmdeck_ros/src/swarmdeck_nav/config/nav2_params.yaml")
+        (ROOT / "swarmdeck_ros/src/swarmdeck_nav/config/nav2_params_v2.yaml")
         .read_text()
         .replace("<robot_namespace>", "robot_0")
     )

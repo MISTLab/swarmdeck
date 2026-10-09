@@ -86,6 +86,7 @@ def rig(monkeypatch, probe_outcome="failed"):
     client.call_async.side_effect = call_async
     bridge = Mock()
     bridge.id = "robot_1"
+    bridge.robot_type = "iridia_drone"  # goal exploration is the drone's
     bridge._goal_generation = 9
     bridge._goal_lock = threading.RLock()
     bridge.exploration_refusal = None

@@ -724,9 +724,9 @@ class MggObjectivePlanning:
             except ValueError as exc:
                 self._fail_if_current(str(exc), claim.generation)
                 return False
-        from adapters.local_execution import ground_v2, local_executor
+        from adapters.local_execution import ground_robot, local_executor
 
-        if ground_v2(self.bridge):
+        if ground_robot(self.bridge):
             try:
                 tolerance_m = float(goal.get("tolerance_m", self.goal_tolerance_m))
                 if not math.isfinite(tolerance_m) or tolerance_m < 0:
@@ -1212,12 +1212,12 @@ def configure_objective_planning(bridge):
         bridge.objective_planner.terrain_exclusions = shared_terrain_exclusions(bridge)
     bridge.goal_exploration = None
     exploration = getattr(bridge, "exploration", None)
-    from adapters.local_execution import ground_v2
+    from adapters.local_execution import ground_robot
 
     if (
         bridge.objective_planner is not None
         and exploration is not None
-        and not ground_v2(bridge)
+        and not ground_robot(bridge)
     ):
         from adapters.goal_exploration import GoalExploration
 

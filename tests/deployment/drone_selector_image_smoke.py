@@ -33,14 +33,12 @@ def check(name):
 
 
 def check_shared_adapters():
-    @check("adapters.exploration_architecture")
+    @check("adapters namespace package")
     def _():
         import adapters
-        from adapters.exploration_architecture import exploration_architecture
 
         # C7a: a namespace package, never an adapters/__init__.py.
         assert getattr(adapters, "__file__", None) is None, adapters.__file__
-        assert exploration_architecture({"exploration_architecture": "v2"}) == "v2"
 
     @check("adapters.ego_route")
     def _():
@@ -119,7 +117,6 @@ def check_drone_planner_v2():
         ]
         assert len(drones) == 1, planners
         (drone,) = drones
-        assert drone["exploration_architecture"] == "v2", drone
         assert drone["viewpoint_selector.dwell_clearance_m"] == 1.0, drone
 
 

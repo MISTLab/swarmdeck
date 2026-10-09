@@ -185,34 +185,14 @@ def test_configure_ground_only(monkeypatch):
     monkeypatch.setattr(
         continuous, "ContinuousExploration", Mock(return_value="continuous")
     )
-    for kind, architecture, expected in (
-        ("bunker", "v2", "continuous"),
-        ("drone", "v2", "legacy"),
-        ("bunker", "legacy", "legacy"),
-    ):
+    for kind, expected in (("bunker", "continuous"), ("drone", "legacy")):
         bridge = NS(
             robot_type=kind,
-            cfg={
-                "exploration_architecture": architecture,
-                "exploration": {"enabled": True},
-            },
+            cfg={"exploration": {"enabled": True}},
             path_client=Mock(),
         )
         configure_exploration(bridge)
         assert bridge.exploration == expected
-
-
-def test_sim_fleet_passes_architecture_to_both_adapter_consumers(
-    sim_module, monkeypatch
-):
-    robot = Mock()
-    monkeypatch.setattr(sim_module, "RobotBridge", robot)
-    sim_module.build_bridges(
-        Mock(), "http://unused", "r", ["bunker"], {}, {}, architecture="v2"
-    )
-    kwargs = robot.call_args.kwargs
-    assert kwargs["exploration_config"]["exploration_architecture"] == "v2"
-    assert kwargs["planning_config"]["exploration_architecture"] == "v2"
 
 
 def test_repeated_complete_guidance_finishes_only_once(local_rig):

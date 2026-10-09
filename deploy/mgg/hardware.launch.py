@@ -80,9 +80,6 @@ def generate_launch_description():
     topics = config["topics"]
     robot = os.environ["SWARMDECK_ROBOT_ID"]
     robot_index, peers = hardware_fleet(robot)
-    # robot.launch.py put the repository root on the path.
-    from adapters.exploration_architecture import exploration_architecture
-
     return LaunchDescription(
         module.robot_nodes(
             robot,
@@ -101,7 +98,6 @@ def generate_launch_description():
             },
             peers=peers,
             robot_poses="cslam",
-            architecture=exploration_architecture(config),
             cloud_topic=planner["cloud_topic"],
         )
     )

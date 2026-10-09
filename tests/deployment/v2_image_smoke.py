@@ -87,15 +87,12 @@ def plugin_library(class_type):
 
 
 def check_imports(role):
-    @check("adapters.exploration_architecture")
+    @check("adapters namespace package")
     def _():
         import adapters
-        from adapters.exploration_architecture import exploration_architecture
 
         # C7a: a namespace package, never an adapters/__init__.py.
         assert getattr(adapters, "__file__", None) is None, adapters.__file__
-        assert exploration_architecture({"exploration_architecture": "v2"}) == "v2"
-        assert exploration_architecture() == "legacy"
 
     if role in ("mgg", "sim", "robot-ros2"):
 
@@ -194,9 +191,7 @@ def check_nav2():
         def _():
             module = load(share / f"launch/{robot}.launch.py", f"smoke_{robot}")
             module.generate_launch_description()
-            launch_context = context(
-                exploration_architecture="v2", use_sim_time="false"
-            )
+            launch_context = context(use_sim_time="false")
             (include,) = module.nav2_include(launch_context)
             arguments = {
                 perform(k, launch_context): v for k, v in include.launch_arguments
@@ -213,7 +208,8 @@ def main(argv):
         print(f"usage: {argv[0]} <{'|'.join(ROLES)}>", file=sys.stderr)
         return 2
     role = argv[1]
-    check_imports(role)
+    if role != "nav2":
+        check_imports(role)
     {
         "mgg": check_mgg,
         "sim": check_sim,

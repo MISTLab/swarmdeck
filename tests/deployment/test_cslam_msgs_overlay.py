@@ -109,7 +109,6 @@ def test_overlay_is_available_from_sim_workspace_setup():
             "source /opt/ros/jazzy/setup.bash && "
             "source /app/swarmdeck_ros/install/setup.bash && "
             "python3 -c 'import adapters.drone_config, adapters.peer_coordination; "
-            "import adapters.exploration_architecture; "
             "import adapters; assert adapters.__file__ is None; "
             "from cslam_common_interfaces.msg import InterRobotLoopClosure, "
             "PoseGraph, OptimizationResult, RobotHeartbeat; "

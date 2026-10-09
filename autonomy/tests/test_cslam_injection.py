@@ -490,7 +490,7 @@ def test_live_runtime_checks_running_peer_not_manifest(monkeypatch, tmp_path):
         SWARMDECK_PEER_NAMES='["robot_0", "robot_1"]',
         SWARMDECK_CAPTURE_PROVIDER="simulation",
         SWARMDECK_USE_SIM_TIME="true",
-        SWARMDECK_EXPLORATION_ARCHITECTURE="v2",
+        SWARMDECK_MESH="1",
         SWARMDECK_MISSION_ID=m["mission_id"],
         SWARMDECK_MAP_STORE=str(tmp_path),
     )
@@ -538,7 +538,7 @@ def test_phase0_pinned_image_smoke(image):
 
     if os.environ.get("PHASE0_PINNED_IMAGE_SMOKE") != "1":
         pytest.skip("deferred to integration: merged MGG pin and sibling C7a packaging")
-    imports = ["adapters.drone_config", "adapters.exploration_architecture"]
+    imports = ["adapters.drone_config"]
     if image != "swarmdeck-mgg-phase0":
         imports.append("adapters.peer_coordination")
     script = (
@@ -784,7 +784,6 @@ def test_pinned_smoke_imports_only_image_modules(monkeypatch, image):
     (command,) = commands
     assert command[command.index("--network") + 1] == "none"
     assert "adapters.drone_config" in command[-1]
-    assert "adapters.exploration_architecture" in command[-1]
     assert ("adapters.peer_coordination" in command[-1]) == (
         image != "swarmdeck-mgg-phase0"
     )

@@ -17,10 +17,9 @@ the simulator's topics. It writes, under ``OUTPUT``:
   its ``replay_topics``, serialized as received, stamped with the latest
   ``/clock`` (simulated nanoseconds, 0 before the first), and
   ``replay/robots.json``: each robot's type, platform and topics, the
-  scenario config and its C3 architecture (``tools/replay_bundle.py`` reads
-  them). A topic is subscribed once it has a publisher, with that
-  publisher's durability, so a transient-local topic (``tf_static``) brings
-  its latched values.
+  scenario config (``tools/replay_bundle.py`` reads them). A topic is
+  subscribed once it has a publisher, with that publisher's durability, so a
+  transient-local topic (``tf_static``) brings its latched values.
 
 It exits within a second once ``OUTPUT/stop`` exists, or once ``/clock``
 passes ``--until-sim-s`` (when given).
@@ -133,7 +132,7 @@ def replay_topics(robot: str, aerial: bool) -> list[str]:
 
 def replay_robots(robots: list[str], config_path: Path, *, app: Path = SIM_APP):
     """``robots.json``: each robot's type from the scenario config, by the
-    spawner's own platform table, and the config's C3 architecture."""
+    spawner's own platform table."""
     import yaml
 
     for path in (
@@ -143,7 +142,6 @@ def replay_robots(robots: list[str], config_path: Path, *, app: Path = SIM_APP):
     ):
         if str(path) not in sys.path:
             sys.path.insert(0, str(path))
-    from adapters.exploration_architecture import exploration_architecture
     from spawn_fleet import is_aerial, robot_types
 
     config = yaml.safe_load(Path(config_path).read_text()) or {}
@@ -163,7 +161,6 @@ def replay_robots(robots: list[str], config_path: Path, *, app: Path = SIM_APP):
     return {
         "version": 1,
         "config": str(config_path),
-        "architecture": exploration_architecture(config),
         "robots": result,
     }
 

@@ -535,7 +535,9 @@ BISTRO_CONFIG = REPO / "configs" / "4robot_bistro.yaml"
 
 def test_sim_progress_checker_has_a_bounded_translation_watchdog():
     nav_params = yaml.safe_load(
-        (REPO / "swarmdeck_ros/src/swarmdeck_nav/config/nav2_params.yaml").read_text()
+        (
+            REPO / "swarmdeck_ros/src/swarmdeck_nav/config/nav2_params_v2.yaml"
+        ).read_text()
     )
     controller = nav_params["controller_server"]["ros__parameters"]
     progress = controller["progress_checker"]

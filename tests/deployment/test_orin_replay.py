@@ -94,7 +94,6 @@ def bundle(tmp_path):
             "run": "run",
             "robot": "robot_0",
             "robot_type": robot_type,
-            "architecture": "v2",
             "session_id": "s1",
             "inputs": inputs,
             "config": {},

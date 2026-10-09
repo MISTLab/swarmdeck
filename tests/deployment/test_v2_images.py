@@ -23,7 +23,7 @@ IMAGES = {
     "mgg": ("swarmdeck-mgg:local", "/app"),
     "sim": ("swarmdeck-sim:local", "/app"),
     "robot-ros2": ("swarmdeck-robot-ros2:local", "/app"),
-    "nav2": ("swarmdeck-robot-nav2:local", "/opt/swarmdeck_shared"),
+    "nav2": ("swarmdeck-robot-nav2:local", "/app"),
 }
 SETUP_FILES = (
     "/opt/mgg/ros2/install/setup.bash",
@@ -35,28 +35,6 @@ SETUP_FILES = (
 
 def _dockerfile(name):
     return (DOCKER / f"Dockerfile.{name}").read_text()
-
-
-def test_mgg_image_copies_the_switch_beside_drone_config():
-    assert (
-        "COPY adapters/exploration_architecture.py "
-        "/app/adapters/exploration_architecture.py"
-    ) in _dockerfile("mgg")
-
-
-def test_nav2_image_ships_the_switch_as_a_namespace_package():
-    dockerfile = _dockerfile("robot-nav2")
-    assert (
-        "COPY adapters/exploration_architecture.py "
-        "/opt/swarmdeck_shared/adapters/exploration_architecture.py"
-    ) in dockerfile
-    assert re.search(r"^ENV PYTHONPATH=\"?/opt/swarmdeck_shared\b", dockerfile, re.M)
-    # Only the resolver: no whole adapters tree and no __init__.py (C7a).
-    instructions = [
-        line for line in dockerfile.splitlines() if not line.startswith("#")
-    ]
-    assert not any("__init__" in line for line in instructions)
-    assert not any(re.match(r"COPY adapters/? ", line) for line in instructions)
 
 
 @pytest.mark.parametrize("name", ["sim", "robot-ros2"])

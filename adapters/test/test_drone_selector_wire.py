@@ -78,8 +78,8 @@ def selector_rig(drone_module, sim_module, monkeypatch):
     rig.bridge.node.get_clock().now().nanoseconds = 1_000_000_000
     rig.clients, rig.types, rig.subscriptions = clients, types, subscriptions
 
-    def make(architecture="v2", robot_type="drone"):
-        rig.bridge.cfg = {"exploration_architecture": architecture}
+    def make(robot_type="drone"):
+        rig.bridge.cfg = {}
         rig.bridge.robot_type = robot_type
         explorer = MggExploration(rig.bridge, {})
         rig.bridge.exploration = explorer
@@ -170,13 +170,9 @@ def test_selector_lookahead_marks_continuation(selector_rig):
     assert rig.types["pci_stop"] == "Trigger"
 
 
-@pytest.mark.parametrize(
-    "architecture,robot_type",
-    [("legacy", "drone"), ("legacy", "ground"), ("v2", "ground")],
-)
-def test_selector_legacy_wire_unchanged(selector_rig, architecture, robot_type):
+def test_a_ground_robot_keeps_the_unidentified_wire(selector_rig):
     rig = selector_rig
-    explorer = rig.make(architecture, robot_type)
+    explorer = rig.make("ground")
     assert not explorer.identified
     assert {
         key: value

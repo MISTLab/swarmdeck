@@ -16,7 +16,6 @@ import time
 from typing import TYPE_CHECKING
 import uuid
 
-from adapters.exploration_architecture import exploration_architecture
 from adapters.exploration_telemetry import emit_event
 from adapters.navigation_result import is_recoverable_controller_failure
 from adapters.wedge_sites import (
@@ -429,11 +428,7 @@ class MggExploration:
         from adapters.mapping_authority import planning_frame
 
         self.bridge = bridge
-        cfg = getattr(bridge, "cfg", None) or {}
-        self.identified = (
-            getattr(bridge, "robot_type", None) in AERIAL_ROBOT_TYPES
-            and exploration_architecture(cfg, config, cfg.get("planning")) == "v2"
-        )
+        self.identified = getattr(bridge, "robot_type", None) in AERIAL_ROBOT_TYPES
         self.session_id = ""
         self._request_counter = 0
         self._issued_requests = set()
@@ -3013,9 +3008,9 @@ def configure_exploration(bridge):
             f"[{bridge.id}] exploration disabled: no full-path controller configured"
         )
         enabled = False
-    from adapters.local_execution import ground_v2
+    from adapters.local_execution import ground_robot
 
-    if enabled and ground_v2(bridge):
+    if enabled and ground_robot(bridge):
         from adapters.continuous_exploration import ContinuousExploration
 
         bridge.exploration = ContinuousExploration(bridge, config)

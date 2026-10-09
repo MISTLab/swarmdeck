@@ -23,9 +23,8 @@ REPO = Path(__file__).resolve().parents[4]
 BRINGUP_DELAY = 20.0
 ROBOT_STAGGER = 10.0
 INFLATION_MARGIN = 0.25
-# The controller-only MPPI stack over MGG's terrain layer (C3) that a ground
-# robot runs under exploration_architecture v2; legacy keeps nav.launch.py's
-# default nav2_params.yaml.
+# The controller-only MPPI stack over MGG's terrain layer that every simulated
+# ground robot runs.
 V2_NAV_PARAMS = "/config/nav2_params_v2.yaml"
 
 
@@ -168,16 +167,10 @@ def argos_actions(
 def mesh_relay_actions(cfg, prefix, count):
     """The mesh relay, in the v2 exploration architecture only.
 
-    It is the one publisher of the robots' mesh receive topics, so a v2 fleet
-    hears no peer until it runs (adapters/mesh_transport.py); legacy keeps the
-    shared peer topics and needs none. The fleet is the one ARGoS spawns.
+    It is the one publisher of the robots' mesh receive topics, so the fleet
+    hears no peer until it runs (adapters/mesh_transport.py). The fleet is the
+    one ARGoS spawns.
     """
-    sys.path.insert(0, str(REPO))
-    from adapters.exploration_architecture import exploration_architecture
-
-    architecture = exploration_architecture(cfg)
-    if architecture != "v2":
-        return []
     nodes_dir = REPO / "swarmdeck_ros" / "src" / "swarmdeck_sim" / "nodes"
     return [
         ExecuteProcess(
@@ -261,10 +254,6 @@ def setup(context, *args, **kwargs):
     from spawn_fleet import robot_spec, robot_types  # noqa: E402
 
     types = robot_types(cfg.get("fleet", {}), count, prefix)
-    sys.path.insert(0, str(REPO))
-    from adapters.exploration_architecture import exploration_architecture
-
-    architecture = exploration_architecture(cfg)
     actions = argos_actions(
         cfg,
         cfg_path,
@@ -316,11 +305,10 @@ def setup(context, *args, **kwargs):
             "footprint": robot.footprint,
             "inflation_radius": f"{robot.footprint_radius + INFLATION_MARGIN:.3f}",
         }
-        if architecture == "v2":
-            nav_arguments["params_file"] = [
-                FindPackageShare("swarmdeck_nav"),
-                V2_NAV_PARAMS,
-            ]
+        nav_arguments["params_file"] = [
+            FindPackageShare("swarmdeck_nav"),
+            V2_NAV_PARAMS,
+        ]
         actions.append(
             TimerAction(
                 period=BRINGUP_DELAY + i * ROBOT_STAGGER,

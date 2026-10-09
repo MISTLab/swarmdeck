@@ -14,8 +14,6 @@ from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
 
-from adapters.exploration_architecture import exploration_architecture
-
 _BASE_FRAME = "aslan_base_link"
 _SCAN_FRAME = "aslan_lidar_scan"
 _SCAN_TOPIC = "/aslan_nav_scan"
@@ -54,20 +52,11 @@ _OBSTACLE_MAX_HEIGHT = 1.800 - _LIDAR_HEIGHT
 _SELF_FILTER_PADDING = 0.050
 
 
-def nav2_params_file(architecture: str) -> str:
-    """The Bunker's Nav2 parameters for an exploration architecture (C3):
-    legacy DWB, or v2's controller-only MPPI over MGG's terrain layer."""
-    if exploration_architecture({"exploration_architecture": architecture}) == "v2":
-        return "botman_nav2_params_v2.yaml"
-    return "botman_nav2_params.yaml"
-
-
 def nav2_include(context):
     use_sim_time = LaunchConfiguration("use_sim_time")
     package_share = FindPackageShare("swarmdeck_nav")
-    params_file = nav2_params_file(
-        LaunchConfiguration("exploration_architecture").perform(context)
-    )
+    # Controller-only MPPI over MGG's terrain layer.
+    params_file = "botman_nav2_params_v2.yaml"
     nav2 = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
             PathJoinSubstitution([package_share, "launch", "nav.launch.py"])
@@ -186,9 +175,6 @@ def generate_launch_description() -> LaunchDescription:
             # standstill testing while every lookup made in motion
             # interpolated across an inverted pair.
             DeclareLaunchArgument("publish_odom_tf", default_value="true"),
-            # legacy or v2 (adapters/exploration_architecture.py); v2 needs
-            # MGG's local planner publishing its terrain layer.
-            DeclareLaunchArgument("exploration_architecture", default_value="legacy"),
             odometry_tf,
             lidar_frame,
             obstacle_scan,

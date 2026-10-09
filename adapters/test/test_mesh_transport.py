@@ -295,7 +295,7 @@ def test_peer_coordinator_topics_follow_the_transport(monkeypatch):
     } <= set(publishers) & set(subscriptions)
     assert not any("/mesh/" in topic for topic in publishers + subscriptions)
 
-    v2 = PeerTransport(None, "robot_0", "v2", ("robot_0", "robot_1"))
+    v2 = PeerTransport(None, "robot_0", ("robot_0", "robot_1"), mesh=True)
     publishers, subscriptions = _coordinator_topics(monkeypatch, v2)
     assert not [
         topic
@@ -309,25 +309,6 @@ def test_peer_coordinator_topics_follow_the_transport(monkeypatch):
     assert "/robot_0/map_authority" in subscriptions
 
 
-def test_sim_architecture_survives_a_failed_config_fetch(sim_module, tmp_path):
-    scenario = tmp_path / "scenario.yaml"
-    scenario.write_text("exploration_architecture: v2\nfleet: {robot_count: 2}\n")
-    assert sim_module.sim_exploration_architecture(None, str(scenario)) == "v2"
-    assert sim_module.sim_exploration_architecture({}, str(scenario)) == "v2"
-    assert sim_module.sim_exploration_architecture(None, None) == "legacy"
-
-
-def test_sim_architecture_conflict_fails_startup(sim_module, tmp_path):
-    scenario = tmp_path / "scenario.yaml"
-    scenario.write_text("exploration_architecture: v2\n")
-    with pytest.raises(ValueError, match="conflict"):
-        sim_module.sim_exploration_architecture(
-            {"exploration_architecture": "legacy"}, str(scenario)
-        )
-    with pytest.raises(OSError):
-        sim_module.sim_exploration_architecture(None, str(tmp_path / "missing.yaml"))
-
-
 def test_sim_bridges_share_one_fleet_transport(sim_module):
     bridges = sim_module.build_bridges(
         MagicMock(),
@@ -336,14 +317,9 @@ def test_sim_bridges_share_one_fleet_transport(sim_module):
         ["bunker", "spot"],
         {},
         {},
-        architecture="v2",
     )
-    assert [b.peer_transport.architecture for b in bridges] == ["v2", "v2"]
+    assert [b.peer_transport.mesh for b in bridges] == [True, True]
     assert [b.peer_transport.robot_ids for b in bridges] == [
         ("robot_0", "robot_1"),
         ("robot_0", "robot_1"),
     ]
-    legacy = sim_module.build_bridges(
-        MagicMock(), "http://backend", "robot_", ["bunker"], {}, {}
-    )
-    assert legacy[0].peer_transport.architecture == "legacy"

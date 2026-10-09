@@ -60,7 +60,6 @@ from adapters.runtime import (
     yaw_of,
 )
 from adapters.session import run_adapter_session
-from adapters.exploration_architecture import exploration_architecture
 from adapters.exploration_telemetry import emit_event
 from adapters.mesh_transport import (
     CONNECTIVITY_TOPIC,
@@ -172,27 +171,6 @@ def resolve_sim_robot_count(
         else:
             count = int(default)
     return max(1, min(count, 5))
-
-
-def sim_exploration_architecture(
-    server_config: dict | None, scenario_path: str | None
-) -> str:
-    """The fleet's C3 exploration architecture, from the backend's deployment
-    config and the scenario YAML this container launched (``SWARMDECK_CONFIG``).
-
-    The scenario keeps a v2 fleet on the mesh when the backend cannot be
-    reached; a backend that disagrees with it raises rather than picking one.
-    An unreadable scenario path raises too.
-    """
-    scenario = None
-    if scenario_path:
-        import yaml
-
-        path = Path(scenario_path)
-        if not path.is_absolute():
-            path = REPO / path
-        scenario = yaml.safe_load(path.read_text()) or {}
-    return exploration_architecture(server_config, scenario)
 
 
 def camera_point_to_map(
@@ -334,25 +312,22 @@ class RobotBridge(
         tilt_terminal_deg: float | None = None,
         fleet_half_lengths_m: dict | None = None,
         fleet_aerial_ids: frozenset | None = None,
-        exploration_architecture: str = "legacy",
         fleet_robot_ids: tuple[str, ...] = (),
     ) -> None:
         self.node = node
         self.id = robot_id
-        # Where this robot's peer channels travel: the shared topics, or in
-        # v2 the mesh relay's directional topics (adapters/mesh_transport.py).
-        # One fleet, one transport: every bridge is given the same pair.
+        # This robot's peer channels travel the mesh relay's directional
+        # topics (adapters/mesh_transport.py).
         self.peer_transport = PeerTransport(
-            node, robot_id, exploration_architecture, fleet_robot_ids
+            node, robot_id, fleet_robot_ids or (robot_id,), mesh=True
         )
         # (snapshot, wall time received) of the newest mesh connectivity
-        # snapshot. In v2 the robot's network state is its mesh route to the
-        # base station (_network_quality), not a ping.
+        # snapshot: the robot's network state is its mesh route to the base
+        # station (_network_quality), not a ping.
         self._mesh_connectivity: tuple[dict, float] | None = None
-        if exploration_architecture == "v2":
-            node.create_subscription(
-                String, CONNECTIVITY_TOPIC, self._on_mesh_connectivity, 1
-            )
+        node.create_subscription(
+            String, CONNECTIVITY_TOPIC, self._on_mesh_connectivity, 1
+        )
         self.navigation_frame = f"{robot_id}/odom"
         self.http_url = http_url
         self.t0 = time.monotonic()
@@ -369,7 +344,7 @@ class RobotBridge(
                 "ros_distro": "jazzy",
                 "footprint_radius": round(spec.footprint_radius, 3),
                 "footprint": json.loads(spec.footprint),
-                "network_iface": "mesh" if exploration_architecture == "v2" else "",
+                "network_iface": "mesh",
                 "exploration": exploration_config or {},
                 "planning": planning_config or {},
             },
@@ -531,7 +506,7 @@ class RobotBridge(
         self._mesh_connectivity = (snapshot, time.monotonic())
 
     def _network_quality(self, iface: str):
-        if iface != "mesh" or self.peer_transport.architecture != "v2":
+        if iface != "mesh":
             return super()._network_quality(iface)
         snapshot, received_wall_s = self._mesh_connectivity or (None, None)
         return mesh_network_quality(
@@ -2531,18 +2506,8 @@ def build_bridges(
     platforms: list[str],
     fleet_cfg: dict,
     start_poses: dict,
-    architecture: str | None = None,
 ) -> list[RobotBridge]:
-    """One RobotBridge per simulated robot, configured from the session config.
-
-    ``architecture`` is the fleet's ``sim_exploration_architecture``; it must
-    agree with any ``exploration_architecture`` in ``fleet_cfg`` (C3).
-    """
-    from adapters.exploration_architecture import exploration_architecture
-
-    architecture = exploration_architecture(
-        fleet_cfg, {"exploration_architecture": architecture}
-    )
+    """One RobotBridge per simulated robot, configured from the session config."""
     thresholds = sim_tilt_thresholds(fleet_cfg)
     fleet_ids = tuple(f"{prefix}{i}" for i in range(len(platforms)))
     from drone_bridge import DroneBridge
@@ -2560,7 +2525,6 @@ def build_bridges(
                 platform,
                 **({"fleet_cfg": fleet_cfg} if drone else {}),
                 exploration_config={
-                    "exploration_architecture": architecture,
                     "enabled": os.environ.get("SWARMDECK_MGG_ENABLED", "0").lower()
                     in ("1", "true", "yes"),
                     "peer_coordination": os.environ.get(
@@ -2582,13 +2546,11 @@ def build_bridges(
                     ),
                 },
                 planning_config={
-                    "exploration_architecture": architecture,
                     "backend": os.environ.get("SWARMDECK_PLANNING_BACKEND", ""),
                     **planning_limits(platform),
                 },
                 fleet_half_lengths_m=half_lengths,
                 fleet_aerial_ids=aerial_ids,
-                exploration_architecture=architecture,
                 fleet_robot_ids=fleet_ids,
                 **thresholds[platform],
             )
@@ -2631,10 +2593,6 @@ def main() -> None:
         start_poses = (deployment_cfg.get("map") or {}).get("start_poses") or {}
     except Exception as exc:
         print(f"[adapter_sim] fleet config unavailable ({exc})")
-    architecture = sim_exploration_architecture(
-        deployment_cfg, os.environ.get("SWARMDECK_CONFIG")
-    )
-    print(f"[adapter_sim] exploration architecture: {architecture}")
     config_count = fleet_cfg.get("robot_count")
     try:
         config_count_int = int(config_count) if config_count is not None else None
@@ -2661,7 +2619,6 @@ def main() -> None:
         platforms[:robot_count],
         fleet_cfg,
         start_poses,
-        architecture=architecture,
     )
     for bridge in bridges:
         print(

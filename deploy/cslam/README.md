@@ -383,9 +383,9 @@ C-SLAM endpoint through `cslam/mesh_topics.h` (C++) or `cslam/mesh_topics.py`
 through the same Python helper.
 
 - **Switch.** `peer.launch.py` sets the ROS parameter `swarmdeck.mesh_topics` on
-  the three C-SLAM nodes and the bridge. It is true only when the C3 resolver
-  returns `v2` for `SWARMDECK_EXPLORATION_ARCHITECTURE`; unset means `legacy`.
-  Under `v2` the peer names must be `robot_<index>`, because the relay
+  the three C-SLAM nodes and the bridge. It is true only when `SWARMDECK_MESH`
+  is `1`, which the simulation launch sets; hardware leaves it unset.
+  On the mesh the peer names must be `robot_<index>`, because the relay
   addresses C-SLAM index N as `robot_N`. Exploration v2 Task 4c sets the
   environment variable from the scenario.
 - **Disabled (default, and every hardware deployment).** The helpers return the
