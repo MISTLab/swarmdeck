@@ -23,7 +23,7 @@ SESSION = REPO / "swarmdeck_ros/src/swarmdeck_bringup/launch/session.launch.py"
 
 # (params, (vx max, vx min, yaw rate max)).
 V2_PARAMS = {
-    "simulation": (CONFIG_DIR / "nav2_params_v2.yaml", (0.6, -0.15, 1.2)),
+    "simulation": (CONFIG_DIR / "nav2_params_v2.yaml", (0.6, -0.6, 1.2)),
     "hardware": (CONFIG_DIR / "botman_nav2_params_v2.yaml", (0.4, -0.2, 0.45)),
 }
 
@@ -106,10 +106,12 @@ def test_v2_controller_contract(target):
     assert follow["vy_max"] == 0.0
     # Reverse segments of a path are driven as reverse, not turned around.
     assert follow["enforce_path_inversion"] is True
-    # LocalPath quaternions are body headings, including bounded reverse.
-    # Mode 1 discards that distinction and can drive forward paths backward.
-    if target == "simulation":  # Jazzy supports feasible path orientations.
-        assert follow["PathAngleCritic"]["mode"] == 2
+    if target == "simulation":
+        # The simulated ground robots drive either way round: no directional
+        # preference, the same speed both ways, and no forward critic.
+        assert follow["PathAngleCritic"]["mode"] == 1
+        assert follow["vx_min"] == -follow["vx_max"]
+        assert "PreferForwardCritic" not in follow["critics"]
     else:  # Humble supports body-yaw scoring in PathAlign, not PathAngle.
         assert "mode" not in follow["PathAngleCritic"]
         assert follow["PathAlignCritic"]["use_path_orientations"] is True

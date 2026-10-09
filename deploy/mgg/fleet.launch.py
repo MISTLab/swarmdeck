@@ -58,8 +58,8 @@ MAP_STEP_TOLERANCE_M = 0.15
 # and adds this margin on top. Every platform takes MGG's default.
 VIEWPOINT_CLEARANCE_MARGIN_M = {"scout_mini": 0.1, "bunker": 0.1, "spot": 0.1}
 # MGG's local planner may back a boxed-in robot out to turning room. The
-# operator approved Spot, Bunker and Scout; each reverses through the sim
-# Nav2 MPPI (vx_min -0.15 in swarmdeck_nav nav2_params_v2.yaml).
+# operator approved Spot, Bunker and Scout; each drives either way round
+# through the sim Nav2 MPPI (vx_min -0.6 in swarmdeck_nav nav2_params_v2.yaml).
 DEPARTURE_REVERSE_ALLOWED = {"scout_mini": True, "bunker": True, "spot": True}
 # The speed MGG costs a robot's fleet bids at (PlanningParams.v_max; bids are
 # time since drone scout Task 17, and MGG refuses a planner without one). Only
@@ -133,6 +133,9 @@ def viewpoint_selector_overrides(drone, max_yaw_rate_rps):
         "viewpoint_selector.band_high_m": high + base - SCOUT_BAND_MARGIN_M,
         "viewpoint_selector.dwell_clearance_m": DWELL_CLEARANCE_M,
         "viewpoint_selector.handover_distance_m": handover,
+        # Goals shorter than the braking distance keep the drone braking and
+        # accelerating; prefer ones at least that far away.
+        "viewpoint_selector.min_goal_distance_m": handover,
         "viewpoint_selector.v_max_mps": drone.cruise_mps,
         "viewpoint_selector.yaw_rate_max_rps": max_yaw_rate_rps,
     }

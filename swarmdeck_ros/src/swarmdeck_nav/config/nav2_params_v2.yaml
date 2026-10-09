@@ -22,8 +22,9 @@ controller_server:
       xy_goal_tolerance: 0.25
       yaw_goal_tolerance: 3.2
       stateful: true
-    # MPPI: a local path may turn the robot in place and reverse it along its
-    # own track (MGG's bounded reverse), which RPP cannot do together.
+    # MPPI: the ground robots drive either way round, so the controller may
+    # follow a local path forwards or backwards at the same speed; MGG's
+    # planner accepts a path that sets off backwards.
     FollowPath:
       plugin: nav2_mppi_controller::MPPIController
       motion_model: DiffDrive
@@ -35,7 +36,7 @@ controller_server:
       vy_std: 0.0
       wz_std: 0.4
       vx_max: 0.6
-      vx_min: -0.15
+      vx_min: -0.6
       vy_max: 0.0
       wz_max: 1.2
       temperature: 0.3
@@ -48,7 +49,7 @@ controller_server:
       enforce_path_inversion: true
       inversion_xy_tolerance: 0.2
       inversion_yaw_tolerance: 0.4
-      critics: [ConstraintCritic, CostCritic, GoalCritic, PathAlignCritic, PathFollowCritic, PathAngleCritic, PreferForwardCritic]
+      critics: [ConstraintCritic, CostCritic, GoalCritic, PathAlignCritic, PathFollowCritic, PathAngleCritic]
       ConstraintCritic:
         enabled: true
         cost_power: 1
@@ -91,14 +92,8 @@ controller_server:
         offset_from_furthest: 4
         threshold_to_consider: 0.5
         max_angle_to_furthest: 1.0
-        # Honor the certified body heading for both forward travel and
-        # bounded reverse along the robot's recorded track.
-        mode: 2
-      PreferForwardCritic:
-        enabled: true
-        cost_power: 1
-        cost_weight: 5.0
-        threshold_to_consider: 0.5
+        # No directional preference: either end of the body may lead.
+        mode: 1
 local_costmap:
   local_costmap:
     ros__parameters:
