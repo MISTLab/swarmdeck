@@ -3348,6 +3348,20 @@ def test_a_drone_out_of_the_fleet_rejoins_only_when_it_explores_again(
     assert bridge.in_fleet
 
 
+def test_leaving_the_fleet_releases_continuous_explorations_lease(
+    drone_module, sim_module
+):
+    """ContinuousExploration (planner: mgg) has no generation: the release
+    is at the coordinator's own."""
+    from types import SimpleNamespace
+
+    bridge = make_bridge(drone_module, sim_module, state=RETURNING)
+    coordinator = MagicMock(generation=7)
+    bridge.exploration = SimpleNamespace(active=False, coordinator=coordinator)
+    bridge.leave_fleet()
+    coordinator.release.assert_called_once_with(7)
+
+
 def test_exploring_while_returning_does_not_rejoin(drone_module, sim_module):
     bridge = make_bridge(drone_module, sim_module, state=RETURNING)
     bridge.exploration = MagicMock(active=True)
@@ -8671,3 +8685,28 @@ def test_an_occupied_start_without_crumbs_or_room_above_moves_away_from_the_wall
     assert bridge._retreat.kind == ESCAPE
     assert target is not None and target[1] < hover[1]
     assert bridge._retreat.length_m == pytest.approx(drone_module.OCCUPIED_ESCAPE_M)
+
+
+@pytest.mark.parametrize("planner", ["ego", "mgg"])
+def test_a_local_path_home_arrival_starts_landing(drone_module, sim_module, planner):
+    """MGG-flown local paths end through the executor's nav status, never
+    _finish_route: the flight tick hands their arrival home to the
+    supervisor. EGO's arrivals keep going through _finish_route."""
+    from dataclasses import replace
+
+    bridge = make_bridge(drone_module, sim_module, state=RETURNING)
+    bridge.flight_config = replace(bridge.flight_config, planner=planner)
+    bridge._return_generation = bridge._goal_generation
+    bridge._goal_handle = None
+    bridge.nav_status = "succeeded"
+    bridge.supervisor.route_finished = Mock(return_value=[])
+    bridge._flight_tick()
+    if planner == "mgg":
+        bridge.supervisor.route_finished.assert_called_once()
+        _inputs, objective, succeeded, _site = (
+            bridge.supervisor.route_finished.call_args.args
+        )
+        assert (objective, succeeded) == ("return_home", True)
+        assert bridge._return_generation is None
+    else:
+        bridge.supervisor.route_finished.assert_not_called()

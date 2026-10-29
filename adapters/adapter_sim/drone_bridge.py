@@ -194,7 +194,7 @@ from adapters.landing_ground import (
 from adapters.ray_clearing import cast_rays
 from adapters.landing_ground import space_above_clear, takeoff_clearance_radius
 from adapters.runtime import cloud_xyz, goal_lock_if_free
-from spawn_fleet import robot_spec
+from spawn_fleet import DEFAULT_ROBOT_PROFILE, robot_spec
 
 SOURCE_ADAPTER = "adapter"
 SOURCE_EGO = "ego"
@@ -552,12 +552,13 @@ class DroneBridge(RobotBridge):
         )
         self.pub_flight_state.publish(String(data=LANDED))
         self._flight_state_sent = LANDED
-        super().__init__(node, robot_id, http_url, platform, **kwargs)
-        shared_scouting_exclusions(self)
-        spec = robot_spec(self.platform)
+        # Before the base sets up exploration, which follows its planner.
+        spec = robot_spec(platform or DEFAULT_ROBOT_PROFILE)
         self.flight_config = DroneConfig.from_session(
             fleet_cfg, spec.flight, spec.footprint_radius, spec.base_height
         )
+        super().__init__(node, robot_id, http_url, platform, **kwargs)
+        shared_scouting_exclusions(self)
         self.lidar_z = spec.lidar_z
         self.battery_model = DroneBattery(
             self.flight_config.battery, self.flight_config.cruise_mps
@@ -1526,7 +1527,13 @@ class DroneBridge(RobotBridge):
         exploration = getattr(self, "exploration", None)
         coordinator = getattr(exploration, "coordinator", None)
         if coordinator is not None:
-            coordinator.release(exploration.generation)
+            # ContinuousExploration (planner: mgg) keeps no generation of its
+            # own: its leases are the coordinator's.
+            coordinator.release(
+                exploration.generation
+                if hasattr(exploration, "generation")
+                else coordinator.generation
+            )
         self._call_leave_fleet(True)
 
     def rejoin_fleet(self) -> None:
@@ -2226,17 +2233,28 @@ class DroneBridge(RobotBridge):
             else:
                 clear = False
             actions = self.supervisor.tick(inputs, clear)
+            from adapters.local_execution import flies_local_paths
+
+            local = flies_local_paths(self)
             if (
                 self.supervisor.state == RETURNING
                 and self._return_generation is not None
                 and self._return_generation == self._goal_generation
-                and self.nav_status == "failed"
+                and (
+                    self.nav_status == "failed"
+                    or (local and self.nav_status == "succeeded")
+                )
                 and self._goal_handle is None
             ):
-                # MGG could not plan the way home at all.
+                # MGG could not plan the way home at all, or (local paths,
+                # which never pass _finish_route) the drone is home.
                 self._return_generation = None
+                home_site = None
+                if self.nav_status == "succeeded" and self._pad is not None:
+                    x, y, z, _yaw = inputs.pose
+                    home_site = self._home_landing_site(approach_from=(x, y, z))
                 actions += self.supervisor.route_finished(
-                    inputs, "return_home", False, None
+                    inputs, "return_home", self.nav_status == "succeeded", home_site
                 )
             actions += self._resume_interrupted_return(inputs)
             actions += self._region_step(inputs, now)

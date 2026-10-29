@@ -3005,9 +3005,9 @@ def configure_exploration(bridge):
             f"[{bridge.id}] exploration disabled: no full-path controller configured"
         )
         enabled = False
-    from adapters.local_execution import ground_robot
+    from adapters.local_execution import flies_local_paths, ground_robot
 
-    if enabled and ground_robot(bridge):
+    if enabled and (ground_robot(bridge) or flies_local_paths(bridge)):
         from adapters.continuous_exploration import ContinuousExploration
 
         bridge.exploration = ContinuousExploration(bridge, config)

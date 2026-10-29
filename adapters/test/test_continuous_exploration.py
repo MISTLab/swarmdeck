@@ -175,7 +175,7 @@ def test_no_resume_after_stop_teleop_or_a_terminal_tilt(local_rig, monkeypatch):
         assert not explorer.active and not executor.active
 
 
-def test_configure_ground_only(monkeypatch):
+def test_configure_ground_and_mgg_planned_drones(monkeypatch):
     from adapters.exploration import configure_exploration
     import adapters.exploration as module
 
@@ -185,11 +185,16 @@ def test_configure_ground_only(monkeypatch):
     monkeypatch.setattr(
         continuous, "ContinuousExploration", Mock(return_value="continuous")
     )
-    for kind, expected in (("bunker", "continuous"), ("drone", "legacy")):
+    for kind, planner, expected in (
+        ("bunker", None, "continuous"),
+        ("drone", "ego", "legacy"),
+        ("drone", "mgg", "continuous"),
+    ):
         bridge = NS(
             robot_type=kind,
             cfg={"exploration": {"enabled": True}},
             path_client=Mock(),
+            flight_config=NS(planner=planner),
         )
         configure_exploration(bridge)
         assert bridge.exploration == expected

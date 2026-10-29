@@ -50,9 +50,9 @@ def ground_robot(bridge):
 
 
 def flies_local_paths(bridge):
-    """A drone whose Navigate MGG's local planner flies (fleet.drone.planner:
-    mgg), through the same executor as the ground robots."""
-    # ponytail: Navigate only; exploration and Return Home still fly EGO.
+    """A drone whose objectives and exploration MGG's local planner flies
+    (fleet.drone.planner: mgg), through the same executor as the ground
+    robots."""
     config = getattr(bridge, "flight_config", None)
     return not ground_robot(bridge) and getattr(config, "planner", "ego") == "mgg"
 
