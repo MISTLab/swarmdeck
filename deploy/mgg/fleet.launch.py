@@ -59,13 +59,13 @@ MAP_STEP_TOLERANCE_M = 0.15
 VIEWPOINT_CLEARANCE_MARGIN_M = {"scout_mini": 0.1, "bunker": 0.1, "spot": 0.1}
 # MGG's local planner may back a boxed-in robot out to turning room. The
 # operator approved Spot, Bunker and Scout; each drives either way round
-# through the sim Nav2 MPPI (vx_min -0.6 in swarmdeck_nav nav2_params_v2.yaml).
+# through the sim Nav2 RPP (allow_reversing in swarmdeck_nav nav2_params_v2.yaml).
 DEPARTURE_REVERSE_ALLOWED = {"scout_mini": True, "bunker": True, "spot": True}
 # The speed MGG costs a robot's fleet bids at (PlanningParams.v_max; bids are
 # time since drone scout Task 17, and MGG refuses a planner without one). Only
 # bids read it. Every simulated ground platform follows MGG's paths through the
-# sim Nav2 MPPI, vx_max 0.6 m/s (swarmdeck_nav nav2_params_v2.yaml).
-GROUND_CRUISE_MPS = {"scout_mini": 0.6, "bunker": 0.6, "spot": 0.6}
+# sim Nav2 RPP, desired_linear_vel 1.5 m/s (swarmdeck_nav nav2_params_v2.yaml).
+GROUND_CRUISE_MPS = {"scout_mini": 1.5, "bunker": 1.5, "spot": 1.5}
 # bistro.yaml's vertical link window (0.15 m beyond 1 m of home) is a ground
 # robot's "another floor" rule: it refuses a drone's every climb (drone scout
 # Task 17 C). Past edge_length_max it is inert; collision checks remain.
@@ -254,6 +254,7 @@ def generate_launch_description():
         bounds_min, bounds_max = global_bounds(config, robot)
         size = [spec.length, spec.width, 2 * spec.base_height]
         size_extension = MGG_SIZE_EXTENSION_M
+        aerial_local_planner = False
         if spec.flight is not None:
             drone = DroneConfig.from_session(
                 fleet, spec.flight, spec.footprint_radius, spec.base_height
@@ -261,6 +262,7 @@ def generate_launch_description():
             overrides = aerial_overrides(
                 spec, drone, sensor_overrides, bounds_min, bounds_max
             )
+            aerial_local_planner = drone.planner == "mgg"
             overrides.update(
                 viewpoint_selector_overrides(drone, spec.flight.max_yaw_rate_rps)
             )
@@ -341,6 +343,7 @@ def generate_launch_description():
             overrides,
             peers=[name for name in names if name != robot],
             robot_poses=robot_poses,
+            aerial_local_planner=aerial_local_planner,
         )
     if not nodes:
         raise ValueError("SWARMDECK_MGG_ROBOT is not in the simulation fleet")

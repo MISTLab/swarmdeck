@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 from types import SimpleNamespace
 
@@ -128,6 +128,18 @@ def local_path(msg, expected_frame: str) -> LocalPath:
         raise ValueError("malformed local path") from exc
 
 
+def committed_route(path: LocalPath) -> PlannerPath:
+    """The path's plan cut at its commitment, rounded out to the next pose:
+    what a controller the motion fence cannot cap may follow to a stop
+    before a newer path extends it."""
+    arcs = _arcs(path.plan.poses)
+    end = next(
+        (i for i, arc in enumerate(arcs) if arc >= path.commit_length_m - 1e-9),
+        len(arcs) - 1,
+    )
+    return replace(path.plan, poses=path.plan.poses[: end + 1])
+
+
 class LocalPathSplicer:
     """Offers do not change execution; accept only after the bridge's dispatch ack.
 
@@ -235,7 +247,13 @@ class LocalPathSplicer:
             return SpliceDecision(False, "stale sequence")
         current = self._executing
         if path.kind == START:
-            if current is not None and path.epoch <= self._epoch:
+            # An invalidated path is already fenced: a fresh start replaces it
+            # (MGG restarts once the path it extended left its retention).
+            if (
+                current is not None
+                and path.epoch <= self._epoch
+                and not self.executing_invalidated
+            ):
                 return SpliceDecision(False, "start requires idle or newer epoch")
         elif (
             current is None

@@ -1,8 +1,9 @@
 """Static contract for the controller-only ground v2 Nav2 stack (C3).
 
 MGG's local planner owns the route and
-the ground admission; Nav2 only tracks the spliced path (MPPI, which may turn
-in place and reverse) and keeps live collision data. The terrain MGG refused
+the ground admission; Nav2 only tracks the spliced path (Regulated Pure Pursuit
+in simulation, MPPI on hardware; both may reverse) and keeps live collision
+data. The terrain MGG refused
 reaches the costmap as a static layer that no live sensor may clear.
 """
 
@@ -23,7 +24,7 @@ SESSION = REPO / "swarmdeck_ros/src/swarmdeck_bringup/launch/session.launch.py"
 
 # (params, (vx max, vx min, yaw rate max)).
 V2_PARAMS = {
-    "simulation": (CONFIG_DIR / "nav2_params_v2.yaml", (0.6, -0.6, 1.2)),
+    "simulation": (CONFIG_DIR / "nav2_params_v2.yaml", (1.5, -1.5, 1.2)),
     "hardware": (CONFIG_DIR / "botman_nav2_params_v2.yaml", (0.4, -0.2, 0.45)),
 }
 
@@ -95,30 +96,36 @@ def test_v2_controller_contract(target):
     follow = controller["FollowPath"]
     plugin = follow["plugin"]
     managed = _managed_nodes()
-    assert plugin == "nav2_mppi_controller::MPPIController"
     assert managed == {"controller_server", "velocity_smoother"}
-    assert follow["motion_model"] == "DiffDrive"
-    assert (follow["vx_max"], follow["vx_min"], follow["wz_max"]) == (
-        vx_max,
-        vx_min,
-        wz_max,
-    )
-    assert follow["vy_max"] == 0.0
-    # Reverse segments of a path are driven as reverse, not turned around.
-    assert follow["enforce_path_inversion"] is True
     if target == "simulation":
-        # The simulated ground robots drive either way round: no directional
-        # preference, the same speed both ways, and no forward critic.
-        assert follow["PathAngleCritic"]["mode"] == 1
-        assert follow["vx_min"] == -follow["vx_max"]
-        assert "PreferForwardCritic" not in follow["critics"]
+        # Either end of the body may lead: RPP reverses toward a lookahead
+        # point behind the robot, and tracks what MGG alone certified.
+        assert plugin == (
+            "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController"
+        )
+        assert follow["desired_linear_vel"] == vx_max == -vx_min
+        assert follow["allow_reversing"] is True
+        assert follow["use_rotate_to_heading"] is False
+        assert follow["use_collision_detection"] is False
+        # Slows near obstacles, so its speed-scaled lookahead shortens there.
+        assert follow["use_cost_regulated_linear_velocity_scaling"] is True
     else:  # Humble supports body-yaw scoring in PathAlign, not PathAngle.
+        assert plugin == "nav2_mppi_controller::MPPIController"
+        assert follow["motion_model"] == "DiffDrive"
+        assert (follow["vx_max"], follow["vx_min"], follow["wz_max"]) == (
+            vx_max,
+            vx_min,
+            wz_max,
+        )
+        assert follow["vy_max"] == 0.0
+        # Reverse segments of a path are driven as reverse, not turned around.
+        assert follow["enforce_path_inversion"] is True
         assert "mode" not in follow["PathAngleCritic"]
         assert follow["PathAlignCritic"]["use_path_orientations"] is True
         assert follow["PathAngleCritic"]["forward_preference"] is False
-    assert follow["vx_min"] < 0  # Explicit certified reverse remains possible.
-    assert "CostCritic" in follow["critics"]
-    assert follow["CostCritic"]["consider_footprint"] is True
+        assert follow["vx_min"] < 0  # Explicit certified reverse remains possible.
+        assert "CostCritic" in follow["critics"]
+        assert follow["CostCritic"]["consider_footprint"] is True
     # The smoother after the controller never clips its envelope.
     smoother = document["velocity_smoother"]["ros__parameters"]
     assert smoother["max_velocity"][0] >= vx_max
@@ -126,9 +133,8 @@ def test_v2_controller_contract(target):
     assert smoother["max_velocity"][2] >= wz_max
 
 
-@pytest.mark.parametrize("target", V2_PARAMS)
-def test_path_alignment_can_activate_with_local_planner_sampling(target):
-    follow = _document(V2_PARAMS[target][0])["controller_server"]["ros__parameters"][
+def test_path_alignment_can_activate_with_local_planner_sampling():
+    follow = _document(V2_PARAMS["hardware"][0])["controller_server"]["ros__parameters"][
         "FollowPath"
     ]
     # MGG appendDrivingSegment emits at most 0.25 m between poses. MPPI

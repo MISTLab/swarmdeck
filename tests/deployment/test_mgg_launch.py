@@ -996,8 +996,8 @@ def test_every_ground_robot_bids_at_its_controllers_top_speed(
     a planner without a positive one (drone scout Task 17). Its 0.2 m/s
     default made a ground robot some 15x costlier than the 3 m/s drone.
     v_max sets bid speed only; single-robot planning does not read it. Each
-    simulated ground platform tracks MGG's paths through the sim Nav2 MPPI,
-    whose vx_max is its top speed."""
+    simulated ground platform tracks MGG's paths through the sim Nav2
+    Regulated Pure Pursuit, whose desired_linear_vel is its top speed."""
     import yaml
 
     repo = Path(__file__).parents[2]
@@ -1006,13 +1006,14 @@ def test_every_ground_robot_bids_at_its_controllers_top_speed(
             repo / "swarmdeck_ros/src/swarmdeck_nav/config/nav2_params_v2.yaml"
         ).read_text()
     )
-    mppi = nav2["controller_server"]["ros__parameters"]["FollowPath"]
+    follow = nav2["controller_server"]["ros__parameters"]["FollowPath"]
     fleet_module = load_fleet_launch(monkeypatch, tmp_path, "mgg_ground_speeds")
     from swarmdeck_sim.scenario.spawn_fleet import GROUND_PROFILES
 
     assert set(fleet_module.GROUND_CRUISE_MPS) == set(GROUND_PROFILES)
     assert all(
-        speed == mppi["vx_max"] for speed in fleet_module.GROUND_CRUISE_MPS.values()
+        speed == follow["desired_linear_vel"]
+        for speed in fleet_module.GROUND_CRUISE_MPS.values()
     )
     planners = [
         node.parameters[-1]
@@ -1132,7 +1133,7 @@ def test_sim_reverse_departures_match_the_controller(
         .read_text()
         .replace("<robot_namespace>", "robot_0")
     )["controller_server"]["ros__parameters"]
-    assert nav2["FollowPath"]["vx_min"] < 0.0
+    assert nav2["FollowPath"]["allow_reversing"] is True
     tolerance = nav2["goal_checker"]["xy_goal_tolerance"]
     assert tolerance == 0.25
     for node in nodes:
@@ -1534,3 +1535,41 @@ def test_hardware_launch_wires_coverage_type_from_real_config(
         ]
         == expected
     )
+
+
+@pytest.mark.parametrize("planner, local", [("ego", 1), ("mgg", 2)])
+def test_a_drone_planned_by_mgg_runs_the_local_planner(
+    launch_module, monkeypatch, tmp_path, planner, local
+):
+    """fleet.drone.planner: mgg flies Navigate on MGG's local paths: the
+    drone gets a local planner beside the ground robot's, without depth."""
+    repo = Path(__file__).parents[2]
+    monkeypatch.syspath_prepend(str(repo / "adapters/protocol"))
+    monkeypatch.syspath_prepend(str(repo / "swarmdeck_ros/src"))
+    config = tmp_path / "fleet.yaml"
+    config.write_text(f"""fleet:
+  robot_count: 2
+  robot_type: bunker
+  robot_types:
+    robot_1: drone
+  lidar:
+    profile: vlp16
+  drone:
+    planner: {planner}
+""")
+    monkeypatch.setenv("SWARMDECK_CONFIG", str(config))
+    spec = importlib.util.spec_from_file_location(
+        f"mgg_local_{planner}", repo / "deploy/mgg/fleet.launch.py"
+    )
+    fleet_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fleet_module)
+    locals_ = [
+        node
+        for node in fleet_module.generate_launch_description()
+        if getattr(node, "executable", "") == "mgg_local_planner_node"
+    ]
+    assert len(locals_) == local
+    if planner == "mgg":
+        drone = locals_[1].parameters
+        assert drone[2]["RobotParams.type"] == "kAerialRobot"
+        assert drone[3]["depth.enabled"] is False

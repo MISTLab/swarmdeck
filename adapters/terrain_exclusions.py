@@ -19,11 +19,6 @@ TTL_S = 600.0
 # zone from any robot adds none: run 9 added a copy of (16.49, -62.04) on every
 # re-alert of a robot still tilted in place.
 DUPLICATE_ZONE_M = 1.0
-# Where the zone's centre goes: this far ahead of the base along its heading,
-# where the rock the robot tipped on lies, rather than under the robot, whose
-# own way out (backing off) then departs outward. Adapters set it from the
-# platform (``trip_zone_ahead_m``, half the robot's length in simulation).
-DEFAULT_TRIP_ZONE_AHEAD_M = 0.5
 # How near a published centre the robot counts as inside a zone: MGG's
 # no_go_radius_m (1.5 m, pinned in deploy/mgg/robot.launch.py) plus the
 # largest simulated planning footprint's half-diagonal (Bunker, 1.073 m x
@@ -39,8 +34,7 @@ def shared_terrain_exclusions(bridge, config=None):
 
     Exploration and the objective planner share it, so a trip is published
     once, on one set of topics. ``config`` is the exploration config, which
-    carries ``trip_zone_ahead_m`` and the deployment start pose; it defaults
-    to the bridge's.
+    carries the deployment start pose; it defaults to the bridge's.
     """
     existing = getattr(bridge, "_terrain_exclusions", None)
     if isinstance(existing, TerrainExclusions):
@@ -65,15 +59,6 @@ class TerrainExclusions:
         self.pads = PadExclusions(bridge, self.frame, self.authority)
         self.deployment_from_map = deployment_transform(
             config.get("deployment_start_pose")
-        )
-        try:
-            ahead = float(config.get("trip_zone_ahead_m", DEFAULT_TRIP_ZONE_AHEAD_M))
-        except (TypeError, ValueError):
-            ahead = DEFAULT_TRIP_ZONE_AHEAD_M
-        self.trip_zone_ahead_m = (
-            ahead
-            if math.isfinite(ahead) and 0.0 <= ahead <= 5.0
-            else DEFAULT_TRIP_ZONE_AHEAD_M
         )
         try:
             reach = float(config.get("no_go_reach_m", DEFAULT_NO_GO_REACH_M))
@@ -138,8 +123,8 @@ class TerrainExclusions:
 
         ``pose`` is the trip pose in ``self.frame`` when the caller captured
         it (before a tilt retreat moved the robot); otherwise the robot's
-        pose now. The centre is ``trip_zone_ahead_m`` ahead of the base along
-        its heading (under the base when the pose has no heading). A trip
+        pose now. The centre is under the base, so every way out departs it
+        outward, back over driven ground included. A trip
         within DUPLICATE_ZONE_M of an active zone adds none; that nearest
         zone then stands for it. ``last_trip_zone`` names the zone standing
         for this trip, in the planning frame.
@@ -157,10 +142,6 @@ class TerrainExclusions:
             return False
         raw, frame, transform = context
         x, y = float(pose["x"]), float(pose["y"])
-        yaw = pose.get("yaw")
-        if yaw is not None and math.isfinite(float(yaw)):
-            x += self.trip_zone_ahead_m * math.cos(float(yaw))
-            y += self.trip_zone_ahead_m * math.sin(float(yaw))
         center = transform @ np.array([x, y, pose["z"], 1.0])
         if not np.all(np.isfinite(center)):
             self._warn("nonfinite trip position")

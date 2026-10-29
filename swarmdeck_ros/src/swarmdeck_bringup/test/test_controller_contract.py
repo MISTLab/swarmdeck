@@ -41,3 +41,16 @@ def _sim_nav_launch_arguments() -> dict:
 def test_simulation_launches_nav_with_the_sim_params_and_a_footprint():
     arguments = _sim_nav_launch_arguments()
     assert ast.unparse(arguments["footprint"]) == "robot.footprint"
+
+
+def test_every_ground_robots_inflation_reaches_the_speed_scaling_distance():
+    # Past the inflation the costmap reads free, so speed would jump to full.
+    margin = next(
+        node.value.value
+        for node in ast.parse(SESSION.read_text()).body
+        if isinstance(node, ast.Assign) and node.targets[0].id == "INFLATION_MARGIN"
+    )
+    scaling = _follow_path(SIM_PARAMS)["cost_scaling_dist"]
+    for name, robot in ROBOT_PROFILES.items():
+        if robot.flight is None:
+            assert robot.footprint_radius + margin >= scaling, name

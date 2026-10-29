@@ -49,8 +49,8 @@ MARGIN_M = 0.05
 # Unqualified platforms: braking is trusted only to half the configured
 # deceleration, and the latency is at least this.
 UNQUALIFIED_LATENCY_S = 0.2
-# Nav2's speed limit for the simulated ground platforms
-# (swarmdeck_nav/config/nav2_params_v2.yaml vx_max).
+# For a bridge that declares no limit of its own. The simulated ground
+# platforms declare theirs (adapter_sim RobotBridge.LOCAL_FENCE_LIMITS).
 DEFAULT_MAX_SPEED_MPS = 0.6
 # Conservative until a platform's braking is measured; peer_separation uses
 # the same figure for a cancelled goal.

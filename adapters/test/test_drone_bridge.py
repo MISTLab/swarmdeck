@@ -2065,6 +2065,9 @@ def test_a_drones_route_failures_replan_as_physical_not_controller_or_tilt(
         drone_module.RETREAT_HOVERING_REASON.format(
             why="persistent contact", then=" and it did not climb"
         ),
+        drone_module.RETREAT_ESCAPED_REASON.format(
+            why="no recent continuous collision-free corridor", moved=0.8
+        ),
         drone_module.RETREAT_HOVERING_REASON.format(
             why="retreat deadline", then=" and the climb stopped (no retreat progress)"
         ),
@@ -7686,21 +7689,20 @@ def test_a_drone_inside_the_wall_budget_may_leave_but_not_follow_or_enter(
     drone_module, sim_module, end, flown
 ):
     """The departure rule at the bridge: 0.1 m from a pillar, a route away
-    is flown; along it or into it the route is refused unflown, saying why
-    (drone-r7: every route was refused, '0.0 m along it')."""
-    from adapters.exploration import is_unflown_route_refusal
+    is flown; along it or into it is not (drone-r7: every route was refused,
+    '0.0 m along it'): a hop straight out of the pillar's budget is flown in
+    its place (fleet23: refused for 12 minutes, the drone never moved)."""
+    from adapters.adapter_sim.drone_bridge import WALL_ESCAPE_M
 
     bridge = make_bridge(drone_module, sim_module)
     hover = beside_a_pillar(bridge)
     assert bridge.follow_path(scouting_route(hover, end), expected_generation=0) == 0
-    if flown:
-        assert bridge.nav_status == "active"
-        bridge._send_ego_goal.assert_called_once()
-    else:
-        assert bridge.nav_status == "failed"
-        assert is_unflown_route_refusal(bridge._nav_failure_reason)
-        assert "does not move away" in bridge._nav_failure_reason
-        bridge._send_ego_goal.assert_not_called()
+    assert bridge.nav_status == "active"
+    bridge._send_ego_goal.assert_called_once()
+    if not flown:
+        assert bridge._goal_handle.waypoints == (
+            pytest.approx((hover[0], hover[1] - WALL_ESCAPE_M, hover[2]), abs=0.05),
+        )
 
 
 R7_NAV = dict(x=-18.0, y=-3.0, z=0.05, yaw=0.3805)  # robot_states, robot_4
@@ -7841,7 +7843,11 @@ def test_wall_refusal_logs_cell_and_keeps_bounded_archive_evidence(
     import json
     from adapters.drone_diagnostics import WALL_REFUSAL_PREFIX
 
-    line = bridge.node.get_logger().info.call_args.args[0]
+    line = next(
+        call.args[0]
+        for call in bridge.node.get_logger().info.call_args_list
+        if call.args[0].startswith(WALL_REFUSAL_PREFIX)
+    )
     event = json.loads(line.removeprefix(WALL_REFUSAL_PREFIX))
     assert len(event["cells"]) <= 128
     assert event["offenders"][0]["distance_m"] < 0.2
@@ -8643,3 +8649,25 @@ def test_wall_feedback_for_current_continuation_preserves_dispatch_callback(
     else:
         callback.assert_not_called()
         bridge._coverage_drone_attempt_pub.publish.assert_not_called()
+
+
+def test_an_occupied_start_without_crumbs_or_room_above_moves_away_from_the_wall(
+    drone_module, sim_module
+):
+    """fleet24: no recent corridor to retrace and no fresh scan to climb on,
+    the drone hovered at an occupied start for 20 minutes. It now moves
+    straight away from the seen cells round it, when that leaves them all."""
+    from adapters.drone_retreat import ESCAPE
+
+    bridge = make_bridge(drone_module, sim_module)
+    hover = beside_a_pillar(bridge)  # the pillar's face 0.1 m away, +y
+    bridge._latest_points = None  # nothing seen above: no climb
+    now = time.monotonic()
+    bridge._odom_at = now
+    bridge._colliding = False
+    target = bridge._climb_out(
+        now, hover, 0, "no recent continuous collision-free corridor"
+    )
+    assert bridge._retreat.kind == ESCAPE
+    assert target is not None and target[1] < hover[1]
+    assert bridge._retreat.length_m == pytest.approx(drone_module.OCCUPIED_ESCAPE_M)

@@ -51,10 +51,17 @@ v2 ground robots use `nav2_params_v2.yaml` (simulation, Jazzy) or
 manages only `controller_server` and `velocity_smoother`. There is no planner,
 behavior tree or recovery server.
 
-- **Controller:** `nav2_mppi_controller::MPPIController` with the DiffDrive
-  model. MPPI may turn in place and reverse in one path; RPP cannot combine
-  those options. `enforce_path_inversion` drives a reverse segment as reverse,
-  and CostCritic checks the whole footprint.
+- **Controller, simulation:** Regulated Pure Pursuit at 1.5 m/s. Either end of
+  the body may lead: it reverses whenever its lookahead point is behind the
+  robot (`allow_reversing`, which excludes turning on the spot to the path).
+  Its collision check is off: MGG certifies the path, and a second veto that
+  disagreed with it stopped a robot at a corridor's end for good. MPPI, which
+  samples both directions at once, averaged them to a standstill on paths that
+  set off sideways or doubled back (20 s each, until the progress timeout) and
+  cruised near 0.9 m/s (2026-10-21 single-Bunker trials).
+- **Controller, Botman and Aslan:** `nav2_mppi_controller::MPPIController`
+  with the DiffDrive model. `enforce_path_inversion` drives a reverse segment
+  as reverse. CostCritic checks the whole footprint.
 - **Velocity limits:**
 
   | Stack | vx max (m/s) | vx min (m/s) | yaw rate max (rad/s) |

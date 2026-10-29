@@ -106,6 +106,44 @@ def _env_flag(name, default):
     raise ValueError(f"Invalid {name}: {value!r}")
 
 
+def omniplanner_node(ns, frame, odom, tf_remaps, common, overrides):
+    """OmniPlanner on this robot's MOLA map, with the robot's own geometry."""
+    from ament_index_python.packages import get_package_share_directory
+
+    config = Path(get_package_share_directory("gbplanner")) / "config/swarmdeck/omniplanner.yaml"
+    size = overrides.get("RobotParams.size", [1.0, 1.0, 0.4])
+    mine = {
+        "PlanningParams.global_frame_id": frame,
+        "RobotParams.size": size,
+        # Samples sit this high over the floor: the robot box (2 x base
+        # height) clears the floor voxels by 0.2 m, as upstream's 0.3 m does.
+        "PlanningParams.max_ground_height": size[2] / 2.0 + 0.2,
+        "PlanningParams.robot_height": size[2] / 2.0,
+        "map.mola.peer_root": overrides["map.mola.peer_root"],
+        "map.resolution": overrides["map.resolution"],
+    }
+    for key in (
+        "RobotParams.size_extension",
+        "BoundedSpaceParams.Global.min_val",
+        "BoundedSpaceParams.Global.max_val",
+        "PlanningParams.max_inclination",
+        "PlanningParams.v_max",
+    ):
+        if key in overrides:
+            mine[key] = overrides[key]
+    for key in ("fov", "center_offset"):
+        if f"SensorParams.VLP16.{key}" in overrides:
+            mine[f"SensorParams.OS064.{key}"] = overrides[f"SensorParams.VLP16.{key}"]
+    return Node(
+        package="gbplanner",
+        executable="omniplanner_node",
+        namespace=ns,
+        parameters=[str(config), common, mine],
+        remappings=tf_remaps + [("odometry", odom)],
+        output="screen",
+    )
+
+
 def robot_nodes(
     robot,
     frame,
@@ -120,6 +158,7 @@ def robot_nodes(
     peers=(),
     robot_poses="cslam",
     cloud_topic=None,
+    aerial_local_planner=False,
 ):
     """One robot's MGG planner and PCI. With `peers`, the planner shares its
     roadmap with theirs on ROADMAP_TOPIC, placed by robot_poses.py from the
@@ -128,7 +167,8 @@ def robot_nodes(
     A ground robot also runs MGG's local planner on its raw scan,
     `cloud_topic` or /<robot>/scan/points; an aerial planner runs its own
     viewpoint selector on the drone's odometry-frame scan,
-    /<robot>/scan/points_odom and /<robot>/scan/origin_odom."""
+    /<robot>/scan/points_odom and /<robot>/scan/origin_odom, and the local
+    planner too with `aerial_local_planner` (fleet.drone.planner: mgg)."""
     template = os.environ.get("SWARMDECK_PLANNING_FRAME_TEMPLATE")
     if template is not None:
         if template.count("{robot}") != 1:
@@ -172,12 +212,17 @@ def robot_nodes(
             ("scan_points", f"/{robot}/scan/points_odom"),
             ("scan_origin", f"/{robot}/scan/origin_odom"),
         ]
+    # SWARMDECK_GROUND_PLANNER=omniplanner: OmniPlanner (gbplanner3, ROS 2
+    # fork) chooses exploration targets; MGG's global planner routes to them
+    # and MGG's local planner drives, as for its own targets.
+    omni = not aerial and os.environ.get("SWARMDECK_GROUND_PLANNER", "mgg") == "omniplanner"
+    explore_source = {"explore.target_source": "omniplanner"} if omni else {}
     nodes = [
         Node(
             package="mgg_ros",
             executable="mggplanner_node",
             namespace=ns,
-            parameters=[params, common, overrides],
+            parameters=[params, common, {**overrides, **explore_source}],
             remappings=tf_remaps
             + [("odometry", odom)]
             + ROADMAP_REMAPS
@@ -199,7 +244,9 @@ def robot_nodes(
             remappings=tf_remaps + [("odometry", odom)],
         ),
     ]
-    if not aerial:
+    if omni:
+        nodes.append(omniplanner_node(ns, frame, odom, tf_remaps, common, overrides))
+    if not aerial or aerial_local_planner:
         nodes.append(
             Node(
                 package="mgg_ros",
@@ -213,7 +260,7 @@ def robot_nodes(
                     common,
                     overrides,
                     {
-                        "depth.enabled": sim_time,
+                        "depth.enabled": sim_time and not aerial,
                         "depth.frame_convention": "body",
                     },
                 ],

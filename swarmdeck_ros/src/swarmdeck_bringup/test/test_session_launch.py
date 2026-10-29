@@ -53,8 +53,11 @@ def test_session_passes_each_simulated_robot_geometry_to_nav2():
     )
 
 
-def test_drones_get_no_nav2():
+def test_drones_get_no_nav2_and_mgg_planned_ones_a_path_follower():
     source = LAUNCH.read_text()
-    skip = "        if robot.flight is not None:\n            continue\n"
+    skip = "        if robot.flight is not None:\n"
     assert skip in source
-    assert source.index(skip) < source.index('"/launch/nav.launch.py"')
+    flight = source[source.index(skip) : source.index('"/launch/nav.launch.py"')]
+    assert "            continue\n" in flight
+    assert '.get("planner") == "mgg"' in flight
+    assert "drone_path_follower.py" in flight

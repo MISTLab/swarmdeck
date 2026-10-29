@@ -607,6 +607,38 @@ def wall_clearance_at(point, cells: "ObstacleCells", reach_m: float = 2.0) -> fl
     return float(value) if value <= reach_m else math.inf
 
 
+def wall_escape(point, cells: "ObstacleCells", touch_m: float, hop_m: float):
+    """A point `hop_m` from `point` straight away from the seen wall cells
+    within `touch_m` of it (the departure rule's cells), out of `touch_m`;
+    None when there are none, when no one direction leaves them all (a
+    corner), or when the hop would end near another wall. A drone wedged
+    inside `touch_m` flies this instead of having every route refused."""
+    centres = cells.snapshot().centres
+    start = np.asarray([float(v) for v in point], dtype=float)
+    if not len(centres):
+        return None
+    near = centres[
+        (centres[:, 2] >= start[2] - WALL_LEVEL_M)
+        & (centres[:, 2] <= start[2] + WALL_ABOVE_M)
+        & (np.hypot(centres[:, 0] - start[0], centres[:, 1] - start[1]) <= touch_m)
+    ]
+    if not len(near):
+        return None
+    away = start[:2] - near[:, :2]
+    away /= np.maximum(np.linalg.norm(away, axis=1, keepdims=True), _TOLERANCE_M)
+    direction = np.array([*away.sum(axis=0), 0.0])
+    norm = float(np.linalg.norm(direction))
+    if norm < _TOLERANCE_M:
+        return None
+    direction /= norm
+    end = start + hop_m * direction
+    if not _departs(start, direction, centres, touch_m) or wall_clearance_at(
+        end, cells
+    ) <= touch_m:
+        return None
+    return tuple(float(v) for v in end)
+
+
 def _narrow_runs(points, centres, cell_m):
     """Supported opposing columns, indexed once per vertical wall slab.
 

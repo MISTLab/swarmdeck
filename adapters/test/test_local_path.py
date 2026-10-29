@@ -79,6 +79,16 @@ def test_invalidated_parent_rejects_delayed_child():
     assert not splicer.executing_invalidated
 
 
+def test_start_replaces_only_an_invalidated_path():
+    splicer, _ = executing()
+    assert not splicer.offer(path(6), (0, 0)).accepted
+    splicer.note_invalidation("session", 1, 5, 12)
+    restart = path(7, revision=12)
+    assert splicer.offer(restart, (0, 0)).accepted
+    splicer.accept(restart)
+    assert not splicer.executing_invalidated
+
+
 def test_restart_and_session_fences():
     splicer, _ = executing()
     old_session = splicer.offer(path(99, epoch=100, session="old"), (0, 0))

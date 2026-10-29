@@ -32,9 +32,29 @@ from adapters.wedge_sites import AERIAL_ROBOT_TYPES
 from adapters.local_motion_fence import bridge_local_fence
 from adapters.local_path import BREAK, START, LocalPathSplicer, local_path
 
+# MGG's turns on the spot, driven here: Nav2's RPP cannot turn in place while
+# it may reverse. The tolerance exceeds half a 0.2 s tick's turn.
+TURN_RATE_RADPS = 0.6
+TURN_TOLERANCE_RAD = 0.15
+TURN_TIMEOUT_S = 15.0
+
+
+def _yaw(pose):
+    return math.atan2(
+        2 * (pose.qw * pose.qz + pose.qx * pose.qy), 1 - 2 * (pose.qy**2 + pose.qz**2)
+    )
+
 
 def ground_robot(bridge):
     return getattr(bridge, "robot_type", None) not in AERIAL_ROBOT_TYPES
+
+
+def flies_local_paths(bridge):
+    """A drone whose Navigate MGG's local planner flies (fleet.drone.planner:
+    mgg), through the same executor as the ground robots."""
+    # ponytail: Navigate only; exploration and Return Home still fly EGO.
+    config = getattr(bridge, "flight_config", None)
+    return not ground_robot(bridge) and getattr(config, "planner", "ego") == "mgg"
 
 
 def local_executor(bridge):
@@ -134,6 +154,8 @@ class LocalPathExecutor:
         self.last_status = None
         self.route_id = None
         self.path = None
+        # (path, start yaw, angle, deadline) while that path turns on the spot.
+        self._turn = None
         self.mode = None
         self.reason = ""
         self.on_route_reached = None
@@ -440,6 +462,17 @@ class LocalPathExecutor:
         stationary = all(
             (p.x, p.y, p.z) == (start.x, start.y, start.z) for p in path.poses
         )
+        if stationary and len(path.poses) == 2 and not path.reaches_goal:
+            # A turn on the spot, to look with the forward camera.
+            self.bridge.fence_local_motion("turn on the spot")
+            self.splicer.accept(path)
+            self.path = path
+            self._epoch = path.epoch
+            angle = math.remainder(_yaw(path.poses[1]) - _yaw(path.poses[0]), math.tau)
+            deadline = self._activity_time(time.monotonic()) + TURN_TIMEOUT_S
+            self._turn = (path, self.bridge.map_pose()["yaw"], angle, deadline)
+            self._splice("accepted", path)
+            return True
         if stationary:
             if (
                 not path.reaches_goal
@@ -740,6 +773,28 @@ class LocalPathExecutor:
         self.feedback_publisher.publish(msg)
         self._feedback_at = now
 
+    def _step_turn(self, now):
+        """One step of a turn on the spot. Caller locks."""
+        path, start, angle, deadline = self._turn
+        if path is not self.path:
+            self._turn = None  # Replaced or ended, and fenced by whoever did it.
+            return
+        remaining = angle - math.remainder(self.bridge.map_pose()["yaw"] - start, math.tau)
+        if abs(remaining) <= TURN_TOLERANCE_RAD or remaining * angle < 0:
+            self._turn = None
+            self.controller_finished("succeeded", "turned on the spot")
+        elif now >= deadline:
+            self._turn = None
+            self.controller_finished("failed", "turn on the spot timed out")
+        elif self.bridge.nav_status == "active" and not getattr(
+            self.bridge, "_nav_route_blocked", False
+        ):
+            from geometry_msgs.msg import Twist
+
+            cmd = Twist()
+            cmd.angular.z = math.copysign(TURN_RATE_RADPS, remaining)
+            self.bridge.pub_cmd.publish(cmd)
+
     def _activity_time(self, now):
         # Simulation motion uses /clock; hardware and transport/recovery
         # deadlines retain their monotonic clock.
@@ -757,6 +812,8 @@ class LocalPathExecutor:
             self._execution_available(now)
             if not self.active:
                 return
+            if self._turn is not None:
+                self._step_turn(self._activity_time(now))
             fence = bridge_local_fence(self.bridge)
             missed = max(0, fence.missed_count - self._missed_seen)
             self.misses += missed

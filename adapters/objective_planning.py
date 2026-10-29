@@ -724,9 +724,15 @@ class MggObjectivePlanning:
             except ValueError as exc:
                 self._fail_if_current(str(exc), claim.generation)
                 return False
-        from adapters.local_execution import ground_robot, local_executor
+        from adapters.local_execution import (
+            flies_local_paths,
+            ground_robot,
+            local_executor,
+        )
 
-        if ground_robot(self.bridge):
+        if ground_robot(self.bridge) or (
+            claim.objective == "navigate" and flies_local_paths(self.bridge)
+        ):
             try:
                 tolerance_m = float(goal.get("tolerance_m", self.goal_tolerance_m))
                 if not math.isfinite(tolerance_m) or tolerance_m < 0:

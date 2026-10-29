@@ -78,21 +78,24 @@ def main(argv=None) -> int:
             Setpoint(p.x, p.y, p.z, yaw_of(msg.pose.orientation)), time.monotonic()
         )
 
-    def on_command(msg) -> None:
-        relay.ego_command(
-            EgoCommand(
-                msg.position.x,
-                msg.position.y,
-                msg.position.z,
-                msg.velocity.x,
-                msg.velocity.y,
-                msg.velocity.z,
-                msg.yaw,
-                int(msg.trajectory_id),
-                msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9,
-            ),
-            time.monotonic(),
+    def command_of(msg) -> EgoCommand:
+        return EgoCommand(
+            msg.position.x,
+            msg.position.y,
+            msg.position.z,
+            msg.velocity.x,
+            msg.velocity.y,
+            msg.velocity.z,
+            msg.yaw,
+            int(msg.trajectory_id),
+            msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9,
         )
+
+    def on_command(msg) -> None:
+        relay.ego_command(command_of(msg), time.monotonic())
+
+    def on_follower(msg) -> None:
+        relay.follower_command(command_of(msg), time.monotonic())
 
     def on_trajectory(msg) -> None:
         try:
@@ -140,6 +143,9 @@ def main(argv=None) -> int:
     )
     node.create_subscription(
         PositionCommand, f"/{args.robot}/flight/position_cmd", on_command, 100
+    )
+    node.create_subscription(
+        PositionCommand, f"/{args.robot}/flight/follower_cmd", on_follower, 100
     )
     node.create_subscription(
         Bspline, f"/{args.robot}/ego/planning/bspline", on_trajectory, 10

@@ -210,6 +210,17 @@ def test_ego_commands_default_to_ordered_and_can_be_legacy():
             )
 
 
+def test_the_planner_defaults_to_ego_and_can_be_mgg():
+    assert DroneConfig.from_session({}, FLIGHT, 0.354, 0.125).planner == "ego"
+    fleet = {"drone": {"planner": "mgg"}}
+    assert DroneConfig.from_session(fleet, FLIGHT, 0.354, 0.125).planner == "mgg"
+    for wrong in ("omni", 1):
+        with pytest.raises(ValueError, match="planner"):
+            DroneConfig.from_session(
+                {"drone": {"planner": wrong}}, FLIGHT, 0.354, 0.125
+            )
+
+
 def test_a_take_off_height_too_low_for_a_home_landing_is_refused():
     """Review r2 I2, r3 I2: a return arrives home at take-off height, or up
     to EGO's arrival tolerance under it (EgoRoute holds where it arrived),
@@ -286,3 +297,14 @@ def test_no_plan_deadlines_are_configurable_and_positive_finite():
         for value in (0, -1, float("inf"), float("nan")):
             with pytest.raises(ValueError, match=name):
                 DroneConfig(**{name: value})
+
+
+def test_blocked_retry_policy_is_configurable():
+    config = DroneConfig.from_session(
+        {"drone": {"blocked_hold_s": 10, "blocked_retries": 1000}}, FLIGHT, 0.354, 0.125
+    )
+    assert (config.blocked_hold_s, config.blocked_retries) == (10, 1000)
+    assert (DroneConfig().blocked_hold_s, DroneConfig().blocked_retries) == (45.0, 3)
+    for bad in ({"blocked_hold_s": 0}, {"blocked_retries": -1}, {"blocked_retries": 1.5}):
+        with pytest.raises(ValueError, match="blocked"):
+            DroneConfig(**bad)

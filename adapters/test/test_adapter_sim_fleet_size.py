@@ -88,10 +88,6 @@ def test_sim_controller_accepts_platform_steps_for_explore_and_navigation(
         step = sim_module.robot_spec(platform).max_step_height
         # Simulated intentions never leave this process; hardware keeps 0.5 s.
         assert call.kwargs["exploration_config"]["reservation_settle_s"] == 0.15
-        # Tilt-trip zones centre on the front of the chassis.
-        assert call.kwargs["exploration_config"]["trip_zone_ahead_m"] == (
-            sim_module.robot_spec(platform).length / 2.0
-        )
         for key in ("exploration_config", "planning_config"):
             config = call.kwargs[key]
             limits = {

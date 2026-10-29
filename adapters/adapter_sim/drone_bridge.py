@@ -122,7 +122,7 @@ from adapters.drone_config import (
 from adapters.drone_teleop import TELEOP_RELEASE_S, TELEOP_STOP_S
 from adapters.drone_teleop import TeleopSetpoint, teleop_command
 from adapters.scouting_exclusions import FAILED_SITE_REACH_M, shared_scouting_exclusions
-from adapters.drone_retreat import VERTICAL, BreadcrumbRetreat
+from adapters.drone_retreat import BREADCRUMBS, ESCAPE, VERTICAL, BreadcrumbRetreat
 from adapters.drone_blocked import (
     BLOCKED_RESTART_S,
     HOLD,
@@ -182,6 +182,7 @@ from adapters.drone_clearance import (
     level_approach_clear,
     takeoff_space_clear,
     wall_clearance_at,
+    wall_escape,
     APPROACH_MARGIN_M,
 )
 from adapters.landing_ground import (
@@ -197,6 +198,8 @@ from spawn_fleet import robot_spec
 
 SOURCE_ADAPTER = "adapter"
 SOURCE_EGO = "ego"
+# swarmdeck_sim/nodes/drone_path_follower.py, flying MGG's local paths.
+SOURCE_FOLLOWER = "follower"
 HOME_PROBE_PERIOD_S = 5.0
 OBJECTIVES_REMEMBERED = 8
 # The relay `waiting` this long for EGO's first trajectory of a route (outside
@@ -212,6 +215,13 @@ ODOMETRY_STALE_S = 0.5
 # and the space above allow it (_vertical_escape_top); then a fresh plan.
 # Either way the route fails for replanning: recovery is automatic.
 VERTICAL_ESCAPE_M = 0.5
+# Without room to climb, an occupied start's drone moves this far straight
+# away from the seen cells within OCCUPIED_ESCAPE_TOUCH_M (EGO's 0.3 m
+# inflation plus half an adapter cell, to cell centres, plus margin), when
+# that leaves them all (drone_clearance.wall_escape). Run fleet24: with no
+# recent corridor and no room above, the drone hovered for 20 minutes.
+OCCUPIED_ESCAPE_TOUCH_M = 0.5
+OCCUPIED_ESCAPE_M = 0.8
 # A climb is judged, and goes on, only on a scan at most this old: fresh
 # odometry does not make obstacles freshly observed (review r0 #3). The
 # lidar scans at 10 Hz.
@@ -222,6 +232,10 @@ RETREAT_COMPLETE_REASON = (
 RETREAT_CLIMBED_REASON = (
     "trajectory failed: occupied start, the retreat stopped ({why}) and the "
     "drone climbed {climb:.1f} m; replanning"
+)
+RETREAT_ESCAPED_REASON = (
+    "trajectory failed: occupied start, the retreat stopped ({why}) and the "
+    "drone moved {moved:.1f} m away from the walls round it; replanning"
 )
 RETREAT_HOVERING_REASON = (
     "trajectory failed: occupied start, the retreat stopped ({why}){then}; "
@@ -272,6 +286,9 @@ UNFLOWN_WALL_REASON = (
 # The departure rule (lane drone-door): a route starting inside the
 # pass-through budget of a seen wall must leave it, its clearance strictly
 # increasing; along or into the wall it is refused.
+# A route refused by the departure rule is replaced by a hop this long
+# straight away from the wall (drone_clearance.wall_escape), when one leaves.
+WALL_ESCAPE_M = 0.6
 UNFLOWN_DEPARTURE_REASON = (
     "route refused before flight: it starts {clearance:.2f} m from a wall the "
     "drone has seen (inside its {budget:.2f} m budget) and does not move away "
@@ -600,7 +617,9 @@ class DroneBridge(RobotBridge):
         self._waiting_since: float | None = None
         self._last_landed_clear: tuple[float, bool] | None = None
         # Blocked exploration while airborne: retry, then return.
-        self._blocked_retry = BlockedExplorationRetry()
+        self._blocked_retry = BlockedExplorationRetry(
+            self.flight_config.blocked_hold_s, int(self.flight_config.blocked_retries)
+        )
         # The operator-takeover epoch (review r4 I1 ruling): every operator
         # command bumps it, before anything else (note_operator_command, from
         # the adapter session's dispatch; Stop also here); the adapter's own
@@ -2817,6 +2836,30 @@ class DroneBridge(RobotBridge):
             exploration.controller_accepted(generation)
         return generation
 
+    def splice_path(self, plan, expected_generation: int):
+        """A local path of MGG's (fleet.drone.planner: mgg), flown by
+        swarmdeck_sim's drone_path_follower, the setpoint relay's follower
+        source."""
+        with self._goal_lock:
+            if expected_generation == self._goal_generation:
+                self._retire_teleop()
+                self._publish_source(SOURCE_FOLLOWER)
+        return super().splice_path(plan, expected_generation)
+
+    def _local_path_goal(self, plan):
+        # No motion fence caps the follower's setpoints: it is handed only
+        # the commitment, and stops at its end unless a newer path extends it.
+        # Cut short, it holds there without succeeding, as Nav2 short of a
+        # path's end: only the path's own end may finish it (or reach the goal).
+        from adapters.exploration import follow_path_goal
+        from adapters.local_path import committed_route
+
+        route = committed_route(plan)
+        goal = follow_path_goal(route)
+        if len(route.poses) < len(plan.plan.poses):
+            goal.goal_checker_id = "commitment"
+        return goal
+
     def _pending_occupied_start(self) -> bool:
         return self._ego_state == "OCCUPIED_START" and self._ego_goal_current()
 
@@ -3003,6 +3046,17 @@ class DroneBridge(RobotBridge):
                 return self._narrow_refusal_reason(crossing), waypoints, path
             start = wall_clearance_at(path[0], self.obstacles)
             if start <= budget:
+                # Wedged by a wall (run fleet23: 12 minutes, every route
+                # refused): back straight out of it, then plan again.
+                escape = wall_escape(path[0], self.obstacles, budget, WALL_ESCAPE_M)
+                if escape is not None:
+                    self.node.get_logger().info(
+                        f"[{self.id}] explore route: starts {start:.2f} m from a "
+                        f"seen wall and does not leave it; backing "
+                        f"{WALL_ESCAPE_M:.1f} m out of it first"
+                    )
+                    start_point = tuple(float(v) for v in path[0])
+                    return None, (escape,), (start_point, escape)
                 return (
                     UNFLOWN_DEPARTURE_REASON.format(clearance=start, budget=budget),
                     waypoints,
@@ -3323,7 +3377,7 @@ class DroneBridge(RobotBridge):
             self._colliding,
             speed=self._speed_mps(now),
         )
-        if target is None and retreat.reason and retreat.kind != VERTICAL:
+        if target is None and retreat.reason and retreat.kind == BREADCRUMBS:
             target = self._climb_out(now, xyz, generation, retreat.reason)
         if target is not None:
             self._publish_setpoint(Hold(*target, pose["yaw"]))
@@ -3332,6 +3386,15 @@ class DroneBridge(RobotBridge):
         why = getattr(self, "_retreat_stop_reason", None)
         if retreat.kind == VERTICAL and retreat.reason is None:
             message = RETREAT_CLIMBED_REASON.format(why=why, climb=retreat.length_m)
+        elif retreat.kind == ESCAPE and retreat.reason is None:
+            message = RETREAT_ESCAPED_REASON.format(why=why, moved=retreat.length_m)
+        elif retreat.kind == ESCAPE:
+            message = RETREAT_HOVERING_REASON.format(
+                why=why, then=f" and the move away stopped ({retreat.reason})"
+            )
+            self._alert_retreat_stopped(
+                why, f"the move away stopped ({retreat.reason}); replanning from the hover"
+            )
         elif retreat.kind == VERTICAL:
             message = RETREAT_HOVERING_REASON.format(
                 why=why, then=f" and the climb stopped ({retreat.reason})"
@@ -3367,7 +3430,22 @@ class DroneBridge(RobotBridge):
             return None
         top = self._vertical_escape_top(*xyz)
         if top is None:
-            return None
+            end = wall_escape(
+                xyz, self.obstacles, OCCUPIED_ESCAPE_TOUCH_M, OCCUPIED_ESCAPE_M
+            )
+            if end is None:
+                return None
+            self._retreat_stop_reason = why
+            self._alert_retreat_stopped(why, f"moving {OCCUPIED_ESCAPE_M:.1f} m away from the walls")
+            self.node.get_logger().warn(
+                f"[{self.id}] occupied start: the retreat stopped ({why}) and there "
+                f"is no room to climb; moving {OCCUPIED_ESCAPE_M:.1f} m away from the walls"
+            )
+            self._retreat.begin_escape(now, xyz, end, generation)
+            return self._retreat.tick(
+                now, xyz, generation, self._odom_at, self._colliding,
+                speed=self._speed_mps(now),
+            )
         self._retreat_stop_reason = why
         self._alert_retreat_stopped(why, f"climbing {top - xyz[2]:.1f} m")
         self.node.get_logger().warn(
@@ -3544,6 +3622,14 @@ class DroneBridge(RobotBridge):
                 # The adapter's hold owns the setpoints before EGO stops.
                 self._hold_here()
                 self._publish_ego_cancel()
+            elif self._goal_handle is not None:
+                # drone_path_follower's local path: it brakes on cancel, but
+                # the adapter's hold owns the setpoints at once.
+                self._hold_here()
+                try:
+                    self._goal_handle.cancel_goal_async()
+                except Exception:
+                    pass
             self._goal_handle = None
             self._route_objective = None
             self._nav_failure_reason = None

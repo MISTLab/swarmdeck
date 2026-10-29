@@ -178,9 +178,8 @@ def _poses(robot):
     return [(p.position.x, p.position.y) for p in robot[1][-1][1].poses]
 
 
-def test_zone_centre_is_ahead_of_the_base_along_its_heading(fleet):
+def test_zone_centre_is_under_the_base(fleet):
     _, (a, b) = fleet
-    a[0].trip_zone_ahead_m = 0.5
     a[0].bridge._route_progress_pose = lambda frame: {
         "x": 1.0,
         "y": 2.0,
@@ -189,39 +188,29 @@ def test_zone_centre_is_ahead_of_the_base_along_its_heading(fleet):
     }
     assert a[0].record_trip() is True
     ((x, y),) = _poses(a)
-    assert (x, y) == pytest.approx((1.0, 2.5))
+    assert (x, y) == pytest.approx((1.0, 2.0))
     wire = next(
         msg for topic, msg, _ in a[1] if topic == "/swarmdeck/terrain_exclusions"
     )
     b[0].receive(wire)
     ((x, y),) = _poses(b)
-    assert (x, y) == pytest.approx((-9.0, 2.5))
+    assert (x, y) == pytest.approx((-9.0, 2.0))
 
 
-def test_trip_zone_ahead_and_no_go_reach_come_from_the_config(fleet, monkeypatch):
+def test_no_go_reach_comes_from_the_config(fleet, monkeypatch):
     _, (a, _) = fleet
     bridge = a[0].bridge
     monkeypatch.setattr(
         "adapters.terrain_exclusions.get_mapping_authority",
         lambda bridge: NS(current=lambda: a[3]),
     )
-    assert TerrainExclusions(bridge, {}).trip_zone_ahead_m == 0.5
-    assert (
-        TerrainExclusions(bridge, {"trip_zone_ahead_m": 0.55}).trip_zone_ahead_m == 0.55
-    )
     assert TerrainExclusions(bridge, {"no_go_reach_m": 1.8}).no_go_reach_m == 1.8
     assert TerrainExclusions(bridge, {"no_go_reach_m": 0}).no_go_reach_m == 2.2
-    for invalid in (-1, float("nan"), "far", 50):
-        assert (
-            TerrainExclusions(bridge, {"trip_zone_ahead_m": invalid}).trip_zone_ahead_m
-            == 0.5
-        )
 
 
 def test_trip_within_a_metre_of_an_active_zone_adds_none(fleet):
     now, (a, b) = fleet
     pose = {"x": 1.0, "y": 2.0, "z": -4.0, "yaw": 0.0}
-    a[0].trip_zone_ahead_m = 0.0
     a[0].bridge._route_progress_pose = lambda frame: dict(pose)
     assert a[0].record_trip() is True
     sent = len(a[1])
@@ -240,7 +229,6 @@ def test_trip_within_a_metre_of_an_active_zone_adds_none(fleet):
         if topic == "/swarmdeck/terrain_exclusions":
             wire = msg
     b[0].receive(wire)
-    b[0].trip_zone_ahead_m = 0.0
     b[0].bridge._route_progress_pose = lambda frame: {"x": -8.9, "y": 2.0, "z": -4.0}
     assert b[0].record_trip() is False
     assert not b[0].local
@@ -254,7 +242,6 @@ def test_trip_within_a_metre_of_an_active_zone_adds_none(fleet):
 def test_robot_inside_zone_uses_the_published_centres_and_reach(fleet):
     _, (a, _) = fleet
     zones = a[0]
-    zones.trip_zone_ahead_m = 0.0
     assert zones.no_go_reach_m == 2.2
     assert zones.robot_inside_zone() is False  # no zone yet
     zones.record_trip()  # at (1, 2)

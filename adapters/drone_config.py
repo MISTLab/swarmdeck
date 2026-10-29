@@ -16,6 +16,9 @@ config may adjust the mission under `fleet.drone`:
         # "ordered" (ordered commands, the default) or "legacy"
         # (goal/cancel topics, for tools that publish those themselves).
         ego_commands: ordered
+        # Who flies a Navigate: "ego" (EGO-Planner, the default) or "mgg"
+        # (MGG's local planner and swarmdeck_sim's drone_path_follower).
+        planner: ego
         # EGO-Planner down this long (adapters/ego_health.py): the drone
         # lands at the nearest safe site (lane ego-health).
         ego_down_land_s: 20
@@ -46,6 +49,7 @@ from typing import Any
 # How the adapter talks to EGO-Planner (adapters/ego_link.py). Here, not
 # there: the drone and MGG containers mount this file alone.
 EGO_COMMANDS = ("legacy", "ordered")
+PLANNERS = ("ego", "mgg")
 SCOUT_BAND_MARGIN_M = 0.15
 # A landing site the drone has to fly to, level, has its ground at least this
 # far under the drone's underside (review r1 I2).
@@ -232,6 +236,7 @@ class DroneConfig:
     # §1.2). "legacy" is for sessions whose EGO takes goals from a tool
     # on those topics (configs/1drone_subt.yaml, drone_flight_check.py).
     ego_commands: str = "ordered"
+    planner: str = "ego"
     # Operator policy after run drone-r5 (diag-drone7): EGO-Planner down
     # (dead, stalled or restarted, adapters/ego_health.py) this long while
     # flying or returning, the drone lands at the nearest safe site, which
@@ -243,6 +248,10 @@ class DroneConfig:
     no_plan_return_s: float = 90.0
     # Three of MGG's 10 s retry windows, after the first refused return.
     no_plan_land_s: float = 30.0
+    # Blocked exploration while flying (adapters/drone_blocked.py): hold this
+    # long, then retry a fresh plan, this many times before returning home.
+    blocked_hold_s: float = 45.0
+    blocked_retries: float = 3
     pad_exclusion_enabled: bool = True
     battery: BatteryConfig = field(default_factory=BatteryConfig)
 
@@ -284,10 +293,17 @@ class DroneConfig:
             raise ValueError("drone teleop speeds must be > 0")
         if not self.ego_down_land_s > 0.0:
             raise ValueError("drone ego_down_land_s must be > 0")
+        if not (self.blocked_hold_s > 0.0 and self.blocked_retries >= 0
+                and float(self.blocked_retries).is_integer()):
+            raise ValueError("drone blocked_hold_s must be > 0, blocked_retries a count")
         for name in ("no_plan_return_s", "no_plan_land_s"):
             value = getattr(self, name)
             if not math.isfinite(value) or value <= 0.0:
                 raise ValueError(f"drone {name} must be finite and > 0")
+        if self.planner not in PLANNERS:
+            raise ValueError(
+                f"drone planner must be one of {PLANNERS}, got {self.planner!r}"
+            )
         if self.ego_commands not in EGO_COMMANDS:
             raise ValueError(
                 f"drone ego_commands must be one of {EGO_COMMANDS}, "
@@ -354,8 +370,12 @@ class DroneConfig:
             "ego_down_land_s",
             "no_plan_return_s",
             "no_plan_land_s",
+            "blocked_hold_s",
+            "blocked_retries",
         )
-        allowed = {"height_band_m", "takeoff_height_m", "ego_commands", *numbers}
+        allowed = {
+            "height_band_m", "takeoff_height_m", "ego_commands", "planner", *numbers
+        }
         unknown = set(block) - allowed
         if unknown:
             raise ValueError(f"unknown fleet.drone keys {sorted(unknown)}")
@@ -385,15 +405,15 @@ class DroneConfig:
             for name in numbers
             if name in block
         }
-        if "ego_commands" in block:
-            extra_text = {"ego_commands": block["ego_commands"]}
-            if not isinstance(extra_text["ego_commands"], str):
-                raise ValueError(
-                    "fleet.drone.ego_commands must be one of "
-                    f"{EGO_COMMANDS}, got {block['ego_commands']!r}"
-                )
-        else:
-            extra_text = {}
+        extra_text = {}
+        for name, choices in (("ego_commands", EGO_COMMANDS), ("planner", PLANNERS)):
+            if name in block:
+                if not isinstance(block[name], str):
+                    raise ValueError(
+                        f"fleet.drone.{name} must be one of {choices}, "
+                        f"got {block[name]!r}"
+                    )
+                extra_text[name] = block[name]
         return cls(
             pad_exclusion_enabled=pad_enabled,
             cruise_mps=float(flight_spec.cruise_mps),

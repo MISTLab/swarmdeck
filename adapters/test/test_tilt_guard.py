@@ -259,6 +259,7 @@ def test_sim_steady_ramp_descent_with_progress_keeps_the_route(sim_module, clock
 
 def test_sim_rising_tilt_against_a_wall_fails_as_no_progress(sim_module, clock):
     bridge, _generation, handle = _sim_route(sim_module)
+    bridge._tilt_guard = TiltGuard()  # the rise rule, off by default
     climb = [{"roll_deg": -0.3 * i, "x": 2.5 + 0.0005 * i} for i in range(60)]
     _sim_ticks(bridge, clock, climb)
     assert bridge.nav_status == "failed"
@@ -427,6 +428,7 @@ def test_exploration_replans_after_a_rising_tilt_then_stops_past_the_terminal_li
     sim_module, clock
 ):
     bridge, explorer, execute, new_handle = _exploring(sim_module)
+    bridge._tilt_guard = TiltGuard()  # the rise rule, off by default
     climb = [{"roll_deg": -0.3 * i, "x": 2.5 + 0.0005 * i} for i in range(60)]
     _sim_ticks(bridge, clock, climb)
     assert bridge._nav_failure_reason.startswith("tilt rising")
@@ -595,6 +597,7 @@ def test_ros1_topic_goal_rising_tilt_is_a_no_progress_failure(ros1, wall_clock):
     bridge = _ros1_route(
         ros1, topics={"nav_goal": "move_base_simple/goal", "nav_stop": "stop"}
     )
+    bridge._tilt_guard = TiltGuard()  # the rise rule, off by default
     climb = [{"roll_deg": -0.3 * i, "x": 2.5 + 0.0005 * i} for i in range(60)]
     _ros1_ticks(bridge, wall_clock, climb)
     assert bridge.nav_status == "failed"
@@ -802,10 +805,7 @@ def test_sim_failed_route_escapes_only_when_level(
     bridge._finish_goal("failed", generation, reason=reason)
     assert (bridge._escape_from is not None) is escape
     assert bridge.mode == ("recover" if escape else "idle")
-    if not escape:
-        assert (
-            "skipping wedge escape" in bridge.node.get_logger().warn.call_args.args[0]
-        )
+    assert "tilted" not in (bridge._nav_failure_reason or "")
 
 
 @pytest.mark.parametrize(
@@ -824,10 +824,8 @@ def test_sim_tilt_failure_never_escapes_even_after_leveling(sim_module, reason):
     assert bridge._nav_failure_reason == reason
 
 
-@pytest.mark.parametrize("roll,physical", [(12, True), (0, False)])
-def test_sim_controller_error_104_replans_without_blind_escape(
-    sim_module, clock, roll, physical
-):
+@pytest.mark.parametrize("roll", [12, 0])  # tilted or not, the same stall
+def test_sim_controller_error_104_replans_without_blind_escape(sim_module, clock, roll):
     from test_route_progress import _ImmediateFuture
 
     bridge, explorer, _, _ = _exploring(sim_module)
@@ -836,7 +834,7 @@ def test_sim_controller_error_104_replans_without_blind_escape(
     bridge._goal_result(
         _ImmediateFuture(outcome), bridge._goal_generation, bridge._goal_handle
     )
-    assert is_physical_no_progress_failure(bridge._nav_failure_reason) is physical
+    assert not is_physical_no_progress_failure(bridge._nav_failure_reason)
     assert "error_code=104" in bridge._nav_failure_reason
     assert bridge._escape_from is None
     explorer.tick()
@@ -844,7 +842,7 @@ def test_sim_controller_error_104_replans_without_blind_escape(
     assert explorer.status == "waiting"
     assert explorer.controller_replan_attempts == 1
     assert explorer.replan_client.call_async.call_count == 1
-    assert explorer.terrain_exclusions.record_trip.call_count == int(physical)
+    assert explorer.terrain_exclusions.record_trip.call_count == 0
 
 
 def test_sim_typed_invalid_path_replans_without_escape_or_terrain_zone(
@@ -988,10 +986,9 @@ def test_sim_controller_failure_at_terminal_tilt_blocks_without_replan(
     _sim_attitude(bridge, roll_deg=roll)
     bridge._finish_goal("failed", bridge._goal_generation, reason=reason)
     assert bridge._escape_from is None
-    assert is_physical_no_progress_failure(bridge._nav_failure_reason) is replan
     if not replan:
+        assert not is_physical_no_progress_failure(bridge._nav_failure_reason)
         assert "terminal limit" in bridge._nav_failure_reason
-        assert "tilted recovery; replanning" not in bridge._nav_failure_reason
         assert any(
             reason in call.args[0]
             for call in bridge.node.get_logger().warn.call_args_list
@@ -1040,7 +1037,6 @@ def test_mgg_records_recoverable_and_terminal_tilt_as_terrain_no_go(
     [
         "Failed to make progress",
         "no progress along the route for 30 s",
-        "error_code=104; tilted recovery; replanning",
     ],
 )
 @pytest.mark.parametrize("roll", [0, 32])

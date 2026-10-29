@@ -29,14 +29,14 @@ fleet:
     # the goal they are about (adapters/ego_link.py; diag-drone3 §1.2).
     ego_commands: ordered
     pad_exclusion_enabled: true
+    # No automatic return or landing for now: the drone flies until told
+    # otherwise. Restore the waits (90 s, 30 s, 20 s) and a real battery
+    # (flight_time_s 900, recharge_s 300) to get them back.
+    no_plan_return_s: 1000000000
+    no_plan_land_s: 1000000000
+    ego_down_land_s: 1000000000
     battery:
-      # Simulation only: 900 s at hover instead of 1200 s, so that take-off,
-      # the low-battery return, the 300 s recharge and the relaunch fit in a
-      # 20-simulated-minute trial (tools/sim_trial.py), whose deadline is
-      # simulated time while the battery drains in wall time
-      # (docs/operations/drone-scout.md, "Live SubT run").
-      flight_time_s: 900
-      recharge_s: 300
+      flight_time_s: 1000000000
       auto_relaunch: true
 
 map:

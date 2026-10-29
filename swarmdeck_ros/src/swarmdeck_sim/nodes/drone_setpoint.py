@@ -1,8 +1,10 @@
 """Which setpoint the simulated drone flies to, and what happens when it stops.
 
-The drone has two sources. The adapter flies it directly while it takes off,
-lands or hovers; EGO-Planner flies it along a trajectory, through traj_server's
-PositionCommand at about 100 Hz. The relay forwards one of them:
+The drone has three sources. The adapter flies it directly while it takes
+off, lands or hovers; EGO-Planner flies it along a trajectory, through
+traj_server's PositionCommand at about 100 Hz; drone_path_follower.py flies
+MGG's local paths (fleet.drone.planner: mgg) through its own PositionCommand.
+The relay forwards one of them:
 
 - adapter: its latest setpoint, as sent;
 - ego: the latest PositionCommand, led along its velocity by `lead_s` so the
@@ -15,6 +17,9 @@ PositionCommand at about 100 Hz. The relay forwards one of them:
   trajectories are flown while a repeated end from before the switch still
   is not. If commands stop for `timeout_s`, the drone holds the last
   commanded position (hover) and the status says `lost`.
+- follower: its latest PositionCommand, as sent (it leads along the path
+  itself), from a goal newer than any seen before the switch, and held as
+  ego's when it stops.
 
 Non-finite values are never forwarded. No ROS in this module.
 """
@@ -27,8 +32,10 @@ import math
 
 SOURCE_ADAPTER = "adapter"
 SOURCE_EGO = "ego"
+SOURCE_FOLLOWER = "follower"
 STATUS_ADAPTER = "adapter"
 STATUS_EGO = "ego"
+STATUS_FOLLOWER = "follower"
 STATUS_WAITING = "waiting"
 STATUS_LOST = "lost"
 
@@ -111,6 +118,9 @@ class SetpointRelay:
         self._gate = -1
         self._trajectory: EgoTrajectory | None = None
         self._band: tuple[float, float, float] | None = None
+        self._follower: tuple[EgoCommand, float] | None = None
+        self._newest_follower = -1
+        self._follower_gate = -1
 
     def trajectory(self, trajectory: EgoTrajectory) -> None:
         self._trajectory = trajectory
@@ -124,8 +134,12 @@ class SetpointRelay:
         return self._source
 
     def set_source(self, source: str, now: float) -> None:
-        if source not in (SOURCE_ADAPTER, SOURCE_EGO):
+        if source not in (SOURCE_ADAPTER, SOURCE_EGO, SOURCE_FOLLOWER):
             raise ValueError(f"unknown setpoint source {source!r}")
+        if source == SOURCE_FOLLOWER and self._source != SOURCE_FOLLOWER:
+            self._held = self._adapter
+            self._follower_gate = self._newest_follower
+            self._follower = None
         if source == SOURCE_EGO and self._source != SOURCE_EGO:
             # Until a new trajectory arrives, hold where the adapter left it.
             self._held = self._adapter
@@ -150,9 +164,23 @@ class SetpointRelay:
             return
         self._ego = (command, now)
 
+    def follower_command(self, command: EgoCommand, now: float) -> None:
+        if not command.finite():
+            return
+        self._newest_follower = max(self._newest_follower, command.trajectory_id)
+        if self._source == SOURCE_FOLLOWER and command.trajectory_id > self._follower_gate:
+            self._follower = (command, now)
+
     def output(self, now: float) -> tuple[Setpoint | None, str]:
         if self._source == SOURCE_ADAPTER:
             return self._adapter, STATUS_ADAPTER
+        if self._source == SOURCE_FOLLOWER:
+            if self._follower is None:
+                return self._held, STATUS_WAITING
+            command, received = self._follower
+            self._held = Setpoint(command.x, command.y, command.z, command.yaw)
+            stale = now - received > self._timeout_s
+            return self._held, STATUS_LOST if stale else STATUS_FOLLOWER
         if self._ego is None:
             return self._held, STATUS_WAITING
         command, received = self._ego

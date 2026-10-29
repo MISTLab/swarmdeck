@@ -412,6 +412,8 @@ services:
       # MGG's frontier tour (on) and fleet auction (off); deploy/mgg/robot.launch.py.
       SWARMDECK_MGG_TOUR: "${SWARMDECK_MGG_TOUR:-1}"
       SWARMDECK_MGG_FLEET: "${SWARMDECK_MGG_FLEET:-0}"
+      # mgg (default) or omniplanner; deploy/mgg/robot.launch.py.
+      SWARMDECK_GROUND_PLANNER: "${SWARMDECK_GROUND_PLANNER:-mgg}"
     volumes:
       - ../../configs:/app/configs:ro
       - ../mgg:/app/deploy/mgg:ro
@@ -420,7 +422,7 @@ services:
       - ../dds:/app/deploy/dds:ro
       - ../../sessions/simulation-reset:/run/swarmdeck-reset
       - peer_maps:/maps:ro
-    command: ["bash", "-lc", "source /opt/ros/jazzy/setup.bash && source /opt/mgg/ros2/install/setup.bash && exec python3 /app/deploy/mgg/supervisor.py"]
+    command: ["bash", "-lc", "source /opt/ros/jazzy/setup.bash && source /opt/mgg/ros2/install/setup.bash && { [ ! -f /opt/omni_ws/install/setup.bash ] || source /opt/omni_ws/install/setup.bash; } && exec python3 /app/deploy/mgg/supervisor.py"]
     depends_on:
       sim:
         condition: service_started

@@ -100,7 +100,6 @@ from adapters.tilt_retreat import (
     is_ground_platform,
     is_recoverable_tilt_limit,
     is_recoverable_tilt_rising,
-    is_stalled_controller_failure,
 )
 
 from sim_cslam import (
@@ -294,6 +293,16 @@ class RobotBridge(
 
     adapter_name = "adapter_sim/0.1.0"
     coordinate_frame = "local"
+    # The simulated ground platforms: Nav2's speed limit
+    # (swarmdeck_nav/config/nav2_params_v2.yaml desired_linear_vel) and a deceleration
+    # under its velocity smoother's 2.5 m/s². Declared as qualified: without
+    # that the fence halves both, which held every robot to 0.3 m/s.
+    LOCAL_FENCE_LIMITS = {
+        "max_speed_mps": 1.5,
+        "deceleration_mps2": 1.5,
+        "latency_s": 0.2,
+        "qualified": True,
+    }
     # Every failed goal's terrain trip is recorded here, from the pose
     # captured at the failure; exploration does not record it again.
     records_tilt_trips = True
@@ -409,7 +418,7 @@ class RobotBridge(
         self._pending_drive = None
         # Lost action monitoring latches off automatic reverse recovery.
         # Its goal generation also fences controller-class exploration retries,
-        # but does not change physical no-progress or tilted recovery.
+        # but does not change physical no-progress recovery.
         self._nav_quiet_unknown = False
         self._nav_quiet_unknown_generation = None
         # (generation, handle) of every FollowPath goal a watchdog cancelled
@@ -771,6 +780,12 @@ class RobotBridge(
         itself never receives a reset command.
         """
         caps = ["navigate", "map", "camera", "estop", "reset"]
+        # The reset supervisor quiesces Nav2's FollowPath, which the drone
+        # does not have: its reset timed out and left the planner stopped.
+        from adapters.wedge_sites import AERIAL_ROBOT_TYPES
+
+        if getattr(self, "robot_type", None) in AERIAL_ROBOT_TYPES:
+            caps.remove("reset")
         # Every simulated platform carries the RGBD camera camera goals use.
         if self._pixel_goals_in_planning_frame():
             caps.append("project_pixel")
@@ -890,6 +905,12 @@ class RobotBridge(
     # (adapters/local_motion_fence.py) caps every relayed command so the robot
     # can stop within the committed prefix of the accepted path.
 
+    def _local_path_goal(self, plan):
+        """The FollowPath goal for a local path: all of it, for Nav2."""
+        from adapters.exploration import follow_path_goal
+
+        return follow_path_goal(plan.plan)
+
     def splice_path(self, plan, expected_generation: int) -> int | bool | None:
         """Hand a validated ``LocalPath`` to the controller without stopping.
 
@@ -913,9 +934,7 @@ class RobotBridge(
             )
             return False
 
-        from adapters.exploration import follow_path_goal
-
-        request = follow_path_goal(route)
+        request = self._local_path_goal(plan)
         fence = bridge_local_fence(self)
         with self._goal_lock:
             if expected_generation != self._goal_generation:
@@ -1408,56 +1427,25 @@ class RobotBridge(
                     f"{math.degrees(guard.terminal):.0f}° terminal limit"
                 )
                 tilt_failure = True
-            # A stop for a peer robot (peer_separation_watchdog) is no
-            # terrain evidence: tilted, it is not relabelled a tilted recovery.
-            yielding = is_peer_stop(reason) and not tilt_failure
-            if (
-                not self._nav_quiet_unknown
-                and not yielding
-                and (tilted or tilt_failure)
-            ):
-                # A recoverable tilt-limit/rising failure, or a stalled controller
-                # (104, 105, 106) while tilted (diag-run13 §2), backs out
-                # along the track instead (tilt_retreat_tick); anything else
-                # stays put.
+            if not self._nav_quiet_unknown and tilt_failure:
+                # A recoverable tilt-limit or rising failure backs out along
+                # the track (tilt_retreat_tick); anything else stays put. A
+                # stall that is merely tilted is an ordinary stall: on a 16
+                # degree ramp it tripped a no-go zone over the ramp (SubT,
+                # 2026-10-23).
                 rising = is_recoverable_tilt_rising(reason)
-                retreats = (
-                    is_recoverable_tilt_limit(reason) or rising
-                    if tilt_failure
-                    else is_stalled_controller_failure(reason)
-                )
-                if tilted and not tilt_failure:
-                    # One line per tilted recovery, whose trip is recorded
-                    # below: tools/sim_trial_metrics.py counts it a tilt trip.
-                    self.node.get_logger().warn(
-                        f"[{self.id}] tilted recovery (roll "
-                        f"{math.degrees(attitude.roll):.0f}°, pitch "
-                        f"{math.degrees(attitude.pitch):.0f}°): "
-                        f"{reason or 'reason unavailable'}"
-                    )
                 if not (
-                    retreats
-                    and self._begin_tilt_retreat(
-                        generation, trip, clear_own_zone=rising or not tilt_failure
-                    )
+                    (is_recoverable_tilt_limit(reason) or rising)
+                    and self._begin_tilt_retreat(generation, trip, clear_own_zone=rising)
                 ):
                     self.node.get_logger().warn(
-                        f"[{self.id}] skipping wedge escape: "
-                        + (
-                            "tilt failure"
-                            if tilt_failure
-                            else "roll or pitch exceeds 8°"
-                        )
-                        + "; leaving recovery to the planner"
-                    )
-                if tilted and not tilt_failure:
-                    self._nav_failure_reason = (
-                        f"{reason}; tilted recovery; replanning"
-                        if reason
-                        else "tilted recovery; replanning"
+                        f"[{self.id}] skipping wedge escape: tilt failure; "
+                        "leaving recovery to the planner"
                     )
             elif (
                 not self._nav_quiet_unknown
+                # Reversing blind off a slope is no escape: the planner replans.
+                and not tilted
                 and not (
                     getattr(exploration, "active", False)
                     and is_recoverable_controller_failure(reason)
@@ -2533,8 +2521,6 @@ def build_bridges(
                     in ("1", "true", "yes"),
                     **planning_limits(platform),
                     "reservation_settle_s": SIM_RESERVATION_SETTLE_S,
-                    # A tilt trip's no-go centre: the front of the chassis.
-                    "trip_zone_ahead_m": robot_spec(platform).length / 2.0,
                     # The simulation knows where it spawned every robot, so
                     # frontier reservations can be arbitrated in that frame
                     # while the robots' maps stay separate components.

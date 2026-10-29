@@ -23,8 +23,9 @@ cutting it through space the drone has not flown (review r0 #1); a drone
 farther than that from the corridor is not retraced at all (review r1 #1).
 
 A vertical escape (`begin_vertical`) is the same motion along a corridor
-straight up from the hover; whether the space above allows it is the
-caller's decision.
+straight up from the hover, and a horizontal one (`begin_escape`) along a
+corridor straight away from the walls round it; whether the space allows
+either is the caller's decision.
 """
 
 from collections import deque
@@ -53,6 +54,7 @@ RETREAT_DEADLINE_BASE_S = 2.0
 RETREAT_DEADLINE_S_PER_M = 4.0
 BREADCRUMBS = "breadcrumbs"
 VERTICAL = "vertical"
+ESCAPE = "escape"
 
 
 def _interpolated(previous, point, travel, distance):
@@ -143,13 +145,20 @@ class BreadcrumbRetreat:
     def begin_vertical(self, now, pos, top_z, generation):
         """Climb straight up from `pos` to `top_z`: the caller has checked
         the space above and the height band."""
+        self._begin_line(now, pos, (pos[0], pos[1], float(top_z)), generation, VERTICAL)
+
+    def begin_escape(self, now, pos, end, generation):
+        """Fly straight from `pos` to `end`, away from the walls round an
+        occupied start: the caller has checked it (drone_clearance.wall_escape)."""
+        self._begin_line(now, pos, tuple(end), generation, ESCAPE)
+
+    def _begin_line(self, now, pos, end, generation, kind):
         self.braking = False
         self.reason, self.done = None, False
-        self.kind = VERTICAL
-        top = (pos[0], pos[1], float(top_z))
-        length = math.dist(pos, top)
+        self.kind = kind
+        length = math.dist(pos, end)
         self._start_corridor(
-            now, pos, generation, _interpolated(tuple(pos), top, length, length), length
+            now, pos, generation, _interpolated(tuple(pos), end, length, length), length
         )
 
     def _start_corridor(self, now, pos, generation, targets, length):

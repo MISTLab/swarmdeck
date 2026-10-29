@@ -10,7 +10,7 @@
  
          if self.params["evaluation.enable_logs"]:
              self.log_publisher = self.node.create_publisher(
-@@ -147,6 +150,58 @@
+@@ -147,6 +150,65 @@
          """
          return (odom0.pose.pose.position.x - odom1.pose.pose.position.x)**2 + (odom0.pose.pose.position.y - odom1.pose.pose.position.y)**2 + (odom0.pose.pose.position.z - odom1.pose.pose.position.z)**2
  
@@ -41,7 +41,14 @@
 +        signature = np.full(bins, np.inf)
 +        if points is None or len(points) == 0:
 +            return signature
-+        xy = np.asarray(points, dtype=float)[:, :2]
++        # Not the floor: its nearest ring (0.8 m from a Scout's lidar, 1.25 m
++        # from a Bunker's) is every bin's minimum, so a neighbour standing
++        # behind it and driving off changed nothing (2026-10-19).
++        points = np.asarray(points, dtype=float)
++        points = points[points[:, 2] > -0.25]
++        if len(points) == 0:
++            return signature
++        xy = points[:, :2]
 +        ranges = np.hypot(xy[:, 0], xy[:, 1])
 +        finite = np.isfinite(ranges) & (ranges > 0.0) & (ranges <= max_range_m)
 +        if not finite.any():
@@ -69,7 +76,7 @@
      def generate_new_keyframe(self, msg):
          """Check if we should generate a new keyframe
  
-@@ -156,15 +211,52 @@
+@@ -156,15 +211,57 @@
          Returns:
              bool: flag indicating if a new keyframe should be created.
          """
@@ -91,7 +98,13 @@
 +            self.previous_keyframe_stamp = stamp
              return True 
          dist = self.odom_distance_squared(self.previous_odom, msg[1])
-         if dist > self.params["frontend.keyframe_generation_ratio_distance"]**2:
+-        if dist > self.params["frontend.keyframe_generation_ratio_distance"]**2:
++        # Or where it stopped short of the next one: a robot halted at a bend
++        # less than the spacing past its last keyframe never mapped the view
++        # from there, and waited on a map without the way round (2026-10-19).
++        settled = (self.previous_keyframe_stamp is not None
++                   and stamp - self.previous_keyframe_stamp >= 3.0 and dist > 0.05**2)
++        if settled or dist > self.params["frontend.keyframe_generation_ratio_distance"]**2:
              self.previous_odom = msg[1]
 +            self.previous_scene_signature = signature
 +            self.previous_keyframe_stamp = stamp

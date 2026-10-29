@@ -3,7 +3,9 @@
 from concurrent.futures import Future
 from types import ModuleType, SimpleNamespace as NS
 import sys
+import math
 import threading
+import time
 from unittest.mock import Mock
 
 import pytest
@@ -788,14 +790,11 @@ def test_real_splice_typed_abort_preserves_bridge_failure_handling(
     else:
         assert "Failed to make progress" in bridge._nav_failure_reason
         assert "error_code=105" in bridge._nav_failure_reason
-    if tilt_deg:
+    if tilt_deg == 35:
         zones.record_trip.assert_called_once()
-    if tilt_deg == 10:
-        bridge._begin_tilt_retreat.assert_called_once()
-        assert any(
-            "tilted recovery (roll" in call.args[0]
-            for call in bridge.node.get_logger().warn.call_args_list
-        )
+    if tilt_deg == 10:  # merely tilted: an ordinary stall, no zone, no retreat
+        zones.record_trip.assert_not_called()
+        bridge._begin_tilt_retreat.assert_not_called()
     executor.tick(executor.last_activity + 0.2)
     if tilt_deg == 35:
         assert not executor.active
@@ -1092,3 +1091,40 @@ def test_ground_guidance_frame_change_still_starts_a_new_route(local_rig):
         if sequence == 1:
             first_route = executor.route_id
     assert executor.route_id != first_route
+
+
+def turn_wire(executor, yaw):
+    msg = wire(executor, points=[0, 0], prefix=1, commit=0.0)
+    msg.poses[1].orientation = NS(x=0.0, y=0.0, z=math.sin(yaw / 2), w=math.cos(yaw / 2))
+    return msg
+
+
+def test_turn_on_the_spot_is_driven_here(local_rig):
+    bridge, executor, _ = local_rig
+    begin(local_rig)
+    yaw = [0.0]
+    bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "yaw": yaw[0]}
+    bridge.pub_cmd = Mock()
+    executor.on_local_path(turn_wire(executor, 1.0))
+    assert not bridge.splice_path.called and executor.path is not None
+    executor.tick(time.monotonic())
+    assert bridge.pub_cmd.publish.call_args[0][0].angular.z == 0.6
+    yaw[0] = 0.9
+    executor.tick(time.monotonic())
+    # Turned: the segment retires and MGG plans on from the new heading.
+    assert executor.path is None and executor.active
+    published = bridge.pub_cmd.publish.call_count
+    executor.tick(time.monotonic())
+    assert bridge.pub_cmd.publish.call_count == published
+
+
+def test_turn_on_the_spot_that_never_turns_fails(local_rig):
+    bridge, executor, _ = local_rig
+    begin(local_rig)
+    bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "yaw": 0.0}
+    bridge.pub_cmd = Mock()
+    executor.on_local_path(turn_wire(executor, -1.0))
+    executor.tick(time.monotonic())
+    assert bridge.pub_cmd.publish.call_args[0][0].angular.z == -0.6
+    executor.tick(time.monotonic() + 20)
+    assert bridge.nav_status == "failed" and not executor.active

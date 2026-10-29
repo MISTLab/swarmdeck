@@ -22,9 +22,11 @@ REPO = Path(__file__).resolve().parents[4]
 
 BRINGUP_DELAY = 20.0
 ROBOT_STAGGER = 10.0
-INFLATION_MARGIN = 0.25
-# The controller-only MPPI stack over MGG's terrain layer that every simulated
-# ground robot runs.
+# Wide enough to hold the controller's cost_scaling_dist (nav2_params_v2.yaml):
+# Regulated Pure Pursuit reads the distance to refused terrain off inflation.
+INFLATION_MARGIN = 0.85
+# The controller-only Nav2 stack (Regulated Pure Pursuit) over MGG's terrain
+# layer that every simulated ground robot runs.
 V2_NAV_PARAMS = "/config/nav2_params_v2.yaml"
 
 
@@ -289,8 +291,25 @@ def setup(context, *args, **kwargs):
         ns = f"{prefix}{i}"
         robot = robot_spec(types[i])
         # A drone flies EGO-Planner's trajectories (the `drone` service), not
-        # Nav2's.
+        # Nav2's; with fleet.drone.planner: mgg, MGG's local paths through
+        # drone_path_follower.py.
         if robot.flight is not None:
+            if (cfg.get("fleet", {}).get("drone") or {}).get("planner") == "mgg":
+                actions.append(
+                    ExecuteProcess(
+                        cmd=[
+                            "python3",
+                            str(scenario.parent / "nodes" / "drone_path_follower.py"),
+                            "--robot",
+                            ns,
+                            # The adapter's motion-fence limits for every
+                            # simulated platform (adapter_sim LOCAL_FENCE_LIMITS).
+                            "--cruise-mps",
+                            str(min(robot.flight.cruise_mps, 1.5)),
+                        ],
+                        output="screen",
+                    )
+                )
             continue
         nav_arguments = {
             "namespace": ns,

@@ -44,6 +44,7 @@
   import { detectionCatalog } from '$lib/stores/detection.svelte';
   import { actions } from '$lib/api/connection';
   import { postGlobalRasterGoal } from './globalGoal';
+  import { robotOptimizedScope } from '$lib/stores/optimizedScopes';
   import { droneGoalRefusal } from '../fleet/flightStatus';
   import { robotDisplayName } from '$lib/robotDisplayName';
   import ReplicaCatalogueSelector from '$lib/components/replicas/ReplicaCatalogueSelector.svelte';
@@ -509,8 +510,12 @@
       // Read as the click is handled: every target is sent, and goal mode
       // finished, before this click's requests can be answered.
       const exploreHere = navigation.exploreHereRobot === id;
+      // A robot's own raster is drawn in its live component's frame: the goal
+      // goes to that component (the live goal API knows no robot scope).
+      const component = scope === robotOptimizedScope(id) ? fleet.get(id)?.live_mapping?.component_id : scope;
+      if (!component) return Promise.reject(new Error(`${id} has no live map yet`));
       // A 2D click has no surface height: a drone flies level to it.
-      return postGlobalRasterGoal(id, scope, world, fetch, navigation.exploreIfUnknown, exploreHere);
+      return postGlobalRasterGoal(id, component, world, fetch, navigation.exploreIfUnknown, exploreHere);
     },
     goalRefused: (id, reason) =>
       session.addAlert({

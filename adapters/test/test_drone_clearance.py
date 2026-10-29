@@ -901,3 +901,18 @@ def test_multirow_narrow_exit_still_refuses_shrinking_clearance(rows):
 
     cells = multirow_narrow_run(rows)
     assert first_narrow_run_crossing([(0.1, 0.2, 1.3), (0.3, 3, 1.3)], cells) == 0
+
+
+def test_wall_escape_hops_straight_out_of_the_budget_and_only_into_clear_air():
+    from adapters.drone_clearance import wall_clearance_at, wall_escape
+
+    cells = seen(wall(1.0))
+    start = (0.0, 0.95, 1.3)  # the wall's cells are centred at y = 1.1
+    assert wall_clearance_at(start, cells) <= 0.2
+    end = wall_escape(start, cells, touch_m=0.2, hop_m=0.6)
+    assert end == pytest.approx((0.0, 0.35, 1.3), abs=0.05)
+    assert wall_clearance_at(end, cells) > 0.2
+    assert wall_escape((0.0, 0.0, 1.3), cells, touch_m=0.2, hop_m=0.6) is None
+    # Into a corridor 0.8 m wide: the hop would end at the other wall.
+    narrow = seen(wall(1.0), wall(0.3))
+    assert wall_escape(start, narrow, touch_m=0.2, hop_m=0.6) is None

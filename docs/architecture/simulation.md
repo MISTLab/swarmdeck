@@ -312,8 +312,11 @@ robot pitches onto the ramp.
 The adapter's tilt guard (`adapters/tilt_guard.py`) fails a route recoverably
 past `tilt_limit_deg`: bounded replans, then blocked if movement keeps failing.
 Past `tilt_terminal_deg` it stops exploration immediately for the operator.
-The rising-tilt rule is unchanged: 10 degrees within 3 s without moving 0.1 m
-is recoverable. The guard watches active controller goals only.
+The rising-tilt rule (10 degrees within 3 s without moving 0.1 m, recoverable)
+is off unless a platform's config sets `tilt_rise_deg`, as the ROS hardware
+configs do: a Bunker's tracks pivot over a ramp's crest 14 degrees in 0.2 s,
+and the rule fenced the SubT down-ramp off as a tip (2026-10-21 trials). The
+guard watches active controller goals only.
 
 Simulation fleet defaults in `adapter_sim.build_bridges` are 25/30 degrees
 (recoverable/terminal) for Bunker and Scout Mini, and 35/40 for Spot, whose

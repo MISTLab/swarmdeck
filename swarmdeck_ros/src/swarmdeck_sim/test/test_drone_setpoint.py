@@ -10,8 +10,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "nodes"))
 from drone_setpoint import (  # noqa: E402
     SOURCE_ADAPTER,
     SOURCE_EGO,
+    SOURCE_FOLLOWER,
     STATUS_ADAPTER,
     STATUS_EGO,
+    STATUS_FOLLOWER,
     STATUS_LOST,
     STATUS_WAITING,
     EgoCommand,
@@ -215,3 +217,19 @@ def test_a_matching_id_outside_the_splines_time_window_uses_fallback(stamp):
     target, status = relay.output(0.1)
     assert status == STATUS_EGO
     assert (target.x, target.z) == pytest.approx((11.0, 2.3))
+
+
+def test_the_follower_is_flown_without_lead_and_ego_repeats_are_ignored():
+    """MGG's path follower (fleet.drone.planner: mgg) has its own command
+    topic: traj_server's repeated end must not steer the drone meanwhile."""
+    relay = SetpointRelay(lead_s=1.0)
+    relay.adapter_setpoint(Setpoint(0.0, 0.0, 1.2, 0.0), 0.0)
+    relay.follower_command(command(9.0, trajectory_id=3), 0.0)
+    relay.set_source(SOURCE_FOLLOWER, 0.1)
+    # A command from before the switch is a stale goal's: hold the adapter's.
+    relay.follower_command(command(9.0, trajectory_id=3), 0.1)
+    assert relay.output(0.1) == (Setpoint(0.0, 0.0, 1.2, 0.0), STATUS_WAITING)
+    relay.follower_command(command(0.5, trajectory_id=4, vx=1.0), 0.2)
+    relay.ego_command(command(30.0, trajectory_id=7), 0.2)
+    assert relay.output(0.2) == (Setpoint(0.5, 0.0, 1.2, 0.1), STATUS_FOLLOWER)
+    assert relay.output(1.0) == (Setpoint(0.5, 0.0, 1.2, 0.1), STATUS_LOST)

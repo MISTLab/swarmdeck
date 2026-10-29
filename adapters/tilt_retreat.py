@@ -74,20 +74,12 @@ returns ``HOLD`` (zero velocity) and advances nothing, until a fresh sample
 arrives or the sample goes stale (``STALE_SAMPLE_S``) and the retreat aborts. Reaching that boundary is
 outcome ``bounded`` below the limit, an abort at or above it.
 
-diag-run13 §2 (run 13, off-2): a Scout on a slope got Nav2's 104 with roll or
-pitch past 8°. That "tilted recovery" records a trip zone at the robot's own
-pose, and MGG then found no admissible end outside it for 527 s. Operator
-directive: a tilted ground robot backs out along its own track. So a stalled
-controller (``is_stalled_controller_failure``: 104, 105, 106) while tilted
-starts this same retreat after its zone is recorded, with the same admission,
-stops, breadcrumbs and exemption of only its own zone. Its success waits
-too until the robot stands beyond its own zone's planning reach (``clear_of``,
-review decision on sd-run13 risk 1): at 11° the 0.3 m rule alone left it where
-MGG finds no admissible end. The 2 m bound first is ``bounded``, as always.
-Run 14 off-1's robot_1 stalled at the hangar hazard on rising tilt without
-progress. That cancellation now starts the same retreat and uses this same
-controller-style clearance rule: actual XY beyond the own-zone reach, or the
-2 m bound. All admission and safety stops remain, including refusal of a
+A controller that merely stalls while tilted is an ordinary stall, not a tilt
+failure: on a 16° ramp that rule tripped a no-go zone over the ramp itself
+(SubT, 2026-10-23). Run 14 off-1's robot_1 stalled at the hangar hazard on
+rising tilt without progress. That cancellation starts the same retreat, and
+its success waits until the robot stands beyond its own zone's planning reach
+(``clear_of``): actual XY beyond the own-zone reach, or the 2 m bound. All admission and safety stops remain, including refusal of a
 recent track driven in reverse; rising tilt does not relax that refusal.
 
 Nothing here imports ROS. A bridge feeds ``record`` with every pose sample,
@@ -167,24 +159,6 @@ def is_recoverable_tilt_limit(reason) -> bool:
 def is_recoverable_tilt_rising(reason) -> bool:
     """Whether ``reason`` is a rising-tilt no-progress cancellation."""
     return isinstance(reason, str) and bool(re.search(RISING_REASON_PATTERN, reason))
-
-
-# Nav2 FollowPath failures of a controller that could not move the robot on:
-# 104 PATIENCE_EXCEEDED, 105 FAILED_TO_MAKE_PROGRESS and 106 NO_VALID_CONTROL
-# (Jazzy), by typed label, DWB's text or bare code. With roll or pitch past 8°
-# these also start a retreat (diag-run13 §2); INVALID_PATH (103) and the
-# others do not.
-STALLED_CONTROLLER_PATTERN = re.compile(
-    r"\bcontroller patience exceeded\b|\bfailed[ _]to[ _]make[ _]progress\b"
-    r"|\bno[ _]valid[ _]control\b|\bno valid trajectories\b"
-    r"|(?:^|;\s*)error_code=10[456](?:\s*;|\s*$)",
-    re.IGNORECASE,
-)
-
-
-def is_stalled_controller_failure(reason) -> bool:
-    """Whether ``reason`` is a Nav2 controller failure 104, 105 or 106."""
-    return isinstance(reason, str) and bool(STALLED_CONTROLLER_PATTERN.search(reason))
 
 
 def is_ground_platform(spec) -> bool:

@@ -117,7 +117,8 @@ export class SceneInteraction<S> {
         this.host.cameraMoved();
       }
       if (this.panning) {
-        scene.panBy(-dx * PAN_GAIN, -dy * PAN_GAIN);
+        // Dragging moves the map with the pointer, not the viewpoint.
+        scene.panBy(dx * PAN_GAIN, dy * PAN_GAIN);
       } else {
         scene.yaw -= dx * ORBIT_GAIN;
         scene.pitch = Math.max(0.12, Math.min(1.48, scene.pitch + dy * ORBIT_GAIN));

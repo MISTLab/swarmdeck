@@ -1178,13 +1178,11 @@ still stops exploration, but its position is recorded first: run 9's robot_2
 re-tripped 1.1 m from an unrecorded terminal trip 103 s later. Generic
 no-progress failures do not label terrain.
 
-The zone's centre is placed ahead of the base along its heading, where the rock
-the robot tipped on lies, by the exploration config's `trip_zone_ahead_m`: half
-the platform's length in simulation, 0.5 m by default. So backing away from the
-trip departs the zone outward. Run 9's robot_0 stood 0.5 m from a centre placed
-under an earlier trip, on a slope, and its planner found no way out. A pose
-without a heading keeps the centre under the base. A trip is placed along the
-chassis heading even when the robot was reversing.
+The zone's centre is under the base, so every way out of the trip departs the
+zone outward, back over the driven track included. A centre placed ahead along
+the chassis heading (run 9's fix for a robot that stood 0.5 m from an earlier
+trip's centre) trapped a robot that tipped while reversing: the rock was behind
+it, so the only outward way led back over it (2026-10-21 single-Bunker trials).
 
 A trip within **1 m** (3-D, in the shared frame) of any robot's active zone adds
 no zone. Run 9 added a copy on every re-alert of a robot still tilted in place,

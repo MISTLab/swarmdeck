@@ -240,7 +240,10 @@
       # lidar height, so it shadows the whole lane while it stands ahead),
       # and its first goals were refused for want of mapped ground
       # (2026-09-18). The 8 m range keeps distant traffic from spending them.
-      keyframe_scene_change_max_stationary: 12
+      # Sixty, not twelve: with five robots the last in the queue spent its
+      # twelve on the others' departures and kept a map in which they still
+      # hid the gate, so it never found a frontier (2026-10-19).
+      keyframe_scene_change_max_stationary: 60
       # Gazebo does not hardware-sync the cloud and odometry.
       pointcloud_odom_approx_time_sync_s: 0.1
       use_vertex_cover_selection: true
