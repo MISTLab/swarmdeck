@@ -131,3 +131,33 @@ mode 13 (59), 162 in 11–14, **16** at least 25, 442 drone requests, 332 home
 unreachable, largest done frontier count 175, and revisit proxy 69/213 over 70
 cells. Drone persistent departure is 66.902 s, versus first exit 25.901 s.
 Missing `IL3_EVIDENCE` skips the opt-in test and is not an acceptance pass.
+
+## SubT Finals ground-truth score
+
+`tools/subt_ground_score.py` scores ground robots in world `subt_finals`
+against the collision mesh, independent of any map the stack built. It reads
+`RUN/recorder/trajectory.csv` (or `RUN/trajectory.csv`) from the exploration
+start in the required `RUN/start.json` (`exploration_start_sim_s`, else
+`sim_s`; its drones are left out), else a legacy single-robot run's
+`cmd.jsonl` `gt` rows (robot_0, wall clock) from the first row:
+
+```bash
+python3 tools/subt_ground_score.py sessions/sim-trials/LABEL OLD_RUN \
+  --minutes 15 --json /tmp/subt-score.json
+```
+
+- Coverage: fleet union of reachable floor (0.5 m columns, >= 1 m headroom,
+  4-connected to the hangar start with <= 0.3 m steps, wall-crossings cut)
+  seen within `--range` (10 m) planar line of sight; total and at each whole
+  minute from that start.
+- Per robot: distance, moving share (>= 0.1 m/s over a 1 s interpolated
+  window), mean moving speed, share of moving time >= 1.4 m/s, reverse share
+  (against yaw), direction flips/min (>= 0.3 m/s), share of distance during
+  first stays in 2 m cells, longest stay within 0.5 m, minimum z.
+- `--minutes N` compares runs of different length over the same window from
+  the start.
+- Mesh: `--mesh`, else `$SWARMDECK_SUBT_FINALS_DIR`, else the argos3 checkout
+  under `~/Projects`. The raster builds in seconds (needs `trimesh`, `scipy`)
+  and is cached in `~/.cache/swarmdeck/` by mesh hash and model; scoring then
+  needs only numpy. Tests: `python3 -m pytest -q
+  tests/deployment/test_subt_ground_score.py`.
