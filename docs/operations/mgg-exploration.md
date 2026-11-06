@@ -1261,15 +1261,24 @@ It still enforces these checks:
   one zone that stands for this trip (see below), for both the track and the
   robot's actual motion;
 - **staying on its track:** the trust covers only the track itself. More
-  than 0.25 m from it, the retreat aborts;
-- **worsening tilt:** more than 2° above the worse of the tilt at the start
-  and the highest tilt its own track was driven at (each crumb keeps it). Above
-  that the robot holds still (zero velocity); the retreat aborts only once the
-  tilt has stayed up for 0.6 s, so a momentary spike or rocking passes.
-  drone-r3 robot_0's retreat aborted on a 10° to 13° rise in its first 3 cm,
-  over a track it had driven at up to 15.6°. Trimming the track (below, or
-  after a retreat) drops the tilt of the ground it discards with it, so only
-  the remaining track counts;
+  than 0.25 m from it, the retreat aborts. The retreat starts where the
+  robot's coast from its trip ends: the ground up to 0.5 m straight ahead of
+  where it began, along the heading it began at, is its track, and the tilt it
+  reaches there is the trip's, so it backs to where it began. stallfix-r2's
+  Bunker tripped at 1 m/s and was 0.39 m further on at the first tick; the
+  retreat aborted with nothing retraced, MGG led it on out of its zone into a
+  dead-end alcove, and the zone across the alcove's mouth held it there for
+  the last 7 minutes. tilttrap-r1's (first build) slid 4 cm further up a rock
+  from 26° to 28°: the retreat held still on the rise, aborted, and the robot
+  stayed perched at 28° for 9 minutes;
+- **worsening tilt:** more than 2° above the worst of the tilt at the start,
+  the tilt reached while still coasting on, and the highest tilt its own track
+  was driven at (each crumb keeps it). Above that the robot holds still (zero
+  velocity); the retreat aborts only once the tilt has stayed up for 0.6 s, so
+  a momentary spike or rocking passes. drone-r3 robot_0's retreat aborted on a
+  10° to 13° rise in its first 3 cm, over a track it had driven at up to
+  15.6°. Trimming the track (below, or after a retreat) drops the tilt of the
+  ground it discards with it, so only the remaining track counts;
 - **the terminal tilt limit** (30° by default), which stays terminal;
 - **odometry freshness and continuity:** pose and attitude arrive together
   from each `odom -> base_link` TF as one timestamped sample. A sample older

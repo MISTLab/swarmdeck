@@ -511,6 +511,20 @@ def test_a_tilt_rising_two_degrees_above_the_start_aborts():
     assert retreat.status(7) == "aborted"
 
 
+def test_the_tilt_reached_while_coasting_on_is_the_trips_not_a_rise():
+    """tilttrap-r1 (first build): tripped at 26° while climbing a rock, the
+    robot slid 4 cm further up to 28°. The retreat held still on that rise,
+    aborted, and the robot stayed perched at 28° for 9 minutes."""
+    retreat = TiltRetreat()
+    straight_track(retreat)
+    assert begin(retreat, tilt_deg=26.0) is None
+    robot = Robot(x=3.09)
+    _commands, end = run(
+        retreat, robot, lambda r: 28.4 if r.x >= 3.09 else max(10.0, 28.4 - 60.0 * (3.09 - r.x))
+    )
+    assert end.outcome == "succeeded" and robot.x < 3.05 - 0.3
+
+
 def test_the_terminal_tilt_ends_the_retreat_as_a_terminal_failure():
     retreat = TiltRetreat()
     straight_track(retreat)
@@ -762,6 +776,26 @@ def test_following_the_track_stays_well_within_the_error_bound():
     )
     assert end.outcome == "succeeded"
     assert max(abs(y) for _x, y in poses) < MAX_TRACK_ERROR_M
+
+
+def test_coasting_on_from_the_trip_stays_on_the_track_and_backs_out():
+    """stallfix-r2: tripped at 25° at 1 m/s, the robot was 0.39 m further on
+    at the retreat's first tick; the retreat aborted as off its track, and the
+    robot never came back past its own zone."""
+    retreat = TiltRetreat()
+    straight_track(retreat)
+    assert begin(retreat) is None
+    robot = Robot(x=3.05 + 0.39)
+    commands, end = run(retreat, robot, lambda r: 27.0 - 40.0 * max(0.0, 3.05 - r.x))
+    assert end.outcome == "succeeded"
+    assert end.retraced_m >= 0.3 and robot.x < 3.05 - 0.3
+    assert commands and all(c.linear < 0 for c in commands)
+    # Further on than the track's gap is ground it never recorded.
+    retreat = TiltRetreat()
+    straight_track(retreat)
+    assert begin(retreat) is None
+    end = retreat.tick(0.2, PoseSample(3.05 + 0.8, 0.0, 0.0, deg(26.0), 0.2))
+    assert end.outcome == "aborted" and "left its recorded track" in end.reason
 
 
 # ------------------------------------------------------------- when it runs

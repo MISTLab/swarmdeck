@@ -66,7 +66,11 @@ centre of one it stands in, ends the path there. The same rules apply to the
 motion itself: before each command is returned, the current pose and the
 command driven for ``MOTION_HORIZON_S`` are checked, so drift off the track
 never carries the robot into a zone. The trust extends only to the track:
-more than ``MAX_TRACK_ERROR_M`` from it, the retreat aborts. Motion is never
+more than ``MAX_TRACK_ERROR_M`` from it, the retreat aborts. The retreat
+starts where the robot's coast from its trip ends: the ground up to
+``TRACK_GAP_M`` straight ahead of where it began, along the heading it began
+at, is its track, and the tilt it reaches there is the trip's (it widens the
+worsening-tilt envelope), so it backs to where it began. Motion is never
 renewed from an unchanged sample: each non-zero command needs a sample newer
 than the one that authorized the previous command, since re-validating from
 an old pose ignores the motion already executed since. A tick without one
@@ -621,6 +625,7 @@ class TiltRetreat:
                 stop_s, stop_kind = boundary, "zone"
             self._starts.append(here)
             self._path, self._arc, self._crumbs_left = path, arc, crumbs_left
+            self._ahead = (math.cos(float(sample.yaw)), math.sin(float(sample.yaw)))
             self._zone_reach = reach
             self._success_s = success_s
             self._clear_of = clear_of is not None
@@ -733,14 +738,20 @@ class TiltRetreat:
             return self._end("aborted", "no-go zones unavailable", tilt)
         here = (float(x), float(y))
         s, off_track = self._project(here)
-        self._retraced = s
+        self._retraced = max(0.0, s)
         if off_track > MAX_TRACK_ERROR_M:
             return self._end(
                 "aborted", f"left its recorded track by {off_track:.2f} m", tilt
             )
+        if s < 0.0:
+            # Still coasting on from its trip (ahead of where the retreat
+            # began): progress counts from where the coast stops, and the
+            # tilt it meets there is the trip's, not the retreat worsening it.
+            self._progress_s = min(self._progress_s, s)
+            self._tilt_envelope = max(self._tilt_envelope, tilt)
         if s > self._progress_s + PROGRESS_M:
             self._progress_s, self._progress_at = s, float(now)
-        boundary = _zone_limit(self._path, self._arc, s, zones, self._zone_reach)
+        boundary = _zone_limit(self._path, self._arc, max(0.0, s), zones, self._zone_reach)
         if boundary is not None and boundary < self._stop_s:
             self._stop_s, self._stop_kind = boundary, "zone"
         if (
@@ -826,8 +837,22 @@ class TiltRetreat:
 
     def _project(self, here) -> tuple[float, float]:
         """Arc length along the retreat path of the point nearest ``here``,
-        and how far ``here`` is from it."""
-        best, best_s = math.inf, 0.0
+        and how far ``here`` is from it.
+
+        The robot is still driving forward when the retreat begins: the
+        ground up to ``TRACK_GAP_M`` straight ahead of the path's start, along
+        the heading it began at, is its track too, at negative arc length.
+        stallfix-r2 coasted 0.39 m on from a 25° trip at 1 m/s; the retreat
+        aborted at its first tick as off its track, MGG then led the robot on,
+        past its own zone into a dead end, and it never came back.
+        """
+        origin, (ux, uy) = self._path[0], self._ahead
+        ahead = max(
+            0.0,
+            min(TRACK_GAP_M, (here[0] - origin[0]) * ux + (here[1] - origin[1]) * uy),
+        )
+        best_s = -ahead
+        best = math.dist(here, (origin[0] + ahead * ux, origin[1] + ahead * uy))
         for (a, b), start in zip(zip(self._path, self._path[1:]), self._arc):
             dx, dy = b[0] - a[0], b[1] - a[1]
             length_sq = dx * dx + dy * dy
@@ -857,7 +882,7 @@ class TiltRetreat:
         has curvature 2*y/d² in the robot's frame whichever way it drives, and
         reversing at speed v along it turns at v times that curvature.
         """
-        target = self._point_at(min(s + LOOKAHEAD_M, self._stop_s))
+        target = self._point_at(max(0.0, min(s + LOOKAHEAD_M, self._stop_s)))
         dx, dy = target[0] - here[0], target[1] - here[1]
         cos_yaw, sin_yaw = math.cos(yaw), math.sin(yaw)
         ahead = cos_yaw * dx + sin_yaw * dy
