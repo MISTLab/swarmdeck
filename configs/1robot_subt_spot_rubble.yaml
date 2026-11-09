@@ -1,0 +1,51 @@
+# One Bunker in the SubT Finals world, started a few metres before a spot
+# where single-robot runs stalled (tools/subt_spot_bench.py).
+# The rubble pocket off the east-west tunnel at y = -40: a 2-3 m wide
+# dead end running south-east from x = 196 to (203, -47), strewn with rubble.
+# Combined-r2/r3 and clearrule-r2 stalled there 440-470 s after tips, all
+# arriving from the west along the tunnel. The robot starts 7 m west of it,
+# facing east, on flat floor 2 m from the walls; "beyond" is the pocket's end.
+# Start z: the ground-truth floor (tools/subt_ground_score.py) + 0.15 m, the
+# hangar start's clearance in 1robot_subt_bunker.yaml.
+name: 1robot_subt_spot_rubble
+seed: 20260801
+world: subt_finals
+
+fleet:
+  robot_count: 1
+  robot_prefix: robot_
+  robot_type: bunker
+  floodlight: true
+  odometry: fast_livo2
+  lidar:
+    profile: os1_32
+
+map:
+  start_poses:
+    robot_0: {x: 191.5, y: -39.5, z: -4.85, yaw: 0.0}
+
+# Scoring only (tools/subt_spot_bench.py): the stall point, and a point past it.
+spot:
+  hazard: {x: 198.4, y: -42.5}
+  beyond: {x: 201.5, y: -45.5}
+
+alerts:
+  unattended_threshold_s: 45
+  nav_failure: true
+  adapter_disconnect: true
+
+video:
+  width: 640
+  height: 480
+  fps: 15
+
+recording:
+  enabled: true
+  output_dir: sessions
+
+simulation:
+  # C8 spelling; the mesh medium reads it as unlimited range, no bandwidth cap.
+  mesh:
+    range: unlimited
+    cap_bandwidth: false
+    base_station: {position: [-18.0, 0.0, 0.15]}
