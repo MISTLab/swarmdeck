@@ -1,12 +1,13 @@
-# One Bunker in the SubT Finals world, started a few metres before a spot
-# where single-robot runs stalled (tools/subt_spot_bench.py).
-# The rock field in the north-south tunnel at x = 162: a 2 m gap between
-# rock clusters at y = -47 to -49. Baseline-r3 stalled there 266 s and
-# tilttrap-r2 152 s, both arriving from the south. The robot starts 6.7 m
-# south of it, facing north, on flat floor 2.5 m from the walls; past the
-# rocks is the east-west tunnel at y = -40.
-# Start z: the ground-truth floor (tools/subt_ground_score.py) + 0.15 m, the
-# hangar start's clearance in 1robot_subt_bunker.yaml.
+# One Bunker in the SubT Finals world, started where single-robot runs
+# stalled for minutes (tools/subt_spot_bench.py).
+# The rock field in the north-south tunnel at x = 162, whose 2 m gap
+# between rock clusters runs from y = -49 to -47. Baseline-r3 stood here for
+# 263 s, level (z -4.80), facing north (yaw 100 deg), and tilttrap-r2 152 s.
+# "beyond" is the east-west tunnel at y = -41, past the rocks.
+# Start: the stalled robot's ground-truth x, y, yaw; z its resting z + 0.1 m,
+# so the level spawn body clears ground it stood on pitched or rolled.
+# (Starts a few metres before the spot were tried first: the robot explored
+# away from the spot from its first plan and never reached it.)
 name: 1robot_subt_spot_rock
 seed: 20260801
 world: subt_finals
@@ -22,11 +23,11 @@ fleet:
 
 map:
   start_poses:
-    robot_0: {x: 162.0, y: -54.0, z: -4.85, yaw: 1.5707963268}
+    robot_0: {x: 162.53, y: -47.34, z: -4.7, yaw: 1.7453}
 
 # Scoring only (tools/subt_spot_bench.py): the stall point, and a point past it.
 spot:
-  hazard: {x: 162.5, y: -47.3}
+  hazard: {x: 162.53, y: -47.34}
   beyond: {x: 162.0, y: -41.0}
 
 alerts:

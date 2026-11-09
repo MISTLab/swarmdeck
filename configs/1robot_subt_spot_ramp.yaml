@@ -1,13 +1,14 @@
-# One Bunker in the SubT Finals world, started a few metres before a spot
-# where single-robot runs stalled (tools/subt_spot_bench.py).
+# One Bunker in the SubT Finals world, started where single-robot runs
+# stalled for minutes (tools/subt_spot_bench.py).
 # The ramp in the east-west tunnel at y = -60, descending from z = 0 at
-# x = 10 to z = -5 at x = -7 (about 16 degrees). Clearrule-r3 stalled
-# mid-ramp at (6.2, -61.4, z -1.07) for 760 s, tipfix-v1-r2 for 200 s and
-# combined-r2 for 150 s, all driving down from the top. The robot starts on
-# the flat top 3 m before the ramp's lip (6.9 m from the stall point), facing
-# down it (west); "beyond" is the flat floor at its foot.
-# Start z: the ground-truth floor (tools/subt_ground_score.py) + 0.15 m, the
-# hangar start's clearance in 1robot_subt_bunker.yaml.
+# x = 10 to z = -5 at x = -7 (about 16 deg). Clearrule-r3 stood here
+# mid-ramp for 616 s (z -1.05, pitched 16 deg, facing down it, yaw 173 deg)
+# with a certified 3.8 m path re-blocked every 3 s. "beyond" is the flat
+# floor at the ramp's foot.
+# Start: the stalled robot's ground-truth x, y, yaw; z its resting z + 0.1 m,
+# so the level spawn body clears ground it stood on pitched or rolled.
+# (Starts a few metres before the spot were tried first: the robot explored
+# away from the spot from its first plan and never reached it.)
 name: 1robot_subt_spot_ramp
 seed: 20260801
 world: subt_finals
@@ -23,11 +24,11 @@ fleet:
 
 map:
   start_poses:
-    robot_0: {x: 13.0, y: -60.5, z: 0.15, yaw: 3.1415926536}
+    robot_0: {x: 6.24, y: -61.38, z: -0.95, yaw: 3.0194}
 
 # Scoring only (tools/subt_spot_bench.py): the stall point, and a point past it.
 spot:
-  hazard: {x: 6.2, y: -61.4}
+  hazard: {x: 6.24, y: -61.38}
   beyond: {x: -8.0, y: -60.0}
 
 alerts:
