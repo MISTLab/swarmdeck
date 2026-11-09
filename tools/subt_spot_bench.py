@@ -20,8 +20,8 @@ added to every sim_trial command (default ``--render gpu --odometry drift
 
 - stall: time covered by stays of at least 30 s, a stay being a sample and the
   samples after it up to the first one more than 0.5 m from it (the scorer's
-  longest-stay radius); longest stay, distance and coverage are
-  ``subt_ground_score``'s;
+  longest-stay radius); longest stay, distance, minimum z (a ramp descended to
+  the -5 m level reads about -4.8) and coverage are ``subt_ground_score``'s;
 - tips: the adapter's ``tilt N° past the 25° limit ... cancelling the route``
   lines (terminal: ``exceeds the 30° terminal limit``), mapped onto the
   simulated clock through the recorder's wall/sim pairs;
@@ -232,6 +232,7 @@ def score(run: Path, floor, minutes=None) -> dict:
         ],
         "longest_stay_s": motion["longest_stay_s"],
         "distance_m": motion["distance_m"],
+        "min_z": motion["min_z"],
         "coverage_pct": base["coverage_pct"],
         "progress_m": round(float(reached.max()), 1) if len(reached) else 0.0,
         "tips": len(tips),
@@ -305,14 +306,15 @@ def report(results) -> dict:
     for r in results:
         groups.setdefault(r["spot"] or r["config"], []).append(r)
     print(
-        f"{'run':<34}{'stall_s':>8}{'stay_s':>7}{'dist_m':>7}{'prog_m':>7}{'cov%':>6}"
+        f"{'run':<34}{'stall_s':>8}{'stay_s':>7}{'dist_m':>7}{'prog_m':>7}{'min_z':>6}{'cov%':>6}"
         f"{'tips':>5}{'term':>5}{'in':>4}{'pass':>5}{'left':>5}{'blk%':>6}{'p50':>6}{'p95':>6}"
     )
     for r in results:
         flags = [fmt(r.get(k), "{:d}") for k in ("entered", "passed", "left")]
         print(
             f"{Path(r['run']).name:<34}{r['stall_s']:>8.0f}{r['longest_stay_s']:>7.0f}"
-            f"{r['distance_m']:>7.0f}{r['progress_m']:>7.1f}{r['coverage_pct']:>6.2f}"
+            f"{r['distance_m']:>7.0f}{r['progress_m']:>7.1f}{r['min_z']:>6.1f}"
+            f"{r['coverage_pct']:>6.2f}"
             f"{r['tips']:>5}{r['terminal_trips']:>5}{flags[0]:>4}{flags[1]:>5}{flags[2]:>5}"
             f"{fmt(r['blocked_pct'], '{:.0f}'):>6}{fmt(r['plan_ms_p50'], '{:.0f}'):>6}"
             f"{fmt(r['plan_ms_p95'], '{:.0f}'):>6}"
