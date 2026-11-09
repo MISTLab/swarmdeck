@@ -24,7 +24,9 @@ added to every sim_trial command (default ``--render gpu --odometry drift
   the -5 m level reads about -4.8) and coverage are ``subt_ground_score``'s;
 - tips: the adapter's ``tilt N° past the 25° limit ... cancelling the route``
   lines (terminal: ``exceeds the 30° terminal limit``), mapped onto the
-  simulated clock through the recorder's wall/sim pairs;
+  simulated clock through the recorder's wall/sim pairs; one tip is a burst of
+  such lines, each within TIP_BURST_S of the one before (the adapter cancels
+  every route the planner sends while the robot is still past the limit);
 - progress: the farthest the robot got from its first pose, as a walk over the
   ground-truth floor (8-connected 0.5 m cells, no corner cutting);
 - spot runs (configs with a ``spot`` block): entered = came within 2 m of
@@ -69,6 +71,7 @@ TRIAL_ARGS = [
 STALL_S = 30.0
 NEAR_M = 2.0  # entered / passed radius
 LEFT_M = 5.0
+TIP_BURST_S = 2.0  # the adapter repeats its tip line every ~0.5 s while past the limit
 ADAPTER_LINE = r"\[(\d+\.\d+)\] \[[^]]*\]: \[([^]]+)\] "
 TIP = re.compile(ADAPTER_LINE + r"tilt \d+° past the \d+° limit .*cancelling the route")
 TERMINAL = re.compile(
@@ -147,6 +150,13 @@ def tilt_events(lines, pattern, robot, wall_sim_pairs, t0):
     return times
 
 
+def bursts(times, gap=None):
+    """The first time of each run of ``times`` whose successive gaps are at
+    most ``gap`` (default TIP_BURST_S)."""
+    gap = TIP_BURST_S if gap is None else gap
+    return [t for k, t in enumerate(times) if k == 0 or t - times[k - 1] > gap]
+
+
 def percentile(values, q):
     return round(float(np.percentile(values, q)), 1) if len(values) else None
 
@@ -204,10 +214,13 @@ def score(run: Path, floor, minutes=None) -> dict:
     lines = []
     for log in sorted((run / "logs").glob("*-sim-1.log")):
         lines += log.read_text(errors="replace").splitlines()
-    tips = [s for s in tilt_events(lines, TIP, robot, pairs, t0) if 0 <= s <= window]
-    terminal = [
-        s for s in tilt_events(lines, TERMINAL, robot, pairs, t0) if 0 <= s <= window
+    lines_tip = [
+        s for s in tilt_events(lines, TIP, robot, pairs, t0) if 0 <= s <= window
     ]
+    tips = bursts(lines_tip)
+    terminal = bursts(
+        [s for s in tilt_events(lines, TERMINAL, robot, pairs, t0) if 0 <= s <= window]
+    )
 
     walk = floor_distance(floor, *xy[0])
     cells = np.array([gt.cell_of(x, y) for x, y in xy])
@@ -236,6 +249,7 @@ def score(run: Path, floor, minutes=None) -> dict:
         "coverage_pct": base["coverage_pct"],
         "progress_m": round(float(reached.max()), 1) if len(reached) else 0.0,
         "tips": len(tips),
+        "tip_lines": len(lines_tip),
         "tip_times_s": [round(s, 1) for s in tips],
         "terminal_trips": len(terminal),
         "plans": len(durations),

@@ -92,3 +92,10 @@ def test_tips_are_placed_on_the_simulated_clock_per_robot():
     assert bench.tilt_events(lines, bench.TIP, "robot_0", pairs, 60.0) == [40.25]
     assert bench.tilt_events(lines, bench.TERMINAL, "robot_0", pairs, 60.0) == [41.0]
     assert bench.tilt_events(lines, bench.TIP, "robot_2", pairs, 60.0) == []
+
+
+def test_a_burst_of_tip_lines_is_one_tip():
+    # the adapter repeats the line every ~0.5 s while the robot stays tipped
+    times = [63.1, 63.7, 64.2, 70.2, 70.7, 71.2, 77.2, 90.0]
+    assert bench.bursts(times) == [63.1, 70.2, 77.2, 90.0]
+    assert bench.bursts([]) == []
