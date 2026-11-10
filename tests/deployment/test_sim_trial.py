@@ -1773,6 +1773,25 @@ def test_the_drive_in_sends_the_world_goal_in_the_navigation_frame(tmp_path):
     assert record["distance_m"] == pytest.approx(0.54)
 
 
+def test_a_drive_in_that_fails_short_of_the_goal_sends_it_again(tmp_path):
+    far, near = (6, 2), (9.6, 5.2)
+    statuses = ["active", "failed", "failed", "active", "succeeded"]
+    trial, posts, frame = drive_trial(tmp_path, statuses, [far] * 5 + [near])
+    record = trial.drive_in(frame, sleep=lambda s: None)
+    assert [path for path, _ in posts] == ["/api/robot/robot_0/goal"] * 2
+    assert record["goals_sent"] == 2
+    assert record["arrived"] is True
+
+
+def test_a_drive_in_that_fails_at_the_goal_counts_as_arrived(tmp_path):
+    trial, posts, frame = drive_trial(
+        tmp_path, ["active", "failed"], [(4, 0), (6, 2), (10.5, 5.5)]
+    )
+    record = trial.drive_in(frame, sleep=lambda s: None)
+    assert len(posts) == 1
+    assert (record["nav_status"], record["arrived"]) == ("failed", True)
+
+
 def test_a_drive_in_still_running_at_its_timeout_is_stopped_and_not_arrived(tmp_path):
     trial, posts, frame = drive_trial(
         tmp_path, ["active"] * 10, [(4, 0)] * 10, timeout="60"

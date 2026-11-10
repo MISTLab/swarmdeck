@@ -94,10 +94,10 @@ UNATTENDED_DRONE = "a launched drone cannot be left unattended"
 # seconds). A drone's taking_off lasts at least 3.5 s, so 1 Hz sees it.
 STATE_PERIOD_S = 1.0
 # --drive-to: the robot arrived when its ground truth ends this close (m) to
-# the goal; its navigation has ended at one of these statuses (the server's
-# own "active" and an adapter's "idle" may both precede the claimed goal).
+# the goal. Its navigation has ended at "succeeded" or "cancelled"; a
+# "failed" one farther than this is sent again (the server's own "active"
+# and an adapter's "idle" may both precede the claimed goal).
 DRIVE_ARRIVAL_M = 1.0
-DRIVE_ENDED = ("succeeded", "failed", "cancelled")
 # The fields of a fleet state that scripts/drone_run_report.py judges.
 STATE_FIELDS = (
     "robot_id",
@@ -1188,8 +1188,9 @@ class Trial:
     def drive_in(self, world_from_navigation: dict, sleep=time.sleep) -> dict:
         """Send the trial's one robot a Navigate goal to ``--drive-to`` (world
         x, y, yaw; ``explore_if_unknown``, the map is empty) and wait until
-        its navigation ends (DRIVE_ENDED) or ``--drive-timeout`` simulated
-        seconds pass, when it is stopped. Returns ``start.json``'s
+        its navigation succeeds, or fails within DRIVE_ARRIVAL_M; a failure
+        farther away sends the goal again. After ``--drive-timeout``
+        simulated seconds the robot is stopped. Returns ``start.json``'s
         ``drive_in``: arrived means its ground truth ended within
         DRIVE_ARRIVAL_M of the goal."""
         if len(self.robots) != 1:
@@ -1202,46 +1203,58 @@ class Trial:
         goal = {"x": gx, "y": gy, "yaw": gyaw, "explore_if_unknown": True}
         clock = self.clock()
         sent = clock["sim_s"]
-        status = None
+        status, sends = None, 0
+
+        def distance():
+            _, _, rx, ry = clock["robots"][robot][:4]
+            return math.hypot(rx - x, ry - y)
+
         try:
             self.post(f"/api/robot/{robot}/goal", goal)
+            sends += 1
             print(
                 f"{self.label}: driving in to ({x:.2f}, {y:.2f}) from sim {sent:.0f} s"
             )
-            while status not in DRIVE_ENDED:
+            while True:
                 sleep(1.0)
                 clock = self.clock()
-                status = next(
-                    (
-                        s.get("nav_status")
-                        for s in self.fleet()
-                        if s.get("robot_id") == robot
+                previous, status = (
+                    status,
+                    next(
+                        (
+                            s.get("nav_status")
+                            for s in self.fleet()
+                            if s.get("robot_id") == robot
+                        ),
+                        None,
                     ),
-                    None,
                 )
-                if (
-                    status not in DRIVE_ENDED
-                    and clock["sim_s"] - sent >= self.args.drive_timeout
-                ):
+                if status in ("succeeded", "cancelled"):
+                    break
+                if status == "failed" and distance() <= DRIVE_ARRIVAL_M:
+                    break
+                if clock["sim_s"] - sent >= self.args.drive_timeout:
                     self.post(f"/api/robot/{robot}/stop")
                     status = "timeout"
                     break
+                if status == "failed" and previous != "failed":
+                    self.post(f"/api/robot/{robot}/goal", goal)
+                    sends += 1
         except BaseException:
             try:
                 self.post(f"/api/robot/{robot}/stop")
             except (OSError, ValueError) as exc:
                 print(f"{self.label}: drive-in stop failed: {exc}", file=sys.stderr)
             raise
-        _, _, rx, ry = clock["robots"][robot][:4]
-        distance = math.hypot(rx - x, ry - y)
         return {
             "goal_world": [x, y, yaw],
             "goal_navigation": goal,
             "sent_sim_s": sent,
             "ended_sim_s": clock["sim_s"],
             "nav_status": status,
-            "distance_m": round(distance, 2),
-            "arrived": distance <= DRIVE_ARRIVAL_M,
+            "goals_sent": sends,
+            "distance_m": round(distance(), 2),
+            "arrived": distance() <= DRIVE_ARRIVAL_M,
         }
 
     def record_states(self, stop: threading.Event, period_s: float = STATE_PERIOD_S):
