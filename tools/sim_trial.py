@@ -13,7 +13,10 @@ that end to end, on the Docker host of the simulation:
    then records every robot's ``/api/fleet`` state once a second to
    ``robot_states.jsonl`` (``scripts/drone_run_report.py judge`` reads it);
 4. takes off every drone (the ``flight`` capability) and waits until it is
-   flying, then sends Explore for the fleet, exactly as the dashboard does;
+   flying; with ``--drive-to X,Y,YAW`` (a single-robot scenario) sends the
+   robot a Navigate goal to that world pose and waits until its navigation
+   ends (``start.json`` ``drive_in``); then sends Explore for the fleet,
+   exactly as the dashboard does. The run's time starts at the Explore;
 5. every 60 simulated seconds, copies each robot's planner grid read-only
    (``tools/sim_trial_metrics.py snapshot`` in a throwaway mapping container)
    together with the fleet state;
@@ -90,6 +93,11 @@ UNATTENDED_DRONE = "a launched drone cannot be left unattended"
 # robot_states.jsonl: every robot's state from /api/fleet, this often (wall
 # seconds). A drone's taking_off lasts at least 3.5 s, so 1 Hz sees it.
 STATE_PERIOD_S = 1.0
+# --drive-to: the robot arrived when its ground truth ends this close (m) to
+# the goal; its navigation has ended at one of these statuses (the server's
+# own "active" and an adapter's "idle" may both precede the claimed goal).
+DRIVE_ARRIVAL_M = 1.0
+DRIVE_ENDED = ("succeeded", "failed", "cancelled")
 # The fields of a fleet state that scripts/drone_run_report.py judges.
 STATE_FIELDS = (
     "robot_id",
@@ -1167,6 +1175,75 @@ class Trial:
         if failed:
             raise TrialError("drone stop not delivered: " + "; ".join(failed))
 
+    def post(self, path: str, body: dict | None = None) -> dict:
+        request = urllib.request.Request(
+            self.args.server_url + path,
+            data=json.dumps(body or {}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return json.loads(response.read())
+
+    def drive_in(self, world_from_navigation: dict, sleep=time.sleep) -> dict:
+        """Send the trial's one robot a Navigate goal to ``--drive-to`` (world
+        x, y, yaw; ``explore_if_unknown``, the map is empty) and wait until
+        its navigation ends (DRIVE_ENDED) or ``--drive-timeout`` simulated
+        seconds pass, when it is stopped. Returns ``start.json``'s
+        ``drive_in``: arrived means its ground truth ended within
+        DRIVE_ARRIVAL_M of the goal."""
+        if len(self.robots) != 1:
+            raise TrialError("--drive-to needs a single-robot scenario")
+        (robot,) = self.robots
+        x, y, yaw = self.args.drive_to
+        gx, gy, gyaw, _ = compose_se2(
+            invert_se2(world_from_navigation[robot]), (x, y, yaw, 0.0)
+        )
+        goal = {"x": gx, "y": gy, "yaw": gyaw, "explore_if_unknown": True}
+        clock = self.clock()
+        sent = clock["sim_s"]
+        status = None
+        try:
+            self.post(f"/api/robot/{robot}/goal", goal)
+            print(
+                f"{self.label}: driving in to ({x:.2f}, {y:.2f}) from sim {sent:.0f} s"
+            )
+            while status not in DRIVE_ENDED:
+                sleep(1.0)
+                clock = self.clock()
+                status = next(
+                    (
+                        s.get("nav_status")
+                        for s in self.fleet()
+                        if s.get("robot_id") == robot
+                    ),
+                    None,
+                )
+                if (
+                    status not in DRIVE_ENDED
+                    and clock["sim_s"] - sent >= self.args.drive_timeout
+                ):
+                    self.post(f"/api/robot/{robot}/stop")
+                    status = "timeout"
+                    break
+        except BaseException:
+            try:
+                self.post(f"/api/robot/{robot}/stop")
+            except (OSError, ValueError) as exc:
+                print(f"{self.label}: drive-in stop failed: {exc}", file=sys.stderr)
+            raise
+        _, _, rx, ry = clock["robots"][robot][:4]
+        distance = math.hypot(rx - x, ry - y)
+        return {
+            "goal_world": [x, y, yaw],
+            "goal_navigation": goal,
+            "sent_sim_s": sent,
+            "ended_sim_s": clock["sim_s"],
+            "nav_status": status,
+            "distance_m": round(distance, 2),
+            "arrived": distance <= DRIVE_ARRIVAL_M,
+        }
+
     def record_states(self, stop: threading.Event, period_s: float = STATE_PERIOD_S):
         """Append every robot's state to ``robot_states.jsonl`` each period
         until ``stop``. A failed read skips that period: the thread must not
@@ -1599,11 +1676,15 @@ class Trial:
         # After the parked calibration: a drone leaves its pad first.
         start["drones"] = self.take_off_drones(fleet_drones(list(parked.values())))
         (self.run / "start.json").write_text(json.dumps(start, indent=2))
+        if self.args.drive_to:
+            start["drive_in"] = self.drive_in(start["world_from_navigation"])
+            (self.run / "start.json").write_text(json.dumps(start, indent=2))
+            print(f"{self.label}: drive-in {start['drive_in']}")
         # From here until the stop, an exceptional exit must stop the fleet.
         self.exploring = True
         self.gui("start", "commands.jsonl")
-        # The parked snapshot remains the map/calibration baseline. Takeoff
-        # and preparation must not consume the requested exploration time.
+        # The parked snapshot remains the map/calibration baseline. Takeoff,
+        # the drive-in and preparation must not consume the exploration time.
         exploration_start = self.clock()["sim_s"]
         start["exploration_start_sim_s"] = exploration_start
         start["exploration_start_wall_s"] = time.time()
@@ -1729,6 +1810,13 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("--snapshot-timeout", type=float, default=120.0)
     run.add_argument("--ready-timeout", type=float, default=900.0)
     run.add_argument("--archive-wait", type=float, default=60.0)
+    run.add_argument(
+        "--drive-to",
+        type=lambda text: tuple(float(v) for v in text.split(",")),
+        metavar="X,Y,YAW",
+        help="Navigate the (single) robot to this world pose before Explore",
+    )
+    run.add_argument("--drive-timeout", type=float, default=180.0, help="simulated s")
     run.add_argument("--per-robot-explore", action="store_true")
     run.add_argument("--keep-stack", action="store_true")
     run.add_argument("--label")
@@ -1748,6 +1836,7 @@ def validate_timings(args) -> None:
         "snapshot_timeout": (0.0, 600.0, False),
         "ready_timeout": (0.0, 3600.0, False),
         "archive_wait": (0.0, 600.0, True),
+        "drive_timeout": (0.0, 600.0, False),
     }
     for name, (low, high, zero_allowed) in bounds.items():
         value = getattr(args, name)
@@ -1756,6 +1845,12 @@ def validate_timings(args) -> None:
             flag = "--" + name.replace("_", "-")
             lowest = f"at least {low:g}" if zero_allowed else f"above {low:g}"
             raise SystemExit(f"{flag} must be {lowest} and at most {high:g}: {value}")
+    if args.drive_to is not None and (
+        len(args.drive_to) != 3 or not all(map(math.isfinite, args.drive_to))
+    ):
+        raise SystemExit(
+            f"--drive-to must be three finite numbers X,Y,YAW: {args.drive_to}"
+        )
 
 
 def _interrupt(number, frame):

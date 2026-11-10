@@ -1,14 +1,17 @@
-# One Bunker in the SubT Finals world, started where single-robot runs
+# One Bunker in the SubT Finals world, driven to where single-robot runs
 # stalled for minutes (tools/subt_spot_bench.py).
 # The rubble pocket at the east end of the tunnel at y = -40: a 2-3 m
 # wide dead end running south-east from x = 196 to (203, -47), strewn with
 # rubble. Combined-r3 stood here for 449 s after tips (level, z -4.80,
 # facing west, yaw 171 deg); combined-r2 436 s 2 m north of it. The only
 # way out is back north-west; "beyond" is the tunnel 7.7 m out.
-# Start: the stalled robot's ground-truth x, y, yaw; z its resting z + 0.1 m,
-# so the level spawn body clears ground it stood on pitched or rolled.
-# (Starts a few metres before the spot were tried first: the robot explored
-# away from the spot from its first plan and never reached it.)
+# Start: 7 m west of the pocket in the tunnel, facing east, on level floor
+# 2 m from the walls (ground-truth floor + 0.15 m). The bench drives the
+# robot to "hazard" (the stalled robot's x, y, yaw) with a Navigate goal
+# and sends Explore when it arrives, so the spot is measured with a built
+# local map. (Spawning on the stall pose measured a cold start; spawning
+# before it without the drive-in, the robot explored away and never
+# reached it.)
 name: 1robot_subt_spot_rubble
 seed: 20260801
 world: subt_finals
@@ -24,11 +27,11 @@ fleet:
 
 map:
   start_poses:
-    robot_0: {x: 198.07, y: -43.54, z: -4.7, yaw: 2.9845}
+    robot_0: {x: 191.5, y: -39.5, z: -4.85, yaw: 0.0}
 
-# Scoring only (tools/subt_spot_bench.py): the stall point, and a point past it.
+# tools/subt_spot_bench.py: the drive-in goal and stall point, and a point past it.
 spot:
-  hazard: {x: 198.07, y: -43.54}
+  hazard: {x: 198.07, y: -43.54, yaw: 2.9845}
   beyond: {x: 191.5, y: -39.5}
 
 alerts:

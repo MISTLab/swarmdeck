@@ -1736,6 +1736,56 @@ def test_the_launched_drones_are_known_before_the_take_off_is_sent(tmp_path):
         trial.take_off_drones(["robot_4"], sleep=lambda s: None)
 
 
+def drive_trial(tmp_path, statuses, poses, timeout="180"):
+    """A one-robot trial whose navigation frame is the world turned 90 deg and
+    shifted by (10, 0); each poll reads the next nav status and ground truth."""
+    trial = sim_trial.Trial(
+        run_args(tmp_path, "--drive-to", "10,5,0", "--drive-timeout", timeout)
+    )
+    trial.robots = ["robot_0"]
+    posts = []
+    sim = iter(range(0, 10_000, 30))
+    pose = iter(poses)
+    status = iter(statuses)
+    trial.post = lambda path, body=None: posts.append((path, body)) or {}
+    trial.clock = lambda: {
+        "sim_s": next(sim),
+        "robots": {"robot_0": [0, 0, *next(pose), 0.0, 0.0]},
+    }
+    trial.fleet = lambda: [{"robot_id": "robot_0", "nav_status": next(status)}]
+    world_from_navigation = {"robot_0": (10.0, 0.0, math.pi / 2, 0.0)}
+    return trial, posts, world_from_navigation
+
+
+def test_the_drive_in_sends_the_world_goal_in_the_navigation_frame(tmp_path):
+    trial, posts, frame = drive_trial(
+        tmp_path, ["idle", "active", "succeeded"], [(4, 0), (4, 0), (6, 2), (9.5, 4.8)]
+    )
+    record = trial.drive_in(frame, sleep=lambda s: None)
+    ((path, goal),) = posts
+    assert path == "/api/robot/robot_0/goal"
+    assert goal["explore_if_unknown"] is True
+    assert (goal["x"], goal["y"], goal["yaw"]) == pytest.approx(
+        (5.0, 0.0, -math.pi / 2)
+    )
+    assert record["nav_status"] == "succeeded"
+    assert record["arrived"] is True
+    assert record["distance_m"] == pytest.approx(0.54)
+
+
+def test_a_drive_in_still_running_at_its_timeout_is_stopped_and_not_arrived(tmp_path):
+    trial, posts, frame = drive_trial(
+        tmp_path, ["active"] * 10, [(4, 0)] * 10, timeout="60"
+    )
+    record = trial.drive_in(frame, sleep=lambda s: None)
+    assert [path for path, _ in posts] == [
+        "/api/robot/robot_0/goal",
+        "/api/robot/robot_0/stop",
+    ]
+    assert record["nav_status"] == "timeout"
+    assert record["arrived"] is False
+
+
 class Response:
     """The stop endpoint's answer: HTTP 200 whether or not it reached the
     robot (swarmdeck_server/api/teleop_routes.py, post_robot_stop)."""
@@ -2049,10 +2099,13 @@ def test_run_trial_records_states_and_launches_drones_before_explore(
     trial.wait_ready = lambda: calls.append("ready")
     trial.start_state_recorder = lambda: calls.append("states")
     polls = []
-    trial.fleet = lambda: polls.append(1) or [
-        fleet_robot("robot_0"),
-        fleet_robot("robot_4", "landed"),
-    ]
+    trial.fleet = lambda: (
+        polls.append(1)
+        or [
+            fleet_robot("robot_0"),
+            fleet_robot("robot_4", "landed"),
+        ]
+    )
     trial.clock = lambda: {
         "sim_s": 310.0 if "gui:start" in calls else 10.0,
         "robots": {r: [10.0, r, 0.0, 0.0, 0.0, 0.0] for r in trial.robots},
@@ -2105,8 +2158,8 @@ def test_a_ground_only_run_asks_the_fleet_once(tmp_path, monkeypatch):
         (trial.run / "end.json").write_text(json.dumps({"sim_s": 1210.0}))
 
     trial.explore = explore
-    trial.wait_for_snapshot = trial.settle_products = trial.request_archive = (
-        lambda: None
+    trial.wait_for_snapshot = trial.settle_products = trial.request_archive = lambda: (
+        None
     )
     monkeypatch.setattr(sim_trial, "validate_snapshot", lambda *a: None)
     trial.run_trial()

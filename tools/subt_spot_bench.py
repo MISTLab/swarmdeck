@@ -9,7 +9,11 @@ usage: python3 tools/subt_spot_bench.py run [--spots rock,ramp] [--runs 5]
 (round-robin, so every spot sees the same machine conditions), each trial
 under ``flock /tmp/swarmdeck-sim.lock`` so other users of the simulator can
 take the lock between trials. A spot is ``configs/1robot_subt_spot_<spot>.yaml``;
-its trial is labelled ``<prefix>-<spot>-r<round>`` and lands in
+the robot spawns a short drive before the stall (``map.start_poses``, level
+floor) and is driven in with a Navigate goal to ``spot.hazard`` (x, y, yaw:
+the stalled robot's pose; sim_trial ``--drive-to``), so it arrives with a
+built local map; the scored time starts at the Explore sent after the
+drive-in. Its trial is labelled ``<prefix>-<spot>-r<round>`` and lands in
 ``sessions/sim-trials/<label>/`` (log beside it as ``<label>.log``); a trial
 whose ``outcome.json`` exists is not run again. Arguments after ``--`` are
 added to every sim_trial command (default ``--render gpu --odometry drift
@@ -29,11 +33,14 @@ added to every sim_trial command (default ``--render gpu --odometry drift
   every route the planner sends while the robot is still past the limit);
 - progress: the farthest the robot got from its first pose, as a walk over the
   ground-truth floor (8-connected 0.5 m cells, no corner cutting);
-- spot runs (configs with a ``spot`` block): entered = came within 2 m of
-  ``spot.hazard``, passed = came within 2 m of ``spot.beyond``, left = was
-  5 m or more from the hazard after first entering;
+- spot runs (configs with a ``spot`` block): arrived = the drive-in ended
+  within 1 m of ``spot.hazard`` (``start.json`` ``drive_in``), entered = came
+  within 2 m of ``spot.hazard``, passed = came within 2 m of
+  ``spot.beyond``, left = was 5 m or more from the hazard after first
+  entering;
 - local planning: ``local_plan`` events in ``exploration_events.jsonl``,
-  ``duration_ms`` p50/p95 and the blocked share.
+  ``duration_ms`` p50/p95 and the blocked share; the first plan's lattice
+  vertices and frontiers show the map the robot explores from.
 """
 
 from __future__ import annotations
@@ -172,10 +179,10 @@ def run_config(run: Path) -> tuple[str, dict]:
 
 
 def local_plans(run: Path, t0: float, end: float):
-    durations, causes = [], Counter()
+    durations, causes, first = [], Counter(), None
     path = run / "exploration_events.jsonl"
     if not path.exists():
-        return durations, causes
+        return durations, causes, first
     with path.open() as stream:
         for line in stream:
             if '"local_plan"' not in line:
@@ -187,10 +194,11 @@ def local_plans(run: Path, t0: float, end: float):
             if event.get("kind") != "local_plan" or not t0 <= event["stamp"] <= end:
                 continue
             payload = event["payload"]
+            first = first or payload
             durations.append(float(payload["duration_ms"]))
             if payload.get("outcome") != "path":
                 causes[payload.get("blocked_cause") or payload.get("outcome")] += 1
-    return durations, causes
+    return durations, causes, first
 
 
 def score(run: Path, floor, minutes=None) -> dict:
@@ -229,7 +237,8 @@ def score(run: Path, floor, minutes=None) -> dict:
     reached = walk[cells[inside, 1], cells[inside, 0]]
     reached = reached[np.isfinite(reached)]
 
-    durations, causes = local_plans(run, t0, t0 + window)
+    durations, causes, first = local_plans(run, t0, t0 + window)
+    drive = start.get("drive_in") or {}
     result = {
         "run": str(run),
         "config": name,
@@ -260,6 +269,15 @@ def score(run: Path, floor, minutes=None) -> dict:
         "plan_ms_p50": percentile(durations, 50),
         "plan_ms_p95": percentile(durations, 95),
         "plan_ms": durations,
+        "first_plan_vertices": ((first or {}).get("counts") or {}).get(
+            "lattice_vertices"
+        ),
+        "first_plan_frontiers": (first or {}).get("frontier_count"),
+        "arrived": drive.get("arrived"),
+        "arrival_m": drive.get("distance_m"),
+        "drive_s": round(drive["ended_sim_s"] - drive["sent_sim_s"], 1)
+        if drive
+        else None,
     }
     spot = config.get("spot")
     if spot:
@@ -284,6 +302,7 @@ def summarise(results) -> dict:
 
     blocked = sum(sum(r["blocked_causes"].values()) for r in results)
     return {
+        "arrived": sum(bool(r.get("arrived")) for r in results),
         "runs": len(results),
         "stall_s_total": round(sum(r["stall_s"] for r in results), 1),
         "stall_s_mean": round(float(np.mean([r["stall_s"] for r in results])), 1),
@@ -320,13 +339,15 @@ def report(results) -> dict:
     for r in results:
         groups.setdefault(r["spot"] or r["config"], []).append(r)
     print(
-        f"{'run':<34}{'stall_s':>8}{'stay_s':>7}{'dist_m':>7}{'prog_m':>7}{'min_z':>6}{'cov%':>6}"
+        f"{'run':<34}{'arr_m':>6}{'vtx':>5}{'stall_s':>8}{'stay_s':>7}{'dist_m':>7}{'prog_m':>7}"
+        f"{'min_z':>6}{'cov%':>6}"
         f"{'tips':>5}{'term':>5}{'in':>4}{'pass':>5}{'left':>5}{'blk%':>6}{'p50':>6}{'p95':>6}"
     )
     for r in results:
         flags = [fmt(r.get(k), "{:d}") for k in ("entered", "passed", "left")]
         print(
-            f"{Path(r['run']).name:<34}{r['stall_s']:>8.0f}{r['longest_stay_s']:>7.0f}"
+            f"{Path(r['run']).name:<34}{fmt(r['arrival_m'], '{:.1f}'):>6}"
+            f"{fmt(r['first_plan_vertices']):>5}{r['stall_s']:>8.0f}{r['longest_stay_s']:>7.0f}"
             f"{r['distance_m']:>7.0f}{r['progress_m']:>7.1f}{r['min_z']:>6.1f}"
             f"{r['coverage_pct']:>6.2f}"
             f"{r['tips']:>5}{r['terminal_trips']:>5}{flags[0]:>4}{flags[1]:>5}{flags[2]:>5}"
@@ -336,13 +357,15 @@ def report(results) -> dict:
     summaries = {name: summarise(rs) for name, rs in groups.items()}
     total = summarise(results)
     print(
-        f"\n{'spot':<20}{'runs':>5}{'stall_s':>9}{'mean':>7}{'stay_max':>9}{'stay_med':>9}"
+        f"\n{'spot':<20}{'runs':>5}{'arr':>4}{'stall_s':>9}{'mean':>7}{'stay_max':>9}"
+        f"{'stay_med':>9}"
         f"{'in%':>5}{'pass%':>6}{'left%':>6}{'tips':>5}{'term':>5}{'prog_m':>7}"
         f"{'blk%':>6}{'p50':>6}{'p95':>6}"
     )
     for name, s in [*summaries.items(), ("TOTAL", total)]:
         print(
-            f"{name:<20}{s['runs']:>5}{s['stall_s_total']:>9.0f}{s['stall_s_mean']:>7.0f}"
+            f"{name:<20}{s['runs']:>5}{s['arrived']:>4}{s['stall_s_total']:>9.0f}"
+            f"{s['stall_s_mean']:>7.0f}"
             f"{s['longest_stay_s_max']:>9.0f}{s['longest_stay_s_median']:>9.0f}"
             f"{fmt(s['entered_pct']):>5}{fmt(s['passed_pct']):>6}{fmt(s['left_pct']):>6}"
             f"{s['tips']:>5}{s['terminal_trips']:>5}{s['progress_m_median']:>7.1f}"
@@ -380,6 +403,10 @@ def spot_names():
     return sorted(p.stem.removeprefix(SPOT_PREFIX) for p in configs)
 
 
+def spot_config(spot: str) -> dict:
+    return yaml.safe_load((REPO / "configs" / f"{SPOT_PREFIX}{spot}.yaml").read_text())
+
+
 def run_trials(a, extra):
     spots = a.spots.split(",") if a.spots else spot_names()
     unknown = set(spots) - set(spot_names())
@@ -400,6 +427,12 @@ def run_trials(a, extra):
             command += ["run", "--scenario", f"configs/{SPOT_PREFIX}{spot}.yaml"]
             command += ["--minutes", f"{a.minutes:g}", "--label", label]
             command += extra or TRIAL_ARGS
+            hazard = spot_config(spot)["spot"]["hazard"]
+            if "yaw" in hazard:
+                command += [
+                    "--drive-to",
+                    f"{hazard['x']},{hazard['y']},{hazard['yaw']}",
+                ]
             print(f"{label}: running", flush=True)
             with (trials / f"{label}.log").open("w") as log:
                 code = subprocess.run(

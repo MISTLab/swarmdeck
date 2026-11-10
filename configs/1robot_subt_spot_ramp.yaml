@@ -1,14 +1,17 @@
-# One Bunker in the SubT Finals world, started where single-robot runs
+# One Bunker in the SubT Finals world, driven to where single-robot runs
 # stalled for minutes (tools/subt_spot_bench.py).
 # The ramp in the east-west tunnel at y = -60, descending from z = 0 at
 # x = 10 to z = -5 at x = -7 (about 16 deg). Clearrule-r3 stood here
 # mid-ramp for 616 s (z -1.05, pitched 16 deg, facing down it, yaw 173 deg)
 # with a certified 3.8 m path re-blocked every 3 s. "beyond" is the flat
 # floor at the ramp's foot.
-# Start: the stalled robot's ground-truth x, y, yaw; z its resting z + 0.1 m,
-# so the level spawn body clears ground it stood on pitched or rolled.
-# (Starts a few metres before the spot were tried first: the robot explored
-# away from the spot from its first plan and never reached it.)
+# Start: on the flat top 3 m before the ramp's lip (6.9 m from the stall),
+# facing down it (west), at the ground-truth floor + 0.15 m. The bench
+# drives the robot to "hazard" (the stalled robot's x, y, yaw) with a
+# Navigate goal and sends Explore when it arrives, so the spot is measured
+# with a built local map. (Spawning on the stall pose measured a cold
+# start; spawning before it without the drive-in, the robot explored away
+# and never reached it.)
 name: 1robot_subt_spot_ramp
 seed: 20260801
 world: subt_finals
@@ -24,11 +27,11 @@ fleet:
 
 map:
   start_poses:
-    robot_0: {x: 6.24, y: -61.38, z: -0.95, yaw: 3.0194}
+    robot_0: {x: 13.0, y: -60.5, z: 0.15, yaw: 3.1415926536}
 
-# Scoring only (tools/subt_spot_bench.py): the stall point, and a point past it.
+# tools/subt_spot_bench.py: the drive-in goal and stall point, and a point past it.
 spot:
-  hazard: {x: 6.24, y: -61.38}
+  hazard: {x: 6.24, y: -61.38, yaw: 3.0194}
   beyond: {x: -8.0, y: -60.0}
 
 alerts:
