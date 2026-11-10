@@ -24,8 +24,10 @@ added to every sim_trial command (default ``--render gpu --odometry drift
 
 - stall: time covered by stays of at least 30 s, a stay being a sample and the
   samples after it up to the first one more than 0.5 m from it (the scorer's
-  longest-stay radius); longest stay, distance, minimum z (a ramp descended to
-  the -5 m level reads about -4.8) and coverage are ``subt_ground_score``'s;
+  longest-stay radius); a spot run's drive-in counts (its stall time also as
+  ``drive_stall_s``, its stays in the longest stay). Distance, minimum z (a
+  ramp descended to the -5 m level reads about -4.8) and coverage are
+  ``subt_ground_score``'s, over the scored minutes only;
 - tips: the adapter's ``tilt N° past the 25° limit ... cancelling the route``
   lines (terminal: ``exceeds the 30° terminal limit``), mapped onto the
   simulated clock through the recorder's wall/sim pairs; one tip is a burst of
@@ -112,6 +114,20 @@ def stall_intervals(t, xy, radius=gt.STUCK_RADIUS_M, min_s=STALL_S):
             else:
                 spans.append([float(t[a]), end])
     return [tuple(s) for s in spans]
+
+
+def scored_track(rows, robot, t0, window, drive_sent_s=None):
+    """``(t, xy)`` of ``robot`` (t from ``t0``) over the stall-scored span:
+    from ``drive_sent_s`` (the drive-in's goal, negative t) or ``t0`` to
+    ``window`` s after ``t0``. ``rows`` are ``read_trajectory`` rows."""
+    begin = t0 if drive_sent_s is None else min(t0, drive_sent_s)
+    kept = sorted(
+        (r[0] - t0, r[2], r[3])
+        for r in rows
+        if r[1] == robot and begin <= r[0] <= t0 + window
+    )
+    a = np.array(kept, dtype=float).reshape(-1, 3)
+    return a[:, 0], a[:, 1:3]
 
 
 def floor_distance(floor, x, y):
@@ -210,15 +226,18 @@ def score(run: Path, floor, minutes=None) -> dict:
     tracks, *_ = gt.read_tracks(run)
     robot, track = next(iter(gt.first_minutes(tracks, minutes).items()))
     t, xy = track[:, 0], track[:, 1:3]
-    motion = base["robots"][robot]
-    stalls = stall_intervals(t, xy)
 
     t0 = float(start.get("exploration_start_sim_s", start["sim_s"]))
     window = minutes * 60.0
     trajectory = run / "recorder" / "trajectory.csv"
     if not trajectory.exists():
         trajectory = run / "trajectory.csv"
-    _, pairs = read_trajectory(trajectory)
+    rows, pairs = read_trajectory(trajectory)
+    # A spot run's drive-in is scored with it: its stays count as stall.
+    drive = start.get("drive_in") or {}
+    stall_t, stall_xy = scored_track(rows, robot, t0, window, drive.get("sent_sim_s"))
+    stalls = stall_intervals(stall_t, stall_xy)
+    motion = base["robots"][robot]
     lines = []
     for log in sorted((run / "logs").glob("*-sim-1.log")):
         lines += log.read_text(errors="replace").splitlines()
@@ -238,7 +257,6 @@ def score(run: Path, floor, minutes=None) -> dict:
     reached = reached[np.isfinite(reached)]
 
     durations, causes, first = local_plans(run, t0, t0 + window)
-    drive = start.get("drive_in") or {}
     result = {
         "run": str(run),
         "config": name,
@@ -248,11 +266,13 @@ def score(run: Path, floor, minutes=None) -> dict:
         "minutes": minutes,
         "duration_s": round(float(t[-1]), 1),
         "stall_s": round(sum(b - a for a, b in stalls), 1),
+        "drive_stall_s": round(sum(min(b, 0.0) - a for a, b in stalls if a < 0), 1),
         "stalls": [(round(a, 1), round(b, 1)) for a, b in stalls],
         "stall_positions": [
-            [round(float(v), 1) for v in xy[np.searchsorted(t, a)]] for a, _ in stalls
+            [round(float(v), 1) for v in stall_xy[np.searchsorted(stall_t, a)]]
+            for a, _ in stalls
         ],
-        "longest_stay_s": motion["longest_stay_s"],
+        "longest_stay_s": round(gt.longest_stay(stall_t, stall_xy), 1),
         "distance_m": motion["distance_m"],
         "min_z": motion["min_z"],
         "coverage_pct": base["coverage_pct"],
@@ -301,10 +321,15 @@ def summarise(results) -> dict:
         return round(100 * sum(r[key] for r in spot) / len(spot)) if spot else None
 
     blocked = sum(sum(r["blocked_causes"].values()) for r in results)
+    driven = [r for r in results if r.get("arrived") is not None]
     return {
         "arrived": sum(bool(r.get("arrived")) for r in results),
+        "arrived_pct": round(100 * sum(bool(r["arrived"]) for r in driven) / len(driven))
+        if driven
+        else None,
         "runs": len(results),
         "stall_s_total": round(sum(r["stall_s"] for r in results), 1),
+        "drive_stall_s_total": round(sum(r["drive_stall_s"] for r in results), 1),
         "stall_s_mean": round(float(np.mean([r["stall_s"] for r in results])), 1),
         "stall_s": [r["stall_s"] for r in results],
         "longest_stay_s_max": max(r["longest_stay_s"] for r in results),
@@ -357,14 +382,15 @@ def report(results) -> dict:
     summaries = {name: summarise(rs) for name, rs in groups.items()}
     total = summarise(results)
     print(
-        f"\n{'spot':<20}{'runs':>5}{'arr':>4}{'stall_s':>9}{'mean':>7}{'stay_max':>9}"
+        f"\n{'spot':<20}{'runs':>5}{'arr%':>5}{'stall_s':>9}{'drive':>6}{'mean':>7}{'stay_max':>9}"
         f"{'stay_med':>9}"
         f"{'in%':>5}{'pass%':>6}{'left%':>6}{'tips':>5}{'term':>5}{'prog_m':>7}"
         f"{'blk%':>6}{'p50':>6}{'p95':>6}"
     )
     for name, s in [*summaries.items(), ("TOTAL", total)]:
         print(
-            f"{name:<20}{s['runs']:>5}{s['arrived']:>4}{s['stall_s_total']:>9.0f}"
+            f"{name:<20}{s['runs']:>5}{fmt(s['arrived_pct']):>5}{s['stall_s_total']:>9.0f}"
+            f"{s['drive_stall_s_total']:>6.0f}"
             f"{s['stall_s_mean']:>7.0f}"
             f"{s['longest_stay_s_max']:>9.0f}{s['longest_stay_s_median']:>9.0f}"
             f"{fmt(s['entered_pct']):>5}{fmt(s['passed_pct']):>6}{fmt(s['left_pct']):>6}"

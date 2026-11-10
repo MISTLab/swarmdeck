@@ -46,6 +46,21 @@ def test_overlapping_stays_merge_and_a_creep_out_of_the_radius_splits_them():
     assert a1 - b0 == pytest.approx(2.0, abs=0.3)
 
 
+def test_a_stall_during_the_drive_in_counts_toward_the_spot_run():
+    # Drive-in goal sent at sim 20 s, exploration from 100 s, 60 s scored:
+    # 10 s driving, 70 s stopped short (the drive stall), then driving on.
+    t, xy = stops([(10, 1.0), (70, 0.0), (60, 1.0)])
+    rows = [(20.0 + s, "robot_0", x, y, 0.0, 0.0, 0.0, 0.0) for s, (x, y) in zip(t, xy)]
+    rows.append((50.0, "robot_1", 0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+    st, sxy = bench.scored_track(rows, "robot_0", 100.0, 60.0, drive_sent_s=20.0)
+    assert st[0] == pytest.approx(-80.0) and st[-1] == pytest.approx(60.0, abs=0.1)
+    [(a, b)] = bench.stall_intervals(st, sxy)
+    assert a == pytest.approx(-70.5, abs=0.15) and b == pytest.approx(0.5, abs=0.15)
+    # Without a drive-in only the exploration window is scored: no stall.
+    st, sxy = bench.scored_track(rows, "robot_0", 100.0, 60.0)
+    assert st[0] >= 0 and bench.stall_intervals(st, sxy) == []
+
+
 def floor_raster(cells):
     floor = np.zeros((gt.NY, gt.NX), dtype=bool)
     for i, j in cells:
