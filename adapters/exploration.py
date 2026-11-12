@@ -217,8 +217,13 @@ def planner_path(
     )
 
 
-def follow_path_goal(plan: PlannerPath):
-    """Convert the transport-free path to a Nav2 FollowPath goal."""
+def follow_path_goal(plan: PlannerPath, reverse: bool = False):
+    """Convert the transport-free path to a Nav2 FollowPath goal.
+
+    Only a path MGG marks reverse goes to the controller that may reverse
+    (swarmdeck_nav nav2_params_v2.yaml FollowReversePath); every other path
+    goes to FollowPath, which never does.
+    """
     from geometry_msgs.msg import PoseStamped
     from nav_msgs.msg import Path
     from nav2_msgs.action import FollowPath
@@ -226,6 +231,7 @@ def follow_path_goal(plan: PlannerPath):
     if not plan.poses:
         raise ValueError("path is empty")
     goal = FollowPath.Goal()
+    goal.controller_id = "FollowReversePath" if reverse else "FollowPath"
     goal.path = Path()
     goal.path.poses = []
     goal.path.header.frame_id = plan.frame_id

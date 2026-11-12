@@ -32,8 +32,9 @@ from adapters.wedge_sites import AERIAL_ROBOT_TYPES
 from adapters.local_motion_fence import bridge_local_fence
 from adapters.local_path import BREAK, START, LocalPathSplicer, local_path
 
-# MGG's turns on the spot, driven here: Nav2's RPP cannot turn in place while
-# it may reverse. The tolerance exceeds half a 0.2 s tick's turn.
+# MGG's turns on the spot, driven here: Nav2's goal checker ignores heading
+# (yaw_goal_tolerance 3.2), so it would call one reached at once. The
+# tolerance exceeds half a 0.2 s tick's turn.
 TURN_RATE_RADPS = 0.6
 TURN_TOLERANCE_RAD = 0.15
 TURN_TIMEOUT_S = 15.0

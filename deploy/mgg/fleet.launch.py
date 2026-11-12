@@ -58,8 +58,9 @@ MAP_STEP_TOLERANCE_M = 0.15
 # and adds this margin on top. Every platform takes MGG's default.
 VIEWPOINT_CLEARANCE_MARGIN_M = {"scout_mini": 0.1, "bunker": 0.1, "spot": 0.1}
 # MGG's local planner may back a boxed-in robot out to turning room. The
-# operator approved Spot, Bunker and Scout; each drives either way round
-# through the sim Nav2 RPP (allow_reversing in swarmdeck_nav nav2_params_v2.yaml).
+# operator approved Spot, Bunker and Scout; each backs out along a path MGG
+# marks reverse through the sim Nav2 RPP FollowReversePath (swarmdeck_nav
+# nav2_params_v2.yaml).
 DEPARTURE_REVERSE_ALLOWED = {"scout_mini": True, "bunker": True, "spot": True}
 # The speed MGG costs a robot's fleet bids at (PlanningParams.v_max; bids are
 # time since drone scout Task 17, and MGG refuses a planner without one). Only

@@ -906,10 +906,11 @@ class RobotBridge(
     # can stop within the committed prefix of the accepted path.
 
     def _local_path_goal(self, plan):
-        """The FollowPath goal for a local path: all of it, for Nav2."""
+        """The FollowPath goal for a local path: all of it, for Nav2, which
+        may reverse only if MGG marks some of it reverse."""
         from adapters.exploration import follow_path_goal
 
-        return follow_path_goal(plan.plan)
+        return follow_path_goal(plan.plan, reverse=any(plan.reverse))
 
     def splice_path(self, plan, expected_generation: int) -> int | bool | None:
         """Hand a validated ``LocalPath`` to the controller without stopping.

@@ -1133,7 +1133,8 @@ def test_sim_reverse_departures_match_the_controller(
         .read_text()
         .replace("<robot_namespace>", "robot_0")
     )["controller_server"]["ros__parameters"]
-    assert nav2["FollowPath"]["allow_reversing"] is True
+    # MGG's reverse paths go to the controller that may reverse.
+    assert nav2["FollowReversePath"]["allow_reversing"] is True
     tolerance = nav2["goal_checker"]["xy_goal_tolerance"]
     assert tolerance == 0.25
     for node in nodes:

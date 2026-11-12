@@ -1027,3 +1027,21 @@ def test_splice_stale_result_after_many_replacements_is_ignored(
     )
     assert bridge.nav_status != "active"
     bridge.exploration.controller_finished.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    "marks, controller",
+    [
+        ((False, False), "FollowPath"),
+        ((True, False), "FollowReversePath"),
+        ((True, True), "FollowReversePath"),
+    ],
+)
+def test_only_a_path_mgg_marks_reverse_goes_to_the_controller_that_may_reverse(
+    sim_module, marks, controller
+):
+    """FollowPath never reverses (nav2_params_v2.yaml): the robot backs up
+    only where MGG says so, never on a path MGG marks forward."""
+    local = SimpleNamespace(plan=_plan(), reverse=marks)
+    goal = sim_module.RobotBridge._local_path_goal(None, local)
+    assert goal.controller_id == controller

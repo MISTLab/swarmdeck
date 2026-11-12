@@ -2,8 +2,8 @@
 
 MGG's local planner owns the route and
 the ground admission; Nav2 only tracks the spliced path (Regulated Pure Pursuit
-in simulation, MPPI on hardware; both may reverse) and keeps live collision
-data. The terrain MGG refused
+in simulation, reversing only on paths MGG marks reverse; MPPI on hardware)
+and keeps live collision data. The terrain MGG refused
 reaches the costmap as a static layer that no live sensor may clear.
 """
 
@@ -92,24 +92,37 @@ def test_v2_controller_contract(target):
     # Controller-only: no planner, behavior tree or recovery server config.
     assert set(document) == {"controller_server", "local_costmap", "velocity_smoother"}
     controller = document["controller_server"]["ros__parameters"]
-    assert controller["controller_plugins"] == ["FollowPath"]
     follow = controller["FollowPath"]
     plugin = follow["plugin"]
     managed = _managed_nodes()
     assert managed == {"controller_server", "velocity_smoother"}
     if target == "simulation":
-        # Either end of the body may lead: RPP reverses toward a lookahead
-        # point behind the robot, and tracks what MGG alone certified.
+        assert controller["controller_plugins"] == ["FollowPath", "FollowReversePath"]
         assert plugin == (
             "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController"
         )
         assert follow["desired_linear_vel"] == vx_max == -vx_min
-        assert follow["allow_reversing"] is True
-        assert follow["use_rotate_to_heading"] is False
+        # The robot reverses only on a path MGG marks reverse (the adapter
+        # sends it to FollowReversePath); FollowPath turns on the spot to a
+        # lookahead point behind it, as fast as the adapter turns MGG's turns.
+        assert follow["allow_reversing"] is False
+        assert follow["use_rotate_to_heading"] is True
+        assert follow["rotate_to_heading_angular_vel"] == 0.6
+        reverse = controller["FollowReversePath"]
+        assert reverse["allow_reversing"] is True
+        assert reverse["use_rotate_to_heading"] is False
+        # Otherwise one tracking: the same parameters.
+        direction = {"allow_reversing", "use_rotate_to_heading"}
+        assert {k: v for k, v in reverse.items() if k not in direction} == {
+            k: v
+            for k, v in follow.items()
+            if k not in direction | {"rotate_to_heading_angular_vel"}
+        }
         assert follow["use_collision_detection"] is False
         # Slows near obstacles, so its speed-scaled lookahead shortens there.
         assert follow["use_cost_regulated_linear_velocity_scaling"] is True
     else:  # Humble supports body-yaw scoring in PathAlign, not PathAngle.
+        assert controller["controller_plugins"] == ["FollowPath"]
         assert plugin == "nav2_mppi_controller::MPPIController"
         assert follow["motion_model"] == "DiffDrive"
         assert (follow["vx_max"], follow["vx_min"], follow["wz_max"]) == (

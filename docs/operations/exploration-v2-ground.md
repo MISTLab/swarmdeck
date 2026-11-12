@@ -51,9 +51,16 @@ v2 ground robots use `nav2_params_v2.yaml` (simulation, Jazzy) or
 manages only `controller_server` and `velocity_smoother`. There is no planner,
 behavior tree or recovery server.
 
-- **Controller, simulation:** Regulated Pure Pursuit at 1.5 m/s. Either end of
-  the body may lead: it reverses whenever its lookahead point is behind the
-  robot (`allow_reversing`, which excludes turning on the spot to the path).
+- **Controller, simulation:** Regulated Pure Pursuit at 1.5 m/s. The robot
+  reverses only on a path MGG marks reverse (operator, 2026-11-11): the
+  adapter sends such a path to `FollowReversePath`, which reverses whenever
+  its lookahead point is behind the robot, and every other path to
+  `FollowPath`, which never reverses and instead turns on the spot, at
+  0.6 rad/s like MGG's own turns, to a lookahead point more than 45° off its
+  heading. Reversing toward any point behind the robot had backed it onto
+  lips it had climbed forwards, on paths MGG marked forward. MGG still
+  certifies a forward path that sets off behind the robot as a reverse
+  departure; `FollowPath` turns to it instead.
   Its collision check is off: MGG certifies the path, and a second veto that
   disagreed with it stopped a robot at a corridor's end for good. MPPI, which
   samples both directions at once, averaged them to a standstill on paths that

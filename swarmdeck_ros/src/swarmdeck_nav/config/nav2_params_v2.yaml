@@ -12,7 +12,9 @@ controller_server:
     failure_tolerance: 0.3
     progress_checker_plugins: [progress_checker]
     goal_checker_plugins: [goal_checker]
-    controller_plugins: [FollowPath]
+    # FollowPath never reverses; FollowReversePath, for a path MGG marks
+    # reverse anywhere (adapters/exploration.py follow_path_goal), may.
+    controller_plugins: [FollowPath, FollowReversePath]
     progress_checker:
       plugin: nav2_controller::SimpleProgressChecker
       required_movement_radius: 0.2
@@ -22,11 +24,10 @@ controller_server:
       xy_goal_tolerance: 0.25
       yaw_goal_tolerance: 3.2
       stateful: true
-    # Regulated Pure Pursuit: it tracks MGG's path at 1.5 m/s and, the ground
-    # robots driving either way round, reverses whenever its lookahead point
-    # is behind the robot. MPPI, sampling both ways, averaged them out to a
-    # standstill on paths that set off sideways or doubled back, and cruised
-    # near 0.9 m/s (2026-10-21 single-Bunker trials).
+    # Regulated Pure Pursuit: it tracks MGG's path at 1.5 m/s. MPPI, sampling
+    # both ways, averaged them out to a standstill on paths that set off
+    # sideways or doubled back, and cruised near 0.9 m/s (2026-10-21
+    # single-Bunker trials).
     FollowPath:
       plugin: nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController
       desired_linear_vel: 1.5
@@ -43,9 +44,14 @@ controller_server:
       max_lookahead_dist: 1.5
       lookahead_time: 1.0
       use_velocity_scaled_lookahead_dist: true
-      # Reversing excludes turning on the spot to the path's heading.
-      allow_reversing: true
-      use_rotate_to_heading: false
+      # The robot reverses only where MGG marks the path reverse (operator,
+      # 2026-11-11): reversing toward any lookahead point behind it backed it
+      # onto lips it had climbed forwards, on paths MGG marked forward. Where
+      # that point is behind, it turns on the spot to face it instead, as
+      # fast as the adapter turns MGG's own turns (local_execution.py).
+      allow_reversing: false
+      use_rotate_to_heading: true
+      rotate_to_heading_angular_vel: 0.6
       max_angular_accel: 3.2
       transform_tolerance: 0.2
       min_approach_linear_velocity: 0.1
@@ -67,6 +73,32 @@ controller_server:
       cost_scaling_dist: 1.2
       cost_scaling_gain: 1.0
       inflation_cost_scaling_factor: 3.0  # the costmap's cost_scaling_factor
+      use_fixed_curvature_lookahead: false
+      max_robot_pose_search_dist: 10.0
+    # FollowPath's tracking, allowed to reverse toward a lookahead point
+    # behind the robot, which excludes turning on the spot (RPP refuses both).
+    FollowReversePath:
+      plugin: nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController
+      desired_linear_vel: 1.5
+      lookahead_dist: 0.8
+      min_lookahead_dist: 0.3
+      max_lookahead_dist: 1.5
+      lookahead_time: 1.0
+      use_velocity_scaled_lookahead_dist: true
+      allow_reversing: true
+      use_rotate_to_heading: false
+      max_angular_accel: 3.2
+      transform_tolerance: 0.2
+      min_approach_linear_velocity: 0.1
+      approach_velocity_scaling_dist: 0.6
+      use_collision_detection: false
+      use_regulated_linear_velocity_scaling: true
+      regulated_linear_scaling_min_radius: 0.5
+      regulated_linear_scaling_min_speed: 0.25
+      use_cost_regulated_linear_velocity_scaling: true
+      cost_scaling_dist: 1.2
+      cost_scaling_gain: 1.0
+      inflation_cost_scaling_factor: 3.0
       use_fixed_curvature_lookahead: false
       max_robot_pose_search_dist: 10.0
 local_costmap:
