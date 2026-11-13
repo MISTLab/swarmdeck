@@ -55,9 +55,13 @@ behavior tree or recovery server.
   reverses only on a path MGG marks reverse (operator, 2026-11-11): the
   adapter sends such a path to `FollowReversePath`, which reverses whenever
   its lookahead point is behind the robot, and every other path to
-  `FollowPath`, which never reverses and instead turns on the spot, at
-  0.6 rad/s like MGG's own turns, to a lookahead point more than 45° off its
-  heading. Reversing toward any point behind the robot had backed it onto
+  `FollowPath`, which never reverses. `FollowPath` turns on the spot until
+  the path is nearly ahead (lookahead point within 15°), and never turns
+  faster than MGG's 0.6 rad/s turn rate while driving: its
+  `regulated_linear_scaling_min_radius` of 2.5 m scales speed in any bend
+  tighter than 1.5 m/s ÷ 0.6 rad/s. At RPP's default 45° it set off on tight
+  arcs at up to 1.2 rad/s and tipped turning on uneven ground (2026-11-12).
+  Reversing toward any point behind the robot had backed it onto
   lips it had climbed forwards, on paths MGG marked forward. MGG still
   certifies a forward path that sets off behind the robot as a reverse
   departure; `FollowPath` turns to it instead.

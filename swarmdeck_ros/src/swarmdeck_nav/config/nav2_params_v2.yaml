@@ -47,11 +47,15 @@ controller_server:
       # The robot reverses only where MGG marks the path reverse (operator,
       # 2026-11-11): reversing toward any lookahead point behind it backed it
       # onto lips it had climbed forwards, on paths MGG marked forward. Where
-      # that point is behind, it turns on the spot to face it instead, as
-      # fast as the adapter turns MGG's own turns (local_execution.py).
+      # that point is more than 15° off its heading, it turns on the spot to
+      # face it instead, as fast as the adapter turns MGG's own turns
+      # (local_execution.py). At RPP's default 45° it set off on tight arcs
+      # at the smoother's 1.2 rad/s, and tipped turning on uneven ground
+      # (SubT, 2026-11-12).
       allow_reversing: false
       use_rotate_to_heading: true
       rotate_to_heading_angular_vel: 0.6
+      rotate_to_heading_min_angle: 0.26
       max_angular_accel: 3.2
       transform_tolerance: 0.2
       min_approach_linear_velocity: 0.1
@@ -60,9 +64,13 @@ controller_server:
       # disagreed with it at a corridor's end and stopped the robot for good.
       use_collision_detection: false
       use_regulated_linear_velocity_scaling: true
-      # Slows only real bends: at 0.9 m the short lookahead's weaving held
-      # the robot near 0.6 m/s.
-      regulated_linear_scaling_min_radius: 0.5
+      # Bounds the turn rate while driving to desired_linear_vel / 2.5 m =
+      # 0.6 rad/s, MGG's turn rate: inside this radius RPP scales speed by
+      # radius / 2.5 m. Its 0.25 m/s floor would turn faster only below a
+      # 0.42 m radius, which a lookahead point within 15° at 0.25 m or more
+      # never asks for. At 0.5 m it bounded nothing below 3 rad/s; the cost
+      # is speed in bends (1 m radius: 0.6 m/s).
+      regulated_linear_scaling_min_radius: 2.5
       regulated_linear_scaling_min_speed: 0.25
       use_cost_regulated_linear_velocity_scaling: true
       # Slows within 1.2 m of refused terrain, linearly: about 0.7 m/s through
@@ -93,7 +101,7 @@ controller_server:
       approach_velocity_scaling_dist: 0.6
       use_collision_detection: false
       use_regulated_linear_velocity_scaling: true
-      regulated_linear_scaling_min_radius: 0.5
+      regulated_linear_scaling_min_radius: 2.5
       regulated_linear_scaling_min_speed: 0.25
       use_cost_regulated_linear_velocity_scaling: true
       cost_scaling_dist: 1.2

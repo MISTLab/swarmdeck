@@ -9,6 +9,7 @@ reaches the costmap as a static layer that no live sensor may clear.
 
 import ast
 import importlib.util
+import math
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -107,7 +108,24 @@ def test_v2_controller_contract(target):
         # lookahead point behind it, as fast as the adapter turns MGG's turns.
         assert follow["allow_reversing"] is False
         assert follow["use_rotate_to_heading"] is True
-        assert follow["rotate_to_heading_angular_vel"] == 0.6
+        turn_rate = follow["rotate_to_heading_angular_vel"]
+        assert turn_rate == 0.6
+        # FollowPath turns on the spot until the path is nearly ahead, and
+        # never turns faster than that rate while driving (RPP 1.3.12:
+        # angular = linear * curvature; inside min_radius linear scales by
+        # radius / min_radius, floored at min_speed).
+        min_angle = follow["rotate_to_heading_min_angle"]
+        assert min_angle <= math.radians(15.0)
+        assert follow["desired_linear_vel"] / follow[
+            "regulated_linear_scaling_min_radius"
+        ] <= turn_rate + 1e-9
+        # While driving, the lookahead point lies within min_angle and at
+        # least the goal tolerance away (inside it RPP turns to the goal
+        # heading), so the tightest radius it asks for is:
+        goal_tolerance = controller["goal_checker"]["xy_goal_tolerance"]
+        tightest = goal_tolerance / (2.0 * math.sin(min_angle))
+        assert follow["regulated_linear_scaling_min_speed"] / tightest <= turn_rate
+        assert follow["use_fixed_curvature_lookahead"] is False
         reverse = controller["FollowReversePath"]
         assert reverse["allow_reversing"] is True
         assert reverse["use_rotate_to_heading"] is False
@@ -116,7 +134,9 @@ def test_v2_controller_contract(target):
         assert {k: v for k, v in reverse.items() if k not in direction} == {
             k: v
             for k, v in follow.items()
-            if k not in direction | {"rotate_to_heading_angular_vel"}
+            if k
+            not in direction
+            | {"rotate_to_heading_angular_vel", "rotate_to_heading_min_angle"}
         }
         assert follow["use_collision_detection"] is False
         # Slows near obstacles, so its speed-scaled lookahead shortens there.
