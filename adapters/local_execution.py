@@ -264,6 +264,17 @@ class LocalPathExecutor:
             self._request_mode()
             return self.session_id if self.active else None
 
+    def retarget(self, goal):
+        """Continue this FOLLOW_ROUTE session to ``goal`` (the same place,
+        moved in the planning frame by a map correction); whether it was
+        sent. MGG keeps the session's path and plans on to the new goal."""
+        with self.bridge._goal_lock:
+            if not self._owns() or self.mode != "FOLLOW_ROUTE" or not self._ready:
+                return False
+            self.goal = dict(goal)
+            self._request_mode()
+            return self.active
+
     def _request(self, session, request_id, mode):
         from geometry_msgs.msg import Point
 

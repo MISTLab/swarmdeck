@@ -25,6 +25,9 @@ from adapters.peer_separation import (
 from autonomy.live_mapping import navigation_goal
 
 MAX_NAV_FAILURE_REASON_LENGTH = 512
+# A route home is sent on to the home keyframe once the map has moved it this
+# far (m) in the planning frame: a third of the default goal tolerance.
+HOME_MOVED_M = 0.1
 # How often controller recovery checks whether a tilt retreat has ended, s.
 TILT_RETREAT_POLL_S = 0.1
 FULL_ROUTE_ENDPOINT_TOLERANCE_M = 0.001
@@ -1080,10 +1083,37 @@ class MggObjectivePlanning:
                 active[0], hold, uncounted=waiting_turn, charge_s=effective
             )
 
+    def _follow_home(self):
+        """Send a ground robot going home on to the home keyframe where the
+        map places it now. The goal is in the planning frame, which drifts
+        against the map; each loop closure on the way back moves the keyframe
+        there, and a goal kept from the command ends the route at the drifted
+        spot (fleet6-base-r1, 2026-11-14: the keyframe had moved up to 0.7 m
+        when the robots stopped at the goal of the command)."""
+        from adapters.local_execution import ground_robot, local_executor
+
+        with self._lock:
+            goal = self._objective_goal
+            if self._objective_kind != "return_home" or goal is None:
+                return
+        if not ground_robot(self.bridge):
+            return
+        authority = self._authority()
+        home = self._authority_home(authority)
+        if home is None or home["frame_id"] != goal.get("frame_id"):
+            return
+        if math.hypot(home["x"] - goal["x"], home["y"] - goal["y"]) < HOME_MOVED_M:
+            return
+        executor = local_executor(self.bridge)
+        if executor.retarget({**goal, **home}):
+            with self._lock:
+                self._objective_goal = {**goal, **home}
+
     def tick(self):
         zones = getattr(self, "terrain_exclusions", None)
         if zones is not None:
             zones.tick()  # Zone expiry, also without an Explore session.
+        self._follow_home()
         with self._lock:
             active = self._active_route
             expired = (
