@@ -38,6 +38,12 @@ from adapters.local_path import BREAK, START, LocalPathSplicer, local_path
 TURN_RATE_RADPS = 0.6
 TURN_TOLERANCE_RAD = 0.15
 TURN_TIMEOUT_S = 15.0
+# A ground robot's route (Navigate, Return Home) has failed once its planner
+# has reported no way on (blocked, or no target to plan to) for this long
+# (s) with the robot standing. Blocked spells that pass last under 3 s (a
+# prefix being replanned; fleet6-base-r1, 2026-11-14: 2.6 s at most); the
+# two that never did stood out the 120 s idle timeout.
+NO_WAY_ON_S = 10.0
 
 
 def _yaw(pose):
@@ -246,6 +252,9 @@ class LocalPathExecutor:
             self._broken = set()
             self._epoch = 0
             self.last_activity = self._activity_time(time.monotonic())
+            # When the planner last had a way on, and global guidance's reason.
+            self._way_on_at = self.last_activity
+            self._guidance_reason = ""
             self._last_xy = None
             self._feedback_at = -math.inf
             self.active = True
@@ -525,6 +534,7 @@ class LocalPathExecutor:
             ):
                 return
             self._guidance_sequence = msg.sequence_id
+            self._guidance_reason = str(getattr(msg, "reason", "") or "")
             if msg.kind == 1 and self.mode == "EXPLORE":
                 target = (msg.header.frame_id, msg.target.x, msg.target.y, msg.target.z)
                 if self.bridge.robot_type not in AERIAL_ROBOT_TYPES:
@@ -823,7 +833,8 @@ class LocalPathExecutor:
                 self._splice("deadline_missed", fence.path, "braking deadline missed")
             activity_now = self._activity_time(now)
             if activity_now < self.last_activity:
-                self.last_activity = activity_now  # Simulation clock reset.
+                # Simulation clock reset.
+                self.last_activity = self._way_on_at = activity_now
             sample = self.bridge._local_motion_sample(self.frame)
             if sample is not None:
                 xy = sample[0]
@@ -835,6 +846,21 @@ class LocalPathExecutor:
                     self._last_xy = xy
             if activity_now - self.last_activity >= 120.0:
                 self._fail("local execution idle for 120 s")
+                return
+            status = self.last_status
+            if (
+                self.mode != "FOLLOW_ROUTE"
+                or self.bridge.robot_type in AERIAL_ROBOT_TYPES
+                or self._recovering
+                or status is None
+                or status.status not in ("blocked", "no_local_target")
+            ):
+                self._way_on_at = activity_now
+            elif activity_now - max(self.last_activity, self._way_on_at) >= NO_WAY_ON_S:
+                reason = f"no way on for {NO_WAY_ON_S:.0f} s: {status.reason}"
+                if status.status == "no_local_target" and self._guidance_reason:
+                    reason += f" ({self._guidance_reason})"
+                self._fail(reason)
                 return
             if self._ready and now - self._feedback_at >= 0.2 - 1e-9:
                 self._feedback(now)
