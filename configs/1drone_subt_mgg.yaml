@@ -1,7 +1,7 @@
 # SwarmDeck session config: the MGG-planned drone alone in the DARPA SubT
 # Finals world, on the pad it has in 6robot_subt_drone.yaml. The single-drone
 # bench for exploration and Return Home (tools/sim_trial.py --home, scored
-# with tools/drone_flight_score.py); 1drone_subt.yaml is the EGO flight check.
+# with tools/subt_ground_score.py); 1drone_subt.yaml is the EGO flight check.
 name: 1drone_subt_mgg
 seed: 20260801
 world: subt_finals

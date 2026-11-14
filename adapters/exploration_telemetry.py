@@ -179,6 +179,16 @@ def validate_event(event: dict) -> dict:
             and payload.get("cause") == "unknown",
             "invalid safety",
         )
+    elif kind == "drone_goal":
+        # MGG's planner, once a guidance tick: what the drone was sent to.
+        _require(
+            payload.get("source") in ("viewpoint", "passed_view", "none"),
+            "invalid drone_goal source",
+        )
+        _require(
+            isinstance(payload.get("pose"), list) and len(payload["pose"]) == 3,
+            "invalid pose",
+        )
     elif kind != "mesh":
         raise ValueError(f"unknown event kind {kind!r}")
     encoded = (EVENT_PREFIX + _json(event)).encode("utf-8")

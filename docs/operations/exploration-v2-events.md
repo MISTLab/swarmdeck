@@ -73,6 +73,13 @@ acceptance fields do not constitute terminal success. Durations and lengths
 are finite and nonnegative; identity fields accept strings or nonnegative
 integers, and map revisions are nonnegative integers.
 
+`drone_goal` (MGG's planner, once a guidance tick of an exploring drone, no
+`session_id`): `source` is `viewpoint` (its selector's goal), `passed_view`
+(nothing open in its window: back along its own flown trail to the nearest
+open viewpoint it passed) or `none`; `pose` is `[x, y, z]`. Optional: `goal`,
+`gain`, `views` (`[open, validated]` in the window), `passed_views`,
+`flown_nodes`, `selector` (`[status, reason]`).
+
 ## Saved runs
 
 `Trial.save_logs` preserves container output including event prefixes.
