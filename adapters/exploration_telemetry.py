@@ -182,7 +182,7 @@ def validate_event(event: dict) -> dict:
     elif kind == "drone_goal":
         # MGG's planner, once a guidance tick: what the drone was sent to.
         _require(
-            payload.get("source") in ("viewpoint", "passed_view", "none"),
+            payload.get("source") in ("viewpoint", "passed_view", "roadmap", "none"),
             "invalid drone_goal source",
         )
         _require(
