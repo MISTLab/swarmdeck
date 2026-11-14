@@ -62,10 +62,14 @@ behavior tree or recovery server.
   tighter than 1.5 m/s ÷ 0.6 rad/s. At RPP's default 45° it set off on tight
   arcs at up to 1.2 rad/s and tipped turning on uneven ground (2026-11-12).
   Reversing toward any point behind the robot had backed it onto
-  lips it had climbed forwards, on paths MGG marked forward. MGG still
-  certifies a forward path that sets off behind the robot as a reverse
-  departure; `FollowPath` turns to it instead.
-  Its collision check is off: MGG certifies the path, and a second veto that
+  lips it had climbed forwards, on paths MGG marked forward. MGG certifies a
+  forward path that sets off behind the robot for the turn on the spot
+  `FollowPath` makes onto it, not for backing out (2026-11-14).
+  Known gap: a robot with its nose over a drop and room to turn has no
+  certifiable turn and does not back out on its own, so it stands (MGG test
+  `OverADropOnlyBackingOffIsCertified`); backing out wherever no forward path
+  was certified shuttled in and out of a SubT pocket for the rest of a run.
+  RPP's collision check is off: MGG certifies the path, and a second veto that
   disagreed with it stopped a robot at a corridor's end for good. MPPI, which
   samples both directions at once, averaged them to a standstill on paths that
   set off sideways or doubled back (20 s each, until the progress timeout) and

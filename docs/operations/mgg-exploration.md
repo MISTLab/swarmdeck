@@ -866,6 +866,13 @@ critic yet.
   0.5 m out with room to turn, at most 2 m. With no such departure the request
   answers no path, which is retryable; a boxed-in robot is never reported as
   exploration complete.
+- **Turn onto a forward path:** a forward path that sets off behind the robot
+  is certified for the turn on the spot the controller makes onto it (room to
+  turn and the footprint swept through the turn), not for backing out. Only a
+  path MGG marks reverse may set off with either end of the body leading.
+  Where the robot has no room to turn it backs out along its own track to the
+  first place it can. Known gap: with room to turn but no certifiable turn
+  (its nose over a drop) it stands; see `OverADropOnlyBackingOffIsCertified`.
 - **Standing start:** a lidar does not see the ground just under the robot.
   While the keyframe trajectory shows a ground robot still at its start, cells
   with no ground found in a disk of `hanging_root_edge_length_max` around its
