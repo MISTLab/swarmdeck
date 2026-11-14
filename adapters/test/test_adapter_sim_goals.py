@@ -34,11 +34,7 @@ def _bridge(sim_module):
     bridge.cfg = dict(sim_module.TRANSPORT_DEFAULTS)
     bridge.path_client = MagicMock()
     bridge.path_client.server_is_ready.return_value = True
-    bridge._clear_escape = MagicMock()
     bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "yaw": 0.0}
-    bridge._escape_from = None
-    bridge._escape_started_at = 0.0
-    bridge._escape_progress_at = 0.0
     bridge.exploration = None
     return bridge
 
@@ -99,7 +95,7 @@ def test_immediate_follow_path_rejection_leaves_terminal_failure(sim_module):
     assert type(result) is int
     assert result == bridge._goal_generation
     assert bridge.nav_status == "failed"
-    assert bridge.mode == "recover"
+    assert bridge.mode == "idle"
     assert bridge.goal is None
     assert bridge.planned_path == []
 
@@ -245,10 +241,9 @@ def test_sim_late_accepted_goal_is_canceled_with_velocity_held_while_planning(
     _assert_cancelled_velocity_held_while_planning(bridge, 6)
 
 
-def test_unmonitored_accepted_goal_latches_unknown_without_escape(sim_module):
+def test_unmonitored_accepted_goal_latches_unknown(sim_module):
     bridge = _bridge(sim_module)
     bridge._goal_generation = 5
-    bridge._arm_escape = MagicMock()
     handle = MagicMock()
     handle.accepted = True
     handle.get_result_async.side_effect = RuntimeError("result channel lost")
@@ -259,7 +254,6 @@ def test_unmonitored_accepted_goal_latches_unknown_without_escape(sim_module):
 
     assert bridge._nav_quiet_unknown is True
     handle.cancel_goal_async.assert_called_once_with()
-    bridge._arm_escape.assert_not_called()
     assert bridge.nav_status == "failed"
 
 
@@ -770,7 +764,6 @@ def test_splice_rejection_fails_the_goal_and_stops_the_executing_path(
     sim_module, monkeypatch
 ):
     bridge, emitted = _local_bridge(sim_module, monkeypatch)
-    bridge._arm_escape = MagicMock()
     generation, first, second = _local_executing(bridge)
     _relay(bridge, 0.4)
     _local_splice(bridge, second)
@@ -886,7 +879,6 @@ def test_sim_route_progress_reanchors_after_clock_rewind(sim_module, monkeypatch
 def test_splice_preempted_result_before_acceptance(sim_module, monkeypatch, acceptance):
     """Nav2 may deliver the replaced goal's result before the new acceptance."""
     bridge, emitted = _local_bridge(sim_module, monkeypatch)
-    bridge._arm_escape = MagicMock()
     bridge.exploration = MagicMock()
     generation, first, second = _local_executing(bridge)
     _relay(bridge, 0.4)

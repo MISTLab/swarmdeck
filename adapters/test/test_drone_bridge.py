@@ -2018,22 +2018,18 @@ def test_a_return_at_the_lowest_take_off_arriving_short_lands_qualified_off_site
     assert sup._recharge_authorized and sup._approach_checked
 
 
-def test_a_failed_flight_route_during_exploration_arms_no_ground_escape(
+def test_a_failed_flight_route_during_exploration_drives_nothing(
     drone_module, sim_module
 ):
-    """The ground robots' wedge escape (a blind reverse) and its controller-
-    class exemptions live in RobotBridge._finish_goal, which a drone's EGO
-    routes never reach: a failed route while exploring leaves no escape
-    armed and drives nothing, and hands the failure to exploration."""
+    """A failed route while exploring drives nothing, and hands the failure
+    to exploration."""
     bridge = make_bridge(drone_module, sim_module)
-    bridge._escape_from = None
     bridge.exploration = MagicMock(active=True)
     bridge.follow_path(plan())
     bridge._goal_handle._planning_since = time.monotonic() - 10.0
     bridge._ego_state = "GEN_NEW_TRAJ"
     bridge._ego_tick()
     assert bridge.nav_status == "failed"
-    assert bridge._escape_from is None
     bridge.pub_cmd.publish.assert_not_called()
     bridge.exploration.controller_finished.assert_called_once_with()
 

@@ -536,7 +536,6 @@ def test_real_sim_bridge_failure_holds_delayed_extension(
     bridge.navigation_frame = "odom"
     bridge._terrain_trip_recorder = Mock(return_value=None)
     bridge._attitude_sample = Mock(return_value=None)
-    bridge._arm_escape = Mock()
     executor.begin("FOLLOW_ROUTE", 4, goal={"x": 8.0}, tolerance_m=0.3)
     accept(clients)
     response = Future()
@@ -651,7 +650,6 @@ def test_real_exploration_operator_start_and_stop_cleanup(
     assert bridge.goal is None and bridge.planned_path == []
     if not hardware:
         bridge._stop_tilt_retreat.assert_called()
-        bridge._clear_escape.assert_called()
     accept(clients)
     bridge.goal, bridge.planned_path = {"x": 8.0}, [{"x": 8.0}]
     explorer.stop()
@@ -761,7 +759,6 @@ def test_real_splice_typed_abort_preserves_bridge_failure_handling(
                 tilt=math.radians(tilt_deg),
             )
         )
-        bridge._arm_escape = Mock()
         bridge._begin_tilt_retreat = Mock(return_value=True)
     _, executor, clients = local_rig
     bridge.local_executor = executor
@@ -1253,3 +1250,26 @@ def test_a_blocked_turn_on_the_spot_is_reported_before_its_timeout(
     states = [call.args[0].state for call in reports.call_args_list]
     assert "blocked" in states
     assert executor.active and executor._recovering and executor.path is None
+
+
+@pytest.mark.parametrize(
+    "reason, state",
+    [
+        ("Failed to make progress; error_code=105", "blocked"),
+        ("no progress along the route for 30 s (reached 1.8 m of 2.8 m)", "blocked"),
+        ("tilt rising 11° in 2.0 s without progress (0.01 m; roll 11°, pitch 0°)", "idle"),
+        ("Invalid path; error_code=103", "idle"),
+    ],
+)
+def test_every_level_no_progress_failure_is_reported_blocked(local_rig, reason, state):
+    """One way out: Nav2's progress checker and the route watchdog tell MGG
+    as this executor's own check does, and MGG backs the robot out along its
+    track; a tilted stall is the tilt retreat's, another failure a replan."""
+    _, executor, _ = local_rig
+    begin(local_rig, "EXPLORE")
+    executor.on_local_path(wire(executor))
+    reports = executor.feedback_publisher.publish
+    reports.reset_mock()
+    executor.controller_finished("failed", reason)
+    states = [(call.args[0].state, call.args[0].sequence_id) for call in reports.call_args_list]
+    assert states == ([("blocked", 5)] if state == "blocked" else []) + [("idle", 0)]

@@ -596,8 +596,8 @@ def test_run12_head_on_with_stale_poses_and_braking_keeps_the_robots_apart(
         assert yielded_peer(bridge._nav_failure_reason) == peer
         handle.cancel_goal_async.assert_called_once()
         assert bridge._goal_generation == generation, "recovery keeps ownership"
-        # A yield never reverses: no wedge escape, no tilt retreat.
-        assert bridge._escape_from is None and bridge.mode == "idle"
+        # A yield never reverses: no tilt retreat.
+        assert bridge.mode == "idle"
         zero = [
             c
             for c in bridge.pub_cmd.publish.call_args_list
@@ -858,7 +858,7 @@ def test_a_tilted_yield_is_not_relabelled_as_terrain_evidence(sim_module):
     reason = "yielding to peer robot_3 (1.20 m, ahead; stop distance 1.36 m)"
     bridge._finish_goal("failed", generation, reason=reason)
     assert bridge._nav_failure_reason == reason
-    assert bridge._escape_from is None and bridge.mode == "idle"
+    assert bridge.mode == "idle"
     zones.record_trip.assert_not_called()
 
 

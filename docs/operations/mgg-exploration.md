@@ -102,7 +102,7 @@ path tracking, collision handling, arrival, and movement-failure detection. PCI
 does not use its odometry proximity or stall watchdog to replace a path while
 the controller is still executing it. A simulated drone flies the path through
 EGO-Planner instead; its replanning route failures count as physical
-no-progress failures, and the Nav2 rules below (controller class, monitoring latch, wedge escape) do not
+no-progress failures, and the Nav2 rules below (controller class, monitoring latch) do not
 apply to it ([drone scout](drone-scout.md), "Failed routes while exploring").
 
 After the controller reports success, the adapter releases the peer reservation
@@ -136,11 +136,10 @@ movement attempts including the original path, shared across both failure
 classes. Each retry requests a fresh MGG plan through `pci_replan`, subject to
 MGG's collision checks (including peer bodies) and the adapter's peer reservation
 and goal-ownership checks; the adapter never resubmits the failed path.
-Controller rejection/patience recovery also suppresses simulation's blind wedge
-reverse while exploration is active. Existing physical no-progress wedge escape
-and escape outside exploration are unchanged, except that a replacement route
-retires an armed escape: one `cmd_vel` owner (drone-r3 robot_2 reversed against
-its own replacement route for 8.7 s). Global-route peer-body validation
+The simulation adapter drives no reverse of its own after a failure: a level
+stall (Nav2's progress checker, the route watchdog, or the local executor's
+own check) is reported to MGG as `BLOCKED`, and MGG backs the robot out along
+its track ("Not moving as commanded" below). Global-route peer-body validation
 belongs to MGG, not this retry policy.
 
 **Wedged sites** (`adapters/wedge_sites.py`, drone-r3 robot_2). A ground robot's
@@ -415,7 +414,7 @@ exist only with a surveyed deployment frame
   order; a robot parked beside a retired or idle peer leaves after one
   settle period. A robot already moving is not held; the prediction applies.
   The physical floor is absolute.
-- **Never reverse.** A yield arms no wedge escape and no tilt retreat, is not
+- **Never reverse.** A yield starts no tilt retreat, is not
   relabelled a tilted recovery, and records no terrain zone. A yield at the
   terminal tilt still stops as that terminal tilt failure.
 - **Hold, then replan.** Exploration and objective recovery hold the robot
@@ -1342,8 +1341,7 @@ Details:
   at the hangar hazard after a 13° rise. Like the tilted-controller retreat,
   success requires actual XY clearance beyond its own zone's reach, or the
   2 m bound gives a **bounded** outcome. Admission and stops are unchanged,
-  including refusal of a recent track driven in reverse. All these triggers
-  replace "skipping wedge escape: ..." and clear any wedge escape still armed.
+  including refusal of a recent track driven in reverse.
   The terminal form, other tilted Nav2 failures (103, for one), and a
   lost-monitoring latch keep their existing behaviour.
 - **Refusals** (logged as `no tilt retreat: <why>`, existing behaviour
@@ -1362,7 +1360,7 @@ Details:
 - **Motion.** Reverse at 0.15 m/s in the robot's own frame, pure-pursuit
   steering along the crumbs backwards (0.25 m lookahead, curvature at most
   1 /m), for at most 2.0 m of track, stopping where the robot had reversed
-  earlier. Commands go straight to `cmd_vel`, as the wedge escape's do, never
+  earlier. Commands go straight to `cmd_vel`, never
   through Nav2, whose costmap and critics refuse a tilted start. Motion runs on
   the adapter's 5 Hz state tick. A 20 Hz watchdog on the ROS timer applies the
   freshness and continuity stops between ticks, so a TF dropout stops the robot
@@ -1444,7 +1442,7 @@ Details:
   gets no breadcrumbs and never retreats. The ROS 1 and ROS 2 hardware bridges
   are not wired yet and keep the existing behaviour.
 
-Timers are wall-clock (monotonic), like the wedge escape's; at a low simulation
+Timers are wall-clock (monotonic); at a low simulation
 real-time factor the 20 s and 3 s bounds cover less simulated motion. The
 timing figures above (0.55 s, 0.7 s, one 5 Hz tick) are nominal scheduling
 bounds, not guarantees: the watchdog skips a busy lock; the motion tick waits

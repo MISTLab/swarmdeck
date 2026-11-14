@@ -417,8 +417,7 @@ def test_sim_tick_cancels_a_stalled_route_as_a_no_progress_failure(sim_module, c
     assert bridge._goal_generation == generation, "recovery keeps goal ownership"
     assert bridge._goal_handle is None
     assert bridge.goal is None and bridge.planned_path == []
-    assert bridge.mode == "recover", "a failed goal arms the wedge escape as usual"
-    assert bridge._escape_from == (2.5, 0.0)
+    assert bridge.mode == "idle", "the robot stands until MGG's way out"
     bridge.node.get_logger().warn.assert_called()
 
     # The late CANCELED result of the cancelled goal settles quietly instead

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import collections
+import re
 import math
 import time
 from uuid import uuid4
@@ -53,6 +54,15 @@ BLOCKED_MIN_TRAVEL_M = 0.3
 BLOCKED_REASON = "robot did not move as commanded"
 # A relayed command older than this is no longer what the robot is sent.
 COMMAND_STALE_S = 0.5
+# The level-ground failures that mean the robot did not get on along its
+# path: this executor's own, Nav2's progress checker and the route watchdog
+# (adapters/route_progress.py). MGG is told BLOCKED for each, and backs the
+# robot out along its track; a tilted one is the tilt retreat's.
+NO_PROGRESS = re.compile(
+    r"\bdid not move as commanded\b|\bfailed to make progress\b"
+    r"|\bno progress along the route\b",
+    re.IGNORECASE,
+)
 
 
 class CommandedMotion:
@@ -658,9 +668,18 @@ class LocalPathExecutor:
                 self._reached()
                 return
             self.bridge.fence_local_motion(reason or "local segment finished")
-            self.path = None
+            path, self.path = self.path, None
             self.splicer.clear("segment finished")
             now = time.monotonic()
+            if (
+                status != "succeeded"
+                and path is not None
+                and ground_robot(self.bridge)
+                and isinstance(reason, str)
+                and NO_PROGRESS.search(reason)
+            ):
+                # Before IDLE retires the path in MGG.
+                self._report(path, "BLOCKED")
             self._feedback(now)
             if status != "succeeded":
                 self._start_recovery(reason or "controller failed", now)
@@ -899,7 +918,6 @@ class LocalPathExecutor:
         )
         self._motion.clear()
         self._splice("broken", path, BLOCKED_REASON)
-        self._report(path, "BLOCKED")
         self.controller_finished("failed", BLOCKED_REASON)
         return True
 

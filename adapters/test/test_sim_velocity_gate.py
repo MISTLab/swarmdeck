@@ -48,7 +48,6 @@ def test_sim_velocity_waits_for_acceptance_and_stops_on_terminal(
         "abort": SimpleNamespace(status=sim_module.GoalStatus.STATUS_ABORTED),
         "failure": RuntimeError("result channel failed"),
     }[terminal]
-    bridge._arm_escape = MagicMock()
     monkeypatch.setattr(sys.modules["geometry_msgs.msg"], "Twist", _twist)
     messages.clear()
     bridge._goal_result(_ImmediateFuture(outcome), generation, handle)

@@ -78,7 +78,6 @@ from adapters.peer_separation import (
     DEFAULT_CLOSE_SETTLE_S,
     DEFAULT_GAP_MARGIN_M,
     PeerSeparationMonitor,
-    is_peer_stop,
     is_priority_wait,
 )
 from adapters.local_motion_fence import (
@@ -213,37 +212,6 @@ def camera_point_to_map(
     }
 
 
-# --------------------------------------------------------------- wedge escape
-#
-# Nav2's controller can wedge when the footprint overlaps a local obstacle.
-# A bounded reverse leaves the robot able to accept the next command without
-# making a second planning or mapping authority.
-#
-# So the escape lives here, outside Nav2. It reverses, and ONLY reverses,
-# because the ground immediately behind is the ground the robot just drove over
-# — the one direction known to be clear without trusting the map that is wrong.
-# Rotating in place would not do: turning sweeps the footprint out to the
-# circumscribed radius (0.422 m on the Scout), which is further than the jamb it
-# is trying to escape.
-#
-# Deliberately bounded and deliberately not a retry loop. It backs off once per
-# failed goal, and the goal still reports `failed` to the operator — recovering
-# the robot's ability to accept the NEXT command is the whole objective, not
-# quietly re-attempting a command that already failed.
-
-ESCAPE_SPEED = -0.15  # m/s, reverse slowly during recovery.
-ESCAPE_DISTANCE = 0.45  # m of retreat before the escape is considered done
-# Wall-clock, and the retreat happens in simulation time, so this has to allow
-# for the real-time factor as well as for a robot that creeps. Measured on the
-# Scout Mini: 0.15 m/s commanded came out as ~0.046 m/s of ground covered, so 8 s
-# ended the escape on the timeout at 0.376 m instead of on the distance it was
-# asked for. The timeout is meant to be the backstop, not the usual exit.
-ESCAPE_TIMEOUT_S = 15.0
-# Below this the robot is not moving despite being commanded, so it is pinned on
-# real geometry rather than on a mapping error, and reversing is not the answer.
-ESCAPE_STALL_S = 2.5
-ESCAPE_STALL_DISTANCE = 0.05
-ESCAPE_MAX_TILT_RAD = math.radians(8.0)
 # How near a published no-go centre must be to the zone recorded for this
 # trip to be that zone: the same centre through the same transform, metres.
 OWN_ZONE_MATCH_M = 0.01
@@ -428,11 +396,6 @@ class RobotBridge(
         # for it, nor that of a later route of the same generation.
         self._retired_route_handles: list[tuple[int, object]] = []
         self._last_drive_at = 0.0
-        # Wedge escape — see ESCAPE_SPEED. `_escape_from` is the pose the failed
-        # goal ended at, which is what the retreat is measured against.
-        self._escape_from: tuple[float, float] | None = None
-        self._escape_started_at = 0.0
-        self._escape_progress_at = 0.0
         # Tilt retreat: breadcrumbs of the driven track, and backing out along
         # them after a recoverable tilt failure. Ground robots only; see
         # adapters/tilt_retreat.py. The guard is built here, before the TF
@@ -859,9 +822,6 @@ class RobotBridge(
                 # A recovery route is planned from where a retreat ended;
                 # one arriving earlier must never share cmd_vel with it.
                 self._stop_tilt_retreat("superseded by a new route")
-                # Nor with a wedge escape: drone-r3 robot_2's reversed
-                # against its replacement route for 8.7 s (S:853-860).
-                self._clear_escape()
             generation = self._goal_generation
             # A whole route is not a spliced local path: no prefix fence.
             self._local_fence = None
@@ -950,7 +910,6 @@ class RobotBridge(
             )
             if not continuous:
                 self._stop_tilt_retreat("superseded by a new route")
-                self._clear_escape()
                 fence.invalidate()
                 self._hold_goal_motion()
             generation = self._goal_generation
@@ -1406,10 +1365,6 @@ class RobotBridge(
             # A monitoring latch must not hide terminal tilt on a controller
             # rejection. Physical recovery retains its existing latch behavior.
             attitude = self._attitude_sample()
-            tilted = (
-                attitude is not None
-                and max(abs(attitude.roll), abs(attitude.pitch)) > ESCAPE_MAX_TILT_RAD
-            )
             tilt_failure = isinstance(reason, str) and reason.lower().startswith(
                 "tilt "
             )
@@ -1434,30 +1389,18 @@ class RobotBridge(
                 # the track (tilt_retreat_tick); anything else stays put. A
                 # stall that is merely tilted is an ordinary stall: on a 16
                 # degree ramp it tripped a no-go zone over the ramp (SubT,
-                # 2026-10-23).
+                # 2026-10-23). A level stall is the planner's: the local
+                # executor reports it BLOCKED and MGG backs the robot out
+                # along its track (adapters/local_execution.py).
                 rising = is_recoverable_tilt_rising(reason)
                 if not (
                     (is_recoverable_tilt_limit(reason) or rising)
                     and self._begin_tilt_retreat(generation, trip, clear_own_zone=rising)
                 ):
                     self.node.get_logger().warn(
-                        f"[{self.id}] skipping wedge escape: tilt failure; "
+                        f"[{self.id}] tilt failure; "
                         "leaving recovery to the planner"
                     )
-            elif (
-                not self._nav_quiet_unknown
-                # Reversing blind off a slope is no escape: the planner replans.
-                and not tilted
-                and not (
-                    getattr(exploration, "active", False)
-                    and is_recoverable_controller_failure(reason)
-                )
-                # A stop for a peer robot never reverses.
-                and not is_peer_stop(reason)
-            ):
-                # A controller rejecting every local motion needs a fresh
-                # collision-checked MGG path, not an unchecked reverse.
-                self._arm_escape()
         failure = self._nav_failure_reason if status == "failed" else None
         if isinstance(failure, str) and "tilt" in failure.lower():
             # Every tilted failure of every goal (exploration, navigate,
@@ -1597,78 +1540,6 @@ class RobotBridge(
             return False
         return True
 
-    # -- wedge escape --------------------------------------------------
-
-    def _arm_escape(self) -> None:
-        """Begin reversing out of a pose Nav2 could not plan from.
-
-        Called only after a failure without tilt evidence; reversing on a
-        slope or a wall cove can worsen the tilt instead of freeing the robot.
-        """
-        pose = self.map_pose()
-        self._escape_from = (pose["x"], pose["y"])
-        self._escape_started_at = self._escape_progress_at = time.monotonic()
-        self.mode = "recover"
-
-    def _clear_escape(self) -> None:
-        if self._escape_from is not None:
-            self._escape_from = None
-            self.pub_cmd.publish(Twist())
-            if self.mode == "recover":
-                self.mode = "idle"
-
-    def escape_tick(self) -> None:
-        """Drive one cycle of the escape. Called from the adapter's main loop.
-
-        Ends on enough retreat, timeout, tilt or no progress. A stall can be
-        geometry on level ground or traction loss on a slope; neither should
-        make the robot keep grinding backwards.
-        """
-        with self._goal_lock:
-            escape_from = self._escape_from
-            generation = self._goal_generation
-            if escape_from is None:
-                return
-        pose = self.map_pose()
-        moved = math.hypot(pose["x"] - escape_from[0], pose["y"] - escape_from[1])
-        now = time.monotonic()
-        attitude = self._attitude_sample()
-
-        if moved >= ESCAPE_DISTANCE or now - self._escape_started_at > ESCAPE_TIMEOUT_S:
-            self._clear_escape()
-            return
-        if moved > ESCAPE_STALL_DISTANCE:
-            self._escape_progress_at = now
-        elif now - self._escape_progress_at > ESCAPE_STALL_S:
-            detail = (
-                "traction loss on a slope"
-                if attitude is not None and attitude.tilt > math.radians(10.0)
-                else "the robot is against real geometry"
-            )
-            self.node.get_logger().warn(
-                f"[{self.id}] wedge escape made no progress in "
-                f"{ESCAPE_STALL_S:.1f} s; {detail}"
-            )
-            self._clear_escape()
-            return
-
-        if (
-            attitude is not None
-            and max(abs(attitude.roll), abs(attitude.pitch)) > ESCAPE_MAX_TILT_RAD
-        ):
-            self.node.get_logger().warn(
-                f"[{self.id}] stopping wedge escape: roll or pitch exceeds 8°; replanning"
-            )
-            self._clear_escape()
-            return
-
-        command = Twist()
-        command.linear.x = ESCAPE_SPEED
-        with self._goal_lock:
-            if generation != self._goal_generation or self._escape_from != escape_from:
-                return
-            self.pub_cmd.publish(command)
-
     # -- tilt retreat --------------------------------------------------
     #
     # Operator decision (2026-09-27): a ground robot tipped past its tilt
@@ -1679,7 +1550,7 @@ class RobotBridge(
     # admission/stops and controller-style own-zone clearance or 2 m bound.
     # A recent track driven in reverse is still refused.
     # The logic is ROS-free in adapters/tilt_retreat.py; this bridge feeds it
-    # TF poses, drives its commands straight to cmd_vel like the wedge escape
+    # TF poses, drives its commands straight to cmd_vel
     # (Nav2's costmap and critics refuse a tilted start), and reports how it
     # ended.
 
@@ -1762,9 +1633,6 @@ class RobotBridge(
             f"{math.degrees(sample.tilt):.0f}° "
             f"({retreat.path_length():.2f} m of track)"
         )
-        # The retreat is now the only motion owner: retire any wedge escape
-        # still armed, rather than rely on its own tilt check to stop it.
-        self._escape_from = None
         self.mode = "recover"
         return True
 
@@ -1876,7 +1744,6 @@ class RobotBridge(
                 f"({own[0]:.2f}, {own[1]:.2f}) along its track "
                 f"({retreat.path_length():.2f} m of track)"
             )
-            self._escape_from = None
             self.mode = "recover"
             return True
 
@@ -2170,8 +2037,7 @@ class RobotBridge(
             self._nav_failure_reason = None
             self._reset_route_watchdog()
             # Every operator command that supersedes what the robot is doing
-            # comes through here, so an escape can never outlive operator input.
-            self._clear_escape()
+            # comes through here, so a retreat can never outlive operator input.
             self._stop_tilt_retreat("superseded by a new command")
             return self._goal_generation
 
@@ -2267,7 +2133,6 @@ class RobotBridge(
         return response
 
     def session_state_tick(self) -> None:
-        self.escape_tick()
         self.tilt_retreat_tick()
 
     def route_progress_watchdog(self) -> bool:
