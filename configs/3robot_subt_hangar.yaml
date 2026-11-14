@@ -1,0 +1,46 @@
+# Three ground robots exploring the DARPA SubT Finals world from the hangar:
+# the first two Bunkers and the first Scout Mini of 6robot_subt_drone.yaml,
+# from the same poses, with the same departure order, odometry and mesh. No
+# drone. The short fleet trial for target selection and sharing (10 minutes,
+# scored with tools/subt_ground_score.py).
+name: 3robot_subt_hangar
+seed: 20260801
+world: subt_finals
+
+fleet:
+  departure: {clearance_m: 5.0, timeout_s: 30.0, interval_s: 30.0}
+  robot_count: 3
+  robot_prefix: robot_
+  robot_type: bunker
+  robot_types:
+    robot_2: scout_mini
+  floodlight: true
+  odometry: drift
+  lidar:
+    profile: os1_32
+
+map:
+  start_poses:
+    robot_0: {x: -14.5, y: 1.0, z: 0.15, yaw: 0.0}
+    robot_1: {x: -14.5, y: -1.0, z: 0.15, yaw: 0.0}
+    robot_2: {x: -16.5, y: 1.0, z: 0.15, yaw: 0.0}
+
+alerts:
+  unattended_threshold_s: 45
+  nav_failure: true
+  adapter_disconnect: true
+
+video:
+  width: 640
+  height: 480
+  fps: 15
+
+recording:
+  enabled: true
+  output_dir: sessions
+
+simulation:
+  mesh:
+    range: unlimited
+    cap_bandwidth: false
+    base_station: {position: [-18.0, 0.0, 0.15]}

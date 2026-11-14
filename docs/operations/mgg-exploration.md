@@ -337,6 +337,51 @@ requests to finish (or expire after 30 seconds if the planner restarted).
 No independent path follower should also consume
 `command_path`: that would bypass SwarmDeck's stop gate.
 
+### What exploring robots tell each other
+
+Every second each robot's MGG planner publishes a `coverage_attempts` snapshot,
+which `adapters/coverage_exchange.py` relays unchanged over the mesh
+(`coverage_link`) to the other robots' `coverage_peer_state`. Snapshots from
+another deployment frame are dropped. Beside its failed cells the snapshot
+carries, in the deployment frame, to 0.1 m:
+
+- `trail`: where the robot has been, a point every 2 m (at most the last 600).
+  The drone sends its trail too.
+- `position`: where it is.
+- `heading`: its heading point. That is the global target it holds, else the
+  end of its latest path (kept 5 s), else where it stands.
+
+A peer's position and heading point lapse 5 s after its last snapshot arrived;
+its trail does not. The rules that use them, one sentence each:
+
+| Rule | Where it acts |
+|---|---|
+| **Claim.** A frontier within 6 m of another robot's heading point is that robot's, and is not offered as a global target. | `selectCoverageTarget` |
+| **Tie.** Of two robots holding targets within 6 m of each other, the one nearer to its own target keeps it (the lower id when the two distances differ by 4 m or less); the other drops it without marking it. | `selectCoverageTarget`, `keepsTargetFrom` |
+| **Blocked by a robot.** A target that stalls for 10 s with a ground robot within 3 m is released, not spent, and is not offered again while a robot stays within 6 m of where the stall happened. | `selectCoverageTarget` |
+| **Local roaming.** Where another robot is, its heading point and the straight line between them (a point every 2 m, only to a heading point within 15 m) count as that robot's trail in the local planner's gain, so a follower turns off instead of chasing the leader's tip. | `coverageVisited` to `visited_by_others` |
+| **Drone trail.** Ground a drone has flown over counts as seen (in the local gain, and in the 6–15 m band below), but ground robots do not route over it and it puts no frontier within reach. | `peerPoints` |
+| **Never idle.** A robot whose local planner has nothing to gain takes the nearest frontier of its own map that lies 6–15 m from a ground robot's trail, else the nearest one whatever its distance from the trails, that is not looked at, spent, off its floor or another robot's. | `selectCoverageTarget` |
+
+Roaming stays local: a path that only follows another robot's trail (gain 0.3
+a ray instead of 1) is still a local path, and the global planner gives a
+target only after the local planner has reported `no_gain` for 1 s.
+
+MGG logs each ground target when it is taken, `coverage target (x, y):`
+followed by `frontier` or `frontier outside the band`, and why it ended:
+`coverage target (x, y) ended:` followed by `arrived`, `stalled near it, given
+up`, `stalled on the way, released`, `stalled beside a robot, released`,
+`another robot's, released` or `no longer a frontier`. Every
+`coverage_progress` event carries `select_ms`, the cost of the last 1 Hz
+selection with its trail route. After a search that offered nothing it also
+carries `refused`: how many frontiers were another robot's (`claimed`), in a
+cell already looked at (`looked`), beside a spot where a target ended
+(`spent`), or off the robot's floor (`level`).
+
+`configs/3robot_subt_hangar.yaml` (two Bunkers and a Scout Mini, no drone) is
+the short fleet trial for these rules; score it with
+`tools/subt_ground_score.py`.
+
 ### Peer separation while driving
 
 Endpoint reservations do not reserve the corridor between two endpoints, and
