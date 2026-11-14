@@ -1120,6 +1120,24 @@ the goal as well as below it. A robot whose body touches a wall may leave along 
 centre-line-checked link to the nearest roadmap vertex; that link serves only the
 current route and is never stored, shared or reused.
 
+A ground robot is guided home over the ground the fleet has driven: every
+robot's trail (a point every 2 m, with its height) joined into one graph. Three
+rules keep that route drivable:
+
+- Trail points are joined only on one level (within 1.5 m in height), so the
+  route never jumps between floors that lie one above the other.
+- The route never passes through a no-go zone. Where a zone lies across the only
+  trail, MGG answers `BLOCKED` ("the route enters a no-go zone") instead of a
+  route its local planner would refuse; with another driven way round, it takes
+  that.
+- A Navigate or Return Home whose planner has reported no way on (blocked, or
+  no target) for 10 s with the robot standing fails, with the planner's reason
+  (`adapters/local_execution.py`, `NO_WAY_ON_S`). Exploration and drones keep
+  the 120 s idle timeout.
+
+`tools/subt_home_bench.py` measures Return Home from nine places of the SubT
+world ([exploration score](exploration-score.md)).
+
 **Departure first (older MGG only).** MGG at the exploration v2 lane head
 never answers `DEPARTURE_FIRST`: a robot with no room to turn backs out under
 its local planner, and `PlanObjective` answers only `SUCCEEDED`,

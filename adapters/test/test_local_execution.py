@@ -1128,3 +1128,65 @@ def test_turn_on_the_spot_that_never_turns_fails(local_rig):
     assert bridge.pub_cmd.publish.call_args[0][0].angular.z == -0.6
     executor.tick(time.monotonic() + 20)
     assert bridge.nav_status == "failed" and not executor.active
+
+
+def test_a_route_whose_planner_has_no_way_on_fails_after_ten_seconds(local_rig):
+    """fleet6-base-r1 (2026-11-14): a robot standing in a no-go zone on its way
+    home, and one boxed in, each stood out the 120 s idle timeout while the
+    planner reported blocked in every cycle."""
+    bridge, executor, _ = local_rig
+    begin(local_rig)
+    start = executor.last_activity
+    # A blocked spell that passes (a prefix being replanned) is no failure.
+    for i in range(1, 9):
+        executor.on_status(status(executor, i, "blocked"))
+        executor.tick(start + i)
+    executor.on_status(status(executor, 9, "moving"))
+    executor.tick(start + 9)
+    for i in range(10, 19):
+        executor.on_status(status(executor, i, "blocked"))
+        executor.tick(start + i)
+    assert executor.active
+    # Nor is waiting for the map, or standing while the robot still moves.
+    bridge._local_motion_sample.return_value = ((1.0, 0.0), 0.0, 0.0)
+    executor.tick(start + 19)
+    for i in range(20, 29):
+        executor.on_status(status(executor, i, "waiting_for_map"))
+        executor.tick(start + i)
+    assert executor.active
+    # No target to plan to for ten seconds: failed, with guidance's reason.
+    executor.on_guidance(
+        NS(
+            session_id=executor.session_id,
+            sequence_id=1,
+            kind=0,
+            reason="objective route; the route enters a no-go zone",
+        )
+    )
+    for i in range(29, 38):
+        executor.on_status(status(executor, i, "no_local_target"))
+        executor.tick(start + i)
+    assert executor.active
+    executor.tick(start + 38)
+    assert not executor.active and bridge.nav_status == "failed"
+    assert executor.reason == (
+        "no way on for 10 s: checked (objective route; the route enters a no-go zone)"
+    )
+
+
+def test_exploring_and_flying_keep_the_idle_timeout(local_rig):
+    bridge, executor, _ = local_rig
+    begin(local_rig, "EXPLORE")
+    start = executor.last_activity
+    for i in range(1, 60):
+        executor.on_status(status(executor, i, "blocked"))
+        executor.tick(start + i)
+    assert executor.active
+    executor.end("test")
+    bridge.robot_type = "drone"
+    begin(local_rig)
+    start = executor.last_activity
+    for i in range(1, 60):
+        executor.on_status(status(executor, i, "blocked"))
+        executor.tick(start + i)
+    assert executor.active
