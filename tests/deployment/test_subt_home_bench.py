@@ -50,3 +50,17 @@ def test_a_trial_drives_the_route_pose_by_pose_and_then_goes_home():
     assert command[command.index("--archive-wait") + 1] == "0"
     replaced = bench.trial_command("stem", "x", 0.1, ["--render", "dri"])
     assert replaced[-2:] == ["--render", "dri"]
+
+
+def test_the_three_robot_home_scenario_stands_in_the_fleets_first_slots():
+    """configs/3robot_subt_home.yaml: the same platforms, slots and departure
+    as the first three robots of the fleet scenario."""
+    three = yaml.safe_load((bench.REPO / "configs/3robot_subt_home.yaml").read_text())
+    fleet = yaml.safe_load((bench.REPO / "configs/6robot_subt_drone.yaml").read_text())
+    assert three["world"] == fleet["world"] == "subt_finals"
+    assert three["fleet"]["robot_count"] == 3
+    assert three["fleet"]["odometry"] == "drift"
+    assert three["fleet"]["departure"] == fleet["fleet"]["departure"]
+    assert three["fleet"]["robot_types"] == {"robot_2": "scout_mini"}
+    for robot, pose in three["map"]["start_poses"].items():
+        assert pose == fleet["map"]["start_poses"][robot]
