@@ -38,7 +38,8 @@ def test_every_location_names_a_route_it_fits_and_a_scenario_that_exists():
 
 def test_a_trial_drives_the_route_pose_by_pose_and_then_goes_home():
     command = bench.trial_command("stem", "home-stem", 0.1, None)
-    assert command[:3] == ["flock", "/tmp/swarmdeck-sim.lock", bench.sys.executable]
+    assert command[0].endswith("tools/sim_slot.sh")
+    assert command[1:4] == [bench.sys.executable, "-u", "tools/sim_trial.py"]
     assert command[command.index("--scenario") + 1] == (
         "configs/1robot_subt_home_bunker.yaml"
     )
