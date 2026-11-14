@@ -13,7 +13,7 @@ from launch.event_handlers import OnProcessExit
 from launch.events import Shutdown
 
 MOLA_MAP_RESOLUTION_M = 0.2
-# GridGraphLocal resolution in mgg_argos/config/bistro.yaml.
+# GridGraphLocal resolution in mgg_ros/config/bistro.yaml.
 LATTICE_RESOLUTION_M = 0.5
 MAX_INITIAL_GROUND_REACH_M = 5.0
 # MGG's global space, in each robot's odom frame. It keeps exploration from
@@ -234,7 +234,7 @@ def generate_launch_description():
     prefix = simulation_robot_prefix(fleet)
     platforms = robot_types(fleet, count, prefix)
     nodes = []
-    params = "/opt/mgg/ros2/src/mgg_argos/config/bistro.yaml"
+    params = "/opt/mgg/ros2/src/mgg_ros/config/bistro.yaml"
     names = [f"{prefix}{i}" for i in range(len(platforms))]
     robot_poses = simulation_robot_poses()
     # Ground planners ignore frontiers owned by aerial peers (lane

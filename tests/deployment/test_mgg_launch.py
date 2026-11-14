@@ -743,7 +743,7 @@ def test_mgg_rejects_a_malformed_tour_flag(launch_module, monkeypatch):
 # no_go_reach_m. That copy must cover the radius plus the largest planning
 # footprint's half-diagonal.
 #
-# MGG's simulation parameters (mgg_argos/config/bistro.yaml at the pinned MGG
+# MGG's simulation parameters (mgg_ros/config/bistro.yaml at the pinned MGG
 # revision): RobotParams.size_extension, added to RobotParams.size (length,
 # width) for the planning box (RobotParams::getPlanningSize, kExtendedBound).
 MGG_SIM_SIZE_EXTENSION_M = 0.05
