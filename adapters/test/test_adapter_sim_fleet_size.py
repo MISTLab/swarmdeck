@@ -28,7 +28,7 @@ def test_dashboard_seven_cannot_leak_in_as_the_default(sim_module):
 
 
 def test_count_is_clamped_to_the_spawnable_fleet(sim_module):
-    assert sim_module.resolve_sim_robot_count(9, "", None) == 5
+    assert sim_module.resolve_sim_robot_count(9, "", None) == 6
     assert sim_module.resolve_sim_robot_count(0, "", None) == 1
 
 

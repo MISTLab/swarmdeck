@@ -118,6 +118,7 @@ from sim_cslam import (
 sys.path.insert(0, str(REPO / "swarmdeck_ros" / "src" / "swarmdeck_sim" / "scenario"))
 from spawn_fleet import (  # noqa: E402
     DEFAULT_ROBOT_PROFILE,
+    MAX_FLEET_ROBOTS,
     ROBOT_PROFILES,
     is_aerial,
     mgg_peer_clearance_m,
@@ -169,7 +170,7 @@ def resolve_sim_robot_count(
             count = int(config_count)
         else:
             count = int(default)
-    return max(1, min(count, 5))
+    return max(1, min(count, MAX_FLEET_ROBOTS))
 
 
 def camera_point_to_map(
