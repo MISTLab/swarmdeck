@@ -872,6 +872,20 @@ critic yet.
   Where the robot has no room to turn it backs out along its own track to the
   first place it can. Known gap: with room to turn but no certifiable turn
   (its nose over a drop) it stands; see `OverADropOnlyBackingOffIsCertified`.
+- **Not moving as commanded:** MGG's map has 0.2 m cells, so a lip under
+  that (5 to 14 cm planks at the foot of SubT's ramp) reads as floor, and the
+  simulated Bunker, a box, cannot push a corner onto one. The local executor
+  compares what the robot was sent (after the fence) with its odometry over
+  2 s; with less than a quarter of the commanded turn and of the commanded
+  travel it gives the path up and reports `LocalPathFeedback` state
+  `BLOCKED` (`adapters/local_execution.py`, `CommandedMotion`). MGG then
+  backs the robot out along its own track, more than its length, and while
+  exploring keeps its paths a body's radius from that spot (the newest 32
+  spots, until the local map resets). An operator's route (Navigate, Return
+  Home) is not held away from them. A way back that does not move the robot
+  either is not tried again. Before, Nav2's progress checker took 20 s,
+  counted no turn, and the same path was planned again: fleet6-base-r1
+  robot_0 stood 16.6 minutes there (2026-11-14).
 - **Standing start:** a lidar does not see the ground just under the robot.
   While the keyframe trajectory shows a ground robot still at its start, cells
   with no ground found in a disk of `hanging_root_edge_length_max` around its

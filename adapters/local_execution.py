@@ -66,9 +66,10 @@ class CommandedMotion:
         self._samples.clear()
 
     def blocked(self, now, linear, angular, x, y, yaw):
-        """Record the command sent now and the pose now; whether the robot
-        made less than BLOCKED_SHARE of the window's commanded turn and of
-        its commanded travel, of whichever it was commanded at all."""
+        """Record the command sent now and the pose now; whether the robot,
+        still sent on, made less than BLOCKED_SHARE of the window's commanded
+        turn and of its commanded travel, of whichever it was commanded at
+        all."""
         samples = self._samples
         if samples and now < samples[-1][0]:
             samples.clear()  # Simulation clock reset.
@@ -91,7 +92,7 @@ class CommandedMotion:
         turned = abs(turn) >= BLOCKED_MIN_TURN_RAD and abs(
             math.remainder(yaw - start[5], math.tau)
         ) >= BLOCKED_SHARE * abs(turn)
-        commanded = (
+        commanded = (linear != 0.0 or angular != 0.0) and (
             abs(travel) >= BLOCKED_MIN_TRAVEL_M or abs(turn) >= BLOCKED_MIN_TURN_RAD
         )
         return commanded and not travelled and not turned
