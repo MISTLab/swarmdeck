@@ -872,6 +872,20 @@ critic yet.
   Where the robot has no room to turn it backs out along its own track to the
   first place it can. Known gap: with room to turn but no certifiable turn
   (its nose over a drop) it stands; see `OverADropOnlyBackingOffIsCertified`.
+- **Driven ground:** ground the robot has driven stays traversable unless
+  something now stands where its body was. MGG sweeps the body, less a map cell
+  each side, turned along the segment, as every other body check is. Swept as
+  a map-aligned box, a Bunker driving along its map's y axis had its length
+  laid across a 1.7 m SubT passage: 0.25 m off the middle its own track read
+  as occupied, so every edge out of its pose and its way back were refused
+  (`fleet6-base-r1`, 2026-11-14; MGG test
+  `BacksOutBesideAWallWhicheverWayTheMapIsTurned`). The single-robot spot
+  configs spawn facing along that passage, so they did not show it.
+- **Boxed in:** a completed local search that admits no edge out of where the
+  robot stands reports `boxed_in` (status reason `…: boxed_in`, `local_plan`
+  event `blocked_cause`), whatever the robot was looking for. It used to
+  report `no_gain` while exploring, which the global planner reads as
+  exhausted ground. Nothing hands over on `boxed_in` yet.
 - **Standing start:** a lidar does not see the ground just under the robot.
   While the keyframe trajectory shows a ground robot still at its start, cells
   with no ground found in a disk of `hanging_root_edge_length_max` around its
