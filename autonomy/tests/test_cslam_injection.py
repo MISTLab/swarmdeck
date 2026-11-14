@@ -548,7 +548,7 @@ def test_phase0_pinned_image_smoke(image):
         'do if test -f "$setup"; then source "$setup"; fi; done; '
         'PYTHONPATH=/app:$PYTHONPATH python3 -c "'
         f"import {', '.join(imports)}; "
-        'from mgg_msgs.msg import ExecutionPathMode"'
+        'from mgg_msgs.msg import Graph"'
     )
     subprocess.run(
         [
