@@ -66,11 +66,20 @@ def test_custom_scenario_mounts_config_and_selects_exact_peers(tmp_path):
     assert str(config) in overlay.read_text()
 
 
-def test_custom_scenario_rejects_more_than_five_peers(tmp_path):
-    config = tmp_path / "six.yaml"
-    config.write_text("fleet:\n  robot_count: 6\n  robot_prefix: robot_\n")
-    with pytest.raises(ValueError, match="at most 5 peers"):
+def test_custom_scenario_rejects_more_than_six_peers(tmp_path):
+    config = tmp_path / "seven.yaml"
+    config.write_text("fleet:\n  robot_count: 7\n  robot_prefix: robot_\n")
+    with pytest.raises(ValueError, match="at most 6 peers"):
         launch.build_spec(arguments("--scenario", str(config)), "test")
+
+
+def test_the_six_robot_scenario_starts_six_peers_and_the_drone():
+    spec = launch.build_spec(arguments("--scenario", "subt_fleet6"), "test")
+    assert spec["robot_names"] == [f"robot_{index}" for index in range(6)]
+    assert spec["robot_platforms"]["robot_5"] == "drone"
+    assert {*(f"peer{index}" for index in range(6)), "drone"}.issubset(
+        spec["services"]
+    )
 
 
 def test_the_drone_scenario_starts_five_peers_and_the_drone():
@@ -215,3 +224,14 @@ def test_the_launcher_knows_every_aerial_platform():
 
     aerial = {name for name, spec in ROBOT_PROFILES.items() if spec.flight is not None}
     assert launch.AERIAL_PLATFORMS == aerial
+
+
+def test_the_launcher_and_the_simulation_hold_the_same_fleet_size():
+    import sys
+
+    sys.path.insert(0, str(REPO / "swarmdeck_ros/src/swarmdeck_sim/scenario"))
+    sys.path.insert(0, str(REPO / "adapters/protocol"))
+    import spawn_fleet
+
+    assert launch.MAX_SIMULATION_PEERS == spawn_fleet.MAX_FLEET_ROBOTS
+    assert len(spawn_fleet.COLORS) == spawn_fleet.MAX_FLEET_ROBOTS

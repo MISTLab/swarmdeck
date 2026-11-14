@@ -483,7 +483,7 @@ services:
       ROS_DOMAIN_ID: "${SWARMDECK_TEST_DOMAIN:-173}"
       FASTRTPS_DEFAULT_PROFILES_FILE: /app/deploy/dds/fastdds_large_data.xml
       SWARMDECK_MISSION_ID: "${SWARMDECK_MISSION_ID:?Set a fresh fleet mission UUID}"
-      SWARMDECK_PEER_NAMES: '${SWARMDECK_PEER_NAMES:-["robot_0","robot_1","robot_2","robot_3"]}'
+      SWARMDECK_PEER_NAMES: "${SWARMDECK_PEER_NAMES:?Set the ordered JSON fleet robot names}"
       SWARMDECK_PEER_INDEX: "0"
       SWARMDECK_USE_SIM_TIME: "true"
       SWARMDECK_CAPTURE_PROVIDER: "${SWARMDECK_CAPTURE_PROVIDER:-unknown}"
@@ -537,6 +537,11 @@ services:
     environment:
       <<: *peer-env
       SWARMDECK_PEER_INDEX: "4"
+  peer5:
+    <<: *peer0
+    environment:
+      <<: *peer-env
+      SWARMDECK_PEER_INDEX: "5"
 
   mapping:
     build:

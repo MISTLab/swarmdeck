@@ -45,7 +45,9 @@ RESET_ROOT = REPO / "sessions" / "simulation-reset"
 ENV_FILE = RESET_ROOT / "deployment.env"
 STATE_ROOT = REPO / "sessions" / "simulation-launch"
 PROJECT_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
-MAX_SIMULATION_PEERS = 5
+# One compose peer service per robot (peer0..peer5); the simulation package's
+# spawn_fleet.MAX_FLEET_ROBOTS is the same number (test_sim_up.py checks).
+MAX_SIMULATION_PEERS = 6
 # Platforms that fly (spawn_fleet's profiles with a FlightSpec). The host has
 # no simulation package to import; server/tests/test_sim_up.py keeps the two
 # in step.
@@ -69,6 +71,7 @@ ALIASES = {
     "4robot_subt_finals": "configs/4robot_subt_finals.yaml",
     "drone_subt": "configs/1drone_subt.yaml",
     "subt_drone": "configs/5robot_subt_drone.yaml",
+    "subt_fleet6": "configs/6robot_subt_drone.yaml",
     "3robot": "configs/3robot.yaml",
     "dev": "configs/3robot.yaml",
 }

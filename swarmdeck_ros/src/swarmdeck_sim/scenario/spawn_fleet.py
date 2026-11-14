@@ -44,12 +44,17 @@ except ImportError:
 odometry_spec = get_odometry_spec
 odometry_types = resolve_odometry_types
 
+# The most robots one simulation holds: deploy/simulation_launch.py's
+# MAX_SIMULATION_PEERS (one compose peer service each) is the same number,
+# and server/tests/test_sim_up.py keeps the two in step.
+MAX_FLEET_ROBOTS = 6
 COLORS = [
     "0.22 0.74 0.97",  # robot_0
     "0.65 0.55 0.98",
     "0.20 0.83 0.60",
     "0.98 0.57 0.18",
     "0.96 0.45 0.71",
+    "0.85 0.85 0.25",
 ]
 # Named hardware robots (and Spot's chassis) keep a stable Gazebo colour.
 IDENTITY_COLORS = {
@@ -771,7 +776,11 @@ def main() -> int:
     cfg = yaml.safe_load(Path(args.config).read_text())
     fleet_cfg = cfg.get("fleet", {})
     configured_count = int(fleet_cfg.get("robot_count", 4))
-    count = configured_count if args.robots is None else max(1, min(args.robots, 5))
+    count = (
+        configured_count
+        if args.robots is None
+        else max(1, min(args.robots, MAX_FLEET_ROBOTS))
+    )
     prefix = fleet_cfg.get("robot_prefix", "robot_")
     starts = cfg.get("map", {}).get("start_poses", {})
     spec = lidar_spec(fleet_cfg, args.lidar_rings)
@@ -779,10 +788,10 @@ def main() -> int:
         f"[spawn] lidar {spec.h_samples} samples/rev ({spec.h_step_deg:.3f} deg), "
         f"{spec.rings} ring(s), {spec.range_max:g} m, {spec.rate:g} Hz"
     )
-    types = robot_types(fleet_cfg, min(count, 5), prefix)
+    types = robot_types(fleet_cfg, min(count, MAX_FLEET_ROBOTS), prefix)
 
     ok = True
-    for i in range(min(count, 5)):
+    for i in range(min(count, MAX_FLEET_ROBOTS)):
         name = f"{prefix}{i}"
         robot = robot_spec(types[i])
         pose = starts.get(name, {"x": i * 3.0, "y": 0.0, "yaw": 0.0})

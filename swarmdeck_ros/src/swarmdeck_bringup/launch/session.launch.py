@@ -247,13 +247,14 @@ def setup(context, *args, **kwargs):
             OSError,
         ):
             pass
-    count = max(1, min(count, 5))
     prefix = cfg.get("fleet", {}).get("robot_prefix", "robot_")
     seed = cfg.get("seed", 20260801)
 
     scenario = REPO / "swarmdeck_ros" / "src" / "swarmdeck_sim" / "scenario"
     sys.path.insert(0, str(scenario))
-    from spawn_fleet import robot_spec, robot_types  # noqa: E402
+    from spawn_fleet import MAX_FLEET_ROBOTS, robot_spec, robot_types  # noqa: E402
+
+    count = max(1, min(count, MAX_FLEET_ROBOTS))
 
     types = robot_types(cfg.get("fleet", {}), count, prefix)
     actions = argos_actions(

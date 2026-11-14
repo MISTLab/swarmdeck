@@ -1,0 +1,91 @@
+# SwarmDeck session config: five ground robots and one drone exploring the
+# DARPA SubT Finals world. The fleet exploration baseline: score a run with
+# tools/subt_ground_score.py (target: half the reachable floor in 20 minutes).
+#
+# Ground mix: three Bunkers and two Scout Minis, no Spot.
+# - Bunker (1.02 x 0.78 m) is the only platform with completed single-robot
+#   SubT runs on the v2 planner (every 1robot_subt_*.yaml): its limits are
+#   the measured ones, so it is the majority.
+# - Scout Mini (0.61 x 0.58 m, turning circle 0.42 m against the Bunker's
+#   0.64 m) is the narrowest platform: two of them measure whether a small
+#   body gets through the small tunnels.
+# - Spot (1.10 x 0.50 m) is the longest body, drives the same 1.5 m/s as the
+#   others in simulation and has no v2 SubT run: it adds an unmeasured
+#   platform without adding reach.
+# tests/deployment/test_fleet6_config.py checks this file.
+name: 6robot_subt_drone
+seed: 20260801
+world: subt_finals
+
+fleet:
+  # As 4robot_subt_finals.yaml: ground robots one at a time through the 3.3 m
+  # gate, the head of the group first (robot_0, robot_1, ..., robot_4). The
+  # drone is airborne at the fleet-wide Explore and leaves at once.
+  departure: {clearance_m: 5.0, timeout_s: 30.0, interval_s: 30.0}
+  robot_count: 6
+  robot_prefix: robot_
+  robot_type: bunker
+  robot_types:
+    robot_2: scout_mini
+    robot_3: scout_mini
+    robot_5: drone
+  floodlight: true
+  # Every robot, the drone included, as the single-robot baseline trials
+  # (tools/sim_trial.py --odometry drift): this scenario measures planning
+  # and coordination, not the estimator.
+  odometry: drift
+  lidar:
+    profile: os1_32
+  drone:
+    # MGG plans the drone: its aerial local planner's path, flown by
+    # swarmdeck_sim's drone_path_follower. (The default, ego, is the old path.)
+    planner: mgg
+    ego_commands: ordered
+    pad_exclusion_enabled: true
+    # No automatic return or landing, and an infinite battery: the drone
+    # flies until it is told to return home.
+    no_plan_return_s: 1000000000
+    no_plan_land_s: 1000000000
+    ego_down_land_s: 1000000000
+    battery:
+      flight_time_s: 1000000000
+      auto_relaunch: true
+
+map:
+  # The staging hangar: x -20 (back wall) to -10.5 (front wall, with the
+  # 3.3 m gate at y = 0), walls at y = +-5.5. Two columns lined up with the
+  # gate and facing the tunnel (+x), as 4robot_subt_finals.yaml, with the
+  # fifth ground robot behind the left column. The Scout Minis stand in the
+  # second row: the smaller body is the one nearest the drone's pad.
+  start_poses:
+    robot_0: {x: -14.5, y: 1.0, z: 0.15, yaw: 0.0}
+    robot_1: {x: -14.5, y: -1.0, z: 0.15, yaw: 0.0}
+    robot_2: {x: -16.5, y: 1.0, z: 0.15, yaw: 0.0}
+    robot_3: {x: -16.5, y: -1.0, z: 0.15, yaw: 0.0}
+    robot_4: {x: -18.5, y: 1.0, z: 0.15, yaw: 0.0}
+    # The drone's pad, as 5robot_subt_drone.yaml: 2.0 m from the back wall,
+    # 2.5 m from the side wall, facing the gate at (-10.5, 0), and its
+    # take-off radius (1.755 m) clear of every ground robot's body.
+    robot_5: {x: -18.0, y: -3.0, z: 0.05, yaw: 0.3805}
+
+alerts:
+  unattended_threshold_s: 45
+  nav_failure: true
+  adapter_disconnect: true
+
+video:
+  width: 640
+  height: 480
+  fps: 15
+
+recording:
+  enabled: true
+  output_dir: sessions
+
+simulation:
+  # Unlimited range, no bandwidth cap: this scenario measures planning, not
+  # comms.
+  mesh:
+    range: unlimited
+    cap_bandwidth: false
+    base_station: {position: [-18.0, 0.0, 0.15]}

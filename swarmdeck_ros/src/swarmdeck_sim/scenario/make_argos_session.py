@@ -60,6 +60,7 @@ from indoor_geometry import place_targets  # noqa: E402
 from make_argos_world import collision_path, target_classes  # noqa: E402
 from mesh_config import mesh_config  # noqa: E402
 from spawn_fleet import (  # noqa: E402
+    MAX_FLEET_ROBOTS,
     lidar_spec,
     odometry_spec,
     odometry_types,
@@ -370,7 +371,7 @@ def generate_argos_xml(
     cfg = yaml.safe_load(config_path.read_text())
     fleet_cfg = cfg.get("fleet", {}) or {}
     count = int(fleet_cfg.get("robot_count", 4)) if robot_count is None else robot_count
-    count = max(1, min(count, 5))
+    count = max(1, min(count, MAX_FLEET_ROBOTS))
     prefix = fleet_cfg.get("robot_prefix", "robot_")
     seed = int(cfg.get("seed", 20260801))
     starts = (cfg.get("map", {}) or {}).get("start_poses", {}) or {}

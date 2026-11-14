@@ -230,7 +230,7 @@ def generate_launch_description():
     with open(os.environ.get("SWARMDECK_CONFIG", "/app/configs/4robot.yaml")) as stream:
         config = yaml.safe_load(stream)
     fleet = config["fleet"]
-    count = int(os.environ.get("SWARMDECK_ROBOT_COUNT") or fleet.get("robot_count", 4))
+    count = int(os.environ.get("SWARMDECK_ROBOT_COUNT") or fleet["robot_count"])
     prefix = simulation_robot_prefix(fleet)
     platforms = robot_types(fleet, count, prefix)
     nodes = []

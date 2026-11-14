@@ -1,0 +1,121 @@
+"""configs/6robot_subt_drone.yaml: five ground robots and the MGG-planned
+drone, standing in the SubT staging hangar in their departure order."""
+
+import itertools
+import math
+from pathlib import Path
+
+import pytest
+import yaml
+
+from adapters.drone_config import DroneConfig
+from adapters.landing_ground import takeoff_clearance_radius
+from swarmdeck_protocol.odometry import resolve_odometry_types
+from swarmdeck_ros.src.swarmdeck_sim.scenario.spawn_fleet import (
+    MAX_FLEET_ROBOTS,
+    robot_spec,
+    robot_types,
+)
+from swarmdeck_server.fleet.departure import departure_order
+
+REPO = Path(__file__).parents[2]
+# The staging hangar (configs/4robot_subt_finals.yaml): back wall, front
+# wall with the gate, side walls.
+BACK_X, FRONT_X, SIDE_Y = -20.0, -10.5, 5.5
+DRONE = "robot_5"
+
+
+@pytest.fixture(scope="module")
+def config():
+    return yaml.safe_load((REPO / "configs/6robot_subt_drone.yaml").read_text())
+
+
+@pytest.fixture(scope="module")
+def platforms(config):
+    fleet = config["fleet"]
+    count = fleet["robot_count"]
+    names = [f"{fleet['robot_prefix']}{index}" for index in range(count)]
+    return dict(zip(names, robot_types(fleet, count, fleet["robot_prefix"])))
+
+
+def half_diagonal(platform):
+    spec = robot_spec(platform)
+    return math.hypot(spec.length, spec.width) / 2
+
+
+def test_the_fleet_is_five_ground_robots_and_one_drone(config, platforms):
+    assert config["world"] == "subt_finals"
+    assert config["fleet"]["robot_count"] == MAX_FLEET_ROBOTS == 6
+    assert platforms[DRONE] == "drone"
+    ground = sorted(p for robot, p in platforms.items() if robot != DRONE)
+    assert ground == ["bunker", "bunker", "bunker", "scout_mini", "scout_mini"]
+    assert set(config["map"]["start_poses"]) == set(platforms)
+
+
+def test_every_robot_runs_drift_odometry_over_an_unlimited_mesh(config):
+    fleet = config["fleet"]
+    assert set(resolve_odometry_types(fleet, 6, fleet["robot_prefix"])) == {"drift"}
+    mesh = config["simulation"]["mesh"]
+    assert (mesh["range"], mesh["cap_bandwidth"]) == ("unlimited", False)
+
+
+def test_mgg_plans_the_drone_and_its_battery_never_ends(config):
+    spec = robot_spec("drone")
+    drone = DroneConfig.from_session(
+        config["fleet"], spec.flight, spec.footprint_radius, spec.base_height
+    )
+    assert drone.planner == "mgg"
+    block = config["fleet"]["drone"]
+    # Twenty minutes of exploring and the Home phase are far inside these.
+    assert block["battery"]["flight_time_s"] >= 1e9
+    for wait in ("no_plan_return_s", "no_plan_land_s", "ego_down_land_s"):
+        assert block[wait] >= 1e9
+
+
+def test_every_body_stands_inside_the_hangar_clear_of_the_others(config, platforms):
+    poses = config["map"]["start_poses"]
+    for robot, pose in poses.items():
+        reach = half_diagonal(platforms[robot])
+        assert pose["x"] - reach > BACK_X, robot
+        assert pose["x"] + reach < FRONT_X, robot
+        assert abs(pose["y"]) + reach < SIDE_Y, robot
+    ground = [robot for robot in poses if robot != DRONE]
+    for a, b in itertools.combinations(ground, 2):
+        gap = math.hypot(poses[a]["x"] - poses[b]["x"], poses[a]["y"] - poses[b]["y"])
+        # Each can turn on the spot without touching its neighbour.
+        assert gap > half_diagonal(platforms[a]) + half_diagonal(platforms[b]), (a, b)
+
+
+def test_the_pad_keeps_the_take_off_radius_clear(config, platforms):
+    poses = config["map"]["start_poses"]
+    pad = poses[DRONE]
+    spec = robot_spec("drone")
+    flight = DroneConfig.from_session(
+        config["fleet"], spec.flight, spec.footprint_radius, spec.base_height
+    )
+    radius = takeoff_clearance_radius(
+        flight.takeoff_height_m, flight.base_height_m + spec.lidar_z
+    )
+    assert pad["x"] - BACK_X > radius
+    assert SIDE_Y - abs(pad["y"]) > radius
+    assert pad["yaw"] == pytest.approx(
+        math.atan2(0.0 - pad["y"], FRONT_X - pad["x"]), abs=1e-3
+    )
+    for robot, pose in poses.items():
+        if robot == DRONE:
+            continue
+        gap = math.hypot(pose["x"] - pad["x"], pose["y"] - pad["y"])
+        assert gap - half_diagonal(platforms[robot]) > radius, robot
+
+
+def test_ground_robots_leave_from_the_gate_backwards(config):
+    """The fleet-wide Explore releases the head of the group first: nobody
+    is released with a parked robot between it and the gate in its column."""
+    poses = config["map"]["start_poses"]
+    ground = {robot: pose for robot, pose in poses.items() if robot != DRONE}
+    order = departure_order(ground)
+    assert order == [f"robot_{index}" for index in range(5)]
+    for rank, robot in enumerate(order):
+        for later in order[rank + 1 :]:
+            same_column = abs(ground[later]["y"] - ground[robot]["y"]) < 0.5
+            assert not (same_column and ground[later]["x"] > ground[robot]["x"])
