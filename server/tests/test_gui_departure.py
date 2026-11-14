@@ -416,3 +416,39 @@ def test_departure_order_uses_only_queued_robots_mean_heading(fleet):
     # robot_1 and robot_3 before robot_0. The queued group faces north.
     assert queues == [["robot_0", "robot_1", "robot_2", "robot_3"]]
     assert events[-1][1]["queued"] == queues[0]
+
+
+def test_departures_are_spaced_on_the_clock_the_robots_report(fleet, monkeypatch):
+    # A simulation at half real time: every state report carries the robot's
+    # clock (simulated time), which advances half as fast as the server's.
+    registry, _, _, _ = fleet
+    now, released = [0.0], []
+
+    def report_clocks():
+        for robot_id in registry.robots:
+            registry.update_state(
+                {"robot_id": robot_id, "clock_ns": int(now[0] * 0.5e9)}
+            )
+
+    async def sleep(seconds):
+        now[0] += seconds
+        report_clocks()
+
+    async def release(order, send_explore, pose_of, **kwargs):
+        async def timed(robot_id):
+            released.append((robot_id, now[0]))
+            return await send_explore(robot_id)
+
+        return await release_in_turn(
+            order, timed, pose_of, clock=lambda: now[0], sleep=sleep, **kwargs
+        )
+
+    monkeypatch.setattr(state, "release_in_turn", release)
+    report_clocks()
+    start_and_finish()
+    # interval_s is 30: thirty simulated seconds, sixty of the server's (to
+    # within one 0.25 s poll: the reported clock is whole nanoseconds).
+    assert [robot for robot, _ in released] == [f"robot_{i}" for i in range(4)]
+    assert [at for _, at in released] == pytest.approx(
+        [i * 60.0 for i in range(4)], abs=0.25
+    )

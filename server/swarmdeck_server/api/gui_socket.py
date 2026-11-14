@@ -403,6 +403,11 @@ async def _handle_gui_message(msg: dict[str, Any], source: Any = None) -> None:
                             clearance_m=clearance_m,
                             timeout_s=float(departure.get("timeout_s", 30.0)),
                             interval_s=float(departure.get("interval_s", 0.0)),
+                            robot_clock=lambda robot_id: (
+                                state.registry.robots[robot_id].clock_s
+                                if robot_id in state.registry.robots
+                                else None
+                            ),
                         )
                     else:
                         undelivered = [

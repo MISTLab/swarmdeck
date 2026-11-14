@@ -70,10 +70,15 @@ async def release_in_turn(
     interval_s: float = 0.0,
     poll_s: float = 0.25,
     clock: Callable[[], float] = time.monotonic,
+    robot_clock: Callable[[str], float | None] = lambda robot: None,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> list[str]:
     """Release each robot once the one before it has cleared the start, and
     no sooner than `interval_s` after it.
+
+    The interval and the timeout count seconds on the released robot's own
+    clock (`robot_clock`: simulated seconds in a simulation, however fast it
+    runs), and on the server's `clock` while that robot reports none.
 
     Returns the robots the release did not reach. A robot that was not reached,
     or that does not move, holds the next one back only until the timeout
@@ -88,12 +93,17 @@ async def release_in_turn(
             undelivered.append(robot)
         if index + 1 == len(order) or not delivered:
             continue
-        released_at = clock()
-        deadline = released_at + max(timeout_s, interval_s)
-        earliest = released_at + interval_s
-        while clock() < deadline:
+        released_at, robot_released_at = clock(), robot_clock(robot)
+
+        def waited_s() -> float:
+            now = robot_clock(robot)
+            if now is None or robot_released_at is None:
+                return clock() - released_at
+            return now - robot_released_at
+
+        while (waited := waited_s()) < max(timeout_s, interval_s):
             if (
-                clock() >= earliest
+                waited >= interval_s
                 and displacement_m(origin, pose_of(robot)) >= clearance_m
             ):
                 break

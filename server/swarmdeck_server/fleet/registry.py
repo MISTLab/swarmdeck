@@ -113,6 +113,17 @@ class Robot:
         return (time.monotonic() - self.last_seen) < OFFLINE_AFTER_S
 
     @property
+    def clock_s(self) -> float | None:
+        """The robot's own clock in seconds (simulated time in simulation),
+        or None when it has not reported one within the offline limit."""
+        if (
+            self.clock_ns is None
+            or time.monotonic() - self.clock_received_at >= OFFLINE_AFTER_S
+        ):
+            return None
+        return self.clock_ns * 1e-9
+
+    @property
     def reports_stopped(self) -> bool:
         """Whether the last reported state is what a robot reports after a stop."""
         return (

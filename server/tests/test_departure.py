@@ -38,9 +38,17 @@ def test_displacement_tolerates_missing_poses():
 
 
 def run_release(
-    order, moves, *, reached=lambda robot: True, timeout_s=30.0, interval_s=0.0
+    order,
+    moves,
+    *,
+    reached=lambda robot: True,
+    timeout_s=30.0,
+    interval_s=0.0,
+    robot_clock=None,
 ):
-    """Drive release_in_turn on a fake clock. `moves` is metres per second."""
+    """Drive release_in_turn on a fake clock. `moves` is metres per second;
+    `robot_clock(robot, now)` is the clock that robot reports at server time
+    `now`, or None."""
     now = [0.0]
     released: list[tuple[str, float]] = []
     start: dict[str, float] = {}
@@ -72,6 +80,11 @@ def run_release(
             poll_s=0.5,
             clock=lambda: now[0],
             sleep=sleep,
+            **(
+                {"robot_clock": lambda robot: robot_clock(robot, now[0])}
+                if robot_clock
+                else {}
+            ),
         )
     )
     return released, undelivered
@@ -99,6 +112,29 @@ def test_the_interval_does_not_shorten_the_wait_for_clearance():
 
 def test_a_robot_that_does_not_move_holds_the_rest_only_until_the_timeout():
     released, _ = run_release(["a", "b"], {"a": 0.0}, timeout_s=30.0)
+    assert released == [("a", 0.0), ("b", 30.0)]
+
+
+def test_the_interval_and_the_timeout_count_the_released_robots_own_clock():
+    # A simulation at half real time: each robot reports simulated seconds,
+    # which pass half as fast as the server's. Thirty seconds of interval or
+    # timeout are thirty simulated seconds, so sixty of the server's.
+    half = lambda robot, now: 1000.0 + 0.5 * now  # noqa: E731
+    released, _ = run_release(
+        ["a", "b", "c"], {"a": 2.0, "b": 2.0}, interval_s=30.0, robot_clock=half
+    )
+    assert released == [("a", 0.0), ("b", 60.0), ("c", 120.0)]
+    released, _ = run_release(["a", "b"], {"a": 0.0}, timeout_s=30.0, robot_clock=half)
+    assert released == [("a", 0.0), ("b", 60.0)]
+
+
+def test_a_robot_that_reports_no_clock_is_timed_on_the_servers():
+    # Robot a stops reporting 10 s after its release: the wait falls back to
+    # the server's seconds since that release, and still ends.
+    silent = lambda robot, now: 0.5 * now if now < 10.0 else None  # noqa: E731
+    released, _ = run_release(
+        ["a", "b"], {"a": 2.0}, interval_s=30.0, robot_clock=silent
+    )
     assert released == [("a", 0.0), ("b", 30.0)]
 
 
