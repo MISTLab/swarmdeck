@@ -521,6 +521,33 @@ def test_the_sensor_rates_divide_the_tick_rate(tree):
     )
 
 
+@pytest.mark.parametrize("modalities", ["rgb,depth", "rgb", "none", "depth"])
+def test_the_camera_renders_only_the_modalities_asked_for(monkeypatch, modalities):
+    """A trial that uses neither video nor detections drops the camera; the
+    lidar, which is what the planners read, is the same either way."""
+    default = ElementTree.fromstring(mas.generate_argos_xml(CONFIG))
+    assert {
+        block.find("./sensors/photorealistic_camera").get("modalities")
+        for block in controllers(default).values()
+    } == {"rgb,depth"}
+    monkeypatch.setattr(mas, "CAMERA_MODALITIES", modalities)
+    if modalities == "depth":
+        with pytest.raises(ValueError, match="SWARMDECK_CAMERA_MODALITIES"):
+            mas.generate_argos_xml(CONFIG)
+        return
+    asked = ElementTree.fromstring(mas.generate_argos_xml(CONFIG))
+    for robot, block in controllers(asked).items():
+        camera = block.find("./sensors/photorealistic_camera")
+        if modalities == "none":
+            assert camera is None
+        else:
+            assert camera.get("modalities") == modalities
+        lidar = block.find("./sensors/photorealistic_lidar")
+        assert lidar.attrib == (
+            controllers(default)[robot].find("./sensors/photorealistic_lidar").attrib
+        )
+
+
 def test_the_same_config_renders_the_same_bytes():
     """The world is regenerated on every launch; a run that cannot be repeated
     is not a baseline (NFR-5)."""

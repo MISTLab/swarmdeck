@@ -261,6 +261,9 @@ services:
       # Render cost scales with this; 640,480 gives a photometric estimator
       # something to track where 320,240 of a sparse scene does not.
       SWARMDECK_CAMERA_RESOLUTION: "${SWARMDECK_CAMERA_RESOLUTION:-320,240}"
+      # "rgb", or "none" for no camera, in trials that use neither video nor
+      # detections: the planners read the lidar (configs/README-simspeed.md).
+      SWARMDECK_CAMERA_MODALITIES: "${SWARMDECK_CAMERA_MODALITIES:-rgb,depth}"
       SWARMDECK_ESTIMATOR_CHANNELS: "${SWARMDECK_ESTIMATOR_CHANNELS:-imu,lidar,wheels}"
       BACKEND_HOST: server
       BACKEND_PORT: "8080"

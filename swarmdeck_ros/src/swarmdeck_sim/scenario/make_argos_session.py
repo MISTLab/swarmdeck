@@ -150,6 +150,12 @@ CAMERA_RESOLUTION = tuple(
     int(v) for v in os.environ.get("SWARMDECK_CAMERA_RESOLUTION", "320,240").split(",")
 )
 CAMERA_FOV_DEG = 60.0
+# What the camera renders: "rgb,depth" (the default), "rgb", or "none" for no
+# camera at all. Nothing that plans reads the camera (the planners take the
+# lidar): RGB is the dashboard video and the detector's input, depth places a
+# detection or a camera click. A trial that uses neither can drop them.
+# SWARMDECK_CAMERA_MODALITIES=none
+CAMERA_MODALITIES = os.environ.get("SWARMDECK_CAMERA_MODALITIES", "rgb,depth")
 
 # Ultra-Fusion's lidar-inertial modes register on the vertical structure of the
 # cloud. A planar scan has none, so a fleet configured with one produces an
@@ -292,15 +298,21 @@ def controller_block(
             else []
         ),
         f"{indent}                          framerate_divider={_attr(_divider(lidar.rate))} />",
-        f'{indent}    <photorealistic_camera implementation="default" medium="pr"',
-        f'{indent}                           anchor="origin"',
-        f"{indent}                           position={_attr(_vec(spec.camera_x, 0.0, camera_z))}",
-        f'{indent}                           orientation="0,0,0"',
-        f"{indent}                           resolution={_attr(_vec(*CAMERA_RESOLUTION))}",
-        f"{indent}                           fov={_attr(_fmt(CAMERA_FOV_DEG))}",
-        f'{indent}                           near="0.05" far="40"',
-        f'{indent}                           modalities="rgb,depth"',
-        f"{indent}                           framerate_divider={_attr(_divider(CAMERA_HZ))} />",
+        *(
+            [
+                f'{indent}    <photorealistic_camera implementation="default" medium="pr"',
+                f'{indent}                           anchor="origin"',
+                f"{indent}                           position={_attr(_vec(spec.camera_x, 0.0, camera_z))}",
+                f'{indent}                           orientation="0,0,0"',
+                f"{indent}                           resolution={_attr(_vec(*CAMERA_RESOLUTION))}",
+                f"{indent}                           fov={_attr(_fmt(CAMERA_FOV_DEG))}",
+                f'{indent}                           near="0.05" far="40"',
+                f"{indent}                           modalities={_attr(CAMERA_MODALITIES)}",
+                f"{indent}                           framerate_divider={_attr(_divider(CAMERA_HZ))} />",
+            ]
+            if CAMERA_MODALITIES != "none"
+            else []
+        ),
         f'{indent}    <imu implementation="default"',
         f'{indent}         gyro_noise_std_dev="0.002" accel_noise_std_dev="0.02"',
         f'{indent}         gyro_bias_walk_std_dev="0.0002" accel_bias_walk_std_dev="0.002" />',
@@ -385,6 +397,11 @@ def generate_argos_xml(
         world_name(cfg)
     )
 
+    if CAMERA_MODALITIES not in ("rgb,depth", "rgb", "none"):
+        raise ValueError(
+            'SWARMDECK_CAMERA_MODALITIES must be "rgb,depth", "rgb" or "none", '
+            f"not {CAMERA_MODALITIES!r}"
+        )
     lidar = lidar_spec(fleet_cfg)
     if (
         not math.isfinite(lidar.rate)
