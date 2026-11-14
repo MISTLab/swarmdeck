@@ -1,0 +1,41 @@
+# One Bunker in the SubT Finals world, parked in a hangar slot of the
+# fleet (robot_0's slot of 6robot_subt_drone.yaml): the Return Home bench
+# (tools/subt_home_bench.py) drives it out along a recorded route and
+# sends it home.
+name: 1robot_subt_home_bunker
+seed: 20260801
+world: subt_finals
+
+fleet:
+  robot_count: 1
+  robot_prefix: robot_
+  robot_type: bunker
+  floodlight: true
+  odometry: fast_livo2
+  lidar:
+    profile: os1_32
+
+map:
+  start_poses:
+    robot_0: {x: -14.5, y: 1.0, z: 0.15, yaw: 0.0}
+
+alerts:
+  unattended_threshold_s: 45
+  nav_failure: true
+  adapter_disconnect: true
+
+video:
+  width: 640
+  height: 480
+  fps: 15
+
+recording:
+  enabled: true
+  output_dir: sessions
+
+simulation:
+  # C8 spelling; the mesh medium reads it as unlimited range, no bandwidth cap.
+  mesh:
+    range: unlimited
+    cap_bandwidth: false
+    base_station: {position: [-18.0, 0.0, 0.15]}
