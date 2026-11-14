@@ -1,0 +1,47 @@
+# SwarmDeck session config: the MGG-planned drone alone in the DARPA SubT
+# Finals world, on the pad it has in 6robot_subt_drone.yaml. The single-drone
+# bench for exploration and Return Home (tools/sim_trial.py --home, scored
+# with tools/drone_flight_score.py); 1drone_subt.yaml is the EGO flight check.
+name: 1drone_subt_mgg
+seed: 20260801
+world: subt_finals
+
+fleet:
+  robot_count: 1
+  robot_prefix: robot_
+  robot_type: drone
+  floodlight: true
+  # The drone has no wheels for Fast-LIVO2's wheel channel.
+  odometry: drift
+  lidar:
+    profile: os1_32
+  drone:
+    planner: mgg
+    ego_commands: ordered
+    pad_exclusion_enabled: true
+    # As 6robot_subt_drone.yaml: no automatic return or landing, an infinite
+    # battery; the drone flies until it is told to return home.
+    no_plan_return_s: 1000000000
+    no_plan_land_s: 1000000000
+    ego_down_land_s: 1000000000
+    battery:
+      flight_time_s: 1000000000
+      auto_relaunch: true
+
+map:
+  start_poses:
+    robot_0: {x: -18.0, y: -3.0, z: 0.05, yaw: 0.3805}
+
+alerts:
+  unattended_threshold_s: 45
+  nav_failure: true
+  adapter_disconnect: true
+
+video:
+  width: 640
+  height: 480
+  fps: 15
+
+recording:
+  enabled: true
+  output_dir: sessions
