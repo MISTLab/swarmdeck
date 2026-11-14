@@ -7,8 +7,8 @@ usage: python3 tools/subt_spot_bench.py run [--spots rock,ramp] [--runs 5]
 
 ``run`` drives ``tools/sim_trial.py`` of this checkout once per spot and round
 (round-robin, so every spot sees the same machine conditions), each trial
-under ``flock /tmp/swarmdeck-sim.lock`` so other users of the simulator can
-take the lock between trials. A spot is ``configs/1robot_subt_spot_<spot>.yaml``;
+through ``tools/sim_slot.sh``, which waits for a free simulation slot and
+releases it between trials. A spot is ``configs/1robot_subt_spot_<spot>.yaml``;
 the robot spawns a short drive before the stall (``map.start_poses``, level
 floor) and is driven in with a Navigate goal to ``spot.hazard`` (x, y, yaw:
 the stalled robot's pose; sim_trial ``--drive-to``), so it arrives with a
@@ -67,7 +67,6 @@ from tools import subt_ground_score as gt
 from tools.sim_trial import read_trajectory
 
 SPOT_PREFIX = "1robot_subt_spot_"
-LOCK = "/tmp/swarmdeck-sim.lock"
 TRIAL_ARGS = [
     "--render",
     "gpu",
@@ -424,7 +423,8 @@ def run_trials(a, extra):
             if (run / "outcome.json").exists():
                 print(f"{label}: done before, kept", flush=True)
                 continue
-            command = ["flock", LOCK, sys.executable, "-u", "tools/sim_trial.py"]
+            command = [str(REPO / "tools" / "sim_slot.sh"), sys.executable, "-u"]
+            command += ["tools/sim_trial.py"]
             command += ["run", "--scenario", f"configs/{SPOT_PREFIX}{spot}.yaml"]
             command += ["--minutes", f"{a.minutes:g}", "--label", label]
             command += extra or TRIAL_ARGS

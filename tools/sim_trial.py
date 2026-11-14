@@ -68,6 +68,7 @@ except ModuleNotFoundError:  # Run as tools/sim_trial.py from a checkout.
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
+from deploy import sim_slot  # noqa: E402
 from adapters.exploration_telemetry import EVENT_PREFIX, parse_event_line
 from adapters.drone_diagnostics import (  # noqa: E402
     WALL_REFUSAL_PREFIX,
@@ -1953,7 +1954,11 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("--keep-stack", action="store_true")
     run.add_argument("--label")
     run.add_argument("--run-dir", help="default: sessions/sim-trials/<label>")
-    run.add_argument("--server-url", default="http://127.0.0.1:8080")
+    run.add_argument(
+        "--server-url",
+        default=sim_slot.server_url(sim_slot.sim_slot()),
+        help="default: the server of this SWARMDECK_SIM_SLOT",
+    )
     run.add_argument("--mapping-image", default=MAPPING_IMAGE)
     again = commands.add_parser("analyze", help="recompute the metrics of saved runs")
     again.add_argument("runs", nargs="+", type=Path)

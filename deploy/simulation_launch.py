@@ -37,11 +37,17 @@ except ImportError:  # Direct execution from deploy/.
         validate_domain,
         write_deployment_env,
     )
+try:
+    from . import sim_slot
+except ImportError:  # Direct execution from deploy/.
+    import sim_slot  # type: ignore[no-redef]
 
 
 REPO = Path(__file__).resolve().parents[1]
 COMPOSE = REPO / "deploy" / "compose"
-RESET_ROOT = REPO / "sessions" / "simulation-reset"
+# One stack per slot (sim_slot.py): its ports and its reset directory.
+SIM_SLOT = sim_slot.sim_slot()
+RESET_ROOT = REPO / "sessions" / sim_slot.reset_directory_name(SIM_SLOT)
 ENV_FILE = RESET_ROOT / "deployment.env"
 STATE_ROOT = REPO / "sessions" / "simulation-launch"
 PROJECT_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
@@ -303,6 +309,11 @@ def compose_files(render: str) -> list[Path]:
     elif render in {"dri", "intel", "amd"}:
         files.append(COMPOSE / "docker-compose.dri.yml")
     if host_network_requested():
+        if SIM_SLOT:
+            raise ValueError(
+                "SWARMDECK_HOST_NETWORK shares the host's ports and ROS graph: "
+                "it runs in slot 0 only"
+            )
         files.append(COMPOSE / "docker-compose.hostnet.yml")
     return files
 
@@ -359,6 +370,7 @@ def process_environment(
             "http://duck_detector:8091" if "duck_detector" in spec["services"] else ""
         ),
     )
+    environment.update(sim_slot.compose_environment(SIM_SLOT))
     if epoch:
         environment.update(
             SWARMDECK_MISSION_ID=epoch["SWARMDECK_MISSION_ID"],
@@ -568,7 +580,7 @@ def start_supervisor(spec: dict, environment: dict[str, str]) -> None:
         "--expected-robots",
         str(spec["robot_count"]),
         "--server-url",
-        environment.get("SWARMDECK_RESET_SERVER_URL", "http://127.0.0.1:8080"),
+        environment.get("SWARMDECK_RESET_SERVER_URL", sim_slot.server_url(SIM_SLOT)),
     ]
     for compose_file in spec["compose_files"]:
         arguments.extend(("--compose-file", compose_file))
