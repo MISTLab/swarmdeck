@@ -1134,6 +1134,10 @@ rules keep that route drivable:
   no target) for 10 s with the robot standing fails, with the planner's reason
   (`adapters/local_execution.py`, `NO_WAY_ON_S`). Exploration and drones keep
   the 120 s idle timeout.
+- The goal of a ground robot's Return Home follows the home keyframe: once a
+  map correction has moved it 0.1 m in the planning frame, the route is
+  continued to where it is now (`MggObjectivePlanning._follow_home`), so the
+  robot ends where the map places home, not where odometry drifted to.
 
 `tools/subt_home_bench.py` measures Return Home from nine places of the SubT
 world ([exploration score](exploration-score.md)).
