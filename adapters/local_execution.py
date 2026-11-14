@@ -61,6 +61,8 @@ class CommandedMotion:
 
     def __init__(self):
         self._samples = collections.deque()
+        # The last judged window: metres and radians sent, metres and radians made.
+        self.window = (0.0, 0.0, 0.0, 0.0)
 
     def clear(self):
         self._samples.clear()
@@ -86,12 +88,13 @@ class CommandedMotion:
             travel += previous[1] * elapsed
             turn += previous[2] * elapsed
             previous = sample
-        travelled = abs(travel) >= BLOCKED_MIN_TRAVEL_M and math.hypot(
-            x - start[3], y - start[4]
-        ) >= BLOCKED_SHARE * abs(travel)
-        turned = abs(turn) >= BLOCKED_MIN_TURN_RAD and abs(
-            math.remainder(yaw - start[5], math.tau)
-        ) >= BLOCKED_SHARE * abs(turn)
+        moved = math.hypot(x - start[3], y - start[4])
+        yawed = abs(math.remainder(yaw - start[5], math.tau))
+        self.window = (travel, turn, moved, yawed)
+        travelled = (
+            abs(travel) >= BLOCKED_MIN_TRAVEL_M and moved >= BLOCKED_SHARE * abs(travel)
+        )
+        turned = abs(turn) >= BLOCKED_MIN_TURN_RAD and yawed >= BLOCKED_SHARE * abs(turn)
         commanded = (linear != 0.0 or angular != 0.0) and (
             abs(travel) >= BLOCKED_MIN_TRAVEL_M or abs(turn) >= BLOCKED_MIN_TURN_RAD
         )
@@ -888,6 +891,12 @@ class LocalPathExecutor:
             activity_now, linear, angular, at["x"], at["y"], at["yaw"]
         ):
             return False
+        travel, turn, moved, yawed = self._motion.window
+        self.bridge.node.get_logger().warn(
+            f"[{self.bridge.id}] {BLOCKED_REASON}: sent {travel:+.2f} m and "
+            f"{turn:+.2f} rad in {BLOCKED_WINDOW_S:.0f} s, made {moved:.2f} m and "
+            f"{yawed:.2f} rad at ({at['x']:.2f}, {at['y']:.2f})"
+        )
         self._motion.clear()
         self._splice("broken", path, BLOCKED_REASON)
         self._report(path, "BLOCKED")
