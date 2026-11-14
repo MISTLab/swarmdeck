@@ -134,26 +134,54 @@ Missing `IL3_EVIDENCE` skips the opt-in test and is not an acceptance pass.
 
 ## SubT Finals ground-truth score
 
-`tools/subt_ground_score.py` scores ground robots in world `subt_finals`
-against the collision mesh, independent of any map the stack built. It reads
+`tools/subt_ground_score.py` scores a fleet in world `subt_finals` against the
+collision mesh, independent of any map the stack built. It reads
 `RUN/recorder/trajectory.csv` (or `RUN/trajectory.csv`) from the exploration
 start in the required `RUN/start.json` (`exploration_start_sim_s`, else
-`sim_s`; its drones are left out), else a legacy single-robot run's
-`cmd.jsonl` `gt` rows (robot_0, wall clock) from the first row:
+`sim_s`) to the exploration's end in `RUN/end.json`, else a legacy
+single-robot run's `cmd.jsonl` `gt` rows (robot_0, wall clock) from the first
+row:
 
 ```bash
 python3 tools/subt_ground_score.py sessions/sim-trials/LABEL OLD_RUN \
-  --minutes 15 --json /tmp/subt-score.json
+  --minutes 20 --json /tmp/subt-score.json
 ```
 
-- Coverage: fleet union of reachable floor (0.5 m columns, >= 1 m headroom,
-  4-connected to the hangar start with <= 0.3 m steps, wall-crossings cut)
-  seen within `--range` (10 m) planar line of sight; total and at each whole
-  minute from that start.
-- Per robot: distance, moving share (>= 0.1 m/s over a 1 s interpolated
-  window), mean moving speed, share of moving time >= 1.4 m/s, reverse share
-  (against yaw), direction flips/min (>= 0.3 m/s), share of distance during
-  first stays in 2 m cells, longest stay within 0.5 m, minimum z.
+The six-robot scenario is `configs/6robot_subt_drone.yaml` (alias
+`subt_fleet6`: three Bunkers, two Scout Minis and the MGG-planned drone; the
+simulation holds at most six robots), and the target is half the reachable
+floor in 20 minutes:
+
+```bash
+python3 tools/sim_trial.py run --scenario configs/6robot_subt_drone.yaml \
+  --odometry drift --minutes 20 --home 600 --label LABEL
+```
+
+- Coverage: the union, over every robot (a drone sees the floor from the
+  point under it by the same rule), of reachable floor (0.5 m columns, >= 1 m
+  headroom, 4-connected to the hangar start with <= 0.3 m steps,
+  wall-crossings cut) seen within `--range` (10 m) planar line of sight;
+  total and at each whole minute, and the same for the ground robots alone.
+- Per robot: the floor it saw, the floor it saw first (its contribution) and
+  the share of its coverage another robot had seen before it; distance,
+  moving share (>= 0.1 m/s over a 1 s interpolated window), mean moving
+  speed, share of moving time >= 1.4 m/s, reverse share (against yaw),
+  direction flips/min (>= 0.3 m/s), share of distance during first stays in
+  2 m cells, longest stay within 0.5 m, minimum z; stall seconds (stays of
+  >= 30 s within 0.5 m, each listed with its place); tips (ground-truth tilt
+  >= 25°, one per 2 s burst); seconds stopped (< 0.05 m/s) within 3 m of
+  another robot after leaving its start; the adapter's peer yields and
+  departure-priority waits from `RUN/logs/*-sim-1.log`.
+- Duplicate exploration: for each ordered pair, the metres A drove within 3 m
+  of where B had been more than 30 s earlier, outside the hangar and the
+  first tunnel (`SHARED_STEM`: x < 19.5, -8.5 <= y < 5.5, up to the first
+  junction).
+- Home phase (`tools/sim_trial.py --home SECONDS`, after the exploration
+  window and apart from it): every robot gets the dashboard's Return Home;
+  per robot, whether it ended within 1.0 m of its start pose (a drone landed
+  on its pad), the time it took, the distance driven against the straight
+  line and its trail distance home at the command, blocked seconds and peer
+  yields, and the navigation failure it last reported if it did not arrive.
 - `--minutes N` compares runs of different length over the same window from
   the start.
 - Mesh: `--mesh`, else `$SWARMDECK_SUBT_FINALS_DIR`, else the argos3 checkout

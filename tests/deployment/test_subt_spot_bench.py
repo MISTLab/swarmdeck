@@ -27,7 +27,7 @@ def test_only_stays_of_thirty_seconds_count_as_stall():
     # a stay runs from 0.5 m before a stop to 0.5 m after it: at 1 m/s a
     # 28 s stop is a 29 s stay, a 40 s stop a 41 s one
     t, xy = stops([(10, 1.0), (40, 0.0), (10, 1.0), (28, 0.0), (10, 1.0), (60, 0.0)])
-    spans = bench.stall_intervals(t, xy)
+    spans = gt.stall_intervals(t, xy)
     assert len(spans) == 2, "the 28 s stop is not a stall"
     (a0, b0), (a1, b1) = spans
     assert a0 == pytest.approx(9.5, abs=0.15) and b0 == pytest.approx(50.5, abs=0.15)
@@ -37,11 +37,11 @@ def test_only_stays_of_thirty_seconds_count_as_stall():
 def test_overlapping_stays_merge_and_a_creep_out_of_the_radius_splits_them():
     # 35 s still, 0.4 m creep (inside the radius), 35 s still: one stall
     t, xy = stops([(35, 0.0), (4, 0.1), (35, 0.0)])
-    spans = bench.stall_intervals(t, xy)
+    spans = gt.stall_intervals(t, xy)
     assert len(spans) == 1 and spans[0][1] - spans[0][0] == pytest.approx(t[-1])
     # with a 1.2 m creep it is two stalls, 2 s of the creep between them
     t, xy = stops([(35, 0.0), (12, 0.1), (35, 0.0)])
-    (a0, b0), (a1, b1) = bench.stall_intervals(t, xy)
+    (a0, b0), (a1, b1) = gt.stall_intervals(t, xy)
     assert a0 == 0.0 and b1 == pytest.approx(t[-1])
     assert a1 - b0 == pytest.approx(2.0, abs=0.3)
 
@@ -54,11 +54,11 @@ def test_a_stall_during_the_drive_in_counts_toward_the_spot_run():
     rows.append((50.0, "robot_1", 0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
     st, sxy = bench.scored_track(rows, "robot_0", 100.0, 60.0, drive_sent_s=20.0)
     assert st[0] == pytest.approx(-80.0) and st[-1] == pytest.approx(60.0, abs=0.1)
-    [(a, b)] = bench.stall_intervals(st, sxy)
+    [(a, b)] = gt.stall_intervals(st, sxy)
     assert a == pytest.approx(-70.5, abs=0.15) and b == pytest.approx(0.5, abs=0.15)
     # Without a drive-in only the exploration window is scored: no stall.
     st, sxy = bench.scored_track(rows, "robot_0", 100.0, 60.0)
-    assert st[0] >= 0 and bench.stall_intervals(st, sxy) == []
+    assert st[0] >= 0 and gt.stall_intervals(st, sxy) == []
 
 
 def floor_raster(cells):

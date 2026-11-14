@@ -77,7 +77,6 @@ TRIAL_ARGS = [
     "cslam",
     "--no-record-replay",
 ]
-STALL_S = 30.0
 NEAR_M = 2.0  # entered / passed radius
 LEFT_M = 5.0
 TIP_BURST_S = 2.0  # the adapter repeats its tip line every ~0.5 s while past the limit
@@ -90,30 +89,6 @@ STEPS = [(dj, di) for dj in (-1, 0, 1) for di in (-1, 0, 1) if dj or di]
 
 
 # ----------------------------------------------------------------- pure logic
-
-
-def stall_intervals(t, xy, radius=gt.STUCK_RADIUS_M, min_s=STALL_S):
-    """Merged ``(start, end)`` times covered by stays of at least ``min_s``:
-    a sample and the samples after it up to the first one farther than
-    ``radius`` from it."""
-    n, spans = len(t), []
-    for a in range(n):
-        if t[-1] - t[a] < min_s:
-            break
-        k, block = a + 1, 32
-        while k < n:
-            out = np.hypot(*(xy[k : k + block] - xy[a]).T) > radius
-            if out.any():
-                k += int(out.argmax())
-                break
-            k, block = k + block, block * 2
-        end = float(t[min(k, n) - 1])
-        if end - t[a] >= min_s:
-            if spans and t[a] <= spans[-1][1]:
-                spans[-1][1] = max(spans[-1][1], end)
-            else:
-                spans.append([float(t[a]), end])
-    return [tuple(s) for s in spans]
 
 
 def scored_track(rows, robot, t0, window, drive_sent_s=None):
@@ -236,7 +211,7 @@ def score(run: Path, floor, minutes=None) -> dict:
     # A spot run's drive-in is scored with it: its stays count as stall.
     drive = start.get("drive_in") or {}
     stall_t, stall_xy = scored_track(rows, robot, t0, window, drive.get("sent_sim_s"))
-    stalls = stall_intervals(stall_t, stall_xy)
+    stalls = gt.stall_intervals(stall_t, stall_xy)
     motion = base["robots"][robot]
     lines = []
     for log in sorted((run / "logs").glob("*-sim-1.log")):

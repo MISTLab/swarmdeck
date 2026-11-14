@@ -8,27 +8,59 @@ Each run is read from ``RUN_DIR/recorder/trajectory.csv`` (or the copy
 ``tools/sim_trial.py`` leaves in ``RUN_DIR/trajectory.csv``): world ground
 truth of every robot on the simulated clock, which needs ``RUN_DIR/start.json``:
 time starts at its exploration start (``exploration_start_sim_s``, else
-``sim_s``) and its ``drones`` are left out; this scores ground robots. A
-legacy single-robot run without a trajectory is read from the ``gt`` rows of
-``RUN_DIR/cmd.jsonl`` (robot_0, about 1.7 Hz, on the **wall** clock ``w``),
-starting at its first row. ``--minutes N`` keeps the first N minutes, so runs
-of different lengths compare over the same window.
+``sim_s``) and its ``drones`` are the robots that fly. The exploration ends
+at ``RUN_DIR/end.json``'s ``sim_s`` (the Home phase after it is scored
+apart); ``--minutes N`` keeps the first N minutes, so runs of different
+lengths compare over the same window. A legacy single-robot run without a
+trajectory is read from the ``gt`` rows of ``RUN_DIR/cmd.jsonl`` (robot_0,
+about 1.7 Hz, on the **wall** clock ``w``), starting at its first row.
 
-Coverage (fleet union): the fraction of the world's reachable floor seen
-within ``--range`` metres line of sight. Ground truth comes from the collision
-mesh, rasterised into 0.5 m columns (a vertical ray through every cell centre,
-done by binning triangles): floor = upward surface (normal z > 0.7) with >= 1 m
-headroom, kept only where 4-connected to the start (-14.5, 0) with <= 0.3 m
-steps and not crossed by a steep surface. A pose sees a floor cell when every
-cell sampled on the straight segment between their centres, its own included,
-is reachable floor. The world has no cell with two reachable levels, so line of
-sight is planar; z is not used (as in the earlier scratch scoring).
+Coverage (headline: the union of every robot, drones included; the union of
+the ground robots is reported too): the fraction of the world's reachable
+floor seen within ``--range`` metres line of sight. Ground truth comes from
+the collision mesh, rasterised into 0.5 m columns (a vertical ray through
+every cell centre, done by binning triangles): floor = upward surface (normal
+z > 0.7) with >= 1 m headroom, kept only where 4-connected to the start
+(-14.5, 0) with <= 0.3 m steps and not crossed by a steep surface. A pose sees
+a floor cell when every cell sampled on the straight segment between their
+centres, its own included, is reachable floor. The world has no cell with two
+reachable levels, so line of sight is planar and z is not used: a drone sees
+the floor from the point on the ground under it, by the same rule.
 
-Motion (per robot, from ground-truth differencing): distance, moving share
-(speed >= 0.1 m/s), mean speed while moving, share of moving time at >= 1.4
-m/s, reverse share (velocity against the yaw heading), direction flips per
-minute, share of distance driven onto 2 m cells not visited before, the
-longest stay within 0.5 m of one spot, and the minimum z.
+Per robot:
+- coverage: the floor it saw (cover%), the floor it saw before any other
+  robot (first%, its contribution: these add up to the union) and the share
+  of its own coverage that another robot had seen before it (seen%);
+- motion, from ground-truth differencing: distance, moving share (speed >=
+  0.1 m/s), mean speed while moving, share of moving time at >= 1.4 m/s,
+  reverse share (velocity against the yaw heading), direction flips per
+  minute, share of distance driven onto 2 m cells not visited before, the
+  longest stay within 0.5 m of one spot, and the minimum z;
+- stall seconds: the time covered by stays of at least 30 s within 0.5 m,
+  each listed with its place (a ground robot waiting its turn to leave the
+  hangar counts: it starts at 0 s at its start pose);
+- tips (ground robots): the times its ground-truth tilt, the larger of
+  |roll| and |pitch|, reached 25 degrees; samples within 2 s are one tip;
+- blocked seconds (ground robots): the time, after it first got 1 m from its
+  start, that it stood (< 0.05 m/s) within 3 m of another robot, by robot;
+- the adapter's peer stops, when ``RUN_DIR/logs/*-sim-1.log`` is there: the
+  routes it cancelled as a peer yield or a departure-priority wait.
+
+Duplicate exploration, for each ordered pair (A, B): the metres A drove
+within 3 m of where B had been more than 30 s earlier (A = B: its own path
+again). The hangar and the first tunnel, which every robot has to drive, do
+not count: SHARED_STEM is the box x < 19.5, -8.5 <= y < 5.5, from the hangar's
+back wall to the first junction (the cross tunnel at x = 20).
+
+Home phase (``RUN_DIR/home.json``, written by ``tools/sim_trial.py --home``),
+per robot from the Return Home command to the phase's end: whether it ended
+within 1.0 m of where the recording first saw it (its start pose; a drone also
+within 0.2 m of its pad's height: landed), the time until it got there for
+good, the distance it drove against the straight line and its trail distance
+home at the command (the shortest way back along its own track, track points
+within 2 m joined), its blocked seconds and peer stops, and, if it did not
+arrive, the navigation failure its adapter last reported
+(``RUN_DIR/robot_states.jsonl``).
 
 Requirements: numpy; building the ground truth also needs trimesh and scipy
 (``pip install numpy scipy trimesh``). The mesh is ``--mesh`` (the .glb, or the
@@ -42,12 +74,14 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import heapq
 import json
 import math
 import os
 import sys
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 
@@ -55,7 +89,7 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from tools.sim_trial import read_trajectory  # noqa: E402
+from tools.sim_trial import metrics, read_trajectory  # noqa: E402
 
 MESH_NAME = "finals_prize_round_world_01.collision.glb"
 MESH_ENV = "SWARMDECK_SUBT_FINALS_DIR"
@@ -103,6 +137,24 @@ FLIP_MPS = 0.3  # direction flips count only decisive travel, as on Nav2's comma
 NEW_CELL_M = 2.0
 STUCK_RADIUS_M = 0.5
 MINUTE_SLACK_S = 1.0  # a minute mark within a sample spacing of the end counts
+
+# Fleet. The operator's target is half the reachable floor in 20 minutes.
+TARGET_PCT = 50.0
+STALL_S = 30.0  # a stay within STUCK_RADIUS_M at least this long is a stall
+TIP_DEG, TIP_GAP_S = 25.0, 2.0  # the tilt safety limit; one tip per burst
+NEAR_M = 3.0  # near another robot, or near where it has been
+EARLIER_S = 30.0  # ...this long before: following closer is driving together
+STOPPED_MPS = 0.05
+LEFT_START_M = 1.0
+# The hangar and the first tunnel, which every robot has to drive, as
+# (x0, x1, y0, y1): from behind the hangar's back wall (x = -20) to just
+# short of the first junction (the cross tunnel at x = 20), across the
+# hangar (y +-5.5) and the tunnel's bend to y = -8 before the junction.
+SHARED_STEM = (-21.0, 19.5, -8.5, 5.5)
+# Home phase.
+HOME_M = 1.0
+LANDED_M = 0.2
+TRAIL_SPACING_M, TRAIL_LINK_M = 1.0, 2.0
 
 
 def default_mesh() -> Path:
@@ -326,31 +378,49 @@ def visible(floor, i, j, rays):
     return rj[-1, vis], ri[-1, vis]
 
 
-def explore(samples, floor, range_m):
-    """``(times, counts, explored)``: the explored cell count after each of
-    the time-sorted ``(t, x, y)`` samples, and the final explored mask."""
+def first_seen(samples, floor, range_m):
+    """When each floor cell was first seen from the time-sorted ``(t, x, y)``
+    samples (inf: never). A pose off the floor sees nothing."""
     ny, nx = floor.shape
     rays = view_rays(range_m)
-    explored = np.zeros_like(floor, dtype=bool)
-    seen = set()
-    counts = np.zeros(len(samples), dtype=int)
-    total = 0
-    for n, (_, x, y) in enumerate(samples):
+    seen = np.full(floor.shape, np.inf)
+    visited = set()
+    for t, x, y in samples:
         i, j = cell_of(x, y)
-        if (i, j) not in seen and 0 <= i < nx and 0 <= j < ny:
-            seen.add((i, j))
+        if (i, j) not in visited and 0 <= i < nx and 0 <= j < ny:
+            visited.add((i, j))
             rj, ri = visible(floor, i, j, rays)
-            explored[rj, ri] = True
-            total = int(explored.sum())
-        counts[n] = total
-    return np.asarray(samples)[:, 0], counts, explored
+            seen[rj, ri] = np.minimum(seen[rj, ri], t)
+    return seen
 
 
-def minute_marks(times, counts, duration_s):
-    """Explored cell count at each whole minute from 0 to the end."""
+def minute_marks(seen, duration_s):
+    """The cells seen (``first_seen`` times) by each whole minute from 0 to
+    the end."""
     marks = np.arange(0, math.floor((duration_s + MINUTE_SLACK_S) / 60) + 1) * 60.0
-    k = np.searchsorted(times, marks, side="right") - 1
-    return [int(counts[i]) if i >= 0 else 0 for i in k]
+    times = np.sort(seen[np.isfinite(seen)])
+    return [int(n) for n in np.searchsorted(times, marks, side="right")]
+
+
+def coverage_shares(seen):
+    """Per robot, from every robot's ``first_seen`` times: the cells it saw
+    (``cells``), those it saw before every other robot (``first``; a tie goes
+    to the first name, so these add up to the union) and those another robot
+    had seen before it (``already_seen``)."""
+    robots = sorted(seen)
+    stack = np.stack([seen[robot] for robot in robots])
+    first = stack.argmin(0)
+    shares = {}
+    for k, robot in enumerate(robots):
+        own = np.isfinite(stack[k])
+        others = np.delete(stack, k, axis=0)
+        earlier = others.min(0) < stack[k] if len(others) else np.zeros_like(own)
+        shares[robot] = {
+            "cells": int(own.sum()),
+            "first": int((own & (first == k)).sum()),
+            "already_seen": int((own & earlier).sum()),
+        }
+    return shares
 
 
 # ---------------------------------------------------------------------- motion
@@ -456,19 +526,356 @@ def motion(track):
     }
 
 
+# ----------------------------------------------------------------------- fleet
+
+
+def stall_intervals(t, xy, radius=STUCK_RADIUS_M, min_s=STALL_S):
+    """Merged ``(start, end)`` times covered by stays of at least ``min_s``:
+    a sample and the samples after it up to the first one farther than
+    ``radius`` from it."""
+    n, spans = len(t), []
+    for a in range(n):
+        if t[-1] - t[a] < min_s:
+            break
+        k, block = a + 1, 32
+        while k < n:
+            out = np.hypot(*(xy[k : k + block] - xy[a]).T) > radius
+            if out.any():
+                k += int(out.argmax())
+                break
+            k, block = k + block, block * 2
+        end = float(t[min(k, n) - 1])
+        if end - t[a] >= min_s:
+            if spans and t[a] <= spans[-1][1]:
+                spans[-1][1] = max(spans[-1][1], end)
+            else:
+                spans.append([float(t[a]), end])
+    return [tuple(s) for s in spans]
+
+
+def tips(track):
+    """``(t, x, y, peak degrees)`` of each time the track's tilt, the larger
+    of |roll| and |pitch|, reached TIP_DEG; samples within TIP_GAP_S of the
+    last one are the same tip. A track without roll and pitch has none."""
+    tilt = np.degrees(np.fmax(np.abs(track[:, 5]), np.abs(track[:, 6])))
+    events = []
+    for k in np.flatnonzero(np.nan_to_num(tilt) >= TIP_DEG):
+        t = float(track[k, 0])
+        if events and t - events[-1][4] <= TIP_GAP_S:
+            events[-1][3] = max(events[-1][3], float(tilt[k]))
+            events[-1][4] = t
+        else:
+            events.append([t, float(track[k, 1]), float(track[k, 2]), float(tilt[k]), t])
+    return [tuple(event[:4]) for event in events]
+
+
+def cells_of(xy):
+    """``(i, j, inside)`` of the raster cells holding the points."""
+    i = np.floor((xy[:, 0] - X0) / RES).astype(int)
+    j = np.floor((xy[:, 1] - Y0) / RES).astype(int)
+    return i, j, (i >= 0) & (i < NX) & (j >= 0) & (j < NY)
+
+
+def in_stem(xy):
+    x0, x1, y0, y1 = SHARED_STEM
+    return (xy[:, 0] >= x0) & (xy[:, 0] < x1) & (xy[:, 1] >= y0) & (xy[:, 1] < y1)
+
+
+def earliest_near(track, radius=NEAR_M):
+    """(NY, NX): the earliest time the track was in a cell within ``radius``
+    of each raster cell (inf: never)."""
+    i, j, inside = cells_of(track[:, 1:3])
+    at = np.full((NY, NX), np.inf)
+    np.minimum.at(at, (j[inside], i[inside]), track[inside, 0])
+    near = np.full_like(at, np.inf)
+    r = int(np.ceil(radius / RES))
+    for dj in range(-r, r + 1):
+        for di in range(-r, r + 1):
+            if (di * di + dj * dj) * RES**2 > radius**2:
+                continue
+            source = at[max(0, -dj) : NY - max(0, dj), max(0, -di) : NX - max(0, di)]
+            target = near[max(0, dj) : NY - max(0, -dj), max(0, di) : NX - max(0, -di)]
+            np.minimum(target, source, out=target)
+    return near
+
+
+def redriven_m(track, near):
+    """The metres of ``track`` driven outside SHARED_STEM onto cells that
+    ``near`` (a track's ``earliest_near``) reached more than EARLIER_S
+    earlier."""
+    if len(track) < 2:
+        return 0.0
+    t, xy = track[1:, 0], track[1:, 1:3]
+    step = np.hypot(*np.diff(track[:, 1:3], axis=0).T)
+    i, j, inside = cells_of(xy)
+    counted = inside & (np.diff(track[:, 0]) <= MAX_GAP_S) & ~in_stem(xy)
+    again = np.zeros(len(step), bool)
+    again[counted] = near[j[counted], i[counted]] <= t[counted] - EARLIER_S
+    return float(step[again].sum())
+
+
+def left_start_s(track):
+    """When the track first got LEFT_START_M from its first sample (None:
+    never)."""
+    away = np.hypot(*(track[:, 1:3] - track[0, 1:3]).T) > LEFT_START_M
+    return float(track[away.argmax(), 0]) if away.any() else None
+
+
+def stopped_near(track, others, since):
+    """``(seconds, {robot: seconds})``: the time from ``since`` that the
+    track stood (< STOPPED_MPS) within NEAR_M of any other robot, and of each
+    (positions at the same time; a robot is near only while it is recorded).
+    ``since`` None (it never left its start) counts nothing."""
+    if since is None:
+        return 0.0, {}
+    t, xy = track[:, 0], track[:, 1:3]
+    speed = np.hypot(*window_velocity(t, xy).T)
+    dt = np.r_[np.diff(t), 0.0]
+    stood = (dt <= MAX_GAP_S) & (np.nan_to_num(speed, nan=np.inf) < STOPPED_MPS)
+    stood &= t >= since
+    anyone, by = np.zeros(len(t), bool), {}
+    for robot, other in others.items():
+        ot = other[:, 0]
+        gap = np.hypot(
+            np.interp(t, ot, other[:, 1]) - xy[:, 0],
+            np.interp(t, ot, other[:, 2]) - xy[:, 1],
+        )
+        near = (gap <= NEAR_M) & (t >= ot[0]) & (t <= ot[-1])
+        anyone |= near
+        seconds = float(dt[stood & near].sum())
+        if seconds:
+            by[robot] = round(seconds, 1)
+    return float(dt[stood & anyone].sum()), by
+
+
+def adapter_peer_stops(run: Path, clock_pairs, t0, begin, end):
+    """Per robot, the routes its adapter cancelled as a peer yield or a
+    departure-priority wait between ``begin`` and ``end`` (s from the
+    origin ``t0``), from ``RUN_DIR/logs/*-sim-1.log``; None without the log
+    or the recorder's clock."""
+    logs = sorted((run / "logs").glob("*-sim-1.log"))
+    if not logs or not clock_pairs:
+        return None
+    to_sim = metrics.wall_to_sim(clock_pairs)
+    timed = []
+    for log in logs:
+        for line in log.read_text(errors="replace").splitlines():
+            if "cancelling the route as" not in line:
+                continue
+            wall = metrics.log_wall_s(line)
+            if wall is not None and begin <= to_sim(wall) - t0 <= end:
+                timed.append((wall, line))
+    return metrics.adapter_events(timed)
+
+
+def fleet_robot(robot, track, others, is_drone, share, total, peer_stops):
+    """One robot's row: motion, coverage shares, stalls, tips, blocking."""
+    t, xy = track[:, 0], track[:, 1:3]
+    row = motion(track)
+    stalls = stall_intervals(t, xy)
+    left = left_start_s(track)
+    row.update(
+        kind="drone" if is_drone else "ground",
+        coverage_pct=round(100 * share["cells"] / total, 2),
+        first_seen_pct=round(100 * share["first"] / total, 2),
+        already_seen_pct=(
+            round(100 * share["already_seen"] / share["cells"], 1)
+            if share["cells"]
+            else None
+        ),
+        left_start_s=None if left is None else round(left, 1),
+        stall_s=round(sum(b - a for a, b in stalls), 1),
+        stalls=[
+            {
+                "start_s": round(a, 1),
+                "end_s": round(b, 1),
+                "x": round(float(xy[np.searchsorted(t, a), 0]), 1),
+                "y": round(float(xy[np.searchsorted(t, a), 1]), 1),
+            }
+            for a, b in stalls
+        ],
+    )
+    if is_drone:
+        row.update(tips=None, tip_events=[], blocked_s=None, blocked_by_s={})
+    else:
+        events = tips(track)
+        blocked, by = stopped_near(track, others, left)
+        row.update(
+            tips=len(events),
+            tip_events=[
+                {"t_s": round(s, 1), "x": round(x, 1), "y": round(y, 1), "deg": round(d)}
+                for s, x, y, d in events
+            ],
+            blocked_s=round(blocked, 1),
+            blocked_by_s=by,
+        )
+    if peer_stops is None:
+        row.update(yields=None, priority_waits=None)
+    else:
+        counts = peer_stops.get(robot, {})
+        row.update(
+            yields=counts.get("yields", 0),
+            priority_waits=counts.get("priority_waits", 0),
+        )
+    return row
+
+
+# ------------------------------------------------------------------------ home
+
+
+def trail_distance(xy, spacing=TRAIL_SPACING_M, link_m=TRAIL_LINK_M):
+    """The shortest way from the track's last point back to its first along
+    the track itself: its points every ``spacing`` m, each joined to the next
+    and to every other point within ``link_m`` (a loop is not driven twice)."""
+    keep = [0]
+    for k in range(1, len(xy)):
+        if math.dist(xy[k], xy[keep[-1]]) >= spacing:
+            keep.append(k)
+    if keep[-1] != len(xy) - 1:
+        keep.append(len(xy) - 1)
+    points = np.asarray(xy, dtype=float)[keep]
+    n = len(points)
+    gaps = np.hypot(*(points[:, None, :] - points[None, :, :]).transpose(2, 0, 1))
+    linked = gaps <= link_m
+    index = np.arange(n - 1)
+    linked[index, index + 1] = linked[index + 1, index] = True
+    best = np.full(n, np.inf)
+    best[n - 1] = 0.0
+    queue = [(0.0, n - 1)]
+    while queue:
+        d, a = heapq.heappop(queue)
+        if a == 0:
+            return float(d)
+        if d > best[a]:
+            continue
+        for b in np.flatnonzero(linked[a]):
+            nd = d + gaps[a, b]
+            if nd < best[b]:
+                best[b] = nd
+                heapq.heappush(queue, (float(nd), int(b)))
+    return float(best[0])
+
+
+def last_states(run: Path, sim_s):
+    """Each robot's last ``robot_states.jsonl`` record up to ``sim_s``."""
+    states = {}
+    path = run / "robot_states.jsonl"
+    if not path.exists():
+        return states
+    with path.open() as stream:
+        for line in stream:
+            try:
+                record = json.loads(line)
+                if float(record["sim_s"]) <= sim_s:
+                    states[record["robot_id"]] = record
+            except (ValueError, KeyError, TypeError):
+                continue
+    return states
+
+
+def home_failure(state):
+    """Why a robot is not home, from its last fleet state."""
+    if not state:
+        return "no state recorded"
+    flight = (state.get("flight") or {}).get("state")
+    status = f"nav_status {state.get('nav_status')}" + (
+        f", flight {flight}" if flight else ""
+    )
+    reason = state.get("nav_failure_reason")
+    return f"{reason} ({status})" if reason else status
+
+
+def score_home(run: Path, recording):
+    """The Home phase of a run, per robot, or None without ``home.json``."""
+    path = run / "home.json"
+    if not path.exists():
+        return None
+    phase = json.loads(path.read_text())
+    begin = float(phase["command_sim_s"]) - recording.t0
+    end = float(phase["end_sim_s"]) - recording.t0
+    states = last_states(run, float(phase["end_sim_s"]))
+    peer_stops = adapter_peer_stops(
+        run, recording.clock_pairs, recording.t0, begin, end
+    )
+    during = {
+        robot: track[(track[:, 0] >= begin) & (track[:, 0] <= end)]
+        for robot, track in recording.tracks.items()
+    }
+    during = {robot: track for robot, track in during.items() if len(track)}
+    robots = {}
+    for robot, track in during.items():
+        hx, hy, hz = recording.home[robot]
+        full = recording.tracks[robot]
+        before = full[full[:, 0] <= begin]
+        if not len(before):
+            before = track[:1]
+        gap = np.hypot(track[:, 1] - hx, track[:, 2] - hy)
+        home = gap <= HOME_M
+        if robot in recording.drones:
+            home &= track[:, 3] <= hz + LANDED_M
+        reached = bool(home[-1])
+        arrived = (
+            float(track[len(home) - int(np.argmax(~home[::-1])), 0])
+            if reached and not home.all()
+            else float(track[0, 0])
+        )
+        others = {peer: other for peer, other in during.items() if peer != robot}
+        blocked, by = stopped_near(track, others, begin)
+        counts = None if peer_stops is None else peer_stops.get(robot, {})
+        robots[robot] = {
+            "kind": "drone" if robot in recording.drones else "ground",
+            "reached": reached,
+            "time_s": round(arrived - begin, 1) if reached else None,
+            "end_distance_m": round(float(gap[-1]), 2),
+            "driven_m": round(float(np.hypot(*np.diff(track[:, 1:3], axis=0).T).sum()), 1),
+            "straight_m": round(math.dist(before[-1, 1:3], (hx, hy)), 1),
+            "trail_m": round(trail_distance(before[:, 1:3]), 1),
+            "blocked_s": round(blocked, 1),
+            "blocked_by_s": by,
+            "yields": None if counts is None else counts.get("yields", 0),
+            "failure": None if reached else home_failure(states.get(robot)),
+        }
+    return {
+        "command_s": round(begin, 1),
+        "duration_s": round(end - begin, 1),
+        "timeout_s": phase.get("timeout_s"),
+        "ended": phase.get("ended"),
+        "reached": sum(row["reached"] for row in robots.values()),
+        "robots": robots,
+    }
+
+
 # ----------------------------------------------------------------------- input
 
 
-def read_tracks(run: Path):
-    """``(tracks, source, clock, origin, excluded)``: robot -> time-sorted
-    ``(t, x, y, z, yaw)`` array with t from the scoring origin, and that
-    origin. A sim_trial run starts at its exploration start in ``start.json``
-    (``exploration_start_sim_s``, after drone take-off; runs from before that
-    field have only ``sim_s``, the parked fleet's clock just before the GUI
-    start), both on the recorder's simulated clock; samples before it are
-    dropped. A legacy run starts at its first gt row (cmdrec started right
-    after Explore)."""
-    tracks, excluded = {}, []
+class Recording(NamedTuple):
+    """A run's ground truth. ``tracks``: robot -> time-sorted ``(t, x, y, z,
+    yaw, roll, pitch)`` (roll and pitch NaN where not recorded), t from the
+    scoring origin ``t0`` on the recording's ``clock``; ``drones``: the robots
+    that fly; ``home``: robot -> ``(x, y, z)`` of its first recorded sample
+    (parked, before any take-off); ``end_s``: the exploration's end from the
+    origin (``end.json``), None when unknown; ``clock_pairs``: the recorder's
+    ``(wall_s, sim_s)``."""
+
+    tracks: dict
+    source: str
+    clock: str
+    origin: str
+    drones: list
+    home: dict
+    t0: float
+    end_s: float | None
+    clock_pairs: list
+
+
+def read_tracks(run: Path) -> Recording:
+    """A run's ``Recording``. A sim_trial run starts at its exploration start
+    in ``start.json`` (``exploration_start_sim_s``, after drone take-off; runs
+    from before that field have only ``sim_s``, the parked fleet's clock just
+    before the GUI start), both on the recorder's simulated clock; samples
+    before it are dropped. A legacy run starts at its first gt row (cmdrec
+    started right after Explore)."""
+    tracks, drones, pairs, end_s = {}, [], [], None
     trajectory = next(
         (
             p
@@ -477,6 +884,7 @@ def read_tracks(run: Path):
         ),
         None,
     )
+    nan = float("nan")
     if trajectory is not None:
         source, clock = str(trajectory.relative_to(run)), "sim"
         start_path = run / "start.json"
@@ -490,13 +898,22 @@ def read_tracks(run: Path):
         )
         t0 = float(start[origin])
         origin = f"start.json {origin}"
-        drones = set(start.get("drones") or ())
-        rows, _ = read_trajectory(trajectory)
-        for sim_s, robot, x, y, z, yaw, _, _ in rows:
-            if robot in drones:
-                continue
-            tracks.setdefault(robot, []).append((sim_s, x, y, z, yaw))
-        excluded = sorted(drones & {row[1] for row in rows})
+        rows, pairs = read_trajectory(trajectory)
+        for sim_s, robot, x, y, z, yaw, roll, pitch in rows:
+            tracks.setdefault(robot, []).append(
+                (
+                    sim_s,
+                    x,
+                    y,
+                    z,
+                    yaw,
+                    nan if roll is None else roll,
+                    nan if pitch is None else pitch,
+                )
+            )
+        drones = sorted(set(start.get("drones") or ()) & set(tracks))
+        if (run / "end.json").exists():
+            end_s = float(json.loads((run / "end.json").read_text())["sim_s"]) - t0
     elif (run / "cmd.jsonl").exists():
         source, clock, origin, t0 = "cmd.jsonl", "wall", "first sample", None
         rows = tracks.setdefault("robot_0", [])
@@ -507,14 +924,15 @@ def read_tracks(run: Path):
                 except ValueError:
                     continue
                 if isinstance(r, dict) and r.get("k") == "gt":
-                    rows.append((r["w"], r["x"], r["y"], r["z"], r["yaw"]))
+                    rows.append((r["w"], r["x"], r["y"], r["z"], r["yaw"], nan, nan))
     else:
         raise FileNotFoundError(f"{run}: no recorder/trajectory.csv or cmd.jsonl")
     arrays = {
-        robot: np.array(sorted(rows), dtype=float).reshape(-1, 5)
+        robot: np.array(sorted(rows), dtype=float).reshape(-1, 7)
         for robot, rows in sorted(tracks.items())
         if rows
     }
+    home = {robot: tuple(float(v) for v in a[0, 1:4]) for robot, a in arrays.items()}
     if t0 is None and arrays:
         t0 = min(a[0, 0] for a in arrays.values())
     for a in arrays.values():
@@ -522,8 +940,9 @@ def read_tracks(run: Path):
     arrays = {r: a[a[:, 0] >= 0] for r, a in arrays.items()}
     arrays = {r: a for r, a in arrays.items() if len(a)}
     if not arrays:
-        raise ValueError(f"{run}: no ground-robot samples in {source} from {origin}")
-    return arrays, source, clock, origin, excluded
+        raise ValueError(f"{run}: no robot samples in {source} from {origin}")
+    drones = [robot for robot in drones if robot in arrays]
+    return Recording(arrays, source, clock, origin, drones, home, t0, end_s, pairs)
 
 
 def first_minutes(tracks, minutes):
@@ -539,64 +958,180 @@ def first_minutes(tracks, minutes):
 
 
 def score_run(run: Path, floor, range_m, minutes=None):
-    tracks, source, clock, origin, excluded = read_tracks(run)
-    tracks = first_minutes(tracks, minutes)
-    samples = np.concatenate([a[:, :3] for a in tracks.values()])
-    samples = samples[np.argsort(samples[:, 0], kind="stable")]
-    duration = float(samples[-1, 0])
-    times, counts, _ = explore(samples, floor, range_m)
+    recording = read_tracks(run)
+    window = [s for s in (minutes and minutes * 60.0, recording.end_s) if s]
+    tracks = first_minutes(recording.tracks, min(window) / 60.0 if window else None)
+    drones = [robot for robot in recording.drones if robot in tracks]
+    duration = float(max(a[-1, 0] for a in tracks.values()))
     total = int(floor.sum())
-    return {
+    seen = {robot: first_seen(a[:, :3], floor, range_m) for robot, a in tracks.items()}
+    union = np.minimum.reduce(list(seen.values()))
+    on_ground = [seen[robot] for robot in tracks if robot not in drones]
+    shares = coverage_shares(seen)
+    near = {robot: earliest_near(a) for robot, a in tracks.items()}
+    peer_stops = adapter_peer_stops(
+        run, recording.clock_pairs, recording.t0, 0.0, duration
+    )
+
+    def by_minute(times):
+        return [round(100 * n / total, 2) for n in minute_marks(times, duration)]
+
+    result = {
         "run": str(run),
-        "source": source,
-        "clock": clock,
-        "origin": origin,
-        "excluded_drones": excluded,
+        "source": recording.source,
+        "clock": recording.clock,
+        "origin": recording.origin,
+        "drones": drones,
         "duration_s": round(duration, 1),
-        "coverage_pct": round(100 * counts[-1] / total, 2),
-        "coverage_m2": round(counts[-1] * RES**2, 1),
-        "coverage_by_minute_pct": [
-            round(100 * c / total, 2) for c in minute_marks(times, counts, duration)
-        ],
-        "robots": {robot: motion(track) for robot, track in tracks.items()},
+        "target_pct": TARGET_PCT,
+        "coverage_pct": round(100 * np.isfinite(union).sum() / total, 2),
+        "coverage_m2": round(float(np.isfinite(union).sum()) * RES**2, 1),
+        "coverage_by_minute_pct": by_minute(union),
+        "robots": {
+            robot: fleet_robot(
+                robot,
+                track,
+                {peer: other for peer, other in tracks.items() if peer != robot},
+                robot in drones,
+                shares[robot],
+                total,
+                peer_stops,
+            )
+            for robot, track in tracks.items()
+        },
+        "shared_stem": list(SHARED_STEM),
+        "redriven_m": {
+            robot: {
+                peer: round(redriven_m(track, near[peer]), 1) for peer in tracks
+            }
+            for robot, track in tracks.items()
+        },
+        "home": score_home(run, recording),
     }
+    if drones and on_ground:
+        ground = np.minimum.reduce(on_ground)
+        result["ground_coverage_pct"] = round(100 * np.isfinite(ground).sum() / total, 2)
+        result["ground_coverage_by_minute_pct"] = by_minute(ground)
+    return result
 
 
 COLUMNS = [
+    ("coverage_pct", "cover%", "{:.2f}"),
+    ("first_seen_pct", "first%", "{:.2f}"),
+    ("already_seen_pct", "seen%", "{:.0f}"),
     ("distance_m", "dist_m", "{:.0f}"),
     ("moving_pct", "moving%", "{:.0f}"),
     ("mean_moving_mps", "v_mov", "{:.2f}"),
     ("fast_pct", ">=1.4%", "{:.0f}"),
     ("reverse_pct", "rev%", "{:.0f}"),
-    ("flips_per_min", "flips/min", "{:.1f}"),
+    ("flips_per_min", "flips/m", "{:.1f}"),
     ("new_ground_pct", "new%", "{:.0f}"),
     ("longest_stay_s", "stay_s", "{:.0f}"),
+    ("stall_s", "stall_s", "{:.0f}"),
+    ("tips", "tips", "{}"),
+    ("blocked_s", "blkd_s", "{:.0f}"),
+    ("yields", "yields", "{}"),
+    ("priority_waits", "waits", "{}"),
     ("min_z", "min_z", "{:.2f}"),
 ]
+HOME_COLUMNS = [
+    ("reached", "home", "{}"),
+    ("time_s", "time_s", "{:.0f}"),
+    ("end_distance_m", "end_m", "{:.1f}"),
+    ("driven_m", "driven_m", "{:.0f}"),
+    ("straight_m", "line_m", "{:.0f}"),
+    ("trail_m", "trail_m", "{:.0f}"),
+    ("blocked_s", "blkd_s", "{:.0f}"),
+    ("yields", "yields", "{}"),
+]
+
+
+def table(rows, columns, width=8):
+    """Lines of a per-robot table: ``rows`` is robot -> values."""
+    lines = ["  " + f"{'robot':<9}" + "".join(f"{h:>{width}}" for _, h, _ in columns)]
+    for robot, values in rows.items():
+        cells = [
+            "-" if values[key] is None else fmt.format(values[key])
+            for key, _, fmt in columns
+        ]
+        lines.append("  " + f"{robot:<9}" + "".join(f"{c:>{width}}" for c in cells))
+    return lines
+
+
+def matrix(title, values, robots):
+    """Lines of a robot-by-robot table of ``values[row].get(column)``."""
+    lines = [f"  {title}", "  " + " " * 9 + "".join(f"{r:>9}" for r in robots)]
+    for a in robots:
+        cells = [values[a].get(b) for b in robots]
+        lines.append(
+            "  "
+            + f"{a:<9}"
+            + "".join(f"{'-' if c is None else format(c, '.0f'):>9}" for c in cells)
+        )
+    return lines
 
 
 def format_run(result) -> str:
     name = Path(result["run"]).name
+    robots = result["robots"]
+    ground = result.get("ground_coverage_pct")
     lines = [
-        f"{name}: coverage {result['coverage_pct']:.2f} % "
-        f"({result['coverage_m2']:.0f} m^2) over {result['duration_s']:.0f} s "
+        f"{name}: coverage {result['coverage_pct']:.2f} % of the reachable floor "
+        f"({result['coverage_m2']:.0f} m^2"
+        + (f"; ground robots alone {ground:.2f} %" if ground is not None else "")
+        + f"), target {result['target_pct']:g} %, over {result['duration_s']:.0f} s "
         f"({result['source']}, {result['clock']} clock from {result['origin']})"
-        + (
-            f", drones excluded: {', '.join(result['excluded_drones'])}"
-            if result["excluded_drones"]
-            else ""
-        ),
+        + (f", drones: {', '.join(result['drones'])}" if result["drones"] else ""),
         "  by minute %: "
         + " ".join(
             f"{m}:{c:.2f}" for m, c in enumerate(result["coverage_by_minute_pct"])
         ),
-        "  " + f"{'robot':<10}" + "".join(f"{h:>10}" for _, h, _ in COLUMNS),
     ]
-    for robot, m in result["robots"].items():
-        cells = [
-            "-" if m[key] is None else fmt.format(m[key]) for key, _, fmt in COLUMNS
+    if ground is not None:
+        lines.append(
+            "  ground only: "
+            + " ".join(
+                f"{m}:{c:.2f}"
+                for m, c in enumerate(result["ground_coverage_by_minute_pct"])
+            )
+        )
+    lines += table(robots, COLUMNS)
+    for robot, row in robots.items():
+        for stall in row["stalls"]:
+            lines.append(
+                f"  stall {robot} {stall['start_s']:.0f}-{stall['end_s']:.0f} s "
+                f"at ({stall['x']:.1f}, {stall['y']:.1f})"
+            )
+        for tip in row["tip_events"]:
+            lines.append(
+                f"  tip {robot} {tip['t_s']:.0f} s at ({tip['x']:.1f}, "
+                f"{tip['y']:.1f}), {tip['deg']} deg"
+            )
+    if len(robots) > 1:
+        lines += matrix(
+            f"metres the row robot drove within {NEAR_M:g} m of where the column "
+            f"robot had been over {EARLIER_S:g} s earlier (beyond the first tunnel)",
+            result["redriven_m"],
+            list(robots),
+        )
+        lines += matrix(
+            f"seconds the row robot stood within {NEAR_M:g} m of the column robot",
+            {robot: row["blocked_by_s"] for robot, row in robots.items()},
+            list(robots),
+        )
+    home = result["home"]
+    if home:
+        lines.append(
+            f"  Home phase from {home['command_s']:.0f} s: {home['reached']} of "
+            f"{len(home['robots'])} home in {home['duration_s']:.0f} s "
+            f"(timeout {home['timeout_s']} s, ended: {home['ended']})"
+        )
+        lines += table(home["robots"], HOME_COLUMNS, width=9)
+        lines += [
+            f"  not home {robot}: {row['failure']}"
+            for robot, row in home["robots"].items()
+            if not row["reached"]
         ]
-        lines.append("  " + f"{robot:<10}" + "".join(f"{c:>10}" for c in cells))
     return "\n".join(lines)
 
 
