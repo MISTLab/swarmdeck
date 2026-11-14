@@ -56,11 +56,19 @@ Home phase (``RUN_DIR/home.json``, written by ``tools/sim_trial.py --home``),
 per robot from the Return Home command to the phase's end: whether it ended
 within 1.0 m of where the recording first saw it (its start pose; a drone also
 within 0.2 m of its pad's height: landed), the time until it got there for
-good, the distance it drove against the straight line and its trail distance
-home at the command (the shortest way back along its own track, track points
-within 2 m joined), its blocked seconds and peer stops, and, if it did not
-arrive, the navigation failure its adapter last reported
-(``RUN_DIR/robot_states.jsonl``).
+good, against a bound that grows with its trail distance home (30 s to set
+off plus the trail at 0.5 m/s, a third of the robots' cruise), the distance
+it drove against the straight line and that trail distance (the shortest way
+back along its own track at the command, track points within 2 m joined;
+the ratio of the two is the path ratio), its blocked seconds and peer stops,
+the navigation status it ended with and when it reported it, and, if it did
+not arrive, the navigation failure its adapter last reported
+(``RUN_DIR/robot_states.jsonl``). 1.0 m is half the 2 m between hangar
+slots: a robot within it is in its own slot, nearer to it than to any
+other. The odometry drifts, so the robot's own belief is reported beside the
+ground truth: how far it believed it ended from its start pose, how far from
+the home keyframe as its map then placed it, and how far that keyframe lay
+from the true start pose.
 
 Requirements: numpy; building the ground truth also needs trimesh and scipy
 (``pip install numpy scipy trimesh``). The mesh is ``--mesh`` (the .glb, or the
@@ -151,10 +159,13 @@ LEFT_START_M = 1.0
 # short of the first junction (the cross tunnel at x = 20), across the
 # hangar (y +-5.5) and the tunnel's bend to y = -8 before the junction.
 SHARED_STEM = (-21.0, 19.5, -8.5, 5.5)
-# Home phase.
+# Home phase. HOME_M is half the hangar's 2 m slot pitch.
 HOME_M = 1.0
 LANDED_M = 0.2
 TRAIL_SPACING_M, TRAIL_LINK_M = 1.0, 2.0
+# A robot is home in time within HOME_START_S plus its trail distance at
+# HOME_SPEED_MPS (the ground robots cruise at 1.5 m/s).
+HOME_START_S, HOME_SPEED_MPS = 30.0, 0.5
 
 
 def default_mesh() -> Path:
@@ -756,8 +767,8 @@ def trail_distance(xy, spacing=TRAIL_SPACING_M, link_m=TRAIL_LINK_M):
     return float(best[0])
 
 
-def last_states(run: Path, sim_s):
-    """Each robot's last ``robot_states.jsonl`` record up to ``sim_s``."""
+def states_until(run: Path, sim_s):
+    """Each robot's ``robot_states.jsonl`` records up to ``sim_s``, in order."""
     states = {}
     path = run / "robot_states.jsonl"
     if not path.exists():
@@ -767,7 +778,7 @@ def last_states(run: Path, sim_s):
             try:
                 record = json.loads(line)
                 if float(record["sim_s"]) <= sim_s:
-                    states[record["robot_id"]] = record
+                    states.setdefault(record["robot_id"], []).append(record)
             except (ValueError, KeyError, TypeError):
                 continue
     return states
@@ -785,6 +796,65 @@ def home_failure(state):
     return f"{reason} ({status})" if reason else status
 
 
+def reported(states, begin_sim):
+    """``(status, seconds)``: the ``nav_status`` a robot's Home ended with and
+    the time from the command (``begin_sim``) until it last changed to that,
+    from its ``states`` up to the phase's end; seconds is None unless the
+    navigation ended (succeeded or failed)."""
+    during = [s for s in states if float(s["sim_s"]) >= begin_sim]
+    if not during:
+        return None, None
+    status = during[-1].get("nav_status")
+    since = during[-1]
+    for state in reversed(during):
+        if state.get("nav_status") != status:
+            break
+        since = state
+    ended = status in ("succeeded", "failed")
+    return status, round(float(since["sim_s"]) - begin_sim, 1) if ended else None
+
+
+def belief(state, truth):
+    """Where a robot believed it was when the phase ended, from its last
+    fleet ``state``, against its ground-truth ``truth`` (x, y, yaw):
+    ``belief_end_m``, how far it believed it stood from its start pose (its
+    ``home_pose`` through ``navigation_transform``, the frame its ``pose``
+    is reported in); ``keyframe_end_m``, how far from the home keyframe as
+    its map then placed it (``live_mapping.home.T_navigation_home``); and
+    ``keyframe_error_m``, how far from the true start pose that keyframe
+    lay: the robot's own offset to it, carried from its believed pose to
+    its true one. None where the state lacks the fields."""
+    result = {"belief_end_m": None, "keyframe_end_m": None, "keyframe_error_m": None}
+    try:
+        pose, frame = state["pose"], state["navigation_transform"]
+        px, py, pyaw = float(pose["x"]), float(pose["y"]), float(pose["yaw"])
+        fx, fy, fyaw = float(frame["x"]), float(frame["y"]), float(frame["yaw"])
+    except (KeyError, TypeError, ValueError):
+        return result
+    c, s = math.cos(fyaw), math.sin(fyaw)
+
+    def placed(x, y):  # navigation frame -> the frame of ``pose``
+        return fx + c * x - s * y, fy + s * x + c * y
+
+    home = state.get("home_pose") or {}
+    if "x" in home and "y" in home:
+        hx, hy = placed(float(home["x"]), float(home["y"]))
+        result["belief_end_m"] = round(math.hypot(px - hx, py - hy), 2)
+    try:
+        keyframe = state["live_mapping"]["home"]["T_navigation_home"]
+        kx, ky = placed(float(keyframe[0][3]), float(keyframe[1][3]))
+    except (KeyError, TypeError, ValueError, IndexError):
+        return result
+    result["keyframe_end_m"] = round(math.hypot(px - kx, py - ky), 2)
+    turn = truth[2] - pyaw
+    ct, st = math.cos(turn), math.sin(turn)
+    dx, dy = kx - px, ky - py
+    result["keyframe_error_m"] = round(
+        math.hypot(truth[0] + ct * dx - st * dy, truth[1] + st * dx + ct * dy), 2
+    )
+    return result
+
+
 def score_home(run: Path, recording):
     """The Home phase of a run, per robot, or None without ``home.json``."""
     path = run / "home.json"
@@ -793,7 +863,7 @@ def score_home(run: Path, recording):
     phase = json.loads(path.read_text())
     begin = float(phase["command_sim_s"]) - recording.t0
     end = float(phase["end_sim_s"]) - recording.t0
-    states = last_states(run, float(phase["end_sim_s"]))
+    states = states_until(run, float(phase["end_sim_s"]))
     peer_stops = adapter_peer_stops(
         run, recording.clock_pairs, recording.t0, begin, end
     )
@@ -807,6 +877,8 @@ def score_home(run: Path, recording):
         hx, hy, hz = recording.home[robot]
         full = recording.tracks[robot]
         before = full[full[:, 0] <= begin]
+        if robot in recording.approach:
+            before = np.vstack([recording.approach[robot], before])
         if not len(before):
             before = track[:1]
         gap = np.hypot(track[:, 1] - hx, track[:, 2] - hy)
@@ -822,18 +894,35 @@ def score_home(run: Path, recording):
         others = {peer: other for peer, other in during.items() if peer != robot}
         blocked, by = stopped_near(track, others, begin)
         counts = None if peer_stops is None else peer_stops.get(robot, {})
+        history = states.get(robot) or []
+        status, reported_s = reported(history, float(phase["command_sim_s"]))
+        time_s = round(arrived - begin, 1) if reached else None
+        driven = float(np.hypot(*np.diff(track[:, 1:3], axis=0).T).sum())
+        trail = trail_distance(before[:, 1:3])
+        bound = HOME_START_S + trail / HOME_SPEED_MPS
         robots[robot] = {
             "kind": "drone" if robot in recording.drones else "ground",
             "reached": reached,
-            "time_s": round(arrived - begin, 1) if reached else None,
+            "time_s": time_s,
+            "bound_s": round(bound, 1),
+            "in_time": reached and time_s <= bound,
             "end_distance_m": round(float(gap[-1]), 2),
-            "driven_m": round(float(np.hypot(*np.diff(track[:, 1:3], axis=0).T).sum()), 1),
+            **belief(
+                history[-1] if history else {},
+                (track[-1, 1] - hx, track[-1, 2] - hy, track[-1, 4]),
+            ),
+            "driven_m": round(driven, 1),
             "straight_m": round(math.dist(before[-1, 1:3], (hx, hy)), 1),
-            "trail_m": round(trail_distance(before[:, 1:3]), 1),
+            "trail_m": round(trail, 1),
+            "path_ratio": round(driven / trail, 2) if trail >= 1.0 else None,
             "blocked_s": round(blocked, 1),
             "blocked_by_s": by,
             "yields": None if counts is None else counts.get("yields", 0),
-            "failure": None if reached else home_failure(states.get(robot)),
+            "reported": status,
+            "reported_s": reported_s,
+            "failure": None
+            if reached
+            else home_failure(history[-1] if history else None),
         }
     return {
         "command_s": round(begin, 1),
@@ -841,6 +930,7 @@ def score_home(run: Path, recording):
         "timeout_s": phase.get("timeout_s"),
         "ended": phase.get("ended"),
         "reached": sum(row["reached"] for row in robots.values()),
+        "in_time": sum(row["in_time"] for row in robots.values()),
         "robots": robots,
     }
 
@@ -855,7 +945,9 @@ class Recording(NamedTuple):
     that fly; ``home``: robot -> ``(x, y, z)`` of its first recorded sample
     (parked, before any take-off); ``end_s``: the exploration's end from the
     origin (``end.json``), None when unknown; ``clock_pairs``: the recorder's
-    ``(wall_s, sim_s)``."""
+    ``(wall_s, sim_s)``; ``approach``: robot -> its samples before the
+    origin (a drive-in; t negative), which the Home phase's trail starts
+    with."""
 
     tracks: dict
     source: str
@@ -866,6 +958,7 @@ class Recording(NamedTuple):
     t0: float
     end_s: float | None
     clock_pairs: list
+    approach: dict = {}
 
 
 def read_tracks(run: Path) -> Recording:
@@ -937,12 +1030,16 @@ def read_tracks(run: Path) -> Recording:
         t0 = min(a[0, 0] for a in arrays.values())
     for a in arrays.values():
         a[:, 0] -= t0
+    approach = {r: a[a[:, 0] < 0] for r, a in arrays.items()}
+    approach = {r: a for r, a in approach.items() if len(a)}
     arrays = {r: a[a[:, 0] >= 0] for r, a in arrays.items()}
     arrays = {r: a for r, a in arrays.items() if len(a)}
     if not arrays:
         raise ValueError(f"{run}: no robot samples in {source} from {origin}")
     drones = [robot for robot in drones if robot in arrays]
-    return Recording(arrays, source, clock, origin, drones, home, t0, end_s, pairs)
+    return Recording(
+        arrays, source, clock, origin, drones, home, t0, end_s, pairs, approach
+    )
 
 
 def first_minutes(tracks, minutes):
@@ -1037,12 +1134,18 @@ COLUMNS = [
 HOME_COLUMNS = [
     ("reached", "home", "{}"),
     ("time_s", "time_s", "{:.0f}"),
-    ("end_distance_m", "end_m", "{:.1f}"),
+    ("bound_s", "bound_s", "{:.0f}"),
+    ("end_distance_m", "end_m", "{:.2f}"),
+    ("belief_end_m", "belief_m", "{:.2f}"),
+    ("keyframe_error_m", "keyfr_m", "{:.2f}"),
     ("driven_m", "driven_m", "{:.0f}"),
     ("straight_m", "line_m", "{:.0f}"),
     ("trail_m", "trail_m", "{:.0f}"),
+    ("path_ratio", "ratio", "{:.2f}"),
     ("blocked_s", "blkd_s", "{:.0f}"),
     ("yields", "yields", "{}"),
+    ("reported", "reported", "{}"),
+    ("reported_s", "at_s", "{:.0f}"),
 ]
 
 
@@ -1126,7 +1229,7 @@ def format_run(result) -> str:
             f"{len(home['robots'])} home in {home['duration_s']:.0f} s "
             f"(timeout {home['timeout_s']} s, ended: {home['ended']})"
         )
-        lines += table(home["robots"], HOME_COLUMNS, width=9)
+        lines += table(home["robots"], HOME_COLUMNS, width=10)
         lines += [
             f"  not home {robot}: {row['failure']}"
             for robot, row in home["robots"].items()

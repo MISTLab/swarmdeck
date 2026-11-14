@@ -2604,3 +2604,86 @@ def test_no_home_phase_without_the_flag_and_its_timeout_is_bounded(tmp_path):
     sim_trial.validate_timings(run_args(tmp_path, "--home", "1200"))
     with pytest.raises(SystemExit, match="--home"):
         sim_trial.validate_timings(run_args(tmp_path, "--home", "1201"))
+
+
+def route_trial(tmp_path, statuses, poses):
+    """A one-robot trial driven through three poses along +x of a world that
+    is its navigation frame; each poll reads the next status and position."""
+    trial = sim_trial.Trial(
+        run_args(
+            tmp_path,
+            *("--drive-to", "10,0,0", "--drive-to", "20,0,0", "--drive-to", "30,0,0"),
+            *("--drive-timeout", "600"),
+        )
+    )
+    trial.robots = ["robot_0"]
+    posts = []
+    sim = iter(range(0, 10_000, 10))
+    pose, status = iter(poses), iter(statuses)
+    trial.post = lambda path, body=None: posts.append((path, body)) or {}
+    trial.clock = lambda: {
+        "sim_s": next(sim),
+        "robots": {"robot_0": [0, 0, *next(pose), 0.0, 0.0]},
+    }
+    trial.fleet = lambda: [{"robot_id": "robot_0", "nav_status": next(status)}]
+    return trial, posts, {"robot_0": (0.0, 0.0, 0.0, 0.0)}
+
+
+def test_a_drive_route_sends_the_next_pose_three_metres_before_the_one_it_passes(
+    tmp_path,
+):
+    xs = [0, 5, 7.5, 12, 17.2, 25, 29.8]
+    statuses = ["active", "active", "active", "active", "active", "succeeded"]
+    trial, posts, frame = route_trial(tmp_path, statuses, [(x, 0) for x in xs])
+    record = trial.drive_in(frame, sleep=lambda s: None)
+    assert [goal["x"] for _, goal in posts] == [10.0, 20.0, 30.0]
+    assert (record["poses"], record["passed"], record["arrived"]) == (3, 2, True)
+    assert record["goal_world"] == [30.0, 0.0, 0.0]
+
+
+def test_a_drive_route_resends_a_failed_leg_and_ignores_the_status_of_the_last(
+    tmp_path,
+):
+    # "succeeded" right after the last goal is sent is still the leg before
+    xs = [0, 4, 4, 8, 18, 18, 29.5, 29.5]
+    statuses = ["active", "failed", "active", "active", "succeeded", "active"]
+    statuses.append("succeeded")
+    trial, posts, frame = route_trial(tmp_path, statuses, [(x, 0) for x in xs])
+    record = trial.drive_in(frame, sleep=lambda s: None)
+    assert [goal["x"] for _, goal in posts] == [10.0, 10.0, 20.0, 30.0]
+    assert (record["nav_status"], record["arrived"]) == ("succeeded", True)
+
+
+def test_a_drive_route_stopped_on_the_way_has_not_arrived(tmp_path):
+    trial, posts, frame = route_trial(tmp_path, ["active"] * 100, [(8, 0)] * 100)
+    record = trial.drive_in(frame, sleep=lambda s: None)
+    assert posts[-1][0] == "/api/robot/robot_0/stop"
+    assert (record["passed"], record["arrived"]) == (1, False)
+    with pytest.raises(SystemExit, match="--drive-to"):
+        sim_trial.validate_timings(
+            run_args(tmp_path, "--drive-to", "1,2,0", "--drive-to", "1,2")
+        )
+
+
+def test_the_home_phase_ends_once_no_robot_still_away_is_navigating(tmp_path):
+    """A robot that stops short and reports its navigation ended is not
+    waited for until the timeout; one that has not set off yet is."""
+    trial, sent, posts = home_trial(tmp_path, [(40.0, 2.0)])
+    statuses = iter(["failed"] * 3 + ["active"] * 5 + ["failed", "active"])
+    trial.fleet = lambda: [
+        fleet_robot("robot_0"),
+        fleet_robot("robot_1", nav_status=next(statuses, "succeeded")),
+    ]
+    record = trial.home(sleep=lambda s: None)
+    assert (record["ended"], record["away"]) == ("all finished", ["robot_1"])
+    assert posts == ["/api/robot/robot_1/stop"]
+    # it reports for good at the eleventh read (1022 s), has done so for 15 s
+    # at 1038 s, then the end read
+    assert record["end_sim_s"] == 1040
+    assert sim_trial.navigating(
+        ["robot_1", "robot_5"],
+        [
+            fleet_robot("robot_1", nav_status="failed"),
+            fleet_robot("robot_5", "flying", nav_status="failed"),
+        ],
+    ) == ["robot_5"]

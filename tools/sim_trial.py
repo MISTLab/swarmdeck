@@ -13,9 +13,10 @@ that end to end, on the Docker host of the simulation:
    then records every robot's ``/api/fleet`` state once a second to
    ``robot_states.jsonl`` (``scripts/drone_run_report.py judge`` reads it);
 4. takes off every drone (the ``flight`` capability) and waits until it is
-   flying; with ``--drive-to X,Y,YAW`` (a single-robot scenario) sends the
-   robot a Navigate goal to that world pose and waits until its navigation
-   ends (``start.json`` ``drive_in``); then sends Explore for the fleet,
+   flying; with ``--drive-to X,Y,YAW`` (a single-robot scenario; repeat it for
+   a route of poses, driven in order) sends the robot a Navigate goal to that
+   world pose and waits until its navigation ends (``start.json``
+   ``drive_in``); then sends Explore for the fleet,
    exactly as the dashboard does. The run's time starts at the Explore;
 5. every 60 simulated seconds, copies each robot's planner grid read-only
    (``tools/sim_trial_metrics.py snapshot`` in a throwaway mapping container)
@@ -25,8 +26,9 @@ that end to end, on the Docker host of the simulation:
 7. with ``--home SECONDS``, the Home phase, apart from the exploration
    window: sends every robot the dashboard's Return Home and waits until
    each is back within 1 m of where it stood parked (a drone landed there),
-   or SECONDS simulated seconds have passed, then stops whoever is not home
-   (``home.json``; ``tools/subt_ground_score.py`` scores it);
+   or every ground robot still away has ended its navigation (succeeded or
+   failed), or SECONDS simulated seconds have passed, then stops whoever is
+   not home (``home.json``; ``tools/subt_ground_score.py`` scores it);
 8. saves the peer-map volume (``.staging`` excluded), every container's log
    and ``mgg.log``, tears the stack down (unless ``--keep-stack``) and writes
    ``metrics.json``.
@@ -105,12 +107,20 @@ STATE_PERIOD_S = 1.0
 # "failed" one farther than this is sent again (the server's own "active"
 # and an adapter's "idle" may both precede the claimed goal).
 DRIVE_ARRIVAL_M = 1.0
+# A pose of a --drive-to route before the last is passed, and the next goal
+# sent, this close (m) to it: the robot keeps driving, and 3 m is inside
+# every tunnel the route's next leg starts in.
+DRIVE_PASS_M = 3.0
 # --home: a robot is home this close (m) to where it stood parked, a drone
 # once it also reports `landed`; the phase ends when every robot has been
 # home for HOME_SETTLE_S simulated seconds (tools/subt_ground_score.py then
 # measures the arrivals from ground truth).
 HOME_ARRIVAL_M = 1.0
 HOME_SETTLE_S = 5.0
+# The phase also ends once every ground robot still away has reported its
+# navigation succeeded or failed for this long (simulated s): a peer stop
+# or a tilt reports "failed" for up to 3 s before the route resumes.
+HOME_FINISHED_S = 15.0
 # The fields of a fleet state that scripts/drone_run_report.py judges, and
 # the navigation failure the Home score reports.
 STATE_FIELDS = (
@@ -205,6 +215,19 @@ def not_home(positions: dict, parked: dict, fleet: list[dict]) -> list[str]:
         ):
             away.append(robot)
     return away
+
+
+def navigating(away: list[str], fleet: list[dict]) -> list[str]:
+    """The robots of ``away`` still on their way: a robot that flies (it is
+    home only once landed), or one whose ``nav_status`` is neither
+    ``succeeded`` nor ``failed``."""
+    states = {robot.get("robot_id"): robot for robot in fleet}
+    return [
+        robot
+        for robot in away
+        if (states.get(robot) or {}).get("flight")
+        or (states.get(robot) or {}).get("nav_status") not in ("succeeded", "failed")
+    ]
 
 
 def fleet_drones(robots: list[dict]) -> list[str]:
@@ -1232,8 +1255,10 @@ class Trial:
     def home(self, sleep=time.sleep) -> dict:
         """The Home phase: send every robot the dashboard's Return Home and
         wait until all of them have been home (``not_home``) for
-        HOME_SETTLE_S, or ``--home`` simulated seconds have passed; then stop
-        the robots that are not home. Returns and saves ``home.json``."""
+        HOME_SETTLE_S, or none still away has been navigating
+        (``navigating``) for HOME_FINISHED_S once it set off, or ``--home``
+        simulated seconds have passed; then stop the robots that are not
+        home. Returns and saves ``home.json``."""
         clock = self.clock()
         record = {
             "command_sim_s": clock["sim_s"],
@@ -1246,6 +1271,8 @@ class Trial:
         self.gui("home", "commands.jsonl", self.robots)
         print(f"{self.label}: Return Home from sim {clock['sim_s']:.0f} s")
         ended, away, home_since = "timeout", list(self.robots), None
+        # A robot's last navigation before Home may have ended "failed".
+        set_off, finished_since = set(), None
         last_sim, progressed = clock["sim_s"], time.monotonic()
         while clock["sim_s"] - record["command_sim_s"] < self.args.home:
             sleep(1.0)
@@ -1262,12 +1289,21 @@ class Trial:
                 robot: row[2:4] for robot, row in clock.get("robots", {}).items()
             }
             away = not_home(positions, self.parked, fleet)
+            busy = navigating(away, fleet)
+            set_off.update(busy)
             if away:
                 home_since = None
             elif home_since is None:
                 home_since = clock["sim_s"]
             elif clock["sim_s"] - home_since >= HOME_SETTLE_S:
                 ended = "all home"
+                break
+            if not away or busy or not set_off.issuperset(away):
+                finished_since = None
+            elif finished_since is None:
+                finished_since = clock["sim_s"]
+            elif clock["sim_s"] - finished_since >= HOME_FINISHED_S:
+                ended = "all finished"
                 break
         if away:
             self.stop_robots(away)
@@ -1291,34 +1327,49 @@ class Trial:
             return json.loads(response.read())
 
     def drive_in(self, world_from_navigation: dict, sleep=time.sleep) -> dict:
-        """Send the trial's one robot a Navigate goal to ``--drive-to`` (world
-        x, y, yaw; ``explore_if_unknown``, the map is empty) and wait until
-        its navigation succeeds, or fails within DRIVE_ARRIVAL_M; a failure
-        farther away sends the goal again. After ``--drive-timeout``
-        simulated seconds the robot is stopped. Returns ``start.json``'s
-        ``drive_in``: arrived means its ground truth ended within
-        DRIVE_ARRIVAL_M of the goal."""
+        """Drive the trial's one robot through the ``--drive-to`` poses (world
+        x, y, yaw) in order, each a Navigate goal (``explore_if_unknown``,
+        the map is empty). A pose before the last is passed, and the next
+        goal sent, once the robot's ground truth is within DRIVE_PASS_M of
+        it; the last waits until its navigation succeeds, or fails within
+        DRIVE_ARRIVAL_M. A navigation that ends anywhere else sends its goal
+        again. After ``--drive-timeout`` simulated seconds, for the whole
+        drive, the robot is stopped. Returns ``start.json``'s ``drive_in``:
+        arrived means its ground truth ended within DRIVE_ARRIVAL_M of the
+        last pose."""
         if len(self.robots) != 1:
             raise TrialError("--drive-to needs a single-robot scenario")
         (robot,) = self.robots
-        x, y, yaw = self.args.drive_to
-        gx, gy, gyaw, _ = compose_se2(
-            invert_se2(world_from_navigation[robot]), (x, y, yaw, 0.0)
-        )
-        goal = {"x": gx, "y": gy, "yaw": gyaw, "explore_if_unknown": True}
+        poses = list(self.args.drive_to)
+        frame = invert_se2(world_from_navigation[robot])
+
+        def goal_of(pose):
+            gx, gy, gyaw, _ = compose_se2(frame, (*pose, 0.0))
+            return {"x": gx, "y": gy, "yaw": gyaw, "explore_if_unknown": True}
+
+        passed = 0
+        x, y, yaw = poses[0]
+        goal = goal_of(poses[0])
         clock = self.clock()
         sent = clock["sim_s"]
-        status, sends = None, 0
+        # A goal after the first counts as ended only once seen under way:
+        # until then the status is still the goal before it.
+        status, sends, under_way = None, 0, True
 
         def distance():
             _, _, rx, ry = clock["robots"][robot][:4]
             return math.hypot(rx - x, ry - y)
 
-        try:
+        def send():
+            nonlocal sends
             self.post(f"/api/robot/{robot}/goal", goal)
             sends += 1
+
+        try:
+            send()
             print(
                 f"{self.label}: driving in to ({x:.2f}, {y:.2f}) from sim {sent:.0f} s"
+                + (f", {len(poses)} poses" if len(poses) > 1 else "")
             )
             while True:
                 sleep(1.0)
@@ -1334,17 +1385,24 @@ class Trial:
                         None,
                     ),
                 )
-                if status in ("succeeded", "cancelled"):
-                    break
-                if status == "failed" and distance() <= DRIVE_ARRIVAL_M:
+                under_way = under_way or status == "active"
+                ended = under_way and status in ("succeeded", "cancelled", "failed")
+                if passed < len(poses) - 1:
+                    if distance() <= DRIVE_PASS_M:
+                        passed += 1
+                        x, y, yaw = poses[passed]
+                        goal = goal_of(poses[passed])
+                        under_way = False
+                        send()
+                        continue
+                elif ended and (status != "failed" or distance() <= DRIVE_ARRIVAL_M):
                     break
                 if clock["sim_s"] - sent >= self.args.drive_timeout:
                     self.post(f"/api/robot/{robot}/stop")
                     status = "timeout"
                     break
-                if status == "failed" and previous != "failed":
-                    self.post(f"/api/robot/{robot}/goal", goal)
-                    sends += 1
+                if ended and previous != status:
+                    send()
         except BaseException:
             try:
                 self.post(f"/api/robot/{robot}/stop")
@@ -1354,12 +1412,14 @@ class Trial:
         return {
             "goal_world": [x, y, yaw],
             "goal_navigation": goal,
+            "poses": len(poses),
+            "passed": passed,
             "sent_sim_s": sent,
             "ended_sim_s": clock["sim_s"],
             "nav_status": status,
             "goals_sent": sends,
             "distance_m": round(distance(), 2),
-            "arrived": distance() <= DRIVE_ARRIVAL_M,
+            "arrived": passed == len(poses) - 1 and distance() <= DRIVE_ARRIVAL_M,
         }
 
     def record_states(self, stop: threading.Event, period_s: float = STATE_PERIOD_S):
@@ -1937,11 +1997,18 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("--archive-wait", type=float, default=60.0)
     run.add_argument(
         "--drive-to",
+        action="append",
         type=lambda text: tuple(float(v) for v in text.split(",")),
         metavar="X,Y,YAW",
-        help="Navigate the (single) robot to this world pose before Explore",
+        help="Navigate the (single) robot to this world pose before Explore; "
+        "repeat for a route of poses, driven in order",
     )
-    run.add_argument("--drive-timeout", type=float, default=180.0, help="simulated s")
+    run.add_argument(
+        "--drive-timeout",
+        type=float,
+        default=180.0,
+        help="simulated s, for the whole drive",
+    )
     run.add_argument(
         "--home",
         type=float,
@@ -1973,7 +2040,7 @@ def validate_timings(args) -> None:
         "snapshot_timeout": (0.0, 600.0, False),
         "ready_timeout": (0.0, 3600.0, False),
         "archive_wait": (0.0, 600.0, True),
-        "drive_timeout": (0.0, 600.0, False),
+        "drive_timeout": (0.0, MAX_MINUTES * 60.0, False),
         "home": (0.0, MAX_MINUTES * 60.0, True),
     }
     for name, (low, high, zero_allowed) in bounds.items():
@@ -1983,12 +2050,11 @@ def validate_timings(args) -> None:
             flag = "--" + name.replace("_", "-")
             lowest = f"at least {low:g}" if zero_allowed else f"above {low:g}"
             raise SystemExit(f"{flag} must be {lowest} and at most {high:g}: {value}")
-    if args.drive_to is not None and (
-        len(args.drive_to) != 3 or not all(map(math.isfinite, args.drive_to))
-    ):
-        raise SystemExit(
-            f"--drive-to must be three finite numbers X,Y,YAW: {args.drive_to}"
-        )
+    for pose in args.drive_to or ():
+        if len(pose) != 3 or not all(map(math.isfinite, pose)):
+            raise SystemExit(
+                f"--drive-to must be three finite numbers X,Y,YAW: {pose}"
+            )
 
 
 def _interrupt(number, frame):
