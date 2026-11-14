@@ -1190,3 +1190,24 @@ def test_exploring_and_flying_keep_the_idle_timeout(local_rig):
         executor.on_status(status(executor, i, "blocked"))
         executor.tick(start + i)
     assert executor.active
+
+
+def test_a_route_is_continued_to_a_goal_the_map_moved(local_rig):
+    bridge, executor, clients = local_rig
+    session = begin(local_rig)
+    first = executor.request_id
+    executor.on_local_path(wire(executor))
+    path = executor.path
+    assert executor.retarget({"x": 7.4, "y": 0.5, "frame_id": "map"})
+    # the same session and path, a new request carrying the moved goal
+    assert executor.session_id == session and executor.request_id != first
+    assert executor.path is path and executor.active
+    sent = clients[0].call_async.call_args.args[0]
+    assert (sent.session_id, sent.goal.x, sent.goal.y) == (session, 7.4, 0.5)
+    # not while that request is unanswered, nor for an exploration
+    assert not executor.retarget({"x": 7.0, "y": 0.5, "frame_id": "map"})
+    accept(clients)
+    assert executor.retarget({"x": 7.0, "y": 0.5, "frame_id": "map"})
+    executor.end("test")
+    begin(local_rig, "EXPLORE")
+    assert not executor.retarget({"x": 7.0, "y": 0.5, "frame_id": "map"})

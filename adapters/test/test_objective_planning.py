@@ -1672,3 +1672,48 @@ def test_home_probe_keeps_full_energy_estimate_distinct_from_executable_prefix(
     assert plan.poses[-1].x == 1
     assert plan.estimated_home_route_length_m == 40
     bridge.follow_path.assert_not_called()
+
+
+def test_a_ground_robot_going_home_follows_the_home_keyframe(monkeypatch):
+    """fleet6-base-r1 (2026-11-14): loop closures on the way back moved the
+    home keyframe up to 0.7 m in the planning frame; the robots drove to where
+    it had been at the command."""
+    current = authority()
+
+    def home_at(x, y):
+        current["home"] = {
+            "keyframe_id": "home",
+            "T_navigation_home": [
+                [1.0, 0.0, 0.0, x],
+                [0.0, 1.0, 0.0, y],
+                [0.0, 0.0, 1.0, 0.1],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        }
+
+    home_at(0.0, 0.0)
+    bridge, planner, _ = rig(monkeypatch, lambda req: response_for(req))
+    bridge.cfg = {}
+    bridge.robot_type = "bunker"
+    planner.authority_reader = NS(current=lambda: current)
+    executor = Mock()
+    executor.begin.return_value = "session"
+    executor.retarget.return_value = True
+    monkeypatch.setattr("adapters.local_execution.local_executor", lambda b: executor)
+    assert planner.return_home()
+    assert executor.begin.call_args.kwargs["goal"]["x"] == 0.0
+    planner.tick()
+    home_at(0.05, 0.05)  # under HOME_MOVED_M: the goal stands
+    planner.tick()
+    executor.retarget.assert_not_called()
+    home_at(-0.7, 0.06)
+    planner.tick()
+    goal = executor.retarget.call_args.args[0]
+    assert (goal["x"], goal["y"], goal["frame_id"]) == (-0.7, 0.06, planner.frame)
+    planner.tick()  # sent once
+    assert executor.retarget.call_count == 1
+    # a Navigate goal is the operator's: it does not follow the keyframe
+    assert planner.navigate({"x": 12.0, "y": 0.0})
+    home_at(-2.0, 0.0)
+    planner.tick()
+    assert executor.retarget.call_count == 1
