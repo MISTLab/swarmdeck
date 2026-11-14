@@ -21,9 +21,15 @@ that end to end, on the Docker host of the simulation:
    (``tools/sim_trial_metrics.py snapshot`` in a throwaway mapping container)
    together with the fleet state;
 6. after ``--minutes`` simulated minutes, stops exploration, takes the final
-   snapshot, saves the peer-map volume (``.staging`` excluded), every
-   container's log and ``mgg.log``;
-7. tears the stack down (unless ``--keep-stack``) and writes ``metrics.json``.
+   snapshot and requests the archival maps;
+7. with ``--home SECONDS``, the Home phase, apart from the exploration
+   window: sends every robot the dashboard's Return Home and waits until
+   each is back within 1 m of where it stood parked (a drone landed there),
+   or SECONDS simulated seconds have passed, then stops whoever is not home
+   (``home.json``; ``tools/subt_ground_score.py`` scores it);
+8. saves the peer-map volume (``.staging`` excluded), every container's log
+   and ``mgg.log``, tears the stack down (unless ``--keep-stack``) and writes
+   ``metrics.json``.
 
 ``analyze RUN_DIR...`` recomputes the metrics of saved runs; given several
 (paired runs), it also reports each run's coverage as a fraction of the
@@ -98,7 +104,14 @@ STATE_PERIOD_S = 1.0
 # "failed" one farther than this is sent again (the server's own "active"
 # and an adapter's "idle" may both precede the claimed goal).
 DRIVE_ARRIVAL_M = 1.0
-# The fields of a fleet state that scripts/drone_run_report.py judges.
+# --home: a robot is home this close (m) to where it stood parked, a drone
+# once it also reports `landed`; the phase ends when every robot has been
+# home for HOME_SETTLE_S simulated seconds (tools/subt_ground_score.py then
+# measures the arrivals from ground truth).
+HOME_ARRIVAL_M = 1.0
+HOME_SETTLE_S = 5.0
+# The fields of a fleet state that scripts/drone_run_report.py judges, and
+# the navigation failure the Home score reports.
 STATE_FIELDS = (
     "robot_id",
     "online",
@@ -110,6 +123,7 @@ STATE_FIELDS = (
     "peer_slam",
     "exploration_status",
     "nav_status",
+    "nav_failure_reason",
 )
 
 # Runs in the server container, which has `websockets`: the dashboard's own
@@ -155,18 +169,41 @@ def replay_recording_enabled(explicit):
 def gui_commands(action: str, robots: list[str]) -> list[dict]:
     """The dashboard's messages for ``action``: ``start`` / ``stop`` explore
     (no robot: the fleet-wide Explore, which releases parked robots in turn),
-    or ``takeoff`` for each named drone."""
-    if action == "takeoff":
+    ``takeoff`` for each named drone, or ``home`` (Return Home) for each
+    named robot."""
+    if action in ("takeoff", "home"):
         if not robots:
-            raise ValueError("takeoff needs the drones to launch")
-        return [
-            {"type": "flight_command", "robot_id": robot, "action": "takeoff"}
-            for robot in robots
-        ]
+            raise ValueError(f"{action} needs its robots")
+        message = (
+            {"type": "flight_command", "action": "takeoff"}
+            if action == "takeoff"
+            else {"type": "return_home"}
+        )
+        return [{**message, "robot_id": robot} for robot in robots]
     return [
         {"type": f"{action}_explore", **({"robot_id": robot} if robot else {})}
         for robot in (robots or [""])
     ]
+
+
+def not_home(positions: dict, parked: dict, fleet: list[dict]) -> list[str]:
+    """The robots of ``parked`` that are not home: farther than
+    HOME_ARRIVAL_M (planar) from where they stood parked, without a
+    position, or a robot with a flight state other than ``landed``."""
+    flights = {
+        robot.get("robot_id"): (robot.get("flight") or {}).get("state")
+        for robot in fleet
+    }
+    away = []
+    for robot, (x, y) in parked.items():
+        position = positions.get(robot)
+        if (
+            position is None
+            or math.hypot(position[0] - x, position[1] - y) > HOME_ARRIVAL_M
+            or flights.get(robot) not in (None, "landed")
+        ):
+            away.append(robot)
+    return away
 
 
 def fleet_drones(robots: list[dict]) -> list[str]:
@@ -929,6 +966,10 @@ class Trial:
         self.state_recorder: threading.Thread | None = None
         # Drones sent a take-off: an exceptional exit stops (hovers) them.
         self.drones_launched: list[str] = []
+        # Where each robot stood parked (world x, y), and whether Return
+        # Home was sent: an exceptional exit then stops every robot.
+        self.parked: dict[str, tuple[float, float]] = {}
+        self.homing = False
         # Set when the stack must go even with --keep-stack.
         self.teardown_reason: str | None = None
         self.state_recorder_stop = threading.Event()
@@ -1174,6 +1215,69 @@ class Trial:
                 failed.append(f"{drone}: undelivered")
         if failed:
             raise TrialError("drone stop not delivered: " + "; ".join(failed))
+
+    def stop_robots(self, robots: list[str] | None = None):
+        """The operator's stop for each robot (all by default): a ground
+        robot's navigation ends, a drone hovers."""
+        failed = []
+        for robot in self.robots if robots is None else robots:
+            try:
+                self.post(f"/api/robot/{robot}/stop")
+            except (OSError, ValueError) as exc:
+                failed.append(f"{robot}: {exc}")
+        if failed:
+            raise TrialError("stop not delivered: " + "; ".join(failed))
+
+    def home(self, sleep=time.sleep) -> dict:
+        """The Home phase: send every robot the dashboard's Return Home and
+        wait until all of them have been home (``not_home``) for
+        HOME_SETTLE_S, or ``--home`` simulated seconds have passed; then stop
+        the robots that are not home. Returns and saves ``home.json``."""
+        clock = self.clock()
+        record = {
+            "command_sim_s": clock["sim_s"],
+            "command_wall_s": time.time(),
+            "timeout_s": self.args.home,
+            "robots": self.robots,
+        }
+        # Before sending: a Return Home that fails half-way may have arrived.
+        self.homing = True
+        self.gui("home", "commands.jsonl", self.robots)
+        print(f"{self.label}: Return Home from sim {clock['sim_s']:.0f} s")
+        ended, away, home_since = "timeout", list(self.robots), None
+        last_sim, progressed = clock["sim_s"], time.monotonic()
+        while clock["sim_s"] - record["command_sim_s"] < self.args.home:
+            sleep(1.0)
+            clock = self.clock()
+            if clock["sim_s"] > last_sim:
+                last_sim, progressed = clock["sim_s"], time.monotonic()
+            if time.monotonic() - progressed > CLOCK_WEDGE_S:
+                raise TrialError("simulation clock stopped for 300 wall seconds")
+            try:
+                fleet = self.fleet()
+            except (OSError, ValueError, KeyError):
+                continue
+            positions = {
+                robot: row[2:4] for robot, row in clock.get("robots", {}).items()
+            }
+            away = not_home(positions, self.parked, fleet)
+            if away:
+                home_since = None
+            elif home_since is None:
+                home_since = clock["sim_s"]
+            elif clock["sim_s"] - home_since >= HOME_SETTLE_S:
+                ended = "all home"
+                break
+        if away:
+            self.stop_robots(away)
+        self.homing = False
+        end = self.clock()
+        record.update(
+            end_sim_s=end["sim_s"], end_wall_s=time.time(), ended=ended, away=away
+        )
+        (self.run / "home.json").write_text(json.dumps(record, indent=2))
+        print(f"{self.label}: Home phase ended: {ended}, not home: {away or 'none'}")
+        return record
 
     def post(self, path: str, body: dict | None = None) -> dict:
         request = urllib.request.Request(
@@ -1685,6 +1789,9 @@ class Trial:
                 for robot in self.robots
             },
         }
+        self.parked = {
+            robot: tuple(clock["robots"][robot][2:4]) for robot in self.robots
+        }
         self.snapshot("0000")
         # After the parked calibration: a drone leaves its pad first.
         start["drones"] = self.take_off_drones(fleet_drones(list(parked.values())))
@@ -1718,6 +1825,8 @@ class Trial:
             print(f"{self.label}: trial incomplete: {error}", file=sys.stderr)
         # A stale archival product is reported in maps.json, not fatal.
         self.phase("request_archive", self.request_archive)
+        if self.args.home:
+            self.home()
 
     def execute(self) -> dict:
         """The whole trial. Whatever fails, the artifacts are saved phase by
@@ -1744,6 +1853,8 @@ class Trial:
                     self.phase(
                         "stop_explore", lambda: self.gui("stop", "commands.jsonl")
                     )
+                if self.homing:
+                    self.phase("stop_robots", self.stop_robots)
                 if self.drones_launched:
                     # Nor a drone, from its take-off on: its flight
                     # controller carries on without the trial. Stop it
@@ -1830,6 +1941,14 @@ def parser() -> argparse.ArgumentParser:
         help="Navigate the (single) robot to this world pose before Explore",
     )
     run.add_argument("--drive-timeout", type=float, default=180.0, help="simulated s")
+    run.add_argument(
+        "--home",
+        type=float,
+        default=0.0,
+        metavar="SECONDS",
+        help="after the exploration, send Return Home to every robot and wait "
+        "up to this many simulated seconds (0: no Home phase)",
+    )
     run.add_argument("--per-robot-explore", action="store_true")
     run.add_argument("--keep-stack", action="store_true")
     run.add_argument("--label")
@@ -1850,6 +1969,7 @@ def validate_timings(args) -> None:
         "ready_timeout": (0.0, 3600.0, False),
         "archive_wait": (0.0, 600.0, True),
         "drive_timeout": (0.0, 600.0, False),
+        "home": (0.0, MAX_MINUTES * 60.0, True),
     }
     for name, (low, high, zero_allowed) in bounds.items():
         value = getattr(args, name)

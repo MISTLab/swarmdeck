@@ -2522,3 +2522,85 @@ def test_controller_capture_and_raw_replay_share_explicit_recording_policy(
     explicit, enabled
 ):
     assert sim_trial.replay_recording_enabled(explicit) is enabled
+
+
+# ------------------------------------------------------------ Home phase
+
+
+def test_return_home_is_the_dashboards_message_for_each_robot():
+    assert sim_trial.gui_commands("home", ["robot_0", "robot_5"]) == [
+        {"type": "return_home", "robot_id": "robot_0"},
+        {"type": "return_home", "robot_id": "robot_5"},
+    ]
+    with pytest.raises(ValueError):
+        sim_trial.gui_commands("home", [])
+
+
+def test_a_robot_is_home_within_a_metre_and_a_drone_only_once_landed():
+    parked = {"robot_0": (0.0, 0.0), "robot_1": (0.0, 2.0), "robot_5": (-3.0, 0.0)}
+    positions = {"robot_0": (0.6, 0.6), "robot_1": (0.0, 3.1), "robot_5": (-3.0, 0.2)}
+    flying = [fleet_robot("robot_0"), fleet_robot("robot_5", "flying")]
+    assert sim_trial.not_home(positions, parked, flying) == ["robot_1", "robot_5"]
+    landed = [fleet_robot("robot_5", "landed")]
+    assert sim_trial.not_home(positions, parked, landed) == ["robot_1"]
+    # a robot the recorder lost is not home
+    assert sim_trial.not_home({}, {"robot_0": (0.0, 0.0)}, []) == ["robot_0"]
+
+
+def home_trial(tmp_path, positions, timeout="300"):
+    """A two-robot trial in its Home phase; each clock read advances 2 s and
+    takes the next robot_1 position (robot_0 stands at home throughout)."""
+    trial = sim_trial.Trial(run_args(tmp_path, "--home", timeout))
+    trial.run.mkdir(parents=True)
+    trial.robots = ["robot_0", "robot_1"]
+    trial.parked = {"robot_0": (0.0, 0.0), "robot_1": (0.0, 2.0)}
+    sent, posts = [], []
+    sim = iter(range(1000, 100_000, 2))
+    where = iter(positions)
+    last = [positions[0]]
+
+    def clock():
+        last[0] = next(where, last[0])
+        return {
+            "sim_s": next(sim),
+            "robots": {
+                "robot_0": [0, 0, 0.1, 0.0, 0.2, 0.0],
+                "robot_1": [0, 0, *last[0], 0.2, 0.0],
+            },
+        }
+
+    trial.clock = clock
+    trial.fleet = lambda: [fleet_robot("robot_0"), fleet_robot("robot_1")]
+    trial.gui = lambda action, log, robots=None: sent.append((action, robots))
+    trial.post = lambda path, body=None: posts.append(path) or {}
+    return trial, sent, posts
+
+
+def test_the_home_phase_ends_once_every_robot_has_been_home_for_five_seconds(
+    tmp_path,
+):
+    trial, sent, posts = home_trial(tmp_path, [(40.0, 2.0), (20.0, 2.0), (0.5, 2.0)])
+    record = trial.home(sleep=lambda s: None)
+    assert sent == [("home", ["robot_0", "robot_1"])]
+    assert posts == [] and trial.homing is False
+    assert (record["ended"], record["away"]) == ("all home", [])
+    assert record["command_sim_s"] == 1000
+    # home at the third read (1004 s), settled 6 s later, then the end read
+    assert record["end_sim_s"] == 1012
+    assert json.loads((trial.run / "home.json").read_text()) == record
+
+
+def test_a_robot_not_home_at_the_timeout_is_stopped(tmp_path):
+    trial, sent, posts = home_trial(tmp_path, [(40.0, 2.0)], timeout="60")
+    record = trial.home(sleep=lambda s: None)
+    assert (record["ended"], record["away"]) == ("timeout", ["robot_1"])
+    assert posts == ["/api/robot/robot_1/stop"]
+    assert record["end_sim_s"] - record["command_sim_s"] == 62
+    assert record["timeout_s"] == 60.0
+
+
+def test_no_home_phase_without_the_flag_and_its_timeout_is_bounded(tmp_path):
+    assert run_args(tmp_path).home == 0.0
+    sim_trial.validate_timings(run_args(tmp_path, "--home", "1200"))
+    with pytest.raises(SystemExit, match="--home"):
+        sim_trial.validate_timings(run_args(tmp_path, "--home", "1201"))
