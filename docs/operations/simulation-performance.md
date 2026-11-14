@@ -106,6 +106,85 @@ a live ROS/ARGoS trajectory comparison. The Fast-LIVO2 link's single-callback
 non-lockstep polling and lockstep timeout behavior also warrant profiling under
 large fleets before changing executor scheduling.
 
+## Timers that count wall seconds
+
+Every ROS node in the simulation runs on `/clock`, but anything timed with
+`time.monotonic()`, `asyncio.sleep`, `create_wall_timer` or `WallRate` counts
+wall seconds. Below real time, a wall timer of X seconds runs out after
+RTF x X simulated seconds (at 0.58: 30 s is 17 simulated seconds). The ones
+that change what a robot does, most consequential first (read from the code,
+2026-11-14; not each measured):
+
+| Timer | Value | Where | Clock |
+|---|---|---|---|
+| Local controller recovery deadline | 15 s | `adapters/local_execution.py` `controller_replan_deadline_s` | wall |
+| Session restart after a failure | 5 s | `adapters/continuous_exploration.py` `RESUME_DELAY_S` | wall |
+| Peer separation: close settle, yield hold, peer freshness, peer speed estimate | 4 / 2 / 3 s | `adapters/peer_separation.py`, `peer_coordination.py` (`clock=time.monotonic`) | wall |
+| Departure interval and timeout | 30 / 30 s | `server/swarmdeck_server/fleet/departure.py` | **the released robot's clock** (was wall) |
+| Reservation settle, lease and authority freshness | 0.15 / 3 s | `adapters/peer_coordination.py` | wall |
+| Terrain no-go zone lifetime | 600 s | `adapters/terrain_exclusions.py` `TTL_S` | wall |
+| Wedge escape, tilt retreat | 15 / 2.5 s, 20 / 3 s | `adapters/adapter_sim/adapter_sim.py`, `adapters/tilt_retreat.py` | wall, stepped by the 5 Hz wall state loop |
+| MGG local plan period | 0.5 s | `mgg_ros/src/local_planner_node.cpp` `create_wall_timer` | wall: more plans per simulated second, not a shorter deadline |
+| Nav2 controller, velocity smoother, local costmap | 20 / 20 / 5 Hz | upstream `WallRate` / `create_wall_timer` | wall: more cycles per simulated second |
+| Drone flight supervisor holds and retries | 45 / 20 / 3 s ... | `adapters/adapter_sim/drone_bridge.py`, `flight_supervisor.py` | wall |
+| Return Home objective probe | 30 s | `adapters/objective_planning.py` `objective_timeout_s` | wall |
+| Server: offline after, unattended alert, stop confirmation | 4 / 45 / 5 s | `server/swarmdeck_server/fleet/registry.py`, `api/state.py` | wall (alerts and liveness only) |
+
+Already on the simulation clock: the 120 s local-execution idle limit and the
+15 s turn timeout (`_activity_time`), the 30 s route progress watchdog, the
+motion fence, every rclpy `create_timer` of the adapter node, MGG's coverage
+(`kTargetStalledS`, `route_retry_s`), guidance, graph and PCI timers, and
+`sim_trial.py`'s `--minutes`, `--home` and `--drive-timeout`.
+
+The remedy for the rest is a simulation that holds real time (next section),
+not moving each timer: at RTF 1.0 the two clocks agree.
+
+## Six robots: where a tick goes, and holding real time
+
+Measured 2026-11-14 on the workstation (20 threads, RTX 4070), 5 ground robots
+and a drone in SubT, 3-minute smokes, `--render gpu --odometry drift`. ARGoS's
+tick is one serial chain: its main thread waits in turn on rendering, on the
+readback of the sensor images, and on the ROS-side bridge reading the
+observation, so the chain's total, not any one core, sets the speed.
+
+| Share of wall time (main thread) | Baseline, RTF 0.55 | Readback patch, 0.85 | No camera, 1.00 |
+|---|---|---|---|
+| Waiting for the readback thread (`reshapeImageImpl`, float atlas page) | 24 % | 25 % | 15 % |
+| Waiting for the render driver thread / GPU, nothing running | 12 % / 11 % | 4 % / 6 % | under 3 % / 3 % |
+| Waiting for the render worker (scene sync, submit) | 9 % | 11 % | 12 % |
+| Blocked sending the observation to the bridge (`sendto`) | 26 % | 34 % | 28 % |
+| Physics, control, sensing (worker threads) | 3 % | 3 % | 3 % |
+| Running (packing the observation) | 5.5 % | 6.5 % | 3.6 % |
+| Sleeping to hold real time | 0 | 0 | 27 % |
+
+- Scans and odometry arrived at 10.00 Hz of simulated time for all six robots
+  in every run, with no gap over 0.10 s.
+- Not the limit: ARGoS worker threads and Jolt (physics under 2 % of ARGoS's
+  CPU), preemption (threads waited under 2 % for a core; pinning would gain
+  nothing), the GPU (31-32 % busy).
+- `SWARMDECK_CAMERA_MODALITIES=none` is the trial setting: nothing that plans
+  reads the camera, and with no camera the float page holds only lidar faces.
+- `deploy/patches/argos/apply_due_rows_readback.py` is the fix for runs that
+  keep the cameras; it needs a rebuilt ARGoS image.
+- Off ARGoS's path but large: `swarmdeck_mesh_relay.py` runs one thread at
+  57-67 % of a core with six robots (3 % with one).
+
+## Several stacks at once
+
+`tools/sim_slot.sh COMMAND...` runs COMMAND in a free simulation slot (0-2)
+and `tools/sim_slot.sh --all COMMAND...` takes all three for a run of three
+or more robots. `SWARMDECK_SIM_SLOT` moves the stack's host ports (slot 0's
+plus 100 per slot: server 8080, 8180, 8280) and its reset directory
+(`sessions/simulation-reset-slot<N>`); slots 1 and 2 get `-slot<N>` appended
+to `COMPOSE_PROJECT`. Each Compose project already has its own network and
+IPC namespace, so ROS discovery and shared memory do not cross stacks;
+`SWARMDECK_HOST_NETWORK` therefore runs in slot 0 only. Slot 0 also holds the
+old `/tmp/swarmdeck-sim.lock`. The dashboard's video assumes slot 0's ports.
+As of 2026-11-14 the wrapper, the ports and the launcher are unit-tested
+(`tests/deployment/test_sim_slot.py`); two stacks have not yet been run side
+by side, so the number of single-robot slots the machine carries at real
+time is not measured.
+
 ## Bistro terrain and deployment
 
 Bistro configurations deploy the fleet on a two-metre grid near `(-13, 5)`,
