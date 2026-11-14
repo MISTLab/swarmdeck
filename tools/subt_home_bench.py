@@ -2,13 +2,14 @@
 """Return Home from chosen places of the SubT Finals world, one robot a trial, and its score.
 
 usage: python3 tools/subt_home_bench.py run [--locations stem,far_branch] [--prefix home]
-           [--minutes 0.1] [--json OUT] [-- SIM_TRIAL_ARGS...]
+           [--minutes 0.1] [--hold-lock] [--json OUT] [-- SIM_TRIAL_ARGS...]
        python3 tools/subt_home_bench.py score RUN_DIR... [--json OUT]
 
 ``run`` drives ``tools/sim_trial.py`` of this checkout once per location of
 ``configs/subt_home_bench.yaml``, each trial under ``flock
 /tmp/swarmdeck-sim.lock`` so other users of the simulator can take the lock
-between trials. The robot starts parked in its hangar slot and is driven out
+between trials (``--hold-lock``: the lock is taken once, for all of them: on
+a busy machine every trial otherwise queues again). The robot starts parked in its hangar slot and is driven out
 along the location's route, pose by pose (sim_trial ``--drive-to``, each pose
 facing the next), so it arrives with the map and the trail of having driven
 there; it then explores for ``--minutes`` (default 0.1: six seconds, the
@@ -38,6 +39,7 @@ within 1.0 m of the start pose, half the hangar's slot pitch, in time within
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import math
 import subprocess
@@ -233,6 +235,10 @@ def run_trials(a, extra):
     trials = REPO / "sessions" / "sim-trials"
     trials.mkdir(parents=True, exist_ok=True)
     runs = []
+    held = None
+    if a.hold_lock:
+        held = open(spot.LOCK, "a")
+        fcntl.flock(held, fcntl.LOCK_EX)
     for location in locations:
         label = f"{a.prefix}-{location}"
         run = trials / label
@@ -241,15 +247,18 @@ def run_trials(a, extra):
             print(f"{label}: done before, kept", flush=True)
             continue
         print(f"{label}: running", flush=True)
+        command = trial_command(location, label, a.minutes, extra)
         with (trials / f"{label}.log").open("w") as log:
             code = subprocess.run(
-                trial_command(location, label, a.minutes, extra),
+                command[2:] if held else command,
                 check=False,
                 cwd=REPO,
                 stdout=log,
                 stderr=subprocess.STDOUT,
             ).returncode
         print(f"{label}: exit {code}", flush=True)
+    if held:
+        held.close()
     score_runs([r for r in runs if (r / "home.json").exists()], a.json)
 
 
@@ -264,6 +273,9 @@ def main(argv=None):
     run.add_argument("--locations", help="comma-separated (default: all)")
     run.add_argument("--minutes", type=float, default=0.1, help="explored first")
     run.add_argument("--prefix", default="home", help="label prefix")
+    run.add_argument(
+        "--hold-lock", action="store_true", help="one lock for all the trials"
+    )
     run.add_argument("--json", type=Path, metavar="OUT")
     scored = sub.add_parser("score", help="score sim_trial --home runs")
     scored.add_argument("runs", nargs="+", type=Path, metavar="RUN_DIR")
