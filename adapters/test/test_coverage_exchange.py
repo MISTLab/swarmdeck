@@ -77,6 +77,36 @@ def test_actual_mesh_source_and_deployment_bind_peer_attempt(exchange):
     assert len(received) == 1
 
 
+@pytest.mark.parametrize("robot_type", [0, 3])
+def test_trail_position_and_heading_cross_the_mesh_unchanged(exchange, robot_type):
+    # Fleet intent: MGG adds where a robot (a drone too) is and is heading to
+    # the trail it already sends. The relay carries them as it does the trail,
+    # under the same deployment check, each new position as a new sequence.
+    link, node, _ = exchange
+    intent = dict(
+        robot_type=robot_type,
+        trail=[[0.0, 0.0], [2.0, 0.1]],
+        position=[3.1, 0.2],
+        heading=[11.5, -4.0],
+    )
+    sent = node.sent["/swarmdeck/mesh/tx/robot_0/coverage_link"]
+    own = dict(snapshot(), **intent)
+    link.receive_local(NS(data=json.dumps(own)))
+    moved = dict(own, sequence=2, position=[3.6, 0.2])
+    link.receive_local(NS(data=json.dumps(moved)))
+    assert [json.loads(m.data)["snapshot"] for m in sent] == [own, moved]
+    link.receive_local(NS(data=json.dumps(dict(moved, position=[9.0, 9.0]))))
+    assert len(sent) == 2  # A changed snapshot under an old sequence is not sent.
+    receive = node.callbacks[mesh_rx_topic("robot_0", "robot_1", "coverage_link")]
+    peer = dict(snapshot(2), **intent)
+    receive(NS(data=json.dumps(dict(robot_id="robot_1", snapshot=peer))))
+    received = node.sent["/robot_0/mgg/coverage_peer_state"]
+    assert [json.loads(m.data) for m in received] == [peer]
+    stale = dict(peer, sequence=2, deployment_frame="deployment:previous")
+    receive(NS(data=json.dumps(dict(robot_id="robot_1", snapshot=stale))))
+    assert len(received) == 1
+
+
 def test_periodic_snapshot_retransmits_without_inventing_results(exchange):
     link, node, current = exchange
     value = snapshot()
