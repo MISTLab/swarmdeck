@@ -96,6 +96,7 @@ RUN cmake -S /src/argos3/src -B /src/argos3/build \
 # Incremental rebuild preserves the expensive upstream/Filament build cache.
 COPY deploy/patches/argos /tmp/swarmdeck-patches
 RUN python3 /tmp/swarmdeck-patches/apply_parked_lidar.py /src/argos3 \
+    && python3 /tmp/swarmdeck-patches/apply_due_rows_readback.py /src/argos3 \
     && cmake --build /src/argos3/build -j4 \
     && cmake --install /src/argos3/build
 
