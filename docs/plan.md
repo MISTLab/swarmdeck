@@ -283,9 +283,10 @@ Each item names its acceptance gate.
       live exploration path (refined corridor polylines instead of the
       shortcut walk, and Explore can now be refused on terrain). Advance
       `MGG_REV` after one fresh Bistro exploration trial. Speed limits remain
-      unimplemented; `queryIndexedMap` refuses height refinement and prefix
-      truncation whenever speed limits are present, which must be resolved
-      first.
+      unimplemented in MGG: a path carries none, and the local planner's
+      `speed_cap_mps` is only the stopping-distance cap it gives the driver.
+      (The `queryIndexedMap` refusal this item used to name no longer exists
+      in MGG.)
 - [ ] **Cold-start Navigate beyond the first ground ring.** Was measured on
       the `swarmdeck` branch's validated-prefix sections (2026-09-17: 16 of 18
       goals at 3 m within 0.32 m). Those sections are gone; on the `ros2` port

@@ -361,17 +361,16 @@ exist only with a surveyed deployment frame
   age × 0.6 m/s (Nav2's `max_vel_x`) added to the required gap.
 - **Required gap.** The two robots' half chassis lengths, from the platform
   table (the long axis, so conservative across the width), plus a margin:
-  at most `peer_gap_margin_m` (default 0.1 m), and at most what MGG's own
+  at most `peer_gap_margin_m` (default 0.1 m), and at most what the monitor's
   peer clearance for this robot leaves over those half-lengths, less 0.02 m.
-  That clearance is MGG's peer body disc plus half the robot's planning box
-  (length + size extension): `MGG_PEER_BODY_RADIUS_M` (0.6 m, MGG's
-  default) and `MGG_SIZE_EXTENSION_M` (0.05 m, bistro.yaml) in
-  `spawn_fleet.py`, which `deploy/mgg/fleet.launch.py` sets on every
-  simulated planner. A Scout therefore needs 0.911 m from a Spot (clearance
-  0.931 m), a Bunker 1.1165 m (clearance 1.1365 m), so a route MGG admits
-  past a standing peer is not stopped and replanned into the same stop until
-  the budget runs out. `peer_stop_distance_m` in the bridge's exploration
-  config replaces the gap.
+  That clearance is 0.6 m plus half the robot's planning box (length + size
+  extension): `MGG_PEER_BODY_RADIUS_M` and `MGG_SIZE_EXTENSION_M` (0.05 m,
+  bistro.yaml) in `spawn_fleet.py`. The 0.6 m was the radius of MGG's peer
+  body disc; MGG no longer has peer discs (a peer is an ordinary obstacle in
+  its map) and the launch no longer sets one, so the constant now only sizes
+  the monitor's gap. A Scout therefore needs 0.911 m from a Spot (clearance
+  0.931 m), a Bunker 1.1165 m (clearance 1.1365 m).
+  `peer_stop_distance_m` in the bridge's exploration config replaces the gap.
 - **Stop.** When the predicted minimum centre distance over H is below the
   required gap and more than 0.02 m below the age-corrected current
   distance, or below the half-length sum and below the current distance at
@@ -1121,14 +1120,17 @@ the goal as well as below it. A robot whose body touches a wall may leave along 
 centre-line-checked link to the nearest roadmap vertex; that link serves only the
 current route and is never stored, shared or reused.
 
-**Departure first.** From a narrow endpoint, a Navigate or Return Home route may
-start with a turn the robot has no room for. MGG then answers
-`PlanObjective` with `DEPARTURE_FIRST` (status 5) instead of `SUCCEEDED`: `path`
-is a validated leg from the robot to a refuge where it can turn, and `reason`
-says why, for example `reverse to refuge first: 1.8 m; then request the
-objective again`. The leg is MGG's revalidated stored reverse exit or an
-ordinary departure, forward or reverse. The adapter
-(`adapters/objective_planning.py`) handles it as follows:
+**Departure first (older MGG only).** MGG at the exploration v2 lane head
+never answers `DEPARTURE_FIRST`: a robot with no room to turn backs out under
+its local planner, and `PlanObjective` answers only `SUCCEEDED`,
+`CONTINUE_ROUTE` or a refusal. The status value 5 stays reserved in
+`PlanObjective.srv`, and the adapter keeps the handling below for an MGG from
+before that change. Such an MGG, from a narrow endpoint where a Navigate or
+Return Home route starts with a turn the robot has no room for, answers
+`DEPARTURE_FIRST` instead of `SUCCEEDED`: `path` is a validated leg from the
+robot to a refuge where it can turn, and `reason` says why, for example
+`reverse to refuge first: 1.8 m; then request the objective again`. The
+adapter (`adapters/objective_planning.py`) handles it as follows:
 
 - The map identity is checked as for a route; a mismatch is stale, as today.
 - The leg must start within `planning.departure_start_tolerance_m` (0.35 m,
