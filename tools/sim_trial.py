@@ -28,7 +28,8 @@ that end to end, on the Docker host of the simulation:
    each is back within 1 m of where it stood parked (a drone landed there),
    or every ground robot still away has ended its navigation (succeeded or
    failed), or SECONDS simulated seconds have passed, then stops whoever is
-   not home (``home.json``; ``tools/subt_ground_score.py`` scores it);
+   not home (``home.json``; ``tools/subt_ground_score.py`` scores it), and
+   takes one more snapshot, ``snapshots/home``;
 8. saves the peer-map volume (``.staging`` excluded), every container's log
    and ``mgg.log``, tears the stack down (unless ``--keep-stack``) and writes
    ``metrics.json``.
@@ -1888,6 +1889,8 @@ class Trial:
         self.phase("request_archive", self.request_archive)
         if self.args.home:
             self.home()
+            # The map the robots came home on (snapshots/home), with its grids.
+            self.snapshot("home", keep_grids=True)
 
     def execute(self) -> dict:
         """The whole trial. Whatever fails, the artifacts are saved phase by
