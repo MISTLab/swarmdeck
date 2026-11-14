@@ -42,9 +42,15 @@ def test_a_trial_drives_the_route_pose_by_pose_and_then_goes_home():
     assert command[command.index("--scenario") + 1] == (
         "configs/1robot_subt_home_bunker.yaml"
     )
-    assert command.count("--drive-to") == 10
-    first = command[command.index("--drive-to") + 1].split(",")
-    assert [float(v) for v in first[:2]] == [-6.3, -0.4]
+    poses = [c for c in command if c.startswith("--drive-to=")]
+    assert len(poses) == 10
+    assert [float(v) for v in poses[0].split("=")[1].split(",")[:2]] == [-6.3, -0.4]
+    # sim_trial's own parser reads them: a negative x is not an option
+    from tools import sim_trial
+
+    parsed = sim_trial.parser().parse_args(command[command.index("run") :])
+    assert len(parsed.drive_to) == 10 and parsed.drive_to[0][:2] == (-6.3, -0.4)
+    sim_trial.validate_timings(parsed)
     assert float(command[command.index("--home") + 1]) > 120.0
     assert command[-7:] == bench.spot.TRIAL_ARGS
     assert command[command.index("--archive-wait") + 1] == "0"

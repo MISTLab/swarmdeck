@@ -222,7 +222,8 @@ def trial_command(location: str, label: str, minutes: float, extra) -> list[str]
     command += ["--drive-timeout", f"{allowed_s(length):.0f}"]
     command += ["--home", f"{allowed_s(length):.0f}"]
     for x, y, yaw in poses:
-        command += ["--drive-to", f"{x:g},{y:g},{yaw:.3f}"]
+        # One argument: a pose that begins with a minus sign is no option.
+        command.append(f"--drive-to={x:g},{y:g},{yaw:.3f}")
     return command + list(extra or spot.TRIAL_ARGS)
 
 
