@@ -1128,3 +1128,128 @@ def test_turn_on_the_spot_that_never_turns_fails(local_rig):
     assert bridge.pub_cmd.publish.call_args[0][0].angular.z == -0.6
     executor.tick(time.monotonic() + 20)
     assert bridge.nav_status == "failed" and not executor.active
+
+
+def commanded(command, motion, seconds=2.4):
+    """CommandedMotion's answers, 0.2 s apart, for a robot sent ``command``
+    (linear, angular) that makes ``motion``."""
+    from adapters.local_execution import CommandedMotion
+
+    watch, x, yaw, answers = CommandedMotion(), 0.0, 0.0, []
+    for step in range(round(seconds / 0.2) + 1):
+        answers.append(watch.blocked(step * 0.2, *command, x, 0.0, yaw))
+        x, yaw = x + motion[0] * 0.2, yaw + motion[1] * 0.2
+    return answers
+
+
+def test_commanded_motion_tells_blocked_from_moving_and_from_waiting():
+    # MGG's turn on the spot, not made: blocked once two seconds have shown it.
+    assert commanded((0.0, 0.6), (0.0, 0.0))[-1]
+    assert not any(commanded((0.0, 0.6), (0.0, 0.0), seconds=1.8))
+    assert commanded((0.0, -0.6), (0.0, 0.0))[-1]
+    # Slipping round at a third of the rate is turning.
+    assert not any(commanded((0.0, 0.6), (0.0, 0.2), seconds=10))
+    # Sent forward, standing; sent forward, crawling.
+    assert commanded((0.5, 0.0), (0.0, 0.0))[-1]
+    assert not any(commanded((0.5, 0.0), (0.15, 0.0), seconds=10))
+    # An arc: either the travel or the turn made is motion.
+    assert commanded((0.5, 0.6), (0.0, 0.0))[-1]
+    assert not any(commanded((0.5, 0.6), (0.3, 0.0), seconds=10))
+    # Sent nothing (fenced, held, waiting for a path), or next to nothing.
+    assert not any(commanded((0.0, 0.0), (0.0, 0.0), seconds=10))
+    assert not any(commanded((0.1, 0.0), (0.0, 0.0), seconds=10))
+
+
+def test_commanded_motion_does_not_judge_commands_that_cancel_out():
+    from adapters.local_execution import CommandedMotion
+
+    watch = CommandedMotion()
+    for step in range(50):
+        rate = 0.6 if step % 2 else -0.6
+        assert not watch.blocked(step * 0.2, 0.0, rate, 0.0, 0.0, 0.0)
+
+
+def sent(bridge, clock, linear, angular):
+    """Nav2's command as the fence last relayed it."""
+    from adapters.local_motion_fence import bridge_local_fence
+    from adapters.test.test_local_motion_fence import twist
+
+    fence = bridge_local_fence(bridge)
+    fence.last_output, fence.last_output_at = twist(linear, angular), clock[0]
+
+
+def test_a_robot_that_does_not_turn_as_commanded_is_reported_blocked(
+    local_rig, monkeypatch
+):
+    """fleet6-base-r1 robot_0: 16 minutes at the foot of SubT's ramp, sent to
+    turn on the spot against planks MGG's map does not show."""
+    from adapters.local_execution import BLOCKED_REASON
+
+    bridge, executor, _ = local_rig
+    clock = [100.0]
+    monkeypatch.setattr("adapters.local_execution.time.monotonic", lambda: clock[0])
+    begin(local_rig, "EXPLORE")
+    bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "yaw": 0.0}
+    executor.on_local_path(wire(executor))
+    reports = executor.feedback_publisher.publish
+    for _ in range(10):
+        clock[0] += 0.2
+        sent(bridge, clock, 0.0, -0.6)
+        executor.tick(clock[0])
+        assert executor.path is not None
+    clock[0] += 0.2
+    sent(bridge, clock, 0.0, -0.6)
+    executor.tick(clock[0])
+    states = [(call.args[0].state, call.args[0].sequence_id) for call in reports.call_args_list]
+    # Told at once, before the idle report of the path given up.
+    assert states[-2:] == [("blocked", 5), ("idle", 0)]
+    assert executor.path is None and executor.active and executor._recovering
+    assert executor._retry_count == 1
+    bridge.fence_local_motion.assert_called_with(BLOCKED_REASON)
+    # MGG's next start (its way back) is driven after the retry's hold.
+    clock[0] += 10.0
+    executor.tick(clock[0])
+    executor.on_local_path(wire(executor, sequence=6))
+    assert executor.path is not None and executor.path.sequence_id == 6
+
+
+def test_a_robot_held_or_turning_is_not_reported_blocked(local_rig, monkeypatch):
+    bridge, executor, _ = local_rig
+    clock = [100.0]
+    monkeypatch.setattr("adapters.local_execution.time.monotonic", lambda: clock[0])
+    begin(local_rig, "EXPLORE")
+    yaw = [0.0]
+    bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "yaw": yaw[0]}
+    executor.on_local_path(wire(executor))
+    reports = executor.feedback_publisher.publish
+    for step in range(40):
+        clock[0] += 0.2
+        if step < 20:
+            # Turning as sent.
+            sent(bridge, clock, 0.0, 0.6)
+            yaw[0] += 0.12
+        elif step == 20:
+            # The fence holds it: nothing relayed, an old command gone stale.
+            pass
+        executor.tick(clock[0])
+    assert executor.path is not None and not executor._recovering
+    assert all(call.args[0].state != "blocked" for call in reports.call_args_list)
+
+
+def test_a_blocked_turn_on_the_spot_is_reported_before_its_timeout(
+    local_rig, monkeypatch
+):
+    bridge, executor, _ = local_rig
+    clock = [100.0]
+    monkeypatch.setattr("adapters.local_execution.time.monotonic", lambda: clock[0])
+    begin(local_rig, "EXPLORE")
+    bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "yaw": 0.0}
+    bridge.pub_cmd = Mock()
+    executor.on_local_path(turn_wire(executor, -1.0))
+    reports = executor.feedback_publisher.publish
+    for _ in range(12):
+        clock[0] += 0.2
+        executor.tick(clock[0])
+    states = [call.args[0].state for call in reports.call_args_list]
+    assert "blocked" in states
+    assert executor.active and executor._recovering and executor.path is None

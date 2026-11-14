@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import math
 import time
 from uuid import uuid4
@@ -38,6 +39,62 @@ from adapters.local_path import BREAK, START, LocalPathSplicer, local_path
 TURN_RATE_RADPS = 0.6
 TURN_TOLERANCE_RAD = 0.15
 TURN_TIMEOUT_S = 15.0
+# What the robot was sent against what its odometry shows, over
+# BLOCKED_WINDOW_S: with less than BLOCKED_SHARE of the turn or the travel it
+# was commanded, it pushes against something. Nav2's progress checker takes
+# 20 s to say so, counts no turn, and the same path was planned again: planks
+# of 5 to 14 cm at the foot of SubT's ramp, under MGG's 0.2 m cells, held a
+# Bunker's turn on the spot for 16 minutes (2026-11-14). A second of MGG's
+# turn rate, or 0.3 m, is a command; less is not judged.
+BLOCKED_WINDOW_S = 2.0
+BLOCKED_SHARE = 0.25
+BLOCKED_MIN_TURN_RAD = 0.6
+BLOCKED_MIN_TRAVEL_M = 0.3
+BLOCKED_REASON = "robot did not move as commanded"
+# A relayed command older than this is no longer what the robot is sent.
+COMMAND_STALE_S = 0.5
+
+
+class CommandedMotion:
+    """The motion the robot was sent over the last BLOCKED_WINDOW_S, against
+    the motion it made. Nothing here imports ROS."""
+
+    def __init__(self):
+        self._samples = collections.deque()
+
+    def clear(self):
+        self._samples.clear()
+
+    def blocked(self, now, linear, angular, x, y, yaw):
+        """Record the command sent now and the pose now; whether the robot
+        made less than BLOCKED_SHARE of the window's commanded turn and of
+        its commanded travel, of whichever it was commanded at all."""
+        samples = self._samples
+        if samples and now < samples[-1][0]:
+            samples.clear()  # Simulation clock reset.
+        samples.append((now, linear, angular, x, y, yaw))
+        while len(samples) > 2 and samples[1][0] <= now - BLOCKED_WINDOW_S:
+            samples.popleft()
+        start = samples[0]
+        if now - start[0] < BLOCKED_WINDOW_S:
+            return False
+        travel = turn = 0.0
+        previous = start
+        for sample in list(samples)[1:]:
+            elapsed = sample[0] - previous[0]
+            travel += previous[1] * elapsed
+            turn += previous[2] * elapsed
+            previous = sample
+        travelled = abs(travel) >= BLOCKED_MIN_TRAVEL_M and math.hypot(
+            x - start[3], y - start[4]
+        ) >= BLOCKED_SHARE * abs(travel)
+        turned = abs(turn) >= BLOCKED_MIN_TURN_RAD and abs(
+            math.remainder(yaw - start[5], math.tau)
+        ) >= BLOCKED_SHARE * abs(turn)
+        commanded = (
+            abs(travel) >= BLOCKED_MIN_TRAVEL_M or abs(turn) >= BLOCKED_MIN_TURN_RAD
+        )
+        return commanded and not travelled and not turned
 
 
 def _yaw(pose):
@@ -157,6 +214,7 @@ class LocalPathExecutor:
         self.path = None
         # (path, start yaw, angle, deadline) while that path turns on the spot.
         self._turn = None
+        self._motion = CommandedMotion()
         self.mode = None
         self.reason = ""
         self.on_route_reached = None
@@ -423,16 +481,18 @@ class LocalPathExecutor:
             if accepted:
                 self._feedback(time.monotonic())
             else:
-                self._refuse(msg)
+                self._report(msg, "REFUSED")
 
-    def _refuse(self, msg):
-        """Report a LocalPath this executor will not drive. Caller locks."""
+    def _report(self, path, state):
+        """Tell MGG at once what became of LocalPath ``path``: REFUSED, this
+        executor will not drive it; BLOCKED, the robot did not move on it as
+        commanded. Caller locks."""
         report = self.feedback_type()
         report.header.frame_id = self.frame
         report.header.stamp = self.bridge.node.get_clock().now().to_msg()
         report.session_id = self.session_id
-        report.epoch, report.sequence_id = msg.epoch, msg.sequence_id
-        report.state = getattr(self.feedback_type, "REFUSED", "refused")
+        report.epoch, report.sequence_id = path.epoch, path.sequence_id
+        report.state = getattr(self.feedback_type, state, state.lower())
         report.progress_m, report.speed_mps = 0.0, 0.0
         fence = bridge_local_fence(self.bridge)
         report.deceleration_mps2 = fence.bounds.deceleration_mps2
@@ -775,11 +835,12 @@ class LocalPathExecutor:
         self._feedback_at = now
 
     def _step_turn(self, now):
-        """One step of a turn on the spot. Caller locks."""
+        """One step of a turn on the spot; the turn rate it sent the robot.
+        Caller locks."""
         path, start, angle, deadline = self._turn
         if path is not self.path:
             self._turn = None  # Replaced or ended, and fenced by whoever did it.
-            return
+            return 0.0
         remaining = angle - math.remainder(self.bridge.map_pose()["yaw"] - start, math.tau)
         if abs(remaining) <= TURN_TOLERANCE_RAD or remaining * angle < 0:
             self._turn = None
@@ -795,6 +856,42 @@ class LocalPathExecutor:
             cmd = Twist()
             cmd.angular.z = math.copysign(TURN_RATE_RADPS, remaining)
             self.bridge.pub_cmd.publish(cmd)
+            return cmd.angular.z
+        return 0.0
+
+    def _give_up_blocked(self, now, activity_now, turn_rate):
+        """Give up the path once the robot does not move on it as commanded
+        (CommandedMotion), and tell MGG so; whether it did. ``turn_rate`` is
+        what this tick's turn on the spot sent. Caller locks."""
+        path = self.path
+        pose = getattr(self.bridge, "map_pose", None)
+        if (
+            path is None
+            or self._recovering
+            or not ground_robot(self.bridge)
+            or not callable(pose)
+        ):
+            self._motion.clear()
+            return False
+        linear, angular = 0.0, turn_rate
+        fence = bridge_local_fence(self.bridge)
+        sent = fence.last_output
+        if (
+            self._turn is None
+            and sent is not None
+            and now - fence.last_output_at <= COMMAND_STALE_S
+        ):
+            linear, angular = float(sent.linear.x), float(sent.angular.z)
+        at = pose()
+        if not self._motion.blocked(
+            activity_now, linear, angular, at["x"], at["y"], at["yaw"]
+        ):
+            return False
+        self._motion.clear()
+        self._splice("broken", path, BLOCKED_REASON)
+        self._report(path, "BLOCKED")
+        self.controller_finished("failed", BLOCKED_REASON)
+        return True
 
     def _activity_time(self, now):
         # Simulation motion uses /clock; hardware and transport/recovery
@@ -813,8 +910,9 @@ class LocalPathExecutor:
             self._execution_available(now)
             if not self.active:
                 return
+            turn_rate = 0.0
             if self._turn is not None:
-                self._step_turn(self._activity_time(now))
+                turn_rate = self._step_turn(self._activity_time(now))
             fence = bridge_local_fence(self.bridge)
             missed = max(0, fence.missed_count - self._missed_seen)
             self.misses += missed
@@ -835,6 +933,8 @@ class LocalPathExecutor:
                     self._last_xy = xy
             if activity_now - self.last_activity >= 120.0:
                 self._fail("local execution idle for 120 s")
+                return
+            if self._give_up_blocked(now, activity_now, turn_rate):
                 return
             if self._ready and now - self._feedback_at >= 0.2 - 1e-9:
                 self._feedback(now)

@@ -206,8 +206,10 @@ class LocalMotionFence:
         self.missed_count = 0
         self.missed_at: float | None = None
         self.speed_cap_mps = 0.0
-        # The last command this fence let through, re-capped by the watchdog.
+        # The last command this fence let through, re-capped by the watchdog,
+        # and when the controller sent it (time.monotonic()).
         self.last_output = None
+        self.last_output_at = 0.0
         self._missed_counted = False
         self._arrival = False
         self._progress: RouteProgress | None = None
@@ -449,6 +451,7 @@ def local_fence_command(bridge, cmd, now: float | None = None):
     out = fence.limit(cmd, *_fence_inputs(bridge, fence), now)
     # Only a command the shared relay will publish may be re-capped later.
     fence.last_output = out if _relay_open(bridge) else None
+    fence.last_output_at = now
     return out
 
 

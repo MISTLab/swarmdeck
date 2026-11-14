@@ -49,6 +49,8 @@ def is_physical_no_progress_failure(reason) -> bool:
     Either the controller's explicit progress-checker result, the adapter's
     own route progress watchdog (``adapters.route_progress``), which catches a
     robot rocking on an obstacle without ever leaving Nav2's movement radius,
+    the local executor's report of a robot that did not move as commanded
+    (``adapters.local_execution`` CommandedMotion),
     or the tilt guard's recoverable forms (``adapters.tilt_guard``): a robot starting
     to climb what it pushes against. The guard's terminal-limit form is
     deliberately not matched, so it stays terminal. Or the drone's EGO-Planner finding no trajectory (``adapters.ego_route``), which
@@ -59,6 +61,7 @@ def is_physical_no_progress_failure(reason) -> bool:
         isinstance(reason, str)
         and re.search(
             r"\bfailed to make progress\b|\bno progress along the route\b"
+            r"|\bdid not move as commanded\b"
             r"|\btilt rising\b[^;]*\bwithout progress\b"
             r"|\btilt \d+° past the \d+° limit \([^;]*\); replanning\b"
             r"|\btrajectory failed\b[^;]*; replanning\b",
