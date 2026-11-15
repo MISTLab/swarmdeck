@@ -354,6 +354,9 @@ carries, in the deployment frame, to 0.1 m:
 - `blocked` and `width`: where the robot was reported blocked (it did not move
   as commanded) and still keeps away from, the newest 16 as `[x, y, seconds
   left]` (to 10 s), and its body's width in metres (at most about 0.3 kB).
+- `frontiers`: a ground robot's ways on, as `[x, y, z]`: the open frontiers of
+  its own map 6–15 m from a ground trail, the 16 nearest to it (at most about
+  0.3 kB).
 
 A peer's position and heading point lapse 5 s after its last snapshot arrived;
 its trail does not. The rules that use them, one sentence each:
@@ -362,19 +365,24 @@ its trail does not. The rules that use them, one sentence each:
 |---|---|
 | **Claim.** A frontier within 6 m of another robot's heading point is that robot's, and is not offered as a global target. | `selectCoverageTarget` |
 | **Tie.** Of two robots holding targets within 6 m of each other, the one nearer to its own target keeps it (the lower id when the two distances differ by 4 m or less); the other drops it without marking it. | `selectCoverageTarget`, `keepsTargetFrom` |
-| **No retake.** A target released for lack of progress (10 s, on the way to it or with a ground robot within 3 m) is not spent, and is not offered to that robot again until it has moved 6 m from where it stalled. | `selectCoverageTarget` |
+| **No retake.** A target released for lack of progress (10 s, on the way to it or with a ground robot within 3 m) is not spent, and is not offered to that robot again until it has moved 6 m from where it stalled; the 10 s start when the local planner first reports a path toward the target, so a robot waiting in the departure queue or without a path is not stalled. | `selectCoverageTarget`, `onLocalPlannerStatus` |
 | **Trouble spots.** A place where a robot tipped or was reported blocked is shared, and a robot at least as wide as the reporter treats it as its own: where a robot tipped is a no-go zone for every platform (SwarmDeck shares those, see "Recoverable terrain trips"), where it was blocked is kept a body's radius from while exploring, for the reporter's own five minutes, by every robot no narrower; no target is offered or held in either. | `peerBlocked`, `inTroubleSpot`, local planner `setSharedBlocked` |
 | **Local roaming.** Where another robot is, its heading point and the straight line between them (a point every 2 m, only to a heading point within 15 m) count as that robot's trail in the local planner's gain, so a follower turns off instead of chasing the leader's tip. | `coverageVisited` to `visited_by_others` |
 | **Drone trail.** Ground a drone has flown over counts as seen (in the local gain, and in the 6–15 m band below), but ground robots do not route over it and it puts no frontier within reach. | `peerPoints` |
 | **Drone goals.** The drone chooses its goals from what it has itself seen and flown: a viewpoint within 4 m of its own trail (bar its last 4 m) is no goal, and no other robot's trail, position or heading closes one. (With the other robots' trails counted, five ground robots left the drone no goal for 19 of 20 minutes, and the rule that then sent it over their trails gave it a goal across 10 m of rock: `fleet6-integ1-r1`, `fleet6-integ2-r1`, 2026-11-14.) Ground robots still count the drone's trail as seen. | `droneTrail` |
 | **Never idle.** A robot whose local planner has nothing to gain takes the nearest frontier of its own map that lies 6–15 m from a ground robot's trail, else the nearest one whatever its distance from the trails, that is not looked at, spent, off its floor or another robot's. | `selectCoverageTarget` |
+| **Shared frontiers.** Each robot shares its nearest open frontiers (bounded, 16), and a robot with nothing fresh locally takes the nearest unclaimed frontier of any robot, routed over the trails; the claim rule is unchanged. | `openFrontiers`, `peerFrontiers`, `selectCoverageTarget` |
 
-Roaming stays local: a path that only follows another robot's trail (gain 0.3
-a ray instead of 1) is still a local path, and the global planner gives a
-target only after the local planner has reported `no_gain` for 1 s.
+A path that only follows another robot's trail (gain 0.3 a ray instead of 1)
+is still driven, but the local planner reports it as `following another
+robot's trail: no_gain`: nothing fresh. After 1 s of that the global planner
+offers a way on (this robot's or a shared one); a frontier outside the 6–15 m
+band is offered only once the local planner has nothing at all to gain. A
+shared target ends when a ground robot's trail has come within 6 m of it.
 
 MGG logs each ground target when it is taken, `coverage target (x, y):`
-followed by `frontier` or `frontier outside the band`, and why it ended:
+followed by `frontier`, `frontier outside the band` or `another robot's
+frontier`, and why it ended:
 `coverage target (x, y) ended:` followed by `arrived`, `stalled near it, given
 up`, `stalled on the way, released`, `stalled beside a robot, released`,
 `another robot's, released`, `where a robot tipped or was blocked, released`
