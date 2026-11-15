@@ -877,14 +877,17 @@ critic yet.
   compares what the robot was sent (after the fence) with its odometry over
   2 s; with less than a quarter of the commanded turn and of the commanded
   travel it gives the path up and reports `LocalPathFeedback` state
-  `BLOCKED` (`adapters/local_execution.py`, `CommandedMotion`). MGG then
+  `BLOCKED` (`adapters/local_execution.py`, `CommandedMotion`); Nav2's
+  progress checker and the route watchdog, when they stop a level robot, are
+  reported the same way. MGG then
   backs the robot out along its own track, more than its length, and while
-  exploring keeps its paths a body's radius from that spot (the newest 32
-  spots, until the local map resets). An operator's route (Navigate, Return
-  Home) is not held away from them. A way back that does not move the robot
-  either is not tried again. Before, Nav2's progress checker took 20 s,
-  counted no turn, and the same path was planned again: fleet6-base-r1
-  robot_0 stood 16.6 minutes there (2026-11-14).
+  exploring keeps its paths a body's radius from that spot for five minutes
+  (the newest 32 spots; after that it may be tried again, so a report where
+  nothing holds the robot does not close a tunnel for good). An operator's
+  route (Navigate, Return Home) is not held away from them. A way back that
+  does not move the robot either is not tried again. Before, Nav2's progress
+  checker took 20 s, counted no turn, and the same path was planned again:
+  fleet6-base-r1 robot_0 stood 16.6 minutes there (2026-11-14).
 - **Standing start:** a lidar does not see the ground just under the robot.
   While the keyframe trajectory shows a ground robot still at its start, cells
   with no ground found in a disk of `hanging_root_edge_length_max` around its
