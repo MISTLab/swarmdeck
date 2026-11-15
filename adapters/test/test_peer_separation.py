@@ -33,6 +33,7 @@ from adapters.peer_separation import (
     is_peer_yield,
     is_priority_wait,
     peer_yield_hold_s,
+    robot_in_front,
     robot_to_give_way_to,
     yielded_peer,
 )
@@ -996,6 +997,22 @@ def test_a_drone_or_a_robot_without_a_heading_gives_way_to_nobody():
     assert robot_to_give_way_to("robot_1", pose, peers, {"robot_0"}) is None
     assert robot_to_give_way_to("robot_1", {"x": 0.0, "y": 0.0}, peers) is None
     assert robot_to_give_way_to("robot_1", pose, {}) is None
+
+
+def test_a_robot_in_front_is_one_of_any_id_and_the_nearest():
+    """What a route waits for (the 10 s no-way-on clock of
+    adapters/local_execution.py): giving way keeps its lower-id comparison."""
+    pose = {"x": 0.0, "y": 0.0, "yaw": 0.0}
+    peers = {
+        "robot_0": (3.0, 0.0, 10.0),
+        "robot_3": (1.0, 0.0, 10.0),  # higher id, nearer
+        "robot_4": (-0.5, 0.0, 10.0),  # behind
+    }
+    assert robot_in_front(pose, peers) == ("robot_3", (1.0, 0.0))
+    assert robot_to_give_way_to("robot_2", pose, peers) == ("robot_0", (3.0, 0.0))
+    assert robot_in_front(pose, peers, {"robot_3"}) == ("robot_0", (3.0, 0.0))
+    assert robot_in_front(pose, {"robot_3": (5.1, 0.0, 10.0)}) is None
+    assert robot_in_front({"x": 0.0, "y": 0.0}, peers) is None
 
 
 # ------------------------------------------- through exploration's recovery

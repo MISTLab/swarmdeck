@@ -354,7 +354,9 @@ How ground robots keep out of each other's way, one rule each:
    (below).
 4. **Give way.** Of two robots in each other's way where only one fits, the
    one with the higher id backs out along its own track, and the lower id
-   waits and drives on (below).
+   waits and drives on (below). On a Navigate or Return Home neither fails
+   for standing 10 s with no way on while the other is within 5 m in front
+   ([Navigate, return home, and terrain](#navigate-return-home-and-terrain); the 120 s idle limit still applies).
 5. **Departure.** From the grouped start the server releases the robots one
    at a time, the front one first ([ARGoS simulation](#argos-simulation)).
 
@@ -1171,6 +1173,31 @@ the robot's altitude is found by searching up to `max_goal_ground_rise` (6 m) ab
 the goal as well as below it. A robot whose body touches a wall may leave along a
 centre-line-checked link to the nearest roadmap vertex; that link serves only the
 current route and is never stored, shared or reused.
+
+A ground robot is guided home over the ground the fleet has driven: every
+robot's trail (a point every 2 m, with its height) joined into one graph. Three
+rules keep that route drivable:
+
+- Trail points are joined only on one level (within 1.5 m in height), so the
+  route never jumps between floors that lie one above the other.
+- The route never passes through a no-go zone. Where a zone lies across the only
+  trail, MGG answers `BLOCKED` ("the route enters a no-go zone") instead of a
+  route its local planner would refuse; with another driven way round, it takes
+  that.
+- A Navigate or Return Home whose planner has reported no way on (blocked, or
+  no target) for 10 s with the robot standing fails, with the planner's reason
+  (`adapters/local_execution.py`, `NO_WAY_ON_S`). The 10 s do not run while
+  another ground robot, of any id, is within 5 m in front of it
+  (`adapters/peer_separation.py`, `robot_in_front`): that robot may move, and
+  a robot given way to must wait out the other's back-out. Exploration,
+  drones and a route behind another robot keep the 120 s idle timeout.
+- The goal of a ground robot's Return Home follows the home keyframe: once a
+  map correction has moved it 0.1 m in the planning frame, the route is
+  continued to where it is now (`MggObjectivePlanning._follow_home`), so the
+  robot ends where the map places home, not where odometry drifted to.
+
+`tools/subt_home_bench.py` measures Return Home from nine places of the SubT
+world ([exploration score](exploration-score.md)).
 
 **Departure first (older MGG only).** MGG at the exploration v2 lane head
 never answers `DEPARTURE_FIRST`: a robot with no room to turn backs out under

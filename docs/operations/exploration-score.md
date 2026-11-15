@@ -179,9 +179,23 @@ python3 tools/sim_trial.py run --scenario configs/6robot_subt_drone.yaml \
 - Home phase (`tools/sim_trial.py --home SECONDS`, after the exploration
   window and apart from it): every robot gets the dashboard's Return Home;
   per robot, whether it ended within 1.0 m of its start pose (a drone landed
-  on its pad), the time it took, the distance driven against the straight
-  line and its trail distance home at the command, blocked seconds and peer
-  yields, and the navigation failure it last reported if it did not arrive.
+  on its pad; 1.0 m is half the 2 m between hangar slots, so the robot is in
+  its own slot), the time it took against a bound that grows with the trail
+  (30 s plus the trail distance at 0.5 m/s), the distance driven against the
+  straight line and its trail distance home at the command (their ratio is
+  the path ratio), blocked seconds and peer yields, the navigation status it
+  ended with and when it reported it, and the navigation failure it last
+  reported if it did not arrive. The odometry drifts, so the end error is
+  given three ways: by ground truth, by the robot's own belief, and how far
+  from the true start pose its map placed the home keyframe. The phase ends
+  when every robot is home, when every ground robot still away has reported
+  its navigation succeeded or failed for 15 s, or at the timeout.
+- Home bench: `python3 tools/subt_home_bench.py run` sends one robot home
+  from each location of `configs/subt_home_bench.yaml` (both levels, both
+  ramps, the branch ends, past the rubble lane, beyond the mound): it drives
+  the robot out pose by pose along a route recorded in the fleet baseline
+  (`tools/sim_trial.py --drive-to`, repeated), then sends Return Home;
+  `score RUN...` tabulates the Home rows with tips and planner cycle cost.
 - `--minutes N` compares runs of different length over the same window from
   the start.
 - Mesh: `--mesh`, else `$SWARMDECK_SUBT_FINALS_DIR`, else the argos3 checkout

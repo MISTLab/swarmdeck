@@ -452,3 +452,50 @@ def test_a_fleet_run_is_scored_over_its_exploration_window(tmp_path):
     minute = score.score_run(tmp_path, floor, 10.0, minutes=1)
     assert minute["duration_s"] == pytest.approx(60.0, abs=0.2)
     assert minute["coverage_pct"] < result["coverage_pct"]
+
+
+def test_home_reports_the_robots_belief_beside_the_ground_truth(tmp_path):
+    """robot_0 is home by ground truth but believes it stands 1.2 m off; its
+    map places the home keyframe 0.5 m from the true start pose. Its trail
+    home runs back to its first sample, 40 m of drive before the origin."""
+    (tmp_path / "home.json").write_text(
+        json.dumps({"command_sim_s": 1130.0, "end_sim_s": 1260.0, "ended": "all home"})
+    )
+    turned = np.array(
+        [[0.0, -1.0, 0.0, 0.5], [1.0, 0.0, 0.0, 1.2], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
+    )  # fmt: skip
+    states = [
+        {"sim_s": 1100.0, "robot_id": "robot_0", "nav_status": "cancelled"},
+        {"sim_s": 1131.0, "robot_id": "robot_0", "nav_status": "active"},
+        {"sim_s": 1140.0, "robot_id": "robot_0", "nav_status": "failed"},
+        {"sim_s": 1142.0, "robot_id": "robot_0", "nav_status": "active"},
+        {
+            "sim_s": 1232.0,
+            "robot_id": "robot_0",
+            "nav_status": "succeeded",
+            # the robot's frame is the world shifted by its start pose
+            "navigation_transform": {"x": 0.0, "y": LANE_Y, "yaw": 0.0},
+            "home_pose": {"x": 0.0, "y": 0.0, "yaw": 0.0},
+            "pose": {"x": 0.0, "y": LANE_Y + 1.2, "yaw": 0.0},
+            "live_mapping": {"home": {"T_navigation_home": turned.tolist()}},
+        },
+        {"sim_s": 1250.0, "robot_id": "robot_0", "nav_status": "succeeded"},
+    ]
+    states[-1] = {**states[-2], "sim_s": 1250.0}
+    (tmp_path / "robot_states.jsonl").write_text(
+        "".join(json.dumps(state) + "\n" for state in states)
+    )
+    recording = home_recording()
+    approach = fleet_track([(40, 0.0, -1.0)], (0.0, LANE_Y + 40.0), t0=-40.0)[:-1]
+    recording = recording._replace(approach={"robot_0": approach})
+    row = score.score_home(tmp_path, recording)["robots"]["robot_0"]
+    assert row["reached"] and row["end_distance_m"] == pytest.approx(0.0, abs=0.05)
+    assert row["belief_end_m"] == pytest.approx(1.2)
+    assert row["keyframe_end_m"] == pytest.approx(0.5)
+    assert row["keyframe_error_m"] == pytest.approx(0.5, abs=0.05)
+    assert (row["reported"], row["reported_s"]) == ("succeeded", 102.0)
+    assert row["trail_m"] == pytest.approx(140.0, abs=1.5)
+    assert row["bound_s"] == pytest.approx(310.0, abs=3.0) and row["in_time"]
+    assert row["path_ratio"] == pytest.approx(100.0 / 140.0, abs=0.03)
+    # no belief without the fields
+    assert score.belief({}, (0.0, 0.0, 0.0))["belief_end_m"] is None

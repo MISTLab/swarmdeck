@@ -1394,3 +1394,132 @@ def test_a_drone_gives_way_to_nobody(local_rig, monkeypatch):
     clock, _there, blocked = meeting(local_rig, monkeypatch)
     stand(executor, clock, 10.0)
     assert blocked() == []
+
+
+def test_a_route_with_no_robot_in_front_still_fails_after_ten_seconds(
+    local_rig, monkeypatch
+):
+    """The way of a robot that stands with nobody before it will not change:
+    a robot behind it, or one further off than 5 m, is no reason to wait."""
+    bridge, executor, _ = local_rig
+    clock, there, _blocked = meeting(local_rig, monkeypatch, robot="robot_0", peer="robot_1")
+    there[0] = -2.0
+    stand(executor, clock, 5.0)
+    there[0] = 5.5
+    stand(executor, clock, 4.8)
+    assert executor.active
+    stand(executor, clock, 0.4)
+    assert not executor.active and bridge.nav_status == "failed"
+    assert executor.reason == "no way on for 10 s: checked"
+
+
+@pytest.mark.parametrize("robot, peer", [("robot_0", "robot_1"), ("robot_1", "robot_0")])
+def test_a_route_with_a_robot_in_front_waits_out_the_idle_limit(
+    local_rig, monkeypatch, robot, peer
+):
+    """Integration rule (fleet-peer with fleet-home): a robot in the way may
+    move, and the lower id must wait out a back-out that can take longer
+    than 10 s. The ten seconds do not run while a ground robot of any id is
+    within 5 m in front; the 120 s idle limit still ends the route."""
+    bridge, executor, _ = local_rig
+    clock, there, _blocked = meeting(local_rig, monkeypatch, robot=robot, peer=peer)
+    stand(executor, clock, 119.6)
+    assert executor.active
+    stand(executor, clock, 0.6)
+    assert not executor.active and bridge.nav_status == "failed"
+    assert executor.reason == "local execution idle for 120 s"
+
+
+def test_the_ten_seconds_start_once_the_robot_in_front_has_gone(local_rig, monkeypatch):
+    bridge, executor, _ = local_rig
+    clock, there, _blocked = meeting(local_rig, monkeypatch, robot="robot_0", peer="robot_1")
+    stand(executor, clock, 30.0)
+    there[0] = 8.0
+    stand(executor, clock, 9.6)
+    assert executor.active
+    stand(executor, clock, 0.6)
+    assert not executor.active
+    assert executor.reason == "no way on for 10 s: checked"
+
+
+def test_a_route_whose_planner_has_no_way_on_fails_after_ten_seconds(local_rig):
+    """fleet6-base-r1 (2026-11-14): a robot standing in a no-go zone on its way
+    home, and one boxed in, each stood out the 120 s idle timeout while the
+    planner reported blocked in every cycle."""
+    bridge, executor, _ = local_rig
+    begin(local_rig)
+    start = executor.last_activity
+    # A blocked spell that passes (a prefix being replanned) is no failure.
+    for i in range(1, 9):
+        executor.on_status(status(executor, i, "blocked"))
+        executor.tick(start + i)
+    executor.on_status(status(executor, 9, "moving"))
+    executor.tick(start + 9)
+    for i in range(10, 19):
+        executor.on_status(status(executor, i, "blocked"))
+        executor.tick(start + i)
+    assert executor.active
+    # Nor is waiting for the map, or standing while the robot still moves.
+    bridge._local_motion_sample.return_value = ((1.0, 0.0), 0.0, 0.0)
+    executor.tick(start + 19)
+    for i in range(20, 29):
+        executor.on_status(status(executor, i, "waiting_for_map"))
+        executor.tick(start + i)
+    assert executor.active
+    # No target to plan to for ten seconds: failed, with guidance's reason.
+    executor.on_guidance(
+        NS(
+            session_id=executor.session_id,
+            sequence_id=1,
+            kind=0,
+            reason="objective route; the route enters a no-go zone",
+        )
+    )
+    for i in range(29, 38):
+        executor.on_status(status(executor, i, "no_local_target"))
+        executor.tick(start + i)
+    assert executor.active
+    executor.tick(start + 38)
+    assert not executor.active and bridge.nav_status == "failed"
+    assert executor.reason == (
+        "no way on for 10 s: checked (objective route; the route enters a no-go zone)"
+    )
+
+
+def test_exploring_and_flying_keep_the_idle_timeout(local_rig):
+    bridge, executor, _ = local_rig
+    begin(local_rig, "EXPLORE")
+    start = executor.last_activity
+    for i in range(1, 60):
+        executor.on_status(status(executor, i, "blocked"))
+        executor.tick(start + i)
+    assert executor.active
+    executor.end("test")
+    bridge.robot_type = "drone"
+    begin(local_rig)
+    start = executor.last_activity
+    for i in range(1, 60):
+        executor.on_status(status(executor, i, "blocked"))
+        executor.tick(start + i)
+    assert executor.active
+
+
+def test_a_route_is_continued_to_a_goal_the_map_moved(local_rig):
+    bridge, executor, clients = local_rig
+    session = begin(local_rig)
+    first = executor.request_id
+    executor.on_local_path(wire(executor))
+    path = executor.path
+    assert executor.retarget({"x": 7.4, "y": 0.5, "frame_id": "map"})
+    # the same session and path, a new request carrying the moved goal
+    assert executor.session_id == session and executor.request_id != first
+    assert executor.path is path and executor.active
+    sent = clients[0].call_async.call_args.args[0]
+    assert (sent.session_id, sent.goal.x, sent.goal.y) == (session, 7.4, 0.5)
+    # not while that request is unanswered, nor for an exploration
+    assert not executor.retarget({"x": 7.0, "y": 0.5, "frame_id": "map"})
+    accept(clients)
+    assert executor.retarget({"x": 7.0, "y": 0.5, "frame_id": "map"})
+    executor.end("test")
+    begin(local_rig, "EXPLORE")
+    assert not executor.retarget({"x": 7.0, "y": 0.5, "frame_id": "map"})

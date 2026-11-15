@@ -30,6 +30,7 @@ from adapters.peer_separation import (
     is_peer_stop,
     is_priority_wait,
     peer_yield_hold_s,
+    robot_in_front,
     robot_to_give_way_to,
     yielded_peer,
 )
@@ -44,6 +45,16 @@ from adapters.local_path import BREAK, START, LocalPathSplicer, local_path
 TURN_RATE_RADPS = 0.6
 TURN_TOLERANCE_RAD = 0.15
 TURN_TIMEOUT_S = 15.0
+# A ground robot's route (Navigate, Return Home) has failed once its planner
+# has reported no way on (blocked, or no target to plan to) for this long
+# (s) with the robot standing. Blocked spells that pass last under 3 s (a
+# prefix being replanned; fleet6-base-r1, 2026-11-14: 2.6 s at most); the
+# two that never did stood out the 120 s idle timeout.
+NO_WAY_ON_S = 10.0
+# Those seconds do not run while another ground robot is within
+# GIVE_WAY_RANGE_M in front (adapters/peer_separation.py robot_in_front): it
+# may move, and a robot given way to must wait out the other's back-out. The
+# 120 s idle limit still ends the route.
 # What the robot was sent against what its odometry shows, over
 # BLOCKED_WINDOW_S: with less than BLOCKED_SHARE of the turn or the travel it
 # was commanded, it pushes against something. Nav2's progress checker takes
@@ -322,6 +333,9 @@ class LocalPathExecutor:
             self._broken = set()
             self._epoch = 0
             self.last_activity = self._activity_time(time.monotonic())
+            # When the planner last had a way on, and global guidance's reason.
+            self._way_on_at = self.last_activity
+            self._guidance_reason = ""
             self._last_xy = None
             # Since when MGG has had no way on, and where each robot this
             # one gave way to stood then (_give_way).
@@ -334,6 +348,17 @@ class LocalPathExecutor:
                 self._start_route(self._objective_length())
             self._request_mode()
             return self.session_id if self.active else None
+
+    def retarget(self, goal):
+        """Continue this FOLLOW_ROUTE session to ``goal`` (the same place,
+        moved in the planning frame by a map correction); whether it was
+        sent. MGG keeps the session's path and plans on to the new goal."""
+        with self.bridge._goal_lock:
+            if not self._owns() or self.mode != "FOLLOW_ROUTE" or not self._ready:
+                return False
+            self.goal = dict(goal)
+            self._request_mode()
+            return self.active
 
     def _request(self, session, request_id, mode):
         from geometry_msgs.msg import Point
@@ -607,6 +632,7 @@ class LocalPathExecutor:
             ):
                 return
             self._guidance_sequence = msg.sequence_id
+            self._guidance_reason = str(getattr(msg, "reason", "") or "")
             if msg.kind == 1 and self.mode == "EXPLORE":
                 target = (msg.header.frame_id, msg.target.x, msg.target.y, msg.target.z)
                 if self.bridge.robot_type not in AERIAL_ROBOT_TYPES:
@@ -952,16 +978,8 @@ class LocalPathExecutor:
             self._no_way_since = activity_now
         if activity_now - max(self._no_way_since, self.last_activity) < GIVE_WAY_AFTER_S:
             return False
-        coordinator = getattr(getattr(self.bridge, "exploration", None), "coordinator", None)
-        read = getattr(coordinator, "peer_poses_in_map", None)
-        monitor = getattr(self.bridge, "_peer_separation", None)
         at = pose()
-        found = robot_to_give_way_to(
-            self.bridge.id,
-            at,
-            read() if callable(read) else {},
-            getattr(monitor, "aerial_peer_ids", ()),
-        )
+        found = robot_to_give_way_to(self.bridge.id, at, *self._peers())
         if found is None:
             return False
         peer, there = found
@@ -977,6 +995,22 @@ class LocalPathExecutor:
         )
         self._report(SimpleNamespace(epoch=self._epoch, sequence_id=0), "BLOCKED")
         return True
+
+    def _peers(self):
+        """The other robots' fresh positions in this robot's map, and which
+        of them fly."""
+        coordinator = getattr(getattr(self.bridge, "exploration", None), "coordinator", None)
+        read = getattr(coordinator, "peer_poses_in_map", None)
+        monitor = getattr(self.bridge, "_peer_separation", None)
+        peers = dict(read()) if callable(read) else {}
+        peers.pop(self.bridge.id, None)
+        return peers, getattr(monitor, "aerial_peer_ids", ())
+
+    def _robot_in_front(self):
+        """The nearest ground robot, of any id, within GIVE_WAY_RANGE_M in
+        front of this one (adapters/peer_separation.py), or None."""
+        pose = getattr(self.bridge, "map_pose", None)
+        return robot_in_front(pose(), *self._peers()) if callable(pose) else None
 
     def _activity_time(self, now):
         # Simulation motion uses /clock; hardware and transport/recovery
@@ -1006,7 +1040,8 @@ class LocalPathExecutor:
                 self._splice("deadline_missed", fence.path, "braking deadline missed")
             activity_now = self._activity_time(now)
             if activity_now < self.last_activity:
-                self.last_activity = activity_now  # Simulation clock reset.
+                # Simulation clock reset.
+                self.last_activity = self._way_on_at = activity_now
             sample = self.bridge._local_motion_sample(self.frame)
             if sample is not None:
                 xy = sample[0]
@@ -1022,5 +1057,21 @@ class LocalPathExecutor:
             if self._give_up_blocked(now, activity_now, turn_rate):
                 return
             self._give_way(activity_now)
+            status = self.last_status
+            if (
+                self.mode != "FOLLOW_ROUTE"
+                or not ground_robot(self.bridge)
+                or self._recovering
+                or status is None
+                or status.status not in ("blocked", "no_local_target")
+                or self._robot_in_front() is not None
+            ):
+                self._way_on_at = activity_now
+            elif activity_now - max(self.last_activity, self._way_on_at) >= NO_WAY_ON_S:
+                reason = f"no way on for {NO_WAY_ON_S:.0f} s: {status.reason}"
+                if status.status == "no_local_target" and self._guidance_reason:
+                    reason += f" ({self._guidance_reason})"
+                self._fail(reason)
+                return
             if self._ready and now - self._feedback_at >= 0.2 - 1e-9:
                 self._feedback(now)

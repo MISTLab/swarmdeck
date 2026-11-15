@@ -93,6 +93,14 @@ turn), exactly as for a robot that did not move as commanded. It gives way
 again each time that robot has come on ``GIVE_WAY_AGAIN_M``, so it is pushed
 back to where the other finds room to pass it; a robot that stands for
 another reason is given way to once. The lower id waits and drives on.
+
+Waiting on a route (``robot_in_front``). A ground robot's Navigate or Return
+Home fails once its planner has had no way on for 10 s with the robot
+standing (adapters/local_execution.py ``NO_WAY_ON_S``); that is for ways that
+will not change. Those 10 s do not run while another ground robot, of any
+id, is within ``GIVE_WAY_RANGE_M`` in front of it: that robot may move, and
+the lower id must wait out a back-out that can take longer. The 120 s idle
+limit still ends the route.
 """
 
 from __future__ import annotations
@@ -239,8 +247,24 @@ def robot_to_give_way_to(
     robot_id, pose, peers, aerial_peer_ids=(), range_m=GIVE_WAY_RANGE_M
 ):
     """The nearest robot this one gives way to, as ``(peer id, (x, y))``, or
-    None: a ground robot of lower id within ``range_m`` (centres) in front of
-    it, as far round as abeam.
+    None: the nearest ground robot in front of it (``robot_in_front``) that
+    has a lower id."""
+    return robot_in_front(
+        pose,
+        {
+            peer: value
+            for peer, value in dict(peers or {}).items()
+            if robot_id_order(peer) < robot_id_order(robot_id)
+        },
+        aerial_peer_ids,
+        range_m,
+    )
+
+
+def robot_in_front(pose, peers, aerial_peer_ids=(), range_m=GIVE_WAY_RANGE_M):
+    """The nearest ground robot of ``peers`` within ``range_m`` (centres) in
+    front of the robot, as far round as abeam, as ``(peer id, (x, y))``, or
+    None.
 
     ``pose`` is the robot's ({x, y, yaw}) in the frame of ``peers`` (peer id
     -> (x, y, ...)), fresh ones only (peer coordination drops the rest).
@@ -257,11 +281,7 @@ def robot_to_give_way_to(
     nearest = None
     for peer, value in dict(peers or {}).items():
         there = _xy(value)
-        if (
-            there is None
-            or str(peer) in aerial_peer_ids
-            or robot_id_order(peer) >= robot_id_order(robot_id)
-        ):
+        if there is None or str(peer) in aerial_peer_ids:
             continue
         dx, dy = there[0] - here[0], there[1] - here[1]
         gap = math.hypot(dx, dy)
