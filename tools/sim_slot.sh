@@ -8,7 +8,7 @@
 # frees the slot when COMMAND exits. COMMAND must tear its stack down.
 #
 #   tools/sim_slot.sh python3 -u tools/sim_trial.py run --scenario ... --label X
-#   tools/sim_slot.sh --all python3 -u tools/sim_trial.py run ...   # 3+ robots
+#   tools/sim_slot.sh --all python3 -u tools/sim_trial.py run ...   # 4+ robots
 #
 # Callers are served first come, first served. --all takes every slot (four or
 # more robots need the whole machine; up to three fit in one slot). Slot 0
