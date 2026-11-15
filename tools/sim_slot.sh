@@ -10,7 +10,8 @@
 #   tools/sim_slot.sh python3 -u tools/sim_trial.py run --scenario ... --label X
 #   tools/sim_slot.sh --all python3 -u tools/sim_trial.py run ...   # 3+ robots
 #
-# --all takes every slot: a multi-robot stack needs the whole machine. Slot 0
+# Callers are served first come, first served. --all takes every slot (four or
+# more robots need the whole machine; up to three fit in one slot). Slot 0
 # also takes the old single lock, /tmp/swarmdeck-sim.lock, so a caller that
 # still uses `flock /tmp/swarmdeck-sim.lock` and a slot-0 run exclude each other.
 set -euo pipefail
@@ -46,27 +47,54 @@ if [ $# -eq 0 ]; then
   exit 2
 fi
 
-if [ "$all" = 1 ]; then
-  # Always in this order, so two --all callers cannot wait on each other.
-  slot=0
-  take "" "$LOCK.0"
-  take "" "$LOCK"
-  for other in $(seq 1 $((SLOTS - 1))); do take "" "$LOCK.$other"; done
-else
-  slot=""
-  while [ -z "$slot" ]; do
-    for candidate in $(seq 0 $((SLOTS - 1))); do
-      if take -n "$LOCK.$candidate"; then
-        if [ "$candidate" != 0 ] || take -n "$LOCK"; then
-          slot=$candidate
-          break
-        fi
-        drop
-      fi
-    done
-    [ -n "$slot" ] || sleep 2
+# First come, first served: every caller takes a ticket, and only the oldest
+# live ticket may try for a slot. Without it a caller that polls loses every
+# time to one that blocks, and a loop that chains runs re-takes the slot it
+# just freed before any waiter wakes (singles waited two hours, 2026-11-14).
+QUEUE="$LOCK.queue"
+mkdir -p "$QUEUE"
+chmod 1777 "$QUEUE" 2>/dev/null || true
+ticket="$QUEUE/$(date +%s%N)-$$"
+echo $$ > "$QUEUE/.$$"  # written whole before it is listed: an empty ticket reads as dead
+mv "$QUEUE/.$$" "$ticket"
+trap 'rm -f "$ticket"' EXIT
+
+first() { # is this caller's ticket the oldest whose owner is alive?
+  local other
+  for other in $(ls "$QUEUE" | sort -n); do
+    if [ "$QUEUE/$other" = "$ticket" ]; then return 0; fi
+    if kill -0 "$(cat "$QUEUE/$other" 2>/dev/null)" 2>/dev/null; then return 1; fi
+    rm -f "$QUEUE/$other"
   done
-fi
+  return 0
+}
+
+slot=""
+while [ -z "$slot" ]; do
+  if first; then
+    if [ "$all" = 1 ]; then
+      if take -n "$LOCK.0" && take -n "$LOCK"; then
+        slot=0
+        for other in $(seq 1 $((SLOTS - 1))); do
+          take -n "$LOCK.$other" || { slot=""; break; }
+        done
+      fi
+      [ -n "$slot" ] || drop
+    else
+      for candidate in $(seq 0 $((SLOTS - 1))); do
+        if take -n "$LOCK.$candidate"; then
+          if [ "$candidate" != 0 ] || take -n "$LOCK"; then
+            slot=$candidate
+            break
+          fi
+          drop
+        fi
+      done
+    fi
+  fi
+  [ -n "$slot" ] || sleep 1
+done
+rm -f "$ticket"
 
 export SWARMDECK_SIM_SLOT=$slot
 if [ "$slot" != 0 ]; then
