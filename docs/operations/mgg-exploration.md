@@ -907,8 +907,16 @@ critic yet.
   turn and the footprint swept through the turn), not for backing out. Only a
   path MGG marks reverse may set off with either end of the body leading.
   Where the robot has no room to turn it backs out along its own track to the
-  first place it can. Known gap: with room to turn but no certifiable turn
-  (its nose over a drop) it stands; see `OverADropOnlyBackingOffIsCertified`.
+  first place it can, but only to get somewhere: when a candidate more than
+  a body length off was refused from where it stands (its turn, or the
+  terrain under its footprint, may pass from the refuge). With no such
+  candidate it stands and reports the cause (`no_gain`, `terminal`,
+  `boxed_in`): backing out whenever nothing was published, it saw its goal or
+  the same gain again from the refuge and drove back in (270 of 301 back-outs
+  in 32 SubT runs had no candidate; 35 laps in 172 s short of a Navigate goal
+  it could not reach, 2026-11-14). Known gap: with room to turn but no
+  certifiable turn (its nose over a drop) it stands; see
+  `OverADropOnlyBackingOffIsCertified`.
 - **Not moving as commanded:** MGG's map has 0.2 m cells, so a lip under
   that (5 to 14 cm planks at the foot of SubT's ramp) reads as floor, and the
   simulated Bunker, a box, cannot push a corner onto one. The local executor
@@ -926,6 +934,20 @@ critic yet.
   does not move the robot either is not tried again. Before, Nav2's progress
   checker took 20 s, counted no turn, and the same path was planned again:
   fleet6-base-r1 robot_0 stood 16.6 minutes there (2026-11-14).
+- **Driven ground:** ground the robot has driven stays traversable unless
+  something now stands where its body was. MGG sweeps the body, less a map cell
+  each side, turned along the segment, as every other body check is. Swept as
+  a map-aligned box, a Bunker driving along its map's y axis had its length
+  laid across a 1.7 m SubT passage: 0.25 m off the middle its own track read
+  as occupied, so every edge out of its pose and its way back were refused
+  (`fleet6-base-r1`, 2026-11-14; MGG test
+  `BacksOutBesideAWallWhicheverWayTheMapIsTurned`). The single-robot spot
+  configs spawn facing along that passage, so they did not show it.
+- **Boxed in:** a completed local search that admits no edge out of where the
+  robot stands reports `boxed_in` (status reason `…: boxed_in`, `local_plan`
+  event `blocked_cause`), whatever the robot was looking for. It used to
+  report `no_gain` while exploring, which the global planner reads as
+  exhausted ground. Nothing hands over on `boxed_in` yet.
 - **Standing start:** a lidar does not see the ground just under the robot.
   While the keyframe trajectory shows a ground robot still at its start, cells
   with no ground found in a disk of `hanging_root_edge_length_max` around its
