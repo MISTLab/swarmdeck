@@ -971,7 +971,7 @@ def test_sim_tilt_failure_backs_out_through_cmd_vel_then_stops(sim_module, clock
     handle.cancel_goal_async.assert_called_once()
     assert bridge.mode == "recover"
     assert bridge.tilt_retreat_status(generation) == "active"
-    assert not any("skipping wedge escape" in line for line in _logged(bridge))
+    assert not any("leaving recovery to the planner" in line for line in _logged(bridge))
 
     commands = []
     x0 = bridge._odom_to_base["x"]
@@ -1049,7 +1049,7 @@ def test_sim_reverse_approach_keeps_the_existing_behaviour(sim_module, clock):
     assert bridge.mode == "idle"
     lines = _logged(bridge)
     assert any("no tilt retreat: " in l and "driven in reverse" in l for l in lines)
-    assert any("skipping wedge escape: tilt failure" in l for l in lines)
+    assert any("tilt failure; leaving recovery to the planner" in l for l in lines)
     clock[0] += 0.2
     bridge.pub_cmd.publish.reset_mock()
     bridge.session_state_tick()
@@ -1131,7 +1131,7 @@ def test_sim_terminal_tilt_trip_never_retreats(sim_module, clock):
     bridge.pub_cmd.publish.reset_mock()
     bridge.session_state_tick()
     assert _twists(bridge) == []
-    assert any("skipping wedge escape: tilt failure" in l for l in _logged(bridge))
+    assert any("tilt failure; leaving recovery to the planner" in l for l in _logged(bridge))
 
 
 def test_sim_operator_command_ends_the_retreat(sim_module, clock):
@@ -1164,7 +1164,7 @@ def test_sim_third_trip_at_the_same_spot_keeps_the_existing_behaviour(
         else:
             assert status is None
             assert bridge.mode == "idle"
-    assert any("skipping wedge escape: tilt failure" in l for l in _logged(bridge))
+    assert any("tilt failure; leaving recovery to the planner" in l for l in _logged(bridge))
 
 
 @pytest.mark.parametrize(
@@ -1214,7 +1214,6 @@ def test_a_drone_never_retreats_this_way(
     assert drone._nav_failure_reason == expected_reason
     assert drone._tilt_retreat is None
     assert drone.tilt_retreat_status(drone._goal_generation) is None
-    assert drone._escape_from is None
     assert not any(command.linear.x < 0.0 for command in _twists(drone))
     monkeypatch.setattr(sim_module, "robot_spec", real_spec)
     (ground,) = sim_module.build_bridges(
@@ -1469,7 +1468,7 @@ def test_sim_goal_without_a_recovering_planner_does_not_retreat(sim_module, cloc
     _approach_and_trip(bridge, clock)
     assert bridge.tilt_retreat_status(generation) is None
     assert any("no planner recovery owns" in l for l in _logged(bridge))
-    assert any("skipping wedge escape: tilt failure" in l for l in _logged(bridge))
+    assert any("tilt failure; leaving recovery to the planner" in l for l in _logged(bridge))
 
 
 def test_exploration_with_its_budget_spent_does_not_retreat(sim_module, clock):
@@ -1576,63 +1575,6 @@ def test_exploration_replans_after_a_bounded_retreat(sim_module, clock):
     explorer.tick()
     explorer.replan_client.call_async.assert_called_once()
     assert explorer.controller_replan_attempts == 1
-
-
-# ------------------------------------------------------------------ minors
-
-
-def test_admitting_a_retreat_clears_an_outstanding_wedge_escape(sim_module, clock):
-    """One motion owner: the wedge escape never shares cmd_vel with a retreat."""
-    from test_route_progress import _sim_tick
-
-    bridge, generation, _handle = _sim_route_with_retreat(sim_module)
-    for i in range(41):
-        clock[0] += 0.05
-        _tf(bridge, 0.5 + 0.05 * i)
-        _sim_tick(bridge)
-    # An escape left armed on this goal generation.
-    bridge._escape_from = (2.5, 0.0)
-    bridge._escape_started_at = bridge._escape_progress_at = clock[0]
-    clock[0] += 0.05
-    _tf(bridge, 2.55, pitch_deg=-27.0)
-    bridge.note_link_activity()
-    bridge._watchdogs()  # the tilt guard trips; no state tick has run yet
-    assert bridge.tilt_retreat_status(generation) == "active"
-    assert bridge._escape_from is None
-    assert bridge.mode == "recover"
-    bridge.pub_cmd.publish.reset_mock()
-    bridge.escape_tick()
-    assert _twists(bridge) == []
-
-
-def test_a_recovery_route_retires_the_wedge_escape(sim_module, clock):
-    """drone-r3 robot_2 (S:853-860): a level 105 armed the wedge escape, and
-    its -0.15 m/s kept going while the replacement FollowPath route drove
-    forward. The two fought for 8.7 s around the start pose, and the escape
-    then reported "no progress ... against real geometry". One motion owner:
-    the replacement route retires the escape, as it does a tilt retreat."""
-    from test_tilt_guard import _exploring, _sim_attitude
-
-    bridge, explorer, execute, new_handle = _exploring(sim_module)
-    bridge._clear_escape = sim_module.RobotBridge._clear_escape.__get__(bridge)
-    _sim_attitude(bridge)
-    bridge._finish_goal(
-        "failed",
-        bridge._goal_generation,
-        reason="Failed to make progress; error_code=105",
-    )
-    assert bridge._escape_from is not None
-    explorer.tick()
-    explorer.replan_client.call_async.return_value.set_result(
-        NS(success=True, message="")
-    )
-    bridge.pub_cmd.publish.reset_mock()
-    execute(3, new_handle())
-    assert bridge._escape_from is None
-    assert bridge.mode == "nav"
-    bridge.pub_cmd.publish.reset_mock()
-    bridge.escape_tick()
-    assert _twists(bridge) == []
 
 
 def test_terminal_status_is_never_seen_before_the_terminal_reason(sim_module, clock):
@@ -2029,7 +1971,6 @@ def test_a_tilted_controller_failure_is_an_ordinary_stall(sim_module, clock, cod
     _controller_failure(sim_module, bridge, NS(error_code=code))
     assert bridge._nav_failure_reason == f"error_code={code}"
     assert bridge.tilt_retreat_status(generation) is None
-    assert bridge._escape_from is None  # nor a blind reverse off the slope
     explorer.tick()
     explorer.terrain_exclusions.record_trip.assert_not_called()
 
@@ -2047,7 +1988,7 @@ def test_a_level_controller_failure_is_unchanged_by_the_retreat(sim_module, cloc
     _controller_failure(sim_module, bridge, NS(error_code=104))
     assert bridge._nav_failure_reason == "error_code=104"
     assert bridge.tilt_retreat_status(generation) is None
-    assert bridge._escape_from is None and bridge.mode == "idle"
+    assert bridge.mode == "idle"
     assert not any("tilt" in l for l in _logged(bridge))
     explorer.tick()
     clock[0] += 0.2

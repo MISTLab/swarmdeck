@@ -75,17 +75,30 @@ independent raw-cloud/depth mapper path is disabled.
 Hardware MOLA use remains an overlay that requires qualified peer capture
 provenance, calibration, and frame ownership.
 
-Peer-body masking is off in simulation and hardware: other robots enter the
-planning map as ordinary obstacles. The optional masking implementation remains
-available, default off (`SWARMDECK_PEER_BODY_MASK=false`). MGG receives no
-peer-body discs or cylinders; exploration reservations and frontier-ownership
-filters are unchanged. `/swarmdeck/peer_poses` still serves the separation monitor,
-tilt retreat and drone landing clearance. Nav2 consumes the live unmasked planar
-navigation scans, and EGO consumes the live unmasked odometry-frame lidar cloud.
+In simulation the peer-body mask is on (`SWARMDECK_PEER_BODY_MASK=true`
+whenever the launcher knows each robot's platform, from the scenario's
+`fleet.robot_type` and `fleet.robot_types`): each peer bridge drops the lidar
+returns inside another robot's body at the capture stamp, so no robot is
+written into another's persistent map and left there as a ghost where it
+stood. Peer poses come from `/robot_N/ground_truth` in the `world` frame,
+joined within `SWARMDECK_PEER_MASK_POSE_TOLERANCE_S` (0.05 s) and inflated by
+`SWARMDECK_PEER_MASK_MARGIN_M` (0.15 m); the bridge status reports
+`peer_body_mask_points_dropped` and `peer_body_mask_peers_skipped_stale`.
+Hardware leaves the mask off: no hardware deployment guarantees a peer pose
+in a frame shared with the capture.
 
-A moved robot's old voxels persist until three later qualified lidar rays traverse
-them at the measured surface height (or below the clearing tolerance). Retirement
-removes occupied cells and their terrain samples. There is no time-based bound:
+Nothing that keeps robots apart reads the masked captures. MGG's local
+planner plans on its own rolling map of the raw scan (`/<robot>/scan/points`),
+where another robot is an obstacle while the lidar sees it; Nav2 consumes the
+live unmasked planar navigation scans, and EGO the live unmasked
+odometry-frame lidar cloud. MGG receives no peer-body discs or cylinders.
+`/swarmdeck/peer_poses` serves the separation monitor, giving way, the tilt
+retreat and drone landing clearance.
+
+Where the mask is off (hardware) or misses a return, a moved robot's old
+voxels persist until three later qualified lidar rays traverse them at the
+measured surface height (or below the clearing tolerance). Retirement removes
+occupied cells and their terrain samples. There is no time-based bound:
 unobserved/occluded locations can remain occupied indefinitely.
 
 MGG's `MolaMap` is the only reader of the MOLA product. It verifies the

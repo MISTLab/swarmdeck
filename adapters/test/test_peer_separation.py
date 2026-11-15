@@ -3,15 +3,17 @@
 Run 12 (sim ~716 s): Scout robot_2 and Spot robot_3 held endpoint leases
 ~50 m apart on routes through the same corridor and met head-on. Ground
 truth then shows them 0.86 m apart (their half-length sum) for 25 s while
-Scout was pushed backwards. MGG pins peer discs once per planning request;
-nothing re-checked the driven path against moving peers. These tests cover
-the pure monitor, the simulation bridge's watchdog wiring and the run-12
-head-on approach between two simulated bridges.
+Scout was pushed backwards. Nothing re-checked the driven path against
+moving peers. These tests cover the pure monitor, the simulation bridge's
+watchdog wiring, the run-12 head-on approach between two simulated bridges,
+and which of two robots in each other's way gives way.
 """
 
 from __future__ import annotations
 
 import math
+import re
+from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import MagicMock
 
@@ -31,6 +33,7 @@ from adapters.peer_separation import (
     is_peer_yield,
     is_priority_wait,
     peer_yield_hold_s,
+    robot_to_give_way_to,
     yielded_peer,
 )
 
@@ -59,11 +62,22 @@ def _path(start, end, frame="r0/odom", step=0.25):
     return PlannerPath(frame, 1, poses)
 
 
+# The fleet speed most scenarios below are written at. The simulated
+# platforms' own, 1.5 m/s, is what the bridge hands its monitor
+# (test_each_ground_platform_gets_a_monitor_configured_from_exploration).
+MAX_SPEED_MPS = 0.6
+
+
+def _monitor(half, halves, **kwargs):
+    kwargs.setdefault("max_speed_mps", MAX_SPEED_MPS)
+    return PeerSeparationMonitor(half, halves, **kwargs)
+
+
 def _scout(halves=HALVES, **kwargs):
     # robot_9 outranks every peer below, so departure priority is not in play
     # unless a test names another id.
     kwargs.setdefault("robot_id", "robot_9")
-    return PeerSeparationMonitor(SCOUT_HALF_M, halves, **kwargs)
+    return _monitor(SCOUT_HALF_M, halves, **kwargs)
 
 
 def _run(
@@ -150,8 +164,7 @@ def test_a_parked_peer_on_the_path_stops_the_robot_its_stopping_distance_early()
 @pytest.mark.parametrize("lateral", [1.0, 1.2])
 def test_a_parked_peer_abeam_of_the_route_does_not_stop_it(lateral):
     """Review I-1: the route keeps 1.0-1.2 m from Spot's centre, more than the
-    0.956 m required; MGG's peer pin can keep such a route, so stopping on it
-    would only spend the movement budget."""
+    0.956 m required: stopping on it would only spend the movement budget."""
     path = _path((-4.0, 0.0), (4.0, 0.0))
     verdict, _t, here = _run(
         _scout(),
@@ -176,7 +189,7 @@ def test_a_certified_route_passes_a_parked_bunker_inside_the_half_length_gap(
     parked: predicted gap 1.14 m < 1.16 m required, 1.83 m now, until its
     recovery ran out. MGG had certified that route around robot_1's
     observed body: v2 has no peer disc, so a parked peer is an obstacle."""
-    spot = PeerSeparationMonitor(SPOT_HALF_M, P1A_HALVES, robot_id="robot_3")
+    spot = _monitor(SPOT_HALF_M, P1A_HALVES, robot_id="robot_3")
     assert spot.required_gap_m("robot_1") == pytest.approx(1.1615)
     path = _path((-3.0, 0.0), (3.0, 0.0))
     verdict, _t, here = _run(
@@ -201,7 +214,7 @@ def test_a_certified_route_departs_past_a_parked_higher_id(certified, third_park
     """review-r0 finding 2: departure priority held a lower id at rest beside
     a parked higher id, for good while a third parked robot near that one
     kept refreshing its gating. A certified route waits for neither."""
-    bunker = PeerSeparationMonitor(BUNKER_HALF_M, P1A_HALVES, robot_id="robot_1")
+    bunker = _monitor(BUNKER_HALF_M, P1A_HALVES, robot_id="robot_1")
     peers = {"robot_3": _parked(0.0, 1.3)}
     if third_parked:
         peers["robot_5"] = _parked(0.0, 2.4)
@@ -224,7 +237,7 @@ def test_a_certified_route_departs_past_a_parked_higher_id(certified, third_park
 def test_a_certified_route_still_yields_to_a_moving_or_unknown_peer():
     path = _path((-3.0, 0.0), (3.0, 0.0))
     approaching, _t, _here = _run(
-        PeerSeparationMonitor(SPOT_HALF_M, P1A_HALVES, robot_id="robot_3"),
+        _monitor(SPOT_HALF_M, P1A_HALVES, robot_id="robot_3"),
         (-3.0, 0.0),
         (0.3, 0.0),
         {"robot_1": lambda t: (0.0, max(1.12, 4.0 - 0.3 * t))},
@@ -235,7 +248,7 @@ def test_a_certified_route_still_yields_to_a_moving_or_unknown_peer():
     )
     assert approaching is not None and approaching.peer_id == "robot_1"
     head_on, _t, _here = _run(
-        PeerSeparationMonitor(SPOT_HALF_M, P1A_HALVES, robot_id="robot_3"),
+        _monitor(SPOT_HALF_M, P1A_HALVES, robot_id="robot_3"),
         (-3.0, 0.0),
         (0.3, 0.0),
         {"robot_1": lambda t: (3.0 - 0.3 * t, 0.0)},
@@ -246,7 +259,7 @@ def test_a_certified_route_still_yields_to_a_moving_or_unknown_peer():
     assert head_on is not None and head_on.peer_id == "robot_1"
     # A single pose: its velocity is unknown, so it is no parked peer.
     unknown, _t, _here = _run(
-        PeerSeparationMonitor(SPOT_HALF_M, P1A_HALVES, robot_id="robot_3"),
+        _monitor(SPOT_HALF_M, P1A_HALVES, robot_id="robot_3"),
         (-3.0, 0.0),
         (0.3, 0.0),
         {"robot_1": _parked(1.0, 0.0)},
@@ -489,13 +502,7 @@ def _bridge_for(sim_module, robot, platform_half, pose, path, feed, submit=True)
     bridge.pose = dict(pose)
     bridge._odom_to_base = None
     bridge._odom_topic_pose = bridge.pose
-    # As the bridge builds it: the margin bounded by MGG's peer clearance.
-    bridge._peer_separation = PeerSeparationMonitor(
-        platform_half,
-        HALVES,
-        pin_clearance_m=0.6 + platform_half + 0.025,
-        robot_id=robot,
-    )
+    bridge._peer_separation = _monitor(platform_half, HALVES, robot_id=robot)
     bridge.exploration = NS(
         coordinator=feed.coordinator_for(robot),
         controller_accepted=lambda _generation: None,
@@ -596,8 +603,8 @@ def test_run12_head_on_with_stale_poses_and_braking_keeps_the_robots_apart(
         assert yielded_peer(bridge._nav_failure_reason) == peer
         handle.cancel_goal_async.assert_called_once()
         assert bridge._goal_generation == generation, "recovery keeps ownership"
-        # A yield never reverses: no wedge escape, no tilt retreat.
-        assert bridge._escape_from is None and bridge.mode == "idle"
+        # A yield never reverses: no tilt retreat.
+        assert bridge.mode == "idle"
         zero = [
             c
             for c in bridge.pub_cmd.publish.call_args_list
@@ -758,7 +765,7 @@ def test_sim_watchdog_without_a_monitor_or_coordinator_is_inert(sim_module, cloc
     bridge = _sim_bridge(sim_module, route_progress_timeout_s=0)
     _generation, handle = _submit(bridge, _plan())
     bridge._watchdogs()  # No _peer_separation at all.
-    bridge._peer_separation = PeerSeparationMonitor(SCOUT_HALF_M, HALVES)
+    bridge._peer_separation = _monitor(SCOUT_HALF_M, HALVES)
     bridge._watchdogs()  # No exploration coordinator: no peer poses.
     handle.cancel_goal_async.assert_not_called()
     assert bridge.nav_status == "active"
@@ -858,7 +865,7 @@ def test_a_tilted_yield_is_not_relabelled_as_terrain_evidence(sim_module):
     reason = "yielding to peer robot_3 (1.20 m, ahead; stop distance 1.36 m)"
     bridge._finish_goal("failed", generation, reason=reason)
     assert bridge._nav_failure_reason == reason
-    assert bridge._escape_from is None and bridge.mode == "idle"
+    assert bridge.mode == "idle"
     zones.record_trip.assert_not_called()
 
 
@@ -876,11 +883,19 @@ def test_each_ground_platform_gets_a_monitor_configured_from_exploration(
     fleet = sim_module.fleet_half_lengths("robot_", ["scout_mini", "spot"])
     scout = sim_module.robot_spec("scout_mini")
     default = sim_module.peer_separation_monitor(scout, fleet, {})
-    # MGG keeps a Scout 0.6 + 0.662 / 2 = 0.931 m from a peer's centre, so
-    # of the 0.1 m margin over the 0.856 m half-lengths only 0.055 m remains.
-    assert default.pin_clearance_m == pytest.approx(0.931)
-    assert default.required_gap_m("robot_1") == pytest.approx(0.911)
+    # Both half-lengths (0.856 m) and the 0.1 m margin.
+    assert default.required_gap_m("robot_1") == pytest.approx(0.956)
     assert default.brake_decel_mps2 == 0.5
+    # The fastest a robot drives is the platforms' own limit, which is what
+    # Nav2 drives them at: the monitor's 0.6 m/s stayed when they went to 1.5.
+    assert default.max_speed_mps == 1.5
+    assert default.max_speed_mps == sim_module.RobotBridge.LOCAL_FENCE_LIMITS["max_speed_mps"]
+    nav2 = (
+        Path(__file__).resolve().parents[2]
+        / "swarmdeck_ros/src/swarmdeck_nav/config/nav2_params_v2.yaml"
+    ).read_text()
+    assert set(re.findall(r"desired_linear_vel: ([0-9.]+)", nav2)) == {"1.5"}
+    assert default.close_band_m == pytest.approx(1.5 * (0.6 + 0.1) + 1.5**2 / (2 * 0.5))
     tuned = sim_module.peer_separation_monitor(
         scout,
         fleet,
@@ -900,21 +915,87 @@ def test_each_ground_platform_gets_a_monitor_configured_from_exploration(
     assert sim_module.peer_separation_monitor(aerial, fleet, {}) is None
 
 
-def test_margin_is_what_mgg_peer_clearance_leaves_over_the_half_lengths():
-    """margin = clamp(pin clearance - half-length sum - 0.02, 0, 0.1)."""
-    scout = PeerSeparationMonitor(SCOUT_HALF_M, HALVES, pin_clearance_m=0.931)
-    assert scout.required_gap_m("robot_3") == pytest.approx(0.931 - 0.02)
+def test_the_required_gap_is_both_half_lengths_and_the_margin():
+    scout = _monitor(SCOUT_HALF_M, HALVES)
+    assert scout.required_gap_m("robot_3") == pytest.approx(CONTACT_M + 0.1)
     assert scout.required_gap_m("robot_2") == pytest.approx(2 * SCOUT_HALF_M + 0.1)
-    bunker = PeerSeparationMonitor(BUNKER_HALF_M, HALVES, pin_clearance_m=1.1365)
-    assert bunker.required_gap_m("robot_3") == pytest.approx(1.1365 - 0.02)
-    # Never below the physical half-length sum, however small the clearance.
-    tight = PeerSeparationMonitor(SCOUT_HALF_M, HALVES, pin_clearance_m=0.5)
-    assert tight.required_gap_m("robot_3") == pytest.approx(CONTACT_M)
+    assert _monitor(SCOUT_HALF_M, HALVES, margin_m=0.0).required_gap_m(
+        "robot_3"
+    ) == pytest.approx(CONTACT_M)
     # The explicit override still replaces the gap.
-    fixed = PeerSeparationMonitor(
-        SCOUT_HALF_M, HALVES, pin_clearance_m=0.931, stop_distance_m=2.0
-    )
+    fixed = _monitor(SCOUT_HALF_M, HALVES, stop_distance_m=2.0)
     assert fixed.required_gap_m("robot_3") == 2.0
+
+
+def test_the_monitor_has_no_default_speed():
+    """The fastest a robot drives comes from its platform, or not at all."""
+    with pytest.raises(TypeError):
+        PeerSeparationMonitor(SCOUT_HALF_M, HALVES)
+    for speed in (0.0, -1.0, math.nan, None):
+        with pytest.raises(ValueError, match="max_speed_mps"):
+            PeerSeparationMonitor(SCOUT_HALF_M, HALVES, max_speed_mps=speed)
+
+
+def test_a_peer_heard_once_is_bounded_at_the_speed_the_robots_drive():
+    """A peer of unknown velocity (one pose, 0.6 s old) the route passes 1.7 m
+    from: at 1.5 m/s it may be 0.9 m nearer by now, inside the 0.956 m gap.
+    At the 0.6 m/s the monitor assumed while the robots drove 1.5 m/s it
+    counted as 0.36 m nearer at most, and the route went on."""
+    path = _path((-3.0, 0.0), (3.0, 0.0))
+    peers = {"robot_3": (0.0, 1.7, 9.4)}
+    at_speed = _scout(max_speed_mps=1.5)
+    verdict = at_speed.observe(10.0, {"x": -3.0, "y": 0.0}, peers, path=path)
+    assert verdict is not None and verdict.peer_id == "robot_3"
+    assert verdict.required_gap_m == pytest.approx(REQUIRED_M + 0.6 * 1.5)
+    stale = _scout(max_speed_mps=0.6)
+    assert stale.observe(10.0, {"x": -3.0, "y": 0.0}, peers, path=path) is None
+
+
+# ------------------------------------------------------------ giving way
+
+
+def test_a_robot_gives_way_to_the_nearest_lower_id_in_front_of_it():
+    pose = {"x": 0.0, "y": 0.0, "yaw": 0.0}
+    peers = {
+        "robot_0": (2.5, 0.3, 10.0),  # in front, lower id
+        "robot_1": (1.5, -0.2, 10.0),  # in front, lower id, nearer
+        "robot_3": (1.0, 0.0, 10.0),  # in front, higher id: it gives way
+    }
+    assert robot_to_give_way_to("robot_2", pose, peers) == ("robot_1", (1.5, -0.2))
+    # The lowest id gives way to nobody.
+    assert robot_to_give_way_to("robot_0", pose, peers) is None
+    # Natural order: robot_9 is lower than robot_10.
+    assert robot_to_give_way_to("robot_10", pose, {"robot_9": (1.0, 0.0, 10.0)})
+
+
+@pytest.mark.parametrize(
+    "peer, gives_way",
+    [
+        ((4.9, 0.0), True),
+        ((5.1, 0.0), False),  # beyond GIVE_WAY_RANGE_M
+        ((0.1, 2.0), True),  # abeam, just in front
+        ((-0.1, 2.0), False),  # just behind: where the way back lies
+        ((-2.0, 0.0), False),  # behind
+    ],
+)
+def test_only_a_robot_in_front_and_within_range_is_given_way_to(peer, gives_way):
+    pose = {"x": 0.0, "y": 0.0, "yaw": 0.0}
+    found = robot_to_give_way_to("robot_1", pose, {"robot_0": (*peer, 10.0)})
+    assert (found is not None) == gives_way
+    # Turned about, front and back change places.
+    turned = {"x": 0.0, "y": 0.0, "yaw": math.pi}
+    mirrored = robot_to_give_way_to(
+        "robot_1", turned, {"robot_0": (-peer[0], -peer[1], 10.0)}
+    )
+    assert (mirrored is not None) == gives_way
+
+
+def test_a_drone_or_a_robot_without_a_heading_gives_way_to_nobody():
+    peers = {"robot_0": (2.0, 0.0, 10.0)}
+    pose = {"x": 0.0, "y": 0.0, "yaw": 0.0}
+    assert robot_to_give_way_to("robot_1", pose, peers, {"robot_0"}) is None
+    assert robot_to_give_way_to("robot_1", {"x": 0.0, "y": 0.0}, peers) is None
+    assert robot_to_give_way_to("robot_1", pose, {}) is None
 
 
 # ------------------------------------------- through exploration's recovery
@@ -938,9 +1019,7 @@ class _FakeCoordinator:
         pass
 
 
-def _exploring_bridge(
-    sim_module, feed, robot, half, pin_clearance, pose, halves=HALVES
-):
+def _exploring_bridge(sim_module, feed, robot, half, pose, halves=HALVES):
     """A simulated robot whose MGG exploration drives it with a real monitor."""
     from adapters.test.test_exploration import rig
     from test_route_progress import _accepted_handle, _ImmediateFuture
@@ -948,9 +1027,7 @@ def _exploring_bridge(
     bridge, _generation, _handle = _bridge_for(
         sim_module, robot, half, pose, None, feed, submit=False
     )
-    bridge._peer_separation = PeerSeparationMonitor(
-        half, halves, pin_clearance_m=pin_clearance, robot_id=robot
-    )
+    bridge._peer_separation = _monitor(half, halves, robot_id=robot)
     bridge.node.get_clock().now().nanoseconds = 1_000_000_000
     _mock_bridge, explorer = rig()
     explorer.bridge = bridge
@@ -1038,21 +1115,21 @@ def _explore_to(clock, feed, bridge, explorer, goal, *, warm_up_s, seconds=40.0)
 
 
 @pytest.mark.parametrize(
-    "robot, half, pin, lateral",
+    "robot, half, lateral",
     [
-        # Review r1: a Scout passing a stationary Spot 0.93 m away, and a
-        # Bunker passing one 1.15 m away; MGG admits both routes.
-        ("robot_2", SCOUT_HALF_M, 0.931, 0.93),
-        ("robot_0", BUNKER_HALF_M, 1.1365, 1.15),
+        # A Scout passing a stationary Spot 0.96 m away, and a Bunker passing
+        # one 1.17 m away: just outside the required gap.
+        ("robot_2", SCOUT_HALF_M, 0.96),
+        ("robot_0", BUNKER_HALF_M, 1.17),
     ],
 )
 @pytest.mark.parametrize("start_x", [-4.0, -0.1])
-def test_mgg_valid_pass_beside_a_stationary_spot_completes(
-    sim_module, clock, robot, half, pin, lateral, start_x
+def test_a_pass_at_the_required_gap_beside_a_stationary_spot_completes(
+    sim_module, clock, robot, half, lateral, start_x
 ):
     feed = _PeerFeed(clock)
     bridge, explorer = _exploring_bridge(
-        sim_module, feed, robot, half, pin, {"x": start_x, "y": 0.0, "yaw": 0.0}
+        sim_module, feed, robot, half, {"x": start_x, "y": 0.0, "yaw": 0.0}
     )
     spot = _Parked("robot_3", 0.0, lateral)
     feed.add(spot, clock[0])
@@ -1081,7 +1158,6 @@ def test_cold_start_departure_past_a_staged_spot_recovers_and_completes(
         feed,
         "robot_0",
         BUNKER_HALF_M,
-        1.1365,
         {"x": 0.0, "y": 0.0, "yaw": 0.0},
     )
     side = spacing / math.sqrt(2.0)
@@ -1107,7 +1183,6 @@ def test_cold_start_single_pose_yield_holds_then_completes(sim_module, clock):
         feed,
         "robot_0",
         BUNKER_HALF_M,
-        1.1365,
         {"x": 0.0, "y": 0.0, "yaw": 0.0},
     )
     feed.add(_Parked("robot_3", 0.6, 1.2), clock[0] + 0.05)
@@ -1149,7 +1224,7 @@ def test_at_a_standstill_the_robot_is_predicted_at_full_speed():
 def test_inside_the_gap_a_route_that_does_not_close_proceeds(peer, goal):
     """MGG's own sweep rule: motion that does not bring the robot closer is
     admitted, however close it starts."""
-    monitor = _scout(pin_clearance_m=0.931)
+    monitor = _scout()
     path = _path((0.0, 0.0), goal)
     verdict, _t, here = _run(
         monitor,
@@ -1164,7 +1239,7 @@ def test_inside_the_gap_a_route_that_does_not_close_proceeds(peer, goal):
 
 def test_inside_the_gap_a_route_closing_by_less_than_the_tolerance_proceeds():
     """0.9 m from the Spot, passing 0.015 m closer, at 0.885 m."""
-    monitor = _scout(pin_clearance_m=0.931)
+    monitor = _scout()
     x = -math.sqrt(0.9**2 - 0.885**2)
     path = _path((x, 0.0), (4.0, 0.0))
     here = {"x": x, "y": 0.0}
@@ -1181,7 +1256,7 @@ def test_inside_the_gap_a_route_closing_by_less_than_the_tolerance_proceeds():
 def test_below_the_half_length_sum_any_approach_stops():
     """The physical floor: 0.86 m from the Spot, a pass whose closest point
     is 0.85 m, only 0.01 m nearer, still stops."""
-    monitor = _scout(pin_clearance_m=0.931)
+    monitor = _scout()
     x = -math.sqrt(0.86**2 - 0.85**2)
     path = _path((x, 0.0), (4.0, 0.0))
     verdict = None
@@ -1217,7 +1292,6 @@ def test_scout_parked_beside_an_idle_spot_departs_after_one_settle_period(
         feed,
         "robot_2",
         SCOUT_HALF_M,
-        0.931,
         {"x": 0.0, "y": 0.0, "yaw": 0.0},
     )
     feed.add(_Parked("robot_3", *peer), clock[0])
@@ -1248,7 +1322,6 @@ def test_the_higher_id_departs_from_beside_a_stationary_peer_at_once(
         feed,
         "robot_3",
         SPOT_HALF_M,
-        1.175,
         {"x": 0.0, "y": 0.0, "yaw": 0.0},
     )
     feed.add(_Parked("robot_2", *peer), clock[0])
@@ -1455,7 +1528,6 @@ def _fleet_departure(
             feed,
             robot,
             SCOUT_HALF_M,
-            0.931,
             {"x": start[0], "y": start[1], "yaw": math.pi / 2},
             halves=SCOUT_HALVES,
         )
@@ -1687,10 +1759,10 @@ def test_a_moving_robot_is_not_held_by_departure_priority():
     """A lower-id Scout driving past a parked Spot is not departing from rest."""
     path = _path((-4.0, 0.0), (4.0, 0.0))
     verdict, _t, here = _run(
-        _scout(robot_id="robot_2", pin_clearance_m=0.931),
+        _scout(robot_id="robot_2"),
         (-4.0, 0.0),
         (0.6, 0.0),
-        {"robot_3": _parked(0.0, 0.93)},
+        {"robot_3": _parked(0.0, 0.97)},
         path=path,
         seconds=13.0,
     )
@@ -1812,8 +1884,8 @@ def test_a_route_turning_back_toward_a_stationary_peer_is_stopped(sim_module, cl
         feed,
         submit=False,
     )
-    bridge._peer_separation = PeerSeparationMonitor(
-        SCOUT_HALF_M, SCOUT_HALVES, pin_clearance_m=0.931, robot_id="robot_1"
+    bridge._peer_separation = _monitor(
+        SCOUT_HALF_M, SCOUT_HALVES, robot_id="robot_1"
     )
     feed.add(peer, clock[0])
     feed.add(bridge, clock[0] + 0.2)
@@ -1855,7 +1927,6 @@ def test_waiting_for_a_peer_that_keeps_moving_nearby_is_capped(sim_module, clock
         feed,
         "robot_2",
         SCOUT_HALF_M,
-        0.931,
         {"x": 0.0, "y": 0.0, "yaw": 0.0},
     )
     spot = _Parked("robot_3", -1.0, 1.0)

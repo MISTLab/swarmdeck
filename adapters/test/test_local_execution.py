@@ -536,7 +536,6 @@ def test_real_sim_bridge_failure_holds_delayed_extension(
     bridge.navigation_frame = "odom"
     bridge._terrain_trip_recorder = Mock(return_value=None)
     bridge._attitude_sample = Mock(return_value=None)
-    bridge._arm_escape = Mock()
     executor.begin("FOLLOW_ROUTE", 4, goal={"x": 8.0}, tolerance_m=0.3)
     accept(clients)
     response = Future()
@@ -651,7 +650,6 @@ def test_real_exploration_operator_start_and_stop_cleanup(
     assert bridge.goal is None and bridge.planned_path == []
     if not hardware:
         bridge._stop_tilt_retreat.assert_called()
-        bridge._clear_escape.assert_called()
     accept(clients)
     bridge.goal, bridge.planned_path = {"x": 8.0}, [{"x": 8.0}]
     explorer.stop()
@@ -761,7 +759,6 @@ def test_real_splice_typed_abort_preserves_bridge_failure_handling(
                 tilt=math.radians(tilt_deg),
             )
         )
-        bridge._arm_escape = Mock()
         bridge._begin_tilt_retreat = Mock(return_value=True)
     _, executor, clients = local_rig
     bridge.local_executor = executor
@@ -1128,3 +1125,272 @@ def test_turn_on_the_spot_that_never_turns_fails(local_rig):
     assert bridge.pub_cmd.publish.call_args[0][0].angular.z == -0.6
     executor.tick(time.monotonic() + 20)
     assert bridge.nav_status == "failed" and not executor.active
+
+
+def commanded(command, motion, seconds=2.4):
+    """CommandedMotion's answers, 0.2 s apart, for a robot sent ``command``
+    (linear, angular) that makes ``motion``."""
+    from adapters.local_execution import CommandedMotion
+
+    watch, x, yaw, answers = CommandedMotion(), 0.0, 0.0, []
+    for step in range(round(seconds / 0.2) + 1):
+        answers.append(watch.blocked(step * 0.2, *command, x, 0.0, yaw))
+        x, yaw = x + motion[0] * 0.2, yaw + motion[1] * 0.2
+    return answers
+
+
+def test_commanded_motion_tells_blocked_from_moving_and_from_waiting():
+    # MGG's turn on the spot, not made: blocked once two seconds have shown it.
+    assert commanded((0.0, 0.6), (0.0, 0.0))[-1]
+    assert not any(commanded((0.0, 0.6), (0.0, 0.0), seconds=1.8))
+    assert commanded((0.0, -0.6), (0.0, 0.0))[-1]
+    # Slipping round at a third of the rate is turning.
+    assert not any(commanded((0.0, 0.6), (0.0, 0.2), seconds=10))
+    # Sent forward, standing; sent forward, crawling.
+    assert commanded((0.5, 0.0), (0.0, 0.0))[-1]
+    assert not any(commanded((0.5, 0.0), (0.15, 0.0), seconds=10))
+    # An arc: either the travel or the turn made is motion.
+    assert commanded((0.5, 0.6), (0.0, 0.0))[-1]
+    assert not any(commanded((0.5, 0.6), (0.3, 0.0), seconds=10))
+    # Sent nothing (fenced, held, waiting for a path), or next to nothing.
+    assert not any(commanded((0.0, 0.0), (0.0, 0.0), seconds=10))
+    assert not any(commanded((0.1, 0.0), (0.0, 0.0), seconds=10))
+
+
+def test_commanded_motion_does_not_judge_commands_that_cancel_out():
+    from adapters.local_execution import CommandedMotion
+
+    watch = CommandedMotion()
+    for step in range(50):
+        rate = 0.6 if step % 2 else -0.6
+        assert not watch.blocked(step * 0.2, 0.0, rate, 0.0, 0.0, 0.0)
+
+
+def sent(bridge, clock, linear, angular):
+    """Nav2's command as the fence last relayed it."""
+    from adapters.local_motion_fence import bridge_local_fence
+    from adapters.test.test_local_motion_fence import twist
+
+    fence = bridge_local_fence(bridge)
+    fence.last_output, fence.last_output_at = twist(linear, angular), clock[0]
+
+
+def test_a_robot_that_does_not_turn_as_commanded_is_reported_blocked(
+    local_rig, monkeypatch
+):
+    """fleet6-base-r1 robot_0: 16 minutes at the foot of SubT's ramp, sent to
+    turn on the spot against planks MGG's map does not show."""
+    from adapters.local_execution import BLOCKED_REASON
+
+    bridge, executor, _ = local_rig
+    clock = [100.0]
+    monkeypatch.setattr("adapters.local_execution.time.monotonic", lambda: clock[0])
+    begin(local_rig, "EXPLORE")
+    bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "yaw": 0.0}
+    executor.on_local_path(wire(executor))
+    reports = executor.feedback_publisher.publish
+    for _ in range(10):
+        clock[0] += 0.2
+        sent(bridge, clock, 0.0, -0.6)
+        executor.tick(clock[0])
+        assert executor.path is not None
+    clock[0] += 0.2
+    sent(bridge, clock, 0.0, -0.6)
+    executor.tick(clock[0])
+    states = [(call.args[0].state, call.args[0].sequence_id) for call in reports.call_args_list]
+    # Told at once, before the idle report of the path given up.
+    assert states[-2:] == [("blocked", 5), ("idle", 0)]
+    assert executor.path is None and executor.active and executor._recovering
+    assert executor._retry_count == 1
+    bridge.fence_local_motion.assert_called_with(BLOCKED_REASON)
+    # MGG's next start (its way back) is driven after the retry's hold.
+    clock[0] += 10.0
+    executor.tick(clock[0])
+    executor.on_local_path(wire(executor, sequence=6))
+    assert executor.path is not None and executor.path.sequence_id == 6
+
+
+def test_a_robot_held_or_turning_is_not_reported_blocked(local_rig, monkeypatch):
+    bridge, executor, _ = local_rig
+    clock = [100.0]
+    monkeypatch.setattr("adapters.local_execution.time.monotonic", lambda: clock[0])
+    begin(local_rig, "EXPLORE")
+    yaw = [0.0]
+    bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "yaw": yaw[0]}
+    executor.on_local_path(wire(executor))
+    reports = executor.feedback_publisher.publish
+    for step in range(40):
+        clock[0] += 0.2
+        if step < 20:
+            # Turning as sent.
+            sent(bridge, clock, 0.0, 0.6)
+            yaw[0] += 0.12
+        elif step == 20:
+            # The fence holds it: nothing relayed, an old command gone stale.
+            pass
+        executor.tick(clock[0])
+    assert executor.path is not None and not executor._recovering
+    assert all(call.args[0].state != "blocked" for call in reports.call_args_list)
+
+
+def test_a_blocked_turn_on_the_spot_is_reported_before_its_timeout(
+    local_rig, monkeypatch
+):
+    bridge, executor, _ = local_rig
+    clock = [100.0]
+    monkeypatch.setattr("adapters.local_execution.time.monotonic", lambda: clock[0])
+    begin(local_rig, "EXPLORE")
+    bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "yaw": 0.0}
+    bridge.pub_cmd = Mock()
+    executor.on_local_path(turn_wire(executor, -1.0))
+    reports = executor.feedback_publisher.publish
+    for _ in range(12):
+        clock[0] += 0.2
+        executor.tick(clock[0])
+    states = [call.args[0].state for call in reports.call_args_list]
+    assert "blocked" in states
+    assert executor.active and executor._recovering and executor.path is None
+
+
+@pytest.mark.parametrize(
+    "reason, state",
+    [
+        ("Failed to make progress; error_code=105", "blocked"),
+        ("no progress along the route for 30 s (reached 1.8 m of 2.8 m)", "blocked"),
+        ("tilt rising 11° in 2.0 s without progress (0.01 m; roll 11°, pitch 0°)", "idle"),
+        ("Invalid path; error_code=103", "idle"),
+    ],
+)
+def test_every_level_no_progress_failure_is_reported_blocked(local_rig, reason, state):
+    """One way out: Nav2's progress checker and the route watchdog tell MGG
+    as this executor's own check does, and MGG backs the robot out along its
+    track; a tilted stall is the tilt retreat's, another failure a replan."""
+    _, executor, _ = local_rig
+    begin(local_rig, "EXPLORE")
+    executor.on_local_path(wire(executor))
+    reports = executor.feedback_publisher.publish
+    reports.reset_mock()
+    executor.controller_finished("failed", reason)
+    states = [(call.args[0].state, call.args[0].sequence_id) for call in reports.call_args_list]
+    assert states == ([("blocked", 5)] if state == "blocked" else []) + [("idle", 0)]
+
+
+# ----------------------------------------------------------- giving way
+
+
+def meeting(rig, monkeypatch, robot="robot_1", peer="robot_0", mode="FOLLOW_ROUTE"):
+    """``robot`` stands at the origin facing +x with ``peer`` 2 m in front of
+    it, its planner blocked: ``(clock, peer position, blocked reports)``."""
+    bridge, executor, _ = rig
+    clock = [100.0]
+    monkeypatch.setattr("adapters.local_execution.time.monotonic", lambda: clock[0])
+    bridge.id = robot
+    bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "yaw": 0.0}
+    there = [2.0, 0.0]
+    bridge.exploration = NS(
+        coordinator=NS(peer_poses_in_map=lambda: {peer: (*there, clock[0])})
+    )
+    begin(rig, mode)
+    executor.on_status(status(executor, 1, "blocked"))
+    reports = executor.feedback_publisher.publish
+
+    def blocked():
+        return [
+            (call.args[0].epoch, call.args[0].sequence_id)
+            for call in reports.call_args_list
+            if call.args[0].state == "blocked"
+        ]
+
+    return clock, there, blocked
+
+
+def stand(executor, clock, seconds):
+    for _ in range(round(seconds / 0.2)):
+        clock[0] += 0.2
+        executor.tick(clock[0])
+
+
+@pytest.mark.parametrize("mode", ["FOLLOW_ROUTE", "EXPLORE"])
+def test_the_higher_id_with_no_way_on_before_a_lower_id_is_reported_blocked(
+    local_rig, monkeypatch, mode
+):
+    """Head-on where only one fits: both planners see a closed tunnel and
+    both robots stood for good. The higher id is told BLOCKED, which backs it
+    out along its track in MGG; no path is named (sequence 0)."""
+    _, executor, _ = local_rig
+    clock, _there, blocked = meeting(local_rig, monkeypatch, mode=mode)
+    stand(executor, clock, 2.8)
+    assert blocked() == [], "a blocked spell under 3 s passes by itself"
+    stand(executor, clock, 0.4)
+    assert blocked() == [(executor._epoch, 0)]
+    assert executor.active and not executor._recovering, "no failure, no hold"
+
+
+def test_it_gives_way_again_only_once_the_other_has_come_on(local_rig, monkeypatch):
+    _, executor, _ = local_rig
+    clock, there, blocked = meeting(local_rig, monkeypatch)
+    stand(executor, clock, 3.2)
+    assert len(blocked()) == 1
+    # The other stands where it stood (it is stalled, or cannot pass yet):
+    # backing out again would shuttle this robot for as long as it stands.
+    stand(executor, clock, 20.0)
+    assert len(blocked()) == 1
+    # It has come on 0.6 m: this robot is still in its way.
+    there[0] = 1.4
+    stand(executor, clock, 0.4)
+    assert len(blocked()) == 2
+
+
+def test_the_lower_id_waits(local_rig, monkeypatch):
+    _, executor, _ = local_rig
+    clock, _there, blocked = meeting(
+        local_rig, monkeypatch, robot="robot_0", peer="robot_1"
+    )
+    stand(executor, clock, 30.0)
+    assert blocked() == [] and executor.active
+
+
+def test_a_robot_with_a_way_on_or_still_moving_does_not_give_way(
+    local_rig, monkeypatch
+):
+    bridge, executor, _ = local_rig
+    clock, _there, blocked = meeting(local_rig, monkeypatch)
+    # Still rolling: 0.1 m a tick.
+    for step in range(30):
+        clock[0] += 0.2
+        bridge._local_motion_sample.return_value = ((0.1 * step, 0.0), 0.5, 0.0)
+        executor.tick(clock[0])
+    assert blocked() == []
+    # Standing, but its planner has a way on.
+    executor.on_status(status(executor, 2, "moving"))
+    stand(executor, clock, 10.0)
+    assert blocked() == []
+    # Blocked again: the three seconds start from then.
+    executor.on_status(status(executor, 3, "blocked"))
+    stand(executor, clock, 2.8)
+    assert blocked() == []
+    stand(executor, clock, 0.4)
+    assert len(blocked()) == 1
+
+
+def test_a_robot_behind_or_far_off_or_a_drone_is_not_given_way_to(
+    local_rig, monkeypatch
+):
+    bridge, executor, _ = local_rig
+    clock, there, blocked = meeting(local_rig, monkeypatch)
+    there[0] = -2.0  # behind: where the way back lies
+    stand(executor, clock, 10.0)
+    there[0] = 5.5  # in front, out of range
+    stand(executor, clock, 10.0)
+    there[0] = 2.0
+    bridge._peer_separation = NS(aerial_peer_ids=frozenset({"robot_0"}))
+    stand(executor, clock, 10.0)
+    assert blocked() == []
+
+
+def test_a_drone_gives_way_to_nobody(local_rig, monkeypatch):
+    bridge, executor, _ = local_rig
+    bridge.robot_type = "drone"
+    clock, _there, blocked = meeting(local_rig, monkeypatch)
+    stand(executor, clock, 10.0)
+    assert blocked() == []

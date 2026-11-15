@@ -1395,7 +1395,7 @@ bounded budget as a ground robot's (`docs/operations/mgg-exploration.md`);
 an occupied start replans the same way, whether its retreat completed,
 climbed or stopped short. The ground robots' Nav2
 rules do not apply: a drone's routes never reach the simulation bridge's
-wedge escape or its lost-monitoring latch, none of its reasons is a
+lost-monitoring latch, none of its reasons is a
 controller patience failure, and none mentions tilt (its tilt guard is off),
 so it records no terrain trip (`adapters/test/test_drone_bridge.py`). A
 retried route is not an end of exploration, so "Explore here" goes on

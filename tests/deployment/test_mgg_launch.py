@@ -776,14 +776,17 @@ def test_adapter_reach_covers_mgg_radius_and_the_largest_footprint(launch_module
     assert terrain_exclusions.DEFAULT_NO_GO_REACH_M >= radius + half_diagonal
 
 
-def test_sim_planners_drop_peer_discs_but_keep_monitor_clearance(
+def test_sim_planners_have_no_peer_disc_and_nothing_sized_from_one(
     launch_module, monkeypatch, tmp_path
 ):
-    """Dropping planner overlays does not retune the safety monitor's gap."""
+    """MGG has no peer disc: the launch sets none, and the 0.6 m radius of
+    the old one sizes nothing any more (it bounded the separation monitor's
+    margin until 2026-11-14)."""
     fleet_module = load_fleet_launch(monkeypatch, tmp_path, "mgg_peer_clearance")
     from swarmdeck_sim.scenario import spawn_fleet
 
-    assert spawn_fleet.MGG_PEER_BODY_RADIUS_M == 0.6  # retained monitor clearance
+    assert not hasattr(spawn_fleet, "MGG_PEER_BODY_RADIUS_M")
+    assert not hasattr(spawn_fleet, "mgg_peer_clearance_m")
     assert spawn_fleet.MGG_SIZE_EXTENSION_M == MGG_SIM_SIZE_EXTENSION_M
     planners = [
         node.parameters[-1]
@@ -796,13 +799,6 @@ def test_sim_planners_drop_peer_discs_but_keep_monitor_clearance(
         assert overrides["RobotParams.size_extension"] == pytest.approx(
             [spawn_fleet.MGG_SIZE_EXTENSION_M] * 3
         )
-    clearance = {
-        name: spawn_fleet.mgg_peer_clearance_m(spawn_fleet.robot_spec(name))
-        for name in ("scout_mini", "bunker", "spot")
-    }
-    assert clearance == pytest.approx(
-        {"scout_mini": 0.931, "bunker": 1.1365, "spot": 1.175}
-    )
 
 
 def test_sim_cell_rise_is_enabled_only_where_it_keeps_the_ramps(

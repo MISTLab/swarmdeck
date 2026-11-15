@@ -993,7 +993,9 @@ def test_pose_publication_keeps_parked_peer_fresh_despite_transport_jitter():
         sent[0] += 1
 
     peer.publish_peer_pose = publish
-    monitor = PeerSeparationMonitor(0.45, {"robot_3": 0.45}, robot_id="robot_2")
+    monitor = PeerSeparationMonitor(
+        0.45, {"robot_3": 0.45}, max_speed_mps=0.6, robot_id="robot_2"
+    )
     for step in range(501):
         now[0] = step / 100
         if step % 20 == 0:

@@ -238,7 +238,7 @@ their part.
   exploring toward a goal. Nav2's velocity keeps reaching the robot, and no
   goal or exploration session is cancelled because the link dropped. The
   adapter's per-tick autonomy work (ROS 1 topic navigation, the simulation's
-  wedge escape) keeps running while the server is unreachable.
+  tilt retreat) keeps running while the server is unreachable.
 - A Stop or Stop All that reached the robot before the link dropped still
   holds. Losing the link never restarts anything.
 - When the link returns, the adapter reconnects and sends `hello` as usual,

@@ -695,7 +695,7 @@ async def _tick_session_state(bridge: Any, cfg: dict[str, Any]) -> None:
     """Run the bridge's `session_state_tick` whether or not the server is reachable.
 
     ROS 1 topic navigation checks arrival and steers local_planner there, and
-    the simulation's wedge escape advances there. Autonomy carries on out of
+    the simulation's tilt retreat advances there. Autonomy carries on out of
     contact, so neither may stall with the connection. A failing tick is
     retried; it does not end the session. Failures are rate-limited by
     exception type, whose message may vary from tick to tick: the first of

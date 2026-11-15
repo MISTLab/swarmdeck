@@ -1,11 +1,11 @@
-"""Stop a route before the robot meets a peer; nothing here imports ROS.
+"""Stop a route before the robot meets a peer, and say which of two robots
+in each other's way gives way; nothing here imports ROS.
 
-Endpoint reservations (``adapters.peer_coordination``) do not reserve the
-corridor between two endpoints, and MGG pins peer bodies once per planning
-request. Run 12 (sim ~716 s): Scout robot_2 and Spot robot_3 held leases
-~50 m apart on routes through one corridor and met head-on; ground truth
-then keeps them 0.86 m apart, their half-length sum, while Scout is pushed
-backwards.
+MGG's local planner sees another robot only as what the lidar returns from
+it: an obstacle that is routed round where it stands, with nothing said
+about where it is going. Run 12 (sim ~716 s): Scout robot_2 and Spot robot_3
+drove routes through one corridor and met head-on; ground truth then keeps
+them 0.86 m apart, their half-length sum, while Scout is pushed backwards.
 
 While a FollowPath goal executes, ``PeerSeparationMonitor`` predicts contact
 with the fresh peer poses peer coordination already receives. Over a horizon
@@ -14,7 +14,10 @@ of the peer pose's age, the watchdog latency and this robot's stopping time
 at its current speed and each peer, first from its stale pose to now, at the
 velocity of its recent poses. A peer whose velocity is not known yet (a
 single pose) is taken as stationary, and its pose age times
-``peer_max_speed_mps`` is added to the required gap. When the predicted
+``max_speed_mps`` is added to the required gap. The robot itself is
+predicted at ``max_speed_mps`` at least: from a standstill its odometry shows
+no speed for 0.2 s, while it may already be accelerating toward a peer. When
+the predicted
 minimum centre distance falls below the required gap and more than
 ``CLOSING_TOLERANCE_M`` below the current one, or at all below the current
 one and below both half-lengths, the bridge cancels the
@@ -23,12 +26,8 @@ failure. It never reverses. A route passing a parked peer at a safe distance,
 or leaving a staged one, is not stopped.
 
 The required gap is both half-lengths (the long axis: conservative across
-the width) plus a margin of at most ``margin_m``, and no more than MGG's own
-peer clearance for this robot (``pin_clearance_m``: its peer disc plus half
-its planning box) leaves over those half-lengths, less
-``PIN_CLEARANCE_TOLERANCE_M``. A route MGG admits past a standing peer is
-therefore not stopped, and replanned into the same stop, until the movement
-budget runs out. ``stop_distance_m``, when configured, replaces the gap.
+the width) plus ``margin_m``. ``stop_distance_m``, when configured, replaces
+the gap.
 
 Departures from rest close to a peer need more than a nominal prediction:
 two robots that start together, each trusting the other to stand still, can
@@ -74,16 +73,26 @@ Aerial peers (``aerial_peer_ids``) are not watched at all: they neither
 stop the route nor take part in departure priority. Peer poses are 2-D and
 carry no flight state, so a drone flying over or beside the route would read
 as a peer in the way whether it is airborne or landed; a flying drone keeps
-clear of the ground robots itself (EGO-Planner), and MGG still routes around
-every peer's body disc.
+clear of the ground robots itself.
 
 Planners treat that reason as a recoverable wait: they hold the robot for
-``peer_yield_hold_s`` and then request a fresh plan, which MGG routes around
-the peer's pinned body or answers blocked. When two robots yield to each
+``peer_yield_hold_s`` and then take a fresh plan, which MGG routes around
+the peer's observed body or answers blocked. When two robots stop for each
 other, the one with the lower robot id holds twice as long, so the other
 replans first. A yield is no movement attempt: it counts against the
 planner's own peer-stop bounds (``peer_yield_max_consecutive``,
 ``peer_yield_max_total``).
+
+Giving way (``robot_to_give_way_to``). Two robots that meet where only one
+fits each see a closed tunnel, and neither stop above opens it. The robot
+with the higher id gives way: once it has stood with no way on for
+``GIVE_WAY_AFTER_S`` with a robot of lower id in front of it within
+``GIVE_WAY_RANGE_M``, the local executor reports it BLOCKED, and MGG backs it
+out along its own track (three body lengths, or to the first place it can
+turn), exactly as for a robot that did not move as commanded. It gives way
+again each time that robot has come on ``GIVE_WAY_AGAIN_M``, so it is pushed
+back to where the other finds room to pass it; a robot that stands for
+another reason is given way to once. The lower id waits and drives on.
 """
 
 from __future__ import annotations
@@ -96,9 +105,6 @@ import re
 from adapters.route_progress import advance_route_progress, route_points
 
 DEFAULT_GAP_MARGIN_M = 0.1
-# Of MGG's peer clearance, what the stopping gap leaves to a route MGG admits
-# at exactly that clearance (tracking error, pose rounding).
-PIN_CLEARANCE_TOLERANCE_M = 0.02
 # Inside the required gap, a route stops only if it brings the robot this
 # much closer than it already is (MGG's sweep rule admits motion that does
 # not bring the body closer). Below the half-length sum any approach stops.
@@ -109,16 +115,20 @@ DEFAULT_BRAKE_DECEL_MPS2 = 0.5
 # From a pose sample to the cancelled goal: the 20 Hz watchdog period and
 # the cancellation itself.
 DEFAULT_LATENCY_S = 0.1
-# Nav2's max_vel_x for every simulated ground platform
-# (swarmdeck_nav/config/nav2_params.yaml). It bounds a peer of unknown
-# velocity, and is the least speed the robot itself is predicted at: from a
-# standstill odometry shows no speed for 0.2 s, while the robot may already
-# be accelerating toward a peer.
-DEFAULT_PEER_MAX_SPEED_MPS = 0.6
 DEFAULT_YIELD_HOLD_S = 2.0
 # Per goal, how long a robot may wait its turn to depart beside higher ids
 # before a further wait counts as a movement failure.
 DEFAULT_PRIORITY_WAIT_MAX_S = 30.0
+# Giving way: a robot of lower id this near (m, centres) in front of a robot
+# that has stood with no way on this long (s). 5 m is two robots nose to nose
+# (2 m) and how far their reported positions, each from its own drifting map,
+# are off while they drive (0.3 to 1.5 m each, fleet6-base-r1; under 0.1 m
+# once they have stood a while); 3 s is longer than a blocked spell that
+# passes by itself (2.6 s at most, fleet6-base-r1).
+GIVE_WAY_RANGE_M = 5.0
+GIVE_WAY_AFTER_S = 3.0
+# It gives way to the same robot again once that robot has come on this far.
+GIVE_WAY_AGAIN_M = 0.5
 # Peer coordination drops a peer's pose after the same interval.
 PEER_FRESH_S = 3.0
 # Velocities come from two samples at least this far apart, within the
@@ -225,6 +235,43 @@ def peer_yield_hold_s(own_id, peer_id, hold_s=DEFAULT_YIELD_HOLD_S) -> float:
     return 2.0 * hold if robot_id_order(own_id) < robot_id_order(peer_id) else hold
 
 
+def robot_to_give_way_to(
+    robot_id, pose, peers, aerial_peer_ids=(), range_m=GIVE_WAY_RANGE_M
+):
+    """The nearest robot this one gives way to, as ``(peer id, (x, y))``, or
+    None: a ground robot of lower id within ``range_m`` (centres) in front of
+    it, as far round as abeam.
+
+    ``pose`` is the robot's ({x, y, yaw}) in the frame of ``peers`` (peer id
+    -> (x, y, ...)), fresh ones only (peer coordination drops the rest).
+    Only a robot in front: one behind is not what the robot cannot get past,
+    and is where its way back lies.
+    """
+    here = _xy(pose)
+    try:
+        yaw = float(pose["yaw"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if here is None or not math.isfinite(yaw):
+        return None
+    nearest = None
+    for peer, value in dict(peers or {}).items():
+        there = _xy(value)
+        if (
+            there is None
+            or str(peer) in aerial_peer_ids
+            or robot_id_order(peer) >= robot_id_order(robot_id)
+        ):
+            continue
+        dx, dy = there[0] - here[0], there[1] - here[1]
+        gap = math.hypot(dx, dy)
+        if gap > range_m or math.cos(yaw) * dx + math.sin(yaw) * dy < 0.0:
+            continue
+        if nearest is None or gap < nearest[0]:
+            nearest = (gap, str(peer), there)
+    return None if nearest is None else nearest[1:]
+
+
 def _xy(pose):
     try:
         if isinstance(pose, dict):
@@ -243,8 +290,9 @@ class PeerSeparationMonitor:
     watchdog), also between routes, so the robot's and the peers' pose
     histories are ready when a route starts. ``half_length_m`` is this
     robot's; ``peer_half_lengths_m`` maps peer ids to theirs, and an unknown
-    peer counts as the longest known. ``pin_clearance_m`` is MGG's clearance
-    between this robot's route and a peer's centre; it bounds the margin.
+    peer counts as the longest known. ``max_speed_mps`` is the fastest a
+    ground robot of this fleet drives, from the platform's own limits (no
+    default here: one of 0.6 m/s stayed when the robots went to 1.5 m/s).
     ``stop_distance_m``, when given, replaces the required gap for every peer.
     Peers in ``aerial_peer_ids`` are ignored (see the module docstring).
     """
@@ -253,12 +301,12 @@ class PeerSeparationMonitor:
         self,
         half_length_m: float,
         peer_half_lengths_m: dict | None = None,
+        *,
+        max_speed_mps: float,
         stop_distance_m: float | None = None,
         margin_m: float = DEFAULT_GAP_MARGIN_M,
         brake_decel_mps2: float = DEFAULT_BRAKE_DECEL_MPS2,
         latency_s: float = DEFAULT_LATENCY_S,
-        peer_max_speed_mps: float = DEFAULT_PEER_MAX_SPEED_MPS,
-        pin_clearance_m: float | None = None,
         robot_id: str | None = None,
         publication_period_s: float = DEFAULT_PUBLICATION_PERIOD_S,
         settle_s: float = DEFAULT_CLOSE_SETTLE_S,
@@ -271,19 +319,18 @@ class PeerSeparationMonitor:
         }
         self.fixed_gap_m = _positive(stop_distance_m, None)
         self.margin_m = max(0.0, _finite(margin_m, DEFAULT_GAP_MARGIN_M))
-        self.pin_clearance_m = _positive(pin_clearance_m, None)
         self.brake_decel_mps2 = _positive(brake_decel_mps2, DEFAULT_BRAKE_DECEL_MPS2)
         self.latency_s = max(0.0, _finite(latency_s, DEFAULT_LATENCY_S))
-        self.peer_max_speed_mps = max(
-            0.0, _finite(peer_max_speed_mps, DEFAULT_PEER_MAX_SPEED_MPS)
-        )
+        self.max_speed_mps = _positive(max_speed_mps, None)
+        if self.max_speed_mps is None:
+            raise ValueError(f"max_speed_mps must be positive: {max_speed_mps!r}")
         self.robot_id = None if robot_id is None else str(robot_id)
         self.publication_period_s = _positive(
             publication_period_s, DEFAULT_PUBLICATION_PERIOD_S
         )
         self.settle_s = max(0.0, _finite(settle_s, DEFAULT_CLOSE_SETTLE_S))
         self.aerial_peer_ids = frozenset(str(robot) for robot in aerial_peer_ids or ())
-        v = self.peer_max_speed_mps
+        v = self.max_speed_mps
         self.close_band_m = v * (self.publication_period_s + self.latency_s) + v * v / (
             2.0 * self.brake_decel_mps2
         )
@@ -306,20 +353,11 @@ class PeerSeparationMonitor:
         return self.half_length_m + self.peer_half_lengths_m.get(str(peer_id), longest)
 
     def required_gap_m(self, peer_id) -> float:
-        """Centre distance that must remain: both half-lengths plus a margin.
-
-        The margin is ``margin_m`` at most, and at most what MGG's peer
-        clearance leaves over the half-lengths, less the tolerance; never
-        negative.
-        """
+        """Centre distance that must remain: both half-lengths plus the
+        margin."""
         if self.fixed_gap_m is not None:
             return self.fixed_gap_m
-        contact = self.contact_m(peer_id)
-        margin = self.margin_m
-        if self.pin_clearance_m is not None:
-            available = self.pin_clearance_m - contact - PIN_CLEARANCE_TOLERANCE_M
-            margin = min(margin, max(0.0, available))
-        return contact + margin
+        return self.contact_m(peer_id) + self.margin_m
 
     def observe(
         self, now, pose, peers, *, path=None, active=True, certified_route=False
@@ -347,7 +385,7 @@ class PeerSeparationMonitor:
         self._active_at = now
         speed = math.hypot(*velocity) if velocity is not None else 0.0
         at_rest = speed < STATIONARY_SPEED_MPS
-        predicted_speed = max(speed, self.peer_max_speed_mps)
+        predicted_speed = max(speed, self.max_speed_mps)
         own_at = self._own_prediction(here, pose, path, predicted_speed)
         stopping_s = self.latency_s + predicted_speed / self.brake_decel_mps2
         worst = None
@@ -359,7 +397,7 @@ class PeerSeparationMonitor:
             peer_velocity = _velocity(samples)
             if peer_velocity is None:
                 peer_velocity = (0.0, 0.0)
-                required += age * self.peer_max_speed_mps
+                required += age * self.max_speed_mps
             vx, vy = peer_velocity
             peer_now = (x + vx * age, y + vy * age)
             current = math.dist(here, peer_now)

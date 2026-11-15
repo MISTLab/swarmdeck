@@ -41,9 +41,6 @@ def make_bridge(sim):
     bridge._camera_dirty = True
     bridge._camera_depth = object()
     bridge._detections = [{"id": "duck_0"}]
-    bridge._escape_from = None
-    bridge._escape_started_at = 0.0
-    bridge._escape_progress_at = 0.0
     return bridge
 
 
@@ -74,61 +71,17 @@ class _Twist:
         self.angular = type("Vec", (), {"x": 0.0, "y": 0.0, "z": 0.0})()
 
 
-def test_a_failed_goal_arms_the_escape(sim):
-    bridge = make_bridge(sim)
-    bridge.map_pose = lambda: {"x": 1.0, "y": 2.0, "yaw": 0.0}
-
-    bridge._finish_goal("failed", bridge._goal_generation)
-
-    assert bridge._escape_from == (1.0, 2.0)
-    assert bridge.mode == "recover"
-    assert bridge.nav_status == "failed"
-
-
-@pytest.mark.parametrize("status", ["succeeded", "cancelled"])
-def test_only_failed_goal_arms_the_escape(sim, status):
+@pytest.mark.parametrize("status", ["failed", "succeeded", "cancelled"])
+def test_a_finished_goal_leaves_the_robot_standing(sim, status):
+    """A failed goal sends the robot nowhere by itself: MGG plans the way
+    out (a level stall is reported BLOCKED by the local executor)."""
     bridge = make_bridge(sim)
     bridge.map_pose = lambda: {"x": 1.0, "y": 2.0, "yaw": 0.0}
 
     bridge._finish_goal(status, bridge._goal_generation)
-
-    assert bridge._escape_from is None
-    assert bridge.mode == "idle"
-
-
-def test_escape_reverses_without_turning(sim, monkeypatch):
-    monkeypatch.setattr(sim, "Twist", _Twist)
-    bridge = make_bridge(sim)
-    bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "yaw": 0.0}
-    bridge._finish_goal("failed", bridge._goal_generation)
-
-    bridge.escape_tick()
-
-    command = bridge.pub_cmd.publish.call_args.args[0]
-    assert command.linear.x == sim.ESCAPE_SPEED < 0
-    assert command.angular.z == 0.0
-
-
-def test_operator_command_invalidates_escape_generation(sim, monkeypatch):
-    monkeypatch.setattr(sim, "Twist", _Twist)
-    bridge = make_bridge(sim)
-    bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "yaw": 0.0}
-    bridge._finish_goal("failed", bridge._goal_generation)
-    assert bridge._escape_from is not None
-
-    bridge.drive(0.2, 0.0)
     bridge.pub_cmd.publish.reset_mock()
-    bridge.escape_tick()
+    bridge.session_state_tick()
 
-    assert bridge._escape_from is None
-    assert bridge.mode == "teleop"
-    bridge.pub_cmd.publish.assert_not_called()
-
-
-def test_escape_does_nothing_when_never_armed(sim, monkeypatch):
-    monkeypatch.setattr(sim, "Twist", _Twist)
-    bridge = make_bridge(sim)
-
-    bridge.escape_tick()
-
+    assert bridge.mode == "idle"
+    assert bridge.nav_status == status
     bridge.pub_cmd.publish.assert_not_called()

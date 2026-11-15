@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import collections
+import re
 import math
 import time
+from types import SimpleNamespace
 from uuid import uuid4
 
 from adapters.exploration import (
@@ -22,9 +25,12 @@ from adapters.local_events import (
 from adapters.peer_separation import (
     DEFAULT_PRIORITY_WAIT_MAX_S,
     DEFAULT_YIELD_HOLD_S,
+    GIVE_WAY_AFTER_S,
+    GIVE_WAY_AGAIN_M,
     is_peer_stop,
     is_priority_wait,
     peer_yield_hold_s,
+    robot_to_give_way_to,
     yielded_peer,
 )
 from adapters.navigation_result import is_recoverable_controller_failure
@@ -38,6 +44,75 @@ from adapters.local_path import BREAK, START, LocalPathSplicer, local_path
 TURN_RATE_RADPS = 0.6
 TURN_TOLERANCE_RAD = 0.15
 TURN_TIMEOUT_S = 15.0
+# What the robot was sent against what its odometry shows, over
+# BLOCKED_WINDOW_S: with less than BLOCKED_SHARE of the turn or the travel it
+# was commanded, it pushes against something. Nav2's progress checker takes
+# 20 s to say so, counts no turn, and the same path was planned again: planks
+# of 5 to 14 cm at the foot of SubT's ramp, under MGG's 0.2 m cells, held a
+# Bunker's turn on the spot for 16 minutes (2026-11-14). A second of MGG's
+# turn rate, or 0.3 m, is a command; less is not judged.
+BLOCKED_WINDOW_S = 2.0
+BLOCKED_SHARE = 0.25
+BLOCKED_MIN_TURN_RAD = 0.6
+BLOCKED_MIN_TRAVEL_M = 0.3
+BLOCKED_REASON = "robot did not move as commanded"
+# A relayed command older than this is no longer what the robot is sent.
+COMMAND_STALE_S = 0.5
+# The level-ground failures that mean the robot did not get on along its
+# path: this executor's own, Nav2's progress checker and the route watchdog
+# (adapters/route_progress.py). MGG is told BLOCKED for each, and backs the
+# robot out along its track; a tilted one is the tilt retreat's.
+NO_PROGRESS = re.compile(
+    r"\bdid not move as commanded\b|\bfailed to make progress\b"
+    r"|\bno progress along the route\b",
+    re.IGNORECASE,
+)
+
+
+class CommandedMotion:
+    """The motion the robot was sent over the last BLOCKED_WINDOW_S, against
+    the motion it made. Nothing here imports ROS."""
+
+    def __init__(self):
+        self._samples = collections.deque()
+        # The last judged window: metres and radians sent, metres and radians made.
+        self.window = (0.0, 0.0, 0.0, 0.0)
+
+    def clear(self):
+        self._samples.clear()
+
+    def blocked(self, now, linear, angular, x, y, yaw):
+        """Record the command sent now and the pose now; whether the robot,
+        still sent on, made less than BLOCKED_SHARE of the window's commanded
+        turn and of its commanded travel, of whichever it was commanded at
+        all."""
+        samples = self._samples
+        if samples and now < samples[-1][0]:
+            samples.clear()  # Simulation clock reset.
+        samples.append((now, linear, angular, x, y, yaw))
+        while len(samples) > 2 and samples[1][0] <= now - BLOCKED_WINDOW_S:
+            samples.popleft()
+        start = samples[0]
+        if now - start[0] < BLOCKED_WINDOW_S:
+            return False
+        travel = turn = 0.0
+        previous = start
+        for sample in list(samples)[1:]:
+            elapsed = sample[0] - previous[0]
+            travel += previous[1] * elapsed
+            turn += previous[2] * elapsed
+            previous = sample
+        moved = math.hypot(x - start[3], y - start[4])
+        yawed = abs(math.remainder(yaw - start[5], math.tau))
+        self.window = (travel, turn, moved, yawed)
+        travelled = (
+            abs(travel) >= BLOCKED_MIN_TRAVEL_M and moved >= BLOCKED_SHARE * abs(travel)
+        )
+        turned = abs(turn) >= BLOCKED_MIN_TURN_RAD and yawed >= BLOCKED_SHARE * abs(turn)
+        commanded = (linear != 0.0 or angular != 0.0) and (
+            abs(travel) >= BLOCKED_MIN_TRAVEL_M or abs(turn) >= BLOCKED_MIN_TURN_RAD
+        )
+        return commanded and not travelled and not turned
 
 
 def _yaw(pose):
@@ -157,6 +232,7 @@ class LocalPathExecutor:
         self.path = None
         # (path, start yaw, angle, deadline) while that path turns on the spot.
         self._turn = None
+        self._motion = CommandedMotion()
         self.mode = None
         self.reason = ""
         self.on_route_reached = None
@@ -247,6 +323,10 @@ class LocalPathExecutor:
             self._epoch = 0
             self.last_activity = self._activity_time(time.monotonic())
             self._last_xy = None
+            # Since when MGG has had no way on, and where each robot this
+            # one gave way to stood then (_give_way).
+            self._no_way_since = None
+            self._gave_way = {}
             self._feedback_at = -math.inf
             self.active = True
             self._missed_seen = bridge_local_fence(self.bridge).missed_count
@@ -423,16 +503,18 @@ class LocalPathExecutor:
             if accepted:
                 self._feedback(time.monotonic())
             else:
-                self._refuse(msg)
+                self._report(msg, "REFUSED")
 
-    def _refuse(self, msg):
-        """Report a LocalPath this executor will not drive. Caller locks."""
+    def _report(self, path, state):
+        """Tell MGG at once what became of LocalPath ``path``: REFUSED, this
+        executor will not drive it; BLOCKED, the robot did not move on it as
+        commanded. Caller locks."""
         report = self.feedback_type()
         report.header.frame_id = self.frame
         report.header.stamp = self.bridge.node.get_clock().now().to_msg()
         report.session_id = self.session_id
-        report.epoch, report.sequence_id = msg.epoch, msg.sequence_id
-        report.state = getattr(self.feedback_type, "REFUSED", "refused")
+        report.epoch, report.sequence_id = path.epoch, path.sequence_id
+        report.state = getattr(self.feedback_type, state, state.lower())
         report.progress_m, report.speed_mps = 0.0, 0.0
         fence = bridge_local_fence(self.bridge)
         report.deceleration_mps2 = fence.bounds.deceleration_mps2
@@ -594,9 +676,18 @@ class LocalPathExecutor:
                 self._reached()
                 return
             self.bridge.fence_local_motion(reason or "local segment finished")
-            self.path = None
+            path, self.path = self.path, None
             self.splicer.clear("segment finished")
             now = time.monotonic()
+            if (
+                status != "succeeded"
+                and path is not None
+                and ground_robot(self.bridge)
+                and isinstance(reason, str)
+                and NO_PROGRESS.search(reason)
+            ):
+                # Before IDLE retires the path in MGG.
+                self._report(path, "BLOCKED")
             self._feedback(now)
             if status != "succeeded":
                 self._start_recovery(reason or "controller failed", now)
@@ -775,11 +866,12 @@ class LocalPathExecutor:
         self._feedback_at = now
 
     def _step_turn(self, now):
-        """One step of a turn on the spot. Caller locks."""
+        """One step of a turn on the spot; the turn rate it sent the robot.
+        Caller locks."""
         path, start, angle, deadline = self._turn
         if path is not self.path:
             self._turn = None  # Replaced or ended, and fenced by whoever did it.
-            return
+            return 0.0
         remaining = angle - math.remainder(self.bridge.map_pose()["yaw"] - start, math.tau)
         if abs(remaining) <= TURN_TOLERANCE_RAD or remaining * angle < 0:
             self._turn = None
@@ -795,6 +887,96 @@ class LocalPathExecutor:
             cmd = Twist()
             cmd.angular.z = math.copysign(TURN_RATE_RADPS, remaining)
             self.bridge.pub_cmd.publish(cmd)
+            return cmd.angular.z
+        return 0.0
+
+    def _give_up_blocked(self, now, activity_now, turn_rate):
+        """Give up the path once the robot does not move on it as commanded
+        (CommandedMotion), and tell MGG so; whether it did. ``turn_rate`` is
+        what this tick's turn on the spot sent. Caller locks."""
+        path = self.path
+        pose = getattr(self.bridge, "map_pose", None)
+        if (
+            path is None
+            or self._recovering
+            or not ground_robot(self.bridge)
+            or not callable(pose)
+        ):
+            self._motion.clear()
+            return False
+        linear, angular = 0.0, turn_rate
+        fence = bridge_local_fence(self.bridge)
+        sent = fence.last_output
+        if (
+            self._turn is None
+            and sent is not None
+            and now - fence.last_output_at <= COMMAND_STALE_S
+        ):
+            linear, angular = float(sent.linear.x), float(sent.angular.z)
+        at = pose()
+        if not self._motion.blocked(
+            activity_now, linear, angular, at["x"], at["y"], at["yaw"]
+        ):
+            return False
+        travel, turn, moved, yawed = self._motion.window
+        self.bridge.node.get_logger().warn(
+            f"[{self.bridge.id}] {BLOCKED_REASON}: sent {travel:+.2f} m and "
+            f"{turn:+.2f} rad in {BLOCKED_WINDOW_S:.0f} s, made {moved:.2f} m and "
+            f"{yawed:.2f} rad at ({at['x']:.2f}, {at['y']:.2f})"
+        )
+        self._motion.clear()
+        self._splice("broken", path, BLOCKED_REASON)
+        self.controller_finished("failed", BLOCKED_REASON)
+        return True
+
+    def _give_way(self, activity_now):
+        """Tell MGG BLOCKED once this robot has stood with no way on for
+        GIVE_WAY_AFTER_S with a robot of lower id in front of it
+        (adapters/peer_separation.py robot_to_give_way_to): MGG then backs
+        it out along its own track, as for a robot that did not move as
+        commanded. Again for the same robot only once that one has come on
+        GIVE_WAY_AGAIN_M. Whether it did. Caller locks."""
+        status = self.last_status
+        pose = getattr(self.bridge, "map_pose", None)
+        if (
+            not ground_robot(self.bridge)
+            or not self._ready
+            or self._recovering
+            or self._turn is not None
+            or not callable(pose)
+            or getattr(status, "status", None) != "blocked"
+        ):
+            self._no_way_since = None
+            return False
+        if self._no_way_since is None or activity_now < self._no_way_since:
+            self._no_way_since = activity_now
+        if activity_now - max(self._no_way_since, self.last_activity) < GIVE_WAY_AFTER_S:
+            return False
+        coordinator = getattr(getattr(self.bridge, "exploration", None), "coordinator", None)
+        read = getattr(coordinator, "peer_poses_in_map", None)
+        monitor = getattr(self.bridge, "_peer_separation", None)
+        at = pose()
+        found = robot_to_give_way_to(
+            self.bridge.id,
+            at,
+            read() if callable(read) else {},
+            getattr(monitor, "aerial_peer_ids", ()),
+        )
+        if found is None:
+            return False
+        peer, there = found
+        before = self._gave_way.get(peer)
+        if before is not None and math.dist(there, before) < GIVE_WAY_AGAIN_M:
+            return False
+        self._gave_way[peer] = there
+        self._no_way_since = activity_now
+        self.bridge.node.get_logger().warn(
+            f"[{self.bridge.id}] giving way to {peer}, "
+            f"{math.dist(there, (at['x'], at['y'])):.1f} m ahead: no way on for "
+            f"{GIVE_WAY_AFTER_S:.0f} s ({status.reason}); backing out along its track"
+        )
+        self._report(SimpleNamespace(epoch=self._epoch, sequence_id=0), "BLOCKED")
+        return True
 
     def _activity_time(self, now):
         # Simulation motion uses /clock; hardware and transport/recovery
@@ -813,8 +995,9 @@ class LocalPathExecutor:
             self._execution_available(now)
             if not self.active:
                 return
+            turn_rate = 0.0
             if self._turn is not None:
-                self._step_turn(self._activity_time(now))
+                turn_rate = self._step_turn(self._activity_time(now))
             fence = bridge_local_fence(self.bridge)
             missed = max(0, fence.missed_count - self._missed_seen)
             self.misses += missed
@@ -836,5 +1019,8 @@ class LocalPathExecutor:
             if activity_now - self.last_activity >= 120.0:
                 self._fail("local execution idle for 120 s")
                 return
+            if self._give_up_blocked(now, activity_now, turn_rate):
+                return
+            self._give_way(activity_now)
             if self._ready and now - self._feedback_at >= 0.2 - 1e-9:
                 self._feedback(now)

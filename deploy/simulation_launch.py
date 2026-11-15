@@ -359,7 +359,11 @@ def process_environment(
         EXPLORE_SECONDS=str(spec["explore"]),
         SWARMDECK_ROBOT_COUNT=str(spec["robot_count"]),
         SWARMDECK_PEER_NAMES=json.dumps(spec["robot_names"], separators=(",", ":")),
-        SWARMDECK_PEER_BODY_MASK="false",
+        # Another robot's body never enters a robot's persistent map: every
+        # robot scans its neighbours at the grouped start, and they drive
+        # away. Planning does not need them there: MGG's local planner and
+        # Nav2 read the live, unmasked lidar.
+        SWARMDECK_PEER_BODY_MASK="true" if platforms else "false",
         SWARMDECK_PEER_PLATFORMS=json.dumps(
             platforms, separators=(",", ":"), sort_keys=True
         ),
