@@ -85,6 +85,21 @@ def test_trip_reaches_both_robots_in_their_own_frames_and_retains_height(fleet):
     assert a[1][-1][1].poses == b[1][-1][1].poses == []
 
 
+def test_a_drone_gets_no_terrain_zone(fleet):
+    """Where a ground robot tipped is no obstacle to flying over it."""
+    _, (a, b) = fleet
+    b[0].bridge.robot_type = "iridia_drone"
+    a[0].record_trip()
+    wire = next(
+        msg for topic, msg, qos in a[1] if topic == "/swarmdeck/terrain_exclusions"
+    )
+    b[0].receive(wire)
+    assert len(a[1][-1][1].poses) == 1
+    sent = [msg for topic, msg, qos in b[1] if topic.endswith("/mgg/no_go_zones")]
+    assert sent and all(msg.poses == [] for msg in sent)
+    assert b[0].robot_inside_zone() is False
+
+
 def test_incompatible_frame_skips_and_logs_then_recovers_with_authority(fleet):
     _, (a, b) = fleet
     a[0].record_trip()

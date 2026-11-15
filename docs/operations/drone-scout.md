@@ -1416,8 +1416,12 @@ controller patience failure, and none mentions tilt (its tilt guard is off),
 so it records no terrain trip (`adapters/test/test_drone_bridge.py`). A
 retried route is not an end of exploration, so "Explore here" goes on
 through it; a failure that stops exploration ends the task without
-scouting. The fleet's terrain trips still reach the drone's planner on its
-`no_go_zones`, like every robot's.
+scouting. The fleet's terrain trips do not reach a drone's planner: its
+`no_go_zones` stay empty (`TerrainExclusions.tick`). Where a ground robot
+tipped is no obstacle to flying over it, and a zone is a disc of unbounded
+height: in `d4-after-r1` (2026-11-15) a Scout Mini's trip 1.4 m from the
+drone's viewpoint refused the drone's every route to it ("route refused:
+no_go_zone", 241 planning cycles) and the drone stood 120 s.
 
 **Adapter → MGG (`/<robot>/mgg/...`):**
 

@@ -1,4 +1,5 @@
-"""Fleet terrain trips; each adapter projects shared discs into its own MGG frame."""
+"""Fleet terrain trips; each ground robot's adapter projects the shared discs
+into its own MGG frame. A drone's planner gets none."""
 
 import json
 import math
@@ -13,6 +14,7 @@ from adapters.mapping_authority import (
     shared_subscription,
 )
 from adapters.peer_coordination import deployment_transform
+from adapters.wedge_sites import AERIAL_ROBOT_TYPES
 
 TTL_S = 600.0
 # A trip within this distance (metres, 3-D, in the shared frame) of an active
@@ -300,6 +302,13 @@ class TerrainExclusions:
                 centers.append(projected)
                 projected_now[key] = projected
         self.projected = projected_now
+        # Where a ground robot tipped is no obstacle to a drone flying over
+        # it. (A Scout Mini's trip 1.4 m from the drone's viewpoint refused
+        # the drone's every route to it, "route refused: no_go_zone" on 241
+        # planning cycles, and it stood 120 s: SubT, three ground robots and
+        # the drone, 2026-11-15.)
+        if getattr(self.bridge, "robot_type", None) in AERIAL_ROBOT_TYPES:
+            centers = []
         projection = tuple(sorted(centers))
         if projection == self.last_projection:
             return

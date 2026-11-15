@@ -1346,7 +1346,8 @@ original expiry.
 
 The adapter retains each centre for **10 minutes**, publishes it to every
 participating adapter on `/swarmdeck/terrain_exclusions`, and projects it into
-each robot's own planning frame. Surveyed deployment transforms bridge unmerged
+each ground robot's own planning frame (a drone's planner gets none: it flies
+over where a ground robot tipped). Surveyed deployment transforms bridge unmerged
 components; without a survey, only robots in the same verified map component can
 share a centre. Missing transforms are skipped with a warning, never guessed.
 Altitude is retained so a trip on one floor does not exclude another floor.
