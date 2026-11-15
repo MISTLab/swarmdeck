@@ -1380,7 +1380,7 @@ def test_a_robot_behind_or_far_off_or_a_drone_is_not_given_way_to(
     clock, there, blocked = meeting(local_rig, monkeypatch)
     there[0] = -2.0  # behind: where the way back lies
     stand(executor, clock, 10.0)
-    there[0] = 4.5  # in front, out of range
+    there[0] = 5.5  # in front, out of range
     stand(executor, clock, 10.0)
     there[0] = 2.0
     bridge._peer_separation = NS(aerial_peer_ids=frozenset({"robot_0"}))

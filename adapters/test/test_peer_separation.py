@@ -971,8 +971,8 @@ def test_a_robot_gives_way_to_the_nearest_lower_id_in_front_of_it():
 @pytest.mark.parametrize(
     "peer, gives_way",
     [
-        ((3.9, 0.0), True),
-        ((4.1, 0.0), False),  # beyond GIVE_WAY_RANGE_M
+        ((4.9, 0.0), True),
+        ((5.1, 0.0), False),  # beyond GIVE_WAY_RANGE_M
         ((0.1, 2.0), True),  # abeam, just in front
         ((-0.1, 2.0), False),  # just behind: where the way back lies
         ((-2.0, 0.0), False),  # behind

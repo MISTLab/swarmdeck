@@ -120,11 +120,12 @@ DEFAULT_YIELD_HOLD_S = 2.0
 # before a further wait counts as a movement failure.
 DEFAULT_PRIORITY_WAIT_MAX_S = 30.0
 # Giving way: a robot of lower id this near (m, centres) in front of a robot
-# that has stood with no way on this long (s). 4 m is two robots nose to nose
-# with a lattice cell between them and the metre their positions, each from
-# its own drifting map, can be apart; 3 s is longer than a blocked spell that
+# that has stood with no way on this long (s). 5 m is two robots nose to nose
+# (2 m) and how far their reported positions, each from its own drifting map,
+# are off while they drive (0.3 to 1.5 m each, fleet6-base-r1; under 0.1 m
+# once they have stood a while); 3 s is longer than a blocked spell that
 # passes by itself (2.6 s at most, fleet6-base-r1).
-GIVE_WAY_RANGE_M = 4.0
+GIVE_WAY_RANGE_M = 5.0
 GIVE_WAY_AFTER_S = 3.0
 # It gives way to the same robot again once that robot has come on this far.
 GIVE_WAY_AGAIN_M = 0.5
