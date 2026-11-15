@@ -1,4 +1,5 @@
-"""Robots reach both the planning map and the live local collision layers."""
+"""Another robot is kept out of a robot's persistent map, and stays in every
+live collision layer."""
 
 from pathlib import Path
 
@@ -9,8 +10,10 @@ from deploy.simulation_launch import process_environment
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def test_simulation_disables_peer_mask_even_with_platforms(monkeypatch):
-    monkeypatch.setenv("SWARMDECK_PEER_BODY_MASK", "true")
+def test_simulation_masks_peer_bodies_when_it_knows_the_platforms(monkeypatch):
+    """Every robot scans its neighbours at the grouped start; kept, they
+    stand in its map as ghosts after they have driven away."""
+    monkeypatch.setenv("SWARMDECK_PEER_BODY_MASK", "false")
     spec = {
         "container_config": "/config/session.yaml",
         "odometry": "ground_truth",
@@ -21,7 +24,24 @@ def test_simulation_disables_peer_mask_even_with_platforms(monkeypatch):
         "services": [],
         "robot_platforms": {"robot_0": "scout_mini", "robot_1": "drone"},
     }
+    assert process_environment(spec)["SWARMDECK_PEER_BODY_MASK"] == "true"
+    # The mask needs each robot's platform: without them it stays off.
+    del spec["robot_platforms"]
     assert process_environment(spec)["SWARMDECK_PEER_BODY_MASK"] == "false"
+
+
+def test_mgg_local_planner_reads_the_live_unmasked_lidar():
+    """The mask is applied to the captures the persistent map is built from
+    (the peer bridge's normalized cloud); the local planner's rolling map
+    takes the raw scan, so a robot in the way is an obstacle while it is
+    seen."""
+    launch = (ROOT / "deploy/mgg/robot.launch.py").read_text()
+    assert '("pointcloud", cloud_topic or f"/{robot}/scan/points")' in launch
+    bridge = (
+        ROOT / "swarmdeck_ros/src/swarmdeck_peer/swarmdeck_peer/cslam_bridge.py"
+    ).read_text()
+    assert 'self.create_publisher(PointCloud2, "normalized_cloud", 5)' in bridge
+    assert "xyz = self.peer_mask.apply(xyz, stamp_ns)" in bridge
 
 
 def test_nav2_live_obstacle_sources_are_unmasked_planar_scans():
