@@ -970,9 +970,13 @@ critic yet.
   progress checker and the route watchdog, when they stop a level robot, are
   reported the same way. MGG then
   backs the robot out along its own track, more than its length, and while
-  exploring keeps its paths a body's radius from that spot for five minutes
-  (the newest 32 spots; after that it may be tried again, so a report where
-  nothing holds the robot does not close a tunnel for good). An operator's
+  exploring keeps its paths a body's radius from that spot for five minutes,
+  from the moment the robot is out of that radius: while it still stands in
+  the spot nothing is kept from it, least of all its way back
+  (fleet6-integ1-r1 robot_3 stood wedged 300 s, its back-out refused by its
+  own spot, and backed out the cycle the spot was forgotten; 2026-11-14).
+  The newest 32 spots are kept; after five minutes one may be tried again, so
+  a report where nothing holds the robot does not close a tunnel for good. An operator's
   route (Navigate, Return Home) is not held away from them. A way back that
   does not move the robot either is not tried again. Before, Nav2's progress
   checker took 20 s, counted no turn, and the same path was planned again:
