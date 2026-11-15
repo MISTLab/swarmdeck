@@ -1193,8 +1193,24 @@ MGG's maps are (`adapters/ray_clearing.py`):
   scan in all. After 40 scans every cell was kept, walls, floor and
   ceiling alike.
 
-The actual take-off check still reads the live scan, unmasked and
-uncleared (`landing_ground.space_above_clear`).
+**Another robot's body is in neither memory.** The returns within 1 m of
+where a robot last reported itself (peer coordination's positions, fresh
+for 3 s), up to 1 m above the lowest return there, are dropped before they
+are stored (`drone_clearance.without_peer_bodies`, in
+`DroneBridge._remembered`). Rays do not reach every hit: in
+`fleet6-integ1-r1` (2026-11-14) a Scout Mini stood on the drone's pad
+while the drone hovered 5.4 m away, and 18 minutes later the drone reached
+its pad and held over it to the end of the run ("obstacles seen within
+1.76 m of the take-off") with no robot within 60 m and no wall within
+1.97 m; replaying the run's ground truth through `ObstacleCells` leaves 21
+cells of the Scout Mini, 20 of them beyond the 6 m the rays clear. The
+radius is smaller than the 1.35 m a landing site keeps from a reported
+robot, so no site is chosen where returns are being dropped. A robot with
+no fresh report is remembered like any other obstacle.
+
+The live scan is unmasked and uncleared: the level approach to a landing
+site and the actual take-off check read it
+(`landing_ground.space_above_clear`).
 
 ## Tunnel ceiling protection
 
@@ -1400,8 +1416,12 @@ controller patience failure, and none mentions tilt (its tilt guard is off),
 so it records no terrain trip (`adapters/test/test_drone_bridge.py`). A
 retried route is not an end of exploration, so "Explore here" goes on
 through it; a failure that stops exploration ends the task without
-scouting. The fleet's terrain trips still reach the drone's planner on its
-`no_go_zones`, like every robot's.
+scouting. The fleet's terrain trips do not reach a drone's planner: its
+`no_go_zones` stay empty (`TerrainExclusions.tick`). Where a ground robot
+tipped is no obstacle to flying over it, and a zone is a disc of unbounded
+height: in `d4-after-r1` (2026-11-15) a Scout Mini's trip 1.4 m from the
+drone's viewpoint refused the drone's every route to it ("route refused:
+no_go_zone", 241 planning cycles) and the drone stood 120 s.
 
 **Adapter → MGG (`/<robot>/mgg/...`):**
 
@@ -1749,9 +1769,12 @@ not on a robot's back), with no remembered obstacle in its take-off space
 spanned any height over 0.3 m above the ground and up to 0.5 m over the
 take-off height, as the live check counts returns; each cell keeps the
 lowest and highest of its hits, so the order of hits in a cell cannot hide
-one in the band, review r1 M1; `drone_clearance.takeoff_space_clear`). A robot
-standing there is in the maps by its current hits, so no site next to it is
-chosen; once it has left, ray clearing frees the pad.
+one in the band, review r1 M1; `drone_clearance.takeoff_space_clear`). An
+obstacle standing there is in the maps by its current hits, so no site next
+to it is chosen; once it has left, ray clearing frees the pad. Another
+robot is not in the maps (above): one parked inside the take-off space,
+but farther than 1.35 m from the site, does not stop the landing, and the
+next take-off waits for the live check to find the space clear.
 
 - With no such site the drone holds over the pad, still `returning`, and
   alerts `no_home_site` "No safe landing site at home (…); holding over

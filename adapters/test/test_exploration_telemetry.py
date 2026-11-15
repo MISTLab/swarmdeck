@@ -330,7 +330,11 @@ def test_drone_goal_names_its_source():
     payload = dict(source="passed_view", pose=[1.0, 2.0, 1.5], goal=[9.0, 2.0, 1.5])
     event = envelope("drone_goal", payload)
     assert validate_event(event) == event
-    for bad in (dict(payload, source="coverage"), dict(source="none")):
+    for bad in (
+        dict(payload, source="coverage"),
+        dict(payload, source="robot_trail"),
+        dict(source="none"),
+    ):
         with pytest.raises(ValueError):
             validate_event(envelope("drone_goal", bad))
 

@@ -362,7 +362,7 @@ its trail does not. The rules that use them, one sentence each:
 | **Blocked by a robot.** A target that stalls for 10 s with a ground robot within 3 m is released, not spent, and is not offered again while a robot stays within 6 m of where the stall happened. | `selectCoverageTarget` |
 | **Local roaming.** Where another robot is, its heading point and the straight line between them (a point every 2 m, only to a heading point within 15 m) count as that robot's trail in the local planner's gain, so a follower turns off instead of chasing the leader's tip. | `coverageVisited` to `visited_by_others` |
 | **Drone trail.** Ground a drone has flown over counts as seen (in the local gain, and in the 6–15 m band below), but ground robots do not route over it and it puts no frontier within reach. | `peerPoints` |
-| **Drone goals.** For the drone, a viewpoint within 4 m of a trail is no goal: the other robots' trails and positions and its own trail, and their heading lines except that of a robot standing within 4 m of the drone's own trail (it is following the drone, and would cover the drone's goals). With nothing open and nothing left behind it flies over the robots' trails to the nearest place a robot has been and it has not. | `droneTrail`, `coverageVisited` |
+| **Drone goals.** The drone chooses its goals from what it has itself seen and flown: a viewpoint within 4 m of its own trail (bar its last 4 m) is no goal, and no other robot's trail, position or heading closes one. (With the other robots' trails counted, five ground robots left the drone no goal for 19 of 20 minutes, and the rule that then sent it over their trails gave it a goal across 10 m of rock: `fleet6-integ1-r1`, `fleet6-integ2-r1`, 2026-11-14.) Ground robots still count the drone's trail as seen. | `droneTrail` |
 | **Never idle.** A robot whose local planner has nothing to gain takes the nearest frontier of its own map that lies 6–15 m from a ground robot's trail, else the nearest one whatever its distance from the trails, that is not looked at, spent, off its floor or another robot's. | `selectCoverageTarget` |
 
 Roaming stays local: a path that only follows another robot's trail (gain 0.3
@@ -382,7 +382,9 @@ cell already looked at (`looked`), beside a spot where a target ended
 
 `configs/3robot_subt_hangar.yaml` (two Bunkers and a Scout Mini, no drone) is
 the short fleet trial for these rules; score it with
-`tools/subt_ground_score.py`.
+`tools/subt_ground_score.py`. `configs/2robot_subt_drone.yaml` (one Bunker and
+the drone) and `configs/4robot_subt_drone.yaml` (the same three ground robots
+and the drone) are the trials for the drone among ground robots.
 
 ### Peer separation while driving
 
@@ -1367,7 +1369,8 @@ original expiry.
 
 The adapter retains each centre for **10 minutes**, publishes it to every
 participating adapter on `/swarmdeck/terrain_exclusions`, and projects it into
-each robot's own planning frame. Surveyed deployment transforms bridge unmerged
+each ground robot's own planning frame (a drone's planner gets none: it flies
+over where a ground robot tipped). Surveyed deployment transforms bridge unmerged
 components; without a survey, only robots in the same verified map component can
 share a centre. Missing transforms are skipped with a warning, never guessed.
 Altitude is retained so a trip on one floor does not exclude another floor.
