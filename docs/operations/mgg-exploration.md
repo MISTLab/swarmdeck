@@ -351,6 +351,9 @@ carries, in the deployment frame, to 0.1 m:
 - `position`: where it is.
 - `heading`: its heading point. That is the global target it holds, else the
   end of its latest path (kept 5 s), else where it stands.
+- `blocked` and `width`: where the robot was reported blocked (it did not move
+  as commanded) and still keeps away from, the newest 16 as `[x, y, seconds
+  left]` (to 10 s), and its body's width in metres (at most about 0.3 kB).
 
 A peer's position and heading point lapse 5 s after its last snapshot arrived;
 its trail does not. The rules that use them, one sentence each:
@@ -359,7 +362,8 @@ its trail does not. The rules that use them, one sentence each:
 |---|---|
 | **Claim.** A frontier within 6 m of another robot's heading point is that robot's, and is not offered as a global target. | `selectCoverageTarget` |
 | **Tie.** Of two robots holding targets within 6 m of each other, the one nearer to its own target keeps it (the lower id when the two distances differ by 4 m or less); the other drops it without marking it. | `selectCoverageTarget`, `keepsTargetFrom` |
-| **Blocked by a robot.** A target that stalls for 10 s with a ground robot within 3 m is released, not spent, and is not offered again while a robot stays within 6 m of where the stall happened. | `selectCoverageTarget` |
+| **No retake.** A target released for lack of progress (10 s, on the way to it or with a ground robot within 3 m) is not spent, and is not offered to that robot again until it has moved 6 m from where it stalled. | `selectCoverageTarget` |
+| **Trouble spots.** A place where a robot tipped or was reported blocked is shared, and a robot at least as wide as the reporter treats it as its own: where a robot tipped is a no-go zone for every platform (SwarmDeck shares those, see "Recoverable terrain trips"), where it was blocked is kept a body's radius from while exploring, for the reporter's own five minutes, by every robot no narrower; no target is offered or held in either. | `peerBlocked`, `inTroubleSpot`, local planner `setSharedBlocked` |
 | **Local roaming.** Where another robot is, its heading point and the straight line between them (a point every 2 m, only to a heading point within 15 m) count as that robot's trail in the local planner's gain, so a follower turns off instead of chasing the leader's tip. | `coverageVisited` to `visited_by_others` |
 | **Drone trail.** Ground a drone has flown over counts as seen (in the local gain, and in the 6–15 m band below), but ground robots do not route over it and it puts no frontier within reach. | `peerPoints` |
 | **Drone goals.** The drone chooses its goals from what it has itself seen and flown: a viewpoint within 4 m of its own trail (bar its last 4 m) is no goal, and no other robot's trail, position or heading closes one. (With the other robots' trails counted, five ground robots left the drone no goal for 19 of 20 minutes, and the rule that then sent it over their trails gave it a goal across 10 m of rock: `fleet6-integ1-r1`, `fleet6-integ2-r1`, 2026-11-14.) Ground robots still count the drone's trail as seen. | `droneTrail` |
@@ -373,12 +377,19 @@ MGG logs each ground target when it is taken, `coverage target (x, y):`
 followed by `frontier` or `frontier outside the band`, and why it ended:
 `coverage target (x, y) ended:` followed by `arrived`, `stalled near it, given
 up`, `stalled on the way, released`, `stalled beside a robot, released`,
-`another robot's, released` or `no longer a frontier`. Every
+`another robot's, released`, `where a robot tipped or was blocked, released`
+or `no longer a frontier`. Every
 `coverage_progress` event carries `select_ms`, the cost of the last 1 Hz
 selection with its trail route. After a search that offered nothing it also
-carries `refused`: how many frontiers were another robot's (`claimed`), in a
-cell already looked at (`looked`), beside a spot where a target ended
-(`spent`), or off the robot's floor (`level`).
+carries `refused`: how many frontiers were another robot's or held back
+(`claimed`), where a robot tipped or was blocked (`closed`), in a cell already
+looked at (`looked`), beside a spot where a target ended (`spent`), or off the
+robot's floor (`level`).
+
+Inside one robot the blocked spots travel on two latched `PoseArray` topics
+(position x, y; z the seconds left): `local_planner/blocked_spots` from the
+local planner to the global one, and `local_planner/shared_blocked_spots`
+with the other robots' back.
 
 `configs/3robot_subt_hangar.yaml` (two Bunkers and a Scout Mini, no drone) is
 the short fleet trial for these rules; score it with
