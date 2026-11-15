@@ -338,37 +338,52 @@ No independent path follower should also consume
 
 ### Peer separation while driving
 
-Endpoint reservations do not reserve the corridor between two endpoints, and
-MGG pins peer bodies once per planning request. In run 12 Scout robot_2 and
-Spot robot_3 held leases about 50 m apart on routes through one corridor and
-met head-on. In simulation the bridge therefore watches every ground robot's
-FollowPath route, exploration and Navigate/Return Home alike, at its 20 Hz
-watchdog rate (`adapters/peer_separation.py`), using the fresh peer poses (by
-robot id, at most 3 s old) that peer coordination already receives. These
-exist only with a surveyed deployment frame
+How ground robots keep out of each other's way, one rule each:
+
+1. **Map.** Another robot's body is never written into a robot's persistent
+   map: in simulation the peer bridge drops the lidar returns on it at capture
+   (`SWARMDECK_PEER_BODY_MASK`, on whenever the launcher knows the platforms),
+   so no robot is left standing in a map as a ghost where it once stood.
+2. **Obstacle.** MGG's local planner plans on its own rolling map of the raw
+   scan, where another robot is an obstacle for as long as the lidar sees it
+   and is gone about a second after it has left: the planner routes round a
+   standing robot where there is room, and reports blocked where there is
+   none.
+3. **Stop.** A robot stops when, at both robots' speeds, it would come within
+   both half-lengths plus 0.1 m of another robot before it could brake
+   (below).
+4. **Give way.** Of two robots in each other's way where only one fits, the
+   one with the higher id backs out along its own track, and the lower id
+   waits and drives on (below).
+5. **Departure.** From the grouped start the server releases the robots one
+   at a time, the front one first ([ARGoS simulation](#argos-simulation)).
+
+MGG has no notion of another robot: it is told nothing about where one is or
+is going. In run 12 Scout robot_2 and Spot robot_3 drove routes through one
+corridor and met head-on. In simulation the bridge therefore watches every
+ground robot's FollowPath route, exploration and Navigate/Return Home alike,
+at its 20 Hz watchdog rate (`adapters/peer_separation.py`), using the fresh
+peer poses (by robot id, at most 3 s old) that peer coordination already
+receives. These exist only with a surveyed deployment frame
 (`SWARMDECK_COORDINATION_FRAME=deployment`).
 
 - **Predicted contact.** Each tick predicts, over a horizon H = the peer
   pose's age + 0.1 s watchdog latency + this robot's stopping time (speed /
   `peer_brake_decel_mps2`, default 0.5 m/s², conservative until measured),
   this robot moving along the rest of its route at its odometry speed, but
-  never less than 0.6 m/s (odometry shows no speed for the first 0.2 s of a
-  start, while the robot may already be accelerating; along its heading for
-  a route in another frame), and the peer moving
-  at the velocity of its last poses, after first extrapolating its stale pose
-  to now. A peer with a single pose so far counts as standing, with its pose
-  age × 0.6 m/s (Nav2's `max_vel_x`) added to the required gap.
+  never less than the fastest it drives, 1.5 m/s (odometry shows no speed
+  for the first 0.2 s of a start, while the robot may already be
+  accelerating; along its heading for a route in another frame), and the
+  peer moving at the velocity of its last poses, after first extrapolating
+  its stale pose to now. A peer with a single pose so far counts as standing,
+  with its pose age × 1.5 m/s added to the required gap. The speed is the
+  platform's own limit (`RobotBridge.LOCAL_FENCE_LIMITS`, what Nav2 drives it
+  at); the monitor has no default (one of 0.6 m/s stayed for a month after
+  the robots went to 1.5 m/s).
 - **Required gap.** The two robots' half chassis lengths, from the platform
-  table (the long axis, so conservative across the width), plus a margin:
-  at most `peer_gap_margin_m` (default 0.1 m), and at most what the monitor's
-  peer clearance for this robot leaves over those half-lengths, less 0.02 m.
-  That clearance is 0.6 m plus half the robot's planning box (length + size
-  extension): `MGG_PEER_BODY_RADIUS_M` and `MGG_SIZE_EXTENSION_M` (0.05 m,
-  bistro.yaml) in `spawn_fleet.py`. The 0.6 m was the radius of MGG's peer
-  body disc; MGG no longer has peer discs (a peer is an ordinary obstacle in
-  its map) and the launch no longer sets one, so the constant now only sizes
-  the monitor's gap. A Scout therefore needs 0.911 m from a Spot (clearance
-  0.931 m), a Bunker 1.1165 m (clearance 1.1365 m).
+  table (the long axis, so conservative across the width), plus
+  `peer_gap_margin_m` (default 0.1 m): a Scout needs 0.956 m from a Spot, a
+  Bunker 1.1615 m, two Bunkers 1.123 m.
   `peer_stop_distance_m` in the bridge's exploration config replaces the gap.
 - **Stop.** When the predicted minimum centre distance over H is below the
   required gap and more than 0.02 m below the age-corrected current
@@ -384,7 +399,7 @@ exist only with a surveyed deployment frame
   speed <v> m/s)`. There is no direction cone or "closing" test of its own:
   a crossing, head-on or catching-up peer stops the route through the
   prediction, while a route passing a parked peer at the required gap (a
-  Scout 0.93 m or a Bunker 1.15 m abeam of a parked Spot), leaving a staged
+  Scout 0.96 m or a Bunker 1.17 m abeam of a parked Spot), leaving a staged
   neighbour, or pulling away from a receding peer is not stopped.
 - **Departing from rest close to a peer.** Two robots that start together,
   each trusting the other to stand still, can both turn into the same space
@@ -392,8 +407,8 @@ exist only with a surveyed deployment frame
   converging curves ended 0.56 m apart). A peer is in the close zone while
   the age-corrected distance is below the required gap plus the distance a
   peer starting from rest closes before this robot sees it and stops:
-  0.6 m/s × (0.6 s publication period + 0.1 s latency) + 0.6² / (2 ×
-  `peer_brake_decel_mps2`), 0.78 m by default, derived from the monitor's
+  1.5 m/s × (0.6 s publication period + 0.1 s latency) + 1.5² / (2 ×
+  `peer_brake_decel_mps2`), 3.3 m by default, derived from the monitor's
   parameters. A robot departing from rest (measured speed below 0.05 m/s)
   with a peer in that zone:
   - as the **higher** robot id, relies on the peer standing still only if its
@@ -417,10 +432,32 @@ exist only with a surveyed deployment frame
 - **Never reverse.** A yield starts no tilt retreat, is not
   relabelled a tilted recovery, and records no terrain zone. A yield at the
   terminal tilt still stops as that terminal tilt failure.
+- **Giving way.** Two robots that meet where only one fits each see a closed
+  tunnel in their own map, and no stop above opens it. The robot with the
+  higher id gives way: once it has stood for 3 s with MGG's local planner
+  reporting blocked and a ground robot of lower id within 5 m in front of it
+  (as far round as abeam; peer coordination's poses, which are off by up to
+  1.5 m while a robot drives on drifting odometry), the local executor
+  reports BLOCKED to MGG, naming no path, and logs `giving way to <id>, <d> m
+  ahead: no way on for 3 s (...); backing out along its track`. MGG then
+  backs the robot out along its own track, three body lengths or to the
+  first place it can turn, exactly as for a robot that did not move as
+  commanded ("Not moving as commanded" under
+  [Slopes and turns](#slopes-and-turns)); while
+  exploring it also keeps a body's radius from that spot for five minutes, so
+  it leaves a tunnel it cannot pass in to the robot that is in it. It gives
+  way to the same robot again only once that robot has come on 0.5 m: a
+  robot coming on pushes it back, step by step, to where the other's planner
+  finds room to pass it; one that stands for another reason (stalled, parked)
+  is given way to once, not shuttled before. The lower id never backs out
+  for a higher one: it stands until its way is clear. A robot behind is not
+  given way to (that is where the way back lies), nor is a drone.
+  Constants: `GIVE_WAY_RANGE_M`, `GIVE_WAY_AFTER_S`, `GIVE_WAY_AGAIN_M` in
+  `adapters/peer_separation.py`; `_give_way` in `adapters/local_execution.py`.
 - **Hold, then replan.** Exploration and objective recovery hold the robot
   for `peer_yield_hold_s` (2 s, bounded to 0 to 10 s, in the exploration and
-  planning configs) and then request a fresh plan; MGG's per-request peer pin
-  then routes around the peer or answers blocked. In exploration a yield for
+  planning configs) and then take a fresh plan; MGG routes it round the
+  peer's observed body or answers blocked. In exploration a yield for
   predicted contact counts as a peer stop, not a movement attempt; more than
   `peer_yield_max_consecutive` of them without progress, or more than
   `peer_yield_max_total` since the last goal success, end in **EXPLORE
@@ -452,8 +489,7 @@ exist only with a surveyed deployment frame
   (`fleet_aerial_ids` in `adapter_sim.py`). Peer poses are 2-D and carry no
   flight state, so a drone hovering over or beside a route cannot be told
   from one standing in the way, landed or airborne alike. A flying drone
-  keeps clear of the ground robots itself (EGO-Planner); MGG still keeps
-  every route, the drone's included, clear of each peer's body disc.
+  keeps clear of the ground robots itself.
 - **Deadlock.** When two robots yield to each other, the one with the lower
   robot id (numeric order: robot_9 before robot_10; the id string breaks a
   tie such as robot_1 and robot_01) holds twice as long, so the other
