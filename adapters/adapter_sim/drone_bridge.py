@@ -181,6 +181,7 @@ from adapters.drone_clearance import (
     first_narrow_run_crossing,
     level_approach_clear,
     takeoff_space_clear,
+    without_peer_bodies,
     wall_clearance_at,
     wall_escape,
     APPROACH_MARGIN_M,
@@ -1033,20 +1034,31 @@ class DroneBridge(RobotBridge):
                 self._scan_origins = {}
             self._scan_origins[key] = (time.monotonic(), sensor)
 
+    def _remembered(self, points):
+        """The scan's points the obstacle and ground memories keep: every
+        fourth, and none on another robot's body
+        (drone_clearance.without_peer_bodies), by the positions peer
+        coordination still holds fresh, as _by_a_peer reads them. The live
+        scan keeps them all."""
+        kept = points[::4]
+        coordinator = getattr(getattr(self, "exploration", None), "coordinator", None)
+        read = getattr(coordinator, "peer_positions_in_map", None)
+        return without_peer_bodies(kept, read()) if callable(read) else kept
+
     def _retain_scan_hits(self, points, *, scan_id=None):
         # No capture origin: preserve obstacle evidence, never clear and never
         # classify ground using a guessed sensor height.
         pose = self.map_pose()
         sensor = (pose["x"], pose["y"], pose.get("z", 0.0))
         self.obstacles.add_points(
-            points[::4],
+            self._remembered(points),
             sensor,
             cast_rays([], sensor),
             scan_id=str(scan_id) if scan_id is not None else None,
         )
 
     def _fuse_scan(self, points, sensor, *, clearing, scan_id=None):
-        kept = points[::4]
+        kept = self._remembered(points)
         # Missing origins never synthesize rays from the receive-time pose.
         rays = cast_rays(kept if clearing else [], sensor)
         self.ground.add_points(kept, sensor, rays)

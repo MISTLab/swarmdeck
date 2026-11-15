@@ -721,6 +721,68 @@ def test_the_pad_is_usable_again_once_rays_show_the_robot_has_left(
     assert scan <= 12
 
 
+def robots_reported(bridge, *positions):
+    """Peer coordination holding fresh reports of robots at `positions`."""
+    bridge.exploration = SimpleNamespace(
+        active=False,
+        coordinator=SimpleNamespace(peer_positions_in_map=lambda: list(positions)),
+    )
+
+
+def fuse(bridge, cloud, sensor=(3.0, 0.0, 1.2)):
+    """One lidar scan as the bridge fuses it (it keeps every fourth point)."""
+    bridge._fuse_scan(np.repeat(cloud, 4, axis=0), sensor, clearing=True)
+
+
+def test_a_robot_that_stood_by_the_pad_and_left_does_not_stop_the_landing(
+    drone_module, sim_module
+):
+    """fleet6-integ1-r1: a Scout Mini stood on the drone's pad while the
+    drone hovered 5.4 m away, its far side beyond the rays' clearing range;
+    18 minutes later the drone reached its pad and held over it to the end
+    ("obstacles seen within 1.76 m of the take-off")."""
+    bridge = make_bridge(drone_module, sim_module)
+    far = (7.5, 0.0, 1.2)  # the robot beyond the 6 m its rays clear
+    fuse(bridge, hangar_corner(), far)
+    body, _under = parked_robot()
+    robots_reported(bridge, (0.6, 0.0))
+    fuse(bridge, np.vstack([hangar_corner(), body]), far)
+    # It has driven off; the drone has not looked again.
+    robots_reported(bridge)
+    site = bridge._home_landing_site()
+    assert site.safe and (site.x, site.y) == (0.0, 0.0)
+
+
+def test_a_robot_parked_in_the_take_off_space_does_not_stop_the_landing_at_home(
+    drone_module, sim_module
+):
+    """It can drive away; a wall cannot. The take-off is checked on the live
+    scan when it comes (space_above_clear)."""
+    bridge = make_bridge(drone_module, sim_module)
+    fuse(bridge, hangar_corner())
+    body, _under = parked_robot(x=0.0, y=1.6)  # its side 1.35 m from the pad
+    robots_reported(bridge, (0.0, 1.6))
+    fuse(bridge, np.vstack([hangar_corner(), body]))
+    site = bridge._home_landing_site()
+    assert site.safe and (site.x, site.y) == (0.0, 0.0)
+    # Its body is still in the live scan, for the approach and the take-off.
+    bridge._latest_points = body
+    inputs = SimpleNamespace(pose=(0.0, 0.0, 0.125, 0.0))
+    assert not bridge._space_above_clear(inputs)
+
+
+def test_a_robot_standing_on_the_pad_leaves_no_home_site(drone_module, sim_module):
+    """No site within 1 m of the pad is clear of it: the drone holds."""
+    bridge = make_bridge(drone_module, sim_module)
+    fuse(bridge, hangar_corner())
+    body, _under = parked_robot(x=0.3, y=0.0)
+    robots_reported(bridge, (0.3, 0.0))
+    fuse(bridge, np.vstack([hangar_corner(), body]))
+    site = bridge._home_landing_site()
+    assert not site.safe
+    assert "a peer robot is there" in site.reason
+
+
 def test_a_home_site_never_lies_by_a_wall_it_could_not_take_off_from(
     drone_module, sim_module
 ):

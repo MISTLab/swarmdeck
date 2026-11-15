@@ -149,6 +149,41 @@ class CellSnapshot:
         return cls(*arrays)
 
 
+# Another robot's body is never remembered (ObstacleCells, GroundPatchMap):
+# the lidar's returns on it are dropped before they are stored, so a robot
+# that stood by the pad and left is not an obstacle there afterwards. Rays
+# cannot be relied on for that: they clear nothing beyond CLEARING_RANGE_M.
+# (A Scout Mini stood on the drone's pad while the drone hovered 5.4 m away;
+# 18 minutes later the drone reached its pad and held over it to the end of
+# the run, "obstacles seen within 1.76 m of the take-off", with no robot
+# within 60 m: SubT, five ground robots and the drone, 2026-11-14. Replaying
+# that run's ground truth through ObstacleCells leaves 21 cells of the
+# Scout Mini, 20 of them 6.3-6.6 m from the drone.) The live scan still
+# holds the robot while it is there.
+# - PEER_BODY_RADIUS_M round where it last reported itself: the largest
+#   platform's half diagonal (Bunker, 0.64 m) and 0.36 m for the report.
+#   Less than the footprint and clearance a landing site keeps from that
+#   report (drone_bridge._by_a_peer, 1.35 m): no site is ever chosen where
+#   returns are being dropped.
+# - PEER_BODY_TOP_M above the lowest return there: the tallest platform
+#   (Spot, 0.97 m). A wall or a ceiling over a robot is remembered.
+PEER_BODY_RADIUS_M = 1.0
+PEER_BODY_TOP_M = 1.0
+
+
+def without_peer_bodies(points, peers) -> np.ndarray:
+    """`points` (N x 3) without the returns on other robots' bodies; `peers`
+    are (x, y): where each robot last reported itself, in the points'
+    frame."""
+    points = np.asarray(points, dtype=float).reshape(-1, 3)
+    keep = np.ones(len(points), dtype=bool)
+    for x, y in peers:
+        near = np.hypot(points[:, 0] - x, points[:, 1] - y) <= PEER_BODY_RADIUS_M
+        if np.any(near):
+            keep &= ~(near & (points[:, 2] <= points[near, 2].min() + PEER_BODY_TOP_M))
+    return points[keep]
+
+
 class ObstacleCells:
     """The lidar's hits as 0.2 m cells, cleared by the rays that pass
     through them (adapters/ray_clearing.py): a robot that parks and leaves

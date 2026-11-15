@@ -350,6 +350,25 @@ def test_a_new_hit_resets_the_misses():
     assert box_cells(cells, 5.0, 0.0) > 0
 
 
+def test_returns_on_another_robots_body_are_not_remembered():
+    from adapters.drone_clearance import PEER_BODY_RADIUS_M, without_peer_bodies
+
+    body = box(5.0, 0.0)
+    ground = floor(span=8.0)
+    post = np.array([[5.0, 0.0, z] for z in np.arange(0.0, 3.0, 0.1)])  # by it
+    cloud = np.vstack([ground, body, post])
+    kept = without_peer_bodies(cloud, [(5.0, 0.0)])
+    near = np.hypot(kept[:, 0] - 5.0, kept[:, 1]) <= PEER_BODY_RADIUS_M
+    # Nothing of the robot, nor the floor it stands on; what stands over a
+    # robot's height there, and everything farther off, is kept.
+    assert kept[near, 2].min() > 1.0
+    assert len(kept[near]) == int((post[:, 2] > 1.0).sum())
+    far = np.hypot(cloud[:, 0] - 5.0, cloud[:, 1]) > PEER_BODY_RADIUS_M
+    assert len(kept[~near]) == int(far.sum())
+    # No robot reported: every return is kept.
+    assert len(without_peer_bodies(cloud, [])) == len(cloud)
+
+
 def test_a_wall_is_never_cleared_by_rays_grazing_it():
     """A rough wall (hits spread over two rows of cells) along the drone's
     line of sight: rays to its far part run through its near cells at a
