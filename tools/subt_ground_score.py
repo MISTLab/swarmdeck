@@ -863,7 +863,9 @@ def score_home(run: Path, recording):
     phase = json.loads(path.read_text())
     begin = float(phase["command_sim_s"]) - recording.t0
     end = float(phase["end_sim_s"]) - recording.t0
-    states = states_until(run, float(phase["end_sim_s"]))
+    # Up to a second before the end: the phase ends with a stop to the robots
+    # still away, which is not their report.
+    states = states_until(run, float(phase["end_sim_s"]) - 1.0)
     peer_stops = adapter_peer_stops(
         run, recording.clock_pairs, recording.t0, begin, end
     )
