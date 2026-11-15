@@ -516,23 +516,10 @@ def robot_lidar_spec(
     return LIDAR_PROFILES[robot.lidar_profile]
 
 
-# How far MGG keeps a simulated robot's route from a peer robot's centre: its
-# peer body disc (peer_body_radius_m; 0.6 m is MGG's own default in
-# planner_node.h) plus half the largest side of the robot's planning box,
-# RobotParams.size plus RobotParams.size_extension (0.05 m in MGG's
-# bistro.yaml). deploy/mgg/fleet.launch.py sets both on every simulated
-# planner, and the adapter's peer separation monitor derives its stopping gap
-# from the same clearance (adapters/peer_separation.py), so a route MGG admits
-# past a standing peer is not stopped again while it is driven.
-MGG_PEER_BODY_RADIUS_M = 0.6
+# RobotParams.size_extension of every simulated planner (deploy/mgg/
+# fleet.launch.py; 0.05 m in MGG's bistro.yaml): its planning box is the
+# chassis plus this.
 MGG_SIZE_EXTENSION_M = 0.05
-
-
-def mgg_peer_clearance_m(spec: RobotSpec) -> float:
-    """MGG's clearance between this platform's route and a peer's centre."""
-    return MGG_PEER_BODY_RADIUS_M + 0.5 * (
-        max(spec.length, spec.width) + MGG_SIZE_EXTENSION_M
-    )
 
 
 def mgg_planning_half_diagonal_m(spec: RobotSpec) -> float:

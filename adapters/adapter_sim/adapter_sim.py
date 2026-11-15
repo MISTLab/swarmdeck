@@ -120,7 +120,6 @@ from spawn_fleet import (  # noqa: E402
     MAX_FLEET_ROBOTS,
     ROBOT_PROFILES,
     is_aerial,
-    mgg_peer_clearance_m,
     robot_spec,
     robot_types,
 )
@@ -2334,9 +2333,9 @@ def peer_separation_monitor(
     ``exploration_config`` may set ``peer_stop_distance_m`` (the required
     centre gap), ``peer_gap_margin_m``, ``peer_brake_decel_mps2`` and
     ``peer_close_settle_s``; ``robot_id`` decides departure priority. The
-    margin is also bounded by the clearance MGG keeps this platform's routes
-    from a peer (``spawn_fleet.mgg_peer_clearance_m``). The peers in
-    ``aerial_peer_ids`` (``fleet_aerial_ids``) are not watched.
+    fastest a robot drives is the platforms' own limit
+    (``RobotBridge.LOCAL_FENCE_LIMITS``). The peers in ``aerial_peer_ids``
+    (``fleet_aerial_ids``) are not watched.
     """
     if not is_ground_platform(spec):
         return None
@@ -2344,10 +2343,10 @@ def peer_separation_monitor(
     return PeerSeparationMonitor(
         spec.length / 2.0,
         fleet_half_lengths_m,
+        max_speed_mps=RobotBridge.LOCAL_FENCE_LIMITS["max_speed_mps"],
         stop_distance_m=config.get("peer_stop_distance_m"),
         margin_m=config.get("peer_gap_margin_m", DEFAULT_GAP_MARGIN_M),
         brake_decel_mps2=config.get("peer_brake_decel_mps2", DEFAULT_BRAKE_DECEL_MPS2),
-        pin_clearance_m=mgg_peer_clearance_m(spec),
         robot_id=robot_id,
         settle_s=config.get("peer_close_settle_s", DEFAULT_CLOSE_SETTLE_S),
         aerial_peer_ids=aerial_peer_ids,

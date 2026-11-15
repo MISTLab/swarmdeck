@@ -1273,3 +1273,124 @@ def test_every_level_no_progress_failure_is_reported_blocked(local_rig, reason, 
     executor.controller_finished("failed", reason)
     states = [(call.args[0].state, call.args[0].sequence_id) for call in reports.call_args_list]
     assert states == ([("blocked", 5)] if state == "blocked" else []) + [("idle", 0)]
+
+
+# ----------------------------------------------------------- giving way
+
+
+def meeting(rig, monkeypatch, robot="robot_1", peer="robot_0", mode="FOLLOW_ROUTE"):
+    """``robot`` stands at the origin facing +x with ``peer`` 2 m in front of
+    it, its planner blocked: ``(clock, peer position, blocked reports)``."""
+    bridge, executor, _ = rig
+    clock = [100.0]
+    monkeypatch.setattr("adapters.local_execution.time.monotonic", lambda: clock[0])
+    bridge.id = robot
+    bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "yaw": 0.0}
+    there = [2.0, 0.0]
+    bridge.exploration = NS(
+        coordinator=NS(peer_poses_in_map=lambda: {peer: (*there, clock[0])})
+    )
+    begin(rig, mode)
+    executor.on_status(status(executor, 1, "blocked"))
+    reports = executor.feedback_publisher.publish
+
+    def blocked():
+        return [
+            (call.args[0].epoch, call.args[0].sequence_id)
+            for call in reports.call_args_list
+            if call.args[0].state == "blocked"
+        ]
+
+    return clock, there, blocked
+
+
+def stand(executor, clock, seconds):
+    for _ in range(round(seconds / 0.2)):
+        clock[0] += 0.2
+        executor.tick(clock[0])
+
+
+@pytest.mark.parametrize("mode", ["FOLLOW_ROUTE", "EXPLORE"])
+def test_the_higher_id_with_no_way_on_before_a_lower_id_is_reported_blocked(
+    local_rig, monkeypatch, mode
+):
+    """Head-on where only one fits: both planners see a closed tunnel and
+    both robots stood for good. The higher id is told BLOCKED, which backs it
+    out along its track in MGG; no path is named (sequence 0)."""
+    _, executor, _ = local_rig
+    clock, _there, blocked = meeting(local_rig, monkeypatch, mode=mode)
+    stand(executor, clock, 2.8)
+    assert blocked() == [], "a blocked spell under 3 s passes by itself"
+    stand(executor, clock, 0.4)
+    assert blocked() == [(executor._epoch, 0)]
+    assert executor.active and not executor._recovering, "no failure, no hold"
+
+
+def test_it_gives_way_again_only_once_the_other_has_come_on(local_rig, monkeypatch):
+    _, executor, _ = local_rig
+    clock, there, blocked = meeting(local_rig, monkeypatch)
+    stand(executor, clock, 3.2)
+    assert len(blocked()) == 1
+    # The other stands where it stood (it is stalled, or cannot pass yet):
+    # backing out again would shuttle this robot for as long as it stands.
+    stand(executor, clock, 20.0)
+    assert len(blocked()) == 1
+    # It has come on 0.6 m: this robot is still in its way.
+    there[0] = 1.4
+    stand(executor, clock, 0.4)
+    assert len(blocked()) == 2
+
+
+def test_the_lower_id_waits(local_rig, monkeypatch):
+    _, executor, _ = local_rig
+    clock, _there, blocked = meeting(
+        local_rig, monkeypatch, robot="robot_0", peer="robot_1"
+    )
+    stand(executor, clock, 30.0)
+    assert blocked() == [] and executor.active
+
+
+def test_a_robot_with_a_way_on_or_still_moving_does_not_give_way(
+    local_rig, monkeypatch
+):
+    bridge, executor, _ = local_rig
+    clock, _there, blocked = meeting(local_rig, monkeypatch)
+    # Still rolling: 0.1 m a tick.
+    for step in range(30):
+        clock[0] += 0.2
+        bridge._local_motion_sample.return_value = ((0.1 * step, 0.0), 0.5, 0.0)
+        executor.tick(clock[0])
+    assert blocked() == []
+    # Standing, but its planner has a way on.
+    executor.on_status(status(executor, 2, "moving"))
+    stand(executor, clock, 10.0)
+    assert blocked() == []
+    # Blocked again: the three seconds start from then.
+    executor.on_status(status(executor, 3, "blocked"))
+    stand(executor, clock, 2.8)
+    assert blocked() == []
+    stand(executor, clock, 0.4)
+    assert len(blocked()) == 1
+
+
+def test_a_robot_behind_or_far_off_or_a_drone_is_not_given_way_to(
+    local_rig, monkeypatch
+):
+    bridge, executor, _ = local_rig
+    clock, there, blocked = meeting(local_rig, monkeypatch)
+    there[0] = -2.0  # behind: where the way back lies
+    stand(executor, clock, 10.0)
+    there[0] = 4.5  # in front, out of range
+    stand(executor, clock, 10.0)
+    there[0] = 2.0
+    bridge._peer_separation = NS(aerial_peer_ids=frozenset({"robot_0"}))
+    stand(executor, clock, 10.0)
+    assert blocked() == []
+
+
+def test_a_drone_gives_way_to_nobody(local_rig, monkeypatch):
+    bridge, executor, _ = local_rig
+    bridge.robot_type = "drone"
+    clock, _there, blocked = meeting(local_rig, monkeypatch)
+    stand(executor, clock, 10.0)
+    assert blocked() == []

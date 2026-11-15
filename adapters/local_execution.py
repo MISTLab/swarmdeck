@@ -6,6 +6,7 @@ import collections
 import re
 import math
 import time
+from types import SimpleNamespace
 from uuid import uuid4
 
 from adapters.exploration import (
@@ -24,9 +25,12 @@ from adapters.local_events import (
 from adapters.peer_separation import (
     DEFAULT_PRIORITY_WAIT_MAX_S,
     DEFAULT_YIELD_HOLD_S,
+    GIVE_WAY_AFTER_S,
+    GIVE_WAY_AGAIN_M,
     is_peer_stop,
     is_priority_wait,
     peer_yield_hold_s,
+    robot_to_give_way_to,
     yielded_peer,
 )
 from adapters.navigation_result import is_recoverable_controller_failure
@@ -319,6 +323,10 @@ class LocalPathExecutor:
             self._epoch = 0
             self.last_activity = self._activity_time(time.monotonic())
             self._last_xy = None
+            # Since when MGG has had no way on, and where each robot this
+            # one gave way to stood then (_give_way).
+            self._no_way_since = None
+            self._gave_way = {}
             self._feedback_at = -math.inf
             self.active = True
             self._missed_seen = bridge_local_fence(self.bridge).missed_count
@@ -921,6 +929,55 @@ class LocalPathExecutor:
         self.controller_finished("failed", BLOCKED_REASON)
         return True
 
+    def _give_way(self, activity_now):
+        """Tell MGG BLOCKED once this robot has stood with no way on for
+        GIVE_WAY_AFTER_S with a robot of lower id in front of it
+        (adapters/peer_separation.py robot_to_give_way_to): MGG then backs
+        it out along its own track, as for a robot that did not move as
+        commanded. Again for the same robot only once that one has come on
+        GIVE_WAY_AGAIN_M. Whether it did. Caller locks."""
+        status = self.last_status
+        pose = getattr(self.bridge, "map_pose", None)
+        if (
+            not ground_robot(self.bridge)
+            or not self._ready
+            or self._recovering
+            or self._turn is not None
+            or not callable(pose)
+            or getattr(status, "status", None) != "blocked"
+        ):
+            self._no_way_since = None
+            return False
+        if self._no_way_since is None or activity_now < self._no_way_since:
+            self._no_way_since = activity_now
+        if activity_now - max(self._no_way_since, self.last_activity) < GIVE_WAY_AFTER_S:
+            return False
+        coordinator = getattr(getattr(self.bridge, "exploration", None), "coordinator", None)
+        read = getattr(coordinator, "peer_poses_in_map", None)
+        monitor = getattr(self.bridge, "_peer_separation", None)
+        at = pose()
+        found = robot_to_give_way_to(
+            self.bridge.id,
+            at,
+            read() if callable(read) else {},
+            getattr(monitor, "aerial_peer_ids", ()),
+        )
+        if found is None:
+            return False
+        peer, there = found
+        before = self._gave_way.get(peer)
+        if before is not None and math.dist(there, before) < GIVE_WAY_AGAIN_M:
+            return False
+        self._gave_way[peer] = there
+        self._no_way_since = activity_now
+        self.bridge.node.get_logger().warn(
+            f"[{self.bridge.id}] giving way to {peer}, "
+            f"{math.dist(there, (at['x'], at['y'])):.1f} m ahead: no way on for "
+            f"{GIVE_WAY_AFTER_S:.0f} s ({status.reason}); backing out along its track"
+        )
+        self._report(SimpleNamespace(epoch=self._epoch, sequence_id=0), "BLOCKED")
+        return True
+
     def _activity_time(self, now):
         # Simulation motion uses /clock; hardware and transport/recovery
         # deadlines retain their monotonic clock.
@@ -964,5 +1021,6 @@ class LocalPathExecutor:
                 return
             if self._give_up_blocked(now, activity_now, turn_rate):
                 return
+            self._give_way(activity_now)
             if self._ready and now - self._feedback_at >= 0.2 - 1e-9:
                 self._feedback(now)
