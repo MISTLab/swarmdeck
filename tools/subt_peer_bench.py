@@ -26,9 +26,9 @@ drive and its Home phase:
   the ground-truth yaw); a body gap of 0 is contact;
 - per robot: the seconds it stood (< 0.05 m/s) within 3 m of the other, whether
   it reached its goal (within 1 m at the phase's end) and when, the routes its
-  adapter cancelled for the other robot (``logs/*-sim-1.log``), and the
-  navigation failures it reported that were not such a stop
-  (``robot_states.jsonl``);
+  adapter cancelled for the other robot and the times it gave way to it
+  (``logs/*-sim-1.log``), and the navigation failures it reported that were
+  not such a stop (``robot_states.jsonl``);
 - ghosts: in each robot's last saved planner grid, the occupied voxels inside
   the other robot's body at each place it stood for STAND_S or longer and has
   left since.
@@ -40,6 +40,7 @@ import argparse
 import gzip
 import json
 import math
+import re
 import sys
 import time
 from pathlib import Path
@@ -75,6 +76,8 @@ STAND_S, STAND_M = 5.0, 0.3
 # A ghost voxel lies in the body's box grown by this much (m): the grid's
 # 0.2 m cells and the drift of a short run.
 GHOST_MARGIN_M = 0.2
+# The local executor's log line when a robot gives way to another.
+GIVING_WAY = re.compile(r"\[(robot_\d+)\] giving way to robot_\d+")
 
 
 # ----------------------------------------------------------------- pure logic
@@ -219,6 +222,23 @@ def is_peer_stop_only(reason):
     """A hold for another robot, not the end of a route: the adapter's stop
     reason itself, not a failure that quotes it."""
     return is_peer_stop(reason) and reason.lstrip().startswith(("yielding", "waiting"))
+
+
+def give_ways(run_dir, clock_pairs, begin, end):
+    """Per robot, how often its adapter gave way to another robot between
+    ``begin`` and ``end`` (simulated s): its ``giving way to`` lines in
+    ``logs/*-sim-1.log``."""
+    counts = {}
+    if not clock_pairs:
+        return counts
+    to_sim = sim_trial.metrics.wall_to_sim(clock_pairs)
+    for log in sorted((run_dir / "logs").glob("*-sim-1.log")):
+        for line in log.read_text(errors="replace").splitlines():
+            match = GIVING_WAY.search(line)
+            wall = sim_trial.metrics.log_wall_s(line) if match else None
+            if wall is not None and begin <= to_sim(wall) <= end:
+                counts[match[1]] = counts.get(match[1], 0) + 1
+    return counts
 
 
 # ------------------------------------------------------------------------ run
@@ -420,6 +440,7 @@ def score(run_dir):
     for name, (begin, end, goals) in phases.items():
         stops = gt.adapter_peer_stops(run_dir, pairs, 0.0, begin, end) or {}
         failed = failures(records, begin, end)
+        gave_way = give_ways(run_dir, pairs, begin, end)
         robots = {}
         for robot, track in tracks.items():
             during = track[(track[:, 0] >= begin) & (track[:, 0] <= end)]
@@ -431,6 +452,7 @@ def score(run_dir):
                     (stops.get(robot) or {}).get(k, 0)
                     for k in ("yields", "priority_waits")
                 ),
+                "gave_way": gave_way.get(robot, 0),
                 "failures": failed.get(robot, []),
             }
             if robot in goals:
@@ -496,7 +518,8 @@ def format_score(result):
             )
             lines.append(
                 f"    {robot}: {goal}; stood near the other {row['stopped_near_s']} s; "
-                f"{row['peer_stops']} peer stops; {len(row['failures'])} failures"
+                f"{row['peer_stops']} peer stops; gave way {row['gave_way']} times; "
+                f"{len(row['failures'])} failures"
             )
             for failure in row["failures"]:
                 lines.append(f"      {failure['sim_s']:.0f} s: {failure['reason']}")
