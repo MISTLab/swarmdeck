@@ -1,9 +1,10 @@
 # SwarmDeck session config: one Bunker and the MGG-planned drone in the DARPA
 # SubT Finals world, on the poses robot_1 and the drone have in
-# 6robot_subt_drone.yaml. The smallest bench for the drone's rule against
-# another robot: a viewpoint within 4 m of where the Bunker has been is not
-# the drone's goal, so the drone has to leave the hangar past the Bunker
-# parked between its pad and the gate, and take the ways the Bunker does not.
+# 6robot_subt_drone.yaml. The smallest bench for the drone beside another
+# robot: it has to leave the hangar past the Bunker parked between its pad
+# and the gate, keep a goal with the Bunker's trail through the one tunnel
+# out, add floor of its own to the union, and land on its pad at Return Home
+# (10 minutes, --home 300, scored with tools/subt_ground_score.py).
 name: 2robot_subt_drone
 seed: 20260801
 world: subt_finals
