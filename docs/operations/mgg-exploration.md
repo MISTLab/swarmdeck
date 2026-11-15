@@ -958,8 +958,21 @@ critic yet.
   first place it can, but, unless it was reported blocked, only to reach a
   candidate behind it, more than a body length off, that it has no room to
   turn to; with nowhere to go it stands and reports why (MGG `40c5a14`).
-  Known gap: with room to turn but no certifiable turn (its nose over a
-  drop) it stands; see `OverADropOnlyBackingOffIsCertified`.
+- **Standing on refused terrain:** a stopped robot with somewhere to go,
+  every way to it refused at its certificate for refused terrain under the
+  footprint (`footprint_on_refused_terrain`; a way refused for its turn does
+  not count against that), finds the
+  same every cycle. MGG treats that as the executor's report that the robot
+  did not move (next item): it backs the robot out along its own track,
+  certified against the map as any way back is, and while exploring keeps
+  away from the spot. Once for a spot: within a back-out's reach (three
+  body lengths) of a spot remembered in the last five minutes it is not
+  backed out again, so a robot sent on into the same ground stands there
+  and its route ends as one with no way on. The local plan event says so
+  (`stands_on_refused_terrain`) and names the ground (`candidate_refusals.
+  terrain`: each column's verdict, where it lies from the robot, where along
+  the path its footprint met it). Before, it stood: mid-ramp 173 s, among
+  rocks 182 s, and from 551 s to the end of a fleet run (2026-11-14).
 - **Not moving as commanded:** MGG's map has 0.2 m cells, so a lip under
   that (5 to 14 cm planks at the foot of SubT's ramp) reads as floor, and the
   simulated Bunker, a box, cannot push a corner onto one. The local executor
@@ -970,13 +983,19 @@ critic yet.
   progress checker and the route watchdog, when they stop a level robot, are
   reported the same way. MGG then
   backs the robot out along its own track, more than its length, and while
-  exploring keeps its paths a body's radius from that spot for five minutes,
-  from the moment the robot is out of that radius: while it still stands in
-  the spot nothing is kept from it, least of all its way back
-  (fleet6-integ1-r1 robot_3 stood wedged 300 s, its back-out refused by its
-  own spot, and backed out the cycle the spot was forgotten; 2026-11-14).
-  The newest 32 spots are kept; after five minutes one may be tried again, so
-  a report where nothing holds the robot does not close a tunnel for good. An operator's
+  exploring keeps its paths a body's radius from that spot for five minutes
+  (the newest 32 spots; after that it may be tried again, so a report where
+  nothing holds the robot does not close a tunnel for good). The way back
+  along its own track is the way the robot came: a zone or spot it stands
+  in refuses that only if it would end nearer the centre than it started.
+  Held to leaving straight away from the centre, as any other path is, the
+  way back was refused for the zone's whole life wherever its first step
+  came any nearer the centre: a spot's 300 s where the robot had settled or
+  crept past the reported spot (fleet6-integ1-r1 robot_3, which backed out
+  the cycle its spot was forgotten), and a tilt zone's 600 s where an
+  aborted tilt retreat had left the robot 0.18 m beside its track, 0.18 m
+  from the centre: the 0.22 m back onto its track passed 4 cm nearer it
+  (integ2 robot_1, 165 to 718 s). An operator's
   route (Navigate, Return Home) is not held away from them. A way back that
   does not move the robot either is not tried again. Before, Nav2's progress
   checker took 20 s, counted no turn, and the same path was planned again:
