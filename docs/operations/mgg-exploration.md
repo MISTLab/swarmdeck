@@ -870,8 +870,16 @@ critic yet.
   turn and the footprint swept through the turn), not for backing out. Only a
   path MGG marks reverse may set off with either end of the body leading.
   Where the robot has no room to turn it backs out along its own track to the
-  first place it can. Known gap: with room to turn but no certifiable turn
-  (its nose over a drop) it stands; see `OverADropOnlyBackingOffIsCertified`.
+  first place it can, but only to get somewhere: when a candidate more than
+  a body length off was refused from where it stands (its turn, or the
+  terrain under its footprint, may pass from the refuge). With no such
+  candidate it stands and reports the cause (`no_gain`, `terminal`,
+  `boxed_in`): backing out whenever nothing was published, it saw its goal or
+  the same gain again from the refuge and drove back in (270 of 301 back-outs
+  in 32 SubT runs had no candidate; 35 laps in 172 s short of a Navigate goal
+  it could not reach, 2026-11-14). Known gap: with room to turn but no
+  certifiable turn (its nose over a drop) it stands; see
+  `OverADropOnlyBackingOffIsCertified`.
 - **Driven ground:** ground the robot has driven stays traversable unless
   something now stands where its body was. MGG sweeps the body, less a map cell
   each side, turned along the segment, as every other body check is. Swept as
