@@ -19,7 +19,8 @@ sim_trial run, six seconds of Explore and the final map snapshot, and with
 default sim_trial arguments.
 
 ``score`` reads the ground truth of each run (``trajectory.csv``) over its
-drive and its Home phase:
+drive and its Home phase; of any other sim_trial run (a fleet run) over its
+exploration and its Home phase, ground robots only:
 
 - separation: the least distance between the robots' centres, and between
   their bodies (the chassis rectangles of ``autonomy/peer_mask.py``, turned by
@@ -128,11 +129,10 @@ def body_gap(a, b):
     )
 
 
-def separation(tracks, bodies, begin, end):
+def pair_separation(a, b, body_a, body_b, begin, end):
     """Over ``begin``..``end``, the least centre distance and the least body
-    gap of two robots, each with its time. ``tracks``: robot -> ``(t, x, y,
-    z, yaw)`` rows; ``bodies``: robot -> (length, width)."""
-    (ra, a), (rb, b) = sorted(tracks.items())
+    gap of two robots, each with its time. ``a``, ``b``: ``(t, x, y, z,
+    yaw)`` rows; the bodies (length, width)."""
     keep = (a[:, 0] >= begin) & (a[:, 0] <= end)
     a = a[keep]
     if not len(a) or not len(b):
@@ -147,12 +147,12 @@ def separation(tracks, bodies, begin, end):
     )
     centre = np.hypot(a[:, 1] - other[:, 0], a[:, 2] - other[:, 1])
     k = int(centre.argmin())
-    reach = sum(math.hypot(*bodies[r]) / 2 for r in (ra, rb))
+    reach = (math.hypot(*body_a) + math.hypot(*body_b)) / 2
     gap, gap_at = math.inf, None
     for i in np.nonzero(centre <= reach + 0.5)[0]:
         value = body_gap(
-            rectangle(a[i, 1], a[i, 2], a[i, 4], *bodies[ra]),
-            rectangle(other[i, 0], other[i, 1], other[i, 2], *bodies[rb]),
+            rectangle(a[i, 1], a[i, 2], a[i, 4], *body_a),
+            rectangle(other[i, 0], other[i, 1], other[i, 2], *body_b),
         )
         if value < gap:
             gap, gap_at = value, float(a[i, 0])
@@ -165,6 +165,21 @@ def separation(tracks, bodies, begin, end):
         "body_gap_at_s": gap_at and round(gap_at, 1),
         "contact": gap <= 0.0,
     }
+
+
+def separation(tracks, bodies, begin, end):
+    """``pair_separation`` of the two robots that came nearest (least body
+    gap), with their names as ``pair``; None with fewer than two robots."""
+    nearest = None
+    robots = sorted(tracks)
+    for i, first in enumerate(robots):
+        for second in robots[i + 1 :]:
+            found = pair_separation(
+                tracks[first], tracks[second], bodies[first], bodies[second], begin, end
+            )
+            if found and (nearest is None or found["body_gap_m"] < nearest["body_gap_m"]):
+                nearest = {"pair": [first, second], **found}
+    return nearest
 
 
 def stands(track, stand_s=STAND_S, stand_m=STAND_M):
@@ -414,7 +429,11 @@ def score(run_dir):
     tracks = {}
     for sim_s, robot, x, y, z, yaw, _, _ in rows:
         tracks.setdefault(robot, []).append((sim_s, x, y, z, yaw))
-    tracks = {r: np.array(sorted(v), dtype=float) for r, v in sorted(tracks.items())}
+    tracks = {
+        r: np.array(sorted(v), dtype=float)
+        for r, v in sorted(tracks.items())
+        if kinds.get(r) != "drone"
+    }
     bodies = {r: PEER_BODY_PROFILES[kinds[r]] for r in tracks}
     sizes = {r: (b.length, b.width) for r, b in bodies.items()}
     records = [
@@ -427,6 +446,9 @@ def score(run_dir):
     if drive:
         goals = {r: d["goal_world"][:2] for r, d in drive["robots"].items()}
         phases["drive"] = (drive["began_sim_s"], drive["ended_sim_s"], goals)
+    elif (run_dir / "end.json").exists():
+        end = json.loads((run_dir / "end.json").read_text())["sim_s"]
+        phases["explore"] = (start["exploration_start_sim_s"], end, {})
     home_path = run_dir / "home.json"
     if home_path.exists():
         home = json.loads(home_path.read_text())
@@ -445,7 +467,10 @@ def score(run_dir):
         for robot, track in tracks.items():
             during = track[(track[:, 0] >= begin) & (track[:, 0] <= end)]
             others = {r: a for r, a in tracks.items() if r != robot}
-            stood, _ = gt.stopped_near(during[:, :3], others, begin)
+            # Exploring from the grouped start, the wait to leave it does not
+            # count (as tools/subt_ground_score.py).
+            since = gt.left_start_s(during[:, :3]) if name == "explore" else begin
+            stood, _ = gt.stopped_near(during[:, :3], others, since)
             row = {
                 "stopped_near_s": round(stood, 1),
                 "peer_stops": sum(
@@ -505,6 +530,7 @@ def format_score(result):
             f"  {name} {phase['duration_s']:.0f} s: least centre distance "
             f"{sep.get('centre_m')} m at {sep.get('centre_at_s')} s, least body gap "
             f"{sep.get('body_gap_m')} m{' CONTACT' if sep.get('contact') else ''}"
+            f" ({' and '.join(sep.get('pair') or [])})"
         )
         for robot, row in phase["robots"].items():
             goal = (
@@ -517,7 +543,7 @@ def format_score(result):
                 )
             )
             lines.append(
-                f"    {robot}: {goal}; stood near the other {row['stopped_near_s']} s; "
+                f"    {robot}: {goal}; stood near another {row['stopped_near_s']} s; "
                 f"{row['peer_stops']} peer stops; gave way {row['gave_way']} times; "
                 f"{len(row['failures'])} failures"
             )
