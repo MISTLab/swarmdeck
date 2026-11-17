@@ -106,38 +106,49 @@ a live ROS/ARGoS trajectory comparison. The Fast-LIVO2 link's single-callback
 non-lockstep polling and lockstep timeout behavior also warrant profiling under
 large fleets before changing executor scheduling.
 
-## Timers that count wall seconds
+## Clocks: what each timer counts
 
-Every ROS node in the simulation runs on `/clock`, but anything timed with
-`time.monotonic()`, `asyncio.sleep`, `create_wall_timer` or `WallRate` counts
-wall seconds. Below real time, a wall timer of X seconds runs out after
-RTF x X simulated seconds (at 0.58: 30 s is 17 simulated seconds). The ones
-that change what a robot does, most consequential first (read from the code,
-2026-11-14; not each measured):
-
-| Timer | Value | Where | Clock |
-|---|---|---|---|
-| Local controller recovery deadline | 15 s | `adapters/local_execution.py` `controller_replan_deadline_s` | wall |
-| Session restart after a failure | 5 s | `adapters/continuous_exploration.py` `RESUME_DELAY_S` | wall |
-| Peer separation: close settle, yield hold, peer freshness, peer speed estimate | 4 / 2 / 3 s | `adapters/peer_separation.py`, `peer_coordination.py` (`clock=time.monotonic`) | wall |
-| Departure interval and timeout | 30 / 30 s | `server/swarmdeck_server/fleet/departure.py` | **the released robot's clock** (was wall) |
-| Reservation settle, lease and authority freshness | 0.15 / 3 s | `adapters/peer_coordination.py` | wall |
-| Terrain no-go zone lifetime | 600 s | `adapters/terrain_exclusions.py` `TTL_S` | wall |
-| Wedge escape, tilt retreat | 15 / 2.5 s, 20 / 3 s | `adapters/adapter_sim/adapter_sim.py`, `adapters/tilt_retreat.py` | wall, stepped by the 5 Hz wall state loop |
-| MGG local plan period | 0.5 s | `mgg_ros/src/local_planner_node.cpp` `create_wall_timer` | wall: more plans per simulated second, not a shorter deadline |
-| Nav2 controller, velocity smoother, local costmap | 20 / 20 / 5 Hz | upstream `WallRate` / `create_wall_timer` | wall: more cycles per simulated second |
-| Drone flight supervisor holds and retries | 45 / 20 / 3 s ... | `adapters/adapter_sim/drone_bridge.py`, `flight_supervisor.py` | wall |
-| Return Home objective probe | 30 s | `adapters/objective_planning.py` `objective_timeout_s` | wall |
-| Server: offline after, unattended alert, stop confirmation | 4 / 45 / 5 s | `server/swarmdeck_server/fleet/registry.py`, `api/state.py` | wall (alerts and liveness only) |
-
-Already on the simulation clock: the 120 s local-execution idle limit and the
-15 s turn timeout (`_activity_time`), the 30 s route progress watchdog, the
-motion fence, every rclpy `create_timer` of the adapter node, MGG's coverage
+**Rule.** Every timer that judges a robot's behaviour counts the simulated
+time the adapter itself saw advance (`adapters/seen_clock.py`), so a stall
+or a jump is never mistaken for a robot standing or not moving. On it: the
+local executor's 120 s idle limit, 10 s no-way-on limit, 3 s give-way wait,
+15 s turn timeout and the 2 s commanded-motion window, and the 30 s route
+progress watchdog. Also on simulated time: the motion fence, the adapter's
+periodic callbacks (`adapters/clock_timers.py`: run as its clock moves, never
+on the executor's timers), the server's departure interval, MGG's coverage
 (`kTargetStalledS`, `route_retry_s`), guidance, graph and PCI timers, and
 `sim_trial.py`'s `--minutes`, `--home` and `--drive-timeout`.
 
-The remedy for the rest is a simulation that holds real time (next section),
-not moving each timer: at RTF 1.0 the two clocks agree.
+**The simulation holds one factor.** `simulation.realtime_factor` in the
+scenario (1 unless set; 0.7 in `6robot_subt_drone.yaml`) is held by the
+ARGoS bridge, which never runs above it to make up lost time
+(`argos/loop_functions/realtime_pacer.h`). `sim_trial.py` records the
+factor, reports the one the run made by simulated minute, and flags minutes
+more than 0.02 off it and any executor tick that came more than 1 s late
+("executor ticks STALLED"): rerun such a run.
+
+**Timers that still count wall seconds.** Anything timed with
+`time.monotonic()`, `asyncio.sleep`, `create_wall_timer` or `WallRate`
+counts wall seconds: at a held factor f a timer of X s runs out after f x X
+simulated seconds, the same in every minute of every run. Read from the
+code (2026-11-14, 2026-11-17), not each measured. Two of them still judge
+motion against the rule above, both inside a recovery manoeuvre and stepped
+by the wall-clock state loop rather than the executor: the wedge escape's
+2.5 s stall and the tilt retreat's 3 s without progress.
+
+| Timer | Value (wall s) | At factor 0.7 (simulated s) | Where |
+|---|---|---|---|
+| Local controller recovery: backoff, deadline for MGG's next path | 0.25 / 15 | 0.18 / 10.5 | `adapters/local_execution.py` `controller_replan_*` |
+| Session restart after a failure | 5 | 3.5 | `adapters/continuous_exploration.py` `RESUME_DELAY_S` |
+| Peer separation: close settle, yield hold, peer freshness; peer speeds are per wall second | 4 / 2 / 3 | 2.8 / 1.4 / 2.1; speeds read 0.7 of true | `adapters/peer_separation.py`, `peer_coordination.py` |
+| Reservation settle, lease and authority freshness | 0.15 / 3 | 0.1 / 2.1 | `adapters/peer_coordination.py` |
+| Terrain no-go zone lifetime | 600 | 420 | `adapters/terrain_exclusions.py` `TTL_S` |
+| Wedge escape timeout / stall; tilt retreat timeout / no progress | 15 / 2.5; 20 / 3 | 10.5 / 1.75; 14 / 2.1 | `adapters/adapter_sim/adapter_sim.py`, `adapters/tilt_retreat.py` (stepped by the 5 Hz wall state loop) |
+| Return Home objective probe | 30 | 21 | `adapters/objective_planning.py` `objective_timeout_s` |
+| Drone flight supervisor holds and retries | 45 / 20 / 3 | 31.5 / 14 / 2.1 | `adapters/adapter_sim/drone_bridge.py`, `flight_supervisor.py` |
+| MGG local plan period and budget | 0.5 / 0.3 | a plan every 0.35; the budget is CPU time | `mgg_ros/src/local_planner_node.cpp` `create_wall_timer` |
+| Nav2 controller, velocity smoother, local costmap | 20 / 20 / 5 Hz | 28.6 / 28.6 / 7.1 per simulated second | upstream `WallRate` / `create_wall_timer` |
+| Server: offline after, unattended alert, stop confirmation | 4 / 45 / 5 | 2.8 / 31.5 / 3.5 | `server/swarmdeck_server/fleet/registry.py`, `api/state.py` (alerts and liveness only) |
 
 ## Six robots: where a tick goes, and holding real time
 
@@ -168,6 +179,46 @@ observation, so the chain's total, not any one core, sets the speed.
   keep the cameras; it needs a rebuilt ARGoS image.
 - Off ARGoS's path but large: `swarmdeck_mesh_relay.py` runs one thread at
   57-67 % of a core with six robots (3 % with one).
+
+## Six robots driving: the machine, not one process
+
+The 1.00 above was measured with four of five ground robots standing. With
+all six moving (`simclock-diag`, 2026-11-17, integ3 build, cameras off, 6
+minutes) the workstation itself runs out: an i5-13600K has 6 fast cores (12
+threads) and 8 slow ones, and the stack asked for 1580-1740 % of its
+"2000 %" at load 20-25.
+
+| Simulated s | Robots driving | ARGoS | sim | MGG | C-SLAM peers | mapping | Total % | Load | RTF |
+|---|---|---|---|---|---|---|---|---|---|
+| 130 | 2 | 80 | 197 | 393 | 231 | 29 | 972 | 5 | 1.00 |
+| 220 | 5 | 89 | 233 | 606 | 312 | 39 | 1347 | 11 | 1.00 |
+| 280 | 6 | 92 | 252 | 623 | 419 | 90 | 1617 | 19 | 0.92 |
+| 345 | 6 | 97 | 258 | 720 | 519 | 91 | 1742 | 20 | 0.99 |
+| 375-415 | 6 | 80-84 | 227-242 | 568-600 | 582-609 | 114-146 | 1690-1721 | 25 | 0.85-0.88 |
+
+- MGG: five local planners at 64-94 % of a core each (their plan period is
+  0.5 wall seconds with a 0.3 s budget, so they run back to back), the
+  planner nodes 120-170 % together.
+- C-SLAM peers grow with the map: 39 % per robot at two minutes, about 100 %
+  at six.
+- Threads waited 5-17 % of the time for a core (under 2 % with four robots
+  standing), and ARGoS's serial chain slowed with them. No single process
+  was at its limit: the adapter's ROS thread ran at 50 %, the bridge's two
+  threads at 25 % each, `swarmdeck_mesh_relay.py` at 75 %.
+- The adapter's ROS thread spends a third of its time fusing the drone's
+  scans (`DroneBridge._on_scan_origin`). A burst above 100 % of that thread
+  is the one condition found that silences the executor's timers (measured
+  off line, `adapters/test/test_clock_timers.py`); that such bursts set off
+  the stalls of `fleet6-integ3-r1` is inferred, not observed.
+
+Nothing cheap removes 400 % of load, so the six-robot scenario is paced:
+`simulation.realtime_factor: 0.7` in `configs/6robot_subt_drone.yaml`.
+Verified on the integ4 build (`simclock-verify`, 8 simulated minutes, 697 s
+of wall time): 0.70 in every minute, the executor ticks of every robot at
+5-9 a second with no gap over 0.4 s, no tick logged late, total CPU
+1270-1430 % at load 13-31 once all six drove. Eight minutes do not show the
+twentieth: the C-SLAM peers keep growing, and `sim_trial.py` flags the
+minute that falls below.
 
 ## Several stacks at once
 
