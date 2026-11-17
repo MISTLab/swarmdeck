@@ -354,9 +354,11 @@ carries, in the deployment frame, to 0.1 m:
 - `blocked` and `width`: where the robot was reported blocked (it did not move
   as commanded) and still keeps away from, the newest 16 as `[x, y, seconds
   left]` (to 10 s), and its body's width in metres (at most about 0.3 kB).
-- `frontiers`: a ground robot's ways on, as `[x, y, z]`: the open frontiers of
-  its own map 6–15 m from a ground trail, the 16 nearest to it (at most about
-  0.3 kB).
+- `frontiers`: the ways on a ground robot has left behind, as `[x, y, z]`: the
+  open frontiers of its own map 6–15 m from a ground trail that another ground
+  robot is nearer to than it is (by where each robot is, in a straight line),
+  the 16 nearest to those robots (at most about 0.3 kB). The ways on round
+  the robot itself are not sent: it is about to take them.
 
 A peer's position and heading point lapse 5 s after its last snapshot arrived;
 its trail does not. The rules that use them, one sentence each:
@@ -371,7 +373,7 @@ its trail does not. The rules that use them, one sentence each:
 | **Drone trail.** Ground a drone has flown over counts as seen (in the local gain, and in the 6–15 m band below), but ground robots do not route over it and it puts no frontier within reach. | `peerPoints` |
 | **Drone goals.** For the drone, a viewpoint within 4 m of a trail is no goal: the other robots' trails and positions and its own trail, and their heading lines except that of a robot standing within 4 m of the drone's own trail (it is following the drone, and would cover the drone's goals). With nothing open and nothing left behind it flies over the robots' trails to the nearest place a robot has been and it has not. | `droneTrail`, `coverageVisited` |
 | **Never idle.** A robot whose local planner has nothing to gain takes the nearest frontier of its own map that lies 6–15 m from a ground robot's trail, else the nearest one whatever its distance from the trails, that is not looked at, spent, off its floor or another robot's. | `selectCoverageTarget` |
-| **Shared frontiers.** Each robot shares its nearest open frontiers (bounded, 16), and a robot with nothing fresh locally takes the nearest unclaimed frontier of any robot, routed over the trails; the claim rule is unchanged. | `openFrontiers`, `peerFrontiers`, `selectCoverageTarget` |
+| **Shared frontiers.** Each robot shares the open frontiers it has left behind, those another ground robot is nearer to than it is (bounded, 16), and a robot with nothing fresh locally takes the nearest unclaimed frontier of its own map or of those shared, routed over the trails; the claim rule is unchanged. | `sharedFrontiers`, `peerFrontiers`, `selectCoverageTarget` |
 
 A path that only follows another robot's trail (gain 0.3 a ray instead of 1)
 is still driven, but the local planner reports it as `following another
@@ -401,7 +403,9 @@ with the other robots' back.
 
 `configs/3robot_subt_hangar.yaml` (two Bunkers and a Scout Mini, no drone) is
 the short fleet trial for these rules; score it with
-`tools/subt_ground_score.py`.
+`tools/subt_ground_score.py` and `tools/subt_junction_audit.py` (per robot:
+junction passes, passes with a branch no robot had entered on offer, those
+that took one, and the branches it was the first to enter).
 
 ### Peer separation while driving
 
