@@ -25,11 +25,14 @@ class SeenClock:
 
     def __init__(self) -> None:
         self.seconds = 0.0
+        # The step the last reading made, whole (0 for the first one).
+        self.step = 0.0
         self._last: float | None = None
 
     def read(self, now: float) -> float:
         """Take one reading of the clock; the seconds seen so far."""
-        if self._last is not None and now > self._last:
-            self.seconds += min(now - self._last, MAX_STEP_S)
+        self.step = 0.0 if self._last is None else now - self._last
+        if self.step > 0.0:
+            self.seconds += min(self.step, MAX_STEP_S)
         self._last = now
         return self.seconds

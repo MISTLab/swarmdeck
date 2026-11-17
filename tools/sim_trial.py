@@ -158,6 +158,20 @@ class TrialError(RuntimeError):
     """The trial cannot continue; the stack is still torn down."""
 
 
+def configured_realtime_factor(container_config) -> float:
+    """``simulation.realtime_factor`` of the scenario the stack runs (1 when
+    it sets none, or when the config cannot be read here)."""
+    try:
+        import yaml
+
+        config = yaml.safe_load(
+            (REPO / "configs" / Path(str(container_config)).name).read_text()
+        )
+        return float((config.get("simulation") or {}).get("realtime_factor", 1.0))
+    except (ImportError, OSError, AttributeError, TypeError, ValueError):
+        return 1.0
+
+
 # ------------------------------------------------------------ pure helpers
 
 
@@ -866,6 +880,12 @@ def analyze(run: Path) -> dict:
         "final_coverage_snapshot": coverage[-1]["snapshot"] if coverage else None,
         "parameters": start.get("parameters", {}),
         "sim_duration_s": end["sim_s"] - start["sim_s"],
+        "realtime_factor": metrics.realtime_factor(
+            pairs,
+            start.get("exploration_start_sim_s", start["sim_s"]),
+            end["sim_s"],
+            (start.get("parameters") or {}).get("realtime_factor", 1.0),
+        ),
         "wall_duration_s": end["wall_s"] - start["wall_s"],
         "coverage": [
             {k: v for k, v in sample.items() if k != "columns"} for sample in coverage
@@ -897,6 +917,7 @@ def analyze(run: Path) -> dict:
             v["reservation_invalidations"] for v in events.values()
         ),
         "adapter_events": events,
+        "tick_gaps": metrics.tick_gaps(sim_lines, to_sim),
         "no_map_refusal_count": sum(no_map.values()),
         "no_map_refusals": no_map,
         "cslam_gate": metrics.cslam_gate_decisions(peer_lines),
@@ -931,6 +952,30 @@ def paired_fractions(results: list[dict]) -> dict:
     return {"union_area_m2": len(union) * metrics.RESOLUTION_M**2, "runs": fractions}
 
 
+def realtime_factor_note(rtf) -> str:
+    """The summary's real-time factor, flagged when minutes missed the
+    configured one."""
+    if not rtf or rtf.get("overall") is None:
+        return ""
+    note = f", real-time factor {rtf['overall']:.2f} of {rtf['configured']:g}"
+    for word, minutes in (("BELOW", rtf["below"]), ("ABOVE", rtf["above"])):
+        if minutes:
+            note += f" ({word} it in minutes {','.join(map(str, minutes))}: rerun)"
+    return note
+
+
+def tick_gap_note(stalls) -> str:
+    """The summary's flag for executor ticks that did not run."""
+    missed = (stalls or {}).get("missed_s") or {}
+    if not missed:
+        return ""
+    robot = max(missed, key=missed.get)
+    count = sum(gap["robot"] == robot for gap in stalls["gaps"])
+    return (
+        f", executor ticks STALLED {missed[robot]:.0f} s ({robot}, {count} gaps): rerun"
+    )
+
+
 def summary_line(result: dict) -> str:
     gate = result.get("cslam_gate") or {}
     stale = (
@@ -953,6 +998,8 @@ def summary_line(result: dict) -> str:
         f"{result['no_map_refusal_count']}, C-SLAM gate refused "
         f"{gate.get('refused', 0)} / admitted {gate.get('admitted', 0)}, "
         f"plan median {result['plan_time_median_ms']} ms ({result['plan_count']} plans)"
+        + realtime_factor_note(result.get("realtime_factor"))
+        + tick_gap_note(result.get("tick_gaps"))
         + "".join(
             f"; {drone} {flag}"
             for drone, flags in sorted((result.get("drone_flags") or {}).items())
@@ -1108,6 +1155,9 @@ class Trial:
             **effective,
             "SWARMDECK_ODOMETRY": sim_env.get("SWARMDECK_ODOMETRY"),
             "SWARMDECK_CONFIG": sim_env.get("SWARMDECK_CONFIG"),
+            "realtime_factor": configured_realtime_factor(
+                sim_env.get("SWARMDECK_CONFIG")
+            ),
             "SWARMDECK_ROBOT_POSES": mgg_env.get("SWARMDECK_ROBOT_POSES"),
             "attach": self.args.attach,
             "minutes": self.args.minutes,

@@ -1027,6 +1027,13 @@ class LocalPathExecutor:
         with self.bridge._goal_lock:
             activity_now = self._activity_time(now)
             seen = self._seen.read(activity_now)
+            if self._seen.step > MAX_STEP_S:
+                # tools/sim_trial_metrics.py counts these: the run's ticks
+                # stalled, whatever else it shows.
+                self.bridge.node.get_logger().warn(
+                    f"[{self.bridge.id}] executor tick ran {self._seen.step:.1f} s "
+                    "after the one before"
+                )
             if not self.active:
                 return
             if not self._owns():

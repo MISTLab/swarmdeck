@@ -334,6 +334,52 @@ def wall_to_sim(pairs):
 
     return convert
 
+# A simulated minute held its real-time factor when it ran within this of
+# the configured one.
+RTF_TOLERANCE = 0.02
+
+
+def realtime_factor(pairs, start_sim: float, end_sim: float, configured=1.0) -> dict:
+    """The simulation's real-time factor over ``[start_sim, end_sim]``, whole
+    and by simulated minute, against the factor the scenario configured.
+
+    ``below`` and ``above`` list the minutes (from 1) that ran more than
+    ``RTF_TOLERANCE`` under or over it: under, every timer in the stack that
+    counts wall seconds ran short in simulated time for that minute, and the
+    run is not a measurement of the configured scenario.
+    """
+    points = sorted({(sim, wall) for wall, sim in pairs})
+    sims = [sim for sim, _ in points]
+
+    def wall_at(sim: float) -> float:
+        i = min(max(bisect.bisect_left(sims, sim), 0), len(points) - 1)
+        return points[i][1]
+
+    def factor(a: float, b: float):
+        wall = wall_at(b) - wall_at(a)
+        return round((b - a) / wall, 3) if wall > 0 else None
+
+    configured = float(configured) if configured else 0.0
+    marks = [start_sim + 60.0 * k for k in range(int((end_sim - start_sim) // 60) + 1)]
+    by_minute = [factor(a, b) for a, b in zip(marks, marks[1:])] if points else []
+    paced = configured > 0.0
+    return {
+        "configured": configured,
+        "overall": factor(start_sim, end_sim) if points else None,
+        "by_minute": by_minute,
+        "below": [
+            minute
+            for minute, value in enumerate(by_minute, 1)
+            if paced and value is not None and value < configured - RTF_TOLERANCE
+        ],
+        "above": [
+            minute
+            for minute, value in enumerate(by_minute, 1)
+            if paced and value is not None and value > configured + RTF_TOLERANCE
+        ],
+    }
+
+
 
 def window_lines(lines, start_wall: float, end_wall: float):
     """``(wall_s, line)`` of the lines stamped inside ``[start, end]``."""
@@ -391,6 +437,37 @@ def tilt_trips(timed_lines, to_sim, rows=()):
             }
         )
     return trips
+
+
+# The local executor's 0.2 s tick, when it comes more than a second after
+# the one before (adapters/local_execution.py).
+TICK_GAP_LINE = re.compile(
+    r"\[(?P<robot>[A-Za-z0-9_]+)\] executor tick ran (?P<gap>[0-9.]+) s after "
+    r"the one before"
+)
+
+
+def tick_gaps(timed_lines, to_sim) -> dict:
+    """The stretches in which the adapter's executor ticks did not run: per
+    robot the simulated seconds missed, and the gaps themselves. While they
+    last no turn on the spot is driven, no peer or route watchdog runs and
+    MGG gets no feedback: such a run measures the stall, not the planner."""
+    gaps = [
+        {
+            "robot": match["robot"],
+            "sim_s": round(to_sim(wall), 1),
+            "gap_s": float(match["gap"]),
+        }
+        for wall, line in timed_lines
+        if (match := TICK_GAP_LINE.search(line)) is not None
+    ]
+    missed = defaultdict(float)
+    for gap in gaps:
+        missed[gap["robot"]] += gap["gap_s"]
+    return {
+        "missed_s": {robot: round(s, 1) for robot, s in sorted(missed.items())},
+        "gaps": gaps,
+    }
 
 
 def adapter_events(timed_lines):

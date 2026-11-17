@@ -114,6 +114,50 @@ def test_wall_to_sim_follows_a_changing_real_time_factor():
         metrics.wall_to_sim([])
 
 
+def test_the_real_time_factor_is_judged_against_the_configured_one():
+    # A scenario paced at 0.7: three minutes held, one at 0.6, one at 0.9.
+    pairs, wall, sim = [], 1000.0, 80.0
+    for factor in (0.7, 0.7, 0.6, 0.9, 0.7):
+        for _ in range(600):
+            pairs.append((wall, sim))
+            sim, wall = sim + 0.1, wall + 0.1 / factor
+    pairs.append((wall, sim))
+    rtf = metrics.realtime_factor(pairs, 80.0, 380.0, 0.7)
+    assert rtf["by_minute"] == pytest.approx([0.7, 0.7, 0.6, 0.9, 0.7], abs=0.005)
+    assert (rtf["configured"], rtf["below"], rtf["above"]) == (0.7, [3], [4])
+    assert rtf["overall"] == pytest.approx(300 / (180 / 0.7 + 100 + 60 / 0.9), abs=0.002)
+    note = sim_trial.realtime_factor_note(rtf)
+    assert "real-time factor 0.70 of 0.7" in note
+    assert "BELOW it in minutes 3: rerun" in note and "ABOVE it in minutes 4" in note
+    # Held within 0.02 is held; an unpaced run (factor 0) is never flagged.
+    held = metrics.realtime_factor(pairs[:1201], 80.0, 200.0, 0.71)
+    assert held["below"] == held["above"] == []
+    assert "rerun" not in sim_trial.realtime_factor_note(held)
+    unpaced = metrics.realtime_factor(pairs, 80.0, 380.0, 0)
+    assert unpaced["below"] == unpaced["above"] == []
+    # A run saved before the factor was recorded is judged against real time.
+    assert sim_trial.realtime_factor_note(None) == ""
+    assert sim_trial.configured_realtime_factor("/app/configs/6robot_subt_drone.yaml") == 0.7
+    assert sim_trial.configured_realtime_factor("/app/configs/1robot_subt_bunker.yaml") == 1.0
+    assert sim_trial.configured_realtime_factor(None) == 1.0
+
+
+def test_stalled_executor_ticks_are_counted_and_flagged():
+    lines = [
+        (1010.0, "[WARN] [1.0] [swarmdeck_adapter_sim]: [robot_1] executor tick ran 31.6 s after the one before"),
+        (1010.0, "[WARN] [1.0] [swarmdeck_adapter_sim]: [robot_0] executor tick ran 31.6 s after the one before"),
+        (1200.0, "[WARN] [1.0] [swarmdeck_adapter_sim]: [robot_1] executor tick ran 182.6 s after the one before"),
+        (1201.0, "[WARN] [1.0] [swarmdeck_adapter_sim]: [robot_1] robot did not move as commanded"),
+    ]
+    stalls = metrics.tick_gaps(lines, lambda wall: wall - 500.0)
+    assert stalls["missed_s"] == {"robot_0": 31.6, "robot_1": 214.2}
+    assert stalls["gaps"][2] == {"robot": "robot_1", "sim_s": 700.0, "gap_s": 182.6}
+    note = sim_trial.tick_gap_note(stalls)
+    assert "executor ticks STALLED 214 s (robot_1, 2 gaps): rerun" in note
+    assert sim_trial.tick_gap_note(metrics.tick_gaps(lines[3:], float)) == ""
+    assert sim_trial.tick_gap_note(None) == ""
+
+
 def test_log_window_uses_docker_timestamps():
     lines = [
         "2026-09-27T11:11:19.647818431Z [WARN] early",
