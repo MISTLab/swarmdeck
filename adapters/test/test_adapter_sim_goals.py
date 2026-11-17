@@ -847,16 +847,20 @@ def test_sim_route_progress_deadline_uses_simulated_elapsed_time(
     monkeypatch.setattr(sim_module.time, "monotonic", lambda: wall[0])
     set_ros_clock(bridge.node, 100.0)
     assert not bridge.route_progress_watchdog()
-    wall[0] += 120.0
-    set_ros_clock(bridge.node, 110.0)
-    assert not bridge.route_progress_watchdog()
+    wall[0] += 120.0  # Two minutes of wall time are no simulated time.
+    for half in range(1, 59):  # To 129 s, seen pass half a second at a time.
+        set_ros_clock(bridge.node, 100.0 + 0.5 * half)
+        assert not bridge.route_progress_watchdog()
     bridge._fail_route_progress.assert_not_called()
-    set_ros_clock(bridge.node, 130.0)
-    assert bridge.route_progress_watchdog()
+    fired = []
+    for half in range(59, 63):
+        set_ros_clock(bridge.node, 100.0 + 0.5 * half)
+        fired.append(bridge.route_progress_watchdog())
+    assert fired.count(True) == 1
     bridge._fail_route_progress.assert_called_once()
 
 
-def test_sim_route_progress_reanchors_after_clock_rewind(sim_module, monkeypatch):
+def test_sim_route_progress_counts_on_after_clock_rewind(sim_module, monkeypatch):
     from adapters.test.test_local_motion_fence import set_ros_clock
 
     bridge, _ = _local_bridge(sim_module, monkeypatch)
@@ -865,13 +869,16 @@ def test_sim_route_progress_reanchors_after_clock_rewind(sim_module, monkeypatch
     bridge._fail_route_progress = MagicMock(return_value=True)
     set_ros_clock(bridge.node, 100.0)
     assert not bridge.route_progress_watchdog()
-    set_ros_clock(bridge.node, 10.0)
-    assert not bridge.route_progress_watchdog()
-    set_ros_clock(bridge.node, 39.0)
-    assert not bridge.route_progress_watchdog()
+    # The simulation restarts its clock: nothing was seen to pass.
+    for half in range(0, 59):
+        set_ros_clock(bridge.node, 10.0 + 0.5 * half)
+        assert not bridge.route_progress_watchdog()
     bridge._fail_route_progress.assert_not_called()
-    set_ros_clock(bridge.node, 40.0)
-    assert bridge.route_progress_watchdog()
+    fired = []
+    for half in range(59, 63):
+        set_ros_clock(bridge.node, 10.0 + 0.5 * half)
+        fired.append(bridge.route_progress_watchdog())
+    assert fired.count(True) == 1
     bridge._fail_route_progress.assert_called_once()
 
 
