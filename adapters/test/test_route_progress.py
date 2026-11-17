@@ -198,6 +198,17 @@ def test_watchdog_counts_only_progress_along_the_route():
     assert fired == [pytest.approx(30.0)]
 
 
+def watch(watchdog, clock, until, pose, path, active=True):
+    """Observe every 0.2 s until ``until``: when the watchdog fired, or None.
+    The watchdog counts the time it saw pass, so time is passed in ticks."""
+    fired = None
+    while clock[0] < until - 1e-9:
+        clock[0] = round(clock[0] + 0.2, 6)
+        if watchdog.observe(clock[0], pose(), path, active) and fired is None:
+            fired = clock[0]
+    return fired
+
+
 def test_watchdog_resets_on_a_new_path():
     watchdog = RouteProgressWatchdog(timeout_s=30.0, min_progress_m=0.5)
     first, second = straight(), straight(y=1.0)
@@ -206,7 +217,9 @@ def test_watchdog_resets_on_a_new_path():
         assert not watchdog.observe(tick * 0.2, next(poses), first, True)
     for tick in range(100, 200):  # 20 s more, on a replacement route
         assert not watchdog.observe(tick * 0.2, next(poses), second, True)
-    assert watchdog.observe(200 * 0.2 + 10.0, next(poses), second, True)
+    clock = [199 * 0.2]
+    assert watch(watchdog, clock, 49.6, lambda: next(poses), second) is None
+    assert watch(watchdog, clock, 50.4, lambda: next(poses), second) is not None
 
 
 def test_watchdog_resets_on_explicit_reset_even_for_the_same_path_object():
@@ -216,8 +229,9 @@ def test_watchdog_resets_on_explicit_reset_even_for_the_same_path_object():
     for tick in range(100):
         watchdog.observe(tick * 0.2, next(poses), path, True)
     watchdog.reset()
-    assert not watchdog.observe(35.0, next(poses), path, True)
-    assert watchdog.observe(65.0, next(poses), path, True)
+    clock = [99 * 0.2]
+    assert watch(watchdog, clock, 49.6, lambda: next(poses), path) is None
+    assert watch(watchdog, clock, 50.4, lambda: next(poses), path) is not None
 
 
 def test_watchdog_never_fires_when_inactive():
@@ -227,9 +241,33 @@ def test_watchdog_never_fires_when_inactive():
     for tick in range(400):  # 80 s, far past the timeout
         assert not watchdog.observe(tick * 0.2, next(poses), path, False)
     # Becoming active starts the clock fresh rather than inheriting the stall.
-    assert not watchdog.observe(80.0, next(poses), path, True)
-    assert not watchdog.observe(109.9, next(poses), path, True)
-    assert watchdog.observe(110.0, next(poses), path, True)
+    clock = [399 * 0.2]
+    assert watch(watchdog, clock, 109.6, lambda: next(poses), path) is None
+    assert watch(watchdog, clock, 110.4, lambda: next(poses), path) is not None
+
+
+def test_watchdog_does_not_count_time_it_did_not_see():
+    """fleet6-integ3-r1: the adapter's ticks stopped for minutes while the
+    clock ran on. A robot is not stalled for the time nobody watched it."""
+    watchdog = RouteProgressWatchdog(timeout_s=30.0, min_progress_m=0.5)
+    path = straight()
+    poses = rocking()
+    clock = [100.0]
+    assert watch(watchdog, clock, 120.0, lambda: next(poses), path) is None
+    # The next observation comes 300 s later (a stall), or the clock leapt.
+    clock[0] = 420.0
+    assert not watchdog.observe(clock[0], next(poses), path, True)
+    assert watch(watchdog, clock, 428.0, lambda: next(poses), path) is None
+    # Twenty seconds seen before, one counted for the gap, nine more: thirty.
+    assert watch(watchdog, clock, 430.0, lambda: next(poses), path) is not None
+    # A clock that went back adds nothing either.
+    again = RouteProgressWatchdog(timeout_s=30.0, min_progress_m=0.5)
+    clock = [100.0]
+    assert watch(again, clock, 120.0, lambda: next(poses), path) is None
+    clock[0] = 5.0
+    assert not again.observe(clock[0], next(poses), path, True)
+    assert watch(again, clock, 14.4, lambda: next(poses), path) is None
+    assert watch(again, clock, 15.6, lambda: next(poses), path) is not None
 
 
 def test_watchdog_going_inactive_clears_a_stall_in_progress():
@@ -269,12 +307,15 @@ def test_watchdog_splice_keeps_the_stall_clock():
 def test_watchdog_splice_carries_progress_made_before_it():
     watchdog = RouteProgressWatchdog(timeout_s=30.0, min_progress_m=0.5)
     first, second = straight(), tuple((2.0 + p[0], 0.0) for p in straight())
+    clock, at = [0.0], [2.0]
     watchdog.observe(0.0, (2.0, 0.0), first, True)
-    watchdog.observe(25.0, (2.3, 0.0), first, True)  # 0.3 m since the anchor
+    assert watch(watchdog, clock, 24.8, lambda: (at[0], 0.0), first) is None
+    at[0] = 2.3  # 0.3 m since the anchor
+    assert watch(watchdog, clock, 25.0, lambda: (at[0], 0.0), first) is None
     watchdog.splice(second)
-    watchdog.observe(26.0, (2.55, 0.0), second, True)  # 0.25 m more: re-anchored
-    assert not watchdog.observe(50.0, (2.55, 0.0), second, True)
-    assert watchdog.observe(56.0, (2.55, 0.0), second, True)
+    at[0] = 2.55  # 0.25 m more: re-anchored, at 25.2 s
+    assert watch(watchdog, clock, 54.8, lambda: (at[0], 0.0), second) is None
+    assert watch(watchdog, clock, 55.6, lambda: (at[0], 0.0), second) is not None
 
 
 def test_watchdog_without_a_pose_gathers_no_evidence():

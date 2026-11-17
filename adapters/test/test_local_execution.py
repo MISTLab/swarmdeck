@@ -282,7 +282,8 @@ def test_feedback_bounds_and_idle_timeout(local_rig):
     feedback = executor.feedback_publisher.publish.call_args.args[0]
     assert feedback.session_id == executor.session_id and feedback.sequence_id == 5
     assert feedback.deceleration_mps2 > 0 and feedback.latency_s >= 0.2
-    executor.tick(now + 121)
+    for second in range(1, 122):  # Seen pass, a second at a time.
+        executor.tick(now + 0.2 + second)
     assert not executor.active and "120" in executor.reason
 
 
@@ -345,7 +346,7 @@ def test_local_status_does_not_extend_idle_deadline(local_rig):
     _, executor, _ = local_rig
     begin(local_rig)
     initial = executor.last_activity
-    for i in range(1, 121):
+    for i in range(1, 122):
         executor.on_status(status(executor, i, "waiting_for_map"))
         executor.tick(initial + i)
     assert not executor.active
@@ -357,34 +358,42 @@ def test_simulated_motion_clock_controls_only_inactivity(local_rig):
     bridge._local_motion_clock = lambda: logical[0]
     begin(local_rig)
     wall = 1000.0
-    executor.tick(wall + 1000.0)
+    executor.tick(wall + 1000.0)  # A leap of the wall clock means nothing.
     assert executor.active
-    logical[0] = 219.0
-    executor.tick(wall + 1001.0)
+    for _ in range(119):
+        logical[0] += 1.0
+        executor.tick(wall + 1001.0)
     assert executor.active
-    bridge._local_motion_sample.return_value = ((1.0, 0.0), 0.0, 0.0)
+    logical[0] += 1.0
     executor.tick(wall + 1002.0)
-    logical[0] = 338.0
-    executor.tick(wall + 1003.0)
-    assert executor.active
-    logical[0] = 339.0
-    executor.tick(wall + 1004.0)
     assert not executor.active and executor.reason == "local execution idle for 120 s"
 
 
-def test_simulated_clock_reset_reanchors_inactivity(local_rig):
+@pytest.mark.parametrize("leap", [125.0, 313.0, -60.0])
+def test_a_stall_or_a_clock_jump_is_not_idleness(local_rig, leap):
+    """fleet6-integ3-r1, 1525.0 s: five robots failed "idle for 120 s" in the
+    same instant, the drone among them in flight. Their ticks had not run
+    for two minutes; the first one back took the whole gap for standing."""
     bridge, executor, _ = local_rig
     logical = [100.0]
     bridge._local_motion_clock = lambda: logical[0]
     begin(local_rig)
-    logical[0] = 0.0
-    executor.tick(1000.0)
-    logical[0] = 119.0
-    executor.tick(2000.0)
+    bridge._local_motion_sample.return_value = None  # No fresh pose either.
+    for _ in range(50):  # Ten seconds, seen.
+        logical[0] += 0.2
+        executor.tick(0.0)
+    logical[0] += leap  # No tick meanwhile, or the clock itself leapt or reset.
+    executor.tick(0.0)
     assert executor.active
-    logical[0] = 120.0
-    executor.tick(2001.0)
-    assert not executor.active
+    # Standing for what is left of the 120 s that were seen still ends it.
+    for _ in range(108):
+        logical[0] += 1.0
+        executor.tick(0.0)
+    assert executor.active
+    for _ in range(3):
+        logical[0] += 1.0
+        executor.tick(0.0)
+    assert not executor.active and executor.reason == "local execution idle for 120 s"
 
 
 # Exercise the two real action callback seams as well as the ROS-free boundary.
@@ -1115,16 +1124,21 @@ def test_turn_on_the_spot_is_driven_here(local_rig):
     assert bridge.pub_cmd.publish.call_count == published
 
 
-def test_turn_on_the_spot_that_never_turns_fails(local_rig):
+def test_turn_on_the_spot_that_never_gets_round_fails(local_rig):
     bridge, executor, _ = local_rig
     begin(local_rig)
-    bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "yaw": 0.0}
+    yaw = [0.0]
+    bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "yaw": yaw[0]}
     bridge.pub_cmd = Mock()
     executor.on_local_path(turn_wire(executor, -1.0))
     executor.tick(time.monotonic())
     assert bridge.pub_cmd.publish.call_args[0][0].angular.z == -0.6
-    executor.tick(time.monotonic() + 20)
+    start = time.monotonic()
+    for tenth in range(1, 160):  # The turn's 15 s, seen pass.
+        yaw[0] += 0.018  # Slipping the other way: moving, never turned.
+        executor.tick(start + tenth * 0.1)
     assert bridge.nav_status == "failed" and not executor.active
+    assert executor.reason == "turn on the spot timed out"
 
 
 def commanded(command, motion, seconds=2.4):
@@ -1164,6 +1178,26 @@ def test_commanded_motion_does_not_judge_commands_that_cancel_out():
     for step in range(50):
         rate = 0.6 if step % 2 else -0.6
         assert not watch.blocked(step * 0.2, 0.0, rate, 0.0, 0.0, 0.0)
+
+
+@pytest.mark.parametrize("gap", [5.4, 68.0, 313.0, -40.0])
+def test_commanded_motion_judges_only_the_window_it_saw(gap):
+    """fleet6-integ3-r1: "sent +161.64 m and +109.32 rad in 2 s, made 22.57 m"
+    (robot_1, 779.2 s). The sample before the judged one was 68 s old: the
+    tick had not run meanwhile, and the whole gap was summed as one window."""
+    from adapters.local_execution import CommandedMotion
+
+    watch, x = CommandedMotion(), 0.0
+    for step in range(11):  # Driving as sent.
+        assert not watch.blocked(100.0 + step * 0.2, 0.55, 0.37, x, 0.0, 0.0)
+        x += 0.11
+    # The next sample comes after a gap, the robot 22 m on (or the clock reset).
+    now, x = 102.0 + gap, x + 22.0
+    assert not watch.blocked(now, 0.55, 0.37, x, 0.0, 0.0)
+    # And a robot that then stands against something is judged on two seconds.
+    answers = [watch.blocked(now + step * 0.2, 0.55, 0.0, x, 0.0, 0.0) for step in range(1, 12)]
+    assert answers == [False] * 9 + [True, True]
+    assert watch.window[0] == pytest.approx(1.1, abs=0.2)
 
 
 def sent(bridge, clock, linear, angular):
@@ -1228,6 +1262,26 @@ def test_a_robot_held_or_turning_is_not_reported_blocked(local_rig, monkeypatch)
         elif step == 20:
             # The fence holds it: nothing relayed, an old command gone stale.
             pass
+        executor.tick(clock[0])
+    assert executor.path is not None and not executor._recovering
+    assert all(call.args[0].state != "blocked" for call in reports.call_args_list)
+
+
+def test_a_tick_that_comes_late_does_not_report_a_driving_robot_blocked(
+    local_rig, monkeypatch
+):
+    bridge, executor, _ = local_rig
+    clock, x = [100.0], [0.0]
+    monkeypatch.setattr("adapters.local_execution.time.monotonic", lambda: clock[0])
+    begin(local_rig, "EXPLORE")
+    bridge.map_pose = lambda: {"x": x[0], "y": 0.0, "yaw": 0.0}
+    executor.on_local_path(wire(executor))
+    reports = executor.feedback_publisher.publish
+    for step in range(15):
+        # The fourth tick comes 68 s after the third: nothing ran meanwhile.
+        clock[0] += 68.0 if step == 3 else 0.2
+        x[0] += 22.0 if step == 3 else 0.1
+        sent(bridge, clock, 0.5, 0.0)
         executor.tick(clock[0])
     assert executor.path is not None and not executor._recovering
     assert all(call.args[0].state != "blocked" for call in reports.call_args_list)
@@ -1425,7 +1479,7 @@ def test_a_route_with_a_robot_in_front_waits_out_the_idle_limit(
     clock, there, _blocked = meeting(local_rig, monkeypatch, robot=robot, peer=peer)
     stand(executor, clock, 119.6)
     assert executor.active
-    stand(executor, clock, 0.6)
+    stand(executor, clock, 0.8)
     assert not executor.active and bridge.nav_status == "failed"
     assert executor.reason == "local execution idle for 120 s"
 

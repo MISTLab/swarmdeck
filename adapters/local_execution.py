@@ -38,6 +38,7 @@ from adapters.navigation_result import is_recoverable_controller_failure
 from adapters.wedge_sites import AERIAL_ROBOT_TYPES
 from adapters.local_motion_fence import bridge_local_fence
 from adapters.local_path import BREAK, START, LocalPathSplicer, local_path
+from adapters.seen_clock import MAX_STEP_S, SeenClock
 
 # MGG's turns on the spot, driven here: Nav2's goal checker ignores heading
 # (yaw_goal_tolerance 3.2), so it would call one reached at once. The
@@ -98,8 +99,10 @@ class CommandedMotion:
         turn and of its commanded travel, of whichever it was commanded at
         all."""
         samples = self._samples
-        if samples and now < samples[-1][0]:
-            samples.clear()  # Simulation clock reset.
+        if samples and not 0.0 <= now - samples[-1][0] <= MAX_STEP_S:
+            # What passed between two samples further apart was not seen (a
+            # stalled tick, a clock that jumped or went back): start again.
+            samples.clear()
         samples.append((now, linear, angular, x, y, yaw))
         while len(samples) > 2 and samples[1][0] <= now - BLOCKED_WINDOW_S:
             samples.popleft()
@@ -244,6 +247,8 @@ class LocalPathExecutor:
         # (path, start yaw, angle, deadline) while that path turns on the spot.
         self._turn = None
         self._motion = CommandedMotion()
+        # What the timers below that judge the robot count (seen_clock.py).
+        self._seen = SeenClock()
         self.mode = None
         self.reason = ""
         self.on_route_reached = None
@@ -332,7 +337,7 @@ class LocalPathExecutor:
             self._guidance_target = None
             self._broken = set()
             self._epoch = 0
-            self.last_activity = self._activity_time(time.monotonic())
+            self.last_activity = self._seen.seconds
             # When the planner last had a way on, and global guidance's reason.
             self._way_on_at = self.last_activity
             self._guidance_reason = ""
@@ -577,7 +582,7 @@ class LocalPathExecutor:
             self.path = path
             self._epoch = path.epoch
             angle = math.remainder(_yaw(path.poses[1]) - _yaw(path.poses[0]), math.tau)
-            deadline = self._activity_time(time.monotonic()) + TURN_TIMEOUT_S
+            deadline = self._seen.seconds + TURN_TIMEOUT_S
             self._turn = (path, self.bridge.map_pose()["yaw"], angle, deadline)
             self._splice("accepted", path)
             return True
@@ -974,7 +979,7 @@ class LocalPathExecutor:
         ):
             self._no_way_since = None
             return False
-        if self._no_way_since is None or activity_now < self._no_way_since:
+        if self._no_way_since is None:
             self._no_way_since = activity_now
         if activity_now - max(self._no_way_since, self.last_activity) < GIVE_WAY_AFTER_S:
             return False
@@ -1020,6 +1025,8 @@ class LocalPathExecutor:
 
     def tick(self, now):
         with self.bridge._goal_lock:
+            activity_now = self._activity_time(now)
+            seen = self._seen.read(activity_now)
             if not self.active:
                 return
             if not self._owns():
@@ -1031,32 +1038,28 @@ class LocalPathExecutor:
                 return
             turn_rate = 0.0
             if self._turn is not None:
-                turn_rate = self._step_turn(self._activity_time(now))
+                turn_rate = self._step_turn(seen)
             fence = bridge_local_fence(self.bridge)
             missed = max(0, fence.missed_count - self._missed_seen)
             self.misses += missed
             self._missed_seen = fence.missed_count
             for _ in range(missed):
                 self._splice("deadline_missed", fence.path, "braking deadline missed")
-            activity_now = self._activity_time(now)
-            if activity_now < self.last_activity:
-                # Simulation clock reset.
-                self.last_activity = self._way_on_at = activity_now
             sample = self.bridge._local_motion_sample(self.frame)
             if sample is not None:
                 xy = sample[0]
                 self._note_recovery_progress(xy)
                 if self._last_xy is not None and math.dist(xy, self._last_xy) >= 0.05:
-                    self.last_activity = activity_now
+                    self.last_activity = seen
                     self._last_xy = xy
                 elif self._last_xy is None:
                     self._last_xy = xy
-            if activity_now - self.last_activity >= 120.0:
+            if seen - self.last_activity >= 120.0:
                 self._fail("local execution idle for 120 s")
                 return
             if self._give_up_blocked(now, activity_now, turn_rate):
                 return
-            self._give_way(activity_now)
+            self._give_way(seen)
             status = self.last_status
             if (
                 self.mode != "FOLLOW_ROUTE"
@@ -1066,8 +1069,8 @@ class LocalPathExecutor:
                 or status.status not in ("blocked", "no_local_target")
                 or self._robot_in_front() is not None
             ):
-                self._way_on_at = activity_now
-            elif activity_now - max(self.last_activity, self._way_on_at) >= NO_WAY_ON_S:
+                self._way_on_at = seen
+            elif seen - max(self.last_activity, self._way_on_at) >= NO_WAY_ON_S:
                 reason = f"no way on for {NO_WAY_ON_S:.0f} s: {status.reason}"
                 if status.status == "no_local_target" and self._guidance_reason:
                     reason += f" ({self._guidance_reason})"

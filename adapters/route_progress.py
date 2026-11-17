@@ -33,6 +33,8 @@ from dataclasses import dataclass
 import math
 import time
 
+from adapters.seen_clock import SeenClock
+
 DEFAULT_TIMEOUT_S = 30.0
 DEFAULT_MIN_PROGRESS_M = 0.5
 # Arc length beyond the progress reached so far within which the closest route
@@ -195,7 +197,8 @@ class RouteProgressWatchdog:
     ``observe`` must be called periodically. It resets on every new path
     object, whenever the goal is not active, and on ``reset``, so a stall can
     never be inherited by a later goal; ``splice`` changes the path within
-    the same goal and keeps the clock. A timeout of zero disables it.
+    the same goal and keeps the clock. A timeout of zero disables it. The
+    timeout counts the seconds ``observe`` saw pass (adapters/seen_clock.py).
     """
 
     def __init__(
@@ -211,6 +214,7 @@ class RouteProgressWatchdog:
         self.window_m = _bounded(window_m, SEARCH_WINDOW_M)
         if self.window_m <= 0.0:
             self.window_m = SEARCH_WINDOW_M
+        self._clock = SeenClock()
         self.reset()
 
     @property
@@ -265,6 +269,7 @@ class RouteProgressWatchdog:
         object restarts the clock. ``active`` says whether that controller
         goal is still running; anything else resets the watchdog.
         """
+        now = self._clock.read(now)
         if not self.enabled or not active or path is None:
             self.reset()
             return False
@@ -285,7 +290,6 @@ class RouteProgressWatchdog:
             self._carried_m = None
         if (
             self._anchor_time is None
-            or now < self._anchor_time  # Simulation clock rewound.
             or progress.distance_m - self._anchor_distance >= self.min_progress_m
         ):
             self._anchor_time = now
