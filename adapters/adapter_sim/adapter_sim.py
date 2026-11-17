@@ -2213,11 +2213,18 @@ def create_adapter_node():
     robots sat frozen on their spawn points while driving around the building —
     and peer_slam, which uses the same TF as its motion prior, lost its
     odometry at the same moment.
+
+    Its periodic callbacks run as that clock moves (adapters/clock_timers.py),
+    not on the executor's timers.
     """
-    return rclpy.create_node(
+    from adapters.clock_timers import ClockTimers
+
+    node = rclpy.create_node(
         "swarmdeck_adapter_sim",
         parameter_overrides=[Parameter("use_sim_time", Parameter.Type.BOOL, True)],
     )
+    node.create_timer = ClockTimers(node).create_timer
+    return node
 
 
 # Every simulated robot's intentions travel through this one process, so a
