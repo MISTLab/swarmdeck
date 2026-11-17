@@ -313,25 +313,18 @@ bool CSwarmdeckBridgeLoopFunctions::HasDataToRead() {
  * happens to favour: faster than real time and the map races ahead of the
  * video, slower and a teleop command lands seconds after it was pressed.
  *
- * This only ever sleeps. When the simulation is already behind (which is the
- * normal state with a real estimator in the lockstep loop) it returns
- * immediately rather than trying to catch up, because catching up would mean
- * skipping the exchange that carries the sensor data.
+ * This only ever sleeps, and it never runs the simulation above its factor to
+ * make up time it has lost (realtime_pacer.h): a simulation that has been
+ * behind stays behind, as every timer in the stack that counts wall seconds
+ * assumes.
  */
 void CSwarmdeckBridgeLoopFunctions::PaceRealTime() {
-   if(m_fRealtimeFactor <= 0.0) return;
-   if(!m_bStarted) {
-      m_tStart = std::chrono::steady_clock::now();
-      m_bStarted = true;
-      return;
-   }
    Real fSimSeconds = Real(GetSpace().GetSimulationClock()) / Real(m_unTicksPerSecond);
-   Real fTargetSeconds = fSimSeconds / m_fRealtimeFactor;
-   auto tTarget = m_tStart + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-      std::chrono::duration<Real>(fTargetSeconds));
-   auto tNow = std::chrono::steady_clock::now();
-   if(tTarget > tNow) {
-      std::this_thread::sleep_for(tTarget - tNow);
+   Real fNow = std::chrono::duration<Real>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+   Real fWait = m_cPacer.Wait(fSimSeconds, m_fRealtimeFactor, fNow);
+   if(fWait > 0.0) {
+      std::this_thread::sleep_for(std::chrono::duration<Real>(fWait));
    }
 }
 
@@ -725,7 +718,7 @@ void CSwarmdeckBridgeLoopFunctions::ResetAllRobots() {
 void CSwarmdeckBridgeLoopFunctions::Reset() {
    ResetAllRobots();
    m_bHavePrevPose = false;
-   m_bStarted = false;
+   m_cPacer.Reset();
 }
 
 void CSwarmdeckBridgeLoopFunctions::Destroy() {

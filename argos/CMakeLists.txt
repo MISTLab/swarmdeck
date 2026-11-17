@@ -74,6 +74,8 @@ if(BUILD_TESTING)
   add_test(NAME ground_truth_twist COMMAND test_ground_truth_twist)
   add_executable(test_mesh_graph tests/test_mesh_graph.cpp media/mesh_graph.cpp)
   add_test(NAME mesh_graph COMMAND test_mesh_graph)
+  add_executable(test_realtime_pacer tests/test_realtime_pacer.cpp)
+  add_test(NAME realtime_pacer COMMAND test_realtime_pacer)
   # Runs a real experiment that loads the module through <loop_functions>.
   # ARGoS's libraries are not on the loader path of the build stage, which
   # has no ld.so.conf entry for them (the runtime image adds one).

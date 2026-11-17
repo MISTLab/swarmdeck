@@ -24,6 +24,8 @@
 #include <argos3/core/utility/math/quaternion.h>
 #include <argos3/core/utility/math/vector3.h>
 
+#include "realtime_pacer.h"
+
 #include <chrono>
 #include <cstdint>
 #include <string>
@@ -81,8 +83,7 @@ private:
     * `speed` attribute does this), and an unpaced run either sprints away
     * from the video or crawls behind it. */
    Real m_fRealtimeFactor = 1.0;
-   std::chrono::steady_clock::time_point m_tStart;
-   bool m_bStarted = false;
+   swarmdeck::RealtimePacer m_cPacer;
 
    std::vector<std::string> m_vecRobotIds;
    std::vector<CSwarmdeckRobotController*> m_vecControllers;
