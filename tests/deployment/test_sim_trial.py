@@ -127,7 +127,7 @@ def test_the_real_time_factor_is_judged_against_the_configured_one():
     assert (rtf["configured"], rtf["below"], rtf["above"]) == (0.7, [3], [4])
     assert rtf["overall"] == pytest.approx(300 / (180 / 0.7 + 100 + 60 / 0.9), abs=0.002)
     note = sim_trial.realtime_factor_note(rtf)
-    assert "real-time factor 0.70 of 0.7" in note
+    assert "real-time factor 0.71 of 0.7" in note
     assert "BELOW it in minutes 3: rerun" in note and "ABOVE it in minutes 4" in note
     # Held within 0.02 is held; an unpaced run (factor 0) is never flagged.
     held = metrics.realtime_factor(pairs[:1201], 80.0, 200.0, 0.71)
