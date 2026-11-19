@@ -43,6 +43,12 @@ recording:
   output_dir: sessions
 
 simulation:
+  # What `--odometry drift` means here: the odometry drifts as a real
+  # lidar-inertial odometry does, by about 0.2 % of the path (0.85 m measured
+  # at 400 m of the drive to the far branch). Its heading wanders as a random
+  # walk; the distance it measures is exact. Without this key the odometry
+  # is exact: the true motion from the start pose.
+  odometry_drift_percent: 0.2
   # Unlimited range, no bandwidth cap: this scenario measures planning, not
   # comms.
   mesh:

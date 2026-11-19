@@ -404,6 +404,44 @@ def test_drift_odometry_drops_the_estimator_entirely(tree):
         assert odometry.get("medium") is None
 
 
+def test_drift_odometry_is_exact_unless_the_scenario_states_a_drift(tmp_path):
+    """Without ``simulation.odometry_drift_percent`` the drift sensor gets no
+    noise and dead-reckons the true motion. With it, every drift robot's
+    heading wanders by the stated size (0.2 % of the path at 400 m, 0.7 m/s:
+    0.00207 rad a metre moved in a tick) and an estimator robot is untouched."""
+    cfg = yaml.safe_load(CONFIG.read_text())
+    cfg["fleet"]["odometry"] = "drift"
+    cfg["fleet"]["odometry_types"] = {"robot_0": "fast_livo2"}
+    exact = tmp_path / "exact.yaml"
+    exact.write_text(yaml.safe_dump(cfg))
+    for block in controllers(ElementTree.fromstring(mas.generate_argos_xml(exact))).values():
+        odometry = block.find("./sensors/odometry")
+        assert "orientation_drift" not in odometry.attrib
+        assert "position_drift" not in odometry.attrib
+    cfg["simulation"] = {"odometry_drift_percent": 0.2}
+    stated = tmp_path / "stated.yaml"
+    stated.write_text(yaml.safe_dump(cfg))
+    blocks = controllers(ElementTree.fromstring(mas.generate_argos_xml(stated)))
+    assert "orientation_drift" not in blocks["robot_0_ctrl"].find("./sensors/odometry").attrib
+    for name in ("robot_1_ctrl", "robot_2_ctrl", "robot_3_ctrl"):
+        odometry = blocks[name].find("./sensors/odometry")
+        assert float(odometry.get("orientation_drift")) == pytest.approx(0.00207, abs=5e-6)
+        assert "position_drift" not in odometry.attrib
+    # the size is the straight-drive error it states
+    drift = mas.odometry_orientation_drift(0.2)
+    assert drift * math.sqrt(0.007 / 3.0) * 400.0**1.5 == pytest.approx(0.8)
+
+
+@pytest.mark.parametrize("percent", [-0.1, 6, float("nan"), True, "0.2"])
+def test_odometry_drift_rejects_what_is_not_a_percentage(tmp_path, cfg, percent):
+    config = yaml.safe_load(yaml.safe_dump(cfg))
+    config["simulation"] = {"odometry_drift_percent": percent}
+    path = tmp_path / "invalid-drift.yaml"
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(ValueError, match="odometry_drift_percent"):
+        mas.generate_argos_xml(path)
+
+
 def test_diagnostics_mode_drops_the_estimator_entirely(tree):
     """`--no-estimator` is for frame capture and CI, and must not leave a
     dangling `medium="uf"` reference behind."""

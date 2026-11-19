@@ -371,8 +371,11 @@ from `4robot.yaml`, which would drop the Spot and leave two Bunkers and a Scout
 Mini. The platforms differ in footprint and in mapping-lidar height, and a
 fleet of similar robots hides every problem that causes.
 
-**What drift odometry costs.** It perturbs ground-truth motion with Gaussian
-noise. It cannot slip a wheel against an obstacle, lose a scan to geometric
+**What drift odometry costs.** It dead-reckons ground-truth motion, exactly
+unless the scenario sets `simulation.odometry_drift_percent`, and then with a
+heading that wanders as a random walk of the stated size (0.2 in the fleet
+scenarios: about 0.2 % of the path at 400 m, as a real lidar-inertial
+odometry; `docs/operations/known-issues.md` has the measurement). It cannot slip a wheel against an obstacle, lose a scan to geometric
 degeneracy, or fail to converge, and those are the failures `swarmdeck-slam`
 exists to survive. A map made this way says the pipeline runs; it does not say
 the pipeline works. Use `make up-argos` before believing anything about mapping

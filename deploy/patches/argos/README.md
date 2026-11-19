@@ -87,9 +87,12 @@ robots 0.8 to 2.4 m from their hangar slots after Return Home and made the
 C-SLAM gate reject the loop closures that would have corrected it.
 
 `Dockerfile.argos` applies it to the pinned fork. The first regression checks
-the patch against the pinned sources; the second drives the sensor of an
-installed ARGoS (the simulator's build image) for 1000 simulated seconds and
-is skipped elsewhere. Unpatched it reports 1.0096 of the last 100 m driven:
+the patch against the pinned sources; the second replays 1000 simulated
+seconds of float32 poses through the sensor of an installed ARGoS (the
+simulator's build image; `odometry_replay.cpp`, `odometry_replay.py`) and is
+skipped elsewhere. Unpatched it reports 1.0098 of the last 100 m driven. The
+same replay, given an `orientation_drift`, measures what
+`simulation.odometry_drift_percent` means on a recorded track:
 
 ```bash
 server/.venv/bin/python -m pytest -q \
