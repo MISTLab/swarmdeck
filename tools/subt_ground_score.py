@@ -60,7 +60,8 @@ good, against a bound that grows with its trail distance home (30 s to set
 off plus the trail at 0.5 m/s, a third of the robots' cruise), the distance
 it drove against the straight line and that trail distance (the shortest way
 back along its own track at the command, track points within 2 m joined;
-the ratio of the two is the path ratio), its blocked seconds and peer stops,
+the ratio of the two is the path ratio), its blocked seconds (until its
+navigation ended: a robot parked in its slot is not blocked) and peer stops,
 the navigation status it ended with and when it reported it, and, if it did
 not arrive, the navigation failure its adapter last reported
 (``RUN_DIR/robot_states.jsonl``). 1.0 m is half the 2 m between hangar
@@ -894,10 +895,13 @@ def score_home(run: Path, recording):
             else float(track[0, 0])
         )
         others = {peer: other for peer, other in during.items() if peer != robot}
-        blocked, by = stopped_near(track, others, begin)
         counts = None if peer_stops is None else peer_stops.get(robot, {})
         history = states.get(robot) or []
         status, reported_s = reported(history, float(phase["command_sim_s"]))
+        # Blocked on the way only: a robot whose navigation has ended is
+        # parked, in a hangar slot 2 m from its neighbour's.
+        on_the_way = track if reported_s is None else track[track[:, 0] <= begin + reported_s]
+        blocked, by = stopped_near(on_the_way, others, begin) if len(on_the_way) else (0.0, {})
         time_s = round(arrived - begin, 1) if reached else None
         driven = float(np.hypot(*np.diff(track[:, 1:3], axis=0).T).sum())
         trail = trail_distance(before[:, 1:3])

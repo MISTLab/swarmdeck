@@ -183,7 +183,8 @@ python3 tools/sim_trial.py run --scenario configs/6robot_subt_drone.yaml \
   its own slot), the time it took against a bound that grows with the trail
   (30 s plus the trail distance at 0.5 m/s), the distance driven against the
   straight line and its trail distance home at the command (their ratio is
-  the path ratio), blocked seconds and peer yields, the navigation status it
+  the path ratio), blocked seconds (until its navigation ended: parked in
+  its slot beside another robot is not blocked) and peer yields, the navigation status it
   ended with and when it reported it, and the navigation failure it last
   reported if it did not arrive. The odometry drifts, so the end error is
   given three ways: by ground truth, by the robot's own belief, and how far
