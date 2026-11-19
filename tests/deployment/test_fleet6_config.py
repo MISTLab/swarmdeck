@@ -60,9 +60,9 @@ def test_every_robot_runs_drift_odometry_over_an_unlimited_mesh(config):
 
 
 def test_the_simulation_is_paced_below_real_time(config):
-    # The largest factor this machine held every minute with six robots
-    # driving (fleet-simclock, 2026-11-17); sim_trial flags a run below it.
-    assert config["simulation"]["realtime_factor"] == 0.7
+    # 0.7 fell to 0.68 late in a twenty-minute run with six robots driving
+    # (fleet6-integ4-r1, 2026-11-17); sim_trial flags a run 5 % below.
+    assert config["simulation"]["realtime_factor"] == 0.6
 
 
 def test_mgg_plans_the_drone_and_its_battery_never_ends(config):
