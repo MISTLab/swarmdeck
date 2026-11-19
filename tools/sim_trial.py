@@ -52,6 +52,7 @@ import datetime
 import json
 import math
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -1860,6 +1861,38 @@ class Trial:
                 stderr=subprocess.STDOUT,
                 check=False,
             )
+            self.remove_networks_and_volumes(stream)
+
+    def remove_networks_and_volumes(self, stream) -> None:
+        """A trial that started its stack removes that stack's Compose
+        network and volumes when it tears it down, unless the project is the
+        operator's default (``swarmdeck``, in any slot). The peer maps are in
+        the run directory by then (save_maps). A failure is written to
+        ``stream`` (down.log), never raised: thirty-six left-over networks
+        exhausted Docker's address pools on 2026-11-18."""
+        if self.args.attach or re.fullmatch(r"swarmdeck(-slot\d+)?", self.project):
+            return
+        for kind in ("network", "volume"):
+            try:
+                listed = subprocess.run(
+                    ["docker", kind, "ls", "-q", "--filter"]
+                    + [f"label=com.docker.compose.project={self.project}"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=60,
+                ).stdout.split()
+                if listed:
+                    subprocess.run(
+                        ["docker", kind, "rm", *listed],
+                        stdout=stream,
+                        stderr=subprocess.STDOUT,
+                        check=True,
+                        timeout=120,
+                    )
+            except (OSError, subprocess.SubprocessError) as exc:
+                stream.write(f"{self.project}: {kind}s not removed: {exc}\n")
+                stream.flush()
 
     def phase(self, name: str, action) -> bool:
         """Run one cleanup phase; a failure is recorded, never raised."""

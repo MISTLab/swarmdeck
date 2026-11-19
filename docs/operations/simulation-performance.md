@@ -238,10 +238,15 @@ to `COMPOSE_PROJECT`. Each Compose project already has its own network and
 IPC namespace, so ROS discovery and shared memory do not cross stacks;
 `SWARMDECK_HOST_NETWORK` therefore runs in slot 0 only. Slot 0 also holds the
 old `/tmp/swarmdeck-sim.lock`. The dashboard's video assumes slot 0's ports.
-As of 2026-11-14 the wrapper, the ports and the launcher are unit-tested
-(`tests/deployment/test_sim_slot.py`); two stacks have not yet been run side
-by side, so the number of single-robot slots the machine carries at real
-time is not measured.
+Two single-robot stacks have run side by side at real time (the integrator's
+runs, 2026-11-14); three at once have not been measured.
+
+A trial that started its stack removes that stack's Compose network and
+volumes when it tears it down (`sim_trial.py`, after `sim-up --down`),
+unless the project is the operator's `swarmdeck` (in any slot), the trial
+attached to a running stack, or `--keep-stack` kept it. Each project and
+slot otherwise leaves one network behind, and Docker's address pools ran out
+at thirty-six of them (2026-11-18).
 
 ## Bistro terrain and deployment
 

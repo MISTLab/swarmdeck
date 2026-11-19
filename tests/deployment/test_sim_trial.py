@@ -1983,6 +1983,71 @@ def test_an_unreadable_stop_answer_fails_the_stop_phase(tmp_path, monkeypatch):
     assert outcome["phases"]["stop_drones"].startswith("failed: TrialError")
 
 
+def teardown_commands(tmp_path, monkeypatch, project, *extra, failing=None):
+    """The docker commands a teardown of ``project`` runs after `sim-up
+    --down`, with a network and two volumes of the project left behind."""
+    if project is not None:
+        monkeypatch.setenv("COMPOSE_PROJECT", project)
+    trial = sim_trial.Trial(run_args(tmp_path, *extra))
+    trial.run.mkdir(parents=True)
+    commands = []
+    left = {"network": "abc123\n", "volume": f"{project}_peer_maps\n{project}_swarmdeck_runtime\n"}
+
+    def run(command, **kw):
+        commands.append(list(command))
+        if command[0] == "docker" and command[2] == failing:
+            raise sim_trial.subprocess.CalledProcessError(1, command)
+        return SimpleNamespace(stdout=left.get(command[1], "") if "ls" in command else "")
+
+    monkeypatch.setattr(sim_trial.subprocess, "run", run)
+    trial.teardown()
+    return trial, [c for c in commands if c[0] == "docker"], commands
+
+
+def test_teardown_removes_the_stacks_network_and_volumes(tmp_path, monkeypatch):
+    """Docker's address pools ran out on 2026-11-18: every trial project and
+    slot had left its network and volumes behind."""
+    trial, docker, commands = teardown_commands(tmp_path, monkeypatch, "lane-slot1")
+    label = "label=com.docker.compose.project=lane-slot1"
+    assert commands[0][-1] == "--down"  # Containers first.
+    assert docker == [
+        ["docker", "network", "ls", "-q", "--filter", label],
+        ["docker", "network", "rm", "abc123"],
+        ["docker", "volume", "ls", "-q", "--filter", label],
+        ["docker", "volume", "rm", "lane-slot1_peer_maps", "lane-slot1_swarmdeck_runtime"],
+    ]
+
+
+@pytest.mark.parametrize(
+    "project, extra",
+    [
+        (None, ()),  # The operator's stack keeps its maps and its network,
+        ("swarmdeck", ()),
+        ("swarmdeck-slot2", ()),  # in any slot;
+        ("lane", ("--attach",)),  # a stack the trial did not start keeps them,
+        ("lane", ("--keep-stack",)),  # and so does one that is kept.
+    ],
+)
+def test_teardown_leaves_the_operators_an_attached_and_a_kept_stack(
+    tmp_path, monkeypatch, project, extra
+):
+    _trial, docker, _commands = teardown_commands(tmp_path, monkeypatch, project, *extra)
+    assert docker == []
+
+
+@pytest.mark.parametrize("failing", ["ls", "rm"])
+def test_what_cannot_be_removed_is_logged_and_never_raised(
+    tmp_path, monkeypatch, failing
+):
+    trial, docker, _commands = teardown_commands(
+        tmp_path, monkeypatch, "lane", failing=failing
+    )
+    log = (trial.run / "down.log").read_text()
+    assert "lane: networks not removed" in log and "lane: volumes not removed" in log
+    # The volumes are tried although the network failed.
+    assert docker[-1][:3] == ["docker", "volume", failing]
+
+
 def sim_up_downs(trial):
     return [c for c in trial.downs if c[-1] == "--down" and c[0].endswith("sim-up")]
 
