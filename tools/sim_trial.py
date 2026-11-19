@@ -664,6 +664,38 @@ def drone_flags(run: Path, start: dict) -> dict:
     return {drone: judge.drone_flags(records, drone) for drone in drones}
 
 
+def map_products_stopped(run: Path, start: dict) -> dict:
+    """Per robot whose map product the mapping worker could no longer build
+    by the end of the run (the fleet state's ``peer_slam.product_error``):
+    the simulated seconds into the trial at which it stopped for good, and
+    the worker's reason. Its planner's global map is as it was then. (The
+    drone's stopped at the voxel budget 20 s before Return Home and it
+    never came home; only the mapping log said so: fleet6-integ4-r1.)"""
+    states = run / "robot_states.jsonl"
+    if not states.exists():
+        return {}
+    stopped: dict = {}
+    for line in states.read_text().splitlines():
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        robot = record.get("robot_id")
+        error = (record.get("peer_slam") or {}).get("product_error")
+        if not robot or "sim_s" not in record:
+            continue
+        if not error:
+            stopped.pop(robot, None)
+        elif robot not in stopped:
+            stopped[robot] = {
+                "sim_s": round(record["sim_s"] - start.get("sim_s", 0.0), 1),
+                "error": error,
+            }
+        else:
+            stopped[robot]["error"] = error
+    return stopped
+
+
 def drone_departure_separation(run: Path, start: dict, rows, to_sim) -> dict:
     """First-minute ground-truth separation, anchored to recorded fleet Explore.
 
@@ -925,6 +957,7 @@ def analyze(run: Path) -> dict:
         "plan_count": len(plans),
         "plan_time_median_ms": metrics.median(plans),
         "drone_flags": drone_flags(run, start),
+        "map_products_stopped": map_products_stopped(run, start),
         "drone_departure_separation": drone_departure_separation(
             run, start, rows, to_sim
         ),
@@ -1009,6 +1042,11 @@ def summary_line(result: dict) -> str:
             f"; {drone} {flag}"
             for drone, flags in sorted((result.get("drone_flags") or {}).items())
             for flag in flags["flags"]
+        )
+        + "".join(
+            f"; {robot} map product STOPPED at {stop['sim_s']:.0f} s "
+            f"({stop['error']}): its planner's global map is frozen from then"
+            for robot, stop in sorted((result.get("map_products_stopped") or {}).items())
         )
     )
 
