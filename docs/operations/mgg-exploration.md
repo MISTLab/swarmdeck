@@ -401,11 +401,13 @@ Inside one robot the blocked spots travel on two latched `PoseArray` topics
 local planner to the global one, and `local_planner/shared_blocked_spots`
 with the other robots' back.
 
+Whether robots disperse is scored with `tools/subt_junction_audit.py`: per
+robot, its junction passes, the passes with a branch no robot had entered on
+offer, those that took one, and the branches it was the first to enter.
+
 `configs/3robot_subt_hangar.yaml` (two Bunkers and a Scout Mini, no drone) is
 the short fleet trial for these rules; score it with
-`tools/subt_ground_score.py` and `tools/subt_junction_audit.py` (per robot:
-junction passes, passes with a branch no robot had entered on offer, those
-that took one, and the branches it was the first to enter).
+`tools/subt_ground_score.py`.
 
 ### Peer separation while driving
 
