@@ -499,3 +499,40 @@ def test_home_reports_the_robots_belief_beside_the_ground_truth(tmp_path):
     assert row["path_ratio"] == pytest.approx(100.0 / 140.0, abs=0.03)
     # no belief without the fields
     assert score.belief({}, (0.0, 0.0, 0.0))["belief_end_m"] is None
+
+
+def test_a_robot_parked_at_home_beside_another_is_not_blocked(tmp_path):
+    """fleet6-integ4-r1 (2026-11-18): 153 to 192 blocked seconds per robot in
+    the Home phase were 150 to 180 s parked in the hangar slots, 2 m apart,
+    after the robots had arrived."""
+    (tmp_path / "home.json").write_text(
+        json.dumps({"command_sim_s": 1010.0, "end_sim_s": 1120.0, "ended": "timeout"})
+    )
+    # robot_0 drives 50 m home in 50 s and parks 60 s, 2 m from robot_1's slot;
+    # on the way it stands 8 s, 2 m behind robot_2, which then drives off.
+    home = fleet_track(
+        [(10, 0, 0), (20, -1.0, 0), (8, 0, 0), (30, -1.0, 0), (60, 0, 0)], (50.0, LANE_Y)
+    )
+    parked = fleet_track([(128, 0, 0)], (0.0, LANE_Y + 2))
+    ahead = fleet_track([(38, 0, 0), (90, 1.0, 0)], (28.0, LANE_Y))
+    tracks = {"robot_0": home, "robot_1": parked, "robot_2": ahead}
+    start = {
+        "robot_0": (0.0, LANE_Y, 0.2),
+        "robot_1": (0.0, LANE_Y + 2, 0.2),
+        "robot_2": (28.0, LANE_Y, 0.2),
+    }
+    recording = score.Recording(
+        tracks, "recorder/trajectory.csv", "sim", "test", [], start, 1000.0, 10.0, []
+    )
+    states = [
+        {"sim_s": 1011.0, "robot_id": "robot_0", "nav_status": "active"},
+        {"sim_s": 1068.0, "robot_id": "robot_0", "nav_status": "succeeded"},
+        {"sim_s": 1119.0, "robot_id": "robot_0", "nav_status": "succeeded"},
+    ]
+    (tmp_path / "robot_states.jsonl").write_text(
+        "".join(json.dumps(state) + "\n" for state in states)
+    )
+    row = score.score_home(tmp_path, recording)["robots"]["robot_0"]
+    assert row["reached"] and row["reported_s"] == 58.0
+    assert row["blocked_s"] == pytest.approx(8.0, abs=1.5)
+    assert row["blocked_by_s"] == {"robot_2": pytest.approx(8.0, abs=1.5)}

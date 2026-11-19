@@ -1284,9 +1284,14 @@ centre-line-checked link to the nearest roadmap vertex; that link serves only th
 current route and is never stored, shared or reused.
 
 A ground robot is guided home over the ground the fleet has driven: every
-robot's trail (a point every 2 m, with its height) joined into one graph. Three
+robot's trail (a point every 2 m, with its height) joined into one graph. These
 rules keep that route drivable:
 
+- To a goal on its own trail (home) the robot goes back over its own trail;
+  over the other robots' trails only when its own gives no route. Ground it
+  has driven needs no terrain proof, another robot's does: a Scout Mini sent
+  home the shorter way over a Bunker's trail stood in a passage it had never
+  driven with every way on refused.
 - Trail points are joined only on one level (within 1.5 m in height), so the
   route never jumps between floors that lie one above the other.
 - The route never passes through a no-go zone. Where a zone lies across the only
