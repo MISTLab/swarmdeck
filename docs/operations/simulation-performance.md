@@ -120,12 +120,13 @@ on the executor's timers), the server's departure interval, MGG's coverage
 `sim_trial.py`'s `--minutes`, `--home` and `--drive-timeout`.
 
 **The simulation holds one factor.** `simulation.realtime_factor` in the
-scenario (1 unless set; 0.7 in `6robot_subt_drone.yaml`) is held by the
+scenario (1 unless set; 0.6 in `6robot_subt_drone.yaml`) is held by the
 ARGoS bridge, which never runs above it to make up lost time
 (`argos/loop_functions/realtime_pacer.h`). `sim_trial.py` records the
-factor, reports the one the run made by simulated minute, and flags minutes
-more than 0.02 off it and any executor tick that came more than 1 s late
-("executor ticks STALLED"): rerun such a run.
+factor and reports the one the run made by simulated minute and every
+executor tick that came more than 1 s late. A run is spoiled, and flagged
+"rerun", when a minute ran more than 5 % off the factor or a tick came more
+than 2 s late.
 
 **Timers that still count wall seconds.** Anything timed with
 `time.monotonic()`, `asyncio.sleep`, `create_wall_timer` or `WallRate`
@@ -136,19 +137,19 @@ motion against the rule above, both inside a recovery manoeuvre and stepped
 by the wall-clock state loop rather than the executor: the wedge escape's
 2.5 s stall and the tilt retreat's 3 s without progress.
 
-| Timer | Value (wall s) | At factor 0.7 (simulated s) | Where |
+| Timer | Value (wall s) | At factor 0.6 (simulated s) | Where |
 |---|---|---|---|
-| Local controller recovery: backoff, deadline for MGG's next path | 0.25 / 15 | 0.18 / 10.5 | `adapters/local_execution.py` `controller_replan_*` |
-| Session restart after a failure | 5 | 3.5 | `adapters/continuous_exploration.py` `RESUME_DELAY_S` |
-| Peer separation: close settle, yield hold, peer freshness; peer speeds are per wall second | 4 / 2 / 3 | 2.8 / 1.4 / 2.1; speeds read 0.7 of true | `adapters/peer_separation.py`, `peer_coordination.py` |
-| Reservation settle, lease and authority freshness | 0.15 / 3 | 0.1 / 2.1 | `adapters/peer_coordination.py` |
-| Terrain no-go zone lifetime | 600 | 420 | `adapters/terrain_exclusions.py` `TTL_S` |
-| Wedge escape timeout / stall; tilt retreat timeout / no progress | 15 / 2.5; 20 / 3 | 10.5 / 1.75; 14 / 2.1 | `adapters/adapter_sim/adapter_sim.py`, `adapters/tilt_retreat.py` (stepped by the 5 Hz wall state loop) |
-| Return Home objective probe | 30 | 21 | `adapters/objective_planning.py` `objective_timeout_s` |
-| Drone flight supervisor holds and retries | 45 / 20 / 3 | 31.5 / 14 / 2.1 | `adapters/adapter_sim/drone_bridge.py`, `flight_supervisor.py` |
-| MGG local plan period and budget | 0.5 / 0.3 | a plan every 0.35; the budget is CPU time | `mgg_ros/src/local_planner_node.cpp` `create_wall_timer` |
-| Nav2 controller, velocity smoother, local costmap | 20 / 20 / 5 Hz | 28.6 / 28.6 / 7.1 per simulated second | upstream `WallRate` / `create_wall_timer` |
-| Server: offline after, unattended alert, stop confirmation | 4 / 45 / 5 | 2.8 / 31.5 / 3.5 | `server/swarmdeck_server/fleet/registry.py`, `api/state.py` (alerts and liveness only) |
+| Local controller recovery: backoff, deadline for MGG's next path | 0.25 / 15 | 0.15 / 9 | `adapters/local_execution.py` `controller_replan_*` |
+| Session restart after a failure | 5 | 3 | `adapters/continuous_exploration.py` `RESUME_DELAY_S` |
+| Peer separation: close settle, yield hold, peer freshness; peer speeds are per wall second | 4 / 2 / 3 | 2.4 / 1.2 / 1.8; speeds read 0.6 of true | `adapters/peer_separation.py`, `peer_coordination.py` |
+| Reservation settle, lease and authority freshness | 0.15 / 3 | 0.09 / 1.8 | `adapters/peer_coordination.py` |
+| Terrain no-go zone lifetime | 600 | 360 | `adapters/terrain_exclusions.py` `TTL_S` |
+| Wedge escape timeout / stall; tilt retreat timeout / no progress | 15 / 2.5; 20 / 3 | 9 / 1.5; 12 / 1.8 | `adapters/adapter_sim/adapter_sim.py`, `adapters/tilt_retreat.py` (stepped by the 5 Hz wall state loop) |
+| Return Home objective probe | 30 | 18 | `adapters/objective_planning.py` `objective_timeout_s` |
+| Drone flight supervisor holds and retries | 45 / 20 / 3 | 27 / 12 / 1.8 | `adapters/adapter_sim/drone_bridge.py`, `flight_supervisor.py` |
+| MGG local plan period and budget | 0.5 / 0.3 | a plan every 0.3; the budget is CPU time | `mgg_ros/src/local_planner_node.cpp` `create_wall_timer` |
+| Nav2 controller, velocity smoother, local costmap | 20 / 20 / 5 Hz | 33.3 / 33.3 / 8.3 per simulated second | upstream `WallRate` / `create_wall_timer` |
+| Server: offline after, unattended alert, stop confirmation | 4 / 45 / 5 | 2.4 / 27 / 3 | `server/swarmdeck_server/fleet/registry.py`, `api/state.py` (alerts and liveness only) |
 
 ## Six robots: where a tick goes, and holding real time
 
@@ -211,14 +212,20 @@ threads) and 8 slow ones, and the stack asked for 1580-1740 % of its
   off line, `adapters/test/test_clock_timers.py`); that such bursts set off
   the stalls of `fleet6-integ3-r1` is inferred, not observed.
 
-Nothing cheap removes 400 % of load, so the six-robot scenario is paced:
-`simulation.realtime_factor: 0.7` in `configs/6robot_subt_drone.yaml`.
-Verified on the integ4 build (`simclock-verify`, 8 simulated minutes, 697 s
-of wall time): 0.70 in every minute, the executor ticks of every robot at
-5-9 a second with no gap over 0.4 s, no tick logged late, total CPU
-1270-1430 % at load 13-31 once all six drove. Eight minutes do not show the
-twentieth: the C-SLAM peers keep growing, and `sim_trial.py` flags the
-minute that falls below.
+Nothing cheap removes 400 % of load, so the six-robot scenario is paced
+(`simulation.realtime_factor` in `configs/6robot_subt_drone.yaml`). At 0.7,
+on the integ4 build:
+
+- `simclock-verify`, 8 simulated minutes: 0.70 in every minute, the executor
+  ticks of every robot at 5-9 a second with no gap over 0.4 s, total CPU
+  1270-1430 % at load 13-31 once all six drove.
+- `fleet6-integ4-r1`, 20 minutes: 0.70 to minute 14 (0.698 in three), then
+  0.689, 0.688, 0.680, 0.679, 0.684, 0.685; no tick more than 1 s late. MGG
+  made 23 local plans per simulated second in minutes 5-15 and 31 in minutes
+  15-20 (median 133 and 157 ms). No per-container CPU was recorded.
+
+So 0.7 has no margin over twenty minutes and the scenario is set to 0.6,
+which a twenty-minute run has yet to confirm.
 
 ## Several stacks at once
 

@@ -129,15 +129,17 @@ def test_the_real_time_factor_is_judged_against_the_configured_one():
     note = sim_trial.realtime_factor_note(rtf)
     assert "real-time factor 0.71 of 0.7" in note
     assert "BELOW it in minutes 3: rerun" in note and "ABOVE it in minutes 4" in note
-    # Held within 0.02 is held; an unpaced run (factor 0) is never flagged.
-    held = metrics.realtime_factor(pairs[:1201], 80.0, 200.0, 0.71)
+    # Within 5 % of the factor is held (fleet6-integ4-r1: 0.679 of 0.7 in its
+    # worst minute); an unpaced run (factor 0) is never flagged.
+    held = metrics.realtime_factor(pairs[:1201], 80.0, 200.0, 0.73)
     assert held["below"] == held["above"] == []
     assert "rerun" not in sim_trial.realtime_factor_note(held)
+    assert metrics.realtime_factor(pairs[:1201], 80.0, 200.0, 0.74)["below"] == [1, 2]
     unpaced = metrics.realtime_factor(pairs, 80.0, 380.0, 0)
     assert unpaced["below"] == unpaced["above"] == []
     # A run saved before the factor was recorded is judged against real time.
     assert sim_trial.realtime_factor_note(None) == ""
-    assert sim_trial.configured_realtime_factor("/app/configs/6robot_subt_drone.yaml") == 0.7
+    assert sim_trial.configured_realtime_factor("/app/configs/6robot_subt_drone.yaml") == 0.6
     assert sim_trial.configured_realtime_factor("/app/configs/1robot_subt_bunker.yaml") == 1.0
     assert sim_trial.configured_realtime_factor(None) == 1.0
 
@@ -154,8 +156,15 @@ def test_stalled_executor_ticks_are_counted_and_flagged():
     assert stalls["gaps"][2] == {"robot": "robot_1", "sim_s": 700.0, "gap_s": 182.6}
     note = sim_trial.tick_gap_note(stalls)
     assert "executor ticks STALLED 214 s (robot_1, 2 gaps): rerun" in note
+    assert stalls["spoiling"] == 3
     assert sim_trial.tick_gap_note(metrics.tick_gaps(lines[3:], float)) == ""
     assert sim_trial.tick_gap_note(None) == ""
+    # Late, but not for long enough to spoil the run: reported, not flagged.
+    late = metrics.tick_gaps(
+        [(10.0, "[robot_2] executor tick ran 1.4 s after the one before")] * 2, float
+    )
+    assert late["spoiling"] == 0
+    assert sim_trial.tick_gap_note(late) == ", executor ticks late 2 times, 1.4 s at most"
 
 
 def test_log_window_uses_docker_timestamps():

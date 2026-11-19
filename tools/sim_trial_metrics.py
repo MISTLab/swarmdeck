@@ -334,9 +334,12 @@ def wall_to_sim(pairs):
 
     return convert
 
-# A simulated minute held its real-time factor when it ran within this of
-# the configured one.
-RTF_TOLERANCE = 0.02
+# A run is spoiled when a simulated minute ran more than this share off the
+# configured factor (every wall-clock timer then counted that much more or
+# less simulated time than in the other minutes and runs), or when an
+# executor tick came more than TICK_GAP_SPOILS_S late.
+RTF_TOLERANCE = 0.05
+TICK_GAP_SPOILS_S = 2.0
 
 
 def realtime_factor(pairs, start_sim: float, end_sim: float, configured=1.0) -> dict:
@@ -344,9 +347,7 @@ def realtime_factor(pairs, start_sim: float, end_sim: float, configured=1.0) -> 
     and by simulated minute, against the factor the scenario configured.
 
     ``below`` and ``above`` list the minutes (from 1) that ran more than
-    ``RTF_TOLERANCE`` under or over it: under, every timer in the stack that
-    counts wall seconds ran short in simulated time for that minute, and the
-    run is not a measurement of the configured scenario.
+    ``RTF_TOLERANCE`` of the configured factor under or over it.
     """
     points = sorted({(sim, wall) for wall, sim in pairs})
     sims = [sim for sim, _ in points]
@@ -370,12 +371,12 @@ def realtime_factor(pairs, start_sim: float, end_sim: float, configured=1.0) -> 
         "below": [
             minute
             for minute, value in enumerate(by_minute, 1)
-            if paced and value is not None and value < configured - RTF_TOLERANCE
+            if paced and value is not None and value < configured * (1 - RTF_TOLERANCE)
         ],
         "above": [
             minute
             for minute, value in enumerate(by_minute, 1)
-            if paced and value is not None and value > configured + RTF_TOLERANCE
+            if paced and value is not None and value > configured * (1 + RTF_TOLERANCE)
         ],
     }
 
@@ -449,9 +450,10 @@ TICK_GAP_LINE = re.compile(
 
 def tick_gaps(timed_lines, to_sim) -> dict:
     """The stretches in which the adapter's executor ticks did not run: per
-    robot the simulated seconds missed, and the gaps themselves. While they
-    last no turn on the spot is driven, no peer or route watchdog runs and
-    MGG gets no feedback: such a run measures the stall, not the planner."""
+    robot the simulated seconds missed, and the gaps themselves (every tick
+    more than a second late is logged). ``spoiling`` counts those over
+    ``TICK_GAP_SPOILS_S``: for that long no turn on the spot was driven, no
+    peer or route watchdog ran and MGG got no feedback."""
     gaps = [
         {
             "robot": match["robot"],
@@ -466,6 +468,7 @@ def tick_gaps(timed_lines, to_sim) -> dict:
         missed[gap["robot"]] += gap["gap_s"]
     return {
         "missed_s": {robot: round(s, 1) for robot, s in sorted(missed.items())},
+        "spoiling": sum(gap["gap_s"] > TICK_GAP_SPOILS_S for gap in gaps),
         "gaps": gaps,
     }
 

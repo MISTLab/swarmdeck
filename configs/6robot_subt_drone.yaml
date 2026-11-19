@@ -87,10 +87,12 @@ simulation:
   # threads; measured 2026-11-17: MGG 540-720 %, C-SLAM 400-610 %, sim 230 %,
   # mapping 100 %, ARGoS 90 % of a core, 1440-1740 % in all at load 20-25),
   # and the simulation then ran at 0.73-0.98 of real time, a different
-  # factor every minute. Held at 0.7 every minute is the same scenario: a
-  # timer that counts wall seconds counts 0.7 simulated seconds for each
+  # factor every minute. Paced at 0.7 it held 0.70 for eight minutes but
+  # 0.68-0.69 from minute 15 of twenty (fleet6-integ4-r1): no margin. 0.6
+  # leaves about a tenth; a twenty-minute run at 0.6 has not been made yet.
+  # A timer that counts wall seconds counts 0.6 simulated seconds for each
   # (docs/operations/simulation-performance.md lists them).
-  realtime_factor: 0.7
+  realtime_factor: 0.6
   # Unlimited range, no bandwidth cap: this scenario measures planning, not
   # comms.
   mesh:

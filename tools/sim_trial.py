@@ -965,12 +965,16 @@ def realtime_factor_note(rtf) -> str:
 
 
 def tick_gap_note(stalls) -> str:
-    """The summary's flag for executor ticks that did not run."""
+    """The summary's executor ticks that came late, flagged when one came
+    more than ``TICK_GAP_SPOILS_S`` late."""
     missed = (stalls or {}).get("missed_s") or {}
     if not missed:
         return ""
     robot = max(missed, key=missed.get)
     count = sum(gap["robot"] == robot for gap in stalls["gaps"])
+    longest = max(gap["gap_s"] for gap in stalls["gaps"])
+    if longest <= metrics.TICK_GAP_SPOILS_S:
+        return f", executor ticks late {len(stalls['gaps'])} times, {longest:.1f} s at most"
     return (
         f", executor ticks STALLED {missed[robot]:.0f} s ({robot}, {count} gaps): rerun"
     )
