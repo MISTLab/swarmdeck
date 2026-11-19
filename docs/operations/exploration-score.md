@@ -186,9 +186,10 @@ python3 tools/sim_trial.py run --scenario configs/6robot_subt_drone.yaml \
   the path ratio), blocked seconds (until its navigation ended: parked in
   its slot beside another robot is not blocked) and peer yields, the navigation status it
   ended with and when it reported it, and the navigation failure it last
-  reported if it did not arrive. The odometry drifts, so the end error is
-  given three ways: by ground truth, by the robot's own belief, and how far
-  from the true start pose its map placed the home keyframe. The phase ends
+  reported if it did not arrive. The end error is given three ways: by
+  ground truth, by the robot's own belief (its distance to its Home goal,
+  the home keyframe as its map placed it), and how far from the true start
+  pose that keyframe lay. The phase ends
   when every robot is home, when every ground robot still away has reported
   its navigation succeeded or failed for 15 s, or at the timeout.
 - Home bench: `python3 tools/subt_home_bench.py run` sends one robot home

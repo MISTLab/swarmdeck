@@ -455,7 +455,7 @@ def test_a_fleet_run_is_scored_over_its_exploration_window(tmp_path):
 
 
 def test_home_reports_the_robots_belief_beside_the_ground_truth(tmp_path):
-    """robot_0 is home by ground truth but believes it stands 1.2 m off; its
+    """robot_0 is home by ground truth, 1.2 m from its odometry origin; its
     map places the home keyframe 0.5 m from the true start pose. Its trail
     home runs back to its first sample, 40 m of drive before the origin."""
     (tmp_path / "home.json").write_text(
@@ -490,8 +490,9 @@ def test_home_reports_the_robots_belief_beside_the_ground_truth(tmp_path):
     recording = recording._replace(approach={"robot_0": approach})
     row = score.score_home(tmp_path, recording)["robots"]["robot_0"]
     assert row["reached"] and row["end_distance_m"] == pytest.approx(0.0, abs=0.05)
-    assert row["belief_end_m"] == pytest.approx(1.2)
-    assert row["keyframe_end_m"] == pytest.approx(0.5)
+    # its belief is its distance to the goal it was given, the home keyframe
+    assert row["belief_end_m"] == pytest.approx(0.5)
+    assert row["odometry_end_m"] == pytest.approx(1.2)
     assert row["keyframe_error_m"] == pytest.approx(0.5, abs=0.05)
     assert (row["reported"], row["reported_s"]) == ("succeeded", 102.0)
     assert row["trail_m"] == pytest.approx(140.0, abs=1.5)
@@ -499,6 +500,36 @@ def test_home_reports_the_robots_belief_beside_the_ground_truth(tmp_path):
     assert row["path_ratio"] == pytest.approx(100.0 / 140.0, abs=0.03)
     # no belief without the fields
     assert score.belief({}, (0.0, 0.0, 0.0))["belief_end_m"] is None
+
+
+def test_the_keyframe_error_of_a_turning_robot_is_read_at_its_states_time(tmp_path):
+    """g15-cap1 robot_0 (2026-11-19): 88 m from home and turning when the
+    phase ended, with its home keyframe 0.1 m from its odometry origin; its
+    last state, a second older than the last track sample, was paired with
+    that sample's heading and the keyframe read 22.95 m off. Here robot_1
+    stands 30 m out with exact odometry and turns 0.3 rad/s to the end."""
+    (tmp_path / "home.json").write_text(
+        json.dumps({"command_sim_s": 1130.0, "end_sim_s": 1260.0, "ended": "timeout"})
+    )
+    recording = home_recording()
+    track = recording.tracks["robot_1"]
+    turning = track[:, 0] >= 255.0
+    track[turning, 4] = 0.3 * (track[turning, 0] - 255.0)
+    x, y, yaw = track[np.searchsorted(track[:, 0], 259.0), [1, 2, 4]]
+    state = {
+        "sim_s": 1259.0,
+        "robot_id": "robot_1",
+        "nav_status": "active",
+        "navigation_transform": {"x": 0.0, "y": LANE_Y + 4, "yaw": 0.0},
+        "home_pose": {"x": 0.0, "y": 0.0, "yaw": 0.0},
+        "pose": {"x": float(x), "y": float(y), "yaw": float(yaw)},
+        "live_mapping": {"home": {"T_navigation_home": np.eye(4).tolist()}},
+    }
+    (tmp_path / "robot_states.jsonl").write_text(json.dumps(state) + "\n")
+    row = score.score_home(tmp_path, recording)["robots"]["robot_1"]
+    assert row["end_distance_m"] == pytest.approx(30.0, abs=0.2)
+    assert row["belief_end_m"] == pytest.approx(30.0, abs=0.2)
+    assert row["keyframe_error_m"] == pytest.approx(0.0, abs=0.05)
 
 
 def test_a_robot_parked_at_home_beside_another_is_not_blocked(tmp_path):
