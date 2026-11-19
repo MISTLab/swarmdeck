@@ -140,14 +140,20 @@ def generate_launch_description():
     inter_robot_overrides = (
         {} if inter_robot_closures else {"frontend.inter_robot_loop_closure_budget": 0}
     )
-    # Simulation drift is measured; hardware keeps the YAML's 0.10 until
-    # qualified. ROS simulated time alone may mean a hardware bag replay.
+    # A simulated closure may disagree with the odometry between its two
+    # keyframes by 1 m, by 0.5 % of the path between them beyond 200 m, and
+    # never by more than 3 m (the gate takes 5 sigma). Derived from the
+    # scenarios' stated drift (simulation.odometry_drift_percent 0.2): its
+    # 99th percentile is 0.28 m under 200 m of path, 1.56 m at 300-400 m,
+    # 2.9 m at 800-1000 m; the slides seen are 1.1-2.6 m at 4-250 m of path,
+    # the tunnel-tile aliases 5 m and more. Hardware keeps the YAML's 0.10
+    # until qualified. ROS simulated time alone may mean a hardware bag replay.
     # See docs/operations/known-issues.md#folded-c-slam-maps-in-repetitive-tunnels.
     odometry_overrides = (
         {
             "frontend.registration_odom_translation_floor_m": 0.2,
-            "frontend.registration_odom_translation_sigma_per_m": 0.002,
-            "frontend.registration_odom_max_translation_error_m": 1.0,
+            "frontend.registration_odom_translation_sigma_per_m": 0.001,
+            "frontend.registration_odom_max_translation_error_m": 3.0,
         }
         if capture_provider == "simulation"
         else {}

@@ -81,7 +81,7 @@ def test_blank_compose_camera_values_use_namespace_defaults(monkeypatch, tmp_pat
 @pytest.mark.parametrize(
     "provider,sim_time,expected_sigma",
     [
-        ("simulation", "true", 0.002),
+        ("simulation", "true", 0.001),
         ("superodometry", "false", 0.10),
         ("fast_livo2", "false", 0.10),
         ("unknown", "false", 0.10),
@@ -122,7 +122,7 @@ def test_cslam_translation_gate_is_tighter_only_for_simulation(
         floor = overrides.get("frontend.registration_odom_translation_floor_m", 0.25)
         cap = overrides.get("frontend.registration_odom_max_translation_error_m", 0.0)
         assert floor == (0.2 if provider == "simulation" else 0.25)
-        assert cap == (1.0 if provider == "simulation" else 0.0)
+        assert cap == (3.0 if provider == "simulation" else 0.0)
 
 
 def test_each_peer_start_claims_fresh_persisted_run(monkeypatch, tmp_path):

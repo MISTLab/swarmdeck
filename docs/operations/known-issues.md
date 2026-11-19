@@ -104,6 +104,22 @@ rejected by the rotation cap; the older 1548→1359 translational alias
 (12.7 m over 83.8 m) is now outside the simulation path envelope but remains
 inside the hardware envelope.
 
+Since 2026-11-19 the simulation gate is derived from the scenarios' stated
+odometry drift (`simulation.odometry_drift_percent: 0.2`) instead of the run-13
+odometry, whose only error was the simulator's growing distance scale: floor
+0.2 m, **0.001 m/m**, cap **3.0 m**, so with the gate's 5 sigma a closure may
+disagree with the odometry between its keyframes by 1 m, by 0.5 % of the path
+between them beyond 200 m, and never by more than 3 m. The stated drift,
+replayed on the installed sensor over the bench drives, puts the 99th
+percentile of a correct closure's disagreement at 0.28 m under 200 m of path,
+0.98 m at 200-300 m, 1.56 m at 300-400 m, 1.87 m at 400-600 m, 2.42 m at
+600-800 m and 2.90 m at 800-1000 m; the flat 1 m before refused 13 % of
+correct closures at 400-600 m and 54 % at 800-1000 m, the ones a robot far
+from home needs. What it must still refuse, checked against ground truth in
+three runs: slides along a tunnel of 1.1-2.6 m, all at 4-250 m of path (bound
+1.0-1.25 m there), and tile aliases of 4.96 m and more. A slide of 1-3 m
+between keyframes more than 300 m of path apart would pass; none was seen.
+
 The consumer also refuses a candidate solution if any consecutive pair of its
 own captured keyframes differs from its odometry relative pose by more than 1 m
 or 10 degrees (full 3D rotation). Rejection leaves adopted poses, stored submaps,
