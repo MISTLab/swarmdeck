@@ -226,6 +226,30 @@ def test_a_stop_cancels_a_due_relaunch_after_an_instant_swap():
     assert sup.state == LANDED
 
 
+def test_the_landing_of_an_operator_return_home_is_final():
+    """fleet6-integ6-r1: the drone flew home, landed on its pad, recharged
+    and took off again 180 s later, ending the run hovering over the pad.
+    After the operator's Return Home it stays landed."""
+    sup = supervisor(auto_relaunch=True, recharge_s=300.0)
+    t = fly(sup)
+    here = returned(sup, t)
+    t = here.now
+    sup.route_finished(here, "return_home", True, SAFE)
+    assert sup.state == LANDING
+    z = here.pose[2]
+    for _ in range(200):
+        t += 0.2
+        actions = sup.tick(inputs(t, pose=(0, 0, z, 0), armed=True))
+        z = max(GROUND, holds(actions)[0].z)
+        if Arm(False) in actions:
+            break
+    assert sup.state == LANDED
+    assert sup.telemetry(t)["auto_relaunch"] is False
+    for later in (300.0, 300.2, 600.0):
+        assert sup.tick(inputs(t + later), space_above_clear=True) == []
+    assert sup.state == LANDED and sup.battery.charge == 1.0
+
+
 def test_a_stop_on_the_pad_without_automatic_relaunch_changes_nothing():
     sup = supervisor(auto_relaunch=False, recharge_s=300.0)
     sup._machine.state = LANDED

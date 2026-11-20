@@ -9,9 +9,10 @@ drains and the return budget is checked: within `battery.return_slack_s` of
 the time needed to get home the drone stops exploring, leaves the fleet and
 flies home; at the critical level it lands where it is. An operator stop
 hovers in place; the motors are cut only on touchdown. Any stop but during
-an emergency landing also cancels the automatic relaunch: after a stop the
-drone takes off only on a new operator command, whose take-off re-enables
-it for later recharges. An operator task ("Explore here") takes
+an emergency landing also cancels the automatic relaunch, and so does the
+operator's Return Home: after either the drone takes off only on a new
+operator command, whose take-off re-enables it for later recharges. An
+operator task ("Explore here") takes
 the drone out of the fleet until it is done or ended; a stop, a landing or a
 return ends it.
 
@@ -508,7 +509,13 @@ class FlightSupervisor:
         ]
 
     def operator_return(self, inputs: FlightInputs):
-        """Return Home from the operator; the bridge runs the MGG objective."""
+        """Return Home from the operator; the bridge runs the MGG objective.
+        Its landing is final: no automatic relaunch after the recharge (the
+        drone landed on its pad in fleet6-integ6-r1, recharged and took off
+        again 180 s later, ending the run hovering)."""
+        if self.state in (FLYING, RETURNING):
+            self._relaunch_cancelled = True
+            self._relaunch_due = False
         if self.state == FLYING:
             self._resume_exploration = False
             self._holding_home = False

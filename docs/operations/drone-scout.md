@@ -1670,6 +1670,13 @@ Explore does not) starts autonomy again, and with it the automatic relaunch
 after later recharges. An emergency landing is not interrupted, and a stop
 during one cancels nothing.
 
+**Operator Return Home** (`FlightSupervisor.operator_return`) cancels the
+automatic relaunch the same way: its landing on the pad is final, and the
+drone takes off again only on a new operator take-off. (In fleet6-integ6-r1
+the drone landed home, recharged and took off again 180 s later, ending the
+run hovering over its pad.) A low-battery or blocked-exploration return
+still relaunches after the recharge.
+
 **Blocked exploration while flying** (`adapters/drone_blocked.py`,
 diag-drone3 §1.5). In run drone-3mps exploration was blocked 27 s after the
 drone's release, and the drone then hovered by the gate for 546 s until the
