@@ -377,9 +377,11 @@ its trail does not. The rules that use them, one sentence each:
 A path that only follows another robot's trail (gain 0.3 a ray instead of 1)
 is still driven, but the local planner reports it as `following another
 robot's trail: no_gain`: nothing fresh. After 1 s of that the global planner
-offers a way on (this robot's or a shared one); a frontier outside the 6–15 m
-band is offered only once the local planner has nothing at all to gain. A
-shared target ends when a ground robot's trail has come within 6 m of it.
+offers a way on of its own (Ownership; of its map or a shared one), never
+another robot's: given the robot ahead's, a follower was drawn to that robot.
+A frontier outside the 6–15 m band, or another robot's, is offered only once
+the local planner has nothing at all to gain. A shared target ends when a
+ground robot's trail has come within 6 m of it.
 
 MGG logs each ground target when it is taken, `coverage target (x, y):`
 followed by `frontier`, `frontier outside the band` or `another robot's
