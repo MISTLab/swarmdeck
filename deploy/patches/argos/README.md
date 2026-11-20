@@ -73,3 +73,28 @@ server/.venv/bin/python -m pytest -q \
 
 Configuration, fidelity trade-offs, the **tuf-only** unpaced benchmark, and
 remaining runtime qualification are in `configs/README-simspeed.md`.
+
+## Unit drift odometry
+
+`apply_unit_odometry.py` normalises the drift odometry sensor's orientation on
+every tick. The sensor composed it with each tick's ground-truth rotation and
+never normalised it; the physics engine's float32 quaternions have a squared
+norm of 1 + 2.8e-8 on average and ARGoS inverts by conjugation, so the sensor's
+norm grew, and with it every distance the odometry reported: 1.1e-5 per
+simulated second at 100 ticks a second, with no drift configured. Measured on
+12 robots of three SubT runs (2026-11-19): 2 % after 30 minutes, which put
+robots 0.8 to 2.4 m from their hangar slots after Return Home and made the
+C-SLAM gate reject the loop closures that would have corrected it.
+
+`Dockerfile.argos` applies it to the pinned fork. The first regression checks
+the patch against the pinned sources; the second replays 1000 simulated
+seconds of float32 poses through the sensor of an installed ARGoS (the
+simulator's build image; `odometry_replay.cpp`, `odometry_replay.py`) and is
+skipped elsewhere. Unpatched it reports 1.0098 of the last 100 m driven. The
+same replay, given an `orientation_drift`, measures what
+`simulation.odometry_drift_percent` means on a recorded track:
+
+```bash
+server/.venv/bin/python -m pytest -q \
+  swarmdeck_ros/src/swarmdeck_sim/test/test_argos_unit_odometry.py
+```

@@ -159,8 +159,8 @@ class TrialError(RuntimeError):
     """The trial cannot continue; the stack is still torn down."""
 
 
-def configured_realtime_factor(container_config) -> float:
-    """``simulation.realtime_factor`` of the scenario the stack runs (1 when
+def configured_simulation(container_config, key: str, default: float) -> float:
+    """``simulation.<key>`` of the scenario the stack runs (``default`` when
     it sets none, or when the config cannot be read here)."""
     try:
         import yaml
@@ -168,9 +168,9 @@ def configured_realtime_factor(container_config) -> float:
         config = yaml.safe_load(
             (REPO / "configs" / Path(str(container_config)).name).read_text()
         )
-        return float((config.get("simulation") or {}).get("realtime_factor", 1.0))
+        return float((config.get("simulation") or {}).get(key, default))
     except (ImportError, OSError, AttributeError, TypeError, ValueError):
-        return 1.0
+        return default
 
 
 # ------------------------------------------------------------ pure helpers
@@ -1160,8 +1160,12 @@ class Trial:
             **effective,
             "SWARMDECK_ODOMETRY": sim_env.get("SWARMDECK_ODOMETRY"),
             "SWARMDECK_CONFIG": sim_env.get("SWARMDECK_CONFIG"),
-            "realtime_factor": configured_realtime_factor(
-                sim_env.get("SWARMDECK_CONFIG")
+            "realtime_factor": configured_simulation(
+                sim_env.get("SWARMDECK_CONFIG"), "realtime_factor", 1.0
+            ),
+            # 0: the drift odometry dead-reckons the true motion.
+            "odometry_drift_percent": configured_simulation(
+                sim_env.get("SWARMDECK_CONFIG"), "odometry_drift_percent", 0.0
             ),
             "SWARMDECK_ROBOT_POSES": mgg_env.get("SWARMDECK_ROBOT_POSES"),
             "attach": self.args.attach,

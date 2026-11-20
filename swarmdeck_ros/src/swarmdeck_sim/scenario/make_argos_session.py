@@ -197,6 +197,27 @@ def _vec(*values: float) -> str:
     return ",".join(_fmt(v) for v in values)
 
 
+# simulation.odometry_drift_percent -> the drift sensor's orientation_drift
+# (radians of heading noise per metre moved in a tick, drawn every tick). The
+# heading then wanders as a random walk of variance orientation_drift^2 * d
+# per metre, d the metres moved in a tick, and on a straight drive of length
+# L the position error has standard deviation
+# orientation_drift * sqrt(d / 3) * L^1.5. The key states that error as a
+# percentage of L at L = 400 m for a robot moving 0.7 m/s (d = 0.007 m), the
+# ground robots' speed while moving in the fleet runs. Measured on the
+# installed sensor (deploy/patches/argos/odometry_replay.cpp) in
+# docs/operations/known-issues.md.
+ODOMETRY_DRIFT_REFERENCE_M = 400.0
+ODOMETRY_DRIFT_REFERENCE_STEP_M = 0.7 / TICKS_PER_SECOND
+
+
+def odometry_orientation_drift(percent: float) -> float:
+    """The sensor's ``orientation_drift`` for ``simulation.odometry_drift_percent``."""
+    return (percent / 100.0) * math.sqrt(
+        3.0 / (ODOMETRY_DRIFT_REFERENCE_STEP_M * ODOMETRY_DRIFT_REFERENCE_M)
+    )
+
+
 def _divider(hz: float) -> int:
     return max(1, int(round(TICKS_PER_SECOND / hz)))
 
@@ -210,6 +231,7 @@ def controller_block(
     indent: str = "    ",
     *,
     parked_lidar_divider: int = 0,
+    odometry_drift_percent: float = 0.0,
 ) -> list[str]:
     """One robot's controller, with its sensors mounted from `RobotSpec`.
 
@@ -236,6 +258,10 @@ def controller_block(
         )
     else:
         odometry_attrs = f'implementation="{spec_obj.implementation}"'
+        if spec_obj.implementation == "drift" and odometry_drift_percent > 0:
+            # Without the attribute the sensor dead-reckons the true motion.
+            drift = odometry_orientation_drift(odometry_drift_percent)
+            odometry_attrs += f' orientation_drift="{drift:.6g}"'
     lidar_z = spec.base_height + spec.lidar_z
     camera_z = spec.base_height + spec.camera_z
     vfov_deg = math.degrees(lidar.vfov)
@@ -425,7 +451,12 @@ def generate_argos_xml(
     simulation = cfg.get("simulation", {})
     if not isinstance(simulation, Mapping):
         raise ValueError("simulation must be a mapping")
-    unknown = set(simulation) - {"realtime_factor", "parked_lidar_rate", "mesh"}
+    unknown = set(simulation) - {
+        "realtime_factor",
+        "parked_lidar_rate",
+        "mesh",
+        "odometry_drift_percent",
+    }
     if unknown:
         raise ValueError(f"unknown simulation keys: {sorted(map(str, unknown))}")
     realtime_factor = simulation.get("realtime_factor", 1)
@@ -436,6 +467,13 @@ def generate_argos_xml(
         or realtime_factor < 0
     ):
         raise ValueError("simulation.realtime_factor must be finite and nonnegative")
+    odometry_drift_percent = simulation.get("odometry_drift_percent", 0)
+    if (
+        isinstance(odometry_drift_percent, bool)
+        or not isinstance(odometry_drift_percent, (int, float))
+        or not 0 <= odometry_drift_percent <= 5
+    ):
+        raise ValueError("simulation.odometry_drift_percent must be between 0 and 5")
     parked_rate = simulation.get("parked_lidar_rate")
     parked_divider = 0
     if parked_rate is not None:
@@ -517,6 +555,7 @@ def generate_argos_xml(
                 robot_lidar,
                 odom_s,
                 parked_lidar_divider=parked_divider,
+                odometry_drift_percent=odometry_drift_percent,
             )
         )
 

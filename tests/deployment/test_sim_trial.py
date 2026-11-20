@@ -139,9 +139,13 @@ def test_the_real_time_factor_is_judged_against_the_configured_one():
     assert unpaced["below"] == unpaced["above"] == []
     # A run saved before the factor was recorded is judged against real time.
     assert sim_trial.realtime_factor_note(None) == ""
-    assert sim_trial.configured_realtime_factor("/app/configs/6robot_subt_drone.yaml") == 0.6
-    assert sim_trial.configured_realtime_factor("/app/configs/1robot_subt_bunker.yaml") == 1.0
-    assert sim_trial.configured_realtime_factor(None) == 1.0
+    fleet, single = "/app/configs/6robot_subt_drone.yaml", "/app/configs/1robot_subt_bunker.yaml"
+    assert sim_trial.configured_simulation(fleet, "realtime_factor", 1.0) == 0.6
+    assert sim_trial.configured_simulation(single, "realtime_factor", 1.0) == 1.0
+    assert sim_trial.configured_simulation(None, "realtime_factor", 1.0) == 1.0
+    # the fleet scenario states its odometry drift; a scenario that does not has none
+    assert sim_trial.configured_simulation(fleet, "odometry_drift_percent", 0.0) == 0.2
+    assert sim_trial.configured_simulation(single, "odometry_drift_percent", 0.0) == 0.0
 
 
 def test_stalled_executor_ticks_are_counted_and_flagged():

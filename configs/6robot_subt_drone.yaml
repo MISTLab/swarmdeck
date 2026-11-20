@@ -83,6 +83,12 @@ recording:
   output_dir: sessions
 
 simulation:
+  # What `--odometry drift` means here: the odometry drifts as a real
+  # lidar-inertial odometry does, by about 0.2 % of the path (0.85 m measured
+  # at 400 m of the drive to the far branch). Its heading wanders as a random
+  # walk; the distance it measures is exact. Without this key the odometry
+  # is exact: the true motion from the start pose.
+  odometry_drift_percent: 0.2
   # Six driving robots need more than this machine has (i5-13600K, 20
   # threads; measured 2026-11-17: MGG 540-720 %, C-SLAM 400-610 %, sim 230 %,
   # mapping 100 %, ARGoS 90 % of a core, 1440-1740 % in all at load 20-25),

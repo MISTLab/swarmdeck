@@ -66,10 +66,9 @@ the navigation status it ended with and when it reported it, and, if it did
 not arrive, the navigation failure its adapter last reported
 (``RUN_DIR/robot_states.jsonl``). 1.0 m is half the 2 m between hangar
 slots: a robot within it is in its own slot, nearer to it than to any
-other. The odometry drifts, so the robot's own belief is reported beside the
-ground truth: how far it believed it ended from its start pose, how far from
-the home keyframe as its map then placed it, and how far that keyframe lay
-from the true start pose.
+other. The robot's own belief is reported beside the ground truth: how far
+it believed it ended from its Home goal (the home keyframe as its map then
+placed it), and how far that keyframe lay from the true start pose.
 
 Requirements: numpy; building the ground truth also needs trimesh and scipy
 (``pip install numpy scipy trimesh``). The mesh is ``--mesh`` (the .glb, or the
@@ -817,15 +816,17 @@ def reported(states, begin_sim):
 
 def belief(state, truth):
     """Where a robot believed it was when the phase ended, from its last
-    fleet ``state``, against its ground-truth ``truth`` (x, y, yaw):
-    ``belief_end_m``, how far it believed it stood from its start pose (its
-    ``home_pose`` through ``navigation_transform``, the frame its ``pose``
-    is reported in); ``keyframe_end_m``, how far from the home keyframe as
-    its map then placed it (``live_mapping.home.T_navigation_home``); and
-    ``keyframe_error_m``, how far from the true start pose that keyframe
-    lay: the robot's own offset to it, carried from its believed pose to
-    its true one. None where the state lacks the fields."""
-    result = {"belief_end_m": None, "keyframe_end_m": None, "keyframe_error_m": None}
+    fleet ``state``, against its ground-truth pose ``truth`` (x, y, yaw from
+    its start pose) at that state's time: ``belief_end_m``, how far it
+    believed it stood from its Home goal, the home keyframe as its map then
+    placed it (``live_mapping.home.T_navigation_home``; its start pose in
+    its own odometry frame while it has no map); ``odometry_end_m``, how far
+    from that start pose (``home_pose`` through ``navigation_transform``,
+    the frame its ``pose`` is reported in); and ``keyframe_error_m``, how far
+    from the true start pose that keyframe lay: the robot's own offset to it,
+    carried from its believed pose to its true one. None where the state
+    lacks the fields."""
+    result = {"belief_end_m": None, "odometry_end_m": None, "keyframe_error_m": None}
     try:
         pose, frame = state["pose"], state["navigation_transform"]
         px, py, pyaw = float(pose["x"]), float(pose["y"]), float(pose["yaw"])
@@ -840,13 +841,14 @@ def belief(state, truth):
     home = state.get("home_pose") or {}
     if "x" in home and "y" in home:
         hx, hy = placed(float(home["x"]), float(home["y"]))
-        result["belief_end_m"] = round(math.hypot(px - hx, py - hy), 2)
+        result["odometry_end_m"] = round(math.hypot(px - hx, py - hy), 2)
+        result["belief_end_m"] = result["odometry_end_m"]
     try:
         keyframe = state["live_mapping"]["home"]["T_navigation_home"]
         kx, ky = placed(float(keyframe[0][3]), float(keyframe[1][3]))
     except (KeyError, TypeError, ValueError, IndexError):
         return result
-    result["keyframe_end_m"] = round(math.hypot(px - kx, py - ky), 2)
+    result["belief_end_m"] = round(math.hypot(px - kx, py - ky), 2)
     turn = truth[2] - pyaw
     ct, st = math.cos(turn), math.sin(turn)
     dx, dy = kx - px, ky - py
@@ -898,6 +900,11 @@ def score_home(run: Path, recording):
         counts = None if peer_stops is None else peer_stops.get(robot, {})
         history = states.get(robot) or []
         status, reported_s = reported(history, float(phase["command_sim_s"]))
+        # The truth beside a state is the truth at that state's time: a robot
+        # turning 88 m out read 23 m of keyframe error from a second's lag.
+        last = history[-1] if history else {}
+        stamp = float(last.get("sim_s", phase["end_sim_s"])) - recording.t0
+        at = track[min(int(np.searchsorted(track[:, 0], stamp)), len(track) - 1)]
         # Blocked on the way only: a robot whose navigation has ended is
         # parked, in a hangar slot 2 m from its neighbour's.
         on_the_way = track if reported_s is None else track[track[:, 0] <= begin + reported_s]
@@ -913,10 +920,7 @@ def score_home(run: Path, recording):
             "bound_s": round(bound, 1),
             "in_time": reached and time_s <= bound,
             "end_distance_m": round(float(gap[-1]), 2),
-            **belief(
-                history[-1] if history else {},
-                (track[-1, 1] - hx, track[-1, 2] - hy, track[-1, 4]),
-            ),
+            **belief(last, (at[1] - hx, at[2] - hy, at[4])),
             "driven_m": round(driven, 1),
             "straight_m": round(math.dist(before[-1, 1:3], (hx, hy)), 1),
             "trail_m": round(trail, 1),

@@ -59,6 +59,13 @@ def test_every_robot_runs_drift_odometry_over_an_unlimited_mesh(config):
     assert (mesh["range"], mesh["cap_bandwidth"]) == ("unlimited", False)
 
 
+def test_the_odometry_drifts_by_a_stated_size(config):
+    """Without the key the simulated odometry is the true motion from the
+    start pose, and a fleet run says nothing about drift."""
+    assert config["fleet"]["odometry"] == "drift"
+    assert config["simulation"]["odometry_drift_percent"] == 0.2
+
+
 def test_the_simulation_is_paced_below_real_time(config):
     # 0.7 fell to 0.68 late in a twenty-minute run with six robots driving
     # (fleet6-integ4-r1, 2026-11-17); sim_trial flags a run 5 % below.
