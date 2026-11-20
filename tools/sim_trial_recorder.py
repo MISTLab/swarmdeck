@@ -57,6 +57,7 @@ GROUND_REPLAY_TOPICS = (
     "odom",
     "mgg/global_guidance",
     "mgg/no_go_zones",
+    "mgg/local_planner/peer_positions",
     "mgg/local_planner/local_path_feedback",
     "mgg/local_planner/local_path",
     "mgg/local_planner/local_path_invalidation",

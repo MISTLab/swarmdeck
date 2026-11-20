@@ -1041,6 +1041,23 @@ critic yet.
   (`fleet6-base-r1`, 2026-11-14; MGG test
   `BacksOutBesideAWallWhicheverWayTheMapIsTurned`). The single-robot spot
   configs spawn facing along that passage, so they did not show it.
+  The whole physical body is also swept, against everything occupied but the
+  cells where the body, when it drove there, met what the map then held; on
+  its own track (the way back) the whole body is swept at the heading it drove
+  there, not turned along the segment: turned along a 6 cm first segment
+  where the robot had slid sideways, a tilted Bunker's body lay across SubT's
+  crosswise passage and its way back was refused for 995 s
+  (`fleet6-integ9-r1`, 2026-11-20; MGG test
+  `ItsWayBackIsCheckedAtTheHeadingItDroveThere`).
+- **Other robots' bodies in the local map:** returns that fell inside another
+  robot's reported body (within 1.1 m of the position SwarmDeck's peer
+  coordination reports at 5 Hz on `/<robot>/mgg/local_planner/peer_positions`,
+  from 0.1 m under its base up) are kept while it stands there and forgotten
+  (unknown, for the next scans to see) once it has moved more than a body
+  length away. A ray passing over a body's top never clears it: the last
+  robot out of the hangar kept the faces of the four that had stood before it
+  as walls across its way (`fleet6-integ9-r1`, 2026-11-20; MGG test
+  `AReportedBodyIsKeptWhileItStandsAndForgottenOnceItHasMovedOn`).
 - **Boxed in:** a completed local search that admits no edge out of where the
   robot stands reports `boxed_in` (status reason `…: boxed_in`, `local_plan`
   event `blocked_cause`), whatever the robot was looking for. It used to
