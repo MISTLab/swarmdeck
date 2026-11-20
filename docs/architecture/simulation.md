@@ -311,7 +311,9 @@ robot pitches onto the ramp.
 
 The adapter's tilt guard (`adapters/tilt_guard.py`) fails a route recoverably
 past `tilt_limit_deg`: bounded replans, then blocked if movement keeps failing.
-Past `tilt_terminal_deg` it stops exploration immediately for the operator.
+Past `tilt_terminal_deg` it stops exploration immediately for the operator,
+and a route (Home, Navigate) asked of a ground robot already standing there is
+refused at once with the guard's tilt reason (`LocalPathExecutor.begin`).
 The rising-tilt rule (10 degrees within 3 s without moving 0.1 m, recoverable)
 is off unless a platform's config sets `tilt_rise_deg`, as the ROS hardware
 configs do: a Bunker's tracks pivot over a ramp's crest 14 degrees in 0.2 s,

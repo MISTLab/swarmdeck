@@ -39,6 +39,7 @@ from adapters.wedge_sites import AERIAL_ROBOT_TYPES
 from adapters.local_motion_fence import bridge_local_fence
 from adapters.local_path import BREAK, START, LocalPathSplicer, local_path
 from adapters.seen_clock import MAX_STEP_S, SeenClock
+from adapters.tilt_guard import bridge_tilt_guard
 
 # MGG's turns on the spot, driven here: Nav2's goal checker ignores heading
 # (yaw_goal_tolerance 3.2), so it would call one reached at once. The
@@ -287,6 +288,20 @@ class LocalPathExecutor:
                 raise ValueError("invalid goal tolerance")
             if self.active:
                 self.end("superseded")
+            # A ground robot standing past the terminal tilt is refused a
+            # route at once, with the tilt as its reason: MGG has no path for
+            # it, and Home failed 11 s later as "no way on: no_goal" (SubT,
+            # h3-g15-a1 robot_2 at 35 degrees of roll, 2026-11-19).
+            sample = getattr(self.bridge, "_attitude_sample", None)
+            if (
+                mode == "FOLLOW_ROUTE"
+                and ground_robot(self.bridge)
+                and callable(sample)
+            ):
+                refusal = bridge_tilt_guard(self.bridge).terminal_reason(sample())
+                if refusal is not None:
+                    self.reason = refusal
+                    return None
             self.mode, self.generation = mode, generation
             config = (self.bridge.cfg or {}).get(
                 "planning" if mode == "FOLLOW_ROUTE" else "exploration"

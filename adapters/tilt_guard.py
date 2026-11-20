@@ -150,6 +150,19 @@ class TiltGuard:
         self._history: deque[tuple[float, AttitudeSample]] = deque()
         self._fired = False
 
+    def terminal_reason(self, sample: AttitudeSample | None) -> str | None:
+        """The guard's terminal failure when ``sample`` stands past the
+        terminal limit, whatever goal there is; otherwise None."""
+        if sample is None or not self.enabled or self.terminal <= 0:
+            return None
+        tilt = sample.tilt
+        if not (math.isfinite(tilt) and tilt > self.terminal):
+            return None
+        return (
+            f"tilt {math.degrees(tilt):.0f}° exceeds the "
+            f"{math.degrees(self.terminal):.0f}° terminal limit ({_attitude_text(sample)})"
+        )[:REASON_LIMIT]
+
     def observe(self, now: float, sample: AttitudeSample | None, goal) -> str | None:
         """Record one sample for ``goal``; return the failure reason once."""
         if not self.enabled or goal is None:
@@ -167,12 +180,10 @@ class TiltGuard:
         while history and now - history[0][0] > self.window_s:
             history.popleft()
         history.append((now, sample))
-        if self.terminal > 0 and tilt > self.terminal:
+        terminal = self.terminal_reason(sample)
+        if terminal is not None:
             self._fired = True
-            return (
-                f"tilt {math.degrees(tilt):.0f}° exceeds the "
-                f"{math.degrees(self.terminal):.0f}° terminal limit ({_attitude_text(sample)})"
-            )[:REASON_LIMIT]
+            return terminal
         if tilt > self.limit:
             self._fired = True
             text = (

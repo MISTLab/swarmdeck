@@ -1577,3 +1577,27 @@ def test_a_route_is_continued_to_a_goal_the_map_moved(local_rig):
     executor.end("test")
     begin(local_rig, "EXPLORE")
     assert not executor.retarget({"x": 7.0, "y": 0.5, "frame_id": "map"})
+
+
+def test_a_route_asked_past_the_terminal_tilt_is_refused_at_once(local_rig):
+    """h3-g15-a1 robot_2 (SubT, 2026-11-19) stood at 35 degrees of roll when
+    Home was asked: MGG had no path for it, and Home failed 11 s later as
+    'no way on for 10 s: ... no_goal', the tilt unsaid."""
+    from adapters.tilt_guard import AttitudeSample
+
+    bridge, executor, clients = local_rig
+    tipped = AttitudeSample(0.0, 0.0, math.radians(-35.4), math.radians(-4.0))
+    bridge._attitude_sample = Mock(return_value=tipped)
+    goal = {"x": 8.0, "y": 0.0, "frame_id": "map"}
+    assert executor.begin("FOLLOW_ROUTE", 3, goal=goal, tolerance_m=0.3) is None
+    assert not executor.active
+    assert executor.reason == (
+        "tilt 36° exceeds the 30° terminal limit (roll -35°, pitch -4°)"
+    )
+    assert not any(c.call_async.called for c in clients)  # nothing asked of MGG
+    # Up to the terminal limit, the route begins (the guard handles the rest).
+    bridge._attitude_sample.return_value = AttitudeSample(
+        0.0, 0.0, math.radians(28.0), 0.0
+    )
+    assert executor.begin("FOLLOW_ROUTE", 3, goal=goal, tolerance_m=0.3)
+    assert executor.active
