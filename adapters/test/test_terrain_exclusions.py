@@ -59,7 +59,7 @@ def fleet(monkeypatch):
             lambda bridge, authority=authority: NS(current=lambda: authority),
         )
         zones = TerrainExclusions(bridge, {})
-        zones.clock = zones.wall_clock = lambda: now[0]
+        zones.now = lambda: now[0]
         robots.append((zones, sent, warnings, authority))
     return now, robots
 
@@ -83,6 +83,37 @@ def test_trip_reaches_both_robots_in_their_own_frames_and_retains_height(fleet):
     a[0].tick()
     b[0].tick()
     assert a[1][-1][1].poses == b[1][-1][1].poses == []
+
+
+def test_a_zone_lasts_its_ttl_in_simulated_seconds_at_a_paced_clock(fleet, monkeypatch):
+    """fleet6-integ7-r2 robot_1 (RTF 0.6): its trip zone, counted in wall
+    seconds, lasted from sim 626 to 986, 360 simulated seconds."""
+    from adapters import terrain_exclusions as te
+
+    _, (a, _b) = fleet
+    zones, sent = a[0], a[1]
+    del zones.now  # the adapter's own clock: SeenClock on the node clock
+    sim, wall = [500.0], [1000.0]
+    zones.bridge.node.get_clock = lambda: NS(now=lambda: NS(nanoseconds=round(sim[0] * 1e9)))
+    monkeypatch.setattr(te.time, "time", lambda: wall[0])
+    monkeypatch.setattr(te.time, "monotonic", lambda: wall[0])
+
+    def run(seconds):  # 0.2 s executor ticks, paced at 0.6
+        for _ in range(round(seconds / 0.2)):
+            sim[0] += 0.2
+            wall[0] += 0.2 / 0.6
+            zones.tick()
+
+    def published():
+        return next(m for t, m, _ in reversed(sent) if t.endswith("/mgg/no_go_zones")).poses
+
+    zones.tick()
+    assert zones.record_trip()
+    run(te.TTL_S - 1.0)
+    assert published(), "expired before its simulated TTL"
+    assert zones.own_zone_expiries(1.0, 2.0) == [pytest.approx(1.0)]
+    run(2.0)
+    assert published() == []
 
 
 def test_a_drone_gets_no_terrain_zone(fleet):

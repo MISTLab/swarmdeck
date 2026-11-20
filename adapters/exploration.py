@@ -1084,8 +1084,10 @@ class MggExploration:
                 or self._operator_generation() != operator_generation
             ):
                 return  # Something else has the robot now.
+            # On the trip zones' own clock (seen simulated seconds); a wedge
+            # exclusion's monotonic seconds then restart no earlier than due.
             self.zone_restart = (
-                time.monotonic() + delay,
+                self.terrain_exclusions.now() + delay,
                 goal_generation,
                 operator_generation,
             )
@@ -1106,7 +1108,7 @@ class MggExploration:
         ):
             self.zone_restart = None  # Something else has the robot now.
             return
-        if now < due or any(
+        if self.terrain_exclusions.now() < due or any(
             future is not None and not future.done()
             for future in (self.pending, self.pending_stop)
         ):

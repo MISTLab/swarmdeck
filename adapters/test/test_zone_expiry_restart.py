@@ -33,6 +33,7 @@ def _rig(monkeypatch, now, robot_type="bunker", trip=(420.0,), wedge=()):
     monkeypatch.setattr(time, "monotonic", lambda: now[0])
     bridge._route_progress_pose = lambda _frame: {"x": 22.9, "y": -40.4, "z": -4.8}
     explorer.terrain_exclusions.own_zone_expiries.return_value = list(trip)
+    explorer.terrain_exclusions.now = lambda: now[0]  # the zones' seen clock
     explorer.scouting_exclusions = Mock()
     explorer.scouting_exclusions.expiries_near.return_value = list(wedge)
     _start_with_path(explorer)

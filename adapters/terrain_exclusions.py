@@ -13,9 +13,16 @@ from adapters.mapping_authority import (
     planning_frame,
     shared_subscription,
 )
+from adapters.local_motion_fence import ros_clock_seconds
 from adapters.peer_coordination import deployment_transform
+from adapters.seen_clock import SeenClock
 from adapters.wedge_sites import AERIAL_ROBOT_TYPES
 
+# A zone's life, in the simulated seconds the adapter saw pass (SeenClock on
+# the node clock): counted in wall seconds, a run paced at 0.6 kept it 360
+# simulated seconds (fleet6-integ7-r2 robot_1's trip zone, sim 626 to 986).
+# Zones are sent with the seconds they have left, and every adapter counts
+# them down on its own clock.
 TTL_S = 600.0
 # A trip within this distance (metres, 3-D, in the shared frame) of an active
 # zone from any robot adds none: run 9 added a copy of (16.49, -62.04) on every
@@ -70,7 +77,7 @@ class TerrainExclusions:
             reach if math.isfinite(reach) and reach > 0.0 else DEFAULT_NO_GO_REACH_M
         )
         self.pose_type, self.array_type, self.string_type = Pose, PoseArray, String
-        self.clock, self.wall_clock = time.monotonic, time.time
+        self.seen = SeenClock()
         self.sources = {}
         self.projected = {}
         self.local = []
@@ -158,7 +165,7 @@ class TerrainExclusions:
             {
                 "frame": frame,
                 "center": center[:3].tolist(),
-                "expires": self.wall_clock() + TTL_S,
+                "expires": self.now() + TTL_S,
             }
         )
         self._publish_local(raw)
@@ -189,20 +196,20 @@ class TerrainExclusions:
         )
 
     def own_zone_expiries(self, x, y):
-        """Seconds left on each of this robot's own zones in force that
+        """Seen simulated seconds left on each of this robot's own zones in force that
         (x, y), planning frame, stands within ``no_go_reach_m`` of."""
         context = self._transform()
         if context is None:
             return []
         _raw, frame, transform = context
-        wall = self.wall_clock()
+        now = self.now()
         expiries = []
         for zone in self.local:
-            if zone["frame"] != frame or zone["expires"] <= wall:
+            if zone["frame"] != frame or zone["expires"] <= now:
                 continue
             centre = np.linalg.solve(transform, np.array([*zone["center"], 1.0]))
             if math.hypot(x - centre[0], y - centre[1]) <= self.no_go_reach_m:
-                expiries.append(zone["expires"] - wall)
+                expiries.append(zone["expires"] - now)
         return expiries
 
     def _near_active_zone(self, frame, center):
@@ -211,11 +218,11 @@ class TerrainExclusions:
 
     def _nearest_active_zone(self, frame, center):
         """The nearest active centre in ``frame`` within DUPLICATE_ZONE_M, or None."""
-        now, wall = self.clock(), self.wall_clock()
+        now = self.now()
         candidates = [
             z["center"]
             for z in self.local
-            if z["frame"] == frame and z["expires"] > wall
+            if z["frame"] == frame and z["expires"] > now
         ]
         for mission, zones in self.sources.values():
             if mission == self.mission:
@@ -229,11 +236,20 @@ class TerrainExclusions:
         ]
         return min(near)[1] if near else None
 
+    def now(self):
+        """Seen simulated seconds (the node clock; monotonic without one)."""
+        clock = ros_clock_seconds(self.bridge.node)
+        return self.seen.read(time.monotonic() if clock is None else clock)
+
     def _publish_local(self, raw):
+        now = self.now()
         payload = {
             "mission_id": raw["mission_id"],
             "robot_id": self.bridge.id,
-            "zones": self.local,
+            "zones": [
+                {"frame": z["frame"], "center": z["center"], "ttl_s": z["expires"] - now}
+                for z in self.local
+            ],
         }
         message = self.string_type(data=json.dumps(payload, allow_nan=False))
         self.fleet_publisher.publish(message)
@@ -247,20 +263,29 @@ class TerrainExclusions:
             robot, mission = value["robot_id"], value["mission_id"]
             if not isinstance(robot, str) or not isinstance(mission, str):
                 return
+            # A zone already known keeps its expiry: a retained report
+            # replayed later must not restart its TTL.
+            known = {
+                (frame, center): expiry
+                for frame, center, expiry in self.sources.get(robot, (None, []))[1]
+            }
             zones = []
             for zone in value["zones"]:
                 center = tuple(float(v) for v in zone["center"])
-                expiry = float(zone["expires"])
+                ttl = float(zone["ttl_s"])
                 if len(center) != 3 or not all(
-                    math.isfinite(v) for v in (*center, expiry)
+                    math.isfinite(v) for v in (*center, ttl)
                 ):
                     return
                 frame = zone["frame"]
                 if not isinstance(frame, str):
                     return
-                remaining = min(TTL_S, expiry - self.wall_clock())
+                remaining = min(TTL_S, ttl)
                 if remaining > 0:
-                    zones.append((frame, center, self.clock() + remaining))
+                    expiry = self.now() + remaining
+                    zones.append(
+                        (frame, center, min(known.get((frame, center), expiry), expiry))
+                    )
             self.sources[robot] = (mission, zones)
             self.tick()
         except (KeyError, TypeError, ValueError, OverflowError):
@@ -269,14 +294,14 @@ class TerrainExclusions:
     def tick(self):
         self.pads.tick()
         context = self._transform()
-        active_local = [z for z in self.local if z["expires"] > self.wall_clock()]
+        active_local = [z for z in self.local if z["expires"] > self.now()]
         if len(active_local) != len(self.local):
             self.local = active_local
             if context is not None:
                 self._publish_local(context[0])
         centers, projected_now = [], {}
         for robot, (mission, zones) in list(self.sources.items()):
-            zones = [z for z in zones if z[2] > self.clock()]
+            zones = [z for z in zones if z[2] > self.now()]
             if not zones or (
                 context is not None
                 and (
