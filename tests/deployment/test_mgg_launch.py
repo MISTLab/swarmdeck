@@ -801,25 +801,29 @@ def test_sim_planners_have_no_peer_disc_and_nothing_sized_from_one(
         )
 
 
-def test_sim_cell_rise_is_enabled_only_where_it_keeps_the_ramps(
+def test_sim_wheeled_and_tracked_robots_never_plan_over_a_rise_they_cannot_climb(
     launch_module, monkeypatch, tmp_path
 ):
     fleet_module = load_fleet_launch(monkeypatch, tmp_path, "mgg_cell_rise")
-    # The Scout's and the Bunker's would close parts of the SubT ramps (their
-    # mapped cells step 0.14-0.16 m), so they are off (gate-terrain review r0
-    # and the ramp replay).
-    assert fleet_module.MAX_FOOTPRINT_CELL_RISE_M == {
-        "scout_mini": 0.0,
-        "bunker": 0.0,
-        "spot": 0.25,
+    from swarmdeck_sim.scenario.spawn_fleet import robot_spec
+
+    # Per 0.2 m map cell: what the steepest admitted grade (27 degrees) rises
+    # plus the 0.05 m step the body climbs. fleet6-integ4-r1's Scout tipped
+    # on a rock whose edge cells rose 0.15-0.16 m over the floor's; the
+    # recorded Bunker ramp and rubble maps keep their ways at this value
+    # (lane fleettip-20261118).
+    rise = {
+        platform: fleet_module.max_footprint_cell_rise_m(platform, robot_spec(platform))
+        for platform in ("scout_mini", "bunker", "spot")
     }
+    assert rise == pytest.approx({"scout_mini": 0.1519, "bunker": 0.1519, "spot": 0.25}, abs=1e-4)
     planners = [
         node.parameters[-1]
         for node in fleet_module.generate_launch_description()
         if getattr(node, "executable", "") == "mggplanner_node"
     ]
     assert [p["PlanningParams.max_footprint_cell_rise"] for p in planners] == (
-        pytest.approx([0.0, 0.25])
+        pytest.approx([rise["bunker"], 0.25])
     )
 
 
@@ -1040,6 +1044,8 @@ def test_a_drone_fleet_keeps_planning_refactors_parameters_beside_the_aerial_one
     module, (ground, drone) = load_drone_fleet_launch(
         monkeypatch, tmp_path, f"mgg_drone_merge_{tour}_{fleet}"
     )
+    from swarmdeck_sim.scenario.spawn_fleet import robot_spec
+
     mission = "6f6afc5c-9a34-4eb4-8243-731629872d25"
     for robot, planner in (("robot_0", ground), ("robot_1", drone)):
         peer = Path("/maps") / mission / robot
@@ -1065,7 +1071,7 @@ def test_a_drone_fleet_keeps_planning_refactors_parameters_beside_the_aerial_one
         assert ground_only not in drone
     assert ground["PlanningParams.v_max"] == module.GROUND_CRUISE_MPS["bunker"]
     assert ground["PlanningParams.max_footprint_cell_rise"] == pytest.approx(
-        module.MAX_FOOTPRINT_CELL_RISE_M["bunker"]
+        module.max_footprint_cell_rise_m("bunker", robot_spec("bunker"))
     )
     assert ground["SensorParams.VLP16.mount_height"] == pytest.approx(0.72)
     assert "PlanningParams.nearest_range_z" not in ground
