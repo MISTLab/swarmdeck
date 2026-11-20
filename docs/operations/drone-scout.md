@@ -1131,7 +1131,11 @@ starts, and the drone landed with its reserve used. Operator policy since:
 - **Run report.** `min_wall_clearance_m` (a flight counter: the nearest the
   drone came, airborne, to the centres of seen wall cells) is reported and
   flagged below the matching **0.2 m centre-distance threshold**, not the
-  0.354 m physical footprint radius.
+  0.354 m physical footprint radius. It is the believed pose to remembered
+  cell centres and reads low (fleet6-integ6-r1: 0.11 m, truth 0.26 m): a
+  SubT trial (`tools/sim_trial.py`) reports the ground truth instead, the
+  body centre to the collision mesh exploring and in Home, with the seconds
+  within the rotor circle (`tools/drone_clearance.py`).
 - **Refusal evidence.** Sparse archived r7 keyframes have minimum clearance
   0.259 m at sim 80.4; they do not reproduce the historical live 0.0 m
   refusal. The regression's two-height noise column is explicitly synthetic.

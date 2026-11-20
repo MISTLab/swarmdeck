@@ -159,17 +159,27 @@ class TrialError(RuntimeError):
     """The trial cannot continue; the stack is still torn down."""
 
 
-def configured_realtime_factor(container_config) -> float:
-    """``simulation.realtime_factor`` of the scenario the stack runs (1 when
-    it sets none, or when the config cannot be read here)."""
+def scenario_config(container_config) -> dict:
+    """The scenario the stack runs, from this checkout's ``configs/`` ({}
+    when it cannot be read here)."""
     try:
         import yaml
 
         config = yaml.safe_load(
             (REPO / "configs" / Path(str(container_config)).name).read_text()
         )
-        return float((config.get("simulation") or {}).get("realtime_factor", 1.0))
-    except (ImportError, OSError, AttributeError, TypeError, ValueError):
+    except (ImportError, OSError, TypeError, ValueError):
+        return {}
+    return config if isinstance(config, dict) else {}
+
+
+def configured_realtime_factor(container_config) -> float:
+    """``simulation.realtime_factor`` of the scenario the stack runs (1 when
+    it sets none, or when the config cannot be read here)."""
+    simulation = scenario_config(container_config).get("simulation") or {}
+    try:
+        return float(simulation.get("realtime_factor", 1.0))
+    except (TypeError, ValueError):
         return 1.0
 
 
@@ -654,14 +664,38 @@ def drone_report_module():
 
 def drone_flags(run: Path, start: dict) -> dict:
     """Per drone of the run, the judge's flags (drone blocked while
-    airborne, landed with no recharge) from robot_states.jsonl."""
+    airborne, landed with no recharge) from robot_states.jsonl. Not its
+    believed distance to remembered wall cells: the trial has the truth
+    (``drone_wall_clearance``)."""
     drones = start.get("drones") or []
     states = run / "robot_states.jsonl"
     if not drones or not states.exists():
         return {}
     judge = drone_report_module()
     records = judge.load_records(states)
-    return {drone: judge.drone_flags(records, drone) for drone in drones}
+    result = {}
+    for drone in drones:
+        flags = judge.drone_flags(records, drone)
+        believed = judge.wall_cells_flag(flags["min_wall_clearance_m"])
+        flags["flags"] = [flag for flag in flags["flags"] if flag != believed]
+        result[drone] = flags
+    return result
+
+
+def drone_wall_clearance(run: Path, start: dict, rows) -> dict:
+    """Per drone of a SubT Finals run, its ground-truth wall clearance
+    exploring and in Home (tools/drone_clearance.py), or the reason there is
+    none. (The adapter's 0.11 m in fleet6-integ6-r1 was 0.26 m in truth.)"""
+    drones = start.get("drones") or []
+    config = (start.get("parameters") or {}).get("SWARMDECK_CONFIG")
+    if not drones or scenario_config(config).get("world") != "subt_finals":
+        return {}
+    try:
+        from tools.drone_clearance import run_clearance
+
+        return run_clearance(run, drones, rows)
+    except (ImportError, OSError) as error:
+        return {drone: {"error": str(error)} for drone in drones}
 
 
 def map_products_stopped(run: Path, start: dict) -> dict:
@@ -957,6 +991,7 @@ def analyze(run: Path) -> dict:
         "plan_count": len(plans),
         "plan_time_median_ms": metrics.median(plans),
         "drone_flags": drone_flags(run, start),
+        "drone_wall_clearance": drone_wall_clearance(run, start, rows),
         "map_products_stopped": map_products_stopped(run, start),
         "drone_departure_separation": drone_departure_separation(
             run, start, rows, to_sim
@@ -1014,6 +1049,23 @@ def tick_gap_note(stalls) -> str:
     )
 
 
+def wall_clearance_note(clearance: dict) -> str:
+    """The summary's ground-truth wall clearance of a drone, per phase, and
+    the seconds it spent within its rotor circle."""
+    if "error" in clearance:
+        return f"ground-truth wall clearance not measured ({clearance['error']})"
+    phases = [
+        f"{phase} {c['min_m']:.2f} m at {c['t_s']:.0f} s"
+        + (
+            f" ({c['within_rotor_s']:g} s within the rotor circle)"
+            if c["within_rotor_s"]
+            else ""
+        )
+        for phase, c in clearance.items()
+    ]
+    return "ground-truth wall clearance: " + (", ".join(phases) or "never airborne")
+
+
 def summary_line(result: dict) -> str:
     gate = result.get("cslam_gate") or {}
     stale = (
@@ -1042,6 +1094,12 @@ def summary_line(result: dict) -> str:
             f"; {drone} {flag}"
             for drone, flags in sorted((result.get("drone_flags") or {}).items())
             for flag in flags["flags"]
+        )
+        + "".join(
+            f"; {drone} {wall_clearance_note(clearance)}"
+            for drone, clearance in sorted(
+                (result.get("drone_wall_clearance") or {}).items()
+            )
         )
         + "".join(
             f"; {robot} map product STOPPED at {stop['sim_s']:.0f} s "

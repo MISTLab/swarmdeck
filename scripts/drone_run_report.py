@@ -598,11 +598,8 @@ def drone_flags(records, robot_id) -> dict:
     occupied = counter_gain(records, robot_id, "occupied_starts")
     short = counter_gain(records, robot_id, "short_of_goal_s")
     nearest = min_wall_clearance(records, robot_id)
-    if nearest is not None and nearest < WALL_CELL_BUDGET_M:
-        flags.append(
-            f"came within {nearest:.2f} m of a seen wall's cells (the footprint "
-            f"budget is {WALL_CELL_BUDGET_M:.2f} m)"
-        )
+    if wall_cells_flag(nearest):
+        flags.append(wall_cells_flag(nearest))
     if occupied:
         flags.append(f"{occupied:.0f} occupied start(s)")
     if short is not None and short >= 1.0:
@@ -635,6 +632,18 @@ def min_wall_clearance(records, robot_id):
         and isinstance(r["flight"].get("min_wall_clearance_m"), (int, float))
     ]
     return round(min(values), 3) if values else None
+
+
+def wall_cells_flag(nearest) -> str | None:
+    """The flag for `min_wall_clearance` under the footprint budget. It is
+    the believed pose to remembered cell centres, not the truth: a trial on
+    the simulator reports the ground truth instead (tools/drone_clearance.py)."""
+    if nearest is None or nearest >= WALL_CELL_BUDGET_M:
+        return None
+    return (
+        f"came within {nearest:.2f} m of a seen wall's cells (the footprint "
+        f"budget is {WALL_CELL_BUDGET_M:.2f} m)"
+    )
 
 
 def counter_gain(records, robot_id, key):

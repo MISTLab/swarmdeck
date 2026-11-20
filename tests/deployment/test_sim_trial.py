@@ -2375,6 +2375,38 @@ def test_analyze_of_a_run_without_drones_has_no_drone_flags(tmp_path):
     assert "blocked while airborne" not in sim_trial.summary_line(result)
 
 
+def test_a_subt_trial_reports_the_drones_ground_truth_wall_clearance_not_its_belief(
+    tmp_path, monkeypatch
+):
+    """fleet6-integ6-r1: the adapter's believed pose to remembered cell
+    centres said 0.11 m; the truth was 0.26 m."""
+    run = tmp_path / "subt"
+    run.mkdir()
+    _write_run(run, floor_x=0.0)
+    start = json.loads((run / "start.json").read_text())
+    start["drones"] = ["robot_4"]
+    start["parameters"] = {"SWARMDECK_CONFIG": "/app/configs/6robot_subt_drone.yaml"}
+    (run / "start.json").write_text(json.dumps(start))
+    record = {"t": 0, "sim_s": 100.0, "robot_id": "robot_4",
+              "flight": {"state": "flying", "min_wall_clearance_m": 0.11}}
+    (run / "robot_states.jsonl").write_text(json.dumps(record) + "\n")
+    import tools.drone_clearance as drone_clearance
+
+    truth = {"robot_4": {
+        "exploring": {"min_m": 0.26, "t_s": 739.7, "at": [0, 0, 0], "within_rotor_s": 0.4},
+        "home": {"min_m": 0.43, "t_s": 1253.1, "at": [0, 0, 0], "within_rotor_s": 0.0},
+    }}
+    monkeypatch.setattr(drone_clearance, "run_clearance", lambda run, drones, rows: truth)
+    result = sim_trial.analyze(run)
+    assert result["drone_flags"]["robot_4"]["min_wall_clearance_m"] == 0.11
+    line = sim_trial.summary_line(result)
+    assert "seen wall" not in line
+    assert (
+        "robot_4 ground-truth wall clearance: exploring 0.26 m at 740 s "
+        "(0.4 s within the rotor circle), home 0.43 m at 1253 s"
+    ) in line
+
+
 def test_analyze_flags_a_robot_whose_map_product_stopped_building(tmp_path):
     """fleet6-integ4-r1: the drone's product stopped at the voxel budget and
     only the mapping log said so."""
