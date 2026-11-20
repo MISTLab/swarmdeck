@@ -678,13 +678,30 @@ def test_the_pass_and_dwell_clearances_derive_from_the_one_budget():
     assert adapter_pass_clearance_m(FOOTPRINT_RADIUS_M) == pytest.approx(0.2)
     assert ego_obstacles_inflation_m(FOOTPRINT_RADIUS_M) == pytest.approx(0.3)
     assert mgg_aerial_box_side_m(math.hypot(0.5, 0.5) / 2, 0.2) == pytest.approx(
-        0.600001
+        math.hypot(0.5, 0.5)  # the square circumscribing the rotor circle
     )
     assert DWELL_CLEARANCE_M == 1.0
     # Rounded down, never up: EGO's 0.1 m grid would make 0.354 four cells
     # (0.4 m), and a 0.9 m door has 0.8 m of free cells.
     assert ego_obstacles_inflation_m(0.399) == pytest.approx(0.3)
     assert adapter_pass_clearance_m(0.399) == pytest.approx(0.2)
+
+
+@pytest.mark.parametrize("face_m", [0.26, 0.30, 0.32, 0.35])
+def test_mgg_aerial_body_refuses_a_wall_inside_the_rotor_circle(face_m):
+    """fleet6-integ6-r1 (0.26 m), fleet6-integ8-r1 and db-b1r (0.35 m): the
+    inscribed 0.6 m box let a certified centre have a wall voxel's face 0.30 m
+    off. A wall voxel whose face is inside the rotor circle along an axis is
+    one MGG's closed box touches (bodyClear's voxel reach: floor((p +
+    side / 2) / res))."""
+    from adapters.drone_config import FOOTPRINT_RADIUS_M, mgg_aerial_box_side_m
+
+    res = 0.2
+    side = mgg_aerial_box_side_m(FOOTPRINT_RADIUS_M, res)
+    wall_key = 50  # the wall voxel; its near face at x = 10.0
+    centre = wall_key * res - face_m
+    assert face_m < FOOTPRINT_RADIUS_M
+    assert math.floor((centre + side / 2) / res + 1e-9) >= wall_key, side
 
 
 @pytest.mark.parametrize(

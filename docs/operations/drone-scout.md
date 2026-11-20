@@ -1071,29 +1071,32 @@ starts, and the drone landed with its reserve used. Operator policy since:
 
   | Layer | Before | Now |
   |---|---|---|
-  | MGG aerial sweep | 0.5 x 0.5 box + 0.05 extension, its component-frame AABB (0.715 m at 0.38 rad) | budget square contained by a 0.600001 m run-policy sweep, no extension, swept exactly on MGG's map grid |
+  | MGG aerial sweep | 0.5 x 0.5 box + 0.05 extension, its component-frame AABB (0.715 m at 0.38 rad) | the square circumscribing the rotor circle, side 2r = 0.708 m (lane dronebox; was 0.600001 m, inscribed in it), floored at the 0.8 m run policy, no extension, swept exactly on MGG's map grid |
   | EGO `grid_map/obstacles_inflation` | 0.25 (three 0.1 m cells) | floor(r / 0.1) x 0.1 = 0.3 (three cells) |
   | Adapter wall touch (`WALL_TOUCH_M`), goals passed | 0.2 m; goals passed dropped under 1 m | floor(r / 0.2) x 0.2 = 0.2 m to cell centres, for both |
   | Adapter final-goal floor | 0.35 m (`AERIAL_PEER_MARGIN_M`) | r (0.354 m) |
   | Landing approach sweep | r + 0.2 m | r (vertical margins kept) |
-  | MGG peer/no-go disc sweep radius | 0.275 m (half effective width) | 0.3000005 m (half run-policy width); explicit peer margin stays 0.35 m |
+  | MGG peer/no-go disc sweep radius | 0.275 m (half effective width) | half the aerial sweep (0.354 m; 0.3000005 m before lane dronebox); explicit peer margin stays 0.35 m |
 
   Scouting dwell goals prefer 1 m, as does the cut point before a wall.
   Landing/take-off site qualification is unchanged: take-off's grounded-lidar
   visibility radius is takeoff_height + 0.5 - lidar_height + 0.1, not a second
   body margin. `AERIAL_PEER_MARGIN_M`
   (MGG's margin over ground peers) stays 0.35 m, explicit: peer bodies are
-  not part of this budget. The MGG grid-aligned box guarantees at least
-  0.25 m lateral reach in grid axes, with corners at radius 0.354 m; the
-  near-rotationally-symmetric physical body fits at any yaw. Occupied 0.2 m
+  not part of this budget. The MGG grid-aligned box (lane dronebox,
+  2026-11-20) is the square circumscribing the rotor circle: a certified
+  centre keeps every occupied voxel at least r = 0.354 m away, and the
+  near-rotationally-symmetric physical body fits at any yaw (the earlier
+  0.6 m box left a voxel face 0.30 m off; ground truth 0.26 m in
+  fleet6-integ6-r1). Occupied 0.2 m
   voxel cubes can still close an oblique 0.9 m door: no arbitrary-angle
   pass-through guarantee is claimed. The 1.2 m/30-degree fixture passes.
   The physical square alone fits an exactly aligned 0.6 m run, but EGO's
   three-cell inflation closes it. The shared system policy therefore requires
   **four free 0.2 m voxels (0.8 m)**: `MIN_AERIAL_FREE_RUN_M` in drone_config,
   checked against `2 * EGO inflation + 2 * EGO cells`. Configurations below
-  that capability are rejected. MGG's sweep width is just above 0.6 m
-  (0.600001 m, to exclude touching three-voxel runs), and the adapter checks
+  that capability are rejected. MGG's sweep width (0.708 m) still passes a
+  four-voxel run, with 0.09 m to spare, and the adapter checks
   opposing wall faces as a backstop for exploration, navigation and return.
   The width derivation takes its voxel size from the fleet launch's
   `MOLA_MAP_RESOLUTION_M`, not the adapter grid. The backstop exempts an

@@ -933,9 +933,8 @@ def test_a_drones_planning_box_is_its_footprint_budget(
     side = mgg_aerial_box_side_m(
         resolved.footprint_radius_m, _module.MOLA_MAP_RESOLUTION_M
     )
-    assert side == pytest.approx(
-        0.600001
-    )  # four-voxel run policy, not body enlargement
+    # The square circumscribing the rotor circle (lane dronebox).
+    assert side == pytest.approx(2 * resolved.footprint_radius_m)
     assert drone["RobotParams.size"] == pytest.approx([side, side, 0.25])
     assert drone["RobotParams.size"] == pytest.approx([side, side, 0.25])
     bunker = robot_spec("bunker")
@@ -1217,7 +1216,7 @@ def test_minimum_free_run_rejects_policy_below_ego_capability(monkeypatch):
     )
     assert config.mgg_aerial_box_side_m(
         config.FOOTPRINT_RADIUS_M, 0.2
-    ) == pytest.approx(0.600001)
+    ) == pytest.approx(0.708)
     config.DroneConfig()
     monkeypatch.setattr(config, "MIN_AERIAL_FREE_RUN_M", 0.6)
     with pytest.raises(ValueError, match="EGO"):
@@ -1232,6 +1231,8 @@ def test_aerial_sweep_uses_mgg_voxel_not_adapter_cell(
     from adapters import drone_config
 
     monkeypatch.setattr(drone_config, "ADAPTER_CELL_M", 0.3)
+    # A run floor above the body, so the floor sets the width.
+    monkeypatch.setattr(drone_config, "MIN_AERIAL_FREE_RUN_M", 2.0)
     module, (_, drone) = load_drone_fleet_launch(
         monkeypatch, tmp_path, "mgg_voxel_source"
     )

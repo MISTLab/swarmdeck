@@ -61,10 +61,12 @@ LANDING_SITE_BELOW_M = 0.3
 # it for flight that passes a wall; each derives its own value from it here,
 # rounded DOWN to that layer's grid, without another body margin. Raw
 # occupied-voxel rasterization can still close an oblique narrow opening:
-# - MGG's aerial body: the square the footprint circumscribes (side r*sqrt(2),
-#   0.5 m), no size extension, swept exactly on MGG's map grid. The r2
-#   free-run eligibility policy below raises the sweep width to .600001 m
-#   so it cannot offer EGO an unexecutable three-voxel opening;
+# - MGG's aerial body: the square circumscribing the footprint circle (side
+#   2r, 0.708 m; lane dronebox: the inscribed square, side r*sqrt(2), let a
+#   certified centre have a wall voxel's face 0.30 m off, inside the rotor
+#   circle), no size extension, swept exactly on MGG's map grid. The r2
+#   free-run eligibility policy below is a floor under it (.600001 m) so it
+#   cannot offer EGO an unexecutable three-voxel opening;
 # - EGO's grid_map/obstacles_inflation: r on EGO's 0.1 m grid (0.3 m);
 # - the adapter's pass-through wall distance: r on its 0.2 m cells (0.2 m,
 #   to cell centres: WALL_TOUCH_M, intermediate EGO goals).
@@ -112,15 +114,16 @@ def adapter_pass_clearance_m(
 
 
 def mgg_aerial_box_side_m(footprint_radius_m: float, voxel_m: float) -> float:
-    """Grid-aligned sweep width: body or minimum eligible voxel run.
+    """Grid-aligned sweep width: the square containing the rotor circle at
+    any yaw, never under the minimum eligible voxel run.
 
     The voxel size is supplied by the MGG launch (MOLA_MAP_RESOLUTION_M).
-    Just wider than the last refused voxel run; the micrometre makes
-    touching refusal stable under grid/navigation roundoff.
+    The run floor is just wider than the last refused voxel run; the
+    micrometre makes touching refusal stable under grid/navigation roundoff.
     """
     validate_aerial_free_run(footprint_radius_m)
     return max(
-        2.0 * footprint_radius_m / math.sqrt(2.0),
+        2.0 * footprint_radius_m,
         MIN_AERIAL_FREE_RUN_M - voxel_m + 1e-6,
     )
 
