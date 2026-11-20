@@ -80,17 +80,32 @@ async def release_in_turn(
     clock (`robot_clock`: simulated seconds in a simulation, however fast it
     runs), and on the server's `clock` while that robot reports none.
 
-    Returns the robots the release did not reach. A robot that was not reached,
-    or that does not move, holds the next one back only until the timeout
-    (or the interval, if longer). Cancelling the task stops the sequence:
-    robots not yet released stay put.
+    Returns the robots the release did not reach. A robot that refuses its
+    release is asked again at every poll, during the sequence and after it,
+    until it accepts or `timeout_s` has passed on the server's clock since its
+    turn (a robot that has just reconnected refuses while its mapping
+    authority is stale: two Bunkers stood in the hangar for a whole trial,
+    fleet6-integ7-r1). A robot that was not reached, or that does not move,
+    holds the next one back only until the timeout (or the interval, if
+    longer). Cancelling the task stops the sequence: robots not yet released
+    stay put.
     """
+    refused: dict[str, float] = {}
     undelivered: list[str] = []
+
+    async def ask_again() -> None:
+        for robot, turn in list(refused.items()):
+            if await release(robot):
+                del refused[robot]
+            elif clock() - turn >= timeout_s:
+                del refused[robot]
+                undelivered.append(robot)
+
     for index, robot in enumerate(order):
         origin = dict(pose_of(robot) or {})
         delivered = await release(robot)
         if not delivered:
-            undelivered.append(robot)
+            refused[robot] = clock()
         if index + 1 == len(order) or not delivered:
             continue
         released_at, robot_released_at = clock(), robot_clock(robot)
@@ -108,4 +123,8 @@ async def release_in_turn(
             ):
                 break
             await sleep(poll_s)
+            await ask_again()
+    while refused:
+        await sleep(poll_s)
+        await ask_again()
     return undelivered

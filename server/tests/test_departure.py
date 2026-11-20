@@ -41,20 +41,21 @@ def run_release(
     order,
     moves,
     *,
-    reached=lambda robot: True,
+    reached=lambda robot, now: True,
     timeout_s=30.0,
     interval_s=0.0,
     robot_clock=None,
 ):
     """Drive release_in_turn on a fake clock. `moves` is metres per second;
-    `robot_clock(robot, now)` is the clock that robot reports at server time
-    `now`, or None."""
+    `reached(robot, now)` says whether a release at server time `now` reaches
+    the robot; `robot_clock(robot, now)` is the clock that robot reports at
+    server time `now`, or None."""
     now = [0.0]
     released: list[tuple[str, float]] = []
     start: dict[str, float] = {}
 
     async def release(robot):
-        if reached(robot):
+        if reached(robot, now[0]):
             released.append((robot, now[0]))
             start[robot] = now[0]
             return True
@@ -140,10 +141,22 @@ def test_a_robot_that_reports_no_clock_is_timed_on_the_servers():
 
 def test_an_unreached_robot_is_reported_and_does_not_delay_the_next():
     released, undelivered = run_release(
-        ["a", "b"], {"b": 1.0}, reached=lambda robot: robot != "a"
+        ["a", "b"], {"b": 1.0}, reached=lambda robot, now: robot != "a"
     )
     assert undelivered == ["a"]
     assert released == [("b", 0.0)]
+
+
+def test_a_robot_that_refuses_its_release_is_asked_again_until_it_accepts():
+    # fleet6-integ7-r1: two Bunkers reconnected a second before their turn and
+    # refused it (mapping authority stale); they stood in the hangar for the
+    # whole trial. Asked again, a robot leaves once it accepts, and the robot
+    # after it is not held back meanwhile.
+    released, undelivered = run_release(
+        ["a", "b"], {"a": 1.0, "b": 1.0}, reached=lambda robot, now: robot != "a" or now >= 4.0
+    )
+    assert undelivered == []
+    assert released == [("b", 0.0), ("a", 4.0)]
 
 
 def test_cancelling_the_sequence_leaves_later_robots_parked():
