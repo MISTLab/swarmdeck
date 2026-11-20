@@ -97,13 +97,17 @@ class PathFollower:
         return carrot, self.yaw, arrived
 
     def stop(self, pose):
-        """Where to hold when the path is withdrawn: the stop point ahead."""
-        self._project(pose)
-        hold = self.point_at(
-            self.progress + self.speed * self.speed / (2.0 * self.accel)
-        )
+        """Where to hold when the path is withdrawn: where the drone is.
+
+        A withdrawn path is no longer certified ahead of the drone (a map
+        change, Stop, the end of a session), so the drone stops within what
+        it has already flown, braking as hard as its controller does, as a
+        ground robot's fence zeroes its command. The stop point ahead on the
+        withdrawn line (progress + v^2 / 2a) took db-b1r 0.4 m on toward the
+        wall that withdrew it, to 0.35 m of it (lane dronebox).
+        """
         self.speed = 0.0
-        return hold
+        return tuple(map(float, pose))
 
 
 def main(argv=None) -> int:

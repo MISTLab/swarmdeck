@@ -45,6 +45,24 @@ def test_a_new_path_continues_from_the_drones_progress_at_speed():
     carrot, yaw, _ = follower.step((2.0, 0.1, 1.5), 0.02)
     assert carrot == (3.5, 0.0, 1.5)
     assert yaw == 0.0
-    # Withdrawn: hold at the stop point ahead, on the path.
-    hold = follower.stop((2.0, 0.1, 1.5))
-    assert on_path(hold) and hold[0] > 2.0
+
+
+def test_a_withdrawn_path_is_not_flown_on():
+    """db-b1r: a map change withdrew the path at 1.37 m/s 0.45 m from a wall
+    and the drone flew 0.4 m on along the old line, to 0.35 m of it. Withdrawn,
+    the follower holds where the drone is and starts the next path from
+    rest, not at the old speed along the old line."""
+    follower = PathFollower(cruise_mps=1.5, accel_mps2=1.5, lead_s=1.0)
+    line = [(0.0, 0.0, 1.5), (10.0, 0.0, 1.5)]
+    follower.start(line, line[0])
+    pose = line[0]
+    for _ in range(150):  # 3 s: at cruise
+        follower.step(pose, 0.02)
+        pose = (pose[0] + 1.5 * 0.02, 0.0, 1.5)
+    assert follower.speed == 1.5
+    hold = follower.stop(pose)
+    assert hold == pose
+    # The next path (MGG's break) starts from rest: its first carrot is at the drone.
+    follower.start([pose, (pose[0], 3.0, 1.5)], pose)
+    carrot, _, _ = follower.step(pose, 0.02)
+    assert math.dist(carrot, pose) < 0.05
