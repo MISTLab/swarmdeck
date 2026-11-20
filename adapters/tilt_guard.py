@@ -46,6 +46,12 @@ RISING_REASON_PATTERN = r"\btilt rising\b[^;]*\bwithout progress\b"
 REASON_LIMIT = 160
 
 
+def is_terminal_tilt(reason) -> bool:
+    """A failure at or past the terminal limit, whoever found it: the guard,
+    a controller failure met there, or a tilt retreat that reached it."""
+    return isinstance(reason, str) and "terminal limit" in reason
+
+
 @dataclass(frozen=True)
 class AttitudeSample:
     """The robot's horizontal position and attitude, radians."""

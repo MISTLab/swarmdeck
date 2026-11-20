@@ -4,12 +4,17 @@ import time
 
 from adapters.exploration import ExplorationEnds
 from adapters.local_execution import local_executor
+from adapters.tilt_guard import is_terminal_tilt
 
 # A failed local session (120 s without motion, an exhausted controller
 # recovery budget) is not exploration's end: only global guidance declares
 # that. Exploration begins a fresh local session this long after one fails.
 RESUME_DELAY_S = 5.0
-# Except after this: the robot is still tilted once its retreat is over.
+# Except past the terminal tilt, which needs the operator: the guard's own
+# failure there (is_terminal_tilt), and this, a retreat that ended there. A
+# Scout Mini at 55 degrees was given a fresh session every 5 s for 250 s;
+# each one's first path was cancelled at the guard's first look and logged
+# as a trip, 58 in all (SubT, fleet6-integ4-r1 robot_3, 2026-11-17).
 TERMINAL_TILT = "terminal tilt during local controller recovery"
 
 
@@ -94,7 +99,8 @@ class ContinuousExploration:
     def _executor_ended(self, reason):
         if not (self.active and self.executor.mode == "EXPLORE"):
             return
-        if reason not in ("cancelled", "superseded", TERMINAL_TILT):
+        terminal = reason == TERMINAL_TILT or is_terminal_tilt(reason)
+        if reason not in ("cancelled", "superseded") and not terminal:
             # A local failure: wait, then resume, unless anything else takes
             # the robot meanwhile (every such command moves the generation).
             self.status, self.reason = "waiting", reason
@@ -103,7 +109,7 @@ class ContinuousExploration:
                 self.bridge._goal_generation,
             )
             return
-        self._ended("blocked" if reason == TERMINAL_TILT else "stopped", reason)
+        self._ended("blocked" if terminal else "stopped", reason)
 
     def _ended(self, status, reason):
         self.active, self._resume = False, None

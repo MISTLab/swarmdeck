@@ -1,0 +1,56 @@
+# One Scout Mini in the SubT Finals world, driven to where a Scout Mini
+# pitched to 55 degrees and stood for 250 s (tools/subt_spot_bench.py).
+# The rubble in the north-south side tunnel at x = 99.5 to 104: a rock 0.6 m
+# wide and 0.22 m high stands alone on level floor at (101.95, -72.7), a bank
+# rises to the west of it and a second bump lies at (102.6, -73.3).
+# fleet6-integ4-r1 robot_3 came down the tunnel at x = 100.7, turned at
+# (101.3, -70.7), drove south at x = 101.9 to 102.0 onto the rock and went
+# nose up to 55 degrees in one second, 494 s into the run (2026-11-17).
+# "beyond" is the tunnel floor south of the rubble.
+# Start: 6.7 m north of the turn, facing south, on level floor at the x the
+# fleet robot came down (ground-truth floor + 0.15 m). The bench drives the
+# robot to "hazard" (the robot's x, y, yaw at the turn) with a Navigate goal
+# and sends Explore when it arrives, so the spot is measured with the local
+# map of the approach.
+name: 1robot_subt_spot_tip
+seed: 20260801
+world: subt_finals
+
+fleet:
+  robot_count: 1
+  robot_prefix: robot_
+  robot_type: scout_mini
+  floodlight: true
+  odometry: fast_livo2
+  lidar:
+    profile: os1_32
+
+map:
+  start_poses:
+    robot_0: {x: 100.7, y: -64.0, z: 0.15, yaw: -1.5707963268}
+
+# tools/subt_spot_bench.py: the drive-in goal and stall point, and a point past it.
+spot:
+  hazard: {x: 101.32, y: -70.69, yaw: -1.5708}
+  beyond: {x: 100.5, y: -78.8}
+
+alerts:
+  unattended_threshold_s: 45
+  nav_failure: true
+  adapter_disconnect: true
+
+video:
+  width: 640
+  height: 480
+  fps: 15
+
+recording:
+  enabled: true
+  output_dir: sessions
+
+simulation:
+  # C8 spelling; the mesh medium reads it as unlimited range, no bandwidth cap.
+  mesh:
+    range: unlimited
+    cap_bandwidth: false
+    base_station: {position: [-18.0, 0.0, 0.15]}

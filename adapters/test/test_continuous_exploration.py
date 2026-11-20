@@ -175,6 +175,32 @@ def test_no_resume_after_stop_teleop_or_a_terminal_tilt(local_rig, monkeypatch):
         assert not explorer.active and not executor.active
 
 
+def test_the_guards_terminal_tilt_ends_exploration_and_is_not_resumed(
+    local_rig, monkeypatch
+):
+    """fleet6-integ4-r1 robot_3 (2026-11-17), a Scout Mini at 55 degrees: the
+    guard's terminal failure was taken for a local failure, so a fresh
+    session began every 5 s for 250 s, 58 trips in all."""
+    import adapters.continuous_exploration as module
+
+    clock = [100.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    bridge, executor, clients = local_rig
+    explorer = ContinuousExploration(bridge, {})
+    explorer.start()
+    accept(clients)
+    reason = "tilt 55° exceeds the 30° terminal limit (roll 0°, pitch -55°)"
+    # As the bridge's watchdog fails the route (tilt_guard_tick).
+    executor.controller_finished("failed", reason)
+    assert explorer.end == ("blocked", reason, False)
+    assert not explorer.active and not executor.active
+    for _ in range(3):
+        clock[0] += module.RESUME_DELAY_S
+        explorer.tick()
+        assert not explorer.active and not executor.active
+    assert explorer.ended == 1
+
+
 def test_configure_ground_and_mgg_planned_drones(monkeypatch):
     from adapters.exploration import configure_exploration
     import adapters.exploration as module
