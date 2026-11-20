@@ -2379,6 +2379,72 @@ def test_analyze_of_a_run_without_drones_has_no_drone_flags(tmp_path):
     assert "blocked while airborne" not in sim_trial.summary_line(result)
 
 
+def test_a_subt_trial_reports_the_drones_ground_truth_wall_clearance_not_its_belief(
+    tmp_path, monkeypatch
+):
+    """fleet6-integ6-r1: the adapter's believed pose to remembered cell
+    centres said 0.11 m; the truth was 0.26 m."""
+    run = tmp_path / "subt"
+    run.mkdir()
+    _write_run(run, floor_x=0.0)
+    start = json.loads((run / "start.json").read_text())
+    start["drones"] = ["robot_4"]
+    start["parameters"] = {"SWARMDECK_CONFIG": "/app/configs/6robot_subt_drone.yaml"}
+    (run / "start.json").write_text(json.dumps(start))
+    record = {"t": 0, "sim_s": 100.0, "robot_id": "robot_4",
+              "flight": {"state": "flying", "min_wall_clearance_m": 0.11}}
+    (run / "robot_states.jsonl").write_text(json.dumps(record) + "\n")
+    import tools.drone_clearance as drone_clearance
+
+    truth = {"robot_4": {
+        "exploring": {"min_m": 0.26, "t_s": 739.7, "at": [0, 0, 0], "within_rotor_s": 0.4},
+        "home": {"min_m": 0.43, "t_s": 1253.1, "at": [0, 0, 0], "within_rotor_s": 0.0},
+    }}
+    monkeypatch.setattr(drone_clearance, "run_clearance", lambda run, drones, rows: truth)
+    result = sim_trial.analyze(run)
+    assert result["drone_flags"]["robot_4"]["min_wall_clearance_m"] == 0.11
+    line = sim_trial.summary_line(result)
+    assert "seen wall" not in line
+    assert (
+        "robot_4 ground-truth wall clearance: exploring 0.26 m at 740 s "
+        "(0.4 s within the rotor circle), home 0.43 m at 1253 s"
+    ) in line
+
+
+def test_analyze_flags_a_robot_whose_map_product_stopped_building(tmp_path):
+    """fleet6-integ4-r1: the drone's product stopped at the voxel budget and
+    only the mapping log said so."""
+    run = tmp_path / "frozen"
+    run.mkdir()
+    _write_run(run, floor_x=0.0)
+    start = json.loads((run / "start.json").read_text())["sim_s"]
+    budget = "WorkerError: native runtime resource_limit: planner materialized voxel budget exceeded"
+
+    def record(sim_s, robot, error):
+        return {"t": sim_s, "sim_s": start + sim_s, "robot_id": robot,
+                "peer_slam": {"product_error": error}}
+
+    records = [
+        record(0, "robot_0", ""),
+        record(0, "robot_1", None),
+        # A failed build that the next one recovers from is not a stop.
+        record(10, "robot_0", "WorkerError: timeout"),
+        record(20, "robot_0", ""),
+        record(30, "robot_1", budget),
+        record(40, "robot_1", budget),
+        record(40, "robot_0", ""),
+    ]
+    (run / "robot_states.jsonl").write_text(
+        "".join(json.dumps(r) + "\n" for r in records)
+    )
+    result = sim_trial.analyze(run)
+    assert result["map_products_stopped"] == {"robot_1": {"sim_s": 30.0, "error": budget}}
+    line = sim_trial.summary_line(result)
+    assert "robot_1 map product STOPPED at 30 s" in line
+    assert "voxel budget exceeded" in line
+    assert "robot_0 map product" not in line
+
+
 def test_drone_departure_separation_uses_synchronous_samples_and_reports_gaps():
     rows = [
         (99.0, "drone", 0, 0, 0),

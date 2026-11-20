@@ -159,17 +159,27 @@ class TrialError(RuntimeError):
     """The trial cannot continue; the stack is still torn down."""
 
 
-def configured_simulation(container_config, key: str, default: float) -> float:
-    """``simulation.<key>`` of the scenario the stack runs (``default`` when
-    it sets none, or when the config cannot be read here)."""
+def scenario_config(container_config) -> dict:
+    """The scenario the stack runs, from this checkout's ``configs/`` ({}
+    when it cannot be read here)."""
     try:
         import yaml
 
         config = yaml.safe_load(
             (REPO / "configs" / Path(str(container_config)).name).read_text()
         )
-        return float((config.get("simulation") or {}).get(key, default))
-    except (ImportError, OSError, AttributeError, TypeError, ValueError):
+    except (ImportError, OSError, TypeError, ValueError):
+        return {}
+    return config if isinstance(config, dict) else {}
+
+
+def configured_simulation(container_config, key: str, default: float) -> float:
+    """``simulation.<key>`` of the scenario the stack runs (``default`` when
+    it sets none, or when the config cannot be read here)."""
+    simulation = scenario_config(container_config).get("simulation") or {}
+    try:
+        return float(simulation.get(key, default))
+    except (AttributeError, TypeError, ValueError):
         return default
 
 
@@ -654,14 +664,70 @@ def drone_report_module():
 
 def drone_flags(run: Path, start: dict) -> dict:
     """Per drone of the run, the judge's flags (drone blocked while
-    airborne, landed with no recharge) from robot_states.jsonl."""
+    airborne, landed with no recharge) from robot_states.jsonl. Not its
+    believed distance to remembered wall cells: the trial has the truth
+    (``drone_wall_clearance``)."""
     drones = start.get("drones") or []
     states = run / "robot_states.jsonl"
     if not drones or not states.exists():
         return {}
     judge = drone_report_module()
     records = judge.load_records(states)
-    return {drone: judge.drone_flags(records, drone) for drone in drones}
+    result = {}
+    for drone in drones:
+        flags = judge.drone_flags(records, drone)
+        believed = judge.wall_cells_flag(flags["min_wall_clearance_m"])
+        flags["flags"] = [flag for flag in flags["flags"] if flag != believed]
+        result[drone] = flags
+    return result
+
+
+def drone_wall_clearance(run: Path, start: dict, rows) -> dict:
+    """Per drone of a SubT Finals run, its ground-truth wall clearance
+    exploring and in Home (tools/drone_clearance.py), or the reason there is
+    none. (The adapter's 0.11 m in fleet6-integ6-r1 was 0.26 m in truth.)"""
+    drones = start.get("drones") or []
+    config = (start.get("parameters") or {}).get("SWARMDECK_CONFIG")
+    if not drones or scenario_config(config).get("world") != "subt_finals":
+        return {}
+    try:
+        from tools.drone_clearance import run_clearance
+
+        return run_clearance(run, drones, rows)
+    except (ImportError, OSError) as error:
+        return {drone: {"error": str(error)} for drone in drones}
+
+
+def map_products_stopped(run: Path, start: dict) -> dict:
+    """Per robot whose map product the mapping worker could no longer build
+    by the end of the run (the fleet state's ``peer_slam.product_error``):
+    the simulated seconds into the trial at which it stopped for good, and
+    the worker's reason. Its planner's global map is as it was then. (The
+    drone's stopped at the voxel budget 20 s before Return Home and it
+    never came home; only the mapping log said so: fleet6-integ4-r1.)"""
+    states = run / "robot_states.jsonl"
+    if not states.exists():
+        return {}
+    stopped: dict = {}
+    for line in states.read_text().splitlines():
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        robot = record.get("robot_id")
+        error = (record.get("peer_slam") or {}).get("product_error")
+        if not robot or "sim_s" not in record:
+            continue
+        if not error:
+            stopped.pop(robot, None)
+        elif robot not in stopped:
+            stopped[robot] = {
+                "sim_s": round(record["sim_s"] - start.get("sim_s", 0.0), 1),
+                "error": error,
+            }
+        else:
+            stopped[robot]["error"] = error
+    return stopped
 
 
 def drone_departure_separation(run: Path, start: dict, rows, to_sim) -> dict:
@@ -925,6 +991,8 @@ def analyze(run: Path) -> dict:
         "plan_count": len(plans),
         "plan_time_median_ms": metrics.median(plans),
         "drone_flags": drone_flags(run, start),
+        "drone_wall_clearance": drone_wall_clearance(run, start, rows),
+        "map_products_stopped": map_products_stopped(run, start),
         "drone_departure_separation": drone_departure_separation(
             run, start, rows, to_sim
         ),
@@ -981,6 +1049,23 @@ def tick_gap_note(stalls) -> str:
     )
 
 
+def wall_clearance_note(clearance: dict) -> str:
+    """The summary's ground-truth wall clearance of a drone, per phase, and
+    the seconds it spent within its rotor circle."""
+    if "error" in clearance:
+        return f"ground-truth wall clearance not measured ({clearance['error']})"
+    phases = [
+        f"{phase} {c['min_m']:.2f} m at {c['t_s']:.0f} s"
+        + (
+            f" ({c['within_rotor_s']:g} s within the rotor circle)"
+            if c["within_rotor_s"]
+            else ""
+        )
+        for phase, c in clearance.items()
+    ]
+    return "ground-truth wall clearance: " + (", ".join(phases) or "never airborne")
+
+
 def summary_line(result: dict) -> str:
     gate = result.get("cslam_gate") or {}
     stale = (
@@ -1009,6 +1094,17 @@ def summary_line(result: dict) -> str:
             f"; {drone} {flag}"
             for drone, flags in sorted((result.get("drone_flags") or {}).items())
             for flag in flags["flags"]
+        )
+        + "".join(
+            f"; {drone} {wall_clearance_note(clearance)}"
+            for drone, clearance in sorted(
+                (result.get("drone_wall_clearance") or {}).items()
+            )
+        )
+        + "".join(
+            f"; {robot} map product STOPPED at {stop['sim_s']:.0f} s "
+            f"({stop['error']}): its planner's global map is frozen from then"
+            for robot, stop in sorted((result.get("map_products_stopped") or {}).items())
         )
     )
 
