@@ -2,15 +2,15 @@
 # DARPA SubT Finals world. The fleet exploration baseline: score a run with
 # tools/subt_ground_score.py (target: half the reachable floor in 20 minutes).
 #
-# Ground mix: three Bunkers and two Scout Minis, no Spot.
-# - Bunker (1.02 x 0.78 m) is the only platform with completed single-robot
-#   SubT runs on the v2 planner (every 1robot_subt_*.yaml): its limits are
-#   the measured ones, so it is the majority.
-# - Scout Mini (0.61 x 0.58 m, turning circle 0.42 m against the Bunker's
-#   0.64 m) is the narrowest platform: two of them measure whether a small
-#   body gets through the small tunnels.
-# - Spot (1.10 x 0.50 m) is the longest body, drives the same 1.5 m/s as the
-#   others in simulation and has no v2 SubT run: it adds an unmeasured
+# Ground robots: five Bunkers (1.02 x 0.78 m), no Scout Mini, no Spot.
+# - Bunker is the only platform with completed single-robot SubT runs on the
+#   v2 planner (every 1robot_subt_*.yaml): its limits are the measured ones.
+# - Scout Mini is out: its 0.05 m climb limit cannot be held on MGG's 0.2 m
+#   ground grid, where SubT's lone 0.2 m rocks read as 0.09-0.11 m per cell,
+#   below the ramps' 0.12 m; 3 of its 4 robot-runs in the 6-robot trials
+#   tipped (25-60 deg) and were lost to the run and to Return Home, against
+#   none of the Bunkers' (MGG ros2/KNOWN_GAPS.md item 33, 2026-11-20).
+# - Spot (1.10 x 0.50 m) has no v2 SubT run: it would add an unmeasured
 #   platform without adding reach.
 # tests/deployment/test_fleet6_config.py checks this file.
 name: 6robot_subt_drone
@@ -26,8 +26,6 @@ fleet:
   robot_prefix: robot_
   robot_type: bunker
   robot_types:
-    robot_2: scout_mini
-    robot_3: scout_mini
     robot_5: drone
   floodlight: true
   # Every robot, the drone included, as the single-robot baseline trials
@@ -55,8 +53,7 @@ map:
   # The staging hangar: x -20 (back wall) to -10.5 (front wall, with the
   # 3.3 m gate at y = 0), walls at y = +-5.5. Two columns lined up with the
   # gate and facing the tunnel (+x), as 4robot_subt_finals.yaml, with the
-  # fifth ground robot behind the left column. The Scout Minis stand in the
-  # second row: the smaller body is the one nearest the drone's pad.
+  # fifth ground robot behind the left column.
   start_poses:
     robot_0: {x: -14.5, y: 1.0, z: 0.15, yaw: 0.0}
     robot_1: {x: -14.5, y: -1.0, z: 0.15, yaw: 0.0}

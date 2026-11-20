@@ -48,7 +48,7 @@ def test_the_fleet_is_five_ground_robots_and_one_drone(config, platforms):
     assert config["fleet"]["robot_count"] == MAX_FLEET_ROBOTS == 6
     assert platforms[DRONE] == "drone"
     ground = sorted(p for robot, p in platforms.items() if robot != DRONE)
-    assert ground == ["bunker", "bunker", "bunker", "scout_mini", "scout_mini"]
+    assert ground == ["bunker"] * 5
     assert set(config["map"]["start_poses"]) == set(platforms)
 
 

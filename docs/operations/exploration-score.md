@@ -148,7 +148,7 @@ python3 tools/subt_ground_score.py sessions/sim-trials/LABEL OLD_RUN \
 ```
 
 The six-robot scenario is `configs/6robot_subt_drone.yaml` (alias
-`subt_fleet6`: three Bunkers, two Scout Minis and the MGG-planned drone; the
+`subt_fleet6`: five Bunkers and the MGG-planned drone; the
 simulation holds at most six robots), and the target is half the reachable
 floor in 20 minutes:
 
