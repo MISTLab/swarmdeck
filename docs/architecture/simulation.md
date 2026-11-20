@@ -316,7 +316,9 @@ the session ends `blocked` with the guard's reason and is not begun again
 (`ContinuousExploration` begins a fresh local session 5 s after any other
 local failure; in `fleet6-integ4-r1` it did so for a Scout Mini standing at
 55 degrees, 57 times in 250 s, each session's first path cancelled at the
-guard's first look and logged as a trip).
+guard's first look and logged as a trip). A route (Home, Navigate) asked of a
+ground robot already standing there is refused at once with the guard's tilt
+reason (`LocalPathExecutor.begin`).
 The rising-tilt rule (10 degrees within 3 s without moving 0.1 m, recoverable)
 is off unless a platform's config sets `tilt_rise_deg`, as the ROS hardware
 configs do: a Bunker's tracks pivot over a ramp's crest 14 degrees in 0.2 s,
