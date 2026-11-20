@@ -954,12 +954,15 @@ critic yet.
   `PlanningParams.max_footprint_tilt` (radians), or when a cell lies further than
   `PlanningParams.max_footprint_step` (metres) from it. This catches rock piles
   that the centre-line and side-line checks miss. Both limits are 0 (off) in MGG.
-- **Cell rise (hard, off):** `PlanningParams.max_footprint_cell_rise` (metres)
+- **Cell rise (hard):** `PlanningParams.max_footprint_cell_rise` (metres)
   refuses an edge where two neighbouring ground cells under the footprint differ
-  in height by more. It is 0 (off) in MGG, and SwarmDeck leaves it off. Known
-  limitation: on the 0.2 m grid a 0.2 m rock cannot be told from ramp noise. The
-  SubT ramp steps up to 0.16 m between cells, and the run-5 rocks 0.13 to
-  0.15 m.
+  in height by more. It is 0 (off) in MGG. SwarmDeck sets it so that a robot
+  never drives over a rise it cannot climb: a Bunker or Scout Mini takes what
+  its steepest grade (`max_inclination`, 27°) rises over a 0.2 m cell plus the
+  0.05 m step its body climbs (`RobotSpec.max_step_height`), 0.152 m; Spot
+  0.25 m, below its leg step. The rock a Scout tipped on in `fleet6-integ4-r1`
+  stepped 0.15–0.16 m between its edge cells and the floor's; the recorded
+  SubT ramps under a driving Bunker step up to 0.143 m.
 - **Observed ground only (hard):** a ground robot never drives or turns onto
   ground it has not observed. At every point of an edge, at least
   `PlanningParams.min_observed_ground_fraction` (default 0.75, 0 = off) of the
@@ -1074,8 +1077,10 @@ Simulation sets these limits per platform (`deploy/mgg/fleet.launch.py`):
 | Bunker | 27° | 18° | 20° | 0.10 m | true |
 | Spot | 30° | 12° | 25° | 0.25 m | true |
 
-Every platform keeps MGG's defaults for `viewpoint_clearance_margin` (0.1 m),
-`min_observed_ground_fraction` (0.75) and `max_footprint_cell_rise` (0, off).
+Every platform keeps MGG's defaults for `viewpoint_clearance_margin` (0.1 m)
+and `min_observed_ground_fraction` (0.75). `max_footprint_cell_rise` is
+0.152 m for the Scout Mini and the Bunker and 0.25 m for Spot (Cell rise,
+above).
 
 On the SubT maps, the Bunker limits keep all of the ramp and refuse both run-5
 rocks. The Scout limits keep 99% of the ramp and refuse the Bunker's run-5 rock

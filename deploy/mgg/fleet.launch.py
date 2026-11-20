@@ -37,20 +37,36 @@ TERRAIN_LIMITS = {
     "spot": {"max_inclination_deg": 30.0, "tilt_deg": 25.0, "step_m": 0.25},
 }
 # Maximum rise between neighbouring support cells, not plane residual
-# (0 disables it). Spot: below its 0.30 m leg step; it keeps a smooth 15
-# degree ramp (0.054 m per 0.2 m cell) and 99.4 % of the mapped SubT ramps'
-# edges. The Scout's and the Bunker's are off: no value both rejects the SubT
-# gate's rubble toe (0.115 m) and keeps the SubT ramps, whose mapped cells
-# step 0.14-0.16 m. A replay of the saved ramp grids kept only 73-91 % of the
-# ramps' edges for a Bunker at 0.12 m, and far fewer for a Scout at 0.075 m.
-# Both rely on the clearance preference at narrow passages instead.
-MAX_FOOTPRINT_CELL_RISE_M = {"scout_mini": 0.0, "bunker": 0.0, "spot": 0.25}
+# (0 disables it). A robot never drives over a rise it cannot climb: two
+# neighbouring 0.2 m map cells under a Bunker or a Scout Mini may differ by no
+# more than its steepest grade (max_inclination) rises over a cell plus the
+# step its body climbs (RobotSpec.max_step_height): 0.2 tan 27 + 0.05 =
+# 0.152 m for both. The rock a Scout drove onto and tipped to 55 degrees in
+# fleet6-integ4-r1 rose 0.13-0.21 m over the floor on MGG's map, its edge
+# cells 0.15-0.16 m over their neighbours on the tip spot, and 0.18-0.21 m
+# over 0.4 m, which the step-and-grade rule (0.4 tan 27 = 0.204 m) admits.
+# On the recorded maps of the SubT ramp, rubble, uncertified and crosswise
+# spots a Bunker is refused no more cycles than without it (lane
+# fleettip-20261118); its standing tilt (20 degrees) would leave 0.123 m,
+# which refused it 222 more cycles at the ramp foot. Spot
+# keeps its own, below its 0.30 m leg step: it keeps a smooth 15 degree ramp
+# (0.054 m per 0.2 m cell) and 99.4 % of the mapped SubT ramps' edges.
+LEGGED_CELL_RISE_M = {"spot": 0.25}
+
+
+def max_footprint_cell_rise_m(platform, spec):
+    if platform in LEGGED_CELL_RISE_M:
+        return LEGGED_CELL_RISE_M[platform]
+    grade = math.radians(TERRAIN_LIMITS[platform]["max_inclination_deg"])
+    return MOLA_MAP_RESOLUTION_M * math.tan(grade) + spec.max_step_height
+
+
 # MGG reads ground from 0.2 m voxels, so a rise under this is the map's own
 # quantisation: its step tolerance, and the lift of its collision sweep over
 # the floor (bistro.yaml, max_ground_height), follow the map and not what a
-# platform climbs. MGG cannot tell a 0.05 m riser from a 0.15 m one on this
-# map; a Bunker's or a Scout's 0.05 m climb limit (RobotSpec.max_step_height)
-# is held by Nav2's rise rule (swarmdeck_argos_bridge.RISE_MIN_HEIGHT).
+# platform climbs. A Bunker's or a Scout's 0.05 m climb limit
+# (RobotSpec.max_step_height) is held per map cell by the cell rise above
+# (Nav2's RPP does not check collisions: MGG certifies the path).
 # Spot's step is higher than the tolerance, and is what it plans with.
 MAP_STEP_TOLERANCE_M = 0.15
 # Extra room a path end keeps from any wall. MGG already keeps a ground
@@ -304,9 +320,9 @@ def generate_launch_description():
                 ),
                 "PlanningParams.max_footprint_tilt": math.radians(terrain["tilt_deg"]),
                 "PlanningParams.max_footprint_step": terrain["step_m"],
-                "PlanningParams.max_footprint_cell_rise": MAX_FOOTPRINT_CELL_RISE_M[
-                    platform
-                ],
+                "PlanningParams.max_footprint_cell_rise": max_footprint_cell_rise_m(
+                    platform, spec
+                ),
                 "PlanningParams.viewpoint_clearance_margin": (
                     VIEWPOINT_CLEARANCE_MARGIN_M[platform]
                 ),
