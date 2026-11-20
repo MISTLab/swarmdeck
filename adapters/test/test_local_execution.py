@@ -13,6 +13,7 @@ import pytest
 from adapters.test.test_local_path import message
 from adapters.local_events import EventWriter
 from adapters.local_execution import LocalPathExecutor
+from adapters.navigation_result import DISCARDED_GOAL
 
 
 class Request:
@@ -869,6 +870,7 @@ def test_peer_yield_holds_without_a_movement_retry(local_rig, monkeypatch):
         "error_code=104",
         "No valid control",
         "Failed to make progress; error_code=105",
+        DISCARDED_GOAL,
     ],
 )
 def test_recoverable_controller_failure_is_retried(local_rig, monkeypatch, reason):

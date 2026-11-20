@@ -1331,7 +1331,9 @@ class RobotBridge(
             self._finish_goal(
                 terminal,
                 generation,
-                reason=navigation_failure_reason(result),
+                reason=navigation_failure_reason(
+                    result, aborted=status == GoalStatus.STATUS_ABORTED
+                ),
             )
 
     def _finish_goal(

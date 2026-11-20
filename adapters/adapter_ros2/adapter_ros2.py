@@ -1944,7 +1944,9 @@ class HardwareBridge(
             self._finish_goal("failed")
             return
         result = getattr(outcome, "result", None)
-        reason = navigation_failure_reason(result)
+        reason = navigation_failure_reason(
+            result, aborted=status == GoalStatus.STATUS_ABORTED
+        )
         reported_success = bool(getattr(result, "success", True))
         message = str(getattr(result, "message", "") or "")
         if status == GoalStatus.STATUS_SUCCEEDED and reported_success:
