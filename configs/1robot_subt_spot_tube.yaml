@@ -12,7 +12,9 @@
 # Explore when it arrives, so the spot is measured with the local map of the
 # approach.
 name: 1robot_subt_spot_tube
-seed: 20260801
+# Not the other spots' 20260801: from this start, that seed scatters a target
+# where make_argos_session finds "No ground below target at (176.086, -22.6452)".
+seed: 20260802
 world: subt_finals
 
 fleet:
