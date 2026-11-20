@@ -232,7 +232,9 @@ def test_follow_path_result_exposes_nav2_failure_reason(
 ):
     bridge = _bridge(mod)
     bridge._goal_generation = 11
-    goal_status = type("GoalStatus", (), {"STATUS_SUCCEEDED": 4, "STATUS_CANCELED": 5})
+    goal_status = type(
+        "GoalStatus", (), {"STATUS_SUCCEEDED": 4, "STATUS_CANCELED": 5, "STATUS_ABORTED": 6}
+    )
     monkeypatch.setattr(sys.modules["action_msgs.msg"], "GoalStatus", goal_status)
     result_future = MagicMock()
     result_future.result.return_value = type(
@@ -265,7 +267,9 @@ def test_stale_follow_path_result_cannot_replace_current_failure_reason(
     bridge = _bridge(mod)
     bridge._goal_generation = 12
     bridge._nav_failure_reason = "current goal failure"
-    goal_status = type("GoalStatus", (), {"STATUS_SUCCEEDED": 4, "STATUS_CANCELED": 5})
+    goal_status = type(
+        "GoalStatus", (), {"STATUS_SUCCEEDED": 4, "STATUS_CANCELED": 5, "STATUS_ABORTED": 6}
+    )
     monkeypatch.setattr(sys.modules["action_msgs.msg"], "GoalStatus", goal_status)
     result_future = MagicMock()
     result_future.result.return_value = type(
@@ -1375,7 +1379,7 @@ def test_hardware_terminal_result_stops_an_open_gate_once(mod, monkeypatch, term
     bridge._on_nav_cmd_vel(command)
     assert velocities == [command]
     velocities.clear()
-    statuses = SimpleNamespace(STATUS_SUCCEEDED=4, STATUS_CANCELED=5)
+    statuses = SimpleNamespace(STATUS_SUCCEEDED=4, STATUS_CANCELED=5, STATUS_ABORTED=6)
     monkeypatch.setattr(sys.modules["action_msgs.msg"], "GoalStatus", statuses)
     monkeypatch.setattr(
         sys.modules["geometry_msgs.msg"],
@@ -1440,7 +1444,9 @@ def test_hardware_reports_controller_acceptance_and_terminal_to_exploration(
     bridge.exploration.controller_accepted.assert_called_once_with(generation)
     bridge.exploration.controller_finished.assert_not_called()
 
-    goal_status = type("GoalStatus", (), {"STATUS_SUCCEEDED": 4, "STATUS_CANCELED": 5})
+    goal_status = type(
+        "GoalStatus", (), {"STATUS_SUCCEEDED": 4, "STATUS_CANCELED": 5, "STATUS_ABORTED": 6}
+    )
     monkeypatch.setattr(sys.modules["action_msgs.msg"], "GoalStatus", goal_status)
     outcome = MagicMock()
     outcome.result.return_value = SimpleNamespace(
