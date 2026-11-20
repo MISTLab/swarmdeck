@@ -759,14 +759,16 @@ def test_real_splice_typed_abort_preserves_bridge_failure_handling(
         zones = Mock(frame="odom")
         bridge._terrain_trip_recorder = Mock(return_value=zones)
         bridge._route_progress_pose = Mock(return_value={"x": 0.0, "y": 0.0})
+        tipped = NS(
+            x=0.0,
+            y=0.0,
+            roll=math.radians(tilt_deg),
+            pitch=0.0,
+            tilt=math.radians(tilt_deg),
+        )
+        # The route begins level (one asked past the terminal tilt is refused).
         bridge._attitude_sample = Mock(
-            return_value=NS(
-                x=0.0,
-                y=0.0,
-                roll=math.radians(tilt_deg),
-                pitch=0.0,
-                tilt=math.radians(tilt_deg),
-            )
+            return_value=NS(x=0.0, y=0.0, roll=0.0, pitch=0.0, tilt=0.0)
         )
         bridge._begin_tilt_retreat = Mock(return_value=True)
     _, executor, clients = local_rig
@@ -776,6 +778,8 @@ def test_real_splice_typed_abort_preserves_bridge_failure_handling(
     bridge._local_motion_sample = Mock(return_value=((0.0, 0.0), 0.0, 0.0))
     executor.begin("FOLLOW_ROUTE", 4, goal={"x": 8.0}, tolerance_m=0.3)
     accept(clients)
+    if not hardware:
+        bridge._attitude_sample.return_value = tipped  # it tips under way
     response = Future()
     bridge.path_client.send_goal_async.return_value = response
     with patch("adapters.exploration.follow_path_goal", return_value=Mock()):
