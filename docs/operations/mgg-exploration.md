@@ -350,49 +350,51 @@ carries, in the deployment frame, to 0.1 m:
   the route over the trails joins points only on one level.
 - `position`: where it is.
 - `heading`: its heading point. That is the global target it holds, else the
-  end of its latest path (kept 5 s), else where it stands.
+  end of its latest path (kept 5 s), else where it stands. Only local roaming
+  reads it (below).
 - `blocked` and `width`: where the robot was reported blocked (it did not move
   as commanded) and still keeps away from, the newest 16 as `[x, y, seconds
   left]` (to 10 s), and its body's width in metres (at most about 0.3 kB).
 - `frontiers`: the ways on a ground robot has left behind, as `[x, y, z]`: the
-  open frontiers of its own map 6–15 m from a ground trail that another ground
-  robot is nearer to than it is (by where each robot is, in a straight line),
-  the 16 nearest to those robots (at most about 0.3 kB). The ways on round
-  the robot itself are not sent: it is about to take them.
+  open frontiers of its own map 6–15 m from a ground trail that are another
+  ground robot's (Ownership, below), the 16 nearest to those robots (at most
+  about 0.3 kB). Its own are not sent: it is about to take them.
 
 A peer's position and heading point lapse 5 s after its last snapshot arrived;
 its trail does not. The rules that use them, one sentence each:
 
 | Rule | Where it acts |
 |---|---|
-| **Claim.** A frontier within 6 m of another robot's heading point is that robot's, and is not offered as a global target. | `selectCoverageTarget` |
-| **Tie.** Of two robots holding targets within 6 m of each other, the one nearer to its own target keeps it (the lower id when the two distances differ by 4 m or less); the other drops it without marking it. | `selectCoverageTarget`, `keepsTargetFrom` |
+| **Ownership.** An open frontier is the ground robot's that is nearest to it by route over the fleet's ground trails (to the trail point nearest the frontier; a robot off the trails, or a frontier more than 15 m from them, measures straight): a robot takes the nearest of its own, with none of its own the one it is least farther from than the robot nearest to it, drops a held target once another ground robot is 4 m nearer to it than it is (or than when it took it), and sends the frontiers of its map that are another's. In `fleet6-integ6-r1` (2026-11-19) 56 of the four followers' 96 targets were another robot's by route; they drove 40–160 m to them, and 72 of the 96 were dead ends. Replaces the claim by heading point and the tie between two robots' targets. | `selectCoverageTarget`, `fleetRoutes`, `sharedFrontiers` |
 | **No retake.** A target released for lack of progress (10 s, on the way to it or with a ground robot within 3 m) is not spent, and is not offered to that robot again until it has moved 6 m from where it stalled; the 10 s start when the local planner first reports a path toward the target, so a robot waiting in the departure queue or without a path is not stalled. | `selectCoverageTarget`, `onLocalPlannerStatus` |
 | **Trouble spots.** A place where a robot tipped or was reported blocked is shared, and a robot at least as wide as the reporter treats it as its own: where a robot tipped is a no-go zone for every platform (SwarmDeck shares those, see "Recoverable terrain trips"), where it was blocked is kept a body's radius from while exploring, for the reporter's own five minutes, by every robot no narrower; no target is offered or held in either. | `peerBlocked`, `inTroubleSpot`, local planner `setSharedBlocked` |
 | **Local roaming.** Where another robot is, its heading point and the straight line between them (a point every 2 m, only to a heading point within 15 m) count as that robot's trail in the local planner's gain, so a follower turns off instead of chasing the leader's tip. | `coverageVisited` to `visited_by_others` |
 | **Drone trail.** Ground a drone has flown over counts as seen (in the local gain, and in the 6–15 m band below), but ground robots do not route over it and it puts no frontier within reach. | `peerPoints` |
 | **Drone goals.** The drone chooses its goals from what it has itself seen and flown: a viewpoint within 4 m of its own trail (bar its last 4 m) is no goal, and no other robot's trail, position or heading closes one. (With the other robots' trails counted, five ground robots left the drone no goal for 19 of 20 minutes, and the rule that then sent it over their trails gave it a goal across 10 m of rock: `fleet6-integ1-r1`, `fleet6-integ2-r1`, 2026-11-14.) Ground robots still count the drone's trail as seen. | `droneTrail` |
-| **Never idle.** A robot whose local planner has nothing to gain takes the nearest frontier of its own map that lies 6–15 m from a ground robot's trail, else the nearest one whatever its distance from the trails, that is not looked at, spent, off its floor or another robot's. | `selectCoverageTarget` |
-| **Shared frontiers.** Each robot shares the open frontiers it has left behind, those another ground robot is nearer to than it is (bounded, 16), and a robot with nothing fresh locally takes the nearest unclaimed frontier of its own map or of those shared, routed over the trails; the claim rule is unchanged. | `sharedFrontiers`, `peerFrontiers`, `selectCoverageTarget` |
+| **Never idle.** A robot whose local planner has nothing to gain takes a frontier (Ownership) of its own map or of those shared that lies 6–15 m from a ground robot's trail, else one whatever its distance from the trails, that is not looked at, spent, held back or off its floor. | `selectCoverageTarget` |
+| **Shared frontiers.** Each robot shares the open frontiers of its map that are another ground robot's (bounded, 16); a robot with nothing fresh locally chooses among its own map's and those shared by Ownership, routed over the trails. | `sharedFrontiers`, `peerFrontiers`, `selectCoverageTarget` |
 
 A path that only follows another robot's trail (gain 0.3 a ray instead of 1)
 is still driven, but the local planner reports it as `following another
 robot's trail: no_gain`: nothing fresh. After 1 s of that the global planner
-offers a way on (this robot's or a shared one); a frontier outside the 6–15 m
-band is offered only once the local planner has nothing at all to gain. A
-shared target ends when a ground robot's trail has come within 6 m of it.
+offers a way on of its own (Ownership; of its map or a shared one), never
+another robot's: given the robot ahead's, a follower was drawn to that robot.
+A frontier outside the 6–15 m band, or another robot's, is offered only once
+the local planner has nothing at all to gain. A shared target ends when a
+ground robot's trail has come within 6 m of it.
 
 MGG logs each ground target when it is taken, `coverage target (x, y):`
 followed by `frontier`, `frontier outside the band` or `another robot's
-frontier`, and why it ended:
+frontier`, with `, another robot nearer` when it was taken with none of its
+own; and why it ended:
 `coverage target (x, y) ended:` followed by `arrived`, `stalled near it, given
 up`, `stalled on the way, released`, `stalled beside a robot, released`,
-`another robot's, released`, `where a robot tipped or was blocked, released`
-or `no longer a frontier`. Every
+`another robot's, released` (another ground robot came 4 m nearer),
+`where a robot tipped or was blocked, released` or `no longer a frontier`. Every
 `coverage_progress` event carries `select_ms`, the cost of the last 1 Hz
 selection with its trail route. After a search that offered nothing it also
-carries `refused`: how many frontiers were another robot's or held back
-(`claimed`), where a robot tipped or was blocked (`closed`), in a cell already
+carries `refused`: how many frontiers were held back after a stall
+(`held_back`), where a robot tipped or was blocked (`closed`), in a cell already
 looked at (`looked`), beside a spot where a target ended (`spent`), or off the
 robot's floor (`level`).
 
