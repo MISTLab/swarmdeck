@@ -913,7 +913,7 @@ def analyze(run: Path) -> dict:
     for trip in trips:
         trip["sim_s"] = round(trip["sim_s"] - start["sim_s"], 1)
     planning = metrics.planning_stats(metrics.planning_times_ms(mgg_events, mgg_lines))
-    handoff_counts = metrics.handoffs(mgg_lines)
+    targets = metrics.coverage_targets(mgg_lines)
     events = metrics.adapter_events(sim_lines)
     no_map = metrics.no_map_refusals(mgg_lines)
     coverage = coverage_series(run, start)
@@ -982,8 +982,8 @@ def analyze(run: Path) -> dict:
         "stuck_robot_minutes": sum(stuck.values()),
         "tilt_trip_count": len(trips),
         "tilt_trips": trips,
-        "handoff_count": sum(v["handoffs"] for v in handoff_counts.values()),
-        "handoffs": handoff_counts,
+        "coverage_target_count": sum(v["taken"] for v in targets.values()),
+        "coverage_targets": targets,
         "yield_count": sum(v["yields"] for v in events.values()),
         "priority_wait_count": sum(v["priority_waits"] for v in events.values()),
         "reservation_invalidation_count": sum(
@@ -1100,7 +1100,8 @@ def summary_line(result: dict) -> str:
         f"{result['run']}: area {result['final_area_m2']} m²{stale}, re-driven "
         f"{result['redriven_m']} m of {result['distance_m']} m, stuck "
         f"{result['stuck_robot_minutes']} robot-min, tilt trips "
-        f"{result['tilt_trip_count']}, handoffs {result['handoff_count']}, "
+        f"{result['tilt_trip_count']}, coverage targets "
+        f"{result['coverage_target_count']}, "
         f"yields {result['yield_count']}, priority waits "
         f"{result['priority_wait_count']}, reservation invalidations "
         f"{result['reservation_invalidation_count']}, no-map refusals "

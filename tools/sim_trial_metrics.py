@@ -15,7 +15,7 @@ functions take plain rows and log lines, so they are tested without a stack:
 - ``drone_departure_separation``: sampled world-ground-truth drone/ground
   origin distances in the first 60 simulated seconds after fleet Explore;
   synchronous samples only, with coverage gaps reported, not a safety verdict.
-- ``tilt_trips``, ``handoffs``, ``adapter_events``, ``no_map_refusals``,
+- ``tilt_trips``, ``coverage_targets``, ``adapter_events``, ``no_map_refusals``,
   ``cslam_gate_decisions``: from the adapter, MGG and peer logs, restricted
   to the trial's wall-time window; ``departures`` and ``planning_times_ms``
   from MGG's exploration events (and its ``mapping_age`` lines) in that window.
@@ -104,8 +104,12 @@ NO_MAP = "]: plan request refused: no map"
 GATE_LINE = re.compile(
     r"Inter-robot gate pre-solve [\d.]+ ms decisions=(?P<decisions>\[.*\])"
 )
-HANDOFF = "low-gain local path handed over"
-REPOSITION = "no local gain, repositioning over the global graph"
+# MGG's line per ground coverage target taken, and per target ended
+# (planner_coverage.cpp; docs/operations/mgg-exploration.md).
+COVERAGE_TARGET = re.compile(
+    r"\[(?P<robot>robot_\d+)\.mgg\.mggplanner_node\]: coverage target "
+    r"\(-?[\d.]+, -?[\d.]+\)(?: ended: (?P<ended>.+)|: (?P<taken>.+))$"
+)
 
 
 # ------------------------------------------------------------------ grids
@@ -631,18 +635,24 @@ def cslam_gate_decisions(timed_lines):
     return dict(counts)
 
 
-def handoffs(timed_lines):
-    """Per robot, MGG low-gain handoffs and global repositionings."""
-    counts = defaultdict(lambda: {"handoffs": 0, "repositionings": 0})
+def coverage_targets(timed_lines):
+    """Per robot, the ground coverage targets MGG's global planner took once
+    the local planner found no gain (``taken``), and why each ended
+    (``ended``: reason -> count)."""
+    counts = defaultdict(lambda: {"taken": 0, "ended": defaultdict(int)})
     for _, line in timed_lines:
-        robot = MGG_ROBOT.search(line)
-        if robot is None:
+        match = COVERAGE_TARGET.search(line)
+        if match is None:
             continue
-        if HANDOFF in line:
-            counts[robot[1]]["handoffs"] += 1
-        if REPOSITION in line:
-            counts[robot[1]]["repositionings"] += 1
-    return dict(counts)
+        robot = counts[match["robot"]]
+        if match["ended"] is not None:
+            robot["ended"][match["ended"]] += 1
+        else:
+            robot["taken"] += 1
+    return {
+        robot: {"taken": value["taken"], "ended": dict(sorted(value["ended"].items()))}
+        for robot, value in sorted(counts.items())
+    }
 
 
 def planning_times_ms(events, timed_mgg_lines):

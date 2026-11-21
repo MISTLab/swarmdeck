@@ -267,6 +267,9 @@ def _timed(lines):
     return [(metrics.log_wall_s(line), line) for line in lines]
 
 
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
 def test_tilted_recovery_zones_count_as_tilt_trips():
     to_sim = lambda wall: wall - 1790640000.0  # noqa: E731
     trips = metrics.tilt_trips(_timed(RUN13_SIM_LOG), to_sim)
@@ -365,23 +368,22 @@ def test_stuck_minutes_start_at_each_robots_own_departure():
     assert metrics.stuck_robot_minutes(rows, 0.0, 240.0)["late"] == 1
 
 
-def test_handoffs_come_from_the_planner_log():
-    prefix = "2026-09-27T11:20:26.286690374Z [mggplanner_node-1] [INFO] [1] "
-    lines = [
-        prefix + "[robot_0.mgg.mggplanner_node]: plan request: grid graph: ...; "
-        "179 ms (global 21, grid 116, gain 40, select 2); tour: ...; low-gain local "
-        "path handed over",
-        prefix + "[robot_1.mgg.mggplanner_node]: plan request: ...; 125 ms (global "
-        "23, grid 58); no local gain, repositioning over the global graph",
-        prefix + "[robot_1.mgg.mggplanner_node]: plan request: ...; 431 ms (global "
-        "2); keeps its low-gain local path",
-        prefix + "[robot_0.mgg.mgg_pci]: planner returned no path; retrying in 1.0 s",
-    ]
-    timed = [(0.0, line) for line in lines]
-    assert metrics.handoffs(timed) == {
-        "robot_0": {"handoffs": 1, "repositionings": 0},
-        "robot_1": {"handoffs": 0, "repositionings": 1},
+def test_coverage_targets_come_from_mggs_target_lines():
+    # fleet6-integ12-r1's MGG log: the first line of each way a coverage target
+    # was taken or ended. MGG logs no "low-gain local path handed over" or
+    # "repositioning over the global graph" line since it removed the legacy
+    # planner paths, so integ11/12 reported 0 handoffs.
+    lines = (FIXTURES / "fleet6_integ12_r1_coverage_targets.log").read_text().splitlines()
+    assert metrics.coverage_targets(_timed(lines)) == {
+        "robot_0": {"taken": 1, "ended": {}},
+        "robot_1": {"taken": 1, "ended": {"arrived": 1, "no longer a frontier": 1}},
+        "robot_2": {
+            "taken": 3,
+            "ended": {"stalled near it, given up": 1, "stalled on the way, released": 1},
+        },
+        "robot_3": {"taken": 0, "ended": {"another robot's, released": 1}},
     }
+    assert metrics.coverage_targets([]) == {}
 
 
 # fleet6-integ12-r1's own MGG log lines: its first local_request of robot_0,
@@ -389,7 +391,7 @@ def test_handoffs_come_from_the_planner_log():
 # local plans, two of its coverage_progress events and the drone's one, the
 # drone's first two drone_goal events and local plans, robot_1's first two
 # mapping_age lines.
-INTEG12_MGG_LOG = Path(__file__).parent / "fixtures" / "fleet6_integ12_r1_mgg.log"
+INTEG12_MGG_LOG = FIXTURES / "fleet6_integ12_r1_mgg.log"
 
 
 def test_planning_times_and_departures_come_from_mggs_events(tmp_path):
