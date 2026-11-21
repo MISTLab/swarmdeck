@@ -407,6 +407,14 @@ def spot_config(spot: str) -> dict:
     return yaml.safe_load((REPO / "configs" / f"{SPOT_PREFIX}{spot}.yaml").read_text())
 
 
+def drive_to_args(hazard: dict) -> list:
+    """sim_trial arguments that drive the robot to a spot's hazard pose (none without a yaw). One
+    ``--drive-to=X,Y,YAW`` word: after a separate ``--drive-to`` argparse takes a negative X for an option."""
+    if "yaw" not in hazard:
+        return []
+    return [f"--drive-to={hazard['x']},{hazard['y']},{hazard['yaw']}"]
+
+
 def run_trials(a, extra):
     spots = a.spots.split(",") if a.spots else spot_names()
     unknown = set(spots) - set(spot_names())
@@ -428,12 +436,7 @@ def run_trials(a, extra):
             command += ["run", "--scenario", f"configs/{SPOT_PREFIX}{spot}.yaml"]
             command += ["--minutes", f"{a.minutes:g}", "--label", label]
             command += extra or TRIAL_ARGS
-            hazard = spot_config(spot)["spot"]["hazard"]
-            if "yaw" in hazard:
-                command += [
-                    "--drive-to",
-                    f"{hazard['x']},{hazard['y']},{hazard['yaw']}",
-                ]
+            command += drive_to_args(spot_config(spot)["spot"]["hazard"])
             print(f"{label}: running", flush=True)
             with (trials / f"{label}.log").open("w") as log:
                 code = subprocess.run(
