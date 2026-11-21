@@ -91,12 +91,14 @@ DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024 * 1024
 # Metric geometry and planner surface extrema are compacted independently;
 # original qualified rays feed retained planner evidence. MGG bounds materialized
 # samples through map.mola.max_voxels and verifies raw source counts separately.
-DEFAULT_MAX_POINTS_PER_MAP = 2_000_000
+DEFAULT_MAX_POINTS_PER_MAP = 4_000_000
 # Native metric-only coarsening: 5 cm doubled at most six times. Planner
 # evidence retains its independent 20 cm grid and original measured rays.
 METRIC_RESOLUTIONS_M = tuple(0.05 * 2**step for step in range(7))
-# A replacement holds old and new metric geometry and planner evidence at once.
-DEFAULT_MAX_RESIDENT_POINTS = 4 * DEFAULT_MAX_POINTS_PER_MAP
+# A replacement holds old and new metric geometry and planner evidence at once:
+# a 4 M-voxel planner map with its samples (~8 M) plus a background rebuild's
+# 1.25x reservation, with margin.
+DEFAULT_MAX_RESIDENT_POINTS = 18_000_000
 DEFAULT_MAX_MAPS = 256
 DEFAULT_PARALLEL_PEERS = 4
 # A pose correction rebuilds a component: the MOLA replace and a planner grid

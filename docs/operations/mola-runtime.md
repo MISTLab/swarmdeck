@@ -86,8 +86,8 @@ timeout is logged with its keyframe count and duration.
 | Snapshot JSON | 64 MiB |
 | JSONL request / response | 64 KiB each |
 | Submaps / chunk references per component | 16,384 / 65,536 |
-| Materialized metric points / planner surface extrema | 2,000,000 each |
-| Runtime geometry and evidence units, including a replacement candidate | 8,000,000 |
+| Materialized metric points / planner surface extrema | 4,000,000 each |
+| Runtime geometry and evidence units, including a replacement candidate | 18,000,000 |
 | Resident component contexts (per peer runtime) | 256 |
 | Standalone native serialized artifact | 1 GiB |
 | Deployment native artifact / publication limit | 256 MiB |
@@ -101,7 +101,7 @@ limits to the native process and checks the advertised effective limits. Worker
 and native CLI resource flags can override their defaults.
 
 `kMaxPointsPerMap` (`swarmdeck_mapping/point_budget.hpp`) defaults to
-2,000,000. It bounds materialized metric points, planner surface extrema and a
+4,000,000. It bounds materialized metric points, planner surface extrema and a
 single decoded source keyframe, not the sum of historical observations.
 Metric geometry keeps a deterministic measured representative in each 5 cm
 voxel. The planner separately consumes original endpoints and qualified sensor
@@ -204,7 +204,7 @@ Turning on MOLA does not make unqualified Bistro unknown cells traversable.
 | Native planner limit | Default |
 | --- | --- |
 | Voxel resolution | 0.2 m |
-| Points (the runtime's `max_points_per_map`) / combined occupied and free voxels | 2,000,000 / 2,000,000 |
+| Points (the runtime's `max_points_per_map`) / combined occupied and free voxels | 4,000,000 / 4,000,000 |
 | Selected ray steps (one-shot build) / per keyframe (runtime rebuild, at least) / initial angular bins | 4,000,000 / 65,536 / 5° |
 | Ray sample spacing | 0.75 × voxel resolution |
 | Build deadline | 8 s |
