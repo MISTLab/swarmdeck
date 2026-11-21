@@ -62,11 +62,15 @@ NO_WAY_ON_S = 10.0
 # was commanded, it pushes against something. Nav2's progress checker takes
 # 20 s to say so, counts no turn, and the same path was planned again: planks
 # of 5 to 14 cm at the foot of SubT's ramp, under MGG's 0.2 m cells, held a
-# Bunker's turn on the spot for 16 minutes (2026-11-14). A second of MGG's
-# turn rate, or 0.3 m, is a command; less is not judged.
+# Bunker's turn on the spot for 16 minutes (2026-11-14). A turn command is
+# judged once it is what RPP sends a stalled robot over the window, 0.3 rad:
+# RPP limits its turn on the spot to the measured rate + 3.2 rad/s^2 x 0.05 s,
+# 0.16 rad/s for a jammed body (median of 5747 commands while a Bunker stood
+# astride a rail, rc-before-railramp-r2, 2026-11-22), which a second of MGG's
+# turn rate (0.6 rad) never judged. 0.3 m of travel is a command; less is not.
 BLOCKED_WINDOW_S = 2.0
 BLOCKED_SHARE = 0.25
-BLOCKED_MIN_TURN_RAD = 0.6
+BLOCKED_MIN_TURN_RAD = 0.3
 BLOCKED_MIN_TRAVEL_M = 0.3
 BLOCKED_REASON = "robot did not move as commanded"
 # A relayed command older than this is no longer what the robot is sent.

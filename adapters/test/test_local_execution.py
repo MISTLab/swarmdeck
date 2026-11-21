@@ -1177,6 +1177,15 @@ def test_commanded_motion_tells_blocked_from_moving_and_from_waiting():
     assert not any(commanded((0.1, 0.0), (0.0, 0.0), seconds=10))
 
 
+def test_commanded_motion_judges_rpps_turn_for_a_stalled_robot():
+    # RPP clamps its turn on the spot to the measured turn rate + 3.2 rad/s^2
+    # x 0.05 s: astride a rail head it sent the jammed Bunker 0.16 rad/s
+    # (median of 5747 commands, rc-before-railramp-r2's bag), never judged.
+    assert commanded((0.0, 0.16), (0.0, 0.0))[-1]
+    # The same rate made is a slow turn.
+    assert not any(commanded((0.0, 0.16), (0.0, 0.16), seconds=10))
+
+
 def test_commanded_motion_does_not_judge_commands_that_cancel_out():
     from adapters.local_execution import CommandedMotion
 
