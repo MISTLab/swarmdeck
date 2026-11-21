@@ -459,6 +459,32 @@ def test_planning_times_and_departures_come_from_mggs_events(tmp_path):
     assert sim_trial.planning_note({}) == "planning not timed (no MGG events)"
 
 
+def test_local_input_callbacks_count_toward_the_planning_period():
+    # The local planner node runs its scan, odometry and feedback callbacks on
+    # the planning cycle's thread: MGG (fleet-inputcost) reports their time
+    # since the previous cycle in local_plan, and the period's work is both.
+    # An older MGG's local_plan has no input_callbacks_ms: cycle time only.
+    def plan(robot, duration_ms, **extra):
+        payload = {"duration_ms": duration_ms, "session_id": "s", "request_id": "r"}
+        return {"kind": "local_plan", "robot_id": robot, "payload": {**payload, **extra}}
+
+    events = [
+        plan("robot_0", 80.0, input_callbacks_ms=150.0),
+        plan("robot_0", 90.0, input_callbacks_ms=0.0),
+        plan("robot_1", 70.0),
+    ]
+    times = metrics.planning_times_ms(events, [])
+    assert times == {
+        "local_plan": {"robot_0": [80.0, 90.0], "robot_1": [70.0]},
+        "local_inputs": {"robot_0": [150.0, 0.0]},
+        "local_period": {"robot_0": [230.0, 90.0]},
+    }
+    assert sim_trial.planning_note(metrics.planning_stats(times)) == (
+        "planning local plan p50 80.0 / p95 89.0 ms (3); local inputs p50 75.0 / "
+        "p95 142.5 ms (2); local period p50 160.0 / p95 223.0 ms (2)"
+    )
+
+
 def test_snapshot_copies_only_coherent_products(tmp_path):
     import hashlib
 

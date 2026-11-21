@@ -73,6 +73,15 @@ acceptance fields do not constitute terminal success. Durations and lengths
 are finite and nonnegative; identity fields accept strings or nonnegative
 integers, and map revisions are nonnegative integers.
 
+`local_plan` optional timing (MGG's local planner node): `phase_ms` splits
+`duration_ms` by stage; `input_callbacks_ms` is the wall time the node's one
+thread spent in its input callbacks (scans, odometry, feedback, guidance,
+zones, peers, `set_mode`) since its previous cycle, the plans they ran left
+out (MGG `fleet-inputcost` on). `duration_ms` + `input_callbacks_ms` is that
+thread's work per planning period (0.5 s): above it, the node falls behind
+its inputs. `tools/sim_trial.py` reports them as the `local_inputs` and
+`local_period` planning stages.
+
 `drone_goal` (MGG's planner, once a guidance tick of an exploring drone, no
 `session_id`): `source` is `viewpoint` (its selector's goal), `passed_view`
 (nothing open in its window: back along its own flown trail to the nearest
