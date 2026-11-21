@@ -331,8 +331,16 @@ class TerrainExclusions:
         # it. (A Scout Mini's trip 1.4 m from the drone's viewpoint refused
         # the drone's every route to it, "route refused: no_go_zone" on 241
         # planning cycles, and it stood 120 s: SubT, three ground robots and
-        # the drone, 2026-11-15.)
-        if getattr(self.bridge, "robot_type", None) in AERIAL_ROBOT_TYPES:
+        # the drone, 2026-11-15.) Nor is it a wall on a robot's way home: it
+        # crosses one under the live tilt guard and its planner's terrain
+        # certification. (A zone across the only way home refused every
+        # route home of 10 robots of fleet6-integ12..14, and none came home;
+        # 7 failed 11-93 s after the command, "no way on for 10 s: ... no_goal".)
+        planner = getattr(self.bridge, "objective_planner", None)
+        sent_home = getattr(planner, "sent_home", None)
+        if getattr(self.bridge, "robot_type", None) in AERIAL_ROBOT_TYPES or (
+            callable(sent_home) and sent_home() is True
+        ):
             centers = []
         projection = tuple(sorted(centers))
         if projection == self.last_projection:

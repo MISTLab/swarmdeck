@@ -156,6 +156,9 @@ class MggObjectivePlanning:
         self._objective_kind = None
         self._objective_goal = None
         self._active_route = None
+        # The goal generation of the Return Home claimed last; None after any
+        # other objective (sent_home).
+        self._home_generation = None
         self._planning_generation = None
         self._initial_claim_generation = None
         self._nav_failure_reason = None
@@ -643,6 +646,13 @@ class MggObjectivePlanning:
         # None: a route probe, which drives nothing and is owned by no goal.
         return generation is None or generation == self.bridge._goal_generation
 
+    def sent_home(self):
+        """Whether a Return Home owns this robot's goal: from its claim until
+        a newer goal (Explore, Stop, another objective) replaces it, ended or
+        not. Read without the planner lock: the terrain zones' tick asks."""
+        home = self._home_generation
+        return home is not None and home == self.bridge._goal_generation
+
     @staticmethod
     def _remaining(deadline):
         return math.inf if deadline is None else max(0.0, deadline - time.monotonic())
@@ -674,6 +684,7 @@ class MggObjectivePlanning:
             self._active_route = None
             self._initial_claim_generation = generation
             self._planning_generation = generation
+            self._home_generation = generation if objective == "return_home" else None
             self._nav_failure_reason = None
             self._nav_failure_generation = None
             self._controller_attempts = 0
