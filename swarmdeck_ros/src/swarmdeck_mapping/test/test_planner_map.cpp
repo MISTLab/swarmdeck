@@ -1029,20 +1029,21 @@ int main()
           },
           "product budget: 1003520 points, budget 1000000", true),
       "the product point budget is not the writer's max_points");
+  // One keyframe (4,096 points) more than the shared budget holds.
   MolaSubmapBridge over_bridge;
   over_bridge.replaceGeometrySnapshot(
-      keyframeSweep(489), version(0, '7'), "{}", identity('7'));
+      keyframeSweep(977), version(0, '7'), "{}", identity('7'));
   require(
       throwsWith(
           [&] { (void)buildNativePlannerGrid(*over_bridge.currentSnapshot()); },
-          "planner grid point budget exceeded: 2002944 points, budget 2000000",
+          "planner grid point budget exceeded: 4001792 points, budget 4000000",
           false),
       "a map over the shared budget was not refused with its numbers");
   PlannerGridLimits raised;
-  raised.max_points = 2'002'944;
+  raised.max_points = 4'001'792;
   require(
       buildNativePlannerGrid(*over_bridge.currentSnapshot(), raised)->point_count ==
-          2'002'944,
+          4'001'792,
       "a raised point budget did not admit the map");
 
   const auto first = writeNativePlannerGrid(*terrain_grid, root / "first.sdmgrid");

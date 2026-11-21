@@ -63,7 +63,9 @@ struct RuntimeLimits
   // product; see point_budget.hpp.
   std::size_t max_points_per_map{kMaxPointsPerMap};
   // A replacement holds the old and the new map of a component at once.
-  std::size_t max_resident_points{4 * kMaxPointsPerMap};
+  // A 4 M-voxel planner map with its surface samples (~8 M units) plus the
+  // background rebuild's reservation (1.25x), with margin.
+  std::size_t max_resident_points{18'000'000};
   std::size_t max_output_bytes{1024ULL * 1024ULL * 1024ULL};
   std::size_t max_planner_output_bytes{kMaxPlannerArtifactBytes};
 };
