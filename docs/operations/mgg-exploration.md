@@ -1048,7 +1048,11 @@ critic yet.
   where the robot had slid sideways, a tilted Bunker's body lay across SubT's
   crosswise passage and its way back was refused for 995 s
   (`fleet6-integ9-r1`, 2026-11-20; MGG test
-  `ItsWayBackIsCheckedAtTheHeadingItDroveThere`).
+  `ItsWayBackIsCheckedAtTheHeadingItDroveThere`). Occupied cells inside the
+  robot's own body where it stands are excused while it stands there: they are
+  its own returns or the ground it rests on; tilted in that passage, cells
+  there that turned occupied after it stopped refused every way back (MGG test
+  `WhatTheMapHoldsInsideItsStandingBodyDoesNotHoldItThere`).
 - **Other robots' bodies in the local map:** returns that fell inside another
   robot's reported body (within 1.1 m of the position SwarmDeck's peer
   coordination reports at 5 Hz on `/<robot>/mgg/local_planner/peer_positions`,
