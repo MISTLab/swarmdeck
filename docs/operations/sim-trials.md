@@ -148,16 +148,17 @@ overrides it):
 |---|---|
 | `coverage` | Per snapshot: the distinct 0.2 m world XY columns of the floor proxy, in cells and m². A planner-grid surface cell is floor when the two voxels above it are observed free. |
 | `redriven_m` | Scored, like `stuck_robot_minutes`, on each robot's first sample of every simulated second, the 1 Hz track earlier trials recorded, so the values stay comparable. Metres driven where the segment's end lies within 2 m (3-D) of where any robot, the same one included, drove more than 60 s earlier |
-| `stuck_robot_minutes` | Simulated minutes, summed over robots, during which a robot stayed within 0.5 m of where it was at the start of that minute. Each robot's minutes start at its own departure (`per_robot.<robot>.departure_s`, its first MGG plan request), so the staggered fleet release is not counted; a robot never released keeps the trial's clock. Only whole minutes of the trial count, with at least 48 samples and no gap over 5 s, so a partial tail or a recording gap adds nothing. It includes a robot that finished or was stopped. |
+| `stuck_robot_minutes` | Simulated minutes, summed over robots, during which a robot stayed within 0.5 m of where it was at the start of that minute. Each robot's minutes start at its own departure (`per_robot.<robot>.departure_s`, its first MGG `local_request` event), so the staggered fleet release is not counted; a robot never released keeps the trial's clock. Only whole minutes of the trial count, with at least 48 samples and no gap over 5 s, so a partial tail or a recording gap adds nothing. It includes a robot that finished or was stopped. |
 | `tilt_trips` | Each adapter tilt trip: robot, simulated time, `limit`/`rising`/`terminal` (the tilt guard's) or `tilted_recovery` (a failure with roll or pitch above 8°, whose trip zone the adapter records too), and the ground-truth position at that time. Logs from before the `tilted recovery (roll …)` line count its `skipping wedge escape: roll or pitch exceeds 8°` line instead |
 | `handoff_count` | MGG "low-gain local path handed over" lines; `handoffs` also counts "repositioning over the global graph" per robot |
 | `yield_count`, `priority_wait_count`, `reservation_invalidation_count` | The adapter's peer yields, departure-priority waits and reservations invalidated by a material map correction; `adapter_events` has them per robot |
 | `no_map_refusal_count` | MGG `plan request refused: no map` lines (`no_map_refusals` per robot). MGG throttles that warning to one per 5 s per robot, so this is a lower bound |
 | `cslam_gate` | The C-SLAM inter-robot gate's decisions (`first_link`, `admitted`, `refused`, `pcm_admitted`) in the trial's last `Inter-robot gate pre-solve` line: every solve re-decides every candidate |
-| `plan_time_median_ms` | Median of every MGG plan request's total time |
+| `planning` | Per MGG planning stage, `fleet` and `per_robot` `count`, `p50_ms`, `p95_ms`, `max_ms` (wall milliseconds, as MGG times them): `local_plan` (`local_plan` `duration_ms`, one local planning cycle, every 0.5 s wall), `coverage_select` (`coverage_progress` `select_ms`, the 1 Hz ground target selection; not the drone's), `drone_goal` (`drone_goal` `answer_ms`, the drone's 1 Hz planning cycle), `selector_cycle` (`duration_ms`, when MGG sends it) and `map_install` (`mapping_age` `authority_to_mgg_age_s`: heartbeat to grid installed, on the map's worker) |
 
 The one-line summary also names the yields, priority waits, reservation
-invalidations, no-map refusals and the gate's refused and admitted counts.
+invalidations, no-map refusals, the gate's refused and admitted counts and
+each planning stage's fleet-wide p50 / p95.
 
 Logs are windowed to the trial's wall time. Log time is converted to
 simulated time through the recorder's samples, which follow a changing

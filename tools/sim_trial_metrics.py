@@ -15,9 +15,10 @@ functions take plain rows and log lines, so they are tested without a stack:
 - ``drone_departure_separation``: sampled world-ground-truth drone/ground
   origin distances in the first 60 simulated seconds after fleet Explore;
   synchronous samples only, with coverage gaps reported, not a safety verdict.
-- ``tilt_trips``, ``handoffs``, ``plan_times_ms``, ``adapter_events``,
-  ``no_map_refusals``, ``departures``, ``cslam_gate_decisions``: from the
-  adapter, MGG and peer logs, restricted to the trial's wall-time window.
+- ``tilt_trips``, ``handoffs``, ``adapter_events``, ``no_map_refusals``,
+  ``cslam_gate_decisions``: from the adapter, MGG and peer logs, restricted
+  to the trial's wall-time window; ``departures`` and ``planning_times_ms``
+  from MGG's exploration events (and its ``mapping_age`` lines) in that window.
 
 Run as a script inside the mapping image (``snapshot`` command), it copies
 each robot's coherent ``<peer>/planning/mola`` product from a read-only
@@ -60,7 +61,27 @@ TILTED_RECOVERY_LINE = re.compile(
 LEGACY_TILTED_RECOVERY_LINE = re.compile(
     r"\[(?P<robot>[A-Za-z0-9_]+)\] skipping wedge escape: roll or pitch exceeds 8°"
 )
+# The total of a legacy MGG "plan request:" line (before MGG d9b7e1e, which
+# removed the ground plan service); tools/exploration_score.py reads old logs.
 PLAN_TIME = re.compile(r"; (\d+) ms \(global")
+# MGG's line per planner grid installed (planner_node.cpp ``on_install``).
+MAPPING_AGE = re.compile(r"\]: mapping_age (\{.*\})")
+# The event kinds ``departures`` and ``planning_times_ms`` read, and the
+# planning stages in summary order.
+PLANNING_EVENT_KINDS = (
+    "local_request",
+    "local_plan",
+    "coverage_progress",
+    "drone_goal",
+    "selector_cycle",
+)
+PLANNING_STAGES = (
+    "local_plan",
+    "coverage_select",
+    "drone_goal",
+    "selector_cycle",
+    "map_install",
+)
 MGG_ROBOT = re.compile(r"\[(robot_\d+)\.mgg\.mggplanner_node\]")
 # The adapter's own lines for a route stopped for a peer robot
 # (adapters/peer_separation.py) and for a reservation lost to a map
@@ -80,7 +101,6 @@ ADAPTER_EVENTS = {
     ),
 }
 NO_MAP = "]: plan request refused: no map"
-PLAN_REQUEST = "]: plan request"
 GATE_LINE = re.compile(
     r"Inter-robot gate pre-solve [\d.]+ ms decisions=(?P<decisions>\[.*\])"
 )
@@ -392,6 +412,24 @@ def window_lines(lines, start_wall: float, end_wall: float):
     return result
 
 
+def window_events(path: Path, start_wall: float, end_wall: float, kinds):
+    """The ``exploration_events.jsonl`` rows of ``kinds`` whose producer wall
+    time lies inside ``[start, end]``, in file order; empty without the file."""
+    if not path.exists():
+        return []
+    needles = [f'"kind":"{kind}"'.encode() for kind in kinds]
+    result = []
+    with path.open("rb") as stream:
+        for line in stream:
+            # Skip the bulk (coverage cells, mesh counters) before parsing.
+            if not any(needle in line for needle in needles):
+                continue
+            event = json.loads(line)
+            if event["kind"] in kinds and start_wall <= event["wall"] <= end_wall:
+                result.append(event)
+    return result
+
+
 # ------------------------------------------------------------------ logs
 
 
@@ -499,19 +537,19 @@ def no_map_refusals(timed_lines):
     return dict(sorted(counts.items()))
 
 
-def departures(timed_lines, to_sim):
-    """Per robot, the simulated time of its first MGG plan request.
+def departures(events, to_sim):
+    """Per robot, the simulated time of its first ``local_request`` event.
 
-    MGG plans only once the robot's exploration is started, so this is a
-    proxy for its release, refused plan or not (not an exact command time).
-    Use each robot's observed request, never its fleet index: airborne drones
-    in flight state ``flying`` bypass ``fleet.departure`` while the rest stagger.
+    MGG's local planner asks for its first path once the robot's exploration
+    is started, so this is a proxy for its release (not an exact command
+    time). Use each robot's observed request, never its fleet index: airborne
+    drones in flight state ``flying`` bypass ``fleet.departure`` while the
+    rest stagger. The event's wall time is converted like the logs' times.
     """
     first = {}
-    for wall, line in timed_lines:
-        robot = MGG_ROBOT.search(line)
-        if robot is not None and PLAN_REQUEST in line and robot[1] not in first:
-            first[robot[1]] = to_sim(wall)
+    for event in events:
+        if event["kind"] == "local_request" and event["robot_id"] not in first:
+            first[event["robot_id"]] = to_sim(event["wall"])
     return first
 
 
@@ -607,23 +645,78 @@ def handoffs(timed_lines):
     return dict(counts)
 
 
-def plan_times_ms(timed_lines):
-    """Every MGG plan request's total time, milliseconds, in log order."""
-    return [
-        int(match[1])
-        for _, line in timed_lines
-        if "plan request:" in line and (match := PLAN_TIME.search(line))
-    ]
+def planning_times_ms(events, timed_mgg_lines):
+    """``{stage: {robot: [ms, ...]}}``: every MGG planning time, in order.
+
+    Each stage is what MGG itself times (docs/operations/
+    exploration-v2-events.md, mgg-exploration.md):
+
+    - ``local_plan``: ``local_plan`` ``duration_ms``, one local planning
+      cycle (ground lattice or aerial), every 0.5 s wall;
+    - ``coverage_select``: ``coverage_progress`` ``select_ms``, the last 1 Hz
+      ground target selection with its trail route; a drone (a robot that
+      sends ``drone_goal``) selects no ground target, so its zeros are left out;
+    - ``drone_goal``: ``drone_goal`` ``answer_ms``, the drone's planning cycle;
+    - ``selector_cycle``: ``selector_cycle`` ``duration_ms``, when present;
+    - ``map_install``: ``mapping_age`` ``authority_to_mgg_age_s`` (log line),
+      authority heartbeat to grid installed, on the map's worker.
+    """
+    drones = {e["robot_id"] for e in events if e["kind"] == "drone_goal"}
+    times = defaultdict(lambda: defaultdict(list))
+    for event in events:
+        kind, robot, payload = event["kind"], event["robot_id"], event["payload"]
+        if kind in ("local_plan", "selector_cycle"):
+            times[kind][robot].append(payload["duration_ms"])
+        elif kind == "drone_goal":
+            times[kind][robot].append(payload["answer_ms"])
+        elif (
+            kind == "coverage_progress"
+            and robot not in drones
+            and payload.get("active")
+            and "select_ms" in payload
+        ):
+            times["coverage_select"][robot].append(payload["select_ms"])
+    for _, line in timed_mgg_lines:
+        match = MAPPING_AGE.search(line)
+        if match is not None:
+            age = json.loads(match[1])
+            times["map_install"][age["robot_id"]].append(
+                1000.0 * age["authority_to_mgg_age_s"]
+            )
+    return {stage: dict(robots) for stage, robots in times.items()}
 
 
-def median(values):
+def timing_stats(values):
+    """``{count, p50_ms, p95_ms, max_ms}`` (linear percentiles), 0.1 ms."""
     ordered = sorted(values)
     if not ordered:
-        return None
-    middle = len(ordered) // 2
-    if len(ordered) % 2:
-        return ordered[middle]
-    return (ordered[middle - 1] + ordered[middle]) / 2
+        return {"count": 0, "p50_ms": None, "p95_ms": None, "max_ms": None}
+
+    def percentile(q):
+        at = q * (len(ordered) - 1)
+        low = math.floor(at)
+        high = min(low + 1, len(ordered) - 1)
+        return round(ordered[low] + (ordered[high] - ordered[low]) * (at - low), 1)
+
+    return {
+        "count": len(ordered),
+        "p50_ms": percentile(0.5),
+        "p95_ms": percentile(0.95),
+        "max_ms": round(ordered[-1], 1),
+    }
+
+
+def planning_stats(times):
+    """Per stage, ``timing_stats`` fleet-wide (``fleet``) and per robot."""
+    return {
+        stage: {
+            "fleet": timing_stats([v for values in robots.values() for v in values]),
+            "per_robot": {
+                robot: timing_stats(values) for robot, values in sorted(robots.items())
+            },
+        }
+        for stage, robots in sorted(times.items())
+    }
 
 
 # ------------------------------------------------- in-container snapshot

@@ -899,14 +899,20 @@ def analyze(run: Path) -> dict:
             end["wall_s"],
         )
     )
-    departures = metrics.departures(mgg_lines, to_sim)
+    mgg_events = metrics.window_events(
+        run / "exploration_events.jsonl",
+        start["wall_s"],
+        end["wall_s"],
+        metrics.PLANNING_EVENT_KINDS,
+    )
+    departures = metrics.departures(mgg_events, to_sim)
     stuck = metrics.stuck_robot_minutes(
         per_second, start["sim_s"], end["sim_s"], departures=departures
     )
     trips = metrics.tilt_trips(sim_lines, to_sim, window)
     for trip in trips:
         trip["sim_s"] = round(trip["sim_s"] - start["sim_s"], 1)
-    plans = metrics.plan_times_ms(mgg_lines)
+    planning = metrics.planning_stats(metrics.planning_times_ms(mgg_events, mgg_lines))
     handoff_counts = metrics.handoffs(mgg_lines)
     events = metrics.adapter_events(sim_lines)
     no_map = metrics.no_map_refusals(mgg_lines)
@@ -988,8 +994,7 @@ def analyze(run: Path) -> dict:
         "no_map_refusal_count": sum(no_map.values()),
         "no_map_refusals": no_map,
         "cslam_gate": metrics.cslam_gate_decisions(peer_lines),
-        "plan_count": len(plans),
-        "plan_time_median_ms": metrics.median(plans),
+        "planning": planning,
         "drone_flags": drone_flags(run, start),
         "drone_wall_clearance": drone_wall_clearance(run, start, rows),
         "map_products_stopped": map_products_stopped(run, start),
@@ -1019,6 +1024,20 @@ def paired_fractions(results: list[dict]) -> dict:
             for sample, columns in zip(result["coverage"], result["_coverage_columns"])
         ]
     return {"union_area_m2": len(union) * metrics.RESOLUTION_M**2, "runs": fractions}
+
+
+def planning_note(planning) -> str:
+    """The summary's fleet-wide p50/p95 of each MGG planning stage."""
+    stages = [
+        f"{stage.replace('_', ' ')} p50 {stats['p50_ms']} / p95 {stats['p95_ms']} ms "
+        f"({stats['count']})"
+        for stage, stats in (
+            (stage, planning[stage]["fleet"])
+            for stage in metrics.PLANNING_STAGES
+            if stage in planning
+        )
+    ]
+    return "planning " + ("; ".join(stages) if stages else "not timed (no MGG events)")
 
 
 def realtime_factor_note(rtf) -> str:
@@ -1087,7 +1106,7 @@ def summary_line(result: dict) -> str:
         f"{result['reservation_invalidation_count']}, no-map refusals "
         f"{result['no_map_refusal_count']}, C-SLAM gate refused "
         f"{gate.get('refused', 0)} / admitted {gate.get('admitted', 0)}, "
-        f"plan median {result['plan_time_median_ms']} ms ({result['plan_count']} plans)"
+        f"{planning_note(result['planning'])}"
         + realtime_factor_note(result.get("realtime_factor"))
         + tick_gap_note(result.get("tick_gaps"))
         + "".join(

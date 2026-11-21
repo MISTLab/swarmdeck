@@ -1589,7 +1589,7 @@ Explore still cancel pending departures; a per-robot Explore is therefore
 not a safe way to release the drone during an existing ground stagger.
 
 **Release measurements.** `tools/sim_trial_metrics.py` uses each robot's first
-observed MGG plan request as a release-time proxy, not fleet index × 30 s;
+MGG `local_request` event as a release-time proxy, not fleet index × 30 s;
 this remains valid when the drone starts first (planner latency still applies).
 `scripts/drone_run_report.py` judges timestamped state and trajectory samples,
 with no inferred stagger schedule. Its standalone recorder starts only the

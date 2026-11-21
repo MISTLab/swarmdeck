@@ -4,6 +4,7 @@ import json
 import math
 import os
 import struct
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -295,39 +296,25 @@ def test_peer_stops_and_reservation_invalidations_are_counted_per_robot():
 MGG_PREFIX = "2026-09-29T01:00:32.140078311Z [mggplanner_node-1] [WARN] [1] "
 
 
-def test_no_map_refusals_and_departures_come_from_the_planner_log():
+def test_no_map_refusals_come_from_the_planner_log():
     lines = [
-        "2026-09-29T00:01:03.210045827Z [mggplanner_node-1] [INFO] [1] "
-        "[robot_0.mgg.mggplanner_node]: plan request: grid graph: ...",
         "2026-09-29T00:01:33.365651348Z [mggplanner_node-1] [WARN] [1] "
         "[robot_1.mgg.mggplanner_node]: plan request refused: no map",
-        "2026-09-29T00:02:03.237879675Z [mggplanner_node-1] [INFO] [1] "
-        "[robot_1.mgg.mggplanner_node]: plan request: grid graph: ...",
         MGG_PREFIX + "[robot_0.mgg.mggplanner_node]: plan request refused: no map",
         MGG_PREFIX + "[robot_0.mgg.mgg_pci]: planner returned no path; retrying "
         "in 1.0 s",
     ]
-    timed = _timed(lines)
-    assert metrics.no_map_refusals(timed) == {"robot_0": 1, "robot_1": 1}
-    to_sim = lambda wall: wall - 1790640000.0  # noqa: E731
-    departures = metrics.departures(timed, to_sim)
-    # A robot departs when the fleet releases it: its first plan request,
-    # refused or not.
-    assert departures == {
-        "robot_0": pytest.approx(63.210, abs=1e-3),
-        "robot_1": pytest.approx(93.366, abs=1e-3),
-    }
+    assert metrics.no_map_refusals(_timed(lines)) == {"robot_0": 1, "robot_1": 1}
 
 
 def test_departures_observe_drone_first_instead_of_inferred_fleet_order():
-    timed = [
-        (wall, f"[robot_{robot}.mgg.mggplanner_node]: plan request: grid graph: ...")
+    events = [
+        {"kind": "local_request", "robot_id": f"robot_{robot}", "wall": wall}
         for wall, robot in [(100.1, 4), (100.2, 0), (130.2, 1), (160.2, 2), (190.2, 3)]
     ]
-    timed.append(
-        (200.0, "[robot_4.mgg.mggplanner_node]: plan request: grid graph: ...")
-    )
-    assert metrics.departures(timed, lambda wall: wall - 100.0) == pytest.approx(
+    events.append({"kind": "local_request", "robot_id": "robot_4", "wall": 200.0})
+    events.insert(1, {"kind": "local_plan", "robot_id": "robot_5", "wall": 100.15})
+    assert metrics.departures(events, lambda wall: wall - 100.0) == pytest.approx(
         {
             "robot_4": 0.1,
             "robot_0": 0.2,
@@ -378,7 +365,7 @@ def test_stuck_minutes_start_at_each_robots_own_departure():
     assert metrics.stuck_robot_minutes(rows, 0.0, 240.0)["late"] == 1
 
 
-def test_handoffs_and_plan_times_come_from_the_planner_log():
+def test_handoffs_come_from_the_planner_log():
     prefix = "2026-09-27T11:20:26.286690374Z [mggplanner_node-1] [INFO] [1] "
     lines = [
         prefix + "[robot_0.mgg.mggplanner_node]: plan request: grid graph: ...; "
@@ -395,10 +382,79 @@ def test_handoffs_and_plan_times_come_from_the_planner_log():
         "robot_0": {"handoffs": 1, "repositionings": 0},
         "robot_1": {"handoffs": 0, "repositionings": 1},
     }
-    assert metrics.plan_times_ms(timed) == [179, 125, 431]
-    assert metrics.median([179, 125, 431]) == 179
-    assert metrics.median([1, 2]) == 1.5
-    assert metrics.median([]) is None
+
+
+# fleet6-integ12-r1's own MGG log lines: its first local_request of robot_0,
+# robot_1 (released 30 s later) and the drone robot_5, robot_1's first three
+# local plans, two of its coverage_progress events and the drone's one, the
+# drone's first two drone_goal events and local plans, robot_1's first two
+# mapping_age lines.
+INTEG12_MGG_LOG = Path(__file__).parent / "fixtures" / "fleet6_integ12_r1_mgg.log"
+
+
+def test_planning_times_and_departures_come_from_mggs_events(tmp_path):
+    # MGG logs no "plan request: …; N ms (global" line since it removed the
+    # ground plan service: integ12's summaries said "plan median None ms (0
+    # plans)" and no robot departed, so its staggered release counted as stuck.
+    log = INTEG12_MGG_LOG.read_text()
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs" / "fleet6-integ12-mgg-1.log").write_text(log)
+    sim_trial.extract_exploration_events(tmp_path)
+    # The run's start.json / end.json wall times and two of its recorder samples.
+    start_wall, end_wall = 1795244885.4844933, 1795246920.538604
+    to_sim = metrics.wall_to_sim(
+        [
+            (1795244897.425, 42.4),
+            (1795244897.592, 42.5),
+            (1795244947.593, 72.5),
+            (1795244947.758, 72.6),
+        ]
+    )
+    events = metrics.window_events(
+        tmp_path / "exploration_events.jsonl",
+        start_wall,
+        end_wall,
+        metrics.PLANNING_EVENT_KINDS,
+    )
+    departures = metrics.departures(events, to_sim)
+    assert departures == {
+        "robot_5": pytest.approx(42.48, abs=0.01),
+        "robot_0": pytest.approx(42.48, abs=0.01),
+        "robot_1": pytest.approx(72.52, abs=0.01),
+    }
+    times = metrics.planning_times_ms(
+        events, metrics.window_lines(log.splitlines(), start_wall, end_wall)
+    )
+    assert times == {
+        "local_plan": {
+            "robot_5": [0.005648, 302.549347],
+            "robot_1": [92.450153, 46.193301, 81.458303],
+        },
+        "drone_goal": {"robot_5": [0.071379, 37.004006]},
+        # The drone's coverage_progress (select_ms 0.0) is not a selection.
+        "coverage_select": {"robot_1": [0.013878, 0.025398]},
+        # The first mapping_age line precedes the run's start.
+        "map_install": {"robot_1": [9.0]},
+    }
+    planning = metrics.planning_stats(times)
+    assert planning["local_plan"]["fleet"] == {
+        "count": 5,
+        "p50_ms": 81.5,
+        "p95_ms": 260.5,
+        "max_ms": 302.5,
+    }
+    assert planning["local_plan"]["per_robot"]["robot_1"] == {
+        "count": 3,
+        "p50_ms": 81.5,
+        "p95_ms": 91.4,
+        "max_ms": 92.5,
+    }
+    assert sim_trial.planning_note(planning) == (
+        "planning local plan p50 81.5 / p95 260.5 ms (5); coverage select p50 0.0 "
+        "/ p95 0.0 ms (2); drone goal p50 18.5 / p95 35.2 ms (2); map install p50 "
+        "9.0 / p95 9.0 ms (1)"
+    )
+    assert sim_trial.planning_note({}) == "planning not timed (no MGG events)"
 
 
 def test_snapshot_copies_only_coherent_products(tmp_path):
@@ -566,6 +622,30 @@ def _write_run(run, *, floor_x):
         inside + "[mggplanner_node-1] [WARN] [1] [robot_0.mgg.mggplanner_node]: "
         "plan request refused: no map\n"
     )
+    request = dict(
+        v=1,
+        kind="local_request",
+        robot_id="robot_0",
+        stamp=110.0,
+        wall=1010.0,
+        boot="08ea1a5cfb194b8680748ce57c78cbca",
+        seq=0,
+        payload=dict(
+            continuation=False,
+            frame_id="robot_0/odom",
+            mode="explore",
+            pose=dict(x=0.0, y=0.0, z=0.0, yaw=0.0),
+            request_id="r",
+            session_id="s",
+            stamp=110.0,
+        ),
+    )
+    (run / "logs" / "swarmdeck-mgg-1.log").write_text(
+        inside + "[mgg_local_planner_node-3] [INFO] [1] "
+        "[robot_0.mgg.local_planner.mggplanner_node]: SDEVT1 "
+        + json.dumps(request, separators=(",", ":"))
+        + "\n"
+    )
 
 
 def test_analyze_scores_a_saved_run_and_pairs_runs(tmp_path):
@@ -594,7 +674,7 @@ def test_analyze_scores_a_saved_run_and_pairs_runs(tmp_path):
             "unplaced_robots": {"robot_1": "not in the fleet"},
         },
     ]
-    # Released at its first plan request, 10 s in: no whole minute is left.
+    # Released at its first local_request, 10 s in: no whole minute is left.
     assert saved["per_robot"]["robot_0"]["departure_s"] == 10.0
     assert saved["stuck_robot_minutes"] == 0
     assert saved["yield_count"] == 1 and saved["priority_wait_count"] == 0
@@ -606,7 +686,8 @@ def test_analyze_scores_a_saved_run_and_pairs_runs(tmp_path):
     assert saved["redriven_m"] == 0.0
     # The run-9 trip is outside this run's wall window.
     assert saved["tilt_trip_count"] == 0
-    assert saved["plan_time_median_ms"] is None
+    # Its one local_request times no planning stage.
+    assert saved["planning"] == {}
     line = sim_trial.summary_line(result)
     assert "stuck 0 robot-min" in line
     assert (
@@ -2623,7 +2704,8 @@ def test_archive_extracts_events_and_reports_truncated_tail(tmp_path):
         json.loads(line)
         for line in (tmp_path / "exploration_events.jsonl").read_text().splitlines()
     ]
-    assert len(events) == 2
+    # _write_run's own local_request is the third.
+    assert [e["seq"] for e in events if e["kind"] == "goal"] == [0, 1]
     assert (
         json.loads((tmp_path / "exploration_events_stats.json").read_text())[
             "warning_count"
