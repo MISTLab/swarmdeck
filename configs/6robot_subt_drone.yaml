@@ -50,24 +50,28 @@ fleet:
       auto_relaunch: true
 
 map:
-  # The staging hangar: x -20 (back wall) to -10.5 (front wall, with the
-  # 3.3 m gate at y = 0), walls at y = +-5.5. Two columns lined up with the
-  # gate and facing the tunnel (+x), as 4robot_subt_finals.yaml, with the
-  # fifth ground robot behind the left column.
+  # The staging hangar: x -20 (back wall; a 0.57 m ledge from x -20.0) to
+  # -10.5 (front wall, with the 3.3 m gate at y = 0), walls at y = +-5.5 (a
+  # 0.52 m ledge from y -5.0). Two columns lined up with the gate and facing
+  # the tunnel (+x), the fifth ground robot behind the left column, the
+  # front row 2.0 m from the front wall. Every ground slot stands farther
+  # from the drone's pad than the pad's no-go reach (2.43 m for a Bunker)
+  # plus 0.6 m, the largest home-goal shift measured: with the front row at
+  # x -14.5, robot_3's slot stood 2.50 m off and its Return Home was refused
+  # as entering the pad zone once its home goal moved 0.21 m
+  # (fleet6-integ11-r1).
   start_poses:
-    robot_0: {x: -14.5, y: 1.0, z: 0.15, yaw: 0.0}
-    robot_1: {x: -14.5, y: -1.0, z: 0.15, yaw: 0.0}
-    robot_2: {x: -16.5, y: 1.0, z: 0.15, yaw: 0.0}
-    robot_3: {x: -16.5, y: -1.0, z: 0.15, yaw: 0.0}
-    robot_4: {x: -18.5, y: 1.0, z: 0.15, yaw: 0.0}
-    # The drone's pad: 1.8 m from the back and side walls (its take-off
-    # radius is 1.755 m), facing the gate at (-10.5, 0), and every ground
-    # slot farther from it than the pad's no-go reach (2.43 m for a Bunker)
-    # plus 0.6 m, the largest home-goal shift measured: at (-18.0, -3.0)
-    # robot_3's slot stood 2.50 m off and its Return Home was refused as
-    # entering the pad zone once its home goal moved 0.21 m
-    # (fleet6-integ11-r1).
-    robot_5: {x: -18.2, y: -3.7, z: 0.05, yaw: 0.4479}
+    robot_0: {x: -13.0, y: 1.0, z: 0.15, yaw: 0.0}
+    robot_1: {x: -13.0, y: -1.0, z: 0.15, yaw: 0.0}
+    robot_2: {x: -15.0, y: 1.0, z: 0.15, yaw: 0.0}
+    robot_3: {x: -15.0, y: -1.0, z: 0.15, yaw: 0.0}
+    robot_4: {x: -17.0, y: 1.0, z: 0.15, yaw: 0.0}
+    # The drone's pad, as 5robot_subt_drone.yaml: 2.0 m from the back
+    # wall's ledge and from the side wall's, facing the gate at (-10.5, 0),
+    # and its take-off radius (1.755 m) clear of every ground robot's body.
+    # Nearer the walls (-18.2, -3.7) its take-off was refused: "the space
+    # above is not clear" (fleet6-integ12-r1).
+    robot_5: {x: -18.0, y: -3.0, z: 0.05, yaw: 0.3805}
 
 alerts:
   unattended_threshold_s: 45

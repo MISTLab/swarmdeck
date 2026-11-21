@@ -21,8 +21,11 @@ from swarmdeck_server.fleet.drone_pads import pad_reach, platform_spec
 
 REPO = Path(__file__).parents[2]
 # The staging hangar (configs/4robot_subt_finals.yaml): back wall, front
-# wall with the gate, side walls.
+# wall with the gate, side walls; and the ledges along the back wall (0.57 m
+# high from x -20.0) and the side wall (0.52 m from |y| 5.0), which the
+# drone's take-off check sees (ground truth, subt_ground_score).
 BACK_X, FRONT_X, SIDE_Y = -20.0, -10.5, 5.5
+BACK_LEDGE_X, SIDE_LEDGE_Y = -20.0, 5.0
 DRONE = "robot_5"
 
 
@@ -110,8 +113,8 @@ def test_the_pad_keeps_the_take_off_radius_clear(config, platforms):
     radius = takeoff_clearance_radius(
         flight.takeoff_height_m, flight.base_height_m + spec.lidar_z
     )
-    assert pad["x"] - BACK_X > radius
-    assert SIDE_Y - abs(pad["y"]) > radius
+    assert pad["x"] - BACK_LEDGE_X > radius
+    assert SIDE_LEDGE_Y - abs(pad["y"]) > radius
     assert pad["yaw"] == pytest.approx(
         math.atan2(0.0 - pad["y"], FRONT_X - pad["x"]), abs=1e-3
     )
