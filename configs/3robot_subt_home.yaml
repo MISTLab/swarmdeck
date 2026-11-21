@@ -24,9 +24,9 @@ map:
   # The first three hangar slots of 6robot_subt_drone.yaml: two Bunkers in
   # the front row, the Scout Mini behind robot_0.
   start_poses:
-    robot_0: {x: -14.5, y: 1.0, z: 0.15, yaw: 0.0}
-    robot_1: {x: -14.5, y: -1.0, z: 0.15, yaw: 0.0}
-    robot_2: {x: -16.5, y: 1.0, z: 0.15, yaw: 0.0}
+    robot_0: {x: -13.0, y: 1.0, z: 0.15, yaw: 0.0}
+    robot_1: {x: -13.0, y: -1.0, z: 0.15, yaw: 0.0}
+    robot_2: {x: -15.0, y: 1.0, z: 0.15, yaw: 0.0}
 
 alerts:
   unattended_threshold_s: 45
