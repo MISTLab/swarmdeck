@@ -183,7 +183,7 @@ def validate_event(event: dict) -> dict:
         # MGG's planner, once a guidance tick: what the drone was sent to.
         _require(
             payload.get("source")
-            in ("viewpoint", "passed_view", "roadmap", "none"),
+            in ("viewpoint", "passed_view", "shared_frontier", "roadmap", "none"),
             "invalid drone_goal source",
         )
         _require(
