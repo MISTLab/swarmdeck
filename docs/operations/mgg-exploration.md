@@ -1019,7 +1019,12 @@ critic yet.
   backs the robot out along its own track, more than its length, and while
   exploring keeps its paths a body's radius from that spot for five minutes
   (the newest 32 spots; after that it may be tried again, so a report where
-  nothing holds the robot does not close a tunnel for good). The way back
+  nothing holds the robot does not close a tunnel for good). One spot per
+  place it jams: a new spot replaces every remembered one within a body
+  length and a turning radius of it, the spots its straight drive out could
+  not keep a turning radius from; one per map cell, the spots a Bunker left
+  every 0.5 to 1 m astride a rail refused that drive both ways in 1137 of
+  1383 cycles (fleet6-integ13, 2026-11-22). The way back
   along its own track is the way the robot came: a zone or spot it stands
   in refuses that only if it would end nearer the centre than it started.
   Held to leaving straight away from the centre, as any other path is, the
