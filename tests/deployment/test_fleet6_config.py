@@ -17,6 +17,7 @@ from swarmdeck_ros.src.swarmdeck_sim.scenario.spawn_fleet import (
     robot_types,
 )
 from swarmdeck_server.fleet.departure import departure_order
+from swarmdeck_server.fleet.drone_pads import pad_reach, platform_spec
 
 REPO = Path(__file__).parents[2]
 # The staging hangar (configs/4robot_subt_finals.yaml): back wall, front
@@ -119,6 +120,26 @@ def test_the_pad_keeps_the_take_off_radius_clear(config, platforms):
             continue
         gap = math.hypot(pose["x"] - pad["x"], pose["y"] - pad["y"])
         assert gap - half_diagonal(platforms[robot]) > radius, robot
+
+
+# The largest shift of a ground robot's home goal from its slot measured in
+# a fleet run (the home keyframe moving with the map; Home4, Diag11).
+HOME_GOAL_SHIFT_M = 0.6
+
+
+def test_every_home_goal_stays_outside_the_pads_no_go_zone(config, platforms):
+    # fleet6-integ11-r1: robot_3's slot stood 2.50 m from the pad, its home
+    # goal moved 0.21 m with the map, and every Return Home was refused as
+    # entering the pad's no-go zone (2.43 m for a Bunker).
+    poses = config["map"]["start_poses"]
+    pad = poses[DRONE]
+    drone = platform_spec("drone")
+    for robot, pose in poses.items():
+        if robot == DRONE:
+            continue
+        reach = pad_reach(drone, platform_spec(platforms[robot]), config["fleet"])
+        gap = math.hypot(pose["x"] - pad["x"], pose["y"] - pad["y"])
+        assert gap > reach + HOME_GOAL_SHIFT_M, (robot, gap, reach)
 
 
 def test_ground_robots_leave_from_the_gate_backwards(config):
