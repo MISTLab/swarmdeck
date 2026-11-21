@@ -932,7 +932,6 @@ class RobotBridge(
                 return False
             if not continuous:
                 self._show_route(generation, route)
-                self._reset_route_watchdog()
                 self.nav_status, self.mode = "active", "nav"
             self._note_pending_splice(serial)
             future.add_done_callback(
@@ -1086,11 +1085,9 @@ class RobotBridge(
             self._splice_handle = handle
             self._splice_accepted = serial
             bridge_local_fence(self).arm(plan.session_id, plan)
-            watchdog = bridge_route_watchdog(self)
-            if previous is not None:
-                watchdog.splice(plan.plan)
-            else:
-                watchdog.reset()
+            # A path break or restart within the route holds its stall clock
+            # (adapters/route_progress.py route_progress_tick).
+            bridge_route_watchdog(self).splice(plan.plan)
             self._show_route(generation, plan.plan)
             exploration = getattr(self, "exploration", None)
             if exploration is not None:
@@ -1125,7 +1122,6 @@ class RobotBridge(
             self.pub_cmd.publish(Twist())
             handle = self._goal_handle
             self._goal_handle = None
-            self._reset_route_watchdog()
             if handle is not None:
                 # Its late result is no longer current: _splice_result
                 # settles it silently.

@@ -1276,7 +1276,6 @@ class HardwareBridge(
                 return False
             if not continuous:
                 self._follow_path_display = (generation, route)
-                self._reset_route_watchdog()
             self._note_pending_splice(serial)
             future.add_done_callback(
                 lambda f: self._on_splice_response(f, generation, token, serial, plan)
@@ -1404,11 +1403,9 @@ class HardwareBridge(
             self._splice_handle = handle
             self._splice_accepted = serial
             bridge_local_fence(self).arm(plan.session_id, plan)
-            watchdog = bridge_route_watchdog(self)
-            if previous is not None:
-                watchdog.splice(plan.plan)
-            else:
-                watchdog.reset()
+            # A path break or restart within the route holds its stall clock
+            # (adapters/route_progress.py route_progress_tick).
+            bridge_route_watchdog(self).splice(plan.plan)
             self._show_route(plan.plan)
             self._follow_path_display = (generation, plan.plan)
             exploration = getattr(self, "exploration", None)
@@ -1453,7 +1450,6 @@ class HardwareBridge(
                 self.pub_cmd.publish(zero)
             handle = self._goal_handle
             self._goal_handle = None
-            self._reset_route_watchdog()
             if handle is not None:
                 # Its late result is no longer current: _on_splice_result
                 # settles it silently.

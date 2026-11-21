@@ -342,9 +342,13 @@ def route_progress_tick(bridge, now: float | None = None) -> bool:
 
     Called from each bridge's periodic loop. The route is the retained
     FollowPath plan (``_follow_path_display``) and counts as active only while
-    it still owns the current goal generation, ``nav_status`` is ``active``
-    and the controller has accepted the goal. Anything else, including an
-    operator PointGoalAction goal, leaves the watchdog reset.
+    it still owns the current goal generation and ``nav_status`` is
+    ``active``. Anything else, including an operator PointGoalAction goal,
+    leaves the watchdog reset. A path break or restart within the route holds
+    its stall clock until the controller accepts the next path, which the
+    bridge splices in: replanned every 0.5 s, a Bunker jammed against a block
+    stood 752 s with the clock restarted at each break, never reported
+    (fleet6-integ12-r2 robot_3, 2026-11-21).
     """
     watchdog = bridge_route_watchdog(bridge)
     if not watchdog.enabled:
@@ -359,11 +363,12 @@ def route_progress_tick(bridge, now: float | None = None) -> bool:
         and generation is not None
         and retained[0] == generation
         and getattr(bridge, "nav_status", None) == "active"
-        and getattr(bridge, "_goal_handle", None) is not None
     )
     if not active:
         watchdog.observe(now, None, None, False)
         return False
+    if getattr(bridge, "_goal_handle", None) is None:
+        return False  # Not yet accepted: no goal to cancel, the clock holds.
     plan = retained[1]
     frame = getattr(plan, "frame_id", None)
     pose = bridge._route_progress_pose(frame)

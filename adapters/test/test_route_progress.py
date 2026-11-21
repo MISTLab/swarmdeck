@@ -723,3 +723,42 @@ def test_splice_preserves_motion_and_stall_clock(sim_module, clock, monkeypatch)
     assert is_physical_no_progress_failure(bridge._nav_failure_reason)
     assert stall_at_s == 30
     second_handle.cancel_goal_async.assert_called_once()
+
+
+def test_path_breaks_hold_the_stall_clock(sim_module, clock, monkeypatch):
+    """fleet6-integ12-r2 robot_3 stood 752 s jammed against a block while MGG
+    broke and restarted its path every 0.5 s; each break restarted the 30 s
+    clock, so its stall was never reported."""
+    from adapters.test.test_local_motion_fence import (
+        Twist,
+        local_path_for,
+        odom_tf,
+        set_ros_clock,
+        straight as local_straight,
+        twist,
+    )
+
+    monkeypatch.setattr(sim_module, "Twist", Twist)
+    bridge = _sim_bridge(sim_module, route_progress_timeout_s=30.0)
+    bridge.pub_cmd = NS(publish=lambda _cmd: None)
+    bridge.nav_status = "active"  # the executor reserved the generation
+    generation = bridge._goal_generation
+    start = clock[0]
+    sequence = 0
+    while bridge.nav_status == "active" and clock[0] - start < 60.0:
+        sequence += 1
+        bridge.fence_local_motion("local path break/restart")
+        handle = _accepted_handle()
+        bridge.path_client.send_goal_async.return_value = _ImmediateFuture(handle)
+        with patch("adapters.exploration.follow_path_goal", return_value=MagicMock()):
+            path = local_path_for(local_straight(start=2.5, end=12.5), commit_m=8.0, sequence=sequence)
+            assert bridge.splice_path(path, generation) == generation
+        for _ in range(3):  # 0.6 s on the path, standing jammed at 2.5 m
+            clock[0] += 0.2
+            set_ros_clock(bridge.node, clock[0])
+            bridge._on_tf(odom_tf("r0", 2.5, clock[0]))
+            _sim_tick(bridge)
+            bridge._on_nav_cmd_vel(twist(0.3))
+    assert bridge.nav_status == "failed", "the stall outlived every break"
+    assert is_physical_no_progress_failure(bridge._nav_failure_reason)
+    assert 30.0 <= clock[0] - start <= 31.0
