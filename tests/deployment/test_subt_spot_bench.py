@@ -6,6 +6,7 @@ import math
 import numpy as np
 import pytest
 
+from tools import sim_trial
 from tools import subt_ground_score as gt
 from tools import subt_spot_bench as bench
 
@@ -114,3 +115,14 @@ def test_a_burst_of_tip_lines_is_one_tip():
     times = [63.1, 63.7, 64.2, 70.2, 70.7, 71.2, 77.2, 90.0]
     assert bench.bursts(times) == [63.1, 70.2, 77.2, 90.0]
     assert bench.bursts([]) == []
+
+
+def test_a_hazard_west_of_the_origin_reaches_sim_trial_as_its_drive_to_pose():
+    # argparse takes "-2.25,..." after a bare --drive-to for an option, so the
+    # spot run exited 2 before it started (lane bunkerbody3, 2026-11-22)
+    hazard = {"x": -2.25, "y": -19.56, "yaw": 3.037}
+    args = sim_trial.parser().parse_args(
+        ["run", "--scenario", "configs/x.yaml", *bench.drive_to_args(hazard)]
+    )
+    assert args.drive_to == [(-2.25, -19.56, 3.037)]
+    assert bench.drive_to_args({"x": 1.0, "y": 2.0}) == []
