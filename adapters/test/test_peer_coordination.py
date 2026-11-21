@@ -965,6 +965,17 @@ def test_peer_poses_keep_safety_reports_without_planner_body_publishers(
         drone.receive_peer_pose(wire[-1])
     assert set(drone.peer_positions) == {"r0", "r2", "r1"}
     assert drone.peer_heights["r0"] == pytest.approx(0.49)
+    # MGG's local map gets them in the drone's odometry frame, base height
+    # over its own start's (LocalPlanningCore::setPeerBodies).
+    drone.publish_peer_positions()
+    sent = published["/r4/mgg/local_planner/peer_positions"][-1]
+    assert sent.header.frame_id == "r4/odom"
+    scout_at = [p.position for p in sent.poses if p.position.x == pytest.approx(4.0)]
+    assert len(sent.poses) == 3 and len(scout_at) == 1
+    # The scout stands 1.5 m east and 4 m north of the pad: in the drone's
+    # frame, which faces north, 4 m ahead and 1.5 m right; its base 0.07 m
+    # over the drone's start.
+    assert (scout_at[0].y, scout_at[0].z) == pytest.approx((-1.5, 0.07))
     now[0] = 4.0
     assert drone.peer_poses_in_map() == {}
 
@@ -993,6 +1004,7 @@ def test_pose_publication_keeps_parked_peer_fresh_despite_transport_jitter():
         sent[0] += 1
 
     peer.publish_peer_pose = publish
+    peer.publish_peer_positions = lambda: None
     monitor = PeerSeparationMonitor(
         0.45, {"robot_3": 0.45}, max_speed_mps=0.6, robot_id="robot_2"
     )

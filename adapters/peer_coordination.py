@@ -133,6 +133,12 @@ class PeerCoordinator:
         self.exclusions_publisher = bridge.node.create_publisher(
             PoseArray, f"/{bridge.id}/mgg/coordination_exclusions", 5
         )
+        # The other robots' positions for MGG's local map, which keeps the
+        # returns inside one's body while it stands there and forgets them
+        # once it has moved on (LocalPlanningCore::setPeerBodies).
+        self.peer_positions_publisher = bridge.node.create_publisher(
+            PoseArray, f"/{bridge.id}/mgg/local_planner/peer_positions", 5
+        )
         self.exclusions_at = 0.0
         self.publisher = transport.create_publisher(String, "intentions", 20)
         self.subscription = transport.create_subscription(
@@ -468,6 +474,23 @@ class PeerCoordinator:
         except (KeyError, TypeError, ValueError):
             pass
 
+    def publish_peer_positions(self):
+        """The other robots' fresh positions, base height included, in this
+        robot's odometry frame (its MGG frame), for MGG's local map. A peer
+        with no reported height is left out."""
+        message = self.exclusions_type()
+        message.header.frame_id = f"{self.bridge.id}/odom"
+        for robot, (x, y, _seen) in self.peer_poses_in_map().items():
+            z = self.peer_heights.get(robot)
+            if z is None:
+                continue
+            pose = self.pose_type()
+            pose.position.x, pose.position.y = x, y
+            pose.position.z = z - self.deployment_z
+            pose.orientation.w = 1.0
+            message.poses.append(pose)
+        self.peer_positions_publisher.publish(message)
+
     def tick(self):
         if self.clock() - self.reported_at >= 1.0:
             self.report_progress()
@@ -476,6 +499,7 @@ class PeerCoordinator:
         # monitor's 0.6 s freshness window even for a parked peer.
         if self.clock() - self.peer_pose_at >= 0.2:
             self.publish_peer_pose()
+            self.publish_peer_positions()
         if self.clock() - self.exclusions_at >= 0.5:
             self.publish_exclusions()
         if self.arbiter is None or self.arbiter.local is None:
