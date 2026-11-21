@@ -356,9 +356,10 @@ carries, in the deployment frame, to 0.1 m:
   as commanded) and still keeps away from, the newest 16 as `[x, y, seconds
   left]` (to 10 s), and its body's width in metres (at most about 0.3 kB).
 - `frontiers`: the ways on a ground robot has left behind, as `[x, y, z]`: the
-  open frontiers of its own map 6–15 m from a ground trail that are another
-  ground robot's (Ownership, below), the 16 nearest to those robots (at most
-  about 0.3 kB). Its own are not sent: it is about to take them.
+  open frontiers of its own map 10–15 m from a ground trail (beyond the view
+  range, below) that are another ground robot's (Ownership, below), the 16
+  nearest to those robots (at most about 0.3 kB). Its own are not sent: it is
+  about to take them.
 
 A peer's position and heading point lapse 5 s after its last snapshot arrived;
 its trail does not. The rules that use them, one sentence each:
@@ -373,8 +374,8 @@ its trail does not. The rules that use them, one sentence each:
 | **Drone goals.** The drone chooses its goals from what it has itself seen and flown: a viewpoint within 4 m of its own trail (bar its last 4 m) is no goal, and no other robot's trail, position or heading closes one. (With the other robots' trails counted, five ground robots left the drone no goal for 19 of 20 minutes, and the rule that then sent it over their trails gave it a goal across 10 m of rock: `fleet6-integ1-r1`, `fleet6-integ2-r1`, 2026-11-14.) Ground robots still count the drone's trail as seen. | `droneTrail` |
 | **Drone's way back.** With nothing open in its window the drone flies back along its own trail to the nearest open viewpoint it passed; one it comes no nearer to by 0.5 m in 10 s is forgotten, judged from where the drone was when it last took the way back up (after the selector's goals). (Judged from the nearest it had been before those goals, a view 18 m off was forgotten 10 s after the drone resumed it 50 m off, and the drone, with nothing else left, stood in the hangar for 830 s: `fleet6-integ11-r1`, 2026-11-21.) | `PassedViews::wayBack` |
 | **Drone with nothing left.** A drone with no open viewpoint in its window and none remembered flies to the nearest frontier the ground robots share (`peerFrontiers`), at its flight height (`aerial_home_height_m`, its take-off height) over it and not within 4 m of its own trail, the way it flies back to a view it passed (over its flown trail, the last leg certified as any path); one it comes no nearer to in 10 s is forgotten and not offered again. `drone_goal` source `shared_frontier`. (With nothing of its own left the drone had no goal and hovered in the hangar for 830 s: `fleet6-integ11-r1`, 2026-11-21.) | `PassedViews::offerShared` |
-| **Never idle.** A robot whose local planner has nothing to gain takes a frontier (Ownership) of its own map or of those shared that lies 6–15 m from a ground robot's trail, else one whatever its distance from the trails, that is not looked at, spent, held back or off its floor. | `selectCoverageTarget` |
-| **Shared frontiers.** Each robot shares the open frontiers of its map that are another ground robot's (bounded, 16); a robot with nothing fresh locally chooses among its own map's and those shared by Ownership, routed over the trails. | `sharedFrontiers`, `peerFrontiers`, `selectCoverageTarget` |
+| **Never idle.** A robot whose local planner has nothing to gain takes a frontier (Ownership) of its own map that lies 6–15 m from a ground robot's trail, or of those shared (10–15 m), else one of its own whatever its distance from the trails, that is not looked at, spent, held back or off its floor. | `selectCoverageTarget` |
+| **Shared frontiers.** Each robot shares the open frontiers of its map that are another ground robot's (bounded, 16); a robot with nothing fresh locally chooses among its own map's and those shared by Ownership, routed over the trails. A frontier within the view range (10 m) of a ground robot's trail is seen: not sent, not taken from another robot, and a shared one held ends once a ground trail comes within 10 m of it. (In `fleet6-integ14-r1`/`-r2`, 2026-11-21, 699 of the 1220 m the ground robots drove again toward targets in floor already seen went to shared frontiers 6–10 m off a trail, inside the sender's view: robot_1 and robot_2 drove 104 m and 109 m to a stub 8.8 m off robot_4's trail with nothing unseen within 20 m of it.) | `sharedFrontiers`, `peerFrontiers`, `selectCoverageTarget` |
 
 A path that only follows another robot's trail (gain 0.3 a ray instead of 1)
 is still driven, but the local planner reports it as `following another
@@ -383,7 +384,7 @@ offers a way on of its own (Ownership; of its map or a shared one), never
 another robot's: given the robot ahead's, a follower was drawn to that robot.
 A frontier outside the 6–15 m band, or another robot's, is offered only once
 the local planner has nothing at all to gain. A shared target ends when a
-ground robot's trail has come within 6 m of it.
+ground robot's trail has come within the view range (10 m) of it.
 
 MGG logs each ground target when it is taken, `coverage target (x, y):`
 followed by `frontier`, `frontier outside the band` or `another robot's
