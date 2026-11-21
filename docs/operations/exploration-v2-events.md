@@ -76,7 +76,9 @@ integers, and map revisions are nonnegative integers.
 `drone_goal` (MGG's planner, once a guidance tick of an exploring drone, no
 `session_id`): `source` is `viewpoint` (its selector's goal), `passed_view`
 (nothing open in its window: back along its own flown trail to the nearest
-open viewpoint it passed),
+open viewpoint it passed), `shared_frontier` (nothing open in its window and
+nothing remembered: to the nearest frontier the ground robots share, at its
+flight height over it, the same way),
 `roadmap` (without a coverage map: the legacy frontier route) or `none`;
 `pose` is `[x, y, z]`. Optional: `goal`,
 `gain`, `views` (`[open, validated]` in the window), `passed_views`,

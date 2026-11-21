@@ -371,6 +371,8 @@ its trail does not. The rules that use them, one sentence each:
 | **Local roaming.** Where another robot is, its heading point and the straight line between them (a point every 2 m, only to a heading point within 15 m) count as that robot's trail in the local planner's gain, so a follower turns off instead of chasing the leader's tip. | `coverageVisited` to `visited_by_others` |
 | **Drone trail.** Ground a drone has flown over counts as seen (in the local gain, and in the 6–15 m band below), but ground robots do not route over it and it puts no frontier within reach. | `peerPoints` |
 | **Drone goals.** The drone chooses its goals from what it has itself seen and flown: a viewpoint within 4 m of its own trail (bar its last 4 m) is no goal, and no other robot's trail, position or heading closes one. (With the other robots' trails counted, five ground robots left the drone no goal for 19 of 20 minutes, and the rule that then sent it over their trails gave it a goal across 10 m of rock: `fleet6-integ1-r1`, `fleet6-integ2-r1`, 2026-11-14.) Ground robots still count the drone's trail as seen. | `droneTrail` |
+| **Drone's way back.** With nothing open in its window the drone flies back along its own trail to the nearest open viewpoint it passed; one it comes no nearer to by 0.5 m in 10 s is forgotten, judged from where the drone was when it last took the way back up (after the selector's goals). (Judged from the nearest it had been before those goals, a view 18 m off was forgotten 10 s after the drone resumed it 50 m off, and the drone, with nothing else left, stood in the hangar for 830 s: `fleet6-integ11-r1`, 2026-11-21.) | `PassedViews::wayBack` |
+| **Drone with nothing left.** A drone with no open viewpoint in its window and none remembered flies to the nearest frontier the ground robots share (`peerFrontiers`), at its flight height (`aerial_home_height_m`, its take-off height) over it and not within 4 m of its own trail, the way it flies back to a view it passed (over its flown trail, the last leg certified as any path); one it comes no nearer to in 10 s is forgotten and not offered again. `drone_goal` source `shared_frontier`. (With nothing of its own left the drone had no goal and hovered in the hangar for 830 s: `fleet6-integ11-r1`, 2026-11-21.) | `PassedViews::offerShared` |
 | **Never idle.** A robot whose local planner has nothing to gain takes a frontier (Ownership) of its own map or of those shared that lies 6–15 m from a ground robot's trail, else one whatever its distance from the trails, that is not looked at, spent, held back or off its floor. | `selectCoverageTarget` |
 | **Shared frontiers.** Each robot shares the open frontiers of its map that are another ground robot's (bounded, 16); a robot with nothing fresh locally chooses among its own map's and those shared by Ownership, routed over the trails. | `sharedFrontiers`, `peerFrontiers`, `selectCoverageTarget` |
 
@@ -1052,7 +1054,21 @@ critic yet.
   robot's own body where it stands are excused while it stands there: they are
   its own returns or the ground it rests on; tilted in that passage, cells
   there that turned occupied after it stopped refused every way back (MGG test
-  `WhatTheMapHoldsInsideItsStandingBodyDoesNotHoldItThere`).
+  `WhatTheMapHoldsInsideItsStandingBodyDoesNotHoldItThere`). The terrain
+  under the footprint is judged the same way: on its own track a pose the
+  robot's body has already rested on, at the heading it drove there and with
+  its measured tilt then (from odometry) within `max_footprint_tilt`, is not
+  refused for the terrain under the footprint, unless that ground has changed
+  since by more than `max_footprint_step` (a pit or rise on the track is still
+  refused; so is a pose where it stood tilted past the limit). Turned along
+  the 0.13 m first segment of its way back, a Bunker's footprint met the raised
+  side of SubT's V-floored dead-end tube and every way back was refused for
+  821 s (`fleet6-integ11-r2` robot_1; MGG tests
+  `ItsWayBackOverWhereItRestedIsNotRefusedForTheTerrain`,
+  `WhereItRestedTiltedPastTheLimitItsWayBackIsStillChecked`,
+  `GroundThatChangedOnItsTrackSinceItRestedThereIsStillRefused`). The reverse
+  controller (`FollowReversePath`) does not check the costmap, so MGG is the
+  check that applies.
 - **Other robots' bodies in the local map:** returns that fell inside another
   robot's reported body (within 1.1 m of the position SwarmDeck's peer
   coordination reports at 5 Hz on `/<robot>/mgg/local_planner/peer_positions`,
