@@ -77,6 +77,8 @@ PLANNING_EVENT_KINDS = (
 )
 PLANNING_STAGES = (
     "local_plan",
+    "local_inputs",
+    "local_period",
     "coverage_select",
     "drone_goal",
     "selector_cycle",
@@ -663,6 +665,11 @@ def planning_times_ms(events, timed_mgg_lines):
 
     - ``local_plan``: ``local_plan`` ``duration_ms``, one local planning
       cycle (ground lattice or aerial), every 0.5 s wall;
+    - ``local_inputs``: ``local_plan`` ``input_callbacks_ms`` (MGG
+      fleet-inputcost on), the local planner node's input callbacks (scans,
+      odometry, feedback, ...) since its previous cycle, on the cycle's thread;
+    - ``local_period``: ``duration_ms`` + ``input_callbacks_ms``, that
+      thread's work per period: real time while it stays under 0.5 s;
     - ``coverage_select``: ``coverage_progress`` ``select_ms``, the last 1 Hz
       ground target selection with its trail route; a drone (a robot that
       sends ``drone_goal``) selects no ground target, so its zeros are left out;
@@ -677,6 +684,10 @@ def planning_times_ms(events, timed_mgg_lines):
         kind, robot, payload = event["kind"], event["robot_id"], event["payload"]
         if kind in ("local_plan", "selector_cycle"):
             times[kind][robot].append(payload["duration_ms"])
+            if "input_callbacks_ms" in payload:
+                inputs = payload["input_callbacks_ms"]
+                times["local_inputs"][robot].append(inputs)
+                times["local_period"][robot].append(payload["duration_ms"] + inputs)
         elif kind == "drone_goal":
             times[kind][robot].append(payload["answer_ms"])
         elif (

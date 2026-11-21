@@ -400,6 +400,12 @@ carries `refused`: how many frontiers were held back after a stall
 looked at (`looked`), beside a spot where a target ended (`spent`), or off the
 robot's floor (`level`).
 
+The local planner node runs its input callbacks (scans at 10 Hz, odometry,
+feedback) and its 0.5 s planning cycle on one thread. Each `local_plan` event
+carries the cycle's `duration_ms` and `input_callbacks_ms`, the callbacks'
+time since the previous cycle; their sum must stay under the 0.5 s period
+for the node to keep up with its scans (`exploration-v2-events.md`).
+
 Inside one robot the blocked spots travel on two latched `PoseArray` topics
 (position x, y; z the seconds left): `local_planner/blocked_spots` from the
 local planner to the global one, and `local_planner/shared_blocked_spots`
