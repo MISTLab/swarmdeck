@@ -665,7 +665,7 @@ def _read_flag(sock: socket.socket) -> bool:
 
 
 def _publish_odometry(robot: "RobotInterface", odo, odom_stamp) -> None:
-    """Publish an estimator pose as odometry and its three transforms."""
+    """Publish an estimator pose as odometry and its four transforms."""
     odom = Odometry()
     odom.header.stamp = odom_stamp
     odom.header.frame_id = robot.frame_odom
@@ -686,7 +686,10 @@ def _publish_odometry(robot: "RobotInterface", odo, odom_stamp) -> None:
     # These frames are intentionally planar navigation products, not aliases
     # for base_link. Apply the complete SE(3) pose to each hit before
     # flattening its endpoint; the TF below carries the matching XY pose and
-    # yaw only.
+    # yaw only. base_footprint is the body's level frame, the one Nav2 follows
+    # paths in: from the rolled base_link, RPP read MGG's path poses, 0.325 m
+    # over the base, as 6 cm sideways on an 11 degree cross slope and turned
+    # the body at its full 0.6 rad/s (SubT x = 62 tube, 2026-11-23).
     qw, qx, qy, qz = (float(value) for value in odo[3:7])
     yaw = math.atan2(
         2.0 * (qx * qy + qz * qw),
@@ -707,7 +710,15 @@ def _publish_odometry(robot: "RobotInterface", odo, odom_stamp) -> None:
     nav_prox_tf.child_frame_id = robot.frame_nav_prox
     nav_prox_tf.transform.translation = Vector3(x=odo[0], y=odo[1], z=0.0)
     nav_prox_tf.transform.rotation = planar_rotation
-    robot.pub_tf.publish(TFMessage(transforms=[transform, nav_scan_tf, nav_prox_tf]))
+    footprint_tf = TransformStamped()
+    footprint_tf.header.stamp = odom_stamp
+    footprint_tf.header.frame_id = robot.frame_odom
+    footprint_tf.child_frame_id = robot.frame_footprint
+    footprint_tf.transform.translation = Vector3(x=odo[0], y=odo[1], z=0.0)
+    footprint_tf.transform.rotation = planar_rotation
+    robot.pub_tf.publish(
+        TFMessage(transforms=[transform, nav_scan_tf, nav_prox_tf, footprint_tf])
+    )
 
 
 def _laser_scan(stamp, frame_id: str, range_max: float, ranges) -> "LaserScan":
@@ -1064,6 +1075,7 @@ class RobotInterface:
             )
 
         self.frame_base = f"{ns}/base_link"
+        self.frame_footprint = f"{ns}/base_footprint"
         self.frame_odom = f"{ns}/odom"
         self.frame_lidar = f"{ns}/base_link/lidar"
         self.frame_nav_scan = f"{ns}/nav_scan"

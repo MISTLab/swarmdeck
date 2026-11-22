@@ -315,7 +315,11 @@ def setup(context, *args, **kwargs):
         nav_arguments = {
             "namespace": ns,
             "use_sim_time": "true",
-            "robot_base_frame": f"{ns}/base_link",
+            # The body's level frame (the bridge's base_footprint: its
+            # position and heading, no roll or pitch). RPP is planar: from a
+            # rolled base_link it reads a path pose's height as a sideways
+            # offset and steers to it.
+            "robot_base_frame": f"{ns}/base_footprint",
             "bounded_startup": "true",
             "use_composition": "true",
             # Only the adapter may publish to the driver. It

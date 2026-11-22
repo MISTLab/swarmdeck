@@ -309,6 +309,16 @@ The band, not the rise rule, still marks an up-ramp seen from level ground
 where it rises 0.15 m above the robot's plane. The mark clears once the
 robot pitches onto the ramp.
 
+Nav2 follows paths in `<ns>/base_footprint`, the same kind of level frame:
+the body's XY and yaw, no Z, roll or pitch. RPP is planar. It transforms each
+path pose into its base frame and drops the height, so from the rolled
+`base_link` MGG's poses, 0.325 m over a Bunker's base, read as
+`sin(roll) x 0.325` to one side: 6 cm on the x = 62 tube's 11 degree cross
+slope. At the 0.3 m lookahead of a start from rest, that offset asked for a
+turn past the 0.6 rad/s cap, and backing out the body swung 10-15 degrees off
+its certified poses (2026-11-23; bench
+`swarmdeck_bringup/test/test_nav_reverse_side_slope.py`).
+
 The adapter's tilt guard (`adapters/tilt_guard.py`) fails a route recoverably
 past `tilt_limit_deg`: bounded replans, then blocked if movement keeps failing.
 Past `tilt_terminal_deg` it stops exploration immediately for the operator:

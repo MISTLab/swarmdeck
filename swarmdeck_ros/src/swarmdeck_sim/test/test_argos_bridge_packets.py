@@ -3,6 +3,7 @@
 import io
 import hashlib
 import json
+import math
 from pathlib import Path
 import struct
 import sys
@@ -69,7 +70,15 @@ def rig(monkeypatch):
         cliff_max_slope=np.radians(bridge.CLIFF_MAX_SLOPE_DEG),
         footprint_half_extents=(0.5, 0.4),
     )
-    for name in ("base", "odom", "lidar", "camera", "nav_scan", "nav_prox"):
+    for name in (
+        "base",
+        "footprint",
+        "odom",
+        "lidar",
+        "camera",
+        "nav_scan",
+        "nav_prox",
+    ):
         setattr(robot, "frame_" + name, name)
     for name in (
         "truth",
@@ -492,7 +501,12 @@ def test_full_observation_publishes_every_product(rig, monkeypatch):
     assert vars(odom.pose.pose.position) == {"x": odo[0], "y": odo[1], "z": odo[2]}
     assert vars(odom.twist.twist.linear) == {"x": odo[7], "y": odo[8], "z": odo[9]}
     tf = published(robot.pub_tf).transforms
-    assert [t.child_frame_id for t in tf] == ["base", "nav_scan", "nav_prox"]
+    assert [t.child_frame_id for t in tf] == [
+        "base",
+        "nav_scan",
+        "nav_prox",
+        "footprint",
+    ]
     assert vars(tf[1].transform.translation) == {"x": odo[0], "y": odo[1], "z": 0.0}
     assert tf[2].transform.rotation.w == pytest.approx(np.sqrt(0.5))
     assert tf[2].transform.rotation.z == pytest.approx(np.sqrt(0.5))
@@ -580,6 +594,33 @@ def test_full_observation_publishes_every_product(rig, monkeypatch):
     depth = published(robot.pub_depth)
     assert (depth.encoding, depth.step) == ("32FC1", 8)
     assert depth.data == struct.pack("<2f", 1.5, 2.5)
+
+
+def test_base_footprint_keeps_the_body_position_and_heading_without_its_tilt(rig):
+    """Nav2 follows MGG's paths in base_footprint: a rolled base_link turned
+    a path pose's height over the base into a sideways offset."""
+    _, robot = rig
+    roll, pitch, yaw = math.radians(11.3), math.radians(-3.0), math.radians(40.0)
+    cr, sr = math.cos(roll / 2), math.sin(roll / 2)
+    cp, sp = math.cos(pitch / 2), math.sin(pitch / 2)
+    cy, sy = math.cos(yaw / 2), math.sin(yaw / 2)
+    quaternion = (
+        cr * cp * cy + sr * sp * sy,
+        sr * cp * cy - cr * sp * sy,
+        cr * sp * cy + sr * cp * sy,
+        cr * cp * sy - sr * sp * cy,
+    )
+    odo = (1.0, 2.0, 0.36, *quaternion) + (0.0,) * 6
+
+    bridge._publish_odometry(robot, odo, NS(sec=1, nanosec=0))
+
+    tf = {t.child_frame_id: t for t in published(robot.pub_tf).transforms}
+    level = tf["footprint"]
+    assert level.header.frame_id == "odom"
+    assert vars(level.transform.translation) == {"x": 1.0, "y": 2.0, "z": 0.0}
+    rotation = level.transform.rotation
+    assert (rotation.x, rotation.y) == (0.0, 0.0)
+    assert 2 * math.atan2(rotation.z, rotation.w) == pytest.approx(yaw)
 
 
 def test_ground_capture_pose_keeps_preceding_pose_without_drone_age_limit():

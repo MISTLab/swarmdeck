@@ -44,7 +44,7 @@ def test_static_mount_helper_resolves_through_an_existing_install_symlink(tmp_pa
 def test_session_passes_each_simulated_robot_geometry_to_nav2():
     source = LAUNCH.read_text()
 
-    assert '"robot_base_frame": f"{ns}/base_link"' in source
+    assert '"robot_base_frame": f"{ns}/base_footprint"' in source
     assert '"robot_radius": f"{robot.footprint_radius:.3f}"' in source
     assert '"footprint": robot.footprint' in source
     assert (
