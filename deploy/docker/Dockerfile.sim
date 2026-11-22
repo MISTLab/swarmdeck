@@ -1,4 +1,10 @@
 # SwarmDeck ROS 2 image: the ARGoS bridge, Nav2 controller and simulation adapter.
+
+# A local MGG checkout's message package, for an image of an unpushed MGG
+# branch: `docker build --build-context mgg_msgs=<MGG>/ros2/src/mgg_msgs`.
+# Empty by default: mgg_msgs then comes from MGG_REV on GitHub.
+FROM scratch AS mgg_msgs
+
 FROM ros:jazzy-ros-base
 
 # Use the signed ROS snapshot for the qualified navigation dependencies.
@@ -50,7 +56,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # replaces it with the merged ros2 SHA.
 ARG MGG_REV=2ec713e419ea33828fa49164c2f759c582e9e800
 COPY deploy/docker/build-mgg-msgs.sh /tmp/build-mgg-msgs.sh
-RUN bash /tmp/build-mgg-msgs.sh "$MGG_REV"
+COPY --from=mgg_msgs / /tmp/mgg-msgs-local/
+RUN bash /tmp/build-mgg-msgs.sh "$MGG_REV" /tmp/mgg-msgs-local
 ENV AMENT_PREFIX_PATH="/opt/swarmdeck-mgg-msgs:${AMENT_PREFIX_PATH}" \
     LD_LIBRARY_PATH="/opt/swarmdeck-mgg-msgs/lib:${LD_LIBRARY_PATH}" \
     PYTHONPATH="/opt/swarmdeck-mgg-msgs/lib/python3.12/site-packages:${PYTHONPATH}"
