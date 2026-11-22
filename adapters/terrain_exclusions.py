@@ -86,6 +86,11 @@ class TerrainExclusions:
         # planning frame: the zone it added, or the nearest active zone that
         # absorbed it (within DUPLICATE_ZONE_M). None when there is none.
         self.last_trip_zone = None
+        # The Return Home this robot's zones were last filtered for (its goal
+        # generation; None while it is not sent home), and the zones, as
+        # (frame, centre), known when that Home began: those it is not given.
+        self.home = None
+        self.before_home = set()
         self.warned = set()
         self.mission = None
         qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
@@ -159,6 +164,10 @@ class TerrainExclusions:
         if absorbing is not None:
             local = np.linalg.solve(transform, np.array([*absorbing, 1.0]))
             self.last_trip_zone = tuple(float(v) for v in local[:3])
+            if (frame, absorbing) in self.before_home:
+                # Tipped again at a zone it was let cross: it keeps off it now.
+                self.before_home.discard((frame, absorbing))
+                self.tick()
             return False
         self.last_trip_zone = (x, y, float(pose["z"]))
         self.local.append(
@@ -299,6 +308,28 @@ class TerrainExclusions:
             self.local = active_local
             if context is not None:
                 self._publish_local(context[0])
+        # Where a ground robot tipped is no obstacle to a drone flying over
+        # it. (A Scout Mini's trip 1.4 m from the drone's viewpoint refused
+        # the drone's every route to it, "route refused: no_go_zone" on 241
+        # planning cycles, and it stood 120 s: SubT, three ground robots and
+        # the drone, 2026-11-15.) Nor is a zone laid before a robot's Return
+        # Home began a wall on its way home: it crosses one under the live
+        # tilt guard and its planner's terrain certification. (A zone across
+        # the only way home refused every route home of 10 robots of
+        # fleet6-integ12..14, and none came home; 7 failed 11-93 s after the
+        # command, "no way on for 10 s: ... no_goal".) A zone laid during its
+        # Home, its own or another robot's, keeps it off as before.
+        planner = getattr(self.bridge, "objective_planner", None)
+        read_home = getattr(planner, "home_generation", None)
+        home = read_home() if callable(read_home) else None
+        home = home if type(home) is int else None
+        if home != self.home:
+            self.home = home
+            self.before_home = set() if home is None else {
+                (frame, center)
+                for _mission, zones in self.sources.values()
+                for frame, center, _expiry in zones
+            }
         centers, projected_now = [], {}
         for robot, (mission, zones) in list(self.sources.items()):
             zones = [z for z in zones if z[2] > self.now()]
@@ -324,23 +355,11 @@ class TerrainExclusions:
                 else:
                     point = np.linalg.solve(context[2], np.array([*center, 1.0]))
                     projected = tuple(float(v) for v in point[:3])
-                centers.append(projected)
+                if (frame, center) not in self.before_home:
+                    centers.append(projected)
                 projected_now[key] = projected
         self.projected = projected_now
-        # Where a ground robot tipped is no obstacle to a drone flying over
-        # it. (A Scout Mini's trip 1.4 m from the drone's viewpoint refused
-        # the drone's every route to it, "route refused: no_go_zone" on 241
-        # planning cycles, and it stood 120 s: SubT, three ground robots and
-        # the drone, 2026-11-15.) Nor is it a wall on a robot's way home: it
-        # crosses one under the live tilt guard and its planner's terrain
-        # certification. (A zone across the only way home refused every
-        # route home of 10 robots of fleet6-integ12..14, and none came home;
-        # 7 failed 11-93 s after the command, "no way on for 10 s: ... no_goal".)
-        planner = getattr(self.bridge, "objective_planner", None)
-        sent_home = getattr(planner, "sent_home", None)
-        if getattr(self.bridge, "robot_type", None) in AERIAL_ROBOT_TYPES or (
-            callable(sent_home) and sent_home() is True
-        ):
+        if getattr(self.bridge, "robot_type", None) in AERIAL_ROBOT_TYPES:
             centers = []
         projection = tuple(sorted(centers))
         if projection == self.last_projection:

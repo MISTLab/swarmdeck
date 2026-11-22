@@ -131,27 +131,47 @@ def test_a_drone_gets_no_terrain_zone(fleet):
     assert b[0].robot_inside_zone() is False
 
 
-def test_a_robot_sent_home_gets_no_terrain_zone_while_its_home_lasts(fleet):
+def test_a_robot_sent_home_gets_no_zone_laid_before_its_home_began(fleet):
     """fleet6-integ14-r2: robot_1's trip zone at (-1.9, -20.2) lay across the
     y = -20 tunnel, the only way home of robots 1 and 2, and robot_0's own at
     (341.1, -39.0) across its only way back; MGG refused every route home
     ("the route enters a no-go zone", from the first second) and each Home
     failed 19-93 s after the command ("no way on for 10 s: ... no_goal"). On
-    the way home it crosses, under the live tilt guard."""
+    the way home it crosses those, under the live tilt guard; a zone laid
+    during its Home, its own or another robot's, keeps it off as before."""
     _, (a, b) = fleet
-    home = [True]
-    b[0].bridge.objective_planner = NS(sent_home=lambda: home[0])
-    a[0].record_trip()
-    wire = next(
-        msg for topic, msg, qos in a[1] if topic == "/swarmdeck/terrain_exclusions"
-    )
-    b[0].receive(wire)
-    assert len(a[1][-1][1].poses) == 1, "the zone is still shared with the fleet"
-    sent = [msg for topic, msg, qos in b[1] if topic.endswith("/mgg/no_go_zones")]
-    assert sent and sent[-1].poses == []
-    home[0] = False  # a new goal replaced the Home: the zone is back
+    home = [None]
+    b[0].bridge.objective_planner = NS(home_generation=lambda: home[0])
+
+    def trip(x, y):  # a tips at (x, y) in its frame; b hears of it
+        a[0].bridge._route_progress_pose = lambda frame: {"x": x, "y": y, "z": -4.0}
+        assert a[0].record_trip()
+        b[0].receive(next(
+            msg for topic, msg, _ in reversed(a[1])
+            if topic == "/swarmdeck/terrain_exclusions"
+        ))
+
+    def projected():
+        return sorted((p.position.x, p.position.y) for p in b[1][-1][1].poses)
+
+    trip(1.0, 2.0)  # b's frame: (-9, 2)
+    assert projected() == [(-9.0, 2.0)]
+    home[0] = 7  # Return Home claimed
     b[0].tick()
-    assert [(p.position.x, p.position.y) for p in b[1][-1][1].poses] == [(-9.0, 2.0)]
+    assert projected() == [], "laid before the Home: crossed on the way home"
+    assert len(a[1][-1][1].poses) == 1, "the zone is still a's and the fleet's"
+    trip(5.0, 2.0)  # another robot's tip during the Home: b's (-5, 2)
+    assert projected() == [(-5.0, 2.0)]
+    # b tips again at the zone it was crossing: that zone keeps it off now.
+    b[0].bridge._route_progress_pose = lambda frame: {"x": -9.0, "y": 2.0, "z": -4.0}
+    assert b[0].record_trip() is False  # absorbed by a's first zone
+    assert projected() == [(-9.0, 2.0), (-5.0, 2.0)]
+    home[0] = 8  # a new Return Home: every zone now was laid before it
+    b[0].tick()
+    assert projected() == []
+    home[0] = None  # a new goal replaced the Home: every zone is back
+    b[0].tick()
+    assert projected() == [(-9.0, 2.0), (-5.0, 2.0)]
 
 
 def test_incompatible_frame_skips_and_logs_then_recovers_with_authority(fleet):
