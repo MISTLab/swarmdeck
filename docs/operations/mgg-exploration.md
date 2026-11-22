@@ -1360,16 +1360,13 @@ rules keep that route drivable:
   trail, MGG answers `BLOCKED` ("the route enters a no-go zone") instead of a
   route its local planner would refuse; with another driven way round, it takes
   that.
-- **A Return Home route may cross tilt no-go zones laid before the Home.** A
-  robot sent home is given no terrain zone the adapter knew when its Home
-  began (`MggObjectivePlanning.home_generation`, from the Home's claim until a
-  newer goal replaces it; a new Home starts again): its route home is the
-  shortest over the trails, through such a zone where one lies on it, whether
-  or not there is a way round. It crosses under the live tilt guard (25°
-  recoverable, 30° terminal) and the local planner's terrain certification;
-  the zone stays in force for every other robot. A zone laid during the Home,
-  its own trip or another robot's, is given to it as before, and so is an
-  earlier zone it trips at again. (A zone across the only way home refused every
+- **A Return Home route may cross tilt no-go zones.** A robot sent home is
+  given no terrain zones (`MggObjectivePlanning.sent_home`, from the Home's
+  claim until a newer goal replaces it): its route home is the shortest over
+  the trails, through a zone where one lies on it, whether or not there is a
+  way round. It crosses under the live tilt guard (25° recoverable, 30°
+  terminal) and the local planner's terrain certification; the zone stays in
+  force for every other robot. (A zone across the only way home refused every
   route home of 10 robots in `fleet6-integ12-r2` to `fleet6-integ14-r2`; none
   came home, 7 failing 11–93 s after the command with "no way on for 10 s: …
   no_goal".) A judgement call flagged to the operator: zones are planning
@@ -1471,8 +1468,7 @@ original expiry.
 The adapter retains each centre for **10 minutes**, publishes it to every
 participating adapter on `/swarmdeck/terrain_exclusions`, and projects it into
 each ground robot's own planning frame (a drone's planner gets none: it flies
-over where a ground robot tipped; nor does a robot sent home get those laid
-before its Home, see Return Home
+over where a ground robot tipped; nor does a robot sent home, see Return Home
 above). Surveyed deployment transforms bridge unmerged
 components; without a survey, only robots in the same verified map component can
 share a centre. Missing transforms are skipped with a warning, never guessed.

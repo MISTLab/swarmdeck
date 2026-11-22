@@ -215,19 +215,19 @@ def test_return_home_uses_authority_home_and_request_kind(monkeypatch):
     assert seen[0].goal.position.y == 2.0
 
 
-def test_the_home_generation_lasts_until_a_new_goal_replaces_the_home(monkeypatch):
+def test_a_robot_is_sent_home_until_a_new_goal_replaces_its_home(monkeypatch):
     current = authority()
     identity = [[float(i == j) for j in range(4)] for i in range(4)]
     current["home"] = {"keyframe_id": "home", "T_navigation_home": identity}
     bridge, planner, _ = rig(monkeypatch, lambda request: response_for(request))
     planner.authority_reader = NS(current=lambda: current)
-    assert planner.home_generation() is None
+    assert planner.sent_home() is False
     assert planner.return_home()
-    assert planner.home_generation() == bridge._goal_generation
+    assert planner.sent_home() is True
     bridge.cancel_goal()  # Explore, Stop, or any other goal
-    assert planner.home_generation() is None
+    assert planner.sent_home() is False
     assert planner.navigate({"x": 2, "y": 1, "yaw": 0.0})
-    assert planner.home_generation() is None
+    assert planner.sent_home() is False
 
 
 def test_only_a_navigate_goal_goes_through_the_flight_navigate_hook(monkeypatch):
