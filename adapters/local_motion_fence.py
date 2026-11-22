@@ -15,7 +15,10 @@ motion is scaled with linear motion and zeroed at the boundary. A path that
 reaches the final goal is bounded by its commitment too: the planner
 re-certifies only that, so the rest of the path may already be withdrawn
 (v2-motionfix). Once its commitment reaches its end, stopping there is no
-missed deadline.
+missed deadline. A path's own speed cap (MGG's 0.4 m/s over a crest) is
+reached the same way by where it starts, ``v_cap`` in place of a stop:
+
+    (v² − v_cap²)/(2a) + v·tau ≤ cap start − progress − margin
 
 Platforms without measured bounds are unqualified: half their configured
 speed and deceleration and at least .2 s of latency, logged once.
@@ -128,13 +131,15 @@ class FenceBounds:
             + (self.margin_m)
         )
 
-    def braking_speed(self, remaining_m: float) -> float:
-        """The positive root of ``v²/(2a) + v·tau = remaining − margin``."""
+    def braking_speed(self, remaining_m: float, end_mps: float = 0.0) -> float:
+        """The positive root of ``(v² − end²)/(2a) + v·tau = remaining −
+        margin``: the speed from which it is at ``end_mps`` there (stopped
+        with 0); ``end_mps`` itself once there."""
         room = remaining_m - self.margin_m
         if not room > 0.0:
-            return 0.0
+            return end_mps
         a, tau = self.deceleration_mps2, self.latency_s
-        return a * (math.sqrt(tau * tau + 2.0 * room / a) - tau)
+        return math.sqrt((a * tau) ** 2 + end_mps * end_mps + 2.0 * a * room) - a * tau
 
 
 def fence_bounds(
@@ -309,8 +314,9 @@ class LocalMotionFence:
         )
 
     def limit(self, cmd, progress_m, speed_mps, now):
-        """``cmd`` capped to stop before the boundary and to the path's own
-        speed cap (MGG's, before a crest); zero when not armed.
+        """``cmd`` capped to stop before the boundary and to reach the path's
+        own speed cap (MGG's over a crest) by where it starts, braking the
+        same way; zero when not armed.
 
         ``progress_m`` is along the armed path (None: unknown, zero);
         ``speed_mps`` is the measured speed, if known: when it can no longer
@@ -328,7 +334,12 @@ class LocalMotionFence:
         root = self.bounds.braking_speed(remaining)
         cap = min(root, self.bounds.max_speed_mps)
         if self.path.speed_cap_mps > 0.0:
-            cap = min(cap, self.path.speed_cap_mps)
+            cap = min(
+                cap,
+                self.bounds.braking_speed(
+                    self.path.speed_cap_from_m - progress, self.path.speed_cap_mps
+                ),
+            )
         self.speed_cap_mps = cap
         try:
             speed = abs(float(speed_mps))

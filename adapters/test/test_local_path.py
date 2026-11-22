@@ -225,6 +225,8 @@ def test_accept_requires_successful_offer():
         ("extends_sequence_id", 5),
         ("speed_cap_mps", float("nan")),
         ("speed_cap_mps", -0.5),
+        ("speed_cap_from_m", float("nan")),
+        ("speed_cap_from_m", -0.5),
     ],
 )
 def test_malformed_wire_is_rejected(field, value):
@@ -247,12 +249,16 @@ def test_conversion_is_frozen_and_copies_wire_geometry():
         result.sequence_id = 99
 
 
-def test_speed_cap_is_read_and_a_wire_without_it_has_none():
-    """MGG's cap before a crest; an older MGG's LocalPath has no such field."""
+def test_speed_cap_and_its_start_are_read_and_a_wire_without_them_has_none():
+    """MGG's cap over a crest and where it starts; an older MGG's LocalPath
+    has no such fields."""
     msg = message()
-    assert local_path(msg, "odom").speed_cap_mps == 0.0
-    msg.speed_cap_mps = 0.6
-    assert local_path(msg, "odom").speed_cap_mps == 0.6
+    path = local_path(msg, "odom")
+    assert (path.speed_cap_mps, path.speed_cap_from_m) == (0.0, 0.0)
+    msg.speed_cap_mps = 0.4
+    msg.speed_cap_from_m = 1.3
+    path = local_path(msg, "odom")
+    assert (path.speed_cap_mps, path.speed_cap_from_m) == (0.4, 1.3)
 
 
 def test_stationary_terminal_start():

@@ -33,9 +33,11 @@ class LocalPath:
     reverse: tuple[bool, ...]
     reaches_goal: bool
     plan: PlannerPath
-    # The highest speed MGG admits on this path, m/s (before a crest); 0: no
-    # cap. An MGG whose LocalPath has no such field caps nothing.
+    # The highest speed MGG admits on this path, m/s, from speed_cap_from_m
+    # (arc length, as commit_length_m) on: 0.4 over a crest; 0: no cap. An
+    # MGG whose LocalPath has no such fields caps nothing.
     speed_cap_mps: float = 0.0
+    speed_cap_from_m: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -118,6 +120,9 @@ def local_path(msg, expected_frame: str) -> LocalPath:
         speed_cap = float(getattr(msg, "speed_cap_mps", 0.0))
         if not math.isfinite(speed_cap) or speed_cap < 0:
             raise ValueError("invalid speed cap")
+        cap_from = float(getattr(msg, "speed_cap_from_m", 0.0))
+        if not math.isfinite(cap_from) or cap_from < 0:
+            raise ValueError("invalid speed cap start")
         return LocalPath(
             session_id=msg.session_id,
             request_id=msg.request_id,
@@ -130,6 +135,7 @@ def local_path(msg, expected_frame: str) -> LocalPath:
             reaches_goal=msg.reaches_goal,
             plan=plan,
             speed_cap_mps=speed_cap,
+            speed_cap_from_m=cap_from,
         )
     except (AttributeError, TypeError, OverflowError) as exc:
         raise ValueError("malformed local path") from exc
