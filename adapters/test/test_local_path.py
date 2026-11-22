@@ -223,6 +223,8 @@ def test_accept_requires_successful_offer():
         ("commit_length_m", -1),
         ("commit_length_m", 99),
         ("extends_sequence_id", 5),
+        ("speed_cap_mps", float("nan")),
+        ("speed_cap_mps", -0.5),
     ],
 )
 def test_malformed_wire_is_rejected(field, value):
@@ -243,6 +245,14 @@ def test_conversion_is_frozen_and_copies_wire_geometry():
     assert result.poses[0].x == 0 and result.reverse[0] is False
     with pytest.raises(FrozenInstanceError):
         result.sequence_id = 99
+
+
+def test_speed_cap_is_read_and_a_wire_without_it_has_none():
+    """MGG's cap before a crest; an older MGG's LocalPath has no such field."""
+    msg = message()
+    assert local_path(msg, "odom").speed_cap_mps == 0.0
+    msg.speed_cap_mps = 0.6
+    assert local_path(msg, "odom").speed_cap_mps == 0.6
 
 
 def test_stationary_terminal_start():

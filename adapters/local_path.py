@@ -33,6 +33,9 @@ class LocalPath:
     reverse: tuple[bool, ...]
     reaches_goal: bool
     plan: PlannerPath
+    # The highest speed MGG admits on this path, m/s (before a crest); 0: no
+    # cap. An MGG whose LocalPath has no such field caps nothing.
+    speed_cap_mps: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -112,6 +115,9 @@ def local_path(msg, expected_frame: str) -> LocalPath:
             raise ValueError("invalid commitment length")
         if kind == EXTEND and commit + 1e-9 < arcs[prefix - 1]:
             raise ValueError("commitment does not cover retained prefix")
+        speed_cap = float(getattr(msg, "speed_cap_mps", 0.0))
+        if not math.isfinite(speed_cap) or speed_cap < 0:
+            raise ValueError("invalid speed cap")
         return LocalPath(
             session_id=msg.session_id,
             request_id=msg.request_id,
@@ -123,6 +129,7 @@ def local_path(msg, expected_frame: str) -> LocalPath:
             reverse=reverse,
             reaches_goal=msg.reaches_goal,
             plan=plan,
+            speed_cap_mps=speed_cap,
         )
     except (AttributeError, TypeError, OverflowError) as exc:
         raise ValueError("malformed local path") from exc

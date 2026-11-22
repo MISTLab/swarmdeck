@@ -55,6 +55,7 @@ def local_path_for(
     reaches_goal=False,
     frame="r0/odom",
     prefix_length=1,
+    speed_cap=0.0,
 ) -> LocalPath:
     poses = tuple(PlannerPose(x, y, 0.0, 0.0, 0.0, 0.0, 1.0) for x, y in points)
     return LocalPath(
@@ -72,12 +73,30 @@ def local_path_for(
         reverse=(False,) * len(poses),
         reaches_goal=reaches_goal,
         plan=PlannerPath(frame, sequence, poses),
+        speed_cap_mps=speed_cap,
     )
 
 
 def straight(start=0.0, end=6.0, step=0.25):
     count = int(round((end - start) / step)) + 1
     return [(start + i * step, 0.0) for i in range(count)]
+
+
+def test_the_paths_speed_cap_holds_the_relayed_command():
+    """MGG's cap before a crest: driving slows to it along the same curve; a
+    turn on the spot and a path without a cap are untouched."""
+    bounds = fence_bounds(1.5, 1.5, 0.2, qualified=True)
+    fence = LocalMotionFence(bounds)
+    fence.arm("s1", local_path_for(straight(end=10.0), commit_m=8.0, speed_cap=0.5))
+    out = fence.limit(twist(1.5, 0.3), 0.0, 1.5, 0.0)
+    assert out.linear.x == pytest.approx(0.5)
+    assert out.angular.z == pytest.approx(0.1)
+    assert fence.speed_cap_mps == pytest.approx(0.5)
+    assert fence.limit(twist(0.0, 0.6), 0.0, 0.0, 0.0) == twist(0.0, 0.6)
+    assert fence.missed_count == 0
+    fence.arm("s1", local_path_for(straight(end=10.0), commit_m=8.0, sequence=2))
+    assert fence.limit(twist(1.5, 0.3), 0.0, 1.5, 0.0) == twist(1.5, 0.3)
+    assert fence.speed_cap_mps == pytest.approx(1.5)
 
 
 def set_ros_clock(node, seconds: float) -> None:

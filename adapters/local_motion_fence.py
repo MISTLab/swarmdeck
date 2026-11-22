@@ -309,7 +309,8 @@ class LocalMotionFence:
         )
 
     def limit(self, cmd, progress_m, speed_mps, now):
-        """``cmd`` capped to stop before the boundary; zero when not armed.
+        """``cmd`` capped to stop before the boundary and to the path's own
+        speed cap (MGG's, before a crest); zero when not armed.
 
         ``progress_m`` is along the armed path (None: unknown, zero);
         ``speed_mps`` is the measured speed, if known: when it can no longer
@@ -326,6 +327,8 @@ class LocalMotionFence:
         remaining = self.boundary_m - progress
         root = self.bounds.braking_speed(remaining)
         cap = min(root, self.bounds.max_speed_mps)
+        if self.path.speed_cap_mps > 0.0:
+            cap = min(cap, self.path.speed_cap_mps)
         self.speed_cap_mps = cap
         try:
             speed = abs(float(speed_mps))
