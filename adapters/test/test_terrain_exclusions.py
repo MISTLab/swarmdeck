@@ -131,29 +131,6 @@ def test_a_drone_gets_no_terrain_zone(fleet):
     assert b[0].robot_inside_zone() is False
 
 
-def test_a_robot_sent_home_gets_no_terrain_zone_while_its_home_lasts(fleet):
-    """fleet6-integ14-r2: robot_1's trip zone at (-1.9, -20.2) lay across the
-    y = -20 tunnel, the only way home of robots 1 and 2, and robot_0's own at
-    (341.1, -39.0) across its only way back; MGG refused every route home
-    ("the route enters a no-go zone", from the first second) and each Home
-    failed 19-93 s after the command ("no way on for 10 s: ... no_goal"). On
-    the way home it crosses, under the live tilt guard."""
-    _, (a, b) = fleet
-    home = [True]
-    b[0].bridge.objective_planner = NS(sent_home=lambda: home[0])
-    a[0].record_trip()
-    wire = next(
-        msg for topic, msg, qos in a[1] if topic == "/swarmdeck/terrain_exclusions"
-    )
-    b[0].receive(wire)
-    assert len(a[1][-1][1].poses) == 1, "the zone is still shared with the fleet"
-    sent = [msg for topic, msg, qos in b[1] if topic.endswith("/mgg/no_go_zones")]
-    assert sent and sent[-1].poses == []
-    home[0] = False  # a new goal replaced the Home: the zone is back
-    b[0].tick()
-    assert [(p.position.x, p.position.y) for p in b[1][-1][1].poses] == [(-9.0, 2.0)]
-
-
 def test_incompatible_frame_skips_and_logs_then_recovers_with_authority(fleet):
     _, (a, b) = fleet
     a[0].record_trip()

@@ -1356,22 +1356,10 @@ rules keep that route drivable:
   driven with every way on refused.
 - Trail points are joined only on one level (within 1.5 m in height), so the
   route never jumps between floors that lie one above the other.
-- A Navigate route never passes through a no-go zone. Where a zone lies across the only
+- The route never passes through a no-go zone. Where a zone lies across the only
   trail, MGG answers `BLOCKED` ("the route enters a no-go zone") instead of a
   route its local planner would refuse; with another driven way round, it takes
   that.
-- **A Return Home route may cross tilt no-go zones.** A robot sent home is
-  given no terrain zones (`MggObjectivePlanning.sent_home`, from the Home's
-  claim until a newer goal replaces it): its route home is the shortest over
-  the trails, through a zone where one lies on it, whether or not there is a
-  way round. It crosses under the live tilt guard (25° recoverable, 30°
-  terminal) and the local planner's terrain certification; the zone stays in
-  force for every other robot. (A zone across the only way home refused every
-  route home of 10 robots in `fleet6-integ12-r2` to `fleet6-integ14-r2`; none
-  came home, 7 failing 11–93 s after the command with "no way on for 10 s: …
-  no_goal".) A judgement call flagged to the operator: zones are planning
-  memory of where a robot tripped, and a robot left out for good is the worse
-  outcome.
 - A Navigate or Return Home whose planner has reported no way on (blocked, or
   no target) for 10 s with the robot standing fails, with the planner's reason
   (`adapters/local_execution.py`, `NO_WAY_ON_S`). The 10 s do not run while
@@ -1468,8 +1456,7 @@ original expiry.
 The adapter retains each centre for **10 minutes**, publishes it to every
 participating adapter on `/swarmdeck/terrain_exclusions`, and projects it into
 each ground robot's own planning frame (a drone's planner gets none: it flies
-over where a ground robot tipped; nor does a robot sent home, see Return Home
-above). Surveyed deployment transforms bridge unmerged
+over where a ground robot tipped). Surveyed deployment transforms bridge unmerged
 components; without a survey, only robots in the same verified map component can
 share a centre. Missing transforms are skipped with a warning, never guessed.
 Altitude is retained so a trip on one floor does not exclude another floor.
