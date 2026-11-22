@@ -162,7 +162,11 @@ counts and each planning stage's fleet-wide p50 / p95.
 
 Logs are windowed to the trial's wall time. Log time is converted to
 simulated time through the recorder's samples, which follow a changing
-real-time factor.
+real-time factor. An unstamped event in a recorder clock gap (over 2 s of wall
+time between samples) or across a clock rewind has no simulated time: the
+exploration score is then left out as `exploration_v2.unavailable` with the
+reason, the rest of `metrics.json` is still written, and the summary says
+`exploration score UNAVAILABLE (...): rerun`.
 
 The world placement of each robot's grid is world ← navigation ← component:
 

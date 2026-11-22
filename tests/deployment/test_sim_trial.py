@@ -729,6 +729,51 @@ def test_analyze_scores_a_saved_run_and_pairs_runs(tmp_path):
     assert paired["runs"]["b"][0]["fraction"] == pytest.approx(1 / 5)
 
 
+def test_a_recorder_clock_gap_leaves_only_the_exploration_score_unavailable(
+    tmp_path,
+):
+    """fleet6-integ15-r3: the recorder logged sim 1083.5 s at wall
+    1795322620.320 and next sim 1084.5 s at 1795322622.667, and robot_0's
+    unstamped tilt event fell 0.143 s into that 2.3 s gap."""
+    run = tmp_path / "r3"
+    run.mkdir()
+    _write_run(run, floor_x=0.0)
+    # The same gap, shifted to wall 900 s + sim s: sim 130 s at wall 1030 s,
+    # sim 131 s 2.347 s later, and the rest of the run 1.347 s later.
+    with (run / "trajectory.csv").open("w") as stream:
+        stream.write("sim_s,robot,x,y,z,yaw,wall_s\n")
+        for t in range(100, 161):
+            wall = 900 + t + (1.347 if t > 130 else 0.0)
+            stream.write(f"{t},robot_0,0.0,0.0,0.0,0.0,{wall}\n")
+    tilt = dict(
+        v=1,
+        kind="safety",
+        robot_id="robot_0",
+        stamp=None,
+        wall=1030.143231,
+        boot="644a24fa264c42ae99ae1ed3809b8bcc",
+        seq=14615,
+        payload={"type": "tilt", "cause": "unknown"},
+    )
+    # As the simulator logged it, unstamped, at its own Docker wall time.
+    with (run / "logs" / "swarmdeck-sim-1.log").open("a") as stream:
+        stream.write(
+            "1970-01-01T00:17:10.143297677Z SDEVT1 "
+            + json.dumps(tilt, separators=(",", ":"))
+            + "\n"
+        )
+    result = sim_trial.analyze(run)
+    saved = json.loads((run / "metrics.json").read_text())
+    assert saved["exploration_v2"] == {
+        "unavailable": "wall 1030.143231 is in a 2.3 s recorder clock gap"
+    }
+    assert saved["yield_count"] == 1 and saved["cslam_gate"]["admitted"] == 2
+    assert sim_trial.summary_line(result).endswith(
+        ", exploration score UNAVAILABLE "
+        "(wall 1030.143231 is in a 2.3 s recorder clock gap): rerun"
+    )
+
+
 def _quaternion(roll, pitch, yaw):
     cr, sr = math.cos(roll / 2), math.sin(roll / 2)
     cp, sp = math.cos(pitch / 2), math.sin(pitch / 2)

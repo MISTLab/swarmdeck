@@ -1003,8 +1003,14 @@ def analyze(run: Path) -> dict:
         ),
     }
     from tools.exploration_score import score_run
+    from tools.replay_bundle import ClockGapError
 
-    result["exploration_v2"] = score_run(run)
+    # An event the recorder's clock does not cover has no simulated time, so
+    # the exploration score cannot be computed; the rest of the run still is.
+    try:
+        result["exploration_v2"] = score_run(run)
+    except ClockGapError as error:
+        result["exploration_v2"] = {"unavailable": str(error)}
     (run / "metrics.json").write_text(json.dumps(result, indent=2))
     result["_final_columns"] = final_columns
     result["_coverage_columns"] = [sample["columns"] for sample in coverage]
@@ -1085,6 +1091,13 @@ def wall_clearance_note(clearance: dict) -> str:
     return "ground-truth wall clearance: " + (", ".join(phases) or "never airborne")
 
 
+def exploration_note(score) -> str:
+    """The summary's flag for an exploration score the recorder's clock could
+    not place on simulated time."""
+    reason = (score or {}).get("unavailable")
+    return f", exploration score UNAVAILABLE ({reason}): rerun" if reason else ""
+
+
 def summary_line(result: dict) -> str:
     gate = result.get("cslam_gate") or {}
     stale = (
@@ -1110,6 +1123,7 @@ def summary_line(result: dict) -> str:
         f"{planning_note(result['planning'])}"
         + realtime_factor_note(result.get("realtime_factor"))
         + tick_gap_note(result.get("tick_gaps"))
+        + exploration_note(result.get("exploration_v2"))
         + "".join(
             f"; {drone} {flag}"
             for drone, flags in sorted((result.get("drone_flags") or {}).items())
