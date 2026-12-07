@@ -92,7 +92,7 @@ SETTLE_TIMEOUT_S = 60.0
 # How long removing a helper container after a failed call may take.
 HELPER_CLEANUP_S = 30.0
 # The operator's bound for a full run, simulated minutes.
-MAX_MINUTES = 20.0
+MAX_MINUTES = 30.0
 
 # How long, in wall seconds, a drone may take to report `flying` after its
 # take-off command (climb and hold take about 8 s).

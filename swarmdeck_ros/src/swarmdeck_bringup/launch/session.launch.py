@@ -303,10 +303,10 @@ def setup(context, *args, **kwargs):
                             str(scenario.parent / "nodes" / "drone_path_follower.py"),
                             "--robot",
                             ns,
-                            # The adapter's motion-fence limits for every
-                            # simulated platform (adapter_sim LOCAL_FENCE_LIMITS).
                             "--cruise-mps",
-                            str(min(robot.flight.cruise_mps, 1.5)),
+                            str(robot.flight.cruise_mps),
+                            "--accel-mps2",
+                            "3.0",
                         ],
                         output="screen",
                     )

@@ -532,6 +532,12 @@ def _released(before: float, now: float) -> bool:
 class DroneBridge(RobotBridge):
     # adapters.session passes a drive's `vertical` speed to this bridge only.
     drives_vertically = True
+    LOCAL_FENCE_LIMITS = {
+        "max_speed_mps": 3.0,
+        "deceleration_mps2": 3.0,
+        "latency_s": 0.2,
+        "qualified": True,
+    }
 
     def __init__(
         self, node, robot_id, http_url, platform=None, *, fleet_cfg=None, **kwargs

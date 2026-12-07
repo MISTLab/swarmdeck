@@ -1009,7 +1009,7 @@ def run_args(tmp_path, *extra):
     [
         ("--minutes", "0"),
         ("--minutes", "-1"),
-        ("--minutes", "21"),
+        ("--minutes", "31"),
         ("--minutes", "inf"),
         ("--minutes", "nan"),
         ("--snapshot-interval", "0"),
@@ -2944,9 +2944,9 @@ def test_a_robot_not_home_at_the_timeout_is_stopped(tmp_path):
 
 def test_no_home_phase_without_the_flag_and_its_timeout_is_bounded(tmp_path):
     assert run_args(tmp_path).home == 0.0
-    sim_trial.validate_timings(run_args(tmp_path, "--home", "1200"))
+    sim_trial.validate_timings(run_args(tmp_path, "--home", "1800"))
     with pytest.raises(SystemExit, match="--home"):
-        sim_trial.validate_timings(run_args(tmp_path, "--home", "1201"))
+        sim_trial.validate_timings(run_args(tmp_path, "--home", "1801"))
 
 
 def route_trial(tmp_path, statuses, poses):
