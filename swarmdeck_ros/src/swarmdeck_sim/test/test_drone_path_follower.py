@@ -66,3 +66,23 @@ def test_a_withdrawn_path_is_not_flown_on():
     follower.start([pose, (pose[0], 3.0, 1.5)], pose)
     carrot, _, _ = follower.step(pose, 0.02)
     assert math.dist(carrot, pose) < 0.05
+
+
+def test_high_speed_carrot_does_not_cut_sharp_corner():
+    follower = PathFollower(cruise_mps=3.0, accel_mps2=2.0, lead_s=1.0)
+    follower.start(BEND, BEND[0])
+    for _ in range(100):
+        follower.step((0.5, 0.0, 1.5), 0.02)
+    assert follower.speed == 3.0
+    carrot, _, _ = follower.step((2.5, 0.0, 1.5), 0.02)
+    assert carrot == BEND[1]
+    pose = (2.5, 0.0, 1.5)
+    arrived = False
+    for _ in range(600):
+        carrot, _, arrived = follower.step(pose, 0.02)
+        assert on_path(carrot)
+        if arrived:
+            break
+        pose = tuple(p + 0.2 * (c - p) for p, c in zip(pose, carrot))
+    assert arrived
+    assert math.dist(pose, BEND[-1]) <= 0.2

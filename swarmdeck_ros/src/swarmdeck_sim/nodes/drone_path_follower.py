@@ -68,6 +68,57 @@ class PathFollower:
         if everywhere or best[2] >= self.progress:
             _, self.index, self.progress = best
 
+    def _interp(self, s: float) -> tuple[float, float, float]:
+        s = min(max(s, 0.0), self.arcs[-1])
+        i = max(0, min(len(self.points) - 2, self.index))
+        while i + 1 < len(self.arcs) - 1 and self.arcs[i + 1] < s:
+            i += 1
+        a, b = self.points[i], self.points[min(i + 1, len(self.points) - 1)]
+        length = self.arcs[min(i + 1, len(self.arcs) - 1)] - self.arcs[i]
+        t = (s - self.arcs[i]) / length if length > 0 else 1.0
+        return tuple(a[k] + t * (b[k] - a[k]) for k in range(3))
+
+    def _safe_lookahead(self, s_end: float, max_cut: float = 0.20) -> float:
+        """Cap the carrot arc length so the straight chord from progress to
+        carrot never cuts inside any intermediate bend by more than max_cut."""
+        if len(self.points) < 3 or s_end <= self.progress:
+            return s_end
+        start = self._interp(self.progress)
+        verts = [
+            (self.arcs[k], self.points[k])
+            for k in range(self.index + 1, len(self.points) - 1)
+            if self.progress + 1e-6 < self.arcs[k] < s_end - 1e-6
+        ]
+        if not verts:
+            return s_end
+        limit = s_end
+        for arc_v, v in verts:
+            if arc_v >= limit:
+                break
+            end = self._interp(limit)
+            ab = (end[0] - start[0], end[1] - start[1], end[2] - start[2])
+            len2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2]
+            t = (
+                (
+                    (v[0] - start[0]) * ab[0]
+                    + (v[1] - start[1]) * ab[1]
+                    + (v[2] - start[2]) * ab[2]
+                )
+                / len2
+                if len2 > 1e-12
+                else 0.0
+            )
+            t = min(1.0, max(0.0, t))
+            proj = (
+                start[0] + t * ab[0],
+                start[1] + t * ab[1],
+                start[2] + t * ab[2],
+            )
+            if math.dist(v, proj) > max_cut:
+                limit = arc_v
+                break
+        return limit
+
     def point_at(self, s: float) -> tuple[float, float, float]:
         s = min(max(s, 0.0), self.arcs[-1])
         i = max(0, min(len(self.points) - 2, self.index))
@@ -88,7 +139,8 @@ class PathFollower:
         self.speed = min(self.cruise, self.speed + self.accel * max(0.0, dt))
         # The carrot stops at the end: so does the speed it stands for.
         self.speed = min(self.speed, (self.arcs[-1] - self.progress) / self.lead)
-        carrot = self.point_at(self.progress + self.speed * self.lead)
+        s_target = self._safe_lookahead(self.progress + self.speed * self.lead)
+        carrot = self.point_at(s_target)
         end = self.points[-1]
         arrived = (
             self.arcs[-1] - self.progress <= self.arrive
