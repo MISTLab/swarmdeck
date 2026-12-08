@@ -206,3 +206,29 @@ def test_mpc_50hz_realtime_solve_budget():
         pos, vel, _ = _jolt_step(pos, vel, target, dt=0.02)
     elapsed = time.perf_counter() - t0
     assert elapsed < 0.35, f"500 MPC ticks took {elapsed:.3f}s (> 0.35s)"
+
+
+def test_mpc_grid_staircase_diagonal_keeps_high_cruise_speed():
+    """A 0.4 m axis-aligned discrete grid staircase along a straight diagonal
+    tunnel should cruise at high speed rather than braking at every 0.4 m jag."""
+    path = [(0.0, 0.0, 1.5)]
+    x, y = 0.0, 0.0
+    for _ in range(42):
+        x += 0.4
+        path.append((x, y, 1.5))
+        y += 0.4
+        path.append((x, y, 1.5))
+    follower = MPCPathFollower(cruise_mps=4.0, accel_mps2=3.5)
+    res = _simulate_course(follower, path, max_steps=1500)
+    assert res["arrived"]
+    assert res["max_speed"] >= 3.4, f"staircase max_speed={res['max_speed']:.2f} < 3.4"
+    assert res["max_dev"] < 0.20, f"staircase max_dev={res['max_dev']:.3f} >= 0.20"
+
+
+def test_mpc_sharp_90_bend_at_4mps_stays_safe():
+    bend = [(0.0, 0.0, 1.5), (10.0, 0.0, 1.5), (10.0, 10.0, 2.5)]
+    follower = MPCPathFollower(cruise_mps=4.0, accel_mps2=3.5, max_yaw_rate_rps=1.5)
+    res = _simulate_course(follower, bend)
+    assert res["arrived"]
+    assert res["max_dev"] < 0.22, f"4 m/s 90-deg corner dev {res['max_dev']:.3f} m >= 0.22 m"
+    assert res["max_yaw_rate"] <= 1.55

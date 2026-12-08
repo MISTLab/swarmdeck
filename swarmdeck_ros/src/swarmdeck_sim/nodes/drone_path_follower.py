@@ -191,7 +191,8 @@ class MPCPathFollower:
         max_yaw_rate_rps: float = 1.5,
         horizon: int = 15,
         dt_mpc: float = 0.10,
-        max_corner_dev_m: float = 0.09,
+        max_corner_dev_m: float = 0.12,
+        chord_window_m: float = 1.6,
         xy_pos_kp: float = 1.0,
         xy_vel_kp: float = 3.0,
         z_kp: float = 5.0,
@@ -206,16 +207,17 @@ class MPCPathFollower:
         self.horizon = int(horizon)
         self.dt_mpc = float(dt_mpc)
         self.max_corner_dev = float(max_corner_dev_m)
+        self.chord_window = float(chord_window_m)
         self.xy_pos_kp = float(xy_pos_kp)
         self.xy_vel_kp = float(xy_vel_kp)
         self.z_kp = float(z_kp)
         self.z_kd = float(z_kd)
         self.mass_kg = float(mass_kg)
 
-        self.a_max_xy = min(self.accel, 3.2)
-        self.a_max_z = min(self.accel, 2.0)
+        self.a_max_xy = min(self.accel, 3.8)
+        self.a_max_z = min(self.accel, 2.2)
         self.a_lat = 0.85 * self.a_max_xy
-        self.a_brake = 0.80 * self.a_max_xy
+        self.a_brake = 0.85 * self.a_max_xy
 
         # Precompute 1D ZOH double-integrator prediction & Hessian matrices.
         n = self.horizon
@@ -235,12 +237,12 @@ class MPCPathFollower:
         for k in range(1, n):
             diff[k, k - 1] = -1.0
 
-        w_p = np.full(n, 28.0, dtype=float)
-        w_p[-1] = 56.0
-        w_v = np.full(n, 4.0, dtype=float)
-        w_v[-1] = 8.0
-        w_a = 0.25
-        w_j = 3.0
+        w_p = np.full(n, 24.0, dtype=float)
+        w_p[-1] = 48.0
+        w_v = np.full(n, 5.0, dtype=float)
+        w_v[-1] = 10.0
+        w_a = 0.15
+        w_j = 2.0
 
         qp_mat = np.diag(w_p)
         qv_mat = np.diag(w_v)
@@ -262,6 +264,7 @@ class MPCPathFollower:
         self.points: list[tuple[float, float, float]] = []
         self.arcs: list[float] = []
         self.v_env: list[float] = []
+        self.stretch: list[float] = []
         self.index = 0
         self.progress = 0.0
         self.speed = 0.0
@@ -284,18 +287,47 @@ class MPCPathFollower:
         self._project(pose, everywhere=True)
         self._build_speed_envelope()
 
+    def _point_at_arc(self, s: float) -> tuple[float, float, float]:
+        if len(self.points) == 1:
+            return self.points[0]
+        s = min(max(s, 0.0), self.arcs[-1])
+        lo, hi = 0, len(self.arcs) - 2
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if self.arcs[mid] <= s:
+                lo = mid
+            else:
+                hi = mid - 1
+        a, b = self.points[lo], self.points[lo + 1]
+        ds = self.arcs[lo + 1] - self.arcs[lo]
+        t = (s - self.arcs[lo]) / ds if ds > 1e-9 else 1.0
+        return (
+            a[0] + t * (b[0] - a[0]),
+            a[1] + t * (b[1] - a[1]),
+            a[2] + t * (b[2] - a[2]),
+        )
+
     def _build_speed_envelope(self) -> None:
         m = len(self.points)
         if m == 0:
             self.v_env = []
+            self.stretch = []
             return
         if m == 1:
             self.v_env = [0.0]
+            self.stretch = [1.0]
             return
         v_env = [self.cruise] * m
         v_env[-1] = 0.0
+        stretch = [1.0] * m
+        total_len = self.arcs[-1]
         for k in range(1, m - 1):
-            a, b, c = self.points[k - 1], self.points[k], self.points[k + 1]
+            s_k = self.arcs[k]
+            b = self.points[k]
+            s_a = max(0.0, s_k - self.chord_window)
+            s_c = min(total_len, s_k + self.chord_window)
+            a = self._point_at_arc(s_a)
+            c = self._point_at_arc(s_c)
             d1 = (b[0] - a[0], b[1] - a[1], b[2] - a[2])
             d2 = (c[0] - b[0], c[1] - b[1], c[2] - b[2])
             l1 = math.sqrt(d1[0] * d1[0] + d1[1] * d1[1] + d1[2] * d1[2])
@@ -319,13 +351,24 @@ class MPCPathFollower:
                 r_max = self.max_corner_dev / max(sec_m1, 1e-6)
                 v_corner = min(self.cruise, math.sqrt(self.a_lat * r_max))
             v_env[k] = min(v_env[k], v_corner)
+            arc1 = s_k - s_a
+            arc2 = s_c - s_k
+            if theta < 0.6 and l1 > 0.5 * arc1 and l2 > 0.5 * arc2:
+                r1 = arc1 / l1
+                r2 = arc2 / l2
+                stretch[k] = min(1.5, max(1.0, min(r1, r2)))
         for k in range(m - 2, -1, -1):
-            ds = max(0.0, self.arcs[k + 1] - self.arcs[k])
-            v_env[k] = min(v_env[k], math.sqrt(v_env[k + 1] ** 2 + 2.0 * self.a_brake * ds))
+            ds_eff = max(0.0, self.arcs[k + 1] - self.arcs[k]) / max(
+                1.0, 0.5 * (stretch[k] + stretch[k + 1])
+            )
+            v_env[k] = min(v_env[k], math.sqrt(v_env[k + 1] ** 2 + 2.0 * self.a_brake * ds_eff))
         for k in range(1, m):
-            ds = max(0.0, self.arcs[k] - self.arcs[k - 1])
-            v_env[k] = min(v_env[k], math.sqrt(v_env[k - 1] ** 2 + 2.0 * self.a_max_xy * ds))
+            ds_eff = max(0.0, self.arcs[k] - self.arcs[k - 1]) / max(
+                1.0, 0.5 * (stretch[k - 1] + stretch[k])
+            )
+            v_env[k] = min(v_env[k], math.sqrt(v_env[k - 1] ** 2 + 2.0 * self.a_max_xy * ds_eff))
         self.v_env = v_env
+        self.stretch = stretch
 
     def _project(self, pose, everywhere: bool = False) -> None:
         if len(self.points) < 2:
@@ -352,11 +395,11 @@ class MPCPathFollower:
         if best is not None and (everywhere or best[2] >= self.progress):
             _, self.index, self.progress = best
 
-    def _sample(self, s: float) -> tuple[np.ndarray, np.ndarray, float]:
-        """Return (position, unit_tangent, envelope_speed) at arc length s."""
+    def _sample(self, s: float) -> tuple[np.ndarray, np.ndarray, float, float]:
+        """Return (position, unit_tangent, envelope_speed, arc_stretch) at arc length s."""
         if len(self.points) < 2:
             p = np.array(self.points[0], dtype=float)
-            return p, np.zeros(3, dtype=float), 0.0
+            return p, np.zeros(3, dtype=float), 0.0, 1.0
         s = min(max(s, 0.0), self.arcs[-1])
         i = max(0, min(len(self.points) - 2, self.index))
         while i + 1 < len(self.arcs) - 1 and self.arcs[i + 1] < s:
@@ -365,21 +408,41 @@ class MPCPathFollower:
             i -= 1
         a, b = self.points[i], self.points[i + 1]
         ds = self.arcs[i + 1] - self.arcs[i]
+        seg_stretch = (
+            max(1.0, 0.5 * (self.stretch[i] + self.stretch[i + 1]))
+            if self.stretch
+            else 1.0
+        )
         if ds <= 1e-9:
-            return np.array(b, dtype=float), np.zeros(3, dtype=float), self.v_env[i + 1]
+            return np.array(b, dtype=float), np.zeros(3, dtype=float), self.v_env[i + 1], seg_stretch
         t = (s - self.arcs[i]) / ds
         pos = np.array(
             (a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]), a[2] + t * (b[2] - a[2])),
             dtype=float,
         )
-        tan = np.array(((b[0] - a[0]) / ds, (b[1] - a[1]) / ds, (b[2] - a[2]) / ds), dtype=float)
+        # Chord-smoothed tangent over +/- 0.8 m avoids 0.4 m grid-staircase chatter.
+        p_back = self._point_at_arc(max(0.0, s - 0.8))
+        p_fwd = self._point_at_arc(min(self.arcs[-1], s + 0.8))
+        chord = np.array(
+            (p_fwd[0] - p_back[0], p_fwd[1] - p_back[1], p_fwd[2] - p_back[2]),
+            dtype=float,
+        )
+        c_norm = float(np.linalg.norm(chord))
+        tan = (
+            chord / c_norm
+            if c_norm > 1e-6
+            else np.array(((b[0] - a[0]) / ds, (b[1] - a[1]) / ds, (b[2] - a[2]) / ds), dtype=float)
+        )
         # Exact kinematic envelope inside segment [i, i+1].
-        v_fwd = math.sqrt(self.v_env[i] ** 2 + 2.0 * self.a_max_xy * max(0.0, s - self.arcs[i]))
+        v_fwd = math.sqrt(
+            self.v_env[i] ** 2 + 2.0 * self.a_max_xy * max(0.0, s - self.arcs[i]) / seg_stretch
+        )
         v_bwd = math.sqrt(
-            self.v_env[i + 1] ** 2 + 2.0 * self.a_brake * max(0.0, self.arcs[i + 1] - s)
+            self.v_env[i + 1] ** 2
+            + 2.0 * self.a_brake * max(0.0, self.arcs[i + 1] - s) / seg_stretch
         )
         v_cap = min(self.cruise, v_fwd, v_bwd)
-        return pos, tan, v_cap
+        return pos, tan, v_cap, seg_stretch
 
     def _project_accel(self, acc: np.ndarray) -> np.ndarray:
         out = acc.copy()
@@ -450,16 +513,16 @@ class MPCPathFollower:
         p_ref = np.zeros((n, 3), dtype=float)
         v_ref = np.zeros((n, 3), dtype=float)
         s = self.progress
-        _, tan0, cap0 = self._sample(s)
+        _, tan0, cap0, _ = self._sample(s)
         v_s = max(0.0, min(cap0, float(np.dot(v0, tan0))))
         for k in range(n):
-            _, _, cap = self._sample(s)
+            _, _, cap, stretch_s = self._sample(s)
             if v_s < cap:
                 v_s = min(cap, v_s + self.a_max_xy * dt_m)
             else:
                 v_s = max(cap, v_s - self.a_brake * dt_m)
-            s = min(total_len, s + v_s * dt_m)
-            pk, tank, cap_k = self._sample(s)
+            s = min(total_len, s + v_s * dt_m * stretch_s)
+            pk, tank, cap_k, _ = self._sample(s)
             v_k = 0.0 if s >= total_len - 1e-6 else min(v_s, cap_k)
             p_ref[k] = pk
             v_ref[k] = v_k * tank
@@ -509,7 +572,7 @@ class MPCPathFollower:
         if math.hypot(v_next[0], v_next[1]) > 0.35:
             desired_yaw = math.atan2(v_next[1], v_next[0])
         else:
-            _, tan_ahead, _ = self._sample(min(total_len, self.progress + 0.5))
+            _, tan_ahead, _, _ = self._sample(min(total_len, self.progress + 0.5))
             if math.hypot(tan_ahead[0], tan_ahead[1]) > 1e-3:
                 desired_yaw = math.atan2(tan_ahead[1], tan_ahead[0])
         dt_yaw = min(0.05, max(0.005, dt if dt > 0.0 else 0.02))

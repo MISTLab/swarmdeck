@@ -304,9 +304,11 @@ def setup(context, *args, **kwargs):
                             "--robot",
                             ns,
                             "--cruise-mps",
-                            str(robot.flight.cruise_mps),
+                            str(min(robot.flight.max_mps, 4.0)),
                             "--accel-mps2",
-                            "3.0",
+                            "3.5",
+                            "--controller",
+                            "mpc",
                         ],
                         output="screen",
                     )
