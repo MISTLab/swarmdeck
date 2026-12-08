@@ -191,8 +191,8 @@ class MPCPathFollower:
         max_yaw_rate_rps: float = 1.5,
         horizon: int = 15,
         dt_mpc: float = 0.10,
-        max_corner_dev_m: float = 0.12,
-        chord_window_m: float = 1.6,
+        max_corner_dev_m: float = 0.09,
+        chord_window_m: float = 0.8,
         xy_pos_kp: float = 1.0,
         xy_vel_kp: float = 3.0,
         z_kp: float = 5.0,
@@ -214,8 +214,8 @@ class MPCPathFollower:
         self.z_kd = float(z_kd)
         self.mass_kg = float(mass_kg)
 
-        self.a_max_xy = min(self.accel, 3.8)
-        self.a_max_z = min(self.accel, 2.2)
+        self.a_max_xy = min(self.accel, 3.2)
+        self.a_max_z = min(self.accel, 2.0)
         self.a_lat = 0.85 * self.a_max_xy
         self.a_brake = 0.85 * self.a_max_xy
 
@@ -277,6 +277,7 @@ class MPCPathFollower:
         self._v_est = np.zeros(3, dtype=float)
         self._a_prev = np.zeros(3, dtype=float)
         self._A_warm = np.zeros((n, 3), dtype=float)
+        self._stall_s = 0.0
 
     def start(self, points, pose) -> None:
         self.points = [tuple(map(float, p)) for p in points]
@@ -284,6 +285,7 @@ class MPCPathFollower:
         for a, b in zip(self.points, self.points[1:]):
             self.arcs.append(self.arcs[-1] + math.dist(a, b))
         self.index, self.progress = 0, 0.0
+        self._stall_s = 0.0
         self._project(pose, everywhere=True)
         self._build_speed_envelope()
 
@@ -507,6 +509,16 @@ class MPCPathFollower:
             and math.dist(pose, end) <= self.arrive
         )
 
+        # Detect wall-lip snag: if stalled far from path end, pull directly back
+        # onto the certified path centerline instead of cutting across corners.
+        rem = total_len - self.progress
+        speed_now = float(np.linalg.norm(v0))
+        if rem > 0.5 and speed_now < 0.20 and 0.0 < dt < 0.5:
+            self._stall_s += dt
+        elif speed_now >= 0.25 or rem <= 0.5:
+            self._stall_s = 0.0
+        snag_recovery = self._stall_s >= 1.5
+
         # Roll out N-step curvature-aware reference along the certified path.
         n = self.horizon
         dt_m = self.dt_mpc
@@ -514,18 +526,27 @@ class MPCPathFollower:
         v_ref = np.zeros((n, 3), dtype=float)
         s = self.progress
         _, tan0, cap0, _ = self._sample(s)
+        if snag_recovery:
+            cap0 = min(cap0, 0.75)
         v_s = max(0.0, min(cap0, float(np.dot(v0, tan0))))
         for k in range(n):
             _, _, cap, stretch_s = self._sample(s)
+            if snag_recovery:
+                cap = min(cap, 0.75)
             if v_s < cap:
                 v_s = min(cap, v_s + self.a_max_xy * dt_m)
             else:
                 v_s = max(cap, v_s - self.a_brake * dt_m)
             s = min(total_len, s + v_s * dt_m * stretch_s)
             pk, tank, cap_k, _ = self._sample(s)
+            if snag_recovery:
+                cap_k = min(cap_k, 0.75)
             v_k = 0.0 if s >= total_len - 1e-6 else min(v_s, cap_k)
             p_ref[k] = pk
             v_ref[k] = v_k * tank
+        if snag_recovery:
+            p_ref[0] = np.array(self._point_at_arc(self.progress), dtype=float)
+            v_ref[0] = np.zeros(3, dtype=float)
 
         x0 = np.vstack((p0, v0))
         acc_seq = self._solve_qp(x0, p_ref, v_ref)
@@ -588,6 +609,7 @@ class MPCPathFollower:
     def stop(self, pose):
         """Withdrawn path: hold current pose immediately and reset MPC state."""
         self.speed = 0.0
+        self._stall_s = 0.0
         self._a_prev.fill(0.0)
         self._A_warm.fill(0.0)
         self._v_est.fill(0.0)

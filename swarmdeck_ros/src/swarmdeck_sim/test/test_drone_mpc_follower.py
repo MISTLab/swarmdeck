@@ -232,3 +232,16 @@ def test_mpc_sharp_90_bend_at_4mps_stays_safe():
     assert res["arrived"]
     assert res["max_dev"] < 0.22, f"4 m/s 90-deg corner dev {res['max_dev']:.3f} m >= 0.22 m"
     assert res["max_yaw_rate"] <= 1.55
+
+
+def test_mpc_snag_recovery_pulls_back_to_certified_path():
+    bend = [(0.0, 0.0, 1.5), (1.0, 0.0, 1.5), (1.0, 10.0, 1.5)]
+    follower = MPCPathFollower(cruise_mps=3.5, accel_mps2=3.2)
+    pinned = (0.0, 0.35, 1.5)
+    follower.start(bend, pinned)
+    target = pinned
+    for _ in range(100):
+        target, _, _ = follower.step(pinned, 0.02, velocity=(0.0, 0.0, 0.0))
+    assert target[1] < pinned[1], (
+        f"snag recovery should pull back toward y=0 certified path, got y={target[1]:.3f}"
+    )
