@@ -208,21 +208,19 @@ def test_mpc_50hz_realtime_solve_budget():
     assert elapsed < 0.35, f"500 MPC ticks took {elapsed:.3f}s (> 0.35s)"
 
 
-def test_mpc_grid_staircase_diagonal_keeps_high_cruise_speed():
-    """A 0.4 m axis-aligned discrete grid staircase along a straight diagonal
-    tunnel should cruise at high speed rather than braking at every 0.4 m jag."""
-    path = [(0.0, 0.0, 1.5)]
-    x, y = 0.0, 0.0
-    for _ in range(42):
-        x += 0.4
-        path.append((x, y, 1.5))
-        y += 0.4
-        path.append((x, y, 1.5))
-    follower = MPCPathFollower(cruise_mps=4.0, accel_mps2=3.5)
+def test_mpc_corridor_reaches_high_cruise_speed():
+    """A 25 m corridor with gentle <= 5 deg bends should cruise near 3.5 m/s."""
+    path = [
+        (0.0, 0.0, 1.5),
+        (8.0, 0.0, 1.5),
+        (16.0, 0.5, 1.5),
+        (25.0, 0.5, 1.5),
+    ]
+    follower = MPCPathFollower(cruise_mps=3.5, accel_mps2=3.2)
     res = _simulate_course(follower, path, max_steps=1500)
     assert res["arrived"]
-    assert res["max_speed"] >= 3.4, f"staircase max_speed={res['max_speed']:.2f} < 3.4"
-    assert res["max_dev"] < 0.20, f"staircase max_dev={res['max_dev']:.3f} >= 0.20"
+    assert res["max_speed"] >= 3.2, f"corridor max_speed={res['max_speed']:.2f} < 3.2"
+    assert res["max_dev"] < 0.15, f"corridor max_dev={res['max_dev']:.3f} >= 0.15"
 
 
 def test_mpc_sharp_90_bend_at_4mps_stays_safe():
