@@ -1,7 +1,7 @@
 # Jolt terrain contact
 
 Native contact physics belongs in the sibling `../argos3` fork, pinned as
-`ARGOS_REF` (currently `90a4c804`). SwarmDeck no longer patches ground-robot
+`ARGOS_REF` (currently `72948234`). SwarmDeck no longer patches ground-robot
 models: the wheel/track step helper (`apply_steps.py`, `swarmdeck_step.h`) was
 removed on 2026-10-07. It repositioned the chassis onto a raised landing with
 `SetPosition`, at least 0.10 m per control tick, without a matching velocity; on

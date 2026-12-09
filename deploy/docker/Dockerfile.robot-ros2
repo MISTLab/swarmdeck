@@ -39,7 +39,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
 # has mgg_local_planner_node and the LocalPlannerStatus, GlobalGuidance,
 # IdentifiedPath and PciIdentifiedTrigger interfaces. Phase 1b Task 12
 # replaces it with the merged ros2 SHA.
-ARG MGG_REV=2ec713e419ea33828fa49164c2f759c582e9e800
+ARG MGG_REV=f65e1b9e749b672c4851a4ee4e627d6ab540b549
 COPY deploy/docker/build-mgg-msgs.sh /tmp/build-mgg-msgs.sh
 RUN bash /tmp/build-mgg-msgs.sh "$MGG_REV"
 ENV AMENT_PREFIX_PATH="/opt/swarmdeck-mgg-msgs:${AMENT_PREFIX_PATH}" \
