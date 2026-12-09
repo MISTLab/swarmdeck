@@ -890,7 +890,10 @@ def test_each_ground_platform_gets_a_monitor_configured_from_exploration(
     # The fastest a robot drives is the platforms' own limit, which is what
     # Nav2 drives them at: the monitor's 0.6 m/s stayed when they went to 1.5.
     assert default.max_speed_mps == 1.5
-    assert default.max_speed_mps == sim_module.RobotBridge.LOCAL_FENCE_LIMITS["max_speed_mps"]
+    assert (
+        default.max_speed_mps
+        == sim_module.RobotBridge.LOCAL_FENCE_LIMITS["max_speed_mps"]
+    )
     nav2 = (
         Path(__file__).resolve().parents[2]
         / "swarmdeck_ros/src/swarmdeck_nav/config/nav2_params_v2.yaml"
@@ -1901,9 +1904,7 @@ def test_a_route_turning_back_toward_a_stationary_peer_is_stopped(sim_module, cl
         feed,
         submit=False,
     )
-    bridge._peer_separation = _monitor(
-        SCOUT_HALF_M, SCOUT_HALVES, robot_id="robot_1"
-    )
+    bridge._peer_separation = _monitor(SCOUT_HALF_M, SCOUT_HALVES, robot_id="robot_1")
     feed.add(peer, clock[0])
     feed.add(bridge, clock[0] + 0.2)
     driver = _PathDriver(bridge)

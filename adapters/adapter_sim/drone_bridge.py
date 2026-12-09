@@ -3429,7 +3429,8 @@ class DroneBridge(RobotBridge):
                 why=why, then=f" and the move away stopped ({retreat.reason})"
             )
             self._alert_retreat_stopped(
-                why, f"the move away stopped ({retreat.reason}); replanning from the hover"
+                why,
+                f"the move away stopped ({retreat.reason}); replanning from the hover",
             )
         elif retreat.kind == VERTICAL:
             message = RETREAT_HOVERING_REASON.format(
@@ -3472,14 +3473,20 @@ class DroneBridge(RobotBridge):
             if end is None:
                 return None
             self._retreat_stop_reason = why
-            self._alert_retreat_stopped(why, f"moving {OCCUPIED_ESCAPE_M:.1f} m away from the walls")
+            self._alert_retreat_stopped(
+                why, f"moving {OCCUPIED_ESCAPE_M:.1f} m away from the walls"
+            )
             self.node.get_logger().warn(
                 f"[{self.id}] occupied start: the retreat stopped ({why}) and there "
                 f"is no room to climb; moving {OCCUPIED_ESCAPE_M:.1f} m away from the walls"
             )
             self._retreat.begin_escape(now, xyz, end, generation)
             return self._retreat.tick(
-                now, xyz, generation, self._odom_at, self._colliding,
+                now,
+                xyz,
+                generation,
+                self._odom_at,
+                self._colliding,
                 speed=self._speed_mps(now),
             )
         self._retreat_stop_reason = why

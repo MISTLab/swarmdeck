@@ -803,9 +803,7 @@ def test_sim_failed_route_drives_nothing_level_or_tilted(
     bridge._finish_goal("failed", generation, reason=reason)
     bridge.session_state_tick()
     assert bridge.mode == "idle"
-    assert not any(
-        c.args[0].linear.x for c in bridge.pub_cmd.publish.call_args_list
-    )
+    assert not any(c.args[0].linear.x for c in bridge.pub_cmd.publish.call_args_list)
     assert "tilted" not in (bridge._nav_failure_reason or "")
 
 
@@ -844,9 +842,7 @@ def test_sim_controller_error_104_replans(sim_module, clock, roll):
     assert explorer.terrain_exclusions.record_trip.call_count == 0
 
 
-def test_sim_typed_invalid_path_replans_without_terrain_zone(
-    sim_module, clock
-):
+def test_sim_typed_invalid_path_replans_without_terrain_zone(sim_module, clock):
     """Run 12's Scout: a message-less Jazzy INVALID_PATH on level ground."""
     from test_route_progress import _ImmediateFuture
 
@@ -1064,9 +1060,7 @@ def test_sim_same_goal_unknown_result_keeps_controller_failure_terminal(
     explorer.replan_client.call_async.assert_not_called()
 
 
-def test_sim_level_physical_failure_replans_during_exploration(
-    sim_module, clock
-):
+def test_sim_level_physical_failure_replans_during_exploration(sim_module, clock):
     bridge, explorer, _, _ = _exploring(sim_module)
     _sim_attitude(bridge)
     bridge._finish_goal(

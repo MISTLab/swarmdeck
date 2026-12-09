@@ -72,9 +72,13 @@ def test_unit_odometry_patch_is_idempotent_and_rejects_upstream_drift(tmp_path):
     subprocess.run(command, check=True, capture_output=True, text=True)
     patched = sensor.read_text()
     assert patched.count("m_sReading.Orientation.Normalize();") == 1
-    assert patched.replace(
-        "      m_sReading.Orientation.Normalize(); /* SwarmDeck: unit odometry */\n", ""
-    ) == pinned
+    assert (
+        patched.replace(
+            "      m_sReading.Orientation.Normalize(); /* SwarmDeck: unit odometry */\n",
+            "",
+        )
+        == pinned
+    )
     subprocess.run(command, check=True, capture_output=True, text=True)
     assert sensor.read_text() == patched
     # A sensor that composes its orientation differently must fail the build

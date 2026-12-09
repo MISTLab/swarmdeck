@@ -576,7 +576,9 @@ def tips(track):
             events[-1][3] = max(events[-1][3], float(tilt[k]))
             events[-1][4] = t
         else:
-            events.append([t, float(track[k, 1]), float(track[k, 2]), float(tilt[k]), t])
+            events.append(
+                [t, float(track[k, 1]), float(track[k, 2]), float(tilt[k]), t]
+            )
     return [tuple(event[:4]) for event in events]
 
 
@@ -714,7 +716,12 @@ def fleet_robot(robot, track, others, is_drone, share, total, peer_stops):
         row.update(
             tips=len(events),
             tip_events=[
-                {"t_s": round(s, 1), "x": round(x, 1), "y": round(y, 1), "deg": round(d)}
+                {
+                    "t_s": round(s, 1),
+                    "x": round(x, 1),
+                    "y": round(y, 1),
+                    "deg": round(d),
+                }
                 for s, x, y, d in events
             ],
             blocked_s=round(blocked, 1),
@@ -907,8 +914,12 @@ def score_home(run: Path, recording):
         at = track[min(int(np.searchsorted(track[:, 0], stamp)), len(track) - 1)]
         # Blocked on the way only: a robot whose navigation has ended is
         # parked, in a hangar slot 2 m from its neighbour's.
-        on_the_way = track if reported_s is None else track[track[:, 0] <= begin + reported_s]
-        blocked, by = stopped_near(on_the_way, others, begin) if len(on_the_way) else (0.0, {})
+        on_the_way = (
+            track if reported_s is None else track[track[:, 0] <= begin + reported_s]
+        )
+        blocked, by = (
+            stopped_near(on_the_way, others, begin) if len(on_the_way) else (0.0, {})
+        )
         time_s = round(arrived - begin, 1) if reached else None
         driven = float(np.hypot(*np.diff(track[:, 1:3], axis=0).T).sum())
         trail = trail_distance(before[:, 1:3])
@@ -930,9 +941,9 @@ def score_home(run: Path, recording):
             "yields": None if counts is None else counts.get("yields", 0),
             "reported": status,
             "reported_s": reported_s,
-            "failure": None
-            if reached
-            else home_failure(history[-1] if history else None),
+            "failure": (
+                None if reached else home_failure(history[-1] if history else None)
+            ),
         }
     return {
         "command_s": round(begin, 1),
@@ -1108,16 +1119,16 @@ def score_run(run: Path, floor, range_m, minutes=None):
         },
         "shared_stem": list(SHARED_STEM),
         "redriven_m": {
-            robot: {
-                peer: round(redriven_m(track, near[peer]), 1) for peer in tracks
-            }
+            robot: {peer: round(redriven_m(track, near[peer]), 1) for peer in tracks}
             for robot, track in tracks.items()
         },
         "home": score_home(run, recording),
     }
     if drones and on_ground:
         ground = np.minimum.reduce(on_ground)
-        result["ground_coverage_pct"] = round(100 * np.isfinite(ground).sum() / total, 2)
+        result["ground_coverage_pct"] = round(
+            100 * np.isfinite(ground).sum() / total, 2
+        )
         result["ground_coverage_by_minute_pct"] = by_minute(ground)
     return result
 

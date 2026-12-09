@@ -243,7 +243,9 @@ def test_a_burst_over_the_tilt_limit_is_one_tip():
     track[150, 6] = 0.42  # 24.1 deg: under the limit
     first, second = score.tips(track)
     assert first == pytest.approx((5.0, 35.0, LANE_Y, 28.65), abs=0.01)
-    assert second[0] == pytest.approx(12.0) and second[3] == pytest.approx(25.2, abs=0.1)
+    assert second[0] == pytest.approx(12.0) and second[3] == pytest.approx(
+        25.2, abs=0.1
+    )
     track[:, 5:] = np.nan  # a recording without roll and pitch
     assert score.tips(track) == []
 
@@ -366,7 +368,9 @@ def test_home_phase_is_measured_from_the_command_per_robot(tmp_path):
     )
     home = score.score_home(tmp_path, home_recording())
     assert (home["command_s"], home["duration_s"], home["reached"]) == (130.0, 130.0, 2)
-    ground, short, drone = (home["robots"][r] for r in ("robot_0", "robot_1", "robot_5"))
+    ground, short, drone = (
+        home["robots"][r] for r in ("robot_0", "robot_1", "robot_5")
+    )
     # robot_0 is within 1 m of home 99 s after the command, and stays
     assert ground["reached"] and ground["time_s"] == pytest.approx(99.0, abs=0.3)
     assert ground["driven_m"] == pytest.approx(100.0, abs=0.5)
@@ -442,7 +446,9 @@ def test_a_fleet_run_is_scored_over_its_exploration_window(tmp_path):
     assert robots["robot_0"]["stalls"][0]["x"] == pytest.approx(81.5, abs=0.2)
     assert robots["robot_1"]["stalls"][0]["start_s"] == 0.0
     assert robots["robot_1"]["blocked_s"] == pytest.approx(2.0, abs=1.0)
-    assert robots["robot_1"]["blocked_by_s"] == {"robot_0": robots["robot_1"]["blocked_s"]}
+    assert robots["robot_1"]["blocked_by_s"] == {
+        "robot_0": robots["robot_1"]["blocked_s"]
+    }
     assert robots["robot_0"]["blocked_s"] == pytest.approx(2.0, abs=1.0)
     assert robots["robot_0"]["yields"] is None  # no adapter log in this run
     text = score.format_run(result)
@@ -542,7 +548,8 @@ def test_a_robot_parked_at_home_beside_another_is_not_blocked(tmp_path):
     # robot_0 drives 50 m home in 50 s and parks 60 s, 2 m from robot_1's slot;
     # on the way it stands 8 s, 2 m behind robot_2, which then drives off.
     home = fleet_track(
-        [(10, 0, 0), (20, -1.0, 0), (8, 0, 0), (30, -1.0, 0), (60, 0, 0)], (50.0, LANE_Y)
+        [(10, 0, 0), (20, -1.0, 0), (8, 0, 0), (30, -1.0, 0), (60, 0, 0)],
+        (50.0, LANE_Y),
     )
     parked = fleet_track([(128, 0, 0)], (0.0, LANE_Y + 2))
     ahead = fleet_track([(38, 0, 0), (90, 1.0, 0)], (28.0, LANE_Y))

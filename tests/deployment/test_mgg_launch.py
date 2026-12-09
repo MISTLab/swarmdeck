@@ -816,7 +816,9 @@ def test_sim_wheeled_and_tracked_robots_never_plan_over_a_rise_they_cannot_climb
         platform: fleet_module.max_footprint_cell_rise_m(platform, robot_spec(platform))
         for platform in ("scout_mini", "bunker", "spot")
     }
-    assert rise == pytest.approx({"scout_mini": 0.1519, "bunker": 0.1519, "spot": 0.25}, abs=1e-4)
+    assert rise == pytest.approx(
+        {"scout_mini": 0.1519, "bunker": 0.1519, "spot": 0.25}, abs=1e-4
+    )
     planners = [
         node.parameters[-1]
         for node in fleet_module.generate_launch_description()

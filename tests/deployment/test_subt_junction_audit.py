@@ -172,7 +172,10 @@ def test_a_look_into_a_branch_short_of_eight_metres_does_not_enter_it():
     # 12 m up it and back is an entry and two passes: out by north, and back
     track = drive([(30, 100), (100, 100), (100, 124), (100, 100), (170, 100)])
     passes, entered, _ = audit.audit(network, {"robot_0": track})
-    assert [p["exit"] for p in passes] == [north, branch_towards(network, 0, (130, 100))]
+    assert [p["exit"] for p in passes] == [
+        north,
+        branch_towards(network, 0, (130, 100)),
+    ]
     assert passes[0]["took"] and np.isfinite(entered[north])
     assert passes[1]["entry"] == north
 

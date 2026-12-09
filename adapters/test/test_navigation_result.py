@@ -18,9 +18,7 @@ def test_an_abort_with_an_empty_result_is_a_discarded_goal_and_retried():
     reason = navigation_failure_reason(empty, aborted=True)
     assert reason == DISCARDED_GOAL
     assert is_recoverable_controller_failure(reason)
-    assert is_recoverable_controller_failure(
-        f"controller recovery exhausted: {reason}"
-    )
+    assert is_recoverable_controller_failure(f"controller recovery exhausted: {reason}")
     assert not is_physical_no_progress_failure(reason)
     assert navigation_failure_reason(empty) is None
     told = NS(error_msg="Transform unavailable", error_code=102)

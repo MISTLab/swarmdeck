@@ -77,9 +77,7 @@ def test_the_six_robot_scenario_starts_six_peers_and_the_drone():
     spec = launch.build_spec(arguments("--scenario", "subt_fleet6"), "test")
     assert spec["robot_names"] == [f"robot_{index}" for index in range(6)]
     assert spec["robot_platforms"]["robot_5"] == "drone"
-    assert {*(f"peer{index}" for index in range(6)), "drone"}.issubset(
-        spec["services"]
-    )
+    assert {*(f"peer{index}" for index in range(6)), "drone"}.issubset(spec["services"])
 
 
 def test_the_drone_scenario_starts_five_peers_and_the_drone():

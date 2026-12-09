@@ -100,10 +100,14 @@ def test_the_fence_brakes_to_the_paths_speed_cap_by_where_it_starts():
     near = fence.limit(twist(1.5, 0.3), 2.5, 1.5, 0.0)
     v = near.linear.x
     assert 0.4 < v < 1.5
-    assert (v * v - 0.4 * 0.4) / (2 * 1.5) + v * 0.2 == pytest.approx(0.5 - bounds.margin_m)
+    assert (v * v - 0.4 * 0.4) / (2 * 1.5) + v * 0.2 == pytest.approx(
+        0.5 - bounds.margin_m
+    )
     assert near.angular.z == pytest.approx(0.3 * v / 1.5)
     for progress in (3.0, 4.5):
-        assert fence.limit(twist(1.5, 0.3), progress, 0.4, 0.0).linear.x == pytest.approx(0.4)
+        assert fence.limit(
+            twist(1.5, 0.3), progress, 0.4, 0.0
+        ).linear.x == pytest.approx(0.4)
     assert fence.speed_cap_mps == pytest.approx(0.4)
     assert fence.limit(twist(0.0, 0.6), 3.5, 0.0, 0.0) == twist(0.0, 0.6)
     assert fence.missed_count == 0

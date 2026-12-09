@@ -124,10 +124,12 @@ class CommandedMotion:
         moved = math.hypot(x - start[3], y - start[4])
         yawed = abs(math.remainder(yaw - start[5], math.tau))
         self.window = (travel, turn, moved, yawed)
-        travelled = (
-            abs(travel) >= BLOCKED_MIN_TRAVEL_M and moved >= BLOCKED_SHARE * abs(travel)
+        travelled = abs(
+            travel
+        ) >= BLOCKED_MIN_TRAVEL_M and moved >= BLOCKED_SHARE * abs(travel)
+        turned = abs(turn) >= BLOCKED_MIN_TURN_RAD and yawed >= BLOCKED_SHARE * abs(
+            turn
         )
-        turned = abs(turn) >= BLOCKED_MIN_TURN_RAD and yawed >= BLOCKED_SHARE * abs(turn)
         commanded = (linear != 0.0 or angular != 0.0) and (
             abs(travel) >= BLOCKED_MIN_TRAVEL_M or abs(turn) >= BLOCKED_MIN_TURN_RAD
         )
@@ -669,7 +671,10 @@ class LocalPathExecutor:
                     self._guidance_target = target
                     # The dashboard draws the robot's goal; show the held target.
                     self.bridge.goal = {
-                        "x": msg.target.x, "y": msg.target.y, "z": msg.target.z, "yaw": 0.0,
+                        "x": msg.target.x,
+                        "y": msg.target.y,
+                        "z": msg.target.z,
+                        "yaw": 0.0,
                     }
                     self._reset_recovery_budget()
                     length = route_length_m(list(msg.route) + [msg.target])
@@ -922,7 +927,9 @@ class LocalPathExecutor:
         if path is not self.path:
             self._turn = None  # Replaced or ended, and fenced by whoever did it.
             return 0.0
-        remaining = angle - math.remainder(self.bridge.map_pose()["yaw"] - start, math.tau)
+        remaining = angle - math.remainder(
+            self.bridge.map_pose()["yaw"] - start, math.tau
+        )
         if abs(remaining) <= TURN_TOLERANCE_RAD or remaining * angle < 0:
             self._turn = None
             self.controller_finished("succeeded", "turned on the spot")
@@ -1000,7 +1007,10 @@ class LocalPathExecutor:
             return False
         if self._no_way_since is None:
             self._no_way_since = activity_now
-        if activity_now - max(self._no_way_since, self.last_activity) < GIVE_WAY_AFTER_S:
+        if (
+            activity_now - max(self._no_way_since, self.last_activity)
+            < GIVE_WAY_AFTER_S
+        ):
             return False
         at = pose()
         found = robot_to_give_way_to(self.bridge.id, at, *self._peers())
@@ -1023,7 +1033,9 @@ class LocalPathExecutor:
     def _peers(self):
         """The other robots' fresh positions in this robot's map, and which
         of them fly."""
-        coordinator = getattr(getattr(self.bridge, "exploration", None), "coordinator", None)
+        coordinator = getattr(
+            getattr(self.bridge, "exploration", None), "coordinator", None
+        )
         read = getattr(coordinator, "peer_poses_in_map", None)
         monitor = getattr(self.bridge, "_peer_separation", None)
         peers = dict(read()) if callable(read) else {}

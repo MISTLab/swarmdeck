@@ -69,9 +69,7 @@ def drive_poses(route, count):
     points = [tuple(map(float, p)) for p in route[:count]]
     if len(points) < count or count < 1:
         raise ValueError(f"route has {len(route)} poses, not {count}")
-    yaws = [
-        math.atan2(b[1] - a[1], b[0] - a[0]) for a, b in zip(points, points[1:])
-    ]
+    yaws = [math.atan2(b[1] - a[1], b[0] - a[0]) for a, b in zip(points, points[1:])]
     yaws.append(yaws[-1] if yaws else 0.0)
     return [(x, y, yaw) for (x, y), yaw in zip(points, yaws)]
 
@@ -96,7 +94,9 @@ def score(run: Path) -> dict:
     if home is None:
         raise ValueError("no home.json: not a --home run")
     if len(home["robots"]) != 1:
-        raise ValueError(f"{len(home['robots'])} robots: score it with subt_ground_score")
+        raise ValueError(
+            f"{len(home['robots'])} robots: score it with subt_ground_score"
+        )
     ((robot, row),) = home["robots"].items()
     start = json.loads((run / "start.json").read_text())
     phase = json.loads((run / "home.json").read_text())
@@ -159,7 +159,8 @@ def report(results) -> dict:
     print(f"{'run':<28}" + "".join(f"{head:>{w}}" for _, head, _, w in COLUMNS))
     for r in results:
         cells = [
-            "-" if r[key] is None else spec.format(r[key]) for key, _, spec, _ in COLUMNS
+            "-" if r[key] is None else spec.format(r[key])
+            for key, _, spec, _ in COLUMNS
         ]
         print(
             f"{Path(r['run']).name:<28}"

@@ -116,9 +116,10 @@ def test_v2_controller_contract(target):
         # radius / min_radius, floored at min_speed).
         min_angle = follow["rotate_to_heading_min_angle"]
         assert min_angle <= math.radians(15.0)
-        assert follow["desired_linear_vel"] / follow[
-            "regulated_linear_scaling_min_radius"
-        ] <= turn_rate + 1e-9
+        assert (
+            follow["desired_linear_vel"] / follow["regulated_linear_scaling_min_radius"]
+            <= turn_rate + 1e-9
+        )
         # While driving, the lookahead point lies within min_angle and at
         # least the goal tolerance away (inside it RPP turns to the goal
         # heading), so the tightest radius it asks for is:
@@ -167,9 +168,9 @@ def test_v2_controller_contract(target):
 
 
 def test_path_alignment_can_activate_with_local_planner_sampling():
-    follow = _document(V2_PARAMS["hardware"][0])["controller_server"]["ros__parameters"][
-        "FollowPath"
-    ]
+    follow = _document(V2_PARAMS["hardware"][0])["controller_server"][
+        "ros__parameters"
+    ]["FollowPath"]
     # MGG appendDrivingSegment emits at most 0.25 m between poses. MPPI
     # 1.3.x trims at prune_distance and skips PathAlign entirely until the
     # furthest sampled rollout reaches offset_from_furthest path points.

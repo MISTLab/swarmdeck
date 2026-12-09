@@ -1392,11 +1392,12 @@ class RobotBridge(
                 rising = is_recoverable_tilt_rising(reason)
                 if not (
                     (is_recoverable_tilt_limit(reason) or rising)
-                    and self._begin_tilt_retreat(generation, trip, clear_own_zone=rising)
+                    and self._begin_tilt_retreat(
+                        generation, trip, clear_own_zone=rising
+                    )
                 ):
                     self.node.get_logger().warn(
-                        f"[{self.id}] tilt failure; "
-                        "leaving recovery to the planner"
+                        f"[{self.id}] tilt failure; " "leaving recovery to the planner"
                     )
         failure = self._nav_failure_reason if status == "failed" else None
         if isinstance(failure, str) and "tilt" in failure.lower():

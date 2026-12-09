@@ -343,10 +343,14 @@ class MPCPathFollower:
             v_env[k] = min(v_env[k], v_corner)
         for k in range(m - 2, -1, -1):
             ds = max(0.0, self.arcs[k + 1] - self.arcs[k])
-            v_env[k] = min(v_env[k], math.sqrt(v_env[k + 1] ** 2 + 2.0 * self.a_brake * ds))
+            v_env[k] = min(
+                v_env[k], math.sqrt(v_env[k + 1] ** 2 + 2.0 * self.a_brake * ds)
+            )
         for k in range(1, m):
             ds = max(0.0, self.arcs[k] - self.arcs[k - 1])
-            v_env[k] = min(v_env[k], math.sqrt(v_env[k - 1] ** 2 + 2.0 * self.a_max_xy * ds))
+            v_env[k] = min(
+                v_env[k], math.sqrt(v_env[k - 1] ** 2 + 2.0 * self.a_max_xy * ds)
+            )
         self.v_env = v_env
 
     def _project(self, pose, everywhere: bool = False) -> None:
@@ -391,12 +395,20 @@ class MPCPathFollower:
             return np.array(b, dtype=float), np.zeros(3, dtype=float), self.v_env[i + 1]
         t = (s - self.arcs[i]) / ds
         pos = np.array(
-            (a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]), a[2] + t * (b[2] - a[2])),
+            (
+                a[0] + t * (b[0] - a[0]),
+                a[1] + t * (b[1] - a[1]),
+                a[2] + t * (b[2] - a[2]),
+            ),
             dtype=float,
         )
-        tan = np.array(((b[0] - a[0]) / ds, (b[1] - a[1]) / ds, (b[2] - a[2]) / ds), dtype=float)
+        tan = np.array(
+            ((b[0] - a[0]) / ds, (b[1] - a[1]) / ds, (b[2] - a[2]) / ds), dtype=float
+        )
         # Exact kinematic envelope inside segment [i, i+1].
-        v_fwd = math.sqrt(self.v_env[i] ** 2 + 2.0 * self.a_max_xy * max(0.0, s - self.arcs[i]))
+        v_fwd = math.sqrt(
+            self.v_env[i] ** 2 + 2.0 * self.a_max_xy * max(0.0, s - self.arcs[i])
+        )
         v_bwd = math.sqrt(
             self.v_env[i + 1] ** 2 + 2.0 * self.a_brake * max(0.0, self.arcs[i + 1] - s)
         )
@@ -526,12 +538,24 @@ class MPCPathFollower:
         self.speed = float(np.linalg.norm(v_next))
 
         # Exact inverse-dynamics setpoint for ARGoS CJoltDroneModel.
-        u_x = p_next[0] + v_next[0] / self.xy_pos_kp + a0[0] / (self.xy_pos_kp * self.xy_vel_kp)
-        u_y = p_next[1] + v_next[1] / self.xy_pos_kp + a0[1] / (self.xy_pos_kp * self.xy_vel_kp)
-        u_z = p_next[2] + (self.z_kd / self.z_kp) * v_next[2] + (self.mass_kg / self.z_kp) * a0[2]
+        u_x = (
+            p_next[0]
+            + v_next[0] / self.xy_pos_kp
+            + a0[0] / (self.xy_pos_kp * self.xy_vel_kp)
+        )
+        u_y = (
+            p_next[1]
+            + v_next[1] / self.xy_pos_kp
+            + a0[1] / (self.xy_pos_kp * self.xy_vel_kp)
+        )
+        u_z = (
+            p_next[2]
+            + (self.z_kd / self.z_kp) * v_next[2]
+            + (self.mass_kg / self.z_kp) * a0[2]
+        )
 
-        max_lead_xy = (
-            self.cruise / self.xy_pos_kp + self.a_max_xy / (self.xy_pos_kp * self.xy_vel_kp)
+        max_lead_xy = self.cruise / self.xy_pos_kp + self.a_max_xy / (
+            self.xy_pos_kp * self.xy_vel_kp
         )
         dx, dy = u_x - p0[0], u_y - p0[1]
         d_xy = math.hypot(dx, dy)
@@ -557,7 +581,9 @@ class MPCPathFollower:
             if math.hypot(tan_ahead[0], tan_ahead[1]) > 1e-3:
                 desired_yaw = math.atan2(tan_ahead[1], tan_ahead[0])
         dt_yaw = min(0.05, max(0.005, dt if dt > 0.0 else 0.02))
-        yaw_err = math.atan2(math.sin(desired_yaw - self.yaw), math.cos(desired_yaw - self.yaw))
+        yaw_err = math.atan2(
+            math.sin(desired_yaw - self.yaw), math.cos(desired_yaw - self.yaw)
+        )
         max_dyaw = self.max_yaw_rate * dt_yaw
         dyaw = max(-max_dyaw, min(max_dyaw, yaw_err))
         self.yaw = math.atan2(math.sin(self.yaw + dyaw), math.cos(self.yaw + dyaw))
@@ -640,7 +666,9 @@ def main(argv=None) -> int:
         PositionCommand, f"/{args.robot}/flight/follower_cmd", 10
     )
 
-    def publish(point, yaw, vel=(0.0, 0.0, 0.0), acc=(0.0, 0.0, 0.0), yaw_dot=0.0) -> None:
+    def publish(
+        point, yaw, vel=(0.0, 0.0, 0.0), acc=(0.0, 0.0, 0.0), yaw_dot=0.0
+    ) -> None:
         msg = PositionCommand()
         msg.header.stamp = node.get_clock().now().to_msg()
         msg.header.frame_id = state["frame"] or f"{args.robot}/odom"
@@ -728,8 +756,10 @@ def main(argv=None) -> int:
                 state["goal"] = handle
                 state["arrived"] = False
                 trajectory[0] = next(ids)
-                points = [(p.pose.position.x, p.pose.position.y, p.pose.position.z)
-                          for p in poses]
+                points = [
+                    (p.pose.position.x, p.pose.position.y, p.pose.position.z)
+                    for p in poses
+                ]
                 follower.start(points, state["pose"])
         if refusal is not None:
             node.get_logger().warn(f"[{args.robot}] path refused: {refusal}")

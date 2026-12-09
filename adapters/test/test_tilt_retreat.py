@@ -520,7 +520,9 @@ def test_the_tilt_reached_while_coasting_on_is_the_trips_not_a_rise():
     assert begin(retreat, tilt_deg=26.0) is None
     robot = Robot(x=3.09)
     _commands, end = run(
-        retreat, robot, lambda r: 28.4 if r.x >= 3.09 else max(10.0, 28.4 - 60.0 * (3.09 - r.x))
+        retreat,
+        robot,
+        lambda r: 28.4 if r.x >= 3.09 else max(10.0, 28.4 - 60.0 * (3.09 - r.x)),
     )
     assert end.outcome == "succeeded" and robot.x < 3.05 - 0.3
 
@@ -971,7 +973,9 @@ def test_sim_tilt_failure_backs_out_through_cmd_vel_then_stops(sim_module, clock
     handle.cancel_goal_async.assert_called_once()
     assert bridge.mode == "recover"
     assert bridge.tilt_retreat_status(generation) == "active"
-    assert not any("leaving recovery to the planner" in line for line in _logged(bridge))
+    assert not any(
+        "leaving recovery to the planner" in line for line in _logged(bridge)
+    )
 
     commands = []
     x0 = bridge._odom_to_base["x"]
@@ -1131,7 +1135,9 @@ def test_sim_terminal_tilt_trip_never_retreats(sim_module, clock):
     bridge.pub_cmd.publish.reset_mock()
     bridge.session_state_tick()
     assert _twists(bridge) == []
-    assert any("tilt failure; leaving recovery to the planner" in l for l in _logged(bridge))
+    assert any(
+        "tilt failure; leaving recovery to the planner" in l for l in _logged(bridge)
+    )
 
 
 def test_sim_operator_command_ends_the_retreat(sim_module, clock):
@@ -1164,15 +1170,14 @@ def test_sim_third_trip_at_the_same_spot_keeps_the_existing_behaviour(
         else:
             assert status is None
             assert bridge.mode == "idle"
-    assert any("tilt failure; leaving recovery to the planner" in l for l in _logged(bridge))
+    assert any(
+        "tilt failure; leaving recovery to the planner" in l for l in _logged(bridge)
+    )
 
 
 @pytest.mark.parametrize(
     "reason, expected_reason",
-    [
-        (f"error_code={code}", f"error_code={code}")
-        for code in (104, 105, 106)
-    ]
+    [(f"error_code={code}", f"error_code={code}") for code in (104, 105, 106)]
     + [("tilt rising 13° without progress", "tilt rising 13° without progress")],
 )
 def test_a_drone_never_retreats_this_way(
@@ -1468,7 +1473,9 @@ def test_sim_goal_without_a_recovering_planner_does_not_retreat(sim_module, cloc
     _approach_and_trip(bridge, clock)
     assert bridge.tilt_retreat_status(generation) is None
     assert any("no planner recovery owns" in l for l in _logged(bridge))
-    assert any("tilt failure; leaving recovery to the planner" in l for l in _logged(bridge))
+    assert any(
+        "tilt failure; leaving recovery to the planner" in l for l in _logged(bridge)
+    )
 
 
 def test_exploration_with_its_budget_spent_does_not_retreat(sim_module, clock):

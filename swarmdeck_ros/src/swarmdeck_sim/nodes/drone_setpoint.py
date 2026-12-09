@@ -168,7 +168,10 @@ class SetpointRelay:
         if not command.finite():
             return
         self._newest_follower = max(self._newest_follower, command.trajectory_id)
-        if self._source == SOURCE_FOLLOWER and command.trajectory_id > self._follower_gate:
+        if (
+            self._source == SOURCE_FOLLOWER
+            and command.trajectory_id > self._follower_gate
+        ):
             self._follower = (command, now)
 
     def output(self, now: float) -> tuple[Setpoint | None, str]:

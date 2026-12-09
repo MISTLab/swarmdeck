@@ -153,7 +153,9 @@ def test_a_robot_that_refuses_its_release_is_asked_again_until_it_accepts():
     # whole trial. Asked again, a robot leaves once it accepts, and the robot
     # after it is not held back meanwhile.
     released, undelivered = run_release(
-        ["a", "b"], {"a": 1.0, "b": 1.0}, reached=lambda robot, now: robot != "a" or now >= 4.0
+        ["a", "b"],
+        {"a": 1.0, "b": 1.0},
+        reached=lambda robot, now: robot != "a" or now >= 4.0,
     )
     assert undelivered == []
     assert released == [("b", 0.0), ("a", 4.0)]

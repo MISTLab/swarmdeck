@@ -305,6 +305,10 @@ def test_blocked_retry_policy_is_configurable():
     )
     assert (config.blocked_hold_s, config.blocked_retries) == (10, 1000)
     assert (DroneConfig().blocked_hold_s, DroneConfig().blocked_retries) == (45.0, 3)
-    for bad in ({"blocked_hold_s": 0}, {"blocked_retries": -1}, {"blocked_retries": 1.5}):
+    for bad in (
+        {"blocked_hold_s": 0},
+        {"blocked_retries": -1},
+        {"blocked_retries": 1.5},
+    ):
         with pytest.raises(ValueError, match="blocked"):
             DroneConfig(**bad)

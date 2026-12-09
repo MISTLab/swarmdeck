@@ -667,9 +667,10 @@ def wall_escape(point, cells: "ObstacleCells", touch_m: float, hop_m: float):
         return None
     direction /= norm
     end = start + hop_m * direction
-    if not _departs(start, direction, centres, touch_m) or wall_clearance_at(
-        end, cells
-    ) <= touch_m:
+    if (
+        not _departs(start, direction, centres, touch_m)
+        or wall_clearance_at(end, cells) <= touch_m
+    ):
         return None
     return tuple(float(v) for v in end)
 

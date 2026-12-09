@@ -136,7 +136,9 @@ def main(argv=None) -> int:
     from tools.sim_trial import read_trajectory
 
     rows, _ = read_trajectory(args.run / "trajectory.csv")
-    drones = args.robot or json.loads((args.run / "start.json").read_text()).get("drones", [])
+    drones = args.robot or json.loads((args.run / "start.json").read_text()).get(
+        "drones", []
+    )
     mesh = resolve_mesh(args.mesh)
     print(json.dumps(run_clearance(args.run, drones, rows, mesh), indent=1))
     return 0

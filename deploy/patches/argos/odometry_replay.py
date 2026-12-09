@@ -22,7 +22,10 @@ EXPERIMENT = """<?xml version="1.0" ?>
 
 
 def available() -> bool:
-    return bool(shutil.which("c++")) and (INSTALLED / "libargos3core_simulator.so").exists()
+    return (
+        bool(shutil.which("c++"))
+        and (INSTALLED / "libargos3core_simulator.so").exists()
+    )
 
 
 def build(work: Path) -> Path:
@@ -53,7 +56,9 @@ def build(work: Path) -> Path:
     return binary
 
 
-def replay(binary: Path, work: Path, track, position_drift=0.0, orientation_drift=0.0, seed=1):
+def replay(
+    binary: Path, work: Path, track, position_drift=0.0, orientation_drift=0.0, seed=1
+):
     """The sensor's readings, one ``[x, y, z, qw, qx, qy, qz]`` a tick, for
     ``track`` (rows of the same form, one a tick at 100 ticks a second)."""
     experiment = work / f"seed{seed}.argos"
@@ -67,4 +72,8 @@ def replay(binary: Path, work: Path, track, position_drift=0.0, orientation_drif
         env={"LD_LIBRARY_PATH": str(INSTALLED)},
     )
     rows = [line.split() for line in result.stdout.splitlines()]
-    return [[float(v) for v in row] for row in rows if len(row) == 7 and row[0][0] in "-0123456789"]
+    return [
+        [float(v) for v in row]
+        for row in rows
+        if len(row) == 7 and row[0][0] in "-0123456789"
+    ]

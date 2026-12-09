@@ -751,7 +751,9 @@ def test_path_breaks_hold_the_stall_clock(sim_module, clock, monkeypatch):
         handle = _accepted_handle()
         bridge.path_client.send_goal_async.return_value = _ImmediateFuture(handle)
         with patch("adapters.exploration.follow_path_goal", return_value=MagicMock()):
-            path = local_path_for(local_straight(start=2.5, end=12.5), commit_m=8.0, sequence=sequence)
+            path = local_path_for(
+                local_straight(start=2.5, end=12.5), commit_m=8.0, sequence=sequence
+            )
             assert bridge.splice_path(path, generation) == generation
         for _ in range(3):  # 0.6 s on the path, standing jammed at 2.5 m
             clock[0] += 0.2

@@ -46,7 +46,13 @@ def test_compose_publishes_only_slot_ports_with_todays_defaults():
 
 def wrapped(lock, *arguments, **environment):
     return subprocess.run(
-        [str(WRAPPER), *arguments, "sh", "-c", "echo $SWARMDECK_SIM_SLOT $COMPOSE_PROJECT"],
+        [
+            str(WRAPPER),
+            *arguments,
+            "sh",
+            "-c",
+            "echo $SWARMDECK_SIM_SLOT $COMPOSE_PROJECT",
+        ],
         env={**os.environ, "SWARMDECK_SIM_LOCK": str(lock), **environment},
         capture_output=True,
         text=True,

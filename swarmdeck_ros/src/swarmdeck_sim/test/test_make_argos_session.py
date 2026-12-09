@@ -414,7 +414,9 @@ def test_drift_odometry_is_exact_unless_the_scenario_states_a_drift(tmp_path):
     cfg["fleet"]["odometry_types"] = {"robot_0": "fast_livo2"}
     exact = tmp_path / "exact.yaml"
     exact.write_text(yaml.safe_dump(cfg))
-    for block in controllers(ElementTree.fromstring(mas.generate_argos_xml(exact))).values():
+    for block in controllers(
+        ElementTree.fromstring(mas.generate_argos_xml(exact))
+    ).values():
         odometry = block.find("./sensors/odometry")
         assert "orientation_drift" not in odometry.attrib
         assert "position_drift" not in odometry.attrib
@@ -422,10 +424,15 @@ def test_drift_odometry_is_exact_unless_the_scenario_states_a_drift(tmp_path):
     stated = tmp_path / "stated.yaml"
     stated.write_text(yaml.safe_dump(cfg))
     blocks = controllers(ElementTree.fromstring(mas.generate_argos_xml(stated)))
-    assert "orientation_drift" not in blocks["robot_0_ctrl"].find("./sensors/odometry").attrib
+    assert (
+        "orientation_drift"
+        not in blocks["robot_0_ctrl"].find("./sensors/odometry").attrib
+    )
     for name in ("robot_1_ctrl", "robot_2_ctrl", "robot_3_ctrl"):
         odometry = blocks[name].find("./sensors/odometry")
-        assert float(odometry.get("orientation_drift")) == pytest.approx(0.00207, abs=5e-6)
+        assert float(odometry.get("orientation_drift")) == pytest.approx(
+            0.00207, abs=5e-6
+        )
         assert "position_drift" not in odometry.attrib
     # the size is the straight-drive error it states
     drift = mas.odometry_orientation_drift(0.2)

@@ -13,7 +13,9 @@ def test_each_callback_runs_once_its_period_has_passed_on_the_clock():
     timers = ClockTimers(clock_s=lambda: now[0])
     ran = {0.2: 0, 0.05: 0, 1.0: 0}
     for period in ran:
-        timers.create_timer(period, lambda period=period: ran.__setitem__(period, ran[period] + 1))
+        timers.create_timer(
+            period, lambda period=period: ran.__setitem__(period, ran[period] + 1)
+        )
     for _ in range(100):  # Ten seconds of /clock at its 0.1 s step.
         now[0] = round(now[0] + 0.1, 1)
         timers.run(now[0])

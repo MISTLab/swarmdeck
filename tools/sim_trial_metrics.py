@@ -360,6 +360,7 @@ def wall_to_sim(pairs):
 
     return convert
 
+
 # A run is spoiled when a simulated minute ran more than this share off the
 # configured factor (every wall-clock timer then counted that much more or
 # less simulated time than in the other minutes and runs), or when an
@@ -405,7 +406,6 @@ def realtime_factor(pairs, start_sim: float, end_sim: float, configured=1.0) -> 
             if paced and value is not None and value > configured * (1 + RTF_TOLERANCE)
         ],
     }
-
 
 
 def window_lines(lines, start_wall: float, end_wall: float):

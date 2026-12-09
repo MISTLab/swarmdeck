@@ -138,12 +138,12 @@ def test_mpc_is_faster_and_smoother_than_carrot_on_multi_bend_course():
     res_mpc = _simulate_course(mpc, course)
     res_carrot = _simulate_course(carrot, course, pass_vel=False)
     assert res_mpc["arrived"] and res_carrot["arrived"]
-    assert res_mpc["time_s"] < res_carrot["time_s"], (
-        f"MPC {res_mpc['time_s']:.2f}s not faster than carrot {res_carrot['time_s']:.2f}s"
-    )
-    assert res_mpc["rms_jerk"] < res_carrot["rms_jerk"], (
-        f"MPC jerk {res_mpc['rms_jerk']:.2f} not smoother than carrot {res_carrot['rms_jerk']:.2f}"
-    )
+    assert (
+        res_mpc["time_s"] < res_carrot["time_s"]
+    ), f"MPC {res_mpc['time_s']:.2f}s not faster than carrot {res_carrot['time_s']:.2f}s"
+    assert (
+        res_mpc["rms_jerk"] < res_carrot["rms_jerk"]
+    ), f"MPC jerk {res_mpc['rms_jerk']:.2f} not smoother than carrot {res_carrot['rms_jerk']:.2f}"
     assert res_mpc["max_dev"] < 0.20
 
 
@@ -228,7 +228,9 @@ def test_mpc_sharp_90_bend_at_4mps_stays_safe():
     follower = MPCPathFollower(cruise_mps=4.0, accel_mps2=3.5, max_yaw_rate_rps=1.5)
     res = _simulate_course(follower, bend)
     assert res["arrived"]
-    assert res["max_dev"] < 0.22, f"4 m/s 90-deg corner dev {res['max_dev']:.3f} m >= 0.22 m"
+    assert (
+        res["max_dev"] < 0.22
+    ), f"4 m/s 90-deg corner dev {res['max_dev']:.3f} m >= 0.22 m"
     assert res["max_yaw_rate"] <= 1.55
 
 
@@ -240,6 +242,6 @@ def test_mpc_snag_recovery_pulls_back_to_certified_path():
     target = pinned
     for _ in range(100):
         target, _, _ = follower.step(pinned, 0.02, velocity=(0.0, 0.0, 0.0))
-    assert target[1] < pinned[1], (
-        f"snag recovery should pull back toward y=0 certified path, got y={target[1]:.3f}"
-    )
+    assert (
+        target[1] < pinned[1]
+    ), f"snag recovery should pull back toward y=0 certified path, got y={target[1]:.3f}"

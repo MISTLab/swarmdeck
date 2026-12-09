@@ -1138,7 +1138,9 @@ def summary_line(result: dict) -> str:
         + "".join(
             f"; {robot} map product STOPPED at {stop['sim_s']:.0f} s "
             f"({stop['error']}): its planner's global map is frozen from then"
-            for robot, stop in sorted((result.get("map_products_stopped") or {}).items())
+            for robot, stop in sorted(
+                (result.get("map_products_stopped") or {}).items()
+            )
         )
     )
 
@@ -2276,9 +2278,7 @@ def validate_timings(args) -> None:
             raise SystemExit(f"{flag} must be {lowest} and at most {high:g}: {value}")
     for pose in args.drive_to or ():
         if len(pose) != 3 or not all(map(math.isfinite, pose)):
-            raise SystemExit(
-                f"--drive-to must be three finite numbers X,Y,YAW: {pose}"
-            )
+            raise SystemExit(f"--drive-to must be three finite numbers X,Y,YAW: {pose}")
 
 
 def _interrupt(number, frame):

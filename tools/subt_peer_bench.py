@@ -177,7 +177,9 @@ def separation(tracks, bodies, begin, end):
             found = pair_separation(
                 tracks[first], tracks[second], bodies[first], bodies[second], begin, end
             )
-            if found and (nearest is None or found["body_gap_m"] < nearest["body_gap_m"]):
+            if found and (
+                nearest is None or found["body_gap_m"] < nearest["body_gap_m"]
+            ):
                 nearest = {"pair": [first, second], **found}
     return nearest
 
@@ -187,10 +189,14 @@ def stands(track, stand_s=STAND_S, stand_m=STAND_M):
     within ``stand_m`` of its first sample."""
     found, i = [], 0
     while i < len(track):
-        away = np.hypot(track[i:, 1] - track[i, 1], track[i:, 2] - track[i, 2]) > stand_m
+        away = (
+            np.hypot(track[i:, 1] - track[i, 1], track[i:, 2] - track[i, 2]) > stand_m
+        )
         j = i + (int(away.argmax()) if away.any() else len(away))
         if track[j - 1, 0] - track[i, 0] >= stand_s:
-            found.append((float(track[i, 0]), float(track[j - 1, 0]), *track[i, [1, 2, 4]]))
+            found.append(
+                (float(track[i, 0]), float(track[j - 1, 0]), *track[i, [1, 2, 4]])
+            )
             i = j
         else:
             i += 1
@@ -228,7 +234,9 @@ def failures(records, begin, end):
         failed = record.get("nav_status") == "failed" and bool(reason)
         key = reason if failed and not is_peer_stop_only(reason) else None
         if key is not None and last.get(robot) != key:
-            found.setdefault(robot, []).append({"sim_s": round(sim_s, 1), "reason": key})
+            found.setdefault(robot, []).append(
+                {"sim_s": round(sim_s, 1), "reason": key}
+            )
         last[robot] = key
     return found
 
@@ -279,7 +287,10 @@ class PeerTrial(sim_trial.Trial):
             drives[robot] = {
                 "goal_world": list(world),
                 "goal_navigation": {
-                    "x": gx, "y": gy, "yaw": gyaw, "explore_if_unknown": True,
+                    "x": gx,
+                    "y": gy,
+                    "yaw": gyaw,
+                    "explore_if_unknown": True,
                 },
                 "delay_s": float(goal.get("delay_s", 0.0)),
                 "sent_sim_s": None,
@@ -323,7 +334,8 @@ class PeerTrial(sim_trial.Trial):
                     if now - last_sent[robot] < 2.0:
                         continue
                     if status in ("succeeded", "cancelled") or (
-                        status == "failed" and distance(robot) <= sim_trial.DRIVE_ARRIVAL_M
+                        status == "failed"
+                        and distance(robot) <= sim_trial.DRIVE_ARRIVAL_M
                     ):
                         drive["ended_sim_s"] = now
                     elif status != "failed":
@@ -481,13 +493,28 @@ def score(run_dir):
                 "failures": failed.get(robot, []),
             }
             if robot in goals:
-                gap = np.hypot(during[:, 1] - goals[robot][0], during[:, 2] - goals[robot][1])
+                gap = np.hypot(
+                    during[:, 1] - goals[robot][0], during[:, 2] - goals[robot][1]
+                )
                 reached = bool(len(gap) and gap[-1] <= sim_trial.DRIVE_ARRIVAL_M)
                 inside = gap <= sim_trial.DRIVE_ARRIVAL_M
                 row["reached"] = reached
                 row["end_distance_m"] = round(float(gap[-1]), 2) if len(gap) else None
                 row["time_s"] = (
-                    round(float(during[len(inside) - int(np.argmax(~inside[::-1])) if not inside.all() else 0, 0] - begin), 1)
+                    round(
+                        float(
+                            during[
+                                (
+                                    len(inside) - int(np.argmax(~inside[::-1]))
+                                    if not inside.all()
+                                    else 0
+                                ),
+                                0,
+                            ]
+                            - begin
+                        ),
+                        1,
+                    )
                     if reached
                     else None
                 )
@@ -499,7 +526,9 @@ def score(run_dir):
         }
     ghosts = {}
     for robot in tracks:
-        points, at = planner_points(run_dir, robot, start["world_from_navigation"][robot])
+        points, at = planner_points(
+            run_dir, robot, start["world_from_navigation"][robot]
+        )
         if points is None:
             continue
         for other, track in tracks.items():
@@ -515,7 +544,9 @@ def score(run_dir):
                         "of": other,
                         "at": [round(x, 2), round(y, 2)],
                         "stood_s": [round(begin, 1), round(end, 1)],
-                        "occupied_voxels": voxels_in_body(points, x, y, z, yaw, bodies[other]),
+                        "occupied_voxels": voxels_in_body(
+                            points, x, y, z, yaw, bodies[other]
+                        ),
                     }
                 )
     result["ghosts"] = ghosts

@@ -93,7 +93,9 @@ def wall_to_sim_strict(pairs):
             raise ValueError(f"wall {wall} is outside the recorder clock")
         w0, w1, s0, s1 = walls[i - 1], walls[i], sims[i - 1], sims[i]
         if w1 - w0 > MAX_CLOCK_GAP_S:
-            raise ClockGapError(f"wall {wall} is in a {w1 - w0:.1f} s recorder clock gap")
+            raise ClockGapError(
+                f"wall {wall} is in a {w1 - w0:.1f} s recorder clock gap"
+            )
         if s1 < s0:
             raise ClockGapError(f"wall {wall} is across a recorder clock rewind")
         return s0 + (s1 - s0) * (wall - w0) / (w1 - w0)

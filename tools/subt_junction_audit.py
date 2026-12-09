@@ -226,7 +226,11 @@ def simplify(nodes, edges, min_branch_m=MIN_BRANCH_M, merge_m=MERGE_M):
                 if d[node] == 1:
                     del members[node]
             continue
-        loops = [n for n, (a, b, path) in enumerate(edges) if a == b and _length(path) < min_branch_m]
+        loops = [
+            n
+            for n, (a, b, path) in enumerate(edges)
+            if a == b and _length(path) < min_branch_m
+        ]
         if loops:
             edges.pop(loops[0])
             continue
@@ -414,9 +418,12 @@ def audit(network, tracks):
                 elif depth <= zone_m:
                     zone = network.branches[k][0]
             if current is not None and zone != current["junction"]:
-                exits = [k for k in out if network.branches[k][0] == current["junction"]]
+                exits = [
+                    k for k in out if network.branches[k][0] == current["junction"]
+                ]
                 on_it = any(
-                    network.branches[k][1] == edge for k in by_junction[current["junction"]]
+                    network.branches[k][1] == edge
+                    for k in by_junction[current["junction"]]
                 )
                 if exits or zone is not None or not on_it:
                     current.update(t_out=t, exit=exits[0] if exits else None)
@@ -573,7 +580,9 @@ def plot(network, floor, path, passes=()):
         )
     for k, (x, y) in network.junctions.items():
         ax.plot(x, y, "ko", ms=5)
-        ax.annotate(str(k), (x, y), fontsize=7, xytext=(3, 3), textcoords="offset points")
+        ax.annotate(
+            str(k), (x, y), fontsize=7, xytext=(3, 3), textcoords="offset points"
+        )
     for p in passes:
         if p["offered"] and not p["took"]:
             ax.plot(*p["junction_xy"], "rx", ms=9)

@@ -751,7 +751,9 @@ class TiltRetreat:
             self._tilt_envelope = max(self._tilt_envelope, tilt)
         if s > self._progress_s + PROGRESS_M:
             self._progress_s, self._progress_at = s, float(now)
-        boundary = _zone_limit(self._path, self._arc, max(0.0, s), zones, self._zone_reach)
+        boundary = _zone_limit(
+            self._path, self._arc, max(0.0, s), zones, self._zone_reach
+        )
         if boundary is not None and boundary < self._stop_s:
             self._stop_s, self._stop_kind = boundary, "zone"
         if (

@@ -247,7 +247,11 @@ class TerrainExclusions:
             "mission_id": raw["mission_id"],
             "robot_id": self.bridge.id,
             "zones": [
-                {"frame": z["frame"], "center": z["center"], "ttl_s": z["expires"] - now}
+                {
+                    "frame": z["frame"],
+                    "center": z["center"],
+                    "ttl_s": z["expires"] - now,
+                }
                 for z in self.local
             ],
         }

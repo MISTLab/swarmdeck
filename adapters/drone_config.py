@@ -296,9 +296,14 @@ class DroneConfig:
             raise ValueError("drone teleop speeds must be > 0")
         if not self.ego_down_land_s > 0.0:
             raise ValueError("drone ego_down_land_s must be > 0")
-        if not (self.blocked_hold_s > 0.0 and self.blocked_retries >= 0
-                and float(self.blocked_retries).is_integer()):
-            raise ValueError("drone blocked_hold_s must be > 0, blocked_retries a count")
+        if not (
+            self.blocked_hold_s > 0.0
+            and self.blocked_retries >= 0
+            and float(self.blocked_retries).is_integer()
+        ):
+            raise ValueError(
+                "drone blocked_hold_s must be > 0, blocked_retries a count"
+            )
         for name in ("no_plan_return_s", "no_plan_land_s"):
             value = getattr(self, name)
             if not math.isfinite(value) or value <= 0.0:
@@ -377,7 +382,11 @@ class DroneConfig:
             "blocked_retries",
         )
         allowed = {
-            "height_band_m", "takeoff_height_m", "ego_commands", "planner", *numbers
+            "height_band_m",
+            "takeoff_height_m",
+            "ego_commands",
+            "planner",
+            *numbers,
         }
         unknown = set(block) - allowed
         if unknown:

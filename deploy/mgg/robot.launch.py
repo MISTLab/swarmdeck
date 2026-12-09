@@ -110,7 +110,10 @@ def omniplanner_node(ns, frame, odom, tf_remaps, common, overrides):
     """OmniPlanner on this robot's MOLA map, with the robot's own geometry."""
     from ament_index_python.packages import get_package_share_directory
 
-    config = Path(get_package_share_directory("gbplanner")) / "config/swarmdeck/omniplanner.yaml"
+    config = (
+        Path(get_package_share_directory("gbplanner"))
+        / "config/swarmdeck/omniplanner.yaml"
+    )
     size = overrides.get("RobotParams.size", [1.0, 1.0, 0.4])
     mine = {
         "PlanningParams.global_frame_id": frame,
@@ -215,7 +218,10 @@ def robot_nodes(
     # SWARMDECK_GROUND_PLANNER=omniplanner: OmniPlanner (gbplanner3, ROS 2
     # fork) chooses exploration targets; MGG's global planner routes to them
     # and MGG's local planner drives, as for its own targets.
-    omni = not aerial and os.environ.get("SWARMDECK_GROUND_PLANNER", "mgg") == "omniplanner"
+    omni = (
+        not aerial
+        and os.environ.get("SWARMDECK_GROUND_PLANNER", "mgg") == "omniplanner"
+    )
     explore_source = {"explore.target_source": "omniplanner"} if omni else {}
     nodes = [
         Node(

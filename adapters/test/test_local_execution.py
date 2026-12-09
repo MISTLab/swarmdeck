@@ -1107,7 +1107,9 @@ def test_ground_guidance_frame_change_still_starts_a_new_route(local_rig):
 
 def turn_wire(executor, yaw):
     msg = wire(executor, points=[0, 0], prefix=1, commit=0.0)
-    msg.poses[1].orientation = NS(x=0.0, y=0.0, z=math.sin(yaw / 2), w=math.cos(yaw / 2))
+    msg.poses[1].orientation = NS(
+        x=0.0, y=0.0, z=math.sin(yaw / 2), w=math.cos(yaw / 2)
+    )
     return msg
 
 
@@ -1210,7 +1212,9 @@ def test_commanded_motion_judges_only_the_window_it_saw(gap):
     now, x = 102.0 + gap, x + 22.0
     assert not watch.blocked(now, 0.55, 0.37, x, 0.0, 0.0)
     # And a robot that then stands against something is judged on two seconds.
-    answers = [watch.blocked(now + step * 0.2, 0.55, 0.0, x, 0.0, 0.0) for step in range(1, 12)]
+    answers = [
+        watch.blocked(now + step * 0.2, 0.55, 0.0, x, 0.0, 0.0) for step in range(1, 12)
+    ]
     assert answers == [False] * 9 + [True, True]
     assert watch.window[0] == pytest.approx(1.1, abs=0.2)
 
@@ -1246,7 +1250,10 @@ def test_a_robot_that_does_not_turn_as_commanded_is_reported_blocked(
     clock[0] += 0.2
     sent(bridge, clock, 0.0, -0.6)
     executor.tick(clock[0])
-    states = [(call.args[0].state, call.args[0].sequence_id) for call in reports.call_args_list]
+    states = [
+        (call.args[0].state, call.args[0].sequence_id)
+        for call in reports.call_args_list
+    ]
     # Told at once, before the idle report of the path given up.
     assert states[-2:] == [("blocked", 5), ("idle", 0)]
     assert executor.path is None and executor.active and executor._recovering
@@ -1326,7 +1333,10 @@ def test_a_blocked_turn_on_the_spot_is_reported_before_its_timeout(
     [
         ("Failed to make progress; error_code=105", "blocked"),
         ("no progress along the route for 30 s (reached 1.8 m of 2.8 m)", "blocked"),
-        ("tilt rising 11° in 2.0 s without progress (0.01 m; roll 11°, pitch 0°)", "idle"),
+        (
+            "tilt rising 11° in 2.0 s without progress (0.01 m; roll 11°, pitch 0°)",
+            "idle",
+        ),
         ("Invalid path; error_code=103", "idle"),
     ],
 )
@@ -1340,7 +1350,10 @@ def test_every_level_no_progress_failure_is_reported_blocked(local_rig, reason, 
     reports = executor.feedback_publisher.publish
     reports.reset_mock()
     executor.controller_finished("failed", reason)
-    states = [(call.args[0].state, call.args[0].sequence_id) for call in reports.call_args_list]
+    states = [
+        (call.args[0].state, call.args[0].sequence_id)
+        for call in reports.call_args_list
+    ]
     assert states == ([("blocked", 5)] if state == "blocked" else []) + [("idle", 0)]
 
 
@@ -1471,7 +1484,9 @@ def test_a_route_with_no_robot_in_front_still_fails_after_ten_seconds(
     """The way of a robot that stands with nobody before it will not change:
     a robot behind it, or one further off than 5 m, is no reason to wait."""
     bridge, executor, _ = local_rig
-    clock, there, _blocked = meeting(local_rig, monkeypatch, robot="robot_0", peer="robot_1")
+    clock, there, _blocked = meeting(
+        local_rig, monkeypatch, robot="robot_0", peer="robot_1"
+    )
     there[0] = -2.0
     stand(executor, clock, 5.0)
     there[0] = 5.5
@@ -1482,7 +1497,9 @@ def test_a_route_with_no_robot_in_front_still_fails_after_ten_seconds(
     assert executor.reason == "no way on for 10 s: checked"
 
 
-@pytest.mark.parametrize("robot, peer", [("robot_0", "robot_1"), ("robot_1", "robot_0")])
+@pytest.mark.parametrize(
+    "robot, peer", [("robot_0", "robot_1"), ("robot_1", "robot_0")]
+)
 def test_a_route_with_a_robot_in_front_waits_out_the_idle_limit(
     local_rig, monkeypatch, robot, peer
 ):
@@ -1501,7 +1518,9 @@ def test_a_route_with_a_robot_in_front_waits_out_the_idle_limit(
 
 def test_the_ten_seconds_start_once_the_robot_in_front_has_gone(local_rig, monkeypatch):
     bridge, executor, _ = local_rig
-    clock, there, _blocked = meeting(local_rig, monkeypatch, robot="robot_0", peer="robot_1")
+    clock, there, _blocked = meeting(
+        local_rig, monkeypatch, robot="robot_0", peer="robot_1"
+    )
     stand(executor, clock, 30.0)
     there[0] = 8.0
     stand(executor, clock, 9.6)

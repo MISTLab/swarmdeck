@@ -94,7 +94,9 @@ def test_a_zone_lasts_its_ttl_in_simulated_seconds_at_a_paced_clock(fleet, monke
     zones, sent = a[0], a[1]
     del zones.now  # the adapter's own clock: SeenClock on the node clock
     sim, wall = [500.0], [1000.0]
-    zones.bridge.node.get_clock = lambda: NS(now=lambda: NS(nanoseconds=round(sim[0] * 1e9)))
+    zones.bridge.node.get_clock = lambda: NS(
+        now=lambda: NS(nanoseconds=round(sim[0] * 1e9))
+    )
     monkeypatch.setattr(te.time, "time", lambda: wall[0])
     monkeypatch.setattr(te.time, "monotonic", lambda: wall[0])
 
@@ -105,7 +107,9 @@ def test_a_zone_lasts_its_ttl_in_simulated_seconds_at_a_paced_clock(fleet, monke
             zones.tick()
 
     def published():
-        return next(m for t, m, _ in reversed(sent) if t.endswith("/mgg/no_go_zones")).poses
+        return next(
+            m for t, m, _ in reversed(sent) if t.endswith("/mgg/no_go_zones")
+        ).poses
 
     zones.tick()
     assert zones.record_trip()

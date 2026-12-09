@@ -234,9 +234,9 @@ def score(run: Path, floor, minutes=None) -> dict:
     result = {
         "run": str(run),
         "config": name,
-        "spot": name.removeprefix(SPOT_PREFIX)
-        if name.startswith(SPOT_PREFIX)
-        else None,
+        "spot": (
+            name.removeprefix(SPOT_PREFIX) if name.startswith(SPOT_PREFIX) else None
+        ),
         "minutes": minutes,
         "duration_s": round(float(t[-1]), 1),
         "stall_s": round(sum(b - a for a, b in stalls), 1),
@@ -269,9 +269,9 @@ def score(run: Path, floor, minutes=None) -> dict:
         "first_plan_frontiers": (first or {}).get("frontier_count"),
         "arrived": drive.get("arrived"),
         "arrival_m": drive.get("distance_m"),
-        "drive_s": round(drive["ended_sim_s"] - drive["sent_sim_s"], 1)
-        if drive
-        else None,
+        "drive_s": (
+            round(drive["ended_sim_s"] - drive["sent_sim_s"], 1) if drive else None
+        ),
     }
     spot = config.get("spot")
     if spot:
@@ -298,9 +298,11 @@ def summarise(results) -> dict:
     driven = [r for r in results if r.get("arrived") is not None]
     return {
         "arrived": sum(bool(r.get("arrived")) for r in results),
-        "arrived_pct": round(100 * sum(bool(r["arrived"]) for r in driven) / len(driven))
-        if driven
-        else None,
+        "arrived_pct": (
+            round(100 * sum(bool(r["arrived"]) for r in driven) / len(driven))
+            if driven
+            else None
+        ),
         "runs": len(results),
         "stall_s_total": round(sum(r["stall_s"] for r in results), 1),
         "drive_stall_s_total": round(sum(r["drive_stall_s"] for r in results), 1),
@@ -409,7 +411,8 @@ def spot_config(spot: str) -> dict:
 
 def drive_to_args(hazard: dict) -> list:
     """sim_trial arguments that drive the robot to a spot's hazard pose (none without a yaw). One
-    ``--drive-to=X,Y,YAW`` word: after a separate ``--drive-to`` argparse takes a negative X for an option."""
+    ``--drive-to=X,Y,YAW`` word: after a separate ``--drive-to`` argparse takes a negative X for an option.
+    """
     if "yaw" not in hazard:
         return []
     return [f"--drive-to={hazard['x']},{hazard['y']},{hazard['yaw']}"]

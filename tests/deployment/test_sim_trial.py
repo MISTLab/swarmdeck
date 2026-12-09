@@ -126,7 +126,9 @@ def test_the_real_time_factor_is_judged_against_the_configured_one():
     rtf = metrics.realtime_factor(pairs, 80.0, 380.0, 0.7)
     assert rtf["by_minute"] == pytest.approx([0.7, 0.7, 0.6, 0.9, 0.7], abs=0.005)
     assert (rtf["configured"], rtf["below"], rtf["above"]) == (0.7, [3], [4])
-    assert rtf["overall"] == pytest.approx(300 / (180 / 0.7 + 100 + 60 / 0.9), abs=0.002)
+    assert rtf["overall"] == pytest.approx(
+        300 / (180 / 0.7 + 100 + 60 / 0.9), abs=0.002
+    )
     note = sim_trial.realtime_factor_note(rtf)
     assert "real-time factor 0.71 of 0.7" in note
     assert "BELOW it in minutes 3: rerun" in note and "ABOVE it in minutes 4" in note
@@ -140,7 +142,10 @@ def test_the_real_time_factor_is_judged_against_the_configured_one():
     assert unpaced["below"] == unpaced["above"] == []
     # A run saved before the factor was recorded is judged against real time.
     assert sim_trial.realtime_factor_note(None) == ""
-    fleet, single = "/app/configs/6robot_subt_drone.yaml", "/app/configs/1robot_subt_bunker.yaml"
+    fleet, single = (
+        "/app/configs/6robot_subt_drone.yaml",
+        "/app/configs/1robot_subt_bunker.yaml",
+    )
     assert sim_trial.configured_simulation(fleet, "realtime_factor", 1.0) == 0.6
     assert sim_trial.configured_simulation(single, "realtime_factor", 1.0) == 1.0
     assert sim_trial.configured_simulation(None, "realtime_factor", 1.0) == 1.0
@@ -151,10 +156,22 @@ def test_the_real_time_factor_is_judged_against_the_configured_one():
 
 def test_stalled_executor_ticks_are_counted_and_flagged():
     lines = [
-        (1010.0, "[WARN] [1.0] [swarmdeck_adapter_sim]: [robot_1] executor tick ran 31.6 s after the one before"),
-        (1010.0, "[WARN] [1.0] [swarmdeck_adapter_sim]: [robot_0] executor tick ran 31.6 s after the one before"),
-        (1200.0, "[WARN] [1.0] [swarmdeck_adapter_sim]: [robot_1] executor tick ran 182.6 s after the one before"),
-        (1201.0, "[WARN] [1.0] [swarmdeck_adapter_sim]: [robot_1] robot did not move as commanded"),
+        (
+            1010.0,
+            "[WARN] [1.0] [swarmdeck_adapter_sim]: [robot_1] executor tick ran 31.6 s after the one before",
+        ),
+        (
+            1010.0,
+            "[WARN] [1.0] [swarmdeck_adapter_sim]: [robot_0] executor tick ran 31.6 s after the one before",
+        ),
+        (
+            1200.0,
+            "[WARN] [1.0] [swarmdeck_adapter_sim]: [robot_1] executor tick ran 182.6 s after the one before",
+        ),
+        (
+            1201.0,
+            "[WARN] [1.0] [swarmdeck_adapter_sim]: [robot_1] robot did not move as commanded",
+        ),
     ]
     stalls = metrics.tick_gaps(lines, lambda wall: wall - 500.0)
     assert stalls["missed_s"] == {"robot_0": 31.6, "robot_1": 214.2}
@@ -169,7 +186,9 @@ def test_stalled_executor_ticks_are_counted_and_flagged():
         [(10.0, "[robot_2] executor tick ran 1.4 s after the one before")] * 2, float
     )
     assert late["spoiling"] == 0
-    assert sim_trial.tick_gap_note(late) == ", executor ticks late 2 times, 1.4 s at most"
+    assert (
+        sim_trial.tick_gap_note(late) == ", executor ticks late 2 times, 1.4 s at most"
+    )
 
 
 def test_log_window_uses_docker_timestamps():
@@ -373,13 +392,18 @@ def test_coverage_targets_come_from_mggs_target_lines():
     # was taken or ended. MGG logs no "low-gain local path handed over" or
     # "repositioning over the global graph" line since it removed the legacy
     # planner paths, so integ11/12 reported 0 handoffs.
-    lines = (FIXTURES / "fleet6_integ12_r1_coverage_targets.log").read_text().splitlines()
+    lines = (
+        (FIXTURES / "fleet6_integ12_r1_coverage_targets.log").read_text().splitlines()
+    )
     assert metrics.coverage_targets(_timed(lines)) == {
         "robot_0": {"taken": 1, "ended": {}},
         "robot_1": {"taken": 1, "ended": {"arrived": 1, "no longer a frontier": 1}},
         "robot_2": {
             "taken": 3,
-            "ended": {"stalled near it, given up": 1, "stalled on the way, released": 1},
+            "ended": {
+                "stalled near it, given up": 1,
+                "stalled on the way, released": 1,
+            },
         },
         "robot_3": {"taken": 0, "ended": {"another robot's, released": 1}},
     }
@@ -466,7 +490,11 @@ def test_local_input_callbacks_count_toward_the_planning_period():
     # An older MGG's local_plan has no input_callbacks_ms: cycle time only.
     def plan(robot, duration_ms, **extra):
         payload = {"duration_ms": duration_ms, "session_id": "s", "request_id": "r"}
-        return {"kind": "local_plan", "robot_id": robot, "payload": {**payload, **extra}}
+        return {
+            "kind": "local_plan",
+            "robot_id": robot,
+            "payload": {**payload, **extra},
+        }
 
     events = [
         plan("robot_0", 80.0, input_callbacks_ms=150.0),
@@ -2149,13 +2177,18 @@ def teardown_commands(tmp_path, monkeypatch, project, *extra, failing=None):
     trial = sim_trial.Trial(run_args(tmp_path, *extra))
     trial.run.mkdir(parents=True)
     commands = []
-    left = {"network": "abc123\n", "volume": f"{project}_peer_maps\n{project}_swarmdeck_runtime\n"}
+    left = {
+        "network": "abc123\n",
+        "volume": f"{project}_peer_maps\n{project}_swarmdeck_runtime\n",
+    }
 
     def run(command, **kw):
         commands.append(list(command))
         if command[0] == "docker" and command[2] == failing:
             raise sim_trial.subprocess.CalledProcessError(1, command)
-        return SimpleNamespace(stdout=left.get(command[1], "") if "ls" in command else "")
+        return SimpleNamespace(
+            stdout=left.get(command[1], "") if "ls" in command else ""
+        )
 
     monkeypatch.setattr(sim_trial.subprocess, "run", run)
     trial.teardown()
@@ -2172,7 +2205,13 @@ def test_teardown_removes_the_stacks_network_and_volumes(tmp_path, monkeypatch):
         ["docker", "network", "ls", "-q", "--filter", label],
         ["docker", "network", "rm", "abc123"],
         ["docker", "volume", "ls", "-q", "--filter", label],
-        ["docker", "volume", "rm", "lane-slot1_peer_maps", "lane-slot1_swarmdeck_runtime"],
+        [
+            "docker",
+            "volume",
+            "rm",
+            "lane-slot1_peer_maps",
+            "lane-slot1_swarmdeck_runtime",
+        ],
     ]
 
 
@@ -2189,7 +2228,9 @@ def test_teardown_removes_the_stacks_network_and_volumes(tmp_path, monkeypatch):
 def test_teardown_leaves_the_operators_an_attached_and_a_kept_stack(
     tmp_path, monkeypatch, project, extra
 ):
-    _trial, docker, _commands = teardown_commands(tmp_path, monkeypatch, project, *extra)
+    _trial, docker, _commands = teardown_commands(
+        tmp_path, monkeypatch, project, *extra
+    )
     assert docker == []
 
 
@@ -2545,16 +2586,34 @@ def test_a_subt_trial_reports_the_drones_ground_truth_wall_clearance_not_its_bel
     start["drones"] = ["robot_4"]
     start["parameters"] = {"SWARMDECK_CONFIG": "/app/configs/6robot_subt_drone.yaml"}
     (run / "start.json").write_text(json.dumps(start))
-    record = {"t": 0, "sim_s": 100.0, "robot_id": "robot_4",
-              "flight": {"state": "flying", "min_wall_clearance_m": 0.11}}
+    record = {
+        "t": 0,
+        "sim_s": 100.0,
+        "robot_id": "robot_4",
+        "flight": {"state": "flying", "min_wall_clearance_m": 0.11},
+    }
     (run / "robot_states.jsonl").write_text(json.dumps(record) + "\n")
     import tools.drone_clearance as drone_clearance
 
-    truth = {"robot_4": {
-        "exploring": {"min_m": 0.26, "t_s": 739.7, "at": [0, 0, 0], "within_rotor_s": 0.4},
-        "home": {"min_m": 0.43, "t_s": 1253.1, "at": [0, 0, 0], "within_rotor_s": 0.0},
-    }}
-    monkeypatch.setattr(drone_clearance, "run_clearance", lambda run, drones, rows: truth)
+    truth = {
+        "robot_4": {
+            "exploring": {
+                "min_m": 0.26,
+                "t_s": 739.7,
+                "at": [0, 0, 0],
+                "within_rotor_s": 0.4,
+            },
+            "home": {
+                "min_m": 0.43,
+                "t_s": 1253.1,
+                "at": [0, 0, 0],
+                "within_rotor_s": 0.0,
+            },
+        }
+    }
+    monkeypatch.setattr(
+        drone_clearance, "run_clearance", lambda run, drones, rows: truth
+    )
     result = sim_trial.analyze(run)
     assert result["drone_flags"]["robot_4"]["min_wall_clearance_m"] == 0.11
     line = sim_trial.summary_line(result)
@@ -2575,8 +2634,12 @@ def test_analyze_flags_a_robot_whose_map_product_stopped_building(tmp_path):
     budget = "WorkerError: native runtime resource_limit: planner materialized voxel budget exceeded"
 
     def record(sim_s, robot, error):
-        return {"t": sim_s, "sim_s": start + sim_s, "robot_id": robot,
-                "peer_slam": {"product_error": error}}
+        return {
+            "t": sim_s,
+            "sim_s": start + sim_s,
+            "robot_id": robot,
+            "peer_slam": {"product_error": error},
+        }
 
     records = [
         record(0, "robot_0", ""),
@@ -2592,7 +2655,9 @@ def test_analyze_flags_a_robot_whose_map_product_stopped_building(tmp_path):
         "".join(json.dumps(r) + "\n" for r in records)
     )
     result = sim_trial.analyze(run)
-    assert result["map_products_stopped"] == {"robot_1": {"sim_s": 30.0, "error": budget}}
+    assert result["map_products_stopped"] == {
+        "robot_1": {"sim_s": 30.0, "error": budget}
+    }
     line = sim_trial.summary_line(result)
     assert "robot_1 map product STOPPED at 30 s" in line
     assert "voxel budget exceeded" in line
