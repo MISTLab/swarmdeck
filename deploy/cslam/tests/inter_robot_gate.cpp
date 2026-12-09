@@ -50,9 +50,88 @@ void run14_on3_rotation_alias() {
   // Largest good run-14 rotation residual remains admitted.
   assert(gate_residual_consistent(.13,.6*M_PI/180,126.,params));
 }
+void bad_first_link_self_corrects_in_gnc() {
+  auto noise = gtsam::noiseModel::Isotropic::Sigma(6, 0.01);
+  auto pose = [](double x, double y = 0.0, double yaw_deg = 0.0) {
+    return gtsam::Pose3(gtsam::Rot3::Rz(yaw_deg * M_PI / 180.0), gtsam::Point3(x, y, 0.0));
+  };
+  // True alignment: robot 1 starts 2.0 m north of robot 0, both drive +x 40 m.
+  const auto true_rel = pose(0.0, 2.0, 0.0);
+  const auto wrong_rel = pose(12.0, -5.0, 40.0);
+  gtsam::NonlinearFactorGraph graph;
+  graph.addPrior(key(0, 0), pose(0.0), noise);
+  graph.emplace_shared<Between>(key(0, 0), key(0, 1), pose(40.0), noise);
+  graph.emplace_shared<Between>(key(0, 1), key(0, 2), pose(20.0), noise);
+  graph.emplace_shared<Between>(key(1, 0), key(1, 1), pose(40.0), noise);
+  graph.emplace_shared<Between>(key(1, 1), key(1, 2), pose(20.0), noise);
+  // Bad first_link (earliest timestamp): huge 12 m / 40 deg merge error.
+  graph.emplace_shared<StampedBetweenFactor>(key(0, 0), key(1, 0), wrong_rel, noise, 1000);
+  // First true closure: 1 vs 1 cannot supersede yet.
+  graph.emplace_shared<StampedBetweenFactor>(key(0, 0), key(1, 0), wrong_rel, noise, 1000);
+  // Use distinct key pairs (duplicate pair is deduplicated).
+  graph.remove(graph.size() - 1);
+  graph.emplace_shared<StampedBetweenFactor>(key(0, 1), key(1, 1), true_rel, noise, 2000);
+  auto single = gate_inter_robot_closures(graph, GateParameters::simulation());
+  assert(single.decisions.find("\"decision\":\"first_link\"") != std::string::npos);
+  assert(single.decisions.find("\"decision\":\"refused\"") != std::string::npos);
+
+  // Second spatially separated true closure (>= 30 m on both robots): PCM
+  // cluster supersedes the bad first_link and re-bases result.reference!
+  // Add a 3rd node at +40 m from node 1 so separation >= 30 m.
+  graph.emplace_shared<Between>(key(0, 2), key(0, 3), pose(20.0), noise);
+  graph.emplace_shared<Between>(key(1, 2), key(1, 3), pose(20.0), noise);
+  graph.emplace_shared<StampedBetweenFactor>(key(0, 3), key(1, 3), true_rel, noise, 3000);
+  auto corrected = gate_inter_robot_closures(graph, GateParameters::simulation());
+  assert(corrected.decisions.find("\"decision\":\"pcm_admitted\"") != std::string::npos);
+  assert(corrected.decisions.find("\"decision\":\"first_link\"") == std::string::npos);
+  assert(corrected.decisions.find("\"decision\":\"refused\"") != std::string::npos);
+  assert(corrected.graph.size() == graph.nrFactors() - 1);
+
+  // Final GncOptimizer initialized with (corrected.graph, corrected.reference)
+  // must converge to the TRUE alignment, not the bad first_link's basin.
+  gtsam::GncParams<gtsam::LevenbergMarquardtParams> gnc_params;
+  gtsam::FastVector<size_t> known;
+  for (size_t i = 0; i < corrected.graph.size(); ++i) {
+    const auto* b = dynamic_cast<const Between*>(corrected.graph[i].get());
+    if (!b || odometry_factor(*b)) known.push_back(i);
+  }
+  gnc_params.setKnownInliers(known);
+  gtsam::GncOptimizer<decltype(gnc_params)> final_opt(
+      corrected.graph, corrected.reference, gnc_params);
+  const auto optimized = final_opt.optimize();
+  const auto est_rel = optimized.at<gtsam::Pose3>(key(0, 0)).between(
+      optimized.at<gtsam::Pose3>(key(1, 0)));
+  const auto err = true_rel.between(est_rel);
+  assert(err.translation().norm() < 0.05);
+  assert(gtsam::Rot3::Logmap(err.rotation()).norm() < 0.01);
+
+  // A 3rd true closure arriving later is immediately admitted against the
+  // corrected reference.
+  graph.emplace_shared<StampedBetweenFactor>(key(0, 2), key(1, 2), true_rel, noise, 4000);
+  auto with_third = gate_inter_robot_closures(graph, GateParameters::simulation());
+  assert(with_third.decisions.find("\"decision\":\"admitted\"") != std::string::npos);
+
+  // Negative case: if the first_link is corroborated by an agreeing admitted
+  // closure (support = 2), a 2-closure contradicting PCM cluster does not
+  // supersede it (2 > 2 is false).
+  gtsam::NonlinearFactorGraph corroborated;
+  corroborated.addPrior(key(0, 0), pose(0.0), noise);
+  corroborated.emplace_shared<Between>(key(0, 0), key(0, 1), pose(40.0), noise);
+  corroborated.emplace_shared<Between>(key(0, 1), key(0, 2), pose(40.0), noise);
+  corroborated.emplace_shared<Between>(key(1, 0), key(1, 1), pose(40.0), noise);
+  corroborated.emplace_shared<Between>(key(1, 1), key(1, 2), pose(40.0), noise);
+  corroborated.emplace_shared<StampedBetweenFactor>(key(0, 0), key(1, 0), true_rel, noise, 1000);
+  corroborated.emplace_shared<StampedBetweenFactor>(key(0, 1), key(1, 1), true_rel, noise, 1500);
+  corroborated.emplace_shared<StampedBetweenFactor>(key(0, 0), key(1, 1), wrong_rel, noise, 2000);
+  corroborated.emplace_shared<StampedBetweenFactor>(key(0, 2), key(1, 2),
+      pose(80.0).inverse() * wrong_rel * pose(40.0), noise, 3000);
+  auto kept = gate_inter_robot_closures(corroborated, GateParameters::simulation());
+  assert(kept.decisions.find("\"decision\":\"first_link\"") != std::string::npos);
+}
 int main() {
   run13_residuals();
   run14_on3_rotation_alias();
+  bad_first_link_self_corrects_in_gnc();
   gtsam::NonlinearFactorGraph graph;
   auto noise = gtsam::noiseModel::Isotropic::Sigma(6, 0.01);
   auto pose = [](double x, double yaw=0.0) { return gtsam::Pose3(gtsam::Rot3::Rz(yaw), gtsam::Point3(x,0,0)); };
@@ -135,7 +214,9 @@ int main() {
       pose(30.25).inverse()*bad*pose(30.25), noise, 253500000000ULL);
   auto separated = gate_inter_robot_closures(graph, params);
   assert(separated.decisions.find("pcm_admitted") != std::string::npos);
-  assert(separated.graph.size() == graph.nrFactors());
+  // The uncorroborated first_link is superseded and dropped from result.graph.
+  assert(separated.decisions.find("\"decision\":\"first_link\"") == std::string::npos);
+  assert(separated.graph.size() == graph.nrFactors() - 1);
   // A duplicate reversed registration is not independent confirmation.
   graph.remove(graph.size()-1);
   graph.emplace_shared<StampedBetweenFactor>(key(3,144), key(0,152), bad.inverse(), noise, 254000000000ULL);

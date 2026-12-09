@@ -150,6 +150,7 @@ def viewpoint_selector_overrides(drone, max_yaw_rate_rps):
         "viewpoint_selector.band_high_m": high + base - SCOUT_BAND_MARGIN_M,
         "viewpoint_selector.dwell_clearance_m": DWELL_CLEARANCE_M,
         "viewpoint_selector.allow_transit_viewpoints": True,
+        "viewpoint_selector.allow_vertical_viewpoints": True,
         "viewpoint_selector.handover_distance_m": handover,
         # Goals shorter than the braking distance keep the drone braking and
         # accelerating; prefer ones at least 7 m away to sustain cruise speed.

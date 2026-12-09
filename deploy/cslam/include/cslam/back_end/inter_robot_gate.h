@@ -220,6 +220,7 @@ inline GateResult gate_inter_robot_closures(const gtsam::NonlinearFactorGraph& i
   // PCM tests the cycle in the first closure's relative frame. Duplicates
   // cannot supply confirmation. Each admitted refusal has an agreeing mate;
   // no transitive clustering can admit an unsupported closure.
+  std::map<size_t, std::set<size_t>> pcm_adj;
   for (size_t a=0; a<refused.size(); ++a) for (size_t b=a+1; b<refused.size(); ++b) {
     const auto i=refused[a], j=refused[b];
     const auto& c=candidates[i]; const auto& d=candidates[j];
@@ -232,8 +233,177 @@ inline GateResult gate_inter_robot_closures(const gtsam::NonlinearFactorGraph& i
         right.translation().norm() < params.pcm_min_separation_m) continue;
     const auto error = c.measured().between(left * d.measured() * right);
     if (error.translation().norm() <= params.pcm_translation &&
-        gtsam::Rot3::Logmap(error.rotation()).norm() <= params.pcm_rotation)
+        gtsam::Rot3::Logmap(error.rotation()).norm() <= params.pcm_rotation) {
       decisions[i] = decisions[j] = "pcm_admitted";
+      pcm_adj[i].insert(j);
+      pcm_adj[j].insert(i);
+    }
+  }
+  // If a PCM-confirmed cluster outvotes an uncorroborated (or outnumbered)
+  // first_link, supersede the bad first_link, drop it from result.graph, and
+  // re-solve result.reference in the PCM cluster's pose basin so the final
+  // GncOptimizer actually self-corrects instead of staying in the wrong basin.
+  if (!pcm_adj.empty()) {
+    using RobotPair = std::pair<unsigned char, unsigned char>;
+    auto pair_of = [&](size_t idx) -> RobotPair {
+      const unsigned char l1 = gtsam::LabeledSymbol(candidates[idx].key1()).label();
+      const unsigned char l2 = gtsam::LabeledSymbol(candidates[idx].key2()).label();
+      return l1 < l2 ? RobotPair{l1, l2} : RobotPair{l2, l1};
+    };
+    std::map<RobotPair, size_t> first_link_for_pair;
+    std::map<RobotPair, size_t> admitted_for_pair;
+    std::map<unsigned char, std::vector<std::pair<unsigned char, size_t>>> tree_adj;
+    for (size_t i = 0; i < candidates.size(); ++i) {
+      const auto rp = pair_of(i);
+      if (decisions[i] == "first_link") {
+        first_link_for_pair[rp] = i;
+        tree_adj[rp.first].push_back({rp.second, i});
+        tree_adj[rp.second].push_back({rp.first, i});
+      } else if (decisions[i] == "admitted") {
+        ++admitted_for_pair[rp];
+      }
+    }
+    // Find the largest mutually-consistent PCM clique per robot pair.
+    std::map<RobotPair, std::vector<size_t>> best_pcm_cluster;
+    for (const auto& [u, nbrs] : pcm_adj) {
+      std::vector<size_t> clique = {u};
+      for (size_t v : nbrs) {
+        bool all_agree = true;
+        for (size_t m : clique) {
+          if (m != u && !pcm_adj[m].count(v)) { all_agree = false; break; }
+        }
+        if (all_agree) clique.push_back(v);
+      }
+      std::sort(clique.begin(), clique.end());
+      const auto rp = pair_of(u);
+      auto& best = best_pcm_cluster[rp];
+      if (clique.size() > best.size() || (clique.size() == best.size() && clique < best))
+        best = std::move(clique);
+    }
+    std::set<size_t> superseded;
+    std::set<size_t> winning_pcm;
+    for (const auto& [rp, cluster] : best_pcm_cluster) {
+      if (cluster.size() < 2) continue;
+      const auto it = first_link_for_pair.find(rp);
+      if (it != first_link_for_pair.end()) {
+        const size_t support = 1 + admitted_for_pair[rp];
+        if (cluster.size() > support) {
+          superseded.insert(it->second);
+          winning_pcm.insert(cluster.begin(), cluster.end());
+        }
+      } else {
+        // Transitive case: unique path of first_links between rp.first and rp.second.
+        std::map<unsigned char, std::pair<unsigned char, size_t>> prev;
+        std::queue<unsigned char> q;
+        q.push(rp.first);
+        prev[rp.first] = {rp.first, candidates.size()};
+        while (!q.empty() && !prev.count(rp.second)) {
+          auto cur = q.front(); q.pop();
+          for (const auto& [nxt, fl_idx] : tree_adj[cur]) {
+            if (!prev.count(nxt)) { prev[nxt] = {cur, fl_idx}; q.push(nxt); }
+          }
+        }
+        if (prev.count(rp.second)) {
+          std::vector<size_t> unsupported_links;
+          for (unsigned char cur = rp.second; cur != rp.first; cur = prev[cur].first) {
+            const size_t fl_idx = prev[cur].second;
+            if (admitted_for_pair[pair_of(fl_idx)] == 0)
+              unsupported_links.push_back(fl_idx);
+          }
+          if (unsupported_links.size() == 1) {
+            superseded.insert(unsupported_links.front());
+            winning_pcm.insert(cluster.begin(), cluster.end());
+          }
+        }
+      }
+    }
+    if (!superseded.empty()) {
+      // Rebuild result.graph without superseded first_links; winning_pcm and
+      // re-admitted closures will be appended below in the final loop.
+      result.graph = gtsam::NonlinearFactorGraph();
+      for (const auto& f : local) result.graph.push_back(f);
+      for (size_t i = 0; i < candidates.size(); ++i) {
+        if (decisions[i] == "first_link" && !superseded.count(i))
+          result.graph.push_back(candidates[i]);
+      }
+      gtsam::NonlinearFactorGraph trusted2;
+      for (const auto& f : result.graph) {
+        if (dynamic_cast<const gtsam::PriorFactor<gtsam::Pose3>*>(f.get())) continue;
+        trusted2.push_back(f);
+      }
+      for (size_t idx : winning_pcm) trusted2.push_back(candidates[idx]);
+      trusted2.addPrior(canonical_key,
+          gtsam::Pose3(canonical_rotation, gtsam::Point3::Zero()), anchor_noise);
+      std::map<gtsam::Key, std::vector<std::pair<gtsam::Key, gtsam::Pose3>>> adjacency2;
+      gtsam::Values seed2;
+      std::vector<const Between*> seed_edges2;
+      for (const auto& f : trusted2) {
+        if (const auto* b = dynamic_cast<const Between*>(f.get())) {
+          seed_edges2.push_back(b);
+          adjacency2[b->key1()].push_back({b->key2(), b->measured()});
+          adjacency2[b->key2()].push_back({b->key1(), b->measured().inverse()});
+        } else if (const auto* p = dynamic_cast<const gtsam::PriorFactor<gtsam::Pose3>*>(f.get())) {
+          if (!seed2.exists(p->key())) seed2.insert(p->key(), p->prior());
+        }
+      }
+      std::stable_sort(seed_edges2.begin(), seed_edges2.end(), [](const auto* a, const auto* b) {
+        auto priority = [](const auto* f) {
+          return odometry_factor(*f) ? 0 : (inter_robot_factor(*f) ? 1 : 2);
+        };
+        return priority(a) < priority(b);
+      });
+      parent.clear();
+      decltype(adjacency2) seed_adj2;
+      for (const auto* b : seed_edges2) {
+        if (root(b->key1()) == root(b->key2())) continue;
+        join(b->key1(), b->key2());
+        seed_adj2[b->key1()].push_back({b->key2(), b->measured()});
+        seed_adj2[b->key2()].push_back({b->key1(), b->measured().inverse()});
+      }
+      if (seed2.empty() && !adjacency2.empty()) seed2.insert(adjacency2.begin()->first, gtsam::Pose3());
+      std::queue<gtsam::Key> pending2;
+      for (const auto& v : seed2) pending2.push(v.key);
+      while (!pending2.empty()) {
+        auto a = pending2.front(); pending2.pop();
+        for (const auto& edge : seed_adj2[a]) {
+          if (!seed2.exists(edge.first)) {
+            seed2.insert(edge.first, seed2.at<gtsam::Pose3>(a) * edge.second);
+            pending2.push(edge.first);
+          }
+        }
+      }
+      if (seed2.size() == trusted2.keys().size()) {
+        gtsam::GncParams<gtsam::LevenbergMarquardtParams> robust_params2;
+        gtsam::FastVector<size_t> known2;
+        for (size_t i = 0; i < trusted2.size(); ++i) {
+          const auto* b = dynamic_cast<const Between*>(trusted2[i].get());
+          if (!b || odometry_factor(*b)) known2.push_back(i);
+        }
+        robust_params2.setKnownInliers(known2);
+        gtsam::GncOptimizer<decltype(robust_params2)> pre_solver2(trusted2, seed2, robust_params2);
+        result.reference = pre_solver2.optimize();
+        adjacency = std::move(adjacency2);
+        result.pre_solve_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - start).count();
+        for (size_t i = 0; i < candidates.size(); ++i) {
+          if (decisions[i] == "first_link" && !superseded.count(i)) continue;
+          const auto& c = candidates[i];
+          const auto expected = result.reference.at<gtsam::Pose3>(c.key1()).between(
+              result.reference.at<gtsam::Pose3>(c.key2()));
+          const auto error = expected.between(c.measured());
+          translation[i] = error.translation().norm();
+          rotation[i] = gtsam::Rot3::Logmap(error.rotation()).norm();
+          paths[i] = path_length(c.key1(), c.key2());
+          std::tie(tb[i], rb[i]) = gate_bounds(paths[i], params);
+          if (winning_pcm.count(i)) {
+            decisions[i] = "pcm_admitted";
+          } else {
+            decisions[i] = gate_residual_consistent(translation[i], rotation[i], paths[i], params)
+                ? "admitted" : "refused";
+          }
+        }
+      }
+    }
   }
   std::ostringstream log;
   log << '[';
