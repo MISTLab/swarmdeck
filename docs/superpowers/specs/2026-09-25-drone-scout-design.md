@@ -67,7 +67,10 @@ Success means, on the SubT simulation with 4 ground robots + 1 drone:
 ### 3.2 Drone adapter (the hand-off)
 - Receives MGG's paths through the same external-execution loop as the ground robots (PCI), but hands
   them to EGO-Planner instead of Nav2: the path's waypoints as a sequence of EGO goals, spaced so EGO
-  can smooth between them, ending at the path's final pose.
+  can smooth between them, ending at the path's final pose. With the 8 m vertical rolling window,
+  consecutive EGO goals must lie within 3.5 m of the drone's current height; subdivide climbs and
+  descents before hand-off. As the window's edges fall on 0.1 m voxel boundaries, this leaves
+  0.4–0.5 m of vertical margin above and 0.5–0.6 m below.
 - Same progress and failure conventions as the ground robots (goal reached, no progress, stuck,
   trajectory failed). When the drone reaches the end, the adapter requests the next plan.
 - EGO failing to find a trajectory is reported as a controller failure; MGG replans.
@@ -83,7 +86,9 @@ Success means, on the SubT simulation with 4 ground robots + 1 drone:
   roughly 9 GB for SubT at 0.1 m. The fork replaces it with a ring buffer centred on the drone (e.g.
   24 × 24 × 8 m at 0.1 m ≈ 4.6 M cells ≈ 70 MB, independent of the mission area): indices modulo the
   window, re-centring as the drone moves, cells leaving the window cleared, bounds checks against the
-  window. Log-odds stored as `float`; only lidar points inside the window are fed in.
+  window. Log-odds stored as `float`; only lidar **hits** inside the window are fused.
+  Task 10 review amendment: returns outside the window still carve free-space misses up to the
+  nearer of the window edge and the maximum ray length, instead of dropping the entire ray.
 - Packaging: its own drone container; FastDDS by default; CycloneDDS for its nodes only if the
   measured lag requires it.
 - License: EGO-Planner-Swarm is GPL-3.0. It runs as separate ROS nodes communicating over topics; the
@@ -125,6 +130,11 @@ Success means, on the SubT simulation with 4 ground robots + 1 drone:
 - Takeoff (UI button, or auto relaunch): allowed when landed, battery ≥ `battery.takeoff_min` (e.g.
   40 %), and the space above clear in the lidar map. Arm → offboard → climb to `takeoff_height_m`
   (e.g. 1.2 m) → hold → `flying`. Exploration resumes only if enabled for the drone.
+  Clearance refuses returns more than 0.3 m above ground through `takeoff_height_m + 0.5` m,
+  within radius `takeoff_height_m + 0.5 - (base_height_m + lidar_z) + 0.1` m.
+  The +/-45° lidar first sees a ceiling at its height above the sensor in horizontal distance;
+  the radius covers the band's top plus 0.1 m margin. Defaults give 1.755 m
+  (`lidar_z = -0.080`, `base_height_m = 0.125`); no scan still refuses take-off.
 - Land in place (UI button): hover, check that the ground below is observed and flat enough (the
   ground-robot "never onto unobserved ground" check); descend slowly; disarm on touchdown. If the ground
   below is not safe, move to the nearest safe observed spot within a few metres, or refuse and keep

@@ -60,6 +60,14 @@ from adapters.runtime import (
     yaw_of,
 )
 from adapters.session import run_adapter_session
+from adapters.exploration_telemetry import emit_event
+from adapters.mesh_transport import (
+    CONNECTIVITY_TOPIC,
+    PeerTransport,
+    reject_json_constant,
+    validate_new_snapshot,
+)
+from adapters.network_quality import mesh_network_quality
 from adapters.exploration import is_physical_no_progress_failure
 from adapters.navigation_result import (
     is_recoverable_controller_failure,
@@ -70,10 +78,18 @@ from adapters.peer_separation import (
     DEFAULT_CLOSE_SETTLE_S,
     DEFAULT_GAP_MARGIN_M,
     PeerSeparationMonitor,
-    is_peer_stop,
     is_priority_wait,
 )
-from adapters.route_progress import route_progress_tick
+from adapters.local_motion_fence import (
+    POSE_STALE_S,
+    bridge_local_fence,
+    local_fence_command,
+    local_fence_tick,
+    newer_sample,
+    odometry_speed,
+    ros_clock_seconds,
+)
+from adapters.route_progress import bridge_route_watchdog, route_progress_tick
 from adapters.tilt_guard import AttitudeSample, bridge_tilt_guard, roll_pitch_of
 from adapters.tilt_retreat import (
     PoseSample,
@@ -83,7 +99,6 @@ from adapters.tilt_retreat import (
     is_ground_platform,
     is_recoverable_tilt_limit,
     is_recoverable_tilt_rising,
-    is_stalled_controller_failure,
 )
 
 from sim_cslam import (
@@ -102,8 +117,9 @@ from sim_cslam import (
 sys.path.insert(0, str(REPO / "swarmdeck_ros" / "src" / "swarmdeck_sim" / "scenario"))
 from spawn_fleet import (  # noqa: E402
     DEFAULT_ROBOT_PROFILE,
+    MAX_FLEET_ROBOTS,
     ROBOT_PROFILES,
-    mgg_peer_clearance_m,
+    is_aerial,
     robot_spec,
     robot_types,
 )
@@ -152,7 +168,7 @@ def resolve_sim_robot_count(
             count = int(config_count)
         else:
             count = int(default)
-    return max(1, min(count, 5))
+    return max(1, min(count, MAX_FLEET_ROBOTS))
 
 
 def camera_point_to_map(
@@ -195,37 +211,6 @@ def camera_point_to_map(
     }
 
 
-# --------------------------------------------------------------- wedge escape
-#
-# Nav2's controller can wedge when the footprint overlaps a local obstacle.
-# A bounded reverse leaves the robot able to accept the next command without
-# making a second planning or mapping authority.
-#
-# So the escape lives here, outside Nav2. It reverses, and ONLY reverses,
-# because the ground immediately behind is the ground the robot just drove over
-# — the one direction known to be clear without trusting the map that is wrong.
-# Rotating in place would not do: turning sweeps the footprint out to the
-# circumscribed radius (0.422 m on the Scout), which is further than the jamb it
-# is trying to escape.
-#
-# Deliberately bounded and deliberately not a retry loop. It backs off once per
-# failed goal, and the goal still reports `failed` to the operator — recovering
-# the robot's ability to accept the NEXT command is the whole objective, not
-# quietly re-attempting a command that already failed.
-
-ESCAPE_SPEED = -0.15  # m/s, reverse slowly during recovery.
-ESCAPE_DISTANCE = 0.45  # m of retreat before the escape is considered done
-# Wall-clock, and the retreat happens in simulation time, so this has to allow
-# for the real-time factor as well as for a robot that creeps. Measured on the
-# Scout Mini: 0.15 m/s commanded came out as ~0.046 m/s of ground covered, so 8 s
-# ended the escape on the timeout at 0.376 m instead of on the distance it was
-# asked for. The timeout is meant to be the backstop, not the usual exit.
-ESCAPE_TIMEOUT_S = 15.0
-# Below this the robot is not moving despite being commanded, so it is pinned on
-# real geometry rather than on a mapping error, and reversing is not the answer.
-ESCAPE_STALL_S = 2.5
-ESCAPE_STALL_DISTANCE = 0.05
-ESCAPE_MAX_TILT_RAD = math.radians(8.0)
 # How near a published no-go centre must be to the zone recorded for this
 # trip to be that zone: the same centre through the same transform, metres.
 OWN_ZONE_MATCH_M = 0.01
@@ -276,6 +261,16 @@ class RobotBridge(
 
     adapter_name = "adapter_sim/0.1.0"
     coordinate_frame = "local"
+    # The simulated ground platforms: Nav2's speed limit
+    # (swarmdeck_nav/config/nav2_params_v2.yaml desired_linear_vel) and a deceleration
+    # under its velocity smoother's 2.5 m/s². Declared as qualified: without
+    # that the fence halves both, which held every robot to 0.3 m/s.
+    LOCAL_FENCE_LIMITS = {
+        "max_speed_mps": 1.5,
+        "deceleration_mps2": 1.5,
+        "latency_s": 0.2,
+        "qualified": True,
+    }
     # Every failed goal's terrain trip is recorded here, from the pose
     # captured at the failure; exploration does not record it again.
     records_tilt_trips = True
@@ -293,9 +288,23 @@ class RobotBridge(
         tilt_limit_deg: float | None = None,
         tilt_terminal_deg: float | None = None,
         fleet_half_lengths_m: dict | None = None,
+        fleet_aerial_ids: frozenset | None = None,
+        fleet_robot_ids: tuple[str, ...] = (),
     ) -> None:
         self.node = node
         self.id = robot_id
+        # This robot's peer channels travel the mesh relay's directional
+        # topics (adapters/mesh_transport.py).
+        self.peer_transport = PeerTransport(
+            node, robot_id, fleet_robot_ids or (robot_id,), mesh=True
+        )
+        # (snapshot, wall time received) of the newest mesh connectivity
+        # snapshot: the robot's network state is its mesh route to the base
+        # station (_network_quality), not a ping.
+        self._mesh_connectivity: tuple[dict, float] | None = None
+        node.create_subscription(
+            String, CONNECTIVITY_TOPIC, self._on_mesh_connectivity, 1
+        )
         self.navigation_frame = f"{robot_id}/odom"
         self.http_url = http_url
         self.t0 = time.monotonic()
@@ -312,7 +321,7 @@ class RobotBridge(
                 "ros_distro": "jazzy",
                 "footprint_radius": round(spec.footprint_radius, 3),
                 "footprint": json.loads(spec.footprint),
-                "network_iface": "",
+                "network_iface": "mesh",
                 "exploration": exploration_config or {},
                 "planning": planning_config or {},
             },
@@ -377,7 +386,7 @@ class RobotBridge(
         self._pending_drive = None
         # Lost action monitoring latches off automatic reverse recovery.
         # Its goal generation also fences controller-class exploration retries,
-        # but does not change physical no-progress or tilted recovery.
+        # but does not change physical no-progress recovery.
         self._nav_quiet_unknown = False
         self._nav_quiet_unknown_generation = None
         # (generation, handle) of every FollowPath goal a watchdog cancelled
@@ -386,11 +395,6 @@ class RobotBridge(
         # for it, nor that of a later route of the same generation.
         self._retired_route_handles: list[tuple[int, object]] = []
         self._last_drive_at = 0.0
-        # Wedge escape — see ESCAPE_SPEED. `_escape_from` is the pose the failed
-        # goal ended at, which is what the retreat is measured against.
-        self._escape_from: tuple[float, float] | None = None
-        self._escape_started_at = 0.0
-        self._escape_progress_at = 0.0
         # Tilt retreat: breadcrumbs of the driven track, and backing out along
         # them after a recoverable tilt failure. Ground robots only; see
         # adapters/tilt_retreat.py. The guard is built here, before the TF
@@ -399,7 +403,11 @@ class RobotBridge(
         bridge_tilt_guard(self)
         # Stops a route predicted to meet a peer; see peer_separation_watchdog.
         self._peer_separation = peer_separation_monitor(
-            spec, fleet_half_lengths_m, exploration_config, robot_id
+            spec,
+            fleet_half_lengths_m,
+            exploration_config,
+            robot_id,
+            aerial_peer_ids=fleet_aerial_ids,
         )
         # Nav2 bringup recovery — see NAV_READY_GRACE_S.
         self._nav_down_since = 0.0
@@ -440,6 +448,9 @@ class RobotBridge(
             )
 
         self.path_client = ActionClient(node, FollowPath, f"/{robot_id}/follow_path")
+        from adapters.controller_goal_evidence import make_controller_goal_evidence
+
+        self._controller_goal_evidence = make_controller_goal_evidence(node, robot_id)
         self.pub_cmd = node.create_publisher(Twist, f"/{robot_id}/cmd_vel", 10)
         node.create_subscription(
             Twist, f"/{robot_id}/cmd_vel_adapter", self._on_nav_cmd_vel, 10
@@ -453,6 +464,31 @@ class RobotBridge(
         # websocket state loop, using the same 20 Hz ROS watchdog as hardware.
         self._watchdog_timer = node.create_timer(0.05, self._watchdogs)
 
+    def _on_mesh_connectivity(self, msg) -> None:
+        """Adopt a newer version 1 snapshot. A malformed one, an older epoch
+        or a tick that does not advance is ignored, so the snapshot in force
+        ages out instead of being refreshed."""
+        current = self._mesh_connectivity
+        try:
+            snapshot = json.loads(msg.data, parse_constant=reject_json_constant)
+            if not validate_new_snapshot(snapshot, current[0] if current else None):
+                return
+        except (TypeError, ValueError):
+            return
+        self._mesh_connectivity = (snapshot, time.monotonic())
+
+    def _network_quality(self, iface: str):
+        if iface != "mesh":
+            return super()._network_quality(iface)
+        snapshot, received_wall_s = self._mesh_connectivity or (None, None)
+        return mesh_network_quality(
+            snapshot,
+            self.id,
+            self.node.get_clock().now().nanoseconds / 1e9,
+            time.monotonic(),
+            received_wall_s,
+        )
+
     def _on_odom(self, msg: Odometry) -> None:
         """Wheel odometry — a FALLBACK only. See map_pose() for why."""
         p = msg.pose.pose
@@ -462,6 +498,16 @@ class RobotBridge(
             "z": p.position.z,
             "yaw": yaw_of(p.orientation),
         }
+        # The measured speed, for the local motion fence.
+        speed = odometry_speed(msg)
+        if speed is not None:
+            self._local_speed = newer_sample(
+                getattr(self, "_local_speed", None),
+                (speed,),
+                stamp_seconds(getattr(msg, "header", None)),
+                ros_clock_seconds(self.node),
+                time.monotonic(),
+            )
 
     def _on_tf(self, msg: TFMessage) -> None:
         """Track only the continuous odometry-to-base transform."""
@@ -480,6 +526,14 @@ class RobotBridge(
                 "z": t.translation.z,
                 "yaw": yaw_of(t.rotation),
             }
+            # Timed from its stamp, for the local motion fence.
+            self._local_pose = newer_sample(
+                getattr(self, "_local_pose", None),
+                (t.translation.x, t.translation.y),
+                stamp_seconds(stamped.header),
+                ros_clock_seconds(self.node),
+                time.monotonic(),
+            )
             # Kept apart from the pose, which robot_state reports as it is.
             self._odom_roll_pitch = roll_pitch_of(t.rotation)
             sample = PoseSample(
@@ -636,16 +690,23 @@ class RobotBridge(
         )
         if camera_point is None:
             return None, "no_depth"
-        position = camera_point_to_map(
-            camera_point, self.map_pose(), self.camera_x, self.camera_z
-        )
+        pose = self.map_pose()
+        position = camera_point_to_map(camera_point, pose, self.camera_x, self.camera_z)
         if position is None:
             return None, "no_depth"
         if with_height:
             position["height"] = round(
                 self.base_height + self.camera_z - float(camera_point[1]), 3
             )
+            self._add_camera_goal(position, pose)
         return position, None
+
+    def _add_camera_goal(self, position: dict, pose: dict[str, float]) -> None:
+        """Complete a camera-goal hit from the pose it was projected with.
+
+        Ground robots' camera goals are made on the server from `height`; a
+        drone adds its 3D goal here, from this same pose snapshot.
+        """
 
     def _warn_depth(self, reason: str) -> None:
         """Say why detections are not reaching the map, at most every 10 s."""
@@ -682,6 +743,12 @@ class RobotBridge(
         itself never receives a reset command.
         """
         caps = ["navigate", "map", "camera", "estop", "reset"]
+        # The reset supervisor quiesces Nav2's FollowPath, which the drone
+        # does not have: its reset timed out and left the planner stopped.
+        from adapters.wedge_sites import AERIAL_ROBOT_TYPES
+
+        if getattr(self, "robot_type", None) in AERIAL_ROBOT_TYPES:
+            caps.remove("reset")
         # Every simulated platform carries the RGBD camera camera goals use.
         if self._pixel_goals_in_planning_frame():
             caps.append("project_pixel")
@@ -755,10 +822,16 @@ class RobotBridge(
                 # one arriving earlier must never share cmd_vel with it.
                 self._stop_tilt_retreat("superseded by a new route")
             generation = self._goal_generation
+            # A whole route is not a spliced local path: no prefix fence.
+            self._local_fence = None
             self._hold_goal_motion()
+            from adapters.controller_goal_evidence import record_controller_goal
+
             try:
                 future = self.path_client.send_goal_async(request)
+                record_controller_goal(self, request, future, generation)
             except Exception as exc:
+                record_controller_goal(self, request, None, generation, error=exc)
                 self.node.get_logger().error(
                     f"[{self.id}] path submission failed: {exc}"
                 )
@@ -782,6 +855,334 @@ class RobotBridge(
             self.nav_status, self.mode = "active", "nav"
             future.add_done_callback(lambda done: self._goal_response(done, generation))
             return generation
+
+    # -- spliced local paths (exploration v2) ------------------------------
+    #
+    # The local planner extends the executing path every cycle. Each extension
+    # is a new FollowPath goal that preempts the running one inside Nav2's
+    # controller, so the robot never stops between plans; the relay stays
+    # open and the replaced handle retires silently. The local motion fence
+    # (adapters/local_motion_fence.py) caps every relayed command so the robot
+    # can stop within the committed prefix of the accepted path.
+
+    def _local_path_goal(self, plan):
+        """The FollowPath goal for a local path: all of it, for Nav2, which
+        may reverse only if MGG marks some of it reverse."""
+        from adapters.exploration import follow_path_goal
+
+        return follow_path_goal(plan.plan, reverse=any(plan.reverse))
+
+    def splice_path(self, plan, expected_generation: int) -> int | bool | None:
+        """Hand a validated ``LocalPath`` to the controller without stopping.
+
+        Returns the goal generation once the goal is sent (the dispatch the
+        splicer may accept on), None when ``expected_generation`` lost
+        ownership, and False when nothing was sent. While a path of the same
+        session executes behind an open relay, the relay stays open;
+        otherwise it opens only when Nav2 accepts. The fence is armed with
+        ``plan`` only on acceptance, and never after a Stop, cancel, teleop
+        or ``fence_local_motion`` that came first.
+        """
+        route = plan.plan
+        if not route.poses:
+            return False
+        with self._goal_lock:
+            if expected_generation != self._goal_generation:
+                return None
+        if not self.path_client.server_is_ready():
+            self.node.get_logger().error(
+                f"[{self.id}] Nav2 FollowPath action server is not ready"
+            )
+            return False
+
+        request = self._local_path_goal(plan)
+        fence = bridge_local_fence(self)
+        with self._goal_lock:
+            if expected_generation != self._goal_generation:
+                return None
+            self._local_fence = fence  # a whole route may have dropped it
+            continuous = (
+                self._goal_handle is not None
+                and self._nav_execution_enabled
+                and fence.armed
+                and fence.session_id == plan.session_id
+            )
+            if not continuous:
+                self._stop_tilt_retreat("superseded by a new route")
+                fence.invalidate()
+                self._hold_goal_motion()
+            generation = self._goal_generation
+            token = getattr(self, "_local_fence_token", 0)
+            serial = getattr(self, "_splice_serial", 0) + 1
+            self._splice_serial = serial
+            from adapters.controller_goal_evidence import record_controller_goal
+
+            try:
+                future = self.path_client.send_goal_async(request)
+                record_controller_goal(self, request, future, generation, plan)
+            except Exception as exc:
+                record_controller_goal(self, request, None, generation, plan, error=exc)
+                self.node.get_logger().error(
+                    f"[{self.id}] local path submission failed: {exc}"
+                )
+                if not continuous:
+                    self.goal = None
+                    self.planned_path = []
+                    self.nav_status, self.mode = "idle", "idle"
+                return False
+            if not continuous:
+                self._show_route(generation, route)
+                self.nav_status, self.mode = "active", "nav"
+            self._note_pending_splice(serial)
+            future.add_done_callback(
+                lambda done: self._splice_response(
+                    done, generation, token, serial, plan
+                )
+            )
+            return generation
+
+    def _show_route(self, generation: int, route) -> None:
+        final = route.poses[-1]
+        self.goal = {
+            "x": final.x,
+            "y": final.y,
+            "z": final.z,
+            "yaw": math.atan2(
+                2.0 * (final.qw * final.qz + final.qx * final.qy),
+                1.0 - 2.0 * (final.qy * final.qy + final.qz * final.qz),
+            ),
+            "frame_id": route.frame_id,
+        }
+        self.planned_path = [{"x": pose.x, "y": pose.y} for pose in route.poses]
+        self._follow_path_display = (generation, route)
+
+    def _splice_current(self, generation: int, token: int, serial: int) -> bool:
+        """Whether a splice sent as ``serial`` may still execute. Caller locks."""
+        return (
+            generation == self._goal_generation
+            and token == getattr(self, "_local_fence_token", 0)
+            and serial > getattr(self, "_splice_accepted", 0)
+            and self.nav_status == "active"
+        )
+
+    def _fail_splice(self, generation: int) -> None:
+        """Stop the executing path as well as the failed splice. Caller locks."""
+        handle = self._goal_handle
+        if handle is not None:
+            try:
+                handle.cancel_goal_async()
+            except Exception:
+                self._mark_nav_quiet_unknown(generation)
+        self._finish_goal("failed", generation)
+
+    def _note_pending_splice(self, serial: int) -> None:
+        """Remember that splice ``serial`` is in flight. Caller locks."""
+        pending = set(getattr(self, "_pending_splices", ()))
+        pending.add(serial)
+        self._pending_splices = pending
+
+    def _splice_result(self, future, generation, handle, serial) -> None:
+        """The terminal of a goal ``splice_path`` sent as ``serial``.
+
+        Continuous splices keep the goal generation, so only the current goal
+        may end it: a replaced, fenced, failed or late goal settles silently,
+        however many replacements followed. Nav2 may also deliver the current
+        goal's preempted result before a newer splice's acceptance; that
+        result waits until no splice sent after it is pending.
+        """
+        with self._goal_lock:
+            if handle is not self._goal_handle or generation != self._goal_generation:
+                # A watchdog may have retired it; its outcome is recorded.
+                self._settle_retired_route_handle(handle)
+                try:
+                    status = future.result().status
+                except Exception:
+                    self._mark_nav_quiet_unknown(generation)
+                    return
+                if status not in {
+                    GoalStatus.STATUS_SUCCEEDED,
+                    GoalStatus.STATUS_CANCELED,
+                    GoalStatus.STATUS_ABORTED,
+                }:
+                    self._mark_nav_quiet_unknown(generation)
+                return
+            if any(later > serial for later in getattr(self, "_pending_splices", ())):
+                deferred = list(getattr(self, "_deferred_results", []))
+                deferred.append((future, generation, handle, serial))
+                self._deferred_results = deferred
+                return
+            from adapters.local_execution import local_controller_result
+
+            if local_controller_result(self, future):
+                return
+            self._goal_result(future, generation, handle)
+
+    def _resolve_pending_splice(self, serial: int) -> None:
+        """Release results no later pending splice holds back any more."""
+        with self._goal_lock:
+            pending = set(getattr(self, "_pending_splices", ()))
+            pending.discard(serial)
+            self._pending_splices = pending
+            ready, waiting = [], []
+            for entry in getattr(self, "_deferred_results", []):
+                held = any(later > entry[3] for later in pending)
+                (waiting if held else ready).append(entry)
+            self._deferred_results = waiting
+            # A replaced goal is no longer current and settles silently; any
+            # other outcome (rejection, Stop, fence) is decided as usual.
+            for entry in ready:
+                self._splice_result(*entry)
+
+    def _splice_response(self, future, generation, token, serial, plan) -> None:
+        try:
+            self._settle_splice(future, generation, token, serial, plan)
+        finally:
+            self._resolve_pending_splice(serial)
+
+    def _settle_splice(self, future, generation, token, serial, plan) -> None:
+        try:
+            handle = future.result()
+        except Exception as exc:
+            with self._goal_lock:
+                self._mark_nav_quiet_unknown(generation)
+                if not self._splice_current(generation, token, serial):
+                    return
+                self.node.get_logger().error(
+                    f"[{self.id}] local path request failed: {exc}"
+                )
+                self._fail_splice(generation)
+            return
+        with self._goal_lock:
+            if not self._splice_current(generation, token, serial):
+                # Stop, teleop, a fence or a newer splice won the race. The
+                # late goal is cancelled once and never reopens the relay.
+                if handle.accepted:
+                    try:
+                        handle.cancel_goal_async()
+                    except Exception:
+                        self._mark_nav_quiet_unknown(generation)
+                    try:
+                        handle.get_result_async().add_done_callback(
+                            lambda done: self._splice_result(
+                                done, generation, handle, serial
+                            )
+                        )
+                    except Exception:
+                        self._mark_nav_quiet_unknown(generation)
+                return
+            if not handle.accepted:
+                self.node.get_logger().warn(f"[{self.id}] local path rejected")
+                self._fail_splice(generation)
+                return
+            previous = self._goal_handle
+            if previous is not None and previous is not getattr(
+                self, "_splice_handle", None
+            ):
+                # A whole route preempted by a local path: its late result
+                # goes through _goal_result, which must not relabel this goal.
+                self._retire_route_handle(generation, previous)
+            self._goal_handle = handle
+            self._splice_handle = handle
+            self._splice_accepted = serial
+            bridge_local_fence(self).arm(plan.session_id, plan)
+            # A path break or restart within the route holds its stall clock
+            # (adapters/route_progress.py route_progress_tick).
+            bridge_route_watchdog(self).splice(plan.plan)
+            self._show_route(generation, plan.plan)
+            exploration = getattr(self, "exploration", None)
+            if exploration is not None:
+                exploration.controller_accepted(generation)
+            try:
+                result = handle.get_result_async()
+                result.add_done_callback(
+                    lambda done: self._splice_result(done, generation, handle, serial)
+                )
+            except Exception:
+                self._mark_nav_quiet_unknown(generation)
+                self._fail_splice(generation)
+                return
+            if self._goal_handle is handle:
+                self._nav_execution_enabled = True
+
+    def fence_local_motion(self, reason: str) -> None:
+        """Stop local-path motion now, whatever the cancel latency.
+
+        For an invalidated prefix, Stop or the end of a session: the relay
+        closes and a zero command goes out before the controller goal is
+        cancelled. The goal generation and an active status are kept, so the
+        owner can splice a replacement path; any splice already in flight is
+        cancelled on acceptance instead of executing.
+        """
+        with self._goal_lock:
+            self._local_fence_token = getattr(self, "_local_fence_token", 0) + 1
+            fence = getattr(self, "_local_fence", None)
+            if fence is not None:
+                fence.invalidate()
+            self._hold_goal_motion()
+            self.pub_cmd.publish(Twist())
+            handle = self._goal_handle
+            self._goal_handle = None
+            if handle is not None:
+                # Its late result is no longer current: _splice_result
+                # settles it silently.
+                try:
+                    handle.cancel_goal_async()
+                except Exception:
+                    self._mark_nav_quiet_unknown(self._goal_generation)
+            self.node.get_logger().warn(f"[{self.id}] local motion fenced: {reason}")
+
+    def _on_nav_cmd_vel(self, msg) -> None:
+        """Relay Nav2's smoothed command, capped by the local motion fence."""
+        if not self._nav_execution_enabled:
+            return
+        with goal_lock_if_free(self) as held:
+            if not held or not self._nav_execution_enabled:
+                return
+            super()._on_nav_cmd_vel(local_fence_command(self, msg))
+
+    def _local_motion_clock(self):
+        # Motion advances on /clock. A paused/unstarted simulator has no
+        # physical elapsed time, regardless of host load or wall-clock delay.
+        return ros_clock_seconds(self.node) or 0.0
+
+    def _local_motion_sample(self, frame, *, after=None):
+        """The odom -> base_link position, its speed and age; None if stale.
+
+        Ages count from each sample's stamp, so a late delivery is stale.
+        """
+        name = str(frame or "").lstrip("/")
+        if name not in {f"{self.id}/odom", str(self.navigation_frame).lstrip("/")}:
+            return None
+        pose = getattr(self, "_local_pose", None)
+        if pose is None:
+            return None
+        now = ros_clock_seconds(self.node)
+        if now is None:
+            return None
+        age = now - pose.stamp_s
+        if not 0.0 <= age <= POSE_STALE_S:
+            return None
+        if after is not None and pose.stamp_s <= after:
+            return None
+        speed = getattr(self, "_local_speed", None)
+        if after is not None and (speed is None or speed.stamp_s <= after):
+            return None
+        if speed is not None and 0.0 <= now - speed.stamp_s <= POSE_STALE_S:
+            speed = speed.value[0]
+        else:
+            speed = None
+        return pose.value, speed, age
+
+    def local_motion_fence_watchdog(self) -> None:
+        """50 Hz: re-cap the relayed command as the robot nears the boundary."""
+        try:
+            with goal_lock_if_free(self) as held:
+                if held:
+                    local_fence_tick(self)
+        except Exception as exc:
+            self.node.get_logger().warn(
+                f"[{self.id}] local motion fence watchdog failed: {exc}"
+            )
 
     def _mark_nav_quiet_unknown(self, generation: int) -> None:
         self._nav_quiet_unknown = True
@@ -926,7 +1327,9 @@ class RobotBridge(
             self._finish_goal(
                 terminal,
                 generation,
-                reason=navigation_failure_reason(result),
+                reason=navigation_failure_reason(
+                    result, aborted=status == GoalStatus.STATUS_ABORTED
+                ),
             )
 
     def _finish_goal(
@@ -959,10 +1362,6 @@ class RobotBridge(
             # A monitoring latch must not hide terminal tilt on a controller
             # rejection. Physical recovery retains its existing latch behavior.
             attitude = self._attitude_sample()
-            tilted = (
-                attitude is not None
-                and max(abs(attitude.roll), abs(attitude.pitch)) > ESCAPE_MAX_TILT_RAD
-            )
             tilt_failure = isinstance(reason, str) and reason.lower().startswith(
                 "tilt "
             )
@@ -982,66 +1381,23 @@ class RobotBridge(
                     f"{math.degrees(guard.terminal):.0f}° terminal limit"
                 )
                 tilt_failure = True
-            # A stop for a peer robot (peer_separation_watchdog) is no
-            # terrain evidence: tilted, it is not relabelled a tilted recovery.
-            yielding = is_peer_stop(reason) and not tilt_failure
-            if (
-                not self._nav_quiet_unknown
-                and not yielding
-                and (tilted or tilt_failure)
-            ):
-                # A recoverable tilt-limit/rising failure, or a stalled controller
-                # (104, 105, 106) while tilted (diag-run13 §2), backs out
-                # along the track instead (tilt_retreat_tick); anything else
-                # stays put.
+            if not self._nav_quiet_unknown and tilt_failure:
+                # A recoverable tilt-limit or rising failure backs out along
+                # the track (tilt_retreat_tick); anything else stays put. A
+                # stall that is merely tilted is an ordinary stall: on a 16
+                # degree ramp it tripped a no-go zone over the ramp (SubT,
+                # 2026-10-23). A level stall is the planner's: the local
+                # executor reports it BLOCKED and MGG backs the robot out
+                # along its track (adapters/local_execution.py).
                 rising = is_recoverable_tilt_rising(reason)
-                retreats = (
-                    is_recoverable_tilt_limit(reason) or rising
-                    if tilt_failure
-                    else is_stalled_controller_failure(reason)
-                )
-                if tilted and not tilt_failure:
-                    # One line per tilted recovery, whose trip is recorded
-                    # below: tools/sim_trial_metrics.py counts it a tilt trip.
-                    self.node.get_logger().warn(
-                        f"[{self.id}] tilted recovery (roll "
-                        f"{math.degrees(attitude.roll):.0f}°, pitch "
-                        f"{math.degrees(attitude.pitch):.0f}°): "
-                        f"{reason or 'reason unavailable'}"
-                    )
                 if not (
-                    retreats
-                    and self._begin_tilt_retreat(
-                        generation, trip, clear_own_zone=rising or not tilt_failure
-                    )
+                    (is_recoverable_tilt_limit(reason) or rising)
+                    and self._begin_tilt_retreat(generation, trip, clear_own_zone=rising)
                 ):
                     self.node.get_logger().warn(
-                        f"[{self.id}] skipping wedge escape: "
-                        + (
-                            "tilt failure"
-                            if tilt_failure
-                            else "roll or pitch exceeds 8°"
-                        )
-                        + "; leaving recovery to the planner"
+                        f"[{self.id}] tilt failure; "
+                        "leaving recovery to the planner"
                     )
-                if tilted and not tilt_failure:
-                    self._nav_failure_reason = (
-                        f"{reason}; tilted recovery; replanning"
-                        if reason
-                        else "tilted recovery; replanning"
-                    )
-            elif (
-                not self._nav_quiet_unknown
-                and not (
-                    getattr(exploration, "active", False)
-                    and is_recoverable_controller_failure(reason)
-                )
-                # A stop for a peer robot never reverses.
-                and not is_peer_stop(reason)
-            ):
-                # A controller rejecting every local motion needs a fresh
-                # collision-checked MGG path, not an unchecked reverse.
-                self._arm_escape()
         failure = self._nav_failure_reason if status == "failed" else None
         if isinstance(failure, str) and "tilt" in failure.lower():
             # Every tilted failure of every goal (exploration, navigate,
@@ -1181,78 +1537,6 @@ class RobotBridge(
             return False
         return True
 
-    # -- wedge escape --------------------------------------------------
-
-    def _arm_escape(self) -> None:
-        """Begin reversing out of a pose Nav2 could not plan from.
-
-        Called only after a failure without tilt evidence; reversing on a
-        slope or a wall cove can worsen the tilt instead of freeing the robot.
-        """
-        pose = self.map_pose()
-        self._escape_from = (pose["x"], pose["y"])
-        self._escape_started_at = self._escape_progress_at = time.monotonic()
-        self.mode = "recover"
-
-    def _clear_escape(self) -> None:
-        if self._escape_from is not None:
-            self._escape_from = None
-            self.pub_cmd.publish(Twist())
-            if self.mode == "recover":
-                self.mode = "idle"
-
-    def escape_tick(self) -> None:
-        """Drive one cycle of the escape. Called from the adapter's main loop.
-
-        Ends on enough retreat, timeout, tilt or no progress. A stall can be
-        geometry on level ground or traction loss on a slope; neither should
-        make the robot keep grinding backwards.
-        """
-        with self._goal_lock:
-            escape_from = self._escape_from
-            generation = self._goal_generation
-            if escape_from is None:
-                return
-        pose = self.map_pose()
-        moved = math.hypot(pose["x"] - escape_from[0], pose["y"] - escape_from[1])
-        now = time.monotonic()
-        attitude = self._attitude_sample()
-
-        if moved >= ESCAPE_DISTANCE or now - self._escape_started_at > ESCAPE_TIMEOUT_S:
-            self._clear_escape()
-            return
-        if moved > ESCAPE_STALL_DISTANCE:
-            self._escape_progress_at = now
-        elif now - self._escape_progress_at > ESCAPE_STALL_S:
-            detail = (
-                "traction loss on a slope"
-                if attitude is not None and attitude.tilt > math.radians(10.0)
-                else "the robot is against real geometry"
-            )
-            self.node.get_logger().warn(
-                f"[{self.id}] wedge escape made no progress in "
-                f"{ESCAPE_STALL_S:.1f} s; {detail}"
-            )
-            self._clear_escape()
-            return
-
-        if (
-            attitude is not None
-            and max(abs(attitude.roll), abs(attitude.pitch)) > ESCAPE_MAX_TILT_RAD
-        ):
-            self.node.get_logger().warn(
-                f"[{self.id}] stopping wedge escape: roll or pitch exceeds 8°; replanning"
-            )
-            self._clear_escape()
-            return
-
-        command = Twist()
-        command.linear.x = ESCAPE_SPEED
-        with self._goal_lock:
-            if generation != self._goal_generation or self._escape_from != escape_from:
-                return
-            self.pub_cmd.publish(command)
-
     # -- tilt retreat --------------------------------------------------
     #
     # Operator decision (2026-09-27): a ground robot tipped past its tilt
@@ -1263,7 +1547,7 @@ class RobotBridge(
     # admission/stops and controller-style own-zone clearance or 2 m bound.
     # A recent track driven in reverse is still refused.
     # The logic is ROS-free in adapters/tilt_retreat.py; this bridge feeds it
-    # TF poses, drives its commands straight to cmd_vel like the wedge escape
+    # TF poses, drives its commands straight to cmd_vel
     # (Nav2's costmap and critics refuse a tilted start), and reports how it
     # ended.
 
@@ -1298,10 +1582,13 @@ class RobotBridge(
         after 0.3 m) left it where MGG finds no admissible end. False leaves
         the existing behaviour: stopped, recovery left to the planner.
         """
+        emit_event("safety", self.id, {"type": "tilt", "cause": "unknown"}, None)
         retreat = getattr(self, "_tilt_retreat", None)
         if retreat is None:
             return False
         self._tilt_trip_zone = None
+        # A trip's retreat exempts its own zone; a zone escape does not.
+        self._tilt_retreat_exempts_own = True
         if trip is not None:
             self._record_tilt_trip(trip)
             self._tilt_trip_zone = getattr(trip["zones"], "last_trip_zone", None)
@@ -1343,9 +1630,6 @@ class RobotBridge(
             f"{math.degrees(sample.tilt):.0f}° "
             f"({retreat.path_length():.2f} m of track)"
         )
-        # The retreat is now the only motion owner: retire any wedge escape
-        # still armed, rather than rely on its own tilt check to stop it.
-        self._escape_from = None
         self.mode = "recover"
         return True
 
@@ -1358,9 +1642,14 @@ class RobotBridge(
         added, or the single nearest zone that absorbed it. Every other zone
         is enforced, however near. None, which stops the retreat, when they
         cannot be read in the odometry frame the retreat steers in.
+
+        A zone escape (begin_zone_escape) exempts none: its own zone is
+        enforced too, so it may only leave it, and so are this robot's own
+        wedge exclusions, as (x, y, reach) discs.
         """
         zones = self._terrain_trip_recorder()
-        own = getattr(self, "_tilt_trip_zone", None)
+        exempts_own = getattr(self, "_tilt_retreat_exempts_own", True)
+        own = getattr(self, "_tilt_trip_zone", None) if exempts_own else None
         try:
             if str(zones.frame).lstrip("/") != f"{self.id}/odom":
                 return None
@@ -1379,7 +1668,106 @@ class RobotBridge(
         enforced = list(centres)
         if exempt is not None:
             enforced.remove(exempt)
-        return [(c[0], c[1]) for c in enforced]
+        pads = getattr(getattr(zones, "pads", None), "projection", ())
+        discs = () if exempts_own else self._own_wedge_discs()
+        if discs is None:
+            return None
+        # Unlike this trip's own terrain zone, a pad is not wholly exempt:
+        # retreat may move outward from it, never inward or back into it.
+        return [(c[0], c[1]) for c in enforced] + [
+            (x, y, reach) for x, y, _z, reach in (*pads, *discs)
+        ]
+
+    def _own_wedge_discs(self):
+        """This robot's own scouting exclusions (wedged sites), as
+        (x, y, z, reach) in odometry; None when not readable there."""
+        exclusions = getattr(self, "_scouting_exclusions", None)
+        live = getattr(exclusions, "live_sites", None)
+        if not callable(live):
+            return ()
+        try:
+            if str(exclusions.frame).lstrip("/") != f"{self.id}/odom":
+                return None
+            return tuple(tuple(float(v) for v in disc[:4]) for disc in live())
+        except (AttributeError, TypeError, ValueError):
+            return None
+
+    def begin_zone_escape(self, generation: int) -> bool:
+        """Back out of this robot's own no-go zone along its own track,
+        outward only; False, and no motion, when it cannot.
+
+        drone-r3 robot_0 (S:427-575): its retreat ended at once, MGG found
+        "no straight departure" from inside its own tilt-trip zone (M:200
+        on), and it waited eight 15 s windows for nothing. Exploration calls
+        this when a window ends with MGG still finding no path. The robot
+        must stand within reach of its own last trip zone, or of one of its
+        own wedge exclusions. It backs out as a tilt retreat does (operator
+        rulings "back out automatically" and "trust its own track"), but no
+        zone is exempt: it may only move away from its own zone's centre.
+        It succeeds once clear of that zone's reach, else ends at the 2 m
+        bound or the track's end. The per-spot cap of retreats applies.
+        """
+        retreat = getattr(self, "_tilt_retreat", None)
+        if retreat is None:
+            return False
+        with self._goal_lock:
+            if generation != self._goal_generation or retreat.active:
+                return False
+            sample = retreat.latest_sample()
+            if sample is None:
+                return False
+            own = self._zone_escape_own(sample)
+            if own is None:
+                return False
+            guard = bridge_tilt_guard(self)
+            if guard.terminal > 0 and sample.tilt >= guard.terminal:
+                return False
+            self._tilt_retreat_exempts_own = False
+            refusal = retreat.begin(
+                time.monotonic(),
+                sample,
+                generation,
+                limit=guard.limit,
+                terminal=guard.terminal,
+                zones=self._tilt_retreat_zones(),
+                zone_reach=self._tilt_retreat_zone_reach(),
+                clear_of=own,
+            )
+            if refusal is not None:
+                self.node.get_logger().warn(f"[{self.id}] no zone escape: {refusal}")
+                return False
+            self.node.get_logger().warn(
+                f"[{self.id}] zone escape: backing out of its own no-go zone at "
+                f"({own[0]:.2f}, {own[1]:.2f}) along its track "
+                f"({retreat.path_length():.2f} m of track)"
+            )
+            self.mode = "recover"
+            return True
+
+    def _zone_escape_own(self, sample):
+        """(x, y, reach) of the own zone ``sample`` stands within reach of:
+        its last trip zone, else its nearest own wedge exclusion; or None."""
+        here = (float(sample.x), float(sample.y))
+        zones = self._terrain_trip_recorder()
+        try:
+            # The last trip this robot recorded, while its zone is in force.
+            recorded = zones.last_trip_zone
+            recorded = (float(recorded[0]), float(recorded[1]))
+            centres = [(float(c[0]), float(c[1])) for c in zones.last_projection or ()]
+            own = min(centres, key=lambda c: math.dist(c, recorded), default=None)
+            if own is not None and math.dist(own, recorded) > OWN_ZONE_MATCH_M:
+                own = None
+        except (AttributeError, IndexError, TypeError, ValueError):
+            own = None
+        reach = self._tilt_retreat_zone_reach()
+        if own is not None and math.dist(here, own) <= reach:
+            return (own[0], own[1], reach)
+        discs = [
+            (x, y, r)
+            for x, y, _z, r in self._own_wedge_discs() or ()
+            if math.dist(here, (x, y)) <= r
+        ]
+        return min(discs, key=lambda d: math.dist(here, d[:2]), default=None)
 
     def _tilt_retreat_own_zone(self) -> tuple[float, float] | None:
         """The (x, y) centre of this trip's own zone in the odometry frame.
@@ -1432,6 +1820,7 @@ class RobotBridge(
         otherwise whether it has a movement attempt left.
         """
         for owner in (
+            getattr(self, "local_executor", None),
             getattr(self, "exploration", None),
             getattr(self, "objective_planner", None),
         ):
@@ -1541,12 +1930,15 @@ class RobotBridge(
                 plan = retained[1] if active else None
                 frame = str(getattr(plan, "frame_id", "")).lstrip("/")
                 odometry = (f"{self.id}/odom", self.navigation_frame.lstrip("/"))
+                # A v2 local path, which MGG certified around observed peers.
+                local_fence = getattr(self, "_local_fence", None)
                 verdict = monitor.observe(
                     time.monotonic(),
                     self.map_pose(),
                     peers,
                     path=plan if frame in odometry else None,
                     active=active,
+                    certified_route=bool(local_fence is not None and local_fence.armed),
                 )
                 if verdict is not None:
                     reason = verdict.reason()
@@ -1622,6 +2014,14 @@ class RobotBridge(
 
     def _cancel_nav(self) -> int:
         with self._goal_lock:
+            from adapters.local_execution import LocalPathExecutor
+
+            executor = getattr(self, "local_executor", None)
+            if isinstance(executor, LocalPathExecutor):
+                executor.end("cancelled")
+            fence = getattr(self, "_local_fence", None)
+            if fence is not None:
+                fence.invalidate()
             self._hold_goal_motion()
             cancelled_generation = self._goal_generation
             self._goal_generation += 1  # Ignore callbacks from superseded goals.
@@ -1634,16 +2034,16 @@ class RobotBridge(
             self._nav_failure_reason = None
             self._reset_route_watchdog()
             # Every operator command that supersedes what the robot is doing
-            # comes through here, so an escape can never outlive operator input.
-            self._clear_escape()
+            # comes through here, so a retreat can never outlive operator input.
             self._stop_tilt_retreat("superseded by a new command")
             return self._goal_generation
 
     def stop(self) -> None:
         exploration = getattr(self, "exploration", None)
-        if exploration is not None:
-            exploration.stop()
         with self._goal_lock:
+            # Ended in the goal-lock section a zone-expiry restart starts in.
+            if exploration is not None:
+                exploration.stop()
             # A latched drive must not re-apply after this stop.
             self._pending_drive = None
             self._cancel_nav()
@@ -1730,14 +2130,13 @@ class RobotBridge(
         return response
 
     def session_state_tick(self) -> None:
-        self.escape_tick()
         self.tilt_retreat_tick()
 
     def route_progress_watchdog(self) -> bool:
         """Cancel a FollowPath goal whose progress along the route stalled."""
         try:
             with goal_lock_if_free(self) as held:
-                return held and route_progress_tick(self)
+                return held and route_progress_tick(self, self._local_motion_clock())
         except Exception as exc:
             # A supervisor must never take the state loop, and with it the
             # operator link, down with it.
@@ -1812,11 +2211,18 @@ def create_adapter_node():
     robots sat frozen on their spawn points while driving around the building —
     and peer_slam, which uses the same TF as its motion prior, lost its
     odometry at the same moment.
+
+    Its periodic callbacks run as that clock moves (adapters/clock_timers.py),
+    not on the executor's timers.
     """
-    return rclpy.create_node(
+    from adapters.clock_timers import ClockTimers
+
+    node = rclpy.create_node(
         "swarmdeck_adapter_sim",
         parameter_overrides=[Parameter("use_sim_time", Parameter.Type.BOOL, True)],
     )
+    node.create_timer = ClockTimers(node).create_timer
+    return node
 
 
 # Every simulated robot's intentions travel through this one process, so a
@@ -1836,7 +2242,10 @@ def _sim_tilt_override(fleet_cfg, platform, key):
     if value is None:
         return None
     if not isinstance(value, dict):
-        return _checked_tilt_limit(value, f"fleet.{key}")
+        limit = _checked_tilt_limit(value, f"fleet.{key}")
+        # A fleet-wide number is meant for the ground robots. A drone tilts
+        # to accelerate; only an entry naming it turns its guard on.
+        return None if is_aerial(platform) else limit
     unknown = sorted(str(key) for key in value if key not in ROBOT_PROFILES)
     if unknown:
         raise ValueError(
@@ -1863,16 +2272,35 @@ def _checked_tilt_limit(value, where: str) -> float:
     return limit
 
 
+def planning_limits(platform: str) -> dict[str, float]:
+    """How steep a planner path segment may be for this platform.
+
+    Ground robots accept their own step height or a 30 degree grade. A drone
+    flies MGG's 3D paths, which may rise or drop vertically.
+    """
+    if is_aerial(platform):
+        return {"planar_tolerance_m": 0.0, "max_inclination_rad": math.pi / 2.0}
+    return {
+        "planar_tolerance_m": robot_spec(platform).max_step_height,
+        "max_inclination_rad": math.radians(30.0),
+    }
+
+
 def sim_tilt_thresholds(fleet_cfg: dict) -> dict[str, dict[str, float]]:
     """Platform defaults, with explicit terminal overrides checked as a pair."""
     thresholds = {}
     for platform in ROBOT_PROFILES:
         limit = sim_tilt_limit_deg(fleet_cfg, platform)
         if limit is None:
-            limit = 35.0 if platform == "spot" else 25.0
+            # A drone tilts to accelerate: 0 turns its tilt guard off.
+            limit = 0.0 if is_aerial(platform) else 35.0 if platform == "spot" else 25.0
         terminal = _sim_tilt_override(fleet_cfg, platform, "tilt_terminal_deg")
         if terminal is None:
-            terminal = max(40.0 if platform == "spot" else 30.0, limit)
+            terminal = (
+                0.0
+                if is_aerial(platform)
+                else max(40.0 if platform == "spot" else 30.0, limit)
+            )
         if 0 < terminal < limit:
             raise ValueError(
                 f"fleet.tilt_terminal_deg.{platform}: {terminal} is below "
@@ -1890,16 +2318,29 @@ def fleet_half_lengths(prefix: str, platforms: list[str]) -> dict[str, float]:
     }
 
 
+def fleet_aerial_ids(prefix: str, platforms: list[str]) -> frozenset[str]:
+    """The simulated robots that fly, which peer separation does not watch."""
+    return frozenset(
+        f"{prefix}{i}" for i, platform in enumerate(platforms) if is_aerial(platform)
+    )
+
+
 def peer_separation_monitor(
-    spec, fleet_half_lengths_m, exploration_config, robot_id=None
+    spec,
+    fleet_half_lengths_m,
+    exploration_config,
+    robot_id=None,
+    *,
+    aerial_peer_ids=None,
 ):
     """The platform's peer separation monitor, or None for an aerial one.
 
     ``exploration_config`` may set ``peer_stop_distance_m`` (the required
     centre gap), ``peer_gap_margin_m``, ``peer_brake_decel_mps2`` and
     ``peer_close_settle_s``; ``robot_id`` decides departure priority. The
-    margin is also bounded by the clearance MGG keeps this platform's routes
-    from a peer (``spawn_fleet.mgg_peer_clearance_m``).
+    fastest a robot drives is the platforms' own limit
+    (``RobotBridge.LOCAL_FENCE_LIMITS``). The peers in ``aerial_peer_ids``
+    (``fleet_aerial_ids``) are not watched.
     """
     if not is_ground_platform(spec):
         return None
@@ -1907,12 +2348,13 @@ def peer_separation_monitor(
     return PeerSeparationMonitor(
         spec.length / 2.0,
         fleet_half_lengths_m,
+        max_speed_mps=RobotBridge.LOCAL_FENCE_LIMITS["max_speed_mps"],
         stop_distance_m=config.get("peer_stop_distance_m"),
         margin_m=config.get("peer_gap_margin_m", DEFAULT_GAP_MARGIN_M),
         brake_decel_mps2=config.get("peer_brake_decel_mps2", DEFAULT_BRAKE_DECEL_MPS2),
-        pin_clearance_m=mgg_peer_clearance_m(spec),
         robot_id=robot_id,
         settle_s=config.get("peer_close_settle_s", DEFAULT_CLOSE_SETTLE_S),
+        aerial_peer_ids=aerial_peer_ids,
     )
 
 
@@ -1926,45 +2368,51 @@ def build_bridges(
 ) -> list[RobotBridge]:
     """One RobotBridge per simulated robot, configured from the session config."""
     thresholds = sim_tilt_thresholds(fleet_cfg)
+    fleet_ids = tuple(f"{prefix}{i}" for i in range(len(platforms)))
+    from drone_bridge import DroneBridge
+
     half_lengths = fleet_half_lengths(prefix, platforms)
-    return [
-        RobotBridge(
-            node,
-            f"{prefix}{i}",
-            http_url,
-            platform,
-            exploration_config={
-                "enabled": os.environ.get("SWARMDECK_MGG_ENABLED", "0").lower()
-                in ("1", "true", "yes"),
-                "peer_coordination": os.environ.get(
-                    "SWARMDECK_PEER_COORDINATION", "0"
-                ).lower()
-                in ("1", "true", "yes"),
-                "planar_tolerance_m": robot_spec(platform).max_step_height,
-                "max_inclination_rad": math.radians(30.0),
-                "reservation_settle_s": SIM_RESERVATION_SETTLE_S,
-                # A tilt trip's no-go centre: the front of the chassis.
-                "trip_zone_ahead_m": robot_spec(platform).length / 2.0,
-                # The simulation knows where it spawned every robot, so
-                # frontier reservations can be arbitrated in that frame while
-                # the robots' maps stay separate components.
-                "deployment_start_pose": (
-                    start_poses.get(f"{prefix}{i}")
-                    if os.environ.get("SWARMDECK_COORDINATION_FRAME", "").lower()
-                    == "deployment"
-                    else None
-                ),
-            },
-            planning_config={
-                "backend": os.environ.get("SWARMDECK_PLANNING_BACKEND", ""),
-                "planar_tolerance_m": robot_spec(platform).max_step_height,
-                "max_inclination_rad": math.radians(30.0),
-            },
-            fleet_half_lengths_m=half_lengths,
-            **thresholds[platform],
+    aerial_ids = fleet_aerial_ids(prefix, platforms)
+    bridges = []
+    for i, platform in enumerate(platforms):
+        drone = is_aerial(platform)
+        bridges.append(
+            (DroneBridge if drone else RobotBridge)(
+                node,
+                f"{prefix}{i}",
+                http_url,
+                platform,
+                **({"fleet_cfg": fleet_cfg} if drone else {}),
+                exploration_config={
+                    "enabled": os.environ.get("SWARMDECK_MGG_ENABLED", "0").lower()
+                    in ("1", "true", "yes"),
+                    "peer_coordination": os.environ.get(
+                        "SWARMDECK_PEER_COORDINATION", "0"
+                    ).lower()
+                    in ("1", "true", "yes"),
+                    **planning_limits(platform),
+                    "reservation_settle_s": SIM_RESERVATION_SETTLE_S,
+                    # The simulation knows where it spawned every robot, so
+                    # frontier reservations can be arbitrated in that frame
+                    # while the robots' maps stay separate components.
+                    "deployment_start_pose": (
+                        start_poses.get(f"{prefix}{i}")
+                        if os.environ.get("SWARMDECK_COORDINATION_FRAME", "").lower()
+                        == "deployment"
+                        else None
+                    ),
+                },
+                planning_config={
+                    "backend": os.environ.get("SWARMDECK_PLANNING_BACKEND", ""),
+                    **planning_limits(platform),
+                },
+                fleet_half_lengths_m=half_lengths,
+                fleet_aerial_ids=aerial_ids,
+                fleet_robot_ids=fleet_ids,
+                **thresholds[platform],
+            )
         )
-        for i, platform in enumerate(platforms)
-    ]
+    return bridges
 
 
 def spin_events(node) -> None:
@@ -1992,7 +2440,9 @@ def main() -> None:
     node = create_adapter_node()
     http_url = f"http://{args.host}:{args.port}"
     fleet_cfg: dict = {}
+    deployment_cfg: dict = {}
     start_poses: dict = {}
+    deployment_cfg = None
     try:
         with urllib.request.urlopen(f"{http_url}/api/config", timeout=5) as response:
             deployment_cfg = json.loads(response.read()).get("config") or {}
@@ -2020,7 +2470,12 @@ def main() -> None:
         platforms = [DEFAULT_ROBOT_PROFILE] * robot_count
 
     bridges = build_bridges(
-        node, http_url, args.prefix, platforms[:robot_count], fleet_cfg, start_poses
+        node,
+        http_url,
+        args.prefix,
+        platforms[:robot_count],
+        fleet_cfg,
+        start_poses,
     )
     for bridge in bridges:
         print(

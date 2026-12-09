@@ -404,6 +404,44 @@ def test_drift_odometry_drops_the_estimator_entirely(tree):
         assert odometry.get("medium") is None
 
 
+def test_drift_odometry_is_exact_unless_the_scenario_states_a_drift(tmp_path):
+    """Without ``simulation.odometry_drift_percent`` the drift sensor gets no
+    noise and dead-reckons the true motion. With it, every drift robot's
+    heading wanders by the stated size (0.2 % of the path at 400 m, 0.7 m/s:
+    0.00207 rad a metre moved in a tick) and an estimator robot is untouched."""
+    cfg = yaml.safe_load(CONFIG.read_text())
+    cfg["fleet"]["odometry"] = "drift"
+    cfg["fleet"]["odometry_types"] = {"robot_0": "fast_livo2"}
+    exact = tmp_path / "exact.yaml"
+    exact.write_text(yaml.safe_dump(cfg))
+    for block in controllers(ElementTree.fromstring(mas.generate_argos_xml(exact))).values():
+        odometry = block.find("./sensors/odometry")
+        assert "orientation_drift" not in odometry.attrib
+        assert "position_drift" not in odometry.attrib
+    cfg["simulation"] = {"odometry_drift_percent": 0.2}
+    stated = tmp_path / "stated.yaml"
+    stated.write_text(yaml.safe_dump(cfg))
+    blocks = controllers(ElementTree.fromstring(mas.generate_argos_xml(stated)))
+    assert "orientation_drift" not in blocks["robot_0_ctrl"].find("./sensors/odometry").attrib
+    for name in ("robot_1_ctrl", "robot_2_ctrl", "robot_3_ctrl"):
+        odometry = blocks[name].find("./sensors/odometry")
+        assert float(odometry.get("orientation_drift")) == pytest.approx(0.00207, abs=5e-6)
+        assert "position_drift" not in odometry.attrib
+    # the size is the straight-drive error it states
+    drift = mas.odometry_orientation_drift(0.2)
+    assert drift * math.sqrt(0.007 / 3.0) * 400.0**1.5 == pytest.approx(0.8)
+
+
+@pytest.mark.parametrize("percent", [-0.1, 6, float("nan"), True, "0.2"])
+def test_odometry_drift_rejects_what_is_not_a_percentage(tmp_path, cfg, percent):
+    config = yaml.safe_load(yaml.safe_dump(cfg))
+    config["simulation"] = {"odometry_drift_percent": percent}
+    path = tmp_path / "invalid-drift.yaml"
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(ValueError, match="odometry_drift_percent"):
+        mas.generate_argos_xml(path)
+
+
 def test_diagnostics_mode_drops_the_estimator_entirely(tree):
     """`--no-estimator` is for frame capture and CI, and must not leave a
     dangling `medium="uf"` reference behind."""
@@ -521,6 +559,33 @@ def test_the_sensor_rates_divide_the_tick_rate(tree):
     )
 
 
+@pytest.mark.parametrize("modalities", ["rgb,depth", "rgb", "none", "depth"])
+def test_the_camera_renders_only_the_modalities_asked_for(monkeypatch, modalities):
+    """A trial that uses neither video nor detections drops the camera; the
+    lidar, which is what the planners read, is the same either way."""
+    default = ElementTree.fromstring(mas.generate_argos_xml(CONFIG))
+    assert {
+        block.find("./sensors/photorealistic_camera").get("modalities")
+        for block in controllers(default).values()
+    } == {"rgb,depth"}
+    monkeypatch.setattr(mas, "CAMERA_MODALITIES", modalities)
+    if modalities == "depth":
+        with pytest.raises(ValueError, match="SWARMDECK_CAMERA_MODALITIES"):
+            mas.generate_argos_xml(CONFIG)
+        return
+    asked = ElementTree.fromstring(mas.generate_argos_xml(CONFIG))
+    for robot, block in controllers(asked).items():
+        camera = block.find("./sensors/photorealistic_camera")
+        if modalities == "none":
+            assert camera is None
+        else:
+            assert camera.get("modalities") == modalities
+        lidar = block.find("./sensors/photorealistic_lidar")
+        assert lidar.attrib == (
+            controllers(default)[robot].find("./sensors/photorealistic_lidar").attrib
+        )
+
+
 def test_the_same_config_renders_the_same_bytes():
     """The world is regenerated on every launch; a run that cannot be repeated
     is not a baseline (NFR-5)."""
@@ -535,7 +600,9 @@ BISTRO_CONFIG = REPO / "configs" / "4robot_bistro.yaml"
 
 def test_sim_progress_checker_has_a_bounded_translation_watchdog():
     nav_params = yaml.safe_load(
-        (REPO / "swarmdeck_ros/src/swarmdeck_nav/config/nav2_params.yaml").read_text()
+        (
+            REPO / "swarmdeck_ros/src/swarmdeck_nav/config/nav2_params_v2.yaml"
+        ).read_text()
     )
     controller = nav_params["controller_server"]["ros__parameters"]
     progress = controller["progress_checker"]
@@ -848,6 +915,33 @@ def test_subt_fleet_deploys_in_the_hangar_facing_the_tunnel(subt_tree):
     assert front == "robot_0"
 
 
+def test_subt_drone_scenario_stands_the_drone_behind_the_ground_fleet():
+    """configs/5robot_subt_drone.yaml: the SubT fleet as in
+    4robot_subt_finals.yaml, and the drone on its pad at the back of the
+    hangar, facing the tunnel, so fleet-wide Explore releases it last."""
+    tree = ElementTree.fromstring(
+        mas.generate_argos_xml(REPO / "configs" / "5robot_subt_drone.yaml")
+    )
+    arena = tree.find("arena")
+    ground = {
+        e.get("id"): e.find("body")
+        for e in arena
+        if e.tag in ("bunker", "scout_mini", "spot")
+    }
+    assert sorted(ground) == ["robot_0", "robot_1", "robot_2", "robot_3"]
+    drone = arena.find("drone[@id='robot_4']")
+    assert drone is not None
+    x, y, z = (float(v) for v in drone.find("body").get("position").split(","))
+    assert -19.5 < x < -11.5 and abs(y) < 4.5
+    yaw, _p, _r = (float(v) for v in drone.find("body").get("orientation").split(","))
+    # Facing the gate at (-10.5, 0), in degrees (diag-drone3 §1.4).
+    assert yaw == pytest.approx(math.degrees(math.atan2(-y, -10.5 - x)), abs=0.1)
+    assert all(
+        x < float(body.get("position").split(",")[0]) - 1.0 for body in ground.values()
+    )
+    assert drone.find("flight_system").get("armed") == "false"
+
+
 def test_subt_is_lit_by_its_own_lamps_only(subt_tree):
     pr = subt_tree.find("media/photorealism")
     assert pr.get("draw_floor") == "false"
@@ -926,3 +1020,163 @@ def test_simulation_block_rejects_non_mappings_and_unknown_keys(
     path.write_text(yaml.safe_dump(config))
     with pytest.raises(ValueError, match="simulation"):
         mas.generate_argos_xml(path)
+
+
+# ----------------------------------------------------------------- the drone
+
+
+def drone_config(tmp_path, odometry="drift"):
+    path = tmp_path / "drone.yaml"
+    path.write_text(
+        "fleet:\n"
+        "  robot_count: 2\n"
+        "  robot_prefix: robot_\n"
+        "  robot_type: bunker\n"
+        "  robot_types: {robot_1: drone}\n"
+        "  odometry: drift\n"
+        f"  odometry_types: {{robot_1: {odometry}}}\n"
+        "  lidar: {profile: vlp16}\n"
+        "map:\n"
+        "  start_poses:\n"
+        "    robot_0: {x: 0.0, y: 0.0, yaw: 0.0}\n"
+        "    robot_1: {x: 2.0, y: 0.0, yaw: 0.0}\n"
+    )
+    return path
+
+
+def test_drone_flies_through_its_flight_system_not_wheels(tmp_path):
+    tree = ElementTree.fromstring(mas.generate_argos_xml(drone_config(tmp_path)))
+    drone = controllers(tree)["robot_1_ctrl"]
+    assert drone.find("actuators/drone_flight_system") is not None
+    assert drone.find("actuators/differential_steering") is None
+    assert drone.find("sensors/drone_flight_system") is not None
+    assert drone.find("sensors/differential_steering") is None
+    ground = controllers(tree)["robot_0_ctrl"]
+    assert ground.find("actuators/differential_steering") is not None
+
+
+def test_drone_uses_its_own_lidar_under_the_body(tmp_path):
+    tree = ElementTree.fromstring(mas.generate_argos_xml(drone_config(tmp_path)))
+    lidar = controllers(tree)["robot_1_ctrl"].find("sensors/photorealistic_lidar")
+    assert lidar.get("rings") == "17"
+    assert lidar.get("vertical_fov") == "-45,45"
+    spec = spawn_fleet.robot_spec("drone")
+    x, y, z = (float(v) for v in lidar.get("position").split(","))
+    assert z == pytest.approx(spec.base_height + spec.lidar_z)
+    ground = controllers(tree)["robot_0_ctrl"].find("sensors/photorealistic_lidar")
+    assert ground.get("rings") == str(spawn_fleet.LIDAR_PROFILES["vlp16"].rings)
+
+
+def test_drone_entity_starts_disarmed_with_the_profile_limits(tmp_path):
+    tree = ElementTree.fromstring(mas.generate_argos_xml(drone_config(tmp_path)))
+    entity = tree.find("arena/drone[@id='robot_1']")
+    flight = entity.find("flight_system")
+    spec = spawn_fleet.robot_spec("drone").flight
+    assert flight.get("armed") == "false"
+    assert float(flight.get("max_xy_velocity")) == spec.sim_velocity_limit_mps
+    assert float(flight.get("max_tilt")) == spec.sim_max_tilt_rad
+
+
+@pytest.mark.parametrize(
+    "odometry", ["fast_livo2", "ekf", "native", "superodometry", "icp"]
+)
+def test_a_drone_on_any_estimator_but_drift_is_refused(tmp_path, odometry):
+    with pytest.raises(ValueError, match="drift"):
+        mas.generate_argos_xml(drone_config(tmp_path, odometry=odometry))
+
+
+# ------------------------------------------------------------------ the mesh
+
+MESH_STARTS = {
+    "robot_0": {"x": -14.5, "y": 1.0, "z": 0.15},
+    "robot_1": {"x": -14.5, "y": -1.0, "z": 0.15},
+}
+
+
+def test_mesh_config_defaults_to_first_start(tree):
+    from mesh_config import mesh_config
+
+    result = mesh_config({}, MESH_STARTS)
+    first_start_xyz = [-14.5, 1.0, 0.15]
+    assert result["base_station"]["position"] == first_start_xyz
+    assert result == {
+        "range_m": 50.0,
+        "unlimited": False,
+        "cap_bandwidth": True,
+        "base_station": {"id": "base_station", "position": first_start_xyz},
+    }
+    # The generated experiment puts the base on the first robot's spawn.
+    medium = tree.find("media/mesh_medium")
+    body = tree.find("arena/*[@id='robot_0']/body")
+    assert medium.get("base_position") == body.get("position")
+    assert medium.get("robots") == "robot_0,robot_1,robot_2,robot_3"
+    assert medium.get("range_m") == "50"
+    assert medium.get("unlimited") == "false"
+    assert medium.get("cap_bandwidth") == "true"
+    assert medium.get("base_id") == "base_station"
+
+
+def test_mesh_config_c8_unlimited(tmp_path, cfg):
+    from mesh_config import mesh_config
+
+    c8 = {"simulation": {"mesh": {"range": "unlimited", "cap_bandwidth": False}}}
+    result = mesh_config(c8, MESH_STARTS)
+    assert result["unlimited"] is True
+    assert result["cap_bandwidth"] is False
+    assert result["range_m"] == 50.0
+    with pytest.raises(ValueError, match="unlimited"):
+        mesh_config(
+            {"simulation": {"mesh": {"range": "unlimited", "unlimited": False}}},
+            MESH_STARTS,
+        )
+    config = yaml.safe_load(yaml.safe_dump(cfg))
+    config["simulation"] = c8["simulation"]
+    path = tmp_path / "c8.yaml"
+    path.write_text(yaml.safe_dump(config))
+    medium = ElementTree.fromstring(mas.generate_argos_xml(path)).find(
+        "media/mesh_medium"
+    )
+    assert medium.get("unlimited") == "true"
+    assert medium.get("cap_bandwidth") == "false"
+
+
+def test_mesh_config_subt_base_in_xml():
+    text = mas.generate_argos_xml(REPO / "configs" / "5robot_subt_drone.yaml")
+    assert 'base_position="-18,0,0.15"' in text
+    medium = ElementTree.fromstring(text).find("media/mesh_medium")
+    assert medium.get("library") is None
+    assert medium.get("base_position") == "-18,0,0.15"
+    assert medium.get("robots") == "robot_0,robot_1,robot_2,robot_3,robot_4"
+
+
+@pytest.mark.parametrize(
+    "mesh, starts",
+    [
+        ({"range_m": -1}, MESH_STARTS),
+        ({"range_m": float("nan")}, MESH_STARTS),
+        ({"cap_bandwidth": False}, MESH_STARTS),
+        ({}, {"base_station": {"x": 0.0, "y": 0.0, "z": 0.0}, **MESH_STARTS}),
+        ({"base_station": {"position": [1.0, 2.0]}}, MESH_STARTS),
+        ({"base_station": {"position": [1.0, "y", 0.0]}}, MESH_STARTS),
+    ],
+    ids=["negative", "nan", "cap_alone", "base_station_robot", "short", "text"],
+)
+def test_mesh_config_rejects_invalid_values(mesh, starts):
+    from mesh_config import mesh_config
+
+    with pytest.raises(ValueError):
+        mesh_config({"simulation": {"mesh": mesh}}, starts)
+
+
+@pytest.mark.parametrize("range_m", [0.00001, 12.345678901])
+def test_mesh_range_survives_xml_serialization(tmp_path, cfg, range_m):
+    """range_m is written exactly, not with the 4-decimal coordinate format:
+    a small accepted range must not reach the medium as 0."""
+    config = yaml.safe_load(yaml.safe_dump(cfg))
+    config["simulation"] = {"mesh": {"range_m": range_m}}
+    path = tmp_path / "range.yaml"
+    path.write_text(yaml.safe_dump(config))
+    medium = ElementTree.fromstring(mas.generate_argos_xml(path)).find(
+        "media/mesh_medium"
+    )
+    assert float(medium.get("range_m")) == range_m

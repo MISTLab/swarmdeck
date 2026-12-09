@@ -245,3 +245,14 @@ test('the 2D raster and the 3D decal place overlays with the same rigid transfor
   const identity = decalPose({ width: 2, height: 4, resolution: 0.5, origin: { x: -1, y: 1 } });
   assert.deepEqual(identity, { width: 1, height: 2, x: -0.5, y: 2, yaw: 0 });
 });
+
+test('pad no-go circles follow the raster frame, retaining metric radius', () => {
+  const robot = { robot_id: 'r0', pose: {x: 0, y: 0, yaw: 0}, planned_path: [],
+    navigation_transform: {x: 0, y: 0, yaw: 0},
+    pad_exclusions: [{drone_id: 'd', x: 1, y: 0, z: 0, radius_m: 2.4}]
+  } as RobotState;
+  const projected = projectRobotToRaster(robot, {r0: transform})!;
+  assert.ok(Math.abs(projected.pad_exclusions![0].x - 10) < 1e-9);
+  assert.ok(Math.abs(projected.pad_exclusions![0].y - 21) < 1e-9);
+  assert.equal(projected.pad_exclusions![0].radius_m, 2.4);
+});

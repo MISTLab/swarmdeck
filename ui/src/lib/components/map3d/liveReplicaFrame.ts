@@ -290,7 +290,8 @@ export async function postLiveReplicaGoal(
   displayedSolutionOrder: [number, number] | null,
   goal: { x: number; y: number; z: number; yaw: number },
   signal?: AbortSignal,
-  exploreIfUnknown = false
+  exploreIfUnknown = false,
+  exploreHere = false
 ): Promise<void> {
   const response = await fetch(`/api/autonomy/replicas/components/live/${encodeURIComponent(selection.sessionId)}/goal`, {
     method: 'POST',
@@ -301,11 +302,18 @@ export async function postLiveReplicaGoal(
       component_id: selection.componentId,
       solution_order: solutionOrder(displayedSolutionOrder, true),
       goal,
-      explore_if_unknown: exploreIfUnknown
+      explore_if_unknown: exploreIfUnknown,
+      // A drone's "Explore here"; ordinary goals keep their exact body.
+      ...(exploreHere ? { explore_here: true } : {})
     }),
     signal
   });
-  if (!response.ok) throw new LiveReplicaHttpError(response.status);
+  if (!response.ok) {
+    const body = await response.json().catch(() => null) as { detail?: unknown; error?: unknown } | null;
+    const reason = body?.detail ?? body?.error;
+    if (typeof reason === 'string') throw new Error(reason);
+    throw new LiveReplicaHttpError(response.status);
+  }
   const result = await response.json().catch(() => null) as { ok?: unknown } | null;
   if (!result || result.ok !== true) throw new Error('Live replica goal was not accepted');
 }

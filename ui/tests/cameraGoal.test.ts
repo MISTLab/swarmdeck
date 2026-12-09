@@ -1,7 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  CameraGoalRefusal,
   cameraGoalClick,
+  cameraTakesGoalClicks,
+  offersTakeoff,
   postCameraGoal,
   videoFramePoint,
   videoFrameRect,
@@ -102,4 +105,38 @@ test('a refused camera goal carries the server reason', async () => {
   await assert.rejects(postCameraGoal('robot_0', { u: 0.5, v: 0.5 }, false, fetchImpl), /No depth at that point/);
   const bare = (async () => new Response('gateway', { status: 504 })) as unknown as typeof fetch;
   await assert.rejects(postCameraGoal('robot_0', { u: 0.5, v: 0.5 }, false, bare), /camera goal 504/);
+});
+
+test("a drone's refused camera goal says why, with the server's reason", async () => {
+  for (const [reason, error] of [
+    ['no_height', 'No height at the click'],
+    ['too_close', 'Too close to what you clicked'],
+    ['no_safe_height', 'No safe height there'],
+    ['not_flying', 'Landed: take off first'],
+    ['busy', 'The drone is taking off']
+  ]) {
+    const fetchImpl = (async () =>
+      new Response(JSON.stringify({ error, reason }), { status: 422 })) as unknown as typeof fetch;
+    const refused = await postCameraGoal('robot_4', { u: 0.5, v: 0.5 }, false, fetchImpl).then(
+      () => null,
+      (caught: unknown) => caught
+    );
+    assert.ok(refused instanceof CameraGoalRefusal);
+    assert.equal(refused.message, error);
+    assert.equal(refused.reason, reason);
+  }
+});
+
+test('only a landed drone refusal offers a take-off', () => {
+  assert.equal(offersTakeoff(new CameraGoalRefusal('Landed: take off first', 'not_flying')), true);
+  assert.equal(offersTakeoff(new CameraGoalRefusal('The drone is landing', 'busy')), false);
+  assert.equal(offersTakeoff(new CameraGoalRefusal('No safe height there', 'no_safe_height')), false);
+  assert.equal(offersTakeoff(new Error('Landed: take off first')), false);
+  assert.equal(offersTakeoff(null), false);
+});
+
+test('the camera takes no goal click while an Explore here waits for a map click', () => {
+  assert.equal(cameraTakesGoalClicks(true, null), true);
+  assert.equal(cameraTakesGoalClicks(true, 'robot_4'), false);
+  assert.equal(cameraTakesGoalClicks(false, null), false);
 });

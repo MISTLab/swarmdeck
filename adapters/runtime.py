@@ -55,7 +55,10 @@ TRANSPORT_DEFAULTS: dict[str, Any] = {
     # Per platform in the robot's config. A limit of 0 disables it.
     "tilt_limit_deg": 25.0,
     "tilt_terminal_deg": 30.0,
-    "tilt_rise_deg": 10.0,
+    # Off unless a platform sets it: a Bunker's tracks pivot over a ramp's
+    # crest 14 degrees in 0.2 s, and the rule then fenced the ramp off as a
+    # tip (2026-10-21 trials). The limits still stop a robot climbing a wall.
+    "tilt_rise_deg": 0.0,
     "tilt_rise_window_s": 3.0,
     "tilt_rise_min_progress_m": 0.1,
     "rates": {
@@ -188,12 +191,15 @@ class AdapterHelloMixin:
 
     def hello(self) -> dict[str, Any]:
         cfg = getattr(self, "cfg", {}) or {}
+        capabilities = list(self.capabilities())
+        if getattr(self, "_pad_exclusions_ready", False):
+            capabilities.append("pad_exclusions")
         return hello_message(
             robot_id=self.id,
             robot_type=str(cfg.get("robot_type", "unknown")),
             adapter=self.adapter_name,
             ros=str(cfg.get("ros_distro", "")),
-            capabilities=list(self.capabilities()),
+            capabilities=capabilities,
             footprint_radius=float(cfg.get("footprint_radius", 0.3)),
             footprint=cfg.get("footprint"),
             coordinate_frame=self.coordinate_frame,
@@ -806,6 +812,20 @@ class AdapterTelemetryMixin:
             "t_mono": round(time.monotonic() - self.t0, 4),
             "pose": self.map_pose(),
             "home_pose": getattr(self, "_home_pose", None),
+            "home_connectivity": (
+                self._mapping_authority.home_connectivity.status()
+                if getattr(
+                    getattr(self, "_mapping_authority", None), "home_connectivity", None
+                )
+                else None
+            ),
+            "coverage_attempts": (
+                self._mapping_authority.coverage_exchange.status()
+                if getattr(
+                    getattr(self, "_mapping_authority", None), "coverage_exchange", None
+                )
+                else None
+            ),
             "battery": self.battery,
             "mode": (
                 "explore"
@@ -818,6 +838,10 @@ class AdapterTelemetryMixin:
             "exploration_reason": getattr(
                 getattr(self, "exploration", None), "reason", None
             ),
+            "pad_retrying": getattr(
+                getattr(self, "exploration", None), "pad_retrying", False
+            )
+            is True,
             # The waypoint being explored toward, while the planner cannot route to it.
             "exploration_goal": getattr(
                 getattr(self, "goal_exploration", None), "display_goal", None

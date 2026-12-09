@@ -13,7 +13,7 @@ from launch.event_handlers import OnProcessExit
 from launch.events import Shutdown
 
 MOLA_MAP_RESOLUTION_M = 0.2
-# GridGraphLocal resolution in mgg_argos/config/bistro.yaml.
+# GridGraphLocal resolution in mgg_ros/config/bistro.yaml.
 LATTICE_RESOLUTION_M = 0.5
 MAX_INITIAL_GROUND_REACH_M = 5.0
 # MGG's global space, in each robot's odom frame. It keeps exploration from
@@ -37,26 +37,67 @@ TERRAIN_LIMITS = {
     "spot": {"max_inclination_deg": 30.0, "tilt_deg": 25.0, "step_m": 0.25},
 }
 # Maximum rise between neighbouring support cells, not plane residual
-# (0 disables it). Spot: below its 0.30 m leg step; it keeps a smooth 15
-# degree ramp (0.054 m per 0.2 m cell) and 99.4 % of the mapped SubT ramps'
-# edges. The Scout's and the Bunker's are off: no value both rejects the SubT
-# gate's rubble toe (0.115 m) and keeps the SubT ramps, whose mapped cells
-# step 0.14-0.16 m. A replay of the saved ramp grids kept only 73-91 % of the
-# ramps' edges for a Bunker at 0.12 m, and far fewer for a Scout at 0.075 m.
-# Both rely on the clearance preference at narrow passages instead.
-MAX_FOOTPRINT_CELL_RISE_M = {"scout_mini": 0.0, "bunker": 0.0, "spot": 0.25}
+# (0 disables it). A robot never drives over a rise it cannot climb: two
+# neighbouring 0.2 m map cells under a Bunker or a Scout Mini may differ by no
+# more than its steepest grade (max_inclination) rises over a cell plus the
+# step its body climbs (RobotSpec.max_step_height): 0.2 tan 27 + 0.05 =
+# 0.152 m for both. The rock a Scout drove onto and tipped to 55 degrees in
+# fleet6-integ4-r1 rose 0.13-0.21 m over the floor on MGG's map, its edge
+# cells 0.15-0.16 m over their neighbours on the tip spot, and 0.18-0.21 m
+# over 0.4 m, which the step-and-grade rule (0.4 tan 27 = 0.204 m) admits.
+# On the recorded maps of the SubT ramp, rubble, uncertified and crosswise
+# spots a Bunker is refused no more cycles than without it (lane
+# fleettip-20261118); its standing tilt (20 degrees) would leave 0.123 m,
+# which refused it 222 more cycles at the ramp foot. Spot
+# keeps its own, below its 0.30 m leg step: it keeps a smooth 15 degree ramp
+# (0.054 m per 0.2 m cell) and 99.4 % of the mapped SubT ramps' edges.
+LEGGED_CELL_RISE_M = {"spot": 0.25}
+
+
+def max_footprint_cell_rise_m(platform, spec):
+    if platform in LEGGED_CELL_RISE_M:
+        return LEGGED_CELL_RISE_M[platform]
+    grade = math.radians(TERRAIN_LIMITS[platform]["max_inclination_deg"])
+    return MOLA_MAP_RESOLUTION_M * math.tan(grade) + spec.max_step_height
+
+
+# MGG reads ground from 0.2 m voxels, so a rise under this is the map's own
+# quantisation: its step tolerance, and the lift of its collision sweep over
+# the floor (bistro.yaml, max_ground_height), follow the map and not what a
+# platform climbs. A Bunker's or a Scout's 0.05 m climb limit
+# (RobotSpec.max_step_height) is held per map cell by the cell rise above
+# (Nav2's RPP does not check collisions: MGG certifies the path).
+# Spot's step is higher than the tolerance, and is what it plans with.
+MAP_STEP_TOLERANCE_M = 0.15
 # Extra room a path end keeps from any wall. MGG already keeps a ground
 # robot's path end its turning radius 0.5*hypot(L, W) plus 0.05 m from walls,
 # and adds this margin on top. Every platform takes MGG's default.
 VIEWPOINT_CLEARANCE_MARGIN_M = {"scout_mini": 0.1, "bunker": 0.1, "spot": 0.1}
-# A boxed-in robot may back straight out, and back out of a narrow endpoint
-# to a refuge (MGG's reverse exit, and objective DEPARTURE_FIRST legs). The
-# operator approved Spot, Bunker and Scout; each reverses through the sim
-# Nav2 DWB (min_vel_x -0.15 in swarmdeck_nav nav2_params.yaml). A leg ends
-# within its xy_goal_tolerance (0.25 m), inside MGG's reach_distance (0.3 m).
+# MGG's local planner may back a boxed-in robot out to turning room. The
+# operator approved Spot, Bunker and Scout; each backs out along a path MGG
+# marks reverse through the sim Nav2 RPP FollowReversePath (swarmdeck_nav
+# nav2_params_v2.yaml).
 DEPARTURE_REVERSE_ALLOWED = {"scout_mini": True, "bunker": True, "spot": True}
-# Longest validated reverse exit to turning room, m: MGG's default.
-REVERSE_EXIT_MAX_LENGTH_M = 6.0
+# The speed MGG costs a robot's fleet bids at (PlanningParams.v_max; bids are
+# time since drone scout Task 17, and MGG refuses a planner without one). Only
+# bids read it. Every simulated ground platform follows MGG's paths through the
+# sim Nav2 RPP, desired_linear_vel 1.5 m/s (swarmdeck_nav nav2_params_v2.yaml).
+GROUND_CRUISE_MPS = {"scout_mini": 1.5, "bunker": 1.5, "spot": 1.5}
+# bistro.yaml's vertical link window (0.15 m beyond 1 m of home) is a ground
+# robot's "another floor" rule: it refuses a drone's every climb (drone scout
+# Task 17 C). Past edge_length_max it is inert; collision checks remain.
+AERIAL_NEAREST_RANGE_Z_M = 100.0
+# The v2 drone's viewpoint selector (exploration v2 phase 1b): its rolling
+# window, x/y/z in m, on 0.2 m voxels, recentred vertically on the drone.
+SELECTOR_WINDOW_SIZE_M = [20.0, 20.0, 8.0]
+SELECTOR_RESOLUTION_M = 0.2
+# The selector retires a goal for a continuation only within this much
+# beyond the adapter's lookahead, where the adapter asks for it.
+SELECTOR_HANDOVER_MARGIN_M = 0.5
+
+
+GROUND_GAIN_ANGULAR_RESOLUTION_DEG = 7.5
+GROUND_GAIN_MAX_RANGE_M = 10.0
 
 
 def simulation_sensor_overrides(lidar):
@@ -65,6 +106,57 @@ def simulation_sensor_overrides(lidar):
     return {
         "SensorParams.VLP16.fov": [2.0 * math.pi, 2.0 * lidar.vfov],
         "SensorParams.VLP16.rotations": [0.0, 0.0, 0.0],
+    }
+
+
+def aerial_overrides(spec, drone, sensor_overrides, bounds_min, bounds_max):
+    """MGG's aerial mode for a drone: 3D exploration paths, none of the
+    ground-only checks (terrain, turn room, departures, unobserved ground).
+    `drone` is the session's DroneConfig, as the adapter resolves it: MGG's
+    home for a drone that starts landed is its take-off height over the
+    pad, where the take-off climbs to and Return Home flies back to.
+    """
+    return {
+        "RobotParams.type": "kAerialRobot",
+        "PlanningParams.v_max": spec.flight.cruise_mps,
+        "PlanningParams.v_homing_max": spec.flight.cruise_mps,
+        "PlanningParams.yaw_rate_max": spec.flight.max_yaw_rate_rps,
+        "PlanningParams.nearest_range_z": AERIAL_NEAREST_RANGE_Z_M,
+        "aerial_home_height_m": drone.takeoff_height_m,
+        "SensorParams.VLP16.center_offset": [spec.lidar_x, 0.0, spec.lidar_z],
+        **sensor_overrides,
+        "BoundedSpaceParams.Global.min_val": bounds_min,
+        "BoundedSpaceParams.Global.max_val": bounds_max,
+    }
+
+
+def viewpoint_selector_overrides(drone, max_yaw_rate_rps):
+    """The v2 drone planner's viewpoint_selector.* parameters for `drone`,
+    the session's DroneConfig. Goals keep base_link inside the height band
+    over the ground, less the scouting margins (the adapter's band clamp),
+    and DWELL_CLEARANCE_M from walls. Flight time is scored at the cruise
+    speed and `max_yaw_rate_rps`, the platform's yaw-rate limit."""
+    from adapters.drone_config import DWELL_CLEARANCE_M, SCOUT_BAND_MARGIN_M
+    from adapters.ego_route import lookahead_distance_m
+
+    low, high = drone.height_band_m
+    base = drone.base_height_m
+    handover = lookahead_distance_m(drone.cruise_mps) + SELECTOR_HANDOVER_MARGIN_M
+    return {
+        "viewpoint_selector.window_size_m": list(SELECTOR_WINDOW_SIZE_M),
+        "viewpoint_selector.resolution": SELECTOR_RESOLUTION_M,
+        "viewpoint_selector.follow_vertical": True,
+        "viewpoint_selector.band_low_m": low + base + SCOUT_BAND_MARGIN_M,
+        "viewpoint_selector.band_high_m": high + base - SCOUT_BAND_MARGIN_M,
+        "viewpoint_selector.dwell_clearance_m": DWELL_CLEARANCE_M,
+        "viewpoint_selector.allow_transit_viewpoints": True,
+        "viewpoint_selector.allow_vertical_viewpoints": True,
+        "viewpoint_selector.handover_distance_m": handover,
+        # Goals shorter than the braking distance keep the drone braking and
+        # accelerating; prefer ones at least 7 m away to sustain cruise speed.
+        "viewpoint_selector.min_goal_distance_m": max(handover, 7.0),
+        "viewpoint_selector.v_max_mps": drone.cruise_mps,
+        "viewpoint_selector.yaw_rate_max_rps": max_yaw_rate_rps,
     }
 
 
@@ -144,10 +236,11 @@ def generate_launch_description():
     spec.loader.exec_module(module)
     sys.path.insert(0, "/app/swarmdeck_ros/src")
     sys.path.insert(0, "/app/adapters/protocol")
+    sys.path.insert(0, str(here.resolve().parents[1]))
+    from adapters.drone_config import DroneConfig, mgg_aerial_box_side_m
     from swarmdeck_sim.scenario.spawn_fleet import (
-        MGG_PEER_BODY_RADIUS_M,
         MGG_SIZE_EXTENSION_M,
-        lidar_spec,
+        robot_lidar_spec,
         robot_types,
         robot_spec,
     )
@@ -155,44 +248,66 @@ def generate_launch_description():
     with open(os.environ.get("SWARMDECK_CONFIG", "/app/configs/4robot.yaml")) as stream:
         config = yaml.safe_load(stream)
     fleet = config["fleet"]
-    count = int(os.environ.get("SWARMDECK_ROBOT_COUNT") or fleet.get("robot_count", 4))
+    count = int(os.environ.get("SWARMDECK_ROBOT_COUNT") or fleet["robot_count"])
     prefix = simulation_robot_prefix(fleet)
     platforms = robot_types(fleet, count, prefix)
-    lidar = lidar_spec(fleet)
-    sensor_overrides = simulation_sensor_overrides(lidar)
     nodes = []
-    params = "/opt/mgg/ros2/src/mgg_argos/config/bistro.yaml"
+    params = "/opt/mgg/ros2/src/mgg_ros/config/bistro.yaml"
     names = [f"{prefix}{i}" for i in range(len(platforms))]
     robot_poses = simulation_robot_poses()
+    # Ground planners ignore frontiers owned by aerial peers (lane
+    # mgg-frontier): MGG's wire robot_id is the fleet index + 1.
+    aerial_ids = [
+        i + 1
+        for i, platform in enumerate(platforms)
+        if robot_spec(platform).flight is not None
+    ]
     for i, platform in enumerate(platforms):
         robot = names[i]
         selected = os.environ.get("SWARMDECK_MGG_ROBOT")
         if selected and robot != selected:
             continue
         spec = robot_spec(platform)
-        initial_ground_reach = mola_initial_ground_reach(spec, lidar)
+        lidar = robot_lidar_spec(fleet, spec)
+        sensor_overrides = simulation_sensor_overrides(lidar)
         bounds_min, bounds_max = global_bounds(config, robot)
-        terrain = TERRAIN_LIMITS[platform]
-        nodes += module.robot_nodes(
-            robot,
-            f"{robot}/odom",
-            f"/{robot}/odom",
-            f"/{robot}/tf",
-            f"/{robot}/tf_static",
-            params,
-            True,
-            i + 1,
-            [spec.length, spec.width, 2 * spec.base_height],
-            {
+        size = [spec.length, spec.width, 2 * spec.base_height]
+        size_extension = MGG_SIZE_EXTENSION_M
+        aerial_local_planner = False
+        if spec.flight is not None:
+            drone = DroneConfig.from_session(
+                fleet, spec.flight, spec.footprint_radius, spec.base_height
+            )
+            overrides = aerial_overrides(
+                spec, drone, sensor_overrides, bounds_min, bounds_max
+            )
+            aerial_local_planner = drone.planner == "mgg"
+            overrides.update(
+                viewpoint_selector_overrides(drone, spec.flight.max_yaw_rate_rps)
+            )
+            # The one clearance budget (adapters/drone_config.py, lane
+            # drone-door): the square the footprint circumscribes, with no
+            # extension on top; MGG sweeps it exactly on its map's grid.
+            side = mgg_aerial_box_side_m(
+                drone.footprint_radius_m, MOLA_MAP_RESOLUTION_M
+            )
+            size = [side, side, 2 * spec.base_height]
+            size_extension = 0.0
+        else:
+            initial_ground_reach = mola_initial_ground_reach(spec, lidar)
+            terrain = TERRAIN_LIMITS[platform]
+            overrides = {
                 "SensorParams.VLP16.center_offset": [spec.lidar_x, 0.0, spec.lidar_z],
                 # Gain rays start at the lidar, this high over the ground
                 # under each viewpoint.
                 "SensorParams.VLP16.mount_height": spec.base_height + spec.lidar_z,
                 **sensor_overrides,
                 "PlanningParams.max_ground_height": spec.base_height
-                + spec.max_step_height
+                + max(spec.max_step_height, MAP_STEP_TOLERANCE_M)
                 + 0.175,
-                "PlanningParams.max_step_height": spec.max_step_height,
+                "PlanningParams.max_step_height": max(
+                    spec.max_step_height, MAP_STEP_TOLERANCE_M
+                ),
                 "PlanningParams.edge_length_max": initial_ground_reach,
                 # The lidar's ground blind radius: the root may hang that far
                 # from the first supported vertex at a standing start.
@@ -207,23 +322,47 @@ def generate_launch_description():
                 ),
                 "PlanningParams.max_footprint_tilt": math.radians(terrain["tilt_deg"]),
                 "PlanningParams.max_footprint_step": terrain["step_m"],
-                "PlanningParams.max_footprint_cell_rise": MAX_FOOTPRINT_CELL_RISE_M[
-                    platform
-                ],
+                "PlanningParams.max_footprint_cell_rise": max_footprint_cell_rise_m(
+                    platform, spec
+                ),
                 "PlanningParams.viewpoint_clearance_margin": (
                     VIEWPOINT_CLEARANCE_MARGIN_M[platform]
                 ),
                 "PlanningParams.departure_reverse_allowed": DEPARTURE_REVERSE_ALLOWED[
                     platform
                 ],
-                "PlanningParams.reverse_exit_max_length": REVERSE_EXIT_MAX_LENGTH_M,
-                # The peer clearance the adapter's peer separation monitor
-                # derives its stopping gap from (spawn_fleet.MGG_PEER_*).
-                "peer_body_radius_m": MGG_PEER_BODY_RADIUS_M,
-                "RobotParams.size_extension": [MGG_SIZE_EXTENSION_M] * 3,
-            },
+                "PlanningParams.v_max": GROUND_CRUISE_MPS[platform],
+                # The sparse ground gain model qualified in lane mgg-frontier
+                # (7.5 degrees / 10 m); the real sensor geometry is unchanged.
+                "PlanningParams.ground_gain_angular_resolution_deg": (
+                    GROUND_GAIN_ANGULAR_RESOLUTION_DEG
+                ),
+                "PlanningParams.ground_gain_max_range": GROUND_GAIN_MAX_RANGE_M,
+            }
+            if aerial_ids:
+                overrides["aerial_peer_robot_ids"] = aerial_ids
+        # The peer clearance, on every planner: a drone's MGG keeps its routes
+        # from the peer bodies it is handed as a ground robot's does. The
+        # adapter's peer separation monitor derives a ground robot's stopping
+        # gap from it (spawn_fleet.MGG_PEER_*).
+        overrides["RobotParams.coverage_type"] = module.coverage_type_for_platform(
+            platform
+        )
+        overrides["RobotParams.size_extension"] = [size_extension] * 3
+        nodes += module.robot_nodes(
+            robot,
+            f"{robot}/odom",
+            f"/{robot}/odom",
+            f"/{robot}/tf",
+            f"/{robot}/tf_static",
+            params,
+            True,
+            i + 1,
+            size,
+            overrides,
             peers=[name for name in names if name != robot],
             robot_poses=robot_poses,
+            aerial_local_planner=aerial_local_planner,
         )
     if not nodes:
         raise ValueError("SWARMDECK_MGG_ROBOT is not in the simulation fleet")

@@ -21,8 +21,11 @@
     hlsCameraUrl,
     type CameraStreamAttempt
   } from '$lib/video/cameraStream';
+  import { droneGoalRefusal } from '$lib/components/fleet/flightStatus';
   import {
     cameraGoalClick,
+    cameraTakesGoalClicks,
+    offersTakeoff,
     postCameraGoal,
     videoFramePoint,
     videoFrameRect,
@@ -246,16 +249,30 @@
   const canCameraGoal = (id: string) => fleet.can(id, 'project_pixel') && fleet.can(id, 'plan_objective');
   // A boolean, so 5 Hz telemetry does not re-run the arming effect below.
   const cameraGoalReady = $derived(Boolean(activeId && canCameraGoal(activeId)));
-  const cameraGoalArmed = $derived(navigation.goalMode && cameraGoalReady && streamState === 'live');
+  const cameraGoalArmed = $derived(
+    cameraTakesGoalClicks(navigation.goalMode, navigation.exploreHereRobot) && cameraGoalReady && streamState === 'live'
+  );
+  // An armed "Explore here" is sent by a map click only; the camera says so.
+  const exploreHereWaiting = $derived(
+    navigation.goalMode && navigation.exploreHereRobot !== null && streamState === 'live'
+  );
   // Re-arm well inside the adapter's 60 s idle timeout while goal mode stays on.
   const CAMERA_GOAL_REARM_MS = 20_000;
 
   const cameraGoal: CameraGoalHost = {
-    goalMode: () => navigation.goalMode && streamState === 'live',
+    goalMode: () => cameraTakesGoalClicks(navigation.goalMode, navigation.exploreHereRobot) && streamState === 'live',
     robotId: () => activeId,
     canCameraGoal,
-    sendGoal: (id, point) => postCameraGoal(id, point, navigation.exploreIfUnknown),
-    goalRefused: (id, reason) =>
+    sendGoal: (id, point) => {
+      // The same take-off-first check as the map; the drone re-checks it.
+      const refusal = droneGoalRefusal(fleet.get(id));
+      if (refusal) {
+        actions.offerTakeoff(id, refusal);
+        return Promise.reject(new Error(refusal));
+      }
+      return postCameraGoal(id, point, navigation.exploreIfUnknown);
+    },
+    goalRefused: (id, reason) => {
       session.addAlert({
         id: `camera_goal_${id}`,
         level: 'warn',
@@ -264,7 +281,10 @@
         message: `Goal on the camera refused: ${reason instanceof Error ? reason.message : String(reason)}`,
         t_wall: Date.now() / 1000,
         acknowledged: false
-      }),
+      });
+      // The drone says it is landed, whatever the UI last heard: offer to launch it.
+      if (offersTakeoff(reason)) actions.offerTakeoff(id, (reason as Error).message, true);
+    },
     cancelGoalMode: () => navigation.cancelGoalMode()
   };
 
@@ -294,7 +314,8 @@
 
   $effect(() => {
     const id = activeId;
-    if (!id || !navigation.goalMode || !cameraGoalReady) return;
+    // No depth is kept ready while an "Explore here" waits for a map click.
+    if (!id || !cameraTakesGoalClicks(navigation.goalMode, navigation.exploreHereRobot) || !cameraGoalReady) return;
     untrack(() => actions.armCameraGoal(id, true));
     const rearm = window.setInterval(() => actions.armCameraGoal(id, true), CAMERA_GOAL_REARM_MS);
     return () => {
@@ -655,7 +676,15 @@
       {/each}
     </div>
 
-    {#if cameraGoalArmed}
+    {#if exploreHereWaiting}
+      <div
+        class="pointer-events-none absolute left-1/2 top-1.5 z-30 -translate-x-1/2 whitespace-nowrap rounded-[--radius-control]
+               border border-white/10 bg-black/65 px-2 py-0.5 text-[10px] font-medium text-white/90 backdrop-blur-md"
+      >
+        <Crosshair class="mr-1 inline h-3 w-3" />
+        Explore here: click a point on the 2D or 3D map · Esc to cancel
+      </div>
+    {:else if cameraGoalArmed}
       <div
         class="pointer-events-none absolute left-1/2 top-1.5 z-30 -translate-x-1/2 whitespace-nowrap rounded-[--radius-control]
                border border-white/10 bg-black/65 px-2 py-0.5 text-[10px] font-medium text-white/90 backdrop-blur-md"

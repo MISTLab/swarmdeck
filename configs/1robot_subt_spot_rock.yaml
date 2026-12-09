@@ -1,0 +1,54 @@
+# One Bunker in the SubT Finals world, driven to where single-robot runs
+# stalled for minutes (tools/subt_spot_bench.py).
+# The rock field in the north-south tunnel at x = 162, whose 2 m gap
+# between rock clusters runs from y = -49 to -47. Baseline-r3 stood here for
+# 263 s, level (z -4.80), facing north (yaw 100 deg), and tilttrap-r2 152 s.
+# "beyond" is the east-west tunnel at y = -41, past the rocks.
+# Start: 6.7 m south of the stall, facing north, on level floor 2.5 m from
+# the walls (ground-truth floor + 0.15 m). The bench drives the robot to
+# "hazard" (the stalled robot's x, y, yaw) with a Navigate goal and sends
+# Explore when it arrives, so the spot is measured with a built local map.
+# (Spawning on the stall pose measured a cold start; spawning before it
+# without the drive-in, the robot explored away and never reached it.)
+name: 1robot_subt_spot_rock
+seed: 20260801
+world: subt_finals
+
+fleet:
+  robot_count: 1
+  robot_prefix: robot_
+  robot_type: bunker
+  floodlight: true
+  odometry: fast_livo2
+  lidar:
+    profile: os1_32
+
+map:
+  start_poses:
+    robot_0: {x: 162.0, y: -54.0, z: -4.85, yaw: 1.5707963268}
+
+# tools/subt_spot_bench.py: the drive-in goal and stall point, and a point past it.
+spot:
+  hazard: {x: 162.53, y: -47.34, yaw: 1.7453}
+  beyond: {x: 162.0, y: -41.0}
+
+alerts:
+  unattended_threshold_s: 45
+  nav_failure: true
+  adapter_disconnect: true
+
+video:
+  width: 640
+  height: 480
+  fps: 15
+
+recording:
+  enabled: true
+  output_dir: sessions
+
+simulation:
+  # C8 spelling; the mesh medium reads it as unlimited range, no bandwidth cap.
+  mesh:
+    range: unlimited
+    cap_bandwidth: false
+    base_station: {position: [-18.0, 0.0, 0.15]}

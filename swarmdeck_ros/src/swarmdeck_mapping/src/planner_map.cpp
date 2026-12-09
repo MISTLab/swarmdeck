@@ -87,11 +87,19 @@ struct RayCandidate
   std::size_t additions{};
 };
 
+// Depth may clear previously unknown space, but may never retire an occupied
+// endpoint (including another depth endpoint). Lidar retirement is unchanged.
+bool isDepth(const std::string& id)
+{
+  return id.size() >= 6 && id.compare(id.size() - 6, 6, "/depth") == 0;
+}
+
 struct RayFrame
 {
   Point3d origin;
   std::uint64_t observed_at_ns{};
   std::vector<RayCandidate> candidates;
+  bool depth{};
 };
 
 /**
@@ -294,12 +302,125 @@ struct NativePlannerAccumulator::Impl
     Matrix4 pose;
     PointXYZ low, high;
   };
+  // Sorted records of one tile, as the snapshot assembles them.
+  struct TileSnapshot
+  {
+    std::vector<PlannerVoxel> occupied;
+    std::vector<PlannerVoxel> free;  // including retired voxels
+    std::vector<PlannerSurfaceSample> surfaces;
+    std::size_t retired_count{};
+  };
+  // Evidence of kTileColumns x kTileColumns voxel columns (12.8 m at 0.2 m).
+  // Copies of an accumulator share tiles; a tile is cloned before an
+  // accumulator sharing it mutates it, so copying an accumulator and
+  // snapshotting it cost what the generation changed, not the whole map.
+  static constexpr std::int64_t kTileColumns = 64;
+  struct TileKey
+  {
+    std::int64_t x{};
+    std::int64_t y{};
+    friend bool operator==(const TileKey& lhs, const TileKey& rhs)
+    {
+      return lhs.x == rhs.x && lhs.y == rhs.y;
+    }
+  };
+  struct TileKeyHash
+  {
+    std::size_t operator()(const TileKey& key) const noexcept
+    {
+      return VoxelHash{}({key.x, key.y, 0});
+    }
+  };
+  struct Tile
+  {
+    std::unordered_map<PlannerVoxel, Evidence, VoxelHash> occupied;
+    std::unordered_set<PlannerVoxel, VoxelHash> free;
+    // The tile's records while it is unmutated. Snapshots of accumulators
+    // sharing the tile may fill it concurrently, hence the atomic access.
+    mutable std::shared_ptr<const TileSnapshot> cache;
+    Tile() = default;
+    // A clone is about to be mutated: it starts without the cache.
+    Tile(const Tile& other) : occupied(other.occupied), free(other.free) {}
+    Tile& operator=(const Tile&) = delete;
+  };
   PlannerGridLimits limits;
-  std::unordered_map<PlannerVoxel, Evidence, VoxelHash> occupied;
-  std::unordered_set<PlannerVoxel, VoxelHash> free;
+  std::unordered_map<TileKey, std::shared_ptr<Tile>, TileKeyHash> tiles;
+  // Totals over all tiles, for the budgets and `residentUnits`.
+  std::size_t occupied_count{}, free_count{};
   std::unordered_map<std::string, CarvedKeyframe> carved;
   std::size_t samples{}, source_points{}, steps{}, qualified{};
   std::uint64_t newest{};
+
+  static TileKey tileOf(const PlannerVoxel& voxel)
+  {
+    const auto floorDiv = [](const std::int64_t value) {
+      auto quotient = value / kTileColumns;
+      if (value % kTileColumns < 0) --quotient;
+      return quotient;
+    };
+    return {floorDiv(voxel.x), floorDiv(voxel.y)};
+  }
+
+  const Tile* find(const TileKey& key) const
+  {
+    const auto found = tiles.find(key);
+    return found == tiles.end() ? nullptr : found->second.get();
+  }
+
+  // The tile at `key` for mutation: created if absent, cloned if another
+  // accumulator shares it, and without its cached snapshot either way.
+  Tile& writable(const TileKey& key)
+  {
+    auto& slot = tiles[key];
+    if (!slot)
+      slot = std::make_shared<Tile>();
+    else if (slot.use_count() > 1)
+      slot = std::make_shared<Tile>(*slot);
+    else
+      std::atomic_store(&slot->cache, std::shared_ptr<const TileSnapshot>{});
+    return *slot;
+  }
+
+  // Per-voxel product rules over one tile, cached until the tile mutates.
+  std::shared_ptr<const TileSnapshot> tileSnapshot(const Tile& tile) const
+  {
+    if (auto cached = std::atomic_load(&tile.cache)) return cached;
+    auto part = std::make_shared<TileSnapshot>();
+    part->occupied.reserve(tile.occupied.size());
+    part->free.assign(tile.free.begin(), tile.free.end());
+    for (const auto& [voxel, evidence] : tile.occupied)
+    {
+      const bool two = evidence.low != evidence.visibility.highest_endpoint_z;
+      if (evidence.visibility.clearing_traversals >= limits.min_clearing_traversals)
+      {
+        part->free.push_back(voxel);
+        part->retired_count += two ? 2 : 1;
+        continue;
+      }
+      part->occupied.push_back(voxel);
+      part->surfaces.push_back({voxel.x,voxel.y,evidence.low});
+      if (two) part->surfaces.push_back({voxel.x,voxel.y,evidence.visibility.highest_endpoint_z});
+    }
+    std::sort(part->occupied.begin(), part->occupied.end());
+    std::sort(part->free.begin(), part->free.end());
+    std::sort(part->surfaces.begin(), part->surfaces.end());
+    std::shared_ptr<const TileSnapshot> result = std::move(part);
+    std::atomic_store(&tile.cache, result);
+    return result;
+  }
+
+  // Appends the run of `records` from `from` whose x is `x`; returns its end.
+  template <typename Record>
+  static std::size_t appendRun(
+      const std::vector<Record>& records, const std::size_t from, const std::int64_t x,
+      std::vector<Record>& output)
+  {
+    auto to = from;
+    while (to < records.size() && records[to].x == x) ++to;
+    output.insert(output.end(), records.begin() + static_cast<std::ptrdiff_t>(from),
+                  records.begin() + static_cast<std::ptrdiff_t>(to));
+    return to;
+  }
 
   static Point3d point(const Matrix4& m, const PointXYZ& p)
   {
@@ -326,7 +447,7 @@ NativePlannerAccumulator::NativePlannerAccumulator(const NativePlannerAccumulato
 NativePlannerAccumulator::~NativePlannerAccumulator() = default;
 std::size_t NativePlannerAccumulator::residentUnits() const
 {
-  return impl_->occupied.size() + impl_->free.size() + impl_->samples;
+  return impl_->occupied_count + impl_->free_count + impl_->samples;
 }
 std::uint64_t NativePlannerAccumulator::newestStamp() const { return impl_->newest; }
 
@@ -350,11 +471,21 @@ void NativePlannerAccumulator::endpoints(const SubmapInput& frame)
     }
   state.carved[frame.external_id] = carved;
   std::size_t index = 0;
+  // Consecutive endpoints mostly share a tile; it stays writable meanwhile.
+  Impl::Tile* tile = nullptr;
+  Impl::TileKey tile_key{};
   for (const auto& local : frame.points_local)
   {
     const auto p = Impl::point(frame.T_component_submap, local);
     const auto voxel = voxelFor(p, state.limits.resolution_m);
-    auto [it, inserted] = state.occupied.try_emplace(voxel);
+    const auto key = Impl::tileOf(voxel);
+    if (!tile || !(key == tile_key))
+    {
+      tile = &state.writable(key);
+      tile_key = key;
+    }
+    auto [it, inserted] = tile->occupied.try_emplace(voxel);
+    if (inserted) ++state.occupied_count;
     auto& evidence = it->second;
     const auto before = inserted ? 0U :
         (evidence.low == evidence.visibility.highest_endpoint_z ? 1U : 2U);
@@ -367,9 +498,9 @@ void NativePlannerAccumulator::endpoints(const SubmapInput& frame)
       evidence.visibility.clearing_traversals = 0;
     }
     state.samples += (evidence.low == evidence.visibility.highest_endpoint_z ? 1U : 2U) - before;
-    state.free.erase(voxel);
+    if (tile->free.erase(voxel) != 0) --state.free_count;
     if (state.samples > state.limits.max_points ||
-        state.occupied.size() + state.free.size() > state.limits.max_voxels)
+        state.occupied_count + state.free_count > state.limits.max_voxels)
       throw std::runtime_error("planner materialized evidence budget exceeded");
     if ((++index & 4095U) == 0) checkTime(started, state.limits);
   }
@@ -412,6 +543,10 @@ void NativePlannerAccumulator::rays(const SubmapInput& frame, std::size_t work_b
     return std::tie(a.additions,a.bin.azimuth,a.bin.elevation) <
            std::tie(b.additions,b.bin.azimuth,b.bin.elevation);
   });
+  // The tile of the voxel the ray is in, while the ray stays in that tile.
+  const Impl::Tile* tile = nullptr;
+  Impl::TileKey tile_key{};
+  bool have_tile = false;
   for (const auto& ray : rays)
   {
     if (ray.additions > work_budget) break;
@@ -419,9 +554,10 @@ void NativePlannerAccumulator::rays(const SubmapInput& frame, std::size_t work_b
     state.steps += ray.additions;
     PlannerVoxel previous{};
     bool have_previous = false, counted = false;
-    // Rays add no endpoints, so a voxel is looked up once on entry and its
-    // iterator stays valid while the ray's steps remain in it.
-    auto found = state.occupied.end();
+    // Rays add no endpoints, so a voxel's evidence is looked up once on entry
+    // and stays valid while the ray's steps remain in it, until a clearing
+    // count clones its tile and takes it again in the clone.
+    const Impl::Evidence* found = nullptr;
     for (std::size_t step = 1; step <= ray.additions; ++step)
     {
       const double t = static_cast<double>(step) / (ray.additions + 1);
@@ -432,23 +568,47 @@ void NativePlannerAccumulator::rays(const SubmapInput& frame, std::size_t work_b
       if (!have_previous || !(previous == voxel))
       {
         previous = voxel; have_previous = true; counted = false;
-        found = state.occupied.find(voxel);
-        if (found == state.occupied.end())
+        const auto key = Impl::tileOf(voxel);
+        if (!have_tile || !(key == tile_key))
         {
-          state.free.insert(voxel);
-          if (state.occupied.size() + state.free.size() > state.limits.max_voxels)
+          tile = state.find(key);
+          tile_key = key;
+          have_tile = true;
+        }
+        found = nullptr;
+        if (tile)
+        {
+          const auto entry = tile->occupied.find(voxel);
+          if (entry != tile->occupied.end()) found = &entry->second;
+        }
+        if (!found)
+        {
+          if (!tile || tile->free.count(voxel) == 0)
+          {
+            auto& owned = state.writable(key);
+            owned.free.insert(voxel);
+            tile = &owned;
+            ++state.free_count;
+          }
+          if (state.occupied_count + state.free_count > state.limits.max_voxels)
             throw std::runtime_error("planner materialized voxel budget exceeded");
         }
       }
-      if (found != state.occupied.end())
+      if (found)
       {
-        auto& evidence = found->second.visibility;
-        if (!counted && frame.observed_at_ns > evidence.newest_endpoint_ns &&
+        const auto& evidence = found->visibility;
+        if (!isDepth(frame.external_id) && !counted && frame.observed_at_ns > evidence.newest_endpoint_ns &&
             sample.z <= evidence.highest_endpoint_z + state.limits.clearing_height_tolerance_m)
         {
           counted = true;
           if (evidence.clearing_traversals < state.limits.min_clearing_traversals)
-            ++evidence.clearing_traversals;
+          {
+            auto& owned = state.writable(tile_key);
+            tile = &owned;
+            auto& mutable_evidence = owned.occupied.find(voxel)->second;
+            ++mutable_evidence.visibility.clearing_traversals;
+            found = &mutable_evidence;
+          }
         }
       }
       if ((step & 4095U) == 0) checkTime(started, state.limits);
@@ -528,23 +688,47 @@ std::shared_ptr<const NativePlannerGrid> NativePlannerAccumulator::snapshot(
   result->point_count = state.samples; result->ray_steps = state.steps;
   result->source_point_count = state.source_points;
   result->qualified_ray_keyframes = state.qualified;
-  result->free.assign(state.free.begin(), state.free.end());
-  for (const auto& [voxel, evidence] : state.occupied)
+  // Tiles in (tile x, tile y) order, each with its sorted records; unmutated
+  // tiles reuse the records they cached for an earlier snapshot.
+  std::vector<std::pair<Impl::TileKey, std::shared_ptr<const Impl::TileSnapshot>>> parts;
+  parts.reserve(state.tiles.size());
+  std::size_t occupied = 0, free = 0, surfaces = 0;
+  for (const auto& [key, tile] : state.tiles)
   {
-    const bool two = evidence.low != evidence.visibility.highest_endpoint_z;
-    if (evidence.visibility.clearing_traversals >= state.limits.min_clearing_traversals)
-    {
-      result->free.push_back(voxel);
-      result->retired_count += two ? 2 : 1;
-      continue;
-    }
-    result->occupied.push_back(voxel);
-    result->surfaces.push_back({voxel.x,voxel.y,evidence.low});
-    if (two) result->surfaces.push_back({voxel.x,voxel.y,evidence.visibility.highest_endpoint_z});
+    auto part = state.tileSnapshot(*tile);
+    occupied += part->occupied.size();
+    free += part->free.size();
+    surfaces += part->surfaces.size();
+    result->retired_count += part->retired_count;
+    parts.emplace_back(key, std::move(part));
   }
-  std::sort(result->occupied.begin(), result->occupied.end());
-  std::sort(result->free.begin(), result->free.end());
-  std::sort(result->surfaces.begin(), result->surfaces.end());
+  std::sort(parts.begin(), parts.end(), [](const auto& lhs, const auto& rhs) {
+    return std::tie(lhs.first.x, lhs.first.y) < std::tie(rhs.first.x, rhs.first.y);
+  });
+  result->occupied.reserve(occupied);
+  result->free.reserve(free);
+  result->surfaces.reserve(surfaces);
+  // Global (x, y, z) order without a global sort: a strip of tiles sharing
+  // tile x spans kTileColumns values of x, and each x's records come from the
+  // strip's tiles in ascending tile y, a contiguous run in each tile.
+  std::vector<std::array<std::size_t, 3>> cursors;
+  for (std::size_t begin = 0; begin < parts.size();)
+  {
+    auto end = begin;
+    while (end < parts.size() && parts[end].first.x == parts[begin].first.x) ++end;
+    cursors.assign(end - begin, {0, 0, 0});
+    const auto first_x = parts[begin].first.x * Impl::kTileColumns;
+    for (std::int64_t offset = 0; offset < Impl::kTileColumns; ++offset)
+      for (auto index = begin; index < end; ++index)
+      {
+        const auto& part = *parts[index].second;
+        auto& cursor = cursors[index - begin];
+        cursor[0] = Impl::appendRun(part.occupied, cursor[0], first_x + offset, result->occupied);
+        cursor[1] = Impl::appendRun(part.free, cursor[1], first_x + offset, result->free);
+        cursor[2] = Impl::appendRun(part.surfaces, cursor[2], first_x + offset, result->surfaces);
+      }
+    begin = end;
+  }
   return result;
 }
 
@@ -643,7 +827,7 @@ std::shared_ptr<const NativePlannerGrid> buildNativePlannerGrid(
       if ((index & 4095U) == 0) checkTime(started, limits);
     }
 
-    RayFrame frame{origin, keyframe.observed_at_ns, {}};
+    RayFrame frame{origin, keyframe.observed_at_ns, {}, isDepth(keyframe.external_id)};
     frame.candidates.reserve(representatives.size());
     for (const auto& item : representatives)
     {
@@ -746,7 +930,7 @@ std::shared_ptr<const NativePlannerGrid> buildNativePlannerGrid(
           // nothing either: it passed over them, not through them (the road
           // case in the retirement note below), so it neither counts nor
           // frees the voxel.
-          if (found != occupied.end() && !counted &&
+          if (!frame.depth && found != occupied.end() && !counted &&
               frame.observed_at_ns > found->second.newest_endpoint_ns &&
               sample.z <= found->second.highest_endpoint_z +
                               limits.clearing_height_tolerance_m)

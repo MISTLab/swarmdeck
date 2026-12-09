@@ -1,4 +1,5 @@
-"""Fleet terrain trips; each adapter projects shared discs into its own MGG frame."""
+"""Fleet terrain trips; each ground robot's adapter projects the shared discs
+into its own MGG frame. A drone's planner gets none."""
 
 import json
 import math
@@ -12,18 +13,21 @@ from adapters.mapping_authority import (
     planning_frame,
     shared_subscription,
 )
+from adapters.local_motion_fence import ros_clock_seconds
 from adapters.peer_coordination import deployment_transform
+from adapters.seen_clock import SeenClock
+from adapters.wedge_sites import AERIAL_ROBOT_TYPES
 
+# A zone's life, in the simulated seconds the adapter saw pass (SeenClock on
+# the node clock): counted in wall seconds, a run paced at 0.6 kept it 360
+# simulated seconds (fleet6-integ7-r2 robot_1's trip zone, sim 626 to 986).
+# Zones are sent with the seconds they have left, and every adapter counts
+# them down on its own clock.
 TTL_S = 600.0
 # A trip within this distance (metres, 3-D, in the shared frame) of an active
 # zone from any robot adds none: run 9 added a copy of (16.49, -62.04) on every
 # re-alert of a robot still tilted in place.
 DUPLICATE_ZONE_M = 1.0
-# Where the zone's centre goes: this far ahead of the base along its heading,
-# where the rock the robot tipped on lies, rather than under the robot, whose
-# own way out (backing off) then departs outward. Adapters set it from the
-# platform (``trip_zone_ahead_m``, half the robot's length in simulation).
-DEFAULT_TRIP_ZONE_AHEAD_M = 0.5
 # How near a published centre the robot counts as inside a zone: MGG's
 # no_go_radius_m (1.5 m, pinned in deploy/mgg/robot.launch.py) plus the
 # largest simulated planning footprint's half-diagonal (Bunker, 1.073 m x
@@ -39,8 +43,7 @@ def shared_terrain_exclusions(bridge, config=None):
 
     Exploration and the objective planner share it, so a trip is published
     once, on one set of topics. ``config`` is the exploration config, which
-    carries ``trip_zone_ahead_m`` and the deployment start pose; it defaults
-    to the bridge's.
+    carries the deployment start pose; it defaults to the bridge's.
     """
     existing = getattr(bridge, "_terrain_exclusions", None)
     if isinstance(existing, TerrainExclusions):
@@ -60,17 +63,11 @@ class TerrainExclusions:
         self.bridge = bridge
         self.frame = planning_frame(bridge)
         self.authority = get_mapping_authority(bridge)
+        from adapters.pad_exclusions import PadExclusions
+
+        self.pads = PadExclusions(bridge, self.frame, self.authority)
         self.deployment_from_map = deployment_transform(
             config.get("deployment_start_pose")
-        )
-        try:
-            ahead = float(config.get("trip_zone_ahead_m", DEFAULT_TRIP_ZONE_AHEAD_M))
-        except (TypeError, ValueError):
-            ahead = DEFAULT_TRIP_ZONE_AHEAD_M
-        self.trip_zone_ahead_m = (
-            ahead
-            if math.isfinite(ahead) and 0.0 <= ahead <= 5.0
-            else DEFAULT_TRIP_ZONE_AHEAD_M
         )
         try:
             reach = float(config.get("no_go_reach_m", DEFAULT_NO_GO_REACH_M))
@@ -80,7 +77,7 @@ class TerrainExclusions:
             reach if math.isfinite(reach) and reach > 0.0 else DEFAULT_NO_GO_REACH_M
         )
         self.pose_type, self.array_type, self.string_type = Pose, PoseArray, String
-        self.clock, self.wall_clock = time.monotonic, time.time
+        self.seen = SeenClock()
         self.sources = {}
         self.projected = {}
         self.local = []
@@ -101,6 +98,8 @@ class TerrainExclusions:
         self.subscription = shared_subscription(
             bridge.node, String, "/swarmdeck/terrain_exclusions", self.receive, qos
         )
+
+        bridge._pad_exclusions_ready = True
 
     def _transform(self):
         raw = self.authority.current()
@@ -133,8 +132,8 @@ class TerrainExclusions:
 
         ``pose`` is the trip pose in ``self.frame`` when the caller captured
         it (before a tilt retreat moved the robot); otherwise the robot's
-        pose now. The centre is ``trip_zone_ahead_m`` ahead of the base along
-        its heading (under the base when the pose has no heading). A trip
+        pose now. The centre is under the base, so every way out departs it
+        outward, back over driven ground included. A trip
         within DUPLICATE_ZONE_M of an active zone adds none; that nearest
         zone then stands for it. ``last_trip_zone`` names the zone standing
         for this trip, in the planning frame.
@@ -152,10 +151,6 @@ class TerrainExclusions:
             return False
         raw, frame, transform = context
         x, y = float(pose["x"]), float(pose["y"])
-        yaw = pose.get("yaw")
-        if yaw is not None and math.isfinite(float(yaw)):
-            x += self.trip_zone_ahead_m * math.cos(float(yaw))
-            y += self.trip_zone_ahead_m * math.sin(float(yaw))
         center = transform @ np.array([x, y, pose["z"], 1.0])
         if not np.all(np.isfinite(center)):
             self._warn("nonfinite trip position")
@@ -170,12 +165,18 @@ class TerrainExclusions:
             {
                 "frame": frame,
                 "center": center[:3].tolist(),
-                "expires": self.wall_clock() + TTL_S,
+                "expires": self.now() + TTL_S,
             }
         )
         self._publish_local(raw)
         self.tick()
         return True
+
+    def receive_pads(self, message):
+        self.pads.receive(message)
+
+    def robot_inside_pad(self):
+        return self.pads.robot_inside()
 
     def robot_inside_zone(self):
         """Whether the robot stands within reach of a zone published to MGG.
@@ -189,10 +190,27 @@ class TerrainExclusions:
             x, y = float(pose["x"]), float(pose["y"])
         except (KeyError, TypeError, ValueError):
             return False
-        return any(
+        return self.robot_inside_pad() or any(
             math.hypot(x - cx, y - cy) <= self.no_go_reach_m
             for cx, cy, _ in self.last_projection or ()
         )
+
+    def own_zone_expiries(self, x, y):
+        """Seen simulated seconds left on each of this robot's own zones in force that
+        (x, y), planning frame, stands within ``no_go_reach_m`` of."""
+        context = self._transform()
+        if context is None:
+            return []
+        _raw, frame, transform = context
+        now = self.now()
+        expiries = []
+        for zone in self.local:
+            if zone["frame"] != frame or zone["expires"] <= now:
+                continue
+            centre = np.linalg.solve(transform, np.array([*zone["center"], 1.0]))
+            if math.hypot(x - centre[0], y - centre[1]) <= self.no_go_reach_m:
+                expiries.append(zone["expires"] - now)
+        return expiries
 
     def _near_active_zone(self, frame, center):
         """Whether an active zone in ``frame``, from any robot, is that near."""
@@ -200,11 +218,11 @@ class TerrainExclusions:
 
     def _nearest_active_zone(self, frame, center):
         """The nearest active centre in ``frame`` within DUPLICATE_ZONE_M, or None."""
-        now, wall = self.clock(), self.wall_clock()
+        now = self.now()
         candidates = [
             z["center"]
             for z in self.local
-            if z["frame"] == frame and z["expires"] > wall
+            if z["frame"] == frame and z["expires"] > now
         ]
         for mission, zones in self.sources.values():
             if mission == self.mission:
@@ -218,11 +236,20 @@ class TerrainExclusions:
         ]
         return min(near)[1] if near else None
 
+    def now(self):
+        """Seen simulated seconds (the node clock; monotonic without one)."""
+        clock = ros_clock_seconds(self.bridge.node)
+        return self.seen.read(time.monotonic() if clock is None else clock)
+
     def _publish_local(self, raw):
+        now = self.now()
         payload = {
             "mission_id": raw["mission_id"],
             "robot_id": self.bridge.id,
-            "zones": self.local,
+            "zones": [
+                {"frame": z["frame"], "center": z["center"], "ttl_s": z["expires"] - now}
+                for z in self.local
+            ],
         }
         message = self.string_type(data=json.dumps(payload, allow_nan=False))
         self.fleet_publisher.publish(message)
@@ -236,35 +263,45 @@ class TerrainExclusions:
             robot, mission = value["robot_id"], value["mission_id"]
             if not isinstance(robot, str) or not isinstance(mission, str):
                 return
+            # A zone already known keeps its expiry: a retained report
+            # replayed later must not restart its TTL.
+            known = {
+                (frame, center): expiry
+                for frame, center, expiry in self.sources.get(robot, (None, []))[1]
+            }
             zones = []
             for zone in value["zones"]:
                 center = tuple(float(v) for v in zone["center"])
-                expiry = float(zone["expires"])
+                ttl = float(zone["ttl_s"])
                 if len(center) != 3 or not all(
-                    math.isfinite(v) for v in (*center, expiry)
+                    math.isfinite(v) for v in (*center, ttl)
                 ):
                     return
                 frame = zone["frame"]
                 if not isinstance(frame, str):
                     return
-                remaining = min(TTL_S, expiry - self.wall_clock())
+                remaining = min(TTL_S, ttl)
                 if remaining > 0:
-                    zones.append((frame, center, self.clock() + remaining))
+                    expiry = self.now() + remaining
+                    zones.append(
+                        (frame, center, min(known.get((frame, center), expiry), expiry))
+                    )
             self.sources[robot] = (mission, zones)
             self.tick()
         except (KeyError, TypeError, ValueError, OverflowError):
             return
 
     def tick(self):
+        self.pads.tick()
         context = self._transform()
-        active_local = [z for z in self.local if z["expires"] > self.wall_clock()]
+        active_local = [z for z in self.local if z["expires"] > self.now()]
         if len(active_local) != len(self.local):
             self.local = active_local
             if context is not None:
                 self._publish_local(context[0])
         centers, projected_now = [], {}
         for robot, (mission, zones) in list(self.sources.items()):
-            zones = [z for z in zones if z[2] > self.clock()]
+            zones = [z for z in zones if z[2] > self.now()]
             if not zones or (
                 context is not None
                 and (
@@ -290,6 +327,13 @@ class TerrainExclusions:
                 centers.append(projected)
                 projected_now[key] = projected
         self.projected = projected_now
+        # Where a ground robot tipped is no obstacle to a drone flying over
+        # it. (A Scout Mini's trip 1.4 m from the drone's viewpoint refused
+        # the drone's every route to it, "route refused: no_go_zone" on 241
+        # planning cycles, and it stood 120 s: SubT, three ground robots and
+        # the drone, 2026-11-15.)
+        if getattr(self.bridge, "robot_type", None) in AERIAL_ROBOT_TYPES:
+            centers = []
         projection = tuple(sorted(centers))
         if projection == self.last_projection:
             return

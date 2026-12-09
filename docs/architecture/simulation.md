@@ -271,7 +271,7 @@ discards valid obstacle returns. These projections do not invent ground in
 the lidar's blind region; the planner still requires measured terrain support.
 
 `<ns>/nav_proximity_scan` also carries drop-offs. A return deeper below the
-support plane than `max(max_step_height, r * tan(max_slope))`, with `r` its
+support plane than `max(cliff_min_drop, r * tan(max_slope))`, with `r` its
 horizontal distance from `base_link`, becomes an obstacle at the range where
 its ray crosses that plane, so the costmap shows the edge rather than
 nothing (robot_2 drove off a 5 m ledge in the SubT finals world without
@@ -309,11 +309,31 @@ The band, not the rise rule, still marks an up-ramp seen from level ground
 where it rises 0.15 m above the robot's plane. The mark clears once the
 robot pitches onto the ramp.
 
+Nav2 follows paths in `<ns>/base_footprint`, the same kind of level frame:
+the body's XY and yaw, no Z, roll or pitch. RPP is planar. It transforms each
+path pose into its base frame and drops the height, so from the rolled
+`base_link` MGG's poses, 0.325 m over a Bunker's base, read as
+`sin(roll) x 0.325` to one side: 6 cm on the x = 62 tube's 11 degree cross
+slope. At the 0.3 m lookahead of a start from rest, that offset asked for a
+turn past the 0.6 rad/s cap, and backing out the body swung 10-15 degrees off
+its certified poses (2026-11-23; bench
+`swarmdeck_bringup/test/test_nav_reverse_side_slope.py`).
+
 The adapter's tilt guard (`adapters/tilt_guard.py`) fails a route recoverably
 past `tilt_limit_deg`: bounded replans, then blocked if movement keeps failing.
-Past `tilt_terminal_deg` it stops exploration immediately for the operator.
-The rising-tilt rule is unchanged: 10 degrees within 3 s without moving 0.1 m
-is recoverable. The guard watches active controller goals only.
+Past `tilt_terminal_deg` it stops exploration immediately for the operator:
+the session ends `blocked` with the guard's reason and is not begun again
+(`ContinuousExploration` begins a fresh local session 5 s after any other
+local failure; in `fleet6-integ4-r1` it did so for a Scout Mini standing at
+55 degrees, 57 times in 250 s, each session's first path cancelled at the
+guard's first look and logged as a trip). A route (Home, Navigate) asked of a
+ground robot already standing there is refused at once with the guard's tilt
+reason (`LocalPathExecutor.begin`).
+The rising-tilt rule (10 degrees within 3 s without moving 0.1 m, recoverable)
+is off unless a platform's config sets `tilt_rise_deg`, as the ROS hardware
+configs do: a Bunker's tracks pivot over a ramp's crest 14 degrees in 0.2 s,
+and the rule fenced the SubT down-ramp off as a tip (2026-10-21 trials). The
+guard watches active controller goals only.
 
 Simulation fleet defaults in `adapter_sim.build_bridges` are 25/30 degrees
 (recoverable/terminal) for Bunker and Scout Mini, and 35/40 for Spot, whose
@@ -335,18 +355,17 @@ On hardware, the shared default terminal remains 30 degrees. Setting only
 back to a terminal equal to the configured limit. Set both thresholds
 explicitly to avoid this warning and choose the intended recovery range.
 
-The simulation never arms its blind reverse wedge escape after a tilt failure,
-or while either roll or pitch exceeds 8 degrees. An escape armed level also
-stops if either axis crosses 8 degrees. Tilted controller failures (including
+The simulation drives no reverse of its own after a controller failure. A
+level stall is reported to MGG, which backs the robot out along its track
+([MGG exploration](../operations/mgg-exploration.md), "Not moving as
+commanded"); a recoverable tilt failure backs out as a tilt retreat. Tilted
+controller failures (including
 Nav2 error 104) use bounded replans instead, preserving the original reason.
 If a controller failure arrives at or beyond the enabled terminal threshold,
 the adapter reports a terminal-tilt failure and logs the original controller
 reason, even when that reason normally permits replanning. Terminal tilt and
 unknown controller ownership are never downgraded. Level
-controller failures retain their existing recovery policy. Hardware adapters
-have no equivalent blind reverse escape. A wedge-escape stall observed above
-10 degrees of combined tilt reports "traction loss on a slope", not a claim
-that the robot is against real geometry.
+controller failures retain their existing recovery policy.
 
 ## Developing against it
 
@@ -369,8 +388,11 @@ from `4robot.yaml`, which would drop the Spot and leave two Bunkers and a Scout
 Mini. The platforms differ in footprint and in mapping-lidar height, and a
 fleet of similar robots hides every problem that causes.
 
-**What drift odometry costs.** It perturbs ground-truth motion with Gaussian
-noise. It cannot slip a wheel against an obstacle, lose a scan to geometric
+**What drift odometry costs.** It dead-reckons ground-truth motion, exactly
+unless the scenario sets `simulation.odometry_drift_percent`, and then with a
+heading that wanders as a random walk of the stated size (0.2 in the fleet
+scenarios: about 0.2 % of the path at 400 m, as a real lidar-inertial
+odometry; `docs/operations/known-issues.md` has the measurement). It cannot slip a wheel against an obstacle, lose a scan to geometric
 degeneracy, or fail to converge, and those are the failures `swarmdeck-slam`
 exists to survive. A map made this way says the pipeline runs; it does not say
 the pipeline works. Use `make up-argos` before believing anything about mapping
@@ -439,8 +461,9 @@ of those raise, none appear in a log, and all three are obvious in a picture.
 
 The `argos` image builds it, from a pinned commit
 (`ARGOS_REF` in `Dockerfile.argos` and `docker-compose.yml`, currently
-`9e2826f0`: contact-driven ground-robot traction, Spot balance and native smooth stepping, robot-mounted headlights, the
-viewer flashlight and a 64 MiB Filament handle arena). Bump it deliberately and together with whatever in
+`90a4c804`: contact-driven ground-robot traction, Spot balance and native smooth stepping, robot-mounted headlights, the
+viewer flashlight, a 64 MiB Filament handle arena, the drone's flight limits and arming; changed roll/pitch dynamics with derivative
+on measured rate and 50/10 proportional/derivative gains). Bump it deliberately and together with whatever in
 `swarmdeck_sim` needs the newer simulator: a floating ref would mean the
 simulator changes under the stack with nothing in this repository recording
 that it did.

@@ -361,6 +361,16 @@ def test_job_publication_is_served_with_source_metadata_and_stale_rejection(
     corrupted = bytearray(original_artifact)
     corrupted[-1] ^= 1
     artifact_path.write_bytes(corrupted)
+    # Reproduce filesystems where corruption and immediate repair have the
+    # same stat key. A rejected checksum must be retried, not cached forever.
+    fixed_stat = artifact_path.stat()
+    original_stat_key = reconstruction_routes._stat_key
+    monkeypatch.setattr(
+        reconstruction_routes,
+        "_stat_key",
+        lambda path, stat: original_stat_key(path, fixed_stat),
+    )
+    reconstruction_routes._digest_for_key.cache_clear()
     assert asyncio.run(get_gaussians(request(status_query))).status_code == 409
     artifact_path.write_bytes(original_artifact)
 

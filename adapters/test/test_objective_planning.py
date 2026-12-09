@@ -67,7 +67,10 @@ def authority(revision=3, component="component-a"):
 
 
 def response_for(request, path=None, status=Response.SUCCEEDED, reason=""):
-    path = path or [pose(0, 0), pose(request.goal.position.x, request.goal.position.y)]
+    path = path or [
+        pose(0, 0, request.goal.position.z),
+        pose(request.goal.position.x, request.goal.position.y, request.goal.position.z),
+    ]
     return NS(
         status=status,
         component_id=request.component_id,
@@ -107,6 +110,11 @@ def rig(monkeypatch, responder, config=None):
     bridge.node.create_client.return_value = client
     bridge.node.get_clock().now().to_msg.return_value = NS(sec=12, nanosec=34)
     bridge.node.create_timer.return_value = Mock()
+    # The whole-route path is the drone's; these cases give it no flight hooks.
+    bridge.robot_type = "iridia_drone"
+    bridge.flight_home_goal = None
+    bridge.flight_navigate_goal = None
+    bridge.exploration_refusal = None
 
     def cancel_goal():
         with bridge._goal_lock:
@@ -206,6 +214,23 @@ def test_return_home_uses_authority_home_and_request_kind(monkeypatch):
     assert seen[0].objective == Request.RETURN_HOME
     assert seen[0].goal.position.x == -3.0
     assert seen[0].goal.position.y == 2.0
+
+
+def test_only_a_navigate_goal_goes_through_the_flight_navigate_hook(monkeypatch):
+    seen = []
+    bridge, planner, client = rig(monkeypatch, lambda request: response_for(request))
+    planner.authority_reader = NS(current=authority_with_home)
+
+    def hook(goal):
+        seen.append(dict(goal))
+        return {**goal, "z": 1.5}
+
+    bridge.flight_navigate_goal = hook
+    assert planner.navigate({"x": 1, "y": 1, "z": 0.2})
+    assert [goal["z"] for goal in seen] == [0.2]
+    assert client.call_async.call_args.args[0].goal.position.z == 1.5
+    assert planner.return_home()
+    assert len(seen) == 1
 
 
 def test_stale_identity_replans_with_latest_authority(monkeypatch):
@@ -796,6 +821,102 @@ def test_probe_rejects_unresolvable_requested_goal_without_mgg_call(monkeypatch)
     assert reason and probe is None
     client.call_async.assert_not_called()
     bridge.follow_path.assert_not_called()
+
+
+def test_the_route_home_is_probed_without_driving(monkeypatch):
+    seen = []
+
+    def respond(request):
+        seen.append(request)
+        return response_for(request, [pose(0, 0), pose(1.5, 0), pose(3.0, 0)])
+
+    bridge, planner, _client = rig(monkeypatch, respond)
+    planner.home = {"x": 3.0, "y": 0.0}
+    outcome, reason, plan = planner.probe_home_route()
+    assert outcome == "ready" and reason == ""
+    assert seen[0].objective == Request.RETURN_HOME
+    assert [(p.x, p.y) for p in plan.poses][-1] == (3.0, 0.0)
+    bridge.follow_path.assert_not_called()
+
+
+def test_no_home_means_no_probe(monkeypatch):
+    bridge, planner, client = rig(monkeypatch, response_for)
+    planner.home = None
+    outcome, _reason, plan = planner.probe_home_route()
+    assert outcome == "failed" and plan is None
+    client.call_async.assert_not_called()
+
+
+def drone_home(goal):
+    """A drone's home goal: its pad, at take-off height (Task 15 fix round 3)."""
+    return {**goal, "z": 1.32}
+
+
+def home_authority():
+    current = authority()
+    current["home"] = {
+        "keyframe_id": "home",
+        "T_navigation_home": [
+            [1.0, 0.0, 0.0, -3.0],
+            [0.0, 1.0, 0.0, 2.0],
+            [0.0, 0.0, 1.0, 0.06],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+    }
+    return current
+
+
+def test_a_drone_flies_home_to_its_pad_at_take_off_height(monkeypatch):
+    seen = []
+    bridge, planner, _ = rig(
+        monkeypatch, lambda request: (seen.append(request) or response_for(request))
+    )
+    bridge.flight_home_goal = drone_home
+    current = home_authority()
+    planner.authority_reader = NS(current=lambda: current)
+    assert planner.return_home()
+    goal = seen[0].goal.position
+    assert (goal.x, goal.y, goal.z) == (-3.0, 2.0, 1.32)
+
+
+def test_a_drones_home_route_is_probed_at_take_off_height(monkeypatch):
+    seen = []
+    bridge, planner, _ = rig(
+        monkeypatch, lambda request: (seen.append(request) or response_for(request))
+    )
+    bridge.flight_home_goal = drone_home
+    current = home_authority()
+    planner.authority_reader = NS(current=lambda: current)
+    outcome, _reason, _plan = planner.probe_home_route()
+    assert outcome == "ready"
+    goal = seen[0].goal.position
+    assert (goal.x, goal.y, goal.z) == (-3.0, 2.0, 1.32)
+    # Without an authority home, the configured home is lifted as well.
+    planner.authority_reader = NS(current=lambda: authority())
+    planner.home = {"x": 3.0, "y": 0.0}
+    planner.probe_home_route()
+    assert (seen[1].goal.position.x, seen[1].goal.position.z) == (3.0, 1.32)
+
+
+def test_a_drones_home_stays_lifted_when_the_authority_goes_stale(monkeypatch):
+    calls = []
+    current = [home_authority()]
+
+    def respond(request):
+        calls.append(request)
+        if len(calls) == 1:
+            current[0] = {**home_authority(), "mapping_graph_revision": 4}
+            stale = response_for(request)
+            stale.status = Response.STALE_REVISION
+            return stale
+        return response_for(request)
+
+    bridge, planner, _ = rig(monkeypatch, respond)
+    bridge.flight_home_goal = drone_home
+    planner.authority_reader = NS(current=lambda: current[0])
+    assert planner.return_home()
+    assert [c.mapping_graph_revision for c in calls] == [3, 4]
+    assert [c.goal.position.z for c in calls] == [1.32, 1.32]
 
 
 # PlanObjective.Response.DEPARTURE_FIRST. The fake Response above lacks the
@@ -1621,3 +1742,260 @@ def test_objective_peer_stop_obeys_quiet_unknown_goal_latch(
         assert client.call_async.call_count == 2
         assert bridge.follow_path.call_count == 2
         assert planner.global_display_plan() is not None
+
+
+def test_v2_objective_uses_follow_route_not_legacy_departure(monkeypatch):
+    bridge, planner, client = rig(monkeypatch, lambda req: response_for(req))
+    bridge.cfg = {}
+    bridge.robot_type = "bunker"
+    executor = Mock()
+    executor.begin.return_value = "fresh-session"
+    monkeypatch.setattr("adapters.local_execution.local_executor", lambda b: executor)
+    claim = planner.claim_objective("navigate", {"x": 12.0, "y": 0.0})
+    assert planner.execute_claimed(claim)
+    client.call_async.assert_not_called()
+    bridge.follow_path.assert_not_called()
+    assert executor.begin.call_args.args == ("FOLLOW_ROUTE", claim.generation)
+    assert executor.begin.call_args.kwargs["goal"]["frame_id"] == planner.frame
+    assert executor.begin.call_args.kwargs["tolerance_m"] > 0
+    assert not planner.execute_claimed(claim)
+
+
+@pytest.mark.parametrize("objective", ["navigate", "return_home"])
+def test_an_mgg_planned_drones_objectives_follow_local_paths(monkeypatch, objective):
+    from types import SimpleNamespace
+
+    bridge, planner, client = rig(monkeypatch, lambda req: response_for(req))
+    bridge.cfg = {}
+    bridge.robot_type = "drone"
+    bridge.flight_config = SimpleNamespace(planner="mgg")
+    executor = Mock()
+    executor.begin.return_value = "fresh-session"
+    monkeypatch.setattr("adapters.local_execution.local_executor", lambda b: executor)
+    claim = planner.claim_objective(objective, {"x": 12.0, "y": 0.0})
+    assert planner.execute_claimed(claim)
+    client.call_async.assert_not_called()
+    bridge.follow_path.assert_not_called()
+    assert executor.begin.call_args.args == ("FOLLOW_ROUTE", claim.generation)
+
+
+@pytest.mark.parametrize("tolerance", [float("nan"), float("inf"), -1, "bad"])
+def test_v2_invalid_tolerance_fails_claim_without_raising(monkeypatch, tolerance):
+    bridge, planner, _ = rig(monkeypatch, lambda req: response_for(req))
+    bridge.cfg = {}
+    bridge.robot_type = "bunker"
+    executor = Mock()
+    # Use the real begin's validation, not Mock's acceptance of NaN.
+    executor.begin.side_effect = ValueError("invalid goal tolerance")
+    monkeypatch.setattr("adapters.local_execution.local_executor", lambda b: executor)
+    claim = planner.claim_objective(
+        "navigate", {"x": 12.0, "y": 0.0, "tolerance_m": tolerance}
+    )
+    assert not planner.execute_claimed(claim)
+    assert bridge.nav_status == "failed"
+    assert "tolerance" in planner._nav_failure_reason
+    executor.begin.assert_not_called()
+
+
+def test_v2_goal_tolerance_comes_from_planning_config(monkeypatch):
+    bridge, _, _ = rig(monkeypatch, lambda req: response_for(req))
+    bridge.cfg = {}
+    bridge.robot_type = "bunker"
+    planner = MggObjectivePlanning(bridge, {"goal_tolerance_m": 0.15})
+    executor = Mock()
+    executor.begin.return_value = "session"
+    monkeypatch.setattr("adapters.local_execution.local_executor", lambda b: executor)
+    assert planner.execute_claimed(
+        planner.claim_objective("navigate", {"x": 12.0, "y": 0.0})
+    )
+    assert executor.begin.call_args.kwargs["tolerance_m"] == 0.15
+
+
+def test_aerial_home_continues_more_than_two_legs_without_false_arrival(monkeypatch):
+    calls = []
+
+    def answer(request):
+        calls.append(request)
+        step = len(calls)
+        return response_for(
+            request,
+            [pose(step - 1, 0, 2), pose(step, 0, 2)],
+            status=6 if step < 4 else Response.SUCCEEDED,
+        )
+
+    bridge, planner, _ = rig(monkeypatch, answer)
+    bridge.flight_home_goal = lambda goal: goal
+    bridge.map_pose.return_value = dict(x=0, y=0, z=2)
+    assert planner.return_home(dict(x=4, y=0, z=2))
+    generation = bridge._goal_generation
+    for step in range(1, 4):
+        bridge.map_pose.return_value = dict(x=step, y=0, z=2)
+        bridge.nav_status = "succeeded"
+        assert (
+            planner.decorate_state(dict(nav_status="succeeded"))["nav_status"]
+            == "active"
+        )
+        planner.tick()
+        join_recovery(planner)
+        assert bridge._goal_generation == generation
+    assert len(calls) == 4
+    assert planner._departure_legs == 0
+    bridge.nav_status = "succeeded"
+    planner.tick()
+    assert (
+        planner.decorate_state(dict(nav_status="succeeded"))["nav_status"]
+        == "succeeded"
+    )
+    planner._continuation_deadline = 0
+    planner.tick()
+    assert bridge.nav_status == "succeeded"
+
+
+@pytest.mark.parametrize("problem", ["ground", "altitude", "unchanged", "deadline"])
+def test_aerial_home_continuation_rejects_invalid_execution_evidence(
+    monkeypatch, problem
+):
+    bridge, planner, _ = rig(
+        monkeypatch,
+        lambda request: response_for(request, [pose(0, 0, 2), pose(1, 0, 2)], status=6),
+    )
+    bridge.flight_home_goal = None if problem == "ground" else lambda goal: goal
+    bridge.map_pose.return_value = dict(x=0, y=0, z=2 if problem != "altitude" else 3)
+    accepted = planner.return_home(dict(x=4, y=0, z=2))
+    if problem in {"ground", "altitude"}:
+        assert not accepted
+        bridge.follow_path.assert_not_called()
+        return
+    assert accepted
+    if problem == "deadline":
+        planner._continuation_deadline = 0
+        planner.tick()
+        assert bridge.nav_status == "failed"
+        assert (
+            "deadline"
+            in planner.decorate_state(dict(nav_status="failed"))["nav_failure_reason"]
+        )
+    else:
+        planner._last_continuation_endpoint = (1, 0, 2)
+        outcome, reason, _ = planner._call_once(
+            "return_home", dict(x=4, y=0, z=2), bridge._goal_generation
+        )
+        assert outcome == "failed" and "repeats" in reason
+
+
+def test_aerial_home_final_route_cannot_finish_at_ground_level(monkeypatch):
+    bridge, planner, _ = rig(
+        monkeypatch,
+        lambda request: response_for(request, [pose(0, 0, 2), pose(4, 0, 0)]),
+    )
+    bridge.flight_home_goal = lambda goal: goal
+    assert not planner.return_home(dict(x=4, y=0, z=2))
+    bridge.follow_path.assert_not_called()
+
+
+def test_aerial_home_continuation_keeps_authority_and_cancel_fences(monkeypatch):
+    bridge, planner, client = rig(
+        monkeypatch,
+        lambda request: response_for(request, [pose(0, 0, 2), pose(1, 0, 2)], status=6),
+    )
+    bridge.flight_home_goal = lambda goal: goal
+    bridge.map_pose.return_value = dict(x=0, y=0, z=2)
+    assert planner.return_home(dict(x=4, y=0, z=2))
+    generation = bridge._goal_generation
+
+    def stale(request):
+        result = response_for(request, [pose(0, 0, 2), pose(1, 0, 2)], status=6)
+        result.geometry_revision = "b" * 64
+        return result
+
+    client.call_async.side_effect = lambda request: completed(stale(request))
+    outcome, _, _ = planner._call_once("return_home", dict(x=4, y=0, z=2), generation)
+    assert outcome == "stale"
+    bridge.cancel_goal()
+    bridge.nav_status = "succeeded"
+    before = bridge.follow_path.call_count
+    planner.tick()
+    assert bridge.follow_path.call_count == before
+
+
+@pytest.mark.parametrize("estimate", [float("nan"), float("inf"), -1, 0.5, True])
+def test_home_continuation_rejects_invalid_or_short_energy_estimate(
+    monkeypatch, estimate
+):
+    def answer(request):
+        response = response_for(request, [pose(0, 0, 2), pose(1, 0, 2)], status=6)
+        response.home_route_length_available = True
+        response.estimated_home_route_length_m = estimate
+        return response
+
+    bridge, planner, _ = rig(monkeypatch, answer)
+    bridge.flight_home_goal = lambda goal: goal
+    bridge.map_pose.return_value = dict(x=0, y=0, z=2)
+    assert not planner.return_home(dict(x=4, y=0, z=2))
+    bridge.follow_path.assert_not_called()
+
+
+def test_home_probe_keeps_full_energy_estimate_distinct_from_executable_prefix(
+    monkeypatch,
+):
+    def answer(request):
+        response = response_for(request, [pose(0, 0, 2), pose(1, 0, 2)], status=6)
+        response.home_route_length_available = True
+        response.estimated_home_route_length_m = 40.0
+        return response
+
+    bridge, planner, _ = rig(monkeypatch, answer)
+    bridge.flight_home_goal = lambda goal: goal
+    bridge.map_pose.return_value = dict(x=0, y=0, z=2)
+    planner.home = dict(x=4, y=0, z=2)
+    outcome, _, plan = planner.probe_home_route()
+    assert outcome == "continuation"
+    assert plan.objective_continuation
+    assert plan.poses[-1].x == 1
+    assert plan.estimated_home_route_length_m == 40
+    bridge.follow_path.assert_not_called()
+
+
+def test_a_ground_robot_going_home_follows_the_home_keyframe(monkeypatch):
+    """fleet6-base-r1 (2026-11-14): loop closures on the way back moved the
+    home keyframe up to 0.7 m in the planning frame; the robots drove to where
+    it had been at the command."""
+    current = authority()
+
+    def home_at(x, y):
+        current["home"] = {
+            "keyframe_id": "home",
+            "T_navigation_home": [
+                [1.0, 0.0, 0.0, x],
+                [0.0, 1.0, 0.0, y],
+                [0.0, 0.0, 1.0, 0.1],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        }
+
+    home_at(0.0, 0.0)
+    bridge, planner, _ = rig(monkeypatch, lambda req: response_for(req))
+    bridge.cfg = {}
+    bridge.robot_type = "bunker"
+    planner.authority_reader = NS(current=lambda: current)
+    executor = Mock()
+    executor.begin.return_value = "session"
+    executor.retarget.return_value = True
+    monkeypatch.setattr("adapters.local_execution.local_executor", lambda b: executor)
+    assert planner.return_home()
+    assert executor.begin.call_args.kwargs["goal"]["x"] == 0.0
+    planner.tick()
+    home_at(0.05, 0.05)  # under HOME_MOVED_M: the goal stands
+    planner.tick()
+    executor.retarget.assert_not_called()
+    home_at(-0.7, 0.06)
+    planner.tick()
+    goal = executor.retarget.call_args.args[0]
+    assert (goal["x"], goal["y"], goal["frame_id"]) == (-0.7, 0.06, planner.frame)
+    planner.tick()  # sent once
+    assert executor.retarget.call_count == 1
+    # a Navigate goal is the operator's: it does not follow the keyframe
+    assert planner.navigate({"x": 12.0, "y": 0.0})
+    home_at(-2.0, 0.0)
+    planner.tick()
+    assert executor.retarget.call_count == 1

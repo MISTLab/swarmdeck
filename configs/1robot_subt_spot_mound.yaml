@@ -1,0 +1,56 @@
+# One Bunker in the SubT Finals world, driven to where single-robot runs
+# stalled for minutes (tools/subt_spot_bench.py).
+# The mound in the east-west tunnel at x = 307.5-310 (up to 0.7 m high),
+# passable only along its south face at y = -40.5 to -42. Robots tipped on
+# that face: stallfix-r1 ended on its side (roll 90 deg) for 253 s,
+# tilttrap-r1 rolled 37 deg for 332 s; tipfix-clear-r3 stood level here
+# (z -4.80) beside it, facing east along the passage; "beyond" is the
+# tunnel east of the mound.
+# Start: 6.7 m west of the mound, facing east, on level floor 2.9 m from
+# the walls (ground-truth floor + 0.15 m). The bench drives the robot to
+# "hazard" (the stalled robot's x, y, yaw) with a Navigate goal and sends
+# Explore when it arrives, so the spot is measured with a built local map.
+# (Spawning on the stall pose measured a cold start; spawning before it
+# without the drive-in, the robot explored away and never reached it.)
+name: 1robot_subt_spot_mound
+seed: 20260801
+world: subt_finals
+
+fleet:
+  robot_count: 1
+  robot_prefix: robot_
+  robot_type: bunker
+  floodlight: true
+  odometry: fast_livo2
+  lidar:
+    profile: os1_32
+
+map:
+  start_poses:
+    robot_0: {x: 303.0, y: -40.5, z: -4.85, yaw: 0.0}
+
+# tools/subt_spot_bench.py: the drive-in goal and stall point, and a point past it.
+spot:
+  hazard: {x: 309.0, y: -41.2, yaw: 0.0}
+  beyond: {x: 315.0, y: -40.0}
+
+alerts:
+  unattended_threshold_s: 45
+  nav_failure: true
+  adapter_disconnect: true
+
+video:
+  width: 640
+  height: 480
+  fps: 15
+
+recording:
+  enabled: true
+  output_dir: sessions
+
+simulation:
+  # C8 spelling; the mesh medium reads it as unlimited range, no bandwidth cap.
+  mesh:
+    range: unlimited
+    cap_bandwidth: false
+    base_station: {position: [-18.0, 0.0, 0.15]}

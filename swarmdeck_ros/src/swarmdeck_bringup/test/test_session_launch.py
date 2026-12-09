@@ -44,10 +44,20 @@ def test_static_mount_helper_resolves_through_an_existing_install_symlink(tmp_pa
 def test_session_passes_each_simulated_robot_geometry_to_nav2():
     source = LAUNCH.read_text()
 
-    assert '"robot_base_frame": f"{ns}/base_link"' in source
+    assert '"robot_base_frame": f"{ns}/base_footprint"' in source
     assert '"robot_radius": f"{robot.footprint_radius:.3f}"' in source
     assert '"footprint": robot.footprint' in source
     assert (
         '"inflation_radius": f"{robot.footprint_radius + INFLATION_MARGIN:.3f}"'
         in source
     )
+
+
+def test_drones_get_no_nav2_and_mgg_planned_ones_a_path_follower():
+    source = LAUNCH.read_text()
+    skip = "        if robot.flight is not None:\n"
+    assert skip in source
+    flight = source[source.index(skip) : source.index('"/launch/nav.launch.py"')]
+    assert "            continue\n" in flight
+    assert '.get("planner") == "mgg"' in flight
+    assert "drone_path_follower.py" in flight

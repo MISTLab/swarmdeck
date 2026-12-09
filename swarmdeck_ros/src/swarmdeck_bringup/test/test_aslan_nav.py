@@ -7,8 +7,6 @@ import yaml
 
 REPO = Path(__file__).resolve().parents[4]
 PARAMS = {
-    "botman": REPO / "swarmdeck_ros/src/swarmdeck_nav/config/botman_nav2_params.yaml",
-    "aslan": REPO / "swarmdeck_ros/src/swarmdeck_nav/config/botman_nav2_params.yaml",
     "asimov": REPO / "swarmdeck_ros/src/swarmdeck_nav/config/asimov_nav2_params.yaml",
 }
 
@@ -16,8 +14,6 @@ PARAMS = {
 # smoother must stay within those limits rather than relying on a downstream
 # clamp to make an unsafe command valid.
 PLATFORM_LIMITS = {
-    "botman": (0.40, 0.60),
-    "aslan": (0.40, 0.60),
     "asimov": (0.25, 0.30),
 }
 

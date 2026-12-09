@@ -206,6 +206,11 @@ def snapshot_values(authority):
     digest = authority["geometry_revision"]
     stamp = authority["map_source_stamp"]
     sec, nanosec = stamp["sec"], stamp["nanosec"]
+    xyz, q = _transform_fields(matrix)
+    return epoch, revision, digest, sec, nanosec, xyz, q
+
+
+def _transform_fields(matrix):
     r = matrix[:3, :3]
     # Choose the largest quaternion component to remain stable at 180 degrees.
     squared = (
@@ -232,7 +237,60 @@ def snapshot_values(authority):
         q[k] = (r[k, axis] + r[axis, k]) / denominator
         q[3] = (r[k, j] - r[j, k]) / denominator
     q /= np.linalg.norm(q)
-    return epoch, revision, digest, sec, nanosec, matrix[:3, 3], q
+    return matrix[:3, 3], q
+
+
+def deployment_from_component(authority, config):
+    """Place component evidence using an explicit surveyed XYZ navigation anchor.
+
+    The start pose places the navigation origin, not base_link. Local base
+    height stays in the observed coordinates and must not be added twice.
+    """
+    exploration = config.get("exploration") if isinstance(config, dict) else None
+    pose = (
+        exploration.get("deployment_start_pose")
+        if isinstance(exploration, dict)
+        else None
+    )
+    if not isinstance(pose, dict):
+        return None
+    try:
+        x, y, z = (float(pose[key]) for key in ("x", "y", "z"))
+        yaw = float(pose.get("yaw", 0.0))
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in (x, y, z, yaw)):
+        return None
+    c, s = math.cos(yaw), math.sin(yaw)
+    deployment_from_navigation = np.array(
+        [[c, -s, 0, x], [s, c, 0, y], [0, 0, 1, z], [0, 0, 0, 1]]
+    )
+    component_from_navigation = np.asarray(
+        validate_se3(authority["T_component_navigation"])
+    )
+    return deployment_from_navigation @ np.linalg.inv(component_from_navigation)
+
+
+def _solution_identity(authority):
+    if "solution_order" not in authority or "solution_origin" not in authority:
+        return None
+    clock, optimizer = authority["solution_order"]
+    origin = authority["solution_origin"]
+    if any(type(value) is not int for value in (clock, optimizer, origin)) or not (
+        0 <= clock < 2**64 and 0 <= optimizer < 2**63 and 0 <= origin < 2**63
+    ):
+        raise ValueError("Invalid full solution identity")
+    return clock, optimizer, origin
+
+
+def _set_transform(message, matrix):
+    xyz, q = _transform_fields(matrix)
+    message.translation.x, message.translation.y, message.translation.z = map(
+        float, xyz
+    )
+    message.rotation.x, message.rotation.y, message.rotation.z, message.rotation.w = (
+        map(float, q)
+    )
 
 
 class MappingAuthority:
@@ -266,6 +324,28 @@ class MappingAuthority:
         self.subscription = shared_subscription(
             bridge.node, String, f"/{bridge.id}/map_authority", self.receive, 5
         )
+        from adapters.home_connectivity import HomeConnectivity
+
+        self.home_connectivity = HomeConnectivity(self)
+        try:
+            from rclpy.qos import QoSProfile, DurabilityPolicy
+
+            home_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        except ImportError:
+            home_qos = 1
+        self.home_subscription = shared_subscription(
+            bridge.node,
+            String,
+            f"/{bridge.id}/mgg/home_connectivity",
+            self.home_connectivity.receive,
+            home_qos,
+        )
+
+        from adapters.coverage_exchange import CoverageExchange
+
+        self.coverage_exchange = (
+            CoverageExchange(self) if self.publisher is not None else None
+        )
 
     def current(self):
         return (
@@ -286,6 +366,10 @@ class MappingAuthority:
                     exploration.stop()
                 self.bridge.cancel_goal()
                 self.bridge.drive(0.0, 0.0)
+                # Optional hook: a drone keeps a return home this cancelled.
+                advanced = getattr(self.bridge, "map_epoch_advanced", None)
+                if callable(advanced):
+                    advanced()
                 self.bridge._display_anchor = None
                 self.value = None
                 self.source_reset_stamp_ns = None
@@ -328,6 +412,10 @@ class MappingAuthority:
             converted = (
                 snapshot_values(selected) if _INDEXED_FIELDS.issubset(value) else None
             )
+            deployment = deployment_from_component(
+                value, getattr(self.bridge, "cfg", {}) or {}
+            )
+            solution = _solution_identity(value)
             cutoff = None
             if epoch > 0:
                 stamp = value["source_reset_stamp"]
@@ -365,6 +453,20 @@ class MappingAuthority:
                     out.component_from_navigation.rotation.z,
                     out.component_from_navigation.rotation.w,
                 ) = map(float, q)
+                # P1 uses the common snapshot without P2 deployment fields.
+                if hasattr(out, "deployment_transform_available"):
+                    out.deployment_transform_available = deployment is not None
+                    out.deployment_frame = (
+                        f"deployment:{value['mission_id']}"
+                        if deployment is not None
+                        else ""
+                    )
+                    if deployment is not None:
+                        _set_transform(out.deployment_from_component, deployment)
+                    out.solution_available = solution is not None
+                    out.solution_clock, out.solution_optimizer, out.solution_origin = (
+                        solution if solution is not None else (0, -1, -1)
+                    )
                 self.publisher.publish(out)
             self.value = value
             self.received_at = self.clock()

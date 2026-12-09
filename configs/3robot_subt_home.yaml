@@ -1,0 +1,57 @@
+# Three ground robots of the fleet (6robot_subt_drone.yaml: two Bunkers and a
+# Scout Mini, in its first three hangar slots) exploring the SubT Finals
+# world and then sent home together: Return Home with company in the first
+# tunnel and the hangar (tools/sim_trial.py --home; score with
+# tools/subt_ground_score.py).
+name: 3robot_subt_home
+seed: 20260801
+world: subt_finals
+
+fleet:
+  # As 6robot_subt_drone.yaml: one at a time through the 3.3 m gate.
+  departure: {clearance_m: 5.0, timeout_s: 30.0, interval_s: 30.0}
+  robot_count: 3
+  robot_prefix: robot_
+  robot_type: bunker
+  robot_types:
+    robot_2: scout_mini
+  floodlight: true
+  odometry: drift
+  lidar:
+    profile: os1_32
+
+map:
+  # The first three hangar slots of 6robot_subt_drone.yaml: two Bunkers in
+  # the front row, the Scout Mini behind robot_0.
+  start_poses:
+    robot_0: {x: -13.0, y: 1.0, z: 0.15, yaw: 0.0}
+    robot_1: {x: -13.0, y: -1.0, z: 0.15, yaw: 0.0}
+    robot_2: {x: -15.0, y: 1.0, z: 0.15, yaw: 0.0}
+
+alerts:
+  unattended_threshold_s: 45
+  nav_failure: true
+  adapter_disconnect: true
+
+video:
+  width: 640
+  height: 480
+  fps: 15
+
+recording:
+  enabled: true
+  output_dir: sessions
+
+simulation:
+  # What `--odometry drift` means here: the odometry drifts as a real
+  # lidar-inertial odometry does, by about 0.2 % of the path (0.85 m measured
+  # at 400 m of the drive to the far branch). Its heading wanders as a random
+  # walk; the distance it measures is exact. Without this key the odometry
+  # is exact: the true motion from the start pose.
+  odometry_drift_percent: 0.2
+  # Unlimited range, no bandwidth cap: this scenario measures planning, not
+  # comms.
+  mesh:
+    range: unlimited
+    cap_bandwidth: false
+    base_station: {position: [-18.0, 0.0, 0.15]}

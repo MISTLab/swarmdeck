@@ -34,7 +34,7 @@ for grid expansion and gain calculations. Its final corridor check uses one
 bounded indexed-map request before returning Explore, Navigate, or ReturnHome.
 Both providers consume the same corrected snapshot and immutable chunks; the
 query does not deserialize the `.metricmap` artifact or make RPC calls per
-planner voxel. OctoMap remains confined to the explicit legacy cloud backend.
+planner voxel. The former cloud backend has since been retired.
 
 ## Build and test
 

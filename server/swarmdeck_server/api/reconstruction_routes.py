@@ -304,6 +304,9 @@ def _source(root: Path) -> tuple[Path, dict, os.stat_result, os.stat_result | No
         ):
             raise _PointerError("reconstruction artifact checksum is invalid")
         if _cached_digest(path, artifact_stat) != declared_digest:
+            # A rejected digest must not poison retries after repair. Some
+            # filesystems give rapid same-size writes the same timestamp key.
+            _digest_for_key.cache_clear()
             raise _PointerError(
                 "reconstruction artifact checksum does not match its pointer"
             )

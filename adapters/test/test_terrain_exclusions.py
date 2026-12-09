@@ -37,6 +37,7 @@ def fleet(monkeypatch):
                 publish=lambda msg: sent.append((topic, msg, qos))
             ),
             create_subscription=lambda *args: None,
+            create_timer=lambda *args: NS(),
             get_logger=lambda warnings=warnings: NS(warning=warnings.append),
         )
         authority = {
@@ -58,7 +59,7 @@ def fleet(monkeypatch):
             lambda bridge, authority=authority: NS(current=lambda: authority),
         )
         zones = TerrainExclusions(bridge, {})
-        zones.clock = zones.wall_clock = lambda: now[0]
+        zones.now = lambda: now[0]
         robots.append((zones, sent, warnings, authority))
     return now, robots
 
@@ -82,6 +83,52 @@ def test_trip_reaches_both_robots_in_their_own_frames_and_retains_height(fleet):
     a[0].tick()
     b[0].tick()
     assert a[1][-1][1].poses == b[1][-1][1].poses == []
+
+
+def test_a_zone_lasts_its_ttl_in_simulated_seconds_at_a_paced_clock(fleet, monkeypatch):
+    """fleet6-integ7-r2 robot_1 (RTF 0.6): its trip zone, counted in wall
+    seconds, lasted from sim 626 to 986, 360 simulated seconds."""
+    from adapters import terrain_exclusions as te
+
+    _, (a, _b) = fleet
+    zones, sent = a[0], a[1]
+    del zones.now  # the adapter's own clock: SeenClock on the node clock
+    sim, wall = [500.0], [1000.0]
+    zones.bridge.node.get_clock = lambda: NS(now=lambda: NS(nanoseconds=round(sim[0] * 1e9)))
+    monkeypatch.setattr(te.time, "time", lambda: wall[0])
+    monkeypatch.setattr(te.time, "monotonic", lambda: wall[0])
+
+    def run(seconds):  # 0.2 s executor ticks, paced at 0.6
+        for _ in range(round(seconds / 0.2)):
+            sim[0] += 0.2
+            wall[0] += 0.2 / 0.6
+            zones.tick()
+
+    def published():
+        return next(m for t, m, _ in reversed(sent) if t.endswith("/mgg/no_go_zones")).poses
+
+    zones.tick()
+    assert zones.record_trip()
+    run(te.TTL_S - 1.0)
+    assert published(), "expired before its simulated TTL"
+    assert zones.own_zone_expiries(1.0, 2.0) == [pytest.approx(1.0)]
+    run(2.0)
+    assert published() == []
+
+
+def test_a_drone_gets_no_terrain_zone(fleet):
+    """Where a ground robot tipped is no obstacle to flying over it."""
+    _, (a, b) = fleet
+    b[0].bridge.robot_type = "iridia_drone"
+    a[0].record_trip()
+    wire = next(
+        msg for topic, msg, qos in a[1] if topic == "/swarmdeck/terrain_exclusions"
+    )
+    b[0].receive(wire)
+    assert len(a[1][-1][1].poses) == 1
+    sent = [msg for topic, msg, qos in b[1] if topic.endswith("/mgg/no_go_zones")]
+    assert sent and all(msg.poses == [] for msg in sent)
+    assert b[0].robot_inside_zone() is False
 
 
 def test_incompatible_frame_skips_and_logs_then_recovers_with_authority(fleet):
@@ -177,9 +224,8 @@ def _poses(robot):
     return [(p.position.x, p.position.y) for p in robot[1][-1][1].poses]
 
 
-def test_zone_centre_is_ahead_of_the_base_along_its_heading(fleet):
+def test_zone_centre_is_under_the_base(fleet):
     _, (a, b) = fleet
-    a[0].trip_zone_ahead_m = 0.5
     a[0].bridge._route_progress_pose = lambda frame: {
         "x": 1.0,
         "y": 2.0,
@@ -188,39 +234,29 @@ def test_zone_centre_is_ahead_of_the_base_along_its_heading(fleet):
     }
     assert a[0].record_trip() is True
     ((x, y),) = _poses(a)
-    assert (x, y) == pytest.approx((1.0, 2.5))
+    assert (x, y) == pytest.approx((1.0, 2.0))
     wire = next(
         msg for topic, msg, _ in a[1] if topic == "/swarmdeck/terrain_exclusions"
     )
     b[0].receive(wire)
     ((x, y),) = _poses(b)
-    assert (x, y) == pytest.approx((-9.0, 2.5))
+    assert (x, y) == pytest.approx((-9.0, 2.0))
 
 
-def test_trip_zone_ahead_and_no_go_reach_come_from_the_config(fleet, monkeypatch):
+def test_no_go_reach_comes_from_the_config(fleet, monkeypatch):
     _, (a, _) = fleet
     bridge = a[0].bridge
     monkeypatch.setattr(
         "adapters.terrain_exclusions.get_mapping_authority",
         lambda bridge: NS(current=lambda: a[3]),
     )
-    assert TerrainExclusions(bridge, {}).trip_zone_ahead_m == 0.5
-    assert (
-        TerrainExclusions(bridge, {"trip_zone_ahead_m": 0.55}).trip_zone_ahead_m == 0.55
-    )
     assert TerrainExclusions(bridge, {"no_go_reach_m": 1.8}).no_go_reach_m == 1.8
     assert TerrainExclusions(bridge, {"no_go_reach_m": 0}).no_go_reach_m == 2.2
-    for invalid in (-1, float("nan"), "far", 50):
-        assert (
-            TerrainExclusions(bridge, {"trip_zone_ahead_m": invalid}).trip_zone_ahead_m
-            == 0.5
-        )
 
 
 def test_trip_within_a_metre_of_an_active_zone_adds_none(fleet):
     now, (a, b) = fleet
     pose = {"x": 1.0, "y": 2.0, "z": -4.0, "yaw": 0.0}
-    a[0].trip_zone_ahead_m = 0.0
     a[0].bridge._route_progress_pose = lambda frame: dict(pose)
     assert a[0].record_trip() is True
     sent = len(a[1])
@@ -239,7 +275,6 @@ def test_trip_within_a_metre_of_an_active_zone_adds_none(fleet):
         if topic == "/swarmdeck/terrain_exclusions":
             wire = msg
     b[0].receive(wire)
-    b[0].trip_zone_ahead_m = 0.0
     b[0].bridge._route_progress_pose = lambda frame: {"x": -8.9, "y": 2.0, "z": -4.0}
     assert b[0].record_trip() is False
     assert not b[0].local
@@ -253,7 +288,6 @@ def test_trip_within_a_metre_of_an_active_zone_adds_none(fleet):
 def test_robot_inside_zone_uses_the_published_centres_and_reach(fleet):
     _, (a, _) = fleet
     zones = a[0]
-    zones.trip_zone_ahead_m = 0.0
     assert zones.no_go_reach_m == 2.2
     assert zones.robot_inside_zone() is False  # no zone yet
     zones.record_trip()  # at (1, 2)

@@ -198,6 +198,17 @@ def test_watchdog_counts_only_progress_along_the_route():
     assert fired == [pytest.approx(30.0)]
 
 
+def watch(watchdog, clock, until, pose, path, active=True):
+    """Observe every 0.2 s until ``until``: when the watchdog fired, or None.
+    The watchdog counts the time it saw pass, so time is passed in ticks."""
+    fired = None
+    while clock[0] < until - 1e-9:
+        clock[0] = round(clock[0] + 0.2, 6)
+        if watchdog.observe(clock[0], pose(), path, active) and fired is None:
+            fired = clock[0]
+    return fired
+
+
 def test_watchdog_resets_on_a_new_path():
     watchdog = RouteProgressWatchdog(timeout_s=30.0, min_progress_m=0.5)
     first, second = straight(), straight(y=1.0)
@@ -206,7 +217,9 @@ def test_watchdog_resets_on_a_new_path():
         assert not watchdog.observe(tick * 0.2, next(poses), first, True)
     for tick in range(100, 200):  # 20 s more, on a replacement route
         assert not watchdog.observe(tick * 0.2, next(poses), second, True)
-    assert watchdog.observe(200 * 0.2 + 10.0, next(poses), second, True)
+    clock = [199 * 0.2]
+    assert watch(watchdog, clock, 49.6, lambda: next(poses), second) is None
+    assert watch(watchdog, clock, 50.4, lambda: next(poses), second) is not None
 
 
 def test_watchdog_resets_on_explicit_reset_even_for_the_same_path_object():
@@ -216,8 +229,9 @@ def test_watchdog_resets_on_explicit_reset_even_for_the_same_path_object():
     for tick in range(100):
         watchdog.observe(tick * 0.2, next(poses), path, True)
     watchdog.reset()
-    assert not watchdog.observe(35.0, next(poses), path, True)
-    assert watchdog.observe(65.0, next(poses), path, True)
+    clock = [99 * 0.2]
+    assert watch(watchdog, clock, 49.6, lambda: next(poses), path) is None
+    assert watch(watchdog, clock, 50.4, lambda: next(poses), path) is not None
 
 
 def test_watchdog_never_fires_when_inactive():
@@ -227,9 +241,33 @@ def test_watchdog_never_fires_when_inactive():
     for tick in range(400):  # 80 s, far past the timeout
         assert not watchdog.observe(tick * 0.2, next(poses), path, False)
     # Becoming active starts the clock fresh rather than inheriting the stall.
-    assert not watchdog.observe(80.0, next(poses), path, True)
-    assert not watchdog.observe(109.9, next(poses), path, True)
-    assert watchdog.observe(110.0, next(poses), path, True)
+    clock = [399 * 0.2]
+    assert watch(watchdog, clock, 109.6, lambda: next(poses), path) is None
+    assert watch(watchdog, clock, 110.4, lambda: next(poses), path) is not None
+
+
+def test_watchdog_does_not_count_time_it_did_not_see():
+    """fleet6-integ3-r1: the adapter's ticks stopped for minutes while the
+    clock ran on. A robot is not stalled for the time nobody watched it."""
+    watchdog = RouteProgressWatchdog(timeout_s=30.0, min_progress_m=0.5)
+    path = straight()
+    poses = rocking()
+    clock = [100.0]
+    assert watch(watchdog, clock, 120.0, lambda: next(poses), path) is None
+    # The next observation comes 300 s later (a stall), or the clock leapt.
+    clock[0] = 420.0
+    assert not watchdog.observe(clock[0], next(poses), path, True)
+    assert watch(watchdog, clock, 428.0, lambda: next(poses), path) is None
+    # Twenty seconds seen before, one counted for the gap, nine more: thirty.
+    assert watch(watchdog, clock, 430.0, lambda: next(poses), path) is not None
+    # A clock that went back adds nothing either.
+    again = RouteProgressWatchdog(timeout_s=30.0, min_progress_m=0.5)
+    clock = [100.0]
+    assert watch(again, clock, 120.0, lambda: next(poses), path) is None
+    clock[0] = 5.0
+    assert not again.observe(clock[0], next(poses), path, True)
+    assert watch(again, clock, 14.4, lambda: next(poses), path) is None
+    assert watch(again, clock, 15.6, lambda: next(poses), path) is not None
 
 
 def test_watchdog_going_inactive_clears_a_stall_in_progress():
@@ -249,6 +287,35 @@ def test_watchdog_is_disabled_by_a_zero_timeout():
     poses = rocking()
     for tick in range(1000):
         assert not watchdog.observe(tick * 0.2, next(poses), path, True)
+
+
+def test_watchdog_splice_keeps_the_stall_clock():
+    """A spliced local path replaces the route but not the stall clock."""
+    watchdog = RouteProgressWatchdog(timeout_s=30.0, min_progress_m=0.5)
+    first, second = straight(), tuple((2.0 + p[0], 0.0) for p in straight())
+    poses = rocking(amplitude=0.45)
+    fired = []
+    for tick in range(100):  # 20 s rocking on the first path
+        assert not watchdog.observe(tick * 0.2, next(poses), first, True)
+    watchdog.splice(second)
+    for tick in range(100, 200):
+        if watchdog.observe(tick * 0.2, next(poses), second, True):
+            fired.append(round(tick * 0.2, 6))
+    assert fired == [30.0], "a reset clock would fire at 40 s"
+
+
+def test_watchdog_splice_carries_progress_made_before_it():
+    watchdog = RouteProgressWatchdog(timeout_s=30.0, min_progress_m=0.5)
+    first, second = straight(), tuple((2.0 + p[0], 0.0) for p in straight())
+    clock, at = [0.0], [2.0]
+    watchdog.observe(0.0, (2.0, 0.0), first, True)
+    assert watch(watchdog, clock, 24.8, lambda: (at[0], 0.0), first) is None
+    at[0] = 2.3  # 0.3 m since the anchor
+    assert watch(watchdog, clock, 25.0, lambda: (at[0], 0.0), first) is None
+    watchdog.splice(second)
+    at[0] = 2.55  # 0.25 m more: re-anchored, at 25.2 s
+    assert watch(watchdog, clock, 54.8, lambda: (at[0], 0.0), second) is None
+    assert watch(watchdog, clock, 55.6, lambda: (at[0], 0.0), second) is not None
 
 
 def test_watchdog_without_a_pose_gathers_no_evidence():
@@ -302,6 +369,22 @@ def _sim_bridge(sim_module, **cfg):
     from test_adapter_sim_goals import _bridge
 
     bridge = _bridge(sim_module)
+
+    # This fixture advances wall and simulation clocks together; dedicated
+    # adapter tests cover pauses and rewinds independently.
+    class SimTime:
+        offset = 0
+        to_msg = MagicMock()
+
+        @property
+        def nanoseconds(self):
+            return int(sim_module.time.monotonic() * 1_000_000_000) + self.offset
+
+        @nanoseconds.setter
+        def nanoseconds(self, value):
+            self.offset = value - int(sim_module.time.monotonic() * 1_000_000_000)
+
+    bridge.node.get_clock.return_value.now.return_value = SimTime()
     bridge.cfg = sim_module.deep_merge(sim_module.TRANSPORT_DEFAULTS, cfg)
     bridge.pose = {"x": 0.0, "y": 0.0, "yaw": 0.0}
     bridge.map_pose = lambda: dict(bridge.pose)
@@ -375,8 +458,7 @@ def test_sim_tick_cancels_a_stalled_route_as_a_no_progress_failure(sim_module, c
     assert bridge._goal_generation == generation, "recovery keeps goal ownership"
     assert bridge._goal_handle is None
     assert bridge.goal is None and bridge.planned_path == []
-    assert bridge.mode == "recover", "a failed goal arms the wedge escape as usual"
-    assert bridge._escape_from == (2.5, 0.0)
+    assert bridge.mode == "idle", "the robot stands until MGG's way out"
     bridge.node.get_logger().warn.assert_called()
 
     # The late CANCELED result of the cancelled goal settles quietly instead
@@ -494,7 +576,7 @@ def test_sim_watchdog_failure_reaches_exploration_recovery(sim_module, clock):
     from adapters.test.test_exploration import path as planner_msg, rig
 
     bridge = _sim_bridge(sim_module, route_progress_timeout_s=30.0)
-    bridge.node.get_clock().now().nanoseconds = 1_000_000_000
+    clock[0] = 1.0  # The incoming planner path is stamped at 2 s.
     _mock_bridge, explorer = rig()
     explorer.bridge = bridge
     explorer.frame = "r0/navigation_frame"
@@ -557,3 +639,126 @@ def test_sim_watchdog_failure_reaches_exploration_recovery(sim_module, clock):
     assert bridge._goal_handle is replacement
     explorer.tick()
     assert explorer.active and explorer.status == "exploring"
+
+
+# ------------------------------------------------- spliced local paths (v2)
+
+
+def test_splice_preserves_motion_and_stall_clock(sim_module, clock, monkeypatch):
+    """Extensions keep the robot moving and keep the 30 s stall verdict."""
+    from adapters.local_path import EXTEND
+    from adapters.test.test_local_motion_fence import (
+        Twist,
+        local_path_for,
+        straight as local_straight,
+        twist,
+    )
+
+    monkeypatch.setattr(sim_module, "Twist", Twist)
+    bridge = _sim_bridge(sim_module, route_progress_timeout_s=30.0)
+    emitted = []
+    bridge.pub_cmd = NS(publish=emitted.append)
+    bridge.nav_status = "active"  # the executor reserved the generation
+    old_generation = bridge._goal_generation
+
+    from adapters.test.test_local_motion_fence import odom_tf, set_ros_clock
+
+    def at(x):
+        set_ros_clock(bridge.node, clock[0])
+        bridge._on_tf(odom_tf("r0", x, clock[0]))
+
+    def splice(path):
+        handle = _accepted_handle()
+        bridge.path_client.send_goal_async.return_value = _ImmediateFuture(handle)
+        with patch("adapters.exploration.follow_path_goal", return_value=MagicMock()):
+            return bridge.splice_path(path, old_generation), handle
+
+    started = []
+
+    def rock(seconds):
+        for tick in range(int(round(seconds / 0.2))):
+            clock[0] += 0.2
+            at(2.5 - (0.3 if tick % 2 else 0.0))
+            _sim_tick(bridge)
+            bridge.local_motion_fence_watchdog()
+            bridge._on_nav_cmd_vel(twist(0.3))
+            started.append(clock[0])
+            if bridge.nav_status != "active":
+                return
+
+    at(2.5)
+    generation, first_handle = splice(
+        local_path_for(local_straight(end=10.0), commit_m=8.0)
+    )
+    assert generation == old_generation
+    bridge._on_nav_cmd_vel(twist(0.3))
+    assert emitted[-1].linear.x == pytest.approx(0.3)
+    rock(20.0)
+
+    generation, second_handle = splice(
+        local_path_for(
+            local_straight(start=2.0, end=12.0),
+            commit_m=8.0,
+            sequence=2,
+            parent=1,
+            kind=EXTEND,
+        )
+    )
+    bridge._on_nav_cmd_vel(twist(0.3))
+    emitted_v = emitted[-1].linear.x
+    assert emitted_v > 0
+    assert generation == old_generation
+    assert all(command.linear.x > 0 for command in emitted), "never stopped"
+    first_handle.cancel_goal_async.assert_not_called()
+    assert bridge._goal_handle is second_handle
+    # Nav2 ends the preempted goal; its result changes nothing.
+    first_handle.get_result_async.return_value.set_result(
+        NS(status=sim_module.GoalStatus.STATUS_ABORTED, result=None)
+    )
+    assert bridge.nav_status == "active"
+
+    rock(20.0)
+    stall_at_s = round(clock[0] - started[0], 6)
+    assert bridge.nav_status == "failed"
+    assert is_physical_no_progress_failure(bridge._nav_failure_reason)
+    assert stall_at_s == 30
+    second_handle.cancel_goal_async.assert_called_once()
+
+
+def test_path_breaks_hold_the_stall_clock(sim_module, clock, monkeypatch):
+    """fleet6-integ12-r2 robot_3 stood 752 s jammed against a block while MGG
+    broke and restarted its path every 0.5 s; each break restarted the 30 s
+    clock, so its stall was never reported."""
+    from adapters.test.test_local_motion_fence import (
+        Twist,
+        local_path_for,
+        odom_tf,
+        set_ros_clock,
+        straight as local_straight,
+        twist,
+    )
+
+    monkeypatch.setattr(sim_module, "Twist", Twist)
+    bridge = _sim_bridge(sim_module, route_progress_timeout_s=30.0)
+    bridge.pub_cmd = NS(publish=lambda _cmd: None)
+    bridge.nav_status = "active"  # the executor reserved the generation
+    generation = bridge._goal_generation
+    start = clock[0]
+    sequence = 0
+    while bridge.nav_status == "active" and clock[0] - start < 60.0:
+        sequence += 1
+        bridge.fence_local_motion("local path break/restart")
+        handle = _accepted_handle()
+        bridge.path_client.send_goal_async.return_value = _ImmediateFuture(handle)
+        with patch("adapters.exploration.follow_path_goal", return_value=MagicMock()):
+            path = local_path_for(local_straight(start=2.5, end=12.5), commit_m=8.0, sequence=sequence)
+            assert bridge.splice_path(path, generation) == generation
+        for _ in range(3):  # 0.6 s on the path, standing jammed at 2.5 m
+            clock[0] += 0.2
+            set_ros_clock(bridge.node, clock[0])
+            bridge._on_tf(odom_tf("r0", 2.5, clock[0]))
+            _sim_tick(bridge)
+            bridge._on_nav_cmd_vel(twist(0.3))
+    assert bridge.nav_status == "failed", "the stall outlived every break"
+    assert is_physical_no_progress_failure(bridge._nav_failure_reason)
+    assert 30.0 <= clock[0] - start <= 31.0

@@ -352,7 +352,13 @@ def test_robot_goal_sends_the_goal_as_given(fleet):
     assert command["objective"] == "navigate"
     assert command["goal"] == {"x": 2.0, "y": -3.0, "yaw": 0.5, "z": 1.25}
     assert command["explore_if_unknown"] is True
-    assert response.json() == {"ok": True, "robot_id": "r0", "goal": command["goal"]}
+    assert response.json() == {
+        "ok": True,
+        "robot_id": "r0",
+        "goal": command["goal"],
+        "command_id": command["request_id"],
+        "outcome": "sent",
+    }
     assert registry.robots["r0"].goal == command["goal"]
 
 
@@ -426,3 +432,178 @@ def test_a_late_answer_after_the_timeout_is_ignored(fleet, monkeypatch):
     assert socket.types() == ["project_pixel"]
     assert registry.robots["r0"].goal is None
     assert pixel_projection._pending == {}
+
+
+@pytest.mark.parametrize("flight", [True, False])
+@pytest.mark.parametrize(
+    "point,drone_goal,ground_goal",
+    [
+        (
+            {"x": 5.0, "y": 1.0, "z": -4.0, "height": -5.175},
+            {"x": 4.5, "y": 1.0, "z": -2.925, "yaw": 0.0},
+            {"x": 5.0, "y": 1.0, "yaw": 0.0},
+        ),
+        (
+            {"x": 5.0, "y": 1.0, "z": 1.5, "height": 0.325},
+            {"x": 4.5, "y": 1.0, "z": 1.5, "yaw": 0.0},
+            {"x": 4.5, "y": 1.0, "yaw": 0.0},
+        ),
+        # z is independent of the optional floor-relative height.
+        (
+            {"x": 5.0, "y": 1.0, "z": -4.0},
+            {"x": 4.5, "y": 1.0, "z": -2.925, "yaw": 0.0},
+            {"x": 5.0, "y": 1.0, "yaw": 0.0},
+        ),
+    ],
+)
+def test_camera_projection_height_is_used_only_for_flight(
+    fleet, flight, point, drone_goal, ground_goal
+):
+    registry, connect = fleet
+    socket = connect(
+        "r0",
+        AdapterSocket("r0", point={**point, "camera_goal": drone_goal}),
+        capabilities=[*CAMERA_GOAL_CAPS, *(["flight"] if flight else [])],
+    )
+    registry.robots["r0"].pose["z"] = 1.3
+    response = camera_goal(explore_if_unknown=True)
+    assert response.status_code == 200
+    command = socket.messages[-1]
+    assert command["type"] == "plan_objective"
+    assert command["objective"] == "navigate"
+    assert command["explore_if_unknown"] is True
+    assert command["goal"] == (drone_goal if flight else ground_goal)
+    assert registry.robots["r0"].goal == command["goal"]
+
+
+@pytest.mark.parametrize("z", [None, "bad", float("nan"), float("inf"), -float("inf")])
+def test_a_drone_camera_goal_without_finite_height_is_refused(fleet, z):
+    registry, connect = fleet
+    socket = connect(
+        "r0",
+        AdapterSocket("r0", point={"x": 5.0, "y": 1.0, "z": z}),
+        capabilities=[*CAMERA_GOAL_CAPS, "flight"],
+    )
+    registry.robots["r0"].pose["z"] = 1.3
+    response = camera_goal()
+    assert response.status_code == 422
+    assert response.json() == {"error": "No height at the click", "reason": "no_height"}
+    assert socket.types() == ["project_pixel"]
+
+
+@pytest.mark.parametrize(
+    "extra,reason,message",
+    [
+        ({}, "no_safe_height", "No safe height there"),
+        (
+            {"camera_goal_reason": "too_close"},
+            "too_close",
+            "Too close to what you clicked",
+        ),
+        (
+            {"camera_goal_reason": "no_safe_height"},
+            "no_safe_height",
+            "No safe height there",
+        ),
+        (
+            {"camera_goal": {"x": 4, "y": 1, "yaw": 0}},
+            "no_safe_height",
+            "No safe height there",
+        ),
+        (
+            {"camera_goal": {"x": 4, "y": 1, "z": float("nan"), "yaw": 0}},
+            "no_safe_height",
+            "No safe height there",
+        ),
+        (
+            {"camera_goal": {"x": float("inf"), "y": 1, "z": 1.3, "yaw": 0}},
+            "no_safe_height",
+            "No safe height there",
+        ),
+        (
+            {"camera_goal_reason": "not_flying"},
+            "not_flying",
+            "Landed: take off first",
+        ),
+        # The flight state outranks the geometry: no z from a landed drone.
+        (
+            {"camera_goal_reason": "not_flying", "z": None},
+            "not_flying",
+            "Landed: take off first",
+        ),
+        (
+            {
+                "camera_goal_reason": "busy",
+                "camera_goal_refusal": "the drone is returning home",
+            },
+            "busy",
+            "The drone is returning home",
+        ),
+        ({"camera_goal_reason": "busy"}, "busy", "The drone is busy"),
+        (
+            {"camera_goal_reason": "busy", "camera_goal_refusal": 7},
+            "busy",
+            "The drone is busy",
+        ),
+    ],
+)
+def test_drone_camera_refusals_have_specific_bodies(fleet, extra, reason, message):
+    _, connect = fleet
+    socket = connect(
+        "r0",
+        AdapterSocket("r0", point={"x": 5, "y": 1, "z": 0.6, **extra}),
+        capabilities=[*CAMERA_GOAL_CAPS, "flight"],
+    )
+    response = camera_goal()
+    assert response.status_code == 422
+    assert response.json() == {"error": message, "reason": reason}
+    assert socket.types() == ["project_pixel"]
+
+
+@pytest.mark.parametrize(
+    "separation,status", [(1.0, 200), (-1.0, 200), (0.999, 409), (-0.999, 409)]
+)
+def test_drone_camera_goal_taken_compares_vertical_separation(
+    fleet, separation, status
+):
+    registry, connect = fleet
+    goal = {"x": 4.5, "y": 1.0, "z": 3.0 + separation, "yaw": 0.0}
+    socket = connect(
+        "r0",
+        AdapterSocket("r0", point={"x": 5, "y": 1, "z": 0, "camera_goal": goal}),
+        capabilities=[*CAMERA_GOAL_CAPS, "flight"],
+    )
+    connect("r1", AdapterSocket("r1"))
+    registry.robots["r1"].goal = {"x": 4.5, "y": 1.0, "z": 3.0}
+    response = camera_goal()
+    assert response.status_code == status
+    if status == 200:
+        assert socket.messages[-1]["goal"] == goal
+    else:
+        assert response.json() == {
+            "error": "Goal position is already occupied/assigned to r1"
+        }
+        assert socket.types() == ["project_pixel"]
+
+
+@pytest.mark.parametrize("current_z,goal_z", [(None, None), (None, 10.0), (10.0, None)])
+def test_goal_taken_remains_2d_when_either_goal_has_no_height(fleet, current_z, goal_z):
+    registry, connect = fleet
+    connect("r1", AdapterSocket("r1"))
+    current = {"x": 4.5, "y": 1.0}
+    goal = {"x": 4.5, "y": 1.0}
+    if current_z is not None:
+        current["z"] = current_z
+    if goal_z is not None:
+        goal["z"] = goal_z
+    registry.robots["r1"].goal = current
+    assert state.goal_taken(goal, exclude="r0") == "r1"
+
+
+def test_goal_taken_compares_heights_in_the_shared_frame(fleet):
+    registry, connect = fleet
+    connect("r1", AdapterSocket("r1"), frame="local")
+    state.map_service.set_transform("r1", 10, 0, 0, z=10)
+    registry.robots["r1"].goal = {"x": 4.5, "y": 1.0, "z": 0.0}
+    assert state.goal_taken({"x": 14.5, "y": 1, "z": 11}, exclude="r0") is None
+    assert state.goal_taken({"x": 14.5, "y": 1, "z": 10.9}, exclude="r0") == "r1"

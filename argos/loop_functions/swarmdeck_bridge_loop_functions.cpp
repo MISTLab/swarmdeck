@@ -5,8 +5,8 @@
  * one at a time, so the C++ side never inserts any and the Python side
  * unpacks with '<' formats):
  *
- *   observation := "SDB2" tick:u32 ticks_per_second:u32 robot_count:u32
- *                  robot*
+ *   observation := "SDB4" tick:u32 ticks_per_second:u32 robot_count:u32
+ *                  robot* mesh_tick:u32 mesh_json_len:u32 mesh_json:utf8
  *   robot       := id_len:u8 id:bytes
  *                  gt_pos:3f64 gt_quat:4f64(wxyz) gt_lin:3f64 gt_ang:3f64
  *                  has_odometry:u8 [ valid:u8 pos:3f64 quat:4f64
@@ -19,19 +19,26 @@
  *                                     ring:u16 hit:u8)* ]
  *                  has_camera:u8   [ tick:u32 w:u32 h:u32 fov_deg:f32
  *                                    rgb:w*h*3 has_depth:u8 [ depth:w*h*4 ] ]
+ *                  has_flight:u8   [ colliding:u8 armed:u8 ]
  *
- *   command     := "SDCMD" tick:u32 robot_count:u32 cmd* world_reset:u8
+ *   command     := "SDCM2" tick:u32 robot_count:u32 cmd* world_reset:u8
  *   cmd         := id_len:u8 id:bytes linear_x:f32 angular_z:f32
  *                  teleport:u8 [ pos:3f64 quat:4f64 ]
+ *                  has_flight:u8 [ target:4f64(x,y,z,yaw world) armed:u8 ]
  *
- * The magic is "SDB2" and not "SDBR": the odometry block was added after the
- * first version, and a length-prefixed stream that is misparsed by one byte
- * does not fail, it silently reports garbage poses. A changed magic makes a
- * version mismatch loud on the first packet.
+ * The magics are "SDB4" and "SDCM2": the odometry block was added after the
+ * first version ("SDBR"), the flight block after "SDB2"/"SDCMD", and the
+ * mesh trailer after "SDB3". A
+ * length-prefixed stream that is misparsed by one byte does not fail, it
+ * silently reports garbage poses. A changed magic makes a version mismatch
+ * loud on the first packet.
  */
 
 #include "swarmdeck_bridge_loop_functions.h"
 #include "swarmdeck_robot_controller.h"
+#include "flight_trace.h"
+#include "ground_truth_twist.h"
+#include "media/mesh_medium.h"
 
 #include <argos3/core/simulator/simulator.h>
 #include <argos3/core/simulator/space/space.h>
@@ -44,6 +51,7 @@
 #include <argos3/plugins/robots/generic/control_interface/ci_odometry_sensor.h>
 #include <argos3/plugins/robots/generic/control_interface/ci_photorealistic_lidar_sensor.h>
 #include <argos3/plugins/robots/generic/control_interface/ci_photorealistic_camera_sensor.h>
+#include <argos3/plugins/robots/drone/simulator/drone_flight_system_entity.h>
 
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -53,11 +61,14 @@
 #include <cmath>
 #include <cstring>
 #include <iostream>
+#include <iomanip>
+#include <limits>
+#include <locale>
 #include <sstream>
 #include <thread>
 
-static const UInt8 kObservationMagic[4] = {'S', 'D', 'B', '2'};
-static const UInt8 kCommandMagic[5]     = {'S', 'D', 'C', 'M', 'D'};
+static const UInt8 kObservationMagic[4] = {'S', 'D', 'B', '4'};
+static const UInt8 kCommandMagic[5]     = {'S', 'D', 'C', 'M', '2'};
 
 #pragma pack(push, 1)
 struct SLidarReadingWire {
@@ -70,6 +81,45 @@ struct SLidarReadingWire {
 };
 #pragma pack(pop)
 static_assert(sizeof(SLidarReadingWire) == 19, "SLidarReadingWire must be 19 bytes matching wire format");
+
+namespace {
+   /* JSON strings must escape control bytes as well as quotes and backslashes.
+    * IDs otherwise keep their UTF-8 encoding unchanged. */
+   std::string JsonString(const std::string& str_value) {
+      std::ostringstream cOut;
+      cOut << '"';
+      for(unsigned char c : str_value) {
+         if(c == '"' || c == '\\') cOut << '\\' << static_cast<char>(c);
+         else if(c < 0x20) {
+            cOut << "\\u" << std::hex << std::setw(4) << std::setfill('0')
+                 << static_cast<unsigned int>(c);
+         }
+         else cOut << static_cast<char>(c);
+      }
+      cOut << '"';
+      return cOut.str();
+   }
+
+   /* The drone's flight system works in its home frame, its pose when it was
+    * created or last moved. Its readings give the drone in that frame and the
+    * body gives it in the world; together they give the home pose, and with
+    * it the home-frame target for a world target. */
+   void WorldTargetToHome(const CVector3& c_world_target, Real f_world_yaw,
+                          const CVector3& c_body_position,
+                          const CQuaternion& c_body_orientation,
+                          const CDroneFlightSystemEntity& c_flight,
+                          CVector3& c_home_target, Real& f_home_yaw) {
+      CRadians cBodyYaw, cPitch, cRoll;
+      c_body_orientation.ToEulerAngles(cBodyYaw, cPitch, cRoll);
+      Real fHomeYaw = cBodyYaw.GetValue() - c_flight.GetOrientationReading().GetZ();
+      CVector3 cReading(c_flight.GetPositionReading());
+      cReading.RotateZ(CRadians(fHomeYaw));
+      CVector3 cHome = c_body_position - cReading;
+      c_home_target = c_world_target - cHome;
+      c_home_target.RotateZ(CRadians(-fHomeYaw));
+      f_home_yaw = f_world_yaw - fHomeYaw;
+   }
+}
 
 CSwarmdeckBridgeLoopFunctions::CSwarmdeckBridgeLoopFunctions() {
 }
@@ -110,8 +160,16 @@ void CSwarmdeckBridgeLoopFunctions::Init(TConfigurationNode& t_tree) {
       THROW_ARGOSEXCEPTION("[swarmdeck_bridge] no robots listed; set robots=\"id,id,...\"");
    }
 
+   try {
+      m_pcMesh = &CSimulator::GetInstance().GetMedium<CSwarmdeckMeshMedium>("mesh");
+   }
+   catch(CARGoSException& ex) {
+      THROW_ARGOSEXCEPTION_NESTED("[swarmdeck_bridge] required mesh medium id=mesh is missing or invalid", ex);
+   }
+
    m_vecControllers.clear();
    m_vecEmbodiedEntities.clear();
+   m_vecFlightSystems.clear();
    m_vecInitialPositions.clear();
    m_vecInitialOrientations.clear();
 
@@ -133,6 +191,10 @@ void CSwarmdeckBridgeLoopFunctions::Init(TConfigurationNode& t_tree) {
 
          m_vecControllers.push_back(pcCtrl);
          m_vecEmbodiedEntities.push_back(&cEmbodied);
+         m_vecFlightSystems.push_back(
+            pcComposable->HasComponent("flight_system")
+               ? &pcComposable->GetComponent<CDroneFlightSystemEntity>("flight_system")
+               : nullptr);
          m_vecInitialPositions.push_back(cEmbodied.GetOriginAnchor().Position);
          m_vecInitialOrientations.push_back(cEmbodied.GetOriginAnchor().Orientation);
       }
@@ -251,25 +313,18 @@ bool CSwarmdeckBridgeLoopFunctions::HasDataToRead() {
  * happens to favour: faster than real time and the map races ahead of the
  * video, slower and a teleop command lands seconds after it was pressed.
  *
- * This only ever sleeps. When the simulation is already behind (which is the
- * normal state with a real estimator in the lockstep loop) it returns
- * immediately rather than trying to catch up, because catching up would mean
- * skipping the exchange that carries the sensor data.
+ * This only ever sleeps, and it never runs the simulation above its factor to
+ * make up time it has lost (realtime_pacer.h): a simulation that has been
+ * behind stays behind, as every timer in the stack that counts wall seconds
+ * assumes.
  */
 void CSwarmdeckBridgeLoopFunctions::PaceRealTime() {
-   if(m_fRealtimeFactor <= 0.0) return;
-   if(!m_bStarted) {
-      m_tStart = std::chrono::steady_clock::now();
-      m_bStarted = true;
-      return;
-   }
    Real fSimSeconds = Real(GetSpace().GetSimulationClock()) / Real(m_unTicksPerSecond);
-   Real fTargetSeconds = fSimSeconds / m_fRealtimeFactor;
-   auto tTarget = m_tStart + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-      std::chrono::duration<Real>(fTargetSeconds));
-   auto tNow = std::chrono::steady_clock::now();
-   if(tTarget > tNow) {
-      std::this_thread::sleep_for(tTarget - tNow);
+   Real fNow = std::chrono::duration<Real>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+   Real fWait = m_cPacer.Wait(fSimSeconds, m_fRealtimeFactor, fNow);
+   if(fWait > 0.0) {
+      std::this_thread::sleep_for(std::chrono::duration<Real>(fWait));
    }
 }
 
@@ -279,6 +334,13 @@ void CSwarmdeckBridgeLoopFunctions::PostStep() {
    PaceRealTime();
 
    if(unTick % m_unExchangePeriod != 0) {
+      /* Commands answer observations asynchronously in streaming mode.
+       * Waiting for the next sensor exchange adds a full 100 ms even when
+       * the reply arrived immediately. Drain ready commands every tick;
+       * sensor bandwidth and lockstep semantics stay unchanged. */
+      if(m_bRealtimeStreaming) {
+         while(HasDataToRead()) HandleCommands(unTick);
+      }
       return;
    }
 
@@ -324,16 +386,8 @@ void CSwarmdeckBridgeLoopFunctions::PostStep() {
          fLinVel[1] = cDelta.GetY();
          fLinVel[2] = cDelta.GetZ();
 
-         CQuaternion cDeltaQ = m_vecPrevOrientations[i].Inverse() * cQuat;
-         CVector3 cAxis;
-         CRadians cAngle;
-         cDeltaQ.ToAngleAxis(cAngle, cAxis);
-         /* ToAngleAxis returns [0, 2pi); fold the far half onto a signed
-          * rotation so a small clockwise turn does not read as a large
-          * counter-clockwise one. */
-         Real fAngle = cAngle.GetValue();
-         if(fAngle > ARGOS_PI) fAngle -= 2.0 * ARGOS_PI;
-         cAxis *= fAngle / fDt;
+         CVector3 cAxis = swarmdeck::AngularVelocityBetween(
+            m_vecPrevOrientations[i], cQuat, fDt);
          fAngVel[0] = cAxis.GetX();
          fAngVel[1] = cAxis.GetY();
          fAngVel[2] = cAxis.GetZ();
@@ -491,7 +545,23 @@ void CSwarmdeckBridgeLoopFunctions::PostStep() {
             Append(vecFloatDepth.data(), vecFloatDepth.size() * sizeof(float));
          }
       }
+
+      /* --- flight ---------------------------------------------------------- */
+      CDroneFlightSystemEntity* pcFlight = m_vecFlightSystems[i];
+      UInt8 unHasFlight = (pcFlight != nullptr) ? 1 : 0;
+      Append(&unHasFlight, sizeof(unHasFlight));
+      if(unHasFlight) {
+         /* Contact with anything that is a model, the world mesh included.
+          * Resting on the ground is contact too; the adapter judges it by
+          * flight state. */
+         UInt8 unColliding = pcEmbodied->IsCollidingWithSomething() ? 1 : 0;
+         UInt8 unArmed = pcFlight->IsArmed() ? 1 : 0;
+         Append(&unColliding, sizeof(unColliding));
+         Append(&unArmed, sizeof(unArmed));
+      }
    }
+
+   AppendMesh();
 
    m_bHavePrevPose = true;
    m_unPrevTick = unTick;
@@ -508,6 +578,43 @@ void CSwarmdeckBridgeLoopFunctions::PostStep() {
    else {
       HandleCommands(unTick);
    }
+}
+
+void CSwarmdeckBridgeLoopFunctions::AppendMesh() {
+   /* Forward the medium's sampled graph. Never recompute routes here. */
+   std::ostringstream cJson;
+   cJson.imbue(std::locale::classic());
+   cJson << std::setprecision(std::numeric_limits<double>::max_digits10)
+         << "{\"version\":1,\"range_m\":" << m_pcMesh->RangeM()
+         << ",\"unlimited\":" << (m_pcMesh->Unlimited() ? "true" : "false")
+         << ",\"cap_bandwidth\":" << (m_pcMesh->CapBandwidth() ? "true" : "false")
+         << ",\"base_station\":" << JsonString(m_pcMesh->BaseId())
+         << ",\"routes\":[";
+   bool bFirst = true;
+   for(const MeshRoute& sRoute : m_pcMesh->Routes()) {
+      if(!std::isfinite(sRoute.rate_mbps)) {
+         THROW_ARGOSEXCEPTION("[swarmdeck_bridge] nonfinite mesh rate");
+      }
+      if(!bFirst) cJson << ',';
+      bFirst = false;
+      cJson << "{\"source\":" << JsonString(sRoute.source)
+            << ",\"destination\":" << JsonString(sRoute.destination)
+            << ",\"reachable\":" << (sRoute.reachable ? "true" : "false")
+            << ",\"hops\":";
+      if(sRoute.reachable) cJson << sRoute.hops;
+      else cJson << "null";
+      cJson << ",\"rate_mbps\":" << sRoute.rate_mbps << '}';
+   }
+   cJson << "]}";
+   const std::string strJson = cJson.str();
+   if(strJson.size() > 1024 * 1024) {
+      THROW_ARGOSEXCEPTION("[swarmdeck_bridge] mesh JSON exceeds 1 MiB");
+   }
+   const UInt32 unMeshTick = m_pcMesh->Tick();
+   const UInt32 unJsonLength = static_cast<UInt32>(strJson.size());
+   Append(&unMeshTick, sizeof(unMeshTick));
+   Append(&unJsonLength, sizeof(unJsonLength));
+   Append(strJson.data(), strJson.size());
 }
 
 void CSwarmdeckBridgeLoopFunctions::HandleCommands(UInt32) {
@@ -544,6 +651,15 @@ void CSwarmdeckBridgeLoopFunctions::HandleCommands(UInt32) {
          RecvAll(fTeleportQuat, sizeof(fTeleportQuat));
       }
 
+      UInt8 unFlightFlag = 0;
+      RecvAll(&unFlightFlag, sizeof(unFlightFlag));
+      double fFlightTarget[4] = {0, 0, 0, 0};
+      UInt8 unArmed = 0;
+      if(unFlightFlag) {
+         RecvAll(fFlightTarget, sizeof(fFlightTarget));
+         RecvAll(&unArmed, sizeof(unArmed));
+      }
+
       for(size_t r = 0; r < m_vecRobotIds.size(); ++r) {
          if(m_vecRobotIds[r] == strId) {
             m_vecControllers[r]->SetVelocity(fLinearX, fAngularZ);
@@ -552,6 +668,20 @@ void CSwarmdeckBridgeLoopFunctions::HandleCommands(UInt32) {
                CQuaternion cQuat(fTeleportQuat[0], fTeleportQuat[1],
                                  fTeleportQuat[2], fTeleportQuat[3]);
                TeleportRobot(r, cPos, cQuat);
+            }
+            if(unFlightFlag && m_vecFlightSystems[r] != nullptr) {
+               const SAnchor& sOrigin = m_vecEmbodiedEntities[r]->GetOriginAnchor();
+               CVector3 cHomeTarget;
+               Real fHomeYaw = 0.0;
+               WorldTargetToHome(CVector3(fFlightTarget[0], fFlightTarget[1], fFlightTarget[2]),
+                                 fFlightTarget[3], sOrigin.Position, sOrigin.Orientation,
+                                 *m_vecFlightSystems[r], cHomeTarget, fHomeYaw);
+               FlightTrace("exchange", strId, unCmdTick, cHomeTarget.GetX());
+               FlightTrace("position", strId, GetSpace().GetSimulationClock(),
+                           m_vecFlightSystems[r]->GetPositionReading().GetX());
+               FlightTrace("velocity", strId, GetSpace().GetSimulationClock(),
+                           m_vecFlightSystems[r]->GetVelocityReading().GetX());
+               m_vecControllers[r]->SetFlightCommand(cHomeTarget, fHomeYaw, unArmed != 0);
             }
             break;
          }
@@ -588,7 +718,7 @@ void CSwarmdeckBridgeLoopFunctions::ResetAllRobots() {
 void CSwarmdeckBridgeLoopFunctions::Reset() {
    ResetAllRobots();
    m_bHavePrevPose = false;
-   m_bStarted = false;
+   m_cPacer.Reset();
 }
 
 void CSwarmdeckBridgeLoopFunctions::Destroy() {

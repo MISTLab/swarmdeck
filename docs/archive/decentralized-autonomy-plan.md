@@ -30,9 +30,10 @@ available as a rollback option.
 
 The current default runs one central SwarmDeck graph optimizer. Adapters send
 keyframes to the server, which forwards them to that optimizer. Robots can pull
-2D navigation maps back from the server. MGG runs per robot, maintains its own
-OctoMap, and sends paths through PCI; SwarmDeck currently forwards only the final
-pose to navigation. In simulation, NavFn replans that goal and DWB controls motion.
+2D navigation maps back from the server. At this baseline, MGG ran per robot,
+maintained its own occupancy map (since retired), and sent paths through PCI;
+SwarmDeck forwarded only the final pose to navigation. In simulation, NavFn
+replans that goal and DWB controls motion.
 Peer MGG graph exchange is not connected. Adapter disconnect handling currently
 cancels exploration and navigation.
 

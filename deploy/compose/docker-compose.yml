@@ -45,9 +45,11 @@ services:
       # Every replica upload, moving command and reset is fenced on the fleet
       # mission; the host reset supervisor shares this directory.
       SWARMDECK_MISSION_ID: "${SWARMDECK_MISSION_ID:?Set a fresh fleet mission UUID}"
-      SWARMDECK_SIM_RESET_DIR: /app/sessions/simulation-reset
+      SWARMDECK_SIM_RESET_DIR: /app/sessions/${SWARMDECK_SIM_RESET_NAME:-simulation-reset}
+    # Host ports and the reset directory follow SWARMDECK_SIM_SLOT, so several
+    # stacks can run side by side (deploy/simulation_launch.py sets them).
     ports:
-      - "8080:8080"
+      - "${SWARMDECK_SERVER_PORT:-8080}:8080"
     volumes:
       - ../../sessions:/app/sessions
       - ../../configs:/app/configs:ro
@@ -161,7 +163,7 @@ services:
       mediamtx:
         condition: service_started
     ports:
-      - "5173:80"
+      - "${SWARMDECK_UI_PORT:-5173}:80"
     restart: unless-stopped
 
   # Robots publish one H.264 RTSP stream each; MediaMTX fans those streams out
@@ -177,13 +179,13 @@ services:
       # Keep a TCP ICE fallback for networks that block UDP.
       MTX_WEBRTCLOCALTCPADDRESS: ":8189"
     ports:
-      - "8554:8554"   # RTSP ingest from robots
-      - "8000:8000/udp" # RTSP RTP UDP stream
-      - "8001:8001/udp" # RTSP RTCP UDP control
-      - "8889:8889"   # WHEP WebRTC egress to browser
-      - "8891:8889"   # diagnostic WHEP port for browser direct-test
-      - "8189:8189/udp" # WebRTC ICE media
-      - "8189:8189/tcp" # WebRTC ICE fallback
+      - "${SWARMDECK_RTSP_PORT:-8554}:8554"   # RTSP ingest from robots
+      - "${SWARMDECK_RTP_PORT:-8000}:8000/udp" # RTSP RTP UDP stream
+      - "${SWARMDECK_RTCP_PORT:-8001}:8001/udp" # RTSP RTCP UDP control
+      - "${SWARMDECK_WHEP_PORT:-8889}:8889"   # WHEP WebRTC egress to browser
+      - "${SWARMDECK_WHEP_TEST_PORT:-8891}:8889"   # diagnostic WHEP port for browser direct-test
+      - "${SWARMDECK_ICE_PORT:-8189}:8189/udp" # WebRTC ICE media
+      - "${SWARMDECK_ICE_PORT:-8189}:8189/tcp" # WebRTC ICE fallback
     restart: unless-stopped
 
   # --- ARGoS profile ------------------------------------------------------
@@ -197,7 +199,7 @@ services:
       args:
         # Pinned: a moving simulator is not a baseline. Bump deliberately, and
         # only together with whatever in swarmdeck_sim needs the new commit.
-        ARGOS_REF: "${ARGOS_REF:-9e2826f0}"
+        ARGOS_REF: "${ARGOS_REF:-90a4c804}"
     image: swarmdeck-argos:local
     depends_on:
       # `sim` only, deliberately. Both of ARGoS's sockets are bound by other
@@ -211,11 +213,13 @@ services:
       sim:
         condition: service_started
     environment:
+      SWARMDECK_RECORD_CONTROLLER_GOALS: "${SWARMDECK_RECORD_CONTROLLER_GOALS:-0}"
       RUNTIME_DIR: /run/swarmdeck
       # The portable default. `make up-argos-gpu` turns it off and hands the
       # container a real device; measured at 0.93x real time on lavapipe with
       # four robots, a 17-ring lidar and 320x240 RGB-D cameras.
       SWARMDECK_SOFTWARE_RENDER: "${SWARMDECK_SOFTWARE_RENDER:-true}"
+      SWARMDECK_FLIGHT_TRACE: "${SWARMDECK_FLIGHT_TRACE:-0}"
     volumes:
       # Bistro assets (2.6 GB) live in the sibling argos3-examples checkout,
       # which is a layout scenario/worlds.py already looks for. They
@@ -251,6 +255,7 @@ services:
         condition: service_healthy
         required: false
     environment:
+      SWARMDECK_FLIGHT_TRACE: "${SWARMDECK_FLIGHT_TRACE:-0}"
       FASTRTPS_DEFAULT_PROFILES_FILE: /app/deploy/dds/fastdds_large_data.xml
       # Which sensor channels ARGoS streams to the external estimator.
       # Ultra-Fusion (lwio) never read the camera; FAST-LIVO2 needs it, and
@@ -258,6 +263,9 @@ services:
       # Render cost scales with this; 640,480 gives a photometric estimator
       # something to track where 320,240 of a sparse scene does not.
       SWARMDECK_CAMERA_RESOLUTION: "${SWARMDECK_CAMERA_RESOLUTION:-320,240}"
+      # "rgb", or "none" for no camera, in trials that use neither video nor
+      # detections: the planners read the lidar (configs/README-simspeed.md).
+      SWARMDECK_CAMERA_MODALITIES: "${SWARMDECK_CAMERA_MODALITIES:-rgb,depth}"
       SWARMDECK_ESTIMATOR_CHANNELS: "${SWARMDECK_ESTIMATOR_CHANNELS:-imu,lidar,wheels}"
       BACKEND_HOST: server
       BACKEND_PORT: "8080"
@@ -409,16 +417,61 @@ services:
       # MGG's frontier tour (on) and fleet auction (off); deploy/mgg/robot.launch.py.
       SWARMDECK_MGG_TOUR: "${SWARMDECK_MGG_TOUR:-1}"
       SWARMDECK_MGG_FLEET: "${SWARMDECK_MGG_FLEET:-0}"
+      # mgg (default) or omniplanner; deploy/mgg/robot.launch.py.
+      SWARMDECK_GROUND_PLANNER: "${SWARMDECK_GROUND_PLANNER:-mgg}"
     volumes:
       - ../../configs:/app/configs:ro
       - ../mgg:/app/deploy/mgg:ro
+      - ../../adapters/drone_config.py:/app/adapters/drone_config.py:ro
+      - ../../adapters/ego_route.py:/app/adapters/ego_route.py:ro
       - ../dds:/app/deploy/dds:ro
-      - ../../sessions/simulation-reset:/run/swarmdeck-reset
+      - ../../sessions/${SWARMDECK_SIM_RESET_NAME:-simulation-reset}:/run/swarmdeck-reset
       - peer_maps:/maps:ro
-    command: ["bash", "-lc", "source /opt/ros/jazzy/setup.bash && source /opt/mgg/ros2/install/setup.bash && exec python3 /app/deploy/mgg/supervisor.py"]
+    command: ["bash", "-lc", "source /opt/ros/jazzy/setup.bash && source /opt/mgg/ros2/install/setup.bash && { [ ! -f /opt/omni_ws/install/setup.bash ] || source /opt/omni_ws/install/setup.bash; } && exec python3 /app/deploy/mgg/supervisor.py"]
     depends_on:
       sim:
         condition: service_started
+  # EGO-Planner-Swarm and the setpoint bridge for each drone of the fleet
+  # (docs/operations/drone-scout.md). Started by sim-up only when the
+  # scenario has a drone.
+  drone:
+    profiles: ["argos"]
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.drone
+    image: swarmdeck-drone:local
+    network_mode: service:sim
+    ipc: service:sim
+    # A runaway EGO stops at this cgroup bound, killed by the container's
+    # own OOM killer (it is the largest process here by far), and the
+    # launch respawns it (deploy/drone/drone.launch.py). Run drone-r5:
+    # EGO reached 20.8 GB, the host's global OOM killer fired and the same
+    # pressure dropped the adapter's websocket. EGO runs at about 0.2 GB
+    # (docs/operations/drone-scout.md); no swap past the bound.
+    mem_limit: "${SWARMDECK_DRONE_MEM_LIMIT:-4g}"
+    memswap_limit: "${SWARMDECK_DRONE_MEM_LIMIT:-4g}"
+    environment:
+      ROS_DOMAIN_ID: "${SWARMDECK_TEST_DOMAIN:-173}"
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/deploy/dds/fastdds_large_data.xml
+      SWARMDECK_CONFIG: "${SWARMDECK_CONFIG:-/app/configs/4robot.yaml}"
+      SWARMDECK_ROBOT_COUNT: "${SWARMDECK_ROBOT_COUNT:-}"
+      # Lead of the setpoint along EGO's commanded velocity: 1.0 s, measured
+      # with the scripted flight check (docs/operations/drone-scout.md).
+      SWARMDECK_DRONE_LEAD_S: "${SWARMDECK_DRONE_LEAD_S:-1.0}"
+      # Empty: the drone profile's cruise speed.
+      SWARMDECK_DRONE_SPEED_MPS: "${SWARMDECK_DRONE_SPEED_MPS:-}"
+    volumes:
+      - ../../configs:/app/configs:ro
+      - ../drone:/app/deploy/drone:ro
+      - ../dds:/app/deploy/dds:ro
+      - ../../swarmdeck_ros/src:/app/swarmdeck_ros/src:ro
+      - ../../adapters/protocol:/app/adapters/protocol:ro
+      - ../../adapters/drone_config.py:/app/adapters/drone_config.py:ro
+    command: ["bash", "-lc", "source /opt/ros/jazzy/setup.bash && source /opt/ego/install/setup.bash && exec ros2 launch /app/deploy/drone/drone.launch.py"]
+    depends_on:
+      sim:
+        condition: service_started
+    restart: unless-stopped
 
   peer0: &peer0
     build:
@@ -428,18 +481,28 @@ services:
     network_mode: service:sim
     ipc: service:sim
     environment: &peer-env
+      SWARMDECK_MESH: "${SWARMDECK_MESH:-0}"
       SWARMDECK_MOLA_PLANNER_MAPS: "${SWARMDECK_MOLA_PLANNER_MAPS:-true}"
       SWARMDECK_PLANNING_PRODUCT_ROOT: "${SWARMDECK_PLANNING_PRODUCT_ROOT:-}"
       PYTHONPATH: /app
       ROS_DOMAIN_ID: "${SWARMDECK_TEST_DOMAIN:-173}"
       FASTRTPS_DEFAULT_PROFILES_FILE: /app/deploy/dds/fastdds_large_data.xml
       SWARMDECK_MISSION_ID: "${SWARMDECK_MISSION_ID:?Set a fresh fleet mission UUID}"
-      SWARMDECK_PEER_NAMES: '${SWARMDECK_PEER_NAMES:-["robot_0","robot_1","robot_2","robot_3"]}'
+      SWARMDECK_PEER_NAMES: "${SWARMDECK_PEER_NAMES:?Set the ordered JSON fleet robot names}"
       SWARMDECK_PEER_INDEX: "0"
       SWARMDECK_USE_SIM_TIME: "true"
       SWARMDECK_CAPTURE_PROVIDER: "${SWARMDECK_CAPTURE_PROVIDER:-unknown}"
       SWARMDECK_CSLAM_KEYFRAME_SPACING_M: "${SWARMDECK_CSLAM_KEYFRAME_SPACING_M:-0.5}"
       SWARMDECK_COLOR_FRAME_CONVENTION: body
+      # Ground platforms only; BridgeDepthCapture force-disables the drone.
+      # Override this environment block on any peerN to disable it per robot.
+      SWARMDECK_DEPTH_ENABLED: "${SWARMDECK_DEPTH_ENABLED:-true}"
+      SWARMDECK_DEPTH_INFO_TOPIC: "${SWARMDECK_DEPTH_INFO_TOPIC:-}"
+      SWARMDECK_DEPTH_STRIDE: "${SWARMDECK_DEPTH_STRIDE:-8}"
+      SWARMDECK_DEPTH_MIN_M: "${SWARMDECK_DEPTH_MIN_M:-0.15}"
+      SWARMDECK_DEPTH_RANGE_M: "${SWARMDECK_DEPTH_RANGE_M:-3.5}"
+      SWARMDECK_DEPTH_HZ: "${SWARMDECK_DEPTH_HZ:-2.0}"
+      SWARMDECK_DEPTH_MAX_POSE_AGE_S: "${SWARMDECK_DEPTH_MAX_POSE_AGE_S:-0.1}"
       SWARMDECK_SIM_RESET_DIR: /run/swarmdeck-reset
       SWARMDECK_PEER_BODY_MASK: "${SWARMDECK_PEER_BODY_MASK:-false}"
       SWARMDECK_PEER_PLATFORMS: "${SWARMDECK_PEER_PLATFORMS:-}"
@@ -453,7 +516,7 @@ services:
       - ../../swarmdeck_ros/src/swarmdeck_peer:/cslam_ws/src/swarmdeck_peer:ro
       - ../dds:/app/deploy/dds:ro
       - peer_maps:/maps
-      - ../../sessions/simulation-reset:/run/swarmdeck-reset:ro
+      - ../../sessions/${SWARMDECK_SIM_RESET_NAME:-simulation-reset}:/run/swarmdeck-reset:ro
     command: ["bash", "-c", "source /opt/ros/jazzy/setup.bash && source /cslam_ws/install/setup.bash && exec ros2 launch swarmdeck_peer peer.launch.py"]
     depends_on:
       sim:
@@ -474,6 +537,16 @@ services:
     environment:
       <<: *peer-env
       SWARMDECK_PEER_INDEX: "3"
+  peer4:
+    <<: *peer0
+    environment:
+      <<: *peer-env
+      SWARMDECK_PEER_INDEX: "4"
+  peer5:
+    <<: *peer0
+    environment:
+      <<: *peer-env
+      SWARMDECK_PEER_INDEX: "5"
 
   mapping:
     build:

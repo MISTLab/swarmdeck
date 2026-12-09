@@ -3,6 +3,7 @@
 import io
 import hashlib
 import json
+import math
 from pathlib import Path
 import struct
 import sys
@@ -69,7 +70,15 @@ def rig(monkeypatch):
         cliff_max_slope=np.radians(bridge.CLIFF_MAX_SLOPE_DEG),
         footprint_half_extents=(0.5, 0.4),
     )
-    for name in ("base", "odom", "lidar", "camera", "nav_scan", "nav_prox"):
+    for name in (
+        "base",
+        "footprint",
+        "odom",
+        "lidar",
+        "camera",
+        "nav_scan",
+        "nav_prox",
+    ):
         setattr(robot, "frame_" + name, name)
     for name in (
         "truth",
@@ -114,6 +123,7 @@ def packet(sensor_tick=90, valid=True, hits=0, max_range=30.0, odom_pose=None):
         + struct.pack("<BIIIf", 1, sensor_tick, 1, 1, 60.0)
         + b"\xff\x00\x00\x01"
         + struct.pack("<f", 2.0)
+        + b"\x00"  # No flight system.
     )
 
 
@@ -377,10 +387,34 @@ def test_reconnect_and_clock_rewind_clear_sensor_epoch(rig):
     node.robots = {"r": robot}
     node.running = True
     node.pub_clock = Mock()
+    node.pub_mesh = Mock()
     node._send_commands = Mock()
+    mesh = json.dumps(
+        dict(
+            version=1,
+            range_m=50.0,
+            unlimited=False,
+            cap_bandwidth=True,
+            base_station="base_station",
+            routes=[
+                dict(
+                    source=s,
+                    destination=d,
+                    reachable=True,
+                    hops=0 if s == d else 1,
+                    rate_mbps=300.0,
+                )
+                for s in ("base_station", "r")
+                for d in ("base_station", "r")
+            ],
+        )
+    ).encode()
     sock = Socket(
         b"".join(
-            struct.pack("<4sIII", bridge.OBSERVATION_MAGIC, tick, 100, 1) + packet(tick)
+            struct.pack("<4sIII", b"SDB4", tick, 100, 1)
+            + packet(tick)
+            + struct.pack("<II", tick, len(mesh))
+            + mesh
             for tick in (100, 10)
         )
     )
@@ -429,6 +463,7 @@ def full_packet(sensor_tick=90):
             + bytes(range(6))
             + b"\x01"
             + struct.pack("<2f", 1.5, 2.5)
+            + b"\x00"  # No flight system.
         ),
         points,
         odom,
@@ -466,7 +501,12 @@ def test_full_observation_publishes_every_product(rig, monkeypatch):
     assert vars(odom.pose.pose.position) == {"x": odo[0], "y": odo[1], "z": odo[2]}
     assert vars(odom.twist.twist.linear) == {"x": odo[7], "y": odo[8], "z": odo[9]}
     tf = published(robot.pub_tf).transforms
-    assert [t.child_frame_id for t in tf] == ["base", "nav_scan", "nav_prox"]
+    assert [t.child_frame_id for t in tf] == [
+        "base",
+        "nav_scan",
+        "nav_prox",
+        "footprint",
+    ]
     assert vars(tf[1].transform.translation) == {"x": odo[0], "y": odo[1], "z": 0.0}
     assert tf[2].transform.rotation.w == pytest.approx(np.sqrt(0.5))
     assert tf[2].transform.rotation.z == pytest.approx(np.sqrt(0.5))
@@ -554,3 +594,104 @@ def test_full_observation_publishes_every_product(rig, monkeypatch):
     depth = published(robot.pub_depth)
     assert (depth.encoding, depth.step) == ("32FC1", 8)
     assert depth.data == struct.pack("<2f", 1.5, 2.5)
+
+
+def test_base_footprint_keeps_the_body_position_and_heading_without_its_tilt(rig):
+    """Nav2 follows MGG's paths in base_footprint: a rolled base_link turned
+    a path pose's height over the base into a sideways offset."""
+    _, robot = rig
+    roll, pitch, yaw = math.radians(11.3), math.radians(-3.0), math.radians(40.0)
+    cr, sr = math.cos(roll / 2), math.sin(roll / 2)
+    cp, sp = math.cos(pitch / 2), math.sin(pitch / 2)
+    cy, sy = math.cos(yaw / 2), math.sin(yaw / 2)
+    quaternion = (
+        cr * cp * cy + sr * sp * sy,
+        sr * cp * cy - cr * sp * sy,
+        cr * sp * cy + sr * cp * sy,
+        cr * cp * sy - sr * sp * cy,
+    )
+    odo = (1.0, 2.0, 0.36, *quaternion) + (0.0,) * 6
+
+    bridge._publish_odometry(robot, odo, NS(sec=1, nanosec=0))
+
+    tf = {t.child_frame_id: t for t in published(robot.pub_tf).transforms}
+    level = tf["footprint"]
+    assert level.header.frame_id == "odom"
+    assert vars(level.transform.translation) == {"x": 1.0, "y": 2.0, "z": 0.0}
+    rotation = level.transform.rotation
+    assert (rotation.x, rotation.y) == (0.0, 0.0)
+    assert 2 * math.atan2(rotation.z, rotation.w) == pytest.approx(yaw)
+
+
+def test_ground_capture_pose_keeps_preceding_pose_without_drone_age_limit():
+    robot = NS(odom_pose_history={100: (1, 2, 3), 120: (4, 5, 6)})
+    assert bridge._capture_pose(robot, 111, 100) == (1, 2, 3)
+    assert bridge._capture_pose(robot, 99, 100) is None
+
+
+def test_capture_pose_fallback_is_at_most_a_tenth_second_old():
+    robot = NS(odom_pose_history={100: (1, 2, 3), 120: (4, 5, 6)})
+    assert bridge._capture_pose(robot, 100, 100) == (1, 2, 3)
+    assert bridge._capture_pose(robot, 110, 100) == (1, 2, 3)
+    assert bridge._capture_pose(robot, 111, 100, max_age_s=0.1) is None
+    assert bridge._capture_pose(robot, 99, 100) is None
+    assert bridge._capture_pose(robot, 105, 50) == (1, 2, 3)
+    assert bridge._capture_pose(robot, 106, 50, max_age_s=0.1) is None
+
+
+def test_stale_capture_skips_odom_publication_and_counts_it():
+    robot = NS(
+        odom_pose_history={100: (1, 2, 3)}, pub_points_odom=Mock(), frame_odom="r/odom"
+    )
+    robot.pub_points_odom.get_subscription_count.return_value = 1
+    node = NS(get_logger=lambda: Mock())
+    bridge.ArgosBridge._publish_odom_cloud(node, robot, b"", 111, NS(), 100)
+    assert robot.odom_cloud_skipped == 1
+    robot.pub_points_odom.publish.assert_not_called()
+
+
+def test_nominal_capture_history_never_skips_pose():
+    robot = NS(odom_pose_history={})
+    for tick in range(10, 8301, 10):
+        robot.odom_pose_history[tick] = (tick, 0, 0)
+        assert bridge._capture_pose(robot, tick, 100) == (tick, 0, 0)
+        assert bridge._capture_pose(robot, tick + 1, 100) == (tick, 0, 0)
+    assert getattr(robot, "odom_cloud_skipped", 0) == 0
+
+
+def test_nominal_r7_trajectory_captures_publish_without_skips(rig, monkeypatch):
+    import gzip
+    import math
+
+    node, robot = rig
+    monkeypatch.setattr(bridge, "PointStamped", message, raising=False)
+    robot.pub_points_odom = Mock()
+    robot.pub_points_odom.get_subscription_count.return_value = 1
+    robot.pub_origin_odom = Mock()
+    robot.lidar_z = -0.08
+    robot.lidar_min_range = 0.45
+    fixture = (
+        Path(__file__).resolve().parents[4] / "adapters/test/data/r7_gate_crop.json.gz"
+    )
+    with gzip.open(fixture, "rt") as stream:
+        trajectory = json.load(stream)["trajectory"]
+    raw = np.zeros(1, dtype=bridge.LIDAR_DTYPE)
+    raw["x"], raw["hit"] = 2.0, 1
+    pitch = 0.665
+    for stamp, x, y, z in trajectory:
+        tick = round(stamp * 100)
+        pose = (x, y, z, math.cos(pitch / 2), 0.0, math.sin(pitch / 2), 0.0)
+        robot.odom_pose_history = {
+            tick: pose,
+            tick + 10: (x + 0.36, y, z, 1.0, 0.0, 0.0, 0.0),  # receive-time at 3.6 m/s
+        }
+        node._publish_odom_cloud(
+            robot, raw.tobytes(), tick, bridge._stamp_of(tick, 100), 100
+        )
+        origin = robot.pub_origin_odom.publish.call_args.args[0]
+        assert (origin.point.x, origin.point.y, origin.point.z) == pytest.approx(
+            (x - 0.08 * math.sin(pitch), y, z - 0.08 * math.cos(pitch))
+        )
+        assert origin.header.stamp.sec == tick // 100
+    assert robot.pub_points_odom.publish.call_count == len(trajectory)
+    assert getattr(robot, "odom_cloud_skipped", 0) == 0

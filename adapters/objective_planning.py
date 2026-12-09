@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 import threading
 import time
@@ -25,14 +25,20 @@ from adapters.peer_separation import (
 from autonomy.live_mapping import navigation_goal
 
 MAX_NAV_FAILURE_REASON_LENGTH = 512
+# A route home is sent on to the home keyframe once the map has moved it this
+# far (m) in the planning frame: a third of the default goal tolerance.
+HOME_MOVED_M = 0.1
 # How often controller recovery checks whether a tilt retreat has ended, s.
 TILT_RETREAT_POLL_S = 0.1
 FULL_ROUTE_ENDPOINT_TOLERANCE_M = 0.001
+# Matches MGG's default reach distance; planning.goal_tolerance_m overrides it.
+DEFAULT_GOAL_TOLERANCE_M = 0.3
 # PlanObjective.Response.DEPARTURE_FIRST: a validated departure leg to a
 # refuge where the robot can turn, not the objective's route. MGG's stored
 # reverse exit or an ordinary departure, forward or reverse. Read from the
 # message when installed; mgg_msgs before the constant lacks it.
 DEPARTURE_FIRST_STATUS = 5
+CONTINUE_ROUTE_STATUS = 6
 # Departure legs one objective may take; MGG asking for another fails it.
 MAX_DEPARTURE_LEGS = 2
 # MGG applies a stored reverse exit while the robot is within its
@@ -86,6 +92,7 @@ class MggObjectivePlanning:
             )
         self.component_id = str(config.get("component_id") or self.frame)
         self.timeout_s = max(0.1, float(config.get("objective_timeout_s", 30.0)))
+        self.goal_tolerance_m = config.get("goal_tolerance_m", DEFAULT_GOAL_TOLERANCE_M)
         self.planar_tolerance_m = max(
             0.0, float(config.get("planar_tolerance_m", 0.10))
         )
@@ -140,6 +147,13 @@ class MggObjectivePlanning:
             600.0,
             DEFAULT_PRIORITY_WAIT_MAX_S,
         )
+        self.objective_execution_deadline_s = self._bounded_float(
+            config.get("objective_execution_deadline_s", 600.0), 1.0, 3600.0, 600.0
+        )
+        self._continuation_route = None
+        self._continuation_seen = False
+        self._last_continuation_endpoint = None
+        self._continuation_deadline = 0.0
         self.home = config.get("home")
         self._lock = threading.RLock()
         self._objective_kind = None
@@ -238,7 +252,18 @@ class MggObjectivePlanning:
         except (TypeError, ValueError):
             return None
 
-    def _goal_in_frame(self, goal, authority):
+    def _home_goal(self, authority, fallback):
+        """The home goal: the authority's home, else `fallback`. A bridge
+        with a `flight_home_goal` hook (a drone) moves it where it can fly
+        to: its pad at take-off height, which MGG's aerial graph can link."""
+        goal = self._authority_home(authority) or fallback
+        hook = getattr(self.bridge, "flight_home_goal", None)
+        return hook(goal) if callable(hook) and goal is not None else goal
+
+    def _goal_in_frame(self, goal, authority, objective=None):
+        """``goal`` resolved in the planning frame. A ``navigate`` goal is
+        then handed to a bridge's `flight_navigate_goal` hook (a drone),
+        which holds its height where it can fly, or refuses it."""
         if not isinstance(goal, dict):
             raise ValueError("objective goal is required")
         resolved = deepcopy(goal)
@@ -248,6 +273,7 @@ class MggObjectivePlanning:
             if transform is None:
                 raise ValueError("objective has no navigation transform")
             resolved.update(navigation_goal(component_goal, transform))
+        explicit_height = "z" in resolved and resolved.get("_height_explicit", True)
         if "z" not in resolved:
             # A 2-D goal has no absolute floor selection. Seed ground projection
             # from the robot's current altitude, not the odometry origin.
@@ -267,6 +293,15 @@ class MggObjectivePlanning:
             raise ValueError("objective goal contains nonfinite coordinates")
         resolved.update(dict(zip(("x", "y", "z", "yaw"), values)))
         resolved["frame_id"] = self.frame
+        hook = getattr(self.bridge, "flight_navigate_goal", None)
+        if objective == "navigate" and callable(hook):
+            # Do not present a synthesized current altitude as a 3-D click.
+            if not explicit_height:
+                resolved.pop("z")
+            resolved = hook(resolved)
+            # Requalification may receive this resolved goal again. Preserve
+            # whether its altitude came from the operator, not our clamp.
+            resolved["_height_explicit"] = explicit_height
         return resolved
 
     def _navigation_to_planning(self, current, authority):
@@ -391,7 +426,7 @@ class MggObjectivePlanning:
         authority = deepcopy(self._authority() or {})
         identity = self._map_identity(authority)
         try:
-            goal = self._goal_in_frame(requested, authority)
+            goal = self._goal_in_frame(requested, authority, "navigate")
         except (KeyError, TypeError, ValueError) as exc:
             return "failed", str(exc), None
         outcome, reason, plan = self._call_once(
@@ -403,6 +438,22 @@ class MggObjectivePlanning:
             else None
         )
         return outcome, reason, probe
+
+    def probe_home_route(self):
+        """The route home as MGG would plan it now, without driving.
+
+        The drone's battery budget needs the length of the global-graph route
+        home every few seconds (drone scout §4.3). Returns (outcome, reason,
+        plan) like probe_route.
+        """
+        authority = deepcopy(self._authority() or {})
+        try:
+            goal = self._goal_in_frame(
+                self._home_goal(authority, self.home), authority, "return_home"
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            return "failed", str(exc), None
+        return self._call_once("return_home", goal, None, authority=authority)
 
     def _call_once(self, objective, goal, generation, deadline=None, *, authority=None):
         if authority is None:
@@ -449,7 +500,23 @@ class MggObjectivePlanning:
         departure = response.status == getattr(
             self.service_type.Response, "DEPARTURE_FIRST", DEPARTURE_FIRST_STATUS
         )
-        if not departure and response.status != self.service_type.Response.SUCCEEDED:
+        continuation = response.status == getattr(
+            self.service_type.Response, "CONTINUE_ROUTE", CONTINUE_ROUTE_STATUS
+        )
+        if continuation and (
+            objective != "return_home"
+            or not callable(getattr(self.bridge, "flight_home_goal", None))
+        ):
+            return (
+                "failed",
+                "route continuation is only supported for aerial return home",
+                None,
+            )
+        if (
+            not departure
+            and not continuation
+            and response.status != self.service_type.Response.SUCCEEDED
+        ):
             reason = str(
                 getattr(response, "reason", "") or "MGG objective was rejected"
             )
@@ -468,6 +535,58 @@ class MggObjectivePlanning:
             )
         except (AttributeError, TypeError, ValueError) as exc:
             return "failed", f"MGG returned an unsupported path: {exc}", None
+        if continuation:
+            try:
+                current = self.bridge.map_pose()
+                xyz = tuple(float(current[k]) for k in ("x", "y", "z"))
+                if self.frame != self.bridge.navigation_frame.lstrip("/"):
+                    xyz = self._navigation_to_planning(
+                        dict(zip(("x", "y", "z"), xyz)), authority
+                    )
+                if not all(math.isfinite(v) for v in xyz):
+                    raise ValueError
+            except (AttributeError, KeyError, TypeError, ValueError):
+                return "failed", "no current 3D pose for route continuation", None
+            start, end = plan.poses[0], plan.poses[-1]
+            if (
+                math.dist((start.x, start.y, start.z), xyz)
+                > self.departure_start_tolerance_m
+            ):
+                return "failed", "route continuation does not start at the robot", None
+            if math.dist((start.x, start.y, start.z), (end.x, end.y, end.z)) < 0.05:
+                return "failed", "route continuation makes no endpoint progress", None
+            with self._lock:
+                previous = (
+                    self._last_continuation_endpoint if generation is not None else None
+                )
+            if (
+                previous is not None
+                and math.dist(previous, (end.x, end.y, end.z)) < 0.05
+            ):
+                return "failed", "route continuation repeats the reached endpoint", None
+            available = getattr(response, "home_route_length_available", False)
+            if type(available) is not bool:
+                return "failed", "invalid home route estimate availability", None
+            estimate = None
+            if available:
+                estimate = getattr(response, "estimated_home_route_length_m", None)
+                prefix_length = sum(
+                    math.dist((a.x, a.y, a.z), (b.x, b.y, b.z))
+                    for a, b in zip(plan.poses, plan.poses[1:])
+                )
+                if (
+                    type(estimate) not in (int, float)
+                    or not math.isfinite(estimate)
+                    or estimate < 0
+                    or estimate + 1e-8 < prefix_length
+                ):
+                    return "failed", "invalid estimated home route length", None
+            plan = replace(
+                plan,
+                objective_continuation=True,
+                estimated_home_route_length_m=estimate,
+            )
+            return "continuation", str(getattr(response, "reason", "")), plan
         if departure:
             # Only the leg to the refuge: it ends there, not at the goal.
             refused = self._departure_start_error(plan, authority)
@@ -476,7 +595,13 @@ class MggObjectivePlanning:
             reason = str(getattr(response, "reason", "") or "").strip()
             return "departure", reason or "MGG asked for a departure leg first", plan
         endpoint = plan.poses[-1]
-        distance = math.hypot(endpoint.x - goal["x"], endpoint.y - goal["y"])
+        distance = (
+            math.dist(
+                (endpoint.x, endpoint.y, endpoint.z), (goal["x"], goal["y"], goal["z"])
+            )
+            if callable(getattr(self.bridge, "flight_home_goal", None))
+            else math.hypot(endpoint.x - goal["x"], endpoint.y - goal["y"])
+        )
         if distance > FULL_ROUTE_ENDPOINT_TOLERANCE_M:
             return "failed", "MGG whole route endpoint differs from objective", None
         return "ready", "", plan
@@ -559,6 +684,12 @@ class MggObjectivePlanning:
             self._peer_stops = 0
             self._priority_waited_s = 0.0
             self._departure_legs = 0
+            self._continuation_route = None
+            self._continuation_seen = False
+            self._last_continuation_endpoint = None
+            self._continuation_deadline = (
+                time.monotonic() + self.objective_execution_deadline_s
+            )
             self._departure_route = None
             self._completed_route = None
             self._arrived_leg = None
@@ -595,12 +726,45 @@ class MggObjectivePlanning:
         else:
             probe = None
             if claim.objective == "return_home":
-                goal = self._authority_home(authority) or goal or self.home
+                goal = self._home_goal(authority, goal or self.home)
             try:
-                goal = self._goal_in_frame(goal, authority)
+                goal = self._goal_in_frame(goal, authority, claim.objective)
             except ValueError as exc:
                 self._fail_if_current(str(exc), claim.generation)
                 return False
+        from adapters.local_execution import (
+            flies_local_paths,
+            ground_robot,
+            local_executor,
+        )
+
+        if ground_robot(self.bridge) or flies_local_paths(self.bridge):
+            try:
+                tolerance_m = float(goal.get("tolerance_m", self.goal_tolerance_m))
+                if not math.isfinite(tolerance_m) or tolerance_m < 0:
+                    raise ValueError
+            except (TypeError, ValueError, OverflowError):
+                self._fail_if_current("invalid goal tolerance", claim.generation)
+                return False
+            # The local planner requests global guidance itself. Never execute
+            # PlanObjective's whole route or a legacy DEPARTURE_FIRST leg.
+            with self.bridge._goal_lock:
+                if not self._owns(claim.generation):
+                    return False
+                executor = local_executor(self.bridge)
+                session = executor.begin(
+                    "FOLLOW_ROUTE",
+                    claim.generation,
+                    goal=goal,
+                    tolerance_m=tolerance_m,
+                    route=probe.plan.poses if probe is not None else (),
+                )
+                if session is None:
+                    self._fail_if_current(executor.reason, claim.generation)
+                    return False
+                with self._lock:
+                    self._objective_goal = deepcopy(goal)
+                return True
         deadline = time.monotonic() + self.timeout_s
         for attempt in range(self.authority_replan_max_attempts + 1):
             if not self._owns(claim.generation):
@@ -614,9 +778,9 @@ class MggObjectivePlanning:
             if outcome == "stale":
                 authority = self._authority() or {}
                 if claim.objective == "return_home":
-                    goal = self._authority_home(authority) or goal
+                    goal = self._home_goal(authority, goal)
                 try:
-                    goal = self._goal_in_frame(goal, authority)
+                    goal = self._goal_in_frame(goal, authority, claim.objective)
                 except ValueError as exc:
                     self._fail_if_current(str(exc), claim.generation)
                     return False
@@ -632,7 +796,7 @@ class MggObjectivePlanning:
                 outcome = "failed"
             if outcome == "departure":
                 outcome, reason = self._admit_departure(reason, claim.generation, epoch)
-            if outcome not in ("ready", "departure"):
+            if outcome not in ("ready", "departure", "continuation"):
                 if outcome != "superseded" and not self._explore_instead(
                     claim, goal, reason
                 ):
@@ -656,6 +820,8 @@ class MggObjectivePlanning:
                 self._objective_goal = deepcopy(goal)
                 self._active_route = (accepted, plan)
                 self._departure_route = plan if outcome == "departure" else None
+                self._continuation_route = plan if outcome == "continuation" else None
+                self._continuation_seen |= outcome == "continuation"
             return True
         return False
 
@@ -694,8 +860,9 @@ class MggObjectivePlanning:
             self._controller_departed = departed
             if uncounted:
                 self._priority_waited_s += charge_s
-            self._controller_deadline = (
-                time.monotonic() + self.controller_replan_deadline_s
+            self._controller_deadline = min(
+                time.monotonic() + self.controller_replan_deadline_s,
+                self._continuation_deadline if self._continuation_seen else math.inf,
             )
             worker = threading.Thread(
                 target=self._controller_recovery_worker,
@@ -788,9 +955,9 @@ class MggObjectivePlanning:
                         self._controller_attempts += 1
                 authority = self._authority() or {}
                 if objective == "return_home":
-                    goal = self._authority_home(authority) or goal
+                    goal = self._home_goal(authority, goal)
                 try:
-                    goal = self._goal_in_frame(goal, authority)
+                    goal = self._goal_in_frame(goal, authority, objective)
                 except ValueError as exc:
                     self._fail_if_current(str(exc), generation)
                     return
@@ -803,7 +970,7 @@ class MggObjectivePlanning:
                     outcome, reason = self._admit_departure(reason, generation, epoch)
                 if outcome == "superseded":
                     return
-                if outcome not in ("ready", "departure"):
+                if outcome not in ("ready", "departure", "continuation"):
                     self._fail_if_current(reason, generation)
                     return
                 # Checked again under the bridge's goal lock, where a terminal
@@ -812,7 +979,8 @@ class MggObjectivePlanning:
                 accepted = self.bridge.follow_path(
                     plan,
                     expected_generation=generation,
-                    pre_submit=lambda: self._recovery_epoch == epoch,
+                    pre_submit=lambda: self._recovery_epoch == epoch
+                    and self._remaining(deadline) > 0,
                 )
                 if (
                     after_leg
@@ -833,6 +1001,10 @@ class MggObjectivePlanning:
                     self._objective_goal = deepcopy(goal)
                     self._active_route = (accepted, plan)
                     self._departure_route = plan if outcome == "departure" else None
+                    self._continuation_route = (
+                        plan if outcome == "continuation" else None
+                    )
+                    self._continuation_seen |= outcome == "continuation"
                 return
         finally:
             with self._lock:
@@ -844,7 +1016,10 @@ class MggObjectivePlanning:
         # that route's, or an earlier one's, never a later route's.
         with self._lock:
             active = self._active_route
-            departed = active is not None and active[1] is self._departure_route
+            departed = active is not None and (
+                active[1] is self._departure_route
+                or active[1] is self._continuation_route
+            )
         if active is None or active[0] != self.bridge._goal_generation:
             return
         if self.bridge.nav_status == "succeeded":
@@ -854,6 +1029,14 @@ class MggObjectivePlanning:
                 if not departed:
                     self._completed_route = active[1]
             if departed:
+                if active[1] is self._continuation_route:
+                    endpoint = active[1].poses[-1]
+                    with self._lock:
+                        self._last_continuation_endpoint = (
+                            endpoint.x,
+                            endpoint.y,
+                            endpoint.z,
+                        )
                 # At the refuge: the objective itself is still to come.
                 with self._lock:
                     if self._arrived_leg is not active[1] and (
@@ -931,10 +1114,48 @@ class MggObjectivePlanning:
         # Failure takes the goal lock: never report it under the planner lock.
         self._fail_if_current(failure, active[0])
 
+    def _follow_home(self):
+        """Send a ground robot going home on to the home keyframe where the
+        map places it now. The goal is in the planning frame, which drifts
+        against the map; each loop closure on the way back moves the keyframe
+        there, and a goal kept from the command ends the route at the drifted
+        spot (fleet6-base-r1, 2026-11-14: the keyframe had moved up to 0.7 m
+        when the robots stopped at the goal of the command)."""
+        from adapters.local_execution import ground_robot, local_executor
+
+        with self._lock:
+            goal = self._objective_goal
+            if self._objective_kind != "return_home" or goal is None:
+                return
+        if not ground_robot(self.bridge):
+            return
+        authority = self._authority()
+        home = self._authority_home(authority)
+        if home is None or home["frame_id"] != goal.get("frame_id"):
+            return
+        if math.hypot(home["x"] - goal["x"], home["y"] - goal["y"]) < HOME_MOVED_M:
+            return
+        executor = local_executor(self.bridge)
+        if executor.retarget({**goal, **home}):
+            with self._lock:
+                self._objective_goal = {**goal, **home}
+
     def tick(self):
         zones = getattr(self, "terrain_exclusions", None)
         if zones is not None:
             zones.tick()  # Zone expiry, also without an Explore session.
+        self._follow_home()
+        with self._lock:
+            active = self._active_route
+            expired = (
+                self._continuation_seen
+                and active is not None
+                and active[1] is not self._completed_route
+                and time.monotonic() >= self._continuation_deadline
+            )
+        if expired and active is not None and self._owns(active[0]):
+            self._fail_if_current("aerial home objective deadline expired", active[0])
+            return
         self._check_controller_result()
 
     def decorate_state(self, state):
@@ -954,7 +1175,7 @@ class MggObjectivePlanning:
             # After a departure leg, a success in this state may be the leg's,
             # captured before the route that followed it: only the route's
             # own success, as the planner saw it, completes the objective.
-            completion_seen = not self._departure_legs or (
+            completion_seen = not (self._departure_legs or self._continuation_seen) or (
                 active is not None and active[1] is self._completed_route
             )
         active_owned = active is not None and active[0] == generation
@@ -1056,7 +1277,14 @@ def configure_objective_planning(bridge):
         bridge.objective_planner.terrain_exclusions = shared_terrain_exclusions(bridge)
     bridge.goal_exploration = None
     exploration = getattr(bridge, "exploration", None)
-    if bridge.objective_planner is not None and exploration is not None:
+    from adapters.local_execution import flies_local_paths, ground_robot
+
+    if (
+        bridge.objective_planner is not None
+        and exploration is not None
+        and not ground_robot(bridge)
+        and not flies_local_paths(bridge)
+    ):
         from adapters.goal_exploration import GoalExploration
 
         try:

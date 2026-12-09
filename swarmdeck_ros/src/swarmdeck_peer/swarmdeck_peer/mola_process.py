@@ -49,6 +49,7 @@ class PersistentImporter:
         }
         self._process: subprocess.Popen[bytes] | None = None
         self._read_buffer = bytearray()
+        self.depth_observation_contract = 0
 
     def _abort(self) -> None:
         process, self._process = self._process, None
@@ -188,6 +189,7 @@ class PersistentImporter:
         os.set_blocking(self._process.stdin.fileno(), False)
         try:
             ready = self._read_message(deadline, limit_s)
+            self.depth_observation_contract = ready.get("depth_observation_contract", 0)
             limits = ready.get("limits")
             if (
                 ready.get("protocol") != 1

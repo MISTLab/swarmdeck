@@ -22,7 +22,12 @@ REPO = Path(__file__).resolve().parents[4]
 
 BRINGUP_DELAY = 20.0
 ROBOT_STAGGER = 10.0
-INFLATION_MARGIN = 0.25
+# Wide enough to hold the controller's cost_scaling_dist (nav2_params_v2.yaml):
+# Regulated Pure Pursuit reads the distance to refused terrain off inflation.
+INFLATION_MARGIN = 0.85
+# The controller-only Nav2 stack (Regulated Pure Pursuit) over MGG's terrain
+# layer that every simulated ground robot runs.
+V2_NAV_PARAMS = "/config/nav2_params_v2.yaml"
 
 
 def prebuilt_world(cfg: dict) -> str | None:
@@ -161,6 +166,30 @@ def argos_actions(
     return actions
 
 
+def mesh_relay_actions(cfg, prefix, count):
+    """The mesh relay, in the v2 exploration architecture only.
+
+    It is the one publisher of the robots' mesh receive topics, so the fleet
+    hears no peer until it runs (adapters/mesh_transport.py). The fleet is the
+    one ARGoS spawns.
+    """
+    nodes_dir = REPO / "swarmdeck_ros" / "src" / "swarmdeck_sim" / "nodes"
+    return [
+        ExecuteProcess(
+            cmd=[
+                "python3",
+                str(nodes_dir / "swarmdeck_mesh_relay.py"),
+                "--robots",
+                ",".join(f"{prefix}{i}" for i in range(count)),
+                "--ros-args",
+                "-p",
+                "use_sim_time:=true",
+            ],
+            output="screen",
+        )
+    ]
+
+
 def sensor_mount_transforms(ns: str, robot) -> list[dict]:
     """Static ``base_link -> sensor`` edges for one simulated robot.
 
@@ -218,13 +247,14 @@ def setup(context, *args, **kwargs):
             OSError,
         ):
             pass
-    count = max(1, min(count, 5))
     prefix = cfg.get("fleet", {}).get("robot_prefix", "robot_")
     seed = cfg.get("seed", 20260801)
 
     scenario = REPO / "swarmdeck_ros" / "src" / "swarmdeck_sim" / "scenario"
     sys.path.insert(0, str(scenario))
-    from spawn_fleet import robot_spec, robot_types  # noqa: E402
+    from spawn_fleet import MAX_FLEET_ROBOTS, robot_spec, robot_types  # noqa: E402
+
+    count = max(1, min(count, MAX_FLEET_ROBOTS))
 
     types = robot_types(cfg.get("fleet", {}), count, prefix)
     actions = argos_actions(
@@ -238,6 +268,7 @@ def setup(context, *args, **kwargs):
         targets,
         odometry,
     )
+    actions += mesh_relay_actions(cfg, prefix, count)
 
     mounts = {
         f"{prefix}{i}": sensor_mount_transforms(f"{prefix}{i}", robot_spec(types[i]))
@@ -260,6 +291,50 @@ def setup(context, *args, **kwargs):
     for i in range(count):
         ns = f"{prefix}{i}"
         robot = robot_spec(types[i])
+        # A drone flies EGO-Planner's trajectories (the `drone` service), not
+        # Nav2's; with fleet.drone.planner: mgg, MGG's local paths through
+        # drone_path_follower.py.
+        if robot.flight is not None:
+            if (cfg.get("fleet", {}).get("drone") or {}).get("planner") == "mgg":
+                actions.append(
+                    ExecuteProcess(
+                        cmd=[
+                            "python3",
+                            str(scenario.parent / "nodes" / "drone_path_follower.py"),
+                            "--robot",
+                            ns,
+                            "--cruise-mps",
+                            str(min(robot.flight.max_mps, 3.5)),
+                            "--accel-mps2",
+                            "3.2",
+                            "--controller",
+                            "mpc",
+                        ],
+                        output="screen",
+                    )
+                )
+            continue
+        nav_arguments = {
+            "namespace": ns,
+            "use_sim_time": "true",
+            # The body's level frame (the bridge's base_footprint: its
+            # position and heading, no roll or pitch). RPP is planar: from a
+            # rolled base_link it reads a path pose's height as a sideways
+            # offset and steers to it.
+            "robot_base_frame": f"{ns}/base_footprint",
+            "bounded_startup": "true",
+            "use_composition": "true",
+            # Only the adapter may publish to the driver. It
+            # closes its Nav2 relay during cancel/preemption.
+            "output_cmd_vel_topic": "cmd_vel_adapter",
+            "robot_radius": f"{robot.footprint_radius:.3f}",
+            "footprint": robot.footprint,
+            "inflation_radius": f"{robot.footprint_radius + INFLATION_MARGIN:.3f}",
+        }
+        nav_arguments["params_file"] = [
+            FindPackageShare("swarmdeck_nav"),
+            V2_NAV_PARAMS,
+        ]
         actions.append(
             TimerAction(
                 period=BRINGUP_DELAY + i * ROBOT_STAGGER,
@@ -268,19 +343,7 @@ def setup(context, *args, **kwargs):
                         PythonLaunchDescriptionSource(
                             [FindPackageShare("swarmdeck_nav"), "/launch/nav.launch.py"]
                         ),
-                        launch_arguments={
-                            "namespace": ns,
-                            "use_sim_time": "true",
-                            "robot_base_frame": f"{ns}/base_link",
-                            "bounded_startup": "true",
-                            "use_composition": "true",
-                            # Only the adapter may publish to the driver. It
-                            # closes its Nav2 relay during cancel/preemption.
-                            "output_cmd_vel_topic": "cmd_vel_adapter",
-                            "robot_radius": f"{robot.footprint_radius:.3f}",
-                            "footprint": robot.footprint,
-                            "inflation_radius": f"{robot.footprint_radius + INFLATION_MARGIN:.3f}",
-                        }.items(),
+                        launch_arguments=nav_arguments.items(),
                     )
                 ],
             )

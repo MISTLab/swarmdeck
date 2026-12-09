@@ -59,9 +59,7 @@ def robot_names() -> list[str]:
             os.environ.get("SWARMDECK_CONFIG", "/app/configs/4robot.yaml")
         ) as stream:
             fleet = yaml.safe_load(stream)["fleet"]
-        count = int(
-            os.environ.get("SWARMDECK_ROBOT_COUNT") or fleet.get("robot_count", 4)
-        )
+        count = int(os.environ.get("SWARMDECK_ROBOT_COUNT") or fleet["robot_count"])
         names = [f"{fleet.get('robot_prefix', 'robot_')}{i}" for i in range(count)]
     if (
         not isinstance(names, list)

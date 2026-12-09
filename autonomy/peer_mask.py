@@ -85,14 +85,16 @@ class PeerBody:
 # import the simulation package; autonomy/tests/test_peer_mask.py imports both tables and
 # fails if they ever drift apart.
 #
-# top_height is max(deck_top, lidar_z) per platform: on all three the mapping
-# lidar stands above the deck.
+# top_height is max(deck_top, lidar_z) per platform: on the three ground
+# platforms the mapping lidar stands above the deck; the drone's hangs under
+# its body, so its top is deck_top.
 PEER_BODY_PROFILES: dict[str, PeerBody] = {
     "bunker": PeerBody(length=1.023, width=0.778, base_height=0.200, top_height=0.520),
     "scout_mini": PeerBody(
         length=0.612, width=0.580, base_height=0.1225, top_height=0.330
     ),
     "spot": PeerBody(length=1.100, width=0.500, base_height=0.500, top_height=0.470),
+    "drone": PeerBody(length=0.500, width=0.500, base_height=0.125, top_height=0.125),
 }
 
 

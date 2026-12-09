@@ -9,10 +9,11 @@ import inspect
 
 from swarmdeck_server.api.app import app
 from swarmdeck_server.api.adapter_socket import handle_adapter_message
-from swarmdeck_server.api.gui_socket import handle_gui_message
+from swarmdeck_server.api.gui_socket import _handle_gui_message
 
 EXPECTED_ROUTES = set("""
 DELETE /api/fleet/{robot_id}
+GET /api/autonomy/capabilities
 GET /api/autonomy/chunks/{digest}
 GET /api/autonomy/replicas
 GET /api/autonomy/replicas/components
@@ -97,11 +98,12 @@ def message_types(handler):
 def test_inbound_websocket_message_inventory():
     assert message_types(handle_adapter_message) == {
         "hello",
+        "command_result",
         "robot_state",
         "detections",
         "pixel_projection",
     }
-    assert message_types(handle_gui_message) == {
+    assert message_types(_handle_gui_message) == {
         "acknowledge_alert",
         "arm_camera_goal",
         "body_command",
@@ -116,6 +118,7 @@ def test_inbound_websocket_message_inventory():
         "detection_unignore",
         "discard_robot",
         "drive",
+        "flight_command",
         "remove_robot",
         "report_target",
         "reset_sim",

@@ -170,10 +170,12 @@ def _manifest(value: Any) -> MapManifest:
 def _tombstone(value: str) -> tuple[str, str]:
     stable_id, separator, reason = value.rpartition(":")
     parts = stable_id.split("/")
-    if not separator or not reason or len(parts) != 4 or parts[2] != "submap":
+    if not separator or not reason or len(parts) not in (4, 5) or parts[2] != "submap":
         raise ValueError("Invalid submap tombstone")
     try:
-        key = SubmapId(parts[0], parts[1], int(parts[3]))
+        key = SubmapId(
+            parts[0], parts[1], int(parts[3]), parts[4] if len(parts) == 5 else ""
+        )
     except (TypeError, ValueError) as exc:
         raise ValueError("Invalid submap tombstone") from exc
     if key.stable_id != stable_id:

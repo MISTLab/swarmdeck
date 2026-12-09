@@ -3,6 +3,7 @@ import { fleet } from '$lib/stores/fleet.svelte';
 import { robotDisplayName } from '$lib/robotDisplayName';
 import type { MapRobot } from '../map/mapRobot';
 import { RobotPresenceTracker } from './robotPresence';
+import { markerHeights, type MarkerHeights } from './droneMarker';
 
 export interface Robot3DEntry {
   id: string;
@@ -14,6 +15,8 @@ export interface Robot3DEntry {
   sensorCone: THREE.Mesh;
   footprintMesh: THREE.LineSegments;
   labelSprite: THREE.Sprite | null;
+  /** A flying drone's line down to the ground under it, made on first use. */
+  shadowLine: THREE.Line | null;
 }
 
 export class Robot3DManager {
@@ -72,7 +75,10 @@ export class Robot3DManager {
       // Position in world coordinates: x, y, floor clearance
       // Snaps to real terrain or cave ground elevation if available
       const groundZ = options.getGroundZ ? options.getGroundZ(robot.pose.x, robot.pose.y) : 0.0;
-      entry.group.position.set(robot.pose.x, robot.pose.y, groundZ);
+      // A drone is drawn at its own height, with a line down to the ground.
+      const heights = markerHeights(robot.pose.z, groundZ, Boolean(robot.flight));
+      entry.group.position.set(robot.pose.x, robot.pose.y, heights.bodyZ);
+      this.updateShadowLine(entry, heights);
       entry.group.rotation.set(0, 0, robot.pose.yaw);
 
       const scale = options.markerScale?.(entry.group.position, isSelected) ?? 1;
@@ -291,8 +297,35 @@ export class Robot3DManager {
       selectedRingMesh,
       sensorCone,
       footprintMesh,
-      labelSprite
+      labelSprite,
+      shadowLine: null
     };
+  }
+
+  /** A drone's height, as a dashed line down to the ground under it. */
+  private updateShadowLine(entry: Robot3DEntry, heights: MarkerHeights) {
+    if (heights.shadowBottom === null) {
+      if (entry.shadowLine) entry.shadowLine.visible = false;
+      return;
+    }
+    if (!entry.shadowLine) {
+      const geometry = new THREE.BufferGeometry();
+      geometry.setAttribute('position', new THREE.Float32BufferAttribute([0, 0, 0, 0, 0, 0], 3));
+      const material = new THREE.LineDashedMaterial({
+        color: new THREE.Color(fleet.colorOf(entry.id)),
+        dashSize: 0.15,
+        gapSize: 0.1,
+        transparent: true,
+        opacity: 0.8
+      });
+      entry.shadowLine = new THREE.Line(geometry, material);
+      entry.group.add(entry.shadowLine);
+    }
+    const positions = entry.shadowLine.geometry.getAttribute('position') as THREE.BufferAttribute;
+    positions.setZ(1, heights.shadowBottom - heights.bodyZ);
+    positions.needsUpdate = true;
+    entry.shadowLine.computeLineDistances();
+    entry.shadowLine.visible = true;
   }
 
   private createNameplateSprite(id: string, colorHex: string): THREE.Sprite {

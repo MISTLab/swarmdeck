@@ -3,7 +3,30 @@ from types import SimpleNamespace as NS
 import pytest
 
 from adapters.exploration import is_physical_no_progress_failure
-from adapters.navigation_result import navigation_failure_reason
+from adapters.navigation_result import (
+    DISCARDED_GOAL,
+    is_recoverable_controller_failure,
+    navigation_failure_reason,
+)
+
+
+def test_an_abort_with_an_empty_result_is_a_discarded_goal_and_retried():
+    """fleet6-integ7-r2 robot_1, sim 1312.1: Nav2 "Aborting handle." on a
+    splice that sat pending while the goal before it was cancelled; the empty
+    result ended Return Home as "controller failed"."""
+    empty = NS(error_msg="", error_code=0, FAILED_TO_MAKE_PROGRESS=105)
+    reason = navigation_failure_reason(empty, aborted=True)
+    assert reason == DISCARDED_GOAL
+    assert is_recoverable_controller_failure(reason)
+    assert is_recoverable_controller_failure(
+        f"controller recovery exhausted: {reason}"
+    )
+    assert not is_physical_no_progress_failure(reason)
+    assert navigation_failure_reason(empty) is None
+    told = NS(error_msg="Transform unavailable", error_code=102)
+    assert navigation_failure_reason(told, aborted=True) == (
+        "Transform unavailable; error_code=102"
+    )
 
 
 @pytest.mark.parametrize("code", [4, 105])

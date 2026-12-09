@@ -1,8 +1,8 @@
 """Exercise deployment map selection without requiring a ROS installation."""
 
 import math
+import re
 import importlib.util
-import runpy
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -69,7 +69,9 @@ def test_mola_launch_binds_exact_robot_and_mission(launch_module, monkeypatch):
         "params.yaml",
         True,
     )
-    planner = next(node for node in nodes if getattr(node, "package", "") == "mgg_ros")
+    planner = next(
+        node for node in nodes if getattr(node, "executable", "") == "mggplanner_node"
+    )
     overrides = planner.parameters[-1]
     assert overrides["map.backend"] == "mola_snapshot"
     assert overrides["map.mola.peer_root"] == f"/custom/maps/{mission}/robot_2/planning"
@@ -78,7 +80,6 @@ def test_mola_launch_binds_exact_robot_and_mission(launch_module, monkeypatch):
     assert "indexed_map_query_service" not in overrides
     assert "objective_body_evidence_policy" not in overrides
     assert "objective_ground_evidence_policy" not in overrides
-    assert overrides["auto_global_planner_low_gain_rounds"] == 3
     controller = next(
         node for node in nodes if getattr(node, "package", "") == "mgg_pci"
     )
@@ -170,7 +171,9 @@ def test_sim_fleet_models_the_selected_lidar_fov(launch_module, monkeypatch, tmp
     spec.loader.exec_module(fleet_module)
 
     nodes = fleet_module.generate_launch_description()
-    planners = [node for node in nodes if getattr(node, "package", "") == "mgg_ros"]
+    planners = [
+        node for node in nodes if getattr(node, "executable", "") == "mggplanner_node"
+    ]
     overrides = [planner.parameters[-1] for planner in planners]
     assert len(overrides) == 3
     for params in overrides:
@@ -182,14 +185,22 @@ def test_sim_fleet_models_the_selected_lidar_fov(launch_module, monkeypatch, tmp
         2.0,
         4.0,
     ]
-    physics = runpy.run_path(str(repo / "deploy/patches/argos/apply_steps.py"))[
-        "STEP_LIMITS"
-    ]
+    # The native Jolt Bunker and Scout Mini climb 0.05 m and stop at 0.06 m
+    # (_lanes/p1-qualification-20261007/native-step-limit); the pose-changing
+    # step helper is gone. MGG's 0.2 m voxels cannot resolve that, so its step
+    # tolerance and its collision sweep stay where the map puts them.
+    from swarmdeck_sim.scenario.spawn_fleet import robot_spec
+
+    assert robot_spec("bunker").max_step_height == 0.05
+    assert robot_spec("scout_mini").max_step_height == 0.05
     assert [params["PlanningParams.max_step_height"] for params in overrides[:2]] == [
-        physics[platform] for platform in ("bunker", "scout-mini")
+        0.15,
+        0.15,
     ]
-    # Native CJoltSpotModel::MAX_STEP_HEIGHT is 0.35 m; Spot no longer uses
-    # the pose-changing deployment helper. Planning must not exceed physics.
+    assert [params["PlanningParams.max_ground_height"] for params in overrides] == (
+        pytest.approx([0.2 + 0.15 + 0.175, 0.1225 + 0.15 + 0.175, 0.5 + 0.30 + 0.175])
+    )
+    # Native CJoltSpotModel::MAX_STEP_HEIGHT is 0.35 m.
     native_spot_step_limit = 0.35
     assert overrides[2]["PlanningParams.max_step_height"] <= native_spot_step_limit
 
@@ -219,7 +230,9 @@ def test_mola_initial_edges_reach_the_selected_lidars_first_ground_ring(
     spec.loader.exec_module(fleet_module)
 
     nodes = fleet_module.generate_launch_description()
-    planners = [node for node in nodes if getattr(node, "package", "") == "mgg_ros"]
+    planners = [
+        node for node in nodes if getattr(node, "executable", "") == "mggplanner_node"
+    ]
     overrides = [planner.parameters[-1] for planner in planners]
     expected = [3.0, 2.0, 4.0]
     assert [
@@ -255,7 +268,9 @@ def test_sim_fleet_uses_configured_robot_prefix_for_every_mgg_boundary(
     spec.loader.exec_module(fleet_module)
 
     nodes = fleet_module.generate_launch_description()
-    planners = [node for node in nodes if getattr(node, "package", "") == "mgg_ros"]
+    planners = [
+        node for node in nodes if getattr(node, "executable", "") == "mggplanner_node"
+    ]
     controllers = [node for node in nodes if getattr(node, "package", "") == "mgg_pci"]
     assert [
         node.parameters[-1]["PlanningParams.global_frame_id"] for node in planners
@@ -264,7 +279,9 @@ def test_sim_fleet_uses_configured_robot_prefix_for_every_mgg_boundary(
     monkeypatch.setenv("SWARMDECK_MGG_ROBOT", "rover_1")
     selected = fleet_module.generate_launch_description()
     assert [
-        node.namespace for node in selected if getattr(node, "package", "") == "mgg_ros"
+        node.namespace
+        for node in selected
+        if getattr(node, "executable", "") == "mggplanner_node"
     ] == ["rover_1/mgg"]
     assert [
         node.namespace for node in selected if getattr(node, "package", "") == "mgg_pci"
@@ -300,7 +317,9 @@ def robot_pose_processes(nodes):
 def test_sim_planners_share_roadmaps_on_one_topic(launch_module, monkeypatch, tmp_path):
     fleet_module = load_fleet_launch(monkeypatch, tmp_path, "mgg_share_launch")
     nodes = fleet_module.generate_launch_description()
-    planners = [node for node in nodes if getattr(node, "package", "") == "mgg_ros"]
+    planners = [
+        node for node in nodes if getattr(node, "executable", "") == "mggplanner_node"
+    ]
     for planner in planners:
         assert ("neighbour_graph_out", "/mgg/graphs") in planner.remappings
         assert ("neighbour_graph_in", "/mgg/graphs") in planner.remappings
@@ -321,6 +340,68 @@ def test_sim_planners_share_roadmaps_on_one_topic(launch_module, monkeypatch, tm
         "--robot-poses",
         "cslam",
     ]
+
+
+def test_every_planner_shares_the_fleet_auction_topics(
+    launch_module, monkeypatch, tmp_path
+):
+    """MGG publishes bids and awards on tour_bid_out/tour_award_out and reads
+    its peers' on tour_bid_in/tour_award_in, expecting the deployment to remap
+    each pair to one shared topic (MGG 2eafb80, planner_node.cpp). Without it
+    every planner holds an auction of one. The pubs and subs exist only with
+    fleet.enabled, so the remaps are inert while the auction is off."""
+    fleet_module = load_fleet_launch(monkeypatch, tmp_path, "mgg_auction_launch")
+    planners = [
+        node
+        for node in fleet_module.generate_launch_description()
+        if getattr(node, "executable", "") == "mggplanner_node"
+    ]
+    assert len(planners) == 2
+    for planner in planners:
+        assert ("tour_bid_out", "/mgg/tour_bids") in planner.remappings
+        assert ("tour_bid_in", "/mgg/tour_bids") in planner.remappings
+        assert ("tour_award_out", "/mgg/tour_awards") in planner.remappings
+        assert ("tour_award_in", "/mgg/tour_awards") in planner.remappings
+
+
+def test_the_drone_scenario_plans_the_drone_aerial_and_the_rest_on_the_ground(
+    launch_module, monkeypatch
+):
+    repo = Path(__file__).parents[2]
+    monkeypatch.syspath_prepend(str(repo / "adapters/protocol"))
+    monkeypatch.syspath_prepend(str(repo / "swarmdeck_ros/src"))
+    monkeypatch.setenv("SWARMDECK_CONFIG", str(repo / "configs/5robot_subt_drone.yaml"))
+    spec = importlib.util.spec_from_file_location(
+        "mgg_subt_drone_launch", repo / "deploy/mgg/fleet.launch.py"
+    )
+    fleet_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fleet_module)
+    planners = [
+        node
+        for node in fleet_module.generate_launch_description()
+        if getattr(node, "executable", "") == "mggplanner_node"
+    ]
+    assert [p.namespace for p in planners] == [f"robot_{i}/mgg" for i in range(5)]
+    kinds = [p.parameters[-1].get("RobotParams.type") for p in planners]
+    assert kinds == [None, None, None, None, "kAerialRobot"]
+    # Distinct 1-based ids: the merge and the auction drop their own id.
+    assert [p.parameters[-1]["PlanningParams.robot_id"] for p in planners] == [
+        1,
+        2,
+        3,
+        4,
+        5,
+    ]
+    # Ground planners ignore the drone's frontiers (its wire id is 5) and use
+    # the sparse ground gain model; the drone's planner gets neither.
+    for ground in planners[:4]:
+        params = ground.parameters[-1]
+        assert params["aerial_peer_robot_ids"] == [5]
+        assert params["PlanningParams.ground_gain_angular_resolution_deg"] == 7.5
+        assert params["PlanningParams.ground_gain_max_range"] == 10.0
+    drone = planners[4].parameters[-1]
+    assert "aerial_peer_robot_ids" not in drone
+    assert "PlanningParams.ground_gain_angular_resolution_deg" not in drone
 
 
 def test_sim_robot_poses_source_is_selectable(launch_module, monkeypatch, tmp_path):
@@ -474,7 +555,7 @@ def test_sim_cross_slope_limit_is_per_platform(launch_module, monkeypatch, tmp_p
     planners = [
         node
         for node in fleet_module.generate_launch_description()
-        if getattr(node, "package", "") == "mgg_ros"
+        if getattr(node, "executable", "") == "mggplanner_node"
     ]
     limits = [
         node.parameters[-1]["PlanningParams.max_cross_slope"] for node in planners
@@ -510,7 +591,7 @@ def test_sim_terrain_limits_are_per_platform(launch_module, monkeypatch, tmp_pat
     planners = [
         node.parameters[-1]
         for node in fleet_module.generate_launch_description()
-        if getattr(node, "package", "") == "mgg_ros"
+        if getattr(node, "executable", "") == "mggplanner_node"
     ]
     # robot_0 is a Bunker, robot_1 a Spot.
     assert [p["PlanningParams.max_inclination"] for p in planners] == pytest.approx(
@@ -606,7 +687,9 @@ def test_hardware_launch_uses_the_same_fast_planning_root(launch_module, monkeyp
     monkeypatch.setenv("SWARMDECK_PEER_NAMES", '["botman_0"]')
     description = hardware.generate_launch_description()
     planner = next(
-        node for node in description if getattr(node, "package", "") == "mgg_ros"
+        node
+        for node in description
+        if getattr(node, "executable", "") == "mggplanner_node"
     )
     assert planner.parameters[-1]["map.mola.peer_root"].endswith("/botman_0/planning")
 
@@ -621,7 +704,9 @@ def _planner_overrides(launch_module):
         "params.yaml",
         True,
     )
-    planner = next(node for node in nodes if getattr(node, "package", "") == "mgg_ros")
+    planner = next(
+        node for node in nodes if getattr(node, "executable", "") == "mggplanner_node"
+    )
     return planner.parameters[-1]
 
 
@@ -658,7 +743,7 @@ def test_mgg_rejects_a_malformed_tour_flag(launch_module, monkeypatch):
 # no_go_reach_m. That copy must cover the radius plus the largest planning
 # footprint's half-diagonal.
 #
-# MGG's simulation parameters (mgg_argos/config/bistro.yaml at the pinned MGG
+# MGG's simulation parameters (mgg_ros/config/bistro.yaml at the pinned MGG
 # revision): RobotParams.size_extension, added to RobotParams.size (length,
 # width) for the planning box (RobotParams::getPlanningSize, kExtendedBound).
 MGG_SIM_SIZE_EXTENSION_M = 0.05
@@ -691,58 +776,304 @@ def test_adapter_reach_covers_mgg_radius_and_the_largest_footprint(launch_module
     assert terrain_exclusions.DEFAULT_NO_GO_REACH_M >= radius + half_diagonal
 
 
-def test_sim_planners_pin_the_peer_clearance_the_adapter_monitor_derives(
+def test_sim_planners_have_no_peer_disc_and_nothing_sized_from_one(
     launch_module, monkeypatch, tmp_path
 ):
-    """MGG keeps a route peer_body_radius_m plus half the planning box from a
-    peer's centre. The adapter's peer separation monitor derives its gap
-    margin from that clearance (adapters/peer_separation.py), so both come
-    from one pair of constants in the platform table."""
+    """MGG has no peer disc: the launch sets none, and the 0.6 m radius of
+    the old one sizes nothing any more (it bounded the separation monitor's
+    margin until 2026-11-14)."""
     fleet_module = load_fleet_launch(monkeypatch, tmp_path, "mgg_peer_clearance")
     from swarmdeck_sim.scenario import spawn_fleet
 
-    assert spawn_fleet.MGG_PEER_BODY_RADIUS_M == 0.6  # planner_node.h default
+    assert not hasattr(spawn_fleet, "MGG_PEER_BODY_RADIUS_M")
+    assert not hasattr(spawn_fleet, "mgg_peer_clearance_m")
     assert spawn_fleet.MGG_SIZE_EXTENSION_M == MGG_SIM_SIZE_EXTENSION_M
     planners = [
         node.parameters[-1]
         for node in fleet_module.generate_launch_description()
-        if getattr(node, "package", "") == "mgg_ros"
+        if getattr(node, "executable", "") == "mggplanner_node"
     ]
     assert len(planners) == 2
     for overrides in planners:
-        assert overrides["peer_body_radius_m"] == spawn_fleet.MGG_PEER_BODY_RADIUS_M
+        assert "peer_body_radius_m" not in overrides
         assert overrides["RobotParams.size_extension"] == pytest.approx(
             [spawn_fleet.MGG_SIZE_EXTENSION_M] * 3
         )
-    clearance = {
-        name: spawn_fleet.mgg_peer_clearance_m(spawn_fleet.robot_spec(name))
-        for name in ("scout_mini", "bunker", "spot")
-    }
-    assert clearance == pytest.approx(
-        {"scout_mini": 0.931, "bunker": 1.1365, "spot": 1.175}
-    )
 
 
-def test_sim_cell_rise_is_enabled_only_where_it_keeps_the_ramps(
+def test_sim_wheeled_and_tracked_robots_never_plan_over_a_rise_they_cannot_climb(
     launch_module, monkeypatch, tmp_path
 ):
     fleet_module = load_fleet_launch(monkeypatch, tmp_path, "mgg_cell_rise")
-    # The Scout's and the Bunker's would close parts of the SubT ramps (their
-    # mapped cells step 0.14-0.16 m), so they are off (gate-terrain review r0
-    # and the ramp replay).
-    assert fleet_module.MAX_FOOTPRINT_CELL_RISE_M == {
-        "scout_mini": 0.0,
-        "bunker": 0.0,
-        "spot": 0.25,
+    from swarmdeck_sim.scenario.spawn_fleet import robot_spec
+
+    # Per 0.2 m map cell: what the steepest admitted grade (27 degrees) rises
+    # plus the 0.05 m step the body climbs. fleet6-integ4-r1's Scout tipped
+    # on a rock whose edge cells rose 0.15-0.16 m over the floor's; the
+    # recorded Bunker ramp and rubble maps keep their ways at this value
+    # (lane fleettip-20261118).
+    rise = {
+        platform: fleet_module.max_footprint_cell_rise_m(platform, robot_spec(platform))
+        for platform in ("scout_mini", "bunker", "spot")
     }
+    assert rise == pytest.approx({"scout_mini": 0.1519, "bunker": 0.1519, "spot": 0.25}, abs=1e-4)
     planners = [
         node.parameters[-1]
         for node in fleet_module.generate_launch_description()
-        if getattr(node, "package", "") == "mgg_ros"
+        if getattr(node, "executable", "") == "mggplanner_node"
     ]
     assert [p["PlanningParams.max_footprint_cell_rise"] for p in planners] == (
-        pytest.approx([0.0, 0.25])
+        pytest.approx([rise["bunker"], 0.25])
     )
+
+
+def test_sim_drone_plans_in_aerial_mode_with_its_own_lidar(
+    launch_module, monkeypatch, tmp_path
+):
+    repo = Path(__file__).parents[2]
+    monkeypatch.syspath_prepend(str(repo / "adapters/protocol"))
+    monkeypatch.syspath_prepend(str(repo / "swarmdeck_ros/src"))
+    config = tmp_path / "fleet.yaml"
+    config.write_text("""fleet:
+  robot_count: 2
+  robot_type: bunker
+  robot_types:
+    robot_1: drone
+  odometry_types:
+    robot_1: drift
+  lidar:
+    profile: vlp16
+""")
+    monkeypatch.setenv("SWARMDECK_CONFIG", str(config))
+    spec = importlib.util.spec_from_file_location(
+        "mgg_drone_launch", repo / "deploy/mgg/fleet.launch.py"
+    )
+    fleet_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fleet_module)
+    planners = [
+        node
+        for node in fleet_module.generate_launch_description()
+        if getattr(node, "executable", "") == "mggplanner_node"
+    ]
+    ground, drone = (planner.parameters[-1] for planner in planners)
+    assert drone["RobotParams.type"] == "kAerialRobot"
+    assert drone["PlanningParams.v_max"] == 3.0
+    assert drone["SensorParams.VLP16.fov"][1] == pytest.approx(math.radians(90.0))
+    assert "PlanningParams.max_step_height" not in drone
+    assert "RobotParams.type" not in ground
+    assert ground["SensorParams.VLP16.fov"][1] == pytest.approx(2 * 0.2618)
+
+
+def load_drone_fleet_launch(monkeypatch, tmp_path, name, drone_block=""):
+    repo = Path(__file__).parents[2]
+    monkeypatch.syspath_prepend(str(repo / "adapters/protocol"))
+    monkeypatch.syspath_prepend(str(repo / "swarmdeck_ros/src"))
+    config = tmp_path / "fleet.yaml"
+    config.write_text(f"""fleet:
+  robot_count: 2
+  robot_type: bunker
+  robot_types:
+    robot_1: drone
+  lidar:
+    profile: vlp16
+{drone_block}""")
+    monkeypatch.setenv("SWARMDECK_CONFIG", str(config))
+    spec = importlib.util.spec_from_file_location(
+        name, repo / "deploy/mgg/fleet.launch.py"
+    )
+    fleet_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fleet_module)
+    planners = [
+        node.parameters[-1]
+        for node in fleet_module.generate_launch_description()
+        if getattr(node, "executable", "") == "mggplanner_node"
+    ]
+    return fleet_module, planners
+
+
+def test_a_drones_planner_pins_the_same_peer_clearance_as_the_ground_ones(
+    launch_module, monkeypatch, tmp_path
+):
+    """MGG's peer bodies are unbounded-height discs in every planner, aerial
+    or ground (MolaMap::setTransientDiscs, PlannerNode::peerBlocksSegment),
+    and the drone's adapter hands its planner the peers' positions as a
+    ground robot's does, so both kinds of planner take the one clearance."""
+    from swarmdeck_sim.scenario import spawn_fleet
+
+    _module, (ground, drone) = load_drone_fleet_launch(
+        monkeypatch, tmp_path, "mgg_drone_peer_clearance"
+    )
+    for planner in (ground, drone):
+        assert "peer_body_radius_m" not in planner
+    assert ground["RobotParams.size_extension"] == pytest.approx(
+        [spawn_fleet.MGG_SIZE_EXTENSION_M] * 3
+    )
+    # The drone's box is its footprint budget, with no extension on top
+    # (lane drone-door, test_a_drones_planning_box_is_its_footprint_budget).
+    assert drone["RobotParams.size_extension"] == [0.0] * 3
+
+
+def test_a_drones_planning_box_is_its_footprint_budget(
+    launch_module, monkeypatch, tmp_path
+):
+    """One clearance budget (adapters/drone_config.py, lane drone-door):
+    MGG's sweep contains the circumscribed physical square and enforces
+    the four-voxel minimum free run, with unchanged body height and zero
+    size extension. Ground robot geometry is unchanged."""
+    from adapters.drone_config import DroneConfig, mgg_aerial_box_side_m
+    from swarmdeck_sim.scenario.spawn_fleet import robot_spec
+
+    _module, (ground, drone) = load_drone_fleet_launch(
+        monkeypatch, tmp_path, "mgg_drone_budget"
+    )
+    spec = robot_spec("drone")
+    resolved = DroneConfig.from_session(
+        {}, spec.flight, spec.footprint_radius, spec.base_height
+    )
+    side = mgg_aerial_box_side_m(
+        resolved.footprint_radius_m, _module.MOLA_MAP_RESOLUTION_M
+    )
+    # The square circumscribing the rotor circle (lane dronebox).
+    assert side == pytest.approx(2 * resolved.footprint_radius_m)
+    assert drone["RobotParams.size"] == pytest.approx([side, side, 0.25])
+    assert drone["RobotParams.size"] == pytest.approx([side, side, 0.25])
+    bunker = robot_spec("bunker")
+    assert ground["RobotParams.size"] == pytest.approx(
+        [bunker.length, bunker.width, 2 * bunker.base_height]
+    )
+
+
+def test_a_drones_roadmap_may_link_across_heights(launch_module, monkeypatch, tmp_path):
+    """Task 17 C: bistro.yaml's 0.15 m vertical window refuses every aerial
+    climb beyond 1 m of home; any value past edge_length_max makes it inert
+    for the drone, whose edges keep their collision checks."""
+    _module, (ground, drone) = load_drone_fleet_launch(
+        monkeypatch, tmp_path, "mgg_drone_window"
+    )
+    assert drone["PlanningParams.nearest_range_z"] == 100.0
+    assert "PlanningParams.nearest_range_z" not in ground
+
+
+@pytest.mark.parametrize(
+    "block, height",
+    [("", 1.2), ("  drone:\n    takeoff_height_m: 1.6\n", 1.6)],
+)
+def test_a_drones_home_is_anchored_at_its_take_off_height(
+    launch_module, monkeypatch, tmp_path, block, height
+):
+    """MGG lifts a landed drone's home by aerial_home_height_m over its pad:
+    where the adapter's take-off climbs to (the session's resolved
+    DroneConfig) and where Return Home flies to."""
+    from adapters.drone_config import DroneConfig
+    from swarmdeck_sim.scenario.spawn_fleet import robot_spec
+
+    _module, (ground, drone) = load_drone_fleet_launch(
+        monkeypatch, tmp_path, f"mgg_drone_home_{height}", block
+    )
+    spec = robot_spec("drone")
+    fleet = {"drone": {"takeoff_height_m": 1.6}} if block else {}
+    resolved = DroneConfig.from_session(
+        fleet, spec.flight, spec.footprint_radius, spec.base_height
+    )
+    assert drone["aerial_home_height_m"] == resolved.takeoff_height_m == height
+    assert "aerial_home_height_m" not in ground
+
+
+def test_the_mgg_image_has_the_shared_drone_configuration():
+    repo = Path(__file__).parents[2]
+    dockerfile = (repo / "deploy/docker/Dockerfile.mgg").read_text()
+    assert "COPY adapters/drone_config.py /app/adapters/drone_config.py" in dockerfile
+    compose = (repo / "deploy/compose/docker-compose.yml").read_text()
+    mgg = compose.split("\n  mgg:\n", 1)[1].split("\n  drone:\n", 1)[0]
+    assert "../../adapters/drone_config.py:/app/adapters/drone_config.py:ro" in mgg
+
+
+def test_every_ground_robot_bids_at_its_controllers_top_speed(
+    launch_module, monkeypatch, tmp_path
+):
+    """MGG costs every fleet bid in time at PlanningParams.v_max and refuses
+    a planner without a positive one (drone scout Task 17). Its 0.2 m/s
+    default made a ground robot some 15x costlier than the 3 m/s drone.
+    v_max sets bid speed only; single-robot planning does not read it. Each
+    simulated ground platform tracks MGG's paths through the sim Nav2
+    Regulated Pure Pursuit, whose desired_linear_vel is its top speed."""
+    import yaml
+
+    repo = Path(__file__).parents[2]
+    nav2 = yaml.safe_load(
+        (
+            repo / "swarmdeck_ros/src/swarmdeck_nav/config/nav2_params_v2.yaml"
+        ).read_text()
+    )
+    follow = nav2["controller_server"]["ros__parameters"]["FollowPath"]
+    fleet_module = load_fleet_launch(monkeypatch, tmp_path, "mgg_ground_speeds")
+    from swarmdeck_sim.scenario.spawn_fleet import GROUND_PROFILES
+
+    assert set(fleet_module.GROUND_CRUISE_MPS) == set(GROUND_PROFILES)
+    assert all(
+        speed == follow["desired_linear_vel"]
+        for speed in fleet_module.GROUND_CRUISE_MPS.values()
+    )
+    planners = [
+        node.parameters[-1]
+        for node in fleet_module.generate_launch_description()
+        if getattr(node, "executable", "") == "mggplanner_node"
+    ]
+    # robot_0 is a Bunker, robot_1 a Spot.
+    assert [p["PlanningParams.v_max"] for p in planners] == [
+        fleet_module.GROUND_CRUISE_MPS["bunker"],
+        fleet_module.GROUND_CRUISE_MPS["spot"],
+    ]
+    assert all(p["PlanningParams.v_max"] > 0.0 for p in planners)
+
+
+@pytest.mark.parametrize("tour, fleet", [("", ""), ("0", "1")])
+def test_a_drone_fleet_keeps_planning_refactors_parameters_beside_the_aerial_ones(
+    launch_module, monkeypatch, tmp_path, tour, fleet
+):
+    """The merge of planning-refactor and the drone scout: every planner of
+    a fleet with a drone reads its own keyframes (explicit graph_solution and
+    robot_id) and follows the tour and fleet flags; the drone's aerial
+    overrides take none of the ground-only terrain and gain parameters, and
+    the ground robot keeps its bid speed, lidar height and cell rise."""
+    from autonomy.map_epochs import GRAPH_SOLUTION_FILE
+
+    monkeypatch.setenv("SWARMDECK_MGG_TOUR", tour)
+    monkeypatch.setenv("SWARMDECK_MGG_FLEET", fleet)
+    module, (ground, drone) = load_drone_fleet_launch(
+        monkeypatch, tmp_path, f"mgg_drone_merge_{tour}_{fleet}"
+    )
+    from swarmdeck_sim.scenario.spawn_fleet import robot_spec
+
+    mission = "6f6afc5c-9a34-4eb4-8243-731629872d25"
+    for robot, planner in (("robot_0", ground), ("robot_1", drone)):
+        peer = Path("/maps") / mission / robot
+        assert planner["map.mola.peer_root"] == str(peer / "planning")
+        assert planner["roadmap_rebuild.graph_solution"] == str(
+            peer / GRAPH_SOLUTION_FILE
+        )
+        assert planner["roadmap_rebuild.robot_id"] == robot
+        assert (planner["tour.enabled"], planner["fleet.enabled"]) == (
+            tour != "0",
+            fleet == "1",
+        )
+        assert planner["PlanningParams.no_go_radius_m"] == 1.5
+    assert drone["RobotParams.type"] == "kAerialRobot"
+    assert drone["PlanningParams.nearest_range_z"] == 100.0
+    assert drone["aerial_home_height_m"] == 1.2
+    assert drone["PlanningParams.v_max"] == 3.0
+    for ground_only in (
+        "PlanningParams.max_footprint_cell_rise",
+        "SensorParams.VLP16.mount_height",
+        "PlanningParams.max_step_height",
+    ):
+        assert ground_only not in drone
+    assert ground["PlanningParams.v_max"] == module.GROUND_CRUISE_MPS["bunker"]
+    assert ground["PlanningParams.max_footprint_cell_rise"] == pytest.approx(
+        module.max_footprint_cell_rise_m("bunker", robot_spec("bunker"))
+    )
+    assert ground["SensorParams.VLP16.mount_height"] == pytest.approx(0.72)
+    assert "PlanningParams.nearest_range_z" not in ground
 
 
 # MGG's reach_distance default (mgg_ros planner_node.h, mgg_pci pci_node.h);
@@ -764,11 +1095,12 @@ def test_sim_reverse_departures_match_the_controller(
     monkeypatch.syspath_prepend(str(repo / "swarmdeck_ros/src"))
     config = tmp_path / "fleet.yaml"
     config.write_text("""fleet:
-  robot_count: 3
+  robot_count: 4
   robot_type: bunker
   robot_types:
     robot_1: scout_mini
     robot_2: spot
+    robot_3: drone
   lidar:
     profile: vlp16
 """)
@@ -778,7 +1110,7 @@ def test_sim_reverse_departures_match_the_controller(
     )
     fleet_module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(fleet_module)
-    # Only the approved platforms are simulated; none may not reverse.
+    # Only these ground platforms reverse; the fleet may also contain a drone.
     assert fleet_module.DEPARTURE_REVERSE_ALLOWED == {
         "scout_mini": True,
         "bunker": True,
@@ -788,19 +1120,22 @@ def test_sim_reverse_departures_match_the_controller(
     planners = [
         node.parameters[-1]
         for node in nodes
-        if getattr(node, "package", "") == "mgg_ros"
+        if getattr(node, "executable", "") == "mggplanner_node"
     ]
-    assert len(planners) == 3
-    for params in planners:
+    assert len(planners) == 4
+    for params in planners[:3]:
         assert params["PlanningParams.departure_reverse_allowed"] is True
-        assert params["PlanningParams.reverse_exit_max_length"] == 6.0
+    drone = planners[3]
+    assert drone["RobotParams.type"] == "kAerialRobot"
+    assert "PlanningParams.departure_reverse_allowed" not in drone
 
     nav2 = yaml.safe_load(
-        (repo / "swarmdeck_ros/src/swarmdeck_nav/config/nav2_params.yaml")
+        (repo / "swarmdeck_ros/src/swarmdeck_nav/config/nav2_params_v2.yaml")
         .read_text()
         .replace("<robot_namespace>", "robot_0")
     )["controller_server"]["ros__parameters"]
-    assert nav2["FollowPath"]["min_vel_x"] < 0.0
+    # MGG's reverse paths go to the controller that may reverse.
+    assert nav2["FollowReversePath"]["allow_reversing"] is True
     tolerance = nav2["goal_checker"]["xy_goal_tolerance"]
     assert tolerance == 0.25
     for node in nodes:
@@ -809,3 +1144,436 @@ def test_sim_reverse_departures_match_the_controller(
                 "reach_distance", MGG_DEFAULT_REACH_DISTANCE_M
             )
             assert reach >= tolerance
+
+
+def test_planners_do_not_configure_peer_collision_overlays(
+    launch_module, monkeypatch, tmp_path
+):
+    _module, planners = load_drone_fleet_launch(
+        monkeypatch, tmp_path, "mgg_no_peer_overlays"
+    )
+    for planner in planners:
+        assert "peer_body_radius_m" not in planner
+        assert "aerial_peer_margin_m" not in planner
+
+
+def test_the_one_clearance_budget_drives_every_layer(
+    launch_module, monkeypatch, tmp_path
+):
+    """Lane drone-door: the drone's footprint radius (DroneConfig, from the
+    platform spec) is the one clearance budget. Each layer's pass-through
+    value derives from it, rounded down to that layer's grid, so a body that
+    fits the shared minimum free run is not handed to a stricter consumer:
+    MGG's box contains half-size r / sqrt 2 plus run eligibility, EGO's
+    inflation floor(r / 0.1) * 0.1 (deploy/drone), the adapter's wall touch
+    floor(r / 0.2) * 0.2 (adapters/drone_clearance). Dwell points keep 1 m."""
+    from adapters import drone_clearance
+    from adapters.drone_config import (
+        DWELL_CLEARANCE_M,
+        DroneConfig,
+        adapter_pass_clearance_m,
+        ego_obstacles_inflation_m,
+    )
+
+    _module, (_ground, mgg_drone) = load_drone_fleet_launch(
+        monkeypatch, tmp_path, "mgg_one_budget"
+    )
+    from swarmdeck_sim.scenario.spawn_fleet import robot_spec
+
+    drone_spec = importlib.util.spec_from_file_location(
+        "drone_launch_one_budget",
+        Path(__file__).parents[2] / "deploy/drone/drone.launch.py",
+    )
+    drone_launch = importlib.util.module_from_spec(drone_spec)
+    drone_spec.loader.exec_module(drone_launch)
+    spec = robot_spec("drone")
+    r = DroneConfig.from_session(
+        {}, spec.flight, spec.footprint_radius, spec.base_height
+    ).footprint_radius_m
+    assert r == pytest.approx(math.hypot(spec.length, spec.width) / 2)
+    ego = drone_launch.ego_parameters("robot_1", 0, 3.0, 3.0, footprint_radius=r)
+    from adapters.drone_config import mgg_aerial_box_side_m
+
+    assert mgg_drone["RobotParams.size"][:2] == pytest.approx(
+        [mgg_aerial_box_side_m(r, 0.2)] * 2
+    )
+    assert mgg_drone["RobotParams.size_extension"] == [0.0] * 3
+    assert ego["grid_map/obstacles_inflation"] == ego_obstacles_inflation_m(r)
+    assert ego["grid_map/obstacles_inflation"] == pytest.approx(
+        math.floor(r / ego["grid_map/resolution"]) * ego["grid_map/resolution"]
+    )
+    assert drone_clearance.WALL_TOUCH_M == adapter_pass_clearance_m(r)
+    assert drone_clearance.WALL_TOUCH_M == pytest.approx(math.floor(r / 0.2) * 0.2)
+    assert drone_clearance.ObstacleCells().cell_m == 0.2
+    assert DWELL_CLEARANCE_M == 1.0
+
+
+def test_minimum_free_run_rejects_policy_below_ego_capability(monkeypatch):
+    from adapters import drone_config as config
+
+    assert config.MIN_AERIAL_FREE_RUN_M == pytest.approx(
+        2 * config.EGO_OBSTACLES_INFLATION_M + 2 * config.EGO_GRID_RESOLUTION_M
+    )
+    assert config.mgg_aerial_box_side_m(
+        config.FOOTPRINT_RADIUS_M, 0.2
+    ) == pytest.approx(0.708)
+    config.DroneConfig()
+    monkeypatch.setattr(config, "MIN_AERIAL_FREE_RUN_M", 0.6)
+    with pytest.raises(ValueError, match="EGO"):
+        config.DroneConfig()
+    with pytest.raises(ValueError, match="EGO"):
+        config.mgg_aerial_box_side_m(config.FOOTPRINT_RADIUS_M, 0.2)
+
+
+def test_aerial_sweep_uses_mgg_voxel_not_adapter_cell(
+    launch_module, monkeypatch, tmp_path
+):
+    from adapters import drone_config
+
+    monkeypatch.setattr(drone_config, "ADAPTER_CELL_M", 0.3)
+    # A run floor above the body, so the floor sets the width.
+    monkeypatch.setattr(drone_config, "MIN_AERIAL_FREE_RUN_M", 2.0)
+    module, (_, drone) = load_drone_fleet_launch(
+        monkeypatch, tmp_path, "mgg_voxel_source"
+    )
+    assert drone["RobotParams.size"][0] == pytest.approx(
+        drone_config.MIN_AERIAL_FREE_RUN_M - module.MOLA_MAP_RESOLUTION_M + 1e-6
+    )
+
+
+def load_scenario_fleet_launch(monkeypatch, config, name):
+    repo = Path(__file__).parents[2]
+    monkeypatch.syspath_prepend(str(repo / "adapters/protocol"))
+    monkeypatch.syspath_prepend(str(repo / "swarmdeck_ros/src"))
+    monkeypatch.setenv("SWARMDECK_CONFIG", str(config))
+    spec = importlib.util.spec_from_file_location(
+        name, repo / "deploy/mgg/fleet.launch.py"
+    )
+    fleet_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fleet_module)
+    return fleet_module.generate_launch_description()
+
+
+def _executables(nodes, executable):
+    return [node for node in nodes if getattr(node, "executable", "") == executable]
+
+
+def test_only_ground_robots_run_a_local_planner(launch_module, monkeypatch):
+    """Only the four ground robots run a local planner beside their planner;
+    the drone's planner runs its own viewpoint selector."""
+    repo = Path(__file__).parents[2]
+    nodes = load_scenario_fleet_launch(
+        monkeypatch, repo / "configs/5robot_subt_drone_v2.yaml", "mgg_v2_switch"
+    )
+    assert len(_executables(nodes, "mggplanner_node")) == 5
+    local = _executables(nodes, "mgg_local_planner_node")
+    assert len(local) == 4
+    assert [node.namespace for node in local] == [
+        f"robot_{i}/mgg/local_planner" for i in range(4)
+    ]
+    assert all(node.package == "mgg_ros" for node in local)
+    # A local planner that exits shuts the fleet down, as a planner does.
+    exits = [
+        node.args[0].target_action
+        for node in nodes
+        if node.args and hasattr(node.args[0], "target_action")
+    ]
+    assert all(any(e is node for e in exits) for node in local)
+
+
+def test_aerial_planner_runs_no_local_planner(launch_module):
+    """An aerial planner runs the viewpoint selector itself, not a local
+    planner."""
+    nodes = launch_module.robot_nodes(
+        "robot_4",
+        "robot_4/odom",
+        "/robot_4/odom",
+        "/robot_4/tf",
+        "/robot_4/tf_static",
+        "params.yaml",
+        True,
+        planner_overrides={"RobotParams.type": "kAerialRobot"},
+    )
+    assert _executables(nodes, "mgg_local_planner_node") == []
+
+
+def test_v2_local_remaps(launch_module, monkeypatch, tmp_path):
+    nodes = launch_module.robot_nodes(
+        "robot_0",
+        "robot_0/odom",
+        "/robot_0/odom",
+        "/robot_0/tf",
+        "/robot_0/tf_static",
+        "params.yaml",
+        True,
+    )
+    planner = _executables(nodes, "mggplanner_node")[0]
+    (local,) = _executables(nodes, "mgg_local_planner_node")
+    remaps = local.remappings
+    assert ("pointcloud", "/robot_0/scan/points") in remaps
+    assert ("global_guidance", "/robot_0/mgg/global_guidance") in remaps
+    assert ("no_go_zones", "/robot_0/mgg/no_go_zones") in remaps
+    assert ("odometry", "/robot_0/odom") in remaps
+    assert ("/tf", "/robot_0/tf") in remaps
+    assert ("/tf_static", "/robot_0/tf_static") in remaps
+    # The local planner reads the planner's own robot, planning and sensor
+    # parameters, so both plan for the same body.
+    assert local.parameters[:-1] == planner.parameters
+    assert local.parameters[-1] == {
+        "depth.enabled": True,
+        "depth.frame_convention": "body",
+    }
+    assert ("depth_image", "/robot_0/camera/depth_image") in remaps
+    assert ("camera_info", "/robot_0/camera/camera_info") in remaps
+
+    repo = Path(__file__).parents[2]
+    import yaml
+
+    config = yaml.safe_load(
+        (repo / "adapters/adapter_ros2/config/bunker.yaml").read_text()
+    )
+    robot_config = tmp_path / "bunker_v2.yaml"
+    robot_config.write_text(yaml.safe_dump(config))
+    spec = importlib.util.spec_from_file_location(
+        "mgg_hardware_v2", repo / "deploy/mgg/hardware.launch.py"
+    )
+    hardware = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hardware)
+    monkeypatch.setenv("SWARMDECK_ROBOT_CONFIG", str(robot_config))
+    monkeypatch.setenv("SWARMDECK_ROBOT_ID", "botman_0")
+    monkeypatch.setenv("SWARMDECK_PEER_NAMES", '["botman_0"]')
+    description = hardware.generate_launch_description()
+    (hw_local,) = _executables(description, "mgg_local_planner_node")
+    hw_cloud = dict(hw_local.remappings)["pointcloud"]
+    assert hw_cloud == "/ouster/points"
+    assert hw_local.parameters[-1]["depth.enabled"] is False
+    assert hw_local.namespace == "botman_0/mgg/local_planner"
+
+
+def test_v2_acceptance_config():
+    """The trial scenario is the drone scenario with an unlimited, uncapped
+    mesh, and nothing else changed."""
+    import yaml
+
+    repo = Path(__file__).parents[2]
+    cfg = yaml.safe_load((repo / "configs/5robot_subt_drone_v2.yaml").read_text())
+    base = yaml.safe_load((repo / "configs/5robot_subt_drone.yaml").read_text())
+    assert cfg["simulation"]["mesh"] == {
+        **base["simulation"]["mesh"],
+        "range": "unlimited",
+        "cap_bandwidth": False,
+    }
+    rest = {k: v for k, v in cfg.items() if k != "name"}
+    expected = {k: v for k, v in base.items() if k != "name"}
+    for scenario in (rest, expected):
+        scenario["simulation"] = {
+            k: v for k, v in scenario["simulation"].items() if k != "mesh"
+        }
+    assert rest == expected
+
+
+# The plan's base MGG SHA and phase 1a's temporary lane pin: phase 1b's
+# temporary pin (C7a) must be neither, since both lack the drone wire.
+PLAN_BASE_MGG_REV = "9494a98c4e47bd341bb9859ab2d604c415aba1b8"
+P1A_LANE_MGG_REV = "e4903d3c23f97634c585b91ee961b2a7a5b32c1b"
+
+
+def _scenario_planners(monkeypatch, name, module_name):
+    repo = Path(__file__).parents[2]
+    nodes = load_scenario_fleet_launch(
+        monkeypatch, repo / "configs" / name, module_name
+    )
+    return _executables(nodes, "mggplanner_node")
+
+
+def test_selector_merged_activation(launch_module, monkeypatch):
+    """The merged launch gives the drone's planner its viewpoint selector."""
+    planners = _scenario_planners(monkeypatch, "5robot_subt_drone.yaml", "mgg_selector")
+    drone = planners[4].parameters[-1]
+    assert drone["RobotParams.type"] == "kAerialRobot"
+    selector = [k for k in drone if k.startswith("viewpoint_selector.")]
+    scans = [
+        r for r in planners[4].remappings if r[0] in ("scan_points", "scan_origin")
+    ]
+    assert selector and len(scans) == 2
+
+
+def test_selector_parameters(launch_module, monkeypatch):
+    from adapters.drone_config import DWELL_CLEARANCE_M, SCOUT_BAND_MARGIN_M
+    from adapters.ego_route import lookahead_distance_m
+
+    (planner,) = [
+        p
+        for p in _scenario_planners(
+            monkeypatch, "5robot_subt_drone_v2.yaml", "mgg_selector_params"
+        )
+        if p.namespace == "robot_4/mgg"
+    ]
+    drone = planner.parameters[-1]
+    remaps = planner.remappings
+    cruise = drone["PlanningParams.v_max"]
+    assert cruise == 3.0
+    assert drone["viewpoint_selector.dwell_clearance_m"] == 1.0 == DWELL_CLEARANCE_M
+    assert SCOUT_BAND_MARGIN_M == 0.15
+    assert drone["viewpoint_selector.band_low_m"] == pytest.approx(0.8 + 0.125 + 0.15)
+    assert drone["viewpoint_selector.band_high_m"] == pytest.approx(2.5 + 0.125 - 0.15)
+    assert drone["viewpoint_selector.handover_distance_m"] == (
+        lookahead_distance_m(cruise) + 0.5
+    )
+    assert drone["viewpoint_selector.v_max_mps"] == cruise
+    assert drone["viewpoint_selector.yaw_rate_max_rps"] == (
+        drone["PlanningParams.yaw_rate_max"]
+    )
+    assert drone["viewpoint_selector.window_size_m"] == [20.0, 20.0, 8.0]
+    assert drone["viewpoint_selector.resolution"] == 0.2
+    assert drone["viewpoint_selector.follow_vertical"] is True
+    assert ("scan_points", "/robot_4/scan/points_odom") in remaps
+    assert ("scan_origin", "/robot_4/scan/origin_odom") in remaps
+    assert ("odometry", "/robot_4/odom") in remaps
+
+
+def test_selector_image_pins_match():
+    repo = Path(__file__).parents[2]
+    mgg_revs = []
+    for name in ("mgg", "sim", "robot-ros2"):
+        text = (repo / f"deploy/docker/Dockerfile.{name}").read_text()
+        mgg_revs += re.findall(r"^ARG MGG_REV=([0-9a-f]{40})$", text, re.M)
+    assert len(mgg_revs) == 3
+    assert len(set(mgg_revs)) == 1 and mgg_revs[0] != PLAN_BASE_MGG_REV
+    assert mgg_revs[0] != P1A_LANE_MGG_REV
+
+
+def test_selector_mgg_image_packages_ego_route():
+    """C7a: the MGG image and its compose service carry adapters/ego_route.py,
+    which fleet.launch.py reads the drone's lookahead from."""
+    repo = Path(__file__).parents[2]
+    dockerfile = (repo / "deploy/docker/Dockerfile.mgg").read_text()
+    assert "COPY adapters/ego_route.py /app/adapters/ego_route.py" in dockerfile
+    compose = (repo / "deploy/compose/docker-compose.yml").read_text()
+    mgg = compose.split("\n  mgg:\n", 1)[1].split("\n  drone:\n", 1)[0]
+    assert "../../adapters/ego_route.py:/app/adapters/ego_route.py:ro" in mgg
+
+
+@pytest.mark.parametrize(
+    "platform,expected",
+    [
+        ("bunker", 0),
+        ("agilex_bunker", 0),
+        ("botman", 0),
+        ("aslan", 0),
+        ("scout_mini", 1),
+        ("spot", 2),
+        ("boston_dynamics_spot", 2),
+        ("drone", 3),
+    ],
+)
+def test_coverage_type_uses_actual_platform_not_ground_category(
+    launch_module, platform, expected
+):
+    assert launch_module.coverage_type_for_platform(platform) == expected
+
+
+def test_unknown_coverage_platform_is_not_silently_bunker(launch_module):
+    for platform in (None, "", "ground", "generic", "unknown"):
+        with pytest.raises(ValueError, match="Unsupported coverage robot platform"):
+            launch_module.coverage_type_for_platform(platform)
+    assert "RobotParams.coverage_type" not in _planner_overrides(launch_module)
+
+
+def test_mixed_fleet_wires_distinct_coverage_types(
+    launch_module, monkeypatch, tmp_path
+):
+    repo = Path(__file__).parents[2]
+    monkeypatch.syspath_prepend(str(repo / "adapters/protocol"))
+    monkeypatch.syspath_prepend(str(repo / "swarmdeck_ros/src"))
+    config = tmp_path / "coverage_fleet.yaml"
+    config.write_text("""fleet:
+  robot_count: 4
+  robot_type: bunker
+  robot_types:
+    robot_1: scout_mini
+    robot_2: spot
+    robot_3: drone
+  lidar:
+    profile: vlp16
+""")
+    monkeypatch.setenv("SWARMDECK_CONFIG", str(config))
+    spec = importlib.util.spec_from_file_location(
+        "coverage_fleet", repo / "deploy/mgg/fleet.launch.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    nodes = module.generate_launch_description()
+    planners = _executables(nodes, "mggplanner_node")
+    assert [p.parameters[-1]["RobotParams.coverage_type"] for p in planners] == [
+        0,
+        1,
+        2,
+        3,
+    ]
+    locals_ = _executables(nodes, "mgg_local_planner_node")
+    assert [p.parameters[-2]["RobotParams.coverage_type"] for p in locals_] == [0, 1, 2]
+
+
+@pytest.mark.parametrize(
+    "config_name,expected", [("bunker", 0), ("aslan_bunker", 0), ("spot", 2)]
+)
+def test_hardware_launch_wires_coverage_type_from_real_config(
+    launch_module, monkeypatch, config_name, expected
+):
+    repo = Path(__file__).parents[2]
+    spec = importlib.util.spec_from_file_location(
+        "coverage_hardware", repo / "deploy/mgg/hardware.launch.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setenv(
+        "SWARMDECK_ROBOT_CONFIG",
+        str(repo / f"adapters/adapter_ros2/config/{config_name}.yaml"),
+    )
+    monkeypatch.setenv("SWARMDECK_ROBOT_ID", "platform_0")
+    nodes = module.generate_launch_description()
+    assert (
+        _executables(nodes, "mggplanner_node")[0].parameters[-1][
+            "RobotParams.coverage_type"
+        ]
+        == expected
+    )
+
+
+@pytest.mark.parametrize("planner, local", [("ego", 1), ("mgg", 2)])
+def test_a_drone_planned_by_mgg_runs_the_local_planner(
+    launch_module, monkeypatch, tmp_path, planner, local
+):
+    """fleet.drone.planner: mgg flies Navigate on MGG's local paths: the
+    drone gets a local planner beside the ground robot's, without depth."""
+    repo = Path(__file__).parents[2]
+    monkeypatch.syspath_prepend(str(repo / "adapters/protocol"))
+    monkeypatch.syspath_prepend(str(repo / "swarmdeck_ros/src"))
+    config = tmp_path / "fleet.yaml"
+    config.write_text(f"""fleet:
+  robot_count: 2
+  robot_type: bunker
+  robot_types:
+    robot_1: drone
+  lidar:
+    profile: vlp16
+  drone:
+    planner: {planner}
+""")
+    monkeypatch.setenv("SWARMDECK_CONFIG", str(config))
+    spec = importlib.util.spec_from_file_location(
+        f"mgg_local_{planner}", repo / "deploy/mgg/fleet.launch.py"
+    )
+    fleet_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fleet_module)
+    locals_ = [
+        node
+        for node in fleet_module.generate_launch_description()
+        if getattr(node, "executable", "") == "mgg_local_planner_node"
+    ]
+    assert len(locals_) == local
+    if planner == "mgg":
+        drone = locals_[1].parameters
+        assert drone[2]["RobotParams.type"] == "kAerialRobot"
+        assert drone[3]["depth.enabled"] is False

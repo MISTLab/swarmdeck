@@ -44,12 +44,17 @@ except ImportError:
 odometry_spec = get_odometry_spec
 odometry_types = resolve_odometry_types
 
+# The most robots one simulation holds: deploy/simulation_launch.py's
+# MAX_SIMULATION_PEERS (one compose peer service each) is the same number,
+# and server/tests/test_sim_up.py keeps the two in step.
+MAX_FLEET_ROBOTS = 6
 COLORS = [
     "0.22 0.74 0.97",  # robot_0
     "0.65 0.55 0.98",
     "0.20 0.83 0.60",
     "0.98 0.57 0.18",
     "0.96 0.45 0.71",
+    "0.85 0.85 0.25",
 ]
 # Named hardware robots (and Spot's chassis) keep a stable Gazebo colour.
 IDENTITY_COLORS = {
@@ -194,9 +199,53 @@ LIDAR_PROFILES: dict[str, LidarSpec] = {
     "os1_32": LidarSpec(
         h_samples=1024, rings=33, vfov=LIDAR_VFOV_DEFAULT, range_max=100.0
     ),
+    # The drone's unit: under the body, a wide vertical field of view so it
+    # sees floors and ceilings in shafts and pits, and fewer channels than the
+    # ground robots' 33 rings to keep the rendering cost down.
+    "drone_45": LidarSpec(
+        h_samples=1024, rings=17, vfov=math.radians(45.0), range_max=30.0
+    ),
 }
 
 DEFAULT_LIDAR_PROFILE = "generic_2d"
+
+
+@dataclass(frozen=True)
+class FlightSpec:
+    """An aerial platform's flight envelope (drone scout design, §2 Limits).
+
+    `cruise_mps` is what battery estimates assume and EGO-Planner flies by
+    default; `max_mps` is the most it may be allowed. The Jolt drone's own
+    position controller clamps its velocity target to `sim_velocity_limit_mps`,
+    which therefore has to exceed `max_mps` or the simulator would set the
+    speed instead of the planner.
+    """
+
+    cruise_mps: float = 3.0
+    max_mps: float = 5.0
+    max_accel_mps2: float = 3.0
+    max_yaw_rate_rps: float = 1.5
+    height_band_m: tuple[float, float] = (0.8, 2.5)
+    takeoff_height_m: float = 1.2
+    sim_velocity_limit_mps: float = 5.5
+    sim_max_tilt_rad: float = 0.5
+
+    def __post_init__(self) -> None:
+        if not 0.0 < self.cruise_mps <= self.max_mps:
+            raise ValueError(
+                f"flight cruise {self.cruise_mps} m/s must be in (0, max {self.max_mps}]"
+            )
+        if self.sim_velocity_limit_mps < self.max_mps:
+            raise ValueError("the simulator's velocity limit must reach max_mps")
+        if self.max_accel_mps2 <= 0.0 or self.max_yaw_rate_rps <= 0.0:
+            raise ValueError("flight acceleration and yaw-rate limits must be > 0")
+        low, high = self.height_band_m
+        if not 0.0 < low < high:
+            raise ValueError(f"height band {self.height_band_m} must be 0 < low < high")
+        if not low <= self.takeoff_height_m <= high:
+            raise ValueError("takeoff height must lie inside the height band")
+        if not 0.0 < self.sim_max_tilt_rad < 1.5:
+            raise ValueError("sim_max_tilt_rad must be in (0, 1.5)")
 
 
 @dataclass(frozen=True)
@@ -233,9 +282,11 @@ class RobotSpec:
     camera_x: float
     camera_z: float
     prox_x: float  # bumper scan, forward of base_link
-    # Highest vertical discontinuity the platform can intentionally traverse.
-    # Both simulator contact assistance and planners must use the same limit.
-    max_step_height: float = 0.15
+    # Highest vertical step the platform climbs in the simulator; planners
+    # must not exceed it. Bunker and Scout Mini take the default: their native
+    # Jolt bodies climb 0.05 m and stop at 0.06 m, at 0.3 and 0.6 m/s (the
+    # pose-changing step helper that lifted them over 0.15 m is gone).
+    max_step_height: float = 0.05
     # The highest thing on the robot's own back that the mapping lidar has to
     # see OVER, and how far it reaches from base_link. A multi-ring lidar sweeps
     # downwards as well as outwards, so a mount that clears the deck at zero
@@ -245,6 +296,13 @@ class RobotSpec:
     prox_range_max: float = 6.0
     prox_samples: int = 181
     prox_fov: float = math.pi  # total horizontal sweep, radians
+    # Set for aerial platforms only: they fly instead of driving, get no Nav2
+    # and plan in MGG's aerial mode.
+    flight: FlightSpec | None = None
+    # A platform that carries its own lidar instead of the fleet's.
+    lidar_profile: str | None = None
+    # Returns nearer than this are the robot's own body and are dropped.
+    lidar_min_range: float = 0.0
 
     @property
     def footprint_radius(self) -> float:
@@ -389,7 +447,44 @@ ROBOT_PROFILES: dict[str, RobotSpec] = {
         deck_top=0.120,
         deck_half_length=0.450,
     ),
+    # The IRIDIA drone of the ARGoS fork under Jolt. base_link is the body
+    # centre (the Jolt body is a 0.25 m cylinder standing on the origin
+    # anchor), so base_height is half its height; the lidar hangs under the
+    # body. Its wide vertical sweep sees the rotors, hence lidar_min_range.
+    # A drone has no wheels, no Nav2 and no step to climb.
+    "drone": RobotSpec(
+        chassis="drone",
+        robot_type="iridia_drone",
+        length=0.500,
+        width=0.500,
+        base_height=0.125,
+        track_gauge=0.0,
+        lidar_x=0.0,
+        lidar_z=-0.080,
+        camera_x=0.150,
+        camera_z=0.000,
+        prox_x=0.250,
+        max_step_height=0.0,
+        deck_top=0.125,
+        deck_half_length=0.250,
+        flight=FlightSpec(),
+        lidar_profile="drone_45",
+        lidar_min_range=0.45,
+    ),
 }
+
+# Platforms that drive: Gazebo chassis fragments, Nav2 and ground MGG exist
+# for these only.
+GROUND_PROFILES: dict[str, RobotSpec] = {
+    name: spec for name, spec in ROBOT_PROFILES.items() if spec.flight is None
+}
+
+# Lidar profiles a platform carries as its own (RobotSpec.lidar_profile). They
+# are not fleet lidars: drone_45's +/-45 degree sweep would land on a ground
+# robot's own deck.
+PLATFORM_LIDAR_PROFILES = frozenset(
+    spec.lidar_profile for spec in ROBOT_PROFILES.values() if spec.lidar_profile
+)
 
 DEFAULT_ROBOT_PROFILE = "scout_mini"
 
@@ -405,23 +500,43 @@ def robot_spec(name: str) -> RobotSpec:
     return ROBOT_PROFILES[name]
 
 
-# How far MGG keeps a simulated robot's route from a peer robot's centre: its
-# peer body disc (peer_body_radius_m; 0.6 m is MGG's own default in
-# planner_node.h) plus half the largest side of the robot's planning box,
-# RobotParams.size plus RobotParams.size_extension (0.05 m in MGG's
-# bistro.yaml). deploy/mgg/fleet.launch.py sets both on every simulated
-# planner, and the adapter's peer separation monitor derives its stopping gap
-# from the same clearance (adapters/peer_separation.py), so a route MGG admits
-# past a standing peer is not stopped again while it is driven.
-MGG_PEER_BODY_RADIUS_M = 0.6
+def is_aerial(platform: str) -> bool:
+    return robot_spec(platform).flight is not None
+
+
+def robot_lidar_spec(
+    fleet_cfg: Mapping[str, Any] | None, robot: RobotSpec
+) -> LidarSpec:
+    """The lidar `robot` carries: its platform's own profile when it names one,
+    otherwise the fleet's `fleet.lidar`."""
+    if robot.lidar_profile is None:
+        return lidar_spec(fleet_cfg)
+    if robot.lidar_profile not in LIDAR_PROFILES:
+        raise ValueError(f"unknown platform lidar profile {robot.lidar_profile!r}")
+    return LIDAR_PROFILES[robot.lidar_profile]
+
+
+# RobotParams.size_extension of every simulated planner (deploy/mgg/
+# fleet.launch.py; 0.05 m in MGG's bistro.yaml): its planning box is the
+# chassis plus this.
 MGG_SIZE_EXTENSION_M = 0.05
 
 
-def mgg_peer_clearance_m(spec: RobotSpec) -> float:
-    """MGG's clearance between this platform's route and a peer's centre."""
-    return MGG_PEER_BODY_RADIUS_M + 0.5 * (
-        max(spec.length, spec.width) + MGG_SIZE_EXTENSION_M
+def mgg_planning_half_diagonal_m(spec: RobotSpec) -> float:
+    """Half the diagonal of MGG's planning box for this platform (its
+    chassis plus MGG_SIZE_EXTENSION_M): its horizontal reach from base_link."""
+    return (
+        math.hypot(
+            spec.length + MGG_SIZE_EXTENSION_M, spec.width + MGG_SIZE_EXTENSION_M
+        )
+        / 2.0
     )
+
+
+def body_top_above_base_m(spec: RobotSpec) -> float:
+    """The platform's highest point above base_link: its mapping lidar or its
+    deck, whichever is higher (autonomy/peer_mask.py's top_height)."""
+    return max(spec.deck_top, spec.lidar_z)
 
 
 def robot_types(
@@ -512,6 +627,11 @@ def lidar_spec(
     if name not in LIDAR_PROFILES:
         raise ValueError(
             f"unknown lidar profile {name!r}; available: {sorted(LIDAR_PROFILES)}"
+        )
+    if name in PLATFORM_LIDAR_PROFILES:
+        raise ValueError(
+            f"lidar profile {name!r} belongs to a platform and cannot be the "
+            "fleet lidar"
         )
     spec = LIDAR_PROFILES[name]
 
@@ -643,7 +763,11 @@ def main() -> int:
     cfg = yaml.safe_load(Path(args.config).read_text())
     fleet_cfg = cfg.get("fleet", {})
     configured_count = int(fleet_cfg.get("robot_count", 4))
-    count = configured_count if args.robots is None else max(1, min(args.robots, 5))
+    count = (
+        configured_count
+        if args.robots is None
+        else max(1, min(args.robots, MAX_FLEET_ROBOTS))
+    )
     prefix = fleet_cfg.get("robot_prefix", "robot_")
     starts = cfg.get("map", {}).get("start_poses", {})
     spec = lidar_spec(fleet_cfg, args.lidar_rings)
@@ -651,10 +775,10 @@ def main() -> int:
         f"[spawn] lidar {spec.h_samples} samples/rev ({spec.h_step_deg:.3f} deg), "
         f"{spec.rings} ring(s), {spec.range_max:g} m, {spec.rate:g} Hz"
     )
-    types = robot_types(fleet_cfg, min(count, 5), prefix)
+    types = robot_types(fleet_cfg, min(count, MAX_FLEET_ROBOTS), prefix)
 
     ok = True
-    for i in range(min(count, 5)):
+    for i in range(min(count, MAX_FLEET_ROBOTS)):
         name = f"{prefix}{i}"
         robot = robot_spec(types[i])
         pose = starts.get(name, {"x": i * 3.0, "y": 0.0, "yaw": 0.0})

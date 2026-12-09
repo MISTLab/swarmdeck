@@ -175,6 +175,12 @@ export class Map3DScene {
     return null;
   }
 
+  /** The displayed terrain surface under the pointer (a drone's goal is set above it), or null. */
+  public raycastSurface(ndc: THREE.Vector2): THREE.Vector3 | null {
+    this.raycaster.setFromCamera(ndc, this.camera);
+    return this.terrain.surfaceHit(this.raycaster);
+  }
+
   /**
    * Raycast robots to pick selected robot.
    */

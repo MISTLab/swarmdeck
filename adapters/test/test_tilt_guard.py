@@ -259,6 +259,7 @@ def test_sim_steady_ramp_descent_with_progress_keeps_the_route(sim_module, clock
 
 def test_sim_rising_tilt_against_a_wall_fails_as_no_progress(sim_module, clock):
     bridge, _generation, handle = _sim_route(sim_module)
+    bridge._tilt_guard = TiltGuard()  # the rise rule, off by default
     climb = [{"roll_deg": -0.3 * i, "x": 2.5 + 0.0005 * i} for i in range(60)]
     _sim_ticks(bridge, clock, climb)
     assert bridge.nav_status == "failed"
@@ -310,7 +311,7 @@ def test_sim_unknown_platform_in_the_tilt_limits_fails_config_loading(sim_module
         )
     message = str(error.value)
     assert "fleet.tilt_limit_deg" in message and "'spoot'" in message
-    assert "valid platforms: bunker, scout_mini, spot" in message
+    assert "valid platforms: bunker, drone, scout_mini, spot" in message
 
 
 @pytest.mark.parametrize(
@@ -427,6 +428,7 @@ def test_exploration_replans_after_a_rising_tilt_then_stops_past_the_terminal_li
     sim_module, clock
 ):
     bridge, explorer, execute, new_handle = _exploring(sim_module)
+    bridge._tilt_guard = TiltGuard()  # the rise rule, off by default
     climb = [{"roll_deg": -0.3 * i, "x": 2.5 + 0.0005 * i} for i in range(60)]
     _sim_ticks(bridge, clock, climb)
     assert bridge._nav_failure_reason.startswith("tilt rising")
@@ -595,6 +597,7 @@ def test_ros1_topic_goal_rising_tilt_is_a_no_progress_failure(ros1, wall_clock):
     bridge = _ros1_route(
         ros1, topics={"nav_goal": "move_base_simple/goal", "nav_stop": "stop"}
     )
+    bridge._tilt_guard = TiltGuard()  # the rise rule, off by default
     climb = [{"roll_deg": -0.3 * i, "x": 2.5 + 0.0005 * i} for i in range(60)]
     _ros1_ticks(bridge, wall_clock, climb)
     assert bridge.nav_status == "failed"
@@ -790,22 +793,20 @@ def test_recoverable_tilt_exhausts_bounded_exploration_replans(sim_module, clock
     )
 
 
-@pytest.mark.parametrize(
-    "roll,pitch,escape", [(0, 0, True), (7.9, 0, True), (-9, 0, False), (0, 9, False)]
-)
+@pytest.mark.parametrize("roll,pitch", [(0, 0), (7.9, 0), (-9, 0), (0, 9)])
 @pytest.mark.parametrize("reason", ["Failed to make progress", "error_code=104"])
-def test_sim_failed_route_escapes_only_when_level(
-    sim_module, roll, pitch, escape, reason
+def test_sim_failed_route_drives_nothing_level_or_tilted(
+    sim_module, roll, pitch, reason
 ):
     bridge, generation, _ = _sim_route(sim_module)
     _sim_attitude(bridge, roll_deg=roll, pitch_deg=pitch)
     bridge._finish_goal("failed", generation, reason=reason)
-    assert (bridge._escape_from is not None) is escape
-    assert bridge.mode == ("recover" if escape else "idle")
-    if not escape:
-        assert (
-            "skipping wedge escape" in bridge.node.get_logger().warn.call_args.args[0]
-        )
+    bridge.session_state_tick()
+    assert bridge.mode == "idle"
+    assert not any(
+        c.args[0].linear.x for c in bridge.pub_cmd.publish.call_args_list
+    )
+    assert "tilted" not in (bridge._nav_failure_reason or "")
 
 
 @pytest.mark.parametrize(
@@ -816,18 +817,15 @@ def test_sim_failed_route_escapes_only_when_level(
         "tilt 31° exceeds the 30° terminal limit (roll 31°, pitch 0°)",
     ],
 )
-def test_sim_tilt_failure_never_escapes_even_after_leveling(sim_module, reason):
+def test_sim_tilt_failure_keeps_its_reason(sim_module, reason):
     bridge, generation, _ = _sim_route(sim_module)
     _sim_attitude(bridge)
     bridge._finish_goal("failed", generation, reason=reason)
-    assert bridge._escape_from is None
     assert bridge._nav_failure_reason == reason
 
 
-@pytest.mark.parametrize("roll,physical", [(12, True), (0, False)])
-def test_sim_controller_error_104_replans_without_blind_escape(
-    sim_module, clock, roll, physical
-):
+@pytest.mark.parametrize("roll", [12, 0])  # tilted or not, the same stall
+def test_sim_controller_error_104_replans(sim_module, clock, roll):
     from test_route_progress import _ImmediateFuture
 
     bridge, explorer, _, _ = _exploring(sim_module)
@@ -836,18 +834,17 @@ def test_sim_controller_error_104_replans_without_blind_escape(
     bridge._goal_result(
         _ImmediateFuture(outcome), bridge._goal_generation, bridge._goal_handle
     )
-    assert is_physical_no_progress_failure(bridge._nav_failure_reason) is physical
+    assert not is_physical_no_progress_failure(bridge._nav_failure_reason)
     assert "error_code=104" in bridge._nav_failure_reason
-    assert bridge._escape_from is None
     explorer.tick()
     assert explorer.active
     assert explorer.status == "waiting"
     assert explorer.controller_replan_attempts == 1
     assert explorer.replan_client.call_async.call_count == 1
-    assert explorer.terrain_exclusions.record_trip.call_count == int(physical)
+    assert explorer.terrain_exclusions.record_trip.call_count == 0
 
 
-def test_sim_typed_invalid_path_replans_without_escape_or_terrain_zone(
+def test_sim_typed_invalid_path_replans_without_terrain_zone(
     sim_module, clock
 ):
     """Run 12's Scout: a message-less Jazzy INVALID_PATH on level ground."""
@@ -864,7 +861,7 @@ def test_sim_typed_invalid_path_replans_without_escape_or_terrain_zone(
     )
     assert bridge._nav_failure_reason == "Invalid path; error_code=103"
     assert not is_physical_no_progress_failure(bridge._nav_failure_reason)
-    assert bridge._escape_from is None and bridge.mode == "idle"
+    assert bridge.mode == "idle"
     explorer.tick()
     assert explorer.active and explorer.status == "waiting"
     assert explorer.controller_replan_attempts == 1
@@ -884,7 +881,6 @@ def test_sim_controller_error_104_at_terminal_tilt_records_trip_and_stops(
         _ImmediateFuture(outcome), bridge._goal_generation, bridge._goal_handle
     )
     assert "terminal limit" in bridge._nav_failure_reason
-    assert bridge._escape_from is None
 
     explorer.tick()
 
@@ -907,64 +903,11 @@ def test_sim_tilt_does_not_downgrade_terminal_or_unknown_ownership(
         else "tilt 32° exceeds the 30° terminal limit (roll 32°, pitch 0°)"
     )
     bridge._finish_goal("failed", bridge._goal_generation, reason=reason)
-    assert bridge._escape_from is None
     assert "terminal limit" in bridge._nav_failure_reason
     explorer.tick()
     assert not explorer.active
     explorer.terrain_exclusions.record_trip.assert_called_once()
     explorer.replan_client.call_async.assert_not_called()
-
-
-def test_sim_escape_stops_if_attitude_becomes_tilted(sim_module, clock, monkeypatch):
-    monkeypatch.setattr(
-        sim_module, "Twist", lambda: NS(linear=NS(x=0.0), angular=NS(z=0.0))
-    )
-    bridge, generation, _ = _sim_route(sim_module)
-    bridge._clear_escape = sim_module.RobotBridge._clear_escape.__get__(bridge)
-    _sim_attitude(bridge)
-    bridge._finish_goal("failed", generation, reason="Failed to make progress")
-    assert bridge._escape_from is not None
-    bridge.escape_tick()
-    assert bridge.pub_cmd.publish.call_args.args[0].linear.x < 0
-    bridge.pub_cmd.publish.reset_mock()
-    _sim_attitude(bridge, roll_deg=-12)
-    bridge.escape_tick()
-    assert bridge._escape_from is None and bridge.mode == "idle"
-    assert bridge.pub_cmd.publish.call_args_list
-    assert all(c.args[0].linear.x == 0 for c in bridge.pub_cmd.publish.call_args_list)
-    assert bridge._nav_failure_reason == "Failed to make progress"
-
-
-@pytest.mark.parametrize(
-    "roll,pitch,detail",
-    [
-        (0, 0, "against real geometry"),
-        (-12, 0, "traction loss on a slope"),
-        (0, 12, "traction loss on a slope"),
-        (8, 8, "traction loss on a slope"),
-    ],
-)
-def test_sim_escape_stall_diagnostic_distinguishes_slope_traction(
-    sim_module, clock, monkeypatch, roll, pitch, detail
-):
-    monkeypatch.setattr(
-        sim_module, "Twist", lambda: NS(linear=NS(x=0.0), angular=NS(z=0.0))
-    )
-    bridge, generation, _ = _sim_route(sim_module)
-    bridge._clear_escape = sim_module.RobotBridge._clear_escape.__get__(bridge)
-    _sim_attitude(bridge)
-    bridge._finish_goal("failed", generation, reason="Failed to make progress")
-    assert bridge.mode == "recover"
-    clock[0] += 2.6
-    _sim_attitude(bridge, roll_deg=roll, pitch_deg=pitch)
-    bridge.escape_tick()
-    message = bridge.node.get_logger().warn.call_args.args[0]
-    assert "wedge escape made no progress" in message
-    assert detail in message
-    if detail == "traction loss on a slope":
-        assert "against real geometry" not in message
-    assert bridge._escape_from is None
-    assert bridge.pub_cmd.publish.call_args.args[0].linear.x == 0
 
 
 @pytest.mark.parametrize("reason", ["error_code=104", "Failed to make progress"])
@@ -987,11 +930,9 @@ def test_sim_controller_failure_at_terminal_tilt_blocks_without_replan(
     bridge.cfg.update(tilt_limit_deg=limit, tilt_terminal_deg=terminal)
     _sim_attitude(bridge, roll_deg=roll)
     bridge._finish_goal("failed", bridge._goal_generation, reason=reason)
-    assert bridge._escape_from is None
-    assert is_physical_no_progress_failure(bridge._nav_failure_reason) is replan
     if not replan:
+        assert not is_physical_no_progress_failure(bridge._nav_failure_reason)
         assert "terminal limit" in bridge._nav_failure_reason
-        assert "tilted recovery; replanning" not in bridge._nav_failure_reason
         assert any(
             reason in call.args[0]
             for call in bridge.node.get_logger().warn.call_args_list
@@ -1040,7 +981,6 @@ def test_mgg_records_recoverable_and_terminal_tilt_as_terrain_no_go(
     [
         "Failed to make progress",
         "no progress along the route for 30 s",
-        "error_code=104; tilted recovery; replanning",
     ],
 )
 @pytest.mark.parametrize("roll", [0, 32])
@@ -1081,7 +1021,6 @@ def test_sim_stale_unknown_result_only_retries_below_terminal_tilt(
 
     explorer.tick()
 
-    assert bridge._escape_from is None
     if roll == 32:
         assert not explorer.active
         assert explorer.status == "blocked"
@@ -1122,11 +1061,10 @@ def test_sim_same_goal_unknown_result_keeps_controller_failure_terminal(
     else:
         assert bridge._nav_failure_reason == "error_code=104"
         explorer.terrain_exclusions.record_trip.assert_not_called()
-    assert bridge._escape_from is None
     explorer.replan_client.call_async.assert_not_called()
 
 
-def test_sim_level_physical_failure_still_arms_escape_during_exploration(
+def test_sim_level_physical_failure_replans_during_exploration(
     sim_module, clock
 ):
     bridge, explorer, _, _ = _exploring(sim_module)
@@ -1136,8 +1074,7 @@ def test_sim_level_physical_failure_still_arms_escape_during_exploration(
     )
 
     assert explorer.active
-    assert bridge._escape_from is not None
-    assert bridge.mode == "recover"
+    assert bridge.mode == "idle"
     explorer.tick()
     assert explorer.status == "waiting"
     assert explorer.controller_replan_attempts == 1

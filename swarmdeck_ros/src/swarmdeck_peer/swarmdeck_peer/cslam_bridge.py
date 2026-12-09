@@ -46,6 +46,7 @@ from cslam_common_interfaces.msg import (
     OptimizationResult,
     RobotHeartbeat,
 )
+from cslam.mesh_topics import mesh_receive_topic, mesh_sources
 
 from autonomy.contracts import (
     ComponentRevision,
@@ -76,7 +77,18 @@ from autonomy.cslam import (
     remove_stale_unique_temporaries,
     write_unique_temporary,
 )
-from autonomy.cslam_diagnostics import persist_solution_diagnostics
+from autonomy.cslam_closures import (
+    ClosureHistory,
+    authority_json,
+    closure_records,
+    fenced_closure_epochs,
+    fit_closure_panel,
+)
+from autonomy.cslam_diagnostics import (
+    parse_solution_diagnostics,
+    persist_closure_records,
+    persist_solution_diagnostics,
+)
 from autonomy.mapping import CorrectionAwareMapper, SubmapStore
 from autonomy.map_epochs import (
     GRAPH_SOLUTION_FILE,
@@ -108,7 +120,7 @@ AUTHORITY_SENSOR_TTL_S = 3.0
 # a start deletes their temporaries that a crashed bridge left behind.
 BRIDGE_WRITTEN_FILES = ("snapshot.json", "status.json", GRAPH_SOLUTION_FILE)
 # The wire cadence of the map authority heartbeat, independent of
-# `_snapshot`'s own 1 Hz timer: `AuthorityHeartbeatPublisher.run` publishes
+# `_snapshot`'s timer: `AuthorityHeartbeatPublisher.run` publishes
 # on this period from its own thread, so a snapshot tick that never runs at
 # all (an executor starved by other callbacks) never silences the topic.
 # Two independent 1 Hz gates used to add up to 2 s after a product was ready.
@@ -262,7 +274,7 @@ class AuthorityHeartbeatPublisher:
     """Send the cached map authority on its own schedule and thread.
 
     `update` (called from `Bridge._snapshot`, on the busy main executor)
-    only replaces the cached message; it never sends. `tick` (called from
+    replaces the cached message and wakes the sender; it never sends. `tick` (called from
     `run`, on a dedicated thread that never touches the executor) sends
     whatever is cached. A `_snapshot` tick that takes arbitrarily long, or
     does not run at all for a while, delays only the next *fresh* authority;
@@ -283,9 +295,8 @@ class AuthorityHeartbeatPublisher:
 
     `log(reason)` is called whenever the interval between two completed
     sends exceeds 1.5 × `period_s`; that interruption of the wire heartbeat
-    is what MGG observes as a gap. (`run` waits a full period after each
-    send, so every interval is a little over one period; only the excess
-    beyond half a period is a real delay.) A completed send is stamped only
+    is what MGG observes as a gap. Without updates, `run` waits a full
+    period after each send; ordinary scheduling jitter is not a gap. A completed send is stamped only
     after `send` returns, so a send that blocks shows up as its own gap,
     and the reason says whether the send blocked or the tick started late. A
     `_snapshot` build failure that still leaves a valid cached message to
@@ -302,6 +313,7 @@ class AuthorityHeartbeatPublisher:
         # Guards the cached message against `update`/`invalidate` from the
         # main executor.
         self._lock = Lock()
+        self._wake = Event()
         self._message = None
         self._fresh_at = None
         self._no_message_reason = "no authority yet"
@@ -313,7 +325,7 @@ class AuthorityHeartbeatPublisher:
         self._started_at = clock()
 
     def update(self, message, fresh_at=None):
-        """Replace the message the next tick(s) send; never sends.
+        """Replace the message and wake its sender thread; never sends here.
 
         ``fresh_at`` bounds how long ``message`` is re-sent (see the class
         docstring); None sends it until the next update.
@@ -323,6 +335,7 @@ class AuthorityHeartbeatPublisher:
             self._message = message
             self._fresh_at = fresh_at
             self._no_message_reason = "no authority yet"
+        self._wake.set()
 
     def invalidate(self):
         """Discard the cached message: a durable epoch change retired it.
@@ -334,6 +347,7 @@ class AuthorityHeartbeatPublisher:
         with self._lock:
             self._message = None
             self._no_message_reason = "map epoch retired"
+        self._wake.set()
 
     def tick(self):
         """Send the cached message, if any, and log an actual send gap."""
@@ -375,9 +389,13 @@ class AuthorityHeartbeatPublisher:
             self._log(f"{now - last:.1f}s between sends: {reason}")
 
     def run(self, closed):
-        """Tick every `period_s` until `closed` is set (a `threading.Event`)."""
+        """Send updates promptly; keep periodic heartbeats when none arrive."""
 
-        while not closed.wait(self._period_s):
+        while not closed.is_set():
+            self._wake.wait(self._period_s)
+            self._wake.clear()
+            if closed.is_set():
+                break
             self.tick()
 
 
@@ -436,6 +454,37 @@ def backend_counter_status(core, snapshot):
     return counters
 
 
+def peer_cslam_topics(robot_index, robot_count, mesh_topics):
+    """The C-SLAM peer topics the bridge observes, by stream.
+
+    Without the simulated mesh these are the legacy shared topics. With it
+    (``swarmdeck.mesh_topics``, deploy/cslam/mesh_endpoints.json) the bridge
+    hears each source robot on its own mesh receive topic, as the C-SLAM
+    nodes do, so it sees only what the mesh delivered to this robot.
+    """
+    sources = mesh_sources(robot_index, robot_count, mesh_topics)
+    return {
+        "optimized_estimates": [
+            mesh_receive_topic(
+                robot_index, source, "cslam/optimized_estimates", mesh_topics
+            )
+            for source in sources
+        ],
+        "heartbeat": [
+            mesh_receive_topic(
+                robot_index, peer, f"/r{peer}/cslam/heartbeat", mesh_topics
+            )
+            for peer in range(robot_count)
+        ],
+        "inter_robot_loop_closure": [
+            mesh_receive_topic(
+                robot_index, source, "/cslam/inter_robot_loop_closure", mesh_topics
+            )
+            for source in sources
+        ],
+    }
+
+
 def planning_product_root(peer_root):
     """Storage selection only: epoch fencing always uses the real peer root."""
     enabled = os.environ.get("SWARMDECK_MOLA_PLANNER_MAPS", "true").lower() == "true"
@@ -455,6 +504,7 @@ class Bridge(Node):
             "mission_id": "",
             "map_epoch": 0,
             "run_id": "",
+            "swarmdeck.mesh_topics": False,
             "sensor_namespace": "robot_0",
             "base_frame": "robot_0/base_link",
             "odom_frame": "robot_0/odom",
@@ -472,6 +522,14 @@ class Bridge(Node):
             "color_info_topic": "",
             "color_frame": "",
             "color_frame_convention": "optical",
+            "depth_info_topic": "",
+            "depth_enabled": False,
+            "depth_platform": "unknown",
+            "depth_stride": 8,
+            "depth_min_m": 0.15,
+            "depth_range_m": 3.5,
+            "depth_hz": 2.0,
+            "depth_max_pose_age_s": 0.1,
             "max_stored_raw_capture_points": DEFAULT_STORED_RAW_CAPTURE_POINTS,
             # Peer-body masking. Off unless a profile turns it on; see the
             # block that reads these below for why hardware leaves it off.
@@ -596,6 +654,10 @@ class Bridge(Node):
         self.clouds, self.odoms, self.capture_calibrations = {}, {}, {}
         self.color_images, self.depth_images = {}, {}
         self.color_info = None
+        self.depth_info = None
+        self.separate_depth_info = bool(
+            p["depth_info_topic"] and p["depth_info_topic"] != p["color_info_topic"]
+        )
         self.color_images_received = self.depth_images_received = 0
         self.color_frames_rejected = 0
         self.color_capture_attempts = self.color_pairs_selected = 0
@@ -605,6 +667,9 @@ class Bridge(Node):
         self.color_frame_convention = str(p["color_frame_convention"])
         if self.color_frame_convention not in {"optical", "body"}:
             raise ValueError("color_frame_convention must be optical or body")
+        from swarmdeck_peer.depth_capture_ros import BridgeDepthCapture
+
+        self.depth_capture = BridgeDepthCapture(self, p)
         self.pending_capture_since = {}
         self.raw_captures, self.raw_capture_metadata = {}, {}
         self.raw_capture_collisions = {}
@@ -690,6 +755,8 @@ class Bridge(Node):
         )
         self.closure_rejection_counts = None
         self._last_solution_diagnostics = {}
+        self.closure_history = ClosureHistory()
+        self._closure_sim_time = use_sim_time
         self.create_subscription(
             String,
             "cslam/closure_rejections",
@@ -700,17 +767,26 @@ class Bridge(Node):
         self.sensor_node.create_subscription(
             PointCloud2, p["cloud_topic"], self.raw_cloud, qos_profile_sensor_data
         )
-        if p["color_topic"] and p["depth_topic"] and p["color_info_topic"]:
+        if p["color_topic"]:
             self.sensor_node.create_subscription(
                 Image, p["color_topic"], self._color_image, qos_profile_sensor_data
             )
+        if p["depth_topic"]:
             self.sensor_node.create_subscription(
                 Image, p["depth_topic"], self._depth_image, qos_profile_sensor_data
             )
+        if p["color_info_topic"]:
             self.sensor_node.create_subscription(
                 CameraInfo,
                 p["color_info_topic"],
                 self._color_info,
+                qos_profile_sensor_data,
+            )
+        if self.separate_depth_info and self.depth_capture.enabled:
+            self.sensor_node.create_subscription(
+                CameraInfo,
+                p["depth_info_topic"],
+                self._depth_camera_info,
                 qos_profile_sensor_data,
             )
         if self.raw_capture_enabled:
@@ -726,23 +802,21 @@ class Bridge(Node):
         self.create_subscription(
             KeyframeOdom, "cslam/keyframe_odom", self.key_odom, 100
         )
-        self.create_subscription(
-            OptimizationResult, "cslam/optimized_estimates", self.optimized, 100
+        peer_topics = peer_cslam_topics(
+            p["robot_index"], len(names), bool(p["swarmdeck.mesh_topics"])
         )
-        for index in names:
-            self.create_subscription(
-                RobotHeartbeat, f"/r{index}/cslam/heartbeat", self.peer_heartbeat, 10
-            )
+        for topic in peer_topics["optimized_estimates"]:
+            self.create_subscription(OptimizationResult, topic, self.optimized, 100)
+        for topic in peer_topics["heartbeat"]:
+            self.create_subscription(RobotHeartbeat, topic, self.peer_heartbeat, 10)
         # Verification outcomes are published on a fleet-global topic. Keep
         # bounded counters in the local status file so an absent descriptor
         # exchange can be distinguished from geometric rejection and from a
         # later optimizer/replication failure without recording sensor data.
-        self.create_subscription(
-            InterRobotLoopClosure,
-            "/cslam/inter_robot_loop_closure",
-            self.inter_robot_closure,
-            100,
-        )
+        for topic in peer_topics["inter_robot_loop_closure"]:
+            self.create_subscription(
+                InterRobotLoopClosure, topic, self.inter_robot_closure, 100
+            )
         if self.sensor_context is not None:
             self._configure_coordination_relays()
             self.sensor_executor = SingleThreadedExecutor(context=self.sensor_context)
@@ -816,6 +890,10 @@ class Bridge(Node):
         with self._shared_lock:
             self.depth_images_received += 1
             self.color_frames_rejected += not accepted
+
+    def _depth_camera_info(self, message):
+        with self._shared_lock:
+            self.depth_info = message
 
     def _color_info(self, message):
         with self._shared_lock:
@@ -969,6 +1047,7 @@ class Bridge(Node):
         with self._authority_send_lock:
             self._authority_closed = True
         self.closed.set()
+        self.depth_capture.close()
         self.authority_heartbeat_thread.join(timeout=AUTHORITY_HEARTBEAT_JOIN_TIMEOUT_S)
         if self.authority_heartbeat_thread.is_alive():
             self.get_logger().error(
@@ -1333,7 +1412,7 @@ class Bridge(Node):
                 # normalized scan timestamp used by calibration/raw joins.
                 lambda selected: self._capture_colors(selected, odom.header),
             )
-            accepted = self.core.capture(
+            accepted = self.depth_capture.capture_keyframe(
                 seq,
                 stamp,
                 pose_matrix(odom.pose.pose),
@@ -1344,6 +1423,14 @@ class Bridge(Node):
                 colors_rgba=colors,
             )
             if accepted:
+                self.depth_capture.set_anchor(
+                    self.core.key(seq),
+                    self.core.local_poses[self.core.key(seq)],
+                    stamp,
+                    observed_at_ns=(
+                        stamp if provenance is None else provenance.capture_end_ns
+                    ),
+                )
                 if provenance is not None:
                     self.qualified_capture_count += 1
                 keyframe = self.core.key(seq)
@@ -1387,10 +1474,8 @@ class Bridge(Node):
         """
 
         self.solution_results_received += 1
-        if (
-            getattr(msg, "closure_diagnostics_json", "")
-            and msg.mission_id == self.core.mission_id
-        ):
+        diagnostics = getattr(msg, "closure_diagnostics_json", "")
+        if diagnostics and msg.mission_id == self.core.mission_id:
             try:
                 persist_solution_diagnostics(
                     self.root,
@@ -1411,18 +1496,65 @@ class Bridge(Node):
             self._persist_peer_epochs()
         # Epoch retirement can reset solver_order even when the report fails
         # the consistency guard. Persist the epoch, but do not count acceptance.
-        if (
-            self.core.solution_results_rejected_inconsistent > previous_rejected
-            or self.core.solver_order == previous_order
-        ):
+        if self.core.solution_results_rejected_inconsistent > previous_rejected:
+            adoption_status = "rejected"
+        elif self.core.solver_order == previous_order:
+            adoption_status = "ignored"
+        elif adopted:
+            adoption_status = "adopted"
+        elif self.core.deferred_solution is not None:
+            adoption_status = "deferred"
+        else:
+            adoption_status = "unchanged"
+        # Every solve's closure decisions are logged, adopted or not.
+        if diagnostics:
+            self._record_closures(msg, diagnostics, adoption_status)
+        if adoption_status in ("rejected", "ignored"):
             return
         self.solution_results_accepted += 1
-        if adopted:
+        if adoption_status == "adopted":
             self.solution_count += 1
-        elif self.core.deferred_solution is not None:
+        elif adoption_status == "deferred":
             self.solution_results_deferred += 1
         else:
             self.solution_results_unchanged += 1
+
+    def _closure_sim_s(self):
+        """Simulated seconds now, or None off simulation time (unknown)."""
+
+        if not self._closure_sim_time:
+            return None
+        return round(self.get_clock().now().nanoseconds / 1e9, 3)
+
+    def _record_closures(self, msg, diagnostics, adoption_status):
+        # After `core.solution` has observed the vector: a stale peer
+        # lifetime, this robot's retired one or another mission is no
+        # current decision.
+        epochs = fenced_closure_epochs(self.core, msg)
+        if epochs is None:
+            return
+        solution_order = [int(msg.solution_clock), int(msg.optimizer_robot_id)]
+        try:
+            records = closure_records(
+                parse_solution_diagnostics(diagnostics),
+                {
+                    "mission_id": msg.mission_id,
+                    "solution_order": solution_order,
+                    "adoption_status": adoption_status,
+                    "sim_s": self._closure_sim_s(),
+                },
+            )
+        except (ValueError, AttributeError) as error:
+            self.get_logger().warning(f"Could not read closure decisions: {error}")
+            return
+        if not self.closure_history.add(epochs, solution_order, records):
+            return
+        try:
+            persist_closure_records(
+                self.root, self.core.run_id, msg, records, self._replace_if_current
+            )
+        except (ValueError, OSError, MapEpochRetired) as error:
+            self.get_logger().warning(f"Could not persist closure decisions: {error}")
 
     def _persist_peer_epochs(self):
         with map_epoch_lock(self.root):
@@ -1545,7 +1677,7 @@ class Bridge(Node):
         a failed send (fail closed).
         """
 
-        data = json.dumps(message, allow_nan=False)
+        data = authority_json(message)
         with map_epoch_lock(self.root, timeout=AUTHORITY_EPOCH_LOCK_WAIT_S) as locked:
             if not locked:
                 return "epoch lock busy"
@@ -1601,6 +1733,7 @@ class Bridge(Node):
             self._authority_heartbeat.invalidate()
 
     def _snapshot(self):
+        self.depth_capture._publish_revision()
         with self._shared_lock:
             last_sensor_at = self.last_sensor_at
             normalized_count = self.normalized_count
@@ -1623,6 +1756,14 @@ class Bridge(Node):
                     {
                         "schema": "swarmdeck.pose-snapshot.v1",
                         "solution": solution.canonical_dict(),
+                        **(
+                            {
+                                "solution_order": list(self.core.solution_order),
+                                "solution_origin": int(self.core.solution_origin),
+                            }
+                            if self.core.solution_origin is not None
+                            else {}
+                        ),
                     },
                     allow_nan=False,
                 ),
@@ -1741,8 +1882,8 @@ class Bridge(Node):
         if gap_reason is not None:
             self.authority_gap_ticks += 1
         # Only the cached message changes here; `authority_heartbeat_thread`
-        # sends it on its own schedule, off this (possibly busy) main
-        # executor, re-validating the durable epoch before every send
+        # wakes on update and retains periodic heartbeats, off this (possibly
+        # busy) main executor, re-validating the durable epoch before every send
         # (`_send_authority`). `authority_gap_reason`/`authority_gap_ticks`
         # above are this tick's own build-failure diagnostic; the heartbeat
         # logs an *actual* send gap on its own terms.
@@ -1759,6 +1900,13 @@ class Bridge(Node):
                     ),
                 },
             }
+            closure_history = getattr(self, "closure_history", None)
+            if closure_history is not None:
+                message = fit_closure_panel(
+                    message,
+                    closure_history.panel(self.core.robot_map_epochs),
+                    closure_history.total,
+                )
         self._authority_heartbeat.update(message, fresh_at=self.authority_fresh_at)
         status = {
             "robot_id": self.robot,
@@ -1793,6 +1941,7 @@ class Bridge(Node):
             ),
             "color_images_received": self.color_images_received,
             "depth_images_received": self.depth_images_received,
+            "depth_capture": self.depth_capture.status(),
             "color_frames_rejected": self.color_frames_rejected,
             "color_capture_attempts": self.color_capture_attempts,
             "color_pairs_selected": self.color_pairs_selected,

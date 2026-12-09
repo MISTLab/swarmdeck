@@ -6,6 +6,7 @@ declared at `hello`.
 
 from __future__ import annotations
 
+import asyncio
 import math
 import os
 import time
@@ -19,7 +20,7 @@ from ..bus import stamps
 
 OFFLINE_AFTER_S = 4.0
 # Explorer states in which a robot is still exploring, so not yet stopped.
-EXPLORING_STATUSES = frozenset({"starting", "exploring", "waiting"})
+EXPLORING_STATUSES = frozenset({"starting", "exploring", "waiting", "paused_teleop"})
 MAX_NAV_FAILURE_REASON_LENGTH = 512
 
 
@@ -67,7 +68,19 @@ class Robot:
     fleet_exploration_status: str = "unknown"
     exploration_coordination: dict | None = None
     home_pose: dict[str, float] | None = None
+    pad_exclusions: list[dict] = field(default_factory=list)
+    pad_command: dict | None = None
+    # A reconnecting adapter may retain pads unknown to this server process.
+    pad_hello_pending: bool = False
+    # Pad placement outlives telemetry freshness, but never an explicit reset.
+    pad_mapping: dict | None = None
+    pad_suspended_marks: list[dict] = field(default_factory=list)
+    pad_sync_warned: bool = False
+    pad_retrying: bool = False
     battery: float | None = None
+    flight: dict[str, Any] | None = None
+    home_connectivity: dict[str, Any] | None = None
+    coverage_attempts: dict[str, Any] | None = None
     mode: str = "idle"
     nav_status: str = "idle"
     nav_failure_reason: str | None = None
@@ -98,6 +111,17 @@ class Robot:
     @property
     def online(self) -> bool:
         return (time.monotonic() - self.last_seen) < OFFLINE_AFTER_S
+
+    @property
+    def clock_s(self) -> float | None:
+        """The robot's own clock in seconds (simulated time in simulation),
+        or None when it has not reported one within the offline limit."""
+        if (
+            self.clock_ns is None
+            or time.monotonic() - self.clock_received_at >= OFFLINE_AFTER_S
+        ):
+            return None
+        return self.clock_ns * 1e-9
 
     @property
     def reports_stopped(self) -> bool:
@@ -135,6 +159,7 @@ class Robot:
             "peer": self.peer,
             "pose": self.pose,
             "home_pose": self.home_pose,
+            "pad_exclusions": self.pad_exclusions,
             "exploration_status": self.exploration_status,
             "exploration_reason": self.exploration_reason,
             "exploration_goal": self.exploration_goal,
@@ -147,6 +172,9 @@ class Robot:
                 self.exploration_coordination if self.online else None
             ),
             "battery": self.battery,
+            "flight": self.flight if self.online else None,
+            "home_connectivity": self.home_connectivity if self.online else None,
+            "coverage_attempts": self.coverage_attempts if self.online else None,
             "mode": self.mode,
             "nav_status": self.nav_status,
             "nav_failure_reason": self.nav_failure_reason,
@@ -178,7 +206,10 @@ def supersedes_stop(msg: dict[str, Any]) -> bool:
     kind = msg.get("type")
     return (
         kind == "plan_objective"
-        or (kind == "drive" and bool(msg.get("linear") or msg.get("angular")))
+        or (
+            kind == "drive"
+            and bool(msg.get("linear") or msg.get("angular") or msg.get("vertical"))
+        )
         or (kind == "explore" and msg.get("enabled") is True)
     )
 
@@ -189,9 +220,12 @@ class Registry:
         self._sinks: dict[str, Any] = {}  # robot_id -> adapter websocket
         self.epoch_store = epoch_store
         self.command_guard = command_guard
+        self._command_acks = {}
+        self._drive_active = set()
 
     def hello(self, msg: dict[str, Any], sink: Any, peer: str = "") -> Robot:
         rid = msg["robot_id"]
+        self._drive_active.discard(rid)
         r = self.robots.get(rid) or Robot(robot_id=rid)
         r.robot_type = msg.get("robot_type", "unknown")
         r.adapter = msg.get("adapter", "")
@@ -209,6 +243,10 @@ class Registry:
             r.footprint = parse_footprint(msg.get("footprint"))
         r.last_seen = time.monotonic()
         r.live_mapping = None
+        r.pad_command = None
+        r.pad_hello_pending = "pad_exclusions" in r.capabilities
+        r.pad_exclusions = []
+        r.pad_retrying = False
         r.peer_slam = None
         r.nav_failure_reason = None
         r.navigation_ready = None
@@ -257,6 +295,10 @@ class Registry:
                 else None
             )
             r.live_mapping_received_at = r.last_seen
+            if r.live_mapping is not None:
+                from .drone_pads import retain_pad_mapping
+
+                retain_pad_mapping(r)
         except (KeyError, TypeError, ValueError, OverflowError):
             r.live_mapping = None
         if "pose" in msg:
@@ -275,6 +317,20 @@ class Registry:
                 }
         if "battery" in msg:
             r.battery = msg["battery"]
+        if "home_connectivity" in msg:
+            r.home_connectivity = (
+                msg["home_connectivity"]
+                if isinstance(msg["home_connectivity"], dict)
+                else None
+            )
+        if "coverage_attempts" in msg:
+            r.coverage_attempts = (
+                msg["coverage_attempts"]
+                if isinstance(msg["coverage_attempts"], dict)
+                else None
+            )
+        if "flight" in msg:
+            r.flight = msg["flight"] if isinstance(msg["flight"], dict) else None
         if "mode" in msg:
             r.mode = msg["mode"]
         if msg.get("exploration_status") in {
@@ -292,6 +348,7 @@ class Registry:
             r.exploration_reason = (
                 reason.strip()[:512] or None if isinstance(reason, str) else None
             )
+        r.pad_retrying = msg.get("pad_retrying") is True
         if "exploration_goal" in msg:
             goal = msg["exploration_goal"]
             r.exploration_goal = goal if isinstance(goal, dict) else None
@@ -402,19 +459,99 @@ class Registry:
         self._sinks.pop(robot_id, None)
         return self.robots.pop(robot_id, None) is not None
 
+    async def command_result(self, robot_id, msg):
+        from ..api.command_outcomes import report
+
+        if msg.get("command") == "drive" and msg.get("outcome") == "refused":
+            self._drive_active.discard(robot_id)
+        pending = self._command_acks.pop((robot_id, msg.get("command_id")), None)
+        if pending is None:
+            # Steady teleop packets deliberately have no acknowledgement timer.
+            # Their failures must still be visible; the socket authenticates rid.
+            if msg.get("command") == "drive" and msg.get("outcome") == "refused":
+                await report(
+                    robot_id,
+                    msg["command_id"],
+                    "drive",
+                    "refused",
+                    msg.get("reason", "drive refused"),
+                    request_id=msg.get("request_id"),
+                )
+            return
+        timer, metadata = pending
+        timer.cancel()
+        await report(
+            robot_id,
+            msg["command_id"],
+            metadata["command"],
+            msg.get("outcome", "refused"),
+            msg.get("reason", "no reason supplied"),
+            request_id=metadata["request_id"],
+            drive_stream=metadata.get("drive_stream"),
+            operator_epoch=msg.get("operator_epoch"),
+            operator_generation=msg.get("operator_generation"),
+        )
+
     async def send(self, robot_id: str, msg: dict[str, Any]) -> bool:
+        from uuid import uuid4
+        from ..api.command_outcomes import (
+            OPERATOR_COMMANDS,
+            begin,
+            command_name,
+            current_command,
+            report,
+        )
+
+        command = command_name(msg)
+        observed = msg.get("type") in OPERATOR_COMMANDS
+        request_id = msg.get("command_id") or current_command.get()
+        command_id = str(uuid4())
+        drive = msg.get("type") == "drive"
+        drive_moving = bool(
+            msg.get("linear") or msg.get("angular") or msg.get("vertical")
+        )
+        drive_boundary = drive and drive_moving != (robot_id in self._drive_active)
+        summary = observed and (not drive or drive_boundary)
+        metadata = {"command": command, "request_id": request_id}
+        if drive_boundary:
+            metadata["drive_stream"] = "start" if drive_moving else "stop"
+        elif not drive and robot_id in self._drive_active and observed:
+            metadata["drive_stream"] = "stop"
+        if observed:
+            msg = {**msg, "command_id": command_id, "request_id": request_id}
+            if drive_boundary:
+                msg["drive_stream"] = metadata["drive_stream"]
+            if summary:
+                begin({**msg, "robot_id": robot_id, **metadata}, record_drive=True)
+
+        async def refused(reason, outcome="not_delivered"):
+            if drive:
+                self._drive_active.discard(robot_id)
+            if observed:
+                await report(
+                    robot_id,
+                    command_id,
+                    command,
+                    outcome,
+                    reason,
+                    request_id=request_id,
+                )
+            return False
+
         moving = (
-            msg.get("type") in {"plan_objective", "body_command"}
+            msg.get("type") in {"plan_objective", "body_command", "flight_command"}
             or (
-                msg.get("type") == "drive" and (msg.get("linear") or msg.get("angular"))
+                msg.get("type") == "drive"
+                and (msg.get("linear") or msg.get("angular") or msg.get("vertical"))
             )
             or (msg.get("type") == "explore" and msg.get("enabled"))
         )
-        if moving and self.command_guard and self.command_guard(robot_id):
-            return False
+        reason = self.command_guard(robot_id) if moving and self.command_guard else None
+        if reason:
+            return await refused(reason, "refused")
         sink = self._sinks.get(robot_id)
         if sink is None:
-            return False
+            return await refused("adapter is disconnected (no command sink)")
         robot = self.robots.get(robot_id)
         generation = robot.command_generation if robot else None
         if moving and robot and robot.live_mapping:
@@ -425,21 +562,64 @@ class Registry:
                 "robot_map_epoch": live["robot_map_epoch"],
                 "map_run_id": live["run_id"],
             }
+        key = (robot_id, command_id)
+        acknowledges = self.can(robot_id, "command_ack")
+        if summary and acknowledges:
+
+            async def unconfirmed():
+                if self._command_acks.pop(key, None) is not None:
+                    await refused(
+                        "adapter did not acknowledge within 10 s; delivery unconfirmed"
+                    )
+
+            timer = asyncio.get_running_loop().call_later(
+                10.0, lambda: asyncio.create_task(unconfirmed())
+            )
+            self._command_acks[key] = (timer, metadata)
+        if observed:
+            if drive and drive_moving:
+                self._drive_active.add(robot_id)
+            else:
+                self._drive_active.discard(robot_id)
         try:
             await sink.send_json(msg)
             if moving and robot and robot.command_generation != generation:
-                return False
+                pending = self._command_acks.pop(key, None)
+                if pending:
+                    pending[0].cancel()
+                return await refused(
+                    "robot connection or map generation changed during send"
+                )
+            if summary and not acknowledges:
+                await report(
+                    robot_id,
+                    command_id,
+                    command,
+                    "sent",
+                    "sent to adapter (admission acknowledgements unsupported)",
+                    request_id=request_id,
+                    drive_stream=metadata.get("drive_stream"),
+                )
             if robot and supersedes_stop(msg):
                 # A newer operator motion command supersedes an earlier stop.
                 robot.stop_sent_at = None
             return True
-        except Exception:
+        except asyncio.CancelledError:
+            pending = self._command_acks.pop(key, None)
+            if pending:
+                pending[0].cancel()
+            await refused("command superseded; delivery unconfirmed")
+            raise
+        except Exception as exc:
+            pending = self._command_acks.pop(key, None)
+            if pending:
+                pending[0].cancel()
             # The adapter may have reconnected while this send was waiting.
             # Retire only the socket that actually failed; removing the
             # replacement would leave telemetry online while all controls
             # silently route nowhere.
             self.disconnect(robot_id, sink)
-            return False
+            return await refused(f"adapter send failed: {exc}")
 
 
 registry = Registry()

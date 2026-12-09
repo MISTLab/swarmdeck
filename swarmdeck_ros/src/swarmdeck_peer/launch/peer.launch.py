@@ -5,6 +5,11 @@ peer domain), SWARMDECK_PEER_NAMES (JSON array), SWARMDECK_PEER_INDEX.
 SWARMDECK_SENSOR_DOMAIN_ID may select a separate robot-local sensor domain.
 Robot-specific sensor topics and frames are explicit overrides for hardware.
 
+SWARMDECK_MESH ("1" in the simulator, default off) selects the simulated
+mesh's directional C-SLAM peer topics (swarmdeck.mesh_topics,
+deploy/cslam/mesh_endpoints.json). The mesh relay names robots
+robot_<index>, so a mesh fleet's peer names must match.
+
 SWARMDECK_PEER_BODY_MASK ("true" to enable, default off) drops lidar returns
 that fall inside another robot at the capture stamp. It requires
 SWARMDECK_PEER_PLATFORMS, a JSON object naming each robot's platform, and a
@@ -64,11 +69,27 @@ def simulation_keyframe_overrides(capture_provider):
     }
 
 
+def mesh_topics_enabled(names):
+    """Directional mesh topics for C-SLAM peer traffic iff SWARMDECK_MESH is
+    1 (the simulator; hardware has no relay). The relay addresses C-SLAM
+    robot index N as ``robot_N``."""
+    if os.environ.get("SWARMDECK_MESH") != "1":
+        return False
+    for index, name in enumerate(names):
+        if name != f"robot_{index}":
+            raise ValueError(
+                f"mesh peer {index} is named {name!r}, not 'robot_{index}'; "
+                "the mesh relay addresses C-SLAM peers by index"
+            )
+    return True
+
+
 def generate_launch_description():
     mission = str(UUID(os.environ["SWARMDECK_MISSION_ID"]))
     names = json.loads(os.environ["SWARMDECK_PEER_NAMES"])
     index = int(os.environ["SWARMDECK_PEER_INDEX"])
     robot = names[index]
+    mesh_topics = mesh_topics_enabled(names)
     peer_domain = int(os.environ["ROS_DOMAIN_ID"])
     sensor_domain = int(os.environ.get("SWARMDECK_SENSOR_DOMAIN_ID", peer_domain))
     if not 1 <= peer_domain <= 232:
@@ -92,6 +113,16 @@ def generate_launch_description():
     peer_body_mask = (
         os.environ.get("SWARMDECK_PEER_BODY_MASK", "false").strip().lower() == "true"
     )
+    from swarmdeck_peer.depth_capture import depth_enabled
+
+    depth_platform = json.loads(os.environ.get("SWARMDECK_PEER_PLATFORMS") or "{}").get(
+        robot, os.environ.get("SWARMDECK_DEPTH_PLATFORM", "unknown")
+    )
+    depth_active = depth_enabled(
+        os.environ.get("SWARMDECK_DEPTH_ENABLED", "false").lower() == "true",
+        depth_platform,
+    )
+    depth_env = os.environ if depth_active else {}
     config = "/cslam_ws/install/swarmdeck_cslam/share/swarmdeck_cslam/config/cslam_lidar.yaml"
     # Inter-robot closures merge the fleet into one component. They were
     # switched off on 2026-09-16 over a suspected 0.3 m vertical bias between
@@ -109,14 +140,20 @@ def generate_launch_description():
     inter_robot_overrides = (
         {} if inter_robot_closures else {"frontend.inter_robot_loop_closure_budget": 0}
     )
-    # Simulation drift is measured; hardware keeps the YAML's 0.10 until
-    # qualified. ROS simulated time alone may mean a hardware bag replay.
+    # A simulated closure may disagree with the odometry between its two
+    # keyframes by 1 m, by 0.5 % of the path between them beyond 200 m, and
+    # never by more than 3 m (the gate takes 5 sigma). Derived from the
+    # scenarios' stated drift (simulation.odometry_drift_percent 0.2): its
+    # 99th percentile is 0.28 m under 200 m of path, 1.56 m at 300-400 m,
+    # 2.9 m at 800-1000 m; the slides seen are 1.1-2.6 m at 4-250 m of path,
+    # the tunnel-tile aliases 5 m and more. Hardware keeps the YAML's 0.10
+    # until qualified. ROS simulated time alone may mean a hardware bag replay.
     # See docs/operations/known-issues.md#folded-c-slam-maps-in-repetitive-tunnels.
     odometry_overrides = (
         {
             "frontend.registration_odom_translation_floor_m": 0.2,
-            "frontend.registration_odom_translation_sigma_per_m": 0.002,
-            "frontend.registration_odom_max_translation_error_m": 1.0,
+            "frontend.registration_odom_translation_sigma_per_m": 0.001,
+            "frontend.registration_odom_max_translation_error_m": 3.0,
         }
         if capture_provider == "simulation"
         else {}
@@ -152,6 +189,7 @@ def generate_launch_description():
             "use_sim_time": sim_time,
             "swarmdeck.mission_id": mission,
             "swarmdeck.map_epoch": map_epoch,
+            "swarmdeck.mesh_topics": mesh_topics,
             "swarmdeck.epoch_state_path": str(
                 store_root / mission / robot / "peer-epochs"
             ),
@@ -183,6 +221,7 @@ def generate_launch_description():
                 "mission_id": mission,
                 "map_epoch": map_epoch,
                 "run_id": run_id,
+                "swarmdeck.mesh_topics": mesh_topics,
                 "sensor_namespace": ns,
                 "sensor_domain_id": sensor_domain,
                 "use_sim_time": sim_time,
@@ -199,11 +238,25 @@ def generate_launch_description():
                 or f"/{ns}/camera/depth_image",
                 "color_info_topic": os.environ.get("SWARMDECK_COLOR_INFO_TOPIC")
                 or f"/{ns}/camera/camera_info",
+                "depth_info_topic": os.environ.get("SWARMDECK_DEPTH_INFO_TOPIC", ""),
                 "color_frame": os.environ.get("SWARMDECK_COLOR_FRAME", ""),
                 "color_frame_convention": os.environ.get(
                     "SWARMDECK_COLOR_FRAME_CONVENTION"
                 )
                 or ("body" if capture_provider == "simulation" else "optical"),
+                "depth_enabled": os.environ.get(
+                    "SWARMDECK_DEPTH_ENABLED",
+                    "false",
+                ).lower()
+                == "true",
+                "depth_platform": os.environ.get("SWARMDECK_DEPTH_PLATFORM", "unknown"),
+                "depth_stride": int(depth_env.get("SWARMDECK_DEPTH_STRIDE", "8")),
+                "depth_min_m": float(depth_env.get("SWARMDECK_DEPTH_MIN_M", "0.15")),
+                "depth_range_m": float(depth_env.get("SWARMDECK_DEPTH_RANGE_M", "3.5")),
+                "depth_hz": float(depth_env.get("SWARMDECK_DEPTH_HZ", "2.0")),
+                "depth_max_pose_age_s": float(
+                    depth_env.get("SWARMDECK_DEPTH_MAX_POSE_AGE_S", "0.1")
+                ),
                 "max_stored_raw_capture_points": int(
                     os.environ.get("SWARMDECK_MAX_STORED_RAW_CAPTURE_POINTS", "4096")
                 ),

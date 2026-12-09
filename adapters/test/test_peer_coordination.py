@@ -722,12 +722,12 @@ def test_surveyed_start_poses_arbitrate_between_separate_components(monkeypatch)
     assert not np.allclose(r0.authority["T_component_navigation"], np.eye(4))
     assert np.allclose(r0.reservation_transform, np.eye(4))
 
-    # Each robot reports where it stands; the other's planner receives it as
-    # a body in its own planning frame. r0 has driven 1 m forward and stands
+    # Each robot reports where it stands for local safety. r0 has driven
+    # 1 m forward and stands
     # 2 m to r1's left and 1 m ahead of it.
     r0.bridge.map_pose = lambda: {"x": 1.0, "y": 0.0, "yaw": 0.0}
     r1.bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "yaw": 0.0}
-    r0.publish_peer_bodies()
+    r0.publish_peer_pose()
     report = json.loads(wire[-1].data)
     assert (report["robot_id"], report["x"], report["y"]) == (
         "r0",
@@ -737,17 +737,10 @@ def test_surveyed_start_poses_arbitrate_between_separate_components(monkeypatch)
     r1.receive_peer_pose(wire[-1])
     r1.receive_peer_pose(NS(data=json.dumps({**report, "robot_id": "r1"})))
     r1.receive_peer_pose(NS(data=json.dumps({**report, "session_id": "other"})))
-    r1.publish_peer_bodies()
-    bodies = [m for m in r1_sent if hasattr(m, "poses")][-1]
-    assert bodies.header.frame_id == r1.frame
-    assert [(b.position.x, b.position.y) for b in bodies.poses] == [
-        pytest.approx((1.0, 2.0))
-    ]
-    # Reports that stop arriving stop blocking the planner.
+    assert r1.peer_poses_in_map()["r0"][:2] == pytest.approx((1.0, 2.0))
+    # Stale reports no longer affect local safety monitors.
     now[0] += 4.0
-    r1.on_authority(NS(data=json.dumps(r1.raw_authority | {"solution_order": [1, 0]})))
-    r1.publish_peer_bodies()
-    assert [m for m in r1_sent if hasattr(m, "poses")][-1].poses == []
+    assert r1.peer_poses_in_map() == {}
     now[0] = 1.0
 
     # A frontier on the far side of the street is nobody else's.
@@ -885,3 +878,161 @@ def test_equal_clock_handover_authority_follows_the_election(monkeypatch, origin
         coordinator.on_authority(NS(data=json.dumps(stale)))
         assert coordinator.raw_authority == new_owner
         assert coordinator.received_at == 1.0
+
+
+def test_peer_poses_keep_safety_reports_without_planner_body_publishers(
+    monkeypatch,
+):
+    """Robots are map obstacles; pose broadcasts still serve safety consumers."""
+    monkeypatch.delenv("SWARMDECK_MISSION_ID", raising=False)
+    monkeypatch.setitem(sys.modules, "std_msgs.msg", NS(String=lambda **kw: NS(**kw)))
+    monkeypatch.setitem(
+        sys.modules,
+        "geometry_msgs.msg",
+        NS(
+            Pose=lambda: NS(
+                position=NS(x=0, y=0, z=0), orientation=NS(x=0, y=0, z=0, w=1)
+            ),
+            PoseArray=lambda: NS(header=NS(frame_id=""), poses=[]),
+        ),
+    )
+    mission = str(uuid.uuid4())
+    wire, now = [], [0.0]
+    published = {}
+    topics = []
+
+    def coordinator(robot, start, config=None):
+        node = NS(
+            create_publisher=lambda _type, topic, _depth: (
+                topics.append(topic)
+                or NS(
+                    publish=lambda msg: (
+                        wire.append(msg)
+                        if hasattr(msg, "data")
+                        else published.setdefault(topic, []).append(msg)
+                    )
+                )
+            ),
+            create_subscription=lambda *args: None,
+        )
+        value = PeerCoordinator(
+            NS(node=node, id=robot, navigation_frame="map"),
+            {"deployment_start_pose": start, **(config or {})},
+        )
+        value.clock = lambda: now[0]
+        value.on_authority(
+            NS(
+                data=json.dumps(
+                    {
+                        "robot_id": robot,
+                        "mission_id": mission,
+                        "robot_map_epoch": 0,
+                        "run_id": robot_run_id(mission, robot, 0),
+                        "participants": ["r0", "r1", "r2", "r4"],
+                        "component_id": f"component:{robot}",
+                        "solution_order": [0, -1],
+                        "navigation_frame": "map",
+                        "T_component_navigation": np.eye(4).tolist(),
+                    }
+                )
+            )
+        )
+        return value
+
+    # A Spot and a Scout start 2 m ahead of the drone's pad; the drone faces
+    # +y (a quarter turn) from 5 cm higher.
+    spot = coordinator("r0", {"x": -16.5, "y": -1.0, "z": 0.15, "yaw": 0.0})
+    scout = coordinator("r2", {"x": -16.5, "y": 1.0, "z": 0.15, "yaw": 0.0})
+    other_drone = coordinator("r1", {"x": -20.0, "y": 0.0, "z": 0.05, "yaw": 0.0})
+    drone = coordinator(
+        "r4",
+        {"x": -18.0, "y": -3.0, "z": 0.05, "yaw": math.pi / 2},
+    )
+    assert "/swarmdeck/peer_poses" in topics
+    assert not any(
+        topic.endswith(("/peer_bodies", "/aerial_peer_bodies")) for topic in topics
+    )
+    spot.bridge.map_pose = lambda: {"x": 0.8, "y": 0.66, "z": 0.34, "yaw": 1.1}
+    scout.bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "z": -0.03, "yaw": 0.0}
+    other_drone.bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "z": 1.2, "yaw": 0.0}
+    for peer in (spot, scout, other_drone):
+        peer.publish_peer_pose()
+        report = json.loads(wire[-1].data)
+        # Its height travels with it, from its own start's.
+        assert report["z"] == pytest.approx(
+            peer.bridge.map_pose()["z"] + (0.05 if peer is other_drone else 0.15)
+        )
+        drone.receive_peer_pose(wire[-1])
+    assert set(drone.peer_positions) == {"r0", "r2", "r1"}
+    assert drone.peer_heights["r0"] == pytest.approx(0.49)
+    # MGG's local map gets them in the drone's odometry frame, base height
+    # over its own start's (LocalPlanningCore::setPeerBodies).
+    drone.publish_peer_positions()
+    sent = published["/r4/mgg/local_planner/peer_positions"][-1]
+    assert sent.header.frame_id == "r4/odom"
+    scout_at = [p.position for p in sent.poses if p.position.x == pytest.approx(4.0)]
+    assert len(sent.poses) == 3 and len(scout_at) == 1
+    # The scout stands 1.5 m east and 4 m north of the pad: in the drone's
+    # frame, which faces north, 4 m ahead and 1.5 m right; its base 0.07 m
+    # over the drone's start.
+    assert (scout_at[0].y, scout_at[0].z) == pytest.approx((-1.5, 0.07))
+    now[0] = 4.0
+    assert drone.peer_poses_in_map() == {}
+
+
+def test_pose_publication_keeps_parked_peer_fresh_despite_transport_jitter():
+    """Exercise the real publication timer against the peer safety consumer."""
+    from adapters.peer_separation import PeerSeparationMonitor
+
+    now = [0.0]
+    queued, received, verdicts = [], {}, []
+    sent = [0]
+    peer = NS(
+        clock=lambda: now[0],
+        reported_at=math.inf,
+        exclusions_at=math.inf,
+        peer_pose_at=-math.inf,
+        arbiter=None,
+    )
+
+    def publish():
+        peer.peer_pose_at = now[0]
+        # Alternating transport delays reproduce gaps beyond a 0.6 s
+        # publication cycle without altering the monitor's freshness limit.
+        delay = 0.12 if sent[0] % 2 else 0.04
+        queued.append(now[0] + delay)
+        sent[0] += 1
+
+    peer.publish_peer_pose = publish
+    peer.publish_peer_positions = lambda: None
+    monitor = PeerSeparationMonitor(
+        0.45, {"robot_3": 0.45}, max_speed_mps=0.6, robot_id="robot_2"
+    )
+    for step in range(501):
+        now[0] = step / 100
+        if step % 20 == 0:
+            PeerCoordinator.tick(peer)
+        while queued and queued[0] <= now[0] + 1e-9:
+            arrival = queued.pop(0)
+            received["robot_3"] = (0.0, 1.34, arrival)
+        if step % 5 == 0:
+            verdict = monitor.observe(
+                now[0],
+                {"x": 0.0, "y": 0.0},
+                received,
+                path=[(0.0, 0.0), (5.0, 0.0)],
+                certified_route=True,
+            )
+            if now[0] >= 1.0:
+                verdicts.append(verdict)
+    assert verdicts and all(verdict is None for verdict in verdicts)
+    # Losing fresh reports must still fence a departure beside a peer.
+    verdict = monitor.observe(
+        5.9,
+        {"x": 0.0, "y": 0.0},
+        received,
+        path=[(0.0, 0.0), (5.0, 0.0)],
+        certified_route=True,
+    )
+    assert verdict is not None
+    assert verdict.priority_wait_s is not None

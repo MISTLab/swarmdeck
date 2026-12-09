@@ -13,10 +13,12 @@ from pydantic import BaseModel, ConfigDict, field_validator
 
 from autonomy.live_mapping import (
     LIVE_MAPPING_MAX_AGE_S,
+    compatible_solution_orders,
     navigation_goal,
     point,
     solution_order,
 )
+from ..bus import stamps
 from ..fleet.registry import registry
 from .objective_commands import send_objective
 
@@ -38,6 +40,8 @@ class LiveGoal(BaseModel):
     goal: ComponentGoal
     # Explore toward the goal while it cannot be routed to, instead of failing.
     explore_if_unknown: bool = False
+    # Explore the drone's default region around the goal, then scout again.
+    explore_here: bool = False
 
     @field_validator("solution_order", mode="before")
     @classmethod
@@ -240,35 +244,6 @@ def view_solution_order(view):
     )
 
 
-def compatible_solution_orders(first, second):
-    """Whether two solution orders name one component frame.
-
-    Equal orders do. So do two real solutions of the same optimizer robot
-    (``order[1]``) that differ only in their clock: they are the same frame a
-    few solver reports apart (the rule ``replica_components._assemble``
-    applies to the publishers of a merged view). The pre-optimizer sentinel
-    ``(0, -1)`` on one side only, or two optimizers, are not one frame.
-
-    The live overlay needs the tolerance because a robot's mapping authority
-    is product-gated: it names the frame of the last MOLA product its worker
-    published, which lags the solver by tens of reports while the fleet
-    explores under inter-robot closures (benchbot 2026-09-19, mission
-    1a8cc114: authorities at [413, 0] and [403, 0] against replicas at
-    [443, 0]), and an equality fence hid exactly the lagging robots from the
-    3D view. The displayed pose is placed with the authority's own
-    ``T_component_navigation``, so it sits off the drawn map by the solver's
-    step between the two orders. Goal dispatch still converts a click with
-    the robot's own authority and sends the displayed order; the robot fences
-    the goal on its own frame revision and refuses one it does not hold.
-    """
-    first, second = tuple(first), tuple(second)
-    if first == second:
-        return True
-    if first[1] == -1 or second[1] == -1:
-        return False
-    return first[1] == second[1]
-
-
 def composite_member(view, robot_id):
     """A composite member's placement record, or None for a non-member."""
     if not view.get("composite"):
@@ -400,6 +375,36 @@ async def live_component(session_id: str, component_id: str):
 
 @router.post("/components/live/{session_id}/goal")
 async def set_live_goal(session_id: str, command: LiveGoal):
+    from .command_outcomes import begin, current_command, report, reported_outcome
+
+    command_id = begin(
+        {
+            "type": "plan_objective",
+            "robot_id": command.robot_id,
+            "session_id": session_id,
+            "payload": command.model_dump(),
+        }
+    )
+    token = current_command.set(command_id)
+    outcome_token = reported_outcome.set([])
+    try:
+        return await _set_live_goal(session_id, command)
+    except HTTPException as exc:
+        if not reported_outcome.get():
+            await report(
+                command.robot_id,
+                command_id,
+                "plan_objective",
+                "refused",
+                str(exc.detail),
+            )
+        raise
+    finally:
+        current_command.reset(token)
+        reported_outcome.reset(outcome_token)
+
+
+async def _set_live_goal(session_id: str, command: LiveGoal):
     view = await component(session_id, command.component_id)
     frame_revision = view_solution_order(view)
     if command.solution_order != frame_revision:
@@ -407,6 +412,8 @@ async def set_live_goal(session_id: str, command: LiveGoal):
     robot = registry.robots.get(command.robot_id)
     if robot is None:
         raise HTTPException(404, "Unknown robot")
+    if command.explore_here and not registry.can(robot.robot_id, "flight"):
+        raise HTTPException(409, "Only a drone can explore here")
     error = registry.command_guard(robot.robot_id) if registry.command_guard else None
     if error:
         raise HTTPException(409, error)
@@ -467,12 +474,24 @@ async def set_live_goal(session_id: str, command: LiveGoal):
             component_goal=original,
         )
     registry.attend(robot.robot_id)
-    if not await send_objective(
-        registry,
-        robot.robot_id,
-        "navigate",
-        goal,
-        explore_if_unknown=command.explore_if_unknown,
-    ):
+    if command.explore_here:
+        sent = await registry.send(
+            robot.robot_id,
+            {
+                "type": "flight_command",
+                "action": "explore_region",
+                "goal": goal,
+                **stamps(),
+            },
+        )
+    else:
+        sent = await send_objective(
+            registry,
+            robot.robot_id,
+            "navigate",
+            goal,
+            explore_if_unknown=command.explore_if_unknown,
+        )
+    if not sent:
         raise HTTPException(409, "Robot command connection is unavailable")
     return {"ok": True}

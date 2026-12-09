@@ -1,0 +1,51 @@
+# A Bunker driving through a junction where another stands parked in its
+# way, in the DARPA SubT Finals world (tools/subt_peer_bench.py).
+# The crossing of the north-south tunnel at x = 22 with the east-west tunnel
+# at y = -20, both 5 m wide. robot_1 stands in the middle of the crossing,
+# across robot_0's lane, and is sent nowhere; robot_0 starts 11.5 m north of
+# it and is sent a Navigate goal 12 m south of it. There is room to pass on
+# either side.
+name: 2robot_subt_peer_junction
+seed: 20260801
+world: subt_finals
+
+fleet:
+  departure: {clearance_m: 5.0, timeout_s: 30.0, interval_s: 30.0}
+  robot_count: 2
+  robot_prefix: robot_
+  robot_type: bunker
+  floodlight: true
+  odometry: drift
+  lidar:
+    profile: os1_32
+
+map:
+  start_poses:
+    robot_0: {x: 22.0, y: -8.5, z: 0.15, yaw: -1.5707963268}
+    robot_1: {x: 22.0, y: -20.0, z: 0.15, yaw: 0.0}
+
+# tools/subt_peer_bench.py: world poses sent as Navigate goals, all at once.
+peer_bench:
+  goals:
+    robot_0: {x: 22.0, y: -32.0, yaw: -1.5707963268}
+  drive_timeout_s: 180
+
+alerts:
+  unattended_threshold_s: 45
+  nav_failure: true
+  adapter_disconnect: true
+
+video:
+  width: 640
+  height: 480
+  fps: 15
+
+recording:
+  enabled: true
+  output_dir: sessions
+
+simulation:
+  mesh:
+    range: unlimited
+    cap_bandwidth: false
+    base_station: {position: [-18.0, 0.0, 0.15]}

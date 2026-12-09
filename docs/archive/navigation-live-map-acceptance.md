@@ -17,7 +17,7 @@ and rejects malformed or non-finite endpoint evidence.
 The September 13 run used benchbot project `planning-next` on UI port 15173,
 with one server and one ARGoS simulation. Mission
 `bacca582-d826-4581-a825-e992956f8a98` uses ROS domain 201. Native MOLA mapping
-is active, while MGG uses `cloud_octomap`; indexed corridor validation remains
+is active, while MGG uses the retired cloud backend; indexed corridor validation remains
 disabled. This run qualifies the simulated cloud planner, not the MOLA planner
 backend or hardware navigation.
 
@@ -287,7 +287,7 @@ Historical maps without a known correction order remain read-only.
 ### Final combined-image acceptance
 
 A fresh mission, `1492f645-b702-4a11-a94a-ba4a47b76677`, ran the final planner
-image above with `cloud_octomap` to qualify the projected-endpoint follow-up,
+image above with the retired cloud backend to qualify the projected-endpoint follow-up,
 plus the reviewed server/adapter frame fences and rebuilt UI. All four robots
 published qualified live telemetry. The 3 m and 12 m goals both reached grid
 refinement, then failed with `no observed traversable grid detour for route
@@ -461,8 +461,8 @@ These failures precede A* and cannot be fixed by raising its search budget.
 
 The simulation camera publishes valid finite depth up to its 40 m far plane,
 including clear-to-range background readings. The relay discarded all depths
-at or beyond 20 m, although OctoMap can truncate those observed rays at its
-20 m integration range without marking their endpoints occupied. One live R0
+at or beyond 20 m, although the now-retired occupancy-tree backend could truncate
+those rays at its 20 m integration range without marking their endpoints occupied. One live R0
 frame lost 545 of 4,800 sampled rays this way. Sampling every fourth pixel also
 leaves gaps in forward support and clearance evidence. The original native
 30 m fixture pre-cleared a free prism; it cannot qualify this sensor pipeline.
@@ -524,7 +524,7 @@ spot. It cannot replace the requested destination with a nearby waypoint.
 This policy does not write inferred free voxels into the map.
 
 `strict_volume` remains the native default. The launch selects the ground policy
-only for simulated depth with `cloud_octomap`; hardware and `mola_snapshot`
+only for simulated depth with the retired cloud backend; hardware and `mola_snapshot`
 use strict volume checks. This is a ground-navigation evidence contract, not
 proof that every part of the 3D body volume has been observed. An unseen
 obstacle or overhang remains a limitation until sensors observe it; Nav2

@@ -63,8 +63,7 @@ mount height and paths prefer its current heading, see "Slopes and
 turns" below; merged peers' frontiers are re-checked only near the robot, see
 "Roadmap sharing" below; the global graph is
 rebuilt from the robot's own trajectory when it cannot reach the robot, see
-"Roadmap rebuild" below; the SwarmDeck image builds it with
-`-DMGG_WITH_OCTOMAP=OFF`, so OctoMap is neither built nor installed), selected by `MGG_REV` in
+"Roadmap rebuild" below), selected by `MGG_REV` in
 `deploy/docker/Dockerfile.mgg`, `Dockerfile.sim` and `Dockerfile.robot-ros2`. Planner
 changes are made in that repository and the pin is advanced.
 `deploy/docker/build-mgg-msgs.sh` builds only `mgg_msgs` from the same pin, so
@@ -101,7 +100,10 @@ the complete ordered `command_path`, including every MGG waypoint, to Nav2
 `FollowPath` or the configured hardware trajectory action. That controller owns
 path tracking, collision handling, arrival, and movement-failure detection. PCI
 does not use its odometry proximity or stall watchdog to replace a path while
-the controller is still executing it.
+the controller is still executing it. A simulated drone flies the path through
+EGO-Planner instead; its replanning route failures count as physical
+no-progress failures, and the Nav2 rules below (controller class, monitoring latch) do not
+apply to it ([drone scout](drone-scout.md), "Failed routes while exploring").
 
 After the controller reports success, the adapter releases the peer reservation
 and calls `pci_replan` for the next path. Physical no-progress failures and
@@ -134,10 +136,42 @@ movement attempts including the original path, shared across both failure
 classes. Each retry requests a fresh MGG plan through `pci_replan`, subject to
 MGG's collision checks (including peer bodies) and the adapter's peer reservation
 and goal-ownership checks; the adapter never resubmits the failed path.
-Controller rejection/patience recovery also suppresses simulation's blind wedge
-reverse while exploration is active. Existing physical no-progress wedge escape
-and escape outside exploration are unchanged. Global-route peer-body validation
+The simulation adapter drives no reverse of its own after a failure: a level
+stall (Nav2's progress checker, the route watchdog, or the local executor's
+own check) is reported to MGG as `BLOCKED`, and MGG backs the robot out along
+its track ("Not moving as commanded" below). Global-route peer-body validation
 belongs to MGG, not this retry policy.
+
+**Wedged sites** (`adapters/wedge_sites.py`, drone-r3 robot_2). A ground robot's
+second level physical no-progress failure (`Failed to make progress`, or the
+route-progress watchdog) within 1.0 m and 300 s of an earlier one excludes the
+site from that robot's own exploration. The exclusion goes on
+`/<robot>/mgg/scouting_exclusions` (`adapters/scouting_exclusions.py`): a disc
+of 1.0 m centre-line reach, 0.5 m ahead of the base, for 300 s, at most 3 per
+robot. It is never a fleet terrain zone and never shared with another robot.
+MGG applies it to exploration only, never to operator goals or RETURN_HOME.
+Tilted failures, peer stops, controller rejections and aerial robots record
+none. A robot inside one of its own exclusions with no path waits in the same
+bounded no-go windows as inside a terrain zone.
+
+**Parked beside its own zone** (drone-r3 robot_1). A ground robot's session that
+ends `locally_exhausted` or blocked within reach of one of its own zones in force
+(a trip zone or a wedge exclusion) explores again 1 s after the first of them
+expires. This happens once, and any operator command, goal, start or stop
+first cancels it. Every operator command type the adapter session dispatches
+(`stop`, `cancel_goal`, `drive`, `explore` on or off, `plan_objective`
+navigate or return home, `flight_command`, `body_command`, `set_mode`: the
+session's `OPERATOR_COMMAND_TYPES`) bumps the bridge's `operator_generation`
+under the goal lock before any validation or early return, so a refused,
+malformed or unavailable-service command counts too. Camera queries
+(`project_pixel`, `project_pixel_arm`), server broadcasts (`pad_exclusions`)
+and protocol messages (`hello_ack`) do not, nor do the adapter's own calls.
+The session's whole ending transition runs under the goal lock, as an
+operator takeover does, and snapshots the session, goal and operator
+generations; the restart is published only while all three are unchanged,
+and started only while the goal and operator generations still are, again
+under the goal lock. Only the zone-expiry lookup runs outside it, so an
+operator command at any point after the session ended wins.
 Each failed movement starts a new 15-second replacement-planning window; time
 spent executing a path does not consume the next window. Publishing or accepting
 a replacement path does not reset the attempt budget, nor does recovery progress
@@ -302,41 +336,143 @@ requests to finish (or expire after 30 seconds if the planner restarted).
 No independent path follower should also consume
 `command_path`: that would bypass SwarmDeck's stop gate.
 
+### What exploring robots tell each other
+
+Every second each robot's MGG planner publishes a `coverage_attempts` snapshot,
+which `adapters/coverage_exchange.py` relays unchanged over the mesh
+(`coverage_link`) to the other robots' `coverage_peer_state`. Snapshots from
+another deployment frame are dropped. Beside its failed cells the snapshot
+carries, in the deployment frame, to 0.1 m:
+
+- `trail`: where the robot has been, a point every 2 m (at most the last 600).
+  The drone sends its trail too.
+- `trail_z`: the heights of those points, in the same order (null: none);
+  the route over the trails joins points only on one level.
+- `position`: where it is.
+- `heading`: its heading point. That is the global target it holds, else the
+  end of its latest path (kept 5 s), else where it stands. Only local roaming
+  reads it (below).
+- `blocked` and `width`: where the robot was reported blocked (it did not move
+  as commanded) and still keeps away from, the newest 16 as `[x, y, seconds
+  left]` (to 10 s), and its body's width in metres (at most about 0.3 kB).
+- `frontiers`: the ways on a ground robot has left behind, as `[x, y, z]`: the
+  open frontiers of its own map 10–15 m from a ground trail (beyond the view
+  range, below) that are another ground robot's (Ownership, below), the 16
+  nearest to those robots (at most about 0.3 kB). Its own are not sent: it is
+  about to take them.
+
+A peer's position and heading point lapse 5 s after its last snapshot arrived;
+its trail does not. The rules that use them, one sentence each:
+
+| Rule | Where it acts |
+|---|---|
+| **Ownership.** An open frontier is the ground robot's that is nearest to it by route over the fleet's ground trails (to the trail point nearest the frontier; a robot off the trails, or a frontier more than 15 m from them, measures straight): a robot takes the nearest of its own, with none of its own the one it is least farther from than the robot nearest to it, drops a held target it took as its own once another ground robot is 4 m nearer to it than it is, and sends the frontiers of its map that are another's. In `fleet6-integ6-r1` (2026-11-19) 56 of the four followers' 96 targets were another robot's by route; they drove 40–160 m to them, and 72 of the 96 were dead ends. A target taken with another robot already nearer is kept as that robot comes on: dropped, it was the least farther still and taken again at once (`fleet6-integ9-r1`, 2026-11-20: the last robot out of the hangar, 16 times in 135 s). Replaces the claim by heading point and the tie between two robots' targets. | `selectCoverageTarget`, `fleetRoutes`, `sharedFrontiers` |
+| **No retake.** A target released for lack of progress (10 s, on the way to it or with a ground robot within 3 m) is not spent, and is not offered to that robot again until it has moved 6 m from where it stalled; the 10 s start when the local planner first reports a path toward the target, so a robot waiting in the departure queue or without a path is not stalled. | `selectCoverageTarget`, `onLocalPlannerStatus` |
+| **Trouble spots.** A place where a robot tipped or was reported blocked is shared, and a robot at least as wide as the reporter treats it as its own: where a robot tipped is a no-go zone for every platform (SwarmDeck shares those, see "Recoverable terrain trips"), where it was blocked is kept a body's radius from while exploring, for the reporter's own five minutes, by every robot no narrower; no target is offered or held in either. | `peerBlocked`, `inTroubleSpot`, local planner `setSharedBlocked` |
+| **Local roaming.** Where another robot is, its heading point and the straight line between them (a point every 2 m, only to a heading point within 15 m) count as that robot's trail in the local planner's gain, so a follower turns off instead of chasing the leader's tip. | `coverageVisited` to `visited_by_others` |
+| **Drone trail.** Ground a drone has flown over counts as seen (in the local gain, and in the 6–15 m band below), but ground robots do not route over it and it puts no frontier within reach. | `peerPoints` |
+| **Drone goals.** The drone chooses its goals from what it has itself seen and flown: a viewpoint within 4 m of its own trail (bar its last 4 m) is no goal, and no other robot's trail, position or heading closes one. (With the other robots' trails counted, five ground robots left the drone no goal for 19 of 20 minutes, and the rule that then sent it over their trails gave it a goal across 10 m of rock: `fleet6-integ1-r1`, `fleet6-integ2-r1`, 2026-11-14.) Ground robots still count the drone's trail as seen. | `droneTrail` |
+| **Drone's way back.** With nothing open in its window the drone flies back along its own trail to the nearest open viewpoint it passed; one it comes no nearer to by 0.5 m in 10 s is forgotten, judged from where the drone was when it last took the way back up (after the selector's goals). (Judged from the nearest it had been before those goals, a view 18 m off was forgotten 10 s after the drone resumed it 50 m off, and the drone, with nothing else left, stood in the hangar for 830 s: `fleet6-integ11-r1`, 2026-11-21.) | `PassedViews::wayBack` |
+| **Drone with nothing left.** A drone with no open viewpoint in its window and none remembered flies to the nearest frontier the ground robots share (`peerFrontiers`), at its flight height (`aerial_home_height_m`, its take-off height) over it and not within 4 m of its own trail, the way it flies back to a view it passed (over its flown trail, the last leg certified as any path); one it comes no nearer to in 10 s is forgotten and not offered again. `drone_goal` source `shared_frontier`. (With nothing of its own left the drone had no goal and hovered in the hangar for 830 s: `fleet6-integ11-r1`, 2026-11-21.) | `PassedViews::offerShared` |
+| **Never idle.** A robot whose local planner has nothing to gain takes a frontier (Ownership) of its own map that lies 6–15 m from a ground robot's trail, or of those shared (10–15 m), else one of its own whatever its distance from the trails, that is not looked at, spent, held back or off its floor. | `selectCoverageTarget` |
+| **Shared frontiers.** Each robot shares the open frontiers of its map that are another ground robot's (bounded, 16); a robot with nothing fresh locally chooses among its own map's and those shared by Ownership, routed over the trails. A frontier within the view range (10 m) of a ground robot's trail is seen: not sent, not taken from another robot, and a shared one held ends once a ground trail comes within 10 m of it. (In `fleet6-integ14-r1`/`-r2`, 2026-11-21, 699 of the 1220 m the ground robots drove again toward targets in floor already seen went to shared frontiers 6–10 m off a trail, inside the sender's view: robot_1 and robot_2 drove 104 m and 109 m to a stub 8.8 m off robot_4's trail with nothing unseen within 20 m of it.) | `sharedFrontiers`, `peerFrontiers`, `selectCoverageTarget` |
+
+A path that only follows another robot's trail (gain 0.3 a ray instead of 1)
+is still driven, but the local planner reports it as `following another
+robot's trail: no_gain`: nothing fresh. After 1 s of that the global planner
+offers a way on of its own (Ownership; of its map or a shared one), never
+another robot's: given the robot ahead's, a follower was drawn to that robot.
+A frontier outside the 6–15 m band, or another robot's, is offered only once
+the local planner has nothing at all to gain. A shared target ends when a
+ground robot's trail has come within the view range (10 m) of it.
+
+MGG logs each ground target when it is taken, `coverage target (x, y):`
+followed by `frontier`, `frontier outside the band` or `another robot's
+frontier`, with `, another robot nearer` when it was taken with none of its
+own; and why it ended:
+`coverage target (x, y) ended:` followed by `arrived`, `stalled near it, given
+up`, `stalled on the way, released`, `stalled beside a robot, released`,
+`another robot's, released` (another ground robot came 4 m nearer to a target taken as its own),
+`where a robot tipped or was blocked, released` or `no longer a frontier`. Every
+`coverage_progress` event carries `select_ms`, the cost of the last 1 Hz
+selection with its trail route. After a search that offered nothing it also
+carries `refused`: how many frontiers were held back after a stall
+(`held_back`), where a robot tipped or was blocked (`closed`), in a cell already
+looked at (`looked`), beside a spot where a target ended (`spent`), or off the
+robot's floor (`level`).
+
+The local planner node runs its input callbacks (scans at 10 Hz, odometry,
+feedback) and its 0.5 s planning cycle on one thread. Each `local_plan` event
+carries the cycle's `duration_ms` and `input_callbacks_ms`, the callbacks'
+time since the previous cycle; their sum must stay under the 0.5 s period
+for the node to keep up with its scans (`exploration-v2-events.md`).
+
+Inside one robot the blocked spots travel on two latched `PoseArray` topics
+(position x, y; z the seconds left): `local_planner/blocked_spots` from the
+local planner to the global one, and `local_planner/shared_blocked_spots`
+with the other robots' back.
+
+Whether robots disperse is scored with `tools/subt_junction_audit.py`: per
+robot, its junction passes, the passes with a branch no robot had entered on
+offer, those that took one, and the branches it was the first to enter.
+
+`configs/3robot_subt_hangar.yaml` (two Bunkers and a Scout Mini, no drone) is
+the short fleet trial for these rules; score it with
+`tools/subt_ground_score.py`. `configs/2robot_subt_drone.yaml` (one Bunker and
+the drone) and `configs/4robot_subt_drone.yaml` (the same three ground robots
+and the drone) are the trials for the drone among ground robots.
+
 ### Peer separation while driving
 
-Endpoint reservations do not reserve the corridor between two endpoints, and
-MGG pins peer bodies once per planning request. In run 12 Scout robot_2 and
-Spot robot_3 held leases about 50 m apart on routes through one corridor and
-met head-on. In simulation the bridge therefore watches every ground robot's
-FollowPath route, exploration and Navigate/Return Home alike, at its 20 Hz
-watchdog rate (`adapters/peer_separation.py`), using the fresh peer poses (by
-robot id, at most 3 s old) that peer coordination already receives. These
-exist only with a surveyed deployment frame
+How ground robots keep out of each other's way, one rule each:
+
+1. **Map.** Another robot's body is never written into a robot's persistent
+   map: in simulation the peer bridge drops the lidar returns on it at capture
+   (`SWARMDECK_PEER_BODY_MASK`, on whenever the launcher knows the platforms),
+   so no robot is left standing in a map as a ghost where it once stood.
+2. **Obstacle.** MGG's local planner plans on its own rolling map of the raw
+   scan, where another robot is an obstacle for as long as the lidar sees it
+   and is gone about a second after it has left: the planner routes round a
+   standing robot where there is room, and reports blocked where there is
+   none.
+3. **Stop.** A robot stops when, at both robots' speeds, it would come within
+   both half-lengths plus 0.1 m of another robot before it could brake
+   (below).
+4. **Give way.** Of two robots in each other's way where only one fits, the
+   one with the higher id backs out along its own track, and the lower id
+   waits and drives on (below). On a Navigate or Return Home neither fails
+   for standing 10 s with no way on while the other is within 5 m in front
+   ([Navigate, return home, and terrain](#navigate-return-home-and-terrain); the 120 s idle limit still applies).
+5. **Departure.** From the grouped start the server releases the robots one
+   at a time, the front one first ([ARGoS simulation](#argos-simulation)).
+
+MGG has no notion of another robot: it is told nothing about where one is or
+is going. In run 12 Scout robot_2 and Spot robot_3 drove routes through one
+corridor and met head-on. In simulation the bridge therefore watches every
+ground robot's FollowPath route, exploration and Navigate/Return Home alike,
+at its 20 Hz watchdog rate (`adapters/peer_separation.py`), using the fresh
+peer poses (by robot id, at most 3 s old) that peer coordination already
+receives. These exist only with a surveyed deployment frame
 (`SWARMDECK_COORDINATION_FRAME=deployment`).
 
 - **Predicted contact.** Each tick predicts, over a horizon H = the peer
   pose's age + 0.1 s watchdog latency + this robot's stopping time (speed /
   `peer_brake_decel_mps2`, default 0.5 m/s², conservative until measured),
   this robot moving along the rest of its route at its odometry speed, but
-  never less than 0.6 m/s (odometry shows no speed for the first 0.2 s of a
-  start, while the robot may already be accelerating; along its heading for
-  a route in another frame), and the peer moving
-  at the velocity of its last poses, after first extrapolating its stale pose
-  to now. A peer with a single pose so far counts as standing, with its pose
-  age × 0.6 m/s (Nav2's `max_vel_x`) added to the required gap.
+  never less than the fastest it drives, 1.5 m/s (odometry shows no speed
+  for the first 0.2 s of a start, while the robot may already be
+  accelerating; along its heading for a route in another frame), and the
+  peer moving at the velocity of its last poses, after first extrapolating
+  its stale pose to now. A peer with a single pose so far counts as standing,
+  with its pose age × 1.5 m/s added to the required gap. The speed is the
+  platform's own limit (`RobotBridge.LOCAL_FENCE_LIMITS`, what Nav2 drives it
+  at); the monitor has no default (one of 0.6 m/s stayed for a month after
+  the robots went to 1.5 m/s).
 - **Required gap.** The two robots' half chassis lengths, from the platform
-  table (the long axis, so conservative across the width), plus a margin:
-  at most `peer_gap_margin_m` (default 0.1 m), and at most what MGG's own
-  peer clearance for this robot leaves over those half-lengths, less 0.02 m.
-  That clearance is MGG's peer body disc plus half the robot's planning box
-  (length + size extension): `MGG_PEER_BODY_RADIUS_M` (0.6 m, MGG's
-  default) and `MGG_SIZE_EXTENSION_M` (0.05 m, bistro.yaml) in
-  `spawn_fleet.py`, which `deploy/mgg/fleet.launch.py` sets on every
-  simulated planner. A Scout therefore needs 0.911 m from a Spot (clearance
-  0.931 m), a Bunker 1.1165 m (clearance 1.1365 m), so a route MGG admits
-  past a standing peer is not stopped and replanned into the same stop until
-  the budget runs out. `peer_stop_distance_m` in the bridge's exploration
-  config replaces the gap.
+  table (the long axis, so conservative across the width), plus
+  `peer_gap_margin_m` (default 0.1 m): a Scout needs 0.956 m from a Spot, a
+  Bunker 1.1615 m, two Bunkers 1.123 m.
+  `peer_stop_distance_m` in the bridge's exploration config replaces the gap.
 - **Stop.** When the predicted minimum centre distance over H is below the
   required gap and more than 0.02 m below the age-corrected current
   distance, or below the half-length sum and below the current distance at
@@ -351,7 +487,7 @@ exist only with a surveyed deployment frame
   speed <v> m/s)`. There is no direction cone or "closing" test of its own:
   a crossing, head-on or catching-up peer stops the route through the
   prediction, while a route passing a parked peer at the required gap (a
-  Scout 0.93 m or a Bunker 1.15 m abeam of a parked Spot), leaving a staged
+  Scout 0.96 m or a Bunker 1.17 m abeam of a parked Spot), leaving a staged
   neighbour, or pulling away from a receding peer is not stopped.
 - **Departing from rest close to a peer.** Two robots that start together,
   each trusting the other to stand still, can both turn into the same space
@@ -359,8 +495,8 @@ exist only with a surveyed deployment frame
   converging curves ended 0.56 m apart). A peer is in the close zone while
   the age-corrected distance is below the required gap plus the distance a
   peer starting from rest closes before this robot sees it and stops:
-  0.6 m/s × (0.6 s publication period + 0.1 s latency) + 0.6² / (2 ×
-  `peer_brake_decel_mps2`), 0.78 m by default, derived from the monitor's
+  1.5 m/s × (0.6 s publication period + 0.1 s latency) + 1.5² / (2 ×
+  `peer_brake_decel_mps2`), 3.3 m by default, derived from the monitor's
   parameters. A robot departing from rest (measured speed below 0.05 m/s)
   with a peer in that zone:
   - as the **higher** robot id, relies on the peer standing still only if its
@@ -381,13 +517,35 @@ exist only with a surveyed deployment frame
   order; a robot parked beside a retired or idle peer leaves after one
   settle period. A robot already moving is not held; the prediction applies.
   The physical floor is absolute.
-- **Never reverse.** A yield arms no wedge escape and no tilt retreat, is not
+- **Never reverse.** A yield starts no tilt retreat, is not
   relabelled a tilted recovery, and records no terrain zone. A yield at the
   terminal tilt still stops as that terminal tilt failure.
+- **Giving way.** Two robots that meet where only one fits each see a closed
+  tunnel in their own map, and no stop above opens it. The robot with the
+  higher id gives way: once it has stood for 3 s with MGG's local planner
+  reporting blocked and a ground robot of lower id within 5 m in front of it
+  (as far round as abeam; peer coordination's poses, which are off by up to
+  1.5 m while a robot drives on drifting odometry), the local executor
+  reports BLOCKED to MGG, naming no path, and logs `giving way to <id>, <d> m
+  ahead: no way on for 3 s (...); backing out along its track`. MGG then
+  backs the robot out along its own track, three body lengths or to the
+  first place it can turn, exactly as for a robot that did not move as
+  commanded ("Not moving as commanded" under
+  [Slopes and turns](#slopes-and-turns)); while
+  exploring it also keeps a body's radius from that spot for five minutes, so
+  it leaves a tunnel it cannot pass in to the robot that is in it. It gives
+  way to the same robot again only once that robot has come on 0.5 m: a
+  robot coming on pushes it back, step by step, to where the other's planner
+  finds room to pass it; one that stands for another reason (stalled, parked)
+  is given way to once, not shuttled before. The lower id never backs out
+  for a higher one: it stands until its way is clear. A robot behind is not
+  given way to (that is where the way back lies), nor is a drone.
+  Constants: `GIVE_WAY_RANGE_M`, `GIVE_WAY_AFTER_S`, `GIVE_WAY_AGAIN_M` in
+  `adapters/peer_separation.py`; `_give_way` in `adapters/local_execution.py`.
 - **Hold, then replan.** Exploration and objective recovery hold the robot
   for `peer_yield_hold_s` (2 s, bounded to 0 to 10 s, in the exploration and
-  planning configs) and then request a fresh plan; MGG's per-request peer pin
-  then routes around the peer or answers blocked. In exploration a yield for
+  planning configs) and then take a fresh plan; MGG routes it round the
+  peer's observed body or answers blocked. In exploration a yield for
   predicted contact counts as a peer stop, not a movement attempt; more than
   `peer_yield_max_consecutive` of them without progress, or more than
   `peer_yield_max_total` since the last goal success, end in **EXPLORE
@@ -420,6 +578,13 @@ exist only with a surveyed deployment frame
   Home, without replanning. Every cancelled route handle of the goal's generation is kept
   until its result arrives, so a late `CANCELED` of an earlier route cannot
   relabel a later yield.
+- **Aerial peers.** A drone (a platform spec with `flight`) has no monitor,
+  and no ground robot's monitor watches it: it never stops a route, never
+  makes a robot wait its turn, and takes no part in the id order
+  (`fleet_aerial_ids` in `adapter_sim.py`). Peer poses are 2-D and carry no
+  flight state, so a drone hovering over or beside a route cannot be told
+  from one standing in the way, landed or airborne alike. A flying drone
+  keeps clear of the ground robots itself.
 - **Deadlock.** When two robots yield to each other, the one with the lower
   robot id (numeric order: robot_9 before robot_10; the id string breaks a
   tie such as robot_1 and robot_01) holds twice as long, so the other
@@ -739,8 +904,11 @@ Known limitations:
   The chain breaks there.
 
 MGG forgets a goal-exploration target when it restarts. While SwarmDeck explores
-toward a goal, it sends the target again when MGG's `set_exploration_target`
-service comes back.
+toward a goal, it sets the target again once the restarted MGG's
+`planner_config_state` (a greater `incarnation`) shows it without one: the
+target is reconciled against MGG's published configuration, not against the
+service's availability (`adapters/exploration_target.py`; see
+[drone scout](drone-scout.md) for the reconciler).
 
 ### Route-end clearance
 
@@ -804,12 +972,15 @@ critic yet.
   `PlanningParams.max_footprint_tilt` (radians), or when a cell lies further than
   `PlanningParams.max_footprint_step` (metres) from it. This catches rock piles
   that the centre-line and side-line checks miss. Both limits are 0 (off) in MGG.
-- **Cell rise (hard, off):** `PlanningParams.max_footprint_cell_rise` (metres)
+- **Cell rise (hard):** `PlanningParams.max_footprint_cell_rise` (metres)
   refuses an edge where two neighbouring ground cells under the footprint differ
-  in height by more. It is 0 (off) in MGG, and SwarmDeck leaves it off. Known
-  limitation: on the 0.2 m grid a 0.2 m rock cannot be told from ramp noise. The
-  SubT ramp steps up to 0.16 m between cells, and the run-5 rocks 0.13 to
-  0.15 m.
+  in height by more. It is 0 (off) in MGG. SwarmDeck sets it so that a robot
+  never drives over a rise it cannot climb: a Bunker or Scout Mini takes what
+  its steepest grade (`max_inclination`, 27°) rises over a 0.2 m cell plus the
+  0.05 m step its body climbs (`RobotSpec.max_step_height`), 0.152 m; Spot
+  0.25 m, below its leg step. The rock a Scout tipped on in `fleet6-integ4-r1`
+  stepped 0.15–0.16 m between its edge cells and the floor's; the recorded
+  SubT ramps under a driving Bunker step up to 0.143 m.
 - **Observed ground only (hard):** a ground robot never drives or turns onto
   ground it has not observed. At every point of an edge, at least
   `PlanningParams.min_observed_ground_fraction` (default 0.75, 0 = off) of the
@@ -827,6 +998,110 @@ critic yet.
   0.5 m out with room to turn, at most 2 m. With no such departure the request
   answers no path, which is retryable; a boxed-in robot is never reported as
   exploration complete.
+- **Turn onto a forward path:** a forward path that sets off behind the robot
+  is certified for the turn on the spot the controller makes onto it (room to
+  turn and the footprint swept through the turn), not for backing out. Only a
+  path MGG marks reverse may set off with either end of the body leading.
+  Where the robot has no room to turn it backs out along its own track to the
+  first place it can, but, unless it was reported blocked, only to reach a
+  candidate behind it, more than a body length off, that it has no room to
+  turn to; with nowhere to go it stands and reports why (MGG `40c5a14`).
+- **Standing on refused terrain:** a stopped robot with somewhere to go,
+  every way to it refused at its certificate for refused terrain under the
+  footprint (`footprint_on_refused_terrain`; a way refused for its turn does
+  not count against that), finds the
+  same every cycle. MGG treats that as the executor's report that the robot
+  did not move (next item): it backs the robot out along its own track,
+  certified against the map as any way back is, and while exploring keeps
+  away from the spot. Once for a spot: within a back-out's reach (three
+  body lengths) of a spot remembered in the last five minutes it is not
+  backed out again, so a robot sent on into the same ground stands there
+  and its route ends as one with no way on. The local plan event says so
+  (`stands_on_refused_terrain`) and names the ground (`candidate_refusals.
+  terrain`: each column's verdict, where it lies from the robot, where along
+  the path its footprint met it). Before, it stood: mid-ramp 173 s, among
+  rocks 182 s, and from 551 s to the end of a fleet run (2026-11-14).
+- **Not moving as commanded:** MGG's map has 0.2 m cells, so a lip under
+  that (5 to 14 cm planks at the foot of SubT's ramp) reads as floor, and the
+  simulated Bunker, a box, cannot push a corner onto one. The local executor
+  compares what the robot was sent (after the fence) with its odometry over
+  2 s; with less than a quarter of the commanded turn and of the commanded
+  travel it gives the path up and reports `LocalPathFeedback` state
+  `BLOCKED` (`adapters/local_execution.py`, `CommandedMotion`); Nav2's
+  progress checker and the route watchdog, when they stop a level robot, are
+  reported the same way. MGG then
+  backs the robot out along its own track, more than its length, and while
+  exploring keeps its paths a body's radius from that spot for five minutes
+  (the newest 32 spots; after that it may be tried again, so a report where
+  nothing holds the robot does not close a tunnel for good). One spot per
+  place it jams: a new spot replaces every remembered one within a body
+  length and a turning radius of it, the spots its straight drive out could
+  not keep a turning radius from; one per map cell, the spots a Bunker left
+  every 0.5 to 1 m astride a rail refused that drive both ways in 1137 of
+  1383 cycles (fleet6-integ13, 2026-11-22). The way back
+  along its own track is the way the robot came: a zone or spot it stands
+  in refuses that only if it would end nearer the centre than it started.
+  Held to leaving straight away from the centre, as any other path is, the
+  way back was refused for the zone's whole life wherever its first step
+  came any nearer the centre: a spot's 300 s where the robot had settled or
+  crept past the reported spot (fleet6-integ1-r1 robot_3, which backed out
+  the cycle its spot was forgotten), and a tilt zone's 600 s where an
+  aborted tilt retreat had left the robot 0.18 m beside its track, 0.18 m
+  from the centre: the 0.22 m back onto its track passed 4 cm nearer it
+  (integ2 robot_1, 165 to 718 s). An operator's
+  route (Navigate, Return Home) is not held away from them. A way back that
+  does not move the robot either is not tried again. Before, Nav2's progress
+  checker took 20 s, counted no turn, and the same path was planned again:
+  fleet6-base-r1 robot_0 stood 16.6 minutes there (2026-11-14).
+- **Driven ground:** ground the robot has driven stays traversable unless
+  something now stands where its body was. MGG sweeps the body, less a map cell
+  each side, turned along the segment, as every other body check is. Swept as
+  a map-aligned box, a Bunker driving along its map's y axis had its length
+  laid across a 1.7 m SubT passage: 0.25 m off the middle its own track read
+  as occupied, so every edge out of its pose and its way back were refused
+  (`fleet6-base-r1`, 2026-11-14; MGG test
+  `BacksOutBesideAWallWhicheverWayTheMapIsTurned`). The single-robot spot
+  configs spawn facing along that passage, so they did not show it.
+  The whole physical body is also swept, against everything occupied but the
+  cells where the body, when it drove there, met what the map then held; on
+  its own track (the way back) the whole body is swept at the heading it drove
+  there, not turned along the segment: turned along a 6 cm first segment
+  where the robot had slid sideways, a tilted Bunker's body lay across SubT's
+  crosswise passage and its way back was refused for 995 s
+  (`fleet6-integ9-r1`, 2026-11-20; MGG test
+  `ItsWayBackIsCheckedAtTheHeadingItDroveThere`). Occupied cells inside the
+  robot's own body where it stands are excused while it stands there: they are
+  its own returns or the ground it rests on; tilted in that passage, cells
+  there that turned occupied after it stopped refused every way back (MGG test
+  `WhatTheMapHoldsInsideItsStandingBodyDoesNotHoldItThere`). The terrain
+  under the footprint is judged the same way: on its own track a pose the
+  robot's body has already rested on, at the heading it drove there and with
+  its measured tilt then (from odometry) within `max_footprint_tilt`, is not
+  refused for the terrain under the footprint, unless that ground has changed
+  since by more than `max_footprint_step` (a pit or rise on the track is still
+  refused; so is a pose where it stood tilted past the limit). Turned along
+  the 0.13 m first segment of its way back, a Bunker's footprint met the raised
+  side of SubT's V-floored dead-end tube and every way back was refused for
+  821 s (`fleet6-integ11-r2` robot_1; MGG tests
+  `ItsWayBackOverWhereItRestedIsNotRefusedForTheTerrain`,
+  `WhereItRestedTiltedPastTheLimitItsWayBackIsStillChecked`,
+  `GroundThatChangedOnItsTrackSinceItRestedThereIsStillRefused`). The reverse
+  controller (`FollowReversePath`) does not check the costmap, so MGG is the
+  check that applies.
+- **Other robots' bodies in the local map:** returns that fell inside another
+  robot's reported body (within 1.1 m of the position SwarmDeck's peer
+  coordination reports at 5 Hz on `/<robot>/mgg/local_planner/peer_positions`,
+  from 0.1 m under its base up) are kept while it stands there and forgotten
+  (unknown, for the next scans to see) once it has moved more than a body
+  length away. A ray passing over a body's top never clears it: the last
+  robot out of the hangar kept the faces of the four that had stood before it
+  as walls across its way (`fleet6-integ9-r1`, 2026-11-20; MGG test
+  `AReportedBodyIsKeptWhileItStandsAndForgottenOnceItHasMovedOn`).
+- **Boxed in:** a completed local search that admits no edge out of where the
+  robot stands reports `boxed_in` (status reason `…: boxed_in`, `local_plan`
+  event `blocked_cause`), whatever the robot was looking for. It used to
+  report `no_gain` while exploring, which the global planner reads as
+  exhausted ground. Nothing hands over on `boxed_in` yet.
 - **Standing start:** a lidar does not see the ground just under the robot.
   While the keyframe trajectory shows a ground robot still at its start, cells
   with no ground found in a disk of `hanging_root_edge_length_max` around its
@@ -860,8 +1135,10 @@ Simulation sets these limits per platform (`deploy/mgg/fleet.launch.py`):
 | Bunker | 27° | 18° | 20° | 0.10 m | true |
 | Spot | 30° | 12° | 25° | 0.25 m | true |
 
-Every platform keeps MGG's defaults for `viewpoint_clearance_margin` (0.1 m),
-`min_observed_ground_fraction` (0.75) and `max_footprint_cell_rise` (0, off).
+Every platform keeps MGG's defaults for `viewpoint_clearance_margin` (0.1 m)
+and `min_observed_ground_fraction` (0.75). `max_footprint_cell_rise` is
+0.152 m for the Scout Mini and the Bunker and 0.25 m for Spot (Cell rise,
+above).
 
 On the SubT maps, the Bunker limits keep all of the ramp and refuse both run-5
 rocks. The Scout limits keep 99% of the ramp and refuse the Bunker's run-5 rock
@@ -895,8 +1172,7 @@ docker build -f deploy/docker/Dockerfile.mgg -t swarmdeck-mgg:local .
 ```
 
 The Dockerfile checks out `MGG_REV` from that branch and builds `mgg_ros` and
-`mgg_pci` with `-DMGG_WITH_OCTOMAP=OFF`: the image has no OctoMap, and the
-planner offers only the `mola_snapshot` map backend. For development outside
+`mgg_pci`; the planner offers only the `mola_snapshot` map backend. For development outside
 the image, build the same pinned source; do not launch an upstream workspace. Exploration uses standard Trigger and Path
 messages in the adapter. The opt-in `planning.backend: mgg` objective interface
 also requires matching generated `mgg_msgs` in the adapter, including
@@ -1030,11 +1306,10 @@ height before local sections are clipped. This avoids interpolating between
 different height conventions and inventing a step. Local terrain projection
 still resolves the floor as the robot approaches the destination.
 
-The ARGoS Jolt stand-ins are upright rigid bodies. SwarmDeck adds collision-checked
-step assistance for 0.15 m steps on Bunker/Scout and 0.30 m steps on Spot. It
-sweeps the complete body upward, forward, and down to supported static ground;
-ceilings, taller walls, other dynamic robots, and unsupported climbs are refused.
-This approximates step traversal, not wheel suspension or articulated leg dynamics.
+The ARGoS Jolt stand-ins are rigid bodies. Bunker and Scout climb what their
+native bodies climb, 0.05 m; the pose-changing step helper that lifted them over
+0.15 m was removed on 2026-10-07. Spot keeps its native bounded lift, planned to
+0.30 m. This is not wheel suspension or articulated leg dynamics.
 The low proximity obstacle band remains conservative so Spot can see Scout;
 automatic navigation may avoid some physically traversable low obstacles.
 
@@ -1077,14 +1352,47 @@ the goal as well as below it. A robot whose body touches a wall may leave along 
 centre-line-checked link to the nearest roadmap vertex; that link serves only the
 current route and is never stored, shared or reused.
 
-**Departure first.** From a narrow endpoint, a Navigate or Return Home route may
-start with a turn the robot has no room for. MGG then answers
-`PlanObjective` with `DEPARTURE_FIRST` (status 5) instead of `SUCCEEDED`: `path`
-is a validated leg from the robot to a refuge where it can turn, and `reason`
-says why, for example `reverse to refuge first: 1.8 m; then request the
-objective again`. The leg is MGG's revalidated stored reverse exit or an
-ordinary departure, forward or reverse. The adapter
-(`adapters/objective_planning.py`) handles it as follows:
+A ground robot is guided home over the ground the fleet has driven: every
+robot's trail (a point every 2 m, with its height) joined into one graph. These
+rules keep that route drivable:
+
+- To a goal on its own trail (home) the robot goes back over its own trail;
+  over the other robots' trails only when its own gives no route. Ground it
+  has driven needs no terrain proof, another robot's does: a Scout Mini sent
+  home the shorter way over a Bunker's trail stood in a passage it had never
+  driven with every way on refused.
+- Trail points are joined only on one level (within 1.5 m in height), so the
+  route never jumps between floors that lie one above the other.
+- The route never passes through a no-go zone. Where a zone lies across the only
+  trail, MGG answers `BLOCKED` ("the route enters a no-go zone") instead of a
+  route its local planner would refuse; with another driven way round, it takes
+  that.
+- A Navigate or Return Home whose planner has reported no way on (blocked, or
+  no target) for 10 s with the robot standing fails, with the planner's reason
+  (`adapters/local_execution.py`, `NO_WAY_ON_S`). The 10 s do not run while
+  another ground robot, of any id, is within 5 m in front of it
+  (`adapters/peer_separation.py`, `robot_in_front`): that robot may move, and
+  a robot given way to must wait out the other's back-out. Exploration,
+  drones and a route behind another robot keep the 120 s idle timeout.
+- The goal of a ground robot's Return Home follows the home keyframe: once a
+  map correction has moved it 0.1 m in the planning frame, the route is
+  continued to where it is now (`MggObjectivePlanning._follow_home`), so the
+  robot ends where the map places home, not where odometry drifted to.
+
+`tools/subt_home_bench.py` measures Return Home from nine places of the SubT
+world ([exploration score](exploration-score.md)).
+
+**Departure first (older MGG only).** MGG at the exploration v2 lane head
+never answers `DEPARTURE_FIRST`: a robot with no room to turn backs out under
+its local planner, and `PlanObjective` answers only `SUCCEEDED`,
+`CONTINUE_ROUTE` or a refusal. The status value 5 stays reserved in
+`PlanObjective.srv`, and the adapter keeps the handling below for an MGG from
+before that change. Such an MGG, from a narrow endpoint where a Navigate or
+Return Home route starts with a turn the robot has no room for, answers
+`DEPARTURE_FIRST` instead of `SUCCEEDED`: `path` is a validated leg from the
+robot to a refuge where it can turn, and `reason` says why, for example
+`reverse to refuge first: 1.8 m; then request the objective again`. The
+adapter (`adapters/objective_planning.py`) handles it as follows:
 
 - The map identity is checked as for a route; a mismatch is stale, as today.
 - The leg must start within `planning.departure_start_tolerance_m` (0.35 m,
@@ -1112,8 +1420,7 @@ reverse exit capped at `reverse_exit_max_length` 6 m. MGG's `reach_distance`
 controller calls reached is one MGG takes as reached. `tests/deployment/test_mgg_launch.py`
 checks both.
 
-Regression checks include adapter/backend tests, `deploy/patches/argos/test_steps.cpp`
-against Jolt, and `adapters/test/ros/mgg_contract_smoke.py` against native PCI
+Regression checks include adapter/backend tests and `adapters/test/ros/mgg_contract_smoke.py` against native PCI
 in an isolated ROS domain with an inert navigation sink.
 
 Run the native PCI test without robot access:
@@ -1142,13 +1449,11 @@ still stops exploration, but its position is recorded first: run 9's robot_2
 re-tripped 1.1 m from an unrecorded terminal trip 103 s later. Generic
 no-progress failures do not label terrain.
 
-The zone's centre is placed ahead of the base along its heading, where the rock
-the robot tipped on lies, by the exploration config's `trip_zone_ahead_m`: half
-the platform's length in simulation, 0.5 m by default. So backing away from the
-trip departs the zone outward. Run 9's robot_0 stood 0.5 m from a centre placed
-under an earlier trip, on a slope, and its planner found no way out. A pose
-without a heading keeps the centre under the base. A trip is placed along the
-chassis heading even when the robot was reversing.
+The zone's centre is under the base, so every way out of the trip departs the
+zone outward, back over the driven track included. A centre placed ahead along
+the chassis heading (run 9's fix for a robot that stood 0.5 m from an earlier
+trip's centre) trapped a robot that tipped while reversing: the rock was behind
+it, so the only outward way led back over it (2026-10-21 single-Bunker trials).
 
 A trip within **1 m** (3-D, in the shared frame) of any robot's active zone adds
 no zone. Run 9 added a copy on every re-alert of a robot still tilted in place,
@@ -1157,7 +1462,8 @@ original expiry.
 
 The adapter retains each centre for **10 minutes**, publishes it to every
 participating adapter on `/swarmdeck/terrain_exclusions`, and projects it into
-each robot's own planning frame. Surveyed deployment transforms bridge unmerged
+each ground robot's own planning frame (a drone's planner gets none: it flies
+over where a ground robot tipped). Surveyed deployment transforms bridge unmerged
 components; without a survey, only robots in the same verified map component can
 share a centre. Missing transforms are skipped with a warning, never guessed.
 Altitude is retained so a trip on one floor does not exclude another floor.
@@ -1227,8 +1533,24 @@ It still enforces these checks:
   one zone that stands for this trip (see below), for both the track and the
   robot's actual motion;
 - **staying on its track:** the trust covers only the track itself. More
-  than 0.25 m from it, the retreat aborts;
-- **worsening tilt:** more than 2° above the tilt at the start;
+  than 0.25 m from it, the retreat aborts. The retreat starts where the
+  robot's coast from its trip ends: the ground up to 0.5 m straight ahead of
+  where it began, along the heading it began at, is its track, and the tilt it
+  reaches there is the trip's, so it backs to where it began. stallfix-r2's
+  Bunker tripped at 1 m/s and was 0.39 m further on at the first tick; the
+  retreat aborted with nothing retraced, MGG led it on out of its zone into a
+  dead-end alcove, and the zone across the alcove's mouth held it there for
+  the last 7 minutes. tilttrap-r1's (first build) slid 4 cm further up a rock
+  from 26° to 28°: the retreat held still on the rise, aborted, and the robot
+  stayed perched at 28° for 9 minutes;
+- **worsening tilt:** more than 2° above the worst of the tilt at the start,
+  the tilt reached while still coasting on, and the highest tilt its own track
+  was driven at (each crumb keeps it). Above that the robot holds still (zero
+  velocity); the retreat aborts only once the tilt has stayed up for 0.6 s, so
+  a momentary spike or rocking passes. drone-r3 robot_0's retreat aborted on a
+  10° to 13° rise in its first 3 cm, over a track it had driven at up to
+  15.6°. Trimming the track (below, or after a retreat) drops the tilt of the
+  ground it discards with it, so only the remaining track counts;
 - **the terminal tilt limit** (30° by default), which stays terminal;
 - **odometry freshness and continuity:** pose and attitude arrive together
   from each `odom -> base_link` TF as one timestamped sample. A sample older
@@ -1241,7 +1563,10 @@ It still enforces these checks:
   advances nothing, until fresh odometry arrives or the sample goes stale at
   0.5 s. With TF at 10 Hz or faster, each 5 Hz tick nominally has a new one;
 - **forward-driven track only:** it never follows a stretch the robot drove in
-  reverse.
+  reverse off its track. Reversing back over its own forward track (within
+  0.15 m of it) trims the track back to that point instead, so rocking in place
+  keeps the ground driven forward behind it. drone-r3 robot_0 rocked 0.15 m for
+  20 s and was left 0.18 m of track.
 
 Details:
 
@@ -1266,8 +1591,7 @@ Details:
   at the hangar hazard after a 13° rise. Like the tilted-controller retreat,
   success requires actual XY clearance beyond its own zone's reach, or the
   2 m bound gives a **bounded** outcome. Admission and stops are unchanged,
-  including refusal of a recent track driven in reverse. All these triggers
-  replace "skipping wedge escape: ..." and clear any wedge escape still armed.
+  including refusal of a recent track driven in reverse.
   The terminal form, other tilted Nav2 failures (103, for one), and a
   lost-monitoring latch keep their existing behaviour.
 - **Refusals** (logged as `no tilt retreat: <why>`, existing behaviour
@@ -1286,7 +1610,7 @@ Details:
 - **Motion.** Reverse at 0.15 m/s in the robot's own frame, pure-pursuit
   steering along the crumbs backwards (0.25 m lookahead, curvature at most
   1 /m), for at most 2.0 m of track, stopping where the robot had reversed
-  earlier. Commands go straight to `cmd_vel`, as the wedge escape's do, never
+  earlier. Commands go straight to `cmd_vel`, never
   through Nav2, whose costmap and critics refuse a tilted start. Motion runs on
   the adapter's 5 Hz state tick. A 20 Hz watchdog on the ROS timer applies the
   freshness and continuity stops between ticks, so a TF dropout stops the robot
@@ -1351,6 +1675,15 @@ Details:
   stopped, which counts as one movement attempt against the existing budget.
   A planner that ends first (exploration blocked or stopped, a navigate goal
   failed) stops the retreat with a zero Twist before reporting that outcome.
+- **Zone escape** (drone-r3 robot_0). Exploration may be waiting in the bounded
+  no-go windows with MGG still finding no path. When a window ends and the robot
+  stands within reach of its own zone in force (its last trip zone, or one of its
+  own wedge exclusions), the bridge backs it out along its track as above, with
+  no zone exempt. It may only move away from its own zone's centre. It succeeds
+  once clear of that zone's reach, otherwise it ends at the 2 m bound or the
+  track's end. It is logged `zone escape: …`, or `no zone escape: <why>` with no
+  motion. The per-spot cap of two retreats applies. MGG's next retry plans from
+  where it stopped, and a path arriving meanwhile supersedes it.
 - **Operator.** Any new command (stop, cancel, drive, a new goal) ends the
   retreat at once, logged as `tilt retreat stopped: superseded by a new
   command`, without an alert. The robot reports mode `recover` while backing
@@ -1359,7 +1692,7 @@ Details:
   gets no breadcrumbs and never retreats. The ROS 1 and ROS 2 hardware bridges
   are not wired yet and keep the existing behaviour.
 
-Timers are wall-clock (monotonic), like the wedge escape's; at a low simulation
+Timers are wall-clock (monotonic); at a low simulation
 real-time factor the 20 s and 3 s bounds cover less simulated motion. The
 timing figures above (0.55 s, 0.7 s, one 5 Hz tick) are nominal scheduling
 bounds, not guarantees: the watchdog skips a busy lock; the motion tick waits

@@ -66,11 +66,39 @@ def test_custom_scenario_mounts_config_and_selects_exact_peers(tmp_path):
     assert str(config) in overlay.read_text()
 
 
-def test_custom_scenario_rejects_more_than_four_peers(tmp_path):
-    config = tmp_path / "five.yaml"
-    config.write_text("fleet:\n  robot_count: 5\n  robot_prefix: robot_\n")
-    with pytest.raises(ValueError, match="at most 4 peers"):
+def test_custom_scenario_rejects_more_than_six_peers(tmp_path):
+    config = tmp_path / "seven.yaml"
+    config.write_text("fleet:\n  robot_count: 7\n  robot_prefix: robot_\n")
+    with pytest.raises(ValueError, match="at most 6 peers"):
         launch.build_spec(arguments("--scenario", str(config)), "test")
+
+
+def test_the_six_robot_scenario_starts_six_peers_and_the_drone():
+    spec = launch.build_spec(arguments("--scenario", "subt_fleet6"), "test")
+    assert spec["robot_names"] == [f"robot_{index}" for index in range(6)]
+    assert spec["robot_platforms"]["robot_5"] == "drone"
+    assert {*(f"peer{index}" for index in range(6)), "drone"}.issubset(
+        spec["services"]
+    )
+
+
+def test_the_drone_scenario_starts_five_peers_and_the_drone():
+    spec = launch.build_spec(arguments("--scenario", "subt_drone"), "test")
+    assert spec["robot_platforms"]["robot_4"] == "drone"
+    assert {"peer4", "drone"}.issubset(spec["services"])
+    assert "peer4" in launch.OPTIONAL_SIMULATION_SERVICES
+
+
+def test_every_simulation_peer_has_a_compose_service():
+    import yaml
+
+    services = yaml.safe_load((launch.COMPOSE / "docker-compose.yml").read_text())[
+        "services"
+    ]
+    for index in range(launch.MAX_SIMULATION_PEERS):
+        peer = services[f"peer{index}"]
+        assert peer["environment"]["SWARMDECK_PEER_INDEX"] == str(index)
+        assert peer["image"] == services["peer0"]["image"]
 
 
 def test_state_loader_rejects_obsolete_versions(tmp_path, monkeypatch):
@@ -169,3 +197,41 @@ def test_host_network_nginx_matches_the_bridge_config_except_addresses():
 
     assert routes(hostnet) == routes(bridge)
     assert "listen 5173;" in hostnet
+
+
+def test_the_drone_service_starts_only_with_a_drone(tmp_path):
+    ground = tmp_path / "ground.yaml"
+    ground.write_text("fleet:\n  robot_count: 2\n  robot_prefix: robot_\n")
+    spec = launch.build_spec(arguments("--scenario", str(ground), "--drift"), "test")
+    assert "drone" not in spec["services"]
+    aerial = tmp_path / "aerial.yaml"
+    aerial.write_text(
+        "fleet:\n  robot_count: 2\n  robot_prefix: robot_\n"
+        "  robot_types:\n    robot_1: drone\n"
+    )
+    spec = launch.build_spec(arguments("--scenario", str(aerial), "--drift"), "test")
+    assert "drone" in spec["services"]
+    assert "drone" in spec["reset_services"]
+    assert "drone:" in Path(spec["compose_files"][-1]).read_text()
+
+
+def test_the_launcher_knows_every_aerial_platform():
+    import sys
+
+    sys.path.insert(0, str(REPO / "swarmdeck_ros/src/swarmdeck_sim/scenario"))
+    sys.path.insert(0, str(REPO / "adapters/protocol"))
+    from spawn_fleet import ROBOT_PROFILES
+
+    aerial = {name for name, spec in ROBOT_PROFILES.items() if spec.flight is not None}
+    assert launch.AERIAL_PLATFORMS == aerial
+
+
+def test_the_launcher_and_the_simulation_hold_the_same_fleet_size():
+    import sys
+
+    sys.path.insert(0, str(REPO / "swarmdeck_ros/src/swarmdeck_sim/scenario"))
+    sys.path.insert(0, str(REPO / "adapters/protocol"))
+    import spawn_fleet
+
+    assert launch.MAX_SIMULATION_PEERS == spawn_fleet.MAX_FLEET_ROBOTS
+    assert len(spawn_fleet.COLORS) == spawn_fleet.MAX_FLEET_ROBOTS

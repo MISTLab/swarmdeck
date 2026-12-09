@@ -83,6 +83,8 @@ an owned navigation objective, not necessarily controller acceptance or motion.
 { "type": "stop" }
 { "type": "set_mode", "mode": "teleop" }
 { "type": "body_command", "action": "stand", "height": 0.0 }
+{ "type": "flight_command", "action": "takeoff" }
+{ "type": "flight_command", "action": "land" }
 { "type": "explore", "enabled": true }
 { "type": "project_pixel", "request_id": "9f1c…", "u": 0.42, "v": 0.71 }
 { "type": "project_pixel_arm", "armed": true }
@@ -177,6 +179,50 @@ example because its velocity smoother is missing, is never recovered
 automatically: the robot rejects every goal. The operator must restart the
 simulation.
 
+### Drones
+
+A drone advertises `flight`. Its `robot_state.pose` carries `z`, and
+`robot_state.flight` reports the flight: `state` (`landed`, `taking_off`,
+`flying`, `returning`, `landing`, `emergency_landing`), `battery_pct`,
+`remaining_s` (flight time left at cruise), `needed_home_s`, `margin_s`,
+`margin_warning`, `recharge_remaining_s`, `auto_relaunch`, `operator_task`,
+`no_plan_s` (monotonic seconds of airborne scouting without an executable
+path, including blocked holds/restarts once the wait began; null when no
+wait is being tracked), `height_m`, `fallback_needed_s` (the time a landing at the fallback site where
+the drone is needs, reserve included, or null), `budget_basis` (`home`,
+`landing_site` or `home_no_site`: which budget the return is held to, while
+flying or returning; null otherwise) and `alerts` (`code`, `level`,
+`message`). The no-plan watchdog raises `no_plan` (warn) on return;
+`landing_away` explains a qualified landing or `no route and no site:
+vertical descent`. If the directly-under ground cannot be certified,
+`no_landing_site` is critical and includes the failing check and its
+measurements; operator intervention is required while the drone holds
+between return retries. EGO health and battery emergencies take precedence.
+`flight_command` takes
+`takeoff`, `land`, `explore_region` and `resume_scouting`; a refusal is
+reported through `alerts`. `explore_region` carries `goal` (the clicked
+point, as a navigate goal): the drone leaves the fleet auction (its claims
+are released), flies to the point and MGG explores the box around it only
+(the drone config's `explore_half_extent_m`, `explore_below_m`,
+`explore_above_m`); `operator_task` reads `explore_region` meanwhile. It
+explores once MGG holds the box; if MGG does not confirm it, or exploration
+cannot start, the task is undone and an `explore_region` alert says why.
+When the box is explored the drone rejoins and scouts. `resume_scouting`
+ends the task early. A low-battery return ends the task and says so; a stop, a
+landing or a return ends it too, and so does anything else that stops the
+exploration (an operator goal, teleop), which leaves the drone hovering out
+of the auction until it explores again. A navigation
+goal while landed fails with "the drone is landed; take off first". `drive`
+takes an optional `vertical` (m/s, up positive; the server sends it to
+drones only, ground robots ignore it): while flying, the drone flies along
+its heading at `linear`, turns at `angular` and climbs or descends at
+`vertical`, within its teleop limits, with the same drive deadman as the
+ground robots. A zero `drive` and `stop` hover the drone in place; only a
+touchdown disarms it. As for the ground robots (see "Operator link loss"),
+a lost operator link stops teleop only, and teleop hovers the drone.
+Scouting, a route to a goal, a take-off, a return and a landing carry on
+out of contact, and a low-battery return starts whatever the link.
+
 ### Operator link loss
 
 When a robot loses its link to SwarmDeck, only teleop stops. Robots exploring
@@ -192,7 +238,7 @@ their part.
   exploring toward a goal. Nav2's velocity keeps reaching the robot, and no
   goal or exploration session is cancelled because the link dropped. The
   adapter's per-tick autonomy work (ROS 1 topic navigation, the simulation's
-  wedge escape) keeps running while the server is unreachable.
+  tilt retreat) keeps running while the server is unreachable.
 - A Stop or Stop All that reached the robot before the link dropped still
   holds. Losing the link never restarts anything.
 - When the link returns, the adapter reconnects and sends `hello` as usual,
@@ -276,6 +322,7 @@ advertise reset.
 | `network` | Include synchronized link quality |
 | `estop` | Accept `stop` |
 | `body` | Accept `body_command` |
+| `flight` | Accept flight_command; report robot_state.flight |
 | `reset` | Restartable by the simulation reset supervisor |
 | `explore` | Start/stop configured exploration |
 | `project_pixel` | Answer `project_pixel` from depth aligned with the `camera` video, in the frame the objective planner reads goals in |

@@ -37,17 +37,30 @@ except ImportError:  # Direct execution from deploy/.
         validate_domain,
         write_deployment_env,
     )
+try:
+    from . import sim_slot
+except ImportError:  # Direct execution from deploy/.
+    import sim_slot  # type: ignore[no-redef]
 
 
 REPO = Path(__file__).resolve().parents[1]
 COMPOSE = REPO / "deploy" / "compose"
-RESET_ROOT = REPO / "sessions" / "simulation-reset"
+# One stack per slot (sim_slot.py): its ports and its reset directory.
+SIM_SLOT = sim_slot.sim_slot()
+RESET_ROOT = REPO / "sessions" / sim_slot.reset_directory_name(SIM_SLOT)
 ENV_FILE = RESET_ROOT / "deployment.env"
 STATE_ROOT = REPO / "sessions" / "simulation-launch"
 PROJECT_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
-MAX_SIMULATION_PEERS = 4
+# One compose peer service per robot (peer0..peer5); the simulation package's
+# spawn_fleet.MAX_FLEET_ROBOTS is the same number (test_sim_up.py checks).
+MAX_SIMULATION_PEERS = 6
+# Platforms that fly (spawn_fleet's profiles with a FlightSpec). The host has
+# no simulation package to import; server/tests/test_sim_up.py keeps the two
+# in step.
+AERIAL_PLATFORMS = frozenset({"drone"})
 OPTIONAL_SIMULATION_SERVICES = frozenset(
     {
+        "drone",
         "duck_detector",
         "fast_livo2",
         "mapping",
@@ -62,6 +75,9 @@ ALIASES = {
     "4robot_bistro": "configs/4robot_bistro.yaml",
     "subt_finals": "configs/4robot_subt_finals.yaml",
     "4robot_subt_finals": "configs/4robot_subt_finals.yaml",
+    "drone_subt": "configs/1drone_subt.yaml",
+    "subt_drone": "configs/5robot_subt_drone.yaml",
+    "subt_fleet6": "configs/6robot_subt_drone.yaml",
     "3robot": "configs/3robot.yaml",
     "dev": "configs/3robot.yaml",
 }
@@ -270,7 +286,7 @@ def custom_config_overlay(project: str, source: Path) -> Path:
     path = STATE_ROOT / f"{project}.custom-config.yml"
     quoted_source = json.dumps(str(source))
     lines = ["services:"]
-    for service in ("server", "sim", "mgg"):
+    for service in ("server", "sim", "mgg", "drone"):
         lines.extend(
             (
                 f"  {service}:",
@@ -293,6 +309,11 @@ def compose_files(render: str) -> list[Path]:
     elif render in {"dri", "intel", "amd"}:
         files.append(COMPOSE / "docker-compose.dri.yml")
     if host_network_requested():
+        if SIM_SLOT:
+            raise ValueError(
+                "SWARMDECK_HOST_NETWORK shares the host's ports and ROS graph: "
+                "it runs in slot 0 only"
+            )
         files.append(COMPOSE / "docker-compose.hostnet.yml")
     return files
 
@@ -330,12 +351,18 @@ def process_environment(
     environment.update(
         COMPOSE_PROFILES="argos",
         SWARMDECK_CONFIG=spec["container_config"],
+        # Peer traffic goes through the simulated mesh relay.
+        SWARMDECK_MESH="1",
         SWARMDECK_ODOMETRY=spec["odometry"],
         SWARMDECK_ROBOT_POSES=spec.get("robot_poses", "cslam"),
         SWARMDECK_TARGETS=str(spec["targets"]),
         EXPLORE_SECONDS=str(spec["explore"]),
         SWARMDECK_ROBOT_COUNT=str(spec["robot_count"]),
         SWARMDECK_PEER_NAMES=json.dumps(spec["robot_names"], separators=(",", ":")),
+        # Another robot's body never enters a robot's persistent map: every
+        # robot scans its neighbours at the grouped start, and they drive
+        # away. Planning does not need them there: MGG's local planner and
+        # Nav2 read the live, unmasked lidar.
         SWARMDECK_PEER_BODY_MASK="true" if platforms else "false",
         SWARMDECK_PEER_PLATFORMS=json.dumps(
             platforms, separators=(",", ":"), sort_keys=True
@@ -347,6 +374,7 @@ def process_environment(
             "http://duck_detector:8091" if "duck_detector" in spec["services"] else ""
         ),
     )
+    environment.update(sim_slot.compose_environment(SIM_SLOT))
     if epoch:
         environment.update(
             SWARMDECK_MISSION_ID=epoch["SWARMDECK_MISSION_ID"],
@@ -556,7 +584,7 @@ def start_supervisor(spec: dict, environment: dict[str, str]) -> None:
         "--expected-robots",
         str(spec["robot_count"]),
         "--server-url",
-        environment.get("SWARMDECK_RESET_SERVER_URL", "http://127.0.0.1:8080"),
+        environment.get("SWARMDECK_RESET_SERVER_URL", sim_slot.server_url(SIM_SLOT)),
     ]
     for compose_file in spec["compose_files"]:
         arguments.extend(("--compose-file", compose_file))
@@ -622,6 +650,8 @@ def build_spec(args: argparse.Namespace, project: str) -> dict:
     if custom_overlay:
         files.append(custom_overlay)
     peers = [f"peer{index}" for index in range(count)]
+    platforms = platforms_from_config(source, names)
+    flying = any(platform in AERIAL_PLATFORMS for platform in platforms.values())
     services = [
         "server",
         "ui",
@@ -630,6 +660,7 @@ def build_spec(args: argparse.Namespace, project: str) -> dict:
         "sim",
         "argos",
         "mgg",
+        *(["drone"] if flying else []),
         *peers,
         "mapping",
     ]
@@ -647,7 +678,7 @@ def build_spec(args: argparse.Namespace, project: str) -> dict:
         "container_config": container_config,
         "robot_count": count,
         "robot_names": names,
-        "robot_platforms": platforms_from_config(source, names),
+        "robot_platforms": platforms,
         "render": args.render,
         "odometry": args.odometry,
         "robot_poses": args.robot_poses,

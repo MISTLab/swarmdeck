@@ -1,51 +1,33 @@
-# Jolt terrain contact and step traversal
+# Jolt terrain contact
 
-Native contact physics belongs in the sibling `../argos3` fork.
-`Dockerfile.argos` applies only the bounded-step integration in `apply_steps.py`
-to that native implementation. A missing insertion anchor fails the build
-instead of silently omitting traversal after an upstream update. Reapplying the
-step patch is idempotent.
+Native contact physics belongs in the sibling `../argos3` fork, pinned as
+`ARGOS_REF` (currently `90a4c804`). SwarmDeck no longer patches ground-robot
+models: the wheel/track step helper (`apply_steps.py`, `swarmdeck_step.h`) was
+removed on 2026-10-07. It repositioned the chassis onto a raised landing with
+`SetPosition`, at least 0.10 m per control tick, without a matching velocity; on
+the SubT mesh that moved a Bunker 0.101 m in one 10 ms tick while it was
+commanded 0.106 m/s
+(`_lanes/p1-qualification-20261007/common22-baseline-r1/ground-spike-physics`).
 
-The contact traction lives in fork commit `45aabc8a`. The image pin must also
-include Spot's native balance and smooth-lift changes before deploying the
-Spot exclusion in this patch; `ARGOS_REF` (currently `9e2826f0`) does. Updating
-`ARGOS_REF` is a separate reviewed integration step, not performed by
-`apply_steps.py`.
+Without it, Bunker, Bunker Mini and Scout Mini climb what their native Jolt
+bodies climb: a 0.05 m step at 0.3 and 0.6 m/s, and they stop against 0.06 m
+(`_lanes/p1-qualification-20261007/native-step-limit`). `RobotSpec.max_step_height`
+carries that 0.05 m to the planners. Descents, ramps and contact-driven roll and
+pitch are unchanged. Spot keeps its native per-substep lift, bounded to 0.5 m/s
+with a 35 cm step envelope; it never changed pose directly.
 
-`SwarmDeckStep` applies only to Bunker, Bunker Mini and Scout Mini, and runs
-only for a commanded translation. Spot instead uses native per-substep lift
-bounded to 0.5 m/s, a 35 cm step envelope, and an angular-only 30-degree
-world-up balance cone. The fork's default tests cover steps, walls, lips,
-ramps, reset, overhead obstruction and ballistic drops. Spot's native lift
-never changes pose directly; do not reapply the legacy helper to it.
+Robot bodies enable Jolt's `mEnhancedInternalEdgeRemoval`. The Bistro manhole
+reproduction found a robot stuck on an internal triangle edge despite clear
+forward shape casts. This option rejects ghost edge contacts while retaining
+the terrain faces and actual obstacles.
 
-For wheel/track models, `SwarmDeckStep` runs only for a commanded translation. A cheap forward shape
-cast normally returns immediately. On contact, full-body casts check current
-support, overhead clearance, a short raised advance, and static landing support.
-The helper changes position only after every check passes. Dynamic bodies are
-never treated as stairs. Jolt handles gravity and descent normally.
-
-Robot bodies also enable Jolt's `mEnhancedInternalEdgeRemoval`. The Bistro
-manhole reproduction found a robot stuck on an internal triangle edge despite
-clear forward shape casts. This option rejects ghost edge contacts while
-retaining the terrain faces and actual obstacles. The extra contact processing
-is enabled per robot, rather than across every body in the scene.
-
-Wheel/track roll and pitch remain contact-driven rather than being locked upright.
 `CJoltGroundRobotModel` sets moving-contact surface velocities, and Jolt supplies
 traction bounded by friction and support load. It does not overwrite chassis
 linear/angular velocity, so gravity, terrain attitude, and airborne motion
-remain physical. The same mechanism supports differential steering.
+remain physical. Ground robots inherit the engine's configured
+`default_friction`.
 
-Ground robots inherit the engine's configured `default_friction`. Drive targets
-are updated in `UpdateFromEntityStatus`; the contact solver applies them at each
-physics substep. The bounded step probe runs once per control tick.
-With friction 0.6, all four native chassis crossed the actual SubT metal-platform
-approach without tipping. A commanded Bunker descent reached Z = -3.916 m while
-following the approximately 16-degree ramp. These isolated physics runs do not
-qualify MGG navigation or mapping through a live descent.
-
-Run both regression suites against a local ARGoS build:
+Run the Bistro contact regression against a local ARGoS build:
 
 ```bash
 server/.venv/bin/python deploy/patches/argos/run_tests.py ../argos3/build \
@@ -55,40 +37,16 @@ server/.venv/bin/python deploy/patches/argos/run_tests.py ../argos3/build \
 The runner uses the Jolt build's ABI flags. It extracts nearby road/manhole
 triangles into temporary storage, reproduces the legacy stall, verifies traversal
 with corrected contacts, and verifies that an added wall still stops the robot.
-No Bistro geometry is copied into the repository.
+No Bistro geometry is copied into the repository. It requires a C++ compiler
+and NumPy.
 
-Omit `--bistro` to run just the step suite (exact and near-limit steps, taller
-obstacles, overhead clearance, dynamic bodies, and absent support). The runner
-requires a C++ compiler; the optional mesh fixture also requires NumPy.
-
-The native ARGoS checkout also contains real Bunker, Scout Mini and Spot
-attitude regressions on a mesh incline, including differential yaw while
-following the surface normal:
+The native ARGoS checkout also contains Bunker, Scout Mini and Spot attitude
+regressions on a mesh incline:
 
 ```bash
 cmake --build ../argos3/build -j8
-ctest --test-dir ../argos3/build -R '^jolt_mesh_' -LE characterization --output-on-failure
+ctest --test-dir ../argos3/build -R '^jolt_mesh_' --output-on-failure
 ```
-
-This patched-build command excludes the wheel/track characterization cases.
-In particular, the unchanged Scout step helper exceeds the native low-speed lip
-attitude/rise envelope; its pose jump also produces a recorded 10.4 m/s
-finite-difference speed spike. That remains a separate follow-up, not a loosened
-native assertion. Run the unfiltered suite against the native fork itself.
-Building all targets includes the wall assets and support-contact test plugin.
-
-## Maintenance
-
-`apply_steps.py` owns the wheel/track limits (Bunker/Bunker Mini/Scout Mini: 15 cm)
-and idempotent source edits. Reapplying it updates an existing generated call
-to the current limit, and rejects an unrecognized call instead of leaving a
-stale setting.
-`swarmdeck_step.h` owns the clearance algorithm. The build fails if upstream
-insertion anchors change, including under Python's optimized mode. Before any
-edits, the patch also requires the native Spot `TryStartStep` marker; an old fork
-pin must fail rather than silently leave Spot without step assistance. When updating
-the ARGoS pin, review the generated model sources and rerun both suites. Match
-the Jolt library's build flags: profiling and SIMD definitions affect its ABI.
 
 ## Opt-in parked lidar scheduling
 
@@ -102,7 +60,7 @@ The patch also adds the helper to the installed public-header list. Unknown
 upstream insertion anchors fail before any source files are written; applying
 the patch twice is idempotent.
 
-`Dockerfile.argos` applies it after the step patch. Offline regressions compile
+`Dockerfile.argos` applies it to the pinned fork. Offline regressions compile
 and execute the standalone scheduling helper and test patch application against
 the pinned ARGoS sources:
 
@@ -115,3 +73,28 @@ server/.venv/bin/python -m pytest -q \
 
 Configuration, fidelity trade-offs, the **tuf-only** unpaced benchmark, and
 remaining runtime qualification are in `configs/README-simspeed.md`.
+
+## Unit drift odometry
+
+`apply_unit_odometry.py` normalises the drift odometry sensor's orientation on
+every tick. The sensor composed it with each tick's ground-truth rotation and
+never normalised it; the physics engine's float32 quaternions have a squared
+norm of 1 + 2.8e-8 on average and ARGoS inverts by conjugation, so the sensor's
+norm grew, and with it every distance the odometry reported: 1.1e-5 per
+simulated second at 100 ticks a second, with no drift configured. Measured on
+12 robots of three SubT runs (2026-11-19): 2 % after 30 minutes, which put
+robots 0.8 to 2.4 m from their hangar slots after Return Home and made the
+C-SLAM gate reject the loop closures that would have corrected it.
+
+`Dockerfile.argos` applies it to the pinned fork. The first regression checks
+the patch against the pinned sources; the second replays 1000 simulated
+seconds of float32 poses through the sensor of an installed ARGoS (the
+simulator's build image; `odometry_replay.cpp`, `odometry_replay.py`) and is
+skipped elsewhere. Unpatched it reports 1.0098 of the last 100 m driven. The
+same replay, given an `orientation_drift`, measures what
+`simulation.odometry_drift_percent` means on a recorded track:
+
+```bash
+server/.venv/bin/python -m pytest -q \
+  swarmdeck_ros/src/swarmdeck_sim/test/test_argos_unit_odometry.py
+```

@@ -10,6 +10,7 @@ acceptance by the adopted order after the core moved acceptance to
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import json
 import sys
 import threading
@@ -28,6 +29,8 @@ from autonomy.mapping import CorrectionAwareMapper, SubmapStore
 
 REPO = Path(__file__).resolve().parents[2]
 BRIDGE_SOURCE = REPO / "swarmdeck_ros/src/swarmdeck_peer/swarmdeck_peer/cslam_bridge.py"
+# Installed as cslam.mesh_topics in the C-SLAM image; loaded from source here.
+MESH_TOPICS_SOURCE = REPO / "deploy/cslam/mesh_topics.py"
 
 STUBBED_ROS_MODULES = [
     "rclpy",
@@ -50,15 +53,23 @@ STUBBED_ROS_MODULES = [
     "cslam_common_interfaces",
     "cslam_common_interfaces.msg",
 ]
+MESH_MODULES = ["cslam", "cslam.mesh_topics"]
 
 
 @pytest.fixture(scope="module")
 def bridge_module():
     """The imported bridge module, with its ROS imports stubbed."""
 
-    saved = {name: sys.modules.get(name) for name in STUBBED_ROS_MODULES}
+    saved = {name: sys.modules.get(name) for name in STUBBED_ROS_MODULES + MESH_MODULES}
     for name in STUBBED_ROS_MODULES:
         sys.modules[name] = MagicMock()
+    sys.modules["cslam"] = types.ModuleType("cslam")
+    spec = importlib.util.spec_from_file_location(
+        "cslam.mesh_topics", MESH_TOPICS_SOURCE
+    )
+    mesh_topics = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mesh_topics)
+    sys.modules["cslam.mesh_topics"] = mesh_topics
     # `class Bridge(Node)` needs a real base class, and `except
     # TransformException` a real exception class.
     node = types.ModuleType("rclpy.node")
@@ -954,6 +965,7 @@ def _running_bridge(tmp_path, bridge_module, monkeypatch, *, period_s=0.01):
     bridge.events = events
     bridge.core = NS(run_id=message["run_id"])
     bridge.closed = threading.Event()
+    bridge.depth_capture = NS(close=lambda: None)
     bridge._authority_send_lock = threading.Lock()
     bridge._authority_closed = False
     bridge.authority_pub = NS(publish=lambda payload: events.append("publish"))
@@ -1844,6 +1856,7 @@ def test_worker_budget_error_reaches_robot_state_on_cached_authority(
         authority_fresh_at=time.monotonic(),
         authority_gap_ticks=0,
         _authority_heartbeat=NS(update=publish),
+        depth_capture=NS(_publish_revision=lambda: None),
     )
     monkeypatch.setenv("SWARMDECK_MISSION_ID", MISSION)
     registry = Registry()
@@ -2046,3 +2059,463 @@ def test_solution_diagnostics_nonfinite_values_become_null(tmp_path):
         "closures": [{"weight": None}],
         "values": [None, None],
     }
+
+
+@pytest.mark.parametrize("separate", [False, True])
+def test_depth_camera_info_does_not_replace_color_calibration(bridge_module, separate):
+    rgb_info, depth_info, image = object(), object(), object()
+    received = []
+    bridge = NS(
+        _shared_lock=threading.RLock(),
+        color_info=None,
+        depth_info=None,
+        separate_depth_info=separate,
+        depth_images={},
+        depth_images_received=0,
+        color_frames_rejected=0,
+        _remember_color_frame=lambda *args: True,
+        depth_capture=NS(submit=lambda message, info: received.append((message, info))),
+    )
+    bridge_module.Bridge._color_info(bridge, rgb_info)
+    bridge_module.Bridge._depth_camera_info(bridge, depth_info)
+    bridge_module.Bridge._depth_image(bridge, image)
+    assert bridge.color_info is rgb_info
+    assert received == []  # depth submission belongs to the keyframe executor
+
+
+def test_depth_failed_capability_refresh_does_not_reuse_old_permission(
+    tmp_path, bridge_module, monkeypatch
+):
+    from swarmdeck_peer import depth_capture_ros
+    from autonomy.map_epochs import robot_run_id
+
+    mission = str(uuid.uuid4())
+    run = robot_run_id(mission, "robot_0", 0)
+    (tmp_path / "mola").mkdir()
+    (tmp_path / "mola/worker.json").write_text(
+        json.dumps(dict(version=1, error="", run_id=run, depth_observation_contract=1))
+    )
+    monkeypatch.setattr(bridge_module, "planning_product_root", lambda root: root)
+    monkeypatch.setattr(depth_capture_ros.time, "monotonic", lambda: 100.0)
+
+    def old_server(*args, **kwargs):
+        raise OSError("old or unavailable server")
+
+    monkeypatch.setattr(depth_capture_ros, "urlopen", old_server)
+    capture = depth_capture_ros.BridgeDepthCapture.__new__(
+        depth_capture_ros.BridgeDepthCapture
+    )
+    capture.bridge = NS(
+        root=tmp_path,
+        core=NS(
+            mission_id=mission,
+            run_id=run,
+            robot_names={0: "robot_0"},
+            robot_map_epochs={0: 0},
+        ),
+    )
+    capture.server_url = "http://not-contacted.invalid"
+    capture.checked_server_at = 0.0
+    capture.server_contract = 1
+    capture.server_capabilities = {
+        "depth_observation_contract": 1,
+        "peers": {"robot_0": {"run_id": run, "contract": 1}},
+    }
+    for _ in range(2):
+        with pytest.raises(ValueError, match="contract not confirmed"):
+            capture._process(None)
+    assert not capture.capable
+
+
+@pytest.fixture
+def live_depth(tmp_path, bridge_module, monkeypatch):
+    import numpy as np
+    from swarmdeck_peer import depth_capture_ros as module
+
+    monkeypatch.setitem(sys.modules, "tf2_msgs.msg", NS(TFMessage=object))
+    monkeypatch.setattr(module, "Time", lambda **kw: NS(**kw))
+    monkeypatch.setattr(
+        bridge_module,
+        "transform_pose",
+        lambda t: NS(position=t.translation, orientation=t.rotation),
+    )
+    submitted = []
+    monkeypatch.setattr(
+        module,
+        "DepthWorker",
+        lambda process, hz: NS(
+            submit=lambda item: submitted.append(item),
+            close=lambda: None,
+            counters={},
+            status=lambda: {},
+        ),
+    )
+    core = CslamMapper(
+        CorrectionAwareMapper(SubmapStore(tmp_path / "geometry")),
+        "robot_0",
+        0,
+        str(uuid.uuid4()),
+        {0: "robot_0"},
+    )
+    core.capture(0, 1_000_000_000, IDENTITY_SE3, [[3, 0, 0]])
+
+    def tf(target, source, stamp):
+        return NS(
+            header=NS(
+                stamp=NS(
+                    sec=stamp.nanoseconds // 10**9, nanosec=stamp.nanoseconds % 10**9
+                )
+            ),
+            transform=NS(
+                translation=NS(x=0.0, y=0.0, z=0.0),
+                rotation=NS(x=0.0, y=0.0, z=0.0, w=1.0),
+            ),
+        )
+
+    b = NS(
+        robot="robot_0",
+        root=tmp_path,
+        core=core,
+        base="base",
+        odom_frame="odom",
+        tf=NS(lookup_transform=tf),
+        color_frame_convention="optical",
+        peer_mask=None,
+        sensor_node=NS(create_subscription=lambda *args: None),
+        create_guard_condition=lambda callback: NS(trigger=lambda: None),
+        depth_images={},
+        _shared_lock=threading.RLock(),
+        depth_info=None,
+        color_info=None,
+        separate_depth_info=False,
+    )
+    p = dict(
+        peer_platforms='{"robot_0":"bunker"}',
+        depth_platform="unknown",
+        depth_enabled=True,
+        depth_topic="depth",
+        depth_info_topic="info",
+        color_info_topic="",
+        server_url="",
+        depth_stride=1,
+        depth_min_m=0.15,
+        depth_range_m=3.5,
+        depth_max_pose_age_s=0.1,
+        depth_hz=2.0,
+    )
+    capture = module.BridgeDepthCapture(b, p)
+    monkeypatch.setattr(bridge_module, "planning_product_root", lambda root: root)
+    (tmp_path / "mola").mkdir()
+    (tmp_path / "mola/worker.json").write_text(
+        json.dumps(
+            dict(version=1, error="", run_id=core.run_id, depth_observation_contract=1)
+        )
+    )
+    monkeypatch.setattr(module, "read_map_epoch", lambda root: {"run_id": core.run_id})
+    image = NS(
+        header=NS(stamp=NS(sec=1, nanosec=10_000_000), frame_id="camera"),
+        width=2,
+        height=2,
+        encoding="32FC1",
+        step=8,
+        is_bigendian=False,
+        data=np.array([1.0, 0.0, 0.0, 0.0], dtype="<f4").tobytes(),
+    )
+    info = NS(
+        header=NS(frame_id="camera"), d=[], width=2, height=2, k=np.eye(3).ravel()
+    )
+    b.color_info = info
+    b.depth_images[1_010_000_000] = image
+    yield capture, b, p, image, info, submitted
+    capture.close()
+    core.mapper.store.close()
+
+
+def test_depth_worker_cannot_publish_stray_manifest_and_stamp_is_anchor(live_depth):
+    capture, b, _, image, info, submitted = live_depth
+    capture.set_anchor(b.core.key(0), IDENTITY_SE3, 1_000_000_000)
+    for stamp in (1_000_000_000, 1_020_000_000):
+        capture.record_odometry_stamp(stamp)
+    capture._process(submitted.pop())
+    # Snapshot timer runs while the prepared worker result waits for executor.
+    snapshot = b.core.mapper.snapshot_dict()
+    assert len(snapshot["manifests"]) == 1
+    assert len(snapshot["manifests"][0]["submaps"]) == 1
+    capture._publish_revision()
+    snapshot = b.core.mapper.snapshot_dict()
+    assert len(snapshot["manifests"]) == 1
+    assert len(snapshot["manifests"][0]["submaps"]) == 2
+    stored = b.core.mapper.store.get_capture(b.core.key(0), source="depth")["capture"]
+    assert stored["capture_end_ns"] == 1_000_000_000
+    assert stored["depth_timestamp_ns"] == 1_010_000_000
+
+
+def test_depth_selects_nearest_cached_frame_and_drops_moved_anchor(live_depth):
+    capture, b, _, image, info, submitted = live_depth
+    b.depth_images[1_090_000_000] = NS(header=NS(stamp=NS(sec=1, nanosec=90_000_000)))
+    capture.set_anchor(b.core.key(0), IDENTITY_SE3, 1_000_000_000)
+    assert submitted[0][0] is image
+    for stamp in (1_000_000_000, 1_020_000_000):
+        capture.record_odometry_stamp(stamp)
+    capture._process(submitted.pop())
+    b.core.capture(1, 2_000_000_000, IDENTITY_SE3, [[3, 0, 0]])
+    capture.set_anchor(b.core.key(1), IDENTITY_SE3, 2_000_000_000)
+    assert submitted == []  # every cached image is too old
+    capture._publish_revision()
+    assert all(not s.submap_id.source for s in b.core.mapper.store.active_submaps())
+    assert capture.status()["dropped_anchor"] == 1
+
+
+def test_depth_live_tf_interpolation_does_not_hide_odometry_gap(live_depth):
+    capture, b, _, _, _, submitted = live_depth
+    capture.set_anchor(b.core.key(0), IDENTITY_SE3, 1_000_000_000)
+    # Fake tf2 above interpolates and returns requested stamp even across a gap.
+    capture.record_odometry_stamp(500_000_000)
+    capture.record_odometry_stamp(1_500_000_000)
+    with pytest.raises(ValueError, match="odometry gap"):
+        capture._process(submitted.pop())
+    assert len(b.core.mapper.store.active_submaps()) == 1
+
+
+def test_depth_neighbour_endpoint_is_removed_before_persistence(live_depth):
+    import numpy as np
+    from autonomy.peer_mask import PeerBodyMask, peer_body
+
+    capture, b, _, _, _, submitted = live_depth
+    b.peer_mask = PeerBodyMask(
+        "robot_0",
+        {"robot_0": peer_body("bunker"), "robot_1": peer_body("bunker")},
+        50_000_000,
+        0.15,
+    )
+    b.peer_mask.add_pose("robot_0", 1_010_000_000, np.eye(4))
+    peer = np.eye(4)
+    peer[2, 3] = 1.0
+    b.peer_mask.add_pose("robot_1", 1_010_000_000, peer)
+    capture.set_anchor(b.core.key(0), IDENTITY_SE3, 1_000_000_000)
+    for stamp in (1_000_000_000, 1_020_000_000):
+        capture.record_odometry_stamp(stamp)
+    capture._process(submitted.pop())
+    capture._publish_revision()
+    assert len(b.core.mapper.store.active_submaps()) == 1
+
+
+def test_depth_bridge_drone_platform_wins_and_disabled_config_is_ignored(live_depth):
+    from swarmdeck_peer.depth_capture_ros import BridgeDepthCapture
+
+    _, b, p, *_ = live_depth
+    capture = BridgeDepthCapture(
+        b,
+        {
+            **p,
+            "peer_platforms": '{"robot_0":"drone"}',
+            "depth_platform": "bunker",
+            "depth_stride": "bad",
+        },
+    )
+    assert not capture.enabled and capture.worker is None
+    capture.close()
+
+
+def test_depth_raw_tf_samples_reject_gaps_and_ignore_other_edges(live_depth):
+    capture, b, *_ = live_depth
+
+    def transform(parent, child, stamp):
+        return NS(
+            header=NS(frame_id=parent, stamp=NS(sec=0, nanosec=stamp)),
+            child_frame_id=child,
+        )
+
+    capture._tf_samples(
+        NS(
+            transforms=[
+                transform("odom", "base", 100),
+                transform("odom", "base", 200_000_100),
+                transform("map", "camera", 100_000_100),
+            ]
+        )
+    )
+    with pytest.raises(ValueError, match="odometry gap"):
+        capture._check_odometry(100_000_100)
+    capture._tf_samples(NS(transforms=[transform("odom", "base", 100_000_100)]))
+    capture._check_odometry(50_000_100)
+
+
+def test_depth_missing_peer_pose_fails_closed(live_depth):
+    capture, b, _, _, _, submitted = live_depth
+    b.peer_mask = NS(can_place_peers=lambda stamp: False)
+    capture.set_anchor(b.core.key(0), IDENTITY_SE3, 1_000_000_000)
+    capture.record_odometry_stamp(1_010_000_000)
+    with pytest.raises(ValueError, match="peers cannot be placed"):
+        capture._process(submitted.pop())
+    assert len(b.core.mapper.store.active_submaps()) == 1
+
+
+def test_depth_coalesces_into_next_keyframe_revision_without_waiting(live_depth):
+    capture, b, _, _, _, submitted = live_depth
+    capture.set_anchor(b.core.key(0), IDENTITY_SE3, 1_000_000_000)
+    capture.record_odometry_stamp(1_010_000_000)
+    capture._process(submitted.pop())
+    revision = b.core.revision
+    assert capture.capture_keyframe(1, 2_000_000_000, IDENTITY_SE3, [[3, 0, 0]])
+    assert b.core.revision == revision + 1
+    snapshot = b.core.mapper.snapshot_dict()
+    assert len(snapshot["manifests"]) == 1
+    assert len(snapshot["manifests"][0]["submaps"]) == 3
+    assert capture.status()["coalesced"] == 1
+    capture._publish_revision()
+    assert b.core.revision == revision + 1
+
+
+def test_depth_pending_slot_replaces_and_counts_older_preparation(live_depth):
+    capture, b, _, _, _, submitted = live_depth
+    capture.set_anchor(b.core.key(0), IDENTITY_SE3, 1_000_000_000)
+    capture.record_odometry_stamp(1_010_000_000)
+    item = submitted.pop()
+    capture._process(item)
+    first = capture.pending
+    capture._process(item)
+    assert capture.pending is not first
+    assert capture.status()["replaced_pending"] == 1
+    capture._publish_revision()
+    assert capture.status()["stationary_flushes"] == 1
+    assert capture.status()["published"] == 1
+
+
+def test_depth_peer_mask_uses_image_time_base_not_keyframe_base(live_depth):
+    import numpy as np
+
+    capture, b, _, _, _, submitted = live_depth
+    calls = []
+    original = b.tf.lookup_transform
+
+    def lookup(target, source, stamp):
+        calls.append((target, source, stamp.nanoseconds))
+        value = original(target, source, stamp)
+        value.transform.translation.x = 2.0  # base and camera moved in odom
+        return value
+
+    b.tf.lookup_transform = lookup
+    masked = []
+
+    def mask(points, stamp):
+        masked.append(points.copy())
+        assert stamp == 1_010_000_000
+        return np.empty((0, 3))
+
+    b.peer_mask = NS(can_place_peers=lambda stamp: True, apply=mask)
+    capture.set_anchor(b.core.key(0), IDENTITY_SE3, 1_000_000_000)
+    capture.record_odometry_stamp(1_010_000_000)
+    capture._process(submitted.pop())
+    np.testing.assert_allclose(masked[0], [[0.0, 0.0, 1.0]])
+    assert calls == [("odom", "camera", 1_010_000_000), ("odom", "base", 1_010_000_000)]
+    assert len(b.core.mapper.store.active_submaps()) == 1
+
+
+def test_peer_cslam_topics_keep_legacy_names_without_the_mesh(bridge_module):
+    assert bridge_module.peer_cslam_topics(1, 3, False) == {
+        "optimized_estimates": ["cslam/optimized_estimates"],
+        "heartbeat": [
+            "/r0/cslam/heartbeat",
+            "/r1/cslam/heartbeat",
+            "/r2/cslam/heartbeat",
+        ],
+        "inter_robot_loop_closure": ["/cslam/inter_robot_loop_closure"],
+    }
+
+
+def test_peer_cslam_topics_hear_each_source_through_the_mesh(bridge_module):
+    rx = "/swarmdeck/mesh/rx/robot_1"
+    assert bridge_module.peer_cslam_topics(1, 3, True) == {
+        "optimized_estimates": [
+            f"{rx}/robot_{source}/r1_cslam_optimized_estimates" for source in range(3)
+        ],
+        "heartbeat": [
+            f"{rx}/robot_{peer}/r{peer}_cslam_heartbeat" for peer in range(3)
+        ],
+        "inter_robot_loop_closure": [
+            f"{rx}/robot_{source}/cslam_inter_robot_loop_closure" for source in range(3)
+        ],
+    }
+
+
+@pytest.mark.parametrize("order,origin", [((7, 3), 1), ((7, 9), 1), ((0, 0), None)])
+def test_graph_pose_snapshot_carries_explicit_full_solution_identity(
+    tmp_path, bridge_module, order, origin
+):
+    core = CslamMapper(
+        CorrectionAwareMapper(SubmapStore(tmp_path / "maps")),
+        "robot_0",
+        0,
+        str(uuid.uuid4()),
+        {0: "robot_0"},
+    )
+    core.capture(0, 1, IDENTITY_SE3, [[1.0, 0.0, 0.0]])
+    core.solution_order = order
+    core.solution_origin = origin
+    documents = []
+
+    class Captured(Exception):
+        pass
+
+    def capture(temporary, destination):
+        documents.append(json.loads(temporary.read_text()))
+        temporary.unlink()
+        raise Captured
+
+    bridge = NS(
+        core=core,
+        depth_capture=NS(_publish_revision=lambda: None),
+        _shared_lock=threading.Lock(),
+        last_sensor_at=None,
+        normalized_count=0,
+        capture_tf_lookup_misses=0,
+        graph_solution_revision=-1,
+        graph_solution_file=tmp_path / "graph_solution.json",
+        _replace_if_current=capture,
+    )
+    with pytest.raises(Captured):
+        bridge_module.Bridge._snapshot(bridge)
+    document = documents[0]
+    assert document["solution"]
+    if origin is None:
+        assert "solution_order" not in document
+        assert "solution_origin" not in document
+    else:
+        assert document["solution_order"] == list(order)
+        assert document["solution_origin"] == origin
+
+
+def test_fresh_authority_wakes_sender_before_next_heartbeat(bridge_module):
+    """The map file can turn over again before a periodic send; send updates
+    promptly on the existing sender thread, without blocking the producer.
+    """
+    delivered = threading.Event()
+    sent = []
+    producer_thread = threading.get_ident()
+
+    def send(message):
+        sent.append((message, threading.get_ident()))
+        delivered.set()
+
+    publisher = bridge_module.AuthorityHeartbeatPublisher(
+        send, period_s=2.0, log=lambda message: None
+    )
+    closed = threading.Event()
+    worker = threading.Thread(target=publisher.run, args=(closed,), daemon=True)
+    worker.start()
+    try:
+        publisher.update("first-product")
+        assert delivered.wait(
+            timeout=0.5
+        ), "fresh product waited for periodic heartbeat"
+        delivered.clear()
+        publisher.update("next-product")
+        assert delivered.wait(timeout=0.5), "successor waited for periodic heartbeat"
+        assert [message for message, _ in sent] == ["first-product", "next-product"]
+        assert all(sender != producer_thread for _, sender in sent)
+    finally:
+        closed.set()
+        publisher.invalidate()
+        worker.join(timeout=3)
+    assert not worker.is_alive()

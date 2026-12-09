@@ -14,7 +14,10 @@ namespace swarmdeck_mapping
 {
 inline constexpr std::size_t kMaxPlannerMetadataBytes = 64 * 1024;
 inline constexpr std::size_t kMaxPlannerArtifactBytes = 256 * 1024 * 1024;
-inline constexpr std::size_t kMaxPlannerProductVoxels = 2'000'000;
+// Sized for the mission: about 1000 m of new tunnel per robot at 1800-2900
+// voxels per metre, plus Return Home, is ~3 M voxels. Affordable because a
+// generation's cost follows the tiles it changed, not the map's size.
+inline constexpr std::size_t kMaxPlannerProductVoxels = 4'000'000;
 inline constexpr std::size_t kMaxPlannerProductRaySteps = 4'000'000;
 // Ray steps every keyframe may spend in one build, however many keyframes the
 // build carves. A 5-degree carve of a stored 4,096-point capture needed at
@@ -68,7 +71,7 @@ struct PlannerGridLimits
   // 1,003,520 points, 1.50 s at 2,048,000 and 4.70 s at 8,192,000, the
   // last within `max_build_s` here but not on a slower host.
   std::size_t max_points{kMaxPointsPerMap};
-  std::size_t max_voxels{2'000'000};
+  std::size_t max_voxels{kMaxPlannerProductVoxels};
   // Maximum ray work of `buildNativePlannerGrid`, admitted from a
   // deterministic, conservative subset of rays. The accumulator's builds
   // share it among their keyframes but give each at least

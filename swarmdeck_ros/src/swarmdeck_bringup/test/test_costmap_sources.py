@@ -11,21 +11,21 @@ CONFIG_DIR = REPO / "swarmdeck_ros/src/swarmdeck_nav/config"
 COSTMAPS = (
     pytest.param(
         "simulation",
-        CONFIG_DIR / "nav2_params.yaml",
+        CONFIG_DIR / "nav2_params_v2.yaml",
         "robot_0/odom",
         ("scan", "proximity_scan"),
         id="simulation",
     ),
     pytest.param(
         "botman",
-        CONFIG_DIR / "botman_nav2_params.yaml",
+        CONFIG_DIR / "botman_nav2_params_v2.yaml",
         "map",
         ("scan",),
         id="botman",
     ),
     pytest.param(
         "aslan",
-        CONFIG_DIR / "botman_nav2_params.yaml",
+        CONFIG_DIR / "botman_nav2_params_v2.yaml",
         "map",
         ("scan",),
         id="aslan",

@@ -47,7 +47,8 @@ export async function postGlobalRasterGoal(
   scope: string,
   goal: { x: number; y: number },
   fetchImpl: typeof fetch = fetch,
-  exploreIfUnknown = false
+  exploreIfUnknown = false,
+  exploreHere = false
 ): Promise<void> {
   const catalogue = await fetchImpl('/api/autonomy/replicas/components', { cache: 'no-store' });
   if (!catalogue.ok) throw new Error(`replica catalogue ${catalogue.status}`);
@@ -67,6 +68,7 @@ export async function postGlobalRasterGoal(
     view.solution_order,
     componentGoal(robot, goal),
     undefined,
-    exploreIfUnknown
+    exploreIfUnknown,
+    exploreHere
   );
 }

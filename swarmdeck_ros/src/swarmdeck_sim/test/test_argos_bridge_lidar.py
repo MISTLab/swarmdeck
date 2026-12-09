@@ -234,20 +234,21 @@ def test_proximity_minimum_distance_aggregation():
 def test_proximity_uses_canonical_mount_and_bounded_ground_filter(
     platform, climbable_height, blocking_height
 ):
-    """The small-platform limit bounds filtering; the next centimetre blocks."""
+    """The fleet proximity slice bounds filtering; the next centimetre blocks."""
     physical = robot_spec(platform)
     projection = bridge.proximity_spec(platform)
     assert projection == {
         "lidar_x": physical.lidar_x,
         "lidar_z": physical.lidar_z,
         "base_height": physical.base_height,
-        "prox_min_height": min(physical.max_step_height, bridge.PROX_GROUND_FILTER_CAP)
-        + bridge.PROX_HEIGHT_EPSILON,
+        "prox_min_height": bridge.PROX_GROUND_FILTER_CAP + bridge.PROX_HEIGHT_EPSILON,
         "prox_range_max": physical.prox_range_max,
-        "cliff_min_drop": physical.max_step_height,
+        "cliff_min_drop": max(physical.max_step_height, bridge.CLIFF_MIN_DROP),
         "cliff_max_slope": math.radians(bridge.CLIFF_MAX_SLOPE_DEG),
         "footprint_half_length": physical.length / 2.0,
         "footprint_half_width": physical.width / 2.0,
+        "aerial": False,
+        "lidar_min_range": physical.lidar_min_range,
     }
 
     points = np.zeros(2, dtype=bridge.LIDAR_DTYPE)

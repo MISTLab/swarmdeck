@@ -1,0 +1,44 @@
+# SwarmDeck drone image: EGO-Planner-Swarm (planner packages only) on ROS 2
+# Jazzy, plus the setpoint bridge that hands its PositionCommand to the ARGoS
+# drone. EGO-Planner-Swarm is GPL-3.0; it runs here as separate ROS nodes that
+# talk to SwarmDeck over topics, and no SwarmDeck code links against it.
+
+# ------------------------------------------------------------ build environment
+FROM ros:jazzy-perception AS deps
+SHELL ["/bin/bash", "-c"]
+COPY deploy/docker/use-ros-snapshot.sh deploy/docker/ros-snapshot-key.asc /tmp/
+RUN bash /tmp/use-ros-snapshot.sh
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential git python3-colcon-common-extensions \
+      libeigen3-dev libpcl-dev \
+      ros-jazzy-pcl-conversions ros-jazzy-cv-bridge ros-jazzy-message-filters \
+      ros-jazzy-ament-cmake-gtest \
+      python3-yaml \
+    && rm -rf /var/lib/apt/lists/*
+
+# ----------------------------------------------------------------- EGO build
+FROM deps AS build
+# Pinned: our fork of ros2_version (docs/operations/drone-scout.md). A branch
+# name here would let the planner change under the stack unrecorded.
+# Dockerfile.sim builds the adapter's traj_utils messages from the same
+# EGO_REPO and EGO_REV (tests/deployment/test_drone_image.py keeps them equal).
+ARG EGO_REPO=https://github.com/MISTLab/ego-planner-swarm.git
+ARG EGO_REV=d4d31d858da71a7c69eca506858c3aa5582160ab
+RUN git clone "${EGO_REPO}" /opt/ego \
+    && git -C /opt/ego checkout "${EGO_REV}"
+WORKDIR /opt/ego
+# ego_planner pulls in plan_env, path_searching, bspline_opt, traj_utils and
+# quadrotor_msgs (uav_simulator/Utils); nothing of the upstream simulator.
+RUN source /opt/ros/jazzy/setup.bash \
+    && MAKEFLAGS=-j3 colcon build --parallel-workers 1 \
+         --packages-up-to ego_planner \
+         --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+
+# ----------------------------------------------------------------- runtime
+FROM deps
+COPY --from=build /opt/ego/install /opt/ego/install
+COPY adapters/drone_config.py /app/adapters/drone_config.py
+COPY deploy/drone /app/deploy/drone
+COPY deploy/dds /app/deploy/dds
+WORKDIR /app
+CMD ["bash", "-lc", "source /opt/ros/jazzy/setup.bash && source /opt/ego/install/setup.bash && exec sleep infinity"]

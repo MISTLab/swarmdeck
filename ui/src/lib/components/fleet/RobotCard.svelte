@@ -1,6 +1,7 @@
 <script lang="ts">
-  import { House, ScanSearch, SlidersHorizontal, Video, TriangleAlert, X } from 'lucide-svelte';
+  import { House, Plane, ScanSearch, SlidersHorizontal, Video, TriangleAlert, X } from 'lucide-svelte';
   import Card from '../ui/Card.svelte';
+  import DroneFlightPanel from './DroneFlightPanel.svelte';
   import Badge from '../ui/Badge.svelte';
   import BatteryIndicator from '../ui/BatteryIndicator.svelte';
   import StatusDot from '../ui/StatusDot.svelte';
@@ -43,6 +44,8 @@
   const modeLabel = $derived(
     robot.mode === 'estop'
       ? 'E-STOP'
+      : robot.exploration_status === 'paused_teleop'
+        ? explorationLabel(robot.exploration_status)
       : robot.mode === 'explore' && robot.exploration_goal
         ? 'EXPLORING TO GOAL'
       : robot.mode === 'explore'
@@ -92,6 +95,7 @@
       <div class="flex items-center gap-1.5">
         <StatusDot tone={statusTone as never} pulse={robot.nav_status === 'active' || robot.mode === 'explore'} />
         <span class="truncate text-[12.5px] font-semibold tracking-tight" style="color:{color}">
+          {#if robot.capabilities.includes('flight')}<Plane class="mr-0.5 inline h-3 w-3" />{/if}
           {shortName}
         </span>
         <span
@@ -189,6 +193,9 @@
       {/if}
     </div>
   </div>
+  {#if robot.flight}
+    <DroneFlightPanel {robot} />
+  {/if}
 </Card>
 
 {#if bodyModalOpen}

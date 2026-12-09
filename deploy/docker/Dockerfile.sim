@@ -1,4 +1,10 @@
 # SwarmDeck ROS 2 image: the ARGoS bridge, Nav2 controller and simulation adapter.
+
+# A local MGG checkout's message package, for an image of an unpushed MGG
+# branch: `docker build --build-context mgg_msgs=<MGG>/ros2/src/mgg_msgs`.
+# Empty by default: mgg_msgs then comes from MGG_REV on GitHub.
+FROM scratch AS mgg_msgs
+
 FROM ros:jazzy-ros-base
 
 # Use the signed ROS snapshot for the qualified navigation dependencies.
@@ -21,6 +27,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       ros-jazzy-nav2-bringup \
       ros-jazzy-nav2-msgs \
       ros-jazzy-rosidl-default-generators \
+      ros-jazzy-rtabmap-msgs \
       ros-jazzy-tf2-ros \
       ros-jazzy-tf2-tools \
       # GStreamer, for adapters/media/ros2_rtsp.py. The simulated fleet's
@@ -41,16 +48,56 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Declared just before its use so a pin change does not invalidate the apt
 # layers above.
-ARG MGG_REV=2eafb80a776e58ad4926285d74633d92b51eaf63
+# TEMPORARY pin (exploration v2 phase 1b, Task 7): the MGG lane branch
+# ev2-p1b, phase 1a's local planner and guidance plus phase 1b's drone
+# viewpoint selector and identified request wire (Tasks 4-6), so the image
+# has mgg_local_planner_node and the LocalPlannerStatus, GlobalGuidance,
+# IdentifiedPath and PciIdentifiedTrigger interfaces. Phase 1b Task 12
+# replaces it with the merged ros2 SHA.
+ARG MGG_REV=2ec713e419ea33828fa49164c2f759c582e9e800
 COPY deploy/docker/build-mgg-msgs.sh /tmp/build-mgg-msgs.sh
-RUN bash /tmp/build-mgg-msgs.sh "$MGG_REV"
+COPY --from=mgg_msgs / /tmp/mgg-msgs-local/
+RUN bash /tmp/build-mgg-msgs.sh "$MGG_REV" /tmp/mgg-msgs-local
 ENV AMENT_PREFIX_PATH="/opt/swarmdeck-mgg-msgs:${AMENT_PREFIX_PATH}" \
     LD_LIBRARY_PATH="/opt/swarmdeck-mgg-msgs/lib:${LD_LIBRARY_PATH}" \
     PYTHONPATH="/opt/swarmdeck-mgg-msgs/lib/python3.12/site-packages:${PYTHONPATH}"
 
+# EGO-Planner's traj_utils messages, for the drone adapter's ordered commands
+# (adapters/ego_link.py): the messages only, from the same EGO_REPO and
+# EGO_REV as Dockerfile.drone (tests/deployment/test_drone_image.py keeps them
+# equal), so both ends of /<robot>/ego/command have the same types.
+ARG EGO_REPO=https://github.com/MISTLab/ego-planner-swarm.git
+ARG EGO_REV=d4d31d858da71a7c69eca506858c3aa5582160ab
+COPY deploy/docker/build-ego-msgs.sh /tmp/build-ego-msgs.sh
+RUN bash /tmp/build-ego-msgs.sh "$EGO_REV" "$EGO_REPO"
+ENV AMENT_PREFIX_PATH="/opt/swarmdeck-ego-msgs:${AMENT_PREFIX_PATH}" \
+    LD_LIBRARY_PATH="/opt/swarmdeck-ego-msgs/lib:${LD_LIBRARY_PATH}" \
+    PYTHONPATH="/opt/swarmdeck-ego-msgs/lib/python3.12/site-packages:${PYTHONPATH}"
+
+# Peer relay wire types from the same pinned interfaces and patch chain as
+# Dockerfile.cslam. Build messages only, never the C-SLAM optimizer.
+ARG CSLAM_INTERFACES_REPO=https://github.com/lajoiepy/cslam_interfaces.git
+ARG CSLAM_INTERFACES_REV=0e6bb91411796db593c8ce680f382a1f242ab7d9
+COPY deploy/docker/build-cslam-msgs.sh /tmp/build-cslam-msgs.sh
+COPY deploy/patches/cslam-solution-version.patch \
+     deploy/patches/cslam-map-epoch.patch \
+     deploy/patches/cslam-optimizer-election.patch \
+     deploy/patches/cslam-closure-instrumentation.patch \
+     deploy/patches/cslam-inter-robot-gate.patch /tmp/cslam-msgs-patches/
+RUN bash /tmp/build-cslam-msgs.sh "$CSLAM_INTERFACES_REV" "$CSLAM_INTERFACES_REPO"
+
 # Adapter protocol deps (system Python; the ROS image is not PEP 668 gated the
 # same way).
 RUN pip3 install --break-system-packages --no-cache-dir websockets
+
+# Replay recording (tools/sim_trial_recorder.py --replay): rosbag2's Python
+# API and its MCAP storage. ros-base ships both today; declared here so the
+# recorder never depends on that. A separate layer keeps the message builds
+# above cached.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ros-jazzy-rosbag2-py \
+      ros-jazzy-rosbag2-storage-mcap \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 COPY swarmdeck_ros /app/swarmdeck_ros
@@ -68,6 +115,7 @@ COPY argos /app/argos
 # than skipping, which is why `make docker-test-launch` never passed. Nothing
 # at runtime reads them: the simulated fleet has no hardware profile.
 COPY deploy/compose /app/deploy/compose
+COPY deploy/cslam/mesh_endpoints.json /app/deploy/cslam/mesh_endpoints.json
 RUN pip3 install --break-system-packages --no-cache-dir -e /app/adapters/protocol
 RUN ln -s /app/configs /app/study
 COPY deploy/docker/sim-entrypoint.sh /usr/local/bin/sim-entrypoint.sh
@@ -77,6 +125,7 @@ RUN chmod +x /usr/local/bin/sim-entrypoint.sh \
 # Symlink-install keeps launch-file REPO = parents[4] pointing at /app.
 WORKDIR /app/swarmdeck_ros
 RUN . /opt/ros/jazzy/setup.sh \
+    && . /opt/swarmdeck-cslam-msgs/setup.sh \
     && colcon build --symlink-install --packages-select \
          swarmdeck_description swarmdeck_sim swarmdeck_nav swarmdeck_bringup
 

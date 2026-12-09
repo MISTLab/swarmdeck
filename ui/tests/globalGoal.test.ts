@@ -80,3 +80,42 @@ test('the goal is posted with the displayed solution order and component id', as
   });
   assert.equal((posted[1].body as { explore_if_unknown: boolean }).explore_if_unknown, true);
 });
+
+test('an explore-here goal is the usual goal request with a flag', async () => {
+  const calls: { url: string; body?: unknown }[] = [];
+  const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    calls.push({ url, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+    const json = url.endsWith('/components')
+      ? { active_session_id: 'mission-1' }
+      : url.includes('/goal')
+        ? { ok: true }
+        : {
+            session_id: 'mission-1',
+            solution_order: [42, 0],
+            robots: [
+              {
+                robot_id: 'robot_4',
+                pose: { x: 0, y: 0, z: 1.3, yaw: 0 },
+                T_component_navigation: [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
+              }
+            ]
+          };
+    return new Response(JSON.stringify(json), { status: 200 });
+  }) as typeof fetch;
+  const original = globalThis.fetch;
+  globalThis.fetch = fetchImpl;
+  try {
+    await postGlobalRasterGoal('robot_4', 'component:abc', { x: 3, y: 4 }, fetchImpl, false, true);
+    await postGlobalRasterGoal('robot_4', 'component:abc', { x: 3, y: 4 }, fetchImpl, false);
+  } finally {
+    globalThis.fetch = original;
+  }
+  const posted = calls
+    .filter((call) => call.url.endsWith('/goal'))
+    .map((call) => call.body as Record<string, unknown>);
+  assert.equal(posted[0].explore_here, true);
+  // A 2D click has no surface: the drone flies level, at its own height.
+  assert.equal((posted[0].goal as { z: number }).z, 1.3);
+  assert.equal('explore_here' in posted[1], false);
+});

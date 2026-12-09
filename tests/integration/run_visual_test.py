@@ -39,8 +39,8 @@ REPO = Path(__file__).resolve().parents[2]
 SIM = REPO / "swarmdeck_ros" / "src" / "swarmdeck_sim"
 SCENARIO = SIM / "scenario"
 
-OBSERVATION_MAGIC = b"SDB2"
-COMMAND_MAGIC = b"SDCMD"
+OBSERVATION_MAGIC = b"SDB4"
+COMMAND_MAGIC = b"SDCM2"
 LIDAR_READING = 19  # range f32, x f32, y f32, z f32, ring u16, hit u8
 
 
@@ -156,13 +156,23 @@ def capture(sock_path: str, ticks: int):
                     depths[rid] = np.frombuffer(
                         recv_exact(client, w * h * 4), dtype=np.float32
                     ).reshape((h, w))
+            if struct.unpack("<B", recv_exact(client, 1))[0]:  # flight
+                recv_exact(client, 2)
+
+        # SDB4 appends connectivity after all sensor blocks. The visual test
+        # does not consume routes, but must drain the trailer before replying.
+        _mesh_tick, mesh_length = struct.unpack("<II", recv_exact(client, 8))
+        if not 0 < mesh_length <= 1024 * 1024:
+            raise ValueError("invalid mesh JSON length")
+        recv_exact(client, mesh_length)
 
         # Drive gently so the frames are not all of the spawn pose.
         out = bytearray(COMMAND_MAGIC + struct.pack("<II", tick, len(ids)))
         for rid in ids:
             b = rid.encode()
             out += struct.pack("<B", len(b)) + b
-            out += struct.pack("<ffB", 0.30, 0.15, 0)
+            # Velocity, no teleport, no flight command.
+            out += struct.pack("<ffBB", 0.30, 0.15, 0, 0)
         out += struct.pack("<B", 0)
         client.sendall(out)
 

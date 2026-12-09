@@ -1,0 +1,31 @@
+{
+  "description": "Shared cases for cslam/mesh_topics.h and cslam/mesh_topics.py. A null expected value means the call must raise.",
+  "publish": [
+    {"local_robot": 0, "logical_topic": "/cslam/inter_robot_loop_closure", "enabled": false, "expected": "/cslam/inter_robot_loop_closure"},
+    {"local_robot": 2, "logical_topic": "cslam/heartbeat", "enabled": false, "expected": "cslam/heartbeat"},
+    {"local_robot": 3, "logical_topic": "/r1/cslam/get_pose_graph", "enabled": false, "expected": "/r1/cslam/get_pose_graph"},
+    {"local_robot": 0, "logical_topic": "/cslam/inter_robot_loop_closure", "enabled": true, "expected": "/swarmdeck/mesh/tx/robot_0/cslam_inter_robot_loop_closure"},
+    {"local_robot": 2, "logical_topic": "cslam/heartbeat", "enabled": true, "expected": "/swarmdeck/mesh/tx/robot_2/r2_cslam_heartbeat"},
+    {"local_robot": 3, "logical_topic": "/r1/cslam/get_pose_graph", "enabled": true, "expected": "/swarmdeck/mesh/tx/robot_3/r1_cslam_get_pose_graph"},
+    {"local_robot": 4, "logical_topic": "/r4/cslam/optimized_estimates", "enabled": true, "expected": "/swarmdeck/mesh/tx/robot_4/r4_cslam_optimized_estimates"},
+    {"local_robot": 10, "logical_topic": "/cslam/global_descriptors", "enabled": true, "expected": "/swarmdeck/mesh/tx/robot_10/cslam_global_descriptors"},
+    {"local_robot": -1, "logical_topic": "/cslam/pose_graph", "enabled": true, "expected": null},
+    {"local_robot": 0, "logical_topic": "/", "enabled": true, "expected": null},
+    {"local_robot": 0, "logical_topic": "", "enabled": true, "expected": null}
+  ],
+  "receive": [
+    {"local_robot": 1, "source_robot": 0, "logical_topic": "/cslam/pose_graph", "enabled": false, "expected": "/cslam/pose_graph"},
+    {"local_robot": 1, "source_robot": 3, "logical_topic": "cslam/get_pose_graph", "enabled": false, "expected": "cslam/get_pose_graph"},
+    {"local_robot": 1, "source_robot": 0, "logical_topic": "/cslam/pose_graph", "enabled": true, "expected": "/swarmdeck/mesh/rx/robot_1/robot_0/cslam_pose_graph"},
+    {"local_robot": 1, "source_robot": 3, "logical_topic": "cslam/get_pose_graph", "enabled": true, "expected": "/swarmdeck/mesh/rx/robot_1/robot_3/r1_cslam_get_pose_graph"},
+    {"local_robot": 1, "source_robot": 1, "logical_topic": "cslam/optimized_estimates", "enabled": true, "expected": "/swarmdeck/mesh/rx/robot_1/robot_1/r1_cslam_optimized_estimates"},
+    {"local_robot": 0, "source_robot": 2, "logical_topic": "/r2/cslam/heartbeat", "enabled": true, "expected": "/swarmdeck/mesh/rx/robot_0/robot_2/r2_cslam_heartbeat"},
+    {"local_robot": 0, "source_robot": -1, "logical_topic": "/cslam/pose_graph", "enabled": true, "expected": null}
+  ],
+  "sources": [
+    {"local_robot": 2, "robot_count": 4, "enabled": false, "expected": [2]},
+    {"local_robot": 2, "robot_count": 4, "enabled": true, "expected": [0, 1, 2, 3]},
+    {"local_robot": 0, "robot_count": 1, "enabled": true, "expected": [0]},
+    {"local_robot": 4, "robot_count": 4, "enabled": true, "expected": null}
+  ]
+}

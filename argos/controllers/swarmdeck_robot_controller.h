@@ -18,6 +18,7 @@
 
 namespace argos {
    class CCI_DifferentialSteeringActuator;
+   class CCI_DroneFlightSystemActuator;
    class CCI_DifferentialSteeringSensor;
    class CCI_PositioningSensor;
    class CCI_PhotorealisticLidarSensor;
@@ -42,6 +43,13 @@ public:
 
    /** Set target velocity from cmd_vel */
    void SetVelocity(Real f_linear_m_s, Real f_angular_rad_s);
+
+   /** True for a drone: it declares the drone_flight_system actuator */
+   bool HasFlightSystem() const { return m_pcFlight != nullptr; }
+
+   /** The drone's target in its home frame and whether its motors run.
+    *  Until the first call it holds where it is, disarmed. */
+   void SetFlightCommand(const CVector3& c_home_target, Real f_home_yaw, bool b_armed);
 
    /** Get robot namespace / ID */
    const std::string& GetRobotId() const { return m_strRobotId; }
@@ -73,6 +81,12 @@ private:
    CCI_PhotorealisticCameraSensor*   m_pcCamera = nullptr;
    CCI_IMUSensor*                    m_pcIMU = nullptr;
    CCI_OdometrySensor*               m_pcOdometry = nullptr;
+
+   CCI_DroneFlightSystemActuator* m_pcFlight = nullptr;
+   CVector3 m_cFlightTarget;
+   Real m_fFlightYaw = 0.0;
+   bool m_bArmed = false;
+   bool m_bHaveFlightCommand = false;
 
    std::string m_strRobotId = "robot_0";
    Real m_fTrackGauge = 0.58;       // Track gauge / wheel separation in metres

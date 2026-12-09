@@ -23,7 +23,7 @@ if str(NODES_DIR) not in sys.path:
     sys.path.insert(0, str(NODES_DIR))
 
 import swarmdeck_argos_bridge as bridge
-from spawn_fleet import LIDAR_PROFILES, ROBOT_PROFILES
+from spawn_fleet import GROUND_PROFILES, LIDAR_PROFILES, ROBOT_PROFILES
 
 LEVEL = (0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0) + (0.0,) * 6
 AHEAD = int(np.floor((0.0 - bridge.SCAN_ANGLE_MIN) * bridge.INV_ANGLE_INC))
@@ -79,7 +79,7 @@ def forward_rays(platform, terrain_depth):
     return hits(points)
 
 
-@pytest.mark.parametrize("platform", sorted(ROBOT_PROFILES))
+@pytest.mark.parametrize("platform", sorted(GROUND_PROFILES))
 def test_a_five_metre_ledge_ahead_is_an_obstacle(platform):
     """The floor ends 0.6 m ahead of base_link and continues 5 m lower."""
     cloud = forward_rays(platform, lambda x: 0.0 if x <= 0.6 else 5.0)
@@ -94,7 +94,7 @@ def test_a_five_metre_ledge_ahead_is_an_obstacle(platform):
     assert ranges[AHEAD] == pytest.approx(steepest, abs=0.02)
 
 
-@pytest.mark.parametrize("platform", sorted(ROBOT_PROFILES))
+@pytest.mark.parametrize("platform", sorted(GROUND_PROFILES))
 def test_a_return_one_metre_below_at_three_metres_is_an_obstacle(platform):
     spec = bridge.proximity_spec(platform)
     height = spec["lidar_z"] + spec["base_height"]
@@ -107,7 +107,7 @@ def test_a_return_one_metre_below_at_three_metres_is_an_obstacle(platform):
 
 
 @pytest.mark.parametrize("slope_deg", [16.0, 17.0, 18.0])
-@pytest.mark.parametrize("platform", sorted(ROBOT_PROFILES))
+@pytest.mark.parametrize("platform", sorted(GROUND_PROFILES))
 def test_a_down_ramp_up_to_the_slope_limit_stays_clear(platform, slope_deg):
     """A down-ramp starting under the robot's nose, seen from the level."""
     grade = math.tan(math.radians(slope_deg))
@@ -119,7 +119,7 @@ def test_a_down_ramp_up_to_the_slope_limit_stays_clear(platform, slope_deg):
 def test_a_level_floor_and_walls_project_byte_identically():
     """Scans without drop-offs publish exactly what they did before."""
     rng = np.random.default_rng(20260923)
-    for platform in sorted(ROBOT_PROFILES):
+    for platform in sorted(GROUND_PROFILES):
         spec = bridge.proximity_spec(platform)
         height = spec["lidar_z"] + spec["base_height"]
         floor = forward_rays(platform, lambda x: 0.0)

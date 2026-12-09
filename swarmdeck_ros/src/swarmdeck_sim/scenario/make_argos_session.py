@@ -58,10 +58,13 @@ sys.path.insert(0, str(HERE))
 
 from indoor_geometry import place_targets  # noqa: E402
 from make_argos_world import collision_path, target_classes  # noqa: E402
+from mesh_config import mesh_config  # noqa: E402
 from spawn_fleet import (  # noqa: E402
+    MAX_FLEET_ROBOTS,
     lidar_spec,
     odometry_spec,
     odometry_types,
+    robot_lidar_spec,
     robot_spec,
     robot_types,
 )
@@ -147,6 +150,12 @@ CAMERA_RESOLUTION = tuple(
     int(v) for v in os.environ.get("SWARMDECK_CAMERA_RESOLUTION", "320,240").split(",")
 )
 CAMERA_FOV_DEG = 60.0
+# What the camera renders: "rgb,depth" (the default), "rgb", or "none" for no
+# camera at all. Nothing that plans reads the camera (the planners take the
+# lidar): RGB is the dashboard video and the detector's input, depth places a
+# detection or a camera click. A trial that uses neither can drop them.
+# SWARMDECK_CAMERA_MODALITIES=none
+CAMERA_MODALITIES = os.environ.get("SWARMDECK_CAMERA_MODALITIES", "rgb,depth")
 
 # Ultra-Fusion's lidar-inertial modes register on the vertical structure of the
 # cloud. A planar scan has none, so a fleet configured with one produces an
@@ -178,8 +187,35 @@ def _fmt(value: float) -> str:
     return f"{value:.4f}".rstrip("0").rstrip(".") or "0"
 
 
+def _exact(value: float) -> str:
+    """Round-trip precision, for scalars a 4-decimal _fmt could zero or move."""
+    text = repr(float(value))
+    return text[:-2] if text.endswith(".0") else text
+
+
 def _vec(*values: float) -> str:
     return ",".join(_fmt(v) for v in values)
+
+
+# simulation.odometry_drift_percent -> the drift sensor's orientation_drift
+# (radians of heading noise per metre moved in a tick, drawn every tick). The
+# heading then wanders as a random walk of variance orientation_drift^2 * d
+# per metre, d the metres moved in a tick, and on a straight drive of length
+# L the position error has standard deviation
+# orientation_drift * sqrt(d / 3) * L^1.5. The key states that error as a
+# percentage of L at L = 400 m for a robot moving 0.7 m/s (d = 0.007 m), the
+# ground robots' speed while moving in the fleet runs. Measured on the
+# installed sensor (deploy/patches/argos/odometry_replay.cpp) in
+# docs/operations/known-issues.md.
+ODOMETRY_DRIFT_REFERENCE_M = 400.0
+ODOMETRY_DRIFT_REFERENCE_STEP_M = 0.7 / TICKS_PER_SECOND
+
+
+def odometry_orientation_drift(percent: float) -> float:
+    """The sensor's ``orientation_drift`` for ``simulation.odometry_drift_percent``."""
+    return (percent / 100.0) * math.sqrt(
+        3.0 / (ODOMETRY_DRIFT_REFERENCE_STEP_M * ODOMETRY_DRIFT_REFERENCE_M)
+    )
 
 
 def _divider(hz: float) -> int:
@@ -195,6 +231,7 @@ def controller_block(
     indent: str = "    ",
     *,
     parked_lidar_divider: int = 0,
+    odometry_drift_percent: float = 0.0,
 ) -> list[str]:
     """One robot's controller, with its sensors mounted from `RobotSpec`.
 
@@ -221,6 +258,10 @@ def controller_block(
         )
     else:
         odometry_attrs = f'implementation="{spec_obj.implementation}"'
+        if spec_obj.implementation == "drift" and odometry_drift_percent > 0:
+            # Without the attribute the sensor dead-reckons the true motion.
+            drift = odometry_orientation_drift(odometry_drift_percent)
+            odometry_attrs += f' orientation_drift="{drift:.6g}"'
     lidar_z = spec.base_height + spec.lidar_z
     camera_z = spec.base_height + spec.camera_z
     vfov_deg = math.degrees(lidar.vfov)
@@ -232,11 +273,32 @@ def controller_block(
     face_height = max(
         192, math.ceil(face_width * math.sqrt(2.0) * math.tan(lidar.vfov)) + 1
     )
+    if spec.flight is not None:
+        # The drone flies through its flight system (a PX4-offboard-shaped
+        # actuator) and has no wheels to encode.
+        drive_actuators = [
+            f'{indent}    <drone_flight_system implementation="default" />',
+        ]
+        drive_sensors = [
+            f'{indent}    <drone_flight_system implementation="default" />',
+        ]
+    else:
+        drive_actuators = [
+            f'{indent}    <differential_steering implementation="default" />',
+        ]
+        drive_sensors = [
+            # The encoder noise is what makes wheel odometry worth fusing
+            # rather than trusting. The medium dead-reckons Ultra-Fusion's
+            # wheel channel from the covered distances this reports.
+            f'{indent}    <differential_steering implementation="default"',
+            f'{indent}                           vel_noise_range="-0.2:0.2"',
+            f'{indent}                           dist_noise_range="-0.02:0.02" />',
+        ]
     lines = [
         f'{indent}<swarmdeck_robot_controller id={_attr(rid + "_ctrl")}',
         f"{indent}    library={_attr(LIBRARY)}>",
         f"{indent}  <actuators>",
-        f'{indent}    <differential_steering implementation="default" />',
+        *drive_actuators,
         f"{indent}  </actuators>",
         f"{indent}  <sensors>",
         f'{indent}    <positioning implementation="default" />',
@@ -262,24 +324,25 @@ def controller_block(
             else []
         ),
         f"{indent}                          framerate_divider={_attr(_divider(lidar.rate))} />",
-        f'{indent}    <photorealistic_camera implementation="default" medium="pr"',
-        f'{indent}                           anchor="origin"',
-        f"{indent}                           position={_attr(_vec(spec.camera_x, 0.0, camera_z))}",
-        f'{indent}                           orientation="0,0,0"',
-        f"{indent}                           resolution={_attr(_vec(*CAMERA_RESOLUTION))}",
-        f"{indent}                           fov={_attr(_fmt(CAMERA_FOV_DEG))}",
-        f'{indent}                           near="0.05" far="40"',
-        f'{indent}                           modalities="rgb,depth"',
-        f"{indent}                           framerate_divider={_attr(_divider(CAMERA_HZ))} />",
+        *(
+            [
+                f'{indent}    <photorealistic_camera implementation="default" medium="pr"',
+                f'{indent}                           anchor="origin"',
+                f"{indent}                           position={_attr(_vec(spec.camera_x, 0.0, camera_z))}",
+                f'{indent}                           orientation="0,0,0"',
+                f"{indent}                           resolution={_attr(_vec(*CAMERA_RESOLUTION))}",
+                f"{indent}                           fov={_attr(_fmt(CAMERA_FOV_DEG))}",
+                f'{indent}                           near="0.05" far="40"',
+                f"{indent}                           modalities={_attr(CAMERA_MODALITIES)}",
+                f"{indent}                           framerate_divider={_attr(_divider(CAMERA_HZ))} />",
+            ]
+            if CAMERA_MODALITIES != "none"
+            else []
+        ),
         f'{indent}    <imu implementation="default"',
         f'{indent}         gyro_noise_std_dev="0.002" accel_noise_std_dev="0.02"',
         f'{indent}         gyro_bias_walk_std_dev="0.0002" accel_bias_walk_std_dev="0.002" />',
-        # The encoder noise is what makes wheel odometry worth fusing rather
-        # than trusting. The medium dead-reckons Ultra-Fusion's wheel channel
-        # from the covered distances this reports.
-        f'{indent}    <differential_steering implementation="default"',
-        f'{indent}                           vel_noise_range="-0.2:0.2"',
-        f'{indent}                           dist_noise_range="-0.02:0.02" />',
+        *drive_sensors,
         # The pose the whole ROS stack navigates on. See the module docstring.
         f"{indent}    <odometry {odometry_attrs} />",
         f"{indent}  </sensors>",
@@ -346,7 +409,7 @@ def generate_argos_xml(
     cfg = yaml.safe_load(config_path.read_text())
     fleet_cfg = cfg.get("fleet", {}) or {}
     count = int(fleet_cfg.get("robot_count", 4)) if robot_count is None else robot_count
-    count = max(1, min(count, 5))
+    count = max(1, min(count, MAX_FLEET_ROBOTS))
     prefix = fleet_cfg.get("robot_prefix", "robot_")
     seed = int(cfg.get("seed", 20260801))
     starts = (cfg.get("map", {}) or {}).get("start_poses", {}) or {}
@@ -360,6 +423,11 @@ def generate_argos_xml(
         world_name(cfg)
     )
 
+    if CAMERA_MODALITIES not in ("rgb,depth", "rgb", "none"):
+        raise ValueError(
+            'SWARMDECK_CAMERA_MODALITIES must be "rgb,depth", "rgb" or "none", '
+            f"not {CAMERA_MODALITIES!r}"
+        )
     lidar = lidar_spec(fleet_cfg)
     if (
         not math.isfinite(lidar.rate)
@@ -383,7 +451,12 @@ def generate_argos_xml(
     simulation = cfg.get("simulation", {})
     if not isinstance(simulation, Mapping):
         raise ValueError("simulation must be a mapping")
-    unknown = set(simulation) - {"realtime_factor", "parked_lidar_rate"}
+    unknown = set(simulation) - {
+        "realtime_factor",
+        "parked_lidar_rate",
+        "mesh",
+        "odometry_drift_percent",
+    }
     if unknown:
         raise ValueError(f"unknown simulation keys: {sorted(map(str, unknown))}")
     realtime_factor = simulation.get("realtime_factor", 1)
@@ -394,6 +467,13 @@ def generate_argos_xml(
         or realtime_factor < 0
     ):
         raise ValueError("simulation.realtime_factor must be finite and nonnegative")
+    odometry_drift_percent = simulation.get("odometry_drift_percent", 0)
+    if (
+        isinstance(odometry_drift_percent, bool)
+        or not isinstance(odometry_drift_percent, (int, float))
+        or not 0 <= odometry_drift_percent <= 5
+    ):
+        raise ValueError("simulation.odometry_drift_percent must be between 0 and 5")
     parked_rate = simulation.get("parked_lidar_rate")
     parked_divider = 0
     if parked_rate is not None:
@@ -450,14 +530,32 @@ def generate_argos_xml(
     ]
 
     for rid, profile, odom_s in zip(robot_ids, types, odom_specs):
+        spec = robot_spec(profile)
+        if spec.flight is not None and odom_s.name != "drift":
+            # The drone has no wheels for fast_livo2, ekf or native, and the
+            # drone scout design runs it on the simulator's drift odometry only.
+            raise ValueError(
+                f"{rid} is a {profile}, which flies on drift odometry only, not "
+                f"{odom_s.name}. Set fleet.odometry_types.{rid}: drift in the "
+                "session config."
+            )
+        robot_lidar = robot_lidar_spec(fleet_cfg, spec)
+        if robot_lidar.rings < MIN_LIDAR_RINGS or not math.isclose(
+            _divider(robot_lidar.rate) * robot_lidar.rate, TICKS_PER_SECOND
+        ):
+            raise ValueError(
+                f"{rid}'s lidar must have at least {MIN_LIDAR_RINGS} rings and "
+                "a rate that divides the 100 Hz tick"
+            )
         lines.extend(
             controller_block(
                 rid,
                 profile,
-                robot_spec(profile),
-                lidar,
+                spec,
+                robot_lidar,
                 odom_s,
                 parked_lidar_divider=parked_divider,
+                odometry_drift_percent=odometry_drift_percent,
             )
         )
 
@@ -577,6 +675,7 @@ def generate_argos_xml(
             )
 
     lines.append("")
+    spawn_positions: dict[str, dict] = {}
     for i, (rid, profile) in enumerate(zip(robot_ids, types)):
         entity = profile
         pose = starts.get(rid)
@@ -592,12 +691,26 @@ def generate_argos_xml(
             yaw_deg = math.degrees(float(pose.get("yaw", 0.0)))
         # Mesh worlds have uneven ground. Honour explicit spawn clearance.
         z = float((pose or {}).get("z", 0.15 if world is not None else 0.02))
+        spawn_positions[rid] = {"x": x, "y": y, "z": z}
+        flight = robot_spec(profile).flight
         lines.extend(
             [
                 f"    <{entity} id={_attr(rid)}>",
                 f"      <body position={_attr(_vec(x, y, z))} "
                 f"orientation={_attr(_vec(yaw_deg, 0.0, 0.0))} />",
                 f'      <controller config={_attr(rid + "_ctrl")} />',
+                *(
+                    # Motors off until the adapter arms it: a landed drone
+                    # rests on the ground and draws no battery.
+                    [
+                        f"      <flight_system max_xy_velocity="
+                        f"{_attr(_fmt(flight.sim_velocity_limit_mps))} "
+                        f"max_tilt={_attr(_fmt(flight.sim_max_tilt_rad))} "
+                        'armed="false" />'
+                    ]
+                    if flight is not None
+                    else []
+                ),
                 f"    </{entity}>",
             ]
         )
@@ -614,6 +727,23 @@ def generate_argos_xml(
             "  </physics_engines>",
             "",
             "  <media>",
+        ]
+    )
+
+    mesh = mesh_config(cfg, spawn_positions)
+    lines.extend(
+        [
+            "    <!-- The robot mesh (design spec 9.1): routes between every pair of robots",
+            "         and the base station, recomputed every tick. No `library`:",
+            "         ARGoS ignores it on media; the controllers and the loop",
+            "         function above load the module that registers it. -->",
+            f'    <mesh_medium id="mesh" robots={_attr(",".join(robot_ids))}',
+            f"                 range_m={_attr(_exact(mesh['range_m']))}"
+            f" unlimited={_attr(str(mesh['unlimited']).lower())}"
+            f" cap_bandwidth={_attr(str(mesh['cap_bandwidth']).lower())}",
+            f"                 base_id={_attr(mesh['base_station']['id'])}"
+            f" base_position={_attr(_vec(*mesh['base_station']['position']))} />",
+            "",
         ]
     )
 

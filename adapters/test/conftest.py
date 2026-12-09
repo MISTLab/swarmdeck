@@ -95,7 +95,9 @@ def sim_module():
         yield importlib.import_module("adapter_sim")
     finally:
         sys.path.remove(str(REPO / "adapters" / "adapter_sim"))
-        for name in ("adapter_sim", "sim_cslam"):
+        # drone_bridge subclasses adapter_sim.RobotBridge (possibly a test's
+        # stand-in for it), so it goes with the module it was built on.
+        for name in ("adapter_sim", "sim_cslam", "drone_bridge"):
             sys.modules.pop(name, None)
         for name, value in saved.items():
             if value is None:

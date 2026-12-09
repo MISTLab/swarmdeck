@@ -44,6 +44,54 @@ def ping_to_rssi_dbm(quality_pct: float) -> float:
     return round(-90.0 + q * 0.4, 1)
 
 
+def mesh_network_quality(
+    snapshot: dict | None,
+    robot_id: str,
+    sim_s: float,
+    wall_s: float,
+    received_wall_s: float,
+) -> dict:
+    """A simulated robot's link quality from its mesh route to the base station.
+
+    ``snapshot`` is the latest ``/swarmdeck/mesh_connectivity`` snapshot,
+    received at ``received_wall_s``. The route rate scales to quality against
+    the 300 Mbps close-range link; nothing is probed. Both an unreachable
+    route (``reason="disconnected"``) and no current route, because the
+    snapshot or its route is missing or stale (``reason="stale"``, see
+    ``fresh_route``), are 0 % quality. Without a current route the rate is
+    unknown: ``rate_mbps``, ``epoch`` and ``tick`` are None.
+    """
+    # Imported here: hardware adapters import this module and never the mesh.
+    from adapters.mesh_transport import BASE_STATION_ID, fresh_route
+
+    route = fresh_route(
+        snapshot, robot_id, BASE_STATION_ID, sim_s, wall_s, received_wall_s
+    )
+    fresh = route is not None
+    connected = (
+        route is not None
+        and route.get("reachable") is True
+        and type(route.get("hops")) is int
+        and type(route.get("rate_mbps")) in (int, float)
+        and math.isfinite(route["rate_mbps"])
+        and route["rate_mbps"] > 0
+    )
+    rate = float(route["rate_mbps"]) if connected else None
+    quality_pct = 100.0 * min(rate / 300.0, 1.0) if connected else 0.0
+    return {
+        "interface": "mesh",
+        "quality_pct": quality_pct,
+        "rssi_dbm": ping_to_rssi_dbm(quality_pct),
+        "connected_to_base": connected,
+        "hops": route["hops"] if connected else None,
+        "rate_mbps": rate if connected else (0.0 if fresh else None),
+        "reason": None if connected else ("disconnected" if fresh else "stale"),
+        "source": "mesh_medium",
+        "epoch": snapshot["epoch"] if fresh else None,
+        "tick": snapshot["tick"] if fresh else None,
+    }
+
+
 def probe_ping_latency(
     host: str, port: int | None = None, timeout_s: float = 0.25
 ) -> float | None:

@@ -20,8 +20,10 @@ from fastapi.responses import JSONResponse
 
 
 from . import state
+from .command_outcomes import observe_http
 
 
+@observe_http("drive")
 async def post_robot_drive(robot_id: str, request: Request) -> Any:
     try:
         body = await request.json()
@@ -51,15 +53,6 @@ async def post_robot_drive(robot_id: str, request: Request) -> Any:
         )
 
     robot.goal = None
-    state.events.log(
-        "agent_drive",
-        {
-            "robot_id": robot_id,
-            "linear": linear,
-            "angular": angular,
-            "duration": duration,
-        },
-    )
 
     if duration > 0.0 and (linear != 0.0 or angular != 0.0):
 
@@ -82,6 +75,7 @@ async def post_robot_drive(robot_id: str, request: Request) -> Any:
     }
 
 
+@observe_http("plan_objective")
 async def post_robot_goal(robot_id: str, request: Request) -> Any:
     try:
         body = await request.json()
@@ -169,14 +163,14 @@ WALL_CLEARANCE_M = 0.2
 WALL_GOAL_MIN_DISTANCE_M = 0.5
 
 
+@observe_http("plan_objective")
 async def post_robot_camera_goal(robot_id: str, request: Request) -> Any:
-    """Send the robot to the ground point under a click on its camera view.
+    """Send the robot to a goal under a click on its camera view.
 
     `u` and `v` are the click as fractions of the video frame (letterbox
-    removed). The robot projects the click through its depth camera; the goal
-    is that point on the navigation ground (no `z`, so the planner uses the
-    robot's own altitude), heading from the robot toward it, and then follows
-    the same rules as /api/robot/{id}/goal.
+    removed). The robot projects the click through its depth camera. Ground
+    robots use the navigation ground (no `z`); drones use a 3D goal above a
+    surface or backed off from a wall. Both follow /api/robot/{id}/goal rules.
     """
     try:
         body = await request.json()
@@ -228,7 +222,15 @@ async def post_robot_camera_goal(robot_id: str, request: Request) -> Any:
     if robot is None:
         # Discarded while its answer was awaited.
         return JSONResponse({"error": f"Robot '{robot_id}' not found"}, status_code=404)
-    goal = camera_goal(point, robot.pose, footprint_half_diagonal(robot))
+    if state.registry.can(robot_id, "flight"):
+        goal, reason = drone_camera_goal(point)
+        if goal is None:
+            return JSONResponse(
+                {"error": drone_camera_refusal(reason, point), "reason": reason},
+                status_code=422,
+            )
+    else:
+        goal = camera_goal(point, robot.pose, footprint_half_diagonal(robot))
     if goal is None:
         return JSONResponse({"error": WALL_AT_CLICK, "reason": "wall"}, status_code=422)
     return await send_navigation_goal(
@@ -281,6 +283,55 @@ def camera_goal(
     return {"x": x, "y": y, "yaw": yaw}
 
 
+DRONE_CAMERA_REFUSALS = {
+    "no_height": "No height at the click",
+    "too_close": "Too close to what you clicked",
+    "no_safe_height": "No safe height there",
+    # The adapter's flight state: landed, or busy taking off, landing or
+    # flying home (its own words in `camera_goal_refusal`).
+    "not_flying": "Landed: take off first",
+    "busy": "The drone is busy",
+}
+
+
+def drone_camera_refusal(reason: str, point: dict[str, Any]) -> str:
+    """The operator's message for a refused drone camera goal."""
+    text = point.get("camera_goal_refusal")
+    if reason == "busy" and isinstance(text, str) and text.strip():
+        text = text.strip()
+        return text[0].upper() + text[1:]
+    return DRONE_CAMERA_REFUSALS[reason]
+
+
+def drone_camera_goal(
+    point: dict[str, Any],
+) -> tuple[dict[str, float] | None, str | None]:
+    """Validate the adapter's map-qualified goal, never recompute its position.
+
+    Only the adapter can classify the surface and sample the height band and
+    ceiling at the backed-off XY. Old adapters without that answer fail closed.
+    The flight state outranks the geometry: a landed or busy drone says so.
+    """
+    if point.get("camera_goal_reason") in ("not_flying", "busy"):
+        return None, point["camera_goal_reason"]
+    try:
+        if not math.isfinite(float(point["z"])):
+            return None, "no_height"
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None, "no_height"
+    if point.get("camera_goal_reason") == "too_close":
+        return None, "too_close"
+    if point.get("camera_goal_reason"):
+        return None, "no_safe_height"
+    try:
+        goal = {key: float(point["camera_goal"][key]) for key in ("x", "y", "z", "yaw")}
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None, "no_safe_height"
+    if not all(math.isfinite(v) for v in goal.values()):
+        return None, "no_safe_height"
+    return goal, None
+
+
 async def post_robot_cancel(robot_id: str) -> Any:
     robot = state.registry.robots.get(robot_id)
     if not robot:
@@ -313,13 +364,16 @@ async def post_robot_stop(robot_id: str) -> Any:
 
     undelivered = []
     for rid in targets:
-        delivered = await state.send_stop(
-            rid,
-            [
+        if state.registry.can(rid, "flight"):
+            # A drone's cancel does not end a return home or a landing; its
+            # stop hovers it in place, as Stop All does (drone scout §4).
+            messages = [{"type": "stop", **state.stamps()}]
+        else:
+            messages = [
                 {"type": "cancel_goal", **state.stamps()},
                 {"type": "drive", "linear": 0.0, "angular": 0.0, **state.stamps()},
-            ],
-        )
+            ]
+        delivered = await state.send_stop(rid, messages)
         if not delivered:
             undelivered.append(rid)
         r = state.registry.robots.get(rid)

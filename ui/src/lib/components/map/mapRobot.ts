@@ -5,6 +5,7 @@ export type RoutePoint = { x: number; y: number; z?: number };
 /** A robot as the 2D canvas and the 3D scene draw it. */
 export interface MapRobot {
   robot_id: string;
+  pad_exclusions?: RobotState['pad_exclusions'];
   robot_type?: string;
   pose: { x: number; y: number; z?: number; yaw: number };
   planned_path?: RoutePoint[];
@@ -15,6 +16,8 @@ export interface MapRobot {
   goal?: RoutePoint | null;
   nav_status?: RobotState['nav_status'];
   mode?: RobotState['mode'];
+  /** A drone's flight telemetry: its marker is drawn at its own height. */
+  flight?: RobotState['flight'];
 }
 
 /** A robot shows its route and goal while navigating: an active goal, nav mode, or any goal. */

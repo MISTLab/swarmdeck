@@ -2,6 +2,7 @@ import base64
 import zlib
 
 import numpy as np
+import pytest
 
 from swarmdeck_server.mapsvc.network_grid import NO_DATA, NetworkGridAccumulator
 from swarmdeck_server.mapsvc.service import MapService
@@ -91,3 +92,38 @@ def test_network_grid_adapts_to_changed_quality_when_stationary():
 
     # Within 25 samples it should have updated significantly towards 20%
     assert grid.quality_grid()[gy, gx] <= 35
+
+
+def test_network_grid_accepts_mesh_quality_unchanged():
+    from adapters.network_quality import mesh_network_quality
+
+    snapshot = {
+        "version": 1,
+        "epoch": 1,
+        "tick": 10,
+        "sim_s": 1.0,
+        "unlimited": False,
+        "cap_bandwidth": True,
+        "routes": [
+            {
+                "source": "robot_1",
+                "destination": "base_station",
+                "reachable": True,
+                "hops": 2,
+                "rate_mbps": 30.8,
+            }
+        ],
+    }
+    relayed = mesh_network_quality(snapshot, "robot_1", 1.0, 1.0, 1.0)
+    missing = mesh_network_quality(None, "robot_1", 1.0, 1.0, 1.0)
+    assert relayed["quality_pct"] == pytest.approx(10.2667, abs=1e-3)
+    assert missing["quality_pct"] == 0.0
+
+    grid = NetworkGridAccumulator(0.0, 0.0, resolution=0.5, size_m=4.0, radius_m=0.6)
+    gx = int((0.0 - grid.meta.origin_x) / grid.meta.resolution)
+    gy = int((0.0 - grid.meta.origin_y) / grid.meta.resolution)
+    assert grid.integrate(0.0, 0.0, relayed["quality_pct"])
+    first = int(grid.quality_grid()[gy, gx])
+    assert first == 10
+    assert grid.integrate(0.0, 0.0, missing["quality_pct"])
+    assert int(grid.quality_grid()[gy, gx]) < first

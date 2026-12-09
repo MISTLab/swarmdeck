@@ -9,15 +9,30 @@ that end to end, on the Docker host of the simulation:
    one), passing ``SWARMDECK_MGG_TOUR`` / ``SWARMDECK_MGG_FLEET`` through;
 2. starts ``tools/sim_trial_recorder.py`` in the simulation container
    (ground truth at up to 10 Hz simulated, and the simulation clock);
-3. waits until every adapter is online, navigation-ready and can explore;
-4. sends Explore for the fleet, exactly as the dashboard does;
+3. waits until every adapter is online, navigation-ready and can explore,
+   then records every robot's ``/api/fleet`` state once a second to
+   ``robot_states.jsonl`` (``scripts/drone_run_report.py judge`` reads it);
+4. takes off every drone (the ``flight`` capability) and waits until it is
+   flying; with ``--drive-to X,Y,YAW`` (a single-robot scenario; repeat it for
+   a route of poses, driven in order) sends the robot a Navigate goal to that
+   world pose and waits until its navigation ends (``start.json``
+   ``drive_in``); then sends Explore for the fleet,
+   exactly as the dashboard does. The run's time starts at the Explore;
 5. every 60 simulated seconds, copies each robot's planner grid read-only
    (``tools/sim_trial_metrics.py snapshot`` in a throwaway mapping container)
    together with the fleet state;
 6. after ``--minutes`` simulated minutes, stops exploration, takes the final
-   snapshot, saves the peer-map volume (``.staging`` excluded), every
-   container's log and ``mgg.log``;
-7. tears the stack down (unless ``--keep-stack``) and writes ``metrics.json``.
+   snapshot and requests the archival maps;
+7. with ``--home SECONDS``, the Home phase, apart from the exploration
+   window: sends every robot the dashboard's Return Home and waits until
+   each is back within 1 m of where it stood parked (a drone landed there),
+   or every ground robot still away has ended its navigation (succeeded or
+   failed), or SECONDS simulated seconds have passed, then stops whoever is
+   not home (``home.json``; ``tools/subt_ground_score.py`` scores it), and
+   takes one more snapshot, ``snapshots/home``;
+8. saves the peer-map volume (``.staging`` excluded), every container's log
+   and ``mgg.log``, tears the stack down (unless ``--keep-stack``) and writes
+   ``metrics.json``.
 
 ``analyze RUN_DIR...`` recomputes the metrics of saved runs; given several
 (paired runs), it also reports each run's coverage as a fraction of the
@@ -37,13 +52,16 @@ import datetime
 import json
 import math
 import os
+import re
 import shlex
 import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
+import warnings
 from pathlib import Path
 
 try:
@@ -53,6 +71,15 @@ except ModuleNotFoundError:  # Run as tools/sim_trial.py from a checkout.
     import sim_trial_metrics as metrics
 
 REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
+from deploy import sim_slot  # noqa: E402
+from adapters.exploration_telemetry import EVENT_PREFIX, parse_event_line
+from adapters.drone_diagnostics import (  # noqa: E402
+    WALL_REFUSAL_PREFIX,
+    WALL_REFUSAL_EVENT_BYTES,
+    WALL_REFUSAL_RUN_BYTES,
+)
+
 TOOLS = Path(__file__).resolve().parent
 MGG_ENV = ("SWARMDECK_MGG_TOUR", "SWARMDECK_MGG_FLEET")
 MAPPING_IMAGE = "swarmdeck-mapping:mola-native"
@@ -65,19 +92,61 @@ SETTLE_TIMEOUT_S = 60.0
 # How long removing a helper container after a failed call may take.
 HELPER_CLEANUP_S = 30.0
 # The operator's bound for a full run, simulated minutes.
-MAX_MINUTES = 20.0
+MAX_MINUTES = 30.0
+
+# How long, in wall seconds, a drone may take to report `flying` after its
+# take-off command (climb and hold take about 8 s).
+TAKEOFF_TIMEOUT_S = 120.0
+# Why a trial that ends exceptionally after a take-off tears the stack down
+# even with --keep-stack: the stop (a hover in the air, and no automatic
+# relaunch after it) may not arrive, and an emergency landing ignores it.
+UNATTENDED_DRONE = "a launched drone cannot be left unattended"
+# robot_states.jsonl: every robot's state from /api/fleet, this often (wall
+# seconds). A drone's taking_off lasts at least 3.5 s, so 1 Hz sees it.
+STATE_PERIOD_S = 1.0
+# --drive-to: the robot arrived when its ground truth ends this close (m) to
+# the goal. Its navigation has ended at "succeeded" or "cancelled"; a
+# "failed" one farther than this is sent again (the server's own "active"
+# and an adapter's "idle" may both precede the claimed goal).
+DRIVE_ARRIVAL_M = 1.0
+# A pose of a --drive-to route before the last is passed, and the next goal
+# sent, this close (m) to it: the robot keeps driving, and 3 m is inside
+# every tunnel the route's next leg starts in.
+DRIVE_PASS_M = 3.0
+# --home: a robot is home this close (m) to where it stood parked, a drone
+# once it also reports `landed`; the phase ends when every robot has been
+# home for HOME_SETTLE_S simulated seconds (tools/subt_ground_score.py then
+# measures the arrivals from ground truth).
+HOME_ARRIVAL_M = 1.0
+HOME_SETTLE_S = 5.0
+# The phase also ends once every ground robot still away has reported its
+# navigation succeeded or failed for this long (simulated s): a peer stop
+# or a tilt reports "failed" for up to 3 s before the route resumes.
+HOME_FINISHED_S = 15.0
+# The fields of a fleet state that scripts/drone_run_report.py judges, and
+# the navigation failure the Home score reports.
+STATE_FIELDS = (
+    "robot_id",
+    "online",
+    "live_mapping",
+    "pose",
+    "navigation_transform",
+    "home_pose",
+    "flight",
+    "peer_slam",
+    "exploration_status",
+    "nav_status",
+    "nav_failure_reason",
+)
 
 # Runs in the server container, which has `websockets`: the dashboard's own
-# socket and message. argv: action (start|stop) and optional robot ids; no
-# robot id is the fleet-wide Explore, which releases parked robots in turn.
+# socket and messages (gui_commands), as a JSON list in argv[1].
 GUI_CLIENT = r"""
 import asyncio, json, sys, time
 import websockets
 async def main():
-    action, robots = sys.argv[1], sys.argv[2:]
+    commands = json.loads(sys.argv[1])
     async with websockets.connect("ws://127.0.0.1:8080/ws", max_size=16 << 20) as ws:
-        commands = [{"type": action + "_explore", **({"robot_id": r} if r else {})}
-                    for r in (robots or [""])]
         for command in commands:
             await ws.send(json.dumps(command))
             print(json.dumps({"wall_s": time.time(), "command": command}), flush=True)
@@ -88,6 +157,30 @@ asyncio.run(main())
 
 class TrialError(RuntimeError):
     """The trial cannot continue; the stack is still torn down."""
+
+
+def scenario_config(container_config) -> dict:
+    """The scenario the stack runs, from this checkout's ``configs/`` ({}
+    when it cannot be read here)."""
+    try:
+        import yaml
+
+        config = yaml.safe_load(
+            (REPO / "configs" / Path(str(container_config)).name).read_text()
+        )
+    except (ImportError, OSError, TypeError, ValueError):
+        return {}
+    return config if isinstance(config, dict) else {}
+
+
+def configured_simulation(container_config, key: str, default: float) -> float:
+    """``simulation.<key>`` of the scenario the stack runs (``default`` when
+    it sets none, or when the config cannot be read here)."""
+    simulation = scenario_config(container_config).get("simulation") or {}
+    try:
+        return float(simulation.get(key, default))
+    except (AttributeError, TypeError, ValueError):
+        return default
 
 
 # ------------------------------------------------------------ pure helpers
@@ -104,6 +197,147 @@ def mgg_environment(tour: str | None, fleet: str | None, base=None) -> dict:
         if value is not None:
             environment[name] = value
     return environment
+
+
+def replay_recording_enabled(explicit):
+    return explicit is None or bool(explicit)
+
+
+def gui_commands(action: str, robots: list[str]) -> list[dict]:
+    """The dashboard's messages for ``action``: ``start`` / ``stop`` explore
+    (no robot: the fleet-wide Explore, which releases parked robots in turn),
+    ``takeoff`` for each named drone, or ``home`` (Return Home) for each
+    named robot."""
+    if action in ("takeoff", "home"):
+        if not robots:
+            raise ValueError(f"{action} needs its robots")
+        message = (
+            {"type": "flight_command", "action": "takeoff"}
+            if action == "takeoff"
+            else {"type": "return_home"}
+        )
+        return [{**message, "robot_id": robot} for robot in robots]
+    return [
+        {"type": f"{action}_explore", **({"robot_id": robot} if robot else {})}
+        for robot in (robots or [""])
+    ]
+
+
+def not_home(positions: dict, parked: dict, fleet: list[dict]) -> list[str]:
+    """The robots of ``parked`` that are not home: farther than
+    HOME_ARRIVAL_M (planar) from where they stood parked, without a
+    position, or a robot with a flight state other than ``landed``."""
+    flights = {
+        robot.get("robot_id"): (robot.get("flight") or {}).get("state")
+        for robot in fleet
+    }
+    away = []
+    for robot, (x, y) in parked.items():
+        position = positions.get(robot)
+        if (
+            position is None
+            or math.hypot(position[0] - x, position[1] - y) > HOME_ARRIVAL_M
+            or flights.get(robot) not in (None, "landed")
+        ):
+            away.append(robot)
+    return away
+
+
+def navigating(away: list[str], fleet: list[dict]) -> list[str]:
+    """The robots of ``away`` still on their way: a robot that flies (it is
+    home only once landed), or one whose ``nav_status`` is neither
+    ``succeeded`` nor ``failed``."""
+    states = {robot.get("robot_id"): robot for robot in fleet}
+    return [
+        robot
+        for robot in away
+        if (states.get(robot) or {}).get("flight")
+        or (states.get(robot) or {}).get("nav_status") not in ("succeeded", "failed")
+    ]
+
+
+def fleet_drones(robots: list[dict]) -> list[str]:
+    """The robots that fly (the adapter's ``flight`` capability)."""
+    return [
+        robot["robot_id"]
+        for robot in robots
+        if "flight" in (robot.get("capabilities") or [])
+    ]
+
+
+def drones_airborne(robots: list[dict], drones: list[str]) -> tuple[bool, str]:
+    """Whether every drone reports ``flying``; otherwise the first one that
+    does not, with its take-off refusal if it gives one."""
+    by_id = {robot.get("robot_id"): robot for robot in robots}
+    for drone in drones:
+        if drone not in by_id:
+            return False, f"{drone} not connected"
+        flight = by_id[drone].get("flight") or {}
+        state = flight.get("state")
+        if state != "flying":
+            reason = flight.get("takeoff_reason") if state == "landed" else None
+            return False, f"{drone} {state}" + (f": {reason}" if reason else "")
+    return True, "flying"
+
+
+def robot_state_records(robots: list[dict], t: float, sim_s) -> list[dict]:
+    """One robot_states.jsonl record per robot: the recording time ``t``
+    (wall seconds), the simulation clock and STATE_FIELDS."""
+    return [
+        {
+            "t": t,
+            "sim_s": sim_s,
+            **{field: robot.get(field) for field in STATE_FIELDS if field in robot},
+        }
+        for robot in robots
+    ]
+
+
+def extract_wall_refusals(
+    lines,
+    sink,
+    *,
+    limit_bytes=WALL_REFUSAL_RUN_BYTES,
+    event_limit_bytes=WALL_REFUSAL_EVENT_BYTES,
+):
+    """Extract exact single-line INFO evidence, bounded per event and run.
+
+    The cap applies to archived bytes, not poll frequency. Duplicates are
+    counted separately from dropped unique events; malformed JSON is ignored.
+    """
+    stats = dict(written=0, dropped=0, duplicates=0, malformed=0)
+    seen = set()
+    for line in lines:
+        if WALL_REFUSAL_PREFIX not in line:
+            continue
+        payload = line.split(WALL_REFUSAL_PREFIX, 1)[1].strip()
+        if (
+            len((WALL_REFUSAL_PREFIX + payload + "\n").encode("utf-8"))
+            > event_limit_bytes
+        ):
+            stats["dropped"] += 1
+            continue
+        try:
+            event = json.loads(payload)
+            key = (event["robot_id"], event["at_s"], event["sequence"])
+            if not isinstance(event["cells"], list):
+                raise ValueError("cells are not a list")
+            hash(key)
+        except (ValueError, KeyError, TypeError):
+            stats["malformed"] += 1
+            continue
+        if key in seen:
+            stats["duplicates"] += 1
+            continue
+        seen.add(key)
+        archived = json.dumps(event) + "\n"
+        if sink.tell() + len(archived.encode("utf-8")) > limit_bytes:
+            stats["dropped"] += 1
+        else:
+            sink.write(archived)
+            stats["written"] += 1
+    sink.flush()
+    return stats
 
 
 def container_env(inspect_env: list[str]) -> dict[str, str]:
@@ -232,6 +466,22 @@ def wait_settled(
             current = None
         if current is None or current != state:
             state, stable_since = current, clock()
+
+
+def archive_operator_commands(lines, sink):
+    """Preserve server-observed clicks and outcomes, not just trial commands."""
+    count = 0
+    for line in lines:
+        if "[operator-command] " not in line:
+            continue
+        try:
+            record = json.loads(line.split("[operator-command] ", 1)[1])
+        except (ValueError, TypeError):
+            continue
+        if isinstance(record, dict):
+            sink.write(json.dumps({**record, "source": "server"}) + "\n")
+            count += 1
+    return count
 
 
 def archive_published(robots, targets: dict, after: dict) -> dict:
@@ -400,9 +650,216 @@ def final_snapshot_name(run: Path, end: dict) -> str | None:
     return names[-1] if names else None
 
 
+def drone_report_module():
+    """scripts/drone_run_report.py, the drone run's judge (not a package)."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "drone_run_report", REPO / "scripts" / "drone_run_report.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def drone_flags(run: Path, start: dict) -> dict:
+    """Per drone of the run, the judge's flags (drone blocked while
+    airborne, landed with no recharge) from robot_states.jsonl. Not its
+    believed distance to remembered wall cells: the trial has the truth
+    (``drone_wall_clearance``)."""
+    drones = start.get("drones") or []
+    states = run / "robot_states.jsonl"
+    if not drones or not states.exists():
+        return {}
+    judge = drone_report_module()
+    records = judge.load_records(states)
+    result = {}
+    for drone in drones:
+        flags = judge.drone_flags(records, drone)
+        believed = judge.wall_cells_flag(flags["min_wall_clearance_m"])
+        flags["flags"] = [flag for flag in flags["flags"] if flag != believed]
+        result[drone] = flags
+    return result
+
+
+def drone_wall_clearance(run: Path, start: dict, rows) -> dict:
+    """Per drone of a SubT Finals run, its ground-truth wall clearance
+    exploring and in Home (tools/drone_clearance.py), or the reason there is
+    none. (The adapter's 0.11 m in fleet6-integ6-r1 was 0.26 m in truth.)"""
+    drones = start.get("drones") or []
+    config = (start.get("parameters") or {}).get("SWARMDECK_CONFIG")
+    if not drones or scenario_config(config).get("world") != "subt_finals":
+        return {}
+    try:
+        from tools.drone_clearance import run_clearance
+
+        return run_clearance(run, drones, rows)
+    except (ImportError, OSError) as error:
+        return {drone: {"error": str(error)} for drone in drones}
+
+
+def map_products_stopped(run: Path, start: dict) -> dict:
+    """Per robot whose map product the mapping worker could no longer build
+    by the end of the run (the fleet state's ``peer_slam.product_error``):
+    the simulated seconds into the trial at which it stopped for good, and
+    the worker's reason. Its planner's global map is as it was then. (The
+    drone's stopped at the voxel budget 20 s before Return Home and it
+    never came home; only the mapping log said so: fleet6-integ4-r1.)"""
+    states = run / "robot_states.jsonl"
+    if not states.exists():
+        return {}
+    stopped: dict = {}
+    for line in states.read_text().splitlines():
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        robot = record.get("robot_id")
+        error = (record.get("peer_slam") or {}).get("product_error")
+        if not robot or "sim_s" not in record:
+            continue
+        if not error:
+            stopped.pop(robot, None)
+        elif robot not in stopped:
+            stopped[robot] = {
+                "sim_s": round(record["sim_s"] - start.get("sim_s", 0.0), 1),
+                "error": error,
+            }
+        else:
+            stopped[robot]["error"] = error
+    return stopped
+
+
+def drone_departure_separation(run: Path, start: dict, rows, to_sim) -> dict:
+    """First-minute ground-truth separation, anchored to recorded fleet Explore.
+
+    start.json precedes take-off, so it is not the departure clock. The GUI
+    command timestamp is a send-time proxy, converted with the recorder clock.
+    """
+    drones = start.get("drones") or []
+    if not drones:
+        return {}
+    command_path = run / "commands.jsonl"
+    explore_sim_s = None
+    if command_path.exists():
+        for line in command_path.read_text().splitlines():
+            if not line.strip():
+                continue
+            record = json.loads(line)
+            command = record.get("command") or {}
+            wall_s = record.get("wall_s")
+            if (
+                command.get("type") == "start_explore"
+                and not command.get("robot_id")
+                and isinstance(wall_s, (int, float))
+                and math.isfinite(wall_s)
+            ):
+                explore_sim_s = to_sim(wall_s)
+                break
+    ground = [robot for robot in start["robots"] if robot not in drones]
+    return {
+        drone: metrics.drone_departure_separation(rows, drone, ground, explore_sim_s)
+        for drone in drones
+    }
+
+
+def extract_exploration_events(run: Path) -> dict:
+    """Archive native events once per identity; fail closed on corrupt evidence.
+
+    Only an incomplete final event-bearing line may be a truncated tail.
+    Docker may append a newline and shutdown logs after that partial record.
+    A schema-invalid record, conflicting duplicate or corrupt middle always fails.
+    """
+    output = run / "exploration_events.jsonl"
+    stats_path = run / "exploration_events_stats.json"
+    output.unlink(missing_ok=True)
+    stats_path.unlink(missing_ok=True)
+    events = {}
+    canonical = {}
+    warning_count = 0
+
+    def truncated(path):
+        nonlocal warning_count
+        warning_count += 1
+        warnings.warn(f"truncated exploration event tail in {path.name}", stacklevel=3)
+
+    def event_lines(stream):
+        # One-record lookahead identifies the final event even if ordinary
+        # shutdown messages follow it. Do not retain the whole container log.
+        pending = None
+        for raw_line in stream:
+            offset = raw_line.find(EVENT_PREFIX.encode())
+            if offset >= 0:
+                if pending is not None:
+                    yield pending, False
+                pending = raw_line[offset:].rstrip(b"\r\n")
+        if pending is not None:
+            yield pending, True
+
+    for path in sorted((run / "logs").glob("*.log")):
+        if not path.resolve().is_relative_to(run.resolve()):
+            raise ValueError(f"exploration log escapes run: {path}")
+        with path.open("rb") as stream:
+            for raw_line, is_last_event in event_lines(stream):
+                try:
+                    line = raw_line.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    if is_last_event and exc.reason == "unexpected end of data":
+                        truncated(path)
+                        continue
+                    raise ValueError(
+                        f"corrupt exploration event in {path.name}"
+                    ) from exc
+                try:
+                    event = parse_event_line(line)
+                except json.JSONDecodeError as exc:
+                    body = line.split(EVENT_PREFIX, 1)[1].rstrip()
+                    suffix = body[exc.pos :]
+                    incomplete = (
+                        exc.pos >= len(body)
+                        or exc.msg.startswith("Unterminated string")
+                        or (
+                            exc.msg == "Expecting value"
+                            and any(
+                                token.startswith(suffix)
+                                for token in ("true", "false", "null", "-0")
+                            )
+                        )
+                        or (
+                            exc.msg == "Expecting ',' delimiter"
+                            and exc.pos > 0
+                            and body[exc.pos - 1].isdigit()
+                            and suffix in (".", "e", "E", "e+", "e-", "E+", "E-")
+                        )
+                    )
+                    if is_last_event and incomplete:
+                        truncated(path)
+                        continue
+                    raise ValueError(
+                        f"corrupt exploration event in {path.name}"
+                    ) from exc
+                if event is None:
+                    continue
+                identity = (event["robot_id"], event["boot"], event["seq"])
+                serialized = json.dumps(
+                    event, sort_keys=True, separators=(",", ":"), allow_nan=False
+                )
+                if identity in canonical and canonical[identity] != serialized:
+                    raise ValueError(f"conflicting exploration event {identity}")
+                canonical[identity] = serialized
+                events[identity] = event
+    with output.open("w", encoding="utf-8") as sink:
+        for event in events.values():
+            sink.write(json.dumps(event, separators=(",", ":"), allow_nan=False) + "\n")
+    stats = {"event_count": len(events), "warning_count": warning_count}
+    stats_path.write_text(json.dumps(stats, indent=2))
+    return stats
+
+
 def analyze(run: Path) -> dict:
     """Every metric of one saved run; writes ``metrics.json`` and returns it
     with the final floor columns (``_final_columns``) for paired analysis."""
+    extract_exploration_events(run)
     start = json.loads((run / "start.json").read_text())
     end = json.loads((run / "end.json").read_text())
     rows, pairs = read_trajectory(run / "trajectory.csv")
@@ -442,15 +899,21 @@ def analyze(run: Path) -> dict:
             end["wall_s"],
         )
     )
-    departures = metrics.departures(mgg_lines, to_sim)
+    mgg_events = metrics.window_events(
+        run / "exploration_events.jsonl",
+        start["wall_s"],
+        end["wall_s"],
+        metrics.PLANNING_EVENT_KINDS,
+    )
+    departures = metrics.departures(mgg_events, to_sim)
     stuck = metrics.stuck_robot_minutes(
         per_second, start["sim_s"], end["sim_s"], departures=departures
     )
     trips = metrics.tilt_trips(sim_lines, to_sim, window)
     for trip in trips:
         trip["sim_s"] = round(trip["sim_s"] - start["sim_s"], 1)
-    plans = metrics.plan_times_ms(mgg_lines)
-    handoff_counts = metrics.handoffs(mgg_lines)
+    planning = metrics.planning_stats(metrics.planning_times_ms(mgg_events, mgg_lines))
+    targets = metrics.coverage_targets(mgg_lines)
     events = metrics.adapter_events(sim_lines)
     no_map = metrics.no_map_refusals(mgg_lines)
     coverage = coverage_series(run, start)
@@ -490,6 +953,12 @@ def analyze(run: Path) -> dict:
         "final_coverage_snapshot": coverage[-1]["snapshot"] if coverage else None,
         "parameters": start.get("parameters", {}),
         "sim_duration_s": end["sim_s"] - start["sim_s"],
+        "realtime_factor": metrics.realtime_factor(
+            pairs,
+            start.get("exploration_start_sim_s", start["sim_s"]),
+            end["sim_s"],
+            (start.get("parameters") or {}).get("realtime_factor", 1.0),
+        ),
         "wall_duration_s": end["wall_s"] - start["wall_s"],
         "coverage": [
             {k: v for k, v in sample.items() if k != "columns"} for sample in coverage
@@ -513,20 +982,35 @@ def analyze(run: Path) -> dict:
         "stuck_robot_minutes": sum(stuck.values()),
         "tilt_trip_count": len(trips),
         "tilt_trips": trips,
-        "handoff_count": sum(v["handoffs"] for v in handoff_counts.values()),
-        "handoffs": handoff_counts,
+        "coverage_target_count": sum(v["taken"] for v in targets.values()),
+        "coverage_targets": targets,
         "yield_count": sum(v["yields"] for v in events.values()),
         "priority_wait_count": sum(v["priority_waits"] for v in events.values()),
         "reservation_invalidation_count": sum(
             v["reservation_invalidations"] for v in events.values()
         ),
         "adapter_events": events,
+        "tick_gaps": metrics.tick_gaps(sim_lines, to_sim),
         "no_map_refusal_count": sum(no_map.values()),
         "no_map_refusals": no_map,
         "cslam_gate": metrics.cslam_gate_decisions(peer_lines),
-        "plan_count": len(plans),
-        "plan_time_median_ms": metrics.median(plans),
+        "planning": planning,
+        "drone_flags": drone_flags(run, start),
+        "drone_wall_clearance": drone_wall_clearance(run, start, rows),
+        "map_products_stopped": map_products_stopped(run, start),
+        "drone_departure_separation": drone_departure_separation(
+            run, start, rows, to_sim
+        ),
     }
+    from tools.exploration_score import score_run
+    from tools.replay_bundle import ClockGapError
+
+    # An event the recorder's clock does not cover has no simulated time, so
+    # the exploration score cannot be computed; the rest of the run still is.
+    try:
+        result["exploration_v2"] = score_run(run)
+    except ClockGapError as error:
+        result["exploration_v2"] = {"unavailable": str(error)}
     (run / "metrics.json").write_text(json.dumps(result, indent=2))
     result["_final_columns"] = final_columns
     result["_coverage_columns"] = [sample["columns"] for sample in coverage]
@@ -548,6 +1032,72 @@ def paired_fractions(results: list[dict]) -> dict:
     return {"union_area_m2": len(union) * metrics.RESOLUTION_M**2, "runs": fractions}
 
 
+def planning_note(planning) -> str:
+    """The summary's fleet-wide p50/p95 of each MGG planning stage."""
+    stages = [
+        f"{stage.replace('_', ' ')} p50 {stats['p50_ms']} / p95 {stats['p95_ms']} ms "
+        f"({stats['count']})"
+        for stage, stats in (
+            (stage, planning[stage]["fleet"])
+            for stage in metrics.PLANNING_STAGES
+            if stage in planning
+        )
+    ]
+    return "planning " + ("; ".join(stages) if stages else "not timed (no MGG events)")
+
+
+def realtime_factor_note(rtf) -> str:
+    """The summary's real-time factor, flagged when minutes missed the
+    configured one."""
+    if not rtf or rtf.get("overall") is None:
+        return ""
+    note = f", real-time factor {rtf['overall']:.2f} of {rtf['configured']:g}"
+    for word, minutes in (("BELOW", rtf["below"]), ("ABOVE", rtf["above"])):
+        if minutes:
+            note += f" ({word} it in minutes {','.join(map(str, minutes))}: rerun)"
+    return note
+
+
+def tick_gap_note(stalls) -> str:
+    """The summary's executor ticks that came late, flagged when one came
+    more than ``TICK_GAP_SPOILS_S`` late."""
+    missed = (stalls or {}).get("missed_s") or {}
+    if not missed:
+        return ""
+    robot = max(missed, key=missed.get)
+    count = sum(gap["robot"] == robot for gap in stalls["gaps"])
+    longest = max(gap["gap_s"] for gap in stalls["gaps"])
+    if longest <= metrics.TICK_GAP_SPOILS_S:
+        return f", executor ticks late {len(stalls['gaps'])} times, {longest:.1f} s at most"
+    return (
+        f", executor ticks STALLED {missed[robot]:.0f} s ({robot}, {count} gaps): rerun"
+    )
+
+
+def wall_clearance_note(clearance: dict) -> str:
+    """The summary's ground-truth wall clearance of a drone, per phase, and
+    the seconds it spent within its rotor circle."""
+    if "error" in clearance:
+        return f"ground-truth wall clearance not measured ({clearance['error']})"
+    phases = [
+        f"{phase} {c['min_m']:.2f} m at {c['t_s']:.0f} s"
+        + (
+            f" ({c['within_rotor_s']:g} s within the rotor circle)"
+            if c["within_rotor_s"]
+            else ""
+        )
+        for phase, c in clearance.items()
+    ]
+    return "ground-truth wall clearance: " + (", ".join(phases) or "never airborne")
+
+
+def exploration_note(score) -> str:
+    """The summary's flag for an exploration score the recorder's clock could
+    not place on simulated time."""
+    reason = (score or {}).get("unavailable")
+    return f", exploration score UNAVAILABLE ({reason}): rerun" if reason else ""
+
+
 def summary_line(result: dict) -> str:
     gate = result.get("cslam_gate") or {}
     stale = (
@@ -563,13 +1113,33 @@ def summary_line(result: dict) -> str:
         f"{result['run']}: area {result['final_area_m2']} m²{stale}, re-driven "
         f"{result['redriven_m']} m of {result['distance_m']} m, stuck "
         f"{result['stuck_robot_minutes']} robot-min, tilt trips "
-        f"{result['tilt_trip_count']}, handoffs {result['handoff_count']}, "
+        f"{result['tilt_trip_count']}, coverage targets "
+        f"{result['coverage_target_count']}, "
         f"yields {result['yield_count']}, priority waits "
         f"{result['priority_wait_count']}, reservation invalidations "
         f"{result['reservation_invalidation_count']}, no-map refusals "
         f"{result['no_map_refusal_count']}, C-SLAM gate refused "
         f"{gate.get('refused', 0)} / admitted {gate.get('admitted', 0)}, "
-        f"plan median {result['plan_time_median_ms']} ms ({result['plan_count']} plans)"
+        f"{planning_note(result['planning'])}"
+        + realtime_factor_note(result.get("realtime_factor"))
+        + tick_gap_note(result.get("tick_gaps"))
+        + exploration_note(result.get("exploration_v2"))
+        + "".join(
+            f"; {drone} {flag}"
+            for drone, flags in sorted((result.get("drone_flags") or {}).items())
+            for flag in flags["flags"]
+        )
+        + "".join(
+            f"; {drone} {wall_clearance_note(clearance)}"
+            for drone, clearance in sorted(
+                (result.get("drone_wall_clearance") or {}).items()
+            )
+        )
+        + "".join(
+            f"; {robot} map product STOPPED at {stop['sim_s']:.0f} s "
+            f"({stop['error']}): its planner's global map is frozen from then"
+            for robot, stop in sorted((result.get("map_products_stopped") or {}).items())
+        )
     )
 
 
@@ -600,6 +1170,16 @@ class Trial:
         self.helper_count = 0
         self.publishers_stopped = False
         self.publishers_reason = "publishers not stopped: stop not confirmed"
+        self.state_recorder: threading.Thread | None = None
+        # Drones sent a take-off: an exceptional exit stops (hovers) them.
+        self.drones_launched: list[str] = []
+        # Where each robot stood parked (world x, y), and whether Return
+        # Home was sent: an exceptional exit then stops every robot.
+        self.parked: dict[str, tuple[float, float]] = {}
+        self.homing = False
+        # Set when the stack must go even with --keep-stack.
+        self.teardown_reason: str | None = None
+        self.state_recorder_stop = threading.Event()
 
     # ---- docker
     def container(self, service: str) -> str:
@@ -645,16 +1225,16 @@ class Trial:
         ) as r:
             return json.load(r)["robots"]
 
-    def gui(self, action: str, log: str):
-        robots = self.robots if self.args.per_robot_explore else []
+    def gui(self, action: str, log: str, robots: list[str] | None = None):
+        if robots is None:
+            robots = self.robots if self.args.per_robot_explore else []
         return self.docker(
             "exec",
             self.container("server"),
             "python",
             "-c",
             GUI_CLIENT,
-            action,
-            *robots,
+            json.dumps(gui_commands(action, robots)),
             log=log,
         )
 
@@ -666,6 +1246,8 @@ class Trial:
         if self.args.attach:
             return
         environment = mgg_environment(self.args.mgg_tour, self.args.mgg_fleet)
+        if replay_recording_enabled(self.args.record_replay):
+            environment["SWARMDECK_RECORD_CONTROLLER_GOALS"] = "1"
         command = [
             str(REPO / "scripts" / "sim-up"),
             "--scenario",
@@ -708,6 +1290,13 @@ class Trial:
             **effective,
             "SWARMDECK_ODOMETRY": sim_env.get("SWARMDECK_ODOMETRY"),
             "SWARMDECK_CONFIG": sim_env.get("SWARMDECK_CONFIG"),
+            "realtime_factor": configured_simulation(
+                sim_env.get("SWARMDECK_CONFIG"), "realtime_factor", 1.0
+            ),
+            # 0: the drift odometry dead-reckons the true motion.
+            "odometry_drift_percent": configured_simulation(
+                sim_env.get("SWARMDECK_CONFIG"), "odometry_drift_percent", 0.0
+            ),
             "SWARMDECK_ROBOT_POSES": mgg_env.get("SWARMDECK_ROBOT_POSES"),
             "attach": self.args.attach,
             "minutes": self.args.minutes,
@@ -726,10 +1315,23 @@ class Trial:
             f"{self.container('sim')}:{RECORDER_CONTAINER_PATH}",
             log="recorder.log",
         )
+        # The replay bundle's SwarmDeck revision (tools/replay_bundle.py):
+        # the full commit, "-dirty" with local changes, never a tag name.
+        described = subprocess.run(
+            ["git", "-C", str(REPO), "describe", "--always", "--dirty"]
+            + ["--abbrev=40", "--exclude=*"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        revision = described.stdout.strip() if described.returncode == 0 else ""
+        record_replay = replay_recording_enabled(self.args.record_replay)
         script = (
             "source /opt/ros/jazzy/setup.bash && exec python3 "
             f"{RECORDER_CONTAINER_PATH} {self.recorder_container_dir} "
             f"--robots {' '.join(self.robots)}"
+            + (" --replay" if record_replay else "")
+            + (f" --swarmdeck-revision {shlex.quote(revision)}" if revision else "")
         )
         self.docker(
             "exec",
@@ -772,6 +1374,282 @@ class Trial:
         raise TrialError(
             f"stack not ready in {self.args.ready_timeout:.0f} s: {reason}"
         )
+
+    def take_off_drones(
+        self,
+        drones: list[str],
+        sleep=time.sleep,
+        clock=time.monotonic,
+        poll_s: float = 2.0,
+    ) -> list[str]:
+        """Launch `drones` from their pads and wait until they are flying, so
+        the fleet-wide Explore finds them airborne (a landed drone refuses to
+        fly a route). Returns them; TrialError after TAKEOFF_TIMEOUT_S."""
+        if not drones:
+            return []
+        # Before sending: a take-off that fails half-way may have arrived.
+        self.drones_launched = list(drones)
+        self.gui("takeoff", "commands.jsonl", drones)
+        deadline = clock() + TAKEOFF_TIMEOUT_S
+        reason = "no answer"
+        while clock() < deadline:
+            try:
+                airborne, reason = drones_airborne(self.fleet(), drones)
+            except (OSError, ValueError, KeyError) as exc:
+                airborne, reason = False, str(exc)
+            if airborne:
+                return drones
+            sleep(poll_s)
+        raise TrialError(
+            f"drones not flying {TAKEOFF_TIMEOUT_S:.0f} s after take-off: {reason}"
+        )
+
+    def stop_drones(self):
+        """The operator's stop for every launched drone
+        (``POST /api/robot/<id>/stop``): the drone hovers where it is, from
+        a take-off, a flight or a return; it is never landed here. The
+        endpoint answers 200 either way and lists the robots it did not
+        reach under ``undelivered``: such a drone, or an answer that cannot
+        be read, fails the phase."""
+        failed = []
+        for drone in self.drones_launched:
+            request = urllib.request.Request(
+                f"{self.args.server_url}/api/robot/{drone}/stop",
+                data=b"",
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    answer = json.loads(response.read())
+                undelivered = answer["undelivered"]
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                failed.append(f"{drone}: no readable answer ({exc})")
+                continue
+            if drone in undelivered:
+                failed.append(f"{drone}: undelivered")
+        if failed:
+            raise TrialError("drone stop not delivered: " + "; ".join(failed))
+
+    def stop_robots(self, robots: list[str] | None = None):
+        """The operator's stop for each robot (all by default): a ground
+        robot's navigation ends, a drone hovers."""
+        failed = []
+        for robot in self.robots if robots is None else robots:
+            try:
+                self.post(f"/api/robot/{robot}/stop")
+            except (OSError, ValueError) as exc:
+                failed.append(f"{robot}: {exc}")
+        if failed:
+            raise TrialError("stop not delivered: " + "; ".join(failed))
+
+    def home(self, sleep=time.sleep) -> dict:
+        """The Home phase: send every robot the dashboard's Return Home and
+        wait until all of them have been home (``not_home``) for
+        HOME_SETTLE_S, or none still away has been navigating
+        (``navigating``) for HOME_FINISHED_S once it set off, or ``--home``
+        simulated seconds have passed; then stop the robots that are not
+        home. Returns and saves ``home.json``."""
+        clock = self.clock()
+        record = {
+            "command_sim_s": clock["sim_s"],
+            "command_wall_s": time.time(),
+            "timeout_s": self.args.home,
+            "robots": self.robots,
+        }
+        # Before sending: a Return Home that fails half-way may have arrived.
+        self.homing = True
+        self.gui("home", "commands.jsonl", self.robots)
+        print(f"{self.label}: Return Home from sim {clock['sim_s']:.0f} s")
+        ended, away, home_since = "timeout", list(self.robots), None
+        # A robot's last navigation before Home may have ended "failed".
+        set_off, finished_since = set(), None
+        last_sim, progressed = clock["sim_s"], time.monotonic()
+        while clock["sim_s"] - record["command_sim_s"] < self.args.home:
+            sleep(1.0)
+            clock = self.clock()
+            if clock["sim_s"] > last_sim:
+                last_sim, progressed = clock["sim_s"], time.monotonic()
+            if time.monotonic() - progressed > CLOCK_WEDGE_S:
+                raise TrialError("simulation clock stopped for 300 wall seconds")
+            try:
+                fleet = self.fleet()
+            except (OSError, ValueError, KeyError):
+                continue
+            positions = {
+                robot: row[2:4] for robot, row in clock.get("robots", {}).items()
+            }
+            away = not_home(positions, self.parked, fleet)
+            busy = navigating(away, fleet)
+            set_off.update(busy)
+            if away:
+                home_since = None
+            elif home_since is None:
+                home_since = clock["sim_s"]
+            elif clock["sim_s"] - home_since >= HOME_SETTLE_S:
+                ended = "all home"
+                break
+            if not away or busy or not set_off.issuperset(away):
+                finished_since = None
+            elif finished_since is None:
+                finished_since = clock["sim_s"]
+            elif clock["sim_s"] - finished_since >= HOME_FINISHED_S:
+                ended = "all finished"
+                break
+        if away:
+            self.stop_robots(away)
+        self.homing = False
+        end = self.clock()
+        record.update(
+            end_sim_s=end["sim_s"], end_wall_s=time.time(), ended=ended, away=away
+        )
+        (self.run / "home.json").write_text(json.dumps(record, indent=2))
+        print(f"{self.label}: Home phase ended: {ended}, not home: {away or 'none'}")
+        return record
+
+    def post(self, path: str, body: dict | None = None) -> dict:
+        request = urllib.request.Request(
+            self.args.server_url + path,
+            data=json.dumps(body or {}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return json.loads(response.read())
+
+    def drive_in(self, world_from_navigation: dict, sleep=time.sleep) -> dict:
+        """Drive the trial's one robot through the ``--drive-to`` poses (world
+        x, y, yaw) in order, each a Navigate goal (``explore_if_unknown``,
+        the map is empty). A pose before the last is passed, and the next
+        goal sent, once the robot's ground truth is within DRIVE_PASS_M of
+        it; the last waits until its navigation succeeds, or fails within
+        DRIVE_ARRIVAL_M. A navigation that ends anywhere else sends its goal
+        again. After ``--drive-timeout`` simulated seconds, for the whole
+        drive, the robot is stopped. Returns ``start.json``'s ``drive_in``:
+        arrived means its ground truth ended within DRIVE_ARRIVAL_M of the
+        last pose."""
+        if len(self.robots) != 1:
+            raise TrialError("--drive-to needs a single-robot scenario")
+        (robot,) = self.robots
+        poses = list(self.args.drive_to)
+        frame = invert_se2(world_from_navigation[robot])
+
+        def goal_of(pose):
+            gx, gy, gyaw, _ = compose_se2(frame, (*pose, 0.0))
+            return {"x": gx, "y": gy, "yaw": gyaw, "explore_if_unknown": True}
+
+        passed = 0
+        x, y, yaw = poses[0]
+        goal = goal_of(poses[0])
+        clock = self.clock()
+        sent = clock["sim_s"]
+        # A goal after the first counts as ended only once seen under way:
+        # until then the status is still the goal before it.
+        status, sends, under_way = None, 0, True
+
+        def distance():
+            _, _, rx, ry = clock["robots"][robot][:4]
+            return math.hypot(rx - x, ry - y)
+
+        def send():
+            nonlocal sends
+            self.post(f"/api/robot/{robot}/goal", goal)
+            sends += 1
+
+        try:
+            send()
+            print(
+                f"{self.label}: driving in to ({x:.2f}, {y:.2f}) from sim {sent:.0f} s"
+                + (f", {len(poses)} poses" if len(poses) > 1 else "")
+            )
+            while True:
+                sleep(1.0)
+                clock = self.clock()
+                previous, status = (
+                    status,
+                    next(
+                        (
+                            s.get("nav_status")
+                            for s in self.fleet()
+                            if s.get("robot_id") == robot
+                        ),
+                        None,
+                    ),
+                )
+                under_way = under_way or status == "active"
+                ended = under_way and status in ("succeeded", "cancelled", "failed")
+                if passed < len(poses) - 1:
+                    if distance() <= DRIVE_PASS_M:
+                        passed += 1
+                        x, y, yaw = poses[passed]
+                        goal = goal_of(poses[passed])
+                        under_way = False
+                        send()
+                        continue
+                elif ended and (status != "failed" or distance() <= DRIVE_ARRIVAL_M):
+                    break
+                if clock["sim_s"] - sent >= self.args.drive_timeout:
+                    self.post(f"/api/robot/{robot}/stop")
+                    status = "timeout"
+                    break
+                if ended and previous != status:
+                    send()
+        except BaseException:
+            try:
+                self.post(f"/api/robot/{robot}/stop")
+            except (OSError, ValueError) as exc:
+                print(f"{self.label}: drive-in stop failed: {exc}", file=sys.stderr)
+            raise
+        return {
+            "goal_world": [x, y, yaw],
+            "goal_navigation": goal,
+            "poses": len(poses),
+            "passed": passed,
+            "sent_sim_s": sent,
+            "ended_sim_s": clock["sim_s"],
+            "nav_status": status,
+            "goals_sent": sends,
+            "distance_m": round(distance(), 2),
+            "arrived": passed == len(poses) - 1 and distance() <= DRIVE_ARRIVAL_M,
+        }
+
+    def record_states(self, stop: threading.Event, period_s: float = STATE_PERIOD_S):
+        """Append every robot's state to ``robot_states.jsonl`` each period
+        until ``stop``. A failed read skips that period: the thread must not
+        end before the trial does."""
+        started = time.monotonic()
+        with (self.run / "robot_states.jsonl").open("a") as sink:
+            while True:
+                try:
+                    robots = self.fleet()
+                    try:
+                        sim_s = self.clock().get("sim_s")
+                    except Exception:
+                        sim_s = None
+                    t = round(time.monotonic() - started, 2)
+                    records = robot_state_records(robots, t, sim_s)
+                    for record in records:
+                        sink.write(json.dumps(record) + "\n")
+                    sink.flush()
+                except Exception:
+                    pass
+                if stop.wait(period_s):
+                    return
+
+    def start_state_recorder(self):
+        self.state_recorder_stop.clear()
+        self.state_recorder = threading.Thread(
+            target=self.record_states,
+            args=(self.state_recorder_stop,),
+            name="sim-trial-states",
+            daemon=True,
+        )
+        self.state_recorder.start()
+
+    def stop_state_recorder(self):
+        self.state_recorder_stop.set()
+        self.state_recorder.join(timeout=30)
+        if self.state_recorder.is_alive():
+            raise TrialError("the robot state recorder did not stop")
 
     def snapshot(self, name: str, keep_grids: bool = False):
         directory = self.run / "snapshots" / name
@@ -1084,14 +1962,32 @@ class Trial:
                     stderr=subprocess.STDOUT,
                     check=False,
                 )
+
+        def evidence_lines():
+            for path in sorted(logs.glob("*.log")):
+                with path.open(errors="replace") as stream:
+                    yield from stream
+
+        with (self.run / "commands.jsonl").open("a") as sink:
+            archive_operator_commands(evidence_lines(), sink)
+        with (self.run / "obstacle_cells.jsonl").open("w") as sink:
+            stats = extract_wall_refusals(evidence_lines(), sink)
+        (self.run / "obstacle_cells_stats.json").write_text(json.dumps(stats, indent=2))
         mgg = logs / f"{self.container('mgg')}.log"
         if mgg.exists():
             shutil.copy2(mgg, self.run / "mgg.log")
+        # Fail loudly only after preserving the independent run evidence.
+        extract_exploration_events(self.run)
 
     def teardown(self):
-        if self.args.keep_stack:
+        if self.args.keep_stack and self.teardown_reason is None:
             return
         with (self.run / "down.log").open("a") as stream:
+            if self.args.keep_stack:
+                note = f"tearing the stack down despite --keep-stack: {self.teardown_reason}"
+                print(f"{self.label}: {note}", file=sys.stderr)
+                stream.write(note + "\n")
+                stream.flush()
             subprocess.run(
                 [str(REPO / "scripts" / "sim-up"), "--down"],
                 cwd=REPO,
@@ -1099,6 +1995,38 @@ class Trial:
                 stderr=subprocess.STDOUT,
                 check=False,
             )
+            self.remove_networks_and_volumes(stream)
+
+    def remove_networks_and_volumes(self, stream) -> None:
+        """A trial that started its stack removes that stack's Compose
+        network and volumes when it tears it down, unless the project is the
+        operator's default (``swarmdeck``, in any slot). The peer maps are in
+        the run directory by then (save_maps). A failure is written to
+        ``stream`` (down.log), never raised: thirty-six left-over networks
+        exhausted Docker's address pools on 2026-11-18."""
+        if self.args.attach or re.fullmatch(r"swarmdeck(-slot\d+)?", self.project):
+            return
+        for kind in ("network", "volume"):
+            try:
+                listed = subprocess.run(
+                    ["docker", kind, "ls", "-q", "--filter"]
+                    + [f"label=com.docker.compose.project={self.project}"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=60,
+                ).stdout.split()
+                if listed:
+                    subprocess.run(
+                        ["docker", kind, "rm", *listed],
+                        stdout=stream,
+                        stderr=subprocess.STDOUT,
+                        check=True,
+                        timeout=120,
+                    )
+            except (OSError, subprocess.SubprocessError) as exc:
+                stream.write(f"{self.project}: {kind}s not removed: {exc}\n")
+                stream.flush()
 
     def phase(self, name: str, action) -> bool:
         """Run one cleanup phase; a failure is recorded, never raised."""
@@ -1114,6 +2042,12 @@ class Trial:
     def copy_trajectory(self):
         if (self.recorder_dir / "trajectory.csv").exists():
             shutil.copy2(self.recorder_dir / "trajectory.csv", self.run)
+        # The default run directory is the recorder's parent; any other gets
+        # a copy of the replay recording at the same relative path.
+        replay = self.recorder_dir / "replay"
+        target = self.run / "recorder" / "replay"
+        if replay.is_dir() and replay.resolve() != target.resolve():
+            shutil.copytree(replay, target, dirs_exist_ok=True)
 
     def run_trial(self):
         """Launch, wait, explore and take the final snapshot."""
@@ -1122,6 +2056,7 @@ class Trial:
         print(f"{self.label}: mission {self.mission}, robots {self.robots}")
         self.start_recorder()
         self.wait_ready()
+        self.start_state_recorder()
         parked = {robot["robot_id"]: robot for robot in self.fleet()}
         clock = self.clock()
         start = {
@@ -1137,13 +2072,28 @@ class Trial:
                 for robot in self.robots
             },
         }
+        self.parked = {
+            robot: tuple(clock["robots"][robot][2:4]) for robot in self.robots
+        }
         self.snapshot("0000")
+        # After the parked calibration: a drone leaves its pad first.
+        start["drones"] = self.take_off_drones(fleet_drones(list(parked.values())))
         (self.run / "start.json").write_text(json.dumps(start, indent=2))
+        if self.args.drive_to:
+            start["drive_in"] = self.drive_in(start["world_from_navigation"])
+            (self.run / "start.json").write_text(json.dumps(start, indent=2))
+            print(f"{self.label}: drive-in {start['drive_in']}")
         # From here until the stop, an exceptional exit must stop the fleet.
         self.exploring = True
         self.gui("start", "commands.jsonl")
-        print(f"{self.label}: exploring from sim {start['sim_s']:.0f} s")
-        self.explore(start["sim_s"])
+        # The parked snapshot remains the map/calibration baseline. Takeoff,
+        # the drive-in and preparation must not consume the exploration time.
+        exploration_start = self.clock()["sim_s"]
+        start["exploration_start_sim_s"] = exploration_start
+        start["exploration_start_wall_s"] = time.time()
+        (self.run / "start.json").write_text(json.dumps(start, indent=2))
+        print(f"{self.label}: exploring from sim {exploration_start:.0f} s")
+        self.explore(exploration_start)
         self.wait_for_snapshot()
         self.settle_products()
         duration = self.args.minutes * 60.0
@@ -1158,6 +2108,10 @@ class Trial:
             print(f"{self.label}: trial incomplete: {error}", file=sys.stderr)
         # A stale archival product is reported in maps.json, not fatal.
         self.phase("request_archive", self.request_archive)
+        if self.args.home:
+            self.home()
+            # The map the robots came home on (snapshots/home), with its grids.
+            self.snapshot("home", keep_grids=True)
 
     def execute(self) -> dict:
         """The whole trial. Whatever fails, the artifacts are saved phase by
@@ -1175,13 +2129,28 @@ class Trial:
                 self.run_trial()
             except BaseException as exc:
                 error = f"{type(exc).__name__}: {exc}"
+                if self.drones_launched:
+                    # Latched before any stop is sent: an interrupt while a
+                    # stop is pending must not leave the stack up.
+                    self.teardown_reason = UNATTENDED_DRONE
                 if self.exploring:
                     # Even with --keep-stack, the robots must not keep going.
                     self.phase(
                         "stop_explore", lambda: self.gui("stop", "commands.jsonl")
                     )
+                if self.homing:
+                    self.phase("stop_robots", self.stop_robots)
+                if self.drones_launched:
+                    # Nor a drone, from its take-off on: its flight
+                    # controller carries on without the trial. Stop it
+                    # before the lengthy cleanup (the stop also cancels
+                    # its automatic relaunch); the stack goes
+                    # whatever --keep-stack says (UNATTENDED_DRONE).
+                    self.phase("stop_drones", self.stop_drones)
                 raise
             finally:
+                if self.state_recorder is not None:
+                    self.phase("stop_state_recorder", self.stop_state_recorder)
                 if self.recorder_dir is not None:
                     self.phase("stop_recorder", self.stop_recorder)
                     self.phase("copy_trajectory", self.copy_trajectory)
@@ -1197,6 +2166,7 @@ class Trial:
                 "completed": error is None and not incomplete,
                 "error": error or (incomplete[0] if incomplete else None),
                 "incomplete_reasons": incomplete,
+                "teardown_reason": self.teardown_reason,
                 "phases": self.phases,
             }
             self.phase(
@@ -1224,6 +2194,12 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("--robot-poses", default="cslam")
     run.add_argument("--build", action="store_true", help="let sim-up build images")
     run.add_argument(
+        "--record-replay",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="record replay bags (default: on)",
+    )
+    run.add_argument(
         "--mgg-tour",
         choices=("0", "1"),
         help="SWARMDECK_MGG_TOUR for the launch (default: environment, then 1)",
@@ -1243,11 +2219,37 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("--snapshot-timeout", type=float, default=120.0)
     run.add_argument("--ready-timeout", type=float, default=900.0)
     run.add_argument("--archive-wait", type=float, default=60.0)
+    run.add_argument(
+        "--drive-to",
+        action="append",
+        type=lambda text: tuple(float(v) for v in text.split(",")),
+        metavar="X,Y,YAW",
+        help="Navigate the (single) robot to this world pose before Explore; "
+        "repeat for a route of poses, driven in order",
+    )
+    run.add_argument(
+        "--drive-timeout",
+        type=float,
+        default=180.0,
+        help="simulated s, for the whole drive",
+    )
+    run.add_argument(
+        "--home",
+        type=float,
+        default=0.0,
+        metavar="SECONDS",
+        help="after the exploration, send Return Home to every robot and wait "
+        "up to this many simulated seconds (0: no Home phase)",
+    )
     run.add_argument("--per-robot-explore", action="store_true")
     run.add_argument("--keep-stack", action="store_true")
     run.add_argument("--label")
     run.add_argument("--run-dir", help="default: sessions/sim-trials/<label>")
-    run.add_argument("--server-url", default="http://127.0.0.1:8080")
+    run.add_argument(
+        "--server-url",
+        default=sim_slot.server_url(sim_slot.sim_slot()),
+        help="default: the server of this SWARMDECK_SIM_SLOT",
+    )
     run.add_argument("--mapping-image", default=MAPPING_IMAGE)
     again = commands.add_parser("analyze", help="recompute the metrics of saved runs")
     again.add_argument("runs", nargs="+", type=Path)
@@ -1262,6 +2264,8 @@ def validate_timings(args) -> None:
         "snapshot_timeout": (0.0, 600.0, False),
         "ready_timeout": (0.0, 3600.0, False),
         "archive_wait": (0.0, 600.0, True),
+        "drive_timeout": (0.0, MAX_MINUTES * 60.0, False),
+        "home": (0.0, MAX_MINUTES * 60.0, True),
     }
     for name, (low, high, zero_allowed) in bounds.items():
         value = getattr(args, name)
@@ -1270,6 +2274,11 @@ def validate_timings(args) -> None:
             flag = "--" + name.replace("_", "-")
             lowest = f"at least {low:g}" if zero_allowed else f"above {low:g}"
             raise SystemExit(f"{flag} must be {lowest} and at most {high:g}: {value}")
+    for pose in args.drive_to or ():
+        if len(pose) != 3 or not all(map(math.isfinite, pose)):
+            raise SystemExit(
+                f"--drive-to must be three finite numbers X,Y,YAW: {pose}"
+            )
 
 
 def _interrupt(number, frame):

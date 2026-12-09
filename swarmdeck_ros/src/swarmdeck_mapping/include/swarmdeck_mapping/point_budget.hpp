@@ -15,5 +15,5 @@ namespace swarmdeck_mapping
  * this budget bounds its surface samples, never coarsens its safety grid.
  * Metadata/chunk declarations retain their own finite limits.
  */
-inline constexpr std::size_t kMaxPointsPerMap = 2'000'000;
+inline constexpr std::size_t kMaxPointsPerMap = 4'000'000;
 }  // namespace swarmdeck_mapping

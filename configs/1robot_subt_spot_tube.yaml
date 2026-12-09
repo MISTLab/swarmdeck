@@ -1,0 +1,57 @@
+# One Bunker in the SubT Finals world, driven to where a Bunker pitched to
+# 29 degrees (tools/subt_spot_bench.py).
+# The side tube south of (82, -68): 1.5-2 m of floor between steep walls,
+# V-shaped (the west half rises 0.2-0.3 m), running south from y = -70.
+# fleet6-integ7-r2 robot_4 came down it, turned on the spot from -89 to
+# -137 degrees at (81.9, -78.7) on a 15-18 degree side slope and drove
+# its nose up the west wall to 29 degrees pitch, 539 s into the run
+# (2026-11-20). "beyond" is the tube floor further south.
+# Start: on level floor north of the tube, facing south (ground-truth floor
+# + 0.15 m). The bench drives the robot to "hazard" (where the robot's last
+# route began, at the tube's west side) with a Navigate goal and sends
+# Explore when it arrives, so the spot is measured with the local map of the
+# approach.
+name: 1robot_subt_spot_tube
+# Not the other spots' 20260801: from this start, that seed scatters a target
+# where make_argos_session finds "No ground below target at (176.086, -22.6452)".
+seed: 20260802
+world: subt_finals
+
+fleet:
+  robot_count: 1
+  robot_prefix: robot_
+  robot_type: bunker
+  floodlight: true
+  odometry: fast_livo2
+  lidar:
+    profile: os1_32
+
+map:
+  start_poses:
+    robot_0: {x: 82.2, y: -65.0, z: 0.15, yaw: -1.5707963268}
+
+# tools/subt_spot_bench.py: the drive-in goal and stall point, and a point past it.
+spot:
+  hazard: {x: 81.45, y: -75.0, yaw: -1.5708}
+  beyond: {x: 82.7, y: -83.5}
+
+alerts:
+  unattended_threshold_s: 45
+  nav_failure: true
+  adapter_disconnect: true
+
+video:
+  width: 640
+  height: 480
+  fps: 15
+
+recording:
+  enabled: true
+  output_dir: sessions
+
+simulation:
+  # C8 spelling; the mesh medium reads it as unlimited range, no bandwidth cap.
+  mesh:
+    range: unlimited
+    cap_bandwidth: false
+    base_station: {position: [-18.0, 0.0, 0.15]}

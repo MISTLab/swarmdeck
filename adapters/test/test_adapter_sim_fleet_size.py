@@ -28,7 +28,7 @@ def test_dashboard_seven_cannot_leak_in_as_the_default(sim_module):
 
 
 def test_count_is_clamped_to_the_spawnable_fleet(sim_module):
-    assert sim_module.resolve_sim_robot_count(9, "", None) == 5
+    assert sim_module.resolve_sim_robot_count(9, "", None) == 6
     assert sim_module.resolve_sim_robot_count(0, "", None) == 1
 
 
@@ -88,10 +88,6 @@ def test_sim_controller_accepts_platform_steps_for_explore_and_navigation(
         step = sim_module.robot_spec(platform).max_step_height
         # Simulated intentions never leave this process; hardware keeps 0.5 s.
         assert call.kwargs["exploration_config"]["reservation_settle_s"] == 0.15
-        # Tilt-trip zones centre on the front of the chassis.
-        assert call.kwargs["exploration_config"]["trip_zone_ahead_m"] == (
-            sim_module.robot_spec(platform).length / 2.0
-        )
         for key in ("exploration_config", "planning_config"):
             config = call.kwargs[key]
             limits = {
@@ -113,5 +109,5 @@ def test_sim_controller_accepts_platform_steps_for_explore_and_navigation(
             )
             assert len(planner_path(route, "map", **limits).poses) == 2
             points[-1].pose.position.z = step + 0.01
-            with pytest.raises(ValueError, match="cannot traverse"):
-                planner_path(route, "map", **limits)
+            # Legacy adapter limits cannot veto the MGG terrain authority.
+            assert len(planner_path(route, "map", **limits).poses) == 2

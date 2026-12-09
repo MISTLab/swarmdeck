@@ -30,7 +30,7 @@ if str(NODES_DIR) not in sys.path:
     sys.path.insert(0, str(NODES_DIR))
 
 import swarmdeck_argos_bridge as bridge
-from spawn_fleet import LIDAR_PROFILES, ROBOT_PROFILES
+from spawn_fleet import GROUND_PROFILES, LIDAR_PROFILES, ROBOT_PROFILES
 
 OS1_32 = LIDAR_PROFILES["os1_32"]
 STEP = 0.005  # ray-march step, metres
@@ -252,7 +252,7 @@ def test_a_robot_rolled_on_a_bank_still_sees_the_bank(turn):
 RAMP = math.tan(math.radians(16.0))
 
 
-@pytest.mark.parametrize("platform", sorted(ROBOT_PROFILES))
+@pytest.mark.parametrize("platform", sorted(GROUND_PROFILES))
 def test_a_robot_on_a_16_degree_ramp_marks_nothing(platform):
     """Driving up, down, or standing across the ramp, both ways."""
     scenes = (
@@ -267,7 +267,7 @@ def test_a_robot_on_a_16_degree_ramp_marks_nothing(platform):
         assert after.tobytes() == before.tobytes()
 
 
-@pytest.mark.parametrize("platform", sorted(ROBOT_PROFILES))
+@pytest.mark.parametrize("platform", sorted(GROUND_PROFILES))
 def test_a_16_degree_ramp_ahead_adds_nothing_and_clears_once_on_it(platform):
     """A level robot 0.3 m from a ramp's foot, then pitched up onto it.
 
@@ -295,7 +295,7 @@ def test_a_16_degree_ramp_ahead_adds_nothing_and_clears_once_on_it(platform):
     assert after.tobytes() == before.tobytes()
 
 
-@pytest.mark.parametrize("platform", sorted(ROBOT_PROFILES))
+@pytest.mark.parametrize("platform", sorted(GROUND_PROFILES))
 def test_flat_ground_and_walls_project_byte_identically(platform):
     """A level floor and vertical walls, some within reach, add nothing."""
     spec = bridge.proximity_spec(platform)
@@ -344,7 +344,7 @@ def rise_reference(cloud, platform, attitude):
 
 
 @pytest.mark.parametrize("roll, pitch", [(0.0, 0.0), (15.0, 0.0), (-8.0, 30.0)])
-@pytest.mark.parametrize("platform", sorted(ROBOT_PROFILES))
+@pytest.mark.parametrize("platform", sorted(GROUND_PROFILES))
 def test_the_height_bound_drops_no_rising_return(platform, roll, pitch):
     """``_rise_mask`` skips low hits early; every one it skips must fail."""
     rng = np.random.default_rng(7)

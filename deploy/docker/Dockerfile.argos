@@ -46,15 +46,17 @@ RUN mkdir -p /opt/filament-sdk \
 # robot plugins. Pinned, because a moving simulator is not a baseline.
 ARG ARGOS_REPO=https://github.com/beltrame/argos3.git
 # Pinned to the 64 MiB Filament handle-arena commit, on top of contact-driven
-# ground-robot traction (the anchor apply_steps.py patches) and robot-mounted
+# ground-robot traction and robot-mounted
 # headlights (the `<spot entity=...>` floodlights make_argos_session.py
 # writes). Its ancestor c236a40f made drift odometry start-relative, matching
 # the external estimator.
+# drone-scout: flight limits and arming; 90a4c804 changes roll/pitch dynamics
+# to derivative on measured rate with 50/10 proportional/derivative gains.
 # A branch name here would mean the simulator changes under the stack without
 # anything in this repository recording that it did. Keep this and the default
 # in deploy/compose/docker-compose.yml the same: they used to disagree, and the
 # compose value silently won every build made through Compose.
-ARG ARGOS_REF=9e2826f0
+ARG ARGOS_REF=90a4c804
 RUN git clone "${ARGOS_REPO}" /src/argos3 \
     && git -C /src/argos3 checkout "${ARGOS_REF}"
 
@@ -92,9 +94,10 @@ RUN cmake -S /src/argos3/src -B /src/argos3/build \
     && cmake --install /src/argos3/build
 
 # Incremental rebuild preserves the expensive upstream/Filament build cache.
-COPY deploy/patches/argos /tmp/swarmdeck-steps
-RUN python3 /tmp/swarmdeck-steps/apply_steps.py /src/argos3 \
-    && python3 /tmp/swarmdeck-steps/apply_parked_lidar.py /src/argos3 \
+COPY deploy/patches/argos /tmp/swarmdeck-patches
+RUN python3 /tmp/swarmdeck-patches/apply_parked_lidar.py /src/argos3 \
+    && python3 /tmp/swarmdeck-patches/apply_due_rows_readback.py /src/argos3 \
+    && python3 /tmp/swarmdeck-patches/apply_unit_odometry.py /src/argos3 \
     && cmake --build /src/argos3/build -j4 \
     && cmake --install /src/argos3/build
 

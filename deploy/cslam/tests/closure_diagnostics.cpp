@@ -18,5 +18,29 @@ int main() {
   assert(cslam::diagnostic_radians(std::numeric_limits<double>::quiet_NaN()) == "null");
   weights(1) = std::numeric_limits<double>::infinity();
   assert(cslam::closure_diagnostics(graph, weights).find("\"weight\":null") != std::string::npos);
+  // Change runtime parameters to catch evidence that merely repeats defaults.
+  gtsam::NonlinearFactorGraph runtime_graph;
+  runtime_graph.addPrior(key('A', 0), gtsam::Pose3(), noise);
+  gtsam::Values seed;
+  seed.insert(key('A', 0), gtsam::Pose3());
+  cslam::DiagnosticGncParams params;
+  params.setLossType(gtsam::GM);
+  params.muStep = 1.7;
+  params.maxIterations = 23;
+  params.relativeCostTol = 0.002;
+  params.weightsTol = 0.003;
+  params.baseOptimizerParams.maxIterations = 17;
+  params.setKnownInliers({0});
+  gtsam::GncOptimizer<cslam::DiagnosticGncParams> optimizer(runtime_graph, seed, params);
+  optimizer.setInlierCostThresholds(7.5);
+  optimizer.optimize();
+  const auto evidence = cslam::gnc_configuration(runtime_graph, optimizer);
+  assert(evidence.find("\"loss_family\":\"GM\"") != std::string::npos);
+  assert(evidence.find("\"max_iterations\":23") != std::string::npos);
+  assert(evidence.find("\"lm_max_iterations\":17") != std::string::npos);
+  assert(evidence.find("\"threshold_values\":[{\"value\":7.5,\"count\":1}]") != std::string::npos);
+  assert(evidence.find("\"frontend_min_inliers\":null") != std::string::npos);
+  assert(evidence.find("\"frontend_min_inliers_reason\":\"parameter_unavailable\"") != std::string::npos);
+  assert(evidence.find("\"pose_prior\":{\"count\":1,\"min_weight\":1,\"max_weight\":1}") != std::string::npos);
   std::cout << json << std::endl;
 }

@@ -2,6 +2,7 @@
 
 import sys
 import threading
+import time
 from types import ModuleType, SimpleNamespace as NS
 from unittest.mock import Mock
 
@@ -39,22 +40,56 @@ class Exploration:
         self.stopped += 1
 
 
+def stub_planner_config(monkeypatch):
+    """mgg_msgs' PlannerConfigState and rclpy's QoS, without ROS."""
+    messages = ModuleType("mgg_msgs.msg")
+    messages.PlannerConfigState = object
+    monkeypatch.setitem(sys.modules, "mgg_msgs.msg", messages)
+    if "rclpy" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "rclpy", ModuleType("rclpy"))
+    monkeypatch.setitem(
+        sys.modules,
+        "rclpy.qos",
+        NS(
+            QoSProfile=lambda **kwargs: NS(**kwargs),
+            DurabilityPolicy=NS(TRANSIENT_LOCAL="transient_local"),
+            ReliabilityPolicy=NS(RELIABLE="reliable"),
+        ),
+    )
+
+
 def rig(monkeypatch, probe_outcome="failed"):
+    """GoalExploration against a simulated MGG (test_planner_config), which
+    applies each target request and publishes its configuration."""
+    from adapters.test.test_planner_config import SimulatedMgg
+
     package = ModuleType("mgg_msgs")
     services = ModuleType("mgg_msgs.srv")
     services.PlannerSetExplorationTarget = NS(Request=TargetRequest)
     monkeypatch.setitem(sys.modules, "mgg_msgs", package)
     monkeypatch.setitem(sys.modules, "mgg_msgs.srv", services)
+    stub_planner_config(monkeypatch)
+    mgg = SimulatedMgg()
     targets = []
     client = Mock()
-    client.service_is_ready.return_value = True
-    client.call_async.side_effect = lambda request: targets.append(
-        (request.active, request.target.x, request.target.y)
-    )
+    client.service_is_ready.side_effect = lambda: mgg.ready
+
+    def call_async(request):
+        targets.append((request.active, request.target.x, request.target.y))
+        point = (
+            (request.target.x, request.target.y, request.target.z)
+            if request.active
+            else None
+        )
+        return mgg.request("target", point)
+
+    client.call_async.side_effect = call_async
     bridge = Mock()
     bridge.id = "robot_1"
+    bridge.robot_type = "iridia_drone"  # goal exploration is the drone's
     bridge._goal_generation = 9
     bridge._goal_lock = threading.RLock()
+    bridge.exploration_refusal = None
     bridge._odom_pose = {"x": 0.0, "y": 0.0, "z": 0.0, "yaw": 0.0}
     bridge.node.create_client.return_value = client
     planner = Mock()
@@ -64,8 +99,19 @@ def rig(monkeypatch, probe_outcome="failed"):
     explorer = GoalExploration(
         bridge, planner, exploration, {"explore_to_goal_probe_period_s": 0.5}
     )
+    mgg.subscribe(bridge.planner_config.on_state)
+    explorer.mgg = mgg
     explorer._next_probe = 0.0
     return explorer, planner, exploration, targets
+
+
+def target_cleared(explorer):
+    """Let the target reconcile (its settle windows pass), then whether MGG
+    holds no exploration target."""
+    later = time.monotonic() + 1000.0
+    for step in range(40):
+        explorer.target.tick(later + 0.5 * step)
+    return explorer.mgg.state["target"] is None
 
 
 def settle(explorer):
@@ -110,7 +156,7 @@ def test_explores_toward_the_goal_then_navigates_once_a_route_exists(monkeypatch
     assert planner.probe_route.call_args.args == (requested,)
     explorer.tick()
     assert not exploration.active and exploration.stopped == 1
-    assert targets[-1][0] is False
+    assert target_cleared(explorer)
     planner.claim_objective.assert_called_once_with("navigate", requested, probe=None)
     assert explorer.display_goal is None
 
@@ -128,7 +174,7 @@ def test_exploration_running_out_fails_the_goal_with_that_reason(monkeypatch):
         "ended (complete: no frontier left)"
     )
     assert generation == 9
-    assert targets[-1][0] is False and not explorer.active
+    assert target_cleared(explorer) and not explorer.active
 
 
 UNLINKED_POSE = "current pose cannot be linked to the global graph"
@@ -151,7 +197,7 @@ def test_a_wedged_robot_fails_the_goal_after_six_probes(monkeypatch):
     probe_unlinked(explorer, planner, 1)
     planner._fail_if_current.assert_called_once_with(UNLINKED_POSE, 9)
     assert not explorer.active and not exploration.active
-    assert targets[-1][0] is False
+    assert target_cleared(explorer)
     explorer.tick()
     planner._fail_if_current.assert_called_once()
 
@@ -262,46 +308,49 @@ def test_operator_command_ends_it_quietly(monkeypatch):
     explorer, planner, exploration, targets = rig(monkeypatch, "failed")
     explorer.begin({"x": 40.0, "y": 3.0}, {"x": 38.0, "y": 2.0})
     explorer.cancel()
-    assert not explorer.active and targets[-1][0] is False
+    assert not explorer.active and target_cleared(explorer)
     explorer.tick()
     planner._fail_if_current.assert_not_called()
     planner.claim_objective.assert_not_called()
 
 
-def test_the_target_is_sent_again_when_the_planner_service_comes_back(monkeypatch):
+def test_the_target_is_sent_again_to_a_restarted_planner(monkeypatch):
     explorer, _planner, exploration, targets = rig(monkeypatch, "failed")
     explorer.begin({"x": 40.0, "y": 3.0}, {"x": 38.0, "y": 2.0})
     explorer._next_probe = float("inf")
     explorer.tick()
     assert targets == [(True, 38.0, 2.0)]
-    # MGG restarts: its service goes away, then comes back without the target.
-    explorer.client.service_is_ready.return_value = False
+    # The service going away and coming back says nothing of the target.
+    explorer.mgg.ready = False
     explorer.tick()
+    explorer.mgg.ready = True
     explorer.tick()
     assert targets == [(True, 38.0, 2.0)]
-    explorer.client.service_is_ready.return_value = True
+    # MGG restarts: a fresh planner publishes its state, without the target.
+    explorer.mgg.restart()
     explorer.tick()
     assert targets == [(True, 38.0, 2.0), (True, 38.0, 2.0)]
     explorer.tick()
     assert len(targets) == 2 and exploration.active
+    assert explorer.mgg.state["target"] == (38.0, 2.0, 0.0)
 
 
-def test_a_service_coming_back_after_the_goal_ended_sends_nothing(monkeypatch):
+def test_a_planner_restarting_after_the_goal_ended_is_sent_nothing(monkeypatch):
     explorer, _planner, _exploration, targets = rig(monkeypatch, "failed")
     explorer.begin({"x": 40.0, "y": 3.0}, {"x": 38.0, "y": 2.0})
     explorer.cancel()
-    explorer.client.service_is_ready.return_value = False
+    assert target_cleared(explorer)
+    sent = len(targets)
+    explorer.mgg.restart()
     explorer.tick()
-    explorer.client.service_is_ready.return_value = True
-    explorer.tick()
-    assert targets == [(True, 38.0, 2.0), (False, 0.0, 0.0)]
+    assert len(targets) == sent and targets[-1][0] is False
 
 
 def test_no_handoff_when_exploration_cannot_start(monkeypatch):
     explorer, _planner, exploration, targets = rig(monkeypatch)
     exploration.start = lambda: None
     assert not explorer.begin({"x": 40.0, "y": 3.0}, {"x": 38.0, "y": 2.0})
-    assert not explorer.active and targets[-1][0] is False
+    assert not explorer.active and target_cleared(explorer)
 
 
 def test_a_superseded_goal_generation_starts_no_exploration(monkeypatch):
@@ -324,6 +373,7 @@ def refused_then_routed_rig(monkeypatch):
     """A real planner whose first objective is refused for an explorable
     reason (later ones are routed), with a real GoalExploration installed."""
     from adapters.test.test_objective_planning import NO_ROUTE, Response
+    from adapters.test.test_planner_config import SimulatedMgg
 
     bridge, planner, client = planning_rig(
         monkeypatch,
@@ -335,11 +385,23 @@ def refused_then_routed_rig(monkeypatch):
     )
     services = sys.modules["mgg_msgs.srv"]
     services.PlannerSetExplorationTarget = NS(Request=TargetRequest)
+    stub_planner_config(monkeypatch)
+    mgg = SimulatedMgg()
     target_client = Mock()
     target_client.service_is_ready.return_value = True
+    target_client.call_async.side_effect = lambda request: mgg.request(
+        "target",
+        (
+            (request.target.x, request.target.y, request.target.z)
+            if request.active
+            else None
+        ),
+    )
     bridge.node.create_client.return_value = target_client
     exploration = Exploration()
     explorer = GoalExploration(bridge, planner, exploration, {})
+    explorer.mgg = mgg
+    mgg.subscribe(bridge.planner_config.on_state)
     bridge.goal_exploration = explorer
     return bridge, planner, explorer, exploration, target_client
 
@@ -401,7 +463,7 @@ def test_an_operator_claim_after_its_early_cancel_stops_goal_exploration(
 
     assert not explorer.active and not exploration.active
     assert explorer.display_goal is None
-    assert target_client.call_async.call_args.args[0].active is False
+    assert target_cleared(explorer)
     assert planner.execute_claimed(claim_b), "B executes"
     assert bridge.follow_path.call_args.kwargs["expected_generation"] == (
         claim_b.generation
@@ -441,11 +503,13 @@ def test_an_operator_cancel_during_begin_waits_for_the_started_exploration(
     goal_lock = WatchedLock()
     bridge._goal_lock = goal_lock
     published, release = threading.Event(), threading.Event()
+    publish = target_client.call_async.side_effect
 
     def publish_then_pause(request):
         if request.active and not published.is_set():
             published.set()  # A: active, exploration not started yet
             assert release.wait(timeout=5.0)
+        return publish(request)
 
     target_client.call_async.side_effect = publish_then_pause
     claim_a = planner.claim_objective(
@@ -506,7 +570,7 @@ def test_a_battery_return_claim_stops_goal_exploration(monkeypatch):
     claim = planner.claim_objective("return_home")
 
     assert not explorer.active and not exploration.active
-    assert target_client.call_async.call_args.args[0].active is False
+    assert target_cleared(explorer)
     assert planner.execute_claimed(claim), "the return home executes"
     assert bridge.follow_path.call_args.kwargs["expected_generation"] == (
         claim.generation
@@ -518,6 +582,7 @@ def real_planner_rig(monkeypatch, requested=None):
     bridge, planner, client = planning_rig(monkeypatch, response_for)
     services = sys.modules["mgg_msgs.srv"]
     services.PlannerSetExplorationTarget = NS(Request=TargetRequest)
+    stub_planner_config(monkeypatch)
     target_client = Mock()
     target_client.service_is_ready.return_value = True
     bridge.node.create_client.return_value = target_client
@@ -726,3 +791,18 @@ def test_ready_probe_hands_off_without_waiting_for_another_tick(monkeypatch):
     assert not explorer.active
     assert bridge.nav_status == "active"
     assert client.call_async.call_count == 1
+
+
+def test_teleop_pause_keeps_target_and_prevents_a_late_probe_takeover(monkeypatch):
+    explorer, planner, exploration, targets = rig(monkeypatch)
+    explorer.active = True
+    exploration.active = True
+    exploration.teleop_paused = True
+    run = explorer._run
+    explorer.tick()
+    planner.probe_route.assert_not_called()
+    explorer._navigate(run, {"x": 2, "y": 0}, None)
+    explorer._fail_wedged(run, "blocked")
+    assert explorer.active and exploration.active
+    planner.claim_objective.assert_not_called()
+    assert exploration.stopped == 0

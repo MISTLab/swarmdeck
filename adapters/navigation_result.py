@@ -2,6 +2,14 @@
 
 import re
 
+# Nav2's action server aborts a goal it never ran, with an empty result, when
+# the goal sat in its pending slot as the goal before it was cancelled
+# (terminate_all, "Aborting handle."): a path splice sent just after a
+# certification withdrawal. Not the controller's verdict on the path, so it is
+# retried as one: fleet6-integ7-r2 robot_1's Return Home ended "controller
+# failed" on one such abort (sim 1312.1).
+DISCARDED_GOAL = "aborted with no error: Nav2 discarded the goal unrun"
+
 
 def is_recoverable_controller_failure(reason) -> bool:
     """Recognize controller rejection/patience, not proof of a physical stall.
@@ -20,14 +28,17 @@ def is_recoverable_controller_failure(reason) -> bool:
             r"\bcontroller patience exceeded\b|\bfailed_to_make_progress\b"
             r"|\bno valid trajectories\b|\bno[ _]valid[ _]control\b"
             r"|\binvalid[ _]path\b"
-            r"|(?:^|;\s*)error_code=104(?:\s*;|\s*$)",
+            r"|(?:^|;\s*)error_code=104(?:\s*;|\s*$)"
+            r"|" + re.escape(DISCARDED_GOAL),
             reason,
             re.IGNORECASE,
         )
     )
 
 
-def navigation_failure_reason(result):
+def navigation_failure_reason(result, *, aborted=False):
+    """The failure's diagnostics; for an ``aborted`` goal without any,
+    DISCARDED_GOAL."""
     parts = []
     for field in ("error_msg", "message"):
         value = str(getattr(result, field, "") or "")
@@ -52,4 +63,4 @@ def navigation_failure_reason(result):
             parts.insert(0, label)
     if code not in (None, "", 0, "0"):
         parts.append(f"error_code={code}")
-    return "; ".join(parts) or None
+    return "; ".join(parts) or (DISCARDED_GOAL if aborted else None)

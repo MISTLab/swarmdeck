@@ -181,3 +181,14 @@ test('the send-time telemetry age is a clock: a keep-alive stores it without a r
   assert.equal(keepalive.drawable, false);
   assert.equal(keepalive.value.live_mapping?.telemetry_age_s, 1.7);
 });
+
+test('pad circles in the live 3D map use the robot navigation transform', () => {
+  const state = robotState();
+  state.pad_exclusions = [toWorld({drone_id: 'd', x: 1, y: 0, z: 0, radius_m: 2.4}, placement)];
+  const projected = liveTelemetryMapRobot(state, componentNavigation);
+  const pad = projected.pad_exclusions![0];
+  assert.ok(Math.abs(pad.x - 10) < 1e-9);
+  assert.ok(Math.abs(pad.y - 21) < 1e-9);
+  assert.equal(pad.z, 1);
+  assert.equal(pad.radius_m, 2.4);
+});

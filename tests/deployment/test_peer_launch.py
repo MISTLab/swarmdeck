@@ -81,7 +81,7 @@ def test_blank_compose_camera_values_use_namespace_defaults(monkeypatch, tmp_pat
 @pytest.mark.parametrize(
     "provider,sim_time,expected_sigma",
     [
-        ("simulation", "true", 0.002),
+        ("simulation", "true", 0.001),
         ("superodometry", "false", 0.10),
         ("fast_livo2", "false", 0.10),
         ("unknown", "false", 0.10),
@@ -122,7 +122,7 @@ def test_cslam_translation_gate_is_tighter_only_for_simulation(
         floor = overrides.get("frontend.registration_odom_translation_floor_m", 0.25)
         cap = overrides.get("frontend.registration_odom_max_translation_error_m", 0.0)
         assert floor == (0.2 if provider == "simulation" else 0.25)
-        assert cap == (1.0 if provider == "simulation" else 0.0)
+        assert cap == (3.0 if provider == "simulation" else 0.0)
 
 
 def test_each_peer_start_claims_fresh_persisted_run(monkeypatch, tmp_path):
@@ -259,7 +259,7 @@ def test_spacing_override_is_passed_to_every_compose_peer():
     services = yaml.safe_load((root / "deploy/compose/docker-compose.yml").read_text())[
         "services"
     ]
-    for name in ("peer0", "peer1", "peer2", "peer3"):
+    for name in ("peer0", "peer1", "peer2", "peer3", "peer4", "peer5"):
         assert (
             services[name]["environment"]["SWARMDECK_CSLAM_KEYFRAME_SPACING_M"]
             == "${SWARMDECK_CSLAM_KEYFRAME_SPACING_M:-0.5}"
@@ -273,3 +273,22 @@ def test_simulation_spacing_rejects_invalid_values(monkeypatch, value):
     with pytest.raises(ValueError, match="finite and positive"):
         module.simulation_keyframe_overrides("simulation")
     assert module.simulation_keyframe_overrides("fast_livo2") == {}
+
+
+@pytest.mark.parametrize("platform,requested", [("bunker", "false"), ("drone", "true")])
+def test_disabled_depth_launch_ignores_invalid_numeric_environment(
+    monkeypatch, tmp_path, platform, requested
+):
+    monkeypatch.setenv("SWARMDECK_MISSION_ID", "6f6afc5c-9a34-4eb4-8243-731629872d25")
+    monkeypatch.setenv("SWARMDECK_PEER_NAMES", '["alpha"]')
+    monkeypatch.setenv("SWARMDECK_PEER_INDEX", "0")
+    monkeypatch.setenv("ROS_DOMAIN_ID", "173")
+    monkeypatch.setenv("SWARMDECK_MAP_STORE", str(tmp_path))
+    monkeypatch.setenv("SWARMDECK_PEER_PLATFORMS", json.dumps({"alpha": platform}))
+    monkeypatch.setenv("SWARMDECK_DEPTH_ENABLED", requested)
+    monkeypatch.setenv("SWARMDECK_DEPTH_STRIDE", "invalid-but-disabled")
+    nodes = _load(monkeypatch).generate_launch_description()
+    bridge = next(
+        node for node in nodes if getattr(node, "name", "") == "onboard_mapper"
+    )
+    assert bridge.parameters[0]["depth_stride"] == 8

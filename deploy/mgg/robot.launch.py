@@ -4,12 +4,19 @@ from pathlib import Path
 import json
 import os
 import re
+import sys
 import uuid
 
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, ExecuteProcess, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+
+# The repository (or image) root holding the shared `adapters` namespace
+# package: /app in the MGG image, the mounted checkout on a robot.
+_ROOT = str(Path(__file__).resolve().parents[2])
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
 
 # Every planner publishes its global roadmap to one shared topic and reads the
 # others' from it, dropping its own (upstream's mgg_argos swarm launch).
@@ -18,11 +25,48 @@ ROADMAP_REMAPS = [
     ("neighbour_graph_out", ROADMAP_TOPIC),
     ("neighbour_graph_in", ROADMAP_TOPIC),
 ]
+# MGG's fleet auction: every planner publishes its bids and awards to one
+# shared topic each and reads its peers' from it, as it does roadmaps. MGG
+# creates these publishers and subscriptions only with fleet.enabled.
+TOUR_BID_TOPIC = "/mgg/tour_bids"
+TOUR_AWARD_TOPIC = "/mgg/tour_awards"
+TOUR_REMAPS = [
+    ("tour_bid_out", TOUR_BID_TOPIC),
+    ("tour_bid_in", TOUR_BID_TOPIC),
+    ("tour_award_out", TOUR_AWARD_TOPIC),
+    ("tour_award_in", TOUR_AWARD_TOPIC),
+]
 # Radius of each terrain no-go zone SwarmDeck publishes on no_go_zones
 # (MGG's own default, pinned here). The adapter's
 # terrain_exclusions.DEFAULT_NO_GO_REACH_M must cover it plus the largest
 # planning footprint's half-diagonal (tests/deployment/test_mgg_launch.py).
 NO_GO_RADIUS_M = 1.5
+# Where the v2 local planner (mgg_local_planner_node) runs, under <robot>/mgg:
+# the planner reads its status at local_planner/status. Its guidance and
+# no-go inputs are remapped up to the planner's <robot>/mgg topics.
+LOCAL_PLANNER_NAMESPACE = "local_planner"
+
+
+# Stable P2 eligibility bits, distinct from the local planner's ground/air
+# motion model. Hardware product names share their physical platform's bit.
+COVERAGE_TYPES = {
+    "bunker": 0,
+    "agilex_bunker": 0,
+    "botman": 0,
+    "aslan": 0,
+    "scout_mini": 1,
+    "scout-mini": 1,
+    "spot": 2,
+    "boston_dynamics_spot": 2,
+    "drone": 3,
+}
+
+
+def coverage_type_for_platform(platform):
+    try:
+        return COVERAGE_TYPES[platform]
+    except (KeyError, TypeError):
+        raise ValueError(f"Unsupported coverage robot platform: {platform!r}") from None
 
 
 def map_backend_parameters(robot):
@@ -62,6 +106,44 @@ def _env_flag(name, default):
     raise ValueError(f"Invalid {name}: {value!r}")
 
 
+def omniplanner_node(ns, frame, odom, tf_remaps, common, overrides):
+    """OmniPlanner on this robot's MOLA map, with the robot's own geometry."""
+    from ament_index_python.packages import get_package_share_directory
+
+    config = Path(get_package_share_directory("gbplanner")) / "config/swarmdeck/omniplanner.yaml"
+    size = overrides.get("RobotParams.size", [1.0, 1.0, 0.4])
+    mine = {
+        "PlanningParams.global_frame_id": frame,
+        "RobotParams.size": size,
+        # Samples sit this high over the floor: the robot box (2 x base
+        # height) clears the floor voxels by 0.2 m, as upstream's 0.3 m does.
+        "PlanningParams.max_ground_height": size[2] / 2.0 + 0.2,
+        "PlanningParams.robot_height": size[2] / 2.0,
+        "map.mola.peer_root": overrides["map.mola.peer_root"],
+        "map.resolution": overrides["map.resolution"],
+    }
+    for key in (
+        "RobotParams.size_extension",
+        "BoundedSpaceParams.Global.min_val",
+        "BoundedSpaceParams.Global.max_val",
+        "PlanningParams.max_inclination",
+        "PlanningParams.v_max",
+    ):
+        if key in overrides:
+            mine[key] = overrides[key]
+    for key in ("fov", "center_offset"):
+        if f"SensorParams.VLP16.{key}" in overrides:
+            mine[f"SensorParams.OS064.{key}"] = overrides[f"SensorParams.VLP16.{key}"]
+    return Node(
+        package="gbplanner",
+        executable="omniplanner_node",
+        namespace=ns,
+        parameters=[str(config), common, mine],
+        remappings=tf_remaps + [("odometry", odom)],
+        output="screen",
+    )
+
+
 def robot_nodes(
     robot,
     frame,
@@ -75,10 +157,18 @@ def robot_nodes(
     planner_overrides=None,
     peers=(),
     robot_poses="cslam",
+    cloud_topic=None,
+    aerial_local_planner=False,
 ):
     """One robot's MGG planner and PCI. With `peers`, the planner shares its
     roadmap with theirs on ROADMAP_TOPIC, placed by robot_poses.py from the
-    `robot_poses` source (robot_poses.SOURCES)."""
+    `robot_poses` source (robot_poses.SOURCES).
+
+    A ground robot also runs MGG's local planner on its raw scan,
+    `cloud_topic` or /<robot>/scan/points; an aerial planner runs its own
+    viewpoint selector on the drone's odometry-frame scan,
+    /<robot>/scan/points_odom and /<robot>/scan/origin_odom, and the local
+    planner too with `aerial_local_planner` (fleet.drone.planner: mgg)."""
     template = os.environ.get("SWARMDECK_PLANNING_FRAME_TEMPLATE")
     if template is not None:
         if template.count("{robot}") != 1:
@@ -92,11 +182,6 @@ def robot_nodes(
     overrides = {
         "PlanningParams.global_frame_id": frame,
         "PlanningParams.robot_id": robot_index,
-        # Upstream waits 15 cycles without a frontier before it repositions
-        # over the global graph, replanning at 10 Hz. PCI's external mode
-        # retries an empty cycle with a backoff, so three cycles reach the
-        # same decision in seconds instead of a minute of standing still.
-        "auto_global_planner_low_gain_rounds": 3,
         # The keyframe map carves free space at keyframes only, so a parked
         # robot's body volume is mostly unobserved until it moves; admit
         # lattice cells over mapped ground whose body volume is partly
@@ -120,13 +205,29 @@ def robot_nodes(
     overrides.update(map_backend_parameters(robot))
     if size:
         overrides["RobotParams.size"] = size
+    aerial = overrides.get("RobotParams.type") == "kAerialRobot"
+    selector_remaps = []
+    if aerial:
+        selector_remaps = [
+            ("scan_points", f"/{robot}/scan/points_odom"),
+            ("scan_origin", f"/{robot}/scan/origin_odom"),
+        ]
+    # SWARMDECK_GROUND_PLANNER=omniplanner: OmniPlanner (gbplanner3, ROS 2
+    # fork) chooses exploration targets; MGG's global planner routes to them
+    # and MGG's local planner drives, as for its own targets.
+    omni = not aerial and os.environ.get("SWARMDECK_GROUND_PLANNER", "mgg") == "omniplanner"
+    explore_source = {"explore.target_source": "omniplanner"} if omni else {}
     nodes = [
         Node(
             package="mgg_ros",
             executable="mggplanner_node",
             namespace=ns,
-            parameters=[params, common, overrides],
-            remappings=tf_remaps + [("odometry", odom)] + ROADMAP_REMAPS,
+            parameters=[params, common, {**overrides, **explore_source}],
+            remappings=tf_remaps
+            + [("odometry", odom)]
+            + ROADMAP_REMAPS
+            + TOUR_REMAPS
+            + selector_remaps,
         ),
         Node(
             package="mgg_pci",
@@ -143,6 +244,37 @@ def robot_nodes(
             remappings=tf_remaps + [("odometry", odom)],
         ),
     ]
+    if omni:
+        nodes.append(omniplanner_node(ns, frame, odom, tf_remaps, common, overrides))
+    if not aerial or aerial_local_planner:
+        nodes.append(
+            Node(
+                package="mgg_ros",
+                executable="mgg_local_planner_node",
+                # Its node name is the planner's, so it reads the same
+                # /**/mggplanner_node parameter file; the namespace keeps
+                # the two apart.
+                namespace=f"{ns}/{LOCAL_PLANNER_NAMESPACE}",
+                parameters=[
+                    params,
+                    common,
+                    overrides,
+                    {
+                        "depth.enabled": sim_time and not aerial,
+                        "depth.frame_convention": "body",
+                    },
+                ],
+                remappings=tf_remaps
+                + [
+                    ("pointcloud", cloud_topic or f"/{robot}/scan/points"),
+                    ("depth_image", f"/{robot}/camera/depth_image"),
+                    ("camera_info", f"/{robot}/camera/camera_info"),
+                    ("odometry", odom),
+                    ("global_guidance", f"/{ns}/global_guidance"),
+                    ("no_go_zones", f"/{ns}/no_go_zones"),
+                ],
+            )
+        )
     if peers:
         nodes.append(
             ExecuteProcess(
@@ -165,6 +297,19 @@ def robot_nodes(
 
 def setup(context):
     get = lambda name: LaunchConfiguration(name).perform(context)
+    platform = get("robot_type")
+    coverage = (
+        {}
+        if not platform
+        else {
+            "RobotParams.coverage_type": coverage_type_for_platform(platform),
+            "RobotParams.type": (
+                "kAerialRobot"
+                if coverage_type_for_platform(platform) == 3
+                else "kGroundRobot"
+            ),
+        }
+    )
     return robot_nodes(
         get("robot"),
         get("navigation_frame"),
@@ -173,12 +318,14 @@ def setup(context):
         get("tf_static"),
         get("params"),
         get("use_sim_time") == "true",
+        planner_overrides=coverage,
     )
 
 
 def generate_launch_description():
     defaults = {
         "robot": "robot_0",
+        "robot_type": "",  # Unspecified legacy direct launch is not P2 eligible.
         "navigation_frame": "odom",
         "odom": "/odom",
         "tf": "/tf",

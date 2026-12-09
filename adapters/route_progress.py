@@ -33,6 +33,8 @@ from dataclasses import dataclass
 import math
 import time
 
+from adapters.seen_clock import SeenClock
+
 DEFAULT_TIMEOUT_S = 30.0
 DEFAULT_MIN_PROGRESS_M = 0.5
 # Arc length beyond the progress reached so far within which the closest route
@@ -93,11 +95,17 @@ def route_points(path) -> tuple[tuple[float, float], ...]:
     return tuple(points)
 
 
+class AmbiguousRouteProgress(RuntimeError):
+    """The nearest projection would leave the established local branch."""
+
+
 def advance_route_progress(
     points,
     pose,
     previous: RouteProgress | None = None,
     window_m: float = SEARCH_WINDOW_M,
+    *,
+    reject_ambiguous: bool = False,
 ) -> RouteProgress | None:
     """Monotone progress of ``pose`` along ``points``.
 
@@ -107,7 +115,10 @@ def advance_route_progress(
     length it reached, and a route that starts behind the robot is joined at
     the robot's actual position rather than at the route's first pose. Ties
     prefer the earlier segment. Returns ``None`` for a route with fewer than
-    two distinct points or an unusable pose.
+    two distinct points or an unusable pose. With reject_ambiguous enabled,
+    a nearest point beyond the first local distance minimum raises
+    AmbiguousRouteProgress: geometry cannot distinguish a return near the
+    previous branch from genuine sparse travel around the bend.
     """
     position = _xy(pose)
     count = len(points)
@@ -123,6 +134,7 @@ def advance_route_progress(
     floor = min(max(0.0, floor), cumulative[-1])
     ceiling = floor + max(0.0, float(window_m))
     best: tuple[float, float, int] | None = None
+    first_branch_end = None
     for index in range(previous.index if previous is not None else 0, count - 1):
         start = cumulative[index]
         if start > ceiling:
@@ -138,12 +150,35 @@ def advance_route_progress(
         fraction = (arc - start) / length
         px, py = ax + fraction * (bx - ax), ay + fraction * (by - ay)
         offset = math.hypot(x - px, y - py)
+        if (
+            reject_ambiguous
+            and previous is not None
+            and best is not None
+            and first_branch_end is None
+            and offset > best[0] + 1e-9
+        ):
+            first_branch_end = best[2]
         if best is None or offset < best[0] - 1e-9:
             best = (offset, arc, index)
     if best is None:
         return previous
     offset, arc, index = best
+    if reject_ambiguous and first_branch_end is not None and index > first_branch_end:
+        raise AmbiguousRouteProgress("ambiguous route progress")
     return RouteProgress(index=index, distance_m=max(floor, arc), offset_m=offset)
+
+
+def _point_at(points, progress: RouteProgress) -> tuple[float, float] | None:
+    """The route point ``progress`` reached."""
+    index = progress.index
+    if not 0 <= index < len(points) - 1:
+        return None
+    start = sum(math.dist(a, b) for a, b in zip(points[:index], points[1 : index + 1]))
+    (ax, ay), (bx, by) = points[index], points[index + 1]
+    length = math.dist(points[index], points[index + 1])
+    fraction = (progress.distance_m - start) / length if length > 0.0 else 0.0
+    fraction = min(1.0, max(0.0, fraction))
+    return ax + fraction * (bx - ax), ay + fraction * (by - ay)
 
 
 def _bounded(value, default, *, minimum=0.0):
@@ -161,7 +196,9 @@ class RouteProgressWatchdog:
 
     ``observe`` must be called periodically. It resets on every new path
     object, whenever the goal is not active, and on ``reset``, so a stall can
-    never be inherited by a later goal. A timeout of zero disables it.
+    never be inherited by a later goal; ``splice`` changes the path within
+    the same goal and keeps the clock. A timeout of zero disables it. The
+    timeout counts the seconds ``observe`` saw pass (adapters/seen_clock.py).
     """
 
     def __init__(
@@ -177,6 +214,7 @@ class RouteProgressWatchdog:
         self.window_m = _bounded(window_m, SEARCH_WINDOW_M)
         if self.window_m <= 0.0:
             self.window_m = SEARCH_WINDOW_M
+        self._clock = SeenClock()
         self.reset()
 
     @property
@@ -190,6 +228,38 @@ class RouteProgressWatchdog:
         self._anchor_distance = 0.0
         self._anchor_time: float | None = None
         self._fired = False
+        # Progress since the anchor, carried across a splice onto a new path.
+        self._carried_m: float | None = None
+
+    def splice(self, path) -> None:
+        """Follow ``path`` from now on without restarting the stall clock.
+
+        A spliced local path replaces the executing one under the same goal:
+        the progress made since the anchor carries over, and the anchor time
+        is kept, so frequent splices cannot hide a stall.
+        """
+        if self._path is None or self._anchor_time is None:
+            self.reset()
+            self._path = path
+            self._points = route_points(path)
+            return
+        carried = self._carried_m
+        reached = None
+        if self.progress is not None:
+            carried = self.progress.distance_m - self._anchor_distance
+            reached = _point_at(self._points, self.progress)
+        self._path = path
+        self._points = route_points(path)
+        # The furthest point reached, not the robot now: rocking back across
+        # a splice must not be earned again as progress.
+        self.progress = advance_route_progress(
+            self._points, reached, None, self.window_m
+        )
+        if self.progress is None:
+            self._carried_m = carried or 0.0
+        else:
+            self._anchor_distance = self.progress.distance_m - (carried or 0.0)
+            self._carried_m = None
 
     def observe(self, now: float, pose, path, active: bool) -> bool:
         """Record one observation; return True once when the route stalled.
@@ -199,6 +269,7 @@ class RouteProgressWatchdog:
         object restarts the clock. ``active`` says whether that controller
         goal is still running; anything else resets the watchdog.
         """
+        now = self._clock.read(now)
         if not self.enabled or not active or path is None:
             self.reset()
             return False
@@ -214,6 +285,9 @@ class RouteProgressWatchdog:
         if progress is None:
             return False
         self.progress = progress
+        if self._carried_m is not None:
+            self._anchor_distance = progress.distance_m - self._carried_m
+            self._carried_m = None
         if (
             self._anchor_time is None
             or progress.distance_m - self._anchor_distance >= self.min_progress_m
@@ -268,9 +342,13 @@ def route_progress_tick(bridge, now: float | None = None) -> bool:
 
     Called from each bridge's periodic loop. The route is the retained
     FollowPath plan (``_follow_path_display``) and counts as active only while
-    it still owns the current goal generation, ``nav_status`` is ``active``
-    and the controller has accepted the goal. Anything else, including an
-    operator PointGoalAction goal, leaves the watchdog reset.
+    it still owns the current goal generation and ``nav_status`` is
+    ``active``. Anything else, including an operator PointGoalAction goal,
+    leaves the watchdog reset. A path break or restart within the route holds
+    its stall clock until the controller accepts the next path, which the
+    bridge splices in: replanned every 0.5 s, a Bunker jammed against a block
+    stood 752 s with the clock restarted at each break, never reported
+    (fleet6-integ12-r2 robot_3, 2026-11-21).
     """
     watchdog = bridge_route_watchdog(bridge)
     if not watchdog.enabled:
@@ -285,11 +363,12 @@ def route_progress_tick(bridge, now: float | None = None) -> bool:
         and generation is not None
         and retained[0] == generation
         and getattr(bridge, "nav_status", None) == "active"
-        and getattr(bridge, "_goal_handle", None) is not None
     )
     if not active:
         watchdog.observe(now, None, None, False)
         return False
+    if getattr(bridge, "_goal_handle", None) is None:
+        return False  # Not yet accepted: no goal to cancel, the clock holds.
     plan = retained[1]
     frame = getattr(plan, "frame_id", None)
     pose = bridge._route_progress_pose(frame)

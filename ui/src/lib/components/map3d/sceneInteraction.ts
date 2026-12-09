@@ -1,3 +1,5 @@
+import type { GoalIntent } from '../../stores/goalIntent.ts';
+
 type XY = { x: number; y: number };
 type XYZ = { x: number; y: number; z: number };
 
@@ -10,6 +12,8 @@ export interface InteractionScene {
   pitch: number;
   panBy(dx: number, dy: number): void;
   groundAt(ndc: NDC): XYZ | null;
+  /** The displayed terrain surface the pointer's ray meets, or null. */
+  surfaceAt(ndc: NDC): XYZ | null;
   robotAt(ndc: NDC): string | null;
   detectionAt(ndc: NDC): string | null;
   /** The goal cursor ring that follows the pointer in goal mode. */
@@ -42,10 +46,23 @@ export interface SceneInteractionHost<S> {
   drawnRobotIds(): string[];
   selected(): readonly string[];
   canNavigate(robotId: string): boolean;
-  sendGoal(context: LiveGoalContext<S>, robotId: string, goal: XYZ & { yaw: number }): Promise<void>;
+  /** Snapshot the goal click as it starts (an Explore here, and whose). */
+  beginGoal(): GoalIntent;
+  /**
+   * `goal` is the ground pick; `surface`, the displayed surface the click hit
+   * (a drone's goal); `intent`, the click's snapshot from `beginGoal`.
+   */
+  sendGoal(
+    context: LiveGoalContext<S>,
+    robotId: string,
+    goal: XYZ & { yaw: number },
+    surface: XYZ | null,
+    intent: GoalIntent
+  ): Promise<void>;
   goalFailed(message: string): void;
-  cancelGoalMode(): void;
-  finishGoal(goal: XY): void;
+  /** Leave goal mode; with `intent`, only if still the one that click began in. */
+  cancelGoalMode(intent?: GoalIntent): void;
+  finishGoal(goal: XY, intent: GoalIntent): void;
   selectRobot(robotId: string, additive: boolean): void;
   selectDetection(id: string | null): void;
   detectionSelected(): string | null;
@@ -100,7 +117,8 @@ export class SceneInteraction<S> {
         this.host.cameraMoved();
       }
       if (this.panning) {
-        scene.panBy(-dx * PAN_GAIN, -dy * PAN_GAIN);
+        // Dragging moves the map with the pointer, not the viewpoint.
+        scene.panBy(dx * PAN_GAIN, dy * PAN_GAIN);
       } else {
         scene.yaw -= dx * ORBIT_GAIN;
         scene.pitch = Math.max(0.12, Math.min(1.48, scene.pitch + dy * ORBIT_GAIN));
@@ -147,7 +165,7 @@ export class SceneInteraction<S> {
       const hit = scene.groundAt(ndc);
       if (hit) {
         // A goal refused before sending leaves the reticle to the next hover.
-        if (live && !(await this.sendGoal(live, hit))) return;
+        if (live && !(await this.sendGoal(live, hit, scene.surfaceAt(ndc)))) return;
         if (!live) host.cancelGoalMode();
         scene.reticle.visible = false;
         host.requestRender();
@@ -172,7 +190,7 @@ export class SceneInteraction<S> {
   }
 
   /** False when the goal was refused before anything was sent. */
-  private async sendGoal(live: LiveGoalContext<S>, hit: XYZ): Promise<boolean> {
+  private async sendGoal(live: LiveGoalContext<S>, hit: XYZ, surface: XYZ | null): Promise<boolean> {
     const host = this.host;
     if (!live.solutionOrderKnown || live.solutionOrder === undefined) {
       host.cancelGoalMode();
@@ -183,14 +201,16 @@ export class SceneInteraction<S> {
       host.cancelGoalMode();
       return false;
     }
+    // The click is what it was when it started, however long its requests take.
+    const intent = host.beginGoal();
     try {
       for (const id of targets) {
-        await host.sendGoal(live, id, { x: hit.x, y: hit.y, z: hit.z, yaw: 0 });
+        await host.sendGoal(live, id, { x: hit.x, y: hit.y, z: hit.z, yaw: 0 }, surface, intent);
       }
-      host.finishGoal({ x: hit.x, y: hit.y });
+      host.finishGoal({ x: hit.x, y: hit.y }, intent);
     } catch (reason) {
       host.goalFailed(reason instanceof Error ? reason.message : String(reason));
-      host.cancelGoalMode();
+      host.cancelGoalMode(intent);
     }
     return true;
   }

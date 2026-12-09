@@ -1,10 +1,13 @@
 <script lang="ts">
-  import { isGoalShortcut, isTypingTarget } from './shortcuts';
+  import { isGoalShortcut, isTypingTarget, verticalKey } from './shortcuts';
+  import { verticalVelocity } from '../fleet/flightStatus';
   import {
     ArrowDown,
     ArrowLeft,
     ArrowRight,
     ArrowUp,
+    ChevronsDown,
+    ChevronsUp,
     CircleSlash,
     Crosshair,
     Gauge,
@@ -27,6 +30,22 @@
       robot?.online
     )
   );
+  // Move up / Move down: only a drone flies (drone scout §5).
+  const canFly = $derived(Boolean(activeId && fleet.can(activeId, 'flight')));
+
+  type Vertical = 'rise' | 'descend';
+  const VERTICALS: Vertical[] = ['rise', 'descend'];
+  let verticalPointers = $state<Record<Vertical, number | null>>({ rise: null, descend: null });
+  let verticalKeys = $state<Record<Vertical, boolean>>({ rise: false, descend: false });
+
+  function verticalHeld(vertical: Vertical): boolean {
+    return verticalPointers[vertical] !== null || verticalKeys[vertical];
+  }
+
+  function currentVertical(): number {
+    return canFly ? verticalVelocity(verticalHeld('rise'), verticalHeld('descend')) : 0;
+  }
+
   // Operator setting, defaulting to the arrow pad: one button per direction is
   // what a finger on a tablet can hit, where a thumbstick needs a sustained
   // drag held at the right angle.
@@ -41,6 +60,8 @@
 
   let driveTimer: number | null = null;
   let driving = false;
+  // Selection can change before effects clean up: stop the robot we actually drove.
+  let driveTarget: { id: string; flying: boolean } | null = null;
   let driveLabel = $state('Ready');
   let maxSpeed = $state(0.5);
   let bodyHeight = $state(0.0);
@@ -80,7 +101,12 @@
     const wasDriving = driving;
     stopTimer();
     driving = false;
-    if (activeId && (wasDriving || force)) actions.drive(activeId, 0, 0);
+    const target = driveTarget ?? (activeId ? { id: activeId, flying: canFly } : null);
+    driveTarget = null;
+    if (target && (wasDriving || force)) {
+      if (target.flying) actions.drive(target.id, 0, 0, 0);
+      else actions.drive(target.id, 0, 0);
+    }
     driveLabel = 'Ready';
   }
 
@@ -150,34 +176,42 @@
     return vectorFor(heldDirs());
   }
 
-  function labelFor(linear: number, angular: number): string {
+  function labelFor(linear: number, angular: number, vertical = 0): string {
     const parts: string[] = [];
     if (linear > 0) parts.push('Forward');
     else if (linear < 0) parts.push('Reverse');
     if (angular > 0) parts.push('left');
     else if (angular < 0) parts.push('right');
-    return parts.length ? parts.join(' ') : 'Ready';
+    if (vertical > 0) parts.push('up');
+    else if (vertical < 0) parts.push('down');
+    const text = parts.join(' ');
+    return text ? text[0].toUpperCase() + text.slice(1) : 'Ready';
   }
 
   function updateDrive() {
     if (!activeId || !canDrive) return;
     const [linear, angular] = currentVector();
-    if (linear === 0 && angular === 0) {
+    const vertical = currentVertical();
+    if (linear === 0 && angular === 0 && vertical === 0) {
       stopDrive();
       return;
     }
     navigation.cancelGoalMode();
-    actions.drive(activeId, linear, angular);
+    // A drone always carries its vertical speed, zero included; a ground robot never does.
+    const id = activeId;
+    const flying = canFly;
+    const send = () => actions.drive(id, linear, angular, flying ? vertical : undefined);
+    driveTarget = { id, flying };
+    send();
     driving = true;
-    driveLabel = labelFor(linear, angular);
+    driveLabel = labelFor(linear, angular, vertical);
     stopTimer();
-    driveTimer = window.setInterval(() => {
-      if (activeId) actions.drive(activeId, linear, angular);
-    }, 120);
+    driveTimer = window.setInterval(send, 120);
   }
 
   function resetKeys() {
     for (const direction of DIRECTIONS) keyDirs[direction] = false;
+    for (const vertical of VERTICALS) verticalKeys[vertical] = false;
   }
 
   function hardStop() {
@@ -199,6 +233,14 @@
     updateDrive();
   }
 
+  function pressVertical(event: PointerEvent, vertical: Vertical) {
+    if (!activeId || !canDrive || !canFly) return;
+    event.preventDefault();
+    verticalPointers[vertical] = event.pointerId;
+    (event.currentTarget as HTMLButtonElement).setPointerCapture(event.pointerId);
+    updateDrive();
+  }
+
   /** Release only what this pointer was holding; other fingers keep driving. */
   function releasePointer(pointerId: number): boolean {
     let released = false;
@@ -208,11 +250,18 @@
         released = true;
       }
     }
+    for (const vertical of VERTICALS) {
+      if (verticalPointers[vertical] === pointerId) {
+        verticalPointers[vertical] = null;
+        released = true;
+      }
+    }
     return released;
   }
 
   function resetPad() {
     for (const direction of DIRECTIONS) padPointers[direction] = null;
+    for (const vertical of VERTICALS) verticalPointers[vertical] = null;
   }
 
   function keyDirection(event: KeyboardEvent): Direction | null {
@@ -266,6 +315,7 @@
   $effect(() => {
     driveMode;
     canDrive;
+    canFly;
     untrack(() => {
       resetJoystick();
       resetPad();
@@ -275,7 +325,7 @@
   });
 
   $effect(() => {
-    const id = activeId;
+    activeId;
     const down = (event: KeyboardEvent) => {
       if (event.repeat || isTypingTarget(event.target)) return;
       if (isGoalShortcut(event)) {
@@ -285,6 +335,13 @@
         }
         return;
       }
+      const vertical = canFly ? verticalKey(event) : null;
+      if (vertical) {
+        event.preventDefault();
+        verticalKeys[vertical] = true;
+        updateDrive();
+        return;
+      }
       const direction = keyDirection(event);
       if (!direction) return;
       event.preventDefault();
@@ -292,6 +349,14 @@
       updateDrive();
     };
     const up = (event: KeyboardEvent) => {
+      // A key already held must release even after modifiers or focus change.
+      // The stricter shortcut/typing checks apply only when starting a climb.
+      const vertical = canFly ? verticalKey({ key: event.key, code: event.code }) : null;
+      if (vertical && verticalKeys[vertical]) {
+        verticalKeys[vertical] = false;
+        updateDrive();
+        return;
+      }
       if (isTypingTarget(event.target)) return;
       const direction = keyDirection(event);
       if (!direction) return;
@@ -313,18 +378,21 @@
       resetPad();
       stopDrive();
     };
+    const visibilityChanged = () => {
+      if (document.hidden && canFly) clearAll();
+    };
+    document.addEventListener('visibilitychange', visibilityChanged);
     window.addEventListener('keydown', down);
     window.addEventListener('keyup', up);
     window.addEventListener('pointerup', pointerUp);
     window.addEventListener('pointercancel', pointerUp);
     window.addEventListener('blur', clearAll);
     return () => {
-      stopTimer();
-      if (id && driving) actions.drive(id, 0, 0);
-      driving = false;
+      stopDrive();
       resetKeys();
       resetJoystick();
       resetPad();
+      document.removeEventListener('visibilitychange', visibilityChanged);
       window.removeEventListener('keydown', down);
       window.removeEventListener('keyup', up);
       window.removeEventListener('pointerup', pointerUp);
@@ -370,7 +438,7 @@
       <div>
         <div class="mb-2 flex items-center justify-between">
           <span class="text-[10px] font-semibold uppercase tracking-[0.06em] text-fg-muted">Manual</span>
-          <span class="text-[9px] text-fg-dim">WASD / arrows</span>
+          <span class="text-[9px] text-fg-dim">{canFly ? 'WASD · R/F up, down' : 'WASD / arrows'}</span>
         </div>
 
         {#if driveMode === 'joystick'}
@@ -445,6 +513,36 @@
               onpointerdown={(event) => pressArrow(event, 'down')}
             >
               <ArrowDown class="h-4 w-4" />
+            </button>
+          </div>
+        {/if}
+
+        {#if canFly}
+          <!-- A drone's height: hold to climb or descend, release to hover. -->
+          <div class="mt-1.5 grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              aria-label="Move up"
+              title="Move up (R / Page Up)"
+              aria-pressed={verticalHeld('rise')}
+              disabled={!canDrive}
+              class="arrow-key"
+              class:arrow-held={verticalHeld('rise')}
+              onpointerdown={(event) => pressVertical(event, 'rise')}
+            >
+              <ChevronsUp class="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              aria-label="Move down"
+              title="Move down (F / Page Down)"
+              aria-pressed={verticalHeld('descend')}
+              disabled={!canDrive}
+              class="arrow-key"
+              class:arrow-held={verticalHeld('descend')}
+              onpointerdown={(event) => pressVertical(event, 'descend')}
+            >
+              <ChevronsDown class="h-4 w-4" />
             </button>
           </div>
         {/if}

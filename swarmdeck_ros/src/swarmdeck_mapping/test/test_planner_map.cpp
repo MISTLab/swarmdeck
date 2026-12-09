@@ -11,6 +11,9 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <map>
+#include <set>
+#include <tuple>
 #include <vector>
 #include <unistd.h>
 
@@ -146,11 +149,382 @@ bool throwsWith(
     return !invalid && std::string(error.what()).find(detail) != std::string::npos;
   }
 }
+
+// A plain, untiled replica of the accumulator as it stood before its evidence
+// was partitioned into copy-on-write tiles (2026-11-20): ordered maps instead
+// of tiles, the same per-voxel endpoint, ray and snapshot rules, and the same
+// budget checks at the same voxel. The tiled accumulator must reproduce it
+// record for record.
+struct ReferenceAccumulator
+{
+  struct Evidence
+  {
+    std::uint64_t newest{};
+    double high{-std::numeric_limits<double>::infinity()};
+    std::uint32_t clearing{};
+    double low{std::numeric_limits<double>::infinity()};
+  };
+  struct Point
+  {
+    double x{}, y{}, z{};
+  };
+  swarmdeck_mapping::PlannerGridLimits limits;
+  std::map<PlannerVoxel, Evidence> occupied;
+  std::set<PlannerVoxel> free;
+  std::size_t samples{}, source_points{}, steps{}, qualified{};
+  std::uint64_t newest{};
+
+  explicit ReferenceAccumulator(const swarmdeck_mapping::PlannerGridLimits& value)
+      : limits(value) {}
+  ReferenceAccumulator(const ReferenceAccumulator& other) = default;
+
+  static Point point(const Matrix4& m, const PointXYZ& p)
+  {
+    return {m[0]*p.x + m[1]*p.y + m[2]*p.z + m[3],
+            m[4]*p.x + m[5]*p.y + m[6]*p.z + m[7],
+            m[8]*p.x + m[9]*p.y + m[10]*p.z + m[11]};
+  }
+  static std::int64_t cell(const double value, const double resolution)
+  {
+    return static_cast<std::int64_t>(std::floor(value / resolution));
+  }
+  PlannerVoxel voxel(const Point& p) const
+  {
+    return {cell(p.x, limits.resolution_m), cell(p.y, limits.resolution_m),
+            cell(p.z, limits.resolution_m)};
+  }
+  std::size_t residentUnits() const { return occupied.size() + free.size() + samples; }
+
+  void endpoints(const SubmapInput& frame)
+  {
+    newest = std::max(newest, frame.observed_at_ns);
+    source_points += frame.points_local.size();
+    for (const auto& local : frame.points_local)
+    {
+      const auto p = point(frame.T_component_submap, local);
+      const auto v = voxel(p);
+      auto [it, inserted] = occupied.try_emplace(v);
+      auto& e = it->second;
+      const auto before = inserted ? 0U : (e.low == e.high ? 1U : 2U);
+      e.low = std::min(e.low, p.z);
+      e.high = std::max(e.high, p.z);
+      if (frame.observed_at_ns >= e.newest)
+      {
+        e.newest = frame.observed_at_ns;
+        e.clearing = 0;
+      }
+      samples += (e.low == e.high ? 1U : 2U) - before;
+      free.erase(v);
+      if (samples > limits.max_points || occupied.size() + free.size() > limits.max_voxels)
+        throw std::runtime_error("planner materialized evidence budget exceeded");
+    }
+  }
+
+  void rays(const SubmapInput& frame, std::size_t work_budget)
+  {
+    if (!frame.ray_evidence_qualified || frame.sensor_origins_local.size() != 1) return;
+    ++qualified;
+    const auto origin = point(frame.T_component_submap, frame.sensor_origins_local.front());
+    std::map<std::pair<std::int64_t, std::int64_t>, std::pair<double, Point>> representatives;
+    for (const auto& local : frame.points_local)
+    {
+      const auto p = point(frame.T_component_submap, local);
+      const double dx = p.x-origin.x, dy = p.y-origin.y, dz = p.z-origin.z;
+      const auto distance = std::sqrt(dx*dx + dy*dy + dz*dz);
+      if (distance <= limits.resolution_m) continue;
+      const std::pair<std::int64_t, std::int64_t> bin{
+          cell(std::atan2(dy, dx), limits.ray_angular_resolution_rad),
+          cell(std::asin(std::clamp(dz/distance, -1.0, 1.0)), limits.ray_angular_resolution_rad)};
+      const auto it = representatives.find(bin);
+      if (it == representatives.end() || distance > it->second.first ||
+          (distance == it->second.first &&
+           std::tie(p.x, p.y, p.z) <
+               std::tie(it->second.second.x, it->second.second.y, it->second.second.z)))
+        representatives[bin] = {distance, p};
+    }
+    // (additions, azimuth, elevation) is unique per bin, so this order is the
+    // accumulator's sort order.
+    std::vector<std::tuple<std::size_t, std::int64_t, std::int64_t, Point>> candidates;
+    for (const auto& [bin, entry] : representatives)
+    {
+      const auto count = std::ceil(entry.first / (limits.resolution_m * limits.ray_step_fraction));
+      if (!std::isfinite(count) || count > static_cast<double>(work_budget) + 1) continue;
+      candidates.emplace_back(static_cast<std::size_t>(count) - 1, bin.first, bin.second, entry.second);
+    }
+    std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {
+      return std::tie(std::get<0>(a), std::get<1>(a), std::get<2>(a)) <
+             std::tie(std::get<0>(b), std::get<1>(b), std::get<2>(b));
+    });
+    const bool depth = frame.external_id.size() >= 6 &&
+        frame.external_id.compare(frame.external_id.size() - 6, 6, "/depth") == 0;
+    for (const auto& [additions, azimuth, elevation, endpoint] : candidates)
+    {
+      if (additions > work_budget) break;
+      work_budget -= additions;
+      steps += additions;
+      PlannerVoxel previous{};
+      bool have_previous = false, counted = false;
+      auto found = occupied.end();
+      for (std::size_t step = 1; step <= additions; ++step)
+      {
+        const double t = static_cast<double>(step) / (additions + 1);
+        const Point sample{origin.x+(endpoint.x-origin.x)*t,
+                           origin.y+(endpoint.y-origin.y)*t,
+                           origin.z+(endpoint.z-origin.z)*t};
+        const auto v = voxel(sample);
+        if (!have_previous || !(previous == v))
+        {
+          previous = v; have_previous = true; counted = false;
+          found = occupied.find(v);
+          if (found == occupied.end())
+          {
+            free.insert(v);
+            if (occupied.size() + free.size() > limits.max_voxels)
+              throw std::runtime_error("planner materialized voxel budget exceeded");
+          }
+        }
+        if (found != occupied.end() && !depth && !counted &&
+            frame.observed_at_ns > found->second.newest &&
+            sample.z <= found->second.high + limits.clearing_height_tolerance_m)
+        {
+          counted = true;
+          if (found->second.clearing < limits.min_clearing_traversals) ++found->second.clearing;
+        }
+      }
+    }
+  }
+
+  NativePlannerGrid snapshot() const
+  {
+    NativePlannerGrid result;
+    result.source_stamp_ns = newest;
+    result.resolution_m = limits.resolution_m;
+    result.ray_angular_resolution_rad = limits.ray_angular_resolution_rad;
+    result.ray_step_fraction = limits.ray_step_fraction;
+    result.point_count = samples;
+    result.ray_steps = steps;
+    result.source_point_count = source_points;
+    result.qualified_ray_keyframes = qualified;
+    result.free.assign(free.begin(), free.end());
+    for (const auto& [v, e] : occupied)
+    {
+      const bool two = e.low != e.high;
+      if (e.clearing >= limits.min_clearing_traversals)
+      {
+        result.free.push_back(v);
+        result.retired_count += two ? 2 : 1;
+        continue;
+      }
+      result.occupied.push_back(v);
+      result.surfaces.push_back({v.x, v.y, e.low});
+      if (two) result.surfaces.push_back({v.x, v.y, e.high});
+    }
+    std::sort(result.free.begin(), result.free.end());
+    std::sort(result.surfaces.begin(), result.surfaces.end());
+    return result;
+  }
+};
+
+bool sameGrid(const NativePlannerGrid& lhs, const NativePlannerGrid& rhs)
+{
+  return lhs.source_stamp_ns == rhs.source_stamp_ns &&
+         lhs.resolution_m == rhs.resolution_m &&
+         lhs.ray_angular_resolution_rad == rhs.ray_angular_resolution_rad &&
+         lhs.ray_step_fraction == rhs.ray_step_fraction &&
+         lhs.point_count == rhs.point_count &&
+         lhs.source_point_count == rhs.source_point_count &&
+         lhs.ray_steps == rhs.ray_steps &&
+         lhs.qualified_ray_keyframes == rhs.qualified_ray_keyframes &&
+         lhs.retired_count == rhs.retired_count && lhs.occupied == rhs.occupied &&
+         lhs.free == rhs.free && sameSurfaces(lhs.surfaces, rhs.surfaces);
+}
+
+// Keyframes over x, y in about [-56, 46] m, tiles -5 to 3 of 12.8 m in both
+// axes: a lattice of early, unqualified "bodies" at z = 0.5, then qualified
+// lidar and depth keyframes whose horizontal rays see through them and
+// through each other's endpoints, so retirement, reconfirmation and free
+// space all cross tile boundaries and negative coordinates.
+std::vector<SubmapInput> multiTileFrames()
+{
+  std::vector<SubmapInput> frames;
+  std::vector<PointXYZ> bodies;
+  for (int x = -40; x <= 40; x += 4)
+    for (int y = -40; y <= 40; y += 4)
+      bodies.push_back({static_cast<float>(x) + 0.05F, static_cast<float>(y) - 0.05F, 0.5F});
+  frames.push_back({"bodies", bodies, pose(), {}, 1, false});
+  const std::vector<std::pair<double, double>> origins{
+      {-25, -25}, {-5, 20}, {20, -10}, {30, 30}, {0.1, 0.1}, {-40, 5},
+      {12.7, -12.9}, {-12.9, 12.7}, {25.5, 0.3}, {-0.3, -30.1}, {5, 5}, {-20, -3}};
+  std::uint64_t stamp = 10;
+  for (std::size_t index = 0; index < origins.size(); ++index)
+  {
+    std::vector<PointXYZ> ring;
+    const double radius = 12.0 + 1.5 * static_cast<double>(index % 4);
+    for (int azimuth = 0; azimuth < 72; ++azimuth)
+      for (const double z : {0.5, 0.45, 1.3})
+      {
+        const double a = (5.0 * azimuth + 2.5 + static_cast<double>(index)) * M_PI / 180.0;
+        ring.push_back({static_cast<float>(radius * std::cos(a)),
+                        static_cast<float>(radius * std::sin(a)), static_cast<float>(z)});
+      }
+    const auto id = (index % 5 == 3 ? "ring-" + std::to_string(index) + "/depth"
+                                     : "ring-" + std::to_string(index));
+    frames.push_back({id, ring, pose(origins[index].first, origins[index].second),
+                      {{0.0F, 0.0F, 0.5F}}, stamp, index % 6 != 5});
+    stamp += 10;
+  }
+  return frames;
+}
+
+swarmdeck_mapping::PlannerGridLimits tileTestLimits()
+{
+  swarmdeck_mapping::PlannerGridLimits limits;
+  limits.min_clearing_traversals = 2;
+  return limits;
+}
+
+// One generation: every frame's endpoints, then every frame's rays, as
+// `PersistentMolaRuntime` appends keyframes.
+template <typename Accumulator>
+void appendGeneration(Accumulator& accumulator, const std::vector<SubmapInput>& frames)
+{
+  for (const auto& frame : frames) accumulator.endpoints(frame);
+  for (const auto& frame : frames) accumulator.rays(frame, 100000);
+}
+
+NativePlannerGrid tiledSnapshot(const swarmdeck_mapping::NativePlannerAccumulator& accumulator)
+{
+  return *accumulator.snapshot(version(0, 't'), identity('t'));
+}
+
+// Both implementations throw `expected` at the same voxel and leave the same
+// resident evidence behind.
+bool sameBudgetFailure(
+    const swarmdeck_mapping::PlannerGridLimits& limits,
+    const std::vector<SubmapInput>& frames, const std::string& expected)
+{
+  swarmdeck_mapping::NativePlannerAccumulator tiled(limits);
+  ReferenceAccumulator reference(limits);
+  std::string tiled_error, reference_error;
+  try { appendGeneration(tiled, frames); }
+  catch (const std::runtime_error& error) { tiled_error = error.what(); }
+  try { appendGeneration(reference, frames); }
+  catch (const std::runtime_error& error) { reference_error = error.what(); }
+  return tiled_error == expected && reference_error == expected &&
+         tiled.residentUnits() == reference.residentUnits() &&
+         sameGrid(tiledSnapshot(tiled), reference.snapshot());
+}
+
+void checkTiledAccumulator()
+{
+  using swarmdeck_mapping::NativePlannerAccumulator;
+  const auto frames = multiTileFrames();
+  const auto limits = tileTestLimits();
+
+  // (a) Generation by generation, through copies as the runtime makes them,
+  // the tiled accumulator equals the untiled replica.
+  auto tiled = std::make_shared<NativePlannerAccumulator>(limits);
+  auto reference = std::make_shared<ReferenceAccumulator>(limits);
+  std::vector<NativePlannerGrid> generations;
+  for (std::size_t begin = 0; begin < frames.size(); begin += 3)
+  {
+    const std::vector<SubmapInput> generation(
+        frames.begin() + static_cast<std::ptrdiff_t>(begin),
+        frames.begin() + static_cast<std::ptrdiff_t>(std::min(begin + 3, frames.size())));
+    tiled = std::make_shared<NativePlannerAccumulator>(*tiled);
+    reference = std::make_shared<ReferenceAccumulator>(*reference);
+    reference->steps = 0;
+    appendGeneration(*tiled, generation);
+    appendGeneration(*reference, generation);
+    generations.push_back(tiledSnapshot(*tiled));
+    require(sameGrid(generations.back(), reference->snapshot()),
+            "a tiled generation differs from the untiled accumulator");
+    require(tiled->residentUnits() == reference->residentUnits(),
+            "tiled resident units differ from the untiled accumulator");
+  }
+  const auto& last = generations.back();
+  const auto has = [](const std::vector<PlannerVoxel>& voxels, const auto& predicate) {
+    return std::any_of(voxels.begin(), voxels.end(), predicate);
+  };
+  require(last.retired_count > 0 &&
+              has(last.occupied, [](const PlannerVoxel& v) { return v.x < -64 && v.y < -64; }) &&
+              has(last.occupied, [](const PlannerVoxel& v) { return v.x >= 64 && v.y >= 64; }) &&
+              has(last.free, [](const PlannerVoxel& v) { return v.x < 0 && v.y >= 0; }),
+          "the tiling fixture does not retire and span negative and positive tiles");
+  NativePlannerAccumulator fresh(limits);
+  ReferenceAccumulator fresh_reference(limits);
+  appendGeneration(fresh, frames);
+  appendGeneration(fresh_reference, frames);
+  require(sameGrid(tiledSnapshot(fresh), fresh_reference.snapshot()),
+          "a tiled full build differs from the untiled accumulator");
+
+  // (b) Copy-on-write. A copy shares the original's tiles and cached tile
+  // snapshots; mutating either never shows in the other.
+  NativePlannerAccumulator base(limits);
+  ReferenceAccumulator base_reference(limits);
+  const std::vector<SubmapInput> head(frames.begin(), frames.begin() + 7);
+  appendGeneration(base, head);
+  appendGeneration(base_reference, head);
+  const auto base_grid = tiledSnapshot(base);
+  NativePlannerAccumulator copy(base);
+  ReferenceAccumulator copy_reference(base_reference);
+  copy_reference.steps = 0;
+  // One tile: endpoints at (2.05..2.95, 2.05..2.95) m, tile (0, 0), seen
+  // through twice by later rays from (0.5, 2.5) m.
+  const std::vector<PointXYZ> one_tile{{2.05F, 2.05F, 0.5F}, {2.95F, 2.95F, 0.5F}};
+  const std::vector<SubmapInput> one_tile_frames{
+      {"one-tile", one_tile, pose(), {}, 1000, false},
+      {"one-tile-ray-a", {{6.0F, 2.5F, 0.5F}}, pose(), {{0.5F, 2.5F, 0.5F}}, 1001, true},
+      {"one-tile-ray-b", {{6.0F, 2.5F, 0.5F}}, pose(), {{0.5F, 2.5F, 0.5F}}, 1002, true}};
+  appendGeneration(copy, one_tile_frames);
+  appendGeneration(copy_reference, one_tile_frames);
+  require(sameGrid(tiledSnapshot(base), base_grid),
+          "mutating a copy changed the original's snapshot");
+  require(sameGrid(tiledSnapshot(copy), copy_reference.snapshot()),
+          "a snapshot after mutating one tile differs from a full build");
+  const auto copy_grid = tiledSnapshot(copy);
+  const std::vector<SubmapInput> rest(frames.begin() + 7, frames.end());
+  appendGeneration(base, rest);
+  appendGeneration(base_reference, rest);
+  require(sameGrid(tiledSnapshot(copy), copy_grid),
+          "mutating the original changed its copy's snapshot");
+  require(sameGrid(tiledSnapshot(base), base_reference.snapshot()),
+          "the original diverged from a full build after its copy was mutated");
+  NativePlannerAccumulator fresh_copy(limits);
+  appendGeneration(fresh_copy, head);
+  appendGeneration(fresh_copy, one_tile_frames);
+  auto expected = tiledSnapshot(fresh_copy);
+  expected.ray_steps = copy_grid.ray_steps;  // a copy restarts its ray step count
+  require(sameGrid(copy_grid, expected),
+          "a copy-on-write snapshot differs from a fresh full build");
+
+  // (c) The budgets fire at the same voxel, with the same message, as the
+  // untiled accumulator: endpoints, endpoint samples, and ray free space.
+  ReferenceAccumulator sizing(limits);
+  for (const auto& frame : frames) sizing.endpoints(frame);
+  auto voxel_limits = limits;
+  voxel_limits.max_voxels = sizing.occupied.size() / 2;
+  require(sameBudgetFailure(voxel_limits, frames,
+                            "planner materialized evidence budget exceeded"),
+          "the endpoint voxel budget moved");
+  auto point_limits = limits;
+  point_limits.max_points = sizing.samples / 2;
+  require(sameBudgetFailure(point_limits, frames,
+                            "planner materialized evidence budget exceeded"),
+          "the endpoint sample budget moved");
+  auto ray_limits = limits;
+  ray_limits.max_voxels = sizing.occupied.size() + sizing.free.size() + 5000;
+  require(sameBudgetFailure(ray_limits, frames,
+                            "planner materialized voxel budget exceeded"),
+          "the ray free-space budget moved");
+}
 }  // namespace
 
 int main()
 {
   using namespace swarmdeck_mapping;
+
+  checkTiledAccumulator();
 
   MolaSubmapBridge bridge;
   const std::vector<PointXYZ> wall{{2.1F, 0.1F, 0.5F}};
@@ -297,6 +671,84 @@ int main()
         captures, version(0, '5'), "{}", identity('5'));
     return buildNativePlannerGrid(*clearing_bridge.currentSnapshot(), limits);
   };
+
+  // A parked 0.8 x 0.6 x 0.6 m robot is ordinary occupied geometry.
+  // It persists through two later lidar traversals, then all its cells and
+  // terrain extrema retire at the production threshold of three.
+  std::vector<PointXYZ> robot_points;
+  std::vector<PlannerVoxel> robot_voxels;
+  for (int x = 5; x < 9; ++x)
+    for (int y = 0; y < 3; ++y)
+      for (int z = 0; z < 3; ++z)
+      {
+        robot_points.push_back({0.2F * x + 0.1F, 0.2F * y + 0.1F, 0.2F * z + 0.1F});
+        robot_voxels.push_back({x, y, z});
+      }
+  std::vector<SubmapInput> robot_captures{capture("parked-robot", robot_points, 100, false)};
+  NativePlannerAccumulator robot_accumulator(PlannerGridLimits{});
+  robot_accumulator.endpoints(robot_captures.front());
+  for (int traversal = 0; traversal <= 3; ++traversal)
+  {
+    if (traversal > 0)
+      for (int y = 0; y < 3; ++y)
+        for (int z = 0; z < 3; ++z)
+        {
+          const float cy = 0.2F * y + 0.1F, cz = 0.2F * z + 0.1F;
+          SubmapInput through{
+              "through-" + std::to_string(traversal) + "-" + std::to_string(y) + "-" + std::to_string(z),
+              {{3.1F, cy, cz}}, pose(), {{0.1F, cy, cz}},
+              static_cast<std::uint64_t>(100 + traversal), true};
+          robot_captures.push_back(through);
+          robot_accumulator.endpoints(through);
+          robot_accumulator.rays(through, 1000);
+        }
+    const auto full = clearing_grid(robot_captures);
+    const auto incremental = robot_accumulator.snapshot(version(0, '5'), identity('5'));
+    for (const auto& grid : {full, incremental})
+      for (const auto& voxel : robot_voxels)
+      {
+        require(contains(grid->occupied, voxel) == (traversal < 3),
+                "robot blob occupancy did not follow three through-traversals");
+        require(contains(grid->free, voxel) == (traversal == 3),
+                "robot blob free space did not follow three through-traversals");
+      }
+    if (traversal == 3)
+      for (int x = 5; x < 9; ++x)
+        require(heightsAt(*full, x).empty() && heightsAt(*incremental, x).empty(),
+                "retired robot blob retained terrain extrema");
+  }
+
+  // A newer depth return may clear unknown space, never retire lidar endpoints.
+  const std::vector<SubmapInput> depth_captures{
+      capture("body", body_points, 100, true),
+      capture("a/depth", beyond_points, 200, true),
+      capture("b/depth", beyond_points, 300, true),
+      capture("c/depth", beyond_points, 400, true)};
+  const auto depth_grid = clearing_grid(depth_captures);
+  require(contains(depth_grid->occupied, body_voxel) && depth_grid->retired_count == 0,
+          "depth rays retired a lidar occupied voxel in full rebuild");
+  NativePlannerAccumulator depth_accumulator(PlannerGridLimits{});
+  for (const auto& frame : depth_captures) depth_accumulator.endpoints(frame);
+  for (const auto& frame : depth_captures) depth_accumulator.rays(frame, 10000);
+  const auto depth_incremental = depth_accumulator.snapshot(version(1, 'a'), identity('a'));
+  require(contains(depth_incremental->occupied, body_voxel) &&
+              depth_incremental->retired_count == 0 &&
+              contains(depth_incremental->free, PlannerVoxel{8, 0, 0}) &&
+              contains(depth_grid->free, PlannerVoxel{8, 0, 0}) &&
+              !contains(clearing_grid({depth_captures.front()})->free, PlannerVoxel{8, 0, 0}),
+          "depth rays retired lidar or failed to clear unknown space incrementally");
+
+  auto mixed_captures = depth_captures;
+  mixed_captures.push_back(capture("lidar_a", beyond_points, 500, true));
+  mixed_captures.push_back(capture("lidar_b", beyond_points, 600, true));
+  const auto mixed_grid = clearing_grid(mixed_captures);
+  NativePlannerAccumulator mixed_accumulator(PlannerGridLimits{});
+  for (const auto& frame : mixed_captures) mixed_accumulator.endpoints(frame);
+  for (const auto& frame : mixed_captures) mixed_accumulator.rays(frame, 10000);
+  const auto mixed_incremental = mixed_accumulator.snapshot(version(1, 'b'), identity('b'));
+  require(contains(mixed_grid->occupied, body_voxel) && mixed_grid->retired_count == 0 &&
+              contains(mixed_incremental->occupied, body_voxel) && mixed_incremental->retired_count == 0,
+          "depth traversals counted toward lidar retirement in mixed captures");
 
   const std::vector<SubmapInput> retiring_captures{
       capture("body", body_points, 100, true),
@@ -577,20 +1029,21 @@ int main()
           },
           "product budget: 1003520 points, budget 1000000", true),
       "the product point budget is not the writer's max_points");
+  // One keyframe (4,096 points) more than the shared budget holds.
   MolaSubmapBridge over_bridge;
   over_bridge.replaceGeometrySnapshot(
-      keyframeSweep(489), version(0, '7'), "{}", identity('7'));
+      keyframeSweep(977), version(0, '7'), "{}", identity('7'));
   require(
       throwsWith(
           [&] { (void)buildNativePlannerGrid(*over_bridge.currentSnapshot()); },
-          "planner grid point budget exceeded: 2002944 points, budget 2000000",
+          "planner grid point budget exceeded: 4001792 points, budget 4000000",
           false),
       "a map over the shared budget was not refused with its numbers");
   PlannerGridLimits raised;
-  raised.max_points = 2'002'944;
+  raised.max_points = 4'001'792;
   require(
       buildNativePlannerGrid(*over_bridge.currentSnapshot(), raised)->point_count ==
-          2'002'944,
+          4'001'792,
       "a raised point budget did not admit the map");
 
   const auto first = writeNativePlannerGrid(*terrain_grid, root / "first.sdmgrid");

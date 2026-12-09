@@ -1,0 +1,507 @@
+{
+  "description": "Every Swarm-SLAM publisher and subscription. scope=peer endpoints carry robot-to-robot traffic and use cslam/mesh_topics helpers; the mesh relay routes them. logical_topic is the legacy topic resolved in the peer's /r<index> namespace; {N} is a C-SLAM robot index and robot_N its mesh robot. publisher_owner/subscriber_owners: robot_N is the robot named by {N}, any is every robot, operator is off-robot tooling. qos is the legacy QoS (depth of the publishers); enabled mesh endpoints are volatile. Checked by deploy/cslam/tests/check_mesh_endpoints.py.",
+  "topic_expressions": {
+    "self.params['frontend.global_descriptors_topic']": "/cslam/global_descriptors",
+    "self.params['frontend.inter_robot_matches_topic']": "/cslam/inter_robot_matches",
+    "self.params[\"evaluation.gps_topic\"]": "/{evaluation.gps_topic}",
+    "gps_topic_": "/{evaluation.gps_topic}"
+  },
+  "endpoints": [
+    {
+      "message_type": "cslam_common_interfaces/msg/RobotHeartbeat",
+      "logical_topic": "/r{N}/cslam/heartbeat",
+      "channel": "r{N}_cslam_heartbeat",
+      "family": "heartbeat_epoch_fence",
+      "publisher_owner": "robot_N",
+      "subscriber_owners": [
+        "any"
+      ],
+      "qos": {
+        "depth": 10,
+        "durability": "volatile",
+        "reliability": "reliable"
+      },
+      "scope": "peer"
+    },
+    {
+      "message_type": "cslam_common_interfaces/msg/GlobalDescriptors",
+      "logical_topic": "/cslam/global_descriptors",
+      "channel": "cslam_global_descriptors",
+      "family": "descriptors",
+      "publisher_owner": "any",
+      "subscriber_owners": [
+        "any"
+      ],
+      "qos": {
+        "depth": 100,
+        "durability": "volatile",
+        "reliability": "reliable"
+      },
+      "scope": "peer"
+    },
+    {
+      "message_type": "cslam_common_interfaces/msg/InterRobotMatches",
+      "logical_topic": "/cslam/inter_robot_matches",
+      "channel": "cslam_inter_robot_matches",
+      "family": "descriptors",
+      "publisher_owner": "any",
+      "subscriber_owners": [
+        "any"
+      ],
+      "qos": {
+        "depth": 100,
+        "durability": "volatile",
+        "reliability": "reliable"
+      },
+      "scope": "peer"
+    },
+    {
+      "message_type": "cslam_common_interfaces/msg/LocalDescriptorsRequest",
+      "logical_topic": "/r{N}/cslam/local_descriptors_request",
+      "channel": "r{N}_cslam_local_descriptors_request",
+      "family": "descriptors",
+      "publisher_owner": "any",
+      "subscriber_owners": [
+        "robot_N"
+      ],
+      "qos": {
+        "depth": 100,
+        "durability": "volatile",
+        "reliability": "reliable"
+      },
+      "scope": "peer"
+    },
+    {
+      "message_type": "cslam_common_interfaces/msg/LocalPointCloudDescriptors",
+      "logical_topic": "/cslam/local_descriptors",
+      "channel": "cslam_local_descriptors",
+      "family": "descriptors",
+      "publisher_owner": "any",
+      "subscriber_owners": [
+        "any"
+      ],
+      "qos": {
+        "depth": 100,
+        "durability": "volatile",
+        "reliability": "reliable"
+      },
+      "scope": "peer"
+    },
+    {
+      "message_type": "cslam_common_interfaces/msg/LocalImageDescriptors",
+      "logical_topic": "/cslam/local_descriptors",
+      "channel": "cslam_local_descriptors",
+      "family": "descriptors",
+      "publisher_owner": "any",
+      "subscriber_owners": [
+        "any"
+      ],
+      "qos": {
+        "depth": 100,
+        "durability": "volatile",
+        "reliability": "reliable"
+      },
+      "scope": "peer"
+    },
+    {
+      "message_type": "cslam_common_interfaces/msg/InterRobotLoopClosure",
+      "logical_topic": "/cslam/inter_robot_loop_closure",
+      "channel": "cslam_inter_robot_loop_closure",
+      "family": "inter_robot_closures",
+      "publisher_owner": "any",
+      "subscriber_owners": [
+        "any"
+      ],
+      "qos": {
+        "depth": 1000,
+        "durability": "transient_local",
+        "reliability": "reliable"
+      },
+      "scope": "peer"
+    },
+    {
+      "message_type": "cslam_common_interfaces/msg/RobotIds",
+      "logical_topic": "/r{N}/cslam/get_pose_graph",
+      "channel": "r{N}_cslam_get_pose_graph",
+      "family": "pose_graphs",
+      "publisher_owner": "any",
+      "subscriber_owners": [
+        "robot_N"
+      ],
+      "qos": {
+        "depth": 100,
+        "durability": "volatile",
+        "reliability": "reliable"
+      },
+      "scope": "peer"
+    },
+    {
+      "message_type": "cslam_common_interfaces/msg/PoseGraph",
+      "logical_topic": "/cslam/pose_graph",
+      "channel": "cslam_pose_graph",
+      "family": "pose_graphs",
+      "publisher_owner": "any",
+      "subscriber_owners": [
+        "any"
+      ],
+      "qos": {
+        "depth": 100,
+        "durability": "volatile",
+        "reliability": "reliable"
+      },
+      "scope": "peer"
+    },
+    {
+      "message_type": "cslam_common_interfaces/msg/OptimizationResult",
+      "logical_topic": "/r{N}/cslam/optimized_estimates",
+      "channel": "r{N}_cslam_optimized_estimates",
+      "family": "optimization_results",
+      "publisher_owner": "any",
+      "subscriber_owners": [
+        "robot_N"
+      ],
+      "qos": {
+        "depth": 100,
+        "durability": "volatile",
+        "reliability": "reliable"
+      },
+      "scope": "peer"
+    },
+    {
+      "message_type": "cslam_common_interfaces/msg/PoseGraph",
+      "logical_topic": "/cslam/viz/pose_graph",
+      "channel": "cslam_viz_pose_graph",
+      "family": "visualization",
+      "publisher_owner": "robot_N",
+      "subscriber_owners": [
+        "operator"
+      ],
+      "qos": {
+        "depth": 100,
+        "durability": "volatile",
+        "reliability": "reliable"
+      },
+      "scope": "operator"
+    },
+    {
+      "message_type": "cslam_common_interfaces/msg/VizPointCloud",
+      "logical_topic": "/cslam/viz/keyframe_pointcloud",
+      "channel": "cslam_viz_keyframe_pointcloud",
+      "family": "visualization",
+      "publisher_owner": "robot_N",
+      "subscriber_owners": [
+        "operator"
+      ],
+      "qos": {
+        "depth": 100,
+        "durability": "volatile",
+        "reliability": "reliable"
+      },
+      "scope": "operator"
+    },
+    {
+      "message_type": "cslam_common_interfaces/msg/LocalImageDescriptors",
+      "logical_topic": "/cslam/viz/local_descriptors",
+      "channel": "cslam_viz_local_descriptors",
+      "family": "visualization",
+      "publisher_owner": "robot_N",
+      "subscriber_owners": [
+        "operator"
+      ],
+      "qos": {
+        "depth": 100,
+        "durability": "volatile",
+        "reliability": "reliable"
+      },
+      "scope": "operator"
+    },
+    {
+      "message_type": "cslam_common_interfaces/msg/RobotIds",
+      "logical_topic": "/r{N}/cslam/get_current_neighbors",
+      "channel": "r{N}_cslam_get_current_neighbors",
+      "family": "neighbors_election_rendezvous",
+      "publisher_owner": "robot_N",
+      "subscriber_owners": [
+        "robot_N"
+      ],
+      "qos": {
+        "depth": 100,
+        "durability": "volatile",
+        "reliability": "reliable"
+      },
+      "scope": "local"
+    },
+    {
+      "message_type": "cslam_common_interfaces/msg/RobotIdsAndOrigin",
+      "logical_topic": "/r{N}/cslam/current_neighbors",
+      "channel": "r{N}_cslam_current_neighbors",
+      "family": "neighbors_election_rendezvous",
+      "publisher_owner": "robot_N",
+      "subscriber_owners": [
+        "robot_N"
+      ],
+      "qos": {
+        "depth": 100,
+        "durability": "volatile",
+        "reliability": "reliable"
+      },
+      "scope": "local"
+    },
+    {
+      "message_type": "cslam_common_interfaces/msg/KeyframeOdom",
+      "logical_topic": "/r{N}/cslam/keyframe_odom",
+      "channel": "r{N}_cslam_keyframe_odom",
+      "family": "front_end",
+      "publisher_owner": "robot_N",
+      "subscriber_owners": [
+        "robot_N"
+      ],
+      "qos": {
+        "depth": 100,
+        "durability": "volatile",
+        "reliability": "reliable"
+      },
+      "scope": "local"
+    },
+    {
+      "message_type": "cslam_common_interfaces/msg/KeyframePointCloud",
+      "logical_topic": "/r{N}/cslam/keyframe_data",
+      "channel": "r{N}_cslam_keyframe_data",
+      "family": "front_end",
+      "publisher_owner": "robot_N",
+      "subscriber_owners": [
+        "robot_N"
+      ],
+      "qos": {
+        "depth": 100,
+        "durability": "volatile",
+        "reliability": "reliable"
+      },
+      "scope": "local"
+    },
+    {
+      "message_type": "cslam_common_interfaces/msg/KeyframeRGB",
+      "logical_topic": "/r{N}/cslam/keyframe_data",
+      "channel": "r{N}_cslam_keyframe_data",
+      "family": "front_end",
+      "publisher_owner": "robot_N",
+      "subscriber_owners": [
+        "robot_N"
+      ],
+      "qos": {
+        "depth": 100,
+        "durability": "volatile",
+        "reliability": "reliable"
+      },
+      "scope": "local"
+    },
+    {
+      "message_type": "cslam_common_interfaces/msg/LocalKeyframeMatch",
+      "logical_topic": "/r{N}/cslam/local_keyframe_match",
+      "channel": "r{N}_cslam_local_keyframe_match",
+      "family": "front_end",
+      "publisher_owner": "robot_N",
+      "subscriber_owners": [
+        "robot_N"
+      ],
+      "qos": {
+        "depth": 100,
+        "durability": "volatile",
+        "reliability": "reliable"
+      },
+      "scope": "local"
+    },
+    {
+      "message_type": "cslam_common_interfaces/msg/IntraRobotLoopClosure",
+      "logical_topic": "/r{N}/cslam/intra_robot_loop_closure",
+      "channel": "r{N}_cslam_intra_robot_loop_closure",
+      "family": "front_end",
+      "publisher_owner": "robot_N",
+      "subscriber_owners": [
+        "robot_N"
+      ],
+      "qos": {
+        "depth": 100,
+        "durability": "volatile",
+        "reliability": "reliable"
+      },
+      "scope": "local"
+    },
+    {
+      "message_type": "sensor_msgs/msg/NavSatFix",
+      "logical_topic": "/{evaluation.gps_topic}",
+      "channel": "{evaluation.gps_topic}",
+      "family": "sensors",
+      "publisher_owner": "robot_N",
+      "subscriber_owners": [
+        "robot_N"
+      ],
+      "qos": {
+        "depth": 100,
+        "durability": "volatile",
+        "reliability": "reliable"
+      },
+      "scope": "local"
+    },
+    {
+      "message_type": "std_msgs/msg/String",
+      "logical_topic": "/r{N}/cslam/print_current_estimates",
+      "channel": "r{N}_cslam_print_current_estimates",
+      "family": "back_end",
+      "publisher_owner": "robot_N",
+      "subscriber_owners": [
+        "robot_N"
+      ],
+      "qos": {
+        "depth": 100,
+        "durability": "volatile",
+        "reliability": "reliable"
+      },
+      "scope": "local"
+    },
+    {
+      "message_type": "cslam_common_interfaces/msg/OptimizationResult",
+      "logical_topic": "/r{N}/cslam/debug_optimization_result",
+      "channel": "r{N}_cslam_debug_optimization_result",
+      "family": "back_end",
+      "publisher_owner": "robot_N",
+      "subscriber_owners": [
+        "robot_N"
+      ],
+      "qos": {
+        "depth": 100,
+        "durability": "volatile",
+        "reliability": "reliable"
+      },
+      "scope": "local"
+    },
+    {
+      "message_type": "geometry_msgs/msg/PoseStamped",
+      "logical_topic": "/r{N}/cslam/current_pose_estimate",
+      "channel": "r{N}_cslam_current_pose_estimate",
+      "family": "back_end",
+      "publisher_owner": "robot_N",
+      "subscriber_owners": [
+        "robot_N"
+      ],
+      "qos": {
+        "depth": 100,
+        "durability": "volatile",
+        "reliability": "reliable"
+      },
+      "scope": "local"
+    },
+    {
+      "message_type": "cslam_common_interfaces/msg/OptimizerState",
+      "logical_topic": "/r{N}/cslam/optimizer_state",
+      "channel": "r{N}_cslam_optimizer_state",
+      "family": "back_end",
+      "publisher_owner": "robot_N",
+      "subscriber_owners": [
+        "robot_N"
+      ],
+      "qos": {
+        "depth": 100,
+        "durability": "volatile",
+        "reliability": "reliable"
+      },
+      "scope": "local"
+    },
+    {
+      "message_type": "cslam_common_interfaces/msg/ReferenceFrames",
+      "logical_topic": "/r{N}/cslam/reference_frames",
+      "channel": "r{N}_cslam_reference_frames",
+      "family": "back_end",
+      "publisher_owner": "robot_N",
+      "subscriber_owners": [
+        "robot_N"
+      ],
+      "qos": {
+        "depth": 1,
+        "durability": "transient_local",
+        "reliability": "reliable"
+      },
+      "scope": "local"
+    },
+    {
+      "message_type": "std_msgs/msg/String",
+      "logical_topic": "/r{N}/cslam/backend_status",
+      "channel": "r{N}_cslam_backend_status",
+      "family": "telemetry",
+      "publisher_owner": "robot_N",
+      "subscriber_owners": [
+        "robot_N"
+      ],
+      "qos": {
+        "depth": 1,
+        "durability": "transient_local",
+        "reliability": "reliable"
+      },
+      "scope": "local"
+    },
+    {
+      "message_type": "std_msgs/msg/String",
+      "logical_topic": "/r{N}/cslam/closure_rejections",
+      "channel": "r{N}_cslam_closure_rejections",
+      "family": "telemetry",
+      "publisher_owner": "robot_N",
+      "subscriber_owners": [
+        "robot_N"
+      ],
+      "qos": {
+        "depth": 1,
+        "durability": "transient_local",
+        "reliability": "reliable"
+      },
+      "scope": "local"
+    },
+    {
+      "message_type": "diagnostic_msgs/msg/KeyValue",
+      "logical_topic": "/r{N}/cslam/log_info",
+      "channel": "r{N}_cslam_log_info",
+      "family": "evaluation",
+      "publisher_owner": "robot_N",
+      "subscriber_owners": [
+        "robot_N"
+      ],
+      "qos": {
+        "depth": 100,
+        "durability": "volatile",
+        "reliability": "reliable"
+      },
+      "scope": "local"
+    },
+    {
+      "message_type": "diagnostic_msgs/msg/KeyValue",
+      "logical_topic": "/r{N}/log_info",
+      "channel": "r{N}_log_info",
+      "family": "evaluation",
+      "publisher_owner": "robot_N",
+      "subscriber_owners": [
+        "robot_N"
+      ],
+      "qos": {
+        "depth": 100,
+        "durability": "volatile",
+        "reliability": "reliable"
+      },
+      "scope": "local"
+    },
+    {
+      "message_type": "cslam_common_interfaces/msg/InterRobotMatches",
+      "logical_topic": "/r{N}/cslam/log_matches",
+      "channel": "r{N}_cslam_log_matches",
+      "family": "evaluation",
+      "publisher_owner": "robot_N",
+      "subscriber_owners": [
+        "robot_N"
+      ],
+      "qos": {
+        "depth": 100,
+        "durability": "volatile",
+        "reliability": "reliable"
+      },
+      "scope": "local"
+    }
+  ]
+}

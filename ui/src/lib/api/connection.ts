@@ -1,10 +1,13 @@
 import type { ClientMessage, ServerMessage, Point } from '$lib/types/protocol';
+import { applyCommandOutcome, commandOutcomeAlert } from './commandOutcome';
 import { fleet } from '$lib/stores/fleet.svelte';
 import { mapStore } from '$lib/stores/mapstore.svelte';
 import { session } from '$lib/stores/session.svelte';
 import { settings } from '$lib/stores/settings.svelte';
 import { detectionCatalog } from '$lib/stores/detection.svelte';
 import { review } from '$lib/stores/review.svelte';
+import { robotDisplayName } from '$lib/robotDisplayName';
+import { takeoffControl } from '$lib/components/fleet/flightStatus';
 import type { MockFleet } from './mock';
 import { canResetSimulation, fetchJsonWithTimeout, resetRequestId, resetRobotMap } from './resetHttp';
 
@@ -22,6 +25,16 @@ const FORCE_MOCK = MOCK_PARAM !== null && MOCK_PARAM !== '0';
 const MOCK_ROBOTS = Number(new URLSearchParams(location.search).get('robots') ?? 4);
 
 let ws: WebSocket | null = null;
+let commandSequence = 0;
+const driveStreams = new Set<string>();
+const commandTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const observedCommands = new Set(['start_explore', 'stop_explore', 'drive', 'return_home', 'flight_command', 'stop_all', 'cancel_goal']);
+
+function localCommandOutcome(command: string, robotId: string, reason: string, commandId = 'local') {
+  session.addAlert(commandOutcomeAlert({ type: 'command_result', command_id: commandId,
+    command, robot_id: robotId, outcome: 'not_delivered', reason }));
+}
+
 let mock: MockFleet | null = null;
 let retry = 0;
 let retryTimer: number | null = null;
@@ -175,6 +188,12 @@ function dispatch(msg: ServerMessage) {
     case 'detection':
       session.addDetection(msg.detection);
       break;
+    case 'command_result':
+      clearTimeout(commandTimers.get(msg.request_id || msg.command_id));
+      commandTimers.delete(msg.request_id || msg.command_id);
+      if (msg.command === 'drive' && ['refused', 'not_delivered'].includes(msg.outcome)) driveStreams.delete(msg.robot_id);
+      applyCommandOutcome(session, msg);
+      break;
     case 'alert':
       session.addAlert(msg.alert);
       break;
@@ -262,6 +281,7 @@ function connect() {
   };
 
   ws.onclose = () => {
+    driveStreams.clear();
     ws = null;
     if (!started) return;
     session.setConnection('lost');
@@ -272,7 +292,7 @@ function connect() {
   ws.onerror = () => ws?.close();
 }
 
-function send(msg: ClientMessage) {
+function send(msg: ClientMessage & { command_id?: string }) {
   if (ws?.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(msg));
   } else if (mock) {
@@ -285,6 +305,28 @@ function send(msg: ClientMessage) {
 
 /** THE chokepoint. Nothing else in the UI may talk to the backend. */
 export function sendAction(msg: ClientMessage) {
+  if (!mock && observedCommands.has(msg.type)) {
+    const robotId = 'robot_id' in msg ? msg.robot_id : '';
+    if (ws?.readyState !== WebSocket.OPEN) {
+      localCommandOutcome(msg.type, robotId, 'dashboard is disconnected');
+      return;
+    }
+    if (msg.type === 'drive') {
+      const moving = Boolean(msg.payload.linear || msg.payload.angular || msg.payload.vertical);
+      const boundary = moving !== driveStreams.has(robotId);
+      if (moving) driveStreams.add(robotId); else driveStreams.delete(robotId);
+      if (!boundary) { send(msg); return; }
+    } else {
+      driveStreams.delete(robotId);
+    }
+    const commandId = `${Date.now()}-${++commandSequence}`;
+    commandTimers.set(commandId, setTimeout(() => {
+      commandTimers.delete(commandId);
+      localCommandOutcome(msg.type, robotId, 'no acknowledgement within 15 s; delivery unconfirmed', commandId);
+    }, 15_000));
+    send({ ...msg, command_id: commandId });
+    return;
+  }
   send(msg);
 }
 
@@ -297,7 +339,10 @@ export const actions = {
   },
   /** Start or stop exploration on one robot; the rest of the fleet is untouched. */
   exploreRobot(robotId: string, enabled: boolean) {
-    if (!fleet.can(robotId, 'explore')) return;
+    if (!fleet.can(robotId, 'explore')) {
+      localCommandOutcome(enabled ? 'start_explore' : 'stop_explore', robotId, 'robot does not support exploration');
+      return;
+    }
     sendAction({ type: enabled ? 'start_explore' : 'stop_explore', robot_id: robotId });
   },
   cancelGoal(robotId: string) {
@@ -307,9 +352,14 @@ export const actions = {
     if (!fleet.isEnabled(robotId)) return;
     sendAction({ type: 'return_home', robot_id: robotId });
   },
-  drive(robotId: string, linear: number, angular: number) {
-    if (!fleet.isEnabled(robotId)) return;
-    sendAction({ type: 'drive', robot_id: robotId, payload: { linear, angular } });
+  /** `vertical` (m/s, up positive) is a drone's Move up / Move down; ground robots leave it out. */
+  drive(robotId: string, linear: number, angular: number, vertical?: number) {
+    if (!fleet.isEnabled(robotId)) {
+      localCommandOutcome('drive', robotId, 'robot is disabled');
+      return;
+    }
+    const payload = vertical === undefined ? { linear, angular } : { linear, angular, vertical };
+    sendAction({ type: 'drive', robot_id: robotId, payload });
   },
   selectRobots(ids: string[]) {
     sendAction({ type: 'select_robots', robot_ids: ids });
@@ -358,6 +408,34 @@ export const actions = {
       action,
       ...(height !== undefined ? { height } : {})
     });
+  },
+  takeoff(robotId: string) {
+    if (!fleet.isEnabled(robotId)) return;
+    sendAction({ type: 'flight_command', robot_id: robotId, action: 'takeoff' });
+  },
+  land(robotId: string) {
+    if (!fleet.isEnabled(robotId)) return;
+    sendAction({ type: 'flight_command', robot_id: robotId, action: 'land' });
+  },
+  /** End a drone's "Explore here" task and send it back to scouting. */
+  resumeScouting(robotId: string) {
+    if (!fleet.isEnabled(robotId)) return;
+    sendAction({ type: 'flight_command', robot_id: robotId, action: 'resume_scouting' });
+  },
+  /**
+   * A goal was refused because the drone is not flying: offer to launch it.
+   * `droneSaysLanded`: the drone itself refused as landed, which outranks a
+   * flight state the UI has not heard change yet.
+   */
+  offerTakeoff(robotId: string, reason: string, droneSaysLanded = false) {
+    if (!fleet.isEnabled(robotId) || typeof window === 'undefined') return;
+    const robot = fleet.get(robotId);
+    const flight = robot?.flight && droneSaysLanded ? { ...robot.flight, state: 'landed' as const } : robot?.flight;
+    // Only when Take off would be allowed now: not while recharging or unready.
+    if (!robot || !takeoffControl({ online: robot.online, flight }).enabled) return;
+    if (window.confirm(`${robotDisplayName(robotId)}: ${reason}. Take off now? Send the goal again once it flies.`)) {
+      actions.takeoff(robotId);
+    }
   },
   /**
    * Simulation only. The map clears through the ordinary patch path once the

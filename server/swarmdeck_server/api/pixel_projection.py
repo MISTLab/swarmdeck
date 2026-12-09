@@ -31,8 +31,8 @@ class ProjectionUndelivered(Exception):
     """The robot has no command connection for the request."""
 
 
-def ground_point(value: Any) -> dict[str, float] | None:
-    """The finite (x, y) of an adapter's answer, with its `height` if given."""
+def ground_point(value: Any) -> dict[str, Any] | None:
+    """Finite (x, y), plus optional floor-relative `height` and navigation `z`."""
     if not isinstance(value, dict):
         return None
     try:
@@ -42,18 +42,31 @@ def ground_point(value: Any) -> dict[str, float] | None:
     if not (math.isfinite(x) and math.isfinite(y)):
         return None
     point = {"x": x, "y": y}
-    try:
-        height = float(value["height"])
-    except (KeyError, TypeError, ValueError):
-        return point
-    if math.isfinite(height):
-        point["height"] = height
+    for key in ("height", "z"):
+        try:
+            coordinate = float(value[key])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if math.isfinite(coordinate):
+            point[key] = coordinate
+    if value.get("surface") in ("top", "side"):
+        point["surface"] = value["surface"]
+    if isinstance(value.get("camera_goal"), dict):
+        # The flight goal validator checks these values before dispatch.
+        point["camera_goal"] = {
+            key: value["camera_goal"].get(key) for key in ("x", "y", "z", "yaw")
+        }
+    if isinstance(value.get("camera_goal_reason"), str):
+        point["camera_goal_reason"] = value["camera_goal_reason"]
+    if isinstance(value.get("camera_goal_refusal"), str):
+        # A drone's own words for a `busy` refusal, shown to the operator.
+        point["camera_goal_refusal"] = value["camera_goal_refusal"][:200]
     return point
 
 
 async def project_pixel(
     registry, robot_id: str, u: float, v: float
-) -> tuple[dict[str, float] | None, str | None]:
+) -> tuple[dict[str, Any] | None, str | None]:
     """The robot's ground point under normalized video point (u, v).
 
     Returns `(point, None)`, or `(None, reason)` without valid depth.

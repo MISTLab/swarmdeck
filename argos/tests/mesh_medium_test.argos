@@ -1,0 +1,47 @@
+<?xml version="1.0" ?>
+<!-- test_mesh_medium.cpp fills in @LIBRARY@ and @SOCKET@.
+
+     The controllers deliberately carry no `library`: the only thing loading
+     libswarmdeck_argos is <loop_functions library=...>, which ARGoS processes
+     before it creates the media. If <mesh_medium> did not register through
+     that module, this experiment would fail to load. -->
+<argos-configuration>
+  <framework>
+    <system threads="0" />
+    <experiment length="0" ticks_per_second="100" random_seed="7" />
+  </framework>
+  <controllers>
+    <swarmdeck_robot_controller id="c0">
+      <actuators><drone_flight_system implementation="default" /></actuators>
+      <sensors />
+      <params robot_id="robot_0" />
+    </swarmdeck_robot_controller>
+    <swarmdeck_robot_controller id="c1">
+      <actuators><drone_flight_system implementation="default" /></actuators>
+      <sensors />
+      <params robot_id="robot_1" />
+    </swarmdeck_robot_controller>
+  </controllers>
+  <loop_functions library="@LIBRARY@" label="swarmdeck_bridge" socket="@SOCKET@"
+                  robots="robot_0,robot_1" exchange_period="100000" realtime="true"
+                  realtime_factor="0" connect_timeout="5" />
+  <arena size="200,200,10" center="0,0,5">
+    <drone id="robot_0">
+      <body position="0,0,0" orientation="0,0,0" />
+      <controller config="c0" />
+      <flight_system armed="false" />
+    </drone>
+    <drone id="robot_1">
+      <body position="40,0,0" orientation="0,0,0" />
+      <controller config="c1" />
+      <flight_system armed="false" />
+    </drone>
+  </arena>
+  <physics_engines>
+    <jolt id="jolt" iterations="10"><floor /><gravity g="9.81" /></jolt>
+  </physics_engines>
+  <media>
+    <mesh_medium id="mesh" robots="robot_0,robot_1" range_m="50" unlimited="false"
+                 cap_bandwidth="true" base_id="base_station" base_position="-40,0,0" />
+  </media>
+</argos-configuration>

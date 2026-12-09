@@ -88,7 +88,13 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
         p = REPO / "configs" / "4robot.yaml"
     else:
         p = REPO / "study" / "4robot.yaml"
-    CONFIG = yaml.safe_load(p.read_text()) if p.exists() else {}
+    config = yaml.safe_load(p.read_text()) if p.exists() else {}
+    from ..fleet.drone_pads import validate_drone_pads
+
+    validate_drone_pads(config)
+    CONFIG = config
+    for robot in registry.robots.values():
+        robot.pad_suspended_marks = []
 
     mcfg = CONFIG.get("map", {}) or {}
     new_service = type(map_service)()
@@ -309,6 +315,35 @@ async def sync_navigation_alert(robot) -> None:
     )
 
 
+_flight_alerts: dict[str, set[str]] = {}
+
+
+async def sync_flight_alerts(robot) -> None:
+    """Mirror a drone's own flight alerts (robot_state.flight.alerts):
+    raised while it reports them, cleared when it stops."""
+    rid = robot.robot_id
+    flight = robot.flight if isinstance(getattr(robot, "flight", None), dict) else {}
+    current: dict[str, dict] = {}
+    for alert in flight.get("alerts") or []:
+        if (
+            isinstance(alert, dict)
+            and isinstance(alert.get("code"), str)
+            and alert.get("level") in ("info", "warn", "critical")
+        ):
+            current[f"flight_{rid}_{alert['code']}"] = alert
+    for alert_id in _flight_alerts.get(rid, set()) - set(current):
+        await clear_alert(alert_id)
+    for alert_id, alert in current.items():
+        await raise_alert(
+            alert_id,
+            alert["level"],
+            "flight",
+            str(alert.get("message", ""))[:512],
+            rid,
+        )
+    _flight_alerts[rid] = set(current)
+
+
 # How long a sent stop may go without the robot reporting itself stopped
 # before the operator is told to use the physical e-stop.
 STOP_CONFIRM_TIMEOUT_S = 5.0
@@ -424,6 +459,9 @@ def _robot_state_signature(message: dict[str, Any]) -> str:
 async def state_loop_tick(now: float | None = None) -> None:
     """Run one state-loop iteration; exposed for focused scheduling tests."""
     now = time.monotonic() if now is None else now
+    from ..fleet.drone_pads import sync_pad_exclusions
+
+    await sync_pad_exclusions()
     threshold = float(settings_store.value["unattended_threshold_s"])
     has_gui_clients = bool(_gui_clients)
     if not has_gui_clients:
@@ -540,6 +578,7 @@ def robot_state(robot: Any) -> dict[str, Any]:
     # navigation frame its component registration places.
     state["navigation_transform"] = {"x": tx, "y": ty, "z": tz, "yaw": yaw}
     state["pose"] = to_world(state["pose"])
+    state["pad_exclusions"] = [to_world(zone) for zone in state["pad_exclusions"]]
     if state["goal"]:
         state["goal"] = to_world(state["goal"])
     for path_name in ("planned_path", "global_planned_path", "local_planned_path"):
@@ -623,7 +662,11 @@ async def reset_fleet(request_id: str | None = None) -> dict[str, Any]:
 
 
 def goal_taken(goal: dict[str, float], exclude: str, tol: float = 0.5) -> str | None:
-    """Find a duplicate goal after normalizing every robot to the shared frame."""
+    """Find a duplicate goal in the shared frame.
+
+    Goals with heights can share XY when at least 1 m apart vertically;
+    when either height is absent, retain the conservative 2D comparison.
+    """
     for rid, robot in registry.robots.items():
         if rid == exclude or not robot.goal:
             continue
@@ -632,6 +675,76 @@ def goal_taken(goal: dict[str, float], exclude: str, tol: float = 0.5) -> str | 
             if robot.coordinate_frame == "merged"
             else map_service.robot_to_world(rid, robot.goal)
         )
+        if "z" in current and "z" in goal and abs(current["z"] - goal["z"]) >= 1.0:
+            continue
         if abs(current["x"] - goal["x"]) < tol and abs(current["y"] - goal["y"]) < tol:
             return rid
     return None
+
+
+async def sync_home_connectivity_alert(robot) -> None:
+    """A lost recorded home is an operator warning, never an exploration stop."""
+    value = getattr(robot, "home_connectivity", None)
+    alert_id = f"home_route_{robot.robot_id}"
+    if not isinstance(value, dict) or value.get("status") != "lost":
+        await clear_alert(alert_id)
+        return
+    reasons = {
+        "odometry_gap": "The recorded home trail has an odometry gap.",
+        "restarted_away_from_home": "The planner restarted away from recorded home.",
+        "home_anchor_unavailable": "A home-trail keyframe or connection is unavailable.",
+    }
+    reason = reasons.get(value.get("reason"))
+    if reason is None:
+        return
+    await raise_alert(
+        alert_id,
+        "warn",
+        "navigation",
+        "Recorded route home unavailable. " + reason + " Exploration remains enabled.",
+        robot.robot_id,
+        detail=value["reason"],
+    )
+
+
+async def sync_coverage_attempt_alert(robot) -> None:
+    """List unreachable cells and actual per-type reasons for the operator."""
+    value = getattr(robot, "coverage_attempts", None)
+    alert_id = f"unreachable_cells_{robot.robot_id}"
+    if value is None:
+        # Withdraw an outdated claim; this does not declare the cell reachable.
+        await clear_alert(alert_id)
+        return
+    entries = value.get("cells", [])
+    if not isinstance(entries, list) or any(
+        not isinstance(entry, dict) for entry in entries
+    ):
+        return
+    unreachable = [entry for entry in entries if entry.get("state") == "unreachable"]
+    if not unreachable:
+        await clear_alert(alert_id)
+        return
+    descriptions = []
+    names = {0: "Bunker", 1: "Scout", 2: "Spot", 3: "drone"}
+    try:
+        for entry in unreachable:
+            cell = entry["cell"]
+            reasons = "; ".join(
+                f"{names.get(failure['robot_type'], 'unknown')}: {failure['reason']}"
+                for failure in entry["failures"]
+                if failure.get("terminal")
+            )
+            descriptions.append(
+                f"{cell['layer']} ({cell['x']}, {cell['y']}, {cell['z']}): {reasons}"
+            )
+    except (KeyError, TypeError, AttributeError):
+        return
+    await raise_alert(
+        alert_id,
+        "warn",
+        "navigation",
+        f"{len(unreachable)} unreachable exploration cells. "
+        + " | ".join(descriptions),
+        robot.robot_id,
+        detail=json.dumps(unreachable, sort_keys=True),
+    )

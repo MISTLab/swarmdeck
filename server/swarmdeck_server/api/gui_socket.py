@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 from typing import Any
 from uuid import uuid4
 
@@ -12,6 +13,46 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from . import state
 
 router = APIRouter()
+
+FLIGHT_ACTIONS = ("takeoff", "land", "resume_scouting")
+
+
+def flight_command_message(msg: dict[str, Any]) -> dict[str, Any] | None:
+    """The adapter command for a GUI flight action, or None when unknown."""
+    action = str(msg.get("action") or "")
+    if action not in FLIGHT_ACTIONS:
+        return None
+    return {"type": "flight_command", "action": action, **state.stamps()}
+
+
+# A drone's teleop climb or descent, m/s; its adapter narrows it further.
+VERTICAL_LIMIT_MPS = 1.0
+
+
+def drive_message(msg: dict[str, Any], flight: bool) -> dict[str, Any] | None:
+    """The adapter drive command for a GUI drive, or None when malformed.
+
+    `vertical` (Move up / Move down) is kept for a drone only; a non-finite
+    one is zero."""
+    payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else msg
+    try:
+        linear = max(-0.8, min(0.8, float(payload.get("linear", 0.0))))
+        angular = max(-1.5, min(1.5, float(payload.get("angular", 0.0))))
+    except (TypeError, ValueError):
+        return None
+    command = {"type": "drive", "linear": linear, "angular": angular}
+    if flight:
+        # Read only for a drone: a ground robot's drive ignores the field.
+        try:
+            vertical = float(payload.get("vertical", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(vertical):
+            vertical = 0.0
+        limit = VERTICAL_LIMIT_MPS
+        command["vertical"] = max(-limit, min(limit, vertical))
+    return command
+
 
 # ----------------------------------------------------------------- GUI socket
 
@@ -52,26 +93,72 @@ def gui_snapshot() -> list[dict[str, Any]]:
 
 
 async def handle_gui_message(msg: dict[str, Any], source: Any = None) -> None:
+    from .command_outcomes import (
+        OPERATOR_COMMANDS,
+        begin,
+        current_command,
+        report,
+        reported_outcome,
+    )
+
+    if msg.get("type") not in OPERATOR_COMMANDS:
+        return await _handle_gui_message(msg, source)
+    command_id = begin(msg)
+    token = current_command.set(command_id)
+    outcome_token = reported_outcome.set([])
+    try:
+        await _handle_gui_message(msg, source)
+    except Exception as exc:
+        if not reported_outcome.get():
+            await report(
+                msg.get("robot_id", ""), command_id, msg["type"], "refused", str(exc)
+            )
+        raise
+    finally:
+        current_command.reset(token)
+        reported_outcome.reset(outcome_token)
+
+
+async def _handle_gui_message(msg: dict[str, Any], source: Any = None) -> None:
+    from .command_outcomes import current_command, report
+
+    async def refuse(reason):
+        await report(
+            msg.get("robot_id", ""),
+            current_command.get(),
+            msg["type"],
+            "refused",
+            reason,
+        )
+
     kind = msg.get("type", "")
     rid = msg.get("robot_id", "")
 
     # Every operator action is logged before it takes effect.
-    state.events.log(kind, {k: v for k, v in msg.items() if k != "type"})
+    if kind != "drive":
+        state.events.log(kind, {k: v for k, v in msg.items() if k != "type"})
     if rid:
         state.registry.attend(rid)
-    if rid and kind in {"return_home", "body_command", "start_explore"}:
+    if rid and kind in {
+        "return_home",
+        "body_command",
+        "start_explore",
+        "flight_command",
+    }:
         from .map_routes import robot_command_error
 
         error = robot_command_error(rid)
         if error:
+            await refuse(error)
             await state.raise_alert(f"map_reset_{rid}", "warn", "fault", error, rid)
             return
 
     if (
         rid
-        and kind in {"return_home", "drive", "body_command"}
+        and kind in {"return_home", "drive", "body_command", "flight_command"}
         and not state.is_robot_enabled(state.settings_store.value, rid)
     ):
+        await refuse("robot is disabled")
         return
 
     if kind in {
@@ -123,6 +210,7 @@ async def handle_gui_message(msg: dict[str, Any], source: Any = None) -> None:
 
     if kind == "return_home":
         if not state.registry.can(rid, "plan_objective"):
+            await refuse("Robot does not support plan_objective")
             await state.raise_alert(
                 f"objective_unavailable_{rid}",
                 "warn",
@@ -147,17 +235,13 @@ async def handle_gui_message(msg: dict[str, Any], source: Any = None) -> None:
         if not (
             state.registry.can(rid, "navigate") or state.registry.can(rid, "estop")
         ):
+            await refuse("robot does not support takeover driving")
             return
-        payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else msg
-        try:
-            linear = max(-0.8, min(0.8, float(payload.get("linear", 0.0))))
-            angular = max(-1.5, min(1.5, float(payload.get("angular", 0.0))))
-        except (TypeError, ValueError):
+        command = drive_message(msg, state.registry.can(rid, "flight"))
+        if command is None:
+            await refuse("invalid drive values")
             return
-        sent = await state.registry.send(
-            rid,
-            {"type": "drive", "linear": linear, "angular": angular, **state.stamps()},
-        )
+        sent = await state.registry.send(rid, {**command, **state.stamps()})
         if sent:
             state.registry.robots[rid].goal = None
 
@@ -187,6 +271,16 @@ async def handle_gui_message(msg: dict[str, Any], source: Any = None) -> None:
                 pass
         await state.registry.send(rid, body_msg)
 
+    elif kind == "flight_command":
+        command = flight_command_message(msg)
+        if command is None:
+            await refuse("invalid flight command")
+            return
+        if not state.registry.can(rid, "flight"):
+            await refuse("robot does not support flight commands")
+            return
+        await state.registry.send(rid, command)
+
     elif kind == "stop_all":
         state.cancel_departures()
         # Whether each robot was actually REACHED, not merely addressed. A stop
@@ -214,6 +308,7 @@ async def handle_gui_message(msg: dict[str, Any], source: Any = None) -> None:
             if state.registry.can(robot_id, "explore") and (not rid or robot_id == rid)
         ]
         if not targets:
+            await refuse("No connected robot supports exploration")
             await state.raise_alert(
                 "explore_unsupported",
                 "warn",
@@ -227,9 +322,19 @@ async def handle_gui_message(msg: dict[str, Any], source: Any = None) -> None:
                 for robot_id in targets
             }
 
+            attempted = set()
+
             async def send_explore(robot_id: str) -> bool:
+                attempted.add(robot_id)
                 robot = state.registry.robots.get(robot_id)
                 if robot is None or robot.command_generation != generations[robot_id]:
+                    await report(
+                        robot_id,
+                        current_command.get(),
+                        kind,
+                        "not_delivered",
+                        "robot generation changed before departure",
+                    )
                     return False
                 return await state.registry.send(
                     robot_id,
@@ -244,54 +349,126 @@ async def handle_gui_message(msg: dict[str, Any], source: Any = None) -> None:
 
             departure = (state.CONFIG.get("fleet") or {}).get("departure") or {}
             clearance_m = float(departure.get("clearance_m", 0.0))
+            airborne = []
+            queued = targets
+            departure_groups = {}
             if enabled and len(targets) > 1 and clearance_m > 0.0:
-                # Robots parked together are in nobody's map, so they leave
-                # one at a time, head of the group first. Stop, Stop All, a
-                # reset or another Explore ends the sequence.
-                order = state.departure_order(
-                    {
-                        robot_id: state.registry.robots[robot_id].pose
-                        for robot_id in targets
-                    }
+                for robot_id in targets:
+                    robot = state.registry.robots[robot_id]
+                    flight_state = (robot.flight or {}).get("state")
+                    # Only stable flight can accept exploration now. A climb,
+                    # return or landing keeps its later queued opportunity.
+                    # Liveness is robot-wide, not a flight-field timestamp.
+                    if (
+                        state.registry.can(robot_id, "flight")
+                        and robot.online
+                        and flight_state == "flying"
+                    ):
+                        airborne.append(robot_id)
+                queued = [robot_id for robot_id in targets if robot_id not in airborne]
+                if any(state.registry.can(robot_id, "flight") for robot_id in targets):
+                    departure_groups = {"airborne": airborne, "queued": queued}
+            stagger = enabled and len(queued) > 1 and clearance_m > 0.0
+            if stagger or airborne:
+                # Snapshot the order before any send can yield or remove a
+                # robot. Only the queued group's mean heading determines it.
+                order = (
+                    state.departure_order(
+                        {
+                            robot_id: state.registry.robots[robot_id].pose
+                            for robot_id in queued
+                        }
+                    )
+                    if stagger
+                    else queued
                 )
+                if departure_groups:
+                    departure_groups["queued"] = order
 
                 async def depart() -> None:
-                    undelivered = await state.release_in_turn(
-                        order,
-                        send_explore,
-                        lambda robot_id: (
-                            state.registry.robots[robot_id].pose
-                            if robot_id in state.registry.robots
-                            else None
-                        ),
-                        clearance_m=clearance_m,
-                        timeout_s=float(departure.get("timeout_s", 30.0)),
-                        interval_s=float(departure.get("interval_s", 0.0)),
-                    )
+                    immediate_undelivered = [
+                        robot_id
+                        for robot_id in airborne
+                        if not await send_explore(robot_id)
+                    ]
+                    if stagger:
+                        undelivered = await state.release_in_turn(
+                            order,
+                            send_explore,
+                            lambda robot_id: (
+                                state.registry.robots[robot_id].pose
+                                if robot_id in state.registry.robots
+                                else None
+                            ),
+                            clearance_m=clearance_m,
+                            timeout_s=float(departure.get("timeout_s", 30.0)),
+                            interval_s=float(departure.get("interval_s", 0.0)),
+                            robot_clock=lambda robot_id: (
+                                state.registry.robots[robot_id].clock_s
+                                if robot_id in state.registry.robots
+                                else None
+                            ),
+                        )
+                    else:
+                        undelivered = [
+                            robot_id
+                            for robot_id in order
+                            if not await send_explore(robot_id)
+                        ]
+                    if immediate_undelivered or undelivered:
+                        await state.raise_alert(
+                            "start_explore_undelivered",
+                            "warn",
+                            "fault",
+                            f"Start exploration did not reach {', '.join(sorted(immediate_undelivered + undelivered))}",
+                        )
                     state.events.log(
-                        kind, {"robots": order, "undelivered": sorted(undelivered)}
+                        kind,
+                        {
+                            "robots": airborne + order if stagger else sorted(targets),
+                            **departure_groups,
+                            "undelivered": sorted(immediate_undelivered + undelivered),
+                        },
                     )
 
+                # Register before the first await, including when zero/one
+                # robot remains queued: a blocked drone send must be cancelled
+                # by Stop All, reset or a superseding Explore, not outlive it.
                 state._departure_task = asyncio.create_task(depart())
+                command_id = current_command.get()
+
+                def departure_done(task):
+                    if task.cancelled():
+                        reason = "queued exploration superseded before departure"
+                    elif task.exception() is not None:
+                        reason = f"departure failed: {task.exception()}"
+                    else:
+                        return
+                    for robot_id in set(targets) - attempted:
+                        asyncio.create_task(
+                            report(robot_id, command_id, kind, "not_delivered", reason)
+                        )
+
+                state._departure_task.add_done_callback(departure_done)
                 undelivered = []
             else:
                 undelivered = [
-                    robot_id for robot_id in targets if not await send_explore(robot_id)
+                    robot_id for robot_id in queued if not await send_explore(robot_id)
                 ]
                 state.events.log(
                     kind,
-                    {"robots": sorted(targets), "undelivered": sorted(undelivered)},
+                    {
+                        "robots": sorted(targets),
+                        **departure_groups,
+                        "undelivered": sorted(undelivered),
+                    },
                 )
-            # Stop is the direction worth alerting on. A start that did not
-            # arrive shows up immediately as robots that do not move; a stop
-            # that did not arrive leaves them driving, which is the same class
-            # of problem stop_all names its failures for.
-            if undelivered and not enabled:
+            if undelivered:
                 await state.raise_alert(
-                    "stop_explore_undelivered",
+                    f"{kind}_undelivered",
                     "warn",
                     "fault",
-                    f"Stop exploration did not reach {', '.join(sorted(undelivered))}",
+                    f"{'Start' if enabled else 'Stop'} exploration did not reach {', '.join(sorted(undelivered))}",
                 )
 
     elif kind == "reset_sim":

@@ -111,10 +111,15 @@ def write_product(
         "artifacts": artifacts,
         **(index_extra or {}),
     }
+    # Match the worker's atomic publication, including inode replacement.
     if write_source:
-        (mola / "source.json").write_bytes(source_raw)
+        temporary = mola / "source.json.tmp"
+        temporary.write_bytes(source_raw)
+        temporary.replace(mola / "source.json")
     if write_index:
-        (mola / "index.json").write_bytes(canonical(index))
+        temporary = mola / "index.json.tmp"
+        temporary.write_bytes(canonical(index))
+        temporary.replace(mola / "index.json")
     return source_raw, index
 
 

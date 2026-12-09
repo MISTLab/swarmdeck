@@ -82,6 +82,9 @@ async def handle_adapter_message(msg: dict[str, Any], ws: WebSocket) -> bool:
         if r.coordinate_frame == "merged":
             state.map_service.set_transform(robot_id, 0.0, 0.0, 0.0)
         await ws.send_json({"type": "hello_ack", "robot_id": robot_id})
+        from ..fleet.drone_pads import sync_pad_exclusions
+
+        await sync_pad_exclusions(state)
         known_ids = {
             item.get("id")
             for item in state.settings_store.value.get("robots", [])
@@ -108,6 +111,12 @@ async def handle_adapter_message(msg: dict[str, Any], ws: WebSocket) -> bool:
             "adapter_connect", {"robot_id": robot_id, "adapter": r.adapter}
         )
 
+    elif kind == "command_result":
+        robot_id = msg.get("robot_id")
+        if state.registry._sinks.get(robot_id) is not ws:
+            return False
+        await state.registry.command_result(robot_id, msg)
+
     elif kind == "robot_state":
         if state.registry._sinks.get(msg.get("robot_id")) is not ws:
             return False
@@ -120,6 +129,9 @@ async def handle_adapter_message(msg: dict[str, Any], ws: WebSocket) -> bool:
         robot = state.registry.update_state(msg)
         if robot is not None:
             await state.sync_navigation_alert(robot)
+            await state.sync_flight_alerts(robot)
+            await state.sync_home_connectivity_alert(robot)
+            await state.sync_coverage_attempt_alert(robot)
         network = msg.get("network")
         pose = msg.get("pose")
         if robot is not None and isinstance(network, dict) and isinstance(pose, dict):

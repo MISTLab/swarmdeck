@@ -7,6 +7,25 @@ This page describes the interfaces and commands that are current on
 root. They describe the checked-in launcher and Compose files; physical robot
 profiles have additional sensor, ROS-domain and calibration requirements.
 
+## MGG terrain authority (sd-integ2)
+
+The adapter's terrain segment veto is removed by operator decision: MGG is the
+terrain authority for the paths it sends. This depends on MGG's sent-path
+terrain certifier (one sliding-window step-and-grade rule at native spacing,
+lane mgg-integ2), pinned here at MGG
+`9494a98c4e47bd341bb9859ab2d604c415aba1b8`. Never deploy this adapter with an
+MGG older than that. The phase-0 images retain this published pin: p0's MGG
+changes add telemetry/replay helpers and tests, not messages. The supervisor
+will pin the merged, published MGG SHA in all three consumers (`Dockerfile.mgg`,
+`.sim`, `.robot-ros2`) and the pin-coherence test at integration, before v2
+acceptance builds. EGO remains at
+`d4d31d858da71a7c69eca506858c3aa5582160ab`.
+
+Drone NAVIGATE never borrows the floor under the drone for an unmapped endpoint.
+An explicit 3-D goal altitude may be submitted to MGG for goal-body certification;
+a 2-D goal without ground at its own xy is refused with a plain explanation.
+Shared-map observed-free-column lookup is a follow-up, not implemented here.
+
 ## Select a mode
 
 | Mode | Start command | Map/planner authority |
@@ -49,24 +68,38 @@ A sparse cold-start scan cannot certify the whole robot body volume, and
 unknown or stale terrain remains subject to the planner's safety gates.
 
 In MOLA mode, MGG reads the coherent native planner grid directly through
-`MapInterface`; no OctoMap tree is constructed. Occupied-only collision queries
+`MapInterface`. Occupied-only collision queries
 use measured surface heights, with full voxel bounds when measurements are
 missing. Strict queries retain full voxel bounds and unknown occupancy. The
 independent raw-cloud/depth mapper path is disabled.
 Hardware MOLA use remains an overlay that requires qualified peer capture
 provenance, calibration, and frame ownership.
 
-The launcher also enables the simulation peer-body mask: it sets
-`SWARMDECK_PEER_BODY_MASK=true` and `SWARMDECK_PEER_PLATFORMS` (each robot's
-platform from the scenario's `fleet.robot_type` and `fleet.robot_types`) so
-each peer bridge drops returns inside another robot's body at the capture
-stamp. Peer poses come from `/robot_N/ground_truth` in the `world` frame
-(`SWARMDECK_PEER_POSE_TOPIC_TEMPLATE`, `SWARMDECK_PEER_POSE_FRAME`), joined
-within `SWARMDECK_PEER_MASK_POSE_TOLERANCE_S` (0.05 s) and inflated by
-`SWARMDECK_PEER_MASK_MARGIN_M` (0.15 m). Hardware profiles leave the mask
-unset. The bridge status reports `peer_body_mask_points_dropped`,
-`peer_body_mask_points_dropped_by_peer` and
-`peer_body_mask_peers_skipped_stale`.
+In simulation the peer-body mask is on (`SWARMDECK_PEER_BODY_MASK=true`
+whenever the launcher knows each robot's platform, from the scenario's
+`fleet.robot_type` and `fleet.robot_types`): each peer bridge drops the lidar
+returns inside another robot's body at the capture stamp, so no robot is
+written into another's persistent map and left there as a ghost where it
+stood. Peer poses come from `/robot_N/ground_truth` in the `world` frame,
+joined within `SWARMDECK_PEER_MASK_POSE_TOLERANCE_S` (0.05 s) and inflated by
+`SWARMDECK_PEER_MASK_MARGIN_M` (0.15 m); the bridge status reports
+`peer_body_mask_points_dropped` and `peer_body_mask_peers_skipped_stale`.
+Hardware leaves the mask off: no hardware deployment guarantees a peer pose
+in a frame shared with the capture.
+
+Nothing that keeps robots apart reads the masked captures. MGG's local
+planner plans on its own rolling map of the raw scan (`/<robot>/scan/points`),
+where another robot is an obstacle while the lidar sees it; Nav2 consumes the
+live unmasked planar navigation scans, and EGO the live unmasked
+odometry-frame lidar cloud. MGG receives no peer-body discs or cylinders.
+`/swarmdeck/peer_poses` serves the separation monitor, giving way, the tilt
+retreat and drone landing clearance.
+
+Where the mask is off (hardware) or misses a return, a moved robot's old
+voxels persist until three later qualified lidar rays traverse them at the
+measured surface height (or below the clearing tolerance). Retirement removes
+occupied cells and their terrain samples. There is no time-based bound:
+unobserved/occluded locations can remain occupied indefinitely.
 
 MGG's `MolaMap` is the only reader of the MOLA product. It verifies the
 `mola/source.json` and `mola/index.json` pair, keeps a compatible predecessor
@@ -135,9 +168,8 @@ calibration, and capture-time poses; RGB-D depth is useful for correspondence
 and occlusion handling but is not required for every colorized capture.
 Gaussian splatting is an optional fixed-pose reconstruction workflow and is not
 launched merely by selecting a UI layer. MGG reads MOLA's immutable native
-planner grid directly, without constructing an OctoMap tree. Independent
-raw-cloud mapping is disabled in MOLA mode; OctoMap belongs to the explicit
-legacy cloud backend.
+planner grid directly. Independent raw-cloud mapping is disabled;
+`mola_snapshot` is the only persistent planner backend.
 
 ## Dashboard map membership
 

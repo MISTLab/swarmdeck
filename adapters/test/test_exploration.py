@@ -49,6 +49,10 @@ def test_exploration_uses_configured_stable_planning_frame(monkeypatch):
 
     assert explorer.frame == "r0/odom"
     assert explorer.no_go_retry_max_windows == 8
+    assert explorer.teleop_resume_quiet_s == 3.0
+    assert (
+        MggExploration(bridge, {"teleop_resume_quiet_s": 7}).teleop_resume_quiet_s == 7
+    )
     assert explorer.peer_yield_max_consecutive == 6
     assert explorer.peer_yield_max_total == 18
     assert MggExploration(bridge, {"peer_yield_max_total": 4}).peer_yield_max_total == 4
@@ -138,6 +142,8 @@ def rig():
     explorer.peer_yield_max_consecutive = 6
     explorer.peer_stops_since_success = 0
     explorer.peer_yield_max_total = 18
+    explorer.unflown_refusal_max = 3
+    explorer.unflown_refusals = 0
     explorer.recovery_progress_xy = (0.0, 0.0)
     explorer.recovery_stint_start = None
     explorer.recovery_stint_last = None
@@ -275,12 +281,11 @@ def path(frame="map", stamp=2, empty=False, points=None):
 
 
 @pytest.mark.parametrize("cap", [0.10, 0.30])
-def test_native_step_cap_survives_voxel_height_roundoff(cap):
+def test_legacy_adapter_step_cap_does_not_veto_mgg_terrain(cap):
     source = path(points=[(0, 0, 0.2), (0.01, 0, 0.2 + cap + 1e-12)])
     assert len(planner_path(source, "map", cap).poses) == 2
     source.poses[1].pose.position.z = 0.2 + cap + 1e-4
-    with pytest.raises(ValueError, match="cannot traverse"):
-        planner_path(source, "map", cap)
+    assert len(planner_path(source, "map", cap).poses) == 2
 
 
 def test_start_stop_and_late_paths():
@@ -445,8 +450,8 @@ def test_post_submission_stop_cancels_only_the_accepted_ground_goal(replacement)
     follow = bridge.follow_path.side_effect
     accepted_goals = []
 
-    def stop_after_accept(plan):
-        accepted = follow(plan)
+    def stop_after_accept(plan, *, expected_generation=None):
+        accepted = follow(plan, expected_generation=expected_generation)
         accepted_goals.append(accepted)
         explorer.stop(cancel_navigation=False)
         if replacement:
@@ -633,13 +638,13 @@ def test_full_path_and_revision_are_preserved_without_ros():
     bridge.follow_path.assert_called_once()
 
 
-def test_nonplanar_paths_are_rejected_instead_of_flattened():
+def test_mgg_terrain_is_kept_but_nonplanar_orientation_is_rejected():
     bridge, explorer = rig()
     explorer.start()
     explorer.on_path(path(points=[(0.0, 0.0, 0.0), (0.1, 0.0, 0.2)]))
-    assert not explorer.active
-    bridge.follow_path.assert_not_called()
-    bridge.cancel_goal.assert_called()
+    assert explorer.active
+    bridge.follow_path.assert_called_once()
+    bridge.cancel_goal.assert_called_once()  # start owns the initial stop
 
     tilted = path()
     tilted.poses[0].pose.orientation.x = math.sin(0.1)
@@ -1720,6 +1725,118 @@ def test_path_validation_time_is_its_own_stage_not_planner_round_trip(monkeypatc
     assert "->sent 0.300 s" in lines[0]
 
 
+def test_an_ego_trajectory_failure_is_replanned_like_no_progress():
+    from adapters.ego_route import TRAJECTORY_FAILED_REASON
+    from adapters.exploration import is_physical_no_progress_failure
+
+    assert is_physical_no_progress_failure(TRAJECTORY_FAILED_REASON.format(seconds=3))
+
+
+def test_every_end_of_a_session_is_recorded_with_who_reported_it():
+    """The drone's "Explore here" classifies an end from these records, not
+    from sampling `active` (Task 19 review r2 F3): `ended` counts ends, and
+    `end` is the latest (status, the planner's reason, reported by the
+    planner). An empty path records no end of its own: it awaits MGG's
+    status, which is the end (review r3 finding 2)."""
+    import json
+
+    for status_first in (True, False):
+        _, explorer = rig()
+        explorer.start()
+        state = explorer.end_state()
+        assert (state.ended, state.end) == (0, None)
+        message = NS(
+            data=json.dumps(
+                {"state": "complete", "stamp_ns": 3000000000, "reason": "done"}
+            )
+        )
+        if not status_first:
+            explorer.on_path(path(stamp=2, empty=True))
+            state = explorer.end_state()
+            assert not state.active and state.awaiting_terminal
+            assert (state.ended, state.end) == (0, None)
+        explorer.on_status(message)
+        if status_first:
+            explorer.on_path(path(stamp=2, empty=True))
+        state = explorer.end_state()
+        assert (state.ended, state.end) == (1, ("complete", "done", True))
+        assert not state.active and not state.awaiting_terminal
+        explorer.start_client.call_async.return_value = Future()
+        explorer.pending = None
+        explorer.start()
+        explorer.stop()  # the adapter's own stop
+        state = explorer.end_state()
+        assert (state.ended, state.end) == (2, ("stopped", None, False))
+    _, explorer = rig()
+    explorer.stop()  # nothing running: nothing ended
+    assert explorer.end_state().ended == 0
+
+
+def test_a_planner_end_is_published_whole_while_its_stop_blocks():
+    """Review r3 finding 2: MGG's terminal status stops the session, and
+    that stop can block (cancelling navigation waits for the goal lock a
+    command worker holds). A reader meanwhile sees either no end yet or the
+    planner's whole end, never a provisional adapter end."""
+    import json
+    import threading
+
+    bridge, explorer = rig()
+    explorer.start()
+    reached = threading.Barrier(2, timeout=2.0)
+    release = threading.Event()
+
+    def cancel_goal():
+        reached.wait()
+        release.wait(2.0)
+
+    bridge.cancel_goal.side_effect = cancel_goal
+    message = NS(
+        data=json.dumps({"state": "complete", "stamp_ns": 3000000000, "reason": "x"})
+    )
+    callback = threading.Thread(target=explorer.on_status, args=(message,))
+    callback.start()
+    reached.wait()  # the status callback is inside its stop, blocked
+    state = explorer.end_state()
+    release.set()
+    callback.join(2.0)
+    assert not callback.is_alive()
+    assert (state.ended, state.end) == (1, ("complete", "x", True))
+    assert not state.active
+
+
+def test_a_planner_end_is_fresh_only_if_published_after_the_session_started():
+    """PCI's status is latched and stamped when published: an end stamped
+    at or before the session's start may be an older answer's."""
+    import json
+
+    for stamp, fresh in ((1000000000, False), (1000000001, True)):
+        _, explorer = rig()
+        explorer.start()  # at 1 s
+        explorer.on_status(
+            NS(data=json.dumps({"state": "complete", "stamp_ns": stamp}))
+        )
+        state = explorer.end_state()
+        assert state.end[0] == "complete" and state.end_fresh is fresh
+
+
+def test_pci_answering_a_stop_is_recorded_as_its_reason():
+    """PCI answers pci_stop with `blocked` and reason `stopped`; delivered
+    into a session started at the same instant it ends that session, and is
+    recorded so the drone can tell it from a real blocked end."""
+    import json
+
+    _, explorer = rig()
+    explorer.start()
+    explorer.on_status(
+        NS(
+            data=json.dumps(
+                {"state": "blocked", "stamp_ns": 1000000000, "reason": "stopped"}
+            )
+        )
+    )
+    assert explorer.end == ("blocked", "stopped", True)
+
+
 @pytest.mark.parametrize(
     "result",
     [
@@ -2572,3 +2689,773 @@ def test_zero_hold_priority_waits_charge_the_backoff_to_the_cap(monkeypatch):
     assert waits == 9 and explorer.status == "blocked"
     assert charged == pytest.approx([0.25, 0.5] + [0.5] * 6)
     assert "after 7 peer stops without progress" in explorer.reason
+
+
+# --------------------------------- a drone route refused before it is flown
+
+
+def _refuse_beyond_wall(bridge):
+    bridge._nav_failure_reason = (
+        "route refused before flight: its planned path runs into a wall the "
+        "drone has seen 2.5 m along it; replanning"
+    )
+    bridge.nav_status = "failed"
+
+
+def test_a_route_refused_before_flight_is_not_a_movement_attempt(monkeypatch):
+    """diag-drone3 §1.1: MGG's route 2 ended beyond the hangar wall. The
+    drone's backstop refuses such a route unflown; the fresh plan it asks
+    for spends none of the three movement attempts."""
+    from adapters.exploration import is_unflown_route_refusal
+
+    now = [50.0]
+    bridge, explorer = _yielding_rig(monkeypatch, "robot_4", now)
+    explorer.replan_client.call_async.side_effect = lambda _request: Future()
+    assert is_unflown_route_refusal(bridge_reason := "route refused before flight: x")
+    assert not is_unflown_route_refusal("trajectory failed: x; replanning")
+    del bridge_reason
+    for refusal in range(1, 4):
+        reason = _replace_after(_refuse_beyond_wall, bridge, explorer, now, 2 + refusal)
+        assert f"refused route {refusal} of 3 (not a movement attempt)" in reason
+    assert explorer.controller_replan_attempts == 0
+    _refuse_beyond_wall(bridge)
+    explorer.tick()
+    assert not explorer.active and explorer.status == "blocked"
+    assert "after 4 routes refused before flight" in explorer.reason
+    bridge.drive.assert_not_called()
+
+
+def test_a_success_resets_the_refused_routes(monkeypatch):
+    now = [50.0]
+    bridge, explorer = _yielding_rig(monkeypatch, "robot_4", now)
+    explorer.replan_client.call_async.side_effect = lambda _request: Future()
+    _replace_after(_refuse_beyond_wall, bridge, explorer, now, 3)
+    _replace_after(_refuse_beyond_wall, bridge, explorer, now, 4)
+    assert explorer.unflown_refusals == 2
+    bridge.nav_status = "succeeded"
+    explorer.tick()
+    assert explorer.unflown_refusals == 0
+
+
+def test_pad_no_path_batches_backoff_alert_and_stop():
+    bridge, explorer = rig()
+    explorer.terrain_exclusions.robot_inside_zone.return_value = True
+    explorer.terrain_exclusions.robot_inside_pad.return_value = True
+    explorer.no_go_retry_max_windows = 0
+    _recovering_without_a_path(
+        bridge, explorer, "planner returned no path; retrying automatically in 8.0 s"
+    )
+    explorer.start_client.call_async.reset_mock()
+    explorer.start_client.call_async.return_value = Future()
+    explorer.stop_client.call_async.return_value = Future()
+    now = time.monotonic()
+    explorer.controller_replan_deadline = now - 1
+    explorer._drive_controller_replan(now)
+    assert explorer.active and explorer.pad_retrying
+    assert explorer.pad_retry_pause_until == pytest.approx(now + 10)
+    explorer.stop_client.call_async.assert_called_once()
+    # A late stopped status/empty path from the internal pause is not operator Stop.
+    explorer.on_status(
+        NS(
+            data=json.dumps(
+                {"stamp_ns": 4_000_000_000, "state": "blocked", "reason": "stopped"}
+            )
+        )
+    )
+    explorer.on_path(path(stamp=4, points=[]))
+    assert explorer.active
+    explorer.pending_stop.set_result(NS(success=True))
+    explorer._drive_controller_replan(now + 9)
+    explorer.start_client.call_async.assert_not_called()
+    explorer._drive_controller_replan(now + 10)
+    explorer.start_client.call_async.assert_called_once()
+    explorer.pending.set_result(NS(success=True))
+    assert explorer.awaiting_replan_path
+    explorer.stop_client.call_async.return_value = Future()
+    explorer.controller_replan_deadline = now + 11
+    explorer._drive_controller_replan(now + 11)
+    assert explorer.pad_retry_pause_until == pytest.approx(now + 31)
+    explorer.stop()
+    assert not explorer.active and not explorer.pad_retrying
+    explorer._drive_controller_replan(now + 100)
+    explorer.start_client.call_async.assert_called_once()
+
+
+def test_pad_retry_watchdog_also_covers_no_path_at_initial_start():
+    bridge, explorer = rig()
+    explorer.terrain_exclusions.robot_inside_pad.return_value = True
+    explorer.terrain_exclusions.robot_inside_zone.return_value = True
+    explorer.active = True
+    explorer.status = "waiting"
+    explorer.reason = "planner returned no path; retrying automatically in 8.0 s"
+    explorer.tick()
+    assert explorer.controller_replan_generation == explorer.generation
+    assert explorer.awaiting_replan_path
+
+
+def test_pad_retry_alert_clears_when_robot_leaves():
+    bridge, explorer = rig()
+    explorer.pad_retry_batches = 1
+    explorer.terrain_exclusions.robot_inside_pad.return_value = False
+    assert explorer.pad_retrying is False
+
+
+def test_pad_retry_never_restarts_after_unacknowledged_pause_or_new_goal():
+    for new_goal in (False, True):
+        bridge, explorer = rig()
+        explorer.terrain_exclusions.robot_inside_pad.return_value = True
+        explorer.terrain_exclusions.robot_inside_zone.return_value = True
+        explorer.no_go_retry_max_windows = 0
+        _recovering_without_a_path(
+            bridge, explorer, "planner returned no path; retrying automatically"
+        )
+        explorer.start_client.call_async.reset_mock()
+        explorer.stop_client.call_async.return_value = Future()
+        now = time.monotonic()
+        explorer.controller_replan_deadline = now - 1
+        explorer._drive_controller_replan(now)
+        assert explorer.pad_retry_pause_until is not None
+        if new_goal:
+            explorer.pending_stop.set_result(NS(success=True))
+            bridge._goal_generation += 1
+            explorer.terrain_exclusions.robot_inside_pad.return_value = False
+        else:
+            # The existing service timeout retired a request with no response.
+            explorer.pending_stop = None
+        explorer._drive_controller_replan(now + 60)
+        explorer.start_client.call_async.assert_not_called()
+        assert not explorer.active
+
+
+def test_fresh_waiting_session_has_a_first_path_deadline(monkeypatch):
+    bridge, explorer = rig()
+    clock = [10.0]
+    monkeypatch.setattr("adapters.exploration.time.monotonic", lambda: clock[0])
+    explorer.start()
+    explorer.start_client.call_async.return_value.set_result(NS(success=True))
+    for now in (20, 40, 69):
+        clock[0] = now
+        explorer.on_status(
+            NS(
+                data=json.dumps(
+                    {
+                        "stamp_ns": 1000000001,
+                        "state": "waiting",
+                        "reason": "planner returned no path; retrying in 10.0 s",
+                    }
+                )
+            )
+        )
+        explorer.tick()
+        assert explorer.active
+    clock[0] = 70.1
+    explorer.tick()
+    assert not explorer.active and explorer.status == "blocked"
+    assert "first path" in explorer.reason
+
+
+def test_first_path_deadline_uses_drone_configuration_and_status_cannot_extend_it(
+    monkeypatch,
+):
+    from adapters.drone_config import DroneConfig
+
+    bridge, explorer = rig()
+    bridge.flight_config = DroneConfig(no_plan_return_s=75)
+    clock = [10.0]
+    monkeypatch.setattr("adapters.exploration.time.monotonic", lambda: clock[0])
+    explorer.start()
+    explorer.start_client.call_async.return_value.set_result(NS(success=True))
+    assert explorer.first_path_deadline == 85
+    clock[0] = 84
+    explorer.on_status(
+        NS(data=json.dumps({"stamp_ns": 1000000001, "state": "waiting"}))
+    )
+    explorer.tick()
+    assert explorer.active and explorer.first_path_deadline == 85
+    clock[0] = 85
+    explorer.tick()
+    assert not explorer.active
+
+
+def test_first_path_deadline_yields_to_pad_recovery_through_tick(monkeypatch):
+    bridge, explorer = rig()
+    now = [10.0]
+    monkeypatch.setattr("adapters.exploration.time.monotonic", lambda: now[0])
+    explorer.terrain_exclusions.robot_inside_pad.return_value = True
+    explorer.terrain_exclusions.robot_inside_zone.return_value = True
+    explorer.start_client.call_async.side_effect = lambda _: Future()
+    explorer.stop_client.call_async.side_effect = lambda _: Future()
+    explorer.start()
+    explorer.pending.set_result(NS(success=True))
+    explorer.status = "waiting"
+    explorer.reason = "planner returned no path; retrying in 10.0 s"
+    explorer.tick()
+    # Tick the real deadline path, including all four increasing pad pauses.
+    for batch, pause_s in enumerate((10, 20, 40, 60), 1):
+        for _ in range(explorer.no_go_retry_max_windows + 1):
+            now[0] = explorer.controller_replan_deadline
+            explorer.tick()
+            assert explorer.active
+        assert explorer.pad_retry_batches == batch
+        assert explorer.pad_retry_pause_until == now[0] + pause_s
+        explorer.pending_stop.set_result(NS(success=True))
+        now[0] += pause_s
+        explorer.tick()
+        assert explorer.active and explorer.pad_retry_pause_until is None
+        explorer.pending.set_result(NS(success=True))
+    assert now[0] > 600
+
+
+def test_scouting_expiry_interrupts_no_path_backoff_and_extends_recovery(monkeypatch):
+    bridge, explorer = rig()
+    explorer.active = True
+    explorer.generation = 7
+    explorer.controller_replan_generation = 7
+    explorer.controller_goal_generation = bridge._goal_generation
+    explorer.controller_replan_deadline = 63.3
+    explorer.controller_replan_due = math.inf
+    explorer.awaiting_replan_path = True
+    bridge.robot_type = "drone"
+    bridge._scouting_exclusions = NS(replan_state=lambda: (3, 75.0))
+    monkeypatch.setattr("adapters.exploration.time.monotonic", lambda: 60.2)
+    explorer._scouting_exclusions_tick()
+    explorer.replan_client.call_async.assert_called_once()
+    assert explorer.controller_replan_deadline == 75.0
+    explorer._scouting_exclusions_tick()
+    explorer.replan_client.call_async.assert_called_once()
+
+
+def test_scouting_change_cannot_restart_an_operator_stopped_session():
+    bridge, explorer = rig()
+    bridge.robot_type = "drone"
+    bridge._scouting_exclusions = NS(replan_state=lambda: (3, 75.0))
+    explorer._scouting_exclusions_tick()
+    explorer.replan_client.call_async.assert_not_called()
+
+
+def test_scouting_change_respects_pad_pause_and_counts_after_resume(monkeypatch):
+    bridge, explorer = rig()
+    explorer.active = True
+    explorer.generation = explorer.controller_replan_generation = 7
+    explorer.controller_goal_generation = bridge._goal_generation
+    explorer.controller_replan_deadline = 75
+    explorer.controller_replan_due = math.inf
+    explorer.awaiting_replan_path = True
+    explorer.pad_retry_pause_until = 70
+    bridge.robot_type = "drone"
+    bridge._scouting_exclusions = NS(replan_state=lambda: (3, 75.0))
+    monkeypatch.setattr("adapters.exploration.time.monotonic", lambda: 60.2)
+    explorer._scouting_exclusions_tick()
+    explorer.replan_client.call_async.assert_not_called()
+    explorer.pad_retry_pause_until = None
+    explorer._drive_controller_replan(71)
+    explorer.replan_client.call_async.assert_called_once()
+    assert explorer.controller_replan_attempts == 1
+
+
+@pytest.mark.parametrize("rise,grade", [(0.215, 0.731), (0.169, 0.601)])
+def test_robot_0_logged_ramp_pair_is_left_to_mgg_terrain_authority(rise, grade):
+    # diag-ground11 sim log 1680/2392: only rise and angle survived, not XYZ.
+    run = rise / math.tan(grade)
+    assert 0.239 < run < 0.247
+    assert planner_path(path(points=[(0, 0, 0), (run, 0, rise)]), "map", 0.15)
+
+    assert rise > 0.15 and grade > math.radians(27)  # MGG also refuses it.
+
+
+@pytest.mark.parametrize("trigger", ["timeout", "planning_blocked"])
+def test_stationary_no_plan_recovers_and_alerts(monkeypatch, trigger):
+    bridge, explorer = rig()
+    clock = [10.0]
+    monkeypatch.setattr("adapters.exploration.time.monotonic", lambda: clock[0])
+    bridge._route_progress_pose.return_value = {"x": 1.0, "y": 2.0, "yaw": 0.0}
+    bridge.robot_type = "bunker"
+    explorer.scouting_exclusions = Mock()
+    bridge.begin_zone_escape.return_value = True
+    explorer.start()
+    explorer.start_client.call_async.return_value.set_result(NS(success=True))
+    explorer.tick()
+    if trigger == "timeout":
+        clock[0] = 70.1
+        explorer.tick()
+    else:
+        explorer.on_status(
+            NS(data=json.dumps({"stamp_ns": 2000000000, "state": trigger}))
+        )
+    assert explorer.active
+    explorer.scouting_exclusions.record_failed_site.assert_called_once()
+    bridge.begin_zone_escape.assert_called_once_with(bridge._goal_generation)
+    assert "planner blocked" in bridge._nav_failure_reason.lower()
+    assert explorer.controller_replan_generation == explorer.generation
+
+
+@pytest.mark.parametrize("change", ["path", "motion", "operator", "stop", "drone"])
+def test_no_plan_watchdog_does_not_recover_new_work(monkeypatch, change):
+    bridge, explorer = rig()
+    clock = [10.0]
+    monkeypatch.setattr("adapters.exploration.time.monotonic", lambda: clock[0])
+    bridge._route_progress_pose.return_value = {"x": 1.0, "y": 2.0, "yaw": 0.0}
+    explorer.scouting_exclusions = Mock()
+    bridge.robot_type = "bunker"
+    _start_with_path(explorer)
+    bridge.nav_status = "succeeded"
+    explorer.tick()
+    explorer.replan_client.call_async.return_value.set_result(NS(success=True))
+    clock[0] = 65.0
+    if change == "path":
+        explorer.on_path(path(stamp=3))
+    elif change == "motion":
+        bridge._route_progress_pose.return_value = {"x": 2.0, "y": 2.0, "yaw": 0.0}
+    elif change == "operator":
+        bridge._goal_generation += 1
+    elif change == "stop":
+        explorer.stop()
+    else:
+        bridge.robot_type = "drone"
+    explorer.tick()
+    clock[0] = 70.1
+    explorer.tick()
+    bridge.begin_zone_escape.assert_not_called()
+    explorer.scouting_exclusions.record_failed_site.assert_not_called()
+
+
+@pytest.mark.parametrize("malformed", ["frame", "stamp", "quaternion"])
+def test_malformed_path_still_stops_without_replanning(malformed):
+    bridge, explorer = rig()
+    explorer.start()
+    source = path()
+    if malformed == "frame":
+        source.header.frame_id = "wrong"
+    elif malformed == "stamp":
+        source.header.stamp.nanosec = 1_000_000_000
+    else:
+        source.poses[0].pose.orientation.x = math.sin(0.1)
+        source.poses[0].pose.orientation.w = math.cos(0.1)
+    explorer.on_path(source)
+    assert not explorer.active
+    explorer.replan_client.call_async.assert_not_called()
+
+
+def test_initial_plan_wait_never_cancels_a_new_operator_goal(monkeypatch):
+    bridge, explorer = rig()
+    clock = [10.0]
+    monkeypatch.setattr("adapters.exploration.time.monotonic", lambda: clock[0])
+    bridge._route_progress_pose.return_value = {"x": 1.0, "y": 2.0}
+    explorer.start()
+    explorer.start_client.call_async.return_value.set_result(NS(success=True))
+    bridge._goal_generation += 1
+    bridge.cancel_goal.reset_mock()
+    clock[0] = 70.1
+    explorer.tick()
+    assert not explorer.active
+    assert explorer.status == "stopped"
+    bridge.cancel_goal.assert_not_called()
+    bridge.begin_zone_escape.assert_not_called()
+
+
+def test_blocked_planner_recovery_is_movement_budget_bounded(monkeypatch):
+    bridge, explorer = rig()
+    clock = [10.0]
+    monkeypatch.setattr("adapters.exploration.time.monotonic", lambda: clock[0])
+    bridge._route_progress_pose.return_value = {"x": 1.0, "y": 2.0}
+    bridge.begin_zone_escape.return_value = False  # No safe track; never invent one.
+    explorer.start()
+    explorer.start_client.call_async.return_value.set_result(NS(success=True))
+    report = NS(
+        data=json.dumps({"stamp_ns": 2_000_000_000, "state": "planning_blocked"})
+    )
+    for attempt in range(explorer.controller_replan_max_attempts):
+        explorer.on_status(report)
+        explorer.on_status(report)  # A latched duplicate is not another attempt.
+        assert bridge.begin_zone_escape.call_count == attempt + 1
+        explorer.replan_client.call_async.return_value = Future()
+        explorer.tick()
+        explorer.replan_client.call_async.return_value.set_result(NS(success=True))
+        assert explorer.controller_replan_attempts == attempt + 1
+    explorer.on_status(report)
+    assert not explorer.active and explorer.status == "blocked"
+    assert "exploration is blocked" in explorer.reason
+    assert (
+        bridge.begin_zone_escape.call_count == explorer.controller_replan_max_attempts
+    )
+
+
+def test_path_racing_planner_backout_is_not_executed_from_stale_pose():
+    bridge, explorer = rig()
+    bridge._route_progress_pose.return_value = {"x": 1.0, "y": 2.0}
+    bridge.begin_zone_escape.return_value = True
+    explorer.start()
+    explorer.start_client.call_async.return_value.set_result(NS(success=True))
+    explorer.on_status(
+        NS(data=json.dumps({"stamp_ns": 2_000_000_000, "state": "planning_blocked"}))
+    )
+    bridge.tilt_retreat_status.return_value = "active"
+    explorer.on_path(path(stamp=2))
+    explorer.tick()
+    bridge.follow_path.assert_not_called()
+    explorer.replan_client.call_async.assert_not_called()
+    bridge.tilt_retreat_status.return_value = None
+    explorer.tick()
+    explorer.replan_client.call_async.assert_called_once()
+    explorer.on_path(path(stamp=2))
+    bridge.follow_path.assert_not_called()
+    explorer.on_path(path(stamp=3))
+    bridge.follow_path.assert_called_once()
+
+
+@pytest.mark.parametrize("answer", ["planning_blocked"])
+def test_replan_answer_before_trigger_ack_preserves_scheduled_recovery(answer):
+    bridge, explorer = rig()
+    bridge._route_progress_pose.return_value = {"x": 1.0, "y": 2.0}
+    bridge.begin_zone_escape.return_value = False
+    _start_with_path(explorer)
+    bridge.nav_status = "failed"
+    explorer.tick()
+    first_request = explorer.replan_client.call_async.return_value
+    assert explorer.controller_replan_attempts == 1
+    if answer == "segment":
+        explorer.on_path(path(stamp=3, points=[(0, 0, 0), (0.1, 0, 0.2)]))
+    else:
+        explorer.on_status(
+            NS(
+                data=json.dumps(
+                    {"stamp_ns": 3_000_000_000, "state": "planning_blocked"}
+                )
+            )
+        )
+    first_request.set_result(NS(success=True))
+    assert not explorer.awaiting_replan_path
+    explorer.replan_client.call_async.return_value = Future()
+    explorer.tick()
+    assert explorer.controller_replan_attempts == 2
+    assert explorer.replan_client.call_async.call_count == 2
+
+
+def test_blocked_planner_alert_survives_exhausted_movement_budget():
+    bridge, explorer = rig()
+    bridge._route_progress_pose.return_value = {"x": 1.0, "y": 2.0}
+    explorer.start()
+    explorer.start_client.call_async.return_value.set_result(NS(success=True))
+    explorer.controller_replan_generation = explorer.generation
+    explorer.controller_goal_generation = bridge._goal_generation
+    explorer.controller_replan_attempts = explorer.controller_replan_max_attempts
+    explorer.on_status(
+        NS(data=json.dumps({"stamp_ns": 2_000_000_000, "state": "planning_blocked"}))
+    )
+    assert not explorer.active and explorer.status == "blocked"
+    assert bridge.nav_status == "failed"
+    assert "planner blocked" in bridge._nav_failure_reason.lower()
+    bridge.begin_zone_escape.assert_not_called()
+
+
+@pytest.mark.parametrize("robot_type", ["bunker", "drone"])
+def test_teleop_nudge_pauses_session_then_replans_after_quiet(monkeypatch, robot_type):
+    bridge, explorer = rig()
+    clock = [10.0]
+    monkeypatch.setattr("adapters.exploration.time.monotonic", lambda: clock[0])
+    bridge.robot_type = robot_type
+    bridge.drives_vertically = robot_type == "drone"
+    bridge._teleop_in_progress.return_value = False
+    bridge.exploration = explorer
+    bridge.goal_exploration = None
+
+    def drive(*_args):
+        bridge._goal_generation += 1
+
+    bridge.drive.side_effect = drive
+    bridge.coordinator = None
+    explorer.coordinator = Coordinator()
+    _start_with_path(explorer)
+    explorer.stop_client.call_async.return_value.set_result(NS(success=True))
+
+    def send_drive(packet):
+        async def dispatch():
+            await dispatch_command(bridge, packet, asyncio.get_running_loop())
+
+        asyncio.run(dispatch())
+
+    generation = explorer.generation
+    attempts = explorer.controller_replan_attempts
+    send_drive({"type": "drive", "linear": 0.2})
+    assert explorer.active and explorer.status == "paused_teleop"
+    assert explorer.generation == generation
+    assert explorer.executing_plan is None
+    assert not explorer.coordinator.releases
+    explorer.on_path(path(stamp=4))
+    bridge.follow_path.assert_called_once()
+    bridge._teleop_in_progress.return_value = True
+    clock[0] = 100
+    explorer.tick()
+    assert explorer.controller_replan_attempts == attempts
+    explorer.replan_client.call_async.assert_not_called()
+    send_drive({"type": "drive", "linear": 0})
+    bridge._teleop_in_progress.return_value = False
+    clock[0] = 102.9
+    explorer.tick()
+    explorer.replan_client.call_async.assert_not_called()
+    explorer.start_client.call_async.return_value = Future()
+    clock[0] = 103.1
+    bridge.node.get_clock().now().nanoseconds = 5_000_000_000
+    explorer.tick()
+    assert explorer.active and explorer.status == "waiting"
+    assert explorer.start_client.call_async.call_count == 2
+    assert explorer.controller_replan_attempts == attempts
+    explorer.on_path(path(stamp=4))  # Before the resume request.
+    bridge.follow_path.assert_called_once()
+    explorer.on_path(path(stamp=6))
+    assert bridge.follow_path.call_count == 2
+
+
+@pytest.mark.parametrize("command", ["stop", "cancel_goal", "plan_objective"])
+def test_teleop_pause_followed_by_stop_never_resumes(monkeypatch, command):
+    bridge, explorer = rig()
+    bridge.exploration = explorer
+    bridge.goal_exploration = None
+    bridge._teleop_in_progress.return_value = False
+    _start_with_path(explorer)
+
+    async def commands():
+        loop = asyncio.get_running_loop()
+        await dispatch_command(bridge, {"type": "drive", "linear": 0.2}, loop)
+        assert explorer.active and explorer.status == "paused_teleop"
+        await dispatch_command(bridge, {"type": command}, loop)
+
+    asyncio.run(commands())
+    monkeypatch.setattr("adapters.exploration.time.monotonic", lambda: 10000)
+    explorer.tick()
+    assert not explorer.active
+    explorer.replan_client.call_async.assert_not_called()
+
+
+def test_mgg_terrain_authority_accepts_old_adapter_rejected_ramp():
+    bridge, explorer = rig()
+    explorer.start()
+    explorer.start_client.call_async.return_value.set_result(NS(success=True))
+    # Matches MGG's FifteenCentimeterCellRampCertifiesEverySentPair:
+    # each 0.15 m step meets MGG's 0.15 m cap. The old adapter's 0.10 m
+    # cap plus 30-degree inclination check rejected these same pairs.
+    explorer.planar_tolerance_m = 0.10
+    points = [(0.05 + 0.2 * i, 0.05, 0.5 + 0.15 * i) for i in range(6)]
+    explorer.on_path(path(stamp=3, points=points))
+    bridge.follow_path.assert_called_once()
+    sent = bridge.follow_path.call_args.args[0]
+    assert [(p.x, p.y, p.z) for p in sent.poses] == points
+    assert explorer.active and explorer.controller_replan_attempts == 0
+
+
+def test_teleop_pause_waits_for_planner_fence_and_configured_quiet(monkeypatch):
+    bridge, explorer = rig()
+    clock = [10.0]
+    monkeypatch.setattr("adapters.exploration.time.monotonic", lambda: clock[0])
+    bridge._teleop_in_progress.return_value = False
+    explorer.teleop_resume_quiet_s = 5
+    explorer.start()
+    old = explorer.pending
+    explorer.pause_for_teleop()
+    clock[0] = 15.1
+    explorer.tick()
+    assert explorer.teleop_paused
+    explorer.stop_client.call_async.return_value.set_result(NS(success=True))
+    old.set_result(NS(success=False, message="cancelled by pause"))
+    assert explorer.active
+    explorer.start_client.call_async.return_value = Future()
+    explorer.tick()
+    assert not explorer.teleop_paused and explorer.active
+    assert explorer.start_client.call_async.call_count == 2
+    assert explorer.controller_replan_attempts == 0
+
+
+@pytest.mark.parametrize(
+    "bad", ["frame", "stamp", "quaternion", "finite", "pose_frame"]
+)
+def test_mgg_terrain_authority_still_stops_malformed_paths(bad):
+    bridge, explorer = rig()
+    explorer.start()
+    msg = path()
+    if bad == "frame":
+        msg.header.frame_id = "other"
+    elif bad == "stamp":
+        msg.header.stamp.nanosec = 1_000_000_000
+    elif bad == "quaternion":
+        msg.poses[0].pose.orientation.w = 0
+    elif bad == "finite":
+        msg.poses[0].pose.position.z = math.nan
+    else:
+        msg.poses[0].header.frame_id = "other"
+    explorer.on_path(msg)
+    assert not explorer.active
+    bridge.follow_path.assert_not_called()
+
+
+def test_teleop_pause_wins_path_admission_race():
+    bridge, explorer = rig()
+    explorer.start()
+    original = bridge.follow_path.side_effect
+
+    def submit(plan, *, expected_generation=None):
+        explorer.pause_for_teleop()
+        bridge._goal_generation += 1  # teleop drive supersedes the old claim
+        explorer.note_teleop_packet()
+        return original(plan, expected_generation=expected_generation)
+
+    bridge.follow_path.side_effect = submit
+    explorer.on_path(path())
+    assert explorer.active and explorer.teleop_paused
+    assert explorer.executing_plan is None
+    assert explorer.controller_replan_attempts == 0
+
+
+def test_teleop_deadman_goal_generation_change_still_resumes(monkeypatch):
+    bridge, explorer = rig()
+    clock = [10.0]
+    monkeypatch.setattr("adapters.exploration.time.monotonic", lambda: clock[0])
+    bridge._teleop_in_progress.return_value = True
+    bridge.operator_generation = 1
+    _start_with_path(explorer)
+    explorer.pause_for_teleop()
+    explorer.note_teleop_packet()
+    explorer.stop_client.call_async.return_value.set_result(NS(success=True))
+    explorer.start_client.call_async.return_value = Future()
+    # Hardware/drone deadmen call drive(0), which cancels navigation again.
+    bridge._goal_generation += 1
+    bridge.nav_status = "idle"
+    bridge._teleop_in_progress.return_value = False
+    clock[0] = 13.1
+    explorer.tick()
+    assert explorer.active and not explorer.teleop_paused
+    assert explorer.start_client.call_async.call_count == 2
+    assert explorer.controller_replan_attempts == 0
+
+
+def test_queued_pause_tick_cannot_cancel_a_new_explicit_session():
+    bridge, explorer = rig()
+    _start_with_path(explorer)
+    explorer.pause_for_teleop()
+    explorer.stop_client.call_async.return_value.set_result(NS(success=True))
+    explorer.stop()
+    explorer.start_client.call_async.return_value = Future()
+    explorer.start()
+    generation = explorer.generation
+    # The old paused tick waited for the goal lock until after Stop/Explore.
+    explorer._tick_teleop_pause(time.monotonic() + 100)
+    assert explorer.active and not explorer.teleop_paused
+    assert explorer.generation == generation
+    assert not explorer.pending.done()
+
+
+SELECTOR_KINDS = {"selector_cycle", "selector_status", "selector_request", "handover"}
+
+
+def selector_event_rig(monkeypatch):
+    bridge, explorer = rig()
+    explorer.identified = True
+    monkeypatch.setitem(
+        sys.modules, "mgg_msgs.srv", NS(PciIdentifiedTrigger=NS(Request=NS))
+    )
+    explorer.start()
+    message = path(points=[(0, 0, 1), (3, 0, 2), (3, 4, 2)])
+    message.session_id = explorer.session_id
+    message.request_id = next(iter(explorer._issued_requests))
+    message.goal_id = 712
+    return bridge, explorer, message
+
+
+def test_selector_native_evidence(monkeypatch):
+    from adapters.exploration_telemetry import capture_events, validate_event
+
+    bridge, explorer, message = selector_event_rig(monkeypatch)
+    length = sum(
+        math.dist(
+            (a.pose.position.x, a.pose.position.y, a.pose.position.z),
+            (b.pose.position.x, b.pose.position.y, b.pose.position.z),
+        )
+        for a, b in zip(message.poses, message.poses[1:])
+    )
+    with capture_events() as events:
+        explorer.on_identified_path(message)
+        bridge.nav_status = "succeeded"
+        explorer.tick()
+    assert {e["kind"] for e in events} >= {"handover"}
+    assert all(validate_event(e) for e in events)
+    handovers = [e["payload"] for e in events if e["kind"] == "handover"]
+    assert [h["phase"] for h in handovers] == ["started", "reached"]
+    assert all(h["goal_id"] == message.goal_id for h in handovers)
+    assert all(h["session_id"] == message.session_id for h in handovers)
+    assert all(h["route_length_m"] == pytest.approx(length) for h in handovers)
+
+
+def test_selector_v2_drone_has_no_goal_kind(monkeypatch):
+    from adapters.exploration_telemetry import capture_events
+
+    _, explorer, message = selector_event_rig(monkeypatch)
+    with capture_events() as events:
+        explorer.on_identified_path(message)
+        explorer.stop()
+    assert events
+    assert not [e for e in events if e["kind"] == "goal"]
+    assert [e["payload"]["phase"] for e in events] == ["started", "cancelled"]
+
+
+def test_selector_legacy_no_native_events():
+    from adapters.exploration_telemetry import capture_events
+
+    bridge, explorer = rig()
+    explorer.start()
+    with capture_events() as events:
+        explorer.on_path(path())
+        bridge.nav_status = "succeeded"
+        explorer.tick()
+    assert [e["payload"]["phase"] for e in events] == ["started", "reached"]
+    assert not [e for e in events if e["kind"] in SELECTOR_KINDS]
+
+
+def test_selector_native_failure_preserves_accepted_identity(monkeypatch):
+    from adapters.exploration_telemetry import capture_events, validate_event
+
+    bridge, explorer, message = selector_event_rig(monkeypatch)
+    with capture_events() as events:
+        explorer.on_identified_path(message)
+        # Neither an old session nor an unsolicited newer path may relabel
+        # the executing route's terminal evidence.
+        ignored = path(stamp=3)
+        ignored.session_id = message.session_id
+        ignored.request_id = message.request_id
+        ignored.goal_id = 999
+        explorer.on_identified_path(ignored)
+        ignored.session_id = "old-session"
+        explorer.on_identified_path(ignored)
+        bridge.nav_status = "failed"
+        explorer.tick()
+    assert all(validate_event(e) for e in events)
+    assert [e["payload"]["phase"] for e in events] == ["started", "failed"]
+    assert all(e["payload"]["goal_id"] == message.goal_id for e in events)
+
+
+def test_selector_native_continuation_identity(monkeypatch):
+    from adapters.exploration import Lookahead
+    from adapters.exploration_telemetry import capture_events, validate_event
+
+    bridge, explorer, message = selector_event_rig(monkeypatch)
+    with capture_events() as events:
+        explorer.on_identified_path(message)
+        next_message = path(stamp=3)
+        next_message.session_id = message.session_id
+        next_message.request_id = "2"
+        next_message.goal_id = 713
+        plan = planner_path(next_message, explorer.frame)
+        lookahead = Lookahead(object(), explorer.executing_goal_generation)
+        # Refusal leaves the outgoing route's evidence untouched.
+        bridge.follow_path.side_effect = lambda *args, **kwargs: False
+        explorer._hand_over(plan, explorer.generation, lookahead)
+        assert len(events) == 1
+        bridge.follow_path.side_effect = lambda *args, **kwargs: bridge._goal_generation
+        explorer._hand_over(plan, explorer.generation, lookahead)
+        bridge.nav_status = "succeeded"
+        explorer.tick()
+    assert all(validate_event(e) for e in events)
+    assert [(e["payload"]["goal_id"], e["payload"]["phase"]) for e in events] == [
+        (712, "started"),
+        (712, "cancelled"),
+        (713, "started"),
+        (713, "reached"),
+    ]

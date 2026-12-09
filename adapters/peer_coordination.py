@@ -22,6 +22,7 @@ from adapters.mapping_authority import (
     shared_subscription,
     transform_change_squared,
 )
+from adapters.mesh_transport import PeerTransport
 
 
 def deployment_transform(pose):
@@ -39,6 +40,16 @@ def deployment_transform(pose):
     return np.array(
         [[c, -s, 0.0, x], [s, c, 0.0, y], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
     )
+
+
+def deployment_z(pose):
+    """A surveyed start pose's height, 0 without one: the deployment frame
+    is placed in x, y and yaw only, so heights are carried with it."""
+    try:
+        z = float(pose.get("z", 0.0)) if isinstance(pose, dict) else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+    return z if math.isfinite(z) else 0.0
 
 
 DEFAULT_RESERVATION_SETTLE_S = 0.5
@@ -108,46 +119,48 @@ class PeerCoordinator:
         self.exhaustion_signature = None
         self.report_sequence, self.reported_at = 0, 0.0
         self.report_heads, self.report_components = {}, {}
-        self.report_publisher = bridge.node.create_publisher(
-            String, "/swarmdeck/exploration_reports", 20
+        # Peer channels go through the fleet's transport: shared topics, or
+        # the simulated mesh in the v2 architecture (adapters/mesh_transport.py).
+        transport = getattr(bridge, "peer_transport", None)
+        if not isinstance(transport, PeerTransport):
+            transport = PeerTransport(bridge.node, bridge.id)
+        self.report_publisher = transport.create_publisher(
+            String, "exploration_reports", 20
         )
-        self.report_subscription = shared_subscription(
-            bridge.node,
-            String,
-            "/swarmdeck/exploration_reports",
-            self.receive_report,
-            20,
+        self.report_subscription = transport.create_subscription(
+            String, "exploration_reports", self.receive_report, 20
         )
         self.exclusions_publisher = bridge.node.create_publisher(
             PoseArray, f"/{bridge.id}/mgg/coordination_exclusions", 5
         )
-        self.exclusions_at = 0.0
-        self.publisher = bridge.node.create_publisher(
-            String, "/swarmdeck/intentions", 20
+        # The other robots' positions for MGG's local map, which keeps the
+        # returns inside one's body while it stands there and forgets them
+        # once it has moved on (LocalPlanningCore::setPeerBodies).
+        self.peer_positions_publisher = bridge.node.create_publisher(
+            PoseArray, f"/{bridge.id}/mgg/local_planner/peer_positions", 5
         )
-        self.subscription = shared_subscription(
-            bridge.node, String, "/swarmdeck/intentions", self.receive, 20
+        self.exclusions_at = 0.0
+        self.publisher = transport.create_publisher(String, "intentions", 20)
+        self.subscription = transport.create_subscription(
+            String, "intentions", self.receive, 20
         )
         self.authority_subscription = shared_subscription(
             bridge.node, String, f"/{bridge.id}/map_authority", self.on_authority, 5
         )
-        # Where the other robots stand. They are masked out of every map, so
-        # the planner learns about them here: each robot reports its position
-        # in the deployment frame and hands the others' to its own MGG, which
-        # keeps a disc around each clear of routes for as long as reports come.
+        # Peer poses serve the separation monitor, tilt retreat and landing safety.
         self.peer_positions = {}
-        self.peer_bodies_at = 0.0
+        # Each peer's base_link height in the deployment frame, lifted by
+        # its start pose's z (deployment_transform has none), when reported.
+        self.peer_heights = {}
+        self.deployment_z = deployment_z(config.get("deployment_start_pose"))
+        self.peer_pose_at = 0.0
         self.peer_pose_publisher = self.peer_pose_subscription = None
-        self.peer_bodies_publisher = None
         if self.deployment_from_map is not None:
-            self.peer_pose_publisher = bridge.node.create_publisher(
-                String, "/swarmdeck/peer_poses", 20
+            self.peer_pose_publisher = transport.create_publisher(
+                String, "peer_poses", 20
             )
-            self.peer_pose_subscription = shared_subscription(
-                bridge.node, String, "/swarmdeck/peer_poses", self.receive_peer_pose, 20
-            )
-            self.peer_bodies_publisher = bridge.node.create_publisher(
-                PoseArray, f"/{bridge.id}/mgg/peer_bodies", 5
+            self.peer_pose_subscription = transport.create_subscription(
+                String, "peer_poses", self.receive_peer_pose, 20
             )
 
     def publish(self, intention):
@@ -398,6 +411,11 @@ class PeerCoordinator:
             ):
                 return
             self.peer_positions[robot] = (x, y, self.clock())
+            z = value.get("z")
+            if isinstance(z, (int, float)) and math.isfinite(z):
+                self.peer_heights[robot] = float(z)
+            else:
+                self.peer_heights.pop(robot, None)
         except (ValueError, KeyError, TypeError):
             return
 
@@ -427,10 +445,10 @@ class PeerCoordinator:
             peers[robot] = (float(here[0]), float(here[1]), float(seen))
         return peers
 
-    def publish_peer_bodies(self):
-        """Report this robot's position and hand the peers' to the planner."""
-        self.peer_bodies_at = self.clock()
-        if self.peer_bodies_publisher is None or not self.authority:
+    def publish_peer_pose(self):
+        """Broadcast this robot's position for the fleet's safety consumers."""
+        self.peer_pose_at = self.clock()
+        if self.peer_pose_publisher is None or not self.authority:
             return
         fresh = self.clock() - self.received_at <= 3.0
         pose = getattr(self.bridge, "map_pose", None)
@@ -441,42 +459,47 @@ class PeerCoordinator:
                     [float(pose["x"]), float(pose["y"]), 0.0, 1.0]
                 )
                 if np.all(np.isfinite(here)):
+                    report = {
+                        "robot_id": self.bridge.id,
+                        "session_id": self.raw_authority["mission_id"],
+                        "x": float(here[0]),
+                        "y": float(here[1]),
+                    }
+                    z = pose.get("z")
+                    if isinstance(z, (int, float)) and math.isfinite(z):
+                        report["z"] = float(z) + self.deployment_z
                     self.peer_pose_publisher.publish(
-                        self.msg_type(
-                            data=json.dumps(
-                                {
-                                    "robot_id": self.bridge.id,
-                                    "session_id": self.raw_authority["mission_id"],
-                                    "x": float(here[0]),
-                                    "y": float(here[1]),
-                                }
-                            )
-                        )
+                        self.msg_type(data=json.dumps(report))
                     )
         except (KeyError, TypeError, ValueError):
             pass
+
+    def publish_peer_positions(self):
+        """The other robots' fresh positions, base height included, in this
+        robot's odometry frame (its MGG frame), for MGG's local map. A peer
+        with no reported height is left out."""
         message = self.exclusions_type()
-        message.header.frame_id = self.frame
-        if fresh:
-            planning_from_deployment = np.linalg.inv(
-                self.authority["T_component_navigation"]
-            )
-            for robot, (x, y, seen) in self.peer_positions.items():
-                if self.clock() - seen > 3.0:
-                    continue
-                xyz = planning_from_deployment @ np.array([x, y, 0.0, 1.0])
-                body = self.pose_type()
-                body.position.x, body.position.y = float(xyz[0]), float(xyz[1])
-                body.position.z = 0.0
-                body.orientation.w = 1.0
-                message.poses.append(body)
-        self.peer_bodies_publisher.publish(message)
+        message.header.frame_id = f"{self.bridge.id}/odom"
+        for robot, (x, y, _seen) in self.peer_poses_in_map().items():
+            z = self.peer_heights.get(robot)
+            if z is None:
+                continue
+            pose = self.pose_type()
+            pose.position.x, pose.position.y = x, y
+            pose.position.z = z - self.deployment_z
+            pose.orientation.w = 1.0
+            message.poses.append(pose)
+        self.peer_positions_publisher.publish(message)
 
     def tick(self):
         if self.clock() - self.reported_at >= 1.0:
             self.report_progress()
-        if self.clock() - self.peer_bodies_at >= 0.5:
-            self.publish_peer_bodies()
+        # The exploration timer runs every 0.2 s. A 0.5 s period rounds
+        # up to 0.6 s before transport jitter, exhausting the safety
+        # monitor's 0.6 s freshness window even for a parked peer.
+        if self.clock() - self.peer_pose_at >= 0.2:
+            self.publish_peer_pose()
+            self.publish_peer_positions()
         if self.clock() - self.exclusions_at >= 0.5:
             self.publish_exclusions()
         if self.arbiter is None or self.arbiter.local is None:

@@ -36,6 +36,7 @@
   import { ReplicaStreamLoad, type StreamCloud } from './replicaStreamLoad';
   import { CeilingCut } from './ceilingCut';
   import { postLiveReplicaGoal } from './liveReplicaFrame';
+  import { droneGoalRefusal, mapClickGoal } from '../fleet/flightStatus';
   import { liveTelemetryMapRobot, liveTelemetryTransform } from './liveTelemetry';
   import { Map3DScene } from './Map3DScene';
   import { GaussianFetch } from './gaussianFetch';
@@ -393,6 +394,7 @@
       set pitch(value) { current.pitch = value; },
       panBy: (dx, dy) => current.panBy(dx, dy),
       groundAt: (ndc) => current.raycastGround(ndcVector(ndc)),
+      surfaceAt: (ndc) => current.raycastSurface(ndcVector(ndc)),
       robotAt: (ndc) => current.raycastRobot(ndcVector(ndc)),
       detectionAt: (ndc) => current.layers.raycastDetection(ndcVector(ndc), current.camera),
       reticle: current.layers.cursorReticle
@@ -421,11 +423,32 @@
     drawnRobotIds: () => robotsOnMap().map((robot) => robot.robot_id),
     selected: () => fleet.selected,
     canNavigate: (id) => fleet.can(id, 'navigate'),
-    sendGoal: (live, id, goal) =>
-      postLiveReplicaGoal(live.selection, id, live.solutionOrder ?? null, goal, undefined, navigation.exploreIfUnknown),
+    beginGoal: () => navigation.beginGoal(),
+    sendGoal: (live, id, ground, surface, intent) => {
+      const robot = fleet.get(id);
+      const refusal = droneGoalRefusal(robot);
+      if (refusal) {
+        actions.offerTakeoff(id, refusal);
+        return Promise.reject(new Error(`${robotDisplayName(id)}: ${refusal}`));
+      }
+      // A drone flies above the displayed surface the click hit.
+      const goal = mapClickGoal(ground, surface, robot);
+      if (!goal) return Promise.reject(new Error(`${robotDisplayName(id)}: no mapped surface under the click`));
+      // As armed when the click started, not as armed now.
+      const exploreHere = intent.exploreHereRobot === id;
+      return postLiveReplicaGoal(
+        live.selection,
+        id,
+        live.solutionOrder ?? null,
+        goal,
+        undefined,
+        navigation.exploreIfUnknown,
+        exploreHere
+      );
+    },
     goalFailed: (message) => (error = message),
-    cancelGoalMode: () => navigation.cancelGoalMode(),
-    finishGoal: (goal) => navigation.finishGoal(goal),
+    cancelGoalMode: (intent) => (intent ? navigation.endGoal(intent) : navigation.cancelGoalMode()),
+    finishGoal: (goal, intent) => navigation.endGoal(intent, goal),
     selectRobot: (id, additive) => {
       fleet.select(id, additive);
       actions.selectRobots(fleet.selected);

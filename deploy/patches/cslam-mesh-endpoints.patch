@@ -1,0 +1,529 @@
+diff --git a/cslam/cslam/epoch_fence.py b/cslam/cslam/epoch_fence.py
+index 4025a72..ceb7711 100644
+--- a/cslam/cslam/epoch_fence.py
++++ b/cslam/cslam/epoch_fence.py
+@@ -29,6 +29,7 @@ class EpochFence:
+     @classmethod
+     def for_node(cls, node, role, on_advance=None):
+         from cslam_common_interfaces.msg import RobotHeartbeat
++        from cslam.mesh_topics import mesh_receive_topic, mesh_topics_enabled
+         for name, default in (("swarmdeck.mission_id", ""), ("swarmdeck.map_epoch", 0),
+                               ("swarmdeck.epoch_state_path", ""), ("max_nb_robots", 1)):
+             if not node.has_parameter(name):
+@@ -38,8 +39,10 @@ class EpochFence:
+         fence = cls(value("swarmdeck.mission_id"), value("robot_id"),
+                     value("swarmdeck.map_epoch"), value("max_nb_robots"),
+                     prefix + "." + role + ".json" if prefix else "", on_advance)
++        mesh = mesh_topics_enabled(node)
+         fence.subscriptions = [node.create_subscription(
+-            RobotHeartbeat, f"/r{rid}/cslam/heartbeat",
++            RobotHeartbeat,
++            mesh_receive_topic(fence.robot_id, rid, f"/r{rid}/cslam/heartbeat", mesh),
+             lambda msg, rid=rid: fence.heartbeat(msg, rid), 10)
+             for rid in range(len(fence.epochs))]
+         return fence
+diff --git a/cslam/cslam/global_descriptor_loop_closure_detection.py b/cslam/cslam/global_descriptor_loop_closure_detection.py
+index ab454e9..9dbeb69 100755
+--- a/cslam/cslam/global_descriptor_loop_closure_detection.py
++++ b/cslam/cslam/global_descriptor_loop_closure_detection.py
+@@ -26,6 +26,8 @@ from rclpy.qos import QoSProfile, DurabilityPolicy
+ 
+ from cslam.neighbors_manager import NeighborManager
+ from cslam.epoch_fence import EpochFence
++from cslam.mesh_topics import (
++    mesh_publish_topic, mesh_qos, mesh_receive_topic, mesh_sources, mesh_topics_enabled)
+ from cslam.utils.misc import dict_to_list_chunks
+ 
+ class GlobalDescriptorLoopClosureDetection(object):
+@@ -42,6 +44,9 @@ class GlobalDescriptorLoopClosureDetection(object):
+         self.node = node
+         self.lcm = LoopClosureSparseMatching(params)
+         self.epochs = EpochFence.for_node(node, "frontend", self.invalidate_robot)
++        self.mesh_topics = mesh_topics_enabled(node)
++        robot = self.params['robot_id']
++        sources = mesh_sources(robot, self.params['max_nb_robots'], self.mesh_topics)
+ 
+         # Place Recognition network setup
+         if self.params['frontend.global_descriptor_technique'].lower(
+@@ -70,22 +75,26 @@ class GlobalDescriptorLoopClosureDetection(object):
+                 'frontend.global_descriptors_topic').value
+         self.global_descriptor_publisher = self.node.create_publisher(
+             GlobalDescriptors,
+-            self.params['frontend.global_descriptors_topic'], 100)
+-        self.global_descriptor_subscriber = self.node.create_subscription(
++            mesh_publish_topic(robot, self.params['frontend.global_descriptors_topic'],
++                               self.mesh_topics), 100)
++        self.global_descriptor_subscribers = [self.node.create_subscription(
+             GlobalDescriptors,
+-            self.params['frontend.global_descriptors_topic'],
+-            self.global_descriptor_callback, 100)
++            mesh_receive_topic(robot, source, self.params['frontend.global_descriptors_topic'],
++                               self.mesh_topics),
++            self.global_descriptor_callback, 100) for source in sources]
+ 
+         self.params[
+             'frontend.inter_robot_matches_topic'] = '/cslam/' + self.node.get_parameter(
+                 'frontend.inter_robot_matches_topic').value
+         self.inter_robot_matches_publisher = self.node.create_publisher(
+             InterRobotMatches,
+-            self.params['frontend.inter_robot_matches_topic'], 100)
+-        self.inter_robot_matches_subscriber = self.node.create_subscription(
++            mesh_publish_topic(robot, self.params['frontend.inter_robot_matches_topic'],
++                               self.mesh_topics), 100)
++        self.inter_robot_matches_subscribers = [self.node.create_subscription(
+             InterRobotMatches,
+-            self.params['frontend.inter_robot_matches_topic'],
+-            self.inter_robot_matches_callback, 100)
++            mesh_receive_topic(robot, source, self.params['frontend.inter_robot_matches_topic'],
++                               self.mesh_topics),
++            self.inter_robot_matches_callback, 100) for source in sources]
+ 
+         if self.keyframe_type == "rgb":
+             self.receive_keyframe_subscriber = self.node.create_subscription(
+@@ -100,17 +109,21 @@ class GlobalDescriptorLoopClosureDetection(object):
+         self.local_match_publisher = self.node.create_publisher(
+             LocalKeyframeMatch, 'cslam/local_keyframe_match', 100)
+ 
+-        self.receive_inter_robot_loop_closure_subscriber = self.node.create_subscription(
+-            InterRobotLoopClosure, '/cslam/inter_robot_loop_closure',
++        self.receive_inter_robot_loop_closure_subscribers = [self.node.create_subscription(
++            InterRobotLoopClosure,
++            mesh_receive_topic(robot, source, '/cslam/inter_robot_loop_closure',
++                               self.mesh_topics),
+             self.receive_inter_robot_loop_closure,
+-            QoSProfile(depth=1000, durability=DurabilityPolicy.TRANSIENT_LOCAL))
++            mesh_qos(QoSProfile(depth=1000, durability=DurabilityPolicy.TRANSIENT_LOCAL),
++                     self.mesh_topics)) for source in sources]
+ 
+         self.local_descriptors_request_publishers = {}
+         for i in range(self.params['max_nb_robots']):
+             self.local_descriptors_request_publishers[
+                 i] = self.node.create_publisher(
+                     LocalDescriptorsRequest,
+-                    '/r' + str(i) + '/cslam/local_descriptors_request', 100)
++                    mesh_publish_topic(robot, '/r' + str(i) + '/cslam/local_descriptors_request',
++                                       self.mesh_topics), 100)
+ 
+         # Listen for changes in node liveliness
+         self.neighbor_manager = NeighborManager(
+diff --git a/cslam/cslam/lidar_handler_node.py b/cslam/cslam/lidar_handler_node.py
+index 574e8c8..dc60b4c 100755
+--- a/cslam/cslam/lidar_handler_node.py
++++ b/cslam/cslam/lidar_handler_node.py
+@@ -3,6 +3,8 @@ from cslam.closure_rejections import RejectionCounters
+ import json
+ import numpy as np
+ from cslam.epoch_fence import EpochFence
++from cslam.mesh_topics import (
++    mesh_publish_topic, mesh_qos, mesh_receive_topic, mesh_sources, mesh_topics_enabled)
+ from collections import deque
+ from message_filters import ApproximateTimeSynchronizer, Subscriber
+ from sensor_msgs.msg import PointCloud2, PointField, NavSatFix
+@@ -152,6 +154,10 @@ class LidarHandler:
+         self.params = params
+         self.epochs = EpochFence.for_node(node, "lidar")
+         self.rejection_counters = RejectionCounters(node, self.epochs)
++        self.mesh_topics = mesh_topics_enabled(node)
++        robot = self.params['robot_id']
++        sources = mesh_sources(robot, self.node.get_parameter('max_nb_robots').value,
++                               self.mesh_topics)
+ 
+         qos_profile = QoSProfile(
+             reliability=ReliabilityPolicy.BEST_EFFORT,
+@@ -167,20 +173,26 @@ class LidarHandler:
+ 
+         self.keyframe_pointcloud_publisher = self.node.create_publisher(KeyframePointCloud, "cslam/keyframe_data", 100)
+ 
+-        self.send_local_descriptors_subscriber = self.node.create_subscription(LocalDescriptorsRequest,
+-                                                                            "cslam/local_descriptors_request", self.send_local_descriptors_request, 100)
++        self.send_local_descriptors_subscribers = [self.node.create_subscription(LocalDescriptorsRequest,
++            mesh_receive_topic(robot, source, "cslam/local_descriptors_request", self.mesh_topics),
++            self.send_local_descriptors_request, 100) for source in sources]
+ 
+         self.local_keyframe_match_subscriber = self.node.create_subscription(LocalKeyframeMatch,
+                                                                             "cslam/local_keyframe_match", self.receive_local_keyframe_match, 100)
+         
+-        self.pointcloud_descriptors_publisher = self.node.create_publisher(LocalPointCloudDescriptors, "/cslam/local_descriptors", 100)
++        self.pointcloud_descriptors_publisher = self.node.create_publisher(LocalPointCloudDescriptors,
++            mesh_publish_topic(robot, "/cslam/local_descriptors", self.mesh_topics), 100)
+         
+-        self.pointcloud_descriptors_subscriber = self.node.create_subscription(LocalPointCloudDescriptors, "/cslam/local_descriptors", self.receive_local_descriptors, 100)
++        self.pointcloud_descriptors_subscribers = [self.node.create_subscription(LocalPointCloudDescriptors,
++            mesh_receive_topic(robot, source, "/cslam/local_descriptors", self.mesh_topics),
++            self.receive_local_descriptors, 100) for source in sources]
+         
+         self.intra_robot_loop_closure_publisher = self.node.create_publisher(IntraRobotLoopClosure, "cslam/intra_robot_loop_closure", 100)
+ 
+-        self.inter_robot_loop_closure_publisher = self.node.create_publisher(InterRobotLoopClosure, "/cslam/inter_robot_loop_closure",
+-            QoSProfile(depth=1000, durability=DurabilityPolicy.TRANSIENT_LOCAL))
++        self.inter_robot_loop_closure_publisher = self.node.create_publisher(InterRobotLoopClosure,
++            mesh_publish_topic(robot, "/cslam/inter_robot_loop_closure", self.mesh_topics),
++            mesh_qos(QoSProfile(depth=1000, durability=DurabilityPolicy.TRANSIENT_LOCAL),
++                     self.mesh_topics))
+ 
+         self.viz_pointcloud_publisher = self.node.create_publisher(VizPointCloud, "/cslam/viz/keyframe_pointcloud", 100)
+ 
+diff --git a/cslam/cslam/neighbor_monitor.py b/cslam/cslam/neighbor_monitor.py
+index c996ab7..bf4253e 100644
+--- a/cslam/cslam/neighbor_monitor.py
++++ b/cslam/cslam/neighbor_monitor.py
+@@ -1,4 +1,5 @@
+ from cslam_common_interfaces.msg import RobotHeartbeat
++from cslam.mesh_topics import mesh_receive_topic, mesh_topics_enabled
+ from time import time
+ 
+ class NeighborMonitor():
+@@ -25,8 +26,11 @@ class NeighborMonitor():
+         self.last_keyframe_sent = -1
+         self.last_match_sent = -1
+ 
++        local_robot = self.node.get_parameter('robot_id').value
+         self.heartbeat_subscriber = self.node.create_subscription(
+-            RobotHeartbeat, '/r' + str(rid) + '/' + 'cslam/heartbeat',
++            RobotHeartbeat,
++            mesh_receive_topic(local_robot, rid, '/r' + str(rid) + '/' + 'cslam/heartbeat',
++                               mesh_topics_enabled(self.node)),
+             self.heartbeat_callback, 10)
+ 
+     def heartbeat_callback(self, msg):
+diff --git a/cslam/include/cslam/back_end/decentralized_pgo.h b/cslam/include/cslam/back_end/decentralized_pgo.h
+index 29e3bc0..dcab393 100644
+--- a/cslam/include/cslam/back_end/decentralized_pgo.h
++++ b/cslam/include/cslam/back_end/decentralized_pgo.h
+@@ -25,6 +25,7 @@
+ #include <geometry_msgs/msg/pose_stamped.hpp>
+ #include <std_msgs/msg/string.hpp>
+ #include "cslam/epoch_fence.h"
++#include "cslam/mesh_topics.h"
+ 
+ #include <tf2_ros/transform_broadcaster.h>
+ 
+@@ -373,9 +374,10 @@ namespace cslam
+         rclcpp::Subscription<cslam_common_interfaces::msg::KeyframeOdom>::SharedPtr
+             odometry_subscriber_;
+ 
+-        rclcpp::Subscription<
+-            cslam_common_interfaces::msg::InterRobotLoopClosure>::SharedPtr
+-            inter_robot_loop_closure_subscriber_;
++        // One legacy subscription, or one mesh receive topic per source robot.
++        std::vector<rclcpp::Subscription<
++            cslam_common_interfaces::msg::InterRobotLoopClosure>::SharedPtr>
++            inter_robot_loop_closure_subscribers_;
+ 
+         rclcpp::Subscription<
+             cslam_common_interfaces::msg::IntraRobotLoopClosure>::SharedPtr
+@@ -384,8 +386,8 @@ namespace cslam
+         rclcpp::Publisher<cslam_common_interfaces::msg::OptimizationResult>::SharedPtr
+             debug_optimization_result_publisher_;
+ 
+-        rclcpp::Subscription<cslam_common_interfaces::msg::OptimizationResult>::
+-            SharedPtr optimized_estimates_subscriber_;
++        std::vector<rclcpp::Subscription<cslam_common_interfaces::msg::OptimizationResult>::
++            SharedPtr> optimized_estimates_subscribers_;
+ 
+         rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr
+             optimized_pose_estimate_publisher_;
+@@ -428,11 +430,11 @@ namespace cslam
+         std::map<unsigned int, std::vector<unsigned int>>
+             received_pose_graphs_connectivity_;
+ 
+-        rclcpp::Subscription<cslam_common_interfaces::msg::RobotIds>::SharedPtr
+-            get_pose_graph_subscriber_;
++        std::vector<rclcpp::Subscription<cslam_common_interfaces::msg::RobotIds>::SharedPtr>
++            get_pose_graph_subscribers_;
+ 
+-        rclcpp::Subscription<cslam_common_interfaces::msg::PoseGraph>::SharedPtr
+-            pose_graph_subscriber_;
++        std::vector<rclcpp::Subscription<cslam_common_interfaces::msg::PoseGraph>::SharedPtr>
++            pose_graph_subscribers_;
+ 
+         rclcpp::Subscription<std_msgs::msg::String>::SharedPtr
+             write_current_estimates_subscriber_;
+@@ -467,6 +469,8 @@ namespace cslam
+         unsigned int origin_robot_id_;
+         std::string mission_id_;
+         std::unique_ptr<EpochFence> epochs_;
++        // swarmdeck.mesh_topics: peer endpoints use directional mesh topics.
++        bool mesh_topics_ = false;
+         uint64_t epoch_generation_ = 0, optimization_generation_ = 0;
+         std::vector<uint64_t> optimization_epochs_;
+         std::set<unsigned int> solution_participants_;
+diff --git a/cslam/include/cslam/epoch_fence.h b/cslam/include/cslam/epoch_fence.h
+index 75915cf..a053b9d 100644
+--- a/cslam/include/cslam/epoch_fence.h
++++ b/cslam/include/cslam/epoch_fence.h
+@@ -3,6 +3,7 @@
+ 
+ #include <rclcpp/rclcpp.hpp>
+ #include <cslam_common_interfaces/msg/robot_heartbeat.hpp>
++#include "cslam/mesh_topics.h"
+ #include <boost/property_tree/json_parser.hpp>
+ #include <algorithm>
+ #include <cerrno>
+@@ -60,9 +61,10 @@ class EpochFence {
+     }
+     epochs_[robot_] = epoch_;
+     persist(epochs_);
++    const bool mesh = mesh_topics_enabled(node);
+     for (unsigned int rid = 0; rid < epochs_.size(); ++rid) {
+       subscriptions_.push_back(node->create_subscription<cslam_common_interfaces::msg::RobotHeartbeat>(
+-          "/r" + std::to_string(rid) + "/cslam/heartbeat", 10,
++          mesh_receive_topic(robot_, rid, "/r" + std::to_string(rid) + "/cslam/heartbeat", mesh), 10,
+           [this, rid](cslam_common_interfaces::msg::RobotHeartbeat::ConstSharedPtr msg) {
+             if (msg->robot_id == rid && msg->publisher_robot_id == rid)
+               accept(*msg, {msg->origin_robot_id});
+diff --git a/cslam/include/cslam/front_end/rgbd_handler.h b/cslam/include/cslam/front_end/rgbd_handler.h
+index a7f529c..9d9e1d8 100644
+--- a/cslam/include/cslam/front_end/rgbd_handler.h
++++ b/cslam/include/cslam/front_end/rgbd_handler.h
+@@ -53,6 +53,7 @@
+ #include <rtabmap_conversions/MsgConversion.h>
+ #include "cslam/front_end/sensor_handler_interface.h"
+ #include "cslam/epoch_fence.h"
++#include "cslam/mesh_topics.h"
+ #include "cslam/front_end/visualization_utils.h"
+ 
+ namespace cslam
+@@ -234,9 +235,13 @@ namespace cslam
+ 
+         message_filters::Subscriber<nav_msgs::msg::Odometry> sub_odometry_;
+ 
+-        rclcpp::Subscription<
+-            cslam_common_interfaces::msg::LocalDescriptorsRequest>::SharedPtr
+-            send_local_descriptors_subscriber_;
++        // One legacy subscription, or one mesh receive topic per source robot.
++        std::vector<rclcpp::Subscription<
++            cslam_common_interfaces::msg::LocalDescriptorsRequest>::SharedPtr>
++            send_local_descriptors_subscribers_;
++
++        // swarmdeck.mesh_topics: peer endpoints use directional mesh topics.
++        bool mesh_topics_ = false;
+ 
+         rclcpp::Publisher<
+             cslam_common_interfaces::msg::LocalImageDescriptors>::SharedPtr
+@@ -256,9 +261,9 @@ namespace cslam
+             cslam_common_interfaces::msg::LocalKeyframeMatch>::SharedPtr
+             local_keyframe_match_subscriber_;
+ 
+-        rclcpp::Subscription<
+-            cslam_common_interfaces::msg::LocalImageDescriptors>::SharedPtr
+-            local_descriptors_subscriber_;
++        std::vector<rclcpp::Subscription<
++            cslam_common_interfaces::msg::LocalImageDescriptors>::SharedPtr>
++            local_descriptors_subscribers_;
+ 
+         rtabmap::RegistrationVis registration_;
+ 
+diff --git a/cslam/src/back_end/decentralized_pgo.cpp b/cslam/src/back_end/decentralized_pgo.cpp
+index a587e27..aca27d6 100644
+--- a/cslam/src/back_end/decentralized_pgo.cpp
++++ b/cslam/src/back_end/decentralized_pgo.cpp
+@@ -12,6 +12,7 @@ DecentralizedPGO::DecentralizedPGO(std::shared_ptr<rclcpp::Node> &node)
+   node_->get_parameter("max_nb_robots", max_nb_robots_);
+   node_->get_parameter("robot_id", robot_id_);
+   node_->get_parameter("swarmdeck.mission_id", mission_id_);
++  mesh_topics_ = mesh_topics_enabled(node_);
+   epochs_ = std::make_unique<EpochFence>(node_, "backend",
+       [this](unsigned int rid) { invalidate_robot(rid); });
+   node_->get_parameter("backend.pose_graph_optimization_start_period_ms",
+@@ -141,11 +142,15 @@ DecentralizedPGO::DecentralizedPGO(std::shared_ptr<rclcpp::Node> &node)
+       std::bind(&DecentralizedPGO::intra_robot_loop_closure_callback, this,
+                 std::placeholders::_1));
+ 
+-  inter_robot_loop_closure_subscriber_ = node->create_subscription<
+-      cslam_common_interfaces::msg::InterRobotLoopClosure>(
+-      "/cslam/inter_robot_loop_closure", rclcpp::QoS(1000).transient_local(),
+-      std::bind(&DecentralizedPGO::inter_robot_loop_closure_callback, this,
+-                std::placeholders::_1));
++  for (int source : mesh_sources(robot_id_, max_nb_robots_, mesh_topics_))
++  {
++    inter_robot_loop_closure_subscribers_.push_back(node->create_subscription<
++        cslam_common_interfaces::msg::InterRobotLoopClosure>(
++        mesh_receive_topic(robot_id_, source, "/cslam/inter_robot_loop_closure", mesh_topics_),
++        mesh_qos(rclcpp::QoS(1000).transient_local(), mesh_topics_),
++        std::bind(&DecentralizedPGO::inter_robot_loop_closure_callback, this,
++                  std::placeholders::_1)));
++  }
+ 
+   write_current_estimates_subscriber_ =
+       node->create_subscription<std_msgs::msg::String>(
+@@ -195,14 +200,17 @@ DecentralizedPGO::DecentralizedPGO(std::shared_ptr<rclcpp::Node> &node)
+     optimized_estimates_publishers_.insert(
+         {i, node->create_publisher<
+                 cslam_common_interfaces::msg::OptimizationResult>(
+-                "/r" + std::to_string(i) + "/cslam/optimized_estimates", 100)});
++                mesh_publish_topic(robot_id_, "/r" + std::to_string(i) + "/cslam/optimized_estimates", mesh_topics_), 100)});
+   }
+ 
+-  optimized_estimates_subscriber_ = node->create_subscription<
+-      cslam_common_interfaces::msg::OptimizationResult>(
+-      "cslam/optimized_estimates", 100,
+-      std::bind(&DecentralizedPGO::optimized_estimates_callback, this,
+-                std::placeholders::_1));
++  for (int source : mesh_sources(robot_id_, max_nb_robots_, mesh_topics_))
++  {
++    optimized_estimates_subscribers_.push_back(node->create_subscription<
++        cslam_common_interfaces::msg::OptimizationResult>(
++        mesh_receive_topic(robot_id_, source, "cslam/optimized_estimates", mesh_topics_), 100,
++        std::bind(&DecentralizedPGO::optimized_estimates_callback, this,
++                  std::placeholders::_1)));
++  }
+ 
+   optimized_pose_estimate_publisher_ = node->create_publisher<
+                 geometry_msgs::msg::PoseStamped>(
+@@ -238,25 +246,31 @@ DecentralizedPGO::DecentralizedPGO(std::shared_ptr<rclcpp::Node> &node)
+   {
+     get_pose_graph_publishers_.insert(
+         {i, node->create_publisher<cslam_common_interfaces::msg::RobotIds>(
+-                "/r" + std::to_string(i) + "/cslam/get_pose_graph", 100)});
++                mesh_publish_topic(robot_id_, "/r" + std::to_string(i) + "/cslam/get_pose_graph", mesh_topics_), 100)});
+     received_pose_graphs_.insert({i, false});
+   }
+ 
+-  get_pose_graph_subscriber_ =
+-      node->create_subscription<cslam_common_interfaces::msg::RobotIds>(
+-          "cslam/get_pose_graph", 100,
+-          std::bind(&DecentralizedPGO::get_pose_graph_callback, this,
+-                    std::placeholders::_1));
++  for (int source : mesh_sources(robot_id_, max_nb_robots_, mesh_topics_))
++  {
++    get_pose_graph_subscribers_.push_back(
++        node->create_subscription<cslam_common_interfaces::msg::RobotIds>(
++            mesh_receive_topic(robot_id_, source, "cslam/get_pose_graph", mesh_topics_), 100,
++            std::bind(&DecentralizedPGO::get_pose_graph_callback, this,
++                      std::placeholders::_1)));
++  }
+ 
+   pose_graph_publisher_ =
+       node->create_publisher<cslam_common_interfaces::msg::PoseGraph>(
+-          "/cslam/pose_graph", 100);
++          mesh_publish_topic(robot_id_, "/cslam/pose_graph", mesh_topics_), 100);
+ 
+-  pose_graph_subscriber_ =
+-      node->create_subscription<cslam_common_interfaces::msg::PoseGraph>(
+-          "/cslam/pose_graph", 100,
+-          std::bind(&DecentralizedPGO::pose_graph_callback, this,
+-                    std::placeholders::_1));
++  for (int source : mesh_sources(robot_id_, max_nb_robots_, mesh_topics_))
++  {
++    pose_graph_subscribers_.push_back(
++        node->create_subscription<cslam_common_interfaces::msg::PoseGraph>(
++            mesh_receive_topic(robot_id_, source, "/cslam/pose_graph", mesh_topics_), 100,
++            std::bind(&DecentralizedPGO::pose_graph_callback, this,
++                      std::placeholders::_1)));
++  }
+ 
+   visualization_pose_graph_publisher_ =
+       node->create_publisher<cslam_common_interfaces::msg::PoseGraph>(
+@@ -280,7 +294,8 @@ DecentralizedPGO::DecentralizedPGO(std::shared_ptr<rclcpp::Node> &node)
+   backend_status_publisher_ = node_->create_publisher<std_msgs::msg::String>(
+       "cslam/backend_status", rclcpp::QoS(1).transient_local());
+   heartbeat_publisher_ =
+-      node_->create_publisher<cslam_common_interfaces::msg::RobotHeartbeat>("cslam/heartbeat", 10);
++      node_->create_publisher<cslam_common_interfaces::msg::RobotHeartbeat>(
++          mesh_publish_topic(robot_id_, "cslam/heartbeat", mesh_topics_), 10);
+   heartbeat_timer_ = node_->create_wall_timer(
+       std::chrono::milliseconds(static_cast<unsigned int>(heartbeat_period_sec_ * 1000)),
+       std::bind(&DecentralizedPGO::heartbeat_timer_callback, this));
+diff --git a/cslam/src/back_end/pose_graph_manager_node.cpp b/cslam/src/back_end/pose_graph_manager_node.cpp
+index 78a5bc5..01234d7 100644
+--- a/cslam/src/back_end/pose_graph_manager_node.cpp
++++ b/cslam/src/back_end/pose_graph_manager_node.cpp
+@@ -20,6 +20,8 @@ int main(int argc, char **argv) {
+   node->declare_parameter<int64_t>("swarmdeck.map_epoch", 0);
+   node->declare_parameter<std::string>("swarmdeck.epoch_state_path", "");
+   node->declare_parameter<std::string>("swarmdeck.mission_id", "");
++  // SwarmDeck simulated mesh: directional peer topics (cslam/mesh_topics.h).
++  node->declare_parameter<bool>("swarmdeck.mesh_topics", false);
+   node->declare_parameter<int>("backend.pose_graph_optimization_start_period_ms", 1000);
+   node->declare_parameter<int>("backend.pose_graph_optimization_loop_period_ms", 100);
+   node->declare_parameter<int>("backend.max_waiting_time_sec", 100);
+diff --git a/cslam/src/front_end/map_manager_node.cpp b/cslam/src/front_end/map_manager_node.cpp
+index 80b266f..c0d2448 100644
+--- a/cslam/src/front_end/map_manager_node.cpp
++++ b/cslam/src/front_end/map_manager_node.cpp
+@@ -22,6 +22,8 @@ int main(int argc, char **argv) {
+   node->declare_parameter<int64_t>("swarmdeck.map_epoch", 0);
+   node->declare_parameter<std::string>("swarmdeck.epoch_state_path", "");
+   node->declare_parameter<std::string>("swarmdeck.mission_id", "");
++  // SwarmDeck simulated mesh: directional peer topics (cslam/mesh_topics.h).
++  node->declare_parameter<bool>("swarmdeck.mesh_topics", false);
+   node->declare_parameter<int>("frontend.keyframe_min_subscribers", 1);
+   node->declare_parameter<int>("frontend.map_manager_process_period_ms", 100);
+   node->declare_parameter<std::string>("frontend.sensor_type", "stereo");
+diff --git a/cslam/src/front_end/rgbd_handler.cpp b/cslam/src/front_end/rgbd_handler.cpp
+index 6a2f78c..de53832 100644
+--- a/cslam/src/front_end/rgbd_handler.cpp
++++ b/cslam/src/front_end/rgbd_handler.cpp
+@@ -62,18 +62,22 @@ RGBDHandler::RGBDHandler(std::shared_ptr<rclcpp::Node> &node)
+                               .reliability((rmw_qos_reliability_policy_t)2)
+                               .get_rmw_qos_profile());
+ 
+-  // Service to extract and publish local image descriptors to another robot
+-  send_local_descriptors_subscriber_ = node_->create_subscription<
+-      cslam_common_interfaces::msg::LocalDescriptorsRequest>(
+-      "cslam/local_descriptors_request", 100,
+-      std::bind(&RGBDHandler::local_descriptors_request, this,
+-                std::placeholders::_1));
+-
+   // Parameters
+   node_->get_parameter("frontend.max_queue_size", max_queue_size_);
+   node_->get_parameter("frontend.pnp_min_inliers", min_inliers_);
+   node_->get_parameter("max_nb_robots", max_nb_robots_);
+   node_->get_parameter("robot_id", robot_id_);
++  mesh_topics_ = mesh_topics_enabled(node_);
++
++  // Service to extract and publish local image descriptors to another robot
++  for (int source : mesh_sources(robot_id_, max_nb_robots_, mesh_topics_))
++  {
++    send_local_descriptors_subscribers_.push_back(node_->create_subscription<
++        cslam_common_interfaces::msg::LocalDescriptorsRequest>(
++        mesh_receive_topic(robot_id_, source, "cslam/local_descriptors_request", mesh_topics_), 100,
++        std::bind(&RGBDHandler::local_descriptors_request, this,
++                  std::placeholders::_1)));
++  }
+ 
+   // Publisher for global descriptors
+   keyframe_data_publisher_ =
+@@ -93,9 +97,9 @@ RGBDHandler::RGBDHandler(std::shared_ptr<rclcpp::Node> &node)
+                 std::placeholders::_1));
+ 
+   // Publishers to other robots local descriptors subscribers
+-  std::string local_descriptors_topic = "/cslam/local_descriptors";
+   local_descriptors_publisher_ = node_->create_publisher<
+-      cslam_common_interfaces::msg::LocalImageDescriptors>(local_descriptors_topic, 100);
++      cslam_common_interfaces::msg::LocalImageDescriptors>(
++      mesh_publish_topic(robot_id_, "/cslam/local_descriptors", mesh_topics_), 100);
+ 
+   if (enable_visualization_)
+   {
+@@ -107,11 +111,14 @@ RGBDHandler::RGBDHandler(std::shared_ptr<rclcpp::Node> &node)
+   }
+ 
+   // Subscriber for local descriptors
+-  local_descriptors_subscriber_ = node->create_subscription<
+-      cslam_common_interfaces::msg::LocalImageDescriptors>(
+-      "/cslam/local_descriptors", 100,
+-      std::bind(&RGBDHandler::receive_local_image_descriptors, this,
+-                std::placeholders::_1));
++  for (int source : mesh_sources(robot_id_, max_nb_robots_, mesh_topics_))
++  {
++    local_descriptors_subscribers_.push_back(node->create_subscription<
++        cslam_common_interfaces::msg::LocalImageDescriptors>(
++        mesh_receive_topic(robot_id_, source, "/cslam/local_descriptors", mesh_topics_), 100,
++        std::bind(&RGBDHandler::receive_local_image_descriptors, this,
++                  std::placeholders::_1)));
++  }
+ 
+   // Registration settings
+   rtabmap::ParametersMap registration_params;
+@@ -127,7 +134,8 @@ RGBDHandler::RGBDHandler(std::shared_ptr<rclcpp::Node> &node)
+   // Publisher for inter robot loop closure to all robots
+   inter_robot_loop_closure_publisher_ = node_->create_publisher<
+       cslam_common_interfaces::msg::InterRobotLoopClosure>(
+-      "/cslam/inter_robot_loop_closure", rclcpp::QoS(1000).transient_local());
++      mesh_publish_topic(robot_id_, "/cslam/inter_robot_loop_closure", mesh_topics_),
++      mesh_qos(rclcpp::QoS(1000).transient_local(), mesh_topics_));
+ 
+   tf_buffer_ = std::make_shared<tf2_ros::Buffer>(node_->get_clock());
+   tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);

@@ -1,0 +1,187 @@
+# Nav2 trajectory tracking for one simulated ground robot under
+# exploration (docs/operations/exploration-v2-ground.md).
+# MGG's local planner owns the route and the ground admission and splices its
+# path into FollowPath continuously; this stack only tracks it and keeps live
+# collision data. Controller and smoother only: no planner, behavior tree or
+# recovery server.
+controller_server:
+  ros__parameters:
+    controller_frequency: 20.0
+    min_x_velocity_threshold: 0.001
+    min_theta_velocity_threshold: 0.001
+    failure_tolerance: 0.3
+    progress_checker_plugins: [progress_checker]
+    goal_checker_plugins: [goal_checker]
+    # FollowPath never reverses; FollowReversePath, for a path MGG marks
+    # reverse anywhere (adapters/exploration.py follow_path_goal), may.
+    controller_plugins: [FollowPath, FollowReversePath]
+    progress_checker:
+      plugin: nav2_controller::SimpleProgressChecker
+      required_movement_radius: 0.2
+      movement_time_allowance: 20.0
+    goal_checker:
+      plugin: nav2_controller::SimpleGoalChecker
+      xy_goal_tolerance: 0.25
+      yaw_goal_tolerance: 3.2
+      stateful: true
+    # Regulated Pure Pursuit: it tracks MGG's path at 1.5 m/s. MPPI, sampling
+    # both ways, averaged them out to a standstill on paths that set off
+    # sideways or doubled back, and cruised near 0.9 m/s (2026-10-21
+    # single-Bunker trials).
+    FollowPath:
+      plugin: nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController
+      desired_linear_vel: 1.5
+      # The lookahead scales with speed, and speed drops near obstacles
+      # (cost regulation below): long and steady at cruise, short where MGG's
+      # 2.5 cm a side matter. A fixed 0.9 s lookahead cut bends into rubble
+      # until the robot's own pose was no longer certifiable; a fixed 0.6 s
+      # wove, backwards most of all.
+      lookahead_dist: 0.8
+      # 0.3, not 0.4: slow round a bend it hugs the path; reversing round
+      # one at 0.4 swung the body across a ramp and over a pit's lip
+      # (SubT, 2026-10-23).
+      min_lookahead_dist: 0.3
+      max_lookahead_dist: 1.5
+      lookahead_time: 1.0
+      use_velocity_scaled_lookahead_dist: true
+      # The robot reverses only where MGG marks the path reverse (operator,
+      # 2026-11-11): reversing toward any lookahead point behind it backed it
+      # onto lips it had climbed forwards, on paths MGG marked forward. Where
+      # that point is more than 15° off its heading, it turns on the spot to
+      # face it instead, as fast as the adapter turns MGG's own turns
+      # (local_execution.py). At RPP's default 45° it set off on tight arcs
+      # at the smoother's 1.2 rad/s, and tipped turning on uneven ground
+      # (SubT, 2026-11-12).
+      allow_reversing: false
+      use_rotate_to_heading: true
+      rotate_to_heading_angular_vel: 0.6
+      rotate_to_heading_min_angle: 0.26
+      max_angular_accel: 3.2
+      transform_tolerance: 0.2
+      min_approach_linear_velocity: 0.1
+      approach_velocity_scaling_dist: 0.6
+      # MGG certifies the path against its own map; a second veto here
+      # disagreed with it at a corridor's end and stopped the robot for good.
+      use_collision_detection: false
+      use_regulated_linear_velocity_scaling: true
+      # Bounds the turn rate while driving to desired_linear_vel / 2.5 m =
+      # 0.6 rad/s, MGG's turn rate: inside this radius RPP scales speed by
+      # radius / 2.5 m. Its 0.25 m/s floor would turn faster only below a
+      # 0.42 m radius, which a lookahead point within 15° at 0.25 m or more
+      # never asks for. At 0.5 m it bounded nothing below 3 rad/s; the cost
+      # is speed in bends (1 m radius: 0.6 m/s).
+      regulated_linear_scaling_min_radius: 2.5
+      regulated_linear_scaling_min_speed: 0.25
+      use_cost_regulated_linear_velocity_scaling: true
+      # Slows within 1.2 m of refused terrain, linearly: about 0.7 m/s through
+      # SubT's bending tube. At full speed the Bunker shuttled in the bend and
+      # crossed 1 run in 4; slowed, every run without a stop in the bend
+      # crossed (2026-10-26). The launch's inflation (footprint radius + 0.85 m)
+      # must reach this far, or speed jumps at its edge.
+      cost_scaling_dist: 1.2
+      cost_scaling_gain: 1.0
+      inflation_cost_scaling_factor: 3.0  # the costmap's cost_scaling_factor
+      use_fixed_curvature_lookahead: false
+      max_robot_pose_search_dist: 10.0
+    # FollowPath's tracking, allowed to reverse toward a lookahead point
+    # behind the robot, which excludes turning on the spot (RPP refuses both).
+    FollowReversePath:
+      plugin: nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController
+      desired_linear_vel: 1.5
+      lookahead_dist: 0.8
+      min_lookahead_dist: 0.3
+      max_lookahead_dist: 1.5
+      lookahead_time: 1.0
+      use_velocity_scaled_lookahead_dist: true
+      allow_reversing: true
+      use_rotate_to_heading: false
+      max_angular_accel: 3.2
+      transform_tolerance: 0.2
+      min_approach_linear_velocity: 0.1
+      approach_velocity_scaling_dist: 0.6
+      use_collision_detection: false
+      use_regulated_linear_velocity_scaling: true
+      regulated_linear_scaling_min_radius: 2.5
+      regulated_linear_scaling_min_speed: 0.25
+      use_cost_regulated_linear_velocity_scaling: true
+      cost_scaling_dist: 1.2
+      cost_scaling_gain: 1.0
+      inflation_cost_scaling_factor: 3.0
+      use_fixed_curvature_lookahead: false
+      max_robot_pose_search_dist: 10.0
+local_costmap:
+  local_costmap:
+    ros__parameters:
+      update_frequency: 5.0
+      publish_frequency: 2.0
+      global_frame: <robot_namespace>/odom
+      robot_base_frame: <robot_namespace>/base_link
+      rolling_window: true
+      # Wider than the controller's 4.2 m horizon on every side.
+      width: 10
+      height: 10
+      resolution: 0.05
+      robot_radius: 0.3
+      footprint: "[]"
+      # MGG's traversability grid: admitted 0, refused 100, unknown -1, which
+      # the static layer reads as 255.
+      track_unknown_space: true
+      trinary_costmap: true
+      lethal_cost_threshold: 100
+      unknown_cost_value: 255
+      plugins: [terrain_layer, obstacle_layer, inflation_layer]
+      # First, so it writes the master grid; the robot standing on refused
+      # terrain does not clear it.
+      terrain_layer:
+        plugin: nav2_costmap_2d::StaticLayer
+        map_topic: /<robot_namespace>/mgg/local_planner/traversability
+        map_subscribe_transient_local: true
+        subscribe_to_updates: false
+        footprint_clearing_enabled: false
+        transform_tolerance: 0.2
+      # Live obstacles combine by max, so clearing raytraces never lower the
+      # terrain layer's refusals.
+      obstacle_layer:
+        plugin: nav2_costmap_2d::ObstacleLayer
+        enabled: true
+        combination_method: 1
+        observation_sources: scan proximity_scan
+        # These topics are planar navigation products.  The bridge applies the
+        # full capture-time odom rotation to each endpoint, then publishes them
+        # in a dynamic z=0 frame.  The physical `/scan` and `/proximity_scan`
+        # topics remain available to SLAM and exploration respectively.
+        scan:
+          topic: /<robot_namespace>/nav_scan
+          min_obstacle_height: -0.01
+          max_obstacle_height: 0.01
+          clearing: true
+          marking: true
+          data_type: LaserScan
+          raytrace_max_range: 16.0
+          obstacle_max_range: 14.0
+        proximity_scan:
+          topic: /<robot_namespace>/nav_proximity_scan
+          clearing: true
+          marking: true
+          data_type: LaserScan
+          raytrace_max_range: 4.0
+          obstacle_max_range: 3.8
+          min_obstacle_height: -0.01
+          max_obstacle_height: 0.01
+      inflation_layer:
+        plugin: nav2_costmap_2d::InflationLayer
+        cost_scaling_factor: 3.0
+        inflation_radius: 0.55
+velocity_smoother:
+  ros__parameters:
+    smoothing_frequency: 20.0
+    feedback: OPEN_LOOP
+    scale_velocities: false
+    velocity_timeout: 1.0
+    max_velocity: [1.5, 0.0, 1.2]
+    min_velocity: [-1.5, 0.0, -1.2]
+    max_accel: [2.5, 0.0, 3.2]
+    max_decel: [-2.5, 0.0, -3.2]
+    deadband_velocity: [0.0, 0.0, 0.0]
+    odom_topic: odom
+    odom_duration: 0.1

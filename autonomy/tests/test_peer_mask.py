@@ -377,7 +377,7 @@ def test_body_profiles_match_the_simulation_platform_table():
     """The peer container cannot import the sim package, so guard the copy."""
     sys.path.insert(0, str(REPO / "swarmdeck_ros/src/swarmdeck_sim"))
     try:
-        from scenario.spawn_fleet import ROBOT_PROFILES
+        from scenario.spawn_fleet import ROBOT_PROFILES, body_top_above_base_m
     finally:
         sys.path.remove(str(REPO / "swarmdeck_ros/src/swarmdeck_sim"))
 
@@ -390,6 +390,8 @@ def test_body_profiles_match_the_simulation_platform_table():
         # Tall enough to cover the mapping lidar, which is what another
         # robot's rings hit first on all three platforms.
         assert body.top_height == max(spec.deck_top, spec.lidar_z)
+        # The same top a drone's MGG keeps its margin over (aerial peers).
+        assert body.top_height == body_top_above_base_m(spec)
 
 
 def test_the_launcher_resolves_the_platforms_the_simulator_spawns():

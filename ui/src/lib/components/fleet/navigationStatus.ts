@@ -8,6 +8,7 @@ export function navigationFailureTooltip(
 }
 
 export function explorationLabel(status: string | undefined): string {
+  if (status === 'paused_teleop') return 'EXPLORATION PAUSED (TELEOP)';
   if (status === 'starting') return 'EXPLORE STARTING';
   if (status === 'waiting') return 'EXPLORE WAITING';
   return 'EXPLORING';
@@ -29,7 +30,7 @@ export function robotExplorationControl(robot: {
   mode: string;
   exploration_status?: string | null;
 }): RobotExplorationControl {
-  if (robot.mode === 'explore') {
+  if (robot.mode === 'explore' || robot.exploration_status === 'paused_teleop') {
     return {
       label: 'Stop exploring',
       start: false,

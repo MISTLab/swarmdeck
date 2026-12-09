@@ -38,3 +38,21 @@ export function expandedVideoEscape(goalMode: boolean): 'cancel_goal' | 'collaps
 export function expandedVideoTogglesGoal(goalMode: boolean, canCameraGoal: boolean): boolean {
   return goalMode || canCameraGoal;
 }
+
+/**
+ * Move up / Move down for a drone: R and F beside WASD, Page Up and Page Down
+ * beside the arrows. Browser and OS combinations (Ctrl+R) are left alone.
+ */
+export function verticalKey(event: {
+  key: string;
+  code?: string;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  altKey?: boolean;
+}): 'rise' | 'descend' | null {
+  if (event.ctrlKey || event.metaKey || event.altKey) return null;
+  const key = event.key.toLowerCase();
+  if (key === 'r' || event.code === 'KeyR' || event.key === 'PageUp') return 'rise';
+  if (key === 'f' || event.code === 'KeyF' || event.key === 'PageDown') return 'descend';
+  return null;
+}

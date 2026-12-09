@@ -21,6 +21,8 @@ export type Capability =
   | 'reset'
   | 'body'
   | 'explore'
+  /** A drone: takes flight_command and reports robot_state.flight. */
+  | 'flight'
   /** Projects a click on the camera view onto the ground (camera goals). */
   | 'project_pixel';
 export type NavStatus = 'idle' | 'active' | 'succeeded' | 'failed' | 'cancelled';
@@ -29,6 +31,40 @@ export type NavStatus = 'idle' | 'active' | 'succeeded' | 'failed' | 'cancelled'
 // to be a mode the GUI can name rather than an unexplained lurch.
 export type RobotMode = 'idle' | 'nav' | 'teleop' | 'estop' | 'recover' | 'explore';
 export type AlertLevel = 'info' | 'warn' | 'critical';
+
+export type FlightState =
+  | 'landed'
+  | 'taking_off'
+  | 'flying'
+  | 'returning'
+  | 'landing'
+  | 'emergency_landing';
+
+export interface FlightAlert {
+  code: string;
+  level: AlertLevel;
+  message: string;
+}
+
+/** A drone's flight and battery, as its adapter reports them. */
+export interface FlightTelemetry {
+  state: FlightState;
+  battery_pct: number;
+  /** Flight time left at cruise speed, seconds. */
+  remaining_s: number;
+  /** Time needed to fly home and land, reserve included, seconds. */
+  needed_home_s: number | null;
+  margin_s: number | null;
+  margin_warning: boolean;
+  recharge_remaining_s: number | null;
+  auto_relaunch: boolean;
+  /** 'explore_region' while on an operator task. */
+  operator_task: string | null;
+  height_m: number | null;
+  alerts: FlightAlert[];
+  takeoff_ready?: boolean;
+  takeoff_reason?: string | null;
+}
 
 export interface Pose {
   x: number;
@@ -110,7 +146,37 @@ export interface ExplorationCoordination {
   completion: 'unknown' | 'incomplete' | 'complete';
 }
 
+/**
+ * One inter-robot closure decision of one Swarm-SLAM solve
+ * (`autonomy/cslam_closures.py`). `gnc_weight` is null when the gate refused
+ * the closure, so GNC never weighed it; `status` classifies the final weight
+ * for display and is independent of `adoption_status`.
+ */
+export interface ClosureRecord {
+  id: string;
+  /** [robot index, keyframe] endpoints. */
+  from: [number, number];
+  to: [number, number];
+  /** [solver clock, optimizer robot index]. */
+  solution_order: [number, number];
+  gate_decision: string | null;
+  gnc_weight: number | null;
+  trusted_weight: number | null;
+  status: 'accepted' | 'rejected_gnc' | 'rejected_gate' | 'unknown';
+  adoption_status: 'adopted' | 'deferred' | 'unchanged' | 'rejected' | 'ignored';
+  /** Joined two components: a fit, not independent verification. */
+  first_link: boolean;
+  sim_s: number | null;
+}
+
+export interface PadExclusion extends Point {
+  drone_id: string;
+  /** Already body-inflated centre-line reach, metres. */
+  radius_m: number;
+}
+
 export interface RobotState extends Stamps {
+  pad_exclusions?: PadExclusion[];
   type: 'robot_state';
   robot_id: string;
   robot_type: string;
@@ -128,7 +194,7 @@ export interface RobotState extends Stamps {
   /** Bounded native planner rejection, when the latest goal failed. */
   nav_failure_reason?: string | null;
   goal: Point | null;
-  exploration_status?: "idle" | "starting" | "exploring" | "waiting" | "locally_exhausted" | "complete" | "blocked" | "stopped";
+  exploration_status?: "paused_teleop" | "idle" | "starting" | "exploring" | "waiting" | "locally_exhausted" | "complete" | "blocked" | "stopped";
   exploration_reason?: string | null;
   /** The waypoint being explored toward, while the planner can't route the robot there yet. */
   exploration_goal?: { x: number; y: number; z?: number } | null;
@@ -139,10 +205,15 @@ export interface RobotState extends Stamps {
     verified: number;
     rejected: number;
     by_peer: Record<string, number>;
+    /** Latest closure decisions (at most 100); absent from older peers. */
+    closures?: ClosureRecord[];
+    /** Every decision this run recorded, archived ones included. */
+    closure_total?: number;
   } | null;
   fleet_exploration_status?: "unknown" | "incomplete" | "complete";
   /** Frontier reservation arbitration as the robot's own coordinator sees it. */
   exploration_coordination?: ExplorationCoordination | null;
+  flight?: FlightTelemetry | null;
   home_pose?: (Point & { yaw: number }) | null;
   planned_path: Point[];
   /** Global planner route, usually the full route to the goal. */
@@ -491,7 +562,14 @@ export interface SimResetSupervisorStatus {
 
 /* ---------- server → GUI ---------- */
 
+export type CommandResult = {
+  type: 'command_result'; command_id: string; robot_id: string; command: string;
+  request_id?: string | null;
+  outcome: 'accepted' | 'sent' | 'refused' | 'not_delivered'; reason: string;
+};
+
 export type ServerMessage =
+  | CommandResult
   | RobotState
   | NetworkPatch
   | { type: 'network_clear'; robot_id: string | null }
@@ -510,7 +588,7 @@ export type ServerMessage =
 export type ClientMessage =
   | { type: 'cancel_goal'; robot_id: string }
   | { type: 'return_home'; robot_id: string }
-  | { type: 'drive'; robot_id: string; payload: { linear: number; angular: number } }
+  | { type: 'drive'; robot_id: string; payload: { linear: number; angular: number; vertical?: number } }
   | { type: 'select_robots'; robot_ids: string[] }
   | { type: 'switch_camera'; robot_id: string }
   | { type: 'arm_camera_goal'; robot_id: string; armed: boolean }
@@ -520,6 +598,7 @@ export type ClientMessage =
   | { type: 'start_explore' | 'stop_explore'; robot_id: string }
   | { type: 'reset_sim' }
   | { type: 'body_command'; robot_id: string; action: string; height?: number }
+  | { type: 'flight_command'; robot_id: string; action: 'takeoff' | 'land' | 'resume_scouting' }
   | { type: 'detection_accept'; proposal_id: string }
   | { type: 'detection_ignore'; proposal_id: string }
   | { type: 'detection_merge'; proposal_id: string; entity_id: string }

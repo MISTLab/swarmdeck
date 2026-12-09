@@ -112,9 +112,10 @@ struct Fleet {
   bool discovered() {
     for (auto &robot : robots) {
       auto &m = *robot->manager;
-      if (m.pose_graph_subscriber_->get_publisher_count() < kRobots ||
-          m.get_pose_graph_subscriber_->get_publisher_count() < kRobots ||
-          m.optimized_estimates_subscriber_->get_publisher_count() < kRobots ||
+      // Legacy topics (no swarmdeck.mesh_topics): one subscription each.
+      if (m.pose_graph_subscribers_.front()->get_publisher_count() < kRobots ||
+          m.get_pose_graph_subscribers_.front()->get_publisher_count() < kRobots ||
+          m.optimized_estimates_subscribers_.front()->get_publisher_count() < kRobots ||
           robot->recorder->get_publisher_count() < kRobots)
         return false;
     }

@@ -34,11 +34,7 @@ def _bridge(sim_module):
     bridge.cfg = dict(sim_module.TRANSPORT_DEFAULTS)
     bridge.path_client = MagicMock()
     bridge.path_client.server_is_ready.return_value = True
-    bridge._clear_escape = MagicMock()
     bridge.map_pose = lambda: {"x": 0.0, "y": 0.0, "yaw": 0.0}
-    bridge._escape_from = None
-    bridge._escape_started_at = 0.0
-    bridge._escape_progress_at = 0.0
     bridge.exploration = None
     return bridge
 
@@ -99,7 +95,7 @@ def test_immediate_follow_path_rejection_leaves_terminal_failure(sim_module):
     assert type(result) is int
     assert result == bridge._goal_generation
     assert bridge.nav_status == "failed"
-    assert bridge.mode == "recover"
+    assert bridge.mode == "idle"
     assert bridge.goal is None
     assert bridge.planned_path == []
 
@@ -245,10 +241,9 @@ def test_sim_late_accepted_goal_is_canceled_with_velocity_held_while_planning(
     _assert_cancelled_velocity_held_while_planning(bridge, 6)
 
 
-def test_unmonitored_accepted_goal_latches_unknown_without_escape(sim_module):
+def test_unmonitored_accepted_goal_latches_unknown(sim_module):
     bridge = _bridge(sim_module)
     bridge._goal_generation = 5
-    bridge._arm_escape = MagicMock()
     handle = MagicMock()
     handle.accepted = True
     handle.get_result_async.side_effect = RuntimeError("result channel lost")
@@ -259,7 +254,6 @@ def test_unmonitored_accepted_goal_latches_unknown_without_escape(sim_module):
 
     assert bridge._nav_quiet_unknown is True
     handle.cancel_goal_async.assert_called_once_with()
-    bridge._arm_escape.assert_not_called()
     assert bridge.nav_status == "failed"
 
 
@@ -554,3 +548,499 @@ def test_sim_unknown_monitoring_records_the_affected_goal(
 
     assert bridge._nav_quiet_unknown is True
     assert getattr(bridge, "_nav_quiet_unknown_generation", None) == expected_generation
+
+
+def _goal_lock_held_elsewhere(bridge):
+    """Whether another thread holds ``bridge._goal_lock`` right now."""
+    free = []
+
+    def probe():
+        if bridge._goal_lock.acquire(blocking=False):
+            bridge._goal_lock.release()
+            free.append(True)
+        else:
+            free.append(False)
+
+    thread = threading.Thread(target=probe)
+    thread.start()
+    thread.join(timeout=2.0)
+    return free == [False]
+
+
+def test_stop_ends_exploration_under_the_goal_lock(sim_module):
+    """An internal bridge.stop() ends exploration in the same goal-lock
+    section as the cancel, so a zone-expiry restart (which starts under that
+    lock) can never interleave with it (ground-escape re-review)."""
+    bridge = _bridge(sim_module)
+    held = []
+    bridge.exploration = MagicMock()
+    bridge.exploration.stop.side_effect = lambda: held.append(
+        _goal_lock_held_elsewhere(bridge)
+    )
+    bridge.stop()
+    assert held == [True]
+
+
+# ------------------------------------------------- spliced local paths (v2)
+
+
+class _LocalHandle:
+    """A FollowPath goal handle that counts cancellations."""
+
+    def __init__(self, cancel_future=None):
+        from concurrent.futures import Future
+
+        self.accepted = True
+        self.cancel_calls = 0
+        self.result = Future()
+        self._cancel_future = cancel_future if cancel_future is not None else Future()
+
+    def cancel_goal_async(self):
+        self.cancel_calls += 1
+        return self._cancel_future
+
+    def get_result_async(self):
+        return self.result
+
+
+def _local_bridge(sim_module, monkeypatch):
+    from adapters.test.test_local_motion_fence import Twist
+
+    monkeypatch.setattr(sim_module, "Twist", Twist)
+    bridge = _bridge(sim_module)
+    emitted = []
+    bridge.pub_cmd = SimpleNamespace(publish=emitted.append)
+    bridge.cfg["local_motion_fence"] = {
+        "qualified": True,
+        "max_speed_mps": 1.0,
+        "deceleration_mps2": 1.0,
+        "latency_s": 0.1,
+    }
+    bridge._pending_drive = None
+    bridge._goal_generation = 4
+    bridge.nav_status = "active"  # the executor reserved the generation
+    bridge.mode = "nav"
+    return bridge, emitted
+
+
+def _local_splice(bridge, path):
+    from concurrent.futures import Future
+
+    response = Future()
+    bridge.path_client.send_goal_async.return_value = response
+    with patch("adapters.exploration.follow_path_goal", return_value=MagicMock()):
+        generation = bridge.splice_path(path, bridge._goal_generation)
+    return generation, response
+
+
+def _sim_pose(bridge, x, *, delay_s=0.0, clock_s=100.0):
+    """Deliver the odom -> base_link TF, stamped ``delay_s`` before now."""
+    from adapters.test.test_local_motion_fence import odom_tf, set_ros_clock
+
+    set_ros_clock(bridge.node, clock_s)
+    bridge._on_tf(odom_tf("r0", x, clock_s - delay_s))
+
+
+def _relay(bridge, linear):
+    from adapters.test.test_local_motion_fence import twist
+
+    _sim_pose(bridge, 1.0)
+    bridge._on_nav_cmd_vel(twist(linear))
+    bridge.local_motion_fence_watchdog()
+
+
+def _local_paths():
+    from adapters.local_path import EXTEND
+    from adapters.test.test_local_motion_fence import local_path_for, straight
+
+    first = local_path_for(straight(end=10.0), commit_m=8.0)
+    second = local_path_for(
+        straight(start=0.75, end=10.0),
+        commit_m=8.0,
+        sequence=2,
+        parent=1,
+        kind=EXTEND,
+    )
+    return first, second
+
+
+def _local_executing(bridge, cancel_future=None):
+    first, second = _local_paths()
+    handle = _LocalHandle(cancel_future)
+    generation, response = _local_splice(bridge, first)
+    assert generation == 4
+    response.set_result(handle)
+    assert bridge._goal_handle is handle
+    return generation, handle, second
+
+
+@pytest.mark.parametrize("trigger", ["stop", "teleop", "fence"])
+def test_late_acceptance_cannot_reopen_relay(sim_module, monkeypatch, trigger):
+    """Stop, teleop or an invalidation racing a splice's acceptance."""
+    bridge, emitted = _local_bridge(sim_module, monkeypatch)
+    generation, first, second = _local_executing(bridge)
+    _relay(bridge, 0.4)
+    assert emitted[-1].linear.x == pytest.approx(0.4)
+    assert _local_splice(bridge, second)[0] == generation
+    in_flight = bridge.path_client.send_goal_async.return_value
+    # The relay stays open while the extension is in flight.
+    count = len(emitted)
+    _relay(bridge, 0.35)
+    assert len(emitted) == count + 1
+    assert emitted[-1].linear.x == pytest.approx(0.35)
+
+    mark = len(emitted)
+    if trigger == "stop":
+        bridge.stop()
+    elif trigger == "teleop":
+        bridge.drive(0.3, 0.0)
+        mark = len(emitted)  # the operator's own command
+    else:
+        bridge.fence_local_motion("prefix invalidated")
+    late_handle = _LocalHandle()
+    in_flight.set_result(late_handle)
+    for _ in range(5):
+        _relay(bridge, 0.4)
+    late_handle.result.set_result(
+        SimpleNamespace(status=sim_module.GoalStatus.STATUS_CANCELED, result=None)
+    )
+    _relay(bridge, 0.4)
+
+    emitted_after_stop = [
+        value
+        for command in emitted[mark:]
+        for value in (command.linear.x, command.linear.y, command.angular.z)
+    ]
+    assert all(v == 0 for v in emitted_after_stop)
+    assert late_handle.cancel_calls == 1
+    assert first.cancel_calls == 1
+    assert bridge._nav_execution_enabled is False
+    assert bridge._goal_handle is not late_handle
+
+
+def test_invalid_prefix_zeroes_before_cancel_ack(sim_module, monkeypatch):
+    from concurrent.futures import Future
+
+    from adapters.local_path import BREAK
+    from adapters.test.test_local_motion_fence import ZERO, local_path_for, straight
+
+    bridge, emitted = _local_bridge(sim_module, monkeypatch)
+    cancel_future = Future()
+    generation, first, _second = _local_executing(bridge, cancel_future)
+    _relay(bridge, 0.4)
+    assert emitted[-1].linear.x == pytest.approx(0.4)
+
+    bridge.fence_local_motion("prefix invalidated at revision 12")
+
+    zero_twist = ZERO
+    assert emitted[-1] == zero_twist
+    assert cancel_future.done() is False
+    assert first.cancel_calls == 1
+    count = len(emitted)
+    for _ in range(3):
+        _relay(bridge, 0.4)  # the controller has not heard the cancel yet
+    assert len(emitted) == count
+    # Ownership is kept for the replacement; the late result changes nothing.
+    first.result.set_result(
+        SimpleNamespace(status=sim_module.GoalStatus.STATUS_CANCELED, result=None)
+    )
+    assert bridge._goal_generation == generation
+    assert bridge.nav_status == "active"
+    assert getattr(bridge, "_nav_failure_reason", None) is None
+
+    # A BREAK path from the current pose reopens the relay only on acceptance.
+    replacement = local_path_for(
+        straight(start=1.0, end=8.0), commit_m=4.0, sequence=3, parent=1, kind=BREAK
+    )
+    assert _local_splice(bridge, replacement)[0] == generation
+    _relay(bridge, 0.4)
+    assert len(emitted) == count
+    bridge.path_client.send_goal_async.return_value.set_result(_LocalHandle())
+    _relay(bridge, 0.4)
+    assert emitted[-1].linear.x == pytest.approx(0.4)
+
+
+def test_splice_rejection_fails_the_goal_and_stops_the_executing_path(
+    sim_module, monkeypatch
+):
+    bridge, emitted = _local_bridge(sim_module, monkeypatch)
+    generation, first, second = _local_executing(bridge)
+    _relay(bridge, 0.4)
+    _local_splice(bridge, second)
+    rejected = _LocalHandle()
+    rejected.accepted = False
+    bridge.path_client.send_goal_async.return_value.set_result(rejected)
+
+    assert bridge.nav_status == "failed"
+    assert first.cancel_calls == 1
+    assert emitted[-1].linear.x == 0
+    _relay(bridge, 0.4)
+    assert emitted[-1].linear.x == 0
+
+
+def test_sim_relay_brakes_before_prefix_boundary(sim_module, monkeypatch):
+    from adapters.test.test_local_motion_fence import ZERO, twist
+
+    bridge, emitted = _local_bridge(sim_module, monkeypatch)
+    _local_executing(bridge)
+    for step, (x, expected) in enumerate(((7.0, 0.4), (7.85, None), (7.97, 0.0))):
+        _sim_pose(bridge, x, clock_s=100.0 + step)
+        bridge._on_nav_cmd_vel(twist(0.4, 0.2))
+        if expected is None:
+            assert 0 < emitted[-1].linear.x < 0.4
+        else:
+            assert emitted[-1].linear.x == pytest.approx(expected)
+    assert emitted[-1] == ZERO, "angular motion stops at the boundary too"
+
+
+def test_sim_fence_treats_a_late_delivered_pose_as_stale(sim_module, monkeypatch):
+    """Age counts from the TF stamp, not from when the callback ran."""
+    from adapters.test.test_local_motion_fence import ZERO, odom_tf, twist
+
+    bridge, emitted = _local_bridge(sim_module, monkeypatch)
+    _local_executing(bridge)
+    _sim_pose(bridge, 1.0, delay_s=0.8, clock_s=100.0)
+    bridge._on_nav_cmd_vel(twist(0.4))
+    assert emitted[-1] == ZERO
+    _sim_pose(bridge, 1.0, delay_s=0.0, clock_s=100.1)
+    bridge._on_nav_cmd_vel(twist(0.4))
+    assert emitted[-1].linear.x == pytest.approx(0.4)
+    # The transport delay is part of the sample's age.
+    assert bridge._local_motion_sample("r0/odom")[2] < 0.05
+    _sim_pose(bridge, 1.0, delay_s=0.3, clock_s=100.5)
+    assert bridge._local_motion_sample("r0/odom")[2] == pytest.approx(0.3, abs=0.05)
+    # An out-of-order transform stamped before the last one is ignored.
+    bridge._on_tf(odom_tf("r0", 5.0, 100.0))
+    assert bridge._local_pose.value == (1.0, 0.0)
+
+
+def test_sim_pose_freshness_uses_simulated_elapsed_time(sim_module, monkeypatch):
+    from adapters.test.test_local_motion_fence import set_ros_clock, ZERO, twist
+
+    bridge, emitted = _local_bridge(sim_module, monkeypatch)
+    _local_executing(bridge)
+    wall = [1000.0]
+    monkeypatch.setattr(sim_module.time, "monotonic", lambda: wall[0])
+    _sim_pose(bridge, 1.0, clock_s=100.0)
+    wall[0] += 120.0  # A slow or paused simulator, not stale physics.
+    set_ros_clock(bridge.node, 100.2)
+    assert bridge._local_motion_sample("r0/odom")[2] == pytest.approx(0.2)
+    bridge._on_nav_cmd_vel(twist(0.4))
+    assert emitted[-1].linear.x > 0
+    set_ros_clock(bridge.node, 100.6)
+    bridge._on_nav_cmd_vel(twist(0.4))
+    assert emitted[-1] == ZERO
+    set_ros_clock(bridge.node, 99.0)  # A reset cannot reuse future-stamped data.
+    assert bridge._local_motion_sample("r0/odom") is None
+
+
+def test_sim_route_progress_deadline_uses_simulated_elapsed_time(
+    sim_module, monkeypatch
+):
+    from adapters.test.test_local_motion_fence import set_ros_clock
+
+    bridge, _ = _local_bridge(sim_module, monkeypatch)
+    _local_executing(bridge)
+    bridge._route_progress_pose = MagicMock(return_value={"x": 0.0, "y": 0.0})
+    bridge._fail_route_progress = MagicMock(return_value=True)
+    wall = [1000.0]
+    monkeypatch.setattr(sim_module.time, "monotonic", lambda: wall[0])
+    set_ros_clock(bridge.node, 100.0)
+    assert not bridge.route_progress_watchdog()
+    wall[0] += 120.0  # Two minutes of wall time are no simulated time.
+    for half in range(1, 59):  # To 129 s, seen pass half a second at a time.
+        set_ros_clock(bridge.node, 100.0 + 0.5 * half)
+        assert not bridge.route_progress_watchdog()
+    bridge._fail_route_progress.assert_not_called()
+    fired = []
+    for half in range(59, 63):
+        set_ros_clock(bridge.node, 100.0 + 0.5 * half)
+        fired.append(bridge.route_progress_watchdog())
+    assert fired.count(True) == 1
+    bridge._fail_route_progress.assert_called_once()
+
+
+def test_sim_route_progress_counts_on_after_clock_rewind(sim_module, monkeypatch):
+    from adapters.test.test_local_motion_fence import set_ros_clock
+
+    bridge, _ = _local_bridge(sim_module, monkeypatch)
+    _local_executing(bridge)
+    bridge._route_progress_pose = MagicMock(return_value={"x": 0.0, "y": 0.0})
+    bridge._fail_route_progress = MagicMock(return_value=True)
+    set_ros_clock(bridge.node, 100.0)
+    assert not bridge.route_progress_watchdog()
+    # The simulation restarts its clock: nothing was seen to pass.
+    for half in range(0, 59):
+        set_ros_clock(bridge.node, 10.0 + 0.5 * half)
+        assert not bridge.route_progress_watchdog()
+    bridge._fail_route_progress.assert_not_called()
+    fired = []
+    for half in range(59, 63):
+        set_ros_clock(bridge.node, 10.0 + 0.5 * half)
+        fired.append(bridge.route_progress_watchdog())
+    assert fired.count(True) == 1
+    bridge._fail_route_progress.assert_called_once()
+
+
+@pytest.mark.parametrize("acceptance", ["accepted", "rejected"])
+def test_splice_preempted_result_before_acceptance(sim_module, monkeypatch, acceptance):
+    """Nav2 may deliver the replaced goal's result before the new acceptance."""
+    bridge, emitted = _local_bridge(sim_module, monkeypatch)
+    bridge.exploration = MagicMock()
+    generation, first, second = _local_executing(bridge)
+    _relay(bridge, 0.4)
+    _local_splice(bridge, second)
+    in_flight = bridge.path_client.send_goal_async.return_value
+
+    first.result.set_result(
+        SimpleNamespace(status=sim_module.GoalStatus.STATUS_ABORTED, result=None)
+    )
+    assert bridge.nav_status == "active", "held until the splice resolves"
+    bridge.exploration.controller_finished.assert_not_called()
+
+    replacement = _LocalHandle()
+    replacement.accepted = acceptance == "accepted"
+    in_flight.set_result(replacement)
+    if acceptance == "accepted":
+        assert bridge.nav_status == "active"
+        assert bridge._goal_handle is replacement
+        assert bridge._nav_execution_enabled is True
+        bridge.exploration.controller_finished.assert_not_called()
+        _relay(bridge, 0.4)
+        assert emitted[-1].linear.x == pytest.approx(0.4)
+        assert first.cancel_calls == 0
+        assert bridge._goal_generation == generation
+    else:
+        assert bridge.nav_status == "failed"
+        bridge.exploration.controller_finished.assert_called_once_with()
+        assert first.cancel_calls == 1
+        _relay(bridge, 0.4)
+        assert emitted[-1].linear.x == 0
+    assert getattr(bridge, "_deferred_results", []) == []
+    assert not getattr(bridge, "_pending_splices", ())
+
+
+def test_sim_route_hold_blocks_the_fence_watchdog(sim_module, monkeypatch):
+    """A held route publishes nothing, not even a re-capped command."""
+    from adapters.test.test_local_motion_fence import twist
+
+    bridge, emitted = _local_bridge(sim_module, monkeypatch)
+    _local_executing(bridge)
+    _sim_pose(bridge, 7.0, clock_s=100.0)
+    bridge._on_nav_cmd_vel(twist(0.4))
+    count = len(emitted)
+    bridge._nav_route_blocked = True
+    bridge._on_nav_cmd_vel(twist(0.4))
+    _sim_pose(bridge, 7.85, clock_s=100.1)
+    bridge.local_motion_fence_watchdog()
+    assert len(emitted) == count
+    # Lifted, the watchdog waits for a fresh controller command.
+    bridge._nav_route_blocked = False
+    bridge.local_motion_fence_watchdog()
+    assert len(emitted) == count
+    bridge._on_nav_cmd_vel(twist(0.4))
+    assert 0 < emitted[-1].linear.x < 0.4
+
+
+def _extension(sequence, start):
+    from adapters.local_path import EXTEND
+    from adapters.test.test_local_motion_fence import local_path_for, straight
+
+    return local_path_for(
+        straight(start=start, end=start + 10.0),
+        commit_m=8.0,
+        sequence=sequence,
+        parent=sequence - 1,
+        kind=EXTEND,
+    )
+
+
+def test_splice_overlapping_extensions_keep_preemption_results_pending(
+    sim_module, monkeypatch
+):
+    """A, then B and C sent before B's acceptance; B's result precedes C's."""
+    bridge, emitted = _local_bridge(sim_module, monkeypatch)
+    bridge.exploration = MagicMock()
+    generation, first, _second = _local_executing(bridge)
+    _relay(bridge, 0.4)
+    _local_splice(bridge, _extension(2, 0.5))
+    b_response = bridge.path_client.send_goal_async.return_value
+    _local_splice(bridge, _extension(3, 0.75))
+    c_response = bridge.path_client.send_goal_async.return_value
+
+    b = _LocalHandle()
+    b_response.set_result(b)
+    assert bridge._goal_handle is b
+    preempted = SimpleNamespace(
+        status=sim_module.GoalStatus.STATUS_ABORTED, result=None
+    )
+    first.result.set_result(preempted)
+    b.result.set_result(preempted)
+    assert bridge.nav_status == "active", "B's result waits for C"
+    bridge.exploration.controller_finished.assert_not_called()
+
+    c = _LocalHandle()
+    c_response.set_result(c)
+    assert bridge._goal_handle is c
+    assert bridge.nav_status == "active"
+    assert bridge._goal_generation == generation
+    assert bridge._nav_execution_enabled is True
+    bridge.exploration.controller_finished.assert_not_called()
+    _relay(bridge, 0.4)
+    assert emitted[-1].linear.x == pytest.approx(0.4)
+    assert first.cancel_calls == b.cancel_calls == c.cancel_calls == 0
+    assert getattr(bridge, "_deferred_results", []) == []
+    assert not getattr(bridge, "_pending_splices", ())
+
+
+@pytest.mark.parametrize("stale", ["STATUS_SUCCEEDED", "STATUS_ABORTED"])
+def test_splice_stale_result_after_many_replacements_is_ignored(
+    sim_module, monkeypatch, stale
+):
+    """More replacements than any bounded cache: old results still settle."""
+    bridge, emitted = _local_bridge(sim_module, monkeypatch)
+    bridge.exploration = MagicMock()
+    generation, first, _second = _local_executing(bridge)
+    handles = [first]
+    for sequence in range(2, 12):  # ten replacements, results withheld
+        _local_splice(bridge, _extension(sequence, 0.05 * sequence))
+        handle = _LocalHandle()
+        bridge.path_client.send_goal_async.return_value.set_result(handle)
+        assert bridge._goal_handle is handle
+        handles.append(handle)
+
+    for old in handles[:-1]:
+        old.result.set_result(
+            SimpleNamespace(status=getattr(sim_module.GoalStatus, stale), result=None)
+        )
+
+    assert bridge.nav_status == "active"
+    assert bridge._goal_handle is handles[-1]
+    assert bridge._goal_generation == generation
+    bridge.exploration.controller_finished.assert_not_called()
+    _relay(bridge, 0.4)
+    assert emitted[-1].linear.x == pytest.approx(0.4)
+    # The current goal's own result still ends it.
+    handles[-1].result.set_result(
+        SimpleNamespace(status=getattr(sim_module.GoalStatus, stale), result=None)
+    )
+    assert bridge.nav_status != "active"
+    bridge.exploration.controller_finished.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    "marks, controller",
+    [
+        ((False, False), "FollowPath"),
+        ((True, False), "FollowReversePath"),
+        ((True, True), "FollowReversePath"),
+    ],
+)
+def test_only_a_path_mgg_marks_reverse_goes_to_the_controller_that_may_reverse(
+    sim_module, marks, controller
+):
+    """FollowPath never reverses (nav2_params_v2.yaml): the robot backs up
+    only where MGG says so, never on a path MGG marks forward."""
+    local = SimpleNamespace(plan=_plan(), reverse=marks)
+    goal = sim_module.RobotBridge._local_path_goal(None, local)
+    assert goal.controller_id == controller
