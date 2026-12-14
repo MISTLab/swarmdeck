@@ -57,7 +57,7 @@ def reset_minimum(mission, robot):
 def simulation_keyframe_overrides(capture_provider):
     if capture_provider != "simulation":
         return {}
-    spacing = float(os.environ.get("SWARMDECK_CSLAM_KEYFRAME_SPACING_M", "0.5"))
+    spacing = float(os.environ.get("SWARMDECK_CSLAM_KEYFRAME_SPACING_M", "1.5"))
     if not math.isfinite(spacing) or spacing <= 0:
         raise ValueError(
             "SWARMDECK_CSLAM_KEYFRAME_SPACING_M must be finite and positive"

@@ -137,7 +137,9 @@ def robot_floodlights(
 TICKS_PER_SECOND = 100
 
 # Sensor rates, as divisors of the tick rate.
-CAMERA_HZ = 5.0  # matches the adapter's JPEG preview budget
+CAMERA_HZ = float(
+    os.environ.get("SWARMDECK_CAMERA_HZ", "5.0")
+)  # matches the adapter's JPEG preview budget
 EXCHANGE_HZ = 10.0  # how often ROS sees an observation, and the /clock rate
 
 # The photorealistic camera's resolution is the single biggest render-cost dial

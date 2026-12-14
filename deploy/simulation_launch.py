@@ -78,6 +78,7 @@ ALIASES = {
     "drone_subt": "configs/1drone_subt.yaml",
     "subt_drone": "configs/5robot_subt_drone.yaml",
     "subt_fleet6": "configs/6robot_subt_drone.yaml",
+    "subt_cave": "configs/6robot_subt_cave.yaml",
     "3robot": "configs/3robot.yaml",
     "dev": "configs/3robot.yaml",
 }

@@ -8768,3 +8768,19 @@ def test_a_local_path_home_arrival_starts_landing(drone_module, sim_module, plan
         assert bridge._return_generation is None
     else:
         bridge.supervisor.route_finished.assert_not_called()
+
+
+def test_explore_auto_takeoff_when_landed(drone_module, sim_module):
+    """Starting fleet exploration on a landed drone automatically initiates
+    takeoff when space above is clear, and stays safely landed if blocked."""
+    from adapters.flight_supervisor import TAKING_OFF
+
+    bridge = make_bridge(drone_module, sim_module, state=LANDED)
+    bridge._space_above_clear = lambda inputs: True
+    bridge.prepare_operator_exploration()
+    assert bridge.supervisor.state == TAKING_OFF
+
+    blocked = make_bridge(drone_module, sim_module, state=LANDED)
+    blocked._space_above_clear = lambda inputs: False
+    blocked.prepare_operator_exploration()
+    assert blocked.supervisor.state == LANDED

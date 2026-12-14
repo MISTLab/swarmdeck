@@ -213,7 +213,60 @@ SUBT_FINALS = MeshWorld(
     scatter_targets=True,
 )
 
-MESH_WORLDS: dict[str, MeshWorld] = {w.name: w for w in (BISTRO, SUBT_FINALS)}
+# DARPA SubT Cave Circuit Practice 01: natural Type A rock caverns, branching
+# 4-way/3-way chambers, and 14 vertical shafts entered from the Cave Starting
+# Area Type B at (0, 0, 0) through the cave mouth at x = +10 m.
+SUBT_CAVE = MeshWorld(
+    name="subt_cave",
+    title="DARPA SubT Cave Circuit Practice 01",
+    env_vars=("SWARMDECK_SUBT_CAVE_DIR",),
+    candidates=(
+        REPO.parent
+        / "argos3"
+        / "src"
+        / "plugins"
+        / "simulator"
+        / "photorealism"
+        / "environments"
+        / "cave_circuit_practice_01",
+        REPO / "argos" / "assets" / "cave_circuit_practice_01",
+        Path("/app/argos3-environments/cave_circuit_practice_01"),
+    ),
+    visual_glb="cave_circuit_practice_01.glb",
+    collision_glb="cave_circuit_practice_01.collision.glb",
+    lights_file="cave_circuit_practice_01.lights.xml",
+    ibl_file=None,
+    z_offset=0.0,
+    # Importer bounds x [-53.0, 544.2], y [-395.9, 77.5], z [-76.1, 148.3] + 2 m margin.
+    arena_size="601.2,477.4,228.5",
+    arena_center="245.6,-159.2,36.1",
+    sky_color="0,0,0",
+    sky_lux=0.0,
+    sun_direction="0,0,-1",
+    sun_lux=0.0,
+    aperture=2.0,
+    shutter=0.04,
+    iso=400.0,
+    ground_material_prefix=None,
+    ground_below_z=1.0,
+    default_start_poses={
+        "robot_0": {"x": 4.0, "y": 1.0, "z": 0.15, "yaw": 0.0},
+        "robot_1": {"x": 4.0, "y": -1.0, "z": 0.15, "yaw": 0.0},
+        "robot_2": {"x": 2.0, "y": 1.0, "z": 0.15, "yaw": 0.0},
+        "robot_3": {"x": 2.0, "y": -1.0, "z": 0.15, "yaw": 0.0},
+    },
+    target_placements=(),
+    viewer_position="-3,0,3.0",
+    viewer_look_at="12,0,1.0",
+    viewer_far="300",
+    viewer_flashlight=True,
+    robot_floodlights=True,
+    scatter_targets=True,
+)
+
+MESH_WORLDS: dict[str, MeshWorld] = {
+    w.name: w for w in (BISTRO, SUBT_FINALS, SUBT_CAVE)
+}
 
 
 def world_name(cfg: dict) -> str:

@@ -268,6 +268,7 @@ def robot_nodes(
                     {
                         "depth.enabled": sim_time and not aerial,
                         "depth.frame_convention": "body",
+                        "scan_min_period_s": 0.18,
                     },
                 ],
                 remappings=tf_remaps

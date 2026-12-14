@@ -199,7 +199,7 @@ services:
       args:
         # Pinned: a moving simulator is not a baseline. Bump deliberately, and
         # only together with whatever in swarmdeck_sim needs the new commit.
-        ARGOS_REF: "${ARGOS_REF:-72948234}"
+        ARGOS_REF: "${ARGOS_REF:-2e39a386}"
     image: swarmdeck-argos:local
     depends_on:
       # `sim` only, deliberately. Both of ARGoS's sockets are bound by other
@@ -231,6 +231,7 @@ services:
       # regenerated there by photorealism/environments/import_fuel_world.py.
       # Same both-sides mount as Bistro, for the same reason.
       - ${SWARMDECK_SUBT_FINALS_DIR:-../../../argos3/src/plugins/simulator/photorealism/environments/finals_prize_round_world_01}:/app/argos3-environments/finals_prize_round_world_01:ro
+      - ${SWARMDECK_SUBT_CAVE_DIR:-../../../argos3/src/plugins/simulator/photorealism/environments/cave_circuit_practice_01}:/app/argos3-environments/cave_circuit_practice_01:ro
       - swarmdeck_runtime:/run/swarmdeck
     # A blown-out render or a diverged estimator is not fixed by restarting
     # into the same state, and a restart loop hides the log that says why.
@@ -265,7 +266,8 @@ services:
       SWARMDECK_CAMERA_RESOLUTION: "${SWARMDECK_CAMERA_RESOLUTION:-320,240}"
       # "rgb", or "none" for no camera, in trials that use neither video nor
       # detections: the planners read the lidar (configs/README-simspeed.md).
-      SWARMDECK_CAMERA_MODALITIES: "${SWARMDECK_CAMERA_MODALITIES:-rgb,depth}"
+      SWARMDECK_CAMERA_MODALITIES: "${SWARMDECK_CAMERA_MODALITIES:-rgb}"
+      SWARMDECK_CAMERA_HZ: "${SWARMDECK_CAMERA_HZ:-4}"
       SWARMDECK_ESTIMATOR_CHANNELS: "${SWARMDECK_ESTIMATOR_CHANNELS:-imu,lidar,wheels}"
       BACKEND_HOST: server
       BACKEND_PORT: "8080"
@@ -311,6 +313,7 @@ services:
       # resolved path and ARGoS must be able to open it too.
       - ${SWARMDECK_BISTRO_DIR:-../../../argos3-examples/experiments/bistro_exploration/assets}:/app/argos3-examples/experiments/bistro_exploration/assets:ro
       - ${SWARMDECK_SUBT_FINALS_DIR:-../../../argos3/src/plugins/simulator/photorealism/environments/finals_prize_round_world_01}:/app/argos3-environments/finals_prize_round_world_01:ro
+      - ${SWARMDECK_SUBT_CAVE_DIR:-../../../argos3/src/plugins/simulator/photorealism/environments/cave_circuit_practice_01}:/app/argos3-environments/cave_circuit_practice_01:ro
       - ../../sessions:/app/sessions
       - ../../configs:/app/configs:ro
       - ../../swarmdeck_ros/src:/app/swarmdeck_ros/src:ro
@@ -422,6 +425,7 @@ services:
     volumes:
       - ../../configs:/app/configs:ro
       - ../mgg:/app/deploy/mgg:ro
+      - ../../swarmdeck_ros/src/swarmdeck_sim/scenario/worlds.py:/app/swarmdeck_ros/src/swarmdeck_sim/scenario/worlds.py:ro
       - ../../adapters/drone_config.py:/app/adapters/drone_config.py:ro
       - ../../adapters/ego_route.py:/app/adapters/ego_route.py:ro
       - ../dds:/app/deploy/dds:ro
@@ -492,7 +496,7 @@ services:
       SWARMDECK_PEER_INDEX: "0"
       SWARMDECK_USE_SIM_TIME: "true"
       SWARMDECK_CAPTURE_PROVIDER: "${SWARMDECK_CAPTURE_PROVIDER:-unknown}"
-      SWARMDECK_CSLAM_KEYFRAME_SPACING_M: "${SWARMDECK_CSLAM_KEYFRAME_SPACING_M:-0.5}"
+      SWARMDECK_CSLAM_KEYFRAME_SPACING_M: "${SWARMDECK_CSLAM_KEYFRAME_SPACING_M:-1.5}"
       SWARMDECK_COLOR_FRAME_CONVENTION: body
       # Ground platforms only; BridgeDepthCapture force-disables the drone.
       # Override this environment block on any peerN to disable it per robot.

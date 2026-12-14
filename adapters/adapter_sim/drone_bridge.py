@@ -1580,13 +1580,26 @@ class DroneBridge(RobotBridge):
             del self._objectives[next(iter(self._objectives))]
 
     def prepare_operator_exploration(self) -> None:
-        """An admitted hand-back starts a fresh recovery budget at this pose."""
+        """An admitted hand-back starts a fresh recovery budget at this pose.
+        If the drone is landed when fleet exploration starts, automatically
+        initiate takeoff so it can climb and join exploration."""
         self._operator_explore_epoch = self.operator_epoch
         self._blocked_retry.progressed()
         self._blocked_restarts_failed = 0
         self._blocked_restart_failed = None
         self.supervisor._clear("exploration_blocked")
         self._end_teleop()
+        if self.supervisor.state == LANDED:
+            now = time.monotonic()
+            inputs = self._flight_inputs(now)
+            clear = self._space_above_clear(inputs)
+            self._last_landed_clear = (now, clear)
+            reason, actions = self.supervisor.takeoff(inputs, clear)
+            self._apply(actions)
+            if reason is not None:
+                self.node.get_logger().warn(
+                    f"[{self.id}] auto-takeoff on explore refused: {reason}"
+                )
 
     def exploration_refusal(self) -> str | None:
         """Preserve a return or descent before an Explore-on can cancel it.

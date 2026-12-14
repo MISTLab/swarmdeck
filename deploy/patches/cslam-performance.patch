@@ -1,0 +1,203 @@
+diff --git a/cslam/cslam/lidar_pr/scancontext_utils.py b/cslam/cslam/lidar_pr/scancontext_utils.py
+index 10a3bdb..cab435e 100644
+--- a/cslam/cslam/lidar_pr/scancontext_utils.py
++++ b/cslam/cslam/lidar_pr/scancontext_utils.py
+@@ -45,30 +45,30 @@ def ptcloud2sc(ptcloud, sc_shape, max_length):
+     num_ring = sc_shape[0]
+     num_sector = sc_shape[1]
+ 
+-    gap_ring = max_length/num_ring
+-    gap_sector = 360/num_sector
+-    
+-    enough_large = 500
+-    sc_storage = np.zeros([enough_large, num_ring, num_sector])
+-    sc_counter = np.zeros([num_ring, num_sector])
+-    
+-    num_points = ptcloud.shape[0]
+-    for pt_idx in range(num_points):
+-        point = ptcloud[pt_idx, :]
+-        if np.isnan(point[0]) or np.isnan(point[1]) or np.isnan(point[2]):
+-            # Reject spurious points
+-            continue
+-        point_height = point[2] + 2.0 # for setting ground is roughly zero 
+-        
+-        idx_ring, idx_sector = pt2rs(point, gap_ring, gap_sector, num_ring, num_sector)
+-        
+-        if sc_counter[idx_ring, idx_sector] >= enough_large:
+-            continue
+-        sc_storage[int(sc_counter[idx_ring, idx_sector]), idx_ring, idx_sector] = point_height
+-        sc_counter[idx_ring, idx_sector] = sc_counter[idx_ring, idx_sector] + 1
+-
+-    sc = np.amax(sc_storage, axis=0)
+-        
++    gap_ring = max_length / num_ring
++    gap_sector = 360.0 / num_sector
++
++    sc = np.zeros((num_ring, num_sector), dtype=np.float64)
++    if ptcloud.shape[0] == 0:
++        return sc
++
++    pts = np.asarray(ptcloud, dtype=np.float64)
++    valid = ~(np.isnan(pts[:, 0]) | np.isnan(pts[:, 1]) | np.isnan(pts[:, 2]))
++    if not valid.any():
++        return sc
++
++    pts = pts[valid]
++    x = np.where(pts[:, 0] == 0.0, 0.001, pts[:, 0])
++    y = np.where(pts[:, 1] == 0.0, 0.001, pts[:, 1])
++    heights = pts[:, 2] + 2.0  # for setting ground is roughly zero
++
++    theta = np.degrees(np.arctan2(y, x)) % 360.0
++    faraway = np.sqrt(x * x + y * y)
++
++    idx_ring = np.minimum((faraway // gap_ring).astype(np.int64), num_ring - 1)
++    idx_sector = np.clip((theta // gap_sector).astype(np.int64), 0, num_sector - 1)
++
++    np.maximum.at(sc, (idx_ring, idx_sector), heights)
+     return sc
+ 
+ 
+diff --git a/cslam/cslam/lidar_handler_node.py b/cslam/cslam/lidar_handler_node.py
+index fbbd5c8..dde4a12 100755
+--- a/cslam/cslam/lidar_handler_node.py
++++ b/cslam/cslam/lidar_handler_node.py
+@@ -209,6 +209,7 @@ class LidarHandler:
+         self.scene_keyframes_since_motion = 0
+         self.local_odom_map = {}
+         self.local_odom_path_length = {}
++        self.last_intra_closure_kf_id = None
+ 
+         if self.params["evaluation.enable_logs"]:
+             self.log_publisher = self.node.create_publisher(
+@@ -306,6 +307,9 @@ class LidarHandler:
+                 msg.keyframe0_id not in self.local_descriptors_map or
+                 msg.keyframe1_id not in self.local_descriptors_map):
+             return
++        if (self.last_intra_closure_kf_id is not None and
++                abs(msg.keyframe0_id - self.last_intra_closure_kf_id) < 3):
++            return
+         pc0 = self.local_descriptors_map[msg.keyframe0_id]
+         pc1 = self.local_descriptors_map[msg.keyframe1_id]
+         transform, success = icp_utils.compute_transform(pc0, pc1, self.params["frontend.voxel_size"], self.params["frontend.registration_min_inliers"], self.params["frontend.registration_min_overlap"])
+@@ -340,6 +344,7 @@ class LidarHandler:
+         if success:
+             out_msg.success = True
+             out_msg.transform = transform
++            self.last_intra_closure_kf_id = msg.keyframe0_id
+         else:
+             out_msg.success = False
+         self.intra_robot_loop_closure_publisher.publish(out_msg)
+@@ -419,21 +424,24 @@ class LidarHandler:
+         """
+         stamp = msg[1].header.stamp.sec + msg[1].header.stamp.nanosec * 1e-9
+         fraction = self.params["frontend.keyframe_scene_change_fraction"]
+-        signature = None
+-        if fraction > 0.0:
++
++        def _compute_signature():
++            if fraction <= 0.0:
++                return None
+             try:
+-                signature = self.scene_signature(
++                return self.scene_signature(
+                     icp_utils.ros_pointcloud_to_points(msg[0]),
+                     int(self.params["frontend.keyframe_scene_change_bins"]),
+                     self.odom_yaw(msg[1]),
+                     self.params["frontend.keyframe_scene_change_max_range_m"])
+             except Exception:
+-                signature = None
++                return None
++
+         if self.previous_odom is None:
+             self.previous_odom = msg[1]
+-            self.previous_scene_signature = signature
++            self.previous_scene_signature = _compute_signature()
+             self.previous_keyframe_stamp = stamp
+-            return True 
++            return True
+         dist = self.odom_distance_squared(self.previous_odom, msg[1])
+         # Or where it stopped short of the next one: a robot halted at a bend
+         # less than the spacing past its last keyframe never mapped the view
+@@ -442,7 +450,7 @@ class LidarHandler:
+                    and stamp - self.previous_keyframe_stamp >= 3.0 and dist > 0.05**2)
+         if settled or dist > self.params["frontend.keyframe_generation_ratio_distance"]**2:
+             self.previous_odom = msg[1]
+-            self.previous_scene_signature = signature
++            self.previous_scene_signature = _compute_signature()
+             self.previous_keyframe_stamp = stamp
+             self.scene_keyframes_since_motion = 0
+             return True
+@@ -452,21 +460,22 @@ class LidarHandler:
+         # A parked robot earns a bounded number of these until it moves
+         # again: every keyframe rebuilds the planner product, and a scene
+         # that keeps changing is other robots driving past, not new ground.
+-        if (signature is not None
++        if (fraction > 0.0
+                 and self.previous_keyframe_stamp is not None
+                 and self.scene_keyframes_since_motion <
+                 int(self.params["frontend.keyframe_scene_change_max_stationary"])
+                 and stamp - self.previous_keyframe_stamp >=
+-                self.params["frontend.keyframe_scene_change_min_period_s"]
+-                and self.scene_changed(
++                self.params["frontend.keyframe_scene_change_min_period_s"]):
++            signature = _compute_signature()
++            if (signature is not None and self.scene_changed(
+                     self.previous_scene_signature, signature,
+                     self.params["frontend.keyframe_scene_change_range_m"],
+                     fraction)):
+-            self.previous_odom = msg[1]
+-            self.previous_scene_signature = signature
+-            self.previous_keyframe_stamp = stamp
+-            self.scene_keyframes_since_motion += 1
+-            return True
++                self.previous_odom = msg[1]
++                self.previous_scene_signature = signature
++                self.previous_keyframe_stamp = stamp
++                self.scene_keyframes_since_motion += 1
++                return True
+         return False
+ 
+     def process_new_sensor_data(self):
+diff --git a/cslam/cslam/lidar_pr/icp_utils.py b/cslam/cslam/lidar_pr/icp_utils.py
+index 4033d0e..1137d21 100644
+--- a/cslam/cslam/lidar_pr/icp_utils.py
++++ b/cslam/cslam/lidar_pr/icp_utils.py
+@@ -8,6 +8,7 @@ import numpy as np
+ import teaserpp_python
+ import open3d
+ from scipy.spatial import cKDTree
++from collections import OrderedDict
+ import rclpy
+ 
+ FIELDS_XYZ = [
+@@ -23,7 +24,17 @@ def pcd2xyz(pcd):
+     return np.asarray(pcd.points).T
+ 
+ 
++_FPFH_CACHE = OrderedDict()
++_FPFH_CACHE_MAX = 128
++
++
+ def extract_fpfh(pcd, voxel_size):
++    key = (id(pcd), len(pcd.points), float(voxel_size))
++    cached = _FPFH_CACHE.get(key)
++    if cached is not None and cached[0] is pcd:
++        _FPFH_CACHE.move_to_end(key)
++        return cached[1]
++
+     radius_normal = voxel_size * 2
+     pcd.estimate_normals(
+         open3d.geometry.KDTreeSearchParamHybrid(radius=radius_normal,
+@@ -34,7 +45,11 @@ def extract_fpfh(pcd, voxel_size):
+         pcd,
+         open3d.geometry.KDTreeSearchParamHybrid(radius=radius_feature,
+                                                 max_nn=100))
+-    return np.array(fpfh.data).T
++    result = np.array(fpfh.data).T
++    _FPFH_CACHE[key] = (pcd, result)
++    if len(_FPFH_CACHE) > _FPFH_CACHE_MAX:
++        _FPFH_CACHE.popitem(last=False)
++    return result
+ 
+ 
+ def find_knn_cpu(feat0, feat1, knn=1, return_distance=False):

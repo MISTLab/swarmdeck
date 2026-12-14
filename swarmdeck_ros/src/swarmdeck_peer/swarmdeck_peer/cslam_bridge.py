@@ -35,7 +35,7 @@ from rclpy.qos import (
     qos_profile_sensor_data,
 )
 from nav_msgs.msg import Odometry
-from sensor_msgs.msg import CameraInfo, Image, PointCloud2
+from sensor_msgs.msg import CameraInfo, Image, PointCloud2, PointField
 from sensor_msgs_py import point_cloud2
 from std_msgs.msg import Header, String
 from tf2_ros import Buffer, TransformListener, TransformException
@@ -107,6 +107,35 @@ from autonomy.product_authority import (
 from autonomy.replication import ReplicaClient
 
 DEFAULT_STORED_RAW_CAPTURE_POINTS = 4_096
+
+_STOCK_CREATE_CLOUD_XYZ32 = point_cloud2.create_cloud_xyz32
+_XYZ32_FIELDS = None
+
+
+def _create_cloud_xyz32_fast(header: Header, xyz: np.ndarray) -> PointCloud2:
+    """Vectorized equivalent of sensor_msgs_py.point_cloud2.create_cloud_xyz32."""
+    global _XYZ32_FIELDS
+    if _XYZ32_FIELDS is None:
+        _XYZ32_FIELDS = (
+            PointField(name="x", offset=0, datatype=PointField.FLOAT32, count=1),
+            PointField(name="y", offset=4, datatype=PointField.FLOAT32, count=1),
+            PointField(name="z", offset=8, datatype=PointField.FLOAT32, count=1),
+        )
+    pts = np.ascontiguousarray(xyz, dtype="<f4").reshape(-1, 3)
+    n = int(pts.shape[0])
+    msg = PointCloud2()
+    msg.header = header
+    msg.height = 1
+    msg.width = n
+    msg.fields = list(_XYZ32_FIELDS)
+    msg.is_bigendian = False
+    msg.point_step = 12
+    msg.row_step = 12 * n
+    msg.is_dense = True
+    msg.data = pts.tobytes()
+    return msg
+
+
 MAX_RAW_CAPTURE_CACHE_BYTES = 32 * 1024 * 1024
 MAX_RAW_CAPTURE_RECORDS = 32
 MAX_RGBD_RECORDS = 8
@@ -859,6 +888,8 @@ class Bridge(Node):
         self._product_memo = {}
         # status.json is only rewritten when its content actually changes.
         self._last_status_json = None
+        self._last_status_at = 0.0
+        self._last_status_revision = None
         # Publishes the cached authority on its own thread, never the main
         # executor `_snapshot` runs on; see `AuthorityHeartbeatPublisher`.
         # `_authority_send_lock` guards `_authority_closed` and every
@@ -1287,7 +1318,10 @@ class Bridge(Node):
                 return
             xyz = self.peer_mask.apply(xyz, stamp_ns)
         header = Header(stamp=cloud.header.stamp, frame_id=self.base)
-        out = point_cloud2.create_cloud_xyz32(header, xyz)
+        if point_cloud2.create_cloud_xyz32 is _STOCK_CREATE_CLOUD_XYZ32:
+            out = _create_cloud_xyz32_fast(header, xyz)
+        else:
+            out = point_cloud2.create_cloud_xyz32(header, xyz)
         odom = Odometry()
         odom.header = Header(stamp=cloud.header.stamp, frame_id=self.odom_frame)
         odom.child_frame_id = self.base
@@ -1908,6 +1942,16 @@ class Bridge(Node):
                     closure_history.total,
                 )
         self._authority_heartbeat.update(message, fresh_at=self.authority_fresh_at)
+        last_status_at = getattr(self, "_last_status_at", 0.0)
+        last_status_revision = getattr(self, "_last_status_revision", None)
+        if (
+            self._last_status_json is not None
+            and self.core.revision == last_status_revision
+            and (now - last_status_at) < 1.0
+        ):
+            return
+        self._last_status_at = now
+        self._last_status_revision = self.core.revision
         status = {
             "robot_id": self.robot,
             "mission_id": self.core.mission_id,
