@@ -522,12 +522,13 @@
 
     const robots = robotsOnMap();
     const getGroundZ = (x: number, y: number) => (scene ? scene.terrain.getGroundZ(x, y) : 0.0);
+    const sampleGroundZ = (x: number, y: number) => scene?.terrain.sampleGroundZ(x, y);
 
     scene.robotManager.update(robots, {
       showSensors,
       showLabels,
       time,
-      getGroundZ,
+      getGroundZ: sampleGroundZ,
       sourceIdentity: tacticalReplica
         ? `${tacticalReplica.scope}\u0000${tacticalReplica.scope === 'robot' ? tacticalReplica.robotId : ''}\u0000${tacticalReplica.sessionId}\u0000${tacticalReplica.componentId}\u0000${replicaCloud?.frameKey ?? ''}`
         : `live\u0000${mapStore.viewMode}\u0000${mapStore.viewRobot ?? 'world'}`,

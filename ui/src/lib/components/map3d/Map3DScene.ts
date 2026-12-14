@@ -258,7 +258,11 @@ export class Map3DScene {
     if (!targets.length) return;
     const avgX = targets.reduce((sum, r) => sum + r.pose.x, 0) / targets.length;
     const avgY = targets.reduce((sum, r) => sum + r.pose.y, 0) / targets.length;
-    this.target.set(avgX, avgY, 0.4);
+    const zTargets = targets.filter((r) => r.pose.z !== undefined && Number.isFinite(r.pose.z));
+    const avgZ = zTargets.length
+      ? zTargets.reduce((sum, r) => sum + r.pose.z!, 0) / zTargets.length
+      : 0.4;
+    this.target.set(avgX, avgY, avgZ);
     this.updateCamera();
   }
 

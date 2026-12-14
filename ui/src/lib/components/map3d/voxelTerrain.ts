@@ -50,7 +50,8 @@ export class VoxelTerrain {
         const hit = raycaster.intersectObjects(shown, false).find((h) => this.ceilingClipPlane.distanceToPoint(h.point) >= -1e-6);
         return hit ? hit.point.clone() : null;
     }
-    getGroundZ(x: number, y: number) { const k = `${Math.floor(x / 0.5)},${Math.floor(y / 0.5)}`, values = this.ground.get(k); return values?.size ? Math.min(...values.values()) : 0; }
+    sampleGroundZ(x: number, y: number): number | undefined { const k = `${Math.floor(x / 0.5)},${Math.floor(y / 0.5)}`, values = this.ground.get(k); return values?.size ? Math.min(...values.values()) : undefined; }
+    getGroundZ(x: number, y: number) { return this.sampleGroundZ(x, y) ?? 0; }
     private remove(key: string) {
         const t = this.tiles.get(key);
         if (!t)

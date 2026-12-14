@@ -215,15 +215,13 @@ export class Map3DLayers {
         }
 
         const goalZ = mapFrameZ(goal, getGroundZ);
-        // Robot pose Z may name the base/navigation origin rather than contact
-        // ground. Keep this non-planner guide attached to the rendered surface.
-        const robotGroundZ = getGroundZ?.(robot.pose.x, robot.pose.y) ?? 0;
+        const robotZ = mapFrameZ(robot.pose, getGroundZ);
         marker.beacon.position.set(goal.x, goal.y, goalZ);
         marker.outerRing.rotation.z = time * 2;
         marker.innerRing.rotation.z = -time * 3;
 
         const positions = marker.line.geometry.getAttribute('position') as THREE.BufferAttribute;
-        positions.setXYZ(0, robot.pose.x, robot.pose.y, robotGroundZ + 0.025);
+        positions.setXYZ(0, robot.pose.x, robot.pose.y, robotZ + 0.025);
         positions.setXYZ(1, goal.x, goal.y, goalZ);
         positions.needsUpdate = true;
         marker.line.geometry.computeBoundingSphere();

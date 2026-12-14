@@ -44,7 +44,7 @@ export class Robot3DManager {
       showSensors: boolean;
       showLabels: boolean;
       time: number;
-      getGroundZ?: (x: number, y: number) => number;
+      getGroundZ?: (x: number, y: number) => number | undefined;
       markerScale?: (position: THREE.Vector3, selected: boolean) => number;
       sourceIdentity?: string;
     }
@@ -72,10 +72,9 @@ export class Robot3DManager {
       const isSelected = fleet.isSelected(robot.robot_id);
       if (isSelected) this.animating = true;
 
-      // Position in world coordinates: x, y, floor clearance
-      // Snaps to real terrain or cave ground elevation if available
-      const groundZ = options.getGroundZ ? options.getGroundZ(robot.pose.x, robot.pose.y) : 0.0;
-      // A drone is drawn at its own height, with a line down to the ground.
+      // Position in world coordinates: use the robot's 3D pose Z when finite,
+      // falling back to sampled terrain elevation only when Z is absent.
+      const groundZ = options.getGroundZ ? options.getGroundZ(robot.pose.x, robot.pose.y) : undefined;
       const heights = markerHeights(robot.pose.z, groundZ, Boolean(robot.flight));
       entry.group.position.set(robot.pose.x, robot.pose.y, heights.bodyZ);
       this.updateShadowLine(entry, heights);
