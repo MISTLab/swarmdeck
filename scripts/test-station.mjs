@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import { connect } from '../ui/src/lib/stores/station.ts';
 import { record, selection, setRecorder } from '../ui/src/lib/stores/ideas.ts';
-import { verify } from './ideas-review.mjs';
+import { recover, verify } from './ideas-review.mjs';
 
 const root = await mkdtemp(join(tmpdir(),'ideas-'));
 const dashboard = 'http://localhost:5173';
@@ -88,6 +88,9 @@ try {
   assert.ok(csv.csv.includes('goal_toggle,0,1,0,0'));
   assert.ok(csv.csv.includes('goal_request_2d,0,0,1,0'));
   const log=verify(JSON.stringify(result));
+  const snapshot=verify(recover(join(root,trial.id)),{allowSnapshot:true});
+  assert.deepEqual(snapshot.events,log.events);
+  assert.equal(snapshot.discardedBytes,0);
   assert.deepEqual(log.events.map(e=>e.kind),['start','selection','robot_switch','goal_toggle','goal_request_2d','detection_review','marker','experimenter_confirmed','stop']);
   assert.equal(log.id,trial.id);
   assert.equal(log.result.score,5);
