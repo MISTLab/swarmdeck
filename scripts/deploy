@@ -168,7 +168,12 @@ write_overrides() {
       case "$value" in
         *$'\n'*|*$'\r'*) die "$key contains a newline" ;;
       esac
-      printf '%s=%s\n' "$key" "$value"
+      if [[ "$value" == *\"* ]]; then
+        [[ "$value" != *\'* ]] || die "$key contains both single and double quotes"
+        printf "%s='%s'\n" "$key" "$value"
+      else
+        printf '%s=%s\n' "$key" "$value"
+      fi
     done
   } >"$tmp"
 

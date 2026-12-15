@@ -189,7 +189,7 @@ services:
       - -p
       - odom_topic:=/laser_odometry
       - -p
-      - parent_frame:=map
+      - navigation_frame:=map
       - -p
       - child_frame:=aslan_base_link
       - -p

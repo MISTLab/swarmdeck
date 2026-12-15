@@ -44,7 +44,7 @@ COPY deploy/docker/build-mgg-msgs.sh /tmp/build-mgg-msgs.sh
 RUN bash /tmp/build-mgg-msgs.sh "$MGG_REV"
 ENV AMENT_PREFIX_PATH="/opt/swarmdeck-mgg-msgs:${AMENT_PREFIX_PATH}" \
     LD_LIBRARY_PATH="/opt/swarmdeck-mgg-msgs/lib:${LD_LIBRARY_PATH}" \
-    PYTHONPATH="/opt/swarmdeck-mgg-msgs/lib/python3.10/site-packages:${PYTHONPATH}"
+    PYTHONPATH="/opt/swarmdeck-mgg-msgs/local/lib/python3.10/dist-packages:/opt/swarmdeck-mgg-msgs/lib/python3.10/site-packages:${PYTHONPATH}"
 
 WORKDIR /app
 COPY adapters /app/adapters
