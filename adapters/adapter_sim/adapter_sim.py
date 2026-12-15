@@ -156,6 +156,15 @@ def detection_period_s(config_rates: dict, environ: dict | None = None) -> float
     return max(0.05, period)
 
 
+def detection_schedule_epoch(
+    now_s: float, period_s: float, slot: int, fleet_size: int
+) -> float:
+    """Stagger each robot's first inference across one fleet-wide period."""
+    size = max(1, fleet_size)
+    phase = min(max(0, slot), size - 1) / size
+    return now_s - period_s * (1.0 - phase)
+
+
 # Camera goals without a detector. The simulator renders depth only for a
 # subscriber, so the depth subscriptions exist only while an operator has
 # camera goal mode armed on this robot (or a click is being projected), and at
@@ -2430,6 +2439,22 @@ def build_bridges(
                 **thresholds[platform],
             )
         )
+    # Every adapter receives its first camera frame at about the same time.
+    # Without a phase offset the fleet sends a synchronized inference burst,
+    # which the single CPU detector rejects as `inference busy` even when the
+    # average request rate is within its measured throughput.
+    schedule_epoch = time.monotonic()
+    for slot, bridge in enumerate(bridges):
+        period = getattr(bridge, "_detection_period_s", None)
+        if getattr(bridge, "_detector", None) is not None and isinstance(
+            period, (int, float)
+        ):
+            bridge._last_detection_at = detection_schedule_epoch(
+                schedule_epoch,
+                period,
+                slot,
+                len(bridges),
+            )
     return bridges
 
 
