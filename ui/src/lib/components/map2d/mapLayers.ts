@@ -338,7 +338,9 @@ export function drawNetworkHeatmap(
   // Global map mode: render network heatmaps for all active robots
   for (const layer of mapStore.networkLayers) {
     if (!fleet.isEnabled(layer.robotId)) continue;
-    const tf = overlayFrameOnGlobalGrid(layer.robotId, mapStore.info?.transforms);
+    const tf =
+      overlayFrameOnGlobalGrid(layer.robotId, mapStore.info?.transforms) ??
+      fleet.get(layer.robotId)?.navigation_transform;
     const width =
       (layer.info.width * layer.info.resolution / (mapStore.info?.resolution ?? 1)) * view.scale;
     const height =

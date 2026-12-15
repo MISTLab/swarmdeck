@@ -11,6 +11,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse
 
 
+from ..config.settings import comms_settings_payload
 from . import state
 
 
@@ -59,6 +60,7 @@ async def put_settings(request: Request) -> dict[str, Any]:
     state.events.log("settings_update", {"settings": settings})
     message = {"type": "settings_state", "settings": settings}
     await state.broadcast(message)
+    await state.registry.broadcast_control(comms_settings_payload(settings))
     for detection in revised:
         await state.broadcast({"type": "detection", "detection": detection})
     await state.broadcast_review()

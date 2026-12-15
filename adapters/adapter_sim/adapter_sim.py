@@ -61,9 +61,19 @@ from adapters.runtime import (
 )
 from adapters.session import run_adapter_session
 from adapters.exploration_telemetry import emit_event
+from adapters.comms_recovery import (
+    CommsRecoveryMachine,
+    HoldForLink,
+    HoldForTransfer,
+    NavigateToPose,
+    ResumeExplore,
+    ReturnHome,
+)
 from adapters.mesh_transport import (
+    COMMS_MODE_TOPIC,
     CONNECTIVITY_TOPIC,
     PeerTransport,
+    REPLICATION_STATUS_TOPIC_TEMPLATE,
     reject_json_constant,
     validate_new_snapshot,
 )
@@ -302,8 +312,25 @@ class RobotBridge(
         # snapshot: the robot's network state is its mesh route to the base
         # station (_network_quality), not a ping.
         self._mesh_connectivity: tuple[dict, float] | None = None
+        self._comms_perfect_debug: bool = False
+        self._comms_mode_published: bool | None = None
+        self._comms_recovery = CommsRecoveryMachine()
+        self._comms_recovery_generation: int | None = None
+        self._comms_recovery_dispatching: bool = False
+        self._telemetry_sent_since_reconnect: bool = False
+        self._replication_status: dict | None = None
         node.create_subscription(
             String, CONNECTIVITY_TOPIC, self._on_mesh_connectivity, 1
+        )
+        latched_qos = self._latched_qos()
+        self._comms_mode_pub = node.create_publisher(
+            String, COMMS_MODE_TOPIC, latched_qos
+        )
+        node.create_subscription(
+            String,
+            REPLICATION_STATUS_TOPIC_TEMPLATE.format(robot_id=robot_id),
+            self._on_replication_status,
+            latched_qos,
         )
         self.navigation_frame = f"{robot_id}/odom"
         self.http_url = http_url
@@ -464,6 +491,25 @@ class RobotBridge(
         # websocket state loop, using the same 20 Hz ROS watchdog as hardware.
         self._watchdog_timer = node.create_timer(0.05, self._watchdogs)
 
+    @staticmethod
+    def _latched_qos():
+        try:
+            from rclpy.qos import (
+                QoSDurabilityPolicy,
+                QoSHistoryPolicy,
+                QoSProfile,
+                QoSReliabilityPolicy,
+            )
+
+            return QoSProfile(
+                history=QoSHistoryPolicy.KEEP_LAST,
+                depth=1,
+                reliability=QoSReliabilityPolicy.RELIABLE,
+                durability=QoSDurabilityPolicy.TRANSIENT_LOCAL,
+            )
+        except Exception:
+            return 1
+
     def _on_mesh_connectivity(self, msg) -> None:
         """Adopt a newer version 1 snapshot. A malformed one, an older epoch
         or a tick that does not advance is ignored, so the snapshot in force
@@ -477,6 +523,230 @@ class RobotBridge(
             return
         self._mesh_connectivity = (snapshot, time.monotonic())
 
+    def _on_replication_status(self, msg) -> None:
+        try:
+            payload = json.loads(msg.data, parse_constant=reject_json_constant)
+        except (TypeError, ValueError):
+            return
+        if isinstance(payload, dict):
+            self._replication_status = payload
+
+    def _publish_comms_mode(self, perfect: bool) -> None:
+        if getattr(self, "_comms_mode_published", None) is perfect:
+            return
+        self._comms_mode_published = perfect
+        pub = getattr(self, "_comms_mode_pub", None)
+        if pub is None:
+            return
+        try:
+            pub.publish(String(data=json.dumps({"perfect_comms": perfect})))
+        except Exception:
+            pass
+
+    def apply_comms_settings(self, settings: dict) -> None:
+        if not isinstance(settings, dict):
+            return
+        current_perfect = getattr(self, "_comms_perfect_debug", False)
+        perfect = (
+            bool(settings["comms_perfect_debug"])
+            if "comms_perfect_debug" in settings
+            else current_perfect
+        )
+        self._comms_perfect_debug = perfect
+        self._publish_comms_mode(perfect)
+        explore_s = settings.get("comms_disconnect_explore_s")
+        wait_s = settings.get("comms_reconnect_wait_s")
+        try:
+            explore_val = float(explore_s) if explore_s is not None else None
+        except (TypeError, ValueError):
+            explore_val = None
+        try:
+            wait_val = float(wait_s) if wait_s is not None else None
+        except (TypeError, ValueError):
+            wait_val = None
+        recovery = getattr(self, "_comms_recovery", None)
+        if recovery is None:
+            return
+        actions = recovery.configure(
+            disconnect_explore_s=explore_val,
+            reconnect_wait_s=wait_val,
+            perfect_comms=perfect,
+        )
+        if actions:
+            self._execute_comms_recovery_actions(actions)
+
+    def ground_station_connected(self) -> bool:
+        cfg = getattr(self, "cfg", None) or {}
+        if cfg.get("network_iface") != "mesh" or getattr(
+            self, "_comms_perfect_debug", False
+        ):
+            return True
+        if getattr(self, "_mesh_connectivity", None) is None:
+            return True
+        return bool(self._network_quality("mesh").get("connected_to_base"))
+
+    def note_ground_telemetry_sent(self) -> None:
+        self._telemetry_sent_since_reconnect = True
+
+    def _data_synced(self) -> bool:
+        if not getattr(self, "_telemetry_sent_since_reconnect", False):
+            return False
+        if getattr(self, "_pending_detection_batches", 0) > 0:
+            return False
+        rep = getattr(self, "_replication_status", None)
+        if isinstance(rep, dict):
+            try:
+                if int(rep.get("replicated_revision", 0)) < int(rep.get("revision", 0)):
+                    return False
+            except (TypeError, ValueError):
+                pass
+        return True
+
+    def _comms_clock(self) -> float:
+        sim_s = ros_clock_seconds(self.node)
+        if sim_s is not None and sim_s > 0.0:
+            return sim_s
+        return time.monotonic()
+
+    def comms_recovery_status(self) -> dict | None:
+        recovery = getattr(self, "_comms_recovery", None)
+        if recovery is None:
+            return None
+        return recovery.status(self._comms_clock())
+
+    def _comms_recovery_can_act(self) -> bool:
+        return True
+
+    def note_operator_command(self, kind=None, starts_exploring=False) -> None:
+        recovery = getattr(self, "_comms_recovery", None)
+        if recovery is not None:
+            recovery.cancel_for_operator()
+        self._comms_recovery_generation = None
+
+    def _comms_recovery_nav_status(self) -> str:
+        if getattr(self, "_comms_recovery_dispatching", False):
+            return "active"
+        gen = getattr(self, "_comms_recovery_generation", None)
+        if gen is None:
+            return "idle"
+        if gen != self._goal_generation:
+            recovery = getattr(self, "_comms_recovery", None)
+            if recovery is not None:
+                recovery.cancel_for_operator()
+            self._comms_recovery_generation = None
+            return "idle"
+        planner = getattr(self, "objective_planner", None)
+        if getattr(planner, "_planning_generation", None) == gen:
+            return "active"
+        return self.nav_status
+
+    def comms_recovery_tick(self) -> None:
+        recovery = getattr(self, "_comms_recovery", None)
+        cfg = getattr(self, "cfg", None) or {}
+        if recovery is None or cfg.get("network_iface") != "mesh":
+            return
+        can_act = self._comms_recovery_can_act()
+        exploration = getattr(self, "exploration", None)
+        exploring = bool(exploration is not None and exploration.active)
+        pose = self.map_pose()
+        if isinstance(pose, dict):
+            pose = {**pose, "frame_id": self.navigation_frame.lstrip("/")}
+        is_idle = (
+            (not exploring)
+            and (self.nav_status != "active")
+            and (self.mode not in ("teleop", "recover", "estop"))
+        )
+        actions = recovery.tick(
+            self._comms_clock(),
+            connected=self.ground_station_connected(),
+            exploring=exploring,
+            pose=pose,
+            nav_status=self._comms_recovery_nav_status(),
+            data_synced=self._data_synced(),
+            can_record_pose=can_act,
+            can_act=can_act,
+            is_idle=is_idle,
+        )
+        if actions:
+            self._execute_comms_recovery_actions(actions)
+
+    def _dispatch_comms_objective(self, objective: str, goal: dict | None) -> None:
+        planner = getattr(self, "objective_planner", None)
+        exploration = getattr(self, "exploration", None)
+        if planner is None:
+            return
+        with self._goal_lock:
+            if exploration is not None and exploration.active:
+                exploration.stop(cancel_navigation=False)
+            claim = planner.claim_objective(objective, goal)
+            self._comms_recovery_generation = claim.generation
+            self._comms_recovery_dispatching = True
+
+        def run():
+            try:
+                planner.execute_claimed(claim)
+            except Exception as exc:
+                self.node.get_logger().warn(
+                    f"[{self.id}] comms recovery {objective} failed: {exc}"
+                )
+            finally:
+                self._comms_recovery_dispatching = False
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _execute_comms_recovery_actions(self, actions) -> None:
+        exploration = getattr(self, "exploration", None)
+        for action in actions:
+            if isinstance(action, NavigateToPose):
+                self.node.get_logger().info(
+                    f"[{self.id}] comms recovery: returning to last connected point "
+                    f"({action.pose['x']:.1f}, {action.pose['y']:.1f})"
+                )
+                self._dispatch_comms_objective("navigate", action.pose)
+            elif isinstance(action, ReturnHome):
+                self.node.get_logger().info(
+                    f"[{self.id}] comms recovery: returning home until reconnected"
+                )
+                self._dispatch_comms_objective("return_home", None)
+            elif isinstance(action, HoldForLink):
+                self.node.get_logger().info(
+                    f"[{self.id}] comms recovery: waiting at last connected point for link"
+                )
+                with self._goal_lock:
+                    if exploration is not None and exploration.active:
+                        exploration.stop(cancel_navigation=False)
+                    self._comms_recovery_generation = None
+                self.cancel_goal()
+            elif isinstance(action, HoldForTransfer):
+                self.node.get_logger().info(
+                    f"[{self.id}] comms recovery: reconnected, transferring buffered data"
+                )
+                with self._goal_lock:
+                    if exploration is not None and exploration.active:
+                        exploration.stop(cancel_navigation=False)
+                    self._comms_recovery_generation = None
+                    self._telemetry_sent_since_reconnect = False
+                self.cancel_goal()
+            elif isinstance(action, ResumeExplore):
+                self.node.get_logger().info(
+                    f"[{self.id}] comms recovery: data synced, resuming exploration"
+                )
+                self._comms_recovery_generation = None
+                if exploration is not None and not exploration.active:
+                    with self._goal_lock:
+                        refusal = getattr(self, "exploration_refusal", None)
+                        reason = refusal() if callable(refusal) else None
+                        if reason is not None:
+                            self.node.get_logger().warn(
+                                f"[{self.id}] comms recovery resume refused: {reason}"
+                            )
+                        else:
+                            err = exploration.start()
+                            if isinstance(err, str):
+                                self.node.get_logger().warn(
+                                    f"[{self.id}] comms recovery explore start failed: {err}"
+                                )
+
     def _network_quality(self, iface: str):
         if iface != "mesh":
             return super()._network_quality(iface)
@@ -487,6 +757,7 @@ class RobotBridge(
             self.node.get_clock().now().nanoseconds / 1e9,
             time.monotonic(),
             received_wall_s,
+            perfect_override=getattr(self, "_comms_perfect_debug", False),
         )
 
     def _on_odom(self, msg: Odometry) -> None:
@@ -2132,6 +2403,7 @@ class RobotBridge(
 
     def session_state_tick(self) -> None:
         self.tilt_retreat_tick()
+        self.comms_recovery_tick()
 
     def route_progress_watchdog(self) -> bool:
         """Cancel a FollowPath goal whose progress along the route stalled."""

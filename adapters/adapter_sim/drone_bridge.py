@@ -3698,9 +3698,14 @@ class DroneBridge(RobotBridge):
         operator-takeover epoch, which ends any automatic blocked-exploration
         hold or restart. `starts_exploring`: the operator asks for exploring
         (an automatic start's exploration is then left running for them)."""
+        super().note_operator_command(kind, starts_exploring)
         epoch = next(self._operator_epochs)
         self._operator_explore_epoch = epoch if starts_exploring else None
         self.operator_epoch = epoch
+
+    def _comms_recovery_can_act(self) -> bool:
+        """FlightSupervisor takeoff/landing/battery-return always takes precedence."""
+        return self.supervisor.state == FLYING
 
     def stop(self) -> None:
         """Hover in place (never cut the motors). An operator's."""

@@ -59,6 +59,5 @@ simulation:
   realtime_factor: 1.0
   parked_lidar_rate: 2
   mesh:
-    range: unlimited
-    cap_bandwidth: false
+    range_m: 400
     base_station: {position: [-4.0, 0.0, 0.15]}

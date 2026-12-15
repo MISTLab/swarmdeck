@@ -127,3 +127,17 @@ def test_network_grid_accepts_mesh_quality_unchanged():
     assert first == 10
     assert grid.integrate(0.0, 0.0, missing["quality_pct"])
     assert int(grid.quality_grid()[gy, gx]) < first
+
+
+def test_gui_snapshot_includes_initial_network_heatmaps(monkeypatch):
+    from swarmdeck_server.api import gui_socket, state
+
+    service = MapService(size_m=8.0)
+    monkeypatch.setattr(state, "map_service", service)
+    assert not any(m.get("type") == "network_patch" for m in gui_socket.gui_snapshot())
+
+    service.ingest_network_sample("robot_0", 1.0, 2.0, 88.0)
+    patches = [m for m in gui_socket.gui_snapshot() if m.get("type") == "network_patch"]
+    assert len(patches) == 1
+    assert patches[0]["robot_id"] == "robot_0"
+    assert patches[0]["w"] == patches[0]["width"]

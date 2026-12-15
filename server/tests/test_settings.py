@@ -329,3 +329,55 @@ def test_single_detection_settings_defaults_and_validation(tmp_path):
     assert saved["detection_single_name"] == "False positive target"
     assert saved["detection_single_color"] == "#ff0000"
     assert saved["detection_cross_class_merge"] is False
+
+
+def test_comms_settings_defaults_validation_and_payload(tmp_path):
+    from swarmdeck_server.config.settings import comms_settings_payload
+
+    store = SettingsStore(tmp_path / "settings.json")
+    default = store.load()
+    assert default["comms_perfect_debug"] is False
+    assert default["comms_disconnect_explore_s"] == 30
+    assert default["comms_reconnect_wait_s"] == 20
+
+    saved = store.save(
+        {
+            "comms_perfect_debug": True,
+            "comms_disconnect_explore_s": -5,
+            "comms_reconnect_wait_s": 99999,
+        }
+    )
+    assert saved["comms_perfect_debug"] is True
+    assert saved["comms_disconnect_explore_s"] == 0
+    assert saved["comms_reconnect_wait_s"] == 3600
+
+    payload = comms_settings_payload(saved)
+    assert payload == {
+        "type": "comms_settings",
+        "comms_perfect_debug": True,
+        "comms_disconnect_explore_s": 0,
+        "comms_reconnect_wait_s": 3600,
+    }
+
+
+def test_registry_broadcast_control_sends_to_connected_adapters():
+    import asyncio
+    from swarmdeck_server.fleet.registry import Registry
+
+    class FakeSink:
+        def __init__(self, fail: bool = False):
+            self.fail = fail
+            self.sent = []
+
+        async def send_json(self, msg):
+            if self.fail:
+                raise RuntimeError("socket closed")
+            self.sent.append(msg)
+
+    reg = Registry()
+    s0, s1 = FakeSink(), FakeSink(fail=True)
+    reg.hello({"robot_id": "robot_0"}, s0)
+    reg.hello({"robot_id": "robot_1"}, s1)
+    msg = {"type": "comms_settings", "comms_perfect_debug": True}
+    asyncio.run(reg.broadcast_control(msg))
+    assert s0.sent == [msg]

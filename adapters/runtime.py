@@ -478,6 +478,9 @@ class AdapterDetectionMixin:
                 self._detector.class_floors = settings.get(
                     "detection_capture_floors"
                 ) or settings.get("detection_class_floors")
+            apply_comms = getattr(self, "apply_comms_settings", None)
+            if callable(apply_comms):
+                apply_comms(settings)
         except Exception as exc:
             self._log_warning(f"[{self.id}] settings refresh failed: {exc}")
 
@@ -887,6 +890,9 @@ class AdapterTelemetryMixin:
         network_iface = str(self.cfg.get("network_iface", ""))
         if network_iface:
             state["network"] = self._network_quality(network_iface)
+        comms_status = getattr(self, "comms_recovery_status", None)
+        if callable(comms_status):
+            state["comms_recovery"] = comms_status()
         return state
 
 

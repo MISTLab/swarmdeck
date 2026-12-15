@@ -104,6 +104,15 @@ from autonomy.product_authority import (
     read_published_product,
     read_worker_status,
 )
+from autonomy.mesh_link import (
+    COMMS_MODE_TOPIC,
+    CONNECTIVITY_TOPIC,
+    REPLICATION_STATUS_TOPIC_TEMPLATE,
+    is_connected_to_base,
+    parse_comms_mode,
+    reject_json_constant,
+    validate_connectivity_snapshot,
+)
 from autonomy.replication import ReplicaClient
 
 DEFAULT_STORED_RAW_CAPTURE_POINTS = 4_096
@@ -861,6 +870,31 @@ class Bridge(Node):
             self, PRODUCT_SNAPSHOT_PERIOD_S, self.snapshot
         )
         self.replica_error, self.acked_revision = "", -1
+        self._mesh_comms_gated = bool(
+            os.environ.get("SWARMDECK_MESH") == "1" or p.get("swarmdeck.mesh_topics")
+        )
+        self._mesh_lock = Lock()
+        self._mesh_connectivity = None
+        self._perfect_comms = False
+        self._replicate_wake = Event()
+        self._last_replication_status_json = ""
+        latched_qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        self._replication_status_pub = self.create_publisher(
+            String,
+            REPLICATION_STATUS_TOPIC_TEMPLATE.format(robot_id=self.robot),
+            latched_qos,
+        )
+        if self._mesh_comms_gated:
+            self.create_subscription(
+                String, CONNECTIVITY_TOPIC, self._on_mesh_connectivity, 1
+            )
+            self.create_subscription(
+                String, COMMS_MODE_TOPIC, self._on_comms_mode, latched_qos
+            )
         self.worker = None
         if p["server_url"]:
             self.client = ReplicaClient(p["server_url"])
@@ -1078,6 +1112,7 @@ class Bridge(Node):
         with self._authority_send_lock:
             self._authority_closed = True
         self.closed.set()
+        self._replicate_wake.set()
         self.depth_capture.close()
         self.authority_heartbeat_thread.join(timeout=AUTHORITY_HEARTBEAT_JOIN_TIMEOUT_S)
         if self.authority_heartbeat_thread.is_alive():
@@ -1809,6 +1844,8 @@ class Bridge(Node):
             or self.latest_envelope["revision"] != self.core.replica_revision
         ):
             self.latest_envelope = self.core.envelope()
+            self._replicate_wake.set()
+            self._publish_replication_status()
         if self.core.revision:
             self.snapshot_file_revision = publish_snapshot_if_new(
                 self.snapshot_file,
@@ -2075,15 +2112,89 @@ class Bridge(Node):
             replace=self._replace_if_current,
         )
 
+    def _on_mesh_connectivity(self, msg):
+        try:
+            snapshot = json.loads(msg.data, parse_constant=reject_json_constant)
+        except (TypeError, ValueError):
+            return
+        now = time.monotonic()
+        with self._mesh_lock:
+            current = self._mesh_connectivity
+            if not validate_connectivity_snapshot(
+                snapshot, current[0] if current is not None else None
+            ):
+                return
+            self._mesh_connectivity = (snapshot, now)
+        if self._can_replicate_to_ground_station():
+            self._replicate_wake.set()
+
+    def _on_comms_mode(self, msg):
+        perfect = parse_comms_mode(getattr(msg, "data", ""))
+        if perfect is None:
+            return
+        with self._mesh_lock:
+            changed = self._perfect_comms != perfect
+            self._perfect_comms = perfect
+        if changed and perfect:
+            self._replicate_wake.set()
+        if changed:
+            self._publish_replication_status()
+
+    def _can_replicate_to_ground_station(self) -> bool:
+        if not self._mesh_comms_gated:
+            return True
+        with self._mesh_lock:
+            if self._perfect_comms or self._mesh_connectivity is None:
+                return True
+            snapshot, received_wall_s = self._mesh_connectivity
+        sim_s = self.get_clock().now().nanoseconds / 1e9
+        return is_connected_to_base(
+            snapshot, self.robot, sim_s, time.monotonic(), received_wall_s
+        )
+
+    def _publish_replication_status(self):
+        if self.closed.is_set():
+            return
+        envelope = self.latest_envelope
+        revision = int(envelope["revision"]) if isinstance(envelope, dict) else -1
+        acked = int(self.acked_revision)
+        payload = json.dumps(
+            {
+                "robot_id": self.robot,
+                "revision": revision,
+                "replicated_revision": acked,
+                "pending": revision > acked,
+                "connected_to_base": self._can_replicate_to_ground_station(),
+            },
+            separators=(",", ":"),
+        )
+        if payload == self._last_replication_status_json:
+            return
+        self._last_replication_status_json = payload
+        try:
+            self._replication_status_pub.publish(String(data=payload))
+        except Exception:
+            pass
+
     def replicate(self):
-        while not self.closed.wait(2.0):
+        while not self.closed.is_set():
+            self._replicate_wake.wait(0.5)
+            self._replicate_wake.clear()
+            if self.closed.is_set():
+                break
+            self._publish_replication_status()
             envelope = self.latest_envelope
             if envelope is None or envelope["revision"] <= self.acked_revision:
+                continue
+            if not self._can_replicate_to_ground_station():
+                self.replica_error = "disconnected from ground station"
+                self._publish_replication_status()
                 continue
             try:
                 self.client.sync(envelope, self.core.mapper.get_chunk)
                 self.acked_revision = envelope["revision"]
                 self.replica_error = ""
+                self._publish_replication_status()
             except Exception as exc:
                 self.replica_error = f"{type(exc).__name__}: {exc}"
 

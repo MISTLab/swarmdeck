@@ -25,6 +25,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
 from adapters.exploration_telemetry import emit_event
 from adapters.mesh_transport import (  # noqa: E402
+    COMMS_MODE_TOPIC,
     CONNECTIVITY_TOPIC,
     MESH_CHANNELS,
     MeshGate,
@@ -63,6 +64,18 @@ def connectivity_qos():
     )
 
 
+def comms_mode_qos():
+    """Latched debug comms override QoS: reliable, transient-local, depth 1."""
+    if rclpy is None:
+        return 1
+    return QoSProfile(
+        history=QoSHistoryPolicy.KEEP_LAST,
+        depth=1,
+        reliability=QoSReliabilityPolicy.RELIABLE,
+        durability=QoSDurabilityPolicy.TRANSIENT_LOCAL,
+    )
+
+
 class MeshRelay:
     """One MeshGate for every peer channel of the fleet, wired onto ``node``."""
 
@@ -82,6 +95,9 @@ class MeshRelay:
         self._event_second = None
         node.create_subscription(
             String, CONNECTIVITY_TOPIC, self.on_connectivity, connectivity_qos()
+        )
+        node.create_subscription(
+            String, COMMS_MODE_TOPIC, self.on_comms_mode, comms_mode_qos()
         )
         # (source, channel) -> [(destination, rx publisher)]
         self.recipients: dict[tuple[str, str], list] = {}
@@ -176,6 +192,24 @@ class MeshRelay:
 
     def sim_s(self) -> float:
         return self.node.get_clock().now().nanoseconds / 1e9
+
+    def on_comms_mode(self, msg) -> None:
+        raw = getattr(msg, "data", msg)
+        try:
+            payload = json.loads(raw, parse_constant=reject_json_constant)
+        except (TypeError, ValueError):
+            return
+        if not isinstance(payload, dict):
+            return
+        perfect = payload.get("perfect_comms")
+        if type(perfect) is not bool:
+            return
+        if self.gate.perfect_override != perfect:
+            self.gate.perfect_override = perfect
+            logger = getattr(self.node, "get_logger", None)
+            if callable(logger):
+                mode_name = "perfect (debug)" if perfect else "realistic multi-hop"
+                logger().info(f"mesh relay comms mode switched to {mode_name}")
 
     def on_connectivity(self, msg) -> None:
         try:

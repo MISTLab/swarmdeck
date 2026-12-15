@@ -50,6 +50,8 @@ def mesh_network_quality(
     sim_s: float,
     wall_s: float,
     received_wall_s: float,
+    *,
+    perfect_override: bool = False,
 ) -> dict:
     """A simulated robot's link quality from its mesh route to the base station.
 
@@ -61,6 +63,27 @@ def mesh_network_quality(
     ``fresh_route``), are 0 % quality. Without a current route the rate is
     unknown: ``rate_mbps``, ``epoch`` and ``tick`` are None.
     """
+    if perfect_override:
+        return {
+            "interface": "mesh",
+            "quality_pct": 100.0,
+            "rssi_dbm": ping_to_rssi_dbm(100.0),
+            "connected_to_base": True,
+            "hops": 1,
+            "rate_mbps": 300.0,
+            "reason": None,
+            "source": "perfect_debug",
+            "epoch": (
+                snapshot["epoch"]
+                if isinstance(snapshot, dict) and "epoch" in snapshot
+                else None
+            ),
+            "tick": (
+                snapshot["tick"]
+                if isinstance(snapshot, dict) and "tick" in snapshot
+                else None
+            ),
+        }
     # Imported here: hardware adapters import this module and never the mesh.
     from adapters.mesh_transport import BASE_STATION_ID, fresh_route
 

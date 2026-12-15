@@ -266,7 +266,7 @@ services:
       SWARMDECK_CAMERA_RESOLUTION: "${SWARMDECK_CAMERA_RESOLUTION:-320,240}"
       # "rgb", or "none" for no camera, in trials that use neither video nor
       # detections: the planners read the lidar (configs/README-simspeed.md).
-      SWARMDECK_CAMERA_MODALITIES: "${SWARMDECK_CAMERA_MODALITIES:-rgb}"
+      SWARMDECK_CAMERA_MODALITIES: "${SWARMDECK_CAMERA_MODALITIES:-rgb,depth}"
       SWARMDECK_CAMERA_HZ: "${SWARMDECK_CAMERA_HZ:-4}"
       SWARMDECK_ESTIMATOR_CHANNELS: "${SWARMDECK_ESTIMATOR_CHANNELS:-imu,lidar,wheels}"
       BACKEND_HOST: server

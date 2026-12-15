@@ -89,6 +89,11 @@ def gui_snapshot() -> list[dict[str, Any]]:
         {"type": "settings_state", "settings": state.settings_store.value},
         state.review_state(),
         *({"type": "alert", "alert": alert} for alert in state._alerts.values()),
+        *(
+            snapshot
+            for robot_id in state.map_service.network_robot_ids()
+            if (snapshot := state.map_service.network_snapshot(robot_id)) is not None
+        ),
     ]
 
 

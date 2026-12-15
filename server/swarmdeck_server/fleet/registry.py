@@ -90,6 +90,7 @@ class Robot:
     global_planned_path: list[dict[str, float]] = field(default_factory=list)
     local_planned_path: list[dict[str, float]] = field(default_factory=list)
     network: dict[str, Any] | None = None
+    comms_recovery: dict[str, Any] | None = None
     live_mapping: dict[str, Any] | None = None
     peer_slam: dict[str, Any] | None = None
     live_mapping_received_at: float = 0.0
@@ -184,6 +185,7 @@ class Robot:
             "global_planned_path": self.global_planned_path,
             "local_planned_path": self.local_planned_path,
             "network": self.network,
+            "comms_recovery": self.comms_recovery if self.online else None,
             "capabilities": self.capabilities,
             # Forwarded to the GUI because the fleet is mixed: an AgileX Bunker
             # is 0.64 m circumscribed and a Scout Mini 0.42 m, and an operator
@@ -402,6 +404,12 @@ class Registry:
             r.planned_path = []
         if "network" in msg:
             r.network = msg["network"] if isinstance(msg["network"], dict) else None
+        if "comms_recovery" in msg:
+            r.comms_recovery = (
+                msg["comms_recovery"]
+                if isinstance(msg["comms_recovery"], dict)
+                else None
+            )
         if r.stop_sent_at is not None and r.reports_stopped:
             r.stop_sent_at = None
         return r
@@ -620,6 +628,14 @@ class Registry:
             # silently route nowhere.
             self.disconnect(robot_id, sink)
             return await refused(f"adapter send failed: {exc}")
+
+    async def broadcast_control(self, msg: dict[str, Any]) -> None:
+        """Push an out-of-band control message (e.g. comms_settings) to all adapters."""
+        for robot_id, sink in list(self._sinks.items()):
+            try:
+                await sink.send_json(msg)
+            except Exception:
+                pass
 
 
 registry = Registry()
