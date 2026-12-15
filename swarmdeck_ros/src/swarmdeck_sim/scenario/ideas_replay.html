@@ -21,11 +21,15 @@ async function verify(raw){
  const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(body));
  if(Array.from(new Uint8Array(bytes),n=>n.toString(16).padStart(2,'0')).join('')!==sha256)throw Error('Checksum mismatch');
  const trial=JSON.parse(body),events=trial.events;
+ if(typeof trial.id!=='string'||!trial.id||typeof trial.participant!=='string'||
+    !/^[A-Za-z0-9_-]{1,48}$/.test(trial.participant))throw Error('Invalid session identity');
  if(!Array.isArray(events)||events[0]?.kind!=='start'||events.at(-1)?.kind!=='stop')throw Error('Incomplete trial');
  let previous=0,seq=0;
  events.forEach((e,i)=>{
   if(e.seq!==i||!Number.isFinite(e.ms)||e.ms<previous||(i&&e.kind==='start')||(i<events.length-1&&e.kind==='stop'))throw Error('Invalid event order');
-  if(e.data?.seq!==undefined&&(e.data.seq!==seq++||e.data.kind!==e.kind))throw Error('Missing or inconsistent client event');
+  if(!Number.isSafeInteger(e.utc)||typeof e.kind!=='string'||!e.kind)throw Error('Invalid event metadata');
+  if(e.data?.seq!==undefined&&(e.data.seq!==seq++||e.data.kind!==e.kind||
+     !Number.isSafeInteger(e.data.utc)||!Number.isFinite(e.data.ms)||e.data.ms<0))throw Error('Missing or inconsistent client event');
   previous=e.ms
  });
  return trial

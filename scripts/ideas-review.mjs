@@ -11,11 +11,16 @@ export function verify(raw) {
   if (typeof participant !== 'string' || !/^[A-Za-z0-9_-]{1,48}$/.test(participant)
       || typeof id !== 'string' || !id || !Array.isArray(events)
       || events[0]?.kind !== 'start' || events.at(-1)?.kind !== 'stop') throw Error('Incomplete session');
-  let previous = 0;
+  let previous = 0, clientSeq = 0;
   for (const [i, e] of events.entries()) {
     if (e.seq !== i || !Number.isFinite(e.ms) || e.ms < previous || !Number.isSafeInteger(e.utc)
-        || typeof e.kind !== 'string' || (i && e.kind === 'start')
+        || typeof e.kind !== 'string' || !e.kind || (i && e.kind === 'start')
         || (i < events.length - 1 && e.kind === 'stop')) throw Error('Invalid event ' + i);
+    const client = e.data;
+    if (client?.seq !== undefined && (client.seq !== clientSeq++ || client.kind !== e.kind
+        || !Number.isSafeInteger(client.utc) || !Number.isFinite(client.ms) || client.ms < 0)) {
+      throw Error('Invalid client event ' + i);
+    }
     previous = e.ms;
   }
   return trial;
