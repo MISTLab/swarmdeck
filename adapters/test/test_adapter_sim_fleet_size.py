@@ -32,6 +32,22 @@ def test_count_is_clamped_to_the_spawnable_fleet(sim_module):
     assert sim_module.resolve_sim_robot_count(0, "", None) == 1
 
 
+def test_detector_interval_override_is_independent_of_camera_rate(sim_module):
+    assert sim_module.detection_period_s(
+        {"camera_period_s": 0.2}, {"SWARMDECK_DETECTION_PERIOD_S": "2.0"}
+    ) == 2.0
+
+
+def test_detector_interval_uses_camera_rate_when_no_override(sim_module):
+    assert sim_module.detection_period_s({"camera_period_s": 0.2}, {}) == 0.2
+
+
+def test_detector_interval_has_a_safe_minimum(sim_module):
+    assert sim_module.detection_period_s(
+        {"camera_period_s": 0.2}, {"SWARMDECK_DETECTION_PERIOD_S": "0.01"}
+    ) == 0.05
+
+
 def test_hello_matches_the_hardware_protocol_envelope(sim_module):
     from adapters.runtime import PROTOCOL_VERSION, TRANSPORT_DEFAULTS
 

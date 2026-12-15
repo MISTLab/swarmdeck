@@ -63,6 +63,8 @@ STUBBED_ROS_MODULES = [
     "geometry_msgs.msg",
     "nav_msgs",
     "nav_msgs.msg",
+    "rosgraph_msgs",
+    "rosgraph_msgs.msg",
     "nav2_msgs",
     "nav2_msgs.action",
     "nav2_msgs.srv",

@@ -135,6 +135,27 @@ DEPTH_MAX_M = 8.0
 # this is not a synchronisation tolerance — it is what stops a frozen depth
 # stream projecting a live detection onto stale geometry.
 DEPTH_MAX_AGE_S = 0.35
+
+
+def detection_period_s(config_rates: dict, environ: dict | None = None) -> float:
+    """Choose the detector interval, honoring an explicit simulation override.
+
+    Camera delivery keeps its configured rate. On CPU-only simulation hosts,
+    inference can be slower than the camera, so Compose's detection interval
+    must be able to cap detector calls independently.
+    """
+    env = os.environ if environ is None else environ
+    override = env.get("SWARMDECK_DETECTION_PERIOD_S")
+    configured = config_rates.get("camera_period_s")
+    if override is not None:
+        period = float(override)
+    elif configured is not None:
+        period = float(configured)
+    else:
+        period = 1.0
+    return max(0.05, period)
+
+
 # Camera goals without a detector. The simulator renders depth only for a
 # subscriber, so the depth subscriptions exist only while an operator has
 # camera goal mode armed on this robot (or a click is being projected), and at
@@ -368,11 +389,7 @@ class RobotBridge(
             ObjectDetector() if os.environ.get("SWARMDECK_DETECTOR_URL") else None
         )
         self._detection_enabled = True
-        default_period = float(os.environ.get("SWARMDECK_DETECTION_PERIOD_S", "1.0"))
-        self._detection_period_s = max(
-            0.05,
-            float((self.cfg.get("rates") or {}).get("camera_period_s", default_period)),
-        )
+        self._detection_period_s = detection_period_s(self.cfg.get("rates") or {})
         self._last_detection_at = 0.0
         self._detections: list[dict] | None = None
         self._goal_handle = None
