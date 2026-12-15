@@ -63,7 +63,10 @@ def test_custom_scenario_mounts_config_and_selects_exact_peers(tmp_path):
         "peer1",
     ]
     overlay = Path(spec["compose_files"][-1])
-    assert str(config) in overlay.read_text()
+    overlay_text = overlay.read_text()
+    assert str(config) in overlay_text
+    assert "target: /tmp/swarmdeck-launch.yaml" in overlay_text
+    assert spec["container_config"] == "/tmp/swarmdeck-launch.yaml"
 
 
 def test_custom_scenario_rejects_more_than_six_peers(tmp_path):

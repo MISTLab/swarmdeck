@@ -294,7 +294,7 @@ def custom_config_overlay(project: str, source: Path) -> Path:
                 "    volumes:",
                 "      - type: bind",
                 f"        source: {quoted_source}",
-                "        target: /app/configs/swarmdeck-launch.yaml",
+                "        target: /tmp/swarmdeck-launch.yaml",
                 "        read_only: true",
             )
         )
@@ -645,7 +645,7 @@ def build_spec(args: argparse.Namespace, project: str) -> dict:
         container_config = f"/app/configs/{relative.as_posix()}"
         custom_overlay = None
     except ValueError:
-        container_config = "/app/configs/swarmdeck-launch.yaml"
+        container_config = "/tmp/swarmdeck-launch.yaml"
         custom_overlay = custom_config_overlay(project, source)
     files = compose_files(args.render)
     if custom_overlay:
