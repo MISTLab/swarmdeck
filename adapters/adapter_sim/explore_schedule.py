@@ -6,23 +6,40 @@ import argparse
 import asyncio
 import json
 import signal
+import urllib.request
 from typing import Any
 
 
 def fleet_ready(frame: dict[str, Any], robot_ids: set[str]) -> bool:
-    """Whether the latest GUI fleet snapshot has every capable robot online."""
-    if frame.get("type") != "fleet_change":
-        return False
+    """Whether every expected robot is online with fresh same-mission mapping."""
     robots = frame.get("robots")
     if not isinstance(robots, list):
         return False
     by_id = {r.get("robot_id"): r for r in robots if isinstance(r, dict)}
-    return all(
+    ready = all(
         (robot := by_id.get(robot_id))
         and robot.get("online") is True
         and "explore" in robot.get("capabilities", [])
+        and isinstance(robot.get("live_mapping"), dict)
+        and robot["live_mapping"].get("mission_id")
+        and isinstance(robot["live_mapping"].get("telemetry_age_s"), (int, float))
+        and 0 <= robot["live_mapping"]["telemetry_age_s"] <= 3.0
+        and robot["live_mapping"].get("robot_map_epoch")
+        == (robot.get("peer_slam") or {}).get("robot_map_epoch")
         for robot_id in robot_ids
     )
+    if not ready:
+        return False
+    missions = {
+        by_id[robot_id]["live_mapping"]["mission_id"] for robot_id in robot_ids
+    }
+    return len(missions) == 1
+
+
+def read_fleet(url: str) -> dict[str, Any]:
+    with urllib.request.urlopen(url, timeout=5) as response:
+        payload = json.loads(response.read())
+    return payload if isinstance(payload, dict) else {}
 
 
 async def run(ws_url: str, duration: float, robot_ids: set[str]) -> None:
@@ -36,16 +53,15 @@ async def run(ws_url: str, duration: float, robot_ids: set[str]) -> None:
     while not stopped.is_set():
         try:
             async with websockets.connect(ws_url, open_timeout=5, ping_interval=20) as ws:
-                print(
-                    f"[sim] waiting for exploration-capable fleet: {sorted(robot_ids)}",
-                    flush=True,
-                )
+                fleet_url = ws_url.replace("ws://", "http://").replace("/ws", "/api/fleet")
+                print(f"[sim] waiting for fresh mapping authority: {sorted(robot_ids)}", flush=True)
                 while not stopped.is_set():
                     try:
-                        frame = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
-                    except asyncio.TimeoutError:
+                        frame = await asyncio.to_thread(read_fleet, fleet_url)
+                    except Exception:
+                        await asyncio.sleep(1)
                         continue
-                    if isinstance(frame, dict) and fleet_ready(frame, robot_ids):
+                    if fleet_ready(frame, robot_ids):
                         await ws.send(json.dumps({"type": "start_explore", "robot_id": ""}))
                         print(f"[sim] started fleet exploration for {duration:g}s", flush=True)
                         try:
