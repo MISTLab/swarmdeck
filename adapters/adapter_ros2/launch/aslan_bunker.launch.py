@@ -151,10 +151,16 @@ def generate_launch_description() -> LaunchDescription:
             },
         ],
     )
+    # imuPreintegration.cpp broadcasts an unrotated dynamic map -> os_lidar edge
+    # on /tf (every 4th frame), which hijacks os_lidar's static parent
+    # (aslan_base_link -> os_sensor -> os_lidar) in running tf2 buffers and
+    # breaks peer_mapping and MGG scan lookups. SuperOdometry never subscribes
+    # to /tf, so remapping it off /tf keeps the TF tree single-parented.
     imu_preintegration = Node(
         package="super_odometry",
         executable="imu_preintegration_node",
         output="screen",
+        remappings=[("/tf", "/superodom/tf")],
         parameters=[
             superodom_config,
             {
