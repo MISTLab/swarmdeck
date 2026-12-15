@@ -6,7 +6,9 @@ float page holds every lidar face and every camera's depth, so a tick on which
 only a camera renders (two in every twenty with six robots) read back every
 robot's lidar faces with it: 67 MB instead of the 8 MB of the cameras' shelf.
 The rows land at the same offsets of the same buffer, so what each sensor
-receives is unchanged.
+receives is unchanged. Filament's ``readPixels`` takes a bottom-left ``yoffset``
+while atlas tiles are packed top-down, so ``ReadPixelsY(psPage->Height)``
+converts the due span ``[First, First + Count)`` into ``readPixels`` coordinates.
 
 Measured, six robots in SubT, cameras on (2026-11-14): real-time factor 0.55
 before, 0.85 after; scans and odometry at 10.00 Hz in both.
@@ -58,7 +60,7 @@ PATCHES = {
         (
             "         cRenderer.readPixels(psPage->Target, 0, 0,\n"
             "                              psPage->Width, psPage->Height,\n",
-            "         cRenderer.readPixels(psPage->Target, 0, cSwarmDeckDueRows.First(),\n"
+            "         cRenderer.readPixels(psPage->Target, 0, cSwarmDeckDueRows.ReadPixelsY(psPage->Height),\n"
             "                              psPage->Width, cSwarmDeckDueRows.Count(),\n",
         ),
     ],

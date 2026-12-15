@@ -54,7 +54,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # has mgg_local_planner_node and the LocalPlannerStatus, GlobalGuidance,
 # IdentifiedPath and PciIdentifiedTrigger interfaces. Phase 1b Task 12
 # replaces it with the merged ros2 SHA.
-ARG MGG_REV=5b76f01e19d514f7dd582c637d7a77128db13490
+ARG MGG_REV=c8a0ea8163e745a01964b87eea10dcbe534c5f7c
 COPY deploy/docker/build-mgg-msgs.sh /tmp/build-mgg-msgs.sh
 COPY --from=mgg_msgs / /tmp/mgg-msgs-local/
 RUN bash /tmp/build-mgg-msgs.sh "$MGG_REV" /tmp/mgg-msgs-local

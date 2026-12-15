@@ -14,6 +14,11 @@ public:
    bool Any() const { return m_end > 0; }
    std::uint32_t First() const { return m_first; }
    std::uint32_t Count() const { return m_end - m_first; }
+   // Filament's readPixels() uses bottom-left yoffset while atlas tiles are
+   // packed top-down; convert [First(), First() + Count()) to bottom-left.
+   std::uint32_t ReadPixelsY(std::uint32_t page_height) const {
+      return page_height - m_end;
+   }
 
 private:
    std::uint32_t m_first = 0;

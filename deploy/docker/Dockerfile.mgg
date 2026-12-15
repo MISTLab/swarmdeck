@@ -11,7 +11,7 @@ RUN bash /tmp/use-ros-snapshot.sh
 # has mgg_local_planner_node and the LocalPlannerStatus, GlobalGuidance,
 # IdentifiedPath and PciIdentifiedTrigger interfaces. Phase 1b Task 12
 # replaces it with the merged ros2 SHA.
-ARG MGG_REV=5b76f01e19d514f7dd582c637d7a77128db13490
+ARG MGG_REV=c8a0ea8163e745a01964b87eea10dcbe534c5f7c
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential git python3-colcon-common-extensions python3-yaml \
     libeigen3-dev libboost-dev libyaml-cpp-dev libssl-dev nlohmann-json3-dev \

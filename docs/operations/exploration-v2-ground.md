@@ -119,7 +119,7 @@ behavior tree or recovery server.
 
 **Acceptance MGG pin.** `Dockerfile.mgg`, `Dockerfile.sim` and
 `Dockerfile.robot-ros2` pin `MGG_REV` to
-`5b76f01e19d514f7dd582c637d7a77128db13490` (MGG `ros2` HEAD,
+`c8a0ea8163e745a01964b87eea10dcbe534c5f7c` (MGG `ros2` HEAD,
 replacing the earlier `ev2-p1b` pin). The pin is temporary:
 phase 1b Task 12 replaces it with the merged `ros2` SHA before acceptance.
 The images build only once that lane SHA is on GitHub.

@@ -31,22 +31,35 @@ int main() {
     SwarmDeckPageRows camera;        // one camera's depth frame is due
     camera.Include(1806, 240);
     assert(camera.Any() && camera.First() == 1806 && camera.Count() == 240);
+    assert(camera.ReadPixelsY(2046) == 0);
 
     SwarmDeckPageRows lidars;        // every lidar face is due, no camera
     for(unsigned shelf = 0; shelf < 6; ++shelf) {
         for(unsigned face = 0; face < 4; ++face) lidars.Include(shelf * 301, 301);
     }
     assert(lidars.First() == 0 && lidars.Count() == 1806);
+    assert(lidars.ReadPixelsY(2046) == 240);
 
     SwarmDeckPageRows both;          // a camera on a lidar tick: the span of both
     both.Include(1806, 240);
     both.Include(301, 301);
     assert(both.First() == 301 && both.Count() == 2046 - 301);
+    assert(both.ReadPixelsY(2046) == 0);
+
+    SwarmDeckPageRows middle;        // one middle shelf only
+    middle.Include(301, 301);
+    assert(middle.First() == 301 && middle.Count() == 301);
+    assert(middle.ReadPixelsY(2046) == 2046 - 602);
 
     SwarmDeckPageRows top;           // a tile at row 0 is not "no rows"
     top.Include(0, 240);
     top.Include(602, 301);
     assert(top.First() == 0 && top.Count() == 903);
+    assert(top.ReadPixelsY(2046) == 2046 - 903);
+
+    SwarmDeckPageRows full;          // full page matches yoffset=0
+    full.Include(0, 2046);
+    assert(full.ReadPixelsY(2046) == 0);
 }
 """)
     binary = tmp_path / "rows"
@@ -112,7 +125,7 @@ def test_readback_patch_is_idempotent_and_rejects_upstream_drift(tmp_path):
     pool = patched["render_core/pr_camera_pool.cpp"]
     assert "psPage->Width, psPage->Height,\n" not in pool
     assert (
-        "readPixels(psPage->Target, 0, cSwarmDeckDueRows.First(),\n"
+        "readPixels(psPage->Target, 0, cSwarmDeckDueRows.ReadPixelsY(psPage->Height),\n"
         "                              psPage->Width, cSwarmDeckDueRows.Count(),"
     ) in pool
     assert (destination / "render_core/swarmdeck_page_rows.h").read_bytes() == (
