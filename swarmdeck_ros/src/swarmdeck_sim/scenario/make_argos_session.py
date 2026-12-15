@@ -635,6 +635,15 @@ def generate_argos_xml(
         placements = place_targets(seed, targets)
 
     classes = target_classes(len(placements))
+    trial = (cfg.get("map") or {}).get("ideas") or {}
+    if world is None and "objects" in trial:
+        from make_argos_world import PROPS
+
+        objects = trial["objects"]
+        classes = [item["model"] for item in objects]
+        if any(name not in PROPS for name in classes):
+            raise ValueError("Unknown target model")
+        placements = [(item["x"], item["y"], item["yaw"]) for item in objects]
     target_z = [0.0] * len(placements)
     if world is not None and placements:
         from mesh_surface import MeshSurface

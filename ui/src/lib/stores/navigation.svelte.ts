@@ -1,3 +1,4 @@
+import { record } from './ideas';
 import { untrack } from 'svelte';
 import type { Point } from '$lib/types/protocol';
 import { exploreHereStillValid } from '$lib/components/fleet/flightStatus';
@@ -43,6 +44,7 @@ export const navigation = {
     armExploreHere(state, robotId);
   },
   toggleGoalMode() {
+    record('goal_toggle', { entering: !state.goalMode, robots: [...fleet.selected] });
     if (state.goalMode) leaveGoalMode(state);
     else enterGoalMode(state);
   },

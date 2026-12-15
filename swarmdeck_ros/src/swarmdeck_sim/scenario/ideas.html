@@ -1,0 +1,131 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>SwarmDeck | Experimenter</title>
+<style>body{font:16px system-ui;background:#101926;color:#edf4fa;max-width:780px;margin:5vh auto;padding:20px}form{display:grid;grid-template-columns:1fr 1fr;gap:14px}input,button{font:inherit;background:#21364d;color:white;border:1px solid #64839c;border-radius:5px;padding:9px;margin:5px}input{width:90%}button{cursor:pointer}button:disabled{opacity:.45}strong{color:#78e9c8}output{display:block;overflow-wrap:anywhere;margin:12px 0}h2,fieldset,.span{grid-column:1/-1}h2{font-size:18px;color:#88e1ca;margin:14px 0 0}select,textarea{display:block;margin-top:6px;padding:10px;width:100%;color:white;background:#21364d;border:1px solid #64839c;border-radius:5px;font:inherit}*{box-sizing:border-box}input[type=checkbox]{width:auto}small{display:block;color:#bcd1e6}button:not(:disabled):hover{background:#345776}#prepare{background:#176b5b}#review{display:flex;flex-wrap:wrap}body{padding-bottom:80px}@media(max-width:570px){form{grid-template-columns:1fr}}</style>
+<h1>SwarmDeck Â| Experimenter</h1>
+<p>Synthetic pretest only. Preparing files does not launch robots. Verify the running scenario before starting.</p>
+<form id="setup">
+<label>Participant code<input name="participant" required pattern="[A-Za-z0-9_\-]{1,48}"></label>
+<label>Duration in seconds<input name="duration" type="number" min="1" max="86400" required></label>
+<label>Layout<select name="layout"><option value="1">1 - Courtyard</option><option value="2">2 - Clinic</option><option value="3">3 - Switchbacks</option><option value="4">4 - Four wings</option><option value="5">5 - Spiral</option><option value="6">6 - Warehouse</option></select></label>
+<label>Robots<input type="number" name="robots" min="1" max="6" value="4" required></label>
+<label>Width (m)<input type="number" step="any" name="width" min="24" max="26" value="24" required></label>
+<label>Depth (m)<input type="number" step="any" name="depth" min="24" max="26" value="24" required></label>
+<label>Seed<input type="number" name="seed" value="20260801" required></label>
+<h2>Environment and targets</h2>
+<label>Room contents<select name="furnished"><option value="yes">Furnished</option><option value="no">Walls only</option></select></label>
+<label>Target count<input type="number" name="count" min="0" max="10" value="10" required></label>
+<label>Object model<select name="model"><option value="mixed">Mixed catalog</option><option value="rubber_duck">Rubber duck</option><option value="wooden_block">Wooden block</option><option value="disc_cone">Disc cone</option><option value="filament_spool">Filament spool</option><option value="pool_noodle">Pool noodle</option></select></label>
+<label>Placement<select id="placement"><option>Seeded</option><option>Manual</option></select></label>
+<label class="span" id="coords" hidden>One x,y pair per line in metres from map centre<textarea id="positions" rows="4" placeholder="-7.45,0.45"></textarea><small>Keep targets at least 2.45 m apart and clear of walls, furniture and robots.</small></label>
+<h2>Simulated conditions</h2>
+<small class="span">These restrictions affect 2D map goal requests only. They do not stop moving robots or change physical telemetry.</small>
+<label>2D goal assistance<select name="mode"><option value="inherit">Use dashboard settings</option><option value="known">Disable exploration into unknown areas</option><option value="disabled">Block 2D goals</option></select></label>
+<label>Simulated starting battery (%)<input type="number" name="battery" min="0" max="100" placeholder="Off"></label>
+<label>Drain (percentage points/min)<input name="drain" type="number" min="0" max="100" value="0" required></label>
+<label>2D goal outage<select name="fault" id="fault"></select></label>
+<label>Outage starts (seconds)<input name="at" type="number" min="0" value="0"></label>
+<label>Restored at (seconds)<input name="recovery" type="number" min="1"></label>
+<h2>Trial ending and review</h2>
+<label>Stop recording<select name="finish"><option value="timer">At deadline or manual stop</option><option value="all">Also when all targets confirmed</option></select></label>
+<label>Points per confirmed target<input name="points" type="number" min="0" max="10000" placeholder="Show counts only"></label>
+<label class="span"><input id="eye" type="checkbox" disabled>Sample Smart Eye clock on start <small id="clock"></small></label>
+<button class="span" id="prepare">Prepare scenario</button></form>
+<figure id="preview" hidden style="margin:16px auto;max-width:520px">
+<canvas id="plan" width="780" height="780" aria-label="Experimenter map showing robot starts and target locations" style="width:100%"></canvas>
+<figcaption id="metrics"></figcaption>
+<small>Blue robots and amber targets. Static grid estimate only. Robots and targets are excluded as obstacles.</small></figure>
+<output id="scenario"></output><output id="pair"></output>
+<strong id="state"></strong><p><button id="cancel" disabled>Cancel setup</button><button id="start" disabled>Start clock</button><button id="stop">Stop recording</button><button id="save">Download log</button><button id="csv" disabled>Download CSV</button></p>
+<label>Event label<input id="label" maxlength="100"></label><button id="tag">Mark event</button>
+<h2>Experimenter target review</h2><small>Confirm only after reviewing evidence. Confirmations are final for this trial.</small><div id="review"></div><output id="score"></output>
+<output role="alert" id="message"></output>
+<script>
+const el=id=>document.getElementById(id), key=location.hash.slice(1);
+history.replaceState(null,'','/');
+const form=el('setup');
+function fleet(){
+ const f=el('fault'), old=f.value;
+ f.replaceChildren(new Option('None',''));
+ for(let i=0;i<Math.min(6,Number(form.elements.robots.value));i++) f.add(new Option('Robot '+i,'robot_'+i));
+ if([...f.options].some(o=>o.value===old)) f.value=old;
+ outage()
+}
+function outage(){for(const k of ['at','recovery']){form.elements[k].disabled=!el('fault').value;form.elements[k].required=!!el('fault').value}}
+form.elements.robots.oninput=fleet;el('fault').onchange=outage;fleet();
+el('placement').onchange=()=>el('coords').hidden=el('placement').value!=='Manual';
+function draw(s){
+ const g=s.geometry,canvas=el('plan'),c=canvas.getContext('2d');
+ el('preview').hidden=!g;
+ if(!g)return;
+ const px=x=>390+x*28,py=y=>390-y*28;
+ c.fillStyle='#0b1624';c.fillRect(0,0,780,780);
+ c.fillStyle='#d3e4f5';
+ for(const [a,b,x,y] of g.walls)c.fillRect(px(a),py(y),(x-a)*28,(y-b)*28);
+ function dot(x,y,r,color,label){
+   c.fillStyle=color;c.beginPath();c.arc(px(x),py(y),r,0,2*Math.PI);c.fill();
+   c.fillStyle='#071423';c.font='bold 15px system-ui';c.textAlign='center';c.fillText(label,px(x),py(y)+5)
+ }
+ for(const [x,y,r] of g.furniture)dot(x,y,r*28,'#62788c','');
+ g.starts.forEach(([x,y],i)=>dot(x,y,17,'#6ac4ff','R'+i));
+ s.objects.forEach((o,i)=>dot(o.x,o.y,13,s.confirmed.includes(i)?'#62dec1':'#ffd078',String(i+1)));
+ el('metrics').textContent=g.reachable_m2+' square metres reachable | '+g.total_m+' m summed nearest-start approaches'
+}
+let reviewKey='';
+async function call(path,data={}){
+ const r=await fetch('/'+path,{method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:JSON.stringify(data)});
+ if(!r.ok) throw Error('Request failed ('+r.status+'). Check access, settings and trial state.');
+ return r.json()
+}
+async function refresh(){
+ const s=await call('status');
+ const locked=s.phase==='ready'||s.phase==='running';
+ for(const input of form.querySelectorAll('input,select,textarea'))input.disabled=locked;
+ if(!locked)outage();
+ el('eye').disabled=locked||!s.clockAvailable;
+ el('clock').textContent=s.clockAvailable?'Clock offset only. No gaze recording.':'Start console with --smart-eye-host to enable.';
+ const k=JSON.stringify([s.id,s.phase,s.confirmed]);
+ if(reviewKey!==k){
+   draw(s);reviewKey=k;el('review').replaceChildren();
+   (s.objects||[]).forEach((o,index)=>{
+     const b=document.createElement('button');
+     b.textContent=(s.confirmed.includes(index)?'Confirmed ':'Confirm ')+(index+1)+' '+o.model+' ('+o.x.toFixed(2)+', '+o.y.toFixed(2)+')';
+     b.disabled=s.phase!=='running'||s.confirmed.includes(index);
+     b.onclick=run(()=>call('confirm',{index}));el('review').append(b)
+   })
+ }
+ el('score').textContent=s.scoreboard?'Confirmed '+s.scoreboard.confirmed+(s.scoreboard.score===null?'':' | Points '+s.scoreboard.score):'';
+ if(s.phase==='ended')el('pair').textContent='';
+ el('state').textContent=s.phase+' Â| '+s.remaining+' s';
+ for(const [id,allowed] of Object.entries({prepare:['idle','ended'],cancel:['ready'],start:['ready'],stop:['running'],tag:['running'],save:['ended'],csv:['ended']}))el(id).disabled=!allowed.includes(s.phase)
+}
+function run(fn){return async e=>{e.preventDefault();el('message').textContent='';try{await fn();await refresh()}catch(err){el('message').textContent=err.message}}}
+el('setup').onsubmit=run(async()=>{
+ const data=Object.fromEntries(new FormData(el('setup')));
+ for(const k of ['robots','layout','duration','width','depth','count','seed','drain','at','recovery','battery','points'])data[k]=data[k]===''||data[k]===undefined?null:Number(data[k]);
+ data.eye=el('eye').checked;data.fault=data.fault||null;data.furnished=data.furnished==='yes';
+ if(el('placement').value==='Manual'){
+   data.positions=el('positions').value.trim().split(/\r?\n/).map(line=>line.split(',').map(x=>x.trim()?Number(x):null));
+   if(data.positions.length!==data.count||data.positions.some(p=>p.length!==2||!p.every(Number.isFinite)))throw Error('Enter one x,y pair per target.')
+ }
+ if(data.fault&&!(data.at<data.recovery&&data.recovery<=data.duration))throw Error('Outage must end after its start and within the trial.');
+ if(data.drain&&data.battery===null)throw Error('Enter the starting battery.');
+ const result=await call('prepare',data);
+ el('scenario').textContent=result.scenario;
+ el('pair').textContent='Dashboard pairing code '+location.port+'.'+result.operator;
+});
+el('cancel').onclick=run(async()=>{await call('cancel');el('scenario').textContent='';el('pair').textContent=''});
+for(const name of ['start','stop','tag'])el(name).onclick=run(()=>call(name,{label:el('label').value}));
+el('csv').onclick=run(async()=>{
+ const result=await call('csv'),a=document.createElement('a');
+ a.download=result.id+'.csv';
+ a.href=URL.createObjectURL(new Blob(['\uFEFF',result.csv],{type:'text/csv;charset=utf-8'}));
+ a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000)
+});
+el('save').onclick=run(async()=>{
+ const result=await call('export'),a=document.createElement('a');
+ a.download=JSON.parse(result.body).id+'.json';
+ a.href=URL.createObjectURL(new Blob([JSON.stringify(result)],{type:'application/json'}));
+ a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000)
+});
+function poll(){refresh().catch(()=>el('state').textContent='Disconnected')}
+poll();setInterval(poll,1000)
+</script></html>

@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte';
   import { CanvasViewport, type CanvasView } from './canvasViewport';
+  import { goalPolicy } from '$lib/stores/station';
+  import { record } from '$lib/stores/ideas';
   import { CanvasInteraction, qualifiedNavigateTargets } from './canvasInteraction';
   import { MAP_POLL_TICK_MS, MapPollScheduler } from './mapPollScheduler';
   import {
@@ -515,7 +517,13 @@
       const component = scope === robotOptimizedScope(id) ? fleet.get(id)?.live_mapping?.component_id : scope;
       if (!component) return Promise.reject(new Error(`${id} has no live map yet`));
       // A 2D click has no surface height: a drone flies level to it.
-      return postGlobalRasterGoal(id, component, world, fetch, navigation.exploreIfUnknown, exploreHere);
+      const policy = goalPolicy(id);
+      if (policy.blocked || (policy.knownOnly && exploreHere)) {
+        record('goal_blocked_2d', { id, component, x: world.x, y: world.y });
+        return Promise.reject(new Error('2D goal unavailable in this pretest'));
+      }
+      record('goal_request_2d', { id, component, x: world.x, y: world.y });
+      return postGlobalRasterGoal(id, component, world, fetch, !policy.knownOnly && navigation.exploreIfUnknown, exploreHere);
     },
     goalRefused: (id, reason) =>
       session.addAlert({

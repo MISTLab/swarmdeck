@@ -1,3 +1,4 @@
+import { selection } from './ideas';
 import type { RobotState, Capability, RobotConnectionSettings } from '$lib/types/protocol';
 import { settings, DEFAULT_ROBOT_COLORS, colorForRobot } from './settings.svelte';
 import { mergeRobotState } from './robotStateMerge';
@@ -249,6 +250,7 @@ export const fleet = {
   },
 
   select(id: string, additive = false) {
+    const previousSelection = state.selected;
     if (!this.isEnabled(id)) return;
     if (additive) {
       state.selected = state.selected.includes(id)
@@ -261,14 +263,17 @@ export const fleet = {
     if (state.selected.includes(id) && this.can(id, 'camera')) {
       state.activeCamera = id;
     }
+    selection(previousSelection, state.selected);
     targetRobot = state.selected[0] ?? null;
     targetMatched = Boolean(targetRobot);
     persistTargetRobot(targetRobot);
   },
 
   selectAll() {
+    const previousSelection = state.selected;
     const ids = this.robots.map((robot) => robot.robot_id);
     state.selected = this.selected.length === ids.length ? [] : ids;
+    selection(previousSelection, state.selected);
     targetRobot = state.selected[0] ?? null;
     targetMatched = Boolean(targetRobot);
     persistTargetRobot(targetRobot);
@@ -281,8 +286,10 @@ export const fleet = {
 
   /** Make one robot the operator focus for camera, map, and navigation. */
   focus(id: string) {
+    const previousSelection = state.selected;
     if (!this.isEnabled(id)) return;
     state.selected = [id];
+    selection(previousSelection, state.selected);
     if (this.can(id, 'camera')) state.activeCamera = id;
     targetRobot = id;
     targetMatched = true;
