@@ -23,10 +23,15 @@ def fleet_ready(frame: dict[str, Any], robot_ids: set[str]) -> bool:
         and "explore" in robot.get("capabilities", [])
         and isinstance(robot.get("live_mapping"), dict)
         and robot["live_mapping"].get("mission_id")
-        and isinstance(robot["live_mapping"].get("telemetry_age_s"), (int, float))
+        and type(robot["live_mapping"].get("telemetry_age_s")) in (int, float)
         and 0 <= robot["live_mapping"]["telemetry_age_s"] <= 3.0
+        and isinstance(robot.get("peer_slam"), dict)
+        and robot["peer_slam"].get("mission_id", robot["live_mapping"]["mission_id"])
+        == robot["live_mapping"]["mission_id"]
+        and type(robot["live_mapping"].get("robot_map_epoch")) is int
+        and type(robot["peer_slam"].get("robot_map_epoch")) is int
         and robot["live_mapping"].get("robot_map_epoch")
-        == (robot.get("peer_slam") or {}).get("robot_map_epoch")
+        == robot["peer_slam"]["robot_map_epoch"]
         for robot_id in robot_ids
     )
     if not ready:
@@ -143,6 +148,7 @@ async def run(ws_url: str, duration: float, robot_ids: set[str]) -> None:
                             if started:
                                 print("[sim] stopped fleet exploration", flush=True)
                         return
+                    await asyncio.sleep(1)
         except Exception as exc:
             if not stopped.is_set():
                 print(f"[sim] exploration control reconnecting: {exc}", flush=True)
