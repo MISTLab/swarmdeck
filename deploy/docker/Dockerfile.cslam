@@ -116,7 +116,7 @@ RUN git clone https://github.com/MISTLab/Swarm-SLAM.git /opt/Swarm-SLAM \
 # pip having to remove a distro package.
 RUN pip3 install --break-system-packages --no-cache-dir --ignore-installed psutil \
     && sed -e '/^torch/d' -e '/^torchvision/d' /opt/Swarm-SLAM/requirements.txt > /tmp/req.txt \
-    && printf 'numpy==1.26.4\n' > /tmp/constraints.txt \
+    && printf 'numpy==1.26.4\nscipy==1.11.4\n' > /tmp/constraints.txt \
     && pip3 install --break-system-packages --no-cache-dir -c /tmp/constraints.txt -r /tmp/req.txt
 
 COPY deploy/patches/cslam-solution-version.patch /tmp/cslam-solution-version.patch
