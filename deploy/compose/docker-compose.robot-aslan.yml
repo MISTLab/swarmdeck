@@ -121,13 +121,9 @@ services:
       start_period: 15s
     restart: unless-stopped
 
-  slam:
+  vectornav:
     <<: *aslan-stack
-    container_name: swarmdeck-aslan-slam
-    runtime: nvidia
-    depends_on:
-      lidar:
-        condition: service_healthy
+    container_name: swarmdeck-aslan-vectornav
     command:
       - bash
       - -c
@@ -139,12 +135,40 @@ services:
         /app/swarmdeck/adapters/adapter_ros2/launch/aslan_bunker.launch.py
         start_base:=false
         start_lidar:=false
-        start_slam:=true
-        start_imu:=true
+        start_slam:=false
         start_vectornav:=${ASLAN_START_VECTORNAV:-true}
-        imu_topic:=${ASLAN_IMU_TOPIC:-/vectornav/imu}
-        config_file:=/app/swarmdeck/adapters/adapter_ros2/config/${ASLAN_SUPERODOM_CONFIG:-aslan_superodom.yaml}
-        calibration_file:=/app/swarmdeck/adapters/adapter_ros2/config/${ASLAN_SUPERODOM_CALIB:-aslan_superodom_calibration.yaml}
+
+  # Aslan's odometry (/laser_odometry): Fast-LIVO2 (swarmdeck-fast-livo2:local)
+  # or SuperOdometry (bunker:dev), selected by ASLAN_ODOMETRY_BACKEND.
+  slam:
+    image: ${ASLAN_ODOMETRY_IMAGE:-swarmdeck-fast-livo2:local}
+    container_name: swarmdeck-aslan-slam
+    network_mode: host
+    ipc: host
+    privileged: true
+    runtime: nvidia
+    depends_on:
+      lidar:
+        condition: service_healthy
+      vectornav:
+        condition: service_started
+    volumes:
+      - /dev:/dev
+      - ${ASLAN_MIST_WS:-/ssd/mist_ws_ros2}:/workspace:ro
+      - ${ROBOT_REPO:-/ssd/swarmdeck}:/app/swarmdeck:ro
+      - ${ASLAN_OVERLAY:-/ssd/swarmdeck/.aslan_ros}/install:/aslan_overlay:ro
+    environment:
+      ROS_DOMAIN_ID: *ros_domain
+      LD_LIBRARY_PATH: "/usr/local/lib:${LD_LIBRARY_PATH:-}"
+      RMW_IMPLEMENTATION: rmw_fastrtps_cpp
+      FASTRTPS_DEFAULT_PROFILES_FILE: /app/swarmdeck/deploy/dds/fastdds_large_data.xml
+      ASLAN_ODOMETRY_BACKEND: ${ASLAN_ODOMETRY_BACKEND:-fast_livo2}
+      ASLAN_IMU_TOPIC: ${ASLAN_IMU_TOPIC:-/vectornav/imu}
+      ASLAN_SUPERODOM_CONFIG: ${ASLAN_SUPERODOM_CONFIG:-aslan_superodom.yaml}
+      ASLAN_SUPERODOM_CALIB: ${ASLAN_SUPERODOM_CALIB:-aslan_superodom_calibration.yaml}
+    command:
+      - bash
+      - /app/swarmdeck/adapters/adapter_ros2/launch/aslan_odometry.sh
     healthcheck:
       test:
         - CMD-SHELL
@@ -153,7 +177,6 @@ services:
           . /opt/ros/humble/setup.sh &&
           . /workspace/install/setup.sh 2>/dev/null || true &&
           . /aslan_overlay/setup.sh 2>/dev/null || true &&
-          pgrep -f '^/aslan_overlay/lib/super_odometry/imu_preintegration_node( |$)' >/dev/null &&
           timeout --signal=SIGINT --kill-after=1s 4s ros2 topic list 2>/dev/null | grep -qx '/laser_odometry'
       interval: 20s
       timeout: 12s
@@ -195,7 +218,7 @@ services:
       - -p
       - planar:=true
       - -p
-      - use_receive_time:=true
+      - use_receive_time:=${ASLAN_ODOM_TF_RECEIVE_TIME:-false}
     restart: unless-stopped
 
 

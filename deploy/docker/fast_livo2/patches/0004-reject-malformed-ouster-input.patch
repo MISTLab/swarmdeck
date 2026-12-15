@@ -1,0 +1,97 @@
+--- a/deploy/docker/fast_livo2/vendor/fast_livo/include/preprocess.h
++++ b/deploy/docker/fast_livo2/vendor/fast_livo/include/preprocess.h
+@@ -175,6 +175,8 @@
+   int lidar_type, point_filter_num, N_SCANS;
+   
+   double blind, blind_sqr;
++  // Zero preserves upstream timing acceptance; configure from the sensor scan rate.
++  double max_ouster_point_time_s = 0.0;
+   bool feature_enabled, given_offset_time;
+   ros::Publisher pub_full, pub_surf, pub_corn;
+ 
+--- a/deploy/docker/fast_livo2/vendor/fast_livo/src/preprocess.cpp
++++ b/deploy/docker/fast_livo2/vendor/fast_livo/src/preprocess.cpp
+@@ -299,6 +299,18 @@
+   pl_full.clear();
+   pcl::PointCloud<ouster_ros::Point> pl_orig;
+   pcl::fromROSMsg(*msg, pl_orig);
++  if (max_ouster_point_time_s > 0.0)
++  {
++    for (const auto &point : pl_orig.points)
++    {
++      if (static_cast<double>(point.t) > max_ouster_point_time_s * 1e9)
++      {
++        ROS_WARN("dropping Ouster scan: point time %.6f s exceeds %.6f s",
++                 point.t * 1e-9, max_ouster_point_time_s);
++        return;
++      }
++    }
++  }
+   int plsize = pl_orig.size();
+   pl_corn.reserve(plsize);
+   pl_surf.reserve(plsize);
+@@ -312,6 +324,10 @@
+ 
+     for (uint i = 0; i < plsize; i++)
+     {
++      // Organized Ouster clouds carry NaN xyz for missing/out-of-range returns.
++      // A NaN passes `range < blind_sqr`; never pass it to a dense PCL cloud.
++      if (!std::isfinite(pl_orig.points[i].x) || !std::isfinite(pl_orig.points[i].y) ||
++          !std::isfinite(pl_orig.points[i].z)) continue;
+       double range =
+           pl_orig.points[i].x * pl_orig.points[i].x + pl_orig.points[i].y * pl_orig.points[i].y + pl_orig.points[i].z * pl_orig.points[i].z;
+       if (range < blind_sqr) continue;
+@@ -336,6 +352,7 @@
+     {
+       PointCloudXYZI &pl = pl_buff[j];
+       int linesize = pl.size();
++      if (linesize < 2) continue;
+       vector<orgtype> &types = typess[j];
+       types.clear();
+       types.resize(linesize);
+@@ -361,6 +378,10 @@
+     {
+       if (i % point_filter_num != 0) continue;
+ 
++      // Organized Ouster clouds carry NaN xyz for missing/out-of-range returns.
++      // A NaN passes `range < blind_sqr`; never pass it to a dense PCL cloud.
++      if (!std::isfinite(pl_orig.points[i].x) || !std::isfinite(pl_orig.points[i].y) ||
++          !std::isfinite(pl_orig.points[i].z)) continue;
+       double range =
+           pl_orig.points[i].x * pl_orig.points[i].x + pl_orig.points[i].y * pl_orig.points[i].y + pl_orig.points[i].z * pl_orig.points[i].z;
+ 
+--- a/deploy/docker/fast_livo2/vendor/fast_livo/src/LIVMapper.cpp
++++ b/deploy/docker/fast_livo2/vendor/fast_livo/src/LIVMapper.cpp
+@@ -91,6 +91,7 @@
+   nh.param<bool>("imu/ba_bg_est_en", ba_bg_est_en, true);
+ 
+   nh.param<double>("preprocess/blind", p_pre->blind, 0.01);
++  nh.param<double>("preprocess/max_ouster_point_time_s", p_pre->max_ouster_point_time_s, 0.0);
+   nh.param<double>("preprocess/filter_size_surf", filter_size_surf_min, 0.5);
+   nh.param<int>("preprocess/lidar_type", p_pre->lidar_type, AVIA);
+   nh.param<int>("preprocess/scan_line", p_pre->N_SCANS, 6);
+@@ -761,6 +762,13 @@
+   // cout<<"got feature"<<endl;
+   PointCloudXYZI::Ptr ptr(new PointCloudXYZI());
+   p_pre->process(msg, ptr);
++  // A rejected/all-invalid scan must not advance either stamp or enter the queue.
++  // sync_packages cannot consume a cloud with <= 1 point.
++  if (ptr->points.size() <= 1)
++  {
++    mtx_buffer.unlock();
++    return;
++  }
+   const double scan_begin = ros::toSec(msg->header.stamp);
+   const double scan_end =
+       scan_begin + (ptr->points.empty() ? 0.0 : ptr->points.back().curvature / double(1000));
+--- a/deploy/docker/fast_livo2/config/botman_ouster.yaml
++++ b/deploy/docker/fast_livo2/config/botman_ouster.yaml
+@@ -114,6 +114,8 @@
+       exposure_time_init: 0.0
+ 
+     preprocess:
++      # 10 Hz Ouster: reject malformed multi-second offsets; do not re-stamp.
++      max_ouster_point_time_s: 0.12
+       point_filter_num: 1
+       filter_size_surf: 0.1
+       lidar_type: 3      # OUST64. Selects oust64_handler in preprocess.cpp.
