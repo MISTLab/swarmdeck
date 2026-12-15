@@ -8,6 +8,7 @@ import json
 import signal
 import urllib.request
 from typing import Any
+from uuid import uuid4
 
 
 def fleet_ready(frame: dict[str, Any], robot_ids: set[str]) -> bool:
@@ -42,6 +43,61 @@ def read_fleet(url: str) -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
+def command_accepted(frame: dict[str, Any], command_id: str, robot_id: str) -> bool:
+    return (
+        frame.get("type") == "command_result"
+        and frame.get("command_id") == command_id
+        and frame.get("robot_id") == robot_id
+        and frame.get("command") == "explore"
+        and frame.get("outcome") == "accepted"
+    )
+
+
+async def start_robot(ws: Any, robot_id: str, stopped: asyncio.Event) -> bool:
+    """Retry transient MGG service-start races until the robot admits Explore."""
+    attempts = 24
+    for attempt in range(attempts):
+        if stopped.is_set():
+            return False
+        command_id = str(uuid4())
+        await ws.send(
+            json.dumps(
+                {
+                    "type": "start_explore",
+                    "robot_id": robot_id,
+                    "command_id": command_id,
+                }
+            )
+        )
+        refused = False
+        deadline = asyncio.get_running_loop().time() + 10
+        while not stopped.is_set() and asyncio.get_running_loop().time() < deadline:
+            try:
+                raw = await asyncio.wait_for(ws.recv(), timeout=1)
+            except asyncio.TimeoutError:
+                continue
+            try:
+                result = json.loads(raw)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(result, dict) or result.get("command_id") != command_id:
+                continue
+            if command_accepted(result, command_id, robot_id):
+                print(f"[sim] exploration accepted by {robot_id}", flush=True)
+                return True
+            if result.get("type") == "command_result":
+                print(
+                    f"[sim] exploration attempt {attempt + 1} refused by "
+                    f"{robot_id}: {result.get('reason', 'unknown reason')}",
+                    flush=True,
+                )
+                refused = True
+                break
+        if attempt + 1 < attempts and not stopped.is_set():
+            await asyncio.sleep(5 if refused else 1)
+    return False
+
+
 async def run(ws_url: str, duration: float, robot_ids: set[str]) -> None:
     import websockets
 
@@ -62,14 +118,30 @@ async def run(ws_url: str, duration: float, robot_ids: set[str]) -> None:
                         await asyncio.sleep(1)
                         continue
                     if fleet_ready(frame, robot_ids):
-                        await ws.send(json.dumps({"type": "start_explore", "robot_id": ""}))
-                        print(f"[sim] started fleet exploration for {duration:g}s", flush=True)
+                        started = set()
                         try:
+                            for robot_id in sorted(robot_ids):
+                                if not await start_robot(ws, robot_id, stopped):
+                                    raise RuntimeError(
+                                        f"exploration was not accepted by {robot_id}"
+                                    )
+                                started.add(robot_id)
+                            print(
+                                f"[sim] all robots accepted exploration for {duration:g}s",
+                                flush=True,
+                            )
                             await asyncio.wait_for(stopped.wait(), timeout=duration)
                         except asyncio.TimeoutError:
                             pass
-                        await ws.send(json.dumps({"type": "stop_explore", "robot_id": ""}))
-                        print("[sim] stopped fleet exploration", flush=True)
+                        finally:
+                            for robot_id in sorted(started):
+                                await ws.send(
+                                    json.dumps(
+                                        {"type": "stop_explore", "robot_id": robot_id}
+                                    )
+                                )
+                            if started:
+                                print("[sim] stopped fleet exploration", flush=True)
                         return
         except Exception as exc:
             if not stopped.is_set():

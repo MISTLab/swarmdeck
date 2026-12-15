@@ -1,4 +1,4 @@
-from adapters.adapter_sim.explore_schedule import fleet_ready
+from adapters.adapter_sim.explore_schedule import command_accepted, fleet_ready
 
 
 def test_exploration_waits_for_every_robot_to_be_online_and_capable():
@@ -70,3 +70,16 @@ def test_exploration_refuses_stale_or_mixed_mapping_authority():
     assert not fleet_ready(
         {"robots": [robot("robot_0", "run-a", 0.2), robot("robot_1", "run-b", 0.2)]}, ids
     )
+
+
+def test_exploration_requires_matching_adapter_acceptance():
+    accepted = {
+        "type": "command_result",
+        "command_id": "cmd-1",
+        "robot_id": "robot_0",
+        "command": "explore",
+        "outcome": "accepted",
+    }
+    assert command_accepted(accepted, "cmd-1", "robot_0")
+    assert not command_accepted(accepted, "cmd-2", "robot_0")
+    assert not command_accepted({**accepted, "outcome": "refused"}, "cmd-1", "robot_0")
