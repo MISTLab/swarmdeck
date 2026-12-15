@@ -24,3 +24,8 @@ profiles keep their documented ROS domains separate. Video uses RTSP ingest on
 
 See [hardware bring-up](../operations/hardware-bringup.md) for the common
 procedure and the per-robot pages for prerequisites and safety exceptions.
+
+The Fleet footer also offers full deployment by robot profile when Cortex is
+running with `CORTEX_DEPLOY_ENABLED=true`. Deploy runs the same sync/build/restart/verify
+workflow as `make deploy ROBOT=aslan` and displays its status and log.
+See [Cortex deployment setup](../../agent/README.md#fleet-deployment-control).

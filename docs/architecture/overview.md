@@ -98,3 +98,10 @@ SwarmDeck standardizes coordinate frames across heterogeneous robots:
 
 The `reset` capability is strictly simulation-only (`adapter_sim`, `mock_adapter`). Hardware
 adapters must never advertise or implement `reset`.
+
+### Fleet deployment control
+
+The Fleet deployment control calls Cortex over `/api/agent/deployments`.
+Cortex executes the repository Makefile through its operator workspace and SSH
+credentials, independently of model providers; fleet server telemetry continues
+during deployment. See [deployment controls](../../agent/README.md#fleet-deployment-control).

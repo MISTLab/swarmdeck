@@ -129,6 +129,8 @@ sync_repo() {
   local flags=(
     -a --partial -e "$RSYNC_RSH"
     --exclude=.git/ --exclude=.deploy/ --exclude=.env --exclude=.env.*
+    --exclude=research/ --exclude=.codex/ --exclude=.agents/ --exclude=.aws/
+    --exclude=agent/.venv/
     --exclude=__pycache__/ --exclude='*.pyc' --exclude='*.pre-duck-map-*'
     --exclude=sessions/ --exclude=server/.venv/ --exclude=ui/node_modules/
     --exclude=ui/dist/ --exclude=swarmdeck_ros/build/

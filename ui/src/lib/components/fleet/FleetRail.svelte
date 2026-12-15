@@ -1,6 +1,7 @@
 <script lang="ts">
   import { Brain, PanelLeftClose, Trash2, UsersRound } from 'lucide-svelte';
   import RobotCard from './RobotCard.svelte';
+  import DeployPanel from './DeployPanel.svelte';
   import CortexChatView from '$lib/components/agent/CortexChatView.svelte';
   import { actions } from '$lib/api/connection';
   import { fleet } from '$lib/stores/fleet.svelte';
@@ -92,6 +93,7 @@
       {/if}
     </div>
     <footer class="shrink-0 border-t border-border/70 p-2">
+      <DeployPanel />
       <button
         class="flex h-10 w-full items-center justify-center rounded-full bg-accent-container px-3 text-xs font-semibold text-accent-container-fg transition-colors hover:brightness-95 disabled:opacity-40"
         disabled={!exploring && !canExplore}
