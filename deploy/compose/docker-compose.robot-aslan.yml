@@ -1,3 +1,9 @@
+include:
+  # Onboard peer mapping (profile peer_mapping): aslan's Swarm-SLAM peer and
+  # MOLA sidecar. Aslan has no deskew, so its captures are occupied-only
+  # (SWARMDECK_CAPTURE_PROVIDER=unknown in deploy/robots/aslan.env).
+  - docker-compose.robot-peer.yml
+
 # Aslan bring-up owned by SwarmDeck. MIST's ROS 2 workspace is mounted
 # read-only; generated ROS artifacts live under /ssd/swarmdeck/.aslan_ros.
 #
@@ -43,8 +49,13 @@ services:
       FASTDDS_BUILTIN_TRANSPORTS: UDPv4
       SWARMDECK_ROBOT_ID: aslan_0
       SWARMDECK_ROBOT_CONFIG: /app/swarmdeck/adapters/adapter_ros2/config/aslan_bunker.yaml
+      SWARMDECK_MISSION_ID: "${SWARMDECK_MISSION_ID:-}"
+      SWARMDECK_PEER_NAMES: '${SWARMDECK_PEER_NAMES:-["aslan_0"]}'
+      SWARMDECK_MAPS_ROOT: /maps
+      SWARMDECK_PLANNER_RESOLUTION_M: "${SWARMDECK_PLANNER_RESOLUTION_M:-}"
     volumes:
       - ${ROBOT_REPO:-/ssd/swarmdeck}:/app/swarmdeck:ro
+      - onboard_peer_maps:/maps:ro
     command:
       - bash
       - -lc
@@ -237,13 +248,14 @@ services:
       start_period: 20s
     restart: unless-stopped
 
-  # bunker:dev already has rclpy. websockets is a one-time --user install into
-  # /ssd/swarmdeck/.aslan_pip (the Jetson pip index does not carry it):
-  #   docker run --rm --entrypoint pip3 \
-  #     -v /ssd/swarmdeck/.aslan_pip:/root/.local bunker:dev \
-  #     install --user --index-url https://pypi.org/simple websockets==10.4
+  # Uses swarmdeck-robot-ros2:local (matching Botman and the media service) so
+  # adapter_ros2.py has MGG v2 mgg_msgs, swarmdeck_protocol, and websockets
+  # compiled in. bunker_msgs (/bunker_status) degrades gracefully if absent.
   adapter:
-    image: bunker:dev
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.robot-ros2
+    image: swarmdeck-robot-ros2:local
     container_name: swarmdeck-aslan-adapter
     depends_on:
       lidar:
@@ -258,15 +270,12 @@ services:
         condition: service_started
       oak_mount_tf:
         condition: service_started
+      ouster_mount_tf:
+        condition: service_started
     network_mode: host
     ipc: host
     volumes:
-      - ${ASLAN_MIST_WS:-/ssd/mist_ws_ros2}:/workspace:ro
-      # `/app/swarmdeck`, matching every other robot and the `aslan-stack`
-      # anchor above. This service used to mount the repo at `/app` instead,
-      # which is why aslan alone needed different paths in its command.
       - ${ROBOT_REPO:-/ssd/swarmdeck}:/app/swarmdeck:ro
-      - ${ROBOT_REPO:-/ssd/swarmdeck}/.aslan_pip:/root/.local:ro
     environment:
       RMW_IMPLEMENTATION: rmw_fastrtps_cpp
       ROS_DOMAIN_ID: *ros_domain
@@ -283,6 +292,47 @@ services:
       - "${BACKEND_HOST:?set BACKEND_HOST to the SwarmDeck operator host}"
       - --port
       - "${BACKEND_PORT:-8080}"
+    restart: unless-stopped
+
+  # The peer reads its scans in os_lidar and its pose in aslan_base_link, so
+  # it needs aslan_base_link -> os_sensor (the Ouster driver publishes only
+  # os_sensor -> os_lidar). Check:
+  #   ros2 run tf2_ros tf2_echo aslan_base_link os_lidar
+  #   -> Translation [0, 0, 0], Rotation quaternion [0, 0, 1, 0]
+  ouster_mount_tf:
+    image: swarmdeck-robot-ros2:local
+    container_name: swarmdeck-aslan-ouster-tf
+    depends_on:
+      lidar:
+        condition: service_started
+    network_mode: host
+    ipc: host
+    environment:
+      RMW_IMPLEMENTATION: rmw_fastrtps_cpp
+      ROS_DOMAIN_ID: *ros_domain
+    command:
+      - ros2
+      - run
+      - tf2_ros
+      - static_transform_publisher
+      - --x
+      - "${ASLAN_OUSTER_X:-0.0}"
+      - --y
+      - "${ASLAN_OUSTER_Y:-0.0}"
+      - --z
+      - "${ASLAN_OUSTER_Z:--0.03618}"
+      - --qx
+      - "0"
+      - --qy
+      - "0"
+      - --qz
+      - "0"
+      - --qw
+      - "1"
+      - --frame-id
+      - aslan_base_link
+      - --child-frame-id
+      - os_sensor
     restart: unless-stopped
 
   # Same OAK-D RGB-D profile as Botman. depthai_ros_driver must be in the
@@ -400,3 +450,4 @@ services:
 
 volumes:
   duck_detector_models:
+  onboard_peer_maps:

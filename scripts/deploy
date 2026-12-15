@@ -70,6 +70,14 @@ load_profile() {
   # shellcheck disable=SC1090
   source "$profile"
 
+  if [[ -z "${SWARMDECK_MISSION_ID:-}" ]]; then
+    local fetched_mission
+    fetched_mission="$(curl -fsS -m 2 "http://${BACKEND_HOST}:${BACKEND_PORT}/api/config" 2>/dev/null | python3 -c 'import sys, json; print(json.load(sys.stdin).get("mission_id") or "")' 2>/dev/null || true)"
+    if [[ -n "$fetched_mission" ]]; then
+      export SWARMDECK_MISSION_ID="$fetched_mission"
+    fi
+  fi
+
   : "${DEPLOY_GLOBAL_ENV_KEYS:?fleet config must define DEPLOY_GLOBAL_ENV_KEYS}"
   : "${DEPLOY_SSH_HOST:?profile must define DEPLOY_SSH_HOST}"
   : "${DEPLOY_REMOTE_REPO:?profile must define DEPLOY_REMOTE_REPO}"
