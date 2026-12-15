@@ -56,6 +56,12 @@ LAUNCH_PID=$!
 
 cleanup() {
   echo "[sim] shutting down"
+  # Let the simulation-only exploration controller send stop_explore while
+  # the dashboard and adapter are still available.
+  if [ -n "${EXPLORE_PID:-}" ]; then
+    kill -TERM "${EXPLORE_PID}" 2>/dev/null || true
+    wait "${EXPLORE_PID}" 2>/dev/null || true
+  fi
   kill "${ADAPTER_PID:-}" "${LAUNCH_PID}" "${MEDIA_PIDS[@]:-}" 2>/dev/null || true
   wait || true
 }
@@ -77,6 +83,25 @@ if [ -n "${SWARMDECK_ROBOT_COUNT:-}" ]; then
 fi
 python3 /app/adapters/adapter_sim/adapter_sim.py "${ADAPTER_ARGS[@]}" &
 ADAPTER_PID=$!
+
+if [ "${EXPLORE_SECONDS}" -gt 0 ]; then
+  ROBOT_COUNT="${SWARMDECK_ROBOT_COUNT:-$(python3 - "$CONFIG" <<'PY'
+import sys, yaml
+print((yaml.safe_load(open(sys.argv[1])).get("fleet") or {}).get("robot_count", 4))
+PY
+)}"
+  ROBOT_PREFIX="$(python3 - "$CONFIG" <<'PY'
+import sys, yaml
+print((yaml.safe_load(open(sys.argv[1])).get("fleet") or {}).get("robot_prefix", "robot_"))
+PY
+)"
+  python3 /app/adapters/adapter_sim/explore_schedule.py \
+    --url "ws://${BACKEND_HOST}:${BACKEND_PORT}/ws" \
+    --duration "${EXPLORE_SECONDS}" \
+    --robots "${ROBOT_COUNT}" \
+    --prefix "${ROBOT_PREFIX}" &
+  EXPLORE_PID=$!
+fi
 
 # Video, the same way a real robot delivers it: H.264 to MediaMTX over RTSP,
 # then WHEP to the browser. adapter_sim deliberately sends no images over the
