@@ -2,8 +2,8 @@
 """CPU-based live Gaussian Splat (SWGS v1) publisher for SwarmDeck.
 
 Polls the SwarmDeck server's active replica component, fetches immutable
-colored point-cloud submap chunks over HTTP, voxel-downsamples and fits local
-oriented Gaussian surfels (tangent/normal covariance + quaternion + linear RGB),
+colored point-cloud submap chunks over HTTP, voxel-downsamples and fits
+oriented 2DGS-style flat Gaussian surfels using 3x3x3 spatial neighborhood PCA,
 and atomically publishes ``global.swgs`` + ``global.swgs.manifest.json``
 conforming to ``reconstruction_routes.py`` schema v2.
 
@@ -37,6 +37,8 @@ _XYZ_MAGIC = b"SDXYZ1\x00\x00"
 _XYZRGBA_MAGIC = b"SDRGB1\x00\x00"
 _SWGS_MAGIC = b"SWGS"
 _SWGS_VERSION = 1
+_LIGHT_DIR = np.array([0.35, 0.55, 0.76], dtype=np.float64)
+_LIGHT_DIR /= np.linalg.norm(_LIGHT_DIR)
 
 
 def _http_get(url: str, timeout: float = 15.0) -> bytes:
@@ -49,19 +51,28 @@ def _http_get_json(url: str, timeout: float = 10.0) -> dict:
     return json.loads(_http_get(url, timeout=timeout).decode("utf-8"))
 
 
-def _decode_chunk(raw: bytes) -> tuple[np.ndarray, np.ndarray]:
-    """Decode SDXYZ1 or SDRGB1 chunk into (N, 3) float32 xyz and (N, 3) float32 sRGB [0,1].
+def _srgb_to_linear(rgb: np.ndarray) -> np.ndarray:
+    c = np.clip(rgb, 0.0, 1.0)
+    return np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4).astype(
+        np.float32
+    )
+
+
+def _decode_chunk(raw: bytes) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Decode SDXYZ1 or SDRGB1 chunk into (xyz, srgb, colored_mask).
 
     Matches ``autonomy.mapping.decode_xyz_f32`` / ``decode_xyzrgba_f32_u8``:
     8-byte magic + uint64 count, followed by planar float32 XYZ (12*N bytes)
     and, for SDRGB1, uint8 RGBA (4*N bytes).
     """
+    empty_xyz = np.empty((0, 3), dtype=np.float32)
+    empty_col = np.empty((0,), dtype=bool)
     if len(raw) < 16:
-        return np.empty((0, 3), dtype=np.float32), np.empty((0, 3), dtype=np.float32)
+        return empty_xyz, empty_xyz, empty_col
     magic = raw[:8]
     count = struct.unpack("<Q", raw[8:16])[0]
     if count == 0:
-        return np.empty((0, 3), dtype=np.float32), np.empty((0, 3), dtype=np.float32)
+        return empty_xyz, empty_xyz, empty_col
     if magic == _XYZRGBA_MAGIC:
         if len(raw) != 16 + count * 16:
             raise ValueError(
@@ -79,14 +90,8 @@ def _decode_chunk(raw: bytes) -> tuple[np.ndarray, np.ndarray]:
             .copy()
         )
         rgb = rgba[:, :3].astype(np.float32) / 255.0
-        uncolored = rgba[:, 3] == 0
-        if np.any(uncolored):
-            z = xyz[uncolored, 2]
-            t = np.clip((z + 0.5) / 3.0, 0.0, 1.0)
-            rgb[uncolored, 0] = 0.45 + 0.35 * t
-            rgb[uncolored, 1] = 0.52 + 0.28 * t
-            rgb[uncolored, 2] = 0.60 + 0.22 * t
-        return xyz, rgb
+        colored = rgba[:, 3] > 0
+        return xyz, rgb, colored
     if magic == _XYZ_MAGIC:
         if len(raw) != 16 + count * 12:
             raise ValueError(
@@ -97,19 +102,16 @@ def _decode_chunk(raw: bytes) -> tuple[np.ndarray, np.ndarray]:
             .reshape((-1, 3))
             .copy()
         )
-        z = xyz[:, 2]
-        t = np.clip((z + 0.5) / 3.0, 0.0, 1.0)
-        rgb = np.column_stack(
-            (0.45 + 0.35 * t, 0.52 + 0.28 * t, 0.60 + 0.22 * t)
-        ).astype(np.float32)
-        return xyz, rgb
+        rgb = np.zeros_like(xyz, dtype=np.float32)
+        colored = np.zeros((count,), dtype=bool)
+        return xyz, rgb, colored
     raise ValueError(f"Unknown chunk magic: {magic!r}")
 
 
 def _rotmats_to_quats_xyzw(R: np.ndarray) -> np.ndarray:
     """Vectorized (N, 3, 3) proper rotation matrices -> (N, 4) unit quaternions (x, y, z, w)."""
     n = R.shape[0]
-    q = np.zeros((n, 4), dtype=np.float32)
+    q = np.zeros((n, 4), dtype=np.float64)
     r00, r01, r02 = R[:, 0, 0], R[:, 0, 1], R[:, 0, 2]
     r10, r11, r12 = R[:, 1, 0], R[:, 1, 1], R[:, 1, 2]
     r20, r21, r22 = R[:, 2, 0], R[:, 2, 1], R[:, 2, 2]
@@ -146,17 +148,25 @@ def _rotmats_to_quats_xyzw(R: np.ndarray) -> np.ndarray:
         q[m3, 2] = 0.25 * s
 
     norms = np.linalg.norm(q, axis=1, keepdims=True)
-    norms = np.where(norms > 1e-8, norms, 1.0)
+    bad = (~np.isfinite(norms[:, 0])) | (norms[:, 0] < 1e-8)
+    if np.any(bad):
+        q[bad] = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+        norms[bad] = 1.0
     return (q / norms).astype(np.float32)
 
 
 def _voxel_surfels(
     xyz: np.ndarray,
     rgb: np.ndarray,
+    colored: np.ndarray,
     voxel_size: float,
     max_splats: int,
 ) -> np.ndarray:
-    """Voxel-aggregate points into oriented Gaussian surfels, returning (M, 14) float32 array.
+    """Voxel-aggregate points into crisp oriented 2DGS-style flat surfels.
+
+    Uses vectorized 3x3x3 spatial neighborhood PCA over padded 1D int64 voxel
+    keys so sparse LiDAR rings still produce accurate surface normals and
+    paper-thin oriented discs instead of thick isotropic spheres.
 
     Layout per splat (14 float32 = 56 bytes):
       xyz[3], scale[3], q_xyzw[4], linear_rgb[3], opacity[1]
@@ -164,6 +174,7 @@ def _voxel_surfels(
     finite = np.all(np.isfinite(xyz), axis=1)
     xyz = xyz[finite]
     rgb = rgb[finite]
+    colored = colored[finite]
     if xyz.shape[0] == 0:
         return np.empty((0, 14), dtype=np.float32)
 
@@ -171,73 +182,153 @@ def _voxel_surfels(
     while True:
         coords = np.floor(xyz / vs).astype(np.int64)
         mins = coords.min(axis=0)
-        shifted = coords - mins
-        dims = shifted.max(axis=0) + 1
-        # Pack into unique 1D keys (fall back to structured bytes if extent is huge).
-        if int(dims[0]) * int(dims[1]) * int(dims[2]) < (1 << 62):
-            keys = (
-                shifted[:, 0] * (int(dims[1]) * int(dims[2]))
-                + shifted[:, 1] * int(dims[2])
-                + shifted[:, 2]
+        # Shift by +1 so dx, dy, dz in {-1, 0, +1} stays >= 0 and never wraps.
+        shifted = (coords - mins) + 1
+        dims = shifted.max(axis=0) + 2
+        sy = int(dims[1])
+        sz = int(dims[2])
+        stride_x = sy * sz
+        if int(dims[0]) * stride_x < (1 << 62):
+            keys = shifted[:, 0] * stride_x + shifted[:, 1] * sz + shifted[:, 2]
+            uniq_keys, inv, counts = np.unique(
+                keys, return_inverse=True, return_counts=True
             )
-            uniq, inv, counts = np.unique(keys, return_inverse=True, return_counts=True)
+            use_1d_grid = True
         else:
-            uniq, inv, counts = np.unique(
+            uniq_keys, inv, counts = np.unique(
                 shifted, axis=0, return_inverse=True, return_counts=True
             )
+            use_1d_grid = False
         m = counts.shape[0]
         if m <= max_splats or vs >= 0.5:
             break
         vs *= 1.25
 
-    counts_f = counts.astype(np.float64)[:, None]
-    mean_xyz = np.zeros((m, 3), dtype=np.float64)
-    mean_rgb = np.zeros((m, 3), dtype=np.float64)
+    xyz64 = xyz.astype(np.float64, copy=False)
+    # Shift coordinates by global centroid for numerical stability in second moments.
+    origin = xyz64.mean(axis=0)
+    rel = xyz64 - origin
+
+    sum_rel = np.zeros((m, 3), dtype=np.float64)
     for ax in range(3):
-        mean_xyz[:, ax] = np.bincount(inv, weights=xyz[:, ax], minlength=m)
-        mean_rgb[:, ax] = np.bincount(inv, weights=rgb[:, ax], minlength=m)
-    mean_xyz /= counts_f
-    mean_rgb /= counts_f
+        sum_rel[:, ax] = np.bincount(inv, weights=rel[:, ax], minlength=m)
+    mean_xyz = sum_rel / counts[:, None] + origin
 
-    # Compute per-voxel covariance for oriented surfels (vectorized via bincount).
-    diff = xyz.astype(np.float64) - mean_xyz[inv]
+    # 6 unique outer-product sums per voxel: xx, xy, xz, yy, yz, zz
+    q_pairs = ((0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2))
+    outer_vox = np.zeros((m, 6), dtype=np.float64)
+    for idx_q, (i, j) in enumerate(q_pairs):
+        outer_vox[:, idx_q] = np.bincount(
+            inv, weights=rel[:, i] * rel[:, j], minlength=m
+        )
+
+    # Color accumulation: prefer camera-colored samples so uncolored LiDAR points
+    # in the same voxel do not wash out OAK-D RGB.
+    col_f = colored.astype(np.float64)
+    colored_counts = np.bincount(inv, weights=col_f, minlength=m)
+    sum_colored_rgb = np.zeros((m, 3), dtype=np.float64)
+    for ax in range(3):
+        sum_colored_rgb[:, ax] = np.bincount(
+            inv, weights=rgb[:, ax] * col_f, minlength=m
+        )
+
+    # 3x3x3 neighborhood accumulation via 27-offset sorted key lookup.
+    nbr_count = counts.astype(np.float64).copy()
+    nbr_voxels = np.ones((m,), dtype=np.int32)
+    nbr_sum = sum_rel.copy()
+    nbr_outer = outer_vox.copy()
+
+    if use_1d_grid:
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    if dx == 0 and dy == 0 and dz == 0:
+                        continue
+                    offset = dx * stride_x + dy * sz + dz
+                    target = uniq_keys + offset
+                    pos = np.searchsorted(uniq_keys, target)
+                    pos_clamped = np.minimum(pos, m - 1)
+                    hit = (pos < m) & (uniq_keys[pos_clamped] == target)
+                    if not np.any(hit):
+                        continue
+                    src = pos_clamped[hit]
+                    nbr_count[hit] += counts[src]
+                    nbr_voxels[hit] += 1
+                    nbr_sum[hit] += sum_rel[src]
+                    nbr_outer[hit] += outer_vox[src]
+
+    # Filter isolated 1-point noise floaters (0 neighbors and single raw point).
+    keep = (nbr_voxels > 1) | (counts > 1)
+    if np.any(keep):
+        mean_xyz = mean_xyz[keep]
+        nbr_count = nbr_count[keep]
+        nbr_voxels = nbr_voxels[keep]
+        nbr_sum = nbr_sum[keep]
+        nbr_outer = nbr_outer[keep]
+        colored_counts = colored_counts[keep]
+        sum_colored_rgb = sum_colored_rgb[keep]
+        m = mean_xyz.shape[0]
+
+    # Exact raw-point covariance in each voxel's 3x3x3 neighborhood.
+    mu = nbr_sum / nbr_count[:, None]
     cov = np.zeros((m, 3, 3), dtype=np.float64)
-    for i in range(3):
-        for j in range(i, 3):
-            c_ij = np.bincount(
-                inv, weights=diff[:, i] * diff[:, j], minlength=m
-            ) / np.maximum(counts - 1, 1)
-            cov[:, i, j] = c_ij
-            if i != j:
-                cov[:, j, i] = c_ij
+    for idx_q, (i, j) in enumerate(q_pairs):
+        c_ij = nbr_outer[:, idx_q] / nbr_count - mu[:, i] * mu[:, j]
+        cov[:, i, j] = c_ij
+        if i != j:
+            cov[:, j, i] = c_ij
 
-    # For single-point or nearly-degenerate voxels, use isotropic small spheres.
-    reg = (0.35 * vs) ** 2
-    sparse = counts < 3
-    cov[sparse] = np.eye(3, dtype=np.float64) * reg
-    cov[~sparse] += np.eye(3, dtype=np.float64) * ((0.12 * vs) ** 2)
+    sparse = nbr_count < 3
+    eps_cov = (0.05 * vs) ** 2
+    cov[sparse] = np.eye(3, dtype=np.float64) * ((0.35 * vs) ** 2)
+    cov[~sparse] += np.eye(3, dtype=np.float64) * eps_cov
 
-    eigvals, eigvecs = np.linalg.eigh(
-        cov
-    )  # ascending eigenvalues: [normal, tang2, tang1]
-    # Reorder columns to [tang1, tang2, normal] and enforce right-handed rotation (det = +1).
-    eigvals = eigvals[:, ::-1]
-    eigvecs = eigvecs[:, :, ::-1]
+    eigvals, eigvecs = np.linalg.eigh(cov)  # ascending: [normal, tang2, tang1]
+    eigvals = np.maximum(eigvals[:, ::-1], 1e-10)
+    eigvecs = eigvecs[:, :, ::-1]  # columns: [tang1, tang2, normal]
     dets = np.linalg.det(eigvecs)
     flip = dets < 0.0
     if np.any(flip):
         eigvecs[flip, :, 2] *= -1.0
 
-    scales = np.sqrt(np.maximum(eigvals, 1e-8))
-    # Scale surfels so adjacent voxels overlap smoothly without gaps.
-    scales[:, 0] = np.clip(scales[:, 0] * 1.45, 0.45 * vs, 1.8 * vs)
-    scales[:, 1] = np.clip(scales[:, 1] * 1.45, 0.45 * vs, 1.8 * vs)
-    scales[:, 2] = np.clip(scales[:, 2] * 0.90, 0.15 * vs, 0.75 * vs)
-    scales[sparse] = 0.55 * vs
+    # Paper-thin flat surfels (2DGS-style discs): tangent scales track local
+    # voxel density without blurry overspill; normal scale is very thin.
+    dense_t = np.clip((nbr_voxels.astype(np.float64) - 2.0) / 8.0, 0.0, 1.0)
+    base_t = (0.90 - 0.28 * dense_t) * vs  # 0.62*vs dense -> 0.90*vs sparse
+    s0 = np.sqrt(eigvals[:, 0])
+    s1 = np.sqrt(eigvals[:, 1])
+    s_ref = np.maximum(np.sqrt(s0 * s1), 1e-6)
+    ratio0 = np.clip(s0 / s_ref, 0.72, 1.35)
+    ratio1 = np.clip(s1 / s_ref, 0.72, 1.35)
+
+    scales = np.empty((m, 3), dtype=np.float64)
+    scales[:, 0] = np.clip(base_t * ratio0, 0.42 * vs, 1.15 * vs)
+    scales[:, 1] = np.clip(base_t * ratio1, 0.42 * vs, 1.15 * vs)
+    scales[:, 2] = np.clip(0.08 * vs, 0.002, 0.012)
+    if np.any(sparse):
+        scales[sparse] = 0.40 * vs
 
     quats = _rotmats_to_quats_xyzw(eigvecs)
-    linear_rgb = np.power(np.clip(mean_rgb, 0.0, 1.0), 2.2).astype(np.float32)
-    opacity = np.full((m, 1), 0.85, dtype=np.float32)
+
+    # Normal-shaded neutral height tint for uncolored LiDAR voxels; true OAK-D RGB
+    # for camera-colored voxels.
+    normals = eigvecs[:, :, 2]
+    shade = 0.58 + 0.42 * np.abs(normals @ _LIGHT_DIR)
+    z = mean_xyz[:, 2]
+    zt = np.clip((z + 0.5) / 3.0, 0.0, 1.0)
+    srgb = np.column_stack(
+        (
+            (0.46 + 0.30 * zt) * shade,
+            (0.53 + 0.26 * zt) * shade,
+            (0.62 + 0.20 * zt) * shade,
+        )
+    )
+    has_color = colored_counts > 0
+    if np.any(has_color):
+        srgb[has_color] = sum_colored_rgb[has_color] / colored_counts[has_color, None]
+
+    linear_rgb = _srgb_to_linear(srgb)
+    opacity = np.where(nbr_voxels >= 3, 0.98, 0.85).astype(np.float32)[:, None]
 
     out = np.hstack(
         (
@@ -326,7 +417,6 @@ def _select_component(components_payload: dict) -> tuple[str, str, str] | None:
     ]
     if not candidates:
         return None
-    # Prefer deployment composite if present, otherwise largest point count.
     deployment = [
         c
         for c in candidates
@@ -354,7 +444,7 @@ def _run_once(
     container_artifact_path: str,
     voxel_size: float,
     max_splats: int,
-    chunk_cache: OrderedDict[str, tuple[np.ndarray, np.ndarray]],
+    chunk_cache: OrderedDict[str, tuple[np.ndarray, np.ndarray, np.ndarray]],
     last_key: tuple[str, str, str] | None,
 ) -> tuple[str, str, str] | None:
     comps = _http_get_json(f"{server_url}/api/autonomy/replicas/components")
@@ -381,6 +471,7 @@ def _run_once(
 
     all_xyz: list[np.ndarray] = []
     all_rgb: list[np.ndarray] = []
+    all_colored: list[np.ndarray] = []
     t0 = time.monotonic()
     for submap in submaps:
         T_raw = submap.get("T_component_submap")
@@ -403,19 +494,23 @@ def _run_once(
                     chunk_cache.popitem(last=False)
             else:
                 chunk_cache.move_to_end(sha)
-            pts, cols = cached
+            pts, cols, col_mask = cached
             if pts.shape[0] == 0:
                 continue
             world_pts = pts @ R.T + t
             all_xyz.append(world_pts)
             all_rgb.append(cols)
+            all_colored.append(col_mask)
 
     if not all_xyz:
         return last_key
 
     xyz = np.concatenate(all_xyz, axis=0)
     rgb = np.concatenate(all_rgb, axis=0)
-    splats = _voxel_surfels(xyz, rgb, voxel_size=voxel_size, max_splats=max_splats)
+    colored = np.concatenate(all_colored, axis=0)
+    splats = _voxel_surfels(
+        xyz, rgb, colored, voxel_size=voxel_size, max_splats=max_splats
+    )
     if splats.shape[0] == 0:
         return last_key
 
@@ -449,8 +544,8 @@ def main() -> int:
         default="/app/sessions/reconstruction/global.swgs",
     )
     parser.add_argument("--interval", type=float, default=5.0)
-    parser.add_argument("--voxel-size", type=float, default=0.06)
-    parser.add_argument("--max-splats", type=int, default=60000)
+    parser.add_argument("--voxel-size", type=float, default=0.04)
+    parser.add_argument("--max-splats", type=int, default=80000)
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
 
@@ -460,7 +555,9 @@ def main() -> int:
     )
 
     out_dir = Path(args.out_dir)
-    chunk_cache: OrderedDict[str, tuple[np.ndarray, np.ndarray]] = OrderedDict()
+    chunk_cache: OrderedDict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = (
+        OrderedDict()
+    )
     last_key: tuple[str, str, str] | None = None
     log.info(
         "Starting live_splats publisher: server=%s out_dir=%s voxel=%.3fm max_splats=%d",
