@@ -397,8 +397,44 @@ async def get_robot_map_reset(robot_id: str, request_id: str | None = None) -> R
 
 
 async def reset_all_maps() -> Response:
-    if not os.environ.get("SWARMDECK_MISSION_ID"):
+    from uuid import uuid4
+
+    from .simulation_reset import _fresh, _read, reset_root
+
+    mission = os.environ.get("SWARMDECK_MISSION_ID")
+    if not mission:
         return JSONResponse({"error": "no active mission"}, status_code=409)
+    root = reset_root()
+    if root is not None:
+        heartbeat = _read(root / "supervisor.json")
+        if _fresh(heartbeat) and heartbeat.get("mission_id") == mission:
+            supported = heartbeat.get("supported_robot_ids", [])
+            targets = [
+                robot_id
+                for robot_id in supported
+                if isinstance(robot_id, str) and robot_id in registry.robots
+            ]
+            if targets:
+                results: dict[str, Any] = {}
+                all_ok = True
+                for robot_id in targets:
+                    resp = await reset_robot_map(robot_id, request_id=str(uuid4()))
+                    try:
+                        payload = json.loads(resp.body.decode())
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        payload = {"ok": False, "status_code": resp.status_code}
+                    results[robot_id] = payload
+                    if resp.status_code >= 400 or payload.get("phase") == "failed":
+                        all_ok = False
+                return JSONResponse(
+                    {
+                        "ok": all_ok,
+                        "robots": targets,
+                        "results": results,
+                    },
+                    status_code=202 if all_ok else 503,
+                    headers={"Cache-Control": "no-store"},
+                )
     return JSONResponse(
         {
             "ok": False,

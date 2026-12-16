@@ -23,6 +23,19 @@ fast_livo2)
     set -u
     exec ros2 launch /app/swarmdeck/adapters/adapter_ros2/launch/aslan_fast_livo2.launch.py
     ;;
+ultrafusion)
+    if [ ! -x /uf_ws/install/ultrafusion_reconstructed/lib/ultrafusion_reconstructed/uf_node ] && \
+       [ ! -x /uf_ws/install/lib/ultrafusion_reconstructed/uf_node ]; then
+        echo "ASLAN_ODOMETRY_BACKEND=ultrafusion but this image has no uf_node;" \
+            "set ASLAN_ODOMETRY_IMAGE to swarmdeck-ultrafusion:local" >&2
+        exit 2
+    fi
+    set +u
+    . /opt/ros/humble/setup.bash
+    . /uf_ws/install/setup.bash
+    set -u
+    exec ros2 launch /app/swarmdeck/adapters/adapter_ros2/launch/aslan_ultrafusion.launch.py
+    ;;
 superodometry)
     export LD_LIBRARY_PATH="/usr/local/lib:${LD_LIBRARY_PATH:-}"
     set +u

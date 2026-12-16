@@ -46,6 +46,7 @@ services:
       # mission; the host reset supervisor shares this directory.
       SWARMDECK_MISSION_ID: "${SWARMDECK_MISSION_ID:?Set a fresh fleet mission UUID}"
       SWARMDECK_SIM_RESET_DIR: /app/sessions/${SWARMDECK_SIM_RESET_NAME:-simulation-reset}
+      SWARMDECK_RECONSTRUCTION_DIR: /app/sessions/reconstruction
     # Host ports and the reset directory follow SWARMDECK_SIM_SLOT, so several
     # stacks can run side by side (deploy/simulation_launch.py sets them).
     ports:

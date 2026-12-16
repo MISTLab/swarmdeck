@@ -13,12 +13,14 @@ across product transitions.
 """
 
 import hashlib
+import io
 import json
 import math
 import os
 import time
 from pathlib import Path
 from threading import Event, Lock, Thread
+from types import SimpleNamespace
 
 import numpy as np
 import rclpy
@@ -35,7 +37,7 @@ from rclpy.qos import (
     qos_profile_sensor_data,
 )
 from nav_msgs.msg import Odometry
-from sensor_msgs.msg import CameraInfo, Image, PointCloud2, PointField
+from sensor_msgs.msg import CameraInfo, CompressedImage, Image, PointCloud2, PointField
 from sensor_msgs_py import point_cloud2
 from std_msgs.msg import Header, String
 from tf2_ros import Buffer, TransformListener, TransformException
@@ -806,9 +808,17 @@ class Bridge(Node):
             PointCloud2, p["cloud_topic"], self.raw_cloud, qos_profile_sensor_data
         )
         if p["color_topic"]:
-            self.sensor_node.create_subscription(
-                Image, p["color_topic"], self._color_image, qos_profile_sensor_data
-            )
+            if p["color_topic"].rstrip("/").endswith("/compressed"):
+                self.sensor_node.create_subscription(
+                    CompressedImage,
+                    p["color_topic"],
+                    self._color_compressed_image,
+                    qos_profile_sensor_data,
+                )
+            else:
+                self.sensor_node.create_subscription(
+                    Image, p["color_topic"], self._color_image, qos_profile_sensor_data
+                )
         if p["depth_topic"]:
             self.sensor_node.create_subscription(
                 Image, p["depth_topic"], self._depth_image, qos_profile_sensor_data
@@ -943,6 +953,39 @@ class Bridge(Node):
             daemon=True,
         )
         self.authority_heartbeat_thread.start()
+
+    def _color_compressed_image(self, message):
+        rgb = None
+        try:
+            import cv2
+
+            arr = np.frombuffer(message.data, dtype=np.uint8)
+            bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            if bgr is not None and bgr.ndim == 3 and bgr.shape[2] == 3:
+                rgb = np.ascontiguousarray(bgr[:, :, ::-1])
+        except Exception:
+            rgb = None
+        if rgb is None:
+            try:
+                from PIL import Image as PilImage
+
+                with PilImage.open(io.BytesIO(bytes(message.data))) as img:
+                    rgb = np.asarray(img.convert("RGB"), dtype=np.uint8)
+            except Exception:
+                with self._shared_lock:
+                    self.color_images_received += 1
+                    self.color_frames_rejected += 1
+                return
+        height, width = int(rgb.shape[0]), int(rgb.shape[1])
+        decoded = SimpleNamespace(
+            header=message.header,
+            width=width,
+            height=height,
+            step=width * 3,
+            encoding="rgb8",
+            data=rgb.tobytes(),
+        )
+        self._color_image(decoded)
 
     def _color_image(self, message):
         accepted = self._remember_color_frame(self.color_images, message, "color")
