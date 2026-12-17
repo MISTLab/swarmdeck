@@ -637,3 +637,39 @@ def test_simulated_camera_goals_need_the_planner_in_the_navigation_frame(sim_mod
 
     bridge.objective_planner = types.SimpleNamespace(frame="robot_0/map")
     assert "project_pixel" not in bridge.capabilities()
+
+def test_fleet_busy_retries_newest_frame_without_consuming_period(sim_module):
+    bridge = _camera_bridge(sim_module)
+    gate = bridge._fleet_inference_gate = threading.Lock()
+    bridge._fleet_inference_deferrals = 0
+    bridge._detection_enabled = True
+    bridge._last_detection_at = 0.0
+    bridge._detection_period_s = 0.0
+    bridge._camera_dirty = True
+    bridge._camera_frame = types.SimpleNamespace(header=1)
+    bridge._image_to_bgr = lambda msg: msg.header
+    with gate:
+        bridge.process_camera()
+    assert bridge.frames == []
+    assert bridge._camera_dirty
+    assert bridge._fleet_inference_deferrals == 1
+    assert bridge._last_detection_at == 0.0
+    bridge._camera_frame = types.SimpleNamespace(header=2)
+    bridge.process_camera()
+    assert bridge.frames == [2]
+    assert not bridge._camera_dirty
+    assert not gate.locked()
+
+
+def test_fleet_gate_released_on_camera_failure(sim_module):
+    bridge = _camera_bridge(sim_module)
+    bridge._fleet_inference_gate = threading.Lock()
+    bridge._detection_enabled = True
+    bridge._last_detection_at = 0.0
+    bridge._detection_period_s = 0.0
+    bridge._camera_dirty = True
+    bridge._camera_frame = types.SimpleNamespace(header=1)
+    bridge._image_to_bgr = MagicMock(side_effect=ValueError("bad frame"))
+    bridge.process_camera()
+    assert not bridge._fleet_inference_gate.locked()
+    bridge.node.get_logger().warn.assert_called_once()

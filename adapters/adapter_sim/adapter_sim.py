@@ -2465,6 +2465,26 @@ class RobotBridge(
         """
         if not self._camera_dirty or self._camera_frame is None:
             return
+        gate = getattr(self, "_fleet_inference_gate", None)
+        if gate is None:
+            self._process_camera_frame()
+            return
+        # Phase offsets alone drift when camera callbacks or inference run late.
+        # Never queue a stale frame or park a session executor thread. Leave
+        # dirty and the due time untouched for the next camera tick on contention.
+        if not self._detection_enabled or (
+            time.monotonic() - self._last_detection_at < self._detection_period_s
+        ):
+            return
+        if not gate.acquire(blocking=False):
+            self._fleet_inference_deferrals += 1
+            return
+        try:
+            self._process_camera_frame()
+        finally:
+            gate.release()
+
+    def _process_camera_frame(self) -> None:
         self._camera_dirty = False
         msg = self._camera_frame
 
@@ -2715,12 +2735,15 @@ def build_bridges(
     # Without a phase offset the fleet sends a synchronized inference burst,
     # which the single CPU detector rejects as `inference busy` even when the
     # average request rate is within its measured throughput.
+    inference_gate = threading.Lock()
     schedule_epoch = time.monotonic()
     for slot, bridge in enumerate(bridges):
         period = getattr(bridge, "_detection_period_s", None)
         if getattr(bridge, "_detector", None) is not None and isinstance(
             period, (int, float)
         ):
+            bridge._fleet_inference_gate = inference_gate
+            bridge._fleet_inference_deferrals = 0
             bridge._last_detection_at = detection_schedule_epoch(
                 schedule_epoch,
                 period,
