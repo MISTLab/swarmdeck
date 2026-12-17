@@ -105,7 +105,9 @@ def rig(monkeypatch):
     return node, robot
 
 
-def packet(sensor_tick=90, valid=True, hits=0, max_range=30.0, odom_pose=None):
+def packet(
+    sensor_tick=90, valid=True, hits=0, max_range=30.0, odom_pose=None, has_depth=True
+):
     pose = (1.0, 2.0, 0.0, 1.0, 0.0, 0.0, 0.0) + (0.0,) * 6
     odom_pose = pose if odom_pose is None else odom_pose
     points = np.zeros(hits, dtype=bridge.LIDAR_DTYPE)
@@ -121,8 +123,9 @@ def packet(sensor_tick=90, valid=True, hits=0, max_range=30.0, odom_pose=None):
         + struct.pack("<BIIIfI", 1, sensor_tick, 1, 1, max_range, hits)
         + points.tobytes()
         + struct.pack("<BIIIf", 1, sensor_tick, 1, 1, 60.0)
-        + b"\xff\x00\x00\x01"
-        + struct.pack("<f", 2.0)
+        + b"\xff\x00\x00"
+        + bytes((int(has_depth),))
+        + (struct.pack("<f", 2.0) if has_depth else b"")
         + b"\x00"  # No flight system.
     )
 
@@ -148,6 +151,31 @@ def test_capture_timestamps_and_empty_scan(rig):
         x == float("inf") for x in robot.pub_prox.publish.call_args.args[0].ranges
     )
     robot.pub_points.publish.assert_not_called()
+
+
+def test_camera_diagnostic_distinguishes_payload_from_ros_subscription(rig):
+    node, robot = rig
+    robot.id = "robot_0"
+    robot.camera_diag_last_at = -1e10
+    assert read(node, Socket(packet())) == "r"
+    report = node.get_logger().info.call_args.args[0]
+    assert "frames=1" in report
+    assert "depth_payloads=1" in report
+    assert "depth_subscribers=1" in report
+    assert "depth_published=1" in report
+    robot.pub_depth.publish.assert_called_once()
+
+
+def test_camera_diagnostic_reports_missing_sensor_payload(rig):
+    node, robot = rig
+    robot.id = "robot_1"
+    robot.camera_diag_last_at = -1e10
+    assert read(node, Socket(packet(has_depth=False))) == "r"
+    report = node.get_logger().info.call_args.args[0]
+    assert "depth_payloads=0" in report
+    assert "depth_subscribers=1" in report
+    assert "depth_published=0" in report
+    robot.pub_depth.publish.assert_not_called()
 
 
 def test_duplicate_rgbd_is_drained_before_next_robot(rig):

@@ -950,6 +950,10 @@ class RobotInterface:
         self.last_scan_tick = -1
         self.last_camera_tick = -1
         self.last_odom_tick = -1
+        self.camera_diag_last_at = time.monotonic()
+        self.camera_diag_frames = 0
+        self.camera_diag_depth_payloads = 0
+        self.camera_diag_depth_published = 0
         self.last_odom_pose: Optional[tuple[float, ...]] = None
         self.odom_pose_history: dict[int, tuple[float, ...]] = {}
         # A parked robot's raycast repeats byte for byte. The projections of
@@ -1739,6 +1743,28 @@ class ArgosBridge(Node):
             return
         robot.last_camera_tick = cam_tick
         camera_stamp = _stamp_of(cam_tick, ticks_per_second)
+        depth_subscribers = robot.pub_depth.get_subscription_count()
+        robot.camera_diag_frames = getattr(robot, "camera_diag_frames", 0) + 1
+        robot.camera_diag_depth_payloads = getattr(
+            robot, "camera_diag_depth_payloads", 0
+        ) + int(has_depth)
+        published_depth = bool(has_depth and depth_subscribers > 0)
+        robot.camera_diag_depth_published = getattr(
+            robot, "camera_diag_depth_published", 0
+        ) + int(published_depth)
+        now = time.monotonic()
+        if now - getattr(robot, "camera_diag_last_at", now) >= 30.0:
+            self.get_logger().info(
+                f"[{robot.id}] ARGoS RGB-D bridge, 30s sample: "
+                f"frames={robot.camera_diag_frames} "
+                f"depth_payloads={robot.camera_diag_depth_payloads} "
+                f"depth_subscribers={depth_subscribers} "
+                f"depth_published={robot.camera_diag_depth_published}"
+            )
+            robot.camera_diag_last_at = now
+            robot.camera_diag_frames = 0
+            robot.camera_diag_depth_payloads = 0
+            robot.camera_diag_depth_published = 0
 
         if robot.pub_image.get_subscription_count() > 0:
             image = Image()
@@ -1771,7 +1797,7 @@ class ArgosBridge(Node):
             info.p = [fx, 0.0, cx, 0.0, 0.0, fy, cy, 0.0, 0.0, 0.0, 1.0, 0.0]
             robot.pub_info.publish(info)
 
-        if has_depth and robot.pub_depth.get_subscription_count() > 0:
+        if published_depth:
             depth = Image()
             depth.header.stamp = camera_stamp
             depth.header.frame_id = robot.frame_camera

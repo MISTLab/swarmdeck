@@ -11,6 +11,7 @@ backend stays ROS-free.
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 import asyncio
 import importlib
 import json
@@ -173,6 +174,60 @@ def detection_schedule_epoch(
     size = max(1, fleet_size)
     phase = min(max(0, slot), size - 1) / size
     return now_s - period_s * (1.0 - phase)
+
+
+class FairInferenceGate:
+    """Nonblocking FIFO gate for one simulator process's detector.
+
+    Camera workers must not wait behind inference. A contending bridge records
+    one waiter and retries on its next camera tick; a successful caller keeps
+    the gate until its inference completes. Waiters that stop retrying are
+    dropped after ``stale_after_s`` so a disconnected camera cannot stall the
+    rest of the fleet.
+    """
+
+    def __init__(self, stale_after_s: float = 10.0):
+        self.stale_after_s = max(0.1, float(stale_after_s))
+        self._mutex = threading.Lock()
+        self._owner: str | None = None
+        self._waiters: OrderedDict[str, float] = OrderedDict()
+
+    def _drop_stale(self, now: float) -> None:
+        stale = [
+            robot_id
+            for robot_id, last_seen in self._waiters.items()
+            if now - last_seen > self.stale_after_s
+        ]
+        for robot_id in stale:
+            self._waiters.pop(robot_id, None)
+
+    def try_acquire(self, robot_id: str, now: float | None = None) -> bool:
+        now = time.monotonic() if now is None else float(now)
+        robot_id = str(robot_id)
+        with self._mutex:
+            self._drop_stale(now)
+            if self._owner is not None:
+                if self._owner != robot_id:
+                    self._waiters[robot_id] = now
+                return False
+            if self._waiters:
+                if next(iter(self._waiters)) != robot_id:
+                    self._waiters.setdefault(robot_id, now)
+                    return False
+                self._waiters.pop(robot_id, None)
+            self._owner = robot_id
+            return True
+
+    def release(self, robot_id: str) -> None:
+        with self._mutex:
+            if self._owner != str(robot_id):
+                raise RuntimeError("simulator inference gate released by non-owner")
+            self._owner = None
+
+    def cancel(self, robot_id: str) -> None:
+        """Remove an inactive camera from the wait queue."""
+        with self._mutex:
+            self._waiters.pop(str(robot_id), None)
 
 
 # Camera goals without a detector. The simulator renders depth only for a
@@ -859,6 +914,7 @@ class RobotBridge(
 
     def _on_camera(self, msg: Image) -> None:
         self._camera_frame = msg
+        self._camera_received_monotonic = time.monotonic()
         self._camera_dirty = True
 
     def _on_camera_depth(self, msg: Image) -> None:
@@ -2472,17 +2528,51 @@ class RobotBridge(
         # Phase offsets alone drift when camera callbacks or inference run late.
         # Never queue a stale frame or park a session executor thread. Leave
         # dirty and the due time untouched for the next camera tick on contention.
-        if not self._detection_enabled or (
-            time.monotonic() - self._last_detection_at < self._detection_period_s
-        ):
+        if not self._detection_enabled:
+            gate.cancel(self.id)
             return
-        if not gate.acquire(blocking=False):
+        if time.monotonic() - self._last_detection_at < self._detection_period_s:
+            return
+        if not gate.try_acquire(self.id):
             self._fleet_inference_deferrals += 1
+            self._fleet_inference_window_deferrals = getattr(
+                self, "_fleet_inference_window_deferrals", 0
+            ) + 1
+            self._report_fleet_inference_window(time.monotonic())
             return
+        granted_at = time.monotonic()
+        self._fleet_inference_window_grants = getattr(
+            self, "_fleet_inference_window_grants", 0
+        ) + 1
+        frame_age = max(
+            0.0,
+            granted_at - getattr(self, "_camera_received_monotonic", granted_at),
+        )
+        self._fleet_inference_window_max_frame_age_s = max(
+            frame_age,
+            getattr(self, "_fleet_inference_window_max_frame_age_s", 0.0),
+        )
+        self._report_fleet_inference_window(granted_at)
         try:
             self._process_camera_frame()
         finally:
-            gate.release()
+            gate.release(self.id)
+
+    def _report_fleet_inference_window(self, now: float) -> None:
+        last = getattr(self, "_fleet_inference_last_report_at", now)
+        if now - last < 30.0:
+            return
+        self.node.get_logger().info(
+            f"[{self.id}] simulator inference gate: "
+            f"grants={getattr(self, '_fleet_inference_window_grants', 0)} "
+            f"deferrals={getattr(self, '_fleet_inference_window_deferrals', 0)} "
+            f"max_frame_age_ms="
+            f"{1000 * getattr(self, '_fleet_inference_window_max_frame_age_s', 0.0):.1f}"
+        )
+        self._fleet_inference_last_report_at = now
+        self._fleet_inference_window_grants = 0
+        self._fleet_inference_window_deferrals = 0
+        self._fleet_inference_window_max_frame_age_s = 0.0
 
     def _process_camera_frame(self) -> None:
         self._camera_dirty = False
@@ -2735,7 +2825,7 @@ def build_bridges(
     # Without a phase offset the fleet sends a synchronized inference burst,
     # which the single CPU detector rejects as `inference busy` even when the
     # average request rate is within its measured throughput.
-    inference_gate = threading.Lock()
+    inference_gate = FairInferenceGate()
     schedule_epoch = time.monotonic()
     for slot, bridge in enumerate(bridges):
         period = getattr(bridge, "_detection_period_s", None)
@@ -2744,6 +2834,10 @@ def build_bridges(
         ):
             bridge._fleet_inference_gate = inference_gate
             bridge._fleet_inference_deferrals = 0
+            bridge._fleet_inference_window_grants = 0
+            bridge._fleet_inference_window_deferrals = 0
+            bridge._fleet_inference_window_max_frame_age_s = 0.0
+            bridge._fleet_inference_last_report_at = time.monotonic()
             bridge._last_detection_at = detection_schedule_epoch(
                 schedule_epoch,
                 period,
