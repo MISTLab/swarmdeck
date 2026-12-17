@@ -771,3 +771,32 @@ def test_fleet_gate_logs_deferrals_and_age_of_newest_frame(sim_module):
     assert "grants=1" in report
     assert "max_frame_age_ms=" in report
     assert bridge.frames == [2]
+
+
+def test_gate_releases_after_metrics_failure(sim_module):
+    bridge = _camera_bridge(sim_module)
+    gate = bridge._fleet_inference_gate = sim_module.FairInferenceGate()
+    bridge._detection_enabled = bridge._camera_dirty = True
+    bridge._camera_frame = object()
+    bridge._last_detection_at = bridge._detection_period_s = 0.0
+    bridge._report_fleet_inference_window = MagicMock(side_effect=RuntimeError("log"))
+    try:
+        bridge.process_camera()
+    except RuntimeError as exc:
+        assert str(exc) == "log"
+    else:
+        raise AssertionError("metrics failure not exercised")
+    assert gate.try_acquire("robot_1")
+    gate.release("robot_1")
+
+
+def test_retry_behind_disconnected_head_keeps_fifo_position(sim_module):
+    gate = sim_module.FairInferenceGate(stale_after_s=1)
+    assert gate.try_acquire("a", 0)
+    assert not gate.try_acquire("b", 0.1)
+    assert not gate.try_acquire("c", 0.2)
+    gate.release("a")
+    assert not gate.try_acquire("c", 0.9)
+    assert not gate.try_acquire("d", 1.3)
+    assert gate.try_acquire("c", 1.4)
+    gate.release("c")

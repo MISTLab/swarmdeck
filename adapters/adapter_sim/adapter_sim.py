@@ -212,7 +212,7 @@ class FairInferenceGate:
                 return False
             if self._waiters:
                 if next(iter(self._waiters)) != robot_id:
-                    self._waiters.setdefault(robot_id, now)
+                    self._waiters[robot_id] = now
                     return False
                 self._waiters.pop(robot_id, None)
             self._owner = robot_id
@@ -2540,20 +2540,20 @@ class RobotBridge(
             ) + 1
             self._report_fleet_inference_window(time.monotonic())
             return
-        granted_at = time.monotonic()
-        self._fleet_inference_window_grants = getattr(
-            self, "_fleet_inference_window_grants", 0
-        ) + 1
-        frame_age = max(
-            0.0,
-            granted_at - getattr(self, "_camera_received_monotonic", granted_at),
-        )
-        self._fleet_inference_window_max_frame_age_s = max(
-            frame_age,
-            getattr(self, "_fleet_inference_window_max_frame_age_s", 0.0),
-        )
-        self._report_fleet_inference_window(granted_at)
         try:
+            granted_at = time.monotonic()
+            self._fleet_inference_window_grants = getattr(
+                self, "_fleet_inference_window_grants", 0
+            ) + 1
+            frame_age = max(
+                0.0,
+                granted_at - getattr(self, "_camera_received_monotonic", granted_at),
+            )
+            self._fleet_inference_window_max_frame_age_s = max(
+                frame_age,
+                getattr(self, "_fleet_inference_window_max_frame_age_s", 0.0),
+            )
+            self._report_fleet_inference_window(granted_at)
             self._process_camera_frame()
         finally:
             gate.release(self.id)
