@@ -48,12 +48,23 @@ def read_fleet(url: str) -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
-def command_accepted(frame: dict[str, Any], command_id: str, robot_id: str) -> bool:
+def command_correlates(
+    frame: dict[str, Any], command_id: str, robot_id: str
+) -> bool:
     return (
         frame.get("type") == "command_result"
-        and frame.get("command_id") == command_id
+        and (
+            frame.get("command_id") == command_id
+            or frame.get("request_id") == command_id
+        )
         and frame.get("robot_id") == robot_id
         and frame.get("command") == "explore"
+    )
+
+
+def command_accepted(frame: dict[str, Any], command_id: str, robot_id: str) -> bool:
+    return (
+        command_correlates(frame, command_id, robot_id)
         and frame.get("outcome") == "accepted"
     )
 
@@ -85,7 +96,9 @@ async def start_robot(ws: Any, robot_id: str, stopped: asyncio.Event) -> bool:
                 result = json.loads(raw)
             except (TypeError, ValueError):
                 continue
-            if not isinstance(result, dict) or result.get("command_id") != command_id:
+            if not isinstance(result, dict) or not command_correlates(
+                result, command_id, robot_id
+            ):
                 continue
             if command_accepted(result, command_id, robot_id):
                 print(f"[sim] exploration accepted by {robot_id}", flush=True)

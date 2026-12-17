@@ -83,6 +83,16 @@ def test_exploration_requires_matching_adapter_acceptance():
     assert command_accepted(accepted, "cmd-1", "robot_0")
     assert not command_accepted(accepted, "cmd-2", "robot_0")
     assert not command_accepted({**accepted, "outcome": "refused"}, "cmd-1", "robot_0")
+    # The live adapter assigns its own command_id and echoes the websocket
+    # command's correlation ID in request_id.
+    adapter_result = {
+        **accepted,
+        "command_id": "adapter-command-42",
+        "request_id": "cmd-1",
+    }
+    assert command_accepted(adapter_result, "cmd-1", "robot_0")
+    assert not command_accepted(adapter_result, "cmd-2", "robot_0")
+    assert not command_accepted({**adapter_result, "robot_id": "robot_1"}, "cmd-1", "robot_0")
 
 
 def test_missing_mapping_epochs_never_establish_authority():
@@ -122,7 +132,9 @@ def test_retry_before_timing_and_stop_every_accepted_robot():
             request = sent[-1]
             return json.dumps({
                 "type": "command_result", "command": "explore",
-                "command_id": request["command_id"], "robot_id": request["robot_id"],
+                "command_id": f"adapter-{len(sent)}",
+                "request_id": request["command_id"],
+                "robot_id": request["robot_id"],
                 "outcome": "refused" if len(sent) == 1 else "accepted",
             })
 
