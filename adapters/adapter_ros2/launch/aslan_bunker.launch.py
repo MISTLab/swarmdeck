@@ -151,10 +151,16 @@ def generate_launch_description() -> LaunchDescription:
             },
         ],
     )
+    # imuPreintegration.cpp broadcasts an unrotated dynamic map -> os_lidar edge
+    # on /tf (every 4th frame), which hijacks os_lidar's static parent
+    # (aslan_base_link -> os_sensor -> os_lidar) in running tf2 buffers and
+    # breaks peer_mapping and MGG scan lookups. SuperOdometry never subscribes
+    # to /tf, so remapping it off /tf keeps the TF tree single-parented.
     imu_preintegration = Node(
         package="super_odometry",
         executable="imu_preintegration_node",
         output="screen",
+        remappings=[("/tf", "/superodom/tf")],
         parameters=[
             superodom_config,
             {
@@ -164,12 +170,18 @@ def generate_launch_description() -> LaunchDescription:
         ],
         condition=IfCondition(start_imu),
     )
-    superodom = GroupAction(
+    vectornav_group = GroupAction(
         [
             SetParameter(name="use_sim_time", value=False),
             vectornav,
             vn_sensor_msgs,
             vectornav_tf,
+        ],
+        condition=IfCondition(start_vectornav),
+    )
+    superodom = GroupAction(
+        [
+            SetParameter(name="use_sim_time", value=False),
             feature_extraction,
             laser_mapping,
             imu_preintegration,
@@ -211,6 +223,7 @@ def generate_launch_description() -> LaunchDescription:
             # one of the Jetson's currently-down native CAN controllers.
             DeclareLaunchArgument("can_interface", default_value="can2"),
             ouster,
+            vectornav_group,
             superodom,
             bunker,
         ]

@@ -16,7 +16,7 @@ import {
 const state = $state({
   goalMode: false,
   // Explore toward a goal the map does not reach yet, instead of failing it.
-  exploreIfUnknown: false,
+  exploreIfUnknown: true,
   // The drone whose next goal click is an "Explore here".
   exploreHereRobot: null as string | null,
   armed: 0,

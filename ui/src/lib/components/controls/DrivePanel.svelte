@@ -604,17 +604,6 @@
           <Crosshair class="h-3.5 w-3.5" />
           {navigation.goalMode ? 'Armed' : 'Set goal'}
         </button>
-        <label
-          class="mt-2 flex items-center gap-2 text-[10px] font-medium text-fg-muted"
-          title="If the planner can't route there yet (the goal is unexplored, or the robot isn't on its route map yet), explore toward it instead of failing, then go there once it can."
-        >
-          <input
-            type="checkbox"
-            checked={navigation.exploreIfUnknown}
-            onchange={(e) => navigation.setExploreIfUnknown(e.currentTarget.checked)}
-          />
-          Explore if unknown
-        </label>
         <button
           disabled={robot.nav_status !== 'active' && !robot.exploration_goal}
           class="mt-2 flex h-10 w-full items-center justify-center gap-1 rounded-full border

@@ -45,8 +45,8 @@ export class Map3DLayers {
   private trailsGroup = new THREE.Group();
   private detectionsGroup = new THREE.Group();
   private loopClosuresGroup = new THREE.Group();
-  private networkMesh: THREE.Mesh | null = null;
-  private networkSeq: number | null = null;
+  private networkGroup = new THREE.Group();
+  private networkMeshes = new Map<string, { mesh: THREE.Mesh; seq: number }>();
   private goalMarkers = new Map<string, GoalMarker>();
   private loopMarkers = new Map<string, LoopMarker>();
   private dependencies = new LayerDependencies();
@@ -60,6 +60,7 @@ export class Map3DLayers {
     this.group.add(this.trailsGroup);
     this.group.add(this.detectionsGroup);
     this.group.add(this.loopClosuresGroup);
+    this.group.add(this.networkGroup);
 
     // Goal cursor reticle
     this.cursorReticle = this.createCursorReticle();
@@ -161,7 +162,7 @@ export class Map3DLayers {
       this.updateDetections(options.time, options.getGroundZ);
     if (changed('loops', loopDependencies(robots, options.showPlans, mapStore.slamGraphs)))
       this.updateLoopClosures(options.showPlans);
-    this.updateNetworkDecal(options.showNetwork);
+    this.updateNetworkDecal(options.showNetwork, robots, options.getGroundZ);
   }
 
   private updatePads(robots: MapRobot[], getGroundZ?: (x: number, y: number) => number) {
@@ -178,7 +179,7 @@ export class Map3DLayers {
 
   public invalidate() {
     this.dependencies.clear();
-    this.networkSeq = null;
+    for (const entry of this.networkMeshes.values()) entry.seq = -1;
   }
 
   /**
@@ -469,45 +470,76 @@ export class Map3DLayers {
   }
 
 
-  private updateNetworkDecal(showNetwork: boolean) {
-    const networkLayer = mapStore.networkLayer;
-    if (showNetwork && networkLayer && networkLayer.canvas) {
-      if (!this.networkMesh) {
+  private updateNetworkDecal(
+    showNetwork: boolean,
+    robots: MapRobot[],
+    getGroundZ?: (x: number, y: number) => number
+  ) {
+    if (!showNetwork) {
+      this.networkGroup.visible = false;
+      return;
+    }
+    this.networkGroup.visible = true;
+    const isLocal = mapStore.viewMode === 'local' && Boolean(mapStore.viewRobot);
+    const layers = isLocal
+      ? (mapStore.networkLayer ? [mapStore.networkLayer] : [])
+      : mapStore.networkLayers.filter((layer) => fleet.isEnabled(layer.robotId));
+    const activeIds = new Set<string>();
+
+    for (const networkLayer of layers) {
+      if (!networkLayer.canvas) continue;
+      activeIds.add(networkLayer.robotId);
+      let entry = this.networkMeshes.get(networkLayer.robotId);
+      if (!entry) {
         const geo = new THREE.PlaneGeometry(1, 1);
         const mat = new THREE.MeshBasicMaterial({
           transparent: true,
           opacity: 0.6,
           side: THREE.DoubleSide,
-          depthWrite: false
+          depthWrite: false,
+          depthTest: false
         });
-        this.networkMesh = new THREE.Mesh(geo, mat);
-        this.networkMesh.position.z = 0.014;
-        this.group.add(this.networkMesh);
+        const mesh = new THREE.Mesh(geo, mat);
+        mesh.renderOrder = 5;
+        this.networkGroup.add(mesh);
+        entry = { mesh, seq: -1 };
+        this.networkMeshes.set(networkLayer.robotId, entry);
       }
-      this.networkMesh.visible = true;
-      const material = this.networkMesh.material as THREE.MeshBasicMaterial;
+      entry.mesh.visible = true;
+      const material = entry.mesh.material as THREE.MeshBasicMaterial;
       if (!material.map || material.map.image !== networkLayer.canvas) {
         material.map?.dispose();
         // A new texture uploads the canvas as it stands, patch included.
         material.map = new THREE.CanvasTexture(networkLayer.canvas);
         material.needsUpdate = true;
-        this.networkSeq = networkLayer.seq;
-      } else if (this.networkSeq !== networkLayer.seq) {
+        entry.seq = networkLayer.seq;
+      } else if (entry.seq !== networkLayer.seq) {
         // Re-upload only what a patch changed. Flagging this every update
         // pushed the whole heatmap to the GPU five times a second.
-        this.networkSeq = networkLayer.seq;
+        entry.seq = networkLayer.seq;
         material.map.needsUpdate = true;
       }
 
-      const pose = decalPose(
-        networkLayer.info,
-        overlayFrameOnGlobalGrid(networkLayer.robotId, mapStore.info?.transforms)
-      );
-      this.networkMesh.scale.set(pose.width, pose.height, 1);
-      this.networkMesh.rotation.z = pose.yaw;
-      this.networkMesh.position.set(pose.x, pose.y, 0.21);
-    } else if (this.networkMesh) {
-      this.networkMesh.visible = false;
+      const tf = isLocal
+        ? undefined
+        : (overlayFrameOnGlobalGrid(networkLayer.robotId, mapStore.info?.transforms) ??
+          fleet.get(networkLayer.robotId)?.navigation_transform);
+      const pose = decalPose(networkLayer.info, tf);
+      const robot = robots.find((r) => r.robot_id === networkLayer.robotId);
+      const baseZ =
+        robot && typeof robot.pose.z === 'number' && Number.isFinite(robot.pose.z)
+          ? robot.pose.z
+          : (getGroundZ?.(pose.x, pose.y) ?? 0);
+      entry.mesh.scale.set(pose.width, pose.height, 1);
+      entry.mesh.rotation.z = pose.yaw;
+      entry.mesh.position.set(pose.x, pose.y, baseZ + 0.12);
+    }
+
+    for (const [id, entry] of this.networkMeshes.entries()) {
+      if (activeIds.has(id)) continue;
+      this.networkGroup.remove(entry.mesh);
+      this.disposeObject(entry.mesh);
+      this.networkMeshes.delete(id);
     }
   }
 
@@ -547,6 +579,7 @@ export class Map3DLayers {
   }
   public dispose() {
     this.clearGroup(this.group);
+    this.networkMeshes.clear();
     this.goalMarkers.clear();
     this.loopMarkers.clear();
     this.dependencies.clear();

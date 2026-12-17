@@ -548,7 +548,7 @@
         showTrails: showTrails && !tacticalReplica,
         showPlans: showPlans && (!tacticalReplica || liveTactical),
         showSensors: showSensors && (!tacticalReplica || liveTactical),
-        showNetwork: showNetwork && !tacticalReplica,
+        showNetwork: showNetwork && (!tacticalReplica || liveTactical),
         time,
         getGroundZ
       });

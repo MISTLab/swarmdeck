@@ -109,8 +109,12 @@ def colorize_ros_rgbd(points, image, depth_image, info, camera_from_points):
 
     encoding = str(image.encoding).lower()
     channels = {"rgb8": 3, "bgr8": 3, "rgba8": 4, "bgra8": 4}.get(encoding)
-    if channels is None or any(abs(float(d)) > 1e-8 for d in info.d):
+    if channels is None:
         return None
+    distortion = tuple(float(d) for d in (getattr(info, "d", ()) or ()))
+    distortion_model = str(getattr(info, "distortion_model", "") or "")
+    if not distortion_model and any(abs(d) > 1e-8 for d in distortion):
+        distortion_model = "plumb_bob"
     width, height = int(image.width), int(image.height)
     if (width, height) != (int(info.width), int(info.height)):
         return None
@@ -135,6 +139,8 @@ def colorize_ros_rgbd(points, image, depth_image, info, camera_from_points):
         camera_from_points,
         depth=depth,
         tolerance=0.15,
+        distortion=distortion,
+        distortion_model=distortion_model,
     )
     if not visible.any():
         return None

@@ -74,6 +74,9 @@ const fallback: AppSettings = {
   detection_single_name: 'Target',
   detection_single_color: '#fbbf24',
   detection_cross_class_merge: true,
+  comms_perfect_debug: false,
+  comms_disconnect_explore_s: 30,
+  comms_reconnect_wait_s: 20,
   robots: Array.from({ length: 4 }, (_, index) => ({
     id: `robot_${index}`,
     enabled: true,

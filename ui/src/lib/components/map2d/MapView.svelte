@@ -848,9 +848,25 @@
              bg-surface/90 px-2.5 py-1.5 text-[9px] text-fg-dim shadow-sm"
     >
       <div class="mb-1 flex items-center justify-between gap-4">
-        <span class="font-semibold uppercase tracking-[0.07em]">{viewedNetwork?.interface === 'ping' ? 'Network latency' : 'Wi-Fi quality'}</span>
+        <span class="font-semibold uppercase tracking-[0.07em]">
+          {viewedNetwork?.interface === 'mesh'
+            ? 'Mesh quality'
+            : viewedNetwork?.interface === 'ping'
+              ? 'Network latency'
+              : 'Wi-Fi quality'}
+        </span>
         <span class="font-mono text-fg-muted">
-          {viewedNetwork ? `${viewedNetwork.ssid ? viewedNetwork.ssid + ' · ' : ''}${Math.round(viewedNetwork.quality_pct)}% · ${Math.round(viewedNetwork.rssi_dbm)} dBm${viewedNetwork.ping_ms !== undefined ? ' · ' + Math.round(viewedNetwork.ping_ms) + 'ms' : ''}` : 'history'}
+          {viewedNetwork
+            ? `${viewedNetwork.ssid ? viewedNetwork.ssid + ' · ' : ''}${Math.round(viewedNetwork.quality_pct)}% · ${Math.round(viewedNetwork.rssi_dbm)} dBm${
+                viewedNetwork.interface === 'mesh' && viewedNetwork.hops != null
+                  ? ` · ${viewedNetwork.hops} hop${viewedNetwork.hops === 1 ? '' : 's'}${
+                      viewedNetwork.rate_mbps != null ? ` · ${Math.round(viewedNetwork.rate_mbps)} Mbps` : ''
+                    }`
+                  : viewedNetwork.ping_ms !== undefined
+                    ? ' · ' + Math.round(viewedNetwork.ping_ms) + 'ms'
+                    : ''
+              }`
+            : 'history'}
         </span>
       </div>
       <div

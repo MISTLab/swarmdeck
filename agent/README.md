@@ -169,3 +169,21 @@ credentials and robot SSH material. `make up-agent` is its stable start command;
 the robot deployment and diagnostic commands remain independent. Local Vite
 development routes `/api/agent/*` to port 8085 just as the production nginx
 configuration does.
+
+## Fleet deployment control
+
+The Fleet footer provides a robot profile selector and Deploy button. It sends
+`POST /api/agent/deployments` with `{"robot":"aslan"}` to Cortex, which runs
+`make deploy ROBOT=aslan` in `CORTEX_WORKSPACE`. This is the full existing
+sync/build/restart/verify workflow; it temporarily interrupts robot services.
+The operator button directly requests deployment; no model approval or model
+execution is involved. Arbitrary commands, flags and the `all` target are rejected.
+
+Set `CORTEX_DEPLOY_ENABLED=true` on the optional Cortex service and set
+`BACKEND_HOST` to the operator host's reachable LAN address. Cortex requires
+make, rsync, SSH access and a complete mounted checkout. The provider can be
+unavailable without preventing deployments. `GET /api/agent/deployments`
+returns supported profiles and recent job status, exit code and logs. Only one
+deployment runs at a time. The latest 20 jobs and last 64 KiB of each log are
+kept in memory; restarting Cortex clears this history. Keep the operator API
+on the trusted fleet network, as with existing fleet control endpoints.

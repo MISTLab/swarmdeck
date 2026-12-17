@@ -19,8 +19,56 @@ class Sink:
 
 def test_reset_all_rejects_peer_mission(monkeypatch):
     monkeypatch.setenv("SWARMDECK_MISSION_ID", str(uuid4()))
+    monkeypatch.delenv("SWARMDECK_SIM_RESET_DIR", raising=False)
     response = asyncio.run(map_routes.reset_all_maps())
     assert response.status_code == 409
+
+
+def test_reset_all_dispatches_to_supported_robots_when_supervisor_live(
+    monkeypatch, tmp_path
+):
+    import json
+    import time
+
+    mission = str(uuid4())
+    monkeypatch.setenv("SWARMDECK_MISSION_ID", mission)
+    monkeypatch.setenv("SWARMDECK_SIM_RESET_DIR", str(tmp_path))
+    (tmp_path / "supervisor.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "mission_id": mission,
+                "supported_robot_ids": ["aslan_0"],
+                "updated_at_ns": time.time_ns(),
+            }
+        )
+    )
+    registry = Registry()
+    registry.hello({"robot_id": "aslan_0"}, Sink())
+    monkeypatch.setattr(map_routes, "registry", registry)
+    dispatched = []
+
+    async def fake_reset_robot_map(robot_id: str, request_id: str | None = None):
+        dispatched.append((robot_id, request_id))
+        from fastapi.responses import JSONResponse
+
+        return JSONResponse(
+            {
+                "phase": "accepted",
+                "ok": None,
+                "robot_id": robot_id,
+                "request_id": request_id,
+            },
+            status_code=202,
+        )
+
+    monkeypatch.setattr(map_routes, "reset_robot_map", fake_reset_robot_map)
+    response = asyncio.run(map_routes.reset_all_maps())
+    assert response.status_code == 202
+    body = json.loads(response.body.decode())
+    assert body["ok"] is True
+    assert body["robots"] == ["aslan_0"]
+    assert len(dispatched) == 1 and dispatched[0][0] == "aslan_0"
 
 
 def test_targeted_epoch_retirement_clears_only_target(monkeypatch):

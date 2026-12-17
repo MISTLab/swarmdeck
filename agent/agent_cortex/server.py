@@ -23,6 +23,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
+from .deployments import router as deployments_router
 from .events import encode_sse
 from .fleet import query_fleet
 from .providers import ProviderRequest, find_agy_binary, get_provider
@@ -31,6 +32,7 @@ from .supervisor import SupervisorRequest, build_supervisor
 from .vision import ensure_upload_dir, save_image_bytes
 
 app = FastAPI(title="SwarmDeck Cortex AI Service", version="0.1.0")
+app.include_router(deployments_router)
 
 app.add_middleware(
     CORSMiddleware,

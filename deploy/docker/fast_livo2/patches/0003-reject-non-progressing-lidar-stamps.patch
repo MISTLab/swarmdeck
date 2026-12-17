@@ -1,0 +1,97 @@
+Drop lidar measurements that do not move time forward, and never publish a
+non-increasing odometry stamp.
+
+Applies to hku-mars/FAST-LIVO2 (vendored under vendor/fast_livo), after 0002.
+
+standard_pcl_cbk only detects a scan stamped before the previous one ("lidar
+loop back, clear buffer") and then queues it anyway; a duplicate stamp is
+queued silently. The filter state takes the queued scan's end time, and with
+publish/odom_stamp_state_time so does the published odometry: a duplicated or
+reordered scan republishes an equal or earlier stamp for a later pose.
+
+common/reject_nonprogressing_lidar (default false, the upstream behaviour)
+drops, before anything is queued or last_timestamp_lidar moves, a scan whose
+start or end is not after the last accepted scan's (include/stamp_gate.h).
+With odom_stamp_state_time, publish_odometry also withholds any odometry
+whose stamp is not after the last published one. Nothing is re-stamped. The
+simulation sets neither option.
+
+include/stamp_gate.h is a new file (see the vendored tree).
+
+--- a/include/LIVMapper.h
++++ b/include/LIVMapper.h
+@@ -15,6 +15,7 @@ which is included as part of this source code package.
+ 
+ #include "IMU_Processing.h"
+ #include "vio.h"
++#include "stamp_gate.h"
+ #include "preprocess.h"
+ #include <cv_bridge/cv_bridge.h>
+ #include <image_transport/image_transport.h>
+@@ -121,6 +122,13 @@ public:
+   // LIO update time: the scan's end) instead of the publishing wall clock.
+   // false = upstream ros::Time::now().
+   bool odom_stamp_state_time = false;
++  // Drop a lidar scan whose start or end is not after the previous scan's
++  // (include/stamp_gate.h). false = upstream: queue it.
++  bool reject_nonprogressing_lidar = false;
++  StampGate lidar_stamp_gate;
++  // The published odometry's stamps strictly increase (with
++  // odom_stamp_state_time; the upstream wall-clock stamp is not gated).
++  StampGate odom_stamp_gate;
+   // Input queues. Upstream leaves all three unbounded, so a sensor stall or a
+   // clock desync turns into unbounded memory growth. 0 = unbounded (upstream).
+   int max_img_buffer = 0, max_lidar_buffer = 0, max_imu_buffer = 0;
+--- a/src/LIVMapper.cpp
++++ b/src/LIVMapper.cpp
+@@ -114,6 +114,9 @@ void LIVMapper::readParameters(ros::NodeHandle &nh)
+   nh.param<bool>("publish/dense_map_en", dense_map_en, false);
+   nh.param<int>("publish/path_max_poses", path_max_poses, 0);
+   nh.param<bool>("publish/odom_stamp_state_time", odom_stamp_state_time, false);
++  nh.param<bool>("common/reject_nonprogressing_lidar", reject_nonprogressing_lidar, false);
++  lidar_stamp_gate = StampGate(reject_nonprogressing_lidar);
++  odom_stamp_gate = StampGate(odom_stamp_state_time);
+   nh.param<int>("common/max_img_buffer", max_img_buffer, 0);
+   nh.param<int>("common/max_lidar_buffer", max_lidar_buffer, 0);
+   nh.param<int>("common/max_imu_buffer", max_imu_buffer, 0);
+@@ -756,14 +759,24 @@ void LIVMapper::standard_pcl_cbk(const sensor_msgs::PointCloud2::ConstSharedPtr
+   if (!lidar_en) return;
+   mtx_buffer.lock();
+   // cout<<"got feature"<<endl;
++  PointCloudXYZI::Ptr ptr(new PointCloudXYZI());
++  p_pre->process(msg, ptr);
++  const double scan_begin = ros::toSec(msg->header.stamp);
++  const double scan_end =
++      scan_begin + (ptr->points.empty() ? 0.0 : ptr->points.back().curvature / double(1000));
++  if (!lidar_stamp_gate.accept(scan_begin, scan_end))
++  {
++    ROS_WARN("dropping a lidar scan at %.6f-%.6f: not after the previous scan (%lu dropped)",
++             scan_begin, scan_end, lidar_stamp_gate.rejected);
++    mtx_buffer.unlock();
++    return;
++  }
+   if (ros::toSec(msg->header.stamp) < last_timestamp_lidar)
+   {
+     ROS_ERROR("lidar loop back, clear buffer");
+     lid_raw_data_buffer.clear();
+   }
+   // ROS_INFO("get point cloud at time: %.6f", ros::toSec(msg->header.stamp));
+-  PointCloudXYZI::Ptr ptr(new PointCloudXYZI());
+-  p_pre->process(msg, ptr);
+   lid_raw_data_buffer.push_back(ptr);
+   lid_header_time_buffer.push_back(ros::toSec(msg->header.stamp));
+   if (max_lidar_buffer > 0)
+@@ -1355,6 +1368,13 @@ void LIVMapper::publish_odometry(const ros::Publisher &pubOdomAftMapped)
+ {
+   odomAftMapped.header.frame_id = "camera_init";
+   odomAftMapped.child_frame_id = "aft_mapped";
++  if (!odom_stamp_gate.accept(LidarMeasures.last_lio_update_time,
++                              LidarMeasures.last_lio_update_time))
++  {
++    ROS_WARN("not publishing odometry at %.6f: not after the previous one (%lu withheld)",
++             LidarMeasures.last_lio_update_time, odom_stamp_gate.rejected);
++    return;
++  }
+   odomAftMapped.header.stamp = odom_stamp_state_time
+                                    ? ros::Time().fromSec(LidarMeasures.last_lio_update_time)
+                                    : ros::Time::now();

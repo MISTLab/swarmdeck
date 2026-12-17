@@ -23,6 +23,9 @@ MAX_ROBOTS = 16
 # work in both, so this only chooses what is on screen.
 DRIVE_CONTROL_MODES = ("arrows", "joystick")
 DEFAULT_DRIVE_CONTROL_MODE = "arrows"
+DEFAULT_COMMS_PERFECT_DEBUG = False
+DEFAULT_COMMS_DISCONNECT_EXPLORE_S = 30
+DEFAULT_COMMS_RECONNECT_WAIT_S = 20
 DEFAULT_COLORS = [
     "#007aff",
     "#8944ab",
@@ -109,6 +112,9 @@ def defaults() -> dict[str, Any]:
         "detection_single_name": "Target",
         "detection_single_color": "#fbbf24",
         "detection_cross_class_merge": True,
+        "comms_perfect_debug": DEFAULT_COMMS_PERFECT_DEBUG,
+        "comms_disconnect_explore_s": DEFAULT_COMMS_DISCONNECT_EXPLORE_S,
+        "comms_reconnect_wait_s": DEFAULT_COMMS_RECONNECT_WAIT_S,
         "robots": [
             {
                 "id": f"robot_{index}",
@@ -201,6 +207,43 @@ class SettingsStore:
         base["detection_cross_class_merge"] = bool(
             source.get("detection_cross_class_merge", True)
         )
+        base["comms_perfect_debug"] = bool(
+            source.get("comms_perfect_debug", DEFAULT_COMMS_PERFECT_DEBUG)
+        )
+        try:
+            base["comms_disconnect_explore_s"] = int(
+                max(
+                    0,
+                    min(
+                        3600,
+                        float(
+                            source.get(
+                                "comms_disconnect_explore_s",
+                                DEFAULT_COMMS_DISCONNECT_EXPLORE_S,
+                            )
+                        ),
+                    ),
+                )
+            )
+        except (TypeError, ValueError):
+            pass
+        try:
+            base["comms_reconnect_wait_s"] = int(
+                max(
+                    0,
+                    min(
+                        3600,
+                        float(
+                            source.get(
+                                "comms_reconnect_wait_s",
+                                DEFAULT_COMMS_RECONNECT_WAIT_S,
+                            )
+                        ),
+                    ),
+                )
+            )
+        except (TypeError, ValueError):
+            pass
 
         robots = source.get("robots")
         if isinstance(robots, list):
@@ -250,3 +293,21 @@ class SettingsStore:
         temporary.write_text(json.dumps(self.value, indent=2) + "\n")
         temporary.replace(self.path)
         return self.value
+
+
+def comms_settings_payload(settings: dict[str, Any]) -> dict[str, Any]:
+    """Out-of-band control message pushing comms mode and recovery timers to adapters."""
+    return {
+        "type": "comms_settings",
+        "comms_perfect_debug": bool(
+            settings.get("comms_perfect_debug", DEFAULT_COMMS_PERFECT_DEBUG)
+        ),
+        "comms_disconnect_explore_s": int(
+            settings.get(
+                "comms_disconnect_explore_s", DEFAULT_COMMS_DISCONNECT_EXPLORE_S
+            )
+        ),
+        "comms_reconnect_wait_s": int(
+            settings.get("comms_reconnect_wait_s", DEFAULT_COMMS_RECONNECT_WAIT_S)
+        ),
+    }

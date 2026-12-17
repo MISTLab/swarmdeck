@@ -18,6 +18,8 @@ import math
 MESH_CHANNELS = ("peer_poses", "intentions", "exploration_reports", "coverage_link")
 DROP_REASONS = ("disconnected", "stale", "budget", "oversize")
 CONNECTIVITY_TOPIC = "/swarmdeck/mesh_connectivity"
+COMMS_MODE_TOPIC = "/swarmdeck/mesh/comms_mode"
+REPLICATION_STATUS_TOPIC_TEMPLATE = "/{robot_id}/replication_status"
 BASE_STATION_ID = "base_station"
 # A snapshot is usable for this long past its tick, in either clock.
 SIM_STALE_S = 1.0
@@ -100,6 +102,7 @@ class MeshGate:
         # Set when connectivity went stale: the next snapshot is no accrual
         # baseline for the one before it.
         self._stale = False
+        self.perfect_override: bool = False
         self._counters: dict = {}
 
     def update(self, snapshot: dict, wall_s: float) -> None:
@@ -161,6 +164,10 @@ class MeshGate:
         stats = self._stats(source, destination, channel)
         stats["offered_bytes"] += nbytes
         stats["offered_msgs"] += 1
+        if self.perfect_override:
+            stats["delivered_bytes"] += nbytes
+            stats["delivered_msgs"] += 1
+            return True
         reason = self._drop_reason(source, destination, nbytes, sim_s, wall_s)
         if reason is not None:
             stats["drops"][reason] = stats["drops"].get(reason, 0) + 1

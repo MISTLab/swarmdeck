@@ -11,16 +11,17 @@ ros_distro: humble
 network_iface: auto
 
 # Bunker is 1.023 x 0.778 m. `base_frame` is a physical-forward frame at the
-# lidar origin. The sensor is mounted at the front, 0.15 m ahead of centre, so
-# the far rear corners are 0.767 m away. The registered-cloud map path reuses
+# lidar origin. The sensor is mounted at the front, 0.160 m ahead of centre
+# (tape measured 2026-09-03 on both Bunkers; aslan.launch.py's _LIDAR_X), so
+# the far rear corners are 0.7765 m away. The registered-cloud map path reuses
 # this radius to reject chassis self-returns.
-footprint_radius: 0.77
+footprint_radius: 0.78
 footprint:
-  # Same physical rectangle and lidar-frame origin as Botman.
-  - [0.362, 0.389]
-  - [0.362, -0.389]
-  - [-0.662, -0.389]
-  - [-0.662, 0.389]
+  # Same physical rectangle and lidar-frame origin as Botman, rounded outward.
+  - [0.352, 0.389]
+  - [0.352, -0.389]
+  - [-0.672, -0.389]
+  - [-0.672, 0.389]
 
 navigation_frame: map
 # /laser_odometry says its child is os_lidar, but live comparison against
@@ -29,6 +30,11 @@ navigation_frame: map
 # explicit aslan_base_link -> os_lidar rotation.
 base_frame: aslan_base_link
 lidar_height_m: 0.630
+# Aslan's lidar is an Ouster OS0-64, like Botman's: 64 beams over a 90 degree
+# vertical field of view. MGG's gain model uses this fan (hardware.launch.py).
+lidar:
+  model: ouster_os0_64
+  vertical_fov_deg: 90.0
 
 # Same Bunker envelope and SuperOdometry map origin as Botman: nominal chassis
 # height 0.400 m, with the requested 0.150..1.800 m physical obstacle band.
@@ -69,6 +75,12 @@ rates:
 drive_timeout_s: 0.45
 battery_voltage_min: 23.0
 battery_voltage_max: 29.2
+
+# Objective planning via onboard MGG for navigate and return-home goals.
+planning:
+  backend: mgg
+  planar_tolerance_m: 0.10
+  max_inclination_rad: 0.5236
 
 # Onboard MGG selects goals; the existing navigation backend executes them.
 # Nominal body envelope and local site bounds: adjust before a new deployment.

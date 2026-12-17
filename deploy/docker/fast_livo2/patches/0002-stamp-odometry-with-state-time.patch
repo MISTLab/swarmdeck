@@ -1,0 +1,52 @@
+Stamp FAST-LIVO2's odometry with the time of the state it carries.
+
+Applies to hku-mars/FAST-LIVO2 (vendored under vendor/fast_livo).
+
+LIVMapper::publish_odometry stamps /aft_mapped_to_init and its camera_init ->
+aft_mapped TF with ros::Time::now(), the wall clock when the LIO update
+finished (upstream left `//.ros::Time()fromSec(last_timestamp_lidar)` beside
+it). The pose it carries is the filter state at LidarMeasures
+.last_lio_update_time: the end of the scan it was updated with (in LIVO mode,
+the image time the scan was cut at). On a real robot the two differ by the
+scan's delivery plus the update, about 20 ms on botman, and every consumer
+that places data by stamp (a capture-time TF, a deskew bracket) places it with
+the pose of that much later.
+
+publish/odom_stamp_state_time (default false, the upstream stamp) stamps both
+with last_lio_update_time. The simulation keeps the default: its link waits
+for an estimate stamped at or after the tick (fast_livo_link.py).
+
+--- a/include/LIVMapper.h
++++ b/include/LIVMapper.h
+@@ -117,6 +117,10 @@ public:
+   int vio_max_point_age = 0;
+   bool vio_map_sliding_en = false;
+   int path_max_poses = 0;   // 0 = unbounded (upstream)
++  // Stamp the odometry and its TF with the time of the state they carry (the
++  // LIO update time: the scan's end) instead of the publishing wall clock.
++  // false = upstream ros::Time::now().
++  bool odom_stamp_state_time = false;
+   // Input queues. Upstream leaves all three unbounded, so a sensor stall or a
+   // clock desync turns into unbounded memory growth. 0 = unbounded (upstream).
+   int max_img_buffer = 0, max_lidar_buffer = 0, max_imu_buffer = 0;
+--- a/src/LIVMapper.cpp
++++ b/src/LIVMapper.cpp
+@@ -113,6 +113,7 @@ void LIVMapper::readParameters(ros::NodeHandle &nh)
+   nh.param<bool>("publish/pub_effect_point_en", pub_effect_point_en, false);
+   nh.param<bool>("publish/dense_map_en", dense_map_en, false);
+   nh.param<int>("publish/path_max_poses", path_max_poses, 0);
++  nh.param<bool>("publish/odom_stamp_state_time", odom_stamp_state_time, false);
+   nh.param<int>("common/max_img_buffer", max_img_buffer, 0);
+   nh.param<int>("common/max_lidar_buffer", max_lidar_buffer, 0);
+   nh.param<int>("common/max_imu_buffer", max_imu_buffer, 0);
+@@ -1354,7 +1355,9 @@ void LIVMapper::publish_odometry(const ros::Publisher &pubOdomAftMapped)
+ {
+   odomAftMapped.header.frame_id = "camera_init";
+   odomAftMapped.child_frame_id = "aft_mapped";
+-  odomAftMapped.header.stamp = ros::Time::now(); //.ros::Time()fromSec(last_timestamp_lidar);
++  odomAftMapped.header.stamp = odom_stamp_state_time
++                                   ? ros::Time().fromSec(LidarMeasures.last_lio_update_time)
++                                   : ros::Time::now();
+   set_posestamp(odomAftMapped.pose.pose);
+ 
+   static tf::TransformBroadcaster br;

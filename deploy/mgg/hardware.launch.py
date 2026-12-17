@@ -50,6 +50,12 @@ def hardware_settings(config):
         settings["PlanningParams.departure_reverse_allowed"] = bool(
             planner["departure_reverse_allowed"]
         )
+    lidar = config.get("lidar") or {}
+    if lidar.get("vertical_fov_deg") is not None:
+        settings["SensorParams.VLP16.fov"] = [
+            2 * math.pi,
+            math.radians(float(lidar["vertical_fov_deg"])),
+        ]
     return settings
 
 

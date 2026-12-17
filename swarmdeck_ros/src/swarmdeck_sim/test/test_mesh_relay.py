@@ -243,3 +243,25 @@ def test_session_starts_the_relay():
     assert cmd[-1] == "use_sim_time:=true"
     cmake = (REPO / "swarmdeck_ros/src/swarmdeck_sim/CMakeLists.txt").read_text()
     assert "nodes/swarmdeck_mesh_relay.py" in cmake
+
+
+def test_relay_comms_mode_debug_override(mesh):
+    # Disconnected in realistic mode -> dropped.
+    mesh.advance(0.0, connectivity(1, 0, []))
+    mesh.advance(1.0, connectivity(1, 100, []))
+    mesh.send("robot_0", "peer_poses", "dropped")
+    assert mesh.received[("robot_1", "peer_poses")] == []
+
+    # Flip perfect_comms debug override ON via /swarmdeck/mesh/comms_mode -> delivered.
+    mesh.graph.publish(
+        relay_module.COMMS_MODE_TOPIC, json.dumps({"perfect_comms": True})
+    )
+    sent = mesh.send("robot_0", "peer_poses", "delivered-in-debug")
+    assert mesh.received[("robot_1", "peer_poses")] == [sent]
+
+    # Flip back to realistic mode -> dropped again.
+    mesh.graph.publish(
+        relay_module.COMMS_MODE_TOPIC, json.dumps({"perfect_comms": False})
+    )
+    mesh.send("robot_0", "peer_poses", "dropped-again")
+    assert mesh.received[("robot_1", "peer_poses")] == [sent]

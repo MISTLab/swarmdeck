@@ -235,7 +235,7 @@ export interface RobotState extends Stamps {
   footprint_radius?: number;
   /** Exact chassis polygon in base-frame metres, when the adapter provides it. */
   footprint?: Footprint | null;
-  /** Robot-side Wi-Fi measurement, sampled with this pose. */
+  /** Robot-side Wi-Fi or mesh measurement, sampled with this pose. */
   network?: {
     interface: string;
     quality_pct: number;
@@ -243,6 +243,15 @@ export interface RobotState extends Stamps {
     ssid?: string;
     bssid?: string;
     ping_ms?: number;
+    connected_to_base?: boolean;
+    hops?: number | null;
+    rate_mbps?: number | null;
+    reason?: string | null;
+    source?: string;
+  } | null;
+  comms_recovery?: {
+    state: string;
+    remaining_s?: number | null;
   } | null;
 }
 
@@ -501,6 +510,12 @@ export interface AppSettings {
   detection_single_name?: string;
   detection_single_color?: string;
   detection_cross_class_merge?: boolean;
+  /** Debug override: bypass simulated multi-hop mesh limits and ground-station disconnects. */
+  comms_perfect_debug?: boolean;
+  /** Seconds a robot keeps exploring after losing ground-station link before returning to last link point. */
+  comms_disconnect_explore_s?: number;
+  /** Seconds a robot waits at the last connected point before heading home until reconnected. */
+  comms_reconnect_wait_s?: number;
   robots: RobotConnectionSettings[];
 }
 

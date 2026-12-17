@@ -11,9 +11,10 @@ services:
       dockerfile: deploy/docker/Dockerfile.cslam
     image: swarmdeck-cslam:planning
     network_mode: host
-    ipc: host
     environment:
-      PYTHONPATH: /app
+      PYTHONPATH: /cslam_ws/src/swarmdeck_peer:/app
+      RMW_IMPLEMENTATION: rmw_fastrtps_cpp
+      FASTDDS_BUILTIN_TRANSPORTS: UDPv4
       ROS_DOMAIN_ID: "${SWARMDECK_PEER_DOMAIN_ID:-${ROS_DOMAIN_ID:?Set the robot-local ROS domain}}"
       SWARMDECK_SENSOR_DOMAIN_ID: "${ROS_DOMAIN_ID:?Set the robot-local ROS domain}"
       SWARMDECK_MISSION_ID: "${SWARMDECK_MISSION_ID:?Set a fresh fleet mission UUID}"
@@ -44,9 +45,12 @@ services:
       SWARMDECK_SERVER_URL: "${SWARMDECK_SERVER_URL:-}"
       SWARMDECK_MISSION_GC_KEEP_RECENT: "${SWARMDECK_MISSION_GC_KEEP_RECENT:-3}"
       SWARMDECK_MISSION_GC_DRY_RUN: "${SWARMDECK_MISSION_GC_DRY_RUN:-false}"
+      SWARMDECK_SIM_RESET_DIR: "${SWARMDECK_SIM_RESET_DIR:-/maps/reset}"
     volumes:
       - ../../autonomy:/app/autonomy:ro
       - ../../swarmdeck_ros/src/swarmdeck_peer:/cslam_ws/src/swarmdeck_peer:ro
+      - ../../swarmdeck_ros/src/swarmdeck_peer/swarmdeck_peer/cslam_bridge.py:/cslam_ws/install/swarmdeck_peer/lib/swarmdeck_peer/cslam_bridge.py:ro
+      - ../../swarmdeck_ros/src/swarmdeck_peer/swarmdeck_peer/colorize.py:/cslam_ws/install/swarmdeck_peer/lib/python3.12/site-packages/swarmdeck_peer/colorize.py:ro
       - onboard_peer_maps:/maps
     command: ["bash", "-c", "source /opt/ros/jazzy/setup.bash && source /cslam_ws/install/setup.bash && exec ros2 launch swarmdeck_peer peer.launch.py"]
     restart: "no"

@@ -8,6 +8,7 @@ this loop looks up by name; missing methods are skipped.
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import json
 import time
 import traceback
@@ -585,22 +586,44 @@ async def _dispatch_command(
             await _execute_admission(loop, bridge, flight_if_current)
 
 
+def _ground_station_connected(bridge: Any) -> bool:
+    fn = getattr(bridge, "ground_station_connected", None)
+    return bool(fn()) if callable(fn) else True
+
+
 async def _rx(bridge: Any, ws: Any, send: Callable | None = None) -> None:
     loop = asyncio.get_running_loop()
     async for raw in ws:
-        _call(bridge, "note_link_activity")
         try:
             msg = json.loads(raw)
         except ValueError:
             continue
+        kind = msg.get("type")
+        if kind == "comms_settings":
+            # Out-of-band simulator/debug configuration; always applied even
+            # when the robot's RF link to the ground station is down.
+            _call(bridge, "apply_comms_settings", msg)
+            continue
+        if kind == "hello_ack":
+            continue
+        if not _ground_station_connected(bridge):
+            continue
+        _call(bridge, "note_link_activity")
         await dispatch_command(bridge, msg, loop, send)
 
 
 async def _tx_state(bridge: Any, send: Callable, cfg: dict[str, Any]) -> None:
     period = 1.0 / float(cfg["rates"]["state_hz"])
+    was_connected = True
     while True:
-        await send(live_state(bridge))
-        _call(bridge, "note_link_activity")
+        if _ground_station_connected(bridge):
+            was_connected = True
+            await send(live_state(bridge))
+            _call(bridge, "note_ground_telemetry_sent")
+            _call(bridge, "note_link_activity")
+        elif was_connected:
+            was_connected = False
+            _stop_teleop_on_disconnect(bridge)
         await asyncio.sleep(period)
 
 
@@ -609,11 +632,16 @@ async def _tx_maps(bridge: Any, send: Callable, cfg: dict[str, Any]) -> None:
     tick = 1.0 / float(rates["state_hz"])
     loop = asyncio.get_running_loop()
     last_settings = 0.0
+
+    async def gated_send(payload: dict[str, Any]) -> None:
+        if _ground_station_connected(bridge):
+            await send(payload)
+
     while True:
         now = time.monotonic()
         extra = getattr(bridge, "session_maps_tick", None)
         if callable(extra):
-            await extra(now, send, loop)
+            await extra(now, gated_send, loop)
         if now - last_settings > float(rates.get("settings_period_s", 5.0)):
             last_settings = now
             await _offload(loop, bridge, "refresh_settings")
@@ -629,8 +657,13 @@ async def _tx_camera(bridge: Any, send: Callable, cfg: dict[str, Any]) -> None:
     )
     last_detect = 0.0
     failures = _FailureLog(bridge, "detection")
+    buffered: deque[dict[str, Any]] = deque(maxlen=64)
     while True:
         now = time.monotonic()
+        if _ground_station_connected(bridge) and buffered:
+            while buffered and _ground_station_connected(bridge):
+                await send(buffered.popleft())
+            bridge._pending_detection_batches = len(buffered)
         if detect is not None and now - last_detect > float(rates["camera_period_s"]):
             # A failing detection or depth projection skips this frame; it
             # does not end the session.
@@ -642,9 +675,14 @@ async def _tx_camera(bridge: Any, send: Callable, cfg: dict[str, Any]) -> None:
                 failures.note(exc)
                 detections = None
             if detections is not None:
-                await send(
-                    detections_message(bridge.id, bridge.t0, detections, now=now)
-                )
+                payload = detections_message(bridge.id, bridge.t0, detections, now=now)
+                if _ground_station_connected(bridge):
+                    while buffered and _ground_station_connected(bridge):
+                        await send(buffered.popleft())
+                    await send(payload)
+                elif detections:
+                    buffered.append(payload)
+                bridge._pending_detection_batches = len(buffered)
             last_detect = time.monotonic()
         await asyncio.sleep(tick)
 
