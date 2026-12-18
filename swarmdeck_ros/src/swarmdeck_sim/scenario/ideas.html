@@ -1,6 +1,6 @@
 <!doctype html><html lang="en"><meta charset="utf-8"><title>SwarmDeck | Experimenter</title>
 <style>body{font:16px system-ui;background:#101926;color:#edf4fa;max-width:780px;margin:5vh auto;padding:20px}form{display:grid;grid-template-columns:1fr 1fr;gap:14px}input,button{font:inherit;background:#21364d;color:white;border:1px solid #64839c;border-radius:5px;padding:9px;margin:5px}input{width:90%}button{cursor:pointer}button:disabled{opacity:.45}strong{color:#78e9c8}output{display:block;overflow-wrap:anywhere;margin:12px 0}h2,fieldset,.span{grid-column:1/-1}h2{font-size:18px;color:#88e1ca;margin:14px 0 0}select,textarea{display:block;margin-top:6px;padding:10px;width:100%;color:white;background:#21364d;border:1px solid #64839c;border-radius:5px;font:inherit}*{box-sizing:border-box}input[type=checkbox]{width:auto}small{display:block;color:#bcd1e6}button:not(:disabled):hover{background:#345776}#prepare{background:#176b5b}#review{display:flex;flex-wrap:wrap}body{padding-bottom:80px}@media(max-width:570px){form{grid-template-columns:1fr}}</style>
-<h1>SwarmDeck Â| Experimenter</h1>
+<h1>SwarmDeck | Experimenter</h1>
 <p>Synthetic pretest only. Preparing files does not launch robots. Verify the running scenario before starting.</p>
 <form id="setup">
 <label>Participant code<input name="participant" required pattern="[A-Za-z0-9_\-]{1,48}"></label>
@@ -94,7 +94,7 @@ async function refresh(){
  }
  el('score').textContent=s.scoreboard?'Confirmed '+s.scoreboard.confirmed+(s.scoreboard.score===null?'':' | Points '+s.scoreboard.score):'';
  if(s.phase==='ended')el('pair').textContent='';
- el('state').textContent=s.phase+' Â| '+s.remaining+' s';
+ el('state').textContent=s.phase+' | '+s.remaining+' s'+(s.phase==='ended'?' | Participant delivery '+s.delivery:'');
  for(const [id,allowed] of Object.entries({prepare:['idle','ended'],cancel:['ready'],start:['ready'],stop:['running'],tag:['running'],save:['ended'],csv:['ended']}))el(id).disabled=!allowed.includes(s.phase)
 }
 function run(fn){return async e=>{e.preventDefault();el('message').textContent='';try{await fn();await refresh()}catch(err){el('message').textContent=err.message}}}

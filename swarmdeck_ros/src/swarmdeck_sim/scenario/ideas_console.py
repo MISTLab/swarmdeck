@@ -149,6 +149,8 @@ class Station:
             )
         self.transitions.sort()
         self.operator = secrets.token_urlsafe()
+        self.delivery = "untracked"
+        self.receipt = None
         self.phase, self.events, self.receipts = "ready", [], {}
         return {
             "id": uid,
@@ -231,6 +233,8 @@ class Station:
                     raise ValueError("Journal does not match trial")
             if journal.read(1):
                 raise ValueError("Trailing journal data")
+        if self.delivery == "pending":
+            self.meta["delivery_required"] = True
         body = encode(dict(self.meta, events=self.events))
         envelope = dict(body=body.decode(), sha256=hashlib.sha256(body).hexdigest())
         recording = self.out / "recording.json"
@@ -243,6 +247,12 @@ class Station:
     def handle(self, path, data, admin):
         self.expire()
         if path == "/status":
+            if (
+                not admin
+                and self.phase in ("ready", "running")
+                and data.get("receipt_version") == 1
+            ):
+                self.delivery = "pending"
             remaining = 0
             if self.phase == "running":
                 remaining = math.ceil(
@@ -252,6 +262,7 @@ class Station:
             if admin:
                 extra["clockAvailable"] = bool(self.eye_host)
                 if self.phase != "idle":
+                    extra["delivery"] = self.delivery
                     extra["geometry"] = self.meta["geometry"]
                     extra["objects"] = self.meta["layout"]["objects"]
                     extra["confirmed"] = sorted(self.confirmed)
@@ -261,6 +272,33 @@ class Station:
                 **extra,
                 id=self.meta["id"] if self.phase != "idle" else None,
             )
+        if path == "/receipt":
+            if admin:
+                raise RoleDenied()
+            if self.phase != "ended" or self.delivery == "untracked":
+                raise ValueError("Unexpected receipt")
+            if (
+                set(data) != {"id", "queued", "acknowledged", "failed"}
+                or data["id"] != self.meta["id"]
+                or type(data["failed"]) is not bool
+                or type(data["queued"]) is not int
+                or type(data["acknowledged"]) is not int
+                or not 0 <= data["acknowledged"] <= data["queued"] < 2**53
+            ):
+                raise ValueError("Invalid receipt")
+            if self.receipt is None:
+                matched = not data["failed"] and data["queued"] == data[
+                    "acknowledged"
+                ] == len(self.receipts)
+                publish(
+                    self.out / "delivery.json",
+                    encode(dict(data, recording_sha256=self.export["sha256"])),
+                )
+                self.receipt = data.copy()
+                self.delivery = "matched" if matched else "incomplete"
+            elif data != self.receipt:
+                raise ValueError("Conflicting receipt")
+            return {"matched": self.delivery == "matched"}
         if path == "/event" and not admin:
             if set(data) != {"seq", "kind", "data", "utc", "ms"}:
                 raise ValueError("event fields")

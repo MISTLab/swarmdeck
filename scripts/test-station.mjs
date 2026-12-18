@@ -40,11 +40,12 @@ try {
   await request('start',{},admin,dashboard,403);
   await request('status',{},key,'http://localhost:8080',403);
   const native = globalThis.fetch;
-  let replay;
+  let replay, receiptAttempts=0;
   globalThis.fetch = async (input,options) => {
     if (typeof input==='string' && options?.redirect==='error') {
       options.headers.Origin=dashboard;
       const response=await native(input,options);
+      if(input.endsWith('/receipt') && ++receiptAttempts===1) throw Error('Lost final response');
       if(input.endsWith('/event') && !replay) {
         replay=JSON.parse(options.body);
         throw Error('Synthetic lost acknowledgement');
@@ -80,6 +81,10 @@ try {
   await request('confirm',{index:0});
   await request('stop');
   assert.equal((await station.status()).phase,'ended');
+  await station.flush();
+  assert.equal(receiptAttempts,2);
+  assert.equal((await request('status')).delivery,'matched');
+  assert.deepEqual(errors,[]);
   const result=await request('export');
   const csv=await request('csv');
   assert.equal(csv.id,trial.id);
@@ -97,6 +102,31 @@ try {
   assert.equal((await station.status()).scoreboard.score,5);
   assert.equal(log.participant,'P02');
   assert.deepEqual(JSON.parse(await readFile(join(root,trial.id,'recording.json'),'utf8')),result);
+  const race=await request('prepare',cfg);
+  const client=connect(url.port+'.'+race.operator,e=>errors.push(e));
+  await request('start');
+  await client.status();
+  let release;
+  const blocked=new Promise(resolve=>{release=resolve});
+  const previous=globalThis.fetch;
+  globalThis.fetch=async(input,options)=>{
+    if(String(input).endsWith('/event')) await blocked;
+    return previous(input,options);
+  };
+  client.record('robot_switch',{before:['robot_0'],after:['robot_1']});
+  await request('stop');
+  assert.equal((await request('status')).delivery,'pending');
+  await client.status();
+  release();
+  await client.flush();
+  assert.equal((await request('status')).delivery,'incomplete');
+  assert.ok(errors.length);
+  const receipt=JSON.parse(await readFile(join(root,race.id,'delivery.json'),'utf8'));
+  assert.equal(receipt.queued,1);
+  assert.equal(receipt.acknowledged,0);
+  assert.equal(receipt.failed,true);
+  await request('receipt',{},admin,url.origin,403);
+  await request('receipt',{id:race.id,queued:0,acknowledged:0,failed:false},race.operator,dashboard,400);
   const next=await request('prepare',{...cfg,duration:1});
   assert.notEqual(next.id,trial.id);
   await request('status',{},key,dashboard,403);

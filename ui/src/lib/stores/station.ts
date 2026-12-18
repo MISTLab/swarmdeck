@@ -32,6 +32,11 @@ export function connect(code: string, report: (message: string) => void) {
   const [, port, token] = match;
   let running = false;
   let seq = 0;
+  let acknowledged = 0;
+  let paired = false;
+  let observedRun = false;
+  let finalized = false;
+  let gap = false;
   let failed = false;
   let queue = Promise.resolve();
   async function send(path: string, data: unknown) {
@@ -46,21 +51,33 @@ export function connect(code: string, report: (message: string) => void) {
   return {
     async status(): Promise<Status> {
       try {
-        const status = await send('/status', {});
+        const status = await send('/status', {receipt_version: 1});
         running = status.phase === 'running';
+        if (running) observedRun = true;
+        if (running || status.phase === 'ready') paired = true;
+        if (paired && status.phase === 'ended' && !finalized) {
+          finalized = true;
+          queue = queue.then(async () => {
+            const data = {id: status.id, queued: seq, acknowledged, failed: failed || gap || !observedRun};
+            const receipt = await send('/receipt', data).catch(() => send('/receipt', data));
+            if (receipt.matched !== true) throw Error('Incomplete delivery');
+          }).catch(() => report('Event delivery unverified. Notify the experimenter.'));
+        }
         return status;
       } catch (error) {
+        if (paired) gap = true;
         running = false;
         throw error;
       }
     },
     record(kind: string, data: unknown) {
-      if (!running || failed) return;
+      if (!running) return;
       const item = { seq: seq++, kind, data, utc: Date.now(), ms: performance.now() };
       queue = queue.then(async () => {
         if (failed) return;
         const receipt = await send('/event', item).catch(() => send('/event', item));
         if (receipt.ack !== item.seq) throw Error('Missing receipt');
+        acknowledged++;
       }).catch(() => {
         failed = true;
         report('Incomplete recording. Notify the experimenter.');
