@@ -263,6 +263,16 @@ def test_pair_cap_withdraws_only_the_capped_pair_and_logs_once():
     assert len(logs) == 1
 
 
+def test_empty_sectors_do_not_trigger_invalid_subtraction():
+    _, changed, _ = _scene_functions()
+    previous = np.array([np.inf, 1.0, 2.0, np.inf])
+    with np.errstate(invalid="raise"):
+        assert not changed(previous, previous, 0.5, 0.25)
+        assert changed(previous, np.array([np.inf, 1.0, 2.0, 3.0]), 0.5, 0.25)
+        assert changed(previous, np.array([np.inf, np.inf, 2.0, np.inf]), 0.5, 0.25)
+        assert changed(previous, np.array([np.inf, 2.0, 2.0, np.inf]), 0.5, 0.25)
+
+
 def test_scene_signature_ignores_returns_beyond_its_range():
     import numpy as np
 
