@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import time
@@ -37,6 +36,9 @@ def _atomic_json(path: Path, value: dict) -> None:
 
 @contextmanager
 def _protocol_lock(root: Path):
+    # Read-only command checks can run without a POSIX reset supervisor.
+    import fcntl
+
     descriptor = os.open(root / "protocol.lock", os.O_RDONLY | os.O_CREAT, 0o666)
     with os.fdopen(descriptor) as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
