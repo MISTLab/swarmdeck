@@ -62,3 +62,61 @@ class Target(unittest.TestCase):
                 self.assertEqual(caught.exception.code, code)
             command.assert_not_called()
             fleet.assert_not_called()
+
+
+class Closures(unittest.TestCase):
+    def test_peer_override(self):
+        project = "mist-ideas-soak-verification"
+        prefix = "SWARMDECK_INTER_ROBOT_CLOSURES="
+        pose = "SWARMDECK_ROBOT_POSES=cslam"
+        with patch.object(watch, "docker", side_effect=[pose] + [prefix + "true"] * 4) as inspect:
+            self.assertEqual(len(watch.peer_settings(project, "true")), 4)
+            self.assertEqual(inspect.call_args.args[-1], project + "-peer3-1")
+        for last in ("", prefix + "false", prefix + "broken"):
+            with patch.object(watch, "docker", side_effect=[pose] + [prefix + "true"] * 3 + [last]):
+                with self.assertRaises(RuntimeError):
+                    watch.peer_settings(project, "true")
+
+    def test_virtual_soak_separates_split_map_from_service_health(self):
+        rows = [dict(robot_id=r, online=True, exploration_status="exploring",
+                     live_mapping=dict(telemetry_age_s=1)) for r in watch.ROBOTS]
+        for expected, count in (("true", 4), ("false", 4), ("true", 1)):
+            window = dict(exploration=dict.fromkeys(watch.ROBOTS, "exploring"),
+                          rgbd_bridge_30s=dict.fromkeys(watch.ROBOTS, ("5", "4", "1", "4")),
+                          inference_gate_30s=dict.fromkeys(watch.ROBOTS, ("4", "1", "2.3")),
+                          elapsed_s=900, map_components=count)
+            with (
+                patch.object(watch, "verify_target", return_value="local"),
+                patch.object(watch, "peer_settings", return_value={"peer0": expected}),
+                patch.object(watch, "fleet", return_value=rows),
+                patch.object(watch, "sample", return_value=window),
+                patch.object(watch.time, "monotonic", side_effect=[0, 1, 2, 902]),
+                patch("sys.stdout"),
+            ):
+                args = ["--project", "mist-ideas-soak-verification", "--expect-closures", expected]
+                if expected == "true" and count == 4:
+                    with self.assertRaisesRegex(SystemExit, "still split"):
+                        watch.main(args)
+                else:
+                    watch.main(args)
+                watch.PROJECT = watch.API = None
+
+    def test_reject_ground_truth(self):
+        with patch.object(watch, "docker", return_value="SWARMDECK_ROBOT_POSES=ground_truth"):
+            with self.assertRaisesRegex(RuntimeError, "planner poses"):
+                watch.peer_settings("mist-ideas-soak-verification", "true")
+
+    def test_service_continuity(self):
+        names = [f"test-{s}-1" for s in watch.SERVICES]
+        output = "\n".join(f"/{name} running false id-{name} start healthy" for name in names)
+        with patch.object(watch, "PROJECT", "test"), patch.object(watch, "docker") as docker:
+            docker.return_value = output
+            before = watch.check_services()
+            self.assertEqual(len(before), 13)
+            docker.return_value = output.replace(" start ", " later ", 1)
+            with patch.object(watch, "verify_target", return_value=watch.API):
+                with self.assertRaisesRegex(RuntimeError, "restarted"):
+                    watch.sample({"containers": before}, 90)
+            docker.return_value = output.replace("healthy", "unhealthy", 1)
+            with self.assertRaisesRegex(RuntimeError, "container failure"):
+                watch.check_services()

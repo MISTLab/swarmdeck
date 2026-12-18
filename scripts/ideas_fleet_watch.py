@@ -44,13 +44,20 @@ def check_services():
     names = [f"{PROJECT}-{service}-1" for service in SERVICES]
     rows = docker(
         "inspect", "--format",
-        "{{.Name}} {{.State.Status}} {{.State.OOMKilled}}", *names,
+        "{{.Name}} {{.State.Status}} {{.State.OOMKilled}} {{.Id}} {{.State.StartedAt}} "
+        "{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}", *names,
     ).splitlines()
     if len(rows) != len(names):
         raise RuntimeError(f"inspected {len(rows)}/{len(names)} containers")
-    bad = [row for row in rows if " running " not in f" {row} " or " true" in row]
-    if bad:
-        raise RuntimeError(f"container failure: {bad}")
+    identities = {}
+    for row in rows:
+        name, status, oom, identity, started, health = row.split()
+        if status != "running" or oom != "false" or health not in ("none", "healthy"):
+            raise RuntimeError(f"container failure: {row}")
+        identities[name.lstrip("/")] = (identity, started)
+    if set(identities) != set(names):
+        raise RuntimeError("wrong container names")
+    return identities
 
 
 def check_hls(robot_id):
@@ -90,7 +97,9 @@ def parse_window(logs, pattern):
 def sample(previous, elapsed):
     if PROJECT is not None and verify_target(PROJECT) != API:
         raise RuntimeError("observer target changed")
-    check_services()
+    identities = check_services()
+    if previous.setdefault("containers", identities) != identities:
+        raise RuntimeError("service restarted or replaced during observation")
     current = fleet()
     by_id = {row.get("robot_id"): row for row in current}
     if len(current) != 4 or any(not by_id.get(rid, {}).get("online") for rid in ROBOTS):
@@ -155,12 +164,38 @@ def verify_target(project):
     return f"http://127.0.0.1:{port}"
 
 
+def peer_settings(project, expected):
+    """Read only the closure setting, never log other container variables."""
+    fmt = ('{{range .Config.Env}}{{if eq (index (split . "=") 0) '
+           '"SWARMDECK_INTER_ROBOT_CLOSURES"}}{{println .}}{{end}}{{end}}')
+    pose_fmt = fmt.replace("SWARMDECK_INTER_ROBOT_CLOSURES", "SWARMDECK_ROBOT_POSES")
+    pose = docker("inspect", "--format", pose_fmt, f"{project}-mgg-1").strip()
+    if pose != "SWARMDECK_ROBOT_POSES=cslam":
+        raise RuntimeError("C-SLAM observer requires cslam planner poses")
+    values = {}
+    for i in range(len(ROBOTS)):
+        peer = f"{project}-peer{i}-1"
+        raw = docker("inspect", "--format", fmt, peer).strip()
+        key, _, value = raw.partition("=")
+        value = value.strip().lower()
+        if key != "SWARMDECK_INTER_ROBOT_CLOSURES" or value not in ("true", "false"):
+            raise RuntimeError(f"missing or invalid closure configuration for {peer}")
+        values[peer] = value
+    if len(set(values.values())) != 1 or (expected and expected not in values.values()):
+        raise RuntimeError(f"unexpected inter-robot closure settings: {values}")
+    return values
+
+
 def main(argv=None):
     global PROJECT, API
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", required=True, choices=sorted(TARGETS))
-    project = parser.parse_args(argv).project
+    parser.add_argument("--expect-closures", choices=("true", "false"))
+    args = parser.parse_args(argv)
+    project = args.project
     api = verify_target(project)
+    settings = peer_settings(project, args.expect_closures)
+    print(json.dumps({"peer_closures": settings}), flush=True)
     PROJECT, API = project, api
     print(f"Observing {PROJECT} at {API}", flush=True)
     deadline = time.monotonic() + 240
@@ -185,6 +220,7 @@ def main(argv=None):
     print("READY " + datetime.datetime.now(datetime.timezone.utc).isoformat(), flush=True)
     previous = {}
     gaps = set()
+    components = []
     while True:
         elapsed = time.monotonic() - start
         try:
@@ -192,9 +228,17 @@ def main(argv=None):
         except Exception as exc:
             raise SystemExit(f"FAIL at {int(elapsed)}s: {exc}")
         gaps.update(evidence_gaps(window))
+        components.append(window["map_components"])
         if elapsed >= 900:
             break
         time.sleep(min(30, 900 - elapsed))
+    if settings != peer_settings(project, args.expect_closures):
+        raise SystemExit("INCOMPLETE: peer configuration changed")
+    print(json.dumps({"component_counts": components,
+                      "single_component_samples": components.count(1),
+                      "final_components": components[-1]}), flush=True)
+    if args.expect_closures == "true" and components[-1] != 1:
+        gaps.add("final fleet map still split across components")
     print("PASS: sampled service, fleet, mapping telemetry and HLS continuity", flush=True)
     if gaps:
         raise SystemExit("INCOMPLETE: " + ", ".join(sorted(gaps)))
