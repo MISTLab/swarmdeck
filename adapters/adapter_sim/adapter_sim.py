@@ -2535,16 +2535,16 @@ class RobotBridge(
             return
         if not gate.try_acquire(self.id):
             self._fleet_inference_deferrals += 1
-            self._fleet_inference_window_deferrals = getattr(
-                self, "_fleet_inference_window_deferrals", 0
-            ) + 1
+            self._fleet_inference_window_deferrals = (
+                getattr(self, "_fleet_inference_window_deferrals", 0) + 1
+            )
             self._report_fleet_inference_window(time.monotonic())
             return
         try:
             granted_at = time.monotonic()
-            self._fleet_inference_window_grants = getattr(
-                self, "_fleet_inference_window_grants", 0
-            ) + 1
+            self._fleet_inference_window_grants = (
+                getattr(self, "_fleet_inference_window_grants", 0) + 1
+            )
             frame_age = max(
                 0.0,
                 granted_at - getattr(self, "_camera_received_monotonic", granted_at),

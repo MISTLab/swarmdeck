@@ -1,4 +1,5 @@
 """Simulation-only launcher checks, without starting services or acquiring reset locks."""
+
 import contextlib
 import io
 import json
@@ -26,17 +27,39 @@ class Launch(unittest.TestCase):
         template = (launch.REPO / "configs/4robot.yaml").read_text()
         for size in (1, 2, 3, 4, 5, 6):
             scenario = Path(tmp.name) / f"{size}robot.yaml"
-            scenario.write_text(template.replace("robot_count: 4", f"robot_count: {size}"))
-            for flag, value in (("--inter-robot-closures", "true"), ("--no-inter-robot-closures", "false")):
-                with self.subTest(size=size, flag=flag), patch.dict(os.environ, {key: "false" if value == "true" else "true"}):
-                    args = launch.parser().parse_args(["--scenario", str(scenario), "--robot-poses", "cslam", "--drift", flag])
+            scenario.write_text(
+                template.replace("robot_count: 4", f"robot_count: {size}")
+            )
+            for flag, value in (
+                ("--inter-robot-closures", "true"),
+                ("--no-inter-robot-closures", "false"),
+            ):
+                with (
+                    self.subTest(size=size, flag=flag),
+                    patch.dict(
+                        os.environ, {key: "false" if value == "true" else "true"}
+                    ),
+                ):
+                    args = launch.parser().parse_args(
+                        [
+                            "--scenario",
+                            str(scenario),
+                            "--robot-poses",
+                            "cslam",
+                            "--drift",
+                            flag,
+                        ]
+                    )
                     spec = json.loads(json.dumps(launch.build_spec(args, "test")))
                     self.assertEqual(spec["robot_count"], size)
                     self.assertEqual(spec["robot_poses"], "cslam")
                     self.assertEqual(launch.process_environment(spec)[key], value)
                     with contextlib.redirect_stdout(io.StringIO()) as output:
                         launch.print_dry_run(spec, False, True)
-                    self.assertIn("Inter-robot closures: " + ("on" if value == "true" else "off"), output.getvalue())
+                    self.assertIn(
+                        "Inter-robot closures: " + ("on" if value == "true" else "off"),
+                        output.getvalue(),
+                    )
 
     def test_legacy_reset_preserves_inherited_setting(self):
         key = "SWARMDECK_INTER_ROBOT_CLOSURES"

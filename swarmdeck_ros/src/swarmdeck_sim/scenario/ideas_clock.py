@@ -1,4 +1,5 @@
 """Read-only Smart Eye clock sample, using PROTO-RSI's netstring JSON-RPC convention."""
+
 import json
 import socket
 import time
@@ -26,14 +27,22 @@ def sample(host, port=8100):
     if len(raw) != count + 1 or raw[-1:] != b",":
         raise ValueError("truncated Smart Eye response")
     response = json.loads(raw[:-1])
-    if (not isinstance(response, dict) or response.get("jsonrpc") != "2.0"
-            or response.get("id") != 1 or "error" in response):
+    if (
+        not isinstance(response, dict)
+        or response.get("jsonrpc") != "2.0"
+        or response.get("id") != 1
+        or "error" in response
+    ):
         raise ValueError("unexpected Smart Eye response")
     value = response.get("result")
     if type(value) is not int and not (isinstance(value, str) and value.isdecimal()):
         raise ValueError("invalid FILETIME value")
     remote = (int(value) - 116444736000000000) * 100
     midpoint = (begin + end) // 2
-    return dict(local_utc_ns=str(midpoint), remote_utc_ns=str(remote),
-                remote_minus_local_ns=remote - midpoint, round_trip_ns=elapsed,
-                wall_elapsed_ns=end - begin)
+    return dict(
+        local_utc_ns=str(midpoint),
+        remote_utc_ns=str(remote),
+        remote_minus_local_ns=remote - midpoint,
+        round_trip_ns=elapsed,
+        wall_elapsed_ns=end - begin,
+    )

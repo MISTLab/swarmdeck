@@ -36,9 +36,7 @@ def fleet_ready(frame: dict[str, Any], robot_ids: set[str]) -> bool:
     )
     if not ready:
         return False
-    missions = {
-        by_id[robot_id]["live_mapping"]["mission_id"] for robot_id in robot_ids
-    }
+    missions = {by_id[robot_id]["live_mapping"]["mission_id"] for robot_id in robot_ids}
     return len(missions) == 1
 
 
@@ -48,9 +46,7 @@ def read_fleet(url: str) -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
-def command_correlates(
-    frame: dict[str, Any], command_id: str, robot_id: str
-) -> bool:
+def command_correlates(frame: dict[str, Any], command_id: str, robot_id: str) -> bool:
     return (
         frame.get("type") == "command_result"
         and (
@@ -126,9 +122,16 @@ async def run(ws_url: str, duration: float, robot_ids: set[str]) -> None:
 
     while not stopped.is_set():
         try:
-            async with websockets.connect(ws_url, open_timeout=5, ping_interval=20) as ws:
-                fleet_url = ws_url.replace("ws://", "http://").replace("/ws", "/api/fleet")
-                print(f"[sim] waiting for fresh mapping authority: {sorted(robot_ids)}", flush=True)
+            async with websockets.connect(
+                ws_url, open_timeout=5, ping_interval=20
+            ) as ws:
+                fleet_url = ws_url.replace("ws://", "http://").replace(
+                    "/ws", "/api/fleet"
+                )
+                print(
+                    f"[sim] waiting for fresh mapping authority: {sorted(robot_ids)}",
+                    flush=True,
+                )
                 while not stopped.is_set():
                     try:
                         frame = await asyncio.to_thread(read_fleet, fleet_url)

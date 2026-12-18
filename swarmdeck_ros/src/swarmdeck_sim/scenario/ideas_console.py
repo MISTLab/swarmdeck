@@ -1,4 +1,5 @@
 """Loopback-only, single operator station for synthetic SwarmDeck pretests."""
+
 import argparse
 import hashlib
 import json
@@ -44,12 +45,20 @@ class Station:
                 raise ValueError(k)
         if any(type(data[k]) not in (int, float) for k in ("width", "depth")):
             raise ValueError("dimensions")
-        settings = dict(mode=data.get("mode", "inherit"), battery=data.get("battery"),
-                        drain=data.get("drain", 0), fault=data.get("fault"),
-                        at=data.get("at", 0), recovery=data.get("recovery", 0),
-                        points=data.get("points"), finish=data.get("finish", "timer"),
-                        eye=data.get("eye", bool(self.eye_host)))
-        if settings["mode"] not in ("inherit", "known", "disabled") or settings["finish"] not in ("timer", "all"):
+        settings = dict(
+            mode=data.get("mode", "inherit"),
+            battery=data.get("battery"),
+            drain=data.get("drain", 0),
+            fault=data.get("fault"),
+            at=data.get("at", 0),
+            recovery=data.get("recovery", 0),
+            points=data.get("points"),
+            finish=data.get("finish", "timer"),
+            eye=data.get("eye", bool(self.eye_host)),
+        )
+        if settings["mode"] not in ("inherit", "known", "disabled") or settings[
+            "finish"
+        ] not in ("timer", "all"):
             raise ValueError("invalid mode")
         if type(settings["eye"]) is not bool or (settings["eye"] and not self.eye_host):
             raise ValueError("clock host unavailable")
@@ -76,29 +85,61 @@ class Station:
             raise ValueError("targets required")
         uid = str(uuid.uuid4())
         out = self.directory / uid
-        cfg = build(out, data["layout"], data["robots"], data["width"], data["depth"], data["seed"],
-                    furnished=data.get("furnished", True), count=count,
-                    model=data.get("model", "mixed"), positions=data.get("positions"))
+        cfg = build(
+            out,
+            data["layout"],
+            data["robots"],
+            data["width"],
+            data["depth"],
+            data["seed"],
+            furnished=data.get("furnished", True),
+            count=count,
+            model=data.get("model", "mixed"),
+            positions=data.get("positions"),
+        )
         geometry = json.loads((out / "routes.json").read_text())
-        meta = dict(geometry=geometry, settings=settings, participant=code, id=uid, duration=duration, seed=cfg["seed"],
-                    layout=cfg["map"]["ideas"], robots=cfg["fleet"]["robot_count"],
-                    config_sha256=hashlib.sha256((out / "session.yaml").read_bytes()).hexdigest())
+        meta = dict(
+            geometry=geometry,
+            settings=settings,
+            participant=code,
+            id=uid,
+            duration=duration,
+            seed=cfg["seed"],
+            layout=cfg["map"]["ideas"],
+            robots=cfg["fleet"]["robot_count"],
+            config_sha256=hashlib.sha256(
+                (out / "session.yaml").read_bytes()
+            ).hexdigest(),
+        )
         (out / "metadata.json").write_bytes(encode(meta))
         self.out, self.meta = out, meta
         self.confirmed = set()
         self.transitions = []
         if settings["fault"]:
-            self.transitions.extend([(settings["at"], "fault_start"), (settings["recovery"], "fault_end")])
+            self.transitions.extend(
+                [(settings["at"], "fault_start"), (settings["recovery"], "fault_end")]
+            )
         if settings["battery"] is not None and settings["drain"]:
-            self.transitions.append((60 * settings["battery"] / settings["drain"], "battery_empty"))
+            self.transitions.append(
+                (60 * settings["battery"] / settings["drain"], "battery_empty")
+            )
         self.transitions.sort()
         self.operator = secrets.token_urlsafe()
         self.phase, self.events, self.receipts = "ready", [], {}
-        return {"id": uid, "operator": self.operator, "scenario": str(out / "session.yaml")}
+        return {
+            "id": uid,
+            "operator": self.operator,
+            "scenario": str(out / "session.yaml"),
+        }
 
     def append(self, kind, data=None):
-        event = dict(seq=len(self.events), ms=(self.clock() - self.started) * 1000,
-                     utc=time.time_ns() // 1000000, kind=kind, data=data)
+        event = dict(
+            seq=len(self.events),
+            ms=(self.clock() - self.started) * 1000,
+            utc=time.time_ns() // 1000000,
+            kind=kind,
+            data=data,
+        )
         with (self.out / "events.jsonl").open("ab") as stream:
             stream.write(encode(event) + b"\n")
             stream.flush()
@@ -109,7 +150,9 @@ class Station:
         if self.phase != "running":
             return
         elapsed = self.clock() - self.started
-        while self.transitions and self.transitions[0][0] <= min(elapsed, self.meta["duration"]):
+        while self.transitions and self.transitions[0][0] <= min(
+            elapsed, self.meta["duration"]
+        ):
             scheduled, kind = self.transitions.pop(0)
             self.append(kind, {"scheduled_s": scheduled})
         if elapsed >= self.meta["duration"]:
@@ -125,26 +168,36 @@ class Station:
         charge = settings["battery"]
         if charge is not None:
             charge = max(0, charge - elapsed * settings["drain"] / 60)
-        failure = settings["fault"] if settings["at"] <= elapsed < settings["recovery"] else None
+        failure = (
+            settings["fault"]
+            if settings["at"] <= elapsed < settings["recovery"]
+            else None
+        )
         return dict(mode=settings["mode"], charge=charge, fault=failure)
 
     def stop(self, reason):
         points = self.meta["settings"]["points"]
-        self.meta["result"] = dict(confirmed=len(self.confirmed),
-                                   score=None if points is None else points * len(self.confirmed))
+        self.meta["result"] = dict(
+            confirmed=len(self.confirmed),
+            score=None if points is None else points * len(self.confirmed),
+        )
         self.append("stop", reason)
         self.phase = "ended"
         body = encode(dict(self.meta, events=self.events))
         self.export = dict(body=body.decode(), sha256=hashlib.sha256(body).hexdigest())
         (self.out / "recording.json").write_bytes(encode(self.export))
-        (self.out / "events.csv").write_bytes(export_csv(self.export).encode("utf-8-sig"))
+        (self.out / "events.csv").write_bytes(
+            export_csv(self.export).encode("utf-8-sig")
+        )
 
     def handle(self, path, data, admin):
         self.expire()
         if path == "/status":
             remaining = 0
             if self.phase == "running":
-                remaining = math.ceil(self.meta["duration"] - (self.clock() - self.started))
+                remaining = math.ceil(
+                    self.meta["duration"] - (self.clock() - self.started)
+                )
             extra = self.display() if self.phase in ("running", "ended") else {}
             if admin:
                 extra["clockAvailable"] = bool(self.eye_host)
@@ -152,12 +205,21 @@ class Station:
                     extra["geometry"] = self.meta["geometry"]
                     extra["objects"] = self.meta["layout"]["objects"]
                     extra["confirmed"] = sorted(self.confirmed)
-            return dict(phase=self.phase, remaining=max(0, remaining), **extra,
-                        id=self.meta["id"] if self.phase != "idle" else None)
+            return dict(
+                phase=self.phase,
+                remaining=max(0, remaining),
+                **extra,
+                id=self.meta["id"] if self.phase != "idle" else None,
+            )
         if path == "/event" and not admin:
             if set(data) != {"seq", "kind", "data", "utc", "ms"}:
                 raise ValueError("event fields")
-            if type(data["utc"]) is not int or type(data["ms"]) not in (int, float) or not math.isfinite(data["ms"]) or data["ms"] < 0:
+            if (
+                type(data["utc"]) is not int
+                or type(data["ms"]) not in (int, float)
+                or not math.isfinite(data["ms"])
+                or data["ms"] < 0
+            ):
                 raise ValueError("client timestamps")
             seq = data["seq"]
             if type(seq) is not int:
@@ -167,39 +229,74 @@ class Station:
             if self.phase != "running" or seq != len(self.receipts):
                 raise ValueError("inactive or out of sequence")
             kind = data["kind"]
-            if kind not in ("selection", "robot_switch", "goal_toggle", "goal_request_2d",
-                            "capture_start", "capture_error", "capture_interrupted", "goal_blocked_2d", "detection_review"):
+            if kind not in (
+                "selection",
+                "robot_switch",
+                "goal_toggle",
+                "goal_request_2d",
+                "capture_start",
+                "capture_error",
+                "capture_interrupted",
+                "goal_blocked_2d",
+                "detection_review",
+            ):
                 raise ValueError("event kind")
             payload = data["data"]
             robots = {f"robot_{i}" for i in range(self.meta["robots"])}
             if not isinstance(payload, dict):
                 raise ValueError("event payload")
             if kind == "detection_review":
-                if payload["action"] not in ("open", "accept", "ignore", "merge", "forget"):
+                if payload["action"] not in (
+                    "open",
+                    "accept",
+                    "ignore",
+                    "merge",
+                    "forget",
+                ):
                     raise ValueError("review action")
-                if not all(isinstance(payload[k], str) and 0 < len(payload[k]) <= 256
-                           for k in ("proposal", "label")):
+                if not all(
+                    isinstance(payload[k], str) and 0 < len(payload[k]) <= 256
+                    for k in ("proposal", "label")
+                ):
                     raise ValueError("review identifier")
-                if not isinstance(payload["robots"], list) or not set(payload["robots"]) <= robots:
+                if (
+                    not isinstance(payload["robots"], list)
+                    or not set(payload["robots"]) <= robots
+                ):
                     raise ValueError("review robots")
-                if not all(type(payload[k]) in (int, float) and math.isfinite(payload[k])
-                           for k in ("x", "y", "confidence")):
+                if not all(
+                    type(payload[k]) in (int, float) and math.isfinite(payload[k])
+                    for k in ("x", "y", "confidence")
+                ):
                     raise ValueError("review coordinates")
             elif kind.startswith("capture_"):
                 if type(payload["utc"]) is not int:
                     raise ValueError("capture timestamp")
             elif kind in ("selection", "robot_switch"):
                 before, after = payload["before"], payload["after"]
-                if not all(isinstance(v, list) and len(set(v)) == len(v) and set(v) <= robots
-                           for v in (before, after)) or before == after:
+                if (
+                    not all(
+                        isinstance(v, list)
+                        and len(set(v)) == len(v)
+                        and set(v) <= robots
+                        for v in (before, after)
+                    )
+                    or before == after
+                ):
                     raise ValueError("selection")
                 if (kind == "robot_switch") != (len(before) == len(after) == 1):
                     raise ValueError("switch")
             elif kind == "goal_toggle":
-                if type(payload["entering"]) is not bool or not isinstance(payload["robots"], list) or not set(payload["robots"]) <= robots:
+                if (
+                    type(payload["entering"]) is not bool
+                    or not isinstance(payload["robots"], list)
+                    or not set(payload["robots"]) <= robots
+                ):
                     raise ValueError("goal mode")
             elif payload["id"] not in robots or not all(
-                    type(payload[k]) in (int, float) and math.isfinite(payload[k]) for k in ("x", "y")):
+                type(payload[k]) in (int, float) and math.isfinite(payload[k])
+                for k in ("x", "y")
+            ):
                 raise ValueError("goal")
             self.append(kind, data)
             self.receipts[seq] = data
@@ -225,11 +322,18 @@ class Station:
         elif path == "/confirm" and self.phase == "running":
             index = data["index"]
             count = len(self.meta["layout"]["objects"])
-            if type(index) is not int or not 0 <= index < count or index in self.confirmed:
+            if (
+                type(index) is not int
+                or not 0 <= index < count
+                or index in self.confirmed
+            ):
                 raise ValueError("invalid or duplicate target")
             self.append("experimenter_confirmed", {"index": index})
             self.confirmed.add(index)
-            if len(self.confirmed) == count and self.meta["settings"]["finish"] == "all":
+            if (
+                len(self.confirmed) == count
+                and self.meta["settings"]["finish"] == "all"
+            ):
                 self.stop("all_confirmed")
         elif path == "/tag" and self.phase == "running":
             self.append("marker", str(data["label"])[:100])
@@ -256,7 +360,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         if self.headers.get("Origin") == self.server.dashboard:
             self.send_header("Access-Control-Allow-Origin", self.server.dashboard)
-            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+            self.send_header(
+                "Access-Control-Allow-Headers", "Authorization, Content-Type"
+            )
             self.send_header("Access-Control-Allow-Methods", "POST")
         self.end_headers()
         self.wfile.write(body)
@@ -267,7 +373,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path != "/" or self.headers.get("Host") != self.server.host:
             return self.reply(404, b"{}")
-        self.reply(200, Path(__file__).with_name("ideas.html").read_bytes(), "text/html; charset=utf-8")
+        self.reply(
+            200,
+            Path(__file__).with_name("ideas.html").read_bytes(),
+            "text/html; charset=utf-8",
+        )
 
     def do_POST(self):
         station = self.server.station
@@ -277,8 +387,15 @@ class Handler(BaseHTTPRequestHandler):
         admin = secrets.compare_digest(token, "Bearer " + station.key)
         origin = self.headers.get("Origin")
         allowed = "http://" + self.server.host if admin else self.server.dashboard
-        if self.headers.get("Host") != self.server.host or origin != allowed or not (
-                admin or station.operator and secrets.compare_digest(token, "Bearer " + station.operator)):
+        if (
+            self.headers.get("Host") != self.server.host
+            or origin != allowed
+            or not (
+                admin
+                or station.operator
+                and secrets.compare_digest(token, "Bearer " + station.operator)
+            )
+        ):
             return self.reply(403, b"{}")
         try:
             size = int(self.headers["Content-Length"])
@@ -331,7 +448,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("directory", type=Path)
     parser.add_argument("dashboard")
-    parser.add_argument("--smart-eye-host", help="Optional authorized Smart Eye clock host")
+    parser.add_argument(
+        "--smart-eye-host", help="Optional authorized Smart Eye clock host"
+    )
     args = parser.parse_args()
     with server(args.directory.resolve(), args.dashboard) as srv:
         srv.station.eye_host = args.smart_eye_host

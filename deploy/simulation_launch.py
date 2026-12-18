@@ -714,7 +714,11 @@ def print_dry_run(spec: dict, build: bool, detach: bool) -> None:
     print(f"  Odometry:  {spec['odometry']}")
     print(f"  Robot poses: {spec['robot_poses']}")
     closures = spec.get("inter_robot_closures")
-    label = "inherit Compose (default off)" if closures is None else ("on" if closures else "off")
+    label = (
+        "inherit Compose (default off)"
+        if closures is None
+        else ("on" if closures else "off")
+    )
     print(f"  Inter-robot closures: {label}")
     detector = "on" if "duck_detector" in spec["services"] else "off"
     print(f"  Detector:  {detector}")

@@ -638,6 +638,7 @@ def test_simulated_camera_goals_need_the_planner_in_the_navigation_frame(sim_mod
     bridge.objective_planner = types.SimpleNamespace(frame="robot_0/map")
     assert "project_pixel" not in bridge.capabilities()
 
+
 def test_fleet_busy_retries_newest_frame_without_consuming_period(sim_module):
     bridge = _camera_bridge(sim_module)
     gate = bridge._fleet_inference_gate = sim_module.FairInferenceGate()

@@ -432,7 +432,15 @@ _FURNITURE_BUILDERS = {
 }
 
 
-def build_indoor_world(floor: bool = True, *, layout=LAYOUT, width=24, depth=24, furnished=True, fixtures=FURNITURE) -> GLTFBuilder:
+def build_indoor_world(
+    floor: bool = True,
+    *,
+    layout=LAYOUT,
+    width=24,
+    depth=24,
+    furnished=True,
+    fixtures=FURNITURE,
+) -> GLTFBuilder:
     """Walls and furniture, in the ARGoS frame with z up, optionally floored.
 
     `floor=False` is what the COLLISION mesh is built with, and the reason is
@@ -653,8 +661,13 @@ def main() -> int:
 
         trial = yaml.safe_load(args.ideas_config.read_text())["map"]["ideas"]
         width, depth = trial["width"], trial["depth"]
-        options = dict(layout=walls(trial["layout"], width, depth, trial.get("version", 3)),
-                       width=width, depth=depth, furnished=trial.get("furnished", True), fixtures=plan_furniture(trial))
+        options = dict(
+            layout=walls(trial["layout"], width, depth, trial.get("version", 3)),
+            width=width,
+            depth=depth,
+            furnished=trial.get("furnished", True),
+            fixtures=plan_furniture(trial),
+        )
     visual = build_indoor_world(floor=True, **options)
     visual.export_gltf(out)
     collision = build_indoor_world(floor=False, **options)

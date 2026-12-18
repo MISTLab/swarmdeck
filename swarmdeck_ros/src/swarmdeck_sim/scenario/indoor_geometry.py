@@ -28,7 +28,9 @@ DIVIDERS_N = (-7.0, -1.0, 4.5)  # rooms above: 5.0, 6.0, 5.5, 7.5 m wide
 DIVIDERS_S = (-4.5, 2.0, 7.0)  # rooms below: 7.5, 6.5, 5.0, 5.0 m wide
 
 
-def _segments(width=24.0, depth=24.0, offsets=(0, 0, 0, 0)) -> list[tuple[float, float, float, float]]:
+def _segments(
+    width=24.0, depth=24.0, offsets=(0, 0, 0, 0)
+) -> list[tuple[float, float, float, float]]:
     """Axis-aligned wall rectangles (x0, y0, x1, y1)."""
     S: list[tuple[float, float, float, float]] = []
     w, h, t = width / 2, depth / 2, WALL_T
@@ -86,25 +88,29 @@ PLAN_NAMES = ("Courtyard", "Clinic", "Switchbacks", "Four wings", "Spiral", "War
 
 # Ordered spawns preserve the first four positions as fleet size increases.
 PLAN_STARTS = (
-    ((-9,0),(0,9),(9,0),(0,-9),(-9,-9),(9,9)),
-    ((0,-9),(0,9),(-9,0),(9,0),(0,-3),(0,3)),
-    ((-10,-9),(10,9),(-10,1),(10,-1),(-5,-9),(5,9)),
-    ((-9,-9),(9,9),(-9,9),(9,-9),(0,-9),(0,9)),
-    ((-10,-10),(10,10),(-5,5),(5,-5),(-10,0),(10,0)),
-    ((-10,0),(10,0),(0,10),(0,-10),(-10,10),(10,-10)),
+    ((-9, 0), (0, 9), (9, 0), (0, -9), (-9, -9), (9, 9)),
+    ((0, -9), (0, 9), (-9, 0), (9, 0), (0, -3), (0, 3)),
+    ((-10, -9), (10, 9), (-10, 1), (10, -1), (-5, -9), (5, 9)),
+    ((-9, -9), (9, 9), (-9, 9), (9, -9), (0, -9), (0, 9)),
+    ((-10, -10), (10, 10), (-5, 5), (5, -5), (-10, 0), (10, 0)),
+    ((-10, 0), (10, 0), (0, 10), (0, -10), (-10, 10), (10, -10)),
 )
 
 
 def plan_walls(index, width, depth):
     w, h = width / 2, depth / 2
-    result = [(-w,-h,w,-h+WALL_T), (-w,h-WALL_T,w,h),
-              (-w,-h,-w+WALL_T,h), (w-WALL_T,-h,w,h)]
+    result = [
+        (-w, -h, w, -h + WALL_T),
+        (-w, h - WALL_T, w, h),
+        (-w, -h, -w + WALL_T, h),
+        (w - WALL_T, -h, w, h),
+    ]
 
     def horizontal(y, a, b):
-        result.append((a, y-WALL_T/2, b, y+WALL_T/2))
+        result.append((a, y - WALL_T / 2, b, y + WALL_T / 2))
 
     def vertical(x, a, b):
-        result.append((x-WALL_T/2, a, x+WALL_T/2, b))
+        result.append((x - WALL_T / 2, a, x + WALL_T / 2, b))
 
     if index == 1:
         # Two opposite entrances into a central hall; uninterrupted outer loop.
@@ -116,20 +122,20 @@ def plan_walls(index, width, depth):
         horizontal(2.5, -6, -1)
         horizontal(-2.5, 1, 6)
         for sign in (-1, 1):
-            horizontal(sign*6, -w, -9.3)
-            horizontal(-sign*6, 9.3, w)
+            horizontal(sign * 6, -w, -9.3)
+            horizontal(-sign * 6, 9.3, w)
     elif index == 2:
         # Offset treatment rooms open onto a north-south spine.
         for sign in (-1, 1):
-            x = sign*2.1
-            cuts = [-8.8,-2.7,2.8,8.8] if sign < 0 else [-9.6,-3.7,3.7,9.6]
+            x = sign * 2.1
+            cuts = [-8.8, -2.7, 2.8, 8.8] if sign < 0 else [-9.6, -3.7, 3.7, 9.6]
             last = -h
             for y in cuts:
-                vertical(x, last, y-1.35)
-                last = y+1.35
+                vertical(x, last, y - 1.35)
+                last = y + 1.35
             vertical(x, last, h)
             for y in (-6, -1.2 if sign < 0 else 1.2, 6):
-                horizontal(y, min(x,sign*w), max(x,sign*w))
+                horizontal(y, min(x, sign * w), max(x, sign * w))
     elif index == 3:
         # Alternating end-around walls, with one central bypass.
         horizontal(-7, -w, 7)
@@ -139,29 +145,31 @@ def plan_walls(index, width, depth):
         horizontal(7, -7, w)
     elif index == 4:
         # Four L-shaped suites around a central crossroads.
-        for sx in (-1,1):
-            for sy in (-1,1):
-                horizontal(2.4*sy, *sorted((2.4*sx, w*sx)))
-                vertical(2.4*sx, *sorted((2.4*sy, 5.3*sy)))
-                vertical(2.4*sx, *sorted((8.5*sy, h*sy)))
-                vertical(6.4*sx, *sorted((2.4*sy, 7*sy)))
+        for sx in (-1, 1):
+            for sy in (-1, 1):
+                horizontal(2.4 * sy, *sorted((2.4 * sx, w * sx)))
+                vertical(2.4 * sx, *sorted((2.4 * sy, 5.3 * sy)))
+                vertical(2.4 * sx, *sorted((8.5 * sy, h * sy)))
+                vertical(6.4 * sx, *sorted((2.4 * sy, 7 * sy)))
     elif index == 5:
         # Continuous inward route with an offset shortcut.
-        horizontal(8,-8,8)
-        vertical(-8,-8,8)
-        horizontal(-8,-8,8)
-        vertical(8,-8,4)
-        horizontal(4,-4,1)
-        horizontal(4,4,8)
-        vertical(-4,-4,4)
-        horizontal(-4,-4,4)
-        vertical(4,-4,0)
+        horizontal(8, -8, 8)
+        vertical(-8, -8, 8)
+        horizontal(-8, -8, 8)
+        vertical(8, -8, 4)
+        horizontal(4, -4, 1)
+        horizontal(4, 4, 8)
+        vertical(-4, -4, 4)
+        horizontal(-4, -4, 4)
+        vertical(4, -4, 0)
     else:
         # Solid racks rather than rooms. Keep the cross-aisle open.
-        for n,x in enumerate((-7.5,-2.5,2.5,7.5)):
-            for sign in (-1,1):
-                y0,y1 = sorted((sign*(1.6 + (n%2)*1.1),sign*(8.6-(n%2)*.6)))
-                result.append((x-.85, y0, x+.85, y1))
+        for n, x in enumerate((-7.5, -2.5, 2.5, 7.5)):
+            for sign in (-1, 1):
+                y0, y1 = sorted(
+                    (sign * (1.6 + (n % 2) * 1.1), sign * (8.6 - (n % 2) * 0.6))
+                )
+                result.append((x - 0.85, y0, x + 0.85, y1))
     return result
 
 
@@ -355,7 +363,10 @@ def plan_furniture(scene):
         return []
     if scene.get("version", 3) < 5:
         return FURNITURE
-    return [(item["kind"], i, tuple(item["args"])) for i, item in enumerate(scene["fixtures"])]
+    return [
+        (item["kind"], i, tuple(item["args"]))
+        for i, item in enumerate(scene["fixtures"])
+    ]
 
 
 def place_targets(seed: int, count: int) -> list[tuple[float, float, float]]:

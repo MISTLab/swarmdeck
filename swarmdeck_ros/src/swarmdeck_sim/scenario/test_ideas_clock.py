@@ -15,8 +15,13 @@ class Reply(socketserver.StreamRequestHandler):
             size += c
         self.server.request = json.loads(self.rfile.read(int(size)))
         self.rfile.read(1)
-        body = json.dumps(dict(jsonrpc="2.0", id=self.server.reply_id,
-                               result=str(116444736000000000 + time.time_ns() // 100 + 20000000))).encode()
+        body = json.dumps(
+            dict(
+                jsonrpc="2.0",
+                id=self.server.reply_id,
+                result=str(116444736000000000 + time.time_ns() // 100 + 20000000),
+            )
+        ).encode()
         self.wfile.write(str(len(body)).encode() + b":" + body + self.server.tail)
 
 
@@ -33,8 +38,10 @@ class Clock(unittest.TestCase):
 
     def test_clock(self):
         data = self.probe()
-        self.assertLessEqual(abs(data["remote_minus_local_ns"] - 2000000000),
-                             data["round_trip_ns"] + 2000000)
+        self.assertLessEqual(
+            abs(data["remote_minus_local_ns"] - 2000000000),
+            data["round_trip_ns"] + 2000000,
+        )
 
     def test_invalid(self):
         with self.assertRaises(ValueError):

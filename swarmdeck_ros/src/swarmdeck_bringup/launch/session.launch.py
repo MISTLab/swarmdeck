@@ -92,8 +92,11 @@ def argos_actions(
                     str(scenario / "make_argos_world.py"),
                     "--seed",
                     str(seed),
-                    *(["--ideas-config", str(cfg_path)]
-                      if (cfg.get("map") or {}).get("ideas") else []),
+                    *(
+                        ["--ideas-config", str(cfg_path)]
+                        if (cfg.get("map") or {}).get("ideas")
+                        else []
+                    ),
                     "-o",
                     str(world),
                 ],

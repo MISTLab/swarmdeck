@@ -14,15 +14,29 @@ PROJECT = API = None
 ROBOTS = [f"robot_{i}" for i in range(4)]
 AUTONOMOUS_EXPLORATION_STATUSES = {"starting", "exploring", "waiting"}
 SERVICES = [
-    "peer0", "peer1", "peer2", "peer3", "mgg", "argos", "sim", "ui",
-    "mapping", "server", "fast_livo2", "duck_detector", "mediamtx",
+    "peer0",
+    "peer1",
+    "peer2",
+    "peer3",
+    "mgg",
+    "argos",
+    "sim",
+    "ui",
+    "mapping",
+    "server",
+    "fast_livo2",
+    "duck_detector",
+    "mediamtx",
 ]
 
 
 def docker(*args, binary=False):
     result = subprocess.run(
-        ["docker", *args], capture_output=True, text=False,
-        check=True, timeout=30,
+        ["docker", *args],
+        capture_output=True,
+        text=False,
+        check=True,
+        timeout=30,
     )
     if binary:
         return result.stdout
@@ -44,7 +58,8 @@ def fleet():
 def check_services():
     names = [f"{PROJECT}-{service}-1" for service in SERVICES]
     rows = docker(
-        "inspect", "--format",
+        "inspect",
+        "--format",
         "{{.Name}}|{{.State.Status}}|{{.State.OOMKilled}}|{{.Id}}|{{.State.StartedAt}}|{{json .State}}",
         *names,
     ).splitlines()
@@ -65,10 +80,15 @@ def check_services():
 
 def check_hls(robot_id):
     base = f"http://127.0.0.1:8888/{robot_id}/"
-    master = docker("exec", f"{PROJECT}-mediamtx-1", "wget", "-qO-", base + "index.m3u8")
+    master = docker(
+        "exec", f"{PROJECT}-mediamtx-1", "wget", "-qO-", base + "index.m3u8"
+    )
     variant = next(
-        (line.strip() for line in master.splitlines()
-         if line.strip().endswith(".m3u8") or ".m3u8?" in line),
+        (
+            line.strip()
+            for line in master.splitlines()
+            if line.strip().endswith(".m3u8") or ".m3u8?" in line
+        ),
         None,
     )
     if not variant:
@@ -78,7 +98,9 @@ def check_hls(robot_id):
     parts = re.findall(r'URI="([^"]+_part\d+\.mp4[^"]*)"', playlist)
     if not seq or not parts:
         raise RuntimeError(f"{robot_id} HLS playlist has no sequence or part")
-    body = docker("exec", f"{PROJECT}-mediamtx-1", "wget", "-qO-", base + parts[-1], binary=True)
+    body = docker(
+        "exec", f"{PROJECT}-mediamtx-1", "wget", "-qO-", base + parts[-1], binary=True
+    )
     if not body:
         raise RuntimeError(f"{robot_id} HLS part is empty")
     return int(seq.group(1)), len(body)
@@ -111,7 +133,10 @@ def sample(previous, elapsed):
         rid: by_id[rid].get("live_mapping", {}).get("telemetry_age_s", 99)
         for rid in ROBOTS
     }
-    if any(type(age) not in (int, float) or not math.isfinite(age) or not 0 <= age <= 3 for age in ages.values()):
+    if any(
+        type(age) not in (int, float) or not math.isfinite(age) or not 0 <= age <= 3
+        for age in ages.values()
+    ):
         raise RuntimeError(f"mapping authority stale: {ages}")
     components = {
         by_id[rid].get("live_mapping", {}).get("component_id") for rid in ROBOTS
@@ -140,12 +165,16 @@ def sample(previous, elapsed):
         "elapsed_s": elapsed,
         "online": len(current),
         "exploration": {rid: by_id[rid].get("exploration_status") for rid in ROBOTS},
-        "exploration_reasons": {rid: by_id[rid].get("exploration_reason") for rid in ROBOTS},
+        "exploration_reasons": {
+            rid: by_id[rid].get("exploration_reason") for rid in ROBOTS
+        },
         "modes": {rid: by_id[rid].get("mode") for rid in ROBOTS},
         "map_components": len(components),
         "map_component_ids": sorted(components),
         "map_authority_age_s": ages,
-        "hls": {rid: {"sequence": d[0], "part_bytes": d[1]} for rid, d in media.items()},
+        "hls": {
+            rid: {"sequence": d[0], "part_bytes": d[1]} for rid, d in media.items()
+        },
         "detector_200": len(re.findall(r'POST /detect HTTP/1\.1" 200', detector)),
         "detector_503": len(re.findall(r'POST /detect HTTP/1\.1" 503', detector)),
         "inference_gate_30s": infer,
@@ -170,8 +199,10 @@ def verify_target(project):
 
 def peer_settings(project, expected):
     """Read only the closure setting, never log other container variables."""
-    fmt = ('{{range .Config.Env}}{{if eq (index (split . "=") 0) '
-           '"SWARMDECK_INTER_ROBOT_CLOSURES"}}{{println .}}{{end}}{{end}}')
+    fmt = (
+        '{{range .Config.Env}}{{if eq (index (split . "=") 0) '
+        '"SWARMDECK_INTER_ROBOT_CLOSURES"}}{{println .}}{{end}}{{end}}'
+    )
     pose_fmt = fmt.replace("SWARMDECK_INTER_ROBOT_CLOSURES", "SWARMDECK_ROBOT_POSES")
     pose = docker("inspect", "--format", pose_fmt, f"{project}-mgg-1").strip()
     if pose != "SWARMDECK_ROBOT_POSES=cslam":
@@ -221,7 +252,9 @@ def main(argv=None):
         raise SystemExit("FAIL: four fresh online robots were not all exploring")
 
     start = time.monotonic()
-    print("READY " + datetime.datetime.now(datetime.timezone.utc).isoformat(), flush=True)
+    print(
+        "READY " + datetime.datetime.now(datetime.timezone.utc).isoformat(), flush=True
+    )
     previous = {}
     gaps = set()
     components = []
@@ -242,16 +275,27 @@ def main(argv=None):
         time.sleep(min(30, 900 - elapsed))
     if settings != peer_settings(project, args.expect_closures):
         raise SystemExit("INCOMPLETE: peer configuration changed")
-    print(json.dumps({"component_counts": components,
-                      "single_component_samples": components.count(1),
-                      "final_components": components[-1],
-                      "exploration_status_samples": exploration_counts}), flush=True)
+    print(
+        json.dumps(
+            {
+                "component_counts": components,
+                "single_component_samples": components.count(1),
+                "final_components": components[-1],
+                "exploration_status_samples": exploration_counts,
+            }
+        ),
+        flush=True,
+    )
     if args.expect_closures == "true" and components[-1] != 1:
         gaps.add("final fleet map still split across components")
-    print("PASS: sampled service, fleet, mapping telemetry and HLS continuity", flush=True)
+    print(
+        "PASS: sampled service, fleet, mapping telemetry and HLS continuity", flush=True
+    )
     if gaps:
         raise SystemExit("INCOMPLETE: " + ", ".join(sorted(gaps)))
-    print("All sampled exploration states and post-warmup RGB-D and gate windows present.")
+    print(
+        "All sampled exploration states and post-warmup RGB-D and gate windows present."
+    )
 
 
 def evidence_gaps(window):
