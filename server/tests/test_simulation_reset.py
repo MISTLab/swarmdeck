@@ -466,6 +466,7 @@ def test_rendered_onboard_compose_uses_one_resettable_ros_domain():
     environment = dict(os.environ)
     environment.update(
         SWARMDECK_MISSION_ID="00000000-0000-0000-0000-000000000001",
+        SWARMDECK_PEER_NAMES='["robot_0", "robot_1", "robot_2", "robot_3"]',
         SWARMDECK_TEST_DOMAIN="201",
     )
     rendered = subprocess.run(
