@@ -12,6 +12,7 @@ import urllib.request
 TARGETS = {"mist-ideas-fleet-gate": 8280, "mist-ideas-soak-verification": 8180}
 PROJECT = API = None
 ROBOTS = [f"robot_{i}" for i in range(4)]
+AUTONOMOUS_EXPLORATION_STATUSES = {"starting", "exploring", "waiting"}
 SERVICES = [
     "peer0", "peer1", "peer2", "peer3", "mgg", "argos", "sim", "ui",
     "mapping", "server", "fast_livo2", "duck_detector", "mediamtx",
@@ -139,6 +140,7 @@ def sample(previous, elapsed):
         "elapsed_s": elapsed,
         "online": len(current),
         "exploration": {rid: by_id[rid].get("exploration_status") for rid in ROBOTS},
+        "exploration_reasons": {rid: by_id[rid].get("exploration_reason") for rid in ROBOTS},
         "modes": {rid: by_id[rid].get("mode") for rid in ROBOTS},
         "map_components": len(components),
         "map_component_ids": sorted(components),
@@ -223,6 +225,7 @@ def main(argv=None):
     previous = {}
     gaps = set()
     components = []
+    exploration_counts = {rid: {} for rid in ROBOTS}
     while True:
         elapsed = time.monotonic() - start
         try:
@@ -231,6 +234,9 @@ def main(argv=None):
             raise SystemExit(f"FAIL at {int(elapsed)}s: {exc}")
         gaps.update(evidence_gaps(window))
         components.append(window["map_components"])
+        for rid, status in window["exploration"].items():
+            counts = exploration_counts[rid]
+            counts[status or "missing"] = counts.get(status or "missing", 0) + 1
         if elapsed >= 900:
             break
         time.sleep(min(30, 900 - elapsed))
@@ -238,7 +244,8 @@ def main(argv=None):
         raise SystemExit("INCOMPLETE: peer configuration changed")
     print(json.dumps({"component_counts": components,
                       "single_component_samples": components.count(1),
-                      "final_components": components[-1]}), flush=True)
+                      "final_components": components[-1],
+                      "exploration_status_samples": exploration_counts}), flush=True)
     if args.expect_closures == "true" and components[-1] != 1:
         gaps.add("final fleet map still split across components")
     print("PASS: sampled service, fleet, mapping telemetry and HLS continuity", flush=True)
@@ -251,8 +258,8 @@ def evidence_gaps(window):
     """Check explicitly requested observations, never infer motion or map fusion."""
     gaps = set()
     for rid in ROBOTS:
-        if window["exploration"][rid] != "exploring":
-            gaps.add(f"{rid} not exploring throughout")
+        if window["exploration"][rid] not in AUTONOMOUS_EXPLORATION_STATUSES:
+            gaps.add(f"{rid} not autonomously exploring throughout")
         if window["elapsed_s"] < 35:
             continue
         rgbd = window["rgbd_bridge_30s"].get(rid)

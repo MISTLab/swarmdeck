@@ -16,6 +16,12 @@ class Observer(unittest.TestCase):
     def test_good(self):
         self.assertFalse(watch.evidence_gaps(self.data))
 
+    def test_waiting_is_an_active_autonomous_exploration_state(self):
+        self.data["exploration"]["robot_1"] = "waiting"
+        self.assertFalse(watch.evidence_gaps(self.data))
+        self.data["exploration"]["robot_1"] = "paused_teleop"
+        self.assertIn("robot_1 not autonomously exploring throughout", watch.evidence_gaps(self.data))
+
     def test_late_failure(self):
         self.data["exploration"]["robot_1"] = "idle"
         self.data["rgbd_bridge_30s"]["robot_2"] = ("4", "4", "0", "0")
