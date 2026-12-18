@@ -108,15 +108,23 @@ class Closures(unittest.TestCase):
 
     def test_service_continuity(self):
         names = [f"test-{s}-1" for s in watch.SERVICES]
-        output = "\n".join(f"/{name} running false id-{name} start healthy" for name in names)
+        state = '{"Status":"running","OOMKilled":false,"StartedAt":"start","Health":{"Status":"healthy"}}'
+        output = "\n".join(f"/{name}|running|false|id-{name}|start|{state}" for name in names)
         with patch.object(watch, "PROJECT", "test"), patch.object(watch, "docker") as docker:
             docker.return_value = output
             before = watch.check_services()
             self.assertEqual(len(before), 13)
-            docker.return_value = output.replace(" start ", " later ", 1)
+            docker.return_value = output.replace("|start|", "|later|", 1)
             with patch.object(watch, "verify_target", return_value=watch.API):
                 with self.assertRaisesRegex(RuntimeError, "restarted"):
                     watch.sample({"containers": before}, 90)
-            docker.return_value = output.replace("healthy", "unhealthy", 1)
+            docker.return_value = output.replace('"Status":"healthy"', '"Status":"unhealthy"', 1)
             with self.assertRaisesRegex(RuntimeError, "container failure"):
                 watch.check_services()
+
+    def test_service_without_healthcheck(self):
+        names = [f"test-{s}-1" for s in watch.SERVICES]
+        state = '{"Status":"running","OOMKilled":false,"StartedAt":"start"}'
+        output = "\n".join(f"/{name}|running|false|id-{name}|start|{state}" for name in names)
+        with patch.object(watch, "PROJECT", "test"), patch.object(watch, "docker", return_value=output):
+            self.assertEqual(len(watch.check_services()), 13)

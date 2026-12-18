@@ -44,14 +44,16 @@ def check_services():
     names = [f"{PROJECT}-{service}-1" for service in SERVICES]
     rows = docker(
         "inspect", "--format",
-        "{{.Name}} {{.State.Status}} {{.State.OOMKilled}} {{.Id}} {{.State.StartedAt}} "
-        "{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}", *names,
+        "{{.Name}}|{{.State.Status}}|{{.State.OOMKilled}}|{{.Id}}|{{.State.StartedAt}}|{{json .State}}",
+        *names,
     ).splitlines()
     if len(rows) != len(names):
         raise RuntimeError(f"inspected {len(rows)}/{len(names)} containers")
     identities = {}
     for row in rows:
-        name, status, oom, identity, started, health = row.split()
+        name, status, oom, identity, started, state_json = row.split("|", 5)
+        state = json.loads(state_json)
+        health = (state.get("Health") or {}).get("Status", "none")
         if status != "running" or oom != "false" or health not in ("none", "healthy"):
             raise RuntimeError(f"container failure: {row}")
         identities[name.lstrip("/")] = (identity, started)
