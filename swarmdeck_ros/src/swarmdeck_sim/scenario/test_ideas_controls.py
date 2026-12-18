@@ -127,15 +127,42 @@ class Controls(unittest.TestCase):
                 self.call("prepare", **dict(self.cfg, **bad))
         self.assertEqual(self.station.phase, "idle")
 
-    @patch("ideas_console.sample", return_value={"round_trip_ns": 10})
+    @patch("ideas_console.sample")
     def test_clock_choice(self, sample):
         self.station.eye_host = "test"
+        sample.side_effect = [
+            dict(
+                remote_minus_local_ns=v,
+                remote_minus_local_min_ns=v - 2,
+                remote_minus_local_max_ns=v + 2,
+            )
+            for v in (10, 16)
+        ]
         for toggle in (False, True):
             self.call("prepare", **dict(self.cfg, eye=toggle))
             self.call("start")
             self.call("stop")
             self.assertEqual("smart_eye" in self.station.meta, toggle)
-        sample.assert_called_once_with("test")
+            self.assertEqual(sample.call_count, 2 if toggle else 0)
+            self.assertEqual("smart_eye_end" in self.station.meta, toggle)
+        self.assertEqual(self.station.meta["smart_eye_offset_change_ns"], 6)
+        self.assertEqual(
+            self.station.meta["smart_eye_offset_change_bounds_ns"], [2, 10]
+        )
+        self.assertTrue(all(call.args == ("test",) for call in sample.call_args_list))
+
+    @patch(
+        "ideas_console.sample",
+        side_effect=[{"remote_minus_local_ns": 10}, TimeoutError()],
+    )
+    def test_eye_outage_retains_trial(self, sample):
+        self.station.eye_host = "test"
+        self.call("prepare", **dict(self.cfg, eye=True))
+        self.call("start")
+        self.call("stop")
+        saved = json.loads(self.call("export")["body"])
+        self.assertEqual(saved["smart_eye_end"], {"available": False})
+        self.assertNotIn("smart_eye_offset_change_ns", saved)
 
 
 if __name__ == "__main__":

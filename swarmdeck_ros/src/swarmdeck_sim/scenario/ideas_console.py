@@ -226,6 +226,25 @@ class Station:
             score=None if points is None else points * len(self.confirmed),
         )
         self.append("stop", reason)
+        if self.meta["settings"]["eye"]:
+            start = self.meta["smart_eye"]
+            if (self.out / "clock.json").read_bytes() != encode(start):
+                raise ValueError("Start clock changed")
+            try:
+                end = sample(self.eye_host)
+            except (OSError, ValueError):
+                self.meta["smart_eye_end"] = {"available": False}
+            else:
+                self.meta["smart_eye_end"] = end
+                self.meta["smart_eye_offset_change_ns"] = (
+                    end["remote_minus_local_ns"] - start["remote_minus_local_ns"]
+                )
+                self.meta["smart_eye_offset_change_bounds_ns"] = [
+                    end["remote_minus_local_min_ns"]
+                    - start["remote_minus_local_max_ns"],
+                    end["remote_minus_local_max_ns"]
+                    - start["remote_minus_local_min_ns"],
+                ]
         self.check_inputs()
         with (self.out / "events.jsonl").open("rb") as journal:
             for event in self.events:
@@ -408,7 +427,7 @@ class Station:
                     self.meta["smart_eye"] = sample(self.eye_host)
                 except (OSError, ValueError):
                     raise ValueError("Smart Eye clock unavailable") from None
-                (self.out / "clock.json").write_bytes(encode(self.meta["smart_eye"]))
+                publish(self.out / "clock.json", encode(self.meta["smart_eye"]))
             self.started = self.clock()
             self.append("start")
             self.phase = "running"
