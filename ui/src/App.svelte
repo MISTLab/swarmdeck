@@ -1,4 +1,6 @@
 <script lang="ts">
+  import TrialBar from '$lib/components/TrialBar.svelte';
+  const pretest = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('ideas') === '1';
   import { onMount } from 'svelte';
   import TopBar from '$lib/components/TopBar.svelte';
   import FleetRail from '$lib/components/fleet/FleetRail.svelte';
@@ -97,6 +99,7 @@
 </script>
 
 <div class="flex h-full flex-col overflow-hidden">
+  {#if pretest}<TrialBar />{/if}
   <TopBar
     onsettings={() => (settingsOpen = true)}
     onswarmslam={() => (swarmSlamOpen = true)}

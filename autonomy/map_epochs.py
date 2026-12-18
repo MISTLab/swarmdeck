@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -46,6 +45,9 @@ def map_epoch_lock(peer_root: str | Path, timeout: float | None = None):
     nothing, if the lock is still busy after that long: the map authority
     heartbeat uses this so a slow holder costs it one tick, never a stall.
     """
+    # Pure epoch IDs also run on non-POSIX hosts. Locking still requires flock.
+    import fcntl
+
     root = Path(peer_root)
     root.mkdir(parents=True, exist_ok=True)
     with (root / "map-epoch.lock").open("a") as stream:

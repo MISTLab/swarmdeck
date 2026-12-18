@@ -12,7 +12,6 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass, field, replace
 from enum import Enum
-import fcntl
 import hashlib
 import json
 import os
@@ -823,6 +822,46 @@ class UmamiBackend(ReconstructionBackend):
         return staged
 
 
+@contextmanager
+def _journal_lock(path: Path, *, blocking: bool):
+    """Hold an advisory process lock on a dedicated, otherwise unused file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as handle:
+        if os.name == "nt":
+            import errno
+            import msvcrt
+
+            # Both workers and publishers lock the same first byte, even at EOF.
+            handle.seek(0)
+            try:
+                mode = msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK
+                msvcrt.locking(handle.fileno(), mode, 1)
+            except OSError as exc:
+                if blocking or exc.errno not in (errno.EACCES, errno.EAGAIN):
+                    raise
+                yield False
+                return
+            try:
+                yield True
+            finally:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+            except BlockingIOError:
+                if blocking:
+                    raise
+                yield False
+                return
+            try:
+                yield True
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+
 class DurableJobRunner:
     """Journaled runner with atomic, revision-checked artifact publication."""
 
@@ -878,20 +917,8 @@ class DurableJobRunner:
     def _job_process_lock(self, job_id: str):
         """Coordinate workers across CLI processes without blocking cancel/status."""
         lock_path = self._job_path(job_id).with_suffix(".lock")
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        handle = lock_path.open("a+")
-        acquired = False
-        try:
-            try:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                acquired = True
-            except BlockingIOError:
-                pass
+        with _journal_lock(lock_path, blocking=False) as acquired:
             yield acquired
-        finally:
-            if acquired:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-            handle.close()
 
     def _workdir(self, job_id: str) -> Path:
         # Validate both the journal key and the path's resolved containment.
@@ -949,13 +976,8 @@ class DurableJobRunner:
 
     @contextmanager
     def _latest_lock(self):
-        lock_path = self.root / "latest.lock"
-        with lock_path.open("a+") as handle:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        with _journal_lock(self.root / "latest.lock", blocking=True):
+            yield
 
     def _set_latest_unlocked(self, target: str, job_id: str) -> None:
         try:

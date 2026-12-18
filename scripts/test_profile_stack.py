@@ -491,11 +491,22 @@ def test_latency_real_motion_in_navigation_frame(monkeypatch):
     assert result["latency_s"] == {"robot_0": [1]}
 
 
+def _mock_browser_host(monkeypatch, tmp_path):
+    import profile_stack
+
+    # Subprocess fixtures below simulate Linux even on a Windows test host.
+    monkeypatch.setattr(profile_stack, "_find_playwright_modules", lambda: tmp_path)
+    monkeypatch.setattr(
+        profile_stack.shutil, "which", lambda name: str(tmp_path / name)
+    )
+    monkeypatch.setattr(profile_stack.os, "sysconf", lambda key: 100, raising=False)
+
+
 def test_browser_timeout_returns_unavailable(monkeypatch, tmp_path):
     import subprocess
     import profile_stack
 
-    monkeypatch.setattr(profile_stack, "_find_playwright_modules", lambda: tmp_path)
+    _mock_browser_host(monkeypatch, tmp_path)
 
     def timeout(*args, **kwargs):
         raise subprocess.TimeoutExpired(args[0], kwargs["timeout"])
@@ -509,7 +520,7 @@ def test_browser_result_records_nproc(monkeypatch, tmp_path):
     import subprocess
     import profile_stack
 
-    monkeypatch.setattr(profile_stack, "_find_playwright_modules", lambda: tmp_path)
+    _mock_browser_host(monkeypatch, tmp_path)
 
     def command(args, **kwargs):
         output = "20\n" if args == ["nproc"] else '{"idle_cpu_pct": 35}\n'
@@ -563,7 +574,7 @@ def test_browser_missing_nproc_is_unavailable_not_a_crash(monkeypatch, tmp_path)
     import subprocess
     import profile_stack
 
-    monkeypatch.setattr(profile_stack, "_find_playwright_modules", lambda: tmp_path)
+    _mock_browser_host(monkeypatch, tmp_path)
 
     def command(args, **kwargs):
         if args == ["nproc"]:

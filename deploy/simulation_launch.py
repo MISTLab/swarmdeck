@@ -141,6 +141,13 @@ def parser() -> argparse.ArgumentParser:
         "-e", "--explore", type=int, default=int(os.getenv("EXPLORE_SECONDS", "0"))
     )
     result.add_argument(
+        "--inter-robot-closures",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override inter-robot loop closure matching for simulation peers. "
+        "Omit to inherit the Compose setting (default off).",
+    )
+    result.add_argument(
         "--robot-poses",
         choices=("cslam", "ground_truth"),
         default=os.getenv("ROBOT_POSES", "cslam").lower(),
@@ -294,7 +301,7 @@ def custom_config_overlay(project: str, source: Path) -> Path:
                 "    volumes:",
                 "      - type: bind",
                 f"        source: {quoted_source}",
-                "        target: /app/configs/swarmdeck-launch.yaml",
+                "        target: /tmp/swarmdeck-launch.yaml",
                 "        read_only: true",
             )
         )
@@ -375,6 +382,11 @@ def process_environment(
             "http://duck_detector:8091" if "duck_detector" in spec["services"] else ""
         ),
     )
+    closures = spec.get("inter_robot_closures")
+    if closures is not None:
+        if type(closures) is not bool:
+            raise ValueError("Expected a boolean inter_robot_closures override")
+        environment["SWARMDECK_INTER_ROBOT_CLOSURES"] = "true" if closures else "false"
     environment.update(sim_slot.compose_environment(SIM_SLOT))
     if epoch:
         environment.update(
@@ -645,7 +657,7 @@ def build_spec(args: argparse.Namespace, project: str) -> dict:
         container_config = f"/app/configs/{relative.as_posix()}"
         custom_overlay = None
     except ValueError:
-        container_config = "/app/configs/swarmdeck-launch.yaml"
+        container_config = "/tmp/swarmdeck-launch.yaml"
         custom_overlay = custom_config_overlay(project, source)
     files = compose_files(args.render)
     if custom_overlay:
@@ -683,6 +695,7 @@ def build_spec(args: argparse.Namespace, project: str) -> dict:
         "render": args.render,
         "odometry": args.odometry,
         "robot_poses": args.robot_poses,
+        "inter_robot_closures": args.inter_robot_closures,
         "targets": args.targets,
         "explore": args.explore,
         "compose_files": [str(path) for path in files],
@@ -700,6 +713,13 @@ def print_dry_run(spec: dict, build: bool, detach: bool) -> None:
     print(f"  Render:    {spec['render']}")
     print(f"  Odometry:  {spec['odometry']}")
     print(f"  Robot poses: {spec['robot_poses']}")
+    closures = spec.get("inter_robot_closures")
+    label = (
+        "inherit Compose (default off)"
+        if closures is None
+        else ("on" if closures else "off")
+    )
+    print(f"  Inter-robot closures: {label}")
     detector = "on" if "duck_detector" in spec["services"] else "off"
     print(f"  Detector:  {detector}")
     invocation = command(spec) + [

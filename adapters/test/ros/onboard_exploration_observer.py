@@ -131,12 +131,15 @@ async def _close_websocket(
     if not drain_task.done():
         drain_task.cancel()
     try:
-        async with asyncio.timeout(timeout_s):
-            drain_error = await drain_task
-        if drain_error:
-            errors.append(f"receive drain: {drain_error}")
-    except asyncio.CancelledError:
-        pass
+        # Awaiting a cancelled child inside asyncio.timeout can misreport a
+        # successful cancellation when the timer fires in the same loop turn.
+        done, _ = await asyncio.wait({drain_task}, timeout=timeout_s)
+        if not done:
+            raise TimeoutError()
+        if not drain_task.cancelled():
+            drain_error = drain_task.result()
+            if drain_error:
+                errors.append(f"receive drain: {drain_error}")
     except Exception as exc:
         errors.append(f"receive drain cleanup: {_exception_detail(exc)}")
     return errors

@@ -32,6 +32,42 @@ def test_count_is_clamped_to_the_spawnable_fleet(sim_module):
     assert sim_module.resolve_sim_robot_count(0, "", None) == 1
 
 
+def test_detector_interval_override_is_independent_of_camera_rate(sim_module):
+    assert (
+        sim_module.detection_period_s(
+            {"camera_period_s": 0.2}, {"SWARMDECK_DETECTION_PERIOD_S": "2.0"}
+        )
+        == 2.0
+    )
+
+
+def test_detector_interval_uses_camera_rate_when_no_override(sim_module):
+    assert sim_module.detection_period_s({"camera_period_s": 0.2}, {}) == 0.2
+
+
+def test_detector_interval_has_a_safe_minimum(sim_module):
+    assert (
+        sim_module.detection_period_s(
+            {"camera_period_s": 0.2}, {"SWARMDECK_DETECTION_PERIOD_S": "0.01"}
+        )
+        == 0.05
+    )
+
+
+def test_fleet_detector_schedule_spreads_first_calls_evenly(sim_module):
+    now = 100.0
+    period = 4.0
+    slots = [
+        sim_module.detection_schedule_epoch(now, period, slot, 4) for slot in range(4)
+    ]
+    due_at = [last + period for last in slots]
+    assert due_at == pytest.approx([100.0, 101.0, 102.0, 103.0])
+
+
+def test_fleet_detector_schedule_clamps_invalid_slot_and_empty_fleet(sim_module):
+    assert sim_module.detection_schedule_epoch(10.0, 2.0, 3, 0) == 8.0
+
+
 def test_hello_matches_the_hardware_protocol_envelope(sim_module):
     from adapters.runtime import PROTOCOL_VERSION, TRANSPORT_DEFAULTS
 

@@ -1,0 +1,85 @@
+<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; media-src blob:">
+<title>SwarmDeck | Trial review</title>
+<style>
+body{margin:3vw auto;max-width:1060px;background:#101925;color:#e6eff9;font:16px/1.5 system-ui;padding:16px}
+section{display:grid;grid-template-columns:1fr 1fr;gap:24px}label{display:block;color:#9ee3d3}input,button{padding:8px;border-radius:6px;background:#233851;color:white;border:1px solid #546d86;max-width:100%;box-sizing:border-box}video{width:100%;max-height:420px}button{cursor:pointer}#events{max-height:440px;overflow:auto}#events button{width:100%;text-align:left;margin-bottom:3px}button.selected{background:#85e1cb;color:#102435}pre{white-space:pre-wrap;overflow-wrap:anywhere}#status{color:#ffcd83}@media(max-width:700px){section{grid-template-columns:1fr}}
+</style>
+<h1>Trial review</h1>
+<p>Open a recording JSON and, optionally, the matching WebM. Files stay on this device.</p>
+<section><label>Session log<br><input type="file" accept=".json" id="log"></label>
+<label>Screen video<br><input type="file" accept=".webm" id="movie" disabled></label></section>
+<p id="status" role="status"></p>
+<section><div><video id="video" controls hidden></video>
+<p id="summary"></p><p id="alignment"></p><pre id="details"></pre></div><div id="events"></div></section>
+<script>
+const el=id=>document.getElementById(id),video=el('video');
+let session, anchor, selected, url;
+async function verify(raw){
+ const {body,sha256}=JSON.parse(raw);
+ const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(body));
+ if(Array.from(new Uint8Array(bytes),n=>n.toString(16).padStart(2,'0')).join('')!==sha256)throw Error('Checksum mismatch');
+ const trial=JSON.parse(body),events=trial.events;
+ if(typeof trial.id!=='string'||!trial.id||typeof trial.participant!=='string'||
+    !/^[A-Za-z0-9_-]{1,48}$/.test(trial.participant))throw Error('Invalid session identity');
+ if(!Array.isArray(events)||events[0]?.kind!=='start'||(trial.snapshot!==true&&events.at(-1)?.kind!=='stop'))throw Error('Incomplete trial');
+ let previous=0,seq=0;
+ events.forEach((e,i)=>{
+  if(e.seq!==i||!Number.isFinite(e.ms)||e.ms<previous||(i&&e.kind==='start')||(i<events.length-1&&e.kind==='stop'))throw Error('Invalid event order');
+  if(!Number.isSafeInteger(e.utc)||typeof e.kind!=='string'||!e.kind)throw Error('Invalid event metadata');
+  if(e.data?.seq!==undefined&&(e.data.seq!==seq++||e.data.kind!==e.kind||
+     !Number.isSafeInteger(e.data.utc)||!Number.isFinite(e.data.ms)||e.data.ms<0))throw Error('Missing or inconsistent client event');
+  previous=e.ms
+ });
+ return trial
+}
+function closeVideo(){
+ video.pause();video.removeAttribute('src');video.load();video.hidden=true;
+ if(url)URL.revokeObjectURL(url);
+ url=null;el('movie').value=''
+}
+function show(i,seek){
+ const e=session.events[i],button=el('events').children[i];
+ if(selected)selected.classList.remove('selected');
+ selected=button;button.classList.add('selected');
+ el('details').textContent=JSON.stringify(e,null,2);
+ if(seek&&url&&anchor!==undefined)video.currentTime=Math.max(0,(e.ms-anchor)/1000)
+}
+el('log').onchange=async()=>{
+ const file=el('log').files[0];closeVideo();session=null;el('movie').disabled=true;
+ for(const k of ['summary','events','details','alignment','status'])el(k).replaceChildren();
+ if(!file)return;
+ try{
+  const trial=await verify(await file.text());
+  if(file!==el('log').files[0])return;
+  session=trial;
+  const events=session.events;
+  anchor=events.find(e=>e.kind==='capture_start')?.ms;
+  el('status').textContent=(session.snapshot?'Journal snapshot only. Trailing bytes discarded: '+session.discardedBytes+' | ':'Checksum and sequence verified | ')+session.id;
+  el('summary').textContent='Participant '+session.participant+' | '+events.filter(e=>e.kind==='robot_switch').length+' switches | '+events.filter(e=>e.kind==='goal_request_2d').length+' 2D requests';
+  if(session.snapshot)el('summary').prepend('Recovered snapshot only — completion unverified. ');
+  el('alignment').textContent=anchor===undefined?'No capture marker. Video seeking is disabled.':'Video alignment uses receipt of the capture marker and is approximate.';
+  if(events.some(e=>['capture_error','capture_interrupted'].includes(e.kind)))el('alignment').textContent+=' Screen capture was incomplete.';
+  events.forEach((e,i)=>{
+   const b=document.createElement('button');
+   b.textContent=(e.ms/1000).toFixed(2)+' s | '+e.kind+(e.kind==='marker'?' | '+e.data:'');
+   b.onclick=()=>show(i,true);el('events').append(b)
+  });
+  el('movie').disabled=false;show(0,false)
+ }catch(err){el('status').textContent='Cannot review log. '+err.message}
+};
+el('movie').onchange=()=>{
+ const file=el('movie').files[0];closeVideo();
+ if(!file||!session)return;
+ if(file.name!==session.id+'.webm'){el('status').textContent='Video name does not match the session ID.';return}
+ url=URL.createObjectURL(file);video.src=url;video.hidden=false;
+ el('status').textContent='Matched by file name only | '+session.id
+};
+video.ontimeupdate=()=>{
+ if(!session||!url||anchor===undefined)return;
+ const ms=anchor+video.currentTime*1000;
+ const i=session.events.findLastIndex(e=>e.ms<=ms);
+ if(i>=0&&el('events').children[i]!==selected)show(i,false)
+};
+</script></html>

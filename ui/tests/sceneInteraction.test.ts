@@ -97,7 +97,7 @@ test('a left-drag orbits, a right-drag pans, and neither clicks', async () => {
   const pan = harness();
   pan.interaction.pointerDown({ x: 0, y: 0 }, 2, false);
   pan.interaction.pointerMove({ x: 10, y: 5 }, { x: 0, y: 0 });
-  assert.deepEqual(pan.calls, ['dragging true', 'camera', 'pan -8,-4', 'render']);
+  assert.deepEqual(pan.calls, ['dragging true', 'camera', 'pan 8,4', 'render']);
 });
 
 test('hovering moves the cursor, and the reticle only in goal mode on a live replica', () => {
