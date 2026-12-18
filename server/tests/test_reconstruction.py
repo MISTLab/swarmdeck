@@ -146,9 +146,11 @@ def test_native_umami_creation_keyframe_metadata_preserves_vertex_alignment(
     compact = np.frombuffer(output.read_bytes(), dtype="<f4", offset=16).reshape(2, 14)
     assert compact[:, :3].tolist() == [[1, 2, 3], [4, 5, 6]]
 
-    source.write_bytes(source.read_bytes()[:-1])
+    # The original can still be memory-mapped on Windows.
+    truncated = tmp_path / "truncated.ply"
+    truncated.write_bytes(source.read_bytes()[:-1])
     with pytest.raises(ValueError, match="truncated"):
-        umami.read_gaussian_ply(source)
+        umami.read_gaussian_ply(truncated)
 
 
 def test_gaussian_geometry_attributes_must_remain_float(tmp_path):
@@ -546,3 +548,17 @@ def test_new_reconstruction_pointers_require_explicit_output_frame(source):
 
     with pytest.raises(_PointerError, match="frame metadata is missing"):
         _source_metadata({"schema_version": 2, "source": source})
+
+
+def test_journal_exclusion_and_release(tmp_path):
+    from tools.reconstruction import _journal_lock
+
+    lock = tmp_path / "worker.lock"
+    with pytest.raises(ValueError, match="worker stopped"):
+        with _journal_lock(lock, blocking=True) as first:
+            assert first
+            with _journal_lock(lock, blocking=False) as second:
+                assert not second
+            raise ValueError("worker stopped")
+    with _journal_lock(lock, blocking=False) as retry:
+        assert retry
