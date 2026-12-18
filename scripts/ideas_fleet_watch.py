@@ -1,5 +1,6 @@
 """Read-only Benchbot observer for the isolated fleet-gate soak."""
 
+import argparse
 import datetime
 import json
 import math
@@ -8,8 +9,8 @@ import subprocess
 import time
 import urllib.request
 
-PROJECT = "mist-ideas-fleet-gate"
-API = "http://127.0.0.1:8280"
+TARGETS = {"mist-ideas-fleet-gate": 8280, "mist-ideas-soak-verification": 8180}
+PROJECT = API = None
 ROBOTS = [f"robot_{i}" for i in range(4)]
 SERVICES = [
     "peer0", "peer1", "peer2", "peer3", "mgg", "argos", "sim", "ui",
@@ -87,6 +88,8 @@ def parse_window(logs, pattern):
 
 
 def sample(previous, elapsed):
+    if PROJECT is not None and verify_target(PROJECT) != API:
+        raise RuntimeError("observer target changed")
     check_services()
     current = fleet()
     by_id = {row.get("robot_id"): row for row in current}
@@ -139,7 +142,27 @@ def sample(previous, elapsed):
     return window
 
 
-def main():
+def verify_target(project):
+    """Require Compose ownership and the expected IPv4 loopback binding."""
+    port = TARGETS[project]
+    name = f"{project}-server-1"
+    fmt = '{{index .Config.Labels "com.docker.compose.project"}}'
+    if docker("inspect", "--format", fmt, name).strip() != project:
+        raise RuntimeError("unexpected Compose project")
+    bindings = docker("port", name, "8080/tcp").splitlines()
+    if not {f"127.0.0.1:{port}", f"0.0.0.0:{port}"}.intersection(bindings):
+        raise RuntimeError("unexpected server port")
+    return f"http://127.0.0.1:{port}"
+
+
+def main(argv=None):
+    global PROJECT, API
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--project", required=True, choices=sorted(TARGETS))
+    project = parser.parse_args(argv).project
+    api = verify_target(project)
+    PROJECT, API = project, api
+    print(f"Observing {PROJECT} at {API}", flush=True)
     deadline = time.monotonic() + 240
     while time.monotonic() < deadline:
         try:
