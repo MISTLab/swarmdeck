@@ -120,11 +120,25 @@ def test_compose_profiles_define_backend_identity_for_readiness_checks():
 
 def test_simulation_images_can_be_isolated_from_shared_local_tags():
     compose = (COMPOSE_DIR / "docker-compose.yml").read_text()
+    expected = {
+        "SWARMDECK_SERVER_IMAGE": "swarmdeck-server:local",
+        "SWARMDECK_UI_IMAGE": "swarmdeck-ui:local",
+        "SWARMDECK_AGENT_IMAGE": "swarmdeck-agent:local",
+        "SWARMDECK_ARGOS_IMAGE": "swarmdeck-argos:local",
+        "SWARMDECK_SIM_IMAGE": "swarmdeck-sim:local",
+        "SWARMDECK_FAST_LIVO2_IMAGE": "swarmdeck-fast-livo2:local",
+        "SWARMDECK_DUCK_DETECTOR_IMAGE": "swarmdeck-duck-detector:cpu",
+        "SWARMDECK_DRONE_IMAGE": "swarmdeck-drone:local",
+        "SWARMDECK_CSLAM_IMAGE": "swarmdeck-cslam:planning",
+        "SWARMDECK_MAPPING_IMAGE": "swarmdeck-mapping:mola-native",
+    }
 
+    for variable, default in expected.items():
+        declaration = f'image: "${{{variable}:-{default}}}"'
+        assert declaration in compose, f"missing isolated image override: {variable}"
     assert (
         compose.count('image: "${SWARMDECK_SERVER_IMAGE:-swarmdeck-server:local}"') == 2
     )
-    assert 'image: "${SWARMDECK_UI_IMAGE:-swarmdeck-ui:local}"' in compose
 
 
 def test_scout_deployment_has_clean_refresh_and_native_opt_out():

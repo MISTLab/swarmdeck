@@ -76,7 +76,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.agent
-    image: swarmdeck-agent:local
+    image: "${SWARMDECK_AGENT_IMAGE:-swarmdeck-agent:local}"
     ports:
       - "8085:8085"
     environment:
@@ -205,7 +205,7 @@ services:
         # Pinned: a moving simulator is not a baseline. Bump deliberately, and
         # only together with whatever in swarmdeck_sim needs the new commit.
         ARGOS_REF: "${ARGOS_REF:-2e39a386}"
-    image: swarmdeck-argos:local
+    image: "${SWARMDECK_ARGOS_IMAGE:-swarmdeck-argos:local}"
     depends_on:
       # `sim` only, deliberately. Both of ARGoS's sockets are bound by other
       # containers and it dials them, but the entrypoint does the real waiting:
@@ -247,7 +247,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.sim
-    image: swarmdeck-sim:local
+    image: "${SWARMDECK_SIM_IMAGE:-swarmdeck-sim:local}"
     # Peers/MGG join both this network and this private /dev/shm (see deploy/dds).
     ipc: shareable
     depends_on:
@@ -334,7 +334,7 @@ services:
     build:
       context: ./../docker/fast_livo2
       dockerfile: Dockerfile
-    image: swarmdeck-fast-livo2:local
+    image: "${SWARMDECK_FAST_LIVO2_IMAGE:-swarmdeck-fast-livo2:local}"
     environment:
       IMG_EN: "${IMG_EN:-0}"
       RUNTIME_DIR: /run/swarmdeck
@@ -361,7 +361,7 @@ services:
       dockerfile: deploy/docker/Dockerfile.duck-detector
       args:
         ULTRALYTICS_IMAGE: "${ULTRALYTICS_IMAGE:-ultralytics/ultralytics:8.4.14-cpu}"
-    image: swarmdeck-duck-detector:cpu
+    image: "${SWARMDECK_DUCK_DETECTOR_IMAGE:-swarmdeck-duck-detector:cpu}"
     # Bounded, because nothing in torch bounds it. Measured unrestricted on a
     # 20-core host: 727% CPU for a best-effort perception sidecar, which
     # starved the estimator and the simulator sharing the machine and dropped
@@ -448,7 +448,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.drone
-    image: swarmdeck-drone:local
+    image: "${SWARMDECK_DRONE_IMAGE:-swarmdeck-drone:local}"
     network_mode: service:sim
     ipc: service:sim
     # A runaway EGO stops at this cgroup bound, killed by the container's
@@ -486,7 +486,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.cslam
-    image: swarmdeck-cslam:planning
+    image: "${SWARMDECK_CSLAM_IMAGE:-swarmdeck-cslam:planning}"
     network_mode: service:sim
     ipc: service:sim
     environment: &peer-env
@@ -561,7 +561,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.mapping
-    image: swarmdeck-mapping:mola-native
+    image: "${SWARMDECK_MAPPING_IMAGE:-swarmdeck-mapping:mola-native}"
     environment:
       SWARMDECK_MAPS_ROOT: /maps
       SWARMDECK_MISSION_ID: "${SWARMDECK_MISSION_ID:?Set a fresh fleet mission UUID}"
