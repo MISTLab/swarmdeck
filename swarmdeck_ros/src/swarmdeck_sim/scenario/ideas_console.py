@@ -21,6 +21,29 @@ def encode(value):
     return json.dumps(value, separators=(",", ":"), allow_nan=False).encode()
 
 
+class RoleDenied(PermissionError):
+    """Authorization failure, distinct from storage permission errors."""
+
+
+def publish(path, payload):
+    """Make one complete artifact visible without replacing any existing file."""
+    temp = path.with_name(f".{path.name}.{uuid.uuid4()}.tmp")
+    with temp.open("xb") as stream:
+        stream.write(payload)
+        stream.flush()
+        os.fsync(stream.fileno())
+    try:
+        # Windows rename refuses existing destinations. POSIX rename replaces them.
+        if os.name == "nt":
+            os.rename(temp, path)
+        else:
+            os.link(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+    if path.read_bytes() != payload:
+        raise OSError("Published bytes differ")
+
+
 class Station:
     def __init__(self, directory, clock=time.monotonic, eye_host=None):
         self.eye_host = eye_host
@@ -111,7 +134,8 @@ class Station:
                 (out / "session.yaml").read_bytes()
             ).hexdigest(),
         )
-        (out / "metadata.json").write_bytes(encode(meta))
+        self.prepared = encode(meta)
+        publish(out / "metadata.json", self.prepared)
         self.out, self.meta = out, meta
         self.confirmed = set()
         self.transitions = []
@@ -175,20 +199,46 @@ class Station:
         )
         return dict(mode=settings["mode"], charge=charge, fault=failure)
 
+    def check_inputs(self):
+        if (self.out / "metadata.json").read_bytes() != self.prepared:
+            raise ValueError("Prepared metadata changed")
+        if (
+            hashlib.sha256((self.out / "session.yaml").read_bytes()).hexdigest()
+            != self.meta["config_sha256"]
+        ):
+            raise ValueError("Prepared configuration changed")
+
     def stop(self, reason):
+        self.phase = "finalizing"
+        try:
+            self.finalize(reason)
+        except Exception:
+            self.phase = "error"
+            raise
+        self.phase = "ended"
+
+    def finalize(self, reason):
         points = self.meta["settings"]["points"]
         self.meta["result"] = dict(
             confirmed=len(self.confirmed),
             score=None if points is None else points * len(self.confirmed),
         )
         self.append("stop", reason)
-        self.phase = "ended"
+        self.check_inputs()
+        with (self.out / "events.jsonl").open("rb") as journal:
+            for event in self.events:
+                if journal.readline() != encode(event) + b"\n":
+                    raise ValueError("Journal does not match trial")
+            if journal.read(1):
+                raise ValueError("Trailing journal data")
         body = encode(dict(self.meta, events=self.events))
-        self.export = dict(body=body.decode(), sha256=hashlib.sha256(body).hexdigest())
-        (self.out / "recording.json").write_bytes(encode(self.export))
-        (self.out / "events.csv").write_bytes(
-            export_csv(self.export).encode("utf-8-sig")
-        )
+        envelope = dict(body=body.decode(), sha256=hashlib.sha256(body).hexdigest())
+        recording = self.out / "recording.json"
+        if recording.exists():
+            raise FileExistsError(recording)
+        publish(self.out / "events.csv", export_csv(envelope).encode("utf-8-sig"))
+        publish(recording, encode(envelope))
+        self.export = envelope
 
     def handle(self, path, data, admin):
         self.expire()
@@ -224,7 +274,9 @@ class Station:
             seq = data["seq"]
             if type(seq) is not int:
                 raise ValueError("sequence")
-            if seq in self.receipts and self.receipts[seq] == data:
+            if seq in self.receipts and json.dumps(
+                self.receipts[seq], sort_keys=True
+            ) == json.dumps(data, sort_keys=True):
                 return {"ack": seq}
             if self.phase != "running" or seq != len(self.receipts):
                 raise ValueError("inactive or out of sequence")
@@ -302,7 +354,7 @@ class Station:
             self.receipts[seq] = data
             return {"ack": seq}
         if not admin:
-            raise PermissionError()
+            raise RoleDenied()
         if path == "/prepare":
             return self.prepare(data)
         if path == "/cancel" and self.phase == "ready":
@@ -310,6 +362,9 @@ class Station:
             self.operator = None
             return {"phase": self.phase}
         if path == "/start" and self.phase == "ready":
+            self.check_inputs()
+            if (self.out / "events.jsonl").exists():
+                raise FileExistsError("Unexpected journal")
             if self.meta["settings"]["eye"]:
                 try:
                     self.meta["smart_eye"] = sample(self.eye_host)
@@ -401,12 +456,19 @@ class Handler(BaseHTTPRequestHandler):
             size = int(self.headers["Content-Length"])
             if not 0 < size <= 8192:
                 raise ValueError()
-            data = json.loads(self.rfile.read(size))
+            try:
+                raw = self.rfile.read(size)
+            except (ConnectionError, TimeoutError):
+                return
+            if len(raw) != size:
+                return
+            data = json.loads(raw)
             if not isinstance(data, dict):
                 raise ValueError()
+            encode(data)
             result = station.handle(self.path, data, admin)
             output = encode(result)
-        except PermissionError:
+        except RoleDenied:
             self.reply(403, b"{}")
         except (KeyError, TypeError, ValueError, OverflowError, RecursionError):
             self.reply(400, b'{"error":"Check inputs, trial state or event order"}')
