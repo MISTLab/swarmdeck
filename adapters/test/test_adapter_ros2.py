@@ -51,6 +51,17 @@ def mod():
     saved = {name: sys.modules.get(name) for name in _STUBBED}
     for name in _STUBBED:
         sys.modules[name] = MagicMock()
+        # Real attributes survive monkeypatch teardown across module-scoped tests.
+        if name == "action_msgs.msg":
+            sys.modules[name].GoalStatus = type(
+                "GoalStatus",
+                (),
+                {"STATUS_SUCCEEDED": 4, "STATUS_CANCELED": 5, "STATUS_ABORTED": 6},
+            )
+        elif name == "websockets":
+            sys.modules[name].connect = MagicMock()
+        elif name == "geometry_msgs.msg":
+            sys.modules[name].Twist = MagicMock()
     sys.path.insert(0, str(REPO / "adapters" / "adapter_ros2"))
     try:
         import importlib

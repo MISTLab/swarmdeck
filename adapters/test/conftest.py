@@ -92,6 +92,17 @@ def sim_module():
     saved = {name: sys.modules.get(name) for name in STUBBED_ROS_MODULES}
     for name in STUBBED_ROS_MODULES:
         sys.modules[name] = MagicMock()
+        # Real attributes survive monkeypatch teardown across module-scoped tests.
+        if name == "action_msgs.msg":
+            sys.modules[name].GoalStatus = type(
+                "GoalStatus",
+                (),
+                {"STATUS_SUCCEEDED": 4, "STATUS_CANCELED": 5, "STATUS_ABORTED": 6},
+            )
+        elif name == "rclpy.node":
+            sys.modules[name].Node = type("Node", (), {})
+        elif name == "geometry_msgs.msg":
+            sys.modules[name].Twist = MagicMock()
     sys.path.insert(0, str(REPO / "adapters" / "adapter_sim"))
     try:
         yield importlib.import_module("adapter_sim")
