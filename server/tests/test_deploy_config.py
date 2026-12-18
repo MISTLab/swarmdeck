@@ -118,6 +118,15 @@ def test_compose_profiles_define_backend_identity_for_readiness_checks():
     assert "State.Health" in verifier
 
 
+def test_simulation_images_can_be_isolated_from_shared_local_tags():
+    compose = (COMPOSE_DIR / "docker-compose.yml").read_text()
+
+    assert (
+        compose.count('image: "${SWARMDECK_SERVER_IMAGE:-swarmdeck-server:local}"') == 2
+    )
+    assert 'image: "${SWARMDECK_UI_IMAGE:-swarmdeck-ui:local}"' in compose
+
+
 def test_scout_deployment_has_clean_refresh_and_native_opt_out():
     deploy = (REPO / "scripts/deploy").read_text()
     scout = (REPO / "scripts/scout-up").read_text()

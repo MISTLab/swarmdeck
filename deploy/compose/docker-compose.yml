@@ -26,7 +26,9 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.server
-    image: swarmdeck-server:local
+    # Allow isolated verification runs to use candidate-specific tags without
+    # retagging images consumed by another Compose project on the same daemon.
+    image: "${SWARMDECK_SERVER_IMAGE:-swarmdeck-server:local}"
     command:
       - python
       - -m
@@ -159,7 +161,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.ui
-    image: swarmdeck-ui:local
+    image: "${SWARMDECK_UI_IMAGE:-swarmdeck-ui:local}"
     depends_on:
       server:
         condition: service_healthy
@@ -384,7 +386,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.server
-    image: swarmdeck-server:local
+    image: "${SWARMDECK_SERVER_IMAGE:-swarmdeck-server:local}"
     depends_on:
       server:
         condition: service_healthy
