@@ -264,9 +264,7 @@ def robot_nodes(
         depth_enabled = (
             sim_time or bool(depth_topic and camera_info_topic)
         ) and not aerial
-        depth_convention = depth_frame_convention or (
-            "body" if sim_time else "optical"
-        )
+        depth_convention = depth_frame_convention or ("body" if sim_time else "optical")
         nodes.append(
             Node(
                 package="mgg_ros",
@@ -292,7 +290,10 @@ def robot_nodes(
                 + [
                     ("pointcloud", cloud_topic or f"/{robot}/scan/points"),
                     ("depth_image", depth_topic or f"/{robot}/camera/depth_image"),
-                    ("camera_info", camera_info_topic or f"/{robot}/camera/camera_info"),
+                    (
+                        "camera_info",
+                        camera_info_topic or f"/{robot}/camera/camera_info",
+                    ),
                     ("odometry", odom),
                     ("global_guidance", f"/{ns}/global_guidance"),
                     ("no_go_zones", f"/{ns}/no_go_zones"),

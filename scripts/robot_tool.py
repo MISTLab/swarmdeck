@@ -323,7 +323,9 @@ def capture_rtsp_frame(
         }
 
     if proc.returncode != 0 or not target.is_file() or target.stat().st_size == 0:
-        detail = (proc.stderr or "").strip() or f"ffmpeg exited with code {proc.returncode}"
+        detail = (
+            proc.stderr or ""
+        ).strip() or f"ffmpeg exited with code {proc.returncode}"
         target.unlink(missing_ok=True)
         return {
             "ok": False,
@@ -390,10 +392,7 @@ def cmd_snap(args: argparse.Namespace) -> None:
 
 def _extract_track_info(track: dict[str, Any], now: float) -> dict[str, Any]:
     cls_name = (
-        track.get("class")
-        or track.get("class_name")
-        or track.get("label")
-        or "object"
+        track.get("class") or track.get("class_name") or track.get("label") or "object"
     )
     score = track.get("score")
     if score is None:
@@ -559,7 +558,9 @@ def cmd_see(args: argparse.Namespace) -> None:
                 else ""
             )
             age_str = (
-                f" ({_format_age(obj['age_s'])})" if obj.get("age_s") is not None else ""
+                f" ({_format_age(obj['age_s'])})"
+                if obj.get("age_s") is not None
+                else ""
             )
             pos = obj.get("map_pos")
             pos_str = (
@@ -583,7 +584,9 @@ def cmd_see(args: argparse.Namespace) -> None:
                 else ""
             )
             age_str = (
-                f" ({_format_age(obj['age_s'])})" if obj.get("age_s") is not None else ""
+                f" ({_format_age(obj['age_s'])})"
+                if obj.get("age_s") is not None
+                else ""
             )
             pos = obj.get("map_pos")
             pos_str = (
@@ -648,9 +651,7 @@ def cmd_detections(args: argparse.Namespace) -> None:
         age_str = (
             f", {_format_age(info['age_s'])}" if info.get("age_s") is not None else ""
         )
-        print(
-            f"  - [{t.get('robot_id')}] {info['class']} (conf {conf_pct}%{age_str})"
-        )
+        print(f"  - [{t.get('robot_id')}] {info['class']} (conf {conf_pct}%{age_str})")
 
     print(f"\nProposals Awaiting Operator Review: {len(proposals)}")
     for p in proposals:

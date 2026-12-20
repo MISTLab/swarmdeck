@@ -693,7 +693,9 @@ def test_hardware_settings_align_aslan_lidar_height_and_inclination(launch_modul
     assert hardware._odom_z_offset(config) == pytest.approx(-0.505)
     assert settings["SensorParams.VLP16.mount_height"] == pytest.approx(0.63)
     assert settings["PlanningParams.max_step_height"] == pytest.approx(0.18)
-    assert settings["PlanningParams.min_observed_ground_fraction"] == pytest.approx(0.50)
+    assert settings["PlanningParams.min_observed_ground_fraction"] == pytest.approx(
+        0.50
+    )
     assert settings["hanging_root_edge_length_max"] == pytest.approx(1.6)
     assert settings["PlanningParams.edge_length_max"] == pytest.approx(1.6)
     assert settings["local_map.resolution"] == pytest.approx(0.15)
@@ -804,8 +806,14 @@ def test_robot_poses_cross_domain_helpers_and_thread_safety():
     rp = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(rp)
 
-    assert rp.peer_domain_id({"ROS_DOMAIN_ID": "49", "SWARMDECK_PEER_DOMAIN_ID": "60"}) == 60
-    assert rp.peer_domain_id({"ROS_DOMAIN_ID": "60", "SWARMDECK_PEER_DOMAIN_ID": "60"}) is None
+    assert (
+        rp.peer_domain_id({"ROS_DOMAIN_ID": "49", "SWARMDECK_PEER_DOMAIN_ID": "60"})
+        == 60
+    )
+    assert (
+        rp.peer_domain_id({"ROS_DOMAIN_ID": "60", "SWARMDECK_PEER_DOMAIN_ID": "60"})
+        is None
+    )
     assert rp.peer_domain_id({"ROS_DOMAIN_ID": "49"}) is None
 
     assert rp.peer_robot_id_map(
@@ -2060,7 +2068,9 @@ def test_hardware_launch_wires_clean_cloud_and_provenance(launch_module, monkeyp
     monkeypatch.setenv("SWARMDECK_ROBOT_ID", "aslan_0")
     nodes = module.generate_launch_description()
     filter_procs = [
-        node for node in nodes if getattr(node, "name", "") == "aslan_0_cloud_filter_sync"
+        node
+        for node in nodes
+        if getattr(node, "name", "") == "aslan_0_cloud_filter_sync"
     ]
     assert len(filter_procs) == 1
     cmd = filter_procs[0].cmd
@@ -2098,10 +2108,13 @@ def test_cloud_filter_sync_provenance_matches_capture_provider_contract():
             saved[mod] = sys.modules[mod]
         stub = types.ModuleType(mod)
         if mod == "sensor_msgs.msg":
+
             class _PF:
                 FLOAT32 = 7
+
                 def __init__(self, **kw):
                     self.__dict__.update(kw)
+
             stub.PointField = _PF
             stub.PointCloud2 = object
         elif mod == "std_msgs.msg":
@@ -2163,11 +2176,19 @@ def test_jazzy_humble_interop_dds_profile_isolates_ros_discovery_info():
     writers = root.findall(".//f:data_writer[@profile_name='ros_discovery_info']", ns)
     readers = root.findall(".//f:data_reader[@profile_name='ros_discovery_info']", ns)
     assert len(writers) == 1 and len(readers) == 1
-    assert writers[0].findtext(".//f:partition/f:names/f:name", namespaces=ns) == "jazzy_discovery"
-    assert readers[0].findtext(".//f:partition/f:names/f:name", namespaces=ns) == "jazzy_discovery"
+    assert (
+        writers[0].findtext(".//f:partition/f:names/f:name", namespaces=ns)
+        == "jazzy_discovery"
+    )
+    assert (
+        readers[0].findtext(".//f:partition/f:names/f:name", namespaces=ns)
+        == "jazzy_discovery"
+    )
 
     aslan_compose = (repo / "deploy/compose/docker-compose.robot-aslan.yml").read_text()
-    botman_compose = (repo / "deploy/compose/docker-compose.robot-botman.yml").read_text()
+    botman_compose = (
+        repo / "deploy/compose/docker-compose.robot-botman.yml"
+    ).read_text()
     peer_compose = (repo / "deploy/compose/docker-compose.robot-peer.yml").read_text()
     assert "fastdds_jazzy_humble_interop.xml" in aslan_compose
     assert "fastdds_jazzy_humble_interop.xml" in botman_compose
@@ -2218,6 +2239,3 @@ def test_sim_fleet_communication_range_and_multi_drone_sharing(
     assert planners2[0].parameters[-1]["aerial_peer_robot_ids"] == [2, 3]
     assert planners2[1].parameters[-1]["aerial_peer_robot_ids"] == [3]
     assert planners2[2].parameters[-1]["aerial_peer_robot_ids"] == [2]
-
-
-

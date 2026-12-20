@@ -166,15 +166,11 @@ def _veil_mask_organized(
     )
     u_ok = np.zeros_like(valid)
     u_ok[1:, :] = (
-        valid[1:, :]
-        & valid[:-1, :]
-        & (np.abs(rng[1:, :] - rng[:-1, :]) <= max_jump_m)
+        valid[1:, :] & valid[:-1, :] & (np.abs(rng[1:, :] - rng[:-1, :]) <= max_jump_m)
     )
     d_ok = np.zeros_like(valid)
     d_ok[:-1, :] = (
-        valid[:-1, :]
-        & valid[1:, :]
-        & (np.abs(rng[:-1, :] - rng[1:, :]) <= max_jump_m)
+        valid[:-1, :] & valid[1:, :] & (np.abs(rng[:-1, :] - rng[1:, :]) <= max_jump_m)
     )
     nb_ok = (
         l_ok.astype(np.uint8)
@@ -225,12 +221,8 @@ def _deck_shadow_mask(
         t0 = (bmin - o_k) / safe_dk
         t1 = (bmax - o_k) / safe_dk
         in_slab = (o_k >= bmin) and (o_k <= bmax)
-        tmin_k = np.where(
-            parallel, -np.inf if in_slab else np.inf, np.minimum(t0, t1)
-        )
-        tmax_k = np.where(
-            parallel, np.inf if in_slab else -np.inf, np.maximum(t0, t1)
-        )
+        tmin_k = np.where(parallel, -np.inf if in_slab else np.inf, np.minimum(t0, t1))
+        tmax_k = np.where(parallel, np.inf if in_slab else -np.inf, np.maximum(t0, t1))
         t_enter = np.maximum(t_enter, tmin_k)
         t_exit = np.minimum(t_exit, tmax_k)
 
@@ -494,9 +486,8 @@ class CloudFilterSyncNode(Node):
             clean_header = Header(stamp=msg.header.stamp, frame_id=src_frame)
             clean_out = _pack_xyz_f32(clean_header, clean_sensor)
             if self.provenance_pub is not None:
-                stamp_ns = (
-                    int(msg.header.stamp.sec) * 1_000_000_000
-                    + int(msg.header.stamp.nanosec)
+                stamp_ns = int(msg.header.stamp.sec) * 1_000_000_000 + int(
+                    msg.header.stamp.nanosec
                 )
                 prov_out = String(
                     data=_build_capture_provenance(

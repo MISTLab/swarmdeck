@@ -210,4 +210,3 @@ def test_cmd_see_captures_snapshot_and_separates_live_vs_stale_tracks(
     assert "pool_noodle 27%" in out
     assert "10m ago" in out
     assert "- object" not in out
-

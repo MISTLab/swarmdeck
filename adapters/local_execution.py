@@ -776,18 +776,14 @@ class LocalPathExecutor:
                     re.IGNORECASE,
                 )
             )
-            repeated_unspecified = (
-                reason == DISCARDED_GOAL and self._retry_count >= 1
-            )
+            repeated_unspecified = reason == DISCARDED_GOAL and self._retry_count >= 1
             if (
                 status != "succeeded"
                 and path is not None
                 and ground_robot(self.bridge)
                 and isinstance(reason, str)
                 and (
-                    NO_PROGRESS.search(reason)
-                    or collision_veto
-                    or repeated_unspecified
+                    NO_PROGRESS.search(reason) or collision_veto or repeated_unspecified
                 )
             ):
                 # Before IDLE retires the path in MGG.

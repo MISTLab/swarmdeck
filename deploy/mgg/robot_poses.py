@@ -144,7 +144,9 @@ class CslamPoses:
             else:
                 self.placements[robot] = placement
 
-    def update_deployment(self, robot, deployment_frame, component_id, t_deployment_component):
+    def update_deployment(
+        self, robot, deployment_frame, component_id, t_deployment_component
+    ):
         """Record `robot`'s deployment-frame placement from MappingSnapshot."""
         dep = None
         if (
@@ -180,13 +182,9 @@ class CslamPoses:
         component, frame, t_component_ours, _ = own
         ours_component = np.linalg.inv(t_component_ours)
         own_dep = deployments.get(robot)
-        own_dep_valid = (
-            own_dep is not None and own_dep[1] == component
-        )
+        own_dep_valid = own_dep is not None and own_dep[1] == component
         ours_deployment = (
-            np.linalg.inv(own_dep[2] @ t_component_ours)
-            if own_dep_valid
-            else None
+            np.linalg.inv(own_dep[2] @ t_component_ours) if own_dep_valid else None
         )
         result = {}
         for peer, (peer_component, peer_frame, t_component_theirs, _) in sorted(
@@ -432,9 +430,7 @@ def run(robot, peers, source):
                     peer_graph_pub = peer_node.create_publisher(
                         Graph, "/mgg/graphs", 10
                     )
-                    local_graph_pub = node.create_publisher(
-                        Graph, "/mgg/graphs", 10
-                    )
+                    local_graph_pub = node.create_publisher(Graph, "/mgg/graphs", 10)
 
                     def on_local_graph(msg):
                         if not msg.vertices or msg.vertices[0].robot_id != own_id:

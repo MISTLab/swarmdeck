@@ -1045,8 +1045,12 @@ def test_urban_platform_and_crossings_clear_the_multilevel_mesh():
         z = start[2]
         assert end[2] == z
         lane = surface._restricted(
-            x0 - width / 2, x1 + width / 2, y0 - depth / 2, y1 + depth / 2,
-            z - 0.05, z + height,
+            x0 - width / 2,
+            x1 + width / 2,
+            y0 - depth / 2,
+            y1 + depth / 2,
+            z - 0.05,
+            z + height,
         )
         assert lane.hi[:, 2].max() < z
         for x, y, _ in (start, end):

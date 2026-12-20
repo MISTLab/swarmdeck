@@ -67,9 +67,7 @@ class UfLostWatchdog(Node):
         delta = cur - self._wall_minus_mono
         if abs(delta) > self.clock_step_s:
             self._wall_minus_mono = cur
-            self._trigger_reset(
-                f"System clock stepped by {delta:+.1f}s (NTP sync)"
-            )
+            self._trigger_reset(f"System clock stepped by {delta:+.1f}s (NTP sync)")
 
     def _on_diag(self, msg: DiagnosticArray) -> None:
         tracking = None

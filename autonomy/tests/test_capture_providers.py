@@ -392,7 +392,9 @@ def test_ouster_filtered_raw_capture_certifies_free_space():
     import hashlib
 
     pts = np.array([[1.0, 0.0, 0.0], [2.0, 1.0, -0.5]], dtype="<f4")
-    digest = hashlib.sha256(np.ascontiguousarray(pts, dtype="<f4").tobytes()).hexdigest()
+    digest = hashlib.sha256(
+        np.ascontiguousarray(pts, dtype="<f4").tobytes()
+    ).hexdigest()
     payload = json.dumps(
         {
             "schema": "swarmdeck.raw-capture.v1",
@@ -425,4 +427,3 @@ def test_ouster_filtered_raw_capture_certifies_free_space():
         RayOriginAssociation.SINGLE_CAPTURE,
     )
     assert evidence.certifies_free_space is True
-
